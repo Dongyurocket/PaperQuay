@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { TOOLS } = require('../electron/mcp/mcpTools.cjs');
 const {
   auditMcpBundle,
   readMcpBundleManifest,
@@ -34,7 +35,7 @@ test('a fresh MCP bundle passes the manifest audit', () => {
   try {
     const manifest = writeMcpBundleManifest({ root, outDir: bundleDir });
     assert.equal(manifest.version, '1.2.3');
-    assert.equal(manifest.toolCount, 28);
+    assert.equal(manifest.toolCount, TOOLS.length);
     assert.deepEqual(auditMcpBundle({ root, outDir: bundleDir }), []);
     assert.deepEqual(readMcpBundleManifest({ root, outDir: bundleDir }), manifest);
 
@@ -104,7 +105,7 @@ test('a tool-count drift is rejected even when the hashes still match', () => {
     manifest.toolCount = 27;
     writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     const problems = auditMcpBundle({ root, outDir: bundleDir });
-    assert.ok(problems.some((problem) => /bundle exposes 27 tools, source exposes 28/.test(problem)), problems.join('\n'));
+    assert.ok(problems.some((problem) => new RegExp(`bundle exposes 27 tools, source exposes ${TOOLS.length}`).test(problem)), problems.join('\n'));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -1,53 +1,59 @@
 ---
 name: paperquay-library-manage
-description: Safely import, categorize, update, and delete PaperQuay library records through guarded MCP write tools with previews and version checks.
+description: PaperQuay 文库写入与分类管理。用于导入本地 PDF、建立或调整分类、修改元数据、附加或移除翻译版 PDF、删除文献。只读探测为 search_papers、get_paper_details、list_categories、preview_delete_papers；写入为 import_pdfs、manage_category、set_paper_categories、update_paper、delete_papers、attach_translated_pdf、remove_translated_pdf。写前确认；删除文献或移除翻译版需要再次确认。Zotero 导入用 paperquay-zotero-sync；检索用 paperquay-knowledge-search。
 ---
 
-# PaperQuay Library Management
+# PaperQuay 文库管理
 
-Use the `paperquay` MCP server. Parameters are defined by `tools/list` and `docs/MCP_AGENT_INTEGRATION.md`.
+使用已配置的 `paperquay` MCP；入口由用户配置决定，不要擅自改。参数以 `tools/list` 和 `docs/MCP_AGENT_INTEGRATION.md` 为准。导出书目用 `export_citations`，不要手写。
 
-- Discovery (read-only): `search_papers`, `get_paper_details`, `list_categories`, `preview_delete_papers`.
-- Writes: `import_pdfs`, `manage_category`, `set_paper_categories`, `update_paper`, `delete_papers`, `attach_translated_pdf`, `remove_translated_pdf`.
+## 步骤
 
-## Procedure
+1. 用 `search_papers`、`get_paper_details`、`list_categories` 确认目标论文与分类，并记下 `updatedAt` 作为后续版本。
+2. 破坏性或批量操作前，向用户列出论文 ID、元数据或分类变更，以及文件后果，并取得确认。
+3. 确认后再调用 `import_pdfs`、`manage_category`、`set_paper_categories`、`update_paper` 或 `attach_translated_pdf`。
+4. 删除必须走完整流程：先 `preview_delete_papers`，把待删文献、附件、共享文件和非受管路径呈现给用户，取得第二次明确确认，再带预览返回的 `previewVersion` 调用 `delete_papers`。预览过期会整批拒绝，此时重新预览，不要强行删除。
+5. `remove_translated_pdf` 同样需要单独确认，它默认删除库内翻译版副本，不删除用户的源文件。
+6. 写完用 `get_paper_details` 或 `search_papers` 回读，按返回结果原样报告成功、因重复跳过和失败。
 
-1. Find target papers and categories with the discovery tools. Read `updatedAt` from `get_paper_details` / `list_categories`.
-2. Before any broad or destructive change, show the user the paper IDs, the metadata or category changes, and any file consequences, and get confirmation.
-3. Then call `import_pdfs`, `manage_category`, `set_paper_categories`, `update_paper`, or `attach_translated_pdf`.
-4. For deletion, always call `preview_delete_papers` first, show the listed papers, attachments, shared/unmanaged files, then get a second explicit confirmation. Call `delete_papers` with the returned `previewVersion`. A stale preview rejects the whole delete; re-preview instead of forcing.
-5. Re-read changed records with `get_paper_details` or `search_papers` and report successes, skips, and failures. If `attach_translated_pdf` returns `pageCountMismatch`, tell the user; the attachment is still made.
+## 导入
 
-## Imports and duplicates
+- `import_pdfs` 的 `metadata` 按源路径精确键控；`importMode` 为 `copy`（默认）、`move` 或 `keep`，`move` 在数据库提交后才移除源文件。
+- 重复导入返回 `existingPaperId`，并且不会追加目标分类；需要加分类时另外调用 `set_paper_categories`。
+- 按内容哈希查重，提供元数据时也按 DOI/标题查重。导入不抓取 Crossref 参考文献。
+- 报告部分失败：`errors` 里可能包含导入成功但源文件删除失败的条目，不要笼统说全部成功。
 
-- `import_pdfs` writes one record at a time. `metadata` is keyed by the exact source path; `importMode` is `copy` (default), `move`, or `keep`. In `move` mode the source file is removed only after the database commit.
-- A duplicate import returns `existingPaperId` and does not append the target category. Change categories separately with `set_paper_categories` and its version check.
-- Report partial failures: the summary exposes `failedCount` and `partialFailureCount`; `errors` includes file-removal failures after a successful import.
+## 元数据更新
 
-## Metadata Updates
+- `update_paper` 只接受白名单字段，未知字段报错；`authors`、`authorDetails`、`keywords`、`tags` 都是整体替换。
+- `authors` 是字符串数组；`authorDetails` 每项可含 `name`、`givenName`、`familyName`、`affiliation`、`orcid`，两者同时给出时以 `authorDetails` 为准。
+- `orcid` 必须匹配 `0000-0000-0000-000X` 并通过 MOD 11-2 校验位。
+- `language` 是文献自身的 BCP 47 标签（如 `zh-Hans`），与翻译版 PDF 无关；空串清除。
+- `citationKey` 须匹配 `^[A-Za-z0-9_:\-.]+$`，空串清除，允许重复。
+- 每次更新传 `expectedUpdatedAt`（取自 `get_paper_details`）。版本过期返回 `PAPER_CONFLICT` 与当前版本，按「重新读取 → 合并意图 → 用新版本重试」处理，不要覆盖。
 
-- `update_paper` rejects unknown fields. `authors`, `authorDetails`, `keywords`, and `tags` replace the whole list.
-- `authors` is a string array. `authorDetails` items accept `name`, `givenName`, `familyName`, `affiliation`, and `orcid`; it takes precedence when both are given.
-- `orcid` must match `0000-0000-0000-000X` and pass the MOD 11-2 check digit.
-- `language` is a BCP 47 tag for the paper itself, not for a translated PDF.
-- `citationKey` must match `^[A-Za-z0-9_:\-.]+$`; an empty value clears it. Duplicates are allowed.
-- Pass `expectedUpdatedAt` (the value read from `get_paper_details`) for every update. A stale value returns `PAPER_CONFLICT` with the current version; re-read, merge, retry.
+## 分类
 
-## Categories
+- `manage_category` 的 `rename`、`move`、`delete` 在应用运行时需要 `expectedUpdatedAt`；级联删除还要传覆盖全部后代分类的 `expectedCategoryVersions`，任一版本变化整批拒绝。
+- 删除分类只解绑文献，绝不删除文献，结果返回 `affectedCategoryCount` 与 `affectedPaperCount`。
+- 系统分类（all/recent/uncategorized/favorites）不能修改、移动、删除，也不能作为父分类。
+- `set_paper_categories` 全批全或无：用 `add`/`remove` 调整，或用 `replace` 整体替换（两者互斥，`replace` 不能与 `add`/`remove` 同用）；`expectedUpdatedAt` 可传单个数字或 `{paperId: updatedAt}`。
 
-- `manage_category` validates versions for rename/move/delete while the app is running. A cascading delete also accepts `expectedCategoryVersions` covering every affected descendant. Any changed version rejects the whole operation.
-- Category delete only unlinks papers; it never deletes papers. The result reports `affectedCategoryCount` and `affectedPaperCount`.
-- `set_paper_categories` is all-or-nothing across the batch; pass a number or `{paperId: updatedAt}` map as `expectedUpdatedAt`.
+## 删除文件
 
-## PDF deletion
+- `deleteFiles` 默认 `false`。只想删部分论文的文件时用 `deleteFilePaperIds`，它必须是 `paperIds` 的子集。
+- 只删除 PaperQuay 存储目录内、且未被其他记录共用的受管文件；共享或非受管文件保留并在预览中列出。
+- 数据库提交成功但文件删除失败时返回 `partialFailure` 与 `fileErrors`，不要声称完全成功。
 
-- `deleteFiles` defaults to false. Use `deleteFilePaperIds` to delete files for only some of the listed papers (must be a subset of `paperIds`).
-- Only managed files inside the PaperQuay storage directories and not shared with another record are deleted. Shared/unmanaged files are kept and listed in the preview.
-- If the database commit succeeds but a file cannot be removed, the result returns `partialFailure` and `fileErrors`; do not claim full success.
+## 翻译版 PDF
 
-## Guardrails
+- 附加前先读 `get_paper_details`；`attachments` 中 `kind: "translated-pdf"` 是该文献唯一的翻译版。
+- `attach_translated_pdf` 会替换已有翻译版；页数与原版不同时返回 `pageCountMismatch`，只警告、不拒绝附加，要告知用户。
 
-- Writes are refused while the desktop app is running unless `allowWhileAppRunning: true` is passed. That mode is a checked parallel write: versions are mandatory and stale versions are rejected with `PAPER_CONFLICT` / `CATEGORY_CONFLICT`.
-- `PAPERQUAY_MCP_WRITE=off` disables every write tool.
-- Prefer previews over blind bulk changes.
-- Report exactly which records changed, were skipped as duplicates, or failed.
+## 护栏
+
+- 应用运行中或运行状态无法确认时，写入默认被拒。用户没有明确接受丢失更新的风险时，不要设置 `allowWhileAppRunning`。
+- 传 `allowWhileAppRunning: true` 属于受检并行写：必须携带读取到的版本（`expectedUpdatedAt`、`expectedCategoryVersions` 或 `previewVersion`），版本缺失或变化会被拒绝。
+- `PAPERQUAY_MCP_WRITE=off` 禁用全部写入，优先级高于 `allowWhileAppRunning`。
+- 存在待应用的备份恢复（数据目录上级的 `PaperQuay-restore/pending.json`）时返回 `BACKUP_RESTORE_PENDING`，`allowWhileAppRunning` 无法覆盖，需先启动应用完成恢复。
+- 先给出元数据和分类预览，再做批量修改。

@@ -17,7 +17,7 @@ const {
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
-const EXPECTED_TOOL_COUNT = 28;
+const EXPECTED_TOOL_COUNT = 34;
 
 function createFakeService(overrides: Record<string, (...args: any[]) => any> = {}) {
   const calls: Array<{ method: string; args: any[] }> = [];
@@ -69,7 +69,7 @@ function schemaDefault(toolName: string, property: string) {
 
 const camelCase = (name: string) => name.replace(/_([a-z])/g, (_match, char: string) => char.toUpperCase());
 
-test('tool registry exposes exactly 28 uniquely named tools', () => {
+test('tool registry exposes the expected uniquely named tools', () => {
   assert.equal(TOOLS.length, EXPECTED_TOOL_COUNT);
   const names = TOOLS.map((tool: any) => tool.name);
   assert.equal(new Set(names).size, names.length, 'tool names must be unique');

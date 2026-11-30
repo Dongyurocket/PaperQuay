@@ -144,7 +144,7 @@ test(
 
       const manifest = JSON.parse(readFileSync(path.join(outDir, 'bundle-manifest.json'), 'utf8'));
       assert.equal(manifest.entry, 'bin/paperquay-mcp.cjs');
-      assert.equal(manifest.toolCount, 28);
+      assert.equal(manifest.toolCount, require('../electron/mcp/mcpTools.cjs').TOOLS.length);
       assert.equal(manifest.version, JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version);
       assert.match(manifest.entrySha256, /^[0-9a-f]{64}$/);
       assert.match(manifest.workerSha256, /^[0-9a-f]{64}$/);

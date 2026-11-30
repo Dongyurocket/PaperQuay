@@ -1,0 +1,327 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
+const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
+const { buildMineruCachePaths } = require('../src/shared/mineruCachePaths.cjs');
+
+function cleanupDir(dir: string) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  } catch (error: any) {
+    console.warn(`cleanup skipped for ${dir}: ${error?.code ?? error}`);
+  }
+}
+
+function setupFixture() {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-research-'));
+  const now = Date.now();
+
+  const lib = new DatabaseSync(path.join(dataDir, 'paperquay-library.sqlite'));
+  lib.exec(`
+    CREATE TABLE papers (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, title_zh TEXT, year TEXT,
+      publication TEXT, doi TEXT, url TEXT, abstract_text TEXT, item_type TEXT,
+      publisher TEXT, institution TEXT, report_number TEXT, volume TEXT, issue TEXT,
+      pages TEXT, isbn TEXT, issn TEXT, language TEXT, citation_key TEXT,
+      imported_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, is_favorite INTEGER NOT NULL,
+      user_note TEXT, ai_summary TEXT, citation TEXT, source TEXT NOT NULL,
+      sort_order INTEGER NOT NULL, rag_enabled INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE authors (
+      id TEXT NOT NULL, paper_id TEXT NOT NULL, name TEXT NOT NULL,
+      given_name TEXT, family_name TEXT, sort_order INTEGER NOT NULL
+    );
+    CREATE TABLE tags (
+      id TEXT NOT NULL, paper_id TEXT NOT NULL, name TEXT NOT NULL, color TEXT, sort_order INTEGER NOT NULL
+    );
+    CREATE TABLE paper_keywords (paper_id TEXT NOT NULL, keyword TEXT NOT NULL, sort_order INTEGER NOT NULL);
+    CREATE TABLE paper_categories (
+      paper_id TEXT NOT NULL, category_id TEXT NOT NULL, sort_order INTEGER NOT NULL,
+      PRIMARY KEY (paper_id, category_id)
+    );
+    CREATE TABLE categories (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort_order INTEGER NOT NULL,
+      is_system INTEGER NOT NULL DEFAULT 0, system_key TEXT
+    );
+    CREATE TABLE attachments (
+      id TEXT PRIMARY KEY, paper_id TEXT NOT NULL, kind TEXT NOT NULL, original_path TEXT,
+      stored_path TEXT NOT NULL, relative_path TEXT, file_name TEXT NOT NULL, mime_type TEXT NOT NULL,
+      file_size INTEGER NOT NULL, created_at INTEGER NOT NULL, missing INTEGER NOT NULL
+    );
+    CREATE TABLE paper_references (
+      id TEXT PRIMARY KEY, paper_id TEXT NOT NULL, seq INTEGER NOT NULL, doi TEXT, title TEXT,
+      authors TEXT, year TEXT, journal TEXT, volume TEXT, issue TEXT, pages TEXT,
+      unstructured TEXT, fetched_at INTEGER NOT NULL
+    );
+
+    INSERT INTO papers VALUES
+      ('p1', 'Electric Propulsion for eVTOL', NULL, '2024', 'AIAA Journal', '10.1000/a', NULL,
+       'A study of electric propulsion.', 'journalArticle', NULL, NULL, NULL, '12', '3', '100-110',
+       NULL, '2049-0001', 'en', NULL, ${now - 3000}, ${now - 1000}, 1, NULL, 'Short summary', NULL,
+       'local', 0, 1),
+      ('p2', 'Rotor Noise Prediction', NULL, '2022', 'INTER-NOISE', '10.1000/b', NULL,
+       NULL, 'conferencePaper', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'en', NULL,
+       ${now - 2000}, ${now - 900}, 0, NULL, NULL, NULL, 'local', 1, 0),
+      ('p3', 'Tiltrotor Aerodynamics', '倾转旋翼气动', '2026', NULL, NULL, NULL,
+       NULL, 'journalArticle', NULL, 'AVIC', NULL, NULL, NULL, NULL, NULL, NULL, 'zh-Hans', NULL,
+       ${now - 1000}, ${now - 800}, 0, NULL, NULL, NULL, 'local', 2, 1);
+
+    INSERT INTO authors VALUES
+      ('a1', 'p1', 'Yusen Lou', 'Yusen', 'Lou', 0),
+      ('a2', 'p2', 'Jane Doe', 'Jane', 'Doe', 0),
+      ('a3', 'p3', 'Yusen Lou', 'Yusen', 'Lou', 0);
+
+    INSERT INTO paper_keywords VALUES ('p1', 'eVTOL', 0), ('p1', 'propulsion', 1), ('p3', 'tiltrotor', 0);
+    INSERT INTO tags VALUES ('t1', 'p1', 'propulsion', NULL, 0), ('t2', 'p2', 'noise', NULL, 0);
+
+    INSERT INTO categories VALUES ('c1', 'eVTOL', NULL, 0, 0, NULL);
+    INSERT INTO paper_categories VALUES ('p1', 'c1', 0), ('p2', 'c1', 0);
+
+    INSERT INTO attachments VALUES
+      ('at1', 'p1', 'pdf', NULL, 'C:/lib/p1.pdf', 'p1.pdf', 'p1.pdf', 'application/pdf', 1000, ${now}, 0),
+      ('at2', 'p1', 'translated-pdf', NULL, 'C:/lib/p1-zh.pdf', 'p1-zh.pdf', 'p1-zh.pdf', 'application/pdf', 1000, ${now}, 0);
+
+    INSERT INTO paper_references VALUES
+      ('r1', 'p1', 1, '10.1000/b', 'Rotor Noise Prediction', 'Doe, Jane', '2022', 'INTER-NOISE', NULL, NULL, NULL, NULL, ${now}),
+      ('r2', 'p1', 2, '10.9999/x', 'A Missing Reference', 'Smith, John', '1999', 'Journal', NULL, NULL, NULL, NULL, ${now});
+  `);
+  lib.close();
+
+  const rag = new DatabaseSync(path.join(dataDir, 'paperquay-rag.sqlite'));
+  rag.exec(`
+    CREATE TABLE rag_indexes (
+      document_key TEXT NOT NULL, source_type TEXT NOT NULL, title TEXT,
+      source_signature TEXT NOT NULL, embedding_model_key TEXT NOT NULL, embedding_dimension INTEGER NOT NULL,
+      total_chunk_count INTEGER NOT NULL, chunk_count INTEGER NOT NULL, indexed_chunk_count INTEGER NOT NULL,
+      indexed_at INTEGER NOT NULL, status TEXT NOT NULL
+    );
+    CREATE TABLE rag_chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, document_key TEXT NOT NULL, source_type TEXT NOT NULL,
+      chunk_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, page_index INTEGER, block_id TEXT,
+      text TEXT NOT NULL, generation_id TEXT NOT NULL DEFAULT '',
+      section_id TEXT, section_path TEXT, start_offset INTEGER, end_offset INTEGER, text_version TEXT,
+      UNIQUE (document_key, source_type, chunk_id)
+    );
+    INSERT INTO rag_indexes VALUES ('p1', 'pdf', 'Electric Propulsion for eVTOL', 'sig1', 'm1', 8, 4, 4, 4, ${now}, 'ready');
+    INSERT INTO rag_indexes VALUES ('p3', 'pdf', 'Tiltrotor Aerodynamics', 'sig3', 'm1', 8, 3, 3, 3, ${now}, 'ready');
+    INSERT INTO rag_chunks (document_key, source_type, chunk_id, chunk_index, page_index, text, section_path)
+      VALUES ('p3', 'pdf', 'c1', 0, 0, 'Introduction text', '1 Introduction');
+    INSERT INTO rag_chunks (document_key, source_type, chunk_id, chunk_index, page_index, text, section_path)
+      VALUES ('p3', 'pdf', 'c2', 1, 1, 'Solver text', '2 Method > 2.1 Solver');
+  `);
+  rag.close();
+
+  const notes = new DatabaseSync(path.join(dataDir, 'paperquay-notes.sqlite'));
+  notes.exec(`
+    CREATE TABLE notes (
+      id TEXT PRIMARY KEY, paper_id TEXT NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL,
+      content TEXT NOT NULL, content_text TEXT, excerpt TEXT, pdf_page_number INTEGER,
+      pdf_bbox TEXT, highlight_color TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      deleted_at INTEGER
+    );
+    INSERT INTO notes VALUES
+      ('n1', 'p1', 'highlight', 'Highlight', 'page two note', 'page two note', 'key sentence', 2, NULL, 'yellow', ${now}, ${now}, NULL),
+      ('n2', 'p1', 'area', 'Area', 'figure comment', 'figure comment', 'figure 1', 1, '{"x":1,"y":2,"w":3,"h":4}', 'blue', ${now}, ${now}, NULL),
+      ('n3', 'p1', 'standalone', 'Card', 'summary', 'summary', NULL, NULL, NULL, NULL, ${now}, ${now}, NULL);
+  `);
+  notes.close();
+
+  // MinerU content_list for p1: one heading + one paragraph.
+  const cacheRoot = path.join(dataDir, '.mineru-cache');
+  const cachePaths = buildMineruCachePaths(cacheRoot, {
+    workspaceId: 'native-library:p1',
+    itemKey: 'p1',
+    title: 'Electric Propulsion for eVTOL',
+  });
+  mkdirSync(cachePaths.directory, { recursive: true });
+  writeFileSync(cachePaths.contentListJsonPath, JSON.stringify([
+    { type: 'title', text: '1 Introduction', text_level: 1, page_idx: 0 },
+    { type: 'text', text: 'Body text', page_idx: 0 },
+    { type: 'title', text: '2 Methods', text_level: 2, page_idx: 1 },
+  ]));
+
+  return dataDir;
+}
+
+test('get_library_overview summarizes library, categories, RAG and notes', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const overview = service.getLibraryOverview({ includeTags: true, recentLimit: 2 });
+
+    assert.equal(overview.available, true);
+    assert.equal(overview.library.totalPapers, 3);
+    assert.equal(overview.library.favorites, 1);
+    assert.equal(overview.library.uncategorized, 1);
+    assert.equal(overview.library.pdfCount, 1);
+    assert.equal(overview.library.translatedPdfCount, 1);
+    assert.equal(overview.library.ragDisabledPapers, 1);
+    assert.equal(overview.recentPapers.length, 2);
+    assert.equal(overview.categories[0].name, 'eVTOL');
+    assert.equal(overview.categories[0].count, 2);
+    assert.equal(overview.tags[0].count, 1);
+    assert.equal(overview.knowledgeBase.readyIndexes, 2);
+    assert.equal(overview.knowledgeBase.chunks, 2);
+    assert.equal(overview.notes.total, 3);
+    assert.equal(overview.notes.byType.highlight, 1);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});
+
+test('search_papers supports author, year, ragEnabled, sort and paging', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+
+    const byAuthor = service.searchPapers({ author: 'yusen' });
+    assert.equal(byAuthor.total, 2);
+    assert.deepEqual(byAuthor.papers.map((p: any) => p.id).sort(), ['p1', 'p3']);
+
+    const byYear = service.searchPapers({ yearFrom: 2023 });
+    assert.deepEqual(byYear.papers.map((p: any) => p.id).sort(), ['p1', 'p3']);
+
+    const notIndexed = service.searchPapers({ ragEnabled: false });
+    assert.deepEqual(notIndexed.papers.map((p: any) => p.id), ['p2']);
+
+    const byYearSort = service.searchPapers({ sort: 'year' });
+    assert.equal(byYearSort.papers[0].id, 'p3');
+
+    const page = service.searchPapers({ sort: 'year', limit: 1, offset: 1 });
+    assert.equal(page.papers.length, 1);
+    assert.equal(page.matchedTotal, 3);
+    assert.equal(page.hasMore, true);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});
+
+test('export_citations emits matching BibTeX, RIS and CSL-JSON', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+
+    const bibtex = service.exportCitations({ paperIds: ['p1', 'p2'] });
+    assert.match(bibtex.text, /@article\{lou2024electric,/);
+    assert.match(bibtex.text, /author = \{Lou, Yusen\}/);
+    assert.match(bibtex.text, /journal = \{AIAA Journal\}/);
+    assert.match(bibtex.text, /pages = \{100-110\}/);
+    assert.match(bibtex.text, /@inproceedings\{doe2022rotor,/);
+    assert.equal(bibtex.count, 2);
+
+    const ris = service.exportCitations({ paperIds: ['p1', 'p2'], format: 'ris' });
+    assert.match(ris.text, /TY  - JOUR/);
+    assert.match(ris.text, /SP  - 100/);
+    assert.match(ris.text, /TY  - CONF/);
+
+    const csl = service.exportCitations({ paperIds: ['p2'], format: 'csl-json' });
+    assert.equal(csl.entries?.[0]?.type ?? csl.text[0]?.type, 'paper-conference');
+    assert.equal(csl.text.length, 1);
+
+    const missing = service.exportCitations({ paperIds: ['p1', 'missing'] });
+    assert.deepEqual(missing.missingPaperIds, ['missing']);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});
+
+test('list_paper_references matches DOI back to the local library', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const result = service.listPaperReferences({ paperId: 'p1', limit: 1 });
+
+    assert.equal(result.total, 2);
+    assert.equal(result.references.length, 1);
+    assert.equal(result.references[0].doi, '10.1000/b');
+    assert.equal(result.references[0].inLibrary, true);
+    assert.equal(result.references[0].paperId, 'p2');
+    assert.equal(result.nextOffset, 1);
+
+    const next = service.listPaperReferences({ paperId: 'p1', limit: 1, offset: 1 });
+    assert.equal(next.references[0].inLibrary, false);
+    assert.equal(next.references[0].paperId, null);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});
+
+test('list_annotations returns highlights and areas ordered by page', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const all = service.listAnnotations({ paperId: 'p1' });
+
+    assert.equal(all.total, 2);
+    assert.equal(all.annotations[0].pageNumber, 1);
+    assert.equal(all.annotations[0].type, 'area');
+    assert.equal(all.annotations[1].pageNumber, 2);
+    assert.equal(all.annotations[1].color, 'yellow');
+    assert.deepEqual(all.annotations[0].bbox, { x: 1, y: 2, w: 3, h: 4 });
+
+    const highlights = service.listAnnotations({ paperId: 'p1', type: 'highlight' });
+    assert.equal(highlights.total, 1);
+    assert.equal(highlights.annotations[0].noteId, 'n1');
+
+    const pageTwo = service.listAnnotations({ paperId: 'p1', pageNumber: 2 });
+    assert.equal(pageTwo.total, 1);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});
+
+test('get_paper_outline reads MinerU headings and falls back to RAG section paths', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+
+    const mineru = service.getPaperOutline({ paperId: 'p1', maxDepth: 2 });
+    assert.equal(mineru.source, 'mineru');
+    assert.equal(mineru.total, 2);
+    assert.equal(mineru.sections[0].title, '1 Introduction');
+    assert.equal(mineru.sections[0].blockId, 'page-1-block-1');
+    assert.equal(mineru.sections[1].level, 2);
+    assert.equal(mineru.sections[1].pageIndex, 1);
+
+    const rag = service.getPaperOutline({ paperId: 'p3' });
+    assert.equal(rag.source, 'rag');
+    assert.equal(rag.total, 2);
+    assert.equal(rag.sections[0].title, '1 Introduction');
+    assert.equal(rag.sections[1].level, 2);
+    assert.equal(rag.sections[1].sectionPath, '2 Method > 2.1 Solver');
+
+    const none = service.getPaperOutline({ paperId: 'p2' });
+    assert.equal(none.source, 'none');
+    assert.equal(none.total, 0);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});
+
+test('get_paper_brief aggregates metadata, index, outline, notes and references', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const brief = service.getPaperBrief({ paperId: 'p1', annotationLimit: 2, referenceLimit: 2 });
+
+    assert.equal(brief.paper.paperId, 'p1');
+    assert.equal(brief.paper.title, 'Electric Propulsion for eVTOL');
+    assert.equal(brief.attachments.length, 2);
+    assert.equal(brief.knowledgeBase.indexed, true);
+    assert.equal(brief.knowledgeBase.totalChunks, 4);
+    assert.equal(brief.outline.source, 'mineru');
+    assert.equal(brief.outline.total, 2);
+    assert.equal(brief.annotations.total, 2);
+    assert.equal(brief.notes.total, 3);
+    assert.equal(brief.references.total, 2);
+    assert.equal(brief.references.items.length, 2);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});

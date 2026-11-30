@@ -46,6 +46,7 @@ const REQUIRED_CHECKJS = [
   'electron/backend/updateCommands.cjs',
   'electron/ipcAllowlist.cjs',
   'electron/ipcSecurity.cjs',
+  'electron/mcp/citationFormat.cjs',
   'electron/mcp/mcpTools.cjs',
   'electron/mcpBundleManifest.cjs',
   'electron/packagingDependencies.cjs',

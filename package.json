@@ -1,7 +1,7 @@
 {
   "name": "paperquay",
   "private": true,
-  "version": "0.4.45",
+  "version": "0.4.46",
   "description": "AI-assisted desktop literature reader and library manager.",
   "author": {
     "name": "PaperQuay Developers",
@@ -16,6 +16,10 @@
     "electron:dev": "node scripts/bundle-preload.cjs && node electron/dev.cjs",
     "mcp": "node bin/paperquay-mcp.cjs",
     "mcp:bundle": "node scripts/bundle-mcp.cjs",
+    "mcp:doctor": "node scripts/mcp-doctor.cjs",
+    "mcp:sync-config": "node scripts/sync-mcp-config.cjs",
+    "skills:sync": "node scripts/sync-skills.cjs",
+    "skills:check": "node scripts/sync-skills.cjs --check",
     "build": "node scripts/bundle-preload.cjs && npm run typecheck && vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.checkjs.json && tsc --noEmit -p tsconfig.tests.json && tsc --noEmit -p tsconfig.tests.mjs.json",
     "test": "node --test \"tests/*.test.ts\" \"tests/*.test.mjs\"",
