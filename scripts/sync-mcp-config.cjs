@@ -20,9 +20,13 @@ const { TOOLS } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
 
 function parseArgs(argv) {
   const options = { check: false, config: '' };
-  for (const arg of argv) {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
     if (arg === '--check') options.check = true;
-    else if (arg.startsWith('--config=')) options.config = arg.slice('--config='.length);
+    else if (arg === '--config' && argv[index + 1]) {
+      options.config = argv[index + 1];
+      index += 1;
+    } else if (arg.startsWith('--config=')) options.config = arg.slice('--config='.length);
   }
   return options;
 }

@@ -216,9 +216,9 @@ test('export_citations emits matching BibTeX, RIS and CSL-JSON', () => {
     assert.equal(bibtex.count, 2);
 
     const ris = service.exportCitations({ paperIds: ['p1', 'p2'], format: 'ris' });
-    assert.match(ris.text, /TY  - JOUR/);
-    assert.match(ris.text, /SP  - 100/);
-    assert.match(ris.text, /TY  - CONF/);
+    assert.match(ris.text, /TY {2}- JOUR/);
+    assert.match(ris.text, /SP {2}- 100/);
+    assert.match(ris.text, /TY {2}- CONF/);
 
     const csl = service.exportCitations({ paperIds: ['p2'], format: 'csl-json' });
     assert.equal(csl.entries?.[0]?.type ?? csl.text[0]?.type, 'paper-conference');

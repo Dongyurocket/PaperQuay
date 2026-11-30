@@ -22,9 +22,13 @@ const DOC_PATH = path.join(REPO_ROOT, 'docs/MCP_AGENT_INTEGRATION.md');
 
 function parseArgs(argv) {
   const options = { json: false, config: '' };
-  for (const arg of argv) {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
     if (arg === '--json') options.json = true;
-    else if (arg.startsWith('--config=')) options.config = arg.slice('--config='.length);
+    else if (arg === '--config' && argv[index + 1]) {
+      options.config = argv[index + 1];
+      index += 1;
+    } else if (arg.startsWith('--config=')) options.config = arg.slice('--config='.length);
   }
   return options;
 }

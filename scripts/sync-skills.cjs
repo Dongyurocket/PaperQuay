@@ -25,10 +25,14 @@ const PREFIX = 'paperquay-';
 
 function parseArgs(argv) {
   const options = { check: false, dryRun: false, target: '' };
-  for (const arg of argv) {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
     if (arg === '--check') options.check = true;
     else if (arg === '--dry-run') options.dryRun = true;
-    else if (arg.startsWith('--target=')) options.target = arg.slice('--target='.length);
+    else if (arg === '--target' && argv[index + 1]) {
+      options.target = argv[index + 1];
+      index += 1;
+    } else if (arg.startsWith('--target=')) options.target = arg.slice('--target='.length);
   }
   return options;
 }

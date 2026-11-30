@@ -287,8 +287,8 @@ afterPack
 
 注意：
 
-- `electron:build` 不会自动执行 `mcp:bundle`；改过 `bin/`、`electron/mcp/` 或工具后要手动重跑。
-- 当前 `packaging/mcp/bundle-manifest.json` 记录 0.4.43，而 `package.json` 是 0.4.46；不重跑 `npm run mcp:bundle`，`afterPack` 的版本与工具数审计会失败。
+- `electron/build.cjs` 会先调用 `bundlePreload()` 与 `bundleMcp()`，所以 `npm run electron:build` 和 CI 打包都会刷新 MCP bundle；只跑 `npm run build` 不会，改过 `bin/` 或 `electron/mcp/` 后需要单独 `npm run mcp:bundle`。
+- 当前工作区的 `packaging/mcp/bundle-manifest.json` 可能落后于 `package.json`；下次 `npm run electron:build` 会自动刷新，若只做 `npm run build` 后直接审计 bundle，会因版本或工具数不一致失败。
 - 安装版启动用应用可执行文件 + `ELECTRON_RUN_AS_NODE=1`；开发版用系统 `node`。`node:sqlite` 的运行时门槛是 22.13，`package.json` engines 是 ≥ 22.18。
 
 ## 8. 已知差异与注意事项
