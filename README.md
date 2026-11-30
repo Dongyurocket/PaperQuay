@@ -149,6 +149,12 @@ PaperQuay 内置 MCP stdio 服务，外部 Agent 可直接读取本地 SQLite。
 
 **接入方式**：安装包已内置 34 工具 MCP 服务，无需单独安装。安装版打开“设置 → MCP 服务”，复制 Proma、Claude 或 Codex 配置；它使用 `PaperQuay.exe` 和 `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`，无需另装 Node.js。源码用户使用 `node bin/paperquay-mcp.cjs`。
 
+**源码运行 MCP**（Node.js ≥ 22.13）：克隆仓库后，把下面的片段放进 Agent 配置，`--data-dir` 指向本机 PaperQuay 数据目录（未指定时服务会自动探测）：
+
+```json
+{"servers":{"paperquay":{"type":"stdio","command":"node","args":["<仓库>/bin/paperquay-mcp.cjs","--data-dir","<数据目录>"],"enabled":true}}}
+```
+
 仓库 [`skills/`](./skills) 提供五个配套 Skill，是唯一事实源：
 
 - `paperquay-knowledge-search`：证据检索。
