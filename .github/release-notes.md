@@ -1,41 +1,51 @@
 # PaperQuay v{{VERSION}}
 
-本版本新增识别结果手动编辑：可以修正 MinerU 的识别文本，也可以把页眉页脚、切片边界碎片、跨页重复块等多余内容从正文、翻译、摘要和检索中删除。
+本版本把 MCP 从「能查能写」补齐到「能先摸底、再精读、能导出引用」，并把配套 Skills 收敛为仓库单一事实源，更新后不再需要手工同步两份。
 
-此前 AI 重析只能整段接受或放弃，修复值只存在于阅读视图，摘要、RAG 索引和文库预览都看不到修正后的文本。本版本把编辑提升为按解析路径归档的「解析编辑」层，原始解析文件不改写，阅读、翻译、摘要、问答和索引共用同一份有效文本。
+## MCP：34 个工具（20 只读 + 14 写入）
 
-## 新增
+新增 6 个只读工具：
 
-- **编辑识别结果**：每个块的悬浮工具条和右键菜单新增「编辑」；对话框支持 Markdown 编辑与预览、恢复原始识别、删除此块。
-- **AI 结果可继续修改**：「AI 重析」并入同一对话框，AI 返回的结果会自动填入编辑区，可以继续删改后保存。
-- **删除多余块**：删除记录为可恢复的隐藏项，不移动原始解析文件；工具行「识别结果 N」可逐条恢复或全部恢复。
-- **统一生效范围**：编辑文本与隐藏状态应用到正文、目录、翻译、摘要、当前文献问答、文库页预览和 RAG 索引。
-- **表格可编辑**：表格块进入编辑器前会转成 GFM Markdown 表格，避免出现不可编辑的 HTML 或重复文本。
-- **持久化与失效**：编辑按解析路径保存到应用数据目录的 `parse-edits/`，由主进程原子写入并随 `.pqbackup` 备份；每条编辑带原始内容指纹，重新解析后内容变化会自动失效，不会错贴到新段落。旧版 `localStorage` 中的 AI 修复会在首次打开时自动迁移。
+- **`get_library_overview`**：一次拿到文献 / 收藏 / 未分类 / 附件数量、分类分布、最近入库、RAG 就绪与失败数、笔记统计。
+- **`get_paper_brief`**：单篇精读上下文，聚合元数据、附件与翻译版、索引状态、大纲前 30 节、最近批注、笔记统计与参考文献。
+- **`get_paper_outline`**：章节大纲，优先 MinerU 标题（兼容 `content_list_v2` 与 v1），缺失时回退 RAG `section_path`。
+- **`list_paper_references`**：某篇的参考文献，按 DOI / 标题标记是否已在本地文库。
+- **`export_citations`**：BibTeX / RIS / CSL-JSON，单次最多 50 篇，字段与桌面端导出一致。
+- **`list_annotations`**：PDF 高亮与区域批注，含页码、原文、批注、颜色与 bbox。
 
-## 注意
+`search_papers` 增加 `author`、`yearFrom` / `yearTo`、`ragEnabled`、`sort`、`offset`，响应增加 `matchedTotal` 与 `hasMore`。
 
-- 已经建立的 RAG 索引需要重新索引后才会包含编辑后的文本；删除的块在重新索引后不再出现在检索结果中。
-- 编辑只影响本机解析结果的有效视图，不写入 MinerU 的 `content_list`、`full.md` 或导出文件。
-- 被删除块所属的笔记锚点会保留，但阅读正文中不再显示该块。
+## Skills：五个，仓库单一事实源
+
+- `paperquay-knowledge-search`：文献、证据、大纲、批注与引用检索。
+- `paperquay-library-manage`：导入、分类、元数据与删除。
+- `paperquay-notes`：笔记与文件夹维护。
+- `paperquay-zotero-sync`：预检后选择性同步。
+- `paperquay-research-workflow`：从方向摸底到综述 / 写作素材的任务编排。
+
+外部用户从 GitHub 安装：
+
+```bash
+git clone --depth 1 https://github.com/Dongyurocket/PaperQuay.git
+node PaperQuay/scripts/sync-skills.cjs --target "<你的 Agent skills 目录>"
+```
+
+## 安装与接入
+
+- **应用**：从本 Release 下载 `PaperQuay-0.4.46-win-x64.exe` 安装。仅维护 Windows x64。
+- **MCP**：安装包已内置 34 工具服务，无需单独安装。打开「设置 → MCP 服务」，复制 Proma / Claude / Codex 配置即可；源码用户运行 `node bin/paperquay-mcp.cjs`。
+- **Skills**：按上面的 GitHub 命令复制到 Agent 的 skills 目录；`node PaperQuay/scripts/sync-skills.cjs --check --target ...` 可校验。
 
 ## 验证
 
-- `npm run typecheck`：六套 tsconfig 通过。
-- `npm run lint`：0 error / 206 warning。
-- `npm run build`：通过。
-- `npm test`：1,599 项，1,589 通过、10 跳过、0 失败。
-- 新增测试覆盖编辑文件读写、指纹失效、隐藏与恢复、表格 HTML 转 Markdown。
-
-## 本轮未验证
-
-- 当前自动化会话无法启动可见的 Electron 窗口（最小 Electron 脚本同样无窗口静默退出），因此未做安装版点选验收。建议安装后按下面顺序确认一次：
-  1. 右键一个段落 →「编辑」，改几个字并保存，正文立即更新；
-  2. 删除一个多余的页眉或碎片块，确认正文、目录和翻译中都不再出现；
-  3. 打开「识别结果」列表，恢复刚删除的块；
-  4. 重新索引后检索编辑过的文字，并确认已删除块的内容不再出现。
+- `npm run build`、`npm run typecheck`、`tsc -p tsconfig.checkjs.json`：通过。
+- `npm test`：1,606 项，1,596 通过、10 跳过、0 失败。
+- `npm run mcp:doctor`：7 PASS / 0 WARN / 0 FAIL（0.4.46、34 工具、文档计数一致、Skills 同步、配置描述一致）。
+- stdio 握手：`serverInfo.version = 0.4.46`，`tools/list` 返回 34 个工具。
+- 本机真实数据只读冒烟：196 篇文献、170 篇就绪索引；大纲在 MinerU 与 RAG 两种来源下均可用。
 
 ## 已知限制
 
 - 只发布和维护 Windows x64 安装包。
-- 高级引用模式（在先/衍生工作、时间线、连接、外部引文扩展）仍未包含。
+- 已建立的 RAG 索引需要重新索引后才会包含最新的识别编辑文本。
+- `get_paper_outline` 的完整性取决于 MinerU 标题层级；没有标题时回退到 RAG 章节路径，可能只有一级章节。

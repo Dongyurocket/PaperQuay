@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.4.43。更新日期：2026-11-26。
+> 适用版本：v0.4.46。更新日期：2026-11-30。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`）。Proma、Pi、Codex、Claude 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
 
@@ -15,13 +15,19 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 ## 工具一览
 
-共 28 个工具：14 个只读，14 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。
+共 34 个工具：20 个只读，14 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。
 
 ### 只读：文献、知识库与笔记检索
 
 | 工具 | 说明 | 主要参数 | 返回 |
 | :--- | :--- | :--- | :--- |
-| `search_papers` | 检索文献元数据 | `query`、`tag`、`categoryId`（非系统分类含后代）、`limit`（默认 10，上限 50） | 文献列表，含 `ragEnabled` |
+| `search_papers` | 检索文献元数据 | `query`、`tag`、`categoryId`（非系统分类含后代）、`author`、`yearFrom`/`yearTo`、`ragEnabled`、`sort`、`limit`（默认 10，上限 50）、`offset` | 文献列表，含 `ragEnabled`；另含 `matchedTotal`、`offset`、`hasMore` |
+| `get_library_overview` | 文库家底汇总 | `includeTags`、`recentLimit`、`topCategories` | 文献/收藏/未分类/附件数量、分类分布、最近入库、RAG 就绪与失败数、笔记统计、可选热门标签 |
+| `get_paper_brief` | 单篇精读上下文（复合） | `paperId`、`includeOutline`、`includeAnnotations`、`annotationLimit`、`referenceLimit` | 元数据摘要、附件与翻译版状态、索引状态、大纲前 30 节、最近批注、笔记统计、参考文献 |
+| `get_paper_outline` | 章节大纲 | `paperId`、`maxDepth`（默认 3） | 标题层级、页码、`blockId`；无 MinerU 标题时回退 RAG `section_path` |
+| `list_paper_references` | 某篇的参考文献 | `paperId`、`limit`（上限 200）、`offset`、`resolveInLibrary` | 序号、DOI、标题、作者、年份、期刊；`inLibrary`/`paperId` 标记库内匹配 |
+| `export_citations` | 导出引用 | `paperIds`（1–50）、`format`（`bibtex`/`ris`/`csl-json`）、`includeAbstract` | 格式化文本、条数与 `missingPaperIds` |
+| `list_annotations` | PDF 高亮与区域批注 | `paperId`、`type`（`all`/`highlight`/`area`）、`pageNumber`、`limit`、`offset` | 页码、原文、批注、颜色、bbox、笔记 ID |
 | `get_paper_details` | 读取单篇详情 | `paperId`（必填） | 完整元数据、摘要、笔记、AI 概览、分类 ID、`ragEnabled`、`attachments`（`kind: "pdf"` 为原版，`"translated-pdf"` 为唯一的翻译版） |
 | `list_categories` | 读取文库分类树 | 无 | 系统与用户分类、`parentId`、`sortOrder`、`paperCount`（含后代） |
 | `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId`、`limit`（默认 8，上限 30）、`mode` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`；另含 `retrievalMode`、`warning` |
@@ -110,6 +116,9 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 - [`paperquay-library-manage`](../skills/paperquay-library-manage/SKILL.md)：文库写入与分类管理
 - [`paperquay-notes`](../skills/paperquay-notes/SKILL.md)：笔记维护
 - [`paperquay-zotero-sync`](../skills/paperquay-zotero-sync/SKILL.md)：预检后选择性同步 Zotero
+- [`paperquay-research-workflow`](../skills/paperquay-research-workflow/SKILL.md)：任务级科研流程（摸底 → 精读 → 卡片 → 引用链 → 输出）
+
+`skills/` 是唯一事实源。改完运行 `npm run skills:sync` 同步到 Agent 工作区，`npm run mcp:doctor` 校验同步状态、工具数、文档计数与配置描述。
 
 Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文为准。
 
@@ -148,7 +157,7 @@ Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文�
 }
 ```
 
-路径以设置页或实际安装目录为准。也可以用 Node.js 22.5 或更高版本直接执行同一个 `server.cjs`（服务依赖 `node:sqlite`）。
+路径以设置页或实际安装目录为准。也可以用 Node.js 22.13 或更高版本直接执行同一个 `server.cjs`（服务依赖 `node:sqlite`）。
 
 其他客户端的格式：
 
@@ -168,7 +177,7 @@ env = { ELECTRON_RUN_AS_NODE = "1" }
 
 ### 开发模式
 
-从源码运行时入口是 `bin/paperquay-mcp.cjs`，用系统 Node.js（22.5 或更高）启动，也可以执行 `npm run mcp`。配置格式同上，把 `command` 改为 `node`、`args` 第一项改为 `<仓库路径>/bin/paperquay-mcp.cjs`，并去掉 `env`。开发模式下设置页生成的片段也是这种形式。
+从源码运行时入口是 `bin/paperquay-mcp.cjs`，用系统 Node.js（22.13 或更高）启动，也可以执行 `npm run mcp`。配置格式同上，把 `command` 改为 `node`、`args` 第一项改为 `<仓库路径>/bin/paperquay-mcp.cjs`，并去掉 `env`。开发模式下设置页生成的片段也是这种形式。
 
 ## 数据目录
 

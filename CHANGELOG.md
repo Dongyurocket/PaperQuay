@@ -4,6 +4,31 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.4.46] - 2026-11-30
+
+本版本把 MCP 从「能查能写」补齐到「能先摸底、再精读、能导出引用」，并把配套 Skill 收敛为仓库单一事实源，减少版本更新后的手工同步。
+
+### 新增
+
+- **MCP 只读工具 6 个**：`get_library_overview`（文库家底）、`get_paper_brief`（单篇精读上下文，一次替代多次往返）、`get_paper_outline`（MinerU 标题优先，缺失时回退 RAG `section_path`）、`list_paper_references`（参考文献并标记库内匹配）、`export_citations`（BibTeX / RIS / CSL-JSON，单次 50 篇）、`list_annotations`（PDF 高亮与区域批注）。
+- **`search_papers` 过滤与分页**：新增 `author`、`yearFrom`/`yearTo`、`ragEnabled`、`sort`（default/recent/year/title）、`offset`，响应增加 `matchedTotal` 与 `hasMore`。
+- **`npm run mcp:doctor`**：检查 Node 版本、服务版本、工具数、文档计数、数据目录与索引、Skill 同步状态、MCP 配置描述。
+- **`npm run skills:sync` / `skills:check`**：把 `skills/` 同步到 Agent 工作区并写入版本元数据，`--check` 用于发布前校验。
+- **`npm run mcp:sync-config`**：只更新 MCP 配置里 `paperquay` 的 description（版本 + 工具数），写前自动备份。
+- **Skill**：新增 `paperquay-research-workflow`（摸底 → 选读 → 卡片 → 引用链 → 输出）；原有四个 Skill 更新工具清单与入口说明。
+
+### 改进
+
+- `skills/` 改为唯一事实源，仓库内容由中文详细版统一；Agent 工作区通过同步脚本更新，不再手工维护两份。
+- `tests/paperquaySkills.test.ts` 校验 Skill 中引用的每个工具都已注册、文档覆盖全部工具；`mcpContract` 工具数改为 34。
+
+### 验证
+
+- `npm run typecheck`：六套 tsconfig 通过。
+- `tsc --noEmit -p tsconfig.checkjs.json`：通过（新增 `electron/mcp/citationFormat.cjs` 纳入检查）。
+- `npm test`：1,606 项，1,596 通过、10 跳过、0 失败。
+- `npm run mcp:doctor`：PASS 版本 0.4.46 / 34 工具；数据目录 `%APPDATA%\PaperQuay\PaperQuay` 可读。
+
 ## [0.4.45] - 2026-11-27
 
 本版本新增识别结果手动编辑：可以修正 MinerU 的识别文本，也可以把页眉页脚、切片边界碎片、跨页重复块等多余内容从正文、翻译、摘要和检索中删除。

@@ -50,6 +50,32 @@ const TOOLS = [
           description: 'Maximum number of papers to return (default 10, max 50).',
           default: 10,
         },
+        offset: {
+          type: 'integer',
+          description: 'Offset for paging through matches (default 0). Response includes matchedTotal and hasMore.',
+          default: 0,
+        },
+        author: {
+          type: 'string',
+          description: 'Filter by author name (case-insensitive substring).',
+        },
+        yearFrom: {
+          type: 'integer',
+          description: 'Only papers published in this year or later.',
+        },
+        yearTo: {
+          type: 'integer',
+          description: 'Only papers published in this year or earlier.',
+        },
+        ragEnabled: {
+          type: 'boolean',
+          description: 'true only papers in the local RAG index; false only papers excluded from it.',
+        },
+        sort: {
+          type: 'string',
+          enum: ['default', 'recent', 'year', 'title'],
+          description: 'Sort order: default (library order), recent (import time), year (newest first), title (A-Z).',
+        },
       },
     },
   },
@@ -504,6 +530,166 @@ const TOOLS = [
     },
   },
   {
+    name: 'get_library_overview',
+    description:
+      'Summarize the whole PaperQuay library in one call: paper counts, favorites, uncategorized records, attachments, top categories, recent imports, RAG index health, and note counts. Use it before broad searches to see what exists.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeTags: {
+          type: 'boolean',
+          description: 'Include the top 20 tags by usage.',
+          default: false,
+        },
+        recentLimit: {
+          type: 'integer',
+          description: 'Number of recently imported papers to return (default 5, max 20).',
+          default: 5,
+        },
+        topCategories: {
+          type: 'integer',
+          description: 'Number of categories to return, ordered by paper count (default 10, max 50).',
+          default: 10,
+        },
+      },
+    },
+  },
+  {
+    name: 'get_paper_brief',
+    description:
+      'One-call deep-reading context for one paper: metadata, attachments and translated PDF state, RAG index state, outline (first 30 sections), recent annotations, note counts, and references. Use it instead of separate get_paper_details / get_paper_outline / list_annotations calls before reading or writing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
+        includeOutline: {
+          type: 'boolean',
+          description: 'Include the section outline (MinerU headings, RAG section paths as fallback).',
+          default: true,
+        },
+        includeAnnotations: {
+          type: 'boolean',
+          description: 'Include recent PDF highlights and area annotations.',
+          default: true,
+        },
+        annotationLimit: {
+          type: 'integer',
+          description: 'Maximum annotations to include (default 5, max 20).',
+          default: 5,
+        },
+        referenceLimit: {
+          type: 'integer',
+          description: 'Maximum references to include (default 10, max 50).',
+          default: 10,
+        },
+      },
+      required: ['paperId'],
+    },
+  },
+  {
+    name: 'get_paper_outline',
+    description:
+      'Read a paper section outline with heading level, page index and MinerU blockId. Prefer MinerU heading blocks; when none exist, aggregate indexed chunk section paths. Use it to choose sections before read_paper_content instead of paging through the whole document.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
+        maxDepth: {
+          type: 'integer',
+          description: 'Maximum heading depth to return (default 3, max 6).',
+          default: 3,
+        },
+      },
+      required: ['paperId'],
+    },
+  },
+  {
+    name: 'list_paper_references',
+    description:
+      'List the references of one paper from PaperQuay paper_references, ordered by sequence, and mark which entries already exist in the local library by DOI or title. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
+        limit: {
+          type: 'integer',
+          description: 'Maximum references to return (default 50, max 200).',
+          default: 50,
+        },
+        offset: {
+          type: 'integer',
+          description: 'Offset for paging through long reference lists.',
+          default: 0,
+        },
+        resolveInLibrary: {
+          type: 'boolean',
+          description: 'Match each reference against the local library by DOI or title and return inLibrary/paperId.',
+          default: true,
+        },
+      },
+      required: ['paperId'],
+    },
+  },
+  {
+    name: 'export_citations',
+    description:
+      'Export citations for up to 50 papers as BibTeX, RIS, or CSL-JSON. Field mapping matches the desktop export (citation keys, entry types, author and page formatting). Read-only; returns the formatted text plus missing paper IDs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Paper IDs to export (1-50).',
+        },
+        format: {
+          type: 'string',
+          enum: ['bibtex', 'ris', 'csl-json'],
+          description: 'Output format (default bibtex).',
+          default: 'bibtex',
+        },
+        includeAbstract: {
+          type: 'boolean',
+          description: 'Include abstracts in BibTeX output.',
+          default: true,
+        },
+      },
+      required: ['paperIds'],
+    },
+  },
+  {
+    name: 'list_annotations',
+    description:
+      'List PDF highlights and area annotations of one paper, ordered by page, with excerpt, comment, color, bbox, page number and note ID. Read-only; use it when the answer depends on what the user marked while reading.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
+        type: {
+          type: 'string',
+          enum: ['all', 'highlight', 'area'],
+          description: 'Annotation type filter (default all).',
+          default: 'all',
+        },
+        pageNumber: {
+          type: 'integer',
+          description: 'Optional 1-based PDF page number.',
+        },
+        limit: {
+          type: 'integer',
+          description: 'Maximum annotations to return (default 50, max 100).',
+          default: 50,
+        },
+        offset: {
+          type: 'integer',
+          description: 'Offset for paging through annotations.',
+          default: 0,
+        },
+      },
+      required: ['paperId'],
+    },
+  },
+  {
     name: 'list_categories',
     description:
       'List all PaperQuay library categories (system and user) with parent/child structure and paper counts. Read-only. Use it to discover categoryId values for import_pdfs, manage_category, set_paper_categories, and the search_papers categoryId filter.',
@@ -739,6 +925,12 @@ const TOOLS = [
 function createToolHandlers(service) {
   return {
     search_papers: (args) => service.searchPapers(args),
+    get_library_overview: (args) => service.getLibraryOverview(args),
+    get_paper_brief: (args) => service.getPaperBrief(args),
+    get_paper_outline: (args) => service.getPaperOutline(args),
+    list_paper_references: (args) => service.listPaperReferences(args),
+    export_citations: (args) => service.exportCitations(args),
+    list_annotations: (args) => service.listAnnotations(args),
     get_paper_details: (args) => service.getPaperDetails(args),
     search_knowledge_base: (args) => service.searchKnowledgeBase(args),
     read_paper_content: (args) => service.readPaperContent(args),

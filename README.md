@@ -136,9 +136,9 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## MCP 与外部 Agent
 
-PaperQuay 内置 MCP stdio 服务，外部 Agent 可直接读取本地 SQLite。当前提供 28 个工具。
+PaperQuay 内置 MCP stdio 服务，外部 Agent 可直接读取本地 SQLite。当前提供 34 个工具（只读 20、写入 14）。
 
-- **只读检索**：`search_papers`、`get_paper_details`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
+- **只读检索**：`get_library_overview`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_paper_outline`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_paper_references`、`export_citations`、`list_annotations`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
 - **Zotero**：`zotero_list_collections`、`zotero_search_items`、`zotero_preview_sync`、`paperquay_sync_from_zotero`
 - **文库写入**：`import_pdfs`、`manage_category`、`set_paper_categories`、`update_paper`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`
 - **笔记维护**：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`
@@ -147,14 +147,29 @@ PaperQuay 内置 MCP stdio 服务，外部 Agent 可直接读取本地 SQLite。
 
 `PAPERQUAY_MCP_WRITE=off` 可全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 可禁用向量检索的网络请求。
 
-**接入方式**：安装版打开“设置 → MCP 服务”，复制 Proma、Claude 或 Codex 配置。安装版使用 `PaperQuay.exe` 和 `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`，无需另装 Node.js。开发模式使用 `node bin/paperquay-mcp.cjs`。
+**接入方式**：安装包已内置 34 工具 MCP 服务，无需单独安装。安装版打开“设置 → MCP 服务”，复制 Proma、Claude 或 Codex 配置；它使用 `PaperQuay.exe` 和 `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`，无需另装 Node.js。源码用户使用 `node bin/paperquay-mcp.cjs`。
 
-仓库 [`skills/`](./skills) 提供四个配套 Skill：
+仓库 [`skills/`](./skills) 提供五个配套 Skill，是唯一事实源：
 
 - `paperquay-knowledge-search`：证据检索。
 - `paperquay-notes`：笔记维护。
 - `paperquay-zotero-sync`：预检后同步。
 - `paperquay-library-manage`：文库写入。
+- `paperquay-research-workflow`：任务级科研流程。
+
+### 从 GitHub 安装 Skills
+
+Skills 不随 MCP 自动安装，需要复制到所用 Agent 的 skills 目录。仓库是唯一事实源：
+
+```bash
+git clone --depth 1 https://github.com/Dongyurocket/PaperQuay.git
+node PaperQuay/scripts/sync-skills.cjs --target "<Agent skills 目录>"
+node PaperQuay/scripts/sync-skills.cjs --check --target "<Agent skills 目录>"
+```
+
+常见目录：Proma 为工作区的 `skills/`；Claude Code 为 `~/.claude/skills`；其他 Agent 以其文档为准。安装器只复制 `paperquay-*` 目录并写入 `paperquay-skill.json` 版本元数据，不会改动目标里的其他 Skill。
+
+维护仓库内的 Skill 时运行 `npm run skills:sync`；`npm run mcp:doctor` 检查版本、工具数、文档计数、数据目录与配置描述。
 
 参数、客户端配置和检索模式见 [MCP 接入指南](./docs/MCP_AGENT_INTEGRATION.md)。
 

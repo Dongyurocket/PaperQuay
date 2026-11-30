@@ -492,6 +492,139 @@ function getTableColumns(db, tableName) {
   }
 }
 
+function boundedInt(value, fallback, min, max) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
+function blockHeadingLevel(block) {
+  const content = block?.content && typeof block.content === 'object' ? block.content : {};
+  const candidates = [content.text_level, content.level, block?.text_level, block?.level];
+  for (const candidate of candidates) {
+    const level = Number(candidate);
+    if (Number.isFinite(level) && level > 0) return Math.min(Math.round(level), 6);
+  }
+  return null;
+}
+
+function blockHeadingText(block) {
+  const content = block?.content && typeof block.content === 'object' ? block.content : {};
+  // content_list_v2 的标题放在 content.title_content[]，元素可能是字符串或 {content}。
+  if (Array.isArray(content.title_content)) {
+    const joined = content.title_content
+      .map((item) => (typeof item === 'string' ? item : item?.content))
+      .filter((item) => typeof item === 'string' && item.trim())
+      .join(' ')
+      .trim();
+    if (joined) return joined;
+  }
+  for (const candidate of [content.text, content.title, block?.text, block?.title]) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return '';
+}
+
+/**
+ * 从 MinerU 缓存提取章节标题（content_list / content_list_v2 / middle.json）。
+ * 返回第一个命中标题的缓存，避免同一篇文档多份缓存重复输出。
+ */
+function collectMineruOutline({ cacheRoot, paperId, paperTitle, maxDepth }) {
+  const candidateCaches = [];
+  const seenDirectories = new Set();
+
+  for (const item of [
+    { workspaceId: `native-library:${paperId}`, itemKey: paperId, title: paperTitle },
+    { workspaceId: paperId, itemKey: paperId, title: paperTitle },
+  ]) {
+    for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
+      if (seenDirectories.has(cachePaths.directory)) continue;
+      seenDirectories.add(cachePaths.directory);
+      candidateCaches.push(cachePaths);
+    }
+  }
+
+  for (const cachePaths of candidateCaches) {
+    for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      } catch {
+        continue;
+      }
+
+      const sections = [];
+      const pushHeading = (block, pageIndex, blockIndex, nested) => {
+        if (!block || typeof block !== 'object') return;
+        const level = blockHeadingLevel(block);
+        // content_list_v2 用 type=title；content_list v1 用 type=text + text_level。
+        const isHeading = block.type === 'title' || (block.type === 'text' && level !== null);
+        if (!isHeading) return;
+        const title = blockHeadingText(block);
+        if (!title) return;
+        const effectiveLevel = level ?? 1;
+        if (effectiveLevel > maxDepth) return;
+        sections.push({
+          level: effectiveLevel,
+          title: title.slice(0, 300),
+          pageIndex,
+          blockId: `page-${pageIndex + 1}-block-${blockIndex + 1}`,
+          ...(nested ? { nested: true } : {}),
+        });
+      };
+
+      if (Array.isArray(parsed)) {
+        const pageCounters = new Map();
+        parsed.forEach((entry, outerIndex) => {
+          if (Array.isArray(entry)) {
+            entry.forEach((block, blockIndex) => pushHeading(block, outerIndex, blockIndex, false));
+            return;
+          }
+          if (!entry || typeof entry !== 'object') return;
+          const rawPage = Number(entry.page_idx);
+          const pageIndex = Number.isFinite(rawPage) && rawPage >= 0 ? Math.floor(rawPage) : outerIndex;
+          // content_list_v2 的顶层元素是「页对象」：{0: block, 1: block, ...}。
+          if (!('type' in entry)) {
+            Object.values(entry).forEach((block, blockIndex) => {
+              if (Array.isArray(block)) block.forEach((item, index) => pushHeading(item, pageIndex, index, false));
+              else pushHeading(block, pageIndex, blockIndex, false);
+            });
+            return;
+          }
+          const blockIndex = pageCounters.get(pageIndex) ?? 0;
+          pageCounters.set(pageIndex, blockIndex + 1);
+          pushHeading(entry, pageIndex, blockIndex, false);
+        });
+      } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.pdf_info)) {
+        parsed.pdf_info.forEach((pageInfo, outerIndex) => {
+          if (!pageInfo || typeof pageInfo !== 'object') return;
+          const rawPage = Number(pageInfo.page_idx);
+          const pageIndex = Number.isFinite(rawPage) && rawPage >= 0 ? Math.floor(rawPage) : outerIndex;
+          const paraBlocks = Array.isArray(pageInfo.para_blocks) ? pageInfo.para_blocks : [];
+          paraBlocks.forEach((block, blockIndex) => {
+            pushHeading(block, pageIndex, blockIndex, false);
+            const nestedBlocks = Array.isArray(block?.blocks) ? block.blocks : [];
+            nestedBlocks.forEach((nested) => pushHeading(nested, pageIndex, blockIndex, true));
+          });
+        });
+      }
+
+      if (sections.length > 0) {
+        // 封面与正文首页常出现同名大标题，去掉相邻重复项，保留首次出现。
+        const deduped = [];
+        for (const section of sections) {
+          const previous = deduped[deduped.length - 1];
+          if (previous && previous.title === section.title && previous.level === section.level) continue;
+          deduped.push(section);
+        }
+        return { sections: deduped, cacheDir: cachePaths.directory, sourceFile: path.basename(jsonPath) };
+      }
+    }
+  }
+
+  return { sections: [], cacheDir: '', sourceFile: '' };
+}
+
 // ---- 向量混合检索（与桌面端 ragStore.cjs 的混合检索逻辑对齐） ----
 
 // ---- 写工具运行护栏 ----
@@ -640,7 +773,18 @@ class PaperQuayKnowledgeService {
     }
   }
 
-  searchPapers({ query = '', tag = '', categoryId = '', limit = 10 } = {}) {
+  searchPapers({
+    query = '',
+    tag = '',
+    categoryId = '',
+    limit = 10,
+    offset = 0,
+    author = '',
+    yearFrom = null,
+    yearTo = null,
+    ragEnabled = null,
+    sort = '',
+  } = {}) {
     const db = this.getLibraryDb();
     if (!db) {
       return {
@@ -701,6 +845,32 @@ class PaperQuayKnowledgeService {
 
       const titleZhMatch = paperCols.has('title_zh') ? "OR lower(COALESCE(p.title_zh, '')) LIKE ?" : '';
 
+      const cleanAuthor = cleanString(author).toLowerCase();
+      if (cleanAuthor) {
+        conditions.push(`p.id IN (SELECT paper_id FROM authors WHERE lower(name) LIKE ?)`);
+        params.push(`%${cleanAuthor}%`);
+      }
+
+      const parsedYearFrom = Number(yearFrom);
+      if (Number.isFinite(parsedYearFrom) && parsedYearFrom > 0) {
+        conditions.push(`CAST(p.year AS INTEGER) >= ?`);
+        params.push(Math.floor(parsedYearFrom));
+      }
+      const parsedYearTo = Number(yearTo);
+      if (Number.isFinite(parsedYearTo) && parsedYearTo > 0) {
+        conditions.push(`CAST(p.year AS INTEGER) <= ?`);
+        params.push(Math.floor(parsedYearTo));
+      }
+
+      if (ragEnabled === true || ragEnabled === false) {
+        if (paperCols.has('rag_enabled')) {
+          conditions.push(ragEnabled ? 'p.rag_enabled != 0' : 'p.rag_enabled = 0');
+        } else if (ragEnabled === false) {
+          // 旧库没有 rag_enabled 列时，全部文献默认参与索引。
+          conditions.push('1 = 0');
+        }
+      }
+
       if (cleanQuery) {
         conditions.push(`(
           lower(p.title) LIKE ?
@@ -719,6 +889,18 @@ class PaperQuayKnowledgeService {
       }
 
       const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+      // 分页前先数总匹配数，count 复用过滤参数（不含 limit/offset）。
+      const matchCount = conditions.length > 0
+        ? Number(db.prepare(`SELECT COUNT(*) AS n FROM papers p ${whereClause}`).get(...params)?.n) || 0
+        : Number(db.prepare('SELECT COUNT(*) AS n FROM papers').get()?.n) || 0;
+      const safeOffset = boundedInt(offset, 0, 0, 100000);
+      const orderBy = sort === 'recent'
+        ? `${paperCols.has('imported_at') ? 'p.imported_at' : 'p.updated_at'} DESC, p.title`
+        : sort === 'year'
+          ? 'CAST(p.year AS INTEGER) DESC, p.title'
+          : sort === 'title'
+            ? 'lower(p.title)'
+            : 'p.sort_order, p.updated_at DESC';
       const titleZhSelect = paperCols.has('title_zh') ? 'p.title_zh AS titleZh,' : 'NULL AS titleZh,';
       const itemTypeSelect = paperCols.has('item_type') ? 'p.item_type AS itemType,' : "'journalArticle' AS itemType,";
       const ragEnabledSelect = paperCols.has('rag_enabled') ? 'p.rag_enabled AS ragEnabled,' : '1 AS ragEnabled,';
@@ -740,11 +922,11 @@ class PaperQuayKnowledgeService {
           p.updated_at AS updatedAt
         FROM papers p
         ${whereClause}
-        ORDER BY p.sort_order, p.updated_at DESC
-        LIMIT ?
+        ORDER BY ${orderBy}
+        LIMIT ? OFFSET ?
       `;
 
-      params.push(safeLimit);
+      params.push(safeLimit, safeOffset);
       const rows = db.prepare(sql).all(...params);
 
       const paperIds = rows.map((r) => r.id);
@@ -788,10 +970,555 @@ class PaperQuayKnowledgeService {
         updatedAt: Number(row.updatedAt) || 0,
       }));
 
-      return { papers, total: papers.length };
+      return {
+        papers,
+        total: papers.length,
+        matchedTotal: matchCount,
+        offset: safeOffset,
+        hasMore: safeOffset + papers.length < matchCount,
+      };
     } finally {
       db.close();
     }
+  }
+
+  /** 文库家底：文献、分类、附件、索引与笔记的汇总统计。 */
+  getLibraryOverview({ includeTags = false, recentLimit = 5, topCategories = 10 } = {}) {
+    const db = this.getLibraryDb();
+    if (!db) {
+      return {
+        available: false,
+        message: `Library database not found at: ${this.appPaths.libraryDatabasePath}`,
+      };
+    }
+
+    try {
+      const paperCols = getTableColumns(db, 'papers');
+      if (paperCols.size === 0) {
+        return { available: false, message: 'The library database has no papers table yet.' };
+      }
+      const safeRecent = boundedInt(recentLimit, 5, 1, 20);
+      const safeCategories = boundedInt(topCategories, 10, 1, 50);
+
+      const totalPapers = Number(db.prepare('SELECT COUNT(*) AS n FROM papers').get()?.n) || 0;
+      const ragDisabled = paperCols.has('rag_enabled')
+        ? Number(db.prepare('SELECT COUNT(*) AS n FROM papers WHERE rag_enabled = 0').get()?.n) || 0
+        : 0;
+      const favorites = paperCols.has('is_favorite')
+        ? Number(db.prepare('SELECT COUNT(*) AS n FROM papers WHERE is_favorite = 1').get()?.n) || 0
+        : 0;
+
+      let pdfCount = 0;
+      let translatedPdfCount = 0;
+      let missingAttachmentCount = 0;
+      if (getTableColumns(db, 'attachments').size > 0) {
+        pdfCount = Number(db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE kind = 'pdf'").get()?.n) || 0;
+        translatedPdfCount = Number(db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE kind = 'translated-pdf'").get()?.n) || 0;
+        missingAttachmentCount = Number(db.prepare('SELECT COUNT(*) AS n FROM attachments WHERE missing = 1').get()?.n) || 0;
+      }
+
+      const uncategorized = Number(db.prepare(`
+        SELECT COUNT(*) AS n FROM papers p
+        WHERE NOT EXISTS (SELECT 1 FROM paper_categories pc WHERE pc.paper_id = p.id)
+      `).get()?.n) || 0;
+
+      const categories = getTableColumns(db, 'categories').size > 0
+        ? db.prepare(`
+            SELECT c.id, c.name, ${getTableColumns(db, 'categories').has('parent_id') ? 'c.parent_id' : 'NULL'} AS parentId,
+              COUNT(pc.paper_id) AS count
+            FROM categories c
+            LEFT JOIN paper_categories pc ON pc.category_id = c.id
+            GROUP BY c.id
+            ORDER BY count DESC, c.name
+            LIMIT ?
+          `).all(safeCategories).map((row) => ({
+            id: row.id,
+            name: row.name,
+            parentId: row.parentId || null,
+            count: Number(row.count) || 0,
+          }))
+        : [];
+
+      const recentPapers = db.prepare(`
+        SELECT id, title, year, publication, ${paperCols.has('imported_at') ? 'imported_at' : 'updated_at'} AS importedAt
+        FROM papers
+        ORDER BY ${paperCols.has('imported_at') ? 'imported_at' : 'updated_at'} DESC
+        LIMIT ?
+      `).all(safeRecent).map((row) => ({
+        paperId: row.id,
+        title: row.title,
+        year: row.year || null,
+        publication: row.publication || null,
+        importedAt: Number(row.importedAt) || 0,
+      }));
+
+      const tags = includeTags && getTableColumns(db, 'tags').size > 0
+        ? db.prepare(`
+            SELECT name, COUNT(*) AS count FROM tags
+            GROUP BY lower(name)
+            ORDER BY count DESC, name
+            LIMIT 20
+          `).all().map((row) => ({ name: row.name, count: Number(row.count) || 0 }))
+        : undefined;
+
+      return {
+        available: true,
+        library: {
+          totalPapers,
+          favorites,
+          uncategorized,
+          pdfCount,
+          translatedPdfCount,
+          missingAttachmentCount,
+          ragDisabledPapers: ragDisabled,
+        },
+        categories,
+        recentPapers,
+        ...(tags ? { tags } : {}),
+        ...this.getKnowledgeBaseStats(),
+        ...this.getNotesStats(),
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  getKnowledgeBaseStats() {
+    const ragDb = this.getRagDb();
+    if (!ragDb) return { knowledgeBase: { available: false } };
+    try {
+      const indexCols = getTableColumns(ragDb, 'rag_indexes');
+      if (indexCols.size === 0) return { knowledgeBase: { available: false } };
+      const statusSelect = indexCols.has('status') ? 'status' : "'ready'";
+      const ready = Number(ragDb.prepare(`
+        SELECT COUNT(DISTINCT document_key) AS n FROM rag_indexes WHERE ${statusSelect} = 'ready' AND source_type != 'note'
+      `).get()?.n) || 0;
+      const failed = indexCols.has('status')
+        ? Number(ragDb.prepare("SELECT COUNT(DISTINCT document_key) AS n FROM rag_indexes WHERE status = 'failed' AND source_type != 'note'").get()?.n) || 0
+        : 0;
+      const pending = indexCols.has('status')
+        ? Number(ragDb.prepare("SELECT COUNT(DISTINCT document_key) AS n FROM rag_indexes WHERE status = 'pending' AND source_type != 'note'").get()?.n) || 0
+        : 0;
+      const chunks = getTableColumns(ragDb, 'rag_chunks').size > 0
+        ? Number(ragDb.prepare("SELECT COUNT(*) AS n FROM rag_chunks WHERE source_type != 'note'").get()?.n) || 0
+        : 0;
+      return { knowledgeBase: { available: true, readyIndexes: ready, failedIndexes: failed, pendingIndexes: pending, chunks } };
+    } finally {
+      ragDb.close();
+    }
+  }
+
+  getNotesStats() {
+    const notesDb = this.getNotesDb();
+    if (!notesDb) return { notes: { available: false } };
+    try {
+      if (getTableColumns(notesDb, 'notes').size === 0) return { notes: { available: false } };
+      const rows = notesDb.prepare(`
+        SELECT type, COUNT(*) AS n FROM notes WHERE deleted_at IS NULL GROUP BY type
+      `).all();
+      const byType = {};
+      let total = 0;
+      for (const row of rows) {
+        byType[row.type] = Number(row.n) || 0;
+        total += Number(row.n) || 0;
+      }
+      return { notes: { available: true, total, byType } };
+    } finally {
+      notesDb.close();
+    }
+  }
+
+  /**
+   * 章节大纲：优先 MinerU 标题块，缺省时回退到 RAG 的 section_path 聚合。
+   * 返回的 blockId 与 read_paper_figure 使用同一规则。
+   */
+  getPaperOutline({ paperId = '', maxDepth = 3 } = {}) {
+    const id = cleanString(paperId);
+    if (!id) throw new Error('paperId is required');
+    const details = this.getPaperDetails({ paperId: id });
+    if (!details) throw new Error(`Paper does not exist: ${id}`);
+    const depth = boundedInt(maxDepth, 3, 1, 6);
+
+    const mineru = collectMineruOutline({
+      cacheRoot: this.resolveMineruCacheDir(),
+      paperId: id,
+      paperTitle: details.title,
+      maxDepth: depth,
+    });
+
+    if (mineru.sections.length > 0) {
+      return {
+        paperId: id,
+        paperTitle: details.title,
+        source: 'mineru',
+        sourceFile: mineru.sourceFile,
+        sections: mineru.sections,
+        total: mineru.sections.length,
+      };
+    }
+
+    const ragDb = this.getRagDb();
+    if (ragDb) {
+      try {
+        if (getTableColumns(ragDb, 'rag_chunks').has('section_path')) {
+          const rows = ragDb.prepare(`
+            SELECT section_path AS sectionPath,
+              MIN(page_index) AS pageIndex,
+              MIN(chunk_index) AS firstChunk,
+              COUNT(*) AS chunkCount
+            FROM rag_chunks
+            WHERE document_key = ? AND source_type != 'note'
+              AND section_path IS NOT NULL AND length(trim(section_path)) > 0
+            GROUP BY section_path
+            ORDER BY firstChunk
+            LIMIT 300
+          `).all(id);
+          const sections = rows.map((row, index) => {
+            const pathValue = String(row.sectionPath || '');
+            const parts = pathValue.split('>').map((part) => part.trim()).filter(Boolean);
+            return {
+              index,
+              level: Math.max(1, parts.length),
+              title: parts[parts.length - 1] || pathValue,
+              sectionPath: pathValue,
+              pageIndex: row.pageIndex === null ? null : Number(row.pageIndex),
+              chunkCount: Number(row.chunkCount) || 0,
+            };
+          }).filter((section) => section.level <= depth);
+          if (sections.length > 0) {
+            return {
+              paperId: id,
+              paperTitle: details.title,
+              source: 'rag',
+              sections,
+              total: sections.length,
+              note: 'No MinerU heading blocks were found; sections are aggregated from indexed chunk section paths.',
+            };
+          }
+        }
+      } finally {
+        ragDb.close();
+      }
+    }
+
+    return {
+      paperId: id,
+      paperTitle: details.title,
+      source: 'none',
+      sections: [],
+      total: 0,
+      message: 'No parsed headings were found. Parse the PDF in PaperQuay first, or read content page by page with read_paper_content.',
+    };
+  }
+
+  /** 某篇文献的参考文献列表（paper_references），可标记哪些已在文库内。 */
+  listPaperReferences({ paperId = '', limit = 50, offset = 0, resolveInLibrary = true } = {}) {
+    const id = cleanString(paperId);
+    if (!id) throw new Error('paperId is required');
+    const safeLimit = boundedInt(limit, 50, 1, 200);
+    const safeOffset = boundedInt(offset, 0, 0, 100000);
+    const db = this.getLibraryDb();
+    if (!db) throw new Error(`Library database not found at: ${this.appPaths.libraryDatabasePath}`);
+
+    try {
+      if (getTableColumns(db, 'paper_references').size === 0) {
+        return { paperId: id, references: [], total: 0, message: 'This library has no paper_references table.' };
+      }
+      const total = Number(db.prepare('SELECT COUNT(*) AS n FROM paper_references WHERE paper_id = ?').get(id)?.n) || 0;
+      const rows = db.prepare(`
+        SELECT seq, doi, title, authors, year, journal, volume, issue, pages, unstructured, fetched_at AS fetchedAt
+        FROM paper_references
+        WHERE paper_id = ?
+        ORDER BY seq
+        LIMIT ? OFFSET ?
+      `).all(id, safeLimit, safeOffset);
+
+      let libraryMatches = new Map();
+      if (resolveInLibrary && rows.length > 0) {
+        const dois = [...new Set(rows.map((row) => cleanString(row.doi).toLowerCase()).filter(Boolean))];
+        const titles = [...new Set(rows.map((row) => cleanString(row.title).toLowerCase()).filter(Boolean))];
+        if (dois.length > 0 || titles.length > 0) {
+          const conditions = [];
+          const params = [];
+          if (dois.length > 0) {
+            conditions.push(`lower(COALESCE(doi, '')) IN (${dois.map(() => '?').join(', ')})`);
+            params.push(...dois);
+          }
+          if (titles.length > 0) {
+            conditions.push(`lower(COALESCE(title, '')) IN (${titles.map(() => '?').join(', ')})`);
+            params.push(...titles);
+          }
+          const matches = db.prepare(`
+            SELECT id, lower(COALESCE(doi, '')) AS doi, lower(COALESCE(title, '')) AS title
+            FROM papers WHERE ${conditions.join(' OR ')}
+          `).all(...params);
+          for (const match of matches) {
+            if (match.doi) libraryMatches.set(`doi:${match.doi}`, match.id);
+            if (match.title) libraryMatches.set(`title:${match.title}`, match.id);
+          }
+        }
+      }
+
+      const references = rows.map((row) => {
+        const doi = cleanString(row.doi).toLowerCase();
+        const title = cleanString(row.title).toLowerCase();
+        const matchedPaperId = (doi && libraryMatches.get(`doi:${doi}`))
+          || (title && libraryMatches.get(`title:${title}`))
+          || null;
+        return {
+          seq: Number(row.seq) || 0,
+          doi: row.doi || null,
+          title: row.title || null,
+          authors: row.authors || null,
+          year: row.year || null,
+          journal: row.journal || null,
+          volume: row.volume || null,
+          issue: row.issue || null,
+          pages: row.pages || null,
+          unstructured: row.unstructured || null,
+          fetchedAt: Number(row.fetchedAt) || 0,
+          ...(resolveInLibrary ? { inLibrary: Boolean(matchedPaperId), paperId: matchedPaperId } : {}),
+        };
+      });
+
+      return {
+        paperId: id,
+        references,
+        total,
+        offset: safeOffset,
+        ...(safeOffset + references.length < total ? { nextOffset: safeOffset + references.length } : {}),
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  /** 按 paperIds 导出 BibTeX / RIS / CSL-JSON，字段映射与桌面端导出保持一致。 */
+  exportCitations({ paperIds = [], format = 'bibtex', includeAbstract = true } = {}) {
+    const ids = [...new Set((Array.isArray(paperIds) ? paperIds : []).map(cleanString).filter(Boolean))];
+    if (ids.length === 0) throw new Error('paperIds is required');
+    if (ids.length > 50) throw new Error('At most 50 papers can be exported per call');
+    const normalizedFormat = cleanString(format).toLowerCase() || 'bibtex';
+    if (!['bibtex', 'ris', 'csl-json'].includes(normalizedFormat)) {
+      throw new Error(`Unsupported citation format: ${format}. Use bibtex, ris, or csl-json.`);
+    }
+
+    const db = this.getLibraryDb();
+    if (!db) throw new Error(`Library database not found at: ${this.appPaths.libraryDatabasePath}`);
+
+    try {
+      const placeholders = ids.map(() => '?').join(', ');
+      const rows = db.prepare(`SELECT * FROM papers WHERE id IN (${placeholders})`).all(...ids);
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const authorRows = db.prepare(`
+        SELECT paper_id, name, given_name AS givenName, family_name AS familyName
+        FROM authors WHERE paper_id IN (${placeholders}) ORDER BY paper_id, sort_order
+      `).all(...ids);
+      const keywordRows = db.prepare(`
+        SELECT paper_id, keyword FROM paper_keywords WHERE paper_id IN (${placeholders}) ORDER BY paper_id, sort_order
+      `).all(...ids);
+      const authorsByPaper = new Map();
+      for (const row of authorRows) {
+        if (!authorsByPaper.has(row.paper_id)) authorsByPaper.set(row.paper_id, []);
+        authorsByPaper.get(row.paper_id).push({ name: row.name, givenName: row.givenName, familyName: row.familyName });
+      }
+      const keywordsByPaper = new Map();
+      for (const row of keywordRows) {
+        if (!keywordsByPaper.has(row.paper_id)) keywordsByPaper.set(row.paper_id, []);
+        keywordsByPaper.get(row.paper_id).push(row.keyword);
+      }
+
+      const papers = ids
+        .map((id) => byId.get(id))
+        .filter(Boolean)
+        .map((row) => ({
+          id: row.id,
+          title: row.title,
+          titleZh: row.title_zh || null,
+          authors: authorsByPaper.get(row.id) || [],
+          year: row.year || null,
+          publication: row.publication || null,
+          doi: row.doi || null,
+          url: row.url || null,
+          language: row.language || null,
+          citationKey: row.citation_key || null,
+          itemType: row.item_type || 'journalArticle',
+          publisher: row.publisher || null,
+          institution: row.institution || null,
+          reportNumber: row.report_number || null,
+          volume: row.volume || null,
+          issue: row.issue || null,
+          pages: row.pages || null,
+          isbn: row.isbn || null,
+          issn: row.issn || null,
+          abstractText: row.abstract_text || null,
+          keywords: keywordsByPaper.get(row.id) || [],
+        }));
+
+      const { formatBibtex, formatRis, formatCslJson } = require('./citationFormat.cjs');
+      const text = normalizedFormat === 'ris'
+        ? formatRis(papers)
+        : normalizedFormat === 'csl-json'
+          ? formatCslJson(papers)
+          : formatBibtex(papers, { includeAbstract: includeAbstract !== false, includeKeywords: true });
+      const missingIds = ids.filter((id) => !byId.has(id));
+
+      return {
+        format: normalizedFormat,
+        count: papers.length,
+        text,
+        ...(missingIds.length > 0 ? { missingPaperIds: missingIds } : {}),
+      };
+    } finally {
+      db.close();
+    }
+  }
+
+  /** PDF 高亮与区域批注，按页码排序，供精读与写作引用。 */
+  listAnnotations({ paperId = '', type = 'all', pageNumber = null, limit = 50, offset = 0 } = {}) {
+    const id = cleanString(paperId);
+    if (!id) throw new Error('paperId is required');
+    const safeLimit = boundedInt(limit, 50, 1, 100);
+    const safeOffset = boundedInt(offset, 0, 0, 100000);
+    const wantedType = cleanString(type).toLowerCase() || 'all';
+    if (!['all', 'highlight', 'area'].includes(wantedType)) {
+      throw new Error(`Unsupported annotation type: ${type}. Use all, highlight, or area.`);
+    }
+
+    const notesDb = this.getNotesDb();
+    if (!notesDb) {
+      return { paperId: id, annotations: [], total: 0, message: `Notes database not found at: ${this.appPaths.notesDatabasePath}` };
+    }
+
+    try {
+      const columns = getTableColumns(notesDb, 'notes');
+      if (columns.size === 0) return { paperId: id, annotations: [], total: 0 };
+      const conditions = ["deleted_at IS NULL", "type IN ('highlight', 'area')", 'paper_id = ?'];
+      const params = [id];
+      if (wantedType !== 'all') {
+        conditions[1] = 'type = ?';
+        params.unshift(wantedType);
+      }
+      if (pageNumber !== null && pageNumber !== undefined && pageNumber !== '') {
+        const page = Number(pageNumber);
+        if (!Number.isInteger(page) || page < 1) throw new Error('pageNumber must be a positive integer');
+        conditions.push('pdf_page_number = ?');
+        params.push(page);
+      }
+      const where = conditions.join(' AND ');
+      const total = Number(notesDb.prepare(`SELECT COUNT(*) AS n FROM notes WHERE ${where}`).get(...params)?.n) || 0;
+      const rows = notesDb.prepare(`
+        SELECT id, type, title, excerpt, content_text AS contentText, content,
+          pdf_page_number AS pageNumber, highlight_color AS highlightColor,
+          pdf_bbox AS bbox, created_at AS createdAt, updated_at AS updatedAt
+        FROM notes WHERE ${where}
+        ORDER BY COALESCE(pdf_page_number, 0), created_at
+        LIMIT ? OFFSET ?
+      `).all(...params, safeLimit, safeOffset);
+
+      const annotations = rows.map((row) => {
+        let bbox = null;
+        if (typeof row.bbox === 'string' && row.bbox.trim()) {
+          try { bbox = JSON.parse(row.bbox); } catch { bbox = row.bbox; }
+        }
+        return {
+          noteId: row.id,
+          type: row.type,
+          title: row.title || null,
+          pageNumber: row.pageNumber === null ? null : Number(row.pageNumber),
+          excerpt: row.excerpt || null,
+          comment: row.contentText || row.content || '',
+          color: row.highlightColor || null,
+          bbox,
+          createdAt: Number(row.createdAt) || 0,
+          updatedAt: Number(row.updatedAt) || 0,
+        };
+      });
+
+      return {
+        paperId: id,
+        annotations,
+        total,
+        ...(safeOffset + annotations.length < total ? { nextOffset: safeOffset + annotations.length } : {}),
+      };
+    } finally {
+      notesDb.close();
+    }
+  }
+
+  /** 一次调用给出单篇文献的精读上下文：元数据、索引状态、大纲、批注、笔记与参考文献。 */
+  getPaperBrief({
+    paperId = '',
+    includeOutline = true,
+    includeAnnotations = true,
+    annotationLimit = 5,
+    referenceLimit = 10,
+  } = {}) {
+    const id = cleanString(paperId);
+    if (!id) throw new Error('paperId is required');
+    const details = this.getPaperDetails({ paperId: id });
+    if (!details) throw new Error(`Paper does not exist: ${id}`);
+
+    let index = { available: false, indexed: false };
+    const ragDb = this.getRagDb();
+    if (ragDb) {
+      try {
+        if (getTableColumns(ragDb, 'rag_indexes').size > 0) {
+          const row = ragDb.prepare(`
+            SELECT status, total_chunk_count AS totalChunks, indexed_chunk_count AS indexedChunks, indexed_at AS indexedAt
+            FROM rag_indexes WHERE document_key = ? AND source_type != 'note'
+            ORDER BY indexed_at DESC LIMIT 1
+          `).get(id);
+          index = row
+            ? {
+                available: true,
+                indexed: row.status === 'ready',
+                status: row.status,
+                totalChunks: Number(row.totalChunks) || 0,
+                indexedChunks: Number(row.indexedChunks) || 0,
+                indexedAt: Number(row.indexedAt) || 0,
+              }
+            : { available: true, indexed: false, status: 'missing' };
+        }
+      } finally {
+        ragDb.close();
+      }
+    }
+
+    const notesStats = this.getNotesStats().notes;
+    const references = this.listPaperReferences({ paperId: id, limit: boundedInt(referenceLimit, 10, 1, 50), resolveInLibrary: true });
+    const annotations = includeAnnotations
+      ? this.listAnnotations({ paperId: id, limit: boundedInt(annotationLimit, 5, 1, 20) })
+      : null;
+    const outline = includeOutline
+      ? this.getPaperOutline({ paperId: id, maxDepth: 2 })
+      : null;
+
+    return {
+      paper: {
+        paperId: details.id,
+        title: details.title,
+        titleZh: details.titleZh,
+        authors: details.authors,
+        year: details.year,
+        publication: details.publication,
+        doi: details.doi,
+        itemType: details.itemType,
+        keywords: details.keywords,
+        tags: details.tags,
+        categoryIds: details.categoryIds,
+        ragEnabled: details.ragEnabled,
+        aiSummary: details.aiSummary,
+        userNote: details.userNote,
+        updatedAt: details.updatedAt,
+      },
+      attachments: details.attachments,
+      knowledgeBase: index,
+      notes: notesStats,
+      ...(outline ? { outline: { source: outline.source, total: outline.total, sections: outline.sections.slice(0, 30) } } : {}),
+      ...(annotations ? { annotations: { total: annotations.total, items: annotations.annotations } } : {}),
+      references: { total: references.total, items: references.references },
+    };
   }
 
   getPaperDetails({ paperId } = {}) {
