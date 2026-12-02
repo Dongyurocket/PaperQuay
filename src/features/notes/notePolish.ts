@@ -1,59 +1,18 @@
 import type { JSONContent } from '@tiptap/core';
+import { parseMarkdownToTiptap } from '../../shared/markdownToTiptap.cjs';
 import { paragraphNode } from './noteEditorUtils.ts';
 
-function textNode(text: string): JSONContent {
-  return { type: 'text', text };
-}
-
-/** Converts the model's limited Markdown response into editor nodes without executing HTML. */
+/**
+ * Converts Markdown (bold, italic, inline/display LaTeX, blockquotes, tables, lists, headings)
+ * into Tiptap editor nodes via the shared parser without executing raw HTML.
+ */
 export function notePolishTextToNodes(text: string): JSONContent[] {
-  const nodes: JSONContent[] = [];
-  const lines = text.replace(/\r\n?/g, '\n').split('\n');
-  let listItems: string[] = [];
-  let ordered = false;
-
-  const flushList = () => {
-    if (listItems.length === 0) return;
-    nodes.push({
-      type: ordered ? 'orderedList' : 'bulletList',
-      content: listItems.map((item) => ({ type: 'listItem', content: [paragraphNode(item)] })),
-    });
-    listItems = [];
-  };
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    const heading = /^(#{1,3})\s+(.+)$/.exec(line);
-    const bullet = /^[-*]\s+(.+)$/.exec(line);
-    const orderedItem = /^\d+[.)]\s+(.+)$/.exec(line);
-
-    if (!line) {
-      flushList();
-      continue;
-    }
-
-    if (heading) {
-      flushList();
-      nodes.push({
-        type: 'heading',
-        attrs: { level: heading[1].length },
-        content: [textNode(heading[2])],
-      });
-      continue;
-    }
-
-    if (bullet || orderedItem) {
-      const nextOrdered = Boolean(orderedItem);
-      if (listItems.length > 0 && ordered !== nextOrdered) flushList();
-      ordered = nextOrdered;
-      listItems.push((bullet ?? orderedItem)![1]);
-      continue;
-    }
-
-    flushList();
-    nodes.push(paragraphNode(line));
+  const normalized = String(text ?? '').trim();
+  if (!normalized) {
+    return [paragraphNode('')];
   }
 
-  flushList();
-  return nodes.length > 0 ? nodes : [paragraphNode(text.trim())];
+  const doc = parseMarkdownToTiptap(normalized) as JSONContent;
+  const content = Array.isArray(doc?.content) ? doc.content : [];
+  return content.length > 0 ? content : [paragraphNode(normalized)];
 }

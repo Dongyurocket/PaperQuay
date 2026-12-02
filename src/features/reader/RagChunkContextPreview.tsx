@@ -186,7 +186,7 @@ export function RagChunkContextPreview({
   };
 
   return (
-    <div className="absolute right-3 top-3 z-40 flex max-h-[calc(100%-1.5rem)] w-[360px] max-w-[calc(100%-1.5rem)] flex-col overflow-hidden rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface)] shadow-xl">
+    <div className="fixed right-5 top-16 z-[70] flex max-h-[calc(100vh-5rem)] w-[360px] max-w-[calc(100vw-2.5rem)] flex-col overflow-hidden rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface)] shadow-xl">
       <div className="flex items-center gap-2 border-b border-[var(--pq-border)] px-3 py-2.5">
         <div className="min-w-0 flex-1">
           <div className="truncate text-xs font-semibold text-[var(--pq-text)]">

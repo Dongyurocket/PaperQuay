@@ -19,7 +19,7 @@ import type { ReaderDocumentApi } from './useReaderDocument';
 import type { ReaderNotesApi } from './useReaderNotes';
 
 export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderDocumentApi, notesApi: ReaderNotesApi) {
-  const { annotations, autoTranslatedSelectionKeyRef, flatBlocks, isActive, lRef, lastCapturedSelectionRef, notes, selectedExcerpt, setActivePdfHighlight, setAnnotations, setPdfHighlightSignal, setQaInput, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, settings, translationConfigured } = state;
+  const { annotations, assistantDetached, autoTranslatedSelectionKeyRef, bumpChatFocusSignal, flatBlocks, isActive, lRef, lastCapturedSelectionRef, notes, selectedExcerpt, setActivePdfHighlight, setAnnotations, setAssistantActivePanel, setPdfHighlightSignal, setQaInput, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, settings, translationConfigured } = state;
   const { activateBlock, activeBlock, blockById, clearSelection, createSelectionHighlightTarget, handleTranslateSelectedExcerpt, resetSelectedExcerptTranslationState, selectedExcerptTranslation } = documentApi;
   const { handleJumpToNote, handleJumpToNoteAnchor } = notesApi;
 
@@ -98,14 +98,28 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
         return;
       }
 
+      const matchedBlock = selectedExcerpt.blockId ? blockById.get(selectedExcerpt.blockId) : undefined;
+      const pageNumber =
+        selectedExcerpt.pdfLocation?.pageNumber ??
+        (matchedBlock ? matchedBlock.pageIndex + 1 : undefined);
+      const locationParts = [
+        pageNumber ? lRef.current(`第 ${pageNumber} 页`, `Page ${pageNumber}`) : '',
+        selectedExcerpt.blockId ? selectedExcerpt.blockId : '',
+      ].filter(Boolean);
+      const locationMeta = locationParts.length > 0 ? ` [${locationParts.join(' · ')}]` : '';
+
       const excerptPrompt = lRef.current(
-        `请结合这段划词内容回答：\n“${selectedExcerpt.text}”`,
-        `Answer with this selected excerpt in mind:\n"${selectedExcerpt.text}"`,
+        `请结合这段划词内容${locationMeta}回答：\n“${selectedExcerpt.text}”`,
+        `Answer with this selected excerpt${locationMeta} in mind:\n"${selectedExcerpt.text}"`,
       );
 
       setQaInput((current) => (current.trim() ? `${current}\n\n${excerptPrompt}` : excerptPrompt));
+      if (!assistantDetached) {
+        setAssistantActivePanel('chat');
+      }
+      bumpChatFocusSignal();
       setStatusMessage(lRef.current('已将划词内容加入问答输入框', 'Added the selected excerpt to the QA input'));
-    }, [selectedExcerpt]);
+    }, [assistantDetached, blockById, bumpChatFocusSignal, selectedExcerpt, setAssistantActivePanel]);
   const handleClearSelectedExcerpt = useCallback(() => {
       lastCapturedSelectionRef.current = null;
       autoTranslatedSelectionKeyRef.current = '';

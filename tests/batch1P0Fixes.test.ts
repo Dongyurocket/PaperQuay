@@ -144,8 +144,8 @@ test('Group 1: buildRagContextText deduplicates by documentKey+sourceType+chunkI
   assert.equal(context.citations[1].label, '4');
   assert.equal(context.citations[1].documentKey, 'paper-b');
 
-  assert.match(context.documentText, /^# Source \[3\]\nPaper: Aeroacoustic Noise of Rotors \(Alice Smith, 2023\) \| Page 1/m);
-  assert.match(context.documentText, /^# Source \[4\]\nPaper: Boundary Layer Acoustics \(Carol Lee, 2025\) \| Page 3/m);
+  assert.match(context.documentText, /^# Source \[S3\]\nPaper: Aeroacoustic Noise of Rotors \(Alice Smith, 2023\) \| Page 1/m);
+  assert.match(context.documentText, /^# Source \[S4\]\nPaper: Boundary Layer Acoustics \(Carol Lee, 2025\) \| Page 3/m);
   assert.match(context.documentText, /literally mentioning # Source \[1\] inside text/);
 });
 
@@ -843,13 +843,14 @@ test('Group 4: background Tab QA persistence, multi-citation regex, garbled copy
     assert.match(memoDeps, new RegExp(`\\b${dep}\\b`), `assistantSidebarProps useMemo must depend on ${dep}`);
   }
 
-  // 3. assistantSidebarChat.tsx regex supports Chinese punctuation without garbled '?' or '路'
+  // 3. readerQaCitations.ts & assistantSidebarChat.tsx support Chinese punctuation & [S1, S2] without garbled '?' or '路'
   const chatUi = read('src/features/reader/assistantSidebarChat.tsx');
-  assert.ok(chatUi.includes('/\\[(\\d+(?:\\s*[,，、]\\s*\\d+)+)\\]/g'));
-  assert.ok(chatUi.includes('.split(/\\s*[,，、]\\s*/)'));
+  const citeUtils = read('src/features/reader/readerQaCitations.ts');
+  assert.ok(citeUtils.includes('[,，、]'));
+  assert.ok(citeUtils.includes('.split(/\\s*[,，、]\\s*/)'));
   assert.doesNotMatch(chatUi, /\[,\?\]/);
   assert.doesNotMatch(chatUi, /Enter to send 路 Shift\+Enter/);
-  assert.match(chatUi, /'Enter to send · Shift\+Enter for a new line': 'Enter 发送 · Shift\+Enter 换行'/);
+  assert.match(chatUi, /Enter to send · Shift\+Enter/);
 
   // 4. paperHistory round-trips background-committed session cleanly
   const originalLocalStorage = globalThis.localStorage;

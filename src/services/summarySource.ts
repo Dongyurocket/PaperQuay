@@ -8,14 +8,14 @@ import {
   extractTextFromMineruBlock,
 } from './mineru';
 import { buildPdfJsDataDocumentInit } from '../utils/pdfJsCompatibility';
+import { SUMMARY_PROMPT_VERSION } from '../shared/promptVersions.cjs';
 export { resolveSummaryOutputLanguage } from './summaryLanguage';
+export { SUMMARY_PROMPT_VERSION };
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
   import.meta.url,
 ).toString();
-
-export const SUMMARY_PROMPT_VERSION = 'summary-prompt-v4';
 
 function normalizePdfPageText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();

@@ -19,6 +19,8 @@ export interface ReaderQaTabState {
   qaSessions: DocumentChatSession[];
   selectedQaSessionId: string;
   qaInput: string;
+  /** Per-session composer drafts preserved when switching between sessions. */
+  qaDraftsBySessionId: Record<string, string>;
   qaAttachments: DocumentChatAttachment[];
   selectedQaPresetId: string;
   qaRagEnabled: boolean;
@@ -33,6 +35,7 @@ export interface ReaderQaTabActions {
   setQaSessions: StateSetter<DocumentChatSession[]>;
   setSelectedQaSessionId: StateSetter<string>;
   setQaInput: StateSetter<string>;
+  setQaDraftsBySessionId: StateSetter<Record<string, string>>;
   setQaAttachments: StateSetter<DocumentChatAttachment[]>;
   setSelectedQaPresetId: StateSetter<string>;
   setQaRagEnabled: StateSetter<boolean>;
@@ -50,6 +53,7 @@ function createDefaultTabState(): ReaderQaTabState {
     qaSessions: [],
     selectedQaSessionId: '',
     qaInput: '',
+    qaDraftsBySessionId: {},
     qaAttachments: [],
     selectedQaPresetId: '',
     qaRagEnabled: true,
@@ -103,6 +107,7 @@ export function createReaderQaTabActions(tabId: string): ReaderQaTabActions {
     setQaSessions: (value) => setField(tabId, 'qaSessions', value),
     setSelectedQaSessionId: (value) => setField(tabId, 'selectedQaSessionId', value),
     setQaInput: (value) => setField(tabId, 'qaInput', value),
+    setQaDraftsBySessionId: (value) => setField(tabId, 'qaDraftsBySessionId', value),
     setQaAttachments: (value) => setField(tabId, 'qaAttachments', value),
     setSelectedQaPresetId: (value) => setField(tabId, 'selectedQaPresetId', value),
     setQaRagEnabled: (value) => setField(tabId, 'qaRagEnabled', value),

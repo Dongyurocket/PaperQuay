@@ -134,6 +134,7 @@ export interface SelectionQuickActionsProps {
   aiConfigured: boolean;
   autoTranslateSelection: boolean;
   onAppendSelectedExcerptToQa: () => void;
+  onAskBlockInQa?: () => void;
   onAddSelectionToNote: () => void;
   onDistillSelectionToNote: () => void;
   onDistillSelectionAppendToCard: () => void;
@@ -151,6 +152,7 @@ export function SelectionQuickActions({
   aiConfigured,
   autoTranslateSelection,
   onAppendSelectedExcerptToQa,
+  onAskBlockInQa,
   onAddSelectionToNote,
   onDistillSelectionToNote,
   onDistillSelectionAppendToCard,
@@ -406,7 +408,7 @@ export function SelectionQuickActions({
           </div>
         </div>
 
-        <div className="mt-3 flex items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onAppendSelectedExcerptToQa}
@@ -414,6 +416,15 @@ export function SelectionQuickActions({
           >
             {l('加入问答', 'Add to QA')}
           </button>
+          {isPdfBlockExcerpt && onAskBlockInQa ? (
+            <button
+              type="button"
+              onClick={onAskBlockInQa}
+              className="inline-flex items-center rounded-xl border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-3 py-2 text-sm font-medium text-[var(--pq-accent)] transition-all duration-200 hover:bg-[var(--pq-accent-bg-hover)]"
+            >
+              {l('向 AI 提问此图/表/公式', 'Ask AI about block')}
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={onAddSelectionToNote}

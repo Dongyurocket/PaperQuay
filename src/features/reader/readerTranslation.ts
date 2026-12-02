@@ -41,6 +41,9 @@ export interface TranslateBlocksBestEffortOptions {
   sourceLanguage: string;
   targetLanguage: string;
   temperature?: number;
+  paperTitle?: string;
+  glossary?: string;
+  styleRules?: string;
   translateBatch: (
     options: OpenAICompatibleTranslateOptions & { signal?: AbortSignal },
   ) => Promise<TranslationBlockOutput[]>;
@@ -204,6 +207,9 @@ export async function translateBlocksBestEffort({
   sourceLanguage,
   targetLanguage,
   temperature,
+  paperTitle,
+  glossary,
+  styleRules,
   translateBatch,
 }: TranslateBlocksBestEffortOptions): Promise<IncrementalTranslationResult> {
   const requestedBlocks = blocks.filter((block) => block.text.trim().length > 0);
@@ -299,6 +305,9 @@ export async function translateBlocksBestEffort({
           sourceLanguage,
           targetLanguage,
           temperature,
+          paperTitle,
+          glossary,
+          styleRules,
         });
 
         if (signal?.aborted) {

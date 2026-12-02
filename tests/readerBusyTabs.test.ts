@@ -132,7 +132,8 @@ test('abort cleanup removes an empty placeholder and keeps a partial answer', ()
 
   // 钩子的 finally 分支把两种清理规则接到会话状态上。
   const hookSource = readSource('src/features/reader/hooks/useReaderQa.ts');
-  const submitStart = hookSource.indexOf('const handleSubmitQa');
+  const turnStart = hookSource.indexOf('const submitQaTurn');
+  const submitStart = turnStart >= 0 ? turnStart : hookSource.indexOf('const handleSubmitQa');
   const finallyStart = hookSource.indexOf('} finally {', submitStart);
   const finallyEnd = hookSource.indexOf('}, [', finallyStart);
   assert.ok(finallyStart >= 0 && finallyEnd > finallyStart, 'finally block is present');

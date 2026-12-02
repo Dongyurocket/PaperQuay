@@ -767,6 +767,9 @@ export function useDocumentTranslation({
         sourceLanguage: settings.translationSourceLanguage,
         targetLanguage: settings.translationTargetLanguage,
         temperature: getModelRuntimeConfig(settings, "translation").temperature,
+        paperTitle: currentDocument.title || undefined,
+        glossary: settings.translationGlossary || undefined,
+        styleRules: settings.translationStyleRules || undefined,
         translateBatch: translateBlocksOpenAICompatible,
       });
 
@@ -1052,6 +1055,9 @@ export function useDocumentTranslation({
           sourceLanguage: settings.translationSourceLanguage,
           targetLanguage: settings.translationTargetLanguage,
           temperature: getModelRuntimeConfig(settings, "translation").temperature,
+          paperTitle: currentDocument.title || undefined,
+          glossary: settings.translationGlossary || undefined,
+          styleRules: settings.translationStyleRules || undefined,
           translateBatch: translateBlocksOpenAICompatible,
         });
 
@@ -1372,6 +1378,9 @@ export function useDocumentTranslation({
             targetLanguage: settings.translationTargetLanguage,
             text: selectedExcerpt.text,
             requestsPerMinute: settings.translationRequestsPerMinute,
+            paperTitle: currentDocument?.title || undefined,
+            glossary: settings.translationGlossary || undefined,
+            styleRules: settings.translationStyleRules || undefined,
           })
         ).trim();
 

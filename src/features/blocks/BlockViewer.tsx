@@ -11,6 +11,7 @@ import {
 import {
   FilePlus2,
   Info,
+  MessageSquare,
   Pencil,
   RefreshCw,
   Scan,
@@ -74,6 +75,7 @@ interface BlockViewerProps {
   translationBusy?: boolean;
   onBlockClick: (block: PositionedMineruBlock) => void;
   onAddBlockToNote?: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
+  onAskBlockInQa?: (block: PositionedMineruBlock) => void;
   onRetranslateBlock?: (block: PositionedMineruBlock) => void;
   /** AI 重解析覆盖：与翻译流程共享同一份状态。 */
   blockReparse: BlockReparseOverrideApi;
@@ -209,6 +211,7 @@ function BlockViewer({
   translationBusy = false,
   onBlockClick,
   onAddBlockToNote,
+  onAskBlockInQa,
   onRetranslateBlock,
   blockReparse,
   onBlockReparseApplied,
@@ -678,6 +681,19 @@ function BlockViewer({
       return buildRenderableBlocks([block], mineruPath)[0]?.markdown.trim() ?? '';
     };
 
+    if (onAskBlockInQa) {
+      const isRichMedia = ['image', 'table', 'equation'].includes(contextMenu.block.type);
+      entries.push({
+        id: 'ask-block-in-qa',
+        label: isRichMedia
+          ? l('向 AI 提问此图/表/公式', 'Ask AI about this figure/table/formula')
+          : l('向 AI 提问此块', 'Ask AI about this block'),
+        icon: <MessageSquare className="h-4 w-4" strokeWidth={1.9} />,
+        tone: 'accent',
+        onSelect: () => onAskBlockInQa(contextMenu.block),
+      });
+    }
+
     if (onAddBlockToNote) {
       const blockText = resolveContextMarkdown(contextMenu.block);
 
@@ -771,6 +787,9 @@ function BlockViewer({
     handleToggleBlockCrop,
     l,
     mineruPath,
+    onAddBlockToNote,
+    onAskBlockInQa,
+    onRetranslateBlock,
     pdfSource,
     renderableBlocks,
     translationBusy,
@@ -1102,6 +1121,7 @@ function BlockViewer({
                   translationDisplayMode={translationDisplayMode}
                   customOverrideMarkdown={blockOverrides[renderable.block.blockId]}
                   onOpenReparse={handleOpenReparse}
+                  onAskBlockInQa={onAskBlockInQa}
                   onClick={onBlockClick}
                   onContextMenu={handleBlockContextMenu}
                   registerRef={registerBlockRef}

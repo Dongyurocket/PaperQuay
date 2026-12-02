@@ -2,6 +2,7 @@ import {
   Expand,
   ImageIcon,
   Languages,
+  MessageSquare,
   Pencil,
   RefreshCw,
   Scan,
@@ -707,6 +708,7 @@ interface BlockItemProps {
   showPdfCrop?: boolean;
   onTogglePdfCrop?: () => void;
   onOpenReparse?: (block: PositionedMineruBlock, mode: 'manual' | 'ai') => void;
+  onAskBlockInQa?: (block: PositionedMineruBlock) => void;
   onClick: (block: PositionedMineruBlock) => void;
   onContextMenu?: (block: PositionedMineruBlock, event: ReactMouseEvent<HTMLDivElement>) => void;
   registerRef: (blockId: string, element: HTMLDivElement | null) => void;
@@ -727,6 +729,7 @@ function BlockItemComponent({
   showPdfCrop = false,
   onTogglePdfCrop,
   onOpenReparse,
+  onAskBlockInQa,
   onClick,
   onContextMenu,
   registerRef,
@@ -827,7 +830,7 @@ function BlockItemComponent({
         )}
       />
 
-      {((active && showBlockMeta) || ((active || hovered || showPdfCrop) && ((pdfSource && isValidBBox(block.bbox)) || Boolean(onOpenReparse)))) ? (
+      {((active && showBlockMeta) || ((active || hovered || showPdfCrop) && ((pdfSource && isValidBBox(block.bbox)) || Boolean(onOpenReparse) || Boolean(onAskBlockInQa && ['image', 'table', 'equation'].includes(block.type))))) ? (
         <div
           className="mb-3 flex items-center justify-between text-[var(--pq-accent)]"
           style={{
@@ -851,6 +854,26 @@ function BlockItemComponent({
             ) : null}
           </div>
           <div className="flex items-center gap-1.5">
+            {onAskBlockInQa && ['image', 'table', 'equation'].includes(block.type) ? (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onAskBlockInQa(block);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-[color-mix(in_srgb,var(--pq-accent)_40%,transparent)] bg-[var(--pq-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] shadow-xs transition-all hover:bg-[var(--pq-accent-bg-hover)]"
+                title={l('向 AI 提问此图/表/公式（自动裁剪并附带块内容）', 'Ask AI about this figure/table/equation')}
+              >
+                <MessageSquare className="h-3 w-3" />
+                <span>
+                  {block.type === 'image'
+                    ? l('问 AI 此图', 'Ask AI: Fig')
+                    : block.type === 'table'
+                      ? l('问 AI 此表', 'Ask AI: Table')
+                      : l('问 AI 此式', 'Ask AI: Eq')}
+                </span>
+              </button>
+            ) : null}
             {onOpenReparse ? (
               <button
                 type="button"
@@ -1014,6 +1037,7 @@ function areBlockItemPropsEqual(previous: BlockItemProps, next: BlockItemProps) 
     previous.pdfSource === next.pdfSource &&
     previous.showPdfCrop === next.showPdfCrop &&
     previous.onOpenReparse === next.onOpenReparse &&
+    previous.onAskBlockInQa === next.onAskBlockInQa &&
     previous.onClick === next.onClick &&
     previous.registerRef === next.registerRef
   );

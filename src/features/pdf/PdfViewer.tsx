@@ -84,6 +84,7 @@ interface PdfViewerProps {
   /** 目录点击 MinerU 标题块时的跳转（父级复用结构块点击的激活+双侧同步逻辑） */
   onOutlineNavigateBlock?: (block: PositionedMineruBlock) => void;
   onAddBlockToNote?: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
+  onAskBlockInQa?: (block: PositionedMineruBlock) => void;
   blockClickOpensQuickActions?: boolean;
   onAnnotationSelect?: (annotationId: string) => void;
   onTextSelect?: (selection: TextSelectionPayload) => void;
@@ -127,6 +128,7 @@ function PdfViewer({
   onBlockSelect,
   onOutlineNavigateBlock,
   onAddBlockToNote,
+  onAskBlockInQa,
   blockClickOpensQuickActions = false,
   onAnnotationSelect,
   onTextSelect,
@@ -251,6 +253,7 @@ function PdfViewer({
     hoveredBlockId,
     l,
     onAddBlockToNote,
+    onAskBlockInQa,
     onBlockHover,
     onBlockSelect,
     pageCount: lifecycle.pageCount,

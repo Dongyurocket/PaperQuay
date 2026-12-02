@@ -1312,7 +1312,7 @@ function buildContextSection(
   }
 
   const displayIndex = index + 1 + (options.citationIndexOffset ?? 0);
-  return `# Source [${displayIndex}]\n${headerLine}\n${body}`;
+  return `# Source [S${displayIndex}]\n${headerLine}\n${body}`;
 }
 
 function isPageDecorationResult(

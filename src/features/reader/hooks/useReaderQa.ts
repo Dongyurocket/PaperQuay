@@ -1,13 +1,25 @@
 import { useCallback, useMemo, useState } from 'react';
+import { emitJumpToNoteAnchor } from '../../../app/appEvents';
 import {
   captureSystemScreenshot,
   readLocalBinaryFile,
   selectChatAttachmentPaths,
 } from '../../../services/desktop';
+import { extractTextFromMineruBlock } from '../../../services/mineru';
 import {
   type NoteMutationOptions,
 } from '../../../services/notes';
+import { getPdfBlockCropDataUrl } from '../../pdf/pdfBlockCrop';
+import { isValidBBox } from '../../../utils/bbox';
+import { copyTextToClipboard } from '../../../utils/clipboard';
+import { resolveReaderNoteAnchorTarget } from '../documentReaderNotes';
+import { noteDisplayTitle } from '../../notes/notesDisplay';
 import { estimateRagTokens, trimDocumentTextToTokenBudget } from '../readerRag';
+import {
+  expandQuickTemplateCommand,
+  formatQaSessionAsMarkdown,
+  resolveQaDirectives,
+} from '../readerQaCommands';
 import { createPdfTextCache } from '../pdfTextCache';
 import { askDocumentOpenAICompatibleStream } from '../../../services/qa';
 import { rewriteQaQueryIfNeeded } from '../../../services/qaQueryRewrite';
@@ -21,9 +33,11 @@ import type {
   UpdateNoteRequest,
 } from '../../../types/notes';
 import type {
+  DocumentChatAttachment,
   DocumentChatCitation,
   DocumentChatMessage,
   DocumentChatSession,
+  PositionedMineruBlock,
   ReaderQaScopeMode,
   RagChunkContextSlice,
 } from '../../../types/reader';
@@ -81,10 +95,10 @@ import type { ReaderNotesApi } from './useReaderNotes';
 import type { ReaderAnnotationsApi } from './useReaderAnnotations';
 
 export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentApi, summaryApi: ReaderSummaryApi, notesApi: ReaderNotesApi, annotationsApi: ReaderAnnotationsApi) {
-  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, assistantActivePanel, capturingScreenshot, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, lRef, lastDocumentSignatureRef, libraryStorageDir, loadLibraryPreviewBlocks, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaError, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaError, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
+  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, annotations, assistantActivePanel, assistantDetached, bumpChatFocusSignal, capturingScreenshot, chatFocusSignal, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, lRef, lastDocumentSignatureRef, libraryCategories, libraryStorageDir, loadLibraryPreviewBlocks, locale, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaDraftsBySessionId, qaError, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, ragBadgeByDocumentKey, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaDraftsBySessionId, setQaError, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
   const { activateBlock, blockReparse, currentJsonName, currentPdfName, documentSource, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleTranslateDocument, handleTranslateSelectedExcerpt, loadCachedPdfDocumentText, openDocumentItem, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, summaryBlockInputs, translatedCount, translating } = documentApi;
   const { handleGeneratePaperSummary, loadMineruMarkdownForSummary } = summaryApi;
-  const { handleAddSelectionToNote, handleCreateStandaloneNote, handleDeleteNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleSaveAssistantMessageAsNote, handleSelectNote, handleUpdateNote } = notesApi;
+  const { handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCreateStandaloneNote, handleDeleteNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt } = annotationsApi;
 
   const effect_116 = useCallback(() => {
@@ -110,9 +124,22 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
   const qaScopePaperOptions = useMemo(
       () => notePaperCandidates
         .filter((paper) => paper.ragEnabled !== false)
-        .map((paper) => ({ id: paper.id, title: paper.title })),
-      [notePaperCandidates],
+        .map((paper) => ({
+          id: paper.id,
+          title: paper.title,
+          titleZh: paper.titleZh ?? undefined,
+          categoryIds: paper.categoryIds ?? [],
+          ragBadge: ragBadgeByDocumentKey[paper.id] ?? ragBadgeByDocumentKey[`native-library:${paper.id}`],
+        })),
+      [notePaperCandidates, ragBadgeByDocumentKey],
     );
+  const activeNoteTarget = useMemo(
+      () => resolveReaderNoteAnchorTarget(notes, activeNoteId),
+      [activeNoteId, notes],
+    );
+  const activeNoteTitle = activeNoteTarget
+    ? noteDisplayTitle(activeNoteTarget.title, state.l)
+    : null;
   const selectedQaSessionLoading = Boolean(
       activeQaSession && qaRunningSessionIds.includes(activeQaSession.id),
     );
@@ -402,27 +429,32 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     ]);
   const handleOpenFloatingAssistant = useCallback(() => {
       setAssistantDetached(true);
-      setAssistantActivePanel('chat');
+      if (assistantActivePanel === 'chat') {
+        setAssistantActivePanel(null);
+      }
       setWorkspaceStage('reading');
       setStatusMessage(
         lRef.current('文档问答已切换为独立浮动窗口', 'Moved document chat to a detached floating window'),
       );
-    }, []);
+    }, [assistantActivePanel, setAssistantActivePanel, setAssistantDetached]);
   const handleAttachAssistant = useCallback(() => {
       setAssistantDetached(false);
       setAssistantActivePanel('chat');
       setStatusMessage(lRef.current('文档问答已停靠回右侧面板', 'Docked document chat back to the right sidebar'));
-    }, []);
+    }, [setAssistantActivePanel, setAssistantDetached]);
   const handleCreateQaSession = useCallback(() => {
       const nextSession = createQaSession(localeRef.current);
 
+      if (selectedQaSessionId) {
+        setQaDraftsBySessionId((drafts) => ({ ...drafts, [selectedQaSessionId]: qaInput }));
+      }
       setQaSessions((current) => [...current, nextSession]);
       setSelectedQaSessionId(nextSession.id);
       setQaInput('');
       setQaAttachments([]);
       setQaError('');
       setStatusMessage(lRef.current('已创建新会话', 'Created a new chat session'));
-    }, []);
+    }, [qaInput, selectedQaSessionId, setQaDraftsBySessionId]);
   const handleSelectQaSession = useCallback(
       (sessionId: string) => {
         if (sessionId === selectedQaSessionId) {
@@ -435,15 +467,51 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           return;
         }
 
+        if (selectedQaSessionId) {
+          setQaDraftsBySessionId((drafts) => ({ ...drafts, [selectedQaSessionId]: qaInput }));
+        }
         setSelectedQaSessionId(nextSession.id);
-        setQaInput('');
+        setQaInput(qaDraftsBySessionId[nextSession.id] ?? '');
         setQaAttachments([]);
         setQaError('');
         setStatusMessage(
           lRef.current(`已切换到会话：${nextSession.title}`, `Switched to session: ${nextSession.title}`),
         );
       },
-      [qaSessions, selectedQaSessionId],
+      [qaDraftsBySessionId, qaInput, qaSessions, selectedQaSessionId, setQaDraftsBySessionId],
+    );
+  const handleRenameQaSession = useCallback(
+      (sessionId: string, nextTitle: string) => {
+        const trimmed = nextTitle.trim();
+        if (!trimmed) return;
+        setQaSessions((current) =>
+          current.map((session) =>
+            session.id === sessionId
+              ? { ...session, title: trimmed.slice(0, 80), updatedAt: Date.now() }
+              : session,
+          ),
+        );
+        setStatusMessage(lRef.current(`已重命名会话：${trimmed}`, `Renamed chat: ${trimmed}`));
+      },
+      [setQaSessions],
+    );
+  const handleExportQaSessionMarkdown = useCallback(
+      async (sessionId?: string) => {
+        const target =
+          (sessionId ? qaSessions.find((item) => item.id === sessionId) : null) ?? activeQaSession;
+        if (!target || target.messages.length === 0) {
+          setStatusMessage(lRef.current('当前对话还没有可导出的消息', 'This chat has no messages to export'));
+          return;
+        }
+        const markdown = formatQaSessionAsMarkdown(target, currentDocument.title, locale);
+        const copied = await copyTextToClipboard(markdown, { preserveWhitespace: true });
+        setStatusMessage(
+          copied
+            ? lRef.current('已将整段对话导出并复制为 Markdown', 'Copied full chat transcript as Markdown')
+            : lRef.current('导出 Markdown 失败，请重试', 'Failed to copy Markdown transcript'),
+        );
+      },
+      [activeQaSession, currentDocument.title, locale, qaSessions],
     );
   const handleDeleteQaSession = useCallback(
       (sessionId: string) => {
@@ -462,17 +530,25 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           return;
         }
 
+        setQaDraftsBySessionId((drafts) => {
+          if (!(sessionId in drafts)) return drafts;
+          const next = { ...drafts };
+          delete next[sessionId];
+          return next;
+        });
         setQaSessions(nextSelection.sessions);
         setSelectedQaSessionId((current) =>
           current === sessionId ? nextSelection.selectedSessionId : current,
         );
 
-        setQaInput('');
-        setQaAttachments([]);
-        setQaError('');
+        if (selectedQaSessionId === sessionId) {
+          setQaInput(qaDraftsBySessionId[nextSelection.selectedSessionId] ?? '');
+          setQaAttachments([]);
+          setQaError('');
+        }
         setStatusMessage(lRef.current('已删除会话', 'Deleted the chat session'));
       },
-      [qaRunningSessionIds, qaSessions],
+      [qaDraftsBySessionId, qaRunningSessionIds, qaSessions, selectedQaSessionId, setQaDraftsBySessionId],
     );
   const handleQaPresetChange = useCallback(
       (presetId: string) => {
@@ -539,16 +615,42 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       },
       [activateBlock, currentDocument.itemKey, flatBlocks],
     );
+  const handleOpenCitationInNewTab = useCallback(
+      (citation: DocumentChatCitation) => {
+        const targetPaperId = citation.paperId?.trim();
+        if (!targetPaperId) return;
+        const pageLabel =
+          citation.pageIndex !== null && citation.pageIndex !== undefined
+            ? `P${citation.pageIndex + 1}`
+            : citation.label;
+        emitJumpToNoteAnchor({
+          requestId: `qa-cite-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+          jumpSource: 'agent-rag',
+          targetPaperId,
+          noteId: `qa-citation:${citation.id}`,
+          noteTitle: citation.paperTitle || targetPaperId,
+          notePaperId: targetPaperId,
+          anchorId: citation.id,
+          anchorPaperId: targetPaperId,
+          anchorLabel: `[S${citation.label}] ${pageLabel}`,
+          blockId: citation.blockId ?? null,
+          pageIndex: citation.pageIndex ?? null,
+          previewText: citation.previewText ?? null,
+          sourceType: citation.sourceType,
+        });
+        setStatusMessage(
+          lRef.current(
+            `正在新标签页打开《${citation.paperTitle ?? targetPaperId}》并跳转到 ${pageLabel}`,
+            `Opening "${citation.paperTitle ?? targetPaperId}" in a new tab at ${pageLabel}`,
+          ),
+        );
+      },
+      [],
+    );
   const handleSelectQaCitation = useCallback(
       (citation: DocumentChatCitation) => {
         if (citation.paperId && citation.paperId !== currentDocument.itemKey) {
-          const pageLabel = citation.pageIndex !== null && citation.pageIndex !== undefined
-            ? `P${citation.pageIndex + 1}`
-            : lRef.current('页码未知', 'page unknown');
-          setStatusMessage(lRef.current(
-            `引用来自《${citation.paperTitle ?? citation.paperId}》${pageLabel}${citation.blockId ? ` · ${citation.blockId}` : ''}；跨文献引用只展示来源，不切换阅读器。`,
-            `Citation from "${citation.paperTitle ?? citation.paperId}" ${pageLabel}${citation.blockId ? ` · ${citation.blockId}` : ''}. Cross-paper citations show their source without switching the reader.`,
-          ));
+          handleOpenCitationInNewTab(citation);
           return;
         }
         const samePageBlocks =
@@ -574,19 +676,76 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         }
 
         setWorkspaceStage('reading');
-        setAssistantActivePanel('chat');
+        if (!assistantDetached) {
+          setAssistantActivePanel('chat');
+        }
         activateBlock(
           targetBlock,
           lRef.current(
-            `已定位到引用 [${citation.label}] · ${targetBlock.blockId}`,
-            `Focused citation [${citation.label}] · ${targetBlock.blockId}`,
+            `已定位到引用 [S${citation.label}] · ${targetBlock.blockId}`,
+            `Focused citation [S${citation.label}] · ${targetBlock.blockId}`,
           ),
         );
       },
-      [activateBlock, flatBlocks],
+      [activateBlock, assistantDetached, currentDocument.itemKey, flatBlocks, handleOpenCitationInNewTab, setAssistantActivePanel],
+    );
+  const MAX_QA_IMAGE_BYTES = 8 * 1024 * 1024;
+  const handleAddQaAttachments = useCallback(
+      (incoming: DocumentChatAttachment[]) => {
+        if (incoming.length === 0) return;
+        const accepted: DocumentChatAttachment[] = [];
+        const rejectedReasons: string[] = [];
+
+        for (const item of incoming) {
+          const isImage = item.kind === 'image' || item.kind === 'screenshot';
+          if (isImage) {
+            if (activeQaPreset && activeQaPreset.supportsVision !== true) {
+              rejectedReasons.push(
+                lRef.current(
+                  `当前模型「${activeQaPreset.label}」未启用视觉能力，无法附加图片（请在设置中开启该预设的视觉支持或切换多模态模型）。`,
+                  `Model "${activeQaPreset.label}" does not have vision enabled. Enable vision in Settings or switch to a multimodal preset.`,
+                ),
+              );
+              continue;
+            }
+            if (item.size > MAX_QA_IMAGE_BYTES) {
+              rejectedReasons.push(
+                lRef.current(
+                  `图片「${item.name}」超过 8 MB 上限，已跳过。`,
+                  `Image "${item.name}" exceeds the 8 MB limit and was skipped.`,
+                ),
+              );
+              continue;
+            }
+          }
+          accepted.push(item);
+        }
+
+        if (accepted.length > 0) {
+          setQaAttachments((current) => appendUniqueChatAttachments(current, accepted));
+          setStatusMessage(
+            lRef.current(`已添加 ${accepted.length} 个附件`, `Added ${accepted.length} attachment(s)`),
+          );
+        }
+        if (rejectedReasons.length > 0) {
+          setQaError(rejectedReasons[0]);
+        } else {
+          setQaError('');
+        }
+      },
+      [activeQaPreset],
     );
   const handleSelectQaAttachments = useCallback(
       async (kind: 'image' | 'file') => {
+        if (kind === 'image' && activeQaPreset && activeQaPreset.supportsVision !== true) {
+          setQaError(
+            lRef.current(
+              `当前模型「${activeQaPreset.label}」未启用视觉能力，请在设置中勾选该预设的视觉支持或切换视觉模型。`,
+              `Model "${activeQaPreset.label}" does not have vision enabled. Enable vision in Settings or switch to a vision model.`,
+            ),
+          );
+          return;
+        }
         try {
           const paths = await selectChatAttachmentPaths(kind);
 
@@ -603,17 +762,98 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             paths.map((path) => buildAttachmentFromPath(path, kind, localeRef.current)),
           );
 
-          setQaAttachments((current) => appendUniqueChatAttachments(current, attachments));
-          setStatusMessage(
-            lRef.current(`已添加 ${attachments.length} 个附件`, `Added ${attachments.length} attachment(s)`),
-          );
+          handleAddQaAttachments(attachments);
         } catch (nextError) {
           setQaError(
             nextError instanceof Error ? nextError.message : lRef.current('加载问答附件失败', 'Failed to load chat attachments'),
           );
         }
       },
-      [],
+      [activeQaPreset, handleAddQaAttachments],
+    );
+  const handleAskAiAboutBlock = useCallback(
+      async (block: PositionedMineruBlock) => {
+        const blockTypeLabelZh =
+          block.type === 'image'
+            ? '图'
+            : block.type === 'table'
+              ? '表'
+              : block.type === 'equation'
+                ? '公式'
+                : '区块';
+        const blockTypeLabelEn =
+          block.type === 'image'
+            ? 'figure'
+            : block.type === 'table'
+              ? 'table'
+              : block.type === 'equation'
+                ? 'formula'
+                : 'block';
+        const blockText = extractTextFromMineruBlock(block).trim();
+        const pageNum = block.pageIndex + 1;
+        let attachedImage = false;
+
+        if (pdfSource && isValidBBox(block.bbox) && activeQaPreset?.supportsVision === true) {
+          try {
+            const cropDataUrl = await getPdfBlockCropDataUrl(pdfSource, block);
+            if (cropDataUrl) {
+              const base64Part = cropDataUrl.split(',')[1] ?? '';
+              const byteSize = Math.ceil((base64Part.length * 3) / 4);
+              const cropAttachment: DocumentChatAttachment = {
+                id: `block-crop-${block.blockId}-${Date.now()}`,
+                kind: 'image',
+                name: `${block.type}-p${pageNum}.png`,
+                mimeType: 'image/png',
+                size: byteSize,
+                dataUrl: cropDataUrl,
+              };
+              handleAddQaAttachments([cropAttachment]);
+              attachedImage = byteSize <= MAX_QA_IMAGE_BYTES;
+            }
+          } catch {
+            // Fall back smoothly to text-only prompt if PDF crop fails.
+          }
+        }
+
+        const header = lRef.current(
+          `请结合第 ${pageNum} 页的这个${blockTypeLabelZh}（${block.blockId}）回答我的问题：`,
+          `Please explain this ${blockTypeLabelEn} on Page ${pageNum} (${block.blockId}):`,
+        );
+        const promptBody = blockText
+          ? `${header}\n"""\n${blockText.slice(0, 2000)}\n"""\n`
+          : `${header}\n`;
+
+        setQaInput((current) => (current.trim() ? `${current}\n\n${promptBody}` : promptBody));
+        if (!assistantDetached) {
+          setAssistantActivePanel('chat');
+        }
+        setWorkspaceStage('reading');
+        bumpChatFocusSignal();
+        setStatusMessage(
+          attachedImage
+            ? lRef.current(
+                `已将该${blockTypeLabelZh}高清切片与文本加入问答`,
+                `Attached ${blockTypeLabelEn} image crop and text to chat`,
+              )
+            : activeQaPreset && activeQaPreset.supportsVision !== true && isValidBBox(block.bbox)
+              ? lRef.current(
+                  `已将该${blockTypeLabelZh}文本加入问答（当前模型未开启视觉能力，未附加切片图）`,
+                  `Added ${blockTypeLabelEn} text to chat (image crop skipped because vision is disabled on this model)`,
+                )
+              : lRef.current(
+                  `已将该${blockTypeLabelZh}内容加入问答`,
+                  `Added ${blockTypeLabelEn} content to chat`,
+                ),
+        );
+      },
+      [
+        activeQaPreset,
+        assistantDetached,
+        bumpChatFocusSignal,
+        handleAddQaAttachments,
+        pdfSource,
+        setAssistantActivePanel,
+      ],
     );
   const handleCaptureSystemScreenshotNative = useCallback(async () => {
       if (capturingScreenshot) {
@@ -658,8 +898,17 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         setCapturingScreenshot(false);
       }
     }, [capturingScreenshot]);
-  const handleSubmitQa = useCallback(async (inputOverride?: string) => {
-      const question = (inputOverride ?? qaInput).trim();
+  const submitQaTurn = useCallback(async (params: {
+      rawInput: string;
+      baseHistoryMessages: DocumentChatMessage[];
+      turnAttachments: DocumentChatAttachment[];
+      clearComposer: boolean;
+    }) => {
+      const expandedTemplate = expandQuickTemplateCommand(
+        params.rawInput,
+        settings.qaQuickTemplates ?? [],
+      );
+      const question = expandedTemplate.expanded.trim();
 
       if (!currentDocument || !question) {
         return;
@@ -677,6 +926,19 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         return;
       }
 
+      const hasImageAttachment = params.turnAttachments.some(
+        (item) => item.kind === 'image' || item.kind === 'screenshot',
+      );
+      if (hasImageAttachment && activeQaPreset.supportsVision !== true) {
+        setQaError(
+          lRef.current(
+            `当前模型「${activeQaPreset.label}」未启用视觉能力，请移除图片附件或在设置中开启视觉支持/切换视觉模型。`,
+            `Model "${activeQaPreset.label}" does not support vision. Remove image attachments or enable vision / switch models.`,
+          ),
+        );
+        return;
+      }
+
       const currentSession = activeQaSession ?? createQaSession(localeRef.current);
       if (qaRunningSessionIds.includes(currentSession.id)) {
         setQaError(lRef.current('当前会话正在回复，请等待完成后再发送。', 'This chat is already replying. Wait for it to finish before sending again.'));
@@ -684,12 +946,12 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       }
 
       const nextUserMessage = createChatMessage('user', question, {
-        attachments: qaAttachments,
+        attachments: params.turnAttachments,
         modelId: activeQaPreset.id,
         modelLabel: activeQaPreset.label,
       });
       const nextMessages: DocumentChatMessage[] = [
-        ...currentSession.messages,
+        ...params.baseHistoryMessages,
         nextUserMessage,
       ];
       const nextAssistantMessage = createChatMessage('assistant', '', {
@@ -703,7 +965,10 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       ];
       const pendingSession: DocumentChatSession = {
         ...currentSession,
-        title: buildQaSessionTitle(localeRef.current, nextMessages),
+        title:
+          currentSession.messages.length > 0 && currentSession.title?.trim()
+            ? currentSession.title
+            : buildQaSessionTitle(localeRef.current, nextMessages),
         createdAt: currentSession.createdAt || nextUserMessage.createdAt,
         updatedAt: nextAssistantMessage.createdAt,
         messages: streamingMessages,
@@ -711,8 +976,16 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
 
       setQaSessions((current) => updateQaSession(current, pendingSession));
       setSelectedQaSessionId(currentSession.id);
-      setQaInput('');
-      setQaAttachments([]);
+      if (params.clearComposer) {
+        setQaInput('');
+        setQaAttachments([]);
+        setQaDraftsBySessionId((drafts) => {
+          if (!drafts[currentSession.id]) return drafts;
+          const next = { ...drafts };
+          delete next[currentSession.id];
+          return next;
+        });
+      }
       setQaRunningSessionIds((current) =>
         current.includes(currentSession.id) ? current : [...current, currentSession.id],
       );
@@ -726,10 +999,17 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         qaHistoryGenerationRef.current === requestGeneration &&
         qaHistoryReadyWorkspaceRef.current === currentDocument.workspaceId;
       let streamedAnswer = '';
+      let streamedThinking = '';
+      let thinkingStartedAt: number | null = null;
+      let thinkingFinishedAt: number | null = null;
       // Enriched with qaContext/citations once the request resolves; deltas never rebuild it.
       let streamAssistantMessage: DocumentChatMessage = nextAssistantMessage;
       const commitStreamedAnswer = (answer: string) => {
         streamedAnswer = answer;
+        const durationMs =
+          thinkingStartedAt !== null
+            ? Math.max(0, (thinkingFinishedAt ?? Date.now()) - thinkingStartedAt)
+            : undefined;
         setQaSessions((current) => {
           const nextSessions = updateQaSession(
             current,
@@ -739,6 +1019,9 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               streamAssistantMessage,
               answer,
               Date.now(),
+              streamedThinking.trim()
+                ? { thinking: streamedThinking, thinkingDurationMs: durationMs }
+                : undefined,
             ),
           );
           qaSessionsRef.current = nextSessions;
@@ -749,6 +1032,21 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       };
 
       try {
+        // 解析轻量确定性指令：@page N / @refs / @notes / @annotations
+        let cachedPdfTextForDirective = '';
+        if (/@(?:page|p|refs|references)\b/i.test(question) && pdfSource) {
+          cachedPdfTextForDirective = await loadCachedPdfDocumentText().catch(() => '');
+        }
+        const directiveResolution = resolveQaDirectives({
+          input: question,
+          blocks: blockReparse.effectiveBlocks,
+          pdfDocumentText: cachedPdfTextForDirective,
+          notes,
+          annotations,
+          paperWorkspaceId: currentDocument.workspaceId,
+          paperItemKey: currentDocument.itemKey,
+        });
+
         // 模型上下文预算：仅在填写 contextWindow 时装箱；未填写时交由服务端处理。
         const contextWindow = Number(activeQaPreset.contextWindow) || 0;
         let tokenBudget: number | undefined;
@@ -757,7 +1055,8 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           const historyTokens = estimateRagTokens(
             nextMessages.slice(-12).map((message) => message.content).join('\n'),
           );
-          const promptOverhead = estimateRagTokens(question) + 800;
+          const directiveTokens = estimateRagTokens(directiveResolution.injectedContext);
+          const promptOverhead = estimateRagTokens(question) + directiveTokens + 800;
           tokenBudget = contextWindow - outputTokens - historyTokens - promptOverhead;
           if (tokenBudget <= 0) {
             throw new Error(lRef.current(
@@ -770,7 +1069,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           resolveQaRequest(question, {
             tokenBudget,
             signal: controller.signal,
-            historyMessages: currentSession.messages,
+            historyMessages: params.baseHistoryMessages,
           }),
           controller.signal,
         );
@@ -817,9 +1116,23 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             return;
           }
 
+          if (thinkingStartedAt !== null && thinkingFinishedAt === null && answer.trim().length > 0) {
+            thinkingFinishedAt = Date.now();
+          }
           streamedAnswer = answer;
           // Transient per-tab slice: only the streaming bubble re-renders, qaSessions is untouched.
           readerQaStreamStore.update(currentSession.id, nextAssistantMessage.id, answer);
+        };
+
+        const updateStreamingThinking = (fullThinking: string) => {
+          if (!isRequestCurrent()) {
+            return;
+          }
+          if (thinkingStartedAt === null && fullThinking.length > 0) {
+            thinkingStartedAt = Date.now();
+          }
+          streamedThinking = fullThinking;
+          readerQaStreamStore.updateThinking(currentSession.id, nextAssistantMessage.id, fullThinking);
         };
 
         const answer = await askDocumentOpenAICompatibleStream(
@@ -833,6 +1146,8 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             maxOutputTokens: activeQaPreset.maxOutputTokens,
             reasoningEffort: qaReasoningEffort,
             responseLanguage: settings.uiLanguage === 'en-US' ? 'English' : 'Simplified Chinese',
+            additionalInstructions: settings.qaAdditionalInstructions || undefined,
+            directiveContext: directiveResolution.injectedContext || undefined,
             qaScopeMode: qaRequest.qaContext.scopeMode,
             title: currentDocument.title,
             authors: currentDocument.creators || undefined,
@@ -844,6 +1159,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           },
           {
             onDelta: (_delta, fullText) => updateStreamingAnswer(fullText),
+            onThinkingDelta: (_delta, fullThinking) => updateStreamingThinking(fullThinking),
           },
           controller.signal,
         );
@@ -859,6 +1175,9 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           const skippedTitles = qaRequest.qaContext?.skippedPaperTitles ?? [];
           const budgetSkipped = qaRequest.qaContext?.budgetSkippedCount ?? 0;
           const extras = [
+            ...(directiveResolution.summaryLabels.length > 0
+              ? [lRef.current(`已注入 ${directiveResolution.summaryLabels.join(' ')}`, `Pinned ${directiveResolution.summaryLabels.join(' ')}`)]
+              : []),
             ...(skippedTitles.length > 0
               ? [lRef.current(`已跳过：${skippedTitles.join('、')}`, `Skipped: ${skippedTitles.join(', ')}`)]
               : []),
@@ -908,17 +1227,100 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     }, [
       activeQaPreset,
       activeQaSession,
+      annotations,
+      blockReparse.effectiveBlocks,
       currentDocument,
+      loadCachedPdfDocumentText,
+      notes,
       onOpenPreferences,
-      qaAttachments,
-      qaConfigured,
+      pdfSource,
       qaAnswerRenderMode,
+      qaConfigured,
       qaReasoningEffort,
-      qaInput,
       qaRunningSessionIds,
       resolveQaRequest,
       selectedExcerpt?.text,
+      setQaDraftsBySessionId,
+      settings,
     ]);
+  const handleSubmitQa = useCallback(async (inputOverride?: string) => {
+      const currentSession = activeQaSession ?? createQaSession(localeRef.current);
+      await submitQaTurn({
+        rawInput: inputOverride ?? qaInput,
+        baseHistoryMessages: currentSession.messages,
+        turnAttachments: qaAttachments,
+        clearComposer: true,
+      });
+    }, [activeQaSession, qaAttachments, qaInput, submitQaTurn]);
+  const handleRegenerateQaMessage = useCallback(
+      (messageId: string) => {
+        if (!activeQaSession || qaRunningSessionIds.includes(activeQaSession.id)) return;
+        const targetIndex = activeQaSession.messages.findIndex((msg) => msg.id === messageId);
+        if (targetIndex < 0) return;
+
+        let userIndex = -1;
+        for (let i = targetIndex - 1; i >= 0; i -= 1) {
+          if (activeQaSession.messages[i].role === 'user') {
+            userIndex = i;
+            break;
+          }
+        }
+        if (userIndex < 0) return;
+        const userMessage = activeQaSession.messages[userIndex];
+        const baseHistory = activeQaSession.messages.slice(0, userIndex);
+        void submitQaTurn({
+          rawInput: userMessage.content,
+          baseHistoryMessages: baseHistory,
+          turnAttachments: userMessage.attachments ?? [],
+          clearComposer: false,
+        });
+      },
+      [activeQaSession, qaRunningSessionIds, submitQaTurn],
+    );
+  const handleEditAndResendQaMessage = useCallback(
+      (messageId: string, nextContent: string) => {
+        if (!activeQaSession || qaRunningSessionIds.includes(activeQaSession.id)) return;
+        const trimmed = nextContent.trim();
+        if (!trimmed) return;
+        const targetIndex = activeQaSession.messages.findIndex((msg) => msg.id === messageId);
+        if (targetIndex < 0) return;
+        const userMessage = activeQaSession.messages[targetIndex];
+        const baseHistory = activeQaSession.messages.slice(0, targetIndex);
+        void submitQaTurn({
+          rawInput: trimmed,
+          baseHistoryMessages: baseHistory,
+          turnAttachments: userMessage.attachments ?? [],
+          clearComposer: false,
+        });
+      },
+      [activeQaSession, qaRunningSessionIds, submitQaTurn],
+    );
+  const handleDeleteQaMessage = useCallback(
+      (messageId: string) => {
+        if (!activeQaSession || qaRunningSessionIds.includes(activeQaSession.id)) return;
+        const idx = activeQaSession.messages.findIndex((msg) => msg.id === messageId);
+        if (idx < 0) return;
+
+        const target = activeQaSession.messages[idx];
+        const removeIds = new Set<string>([target.id]);
+        if (target.role === 'user' && activeQaSession.messages[idx + 1]?.role === 'assistant') {
+          removeIds.add(activeQaSession.messages[idx + 1].id);
+        } else if (target.role === 'assistant' && idx > 0 && activeQaSession.messages[idx - 1]?.role === 'user') {
+          removeIds.add(activeQaSession.messages[idx - 1].id);
+        }
+
+        const remaining = activeQaSession.messages.filter((msg) => !removeIds.has(msg.id));
+        const updatedSession: DocumentChatSession = {
+          ...activeQaSession,
+          messages: remaining,
+          updatedAt: Date.now(),
+        };
+        setQaSessions((current) => updateQaSession(current, updatedSession));
+        forceSaveCurrentPaperHistoryRef.current();
+        setStatusMessage(lRef.current('已删除该轮对话', 'Deleted conversation turn'));
+      },
+      [activeQaSession, qaRunningSessionIds, setQaSessions],
+    );
   const handleStopQa = useCallback(() => {
       if (selectedQaSessionId) qaAbortControllersRef.current.get(selectedQaSessionId)?.abort();
     }, [selectedQaSessionId]);
@@ -1058,12 +1460,16 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           qaScopeMode,
           qaScopePaperIds,
           qaScopePaperOptions,
+          qaScopeCategories: libraryCategories,
+          qaQuickTemplates: settings.qaQuickTemplates ?? [],
           qaAnswerRenderMode,
           qaReasoningEffort,
           qaLoading: selectedQaSessionLoading,
           qaRunningSessionIds,
           qaError,
           screenshotLoading: screenshotBusy,
+          chatFocusSignal,
+          activeNoteTitle,
           onQaInputChange: setQaInput,
           onQaSubmit: handleAssistantQaSubmit,
           onQaStop: handleStopQa,
@@ -1074,12 +1480,20 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           onQaReasoningEffortChange: setQaReasoningEffort,
           onQaSessionCreate: handleCreateQaSession,
           onQaSessionSelect: handleSelectQaSession,
+          onQaSessionRename: handleRenameQaSession,
           onQaSessionDelete: handleDeleteQaSession,
+          onQaExportSessionMarkdown: (sessionId?: string) => void handleExportQaSessionMarkdown(sessionId),
+          onQaSaveSessionAsNote: handleSaveSessionAsNote,
+          onQaRegenerateMessage: handleRegenerateQaMessage,
+          onQaEditAndResendMessage: handleEditAndResendQaMessage,
+          onQaDeleteMessage: handleDeleteQaMessage,
           onSelectImageAttachments: handleAssistantSelectImageAttachments,
           onSelectFileAttachments: handleAssistantSelectFileAttachments,
+          onAddAttachments: handleAddQaAttachments,
           onCaptureScreenshot: handleAssistantCaptureScreenshot,
           onRemoveAttachment: handleRemoveAttachment,
           onCitationClick: handleSelectQaCitation,
+          onCitationOpenInNewTab: handleOpenCitationInNewTab,
           onCitationContext: handlePreviewQaCitationContext,
           onCreateStandaloneNote: handleCreateStandaloneNote,
           onSelectNote: handleSelectNote,
@@ -1089,6 +1503,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           onNotePaperClick,
           onAddSelectionToNote: handleAssistantAddSelectionToNote,
           onSaveAssistantMessageAsNote: handleSaveAssistantMessageAsNote,
+          onAppendAssistantMessageToNote: handleAppendAssistantMessageToNote,
           selectedExcerpt,
           selectedExcerptTranslation,
           selectedExcerptTranslating,
@@ -1100,13 +1515,17 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         }),
       [
         activeNoteId,
+        activeNoteTitle,
         aiConfigured,
         assistantActivePanel,
+        chatFocusSignal,
         currentDocument,
         currentJsonName,
         currentPdfName,
         documentSource,
         flatBlocks.length,
+        handleAddQaAttachments,
+        handleAppendAssistantMessageToNote,
         handleAssistantAddSelectionToNote,
         handleAppendSelectedExcerptToQa,
         handleAssistantCaptureScreenshot,
@@ -1114,16 +1533,23 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         handleCreateQaSession,
         handleCreateStandaloneNote,
         handleAssistantDeleteNote,
+        handleDeleteQaMessage,
         handleDeleteQaSession,
+        handleEditAndResendQaMessage,
+        handleExportQaSessionMarkdown,
         handleJumpToNoteAnchor,
+        handleOpenCitationInNewTab,
         onNotePaperClick,
         handlePendingNoteAnchorInsertHandled,
         handleQaPresetChange,
         handleReaderNoteExternalUpdateApply,
+        handleRegenerateQaMessage,
         handleRemoveAttachment,
+        handleRenameQaSession,
         handleAssistantSelectFileAttachments,
         handleAssistantSelectImageAttachments,
         handleSaveAssistantMessageAsNote,
+        handleSaveSessionAsNote,
         handleSelectNote,
         handleSelectQaAttachments,
         handleSelectQaCitation,
@@ -1133,6 +1559,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         handleStopQa,
         handleAssistantTranslateSelectedExcerpt,
         handleAssistantUpdateNote,
+        libraryCategories,
         notePaperCandidates,
         notes,
         notesError,
@@ -1164,6 +1591,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         selectedExcerptTranslation,
         selectedQaPresetId,
         selectedQaSessionId,
+        settings.qaQuickTemplates,
         statusMessage,
         translatedCount,
         updateQaScope,
@@ -1231,7 +1659,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     };
   }, [bridgeState, onBridgeStateChange, tabId]);
 
-  return { assistantSidebarProps, bridgeState, effect_116, effect_117, effect_236, effect_244, effect_245, effect_265, effect_277, handleAssistantAddSelectionToNote, handleAssistantCaptureScreenshot, handleAssistantDeleteNote, handleAssistantQaSubmit, handleAssistantSelectFileAttachments, handleAssistantSelectImageAttachments, handleAssistantTranslateSelectedExcerpt, handleAssistantUpdateNote, handleAttachAssistant, handleBridgeCancelTranslate, handleBridgeCloudParse, handleBridgeGenerateSummary, handleBridgeTranslate, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaSession, handleLocateRagContextSlice, handleOpenFloatingAssistant, handlePreviewQaCitationContext, handleQaPresetChange, handleRemoveAttachment, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolveQaRequest, selectedQaSessionLoading, setRagContextCitation, updateQaScope };
+  return { activeNoteTitle, assistantSidebarProps, bridgeState, chatFocusSignal, effect_116, effect_117, effect_236, effect_244, effect_245, effect_265, effect_277, handleAddQaAttachments, handleAskAiAboutBlock, handleAssistantAddSelectionToNote, handleAssistantCaptureScreenshot, handleAssistantDeleteNote, handleAssistantQaSubmit, handleAssistantSelectFileAttachments, handleAssistantSelectImageAttachments, handleAssistantTranslateSelectedExcerpt, handleAssistantUpdateNote, handleAttachAssistant, handleBridgeCancelTranslate, handleBridgeCloudParse, handleBridgeGenerateSummary, handleBridgeTranslate, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handleOpenFloatingAssistant, handlePreviewQaCitationContext, handleQaPresetChange, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolveQaRequest, selectedQaSessionLoading, setRagContextCitation, updateQaScope };
 }
 
 export type ReaderQaApi = ReturnType<typeof useReaderQa>;
