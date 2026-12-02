@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.4.46。更新日期：2026-12-03。
+> 适用版本：v0.5.0。更新日期：2026-12-03。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`）。Proma、Pi、Codex、Claude 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
 
@@ -205,9 +205,9 @@ export PAPERQUAY_DATA_DIR="D:/MyPaperQuayData"
 | `hybrid` | 强制尝试混合检索；不可用时降级为关键词检索，并返回 `warning` |
 | `keyword` | 只用关键词检索，不发起网络请求 |
 
-- 混合检索把查询向量化，在 `sqlite-vec` 索引上做 KNN 召回（传 `paperId` 时限定单篇），再与 FTS5 结果经 RRF 融合。`retrievalMode` 标明实际生效的方式（`hybrid`/`keyword`），每条结果的 `channels` 标明命中通道（`vector`/`fts`/`like`）。
-- 关键词检索在分词失败、短词或特殊字符时回退到 LIKE 模糊匹配。
-- 笔记向量只覆盖标题和可编辑正文，不含锚点证据和原文快照。向量由应用在保存、导入、vault 回导后生成；已有笔记可在笔记工具栏手动重建。`search_notes` 空查询按笔记排序返回。
+- 混合检索把查询向量化，在 `sqlite-vec` 索引上做 KNN 召回（传 `paperId` 时限定单篇，已排除文献与合法 `(document_key, source_type)` 在预过滤阶段剔除），再与 FTS5 结果和短词精确兜底通道（`exact`，覆盖双字中文术语、双字英文缩写、公式与文献编号）经 RRF 融合，并执行同页 `mineru-markdown` 优先去重与单篇多样性配额。`retrievalMode` 标明实际生效的方式（`hybrid`/`keyword`），每条结果的 `channels` 标明命中通道（`vector`/`fts`/`exact`/`like`）。
+- 关键词检索在停用词过滤后命中为空、分词失败、短词或特殊字符时回退到精确或 LIKE 模糊匹配。
+- 笔记向量只覆盖标题和可编辑正文，不含锚点证据和原文快照。向量由应用在保存、导入、vault 回导后生成；已有笔记可在笔记工具栏手动重建。`search_notes` 使用单次批量向量 KNN 与 `bm25` 相关性排序，空查询按笔记排序返回。
 
 **配置与隐私**：服务读取 `<数据目录>/.settings/paperquay.config.json` 中的 `settings.embeddingBaseUrl`、`embeddingModel`、`embeddingDimensions` 和 `secrets.embeddingApiKey`，应用内改配置后下一次调用即生效。混合检索会把查询文本发送到该 Embedding 端点。设 `PAPERQUAY_MCP_EMBEDDING=off` 可禁用这类请求，强制关键词检索。
 

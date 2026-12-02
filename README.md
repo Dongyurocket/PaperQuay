@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.43-2563eb?style=flat-square" alt="Version v0.4.43">
+  <img src="https://img.shields.io/badge/version-v0.5.0-2563eb?style=flat-square" alt="Version v0.5.0">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,12 +57,13 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
-- **v0.4.43**：修复知识图谱布局退化。0.4.42 让画布重新画出节点与边，但所有节点坐标共线（`x === y`），整张图挤成一条 45° 斜线；全量布局改为由 fcose 做谱初始化（`randomize: true`），增量刷新仍保持 `randomize: false`，新增节点不会让已有节点整体重排。
-- **v0.4.42**：修复 0.4.41 桌面验收发现的 2 个 P1 与 2 个 P2：图谱空白与 `Cannot read properties of null (reading 'value')` 崩溃、设置「AI 模型」不可达、笔记「任务列表」点击无响应、筛选无结果沿用空库文案；同时统一 RAG 状态术语并加固笔记「未保存」判定。
-- **v0.4.41**：完成「文献级 RAG 索引管理与知识图谱显示优化」。RAG 状态可从文献库角标直接建立/重试/更新/移出并按状态筛选，支持选中批量索引与失败自动重试；图谱改为以论文为中心的语义网络，新增互近邻 kNN 语义边、视图模式、着色、节点详情、搜索聚光、LOD 与位置持久化。
-- **v0.4.39**：完成 2026-11-22 启动的代码、架构与 UI 专项审计（第 1–12R 批）。目录授权不再扩散到父目录，Vault 参考文献不再重复，图谱深色标签可读，axe 覆盖扩展到笔记与设置子页；启动与 Library 首屏加快，Notes/Graph 改为首次打开时加载。
-- **v0.4.36**：新增“用 RetainPDF 生成译版”。应用调用本机 RetainPDF 完成整本翻译，并自动下载、附加译版 PDF；任务进度进入全局任务条，重启后可续跑。
-- **v0.4.32**：只保留外部 Agent 接入，移除应用内独立 Agent、Agent 记忆和笔记 AI 润色；MinerU OCR 重试成为唯一解析降级入口；阅读器问答支持当前文献、选定文献和全库三档范围。
+- **v0.5.0**：里程碑版本，涵盖五批核心升级与底层加固。RAG 升级 `mineru-chunks-v4` 中文与长表保结构分块、停用词与短词精确兜底、余弦 `vec0` 与单篇多样性配额、多轮追问条件 Query 改写及笔记批量 KNN + BM25；引入统一 Prompt 注册表、`[S1]` 引用徽章与悬停预览、流式思考过程折叠、消息重试/编辑/删除、贴图与图表公式块一键提问、`@page/@refs/@notes/@annotations` 指令与 `/` 快捷模板；侧边问答迁入 SQLite 主库支持跨文献全局会话、跨会话搜索与 `.pqbackup` 备份重映射；知识图谱清零 8 项交互与数据 Bug，重构章节加权文档向量、自适应 ABTT 互近邻与全量本地互引，新增 Louvain 主题社区发现、多维分面筛选、社区一键跨文献问答/生成阅读清单，以及第 35 个 MCP 工具 `get_paper_graph_neighbors`；同步修复多文献归属混乱、分阶段重建权限绕过、LLM 参数丢失、SSE 断帧及后台标签页回答丢失等 P0 缺陷。
+- **v0.4.46**：MCP 工具扩展至 34 个（新增文库总览、单篇精读上下文、大纲、参考文献、引用导出与 PDF 批注读取），并将 5 个配套 Skills 收敛为仓库单一事实源。
+- **v0.4.45**：新增 MinerU 识别结果手动编辑与多余块隐藏，解析编辑层持久化保存并统一生效至正文、目录、翻译、摘要、问答与 RAG 索引。
+- **v0.4.44**：修复 AI 重解析区块后译文不同步的问题，译文缓存升级 v2 按块校验源文本指纹。
+- **v0.4.43**：修复知识图谱全量布局退化为 45° 共线的问题（全量启用 `fcose` 谱初始化，增量保持就近落位）。
+- **v0.4.42**：修复 0.4.41 桌面验收发现的图谱空外环崩溃、设置「AI 模型」滚轮不可达、笔记任务列表与筛选空态等缺陷。
+- **v0.4.41**：完成文献级 RAG 索引状态管理、批量索引、失败自动重试与以论文为中心的语义知识图谱。
 
 完整记录见 [CHANGELOG.md](./CHANGELOG.md)，安装包见 [Releases](https://github.com/Dongyurocket/PaperQuay/releases)。
 
@@ -76,15 +77,15 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 | 元数据 | 按 DOI 或标题查询 OpenAlex，Crossref 兜底；中文论文未命中时由模型提取首页信息；支持作者单位、ORCID、论文语言、引用键和 BibTeX 导出 |
 | 分类与标签 | 多级分类、拖拽排序、标签、收藏 |
 | 文档解析 | MinerU 云端解析；多 Key 轮换、超长文档分卷合并、OCR 重试；支持强制重新识别和解析缓存自愈 |
-| 阅读器 | PDF 与结构块联动、批注、阅读热力、长文档窗口化、沉浸模式；排版清洗、BBox 原始切片和单块 AI 重析 |
-| 翻译 | 全文翻译与块级缓存、划词翻译、批量翻译标题；中文文献跳过翻译；支持附加译版 PDF 和独立语言设置 |
-| 论文概览 | 按背景、问题、方法、实验、发现、结论和局限分节保存，打开即读缓存 |
-| 阅读器问答 | 基于本地 RAG 证据回答，可限定当前文献、选定文献或全库；引用带页码和证据类型，可停止生成并存为笔记 |
-| 笔记 | Tiptap 富文本；8 种页面类型和 11 个模板；双链、标签、文献引用、摘录卡、引用样式、笔记图谱与 Obsidian 兼容 vault |
-| 本地 RAG | 向量 KNN + FTS5 + RRF 混合检索；文献级索引状态角标与筛选、选中批量建立/更新/重试、失败自动重试；支持暂停、继续、取消和单篇移出知识库 |
-| 知识图谱 | 文献、笔记、标签、分类和引用节点；以论文为中心的语义网络（互近邻 kNN 语义边、语义邻居数 K）；视图模式、着色、节点详情、搜索聚光、LOD 与位置持久化；支持语义相似、参考文献、共同作者和自定义关系 |
+| 阅读器 | PDF 与结构块联动、批注、阅读热力、长文档窗口化、沉浸模式；排版清洗、BBox 原始切片、单块 AI 重析、识别结果手动编辑/隐藏与重析译文指纹同步 |
+| 翻译 | 全文翻译与块级指纹缓存、划词翻译、批量翻译标题、独立标题翻译；支持术语表、领域风格规则、RPM 限速、中文文献跳过及附加译版 PDF |
+| 论文概览 | 按背景、问题、方法、实验、发现、结论和局限分节保存，上下文预算自适应裁剪，打开即读缓存 |
+| 阅读器问答 | SQLite 持久化与跨文献全局会话、跨会话搜索；基于本地 RAG（当前文献/选定文献/全库）与多轮条件 Query 改写；`[S1]` 引用悬停预览与跨文献新标签跳转、流式思考折叠、重试/编辑/删除、`Ctrl+V` 贴图与图表公式块一键提问、`@page/@refs/@notes/@annotations` 与 `/` 快捷模板、HTML 沙盒公式定位及存为/追加笔记 |
+| 笔记 | Tiptap 富文本；8 种页面类型和 11 个模板；双链、标签、文献引用、摘录卡、引用样式、笔记图谱、Obsidian 兼容 vault 及 BM25 + 批量 KNN 混合检索 |
+| 本地 RAG | 向量 KNN（余弦距离）+ FTS5 + 短词精确兜底 + RRF 混合检索；`mineru-chunks-v4` 中文与长表保结构分块、单篇多样性配额；文献级状态筛选、选中批量建立/更新/重试与自动重试 |
+| 知识图谱 | 文献、笔记、标签、分类和引用节点；章节加权文档向量与自适应 ABTT 互近邻语义边（带桥接保护与可解释性）；全量本地互引、Louvain 主题社区发现、多维分面筛选、笔记体检联动、BFS 同心局部径向布局、LOD 与社区一键跨文献问答/生成阅读清单 |
 | Zotero | 读取 `zotero.sqlite` 临时副本，不改原库；支持全量导入或按分类、条件检索后选择性同步 |
-| 备份 | 密码保护的 `.pqbackup` 单文件导出与导入；导入后重启替换，并保留回滚点 |
+| 备份 | 密码保护的 `.pqbackup` 单文件导出与导入；完整包含 SQLite 问答会话、解析编辑层、缓存与跨机路径自动重映射，导入后重启替换并保留回滚点 |
 | 其他 | 浅色 / 深色主题、命令面板（`Ctrl+K`）、应用内更新检查 |
 
 操作步骤见[用户手册](./docs/USER_MANUAL.zh-CN.md)。
@@ -136,9 +137,9 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## MCP 与外部 Agent
 
-PaperQuay 内置 MCP stdio 服务，外部 Agent 可直接读取本地 SQLite。当前提供 34 个工具（只读 20、写入 14）。
+PaperQuay 内置 MCP stdio 服务，外部 Agent 可直接读取本地 SQLite。当前提供 35 个工具（只读 21、写入 14）。
 
-- **只读检索**：`get_library_overview`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_paper_outline`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_paper_references`、`export_citations`、`list_annotations`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
+- **只读检索**：`get_library_overview`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_paper_outline`、`get_paper_graph_neighbors`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_paper_references`、`export_citations`、`list_annotations`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
 - **Zotero**：`zotero_list_collections`、`zotero_search_items`、`zotero_preview_sync`、`paperquay_sync_from_zotero`
 - **文库写入**：`import_pdfs`、`manage_category`、`set_paper_categories`、`update_paper`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`
 - **笔记维护**：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`
@@ -147,7 +148,7 @@ PaperQuay 内置 MCP stdio 服务，外部 Agent 可直接读取本地 SQLite。
 
 `PAPERQUAY_MCP_WRITE=off` 可全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 可禁用向量检索的网络请求。
 
-**接入方式**：安装包已内置 34 工具 MCP 服务，无需单独安装。安装版打开“设置 → MCP 服务”，复制 Proma、Claude 或 Codex 配置；它使用 `PaperQuay.exe` 和 `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`，无需另装 Node.js。源码用户使用 `node bin/paperquay-mcp.cjs`。
+**接入方式**：安装包已内置 35 工具 MCP 服务，无需单独安装。安装版打开“设置 → MCP 服务”，复制 Proma、Claude 或 Codex 配置；它使用 `PaperQuay.exe` 和 `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`，无需另装 Node.js。源码用户使用 `node bin/paperquay-mcp.cjs`。
 
 **源码运行 MCP**（Node.js ≥ 22.13）：克隆仓库后，把下面的片段放进 Agent 配置，`--data-dir` 指向本机 PaperQuay 数据目录（未指定时服务会自动探测）：
 

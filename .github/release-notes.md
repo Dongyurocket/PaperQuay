@@ -1,29 +1,31 @@
 # PaperQuay v{{VERSION}}
 
-本版本把 MCP 从「能查能写」补齐到「能先摸底、再精读、能导出引用」，并把配套 Skills 收敛为仓库单一事实源，更新后不再需要手工同步两份。
+本版本是继 `v0.4.46` 之后的里程碑迭代，合入 Batch 1–4 五个批次的核心升级与底层修复，重点提升**多文献/中文 RAG 检索质量、侧边问答交互与 SQLite 持久化、知识图谱社区发现与研究联动、内置 Prompt 契约与 LLM 传输稳定性**，并将 MCP 扩展至 **35 个工具**。
 
-## MCP：34 个工具（20 只读 + 14 写入）
+## 核心更新
 
-新增 6 个只读工具：
+### 1. 知识库检索（RAG v2）与笔记混合检索
+- **中文与长表分块升级（`mineru-chunks-v4`）**：修复中文断句要求空格的问题，引入 `420` token 上限保护并避开公式块内部切分；HTML 表格转为结构化 Markdown，超长表格切片自动重复表注与表头；分块附带 `[Paper: <Title> | Section: <SectionPath>]` 检索头。
+- **混合检索提质**：新增中英文停用词过滤、中文重叠切分与面向双字中文/双字英文缩写/公式文献编号的 `'exact'` 有界精确通道；`vec0` 向量表改用 `cosine` 距离并采用受控过采样（`knnLimit <= 256`）与合法对预过滤；`library` 与 MCP 统一启用同页 `mineru-markdown` 优先去重与单篇多样性配额。
+- **多轮追问改写与性能**：新增条件触发式轻量 Query 改写（默认开启，可在设置关闭）；`selected` 范围复用单次查询嵌入；笔记混合检索改为单次批量 KNN + `bm25` 相关性排序。
 
-- **`get_library_overview`**：一次拿到文献 / 收藏 / 未分类 / 附件数量、分类分布、最近入库、RAG 就绪与失败数、笔记统计。
-- **`get_paper_brief`**：单篇精读上下文，聚合元数据、附件与翻译版、索引状态、大纲前 30 节、最近批注、笔记统计与参考文献。
-- **`get_paper_outline`**：章节大纲，优先 MinerU 标题（兼容 `content_list_v2` 与 v1），缺失时回退 RAG `section_path`。
-- **`list_paper_references`**：某篇的参考文献，按 DOI / 标题标记是否已在本地文库。
-- **`export_citations`**：BibTeX / RIS / CSL-JSON，单次最多 50 篇，字段与桌面端导出一致。
-- **`list_annotations`**：PDF 高亮与区域批注，含页码、原文、批注、颜色与 bbox。
+### 2. SQLite 问答会话与侧边栏交互升级
+- **SQLite 主库持久化与无损迁移**：问答会话迁入主库 `qa_sessions` / `qa_messages` / `qa_search_fts`，首次打开自动从 `localStorage` 无损迁移，不再受 40 条消息与配额淘汰限制；支持跨已打开文献续聊的「跨文献全局会话」与跨会话关键词搜索；`.pqbackup` 完整备份并重映射路径与文献 ID。
+- **统一 Prompt 与 `[S1]` 证据徽章**：7 类内置 Prompt 收口至 `electron/backend/prompts/`（开放翻译术语表/领域规则、QA/摘要补充指令、笔记提炼语言偏好与 `/` 快捷模板）；问答证据统一为 `[S1]`，支持悬停预览原文、跨文献新标签页跳转与 HTML 沙盒内 KaTeX MathML 点击定位。
+- **高频科研体验**：支持流式思考过程折叠与计时、单轮重试/编辑/删除、代码块复制、整段导出 Markdown、存为或追加到当前笔记、`Ctrl+V` 贴图、MinerU/PDF 图表公式块「向 AI 提问此图/表/公式」、`@page/@refs/@notes/@annotations` 指令、独立浮窗位置尺寸记忆（不再卸载右侧其余面板）。
 
-`search_papers` 增加 `author`、`yearFrom` / `yearTo`、`ragEnabled`、`sort`、`offset`，响应增加 `matchedTotal` 与 `hasMore`。
+### 3. 知识图谱 v2：社区发现、语义/引用重构与研究联动
+- **Louvain 主题社区与科研工作流**：接入多层次加权 Louvain 社区发现与自动命名；侧栏新增「主题社区」、多维「分面筛选」与「笔记体检」联动过滤；Inspector 邻接点/关系/共同引文一键跳转；选中社区或局部邻域可一键发起「跨文献问答」或「生成主题阅读清单笔记」。
+- **向量与互引重构**：文档向量迁至 `rag_document_vectors_v2`（仅主来源按章节加权池化）；ABTT 升级自适应主成分与桥接保护，附带语义边可解释性；本地互引取消 48 条截断并修复含括号 DOI 识别，写入自动失效图谱缓存。
+- **8 项图谱 Bug 清零**：修复节点 `doi`、超长自定义关系容错、超节点双击展开、图例自锁、切回刷新、Spotlight/滑块误触发 `cy.fit()`、局部 BFS 同心径向布局（深度 `1–4`）与 legacy v1 位置缓存污染。
 
-## Skills：五个，仓库单一事实源
+### 4. P0 底层与传输加固
+- 修复多文献问答 `usedChunkIds` 冲突覆盖与归属混乱；6 个分阶段重建 IPC 命令纳入 `ragMembership` 权限锁与严格校验；全链路透传 `maxOutputTokens` 与 `extra.temperature`；清洗孤立 UTF-16 代理项、适配推理模型参数、重构 SSE 流式读取与后台标签落盘；收窄输出后处理避免误截断学术正文。
 
-- `paperquay-knowledge-search`：文献、证据、大纲、批注与引用检索。
-- `paperquay-library-manage`：导入、分类、元数据与删除。
-- `paperquay-notes`：笔记与文件夹维护。
-- `paperquay-zotero-sync`：预检后选择性同步。
-- `paperquay-research-workflow`：从方向摸底到综述 / 写作素材的任务编排。
+### 5. MCP（35 工具）与 Skills
+- 新增只读工具 **`get_paper_graph_neighbors`**（21 只读 + 14 写入）；仓库 `skills/` 五个配套 Skill（`paperquay-knowledge-search`、`paperquay-library-manage`、`paperquay-notes`、`paperquay-zotero-sync`、`paperquay-research-workflow`）同步覆盖全部 35 工具。
 
-外部用户从 GitHub 安装：
+外部用户从 GitHub 安装 Skills：
 
 ```bash
 git clone --depth 1 https://github.com/Dongyurocket/PaperQuay.git
@@ -32,20 +34,19 @@ node PaperQuay/scripts/sync-skills.cjs --target "<你的 Agent skills 目录>"
 
 ## 安装与接入
 
-- **应用**：从本 Release 下载 `PaperQuay-0.4.46-win-x64.exe` 安装。仅维护 Windows x64。
-- **MCP**：安装包已内置 34 工具服务，无需单独安装。打开「设置 → MCP 服务」，复制 Proma / Claude / Codex 配置即可；源码用户运行 `node bin/paperquay-mcp.cjs`。
-- **Skills**：按上面的 GitHub 命令复制到 Agent 的 skills 目录；`node PaperQuay/scripts/sync-skills.cjs --check --target ...` 可校验。
+- **应用**：从本 Release 下载 `PaperQuay-{{VERSION}}-win-x64.exe` 安装。仅维护 Windows x64。
+- **升级迁移**：首次启动或打开阅读器时自动将旧 `localStorage` 问答会话迁移到 SQLite；`mineru-chunks-v4` 与 `rag_document_vectors_v2` 按需后台升级，旧索引期间保持可用。升级前仍建议先在「设置 → 备份与迁移」导出 `.pqbackup`。
+- **MCP**：安装包已内置 35 工具服务，无需单独安装 Node.js。打开「设置 → MCP 服务」，复制 Proma / Claude / Codex 配置即可；源码用户运行 `node bin/paperquay-mcp.cjs`。
 
 ## 验证
 
-- `npm run build`、`npm run typecheck`、`tsc -p tsconfig.checkjs.json`：通过。
-- `npm test`：1,606 项，1,596 通过、10 跳过、0 失败。
-- `npm run mcp:doctor`：7 PASS / 0 WARN / 0 FAIL（0.4.46、34 工具、文档计数一致、Skills 同步、配置描述一致）。
-- stdio 握手：`serverInfo.version = 0.4.46`，`tools/list` 返回 34 个工具。
-- 本机真实数据只读冒烟：196 篇文献、170 篇就绪索引；大纲在 MinerU 与 RAG 两种来源下均可用。
+- `npm run lint`：0 error / 187 warning（阈值 206）。
+- `npm run typecheck`：六套 tsconfig（含 `checkJs`）全部通过。
+- `npm run build`：通过（`bundle-preload.cjs` + `typecheck` + `vite build`）。
+- `npm test`：1,665 项，1,655 通过、10 跳过、0 失败。
+- `npm run skills:check` / `npm run mcp:doctor`：5 个 Skills 同步通过；`mcp:doctor` 6 pass / 1 warn / 0 fail（版本 `0.5.0`、35 工具、文档计数一致；仅开发机未创建全局 `mcp.json`）。
 
 ## 已知限制
 
-- 只发布和维护 Windows x64 安装包。
-- 已建立的 RAG 索引需要重新索引后才会包含最新的识别编辑文本。
-- `get_paper_outline` 的完整性取决于 MinerU 标题层级；没有标题时回退到 RAG 章节路径，可能只有一级章节。
+- 只发布和维护 Windows x64 安装包；Windows 安装包未代码签名。
+- 本轮发布前未在打包后的桌面安装版窗口上执行逐项手工点选验收（仅完成自动化构建、类型检查、Lint、单元测试及 MCP/Skills 自检），安装后建议抽测一次阅读器问答、图谱社区联动与备份导入导出。

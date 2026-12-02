@@ -86,7 +86,16 @@ function repairJsonLatexBackslashes(raw) {
 function hasControlCharLatexCorruption(value) {
   if (typeof value === 'string') {
     // \x08 (\b) or \x0c (\f) followed by letters almost always came from unescaped \beta/\bar/\frac
-    return /[\x08\x0c][a-zA-Z]/.test(value);
+    for (let i = 0; i < value.length - 1; i += 1) {
+      const code = value.charCodeAt(i);
+      if (code === 0x08 || code === 0x0c) {
+        const nextCode = value.charCodeAt(i + 1);
+        if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
   if (Array.isArray(value)) {
     return value.some(hasControlCharLatexCorruption);

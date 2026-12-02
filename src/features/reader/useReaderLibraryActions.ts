@@ -1132,7 +1132,10 @@ export function useReaderLibraryActions({
       setPreferencesOpen,
       setPreferredPreferencesSection,
       setStatusMessage,
+      settings.translationGlossary,
+      settings.translationRequestsPerMinute,
       settings.translationSourceLanguage,
+      settings.translationStyleRules,
       translationModelPreset,
     ],
   );
@@ -1308,7 +1311,10 @@ export function useReaderLibraryActions({
       setPreferredPreferencesSection,
       setStatusMessage,
       settings.libraryBatchConcurrency,
+      settings.translationGlossary,
+      settings.translationRequestsPerMinute,
       settings.translationSourceLanguage,
+      settings.translationStyleRules,
       translationModelPreset,
     ],
   );

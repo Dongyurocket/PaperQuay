@@ -4,6 +4,51 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.5.0] - 2026-12-03
+
+本版本是继 0.4.46 后的次版本号里程碑迭代，合入 Batch 1 至 Batch 4 五个批次的核心能力升级与底层修复（141 个文件改动），覆盖本地 RAG 提质、统一 Prompt 注册表与侧边会话 UX、SQLite 会话持久化、知识图谱 v2 语义/引用重构与 Louvain 社区发现，以及第 35 个 MCP 工具。
+
+详细设计与实现见 `docs/changes/`：
+
+- Batch 1（P0）：`docs/changes/2026-12-02-batch1-p0-rag-llm-sidechat-fixes.md`
+- Batch 2（RAG v2）：`docs/changes/2026-12-02-batch2-rag-retrieval-quality-v2.md`
+- Batch 3A（Prompt 与侧边 UX）：`docs/changes/2026-12-02-batch3a-prompts-and-sidechat-ux.md`
+- Batch 3B（SQLite 会话）：`docs/changes/2026-12-03-batch3b-qa-sessions-sqlite-storage.md`
+- Batch 4（知识图谱 v2）：`docs/changes/2026-12-03-batch4-knowledge-graph-v2.md`
+
+### 新增
+
+- **SQLite 问答会话与跨文献全局会话（Batch 3B）**：主库 `paperquay-library.sqlite` 新增 `qa_sessions`、`qa_messages` 与 `qa_search_fts`（7 个 `qa_sessions_*` IPC 命令）；解除单会话 40 条消息截断与 `localStorage` 满额淘汰；支持跨已打开文献续聊的「跨文献全局会话」、历史弹窗「当前文献 / 跨文献全局 / 全部会话」三态切换及防抖关键词检索；`.pqbackup` 自动备份问答表并在恢复时重映射路径与文献 ID。
+- **侧边会话多模态、思考折叠与快捷指令（Batch 3A）**：支持流式思考过程折叠与耗时统计；支持重试、编辑重发、删除单轮、代码块复制、会话重命名、整段导出 Markdown 与 `[S1]` 转为可点击锚点后存为/追加到当前笔记；支持 `Ctrl+V` 贴图/拖拽附件及 MinerU/PDF 图表公式块「向 AI 提问此图/表/公式」；新增 `@page N` / `@page N-M` / `@refs` / `@notes` / `@annotations` 指令与 `/` 快捷模板；选定文献范围弹窗支持搜索、分类筛选与 RAG 徽章；HTML 视觉模式支持沙盒内 KaTeX MathML 与 `[S1]` 点击定位。
+- **统一 Prompt 注册表与安全扩展口（Batch 3A）**：`electron/backend/prompts/` 统一管理 7 类内置版本化 Prompt（`SUMMARY_PROMPT_VERSION = 'summary-prompt-v5'`）；新增翻译术语表/领域风格规则、QA/摘要补充指令、笔记提炼语言偏好与侧边快捷模板设置；新增独立标题翻译 Prompt 与单段翻译 RPM 限速。
+- **RAG 分块 `mineru-chunks-v4` 与多轮 Query 改写（Batch 2）**：中文断句不再要求空格，引入 `420` token 上限保护（避开公式块内部）；HTML 表格转结构化 Markdown 并为跨片表格重复表注与表头；分块附带 `[Paper: <Title> | Section: <SectionPath>]` 检索头；新增多轮追问条件触发式 Query 改写（默认开启，可在设置关闭）。
+- **知识图谱 Louvain 主题社区、分面筛选与科研联动（Batch 4）**：`src/shared/graphCommunities.cjs` 实现多层次加权 Louvain 社区发现并自动命名；侧栏新增「主题社区」、多维「分面筛选」与「笔记体检」联动过滤；Inspector 支持邻接点、自定义关系与共同引文一键跳转；支持对社区或局部邻域一键发起「跨文献问答」或「生成主题阅读清单笔记」。
+- **MCP 第 35 工具 `get_paper_graph_neighbors`（Batch 4）**：暴露单篇文献的本地互引、语义近邻、自定义关系、共同作者与关联笔记，总工具数升至 35（21 只读 / 14 写入）。
+
+### 改进
+
+- **RAG 与笔记混合检索核（Batch 2）**：新增中英文停用词过滤、中文重叠切分与面向双字中文/双字英文缩写/公式编号的 `'exact'` 有界精确通道；`vec0` 向量表改用 `distance_metric=cosine`（兼容探测旧 L2 表）并采用受控过采样（`knnLimit <= 256`）与合法对预过滤；`library` 与 MCP 统一启用同页 `mineru-markdown` 优先去重与单篇多样性配额；`selected` 范围循环外复用单次查询嵌入；`noteVectors.cjs` 改为单次批量 KNN，`noteSearch.cjs` 改用 `bm25` 排序，`noteHybridSearch.cjs` 消除重复 SHA-256。
+- **知识图谱向量池化、ABTT 几何与全量互引（Batch 4）**：文档向量迁至 `rag_document_vectors_v2`（仅主来源 `mineru-markdown` 优先并按章节加权池化）；ABTT 升级 `abtt-adaptive-mutual-knn-v2`（按样本量自适应主成分数，移除 1,200 篇截断，设最低余弦 `0.15` 与 Prim 桥接保护 `rankWeight >= 0.25`）并展示边可解释性；本地互引移除 48 条截断、修复含括号 DOI 解析，建立倒排索引并接入写入命令自动失效快照缓存。
+
+### 修复
+
+- **多文献上下文归属与权限护栏（Batch 1）**：`usedChunkIds` 改为 `${documentKey}::${sourceType}::${chunkId}` 防止跨文献同位置块互相覆盖；多文献 `# Source [S1]` 注入文献标题/作者/年份，仅单篇 `current` 输出 `Paper:`；6 个分阶段重建 IPC 命令全部纳入 `ragMembership` 锁并校验证实 chunk 集合与 `(document_key, source_type)` 联合清理。
+- **LLM 参数透传、UTF-16 清洗与 SSE 流（Batch 1）**：修复 `extra.temperature` 被忽略与前端 `maxOutputTokens` 漏透传；`openAiChat()` 清洗孤立 UTF-16 代理项、空 `apiKey` 不发空头、补齐超时/重试/400 JSON 降级与 `o1`/`o3`/`o4`/`gpt-5` 参数适配；QA 流复用 `readOpenAiStreamResponse` 透传错误与尾帧并移除后台标签 `!isActive` 落盘门控；收窄 `qaOutput.ts` 与 `cleanTranslationText` 防止误截断正常正文；修复原生态文库上下文预览、批量翻译漏块补翻与浮窗卸载右侧栏问题。
+- **知识图谱 8 项 Bug 清零（Batch 4）**：补全节点 `doi` 与搜索、超长历史自定义关系容错截断、全量加载笔记、`includePapers: false` 隔离孤儿标签、`note_link` 自环防卫、聚合超节点双击展开与真实边类型、图例计数与切回刷新防自锁、`note_paper` 方向箭头、Spotlight/滑块避免全量重拉与 `cy.fit()` 复位、局部 BFS 同心径向布局与深度上限 `1–4`、清理 legacy v1 位置缓存。
+
+### 升级说明
+
+- **平滑无损升级**：首次启动或打开阅读器时自动将旧 `localStorage` 问答会话幂等迁移至 SQLite 主库；`mineru-chunks-v4` 与 `rag_document_vectors_v2` 均按需在后台/首次使用时平滑重建，旧索引在重建完成前保持可用。
+- **已知验证边界**：本轮未在安装包桌面窗口执行手工点选验收（仅运行完整自动化构建、类型检查、Lint、单测与 MCP/Skill 自检）。
+
+### 验证
+
+- `npm run lint`：0 error / 187 warning（阈值 206）。
+- `npm run typecheck`：六套 tsconfig（`tsconfig.json`、`tsconfig.node.json`、`tsconfig.electron.json`、`tsconfig.checkjs.json`、`tsconfig.tests.json`、`tsconfig.tests.mjs.json`）全部通过。
+- `npm run build`：通过（`bundle-preload.cjs` + `typecheck` + `vite build`）。
+- `npm test`：1,665 项，1,655 通过、10 跳过（环境/条件跳过如 `PAPERQUAY_AXE=1`）、0 失败。
+- `npm run skills:check` / `npm run mcp:doctor`：5 个 Skills 同步通过；`mcp:doctor` 6 pass / 1 warn / 0 fail（版本 0.5.0、35 工具、文档计数一致；仅本机未配置 `C:\dev\mcp.json`）。
+
 ## [0.4.46] - 2026-11-30
 
 本版本把 MCP 从「能查能写」补齐到「能先摸底、再精读、能导出引用」，并把配套 Skill 收敛为仓库单一事实源，减少版本更新后的手工同步。

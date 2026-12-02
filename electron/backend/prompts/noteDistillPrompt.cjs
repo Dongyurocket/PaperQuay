@@ -45,7 +45,7 @@ function notePolishText(value) {
 function looksLikeMalformedJsonPayload(raw) {
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  if (/^[\[{]/.test(trimmed)) return true;
+  if (/^[[{]/.test(trimmed)) return true;
   if (/"(?:title|text)"\s*:/.test(trimmed)) return true;
   if (/^```json\b/i.test(trimmed)) return true;
   return false;

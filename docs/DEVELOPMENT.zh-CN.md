@@ -53,9 +53,12 @@ git switch -c fix/简短问题名
 ```powershell
 npm ci
 npm run dev                # 桌面开发模式
-npx tsc --noEmit           # 类型检查
-npm run build              # tsc + vite build
+npm run lint               # ESLint 检查（0 error，warnings <= 206）
+npm run typecheck          # 六套 tsconfig 类型检查（含 checkJs）
+npm run build              # preload 打包 + typecheck + vite build
 npm test                   # node --test "tests/*.test.ts" "tests/*.test.mjs"
+npm run skills:check       # 校验仓库 skills/ 与工作区同步
+npm run mcp:doctor         # 校验 MCP 版本、工具数、文档计数与数据目录
 .\scripts\Run-Checks.ps1   # 依次运行 build 和 test
 ```
 
@@ -109,12 +112,12 @@ git push -u origin fix/简短问题名
 
 运行时数据位于 `<userData>/PaperQuay/`，由 `electron/backend/libraryStore.cjs` 的 `createAppPaths` 生成：
 
-- `paperquay-library.sqlite`：文库和文库设置。
+- `paperquay-library.sqlite`：文库、文库设置与侧边问答会话（`qa_sessions` / `qa_messages` / `qa_search_fts`）。
 - `paperquay-notes.sqlite`：笔记。
 - `paperquay-rag.sqlite`：RAG 索引。
 - `paperquay-knowledge-graph-relations.json`：知识图谱关系。
 - `.settings/paperquay.config.json`：应用设置。
-- `.mineru-cache/`：MinerU 解析和翻译缓存。
+- `.mineru-cache/`、`parse-edits/`：MinerU 解析/翻译缓存与识别结果手动编辑层。
 
 验证时不要写入真实文库。用 `--user-data-dir=<空目录>` 启动，或复制一份一次性数据目录。不要修改 RAG schema 或 `user_version`。
 

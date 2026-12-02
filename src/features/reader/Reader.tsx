@@ -353,7 +353,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     }
 
     setReaderSelectedQaPresetId(fallbackPresetId);
-  }, [activeReaderTabId, qaModelPresets, readerSelectedQaPresetId, settings.qaActivePresetId]);
+  }, [activeReaderTabId, qaModelPresets, readerSelectedQaPresetId, setReaderSelectedQaPresetId, settings.qaActivePresetId]);
 
   useEffect(() => {
     if (!activeReaderTabId) {
@@ -393,6 +393,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     readerQaGlobalSessions,
     readerQaSessions,
     readerSelectedQaSessionId,
+    setReaderQaSessions,
+    setReaderSelectedQaSessionId,
     settings.uiLanguage,
   ]);
 

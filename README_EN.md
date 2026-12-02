@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.39-2563eb?style=flat-square" alt="Version v0.4.39">
+  <img src="https://img.shields.io/badge/version-v0.5.0-2563eb?style=flat-square" alt="Version v0.5.0">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,13 +57,13 @@ PaperQuay is built for graduate students, researchers, and anyone who reads many
 
 ## Recent Updates
 
-- **v0.4.39**: completes the code, architecture and UI audit started on 2026-11-22 (batches 1–12R). Directory picks no longer expose the parent tree, vault exports no longer duplicate references, dark graph labels are readable, and axe coverage now includes the notes editor and settings subpages. Startup and first library paint are faster; Notes and Graph load on first open. See [CHANGELOG.md](./CHANGELOG.md).
-- **v0.4.36**: the translated-PDF menu now offers "Generate with RetainPDF". PaperQuay calls the local RetainPDF app, downloads the result, and attaches it automatically. Progress appears in the global task bar and resumes after restart.
-- **v0.4.35**: full-text translation caches persist more reliably. App-data directories are trusted directly, transient `EPERM` / `EBUSY` errors are retried, and completed translations are no longer marked as failed.
-- **v0.4.32**: external agents are the only agent path. The in-app agent, agent memory, and note AI polish were removed. Reader Q&A supports current paper, selected papers, and whole library scopes.
-- **v0.4.31**: the survey workspace and AI graph relation suggestions were removed. Cross-paper synthesis now belongs to external-agent search and `synthesis` notes.
-- **v0.4.30**: the reader top bar is now a single row. The PDF toolbar supports page jump and an overflow menu, and immersive reading uses `Ctrl+Shift+F`.
-- **v0.4.29**: the overview page was redesigned. Parsing, translation, and overview generation now live under "Process"; overviews are split by section, and the files card lists the original PDF, translated PDF, and MinerU output.
+- **v0.5.0**: major milestone across five feature and reliability batches: RAG v2 (`mineru-chunks-v4` Chinese & table-preserving chunking, stop-word filtering, short-term exact fallback, cosine `vec0`, per-paper diversity quota, conditional multi-turn query rewriting, and batched note KNN + BM25); unified prompt registry with `[S1]` citation badges, hover previews, streaming thinking collapse, retry/edit/delete turns, image paste & one-click figure/table/equation Q&A, `@page/@refs/@notes/@annotations` directives, and `/` quick templates; SQLite-backed QA session storage with cross-paper global chats, cross-session search, and `.pqbackup` path remapping; Knowledge Graph v2 fixing 8 UI/data bugs with section-weighted document vectors, adaptive ABTT mutual-kNN with bridge preservation, full local citation matching, Louvain topic communities, faceted filters, one-click community Q&A/reading-list generation, and the 35th MCP tool (`get_paper_graph_neighbors`); plus P0 fixes for multi-paper attribution, staged rebuild membership locks, LLM option forwarding, SSE flushing, and background tab persistence.
+- **v0.4.46**: expanded MCP to 34 tools (library overview, paper brief, outline, references, citation export, PDF annotations) and unified the 5 companion skills in `skills/` as the single source of truth.
+- **v0.4.45**: added manual editing and hiding of MinerU parse blocks with persistent `parse-edits/` overrides synced across reading, outline, translation, overview, Q&A, and RAG indexing.
+- **v0.4.44**: synchronized block translations after AI re-parsing using v2 block-level source-text hashes.
+- **v0.4.43**: restored 2D `fcose` spectral initialization for full knowledge-graph layouts.
+- **v0.4.41**: added paper-level RAG index status management, batch indexing, auto-retry, and paper-centric semantic knowledge graph views.
+- **v0.4.39**: completed the 12-batch code, architecture, and UI audit covering directory permissions, Vault reference deduplication, graph contrast, axe checks, and lazy workspace loading.
 
 See [CHANGELOG.md](./CHANGELOG.md) for the full history and [Releases](https://github.com/Dongyurocket/PaperQuay/releases) for installers.
 
@@ -77,15 +77,15 @@ See [CHANGELOG.md](./CHANGELOG.md) for the full history and [Releases](https://g
 | Metadata | OpenAlex lookup by DOI or title with Crossref fallback; LLM extraction from the first page for unmatched Chinese papers; author affiliations, ORCID, paper language, citation keys, and BibTeX export |
 | Categories and tags | Nested categories, drag-and-drop ordering, tags, favorites |
 | Parsing | MinerU cloud parsing with multi-key rotation, splitting and merging of long documents, and OCR retry; forced re-parse and self-healing image references |
-| Reader | Linked PDF and block views, annotations, reading heatmap, windowed rendering, immersive mode, typography cleanup, BBox fallback, and per-block AI re-parsing |
-| Translation | Full-text translation with block cache, selection translation, batch title translation, translated-PDF attachments, and a separate attachment language |
-| Overviews | Background, problem, method, experiments, findings, conclusions, and limitations saved by section; cached overviews open instantly |
-| Reader Q&A | Answers from local RAG evidence with current-paper, selected-papers, or whole-library scope; citations include page and evidence type; stop generation and save the answer as a note |
-| Notes | Tiptap rich text, 8 page kinds and 11 templates, wiki links, tags, paper references, excerpt cards, citation styles, note graph, and an Obsidian-compatible vault |
-| Local RAG | Hybrid vector KNN + FTS5 + RRF search; batch build, pause, resume, cancel, and remove individual papers |
-| Knowledge graph | Paper, note, tag, category, and citation nodes; semantic similarity, references, co-authors, and custom relations |
+| Reader | Linked PDF and block views, annotations, reading heatmap, windowed rendering, immersive mode, typography cleanup, BBox fallback, per-block AI re-parsing, manual parse block editing/hiding, and hash-verified translation sync |
+| Translation | Full-text translation with v2 hash-verified block cache, selection translation, batch & standalone title translation, glossary and domain style rules, RPM throttling, translated-PDF attachments (with RetainPDF integration on Windows), and attachment language |
+| Overviews | Background, problem, method, experiments, findings, conclusions, and limitations saved by section with context-window-aware trimming; cached overviews open instantly |
+| Reader Q&A | SQLite-backed sessions with cross-paper global chats and cross-session search; local RAG across current, selected, or whole-library scopes with conditional multi-turn query rewriting; `[S1]` citation badges with hover previews and cross-paper tab jumps, streaming thinking collapse, retry/edit/delete turns, image paste & one-click figure/table/equation prompts, `@page/@refs/@notes/@annotations` & `/` quick templates, sandboxed HTML math/citation rendering, and save/append to notes |
+| Notes | Tiptap rich text, 8 page kinds and 11 templates, wiki links, tags, paper references, excerpt cards, citation styles, note graph, Obsidian-compatible vault, and BM25 + batched KNN hybrid search |
+| Local RAG | Cosine vector KNN + FTS5 + short-term exact fallback + RRF hybrid search; `mineru-chunks-v4` Chinese & table-preserving chunking with per-paper diversity quota; paper-level status filter, batch build/update/retry, and auto-retry |
+| Knowledge graph | Paper, note, tag, category, and citation nodes; section-weighted document vectors and adaptive ABTT mutual-kNN semantic edges with bridge preservation and explanations; full local citations, Louvain topic communities, faceted filtering, note health integration, BFS radial layout, LOD, and one-click community cross-paper Q&A or reading-list note generation |
 | Zotero | Reads a temporary copy of `zotero.sqlite`; full import or selective sync after browsing and filtering |
-| Backup | Password-protected single-file `.pqbackup` export and import, with a rollback point after restore |
+| Backup | Password-protected single-file `.pqbackup` export and import including SQLite QA sessions, parse edits, caches, and cross-machine path remapping, with a rollback point after restore |
 | Other | Light and dark themes, command palette (`Ctrl+K`), and in-app update checks |
 
 See the [User Manual](./docs/USER_MANUAL.zh-CN.md) for operating instructions.
@@ -137,9 +137,9 @@ Optional external services:
 
 ## MCP and External Agents
 
-PaperQuay ships an MCP stdio server that lets external agents read the local SQLite data. It exposes 28 tools.
+PaperQuay ships an MCP stdio server that lets external agents read the local SQLite data. It exposes 35 tools (21 read-only, 14 write).
 
-- **Read-only search**: `search_papers`, `get_paper_details`, `search_knowledge_base`, `read_paper_content`, `read_paper_figure`, `search_notes`, `get_note`, `list_note_tags`, `list_note_folders`, `list_categories`, `preview_delete_papers`
+- **Read-only search**: `get_library_overview`, `search_papers`, `get_paper_details`, `get_paper_brief`, `get_paper_outline`, `get_paper_graph_neighbors`, `search_knowledge_base`, `read_paper_content`, `read_paper_figure`, `list_paper_references`, `export_citations`, `list_annotations`, `search_notes`, `get_note`, `list_note_tags`, `list_note_folders`, `list_categories`, `preview_delete_papers`
 - **Zotero**: `zotero_list_collections`, `zotero_search_items`, `zotero_preview_sync`, `paperquay_sync_from_zotero`
 - **Library writes**: `import_pdfs`, `manage_category`, `set_paper_categories`, `update_paper`, `delete_papers`, `attach_translated_pdf`, `remove_translated_pdf`
 - **Note maintenance**: `create_note`, `update_note`, `delete_note`, `create_note_folder`, `rename_note_folder`, `delete_note_folder`
@@ -148,14 +148,33 @@ When the desktop app is running, write tools refuse to write by default. Pass `a
 
 Set `PAPERQUAY_MCP_WRITE=off` for a read-only server. Set `PAPERQUAY_MCP_EMBEDDING=off` to disable network requests for vector search.
 
-**Setup**: in the installed app, open **Settings → MCP Service** and copy the Proma, Claude, or Codex configuration. The installed build runs `resources/paperquay-mcp/server.cjs` with `PaperQuay.exe` and `ELECTRON_RUN_AS_NODE=1`, so no separate Node.js install is needed. In development, use `node bin/paperquay-mcp.cjs`.
+**Setup**: the installer bundles the 35-tool MCP server with no separate install required. In the installed app, open **Settings → MCP Service** and copy the Proma, Claude, or Codex configuration. The installed build runs `resources/paperquay-mcp/server.cjs` with `PaperQuay.exe` and `ELECTRON_RUN_AS_NODE=1`, so no separate Node.js install is needed. In development, use `node bin/paperquay-mcp.cjs`.
 
-The [`skills/`](./skills) folder contains four companion skills:
+**Running MCP from source** (Node.js ≥ 22.13): clone the repository and add the snippet below to your agent config, pointing `--data-dir` to your local PaperQuay data directory (auto-detected if omitted):
 
-- `paperquay-knowledge-search`: evidence search.
-- `paperquay-notes`: note maintenance.
+```json
+{"servers":{"paperquay":{"type":"stdio","command":"node","args":["<repo>/bin/paperquay-mcp.cjs","--data-dir","<data-dir>"],"enabled":true}}}
+```
+
+The [`skills/`](./skills) folder contains five companion skills (single source of truth):
+
+- `paperquay-knowledge-search`: evidence, outline, annotation, citation, and graph-neighbor search.
+- `paperquay-notes`: note and folder maintenance.
 - `paperquay-zotero-sync`: preview, then sync.
 - `paperquay-library-manage`: library writes.
+- `paperquay-research-workflow`: end-to-end research workflow from landscape survey to synthesis notes.
+
+### Installing Skills from GitHub
+
+Skills are not installed automatically with MCP and should be synced to your agent's skills directory:
+
+```bash
+git clone --depth 1 https://github.com/Dongyurocket/PaperQuay.git
+node PaperQuay/scripts/sync-skills.cjs --target "<agent-skills-dir>"
+node PaperQuay/scripts/sync-skills.cjs --check --target "<agent-skills-dir>"
+```
+
+Run `npm run skills:sync` when editing repository skills, and `npm run mcp:doctor` to verify version, tool count, documentation parity, and config descriptions.
 
 See the [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) for parameters, client configuration, and retrieval modes.
 

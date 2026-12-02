@@ -34,7 +34,6 @@ function transformOutsideCodeAndMath(
       const fenceChar = ch;
       let fenceLen = 0;
       while (content[cursor + fenceLen] === fenceChar) fenceLen += 1;
-      const fence = fenceChar.repeat(fenceLen);
       const newlineIdx = content.indexOf('\n', cursor + fenceLen);
       let endIdx = content.length;
       if (newlineIdx >= 0) {

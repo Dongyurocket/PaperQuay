@@ -659,7 +659,7 @@ function BlockViewer({
         y: event.clientY,
       });
     },
-    [onAddBlockToNote, onRetranslateBlock],
+    [],
   );
 
   const contextMenuEntries = useMemo<ContextMenuEntry[]>(() => {
