@@ -1661,26 +1661,65 @@ async function embedTexts(texts, embedding) {
     body.dimensions = embedding.dimensions;
   }
 
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  const apiKey = cleanString(embedding?.apiKey);
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const endpoint = embeddingsEndpoint(embedding.baseUrl);
+  const serializedBody = JSON.stringify(body);
   const timeoutMs = Math.max(5, (embedding.timeoutSeconds ?? 30)) * 1000;
-  const timeoutSignal = AbortSignal.timeout(timeoutMs);
-  const signal = embedding.signal && typeof AbortSignal.any === 'function'
-    ? AbortSignal.any([embedding.signal, timeoutSignal])
-    : timeoutSignal;
+  const maxRetries = Number.isInteger(embedding?.maxRetries) && embedding.maxRetries >= 0
+    ? embedding.maxRetries
+    : 2;
 
-  const response = await fetch(embeddingsEndpoint(embedding.baseUrl), {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${embedding.apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-    signal,
-  });
-  const data = await readRequestJson(response, 'Embedding');
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (embedding?.signal?.aborted) {
+      const aborted = new Error('Embedding request was cancelled.');
+      aborted.name = 'AbortError';
+      throw aborted;
+    }
 
-  return (data.data ?? [])
-    .sort((left, right) => (left.index ?? 0) - (right.index ?? 0))
-    .map((item) => item.embedding);
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = embedding?.signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([embedding.signal, timeoutSignal])
+      : timeoutSignal;
+
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: serializedBody,
+        signal,
+      });
+    } catch (error) {
+      if (attempt < maxRetries && isRetryableNetworkError(error, embedding?.signal)) {
+        const delayMs = Math.min(4000, 400 * (2 ** attempt));
+        await waitWithSignal(delayMs, embedding?.signal);
+        continue;
+      }
+      throw error;
+    }
+
+    if (!response.ok && attempt < maxRetries && isRetryableHttpStatus(response.status)) {
+      const retryAfterMs = parseRetryAfterMs(response);
+      const delayMs = retryAfterMs > 0 ? retryAfterMs : Math.min(4000, 400 * (2 ** attempt));
+      await response.text().catch(() => '');
+      await waitWithSignal(delayMs, embedding?.signal);
+      continue;
+    }
+
+    const data = await readRequestJson(response, 'Embedding');
+    return (data.data ?? [])
+      .sort((left, right) => (left.index ?? 0) - (right.index ?? 0))
+      .map((item) => item.embedding);
+  }
+
+  return [];
 }
 
 const MAX_ZIP_ENTRY_COUNT = 5000;

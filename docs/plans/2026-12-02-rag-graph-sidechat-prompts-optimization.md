@@ -1,9 +1,10 @@
 # 知识库检索、知识图谱、侧边会话与内置 Prompt 综合优化计划
 
 - 日期：2026-12-02
-- 状态：**进行中（Batch 1 已通过 `fix/p0-rag-llm-sidechat-bugs` 合并入 `main`；Batch 2–4 待实施）**
+- 状态：**进行中（Batch 1 已通过 `fix/p0-rag-llm-sidechat-bugs` 合并入 `main`；Batch 2 已通过 `feat/rag-retrieval-quality-v2` 合并入 `main`；Batch 3–4 待实施）**
 - 变更记录：
   - Batch 1：[2026-12-02 Batch 1（P0）止血修复](../changes/2026-12-02-batch1-p0-rag-llm-sidechat-fixes.md)
+  - Batch 2：[2026-12-02 Batch 2（P0/P1）知识库检索与笔记混合检索提质](../changes/2026-12-02-batch2-rag-retrieval-quality-v2.md)
 - 代码基线：`main` `b8e6172`（0.4.46）
 - 关联：
   - [2026-11-25 文献级 RAG 索引管理与知识图谱显示优化计划](2026-11-25-library-rag-status-and-graph-visualization.md)

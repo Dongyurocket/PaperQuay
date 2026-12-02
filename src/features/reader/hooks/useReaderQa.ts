@@ -10,6 +10,7 @@ import {
 import { estimateRagTokens, trimDocumentTextToTokenBudget } from '../readerRag';
 import { createPdfTextCache } from '../pdfTextCache';
 import { askDocumentOpenAICompatibleStream } from '../../../services/qa';
+import { rewriteQaQueryIfNeeded } from '../../../services/qaQueryRewrite';
 import {
   resolveLocalRag,
   resolveScopedLocalRag,
@@ -118,7 +119,14 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
   qaSessionsRef.current = qaSessions;
   selectedQaSessionIdRef.current = selectedQaSessionId;
   selectedQaPresetIdRef.current = selectedQaPresetId;
-  const resolveQaRequest = useCallback(async (question: string, options?: { tokenBudget?: number; signal?: AbortSignal }) => {
+  const resolveQaRequest = useCallback(async (
+    question: string,
+    options?: {
+      tokenBudget?: number;
+      signal?: AbortSignal;
+      historyMessages?: DocumentChatMessage[];
+    },
+  ) => {
       const ragEnabledForQa =
         qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
       // 关闭本地 RAG 时自动将生效范围回退到当前文献，避免范围选择器隐藏后停留在 selected/library 锁死。
@@ -185,6 +193,32 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         timeoutSeconds: settings.embeddingRequestTimeoutSeconds,
       };
 
+      // 决策 D3：多轮追问条件触发式 Query 改写（仅第 2 轮起且较短或含指代词；4s 超时失败静默回退）。
+      let retrievalQuestion = question;
+      let rewrittenQuery: string | undefined;
+      if (ragEnabledForQa && embeddingConfigured && activeQaPreset && options?.historyMessages?.length) {
+        const rewrite = await rewriteQaQueryIfNeeded({
+          question,
+          history: options.historyMessages.map((msg) => ({
+            role: msg.role,
+            content: msg.content,
+          })),
+          enabled: settings.qaQueryRewriteEnabled,
+          llmOptions: {
+            baseUrl: activeQaPreset.baseUrl,
+            apiKey: activeQaPreset.apiKey.trim(),
+            model: activeQaPreset.model,
+            apiMode: activeQaPreset.apiMode,
+            paperTitle: effectiveQaScopeMode === 'current' ? currentDocument?.title : undefined,
+          },
+          signal: options?.signal,
+        });
+        if (rewrite.rewritten && rewrite.query) {
+          retrievalQuestion = rewrite.query;
+          rewrittenQuery = rewrite.query;
+        }
+      }
+
       if (effectiveQaScopeMode !== 'current') {
         if (effectiveQaScopeMode === 'selected' && qaScopePaperIds.length === 0) {
           throw new Error(lRef.current(
@@ -238,7 +272,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           libraryItems,
           settings,
           embedding,
-          question,
+          question: retrievalQuestion,
           excerptText: selectedExcerpt?.text,
           tokenBudget: options?.tokenBudget,
           signal: options?.signal,
@@ -254,6 +288,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               rag: scoped.resolution,
               skippedPaperTitles: skippedDocuments.map((entry) => entry.title),
               scopeMode: effectiveQaScopeMode,
+              rewrittenQuery,
             }),
             citations: scoped.resolution.citations,
           };
@@ -283,7 +318,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           item: currentDocument,
           settings,
           embedding,
-          question,
+          question: retrievalQuestion,
           excerptText: selectedExcerpt?.text,
           mineruBlocks: blockReparse.effectiveBlocks,
           mineruDocumentText,
@@ -301,6 +336,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               rag: ragResolution,
               skippedPaperTitles,
               scopeMode: 'current',
+              rewrittenQuery,
             }),
             citations: ragResolution.citations,
           };
@@ -731,7 +767,11 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           }
         }
         const qaRequest = await awaitQaRequest(
-          resolveQaRequest(question, { tokenBudget, signal: controller.signal }),
+          resolveQaRequest(question, {
+            tokenBudget,
+            signal: controller.signal,
+            historyMessages: currentSession.messages,
+          }),
           controller.signal,
         );
         if (!isRequestCurrent()) {

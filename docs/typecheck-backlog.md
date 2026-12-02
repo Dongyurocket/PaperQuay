@@ -123,6 +123,7 @@ tests/mcpClientLaunch.test.mjs
 tests/mineruCacheSharing.test.mjs
 tests/noteRetrievalBenchmark.test.mjs
 tests/pathPolicyAuthorization.test.mjs
+tests/ragRetrievalQuality.test.mjs
 tests/retainPdfIntegration.test.mjs
 tests/secretStorage.test.mjs
 ```

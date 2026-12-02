@@ -41,14 +41,19 @@ export interface ReaderRagContextDocument {
 }
 
 const DEFAULT_CHUNK_SIZE = 900;
+/** 中文嵌入模型常见上限 512 tokens；正文上限留出元数据头与安全余量。 */
+const DEFAULT_CHUNK_MAX_TOKENS = 420;
 const DEFAULT_CHUNK_OVERLAP = 120;
 const SOFT_MERGE_CHUNK_TARGET = 650;
+const SOFT_MERGE_MAX_TOKENS = 320;
 const MAX_LEAD_IN_MERGE_CHARS = 450;
 const MAX_NEIGHBOR_STEPS = 6;
 const MAX_HEADING_NEIGHBOR_BLOCKS = 3;
 const MAX_HEADING_SECTION_CHARS = 2_400;
 const MAX_HEADING_LENGTH = 140;
-const MIN_SOFT_BREAK_RATIO = 0.58;
+const MIN_SOFT_BREAK_RATIO = 0.52;
+const MAX_HEADER_TITLE_CHARS = 120;
+const MAX_HEADER_SECTION_CHARS = 140;
 /** 上下文预算起始值（方案 §5.5，均为待调优参数）：单目标窗口 1500 tokens，一次问答 6000 tokens。 */
 const CONTEXT_TARGET_TOKEN_BUDGET = 1_500;
 const CONTEXT_QUESTION_TOKEN_BUDGET = 6_000;
@@ -133,47 +138,175 @@ function normalizeChunkText(value: string): string {
     .trim();
 }
 
-function findChunkEnd(text: string, start: number, hardEnd: number): number {
+interface TextSpan {
+  start: number;
+  end: number;
+}
+
+/** 识别不可在内部截断的显示公式块（$$...$$、\[...\]、\begin{...}...\end{...}）。 */
+function findProtectedMathSpans(text: string): TextSpan[] {
+  const spans: TextSpan[] = [];
+  const pattern = /\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\]|\\begin\{([^}]+)\}[\s\S]*?\\end\{\1\}/g;
+
+  for (const match of text.matchAll(pattern)) {
+    if (match.index === undefined) continue;
+    const start = match.index;
+    const end = start + match[0].length;
+    if (spans.length > 0 && start < spans[spans.length - 1].end) {
+      if (end > spans[spans.length - 1].end) {
+        spans[spans.length - 1].end = end;
+      }
+      continue;
+    }
+    spans.push({ start, end });
+  }
+
+  return spans;
+}
+
+function findEnclosingSpan(pos: number, spans: TextSpan[]): TextSpan | null {
+  for (const span of spans) {
+    if (pos > span.start && pos < span.end) {
+      return span;
+    }
+    if (span.start >= pos) {
+      break;
+    }
+  }
+  return null;
+}
+
+function fitsChunkLimit(
+  text: string,
+  maxChars = DEFAULT_CHUNK_SIZE,
+  maxTokens = DEFAULT_CHUNK_MAX_TOKENS,
+): boolean {
+  return text.length <= maxChars && estimateRagTokens(text) <= maxTokens;
+}
+
+/** 按字符上限与语言感知 token 上限计算单片的硬终点（保护中文 512-token 模型）。 */
+function computeHardChunkEnd(
+  text: string,
+  start: number,
+  maxChars = DEFAULT_CHUNK_SIZE,
+  maxTokens = DEFAULT_CHUNK_MAX_TOKENS,
+): number {
+  const charEnd = Math.min(text.length, start + maxChars);
+  if (estimateRagTokens(text.slice(start, charEnd)) <= maxTokens) {
+    return charEnd;
+  }
+
+  let low = start + 1;
+  let high = charEnd;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (estimateRagTokens(text.slice(start, mid)) <= maxTokens) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  return Math.max(start + 1, low);
+}
+
+function findLastMatchEnd(
+  window: string,
+  pattern: RegExp,
+  startOffset: number,
+  minEnd: number,
+  protectedSpans: TextSpan[],
+): number | null {
+  let bestEnd: number | null = null;
+  for (const match of window.matchAll(pattern)) {
+    if (match.index === undefined) continue;
+    const candidateEnd = startOffset + match.index + match[0].length;
+    if (candidateEnd < minEnd) continue;
+    if (findEnclosingSpan(candidateEnd, protectedSpans)) continue;
+    bestEnd = candidateEnd;
+  }
+  return bestEnd;
+}
+
+function findChunkEnd(
+  text: string,
+  start: number,
+  hardEnd: number,
+  protectedSpans: TextSpan[],
+): number {
   if (hardEnd >= text.length) {
     return text.length;
   }
 
-  const minEnd = start + Math.floor(DEFAULT_CHUNK_SIZE * MIN_SOFT_BREAK_RATIO);
+  const enclosing = findEnclosingSpan(hardEnd, protectedSpans);
+  if (enclosing) {
+    const spanLen = enclosing.end - enclosing.start;
+    // 优先在公式块前切分；若公式本身贴近起点且长度可控则整块保留，绝不截断 $$...$$ 内部。
+    if (enclosing.start > start + 60) {
+      return enclosing.start;
+    }
+    if (enclosing.end - start <= DEFAULT_CHUNK_SIZE * 1.6 && spanLen <= DEFAULT_CHUNK_SIZE * 1.5) {
+      return enclosing.end;
+    }
+  }
+
+  const windowLen = hardEnd - start;
+  const minEnd = start + Math.floor(windowLen * MIN_SOFT_BREAK_RATIO);
   const window = text.slice(start, hardEnd);
+  // 修复中文断句正则：中文标点 [。！？；] 不再要求后随空白；英文仍要求标点后带空白或行尾。
   const breakPatterns = [
-    /\n{2,}(?![\s\S]*\n{2,})/,
-    /[。！？.!?]\s+(?![\s\S]*[。！？.!?]\s+)/,
-    /[；;]\s+(?![\s\S]*[；;]\s+)/,
-    /\s+(?![\s\S]*\s+)/,
+    /\n{2,}/g,
+    /(?:[。！？][”’」』）)]*|[.!?](?:\s+|$))/g,
+    /(?:[；][”’」』）)]*|;(?:\s+|$))/g,
+    /\n/g,
+    /\s+/g,
   ];
 
   for (const pattern of breakPatterns) {
-    const match = window.match(pattern);
-    if (!match || match.index === undefined) continue;
-
-    const nextEnd = start + match.index + match[0].length;
-    if (nextEnd >= minEnd) {
-      return nextEnd;
+    const matchedEnd = findLastMatchEnd(window, pattern, start, minEnd, protectedSpans);
+    if (matchedEnd !== null) {
+      return matchedEnd;
     }
   }
 
   return hardEnd;
 }
 
-function findNextChunkStart(text: string, previousStart: number, previousEnd: number): number {
-  const overlapStart = Math.max(previousStart + 1, previousEnd - DEFAULT_CHUNK_OVERLAP);
-  const nextWhitespace = text.slice(overlapStart).search(/\S/);
+function findNextChunkStart(
+  text: string,
+  previousStart: number,
+  previousEnd: number,
+  protectedSpans: TextSpan[],
+): number {
+  const prevLen = previousEnd - previousStart;
+  const overlapChars = Math.min(DEFAULT_CHUNK_OVERLAP, Math.max(24, Math.floor(prevLen * 0.2)));
+  let overlapStart = Math.max(previousStart + 1, previousEnd - overlapChars);
 
+  const enclosing = findEnclosingSpan(overlapStart, protectedSpans);
+  if (enclosing) {
+    overlapStart = enclosing.start > previousStart ? enclosing.start : enclosing.end;
+  }
+
+  if (overlapStart >= previousEnd) {
+    return previousEnd;
+  }
+
+  const nextWhitespace = text.slice(overlapStart).search(/\S/);
   return nextWhitespace < 0 ? previousEnd : overlapStart + nextWhitespace;
 }
 
-function splitTextWithOverlap(text: string): Array<{ text: string; startOffset: number; endOffset: number }> {
+function splitTextWithOverlap(
+  text: string,
+  maxChars = DEFAULT_CHUNK_SIZE,
+  maxTokens = DEFAULT_CHUNK_MAX_TOKENS,
+): Array<{ text: string; startOffset: number; endOffset: number }> {
   const chunks: Array<{ text: string; startOffset: number; endOffset: number }> = [];
+  const protectedSpans = findProtectedMathSpans(text);
   let start = 0;
 
   while (start < text.length) {
-    const hardEnd = Math.min(text.length, start + DEFAULT_CHUNK_SIZE);
-    const end = findChunkEnd(text, start, hardEnd);
+    const hardEnd = computeHardChunkEnd(text, start, maxChars, maxTokens);
+    const end = findChunkEnd(text, start, hardEnd, protectedSpans);
     const chunk = normalizeChunkText(text.slice(start, end));
 
     if (chunk) {
@@ -184,7 +317,7 @@ function splitTextWithOverlap(text: string): Array<{ text: string; startOffset: 
       break;
     }
 
-    const nextStart = findNextChunkStart(text, start, end);
+    const nextStart = findNextChunkStart(text, start, end, protectedSpans);
     start = nextStart > start ? nextStart : end;
   }
 
@@ -196,6 +329,8 @@ function splitTextIntoChunks(
   text: string,
   pageIndex: number | null,
   blockId?: string | null,
+  maxChars = DEFAULT_CHUNK_SIZE,
+  maxTokens = DEFAULT_CHUNK_MAX_TOKENS,
 ): RagChunkInput[] {
   const normalized = normalizeChunkText(text);
 
@@ -203,7 +338,7 @@ function splitTextIntoChunks(
     return [];
   }
 
-  return splitTextWithOverlap(normalized)
+  return splitTextWithOverlap(normalized, maxChars, maxTokens)
     .map((piece, index) => ({
       chunkId: `${prefix}:${index}`,
       chunkIndex: index,
@@ -214,6 +349,125 @@ function splitTextIntoChunks(
       endOffset: piece.endOffset,
     }))
     .filter((chunk) => chunk.text);
+}
+
+/**
+ * 超长 Markdown 表格按行切分，并在每片自动重复表注（caption）、表头行与分隔行，
+ * 避免后半张表脱离列名而丢失列语义。
+ */
+function splitTableTextIntoChunks(
+  prefix: string,
+  text: string,
+  pageIndex: number | null,
+  blockId?: string | null,
+): RagChunkInput[] {
+  const normalized = normalizeChunkText(text);
+  if (!normalized) {
+    return [];
+  }
+  if (fitsChunkLimit(normalized)) {
+    const single = buildBlockScopedChunk(prefix, normalized, pageIndex, blockId);
+    return single ? [single] : [];
+  }
+
+  const lines = normalized.split('\n');
+  const separatorIndex = lines.findIndex((line, index) =>
+    index > 0 &&
+    lines[index - 1]?.trim().startsWith('|') &&
+    /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/.test(line.trim()),
+  );
+
+  if (separatorIndex < 1) {
+    return splitTextIntoChunks(prefix, normalized, pageIndex, blockId);
+  }
+
+  const captionLines = lines.slice(0, separatorIndex - 1).filter((line) => line.trim().length > 0);
+  const headerLines = [lines[separatorIndex - 1], lines[separatorIndex]];
+  const bodyLines = lines.slice(separatorIndex + 1).filter((line) => line.trim().length > 0);
+
+  if (bodyLines.length === 0) {
+    return splitTextIntoChunks(prefix, normalized, pageIndex, blockId);
+  }
+
+  const repeatedHeader = [
+    ...(captionLines.length > 0 ? [captionLines.join('\n')] : []),
+    headerLines.join('\n'),
+  ].join('\n\n');
+
+  // 若表注+表头本身已超过分片预算，回退到常规切分防止死循环。
+  if (repeatedHeader.length >= DEFAULT_CHUNK_SIZE * 0.85 || estimateRagTokens(repeatedHeader) >= DEFAULT_CHUNK_MAX_TOKENS * 0.85) {
+    return splitTextIntoChunks(prefix, normalized, pageIndex, blockId);
+  }
+
+  const pieces: string[] = [];
+  let currentRows: string[] = [];
+
+  for (const rowLine of bodyLines) {
+    const candidateRows = [...currentRows, rowLine];
+    const candidateText = `${repeatedHeader}\n${candidateRows.join('\n')}`;
+    if (currentRows.length > 0 && !fitsChunkLimit(candidateText)) {
+      pieces.push(`${repeatedHeader}\n${currentRows.join('\n')}`);
+      currentRows = [rowLine];
+    } else {
+      currentRows = candidateRows;
+    }
+  }
+
+  if (currentRows.length > 0) {
+    pieces.push(`${repeatedHeader}\n${currentRows.join('\n')}`);
+  }
+
+  return pieces.map((pieceText, index) => ({
+    chunkId: `${prefix}:${index}`,
+    chunkIndex: index,
+    pageIndex,
+    blockId,
+    text: pieceText,
+    startOffset: 0,
+    endOffset: pieceText.length,
+  }));
+}
+
+export function formatChunkMetadataHeader(options: {
+  paperTitle?: string | null;
+  sectionPath?: string[] | null;
+}): string {
+  const title = (options.paperTitle ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_HEADER_TITLE_CHARS);
+  const section = (options.sectionPath ?? [])
+    .map((part) => part.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .join(' > ')
+    .slice(0, MAX_HEADER_SECTION_CHARS);
+  const parts: string[] = [];
+  if (title) {
+    parts.push(`Paper: ${title}`);
+  }
+  if (section) {
+    parts.push(`Section: ${section}`);
+  }
+  return parts.length > 0 ? `[${parts.join(' | ')}]` : '';
+}
+
+function attachChunkMetadataHeader(chunk: RagChunkInput, paperTitle?: string | null): RagChunkInput {
+  const trimmedTitle = (paperTitle ?? '').trim();
+  if (!trimmedTitle) {
+    return chunk;
+  }
+  const text = chunk.text.trim();
+  if (!text || /^\[(?:Paper|Section):/.test(text)) {
+    return chunk;
+  }
+  const header = formatChunkMetadataHeader({
+    paperTitle: trimmedTitle,
+    sectionPath: chunk.sectionPath,
+  });
+  if (!header) {
+    return chunk;
+  }
+  return {
+    ...chunk,
+    text: `${header}\n${text}`,
+  };
 }
 
 function buildBlockScopedChunk(
@@ -313,7 +567,9 @@ interface MineruChunkCandidate {
 
 export function buildMineruRagChunks(
   blocks: PositionedMineruBlock[],
+  options: { paperTitle?: string } = {},
 ): RagChunkInput[] {
+  const paperTitle = options.paperTitle?.trim() || '';
   const headingStack: Array<{ level: number; title: string }> = [];
   let sectionId: string | null = null;
 
@@ -367,6 +623,19 @@ export function buildMineruRagChunks(
   const output: RagChunkInput[] = [];
   let buffer: MineruChunkCandidate[] = [];
 
+  const pushWithSection = (
+    chunk: RagChunkInput,
+    targetSectionId: string | null,
+    targetSectionPath: string[] | null,
+  ) => {
+    output.push(
+      attachChunkMetadataHeader(
+        { ...chunk, sectionId: targetSectionId, sectionPath: targetSectionPath },
+        paperTitle,
+      ),
+    );
+  };
+
   const flushBuffer = () => {
     if (buffer.length === 0) {
       return;
@@ -377,22 +646,23 @@ export function buildMineruRagChunks(
     const hasProse = buffer.some((item) => item.kind === 'prose');
     const primaryEquation = buffer.find((item) => item.kind === 'equation');
     const anchor = primaryEquation ?? first;
+    // 无 paperTitle 时仍为纯公式块保留轻量 Section 头；有 paperTitle 时统一由结构化检索头携带完整路径。
     const sectionPrefix =
-      hasEquation && !hasProse && anchor.sectionPath && anchor.sectionPath.length > 0
+      !paperTitle && hasEquation && !hasProse && anchor.sectionPath && anchor.sectionPath.length > 0
         ? `[Section: ${anchor.sectionPath[anchor.sectionPath.length - 1]}]\n`
         : '';
     const combinedText = `${sectionPrefix}${buffer.map((item) => item.text).join('\n\n')}`;
     const prefix = `mineru:${anchor.block.blockId}`;
 
-    if (combinedText.length <= DEFAULT_CHUNK_SIZE) {
+    if (fitsChunkLimit(combinedText)) {
       const chunk = buildBlockScopedChunk(prefix, combinedText, anchor.pageIndex, anchor.block.blockId);
       if (chunk) {
-        output.push({ ...chunk, sectionId: anchor.sectionId, sectionPath: anchor.sectionPath });
+        pushWithSection(chunk, anchor.sectionId, anchor.sectionPath);
       }
     } else {
       splitTextIntoChunks(prefix, combinedText, anchor.pageIndex, anchor.block.blockId)
         .forEach((chunk) => {
-          output.push({ ...chunk, sectionId: anchor.sectionId, sectionPath: anchor.sectionPath });
+          pushWithSection(chunk, anchor.sectionId, anchor.sectionPath);
         });
     }
 
@@ -403,15 +673,20 @@ export function buildMineruRagChunks(
     if (entry.kind === 'title' || entry.kind === 'table') {
       flushBuffer();
       const prefix = `mineru:${entry.block.blockId}`;
-      if (entry.text.length <= DEFAULT_CHUNK_SIZE) {
+      if (entry.kind === 'table') {
+        splitTableTextIntoChunks(prefix, entry.text, entry.pageIndex, entry.block.blockId)
+          .forEach((chunk) => {
+            pushWithSection(chunk, entry.sectionId, entry.sectionPath);
+          });
+      } else if (fitsChunkLimit(entry.text)) {
         const chunk = buildBlockScopedChunk(prefix, entry.text, entry.pageIndex, entry.block.blockId);
         if (chunk) {
-          output.push({ ...chunk, sectionId: entry.sectionId, sectionPath: entry.sectionPath });
+          pushWithSection(chunk, entry.sectionId, entry.sectionPath);
         }
       } else {
         splitTextIntoChunks(prefix, entry.text, entry.pageIndex, entry.block.blockId)
           .forEach((chunk) => {
-            output.push({ ...chunk, sectionId: entry.sectionId, sectionPath: entry.sectionPath });
+            pushWithSection(chunk, entry.sectionId, entry.sectionPath);
           });
       }
       continue;
@@ -435,11 +710,14 @@ export function buildMineruRagChunks(
     const hasTrailingProseAfterEq =
       bufferHasEquation && buffer.slice(lastEquationIndex + 1).some((item) => item.kind === 'prose');
     const bufferHasCaptionOnly = buffer.every((item) => item.kind === 'caption');
-    const currentLen = buffer.map((item) => item.text).join('\n\n').length;
-    const combinedLen = currentLen + 2 + entry.text.length;
+    const currentText = buffer.map((item) => item.text).join('\n\n');
+    const currentLen = currentText.length;
+    const combinedPreview = `${currentText}\n\n${entry.text}`;
+    const combinedLen = combinedPreview.length;
+    const combinedTokens = estimateRagTokens(combinedPreview);
 
     let canMerge = false;
-    if (sameSection && combinedLen <= DEFAULT_CHUNK_SIZE) {
+    if (sameSection && combinedLen <= DEFAULT_CHUNK_SIZE && combinedTokens <= DEFAULT_CHUNK_MAX_TOKENS) {
       if (entry.kind === 'caption' && bufferHasCaptionOnly) {
         canMerge = true;
       } else if (entry.kind === 'equation' && !bufferHasCaptionOnly) {
@@ -452,7 +730,8 @@ export function buildMineruRagChunks(
         } else if (!bufferHasCaptionOnly) {
           canMerge =
             (currentLen < 260 || entry.text.length < 220) &&
-            combinedLen <= SOFT_MERGE_CHUNK_TARGET;
+            combinedLen <= SOFT_MERGE_CHUNK_TARGET &&
+            combinedTokens <= SOFT_MERGE_MAX_TOKENS;
         }
       }
     }
@@ -473,7 +752,11 @@ export function buildMineruRagChunks(
   }));
 }
 
-export function buildPdfRagChunks(documentText: string): RagChunkInput[] {
+export function buildPdfRagChunks(
+  documentText: string,
+  options: { paperTitle?: string } = {},
+): RagChunkInput[] {
+  const paperTitle = options.paperTitle?.trim() || '';
   const sections = documentText
     .split(/(?=^# Page[ \t]+[1-9]\d*[ \t]*\r?$)/m)
     .map((section) => {
@@ -488,11 +771,16 @@ export function buildPdfRagChunks(documentText: string): RagChunkInput[] {
 
   return sections
     .flatMap((section, index) => splitTextIntoChunks(`pdf:${index}`, section.text, section.pageIndex)
-      .map((chunk) => ({
-        ...chunk,
-        sectionId: section.pageIndex === null ? null : `page:${section.pageIndex}`,
-        sectionPath: section.pageIndex === null ? null : [`Page ${section.pageIndex + 1}`],
-      })))
+      .map((chunk) =>
+        attachChunkMetadataHeader(
+          {
+            ...chunk,
+            sectionId: section.pageIndex === null ? null : `page:${section.pageIndex}`,
+            sectionPath: section.pageIndex === null ? null : [`Page ${section.pageIndex + 1}`],
+          },
+          paperTitle,
+        ),
+      ))
     .map((chunk, index) => ({
       ...chunk,
       chunkIndex: index,
@@ -502,16 +790,21 @@ export function buildPdfRagChunks(documentText: string): RagChunkInput[] {
 function uniqueChunks(chunks: RagChunkInput[]): RagChunkInput[] {
   const seen = new Set<string>();
 
-  return chunks.filter((chunk) => {
-    const signature = `${chunk.pageIndex ?? 'na'}::${chunk.blockId ?? 'na'}::${textSignature(chunk.text)}`;
+  return chunks
+    .filter((chunk) => {
+      const signature = `${chunk.pageIndex ?? 'na'}::${chunk.blockId ?? 'na'}::${textSignature(chunk.text)}`;
 
-    if (seen.has(signature)) {
-      return false;
-    }
+      if (seen.has(signature)) {
+        return false;
+      }
 
-    seen.add(signature);
-    return true;
-  });
+      seen.add(signature);
+      return true;
+    })
+    .map((chunk, index) => ({
+      ...chunk,
+      chunkIndex: index,
+    }));
 }
 
 import { MINERU_RAG_EXTRACTOR_VERSION } from '../../shared/ragIndexVersions.ts';
@@ -536,7 +829,9 @@ export function prepareReaderRagDocument(input: {
 
   if (wantMineru) {
     const mineruSourceText = normalizeChunkText(input.mineruDocumentText);
-    const mineruChunks = uniqueChunks(buildMineruRagChunks(input.mineruBlocks));
+    const mineruChunks = uniqueChunks(
+      buildMineruRagChunks(input.mineruBlocks, { paperTitle: input.item.title }),
+    );
 
     if (mineruSourceText && mineruChunks.length > 0) {
       sources.push({
@@ -550,12 +845,14 @@ export function prepareReaderRagDocument(input: {
 
   if (wantPdf) {
     const pdfSourceText = normalizeChunkText(input.pdfDocumentText);
-    const pdfChunks = uniqueChunks(buildPdfRagChunks(input.pdfDocumentText));
+    const pdfChunks = uniqueChunks(
+      buildPdfRagChunks(input.pdfDocumentText, { paperTitle: input.item.title }),
+    );
 
     if (pdfSourceText && pdfChunks.length > 0) {
       sources.push({
         sourceType: 'pdf-text',
-        sourceSignature: textSignature(pdfSourceText),
+        sourceSignature: textSignature(`${MINERU_RAG_EXTRACTOR_VERSION}\n${pdfSourceText}`),
         extractorVersion: null,
         chunks: pdfChunks,
       });
@@ -811,10 +1108,23 @@ function buildNeighborContext(input: {
 
   const seedChunk = input.orderedChunks[position];
   const seedIsEquation = isEquationLikeChunk(input.seed, input.blockById);
+  const parsePageSection = (sectionId?: string | null): number | null => {
+    if (!sectionId) return null;
+    const match = sectionId.match(/^page:(\d+)$/);
+    return match ? Number(match[1]) : null;
+  };
+  const seedPageSection = parsePageSection(seedChunk?.sectionId);
   const canExtendPast = (candidate: RagChunkInput | undefined): candidate is RagChunkInput => {
     if (!candidate) return false;
     if (isHeadingChunk(candidate, input.blockById)) return false;
     if (seedChunk?.sectionId && candidate.sectionId && candidate.sectionId !== seedChunk.sectionId) {
+      // pdf-text 的 sectionId 仅为页号标记（page:N），放宽为允许跨 1 页边界扩展以衔接跨页段落。
+      if (input.seed.sourceType === 'pdf-text' && seedPageSection !== null) {
+        const candidatePageSection = parsePageSection(candidate.sectionId);
+        if (candidatePageSection !== null && Math.abs(candidatePageSection - seedPageSection) <= 1) {
+          return true;
+        }
+      }
       return false;
     }
     return true;
@@ -950,7 +1260,7 @@ function formatResultBodyForContext(
   result: RagRetrievalResult,
   blockById: Map<string, PositionedMineruBlock>,
 ): string {
-  const trimmed = result.text.trim();
+  const trimmed = (result.snippet?.trim() || result.text.trim());
   if (!trimmed) {
     return '';
   }
@@ -1540,6 +1850,19 @@ export function buildRagContextText(input: {
 const RAG_RESULT_MIN_MARGIN = 0.12;
 const RAG_RESULT_MAX_MARGIN = 0.45;
 const RAG_RESULT_RELATIVE_MARGIN = 0.4;
+const RAG_COSINE_MAX_MARGIN = 0.35;
+const RAG_MIN_FTS_TERM_COVERAGE = 0.25;
+const RAG_STRONG_FTS_TERM_COVERAGE = 0.5;
+
+function resolveVectorDistance(result: RagRetrievalResult, isRrfScored: boolean): number | null {
+  if (typeof result.vectorDistance === 'number' && Number.isFinite(result.vectorDistance)) {
+    return result.vectorDistance;
+  }
+  if (!isRrfScored && typeof result.score === 'number' && Number.isFinite(result.score)) {
+    return result.score;
+  }
+  return null;
+}
 
 export function filterRelevantRetrievals(
   results: RagRetrievalResult[],
@@ -1551,23 +1874,77 @@ export function filterRelevantRetrievals(
   }
 
   const sorted = [...results].sort((left, right) => left.score - right.score);
-  if (options?.isRrfScored) {
-    return sorted.slice(0, topK);
-  }
+  const isRrfScored = Boolean(options?.isRrfScored);
+  const vectorDistances = sorted
+    .map((result) => resolveVectorDistance(result, isRrfScored))
+    .filter((value): value is number => value !== null);
+  const bestVectorDistance = vectorDistances.length > 0 ? Math.min(...vectorDistances) : null;
+  const usesCosine = sorted.some((result) => result.distanceMetric === 'cosine');
+  const maxMargin = usesCosine ? RAG_COSINE_MAX_MARGIN : RAG_RESULT_MAX_MARGIN;
+  const vectorThreshold = bestVectorDistance !== null
+    ? bestVectorDistance + Math.max(
+        RAG_RESULT_MIN_MARGIN,
+        Math.min(maxMargin, Math.abs(bestVectorDistance) * RAG_RESULT_RELATIVE_MARGIN),
+      )
+    : null;
 
+  const bestRrfScore = sorted[0]?.rrfScore;
   const bestScore = sorted[0]?.score ?? 0;
-  const dynamicMargin = Math.max(
-    RAG_RESULT_MIN_MARGIN,
-    Math.min(RAG_RESULT_MAX_MARGIN, Math.abs(bestScore) * RAG_RESULT_RELATIVE_MARGIN),
-  );
-  const threshold = bestScore + dynamicMargin;
-  const filtered = sorted.filter(
-    (result, index) =>
-      index === 0 ||
-      result.channels?.includes('fts') ||
-      result.channels?.includes('exact') ||
-      result.score <= threshold,
-  );
+
+  const filtered = sorted.filter((result, index) => {
+    if (index === 0) {
+      return true;
+    }
+
+    const hasExact = Boolean(result.channels?.includes('exact'));
+    if (hasExact) {
+      return true;
+    }
+
+    const dist = resolveVectorDistance(result, isRrfScored);
+    const hasFts = Boolean(result.channels?.includes('fts'));
+    const coverage = typeof result.termCoverage === 'number' && Number.isFinite(result.termCoverage)
+      ? result.termCoverage
+      : null;
+
+    if (isRrfScored) {
+      const withinVectorThreshold = dist !== null && vectorThreshold !== null && dist <= vectorThreshold;
+      if (withinVectorThreshold) {
+        return true;
+      }
+
+      if (hasFts) {
+        // 仅当词法命中真实覆盖足够比例的去停用词实词时才放行，杜绝停用词噪声绕过相关性过滤。
+        if (coverage !== null) {
+          if (dist !== null && vectorThreshold !== null && dist > vectorThreshold) {
+            return coverage >= RAG_STRONG_FTS_TERM_COVERAGE;
+          }
+          return coverage >= RAG_MIN_FTS_TERM_COVERAGE;
+        }
+        // 未附带 coverage 且有明确过远向量距离时拒绝；否则按 RRF 相对比例兜底。
+        if (dist !== null && vectorThreshold !== null) {
+          return false;
+        }
+        return true;
+      }
+
+      // 纯向量候选在 RRF 模式下若无原始 vectorDistance，按 RRF 相对比值截断。
+      if (dist === null) {
+        if (typeof bestRrfScore === 'number' && bestRrfScore > 0 && typeof result.rrfScore === 'number') {
+          return result.rrfScore >= bestRrfScore * 0.5;
+        }
+        return result.score <= bestScore + 0.012;
+      }
+
+      return false;
+    }
+
+    // 非 RRF（纯向量）模式：按原始距离动态阈值过滤，并要求任何 FTS 标记也满足实词覆盖率。
+    if (hasFts && (coverage === null || coverage >= RAG_MIN_FTS_TERM_COVERAGE)) {
+      return true;
+    }
+    return dist !== null && vectorThreshold !== null && dist <= vectorThreshold;
+  });
 
   return (filtered.length > 0 ? filtered : sorted).slice(0, topK);
 }

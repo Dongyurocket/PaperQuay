@@ -275,7 +275,7 @@ test('MinerU source signature carries the extractor version', async () => {
     pdfDocumentText: '',
   });
   assert.equal(prepared.sources.length, 1);
-  assert.ok(MINERU_RAG_EXTRACTOR_VERSION.includes('v3'));
+  assert.ok(MINERU_RAG_EXTRACTOR_VERSION.includes('v4'));
 });
 
 test('token budget drops the least relevant sections and reports the count', () => {

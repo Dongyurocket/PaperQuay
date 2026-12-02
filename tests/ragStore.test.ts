@@ -266,7 +266,7 @@ test('RAG store fuses escaped FTS matches with vector candidates and syncs text 
 
   try {
     assert.equal(store.isFtsAvailable(), true);
-    assert.equal(buildFtsMatchQuery('MTOW OR "lift-to-drag"'), '"MTOW" OR "OR" OR "lift" OR "to" OR "drag"');
+    assert.equal(buildFtsMatchQuery('MTOW OR "lift-to-drag"'), '"MTOW" OR "lift" OR "drag"');
 
     const index = (chunkId, chunkIndex, text, embedding) => store.indexDocument({
       documentKey: 'doc-fts',

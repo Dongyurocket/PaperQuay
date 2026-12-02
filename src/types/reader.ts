@@ -234,6 +234,8 @@ export interface RagIndexDocumentRequest {
   extractorVersion?: string | null;
   /** 同一次索引共用的代次。缺省时由库写成空字符串，不因此强制重嵌。 */
   generationId?: string;
+  /** 分批写入时延迟重建 rag_document_vectors，交由 finalize 统一执行一次。 */
+  deferDocumentVectorRebuild?: boolean;
   chunks: RagIndexedChunkInput[];
 }
 
@@ -296,8 +298,18 @@ export interface RagRetrievalResult {
   pageIndex: number | null;
   blockId?: string | null;
   text: string;
+  /** 由 SQLite 邻接组装返回的扩展片段（library 范围使用）。 */
+  snippet?: string;
   score: number;
   rrfScore?: number;
+  /** 原始向量通道距离（越小越近），供 RRF 融合后相关性截断判断。 */
+  vectorDistance?: number;
+  /** 原始 FTS5 BM25 分数。 */
+  ftsRank?: number;
+  /** 片段对查询实词（去停用词后）的词法覆盖率（0..1）。 */
+  termCoverage?: number;
+  /** 向量表距离度量（cosine 或兼容旧表 l2）。 */
+  distanceMetric?: "cosine" | "l2";
   /** 直接检索命中（hit）或上下文补充（context）；缺省视为 hit（旧数据兼容）。 */
   retrievalRole?: "hit" | "context";
   /** retrievalRole=context 时记录其补充的目标 chunkId。 */
@@ -488,6 +500,8 @@ export interface DocumentChatQaContext {
   partialSources?: boolean;
   /** 本轮使用旧版索引回答，后台正在重建。 */
   usingPreviousIndex?: boolean;
+  /** 多轮追问经条件触发改写后的实际检索词。 */
+  rewrittenQuery?: string;
 }
 
 export type DocumentChatEvidenceKind = "text" | "image" | "table" | "equation";
@@ -687,6 +701,8 @@ export interface ReaderSettings {
   autoGenerateSummary: boolean;
   localRagEnabled: boolean;
   localRagTopK: number;
+  /** 多轮追问条件触发 Query 改写；默认开启。 */
+  qaQueryRewriteEnabled: boolean;
   ragSourceMode: RagSourceMode;
   /** MinerU 解析完成后自动把该文献纳入本地索引；默认开。 */
   ragAutoIndexAfterParse: boolean;

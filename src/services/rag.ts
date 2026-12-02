@@ -39,6 +39,7 @@ interface RagRetrieveRequest {
   /** The original retrieval text used by the FTS5 keyword channel. */
   queryText?: string;
   includeIndexCoverage?: boolean;
+  includeNeighborSnippets?: boolean;
   topK: number;
 }
 

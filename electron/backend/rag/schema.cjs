@@ -434,7 +434,7 @@ function ensureVectorTable(db, dimension) {
     USING vec0(
       document_key TEXT partition key,
       source_type TEXT partition key,
-      embedding float[${normalizedDimension}],
+      embedding float[${normalizedDimension}] distance_metric=cosine,
       chunk_size=${VECTOR_TABLE_CHUNK_SIZE}
     );
   `);
@@ -518,7 +518,7 @@ function compactVectorTable(db, dimension) {
       USING vec0(
         document_key TEXT partition key,
         source_type TEXT partition key,
-        embedding float[${normalizedDimension}],
+        embedding float[${normalizedDimension}] distance_metric=cosine,
         chunk_size=${VECTOR_TABLE_CHUNK_SIZE}
       );
     `);

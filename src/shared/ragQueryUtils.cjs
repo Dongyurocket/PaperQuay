@@ -6,8 +6,36 @@ const SHORT_SYMBOL_STOPWORDS = new Set([
   'fig', 'tab', 'sec', 'ref', 'eq', 'eqs', 'tag', 'km', 'kg', 'mm', 'hz',
 ]);
 
+// 常见中英文停用词：构造 FTS 查询前剔除，防止高频功能词 OR 污染词法通道并绕过相关性过滤。
+const EN_STOPWORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'if', 'in', 'on', 'at', 'to', 'for', 'of',
+  'with', 'by', 'from', 'as', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
+  'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could', 'should',
+  'may', 'might', 'must', 'can', 'this', 'that', 'these', 'those', 'it', 'its',
+  'they', 'them', 'their', 'we', 'our', 'you', 'your', 'he', 'she', 'his', 'her',
+  'what', 'which', 'who', 'whom', 'whose', 'where', 'when', 'why', 'how',
+  'all', 'any', 'both', 'each', 'few', 'more', 'most', 'other', 'some', 'such',
+  'no', 'nor', 'not', 'only', 'own', 'same', 'so', 'than', 'too', 'very', 'just',
+  'about', 'into', 'through', 'during', 'before', 'after', 'above', 'below',
+  'between', 'out', 'off', 'over', 'under', 'again', 'further', 'then', 'once',
+  'here', 'there', 'also', 'please', 'tell', 'explain', 'describe', 'summarize',
+  'paper', 'article', 'study', 'does', 'using', 'used', 'via', 'per', 'vs',
+  'et', 'al', 'eg', 'ie', 'am', 'pm', 'ok',
+]);
+
+const ZH_STOPWORDS = new Set([
+  '的', '了', '吗', '呢', '吧', '啊', '呀', '是', '在', '和', '与', '及', '或',
+  '从', '由', '到', '为', '中', '里', '上', '下', '有', '把', '被', '将', '让', '给',
+  '对', '向', '于', '以', '而', '且', '但', '并', '都', '也', '还', '就', '再',
+  '很', '更', '最', '什么', '哪里', '哪儿', '哪里来', '哪儿来', '哪来的', '怎么', '如何',
+  '为什么', '为啥', '哪些', '哪个', '请问', '帮我', '帮忙', '一下', '一点', '能否',
+  '可以', '这个', '那个', '这些', '那些', '本文', '这篇', '论文', '文章', '作者',
+  '介绍', '说明', '解释', '总结', '概括', '一下吗', '是什么', '有哪些', '怎么样',
+]);
+
 const CJK_CHAR_CLASS = '\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af';
-const CJK_STOP_BOUNDARY_RE = /(?:的|了|吗|呢|是|在|和|与|从|由|到|为|中|里|有|把|被|将|让|给|什么|哪里来|哪儿来|哪来的|怎么|如何|为什么|哪些|哪个|请问|帮我|一下)+/g;
+const CJK_ONLY_RE = new RegExp(`^[${CJK_CHAR_CLASS}]+$`, 'u');
+const CJK_STOP_BOUNDARY_RE = /(?:这篇论文|这篇文章|哪里来的|哪儿来的|是什么|有哪些|怎么样|为什么|在哪里|哪里来|哪儿来|哪来的|什么|怎么|如何|哪些|哪个|请问|帮我|帮忙|一下|一点|能否|可以|这个|那个|这些|那些|本文|这篇|关于|以及|或者|并且|而且|但是|因此|所以|如果|如何|的|了|吗|呢|吧|啊|呀|是|在|和|与|及|或|从|由|到|为|中|里|有|把|被|将|让|给|对|于|以|都|也|还|就)+/g;
 
 function cleanText(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -177,7 +205,48 @@ function buildSymbolLatexVariants(symbol) {
   return variants;
 }
 
-function tokenizeMixedLanguageText(text) {
+function isStopwordToken(token) {
+  const cleaned = cleanText(token);
+  if (!cleaned) return true;
+  if (CJK_ONLY_RE.test(cleaned)) {
+    return ZH_STOPWORDS.has(cleaned);
+  }
+  return EN_STOPWORDS.has(cleaned.toLowerCase());
+}
+
+/** 对 4–6 字中文连续片段追加 2–3 字重叠切分，提升 FTS5 trigram 与短词召回。 */
+function expandCjkSegment(segment, { includeBigrams = false } = {}) {
+  const out = [];
+  const seen = new Set();
+  const push = (val) => {
+    if (!val || val.length < 2 || ZH_STOPWORDS.has(val) || seen.has(val)) return;
+    seen.add(val);
+    out.push(val);
+  };
+
+  push(segment);
+
+  if (segment.length >= 4 && segment.length <= 6) {
+    // 3 字重叠切分（适配 FTS5 trigram）
+    for (let i = 0; i <= segment.length - 3; i += 1) {
+      push(segment.slice(i, i + 3));
+    }
+    if (includeBigrams) {
+      // 2 字重叠切分（适配短词兜底与词法覆盖率）
+      for (let i = 0; i <= segment.length - 2; i += 1) {
+        push(segment.slice(i, i + 2));
+      }
+    }
+  } else if (segment.length > 6) {
+    for (let i = 0; i <= segment.length - 3; i += 2) {
+      push(segment.slice(i, i + 3));
+    }
+  }
+
+  return out;
+}
+
+function tokenizeMixedLanguageText(text, { includeCjkBigrams = false, keepStopwords = false } = {}) {
   const source = cleanText(text);
   if (!source) return [];
 
@@ -189,21 +258,27 @@ function tokenizeMixedLanguageText(text) {
     const segment = match[1];
     if (!segment) continue;
 
-    if (new RegExp(`^[${CJK_CHAR_CLASS}]+$`, 'u').test(segment)) {
-      if (segment.length <= 6) {
-        pushUnique(tokens, seen, segment, 32);
-      } else {
-        const parts = segment
-          .split(CJK_STOP_BOUNDARY_RE)
-          .map((part) => part.trim())
-          .filter((part) => part.length >= 2);
+    if (CJK_ONLY_RE.test(segment)) {
+      const parts = segment
+        .split(CJK_STOP_BOUNDARY_RE)
+        .map((part) => part.trim())
+        .filter((part) => part.length >= 2 && (keepStopwords || !ZH_STOPWORDS.has(part)));
+
+      if (parts.length > 0) {
         for (const part of parts) {
-          pushUnique(tokens, seen, part, 32);
+          for (const piece of expandCjkSegment(part, { includeBigrams: includeCjkBigrams })) {
+            pushUnique(tokens, seen, piece, 32);
+          }
         }
-        if (parts.length === 0) {
-          pushUnique(tokens, seen, segment, 32);
+      } else if (segment.length >= 2 && (keepStopwords || !ZH_STOPWORDS.has(segment))) {
+        for (const piece of expandCjkSegment(segment, { includeBigrams: includeCjkBigrams })) {
+          pushUnique(tokens, seen, piece, 32);
         }
       }
+      continue;
+    }
+
+    if (!keepStopwords && isStopwordToken(segment)) {
       continue;
     }
 
@@ -211,6 +286,94 @@ function tokenizeMixedLanguageText(text) {
   }
 
   return tokens;
+}
+
+/**
+ * 提取 `< 3` 字符的核心查询词（双字中文术语如“模型/误差/收敛”，双字英文缩写如 RL/KL/3D/L2），
+ * 用于弥补 FTS5 `trigram` 无法命中 `< 3` 字符词条的盲区。
+ */
+function extractShortCoreTerms(rawQuery) {
+  const { question, combined } = stripRagQueryTemplateNoise(rawQuery);
+  const source = question || combined;
+  if (!source) return [];
+
+  const terms = [];
+  const seen = new Set();
+  const seenLower = new Set();
+  const pushTerm = (value) => {
+    const cleaned = cleanText(value);
+    if (!cleaned || cleaned.length < 2 || cleaned.length >= 3) return;
+    if (isStopwordToken(cleaned)) return;
+    if (/^\d+$/.test(cleaned)) return;
+    const key = CJK_ONLY_RE.test(cleaned) ? cleaned : cleaned.toLowerCase();
+    if (seenLower.has(key)) return;
+    seenLower.add(key);
+    pushUnique(terms, seen, cleaned, 12);
+  };
+
+  for (const token of tokenizeMixedLanguageText(source, { includeCjkBigrams: false })) {
+    if (token.length === 2) {
+      pushTerm(token);
+    }
+  }
+
+  return terms;
+}
+
+/** 提取用于相关性覆盖率评估的实词列表（已剔除停用词）。 */
+function extractQueryContentTerms(rawQuery) {
+  const { question, combined } = stripRagQueryTemplateNoise(rawQuery);
+  const source = question || combined;
+  if (!source) return [];
+
+  const terms = [];
+  const seen = new Set();
+  for (const token of tokenizeMixedLanguageText(source, { includeCjkBigrams: false })) {
+    if (token.length < 2) continue;
+    const key = CJK_ONLY_RE.test(token) ? token : token.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(token);
+    if (terms.length >= 16) break;
+  }
+
+  for (const shortTerm of extractShortCoreTerms(source)) {
+    const key = CJK_ONLY_RE.test(shortTerm) ? shortTerm : shortTerm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    terms.push(shortTerm);
+    if (terms.length >= 20) break;
+  }
+
+  return terms;
+}
+
+function textMatchesTerm(text, lowerText, term) {
+  if (!term) return false;
+  if (CJK_ONLY_RE.test(term)) {
+    return text.includes(term);
+  }
+  if (term.length <= 2) {
+    return new RegExp(`(?:^|[^A-Za-z0-9_])${escapeRegExp(term)}(?=$|[^A-Za-z0-9_])`, 'i').test(text);
+  }
+  return lowerText.includes(term.toLowerCase());
+}
+
+/** 计算片段对查询实词的词法覆盖率（0..1）；无实词时返回 null。 */
+function computeQueryTermCoverage(chunkText, rawQuery) {
+  const text = cleanText(chunkText);
+  if (!text) return 0;
+  const contentTerms = extractQueryContentTerms(rawQuery);
+  if (contentTerms.length === 0) return null;
+
+  const lowerText = text.toLowerCase();
+  let matched = 0;
+  for (const term of contentTerms) {
+    if (textMatchesTerm(text, lowerText, term)) {
+      matched += 1;
+    }
+  }
+  return matched / contentTerms.length;
 }
 
 function buildFtsMatchQuery(value) {
@@ -243,19 +406,25 @@ function buildFtsMatchQuery(value) {
   }
 
   for (const symbol of shortSymbols) {
+    pushUnique(terms, seen, symbol, 32);
     for (const variant of buildSymbolLatexVariants(symbol)) {
       pushUnique(terms, seen, variant, 32);
     }
   }
 
-  for (const token of tokenizeMixedLanguageText(effectiveText)) {
-    pushUnique(terms, seen, token, 32);
+  // FTS5 trigram 需要至少 3 字符才能产生有效 trigram；`< 3` 核心词由 exact/LIKE 通道负责兜底。
+  for (const token of tokenizeMixedLanguageText(effectiveText, { includeCjkBigrams: false })) {
+    if (token.length >= 3) {
+      pushUnique(terms, seen, token, 32);
+    }
   }
 
   // If excerpt was present and question alone produced very few terms, include excerpt tokens.
   if (excerpt && terms.length < 6) {
-    for (const token of tokenizeMixedLanguageText(excerpt.slice(0, 400))) {
-      pushUnique(terms, seen, token, 32);
+    for (const token of tokenizeMixedLanguageText(excerpt.slice(0, 400), { includeCjkBigrams: false })) {
+      if (token.length >= 3) {
+        pushUnique(terms, seen, token, 32);
+      }
     }
   }
 
@@ -340,13 +509,20 @@ function scoreChunkByExactQuerySignals(chunkText, rawQuery) {
   const formulaNumbers = extractFormulaNumbers(combined);
   const referenceNumbers = extractReferenceNumbers(combined);
   const shortSymbols = extractShortSymbolTokens(question || combined);
+  const shortCoreTerms = extractShortCoreTerms(question || combined);
 
-  if (formulaNumbers.length === 0 && referenceNumbers.length === 0 && shortSymbols.length === 0) {
+  if (
+    formulaNumbers.length === 0 &&
+    referenceNumbers.length === 0 &&
+    shortSymbols.length === 0 &&
+    shortCoreTerms.length === 0
+  ) {
     return 0;
   }
 
   let score = 0;
   const compacted = compactMathSpaces(text);
+  const lowerText = text.toLowerCase();
   const citedFormulaNumbers = formulaNumbers.length > 0
     ? new Set(extractFormulaNumbers(text, { includeStandaloneParens: false }))
     : null;
@@ -367,7 +543,9 @@ function scoreChunkByExactQuerySignals(chunkText, rawQuery) {
     }
   }
 
+  const scoredSymbolsLower = new Set();
   for (const symbol of shortSymbols) {
+    scoredSymbolsLower.add(symbol.toLowerCase());
     const underscoreMatch = symbol.match(/^([A-Za-z])_?([A-Za-z0-9]{1,3})$/);
     if (underscoreMatch) {
       const base = escapeRegExp(underscoreMatch[1]);
@@ -385,18 +563,136 @@ function scoreChunkByExactQuerySignals(chunkText, rawQuery) {
     }
   }
 
+  for (const term of shortCoreTerms) {
+    if (!CJK_ONLY_RE.test(term) && scoredSymbolsLower.has(term.toLowerCase())) {
+      continue;
+    }
+    if (textMatchesTerm(text, lowerText, term)) {
+      score += 4;
+    }
+  }
+
   return score;
 }
 
+function normalizePaperIdentity(row) {
+  const raw = cleanText(row?.documentKey || row?.paperId);
+  return raw.replace(/^native-library:/, '');
+}
+
+/**
+ * 同文献同页跨源去重：同一 `(documentKey, pageIndex)` 同时存在 `mineru-markdown`
+ * 与 `pdf-text` 命中时优先保留结构更干净的 `mineru-markdown`，将冗余 `pdf-text`
+ * 后置作为兜底，避免同一页内容重复占用多个 Top-K 槽位。
+ */
+function dedupeCrossSourceByPage(rows, limit) {
+  const input = Array.isArray(rows) ? rows : [];
+  if (input.length <= 1) {
+    return typeof limit === 'number' && limit > 0 ? input.slice(0, limit) : input.slice();
+  }
+
+  const mineruDocPages = new Set();
+  for (const row of input) {
+    const docId = normalizePaperIdentity(row);
+    if (
+      row?.sourceType === 'mineru-markdown' &&
+      row?.pageIndex !== null &&
+      row?.pageIndex !== undefined &&
+      Number.isFinite(Number(row.pageIndex))
+    ) {
+      mineruDocPages.add(`${docId}::${Number(row.pageIndex)}`);
+    }
+  }
+
+  const primary = [];
+  const deferred = [];
+  for (const row of input) {
+    const docId = normalizePaperIdentity(row);
+    const hasPage =
+      row?.pageIndex !== null &&
+      row?.pageIndex !== undefined &&
+      Number.isFinite(Number(row.pageIndex));
+    const hasExact = Array.isArray(row?.channels) && row.channels.includes('exact');
+    if (
+      row?.sourceType === 'pdf-text' &&
+      !hasExact &&
+      hasPage &&
+      mineruDocPages.has(`${docId}::${Number(row.pageIndex)}`)
+    ) {
+      deferred.push(row);
+      continue;
+    }
+    primary.push(row);
+  }
+
+  const combined = [...primary, ...deferred];
+  return typeof limit === 'number' && limit > 0 ? combined.slice(0, limit) : combined;
+}
+
+/**
+ * 跨文献检索的单篇多样性配额：防止单篇长论文吞掉全部 Top-K 名额。
+ * 仅在满足配额后仍不足 `limit`（如单篇库或高相关论文极少）时，从溢出候选按原顺序补齐。
+ */
+function applyPerPaperDiversityQuota(rows, limit, options = {}) {
+  const input = Array.isArray(rows) ? rows : [];
+  const safeLimit = Math.max(1, Math.round(Number(limit)) || input.length || 1);
+  if (input.length <= 1) {
+    return input.slice(0, safeLimit);
+  }
+
+  const rawCap = Number(options?.maxChunksPerPaper);
+  const maxPerPaper = Number.isFinite(rawCap) && rawCap >= 1
+    ? Math.floor(rawCap)
+    : Math.min(3, Math.max(2, Math.ceil(safeLimit / 2)));
+
+  const counts = new Map();
+  const picked = [];
+  const overflow = [];
+
+  for (const row of input) {
+    const paperKey = normalizePaperIdentity(row) || '__unknown__';
+    const current = counts.get(paperKey) ?? 0;
+    if (current < maxPerPaper) {
+      counts.set(paperKey, current + 1);
+      picked.push(row);
+      if (picked.length >= safeLimit) {
+        return picked;
+      }
+    } else {
+      overflow.push(row);
+    }
+  }
+
+  if (options?.allowBackfill !== false) {
+    for (const row of overflow) {
+      picked.push(row);
+      if (picked.length >= safeLimit) {
+        break;
+      }
+    }
+  }
+
+  return picked;
+}
+
 module.exports = {
+  EN_STOPWORDS,
+  ZH_STOPWORDS,
+  applyPerPaperDiversityQuota,
   buildFtsMatchQuery,
   chunkMatchesFormulaNumber,
   chunkMatchesReferenceEntry,
   compactMathSpaces,
+  computeQueryTermCoverage,
+  dedupeCrossSourceByPage,
   extractFormulaNumbers,
+  extractQueryContentTerms,
   extractReferenceNumbers,
+  extractShortCoreTerms,
   extractShortSymbolTokens,
   hasSourceOriginIntent,
+  isStopwordToken,
   scoreChunkByExactQuerySignals,
   stripRagQueryTemplateNoise,
+  tokenizeMixedLanguageText,
 };
