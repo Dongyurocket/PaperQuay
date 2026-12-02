@@ -27,6 +27,8 @@ import type {
   ModelReasoningEffort,
   QaModelPreset,
   QaQuickPromptTemplate,
+  QaSessionScopeType,
+  QaSessionSearchHit,
   ReaderQaScopeMode,
   SelectedExcerpt,
 } from '../../types/reader';
@@ -75,6 +77,9 @@ export interface AssistantSidebarCoreProps {
   externalUpdateNote?: Note | null;
   onExternalUpdateApply?: (note: Note) => void;
   qaSessions: DocumentChatSession[];
+  qaGlobalSessions?: DocumentChatSession[];
+  activeQaSession?: DocumentChatSession | null;
+  currentPaperWorkspaceId?: string;
   selectedQaSessionId: string;
   qaMessages: DocumentChatMessage[];
   qaInput: string;
@@ -104,10 +109,13 @@ export interface AssistantSidebarCoreProps {
   onQaScopeChange: (mode: ReaderQaScopeMode, paperIds: string[]) => void;
   onQaAnswerRenderModeChange: (mode: DocumentChatRenderMode) => void;
   onQaReasoningEffortChange: (reasoningEffort: ModelReasoningEffort) => void;
-  onQaSessionCreate: () => void;
-  onQaSessionSelect: (sessionId: string) => void;
+  onQaSessionCreate: (scopeType?: QaSessionScopeType) => void;
+  onQaSessionSelect: (sessionId: string, session?: DocumentChatSession) => void;
   onQaSessionRename?: (sessionId: string, title: string) => void;
   onQaSessionDelete: (sessionId: string) => void;
+  onQaSearchSessions?: (query: string, scope: 'paper' | 'global' | 'all') => Promise<QaSessionSearchHit[]>;
+  onQaRefreshSessions?: () => void;
+  resolvePaperTitleByWorkspaceId?: (workspaceId: string) => string | null;
   onQaExportSessionMarkdown?: (sessionId?: string) => void;
   onQaSaveSessionAsNote?: (sessionId?: string) => void;
   onQaRegenerateMessage?: (messageId: string) => void;
@@ -180,6 +188,9 @@ function AssistantSidebar({
   externalUpdateNote = null,
   onExternalUpdateApply,
   qaSessions,
+  qaGlobalSessions,
+  activeQaSession,
+  currentPaperWorkspaceId,
   selectedQaSessionId,
   qaMessages,
   qaInput,
@@ -214,6 +225,9 @@ function AssistantSidebar({
   onQaSessionSelect,
   onQaSessionRename,
   onQaSessionDelete,
+  onQaSearchSessions,
+  onQaRefreshSessions,
+  resolvePaperTitleByWorkspaceId,
   onQaExportSessionMarkdown,
   onQaSaveSessionAsNote,
   onQaRegenerateMessage,
@@ -310,6 +324,9 @@ function AssistantSidebar({
             {effectivePanel === 'chat' ? (
               <ChatWorkspacePanel
                 sessions={qaSessions}
+                globalSessions={qaGlobalSessions}
+                activeSession={activeQaSession}
+                currentPaperWorkspaceId={currentPaperWorkspaceId}
                 selectedSessionId={selectedQaSessionId}
                 messages={qaMessages}
                 input={qaInput}
@@ -345,6 +362,9 @@ function AssistantSidebar({
                 onSessionSelect={onQaSessionSelect}
                 onSessionRename={onQaSessionRename}
                 onSessionDelete={onQaSessionDelete}
+                onSearchSessions={onQaSearchSessions}
+                onRefreshSessions={onQaRefreshSessions}
+                resolvePaperTitleByWorkspaceId={resolvePaperTitleByWorkspaceId}
                 onExportSessionMarkdown={onQaExportSessionMarkdown}
                 onSaveSessionAsNote={onQaSaveSessionAsNote}
                 onRegenerateMessage={onQaRegenerateMessage}

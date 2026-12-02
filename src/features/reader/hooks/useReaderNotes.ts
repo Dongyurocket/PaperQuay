@@ -71,7 +71,7 @@ import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 
 export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumentApi) {
-  const { activeNoteId, activeQaSession, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, flatBlocks, lRef, locale, notes, onPendingNoteAnchorJumpHandled, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaSessions, readerNoteEditorSourceId, restoringDocumentBlocks, selectedExcerpt, selectedQaSessionId, selectionDistilling, setActiveBlockId, setActiveNoteId, setActivePdfHighlight, setAssistantActivePanel, setDistillPreview, setDistillPreviewAppendTarget, setDistillVisionAvailable, setDistillVisionBusy, setHoveredBlockId, setNotes, setNotesError, setNotesLoading, setNotesSaving, setPdfHighlightSignal, setPendingBlockAnchorJump, setPendingNoteAnchorInsert, setReaderNoteExternalUpdate, setSelectedAnnotationId, setSelectedExcerpt, setSelectionDistilling, setStatusMessage, setWorkspaceStage, setZoteroRelatedNotes, setZoteroRelatedNotesError, setZoteroRelatedNotesLoading, settings, zoteroLocalDataDir } = state;
+  const { activeNoteId, activeQaSession, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, flatBlocks, lRef, locale, notes, onPendingNoteAnchorJumpHandled, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaExternalSession, qaGlobalSessions, qaSessions, readerNoteEditorSourceId, restoringDocumentBlocks, selectedExcerpt, selectedQaSessionId, selectionDistilling, setActiveBlockId, setActiveNoteId, setActivePdfHighlight, setAssistantActivePanel, setDistillPreview, setDistillPreviewAppendTarget, setDistillVisionAvailable, setDistillVisionBusy, setHoveredBlockId, setNotes, setNotesError, setNotesLoading, setNotesSaving, setPdfHighlightSignal, setPendingBlockAnchorJump, setPendingNoteAnchorInsert, setReaderNoteExternalUpdate, setSelectedAnnotationId, setSelectedExcerpt, setSelectionDistilling, setStatusMessage, setWorkspaceStage, setZoteroRelatedNotes, setZoteroRelatedNotesError, setZoteroRelatedNotesLoading, settings, zoteroLocalDataDir } = state;
   const { activateBlock, blockById, pdfDocumentError, pdfPageCount, resetSelectedExcerptTranslationState } = documentApi;
 
   // 连续刷新（NOTE_CHANGED 事件可能连发）时丢弃旧请求的晚到分页结果。
@@ -614,11 +614,22 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       });
       setActiveNoteId((current) => current ?? note.id);
     }, [setActiveNoteId, setNotes]);
+  const findQaSessionForNote = useCallback(
+      (predicate: (item: NonNullable<typeof activeQaSession>) => boolean) => {
+        const candidates = [
+          ...qaSessions,
+          ...qaGlobalSessions,
+          ...(qaExternalSession ? [qaExternalSession] : []),
+        ];
+        return candidates.find(predicate) ?? activeQaSession;
+      },
+      [activeQaSession, qaExternalSession, qaGlobalSessions, qaSessions],
+    );
   const handleSaveAssistantMessageAsNote = useCallback(
       (message: DocumentChatMessage) => {
-        const session =
-          qaSessions.find((item) => item.messages.some((sessionMessage) => sessionMessage.id === message.id)) ??
-          activeQaSession;
+        const session = findQaSessionForNote((item) =>
+          item.messages.some((sessionMessage) => sessionMessage.id === message.id),
+        );
         const messageIndex = session?.messages.findIndex((sessionMessage) => sessionMessage.id === message.id) ?? -1;
         const question =
           messageIndex >= 0
@@ -665,11 +676,10 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         });
       },
       [
-        activeQaSession,
         currentDocument.workspaceId,
         currentDocument.title,
+        findQaSessionForNote,
         handleCreateNote,
-        qaSessions,
         selectedQaSessionId,
       ],
     );
@@ -680,9 +690,9 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           handleSaveAssistantMessageAsNote(message);
           return;
         }
-        const session =
-          qaSessions.find((item) => item.messages.some((sessionMessage) => sessionMessage.id === message.id)) ??
-          activeQaSession;
+        const session = findQaSessionForNote((item) =>
+          item.messages.some((sessionMessage) => sessionMessage.id === message.id),
+        );
         const messageIndex = session?.messages.findIndex((sessionMessage) => sessionMessage.id === message.id) ?? -1;
         const question =
           messageIndex >= 0
@@ -726,21 +736,21 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       },
       [
         activeNoteId,
-        activeQaSession,
         currentDocument.title,
         currentDocument.workspaceId,
+        findQaSessionForNote,
         handleSaveAssistantMessageAsNote,
         handleUpdateNote,
         notes,
-        qaSessions,
         setActiveNoteId,
         setAssistantActivePanel,
       ],
     );
   const handleSaveSessionAsNote = useCallback(
       (sessionId?: string) => {
-        const session =
-          (sessionId ? qaSessions.find((item) => item.id === sessionId) : null) ?? activeQaSession;
+        const session = sessionId
+          ? findQaSessionForNote((item) => item.id === sessionId)
+          : activeQaSession;
         if (!session || session.messages.length === 0) {
           setStatusMessage(lRef.current('当前对话还没有可保存的消息', 'This chat session has no messages to save'));
           return;
@@ -772,9 +782,9 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         activeQaSession,
         currentDocument.title,
         currentDocument.workspaceId,
+        findQaSessionForNote,
         handleCreateNote,
         locale,
-        qaSessions,
       ],
     );
   const effect_247 = useCallback(() => {

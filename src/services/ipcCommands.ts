@@ -20,6 +20,9 @@ import type {
 } from '../types/library';
 import type { Note, UpdateNoteRequest } from '../types/notes';
 import type {
+  DocumentChatSession,
+  QaSessionImportBatchResult,
+  QaSessionSearchHit,
   RagIndexDocumentRequest,
   RagRetrievalDiagnostics,
   RagRetrievalResult,
@@ -54,6 +57,13 @@ export const TYPED_IPC_COMMANDS = [
   'rag_retrieve_document_chunks',
   'rag_index_document',
   'rag_embed_text',
+  'qa_sessions_list',
+  'qa_sessions_get',
+  'qa_sessions_upsert',
+  'qa_sessions_rename',
+  'qa_sessions_delete',
+  'qa_sessions_search',
+  'qa_sessions_import_batch',
   'zotero_list_local_library_items',
 ] as const;
 
@@ -107,6 +117,51 @@ export interface TypedIpcCommandTypes {
   rag_embed_text: {
     args: { request: { text: string; embedding: RagEmbeddingOptions } };
     result: number[];
+  };
+  qa_sessions_list: {
+    args: {
+      scopeType?: 'paper' | 'global' | 'all';
+      workspaceId?: string | null;
+      includeMessages?: boolean;
+      limit?: number;
+      offset?: number;
+    };
+    result: DocumentChatSession[];
+  };
+  qa_sessions_get: {
+    args: { sessionId: string };
+    result: DocumentChatSession | null;
+  };
+  qa_sessions_upsert: {
+    args: {
+      session: Partial<DocumentChatSession> & { id: string };
+      pruneRemovedMessages?: boolean;
+    };
+    result: DocumentChatSession | null;
+  };
+  qa_sessions_rename: {
+    args: { sessionId: string; title: string };
+    result: DocumentChatSession | null;
+  };
+  qa_sessions_delete: {
+    args: { sessionId: string };
+    result: { deleted: boolean };
+  };
+  qa_sessions_search: {
+    args: {
+      query: string;
+      scopeType?: 'paper' | 'global' | 'all';
+      workspaceId?: string | null;
+      limit?: number;
+    };
+    result: QaSessionSearchHit[];
+  };
+  qa_sessions_import_batch: {
+    args: {
+      sessions: Array<Partial<DocumentChatSession> & { id: string }>;
+      conflictStrategy?: 'keep-newer' | 'skip-existing' | 'overwrite';
+    };
+    result: QaSessionImportBatchResult;
   };
   zotero_list_local_library_items: {
     args: { options: { dataDir?: string; limit?: number } };

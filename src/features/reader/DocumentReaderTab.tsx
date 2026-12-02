@@ -69,7 +69,7 @@ interface DocumentReaderTabProps {
 
 function DocumentReaderTab(props: DocumentReaderTabProps) {
   const state = useReaderTabState(props);
-  const { activeBlockId, activeNoteId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, document, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryPreviewSummary, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onBridgeStateChange, onLibraryPreviewSync, onOpenPreferences, onOpenStandalonePdf, onPendingNoteAnchorJumpHandled, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfData, pdfHighlightSignal, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaAnswerRenderMode, qaAttachments, qaError, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readerNoteEditorSourceId, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setActiveNoteId, setDistillPreview, setNotes, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, tabId, translationConfigured, translationTargetLanguageLabel, workspaceStage, zoteroLocalDataDir } = state;
+  const { activeBlockId, activeNoteId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, document, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryPreviewSummary, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onBridgeStateChange, onLibraryPreviewSync, onOpenPreferences, onOpenStandalonePdf, onPendingNoteAnchorJumpHandled, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfData, pdfHighlightSignal, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readerNoteEditorSourceId, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setActiveNoteId, setDistillPreview, setNotes, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, tabId, translationConfigured, translationTargetLanguageLabel, workspaceStage, zoteroLocalDataDir } = state;
   const documentApi = useReaderDocument(state);
   const summaryApi = useReaderSummary(state, documentApi);
   const notesApi = useReaderNotes(state, documentApi);
@@ -79,7 +79,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
   const { handleGeneratePaperSummary } = summaryApi;
   const { activeExcerptCard, canReidentifyDistillPreview, commitDistillPreview, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleSelectAnnotation, handleTextSelect } = annotationsApi;
-  const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAttachAssistant, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
+  const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAttachAssistant, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRefreshQaSessions, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSearchQaSessions, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolvePaperTitleByWorkspaceId, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
 
   useEffect(documentApi.effect_81, [document.translatedPdfPath, document.workspaceId]);
   useEffect(() => {
@@ -289,6 +289,9 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           paperSummaryError={paperSummaryError}
           onGenerateSummary={(options) => void handleGeneratePaperSummary(true, options?.force)}
           qaSessions={qaSessions}
+          qaGlobalSessions={qaGlobalSessions}
+          activeQaSession={activeQaSession}
+          currentPaperWorkspaceId={currentDocument.workspaceId}
           selectedQaSessionId={selectedQaSessionId}
           qaMessages={qaMessages}
           qaInput={qaInput}
@@ -318,6 +321,9 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onQaSessionSelect={handleSelectQaSession}
           onQaSessionRename={handleRenameQaSession}
           onQaSessionDelete={handleDeleteQaSession}
+          onQaSearchSessions={handleSearchQaSessions}
+          onQaRefreshSessions={handleRefreshQaSessions}
+          resolvePaperTitleByWorkspaceId={resolvePaperTitleByWorkspaceId}
           onQaExportSessionMarkdown={handleExportQaSessionMarkdown}
           onQaSaveSessionAsNote={(sessionId) => void handleSaveSessionAsNote(sessionId)}
           onQaRegenerateMessage={(messageId) => void handleRegenerateQaMessage(messageId)}

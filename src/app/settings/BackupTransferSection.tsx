@@ -105,6 +105,8 @@ const COMPONENT_LABELS: Record<string, [string, string]> = {
 const COUNT_LABELS: Record<string, [string, string]> = {
   papers: ['文献', 'Papers'],
   attachments: ['附件', 'Attachments'],
+  qaSessions: ['问答会话', 'QA sessions'],
+  qaMessages: ['问答消息', 'QA messages'],
   notes: ['笔记', 'Notes'],
   noteFolders: ['笔记文件夹', 'Note folders'],
   ragIndexes: ['RAG 索引', 'RAG indexes'],

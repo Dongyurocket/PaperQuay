@@ -209,13 +209,29 @@ function openReadOnly(databasePath, { rag = false } = {}) {
   return db;
 }
 
+function tableExists(db, name) {
+  const row = db
+    .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+    .get(name);
+  return Boolean(row);
+}
+
 function readCountsFast(databasePath, kind) {
   const db = openReadOnly(databasePath, { rag: kind === 'rag' });
   try {
-    if (kind === 'library') return {
-      papers: Number(db.prepare('SELECT COUNT(*) AS n FROM papers').get().n) || 0,
-      attachments: Number(db.prepare('SELECT COUNT(*) AS n FROM attachments').get().n) || 0,
-    };
+    if (kind === 'library') {
+      const counts = {
+        papers: Number(db.prepare('SELECT COUNT(*) AS n FROM papers').get().n) || 0,
+        attachments: Number(db.prepare('SELECT COUNT(*) AS n FROM attachments').get().n) || 0,
+      };
+      if (tableExists(db, 'qa_sessions')) {
+        counts.qaSessions = Number(db.prepare('SELECT COUNT(*) AS n FROM qa_sessions').get().n) || 0;
+      }
+      if (tableExists(db, 'qa_messages')) {
+        counts.qaMessages = Number(db.prepare('SELECT COUNT(*) AS n FROM qa_messages').get().n) || 0;
+      }
+      return counts;
+    }
     if (kind === 'notes') return {
       notes: Number(db.prepare('SELECT COUNT(*) AS n FROM notes').get().n) || 0,
       noteFolders: Number(db.prepare('SELECT COUNT(*) AS n FROM note_folders').get().n) || 0,

@@ -192,7 +192,20 @@ export function buildQaSessionTitle(
 
 export function createQaSession(
   locale: UiLanguage,
-  options?: Partial<Pick<DocumentChatSession, 'title' | 'createdAt' | 'updatedAt' | 'messages'>>,
+  options?: Partial<
+    Pick<
+      DocumentChatSession,
+      | 'title'
+      | 'createdAt'
+      | 'updatedAt'
+      | 'messages'
+      | 'scopeType'
+      | 'workspaceId'
+      | 'presetId'
+      | 'ragScopeMode'
+      | 'ragScopePaperIds'
+    >
+  >,
 ): DocumentChatSession {
   const messages = options?.messages ?? [];
   const firstMessage = messages[0];
@@ -206,6 +219,11 @@ export function createQaSession(
     createdAt,
     updatedAt,
     messages,
+    ...(options?.scopeType ? { scopeType: options.scopeType } : {}),
+    ...(options?.workspaceId !== undefined ? { workspaceId: options.workspaceId } : {}),
+    ...(options?.presetId !== undefined ? { presetId: options.presetId } : {}),
+    ...(options?.ragScopeMode ? { ragScopeMode: options.ragScopeMode } : {}),
+    ...(options?.ragScopePaperIds ? { ragScopePaperIds: options.ragScopePaperIds } : {}),
   };
 }
 

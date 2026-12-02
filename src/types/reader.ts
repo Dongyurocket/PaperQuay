@@ -564,16 +564,41 @@ export interface QaQuickPromptTemplate {
 
 export type ReaderQaScopeMode = "current" | "selected" | "library";
 
+export type QaSessionScopeType = "paper" | "global";
+
 export interface DocumentChatSession {
   id: string;
   title: string;
   createdAt: number;
   updatedAt: number;
   messages: DocumentChatMessage[];
+  /** 会话归属域：单篇文献（paper）或跨文献全局（global）；旧数据缺省按 paper 处理。 */
+  scopeType?: QaSessionScopeType;
+  /** 单篇文献会话关联的 workspaceId；全局跨文献会话为 null/undefined。 */
+  workspaceId?: string | null;
+  /** 会话使用的模型预设 ID。 */
+  presetId?: string | null;
+  /** 列表摘要模式下的消息总数（未加载完整 messages 时仍可展示消息条数）。 */
+  messageCount?: number;
   /** 该会话使用的检索范围；旧会话缺省为当前文献。 */
   ragScopeMode?: ReaderQaScopeMode;
   /** selected 范围下选中的文献 ID。 */
   ragScopePaperIds?: string[];
+}
+
+export interface QaSessionSearchHit {
+  session: DocumentChatSession;
+  matchedIn: "title" | "message" | "both";
+  matchedMessageId?: string | null;
+  matchedSnippet?: string | null;
+  messageCount: number;
+}
+
+export interface QaSessionImportBatchResult {
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  messageCount: number;
 }
 
 export type AssistantPanelKey =

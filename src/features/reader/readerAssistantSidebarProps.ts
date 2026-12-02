@@ -35,6 +35,9 @@ export interface BuildReaderAssistantSidebarInput {
   externalUpdateNote: AssistantSidebarCoreProps['externalUpdateNote'];
   onExternalUpdateApply: AssistantSidebarCoreProps['onExternalUpdateApply'];
   qaSessions: AssistantSidebarCoreProps['qaSessions'];
+  qaGlobalSessions?: AssistantSidebarCoreProps['qaGlobalSessions'];
+  activeQaSession?: AssistantSidebarCoreProps['activeQaSession'];
+  currentPaperWorkspaceId?: AssistantSidebarCoreProps['currentPaperWorkspaceId'];
   selectedQaSessionId: AssistantSidebarCoreProps['selectedQaSessionId'];
   qaMessages: AssistantSidebarCoreProps['qaMessages'];
   qaInput: AssistantSidebarCoreProps['qaInput'];
@@ -67,6 +70,9 @@ export interface BuildReaderAssistantSidebarInput {
   onQaSessionSelect: AssistantSidebarCoreProps['onQaSessionSelect'];
   onQaSessionRename?: AssistantSidebarCoreProps['onQaSessionRename'];
   onQaSessionDelete: AssistantSidebarCoreProps['onQaSessionDelete'];
+  onQaSearchSessions?: AssistantSidebarCoreProps['onQaSearchSessions'];
+  onQaRefreshSessions?: AssistantSidebarCoreProps['onQaRefreshSessions'];
+  resolvePaperTitleByWorkspaceId?: AssistantSidebarCoreProps['resolvePaperTitleByWorkspaceId'];
   onQaExportSessionMarkdown?: AssistantSidebarCoreProps['onQaExportSessionMarkdown'];
   onQaSaveSessionAsNote?: AssistantSidebarCoreProps['onQaSaveSessionAsNote'];
   onQaRegenerateMessage?: AssistantSidebarCoreProps['onQaRegenerateMessage'];
@@ -127,6 +133,9 @@ export function buildReaderAssistantSidebarProps(
     externalUpdateNote: input.externalUpdateNote,
     onExternalUpdateApply: input.onExternalUpdateApply,
     qaSessions: input.qaSessions,
+    qaGlobalSessions: input.qaGlobalSessions,
+    activeQaSession: input.activeQaSession,
+    currentPaperWorkspaceId: input.currentPaperWorkspaceId,
     selectedQaSessionId: input.selectedQaSessionId,
     qaMessages: input.qaMessages,
     qaInput: input.qaInput,
@@ -159,6 +168,9 @@ export function buildReaderAssistantSidebarProps(
     onQaSessionSelect: input.onQaSessionSelect,
     onQaSessionRename: input.onQaSessionRename,
     onQaSessionDelete: input.onQaSessionDelete,
+    onQaSearchSessions: input.onQaSearchSessions,
+    onQaRefreshSessions: input.onQaRefreshSessions,
+    resolvePaperTitleByWorkspaceId: input.resolvePaperTitleByWorkspaceId,
     onQaExportSessionMarkdown: input.onQaExportSessionMarkdown,
     onQaSaveSessionAsNote: input.onQaSaveSessionAsNote,
     onQaRegenerateMessage: input.onQaRegenerateMessage,

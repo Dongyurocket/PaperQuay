@@ -15,6 +15,8 @@ const { createNoteCommands } = require('./backend/noteCommands.cjs');
 const { createNoteStore } = require('./backend/noteStore.cjs');
 const { createNoteVault } = require('./backend/noteVault.cjs');
 const { createPdfMetadataCommands } = require('./backend/pdfMetadataCommands.cjs');
+const { createQaSessionCommands } = require('./backend/qaSessionCommands.cjs');
+const { createQaSessionStore } = require('./backend/qaSessionStore.cjs');
 const { createRetainPdfIntegration } = require('./backend/retainPdfIntegration.cjs');
 const { cleanupRetiredAgentData } = require('./backend/agentRetiredCleanup.cjs');
 const { createUpdateCommands } = require('./backend/updateCommands.cjs');
@@ -141,6 +143,7 @@ function createBackend({ app }) {
   const appPaths = createAppPaths(app);
   cleanupLegacyBackupSettings(appPaths.libraryDatabasePath);
   const store = createLibraryStore(appPaths);
+  const qaSessionStore = createQaSessionStore(() => store.getDatabase());
   const appSettings = createAppSettingsStore({
     appPaths,
     legacyZoteroDir: () => store.loadSettings().zoteroLocalDataDir,
@@ -197,6 +200,7 @@ function createBackend({ app }) {
     approvedReadPaths,
     approvedWritePaths,
     pathPolicy,
+    qaSessionStore,
     ragStore,
     store,
   };
@@ -241,6 +245,7 @@ function createBackend({ app }) {
     ...createLibraryCommands(context),
     ...createNoteCommands(context),
     ...createPdfMetadataCommands(context),
+    ...createQaSessionCommands(context),
     ...createAiCommands(context),
     ...createKnowledgeGraphCommands(context),
     ...createBackupCommands(context),

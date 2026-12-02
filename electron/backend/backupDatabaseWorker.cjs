@@ -23,12 +23,26 @@ function openDatabase(filePath, { rag = false, readOnly = false } = {}) {
   return db;
 }
 
+function tableExists(db, name) {
+  const row = db
+    .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+    .get(name);
+  return Boolean(row);
+}
+
 function countRows(db, kind) {
   if (kind === 'library') {
-    return {
+    const counts = {
       papers: Number(db.prepare('SELECT COUNT(*) AS n FROM papers').get().n) || 0,
       attachments: Number(db.prepare('SELECT COUNT(*) AS n FROM attachments').get().n) || 0,
     };
+    if (tableExists(db, 'qa_sessions')) {
+      counts.qaSessions = Number(db.prepare('SELECT COUNT(*) AS n FROM qa_sessions').get().n) || 0;
+    }
+    if (tableExists(db, 'qa_messages')) {
+      counts.qaMessages = Number(db.prepare('SELECT COUNT(*) AS n FROM qa_messages').get().n) || 0;
+    }
+    return counts;
   }
   if (kind === 'notes') {
     return {

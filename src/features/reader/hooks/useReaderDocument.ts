@@ -58,6 +58,7 @@ import {
   guessSiblingMarkdownPath,
 } from '../../../utils/mineruCache';
 import {
+  isQaSessionsMigratedToSqlite,
   loadPaperHistory,
   PAPER_READING_HEATMAP_UPDATED_EVENT,
   savePaperHistory,
@@ -342,6 +343,7 @@ export function useReaderDocument(state: ReaderTabState) {
           return;
         }
 
+        // 迁移到 SQLite 后，savePaperHistory 会自动剥离 qaSessions，仅在 localStorage 保留阅读位置/批注/选中 ID 等轻态状态。
         savePaperHistory({
           version: 6,
           workspaceId: currentDocument.workspaceId,
@@ -363,6 +365,8 @@ export function useReaderDocument(state: ReaderTabState) {
           workspaceNoteMarkdown: '',
           annotations,
           qaSessions: stripEmptyAssistantMessages(qaSessionsRef.current),
+        }, {
+          persistQaSessions: !isQaSessionsMigratedToSqlite(),
         });
       },
       [

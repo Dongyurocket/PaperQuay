@@ -8,6 +8,7 @@ const { DatabaseSync } = require('./nodeSqlite.cjs');
 const defaultContainer = require('./backupContainer.cjs');
 const { canonicalPath, remapRendererStorage } = require('../../src/shared/rendererStorageRemap.cjs');
 const { pathInside, safeRelativePath, safeSegment } = require('./backupSources.cjs');
+const { remapQaSessionPathsInDb } = require('./qaSessionStore.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 const PACKAGE_VERSION = require('../../package.json').version;
 const SUPPORTED_SCHEMA = { library: 1, notes: 1, rag: 1 };
@@ -425,27 +426,38 @@ function stripRetiredParserSettings(config, rendererState) {
   }
 }
 
+function collectHistoryRecordPaths(record, pathMap, rootMap) {
+  if (!isRecord(record)) return;
+  for (const [object, fields] of [[record.document, ['localPdfPath', 'translatedPdfPath']], [record, ['lastPdfPath', 'lastMineruPath']]]) {
+    if (isRecord(object)) for (const field of fields) addMappedPath(pathMap, object[field], rootMap);
+  }
+  const sessions = Array.isArray(record.qaSessions) ? record.qaSessions : [];
+  for (const session of sessions) collectAttachmentPaths(session?.messages, pathMap, rootMap);
+  collectAttachmentPaths(record.qaMessages, pathMap, rootMap);
+  addMappedLocalSource(pathMap, record.paperSummarySourceKey, rootMap, true);
+  for (const field of ['pdfScrollPositions', 'pdfReadingHeatmaps']) {
+    const sourceMap = record[field];
+    if (!isRecord(sourceMap)) continue;
+    for (const [key, value] of Object.entries(sourceMap)) {
+      addMappedLocalSource(pathMap, key, rootMap);
+      if (isRecord(value)) addMappedLocalSource(pathMap, value.sourceKey, rootMap);
+    }
+  }
+}
+
 function buildRendererExactPathMap(state, rootMap, existingPathMap = {}) {
   const pathMap = {};
   const history = readJsonValue(state?.['paper-reader-paper-history-v1']);
   if (isRecord(history)) {
     for (const record of Object.values(history)) {
-      if (!isRecord(record)) continue;
-      for (const [object, fields] of [[record.document, ['localPdfPath', 'translatedPdfPath']], [record, ['lastPdfPath', 'lastMineruPath']]]) {
-        if (isRecord(object)) for (const field of fields) addMappedPath(pathMap, object[field], rootMap);
-      }
-      const sessions = Array.isArray(record.qaSessions) ? record.qaSessions : [];
-      for (const session of sessions) collectAttachmentPaths(session?.messages, pathMap, rootMap);
-      collectAttachmentPaths(record.qaMessages, pathMap, rootMap);
-      addMappedLocalSource(pathMap, record.paperSummarySourceKey, rootMap, true);
-      for (const field of ['pdfScrollPositions', 'pdfReadingHeatmaps']) {
-        const sourceMap = record[field];
-        if (!isRecord(sourceMap)) continue;
-        for (const [key, value] of Object.entries(sourceMap)) {
-          addMappedLocalSource(pathMap, key, rootMap);
-          if (isRecord(value)) addMappedLocalSource(pathMap, value.sourceKey, rootMap);
-        }
-      }
+      collectHistoryRecordPaths(record, pathMap, rootMap);
+    }
+  }
+  if (isRecord(state)) {
+    for (const [key, rawValue] of Object.entries(state)) {
+      if (!key.startsWith('paper-reader-paper-history-v2:')) continue;
+      const record = readJsonValue(rawValue);
+      collectHistoryRecordPaths(record, pathMap, rootMap);
     }
   }
   const settings = readJsonValue(state?.['paper-reader-settings-v3']);
@@ -569,9 +581,28 @@ function checkIntegrity(filePath, { rag = false, deep = true } = {}) {
   }
 }
 
+function tableExists(db, name) {
+  const row = db
+    .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+    .get(name);
+  return Boolean(row);
+}
+
 function countDatabase(db, kind) {
   const count = (sql) => Number(db.prepare(sql).get().n) || 0;
-  if (kind === 'library') return { papers: count('SELECT COUNT(*) AS n FROM papers'), attachments: count('SELECT COUNT(*) AS n FROM attachments') };
+  if (kind === 'library') {
+    const counts = {
+      papers: count('SELECT COUNT(*) AS n FROM papers'),
+      attachments: count('SELECT COUNT(*) AS n FROM attachments'),
+    };
+    if (tableExists(db, 'qa_sessions')) {
+      counts.qaSessions = count('SELECT COUNT(*) AS n FROM qa_sessions');
+    }
+    if (tableExists(db, 'qa_messages')) {
+      counts.qaMessages = count('SELECT COUNT(*) AS n FROM qa_messages');
+    }
+    return counts;
+  }
   if (kind === 'notes') return { notes: count('SELECT COUNT(*) AS n FROM notes'), noteFolders: count('SELECT COUNT(*) AS n FROM note_folders') };
   return {
     ragIndexes: count('SELECT COUNT(*) AS n FROM rag_indexes'),
@@ -583,7 +614,12 @@ function countDatabase(db, kind) {
 function compareCounts(actual, expected) {
   if (!isRecord(expected)) return;
   for (const [key, value] of Object.entries(actual)) {
-    if (Number.isFinite(Number(expected[key])) && Number(expected[key]) !== value) {
+    if (
+      expected[key] !== undefined &&
+      expected[key] !== null &&
+      Number.isFinite(Number(expected[key])) &&
+      Number(expected[key]) !== value
+    ) {
       throw codedError('DB_INTEGRITY_FAILED', `Backup count mismatch for ${key}`);
     }
   }
@@ -678,6 +714,14 @@ function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}
         // file_name 保留原值：包内改名只是为了避免冲突，不应改变界面显示的文件名。
         update.run(mappedPath, relative, stat?.size || 0, stat ? 0 : 1, originalPath || null, contentHash || null, attachment.id);
       }
+
+      // 同步重映射 qa_sessions / qa_messages 中的本机路径引用（standalone:<path>、附件 filePath、引用 documentKey），
+      // 保留 native-library:<paperId> 与 scope_paper_ids_json 文献 ID 一致。
+      const qaPathLookup = createCanonicalLookup({ ...rebound, ...pathMap });
+      remapQaSessionPathsInDb(db, {
+        lookup: qaPathLookup,
+        mapByRoot: (value) => mapByRoot(value, targets.rootMap),
+      });
     });
   } finally { db.close(); }
   return { rebound, counts };
