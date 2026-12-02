@@ -559,6 +559,7 @@ function parseSseJsonResponse(text, label) {
 
   try {
     parser.feed(text);
+    parser.feed('\n\n');
     parser.reset({ consume: true });
   } catch (error) {
     throw new Error(`${label} returned invalid SSE JSON: ${toError(error)}`);
@@ -581,9 +582,66 @@ function parseSseJsonResponse(text, label) {
   return last;
 }
 
-function applyCommonGenerationOptions(body, options) {
-  if (typeof options.temperature === 'number') {
-    body.temperature = options.temperature;
+const DEFAULT_CHAT_TIMEOUT_MS = 120_000;
+const DEFAULT_STREAM_TIMEOUT_MS = 90_000;
+const DEFAULT_OPENAI_MAX_RETRIES = 2;
+const DEFAULT_OPENAI_RETRY_DELAY_MS = 400;
+const MAX_RETRY_AFTER_MS = 5_000;
+
+function bareModelId(model) {
+  const raw = cleanString(model).toLowerCase();
+  const slashIndex = raw.lastIndexOf('/');
+  return slashIndex >= 0 ? raw.slice(slashIndex + 1) : raw;
+}
+
+function isOpenAiReasoningModel(model) {
+  const bare = bareModelId(model);
+  return /^(?:o1|o3|o4)(?:$|[-_.:])|^gpt-5(?:$|[-_.:])/.test(bare);
+}
+
+function normalizeReasoningEffortForRequest(effort, options) {
+  const raw = cleanString(effort).toLowerCase();
+  if (!raw || raw === 'auto') return undefined;
+  if (raw === 'xhigh' || raw === 'max') {
+    const baseUrl = cleanString(options?.baseUrl).toLowerCase();
+    const model = bareModelId(options?.model);
+    const supportsExtendedEffort =
+      baseUrl.includes('anthropic') ||
+      model.startsWith('claude-') ||
+      model.startsWith('gemini-');
+    return supportsExtendedEffort ? raw : 'high';
+  }
+  return raw;
+}
+
+function sanitizeDeepStrings(value) {
+  if (typeof value === 'string') {
+    return toWellFormedText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map(sanitizeDeepStrings);
+  }
+  if (value && typeof value === 'object') {
+    const result = {};
+    for (const [key, item] of Object.entries(value)) {
+      result[key] = sanitizeDeepStrings(item);
+    }
+    return result;
+  }
+  return value;
+}
+
+function applyCommonGenerationOptions(body, options, extra = {}) {
+  const temperature = typeof extra?.temperature === 'number' && Number.isFinite(extra.temperature)
+    ? extra.temperature
+    : typeof options?.temperature === 'number' && Number.isFinite(options.temperature)
+      ? options.temperature
+      : undefined;
+  const reasoningEffort = normalizeReasoningEffortForRequest(options?.reasoningEffort, options);
+  const omitTemperature = isOpenAiReasoningModel(options?.model) || Boolean(reasoningEffort);
+
+  if (temperature !== undefined && !omitTemperature) {
+    body.temperature = temperature;
   }
 
   Object.keys(body).forEach((key) => body[key] === undefined && delete body[key]);
@@ -598,10 +656,11 @@ function buildChatRequestBody(options, messages, extra = {}) {
     response_format: extra.responseFormat,
     tools: extra.tools,
     tool_choice: extra.toolChoice,
-  }, options);
+  }, options, extra);
 
-  if (options.reasoningEffort && options.reasoningEffort !== 'auto') {
-    body.reasoning_effort = options.reasoningEffort;
+  const reasoningEffort = normalizeReasoningEffortForRequest(options.reasoningEffort, options);
+  if (reasoningEffort) {
+    body.reasoning_effort = reasoningEffort;
   }
 
   const maxOutputTokens = Number.isFinite(options.maxOutputTokens) && options.maxOutputTokens > 0
@@ -611,7 +670,11 @@ function buildChatRequestBody(options, messages, extra = {}) {
       : undefined;
 
   if (maxOutputTokens !== undefined) {
-    body.max_tokens = maxOutputTokens;
+    if (isOpenAiReasoningModel(options.model)) {
+      body.max_completion_tokens = maxOutputTokens;
+    } else {
+      body.max_tokens = maxOutputTokens;
+    }
   }
 
   return body;
@@ -818,33 +881,59 @@ function messagesToResponseInput(messages) {
   };
 }
 
+function responseInputMentionsJson(responseInput) {
+  if (/\bjson\b/i.test(cleanString(responseInput?.instructions))) {
+    return true;
+  }
+  const input = responseInput?.input;
+  if (typeof input === 'string') {
+    return /\bjson\b/i.test(input);
+  }
+  if (!Array.isArray(input)) {
+    return false;
+  }
+  for (const item of input) {
+    if (typeof item?.output === 'string' && /\bjson\b/i.test(item.output)) {
+      return true;
+    }
+    if (Array.isArray(item?.content)) {
+      for (const part of item.content) {
+        if (typeof part?.text === 'string' && /\bjson\b/i.test(part.text)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function buildResponsesRequestBody(options, messages, extra = {}) {
   const responseInput = messagesToResponseInput(messages);
   const requiresJsonObject = extra.responseFormat?.type === 'json_object';
-  const hasStructuredInput = Array.isArray(responseInput.input);
-  const inputText = hasStructuredInput
-    ? ''
-    : responseInput.input;
-  const input = requiresJsonObject && !hasStructuredInput && !/\bjson\b/i.test(inputText)
-    ? `Return valid JSON only.\n\n${inputText}`
-    : responseInput.input;
+  let instructions = responseInput.instructions || '';
+  if (requiresJsonObject && !responseInputMentionsJson(responseInput)) {
+    instructions = instructions
+      ? `${instructions}\n\nReturn valid JSON only.`
+      : 'Return valid JSON only.';
+  }
   const tools = Array.isArray(extra.tools) && extra.tools.length > 0
     ? extra.tools.map(responseToolFromChatTool)
     : undefined;
   const body = applyCommonGenerationOptions({
     model: options.model,
-    input,
-    instructions: responseInput.instructions || undefined,
+    input: responseInput.input,
+    instructions: instructions || undefined,
     stream: extra.stream,
     text: extra.responseFormat ? { format: extra.responseFormat } : undefined,
     tools,
     tool_choice: responseToolChoiceFromChatToolChoice(extra.toolChoice),
-  }, options);
+  }, options, extra);
 
   const reasoning = {};
+  const reasoningEffort = normalizeReasoningEffortForRequest(options.reasoningEffort, options);
 
-  if (options.reasoningEffort && options.reasoningEffort !== 'auto') {
-    reasoning.effort = options.reasoningEffort;
+  if (reasoningEffort) {
+    reasoning.effort = reasoningEffort;
   }
 
   if (['auto', 'concise', 'detailed'].includes(extra.reasoningSummary)) {
@@ -868,38 +957,169 @@ function buildResponsesRequestBody(options, messages, extra = {}) {
   return body;
 }
 
+function isRetryableHttpStatus(status) {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function isRetryableNetworkError(error, externalSignal) {
+  if (externalSignal?.aborted || error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+    return false;
+  }
+  const code = cleanString(error?.cause?.code || error?.code).toUpperCase();
+  if (['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
+    return true;
+  }
+  const msg = cleanString(error?.message).toLowerCase();
+  return msg.includes('fetch failed') || msg.includes('network') || msg.includes('socket');
+}
+
+function parseRetryAfterMs(response) {
+  const raw = cleanString(response?.headers?.get?.('retry-after'));
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(seconds * 1000));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+    return Math.min(MAX_RETRY_AFTER_MS, dateMs - Date.now());
+  }
+  return 0;
+}
+
+function shouldDowngradeJsonObjectFormat(status, errorText) {
+  if (status !== 400) return false;
+  if (/context.?length|maximum context|max.?tokens|quota|balance|insufficient|api.?key|unauthorized|invalid.?model|model.?not.?found/i.test(errorText)) {
+    return false;
+  }
+  return true;
+}
+
+function waitWithSignal(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function openAiChat(options, messages, extra = {}) {
   const apiMode = normalizeApiMode(options?.apiMode);
-  const body = apiMode === 'responses'
-    ? buildResponsesRequestBody(options, messages, extra)
-    : buildChatRequestBody(options, messages, extra);
-  const timeoutMs = Number.isFinite(extra.timeoutMs) ? Math.max(1, Math.trunc(extra.timeoutMs)) : 0;
-  const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
-  const signal = extra.signal && timeoutSignal && typeof AbortSignal.any === 'function'
-    ? AbortSignal.any([extra.signal, timeoutSignal])
-    : extra.signal ?? timeoutSignal;
+  const label = apiMode === 'responses' ? 'OpenAI-compatible responses' : 'OpenAI-compatible chat';
+  let currentExtra = extra;
+  let downgradedJsonFormat = false;
+  const hasJsonObjectFormat = extra.responseFormat?.type === 'json_object';
+  const timeoutMs = Number.isFinite(extra.timeoutMs) && extra.timeoutMs > 0
+    ? Math.trunc(extra.timeoutMs)
+    : extra.stream
+      ? DEFAULT_STREAM_TIMEOUT_MS
+      : DEFAULT_CHAT_TIMEOUT_MS;
+  const maxRetries = Number.isFinite(extra.maxRetries) && extra.maxRetries >= 0
+    ? Math.trunc(extra.maxRetries)
+    : DEFAULT_OPENAI_MAX_RETRIES;
+  const retryDelayMs = Number.isFinite(extra.retryDelayMs) && extra.retryDelayMs >= 0
+    ? Math.trunc(extra.retryDelayMs)
+    : DEFAULT_OPENAI_RETRY_DELAY_MS;
 
   const endpoint = completionEndpoint(options);
-  let response;
-  try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${options.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-      signal,
-    });
-  } catch (error) {
-    throw modelRequestError(error, endpoint, signal);
+  const headers = { 'Content-Type': 'application/json' };
+  const apiKey = cleanString(options?.apiKey);
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
   }
 
-  if (extra.stream) return response;
-  return readRequestJson(
-    response,
-    apiMode === 'responses' ? 'OpenAI-compatible responses' : 'OpenAI-compatible chat',
-  );
+  let attempt = 0;
+  while (true) {
+    const rawBody = apiMode === 'responses'
+      ? buildResponsesRequestBody(options, messages, currentExtra)
+      : buildChatRequestBody(options, messages, currentExtra);
+    const body = sanitizeDeepStrings(rawBody);
+
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutTimer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          timeoutController.abort();
+        }, timeoutMs)
+      : null;
+    const signal = extra.signal && timeoutTimer && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([extra.signal, timeoutController.signal])
+      : extra.signal ?? (timeoutTimer ? timeoutController.signal : undefined);
+
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (error) {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (timedOut) {
+        const timeoutErr = new Error('Timeout');
+        timeoutErr.name = 'TimeoutError';
+        throw modelRequestError(timeoutErr, endpoint, extra.signal);
+      }
+      if (attempt < maxRetries && isRetryableNetworkError(error, extra.signal)) {
+        attempt += 1;
+        await waitWithSignal(retryDelayMs * 2 ** (attempt - 1), extra.signal);
+        continue;
+      }
+      throw modelRequestError(error, endpoint, extra.signal);
+    }
+
+    if (extra.stream) {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (!response.ok && isRetryableHttpStatus(response.status) && attempt < maxRetries) {
+        const retryAfterMs = parseRetryAfterMs(response);
+        await response.body?.cancel?.().catch(() => {});
+        attempt += 1;
+        await waitWithSignal(retryAfterMs || retryDelayMs * 2 ** (attempt - 1), extra.signal);
+        continue;
+      }
+      return response;
+    }
+
+    try {
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        if (hasJsonObjectFormat && !downgradedJsonFormat && shouldDowngradeJsonObjectFormat(response.status, errorText)) {
+          downgradedJsonFormat = true;
+          const { responseFormat: _dropped, ...restExtra } = currentExtra;
+          currentExtra = restExtra;
+          continue;
+        }
+        if (isRetryableHttpStatus(response.status) && attempt < maxRetries) {
+          const retryAfterMs = parseRetryAfterMs(response);
+          attempt += 1;
+          await waitWithSignal(retryAfterMs || retryDelayMs * 2 ** (attempt - 1), extra.signal);
+          continue;
+        }
+        throw new Error(`${label} HTTP ${response.status}: ${errorText}`);
+      }
+
+      return await readRequestJson(response, label);
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+    }
+  }
 }
 
 async function listOpenAiModels(options) {
@@ -1229,12 +1449,35 @@ async function readOpenAiStreamResponse(response, options = {}, handlers = {}) {
   }
 
   let effectiveApiMode = normalizeApiMode(options?.apiMode);
+  const idleTimeoutMs = Number.isFinite(options?.idleTimeoutMs) && options.idleTimeoutMs > 0
+    ? Math.trunc(options.idleTimeoutMs)
+    : DEFAULT_STREAM_TIMEOUT_MS;
+  const externalSignal = options?.signal;
+  const allowEmpty = options?.allowEmpty === true;
   const chunks = [];
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
+  let upstreamError = null;
+
+  const markUpstreamError = (message) => {
+    const err = new Error(message || 'OpenAI-compatible stream failed');
+    err.isUpstreamStreamError = true;
+    upstreamError = err;
+    throw err;
+  };
+
   const parser = createParser({
     onEvent(event) {
       const data = cleanString(event.data);
+
+      if (cleanString(event.event).toLowerCase() === 'error') {
+        let message = data;
+        try {
+          const parsed = JSON.parse(data);
+          message = parsed?.error?.message || parsed?.message || data;
+        } catch {}
+        markUpstreamError(message || 'OpenAI-compatible stream failed');
+      }
 
       if (!data || data === '[DONE]') {
         return;
@@ -1243,7 +1486,16 @@ async function readOpenAiStreamResponse(response, options = {}, handlers = {}) {
       const chunk = JSON.parse(data);
 
       if (chunk?.type === 'error' || chunk?.error) {
-        throw new Error(chunk?.error?.message || chunk?.message || 'OpenAI-compatible stream failed');
+        const message = typeof chunk.error === 'string'
+          ? chunk.error
+          : chunk?.error?.message || chunk?.message || 'OpenAI-compatible stream failed';
+        markUpstreamError(message);
+      }
+
+      const eventType = cleanString(chunk?.type).toLowerCase();
+      if (eventType === 'response.failed' || eventType === 'response.cancelled') {
+        const status = eventType === 'response.cancelled' ? 'cancelled' : 'failed';
+        markUpstreamError(responsesFailureMessage(chunk.response || chunk, status));
       }
 
       if (effectiveApiMode === 'responses' && Array.isArray(chunk?.choices)) {
@@ -1265,9 +1517,47 @@ async function readOpenAiStreamResponse(response, options = {}, handlers = {}) {
     },
   });
 
+  const readChunkWithIdleTimeout = async () => {
+    if (externalSignal?.aborted) {
+      const aborted = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+      aborted.name = 'AbortError';
+      throw aborted;
+    }
+    let timer = null;
+    let onAbort = null;
+    const guards = [];
+    if (idleTimeoutMs > 0) {
+      guards.push(new Promise((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const timeoutErr = new Error(`AGENT_MODEL_TIMEOUT: Stream idle timeout after ${idleTimeoutMs}ms.`);
+          timeoutErr.name = 'TimeoutError';
+          reject(timeoutErr);
+        }, idleTimeoutMs);
+      }));
+    }
+    if (externalSignal) {
+      guards.push(new Promise((_resolve, reject) => {
+        onAbort = () => {
+          const aborted = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+          aborted.name = 'AbortError';
+          reject(aborted);
+        };
+        externalSignal.addEventListener('abort', onAbort, { once: true });
+      }));
+    }
+    try {
+      return guards.length > 0
+        ? await Promise.race([reader.read(), ...guards])
+        : await reader.read();
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onAbort) externalSignal?.removeEventListener('abort', onAbort);
+    }
+  };
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readChunkWithIdleTimeout();
 
       if (done) {
         break;
@@ -1281,12 +1571,25 @@ async function readOpenAiStreamResponse(response, options = {}, handlers = {}) {
       parser.feed(tail);
     }
 
+    parser.feed('\n\n');
     parser.reset({ consume: true });
   } catch (error) {
+    await reader.cancel().catch(() => {});
+    if (
+      upstreamError ||
+      error?.isUpstreamStreamError ||
+      error?.name === 'AbortError' ||
+      error?.name === 'TimeoutError'
+    ) {
+      throw upstreamError || error;
+    }
     throw new Error(`OpenAI-compatible stream returned invalid SSE JSON: ${toError(error)}`);
   }
 
   if (chunks.length === 0) {
+    if (allowEmpty) {
+      return mergeOpenAiStreamChunks(chunks, effectiveApiMode);
+    }
     throw new Error('OpenAI-compatible stream returned empty SSE response');
   }
 
@@ -1497,6 +1800,8 @@ module.exports = {
   AGENT_STREAM_EVENT,
   MINERU_API_BASE,
   QA_STREAM_EVENT,
+  buildChatRequestBody,
+  buildResponsesRequestBody,
   chatEndpoint,
   cleanString,
   completionEndpoint,
@@ -1507,6 +1812,7 @@ module.exports = {
   hashBytes,
   hashFile,
   id,
+  isOpenAiReasoningModel,
   isPdf,
   listOpenAiModels,
   mergeOpenAiStreamChunks,
@@ -1530,6 +1836,7 @@ module.exports = {
   readZipWithAdm,
   safeFileName,
   toError,
+  toWellFormedText,
   writeJson,
   writeJsonSync,
 };

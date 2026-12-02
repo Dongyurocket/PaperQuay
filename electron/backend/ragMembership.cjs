@@ -8,6 +8,12 @@ const RAG_INDEX_WRITE_COMMANDS = [
   'rag_index_document',
   'rag_finalize_document_index',
   'rag_report_document_index_failure',
+  'rag_prepare_staged_rebuild',
+  'rag_stage_reused_chunks',
+  'rag_stage_embedded_chunks',
+  'rag_commit_staged_rebuild',
+  'rag_fail_staged_rebuild',
+  'rag_stamp_extractor_version',
 ];
 
 function cleanId(value) {
@@ -167,6 +173,7 @@ function scheduleExcludedRagIndexReconciliation({ store, ragStore, withPaperRagL
 
 module.exports = {
   RAG_INDEX_EXCLUDED_MESSAGE,
+  RAG_INDEX_WRITE_COMMANDS,
   assertPaperAllowsRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,

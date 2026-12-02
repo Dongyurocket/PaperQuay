@@ -80,9 +80,9 @@ function injectCitationLinks(
 
   const labels = new Set(citations.map((citation) => citation.label));
   const normalizedContent = content
-    .replace(/\[(\d+(?:\s*[,?]\s*\d+)+)\]/g, (_match, group: string) =>
+    .replace(/\[(\d+(?:\s*[,，、]\s*\d+)+)\]/g, (_match, group: string) =>
       group
-        .split(/\s*[,?]\s*/)
+        .split(/\s*[,，、]\s*/)
         .map((label) => `[${label}]`)
         .join(' '),
     )
@@ -428,7 +428,7 @@ const READER_CHAT_ZH_COPY: Record<string, string> = {
     '回答会优先尝试本地 RAG，然后回退到文档内容。',
   'Responses use the document content directly.': '回答会直接使用文档内容。',
   'Load structured blocks first for better answers.': '先加载结构化内容，可获得更好的回答。',
-  'Enter to send 路 Shift+Enter for a new line': 'Enter 发送 · Shift+Enter 换行',
+  'Enter to send · Shift+Enter for a new line': 'Enter 发送 · Shift+Enter 换行',
 };
 
 function translateReaderChatEnglish(english: string): string | null {

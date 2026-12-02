@@ -263,6 +263,29 @@ export function buildReaderRagDocumentKey(item: WorkspaceItem): string {
   return item.workspaceId;
 }
 
+/**
+ * 解析切片上下文查询使用的本地 RAG documentKey：
+ * 1. 优先取引用项自身携带的 `documentKey`（覆盖跨文献与多源检索）；
+ * 2. 兼容旧会话引用（仅有 `paperId`）：剥离 `native-library:` 前缀；
+ * 3. 回退到调用方传入的当前文献索引键（同样剥离 `native-library:` 前缀防御）。
+ */
+export function resolveChunkContextDocumentKey(
+  citation: Pick<DocumentChatCitation, 'documentKey' | 'paperId'>,
+  fallbackDocumentKey: string,
+): string {
+  const fromCitation = citation.documentKey?.trim();
+  if (fromCitation) {
+    return fromCitation;
+  }
+
+  const fromPaperId = citation.paperId?.trim();
+  if (fromPaperId) {
+    return fromPaperId.replace(/^native-library:/, '');
+  }
+
+  return fallbackDocumentKey.trim().replace(/^native-library:/, '');
+}
+
 function wrapEquationMarkdown(text: string): string {
   const trimmed = normalizeChunkText(text);
   if (!trimmed) {
@@ -631,6 +654,22 @@ function isHeadingResult(
   return looksLikeSectionHeading(result.text);
 }
 
+function buildUsedChunkKey(
+  documentKey: string | undefined,
+  sourceType: string,
+  chunkId: string,
+): string {
+  return `${documentKey ?? ''}::${sourceType}::${chunkId}`;
+}
+
+function extractFirstAuthor(authors?: string): string {
+  const cleaned = String(authors ?? '').trim();
+  if (!cleaned || /^unknown authors?$/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned.split(/[;；、,，]|\s+and\s+/i)[0]?.trim() ?? '';
+}
+
 function buildExpandedHeadingSection(
   seed: RagRetrievalResult,
   orderedBlocks: PositionedMineruBlock[],
@@ -638,6 +677,7 @@ function buildExpandedHeadingSection(
   blockOrder: Map<string, number>,
   chunksBySourceAndBlock: Map<string, Map<string, RagChunkInput[]>>,
   usedChunkIds: Set<string>,
+  defaultDocumentKey: string,
 ): RagRetrievalResult[] {
   if (!seed.blockId || !isHeadingResult(seed, blockById)) {
     return [];
@@ -649,6 +689,7 @@ function buildExpandedHeadingSection(
     return [];
   }
 
+  const seedDocKey = seed.documentKey ?? defaultDocumentKey;
   const additions: RagRetrievalResult[] = [];
   let collectedChars = 0;
   let collectedBlocks = 0;
@@ -672,11 +713,12 @@ function buildExpandedHeadingSection(
     }
 
     chunks.forEach((chunk) => {
-      if (usedChunkIds.has(chunk.chunkId)) {
+      if (usedChunkIds.has(buildUsedChunkKey(seedDocKey, seed.sourceType, chunk.chunkId))) {
         return;
       }
 
       additions.push({
+        ...(seedDocKey ? { documentKey: seedDocKey } : {}),
         chunkId: chunk.chunkId,
         sourceType: seed.sourceType,
         pageIndex: chunk.pageIndex,
@@ -748,6 +790,7 @@ function buildNeighborContext(input: {
   positionByChunkId: Map<string, number>;
   blockById: Map<string, PositionedMineruBlock>;
   usedChunkIds: Set<string>;
+  defaultDocumentKey: string;
   tokenBudget: number;
 }): { additions: RagRetrievalResult[]; before: RagRetrievalResult[]; usedTokens: number } {
   let position = input.positionByChunkId.get(input.seed.chunkId);
@@ -761,6 +804,10 @@ function buildNeighborContext(input: {
   if (typeof position !== 'number') {
     return { additions: [], before: [], usedTokens: 0 };
   }
+
+  const seedDocKey = input.seed.documentKey ?? input.defaultDocumentKey;
+  const chunkUsedKey = (chunkId: string) =>
+    buildUsedChunkKey(seedDocKey, input.seed.sourceType, chunkId);
 
   const seedChunk = input.orderedChunks[position];
   const seedIsEquation = isEquationLikeChunk(input.seed, input.blockById);
@@ -778,7 +825,8 @@ function buildNeighborContext(input: {
   let usedTokens = 0;
 
   const tryPick = (chunk: RagChunkInput): boolean => {
-    if (input.usedChunkIds.has(chunk.chunkId)) {
+    const key = chunkUsedKey(chunk.chunkId);
+    if (input.usedChunkIds.has(key)) {
       return false;
     }
     const tokens = estimateRagTokens(chunk.text);
@@ -786,7 +834,7 @@ function buildNeighborContext(input: {
       return false;
     }
     usedTokens += tokens;
-    input.usedChunkIds.add(chunk.chunkId);
+    input.usedChunkIds.add(key);
     return true;
   };
 
@@ -797,7 +845,7 @@ function buildNeighborContext(input: {
     if (!canExtendPast(candidate)) {
       break;
     }
-    if (input.usedChunkIds.has(candidate.chunkId)) {
+    if (input.usedChunkIds.has(chunkUsedKey(candidate.chunkId))) {
       if (step === 1 && !seedIsEquation) break;
       continue;
     }
@@ -827,7 +875,7 @@ function buildNeighborContext(input: {
     if (!canExtendPast(candidate)) {
       break;
     }
-    if (input.usedChunkIds.has(candidate.chunkId)) {
+    if (input.usedChunkIds.has(chunkUsedKey(candidate.chunkId))) {
       if (step === 1 && !seedIsEquation) break;
       continue;
     }
@@ -862,6 +910,7 @@ function buildNeighborContext(input: {
   }
 
   const toAddition = (chunk: RagChunkInput): RagRetrievalResult => ({
+    ...(seedDocKey ? { documentKey: seedDocKey } : {}),
     chunkId: chunk.chunkId,
     sourceType: input.seed.sourceType,
     pageIndex: chunk.pageIndex,
@@ -918,6 +967,13 @@ function buildContextSection(
   anchor: RagRetrievalResult,
   blockById: Map<string, PositionedMineruBlock>,
   chunkSectionMap: Map<string, string[]>,
+  options: {
+    citationIndexOffset?: number;
+    includePaperHeader?: boolean;
+    paperTitle?: string;
+    paperAuthors?: string;
+    paperYear?: string;
+  } = {},
 ): string {
   const body = results
     .map((result) => formatResultBodyForContext(result, blockById))
@@ -935,7 +991,18 @@ function buildContextSection(
     ? `${baseHint} · ${sectionHint}`
     : baseHint;
 
-  return `# Source [${index + 1}]\n${anchorHint}\n${body}`;
+  let headerLine = anchorHint;
+  const trimmedTitle = options.paperTitle?.trim() ?? '';
+  if (options.includePaperHeader && trimmedTitle) {
+    const firstAuthor = extractFirstAuthor(options.paperAuthors);
+    const year = options.paperYear?.trim() ?? '';
+    const authorYearParts = [firstAuthor, year].filter(Boolean);
+    const authorYearSuffix = authorYearParts.length > 0 ? ` (${authorYearParts.join(', ')})` : '';
+    headerLine = `Paper: ${trimmedTitle}${authorYearSuffix} | ${anchorHint}`;
+  }
+
+  const displayIndex = index + 1 + (options.citationIndexOffset ?? 0);
+  return `# Source [${displayIndex}]\n${headerLine}\n${body}`;
 }
 
 function isPageDecorationResult(
@@ -1014,7 +1081,7 @@ function buildCitation(
   anchor: RagRetrievalResult | null,
   results: RagRetrievalResult[],
   index: number,
-  meta: { paperId?: string; paperTitle?: string; indexOffset?: number },
+  meta: { documentKey?: string; paperId?: string; paperTitle?: string; indexOffset?: number },
   blockById: Map<string, PositionedMineruBlock>,
 ): DocumentChatCitation | null {
   if (!anchor) {
@@ -1022,6 +1089,7 @@ function buildCitation(
   }
 
   const displayIndex = index + 1 + (meta.indexOffset ?? 0);
+  const resolvedDocumentKey = anchor.documentKey || meta.documentKey;
 
   return {
     id: `cite:${displayIndex}`,
@@ -1030,6 +1098,7 @@ function buildCitation(
     pageIndex: anchor.pageIndex,
     blockId: anchor.blockId,
     chunkId: anchor.chunkId,
+    ...(resolvedDocumentKey ? { documentKey: resolvedDocumentKey } : {}),
     previewText: buildSafeCitationPreview(results),
     ...(meta.paperId ? { paperId: meta.paperId } : {}),
     ...(meta.paperTitle ? { paperTitle: meta.paperTitle } : {}),
@@ -1049,6 +1118,7 @@ function findHydratedFormulaChunk(
   orderedChunksBySource: Map<string, RagChunkInput[]>,
   blockById: Map<string, PositionedMineruBlock>,
   usedChunkIds: Set<string>,
+  defaultDocumentKey: string,
 ): { sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>; chunk: RagChunkInput } | null {
   const sourceOrder: Array<Exclude<RagSourceMode, 'off' | 'hybrid'>> = ['mineru-markdown', 'pdf-text'];
   let fallbackMatch: { sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>; chunk: RagChunkInput } | null = null;
@@ -1056,7 +1126,7 @@ function findHydratedFormulaChunk(
   for (const sourceType of sourceOrder) {
     const chunks = orderedChunksBySource.get(sourceType) ?? [];
     for (const chunk of chunks) {
-      if (usedChunkIds.has(chunk.chunkId)) continue;
+      if (usedChunkIds.has(buildUsedChunkKey(defaultDocumentKey, sourceType, chunk.chunkId))) continue;
       if (!chunkMatchesFormulaNumber(chunk.text, formulaNum)) continue;
       const block = chunk.blockId ? blockById.get(chunk.blockId) : undefined;
       if (block?.type === 'equation' || /\\tag\{/.test(chunk.text)) {
@@ -1075,6 +1145,7 @@ function findHydratedReferenceChunk(
   refNum: string,
   orderedChunksBySource: Map<string, RagChunkInput[]>,
   usedChunkIds: Set<string>,
+  defaultDocumentKey: string,
 ): { sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>; chunk: RagChunkInput } | null {
   const sourceOrder: Array<Exclude<RagSourceMode, 'off' | 'hybrid'>> = ['mineru-markdown', 'pdf-text'];
 
@@ -1086,7 +1157,7 @@ function findHydratedReferenceChunk(
     // 1. Prefer explicit References / Bibliography section or tail chunks.
     for (let index = chunks.length - 1; index >= 0; index -= 1) {
       const chunk = chunks[index];
-      if (usedChunkIds.has(chunk.chunkId)) continue;
+      if (usedChunkIds.has(buildUsedChunkKey(defaultDocumentKey, sourceType, chunk.chunkId))) continue;
       const inReferenceSection = Boolean(
         chunk.sectionPath?.some((heading) => /reference|bibliography|参考文献/i.test(heading)),
       );
@@ -1099,7 +1170,7 @@ function findHydratedReferenceChunk(
     // 2. Fallback across full document in case heading hierarchy didn't mark References.
     for (let index = chunks.length - 1; index >= 0; index -= 1) {
       const chunk = chunks[index];
-      if (usedChunkIds.has(chunk.chunkId)) continue;
+      if (usedChunkIds.has(buildUsedChunkKey(defaultDocumentKey, sourceType, chunk.chunkId))) continue;
       if (chunkMatchesReferenceEntry(chunk.text, refNum)) {
         return { sourceType, chunk };
       }
@@ -1114,14 +1185,25 @@ export function buildRagContextText(input: {
   topK: number;
   mineruBlocks: PositionedMineruBlock[];
   preparedSources: ReaderRagPreparedSource[];
+  documentKey?: string;
   paperId?: string;
   paperTitle?: string;
+  paperAuthors?: string;
+  paperYear?: string;
+  /** 多文献范围（selected/library）在每个 Source 头部显式输出论文标题、作者与年份。 */
+  includePaperHeader?: boolean;
   /** 原始用户问题，用于交叉引用公式/文献编号的确定性补全。 */
   question?: string;
   /** 多文献合并时把引用编号整体后移，避免 [n] 冲突。 */
   citationIndexOffset?: number;
   /** 多文献合并时按检索结果补齐文献身份（documentKey → paper）。 */
-  paperLookup?: (result: RagRetrievalResult) => { paperId?: string; paperTitle?: string } | null;
+  paperLookup?: (result: RagRetrievalResult) => {
+    documentKey?: string;
+    paperId?: string;
+    paperTitle?: string;
+    paperAuthors?: string;
+    paperYear?: string;
+  } | null;
   /** 当前文献可用的证据 token 预算；未提供时不主动截取。 */
   tokenBudget?: number;
 }): ReaderRagContextDocument {
@@ -1187,6 +1269,8 @@ export function buildRagContextText(input: {
     positionMapsBySource.set(sourceType, map);
     return map;
   };
+  const defaultDocumentKey = input.documentKey ?? input.paperId ?? '';
+  const includePaperHeader = Boolean(input.includePaperHeader || input.paperLookup);
   const usedChunkIds = new Set<string>();
   const sectionEntries: BuiltContextSectionEntry[] = [];
   /** 上下文补充段（标题扩展 + 前后邻接 + 交叉引用补全），标记 retrievalRole=context 后随结果返回。 */
@@ -1194,11 +1278,13 @@ export function buildRagContextText(input: {
   let questionContextTokenBudget = CONTEXT_QUESTION_TOKEN_BUDGET;
 
   seeds.forEach((seed) => {
-    if (usedChunkIds.has(seed.chunkId)) {
+    const seedDocKey = seed.documentKey ?? defaultDocumentKey;
+    const seedKey = buildUsedChunkKey(seedDocKey, seed.sourceType, seed.chunkId);
+    if (usedChunkIds.has(seedKey)) {
       return;
     }
 
-    usedChunkIds.add(seed.chunkId);
+    usedChunkIds.add(seedKey);
     const beforeAdditions: RagRetrievalResult[] = [];
     const afterAdditions: RagRetrievalResult[] = [];
 
@@ -1210,14 +1296,16 @@ export function buildRagContextText(input: {
         blockOrder,
         chunksBySourceAndBlock,
         usedChunkIds,
+        defaultDocumentKey,
       ).forEach((result) => {
-        if (usedChunkIds.has(result.chunkId)) {
+        const resultKey = buildUsedChunkKey(result.documentKey ?? seedDocKey, result.sourceType, result.chunkId);
+        if (usedChunkIds.has(resultKey)) {
           return;
         }
 
         afterAdditions.push(result);
         contextSupplements.push(result);
-        usedChunkIds.add(result.chunkId);
+        usedChunkIds.add(resultKey);
       });
     } else if (questionContextTokenBudget > 0 && (
       seed.sourceType !== 'pdf-text' ||
@@ -1235,6 +1323,7 @@ export function buildRagContextText(input: {
         positionByChunkId: getPositionMap(seed.sourceType),
         blockById,
         usedChunkIds,
+        defaultDocumentKey,
         tokenBudget: targetBudget,
       });
 
@@ -1282,10 +1371,12 @@ export function buildRagContextText(input: {
         orderedChunksBySource,
         blockById,
         usedChunkIds,
+        defaultDocumentKey,
       );
       if (!found) continue;
 
       const anchorSeed: RagRetrievalResult = {
+        ...(defaultDocumentKey ? { documentKey: defaultDocumentKey } : {}),
         chunkId: found.chunk.chunkId,
         sourceType: found.sourceType,
         pageIndex: found.chunk.pageIndex,
@@ -1295,7 +1386,7 @@ export function buildRagContextText(input: {
         retrievalRole: 'context',
         expandedFrom: seeds[0].chunkId,
       };
-      usedChunkIds.add(found.chunk.chunkId);
+      usedChunkIds.add(buildUsedChunkKey(defaultDocumentKey, found.sourceType, found.chunk.chunkId));
       contextSupplements.push(anchorSeed);
 
       const neighbor = buildNeighborContext({
@@ -1304,6 +1395,7 @@ export function buildRagContextText(input: {
         positionByChunkId: getPositionMap(found.sourceType),
         blockById,
         usedChunkIds,
+        defaultDocumentKey,
         tokenBudget: Math.min(800, Math.max(250, questionContextTokenBudget)),
       });
       questionContextTokenBudget = Math.max(0, questionContextTokenBudget - neighbor.usedTokens);
@@ -1338,10 +1430,16 @@ export function buildRagContextText(input: {
         continue;
       }
 
-      const found = findHydratedReferenceChunk(refNum, orderedChunksBySource, usedChunkIds);
+      const found = findHydratedReferenceChunk(
+        refNum,
+        orderedChunksBySource,
+        usedChunkIds,
+        defaultDocumentKey,
+      );
       if (!found) continue;
 
       const refSeed: RagRetrievalResult = {
+        ...(defaultDocumentKey ? { documentKey: defaultDocumentKey } : {}),
         chunkId: found.chunk.chunkId,
         sourceType: found.sourceType,
         pageIndex: found.chunk.pageIndex,
@@ -1351,7 +1449,7 @@ export function buildRagContextText(input: {
         retrievalRole: 'context',
         expandedFrom: seeds[0].chunkId,
       };
-      usedChunkIds.add(found.chunk.chunkId);
+      usedChunkIds.add(buildUsedChunkKey(defaultDocumentKey, found.sourceType, found.chunk.chunkId));
       contextSupplements.push(refSeed);
       sectionEntries.push({
         sectionResults: [refSeed],
@@ -1361,8 +1459,16 @@ export function buildRagContextText(input: {
     }
   }
 
-  const renderSection = (entry: BuiltContextSectionEntry, index: number) =>
-    buildContextSection(entry.sectionResults, index, entry.anchor, blockById, chunkSectionMap);
+  const renderSection = (entry: BuiltContextSectionEntry, index: number) => {
+    const lookup = input.paperLookup?.(entry.anchor);
+    return buildContextSection(entry.sectionResults, index, entry.anchor, blockById, chunkSectionMap, {
+      citationIndexOffset: input.citationIndexOffset,
+      includePaperHeader,
+      paperTitle: lookup?.paperTitle ?? input.paperTitle,
+      paperAuthors: lookup?.paperAuthors ?? input.paperAuthors,
+      paperYear: lookup?.paperYear ?? input.paperYear,
+    });
+  };
 
   // 超出预算时优先保留第一条直击与交叉引用补全的公式/文献条目，按相关性从低到高丢弃普通尾段。
   const keptEntries = [...sectionEntries];
@@ -1412,6 +1518,7 @@ export function buildRagContextText(input: {
         entry.sectionResults,
         idx,
         {
+          documentKey: lookup?.documentKey ?? entry.anchor.documentKey ?? input.documentKey,
           paperId: lookup?.paperId ?? input.paperId,
           paperTitle: lookup?.paperTitle ?? input.paperTitle,
           indexOffset: input.citationIndexOffset,

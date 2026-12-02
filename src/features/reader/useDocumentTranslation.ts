@@ -759,6 +759,7 @@ export function useDocumentTranslation({
             progress.totalBlocks,
           );
         },
+        maxOutputTokens: translationModelPreset.maxOutputTokens,
         reasoningEffort: getModelRuntimeConfig(settings, "translation")
           .reasoningEffort,
         requestsPerMinute: settings.translationRequestsPerMinute,
@@ -1044,6 +1045,7 @@ export function useDocumentTranslation({
               }
             }
           },
+          maxOutputTokens: translationModelPreset.maxOutputTokens,
           reasoningEffort: getModelRuntimeConfig(settings, "translation").reasoningEffort,
           requestsPerMinute: settings.translationRequestsPerMinute,
           signal: abortController.signal,
@@ -1359,6 +1361,7 @@ export function useDocumentTranslation({
             apiKey: selectionTranslationModelPreset.apiKey.trim(),
             model: selectionTranslationModelPreset.model,
             apiMode: selectionTranslationModelPreset.apiMode,
+            maxOutputTokens: selectionTranslationModelPreset.maxOutputTokens,
             temperature: getModelRuntimeConfig(settings, "selectionTranslation")
               .temperature,
             reasoningEffort: getModelRuntimeConfig(

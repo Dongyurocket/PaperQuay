@@ -769,6 +769,7 @@ export function useReaderLibraryActions({
               },
             );
           },
+          maxOutputTokens: translationModelPreset.maxOutputTokens,
           reasoningEffort: getModelRuntimeConfig(settings, 'translation').reasoningEffort,
           requestsPerMinute: settings.translationRequestsPerMinute,
           sourceLanguage: settings.translationSourceLanguage,
@@ -1091,6 +1092,7 @@ export function useReaderLibraryActions({
             apiKey: translationModelPreset.apiKey.trim(),
             model: translationModelPreset.model,
             apiMode: translationModelPreset.apiMode,
+            maxOutputTokens: translationModelPreset.maxOutputTokens,
             sourceLanguage: settings.translationSourceLanguage,
             targetLanguage: 'Simplified Chinese',
             text: sourceTitle,
@@ -1218,6 +1220,7 @@ export function useReaderLibraryActions({
                 apiKey: activeTranslationPreset!.apiKey.trim(),
                 model: activeTranslationPreset!.model,
                 apiMode: activeTranslationPreset!.apiMode,
+                maxOutputTokens: activeTranslationPreset!.maxOutputTokens,
                 sourceLanguage: settings.translationSourceLanguage,
                 targetLanguage: 'Simplified Chinese',
                 text: paper.title.trim(),

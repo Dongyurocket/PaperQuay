@@ -158,6 +158,7 @@ export function useMetadataJobs({
         apiKey: preset.apiKey.trim(),
         model: preset.model.trim(),
         apiMode: preset.apiMode,
+        maxOutputTokens: preset.maxOutputTokens,
         title: input.title,
         excerptText,
       }).catch(() => null);

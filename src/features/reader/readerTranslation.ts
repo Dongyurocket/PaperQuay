@@ -32,6 +32,7 @@ export interface TranslateBlocksBestEffortOptions {
   blocks: TranslationBlockInput[];
   concurrency: number;
   existingTranslations?: TranslationMap;
+  maxOutputTokens?: number;
   model: string;
   onProgress?: (progress: IncrementalTranslationProgress) => Promise<void> | void;
   reasoningEffort?: OpenAICompatibleTranslateOptions['reasoningEffort'];
@@ -194,6 +195,7 @@ export async function translateBlocksBestEffort({
   blocks,
   concurrency,
   existingTranslations,
+  maxOutputTokens,
   model,
   onProgress,
   reasoningEffort,
@@ -289,6 +291,7 @@ export async function translateBlocksBestEffort({
           batchSize: batch.length,
           blocks: batch,
           concurrency: 1,
+          maxOutputTokens,
           model,
           reasoningEffort,
           requestsPerMinute,

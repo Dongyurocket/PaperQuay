@@ -9,13 +9,14 @@ const QA_STREAM_EVENT = 'paperquay://qa-stream';
 
 interface QaStreamEventPayload {
   requestId: string;
-  kind: 'delta' | 'done' | 'error';
+  kind: 'delta' | 'thinking_delta' | 'done' | 'error';
   text?: string | null;
   error?: string | null;
 }
 
 interface QaStreamHandlers {
   onDelta?: (text: string, fullText: string) => void;
+  onThinkingDelta?: (text: string, fullThinking: string) => void;
   onDone?: (fullText: string) => void;
   onError?: (message: string) => void;
 }
@@ -49,6 +50,7 @@ export async function askDocumentOpenAICompatibleStream(
 ): Promise<string> {
   const requestId = crypto.randomUUID();
   let answer = '';
+  let thinking = '';
   let streamError = '';
   const unlisten = await listen<QaStreamEventPayload>(QA_STREAM_EVENT, (event) => {
     const payload = event.payload;
@@ -69,13 +71,27 @@ export async function askDocumentOpenAICompatibleStream(
       return;
     }
 
+    if (payload.kind === 'thinking_delta') {
+      const thinkingDelta = payload.text ?? '';
+
+      if (!thinkingDelta) {
+        return;
+      }
+
+      thinking += thinkingDelta;
+      handlers.onThinkingDelta?.(thinkingDelta, thinking);
+      return;
+    }
+
     if (payload.kind === 'error') {
       streamError = payload.error || '论文问答流式输出失败';
       handlers.onError?.(streamError);
       return;
     }
 
-    handlers.onDone?.(cleanQaAssistantOutput(answer));
+    if (payload.kind === 'done') {
+      handlers.onDone?.(cleanQaAssistantOutput(answer));
+    }
   });
 
   const abort = () => { void invoke('ask_document_openai_compatible_stream_cancel', { requestId }).catch(() => {}); };

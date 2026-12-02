@@ -9,10 +9,11 @@ const {
   openAiChat,
   parseJsonObject,
   pickChatText,
-  pickStreamTextDelta,
+  readOpenAiStreamResponse,
 } = require('./utils.cjs');
 
 const TEST_MODEL_TIMEOUT_MS = 20_000;
+const QA_STREAM_TIMEOUT_MS = 90_000;
 const MAX_AGENT_TURN_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_METADATA_EXCERPT_CHARS = 6_000;
 const TRANSLATION_REQUEST_TIMEOUT_MS = 120_000;
@@ -62,7 +63,7 @@ async function chatWithTranslationDeadline({
     : timeoutController.signal;
 
   try {
-    return await openAiChat(options, messages, { ...extra, signal: mergedSignal });
+    return await openAiChat(options, messages, { maxRetries: 0, ...extra, signal: mergedSignal });
   } catch (error) {
     if (timedOut) {
       const timeoutError = new Error('AGENT_MODEL_TIMEOUT: Translation request timed out.');
@@ -269,15 +270,31 @@ function findLastRoleMarker(text) {
   return lastMatch;
 }
 
-function stripTranslationPrefixes(text) {
+function hasTranslationThinkOrMetaPrefix(text) {
+  const source = String(text ?? '');
+  if (/<(?:think|thought)\b[^>]*>/i.test(source)) {
+    return true;
+  }
+  return /^\s*(?:(?:thinking|reasoning|thought|analysis|思考过程|思考|推理过程)\s*[:：]|(?:let'?s|i need to|i should|we need to|first,?\s+let'?s)\s+)/i.test(
+    source,
+  );
+}
+
+function stripTranslationPrefixes(text, allowResultPrefix = false) {
   let result = String(text ?? '').trim();
 
   for (let index = 0; index < 8; index += 1) {
-    const next = result
-      .replace(/^\s*[-*#>"'“”‘’\s]*(用户|user|助手|assistant|模型|model)\s*[:：]\s*/i, '')
-      .replace(/^\s*[-*#>"'“”‘’\s]*(最终译文|最终翻译|最终结果|翻译结果|译文|final translation|translation|result)\s*[:：]\s*/i, '')
-      .replace(/^\s*["'“”‘’]*(用户|user|助手|assistant)\s*[\r\n]+\s*/i, '')
+    let next = result
+      .replace(/^\s*[-*#>\s]*(用户|user|助手|assistant|模型|model)\s*[:：]\s*/i, '')
+      .replace(/^\s*[-*#>\s]*(最终译文|最终翻译|翻译结果|译文|final translation|translation)\s*[:：]\s*/i, '')
+      .replace(/^\s*(用户|user|助手|assistant)\s*[\r\n]+\s*/i, '')
       .trim();
+
+    if (allowResultPrefix) {
+      next = next
+        .replace(/^\s*[-*#>\s]*(最终结果|result)\s*[:：]\s*/i, '')
+        .trim();
+    }
 
     if (next === result) {
       break;
@@ -290,16 +307,19 @@ function stripTranslationPrefixes(text) {
 }
 
 function cleanTranslationText(text) {
-  let result = stripThinkBlocks(text);
-  const finalMarker = findLastFinalTranslationMarker(result);
+  const raw = String(text ?? '');
+  const hasThinkOrPrefix = hasTranslationThinkOrMetaPrefix(raw);
+  let result = stripThinkBlocks(raw);
 
-  if (finalMarker && finalMarker.index > 0) {
-    result = result.slice(finalMarker.index + finalMarker.text.length);
+  if (hasThinkOrPrefix) {
+    const finalMarker = findLastFinalTranslationMarker(result);
+    if (finalMarker && finalMarker.index > 0) {
+      result = result.slice(finalMarker.index + finalMarker.text.length);
+    }
   }
 
-  result = result.replace(/<\/?think\b[^>]*>/gi, '').trim();
-  result = stripTranslationPrefixes(result).replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
-  return stripTranslationPrefixes(result);
+  result = result.replace(/<\/?(?:think|thought)\b[^>]*>/gi, '').trim();
+  return stripTranslationPrefixes(result, hasThinkOrPrefix);
 }
 
 function buildAcademicTranslationPrompt(options) {
@@ -553,6 +573,78 @@ function parseNotePolishResponse(value) {
   }
 }
 
+function documentContext(options) {
+  return options.documentText || (options.blocks ?? []).map((block) => block.text).join('\n\n');
+}
+
+function qaMessages(options = {}) {
+  const htmlMode = options.answerRenderMode === 'html';
+  const systemPrompt = htmlMode
+    ? buildHtmlVisualQaPrompt(options)
+    : `Answer questions about the paper. Respond in ${options.responseLanguage || 'the user language'}.`
+      + ' Carefully check all math blocks ($$...$$ or \\tag{n}) and reference list entries in the provided context; quote or explain equations directly when present, and distinguish clearly between missing equations and missing bibliography details.'
+      + ' When the context contains numbered sources ("# Source [n]"), cite the supporting evidence at the end of each paragraph with [n].'
+      + ' Use only source numbers that exist in the context; if a paragraph has no supporting evidence, do not add a citation.'
+      + ' Never guess a source for a paragraph.';
+
+  const isMultiPaperScope = options.qaScopeMode === 'selected' || options.qaScopeMode === 'library';
+  const contextParts = [];
+  const title = cleanString(options.title);
+  if (!isMultiPaperScope && title) {
+    contextParts.push(`Paper: ${title}`);
+  }
+  const excerptText = cleanString(options.excerptText);
+  if (excerptText) {
+    contextParts.push(`Selected Excerpt:\n"""\n${excerptText}\n"""`);
+  }
+  contextParts.push(`Context:\n${documentContext(options)}`);
+  const contextBlock = contextParts.join('\n\n');
+
+  const historyMessages = [];
+  for (const message of Array.isArray(options.messages) ? options.messages : []) {
+    const role = message?.role === 'assistant' ? 'assistant' : 'user';
+    const content = typeof message?.content === 'string' ? message.content : '';
+    const attachments = Array.isArray(message?.attachments) && message.attachments.length > 0
+      ? [...message.attachments]
+      : undefined;
+    const previous = historyMessages[historyMessages.length - 1];
+    if (previous && previous.role === role) {
+      previous.content = [previous.content, content].filter(Boolean).join('\n\n');
+      if (attachments) {
+        previous.attachments = [...(previous.attachments ?? []), ...attachments];
+      }
+    } else {
+      historyMessages.push({
+        role,
+        content,
+        ...(attachments ? { attachments } : {}),
+      });
+    }
+  }
+
+  let lastUserIndex = -1;
+  for (let index = historyMessages.length - 1; index >= 0; index -= 1) {
+    if (historyMessages[index].role === 'user') {
+      lastUserIndex = index;
+      break;
+    }
+  }
+
+  if (lastUserIndex >= 0) {
+    const target = historyMessages[lastUserIndex];
+    target.content = target.content
+      ? `${contextBlock}\n\nUser Question:\n${target.content}`
+      : contextBlock;
+  } else {
+    historyMessages.push({ role: 'user', content: contextBlock });
+  }
+
+  return [
+    { role: 'system', content: systemPrompt },
+    ...historyMessages,
+  ];
+}
+
 function createAiCommands(context) {
   const { ragStore, store } = context;
 
@@ -589,31 +681,6 @@ function createAiCommands(context) {
     if (isExcludedRagChunk(request, excludedRagKeys())) return empty;
     const result = await Promise.resolve(ragStore.getChunkContext(request));
     return isExcludedRagChunk(request, excludedRagKeys()) ? empty : result;
-  }
-
-  function documentContext(options) {
-    return options.documentText || (options.blocks ?? []).map((block) => block.text).join('\n\n');
-  }
-
-  function qaMessages(options) {
-    const htmlMode = options.answerRenderMode === 'html';
-    const systemPrompt = htmlMode
-      ? buildHtmlVisualQaPrompt(options)
-      : `Answer questions about the paper. Respond in ${options.responseLanguage || 'the user language'}.`
-        + ' Carefully check all math blocks ($$...$$ or \\tag{n}) and reference list entries in the provided context; quote or explain equations directly when present, and distinguish clearly between missing equations and missing bibliography details.'
-        + ' When the context contains numbered sources ("# Source [n]"), cite the supporting evidence at the end of each paragraph with [n].'
-        + ' Use only source numbers that exist in the context; if a paragraph has no supporting evidence, do not add a citation.'
-        + ' Never guess a source for a paragraph.';
-
-    return [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: `Paper: ${options.title}\n\nContext:\n${documentContext(options)}` },
-      ...(options.messages ?? []).map((message) => ({
-        role: message.role,
-        content: message.content,
-        attachments: message.attachments,
-      })),
-    ];
   }
 
   const commands = {
@@ -727,21 +794,30 @@ function createAiCommands(context) {
 
           if (controller.signal.aborted) break;
 
+          let blocksNeedingFallback = chunk;
           if (batchOutputs) {
             for (const output of batchOutputs) {
               if (output.translatedText.trim()) {
                 results.set(output.blockId, output.translatedText);
               }
             }
-            continue;
+            blocksNeedingFallback = chunk.filter((block) => !results.get(block.blockId)?.trim());
+            if (blocksNeedingFallback.length === 0) {
+              continue;
+            }
           }
 
-          // 批量 JSON 失败时退回逐块翻译，避免整批译文丢失；错误保留给调用方。
-          if (lastError && !isRetryableTranslationError(lastError) && !/not valid JSON/.test(String(lastError.message))) {
+          // 批量 JSON 失败或漏块时仅对缺失块回退逐块补翻，避免整批译文丢失或静默留空；错误保留给调用方。
+          if (
+            !batchOutputs &&
+            lastError &&
+            !isRetryableTranslationError(lastError) &&
+            !/not valid JSON/.test(String(lastError.message))
+          ) {
             throw lastError;
           }
 
-          for (const block of chunk) {
+          for (const block of blocksNeedingFallback) {
             if (controller.signal.aborted) break;
             await waitForTranslationRateLimit(rateLimitKey, options.requestsPerMinute);
             const data = await chatWithTranslationDeadline({
@@ -894,50 +970,64 @@ function createAiCommands(context) {
       const sender = event.sender;
       const controller = new AbortController();
       const key = `${sender.id}:${requestId}`;
+      const streamTimeoutMs = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
+        ? Math.trunc(options.timeoutMs)
+        : QA_STREAM_TIMEOUT_MS;
+      const safeSend = (payload) => {
+        if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+          controller.abort();
+          return false;
+        }
+        sender?.send?.('paperquay:event', QA_STREAM_EVENT, payload);
+        return true;
+      };
+
       activeQaControllers.get(key)?.abort();
       activeQaControllers.set(key, controller);
       try {
-      const response = await openAiChat(options, qaMessages(options), { stream: true, signal: controller.signal });
+        const response = await openAiChat(options, qaMessages(options), {
+          stream: true,
+          signal: controller.signal,
+          timeoutMs: streamTimeoutMs,
+        });
 
-      if (!response.ok || !response.body) {
-        const text = await response.text().catch(() => '');
-        sender.send('paperquay:event', QA_STREAM_EVENT, { requestId, kind: 'error', error: `HTTP ${response.status}: ${text}` });
-        throw new Error(`HTTP ${response.status}: ${text}`);
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let answer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-
-          const payload = trimmed.slice(5).trim();
-          if (payload === '[DONE]') continue;
-
-          try {
-            const delta = pickStreamTextDelta(JSON.parse(payload), options.apiMode);
-            if (delta) {
-              answer += delta;
-              sender.send('paperquay:event', QA_STREAM_EVENT, { requestId, kind: 'delta', text: delta });
-            }
-          } catch {}
+        if (!response.ok || !response.body) {
+          const text = await response.text().catch(() => '');
+          throw new Error(`HTTP ${response.status}: ${text}`);
         }
-      }
 
-      if (!answer.trim()) throw new Error('模型未返回可用的问答内容。');
-      sender.send('paperquay:event', QA_STREAM_EVENT, { requestId, kind: 'done' });
-      return answer;
+        let answer = '';
+        await readOpenAiStreamResponse(
+          response,
+          {
+            apiMode: options?.apiMode,
+            idleTimeoutMs: streamTimeoutMs,
+            signal: controller.signal,
+            allowEmpty: true,
+          },
+          {
+            onTextDelta(delta) {
+              answer += delta;
+              safeSend({ requestId, kind: 'delta', text: delta });
+            },
+            onThinkingDelta(thinkingDelta) {
+              options?.onThinkingDelta?.(thinkingDelta);
+              safeSend({ requestId, kind: 'thinking_delta', text: thinkingDelta });
+            },
+          },
+        );
+
+        if (!answer.trim()) {
+          throw new Error('模型未返回可用的问答内容。');
+        }
+        safeSend({ requestId, kind: 'done' });
+        return answer;
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const message = error instanceof Error ? error.message : String(error);
+          safeSend({ requestId, kind: 'error', error: message });
+        }
+        throw error;
       } finally {
         if (activeQaControllers.get(key) === controller) activeQaControllers.delete(key);
       }
@@ -1051,4 +1141,11 @@ function createAiCommands(context) {
   return commands;
 }
 
-module.exports = { createAiCommands, buildPaperSummaryPrompt, normalizeExtractedMetadata };
+module.exports = {
+  createAiCommands,
+  buildPaperSummaryPrompt,
+  cleanTranslationText,
+  normalizeExtractedMetadata,
+  parseTranslationBatchOutput,
+  qaMessages,
+};

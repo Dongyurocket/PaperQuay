@@ -19,6 +19,7 @@ import {
 } from './documentReaderShared';
 import { NoteDistillPreviewPanel } from '../notes/NoteDistillPreviewPanel';
 import { RagChunkContextPreview } from './RagChunkContextPreview';
+import { buildReaderRagDocumentKey } from './readerRag';
 
 import { useReaderTabState } from './hooks/readerTabContext';
 import { useReaderDocument } from './hooks/useReaderDocument';
@@ -142,13 +143,12 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
   useEffect(documentApi.effect_253, [documentApi.saveCurrentPaperHistory]);
   useEffect(documentApi.effect_254, [
     currentDocument.workspaceId,
-    isActive,
     qaSessions,
     documentApi.saveCurrentPaperHistory,
     selectedQaPresetId,
     selectedQaSessionId,
   ]);
-  useEffect(documentApi.effect_255, [currentDocument.workspaceId, isActive]);
+  useEffect(documentApi.effect_255, [currentDocument.workspaceId]);
   useEffect(qaApi.effect_265, [document.attachmentKey, document.workspaceId, documentApi.openDocumentItem]);
   useEffect(summaryApi.effect_266, [libraryPreviewSummary, paperSummary, paperSummaryLoading]);
   useEffect(summaryApi.effect_267, [
@@ -353,7 +353,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
         ) : null}
         {ragContextCitation ? (
           <RagChunkContextPreview
-            documentKey={currentDocument.workspaceId}
+            documentKey={buildReaderRagDocumentKey(currentDocument)}
             citation={ragContextCitation}
             onClose={() => setRagContextCitation(null)}
             onLocate={handleLocateRagContextSlice}
