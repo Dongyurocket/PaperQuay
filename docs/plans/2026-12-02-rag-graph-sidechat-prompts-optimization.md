@@ -1,7 +1,7 @@
 # 知识库检索、知识图谱、侧边会话与内置 Prompt 综合优化计划
 
 - 日期：2026-12-02
-- 状态：**已完成主体批次实施（Batch 1 已通过 `fix/p0-rag-llm-sidechat-bugs` 合并入 `main`；Batch 2 已通过 `feat/rag-retrieval-quality-v2` 合并入 `main`；Batch 3A（3.1 + 3.2）已通过 `feat/prompts-and-sidechat-ux` 合并入 `main`；Batch 3B（3.3 SQLite 会话迁移）已通过 `feat/qa-sessions-sqlite-storage` 合并入 `main`；Batch 4（知识图谱修复、语义/引用重构、Louvain 社区与 MCP 工具）已在 `feat/knowledge-graph-v2` 实施完成待验收合并）**
+- 状态：**已完成主体批次实施（Batch 1 已通过 `fix/p0-rag-llm-sidechat-bugs` 合并入 `main`；Batch 2 已通过 `feat/rag-retrieval-quality-v2` 合并入 `main`；Batch 3A（3.1 + 3.2）已通过 `feat/prompts-and-sidechat-ux` 合并入 `main`；Batch 3B（3.3 SQLite 会话迁移）已通过 `feat/qa-sessions-sqlite-storage` 合并入 `main`；Batch 4（知识图谱修复、语义/引用重构、Louvain 社区与 MCP 工具）已通过 `feat/knowledge-graph-v2` 合并入 `main`）**
 - 变更记录：
   - Batch 1：[2026-12-02 Batch 1（P0）止血修复](../changes/2026-12-02-batch1-p0-rag-llm-sidechat-fixes.md)
   - Batch 2：[2026-12-02 Batch 2（P0/P1）知识库检索与笔记混合检索提质](../changes/2026-12-02-batch2-rag-retrieval-quality-v2.md)
