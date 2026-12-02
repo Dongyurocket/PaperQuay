@@ -7,6 +7,7 @@ const { createAppPaths, createLibraryStore } = require('./backend/libraryStore.c
 const { createFileCommands } = require('./backend/fileCommands.cjs');
 const { createIntegrationCommands } = require('./backend/integrationCommands.cjs');
 const { createKnowledgeGraphCommands } = require('./backend/knowledgeGraphCommands.cjs');
+const { createGraphSnapshotCache, wrapGraphInvalidatingCommands } = require('./backend/graphSnapshotCache.cjs');
 const { createLibraryCommands } = require('./backend/libraryCommands.cjs');
 const { createMcpClientConfigCommands } = require('./backend/mcpClientConfig.cjs');
 const { createMineruCacheCommands } = require('./backend/mineruCacheCommands.cjs');
@@ -192,10 +193,12 @@ function createBackend({ app }) {
       });
   }
 
+  const graphSnapshotCache = createGraphSnapshotCache();
   const context = {
     app,
     appPaths,
     appSettings,
+    graphSnapshotCache,
     noteStore,
     approvedReadPaths,
     approvedWritePaths,
@@ -210,7 +213,10 @@ function createBackend({ app }) {
     ragStore.indexNote = (request) => require('./backend/noteEmbedding.cjs').indexNote(ragStore, request);
   }
   context.noteIndexer = createNoteIndexer(context);
-  noteStore.setMutationListener(context.noteIndexer.enqueue);
+  noteStore.setMutationListener((event) => {
+    graphSnapshotCache.invalidate();
+    context.noteIndexer.enqueue(event);
+  });
   const fileCommands = createFileCommands(context);
   context.fileCommands = fileCommands;
 
@@ -267,6 +273,7 @@ function createBackend({ app }) {
     ragStore,
     withPaperRagLock: paperRagLock.withPaperRagLock,
   }, args);
+  wrapGraphInvalidatingCommands(commands, graphSnapshotCache);
   scheduleExcludedRagIndexReconciliation({
     store,
     ragStore,

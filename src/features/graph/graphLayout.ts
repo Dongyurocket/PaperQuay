@@ -18,7 +18,7 @@ export type LayoutMode = 'global' | 'local';
 export type LocalLayoutMode = 'force' | 'radial';
 
 const GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v2';
-const LEGACY_GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v1';
+export const LEGACY_GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v1';
 const MAX_STORED_SIGNATURES = 3;
 const MAX_PERSISTED_NODES = 2000;
 // 超过该规模时 fcose 在 5k 节点上需要数分钟；未聚合的大图改用确定性网格，
@@ -50,27 +50,19 @@ export function graphContainerHasSize(container: HTMLDivElement | null) {
 
 type PositionMap = Map<string, { x: number; y: number }>;
 
-function readLegacyPositions(): PositionMap {
-  const result: PositionMap = new Map();
+export function cleanupLegacyGraphPositions(): void {
   try {
-    const raw = JSON.parse(localStorage.getItem(LEGACY_GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
-    for (const [id, value] of Object.entries(raw)) {
-      const position = value as { x?: unknown; y?: unknown };
-      const x = Number(position?.x);
-      const y = Number(position?.y);
-      if (id && Number.isFinite(x) && Number.isFinite(y)) result.set(id, { x, y });
-    }
+    localStorage.removeItem(LEGACY_GRAPH_POSITIONS_STORAGE_KEY);
   } catch {
-    // Positions are a convenience; broken storage must not break the graph.
+    // Ignore storage access errors in locked-down environments.
   }
-  return result;
 }
 
 /**
- * 按 graphSignature 读取坐标。旧版 v1 是扁平 map，首次读取时迁移到 v2；
- * 只在当前签名缺失时使用旧坐标，避免不同图谱（筛选/局部）互相污染。
+ * 按 graphSignature 读取坐标。清理旧版 v1 扁平缓存，防止不同筛选/局部图互相污染。
  */
 export function readStoredGraphPositions(signature: string): PositionMap {
+  cleanupLegacyGraphPositions();
   try {
     const raw = JSON.parse(localStorage.getItem(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
     const entry = raw?.[signature];
@@ -85,14 +77,15 @@ export function readStoredGraphPositions(signature: string): PositionMap {
       if (result.size > 0) return result;
     }
   } catch {
-    // Fall through to the legacy map.
+    // Positions are a convenience; broken storage must not break the graph.
   }
 
-  return readLegacyPositions();
+  return new Map();
 }
 
 export function persistGraphPositions(cy: Core, signature: string) {
   if (cy.destroyed() || cy.nodes().length > MAX_PERSISTED_NODES) return;
+  cleanupLegacyGraphPositions();
   try {
     const raw = JSON.parse(localStorage.getItem(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
     const positions: Record<string, { x: number; y: number }> = {};
@@ -162,15 +155,66 @@ function applyPresetLayout(
   }
 }
 
-function runLocalRadialLayout(cy: Core) {
+export function computeBfsRadialLevels(
+  nodeIds: readonly string[],
+  edges: readonly { source: string; target: string }[],
+  centerId?: string,
+): Map<string, number> {
+  const levels = new Map<string, number>();
+  if (!centerId || !nodeIds.includes(centerId)) {
+    return levels;
+  }
+
+  const adjacency = new Map<string, string[]>();
+  for (const id of nodeIds) adjacency.set(id, []);
+  for (const edge of edges) {
+    if (edge.source === edge.target) continue;
+    adjacency.get(edge.source)?.push(edge.target);
+    adjacency.get(edge.target)?.push(edge.source);
+  }
+
+  const dist = new Map<string, number>([[centerId, 0]]);
+  const queue = [centerId];
+  let maxDist = 0;
+
+  while (queue.length > 0) {
+    const current = queue.shift() as string;
+    const nextDist = (dist.get(current) ?? 0) + 1;
+    for (const neighbor of adjacency.get(current) ?? []) {
+      if (dist.has(neighbor)) continue;
+      dist.set(neighbor, nextDist);
+      if (nextDist > maxDist) maxDist = nextDist;
+      queue.push(neighbor);
+    }
+  }
+
+  const topLevel = maxDist + 1;
+  for (const id of nodeIds) {
+    const hop = dist.get(id);
+    levels.set(id, hop === undefined ? 0 : topLevel - hop);
+  }
+  return levels;
+}
+
+function runLocalRadialLayout(cy: Core, localNodeId?: string) {
+  const nodeIds = cy.nodes().map((node) => node.id());
+  const edges = cy.edges().map((edge) => ({
+    source: edge.source().id(),
+    target: edge.target().id(),
+  }));
+  const levels = computeBfsRadialLevels(nodeIds, edges, localNodeId);
+  const hasCenterLevels = levels.size > 0;
+
   const layout = cy.layout(({
     name: 'concentric',
     animate: true,
     animationDuration: 320,
     fit: true,
     padding: 36,
-    concentric: (node: NodeSingular) => node.degree(),
-    levelWidth: () => 2,
+    concentric: hasCenterLevels
+      ? (node: NodeSingular) => levels.get(node.id()) ?? 0
+      : (node: NodeSingular) => node.degree(),
+    levelWidth: hasCenterLevels ? () => 1 : () => 2,
     minNodeSpacing: 40,
   } as LayoutOptions));
 
@@ -241,7 +285,7 @@ export async function runGraphLayout(
 
   if (options.mode === 'local' && options.localLayout === 'radial') {
     const startedAt = performance.now();
-    runLocalRadialLayout(cy);
+    runLocalRadialLayout(cy, options.localNodeId);
     if (options.localNodeId) {
       const center = cy.$id(options.localNodeId);
       if (center.nonempty()) cy.center(center);

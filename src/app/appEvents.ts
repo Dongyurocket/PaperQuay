@@ -8,6 +8,7 @@ export const JUMP_TO_NOTE_ANCHOR_EVENT = 'paperquay:jump-to-note-anchor';
 export const NOTE_CHANGED_EVENT = 'paperquay:note-changed';
 export const OPEN_AGENT_WITH_INSTRUCTION_EVENT = 'paperquay:open-agent-with-instruction';
 export const OPEN_GRAPH_FOCUS_EVENT = 'paperquay:open-graph-focus';
+export const OPEN_GLOBAL_QA_SESSION_EVENT = 'paperquay:open-global-qa-session';
 
 export interface OpenPreferencesEventDetail {
   section?:
@@ -77,6 +78,29 @@ export function emitOpenGraphFocus(detail: OpenGraphFocusEventDetail) {
 export function consumePendingGraphFocus(): OpenGraphFocusEventDetail | null {
   const detail = pendingGraphFocus;
   pendingGraphFocus = null;
+  return detail;
+}
+
+export interface OpenGlobalQaSessionEventDetail {
+  sessionId: string;
+  paperIds: string[];
+  title?: string;
+  initialPrompt?: string;
+  anchorPaperId?: string;
+}
+
+let pendingGlobalQaSession: OpenGlobalQaSessionEventDetail | null = null;
+
+export function emitOpenGlobalQaSession(detail: OpenGlobalQaSessionEventDetail) {
+  pendingGlobalQaSession = detail;
+  window.dispatchEvent(
+    new CustomEvent<OpenGlobalQaSessionEventDetail>(OPEN_GLOBAL_QA_SESSION_EVENT, { detail }),
+  );
+}
+
+export function consumePendingGlobalQaSession(): OpenGlobalQaSessionEventDetail | null {
+  const detail = pendingGlobalQaSession;
+  pendingGlobalQaSession = null;
   return detail;
 }
 

@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.4.46。更新日期：2026-11-30。
+> 适用版本：v0.4.46。更新日期：2026-12-03。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`）。Proma、Pi、Codex、Claude 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
 
@@ -15,7 +15,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 ## 工具一览
 
-共 34 个工具：20 个只读，14 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。
+共 35 个工具：21 个只读，14 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。
 
 ### 只读：文献、知识库与笔记检索
 
@@ -29,6 +29,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `export_citations` | 导出引用 | `paperIds`（1–50）、`format`（`bibtex`/`ris`/`csl-json`）、`includeAbstract` | 格式化文本、条数与 `missingPaperIds` |
 | `list_annotations` | PDF 高亮与区域批注 | `paperId`、`type`（`all`/`highlight`/`area`）、`pageNumber`、`limit`、`offset` | 页码、原文、批注、颜色、bbox、笔记 ID |
 | `get_paper_details` | 读取单篇详情 | `paperId`（必填） | 完整元数据、摘要、笔记、AI 概览、分类 ID、`ragEnabled`、`attachments`（`kind: "pdf"` 为原版，`"translated-pdf"` 为唯一的翻译版） |
+| `get_paper_graph_neighbors` | 单篇知识图谱邻域（引用、语义、关系、合作者、笔记） | `paperId`（必填）、`includeCitations`/`includeSemantic`/`includeCustomRelations`/`includeCoAuthors`/`includeNotes`、`semanticNeighbors`（默认 8）、`minCenteredCosine`（默认 0.15）、`bridge`（默认 `true`）、`limit`（默认 20） | `citations.cites`/`citedBy`、`semanticNeighbors`（含 `similarity`/`isBridge`）、`customRelations`、`coAuthors`、`linkedNotes`、`meta`；缺 RAG/笔记库时降级附带 `warnings` |
 | `list_categories` | 读取文库分类树 | 无 | 系统与用户分类、`parentId`、`sortOrder`、`paperCount`（含后代） |
 | `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId`、`limit`（默认 8，上限 30）、`mode` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`；另含 `retrievalMode`、`warning` |
 | `read_paper_content` | 读取文献正文分块 | `paperId`（必填）、`pageIndex`（从 0 开始）、`limit`（默认 20，上限 100） | 按页或顺序排列的结构化正文 |

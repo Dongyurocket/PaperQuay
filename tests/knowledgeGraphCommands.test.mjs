@@ -7,13 +7,26 @@ import os from 'node:os';
 import path from 'node:path';
 
 import {
+  buildLocalPaperReferenceIndex,
   createKnowledgeGraphSnapshot,
   createKnowledgeGraphCommands,
+  extractDoiFromText,
+  findReferencedPaper,
+  normalizeDoi,
 } from '../electron/backend/knowledgeGraphCommands.cjs';
 
 const require = createRequire(import.meta.url);
 const fs = require('node:fs');
 const { writeJsonSync } = require('../electron/backend/utils.cjs');
+const {
+  wrapGraphInvalidatingCommands,
+} = require('../electron/backend/graphSnapshotCache.cjs');
+const {
+  buildEmbeddingModelKey,
+} = require('../src/shared/embeddingConfig.cjs');
+const {
+  detectGraphCommunities,
+} = require('../src/shared/graphCommunities.cjs');
 
 function createContext(overrides = {}) {
   return {
@@ -142,7 +155,7 @@ test('knowledge graph snapshot includes library, note, tag, category, and embedd
   assert.equal(typeof paperNode?.color, 'string');
   assert.ok(snapshot.metadata?.graphQuality);
   assert.equal(snapshot.metadata.graphQuality.semanticCoverage.total, 2);
-  assert.equal(snapshot.metadata.graphQuality.geometryVersion, 'abtt-d2-mutual-knn-v1');
+  assert.equal(snapshot.metadata.graphQuality.geometryVersion, 'abtt-adaptive-mutual-knn-v2');
 });
 
 test('knowledge graph builds citation edges from cached paper references', async () => {
@@ -495,4 +508,280 @@ test('paper nodes carry tags, category names, reading progress and RAG status', 
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('8 backend bug fixes: doi, legacy oversized relation, listAllNotes, tags/orphan guard, self-loop, canonical key, strict modelKey coverage', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'paperquay-graph-bugs-'));
+  try {
+    // 1. Oversized legacy custom relation truncates with warn instead of throwing, while create still throws
+    const longLabel = 'L'.repeat(120);
+    const longDesc = 'D'.repeat(2300);
+    writeJsonSync(path.join(dir, 'paperquay-knowledge-graph-relations.json'), {
+      version: 1,
+      relations: [{
+        id: 'rel-legacy-long',
+        source: 'paper:p1',
+        target: 'paper:p2',
+        type: 'custom_relation',
+        label: longLabel,
+        description: longDesc,
+        weight: 0.7,
+      }],
+    });
+
+    fs.mkdirSync(path.join(dir, '.settings'), { recursive: true });
+    const configPath = path.join(dir, '.settings', 'paperquay.config.json');
+    writeJsonSync(configPath, {
+      settings: {
+        embeddingBaseUrl: 'https://api.example/v1',
+        embeddingModel: 'embed-v2',
+        embeddingDimensions: 4,
+      },
+    });
+    const activeModelKey = buildEmbeddingModelKey({
+      baseUrl: 'https://api.example/v1',
+      model: 'embed-v2',
+      dimensions: 4,
+    });
+
+    let listAllCalled = false;
+    let listNotesCalled = false;
+    const context = {
+      appPaths: { dataDir: dir, configPath },
+      store: {
+        load() {
+          return {
+            papers: [
+              {
+                id: 'p1',
+                title: 'Alpha Study',
+                doi: '10.1000/alpha(05)1',
+                year: '2025',
+                tags: ['PlainStringTag', { name: 'ObjectTag' }],
+                categoryIds: ['c1'],
+              },
+              {
+                id: 'p2',
+                title: 'Beta Study',
+                doi: '10.1000/beta.2',
+                year: '2024',
+                tags: ['PlainStringTag'],
+                categoryIds: ['c1'],
+              },
+            ],
+            categories: [{ id: 'c1', name: 'Core', paperCount: 2, isSystem: false }],
+          };
+        },
+        loadAllReferences() { return []; },
+      },
+      noteStore: {
+        listAllNotes() {
+          listAllCalled = true;
+          return [
+            {
+              id: 'n1',
+              title: 'Note One',
+              contentText: 'Notes on Alpha',
+              tags: ['NoteOnlyTag'],
+              linkedPaperId: 'p1',
+              linkedPaperIds: ['p2'],
+              linkedNoteIds: ['n1', 'n-missing'], // self-loop + broken link
+              updatedAt: Date.now() - 40 * 24 * 60 * 60 * 1000, // stale
+            },
+          ];
+        },
+        listNotes() {
+          listNotesCalled = true;
+          return [];
+        },
+      },
+      ragStore: {
+        listIndexStatuses() {
+          return [
+            // p1 has active model, plus duplicate prefixed key that must normalize cleanly
+            { documentKey: 'p1', sourceType: 'mineru-markdown', status: 'ready', embeddingModelKey: activeModelKey },
+            { documentKey: 'native-library:p1', sourceType: 'pdf-text', status: 'ready', embeddingModelKey: activeModelKey },
+            // p2 is indexed only under an old model -> must NOT count toward semanticCoverage.indexed
+            { documentKey: 'p2', sourceType: 'mineru-markdown', status: 'ready', embeddingModelKey: 'stale-model-v1' },
+          ];
+        },
+        listDocumentSimilarities({ embeddingModelKey }) {
+          assert.equal(embeddingModelKey, activeModelKey);
+          return [
+            { sourceDocumentKey: 'p1', targetDocumentKey: 'native-library:p1', similarity: 0.99, rankWeight: 1 },
+            { sourceDocumentKey: 'p1', targetDocumentKey: 'p2', similarity: 0.88, rankWeight: 0.9 },
+          ];
+        },
+      },
+    };
+
+    const commands = createKnowledgeGraphCommands(context);
+    const listedRelations = commands.knowledge_graph_list_relations();
+    assert.equal(listedRelations.length, 1);
+    assert.equal(listedRelations[0].label.length, 80);
+    assert.equal(listedRelations[0].description.length, 2000);
+    assert.throws(
+      () => commands.knowledge_graph_create_relation({
+        request: { source: 'paper:p1', target: 'paper:p2', label: longLabel },
+      }),
+      /at most 80/,
+    );
+
+    const snapshot = await createKnowledgeGraphSnapshot(context, { includeCustomRelations: true });
+    assert.equal(listAllCalled, true);
+    assert.equal(listNotesCalled, false);
+
+    const p1Node = snapshot.nodes.find((node) => node.id === 'paper:p1');
+    assert.equal(p1Node?.doi, '10.1000/alpha(05)1');
+    assert.deepEqual(p1Node?.tags, ['PlainStringTag', 'ObjectTag']);
+    // No self-loop on semantic or note_link edges
+    assert.ok(!snapshot.edges.some((edge) => edge.source === edge.target));
+    // Strict active embeddingModelKey semantic coverage (only p1, not p2's stale model)
+    assert.equal(snapshot.metadata.graphQuality.semanticCoverage.indexed, 1);
+    // Semantic edge carries explainability
+    const semEdge = snapshot.edges.find((edge) => edge.type === 'related_by_embedding');
+    assert.ok(semEdge?.explanation);
+    assert.deepEqual(semEdge.explanation.sharedTags, ['PlainStringTag']);
+    assert.deepEqual(semEdge.explanation.sharedCategories, ['Core']);
+    // Note health surfaced in snapshot
+    const n1Node = snapshot.nodes.find((node) => node.id === 'note:n1');
+    assert.ok(n1Node?.healthIssues?.includes('broken-link'));
+    assert.ok(n1Node?.healthIssues?.includes('stale'));
+    assert.ok(snapshot.metadata.noteHealth);
+    assert.equal(snapshot.metadata.noteHealth['broken-link'], 1);
+
+    // Search by DOI must match paper:p1
+    const doiSearch = await createKnowledgeGraphSnapshot(context, { search: 'alpha(05)' });
+    assert.ok(doiSearch.nodes.some((node) => node.id === 'paper:p1'));
+
+    // includePapers: false must not emit orphan paper tags (only note tags)
+    const noteOnly = await createKnowledgeGraphSnapshot(context, { includePapers: false, includeTags: true });
+    const noteOnlyTagLabels = noteOnly.nodes.filter((node) => node.type === 'tag').map((node) => node.label);
+    assert.ok(noteOnlyTagLabels.includes('#NoteOnlyTag'));
+    assert.ok(!noteOnlyTagLabels.includes('#PlainStringTag'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('citation matching: 150+ refs past 48, complex DOI/URL handling, survey/year guard, and inverted-index performance', async () => {
+  // Complex DOI preservation and non-DOI URL tolerance
+  assert.equal(normalizeDoi('https://doi.org/10.1000/abc(05)123).'), '10.1000/abc(05)123');
+  assert.equal(
+    extractDoiFromText('Code at https://github.com/example/repo and paper doi:10.1016/j.comp(2025)01.002.'),
+    '10.1016/j.comp(2025)01.002',
+  );
+
+  // 150-ref survey citing a target at index 120 (well beyond old 48-ref cutoff)
+  const papers = [
+    {
+      id: 'target-paper',
+      title: 'Attention Mechanisms in Neural Graph Systems',
+      doi: '10.1000/graph.attn',
+      authors: [{ name: 'Jordan Lee' }],
+      year: '2022',
+      tags: [],
+      categoryIds: [],
+    },
+    {
+      id: 'survey-paper',
+      title: 'A Survey of Attention Mechanisms in Neural Graph Systems',
+      authors: [{ name: 'Jordan Lee' }],
+      year: '2024',
+      tags: [],
+      categoryIds: [],
+    },
+    {
+      id: 'citing-review',
+      title: 'Comprehensive Literature Review on Document Graphs',
+      authors: [{ name: 'Taylor Kim' }],
+      year: '2025',
+      tags: [],
+      categoryIds: [],
+      references: Array.from({ length: 150 }, (_, index) =>
+        index === 120
+          ? { title: 'Attention Mechanisms in Neural Graph Systems', year: '2022' }
+          : { title: `Unrelated Background Paper Number ${index + 1}`, year: '2020' },
+      ),
+    },
+  ];
+  const refIndex = buildLocalPaperReferenceIndex(papers);
+
+  // Survey must NOT false-match target when referenced by its own survey title
+  const matchedSurvey = findReferencedPaper({
+    title: 'A Survey of Attention Mechanisms in Neural Graph Systems',
+    year: '2024',
+    authors: 'Jordan Lee',
+  }, papers[2], refIndex);
+  assert.equal(matchedSurvey?.id, 'survey-paper');
+
+  // Target paper year mismatch (>1y off) by title must not false-link
+  const wrongYear = findReferencedPaper({
+    title: 'Attention Mechanisms in Neural Graph Systems',
+    year: '2018',
+    authors: 'Jordan Lee',
+  }, papers[2], refIndex);
+  assert.equal(wrongYear, null);
+
+  // Snapshot connects ref #120 (no 48-ref truncation)
+  const snapshot = await createKnowledgeGraphSnapshot({
+    appPaths: { dataDir: '' },
+    store: { load: () => ({ papers, categories: [] }), loadAllReferences: () => [] },
+    noteStore: { listAllNotes: () => [] },
+  }, { includeReferences: true, includeEmbeddingEdges: false, includeNotes: false, includeTags: false, includeCategories: false });
+  assert.ok(snapshot.edges.some((edge) => edge.type === 'paper_cites_paper' && edge.source === 'paper:citing-review' && edge.target === 'paper:target-paper'));
+
+  // 1,500-paper inverted-index lookup performance
+  const largeCorpus = Array.from({ length: 1500 }, (_, i) => ({
+    id: `bulk-${i}`,
+    title: `Graph Method Study Variant ${i} on Retrieval Systems`,
+    doi: `10.5555/bulk.${i}`,
+    year: '2024',
+    authors: [{ name: `Author ${i}` }],
+  }));
+  const started = performance.now();
+  const largeIndex = buildLocalPaperReferenceIndex(largeCorpus);
+  for (let i = 0; i < 1500; i += 1) {
+    const found = findReferencedPaper({
+      title: `Graph Method Study Variant ${i} on Retrieval Systems`,
+      year: '2024',
+    }, { id: 'probe' }, largeIndex);
+    assert.equal(found?.id, `bulk-${i}`);
+  }
+  assert.ok(performance.now() - started < 2000, 'inverted-index 1500-paper matching must finish well under 2s');
+});
+
+test('Louvain community detection names clusters deterministically and wrapGraphInvalidatingCommands invalidates cache', async () => {
+  const nodes = [
+    { id: 'paper:a1', type: 'paper', label: 'Quantum Error Correction Surface Codes', tags: ['Quantum'], categoryIds: [], primaryCategoryId: null },
+    { id: 'paper:a2', type: 'paper', label: 'Fault-Tolerant Quantum Decoding Architecture', tags: ['Quantum'], categoryIds: [], primaryCategoryId: null },
+    { id: 'paper:b1', type: 'paper', label: 'Soil Microbiome Nitrogen Cycling Dynamics', tags: ['Ecology'], categoryIds: [], primaryCategoryId: null },
+    { id: 'paper:b2', type: 'paper', label: 'Rhizosphere Microbial Community Carbon Flux', tags: ['Ecology'], categoryIds: [], primaryCategoryId: null },
+    { id: 'paper:iso', type: 'paper', label: 'Isolated Manuscript', tags: [], categoryIds: [], primaryCategoryId: null },
+    { id: 'tag:Quantum', type: 'tag', label: '#Quantum' },
+  ];
+  const edges = [
+    { id: 'e1', source: 'paper:a1', target: 'paper:a2', type: 'related_by_embedding', weight: 0.9 },
+    { id: 'e2', source: 'paper:b1', target: 'paper:b2', type: 'related_by_embedding', weight: 0.9 },
+    { id: 'e3', source: 'paper:a1', target: 'tag:Quantum', type: 'paper_tag', weight: 0.4 },
+  ];
+  const first = detectGraphCommunities(nodes, edges);
+  const second = detectGraphCommunities(nodes, edges);
+  assert.deepEqual(first, second);
+  assert.equal(first.communities.length, 2);
+  assert.equal(first.assignmentByNodeId.get('paper:iso'), undefined, 'isolated node must not form a community');
+  assert.notEqual(first.assignmentByNodeId.get('paper:a1')?.clusterId, first.assignmentByNodeId.get('paper:b1')?.clusterId);
+
+  let invalidated = 0;
+  const wrapped = wrapGraphInvalidatingCommands(
+    {
+      library_import_pdfs: () => ({ id: 'x' }),
+      library_get_paper: () => ({ id: 'x' }),
+    },
+    { invalidate() { invalidated += 1; } },
+  );
+  await wrapped.library_get_paper();
+  assert.equal(invalidated, 0);
+  await wrapped.library_import_pdfs();
+  assert.equal(invalidated, 1);
 });

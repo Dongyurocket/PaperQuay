@@ -188,14 +188,27 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
       },
     },
     {
+      selector: 'edge[?isBridge]',
+      style: {
+        'line-style': 'dotted',
+        'line-dash-pattern': [3, 4],
+        opacity: 0.72,
+      },
+    },
+    {
       selector: 'edge[type = "note_paper"]',
-      style: { 'line-color': GRAPH_EDGE_COLORS.note_paper, 'target-arrow-shape': 'triangle' },
+      style: {
+        'line-color': GRAPH_EDGE_COLORS.note_paper,
+        'target-arrow-shape': 'triangle',
+        'target-arrow-color': GRAPH_EDGE_COLORS.note_paper,
+      },
     },
     {
       selector: 'edge[type = "note_link"]',
       style: {
         'line-color': GRAPH_EDGE_COLORS.note_link,
         'target-arrow-shape': 'triangle',
+        'target-arrow-color': GRAPH_EDGE_COLORS.note_link,
       },
     },
     {
@@ -225,6 +238,7 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
         'line-color': GRAPH_EDGE_COLORS.paper_reference,
         'line-style': 'dotted',
         'target-arrow-shape': 'triangle',
+        'target-arrow-color': GRAPH_EDGE_COLORS.paper_reference,
       },
     },
     {
@@ -238,6 +252,18 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
         'target-arrow-shape': 'triangle',
         'target-arrow-color': GRAPH_EDGE_COLORS.custom_relation,
       },
+    },
+    {
+      selector: 'node.health-alert',
+      style: {
+        'border-width': 4,
+        'border-color': '#f43f5e',
+        label: 'data(label)',
+      },
+    },
+    {
+      selector: 'node.health-dim',
+      style: { opacity: 0.2 },
     },
     {
       selector: 'edge.lod-hidden',

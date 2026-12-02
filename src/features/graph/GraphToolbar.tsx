@@ -5,7 +5,7 @@ import type {
   KnowledgeGraphEdgeType,
   KnowledgeGraphNodeType,
 } from '../../types/knowledgeGraph.ts';
-import { GRAPH_EDGE_COLORS, GRAPH_NODE_COLORS } from './graphPresentation.ts';
+import { GRAPH_EDGE_COLORS, GRAPH_NODE_COLORS, isLegendTypeButtonDisabled } from './graphPresentation.ts';
 import type { GraphEdgeTypeOption, GraphNodeTypeOption } from './GraphSidebar.tsx';
 
 export interface GraphToolbarProps {
@@ -18,6 +18,8 @@ export interface GraphToolbarProps {
   edgeTypes: GraphEdgeTypeOption[];
   nodeTypeCounts: Record<KnowledgeGraphNodeType, number>;
   edgeTypeCounts: Record<KnowledgeGraphEdgeType, number>;
+  baseNodeTypeCounts?: Record<KnowledgeGraphNodeType, number>;
+  baseEdgeTypeCounts?: Record<KnowledgeGraphEdgeType, number>;
   enabledNodeTypes: Record<KnowledgeGraphNodeType, boolean>;
   enabledEdgeTypes: Record<KnowledgeGraphEdgeType, boolean>;
   onToggleNodeType: (type: KnowledgeGraphNodeType) => void;
@@ -26,6 +28,8 @@ export interface GraphToolbarProps {
 
 export function GraphToolbar(props: GraphToolbarProps) {
   const { l, isEnglish } = props;
+  const baseNodeCounts = props.baseNodeTypeCounts ?? props.nodeTypeCounts;
+  const baseEdgeCounts = props.baseEdgeTypeCounts ?? props.edgeTypeCounts;
   return (
     <div className="pointer-events-none absolute bottom-4 left-4 flex max-w-[calc(100%-2rem)] flex-col items-start gap-2">
       <div className="pointer-events-auto flex items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] p-1 shadow-[var(--pq-shadow-float)]">
@@ -46,7 +50,7 @@ export function GraphToolbar(props: GraphToolbarProps) {
             <button
               key={item.type}
               type="button"
-              disabled={props.nodeTypeCounts[item.type] === 0}
+              disabled={isLegendTypeButtonDisabled(props.enabledNodeTypes[item.type], baseNodeCounts[item.type])}
               onClick={() => props.onToggleNodeType(item.type)}
               title={l(`切换${item.zh}节点`, `Toggle ${item.en} nodes`)}
               className={[
@@ -65,7 +69,7 @@ export function GraphToolbar(props: GraphToolbarProps) {
             <button
               key={item.type}
               type="button"
-              disabled={props.edgeTypeCounts[item.type] === 0}
+              disabled={isLegendTypeButtonDisabled(props.enabledEdgeTypes[item.type], baseEdgeCounts[item.type])}
               onClick={() => props.onToggleEdgeType(item.type)}
               title={l(`切换${item.zh}关系`, `Toggle ${item.en} edges`)}
               className={[

@@ -8,14 +8,24 @@ import {
   computeEdgePairCounts,
   computeGraphSignature,
   computeLodVisibleEdgeIds,
+  DEFAULT_GRAPH_FACETS,
+  filterGraphSnapshotByFacets,
+  isLegendTypeButtonDisabled,
   matchGraphNodeIds,
+  resolveAggregatedClusterKey,
   resolveEdgeCurve,
   resolveNodeColor,
   resolveLodRatio,
   resolveNodeShape,
   resolveYearColor,
   selectLodVisibleEdgeIds,
+  shouldHideEdgesOnViewport,
+  shouldRefreshOnWorkspaceActivate,
 } from '../src/features/graph/graphPresentation.ts';
+import {
+  buildGraphGlobalQaSession,
+  buildTopicReadingListNote,
+} from '../src/features/graph/graphResearchActions.ts';
 import type { KnowledgeGraphSnapshot } from '../src/types/knowledgeGraph.ts';
 
 function node(overrides: Partial<KnowledgeGraphSnapshot['nodes'][number]> = {}) {
@@ -51,17 +61,19 @@ test('color modes: category, type, year and cluster', () => {
   const paper = node({ color: '#123456', year: '2021' });
   assert.equal(resolveNodeColor(paper, 'category'), '#123456');
   assert.equal(resolveNodeColor(paper, 'type'), '#2563eb');
-  assert.equal(resolveNodeColor(paper, 'year'), '#f59e0b');
+  assert.equal(resolveNodeColor(paper, 'year'), '#22c55e');
   assert.equal(resolveNodeColor(paper, 'cluster'), '#123456');
+  assert.equal(resolveNodeColor(node({ clusterColor: '#06b6d4' }), 'cluster'), '#06b6d4');
 
   const noCategory = node({ color: undefined });
   assert.equal(resolveNodeColor(noCategory, 'category'), '#64748b');
 
   assert.equal(resolveYearColor('2009'), '#94a3b8');
-  assert.equal(resolveYearColor('2013'), '#38bdf8');
-  assert.equal(resolveYearColor('2018'), '#22c55e');
-  assert.equal(resolveYearColor('2021'), '#f59e0b');
-  assert.equal(resolveYearColor('2024'), '#ef4444');
+  assert.equal(resolveYearColor('2015'), '#94a3b8');
+  assert.equal(resolveYearColor('2018'), '#38bdf8');
+  assert.equal(resolveYearColor('2021'), '#22c55e');
+  assert.equal(resolveYearColor('2023'), '#f59e0b');
+  assert.equal(resolveYearColor('2025'), '#ef4444');
   assert.equal(resolveYearColor(null), '#64748b');
   assert.equal(resolveYearColor('unknown'), '#64748b');
 });
@@ -235,4 +247,81 @@ test('LOD ratio follows zoom tiers with a bounded base', () => {
   assert.equal(resolveLodRatio(0.9, 0.2), 1);
   assert.equal(resolveLodRatio(2, 0.2), 1);
   assert.equal(resolveLodRatio(Number.NaN, 0.2), 0.2);
+});
+
+test('frontend regressions: cluster key expansion, real aggregated edge types, legend lock, refresh polarity, viewport edges, bridge LOD, facets, and research actions', () => {
+  // 1. Aggregated cluster keys handle both category:<id> and cluster:__uncategorized__
+  assert.equal(resolveAggregatedClusterKey({ id: 'cluster:__uncategorized__' }), '__uncategorized__');
+  assert.equal(resolveAggregatedClusterKey({ id: 'category:cat-a', categoryId: 'cat-a', isAggregatedCluster: true }), 'cat-a');
+  assert.equal(resolveAggregatedClusterKey({ id: 'category:cat-a', categoryId: 'cat-a', isAggregatedCluster: false }), null);
+
+  // 2. Aggregated edges keep real edge types instead of hardcoding related_by_embedding
+  const aggSnapshot: KnowledgeGraphSnapshot = {
+    generatedAt: 0,
+    nodes: [
+      node({ id: 'category:c1', type: 'category', categoryId: 'c1', label: 'Cat 1' }),
+      node({ id: 'category:c2', type: 'category', categoryId: 'c2', label: 'Cat 2' }),
+      node({ id: 'paper:p1', primaryCategoryId: 'c1', categoryIds: ['c1'] }),
+      node({ id: 'paper:p2', primaryCategoryId: 'c2', categoryIds: ['c2'] }),
+    ],
+    edges: [
+      edge({ id: 'cite', source: 'paper:p1', target: 'paper:p2', type: 'paper_cites_paper', weight: 0.8 }),
+    ],
+  };
+  const aggResult = aggregateGraphByCategory(aggSnapshot, { uncategorizedLabel: 'Uncategorized' });
+  const aggEdge = aggResult.edges.find((e) => e.id.startsWith('cluster-edge:'));
+  assert.equal(aggEdge?.type, 'paper_cites_paper');
+
+  // 3. Legend toggle button never locks when already disabled; only enabled empty types lock
+  assert.equal(isLegendTypeButtonDisabled(false, 0), false);
+  assert.equal(isLegendTypeButtonDisabled(true, 0), true);
+  assert.equal(isLegendTypeButtonDisabled(true, 3), false);
+  assert.equal(shouldRefreshOnWorkspaceActivate(false, true), true);
+  assert.equal(shouldRefreshOnWorkspaceActivate(true, true), false);
+  assert.equal(shouldRefreshOnWorkspaceActivate(true, false), false);
+  assert.equal(shouldHideEdgesOnViewport(199), false);
+  assert.equal(shouldHideEdgesOnViewport(200), true);
+
+  // 4. Bridge edges stay visible under strict LOD ratio
+  const keptBridge = selectLodVisibleEdgeIds([
+    edge({ id: 'strong', weight: 0.9, type: 'related_by_embedding' }),
+    edge({ id: 'mid', weight: 0.5, type: 'related_by_embedding' }),
+    edge({ id: 'bridge', weight: 0.25, type: 'related_by_embedding', isBridge: true }),
+  ], 0.1);
+  assert.ok(keptBridge.has('bridge'));
+
+  // 5. Multi-dimensional facet filtering
+  const facetSnap: KnowledgeGraphSnapshot = {
+    generatedAt: 0,
+    nodes: [
+      node({ id: 'paper:1', year: '2025', readingProgress: 1, ragStatus: 'ready', clusterId: 'c1', tags: ['LLM'], categoryIds: ['cat1'] }),
+      node({ id: 'paper:2', year: '2018', readingProgress: 0, ragStatus: 'none', clusterId: 'c2', tags: ['CV'], categoryIds: ['cat2'] }),
+    ],
+    edges: [
+      edge({ id: 'sim', source: 'paper:1', target: 'paper:2', type: 'related_by_embedding', similarity: 0.12 }),
+    ],
+  };
+  const filteredYear = filterGraphSnapshotByFacets(facetSnap, { ...DEFAULT_GRAPH_FACETS, yearMin: 2024 });
+  assert.deepEqual(filteredYear.nodes.map((n) => n.id), ['paper:1']);
+  const filteredSim = filterGraphSnapshotByFacets(facetSnap, { ...DEFAULT_GRAPH_FACETS, minSimilarity: 0.2 });
+  assert.equal(filteredSim.edges.length, 0);
+
+  // 6. Research action builders normalize 0..1 readingProgress and preserve metadata
+  const qa = buildGraphGlobalQaSession({
+    topicTitle: 'LLM',
+    paperNodes: [facetSnap.nodes[0], facetSnap.nodes[1]],
+    isEnglish: true,
+  });
+  assert.ok(qa);
+  assert.deepEqual(qa.paperIds, ['1', '2']);
+  assert.equal(qa.session.scopeType, 'global');
+
+  const readingNote = buildTopicReadingListNote({
+    topicTitle: 'LLM',
+    paperNodes: [facetSnap.nodes[0], facetSnap.nodes[1]],
+    isEnglish: true,
+  });
+  assert.ok(readingNote);
+  assert.match(readingNote.content, /- \[x\] .*100%/);
+  assert.match(readingNote.content, /- \[ \] .*0%/);
 });

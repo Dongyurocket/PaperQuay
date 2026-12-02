@@ -19,6 +19,76 @@ const fs = require('node:fs');
 const DEFAULT_TTL_MS = 15_000;
 const DEFAULT_MAX_ENTRIES = 8;
 
+const GRAPH_INVALIDATING_COMMANDS = new Set([
+  'app_settings_patch',
+  'backup_import_stage',
+  'library_add_attachment',
+  'library_assign_paper_category',
+  'library_batch_delete_papers',
+  'library_batch_update_papers',
+  'library_create_category',
+  'library_delete_category',
+  'library_delete_paper',
+  'library_fetch_all_references',
+  'library_fetch_paper_references',
+  'library_import_pdfs',
+  'library_move_category',
+  'library_record_reading',
+  'library_relocate_attachment',
+  'library_remove_attachment',
+  'library_reorder_papers',
+  'library_set_paper_categories',
+  'library_set_rag_membership',
+  'library_update_category',
+  'library_update_paper',
+  'library_update_settings',
+  'library_update_translated_pdf_languages',
+  'notes_create',
+  'notes_delete',
+  'notes_folder_create',
+  'notes_folder_delete',
+  'notes_folder_rename',
+  'notes_update',
+  'notes_vault_sync_now',
+  'rag_commit_staged_rebuild',
+  'rag_compact_storage',
+  'rag_discard_staged_rebuild',
+  'rag_fail_staged_rebuild',
+  'rag_finalize_document_index',
+  'rag_index_document',
+  'rag_prepare_staged_rebuild',
+  'rag_report_document_index_failure',
+  'rag_stage_embedded_chunks',
+  'rag_stage_reused_chunks',
+  'rag_stamp_extractor_version',
+]);
+
+/**
+ * 在文库、笔记、RAG 写入命令成功后主动失效图谱快照缓存，避免在 Windows
+ * NTFS -wal mtime 滞后时返回过期快照。
+ *
+ * @param {Record<string, (...args: any[]) => any>} commands
+ * @param {{ invalidate: () => void }} snapshotCache
+ */
+function wrapGraphInvalidatingCommands(commands, snapshotCache) {
+  if (!commands || !snapshotCache || typeof snapshotCache.invalidate !== 'function') {
+    return commands;
+  }
+
+  for (const name of GRAPH_INVALIDATING_COMMANDS) {
+    const original = commands[name];
+    if (typeof original !== 'function') continue;
+
+    commands[name] = async function invalidateGraphOnWrite(...args) {
+      const result = await original.apply(this, args);
+      snapshotCache.invalidate();
+      return result;
+    };
+  }
+
+  return commands;
+}
+
 function stableStringify(value) {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -128,7 +198,9 @@ function createGraphSnapshotCache(options = {}) {
 module.exports = {
   DEFAULT_MAX_ENTRIES,
   DEFAULT_TTL_MS,
+  GRAPH_INVALIDATING_COMMANDS,
   computeGraphRevision,
   createGraphSnapshotCache,
   stableStringify,
+  wrapGraphInvalidatingCommands,
 };

@@ -13,6 +13,39 @@ export type KnowledgeGraphEdgeType =
   | 'custom_relation';
 
 export type KnowledgeGraphRagStatus = 'ready' | 'stale' | 'pending' | 'failed' | 'none' | 'excluded';
+export type GraphNoteHealthIssue = 'orphan' | 'broken-link' | 'untitled' | 'untagged' | 'stale';
+
+export interface GraphCommunitySummary {
+  id: string;
+  label: string;
+  color: string;
+  size: number;
+  paperIds: string[];
+  keywords: string[];
+  topTags: string[];
+  representativePaperId: string;
+  representativeTitle: string;
+}
+
+export interface GraphNoteHealthSummary {
+  total: number;
+  orphan: number;
+  'broken-link': number;
+  untitled: number;
+  untagged: number;
+  stale: number;
+}
+
+export interface KnowledgeGraphEdgeExplanation {
+  sharedTags?: string[];
+  sharedCategories?: string[];
+  sharedKeywords?: string[];
+  sharedCitations?: Array<{
+    paperId: string;
+    title: string;
+    relation: 'shared-ref' | 'co-cited';
+  }>;
+}
 
 export interface KnowledgeGraphNode {
   id: string;
@@ -29,7 +62,7 @@ export interface KnowledgeGraphNode {
   categoryIds?: string[];
   /** 分类显示名，与 categoryIds 对齐；用于 tooltip/inspector。 */
   categoryNames?: string[];
-  /** 论文标签名；用于 tooltip/inspector 的共同标签说明。 */
+  /** 论文/笔记标签名；用于 tooltip/inspector 的共同标签说明。 */
   tags?: string[];
   /** 主分类 id；用于分类着色与规模聚合。 */
   primaryCategoryId?: string | null;
@@ -37,6 +70,17 @@ export interface KnowledgeGraphNode {
   readingProgress?: number;
   /** 论文节点：RAG 索引聚合状态；非论文节点为 undefined。 */
   ragStatus?: KnowledgeGraphRagStatus;
+  /** Louvain 真实社区发现字段。 */
+  clusterId?: string | null;
+  clusterLabel?: string | null;
+  clusterColor?: string | null;
+  /** 聚合超节点标记与原始分组键（用于双击展开）。 */
+  isAggregatedCluster?: boolean;
+  clusterKey?: string;
+  /** 笔记健康度问题（主图谱笔记视角体检）。 */
+  healthIssues?: GraphNoteHealthIssue[];
+  updatedAt?: number;
+  folderId?: string | null;
   degree?: number;
   /** 论文节点按主分类着色的确定性颜色；无分类为中性灰。 */
   color?: string;
@@ -55,6 +99,10 @@ export interface KnowledgeGraphEdge {
   weight?: number;
   /** 语义边：中心化空间中的原始余弦，用于 tooltip/证据。 */
   similarity?: number;
+  /** 语义边：是否为跨连通分量桥接边（LOD/边预算保底保留）。 */
+  isBridge?: boolean;
+  /** 语义边可解释性依据（共同标签/共同引文/代表主题词）。 */
+  explanation?: KnowledgeGraphEdgeExplanation;
   createdAt?: number;
   updatedAt?: number;
 }
@@ -93,6 +141,8 @@ export interface KnowledgeGraphSnapshot {
     returnedNodes?: number;
     totalEdges?: number;
     returnedEdges?: number;
+    communities?: GraphCommunitySummary[];
+    noteHealth?: GraphNoteHealthSummary;
     graphQuality?: GraphQuality;
   };
 }
@@ -114,6 +164,8 @@ export interface KnowledgeGraphRequest {
   embeddingComponents?: number;
   /** 是否用跨分量桥边连通互近邻图；默认 true。 */
   embeddingBridge?: boolean;
+  /** 互近邻最低中心化余弦门槛（默认 0.15）。 */
+  embeddingMinCenteredCosine?: number;
   /** 旧参数：仅 global-top 使用。 */
   embeddingEdgeLimit?: number;
   /** 旧参数：仅 global-top 使用。 */

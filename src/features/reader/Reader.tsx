@@ -10,10 +10,12 @@ import { getCurrentWindow } from '../../platform/electron/window';
 
 import {
   JUMP_TO_NOTE_ANCHOR_EVENT,
+  OPEN_GLOBAL_QA_SESSION_EVENT,
   OPEN_LIBRARY_PAPER_EVENT,
   OPEN_PREFERENCES_EVENT,
   OPEN_STANDALONE_PDF_EVENT,
   type JumpToNoteAnchorEventDetail,
+  type OpenGlobalQaSessionEventDetail,
   type OpenLibraryPaperEventDetail,
   type OpenPreferencesEventDetail,
 } from '../../app/appEvents';
@@ -1190,17 +1192,30 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
       void openNoteAnchorJump(detail);
     };
+    const handleOpenGlobalQaSessionEvent = (event: Event) => {
+      const detail = (event as CustomEvent<OpenGlobalQaSessionEventDetail>).detail;
+      if (!detail?.sessionId || activeReaderTabId) {
+        return;
+      }
+      const targetPaperId = detail.anchorPaperId || detail.paperIds[0];
+      if (!targetPaperId) {
+        return;
+      }
+      void handleNotePaperClick(targetPaperId);
+    };
 
     window.addEventListener(OPEN_STANDALONE_PDF_EVENT, handleOpenStandalonePdfEvent);
     window.addEventListener(OPEN_LIBRARY_PAPER_EVENT, handleOpenLibraryPaperEvent);
     window.addEventListener(JUMP_TO_NOTE_ANCHOR_EVENT, handleJumpToNoteAnchorEvent);
+    window.addEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleOpenGlobalQaSessionEvent);
 
     return () => {
       window.removeEventListener(OPEN_STANDALONE_PDF_EVENT, handleOpenStandalonePdfEvent);
       window.removeEventListener(OPEN_LIBRARY_PAPER_EVENT, handleOpenLibraryPaperEvent);
       window.removeEventListener(JUMP_TO_NOTE_ANCHOR_EVENT, handleJumpToNoteAnchorEvent);
+      window.removeEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleOpenGlobalQaSessionEvent);
     };
-  }, [handleNotePaperClick, handleOpenStandalonePdf, openNoteAnchorJump]);
+  }, [activeReaderTabId, handleNotePaperClick, handleOpenStandalonePdf, openNoteAnchorJump]);
 
   useEffect(() => {
     if (!workspaceActive) {

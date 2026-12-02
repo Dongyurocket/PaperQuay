@@ -5,6 +5,7 @@
 // curves, LOD budgets, search matching and scale aggregation.
 
 import type {
+  GraphNoteHealthIssue,
   KnowledgeGraphEdge,
   KnowledgeGraphEdgeType,
   KnowledgeGraphNode,
@@ -51,16 +52,17 @@ export const ANNOTATION_EDGE_TYPES: ReadonlySet<KnowledgeGraphEdgeType> = new Se
 export const DIRECTIONAL_EDGE_TYPES: ReadonlySet<KnowledgeGraphEdgeType> = new Set([
   'paper_cites_paper',
   'paper_reference',
+  'note_paper',
   'note_link',
   'custom_relation',
 ]);
 
-const YEAR_BANDS: Array<{ min: number; max: number; color: string }> = [
-  { min: Number.NEGATIVE_INFINITY, max: 2010, color: '#94a3b8' },
-  { min: 2011, max: 2015, color: '#38bdf8' },
-  { min: 2016, max: 2019, color: '#22c55e' },
-  { min: 2020, max: 2022, color: '#f59e0b' },
-  { min: 2023, max: Number.POSITIVE_INFINITY, color: '#ef4444' },
+export const YEAR_BANDS: Array<{ min: number; max: number; color: string }> = [
+  { min: Number.NEGATIVE_INFINITY, max: 2015, color: '#94a3b8' },
+  { min: 2016, max: 2019, color: '#38bdf8' },
+  { min: 2020, max: 2022, color: '#22c55e' },
+  { min: 2023, max: 2024, color: '#f59e0b' },
+  { min: 2025, max: Number.POSITIVE_INFINITY, color: '#ef4444' },
 ];
 
 export const UNKNOWN_YEAR_COLOR = '#64748b';
@@ -94,10 +96,16 @@ export function resolveYearColor(year: string | null | undefined): string {
 }
 
 export function resolveNodeColor(
-  node: Pick<KnowledgeGraphNode, 'type' | 'color' | 'year'>,
+  node: Pick<KnowledgeGraphNode, 'type' | 'color' | 'clusterColor' | 'year'>,
   mode: GraphColorMode,
 ): string {
-  if (mode === 'category' || mode === 'cluster') {
+  if (mode === 'cluster') {
+    return node.type === 'paper'
+      ? node.clusterColor || node.color || UNCATEGORIZED_COLOR
+      : GRAPH_NODE_COLORS[node.type];
+  }
+
+  if (mode === 'category') {
     return node.type === 'paper'
       ? node.color || UNCATEGORIZED_COLOR
       : GRAPH_NODE_COLORS[node.type];
@@ -254,17 +262,19 @@ export function buildGraphElements(
           multiEdge,
           directional: DIRECTIONAL_EDGE_TYPES.has(edge.type),
           annotation: ANNOTATION_EDGE_TYPES.has(edge.type),
+          isBridge: Boolean(edge.isBridge),
         },
       };
     }),
   ];
 }
 
-/** 低缩放 LOD：只显示权重最高的 ratio 部分边；有向边始终保留。 */
+/** 低缩放 LOD：只显示权重最高的 ratio 部分边；有向边与跨分量桥接边始终保留。 */
 export function selectLodVisibleEdgeIds(
-  edges: readonly Pick<KnowledgeGraphEdge, 'id' | 'type' | 'weight'>[],
+  edges: readonly Pick<KnowledgeGraphEdge, 'id' | 'type' | 'weight' | 'isBridge'>[],
   ratio = 0.2,
-): Set<string> {  const clamped = Math.max(0, Math.min(1, Number(ratio)));
+): Set<string> {
+  const clamped = Math.max(0, Math.min(1, Number(ratio)));
   if (clamped >= 1) return new Set(edges.map((edge) => edge.id));
 
   const weights = edges
@@ -275,7 +285,7 @@ export function selectLodVisibleEdgeIds(
   const visible = new Set<string>();
 
   for (const edge of edges) {
-    if (DIRECTIONAL_EDGE_TYPES.has(edge.type) || (Number(edge.weight) || 0) >= cutoff) {
+    if (DIRECTIONAL_EDGE_TYPES.has(edge.type) || edge.isBridge === true || (Number(edge.weight) || 0) >= cutoff) {
       visible.add(edge.id);
     }
   }
@@ -381,12 +391,14 @@ export function aggregateGraphByCategory(
     }
 
     const categoryNode = categoryNodeById.get(key);
-    const supernode = categoryNode
+    const supernode: KnowledgeGraphNode = categoryNode
       ? {
           ...categoryNode,
           subtitle: paperCountLabel(members.length),
           size: Math.min(64, 24 + Math.sqrt(members.length) * 6),
           degree: members.length,
+          isAggregatedCluster: true,
+          clusterKey: key,
         }
       : {
           id: `cluster:${key}`,
@@ -398,6 +410,8 @@ export function aggregateGraphByCategory(
           categoryId: key === UNCATEGORIZED_KEY ? undefined : key,
           size: Math.min(64, 24 + Math.sqrt(members.length) * 6),
           degree: members.length,
+          isAggregatedCluster: true,
+          clusterKey: key,
         };
     supernodeIdByCategory.set(key, supernode.id);
     nodes.push(supernode);
@@ -413,7 +427,14 @@ export function aggregateGraphByCategory(
   // 其他非论文、非分类节点（笔记/标签/引用）在规模模式中不参与，避免重新引入蜘蛛网。
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const edges: KnowledgeGraphEdge[] = [];
-  const supernodePairCounts = new Map<string, { source: string; target: string; count: number; weight: number }>();
+  const supernodePairGroups = new Map<string, {
+    source: string;
+    target: string;
+    type: KnowledgeGraphEdgeType;
+    count: number;
+    weight: number;
+    maxSimilarity: number | null;
+  }>();
 
   const supernodeForPaper = (paperId: string): string | null => {
     const paper = paperById.get(paperId);
@@ -443,13 +464,23 @@ export function aggregateGraphByCategory(
         }
         continue;
       }
-      const key = `${sourceSuper}->${targetSuper}`;
-      const current = supernodePairCounts.get(key);
-      supernodePairCounts.set(key, {
-        source: sourceSuper,
-        target: targetSuper,
+      const directional = DIRECTIONAL_EDGE_TYPES.has(edge.type);
+      const canonicalSource = directional ? sourceSuper : (sourceSuper < targetSuper ? sourceSuper : targetSuper);
+      const canonicalTarget = directional ? targetSuper : (sourceSuper < targetSuper ? targetSuper : sourceSuper);
+      const key = `${edge.type}:${canonicalSource}->${canonicalTarget}`;
+      const current = supernodePairGroups.get(key);
+      const edgeSim = edge.type === 'related_by_embedding' && Number.isFinite(Number(edge.similarity))
+        ? Number(edge.similarity)
+        : null;
+      supernodePairGroups.set(key, {
+        source: canonicalSource,
+        target: canonicalTarget,
+        type: edge.type,
         count: (current?.count ?? 0) + 1,
         weight: Math.max(current?.weight ?? 0, Number(edge.weight) || 0),
+        maxSimilarity: edgeSim !== null
+          ? (current?.maxSimilarity !== null && current?.maxSimilarity !== undefined ? Math.max(current.maxSimilarity, edgeSim) : edgeSim)
+          : (current?.maxSimilarity ?? null),
       });
       continue;
     }
@@ -459,15 +490,17 @@ export function aggregateGraphByCategory(
     if (includedPaperIds.has(edge.source) || includedPaperIds.has(edge.target)) continue;
   }
 
-  for (const [key, group] of supernodePairCounts) {
+  for (const [key, group] of supernodePairGroups) {
     edges.push({
       id: `cluster-edge:${key}`,
       source: group.source,
       target: group.target,
-      type: 'related_by_embedding',
+      type: group.type,
       label: `${group.count} links`,
       weight: group.weight,
-      similarity: group.weight,
+      ...(group.type === 'related_by_embedding' && group.maxSimilarity !== null
+        ? { similarity: group.maxSimilarity }
+        : {}),
     });
   }
 
@@ -502,4 +535,191 @@ export function computeGraphSignature(snapshot: KnowledgeGraphSnapshot, layoutVe
   feed('\u0002');
   for (const id of edgeIds) feed(`${id}\u0001`);
   return `${nodeIds.length}-${edgeIds.length}-${(hash >>> 0).toString(36)}`;
+}
+
+export function resolveAggregatedClusterKey(
+  node: Pick<KnowledgeGraphNode, 'id' | 'categoryId' | 'isAggregatedCluster' | 'clusterKey'> | null | undefined,
+): string | null {
+  if (!node) return null;
+  if (node.clusterKey) return node.clusterKey;
+  if (node.id.startsWith('cluster:')) return node.id.slice('cluster:'.length);
+  if (node.isAggregatedCluster && node.id.startsWith('category:')) {
+    return node.categoryId || node.id.slice('category:'.length);
+  }
+  return null;
+}
+
+export function isLegendTypeButtonDisabled(enabled: boolean, baseCount: number): boolean {
+  return enabled && baseCount === 0;
+}
+
+export function shouldRefreshOnWorkspaceActivate(wasActive: boolean, isActive: boolean): boolean {
+  return !wasActive && isActive;
+}
+
+export function shouldHideEdgesOnViewport(nodeCount: number): boolean {
+  return nodeCount >= 200;
+}
+
+export interface GraphFacetFilters {
+  yearMin?: number | null;
+  yearMax?: number | null;
+  categoryId?: string;
+  tag?: string;
+  readingProgress?: 'all' | 'unread' | 'reading' | 'finished';
+  ragStatus?: string;
+  minSimilarity?: number;
+  communityId?: string;
+}
+
+export const DEFAULT_GRAPH_FACETS: GraphFacetFilters = {
+  yearMin: null,
+  yearMax: null,
+  categoryId: '',
+  tag: '',
+  readingProgress: 'all',
+  ragStatus: '',
+  minSimilarity: 0,
+  communityId: '',
+};
+
+export function hasActivePaperFacets(facets: GraphFacetFilters): boolean {
+  return Boolean(
+    facets.yearMin != null
+    || facets.yearMax != null
+    || facets.categoryId
+    || facets.tag
+    || (facets.readingProgress && facets.readingProgress !== 'all')
+    || facets.ragStatus
+    || facets.communityId,
+  );
+}
+
+export function filterGraphSnapshotByFacets(
+  snapshot: KnowledgeGraphSnapshot,
+  facets: GraphFacetFilters,
+): KnowledgeGraphSnapshot {
+  const paperFacetActive = hasActivePaperFacets(facets);
+  const minSimilarity = Number.isFinite(Number(facets.minSimilarity)) ? Number(facets.minSimilarity) : 0;
+  if (!paperFacetActive && minSimilarity <= 0) {
+    return snapshot;
+  }
+
+  const normalizedTag = (facets.tag ?? '').trim().toLowerCase();
+  const keptPaperIds = new Set<string>();
+
+  for (const node of snapshot.nodes) {
+    if (node.type !== 'paper') continue;
+
+    if (facets.yearMin != null || facets.yearMax != null) {
+      const year = parseYear(node.year);
+      if (year === null) continue;
+      if (facets.yearMin != null && year < facets.yearMin) continue;
+      if (facets.yearMax != null && year > facets.yearMax) continue;
+    }
+    if (facets.categoryId && !(node.categoryIds ?? []).includes(facets.categoryId)) {
+      continue;
+    }
+    if (normalizedTag && !(node.tags ?? []).some((tag) => tag.toLowerCase() === normalizedTag)) {
+      continue;
+    }
+    if (facets.readingProgress && facets.readingProgress !== 'all') {
+      const progress = Number(node.readingProgress) || 0;
+      if (facets.readingProgress === 'unread' && progress > 0) continue;
+      if (facets.readingProgress === 'reading' && (progress <= 0 || progress >= 0.99)) continue;
+      if (facets.readingProgress === 'finished' && progress < 0.99) continue;
+    }
+    if (facets.ragStatus && (node.ragStatus ?? 'none') !== facets.ragStatus) {
+      continue;
+    }
+    if (facets.communityId && node.clusterId !== facets.communityId) {
+      continue;
+    }
+    keptPaperIds.add(node.id);
+  }
+
+  const candidateEdges = snapshot.edges.filter((edge) => {
+    if (minSimilarity > 0 && edge.type === 'related_by_embedding') {
+      if ((Number(edge.similarity) || 0) < minSimilarity) return false;
+    }
+    if (!paperFacetActive) return true;
+    const sourceIsPaper = edge.source.startsWith('paper:');
+    const targetIsPaper = edge.target.startsWith('paper:');
+    if (sourceIsPaper && !keptPaperIds.has(edge.source)) return false;
+    if (targetIsPaper && !keptPaperIds.has(edge.target)) return false;
+    return true;
+  });
+
+  if (!paperFacetActive) {
+    return {
+      ...snapshot,
+      edges: candidateEdges,
+    };
+  }
+
+  const connectedNonPaperIds = new Set<string>();
+  for (const edge of candidateEdges) {
+    if (keptPaperIds.has(edge.source) && !edge.target.startsWith('paper:')) {
+      connectedNonPaperIds.add(edge.target);
+    }
+    if (keptPaperIds.has(edge.target) && !edge.source.startsWith('paper:')) {
+      connectedNonPaperIds.add(edge.source);
+    }
+  }
+
+  const keptNodes = snapshot.nodes.filter((node) => (
+    node.type === 'paper'
+      ? keptPaperIds.has(node.id)
+      : connectedNonPaperIds.has(node.id)
+  ));
+  const keptNodeIds = new Set(keptNodes.map((node) => node.id));
+  const keptEdges = candidateEdges.filter((edge) => (
+    keptNodeIds.has(edge.source) && keptNodeIds.has(edge.target)
+  ));
+
+  return {
+    ...snapshot,
+    nodes: keptNodes,
+    edges: keptEdges,
+  };
+}
+
+export function localizeGraphNodeType(
+  type: KnowledgeGraphNodeType,
+  l: (zh: string, en: string) => string,
+): string {
+  switch (type) {
+    case 'paper':
+      return l('文献', 'Paper');
+    case 'note':
+      return l('笔记', 'Note');
+    case 'tag':
+      return l('标签', 'Tag');
+    case 'category':
+      return l('分类', 'Collection');
+    case 'reference':
+      return l('引用', 'Reference');
+    default:
+      return String(type);
+  }
+}
+
+export function localizeNoteHealthIssue(
+  issue: GraphNoteHealthIssue,
+  l: (zh: string, en: string) => string,
+): string {
+  switch (issue) {
+    case 'orphan':
+      return l('孤立', 'Orphaned');
+    case 'broken-link':
+      return l('断链', 'Broken link');
+    case 'untitled':
+      return l('无标题', 'Untitled');
+    case 'untagged':
+      return l('无标签', 'Untagged');
+    case 'stale':
+      return l('陈旧', 'Stale');
+    default:
+      return String(issue);
+  }
 }

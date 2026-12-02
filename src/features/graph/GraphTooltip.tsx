@@ -4,7 +4,7 @@ import type {
   KnowledgeGraphEdge,
   KnowledgeGraphNode,
 } from '../../types/knowledgeGraph.ts';
-import { GRAPH_EDGE_COLORS } from './graphPresentation.ts';
+import { GRAPH_EDGE_COLORS, localizeGraphNodeType, localizeNoteHealthIssue } from './graphPresentation.ts';
 import type { GraphHoverPayload } from './graphEvents.ts';
 
 export interface GraphTooltipProps {
@@ -35,15 +35,31 @@ export function GraphTooltip(props: GraphTooltipProps) {
         style={{ left, top }}
       >
         <div className="mb-1 flex items-center gap-1.5">
-          <span className="rounded bg-[var(--pq-bg-secondary)] px-1 py-0.5 text-[10px] uppercase text-[var(--pq-text-faint)]">{node.type}</span>
+          <span className="rounded bg-[var(--pq-bg-secondary)] px-1 py-0.5 text-[10px] text-[var(--pq-text-faint)]">
+            {localizeGraphNodeType(node.type, l)}
+          </span>
           <span className="min-w-0 flex-1 truncate font-semibold text-[var(--pq-text)]">{props.displayNodeLabel(node)}</span>
         </div>
         {node.subtitle ? <div className="line-clamp-2">{node.subtitle}</div> : null}
+        {node.clusterLabel ? (
+          <div className="mt-1 flex items-center gap-1 truncate text-[10px] text-[var(--pq-text-muted)]">
+            <span
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{ backgroundColor: node.clusterColor || 'var(--pq-accent)' }}
+            />
+            <span className="truncate">{l('社区', 'Community')}: {node.clusterLabel}</span>
+          </div>
+        ) : null}
         {node.categoryNames?.length ? (
           <div className="mt-1 line-clamp-1 text-[10px] text-[var(--pq-text-muted)]">{node.categoryNames.join(' · ')}</div>
         ) : null}
         {node.tags?.length ? (
           <div className="mt-0.5 line-clamp-1 text-[10px] text-[var(--pq-text-faint)]">#{node.tags.slice(0, 5).join(' #')}</div>
+        ) : null}
+        {node.healthIssues?.length ? (
+          <div className="mt-0.5 line-clamp-1 text-[10px] text-[var(--pq-warning)]">
+            {node.healthIssues.map((issue) => localizeNoteHealthIssue(issue, l)).join(' · ')}
+          </div>
         ) : null}
         <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
           {node.year ? <span>{node.year}</span> : null}
@@ -75,12 +91,36 @@ export function GraphTooltip(props: GraphTooltipProps) {
         </div>
         <div className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-[var(--pq-text-faint)]">
           {Number.isFinite(Number(edge.similarity)) ? (
-            <span>{l('相似度', 'Similarity')} {Number(edge.similarity).toFixed(3)}（{l('中心化', 'centered')}）</span>
+            <span>{l('相似度', 'Similarity')} {Number(edge.similarity).toFixed(3)}{l('（中心化）', ' (centered)')}</span>
           ) : null}
           {Number.isFinite(Number(edge.weight)) ? <span>w {Number(edge.weight).toFixed(2)}</span> : null}
+          {edge.isBridge ? <span className="text-[var(--pq-warning)]">{l('跨主题桥接', 'Bridge')}</span> : null}
           {edge.type === 'paper_cites_paper' ? <span>{l('引用，不代表相似', 'Citation, not similarity')}</span> : null}
           {edge.type === 'related_by_embedding' ? <span>{l('相似，不代表引用', 'Similarity, not citation')}</span> : null}
         </div>
+        {edge.explanation && (
+          edge.explanation.sharedTags?.length
+          || edge.explanation.sharedCategories?.length
+          || edge.explanation.sharedKeywords?.length
+          || edge.explanation.sharedCitations?.length
+        ) ? (
+          <div className="mt-1 line-clamp-2 text-[10px] text-[var(--pq-text-muted)]">
+            {[
+              edge.explanation.sharedTags?.length
+                ? `#${edge.explanation.sharedTags.slice(0, 2).join(' #')}`
+                : '',
+              edge.explanation.sharedCategories?.length
+                ? edge.explanation.sharedCategories.slice(0, 2).join(' / ')
+                : '',
+              edge.explanation.sharedKeywords?.length
+                ? edge.explanation.sharedKeywords.slice(0, 3).join(', ')
+                : '',
+              edge.explanation.sharedCitations?.length
+                ? l(`共引 ${edge.explanation.sharedCitations.length} 篇`, `${edge.explanation.sharedCitations.length} shared citations`)
+                : '',
+            ].filter(Boolean).join(' · ')}
+          </div>
+        ) : null}
       </div>
     );
   }

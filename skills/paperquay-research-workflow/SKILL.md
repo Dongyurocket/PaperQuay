@@ -39,7 +39,7 @@ description: 以 PaperQuay 本地文献库为主线的科研工作流：从方�
 
 ### 4. 串联（顺着引用走）
 
-1. `list_paper_references` 读某篇的参考文献；`inLibrary: true` 的条目直接拿 `paperId` 继续第 2 步，形成引用链。
+1. `list_paper_references` 读某篇的参考文献；`inLibrary: true` 的条目直接拿 `paperId` 继续第 2 步，形成引用链。需要一次查看某篇论文的互引、ABTT 语义近邻、自定义关系与关联笔记时，直接调用 `get_paper_graph_neighbors`。
 2. 需要补文献时，先看库里是否已有（DOI/标题匹配），再决定是否走 `paperquay-zotero-sync` 或外部检索；不要重复下载。
 3. 需要给用户一份可粘贴的书目时用 `export_citations`（`bibtex`/`ris`/`csl-json`），并按返回的 `missingPaperIds` 报告缺失项。
 4. 发现某篇没有索引时报告为「跳过」，不要把它当作「没有相关研究」。

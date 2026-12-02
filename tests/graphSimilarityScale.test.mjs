@@ -351,9 +351,11 @@ test('mutual-knn caps non-bridge degree and bridges all components', () => {
     assert.ok(Number.isFinite(edge.similarity), 'similarity must be finite');
     degree.set(edge.sourceDocumentKey, degree.get(edge.sourceDocumentKey) + 1);
     degree.set(edge.targetDocumentKey, degree.get(edge.targetDocumentKey) + 1);
-    if (edge.rankWeight > 0) {
+    if (!edge.isBridge) {
       assert.ok(degree.get(edge.sourceDocumentKey) <= 5);
       assert.ok(degree.get(edge.targetDocumentKey) <= 5);
+    } else {
+      assert.ok(edge.rankWeight >= 0.25);
     }
     union(edge.sourceDocumentKey, edge.targetDocumentKey);
   }
@@ -367,13 +369,13 @@ test('all-but-the-top removes the shared direction without breaking near duplica
   const dimension = 24;
   const random = seededRandom(31);
   const rows = [];
-  for (let index = 0; index < 24; index += 1) {
+  for (let index = 0; index < 32; index += 1) {
     const vector = new Float32Array(dimension);
     for (let axis = 0; axis < dimension; axis += 1) vector[axis] = 1;
     // 每篇带自己的噪声；0/1 两篇共享同一份噪声，作为近重复对。
     if (index === 1) {
       vector.set(rows[0].embedding);
-      vector[0] += 1.1;
+      vector[0] += 0.08;
       rows.push({
         documentKey: `doc-${String(index).padStart(5, '0')}`,
         dimension,

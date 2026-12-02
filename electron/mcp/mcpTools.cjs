@@ -95,6 +95,72 @@ const TOOLS = [
     },
   },
   {
+    name: 'get_paper_graph_neighbors',
+    description:
+      'Inspect a paper\'s local knowledge-graph neighborhood (read-only): local library citations (both outgoing cites and incoming cited-by matched via inverted index), ABTT-centered semantic similarity neighbors (mutual-kNN), user custom relations, shared co-authors, and linked notes. Gracefully degrades with warnings if the RAG vector database or notes database is unavailable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: {
+          type: 'string',
+          description: 'The unique ID of the paper in PaperQuay.',
+        },
+        includeCitations: {
+          type: 'boolean',
+          description: 'Include local library citations (cites & citedBy). Default true.',
+          default: true,
+        },
+        includeSemantic: {
+          type: 'boolean',
+          description: 'Include ABTT mutual-kNN semantic neighbor papers from paperquay-rag.sqlite. Default true.',
+          default: true,
+        },
+        includeCustomRelations: {
+          type: 'boolean',
+          description: 'Include manually authored custom relations touching this paper. Default true.',
+          default: true,
+        },
+        includeCoAuthors: {
+          type: 'boolean',
+          description: 'Include local papers sharing normalized author names. Default true.',
+          default: true,
+        },
+        includeNotes: {
+          type: 'boolean',
+          description: 'Include notes attached or linked to this paper. Default true.',
+          default: true,
+        },
+        semanticNeighbors: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 20,
+          default: 8,
+          description: 'Mutual-kNN k value (1-20, default 8).',
+        },
+        minCenteredCosine: {
+          type: 'number',
+          minimum: 0,
+          maximum: 0.95,
+          default: 0.15,
+          description: 'Minimum ABTT-centered cosine threshold for semantic edges (default 0.15).',
+        },
+        bridge: {
+          type: 'boolean',
+          default: true,
+          description: 'Include cross-component semantic bridge edges (isBridge). Default true.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 20,
+          description: 'Maximum items returned per neighbor list (1-50, default 20).',
+        },
+      },
+      required: ['paperId'],
+    },
+  },
+  {
     name: 'search_knowledge_base',
     description:
       'Hybrid semantic + full-text search across the PaperQuay RAG knowledge base. Papers excluded from the local RAG index do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword results via reciprocal rank fusion; otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, relevance score, and the retrieval channels that matched each snippet.',
@@ -932,6 +998,7 @@ function createToolHandlers(service) {
     export_citations: (args) => service.exportCitations(args),
     list_annotations: (args) => service.listAnnotations(args),
     get_paper_details: (args) => service.getPaperDetails(args),
+    get_paper_graph_neighbors: (args) => service.getPaperGraphNeighbors(args),
     search_knowledge_base: (args) => service.searchKnowledgeBase(args),
     read_paper_content: (args) => service.readPaperContent(args),
     read_paper_figure: (args) => service.readPaperFigure(args),

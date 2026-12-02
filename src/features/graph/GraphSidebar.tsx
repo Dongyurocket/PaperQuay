@@ -2,6 +2,7 @@
 
 import type { ReactNode } from 'react';
 import {
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Crosshair,
@@ -10,24 +11,36 @@ import {
   FileText,
   Filter,
   GitBranch,
+  HeartPulse,
+  Layers,
   Link2,
   Loader2,
   Maximize2,
+  MessageSquare,
   Network,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   StickyNote,
   X,
 } from 'lucide-react';
 import type {
+  GraphCommunitySummary,
+  GraphNoteHealthIssue,
+  GraphNoteHealthSummary,
   GraphQuality,
   KnowledgeGraphEdgeType,
   KnowledgeGraphNode,
   KnowledgeGraphNodeType,
 } from '../../types/knowledgeGraph.ts';
 import type { LibraryReferenceProgress } from '../../types/library.ts';
-import type { GraphColorMode } from './graphPresentation.ts';
-import { GRAPH_EDGE_COLORS, GRAPH_NODE_COLORS } from './graphPresentation.ts';
+import type { GraphColorMode, GraphFacetFilters } from './graphPresentation.ts';
+import {
+  GRAPH_EDGE_COLORS,
+  GRAPH_NODE_COLORS,
+  localizeGraphNodeType,
+  localizeNoteHealthIssue,
+} from './graphPresentation.ts';
 import type { GraphForceSettings } from './graphLayoutMessages.ts';
 import type {
   GraphLocalLayoutMode,
@@ -175,6 +188,22 @@ export interface GraphSidebarProps {
   onExportPng: () => void;
   onExportJson: () => void;
   canFocusSelected: boolean;
+
+  communities?: GraphCommunitySummary[];
+  facets?: GraphFacetFilters;
+  hasActiveFacets?: boolean;
+  onFacetsChange?: (next: GraphFacetFilters) => void;
+  onResetFacets?: () => void;
+  availableCategories?: Array<{ id: string; label: string }>;
+  availableTags?: string[];
+  onStartClusterQa?: (clusterId: string) => void;
+  onCreateClusterReadingList?: (clusterId: string) => void;
+  onStartLocalQa?: () => void;
+  onCreateLocalReadingList?: () => void;
+  noteHealth?: GraphNoteHealthSummary | null;
+  showNoteHealthStrip?: boolean;
+  activeNoteHealthCategory?: GraphNoteHealthIssue | null;
+  onToggleNoteHealthCategory?: (issue: GraphNoteHealthIssue) => void;
 }
 
 function CollapsiblePanel({
@@ -407,7 +436,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
               label={l('局部深度', 'Local depth')}
               value={props.localDepth}
               min={1}
-              max={5}
+              max={4}
               step={1}
               onChange={props.onLocalDepthChange}
             />
@@ -431,6 +460,274 @@ export function GraphSidebar(props: GraphSidebarProps) {
               {props.localNodeId
                 ? l('双击节点或使用详情卡可更换局部中心。', 'Double-click a node or use the inspector to change the center.')
                 : l('先选择一个节点作为局部中心。', 'Select a node as the local center first.')}
+            </div>
+            {props.localNodeId && (props.onStartLocalQa || props.onCreateLocalReadingList) ? (
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {props.onStartLocalQa ? (
+                  <button
+                    type="button"
+                    onClick={props.onStartLocalQa}
+                    className="pq-button h-7 flex-1 justify-center px-2 text-[11px]"
+                  >
+                    <MessageSquare className="mr-1 h-3 w-3" /> {l('邻域问答', 'Local QA')}
+                  </button>
+                ) : null}
+                {props.onCreateLocalReadingList ? (
+                  <button
+                    type="button"
+                    onClick={props.onCreateLocalReadingList}
+                    className="pq-button h-7 flex-1 justify-center px-2 text-[11px]"
+                  >
+                    <BookOpen className="mr-1 h-3 w-3" /> {l('阅读清单', 'Reading list')}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </CollapsiblePanel>
+        ) : null}
+
+        {props.communities && props.communities.length > 0 ? (
+          <CollapsiblePanel
+            title={l('主题社区', 'Communities')}
+            icon={<Layers className="h-3.5 w-3.5" strokeWidth={1.8} />}
+            summary={String(props.communities.length)}
+            collapsed={Boolean(props.collapsedPanels.communities)}
+            onToggle={() => props.onTogglePanel('communities')}
+          >
+            <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+              {props.communities.map((community) => {
+                const selected = props.facets?.communityId === community.id;
+                return (
+                  <div
+                    key={community.id}
+                    className={cn(
+                      'flex items-center gap-1.5 rounded-[var(--pq-radius-sm)] border px-2 py-1.5 text-[11px]',
+                      selected
+                        ? 'border-[var(--pq-accent)] bg-[var(--pq-accent-bg)] text-[var(--pq-text)]'
+                        : 'border-[var(--pq-border-soft)] bg-[var(--pq-bg-secondary)] text-[var(--pq-text-muted)]',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!props.facets || !props.onFacetsChange) return;
+                        props.onFacetsChange({
+                          ...props.facets,
+                          communityId: selected ? '' : community.id,
+                        });
+                      }}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      title={community.label}
+                    >
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: community.color }}
+                      />
+                      <span className="min-w-0 flex-1 truncate font-medium text-[var(--pq-text)]">
+                        {community.label}
+                      </span>
+                      <span className="shrink-0 tabular-nums text-[10px] text-[var(--pq-text-faint)]">
+                        {community.size}
+                      </span>
+                    </button>
+                    {props.onStartClusterQa ? (
+                      <button
+                        type="button"
+                        onClick={() => props.onStartClusterQa?.(community.id)}
+                        className="pq-icon-button h-6 w-6 shrink-0"
+                        title={l('基于该社区发起跨文献问答', 'Cross-paper QA for cluster')}
+                        aria-label={l('基于该社区发起跨文献问答', 'Cross-paper QA for cluster')}
+                      >
+                        <MessageSquare className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                    {props.onCreateClusterReadingList ? (
+                      <button
+                        type="button"
+                        onClick={() => props.onCreateClusterReadingList?.(community.id)}
+                        className="pq-icon-button h-6 w-6 shrink-0"
+                        title={l('生成社区阅读清单笔记', 'Create cluster reading list')}
+                        aria-label={l('生成社区阅读清单笔记', 'Create cluster reading list')}
+                      >
+                        <BookOpen className="h-3 w-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </CollapsiblePanel>
+        ) : null}
+
+        {props.facets && props.onFacetsChange ? (
+          <CollapsiblePanel
+            title={l('分面筛选', 'Facet Filters')}
+            icon={<SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.8} />}
+            summary={props.hasActiveFacets ? l('已启用', 'Active') : undefined}
+            collapsed={props.collapsedPanels.facets !== false && !props.hasActiveFacets}
+            onToggle={() => props.onTogglePanel('facets')}
+          >
+            <div className="space-y-2 text-[11px]">
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="text-[var(--pq-text-muted)]">
+                  {l('起始年份', 'Year from')}
+                  <input
+                    type="number"
+                    min={1900}
+                    max={2100}
+                    value={props.facets.yearMin ?? ''}
+                    placeholder="2015"
+                    onChange={(event) => {
+                      const raw = event.target.value.trim();
+                      props.onFacetsChange?.({
+                        ...props.facets as GraphFacetFilters,
+                        yearMin: raw ? Number(raw) : null,
+                      });
+                    }}
+                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                  />
+                </label>
+                <label className="text-[var(--pq-text-muted)]">
+                  {l('结束年份', 'Year to')}
+                  <input
+                    type="number"
+                    min={1900}
+                    max={2100}
+                    value={props.facets.yearMax ?? ''}
+                    placeholder="2026"
+                    onChange={(event) => {
+                      const raw = event.target.value.trim();
+                      props.onFacetsChange?.({
+                        ...props.facets as GraphFacetFilters,
+                        yearMax: raw ? Number(raw) : null,
+                      });
+                    }}
+                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                  />
+                </label>
+              </div>
+              <label className="block text-[var(--pq-text-muted)]">
+                {l('分类', 'Collection')}
+                <select
+                  value={props.facets.categoryId ?? ''}
+                  onChange={(event) => props.onFacetsChange?.({
+                    ...props.facets as GraphFacetFilters,
+                    categoryId: event.target.value,
+                  })}
+                  className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                >
+                  <option value="">{l('全部分类', 'All collections')}</option>
+                  {(props.availableCategories ?? []).map((cat) => (
+                    <option key={cat.id} value={cat.id}>{cat.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="block text-[var(--pq-text-muted)]">
+                {l('标签', 'Tag')}
+                <select
+                  value={props.facets.tag ?? ''}
+                  onChange={(event) => props.onFacetsChange?.({
+                    ...props.facets as GraphFacetFilters,
+                    tag: event.target.value,
+                  })}
+                  className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                >
+                  <option value="">{l('全部标签', 'All tags')}</option>
+                  {(props.availableTags ?? []).map((tag) => (
+                    <option key={tag} value={tag}>#{tag}</option>
+                  ))}
+                </select>
+              </label>
+              <div className="grid grid-cols-2 gap-1.5">
+                <label className="text-[var(--pq-text-muted)]">
+                  {l('阅读进度', 'Progress')}
+                  <select
+                    value={props.facets.readingProgress ?? 'all'}
+                    onChange={(event) => props.onFacetsChange?.({
+                      ...props.facets as GraphFacetFilters,
+                      readingProgress: event.target.value as GraphFacetFilters['readingProgress'],
+                    })}
+                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                  >
+                    <option value="all">{l('全部', 'All')}</option>
+                    <option value="unread">{l('未读', 'Unread')}</option>
+                    <option value="reading">{l('在读', 'Reading')}</option>
+                    <option value="finished">{l('已读完', 'Finished')}</option>
+                  </select>
+                </label>
+                <label className="text-[var(--pq-text-muted)]">
+                  {l('RAG 状态', 'RAG status')}
+                  <select
+                    value={props.facets.ragStatus ?? ''}
+                    onChange={(event) => props.onFacetsChange?.({
+                      ...props.facets as GraphFacetFilters,
+                      ragStatus: event.target.value as GraphFacetFilters['ragStatus'],
+                    })}
+                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                  >
+                    <option value="">{l('全部', 'All')}</option>
+                    <option value="ready">{l('已就绪', 'Ready')}</option>
+                    <option value="indexing">{l('索引中', 'Indexing')}</option>
+                    <option value="stale">{l('需更新', 'Stale')}</option>
+                    <option value="failed">{l('失败', 'Failed')}</option>
+                    <option value="none">{l('未索引', 'None')}</option>
+                  </select>
+                </label>
+              </div>
+              <RangeField
+                label={l('语义最低门槛', 'Min similarity')}
+                value={Number((props.facets.minSimilarity ?? 0).toFixed(2))}
+                min={0}
+                max={0.8}
+                step={0.05}
+                onChange={(value) => props.onFacetsChange?.({
+                  ...props.facets as GraphFacetFilters,
+                  minSimilarity: value,
+                })}
+              />
+              {props.hasActiveFacets && props.onResetFacets ? (
+                <button
+                  type="button"
+                  onClick={props.onResetFacets}
+                  className="pq-button h-7 w-full justify-center px-2 text-[11px]"
+                >
+                  {l('清空筛选', 'Reset filters')}
+                </button>
+              ) : null}
+            </div>
+          </CollapsiblePanel>
+        ) : null}
+
+        {props.showNoteHealthStrip && props.noteHealth && props.noteHealth.total > 0 ? (
+          <CollapsiblePanel
+            title={l('笔记体检', 'Note Health')}
+            icon={<HeartPulse className="h-3.5 w-3.5" strokeWidth={1.8} />}
+            summary={String(props.noteHealth.total)}
+            collapsed={Boolean(props.collapsedPanels.noteHealth)}
+            onToggle={() => props.onTogglePanel('noteHealth')}
+          >
+            <div className="flex flex-wrap gap-1.5">
+              {(['orphan', 'broken-link', 'untitled', 'untagged', 'stale'] as GraphNoteHealthIssue[]).map((issue) => {
+                const count = props.noteHealth?.[issue] ?? 0;
+                const active = props.activeNoteHealthCategory === issue;
+                return (
+                  <button
+                    key={issue}
+                    type="button"
+                    disabled={count === 0}
+                    onClick={() => props.onToggleNoteHealthCategory?.(issue)}
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-[var(--pq-radius-sm)] border px-2 py-1 text-[11px] transition disabled:opacity-40',
+                      active
+                        ? 'border-[var(--pq-warning)] bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] font-semibold text-[var(--pq-warning)]'
+                        : 'border-[var(--pq-border)] bg-[var(--pq-surface)] text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
+                    )}
+                  >
+                    <span>{localizeNoteHealthIssue(issue, l)}</span>
+                    <span className="tabular-nums">{count}</span>
+                  </button>
+                );
+              })}
             </div>
           </CollapsiblePanel>
         ) : null}
@@ -666,7 +963,9 @@ export function GraphSidebar(props: GraphSidebarProps) {
                   )}
                 >
                   <span className="min-w-0 truncate">{props.displayNodeLabel(node)}</span>
-                  <span className="shrink-0 text-[11px] uppercase text-[var(--pq-text-faint)]">{node.type}</span>
+                  <span className="shrink-0 text-[11px] text-[var(--pq-text-faint)]">
+                    {localizeGraphNodeType(node.type, l)}
+                  </span>
                 </button>
               )) : (
                 <div className="px-2 py-2 text-[11px] text-[var(--pq-text-faint)]">{l('没有匹配节点', 'No matching nodes')}</div>

@@ -47,6 +47,7 @@
     "electron/preload.cjs",
     "electron/shared/zoteroDomain.cjs",
     "src/shared/blockReparseSanitizer.cjs",
+    "src/shared/graphCommunities.cjs",
     "src/shared/mineruCachePaths.cjs",
     "src/shared/promptVersions.cjs",
     "src/shared/zoteroItemMetadata.cjs",

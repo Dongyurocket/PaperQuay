@@ -2,8 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  BRIDGE_MIN_RANK_WEIGHT,
+  DEFAULT_MUTUAL_MIN_SIMILARITY,
   buildDocumentGeometry,
   listDocumentSimilarities,
+  normalizeVector,
+  resolveAdaptiveGeometryComponents,
 } from '../electron/backend/rag/retrieval.cjs';
 
 // 合成数据：所有向量共享一个强公共方向，两个真实主题各带自己的偏移，
@@ -124,9 +128,11 @@ test('mutual-knn caps degree, removes hubness and bridges components', () => {
     assert.ok(Number.isFinite(edge.similarity));
     degree.set(edge.sourceDocumentKey, degree.get(edge.sourceDocumentKey) + 1);
     degree.set(edge.targetDocumentKey, degree.get(edge.targetDocumentKey) + 1);
-    if (edge.rankWeight > 0) {
+    if (!edge.isBridge) {
       assert.ok(degree.get(edge.sourceDocumentKey) <= 4);
       assert.ok(degree.get(edge.targetDocumentKey) <= 4);
+    } else {
+      assert.ok(edge.rankWeight >= 0.25);
     }
     union(edge.sourceDocumentKey, edge.targetDocumentKey);
   }
@@ -154,7 +160,7 @@ test('mutual-knn clamps k to 1..20 and defaults to the same algorithm', () => {
   const degreeOf = (edges) => {
     const degree = new Map();
     for (const edge of edges) {
-      if (!(edge.rankWeight > 0)) continue;
+      if (edge.isBridge) continue;
       degree.set(edge.sourceDocumentKey, (degree.get(edge.sourceDocumentKey) ?? 0) + 1);
       degree.set(edge.targetDocumentKey, (degree.get(edge.targetDocumentKey) ?? 0) + 1);
     }
@@ -199,4 +205,133 @@ test('bridge=false preserves disconnected components', () => {
 
   assert.equal(components(bridged), 1);
   assert.ok(components(unbridged) > 1, 'disabling bridge must expose genuine topic isolation');
+});
+
+test('ABTT adapts components by N (2,3,4,10,50) and epsilon guards tiny norms without NaN', () => {
+  assert.equal(normalizeVector(new Float64Array([1e-12, -1e-12, 0])), null);
+  assert.equal(resolveAdaptiveGeometryComponents(2), 0);
+  assert.equal(resolveAdaptiveGeometryComponents(3), 0);
+  assert.equal(resolveAdaptiveGeometryComponents(4), 0);
+  assert.equal(resolveAdaptiveGeometryComponents(10), 0);
+  assert.equal(resolveAdaptiveGeometryComponents(12), 1);
+  assert.equal(resolveAdaptiveGeometryComponents(29), 1);
+  assert.equal(resolveAdaptiveGeometryComponents(30), 2);
+  assert.equal(resolveAdaptiveGeometryComponents(50), 2);
+
+  for (const n of [2, 3, 4, 10, 50]) {
+    const dimension = 16;
+    const rows = Array.from({ length: n }, (_, index) => {
+      const vec = new Float32Array(dimension);
+      for (let axis = 0; axis < dimension; axis += 1) {
+        vec[axis] = axis === (index % dimension) ? 1 : (axis === 0 ? 0.5 : 0.02 * ((index + axis) % 5));
+      }
+      return {
+        documentKey: `n${n}-doc-${String(index).padStart(3, '0')}`,
+        dimension,
+        embeddingModelKey: 'adaptive-model',
+        embedding: vec,
+        sourceTypesJson: '["mineru-markdown"]',
+        updatedAt: 2000 + index,
+      };
+    });
+    // Near-identical pair for small-N ABTT testing
+    if (n <= 4) {
+      rows[1].embedding = Float32Array.from(rows[0].embedding);
+    }
+    const db = createMockDb(rows);
+    const geometry = buildDocumentGeometry(db);
+    assert.equal(geometry.documents.length, n);
+    assert.equal(geometry.effectiveComponents, resolveAdaptiveGeometryComponents(n));
+    for (const doc of geometry.documents) {
+      for (let i = 0; i < doc.vector.length; i += 1) {
+        assert.ok(Number.isFinite(doc.vector[i]), `N=${n} geometry must stay finite`);
+      }
+    }
+    const edges = listDocumentSimilarities(db, { strategy: 'mutual-knn', k: 4 });
+    for (const edge of edges) {
+      assert.ok(Number.isFinite(edge.similarity));
+      assert.ok(Number.isFinite(edge.rankWeight));
+      if (edge.isBridge) {
+        assert.ok(edge.rankWeight >= BRIDGE_MIN_RANK_WEIGHT);
+      }
+    }
+  }
+});
+
+test('mutual-knn filters below minCenteredCosine, averages ranks harmonically, and bridges best pair', () => {
+  const dimension = 12;
+  const makeVec = (hotAxis, bias = 0.05) => {
+    const v = new Float32Array(dimension);
+    for (let i = 0; i < dimension; i += 1) v[i] = bias;
+    v[hotAxis] = 2;
+    return v;
+  };
+  // 2 disconnected clusters + orthogonal low-similarity docs
+  const rows = [
+    { documentKey: 'a1', dimension, embeddingModelKey: 'm', embedding: makeVec(0, 0.01), updatedAt: 1 },
+    { documentKey: 'a2', dimension, embeddingModelKey: 'm', embedding: makeVec(0, 0.02), updatedAt: 2 },
+    { documentKey: 'b1', dimension, embeddingModelKey: 'm', embedding: makeVec(1, 0.01), updatedAt: 3 },
+    { documentKey: 'b2', dimension, embeddingModelKey: 'm', embedding: makeVec(1, 0.02), updatedAt: 4 },
+  ];
+  // Strictly high threshold rejects weak cross-cluster noise before bridge connects the two components
+  const db = createMockDb(rows);
+  const strictUnbridged = listDocumentSimilarities(db, {
+    strategy: 'mutual-knn',
+    k: 3,
+    minCenteredCosine: 0.5,
+    bridge: false,
+  });
+  for (const edge of strictUnbridged) {
+    assert.ok(edge.similarity >= 0.5);
+  }
+  assert.equal(DEFAULT_MUTUAL_MIN_SIMILARITY, 0.15);
+
+  const bridged = listDocumentSimilarities(db, {
+    strategy: 'mutual-knn',
+    k: 3,
+    minCenteredCosine: 0.5,
+    bridge: true,
+  });
+  const bridges = bridged.filter((edge) => edge.isBridge);
+  assert.ok(bridges.length >= 1, 'disconnected clusters must be connected by Prim bridge');
+  assert.ok(bridges.every((edge) => edge.rankWeight >= BRIDGE_MIN_RANK_WEIGHT));
+});
+
+test('geometry removes 1200-doc hard cap and uses d<N covariance path + isolated DB/fingerprint cache', () => {
+  const dimension = 8; // d < N covariance branch
+  const count = 1250;
+  const rows = Array.from({ length: count }, (_, index) => {
+    const v = new Float32Array(dimension);
+    const cluster = index % 4;
+    for (let axis = 0; axis < dimension; axis += 1) {
+      v[axis] = (axis === cluster ? 2 : 0.2) + 0.05 * Math.sin(index + axis);
+    }
+    return {
+      documentKey: `scale-${String(index).padStart(4, '0')}`,
+      dimension,
+      embeddingModelKey: 'cov-model',
+      embedding: v,
+      sourceTypesJson: '["mineru-markdown"]',
+      updatedAt: 3000 + index,
+    };
+  });
+
+  const db1 = createMockDb(rows);
+  const geom1 = buildDocumentGeometry(db1);
+  assert.equal(geom1.documents.length, count, 'must not truncate corpus at 1200 documents');
+  assert.equal(geom1.effectiveComponents, 2);
+
+  // Separate DB instance with different document set must never collide in geometry cache
+  const db2 = createMockDb(rows.slice(0, 40));
+  const geom2 = buildDocumentGeometry(db2);
+  assert.equal(geom2.documents.length, 40);
+
+  // Re-reading same mock db with different document keys (same updatedAt max) misses due to fingerprint
+  const modifiedRows = rows.slice(0, 40).map((row, idx) => ({
+    ...row,
+    documentKey: `renamed-${idx}`,
+  }));
+  const db2Changed = createMockDb(modifiedRows);
+  const geom2Changed = buildDocumentGeometry(db2Changed);
+  assert.equal(geom2Changed.documents[0].documentKey, 'renamed-0');
 });
