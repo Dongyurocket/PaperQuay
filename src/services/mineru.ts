@@ -84,8 +84,172 @@ function getRecord(input: unknown): Record<string, unknown> | null {
     : null;
 }
 
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ensp: ' ',
+  emsp: ' ',
+  thinsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  minus: '−',
+  times: '×',
+  divide: '÷',
+  plusmn: '±',
+  le: '≤',
+  ge: '≥',
+  ne: '≠',
+  approx: '≈',
+  deg: '°',
+  micro: 'μ',
+  alpha: 'α',
+  beta: 'β',
+  gamma: 'γ',
+  delta: 'δ',
+  epsilon: 'ε',
+  theta: 'θ',
+  lambda: 'λ',
+  mu: 'μ',
+  pi: 'π',
+  sigma: 'σ',
+  tau: 'τ',
+  phi: 'φ',
+  omega: 'ω',
+  Delta: 'Δ',
+  Sigma: 'Σ',
+  Omega: 'Ω',
+};
+
+function decodeHtmlEntities(input: string): string {
+  if (!input || !input.includes('&')) {
+    return input;
+  }
+
+  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const codePoint = Number.parseInt(entity.slice(2), 16);
+      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : full;
+    }
+    if (entity.startsWith('#')) {
+      const codePoint = Number.parseInt(entity.slice(1), 10);
+      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : full;
+    }
+    return HTML_NAMED_ENTITIES[entity] ?? full;
+  });
+}
+
 function stripHtml(input: string): string {
-  return input.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  return decodeHtmlEntities(
+    input
+      .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/<[^>]*>/g, ' '),
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parsePositiveSpanAttr(attrs: string, name: 'colspan' | 'rowspan'): number {
+  const match = attrs.match(new RegExp(`\\b${name}\\s*=\\s*(?:"(\\d+)"|'(\\d+)'|(\\d+))`, 'i'));
+  const value = Number(match?.[1] ?? match?.[2] ?? match?.[3] ?? 1);
+  if (!Number.isFinite(value) || value < 1) {
+    return 1;
+  }
+  return Math.min(32, Math.floor(value));
+}
+
+function escapeMarkdownTableCell(value: string): string {
+  return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * 将 MinerU 输出的表格 HTML 转换为规范 Markdown 表格：
+ * - 解码 HTML 实体并保留表头与列对齐结构；
+ * - 正确展开 colspan / rowspan 占用网格，避免数值错列；
+ * - 非表格 HTML 安全退化为实体解码后的纯文本。
+ */
+export function htmlTableToMarkdown(input: string): string {
+  const source = typeof input === 'string' ? input.trim() : '';
+  if (!source) {
+    return '';
+  }
+
+  const rowMatches = [...source.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
+  if (rowMatches.length === 0) {
+    return stripHtml(source);
+  }
+
+  const grid: string[][] = [];
+
+  for (let rowIndex = 0; rowIndex < rowMatches.length; rowIndex += 1) {
+    const rowHtml = rowMatches[rowIndex]?.[1] ?? '';
+    const cellMatches = [...rowHtml.matchAll(/<(th|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi)];
+    if (cellMatches.length === 0) {
+      continue;
+    }
+
+    if (!grid[rowIndex]) {
+      grid[rowIndex] = [];
+    }
+    const row = grid[rowIndex];
+    let colCursor = 0;
+
+    for (const cellMatch of cellMatches) {
+      const attrs = cellMatch[2] ?? '';
+      const rawCell = cellMatch[3] ?? '';
+
+      while (row[colCursor] !== undefined) {
+        colCursor += 1;
+      }
+
+      const colspan = parsePositiveSpanAttr(attrs, 'colspan');
+      const rowspan = parsePositiveSpanAttr(attrs, 'rowspan');
+      const cellText = escapeMarkdownTableCell(stripHtml(rawCell));
+
+      for (let r = 0; r < rowspan; r += 1) {
+        const targetRowIndex = rowIndex + r;
+        if (!grid[targetRowIndex]) {
+          grid[targetRowIndex] = [];
+        }
+        for (let c = 0; c < colspan; c += 1) {
+          const targetCol = colCursor + c;
+          if (grid[targetRowIndex][targetCol] === undefined) {
+            // 第一格保留正文；colspan/rowspan 衍生占位格留空（表头跨列保留首格标签，避免重复噪声）。
+            grid[targetRowIndex][targetCol] = r === 0 && c === 0 ? cellText : '';
+          }
+        }
+      }
+
+      colCursor += colspan;
+    }
+  }
+
+  const denseRows = grid.filter((row) => Array.isArray(row) && row.some((cell) => Boolean(cell)));
+  if (denseRows.length === 0) {
+    return stripHtml(source);
+  }
+
+  const columnCount = denseRows.reduce((max, row) => Math.max(max, row.length), 0);
+  if (columnCount <= 0) {
+    return stripHtml(source);
+  }
+
+  const normalizedRows = denseRows.map((row) =>
+    Array.from({ length: columnCount }, (_, colIndex) => row[colIndex] ?? ''),
+  );
+  const formatRow = (cells: string[]) => `| ${cells.join(' | ')} |`;
+  const separator = `| ${Array.from({ length: columnCount }, () => '---').join(' | ')} |`;
+
+  const [headerRow, ...bodyRows] = normalizedRows;
+  const lines = [formatRow(headerRow), separator, ...bodyRows.map(formatRow)];
+  return lines.join('\n');
 }
 
 function removeSpelledMineruTokenNoise(value: string): string {
@@ -904,11 +1068,15 @@ function createMarkdownMineruBlock(markdown: string): MineruBlockBase | null {
   const type = inferMarkdownBlockType(normalizedMarkdown);
 
   if (type === 'title') {
+    const headingMatch = normalizedMarkdown.match(/^(#{1,6})\s+/);
+    const textLevel = headingMatch ? headingMatch[1].length : 1;
+
     return {
       type,
       content: {
         markdown: normalizedMarkdown,
         title_content: stripMarkdownHeading(normalizedMarkdown),
+        text_level: textLevel,
       },
     };
   }
@@ -1161,7 +1329,7 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
     // 图注和表格正文都要进入索引：只有图注时表格正文无法被检索到。
     const caption = extractCaptionFromMineruBlock(block);
     const tableHtml = extractTableHtmlFromMineruBlock(block);
-    const tableText = tableHtml ? stripHtml(tableHtml) : '';
+    const tableText = tableHtml ? htmlTableToMarkdown(tableHtml) : '';
 
     return [caption, tableText].map((value) => value.trim()).filter(Boolean).join('\n\n');
   }
@@ -1174,6 +1342,12 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
       'chart_footnote',
       'caption',
     ]);
+  }
+
+  if (block.type === 'title') {
+    return sanitizeFakeSuperscripts(
+      extractTypedContentText(block, ['title_content', 'text', 'title']),
+    );
   }
 
   if (block.type === 'equation') {

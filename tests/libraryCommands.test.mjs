@@ -453,6 +453,7 @@ test('library queries apply the RAG status filter to pages, ids and totals', asy
     store.save(library);
     store.setPapersRagEnabled(['p-excluded'], false);
 
+    const { MINERU_RAG_EXTRACTOR_VERSION } = require('../src/shared/ragIndexVersions.cjs');
     const ragStore = {
       available: true,
       listIndexStatuses: async () => [{
@@ -460,13 +461,13 @@ test('library queries apply the RAG status filter to pages, ids and totals', asy
         sourceType: 'mineru-markdown',
         status: 'ready',
         embeddingModelKey: 'embedding-a',
-        extractorVersion: 'mineru-chunks-v3',
+        extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
       }, {
         documentKey: 'p-excluded',
         sourceType: 'mineru-markdown',
         status: 'ready',
         embeddingModelKey: 'embedding-a',
-        extractorVersion: 'mineru-chunks-v3',
+        extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
       }, {
         documentKey: 'p-stale',
         sourceType: 'mineru-markdown',
@@ -478,7 +479,7 @@ test('library queries apply the RAG status filter to pages, ids and totals', asy
         sourceType: 'mineru-markdown',
         status: 'pending',
         embeddingModelKey: 'embedding-a',
-        extractorVersion: 'mineru-chunks-v3',
+        extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
       }],
     };
     const commands = createLibraryCommands({ appPaths, store, ragStore });

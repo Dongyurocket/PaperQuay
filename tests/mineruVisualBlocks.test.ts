@@ -138,7 +138,10 @@ test("table with empty table_caption keeps HTML for rendering but never leaks it
 
   assert.equal(extractCaptionFromMineruBlock(block), "");
   assert.equal(extractTableHtmlFromMineruBlock(block), tableHtml);
-  assert.equal(extractTextFromMineruBlock(block), "MTOW 1,013 kg 964 kg");
+  assert.equal(
+    extractTextFromMineruBlock(block),
+    "| MTOW | 1,013 kg | 964 kg |\n| --- | --- | --- |",
+  );
 
   const input = extractTranslatableMarkdownFromMineruBlock(block);
 

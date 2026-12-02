@@ -943,6 +943,63 @@ function createAiCommands(context) {
       return pickChatText(await openAiChat(options, qaMessages(options)));
     },
 
+    async qa_rewrite_query_openai_compatible({ options }) {
+      const question = cleanString(options?.question);
+      if (!question) {
+        return '';
+      }
+      const recentTurns = Array.isArray(options?.recentTurns) ? options.recentTurns.slice(-4) : [];
+      if (recentTurns.length < 2) {
+        return question;
+      }
+      const historyText = recentTurns
+        .map((turn) => `${turn?.role === 'assistant' ? 'Assistant' : 'User'}: ${cleanString(turn?.content).slice(0, 360)}`)
+        .join('\n');
+      const paperTitle = cleanString(options?.paperTitle).slice(0, 200);
+      const userPrompt = [
+        paperTitle ? `Paper: ${paperTitle}` : '',
+        'Recent conversation:',
+        historyText,
+        '',
+        `Follow-up question: ${question}`,
+        'Rewritten standalone search query:',
+      ].filter(Boolean).join('\n');
+
+      const timeoutMs = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
+        ? Math.min(8_000, Math.trunc(options.timeoutMs))
+        : 4_000;
+      const maxOutputTokens = Number.isFinite(options?.maxOutputTokens) && options.maxOutputTokens > 0
+        ? Math.min(200, Math.trunc(options.maxOutputTokens))
+        : 120;
+
+      const rewriteOptions = {
+        ...options,
+        reasoningEffort: undefined,
+        maxOutputTokens,
+        temperature: 0,
+      };
+      const data = await openAiChat(
+        rewriteOptions,
+        [
+          {
+            role: 'system',
+            content:
+              'You rewrite a follow-up question in an academic paper Q&A session into a single concise, self-contained retrieval query. '
+              + 'Resolve pronouns and ellipses using the recent conversation, keep exact technical terms, symbols, equation/table references, and the user language. '
+              + 'Output ONLY the rewritten search query with no explanation or quotes.',
+          },
+          { role: 'user', content: userPrompt },
+        ],
+        {
+          temperature: 0,
+          maxOutputTokens,
+          timeoutMs,
+          maxRetries: 0,
+        },
+      );
+      return cleanString(pickChatText(data)) || question;
+    },
+
     async notes_distill_excerpt_openai_compatible({ options }) {
       const text = notePolishText(options?.text);
       if (!text) {

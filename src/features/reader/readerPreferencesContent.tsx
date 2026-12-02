@@ -1689,6 +1689,15 @@ export function ReaderPreferencesContent({
                 checked={settings.localRagEnabled}
                 onChange={(checked) => onSettingChange('localRagEnabled', checked)}
               />
+              <ToggleRow
+                title={l('多轮追问自动改写检索词', 'Rewrite Follow-up Retrieval Queries')}
+                description={l(
+                  '默认开启。仅在多轮追问较短或含指代词时，结合最近 2 轮问答轻量改写检索词（4 秒超时自动回退原问句）。',
+                  'Enabled by default. Rewrites short or coreferential follow-up questions using the last 2 turns before retrieval (4s timeout falls back silently).',
+                )}
+                checked={settings.qaQueryRewriteEnabled}
+                onChange={(checked) => onSettingChange('qaQueryRewriteEnabled', checked)}
+              />
               <div className="rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs leading-5 text-[var(--pq-text-muted)]">
                 {l(
                   'Embedding 模型请在“AI 模型”分区配置；这里仅控制检索策略和 Top-K 检索块数。',

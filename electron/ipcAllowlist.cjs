@@ -118,6 +118,7 @@ const RENDERER_ALLOWED_COMMANDS = new Set([
   'open_external_url',
   'path_authorization_status',
   'path_exists',
+  'qa_rewrite_query_openai_compatible',
   'paths_exist',
   'pdf_read_metadata_preview',
   'prepare_mineru_cache_dir',

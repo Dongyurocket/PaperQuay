@@ -470,12 +470,13 @@ test('paper nodes carry tags, category names, reading progress and RAG status', 
   try {
     const context = createContext();
     context.appPaths.dataDir = dir;
+    const { MINERU_RAG_EXTRACTOR_VERSION } = require('../src/shared/ragIndexVersions.cjs');
     context.ragStore.listIndexStatuses = () => [{
       documentKey: 'paper-1',
       sourceType: 'mineru-markdown',
       status: 'ready',
       embeddingModelKey: 'embedding-a',
-      extractorVersion: 'mineru-chunks-v3',
+      extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
     }];
     const snapshot = await createKnowledgeGraphSnapshot(context, {});
     const paper = snapshot.nodes.find((node) => node.id === 'paper:paper-1');

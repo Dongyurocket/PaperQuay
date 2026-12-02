@@ -5,7 +5,9 @@ const sqliteVec = require('sqlite-vec');
 const { DatabaseSync } = require('../backend/nodeSqlite.cjs');
 const { embedTexts } = require('../backend/utils.cjs');
 const {
+  applyPerPaperDiversityQuota,
   buildFtsMatchQuery,
+  dedupeCrossSourceByPage,
 } = require('../../src/shared/ragQueryUtils.cjs');
 const {
   buildEmbeddingModelKey,
@@ -767,7 +769,19 @@ class PaperQuayKnowledgeService {
     if (!db) return new Set();
     try {
       if (!getTableColumns(db, 'papers').has('rag_enabled')) return new Set();
-      return new Set(db.prepare('SELECT id FROM papers WHERE rag_enabled = 0').all().map((row) => row.id));
+      const excluded = new Set();
+      for (const row of db.prepare('SELECT id FROM papers WHERE rag_enabled = 0').all()) {
+        const rawId = cleanString(row.id);
+        if (!rawId) continue;
+        excluded.add(rawId);
+        if (rawId.startsWith('native-library:')) {
+          const stripped = rawId.slice('native-library:'.length).trim();
+          if (stripped) excluded.add(stripped);
+        } else {
+          excluded.add(`native-library:${rawId}`);
+        }
+      }
+      return excluded;
     } finally {
       db.close();
     }
@@ -1650,7 +1664,7 @@ class PaperQuayKnowledgeService {
       SELECT embedding_dimension AS dimension, embedding_model_key AS modelKey,
              COUNT(DISTINCT document_key) AS documentCount
       FROM rag_indexes
-      WHERE status = 'ready'
+      WHERE status = 'ready' AND source_type != 'note'
       GROUP BY embedding_dimension, embedding_model_key
     `).all().filter((row) => registered.has(Number(row.dimension)));
 
@@ -1690,7 +1704,7 @@ class PaperQuayKnowledgeService {
     return vector;
   }
 
-  async searchKnowledgeBase({ query, paperId = '', limit = 8, mode = 'auto' } = {}) {
+  async searchKnowledgeBase({ query, paperId = '', limit = 8, mode = 'auto', maxChunksPerPaper } = {}) {
     const cleanQuery = cleanString(query);
     if (!cleanQuery) throw new Error('query is required');
 
@@ -1714,7 +1728,10 @@ class PaperQuayKnowledgeService {
     if (libraryDb) {
       try {
         const rows = libraryDb.prepare('SELECT id, title FROM papers').all();
-        for (const r of rows) paperTitles.set(r.id, r.title);
+        for (const r of rows) {
+          paperTitles.set(r.id, r.title);
+          paperTitles.set(`native-library:${r.id}`, r.title);
+        }
       } finally {
         libraryDb.close();
       }
@@ -1722,19 +1739,19 @@ class PaperQuayKnowledgeService {
 
     try {
       const safeLimit = Math.max(1, Math.min(30, Number(limit) || 8));
-      const candidateLimit = Math.min(100, Math.max(safeLimit, safeLimit * 2));
+      const candidateLimit = Math.min(100, Math.max(safeLimit * 3, 24));
       const hasIndexStatus = getTableColumns(ragDb, 'rag_indexes').has('status');
       const readyMode = hasIndexStatus ? 'exists' : 'none';
       const targetPaperId = cleanString(paperId);
       let excludedPaperIds = this.getExcludedPaperIds();
       const matchQuery = buildFtsMatchQuery(cleanQuery);
-      const channelLimit = wantsHybrid ? candidateLimit : safeLimit;
+      const channelLimit = candidateLimit;
       let warning;
       let embeddingModel;
       let vectorExecuted = false;
 
-      // 1. FTS5 全文搜索（关键词通道）+ 单篇范围精确公式/文献信号补召回。
-      let ftsRows = [];
+      // 1. FTS5 全文搜索（关键词通道）+ 受控精确/短词兜底通道（覆盖单篇与全库作用域）。
+      let ftsOnlyRows = [];
       if (matchQuery) {
         const fts = searchFtsChunks(ragDb, {
           matchQuery,
@@ -1743,21 +1760,22 @@ class PaperQuayKnowledgeService {
           excludedDocumentKeys: excludedPaperIds,
           readyMode,
         });
-        if (fts.status === 'searched') ftsRows = fts.rows;
+        if (fts.status === 'searched') ftsOnlyRows = fts.rows;
       }
 
-      if (targetPaperId && !excludedPaperIds.has(targetPaperId)) {
-        const exactRows = searchExactSignalChunks(ragDb, {
+      let exactRows = [];
+      if (!targetPaperId || !excludedPaperIds.has(targetPaperId)) {
+        exactRows = searchExactSignalChunks(ragDb, {
           queryText: cleanQuery,
-          documentKey: targetPaperId,
+          documentKey: targetPaperId || null,
           limit: channelLimit,
           excludedDocumentKeys: excludedPaperIds,
           readyMode,
         });
-        if (exactRows.length > 0) {
-          ftsRows = mergeRankedRows(exactRows, ftsRows, channelLimit);
-        }
       }
+      const ftsOnlyKeys = new Set(ftsOnlyRows.map(ragResultKey));
+      const exactKeys = new Set(exactRows.map(ragResultKey));
+      let ftsRows = mergeRankedRows(exactRows, ftsOnlyRows, channelLimit);
 
       // 2. 向量通道：查询向量化 + 单条 KNN 查询。
       let vectorRows = [];
@@ -1856,28 +1874,35 @@ class PaperQuayKnowledgeService {
         vectorRows = vectorRows.filter(isReady);
       }
 
-      // 3. 融合排序：向量 + FTS 双通道走共享 RRF。
-      let results = [];
+      // 3. 融合排序：向量 + FTS/exact 双通道走共享 RRF，再统一执行跨源同页去重与单篇多样性配额。
+      const tagChannels = (row, vectorKeySet) => {
+        const key = ragResultKey(row);
+        const channels = [];
+        if (vectorKeySet && vectorKeySet.has(key)) channels.push('vector');
+        if (ftsOnlyKeys.has(key)) channels.push('fts');
+        if (exactKeys.has(key) || row.exactMatched) channels.push('exact');
+        return { ...row, channels: channels.length > 0 ? channels : ['fts'] };
+      };
+
+      let candidateResults = [];
       if (vectorExecuted) {
+        const vectorKeys = new Set(vectorRows.map(ragResultKey));
         if (vectorRows.length > 0 && ftsRows.length > 0) {
-          const fused = rrfFuse(vectorRows, ftsRows).slice(0, safeLimit);
-          const vectorKeys = new Set(vectorRows.map(ragResultKey));
-          const ftsKeys = new Set(ftsRows.map(ragResultKey));
-          results = fused.map((row) => {
-            const key = ragResultKey(row);
-            const channels = [];
-            if (vectorKeys.has(key)) channels.push('vector');
-            if (ftsKeys.has(key)) channels.push('fts');
-            return { ...row, channels };
-          });
+          candidateResults = rrfFuse(vectorRows, ftsRows, { queryText: cleanQuery })
+            .map((row) => tagChannels(row, vectorKeys));
         } else if (vectorRows.length > 0) {
-          results = vectorRows.slice(0, safeLimit).map((row) => ({ ...row, channels: ['vector'] }));
+          candidateResults = vectorRows.map((row) => ({ ...row, channels: ['vector'] }));
         } else {
-          results = ftsRows.slice(0, safeLimit).map((row) => ({ ...row, channels: ['fts'] }));
+          candidateResults = ftsRows.map((row) => tagChannels(row, null));
         }
       } else {
-        results = ftsRows.slice(0, safeLimit).map((row) => ({ ...row, channels: ['fts'] }));
+        candidateResults = ftsRows.map((row) => tagChannels(row, null));
       }
+
+      const dedupedResults = dedupeCrossSourceByPage(candidateResults);
+      let results = targetPaperId
+        ? dedupedResults.slice(0, safeLimit)
+        : applyPerPaperDiversityQuota(dedupedResults, safeLimit, { maxChunksPerPaper });
 
       // 4. 如果 FTS/向量均未命中，使用 LIKE 降级。
       let likeFallbackUsed = false;

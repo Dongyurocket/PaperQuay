@@ -94,12 +94,15 @@ export function buildQaContext(options: {
   rag?: LocalRagResolution | null;
   skippedPaperTitles?: string[];
   scopeMode?: ReaderQaScopeMode;
+  rewrittenQuery?: string;
 }): DocumentChatQaContext {
+  const trimmedRewritten = options.rewrittenQuery?.trim() || undefined;
   if (!options.rag) {
     return {
       origin: options.origin,
       retrievalState: 'disabled',
       ...(options.scopeMode ? { scopeMode: options.scopeMode } : {}),
+      ...(trimmedRewritten ? { rewrittenQuery: trimmedRewritten } : {}),
     };
   }
 
@@ -107,6 +110,7 @@ export function buildQaContext(options: {
     origin: options.origin,
     retrievalState: toQaContextState(options.rag.kind),
     ...(options.scopeMode ? { scopeMode: options.scopeMode } : {}),
+    ...(trimmedRewritten ? { rewrittenQuery: trimmedRewritten } : {}),
     retrievedChunkCount:
       options.rag.kind === 'retrieved' ? options.rag.retrievedChunkCount : undefined,
     indexedChunkCount:
@@ -280,7 +284,13 @@ export function formatQaContextHint(
       ? l('关键词检索失败，已降级到向量检索。', 'Keyword retrieval failed; fell back to vector retrieval.') : '',
     context.partialSources
       ? l('部分来源索引尚未就绪，本次仅检索已就绪来源。', 'Some source indexes were not ready; only ready sources were searched.') : '',
-  ].filter(Boolean).join(' ') : '';
+    context.rewrittenQuery
+      ? l(`已按上文改写检索词：${context.rewrittenQuery}`, `Rewritten retrieval query: ${context.rewrittenQuery}`) : '',
+  ].filter(Boolean).join(' ') : (
+    context.rewrittenQuery
+      ? l(`已按上文改写检索词：${context.rewrittenQuery}`, `Rewritten retrieval query: ${context.rewrittenQuery}`)
+      : ''
+  );
 
   switch (context.retrievalState) {
     case 'retrieved':

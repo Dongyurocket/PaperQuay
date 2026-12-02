@@ -7,8 +7,10 @@
  */
 
 const {
+  computeQueryTermCoverage,
   extractFormulaNumbers,
   extractReferenceNumbers,
+  extractShortCoreTerms,
   extractShortSymbolTokens,
   scoreChunkByExactQuerySignals,
   stripRagQueryTemplateNoise,
@@ -17,14 +19,31 @@ const {
 const DEFAULT_RRF_K = 60;
 const NEIGHBOR_RADIUS = 3;
 const NEIGHBOR_MAX_CHARS = 1600;
+const MAX_VECTOR_KNN_LIMIT = 256;
+const MIN_VECTOR_KNN_LIMIT = 48;
+const MAX_EXACT_LIKE_CANDIDATES = 200;
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
 function toExcludedSet(value) {
-  if (value instanceof Set) return value;
-  return new Set(Array.isArray(value) ? value.map(cleanString).filter(Boolean) : []);
+  const source = value instanceof Set
+    ? [...value]
+    : (Array.isArray(value) ? value : []);
+  const out = new Set();
+  for (const item of source) {
+    const cleaned = cleanString(item);
+    if (!cleaned) continue;
+    out.add(cleaned);
+    if (cleaned.startsWith('native-library:')) {
+      const stripped = cleaned.slice('native-library:'.length).trim();
+      if (stripped) out.add(stripped);
+    } else if (!cleaned.startsWith('note:') && !cleaned.startsWith('standalone:')) {
+      out.add(`native-library:${cleaned}`);
+    }
+  }
+  return out;
 }
 
 function toDocumentKeys(value) {
@@ -37,16 +56,42 @@ function ragResultKey(row) {
   return JSON.stringify([documentKey, row?.sourceType ?? '', row?.chunkId ?? '']);
 }
 
-function rrfFuse(vectorRows, ftsRows, { k = DEFAULT_RRF_K } = {}) {
+function rrfFuse(vectorRows, ftsRows, { k = DEFAULT_RRF_K, queryText = '' } = {}) {
   const normalizedK = Math.max(1, Math.round(Number(k)) || DEFAULT_RRF_K);
   const fused = new Map();
 
   const addRanks = (rows, source) => {
     for (const [index, row] of (Array.isArray(rows) ? rows : []).entries()) {
       const key = ragResultKey(row);
-      const existing = fused.get(key) ?? { ...row, rrfScore: 0, sourceRanks: {} };
+      const existing = fused.get(key) ?? {
+        ...row,
+        rrfScore: 0,
+        sourceRanks: {},
+      };
       existing.rrfScore += 1 / (normalizedK + index + 1);
       existing.sourceRanks[source] = index + 1;
+      if (source === 'vector') {
+        const rawDist = Number.isFinite(Number(row.vectorDistance))
+          ? Number(row.vectorDistance)
+          : Number(row.score);
+        if (Number.isFinite(rawDist)) {
+          existing.vectorDistance = rawDist;
+        }
+        existing.vectorRank = index + 1;
+        if (row.distanceMetric) {
+          existing.distanceMetric = row.distanceMetric;
+        }
+      } else if (source === 'fts') {
+        const rawRank = Number.isFinite(Number(row.ftsRank))
+          ? Number(row.ftsRank)
+          : Number(row.score);
+        if (Number.isFinite(rawRank)) {
+          existing.ftsRank = rawRank;
+        }
+        if (row.exactMatched) {
+          existing.exactMatched = true;
+        }
+      }
       fused.set(key, existing);
     }
   };
@@ -54,13 +99,36 @@ function rrfFuse(vectorRows, ftsRows, { k = DEFAULT_RRF_K } = {}) {
   addRanks(vectorRows, 'vector');
   addRanks(ftsRows, 'fts');
 
+  const trimmedQuery = cleanString(queryText);
+
   return [...fused.values()]
     .sort((left, right) => right.rrfScore - left.rrfScore)
-    .map(({ rrfScore, sourceRanks, ...row }) => ({
-      ...row,
-      // Existing renderers expect lower scores to be more relevant.
-      score: 1 - rrfScore,
-    }));
+    .map(({ rrfScore, sourceRanks: _sourceRanks, ...row }) => {
+      const termCoverage = trimmedQuery
+        ? computeQueryTermCoverage(row.text, trimmedQuery)
+        : row.termCoverage;
+      return {
+        ...row,
+        rrfScore,
+        ...(termCoverage !== null && termCoverage !== undefined ? { termCoverage } : {}),
+        // Existing renderers expect lower scores to be more relevant.
+        score: 1 - rrfScore,
+      };
+    });
+}
+
+function getVectorTableDistanceMetric(db, dimension) {
+  try {
+    const row = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(`rag_vec_${dimension}`);
+    const sql = typeof row?.sql === 'string' ? row.sql.toLowerCase() : '';
+    return sql.includes('distance_metric=cosine') || sql.includes("distance_metric='cosine'")
+      ? 'cosine'
+      : 'l2';
+  } catch {
+    return 'l2';
+  }
 }
 
 function canonicalRow(row) {
@@ -240,11 +308,22 @@ function hasExactQuerySignals(queryText) {
   return (
     extractFormulaNumbers(combined).length > 0 ||
     extractReferenceNumbers(combined).length > 0 ||
-    extractShortSymbolTokens(question || combined).length > 0
+    extractShortSymbolTokens(question || combined).length > 0 ||
+    extractShortCoreTerms(question || combined).length > 0
   );
 }
 
-/** Scoped exact-signal boost (formula/reference/symbol matches). */
+function escapeSqlLikePattern(value) {
+  return String(value).replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/**
+ * 受控精确/短词兜底通道：
+ * - 单篇或小范围（<= 20 篇）保留公式/文献编号/符号全扫；
+ * - `< 3` 字符核心词（如双字中文“模型/误差/收敛”、双字英文缩写 RL/KL/3D）
+ *   通过有界 SQL `LIKE` 预筛 + JS 边界精评覆盖单篇、选定与全库作用域，
+ *   弥补 FTS5 `trigram` 无法召回 `< 3` 字符词条的盲区。
+ */
 function searchExactSignalChunks(db, {
   queryText,
   documentKey = null,
@@ -262,33 +341,73 @@ function searchExactSignalChunks(db, {
     return [];
   }
 
+  const { question, combined } = stripRagQueryTemplateNoise(queryText);
+  const formulaNumbers = extractFormulaNumbers(combined);
+  const referenceNumbers = extractReferenceNumbers(combined);
+  const shortSymbols = extractShortSymbolTokens(question || combined);
+  const shortCoreTerms = extractShortCoreTerms(question || combined);
+  const hasStructuralSignals =
+    formulaNumbers.length > 0 || referenceNumbers.length > 0 || shortSymbols.length > 0;
+
   const scopedKey = cleanString(documentKey);
   const suppliedKeys = toDocumentKeys(documentKeys);
-  const targetKeys = scopedKey && suppliedKeys.length <= 1
+  const boundedScopeKeys = scopedKey && suppliedKeys.length <= 1
     ? [scopedKey]
     : (suppliedKeys.length > 0 && suppliedKeys.length <= 20 ? suppliedKeys : []);
-  if (targetKeys.length === 0) {
+
+  // 全库或超大选定范围下不做无界全表扫描：仅在存在 <3 字符核心词时走有界 SQL LIKE 预筛。
+  const useBoundedScan = boundedScopeKeys.length > 0 && hasStructuralSignals;
+  const useShortTermLike = !useBoundedScan && shortCoreTerms.length > 0;
+
+  if (!useBoundedScan && !useShortTermLike) {
     return [];
   }
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
-  const conditions = ['c.document_key IN (SELECT value FROM json_each(?))'];
-  const params = [JSON.stringify(targetKeys)];
+  const conditions = [];
+  const params = [];
   const join = appendReadyFilter(conditions, params, readyMode, { dimension, modelKey, sourceSignature });
 
-  if (sourceType) {
-    conditions.push('c.source_type = ?');
-    params.push(sourceType);
-  } else if (excludeNotes) {
-    conditions.push("c.source_type != 'note'");
-  }
-  const excluded = toExcludedSet(excludedDocumentKeys);
-  if (excluded.size > 0) {
-    conditions.push("(c.source_type = 'note' OR c.document_key NOT IN (SELECT value FROM json_each(?)))");
-    params.push(JSON.stringify([...excluded]));
+  if (useBoundedScan) {
+    conditions.push('c.document_key IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(boundedScopeKeys));
+    if (sourceType) {
+      conditions.push('c.source_type = ?');
+      params.push(sourceType);
+    } else if (excludeNotes) {
+      conditions.push("c.source_type != 'note'");
+    }
+    const excluded = toExcludedSet(excludedDocumentKeys);
+    if (excluded.size > 0) {
+      conditions.push("(c.source_type = 'note' OR c.document_key NOT IN (SELECT value FROM json_each(?)))");
+      params.push(JSON.stringify([...excluded]));
+    }
+  } else {
+    appendScopeFilter(conditions, params, {
+      documentKey,
+      documentKeys,
+      sourceType,
+      excludedDocumentKeys,
+      excludeNotes,
+    });
+    const likeClauses = [];
+    for (const term of shortCoreTerms.slice(0, 6)) {
+      likeClauses.push("lower(c.text) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeSqlLikePattern(term.toLowerCase())}%`);
+    }
+    if (likeClauses.length === 0) {
+      return [];
+    }
+    conditions.push(`(${likeClauses.join(' OR ')})`);
   }
 
   try {
+    const candidateCap = useShortTermLike
+      ? Math.min(MAX_EXACT_LIKE_CANDIDATES, Math.max(safeLimit * 10, 40))
+      : null;
+    if (candidateCap !== null) {
+      params.push(candidateCap);
+    }
     const rows = db.prepare(`
       SELECT
         c.document_key AS documentKey,
@@ -300,6 +419,7 @@ function searchExactSignalChunks(db, {
       FROM rag_chunks c
       ${join}
       WHERE ${conditions.join(' AND ')}
+      ${candidateCap !== null ? 'LIMIT ?' : ''}
     `).all(...params);
 
     return rows
@@ -315,8 +435,13 @@ function searchExactSignalChunks(db, {
       .filter((row) => row.exactScore > 0)
       .sort((left, right) => right.exactScore - left.exactScore)
       .slice(0, safeLimit)
-      .map(({ exactScore, ...row }) => ({ ...row, score: -100 - exactScore }));
-  } catch {
+      .map(({ exactScore, ...row }) => ({
+        ...row,
+        exactMatched: true,
+        score: -100 - exactScore,
+      }));
+  } catch (error) {
+    console.warn('[paperquay] Exact/short-term retrieval failed:', error?.message || error);
     return [];
   }
 }
@@ -338,9 +463,11 @@ function mergeRankedRows(primaryRows, secondaryRows, limit) {
 }
 
 /**
- * Single KNN query over the sqlite-vec table. `documentKey` constrains the
- * query to one source document; otherwise `documentKeys`/`sourceType` narrow
- * the joined chunk rows.
+ * Single KNN query over the sqlite-vec table.
+ * - 预过滤阶段直接从 `eligibleDocumentKeys` 剔除 `excludedDocumentKeys`，
+ *   并记录精确 `(document_key, source_type)` 合法对避免跨源串模；
+ * - 使用受控过采样上限（不再 `knnLimit = 4096`），先在向量层按距离裁剪，
+ *   再仅对入围 `rowid` 回表读取 `rag_chunks.text`。
  */
 function searchVectorChunks(db, {
   queryVector,
@@ -362,15 +489,14 @@ function searchVectorChunks(db, {
   const scopedKey = cleanString(documentKey);
   const targetKeys = scopedKey ? [] : toDocumentKeys(documentKeys);
   const excluded = toExcludedSet(excludedDocumentKeys);
+  const distanceMetric = getVectorTableDistanceMetric(db, dim);
 
-  // A single global KNN needs a budget large enough to avoid one document
-  // consuming every slot. Count eligible index sources once, then issue one
-  // KNN with `k = limit * sourceCount` (bounded), instead of a query per source.
-  // Eligible partitions are also pushed into the KNN so closer vectors from
-  // another embedding model cannot starve valid results.
-  let knnLimit = safeLimit;
+  // 受控过采样：既为跨源/精确分区校验留出余量，又避免大库拉取 4096 行文本。
+  const knnLimit = Math.min(MAX_VECTOR_KNN_LIMIT, Math.max(safeLimit * 8, MIN_VECTOR_KNN_LIMIT));
   let eligibleDocumentKeys = [];
   let eligibleSourceTypes = [];
+  let eligiblePairs = null;
+
   if (requireReady) {
     const countConditions = ["i.status = 'ready'", 'i.embedding_dimension = ?'];
     const countParams = [dim];
@@ -395,113 +521,141 @@ function searchVectorChunks(db, {
       countConditions.push('i.document_key IN (SELECT value FROM json_each(?))');
       countParams.push(JSON.stringify(targetKeys));
     }
+    if (excluded.size > 0) {
+      countConditions.push("(i.source_type = 'note' OR i.document_key NOT IN (SELECT value FROM json_each(?)))");
+      countParams.push(JSON.stringify([...excluded]));
+    }
     try {
       const sources = db.prepare(`
         SELECT DISTINCT i.document_key AS documentKey, i.source_type AS sourceType
         FROM rag_indexes i
         WHERE ${countConditions.join(' AND ')}
       `).all(...countParams);
+      if (sources.length === 0) {
+        return [];
+      }
+      eligiblePairs = new Set(sources.map((row) => `${row.documentKey}\0${row.sourceType}`));
       eligibleDocumentKeys = [...new Set(sources.map((row) => row.documentKey))];
       eligibleSourceTypes = [...new Set(sources.map((row) => row.sourceType))];
-      // Cover every vector in the eligible scope (bounded) so no source can be
-      // starved by closer vectors from the same eligible partition set.
-      const partitionWhere = [];
-      const partitionParams = [];
-      if (eligibleDocumentKeys.length > 0) {
-        partitionWhere.push('v.document_key IN (SELECT value FROM json_each(?))');
-        partitionParams.push(JSON.stringify(eligibleDocumentKeys));
-      }
-      if (eligibleSourceTypes.length > 0) {
-        partitionWhere.push('v.source_type IN (SELECT value FROM json_each(?))');
-        partitionParams.push(JSON.stringify(eligibleSourceTypes));
-      }
-      const countRow = db.prepare(`
-        SELECT COUNT(*) AS count
-        FROM rag_vec_${dim} v
-        ${partitionWhere.length > 0 ? `WHERE ${partitionWhere.join(' AND ')}` : ''}
-      `).get(...partitionParams);
-      knnLimit = Math.min(4096, Math.max(safeLimit, Number(countRow?.count) || 0));
-    } catch {
-      knnLimit = safeLimit;
+    } catch (error) {
+      console.warn('[paperquay] Vector eligible partition lookup failed:', error?.message || error);
+      return [];
     }
   }
 
-  const conditions = ['v.embedding MATCH ?', 'k = ?'];
-  const params = [toFloat32Array(queryVector), knnLimit];
-  let join = '';
+  const vecConditions = ['v.embedding MATCH ?', 'k = ?'];
+  const vecParams = [toFloat32Array(queryVector), knnLimit];
 
   if (requireReady) {
     if (eligibleDocumentKeys.length === 0) return [];
-    conditions.push('v.document_key IN (SELECT value FROM json_each(?))');
-    params.push(JSON.stringify(eligibleDocumentKeys));
+    vecConditions.push('v.document_key IN (SELECT value FROM json_each(?))');
+    vecParams.push(JSON.stringify(eligibleDocumentKeys));
     if (eligibleSourceTypes.length > 0) {
-      conditions.push('v.source_type IN (SELECT value FROM json_each(?))');
-      params.push(JSON.stringify(eligibleSourceTypes));
+      vecConditions.push('v.source_type IN (SELECT value FROM json_each(?))');
+      vecParams.push(JSON.stringify(eligibleSourceTypes));
     }
-    join = 'JOIN rag_indexes i ON i.document_key = c.document_key AND i.source_type = c.source_type';
-    conditions.push("i.status = 'ready'");
-    conditions.push('i.embedding_dimension = ?');
-    params.push(dim);
-    if (modelKey) {
-      conditions.push('i.embedding_model_key = ?');
-      params.push(modelKey);
+  } else {
+    if (scopedKey) {
+      vecConditions.push('v.document_key = ?');
+      vecParams.push(scopedKey);
+    } else if (targetKeys.length > 0) {
+      vecConditions.push('v.document_key IN (SELECT value FROM json_each(?))');
+      vecParams.push(JSON.stringify(targetKeys));
     }
-    if (sourceSignature) {
-      conditions.push('i.source_signature = ?');
-      params.push(sourceSignature);
+    if (sourceType) {
+      vecConditions.push('v.source_type = ?');
+      vecParams.push(sourceType);
+    } else if (!scopedKey) {
+      vecConditions.push("v.source_type IN ('mineru-markdown', 'pdf-text')");
     }
-  }
-
-  if (scopedKey) {
-    conditions.push('c.document_key = ?');
-    params.push(scopedKey);
-  } else if (targetKeys.length > 0) {
-    conditions.push('c.document_key IN (SELECT value FROM json_each(?))');
-    params.push(JSON.stringify(targetKeys));
-  }
-
-  if (sourceType) {
-    conditions.push('c.source_type = ?');
-    params.push(sourceType);
-  } else if (!scopedKey) {
-    conditions.push("c.source_type IN ('mineru-markdown', 'pdf-text')");
-  }
-
-  if (excluded.size > 0) {
-    conditions.push("(c.source_type = 'note' OR c.document_key NOT IN (SELECT value FROM json_each(?)))");
-    params.push(JSON.stringify([...excluded]));
   }
 
   try {
-    const rows = db.prepare(`
+    // 第一阶段：仅扫 vec0 轻量分区与距离列，不提前回表读 c.text。
+    const vecRows = db.prepare(`
       SELECT
+        v.rowid AS rowId,
+        v.document_key AS documentKey,
+        v.source_type AS sourceType,
+        v.distance
+      FROM rag_vec_${dim} v
+      WHERE ${vecConditions.join(' AND ')}
+      ORDER BY v.distance
+    `).all(...vecParams);
+
+    if (vecRows.length === 0) {
+      return [];
+    }
+
+    const prunedVecRows = [];
+    for (const row of vecRows) {
+      const docKey = cleanString(row.documentKey);
+      const srcType = cleanString(row.sourceType);
+      if (srcType !== 'note' && excluded.has(docKey)) {
+        continue;
+      }
+      if (eligiblePairs && !eligiblePairs.has(`${docKey}\0${srcType}`)) {
+        continue;
+      }
+      prunedVecRows.push({
+        rowId: Number(row.rowId),
+        documentKey: docKey,
+        sourceType: srcType,
+        distance: Number(row.distance) || 0,
+      });
+      // 保留少量冗余以防极少数悬空 rowid，严格受 safeLimit 上界约束。
+      if (prunedVecRows.length >= safeLimit + 4) {
+        break;
+      }
+    }
+
+    if (prunedVecRows.length === 0) {
+      return [];
+    }
+
+    // 第二阶段：仅对裁剪后的少量 rowid 回表读取 chunk 正文与位置元数据。
+    const rowIds = prunedVecRows.map((row) => row.rowId);
+    const chunkRows = db.prepare(`
+      SELECT
+        c.id AS rowId,
         c.document_key AS documentKey,
         c.chunk_id AS chunkId,
         c.source_type AS sourceType,
         c.page_index AS pageIndex,
         c.block_id AS blockId,
-        c.text,
-        v.distance
-      FROM rag_vec_${dim} v
-      JOIN rag_chunks c ON c.id = v.rowid
-      ${join}
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY v.distance
-    `).all(...params);
+        c.text
+      FROM rag_chunks c
+      WHERE c.id IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(rowIds));
 
-    return rows
-      .map((row) => ({
-        documentKey: row.documentKey,
-        chunkId: row.chunkId,
-        sourceType: row.sourceType,
-        pageIndex: row.pageIndex ?? null,
-        blockId: row.blockId ?? null,
-        text: row.text,
-        score: Number(row.distance) || 0,
-      }))
-      .sort((left, right) => left.score - right.score)
-      .slice(0, safeLimit);
-  } catch {
+    const chunkByRowId = new Map(chunkRows.map((row) => [Number(row.rowId), row]));
+    const hydrated = [];
+
+    for (const vecRow of prunedVecRows) {
+      const chunk = chunkByRowId.get(vecRow.rowId);
+      if (!chunk) continue;
+      if (chunk.documentKey !== vecRow.documentKey || chunk.sourceType !== vecRow.sourceType) {
+        continue;
+      }
+      hydrated.push({
+        documentKey: chunk.documentKey,
+        chunkId: chunk.chunkId,
+        sourceType: chunk.sourceType,
+        pageIndex: chunk.pageIndex ?? null,
+        blockId: chunk.blockId ?? null,
+        text: chunk.text,
+        score: vecRow.distance,
+        vectorDistance: vecRow.distance,
+        distanceMetric,
+      });
+      if (hydrated.length >= safeLimit) {
+        break;
+      }
+    }
+
+    return hydrated.sort((left, right) => left.score - right.score);
+  } catch (error) {
+    console.warn('[paperquay] Vector retrieval failed:', error?.message || error);
     return [];
   }
 }
@@ -669,6 +823,7 @@ function assembleNeighborSnippets(db, rows, { radius = NEIGHBOR_RADIUS, maxChars
       source_type AS sourceType,
       chunk_id AS chunkId,
       chunk_index AS chunkIndex,
+      page_index AS pageIndex,
       ${hasGeneration ? 'generation_id' : "''"} AS generationId,
       ${hasSection ? 'section_id' : 'NULL'} AS sectionId
     FROM rag_chunks
@@ -693,20 +848,44 @@ function assembleNeighborSnippets(db, rows, { radius = NEIGHBOR_RADIUS, maxChars
       continue;
     }
 
+    const isPdfPageSection =
+      hit.sourceType === 'pdf-text' &&
+      typeof current.sectionId === 'string' &&
+      /^page:\d+$/.test(current.sectionId);
+    const hitPageIndex =
+      current.pageIndex !== null && current.pageIndex !== undefined && Number.isFinite(Number(current.pageIndex))
+        ? Number(current.pageIndex)
+        : null;
+    const restrictSectionId = hasSection && current.sectionId && !isPdfPageSection
+      ? current.sectionId
+      : null;
+
     let condition = '(document_key = ? AND source_type = ? AND chunk_index BETWEEN ? AND ?';
     const params = [hit.documentKey, hit.sourceType, hitChunkIndex - radius, hitChunkIndex + radius];
     if (hasGeneration) {
       condition += ' AND generation_id = ?';
       params.push(current.generationId ?? '');
     }
-    if (hasSection && current.sectionId) {
+    if (restrictSectionId) {
       condition += ' AND section_id = ?';
-      params.push(current.sectionId);
+      params.push(restrictSectionId);
+    } else if (isPdfPageSection && hitPageIndex !== null) {
+      condition += ' AND (page_index IS NULL OR page_index BETWEEN ? AND ?)';
+      params.push(hitPageIndex - 1, hitPageIndex + 1);
     }
     condition += ')';
     rangeConditions.push(condition);
     rangeParams.push(...params);
-    ranges.set(hit.key, { hitChunkIndex, fallback, documentKey: hit.documentKey, sourceType: hit.sourceType });
+    ranges.set(hit.key, {
+      hitChunkIndex,
+      hitPageIndex,
+      fallback,
+      documentKey: hit.documentKey,
+      sourceType: hit.sourceType,
+      generationId: hasGeneration ? (current.generationId ?? '') : '',
+      sectionId: restrictSectionId,
+      isPdfPageSection,
+    });
   }
 
   if (rangeConditions.length === 0) return output;
@@ -716,22 +895,48 @@ function assembleNeighborSnippets(db, rows, { radius = NEIGHBOR_RADIUS, maxChars
       document_key AS documentKey,
       source_type AS sourceType,
       chunk_index AS chunkIndex,
+      page_index AS pageIndex,
+      ${hasGeneration ? 'generation_id' : "''"} AS generationId,
+      ${hasSection ? 'section_id' : 'NULL'} AS sectionId,
       text
     FROM rag_chunks
     WHERE ${rangeConditions.join(' OR ')}
     ORDER BY document_key, source_type, chunk_index
   `).all(...rangeParams);
 
-  const neighborsBySource = new Map();
+  const neighborsByBucket = new Map();
   for (const row of neighborRows) {
-    const key = JSON.stringify([row.documentKey, row.sourceType]);
-    const bucket = neighborsBySource.get(key) ?? [];
-    bucket.push({ chunkIndex: row.chunkIndex, text: row.text });
-    neighborsBySource.set(key, bucket);
+    const baseBucketKey = JSON.stringify([
+      row.documentKey,
+      row.sourceType,
+      hasGeneration ? (row.generationId ?? '') : '',
+    ]);
+    const bucket = neighborsByBucket.get(baseBucketKey) ?? [];
+    bucket.push({
+      chunkIndex: row.chunkIndex,
+      pageIndex: row.pageIndex === null || row.pageIndex === undefined ? null : Number(row.pageIndex),
+      sectionId: row.sectionId ?? null,
+      text: row.text,
+    });
+    neighborsByBucket.set(baseBucketKey, bucket);
   }
 
   for (const [key, range] of ranges) {
-    const neighbors = neighborsBySource.get(JSON.stringify([range.documentKey, range.sourceType])) ?? [];
+    const baseBucketKey = JSON.stringify([range.documentKey, range.sourceType, range.generationId]);
+    const candidates = neighborsByBucket.get(baseBucketKey) ?? [];
+    // 按 section_id（以及 pdf-text 的 ±1 页窗口）与半径精确过滤，杜绝跨章节串段。
+    const neighbors = candidates.filter((item) => {
+      if (Math.abs(Number(item.chunkIndex) - range.hitChunkIndex) > radius) {
+        return false;
+      }
+      if (range.sectionId) {
+        return item.sectionId === range.sectionId;
+      }
+      if (range.isPdfPageSection && range.hitPageIndex !== null && item.pageIndex !== null) {
+        return Math.abs(item.pageIndex - range.hitPageIndex) <= 1;
+      }
+      return true;
+    });
     output.set(key, pickNeighborText(neighbors, range.hitChunkIndex, range.fallback, maxChars));
   }
 
@@ -740,10 +945,13 @@ function assembleNeighborSnippets(db, rows, { radius = NEIGHBOR_RADIUS, maxChars
 
 module.exports = {
   DEFAULT_RRF_K,
+  MAX_VECTOR_KNN_LIMIT,
+  MIN_VECTOR_KNN_LIMIT,
   ragResultKey,
   rrfFuse,
   canonicalRow,
   getTableColumns,
+  getVectorTableDistanceMetric,
   hasVectorTable,
   toFloat32Array,
   hasExactQuerySignals,

@@ -748,7 +748,11 @@ function indexDocument(db, request) {
       `).run(documentKey, sourceType);
     }
 
-    rebuildDocumentVectors(db, documentKey);
+    // 分批写入期间（pending）或调用方明确交由 finalizeDocumentIndex 收敛时跳过重复重建，
+    // 避免每批次都全量删建 rag_document_vectors。
+    if (nextStatus === 'ready' && request?.deferDocumentVectorRebuild !== true) {
+      rebuildDocumentVectors(db, documentKey);
+    }
   });
 }
 

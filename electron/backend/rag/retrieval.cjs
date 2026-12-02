@@ -1,6 +1,10 @@
 const { cleanString, toError } = require('../utils.cjs');
-const { buildFtsMatchQuery } = require('../../../src/shared/ragQueryUtils.cjs');
 const {
+  buildFtsMatchQuery,
+  computeQueryTermCoverage,
+} = require('../../../src/shared/ragQueryUtils.cjs');
+const {
+  assembleNeighborSnippets,
   ragResultKey,
   rrfFuse,
   searchFtsChunks,
@@ -591,11 +595,6 @@ function retrieveVectorChunks(db, { documentKey, documentKeys, sourceType, query
 }
 
 function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimension, limit, modelKey, sourceSignature, excludedDocumentKeys }, ftsAvailable) {
-  if (!ftsAvailable) {
-    return { rows: [], status: 'unavailable' };
-  }
-
-  const matchQuery = buildFtsMatchQuery(queryText);
   const exactRows = searchExactSignalChunks(db, {
     queryText,
     documentKey,
@@ -609,10 +608,18 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
     sourceSignature,
   });
 
+  if (!ftsAvailable) {
+    return exactRows.length > 0
+      ? { status: 'unavailable', rows: exactRows, ftsRows: [], exactRows }
+      : { rows: [], ftsRows: [], exactRows: [], status: 'unavailable' };
+  }
+
+  const matchQuery = buildFtsMatchQuery(queryText);
+
   if (!matchQuery) {
     return exactRows.length > 0
-      ? { status: 'searched', rows: exactRows }
-      : { rows: [], status: 'not-queried' };
+      ? { status: 'searched', rows: exactRows, ftsRows: [], exactRows }
+      : { rows: [], ftsRows: [], exactRows: [], status: 'not-queried' };
   }
 
   const result = searchFtsChunks(db, {
@@ -630,10 +637,17 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
 
   if (result.status === 'failed') {
     console.warn('[paperquay] FTS retrieval failed; local RAG used vector retrieval only.', toError(result.error));
-    return { rows: [], status: 'failed' };
+    return exactRows.length > 0
+      ? { rows: exactRows, ftsRows: [], exactRows, status: 'failed' }
+      : { rows: [], ftsRows: [], exactRows: [], status: 'failed' };
   }
 
-  return { status: 'searched', rows: mergeRankedRows(exactRows, result.rows, limit) };
+  return {
+    status: 'searched',
+    rows: mergeRankedRows(exactRows, result.rows, limit),
+    ftsRows: result.rows,
+    exactRows,
+  };
 }
 
 function retrieveDocumentChunks(db, request, ftsAvailable) {
@@ -653,6 +667,7 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
   );
   const dimension = validateEmbedding(request?.queryEmbedding);
   const candidateLimit = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(topK, topK * 2));
+  const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
   const vectorRows = retrieveVectorChunks(db, {
     documentKey,
     documentKeys,
@@ -668,7 +683,7 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
     documentKey,
     documentKeys,
     sourceType,
-    queryText: normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 }),
+    queryText,
     dimension,
     limit: candidateLimit,
     modelKey,
@@ -677,16 +692,31 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
   }, ftsAvailable);
 
   const vectorKeys = new Set(vectorRows.map(ragResultKey));
-  const ftsKeys = new Set(fts.rows.map(ragResultKey));
+  const ftsOnlyKeys = new Set((fts.ftsRows ?? []).map(ragResultKey));
+  const exactKeys = new Set((fts.exactRows ?? []).map(ragResultKey));
   const rawResults = fts.rows.length === 0
-    ? vectorRows.slice(0, topK)
-    : rrfFuse(vectorRows, fts.rows).slice(0, topK);
+    ? vectorRows.slice(0, topK).map((row) => {
+      const termCoverage = queryText ? computeQueryTermCoverage(row.text, queryText) : null;
+      return termCoverage !== null ? { ...row, termCoverage } : row;
+    })
+    : rrfFuse(vectorRows, fts.rows, { queryText }).slice(0, topK);
+
+  const snippets = request?.includeNeighborSnippets === true && rawResults.length > 0
+    ? assembleNeighborSnippets(db, rawResults)
+    : null;
+
   const results = rawResults.map((row) => {
     const key = ragResultKey(row);
     const channels = [];
     if (vectorKeys.has(key)) channels.push('vector');
-    if (ftsKeys.has(key)) channels.push('fts');
-    return channels.length > 0 ? { ...row, channels } : row;
+    if (ftsOnlyKeys.has(key)) channels.push('fts');
+    if (exactKeys.has(key) || row.exactMatched) channels.push('exact');
+    const snippet = snippets ? snippets.get(key) : undefined;
+    return {
+      ...row,
+      ...(channels.length > 0 ? { channels } : {}),
+      ...(snippet && snippet !== row.text ? { snippet } : {}),
+    };
   });
   if (request?.includeDiagnostics === true) {
     let indexCoverage;
@@ -809,14 +839,32 @@ function getChunkContext(db, request) {
       )
       .get(documentKey, sourceType, generationId, restrictSection, restrictSection, maxFetchedIndex),
   );
-  const stoppedAtSectionBoundary = Boolean(
-    restrictSection && db.prepare(
+  // 仅当本次请求的 before/after 窗口真实触碰章节边界（同章节内取不满且边界外存在其他章节切片）时置 true。
+  const hitBeforeBoundary = Boolean(
+    restrictSection &&
+    before > 0 &&
+    beforeRows.length < before &&
+    db.prepare(
       `SELECT 1 FROM rag_chunks
        WHERE document_key = ? AND source_type = ? AND generation_id = ?
+         AND chunk_index < ?
          AND (section_id IS NULL OR section_id != ?)
        LIMIT 1`,
-    ).get(documentKey, sourceType, generationId, restrictSection),
+    ).get(documentKey, sourceType, generationId, minFetchedIndex, restrictSection),
   );
+  const hitAfterBoundary = Boolean(
+    restrictSection &&
+    after > 0 &&
+    afterRows.length < after &&
+    db.prepare(
+      `SELECT 1 FROM rag_chunks
+       WHERE document_key = ? AND source_type = ? AND generation_id = ?
+         AND chunk_index > ?
+         AND (section_id IS NULL OR section_id != ?)
+       LIMIT 1`,
+    ).get(documentKey, sourceType, generationId, maxFetchedIndex, restrictSection),
+  );
+  const stoppedAtSectionBoundary = hitBeforeBoundary || hitAfterBoundary;
 
   const toSlice = (row, position) => ({
     chunkId: row.chunk_id,

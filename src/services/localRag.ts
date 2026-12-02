@@ -15,6 +15,10 @@ import {
   mergeHybridSourceRetrievals,
   prepareReaderRagDocument,
 } from '../features/reader/readerRag';
+import {
+  applyPerPaperDiversityQuota,
+  dedupeCrossSourceByPage,
+} from '../shared/ragQueryUtils.cjs';
 export { filterRelevantRetrievals, mergeHybridSourceRetrievals };
 import type { LocalRagResolution, LocalRagResolutionSuccess } from '../features/reader/readerQaContext';
 import { summarizeRagIndexStatuses } from '../features/reader/readerQaContext';
@@ -328,6 +332,7 @@ export async function ensurePreparedSourceIndexed(input: {
           sourceSignature: input.sourceSignature,
           embeddingModelKey,
           generationId: input.sourceSignature,
+          deferDocumentVectorRebuild: true,
           totalChunkCount: input.chunks.length,
           chunks: contiguousReadyChunks.map((chunk) => ({
             ...chunk,
@@ -453,6 +458,9 @@ export async function resolveLocalRag(input: {
   citationIndexOffset?: number;
   /** 多文献范围在 Source 头部输出论文标题/作者/年份。 */
   includePaperHeader?: boolean;
+  /** 预先计算好的查询向量或懒加载复用器（selected 范围跨多篇复用，避免重复远程嵌入）。 */
+  precomputedQueryEmbedding?: number[];
+  resolveQueryEmbedding?: (queryText: string) => Promise<number[]>;
 }): Promise<LocalRagResolution> {
   if (input.signal?.aborted) {
     const error = new Error('RAG resolution aborted');
@@ -654,16 +662,19 @@ export async function resolveLocalRag(input: {
   let queryEmbedding: number[];
   const queryText = buildRagRetrievalQuery(input.question, input.excerptText);
 
-  try {
-    queryEmbedding = await embedRagText(
-      queryText,
-      input.embedding,
-    );
-  } catch (error) {
-    return {
-      kind: 'failed',
-      errorMessage: error instanceof Error ? error.message : String(error),
-    };
+  if (Array.isArray(input.precomputedQueryEmbedding) && input.precomputedQueryEmbedding.length > 0) {
+    queryEmbedding = input.precomputedQueryEmbedding;
+  } else {
+    try {
+      queryEmbedding = input.resolveQueryEmbedding
+        ? await input.resolveQueryEmbedding(queryText)
+        : await embedRagText(queryText, input.embedding);
+    } catch (error) {
+      return {
+        kind: 'failed',
+        errorMessage: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   if (queryEmbedding.length === 0) {
@@ -999,6 +1010,16 @@ export async function resolveScopedLocalRag(input: {
     const skippedDocuments: ScopedRagSkippedDocument[] = [];
     let citationOffset = 0;
 
+    // 循环外懒缓存一次查询向量并在全部所选文献间复用：
+    // 既消除 N 篇重复远程嵌入，又避免无可用来源时提前发起无效嵌入请求。
+    let sharedQueryEmbeddingPromise: Promise<number[]> | null = null;
+    const resolveSharedQueryEmbedding = (queryText: string) => {
+      if (!sharedQueryEmbeddingPromise) {
+        sharedQueryEmbeddingPromise = embedRagText(queryText, input.embedding);
+      }
+      return sharedQueryEmbeddingPromise;
+    };
+
     for (const document of documents) {
       if (input.signal?.aborted) {
         const error = new Error('RAG resolution aborted');
@@ -1019,6 +1040,7 @@ export async function resolveScopedLocalRag(input: {
         tokenBudget: perDocumentBudget,
         citationIndexOffset: citationOffset,
         includePaperHeader: true,
+        resolveQueryEmbedding: resolveSharedQueryEmbedding,
       });
 
       if (resolution.kind !== 'retrieved' || !resolution.documentText.trim()) {
@@ -1130,18 +1152,23 @@ export async function resolveScopedLocalRag(input: {
     return { resolution: { kind: 'empty' }, skippedDocuments: [], consideredPaperIds: readyKeys };
   }
 
+  const candidateTopK = Math.min(30, Math.max(input.settings.localRagTopK * 3, 12));
   const diagnostics = await ragRetrieveDocumentChunksWithDiagnostics({
     documentKeys: readyKeys,
     embeddingModelKey,
     queryEmbedding,
     queryText,
-    topK: input.settings.localRagTopK,
+    topK: candidateTopK,
+    includeNeighborSnippets: true,
   });
-  const merged = filterRelevantRetrievals(
+  const relevant = filterRelevantRetrievals(
     diagnostics.results.slice().sort((left, right) => left.score - right.score),
-    input.settings.localRagTopK,
+    candidateTopK,
     { isRrfScored: diagnostics.ftsHitCount > 0 },
   );
+  // 统一跨源同页去重（mineru-markdown 优先）与单篇多样性配额。
+  const deduped = dedupeCrossSourceByPage(relevant);
+  const merged = applyPerPaperDiversityQuota(deduped, input.settings.localRagTopK);
 
   if (merged.length === 0) {
     return {
