@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   consumePendingGraphFocus,
+  emitOpenGlobalQaSession,
   emitOpenLibraryPaper,
   NOTE_CHANGED_EVENT,
   OPEN_GRAPH_FOCUS_EVENT,
@@ -17,6 +18,9 @@ import {
 } from '../../app/appEvents';
 import { useAppLocale, useLocaleText } from '../../i18n/uiLanguage';
 import { noteDisplayTitle } from '../notes/notesDisplay';
+import { createNote } from '../../services/notes';
+import { upsertQaSession } from '../../services/qaSessions';
+import { parseMarkdownToTiptap } from '../../shared/markdownToTiptap.cjs';
 import {
   createKnowledgeGraphRelation,
   updateKnowledgeGraphRelation,
@@ -35,6 +39,7 @@ import {
 } from '../literature/libraryEvents.ts';
 import { useTabsStore } from '../../stores/useTabsStore';
 import type {
+  GraphNoteHealthIssue,
   KnowledgeGraphEdge,
   KnowledgeGraphEdgeType,
   KnowledgeGraphNode,
@@ -48,20 +53,34 @@ import {
   buildGraphElements,
   computeDegreeByNode,
   computeGraphSignature,
+  DEFAULT_GRAPH_FACETS,
+  filterGraphSnapshotByFacets,
+  hasActivePaperFacets,
   matchGraphNodeIds,
+  resolveAggregatedClusterKey,
   resolveLodRatio,
   selectLodVisibleEdgeIds,
+  shouldHideEdgesOnViewport,
+  shouldRefreshOnWorkspaceActivate,
   type GraphColorMode,
+  type GraphFacetFilters,
 } from './graphPresentation.ts';
 import { buildGraphStyles, degradeStylesForWebgl, resolveGraphTheme } from './graphStyles.ts';
 import {
   applyStoredPositions,
+  cleanupLegacyGraphPositions,
   disposeGraphLayoutClient,
   graphContainerHasSize,
   persistGraphPositions,
   runGraphLayout,
   type LayoutMode,
 } from './graphLayout.ts';
+import {
+  buildGraphGlobalQaSession,
+  buildTopicReadingListNote,
+  collectClusterPaperNodes,
+  collectNeighborhoodPaperNodes,
+} from './graphResearchActions.ts';
 import { attachGraphEvents, type GraphEventHandlers, type GraphHoverPayload } from './graphEvents.ts';
 import {
   DEFAULT_GRAPH_PREFERENCES,
@@ -129,10 +148,10 @@ const GRAPH_PERSPECTIVES = [
   },
   {
     id: 'custom' as GraphPerspective,
-    zh: '自定义/AI',
-    en: 'Custom/AI',
-    descriptionZh: '查看人工添加和 AI 建议后确认的关系。',
-    descriptionEn: 'Inspect manually added and approved AI-suggested relations.',
+    zh: '自定义关系',
+    en: 'Custom',
+    descriptionZh: '查看用户手动添加的跨节点关系。',
+    descriptionEn: 'Inspect manually added relations across papers and notes.',
   },
 ];
 
@@ -282,6 +301,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   const [preferences, setPreferences] = useState<GraphPreferences>(() => loadGraphPreferences());
   const [expandedCategoryIds, setExpandedCategoryIds] = useState<Set<string>>(() => new Set());
+  const [facets, setFacets] = useState<GraphFacetFilters>(() => ({ ...DEFAULT_GRAPH_FACETS }));
+  const [activeNoteHealthCategory, setActiveNoteHealthCategory] = useState<GraphNoteHealthIssue | null>(null);
+  const [actionNotice, setActionNotice] = useState('');
   const [webglSupported, setWebglSupported] = useState(false);
   // renderer 变化会重建 cytoscape 实例；epoch 让元素 effect 在新实例上重放。
   const [cyEpoch, setCyEpoch] = useState(0);
@@ -306,6 +328,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   });
   const [collapsedPanels, setCollapsedPanels] = useState<Record<string, boolean>>({
     localDepth: false,
+    communities: false,
+    facets: true,
+    noteHealth: false,
     nodeTypes: false,
     edgeTypes: false,
     embedding: true,
@@ -314,6 +339,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     customRelations: true,
     graphStats: true,
   });
+
+  useEffect(() => {
+    cleanupLegacyGraphPositions();
+  }, []);
 
   const updatePreferences = useCallback((patch: Partial<GraphPreferences>) => {
     setPreferences((current) => {
@@ -341,9 +370,52 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     }
   }, [openNoteTab]);
 
+  const facetedSnapshot = useMemo<KnowledgeGraphSnapshot | null>(
+    () => (snapshot ? filterGraphSnapshotByFacets(snapshot, facets) : null),
+    [facets, snapshot],
+  );
+
+  const hasActiveFacets = useMemo(
+    () => hasActivePaperFacets(facets) || (Number(facets.minSimilarity) || 0) > 0,
+    [facets],
+  );
+
+  const availableCategories = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of snapshot?.nodes ?? []) {
+      if (node.type === 'category' && node.categoryId) {
+        map.set(node.categoryId, node.label);
+      } else if (node.categoryIds?.length && node.categoryNames?.length) {
+        node.categoryIds.forEach((id, idx) => {
+          const name = node.categoryNames?.[idx];
+          if (id && name && !map.has(id)) map.set(id, name);
+        });
+      }
+    }
+    return [...map.entries()]
+      .map(([id, label]) => ({ id, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [snapshot]);
+
+  const availableTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const node of snapshot?.nodes ?? []) {
+      if (node.type === 'paper') {
+        for (const tag of node.tags ?? []) {
+          const clean = tag.trim();
+          if (clean) counts.set(clean, (counts.get(clean) ?? 0) + 1);
+        }
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 60)
+      .map(([tag]) => tag);
+  }, [snapshot]);
+
   const typeFilteredSnapshot = useMemo<KnowledgeGraphSnapshot | null>(() => {
-    if (!snapshot) return null;
-    const visiblePaperCount = snapshot.nodes.filter(
+    if (!facetedSnapshot) return null;
+    const visiblePaperCount = facetedSnapshot.nodes.filter(
       (node) => node.type === 'paper' && enabledNodeTypes.paper,
     ).length;
     const shouldAggregate = preferences.aggregateEnabled
@@ -352,14 +424,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     // 聚合需要分类节点作为簇标签/成员边；即使“分类”未勾选也临时纳入，
     // 聚合结果只输出超节点 + 展开后的论文节点。
     const allowedNodeIds = new Set(
-      snapshot.nodes
+      facetedSnapshot.nodes
         .filter((node) => enabledNodeTypes[node.type] || (shouldAggregate && node.type === 'category'))
         .map((node) => node.id),
     );
     const filtered: KnowledgeGraphSnapshot = {
-      ...snapshot,
-      nodes: snapshot.nodes.filter((node) => allowedNodeIds.has(node.id)),
-      edges: snapshot.edges.filter((edge) =>
+      ...facetedSnapshot,
+      nodes: facetedSnapshot.nodes.filter((node) => allowedNodeIds.has(node.id)),
+      edges: facetedSnapshot.edges.filter((edge) =>
         enabledEdgeTypes[edge.type]
         && allowedNodeIds.has(edge.source)
         && allowedNodeIds.has(edge.target)),
@@ -373,7 +445,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, [
     enabledEdgeTypes,
     enabledNodeTypes,
-    snapshot,
+    facetedSnapshot,
     preferences.aggregateEnabled,
     preferences.aggregateThreshold,
     expandedCategoryIds,
@@ -385,14 +457,15 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     if (!preferences.edgeBudget || typeFilteredSnapshot.edges.length <= preferences.edgeBudget) {
       return typeFilteredSnapshot;
     }
-    // 边预算：保留权重最高的边，避免 5 万条以外把渲染拖死。
-    const kept = new Set(
-      typeFilteredSnapshot.edges
-        .slice()
-        .sort((left, right) => (Number(right.weight) || 0) - (Number(left.weight) || 0))
-        .slice(0, preferences.edgeBudget)
-        .map((edge) => edge.id),
-    );
+    // 边预算：优先保留桥接边，再保留权重最高的边，避免 5 万条以外把渲染拖死。
+    const sorted = typeFilteredSnapshot.edges
+      .slice()
+      .sort((left, right) => {
+        const bridgeDiff = (right.isBridge ? 1 : 0) - (left.isBridge ? 1 : 0);
+        if (bridgeDiff !== 0) return bridgeDiff;
+        return (Number(right.weight) || 0) - (Number(left.weight) || 0);
+      });
+    const kept = new Set(sorted.slice(0, preferences.edgeBudget).map((edge) => edge.id));
     return { ...typeFilteredSnapshot, edges: typeFilteredSnapshot.edges.filter((edge) => kept.has(edge.id)) };
   }, [typeFilteredSnapshot, preferences.edgeBudget]);
 
@@ -417,6 +490,20 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         .slice(0, 10),
     };
   }, [degreeByNode, displaySnapshot]);
+
+  const baseNodeTypeCounts = useMemo(() => {
+    const counts: Record<KnowledgeGraphNodeType, number> = {
+      paper: 0, note: 0, tag: 0, category: 0, reference: 0,
+    };
+    for (const node of snapshot?.nodes ?? []) counts[node.type] += 1;
+    return counts;
+  }, [snapshot]);
+
+  const baseEdgeTypeCounts = useMemo(() => {
+    const counts = Object.fromEntries(GRAPH_EDGE_TYPE_OPTIONS.map((item) => [item.type, 0])) as Record<KnowledgeGraphEdgeType, number>;
+    for (const edge of snapshot?.edges ?? []) counts[edge.type] += 1;
+    return counts;
+  }, [snapshot]);
 
   const nodeTypeCounts = useMemo(() => {
     const counts: Record<KnowledgeGraphNodeType, number> = {
@@ -505,6 +592,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     };
   }, []);
 
+  const serverSearchQuery = preferences.searchMode === 'filter' ? debouncedSearch : '';
+
   // 载入快照。聚光搜索不请求后端过滤，保留全图；仅“显示匹配”走服务端过滤。
   useEffect(() => {
     if (!workspaceActive) return undefined;
@@ -517,7 +606,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       perfMark('graph:snapshot');
       try {
         const graph = await getKnowledgeGraph({
-          search: preferences.searchMode === 'filter' ? debouncedSearch : '',
+          search: serverSearchQuery,
           localNodeId: layoutMode === 'local' ? localNodeId : '',
           localDepth: layoutMode === 'local' ? localDepth : 0,
           includeEmbeddingEdges: enabledEdgeTypes.related_by_embedding,
@@ -560,8 +649,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     };
   }, [
     workspaceActive,
-    debouncedSearch,
-    preferences.searchMode,
+    serverSearchQuery,
     preferences.aggregateEnabled,
     debouncedEmbeddingNeighbors,
     preferences.embeddingBridge,
@@ -629,6 +717,29 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     });
   }, [debouncedSearch, preferences.searchMode, searchMatchIds]);
 
+  const applyNoteHealthHighlight = useCallback((cy: Core) => {
+    if (!activeNoteHealthCategory) {
+      cy.nodes().removeClass('health-alert health-dim');
+      return;
+    }
+    cy.nodes().forEach((element) => {
+      const nodeType = String(element.data('type') ?? '');
+      const issues = element.data('healthIssues') as GraphNoteHealthIssue[] | undefined;
+      const isAlert = nodeType === 'note' && Array.isArray(issues) && issues.includes(activeNoteHealthCategory);
+      element.toggleClass('health-alert', isAlert);
+      element.toggleClass('health-dim', !isAlert);
+    });
+  }, [activeNoteHealthCategory]);
+
+  const syncLodRef = useRef(syncLod);
+  syncLodRef.current = syncLod;
+  const applySearchHighlightRef = useRef(applySearchHighlight);
+  applySearchHighlightRef.current = applySearchHighlight;
+  const applyNoteHealthHighlightRef = useRef(applyNoteHealthHighlight);
+  applyNoteHealthHighlightRef.current = applyNoteHealthHighlight;
+  const localNodeIdRef = useRef(localNodeId);
+  localNodeIdRef.current = localNodeId;
+
   const layoutSignatureRef = useRef('');
   layoutSignatureRef.current = graphSignature;
   // 元素 effect 只负责画布增量；布局参数走 ref，避免拖动滑杆时重建元素。
@@ -639,6 +750,11 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   useEffect(() => {
     const cy = cyRef.current;
     if (!cy || !displaySnapshot) return;
+
+    const renderer = (cy as unknown as { renderer?: () => { hideEdgesOnViewport?: boolean } }).renderer?.();
+    if (renderer) {
+      renderer.hideEdgesOnViewport = shouldHideEdgesOnViewport(displaySnapshot.nodes.length);
+    }
 
     const elementsStartedAt = performance.now();
     // 快照变化后强制重算 LOD 类，避免同边数但拓扑变化时新边漏加/漏减。
@@ -652,6 +768,11 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     const elementDataById = new Map(
       elements
         .filter((element) => displayNodeIds.has(String(element.data.id)))
+        .map((element) => [String(element.data.id), element.data]),
+    );
+    const edgeDataById = new Map(
+      elements
+        .filter((element) => 'source' in element.data && 'target' in element.data)
         .map((element) => [String(element.data.id), element.data]),
     );
 
@@ -757,10 +878,11 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         if (!nextEdgeIds.has(edgeId)) cy.$id(edgeId).remove();
       }
       for (const edge of displaySnapshot.edges) {
+        const edgeData = edgeDataById.get(edge.id) ?? edge;
         if (!renderedEdgeIdsRef.current.has(edge.id)) {
-          cy.add({ data: edge } as ElementDefinition);
+          cy.add({ data: edgeData } as ElementDefinition);
         } else {
-          cy.$id(edge.id).data(edge);
+          cy.$id(edge.id).data(edgeData);
         }
       }
       for (const node of displaySnapshot.nodes) {
@@ -771,8 +893,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       renderedEdgeIdsRef.current = nextEdgeIds;
     });
 
-    applySearchHighlight(cy);
-    syncLod(cy);
+    applySearchHighlightRef.current(cy);
+    applyNoteHealthHighlightRef.current(cy);
+    syncLodRef.current(cy);
     setPerf((current) => ({
       ...current,
       elementsMs: Math.round(performance.now() - elementsStartedAt),
@@ -785,7 +908,6 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     });
     return () => window.cancelAnimationFrame(frameHandle);
   }, [
-    applySearchHighlight,
     cyEpoch,
     degreeByNode,
     displayNodeLabel,
@@ -794,7 +916,6 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     layoutMode,
     localNodeId,
     preferences.colorBy,
-    syncLod,
   ]);
 
   // 力参数/局部布局变化后防抖重排；不影响元素增量更新。
@@ -836,8 +957,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     const cy = cyRef.current;
     if (!cy) return;
     applySearchHighlight(cy);
+    applyNoteHealthHighlight(cy);
     syncLod(cy);
-  }, [applySearchHighlight, syncLod]);
+  }, [applyNoteHealthHighlight, applySearchHighlight, syncLod]);
 
   useEffect(() => {
     if (!workspaceActive) return;
@@ -848,15 +970,15 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       pendingLayoutRef.current = false;
       void runGraphLayout(cy, {
         mode: renderedLayoutModeRef.current,
-        localLayout: preferences.localLayout,
-        localNodeId,
-        forces: preferences.forces,
+        localLayout: layoutPrefsRef.current.localLayout,
+        localNodeId: localNodeIdRef.current,
+        forces: layoutPrefsRef.current.forces,
         signature: layoutSignatureRef.current,
       });
-    } else if (cy.nodes().length > 0) {
+    } else if (!userAdjustedViewRef.current && cy.nodes().length > 0) {
       cy.fit(undefined, 36);
     }
-  }, [workspaceActive, localNodeId, preferences.forces, preferences.localLayout]);
+  }, [workspaceActive]);
 
   useEffect(() => {
     const cy = cyRef.current;
@@ -1092,6 +1214,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
               : [...current.edges, edge],
           }
         : current);
+      setEnabledEdgeTypes((current) => (current.custom_relation ? current : { ...current, custom_relation: true }));
       setSelectedEdge(edge);
       setSelectedNode(null);
       setRelationDescription('');
@@ -1103,6 +1226,110 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       setRelationWorking(false);
     }
   }, [l, relationDescription, relationLabel]);
+
+  const startCrossPaperQaForNodes = useCallback(async (
+    topicTitle: string,
+    paperNodes: KnowledgeGraphNode[],
+  ) => {
+    setError('');
+    setActionNotice('');
+    const built = buildGraphGlobalQaSession({
+      topicTitle,
+      paperNodes,
+      isEnglish,
+    });
+    if (!built) {
+      setActionNotice(l('当前范围没有可用于跨文献问答的论文节点。', 'No paper nodes available for cross-paper QA in this scope.'));
+      return;
+    }
+    try {
+      await upsertQaSession(built.session);
+      emitOpenGlobalQaSession({
+        sessionId: built.session.id,
+        paperIds: built.paperIds,
+        title: built.session.title,
+        initialPrompt: built.initialPrompt,
+        anchorPaperId: built.paperIds[0],
+      });
+      if (built.truncatedCount > 0) {
+        setActionNotice(l(
+          `已创建跨文献问答会话（纳入前 ${built.paperIds.length} 篇文献，已跳过 ${built.truncatedCount} 篇）。`,
+          `Created cross-paper QA session with first ${built.paperIds.length} papers (${built.truncatedCount} omitted).`,
+        ));
+      }
+    } catch (qaError) {
+      setError(qaError instanceof Error ? qaError.message : String(qaError));
+    }
+  }, [isEnglish, l]);
+
+  const createReadingListForNodes = useCallback(async (
+    topicTitle: string,
+    paperNodes: KnowledgeGraphNode[],
+    summaryText?: string,
+  ) => {
+    setError('');
+    setActionNotice('');
+    const built = buildTopicReadingListNote({
+      topicTitle,
+      paperNodes,
+      isEnglish,
+      summaryText,
+    });
+    if (!built) {
+      setActionNotice(l('当前范围没有可生成阅读清单的论文节点。', 'No paper nodes available to build a reading list.'));
+      return;
+    }
+    try {
+      const contentJson = parseMarkdownToTiptap(built.content) as Record<string, unknown>;
+      const created = await createNote({
+        paperId: 'global-notes',
+        type: 'standalone',
+        pageKind: 'index',
+        title: built.title,
+        content: built.content,
+        contentJson,
+        contentText: built.content,
+        tags: built.tags,
+        linkedPaperIds: built.linkedPaperIds,
+      });
+      openNoteTab(created.id, created.title);
+      setActionNotice(l(
+        `已生成主题阅读清单笔记《${created.title}》。`,
+        `Created reading list note "${created.title}".`,
+      ));
+    } catch (noteError) {
+      setError(noteError instanceof Error ? noteError.message : String(noteError));
+    }
+  }, [isEnglish, l, openNoteTab]);
+
+  const handleStartClusterQa = useCallback((clusterId: string) => {
+    const community = snapshot?.metadata?.communities?.find((item) => item.id === clusterId);
+    const paperNodes = collectClusterPaperNodes(snapshot, clusterId);
+    void startCrossPaperQaForNodes(community?.label || clusterId, paperNodes);
+  }, [snapshot, startCrossPaperQaForNodes]);
+
+  const handleCreateClusterReadingList = useCallback((clusterId: string) => {
+    const community = snapshot?.metadata?.communities?.find((item) => item.id === clusterId);
+    const paperNodes = collectClusterPaperNodes(snapshot, clusterId);
+    const summaryText = community?.keywords?.length
+      ? l(`核心关键词：${community.keywords.join('、')}`, `Keywords: ${community.keywords.join(', ')}`)
+      : undefined;
+    void createReadingListForNodes(community?.label || clusterId, paperNodes, summaryText);
+  }, [createReadingListForNodes, l, snapshot]);
+
+  const handleStartLocalQa = useCallback(() => {
+    const centerNode = localNodeId ? nodeById.get(localNodeId) : null;
+    const topicTitle = centerNode ? displayNodeLabel(centerNode) : l('局部邻域', 'Local neighborhood');
+    const paperNodes = collectNeighborhoodPaperNodes(displaySnapshot ?? snapshot, localNodeId);
+    void startCrossPaperQaForNodes(topicTitle, paperNodes);
+  }, [displayNodeLabel, displaySnapshot, l, localNodeId, nodeById, snapshot, startCrossPaperQaForNodes]);
+
+  const handleCreateLocalReadingList = useCallback(() => {
+    const centerNode = localNodeId ? nodeById.get(localNodeId) : null;
+    const topicTitle = centerNode ? displayNodeLabel(centerNode) : l('局部邻域', 'Local neighborhood');
+    const paperNodes = collectNeighborhoodPaperNodes(displaySnapshot ?? snapshot, localNodeId);
+    void createReadingListForNodes(topicTitle, paperNodes);
+  }, [createReadingListForNodes, displayNodeLabel, displaySnapshot, l, localNodeId, nodeById, snapshot]);
 
   const deleteRelation = useCallback(async (relationId: string) => {
     setRelationWorking(true);
@@ -1224,7 +1451,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       setContextMenu(null);
       cyRef.current?.elements().removeClass('faded focused');
     },
-    onNodeDoubleTap: (node) => focusLocalNode(node),
+    onNodeDoubleTap: (node) => {
+      const clusterKey = resolveAggregatedClusterKey(node);
+      if (clusterKey) {
+        setExpandedCategoryIds((current) => new Set(current).add(clusterKey));
+        return;
+      }
+      focusLocalNode(node);
+    },
     onNodeContextMenu: (node, position) => {
       selectGraphNode(node);
       setContextMenu({ x: position.x, y: position.y, node });
@@ -1303,7 +1537,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       style: styles,
       minZoom: 0.08,
       maxZoom: 2.8,
-      hideEdgesOnViewport: true,
+      hideEdgesOnViewport: false,
       hideLabelsOnViewport: false,
       pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
       ...(rendererMode === 'webgl' ? { webgl: true } : {}),
@@ -1357,9 +1591,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, [rendererMode]);
 
   // 隐藏期间不监听变更；重新激活时主动刷新一次，避免看到旧快照。
-  const wasWorkspaceActiveRef = useRef(false);
+  const wasWorkspaceActiveRef = useRef(workspaceActive);
   useEffect(() => {
-    if (workspaceActive && wasWorkspaceActiveRef.current) {
+    if (shouldRefreshOnWorkspaceActivate(wasWorkspaceActiveRef.current, workspaceActive)) {
       refreshGraph();
     }
     wasWorkspaceActiveRef.current = workspaceActive;
@@ -1418,22 +1652,6 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     };
     window.addEventListener(OPEN_GRAPH_FOCUS_EVENT, handle);
     return () => window.removeEventListener(OPEN_GRAPH_FOCUS_EVENT, handle);
-  }, []);
-
-  // 聚合超节点双击展开。
-  useEffect(() => {
-    const cy = cyRef.current;
-    if (!cy) return undefined;
-    const expand = (event: cytoscape.EventObject) => {
-      const data = event.target.data() as KnowledgeGraphNode;
-      if (!String(data.id).startsWith('cluster:')) return;
-      const key = String(data.id).slice('cluster:'.length);
-      setExpandedCategoryIds((current) => new Set(current).add(key));
-    };
-    cy.on('dbltap', 'node', expand);
-    return () => {
-      cy.off('dbltap', 'node', expand);
-    };
   }, []);
 
   const searchMatchCount = searchMatchIds.size;
@@ -1581,6 +1799,26 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         onExportPng={exportGraphPng}
         onExportJson={exportGraphJson}
         canFocusSelected={Boolean(selectedNode)}
+        communities={snapshot?.metadata?.communities ?? []}
+        facets={facets}
+        hasActiveFacets={hasActiveFacets}
+        onFacetsChange={setFacets}
+        onResetFacets={() => setFacets({ ...DEFAULT_GRAPH_FACETS })}
+        availableCategories={availableCategories}
+        availableTags={availableTags}
+        onStartClusterQa={handleStartClusterQa}
+        onCreateClusterReadingList={handleCreateClusterReadingList}
+        onStartLocalQa={handleStartLocalQa}
+        onCreateLocalReadingList={handleCreateLocalReadingList}
+        noteHealth={snapshot?.metadata?.noteHealth ?? null}
+        showNoteHealthStrip={Boolean(enabledNodeTypes.note || perspective === 'note')}
+        activeNoteHealthCategory={enabledNodeTypes.note ? activeNoteHealthCategory : null}
+        onToggleNoteHealthCategory={(issue) => {
+          if (!enabledNodeTypes.note) {
+            setEnabledNodeTypes((current) => ({ ...current, note: true }));
+          }
+          setActiveNoteHealthCategory((current) => (current === issue ? null : issue));
+        }}
       />
 
       <section className="pq-graph-canvas relative min-w-0 flex-1 bg-[radial-gradient(circle_at_1px_1px,var(--pq-border)_1px,transparent_0)] [background-size:22px_22px]">
@@ -1596,6 +1834,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           edgeTypes={visibleEdgeTypes}
           nodeTypeCounts={nodeTypeCounts}
           edgeTypeCounts={edgeTypeCounts}
+          baseNodeTypeCounts={baseNodeTypeCounts}
+          baseEdgeTypeCounts={baseEdgeTypeCounts}
           enabledNodeTypes={enabledNodeTypes}
           enabledEdgeTypes={enabledEdgeTypes}
           onToggleNodeType={toggleNodeType}
@@ -1689,6 +1929,19 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           </div>
         ) : null}
 
+        {actionNotice && !error ? (
+          <div className="absolute left-4 top-4 z-20 flex max-w-md items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-3 py-2 text-xs text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]">
+            <span className="min-w-0 flex-1">{actionNotice}</span>
+            <button
+              type="button"
+              onClick={() => setActionNotice('')}
+              className="rounded px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)]"
+            >
+              {l('关闭', 'Dismiss')}
+            </button>
+          </div>
+        ) : null}
+
         {!loading && !error && nodeCount === 0 ? (
           <div className="absolute inset-0 flex items-center justify-center">
             <div className="rounded-[var(--pq-radius-sm)] border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface)] px-4 py-8 text-center text-xs leading-5 text-[var(--pq-text-muted)]">
@@ -1736,6 +1989,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           onEdgeEditChange={setEdgeEdit}
           onSaveEdgeEdit={() => void saveEdgeEdit()}
           onFocusEdgeNode={focusGraphNode}
+          onStartClusterQa={handleStartClusterQa}
+          onCreateClusterReadingList={handleCreateClusterReadingList}
         />
       </section>
     </div>

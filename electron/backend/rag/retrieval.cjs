@@ -38,10 +38,61 @@ const MAX_MUTUAL_NEIGHBORS = 20;
 const MAX_MUTUAL_EDGE_LIMIT = 20000;
 const DEFAULT_GEOMETRY_COMPONENTS = 2;
 const MAX_GEOMETRY_COMPONENTS = 3;
-const MAX_GEOMETRY_DOCUMENTS = 1200;
-const DOCUMENT_GEOMETRY_VERSION = 'abtt-d2-mutual-knn-v1';
+const VECTOR_NORM_EPSILON = 1e-9;
+const DEFAULT_MUTUAL_MIN_SIMILARITY = 0.15;
+const BRIDGE_MIN_RANK_WEIGHT = 0.25;
+const DOCUMENT_GEOMETRY_VERSION = 'abtt-adaptive-mutual-knn-v2';
 const documentGeometryCache = new Map();
 const MAX_DOCUMENT_GEOMETRY_CACHE = 6;
+const dbCacheIds = new WeakMap();
+let nextDbCacheId = 1;
+
+function resolveDbCacheId(db) {
+  if (!db || typeof db !== 'object') return 'db:none';
+  let id = dbCacheIds.get(db);
+  if (!id) {
+    id = nextDbCacheId;
+    nextDbCacheId += 1;
+    dbCacheIds.set(db, id);
+  }
+  let location = '';
+  try {
+    if (typeof db.location === 'function') {
+      location = cleanString(db.location());
+    }
+  } catch {
+    location = '';
+  }
+  return location ? `db:${id}:${location}` : `db:${id}`;
+}
+
+function computeDocumentSetFingerprint(documents) {
+  let h1 = 2166136261;
+  let h2 = 33554467;
+  const feed = (value) => {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      h1 ^= code;
+      h1 = Math.imul(h1, 16777619);
+      h2 ^= (code + index) & 0xffff;
+      h2 = Math.imul(h2, 2654435761);
+    }
+  };
+  for (const doc of documents) {
+    feed(`${doc.documentKey}@${Number(doc.updatedAt) || 0}\u0001`);
+  }
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
+function resolveAdaptiveGeometryComponents(documentCount, requestedComponents = DEFAULT_GEOMETRY_COMPONENTS) {
+  const requested = Math.min(
+    MAX_GEOMETRY_COMPONENTS,
+    Math.max(0, normalizeNonNegativeInteger(requestedComponents, DEFAULT_GEOMETRY_COMPONENTS)),
+  );
+  if (documentCount < 12) return 0;
+  if (documentCount < 30) return Math.min(requested, 1);
+  return Math.min(requested, 2);
+}
 
 function vectorNorm(vector) {
   let sum = 0;
@@ -54,7 +105,7 @@ function vectorNorm(vector) {
 
 function normalizeVector(vector) {
   const norm = vectorNorm(vector);
-  if (norm <= 0) return null;
+  if (!Number.isFinite(norm) || norm <= VECTOR_NORM_EPSILON) return null;
   const normalized = new Float64Array(vector.length);
   for (let index = 0; index < vector.length; index += 1) {
     normalized[index] = vector[index] / norm;
@@ -70,6 +121,24 @@ function dotProduct(left, right) {
   return dot;
 }
 
+function canonicalizeDocumentKey(documentKey) {
+  return documentKey.startsWith('native-library:')
+    ? documentKey.slice('native-library:'.length)
+    : documentKey;
+}
+
+function shouldPreferDocumentEntry(candidate, existing) {
+  const candidateHasMineru = candidate.sourceTypes.includes('mineru-markdown');
+  const existingHasMineru = existing.sourceTypes.includes('mineru-markdown');
+  if (candidateHasMineru !== existingHasMineru) return candidateHasMineru;
+
+  const candidateBare = !candidate.documentKey.startsWith('native-library:');
+  const existingBare = !existing.documentKey.startsWith('native-library:');
+  if (candidateBare !== existingBare) return candidateBare;
+
+  return (Number(candidate.updatedAt) || 0) > (Number(existing.updatedAt) || 0);
+}
+
 /**
  * 读取同一 embedding 模型、同一维度的文档向量。
  *
@@ -81,6 +150,7 @@ function readDocumentVectors(db, request = {}) {
     ? new Set(request.documentKeys.map((key) => cleanString(key)).filter(Boolean))
     : null;
   const requestedModelKey = cleanString(request.embeddingModelKey);
+  const dedupeNativePrefix = request.dedupeNativeLibraryPrefix !== false;
   const where = [
     `NOT EXISTS (
       SELECT 1 FROM json_each(rag_document_vectors.source_types_json) WHERE value = 'note'
@@ -125,15 +195,32 @@ function readDocumentVectors(db, request = {}) {
     const groupKey = `${modelKey}\u0000${dimension}`;
     let group = groups.get(groupKey);
     if (!group) {
-      group = { modelKey, dimension, documents: [], maxUpdatedAt: 0 };
+      group = { modelKey, dimension, documents: [], byCanonical: new Map(), maxUpdatedAt: 0 };
       groups.set(groupKey, group);
     }
-    group.documents.push({
+
+    const entry = {
       documentKey,
       vector,
       sourceTypes: parseSourceTypesJson(row.sourceTypesJson),
-    });
-    group.maxUpdatedAt = Math.max(group.maxUpdatedAt, Number(row.updatedAt) || 0);
+      updatedAt: Number(row.updatedAt) || 0,
+    };
+
+    if (dedupeNativePrefix) {
+      const canonical = canonicalizeDocumentKey(documentKey);
+      const existingIndex = group.byCanonical.get(canonical);
+      if (existingIndex !== undefined) {
+        if (shouldPreferDocumentEntry(entry, group.documents[existingIndex])) {
+          group.documents[existingIndex] = entry;
+        }
+      } else {
+        group.byCanonical.set(canonical, group.documents.length);
+        group.documents.push(entry);
+      }
+    } else {
+      group.documents.push(entry);
+    }
+    group.maxUpdatedAt = Math.max(group.maxUpdatedAt, entry.updatedAt);
   }
 
   let selected = null;
@@ -153,12 +240,16 @@ function readDocumentVectors(db, request = {}) {
   }
 
   selected.documents.sort((left, right) => left.documentKey.localeCompare(right.documentKey));
-  return selected;
+  return {
+    documents: selected.documents,
+    modelKey: selected.modelKey,
+    dimension: selected.dimension,
+    maxUpdatedAt: selected.maxUpdatedAt,
+  };
 }
 
 /**
- * 用 Gram 矩阵上的幂迭代求前 D 个主成分。
- * n≈200 << d=4096 时，构造 n×n 矩阵比 d×d 协方差便宜得多。
+ * 用对称矩阵（Gram 或 d×d 协方差）上的幂迭代求前 D 个主成分。
  */
 function topPrincipalComponents(gram, count) {
   const size = Math.sqrt(gram.length) | 0;
@@ -204,7 +295,9 @@ function topPrincipalComponents(gram, count) {
         break;
       }
       for (let index = 0; index < size; index += 1) next[index] /= norm;
+      const convergence = Math.abs(dotProduct(vector, next));
       vector = next;
+      if (convergence > 1 - 1e-10) break;
     }
 
     if (!vector) break;
@@ -228,8 +321,72 @@ function topPrincipalComponents(gram, count) {
 }
 
 /**
- * 文档几何：单位化 → 去均值 → 去前 D 个主成分 → 再单位化。
- * 这是 all-but-the-top 的轻量实现，专门解决平均池化向量的公共方向。
+ * 大样本且高维时走无矩阵幂迭代（O(N·d) 每步），避免构建 N×N 或 d×d 矩阵阻塞 Worker。
+ */
+function topPrincipalComponentsMatrixFree(centered, dimension, count) {
+  const components = [];
+  const validRows = centered.filter(Boolean);
+  if (validRows.length === 0) return components;
+
+  for (let componentIndex = 0; componentIndex < count; componentIndex += 1) {
+    let vector = new Float64Array(dimension);
+    for (let axis = 0; axis < dimension; axis += 1) {
+      vector[axis] = Math.sin((axis + 1) * (componentIndex + 1) * 1.6180339887498949);
+    }
+    if (dimension > componentIndex) vector[componentIndex] += 1;
+
+    const orthogonalize = (candidate) => {
+      for (const previous of components) {
+        const projection = dotProduct(candidate, previous);
+        for (let axis = 0; axis < dimension; axis += 1) {
+          candidate[axis] -= projection * previous[axis];
+        }
+      }
+    };
+
+    orthogonalize(vector);
+    let norm = vectorNorm(vector);
+    if (norm <= 1e-12) break;
+    for (let axis = 0; axis < dimension; axis += 1) vector[axis] /= norm;
+
+    for (let iteration = 0; iteration < 64; iteration += 1) {
+      const next = new Float64Array(dimension);
+      for (const row of validRows) {
+        const weight = dotProduct(row, vector);
+        if (!weight) continue;
+        for (let axis = 0; axis < dimension; axis += 1) {
+          next[axis] += weight * row[axis];
+        }
+      }
+
+      orthogonalize(next);
+      norm = vectorNorm(next);
+      if (norm <= 1e-12) {
+        vector = null;
+        break;
+      }
+      for (let axis = 0; axis < dimension; axis += 1) next[axis] /= norm;
+      const convergence = Math.abs(dotProduct(vector, next));
+      vector = next;
+      if (convergence > 1 - 1e-9) break;
+    }
+
+    if (!vector) break;
+
+    let rayleigh = 0;
+    for (const row of validRows) {
+      const proj = dotProduct(row, vector);
+      rayleigh += proj * proj;
+    }
+    if (!(rayleigh > 1e-9)) break;
+    components.push(vector);
+  }
+
+  return components;
+}
+
+/**
+ * 文档几何：单位化 → 去均值（N>=3）→ 自适应 ABTT 去主成分 → 再单位化（含 1e-9 epsilon 保护）。
  */
 function buildDocumentGeometry(db, request = {}) {
   const source = readDocumentVectors(db, request);
@@ -241,83 +398,115 @@ function buildDocumentGeometry(db, request = {}) {
     };
   }
 
-  // 几何是 O(n²·d)；这里只约束互近邻路径，global-top 仍按旧候选上限处理。
-  if (source.documents.length > MAX_GEOMETRY_DOCUMENTS) {
-    source.documents = source.documents.slice(0, MAX_GEOMETRY_DOCUMENTS);
+  const explicitMaxCandidates = Number.isFinite(Number(request.maxCandidates))
+    ? Math.min(MAX_SIMILARITY_CANDIDATES, Math.max(2, Math.trunc(Number(request.maxCandidates))))
+    : null;
+  if (explicitMaxCandidates !== null && source.documents.length > explicitMaxCandidates) {
+    source.documents = source.documents.slice(0, explicitMaxCandidates);
   }
 
-  const components = Math.min(
-    MAX_GEOMETRY_COMPONENTS,
-    Math.max(0, normalizeNonNegativeInteger(request.components, DEFAULT_GEOMETRY_COMPONENTS)),
-  );
+  const effectiveComponents = resolveAdaptiveGeometryComponents(source.documents.length, request.components);
+  const docFingerprint = computeDocumentSetFingerprint(source.documents);
+  const dbId = resolveDbCacheId(db);
   const cacheKey = [
+    dbId,
     source.modelKey,
     source.dimension,
     source.documents.length,
     source.maxUpdatedAt,
-    components,
+    docFingerprint,
+    effectiveComponents,
   ].join('\u0000');
 
   const cached = documentGeometryCache.get(cacheKey);
   if (cached) return cached;
 
   const normalized = source.documents.map((document) => normalizeVector(document.vector));
-  const mean = new Float64Array(source.dimension);
-  let meanCount = 0;
-  for (const vector of normalized) {
-    if (!vector) continue;
-    for (let index = 0; index < source.dimension; index += 1) mean[index] += vector[index];
-    meanCount += 1;
-  }
-  if (meanCount > 0) {
-    for (let index = 0; index < source.dimension; index += 1) mean[index] /= meanCount;
-  }
+  const validCount = normalized.reduce((sum, vector) => sum + (vector ? 1 : 0), 0);
 
-  const centered = normalized.map((vector) => {
-    if (!vector) return null;
-    const next = new Float64Array(source.dimension);
-    for (let index = 0; index < source.dimension; index += 1) {
-      next[index] = vector[index] - mean[index];
+  let centered;
+  if (validCount <= 2) {
+    // N <= 2 时减均值会让两篇相似论文严格反向（cosine = -1），直接保留单位化向量。
+    centered = normalized.map((vector) => (vector ? new Float64Array(vector) : null));
+  } else {
+    const mean = new Float64Array(source.dimension);
+    for (const vector of normalized) {
+      if (!vector) continue;
+      for (let index = 0; index < source.dimension; index += 1) mean[index] += vector[index];
     }
-    return next;
-  });
+    for (let index = 0; index < source.dimension; index += 1) mean[index] /= validCount;
+
+    centered = normalized.map((vector) => {
+      if (!vector) return null;
+      const next = new Float64Array(source.dimension);
+      for (let index = 0; index < source.dimension; index += 1) {
+        next[index] = vector[index] - mean[index];
+      }
+      return next;
+    });
+  }
 
   let principalComponents = [];
-  if (components > 0) {
+  if (effectiveComponents > 0) {
     const size = centered.length;
-    const gram = new Float64Array(size * size);
-    for (let row = 0; row < size; row += 1) {
-      if (!centered[row]) continue;
-      for (let column = row; column < size; column += 1) {
-        if (!centered[column]) continue;
-        const value = dotProduct(centered[row], centered[column]);
-        gram[row * size + column] = value;
-        gram[column * size + row] = value;
+    if (size <= source.dimension && size <= 400) {
+      const gram = new Float64Array(size * size);
+      for (let row = 0; row < size; row += 1) {
+        if (!centered[row]) continue;
+        for (let column = row; column < size; column += 1) {
+          if (!centered[column]) continue;
+          const value = dotProduct(centered[row], centered[column]);
+          gram[row * size + column] = value;
+          gram[column * size + row] = value;
+        }
       }
-    }
-    // Gram 的特征向量是「文档权重」；真正的特征空间方向是中心化文档的线性组合。
-    principalComponents = topPrincipalComponents(gram, components)
-      .map((weights) => {
-        const direction = new Float64Array(source.dimension);
-        for (let row = 0; row < weights.length; row += 1) {
-          const weight = weights[row];
-          if (!weight || !centered[row]) continue;
-          for (let axis = 0; axis < source.dimension; axis += 1) {
-            direction[axis] += weight * centered[row][axis];
+      principalComponents = topPrincipalComponents(gram, effectiveComponents)
+        .map((weights) => {
+          const direction = new Float64Array(source.dimension);
+          for (let row = 0; row < weights.length; row += 1) {
+            const weight = weights[row];
+            if (!weight || !centered[row]) continue;
+            for (let axis = 0; axis < source.dimension; axis += 1) {
+              direction[axis] += weight * centered[row][axis];
+            }
+          }
+          return normalizeVector(direction);
+        })
+        .filter(Boolean);
+    } else if (source.dimension < size && source.dimension <= 512) {
+      const dim = source.dimension;
+      const covariance = new Float64Array(dim * dim);
+      for (const row of centered) {
+        if (!row) continue;
+        for (let i = 0; i < dim; i += 1) {
+          const vi = row[i];
+          if (!vi) continue;
+          const offset = i * dim;
+          for (let j = i; j < dim; j += 1) {
+            covariance[offset + j] += vi * row[j];
           }
         }
-        return normalizeVector(direction);
-      })
-      .filter(Boolean);
+      }
+      for (let i = 0; i < dim; i += 1) {
+        for (let j = 0; j < i; j += 1) {
+          covariance[i * dim + j] = covariance[j * dim + i];
+        }
+      }
+      principalComponents = topPrincipalComponents(covariance, effectiveComponents)
+        .map((component) => normalizeVector(component))
+        .filter(Boolean);
+    } else {
+      principalComponents = topPrincipalComponentsMatrixFree(centered, source.dimension, effectiveComponents);
+    }
   }
 
   const documents = source.documents.map((document, index) => {
-    let vector = centered[index];
-    if (!vector) {
+    const baseVector = centered[index];
+    if (!baseVector) {
       return { ...document, vector: new Float64Array(source.dimension) };
     }
 
-    const projected = new Float64Array(vector);
+    const projected = new Float64Array(baseVector);
     for (const component of principalComponents) {
       const projection = dotProduct(projected, component);
       for (let axis = 0; axis < source.dimension; axis += 1) {
@@ -325,13 +514,15 @@ function buildDocumentGeometry(db, request = {}) {
       }
     }
 
-    vector = normalizeVector(projected) ?? projected;
-    return { ...document, vector };
+    // epsilon 保护：去主成分后残差极小时置为零向量，绝不放大数值噪声。
+    const finalVector = normalizeVector(projected) ?? new Float64Array(source.dimension);
+    return { ...document, vector: finalVector };
   });
 
   const result = {
     ...source,
     documents,
+    effectiveComponents,
     geometryVersion: DOCUMENT_GEOMETRY_VERSION,
   };
   documentGeometryCache.set(cacheKey, result);
@@ -360,8 +551,10 @@ function unionFind(size) {
 }
 
 /**
- * 互近邻语义边：每篇最多 k 个双向邻居；断开的连通分量用跨分量最高相似度桥接。
- * 边权重用排名（1 表示最近邻），原始中心化余弦只作为证据。
+ * 互近邻语义边：
+ * - 带可配置最低中心化余弦门槛（默认 >= 0.15）；
+ * - 双向权重取调和均值；
+ * - 断开的连通分量通过最大跨越相似对（Prim 树桥接）连通，并赋予 isBridge: true 与保底权重。
  */
 function listMutualKnnEdges(geometry, request = {}) {
   const documents = geometry.documents;
@@ -372,6 +565,11 @@ function listMutualKnnEdges(geometry, request = {}) {
     MAX_MUTUAL_NEIGHBORS,
     Math.max(1, normalizeNonNegativeInteger(request.k, DEFAULT_MUTUAL_NEIGHBORS)),
   );
+  const rawThreshold = request.minCenteredCosine ?? request.minSimilarity;
+  const minSimilarity = Number.isFinite(Number(rawThreshold))
+    ? Math.max(-1, Math.min(1, Number(rawThreshold)))
+    : DEFAULT_MUTUAL_MIN_SIMILARITY;
+
   const neighbors = Array.from({ length: size }, (_, index) => {
     const scored = [];
     for (let other = 0; other < size; other += 1) {
@@ -382,65 +580,136 @@ function listMutualKnnEdges(geometry, request = {}) {
       });
     }
     scored.sort((left, right) => right.similarity - left.similarity || left.index - right.index);
-    return scored.slice(0, k);
+    return scored.slice(0, k).filter((entry) => entry.similarity >= minSimilarity);
   });
 
-  const neighborSets = neighbors.map((entries) => new Set(entries.map((entry) => entry.index)));
+  const neighborRankByNode = neighbors.map((entries) => {
+    const rankMap = new Map();
+    entries.forEach((entry, rank) => {
+      rankMap.set(entry.index, { rank, similarity: entry.similarity });
+    });
+    return rankMap;
+  });
+
   const edges = new Map();
   const union = unionFind(size);
 
-  const addEdge = (leftIndex, rightIndex, similarity, rankWeight) => {
+  const buildEdgeRecord = (leftIndex, rightIndex, similarity, rankWeight, isBridge) => {
     const left = Math.min(leftIndex, rightIndex);
     const right = Math.max(leftIndex, rightIndex);
-    const key = `${left}:${right}`;
-    const existing = edges.get(key);
-    if (existing) {
-      existing.rankWeight = Math.max(existing.rankWeight, rankWeight);
-      existing.similarity = Math.max(existing.similarity, similarity);
-      return existing;
-    }
-    const edge = {
-      sourceDocumentKey: documents[left].documentKey,
-      targetDocumentKey: documents[right].documentKey,
-      similarity,
-      rankWeight,
-      sourceTypes: Array.from(new Set([
-        ...documents[left].sourceTypes,
-        ...documents[right].sourceTypes,
-      ])).sort(),
+    return {
+      key: `${left}:${right}`,
+      edge: {
+        sourceDocumentKey: documents[left].documentKey,
+        targetDocumentKey: documents[right].documentKey,
+        similarity,
+        rankWeight,
+        isBridge: Boolean(isBridge),
+        sourceTypes: Array.from(new Set([
+          ...documents[left].sourceTypes,
+          ...documents[right].sourceTypes,
+        ])).sort(),
+      },
     };
-    edges.set(key, edge);
-    union.union(left, right);
-    return edge;
   };
 
   for (let index = 0; index < size; index += 1) {
-    for (let rank = 0; rank < neighbors[index].length; rank += 1) {
-      const neighbor = neighbors[index][rank];
-      if (!neighborSets[neighbor.index].has(index)) continue;
-      addEdge(index, neighbor.index, neighbor.similarity, 1 - rank / k);
+    for (const [neighborIndex, leftMeta] of neighborRankByNode[index]) {
+      if (neighborIndex <= index) continue;
+      const rightMeta = neighborRankByNode[neighborIndex].get(index);
+      if (!rightMeta) continue;
+
+      const wLeft = 1 - leftMeta.rank / k;
+      const wRight = 1 - rightMeta.rank / k;
+      const harmonicWeight = (wLeft + wRight) > 0
+        ? (2 * wLeft * wRight) / (wLeft + wRight)
+        : 0;
+      const { key, edge } = buildEdgeRecord(index, neighborIndex, leftMeta.similarity, harmonicWeight, false);
+      edges.set(key, edge);
+      union.union(index, neighborIndex);
     }
   }
 
-  // 互近邻可能产生多个分量；把每个分量接到文档 0 所在分量上，避免 O(c·n²) 的反复全扫。
-  // embeddingBridge=false 时保留分量（用于观察真实主题隔离），但默认开启。
+  // 跨分量桥接：寻找跨分量真实最高相似对（Prim 风格），赋予 isBridge: true 与保底权重防 LOD 裁掉。
   if (request.bridge !== false) {
-    let anchorRoot = union.find(0);
+    const compMap = new Map();
     for (let index = 0; index < size; index += 1) {
-      if (union.find(index) === anchorRoot) continue;
+      const root = union.find(index);
+      if (!compMap.has(root)) compMap.set(root, []);
+      compMap.get(root).push(index);
+    }
 
-      let best = null;
-      for (let other = 0; other < size; other += 1) {
-        if (union.find(other) !== anchorRoot) continue;
-        const similarity = dotProduct(documents[index].vector, documents[other].vector);
-        if (!best || similarity > best.similarity) {
-          best = { index: other, similarity };
+    if (compMap.size > 1) {
+      const components = Array.from(compMap.values())
+        .sort((left, right) => right.length - left.length || left[0] - right[0]);
+      const mergedNodes = [...components[0]];
+      const remaining = components.slice(1).map((nodes, compIdx) => ({ id: compIdx, nodes }));
+
+      const bestByComponent = new Map();
+      const computeBestFromSet = (sourceNodes, targetComp) => {
+        let best = bestByComponent.get(targetComp.id) ?? null;
+        for (const u of sourceNodes) {
+          for (const v of targetComp.nodes) {
+            const sim = dotProduct(documents[u].vector, documents[v].vector);
+            const left = Math.min(u, v);
+            const right = Math.max(u, v);
+            if (
+              !best
+              || sim > best.similarity + 1e-12
+              || (Math.abs(sim - best.similarity) <= 1e-12
+                && (left < best.left || (left === best.left && right < best.right)))
+            ) {
+              best = { u, v, left, right, similarity: sim };
+            }
+          }
         }
+        bestByComponent.set(targetComp.id, best);
+      };
+
+      for (const comp of remaining) {
+        computeBestFromSet(mergedNodes, comp);
       }
 
-      if (best) {
-        addEdge(index, best.index, best.similarity, 0);
-        anchorRoot = union.find(anchorRoot);
+      while (remaining.length > 0) {
+        let bestIndex = 0;
+        let bestEdge = bestByComponent.get(remaining[0].id);
+        for (let idx = 1; idx < remaining.length; idx += 1) {
+          const candidate = bestByComponent.get(remaining[idx].id);
+          if (
+            candidate
+            && (!bestEdge
+              || candidate.similarity > bestEdge.similarity + 1e-12
+              || (Math.abs(candidate.similarity - bestEdge.similarity) <= 1e-12
+                && (candidate.left < bestEdge.left
+                  || (candidate.left === bestEdge.left && candidate.right < bestEdge.right))))
+          ) {
+            bestIndex = idx;
+            bestEdge = candidate;
+          }
+        }
+
+        const [chosen] = remaining.splice(bestIndex, 1);
+        bestByComponent.delete(chosen.id);
+
+        if (bestEdge) {
+          const bridgeWeight = Math.max(
+            BRIDGE_MIN_RANK_WEIGHT,
+            Math.min(0.45, (bestEdge.similarity + 1) / 4),
+          );
+          const { key, edge } = buildEdgeRecord(
+            bestEdge.u,
+            bestEdge.v,
+            bestEdge.similarity,
+            bridgeWeight,
+            true,
+          );
+          edges.set(key, edge);
+        }
+
+        for (const comp of remaining) {
+          computeBestFromSet(chosen.nodes, comp);
+        }
+        mergedNodes.push(...chosen.nodes);
       }
     }
   }
@@ -927,14 +1196,19 @@ function retrieveNoteVectors(db, request) {
 }
 
 module.exports = {
+  BRIDGE_MIN_RANK_WEIGHT,
   DEFAULT_MAX_SIMILARITY_CANDIDATES,
+  DEFAULT_MUTUAL_MIN_SIMILARITY,
   DEFAULT_MUTUAL_NEIGHBORS,
   DOCUMENT_GEOMETRY_VERSION,
   MAX_SIMILARITY_CANDIDATES,
   MAX_SIMILARITY_EDGE_LIMIT,
+  VECTOR_NORM_EPSILON,
   buildDocumentGeometry,
   getChunkContext,
   listDocumentSimilarities,
+  normalizeVector,
+  resolveAdaptiveGeometryComponents,
   retrieveDocumentChunks,
   retrieveNoteVectors,
   retrieveVectorChunks,

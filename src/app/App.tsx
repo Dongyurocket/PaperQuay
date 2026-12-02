@@ -19,6 +19,7 @@ import {
   emitOpenPreferences,
   emitOpenStandalonePdf,
   JUMP_TO_NOTE_ANCHOR_EVENT,
+  OPEN_GLOBAL_QA_SESSION_EVENT,
   OPEN_GRAPH_FOCUS_EVENT,
   OPEN_LIBRARY_PAPER_EVENT,
   UI_LANGUAGE_CHANGED_EVENT,
@@ -272,9 +273,11 @@ function App() {
 
     window.addEventListener(JUMP_TO_NOTE_ANCHOR_EVENT, handleJumpToReader);
     window.addEventListener(OPEN_LIBRARY_PAPER_EVENT, handleJumpToReader);
+    window.addEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleJumpToReader);
     return () => {
       window.removeEventListener(JUMP_TO_NOTE_ANCHOR_EVENT, handleJumpToReader);
       window.removeEventListener(OPEN_LIBRARY_PAPER_EVENT, handleJumpToReader);
+      window.removeEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleJumpToReader);
     };
   }, [setActiveTab]);
 

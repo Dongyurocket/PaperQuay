@@ -1,6 +1,6 @@
 ---
 name: paperquay-knowledge-search
-description: PaperQuay 本地文献库、RAG 证据、图表、批注与阅读笔记检索。当用户要查文献库里有没有某篇论文、根据已入库论文回答、按页码或段落找证据、先看论文大纲再精读、查看论文插图或表格、查看自己对某篇论文的高亮批注时使用。只读工具为 search_papers、get_library_overview、get_paper_details、get_paper_brief、get_paper_outline、search_knowledge_base、read_paper_content、read_paper_figure、list_paper_references、export_citations、list_annotations、search_notes、get_note、list_note_tags、list_note_folders。写文库改用 paperquay-library-manage；Zotero 同步改用 paperquay-zotero-sync；笔记维护改用 paperquay-notes。
+description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识图谱邻域与阅读笔记检索。当用户要查文献库里有没有某篇论文、根据已入库论文回答、按页码或段落找证据、先看论文大纲再精读、查看论文插图或表格、查看论文的局部图谱关联（互引/语义相似/自定义关系/共同作者）、查看自己对某篇论文的高亮批注时使用。只读工具为 search_papers、get_library_overview、get_paper_details、get_paper_graph_neighbors、get_paper_brief、get_paper_outline、search_knowledge_base、read_paper_content、read_paper_figure、list_paper_references、export_citations、list_annotations、search_notes、get_note、list_note_tags、list_note_folders。写文库改用 paperquay-library-manage；Zotero 同步改用 paperquay-zotero-sync；笔记维护改用 paperquay-notes。
 ---
 
 # PaperQuay 知识库检索
@@ -10,7 +10,7 @@ description: PaperQuay 本地文献库、RAG 证据、图表、批注与阅读�
 ## 工具分组
 
 - 家底与文献：`get_library_overview`、`search_papers`、`get_paper_details`、`list_categories`
-- 单篇上下文：`get_paper_brief`、`get_paper_outline`、`list_annotations`
+- 单篇上下文与图谱：`get_paper_brief`、`get_paper_outline`、`list_annotations`、`get_paper_graph_neighbors`
 - 知识库：`search_knowledge_base`、`read_paper_content`、`read_paper_figure`
 - 引用：`list_paper_references`、`export_citations`
 - 笔记：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`

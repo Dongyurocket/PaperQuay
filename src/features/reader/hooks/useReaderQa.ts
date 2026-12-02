@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { emitJumpToNoteAnchor } from '../../../app/appEvents';
+import {
+  consumePendingGlobalQaSession,
+  emitJumpToNoteAnchor,
+  OPEN_GLOBAL_QA_SESSION_EVENT,
+  type OpenGlobalQaSessionEventDetail,
+} from '../../../app/appEvents';
 import {
   captureSystemScreenshot,
   readLocalBinaryFile,
@@ -109,7 +114,7 @@ import type { ReaderNotesApi } from './useReaderNotes';
 import type { ReaderAnnotationsApi } from './useReaderAnnotations';
 
 export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentApi, summaryApi: ReaderSummaryApi, notesApi: ReaderNotesApi, annotationsApi: ReaderAnnotationsApi) {
-  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, annotations, assistantActivePanel, assistantDetached, bumpChatFocusSignal, capturingScreenshot, chatFocusSignal, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, lRef, lastDocumentSignatureRef, libraryCategories, libraryStorageDir, loadLibraryPreviewBlocks, locale, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaDraftsBySessionId, qaError, qaExternalSession, qaExternalSessionRef, qaGlobalSessions, qaGlobalSessionsRef, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaRunningSessionIdsRef, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, ragBadgeByDocumentKey, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaDraftsBySessionId, setQaError, setQaExternalSession, setQaGlobalSessions, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
+  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, annotations, assistantActivePanel, assistantDetached, bumpChatFocusSignal, capturingScreenshot, chatFocusSignal, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, isActive, lRef, lastDocumentSignatureRef, libraryCategories, libraryStorageDir, loadLibraryPreviewBlocks, locale, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaDraftsBySessionId, qaError, qaExternalSession, qaExternalSessionRef, qaGlobalSessions, qaGlobalSessionsRef, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaRunningSessionIdsRef, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, ragBadgeByDocumentKey, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaDraftsBySessionId, setQaError, setQaExternalSession, setQaGlobalSessions, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
   const { activateBlock, blockReparse, currentJsonName, currentPdfName, documentSource, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleTranslateDocument, handleTranslateSelectedExcerpt, loadCachedPdfDocumentText, openDocumentItem, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, summaryBlockInputs, translatedCount, translating } = documentApi;
   const { handleGeneratePaperSummary, loadMineruMarkdownForSummary } = summaryApi;
   const { handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCreateStandaloneNote, handleDeleteNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote } = notesApi;
@@ -2029,6 +2034,76 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     });
   }, [currentDocument.workspaceId, setQaExternalSession, setQaGlobalSessions, setQaSessions]);
   useEffect(effect_qaSessionSync, [effect_qaSessionSync]);
+
+  const activateExternalGlobalQaSession = useCallback(
+    async (detail: OpenGlobalQaSessionEventDetail) => {
+      if (!detail?.sessionId) return;
+      let targetSession =
+        qaGlobalSessionsRef.current.find((item) => item.id === detail.sessionId) ?? null;
+      if (!targetSession && isQaSessionSqliteAvailable()) {
+        try {
+          targetSession = await getQaSession(detail.sessionId);
+        } catch (err) {
+          console.warn('[qa-sessions] Failed to load global QA session.', err);
+        }
+      }
+      if (!targetSession) {
+        targetSession = createQaSession(localeRef.current, {
+          title: detail.title?.trim() || lRef.current('跨文献问答', 'Cross-Paper QA'),
+          scopeType: 'global',
+          workspaceId: null,
+          ragScopeMode: 'selected',
+          ragScopePaperIds: detail.paperIds,
+          presetId: selectedQaPresetIdRef.current || null,
+        });
+        targetSession = {
+          ...targetSession,
+          id: detail.sessionId,
+        };
+      }
+      upsertSessionInLocalState(targetSession);
+      qaScopeSessionIdRef.current = targetSession.id;
+      setSelectedQaSessionId(targetSession.id);
+      setQaScopeMode('selected');
+      setQaScopePaperIds(detail.paperIds);
+      setQaRagEnabled(true);
+      setAssistantActivePanel('chat');
+      if (detail.initialPrompt) {
+        setQaInput(detail.initialPrompt);
+      }
+      bumpChatFocusSignal();
+    },
+    [
+      bumpChatFocusSignal,
+      lRef,
+      qaGlobalSessionsRef,
+      qaScopeSessionIdRef,
+      selectedQaPresetIdRef,
+      setAssistantActivePanel,
+      setQaInput,
+      setQaRagEnabled,
+      setQaScopeMode,
+      setQaScopePaperIds,
+      setSelectedQaSessionId,
+      upsertSessionInLocalState,
+    ],
+  );
+
+  useEffect(() => {
+    if (!isActive) return undefined;
+    const pending = consumePendingGlobalQaSession();
+    if (pending) {
+      void activateExternalGlobalQaSession(pending);
+    }
+    const handleOpenGlobalQa = (event: Event) => {
+      const detail = (event as CustomEvent<OpenGlobalQaSessionEventDetail>).detail;
+      if (!detail?.sessionId) return;
+      consumePendingGlobalQaSession();
+      void activateExternalGlobalQaSession(detail);
+    };
+    window.addEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleOpenGlobalQa);
+    return () => window.removeEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleOpenGlobalQa);
+  }, [activateExternalGlobalQaSession, isActive]);
   const handleAssistantQaSubmit = useCallback(
       (inputOverride?: string) => {
         void handleSubmitQa(inputOverride);

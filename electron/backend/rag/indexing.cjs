@@ -194,8 +194,86 @@ function rowToStatus(row) {
   };
 }
 
-// 重算单个文档在所有维度/模型下的平均向量缓存；没有可用向量时删除缓存行。
-// 同一文档的 MinerU / PDF 文本来源合并；不同 embedding 模型必须分组平均。
+const SECTION_REFERENCE_LINE_RE = /^\s*(?:\[\d+\]|\d+\.)\s+.*(?:\b19\d{2}\b|\b20\d{2}\b|doi:|10\.\d{4})/im;
+
+/**
+ * 同一文档存在多种解析来源时只取主优先级来源（有 mineru-markdown 不混入 pdf-text）。
+ */
+function selectPrimaryDocumentSourceType(sourceTypes) {
+  const normalized = [];
+  const seen = new Set();
+  for (const raw of sourceTypes ?? []) {
+    const value = cleanString(raw);
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    normalized.push(value);
+  }
+  if (normalized.includes('mineru-markdown')) return 'mineru-markdown';
+  if (normalized.includes('pdf-text')) return 'pdf-text';
+  normalized.sort();
+  return normalized[0] || '';
+}
+
+function extractHeadingTextForWeight(sectionPath, text) {
+  const parts = Array.isArray(sectionPath)
+    ? sectionPath.filter((part) => typeof part === 'string' && part.trim()).map((part) => part.trim())
+    : parseStoredSectionPath(sectionPath);
+  if (parts && parts.length > 0) {
+    return parts.join(' > ');
+  }
+  const rawText = typeof text === 'string' ? text : '';
+  const headerMatch = rawText.match(/^\[[^\]]*?\bSection:\s*([^\]\n]+)\]/i);
+  return headerMatch ? headerMatch[1].trim() : '';
+}
+
+/**
+ * 文档级向量按章节加权：Title/Abstract/Intro/Methods/Conclusion 高权重，
+ * References 排除，Acknowledgments/Appendix 降权。
+ */
+function computeChunkSectionWeight(sectionPath, text, chunkIndex = 0) {
+  const heading = extractHeadingTextForWeight(sectionPath, text);
+  if (heading) {
+    if (/\b(references|bibliography|works cited|literature cited)\b/i.test(heading) || /参考文献/.test(heading)) {
+      return 0;
+    }
+    if (/\b(acknowledg(?:e)?ments?|funding|declarations?|competing interests?|conflict of interest|ethics|author contributions?|data availability)\b/i.test(heading) || /致谢|资助|基金声明|利益冲突/.test(heading)) {
+      return 0.1;
+    }
+    if (/\b(appendix|appendices|supplementary|supporting information)\b/i.test(heading) || /附录|补充材料/.test(heading)) {
+      return 0.35;
+    }
+    if (/\b(title|abstract|summary)\b/i.test(heading) || /摘要/.test(heading)) {
+      return 2.5;
+    }
+    if (/\b(conclusions?|concluding remarks?|discussion)\b/i.test(heading) || /结论|总结|讨论/.test(heading)) {
+      return 1.8;
+    }
+    if (/\b(introduction|background|motivation|methods?|methodology|approach|architecture|model|formulation|algorithm)\b/i.test(heading) || /引言|绪论|方法|模型|算法|实验设计/.test(heading)) {
+      return 1.5;
+    }
+    if (/\b(results?|experiments?|evaluation|findings)\b/i.test(heading) || /结果|实验/.test(heading)) {
+      return 1.25;
+    }
+  }
+
+  const rawText = typeof text === 'string' ? text.trim() : '';
+  if (/^(?:\[[^\]]*\]\s*)?(?:references|bibliography|参考文献)\b/i.test(rawText)) {
+    return 0;
+  }
+  const lines = rawText.split(/\r?\n/);
+  let refLineCount = 0;
+  for (const line of lines) {
+    if (SECTION_REFERENCE_LINE_RE.test(line)) {
+      refLineCount += 1;
+      if (refLineCount >= 3) return 0;
+    }
+  }
+
+  return Number(chunkIndex) === 0 ? 1.6 : 1.0;
+}
+
+// 重算单个文档在所有维度/模型下的加权平均向量缓存；没有可用向量时删除缓存行。
+// 同一文档仅取主优先级来源（有 mineru-markdown 不混入 pdf-text）；不同 embedding 模型分组池化。
 function rebuildDocumentVectors(db, documentKey) {
   const normalizedDocumentKey = cleanString(documentKey);
   if (!normalizedDocumentKey) {
@@ -207,6 +285,9 @@ function rebuildDocumentVectors(db, documentKey) {
     const rows = db.prepare(`
       SELECT
         c.source_type AS sourceType,
+        c.section_path AS sectionPath,
+        c.text AS text,
+        c.chunk_index AS chunkIndex,
         i.embedding_model_key AS embeddingModelKey,
         v.embedding AS embedding
       FROM ${table} v
@@ -220,26 +301,44 @@ function rebuildDocumentVectors(db, documentKey) {
       ORDER BY c.source_type, c.chunk_index
     `).all(dimension, normalizedDocumentKey);
 
-    const groups = new Map();
+    const rowsByModel = new Map();
     for (const row of rows) {
-      const vector = decodeEmbeddingValue(row.embedding, dimension);
-      if (!vector) continue;
-
       const modelKey = cleanString(row.embeddingModelKey) || 'unknown';
-      let entry = groups.get(modelKey);
-      if (!entry) {
-        entry = { sum: new Float64Array(dimension), count: 0, sourceTypes: new Set() };
+      if (!rowsByModel.has(modelKey)) rowsByModel.set(modelKey, []);
+      rowsByModel.get(modelKey).push(row);
+    }
+
+    const groups = new Map();
+    for (const [modelKey, modelRows] of rowsByModel) {
+      const primarySource = selectPrimaryDocumentSourceType(modelRows.map((row) => row.sourceType));
+      if (!primarySource) continue;
+
+      const entry = {
+        sum: new Float64Array(dimension),
+        fallbackSum: new Float64Array(dimension),
+        weightSum: 0,
+        count: 0,
+        primarySource,
+      };
+
+      for (const row of modelRows) {
+        if (cleanString(row.sourceType) !== primarySource) continue;
+        const vector = decodeEmbeddingValue(row.embedding, dimension);
+        if (!vector) continue;
+
+        const weight = computeChunkSectionWeight(row.sectionPath, row.text, row.chunkIndex);
+        for (let index = 0; index < dimension; index += 1) {
+          entry.fallbackSum[index] += vector[index];
+          if (weight > 0) {
+            entry.sum[index] += vector[index] * weight;
+          }
+        }
+        entry.weightSum += weight;
+        entry.count += 1;
+      }
+
+      if (entry.count > 0) {
         groups.set(modelKey, entry);
-      }
-
-      for (let index = 0; index < dimension; index += 1) {
-        entry.sum[index] += vector[index];
-      }
-      entry.count += 1;
-
-      const sourceType = cleanString(row.sourceType);
-      if (sourceType) {
-        entry.sourceTypes.add(sourceType);
       }
     }
 
@@ -249,8 +348,11 @@ function rebuildDocumentVectors(db, documentKey) {
 
     for (const [modelKey, entry] of groups) {
       const average = new Float32Array(dimension);
+      const useWeighted = entry.weightSum > 0;
+      const sourceSum = useWeighted ? entry.sum : entry.fallbackSum;
+      const divisor = useWeighted ? entry.weightSum : entry.count;
       for (let index = 0; index < dimension; index += 1) {
-        average[index] = entry.sum[index] / entry.count;
+        average[index] = sourceSum[index] / divisor;
       }
 
       db.prepare(`
@@ -275,15 +377,15 @@ function rebuildDocumentVectors(db, documentKey) {
         modelKey,
         Buffer.from(average.buffer, average.byteOffset, average.byteLength),
         entry.count,
-        JSON.stringify(Array.from(entry.sourceTypes).sort()),
+        JSON.stringify([entry.primarySource]),
         Date.now(),
       );
     }
   }
 }
 
-// 全量重建所有文档的平均向量缓存：顺序扫描 vec 表（partition key 含 document_key/source_type），
-// 避免按文档 JOIN vec0 虚拟表的随机 rowid 查找。
+// 全量重建所有文档的章节加权平均向量缓存：顺序扫描 vec 表并与 rag_chunks 关联章节元数据，
+// 按 (document_key, modelKey) 选定唯一主来源后执行加权池化。
 function rebuildAllDocumentVectors(db) {
   db.prepare('DELETE FROM rag_document_vectors').run();
 
@@ -298,6 +400,11 @@ function rebuildAllDocumentVectors(db) {
       updated_at
     )
     VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (document_key, dimension, embedding_model_key) DO UPDATE SET
+      embedding = excluded.embedding,
+      chunk_count = excluded.chunk_count,
+      source_types_json = excluded.source_types_json,
+      updated_at = excluded.updated_at
   `);
 
   for (const dimension of knownVectorDimensions(db)) {
@@ -313,10 +420,17 @@ function rebuildAllDocumentVectors(db) {
     );
     const table = vectorTableName(dimension);
     const rows = db.prepare(`
-      SELECT document_key AS documentKey, source_type AS sourceType, embedding
-      FROM ${table}
+      SELECT
+        v.document_key AS documentKey,
+        v.source_type AS sourceType,
+        v.embedding AS embedding,
+        c.section_path AS sectionPath,
+        c.text AS text,
+        c.chunk_index AS chunkIndex
+      FROM ${table} v
+      LEFT JOIN rag_chunks c ON c.id = v.rowid
     `).all();
-    const grouped = new Map();
+    const groupedByDocModel = new Map();
 
     for (const row of rows) {
       const documentKey = cleanString(row.documentKey);
@@ -333,40 +447,60 @@ function rebuildAllDocumentVectors(db) {
       }
 
       const groupKey = `${documentKey}\u0000${modelKey}`;
-      let entry = grouped.get(groupKey);
-      if (!entry) {
-        entry = {
-          documentKey,
-          modelKey,
-          sum: new Float64Array(dimension),
-          count: 0,
-          sourceTypes: new Set(),
-        };
-        grouped.set(groupKey, entry);
+      let container = groupedByDocModel.get(groupKey);
+      if (!container) {
+        container = { documentKey, modelKey, bySource: new Map() };
+        groupedByDocModel.set(groupKey, container);
       }
-
-      for (let index = 0; index < dimension; index += 1) {
-        entry.sum[index] += vector[index];
+      if (!container.bySource.has(sourceType)) {
+        container.bySource.set(sourceType, []);
       }
-      entry.count += 1;
-      if (sourceType) {
-        entry.sourceTypes.add(sourceType);
-      }
+      container.bySource.get(sourceType).push({
+        vector,
+        sectionPath: row.sectionPath,
+        text: row.text,
+        chunkIndex: row.chunkIndex,
+      });
     }
 
-    for (const entry of grouped.values()) {
+    for (const container of groupedByDocModel.values()) {
+      const primarySource = selectPrimaryDocumentSourceType(container.bySource.keys());
+      const sourceRows = primarySource ? container.bySource.get(primarySource) : null;
+      if (!primarySource || !sourceRows || sourceRows.length === 0) continue;
+
+      const sum = new Float64Array(dimension);
+      const fallbackSum = new Float64Array(dimension);
+      let weightSum = 0;
+      let count = 0;
+
+      for (const item of sourceRows) {
+        const weight = computeChunkSectionWeight(item.sectionPath, item.text, item.chunkIndex);
+        for (let index = 0; index < dimension; index += 1) {
+          fallbackSum[index] += item.vector[index];
+          if (weight > 0) {
+            sum[index] += item.vector[index] * weight;
+          }
+        }
+        weightSum += weight;
+        count += 1;
+      }
+
+      if (count === 0) continue;
       const average = new Float32Array(dimension);
+      const useWeighted = weightSum > 0;
+      const sourceSum = useWeighted ? sum : fallbackSum;
+      const divisor = useWeighted ? weightSum : count;
       for (let index = 0; index < dimension; index += 1) {
-        average[index] = entry.sum[index] / entry.count;
+        average[index] = sourceSum[index] / divisor;
       }
 
       upsert.run(
-        entry.documentKey,
+        container.documentKey,
         dimension,
-        entry.modelKey,
+        container.modelKey,
         Buffer.from(average.buffer, average.byteOffset, average.byteLength),
-        entry.count,
-        JSON.stringify(Array.from(entry.sourceTypes).sort()),
+        count,
+        JSON.stringify([primarySource]),
         Date.now(),
       );
     }
@@ -1460,6 +1594,7 @@ module.exports = {
   normalizeSourceType,
   cleanupOrphanStaging,
   commitStagedRebuild,
+  computeChunkSectionWeight,
   discardStagedRebuild,
   failStagedRebuild,
   getStagingMeta,
@@ -1475,6 +1610,7 @@ module.exports = {
   stageReusedChunks,
   stampIndexExtractorVersion,
   runBoundedVectorBackfill,
+  selectPrimaryDocumentSourceType,
   stepDocumentVectorBackfill,
   toFloat32Array,
   upsertStatus,

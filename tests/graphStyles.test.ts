@@ -127,3 +127,29 @@ test('every rendered node resolves a valid background-image (0.4.42 blank-graph 
     cy.destroy();
   }
 });
+
+test('note_paper edges resolve directional arrow color cleanly in cytoscape styles', () => {
+  const notePaperSnap: KnowledgeGraphSnapshot = {
+    generatedAt: 0,
+    nodes: [
+      { id: 'note:1', type: 'note', label: 'Note' },
+      { id: 'paper:1', type: 'paper', label: 'Paper' },
+    ],
+    edges: [
+      { id: 'np1', source: 'note:1', target: 'paper:1', type: 'note_paper', label: 'annotates', weight: 0.7 },
+    ],
+  };
+  const elements = buildGraphElements(notePaperSnap, {
+    localizeNodeLabel: (item) => item.label,
+    colorMode: 'category',
+  });
+  const noteEdgeEl = elements.find((el) => el.data.id === 'np1');
+  assert.equal(noteEdgeEl?.data.directional, true);
+
+  const styles = buildGraphStyles(resolveGraphTheme(() => '', false));
+  const notePaperRule = styles.find((rule) => rule.selector === 'edge[type = "note_paper"]') as
+    | { selector: string; style?: Record<string, unknown> }
+    | undefined;
+  assert.ok(notePaperRule);
+  assert.equal(notePaperRule.style?.['target-arrow-color'], '#22c55e');
+});

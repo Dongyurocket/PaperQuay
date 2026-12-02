@@ -198,7 +198,12 @@ function ensureDocumentVectorModelKey(db) {
     );
     DROP TABLE rag_document_vectors_legacy;
     DELETE FROM rag_store_meta
-      WHERE key IN ('rag_document_vectors_v1', 'rag_document_vectors_v1_cursor');
+      WHERE key IN (
+        'rag_document_vectors_v1',
+        'rag_document_vectors_v1_cursor',
+        'rag_document_vectors_v2',
+        'rag_document_vectors_v2_cursor'
+      );
   `);
 }
 
@@ -221,8 +226,8 @@ function ensureIndexMetadataColumns(db) {
   }
 }
 
-const VECTOR_BACKFILL_META_KEY = 'rag_document_vectors_v1';
-const VECTOR_BACKFILL_CURSOR_KEY = 'rag_document_vectors_v1_cursor';
+const VECTOR_BACKFILL_META_KEY = 'rag_document_vectors_v2';
+const VECTOR_BACKFILL_CURSOR_KEY = 'rag_document_vectors_v2_cursor';
 const VECTOR_BACKFILL_SYNC_LIMIT = 24;
 
 function readStoreMeta(db, key) {
@@ -321,7 +326,11 @@ function createFtsObjects(db, tokenizer) {
 
 function rebuildFtsIndex(db, metaKey) {
   db.exec(`INSERT INTO ${FTS_TABLE_NAME}(${FTS_TABLE_NAME}) VALUES('rebuild')`);
-  db.prepare('INSERT OR REPLACE INTO rag_store_meta (key, value) VALUES (?, ?)').run(
+  db.prepare(`
+    INSERT INTO rag_store_meta (key, value)
+    VALUES (?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+  `).run(
     metaKey,
     String(Date.now()),
   );

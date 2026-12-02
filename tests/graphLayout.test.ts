@@ -487,3 +487,44 @@ test('layout requests preserve node type/size/degree and edge type/weight', asyn
   assert.equal(message.request.options.packComponents, false);
   assert.equal(message.request.options.numIter, 600);
 });
+
+test('BFS radial levels place focus node at center and cleanupLegacyGraphPositions clears v1 cache', async () => {
+  const {
+    computeBfsRadialLevels,
+    cleanupLegacyGraphPositions,
+    LEGACY_GRAPH_POSITIONS_STORAGE_KEY,
+  } = await import('../src/features/graph/graphLayout.ts');
+
+  const levels = computeBfsRadialLevels(
+    ['center', 'hop1', 'hop2', 'isolated'],
+    [
+      { source: 'center', target: 'hop1' },
+      { source: 'hop1', target: 'hop2' },
+    ],
+    'center',
+  );
+  // Concentric layout places higher level numbers at inner rings: center > hop1 > hop2 >= isolated
+  assert.ok((levels.get('center') ?? -1) > (levels.get('hop1') ?? -1));
+  assert.ok((levels.get('hop1') ?? -1) > (levels.get('hop2') ?? -1));
+  assert.equal(levels.get('isolated'), 0);
+
+  const storageMap = new Map<string, string>([
+    [LEGACY_GRAPH_POSITIONS_STORAGE_KEY, '{"paper:a":{"x":1,"y":2}}'],
+  ]);
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    removeItem(key: string) { storageMap.delete(key); },
+    getItem(key: string) { return storageMap.get(key) ?? null; },
+    setItem(key: string, val: string) { storageMap.set(key, val); },
+  };
+  try {
+    cleanupLegacyGraphPositions();
+    assert.equal(storageMap.has(LEGACY_GRAPH_POSITIONS_STORAGE_KEY), false);
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+    }
+  }
+});

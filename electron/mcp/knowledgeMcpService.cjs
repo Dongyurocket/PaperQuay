@@ -69,6 +69,16 @@ const {
   removeTranslatedPdfAttachment,
 } = require('../backend/translatedPdfAttachments.cjs');
 const { resolveMineruAssetPath: resolveMineruAssetPathShared } = require('../backend/mineruAssetPaths.cjs');
+const {
+  buildLocalPaperReferenceIndex,
+  extractPaperReferenceCandidates,
+  findReferencedPaper,
+  listCustomRelations,
+} = require('../backend/knowledgeGraphCommands.cjs');
+const {
+  DOCUMENT_GEOMETRY_VERSION,
+  listDocumentSimilarities,
+} = require('../backend/rag/retrieval.cjs');
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -1305,6 +1315,363 @@ class PaperQuayKnowledgeService {
     } finally {
       db.close();
     }
+  }
+
+  /** Read-only local knowledge-graph neighborhood for one paper (citations, semantic kNN, custom relations, co-authors, linked notes). */
+  getPaperGraphNeighbors({
+    paperId = '',
+    includeCitations = true,
+    includeSemantic = true,
+    includeCustomRelations = true,
+    includeCoAuthors = true,
+    includeNotes = true,
+    semanticNeighbors = 8,
+    minCenteredCosine = 0.15,
+    bridge = true,
+    limit = 20,
+  } = {}) {
+    const id = cleanString(paperId);
+    if (!id) throw new Error('paperId is required');
+    const safeLimit = boundedInt(limit, 20, 1, 50);
+    const safeK = boundedInt(semanticNeighbors, 8, 1, 20);
+    const parsedMinCosine = Number(minCenteredCosine);
+    const safeMinCosine = Number.isFinite(parsedMinCosine)
+      ? Math.max(0, Math.min(0.95, parsedMinCosine))
+      : 0.15;
+
+    const db = this.getLibraryDb();
+    if (!db) throw new Error(`Library database not found at: ${this.appPaths.libraryDatabasePath}`);
+
+    const warnings = [];
+    let targetPaperSummary = null;
+    const cites = [];
+    const citedBy = [];
+    const semantic = [];
+    const customRelations = [];
+    const coAuthors = [];
+    const linkedNotes = [];
+    let embeddingModelKey = null;
+
+    const paperById = new Map();
+    const resolvePaperId = (docKey) => {
+      const raw = cleanString(docKey);
+      if (!raw) return '';
+      if (paperById.has(raw)) return raw;
+      if (raw.startsWith('native-library:')) {
+        const stripped = raw.slice('native-library:'.length).trim();
+        if (paperById.has(stripped)) return stripped;
+      }
+      if (raw.startsWith('paper:')) {
+        const stripped = raw.slice('paper:'.length).trim();
+        if (paperById.has(stripped)) return stripped;
+      }
+      return raw;
+    };
+    const summarizePaper = (paper) => ({
+      paperId: paper.id,
+      title: paper.title || paper.id,
+      year: paper.year ?? null,
+      doi: paper.doi || null,
+      authors: Array.isArray(paper.authors) ? paper.authors : [],
+      publication: paper.publication || null,
+    });
+
+    try {
+      const paperCols = getTableColumns(db, 'papers');
+      const paperRows = db.prepare(`
+        SELECT
+          id,
+          title,
+          ${paperCols.has('doi') ? 'doi' : 'NULL AS doi'},
+          ${paperCols.has('year') ? 'year' : 'NULL AS year'},
+          ${paperCols.has('publication') ? 'publication' : 'NULL AS publication'},
+          ${paperCols.has('rag_enabled') ? 'rag_enabled AS ragEnabled' : '1 AS ragEnabled'}
+        FROM papers
+      `).all();
+
+      const authorsByPaper = new Map();
+      if (getTableColumns(db, 'authors').size > 0) {
+        const authorRows = db.prepare(`
+          SELECT paper_id AS paperId, name
+          FROM authors
+          ORDER BY paper_id, sort_order
+        `).all();
+        for (const row of authorRows) {
+          const name = cleanString(row.name);
+          if (!name) continue;
+          const list = authorsByPaper.get(row.paperId) ?? [];
+          list.push(name);
+          authorsByPaper.set(row.paperId, list);
+        }
+      }
+
+      const papersList = paperRows.map((row) => ({
+        id: row.id,
+        title: row.title || row.id,
+        doi: cleanString(row.doi) || null,
+        year: row.year ?? null,
+        publication: cleanString(row.publication) || null,
+        ragEnabled: row.ragEnabled === undefined || row.ragEnabled === null ? true : Number(row.ragEnabled) !== 0,
+        authors: authorsByPaper.get(row.id) ?? [],
+      }));
+      for (const paper of papersList) {
+        paperById.set(paper.id, paper);
+      }
+
+      const targetPaper = paperById.get(id);
+      if (!targetPaper) {
+        throw new Error(`Paper not found: ${id}`);
+      }
+      targetPaperSummary = {
+        ...summarizePaper(targetPaper),
+        ragEnabled: targetPaper.ragEnabled,
+      };
+
+      if (includeCitations && getTableColumns(db, 'paper_references').size > 0) {
+        const refRows = db.prepare(`
+          SELECT paper_id AS paperId, seq, doi, title, authors, year
+          FROM paper_references
+          ORDER BY paper_id, seq
+        `).all();
+        const refsByPaper = new Map();
+        for (const row of refRows) {
+          const list = refsByPaper.get(row.paperId) ?? [];
+          list.push({
+            doi: row.doi || null,
+            title: row.title || null,
+            authors: row.authors || null,
+            year: row.year || null,
+            seq: row.seq ?? null,
+          });
+          refsByPaper.set(row.paperId, list);
+        }
+
+        const refIndex = buildLocalPaperReferenceIndex(papersList);
+        const citesSeen = new Set();
+        const targetCandidates = extractPaperReferenceCandidates({
+          references: refsByPaper.get(targetPaper.id) ?? [],
+        });
+        for (const candidate of targetCandidates) {
+          const matched = findReferencedPaper(candidate, targetPaper, refIndex);
+          if (!matched || matched.id === targetPaper.id || citesSeen.has(matched.id)) continue;
+          citesSeen.add(matched.id);
+          cites.push({
+            ...summarizePaper(matched),
+            matchedByDoi: Boolean(candidate.doi),
+          });
+          if (cites.length >= safeLimit) break;
+        }
+
+        const citedBySeen = new Set();
+        for (const sourcePaper of papersList) {
+          if (sourcePaper.id === targetPaper.id) continue;
+          const candidates = extractPaperReferenceCandidates({
+            references: refsByPaper.get(sourcePaper.id) ?? [],
+          });
+          for (const candidate of candidates) {
+            const matched = findReferencedPaper(candidate, sourcePaper, refIndex);
+            if (!matched || matched.id !== targetPaper.id || citedBySeen.has(sourcePaper.id)) continue;
+            citedBySeen.add(sourcePaper.id);
+            citedBy.push({
+              ...summarizePaper(sourcePaper),
+              matchedByDoi: Boolean(candidate.doi),
+            });
+            break;
+          }
+          if (citedBy.length >= safeLimit) break;
+        }
+      } else if (includeCitations) {
+        warnings.push('Library has no paper_references table; local citations are empty.');
+      }
+
+      if (includeCoAuthors) {
+        const normalizeAuthor = (value) =>
+          cleanString(value).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+        const targetAuthors = new Set(targetPaper.authors.map(normalizeAuthor).filter(Boolean));
+        if (targetAuthors.size > 0) {
+          const matches = [];
+          for (const other of papersList) {
+            if (other.id === targetPaper.id) continue;
+            const shared = other.authors.filter((name) => targetAuthors.has(normalizeAuthor(name)));
+            if (shared.length > 0) {
+              matches.push({
+                ...summarizePaper(other),
+                sharedAuthors: [...new Set(shared)],
+              });
+            }
+          }
+          matches.sort((a, b) => b.sharedAuthors.length - a.sharedAuthors.length || (Number(b.year) || 0) - (Number(a.year) || 0));
+          coAuthors.push(...matches.slice(0, safeLimit));
+        }
+      }
+    } finally {
+      db.close();
+    }
+
+    if (includeSemantic) {
+      const ragDb = this.getRagDb({ withVec: false });
+      if (!ragDb) {
+        warnings.push('RAG database not found; semanticNeighbors degraded to empty.');
+      } else {
+        try {
+          if (getTableColumns(ragDb, 'rag_document_vectors').size === 0) {
+            warnings.push('RAG document vectors table not found; semanticNeighbors degraded to empty.');
+          } else {
+            const embeddingConfig = this.resolveEmbeddingConfig();
+            const preferredKey = embeddingConfig ? buildEmbeddingModelKey(embeddingConfig) : '';
+            if (preferredKey) {
+              const hasPreferred = Boolean(
+                ragDb.prepare('SELECT 1 FROM rag_document_vectors WHERE embedding_model_key = ? LIMIT 1').get(preferredKey),
+              );
+              embeddingModelKey = hasPreferred ? preferredKey : null;
+            }
+            if (!embeddingModelKey) {
+              const fallbackRow = ragDb.prepare(`
+                SELECT embedding_model_key AS modelKey, COUNT(*) AS n
+                FROM rag_document_vectors
+                GROUP BY embedding_model_key
+                ORDER BY n DESC
+                LIMIT 1
+              `).get();
+              embeddingModelKey = fallbackRow?.modelKey ? String(fallbackRow.modelKey) : null;
+            }
+
+            if (!embeddingModelKey) {
+              warnings.push('No document vectors indexed yet; semanticNeighbors degraded to empty.');
+            } else {
+              const edges = listDocumentSimilarities(ragDb, {
+                embeddingModelKey,
+                strategy: 'mutual-knn',
+                k: safeK,
+                minCenteredCosine: safeMinCosine,
+                bridge: Boolean(bridge),
+              });
+              const targetKeys = new Set([id, `native-library:${id}`]);
+              const incident = edges
+                .filter((edge) => targetKeys.has(edge.sourceDocumentKey) || targetKeys.has(edge.targetDocumentKey))
+                .sort((a, b) => (Number(b.similarity) || 0) - (Number(a.similarity) || 0));
+
+              for (const edge of incident) {
+                const otherKey = targetKeys.has(edge.sourceDocumentKey)
+                  ? edge.targetDocumentKey
+                  : edge.sourceDocumentKey;
+                const neighborId = resolvePaperId(otherKey);
+                const neighbor = paperById.get(neighborId);
+                if (!neighbor || neighbor.id === id) continue;
+                semantic.push({
+                  ...summarizePaper(neighbor),
+                  similarity: Number(edge.similarity) || 0,
+                  rankWeight: Number(edge.rankWeight) || 0,
+                  isBridge: Boolean(edge.isBridge),
+                });
+                if (semantic.length >= safeLimit) break;
+              }
+            }
+          }
+        } catch (ragError) {
+          warnings.push(`Semantic neighbor computation degraded: ${ragError?.message || String(ragError)}`);
+        } finally {
+          ragDb.close();
+        }
+      }
+    }
+
+    if (includeCustomRelations) {
+      try {
+        const relations = listCustomRelations(this.appPaths);
+        const targetNodeId = `paper:${id}`;
+        for (const rel of relations) {
+          const isSource = rel.source === targetNodeId || rel.source === id;
+          const isTarget = rel.target === targetNodeId || rel.target === id;
+          if (!isSource && !isTarget) continue;
+          const otherNodeId = isSource ? rel.target : rel.source;
+          const neighborPaper = otherNodeId.startsWith('paper:')
+            ? paperById.get(otherNodeId.slice('paper:'.length))
+            : null;
+          customRelations.push({
+            id: rel.id,
+            direction: isSource ? 'outgoing' : 'incoming',
+            label: rel.label,
+            description: rel.description || null,
+            weight: rel.weight ?? null,
+            targetNodeId: otherNodeId,
+            ...(neighborPaper ? { neighborPaper: summarizePaper(neighborPaper) } : {}),
+          });
+          if (customRelations.length >= safeLimit) break;
+        }
+      } catch (relError) {
+        warnings.push(`Custom relations unavailable: ${relError?.message || String(relError)}`);
+      }
+    }
+
+    if (includeNotes) {
+      const notesDb = this.getNotesDb();
+      if (!notesDb) {
+        warnings.push('Notes database not found; linkedNotes degraded to empty.');
+      } else {
+        try {
+          const noteCols = getTableColumns(notesDb, 'notes');
+          if (noteCols.size > 0) {
+            const hasLinkedCol = noteCols.has('linked_paper_id');
+            const whereClause = hasLinkedCol
+              ? 'deleted_at IS NULL AND (paper_id = ? OR linked_paper_id = ?)'
+              : 'deleted_at IS NULL AND paper_id = ?';
+            const params = hasLinkedCol ? [id, id, safeLimit] : [id, safeLimit];
+            const noteRows = notesDb.prepare(`
+              SELECT id, title, type, page_kind AS pageKind, updated_at AS updatedAt
+              FROM notes
+              WHERE ${whereClause}
+              ORDER BY updated_at DESC
+              LIMIT ?
+            `).all(...params);
+            for (const row of noteRows) {
+              linkedNotes.push({
+                noteId: row.id,
+                title: row.title || '',
+                type: row.type || 'standalone',
+                pageKind: row.pageKind || null,
+                updatedAt: Number(row.updatedAt) || 0,
+              });
+            }
+          }
+        } catch (noteError) {
+          warnings.push(`Notes lookup degraded: ${noteError?.message || String(noteError)}`);
+        } finally {
+          notesDb.close();
+        }
+      }
+    }
+
+    return {
+      paper: targetPaperSummary,
+      citations: {
+        cites,
+        citedBy,
+      },
+      semanticNeighbors: semantic,
+      customRelations,
+      coAuthors,
+      linkedNotes,
+      meta: {
+        geometryVersion: DOCUMENT_GEOMETRY_VERSION,
+        embeddingModelKey,
+        limits: {
+          semanticNeighbors: safeK,
+          minCenteredCosine: safeMinCosine,
+          bridge: Boolean(bridge),
+          limit: safeLimit,
+        },
+        counts: {
+          cites: cites.length,
+          citedBy: citedBy.length,
+          semanticNeighbors: semantic.length,
+          customRelations: customRelations.length,
+          coAuthors: coAuthors.length,
+          linkedNotes: linkedNotes.length,
+        },
+      },
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
 
   /** 按 paperIds 导出 BibTeX / RIS / CSL-JSON，字段映射与桌面端导出保持一致。 */

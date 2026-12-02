@@ -2,10 +2,12 @@
 
 import { useMemo, useState } from 'react';
 import {
+  BookOpen,
   Crosshair,
   ExternalLink,
   Info,
   Link2,
+  MessageSquare,
   Trash2,
   X,
 } from 'lucide-react';
@@ -14,7 +16,7 @@ import type {
   KnowledgeGraphEdge,
   KnowledgeGraphNode,
 } from '../../types/knowledgeGraph.ts';
-import { GRAPH_EDGE_COLORS } from './graphPresentation.ts';
+import { GRAPH_EDGE_COLORS, localizeGraphNodeType, localizeNoteHealthIssue } from './graphPresentation.ts';
 import { cn } from '../../utils/cn';
 
 export type GraphInspectorTab = 'overview' | 'connections' | 'stats';
@@ -48,6 +50,8 @@ export interface GraphInspectorProps {
   onEdgeEditChange: (next: GraphEdgeEditState) => void;
   onSaveEdgeEdit: () => void;
   onFocusEdgeNode: (node: KnowledgeGraphNode) => void;
+  onStartClusterQa?: (clusterId: string) => void;
+  onCreateClusterReadingList?: (clusterId: string) => void;
 }
 
 function StatRow({ label, value }: { label: string; value: string | number }) {
@@ -88,7 +92,7 @@ export function GraphInspector(props: GraphInspectorProps) {
     <aside className="absolute bottom-4 right-4 top-16 z-10 flex w-[344px] max-w-[calc(100%-2rem)] flex-col overflow-hidden rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] shadow-[var(--pq-shadow-float)]">
       <div className="flex items-center gap-2 border-b border-[var(--pq-border)] px-3 py-2">
         <span className="rounded-md bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--pq-accent)]">
-          {node ? node.type : edge?.type}
+          {node ? localizeGraphNodeType(node.type, props.l) : edge ? edgeTypeLabel(edge.type) : ''}
         </span>
         <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--pq-text)]">
           {node ? displayNodeLabel(node) : (edge?.label || edge?.type || '')}
@@ -162,6 +166,51 @@ export function GraphInspector(props: GraphInspectorProps) {
                     DOI: {node.doi}
                   </div>
                 ) : null}
+                {node.clusterLabel ? (
+                  <div className="mt-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border-soft)] bg-[var(--pq-surface-2)] px-2 py-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--pq-text)]">
+                      <span
+                        className="h-2.5 w-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: node.clusterColor || 'var(--pq-accent)' }}
+                      />
+                      <span className="truncate">{props.l('主题社区', 'Community')}: {node.clusterLabel}</span>
+                    </div>
+                    {node.clusterId && (props.onStartClusterQa || props.onCreateClusterReadingList) ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {props.onStartClusterQa ? (
+                          <button
+                            type="button"
+                            onClick={() => props.onStartClusterQa?.(node.clusterId as string)}
+                            className="pq-button h-7 px-2 text-[11px]"
+                          >
+                            <MessageSquare className="mr-1 h-3 w-3" /> {props.l('社区跨文献问答', 'Cluster QA')}
+                          </button>
+                        ) : null}
+                        {props.onCreateClusterReadingList ? (
+                          <button
+                            type="button"
+                            onClick={() => props.onCreateClusterReadingList?.(node.clusterId as string)}
+                            className="pq-button h-7 px-2 text-[11px]"
+                          >
+                            <BookOpen className="mr-1 h-3 w-3" /> {props.l('生成阅读清单', 'Reading list')}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+                {node.healthIssues?.length ? (
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {node.healthIssues.map((issue) => (
+                      <span
+                        key={issue}
+                        className="rounded bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pq-warning)]"
+                      >
+                        {localizeNoteHealthIssue(issue, props.l)}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
                 <div className="mt-3 flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -189,7 +238,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                 {props.customEdges.length > 0 ? (
                   <div className="mt-3 border-t border-[var(--pq-border)] pt-2">
                     <div className="mb-1.5 text-[11px] font-semibold text-[var(--pq-text)]">
-                      {props.l('人工 / AI 关系', 'Manual / AI relations')}
+                      {props.l('自定义关系', 'Custom relations')}
                     </div>
                     <div className="space-y-1">
                       {props.customEdges.map((customEdge) => {
@@ -197,9 +246,14 @@ export function GraphInspector(props: GraphInspectorProps) {
                         return (
                           <div key={customEdge.id} className="flex items-center gap-2 rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] px-2 py-1.5">
                             <div className="min-w-0 flex-1">
-                              <div className="truncate text-[11px] font-medium text-[var(--pq-text)]">
+                              <button
+                                type="button"
+                                disabled={!other}
+                                onClick={() => { if (other) props.onSelectNode(other); }}
+                                className="block max-w-full truncate text-left text-[11px] font-medium text-[var(--pq-text)] hover:text-[var(--pq-accent)] disabled:hover:text-[var(--pq-text)]"
+                              >
                                 {customEdge.label} → {other ? displayNodeLabel(other) : customEdge.target}
-                              </div>
+                              </button>
                               {customEdge.description ? (
                                 <div className="truncate text-[11px] text-[var(--pq-text-faint)]">{customEdge.description}</div>
                               ) : null}
@@ -235,24 +289,40 @@ export function GraphInspector(props: GraphInspectorProps) {
                     </div>
                     <div className="space-y-1">
                       {list.map(({ edge: connection, other, sharedTags }) => (
-                        <button
+                        <div
                           key={connection.id}
-                          type="button"
-                          onClick={() => props.onSelectEdge(connection)}
-                          className="w-full rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] px-2 py-1.5 text-left text-[11px] hover:text-[var(--pq-text)]"
+                          className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] px-2 py-1.5 text-left text-[11px]"
                         >
                           <div className="flex items-center gap-2">
-                            <span className="min-w-0 flex-1 truncate text-[var(--pq-text)]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (other) {
+                                  props.onSelectNode(other);
+                                } else {
+                                  props.onSelectEdge(connection);
+                                }
+                              }}
+                              className="min-w-0 flex-1 truncate text-left font-medium text-[var(--pq-text)] hover:text-[var(--pq-accent)]"
+                            >
                               {other ? displayNodeLabel(other) : (connection.source === node.id ? connection.target : connection.source)}
-                            </span>
-                            <span className="shrink-0 text-[10px] text-[var(--pq-text-faint)]">
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => props.onSelectEdge(connection)}
+                              title={props.l('查看关系详情', 'Inspect relation')}
+                              className="shrink-0 rounded px-1 py-0.5 text-[10px] text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface)] hover:text-[var(--pq-text)]"
+                            >
                               {directionLabel(connection, node, props.l)}
-                            </span>
+                            </button>
                           </div>
-                          <div className="mt-0.5 flex items-center gap-2 text-[10px] text-[var(--pq-text-faint)]">
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
                             {connection.type === 'related_by_embedding' && Number.isFinite(Number(connection.similarity))
                               ? <span>{props.l('相似度', 'Similarity')} {Number(connection.similarity).toFixed(3)}</span>
                               : null}
+                            {connection.isBridge ? (
+                              <span className="text-[var(--pq-warning)]">{props.l('桥接', 'Bridge')}</span>
+                            ) : null}
                             {connection.description && connection.type !== 'related_by_embedding'
                               ? <span className="min-w-0 truncate">{connection.description}</span>
                               : null}
@@ -261,7 +331,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                               ? <span className="ml-auto shrink-0">w {Number(connection.weight).toFixed(2)}</span>
                               : null}
                           </div>
-                        </button>
+                        </div>
                       ))}
                     </div>
                   </section>
@@ -274,7 +344,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                 <div className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2">
                   <StatRow label={props.l('度数', 'Degree')} value={node.degree ?? 0} />
                   <StatRow label={props.l('可见连接', 'Visible links')} value={props.connections.length} />
-                  <StatRow label={props.l('类型', 'Type')} value={node.type} />
+                  <StatRow label={props.l('类型', 'Type')} value={localizeGraphNodeType(node.type, props.l)} />
                 </div>
                 {props.graphQuality ? (
                   <div className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2">
@@ -286,7 +356,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                     <StatRow label={props.l('最大度数', 'Max degree')} value={props.graphQuality.degreeMax} />
                     <StatRow label={props.l('孤立节点', 'Isolated')} value={props.graphQuality.isolatedCount} />
                     <StatRow
-                      label="Semantic coverage"
+                      label={props.l('语义覆盖', 'Semantic coverage')}
                       value={`${props.graphQuality.semanticCoverage.indexed}/${props.graphQuality.semanticCoverage.total}`}
                     />
                     <StatRow label={props.l('Hubness (S10)', 'Hubness (S10)')} value={props.graphQuality.hubnessSkew.toFixed(2)} />
@@ -303,15 +373,31 @@ export function GraphInspector(props: GraphInspectorProps) {
           <div className="space-y-1.5 text-xs text-[var(--pq-text-muted)]">
             <div className="flex items-center gap-2">
               <span className="w-10 shrink-0 text-[var(--pq-text-faint)]">{props.l('起点', 'From')}</span>
-              <span className="min-w-0 truncate text-[var(--pq-text)]">
-                {nodeById.get(edge.source) ? displayNodeLabel(nodeById.get(edge.source) as KnowledgeGraphNode) : edge.source}
-              </span>
+              {nodeById.get(edge.source) ? (
+                <button
+                  type="button"
+                  onClick={() => props.onSelectNode(nodeById.get(edge.source) as KnowledgeGraphNode)}
+                  className="min-w-0 truncate text-left text-[var(--pq-text)] hover:text-[var(--pq-accent)]"
+                >
+                  {displayNodeLabel(nodeById.get(edge.source) as KnowledgeGraphNode)}
+                </button>
+              ) : (
+                <span className="min-w-0 truncate text-[var(--pq-text)]">{edge.source}</span>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <span className="w-10 shrink-0 text-[var(--pq-text-faint)]">{props.l('终点', 'To')}</span>
-              <span className="min-w-0 truncate text-[var(--pq-text)]">
-                {nodeById.get(edge.target) ? displayNodeLabel(nodeById.get(edge.target) as KnowledgeGraphNode) : edge.target}
-              </span>
+              {nodeById.get(edge.target) ? (
+                <button
+                  type="button"
+                  onClick={() => props.onSelectNode(nodeById.get(edge.target) as KnowledgeGraphNode)}
+                  className="min-w-0 truncate text-left text-[var(--pq-text)] hover:text-[var(--pq-accent)]"
+                >
+                  {displayNodeLabel(nodeById.get(edge.target) as KnowledgeGraphNode)}
+                </button>
+              ) : (
+                <span className="min-w-0 truncate text-[var(--pq-text)]">{edge.target}</span>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <span className="w-10 shrink-0 text-[var(--pq-text-faint)]">{props.l('类型', 'Type')}</span>
@@ -320,7 +406,9 @@ export function GraphInspector(props: GraphInspectorProps) {
             {Number.isFinite(Number(edge.similarity)) ? (
               <div className="flex items-center gap-2">
                 <span className="w-10 shrink-0 text-[var(--pq-text-faint)]">{props.l('相似度', 'Similarity')}</span>
-                <span className="min-w-0 truncate text-[var(--pq-text)]">{Number(edge.similarity).toFixed(4)}（中心化）</span>
+                <span className="min-w-0 truncate text-[var(--pq-text)]">
+                  {Number(edge.similarity).toFixed(4)}{props.l('（中心化）', ' (centered)')}
+                </span>
               </div>
             ) : null}
             {Number.isFinite(Number(edge.weight)) ? (
@@ -330,6 +418,60 @@ export function GraphInspector(props: GraphInspectorProps) {
               </div>
             ) : null}
           </div>
+
+          {edge.isBridge || edge.explanation ? (
+            <div className="mt-3 space-y-1.5 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2 text-[11px]">
+              <div className="flex items-center justify-between font-semibold text-[var(--pq-text)]">
+                <span>{props.l('关联解释', 'Relation evidence')}</span>
+                {edge.isBridge ? (
+                  <span className="rounded bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pq-warning)]">
+                    {props.l('跨主题桥接', 'Cross-topic bridge')}
+                  </span>
+                ) : null}
+              </div>
+              {edge.explanation?.sharedCategories?.length ? (
+                <div className="text-[var(--pq-text-muted)]">
+                  <span className="text-[var(--pq-text-faint)]">{props.l('共享分类：', 'Shared collections: ')}</span>
+                  {edge.explanation.sharedCategories.join(' · ')}
+                </div>
+              ) : null}
+              {edge.explanation?.sharedTags?.length ? (
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[var(--pq-text-faint)]">{props.l('共享标签：', 'Shared tags: ')}</span>
+                  {edge.explanation.sharedTags.map((tag) => (
+                    <span key={tag} className="rounded bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--pq-text-muted)]">#{tag}</span>
+                  ))}
+                </div>
+              ) : null}
+              {edge.explanation?.sharedKeywords?.length ? (
+                <div className="text-[var(--pq-text-muted)]">
+                  <span className="text-[var(--pq-text-faint)]">{props.l('共同主题词：', 'Shared keywords: ')}</span>
+                  {edge.explanation.sharedKeywords.join(', ')}
+                </div>
+              ) : null}
+              {edge.explanation?.sharedCitations?.length ? (
+                <div>
+                  <div className="mb-1 text-[var(--pq-text-faint)]">{props.l('共同引文：', 'Shared citations:')}</div>
+                  <div className="space-y-1">
+                    {edge.explanation.sharedCitations.map((citation) => {
+                      const citedNode = nodeById.get(`paper:${citation.paperId}`) ?? nodeById.get(citation.paperId);
+                      return (
+                        <button
+                          key={citation.paperId}
+                          type="button"
+                          disabled={!citedNode}
+                          onClick={() => { if (citedNode) props.onSelectNode(citedNode); }}
+                          className="block w-full truncate rounded bg-[var(--pq-bg-secondary)] px-2 py-1 text-left text-[10px] text-[var(--pq-text)] hover:text-[var(--pq-accent)] disabled:opacity-60"
+                        >
+                          {citation.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {props.edgeEdit ? (
             <div className="mt-3 space-y-2">
