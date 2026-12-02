@@ -148,6 +148,7 @@ export interface OpenAICompatibleTranslateOptions {
   model: string;
   apiMode?: OpenAICompatibleApiMode;
   temperature?: number;
+  maxOutputTokens?: number;
   reasoningEffort?: ModelReasoningEffort;
   sourceLanguage: string;
   targetLanguage: string;
@@ -163,6 +164,7 @@ export interface OpenAICompatibleTranslateTextOptions {
   model: string;
   apiMode?: OpenAICompatibleApiMode;
   temperature?: number;
+  maxOutputTokens?: number;
   reasoningEffort?: ModelReasoningEffort;
   sourceLanguage: string;
   targetLanguage: string;
@@ -267,6 +269,8 @@ export interface RagStagedRebuildRequest {
   embeddingModelKey: string;
   extractorVersion?: string | null;
   totalChunkCount: number;
+  /** 本次重建期望提交的完整 chunkId 集合，供 commit 精确校验。 */
+  expectedChunkIds?: string[];
 }
 
 export interface RagStageReusedChunksResult {
@@ -473,6 +477,8 @@ export interface DocumentChatQaContext {
   budgetSkippedCount?: number;
   origin: DocumentChatQaContextOrigin;
   retrievalState: DocumentChatQaContextState;
+  /** 本次问答实际使用的检索范围；旧记录缺省按 current 处理。 */
+  scopeMode?: ReaderQaScopeMode;
   retrievedChunkCount?: number;
   indexedChunkCount?: number;
   totalChunkCount?: number;
@@ -494,6 +500,8 @@ export interface DocumentChatCitation {
   blockId?: string | null;
   /** 锚点切片 ID，供「查看上下文」邻接查询使用。 */
   chunkId?: string | null;
+  /** 证据对应的本地 RAG documentKey，供「查看上下文」准确加载切片。 */
+  documentKey?: string;
   previewText?: string;
   /** 证据所属文献；旧会话可能没有该字段。 */
   paperId?: string;
@@ -586,6 +594,7 @@ export interface OpenAICompatibleSummaryOptions {
   model: string;
   apiMode?: OpenAICompatibleApiMode;
   temperature?: number;
+  maxOutputTokens?: number;
   reasoningEffort?: ModelReasoningEffort;
   responseLanguage?: string;
   title: string;
@@ -603,8 +612,10 @@ export interface OpenAICompatibleQaOptions {
   apiMode?: OpenAICompatibleApiMode;
   answerRenderMode?: DocumentChatRenderMode;
   temperature?: number;
+  maxOutputTokens?: number;
   reasoningEffort?: ModelReasoningEffort;
   responseLanguage?: string;
+  qaScopeMode?: ReaderQaScopeMode;
   title: string;
   authors?: string;
   year?: string;

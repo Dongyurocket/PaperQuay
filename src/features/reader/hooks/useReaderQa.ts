@@ -80,7 +80,7 @@ import type { ReaderNotesApi } from './useReaderNotes';
 import type { ReaderAnnotationsApi } from './useReaderAnnotations';
 
 export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentApi, summaryApi: ReaderSummaryApi, notesApi: ReaderNotesApi, annotationsApi: ReaderAnnotationsApi) {
-  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, assistantActivePanel, capturingScreenshot, currentDocument, document, embeddingApiKey, flatBlocks, lRef, lastDocumentSignatureRef, libraryStorageDir, loadLibraryPreviewBlocks, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaError, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaError, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
+  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, assistantActivePanel, capturingScreenshot, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, lRef, lastDocumentSignatureRef, libraryStorageDir, loadLibraryPreviewBlocks, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaError, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaError, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
   const { activateBlock, blockReparse, currentJsonName, currentPdfName, documentSource, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleTranslateDocument, handleTranslateSelectedExcerpt, loadCachedPdfDocumentText, openDocumentItem, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, summaryBlockInputs, translatedCount, translating } = documentApi;
   const { handleGeneratePaperSummary, loadMineruMarkdownForSummary } = summaryApi;
   const { handleAddSelectionToNote, handleCreateStandaloneNote, handleDeleteNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleSaveAssistantMessageAsNote, handleSelectNote, handleUpdateNote } = notesApi;
@@ -119,7 +119,11 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
   selectedQaSessionIdRef.current = selectedQaSessionId;
   selectedQaPresetIdRef.current = selectedQaPresetId;
   const resolveQaRequest = useCallback(async (question: string, options?: { tokenBudget?: number; signal?: AbortSignal }) => {
-      const scopedQa = qaScopeMode !== 'current';
+      const ragEnabledForQa =
+        qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
+      // 关闭本地 RAG 时自动将生效范围回退到当前文献，避免范围选择器隐藏后停留在 selected/library 锁死。
+      const effectiveQaScopeMode: ReaderQaScopeMode = ragEnabledForQa ? qaScopeMode : 'current';
+      const scopedQa = effectiveQaScopeMode !== 'current';
       let pdfDocumentText = '';
       let mineruDocumentText = '';
 
@@ -168,8 +172,6 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         );
       }
 
-      const ragEnabledForQa =
-        qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
       const embeddingConfigured = Boolean(
         embeddingApiKey.trim() &&
         settings.embeddingBaseUrl.trim() &&
@@ -183,18 +185,11 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         timeoutSeconds: settings.embeddingRequestTimeoutSeconds,
       };
 
-      if (qaScopeMode !== 'current') {
-        if (qaScopeMode === 'selected' && qaScopePaperIds.length === 0) {
+      if (effectiveQaScopeMode !== 'current') {
+        if (effectiveQaScopeMode === 'selected' && qaScopePaperIds.length === 0) {
           throw new Error(lRef.current(
             '请至少选择一篇文献，或切回当前文献范围。',
             'Select at least one paper, or switch back to the current paper scope.',
-          ));
-        }
-
-        if (!ragEnabledForQa) {
-          throw new Error(lRef.current(
-            '选定文献 / 全库问答需要开启本地 RAG；请开启本地 RAG 后重试，或切回当前文献。',
-            'Selected-paper and whole-library QA require local RAG. Turn it on and retry, or switch back to the current paper.',
           ));
         }
 
@@ -213,7 +208,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               pdfDocumentText,
             }
           : undefined;
-        const { documents, missing } = qaScopeMode === 'selected'
+        const { documents, missing } = effectiveQaScopeMode === 'selected'
           ? await loadScopedRagDocuments({
               papers: notePaperCandidates,
               paperIds: qaScopePaperIds,
@@ -231,14 +226,14 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               },
             })
           : { documents: [], missing: [] };
-        const libraryItems = qaScopeMode === 'library'
+        const libraryItems = effectiveQaScopeMode === 'library'
           ? buildScopedRagLibraryItems(
               notePaperCandidates,
               (paper) => createNativeLibraryWorkspaceItem(paper, libraryStorageDir),
             )
           : [];
         const scoped = await resolveScopedLocalRag({
-          scope: { mode: qaScopeMode, paperIds: qaScopePaperIds },
+          scope: { mode: effectiveQaScopeMode, paperIds: qaScopePaperIds },
           documents,
           libraryItems,
           settings,
@@ -258,6 +253,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               origin: 'local-rag',
               rag: scoped.resolution,
               skippedPaperTitles: skippedDocuments.map((entry) => entry.title),
+              scopeMode: effectiveQaScopeMode,
             }),
             citations: scoped.resolution.citations,
           };
@@ -304,6 +300,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               origin: 'local-rag',
               rag: ragResolution,
               skippedPaperTitles,
+              scopeMode: 'current',
             }),
             citations: ragResolution.citations,
           };
@@ -320,6 +317,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             ...buildQaContext({
               origin: 'pdf-text',
               rag: ragResolution,
+              scopeMode: 'current',
             }),
             ...(pdfText.truncated ? { budgetSkippedCount: 1 } : {}),
           },
@@ -339,6 +337,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           ...buildQaContext({
             origin: 'mineru-markdown',
             rag: ragResolution,
+            scopeMode: 'current',
           }),
           ...(mineruText.truncated ? { budgetSkippedCount: 1 } : {}),
         },
@@ -695,8 +694,8 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       let streamAssistantMessage: DocumentChatMessage = nextAssistantMessage;
       const commitStreamedAnswer = (answer: string) => {
         streamedAnswer = answer;
-        setQaSessions((current) =>
-          updateQaSession(
+        setQaSessions((current) => {
+          const nextSessions = updateQaSession(
             current,
             buildStreamedQaSession(
               pendingSession,
@@ -705,8 +704,12 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
               answer,
               Date.now(),
             ),
-          ),
-        );
+          );
+          qaSessionsRef.current = nextSessions;
+          return nextSessions;
+        });
+        // 无论当前 Tab 是否激活（含后台 Tab），流式完成 commit 后立即落盘，避免切走后关闭应用丢记录。
+        forceSaveCurrentPaperHistoryRef.current();
       };
 
       try {
@@ -787,8 +790,10 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             apiMode: activeQaPreset.apiMode,
             answerRenderMode: qaAnswerRenderMode,
             temperature: getModelRuntimeConfig(settings, 'qa').temperature,
+            maxOutputTokens: activeQaPreset.maxOutputTokens,
             reasoningEffort: qaReasoningEffort,
             responseLanguage: settings.uiLanguage === 'en-US' ? 'English' : 'Simplified Chinese',
+            qaScopeMode: qaRequest.qaContext.scopeMode,
             title: currentDocument.title,
             authors: currentDocument.creators || undefined,
             year: currentDocument.year || undefined,
@@ -1104,6 +1109,9 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         qaModelPresets,
         qaRagEnabled,
         qaReasoningEffort,
+        qaScopeMode,
+        qaScopePaperIds,
+        qaScopePaperOptions,
         qaInput,
         qaSessions,
         readerLocaleText,
@@ -1118,6 +1126,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         selectedQaSessionId,
         statusMessage,
         translatedCount,
+        updateQaScope,
       ],
     );
   const effect_265 = useCallback(() => {

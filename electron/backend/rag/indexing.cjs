@@ -1207,7 +1207,8 @@ function commitStagedRebuild(db, request) {
       !meta ||
       meta.source_signature !== sourceSignature ||
       meta.embedding_model_key !== embeddingModelKey ||
-      (meta.extractor_version ?? null) !== extractorVersion
+      (meta.extractor_version ?? null) !== extractorVersion ||
+      Number(meta.total_chunk_count) !== totalChunkCount
     ) {
       throw new Error('RAG staged rebuild config does not match the prepared staging rows');
     }
@@ -1219,10 +1220,27 @@ function commitStagedRebuild(db, request) {
       )
       .all(documentKey, sourceType);
 
-    if (rows.length < totalChunkCount) {
+    if (rows.length !== totalChunkCount) {
       throw new Error(
-        'RAG staged rebuild incomplete: staged ' + rows.length + ' of ' + totalChunkCount + ' chunks',
+        'RAG staged rebuild count mismatch: staged ' + rows.length + ' of ' + totalChunkCount + ' chunks',
       );
+    }
+
+    const expectedRaw = Array.isArray(request?.expectedChunkIds)
+      ? request.expectedChunkIds
+      : Array.isArray(request?.chunkIds)
+        ? request.chunkIds
+        : null;
+    if (expectedRaw !== null) {
+      const expectedSet = new Set(expectedRaw.map((id) => cleanString(id)).filter(Boolean));
+      const stagedSet = new Set(rows.map((row) => cleanString(row.chunk_id)).filter(Boolean));
+      const missing = [...expectedSet].filter((id) => !stagedSet.has(id));
+      const unexpected = [...stagedSet].filter((id) => !expectedSet.has(id));
+      if (expectedSet.size !== totalChunkCount || missing.length > 0 || unexpected.length > 0) {
+        throw new Error(
+          'RAG staged rebuild chunk mismatch: missing=' + missing.length + ', unexpected=' + unexpected.length,
+        );
+      }
     }
 
     const firstEmbedding = rows.find((row) => row.embedding)?.embedding ?? null;
@@ -1309,6 +1327,7 @@ function failStagedRebuild(db, request) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
   const message = cleanString(request?.errorMessage) || 'RAG rebuild failed';
+  clearStaleTextIndexCache(documentKey, sourceType);
 
   db.prepare(
     'UPDATE rag_indexes SET rebuild_error = ?, rebuild_attempted_at = ? ' +
@@ -1330,14 +1349,22 @@ function discardStagedRebuild(db, request) {
   });
 }
 
-/** 启动清理：文献索引已被删除（或从未存在）的暂存行无法再提交。 */
+/** 启动清理：文献索引已被删除（或从未存在）的暂存行无法再提交，按 (document_key, source_type) 联合匹配。 */
 function cleanupOrphanStaging(db) {
   try {
     db.exec(
       'DELETE FROM rag_index_staging ' +
-      'WHERE document_key NOT IN (SELECT document_key FROM rag_indexes);' +
+      'WHERE NOT EXISTS (' +
+      '  SELECT 1 FROM rag_indexes ' +
+      '  WHERE rag_indexes.document_key = rag_index_staging.document_key ' +
+      '    AND rag_indexes.source_type = rag_index_staging.source_type' +
+      ');' +
       'DELETE FROM rag_index_staging_meta ' +
-      'WHERE document_key NOT IN (SELECT document_key FROM rag_indexes);',
+      'WHERE NOT EXISTS (' +
+      '  SELECT 1 FROM rag_indexes ' +
+      '  WHERE rag_indexes.document_key = rag_index_staging_meta.document_key ' +
+      '    AND rag_indexes.source_type = rag_index_staging_meta.source_type' +
+      ');',
     );
   } catch (error) {
     console.warn('[paperquay] Failed to clean orphan RAG staging rows.', toError(error));
@@ -1397,6 +1424,8 @@ function removeDocumentIndex(db, { documentKey }) {
 
     deleteDocumentSourceData(db, key, 'mineru-markdown');
     deleteDocumentSourceData(db, key, 'pdf-text');
+    db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(key);
+    db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(key);
     rebuildDocumentVectors(db, key);
     return { removed: indexCount > 0 || chunkCount > 0 };
   });

@@ -6,15 +6,18 @@ function findFirstAnswerMarker(text: string): number {
   return marker?.index ?? -1;
 }
 
-function containsReasoningLeak(text: string): boolean {
-  return /\b(?:considering|thinking|reasoning|analysis|i need to|i should|i will|i'll|we need to|we should|let's|the user|it seems|looks like|likely|ensure to|need to provide|need answer|craft the answer)\b/i.test(
-    text,
-  );
-}
+/**
+ * 仅匹配高度确定的英文元提示泄露句首（模型把内部规划/角色自白当正文吐出），
+ * 绝不按 analysis / considering / reasoning / likely / it seems 等正常英文学术词误杀正文。
+ */
+const EXPLICIT_META_LEAK_LINE_PATTERN =
+  /^\s*(?:(?:the user(?:'s)?\s+(?:is asking|asks?|wants?|question\s+is)\b)|(?:i need to\s+(?:answer|provide|check|summarize|craft|respond|explain the user)\b)|(?:i should\s+(?:answer|provide|check|summarize|craft|respond)\b)|(?:let(?:'s| us)\s+(?:craft|write|formulate|check the (?:provided )?context)\b)|(?:(?:thinking process|chain of thought|internal reasoning|scratchpad)\s*[:：]))/i;
 
 function stripThinkContent(text: string): string {
-  const result = String(text ?? '').replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '').trim();
-  const openThink = result.match(/<think\b[^>]*>/i);
+  const result = String(text ?? '')
+    .replace(/<(?:think|thought|scratchpad)\b[^>]*>[\s\S]*?<\/(?:think|thought|scratchpad)>/gi, '')
+    .trim();
+  const openThink = result.match(/<(?:think|thought|scratchpad)\b[^>]*>/i);
 
   if (!openThink || openThink.index === undefined) {
     return result;
@@ -33,33 +36,26 @@ function stripThinkContent(text: string): string {
 
 function stripReasoningLeak(text: string): string {
   let result = stripThinkContent(text)
-    .replace(/<\/?(?:analysis|reasoning|thought|scratchpad)\b[^>]*>/gi, '')
+    .replace(/<\/?(?:think|thought|scratchpad)\b[^>]*>/gi, '')
     .trim();
-  const markerIndex = findFirstAnswerMarker(result);
-
-  if (markerIndex > 0 && containsReasoningLeak(result.slice(0, markerIndex))) {
-    result = result.slice(markerIndex).trimStart();
-  }
 
   const lines = result.split(/\r?\n/);
   let dropCount = 0;
 
   while (
     dropCount < lines.length - 1 &&
-    /^\s*(?:considering|thinking|reasoning|analysis|i need to|i should|i will|i'll|we need to|we should|let's|the user|it seems|looks like|likely|need to provide|need answer|craft the answer)\b/i.test(
-      lines[dropCount],
-    )
+    EXPLICIT_META_LEAK_LINE_PATTERN.test(lines[dropCount])
   ) {
     dropCount += 1;
   }
 
   result = dropCount > 0 ? lines.slice(dropCount).join('\n').trimStart() : result;
 
-  return result.replace(/^\s*(?:final answer|answer|assistant)\s*[:：]\s*/i, '').trim();
+  return result.replace(/^\s*(?:final answer|assistant)\s*[:：]\s*/i, '').trim();
 }
 
 export function cleanQaAssistantOutput(text: string): string {
   return stripReasoningLeak(text)
-    .replace(/<\/?think\b[^>]*>/gi, '')
+    .replace(/<\/?(?:think|thought|scratchpad)\b[^>]*>/gi, '')
     .trim();
 }

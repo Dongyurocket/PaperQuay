@@ -31,6 +31,7 @@ export interface LlmMetadataExtractionRequest {
   apiKey: string;
   model: string;
   apiMode?: string;
+  maxOutputTokens?: number;
   /** 已知的文献标题（可能来自文件名），用于给模型提供上下文。 */
   title?: string | null;
   /** 文献开头文本（通常是首页），抽取依据。 */

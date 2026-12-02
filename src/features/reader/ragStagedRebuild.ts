@@ -114,6 +114,7 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
       embeddingModelKey,
       extractorVersion: input.extractorVersion,
       totalChunkCount,
+      expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
     });
 
     emitRagIndexStatusUpdated({

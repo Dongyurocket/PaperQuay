@@ -6,6 +6,7 @@ import type {
   RagDocumentIndexStatus,
   RagRetrievalResult,
   RagFtsStatus,
+  ReaderQaScopeMode,
 } from '../../types/reader';
 
 export interface QaRequestContextResolution {
@@ -92,17 +93,20 @@ export function buildQaContext(options: {
   origin: DocumentChatQaContextOrigin;
   rag?: LocalRagResolution | null;
   skippedPaperTitles?: string[];
+  scopeMode?: ReaderQaScopeMode;
 }): DocumentChatQaContext {
   if (!options.rag) {
     return {
       origin: options.origin,
       retrievalState: 'disabled',
+      ...(options.scopeMode ? { scopeMode: options.scopeMode } : {}),
     };
   }
 
   return {
     origin: options.origin,
     retrievalState: toQaContextState(options.rag.kind),
+    ...(options.scopeMode ? { scopeMode: options.scopeMode } : {}),
     retrievedChunkCount:
       options.rag.kind === 'retrieved' ? options.rag.retrievedChunkCount : undefined,
     indexedChunkCount:
@@ -248,8 +252,23 @@ export function formatQaContextHint(
 
   const originLabel = formatOriginLabel(context.origin, l);
   const indexProgress = formatIndexedProgress(context, l);
+  const scopeLabelZh =
+    context.scopeMode === 'selected'
+      ? '选定文献'
+      : context.scopeMode === 'library'
+        ? '整个文献库'
+        : '当前文献';
+  const scopeLabelEn =
+    context.scopeMode === 'selected'
+      ? 'selected papers'
+      : context.scopeMode === 'library'
+        ? 'whole library'
+        : 'current paper';
   const retrievalDetails = context.ftsStatuses ? [
-    l('检索范围：当前文献；已检索向量通道。', 'Scope: current paper; vector channel searched.'),
+    l(
+      `检索范围：${scopeLabelZh}；已检索向量通道。`,
+      `Scope: ${scopeLabelEn}; vector channel searched.`,
+    ),
     context.ftsStatuses.includes('searched')
       ? l(`关键词通道已检索，命中 ${context.ftsHitCount ?? 0} 个候选。`, `Keyword channel searched; ${context.ftsHitCount ?? 0} candidates matched.`)
       : '',

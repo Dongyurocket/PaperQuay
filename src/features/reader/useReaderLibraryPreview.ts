@@ -849,6 +849,7 @@ export function useReaderLibraryPreview({
           apiKey: summaryModelPreset.apiKey.trim(),
           model: summaryModelPreset.model,
           apiMode: summaryModelPreset.apiMode,
+          maxOutputTokens: summaryModelPreset.maxOutputTokens,
           temperature: getModelRuntimeConfig(settings, 'summary').temperature,
           reasoningEffort: getModelRuntimeConfig(settings, 'summary').reasoningEffort,
           title: item.title,

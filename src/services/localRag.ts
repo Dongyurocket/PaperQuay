@@ -10,6 +10,7 @@ import type {
 import {
   buildRagContextText,
   buildRagRetrievalQuery,
+  buildReaderRagDocumentKey,
   filterRelevantRetrievals,
   mergeHybridSourceRetrievals,
   prepareReaderRagDocument,
@@ -448,6 +449,10 @@ export async function resolveLocalRag(input: {
   syncIndexing?: boolean;
   /** 当前文献证据的 token 预算；未提供时不主动截取。 */
   tokenBudget?: number;
+  /** 多文献合并时把引用编号整体后移，避免 [n] 冲突。 */
+  citationIndexOffset?: number;
+  /** 多文献范围在 Source 头部输出论文标题/作者/年份。 */
+  includePaperHeader?: boolean;
 }): Promise<LocalRagResolution> {
   if (input.signal?.aborted) {
     const error = new Error('RAG resolution aborted');
@@ -725,8 +730,13 @@ export async function resolveLocalRag(input: {
     topK: input.settings.localRagTopK,
     mineruBlocks: input.mineruBlocks,
     preparedSources: preparedDocument.sources,
+    documentKey: preparedDocument.documentKey,
     paperId: input.item.itemKey,
     paperTitle: input.item.title,
+    paperAuthors: input.item.creators || undefined,
+    paperYear: input.item.year || undefined,
+    includePaperHeader: input.includePaperHeader,
+    citationIndexOffset: input.citationIndexOffset,
     question: input.question,
     tokenBudget: input.tokenBudget,
   });
@@ -1007,6 +1017,8 @@ export async function resolveScopedLocalRag(input: {
         pdfDocumentText: document.pdfDocumentText,
         signal: input.signal,
         tokenBudget: perDocumentBudget,
+        citationIndexOffset: citationOffset,
+        includePaperHeader: true,
       });
 
       if (resolution.kind !== 'retrieved' || !resolution.documentText.trim()) {
@@ -1018,19 +1030,10 @@ export async function resolveScopedLocalRag(input: {
         continue;
       }
 
-      const citations = resolution.citations.map((citation, index) => {
-        const label = String(citationOffset + index + 1);
-        return { ...citation, id: `cite:${label}`, label };
-      });
-      const offset = citationOffset;
-      const renumberedText = resolution.documentText.replace(
-        /^# Source \[(\d+)\]$/gm,
-        (_match, number: string) => `# Source [${Number(number) + offset}]`,
-      );
       citationOffset += resolution.citations.length;
       retrieved.push({
         item: document.item,
-        resolution: { ...resolution, documentText: renumberedText, citations },
+        resolution,
       });
     }
 
@@ -1152,11 +1155,24 @@ export async function resolveScopedLocalRag(input: {
     };
   }
 
-  const paperByKey = new Map<string, { paperId: string; paperTitle: string }>();
+  const paperByKey = new Map<string, {
+    documentKey: string;
+    paperId: string;
+    paperTitle: string;
+    paperAuthors?: string;
+    paperYear?: string;
+  }>();
   for (const item of input.libraryItems) {
-    paperByKey.set(item.itemKey, { paperId: item.itemKey, paperTitle: item.title });
-    paperByKey.set(item.workspaceId, { paperId: item.itemKey, paperTitle: item.title });
-    paperByKey.set(`native-library:${item.itemKey}`, { paperId: item.itemKey, paperTitle: item.title });
+    const info = {
+      documentKey: buildReaderRagDocumentKey(item),
+      paperId: item.itemKey,
+      paperTitle: item.title,
+      paperAuthors: item.creators || undefined,
+      paperYear: item.year || undefined,
+    };
+    paperByKey.set(item.itemKey, info);
+    paperByKey.set(item.workspaceId, info);
+    paperByKey.set(`native-library:${item.itemKey}`, info);
   }
 
   const contextDocument = buildRagContextText({
@@ -1164,6 +1180,7 @@ export async function resolveScopedLocalRag(input: {
     topK: input.settings.localRagTopK,
     mineruBlocks: [],
     preparedSources: [],
+    includePaperHeader: true,
     question: input.question,
     paperLookup: (result) => {
       const key = result.documentKey ?? '';

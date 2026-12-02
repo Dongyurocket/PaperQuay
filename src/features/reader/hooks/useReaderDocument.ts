@@ -1636,34 +1636,29 @@ export function useReaderDocument(state: ReaderTabState) {
   }, [saveCurrentPaperHistory]);
   const effect_254 = useCallback(() => {
     if (
-      !isActive ||
       qaHistoryReadyWorkspaceRef.current !== currentDocument.workspaceId
     ) {
       return undefined;
     }
 
-    const timer = window.setTimeout(saveCurrentPaperHistory, 300);
+    // 任意挂载 Tab（含后台 Tab）的 QA 会话变更都应落盘，不再受 isActive 门控。
+    const timer = window.setTimeout(() => forceSaveCurrentPaperHistoryRef.current(), 300);
     return () => window.clearTimeout(timer);
   }, [
     currentDocument.workspaceId,
-    isActive,
     qaSessions,
     saveCurrentPaperHistory,
     selectedQaPresetId,
     selectedQaSessionId,
   ]);
   const effect_255 = useCallback(() => {
-    if (!isActive) {
-      return undefined;
-    }
-
     const handleBeforeUnload = () => forceSaveCurrentPaperHistoryRef.current();
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       forceSaveCurrentPaperHistoryRef.current();
     };
-  }, [currentDocument.workspaceId, isActive]);
+  }, [currentDocument.workspaceId]);
   const handleSplitResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
       startSplitResize(event, {
         onStart: () => setIsDraggingSplitter(true),

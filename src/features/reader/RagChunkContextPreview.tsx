@@ -3,11 +3,14 @@ import { ChevronDown, ChevronUp, Loader2, MapPin, X } from 'lucide-react';
 
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { ragGetChunkContext } from '../../services/rag.ts';
+import { resolveChunkContextDocumentKey } from './readerRag.ts';
 import type {
   DocumentChatCitation,
   RagChunkContextResponse,
   RagChunkContextSlice,
 } from '../../types/reader.ts';
+
+export { resolveChunkContextDocumentKey };
 
 interface RagChunkContextPreviewProps {
   documentKey: string;
@@ -30,6 +33,7 @@ export function RagChunkContextPreview({
   onLocate,
 }: RagChunkContextPreviewProps) {
   const l = useLocaleText();
+  const effectiveDocumentKey = resolveChunkContextDocumentKey(citation, documentKey);
   const [beforeCount, setBeforeCount] = useState(1);
   const [afterCount, setAfterCount] = useState(1);
   const [loading, setLoading] = useState(false);
@@ -42,10 +46,10 @@ export function RagChunkContextPreview({
     setAfterCount(1);
     setResponse(null);
     setError(null);
-  }, [citation.id, citation.chunkId]);
+  }, [citation.id, citation.chunkId, effectiveDocumentKey]);
 
   useEffect(() => {
-    if (!citation.chunkId) {
+    if (!citation.chunkId || !effectiveDocumentKey) {
       return;
     }
 
@@ -54,7 +58,7 @@ export function RagChunkContextPreview({
     setError(null);
 
     ragGetChunkContext({
-      documentKey,
+      documentKey: effectiveDocumentKey,
       sourceType: citation.sourceType,
       chunkId: citation.chunkId,
       before: beforeCount,
@@ -80,7 +84,7 @@ export function RagChunkContextPreview({
     return () => {
       disposed = true;
     };
-  }, [documentKey, citation.chunkId, citation.sourceType, beforeCount, afterCount]);
+  }, [effectiveDocumentKey, citation.chunkId, citation.sourceType, beforeCount, afterCount]);
 
   const positionLabel = (position: RagChunkContextSlice['position']) => {
     if (position === 'before') {
