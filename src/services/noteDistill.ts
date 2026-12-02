@@ -53,6 +53,7 @@ export async function distillExcerpt(request: {
   text: string;
   paperTitle?: string;
   pageLabel?: string;
+  outputLanguage?: string;
 }): Promise<NoteDistillResult> {
   const model = await loadQaModelPreset();
 
@@ -67,6 +68,7 @@ export async function distillExcerpt(request: {
         text: request.text,
         paperTitle: request.paperTitle ?? '',
         pageLabel: request.pageLabel ?? '',
+        outputLanguage: request.outputLanguage ?? 'follow-excerpt',
       },
     });
   } catch (error) {

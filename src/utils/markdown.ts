@@ -1,3 +1,5 @@
+import { sanitizeReparsedOutput } from '../shared/blockReparseSanitizer.cjs';
+
 const MATH_FENCE_START_PATTERN = /^```(?:latex|tex|math|katex)\s*$/i;
 const CODE_FENCE_PATTERN = /^```/;
 const PROTECTED_MATH_PATTERN =
@@ -658,33 +660,10 @@ export function reconstructNomenclature(text: string): string {
 }
 
 /**
- * 防御性清洗大模型返回的重析文本
- * 严格剥离思考内容、外部代码块包裹与可能逃逸的废话前缀，确保输出纯净无瑕
+ * 防御性清洗大模型返回的重析文本（复用前后端共享 sanitizer，含未闭合 <think> 清洗）
  */
 export function sanitizeClientReparsedText(text: string): string {
-  if (!text) return '';
-  let result = text.trim();
-
-  // 1. 过滤思考标签
-  result = result.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-
-  // 2. 剥离外层代码块包裹
-  const codeBlockMatch = result.match(/^```(?:markdown|md|latex|text)?\s*\n([\s\S]*?)\n```$/i);
-  if (codeBlockMatch) {
-    result = codeBlockMatch[1].trim();
-  }
-
-  // 3. 剥离可能逃逸的多余开头话术
-  result = result.replace(
-    /^(?:(?:Here is|Below is|This is)(?: the)? (?:corrected|re-parsed|reconstructed|formatted) (?:text|content|markdown|table)?:?\s*)+/i,
-    '',
-  );
-  result = result.replace(
-    /^(?:(?:这是|以下|为您|如下|重新识别结果)[^\n\r：:]*?[：:]\s*)+/i,
-    '',
-  );
-
-  return result.trim();
+  return sanitizeReparsedOutput(text);
 }
 
 export function separateCollidingDollarMath(text: string): string {

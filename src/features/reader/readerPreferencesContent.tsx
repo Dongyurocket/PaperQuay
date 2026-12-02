@@ -27,6 +27,7 @@ import { resolveSummaryOutputLanguage } from '../../services/summarySource';
 import type { LibraryImportMode, LibrarySettings } from '../../types/library';
 import type { ReaderSettings } from '../../types/reader';
 import {
+  DEFAULT_QA_QUICK_TEMPLATES,
   buildLanguageOptions,
   buildQaSourceOptions,
   buildRagSourceOptions,
@@ -1540,6 +1541,45 @@ export function ReaderPreferencesContent({
               </div>
             </div>
           </SettingsField>
+
+          <SettingsField
+            label={l('翻译术语表与领域风格规则', 'Translation Glossary & Domain Style Rules')}
+            description={l(
+              '在核心学术翻译规范之后追加术语映射与风格偏好（单段、整篇批量与标题翻译统一生效）。',
+              'Appended after core academic translation rules for single-segment, batch, and title translation.',
+            )}
+          >
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('术语表（每行一条：原词 => 译词）', 'Terminology Glossary (one per line: Source => Target)')}
+                </div>
+                <SettingsTextarea
+                  rows={4}
+                  value={settings.translationGlossary}
+                  onChange={(event) => onSettingChange('translationGlossary', event.target.value)}
+                  placeholder={l(
+                    '例如：\nTransformer => Transformer\nAttention => 注意力机制\nAblation study => 消融实验',
+                    'e.g.\nTransformer => Transformer\nAttention => 注意力机制\nAblation study => 消融实验',
+                  )}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('领域风格规则', 'Domain Style Rules')}
+                </div>
+                <SettingsTextarea
+                  rows={3}
+                  value={settings.translationStyleRules}
+                  onChange={(event) => onSettingChange('translationStyleRules', event.target.value)}
+                  placeholder={l(
+                    '例如：流体力学与声学领域偏好；首次出现英文缩写保留括号原词；句式简明克制。',
+                    'e.g. Prefer formal aeroacoustics terminology; keep English acronyms in parentheses on first mention.',
+                  )}
+                />
+              </div>
+            </div>
+          </SettingsField>
         </>
       ) : null}
 
@@ -1944,6 +1984,154 @@ export function ReaderPreferencesContent({
                 progress={batchSummaryProgress}
                 tone="emerald"
               />
+            </div>
+          </SettingsField>
+
+          <SettingsField
+            label={l('Prompt 补充指令与笔记提炼语言', 'Prompt Additional Instructions & Note Distill Language')}
+            description={l(
+              '补充指令追加在受保护的核心科研证据与输出契约之后，不会破坏引用标记或 JSON 结构。',
+              'Additional instructions are appended after the protected evidence and formatting contract without breaking citations or JSON schemas.',
+            )}
+          >
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('问答（QA）补充指令', 'QA Additional Instructions')}
+                </div>
+                <SettingsTextarea
+                  rows={3}
+                  value={settings.qaAdditionalInstructions}
+                  onChange={(event) => onSettingChange('qaAdditionalInstructions', event.target.value)}
+                  placeholder={l(
+                    '例如：优先用要点和表格对比核心数值；涉及实验结论时同时注明数据集与指标口径。',
+                    'e.g. Prefer concise bullets and tables for numeric comparisons; state dataset and metric definitions.',
+                  )}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('论文概览（Overview）补充指令', 'Overview Additional Instructions')}
+                </div>
+                <SettingsTextarea
+                  rows={3}
+                  value={settings.summaryAdditionalInstructions}
+                  onChange={(event) => onSettingChange('summaryAdditionalInstructions', event.target.value)}
+                  placeholder={l(
+                    '例如：重点关注控制方程、数值求解方案与计算耗时对比。',
+                    'e.g. Highlight governing equations, numerical solvers, and runtime comparisons.',
+                  )}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('AI 提炼摘录卡输出语言', 'Note Distillation Output Language')}
+                </div>
+                <SettingsSelect
+                  value={settings.noteDistillOutputLanguage}
+                  onChange={(event) => onSettingChange('noteDistillOutputLanguage', event.target.value)}
+                >
+                  <option value="follow-excerpt">{l('跟随原文摘录语言', 'Follow Excerpt Language')}</option>
+                  <option value="follow-ui">{l('跟随界面语言（允许英文摘录→中文笔记）', 'Follow UI Language (allows EN excerpt → ZH note)')}</option>
+                  <option value="Simplified Chinese">{l('固定简体中文', 'Always Simplified Chinese')}</option>
+                  <option value="English">{l('固定英文', 'Always English')}</option>
+                </SettingsSelect>
+              </div>
+            </div>
+          </SettingsField>
+
+          <SettingsField
+            label={l('侧边会话快捷模板（/ 指令）', 'Sidechat Quick Templates (/ Commands)')}
+            description={l(
+              '在侧边问答输入框键入 `/` 可快速触发这些模板，支持自定义增删改或一键恢复默认。',
+              'Type `/` in the sidechat composer to invoke these prompt templates. Add, edit, remove, or restore defaults anytime.',
+            )}
+          >
+            <div className="space-y-2.5">
+              {(settings.qaQuickTemplates ?? []).map((tpl, idx) => (
+                <div
+                  key={tpl.id}
+                  className="space-y-2 rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3"
+                >
+                  <div className="grid gap-2 sm:grid-cols-[140px_1fr_auto]">
+                    <SettingsInput
+                      value={tpl.command}
+                      onChange={(event) => {
+                        const raw = event.target.value.trim();
+                        const cmd = raw ? (raw.startsWith('/') ? raw : `/${raw}`) : '/';
+                        const next = settings.qaQuickTemplates.map((item, i) =>
+                          i === idx ? { ...item, command: cmd } : item,
+                        );
+                        onSettingChange('qaQuickTemplates', next);
+                      }}
+                      placeholder="/command"
+                    />
+                    <SettingsInput
+                      value={tpl.label}
+                      onChange={(event) => {
+                        const next = settings.qaQuickTemplates.map((item, i) =>
+                          i === idx ? { ...item, label: event.target.value } : item,
+                        );
+                        onSettingChange('qaQuickTemplates', next);
+                      }}
+                      placeholder={l('模板名称', 'Template label')}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = settings.qaQuickTemplates.filter((_, i) => i !== idx);
+                        onSettingChange('qaQuickTemplates', next);
+                      }}
+                      className="rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs font-medium text-[var(--pq-danger)] transition hover:opacity-85"
+                    >
+                      {l('删除', 'Delete')}
+                    </button>
+                  </div>
+                  <SettingsTextarea
+                    rows={2}
+                    value={tpl.prompt}
+                    onChange={(event) => {
+                      const next = settings.qaQuickTemplates.map((item, i) =>
+                        i === idx ? { ...item, prompt: event.target.value } : item,
+                      );
+                      onSettingChange('qaQuickTemplates', next);
+                    }}
+                    placeholder={l('输入发送给问答模型的模板提示词…', 'Enter the prompt text to insert or send...')}
+                  />
+                </div>
+              ))}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextIndex = (settings.qaQuickTemplates?.length ?? 0) + 1;
+                    onSettingChange('qaQuickTemplates', [
+                      ...(settings.qaQuickTemplates ?? []),
+                      {
+                        id: `custom-tpl-${Date.now()}`,
+                        command: `/custom${nextIndex}`,
+                        label: l(`自定义模板 ${nextIndex}`, `Custom Template ${nextIndex}`),
+                        prompt: l('请基于当前论文证据回答：', 'Answer based on the current paper evidence:'),
+                      },
+                    ]);
+                  }}
+                  className="rounded-xl border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-3 py-2 text-xs font-medium text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
+                >
+                  {l('新增快捷模板', 'Add Quick Template')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSettingChange(
+                      'qaQuickTemplates',
+                      DEFAULT_QA_QUICK_TEMPLATES.map((item) => ({ ...item })),
+                    )
+                  }
+                  className="rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs font-medium text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-hover)]"
+                >
+                  {l('恢复默认模板', 'Restore Defaults')}
+                </button>
+              </div>
             </div>
           </SettingsField>
         </>

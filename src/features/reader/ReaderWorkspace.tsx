@@ -5,7 +5,8 @@ import BlockViewer from '../blocks/BlockViewer';
 import PdfViewer from '../pdf/PdfViewer';
 import type { BlockReparseOverrideApi } from '../../services/blockReparseOverrides';
 import { useLocaleText } from '../../i18n/uiLanguage';
-import type { LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
+import type { LiteratureCategory, LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
+import type { QaScopePaperOption } from './assistantSidebarChat';
 import { ReaderWorkspaceOverview } from './readerWorkspaceOverview';
 import { ReaderWorkspaceHeader } from './readerWorkspaceHeader';
 import { FloatingAssistantPanel, SelectionQuickActions } from './readerWorkspaceOverlays';
@@ -40,6 +41,7 @@ import type {
   PdfSource,
   PositionedMineruBlock,
   QaModelPreset,
+  QaQuickPromptTemplate,
   ReaderQaScopeMode,
   ReaderViewMode,
   SelectedExcerpt,
@@ -123,6 +125,7 @@ interface ReaderWorkspaceProps {
   onPdfBlockSelect: (block: PositionedMineruBlock, context?: PdfBlockSelectContext) => void;
   onBlockClick: (block: PositionedMineruBlock) => void;
   onAddBlockToNote: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
+  onAskBlockInQa?: (block: PositionedMineruBlock) => void;
   onRetranslateBlock: (block: PositionedMineruBlock) => void;
   onTranslationDisplayModeChange: (mode: TranslationDisplayMode) => void;
   onTextSelect: (selection: TextSelectionPayload, source: TextSelectionSource) => void;
@@ -158,7 +161,11 @@ interface ReaderWorkspaceProps {
   qaRagEnabled: boolean;
   qaScopeMode: ReaderQaScopeMode;
   qaScopePaperIds: string[];
-  qaScopePaperOptions: Array<{ id: string; title: string }>;
+  qaScopePaperOptions: QaScopePaperOption[];
+  qaScopeCategories?: LiteratureCategory[];
+  qaQuickTemplates?: QaQuickPromptTemplate[];
+  chatFocusSignal?: number;
+  activeNoteTitle?: string | null;
   qaAnswerRenderMode: DocumentChatRenderMode;
   qaReasoningEffort: ModelReasoningEffort;
   screenshotLoading: boolean;
@@ -173,14 +180,23 @@ interface ReaderWorkspaceProps {
   onQaReasoningEffortChange: (reasoningEffort: ModelReasoningEffort) => void;
   onQaSessionCreate: () => void;
   onQaSessionSelect: (sessionId: string) => void;
+  onQaSessionRename?: (sessionId: string, title: string) => void;
   onQaSessionDelete: (sessionId: string) => void;
+  onQaExportSessionMarkdown?: (sessionId?: string) => void;
+  onQaSaveSessionAsNote?: (sessionId?: string) => void;
+  onQaRegenerateMessage?: (messageId: string) => void;
+  onQaEditAndResendMessage?: (messageId: string, nextContent: string) => void;
+  onQaDeleteMessage?: (messageId: string) => void;
   onSelectImageAttachments: () => void;
   onSelectFileAttachments: () => void;
+  onAddAttachments?: (attachments: DocumentChatAttachment[]) => void;
   onCaptureScreenshot: () => void;
   onRemoveAttachment: (attachmentId: string) => void;
   onCitationClick: (citation: DocumentChatCitation) => void;
+  onCitationOpenInNewTab?: (citation: DocumentChatCitation) => void;
   onCitationContext?: (citation: DocumentChatCitation) => void;
   onSaveAssistantMessageAsNote: (message: DocumentChatMessage) => void;
+  onAppendAssistantMessageToNote?: (message: DocumentChatMessage) => void;
   qaLoading: boolean;
   qaError: string;
   selectedExcerpt: SelectedExcerpt | null;
@@ -249,6 +265,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     onPdfBlockSelect,
     onBlockClick,
     onAddBlockToNote,
+    onAskBlockInQa,
     onRetranslateBlock,
     onTextSelect,
     selectedExcerpt,
@@ -519,6 +536,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               onBlockSelect={onPdfBlockSelect}
               onOutlineNavigateBlock={onBlockClick}
               onAddBlockToNote={onAddBlockToNote}
+              onAskBlockInQa={onAskBlockInQa}
               blockClickOpensQuickActions={readingViewMode === 'pdf-only'}
               onAnnotationSelect={onSelectAnnotation}
               onTextSelect={handlePdfTextSelect}
@@ -585,6 +603,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   translationBusy={translating}
                   onBlockClick={onBlockClick}
                   onAddBlockToNote={onAddBlockToNote}
+                  onAskBlockInQa={onAskBlockInQa}
                   onRetranslateBlock={onRetranslateBlock}
                   blockReparse={props.blockReparse}
                   onBlockReparseApplied={props.onBlockReparseApplied}
@@ -608,6 +627,17 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
         aiConfigured={aiConfigured}
         autoTranslateSelection={props.autoTranslateSelection}
         onAppendSelectedExcerptToQa={onAppendSelectedExcerptToQa}
+        onAskBlockInQa={
+          onAskBlockInQa && selectedExcerpt?.blockId
+            ? () => {
+                const targetBlock = blocks.find((block) => block.blockId === selectedExcerpt.blockId);
+                if (targetBlock) {
+                  onAskBlockInQa(targetBlock);
+                  onClearSelectedExcerpt();
+                }
+              }
+            : undefined
+        }
         onAddSelectionToNote={onAddSelectionToNote}
         onDistillSelectionToNote={onDistillSelectionToNote}
         onDistillSelectionAppendToCard={onDistillSelectionAppendToCard}
@@ -672,6 +702,10 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     qaScopeMode: props.qaScopeMode,
     qaScopePaperIds: props.qaScopePaperIds,
     qaScopePaperOptions: props.qaScopePaperOptions,
+    qaScopeCategories: props.qaScopeCategories,
+    qaQuickTemplates: props.qaQuickTemplates,
+    chatFocusSignal: props.chatFocusSignal,
+    activeNoteTitle: props.activeNoteTitle,
     qaAnswerRenderMode: props.qaAnswerRenderMode,
     qaReasoningEffort: props.qaReasoningEffort,
     screenshotLoading: props.screenshotLoading,
@@ -686,15 +720,24 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     onQaReasoningEffortChange: props.onQaReasoningEffortChange,
     onSessionCreate: props.onQaSessionCreate,
     onSessionSelect: props.onQaSessionSelect,
+    onSessionRename: props.onQaSessionRename,
     onSessionDelete: props.onQaSessionDelete,
+    onExportSessionMarkdown: props.onQaExportSessionMarkdown,
+    onSaveSessionAsNote: props.onQaSaveSessionAsNote,
+    onRegenerateMessage: props.onQaRegenerateMessage,
+    onEditAndResendMessage: props.onQaEditAndResendMessage,
+    onDeleteMessage: props.onQaDeleteMessage,
     onAppendSelectedExcerpt: props.onAppendSelectedExcerptToQa,
     onSelectImageAttachments: props.onSelectImageAttachments,
     onSelectFileAttachments: props.onSelectFileAttachments,
+    onAddAttachments: props.onAddAttachments,
     onCaptureScreenshot: props.onCaptureScreenshot,
     onRemoveAttachment: props.onRemoveAttachment,
     onCitationClick: props.onCitationClick,
+    onCitationOpenInNewTab: props.onCitationOpenInNewTab,
     onCitationContext: props.onCitationContext,
     onSaveAssistantMessageAsNote: props.onSaveAssistantMessageAsNote,
+    onAppendAssistantMessageToNote: props.onAppendAssistantMessageToNote,
   };
 
   useEffect(() => {

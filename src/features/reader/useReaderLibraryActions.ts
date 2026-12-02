@@ -775,6 +775,9 @@ export function useReaderLibraryActions({
           sourceLanguage: settings.translationSourceLanguage,
           targetLanguage: settings.translationTargetLanguage,
           temperature: getModelRuntimeConfig(settings, 'translation').temperature,
+          paperTitle: item.title || undefined,
+          glossary: settings.translationGlossary || undefined,
+          styleRules: settings.translationStyleRules || undefined,
           translateBatch: translateBlocksOpenAICompatible,
         });
         const translations = result.translations;
@@ -1096,6 +1099,10 @@ export function useReaderLibraryActions({
             sourceLanguage: settings.translationSourceLanguage,
             targetLanguage: 'Simplified Chinese',
             text: sourceTitle,
+            requestsPerMinute: settings.translationRequestsPerMinute,
+            glossary: settings.translationGlossary || undefined,
+            styleRules: settings.translationStyleRules || undefined,
+            translationKind: 'title',
           })
         ).trim();
 
@@ -1224,6 +1231,10 @@ export function useReaderLibraryActions({
                 sourceLanguage: settings.translationSourceLanguage,
                 targetLanguage: 'Simplified Chinese',
                 text: paper.title.trim(),
+                requestsPerMinute: settings.translationRequestsPerMinute,
+                glossary: settings.translationGlossary || undefined,
+                styleRules: settings.translationStyleRules || undefined,
+                translationKind: 'title',
               })
             ).trim();
 

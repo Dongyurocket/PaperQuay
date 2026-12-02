@@ -3,7 +3,8 @@ import ReaderWorkspace from './ReaderWorkspace';
 import {
   type JumpToNoteAnchorEventDetail,
 } from '../../app/appEvents';
-import type { LiteraturePaper } from '../../types/library';
+import type { LiteratureCategory, LiteraturePaper } from '../../types/library';
+import type { RagAggregateStatus } from '../../services/ragIndexStatus';
 import type {
   PaperSummary,
   PositionedMineruBlock,
@@ -53,6 +54,8 @@ interface DocumentReaderTabProps {
   readerCallbacks: DocumentReaderTabCallbacks;
   translationTargetLanguageLabel: string;
   notePaperCandidates?: LiteraturePaper[];
+  libraryCategories?: LiteratureCategory[];
+  ragBadgeByDocumentKey?: Record<string, RagAggregateStatus>;
   loadLibraryPreviewBlocks?: (item: WorkspaceItem) => Promise<{ blocks: PositionedMineruBlock[] }>;
   pendingNoteAnchorJump?: JumpToNoteAnchorEventDetail | null;
   translationSnapshot?: ReaderDocumentTranslationSnapshot | null;
@@ -74,9 +77,9 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
   const qaApi = useReaderQa(state, documentApi, summaryApi, notesApi, annotationsApi);
   const { activeBlockSummary, annotationSaveDirectory, availablePdfOptions, blockReparse, blockTranslations, canOpenOriginalPdf, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleCancelDocumentTranslation, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, mineruOutlineIndex, originalPdfPath, pdfReadingHeatmap, pdfScrollPosition, resetLayout, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal } = documentApi;
   const { handleGeneratePaperSummary } = summaryApi;
-  const { activeExcerptCard, canReidentifyDistillPreview, commitDistillPreview, handleAddBlockToNote, handleAddSelectionToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote } = notesApi;
+  const { activeExcerptCard, canReidentifyDistillPreview, commitDistillPreview, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleSelectAnnotation, handleTextSelect } = annotationsApi;
-  const { handleAttachAssistant, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaSession, handleLocateRagContextSlice, handlePreviewQaCitationContext, handleQaPresetChange, handleRemoveAttachment, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
+  const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAttachAssistant, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
 
   useEffect(documentApi.effect_81, [document.translatedPdfPath, document.workspaceId]);
   useEffect(() => {
@@ -256,6 +259,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onPdfBlockSelect={handlePdfBlockSelect}
           onBlockClick={handleBlockClick}
           onAddBlockToNote={handleAddBlockToNote}
+          onAskBlockInQa={(block) => void handleAskAiAboutBlock(block)}
           onRetranslateBlock={(block) => void handleRetranslateBlock(block)}
           onTranslationDisplayModeChange={onTranslationDisplayModeChange}
           onTextSelect={handleTextSelect}
@@ -295,6 +299,10 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           qaScopeMode={qaScopeMode}
           qaScopePaperIds={qaScopePaperIds}
           qaScopePaperOptions={qaScopePaperOptions}
+          qaScopeCategories={state.libraryCategories}
+          qaQuickTemplates={settings.qaQuickTemplates}
+          chatFocusSignal={chatFocusSignal}
+          activeNoteTitle={activeNoteTitle}
           qaAnswerRenderMode={qaAnswerRenderMode}
           qaReasoningEffort={qaReasoningEffort}
           screenshotLoading={screenshotBusy}
@@ -308,14 +316,23 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onQaReasoningEffortChange={setQaReasoningEffort}
           onQaSessionCreate={handleCreateQaSession}
           onQaSessionSelect={handleSelectQaSession}
+          onQaSessionRename={handleRenameQaSession}
           onQaSessionDelete={handleDeleteQaSession}
+          onQaExportSessionMarkdown={handleExportQaSessionMarkdown}
+          onQaSaveSessionAsNote={(sessionId) => void handleSaveSessionAsNote(sessionId)}
+          onQaRegenerateMessage={(messageId) => void handleRegenerateQaMessage(messageId)}
+          onQaEditAndResendMessage={(messageId, nextContent) => void handleEditAndResendQaMessage(messageId, nextContent)}
+          onQaDeleteMessage={handleDeleteQaMessage}
           onSelectImageAttachments={() => void handleSelectQaAttachments('image')}
           onSelectFileAttachments={() => void handleSelectQaAttachments('file')}
+          onAddAttachments={handleAddQaAttachments}
           onCaptureScreenshot={() => void handleCaptureSystemScreenshotNative()}
           onRemoveAttachment={handleRemoveAttachment}
           onCitationClick={handleSelectQaCitation}
+          onCitationOpenInNewTab={handleOpenCitationInNewTab}
           onCitationContext={handlePreviewQaCitationContext}
           onSaveAssistantMessageAsNote={handleSaveAssistantMessageAsNote}
+          onAppendAssistantMessageToNote={(message) => void handleAppendAssistantMessageToNote(message)}
           qaLoading={selectedQaSessionLoading}
           qaRunningSessionIds={qaRunningSessionIds}
           qaError={qaError}

@@ -16,7 +16,7 @@ import type {
   NoteAnchorInsertRequest,
   UpdateNoteRequest,
 } from '../../types/notes';
-import type { LiteraturePaper } from '../../types/library';
+import type { LiteratureCategory, LiteraturePaper } from '../../types/library';
 import type {
   AssistantPanelKey,
   DocumentChatAttachment,
@@ -26,12 +26,14 @@ import type {
   DocumentChatSession,
   ModelReasoningEffort,
   QaModelPreset,
+  QaQuickPromptTemplate,
   ReaderQaScopeMode,
   SelectedExcerpt,
 } from '../../types/reader';
 import { cn } from '../../utils/cn';
 import { perfMark, perfMeasure } from '../../utils/perfTrace';
-import { ChatPanel, ChatWorkspacePanel } from './assistantSidebarChat';
+import { ChatPanel, ChatWorkspacePanel, type QaScopePaperOption } from './assistantSidebarChat';
+import { resolveSidebarEffectivePanel } from './readerDetachedSidebar';
 import {
   InfoDrawerContent,
   TranslateDrawerContent,
@@ -82,7 +84,11 @@ export interface AssistantSidebarCoreProps {
   qaRagEnabled: boolean;
   qaScopeMode: ReaderQaScopeMode;
   qaScopePaperIds: string[];
-  qaScopePaperOptions: Array<{ id: string; title: string }>;
+  qaScopePaperOptions: QaScopePaperOption[];
+  qaScopeCategories?: LiteratureCategory[];
+  qaQuickTemplates?: QaQuickPromptTemplate[];
+  chatFocusSignal?: number;
+  activeNoteTitle?: string | null;
   qaAnswerRenderMode: DocumentChatRenderMode;
   qaReasoningEffort: ModelReasoningEffort;
   qaLoading: boolean;
@@ -100,12 +106,20 @@ export interface AssistantSidebarCoreProps {
   onQaReasoningEffortChange: (reasoningEffort: ModelReasoningEffort) => void;
   onQaSessionCreate: () => void;
   onQaSessionSelect: (sessionId: string) => void;
+  onQaSessionRename?: (sessionId: string, title: string) => void;
   onQaSessionDelete: (sessionId: string) => void;
+  onQaExportSessionMarkdown?: (sessionId?: string) => void;
+  onQaSaveSessionAsNote?: (sessionId?: string) => void;
+  onQaRegenerateMessage?: (messageId: string) => void;
+  onQaEditAndResendMessage?: (messageId: string, nextContent: string) => void;
+  onQaDeleteMessage?: (messageId: string) => void;
   onSelectImageAttachments: () => void;
   onSelectFileAttachments: () => void;
+  onAddAttachments?: (attachments: DocumentChatAttachment[]) => void;
   onCaptureScreenshot: () => void;
   onRemoveAttachment: (attachmentId: string) => void;
   onCitationClick: (citation: DocumentChatCitation) => void;
+  onCitationOpenInNewTab?: (citation: DocumentChatCitation) => void;
   onCitationContext?: (citation: DocumentChatCitation) => void;
   onCreateStandaloneNote: () => void;
   onSelectNote: (note: Note) => void;
@@ -115,6 +129,7 @@ export interface AssistantSidebarCoreProps {
   onNotePaperClick?: (paperId: string) => void;
   onAddSelectionToNote: () => void;
   onSaveAssistantMessageAsNote: (message: DocumentChatMessage) => void;
+  onAppendAssistantMessageToNote?: (message: DocumentChatMessage) => void;
   selectedExcerpt: SelectedExcerpt | null;
   selectedExcerptTranslation: string;
   selectedExcerptTranslating: boolean;
@@ -130,6 +145,8 @@ export interface AssistantSidebarChromeProps {
   /** 拖拽调整宽度中：关闭宽度过渡，避免宽度滞后于鼠标 */
   resizing?: boolean;
   chatLayoutMode?: 'compact' | 'workspace';
+  /** 文档问答是否已脱离为独立浮窗（为 true 时右侧栏保留摘录/翻译/信息面板不卸载） */
+  chatDetached?: boolean;
   onDetach?: () => void;
   onAttachBack?: () => void;
 }
@@ -173,6 +190,10 @@ function AssistantSidebar({
   qaScopeMode,
   qaScopePaperIds,
   qaScopePaperOptions,
+  qaScopeCategories,
+  qaQuickTemplates,
+  chatFocusSignal,
+  activeNoteTitle,
   qaAnswerRenderMode,
   qaReasoningEffort,
   qaLoading,
@@ -180,6 +201,7 @@ function AssistantSidebar({
   qaError,
   screenshotLoading = false,
   chatLayoutMode = 'compact',
+  chatDetached = false,
   onQaInputChange,
   onQaSubmit,
   onQaStop,
@@ -190,12 +212,20 @@ function AssistantSidebar({
   onQaReasoningEffortChange,
   onQaSessionCreate,
   onQaSessionSelect,
+  onQaSessionRename,
   onQaSessionDelete,
+  onQaExportSessionMarkdown,
+  onQaSaveSessionAsNote,
+  onQaRegenerateMessage,
+  onQaEditAndResendMessage,
+  onQaDeleteMessage,
   onSelectImageAttachments,
   onSelectFileAttachments,
+  onAddAttachments,
   onCaptureScreenshot,
   onRemoveAttachment,
   onCitationClick,
+  onCitationOpenInNewTab,
   onCitationContext,
   onCreateStandaloneNote,
   onSelectNote,
@@ -205,6 +235,7 @@ function AssistantSidebar({
   onNotePaperClick,
   onAddSelectionToNote,
   onSaveAssistantMessageAsNote,
+  onAppendAssistantMessageToNote,
   selectedExcerpt,
   selectedExcerptTranslation,
   selectedExcerptTranslating,
@@ -217,22 +248,30 @@ function AssistantSidebar({
   onOpenPreferences,
 }: AssistantSidebarProps) {
   const l = useLocaleText();
+  const effectivePanel = resolveSidebarEffectivePanel(activePanel, chatDetached);
 
   // 摘录面板首次打开后常驻挂载：切回问答/翻译时不卸载编辑器，避免草稿与锚点插入丢失。
-  const [notesPanelMounted, setNotesPanelMounted] = useState(activePanel === 'notes');
+  const [notesPanelMounted, setNotesPanelMounted] = useState(effectivePanel === 'notes');
 
   useEffect(() => {
-    if (activePanel === 'notes') setNotesPanelMounted(true);
-  }, [activePanel]);
+    if (effectivePanel === 'notes') setNotesPanelMounted(true);
+  }, [effectivePanel]);
 
   const togglePanel = (panel: Exclude<AssistantPanelKey, null>) => {
-    onActivePanelChange(activePanel === panel ? null : panel);
+    if (panel === 'chat' && chatDetached) {
+      onAttachBack?.();
+      onActivePanelChange('chat');
+      return;
+    }
+    onActivePanelChange(effectivePanel === panel ? null : panel);
   };
 
   const activityItems = [
     {
       key: 'chat' as const,
-      label: l('问答', 'Chat'),
+      label: chatDetached
+        ? l('问答（已独立弹出，点击停靠回右侧）', 'Chat (detached — click to dock back)')
+        : l('问答', 'Chat'),
       icon: MessageSquare,
       onClick: () => togglePanel('chat'),
     },
@@ -262,13 +301,13 @@ function AssistantSidebar({
         className={cn(
           'pq-reader-pane overflow-hidden border-l',
           resizing ? 'transition-none' : 'transition-[width] duration-300 ease-in-out',
-          !activePanel && 'border-transparent',
+          !effectivePanel && 'border-transparent',
         )}
-        style={{ width: activePanel ? panelWidth : 0 }}
+        style={{ width: effectivePanel ? panelWidth : 0 }}
       >
         <div className="flex h-full flex-col" style={{ width: panelWidth, minWidth: panelWidth }}>
           <div className="min-h-0 flex-1">
-            {activePanel === 'chat' ? (
+            {effectivePanel === 'chat' ? (
               <ChatWorkspacePanel
                 sessions={qaSessions}
                 selectedSessionId={selectedQaSessionId}
@@ -285,11 +324,15 @@ function AssistantSidebar({
                 qaScopeMode={qaScopeMode}
                 qaScopePaperIds={qaScopePaperIds}
                 qaScopePaperOptions={qaScopePaperOptions}
+                qaScopeCategories={qaScopeCategories}
+                qaQuickTemplates={qaQuickTemplates}
                 qaAnswerRenderMode={qaAnswerRenderMode}
                 qaReasoningEffort={qaReasoningEffort}
                 screenshotLoading={screenshotLoading}
                 runningSessionIds={qaRunningSessionIds}
                 layoutMode={chatLayoutMode}
+                chatFocusSignal={chatFocusSignal}
+                activeNoteTitle={activeNoteTitle}
                 onInputChange={onQaInputChange}
                 onSubmit={onQaSubmit}
                 onStop={onQaStop}
@@ -300,20 +343,29 @@ function AssistantSidebar({
                 onQaReasoningEffortChange={onQaReasoningEffortChange}
                 onSessionCreate={onQaSessionCreate}
                 onSessionSelect={onQaSessionSelect}
+                onSessionRename={onQaSessionRename}
                 onSessionDelete={onQaSessionDelete}
+                onExportSessionMarkdown={onQaExportSessionMarkdown}
+                onSaveSessionAsNote={onQaSaveSessionAsNote}
+                onRegenerateMessage={onQaRegenerateMessage}
+                onEditAndResendMessage={onQaEditAndResendMessage}
+                onDeleteMessage={onQaDeleteMessage}
                 onAppendSelectedExcerpt={onAppendSelectedExcerptToQa}
                 onSelectImageAttachments={onSelectImageAttachments}
                 onSelectFileAttachments={onSelectFileAttachments}
+                onAddAttachments={onAddAttachments}
                 onCaptureScreenshot={onCaptureScreenshot}
                 onRemoveAttachment={onRemoveAttachment}
                 onCitationClick={onCitationClick}
+                onCitationOpenInNewTab={onCitationOpenInNewTab}
                 onCitationContext={onCitationContext}
                 onSaveAssistantMessageAsNote={onSaveAssistantMessageAsNote}
+                onAppendAssistantMessageToNote={onAppendAssistantMessageToNote}
                 onCollapseSidebar={() => onActivePanelChange(null)}
               />
             ) : null}
 
-            {activePanel === 'translate' ? (
+            {effectivePanel === 'translate' ? (
               <TranslateDrawerContent
                 selectedExcerpt={selectedExcerpt}
                 selectedExcerptTranslation={selectedExcerptTranslation}
@@ -327,7 +379,7 @@ function AssistantSidebar({
               />
             ) : null}
 
-            {activePanel === 'info' ? (
+            {effectivePanel === 'info' ? (
               <InfoDrawerContent
                 documentTitle={documentTitle}
                 documentMeta={documentMeta}
@@ -343,7 +395,7 @@ function AssistantSidebar({
               />
             ) : null}
 
-            <div className="h-full min-h-0" hidden={activePanel !== 'notes'}>
+            <div className="h-full min-h-0" hidden={effectivePanel !== 'notes'}>
               {notesPanelMounted ? (
                 <Suspense fallback={null}>
                   <LazyNotesSidebar
@@ -380,7 +432,8 @@ function AssistantSidebar({
       <div className="pq-reader-pane z-10 flex h-full w-12 flex-col items-center rounded-none border-l py-4 shadow-[-8px_0_26px_rgba(31,41,55,0.06)]">
         <div className="flex flex-col items-center gap-1.5">
           {activityItems.map((item) => {
-            const active = activePanel === item.key;
+            const active = effectivePanel === item.key;
+            const detachedBadge = item.key === 'chat' && chatDetached;
             const Icon = item.icon;
             return (
               <button
@@ -392,11 +445,16 @@ function AssistantSidebar({
                   'relative flex h-10 w-10 items-center justify-center rounded-xl transition',
                   active
                     ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)] ring-1 ring-[var(--pq-accent-ring)]'
-                    : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                    : detachedBadge
+                      ? 'bg-[var(--pq-surface-2)] text-[var(--pq-accent)] hover:bg-[var(--pq-accent-soft)]'
+                      : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
                 )}
               >
                 {active ? (
                   <span className="absolute bottom-2 left-0 top-2 w-0.5 rounded-full bg-[var(--pq-accent)]" />
+                ) : null}
+                {detachedBadge ? (
+                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--pq-accent)]" />
                 ) : null}
                 <Icon className="h-4.5 w-4.5" strokeWidth={1.9} />
               </button>
@@ -405,7 +463,7 @@ function AssistantSidebar({
         </div>
 
         <div className="mt-auto flex flex-col items-center gap-1.5">
-          {onDetach && activePanel === 'chat' ? (
+          {onDetach && effectivePanel === 'chat' ? (
             <button
               type="button"
               onClick={onDetach}

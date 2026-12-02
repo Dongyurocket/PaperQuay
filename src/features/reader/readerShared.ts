@@ -7,6 +7,7 @@ import type {
   PaperSummary,
   PositionedMineruBlock,
   QaModelPreset,
+  QaQuickPromptTemplate,
   RagSourceMode,
   ReaderConfigFile,
   ReaderSecrets,
@@ -175,6 +176,89 @@ export function buildRagSourceOptions(locale: UiLanguage): Array<{
   ];
 }
 
+export const DEFAULT_QA_QUICK_TEMPLATES: QaQuickPromptTemplate[] = [
+  {
+    id: 'builtin-methods',
+    command: '/methods',
+    label: '方法与技术路线',
+    prompt: '请拆解这篇论文的核心方法、关键技术路线、核心假设与输入/输出流程，并结合文中证据标出对应位置。',
+    builtin: true,
+  },
+  {
+    id: 'builtin-limitations',
+    command: '/limitations',
+    label: '局限性与边界条件',
+    prompt: '请梳理作者在文中显式讨论的局限性、适用边界与失效条件；同时区分“作者显式说明”与“实验/设定中可观察到的潜在约束”。',
+    builtin: true,
+  },
+  {
+    id: 'builtin-derive',
+    command: '/derive',
+    label: '公式推导与变量定义',
+    prompt: '请逐步解释论文中的关键公式：列出每个符号的物理/数学含义、核心推导步骤、近似假设以及公式在整体方法中的作用。',
+    builtin: true,
+  },
+  {
+    id: 'builtin-compare',
+    command: '/compare',
+    label: '基线对比与消融结果',
+    prompt: '请以表格形式总结本文方法与各基线模型在主要数据集和指标上的定量对比，以及关键消融实验带来的增益与结论。',
+    builtin: true,
+  },
+  {
+    id: 'builtin-critique',
+    command: '/critique',
+    label: '审稿人视角批判分析',
+    prompt: '请以严谨审稿人的视角评估本文：分别列出最强的贡献证据、最脆弱的论证或实验缺口，以及值得在复现/后续研究中验证的问题。',
+    builtin: true,
+  },
+];
+
+export function normalizeQaQuickTemplates(value: unknown): QaQuickPromptTemplate[] {
+  if (!Array.isArray(value)) {
+    return DEFAULT_QA_QUICK_TEMPLATES.map((item) => ({ ...item }));
+  }
+
+  const seenCommands = new Set<string>();
+  const normalized: QaQuickPromptTemplate[] = [];
+
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object') continue;
+    const record = raw as Partial<QaQuickPromptTemplate>;
+    const rawCommand = typeof record.command === 'string' ? record.command.trim() : '';
+    const prompt = typeof record.prompt === 'string' ? record.prompt.trim() : '';
+    if (!rawCommand || !prompt) continue;
+    const command = rawCommand.startsWith('/') ? rawCommand.replace(/\s+/g, '-') : `/${rawCommand.replace(/\s+/g, '-')}`;
+    const commandKey = command.toLowerCase();
+    if (seenCommands.has(commandKey)) continue;
+    seenCommands.add(commandKey);
+    normalized.push({
+      id: typeof record.id === 'string' && record.id.trim()
+        ? record.id.trim()
+        : `tpl-${commandKey.slice(1)}-${normalized.length}`,
+      command,
+      label: typeof record.label === 'string' && record.label.trim() ? record.label.trim() : command.slice(1),
+      prompt: prompt.slice(0, 2000),
+      ...(record.builtin ? { builtin: true } : {}),
+    });
+  }
+
+  return normalized;
+}
+
+export function resolveNoteDistillOutputLanguage(
+  settings: Pick<ReaderSettings, 'noteDistillOutputLanguage' | 'uiLanguage'>,
+): string {
+  const configured = (settings.noteDistillOutputLanguage ?? '').trim();
+  if (!configured || configured === 'follow-excerpt') {
+    return 'follow-excerpt';
+  }
+  if (configured === 'follow-ui') {
+    return settings.uiLanguage === 'en-US' ? 'English' : 'Simplified Chinese';
+  }
+  return configured;
+}
+
 export const DEFAULT_SETTINGS: ReaderSettings = {
   uiLanguage: 'zh-CN',
   autoLoadSiblingJson: false,
@@ -227,6 +311,12 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   translationSourceLanguage: 'English',
   translationTargetLanguage: 'Chinese',
   translationDisplayMode: 'translated',
+  translationGlossary: '',
+  translationStyleRules: '',
+  qaAdditionalInstructions: '',
+  summaryAdditionalInstructions: '',
+  noteDistillOutputLanguage: 'follow-excerpt',
+  qaQuickTemplates: DEFAULT_QA_QUICK_TEMPLATES.map((item) => ({ ...item })),
   qaActivePresetId: 'default',
   noteCitationStyle: 'gbt7714',
   notesVaultAutoSyncEnabled: false,
@@ -875,6 +965,14 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       merged.translationDisplayMode === 'original' || merged.translationDisplayMode === 'bilingual'
         ? merged.translationDisplayMode
         : 'translated',
+    translationGlossary: typeof merged.translationGlossary === 'string' ? merged.translationGlossary.slice(0, 6000) : '',
+    translationStyleRules: typeof merged.translationStyleRules === 'string' ? merged.translationStyleRules.slice(0, 2000) : '',
+    qaAdditionalInstructions: typeof merged.qaAdditionalInstructions === 'string' ? merged.qaAdditionalInstructions.slice(0, 2000) : '',
+    summaryAdditionalInstructions: typeof merged.summaryAdditionalInstructions === 'string' ? merged.summaryAdditionalInstructions.slice(0, 2000) : '',
+    noteDistillOutputLanguage: typeof merged.noteDistillOutputLanguage === 'string' && merged.noteDistillOutputLanguage.trim()
+      ? merged.noteDistillOutputLanguage.trim()
+      : 'follow-excerpt',
+    qaQuickTemplates: normalizeQaQuickTemplates(merged.qaQuickTemplates),
     noteCitationStyle:
       merged.noteCitationStyle === 'apa7' || merged.noteCitationStyle === 'ieee'
         ? merged.noteCitationStyle

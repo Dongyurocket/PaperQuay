@@ -45,12 +45,16 @@ export interface BuildReaderAssistantSidebarInput {
   qaScopeMode: AssistantSidebarCoreProps['qaScopeMode'];
   qaScopePaperIds: AssistantSidebarCoreProps['qaScopePaperIds'];
   qaScopePaperOptions: AssistantSidebarCoreProps['qaScopePaperOptions'];
+  qaScopeCategories?: AssistantSidebarCoreProps['qaScopeCategories'];
+  qaQuickTemplates?: AssistantSidebarCoreProps['qaQuickTemplates'];
   qaAnswerRenderMode: AssistantSidebarCoreProps['qaAnswerRenderMode'];
   qaReasoningEffort: AssistantSidebarCoreProps['qaReasoningEffort'];
   qaLoading: AssistantSidebarCoreProps['qaLoading'];
   qaRunningSessionIds: AssistantSidebarCoreProps['qaRunningSessionIds'];
   qaError: AssistantSidebarCoreProps['qaError'];
   screenshotLoading: NonNullable<AssistantSidebarCoreProps['screenshotLoading']>;
+  chatFocusSignal?: AssistantSidebarCoreProps['chatFocusSignal'];
+  activeNoteTitle?: AssistantSidebarCoreProps['activeNoteTitle'];
   onQaInputChange: AssistantSidebarCoreProps['onQaInputChange'];
   onQaSubmit: AssistantSidebarCoreProps['onQaSubmit'];
   onQaStop?: AssistantSidebarCoreProps['onQaStop'];
@@ -61,12 +65,20 @@ export interface BuildReaderAssistantSidebarInput {
   onQaReasoningEffortChange: AssistantSidebarCoreProps['onQaReasoningEffortChange'];
   onQaSessionCreate: AssistantSidebarCoreProps['onQaSessionCreate'];
   onQaSessionSelect: AssistantSidebarCoreProps['onQaSessionSelect'];
+  onQaSessionRename?: AssistantSidebarCoreProps['onQaSessionRename'];
   onQaSessionDelete: AssistantSidebarCoreProps['onQaSessionDelete'];
+  onQaExportSessionMarkdown?: AssistantSidebarCoreProps['onQaExportSessionMarkdown'];
+  onQaSaveSessionAsNote?: AssistantSidebarCoreProps['onQaSaveSessionAsNote'];
+  onQaRegenerateMessage?: AssistantSidebarCoreProps['onQaRegenerateMessage'];
+  onQaEditAndResendMessage?: AssistantSidebarCoreProps['onQaEditAndResendMessage'];
+  onQaDeleteMessage?: AssistantSidebarCoreProps['onQaDeleteMessage'];
   onSelectImageAttachments: AssistantSidebarCoreProps['onSelectImageAttachments'];
   onSelectFileAttachments: AssistantSidebarCoreProps['onSelectFileAttachments'];
+  onAddAttachments?: AssistantSidebarCoreProps['onAddAttachments'];
   onCaptureScreenshot: AssistantSidebarCoreProps['onCaptureScreenshot'];
   onRemoveAttachment: AssistantSidebarCoreProps['onRemoveAttachment'];
   onCitationClick: AssistantSidebarCoreProps['onCitationClick'];
+  onCitationOpenInNewTab?: AssistantSidebarCoreProps['onCitationOpenInNewTab'];
   onCitationContext?: AssistantSidebarCoreProps['onCitationContext'];
   onCreateStandaloneNote: AssistantSidebarCoreProps['onCreateStandaloneNote'];
   onSelectNote: AssistantSidebarCoreProps['onSelectNote'];
@@ -76,6 +88,7 @@ export interface BuildReaderAssistantSidebarInput {
   onNotePaperClick?: AssistantSidebarCoreProps['onNotePaperClick'];
   onAddSelectionToNote: AssistantSidebarCoreProps['onAddSelectionToNote'];
   onSaveAssistantMessageAsNote: AssistantSidebarCoreProps['onSaveAssistantMessageAsNote'];
+  onAppendAssistantMessageToNote?: AssistantSidebarCoreProps['onAppendAssistantMessageToNote'];
   selectedExcerpt: AssistantSidebarCoreProps['selectedExcerpt'];
   selectedExcerptTranslation: AssistantSidebarCoreProps['selectedExcerptTranslation'];
   selectedExcerptTranslating: AssistantSidebarCoreProps['selectedExcerptTranslating'];
@@ -124,12 +137,16 @@ export function buildReaderAssistantSidebarProps(
     qaScopeMode: input.qaScopeMode,
     qaScopePaperIds: input.qaScopePaperIds,
     qaScopePaperOptions: input.qaScopePaperOptions,
+    qaScopeCategories: input.qaScopeCategories,
+    qaQuickTemplates: input.qaQuickTemplates,
     qaAnswerRenderMode: input.qaAnswerRenderMode,
     qaReasoningEffort: input.qaReasoningEffort,
     qaLoading: input.qaLoading,
     qaRunningSessionIds: input.qaRunningSessionIds,
     qaError: input.qaError,
     screenshotLoading: input.screenshotLoading,
+    chatFocusSignal: input.chatFocusSignal,
+    activeNoteTitle: input.activeNoteTitle,
     onQaInputChange: input.onQaInputChange,
     onQaSubmit: input.onQaSubmit,
     onQaStop: input.onQaStop,
@@ -140,12 +157,20 @@ export function buildReaderAssistantSidebarProps(
     onQaReasoningEffortChange: input.onQaReasoningEffortChange,
     onQaSessionCreate: input.onQaSessionCreate,
     onQaSessionSelect: input.onQaSessionSelect,
+    onQaSessionRename: input.onQaSessionRename,
     onQaSessionDelete: input.onQaSessionDelete,
+    onQaExportSessionMarkdown: input.onQaExportSessionMarkdown,
+    onQaSaveSessionAsNote: input.onQaSaveSessionAsNote,
+    onQaRegenerateMessage: input.onQaRegenerateMessage,
+    onQaEditAndResendMessage: input.onQaEditAndResendMessage,
+    onQaDeleteMessage: input.onQaDeleteMessage,
     onSelectImageAttachments: input.onSelectImageAttachments,
     onSelectFileAttachments: input.onSelectFileAttachments,
+    onAddAttachments: input.onAddAttachments,
     onCaptureScreenshot: input.onCaptureScreenshot,
     onRemoveAttachment: input.onRemoveAttachment,
     onCitationClick: input.onCitationClick,
+    onCitationOpenInNewTab: input.onCitationOpenInNewTab,
     onCitationContext: input.onCitationContext,
     onCreateStandaloneNote: input.onCreateStandaloneNote,
     onSelectNote: input.onSelectNote,
@@ -155,6 +180,7 @@ export function buildReaderAssistantSidebarProps(
     onNotePaperClick: input.onNotePaperClick,
     onAddSelectionToNote: input.onAddSelectionToNote,
     onSaveAssistantMessageAsNote: input.onSaveAssistantMessageAsNote,
+    onAppendAssistantMessageToNote: input.onAppendAssistantMessageToNote,
     selectedExcerpt: input.selectedExcerpt,
     selectedExcerptTranslation: input.selectedExcerptTranslation,
     selectedExcerptTranslating: input.selectedExcerptTranslating,
@@ -187,6 +213,9 @@ export interface ReaderQaStreamEntry {
   sessionId: string;
   messageId: string;
   text: string;
+  thinking: string;
+  thinkingStartedAt: number | null;
+  thinkingFinishedAt: number | null;
   updatedAt: number;
   meta: ReaderQaStreamMeta;
 }
@@ -314,6 +343,9 @@ export class ReaderQaStreamStore {
       sessionId,
       messageId,
       text: '',
+      thinking: '',
+      thinkingStartedAt: null,
+      thinkingFinishedAt: null,
       updatedAt: this.now(),
       meta,
     });
@@ -325,8 +357,18 @@ export class ReaderQaStreamStore {
     const key = buildReaderQaStreamKey(sessionId, messageId);
     const previous = this.entries.get(key);
     const mergedMeta = mergeReaderQaStreamMeta(previous?.meta, meta);
+    const now = this.now();
+    const thinkingStartedAt = previous?.thinkingStartedAt ?? null;
+    const thinkingFinishedAt =
+      previous?.thinkingFinishedAt ??
+      (thinkingStartedAt !== null && text.trim().length > 0 ? now : null);
 
-    if (previous && previous.text === text && previous.meta === mergedMeta) {
+    if (
+      previous &&
+      previous.text === text &&
+      previous.meta === mergedMeta &&
+      previous.thinkingFinishedAt === thinkingFinishedAt
+    ) {
       return;
     }
 
@@ -335,8 +377,37 @@ export class ReaderQaStreamStore {
       sessionId,
       messageId,
       text,
-      updatedAt: this.now(),
+      thinking: previous?.thinking ?? '',
+      thinkingStartedAt,
+      thinkingFinishedAt,
+      updatedAt: now,
       meta: mergedMeta,
+    });
+    this.stats.updates += 1;
+    this.queueNotification(key);
+  }
+
+  updateThinking(sessionId: string, messageId: string, thinking: string): void {
+    const key = buildReaderQaStreamKey(sessionId, messageId);
+    const previous = this.entries.get(key);
+    if (previous && previous.thinking === thinking) {
+      return;
+    }
+
+    const now = this.now();
+    const thinkingStartedAt =
+      previous?.thinkingStartedAt ?? (thinking.length > 0 ? now : null);
+
+    this.entries.set(key, {
+      key,
+      sessionId,
+      messageId,
+      text: previous?.text ?? '',
+      thinking,
+      thinkingStartedAt,
+      thinkingFinishedAt: previous?.thinkingFinishedAt ?? null,
+      updatedAt: now,
+      meta: previous?.meta ?? {},
     });
     this.stats.updates += 1;
     this.queueNotification(key);
@@ -456,7 +527,14 @@ export function buildStreamedQaSession(
   assistantMessage: DocumentChatMessage,
   answer: string,
   updatedAt: number,
+  thinkingInfo?: { thinking?: string; thinkingDurationMs?: number },
 ): DocumentChatSession {
+  const thinking = thinkingInfo?.thinking?.trim() || undefined;
+  const thinkingDurationMs =
+    thinking && typeof thinkingInfo?.thinkingDurationMs === 'number' && thinkingInfo.thinkingDurationMs >= 0
+      ? Math.round(thinkingInfo.thinkingDurationMs)
+      : undefined;
+
   return {
     ...pendingSession,
     updatedAt,
@@ -466,6 +544,8 @@ export function buildStreamedQaSession(
         ...assistantMessage,
         content: answer,
         createdAt: updatedAt,
+        ...(thinking ? { thinking } : {}),
+        ...(thinkingDurationMs !== undefined ? { thinkingDurationMs } : {}),
       },
     ],
   };

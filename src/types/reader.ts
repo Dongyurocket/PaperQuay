@@ -156,6 +156,9 @@ export interface OpenAICompatibleTranslateOptions {
   batchSize?: number;
   concurrency?: number;
   requestsPerMinute?: number;
+  paperTitle?: string;
+  glossary?: string;
+  styleRules?: string;
 }
 
 export interface OpenAICompatibleTranslateTextOptions {
@@ -170,6 +173,10 @@ export interface OpenAICompatibleTranslateTextOptions {
   targetLanguage: string;
   text: string;
   requestsPerMinute?: number;
+  paperTitle?: string;
+  glossary?: string;
+  styleRules?: string;
+  translationKind?: "block" | "title";
 }
 
 export interface OpenAICompatibleTestOptions {
@@ -411,6 +418,7 @@ export interface PaperSummarySection {
 
 export interface PaperSummary {
   title: string;
+  originalTitle?: string;
   abstract: string;
   overview: string;
   background: string;
@@ -539,6 +547,19 @@ export interface DocumentChatMessage {
   qaContext?: DocumentChatQaContext;
   citations?: DocumentChatCitation[];
   attachments?: DocumentChatAttachment[];
+  /** 推理模型流式返回的思考过程正文（可折叠展示）。 */
+  thinking?: string;
+  /** 思考过程持续耗时（毫秒）。 */
+  thinkingDurationMs?: number;
+}
+
+export interface QaQuickPromptTemplate {
+  id: string;
+  /** 以 `/` 开头的快捷触发命令，例如 `/methods`、`/limitations`。 */
+  command: string;
+  label: string;
+  prompt: string;
+  builtin?: boolean;
 }
 
 export type ReaderQaScopeMode = "current" | "selected" | "library";
@@ -608,9 +629,11 @@ export interface OpenAICompatibleSummaryOptions {
   model: string;
   apiMode?: OpenAICompatibleApiMode;
   temperature?: number;
+  contextWindow?: number;
   maxOutputTokens?: number;
   reasoningEffort?: ModelReasoningEffort;
   responseLanguage?: string;
+  additionalInstructions?: string;
   title: string;
   authors?: string;
   year?: string;
@@ -629,6 +652,8 @@ export interface OpenAICompatibleQaOptions {
   maxOutputTokens?: number;
   reasoningEffort?: ModelReasoningEffort;
   responseLanguage?: string;
+  additionalInstructions?: string;
+  directiveContext?: string;
   qaScopeMode?: ReaderQaScopeMode;
   title: string;
   authors?: string;
@@ -749,6 +774,18 @@ export interface ReaderSettings {
   translationSourceLanguage: string;
   translationTargetLanguage: string;
   translationDisplayMode: TranslationDisplayMode;
+  /** 翻译术语表（每行 `原词 => 译词`）。 */
+  translationGlossary: string;
+  /** 翻译领域风格规则。 */
+  translationStyleRules: string;
+  /** 问答补充指令（追加在核心契约之后）。 */
+  qaAdditionalInstructions: string;
+  /** 概览补充指令（追加在核心契约之后）。 */
+  summaryAdditionalInstructions: string;
+  /** 笔记提炼输出语言偏好：follow-excerpt / follow-ui / Simplified Chinese / English 等。 */
+  noteDistillOutputLanguage: string;
+  /** 侧边会话快捷指令模板（内置 /methods 等，支持增删改）。 */
+  qaQuickTemplates: QaQuickPromptTemplate[];
   qaActivePresetId: string;
   noteCitationStyle: "gbt7714" | "apa7" | "ieee";
   notesVaultAutoSyncEnabled: boolean;

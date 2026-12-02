@@ -25,6 +25,7 @@ import {
   addLibraryAttachment,
   getLibraryPaper,
   listAllLibraryPapers,
+  listLibraryCategories,
 } from '../../services/library';
 import { AppLocaleProvider } from '../../i18n/uiLanguage';
 import { getHomeTabTitle, HOME_TAB_ID, type ReaderTab, useTabsStore } from '../../stores/useTabsStore';
@@ -33,6 +34,7 @@ import {
   type ReaderTabBridgeState,
 } from './documentReaderShared';
 import type {
+  LiteratureCategory,
   LiteraturePaper,
   LiteraturePaperTaskKind,
   LiteraturePaperTaskState,
@@ -48,6 +50,7 @@ import DocumentReaderTab from './DocumentReaderTab';
 import { chooseMountedReaderTabIds, collectBusyReaderTabIds } from './readerResourceBudget';
 import { canSeedInitialQaSession } from './readerQaSessionLifecycle';
 import { AssistantSidebar } from './AssistantSidebar';
+import { resolveSidebarEffectivePanel, shouldRenderAssistantSidebar } from './readerDetachedSidebar';
 import { usePointerDragResize } from './usePointerDragResize';
 import LiteratureLibraryView from '../literature/LiteratureLibraryView';
 import { mineruOutputPathCandidatesForPaper } from '../literature/literatureLibraryUtils';
@@ -206,6 +209,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   } = readerQaActions;
   const [libraryPaperStatuses, setLibraryPaperStatuses] = useState<Record<string, { mineruParsed?: boolean }>>({});
   const [notePaperCandidates, setNotePaperCandidates] = useState<LiteraturePaper[]>([]);
+  const [libraryCategories, setLibraryCategories] = useState<LiteratureCategory[]>([]);
   const [resolvedLibraryPapers, setResolvedLibraryPapers] = useState<Record<string, LiteraturePaper>>({});
   // 全库 RAG 候选：只有打开设置里的索引管理或执行批量任务时才加载，保持启动轻量。
   const [ragLibraryItems, setRagLibraryItems] = useState<WorkspaceItem[]>([]);
@@ -477,9 +481,11 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     activeTab?.type === 'reader' ? readerBridges[activeTab.id] ?? null : null;
   const activeAssistantSidebarProps =
     workspaceActive && activeReaderBridge ? activeReaderBridge.assistantSidebarProps : null;
-  const showReaderAssistantSidebar = Boolean(
-    activeAssistantSidebarProps && !readerAssistantDetached,
-  );
+  // 浮窗脱离时保持右侧栏挂载，避免卸载摘录/翻译/信息面板并阻断跨文献候选加载。
+  const showReaderAssistantSidebar = shouldRenderAssistantSidebar(Boolean(activeAssistantSidebarProps));
+  const effectiveAssistantPanel = activeAssistantSidebarProps
+    ? resolveSidebarEffectivePanel(activeAssistantSidebarProps.activePanel, readerAssistantDetached)
+    : null;
 
   const handleAssistantPanelResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
     startAssistantPanelResize(event, {
@@ -813,16 +819,21 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     }
   }, [configHydrated, librarySettings?.storageDir, readerTabs, workspaceItemMap]);
 
-  // 问答范围/笔记引用候选按需加载：只有助手侧栏真正打开时才拉取全库候选，
-  // 首屏与纯阅读不承担整库水合成本。
+  // 问答范围/笔记引用候选按需加载：不以浮窗脱离为门控，右侧栏打开或浮窗脱离时均可拉取。
   useEffect(() => {
     if (!showReaderAssistantSidebar || notePaperCandidatesRequestedRef.current) {
       return;
     }
 
     notePaperCandidatesRequestedRef.current = true;
-    void listAllLibraryPapers({ sortBy: 'updatedAt', sortDirection: 'desc' })
-      .then((papers) => setNotePaperCandidates(papers))
+    void Promise.all([
+      listAllLibraryPapers({ sortBy: 'updatedAt', sortDirection: 'desc' }),
+      listLibraryCategories().catch(() => [] as LiteratureCategory[]),
+    ])
+      .then(([papers, categories]) => {
+        setNotePaperCandidates(papers);
+        setLibraryCategories(categories);
+      })
       .catch(() => {
         notePaperCandidatesRequestedRef.current = false;
       });
@@ -1265,6 +1276,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                     }
                     translationTargetLanguageLabel={translationTargetLanguageLabel}
                     notePaperCandidates={notePaperCandidates}
+                    libraryCategories={libraryCategories}
+                    ragBadgeByDocumentKey={ragBadgeByDocumentKey}
                     loadLibraryPreviewBlocks={loadLibraryPreviewBlocks}
                     translationSnapshot={libraryTranslationSnapshots[item.workspaceId] ?? null}
                     libraryPreviewSummary={libraryPreviewStates[item.workspaceId]?.summary ?? null}
@@ -1279,7 +1292,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
             {showReaderAssistantSidebar && activeAssistantSidebarProps ? (
               <>
-                {activeAssistantSidebarProps.activePanel ? (
+                {effectiveAssistantPanel ? (
                   <div
                     role="separator"
                     aria-orientation="vertical"
@@ -1302,7 +1315,9 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                     panelWidth={readerAssistantPanelWidth}
                     resizing={readerAssistantPanelResizing}
                     chatLayoutMode="compact"
+                    chatDetached={readerAssistantDetached}
                     onDetach={activeReaderBridge?.onDetachAssistant}
+                    onAttachBack={readerAssistantDetached ? activeReaderBridge?.onAttachAssistant : undefined}
                   />
                 </aside>
               </>

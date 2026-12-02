@@ -171,7 +171,7 @@ const bundlePromise = build({
       'pdfjs-dist/web/pdf_viewer.mjs': `export const EventBus = __pdf.EventBus;
         export const PDFLinkService = __pdf.PDFLinkService;
         export const PDFViewer = __pdf.PDFViewer;`,
-      'lucide-react': `export function FilePlus2() {} export function Images() {} export function ListTree() {}`,
+      'lucide-react': `export function FilePlus2() {} export function Images() {} export function ListTree() {} export function MessageSquare() {}`,
       uiLanguage: `export const useLocaleText = () => __locale;`,
       useWheelScrollDelegate: `export const useWheelScrollDelegate = () => undefined;`,
       pdfReadingHeatmap: `export const usePdfReadingHeatmap = () => ({heatmap: null, maxBinMs: 0});

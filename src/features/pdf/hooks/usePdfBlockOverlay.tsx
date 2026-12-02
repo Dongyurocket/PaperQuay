@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FilePlus2 } from 'lucide-react';
+import { FilePlus2, MessageSquare } from 'lucide-react';
 import type { ContextMenuEntry } from '../../../components/ContextMenu';
 import {
   extractTranslatableMarkdownFromMineruBlock,
@@ -57,6 +57,7 @@ interface UsePdfBlockOverlayOptions {
   hoveredBlockId: string | null;
   l: LocaleText;
   onAddBlockToNote?: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
+  onAskBlockInQa?: (block: PositionedMineruBlock) => void;
   onBlockHover: (block: PositionedMineruBlock | null) => void;
   onBlockSelect: (block: PositionedMineruBlock, context?: PdfBlockSelectContext) => void;
   pageCount: number;
@@ -91,6 +92,7 @@ export function usePdfBlockOverlay({
   hoveredBlockId,
   l,
   onAddBlockToNote,
+  onAskBlockInQa,
   onBlockHover,
   onBlockSelect,
   pageCount,
@@ -521,31 +523,50 @@ export function usePdfBlockOverlay({
   );
 
   const blockContextMenuEntries = useMemo<ContextMenuEntry[]>(() => {
-    if (!blockContextMenu || !onAddBlockToNote) {
+    if (!blockContextMenu || (!onAddBlockToNote && !onAskBlockInQa)) {
       return [];
     }
 
-    const selection = buildBlockSelectionPayload(blockContextMenu.block, {
-      x: blockContextMenu.x,
-      y: blockContextMenu.y,
-      anchorClientRect: blockContextMenu.anchorClientRect,
-    });
+    const entries: ContextMenuEntry[] = [];
 
-    return [
-      {
+    if (onAskBlockInQa) {
+      const isRichMedia = ['image', 'table', 'equation'].includes(blockContextMenu.block.type);
+      entries.push({
+        id: 'ask-block-in-qa',
+        label: isRichMedia
+          ? l('向 AI 提问此图/表/公式', 'Ask AI about this figure/table/formula')
+          : l('向 AI 提问此块', 'Ask AI about this block'),
+        icon: <MessageSquare className="h-4 w-4" strokeWidth={1.9} />,
+        tone: 'accent',
+        onSelect: () => {
+          onAskBlockInQa(blockContextMenu.block);
+        },
+      });
+    }
+
+    if (onAddBlockToNote) {
+      const selection = buildBlockSelectionPayload(blockContextMenu.block, {
+        x: blockContextMenu.x,
+        y: blockContextMenu.y,
+        anchorClientRect: blockContextMenu.anchorClientRect,
+      });
+
+      entries.push({
         id: 'add-block-to-note',
         label: l('整块加入笔记', 'Add Whole Block to Note'),
         icon: <FilePlus2 className="h-4 w-4" strokeWidth={1.9} />,
-        tone: 'accent',
+        tone: entries.length > 0 ? 'default' : 'accent',
         disabled: !selection,
         onSelect: () => {
           if (selection) {
             onAddBlockToNote(blockContextMenu.block, selection);
           }
         },
-      },
-    ];
-  }, [blockContextMenu, buildBlockSelectionPayload, l, onAddBlockToNote]);
+      });
+    }
+
+    return entries;
+  }, [blockContextMenu, buildBlockSelectionPayload, l, onAddBlockToNote, onAskBlockInQa]);
 
   useEffect(() => {
     const viewer = viewerRef.current;
@@ -886,7 +907,7 @@ export function usePdfBlockOverlay({
     };
 
     const handleContextMenu = (event: MouseEvent) => {
-      if (!onAddBlockToNote || editorToolRef.current !== 'none') {
+      if ((!onAddBlockToNote && !onAskBlockInQa) || editorToolRef.current !== 'none') {
         return;
       }
 
@@ -954,6 +975,7 @@ export function usePdfBlockOverlay({
     onBlockHover,
     onBlockSelect,
     onAddBlockToNote,
+    onAskBlockInQa,
     pageHosts,
     buildBlockPdfLocation,
     hasTranslatableBlockText,

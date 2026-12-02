@@ -49,7 +49,9 @@ import {
 } from '../../notes/noteDistillPreview';
 import { getPdfBlockCropDataUrl } from '../../pdf/pdfBlockCrop';
 import { loadQaModelPreset } from '../../../services/modelPresets';
-import { buildQaNoteContent } from '../readerQaNote';
+import { resolveNoteDistillOutputLanguage } from '../readerShared';
+import { buildQaNoteAppendPatch, buildQaNoteContent } from '../readerQaNote';
+import { formatQaSessionAsMarkdown } from '../readerQaCommands';
 import {
   buildPendingNoteAnchorInsert,
   buildNoteAnchorJumpDetail,
@@ -69,7 +71,7 @@ import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 
 export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumentApi) {
-  const { activeNoteId, activeQaSession, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, flatBlocks, lRef, locale, notes, onPendingNoteAnchorJumpHandled, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaSessions, readerNoteEditorSourceId, restoringDocumentBlocks, selectedExcerpt, selectedQaSessionId, selectionDistilling, setActiveBlockId, setActiveNoteId, setActivePdfHighlight, setAssistantActivePanel, setDistillPreview, setDistillPreviewAppendTarget, setDistillVisionAvailable, setDistillVisionBusy, setHoveredBlockId, setNotes, setNotesError, setNotesLoading, setNotesSaving, setPdfHighlightSignal, setPendingBlockAnchorJump, setPendingNoteAnchorInsert, setReaderNoteExternalUpdate, setSelectedAnnotationId, setSelectedExcerpt, setSelectionDistilling, setStatusMessage, setWorkspaceStage, setZoteroRelatedNotes, setZoteroRelatedNotesError, setZoteroRelatedNotesLoading, zoteroLocalDataDir } = state;
+  const { activeNoteId, activeQaSession, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, flatBlocks, lRef, locale, notes, onPendingNoteAnchorJumpHandled, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaSessions, readerNoteEditorSourceId, restoringDocumentBlocks, selectedExcerpt, selectedQaSessionId, selectionDistilling, setActiveBlockId, setActiveNoteId, setActivePdfHighlight, setAssistantActivePanel, setDistillPreview, setDistillPreviewAppendTarget, setDistillVisionAvailable, setDistillVisionBusy, setHoveredBlockId, setNotes, setNotesError, setNotesLoading, setNotesSaving, setPdfHighlightSignal, setPendingBlockAnchorJump, setPendingNoteAnchorInsert, setReaderNoteExternalUpdate, setSelectedAnnotationId, setSelectedExcerpt, setSelectionDistilling, setStatusMessage, setWorkspaceStage, setZoteroRelatedNotes, setZoteroRelatedNotesError, setZoteroRelatedNotesLoading, settings, zoteroLocalDataDir } = state;
   const { activateBlock, blockById, pdfDocumentError, pdfPageCount, resetSelectedExcerptTranslationState } = documentApi;
 
   // 连续刷新（NOTE_CHANGED 事件可能连发）时丢弃旧请求的晚到分页结果。
@@ -408,6 +410,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           text: sourceText,
           paperTitle: currentDocument.title,
           pageLabel: anchor.label,
+          outputLanguage: resolveNoteDistillOutputLanguage(settings),
         });
         setDistillPreview((current) =>
           current
@@ -472,6 +475,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
             text: distillPreview.originalText,
             paperTitle: currentDocument.title,
             pageLabel: fallbackAnchor.label,
+            outputLanguage: resolveNoteDistillOutputLanguage(settings),
           });
           setDistillPreview((current) =>
             current
@@ -669,6 +673,110 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         selectedQaSessionId,
       ],
     );
+  const handleAppendAssistantMessageToNote = useCallback(
+      (message: DocumentChatMessage) => {
+        const targetNote = resolveReaderNoteAnchorTarget(notes, activeNoteId);
+        if (!targetNote) {
+          handleSaveAssistantMessageAsNote(message);
+          return;
+        }
+        const session =
+          qaSessions.find((item) => item.messages.some((sessionMessage) => sessionMessage.id === message.id)) ??
+          activeQaSession;
+        const messageIndex = session?.messages.findIndex((sessionMessage) => sessionMessage.id === message.id) ?? -1;
+        const question =
+          messageIndex >= 0
+            ? [...(session?.messages.slice(0, messageIndex) ?? [])]
+                .reverse()
+                .find((sessionMessage) => sessionMessage.role === 'user' && sessionMessage.content.trim())
+                ?.content.trim() ?? ''
+            : '';
+        const answer = message.content.trim();
+        if (!answer) {
+          setStatusMessage(lRef.current('这条 AI 回复还没有可追加的内容', 'This AI reply has no content to append yet'));
+          return;
+        }
+        const content = [
+          question ? `## Question\n\n${buildNoteQuoteMarkdown(question)}` : '',
+          `## Answer\n\n${answer}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        const { patch } = buildQaNoteAppendPatch({
+          note: targetNote,
+          content,
+          citations: message.citations ?? [],
+          paperId: currentDocument.workspaceId,
+          paperTitle: currentDocument.title,
+          messageId: message.id,
+          createdAt: message.createdAt,
+        });
+        void handleUpdateNote(targetNote.id, patch).then((updated) => {
+          if (updated) {
+            setActiveNoteId(updated.id);
+            setAssistantActivePanel('notes');
+            setStatusMessage(
+              lRef.current(
+                `已追加到笔记：${noteDisplayTitle(updated.title, lRef.current)}`,
+                `Appended to note: ${noteDisplayTitle(updated.title, lRef.current)}`,
+              ),
+            );
+          }
+        });
+      },
+      [
+        activeNoteId,
+        activeQaSession,
+        currentDocument.title,
+        currentDocument.workspaceId,
+        handleSaveAssistantMessageAsNote,
+        handleUpdateNote,
+        notes,
+        qaSessions,
+        setActiveNoteId,
+        setAssistantActivePanel,
+      ],
+    );
+  const handleSaveSessionAsNote = useCallback(
+      (sessionId?: string) => {
+        const session =
+          (sessionId ? qaSessions.find((item) => item.id === sessionId) : null) ?? activeQaSession;
+        if (!session || session.messages.length === 0) {
+          setStatusMessage(lRef.current('当前对话还没有可保存的消息', 'This chat session has no messages to save'));
+          return;
+        }
+        const markdown = formatQaSessionAsMarkdown(session, currentDocument.title, locale);
+        const allCitations = session.messages.flatMap((msg) => msg.citations ?? []);
+        const noteContent = buildQaNoteContent({
+          content: markdown,
+          citations: allCitations,
+          paperId: currentDocument.workspaceId,
+          paperTitle: currentDocument.title,
+          messageId: session.id,
+          createdAt: session.updatedAt || Date.now(),
+        });
+        void handleCreateNote({
+          paperId: currentDocument.workspaceId,
+          type: 'ai-chat',
+          title: session.title?.trim() || lRef.current('AI 对话记录', 'AI Chat Transcript'),
+          content: noteContent.content,
+          contentJson: noteContent.contentJson,
+          anchors: noteContent.anchors,
+          aiChatId: session.id,
+          aiChatMessageIds: session.messages.map((msg) => msg.id),
+          tags: ['AI'],
+          color: '#dbeafe',
+        });
+      },
+      [
+        activeQaSession,
+        currentDocument.title,
+        currentDocument.workspaceId,
+        handleCreateNote,
+        locale,
+        qaSessions,
+      ],
+    );
   const effect_247 = useCallback(() => {
     if (currentDocument.source !== 'zotero-local' || !currentDocument.itemKey.trim()) {
       setZoteroRelatedNotes([]);
@@ -827,7 +935,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
     pendingBlockAnchorJump,
   ]);
 
-  return { activeExcerptCard, applyNoteAnchorJump, canReidentifyDistillPreview, commitDistillPreview, distillPreviewBlock, effect_247, effect_248, effect_249, effect_250, effect_251, handleAddBlockToNote, handleAddSelectionToNote, handleCancelDistillPreview, handleCreateNote, handleCreateStandaloneNote, handleDeleteNote, handleDistillSelectionToNote, handleGenerateDistillPreview, handleJumpToNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSelectNote, handleUpdateNote, reloadNotes };
+  return { activeExcerptCard, applyNoteAnchorJump, canReidentifyDistillPreview, commitDistillPreview, distillPreviewBlock, effect_247, effect_248, effect_249, effect_250, effect_251, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleCreateNote, handleCreateStandaloneNote, handleDeleteNote, handleDistillSelectionToNote, handleGenerateDistillPreview, handleJumpToNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote, reloadNotes };
 }
 
 export type ReaderNotesApi = ReturnType<typeof useReaderNotes>;
