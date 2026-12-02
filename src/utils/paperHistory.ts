@@ -18,8 +18,65 @@ const PAPER_HISTORY_MAX_RECORDS = 300;
 const PAPER_HISTORY_MAX_SESSIONS = 40;
 const PAPER_HISTORY_QUOTA_WARNING_INTERVAL_MS = 30_000;
 
+export const PAPER_QA_SQLITE_MIGRATION_KEY = 'paperquay:qa-sessions-sqlite-migrated:v1';
 export const PAPER_READING_HEATMAP_UPDATED_EVENT = 'paperquay:reading-heatmap-updated';
 export const PAPER_HISTORY_STORAGE_WARNING_EVENT = 'paperquay:paper-history-storage-warning';
+
+const DEFAULT_BLANK_SESSION_TITLES = new Set([
+  '',
+  'new chat',
+  'untitled chat',
+  '新会话',
+  '新对话',
+  '未命名对话',
+]);
+
+export interface QaSessionsMigrationRecord {
+  version: number;
+  migratedAt: number;
+  sourceCount: number;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+}
+
+export function isQaSessionsMigratedToSqlite(): boolean {
+  try {
+    const raw = localStorage.getItem(PAPER_QA_SQLITE_MIGRATION_KEY);
+    if (!raw) return false;
+    if (raw === '1' || raw === 'true') return true;
+    const parsed = JSON.parse(raw) as { version?: unknown } | null;
+    return Boolean(parsed && typeof parsed === 'object' && Number(parsed.version) >= 1);
+  } catch {
+    return false;
+  }
+}
+
+export function markQaSessionsMigratedToSqlite(
+  summary: Omit<QaSessionsMigrationRecord, 'version' | 'migratedAt'>,
+): void {
+  try {
+    const payload: QaSessionsMigrationRecord = {
+      version: 1,
+      migratedAt: Date.now(),
+      sourceCount: Math.max(0, Math.round(summary.sourceCount)),
+      importedCount: Math.max(0, Math.round(summary.importedCount)),
+      updatedCount: Math.max(0, Math.round(summary.updatedCount)),
+      skippedCount: Math.max(0, Math.round(summary.skippedCount)),
+    };
+    localStorage.setItem(PAPER_QA_SQLITE_MIGRATION_KEY, JSON.stringify(payload));
+  } catch {
+    // 配额紧张时不阻断应用运行。
+  }
+}
+
+export function clearQaSessionsMigratedFlag(): void {
+  try {
+    localStorage.removeItem(PAPER_QA_SQLITE_MIGRATION_KEY);
+  } catch {
+    // 忽略清理异常。
+  }
+}
 
 function stripAttachmentForHistory(
   attachment: DocumentChatAttachment,
@@ -389,8 +446,29 @@ function writeIndex(entries: PaperHistoryIndexEntry[]) {
   }
 }
 
-/** 单篇记录内部的上限：会话数封顶，避免单篇论文无限增长。 */
-function trimRecordForStorage(record: PaperHistoryRecord): PaperHistoryRecord {
+/** 单篇记录内部的上限：会话数封顶，避免单篇论文无限增长；迁入 SQLite 后不再写入 QA 会话正文。 */
+function trimRecordForStorage(
+  record: PaperHistoryRecord,
+  persistQaSessions = !isQaSessionsMigratedToSqlite(),
+): PaperHistoryRecord {
+  if (!persistQaSessions) {
+    const preservedSelectedId =
+      typeof record.selectedQaSessionId === 'string' && record.selectedQaSessionId.trim()
+        ? record.selectedQaSessionId.trim()
+        : null;
+    return {
+      ...record,
+      version: PAPER_HISTORY_VERSION,
+      selectedQaSessionId: preservedSelectedId,
+      pdfScrollPositions: normalizePdfScrollPositions(record.pdfScrollPositions),
+      pdfReadingHeatmaps: normalizePdfReadingHeatmaps(record.pdfReadingHeatmaps),
+      workspaceNoteMarkdown: record.workspaceNoteMarkdown,
+      annotations: record.annotations.map(stripAnnotationForHistory),
+      qaSessions: [],
+      qaMessages: undefined,
+    };
+  }
+
   const normalizedSessions = record.qaSessions.map(stripSessionForHistory);
   const sessions = [...normalizedSessions]
     .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0))
@@ -439,10 +517,15 @@ function normalizeStoredRecord(
       : legacySession
         ? [legacySession]
         : [];
+  const rawSelectedQaSessionId =
+    typeof record.selectedQaSessionId === 'string' && record.selectedQaSessionId.trim()
+      ? record.selectedQaSessionId.trim()
+      : null;
   const selectedQaSessionId =
-    typeof record.selectedQaSessionId === 'string' &&
-    qaSessions.some((session) => session.id === record.selectedQaSessionId)
-      ? record.selectedQaSessionId
+    rawSelectedQaSessionId &&
+    (qaSessions.some((session) => session.id === rawSelectedQaSessionId) ||
+      (qaSessions.length === 0 && isQaSessionsMigratedToSqlite()))
+      ? rawSelectedQaSessionId
       : qaSessions[0]?.id ?? null;
 
   return {
@@ -578,8 +661,17 @@ export function loadPaperHistory(workspaceId: string): PaperHistoryRecord | null
   return loadPaperHistoryMap()[workspaceId] ?? null;
 }
 
-export function savePaperHistory(record: PaperHistoryRecord): PaperHistoryRecord {
-  const sanitizedRecord = trimRecordForStorage(record);
+export interface SavePaperHistoryOptions {
+  /** 是否同时把 qaSessions 写入 localStorage；迁入 SQLite 后默认 false。 */
+  persistQaSessions?: boolean;
+}
+
+export function savePaperHistory(
+  record: PaperHistoryRecord,
+  options?: SavePaperHistoryOptions,
+): PaperHistoryRecord {
+  const persistQaSessions = options?.persistQaSessions ?? !isQaSessionsMigratedToSqlite();
+  const sanitizedRecord = trimRecordForStorage(record, persistQaSessions);
   const writeSucceeded = writeStorageValue(
     recordStorageKey(record.workspaceId),
     JSON.stringify(sanitizedRecord),
@@ -621,4 +713,86 @@ export function removePaperHistory(workspaceId: string): void {
   if (cachedHistoryMap) {
     delete cachedHistoryMap[workspaceId];
   }
+}
+
+export interface LegacyMigratedQaSession extends DocumentChatSession {
+  scopeType: 'paper' | 'global';
+  workspaceId: string | null;
+  presetId: string | null;
+}
+
+function isBlankDefaultSession(session: DocumentChatSession): boolean {
+  if (session.messages.length > 0) return false;
+  return DEFAULT_BLANK_SESSION_TITLES.has(session.title.trim().toLowerCase());
+}
+
+/**
+ * 只读扫描 localStorage 中 `paper-reader-paper-history-v2:*` 分片与尚未迁移的 `v1` 整表，
+ * 收集全部可迁移的 QA 会话。不删除原 localStorage 条目（保留一个版本的只读兜底）。
+ */
+export function collectLegacyLocalStorageQaSessions(): LegacyMigratedQaSession[] {
+  if (typeof localStorage === 'undefined') return [];
+
+  const collected = new Map<string, LegacyMigratedQaSession>();
+
+  const ingestRecord = (workspaceId: string, rawRecord: unknown) => {
+    const normalized = normalizeStoredRecord(workspaceId, rawRecord);
+    if (!normalized) return;
+
+    const presetId =
+      typeof normalized.selectedQaPresetId === 'string' && normalized.selectedQaPresetId.trim()
+        ? normalized.selectedQaPresetId.trim()
+        : null;
+
+    for (const session of normalized.qaSessions) {
+      const cleanedMessages = session.messages
+        .filter((msg) => msg.role !== 'assistant' || msg.content.trim().length > 0)
+        .map(stripMessageForHistory);
+      const candidate: LegacyMigratedQaSession = {
+        ...session,
+        scopeType: session.scopeType === 'global' ? 'global' : 'paper',
+        workspaceId: session.scopeType === 'global' ? null : workspaceId,
+        presetId: session.presetId ?? presetId,
+        messages: cleanedMessages,
+      };
+      if (isBlankDefaultSession(candidate)) continue;
+
+      const existing = collected.get(candidate.id);
+      if (
+        !existing ||
+        candidate.updatedAt > existing.updatedAt ||
+        (candidate.updatedAt === existing.updatedAt &&
+          candidate.messages.length > existing.messages.length)
+      ) {
+        collected.set(candidate.id, candidate);
+      }
+    }
+  };
+
+  // 1) 扫描尚未迁移的 v1 整表（只读，不修改原键）
+  const legacyMap = readJsonStorage<Record<string, unknown>>(PAPER_HISTORY_LEGACY_KEY);
+  if (legacyMap && typeof legacyMap === 'object') {
+    for (const [workspaceId, value] of Object.entries(legacyMap)) {
+      if (workspaceId) ingestRecord(workspaceId, value);
+    }
+  }
+
+  // 2) 全量扫描 localStorage 中所有 v2:* 分片（不局限于 index-v2，避免漏掉超出索引条数的旧分片）
+  try {
+    const length = localStorage.length;
+    for (let index = 0; index < length; index += 1) {
+      const key = localStorage.key(index);
+      if (!key || !key.startsWith(PAPER_HISTORY_RECORD_PREFIX)) continue;
+      const workspaceId = key.slice(PAPER_HISTORY_RECORD_PREFIX.length);
+      if (!workspaceId) continue;
+      ingestRecord(workspaceId, readJsonStorage<unknown>(key));
+    }
+  } catch {
+    // 兜底：若枚举 localStorage.key 受限，退回索引列表读取。
+    for (const entry of readIndex()) {
+      ingestRecord(entry.workspaceId, readJsonStorage<unknown>(recordStorageKey(entry.workspaceId)));
+    }
+  }
+
+  return [...collected.values()].sort((left, right) => right.updatedAt - left.updatedAt);
 }

@@ -42,6 +42,8 @@ import type {
   PositionedMineruBlock,
   QaModelPreset,
   QaQuickPromptTemplate,
+  QaSessionScopeType,
+  QaSessionSearchHit,
   ReaderQaScopeMode,
   ReaderViewMode,
   SelectedExcerpt,
@@ -152,6 +154,9 @@ interface ReaderWorkspaceProps {
   paperSummaryError: string;
   onGenerateSummary: (options?: { force?: boolean }) => void;
   qaSessions: DocumentChatSession[];
+  qaGlobalSessions?: DocumentChatSession[];
+  activeQaSession?: DocumentChatSession | null;
+  currentPaperWorkspaceId?: string;
   selectedQaSessionId: string;
   qaMessages: DocumentChatMessage[];
   qaInput: string;
@@ -178,10 +183,13 @@ interface ReaderWorkspaceProps {
   onQaScopeChange: (mode: ReaderQaScopeMode, paperIds: string[]) => void;
   onQaAnswerRenderModeChange: (mode: DocumentChatRenderMode) => void;
   onQaReasoningEffortChange: (reasoningEffort: ModelReasoningEffort) => void;
-  onQaSessionCreate: () => void;
-  onQaSessionSelect: (sessionId: string) => void;
+  onQaSessionCreate: (scopeType?: QaSessionScopeType) => void;
+  onQaSessionSelect: (sessionId: string, session?: DocumentChatSession) => void;
   onQaSessionRename?: (sessionId: string, title: string) => void;
   onQaSessionDelete: (sessionId: string) => void;
+  onQaSearchSessions?: (query: string, scope: 'paper' | 'global' | 'all') => Promise<QaSessionSearchHit[]>;
+  onQaRefreshSessions?: () => void;
+  resolvePaperTitleByWorkspaceId?: (workspaceId: string) => string | null;
   onQaExportSessionMarkdown?: (sessionId?: string) => void;
   onQaSaveSessionAsNote?: (sessionId?: string) => void;
   onQaRegenerateMessage?: (messageId: string) => void;
@@ -688,6 +696,9 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
   const [immersiveReading, setImmersiveReading] = useState(false);
   const floatingAssistantChatProps = {
     sessions: props.qaSessions,
+    globalSessions: props.qaGlobalSessions,
+    activeSession: props.activeQaSession,
+    currentPaperWorkspaceId: props.currentPaperWorkspaceId,
     selectedSessionId: props.selectedQaSessionId,
     messages: props.qaMessages,
     input: props.qaInput,
@@ -722,6 +733,9 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     onSessionSelect: props.onQaSessionSelect,
     onSessionRename: props.onQaSessionRename,
     onSessionDelete: props.onQaSessionDelete,
+    onSearchSessions: props.onQaSearchSessions,
+    onRefreshSessions: props.onQaRefreshSessions,
+    resolvePaperTitleByWorkspaceId: props.resolvePaperTitleByWorkspaceId,
     onExportSessionMarkdown: props.onQaExportSessionMarkdown,
     onSaveSessionAsNote: props.onQaSaveSessionAsNote,
     onRegenerateMessage: props.onQaRegenerateMessage,

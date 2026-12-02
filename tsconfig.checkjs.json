@@ -32,6 +32,8 @@
     "electron/backend/prompts/queryRewritePrompt.cjs",
     "electron/backend/prompts/summaryPrompt.cjs",
     "electron/backend/prompts/translationPrompt.cjs",
+    "electron/backend/qaSessionCommands.cjs",
+    "electron/backend/qaSessionStore.cjs",
     "electron/backend/ragMembership.cjs",
     "electron/backend/updateCommands.cjs",
     "electron/ipcAllowlist.cjs",

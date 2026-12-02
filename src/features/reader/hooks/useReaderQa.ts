@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { emitJumpToNoteAnchor } from '../../../app/appEvents';
 import {
   captureSystemScreenshot,
@@ -22,6 +22,17 @@ import {
 } from '../readerQaCommands';
 import { createPdfTextCache } from '../pdfTextCache';
 import { askDocumentOpenAICompatibleStream } from '../../../services/qa';
+import {
+  deleteQaSession,
+  ensureQaSessionsMigratedToSqlite,
+  getQaSession,
+  isQaSessionSqliteAvailable,
+  listQaSessions,
+  renameQaSession,
+  searchQaSessions,
+  subscribeQaSessionMutations,
+  upsertQaSession,
+} from '../../../services/qaSessions';
 import { rewriteQaQueryIfNeeded } from '../../../services/qaQueryRewrite';
 import {
   resolveLocalRag,
@@ -38,6 +49,8 @@ import type {
   DocumentChatMessage,
   DocumentChatSession,
   PositionedMineruBlock,
+  QaSessionScopeType,
+  QaSessionSearchHit,
   ReaderQaScopeMode,
   RagChunkContextSlice,
 } from '../../../types/reader';
@@ -59,6 +72,7 @@ import {
   removeFailedQaAssistantPlaceholder,
   resolveQaModelPreset,
   resolveQaSessionSelection,
+  stripEmptyAssistantMessages,
 } from '../documentReaderQaSessions';
 import {
   createNativeLibraryWorkspaceItem,
@@ -95,11 +109,150 @@ import type { ReaderNotesApi } from './useReaderNotes';
 import type { ReaderAnnotationsApi } from './useReaderAnnotations';
 
 export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentApi, summaryApi: ReaderSummaryApi, notesApi: ReaderNotesApi, annotationsApi: ReaderAnnotationsApi) {
-  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, annotations, assistantActivePanel, assistantDetached, bumpChatFocusSignal, capturingScreenshot, chatFocusSignal, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, lRef, lastDocumentSignatureRef, libraryCategories, libraryStorageDir, loadLibraryPreviewBlocks, locale, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaDraftsBySessionId, qaError, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, ragBadgeByDocumentKey, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaDraftsBySessionId, setQaError, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
+  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, annotations, assistantActivePanel, assistantDetached, bumpChatFocusSignal, capturingScreenshot, chatFocusSignal, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, lRef, lastDocumentSignatureRef, libraryCategories, libraryStorageDir, loadLibraryPreviewBlocks, locale, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaDraftsBySessionId, qaError, qaExternalSession, qaExternalSessionRef, qaGlobalSessions, qaGlobalSessionsRef, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaRunningSessionIdsRef, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, ragBadgeByDocumentKey, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaDraftsBySessionId, setQaError, setQaExternalSession, setQaGlobalSessions, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
   const { activateBlock, blockReparse, currentJsonName, currentPdfName, documentSource, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleTranslateDocument, handleTranslateSelectedExcerpt, loadCachedPdfDocumentText, openDocumentItem, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, summaryBlockInputs, translatedCount, translating } = documentApi;
   const { handleGeneratePaperSummary, loadMineruMarkdownForSummary } = summaryApi;
   const { handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCreateStandaloneNote, handleDeleteNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt } = annotationsApi;
+
+  qaSessionsRef.current = qaSessions;
+  qaGlobalSessionsRef.current = qaGlobalSessions;
+  qaExternalSessionRef.current = qaExternalSession;
+  qaRunningSessionIdsRef.current = qaRunningSessionIds;
+  selectedQaSessionIdRef.current = selectedQaSessionId;
+  selectedQaPresetIdRef.current = selectedQaPresetId;
+
+  const findSessionById = useCallback(
+    (sessionId: string): DocumentChatSession | null => {
+      if (!sessionId) return null;
+      const inPaper = qaSessionsRef.current.find((item) => item.id === sessionId);
+      if (inPaper) return inPaper;
+      const inGlobal = qaGlobalSessionsRef.current.find((item) => item.id === sessionId);
+      if (inGlobal) return inGlobal;
+      if (qaExternalSessionRef.current?.id === sessionId) {
+        return qaExternalSessionRef.current;
+      }
+      return null;
+    },
+    [],
+  );
+
+  const persistSessionToSqlite = useCallback(
+    (
+      session: DocumentChatSession,
+      options?: { pruneRemovedMessages?: boolean; silent?: boolean },
+    ) => {
+      if (!isQaSessionSqliteAvailable()) return;
+      const [cleaned] = stripEmptyAssistantMessages([session]);
+      if (!cleaned) return;
+      const scopeType: QaSessionScopeType = cleaned.scopeType === 'global' ? 'global' : 'paper';
+      const payload: DocumentChatSession = {
+        ...cleaned,
+        scopeType,
+        workspaceId: scopeType === 'global' ? null : (cleaned.workspaceId || currentDocument.workspaceId),
+        presetId: cleaned.presetId ?? (selectedQaPresetIdRef.current || null),
+      };
+      void upsertQaSession(payload, options).catch((persistError) => {
+        console.warn('[qa-sessions] Failed to persist QA session to SQLite.', persistError);
+      });
+    },
+    [currentDocument.workspaceId],
+  );
+
+  const upsertSessionInLocalState = useCallback(
+    (nextSession: DocumentChatSession) => {
+      const scopeType: QaSessionScopeType = nextSession.scopeType === 'global' ? 'global' : 'paper';
+      const normalized: DocumentChatSession = {
+        ...nextSession,
+        scopeType,
+        workspaceId: scopeType === 'global' ? null : (nextSession.workspaceId || currentDocument.workspaceId),
+        messageCount: nextSession.messages.length,
+      };
+
+      if (scopeType === 'global') {
+        setQaSessions((current) => {
+          const filtered = current.filter((item) => item.id !== normalized.id);
+          if (filtered.length === current.length) return current;
+          qaSessionsRef.current = filtered;
+          return filtered;
+        });
+        setQaGlobalSessions((current) => {
+          const updated = updateQaSession(current, normalized);
+          qaGlobalSessionsRef.current = updated;
+          return updated;
+        });
+        return normalized;
+      }
+
+      if (normalized.workspaceId && normalized.workspaceId !== currentDocument.workspaceId) {
+        qaExternalSessionRef.current = normalized;
+        setQaExternalSession(normalized);
+        return normalized;
+      }
+
+      setQaGlobalSessions((current) => {
+        const filtered = current.filter((item) => item.id !== normalized.id);
+        if (filtered.length === current.length) return current;
+        qaGlobalSessionsRef.current = filtered;
+        return filtered;
+      });
+      setQaSessions((current) => {
+        const updated = updateQaSession(current, normalized);
+        qaSessionsRef.current = updated;
+        return updated;
+      });
+      return normalized;
+    },
+    [currentDocument.workspaceId, setQaExternalSession, setQaGlobalSessions, setQaSessions],
+  );
+
+  const removePlaceholderInLocalState = useCallback(
+    (session: DocumentChatSession, assistantMessageId: string) => {
+      const scopeType: QaSessionScopeType = session.scopeType === 'global' ? 'global' : 'paper';
+      if (scopeType === 'global') {
+        setQaGlobalSessions((current) => {
+          const updated = removeFailedQaAssistantPlaceholder(current, session.id, assistantMessageId);
+          qaGlobalSessionsRef.current = updated;
+          return updated;
+        });
+        return;
+      }
+      if (session.workspaceId && session.workspaceId !== currentDocument.workspaceId) {
+        setQaExternalSession((current) => {
+          if (!current || current.id !== session.id) return current;
+          const [updated] = removeFailedQaAssistantPlaceholder([current], session.id, assistantMessageId);
+          qaExternalSessionRef.current = updated ?? current;
+          return updated ?? current;
+        });
+        return;
+      }
+      setQaSessions((current) => {
+        const updated = removeFailedQaAssistantPlaceholder(current, session.id, assistantMessageId);
+        qaSessionsRef.current = updated;
+        return updated;
+      });
+    },
+    [currentDocument.workspaceId, setQaExternalSession, setQaGlobalSessions, setQaSessions],
+  );
+
+  const resolvePaperTitleByWorkspaceId = useCallback(
+    (workspaceId: string): string | null => {
+      if (!workspaceId) return null;
+      if (workspaceId === currentDocument.workspaceId) return currentDocument.title;
+      if (workspaceId.startsWith('native-library:')) {
+        const paperId = workspaceId.slice('native-library:'.length);
+        const matched = notePaperCandidates.find((paper) => paper.id === paperId);
+        if (matched) return matched.titleZh || matched.title;
+      }
+      if (workspaceId.startsWith('standalone:')) {
+        const filePath = workspaceId.slice('standalone:'.length);
+        const parts = filePath.split(/[\\/]/).filter(Boolean);
+        return parts[parts.length - 1] || filePath;
+      }
+      return workspaceId;
+    },
+    [currentDocument.title, currentDocument.workspaceId, notePaperCandidates],
+  );
 
   const effect_116 = useCallback(() => {
     qaScopeDocumentsRef.current.clear();
@@ -113,14 +266,35 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
   const updateQaScope = useCallback((mode: ReaderQaScopeMode, paperIds: string[]) => {
       setQaScopeMode(mode);
       setQaScopePaperIds(paperIds);
-      const sessionId = qaScopeSessionIdRef.current;
+      const sessionId = qaScopeSessionIdRef.current || selectedQaSessionIdRef.current;
       if (!sessionId) return;
-      setQaSessions((current) => current.map((session) => (
-        session.id === sessionId
-          ? { ...session, ragScopeMode: mode, ragScopePaperIds: paperIds }
-          : session
-      )));
-    }, [setQaSessions]);
+      const existing = findSessionById(sessionId);
+      if (!existing) return;
+
+      // 在空白会话中将检索范围切到 selected / library 时，自动归属为全局跨文献会话；
+      // 切回 current 时（若仍为空白）还原为当前文献会话。
+      const isBlank = existing.messages.length === 0;
+      const nextScopeType: QaSessionScopeType = isBlank
+        ? (mode === 'selected' || mode === 'library' ? 'global' : 'paper')
+        : (existing.scopeType === 'global' ? 'global' : 'paper');
+      const nextWorkspaceId = nextScopeType === 'global'
+        ? null
+        : (existing.workspaceId || currentDocument.workspaceId);
+
+      const updated: DocumentChatSession = {
+        ...existing,
+        scopeType: nextScopeType,
+        workspaceId: nextWorkspaceId,
+        ragScopeMode: mode,
+        ragScopePaperIds: paperIds,
+      };
+      upsertSessionInLocalState(updated);
+
+      // 已含消息的会话立即同步元数据到 SQLite（不删子消息）。
+      if (!isBlank) {
+        persistSessionToSqlite(updated, { pruneRemovedMessages: false });
+      }
+    }, [currentDocument.workspaceId, findSessionById, persistSessionToSqlite, upsertSessionInLocalState]);
   const qaScopePaperOptions = useMemo(
       () => notePaperCandidates
         .filter((paper) => paper.ragEnabled !== false)
@@ -143,9 +317,6 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
   const selectedQaSessionLoading = Boolean(
       activeQaSession && qaRunningSessionIds.includes(activeQaSession.id),
     );
-  qaSessionsRef.current = qaSessions;
-  selectedQaSessionIdRef.current = selectedQaSessionId;
-  selectedQaPresetIdRef.current = selectedQaPresetId;
   const resolveQaRequest = useCallback(async (
     question: string,
     options?: {
@@ -442,68 +613,182 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       setAssistantActivePanel('chat');
       setStatusMessage(lRef.current('文档问答已停靠回右侧面板', 'Docked document chat back to the right sidebar'));
     }, [setAssistantActivePanel, setAssistantDetached]);
-  const handleCreateQaSession = useCallback(() => {
-      const nextSession = createQaSession(localeRef.current);
-
-      if (selectedQaSessionId) {
-        setQaDraftsBySessionId((drafts) => ({ ...drafts, [selectedQaSessionId]: qaInput }));
-      }
-      setQaSessions((current) => [...current, nextSession]);
-      setSelectedQaSessionId(nextSession.id);
-      setQaInput('');
-      setQaAttachments([]);
-      setQaError('');
-      setStatusMessage(lRef.current('已创建新会话', 'Created a new chat session'));
-    }, [qaInput, selectedQaSessionId, setQaDraftsBySessionId]);
-  const handleSelectQaSession = useCallback(
-      (sessionId: string) => {
-        if (sessionId === selectedQaSessionId) {
-          return;
-        }
-
-        const nextSession = resolveQaSessionSelection(qaSessions, sessionId);
-
-        if (!nextSession) {
-          return;
-        }
+  const handleCreateQaSession = useCallback(
+      (scopeOverride?: QaSessionScopeType) => {
+        const targetScopeType: QaSessionScopeType =
+          scopeOverride ?? (qaScopeMode === 'selected' || qaScopeMode === 'library' ? 'global' : 'paper');
+        const targetRagScopeMode: ReaderQaScopeMode =
+          targetScopeType === 'global'
+            ? (qaScopeMode === 'current' ? 'library' : qaScopeMode)
+            : 'current';
+        const targetPaperIds = targetRagScopeMode === 'selected' ? qaScopePaperIds : [];
+        const nextSession = createQaSession(localeRef.current, {
+          scopeType: targetScopeType,
+          workspaceId: targetScopeType === 'global' ? null : currentDocument.workspaceId,
+          presetId: selectedQaPresetIdRef.current || null,
+          ragScopeMode: targetRagScopeMode,
+          ragScopePaperIds: targetPaperIds,
+        });
 
         if (selectedQaSessionId) {
           setQaDraftsBySessionId((drafts) => ({ ...drafts, [selectedQaSessionId]: qaInput }));
         }
+        upsertSessionInLocalState(nextSession);
+        qaScopeSessionIdRef.current = nextSession.id;
+        setQaScopeMode(targetRagScopeMode);
+        setQaScopePaperIds(targetPaperIds);
         setSelectedQaSessionId(nextSession.id);
-        setQaInput(qaDraftsBySessionId[nextSession.id] ?? '');
+        setQaInput('');
         setQaAttachments([]);
         setQaError('');
         setStatusMessage(
-          lRef.current(`已切换到会话：${nextSession.title}`, `Switched to session: ${nextSession.title}`),
+          targetScopeType === 'global'
+            ? lRef.current('已创建跨文献全局会话', 'Created a new cross-paper global chat')
+            : lRef.current('已创建新会话', 'Created a new chat session'),
         );
       },
-      [qaDraftsBySessionId, qaInput, qaSessions, selectedQaSessionId, setQaDraftsBySessionId],
+      [
+        currentDocument.workspaceId,
+        qaInput,
+        qaScopeMode,
+        qaScopePaperIds,
+        selectedQaSessionId,
+        setQaDraftsBySessionId,
+        upsertSessionInLocalState,
+      ],
+    );
+  const handleSelectQaSession = useCallback(
+      (sessionId: string, sessionHint?: DocumentChatSession) => {
+        if (!sessionId || sessionId === selectedQaSessionId) {
+          return;
+        }
+
+        const localSession =
+          resolveQaSessionSelection(qaSessions, sessionId) ??
+          resolveQaSessionSelection(qaGlobalSessions, sessionId) ??
+          (qaExternalSession?.id === sessionId ? qaExternalSession : null) ??
+          sessionHint ??
+          null;
+
+        const applySelectedSession = (resolved: DocumentChatSession) => {
+          if (selectedQaSessionId) {
+            setQaDraftsBySessionId((drafts) => ({ ...drafts, [selectedQaSessionId]: qaInput }));
+          }
+          if (resolved.scopeType === 'global') {
+            setQaGlobalSessions((current) => {
+              const updated = updateQaSession(current, resolved);
+              qaGlobalSessionsRef.current = updated;
+              return updated;
+            });
+          } else if (resolved.workspaceId && resolved.workspaceId !== currentDocument.workspaceId) {
+            qaExternalSessionRef.current = resolved;
+            setQaExternalSession(resolved);
+          } else {
+            setQaSessions((current) => {
+              const updated = updateQaSession(current, resolved);
+              qaSessionsRef.current = updated;
+              return updated;
+            });
+          }
+          setSelectedQaSessionId(resolved.id);
+          setQaInput(qaDraftsBySessionId[resolved.id] ?? '');
+          setQaAttachments([]);
+          setQaError('');
+          setStatusMessage(
+            lRef.current(`已切换到会话：${resolved.title}`, `Switched to session: ${resolved.title}`),
+          );
+        };
+
+        const needsHydrate =
+          !localSession ||
+          (localSession.messages.length === 0 && (localSession.messageCount ?? 0) > 0);
+
+        if (localSession && !needsHydrate) {
+          applySelectedSession(localSession);
+          return;
+        }
+
+        if (localSession) {
+          // 先切换选中态，避免点击卡顿；随后从 SQLite 拉取完整消息回填。
+          applySelectedSession(localSession);
+        }
+
+        if (!isQaSessionSqliteAvailable()) return;
+        void getQaSession(sessionId)
+          .then((hydrated) => {
+            if (!hydrated) return;
+            upsertSessionInLocalState(hydrated);
+            if (!localSession) {
+              applySelectedSession(hydrated);
+            }
+          })
+          .catch((error) => {
+            console.warn('[qa-sessions] Failed to load full QA session from SQLite.', error);
+          });
+      },
+      [
+        currentDocument.workspaceId,
+        qaDraftsBySessionId,
+        qaExternalSession,
+        qaGlobalSessions,
+        qaInput,
+        qaSessions,
+        selectedQaSessionId,
+        setQaDraftsBySessionId,
+        setQaExternalSession,
+        setQaGlobalSessions,
+        setQaSessions,
+        upsertSessionInLocalState,
+      ],
     );
   const handleRenameQaSession = useCallback(
       (sessionId: string, nextTitle: string) => {
-        const trimmed = nextTitle.trim();
+        const trimmed = nextTitle.trim().slice(0, 80);
         if (!trimmed) return;
-        setQaSessions((current) =>
-          current.map((session) =>
-            session.id === sessionId
-              ? { ...session, title: trimmed.slice(0, 80), updatedAt: Date.now() }
-              : session,
-          ),
-        );
+        const existing = findSessionById(sessionId);
+        const now = Date.now();
+        if (existing) {
+          const updated: DocumentChatSession = { ...existing, title: trimmed, updatedAt: now };
+          upsertSessionInLocalState(updated);
+          if (isQaSessionSqliteAvailable()) {
+            void renameQaSession(sessionId, trimmed)
+              .then((renamed) => {
+                // 若该会话此前为空白未落盘状态，改用 UPSERT 写入 SQLite。
+                if (!renamed) {
+                  persistSessionToSqlite(updated, { pruneRemovedMessages: false });
+                }
+              })
+              .catch((error) => {
+                console.warn('[qa-sessions] Failed to rename QA session in SQLite.', error);
+              });
+          }
+        } else if (isQaSessionSqliteAvailable()) {
+          void renameQaSession(sessionId, trimmed).catch(() => undefined);
+        }
         setStatusMessage(lRef.current(`已重命名会话：${trimmed}`, `Renamed chat: ${trimmed}`));
       },
-      [setQaSessions],
+      [findSessionById, persistSessionToSqlite, upsertSessionInLocalState],
     );
   const handleExportQaSessionMarkdown = useCallback(
       async (sessionId?: string) => {
-        const target =
-          (sessionId ? qaSessions.find((item) => item.id === sessionId) : null) ?? activeQaSession;
+        let target = (sessionId ? findSessionById(sessionId) : null) ?? activeQaSession;
+        if (
+          target &&
+          target.messages.length === 0 &&
+          (target.messageCount ?? 0) > 0 &&
+          isQaSessionSqliteAvailable()
+        ) {
+          target = (await getQaSession(target.id).catch(() => null)) ?? target;
+        }
         if (!target || target.messages.length === 0) {
           setStatusMessage(lRef.current('当前对话还没有可导出的消息', 'This chat has no messages to export'));
           return;
         }
-        const markdown = formatQaSessionAsMarkdown(target, currentDocument.title, locale);
+        const titleContext =
+          target.scopeType === 'global'
+            ? lRef.current('跨文献全局会话', 'Cross-Paper Global Chat')
+            : (target.workspaceId ? resolvePaperTitleByWorkspaceId(target.workspaceId) : null) || currentDocument.title;
+        const markdown = formatQaSessionAsMarkdown(target, titleContext, locale);
         const copied = await copyTextToClipboard(markdown, { preserveWhitespace: true });
         setStatusMessage(
           copied
@@ -511,7 +796,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             : lRef.current('导出 Markdown 失败，请重试', 'Failed to copy Markdown transcript'),
         );
       },
-      [activeQaSession, currentDocument.title, locale, qaSessions],
+      [activeQaSession, currentDocument.title, findSessionById, locale, resolvePaperTitleByWorkspaceId],
     );
   const handleDeleteQaSession = useCallback(
       (sessionId: string) => {
@@ -520,15 +805,9 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           return;
         }
 
-        const nextSelection = removeQaSession(
-          qaSessions,
-          sessionId,
-          () => createQaSession(localeRef.current),
-        );
-
-        if (!nextSelection.removed) {
-          return;
-        }
+        const target = findSessionById(sessionId);
+        const targetScopeType: QaSessionScopeType = target?.scopeType === 'global' ? 'global' : 'paper';
+        const targetWorkspaceId = targetScopeType === 'global' ? null : (target?.workspaceId ?? currentDocument.workspaceId);
 
         setQaDraftsBySessionId((drafts) => {
           if (!(sessionId in drafts)) return drafts;
@@ -536,20 +815,155 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           delete next[sessionId];
           return next;
         });
-        setQaSessions(nextSelection.sessions);
-        setSelectedQaSessionId((current) =>
-          current === sessionId ? nextSelection.selectedSessionId : current,
-        );
+
+        let fallbackSelectedId = '';
+
+        if (targetScopeType === 'global') {
+          const nextGlobal = qaGlobalSessions.filter((item) => item.id !== sessionId);
+          qaGlobalSessionsRef.current = nextGlobal;
+          setQaGlobalSessions(nextGlobal);
+          fallbackSelectedId = nextGlobal[0]?.id ?? qaSessions[0]?.id ?? '';
+        } else if (qaExternalSession?.id === sessionId) {
+          qaExternalSessionRef.current = null;
+          setQaExternalSession(null);
+          fallbackSelectedId = qaSessions[0]?.id ?? qaGlobalSessions[0]?.id ?? '';
+        } else if (qaSessions.some((item) => item.id === sessionId)) {
+          const nextSelection = removeQaSession(
+            qaSessions,
+            sessionId,
+            () => createQaSession(localeRef.current, {
+              scopeType: 'paper',
+              workspaceId: currentDocument.workspaceId,
+            }),
+          );
+          qaSessionsRef.current = nextSelection.sessions;
+          setQaSessions(nextSelection.sessions);
+          fallbackSelectedId = nextSelection.selectedSessionId;
+        } else {
+          // 从搜索结果直接删除其他文献会话
+          fallbackSelectedId = selectedQaSessionId;
+        }
 
         if (selectedQaSessionId === sessionId) {
-          setQaInput(qaDraftsBySessionId[nextSelection.selectedSessionId] ?? '');
+          if (!fallbackSelectedId) {
+            const fresh = createQaSession(localeRef.current, {
+              scopeType: 'paper',
+              workspaceId: currentDocument.workspaceId,
+            });
+            qaSessionsRef.current = [fresh];
+            setQaSessions([fresh]);
+            fallbackSelectedId = fresh.id;
+          }
+          setSelectedQaSessionId(fallbackSelectedId);
+          setQaInput(qaDraftsBySessionId[fallbackSelectedId] ?? '');
           setQaAttachments([]);
           setQaError('');
         }
+
+        if (isQaSessionSqliteAvailable()) {
+          void deleteQaSession(sessionId, {
+            scopeType: targetScopeType,
+            workspaceId: targetWorkspaceId,
+          }).catch((error) => {
+            console.warn('[qa-sessions] Failed to delete QA session in SQLite.', error);
+          });
+        }
         setStatusMessage(lRef.current('已删除会话', 'Deleted the chat session'));
       },
-      [qaDraftsBySessionId, qaRunningSessionIds, qaSessions, selectedQaSessionId, setQaDraftsBySessionId],
+      [
+        currentDocument.workspaceId,
+        findSessionById,
+        qaDraftsBySessionId,
+        qaExternalSession?.id,
+        qaGlobalSessions,
+        qaRunningSessionIds,
+        qaSessions,
+        selectedQaSessionId,
+        setQaDraftsBySessionId,
+        setQaExternalSession,
+        setQaGlobalSessions,
+        setQaSessions,
+      ],
     );
+  const handleSearchQaSessions = useCallback(
+      async (
+        query: string,
+        scope: 'paper' | 'global' | 'all',
+      ): Promise<QaSessionSearchHit[]> => {
+        const trimmed = query.trim();
+        if (isQaSessionSqliteAvailable()) {
+          return searchQaSessions({
+            query: trimmed,
+            scopeType: scope,
+            workspaceId: scope === 'paper' ? currentDocument.workspaceId : null,
+            limit: 50,
+          });
+        }
+
+        // 无 Electron bridge 时的纯前端兜底过滤
+        const lower = trimmed.toLowerCase();
+        const pool =
+          scope === 'paper'
+            ? qaSessionsRef.current
+            : scope === 'global'
+              ? qaGlobalSessionsRef.current
+              : [...qaSessionsRef.current, ...qaGlobalSessionsRef.current];
+        const hits: QaSessionSearchHit[] = [];
+        for (const session of pool) {
+          const titleMatch = !lower || session.title.toLowerCase().includes(lower);
+          const matchedMsg = lower
+            ? session.messages.find((msg) => msg.content.toLowerCase().includes(lower))
+            : undefined;
+          if (!titleMatch && !matchedMsg) continue;
+          hits.push({
+            session,
+            matchedIn: titleMatch && matchedMsg ? 'both' : titleMatch ? 'title' : 'message',
+            matchedMessageId: matchedMsg?.id ?? null,
+            matchedSnippet: matchedMsg ? matchedMsg.content.slice(0, 140) : null,
+            messageCount: session.messageCount ?? session.messages.length,
+          });
+        }
+        return hits;
+      },
+      [currentDocument.workspaceId],
+    );
+  const handleRefreshQaSessions = useCallback(() => {
+      if (!isQaSessionSqliteAvailable() || !currentDocument.workspaceId) return;
+      const workspaceId = currentDocument.workspaceId;
+      void Promise.all([
+        listQaSessions({ scopeType: 'paper', workspaceId, includeMessages: true }),
+        listQaSessions({ scopeType: 'global', includeMessages: true }),
+      ])
+        .then(([paperRows, globalRows]) => {
+          if (qaHistoryReadyWorkspaceRef.current !== workspaceId) return;
+          const runningSet = new Set(qaRunningSessionIdsRef.current);
+          setQaSessions((current) => {
+            const byId = new Map(paperRows.map((item) => [item.id, item]));
+            // 保留正在流式运行中或尚未发送消息的本地空白会话不被冲掉。
+            for (const local of current) {
+              if (runningSet.has(local.id) || (local.messages.length === 0 && !byId.has(local.id))) {
+                byId.set(local.id, local);
+              }
+            }
+            const merged = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+            const next = merged.length > 0 ? merged : current;
+            qaSessionsRef.current = next;
+            return next;
+          });
+          setQaGlobalSessions((current) => {
+            const byId = new Map(globalRows.map((item) => [item.id, item]));
+            for (const local of current) {
+              if (runningSet.has(local.id) || (local.messages.length === 0 && !byId.has(local.id))) {
+                byId.set(local.id, local);
+              }
+            }
+            const next = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+            qaGlobalSessionsRef.current = next;
+            return next;
+          });
+        })
+        .catch(() => undefined);
+    }, [currentDocument.workspaceId, setQaGlobalSessions, setQaSessions]);
   const handleQaPresetChange = useCallback(
       (presetId: string) => {
         const nextPreset = resolveQaModelPreset(qaModelPresets, presetId);
@@ -939,11 +1353,27 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         return;
       }
 
-      const currentSession = activeQaSession ?? createQaSession(localeRef.current);
+      const currentSession = activeQaSession ?? createQaSession(localeRef.current, {
+        scopeType: qaScopeMode === 'selected' || qaScopeMode === 'library' ? 'global' : 'paper',
+        workspaceId: qaScopeMode === 'selected' || qaScopeMode === 'library' ? null : currentDocument.workspaceId,
+        presetId: activeQaPreset.id,
+        ragScopeMode: qaScopeMode,
+        ragScopePaperIds: qaScopePaperIds,
+      });
       if (qaRunningSessionIds.includes(currentSession.id)) {
         setQaError(lRef.current('当前会话正在回复，请等待完成后再发送。', 'This chat is already replying. Wait for it to finish before sending again.'));
         return;
       }
+
+      // 在 selected / library 范围发起新会话时，自动归属到跨文献全局会话。
+      const resolvedScopeType: QaSessionScopeType =
+        currentSession.messages.length === 0 && (qaScopeMode === 'selected' || qaScopeMode === 'library')
+          ? 'global'
+          : (currentSession.scopeType === 'global' ? 'global' : 'paper');
+      const resolvedWorkspaceId =
+        resolvedScopeType === 'global'
+          ? null
+          : (currentSession.workspaceId || currentDocument.workspaceId);
 
       const nextUserMessage = createChatMessage('user', question, {
         attachments: params.turnAttachments,
@@ -965,6 +1395,11 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       ];
       const pendingSession: DocumentChatSession = {
         ...currentSession,
+        scopeType: resolvedScopeType,
+        workspaceId: resolvedWorkspaceId,
+        presetId: activeQaPreset.id,
+        ragScopeMode: qaScopeMode,
+        ragScopePaperIds: qaScopePaperIds,
         title:
           currentSession.messages.length > 0 && currentSession.title?.trim()
             ? currentSession.title
@@ -974,7 +1409,9 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         messages: streamingMessages,
       };
 
-      setQaSessions((current) => updateQaSession(current, pendingSession));
+      upsertSessionInLocalState(pendingSession);
+      // 立即将已提交的用户问题持久化到 SQLite（自动过滤空 assistant 占位）。
+      persistSessionToSqlite(pendingSession, { pruneRemovedMessages: true });
       setSelectedQaSessionId(currentSession.id);
       if (params.clearComposer) {
         setQaInput('');
@@ -1010,24 +1447,19 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           thinkingStartedAt !== null
             ? Math.max(0, (thinkingFinishedAt ?? Date.now()) - thinkingStartedAt)
             : undefined;
-        setQaSessions((current) => {
-          const nextSessions = updateQaSession(
-            current,
-            buildStreamedQaSession(
-              pendingSession,
-              nextMessages,
-              streamAssistantMessage,
-              answer,
-              Date.now(),
-              streamedThinking.trim()
-                ? { thinking: streamedThinking, thinkingDurationMs: durationMs }
-                : undefined,
-            ),
-          );
-          qaSessionsRef.current = nextSessions;
-          return nextSessions;
-        });
-        // 无论当前 Tab 是否激活（含后台 Tab），流式完成 commit 后立即落盘，避免切走后关闭应用丢记录。
+        const committedSession = buildStreamedQaSession(
+          pendingSession,
+          nextMessages,
+          streamAssistantMessage,
+          answer,
+          Date.now(),
+          streamedThinking.trim()
+            ? { thinking: streamedThinking, thinkingDurationMs: durationMs }
+            : undefined,
+        );
+        upsertSessionInLocalState(committedSession);
+        // 无论当前 Tab 是否激活（含后台 Tab），流式完成 commit 后立即落盘 SQLite，并更新轻态 localStorage 选中状态。
+        persistSessionToSqlite(committedSession, { pruneRemovedMessages: true });
         forceSaveCurrentPaperHistoryRef.current();
       };
 
@@ -1075,9 +1507,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         );
         if (!isRequestCurrent()) {
           // 不能静默丢弃：移除空占位并明确告知用户重新发送。
-          setQaSessions((current) =>
-            removeFailedQaAssistantPlaceholder(current, currentSession.id, nextAssistantMessage.id),
-          );
+          removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
           if (!controller.signal.aborted) {
             setQaError(
               lRef.current(
@@ -1198,9 +1628,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             // Keep the partial answer that was already streamed (matches the pre-refactor behavior).
             commitStreamedAnswer(streamedAnswer);
           } else {
-            setQaSessions((current) =>
-              removeFailedQaAssistantPlaceholder(current, currentSession.id, nextAssistantMessage.id),
-            );
+            removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
           }
           setQaError(nextError instanceof Error ? nextError.message : lRef.current('文档问答失败', 'Document QA failed'));
         }
@@ -1215,7 +1643,11 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           // Aborting after some tokens keeps them; only an empty answer is dropped.
           commitStreamedAnswer(streamedAnswer);
         } else if (abortCleanup === 'remove-placeholder') {
-          setQaSessions((current) => removeFailedQaAssistantPlaceholder(current, currentSession.id, nextAssistantMessage.id));
+          if (pendingSession.scopeType === 'global' || (pendingSession.workspaceId && pendingSession.workspaceId !== currentDocument.workspaceId)) {
+            removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
+          } else {
+            setQaSessions((current) => removeFailedQaAssistantPlaceholder(current, currentSession.id, nextAssistantMessage.id));
+          }
         }
         if (qaAbortControllersRef.current.get(currentSession.id) === controller) {
           qaAbortControllersRef.current.delete(currentSession.id);
@@ -1234,14 +1666,19 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       notes,
       onOpenPreferences,
       pdfSource,
+      persistSessionToSqlite,
       qaAnswerRenderMode,
       qaConfigured,
       qaReasoningEffort,
       qaRunningSessionIds,
+      qaScopeMode,
+      qaScopePaperIds,
+      removePlaceholderInLocalState,
       resolveQaRequest,
       selectedExcerpt?.text,
       setQaDraftsBySessionId,
       settings,
+      upsertSessionInLocalState,
     ]);
   const handleSubmitQa = useCallback(async (inputOverride?: string) => {
       const currentSession = activeQaSession ?? createQaSession(localeRef.current);
@@ -1315,11 +1752,12 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           messages: remaining,
           updatedAt: Date.now(),
         };
-        setQaSessions((current) => updateQaSession(current, updatedSession));
+        upsertSessionInLocalState(updatedSession);
+        persistSessionToSqlite(updatedSession, { pruneRemovedMessages: true });
         forceSaveCurrentPaperHistoryRef.current();
         setStatusMessage(lRef.current('已删除该轮对话', 'Deleted conversation turn'));
       },
-      [activeQaSession, qaRunningSessionIds, setQaSessions],
+      [activeQaSession, persistSessionToSqlite, qaRunningSessionIds, upsertSessionInLocalState],
     );
   const handleStopQa = useCallback(() => {
       if (selectedQaSessionId) qaAbortControllersRef.current.get(selectedQaSessionId)?.abort();
@@ -1330,6 +1768,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     const previousWorkspaceId = qaAbortWorkspaceRef.current;
     qaAbortWorkspaceRef.current = workspaceId;
     qaHistoryGenerationRef.current += 1;
+    const loadGeneration = qaHistoryGenerationRef.current;
 
     const workspaceChanged = (previousWorkspaceId !== null && previousWorkspaceId !== workspaceId)
       || Boolean(existingTab?.workspaceId && existingTab.workspaceId !== workspaceId);
@@ -1349,34 +1788,147 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       // in-flight answer) is still valid; do not overwrite it with old history.
       qaHistoryReadyWorkspaceRef.current = workspaceId;
       qaHistoryExpectedRef.current = null;
+      if (isQaSessionSqliteAvailable()) {
+        void listQaSessions({ scopeType: 'global', includeMessages: true })
+          .then((globalRows) => {
+            if (qaHistoryGenerationRef.current !== loadGeneration) return;
+            const runningSet = new Set(qaRunningSessionIdsRef.current);
+            setQaGlobalSessions((current) => {
+              const byId = new Map(globalRows.map((item) => [item.id, item]));
+              for (const local of current) {
+                if (runningSet.has(local.id)) byId.set(local.id, local);
+              }
+              const next = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+              qaGlobalSessionsRef.current = next;
+              return next;
+            });
+          })
+          .catch(() => undefined);
+      }
       return;
     }
 
     qaHistoryReadyWorkspaceRef.current = '';
     const history = loadPaperHistory(workspaceId);
-    const restoredQa = restorePaperQaHistory(
-      history,
-      () => createQaSession(localeRef.current),
-      selectedQaPresetIdRef.current,
-    );
 
-    qaHistoryExpectedRef.current = {
-      workspaceId,
-      qaSessions: restoredQa.qaSessions,
-      selectedQaSessionId: restoredQa.selectedQaSessionId,
+    if (!isQaSessionSqliteAvailable()) {
+      const restoredQa = restorePaperQaHistory(
+        history,
+        () => createQaSession(localeRef.current, { scopeType: 'paper', workspaceId }),
+        selectedQaPresetIdRef.current,
+      );
+
+      qaHistoryExpectedRef.current = {
+        workspaceId,
+        qaSessions: restoredQa.qaSessions,
+        selectedQaSessionId: restoredQa.selectedQaSessionId,
+      };
+      setQaWorkspaceId(workspaceId);
+      setQaSessions(restoredQa.qaSessions);
+      setQaGlobalSessions([]);
+      setQaExternalSession(null);
+      setSelectedQaSessionId(restoredQa.selectedQaSessionId);
+      setSelectedQaPresetId(restoredQa.selectedQaPresetId);
+      setQaInput('');
+      setQaAttachments([]);
+      setQaRunningSessionIds([]);
+      setQaError('');
+      qaHistoryReadyWorkspaceRef.current = workspaceId;
+      qaHistoryExpectedRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        await ensureQaSessionsMigratedToSqlite();
+        const [paperRows, globalRows] = await Promise.all([
+          listQaSessions({ scopeType: 'paper', workspaceId, includeMessages: true }),
+          listQaSessions({ scopeType: 'global', includeMessages: true }),
+        ]);
+
+        if (cancelled || qaHistoryGenerationRef.current !== loadGeneration) {
+          return;
+        }
+
+        const normalizedPaper: DocumentChatSession[] = paperRows.map((item) => ({
+          ...item,
+          scopeType: 'paper',
+          workspaceId: item.workspaceId || workspaceId,
+        }));
+        const normalizedGlobal: DocumentChatSession[] = globalRows.map((item) => ({
+          ...item,
+          scopeType: 'global',
+          workspaceId: null,
+        }));
+        const nextPaperSessions =
+          normalizedPaper.length > 0
+            ? normalizedPaper
+            : [createQaSession(localeRef.current, { scopeType: 'paper', workspaceId })];
+
+        const preferredId = history?.selectedQaSessionId?.trim() || '';
+        const selectedId =
+          preferredId &&
+          (nextPaperSessions.some((item) => item.id === preferredId) ||
+            normalizedGlobal.some((item) => item.id === preferredId))
+            ? preferredId
+            : nextPaperSessions[0]?.id ?? normalizedGlobal[0]?.id ?? '';
+        const restoredPresetId =
+          history?.selectedQaPresetId?.trim() ||
+          nextPaperSessions[0]?.presetId ||
+          selectedQaPresetIdRef.current;
+
+        qaHistoryExpectedRef.current = {
+          workspaceId,
+          qaSessions: nextPaperSessions,
+          selectedQaSessionId: selectedId,
+        };
+        setQaWorkspaceId(workspaceId);
+        setQaSessions(nextPaperSessions);
+        setQaGlobalSessions(normalizedGlobal);
+        setQaExternalSession(null);
+        setSelectedQaSessionId(selectedId);
+        setSelectedQaPresetId(restoredPresetId);
+        setQaInput('');
+        setQaAttachments([]);
+        setQaRunningSessionIds([]);
+        setQaError('');
+        qaHistoryReadyWorkspaceRef.current = workspaceId;
+        qaHistoryExpectedRef.current = null;
+      } catch (loadError) {
+        if (cancelled || qaHistoryGenerationRef.current !== loadGeneration) {
+          return;
+        }
+        console.warn('[qa-sessions] SQLite session load failed; using local fallback.', loadError);
+        const restoredQa = restorePaperQaHistory(
+          history,
+          () => createQaSession(localeRef.current, { scopeType: 'paper', workspaceId }),
+          selectedQaPresetIdRef.current,
+        );
+        qaHistoryExpectedRef.current = {
+          workspaceId,
+          qaSessions: restoredQa.qaSessions,
+          selectedQaSessionId: restoredQa.selectedQaSessionId,
+        };
+        setQaWorkspaceId(workspaceId);
+        setQaSessions(restoredQa.qaSessions);
+        setQaGlobalSessions([]);
+        setQaExternalSession(null);
+        setSelectedQaSessionId(restoredQa.selectedQaSessionId);
+        setSelectedQaPresetId(restoredQa.selectedQaPresetId);
+        setQaInput('');
+        setQaAttachments([]);
+        setQaRunningSessionIds([]);
+        setQaError('');
+        qaHistoryReadyWorkspaceRef.current = workspaceId;
+        qaHistoryExpectedRef.current = null;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
     };
-    setQaWorkspaceId(workspaceId);
-    setQaSessions(restoredQa.qaSessions);
-    setSelectedQaSessionId(restoredQa.selectedQaSessionId);
-    setSelectedQaPresetId(restoredQa.selectedQaPresetId);
-    setQaInput('');
-    setQaAttachments([]);
-    setQaRunningSessionIds([]);
-    setQaError('');
-    // zustand 写入同步生效：恢复完成即可提交问答与历史保存，
-    // 不依赖后续 effect 再比较会话数组引用。
-    qaHistoryReadyWorkspaceRef.current = workspaceId;
-    qaHistoryExpectedRef.current = null;
   }, [currentDocument.workspaceId]);
   const effect_245 = useCallback(() => {
     const expected = qaHistoryExpectedRef.current;
@@ -1394,6 +1946,89 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     qaHistoryReadyWorkspaceRef.current = expected.workspaceId;
     qaHistoryExpectedRef.current = null;
   }, [currentDocument.workspaceId, tabId]);
+  const effect_qaSessionSync = useCallback(() => {
+    const workspaceId = currentDocument.workspaceId;
+    if (!workspaceId) return undefined;
+
+    return subscribeQaSessionMutations((event) => {
+      const runningSet = new Set(qaRunningSessionIdsRef.current);
+
+      if (event.type === 'upsert') {
+        const incoming = event.session;
+        if (runningSet.has(incoming.id)) return;
+        if (incoming.scopeType === 'global') {
+          setQaGlobalSessions((current) => {
+            const next = updateQaSession(current, incoming);
+            qaGlobalSessionsRef.current = next;
+            return next;
+          });
+        } else if (incoming.workspaceId === workspaceId) {
+          setQaSessions((current) => {
+            const next = updateQaSession(current, incoming);
+            qaSessionsRef.current = next;
+            return next;
+          });
+        } else if (qaExternalSessionRef.current?.id === incoming.id) {
+          qaExternalSessionRef.current = incoming;
+          setQaExternalSession(incoming);
+        }
+        return;
+      }
+
+      if (event.type === 'rename') {
+        if (runningSet.has(event.sessionId)) return;
+        const applyRename = (list: DocumentChatSession[]) =>
+          list.map((item) =>
+            item.id === event.sessionId
+              ? { ...item, title: event.title, updatedAt: event.session?.updatedAt ?? Date.now() }
+              : item,
+          );
+        setQaGlobalSessions((current) => {
+          if (!current.some((item) => item.id === event.sessionId)) return current;
+          const next = applyRename(current);
+          qaGlobalSessionsRef.current = next;
+          return next;
+        });
+        setQaSessions((current) => {
+          if (!current.some((item) => item.id === event.sessionId)) return current;
+          const next = applyRename(current);
+          qaSessionsRef.current = next;
+          return next;
+        });
+        if (qaExternalSessionRef.current?.id === event.sessionId) {
+          const next = {
+            ...qaExternalSessionRef.current,
+            title: event.title,
+            updatedAt: event.session?.updatedAt ?? Date.now(),
+          };
+          qaExternalSessionRef.current = next;
+          setQaExternalSession(next);
+        }
+        return;
+      }
+
+      if (event.type === 'delete') {
+        if (runningSet.has(event.sessionId)) return;
+        setQaGlobalSessions((current) => {
+          const next = current.filter((item) => item.id !== event.sessionId);
+          if (next.length === current.length) return current;
+          qaGlobalSessionsRef.current = next;
+          return next;
+        });
+        setQaSessions((current) => {
+          const next = current.filter((item) => item.id !== event.sessionId);
+          if (next.length === current.length) return current;
+          qaSessionsRef.current = next;
+          return next;
+        });
+        if (qaExternalSessionRef.current?.id === event.sessionId) {
+          qaExternalSessionRef.current = null;
+          setQaExternalSession(null);
+        }
+      }
+    });
+  }, [currentDocument.workspaceId, setQaExternalSession, setQaGlobalSessions, setQaSessions]);
+  useEffect(effect_qaSessionSync, [effect_qaSessionSync]);
   const handleAssistantQaSubmit = useCallback(
       (inputOverride?: string) => {
         void handleSubmitQa(inputOverride);
@@ -1450,6 +2085,9 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           externalUpdateNote: readerNoteExternalUpdate,
           onExternalUpdateApply: handleReaderNoteExternalUpdateApply,
           qaSessions,
+          qaGlobalSessions,
+          activeQaSession,
+          currentPaperWorkspaceId: currentDocument.workspaceId,
           selectedQaSessionId,
           qaMessages,
           qaInput,
@@ -1482,6 +2120,9 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           onQaSessionSelect: handleSelectQaSession,
           onQaSessionRename: handleRenameQaSession,
           onQaSessionDelete: handleDeleteQaSession,
+          onQaSearchSessions: handleSearchQaSessions,
+          onQaRefreshSessions: handleRefreshQaSessions,
+          resolvePaperTitleByWorkspaceId,
           onQaExportSessionMarkdown: (sessionId?: string) => void handleExportQaSessionMarkdown(sessionId),
           onQaSaveSessionAsNote: handleSaveSessionAsNote,
           onQaRegenerateMessage: handleRegenerateQaMessage,
@@ -1516,6 +2157,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       [
         activeNoteId,
         activeNoteTitle,
+        activeQaSession,
         aiConfigured,
         assistantActivePanel,
         chatFocusSignal,
@@ -1554,6 +2196,8 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         handleSelectQaAttachments,
         handleSelectQaCitation,
         handlePreviewQaCitationContext,
+        handleRefreshQaSessions,
+        handleSearchQaSessions,
         handleSelectQaSession,
         handleAssistantQaSubmit,
         handleStopQa,
@@ -1580,10 +2224,12 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         qaScopePaperIds,
         qaScopePaperOptions,
         qaInput,
+        qaGlobalSessions,
         qaSessions,
         readerLocaleText,
         readerNoteExternalUpdate,
         readerNoteEditorSourceId,
+        resolvePaperTitleByWorkspaceId,
         screenshotBusy,
         selectedExcerpt,
         selectedExcerptError,
@@ -1659,7 +2305,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     };
   }, [bridgeState, onBridgeStateChange, tabId]);
 
-  return { activeNoteTitle, assistantSidebarProps, bridgeState, chatFocusSignal, effect_116, effect_117, effect_236, effect_244, effect_245, effect_265, effect_277, handleAddQaAttachments, handleAskAiAboutBlock, handleAssistantAddSelectionToNote, handleAssistantCaptureScreenshot, handleAssistantDeleteNote, handleAssistantQaSubmit, handleAssistantSelectFileAttachments, handleAssistantSelectImageAttachments, handleAssistantTranslateSelectedExcerpt, handleAssistantUpdateNote, handleAttachAssistant, handleBridgeCancelTranslate, handleBridgeCloudParse, handleBridgeGenerateSummary, handleBridgeTranslate, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handleOpenFloatingAssistant, handlePreviewQaCitationContext, handleQaPresetChange, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolveQaRequest, selectedQaSessionLoading, setRagContextCitation, updateQaScope };
+  return { activeNoteTitle, assistantSidebarProps, bridgeState, chatFocusSignal, effect_116, effect_117, effect_236, effect_244, effect_245, effect_265, effect_277, handleAddQaAttachments, handleAskAiAboutBlock, handleAssistantAddSelectionToNote, handleAssistantCaptureScreenshot, handleAssistantDeleteNote, handleAssistantQaSubmit, handleAssistantSelectFileAttachments, handleAssistantSelectImageAttachments, handleAssistantTranslateSelectedExcerpt, handleAssistantUpdateNote, handleAttachAssistant, handleBridgeCancelTranslate, handleBridgeCloudParse, handleBridgeGenerateSummary, handleBridgeTranslate, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handleOpenFloatingAssistant, handlePreviewQaCitationContext, handleQaPresetChange, handleRefreshQaSessions, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSearchQaSessions, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolvePaperTitleByWorkspaceId, resolveQaRequest, selectedQaSessionLoading, setRagContextCitation, updateQaScope };
 }
 
 export type ReaderQaApi = ReturnType<typeof useReaderQa>;

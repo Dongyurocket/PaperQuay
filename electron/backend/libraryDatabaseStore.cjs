@@ -8,6 +8,7 @@ const {
   libraryOrderClause,
   normalizePage,
 } = require('./libraryQuery.cjs');
+const { ensureQaSessionSchema } = require('./qaSessionStore.cjs');
 
 function openDatabase(databasePath) {
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
@@ -267,6 +268,7 @@ function createSchema(db) {
   ensureColumn(db, 'attachments', 'language', 'TEXT');
 
   db.exec(`DELETE FROM library_settings WHERE key = 'backupEnabled'`);
+  ensureQaSessionSchema(db);
 }
 
 function ensureColumn(db, tableName, columnName, columnDefinition) {
@@ -1632,6 +1634,10 @@ function createLibraryDatabaseStore(appPaths, helpers) {
   }
 
   return {
+    getDatabase() {
+      return db;
+    },
+
     close() {
       if (db.isOpen) db.close();
     },

@@ -194,6 +194,14 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     (state) => (activeReaderTabId ? state.tabs[activeReaderTabId]?.qaSessions : undefined)
       ?? EMPTY_READER_QA_SESSIONS,
   );
+  const readerQaGlobalSessions = useReaderQaStore(
+    (state) => (activeReaderTabId ? state.tabs[activeReaderTabId]?.qaGlobalSessions : undefined)
+      ?? EMPTY_READER_QA_SESSIONS,
+  );
+  const readerQaExternalSessionId = useReaderQaStore(
+    (state) => (activeReaderTabId ? state.tabs[activeReaderTabId]?.qaExternalSession?.id : undefined)
+      ?? '',
+  );
   const readerSelectedQaSessionId = useReaderQaStore(
     (state) => (activeReaderTabId ? state.tabs[activeReaderTabId]?.selectedQaSessionId : undefined)
       ?? '',
@@ -357,7 +365,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       return;
     }
 
-    if (readerQaSessions.length === 0) {
+    if (readerQaSessions.length === 0 && readerQaGlobalSessions.length === 0) {
       const initialSession = createQaSession(settings.uiLanguage);
 
       setReaderQaSessions([initialSession]);
@@ -365,13 +373,26 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       return;
     }
 
-    if (
-      !readerSelectedQaSessionId ||
-      !readerQaSessions.some((session) => session.id === readerSelectedQaSessionId)
-    ) {
-      setReaderSelectedQaSessionId(readerQaSessions[0].id);
+    const selectedExists =
+      Boolean(readerSelectedQaSessionId) &&
+      (readerQaSessions.some((session) => session.id === readerSelectedQaSessionId) ||
+        readerQaGlobalSessions.some((session) => session.id === readerSelectedQaSessionId) ||
+        readerQaExternalSessionId === readerSelectedQaSessionId);
+
+    if (!selectedExists) {
+      const fallbackId = readerQaSessions[0]?.id ?? readerQaGlobalSessions[0]?.id ?? '';
+      if (fallbackId) {
+        setReaderSelectedQaSessionId(fallbackId);
+      }
     }
-  }, [activeReaderTabId, readerQaSessions, readerSelectedQaSessionId, settings.uiLanguage]);
+  }, [
+    activeReaderTabId,
+    readerQaExternalSessionId,
+    readerQaGlobalSessions,
+    readerQaSessions,
+    readerSelectedQaSessionId,
+    settings.uiLanguage,
+  ]);
 
   const handleOpenPreferences = useCallback(() => {
     setPreferredPreferencesSection(undefined);

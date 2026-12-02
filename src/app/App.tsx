@@ -36,6 +36,7 @@ import { registerCommands, useGlobalShortcuts } from '../ui/commands';
 import { useWorkspaceRestore, type AppWorkspaceKey } from './useWorkspaceRestore';
 import { startExternalWriteBridge } from '../services/externalWrite';
 import { cleanupRetiredAgentLocalState } from '../services/retiredAgentCleanup';
+import { ensureQaSessionsMigratedToSqlite } from '../services/qaSessions';
 import { AppSettingsWindow } from './settings/AppSettingsWindow';
 import { getAppSettingsSnapshot } from './settings/appSettingsCache';
 import { useAppSettingsStore } from './settings/useAppSettingsStore';
@@ -207,6 +208,20 @@ function App() {
     if (cleanup.removed) {
       console.info('[paperquay] Removed the retired agent history from local storage.', cleanup.byteLength);
     }
+    void ensureQaSessionsMigratedToSqlite()
+      .then((migration) => {
+        if (migration.available && !migration.alreadyDone && migration.sourceCount > 0) {
+          console.info('[paperquay] Migrated legacy QA sessions to SQLite.', {
+            sourceCount: migration.sourceCount,
+            importedCount: migration.importedCount,
+            updatedCount: migration.updatedCount,
+            skippedCount: migration.skippedCount,
+          });
+        }
+      })
+      .catch((error) => {
+        console.warn('[paperquay] Legacy QA session migration to SQLite will retry later.', error);
+      });
   }, []);
 
   useEffect(() => startExternalWriteBridge(), []);

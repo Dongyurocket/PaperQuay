@@ -496,6 +496,103 @@ const COMMAND_SCHEMAS = {
     ),
     result: { type: 'array', items: { type: 'number' } },
   },
+  qa_sessions_list: {
+    args: objectSchema({
+      scopeType: { type: 'string', enum: ['paper', 'global', 'all'] },
+      workspaceId: optionalString,
+      includeMessages: { type: 'boolean' },
+      limit: { type: 'integer', minimum: 1, maximum: 500 },
+      offset: { type: 'integer', minimum: 0 },
+    }),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  qa_sessions_get: {
+    args: objectSchema(
+      {
+        sessionId: { type: 'string' },
+      },
+      { required: ['sessionId'] },
+    ),
+    result: { type: ['object', 'null'] },
+  },
+  qa_sessions_upsert: {
+    args: objectSchema(
+      {
+        session: objectSchema(
+          {
+            id: { type: 'string' },
+            scopeType: { type: ['string', 'null'], enum: ['paper', 'global', null] },
+            workspaceId: optionalString,
+            title: { type: 'string' },
+            ragScopeMode: { type: ['string', 'null'], enum: ['current', 'selected', 'library', null] },
+            ragScopePaperIds: stringArraySchema(),
+            presetId: optionalString,
+            createdAt: { type: 'number' },
+            updatedAt: { type: 'number' },
+            messages: { type: 'array', items: { type: 'object' } },
+          },
+          { required: ['id'], additionalProperties: true },
+        ),
+        pruneRemovedMessages: { type: 'boolean' },
+      },
+      { required: ['session'] },
+    ),
+    result: { type: ['object', 'null'] },
+  },
+  qa_sessions_rename: {
+    args: objectSchema(
+      {
+        sessionId: { type: 'string' },
+        title: { type: 'string' },
+      },
+      { required: ['sessionId', 'title'] },
+    ),
+    result: { type: ['object', 'null'] },
+  },
+  qa_sessions_delete: {
+    args: objectSchema(
+      {
+        sessionId: { type: 'string' },
+      },
+      { required: ['sessionId'] },
+    ),
+    result: objectSchema(
+      {
+        deleted: { type: 'boolean' },
+      },
+      { required: ['deleted'] },
+    ),
+  },
+  qa_sessions_search: {
+    args: objectSchema(
+      {
+        query: { type: 'string' },
+        scopeType: { type: 'string', enum: ['paper', 'global', 'all'] },
+        workspaceId: optionalString,
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+      { required: ['query'] },
+    ),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  qa_sessions_import_batch: {
+    args: objectSchema(
+      {
+        sessions: { type: 'array', items: { type: 'object' } },
+        conflictStrategy: { type: 'string', enum: ['keep-newer', 'skip-existing', 'overwrite'] },
+      },
+      { required: ['sessions'] },
+    ),
+    result: objectSchema(
+      {
+        importedCount: { type: 'integer', minimum: 0 },
+        updatedCount: { type: 'integer', minimum: 0 },
+        skippedCount: { type: 'integer', minimum: 0 },
+        messageCount: { type: 'integer', minimum: 0 },
+      },
+      { required: ['importedCount', 'updatedCount', 'skippedCount', 'messageCount'] },
+    ),
+  },
   zotero_list_local_library_items: {
     args: objectSchema(
       {

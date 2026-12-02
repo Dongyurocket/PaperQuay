@@ -17,6 +17,10 @@ export interface ReaderQaTabState {
   /** Document whose history this slice was restored for; '' before the first restore. */
   workspaceId: string;
   qaSessions: DocumentChatSession[];
+  /** 跨文献全局会话列表（SQLite scope_type = 'global'）。 */
+  qaGlobalSessions: DocumentChatSession[];
+  /** 通过跨会话搜索点开的来自其他文献的临时查看/续聊会话。 */
+  qaExternalSession: DocumentChatSession | null;
   selectedQaSessionId: string;
   qaInput: string;
   /** Per-session composer drafts preserved when switching between sessions. */
@@ -33,6 +37,8 @@ export interface ReaderQaTabState {
 export interface ReaderQaTabActions {
   setWorkspaceId: StateSetter<string>;
   setQaSessions: StateSetter<DocumentChatSession[]>;
+  setQaGlobalSessions: StateSetter<DocumentChatSession[]>;
+  setQaExternalSession: StateSetter<DocumentChatSession | null>;
   setSelectedQaSessionId: StateSetter<string>;
   setQaInput: StateSetter<string>;
   setQaDraftsBySessionId: StateSetter<Record<string, string>>;
@@ -51,6 +57,8 @@ function createDefaultTabState(): ReaderQaTabState {
   return {
     workspaceId: '',
     qaSessions: [],
+    qaGlobalSessions: [],
+    qaExternalSession: null,
     selectedQaSessionId: '',
     qaInput: '',
     qaDraftsBySessionId: {},
@@ -105,6 +113,8 @@ export function createReaderQaTabActions(tabId: string): ReaderQaTabActions {
   return {
     setWorkspaceId: (value) => setField(tabId, 'workspaceId', value),
     setQaSessions: (value) => setField(tabId, 'qaSessions', value),
+    setQaGlobalSessions: (value) => setField(tabId, 'qaGlobalSessions', value),
+    setQaExternalSession: (value) => setField(tabId, 'qaExternalSession', value),
     setSelectedQaSessionId: (value) => setField(tabId, 'selectedQaSessionId', value),
     setQaInput: (value) => setField(tabId, 'qaInput', value),
     setQaDraftsBySessionId: (value) => setField(tabId, 'qaDraftsBySessionId', value),

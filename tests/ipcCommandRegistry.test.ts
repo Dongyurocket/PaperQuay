@@ -108,6 +108,13 @@ test('valid renderer payloads pass args validation for the typed surface', () =>
       },
     ],
     ['rag_embed_text', { request: { text: 'hello', embedding: { baseUrl: 'http://127.0.0.1:1/v1', model: 'm' } } }],
+    ['qa_sessions_list', { scopeType: 'paper', workspaceId: 'native-library:paper-1', includeMessages: true, limit: 50 }],
+    ['qa_sessions_get', { sessionId: 'sess-1' }],
+    ['qa_sessions_upsert', { session: { id: 'sess-1', title: 'QA', scopeType: 'global', messages: [] }, pruneRemovedMessages: false }],
+    ['qa_sessions_rename', { sessionId: 'sess-1', title: 'Renamed' }],
+    ['qa_sessions_delete', { sessionId: 'sess-1' }],
+    ['qa_sessions_search', { query: 'Transformer', scopeType: 'all', limit: 20 }],
+    ['qa_sessions_import_batch', { sessions: [{ id: 'sess-1', title: 'Legacy' }], conflictStrategy: 'keep-newer' }],
     ['zotero_list_local_library_items', { options: { collectionId: 'ABC' } }],
   ];
 
@@ -170,6 +177,10 @@ test('invalid payloads are rejected with command and path in the message', () =>
     { request: { paths: [], source: 'dropbox' } },
     /args\.request\.source: expected one of/,
   );
+  assertInvalidArgs('qa_sessions_get', {}, /args\.sessionId: required/);
+  assertInvalidArgs('qa_sessions_upsert', { session: {} }, /args\.session\.id: required/);
+  assertInvalidArgs('qa_sessions_search', { query: 'hi', scopeType: 'invalid' }, /args\.scopeType: expected one of/);
+  assertInvalidArgs('qa_sessions_import_batch', { sessions: 'not-array' }, /args\.sessions: expected array/);
   assertInvalidArgs('zotero_list_local_library_items', { options: [] }, /args\.options: expected object/);
 });
 
