@@ -68,6 +68,11 @@ export interface PositionedMineruBlock extends MineruBlockBase {
   pageIndex: number;
   blockIndex: number;
   contentSourceBlockId?: string;
+  /**
+   * 高置信度跨页/跨栏逻辑续段标记（指向前导段落的 blockId）。
+   * 不改变自身 blockId 与 bbox，阅读视图平滑衔接，翻译与 RAG 分块可合并上下文。
+   */
+  continuationOfBlockId?: string;
 }
 
 export interface PdfHighlightTarget {
@@ -129,6 +134,8 @@ export interface TranslationBlockInput {
   text: string;
   /** 构造输入时同步计算的源文本指纹 */
   sourceHash?: string;
+  /** 跨页/跨栏逻辑续段的前导块 ID，用于分批翻译时保持上下段同批送入 */
+  continuationOfBlockId?: string;
 }
 
 export interface SummaryBlockInput {
@@ -751,6 +758,18 @@ export interface WorkspaceItem extends ZoteroLibraryItem {
   ragEnabled?: boolean;
 }
 
+export type ReaderFontFamily = "sans" | "serif";
+
+export type MineruModelVersion = "vlm" | "pipeline";
+
+export type MineruOcrMode = "auto" | "force";
+
+export interface MineruParseOverrides {
+  modelVersion?: MineruModelVersion;
+  language?: string;
+  ocrMode?: MineruOcrMode;
+}
+
 export interface ReaderSettings {
   uiLanguage: UiLanguage;
   autoLoadSiblingJson: boolean;
@@ -776,10 +795,18 @@ export interface ReaderSettings {
   autoTranslateSelection: boolean;
   smoothScroll: boolean;
   compactReading: boolean;
+  /** D5：阅读器正文字体（默认无衬线，可切换学术衬线）。 */
+  readerFontFamily: ReaderFontFamily;
   showBlockMeta: boolean;
   hidePageDecorationsInBlockView: boolean;
   softPageShadow: boolean;
   mineruApiBaseUrl: string;
+  /** D2：MinerU 解析模型（vlm / pipeline）。 */
+  mineruModelVersion: MineruModelVersion;
+  /** D2：MinerU 识别语言（auto / ch / en / japan / korean / french / german 等）。 */
+  mineruLanguage: string;
+  /** D2：MinerU OCR 策略（auto 常规失败后切 OCR / force 强制 OCR）。 */
+  mineruOcrMode: MineruOcrMode;
   mineruCacheDir: string;
   remotePdfDownloadDir: string;
   translationBatchSize: number;

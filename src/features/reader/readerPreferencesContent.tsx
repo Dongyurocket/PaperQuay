@@ -29,6 +29,7 @@ import type { ReaderSettings } from '../../types/reader';
 import {
   DEFAULT_QA_QUICK_TEMPLATES,
   buildLanguageOptions,
+  buildMineruLanguageOptions,
   buildQaSourceOptions,
   buildRagSourceOptions,
   buildSummaryLanguageOptions,
@@ -351,6 +352,7 @@ export function ReaderPreferencesContent({
   onCompactRagStorage,
 }: ReaderPreferencesContentProps) {
   const languageOptions = buildLanguageOptions(settings.uiLanguage);
+  const mineruLanguageOptions = buildMineruLanguageOptions(settings.uiLanguage);
   const summaryLanguageOptions = buildSummaryLanguageOptions(settings.uiLanguage);
   const summarySourceOptions = buildSummarySourceOptions(settings.uiLanguage);
   const qaSourceOptions = buildQaSourceOptions(settings.uiLanguage);
@@ -902,6 +904,26 @@ export function ReaderPreferencesContent({
             checked={settings.compactReading}
             onChange={(checked) => onSettingChange('compactReading', checked)}
           />
+          <SettingsField
+            label={l('阅读正文字体', 'Reader Body Font')}
+            description={l(
+              '在结构化阅读视图中切换无衬线与学术衬线字体（公式与代码块保持独立字体）。',
+              'Switch between sans-serif and academic serif typography in structured reading view (math and code keep their dedicated fonts).',
+            )}
+          >
+            <SettingsSelect
+              value={settings.readerFontFamily}
+              onChange={(event) =>
+                onSettingChange(
+                  'readerFontFamily',
+                  event.target.value as ReaderSettings['readerFontFamily'],
+                )
+              }
+            >
+              <option value="sans">{l('无衬线（默认）', 'Sans-serif (Default)')}</option>
+              <option value="serif">{l('学术衬线（Source Serif / 宋体）', 'Academic Serif')}</option>
+            </SettingsSelect>
+          </SettingsField>
           <ToggleRow
             title={l('显示块元信息', 'Show Block Metadata')}
             description={l(
@@ -1029,6 +1051,66 @@ export function ReaderPreferencesContent({
               onChange={(event) => onSettingChange('mineruApiBaseUrl', event.target.value)}
               placeholder="https://mineru.net/api/v4"
             />
+          </SettingsField>
+
+          <SettingsField
+            label={l('MinerU 解析默认参数', 'MinerU Default Parse Parameters')}
+            description={l(
+              '作为全局默认解析配置；在单篇论文点击「重新识别…」时仍可针对本次任务临时覆盖。',
+              'Global defaults for MinerU parsing; you can still override them per paper in the Re-parse dialog.',
+            )}
+          >
+            <div className="grid gap-3 md:grid-cols-3">
+              <label className="block space-y-1.5">
+                <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('解析模型', 'Model Version')}
+                </span>
+                <SettingsSelect
+                  value={settings.mineruModelVersion}
+                  onChange={(event) =>
+                    onSettingChange(
+                      'mineruModelVersion',
+                      event.target.value as ReaderSettings['mineruModelVersion'],
+                    )
+                  }
+                >
+                  <option value="vlm">{l('VLM（推荐）', 'VLM (Recommended)')}</option>
+                  <option value="pipeline">{l('Pipeline（传统流水线）', 'Pipeline')}</option>
+                </SettingsSelect>
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('识别语言', 'Language')}
+                </span>
+                <SettingsSelect
+                  value={settings.mineruLanguage}
+                  onChange={(event) => onSettingChange('mineruLanguage', event.target.value)}
+                >
+                  {mineruLanguageOptions.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </SettingsSelect>
+              </label>
+              <label className="block space-y-1.5">
+                <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
+                  {l('OCR 策略', 'OCR Mode')}
+                </span>
+                <SettingsSelect
+                  value={settings.mineruOcrMode}
+                  onChange={(event) =>
+                    onSettingChange(
+                      'mineruOcrMode',
+                      event.target.value as ReaderSettings['mineruOcrMode'],
+                    )
+                  }
+                >
+                  <option value="auto">{l('自动兜底（失败切 OCR）', 'Auto Fallback')}</option>
+                  <option value="force">{l('强制 OCR（扫描件）', 'Force OCR (Scanned PDF)')}</option>
+                </SettingsSelect>
+              </label>
+            </div>
           </SettingsField>
 
           <SettingsField

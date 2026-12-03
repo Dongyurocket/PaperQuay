@@ -6,11 +6,12 @@ import { confirmAction } from '../../../ui/confirmHost';
 import { toast } from '../../../ui/toast';
 import { deriveOverviewTask, type OverviewTaskInput } from './overviewTaskState';
 
-export function OverviewProcessMenu({ tasks, cancelling, aiConfigured, summarySourceReady, onParse, onReparse, onTranslate, onCancelTranslate, onGenerate, onOpenJson }: {
+export function OverviewProcessMenu({ tasks, cancelling, aiConfigured, summarySourceReady, reparseOpensDialog = false, onParse, onReparse, onTranslate, onCancelTranslate, onGenerate, onOpenJson }: {
   tasks: OverviewTaskInput;
   cancelling: boolean;
   aiConfigured: boolean;
   summarySourceReady: boolean;
+  reparseOpensDialog?: boolean;
   onParse: () => void | Promise<void>;
   onReparse: () => void | Promise<void>;
   onTranslate: () => void | Promise<void>;
@@ -48,7 +49,7 @@ export function OverviewProcessMenu({ tasks, cancelling, aiConfigured, summarySo
     try {
       if (action === 'summary' && requested.tasks.hasSummary) {
         if (!(await confirmAction({ title: l('重新生成概览？', 'Regenerate overview?'), description: l('将重新调用模型并消耗额度。生成成功前保留当前概览。', 'This calls the model again and consumes quota. The current overview stays visible until generation succeeds.'), confirmLabel: l('重新生成', 'Regenerate') }))) return;
-      } else if (action === 'reparse') {
+      } else if (action === 'reparse' && !reparseOpensDialog) {
         if (!(await confirmAction({ title: l('重新识别文档？', 'Re-parse document?'), description: l('将忽略解析缓存，重新上传 PDF 并消耗解析额度。', 'This ignores the parse cache, uploads the PDF again and consumes parsing quota.'), confirmLabel: l('重新识别', 'Re-parse') }))) return;
       }
       const current = latest.current;

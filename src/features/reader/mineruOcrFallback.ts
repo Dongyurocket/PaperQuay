@@ -4,6 +4,7 @@ import {
   type MineruCloudParseResult,
 } from '../../services/desktop';
 import { parseMineruPages } from '../../services/mineru';
+import type { MineruModelVersion, MineruOcrMode } from '../../types/reader';
 
 export interface MineruParseWithFallbackResult {
   result: MineruCloudParseResult;
@@ -20,6 +21,30 @@ export function getMissingMineruCredentialMessage(mineruApiToken: string): strin
   return mineruApiToken.trim() ? null : '缺少 MinerU API Token';
 }
 
+/**
+ * 结合 PDF 首页样本文本快速推断 MinerU `language` 参数（`'ch'` / `'en'`）。
+ * 中文字符达到一定数量与占比时优先 `'ch'`，纯英文论文返回 `'en'`，样本不足回退 `'ch'`。
+ */
+export function detectMineruLanguageFromText(sampleText: string): 'ch' | 'en' {
+  const trimmed = sampleText.trim();
+  if (!trimmed) {
+    return 'ch';
+  }
+  const cjkCount = (trimmed.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latinCount = (trimmed.match(/[A-Za-z]/g) ?? []).length;
+  const totalAlpha = cjkCount + latinCount;
+  if (totalAlpha === 0) {
+    return 'ch';
+  }
+  if (cjkCount >= 12 && cjkCount / totalAlpha >= 0.08) {
+    return 'ch';
+  }
+  if (latinCount >= 20 && cjkCount < 8) {
+    return 'en';
+  }
+  return 'ch';
+}
+
 /** 阅读器、文献库与批量任务共用的 MinerU 云端请求参数。 */
 export interface MineruParseRequest {
   reparse?: boolean;
@@ -28,6 +53,11 @@ export interface MineruParseRequest {
   extractDir?: string;
   mineruApiToken: string;
   mineruApiBaseUrl?: string;
+  modelVersion?: MineruModelVersion;
+  language?: string;
+  ocrMode?: MineruOcrMode;
+  sampleText?: string;
+  detectSampleText?: () => Promise<string>;
   timeoutSecs?: number;
   pollIntervalSecs?: number;
 }
@@ -51,7 +81,7 @@ function shouldRetryWithOcr(error: unknown) {
     return true;
   }
 
-  return !/(api\s*token|authorization|unauthori[sz]ed|forbidden|http\s*(?:401|403)|upload url|upload failed|zip download|timed?\s*out|timeout|200\s*pages?|exceeds?\s*limit|200\s*页|页数超出)/i.test(
+  return !/(api\s*token|authorization|unauthori[sz]ed|forbidden|http\s*(?:401|403)|upload url|upload failed|zip download|timed?\s*out|timeout|200\s*pages?|exceeds?\s*limit|200\s*页|页数超出|200\s*mb)/i.test(
     message,
   );
 }
@@ -103,23 +133,42 @@ export async function runMineruCloudParseWithOcrFallback(
 /**
  * 按统一 MinerU 参数执行一次结构识别。
  *
- * 保留「空结果 / 结构不可用 → 切 OCR 重试」的兜底，这是唯一的解析与 OCR 降级入口。
+ * 保留「空结果 / 结构不可用 → 切 OCR 重试」的兜底，同时支持用户配置的
+ * `modelVersion` / `language`（含 `auto` 首页检测） / `ocrMode`。
  */
 export async function runDocumentParseWithFallback(
   request: MineruParseRequest,
   onRetry?: () => void,
 ): Promise<MineruParseWithFallbackResult> {
+  const modelVersion: MineruModelVersion =
+    request.modelVersion === 'pipeline' ? 'pipeline' : 'vlm';
+  const ocrMode: MineruOcrMode = request.ocrMode === 'force' ? 'force' : 'auto';
+  const rawLanguage = (request.language ?? 'auto').trim();
+
+  let resolvedLanguage = rawLanguage || 'auto';
+  if (resolvedLanguage === 'auto') {
+    let sample = request.sampleText ?? '';
+    if (!sample && request.detectSampleText) {
+      try {
+        sample = await request.detectSampleText();
+      } catch {
+        sample = '';
+      }
+    }
+    resolvedLanguage = detectMineruLanguageFromText(sample);
+  }
+
   return runMineruCloudParseWithOcrFallback(
     {
       apiToken: request.mineruApiToken.trim(),
       apiBaseUrl: request.mineruApiBaseUrl,
       pdfPath: request.pdfPath,
       extractDir: request.extractDir,
-      language: 'ch',
-      modelVersion: 'vlm',
+      language: resolvedLanguage,
+      modelVersion,
       enableFormula: true,
       enableTable: true,
-      isOcr: false,
+      isOcr: ocrMode === 'force',
       timeoutSecs: request.timeoutSecs ?? 900,
       pollIntervalSecs: request.pollIntervalSecs ?? 5,
     },

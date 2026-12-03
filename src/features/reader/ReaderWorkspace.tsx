@@ -9,6 +9,7 @@ import type { LiteratureCategory, LiteraturePaper, LiteraturePaperTaskState } fr
 import type { QaScopePaperOption } from './assistantSidebarChat';
 import { ReaderWorkspaceOverview } from './readerWorkspaceOverview';
 import { ReaderWorkspaceHeader } from './readerWorkspaceHeader';
+import { MineruReparseDialog } from './MineruReparseDialog';
 import { FloatingAssistantPanel, SelectionQuickActions } from './readerWorkspaceOverlays';
 import TranslatedPdfPane from './TranslatedPdfPane';
 import { registerCommands } from '../../ui/commands';
@@ -31,6 +32,9 @@ import type {
   DocumentChatMessage,
   DocumentChatRenderMode,
   DocumentChatSession,
+  MineruModelVersion,
+  MineruOcrMode,
+  MineruParseOverrides,
   ModelReasoningEffort,
   PaperAnnotation,
   PaperSummary,
@@ -44,10 +48,12 @@ import type {
   QaQuickPromptTemplate,
   QaSessionScopeType,
   QaSessionSearchHit,
+  ReaderFontFamily,
   ReaderQaScopeMode,
   ReaderViewMode,
   SelectedExcerpt,
   TextSelectionPayload,
+  UiLanguage,
   TextSelectionSource,
   TranslationDisplayMode,
   TranslationMap,
@@ -115,6 +121,11 @@ interface ReaderWorkspaceProps {
   enablePdfReadingHeatmap: boolean;
   softPageShadow: boolean;
   compactReading: boolean;
+  readerFontFamily?: ReaderFontFamily;
+  uiLanguage?: UiLanguage;
+  mineruModelVersion?: MineruModelVersion;
+  mineruLanguage?: string;
+  mineruOcrMode?: MineruOcrMode;
   showBlockMeta: boolean;
   hidePageDecorationsInBlockView: boolean;
   leftPaneWidthRatio: number;
@@ -130,11 +141,12 @@ interface ReaderWorkspaceProps {
   onAskBlockInQa?: (block: PositionedMineruBlock) => void;
   onRetranslateBlock: (block: PositionedMineruBlock) => void;
   onTranslationDisplayModeChange: (mode: TranslationDisplayMode) => void;
+  onReaderFontFamilyChange?: (fontFamily: ReaderFontFamily) => void;
   onTextSelect: (selection: TextSelectionPayload, source: TextSelectionSource) => void;
   onOpenStandalonePdf: () => void;
   onOpenMineruJson: () => void;
   onCloudParse: () => void;
-  onForceReparse: () => void;
+  onForceReparse: (overrides?: MineruParseOverrides) => void;
   onTranslateDocument: () => void;
   onCancelTranslateDocument: () => void;
   onOpenPreferences: () => void;
@@ -603,6 +615,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   hoveredBlockId={hoveredBlockId}
                   scrollSignal={blockScrollSignal}
                   compactMode={compactReading}
+                  readerFontFamily={props.readerFontFamily}
+                  onReaderFontFamilyChange={props.onReaderFontFamilyChange}
                   showBlockMeta={showBlockMeta}
                   hidePageDecorations={hidePageDecorationsInBlockView}
                   hideToolbar={!immersiveVisibility.showPaneToolbars}
@@ -694,6 +708,10 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     (currentDocument.source === 'native-library' && props.onAttachTranslatedPdf),
   );
   const [immersiveReading, setImmersiveReading] = useState(false);
+  const [reparseDialogOpen, setReparseDialogOpen] = useState(false);
+  const openReparseDialog = useCallback(() => {
+    setReparseDialogOpen(true);
+  }, []);
   const floatingAssistantChatProps = {
     sessions: props.qaSessions,
     globalSessions: props.qaGlobalSessions,
@@ -816,7 +834,7 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
           onCurrentPdfPathChange={onCurrentPdfPathChange}
           onOpenMineruJson={onOpenMineruJson}
           onCloudParse={onCloudParse}
-          onForceReparse={onForceReparse}
+          onForceReparse={openReparseDialog}
           onTranslateDocument={onTranslateDocument}
           onCancelTranslateDocument={onCancelTranslateDocument}
           onOpenPreferences={onOpenPreferences}
@@ -860,7 +878,8 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
           onEnterReading={() => props.onStageChange('reading')}
           onOpenMineruJson={props.onOpenMineruJson}
           onCloudParse={props.onCloudParse}
-          onForceReparse={props.onForceReparse}
+          onForceReparse={openReparseDialog}
+          reparseOpensDialog
           onTranslateDocument={props.onTranslateDocument}
           onCancelTranslateDocument={props.onCancelTranslateDocument}
           aiConfigured={props.overviewConfigured}
@@ -889,6 +908,16 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
           chatProps={floatingAssistantChatProps}
         />
       ) : null}
+
+      <MineruReparseDialog
+        open={reparseDialogOpen}
+        uiLanguage={props.uiLanguage}
+        defaultModelVersion={props.mineruModelVersion}
+        defaultLanguage={props.mineruLanguage}
+        defaultOcrMode={props.mineruOcrMode}
+        onConfirm={(overrides) => onForceReparse(overrides)}
+        onClose={() => setReparseDialogOpen(false)}
+      />
 
     </div>
   );

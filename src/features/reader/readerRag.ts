@@ -552,6 +552,41 @@ function isVariableExplanationText(text: string): boolean {
   return /^(?:where|in which|here,|with\b|式中|其中)/i.test(trimmed);
 }
 
+function joinContinuationPair(prevText: string, nextText: string): string {
+  const left = prevText.trimEnd();
+  const right = nextText.trimStart();
+  if (!left) return right;
+  if (!right) return left;
+
+  if (/[A-Za-z]-$/.test(left) && /^[a-z]/.test(right)) {
+    return `${left.slice(0, -1)}${right}`;
+  }
+  if (/[\u4e00-\u9fff，、]$/.test(left) && /^[\u4e00-\u9fff，、]/.test(right)) {
+    return `${left}${right}`;
+  }
+  return `${left} ${right}`;
+}
+
+function joinRagBufferTexts(items: MineruChunkCandidate[]): string {
+  if (items.length === 0) return '';
+  let combined = items[0].text;
+  for (let index = 1; index < items.length; index += 1) {
+    const prev = items[index - 1];
+    const current = items[index];
+    if (
+      current.kind === 'prose' &&
+      prev.kind === 'prose' &&
+      current.block.continuationOfBlockId &&
+      current.block.continuationOfBlockId === prev.block.blockId
+    ) {
+      combined = joinContinuationPair(combined, current.text);
+    } else {
+      combined = `${combined}\n\n${current.text}`;
+    }
+  }
+  return combined;
+}
+
 interface MineruChunkCandidate {
   block: PositionedMineruBlock;
   text: string;
@@ -647,7 +682,7 @@ export function buildMineruRagChunks(
       !paperTitle && hasEquation && !hasProse && anchor.sectionPath && anchor.sectionPath.length > 0
         ? `[Section: ${anchor.sectionPath[anchor.sectionPath.length - 1]}]\n`
         : '';
-    const combinedText = `${sectionPrefix}${buffer.map((item) => item.text).join('\n\n')}`;
+    const combinedText = `${sectionPrefix}${joinRagBufferTexts(buffer)}`;
     const prefix = `mineru:${anchor.block.blockId}`;
 
     if (fitsChunkLimit(combinedText)) {
@@ -706,15 +741,24 @@ export function buildMineruRagChunks(
     const hasTrailingProseAfterEq =
       bufferHasEquation && buffer.slice(lastEquationIndex + 1).some((item) => item.kind === 'prose');
     const bufferHasCaptionOnly = buffer.every((item) => item.kind === 'caption');
-    const currentText = buffer.map((item) => item.text).join('\n\n');
+    const isDirectContinuation =
+      entry.kind === 'prose' &&
+      prev.kind === 'prose' &&
+      Boolean(
+        entry.block.continuationOfBlockId &&
+          entry.block.continuationOfBlockId === prev.block.blockId,
+      );
+    const currentText = joinRagBufferTexts(buffer);
     const currentLen = currentText.length;
-    const combinedPreview = `${currentText}\n\n${entry.text}`;
+    const combinedPreview = joinRagBufferTexts([...buffer, entry]);
     const combinedLen = combinedPreview.length;
     const combinedTokens = estimateRagTokens(combinedPreview);
 
     let canMerge = false;
     if (sameSection && combinedLen <= DEFAULT_CHUNK_SIZE && combinedTokens <= DEFAULT_CHUNK_MAX_TOKENS) {
-      if (entry.kind === 'caption' && bufferHasCaptionOnly) {
+      if (isDirectContinuation) {
+        canMerge = true;
+      } else if (entry.kind === 'caption' && bufferHasCaptionOnly) {
         canMerge = true;
       } else if (entry.kind === 'equation' && !bufferHasCaptionOnly) {
         canMerge = (bufferHasEquation && !hasTrailingProseAfterEq) || currentLen <= MAX_LEAD_IN_MERGE_CHARS;

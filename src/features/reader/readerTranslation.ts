@@ -102,15 +102,29 @@ function mergeTranslationMaps(...translationMaps: Array<TranslationMap | null | 
   return merged;
 }
 
-function chunkTranslationBlocks(
+export function chunkTranslationBlocks(
   blocks: TranslationBlockInput[],
   size: number,
 ): TranslationBlockInput[][] {
   const nextSize = Math.max(1, size);
   const chunks: TranslationBlockInput[][] = [];
+  let index = 0;
 
-  for (let index = 0; index < blocks.length; index += nextSize) {
-    chunks.push(blocks.slice(index, index + nextSize));
+  while (index < blocks.length) {
+    let end = Math.min(blocks.length, index + nextSize);
+    // 跨页/跨栏高置信度续段尽量留在同一翻译批次中，保证上下文语义连贯（最多额外顺延 2 块）
+    let extra = 0;
+    while (
+      end < blocks.length &&
+      extra < 2 &&
+      blocks[end]?.continuationOfBlockId &&
+      blocks[end]?.continuationOfBlockId === blocks[end - 1]?.blockId
+    ) {
+      end += 1;
+      extra += 1;
+    }
+    chunks.push(blocks.slice(index, end));
+    index = end;
   }
 
   return chunks;

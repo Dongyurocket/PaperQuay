@@ -20,6 +20,16 @@
   --pq-border-strong: rgba(0, 0, 0, 0.12);
   --pq-text: #1c1917;
   --pq-text-primary: var(--pq-text);
+  --pq-reader-body: #1f2328;
+  --pq-font-reader-serif:
+    Georgia,
+    'Cambria',
+    'Times New Roman',
+    'Noto Serif SC',
+    'Source Han Serif SC',
+    'Songti SC',
+    'SimSun',
+    serif;
   --pq-text-muted: #57534e;
   --pq-text-secondary: var(--pq-text-muted);
   --pq-text-faint: #6b6a66;
@@ -77,10 +87,12 @@
   --pq-window-close-bg: #e81123;
   --pq-window-close-text: #ffffff;
   /* MinerU 解析表格：语义令牌为一组，浅/深主题各自覆盖；表格不再写裸 hex/rgba。 */
-  --pq-table-text: #334155;
+  --pq-table-text: #1f2937;
   --pq-table-head-text: #0f172a;
   --pq-table-head-bg: rgba(248, 250, 252, 0.96);
   --pq-table-border: #e2e8f0;
+  --pq-table-rule-strong: #334155;
+  --pq-table-rule-mid: #94a3b8;
   --pq-table-row-alt-bg: #fbfdff;
   --pq-table-row-hover-bg: #f6f9fc;
   --pq-scrollbar-thumb: rgba(148, 163, 184, 0.34);
@@ -122,6 +134,7 @@
   --pq-border-strong: rgba(255, 255, 255, 0.15);
   --pq-text: rgba(255, 255, 255, 0.92);
   --pq-text-primary: var(--pq-text);
+  --pq-reader-body: rgba(255, 255, 255, 0.9);
   --pq-text-muted: rgba(255, 255, 255, 0.65);
   --pq-text-secondary: var(--pq-text-muted);
   --pq-text-faint: rgba(255, 255, 255, 0.55);
@@ -171,12 +184,14 @@
   --pq-overlay-strong: rgba(0, 0, 0, 0.7);
   --pq-window-close-bg: #e81123;
   --pq-window-close-text: #ffffff;
-  --pq-table-text: #cbd5e1;
-  --pq-table-head-text: #e2e8f0;
-  --pq-table-head-bg: rgba(15, 23, 42, 0.94);
-  --pq-table-border: #1e293b;
-  --pq-table-row-alt-bg: #0f172a;
-  --pq-table-row-hover-bg: #1a2744;
+  --pq-table-text: #d6dde6;
+  --pq-table-head-text: #f1f5f9;
+  --pq-table-head-bg: rgba(26, 26, 26, 0.96);
+  --pq-table-border: #2c3440;
+  --pq-table-rule-strong: #94a3b8;
+  --pq-table-rule-mid: #475569;
+  --pq-table-row-alt-bg: #161c24;
+  --pq-table-row-hover-bg: #1e293b;
   --pq-scrollbar-thumb: rgba(255, 255, 255, 0.12);
   --pq-scrollbar-thumb-hover: rgba(255, 255, 255, 0.2);
   --pq-graph-surface: #1a1a1a;
@@ -833,53 +848,92 @@ select:focus-visible,
   flex: none;
 }
 
+.mineru-table-scroll {
+  max-height: 70vh;
+  overflow: auto;
+}
+
 .mineru-table table {
   width: max-content;
   min-width: 100%;
   border-collapse: separate;
   border-spacing: 0;
+  border-top: 2px solid var(--pq-table-rule-strong);
+  border-bottom: 2px solid var(--pq-table-rule-strong);
   color: var(--pq-table-text);
   font-size: 13px;
-  line-height: 1.7;
+  line-height: 1.65;
+  font-variant-numeric: tabular-nums;
 }
 
-.mineru-table tr:first-child td,
 .mineru-table th {
+  background: var(--pq-table-head-bg);
+  color: var(--pq-table-head-text);
+  font-weight: 650;
+  text-align: left;
+}
+
+.mineru-table thead th {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--pq-table-head-bg);
-  color: var(--pq-table-head-text);
-  font-weight: 700;
   backdrop-filter: blur(12px);
+}
+
+.mineru-table thead tr:last-child th,
+.mineru-table thead tr:last-child td,
+.mineru-table thead th[rowspan] {
+  border-bottom: 1.5px solid var(--pq-table-rule-mid);
+}
+
+.mineru-table thead tr + tr th,
+.mineru-table tfoot td {
+  background: var(--pq-table-row-alt-bg);
 }
 
 .mineru-table td,
 .mineru-table th {
   max-width: 360px;
-  border-right: 1px solid var(--pq-table-border);
   border-bottom: 1px solid var(--pq-table-border);
-  padding: 11px 13px;
+  padding: 9px 13px;
   vertical-align: top;
   white-space: normal;
 }
 
-.mineru-table tr:nth-child(2n + 3) td {
-  background: var(--pq-table-row-alt-bg);
+.mineru-table tbody tr:last-child td,
+.mineru-table tbody tr:last-child th {
+  border-bottom: none;
 }
 
-.mineru-table tr:hover td {
+.mineru-table tbody tr:hover td {
   background: var(--pq-table-row-hover-bg);
 }
 
-.mineru-table td:first-child,
-.mineru-table th:first-child {
-  border-left: 1px solid var(--pq-table-border);
+.pq-reader-serif,
+.pq-reader-serif p,
+.pq-reader-serif li,
+.pq-reader-serif blockquote,
+.pq-reader-serif h1,
+.pq-reader-serif h2,
+.pq-reader-serif h3,
+.pq-reader-serif h4 {
+  font-family: var(--pq-font-reader-serif);
 }
 
-.mineru-table tr:first-child td,
-.mineru-table tr:first-child th {
-  border-top: 1px solid var(--pq-table-border);
+.pq-reader-serif code,
+.pq-reader-serif pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.pq-equation-overflow-fade {
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 28px;
+  border-radius: 0 0.75rem 0.75rem 0;
+  background: linear-gradient(to right, transparent, var(--pq-surface-2));
 }
 
 .pq-notes-workspace {

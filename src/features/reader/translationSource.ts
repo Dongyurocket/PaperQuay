@@ -78,7 +78,14 @@ export function buildBlockTranslationInput(
   const text = resolveBlockTranslationText(block, getOverrideMarkdown);
 
   return text
-    ? { blockId: block.blockId, text, sourceHash: hashTranslationSourceText(text) }
+    ? {
+        blockId: block.blockId,
+        text,
+        sourceHash: hashTranslationSourceText(text),
+        ...(block.continuationOfBlockId
+          ? { continuationOfBlockId: block.continuationOfBlockId }
+          : {}),
+      }
     : null;
 }
 

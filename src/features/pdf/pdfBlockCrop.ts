@@ -19,6 +19,80 @@ if (typeof window !== 'undefined' && GlobalWorkerOptions && workerUrl) {
   GlobalWorkerOptions.workerSrc = workerUrl;
 }
 
+export const DEFAULT_PREVIEW_CROP_SCALE = 2.0;
+export const DEFAULT_AI_CROP_SCALE = 2.75;
+export const MAX_CROP_CANVAS_PIXELS = 4_000_000;
+
+export interface PdfBlockCropOptions {
+  scale?: number;
+  mode?: 'preview' | 'ai';
+  maxPixels?: number;
+  padding?: number;
+}
+
+export interface DirectCropCanvasPlan {
+  cropLeft: number;
+  cropTop: number;
+  cropWidth: number;
+  cropHeight: number;
+  effectiveScale: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  transform: [number, number, number, number, number, number];
+}
+
+/**
+ * 计算局部直渲目标 canvas 尺寸与 PDF.js 平移矩阵：
+ * 不再先渲染整页离屏大 canvas，且按最大像素面积上限自适应封顶（默认 400 万像素），
+ * 兼顾密集双栏公式上下标清晰度与内存/体积上限。
+ */
+export function computeDirectCropCanvasPlan(
+  rect: { left: number; top: number; width: number; height: number },
+  pageSize: { width: number; height: number },
+  options: PdfBlockCropOptions = {},
+): DirectCropCanvasPlan | null {
+  const padding = options.padding ?? 6;
+  const cropLeft = Math.max(0, rect.left - padding);
+  const cropTop = Math.max(0, rect.top - padding);
+  const cropWidth = Math.min(pageSize.width - cropLeft, rect.width + padding * 2);
+  const cropHeight = Math.min(pageSize.height - cropTop, rect.height + padding * 2);
+
+  if (cropWidth <= 0 || cropHeight <= 0) {
+    return null;
+  }
+
+  const baseScale =
+    typeof options.scale === 'number' && Number.isFinite(options.scale) && options.scale > 0
+      ? options.scale
+      : options.mode === 'ai'
+        ? DEFAULT_AI_CROP_SCALE
+        : DEFAULT_PREVIEW_CROP_SCALE;
+  const maxPixels =
+    typeof options.maxPixels === 'number' && options.maxPixels > 0
+      ? options.maxPixels
+      : MAX_CROP_CANVAS_PIXELS;
+
+  const requestedPixels = cropWidth * baseScale * cropHeight * baseScale;
+  const effectiveScale =
+    requestedPixels > maxPixels
+      ? Math.max(1.0, Math.sqrt(maxPixels / (cropWidth * cropHeight)))
+      : baseScale;
+
+  const canvasWidth = Math.max(1, Math.round(cropWidth * effectiveScale));
+  const canvasHeight = Math.max(1, Math.round(cropHeight * effectiveScale));
+
+  return {
+    cropLeft,
+    cropTop,
+    cropWidth,
+    cropHeight,
+    effectiveScale,
+    canvasWidth,
+    canvasHeight,
+    transform: [1, 0, 0, 1, -cropLeft * effectiveScale, -cropTop * effectiveScale],
+  };
+}
+
 interface CachedPdfDocEntry {
   promise: Promise<PDFDocumentProxy>;
   doc?: PDFDocumentProxy;
@@ -55,15 +129,28 @@ export function getPdfBlockCropCacheStats() {
 export async function getPdfBlockCropDataUrl(
   source: PdfSource,
   block: PositionedMineruBlock,
-  scale = 2.0,
+  scaleOrOptions: number | PdfBlockCropOptions = DEFAULT_PREVIEW_CROP_SCALE,
 ): Promise<string | null> {
   if (!source || !block || !isValidBBox(block.bbox) || typeof document === 'undefined') {
     return null;
   }
 
+  const cropOptions: PdfBlockCropOptions =
+    typeof scaleOrOptions === 'number' ? { scale: scaleOrOptions } : scaleOrOptions;
+  const normalizedScaleTag =
+    cropOptions.scale ?? (cropOptions.mode === 'ai' ? DEFAULT_AI_CROP_SCALE : DEFAULT_PREVIEW_CROP_SCALE);
+
   const sourceKey = getPdfSourceSignature(source) || 'default-pdf';
   // A reparse can reuse block IDs while moving or resizing their PDF regions.
-  const cacheKey = JSON.stringify([sourceKey, block.blockId, block.pageIndex, block.bbox, block.bboxCoordinateSystem, block.bboxPageSize, scale]);
+  const cacheKey = JSON.stringify([
+    sourceKey,
+    block.blockId,
+    block.pageIndex,
+    block.bbox,
+    block.bboxCoordinateSystem,
+    block.bboxPageSize,
+    normalizedScaleTag,
+  ]);
 
   if (cropDataUrlCache.has(cacheKey)) {
     return cropDataUrlCache.get(cacheKey)!;
@@ -126,56 +213,34 @@ export async function getPdfBlockCropDataUrl(
         { width: unscaledViewport.width, height: unscaledViewport.height },
       );
 
-      // 预留微小边距，防止字形或笔画被贴边截断
-      const padding = 6;
-      const cropLeft = Math.max(0, rect.left - padding);
-      const cropTop = Math.max(0, rect.top - padding);
-      const cropWidth = Math.min(unscaledViewport.width - cropLeft, rect.width + padding * 2);
-      const cropHeight = Math.min(unscaledViewport.height - cropTop, rect.height + padding * 2);
-
-      if (cropWidth <= 0 || cropHeight <= 0) {
+      const plan = computeDirectCropCanvasPlan(
+        rect,
+        { width: unscaledViewport.width, height: unscaledViewport.height },
+        cropOptions,
+      );
+      if (!plan) {
         return null;
       }
 
-      const viewport = page.getViewport({ scale });
-      const tempCanvas = document.createElement('canvas');
-      tempCanvas.width = Math.ceil(viewport.width);
-      tempCanvas.height = Math.ceil(viewport.height);
-
-      const tempCtx = tempCanvas.getContext('2d', { alpha: false });
-      if (!tempCtx) {
-        return null;
-      }
-
-      tempCtx.fillStyle = '#ffffff';
-      tempCtx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
-
-      await page.render({
-        canvasContext: tempCtx,
-        viewport,
-        background: '#ffffff',
-      }).promise;
-
+      const viewport = page.getViewport({ scale: plan.effectiveScale });
       const finalCanvas = document.createElement('canvas');
-      finalCanvas.width = Math.round(cropWidth * scale);
-      finalCanvas.height = Math.round(cropHeight * scale);
+      finalCanvas.width = plan.canvasWidth;
+      finalCanvas.height = plan.canvasHeight;
 
-      const finalCtx = finalCanvas.getContext('2d');
+      const finalCtx = finalCanvas.getContext('2d', { alpha: false });
       if (!finalCtx) {
         return null;
       }
 
-      finalCtx.drawImage(
-        tempCanvas,
-        Math.round(cropLeft * scale),
-        Math.round(cropTop * scale),
-        finalCanvas.width,
-        finalCanvas.height,
-        0,
-        0,
-        finalCanvas.width,
-        finalCanvas.height,
-      );
+      finalCtx.fillStyle = '#ffffff';
+      finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+
+      await page.render({
+        canvasContext: finalCtx,
+        viewport,
+        transform: plan.transform,
+        background: '#ffffff',
+      }).promise;
 
       const dataUrl = finalCanvas.toDataURL('image/png');
       cropDataUrlCache.set(cacheKey, dataUrl);

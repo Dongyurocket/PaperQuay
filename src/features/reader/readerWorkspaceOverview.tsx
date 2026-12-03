@@ -37,6 +37,7 @@ export interface ReaderWorkspaceOverviewProps {
   onOpenMineruJson: () => void;
   onCloudParse: () => void;
   onForceReparse: () => void;
+  reparseOpensDialog?: boolean;
   onTranslateDocument: () => void;
   onCancelTranslateDocument: () => void;
   onOpenPreferences: () => void;
@@ -84,6 +85,7 @@ export function ReaderWorkspaceOverview(props: ReaderWorkspaceOverviewProps) {
             summarySourceReady={props.summarySourceReady ?? blocks.length > 0}
             onParse={props.onCloudParse}
             onReparse={props.onForceReparse}
+            reparseOpensDialog={props.reparseOpensDialog}
             onTranslate={props.onTranslateDocument}
             onCancelTranslate={props.onCancelTranslateDocument}
             onGenerate={props.onGenerateSummary}
