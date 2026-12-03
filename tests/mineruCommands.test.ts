@@ -1,0 +1,276 @@
+import assert from 'node:assert/strict';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+import AdmZip from 'adm-zip';
+import { PDFDocument } from 'pdf-lib';
+
+const require = createRequire(import.meta.url);
+const { createMineruCommands } = require('../electron/backend/mineruCommands.cjs');
+
+function createZipBuffer(files: Record<string, string>): Buffer {
+  const zip = new AdmZip();
+  for (const [name, content] of Object.entries(files)) {
+    zip.addFile(name, Buffer.from(content, 'utf8'));
+  }
+  return zip.toBuffer();
+}
+
+async function createSamplePdf(filePath: string, pageCount: number) {
+  const doc = await PDFDocument.create();
+  for (let i = 0; i < pageCount; i += 1) {
+    doc.addPage([200, 200]);
+  }
+  await fsp.writeFile(filePath, await doc.save());
+}
+
+function makeJsonResponse(status: number, body: unknown) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    async text() {
+      return typeof body === 'string' ? body : JSON.stringify(body);
+    },
+  };
+}
+
+function makeBinaryResponse(status: number, buffer: Buffer) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'content-type': 'application/zip' }),
+    async arrayBuffer() {
+      return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+    },
+  };
+}
+
+test('run_mineru_cloud_parse sends MinerU v4 params in JSON body without query string and retries transient 502', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-mineru-cmd-'));
+  try {
+    const pdfPath = path.join(tmpDir, 'paper.pdf');
+    const cacheDir = path.join(tmpDir, 'cache');
+    await fsp.mkdir(cacheDir, { recursive: true });
+    await createSamplePdf(pdfPath, 2);
+
+    const zipBuffer = createZipBuffer({
+      'content_list_v2.json': JSON.stringify([[{ type: 'paragraph', content: { text: 'ok' } }]]),
+      'full.md': 'ok',
+    });
+
+    const recordedCalls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let pollAttempts = 0;
+
+    const fakeFetch = async (url: string, init: RequestInit = {}) => {
+      const method = (init.method || 'GET').toUpperCase();
+      if (url.includes('/file-urls/batch')) {
+        const parsedBody = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+        recordedCalls.push({ url, method, body: parsedBody });
+        return makeJsonResponse(200, {
+          code: 0,
+          data: {
+            batch_id: 'batch-123',
+            file_urls: ['https://mineru.net/upload/signed-1'],
+          },
+        });
+      }
+      if (url === 'https://mineru.net/upload/signed-1') {
+        recordedCalls.push({ url, method });
+        return { ok: true, status: 200 };
+      }
+      if (url.includes('/extract-results/batch/batch-123')) {
+        pollAttempts += 1;
+        recordedCalls.push({ url, method });
+        if (pollAttempts === 1) {
+          return makeJsonResponse(502, 'Bad Gateway');
+        }
+        if (pollAttempts === 2) {
+          throw new TypeError('transient socket reset');
+        }
+        return makeJsonResponse(200, {
+          code: 0,
+          data: {
+            extract_result: [
+              {
+                file_name: 'paper.pdf',
+                state: 'done',
+                full_zip_url: 'https://mineru.net/download/result.zip',
+              },
+            ],
+          },
+        });
+      }
+      if (url === 'https://mineru.net/download/result.zip') {
+        recordedCalls.push({ url, method });
+        return makeBinaryResponse(200, zipBuffer);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const commands = createMineruCommands({
+      appPaths: { mineruCacheDir: cacheDir },
+      pathPolicy: {
+        assertReadAllowed() {},
+        isWriteAllowed: () => true,
+      },
+      fetchImpl: fakeFetch,
+    });
+
+    const result = await commands.run_mineru_cloud_parse({
+      options: {
+        pdfPath,
+        apiToken: 'token-1234567890',
+        enableFormula: true,
+        enableTable: false,
+        language: 'en',
+        modelVersion: 'pipeline',
+        isOcr: true,
+        pollIntervalMs: 1,
+        retryBaseDelayMs: 1,
+      },
+    });
+
+    assert.equal(result.state, 'done');
+    assert.equal(pollAttempts, 3, 'should retry transient 502 and network reset and succeed on 3rd poll');
+
+    const batchCall = recordedCalls.find((call) => call.url.includes('/file-urls/batch'));
+    assert.ok(batchCall, 'expected POST /file-urls/batch call');
+    assert.equal(batchCall.method, 'POST');
+    assert.equal(batchCall.url.includes('?'), false, 'POST /file-urls/batch must not put params in query string');
+    assert.equal(batchCall.body?.enable_formula, true);
+    assert.equal(batchCall.body?.enable_table, false);
+    assert.equal(batchCall.body?.language, 'en');
+    assert.equal(batchCall.body?.model_version, 'pipeline');
+    const files = batchCall.body?.files as Array<Record<string, unknown>>;
+    assert.equal(Array.isArray(files), true);
+    assert.equal(files.length, 1);
+    assert.equal(files[0].name, 'paper.pdf');
+    assert.equal(files[0].is_ocr, true);
+    assert.equal('is_ocr' in (batchCall.body ?? {}), false, 'is_ocr should be on files[] entry per MinerU v4 schema');
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('run_mineru_cloud_parse fails fast on 401/403 during polling without wasting retries', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-mineru-auth-'));
+  try {
+    const pdfPath = path.join(tmpDir, 'paper.pdf');
+    const cacheDir = path.join(tmpDir, 'cache');
+    await fsp.mkdir(cacheDir, { recursive: true });
+    await createSamplePdf(pdfPath, 1);
+
+    let pollAttempts = 0;
+    const fakeFetch = async (url: string) => {
+      if (url.includes('/file-urls/batch')) {
+        return makeJsonResponse(200, {
+          code: 0,
+          data: { batch_id: 'batch-auth', file_urls: ['https://mineru.net/upload/signed-auth'] },
+        });
+      }
+      if (url === 'https://mineru.net/upload/signed-auth') {
+        return { ok: true, status: 200 };
+      }
+      if (url.includes('/extract-results/batch/batch-auth')) {
+        pollAttempts += 1;
+        return makeJsonResponse(401, 'Unauthorized');
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const commands = createMineruCommands({
+      appPaths: { mineruCacheDir: cacheDir },
+      pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
+      fetchImpl: fakeFetch,
+    });
+
+    await assert.rejects(
+      commands.run_mineru_cloud_parse({
+        options: {
+          pdfPath,
+          apiToken: 'expired-token-1234',
+          pollIntervalMs: 1,
+          retryBaseDelayMs: 1,
+        },
+      }),
+      /HTTP 401/,
+    );
+    assert.equal(pollAttempts, 1, '401 must fail immediately without retrying');
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('run_mineru_cloud_parse cleans up splitWorkDir and extracted_part_* when a split part fails', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-mineru-split-fail-'));
+  try {
+    const pdfPath = path.join(tmpDir, 'big.pdf');
+    const cacheDir = path.join(tmpDir, 'cache');
+    await fsp.mkdir(cacheDir, { recursive: true });
+    await createSamplePdf(pdfPath, 5);
+
+    const zipBuffer = createZipBuffer({
+      'content_list_v2.json': JSON.stringify([[{ type: 'paragraph', content: { text: 'part1' } }]]),
+    });
+
+    let batchCount = 0;
+    const fakeFetch = async (url: string) => {
+      if (url.includes('/file-urls/batch')) {
+        batchCount += 1;
+        if (batchCount === 2) {
+          return makeJsonResponse(500, 'part 2 upstream failure');
+        }
+        return makeJsonResponse(200, {
+          code: 0,
+          data: { batch_id: `batch-${batchCount}`, file_urls: [`https://mineru.net/upload/${batchCount}`] },
+        });
+      }
+      if (url.startsWith('https://mineru.net/upload/')) {
+        return { ok: true, status: 200 };
+      }
+      if (url.includes('/extract-results/batch/')) {
+        return makeJsonResponse(200, {
+          code: 0,
+          data: {
+            extract_result: [
+              { state: 'done', full_zip_url: 'https://mineru.net/download/part1.zip' },
+            ],
+          },
+        });
+      }
+      if (url === 'https://mineru.net/download/part1.zip') {
+        return makeBinaryResponse(200, zipBuffer);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const commands = createMineruCommands({
+      appPaths: { mineruCacheDir: cacheDir },
+      pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
+      fetchImpl: fakeFetch,
+    });
+
+    await assert.rejects(
+      commands.run_mineru_cloud_parse({
+        options: {
+          pdfPath,
+          apiToken: 'token-split-test-1234',
+          maxPagesPerBatch: 2,
+          splitChunkPages: 2,
+          pollIntervalMs: 1,
+          retryBaseDelayMs: 1,
+        },
+      }),
+      /part 2 upstream failure/,
+    );
+
+    const splitTmpRoot = path.join(cacheDir, '.split-tmp');
+    const remaining = await fsp.readdir(splitTmpRoot).catch(() => []);
+    assert.deepEqual(remaining, [], 'splitWorkDir and extracted_part_* must be removed on failure');
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

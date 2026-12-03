@@ -2,8 +2,9 @@ import { sanitizeReparsedOutput } from '../shared/blockReparseSanitizer.cjs';
 
 const MATH_FENCE_START_PATTERN = /^```(?:latex|tex|math|katex)\s*$/i;
 const CODE_FENCE_PATTERN = /^```/;
+const CODE_PROTECTION_PATTERN = /(```[\s\S]*?```|``[^`\n]+``|`[^`\n]+`)/g;
 const PROTECTED_MATH_PATTERN =
-  /(\$\$[^$]+\$\$|\$[^$\n]+\$|\\\([^)]*\\\)|\\\[[^\]]*\\\]|<[^>]+>)/g;
+  /((?<!\$)\$\$(?!\$)(?:\\\$|[^$])+?(?<!\$)\$\$(?!\$)|(?<!\$)\$(?!\$)(?:\\\$|[^$\n])+?(?<!\$)\$(?!\$)|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|``[^`\n]+``|`[^`\n]+`|<[^>]+>)/g;
 const INLINE_FORMULA_START_PATTERN =
   /[A-Za-z0-9\\\u0370-\u03FF\u1F00-\u1FFF]/;
 const INLINE_FORMULA_CHAR_PATTERN =
@@ -45,7 +46,14 @@ function htmlFormulaToLatex(value: string) {
 }
 
 function normalizeExplicitMathSyntax(markdown: string) {
-  return markdown
+  const codeSegments: string[] = [];
+  const protectedMarkdown = markdown.replace(CODE_PROTECTION_PATTERN, (segment) => {
+    const token = `\uE102${codeSegments.length}\uE103`;
+    codeSegments.push(segment);
+    return token;
+  });
+
+  return protectedMarkdown
     .replace(/\\\[(.*?)\\\]/gs, (_, expression: string) => `\n$$\n${normalizeLatexExpression(expression)}\n$$\n`)
     .replace(/\\\((.*?)\\\)/gs, (_, expression: string) => `$${normalizeLatexExpression(expression)}$`)
     .replace(/<div\s+class=["']formula["'][^>]*>(.*?)<\/div>/gis, (_, expression: string) => {
@@ -55,7 +63,8 @@ function normalizeExplicitMathSyntax(markdown: string) {
     .replace(/<span\s+class=["']math["'][^>]*>(.*?)<\/span>/gis, (_, expression: string) => {
       const latex = htmlFormulaToLatex(expression);
       return latex ? `$${latex}$` : '';
-    });
+    })
+    .replace(/\uE102(\d+)\uE103/g, (_match, rawIndex) => codeSegments[Number(rawIndex)] ?? '');
 }
 
 function removeMineruFormulaImageNoise(line: string) {
@@ -99,11 +108,16 @@ function transformOutsideProtectedMath(value: string, transform: (segment: strin
   );
 }
 
+function mergeSpacedLatexControlWords(value: string): string {
+  return value.replace(/(?<!\\)\\[ \t]+([A-Za-z]+)/g, (match, word: string) =>
+    LATEX_CONTROL_WORD_SET.has(word) ? `\\${word}` : match,
+  );
+}
+
 function normalizeTranslatedInlineLatex(value: string) {
-  return value
-    .replace(/\\\s+\\(?=[A-Za-z])/g, '\\')
-    .replace(/\\\s+(?=[a-z])/g, '\\')
-    .replace(/\\\s+(?=[A-Z])/g, '')
+  return mergeSpacedLatexControlWords(
+    value.replace(/(?<!\\)\\[ \t]+\\(?=[A-Za-z])/g, '\\'),
+  )
     .replace(/\\pmb\s*\{\s*([^{}]+?)\s*\}\s*_\s*\{\s*([^{}]+?)\s*\}/g, (_match, body: string, subscript: string) => {
       return `\\pmb{${body.replace(/\s+/g, '')}}_{${subscript.replace(/\s+/g, '')}}`;
     })
@@ -114,7 +128,7 @@ function normalizeTranslatedInlineLatex(value: string) {
     .replace(/\b[xst]\s*_\s*\{\s*[i j k r]+\s*\}(?:\s*,\s*i\s*\\in\s*I\s*\\cup\s*C\s*S\s*\\cup\s*C\s*E\s*,\s*k\s*\\in\s*K\s*,\s*r\s*\\in\s*R)?/g, (match) => {
       return `$${compactLatexSpaces(match)}$`;
     })
-    .replace(/\${3,}/g, '$$');
+    .replace(/\${3,}/g, () => '$$');
 }
 function normalizeMineruFragmentedMathText(value: string) {
   let nextValue = value;
@@ -132,17 +146,17 @@ function normalizeMineruFragmentedMathText(value: string) {
   // 20 \n \u2218 \n C \n 20 \u2218 C. Collapse the duplicate into one inline formula.
   nextValue = nextValue.replace(
     new RegExp(
-      String.raw`(?:^|\s)(-?\d+(?:\.\d+)?)\s*\n\s*\u2218\s*\n\s*C\s*\n\s*\1\s*\u2218\s*C(?=\s|[?,?.?;:]|$)`,
+      String.raw`(^|[\s\u4e00-\u9fff])(-?\d+(?:\.\d+)?)\s*\n\s*\u2218\s*\n\s*C\s*\n\s*\2\s*\u2218\s*C(?=\s|[，。；：,.;:]|$)`,
       'g',
     ),
-    (_match, degree: string) => ` $${degree}^{\\circ}\\mathrm{C}$`,
+    (_match, prefix: string, degree: string) => `${prefix}$${degree}^{\\circ}\\mathrm{C}$`,
   );
   nextValue = nextValue.replace(
     new RegExp(
-      String.raw`(?:^|\s)(-?\d+(?:\.\d+)?)\s*\n\s*\u2218\s*\n\s*C(?=\s|[?,?.?;:]|$)`,
+      String.raw`(^|[\s\u4e00-\u9fff])(-?\d+(?:\.\d+)?)\s*\n\s*\u2218\s*\n\s*C(?=\s|[，。；：,.;:]|$)`,
       'g',
     ),
-    (_match, degree: string) => ` $${degree}^{\\circ}\\mathrm{C}$`,
+    (_match, prefix: string, degree: string) => `${prefix}$${degree}^{\\circ}\\mathrm{C}$`,
   );
   nextValue = nextValue.replace(
     new RegExp(String.raw`(-?\d+(?:\.\d+)?)\s*\u2218\s*C`, 'g'),
@@ -198,12 +212,14 @@ function looksLikeStandaloneFormulaLine(value: string) {
     (trimmed.startsWith('$$') && trimmed.endsWith('$$')) ||
     (trimmed.startsWith('$') && trimmed.endsWith('$')) ||
     (trimmed.startsWith('\\[') && trimmed.endsWith('\\]')) ||
-    (trimmed.startsWith('\\(') && trimmed.endsWith('\\)'))
+    (trimmed.startsWith('\\(') && trimmed.endsWith('\\)')) ||
+    (trimmed.startsWith('`') && trimmed.endsWith('`')) ||
+    /(?<!\\)\$[^$\n]+\$/.test(trimmed)
   ) {
     return false;
   }
 
-  if (/[\u4e00-\u9fff]/.test(trimmed)) {
+  if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(trimmed)) {
     return false;
   }
 
@@ -255,19 +271,20 @@ function compactOcrMathSpaces(value: string) {
 export function normalizeRawLatexExpression(value: string) {
   return normalizeGluedLatex(
     compactOcrMathSpaces(
-      stripTrailingLatexLabel(value)
-        .replace(/\\r(?=\s*(?:\\leq|\\geq|\\in|[<>=+\-*/),;]|$))/g, 'r')
-        .replace(/\r\n?/g, '\n')
-        .replace(/\\([A-Za-z]+)\s+\{/g, '\\$1{')
-        .replace(/([_^])\s+\{/g, '$1{')
-        .replace(/\s+([,.;:])/g, '$1')
-        .replace(/\{\s+/g, '{')
-        .replace(/\s+\}/g, '}')
-        .replace(/\\\s*end\{array\}/g, '\\end{array}')
-        .replace(/\\\\end\{array\}/g, '\\end{array}')
-        .replace(/\\\s+(?=\\(?:sum|boldsymbol|forall))/g, ' \\ ')
-        .replace(/\\\s+(?=\\tag)/g, ' ')
-        .replace(/\\\s+(?=[A-Za-z])/g, ' \\\\ ')
+      mergeSpacedLatexControlWords(
+        stripTrailingLatexLabel(value)
+          .replace(/\\r(?=\s*(?:\\leq|\\geq|\\in|[<>=+\-*/),;]|$))/g, 'r')
+          .replace(/\r\n?/g, '\n')
+          .replace(/\\([A-Za-z]+)\s+\{/g, '\\$1{')
+          .replace(/([_^])\s+\{/g, '$1{')
+          .replace(/\s+([,.;:])/g, '$1')
+          .replace(/\{\s+/g, '{')
+          .replace(/\s+\}/g, '}')
+          .replace(/\\\s*end\{array\}/g, '\\end{array}')
+          .replace(/\\\\end\{array\}/g, '\\end{array}')
+          .replace(/\\\s+(?=\\(?:sum|boldsymbol|forall))/g, ' \\ ')
+          .replace(/\\\s+(?=\\tag)/g, ' '),
+      )
         .replace(/[ \t]{2,}/g, ' ')
         .trim(),
     ),
@@ -325,7 +342,8 @@ function looksLikeInlineFormulaSegment(value: string) {
     (trimmed.startsWith('$$') && trimmed.endsWith('$$')) ||
     (trimmed.startsWith('$') && trimmed.endsWith('$')) ||
     (trimmed.startsWith('\\[') && trimmed.endsWith('\\]')) ||
-    (trimmed.startsWith('\\(') && trimmed.endsWith('\\)'))
+    (trimmed.startsWith('\\(') && trimmed.endsWith('\\)')) ||
+    (trimmed.startsWith('`') && trimmed.endsWith('`'))
   ) {
     return false;
   }
@@ -537,13 +555,23 @@ export function sanitizeDropCapArtifacts(text: string): string {
     },
   );
 
-  // 2. 修复 Markdown/LaTeX 形式的伪上标（如 U^{RBAN air mobility...} 或 $U^{RBAN...}$）
-  result = result.replace(
-    /(^|[\n\r]|#{1,6}\s+|\$)\b([A-Z])\s*\^\{([A-Za-z]{1,12})\b([\s\S]*?)\}/g,
-    (_, prefix: string, firstChar: string, restWord: string, tail: string) => {
-      const normalizedWord = firstChar + restWord.toLowerCase();
-      return `${prefix}${normalizedWord}${tail}`;
-    },
+  // 2. 修复 Markdown/LaTeX 形式的伪上标（如 U^{RBAN air mobility...} 或 U^{RBAN} air mobility）
+  // 严格不在 $...$ / $$...$$ 内触发，彻底移除 \$ 前缀，且要求全大写词干长度 >= 2 并紧跟正文词，
+  // 避免误杀 $A^{T}$、$W^{Q}$、$R^{MAX}$、$X^{train}$ 等合法数学上标。
+  result = transformOutsideProtectedMath(result, (segment) =>
+    segment.replace(
+      /(^|[\n\r]|#{1,6}\s+)\b([A-Z])\s*\^\{([A-Z]{2,12})([\s\S]*?)\}(?=(?:\s+[a-z]{2,}\b)?)/g,
+      (full, prefix: string, firstChar: string, restWord: string, tail: string, offset: number, source: string) => {
+        const hasInnerProse = /^\s+[A-Za-z]{2,}/.test(tail);
+        const afterMatch = source.slice(offset + full.length);
+        const hasFollowingProse = !tail.trim() && /^\s+[a-z]{2,}\b/.test(afterMatch);
+        if (!hasInnerProse && !hasFollowingProse) {
+          return full;
+        }
+        const normalizedWord = firstChar + restWord.toLowerCase();
+        return `${prefix}${normalizedWord}${tail}`;
+      },
+    ),
   );
 
   // 3. 修复单字符与大写词干之间因排版分块产生的断裂空格（例如 "U RBAN air mobility" -> "Urban air mobility"）
@@ -927,6 +955,7 @@ export function normalizeMarkdownMath(markdown: string) {
   const lines = preparedMarkdown.replace(/\r\n?/g, '\n').split('\n');
   const output: string[] = [];
   let mathFenceBuffer: string[] | null = null;
+  let mathFenceCloser: '$$' | '```' | null = null;
   let insideOtherFence = false;
 
   const flushMathFence = () => {
@@ -934,7 +963,11 @@ export function normalizeMarkdownMath(markdown: string) {
       return;
     }
 
-    const expression = normalizeRawLatexExpression(mathFenceBuffer.join('\n'));
+    let rawExpression = mathFenceBuffer.join('\n').trim();
+    if (mathFenceCloser === '```' && rawExpression.startsWith('$$') && rawExpression.endsWith('$$') && rawExpression.length > 4) {
+      rawExpression = rawExpression.slice(2, -2).trim();
+    }
+    const expression = normalizeRawLatexExpression(rawExpression);
 
     if (expression) {
       output.push('$$');
@@ -943,6 +976,7 @@ export function normalizeMarkdownMath(markdown: string) {
     }
 
     mathFenceBuffer = null;
+    mathFenceCloser = null;
   };
 
   for (const line of lines) {
@@ -950,7 +984,11 @@ export function normalizeMarkdownMath(markdown: string) {
     const trimmed = cleanedLine.trim();
 
     if (mathFenceBuffer !== null) {
-      if (trimmed === '$$' || CODE_FENCE_PATTERN.test(trimmed)) {
+      const isClosingFence =
+        mathFenceCloser === '$$'
+          ? trimmed === '$$'
+          : CODE_FENCE_PATTERN.test(trimmed);
+      if (isClosingFence) {
         flushMathFence();
       } else {
         mathFenceBuffer.push(cleanedLine);
@@ -984,11 +1022,13 @@ export function normalizeMarkdownMath(markdown: string) {
       }
 
       mathFenceBuffer = restOfLine.trim() ? [restOfLine] : [];
+      mathFenceCloser = '$$';
       continue;
     }
 
     if (MATH_FENCE_START_PATTERN.test(trimmed)) {
       mathFenceBuffer = [];
+      mathFenceCloser = '```';
       continue;
     }
 

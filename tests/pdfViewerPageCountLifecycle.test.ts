@@ -179,6 +179,8 @@ const bundlePromise = build({
       desktop: `export function approveWritePath() {} export function selectSavePdfPath() {} export function writeLocalBinaryFile() {}`,
       mineru: `export const extractTranslatableMarkdownFromMineruBlock = () => '';
         export const extractTextFromMineruBlock = () => '';
+        export const extractMineruHeadingLevel = () => null;
+        export const extractMineruHeadingText = () => '';
         export const resolveMineruBlockContentSource = () => null;`,
       EmptyState: `export default function EmptyState() {}`,
       ContextMenu: `export function ContextMenu() {}`,
