@@ -83,37 +83,39 @@ export function McpSettingsSection({
       )}
     >
       {error ? (
-        <div className="rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-danger)]">
+        <div className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-danger)]">
           {error}
         </div>
       ) : null}
 
       <div className="grid gap-3 md:grid-cols-2">
-        <div className="rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-3 text-xs leading-5 text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text-muted)]">
-          <div className="font-medium text-[var(--pq-text)] dark:text-[var(--pq-text)]">
+        <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
+          <div className="font-medium text-[var(--pq-text)]">
             {installed ? l('已安装桌面版', 'Installed app') : l('开发模式', 'Development')}
           </div>
-          <div className="mt-1 break-all">{config?.entry || l('正在读取服务路径', 'Reading the service path')}</div>
+          <div className="mt-1 break-all font-mono text-[11px]">{config?.entry || l('正在读取服务路径', 'Reading the service path')}</div>
           {config && !config.entryExists ? (
-            <div className="mt-1 text-[var(--pq-warning)]">
+            <div className="mt-1.5 text-[var(--pq-warning)]">
               {installed
                 ? l('安装包缺少 MCP 入口文件，请检查安装包或重新安装。', 'The installed package is missing the MCP entry. Check the package or reinstall.')
                 : l('开发目录缺少 MCP 入口文件，请检查源码目录。', 'The MCP entry is missing from the development directory. Check the source checkout.')}
             </div>
           ) : null}
         </div>
-        <div className="rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-3 text-xs leading-5 text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text-muted)]">
+        <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
           <div>
-            {l('内嵌 Node', 'Embedded Node')}: {config?.nodeVersion || '—'}
+            <span className="font-medium text-[var(--pq-text)]">{l('内嵌 Node', 'Embedded Node')}:</span>{' '}
+            {config?.nodeVersion || '—'}
             {config ? ` · ${config.embeddedNodeSatisfiesSqlite ? 'node:sqlite OK' : l('低于 22.13', 'below 22.13')}` : ''}
           </div>
           <div className="mt-1">
-            {l('系统 Node', 'System Node')}: {config?.systemNodeVersion || l('未检测到', 'Not detected')}
+            <span className="font-medium text-[var(--pq-text)]">{l('系统 Node', 'System Node')}:</span>{' '}
+            {config?.systemNodeVersion || l('未检测到', 'Not detected')}
             {config?.systemNodeVersion
               ? ` · ${config.systemNodeSatisfiesSqlite ? 'node:sqlite OK' : l('需要 22.13 或更高', '22.13 or newer required')}`
               : ''}
           </div>
-          <div className="mt-1">
+          <div className="mt-1.5 text-[11px] text-[var(--pq-text-faint)]">
             {installed
               ? l(
                 '安装版使用应用自带的 Electron 作为 Node 启动，不需要另装 Node.js。',
@@ -130,50 +132,52 @@ export function McpSettingsSection({
       {runtimeNotice ? (
         <div
           role="status"
-          className="mt-3 rounded-xl border border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-warning)]"
+          className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-warning)]"
         >
           {runtimeNotice}
         </div>
       ) : null}
 
-      <div className="mt-3 text-[11px] leading-5 text-[var(--pq-text-faint)] dark:text-[var(--pq-text-faint)]">
-        {l(
-          `片段已带上当前数据目录 ${config?.dataDir || '（读取后显示）'}。外部 Agent 若要改用其他目录，替换 args 里的 --data-dir 值。`,
-          `The snippet includes the current data directory ${config?.dataDir || '(shown after load)'}. Replace the --data-dir value if an external agent should use another directory.`,
-        )}
-      </div>
+      <div className="space-y-2.5 border-t border-[var(--pq-border-soft)] pt-3.5">
+        <div className="text-[11px] leading-5 text-[var(--pq-text-faint)]">
+          {l(
+            `片段已带上当前数据目录 ${config?.dataDir || '（读取后显示）'}。外部 Agent 若要改用其他目录，替换 args 里的 --data-dir 值。`,
+            `The snippet includes the current data directory ${config?.dataDir || '(shown after load)'}. Replace the --data-dir value if an external agent should use another directory.`,
+          )}
+        </div>
 
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <SettingsSelect
-          aria-label={l('MCP 客户端', 'MCP client')}
-          value={client}
-          onChange={(event) => {
-            setClient(event.target.value as McpSnippetClient);
-            setCopied(false);
-            setCopyError('');
-          }}
-          className="max-w-xs"
-        >
-          <option value="proma">Proma</option>
-          <option value="claude">Claude / Cursor / Antigravity (mcpServers)</option>
-          <option value="codex">Codex (TOML)</option>
-        </SettingsSelect>
-        <button
-          type="button"
-          onClick={() => { void copySnippet(); }}
-          disabled={!snippet}
-          className="inline-flex h-10 items-center rounded-lg border border-[var(--pq-border)] bg-white px-3 text-sm font-medium text-[var(--pq-text-muted)] disabled:opacity-50 dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:text-[var(--pq-text-muted)]"
-        >
-          {copied ? l('已复制', 'Copied') : l('复制配置', 'Copy config')}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <SettingsSelect
+            aria-label={l('MCP 客户端', 'MCP client')}
+            value={client}
+            onChange={(event) => {
+              setClient(event.target.value as McpSnippetClient);
+              setCopied(false);
+              setCopyError('');
+            }}
+            className="max-w-xs"
+          >
+            <option value="proma">Proma</option>
+            <option value="claude">Claude / Cursor / Antigravity (mcpServers)</option>
+            <option value="codex">Codex (TOML)</option>
+          </SettingsSelect>
+          <button
+            type="button"
+            onClick={() => { void copySnippet(); }}
+            disabled={!snippet}
+            className="pq-button px-3 py-2 text-xs"
+          >
+            {copied ? l('已复制', 'Copied') : l('复制配置', 'Copy config')}
+          </button>
+        </div>
+        {copyError ? <div role="alert" className="text-xs text-[var(--pq-danger)]">{copyError}</div> : null}
+        <textarea
+          readOnly
+          value={snippet}
+          aria-label={l('MCP 客户端配置', 'MCP client configuration')}
+          className="pq-input h-56 w-full px-3 py-2 font-mono text-xs leading-5 text-[var(--pq-text-muted)]"
+        />
       </div>
-      {copyError ? <div role="alert" className="mt-2 text-xs text-[var(--pq-danger)]">{copyError}</div> : null}
-      <textarea
-        readOnly
-        value={snippet}
-        aria-label={l('MCP 客户端配置', 'MCP client configuration')}
-        className="mt-3 h-56 w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 font-mono text-xs leading-5 text-[var(--pq-text-muted)] outline-none dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text-muted)]"
-      />
     </SettingsField>
   );
 }

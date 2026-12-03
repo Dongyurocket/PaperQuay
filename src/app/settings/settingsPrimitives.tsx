@@ -1,9 +1,12 @@
 import clsx from 'clsx';
+import { X } from 'lucide-react';
 import { useAppLocale } from '../../i18n/uiLanguage';
+import { Button } from '../../ui/button';
 import {
   pickLocaleText,
   type BatchProgressState,
 } from '../../features/reader/readerShared';
+import type { SettingsSectionDescriptor } from './settingsTypes';
 import type {
   InputHTMLAttributes,
   ReactNode,
@@ -11,37 +14,345 @@ import type {
   TextareaHTMLAttributes,
 } from 'react';
 
+export function SettingsSidebarNav({
+  sections,
+  activeKey,
+  onSelect,
+  className,
+}: {
+  sections: SettingsSectionDescriptor[];
+  activeKey: string;
+  onSelect: (key: string) => void;
+  className?: string;
+}) {
+  const groups: Array<{ label: string | null; items: SettingsSectionDescriptor[] }> = [];
+
+  for (const section of sections) {
+    const groupLabel = section.group ?? null;
+    const current = groups[groups.length - 1];
+    if (current && current.label === groupLabel) {
+      current.items.push(section);
+    } else {
+      groups.push({ label: groupLabel, items: [section] });
+    }
+  }
+
+  return (
+    <nav
+      data-wheel-scroll-target
+      className={clsx(
+        'pq-preferences-section-list min-h-0 flex-1 overflow-y-auto overscroll-y-contain pb-2 pr-1',
+        className,
+      )}
+    >
+      <div className="space-y-3.5">
+        {groups.map((group, groupIndex) => (
+          <div key={group.label ?? `group-${groupIndex}`} className="space-y-0.5">
+            {group.label ? (
+              <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-semibold tracking-[0.04em] text-[var(--pq-text-faint)]">
+                {group.label}
+              </div>
+            ) : null}
+            {group.items.map((section) => {
+              const isActive = section.key === activeKey;
+              return (
+                <button
+                  key={section.key}
+                  type="button"
+                  aria-current={isActive ? 'page' : undefined}
+                  onClick={() => onSelect(section.key)}
+                  className={clsx(
+                    'flex w-full items-center gap-2.5 rounded-[var(--pq-radius-sm)] px-2.5 py-2 text-left text-[13px] font-medium transition-colors duration-150',
+                    isActive
+                      ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)] ring-1 ring-inset ring-[var(--pq-accent-border)]'
+                      : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                  )}
+                >
+                  <span
+                    className={clsx(
+                      'shrink-0',
+                      isActive ? 'text-[var(--pq-accent)]' : 'text-[var(--pq-text-faint)]',
+                    )}
+                  >
+                    {section.icon}
+                  </span>
+                  <span className="min-w-0 truncate">{section.title}</span>
+                </button>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    </nav>
+  );
+}
+
+export function SettingsSectionHeader({
+  title,
+  description,
+  closeLabel,
+  onClose,
+}: {
+  title?: string;
+  description?: string;
+  closeLabel: string;
+  onClose: () => void;
+}) {
+  return (
+    <header className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-6 py-3.5">
+      <div className="min-w-0">
+        <h3 className="truncate text-[15px] font-semibold leading-snug text-[var(--pq-text)]">
+          {title}
+        </h3>
+        {description ? (
+          <p className="mt-0.5 truncate text-xs leading-5 text-[var(--pq-text-muted)]">
+            {description}
+          </p>
+        ) : null}
+      </div>
+      <Button
+        size="md"
+        variant="secondary"
+        onClick={onClose}
+        className="shrink-0 gap-1.5 px-3 text-xs"
+      >
+        <X className="h-3.5 w-3.5" strokeWidth={1.9} />
+        {closeLabel}
+      </Button>
+    </header>
+  );
+}
+
+export function SettingsGroup({
+  title,
+  description,
+  badge,
+  action,
+  divided = true,
+  className,
+  children,
+}: {
+  title: string;
+  description?: ReactNode;
+  badge?: ReactNode;
+  action?: ReactNode;
+  divided?: boolean;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className={clsx('space-y-2', className)}>
+      <div className="flex flex-wrap items-end justify-between gap-2 px-0.5">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h4 className="text-[13px] font-semibold tracking-tight text-[var(--pq-text)]">
+              {title}
+            </h4>
+            {badge}
+          </div>
+          {description ? (
+            <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+              {description}
+            </div>
+          ) : null}
+        </div>
+        {action ? <div className="shrink-0">{action}</div> : null}
+      </div>
+      <div
+        className={clsx(
+          'rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]',
+          divided ? 'divide-y divide-[var(--pq-border-soft)] overflow-hidden' : 'space-y-3.5 p-4',
+        )}
+      >
+        {children}
+      </div>
+    </section>
+  );
+}
+
+export function SettingsRow({
+  label,
+  description,
+  htmlFor,
+  layout = 'stacked',
+  controlClassName,
+  className,
+  children,
+}: {
+  label?: ReactNode;
+  description?: ReactNode;
+  htmlFor?: string;
+  layout?: 'inline' | 'stacked';
+  controlClassName?: string;
+  className?: string;
+  children: ReactNode;
+}) {
+  const labelElement = label ? (
+    htmlFor ? (
+      <label
+        htmlFor={htmlFor}
+        className="block text-[13px] font-medium leading-5 text-[var(--pq-text)]"
+      >
+        {label}
+      </label>
+    ) : (
+      <div className="text-[13px] font-medium leading-5 text-[var(--pq-text)]">{label}</div>
+    )
+  ) : null;
+
+  if (layout === 'inline') {
+    return (
+      <div
+        className={clsx(
+          'flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-6',
+          className,
+        )}
+      >
+        <div className="min-w-0 flex-1">
+          {labelElement}
+          {description ? (
+            <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+              {description}
+            </div>
+          ) : null}
+        </div>
+        <div className={clsx('shrink-0 sm:w-56', controlClassName)}>{children}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={clsx('space-y-2.5 px-4 py-3.5', className)}>
+      {labelElement || description ? (
+        <div>
+          {labelElement}
+          {description ? (
+            <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+              {description}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      {children}
+    </div>
+  );
+}
+
+export interface SettingsOptionItem<Value extends string> {
+  value: Value;
+  label: string;
+  description?: string;
+}
+
+export function SettingsOptionGroup<Value extends string>({
+  ariaLabel,
+  value,
+  options,
+  onChange,
+  columns = 1,
+}: {
+  ariaLabel: string;
+  value: Value;
+  options: ReadonlyArray<SettingsOptionItem<Value>>;
+  onChange: (value: Value) => void;
+  columns?: 1 | 2;
+}) {
+  return (
+    <div
+      role="radiogroup"
+      aria-label={ariaLabel}
+      className={clsx('grid gap-2', columns === 2 && 'sm:grid-cols-2')}
+    >
+      {options.map((option) => {
+        const selected = value === option.value;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            onClick={() => onChange(option.value)}
+            className={clsx(
+              'flex w-full items-start gap-3 rounded-[var(--pq-radius-sm)] border px-3.5 py-2.5 text-left transition-colors duration-150',
+              selected
+                ? 'border-[var(--pq-accent-border-strong)] bg-[var(--pq-accent-soft)]'
+                : 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)]',
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={clsx(
+                'mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors',
+                selected
+                  ? 'border-[var(--pq-accent)] bg-[var(--pq-accent)]'
+                  : 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-1)]',
+              )}
+            >
+              {selected ? <span className="h-1.5 w-1.5 rounded-full bg-[var(--pq-surface-1)]" /> : null}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span
+                className={clsx(
+                  'block text-[13px] font-medium leading-5',
+                  selected ? 'text-[var(--pq-accent)]' : 'text-[var(--pq-text)]',
+                )}
+              >
+                {option.label}
+              </span>
+              {option.description ? (
+                <span className="mt-0.5 block text-xs leading-5 text-[var(--pq-text-muted)]">
+                  {option.description}
+                </span>
+              ) : null}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function ToggleRow({
   title,
   description,
   checked,
   onChange,
+  embedded = false,
 }: {
   title: string;
   description: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
+  embedded?: boolean;
 }) {
   return (
     <button
       type="button"
+      role="switch"
+      aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className="flex w-full items-center justify-between gap-4 rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-4 py-3 text-left shadow-[0_10px_24px_rgba(15,23,42,0.04)] transition-all duration-200 hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]"
+      className={clsx(
+        'flex w-full items-center justify-between gap-4 text-left transition-colors duration-150',
+        embedded
+          ? 'px-4 py-3.5 hover:bg-[var(--pq-hover)]'
+          : 'rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-2.5 hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)]',
+      )}
     >
       <span className="min-w-0">
-        <span className="block text-sm font-medium text-[var(--pq-text)]">{title}</span>
-        <span className="mt-1 block text-xs leading-5 text-[var(--pq-text-muted)]">{description}</span>
+        <span className="block text-[13px] font-medium leading-5 text-[var(--pq-text)]">{title}</span>
+        <span className="mt-0.5 block text-xs leading-5 text-[var(--pq-text-muted)]">{description}</span>
       </span>
       <span
+        aria-hidden="true"
         className={clsx(
-          'relative h-6 w-11 shrink-0 rounded-full transition',
+          'relative h-5 w-9 shrink-0 rounded-full transition-colors duration-150',
           checked ? 'bg-[var(--pq-accent)]' : 'bg-[var(--pq-surface-3)]',
         )}
       >
         <span
           className={clsx(
-            'absolute top-1 h-4 w-4 rounded-full bg-white shadow-sm transition',
-            checked ? 'left-6' : 'left-1',
+            'absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-150',
+            checked ? 'translate-x-4 left-0.5' : 'translate-x-0 left-0.5',
           )}
         />
       </span>
@@ -61,7 +372,7 @@ function ProgressBar({
   const ratio = total > 0 ? Math.min(100, Math.max(0, (value / total) * 100)) : 0;
 
   return (
-    <div className="h-2 overflow-hidden rounded-full bg-[var(--pq-surface-2)]">
+    <div className="h-1.5 overflow-hidden rounded-full bg-[var(--pq-surface-3)]">
       <div
         className={clsx(
           'h-full rounded-full transition-all duration-300',
@@ -89,14 +400,14 @@ export function BatchProgressCard({
   }
 
   return (
-    <div className="rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-4 py-3">
-      <div className="flex items-center justify-between gap-3 text-sm">
+    <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3">
+      <div className="flex items-center justify-between gap-3 text-[13px]">
         <div className="font-medium text-[var(--pq-text)]">{title}</div>
-        <div className="text-[var(--pq-text-muted)]">
+        <div className="font-mono text-xs text-[var(--pq-text-muted)]">
           {progress.completed}/{progress.total}
         </div>
       </div>
-      <div className="mt-3">
+      <div className="mt-2.5">
         <ProgressBar value={progress.completed} total={progress.total} tone={tone} />
       </div>
       <div className="mt-2 flex flex-wrap gap-3 text-xs text-[var(--pq-text-muted)]">
@@ -111,7 +422,7 @@ export function BatchProgressCard({
         ) : null}
       </div>
       {progress.currentLabel ? (
-        <div className="mt-2 truncate text-xs text-[var(--pq-text-muted)]">{progress.currentLabel}</div>
+        <div className="mt-1.5 truncate text-xs text-[var(--pq-text-muted)]">{progress.currentLabel}</div>
       ) : null}
     </div>
   );
@@ -127,17 +438,9 @@ export function SettingsField({
   children: ReactNode;
 }) {
   return (
-    <div className="space-y-2 rounded-2xl border border-[var(--pq-border)] bg-white p-4 shadow-[0_8px_24px_rgba(15,23,42,0.04)] dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:shadow-none">
-      <div>
-        <div className="text-sm font-medium text-[var(--pq-text)] dark:text-[var(--pq-text)]">{label}</div>
-        {description ? (
-          <div className="mt-1 text-xs leading-5 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
-            {description}
-          </div>
-        ) : null}
-      </div>
+    <SettingsGroup title={label} description={description} divided={false}>
       {children}
-    </div>
+    </SettingsGroup>
   );
 }
 
@@ -146,7 +449,7 @@ export function SettingsInput(props: InputHTMLAttributes<HTMLInputElement>) {
     <input
       {...props}
       className={clsx(
-        'w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5 text-sm text-[var(--pq-text)] outline-none transition focus:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] focus:bg-white dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text)] dark:placeholder:text-[var(--pq-text-faint)] dark:focus:border-[color-mix(in_srgb,var(--pq-accent)_30%,transparent)] dark:focus:bg-[var(--pq-surface-2)]',
+        'pq-input w-full px-3 py-2 text-[13px]',
         props.className,
       )}
     />
@@ -158,7 +461,7 @@ export function SettingsSelect(props: SelectHTMLAttributes<HTMLSelectElement>) {
     <select
       {...props}
       className={clsx(
-        'w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5 text-sm text-[var(--pq-text)] outline-none transition focus:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] focus:bg-white dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text)] dark:focus:border-[color-mix(in_srgb,var(--pq-accent)_30%,transparent)] dark:focus:bg-[var(--pq-surface-2)]',
+        'pq-input w-full px-3 py-2 text-[13px]',
         props.className,
       )}
     />
@@ -170,7 +473,7 @@ export function SettingsTextarea(props: TextareaHTMLAttributes<HTMLTextAreaEleme
     <textarea
       {...props}
       className={clsx(
-        'w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5 text-sm text-[var(--pq-text)] outline-none transition focus:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] focus:bg-white dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text)] dark:placeholder:text-[var(--pq-text-faint)] dark:focus:border-[color-mix(in_srgb,var(--pq-accent)_30%,transparent)] dark:focus:bg-[var(--pq-surface-2)]',
+        'pq-input w-full px-3 py-2 text-[13px]',
         props.className,
       )}
     />

@@ -4,6 +4,30 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.5.2] - 2026-12-04
+
+本版本聚焦应用级与阅读器设置窗口的分组排版、表单层次与无障碍交互重构，统一两处设置入口的视觉语言并补齐多处双语细节。
+
+详细记录见 `docs/changes/2026-12-04-settings-ui-hierarchy-refactor.md`。
+
+### 改进
+
+- **设置窗口分组导航与壳层统一**：在 `src/app/settings/settingsPrimitives.tsx` 抽出共享 `SettingsSidebarNav` 与 `SettingsSectionHeader`，统一 `ReaderPreferencesWindow` 与 `AppSettingsWindow` 的 `w-56` 紧凑侧栏、主标题优先顶栏与 `Button` 关闭控件；将阅读器设置的 10 个分区按「常规与文库」「解析与 AI」「数据与系统」三组重排并分配独立图标，一屏可见不再裁切底部入口。
+- **三层表单层次体系（去嵌套阴影）**：新增 `SettingsGroup`、`SettingsRow`（支持 `inline` 左右对照与 `stacked` 堆叠）与 `SettingsOptionGroup` 原语，重构 `SettingsField` 与 `ToggleRow`（支持 `embedded` 嵌入行模式），采用「画布分组标题 + `--pq-surface-1` 卡片 + `divide-y` 细分隔线」消除三层卡片嵌套投影；重组通用、文库与 Zotero、阅读显示、文档解析、Embedding、翻译、概览与问答、AI 模型、MCP 与软件更新的分组结构。
+- **无障碍语义与控件交互对齐**：`ToggleRow` 补齐 `role="switch"` / `aria-checked`，概览/问答/RAG 三处模式选择迁至 `SettingsOptionGroup`（`role="radiogroup"` / `role="radio"` + 高对比度指示点）；`SettingsInput` / `SettingsSelect` / `SettingsTextarea` 统一复用 `.pq-input` 与 `8px` 圆角及高对比度焦点环。
+
+### 修复
+
+- **文库与解析表单排版缺陷**：将误插在 Zotero 本地与 Zotero Web 之间的「文库显示阅读热力」归回「导入规则与文库显示」分组；为文件命名规则补齐标签；修复 MinerU 批处理并发数“左卡片 + 右裸输入框”高度错位及多处次级按钮 `hover:bg-[var(--pq-surface-2)]` 悬停无变化问题；清理通用设置 Vault 重复说明。
+- **AI 模型分区漏翻双语**：修复 `readerPreferencesModelsSection.tsx` 中十余处 `l(zh, en)` 传入双份英文导致中文界面露出英文的问题。
+
+### 验证
+
+- `npm run lint`：0 error / 187 warning（阈值 206）。
+- `npm run build`（含 `bundle-preload.cjs`、6 套 tsconfig 类型检查与 `vite build`）：通过。
+- `npm test`：1,704 项，1,694 通过、10 跳过、0 失败（含全部 UI 令牌、对比度、原语与设置结构守卫）。
+- **验证边界**：本轮未在 Windows 安装包窗口执行浅/深双主题逐页人工目视验收，发布后由用户安装实测。
+
 ## [0.5.1] - 2026-12-03
 
 本版本合入 MinerU 解析链路、后处理正则化、数学/表格保真与学术级阅读排版三个批次升级（Batch 1–3），并完成全仓库项目文档、Skills 与 MCP 协议/配置工具的审阅优化。

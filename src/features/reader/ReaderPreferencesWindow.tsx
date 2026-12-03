@@ -1,9 +1,8 @@
-import clsx from 'clsx';
-import { X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 
 import { useWheelScrollDelegate } from '../../hooks/useWheelScrollDelegate';
 import { Dialog } from '../../ui/dialog';
+import { SettingsSectionHeader, SettingsSidebarNav } from '../../app/settings/settingsPrimitives';
 import { pickLocaleText, type PreferencesSectionKey } from './readerShared';
 import {
   buildReaderPreferencesSections,
@@ -67,99 +66,46 @@ export default function ReaderPreferencesWindow({
         <aside
           ref={sidebarRef}
           onWheelCapture={handleSidebarWheelCapture}
-          className="flex min-h-0 w-64 shrink-0 flex-col border-r border-[var(--pq-border)] bg-[var(--pq-sidebar)] px-4 py-4 backdrop-blur-xl"
+          className="flex min-h-0 w-56 shrink-0 flex-col border-r border-[var(--pq-border)] bg-[var(--pq-sidebar)] px-3 py-4"
         >
-          <div className="shrink-0 px-3 pb-4">
-            <h2 id="pq-preferences-title" className="mt-2 text-2xl font-semibold tracking-tight text-[var(--pq-text)]">
+          <div className="shrink-0 px-2.5 pb-3">
+            <h2 id="pq-preferences-title" className="text-[15px] font-semibold tracking-tight text-[var(--pq-text)]">
               {l('设置', 'Settings')}
             </h2>
-            <div className="mt-2 text-sm leading-6 text-[var(--pq-text-muted)]">
-              {l(
-                '像桌面应用一样管理文库、阅读、解析与模型能力。',
-                'Manage library, reading, parsing, and model capabilities in a desktop-first workflow.',
-              )}
-            </div>
+            <p className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+              {l('文库、阅读、解析与 AI 模型', 'Library, reading, parsing & AI')}
+            </p>
           </div>
 
-          <div
-            data-wheel-scroll-target
-            className="pq-preferences-section-list min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-y-contain pb-3 pr-1"
-          >
-            {sections.map((section) => (
-              <button
-                key={section.key}
-                type="button"
-                onClick={() => setActiveSection(section.key)}
-                className={clsx(
-                  'flex w-full items-start gap-3 rounded-[var(--pq-radius-md)] px-3 py-3 text-left transition-all duration-200',
-                  activeSection === section.key
-                    ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)] ring-1 ring-[var(--pq-focus-ring)]'
-                    : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                )}
-              >
-                <span
-                  className={clsx(
-                    'mt-0.5',
-                    activeSection === section.key
-                      ? 'text-[var(--pq-accent)]'
-                      : 'text-[var(--pq-text-faint)]',
-                  )}
-                >
-                  {section.icon}
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-sm font-medium">{section.title}</span>
-                  <span
-                    className={clsx(
-                      'mt-1 block text-xs leading-5',
-                      activeSection === section.key
-                        ? 'text-[var(--pq-text-muted)]'
-                        : 'text-[var(--pq-text-faint)]',
-                    )}
-                  >
-                    {section.description}
-                  </span>
-                </span>
-              </button>
-            ))}
-          </div>
+          <SettingsSidebarNav
+            sections={sections}
+            activeKey={activeSection}
+            onSelect={(key) => setActiveSection(key as PreferencesSectionKey)}
+          />
 
-          <div className="mt-3 shrink-0 rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-3 text-xs leading-5 text-[var(--pq-text-muted)]">
-            {l(
-              `当前翻译缓存：${translatedCount} 个结构块`,
-              `Translation cache: ${translatedCount} blocks`,
-            )}
+          <div className="mt-3 flex shrink-0 items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2.5 py-2 text-xs text-[var(--pq-text-muted)]">
+            <span>{l('翻译缓存', 'Translation cache')}</span>
+            <span className="font-mono font-medium text-[var(--pq-text)]">
+              {l(`${translatedCount} 块`, `${translatedCount} blocks`)}
+            </span>
           </div>
         </aside>
 
         <section
           ref={contentRef}
           onWheelCapture={handleContentWheelCapture}
-          className="flex min-w-0 flex-1 flex-col"
+          className="flex min-w-0 flex-1 flex-col bg-[var(--pq-bg-primary)]"
         >
-          <header className="flex items-center justify-between border-b border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-6 py-4 backdrop-blur-xl">
-            <div>
-              <div className="text-xs font-semibold uppercase tracking-[0.16em] text-[var(--pq-text-faint)]">
-                {activeSectionMeta?.title}
-              </div>
-              <div className="mt-1 text-lg font-semibold text-[var(--pq-text)]">
-                {activeSectionMeta?.description}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={onClose}
-              className="pq-button px-3 py-2 text-sm"
-            >
-              <X className="mr-2 h-4 w-4" strokeWidth={1.8} />
-              {l('关闭', 'Close')}
-            </button>
-          </header>
+          <SettingsSectionHeader
+            title={activeSectionMeta?.title}
+            description={activeSectionMeta?.description}
+            closeLabel={l('关闭', 'Close')}
+            onClose={onClose}
+          />
 
           <div
             data-wheel-scroll-target
-            className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-6 py-6 pb-10"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-6 py-5 pb-10"
           >
             <ReaderPreferencesContent
               activeSection={activeSection}

@@ -22,6 +22,7 @@ export type ReaderSettingsChangeHandler = <Key extends keyof ReaderSettings>(
 
 export interface ReaderPreferencesSectionDescriptor {
   key: PreferencesSectionKey;
+  group?: string;
   title: string;
   description: string;
   icon: ReactNode;

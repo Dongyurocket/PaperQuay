@@ -631,7 +631,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
       : l('继续并输入密码', 'Continue and Enter Password');
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-6">
       <SettingsField
         label={l('加密备份包', 'Encrypted Backup Package')}
         description={l(

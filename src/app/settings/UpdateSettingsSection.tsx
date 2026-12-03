@@ -189,46 +189,46 @@ export function UpdateSettingsSection({
         'From 0.4.24, only Windows x64 installers are published and tested. Build other platforms yourself; the author has limited capacity and does not maintain or test them.',
       )}
     >
-      <div className="space-y-4">
-        <div className="rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-4">
-          <div className="flex flex-wrap items-start justify-between gap-4">
+      <div className="space-y-3.5">
+        <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <div className="text-sm font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]">
+              <div className="text-[13px] font-semibold text-[var(--pq-text)]">
                 {updateHeadline(status, l)}
               </div>
-              <div className="mt-1 text-xs leading-5 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
+              <div className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
                 {updateSupportText(status, l)}
               </div>
             </div>
-            <div className="rounded-full border border-[var(--pq-border)] bg-white px-3 py-1 text-xs font-medium text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:text-[var(--pq-text-muted)]">
+            <div className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)]">
               {status?.packaged
                 ? l('已打包版本', 'Packaged build')
                 : l('开发环境', 'Development')}
             </div>
           </div>
 
-          <div className="mt-4 grid gap-3 md:grid-cols-3">
-            <div className="rounded-xl border border-[var(--pq-border)] bg-white px-3 py-2 dark:border-white/10 dark:bg-[var(--pq-surface-1)]">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
+          <div className="mt-3 grid gap-2.5 md:grid-cols-3">
+            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+              <div className="text-[11px] font-medium text-[var(--pq-text-faint)]">
                 {l('当前版本', 'Current')}
               </div>
-              <div className="mt-1 text-sm font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]">
+              <div className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--pq-text)]">
                 {status?.currentVersion || '-'}
               </div>
             </div>
-            <div className="rounded-xl border border-[var(--pq-border)] bg-white px-3 py-2 dark:border-white/10 dark:bg-[var(--pq-surface-1)]">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
+            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+              <div className="text-[11px] font-medium text-[var(--pq-text-faint)]">
                 {l('最新版本', 'Latest')}
               </div>
-              <div className="mt-1 text-sm font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]">
+              <div className="mt-0.5 font-mono text-[13px] font-semibold text-[var(--pq-text)]">
                 {status?.latestVersion || l('未检查', 'Not checked')}
               </div>
             </div>
-            <div className="rounded-xl border border-[var(--pq-border)] bg-white px-3 py-2 dark:border-white/10 dark:bg-[var(--pq-surface-1)]">
-              <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
+            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+              <div className="text-[11px] font-medium text-[var(--pq-text-faint)]">
                 {l('发布时间', 'Released')}
               </div>
-              <div className="mt-1 text-sm font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]">
+              <div className="mt-0.5 text-[13px] font-semibold text-[var(--pq-text)]">
                 {formatDate(status?.releaseDate ?? '') || '-'}
               </div>
             </div>
@@ -236,14 +236,14 @@ export function UpdateSettingsSection({
         </div>
 
         {downloading ? (
-          <div className="rounded-2xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 dark:border-white/10 dark:bg-[var(--pq-surface-2)]">
-            <div className="flex items-center justify-between text-xs font-medium text-[var(--pq-accent)] dark:text-[var(--pq-accent)]">
+          <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] px-3.5 py-2.5">
+            <div className="flex items-center justify-between text-xs font-medium text-[var(--pq-accent)]">
               <span>{l('下载进度', 'Download Progress')}</span>
-              <span>{formatPercent(progress)}</span>
+              <span className="font-mono">{formatPercent(progress)}</span>
             </div>
-            <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/80 dark:bg-[var(--pq-surface-1)]">
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[var(--pq-surface-1)]">
               <div
-                className="h-full rounded-full bg-[var(--pq-accent)] transition-all duration-300 dark:bg-[var(--pq-accent)]"
+                className="h-full rounded-full bg-[var(--pq-accent)] transition-all duration-300"
                 style={{ width: formatPercent(progress) }}
               />
             </div>
@@ -251,7 +251,10 @@ export function UpdateSettingsSection({
         ) : null}
 
         {message || status?.error ? (
-          <div className="rounded-2xl border border-[var(--pq-border)] bg-white px-4 py-3 text-xs leading-5 text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:text-[var(--pq-text-muted)]">
+          <div
+            role="status"
+            className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-2.5 text-xs leading-5 text-[var(--pq-text-muted)]"
+          >
             {status?.error || message}
           </div>
         ) : null}
@@ -261,10 +264,10 @@ export function UpdateSettingsSection({
             type="button"
             onClick={handleCheck}
             disabled={checking || downloading || installing}
-            className="pq-button-primary px-4 py-2 text-sm"
+            className="pq-button-primary px-3.5 py-2 text-xs"
           >
             <RefreshCw
-              className={checking ? 'h-4 w-4 animate-spin' : 'h-4 w-4'}
+              className={checking ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'}
               strokeWidth={1.8}
             />
             {checking ? l('检查中...', 'Checking...') : l('检查更新', 'Check for Updates')}
@@ -273,43 +276,43 @@ export function UpdateSettingsSection({
             type="button"
             onClick={handleDownload}
             disabled={!status?.canDownload || checking || downloading || installing}
-            className="rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-4 py-2 text-sm text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-surface-2)] disabled:opacity-60 dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text)] dark:hover:bg-[var(--pq-hover)]"
+            className="pq-button px-3.5 py-2 text-xs"
           >
-            <Download className="mr-2 inline h-4 w-4" strokeWidth={1.8} />
+            <Download className="h-3.5 w-3.5" strokeWidth={1.8} />
             {downloading ? l('下载中...', 'Downloading...') : l('下载更新', 'Download Update')}
           </button>
           <button
             type="button"
             onClick={handleInstall}
             disabled={!status?.canInstall || checking || downloading || installing}
-            className="rounded-xl border border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] px-4 py-2 text-sm font-medium text-[var(--pq-success)] transition hover:bg-[var(--pq-success-bg)] disabled:opacity-60 "
+            className="inline-flex items-center justify-center gap-1.5 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--pq-success)] transition hover:border-[var(--pq-success)] disabled:opacity-55"
           >
-            <RotateCcw className="mr-2 inline h-4 w-4" strokeWidth={1.8} />
+            <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
             {installing ? l('重启中...', 'Restarting...') : l('重启安装', 'Restart and Install')}
           </button>
           <button
             type="button"
             onClick={handleOpenRelease}
             disabled={installing}
-            className="rounded-xl border border-[var(--pq-border)] bg-white px-4 py-2 text-sm text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-surface-2)] disabled:opacity-60 dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:text-[var(--pq-text)] dark:hover:bg-[var(--pq-hover)]"
+            className="pq-button px-3.5 py-2 text-xs"
           >
-            <ExternalLink className="mr-2 inline h-4 w-4" strokeWidth={1.8} />
+            <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.8} />
             {l('打开下载页', 'Open Downloads')}
           </button>
         </div>
 
         {visibleAssets.length > 0 ? (
-          <div className="rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-4 py-3">
-            <div className="mb-2 text-xs font-semibold uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
+          <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3">
+            <div className="mb-1.5 text-[11px] font-semibold tracking-[0.04em] text-[var(--pq-text-faint)]">
               {l('发布资产', 'Release Assets')}
             </div>
-            <div className="space-y-1">
+            <div className="space-y-0.5">
               {visibleAssets.slice(0, 6).map((asset) => (
                 <button
                   key={asset.url}
                   type="button"
                   onClick={() => void openAppUpdateReleasePage().then(setStatus)}
-                  className="block w-full truncate rounded-lg px-2 py-1.5 text-left text-xs text-[var(--pq-text-muted)] transition hover:bg-white dark:text-[var(--pq-text-muted)] dark:hover:bg-[var(--pq-surface-1)]"
+                  className="block w-full truncate rounded-[var(--pq-radius-sm)] px-2 py-1.5 text-left font-mono text-xs text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-surface-1)] hover:text-[var(--pq-text)]"
                 >
                   {asset.name}
                 </button>

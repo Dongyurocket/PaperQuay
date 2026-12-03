@@ -1,4 +1,4 @@
-import { Archive, RefreshCw, Settings2, Wrench } from 'lucide-react';
+import { Archive, ArrowUpRight, RefreshCw, Settings2, Wrench } from 'lucide-react';
 
 import { Dialog } from '../../ui/dialog';
 import { emitOpenPreferences } from '../appEvents';
@@ -6,7 +6,13 @@ import { pickLocaleText } from '../../features/reader/readerShared';
 import { patchAppSettingsAndSync } from './appSettingsCache';
 import { BackupTransferSection } from './BackupTransferSection';
 import { McpSettingsSection } from './McpSettingsSection';
-import { SettingsField, SettingsSelect } from './settingsPrimitives';
+import {
+  SettingsGroup,
+  SettingsRow,
+  SettingsSectionHeader,
+  SettingsSelect,
+  SettingsSidebarNav,
+} from './settingsPrimitives';
 import type { SettingsLocalizer, SettingsSectionDescriptor } from './settingsTypes';
 import { UpdateSettingsSection } from './UpdateSettingsSection';
 import { useAppSettingsSnapshot } from './useAppSettings';
@@ -16,12 +22,14 @@ function buildSections(l: SettingsLocalizer): SettingsSectionDescriptor[] {
   return [
     {
       key: 'general',
+      group: l('常规', 'General'),
       title: l('通用', 'General'),
       description: l('界面语言与基础应用行为', 'Interface language and basic app behavior'),
       icon: <Settings2 className="h-4 w-4" strokeWidth={1.8} />,
     },
     {
       key: 'backup',
+      group: l('数据与系统', 'Data & System'),
       title: l('备份与迁移', 'Backup & Transfer'),
       description: l(
         '导出加密备份包、迁移数据或回滚到导入前版本',
@@ -31,6 +39,7 @@ function buildSections(l: SettingsLocalizer): SettingsSectionDescriptor[] {
     },
     {
       key: 'mcp',
+      group: l('数据与系统', 'Data & System'),
       title: l('MCP 服务', 'MCP Service'),
       description: l(
         '安装版知识库服务路径与外部 Agent 配置',
@@ -40,6 +49,7 @@ function buildSections(l: SettingsLocalizer): SettingsSectionDescriptor[] {
     },
     {
       key: 'updates',
+      group: l('数据与系统', 'Data & System'),
       title: l('软件更新', 'Software Updates'),
       description: l('检查 GitHub 发布版本并安装更新', 'Check GitHub releases and install updates'),
       icon: <RefreshCw className="h-4 w-4" strokeWidth={1.8} />,
@@ -72,6 +82,8 @@ export function AppSettingsWindow() {
     void patchAppSettingsAndSync({ uiLanguage: value === 'en-US' ? 'en-US' : 'zh-CN' });
   };
 
+  const activeSectionMeta = sections.find((section) => section.key === activeSection);
+
   return (
     <Dialog
       open
@@ -81,43 +93,22 @@ export function AppSettingsWindow() {
       labelledBy="pq-app-settings-title"
       className="!max-w-[min(1080px,calc(100vw-32px))]"
     >
-      <div className="flex h-[min(680px,calc(100vh-32px))] overflow-hidden">
-        <aside className="flex min-h-0 w-64 shrink-0 flex-col border-r border-[var(--pq-border)] bg-[var(--pq-sidebar)] px-4 py-4 backdrop-blur-xl">
-          <div className="shrink-0 px-3 pb-4">
-            <h2 id="pq-app-settings-title" className="mt-2 text-2xl font-semibold tracking-tight text-[var(--pq-text)]">
-              {l('设置', 'Settings')}
+      <div className="flex h-[min(680px,calc(100vh-32px))] min-h-0 overflow-hidden">
+        <aside className="flex min-h-0 w-56 shrink-0 flex-col border-r border-[var(--pq-border)] bg-[var(--pq-sidebar)] px-3 py-4">
+          <div className="shrink-0 px-2.5 pb-3">
+            <h2 id="pq-app-settings-title" className="text-[15px] font-semibold tracking-tight text-[var(--pq-text)]">
+              {l('应用设置', 'App Settings')}
             </h2>
-            <div className="mt-2 text-sm leading-6 text-[var(--pq-text-muted)]">
-              {l(
-                '应用级设置：备份、MCP 服务与软件更新。',
-                'App settings: backups, the MCP service, and software updates.',
-              )}
-            </div>
+            <p className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
+              {l('通用、备份、MCP 与更新', 'General, backup, MCP & updates')}
+            </p>
           </div>
 
-          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
-            {sections.map((section) => (
-              <button
-                key={section.key}
-                type="button"
-                onClick={() => setSection(section.key as AppSettingsSectionKey)}
-                className={[
-                  'flex w-full items-start gap-3 rounded-[var(--pq-radius-md)] px-3 py-3 text-left transition-all duration-200',
-                  activeSection === section.key
-                    ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)] ring-1 ring-[var(--pq-focus-ring)]'
-                    : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                ].join(' ')}
-              >
-                <span className="mt-0.5">{section.icon}</span>
-                <span className="min-w-0">
-                  <span className="block text-sm font-medium">{section.title}</span>
-                  <span className="mt-1 block text-xs leading-5 text-[var(--pq-text-faint)]">
-                    {section.description}
-                  </span>
-                </span>
-              </button>
-            ))}
-          </div>
+          <SettingsSidebarNav
+            sections={sections}
+            activeKey={activeSection}
+            onSelect={(key) => setSection(key as AppSettingsSectionKey)}
+          />
 
           <button
             type="button"
@@ -125,52 +116,60 @@ export function AppSettingsWindow() {
               closeSettings();
               emitOpenPreferences();
             }}
-            className="mt-4 shrink-0 rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-left text-xs leading-5 text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
+            className="mt-3 flex shrink-0 items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2.5 py-2 text-left text-xs font-medium text-[var(--pq-text-muted)] transition-colors duration-150 hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
           >
-            {l('阅读、翻译与模型设置…', 'Reading, translation & model settings…')}
+            <span className="min-w-0 truncate">
+              {l('阅读、翻译与模型设置', 'Reading, translation & models')}
+            </span>
+            <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--pq-text-faint)]" strokeWidth={1.8} />
           </button>
         </aside>
 
-        <section className="flex min-w-0 flex-1 flex-col">
-          <header className="flex items-center justify-between border-b border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-6 py-4">
-            <div>
-              <div className="text-sm font-semibold text-[var(--pq-text)]">
-                {sections.find((section) => section.key === activeSection)?.title}
-              </div>
-              <div className="mt-1 text-xs text-[var(--pq-text-muted)]">
-                {sections.find((section) => section.key === activeSection)?.description}
-              </div>
-            </div>
-            <button type="button" className="pq-button h-8 px-3 text-xs" onClick={closeSettings}>
-              {l('关闭', 'Close')}
-            </button>
-          </header>
+        <section className="flex min-w-0 flex-1 flex-col bg-[var(--pq-bg-primary)]">
+          <SettingsSectionHeader
+            title={activeSectionMeta?.title}
+            description={activeSectionMeta?.description}
+            closeLabel={l('关闭', 'Close')}
+            onClose={closeSettings}
+          />
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-            {activeSection === 'general' ? (
-              <div className="space-y-4">
-                <SettingsField
-                  label={l('界面语言', 'Interface language')}
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 pb-10">
+            <div className="mx-auto max-w-3xl space-y-6">
+              {activeSection === 'general' ? (
+                <SettingsGroup
+                  title={l('界面与语言', 'Interface & Language')}
                   description={l(
-                    '立即应用到所有工作区；写入主进程设置文档。',
-                    'Applies to every workspace and is stored in the main-process settings document.',
+                    '影响主界面、工具栏与设置窗口的显示语言。',
+                    'Controls display language across workspaces, toolbars, and settings.',
                   )}
                 >
-                  <SettingsSelect
-                    aria-label={l('界面语言', 'Interface language')}
-                    value={uiLanguage}
-                    onChange={(event) => changeLanguage(event.target.value)}
+                  <SettingsRow
+                    layout="inline"
+                    htmlFor="pq-app-settings-language"
+                    label={l('界面语言', 'Interface language')}
+                    description={l(
+                      '立即应用到所有工作区；写入主进程设置文档。',
+                      'Applies to every workspace and is stored in the main-process settings document.',
+                    )}
+                    controlClassName="sm:w-48"
                   >
-                    <option value="zh-CN">中文</option>
-                    <option value="en-US">English</option>
-                  </SettingsSelect>
-                </SettingsField>
-              </div>
-            ) : null}
+                    <SettingsSelect
+                      id="pq-app-settings-language"
+                      aria-label={l('界面语言', 'Interface language')}
+                      value={uiLanguage}
+                      onChange={(event) => changeLanguage(event.target.value)}
+                    >
+                      <option value="zh-CN">简体中文</option>
+                      <option value="en-US">English</option>
+                    </SettingsSelect>
+                  </SettingsRow>
+                </SettingsGroup>
+              ) : null}
 
-            <BackupTransferSection active={activeSection === 'backup'} l={l} />
-            <McpSettingsSection active={activeSection === 'mcp'} l={l} />
-            <UpdateSettingsSection active={activeSection === 'updates'} l={l} />
+              <BackupTransferSection active={activeSection === 'backup'} l={l} />
+              <McpSettingsSection active={activeSection === 'mcp'} l={l} />
+              <UpdateSettingsSection active={activeSection === 'updates'} l={l} />
+            </div>
           </div>
         </section>
       </div>

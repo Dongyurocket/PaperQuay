@@ -8,6 +8,7 @@ export type ReaderPreferencesLocalizer = SettingsLocalizer;
 
 export interface SettingsSectionDescriptor {
   key: string;
+  group?: string;
   title: string;
   description: string;
   icon: ReactNode;
