@@ -249,6 +249,9 @@ export function useReaderLibraryBatchActions({
                 extractDir: cachePaths?.directory,
                 mineruApiToken,
                 mineruApiBaseUrl: settings.mineruApiBaseUrl,
+                modelVersion: settings.mineruModelVersion,
+                language: settings.mineruLanguage,
+                ocrMode: settings.mineruOcrMode,
                 timeoutSecs: 900,
                 pollIntervalSecs: 5,
               });

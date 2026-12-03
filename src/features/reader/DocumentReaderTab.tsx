@@ -39,6 +39,7 @@ interface DocumentReaderTabCallbacks {
   onAttachTranslatedPdf?: (document: WorkspaceItem) => Promise<boolean>;
   onBridgeStateChange: (tabId: string, bridge: ReaderTabBridgeState | null) => void;
   onTranslationDisplayModeChange: (mode: TranslationDisplayMode) => void;
+  onReaderFontFamilyChange?: (fontFamily: ReaderSettings['readerFontFamily']) => void;
   onNotePaperClick?: (paperId: string) => void;
   onPendingNoteAnchorJumpHandled?: (requestId?: string) => void;
 }
@@ -69,7 +70,7 @@ interface DocumentReaderTabProps {
 
 function DocumentReaderTab(props: DocumentReaderTabProps) {
   const state = useReaderTabState(props);
-  const { activeBlockId, activeNoteId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, document, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryPreviewSummary, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onBridgeStateChange, onLibraryPreviewSync, onOpenPreferences, onOpenStandalonePdf, onPendingNoteAnchorJumpHandled, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfData, pdfHighlightSignal, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readerNoteEditorSourceId, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setActiveNoteId, setDistillPreview, setNotes, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, tabId, translationConfigured, translationTargetLanguageLabel, workspaceStage, zoteroLocalDataDir } = state;
+  const { activeBlockId, activeNoteId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, document, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryPreviewSummary, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onBridgeStateChange, onLibraryPreviewSync, onOpenPreferences, onOpenStandalonePdf, onPendingNoteAnchorJumpHandled, onReaderFontFamilyChange, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfData, pdfHighlightSignal, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readerNoteEditorSourceId, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setActiveNoteId, setDistillPreview, setNotes, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, tabId, translationConfigured, translationTargetLanguageLabel, workspaceStage, zoteroLocalDataDir } = state;
   const documentApi = useReaderDocument(state);
   const summaryApi = useReaderSummary(state, documentApi);
   const notesApi = useReaderNotes(state, documentApi);
@@ -248,6 +249,11 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           enablePdfReadingHeatmap={settings.enablePdfReadingHeatmap}
           softPageShadow={settings.softPageShadow}
           compactReading={settings.compactReading}
+          readerFontFamily={settings.readerFontFamily}
+          uiLanguage={settings.uiLanguage}
+          mineruModelVersion={settings.mineruModelVersion}
+          mineruLanguage={settings.mineruLanguage}
+          mineruOcrMode={settings.mineruOcrMode}
           showBlockMeta={settings.showBlockMeta}
           hidePageDecorationsInBlockView={settings.hidePageDecorationsInBlockView}
           leftPaneWidthRatio={leftPaneWidthRatio}
@@ -262,6 +268,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onAskBlockInQa={(block) => void handleAskAiAboutBlock(block)}
           onRetranslateBlock={(block) => void handleRetranslateBlock(block)}
           onTranslationDisplayModeChange={onTranslationDisplayModeChange}
+          onReaderFontFamilyChange={onReaderFontFamilyChange}
           onTextSelect={handleTextSelect}
           onOpenStandalonePdf={onOpenStandalonePdf}
           onGenerateTranslatedPdf={currentDocument.source === 'native-library' ? () => void handleGenerateTranslatedPdf() : undefined}
@@ -269,7 +276,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           attachTranslatedPdfBusy={attachTranslatedPdfBusy}
           onOpenMineruJson={() => void handleOpenMineruJson()}
           onCloudParse={() => void handleCloudParse()}
-          onForceReparse={() => void handleForceReparse()}
+          onForceReparse={(overrides) => void handleForceReparse(overrides)}
           onTranslateDocument={() => void handleTranslateDocument()}
           onCancelTranslateDocument={handleCancelDocumentTranslation}
           onOpenPreferences={onOpenPreferences}

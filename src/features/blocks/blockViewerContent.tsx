@@ -1,6 +1,8 @@
 import {
   AlertTriangle,
+  Check,
   Columns2,
+  Copy,
   Expand,
   ImageIcon,
   Languages,
@@ -32,6 +34,7 @@ import { renderListMarkdownContent } from '../../services/mineru';
 import type {
   PdfSource,
   PositionedMineruBlock,
+  ReaderFontFamily,
   RenderableMineruBlock,
   TranslationDisplayMode,
 } from '../../types/reader';
@@ -138,6 +141,10 @@ function EquationContentComponent({
 }) {
   const l = useLocaleText();
   const [showInlineCrop, setShowInlineCrop] = useState(false);
+  const [copiedLatex, setCopiedLatex] = useState(false);
+  const [hasRightOverflow, setHasRightOverflow] = useState(false);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const normalizedLatex = useMemo(() => {
     const mathFenceMatch = latex.trim().match(/^\$\$\s*([\s\S]*?)\s*\$\$$/);
     const rawLatex = mathFenceMatch?.[1] ?? latex;
@@ -151,6 +158,56 @@ function EquationContentComponent({
   );
 
   const hasValidBBox = Boolean(block && isValidBBox(block.bbox) && pdfSource);
+
+  useEffect(() => {
+    const element = scrollContainerRef.current;
+    if (!element) {
+      setHasRightOverflow(false);
+      return undefined;
+    }
+
+    const updateOverflow = () => {
+      setHasRightOverflow(element.scrollWidth - element.clientWidth - element.scrollLeft > 4);
+    };
+
+    updateOverflow();
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateOverflow) : null;
+    observer?.observe(element);
+    element.addEventListener('scroll', updateOverflow, { passive: true });
+
+    return () => {
+      observer?.disconnect();
+      element.removeEventListener('scroll', updateOverflow);
+    };
+  }, [renderedEquation.html, scale]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const handleCopyLatex = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    const contentToCopy = normalizedLatex || latex.trim();
+    if (!contentToCopy || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      return;
+    }
+
+    void navigator.clipboard.writeText(contentToCopy).then(() => {
+      setCopiedLatex(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedLatex(false);
+      }, 1600);
+    }).catch(() => undefined);
+  };
 
   const triggerCrop = () => {
     if (onToggleCrop) {
@@ -218,11 +275,41 @@ function EquationContentComponent({
 
   return (
     <div className="my-1 space-y-1.5">
-      <div
-        className="overflow-x-auto overflow-y-hidden rounded-xl bg-[var(--pq-surface-2)] px-3 py-2 text-[var(--pq-text)] [&_.katex-display]:my-0 [&_.katex]:text-[var(--pq-text)]"
-        style={{ fontSize: `${15 * scale}px` }}
-        dangerouslySetInnerHTML={{ __html: renderedEquation.html }}
-      />
+      <div className="group/eq relative rounded-xl bg-[var(--pq-surface-2)]">
+        <div
+          ref={scrollContainerRef}
+          className="overflow-x-auto overflow-y-hidden rounded-xl px-3.5 py-2.5 text-[var(--pq-text)] [&_.katex-display]:my-0 [&_.katex]:text-[var(--pq-text)]"
+          style={{ fontSize: `${15 * scale}px` }}
+          dangerouslySetInnerHTML={{ __html: renderedEquation.html }}
+        />
+        {hasRightOverflow ? (
+          <div aria-hidden="true" className="pq-equation-overflow-fade" />
+        ) : null}
+        <button
+          type="button"
+          onClick={handleCopyLatex}
+          className={cn(
+            'absolute bottom-1.5 right-2 z-10 inline-flex items-center gap-1 rounded-md border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm transition-opacity duration-150 hover:text-[var(--pq-text)]',
+            copiedLatex
+              ? 'opacity-100 text-[var(--pq-success)]'
+              : 'opacity-0 pointer-events-none group-hover/eq:opacity-100 group-hover/eq:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto',
+          )}
+          title={l('复制公式 LaTeX 源码', 'Copy formula LaTeX source')}
+          aria-label={l('复制 LaTeX', 'Copy LaTeX')}
+        >
+          {copiedLatex ? (
+            <>
+              <Check className="h-3 w-3" />
+              <span>{l('已复制', 'Copied')}</span>
+            </>
+          ) : (
+            <>
+              <Copy className="h-3 w-3" />
+              <span>{l('复制 LaTeX', 'Copy LaTeX')}</span>
+            </>
+          )}
+        </button>
+      </div>
       {renderedEquation.degraded ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-warning)]">
           <div className="flex min-w-0 items-center gap-1.5" title={renderedEquation.error}>
@@ -278,20 +365,27 @@ const EquationContent = memo(EquationContentComponent);
 function MarkdownContentComponent({
   markdown,
   scale,
+  compactMode = false,
+  readerFontFamily = 'sans',
 }: {
   markdown: string;
   scale: number;
+  compactMode?: boolean;
+  readerFontFamily?: ReaderFontFamily;
 }) {
   const normalizedMarkdown = useMemo(() => normalizeMarkdownMath(markdown), [markdown]);
   const rehypeKatexOptions = useMemo(() => createRehypeKatexOptions(), []);
   const bodyStyle = {
     fontSize: `${15 * scale}px`,
-    lineHeight: `${31 * scale}px`,
+    lineHeight: `${(compactMode ? 24.75 : 26.25) * scale}px`,
   };
 
   return (
     <ReactMarkdown
-      className="prose prose-slate max-w-none prose-headings:tracking-tight prose-a:text-[var(--pq-accent)] prose-strong:text-[var(--pq-text)] dark:prose-invert dark:prose-strong:text-[var(--pq-text)] [&_.katex]:text-[var(--pq-text)] dark:[&_.katex]:text-[var(--pq-text)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:border [&_pre]:border-[var(--pq-border)] [&_pre]:bg-[var(--pq-surface-2)] [&_pre]:p-3.5 [&_pre]:font-mono [&_pre]:text-[0.86em] [&_pre]:leading-relaxed [&_pre]:text-[var(--pq-text)] [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-inherit"
+      className={cn(
+        'prose prose-slate max-w-none prose-headings:tracking-tight prose-a:text-[var(--pq-accent)] prose-strong:text-[var(--pq-text)] dark:prose-invert dark:prose-strong:text-[var(--pq-text)] [&_.katex]:text-[var(--pq-text)] dark:[&_.katex]:text-[var(--pq-text)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:border [&_pre]:border-[var(--pq-border)] [&_pre]:bg-[var(--pq-surface-2)] [&_pre]:p-3.5 [&_pre]:font-mono [&_pre]:text-[0.86em] [&_pre]:leading-relaxed [&_pre]:text-[var(--pq-text)] [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-inherit',
+        readerFontFamily === 'serif' && 'pq-reader-serif',
+      )}
       remarkPlugins={[
         [remarkGfm, { singleTilde: false }],
         remarkMath,
@@ -313,7 +407,7 @@ function MarkdownContentComponent({
         ),
         p: ({ children }) => (
           <p
-            className="my-0 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden"
+            className="my-0 text-[var(--pq-reader-body)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden"
             style={bodyStyle}
           >
             {children}
@@ -321,7 +415,7 @@ function MarkdownContentComponent({
         ),
         ul: ({ children }) => (
           <ul
-            className="my-0 list-disc space-y-2 pl-6 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]"
+            className="my-0 list-disc space-y-1.5 pl-6 text-[var(--pq-reader-body)]"
             style={bodyStyle}
           >
             {children}
@@ -329,20 +423,20 @@ function MarkdownContentComponent({
         ),
         ol: ({ children }) => (
           <ol
-            className="my-0 list-decimal space-y-2 pl-6 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]"
+            className="my-0 list-decimal space-y-1.5 pl-6 text-[var(--pq-reader-body)]"
             style={bodyStyle}
           >
             {children}
           </ol>
         ),
         li: ({ children }) => (
-          <li className="text-[var(--pq-text-muted)]" style={bodyStyle}>
+          <li className="text-[var(--pq-reader-body)]" style={bodyStyle}>
             {children}
           </li>
         ),
         h1: ({ children }) => (
           <h1
-            className="my-0 font-bold tracking-tight text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            className="my-0 font-bold tracking-tight text-[var(--pq-text)]"
             style={{
               fontSize: `${26 * scale}px`,
               lineHeight: `${34 * scale}px`,
@@ -353,10 +447,10 @@ function MarkdownContentComponent({
         ),
         h2: ({ children }) => (
           <h2
-            className="my-0 border-b border-[var(--pq-border)]/70 pb-1.5 font-semibold tracking-tight text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            className="my-0 border-b border-[var(--pq-border)]/70 pb-1.5 font-semibold tracking-tight text-[var(--pq-text)]"
             style={{
               fontSize: `${21 * scale}px`,
-              lineHeight: `${30 * scale}px`,
+              lineHeight: `${29 * scale}px`,
             }}
           >
             {children}
@@ -364,10 +458,10 @@ function MarkdownContentComponent({
         ),
         h3: ({ children }) => (
           <h3
-            className="my-0 font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            className="my-0 font-semibold text-[var(--pq-text)]"
             style={{
               fontSize: `${17.5 * scale}px`,
-              lineHeight: `${26 * scale}px`,
+              lineHeight: `${25 * scale}px`,
             }}
           >
             {children}
@@ -375,10 +469,10 @@ function MarkdownContentComponent({
         ),
         h4: ({ children }) => (
           <h4
-            className="my-0 font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            className="my-0 font-semibold text-[var(--pq-text)]"
             style={{
               fontSize: `${15.5 * scale}px`,
-              lineHeight: `${24 * scale}px`,
+              lineHeight: `${23 * scale}px`,
             }}
           >
             {children}
@@ -386,7 +480,7 @@ function MarkdownContentComponent({
         ),
         blockquote: ({ children }) => (
           <blockquote
-            className="my-0 border-l-2 border-[var(--pq-border)] pl-4 italic text-[var(--pq-text-muted)] dark:border-[var(--pq-border)] dark:text-[var(--pq-text-muted)]"
+            className="my-0 border-l-2 border-[var(--pq-border)] pl-4 italic text-[var(--pq-text-muted)]"
             style={bodyStyle}
           >
             {children}
@@ -574,14 +668,12 @@ function TableContentComponent({
       {!showTranslatedOnly && (captionText || (hasRenderedTable && hasSnapshotAsset)) ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           {captionText ? (
-            <div
-              className="min-w-0 flex-1 font-medium text-[var(--pq-text)]"
-              style={{
-                fontSize: `${14 * scale}px`,
-                lineHeight: `${22 * scale}px`,
-              }}
-            >
-              {captionText}
+            <div className="min-w-0 flex-1 font-medium text-[var(--pq-text)] [&_p]:font-medium [&_p]:text-[var(--pq-text)]">
+              <MarkdownContent
+                markdown={captionText}
+                scale={Math.max(0.88, scale * 0.94)}
+                compactMode
+              />
             </div>
           ) : (
             <span className="text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
@@ -667,7 +759,7 @@ function TableContentComponent({
           ) : null}
 
           {showRenderedTable ? (
-            <div className="overflow-auto rounded-[16px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
+            <div className="mineru-table-scroll rounded-[16px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
               <div
                 className="mineru-table min-w-max p-4"
                 style={{ fontSize: `${14 * scale}px` }}
@@ -924,6 +1016,8 @@ function BlockPdfCropViewer({
   );
 }
 
+const WIDE_BLOCK_TYPES = new Set(['table', 'image', 'code', 'algorithm']);
+
 interface BlockItemProps {
   renderable: RenderableMineruBlock;
   active: boolean;
@@ -932,6 +1026,7 @@ interface BlockItemProps {
   scale: number;
   showBlockMeta: boolean;
   compactMode: boolean;
+  readerFontFamily?: ReaderFontFamily;
   translatedText?: string;
   translationDisplayMode: TranslationDisplayMode;
   customOverrideMarkdown?: string;
@@ -953,6 +1048,7 @@ function BlockItemComponent({
   scale,
   showBlockMeta,
   compactMode,
+  readerFontFamily = 'sans',
   translatedText,
   translationDisplayMode,
   customOverrideMarkdown,
@@ -1049,12 +1145,19 @@ function BlockItemComponent({
     }, 48);
   };
 
-  const metaScale = Math.min(scale, 1.1);
+  const isWideBlock = showPdfCrop || WIDE_BLOCK_TYPES.has(block.type);
+  const isContinuationBlock = Boolean(block.continuationOfBlockId) && !showPdfCrop;
+  const hasQaAction = Boolean(onAskBlockInQa && ['image', 'table', 'equation'].includes(block.type));
+  const hasCropAction = Boolean(pdfSource && isValidBBox(block.bbox));
+  const hasActionButtons = hasQaAction || Boolean(onOpenReparse) || hasCropAction;
+  const showFloatingMeta = Boolean(customOverrideMarkdown) || (active && showBlockMeta);
+  const keepActionsVisible = active || hovered || showPdfCrop;
 
   return (
     <div
       ref={(element) => registerRef(block.blockId, element)}
       data-block-id={block.blockId}
+      data-continuation-of={block.continuationOfBlockId}
       onPointerDown={(event) => {
         pointerStartRef.current = {
           x: event.clientX,
@@ -1064,8 +1167,10 @@ function BlockItemComponent({
       onClick={handleClick}
       onContextMenu={(event) => onContextMenu?.(block, event)}
       className={cn(
-        'group relative cursor-text select-text rounded-[18px] border border-transparent transition-all duration-200',
+        'group relative cursor-text select-text rounded-[18px] border border-transparent transition-[background-color,box-shadow,border-color] duration-200',
+        isWideBlock ? 'w-full' : 'mx-auto w-full max-w-[76ch]',
         compactMode ? 'px-3 py-2' : 'px-5 py-3',
+        isContinuationBlock && (compactMode ? '-mt-1 pt-1' : '-mt-1.5 pt-1.5'),
         active &&
           'bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-float)]',
         hovered && !active && 'bg-[var(--pq-surface-2)]',
@@ -1074,47 +1179,66 @@ function BlockItemComponent({
     >
       <div
         className={cn(
-          'absolute bottom-2 left-0 top-2 w-1 rounded-full bg-transparent transition-all duration-200',
+          'absolute bottom-2 left-0 top-2 w-1 rounded-full bg-transparent transition-colors duration-200',
           active && 'bg-[var(--pq-accent)]',
           hovered && !active && 'bg-[var(--pq-surface-3)]',
         )}
       />
 
-      {((active && showBlockMeta) || ((active || hovered || showPdfCrop) && ((pdfSource && isValidBBox(block.bbox)) || Boolean(onOpenReparse) || Boolean(onAskBlockInQa && ['image', 'table', 'equation'].includes(block.type))))) ? (
+      {showFloatingMeta ? (
         <div
-          className="mb-3 flex items-center justify-between text-[var(--pq-accent)]"
-          style={{
-            fontSize: `${11 * metaScale}px`,
-            lineHeight: `${16 * metaScale}px`,
-          }}
+          data-block-meta-badge
+          className="pointer-events-none absolute -top-2.5 left-3 z-10 flex items-center gap-1.5 rounded-full border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[10px] leading-tight text-[var(--pq-accent)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm"
         >
-          <div className="flex items-center gap-2">
-            <span className="font-semibold uppercase tracking-[0.18em]">{block.type}</span>
-            <span>
-              {l(
-                `第 ${block.pageIndex + 1} 页 · 块 ${block.blockIndex + 1}`,
-                `Page ${block.pageIndex + 1} · Block ${block.blockIndex + 1}`,
-              )}
-            </span>
-            {customOverrideMarkdown ? (
-              <span className="inline-flex items-center gap-0.5 rounded-full bg-[var(--pq-success-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-success)] ">
-                <Pencil className="h-2.5 w-2.5" />
-                {l('已编辑', 'Edited')}
+          {active && showBlockMeta ? (
+            <>
+              <span className="font-semibold uppercase tracking-[0.14em]">{block.type}</span>
+              <span className="text-[var(--pq-text-muted)]">
+                {l(
+                  `P${block.pageIndex + 1} · #${block.blockIndex + 1}`,
+                  `P${block.pageIndex + 1} · #${block.blockIndex + 1}`,
+                )}
               </span>
-            ) : null}
-          </div>
-          <div className="flex items-center gap-1.5">
-            {onAskBlockInQa && ['image', 'table', 'equation'].includes(block.type) ? (
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onAskBlockInQa(block);
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[color-mix(in_srgb,var(--pq-accent)_40%,transparent)] bg-[var(--pq-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] shadow-xs transition-all hover:bg-[var(--pq-accent-bg-hover)]"
-                title={l('向 AI 提问此图/表/公式（自动裁剪并附带块内容）', 'Ask AI about this figure/table/equation')}
-              >
-                <MessageSquare className="h-3 w-3" />
+            </>
+          ) : null}
+          {customOverrideMarkdown ? (
+            <span className="inline-flex items-center gap-0.5 font-medium text-[var(--pq-success)]">
+              <Pencil className="h-2.5 w-2.5" />
+              {l('已编辑', 'Edited')}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {hasActionButtons ? (
+        <div
+          data-block-action-bar
+          className={cn(
+            'absolute -top-3 right-2.5 z-20 flex items-center gap-1 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-1.5 py-0.5 shadow-[var(--pq-shadow-soft)] backdrop-blur-sm transition-opacity duration-150',
+            keepActionsVisible
+              ? 'pointer-events-auto opacity-100'
+              : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100',
+          )}
+        >
+          {hasQaAction && onAskBlockInQa ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onAskBlockInQa(block);
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)] bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition-colors hover:bg-[var(--pq-accent-bg-hover)]"
+              title={l('向 AI 提问此图/表/公式（自动裁剪并附带块内容）', 'Ask AI about this figure/table/equation')}
+              aria-label={
+                block.type === 'image'
+                  ? l('问 AI 此图', 'Ask AI: Fig')
+                  : block.type === 'table'
+                    ? l('问 AI 此表', 'Ask AI: Table')
+                    : l('问 AI 此式', 'Ask AI: Eq')
+              }
+            >
+              <MessageSquare className="h-3 w-3" />
+              {!compactMode ? (
                 <span>
                   {block.type === 'image'
                     ? l('问 AI 此图', 'Ask AI: Fig')
@@ -1122,60 +1246,65 @@ function BlockItemComponent({
                       ? l('问 AI 此表', 'Ask AI: Table')
                       : l('问 AI 此式', 'Ask AI: Eq')}
                 </span>
-              </button>
-            ) : null}
-            {onOpenReparse ? (
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onOpenReparse(block, 'manual');
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] shadow-xs transition-all hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
-                title={l('手动编辑或删除此块的识别结果', 'Edit or delete this recognized block')}
-              >
-                <Pencil className="h-3 w-3" />
-                <span>{l('编辑', 'Edit')}</span>
-              </button>
-            ) : null}
-            {onOpenReparse ? (
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onOpenReparse(block, 'ai');
-                }}
-                className="inline-flex items-center gap-1 rounded-lg border border-[color-mix(in_srgb,var(--pq-accent)_40%,transparent)] bg-[var(--pq-accent-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] shadow-xs transition-all hover:bg-[var(--pq-accent-bg)] "
-                title={l('使用 AI 大模型重新识别和修复此区块', 'Re-parse and format this block with AI')}
-              >
-                <Sparkles className="h-3 w-3 text-[var(--pq-accent)] " />
-                <span>{l('AI 重析', 'AI Re-parse')}</span>
-              </button>
-            ) : null}
-            {pdfSource && isValidBBox(block.bbox) ? (
-              <button
-                type="button"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onTogglePdfCrop?.();
-                }}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-0.5 text-[11px] font-medium transition-all',
-                  showPdfCrop
-                    ? 'bg-[var(--pq-accent-button-bg)] text-[var(--pq-accent-button-text)] shadow-sm hover:bg-[var(--pq-accent-button-bg-hover)]'
-                    : 'border border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] shadow-xs hover:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] hover:bg-[var(--pq-accent-bg)] hover:text-[var(--pq-accent)]',
-                )}
-                title={
-                  showPdfCrop
-                    ? l('返回识别排版文本', 'Switch to parsed text')
-                    : l('切换为原 PDF 切片', 'View original PDF crop')
-                }
-              >
-                <Scan className="h-3.5 w-3.5" strokeWidth={2} />
+              ) : null}
+            </button>
+          ) : null}
+          {onOpenReparse ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenReparse(block, 'manual');
+              }}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] transition-colors hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
+              title={l('手动编辑或删除此块的识别结果', 'Edit or delete this recognized block')}
+              aria-label={l('编辑', 'Edit')}
+            >
+              <Pencil className="h-3 w-3" />
+              {!compactMode ? <span>{l('编辑', 'Edit')}</span> : null}
+            </button>
+          ) : null}
+          {onOpenReparse ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenReparse(block, 'ai');
+              }}
+              className="inline-flex items-center gap-1 rounded-md bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition-colors hover:bg-[var(--pq-accent-bg-hover)]"
+              title={l('使用 AI 大模型重新识别和修复此区块', 'Re-parse and format this block with AI')}
+              aria-label={l('AI 重析', 'AI Re-parse')}
+            >
+              <Sparkles className="h-3 w-3 text-[var(--pq-accent)]" />
+              {!compactMode ? <span>{l('AI 重析', 'AI Re-parse')}</span> : null}
+            </button>
+          ) : null}
+          {hasCropAction ? (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                onTogglePdfCrop?.();
+              }}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors',
+                showPdfCrop
+                  ? 'bg-[var(--pq-accent-button-bg)] text-[var(--pq-accent-button-text)] hover:bg-[var(--pq-accent-button-bg-hover)]'
+                  : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-accent-bg)] hover:text-[var(--pq-accent)]',
+              )}
+              title={
+                showPdfCrop
+                  ? l('返回识别排版文本', 'Switch to parsed text')
+                  : l('切换为原 PDF 切片', 'View original PDF crop')
+              }
+              aria-label={showPdfCrop ? l('显示排版', 'Show Parsed') : l('原 PDF 切片', 'PDF Crop')}
+            >
+              <Scan className="h-3.5 w-3.5" strokeWidth={2} />
+              {!compactMode ? (
                 <span>{showPdfCrop ? l('显示排版', 'Show Parsed') : l('原 PDF 切片', 'PDF Crop')}</span>
-              </button>
-            ) : null}
-          </div>
+              ) : null}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -1188,13 +1317,23 @@ function BlockItemComponent({
         />
       ) : customOverrideMarkdown ? (
         <>
-          <MarkdownContent markdown={effectiveMarkdown} scale={scale} />
+          <MarkdownContent
+            markdown={effectiveMarkdown}
+            scale={scale}
+            compactMode={compactMode}
+            readerFontFamily={readerFontFamily}
+          />
           {showBilingual && translatedText ? (
             <div className="mt-4 rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 dark:border-white/10 dark:bg-[var(--pq-surface-1)]">
               <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold text-[var(--pq-accent)]">
                 <Languages className="h-3.5 w-3.5" />{l('译文（基于原始识别）', 'Translation (original OCR)')}
               </div>
-              <MarkdownContent markdown={translatedText} scale={scale} />
+              <MarkdownContent
+                markdown={translatedText}
+                scale={scale}
+                compactMode={compactMode}
+                readerFontFamily={readerFontFamily}
+              />
             </div>
           ) : null}
         </>
@@ -1208,6 +1347,8 @@ function BlockItemComponent({
                   `## ${effectivePlainText || l('未命名标题', 'Untitled Heading')}`
                 }
                 scale={scale}
+                compactMode={compactMode}
+                readerFontFamily={readerFontFamily}
               />
             </div>
           ) : null}
@@ -1260,7 +1401,12 @@ function BlockItemComponent({
                   scale={scale}
                 />
               ) : (
-                <MarkdownContent markdown={displayMarkdown} scale={scale} />
+                <MarkdownContent
+                  markdown={displayMarkdown}
+                  scale={scale}
+                  compactMode={compactMode}
+                  readerFontFamily={readerFontFamily}
+                />
               )}
 
               {showBilingual && translatedText && block.type !== 'equation' ? (
@@ -1269,7 +1415,12 @@ function BlockItemComponent({
                     <Languages className="h-3.5 w-3.5" strokeWidth={1.9} />
                     {l('译文', 'Translation')}
                   </div>
-                  <MarkdownContent markdown={displayTranslatedMarkdown || ''} scale={scale} />
+                  <MarkdownContent
+                    markdown={displayTranslatedMarkdown || ''}
+                    scale={scale}
+                    compactMode={compactMode}
+                    readerFontFamily={readerFontFamily}
+                  />
                 </div>
               ) : null}
             </>
@@ -1290,6 +1441,7 @@ function areBlockItemPropsEqual(previous: BlockItemProps, next: BlockItemProps) 
     previous.scale === next.scale &&
     previous.showBlockMeta === next.showBlockMeta &&
     previous.compactMode === next.compactMode &&
+    previous.readerFontFamily === next.readerFontFamily &&
     previous.translatedText === next.translatedText &&
     previous.translationDisplayMode === next.translationDisplayMode &&
     previous.pdfSource === next.pdfSource &&

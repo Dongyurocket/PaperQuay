@@ -211,6 +211,7 @@ const readingStageBundlePromise = build({
       readerWorkspaceOverview: 'export function ReaderWorkspaceOverview() {}',
       readerWorkspaceHeader: 'export function ReaderWorkspaceHeader() {}',
       readerWorkspaceOverlays: 'export function FloatingAssistantPanel() {} export function SelectionQuickActions() {}',
+      MineruReparseDialog: 'export function MineruReparseDialog() {}',
       uiLanguage: 'export const useLocaleText = () => (zh) => zh;',
       'lucide-react': 'export function Minimize2() {}',
     };

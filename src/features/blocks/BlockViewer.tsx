@@ -17,6 +17,7 @@ import {
   Scan,
   Sparkles,
   Trash2,
+  Type,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -41,6 +42,7 @@ import type { BlockReparseOverrideApi } from '../../services/blockReparseOverrid
 import type {
   PdfSource,
   PositionedMineruBlock,
+  ReaderFontFamily,
   TextSelectionPayload,
   TranslationDisplayMode,
   TranslationMap,
@@ -62,6 +64,7 @@ import {
   BLOCK_WINDOW_OVERSCAN,
   BLOCK_WINDOW_VIEWPORT_FALLBACK_PX,
   estimateBlockHeight,
+  resolveBlockListScrollTransition,
 } from './blockViewerWindow';
 
 interface BlockViewerProps {
@@ -76,6 +79,8 @@ interface BlockViewerProps {
   scrollSignal: number;
   compactMode: boolean;
   showBlockMeta: boolean;
+  readerFontFamily?: ReaderFontFamily;
+  onReaderFontFamilyChange?: (fontFamily: ReaderFontFamily) => void;
   hidePageDecorations?: boolean;
   hideToolbar?: boolean;
   smoothScroll: boolean;
@@ -96,6 +101,26 @@ interface BlockViewerProps {
 const CONTENT_MIN_SCALE = 0.85;
 const CONTENT_MAX_SCALE = 1.45;
 const CONTENT_SCALE_STEP = 0.05;
+const BLOCK_ESTIMATE_TEXT_CACHE = new WeakMap<PositionedMineruBlock, string>();
+
+function getEstimatedBlockPlainText(
+  block: PositionedMineruBlock,
+  overrideMarkdown?: string,
+): string | undefined {
+  if (overrideMarkdown?.trim()) {
+    return overrideMarkdown;
+  }
+  if (block.type === 'image' || block.type === 'table' || block.type === 'equation') {
+    return undefined;
+  }
+  const cached = BLOCK_ESTIMATE_TEXT_CACHE.get(block);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const extracted = extractTextFromMineruBlock(block);
+  BLOCK_ESTIMATE_TEXT_CACHE.set(block, extracted);
+  return extracted;
+}
 
 function hasActiveTextSelection() {
   const selection = window.getSelection();
@@ -212,6 +237,8 @@ function BlockViewer({
   scrollSignal,
   compactMode,
   showBlockMeta,
+  readerFontFamily = 'sans',
+  onReaderFontFamilyChange,
   hidePageDecorations = false,
   hideToolbar = false,
   smoothScroll,
@@ -264,11 +291,17 @@ function BlockViewer({
         }
 
         return (
-          estimateBlockHeight(block, {
-            scale: 1,
-            compactMode,
-            bilingual: translationDisplayMode === 'bilingual',
-          }) + BLOCK_ITEM_GAP_PX
+          estimateBlockHeight(
+            {
+              type: block.type,
+              plainText: getEstimatedBlockPlainText(block, blockOverrides[block.blockId]),
+            },
+            {
+              scale: 1,
+              compactMode,
+              bilingual: translationDisplayMode === 'bilingual',
+            },
+          ) + BLOCK_ITEM_GAP_PX
         );
       },
       scrollOffset: 0,
@@ -291,6 +324,8 @@ function BlockViewer({
   const itemResizeObserverRef = useRef<ResizeObserver | null>(null);
   const windowRafRef = useRef(0);
   const visibleBlocksIdentityRef = useRef(visibleBlocks);
+  const documentKeyRef = useRef(mineruPath);
+  const lastScrolledRequestRef = useRef<string | null>(null);
   const lastSelectionRef = useRef<{ text: string; emittedAt: number } | null>(null);
   const selectionStartedInsideRef = useRef(false);
   const selectionCommitTimerRef = useRef<number | null>(null);
@@ -431,12 +466,14 @@ function BlockViewer({
   const bilingualReading = translationDisplayMode === 'bilingual';
   const windowParamsRef = useRef({
     visibleBlocks,
+    blockOverrides,
     contentScale,
     compactMode,
     bilingual: bilingualReading,
   });
   windowParamsRef.current = {
     visibleBlocks,
+    blockOverrides,
     contentScale,
     compactMode,
     bilingual: bilingualReading,
@@ -453,11 +490,17 @@ function BlockViewer({
     const measured = heightMapRef.current[block.blockId];
     const content =
       measured ??
-      estimateBlockHeight(block, {
-        scale: params.contentScale,
-        compactMode: params.compactMode,
-        bilingual: params.bilingual,
-      });
+      estimateBlockHeight(
+        {
+          type: block.type,
+          plainText: getEstimatedBlockPlainText(block, params.blockOverrides[block.blockId]),
+        },
+        {
+          scale: params.contentScale,
+          compactMode: params.compactMode,
+          bilingual: params.bilingual,
+        },
+      );
 
     return content + (index < params.visibleBlocks.length - 1 ? BLOCK_ITEM_GAP_PX : 0);
   }, []);
@@ -487,18 +530,57 @@ function BlockViewer({
   }, [updateListWindow]);
 
   useLayoutEffect(() => {
-    if (visibleBlocksIdentityRef.current !== visibleBlocks) {
-      heightMapRef.current = {};
-      blockRefs.current = {};
+    const documentChanged = documentKeyRef.current !== mineruPath;
+    const blocksChanged = visibleBlocksIdentityRef.current !== visibleBlocks;
+
+    if (documentChanged || blocksChanged) {
+      const scroller = listRef.current;
+      const transition = resolveBlockListScrollTransition({
+        previousDocumentKey: documentKeyRef.current,
+        nextDocumentKey: mineruPath,
+        previousBlocks: visibleBlocksIdentityRef.current,
+        nextBlocks: visibleBlocks,
+        currentScrollTop: scroller?.scrollTop ?? 0,
+        heightMap: heightMapRef.current,
+        estimateHeight: (block) =>
+          estimateBlockHeight(
+            {
+              type: block.type,
+              plainText: getEstimatedBlockPlainText(block, blockOverrides[block.blockId]),
+            },
+            {
+              scale: contentScale,
+              compactMode,
+              bilingual: bilingualReading,
+            },
+          ),
+      });
+
+      heightMapRef.current = transition.nextHeightMap;
+      if (transition.reset) {
+        blockRefs.current = {};
+        lastScrolledRequestRef.current = null;
+      }
+      documentKeyRef.current = mineruPath;
       visibleBlocksIdentityRef.current = visibleBlocks;
 
-      if (listRef.current) {
-        listRef.current.scrollTop = 0;
+      if (scroller && Math.abs(scroller.scrollTop - transition.nextScrollTop) > 0.5) {
+        scroller.scrollTop = transition.nextScrollTop;
       }
     }
 
     updateListWindow();
-  }, [compactMode, contentScale, translationDisplayMode, updateListWindow, visibleBlocks]);
+  }, [
+    bilingualReading,
+    blockOverrides,
+    compactMode,
+    contentScale,
+    mineruPath,
+    readerFontFamily,
+    translationDisplayMode,
+    updateListWindow,
+    visibleBlocks,
+  ]);
 
   useEffect(() => {
     const observer = new ResizeObserver((entries) => {
@@ -537,11 +619,20 @@ function BlockViewer({
         const previous = heightMapRef.current[blockId];
         const oldContent =
           previous ??
-          estimateBlockHeight(measuredBlock, {
-            scale: windowParamsRef.current.contentScale,
-            compactMode: windowParamsRef.current.compactMode,
-            bilingual: windowParamsRef.current.bilingual,
-          });
+          estimateBlockHeight(
+            {
+              type: measuredBlock.type,
+              plainText: getEstimatedBlockPlainText(
+                measuredBlock,
+                windowParamsRef.current.blockOverrides[measuredBlock.blockId],
+              ),
+            },
+            {
+              scale: windowParamsRef.current.contentScale,
+              compactMode: windowParamsRef.current.compactMode,
+              bilingual: windowParamsRef.current.bilingual,
+            },
+          );
 
         if (previous != null && Math.abs(previous - nextHeight) < 0.5) {
           continue;
@@ -858,6 +949,16 @@ function BlockViewer({
 
   useLayoutEffect(() => {
     if (!active || !activeBlockId) {
+      if (!activeBlockId) {
+        lastScrolledRequestRef.current = null;
+      }
+      return undefined;
+    }
+
+    // 同一 (activeBlockId, scrollSignal) 仅定位一次：隐藏页眉或删除块导致
+    // visibleBlocks.length 变化时，绝不能把用户拽回很久之前点击过的 activeBlockId。
+    const scrollRequestKey = `${mineruPath}::${activeBlockId}::${scrollSignal}`;
+    if (lastScrolledRequestRef.current === scrollRequestKey) {
       return undefined;
     }
 
@@ -867,6 +968,8 @@ function BlockViewer({
     if (index < 0) {
       return undefined;
     }
+
+    lastScrolledRequestRef.current = scrollRequestKey;
 
     const scroller = listRef.current;
 
@@ -923,7 +1026,7 @@ function BlockViewer({
       }
       window.clearTimeout(timer);
     };
-  }, [active, activeBlockId, getItemSize, scrollSignal, smoothScroll, updateListWindow, visibleBlocks.length]);
+  }, [active, activeBlockId, getItemSize, mineruPath, scrollSignal, smoothScroll, updateListWindow, visibleBlocks.length]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -1078,6 +1181,33 @@ function BlockViewer({
               })}
             </div>
 
+            {onReaderFontFamilyChange ? (
+              <button
+                type="button"
+                onClick={() =>
+                  onReaderFontFamilyChange(readerFontFamily === 'serif' ? 'sans' : 'serif')
+                }
+                title={l(
+                  '切换阅读字体（无衬线 / 学术衬线）',
+                  'Switch reading font (Sans / Academic Serif)',
+                )}
+                aria-label={l('切换阅读字体', 'Switch reading font')}
+                className={cn(
+                  'inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 text-[11px] font-medium transition-colors',
+                  readerFontFamily === 'serif'
+                    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]'
+                    : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                )}
+              >
+                <Type className="h-3.5 w-3.5" strokeWidth={1.9} />
+                <span>
+                  {readerFontFamily === 'serif'
+                    ? l('衬线', 'Serif')
+                    : l('无衬线', 'Sans')}
+                </span>
+              </button>
+            ) : null}
+
             <div className="flex shrink-0 items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1 text-[11px] text-[var(--pq-text-muted)]">
               <IconButton
                 size="sm"
@@ -1128,6 +1258,7 @@ function BlockViewer({
                   scale={contentScale}
                   showBlockMeta={showBlockMeta}
                   compactMode={compactMode}
+                  readerFontFamily={readerFontFamily}
                   translatedText={translations[renderable.block.blockId]}
                   translationDisplayMode={translationDisplayMode}
                   customOverrideMarkdown={blockOverrides[renderable.block.blockId]}

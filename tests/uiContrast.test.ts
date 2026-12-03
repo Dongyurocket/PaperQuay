@@ -238,3 +238,20 @@ test('graph node labels use opaque 6-digit hex with >=4.5:1 in both themes', () 
     assert.ok(ratio >= 4.5, `${theme} graph label contrast must reach 4.5:1, got ${ratio.toFixed(2)}:1`);
   }
 });
+
+test('reader body text token (--pq-reader-body) achieves >=7:1 AAA contrast on reading surfaces in both themes', () => {
+  for (const [theme, tokens, resolve] of [
+    ['light', lightTokens, resolveLight],
+    ['dark', darkTokens, resolveDark],
+  ] as const) {
+    for (const surface of ['--pq-bg-primary', '--pq-surface-1'] as const) {
+      const bg = tokenColor(tokens, resolve, surface);
+      const fg = composite(tokenColor(tokens, resolve, '--pq-reader-body'), bg);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 7.0,
+        `${theme} --pq-reader-body vs ${surface} must reach >=7:1 AAA, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+});

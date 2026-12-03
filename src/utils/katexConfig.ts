@@ -85,9 +85,9 @@ function convertEqnarrayToAligned(latex: string): string {
   return latex.replace(
     /\\begin\{eqnarray\*?\}([\s\S]*?)\\end\{eqnarray\*?\}/g,
     (_full, body: string) => {
-      // eqnarray 常使用 3 列 `lhs & = & rhs`，转为 aligned 的 2 列 `lhs &= rhs`
+      // eqnarray 常使用 3 列 `lhs & = & rhs` 或续行 `& + & rhs`，转为 aligned 的 2 列
       const normalizedBody = body.replace(
-        /&\s*([=<>≤≥≈]|\\(?:leq|geq|neq|approx|equiv|sim|simeq|propto|in|notin|subset|subseteq|to|rightarrow|Rightarrow))\s*&/g,
+        /&\s*([=<>+\-≤≥≈]|\\(?:leq|geq|neq|approx|equiv|sim|simeq|propto|in|notin|subset|subseteq|to|rightarrow|Rightarrow|pm|mp|times|cdot))\s*&/g,
         '&$1 ',
       );
       return `\\begin{aligned}${normalizedBody}\\end{aligned}`;

@@ -45,6 +45,7 @@ import { ATTACHMENT_KIND_TRANSLATED_PDF } from '../../utils/libraryPaper';
 import type {
   RagStorageStats,
   DocumentChatSession,
+  ReaderFontFamily,
   TranslationDisplayMode,
   WorkspaceItem,
 } from '../../types/reader';
@@ -798,6 +799,11 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     [updateSetting],
   );
 
+  const handleReaderFontFamilyChange = useCallback(
+    (fontFamily: ReaderFontFamily) => updateSetting('readerFontFamily', fontFamily),
+    [updateSetting],
+  );
+
   const translationTargetLanguageLabel = useMemo(
     () => resolveLanguageLabel(settings.uiLanguage, settings.translationTargetLanguage),
     [settings.translationTargetLanguage, settings.uiLanguage],
@@ -1304,6 +1310,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                       onAttachTranslatedPdf: handleReaderAttachTranslatedPdf,
                       onBridgeStateChange: handleBridgeStateChange,
                       onTranslationDisplayModeChange: handleReaderTranslationDisplayModeChange,
+                      onReaderFontFamilyChange: handleReaderFontFamilyChange,
                       onNotePaperClick: handleNotePaperClick,
                       onPendingNoteAnchorJumpHandled: handlePendingNoteAnchorJumpHandled,
                     }}

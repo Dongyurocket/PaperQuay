@@ -47,6 +47,19 @@ export function pickLocaleText<T>(locale: UiLanguage, zh: T, en: T): T {
   return locale === 'en-US' ? en : zh;
 }
 
+export function buildMineruLanguageOptions(locale: UiLanguage) {
+  return [
+    { value: 'auto', label: pickLocaleText(locale, '自动检测（结合 PDF 首页文本）', 'Auto Detect (PDF Page 1)') },
+    { value: 'ch', label: pickLocaleText(locale, '中英混合 (ch)', 'Chinese & English (ch)') },
+    { value: 'en', label: pickLocaleText(locale, '英文 (en)', 'English (en)') },
+    { value: 'japan', label: pickLocaleText(locale, '日文 (japan)', 'Japanese (japan)') },
+    { value: 'korean', label: pickLocaleText(locale, '韩文 (korean)', 'Korean (korean)') },
+    { value: 'french', label: pickLocaleText(locale, '法文 (french)', 'French (french)') },
+    { value: 'german', label: pickLocaleText(locale, '德文 (german)', 'German (german)') },
+    { value: 'latin', label: pickLocaleText(locale, '拉丁语系 (latin)', 'Latin Script (latin)') },
+  ];
+}
+
 export function buildLanguageOptions(locale: UiLanguage) {
   return [
     { value: 'auto', label: pickLocaleText(locale, '自动识别', 'Auto Detect') },
@@ -281,10 +294,14 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   autoTranslateSelection: false,
   smoothScroll: true,
   compactReading: false,
+  readerFontFamily: 'sans',
   showBlockMeta: true,
   hidePageDecorationsInBlockView: false,
   softPageShadow: true,
   mineruApiBaseUrl: '',
+  mineruModelVersion: 'vlm',
+  mineruLanguage: 'auto',
+  mineruOcrMode: 'auto',
   mineruCacheDir: '',
   remotePdfDownloadDir: '',
   translationBatchSize: 10,
@@ -942,7 +959,14 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
     enableSelectionTranslation: merged.enableSelectionTranslation !== false,
     highlightSelectionTranslation: merged.highlightSelectionTranslation !== false,
     enablePdfParagraphTranslationPopover: merged.enablePdfParagraphTranslationPopover !== false,
+    readerFontFamily: merged.readerFontFamily === 'serif' ? 'serif' : 'sans',
     mineruApiBaseUrl: merged.mineruApiBaseUrl?.trim() ?? '',
+    mineruModelVersion: merged.mineruModelVersion === 'pipeline' ? 'pipeline' : 'vlm',
+    mineruLanguage:
+      typeof merged.mineruLanguage === 'string' && merged.mineruLanguage.trim()
+        ? merged.mineruLanguage.trim()
+        : 'auto',
+    mineruOcrMode: merged.mineruOcrMode === 'force' ? 'force' : 'auto',
     translationBatchSize: clampTranslationBatchSize(merged.translationBatchSize),
     translationConcurrency: clampTranslationConcurrency(merged.translationConcurrency),
     translationRequestsPerMinute: clampTranslationRequestsPerMinute(

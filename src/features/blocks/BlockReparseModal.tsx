@@ -81,7 +81,7 @@ export function BlockReparseModal({
       return;
     }
     setCrop({ status: 'loading' });
-    void getPdfBlockCropDataUrl(pdfSource, block).then((dataUrl) => {
+    void getPdfBlockCropDataUrl(pdfSource, block, { mode: 'ai' }).then((dataUrl) => {
       if (!disposed) setCrop(dataUrl ? { status: 'ready', dataUrl } : { status: 'unavailable' });
     }).catch(() => {
       if (!disposed) setCrop({ status: 'unavailable' });

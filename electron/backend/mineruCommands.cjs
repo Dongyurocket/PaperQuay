@@ -97,6 +97,67 @@ const DEFAULT_MINERU_POLL_MAX_RETRIES = 5;
 const DEFAULT_MINERU_POLL_RETRY_BASE_MS = 1_500;
 const MAX_MINERU_POLL_RETRY_DELAY_MS = 30_000;
 
+const MAX_CLOUD_PAGES_PER_BATCH = 200;
+const DEFAULT_SPLIT_CHUNK_PAGES = 150;
+const MAX_CLOUD_FILE_SIZE_BYTES = 200 * 1024 * 1024; // 200 MB
+const TARGET_SPLIT_FILE_SIZE_BYTES = 180 * 1024 * 1024; // 180 MB 安全余量
+
+function isOfficialMineruCloudEndpoint(value) {
+  const raw = normalizeEndpoint(value);
+  if (!raw) return true;
+
+  let parsed;
+  let officialHost = '';
+  try {
+    parsed = new URL(raw);
+    officialHost = new URL(MINERU_API_BASE).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+
+  return Boolean(officialHost && parsed.hostname.toLowerCase() === officialHost);
+}
+
+/**
+ * 仅官方云端触发 >200 页或 >200 MB 自动拆分；本地/局域网自建服务不强行拆分。
+ * 文件体积超限时，按估算每页体积计算每卷安全页数。
+ */
+function planMineruCloudSplits({
+  totalPageCount,
+  fileSizeBytes = 0,
+  isOfficialCloud = true,
+  maxPagesPerBatch = MAX_CLOUD_PAGES_PER_BATCH,
+  maxFileSizeBytes = MAX_CLOUD_FILE_SIZE_BYTES,
+  defaultSplitChunkPages = DEFAULT_SPLIT_CHUNK_PAGES,
+  targetSplitFileSizeBytes = TARGET_SPLIT_FILE_SIZE_BYTES,
+}) {
+  if (!isOfficialCloud) {
+    return null;
+  }
+  const safePages = Math.max(0, Math.floor(Number(totalPageCount) || 0));
+  const safeSize = Math.max(0, Number(fileSizeBytes) || 0);
+  const exceedsPages = safePages > maxPagesPerBatch;
+  const exceedsSize = safeSize > maxFileSizeBytes;
+
+  if (!exceedsPages && !exceedsSize) {
+    return null;
+  }
+
+  if (safePages <= 1) {
+    // 单页本身已超过 200 MB 无法继续按页拆分，由调用方给出清晰错误
+    return exceedsSize ? [] : null;
+  }
+
+  let pagesPerPart = Math.max(1, Math.floor(defaultSplitChunkPages));
+  if (exceedsSize) {
+    const bytesPerPage = safeSize / safePages;
+    const sizeSafePages = Math.max(1, Math.floor(targetSplitFileSizeBytes / Math.max(bytesPerPage, 1)));
+    pagesPerPart = Math.min(pagesPerPart, sizeSafePages);
+  }
+
+  return planPdfSplits(safePages, pagesPerPart);
+}
+
 function maskToken(token) {
   if (!token || token.length < 8) return '***';
   return `${token.slice(0, 4)}...${token.slice(-4)}`;
@@ -372,7 +433,7 @@ function createMineruCommands(context) {
       const dataId = `paper_reader_${now()}`;
       const fallbackExtractName = `${safeFileName(path.basename(fileName, '.pdf'))}-${hashBytes(Buffer.from(dataId)).slice(0, 8)}`;
 
-      // 1. 读取页数，判断是否需要自动拆分
+      // 1. 读取页数与文件体积，仅官方云端判断是否触发 >200 页或 >200 MB 自动拆分
       let totalPageCount = 0;
       try {
         totalPageCount = await getPdfPageCount(pdfPath);
@@ -380,17 +441,43 @@ function createMineruCommands(context) {
         console.warn(`[MinerU] Failed to read page count for ${fileName}:`, err);
       }
 
+      let fileSizeBytes = 0;
+      try {
+        const stat = await fsp.stat(pdfPath);
+        fileSizeBytes = stat.size;
+      } catch {}
+
+      const isOfficialCloud = isOfficialMineruCloudEndpoint(apiBaseUrl);
       const maxPagesPerBatch =
         typeof options.maxPagesPerBatch === 'number' && options.maxPagesPerBatch > 0
           ? Math.floor(options.maxPagesPerBatch)
-          : 200;
+          : MAX_CLOUD_PAGES_PER_BATCH;
+      const maxFileSizeBytes =
+        typeof options.maxFileSizeBytes === 'number' && options.maxFileSizeBytes > 0
+          ? Math.floor(options.maxFileSizeBytes)
+          : MAX_CLOUD_FILE_SIZE_BYTES;
       const splitChunkPages =
         typeof options.splitChunkPages === 'number' && options.splitChunkPages > 0
           ? Math.floor(options.splitChunkPages)
-          : 150;
+          : DEFAULT_SPLIT_CHUNK_PAGES;
 
-      // 未超限（<= 200 页）或读取失败，走原生单卷解析
-      if (totalPageCount <= maxPagesPerBatch) {
+      const splitPlans = planMineruCloudSplits({
+        totalPageCount,
+        fileSizeBytes,
+        isOfficialCloud,
+        maxPagesPerBatch,
+        maxFileSizeBytes,
+        defaultSplitChunkPages: splitChunkPages,
+      });
+
+      if (Array.isArray(splitPlans) && splitPlans.length === 0) {
+        throw new Error(
+          `PDF 文件体积（${(fileSizeBytes / (1024 * 1024)).toFixed(1)} MB）超过 MinerU 云端单次 200 MB 限制且无法继续按页拆分，请压缩 PDF 或配置本地自建 MinerU 服务。`,
+        );
+      }
+
+      // 本地端点或未超限，走原生单卷解析
+      if (!splitPlans || splitPlans.length <= 1) {
         const singleExtractDir = resolveExtractDir(
           appPaths,
           options.extractDir,
@@ -409,8 +496,7 @@ function createMineruCommands(context) {
         });
       }
 
-      // 2. 超限（> 200 页）：自动按每卷 150 页切片拆分
-      const splitPlans = planPdfSplits(totalPageCount, splitChunkPages);
+      // 2. 官方云端超限（>200 页或 >200 MB）：按安全页数切片拆分
       const splitWorkDir = path.join(
         appPaths.mineruCacheDir,
         '.split-tmp',
@@ -441,31 +527,64 @@ function createMineruCommands(context) {
         });
       }
 
-      // 3. 逐卷执行解析并合并，任何阶段失败均在 finally 完整清理 splitWorkDir（含 extracted_part_*）
-      const partResults = [];
+      // 3. 受控并发执行分卷解析（多 Key 时并发度 min(tokens.length, 2)，单卷仍保留全 Key 故障切换），
+      // 任何阶段失败均在 finally 完整清理 splitWorkDir（含 extracted_part_*）
+      const configuredConcurrency =
+        typeof options.maxSplitConcurrency === 'number' && options.maxSplitConcurrency > 0
+          ? Math.floor(options.maxSplitConcurrency)
+          : 2;
+      const splitConcurrency = Math.max(
+        1,
+        Math.min(tokens.length, configuredConcurrency, splitPdfResults.length),
+      );
+      const partResults = new Array(splitPdfResults.length);
       try {
-        for (const part of splitPdfResults) {
-          const partExtractDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
-          const partParsed = await runSingleMineruParse({
-            pdfPath: part.path,
-            fileName: path.basename(part.path),
-            dataId: `paper_reader_part_${part.partIndex + 1}_${now()}`,
-            tokens,
-            apiBaseUrl,
-            options,
-            extractDir: partExtractDir,
-            fetchImpl,
-          });
+        let nextCursor = 0;
+        let firstError = null;
+        const worker = async () => {
+          while (!firstError) {
+            const idx = nextCursor;
+            nextCursor += 1;
+            if (idx >= splitPdfResults.length) {
+              break;
+            }
+            const part = splitPdfResults[idx];
+            try {
+              const partExtractDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
+              const partParsed = await runSingleMineruParse({
+                pdfPath: part.path,
+                fileName: path.basename(part.path),
+                dataId: `paper_reader_part_${part.partIndex + 1}_${now()}`,
+                tokens,
+                apiBaseUrl,
+                options,
+                extractDir: partExtractDir,
+                fetchImpl,
+              });
 
-          partResults.push({
-            partIndex: part.partIndex,
-            startPage: part.startPage,
-            endPage: part.endPage,
-            pageOffset: part.pageOffset,
-            pageCount: part.pageCount,
-            extracted: partParsed,
-          });
+              partResults[part.partIndex] = {
+                partIndex: part.partIndex,
+                startPage: part.startPage,
+                endPage: part.endPage,
+                pageOffset: part.pageOffset,
+                pageCount: part.pageCount,
+                extracted: partParsed,
+              };
+            } catch (err) {
+              if (!firstError) {
+                firstError = err;
+              }
+              break;
+            }
+          }
+        };
+
+        await Promise.all(Array.from({ length: splitConcurrency }, () => worker()));
+        if (firstError) {
+          throw firstError;
         }
+
+        const orderedPartResults = partResults.filter(Boolean);
 
         // 4. 产物合并（统一 content_list.json、middle.json、full.md 与 images）
         const finalExtractDir = resolveExtractDir(
@@ -475,21 +594,21 @@ function createMineruCommands(context) {
           pathPolicy,
         );
 
-        const merged = await mergeMineruParseResults(partResults, finalExtractDir);
+        const merged = await mergeMineruParseResults(orderedPartResults, finalExtractDir);
 
         const usedTokens = Array.from(
-          new Set(partResults.map((p) => p.extracted.usedToken).filter(Boolean)),
+          new Set(orderedPartResults.map((p) => p.extracted.usedToken).filter(Boolean)),
         ).join(', ');
 
         return {
-          batchId: partResults.map((p) => p.extracted.batchId).join(','),
+          batchId: orderedPartResults.map((p) => p.extracted.batchId).join(','),
           dataId,
           fileName,
           state: 'done',
-          fullZipUrl: partResults[0]?.extracted.fullZipUrl || '',
+          fullZipUrl: orderedPartResults[0]?.extracted.fullZipUrl || '',
           usedToken: usedTokens,
           isSplitMerged: true,
-          splitPartCount: partResults.length,
+          splitPartCount: orderedPartResults.length,
           totalPageCount,
           ...merged,
         };
@@ -500,4 +619,11 @@ function createMineruCommands(context) {
   };
 }
 
-module.exports = { createMineruCommands, isAllowedMineruEndpoint, resolveExtractDir };
+module.exports = {
+  MAX_CLOUD_FILE_SIZE_BYTES,
+  createMineruCommands,
+  isAllowedMineruEndpoint,
+  isOfficialMineruCloudEndpoint,
+  planMineruCloudSplits,
+  resolveExtractDir,
+};

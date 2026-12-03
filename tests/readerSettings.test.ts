@@ -113,3 +113,63 @@ test("Agent model preset capability flags default conservatively", async () => {
   assert.equal(createQaPreset({ model: "vision-test", supportsVision: true, contextWindow: 256000 }).supportsVision, true);
   assert.equal(createQaPreset({ model: "vision-test", contextWindow: 256000 }).contextWindow, 256000);
 });
+
+test("normalizeReaderSettings defaults and clamps MinerU parse controls and readerFontFamily", async () => {
+  const { normalizeReaderSettings } = await loadReaderShared();
+  const defaults = normalizeReaderSettings();
+
+  assert.equal(defaults.readerFontFamily, "sans");
+  assert.equal(defaults.mineruModelVersion, "vlm");
+  assert.equal(defaults.mineruLanguage, "auto");
+  assert.equal(defaults.mineruOcrMode, "auto");
+
+  const validCustom = normalizeReaderSettings({
+    readerFontFamily: "serif",
+    mineruModelVersion: "pipeline",
+    mineruLanguage: "en",
+    mineruOcrMode: "force",
+  });
+  assert.equal(validCustom.readerFontFamily, "serif");
+  assert.equal(validCustom.mineruModelVersion, "pipeline");
+  assert.equal(validCustom.mineruLanguage, "en");
+  assert.equal(validCustom.mineruOcrMode, "force");
+
+  const invalid = normalizeReaderSettings({
+    readerFontFamily: "comic" as never,
+    mineruModelVersion: "legacy" as never,
+    mineruLanguage: "   ",
+    mineruOcrMode: "always" as never,
+  });
+  assert.equal(invalid.readerFontFamily, "sans");
+  assert.equal(invalid.mineruModelVersion, "vlm");
+  assert.equal(invalid.mineruLanguage, "auto");
+  assert.equal(invalid.mineruOcrMode, "auto");
+});
+
+test("detectMineruLanguageFromText distinguishes Chinese and English sample text", async () => {
+  const bundle = await build({
+    bundle: true,
+    entryPoints: ["src/features/reader/mineruOcrFallback.ts"],
+    format: "esm",
+    platform: "node",
+    sourcemap: false,
+    write: false,
+    logLevel: "silent",
+  });
+  const code = bundle.outputFiles[0].text;
+  const { detectMineruLanguageFromText } = (await import(
+    `data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`
+  )) as typeof import("../src/features/reader/mineruOcrFallback.ts");
+
+  assert.equal(
+    detectMineruLanguageFromText("摘要：本文研究基于图神经网络的跨模态学术文献解析方法与实验评估。"),
+    "ch",
+  );
+  assert.equal(
+    detectMineruLanguageFromText(
+      "Abstract: We present a high-precision layout analysis pipeline for scholarly PDF documents with dense equations.",
+    ),
+    "en",
+  );
+  assert.equal(detectMineruLanguageFromText(""), "ch");
+});

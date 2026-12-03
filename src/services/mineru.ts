@@ -1376,11 +1376,106 @@ export function parseMineruMarkdownPages(markdownText: string): MineruPage[] {
 export interface FlattenMineruPagesState {
   lastTextParagraph: PositionedMineruBlock | null;
   lastContentfulTable: PositionedMineruBlock | null;
+  lastLogicalContinuationAnchor?: { block: PositionedMineruBlock; text: string } | null;
 }
 
 export interface FlattenMineruPagesOptions {
   pageIndexOffset?: number;
   state?: FlattenMineruPagesState;
+}
+
+const FLATTEN_PAGE_DECORATION_TYPES = new Set([
+  'page_header',
+  'page_footer',
+  'page_number',
+  'page_footnote',
+]);
+
+const CONTINUATION_TERMINAL_PUNCT_PATTERN = /[.!?:;。！？：；…]["”’」』)\]]*$/;
+const NON_CONTINUATION_NEXT_START_PATTERN =
+  /^(?:[-*+•▪◦]\s+|\d+(?:\.\d+)*[.)、]\s+|\(\d+\)\s*|\[\d+\]\s*|[a-zA-Z]\)\s+|(?:Table|Tab\.|Fig\.|Figure|Algorithm|Listing|Theorem|Lemma|Proposition|Definition|Corollary|Proof|Remark|Appendix|Section|Chapter)\s*(?:\d|[A-Z]|[.:])|第[一二三四五六七八九十百\d]+[章节条款部分]|图\s*\d|表\s*\d|算法\s*\d|引理|定理|证明)/;
+
+function normalizeBBoxFraction(
+  block: PositionedMineruBlock,
+): [number, number, number, number] | null {
+  if (!isValidBBox(block.bbox)) {
+    return null;
+  }
+
+  const [x0, y0, x1, y1] = block.bbox;
+  if (block.bboxCoordinateSystem === 'pdf' && block.bboxPageSize) {
+    const [width, height] = block.bboxPageSize;
+    if (width > 0 && height > 0) {
+      return [x0 / width, y0 / height, x1 / width, y1 / height];
+    }
+  }
+
+  return [x0 / 1000, y0 / 1000, x1 / 1000, y1 / 1000];
+}
+
+/**
+ * 判定相邻两段 `paragraph` 是否为高置信度的跨页或跨栏逻辑续段（D3）。
+ * 仅用于为后段打上轻量 `continuationOfBlockId` 标记，不修改既有 `blockId` 或 `bbox`。
+ */
+export function isLikelyParagraphContinuation(
+  prevBlock: PositionedMineruBlock,
+  prevText: string,
+  nextBlock: PositionedMineruBlock,
+  nextText: string,
+): boolean {
+  if (prevBlock.type !== 'paragraph' || nextBlock.type !== 'paragraph') {
+    return false;
+  }
+
+  const prevTrimmed = prevText.trim();
+  const nextTrimmed = nextText.trim();
+  if (prevTrimmed.length < 4 || !nextTrimmed) {
+    return false;
+  }
+
+  const isNextPage = nextBlock.pageIndex === prevBlock.pageIndex + 1;
+  let isSamePageNextColumn = false;
+  if (!isNextPage && nextBlock.pageIndex === prevBlock.pageIndex) {
+    const prevFrac = normalizeBBoxFraction(prevBlock);
+    const nextFrac = normalizeBBoxFraction(nextBlock);
+    if (prevFrac && nextFrac) {
+      // 同页右栏：x0 明显右移（>25% 页宽）且 y0 回到前段底边上方（至少 15% 页高）
+      isSamePageNextColumn =
+        nextFrac[0] > prevFrac[0] + 0.25 && nextFrac[1] < prevFrac[3] - 0.15;
+    }
+  }
+
+  if (!isNextPage && !isSamePageNextColumn) {
+    return false;
+  }
+
+  if (CONTINUATION_TERMINAL_PUNCT_PATTERN.test(prevTrimmed)) {
+    return false;
+  }
+
+  if (NON_CONTINUATION_NEXT_START_PATTERN.test(nextTrimmed)) {
+    return false;
+  }
+
+  // 英文连字符断词跨页/跨栏（例如 "high-dimen-" + "sional"）
+  if (/[A-Za-z]-$/.test(prevTrimmed) && /^[A-Za-z]/.test(nextTrimmed)) {
+    return true;
+  }
+
+  // 英文小写字母或续接标点开头
+  if (/^[a-z,;:\])]/.test(nextTrimmed)) {
+    return true;
+  }
+
+  // 中文连续语段：前段以汉字、逗号、顿号或行内公式结束，后段以汉字或续接逗号开头
+  if (
+    /[\u4e00-\u9fff，、,)$]$/.test(prevTrimmed) &&
+    /^[\u4e00-\u9fff，、]/.test(nextTrimmed)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 export function flattenMineruPages(
@@ -1402,8 +1497,15 @@ export function flattenMineruPages(
   });
   let lastTextParagraph: PositionedMineruBlock | null = options?.state?.lastTextParagraph ?? null;
   let lastContentfulTable: PositionedMineruBlock | null = options?.state?.lastContentfulTable ?? null;
+  let lastLogicalContinuationAnchor: { block: PositionedMineruBlock; text: string } | null =
+    options?.state?.lastLogicalContinuationAnchor ?? null;
 
   const flattened = blocks.map((block) => {
+    if (FLATTEN_PAGE_DECORATION_TYPES.has(block.type)) {
+      // 页眉、页脚、页码与页脚注不应打断正文跨页续段的判定
+      return block;
+    }
+
     const blockText = extractTextFromMineruBlock(block).trim();
     const isEmptyParagraphContinuation =
       block.type === 'paragraph' &&
@@ -1420,7 +1522,29 @@ export function flattenMineruPages(
 
     if (block.type === 'paragraph' && blockText) {
       lastTextParagraph = block;
+      if (
+        lastLogicalContinuationAnchor &&
+        isLikelyParagraphContinuation(
+          lastLogicalContinuationAnchor.block,
+          lastLogicalContinuationAnchor.text,
+          block,
+          blockText,
+        )
+      ) {
+        const linkedBlock: PositionedMineruBlock = {
+          ...block,
+          continuationOfBlockId: lastLogicalContinuationAnchor.block.blockId,
+        };
+        lastLogicalContinuationAnchor = { block: linkedBlock, text: blockText };
+        return linkedBlock;
+      }
+
+      lastLogicalContinuationAnchor = { block, text: blockText };
+      return block;
     }
+
+    // 非正文块（标题、图表、公式、列表、代码、算法等）打断连续段落链
+    lastLogicalContinuationAnchor = null;
 
     if (block.type === 'table') {
       // MinerU 云端会把跨页表格合并进第一个分片，后续分片只留下没有
@@ -1450,6 +1574,7 @@ export function flattenMineruPages(
   if (options?.state) {
     options.state.lastTextParagraph = lastTextParagraph;
     options.state.lastContentfulTable = lastContentfulTable;
+    options.state.lastLogicalContinuationAnchor = lastLogicalContinuationAnchor;
   }
 
   return flattened;

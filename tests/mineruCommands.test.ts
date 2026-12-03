@@ -274,3 +274,105 @@ test('run_mineru_cloud_parse cleans up splitWorkDir and extracted_part_* when a 
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('run_mineru_cloud_parse runs split parts with controlled concurrency (max 2) when multiple API tokens are configured and preserves merged order', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-mineru-concurrent-'));
+  try {
+    const pdfPath = path.join(tmpDir, 'multi-part.pdf');
+    const cacheDir = path.join(tmpDir, 'cache');
+    await fsp.mkdir(cacheDir, { recursive: true });
+    await createSamplePdf(pdfPath, 6);
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const partByBatchId = new Map<string, number>();
+
+    const fakeFetch = async (url: string, init: RequestInit = {}) => {
+      if (url.includes('/file-urls/batch')) {
+        const body = JSON.parse(String(init.body || '{}')) as { files?: Array<{ name?: string }> };
+        const fileName = body.files?.[0]?.name || '';
+        const match = fileName.match(/part[_-]?0*(\d+)/i);
+        const partNumber = match ? Number(match[1]) : 1;
+        const batchId = `batch-part-${partNumber}`;
+        partByBatchId.set(batchId, partNumber);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        // 让 part 1 稍慢于 part 2，验证乱序完成但最终合并顺序严格为 [part1, part2, part3]
+        await new Promise((resolve) => setTimeout(resolve, partNumber === 1 ? 35 : 8));
+        return makeJsonResponse(200, {
+          code: 0,
+          data: {
+            batch_id: batchId,
+            file_urls: [`https://mineru.net/upload/${batchId}`],
+          },
+        });
+      }
+      if (url.startsWith('https://mineru.net/upload/')) {
+        return { ok: true, status: 200 };
+      }
+      if (url.includes('/extract-results/batch/')) {
+        const batchId = url.split('/extract-results/batch/')[1];
+        return makeJsonResponse(200, {
+          code: 0,
+          data: {
+            extract_result: [
+              {
+                state: 'done',
+                full_zip_url: `https://mineru.net/download/${batchId}.zip`,
+              },
+            ],
+          },
+        });
+      }
+      if (url.startsWith('https://mineru.net/download/')) {
+        const match = url.match(/batch-part-(\d+)\.zip/);
+        const partNumber = match ? Number(match[1]) : 1;
+        inFlight = Math.max(0, inFlight - 1);
+        const zip = createZipBuffer({
+          'content_list_v2.json': JSON.stringify([
+            [{ type: 'paragraph', content: { text: `part-${partNumber}-page-1` } }],
+            [{ type: 'paragraph', content: { text: `part-${partNumber}-page-2` } }],
+          ]),
+          'full.md': `part-${partNumber}`,
+        });
+        return makeBinaryResponse(200, zip);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const commands = createMineruCommands({
+      appPaths: { mineruCacheDir: cacheDir },
+      pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
+      fetchImpl: fakeFetch,
+    });
+
+    const result = await commands.run_mineru_cloud_parse({
+      options: {
+        pdfPath,
+        apiToken: 'token-alpha-1111\ntoken-beta-2222\ntoken-gamma-3333',
+        maxPagesPerBatch: 2,
+        splitChunkPages: 2,
+        pollIntervalMs: 1,
+        retryBaseDelayMs: 1,
+      },
+    });
+
+    assert.equal(result.state, 'done');
+    assert.equal(maxInFlight, 2, 'multi-key split should run with controlled concurrency capped at 2');
+    assert.equal(partByBatchId.size, 3);
+
+    const mergedRaw = await fsp.readFile(result.contentJsonPath, 'utf8');
+    const mergedPages = JSON.parse(mergedRaw) as Array<Array<{ content?: { text?: string } }>>;
+    const texts = mergedPages.map((page) => page[0]?.content?.text);
+    assert.deepEqual(texts, [
+      'part-1-page-1',
+      'part-1-page-2',
+      'part-2-page-1',
+      'part-2-page-2',
+      'part-3-page-1',
+      'part-3-page-2',
+    ]);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

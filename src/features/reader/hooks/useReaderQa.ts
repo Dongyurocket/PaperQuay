@@ -1290,7 +1290,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
 
         if (pdfSource && isValidBBox(block.bbox) && activeQaPreset?.supportsVision === true) {
           try {
-            const cropDataUrl = await getPdfBlockCropDataUrl(pdfSource, block);
+            const cropDataUrl = await getPdfBlockCropDataUrl(pdfSource, block, { mode: 'ai' });
             if (cropDataUrl) {
               const base64Part = cropDataUrl.split(',')[1] ?? '';
               const byteSize = Math.ceil((base64Part.length * 3) / 4);

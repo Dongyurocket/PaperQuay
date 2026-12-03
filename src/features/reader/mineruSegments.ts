@@ -128,6 +128,7 @@ export function splitMineruPagesIntoParts(
     const carryState: FlattenMineruPagesState = {
       lastTextParagraph: null,
       lastContentfulTable: null,
+      lastLogicalContinuationAnchor: null,
     };
     for (let i = 0; i < totalSegments; i++) {
       const startPageIndex = i * safeBatch;

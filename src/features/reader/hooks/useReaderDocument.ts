@@ -41,6 +41,7 @@ import {
 } from '../paperTaskState';
 import type {
   MineruPage,
+  MineruParseOverrides,
   PdfBlockSelectContext,
   PdfHighlightTarget,
   PdfReadingHeatmap,
@@ -1301,7 +1302,13 @@ export function useReaderDocument(state: ReaderTabState) {
       },
       [activateBlock],
     );
-  const runDocumentParse = useCallback(async ({ force }: { force: boolean }) => {
+  const runDocumentParse = useCallback(async ({
+    force,
+    overrides,
+  }: {
+    force: boolean;
+    overrides?: MineruParseOverrides;
+  }) => {
       if (isPaperTaskRunning(libraryOperation, 'mineru')) {
         return;
       }
@@ -1355,6 +1362,10 @@ export function useReaderDocument(state: ReaderTabState) {
           reparsePrepared = true;
         }
 
+        const effectiveModelVersion = overrides?.modelVersion ?? settings.mineruModelVersion;
+        const effectiveLanguage = overrides?.language ?? settings.mineruLanguage;
+        const effectiveOcrMode = overrides?.ocrMode ?? settings.mineruOcrMode;
+
         const { result, jsonText } = await runDocumentParseWithFallback({
           documentKey: currentDocument.workspaceId,
           reparse: force,
@@ -1362,6 +1373,18 @@ export function useReaderDocument(state: ReaderTabState) {
           extractDir: cachePaths?.directory,
           mineruApiToken,
           mineruApiBaseUrl: settings.mineruApiBaseUrl,
+          modelVersion: effectiveModelVersion,
+          language: effectiveLanguage,
+          ocrMode: effectiveOcrMode,
+          detectSampleText:
+            effectiveLanguage === 'auto' && pdfSource
+              ? async () => {
+                  const bytes = await loadPdfBinary(pdfSource);
+                  if (!bytes) return '';
+                  const extracted = await extractPdfTextByPdfJs(bytes, 1);
+                  return extracted.slice(0, 2000);
+                }
+              : undefined,
           timeoutSecs: 900,
           pollIntervalSecs: 5,
         });
@@ -1449,9 +1472,13 @@ export function useReaderDocument(state: ReaderTabState) {
       mineruApiToken,
       onOpenPreferences,
       pdfPath,
+      pdfSource,
       saveMineruParseCache,
       settings.mineruCacheDir,
       settings.mineruApiBaseUrl,
+      settings.mineruModelVersion,
+      settings.mineruLanguage,
+      settings.mineruOcrMode,
       updateLibraryOperation,
     ]);
   const handleCloudParse = useCallback(
@@ -1459,7 +1486,7 @@ export function useReaderDocument(state: ReaderTabState) {
       [runDocumentParse],
     );
   const handleForceReparse = useCallback(
-      () => runDocumentParse({ force: true }),
+      (overrides?: MineruParseOverrides) => runDocumentParse({ force: true, overrides }),
       [runDocumentParse],
     );
   const pdfTextSourceKey = `${currentDocument.workspaceId}::${getPdfSourceSignature(pdfSource, pdfPath || currentPdfName)}`;

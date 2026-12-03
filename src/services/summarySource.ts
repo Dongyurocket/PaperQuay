@@ -46,6 +46,7 @@ export function buildMineruMarkdownDocument(
 
 export async function extractPdfTextByPdfJs(
   pdfData: Uint8Array,
+  maxPages?: number,
 ): Promise<string> {
   // pdf.js 可能会转移传入的 ArrayBuffer，这里始终复制一份，避免后续再次问答或摘要时原始数据被 detached。
   const safePdfData = new Uint8Array(pdfData);
@@ -54,9 +55,13 @@ export async function extractPdfTextByPdfJs(
   );
   const pdfDocument = await loadingTask.promise;
   const pages: string[] = [];
+  const limit =
+    typeof maxPages === 'number' && Number.isFinite(maxPages) && maxPages > 0
+      ? Math.min(Math.floor(maxPages), pdfDocument.numPages)
+      : pdfDocument.numPages;
 
   try {
-    for (let pageNumber = 1; pageNumber <= pdfDocument.numPages; pageNumber += 1) {
+    for (let pageNumber = 1; pageNumber <= limit; pageNumber += 1) {
       const page = await pdfDocument.getPage(pageNumber);
       const textContent = await page.getTextContent();
       const pageText = normalizePdfPageText(
