@@ -50,7 +50,8 @@ export function normalizeSelectionText(value: string): string {
     .replace(new RegExp(`(${cjkChar})\\s+(${cjkClosePunctuation})`, 'g'), '$1$2')
     .replace(new RegExp(`(${cjkOpenPunctuation})\\s+(${cjkChar})`, 'g'), '$1$2')
     .replace(new RegExp(`(${cjkChar})\\s+(${cjkChar})`, 'g'), '$1$2')
-    .replace(/\b(?:[A-Za-z0-9]\s+){2,}[A-Za-z0-9]\b/g, (match) => match.replace(/\s+/g, ''));
+    // 仅合并连续单个英文字母拆字（如 PDF 标题 "S U A V E" -> "SUAVE"），避免粘连表格数字列 "1 2 3 4" 或 "a 1 m"
+    .replace(/\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b/g, (match) => match.replace(/\s+/g, ''));
 
   return text.trim();
 }

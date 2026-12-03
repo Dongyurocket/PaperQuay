@@ -183,8 +183,14 @@ const TABLE_TEXT_MATH_PATTERN =
   /(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)\$(?!\$)([^$\n]+?)(?<!\\)\$(?!\$)/g;
 
 function isLikelyCurrencySpan(expression: string): boolean {
-  // 例如 "$5 to $10" 中的 "5 to "：以数字开头且以空白结尾、不含任何数学算符或命令
-  return /^\d[\d,.\s]*(?:to|and|or|–|-)\s+$/i.test(expression);
+  // 例如 "$5 to $10" 中的 "5 to " 或 "$5.00 in Q1 and $10.00" 中的 "5.00 in Q1 and "：
+  // 以数字起头、不含任何 LaTeX 命令或数学关系/脚本符，且后接英文词并留尾随空格
+  if (/[\\_^=<>~{}[\]]/.test(expression)) {
+    return false;
+  }
+  return /^\d[\d,.]*(?:\s*(?:k|m|b|bn|million|billion|thousand|usd|eur|gbp|cad|cny|rmb))?(?:\s+[A-Za-z–-][A-Za-z0-9,./–-]*)*\s+$/i.test(
+    expression,
+  );
 }
 
 function renderSingleTableMathExpression(expression: string, displayMode: boolean): string {

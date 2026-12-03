@@ -47,8 +47,10 @@ function sanitizeReparsedOutput(rawText) {
     /^(?:(?:Here is|Below is|This is)(?: the)? (?:corrected|re-parsed|reparsed|reconstructed|formatted) (?:text|content|markdown|table|formula|equation)?:?\s*)+/i,
     '',
   );
+  // 仅剥离明确包含重析/整理提示词的中文客套前缀（如"这是重新识别整理后的内容："），
+  // 绝不误删正常学术中文段落开头（如"以下假设成立：..."、"如下表所示：..."）。
   text = text.replace(
-    /^(?:(?:这是|以下|为您|如下|重新识别结果)[^\n\r：:]*?[：:]\s*)+/i,
+    /^(?:(?:(?:这是|以下|为您|如下)[^\n\r：:]{0,20}(?:重新识别|重析|修正|整理|还原|提取|修复|格式化)[^\n\r：:]{0,16}|重新识别结果|修复结果|识别结果)\s*[：:]\s*)+/i,
     '',
   );
 

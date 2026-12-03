@@ -106,7 +106,7 @@ function normalizeLegacyTexFonts(latex: string): string {
 }
 
 const LEFT_RIGHT_TOKEN_PATTERN =
-  /(?<!\\)\\(left|right)(?=\s*(?:[()[\]|/.]|\\(?:[{}|]|langle|rangle|lvert|rvert|lVert|rVert|lceil|rceil|lfloor|rfloor|vert|Vert|backslash)))/g;
+  /(?<!\\)((?:\\\\)*)\\(left|right)(?=\s*(?:[()[\]|/.<>]|\\(?:[{}|]|langle|rangle|lvert|rvert|lVert|rVert|lceil|rceil|lfloor|rfloor|lbrace|rbrace|lbrack|rbrack|lgroup|rgroup|lmoustache|rmoustache|vert|Vert|backslash|uparrow|downarrow|updownarrow|Uparrow|Downarrow|Updownarrow)))/g;
 
 function balanceLeftRightDelimiters(latex: string): string {
   if (!latex.includes('\\left') && !latex.includes('\\right')) {
@@ -118,7 +118,7 @@ function balanceLeftRightDelimiters(latex: string): string {
   LEFT_RIGHT_TOKEN_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = LEFT_RIGHT_TOKEN_PATTERN.exec(latex)) !== null) {
-    if (match[1] === 'left') {
+    if (match[2] === 'left') {
       depth += 1;
     } else if (depth > 0) {
       depth -= 1;
@@ -237,11 +237,10 @@ export function renderAcademicKatex(
           throwOnError: false,
         }),
       );
-      const hasKatexErrorNode = fallbackHtml.includes('katex-error');
       return {
         html: fallbackHtml,
         degraded: true,
-        error: hasKatexErrorNode ? errorMessage : errorMessage,
+        error: errorMessage,
       };
     } catch {
       return { html: '', degraded: true, error: errorMessage };

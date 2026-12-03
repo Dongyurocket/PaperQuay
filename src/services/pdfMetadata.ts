@@ -275,7 +275,8 @@ function sortedFontBuckets(lines: TextLine[]): number[] {
 
 function joinTitleLines(lines: TextLine[]): string {
   return normalizeWhitespace(lines.map((line) => line.text).join(' '))
-    .replace(/-\s+/g, '')
+    // 仅修复行尾英文断词连字符（如 "Multi- fidelity"），保留标题中的破折号分隔（如 "eVTOL - A Review"）
+    .replace(/([A-Za-z])-\s+([a-z])/g, '$1$2')
     .replace(/\s+([,.;:!?，。；：！？])/g, '$1')
     .replace(/([([{（【])\s+/g, '$1')
     .replace(/\s+([)\]}）】])/g, '$1')

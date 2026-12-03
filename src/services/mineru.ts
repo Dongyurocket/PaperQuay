@@ -147,13 +147,13 @@ function extractTypedContentText(
   if (!content) {
     return options.allowFallback === false
       ? ''
-      : joinReadableText(collectTextParts(block.content));
+      : sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content)));
   }
 
   const preferredParts = preferredKeys.flatMap((key) => collectTextParts(content[key]));
 
   if (preferredParts.length > 0) {
-    return joinReadableText(preferredParts);
+    return sanitizeFakeSuperscripts(joinReadableText(preferredParts));
   }
 
   // 图注等语义字段必须支持严格模式：空 caption 不能回退到整个 content，
@@ -162,7 +162,7 @@ function extractTypedContentText(
     return '';
   }
 
-  return joinReadableText(collectTextParts(block.content));
+  return sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content)));
 }
 
 /**
@@ -407,18 +407,85 @@ const ORDERED_LIST_MARKER_PATTERN = /^(\d+[.)])\s+([\s\S]+)$/;
 const PREFIXED_LIST_MARKER_PATTERN = /^(\(\d+\)|\[\d+\]|[a-zA-Z]\))\s+([\s\S]+)$/;
 const UNORDERED_LIST_MARKER_PATTERN = /^[-*+]\s+([\s\S]+)$/;
 
-function splitListItems(value: string): ParsedListItem[] {
+function splitPackedSequentialMarkersInLine(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed) {
+    return line;
+  }
+
+  // 仅当整行本身以编号起头且行内出现严格连续递增（+1）的同类编号时才拆分，
+  // 绝不在参考文献年份（2019.）、文章编号（115169.）、型号（184.）或行内引用（[5]）处腰斩。
+  const orderedStart = trimmed.match(/^(\d+)([.)])[ \t]+/);
+  if (orderedStart) {
+    let expected = Number(orderedStart[1]) + 1;
+    const delim = orderedStart[2];
+    const escapedDelim = delim === '.' ? '\\.' : '\\)';
+    let result = trimmed;
+    let searchFrom = orderedStart[0].length;
+
+    while (expected <= 999) {
+      const markerRe = new RegExp(`[ \\t]+(?=${expected}${escapedDelim}[ \\t]+)`);
+      const tail = result.slice(searchFrom);
+      const match = markerRe.exec(tail);
+      if (!match || match.index === undefined) {
+        break;
+      }
+      const splitAt = searchFrom + match.index;
+      const wsLen = match[0].length;
+      result = `${result.slice(0, splitAt)}\n${result.slice(splitAt + wsLen)}`;
+      searchFrom = splitAt + 1 + String(expected).length + 2;
+      expected += 1;
+    }
+
+    return result;
+  }
+
+  const bracketStart = trimmed.match(/^\[(\d+)\][ \t]+/);
+  if (bracketStart) {
+    let expected = Number(bracketStart[1]) + 1;
+    let result = trimmed;
+    let searchFrom = bracketStart[0].length;
+
+    while (expected <= 999) {
+      const markerRe = new RegExp(`[ \\t]+(?=\\[${expected}\\][ \\t]+)`);
+      const tail = result.slice(searchFrom);
+      const match = markerRe.exec(tail);
+      if (!match || match.index === undefined) {
+        break;
+      }
+      const splitAt = searchFrom + match.index;
+      const wsLen = match[0].length;
+      result = `${result.slice(0, splitAt)}\n${result.slice(splitAt + wsLen)}`;
+      searchFrom = splitAt + 1 + String(expected).length + 3;
+      expected += 1;
+    }
+
+    return result;
+  }
+
+  return trimmed;
+}
+
+function splitListItems(value: string, options: { splitPackedSequential?: boolean } = {}): ParsedListItem[] {
   const cleaned = cleanMineruListText(value);
 
   if (!cleaned) {
     return [];
   }
 
-  const normalized = cleaned
+  // 仅在真正项目符号（\x00 • ● ▪ ▫）或行首/非角度符号的白圆点（◦）处拆项；
+  // 绝不在数字后的角度符号（90◦ / 180◦ / 360◦）、<sup>◦</sup> 标签内部或 OCR 替身符（，如 11631172）处拆碎列表项！
+  const bulletNormalized = cleaned
     // eslint-disable-next-line no-control-regex -- 需要匹配并剔除不可见控制字符，保持原有字节级语义
-    .replace(/\s*[\x00\u2022\u25cf\u25aa\u25ab\u25e6\ufffd]\s*/g, '\n- ')
-    .replace(/(?<=\S)[ \t]+(?=\d+[.)]\s+)/g, '\n')
-    .replace(/(?<=\S)[ \t]+(?=\[\d+\]\s+)/g, '\n');
+    .replace(/\s*[\x00\u2022\u25cf\u25aa\u25ab]\s*/g, '\n- ')
+    .replace(/(?:^|[ \t]+)\u25e6[ \t]+(?=\S)/g, '\n- ');
+
+  const normalized = options.splitPackedSequential
+    ? bulletNormalized
+        .split(/\r?\n/)
+        .map((line) => splitPackedSequentialMarkersInLine(line))
+        .join('\n')
+    : bulletNormalized;
 
   const items: ParsedListItem[] = [];
 
@@ -482,11 +549,14 @@ function getMineruListItems(input: unknown): unknown[] {
 
 export function renderListMarkdownContent(input: unknown): string {
   const rawItems = getMineruListItems(input);
+  const splitPackedSequential = rawItems.length <= 1;
   const items = rawItems.flatMap((item) => {
     const record = getRecord(item);
     const content = record?.item_content ?? record?.list_content ?? record?.content ?? item;
 
-    return splitListItems(renderInlineMarkdownContent(content));
+    return splitListItems(sanitizeFakeSuperscripts(renderInlineMarkdownContent(content)), {
+      splitPackedSequential,
+    });
   });
 
   if (items.length === 0) {
@@ -783,10 +853,10 @@ function toMarkdownFragment(block: PositionedMineruBlock, plainText: string): st
       return structuredMarkdown || plainText || '';
     }
     case 'caption':
-      return `> ${structuredMarkdown || safeText}`;
+      return `> ${sanitizeFakeSuperscripts(structuredMarkdown || safeText)}`;
     default: {
       const content = structuredMarkdown || safeText;
-      return sanitizeDropCapArtifacts(content);
+      return sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(content));
     }
   }
 }
@@ -1633,7 +1703,7 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
     return [caption, lines.join('\n')].filter(Boolean).join('\n');
   }
 
-  return sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content)));
+  return sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content))));
 }
 
 export function extractTranslatableMarkdownFromMineruBlock(

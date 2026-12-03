@@ -4,6 +4,27 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.5.3] - 2026-12-04
+
+本版本聚焦 MinerU 文本清洗与全仓正则边界收敛，解决 PDF 文本层基线抖动造成的正文/术语表假 `<sub>`/`<sup>` 畸变，并系统清除首字下沉、粘连 LaTeX、行内公式包裹、列表拆行与次级清洗模块中的过激误伤。
+
+详细记录见 `docs/changes/2026-12-04-text-cleaning-and-regex-hardening.md`。
+
+### 修复
+
+- **MinerU 假 `<sub>` / `<sup>` 两层清洗与全链路接入**：重构 `src/utils/markdown.ts` 的 `sanitizeFakeSuperscripts`（在代码块与数学区外执行形态还原 + 块级基线抖动兜底），彻底清理 PDF 基线抖动产生的碎下标/碎上标（含词中/词首/词尾、连续词串、跨引用后缀、所有格与 Unicode 数学斜体），同时保留化学式、物理量、翼型型号、引用上标、单位、作者脚注与商标符号；接入 `src/services/mineru.ts` 的正文、图注、脚注、列表与 RAG 分块抽取路径，并修复 `remarkSuperscriptPlugin` 大写标签与嵌套标签匹配缺陷。
+- **首字下沉与粘连 LaTeX 误杀清零**：收紧 `sanitizeDropCapArtifacts` 为仅水平空格 + 小写正文承接 + 数学上标黑名单 + `A`/`I` 截断词干门槛，消除跨换行合并与 `A VTOL` → `Avtol` 等误杀；扩充 `normalizeGluedLatex` 的 KaTeX 与学术宏白名单、限制拆分前缀为独立无参数学符号/算子，并统一将反斜杠控制序列匹配改为零宽负向回顾 `(?<!\\)((?:\\\\)*)` 修复相邻命令（如 `\nabla\cdotu`）漏拆。
+- **行内裸公式包裹与列表拆行边界收敛**：`wrapInlineLatexSegments` 保护 URL/DOI/邮箱并拦截 `snake_case`、悬空运算符、错序括号与目录点线，拆分左右边界并修剪前导词与句末标点；`splitListItems` 停止盲目按行中数字、编号、度数 `◦` 与 `\ufffd` 切分，仅在打包单条列表中按严格递增序号拆分。
+- **原始 LaTeX、分隔 `$`、温度/百分比与次级清洗模块加固**：`normalizeRawLatexExpression` 保护 `\text{...}` 内部空格与 `\\r`/`\\\end{array}`/`\\ \tag{1}`/`\ .`；`normalizeMineruFragmentedMathText` 避免重复包裹已有温度公式与跨行合并小数百分比；`separateCollidingDollarMath` 与 `normalizeMarkdownMath` 保护紧贴块公式、代码围栏、单行 `$$...$$` 尾随文本与独立图片行；同步收敛 `katexConfig.ts`、`safeHtml.ts`、`readerQaCitations.ts`、`text.ts`、`pdfMetadata.ts`、`aiCommands.cjs` 与 `blockReparseSanitizer.cjs` 中的过激正则。
+
+### 验证
+
+- `npm run lint`：0 error / 187 warning（阈值 206）。
+- `npm run build`（含 `bundle-preload.cjs`、6 套 tsconfig 类型检查与 `vite build`）：通过。
+- `npm test`：1,718 项，1,708 通过、10 跳过、0 失败（含新增 `tests/cleaningRegexAudit.test.ts` 14 项回归测试）。
+- 197 篇本地真实论文 MinerU 缓存（302,146 块）只读重放验证：SUAVE 论文假 `<sub>` 5,441 → 0，全库 `<sub>` 12,181 → 634，`sanitizeDropCapArtifacts` 60+ → 4，`normalizeGluedLatex` 误拆 10/14 → 0/4，`\text{...}` 空格误删 25+ → 0，`splitListItems` 行中误拆 3,281 → 16，`wrapInlineLatexSegments` 7,104 → 2,756。
+- **验证边界**：未修改本地 `.mineru-cache`，未在最终打包后的 Windows 安装版窗口执行手工逐页目视验收，发布后由用户安装抽检。
+
 ## [0.5.2] - 2026-12-04
 
 本版本聚焦应用级与阅读器设置窗口的分组排版、表单层次与无障碍交互重构，统一两处设置入口的视觉语言并补齐多处双语细节。

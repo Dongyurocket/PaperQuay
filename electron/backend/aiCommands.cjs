@@ -230,19 +230,22 @@ function hasTranslationThinkOrMetaPrefix(text) {
   );
 }
 
-function stripTranslationPrefixes(text, allowResultPrefix = false) {
+function stripTranslationPrefixes(text, allowMetaPrefixes = false) {
   let result = String(text ?? '').trim();
 
   for (let index = 0; index < 8; index += 1) {
     let next = result
-      .replace(/^\s*[-*#>\s]*(用户|user|助手|assistant|模型|model)\s*[:：]\s*/i, '')
-      .replace(/^\s*[-*#>\s]*(最终译文|最终翻译|翻译结果|译文|final translation|translation)\s*[:：]\s*/i, '')
-      .replace(/^\s*(用户|user|助手|assistant)\s*[\r\n]+\s*/i, '')
+      .replace(/^\s*[-*#>\s]*(助手|assistant)\s*[:：]\s*/i, '')
+      .replace(/^\s*[-*#>\s]*(最终译文|最终翻译|翻译结果|final translation)\s*[:：]\s*/i, '')
+      .replace(/^\s*(助手|assistant)\s*[\r\n]+\s*/i, '')
       .trim();
 
-    if (allowResultPrefix) {
+    // "Model:"、"模型："、"User:"、"Translation:"、"Result:" 等词可能就是论文本身的正文/标题首词，
+    // 仅在已检测到思考块或对话元前缀时剥离，避免误删正常译文开头的语义主词。
+    if (allowMetaPrefixes) {
       next = next
-        .replace(/^\s*[-*#>\s]*(最终结果|result)\s*[:：]\s*/i, '')
+        .replace(/^\s*[-*#>\s]*(用户|user|模型|model|译文|translation|最终结果|result)\s*[:：]\s*/i, '')
+        .replace(/^\s*(用户|user)\s*[\r\n]+\s*/i, '')
         .trim();
     }
 

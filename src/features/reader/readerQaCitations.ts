@@ -310,6 +310,15 @@ export function enhanceHtmlFragmentForSandbox(
         next = next.replace(/(^|[^\\$])\$([^$\n]+?)\$/g, (match, prefix: string, expr: string) => {
           const trimmed = expr.trim();
           if (!trimmed || /^\d+(?:\.\d+)?$/.test(trimmed)) return match;
+          // 排除货币区间（如 `$5 million to $10 million` 里的 `5 million to `）
+          if (
+            !/[\\_^=<>~{}[\]]/.test(expr) &&
+            /^\d[\d,.]*(?:\s*(?:k|m|b|bn|million|billion|thousand|usd|eur|gbp|cad|cny|rmb))?(?:\s+[A-Za-z–-][A-Za-z0-9,./–-]*)*\s+$/i.test(
+              expr,
+            )
+          ) {
+            return match;
+          }
           return `${prefix}${render(trimmed, false)}`;
         });
       }
