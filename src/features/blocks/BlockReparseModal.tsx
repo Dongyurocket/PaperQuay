@@ -10,7 +10,8 @@ import { getAvailableReparseModelPresets, reparseBlockWithAi } from '../../servi
 import { confirmAction } from '../../ui/confirmHost';
 import { Dialog } from '../../ui/dialog';
 import type { PdfSource, PositionedMineruBlock, QaModelPreset } from '../../types/reader';
-import { normalizeMarkdownMath, remarkFixGluedLatex } from '../../utils/markdown';
+import { createRehypeKatexOptions, remarkPreprocessKatex } from '../../utils/katexConfig';
+import { normalizeMarkdownMath, remarkFixGluedLatex, remarkSuperscriptPlugin } from '../../utils/markdown';
 import { isValidBBox } from '../../utils/bbox';
 import { getPdfBlockCropDataUrl } from '../pdf/pdfBlockCrop';
 
@@ -58,6 +59,7 @@ export function BlockReparseModal({
   const imageDataUrl = visionEnabled && hasGeometry && crop.status === 'ready' ? crop.dataUrl : undefined;
   const preparingImage = visionEnabled && hasGeometry && crop.status === 'loading';
   const busy = loading || saving;
+  const rehypeKatexOptions = useMemo(() => createRehypeKatexOptions(), []);
   const dirty = draft.trim() !== currentText.trim();
 
   useEffect(() => {
@@ -265,7 +267,18 @@ export function BlockReparseModal({
             ) : (
               <div className="max-h-[26rem] min-h-[18rem] overflow-auto rounded-xl border border-[var(--pq-border)] p-3 dark:border-white/10">
                 <div className="prose prose-slate max-w-none text-xs dark:prose-invert [&_table]:w-full [&_th]:border [&_th]:p-1.5 [&_td]:border [&_td]:p-1.5">
-                  <ReactMarkdown remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkFixGluedLatex]} rehypePlugins={[[rehypeKatex, { strict: 'ignore', throwOnError: false }]]}>{normalizedPreview}</ReactMarkdown>
+                  <ReactMarkdown
+                    remarkPlugins={[
+                      [remarkGfm, { singleTilde: false }],
+                      remarkMath,
+                      remarkFixGluedLatex,
+                      remarkPreprocessKatex,
+                      remarkSuperscriptPlugin,
+                    ]}
+                    rehypePlugins={[[rehypeKatex, rehypeKatexOptions]]}
+                  >
+                    {normalizedPreview}
+                  </ReactMarkdown>
                 </div>
               </div>
             )}
@@ -306,7 +319,18 @@ export function BlockReparseModal({
                 </div>
                 <div className="max-h-60 overflow-auto rounded-xl border border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] p-3 ">
                   {viewTab === 'preview' ? <div className="prose prose-slate max-w-none text-xs dark:prose-invert [&_table]:w-full [&_th]:border [&_th]:p-1.5 [&_td]:border [&_td]:p-1.5">
-                    <ReactMarkdown remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkFixGluedLatex]} rehypePlugins={[[rehypeKatex, { strict: 'ignore', throwOnError: false }]]}>{normalizeMarkdownMath(reparsedResult)}</ReactMarkdown>
+                    <ReactMarkdown
+                      remarkPlugins={[
+                        [remarkGfm, { singleTilde: false }],
+                        remarkMath,
+                        remarkFixGluedLatex,
+                        remarkPreprocessKatex,
+                        remarkSuperscriptPlugin,
+                      ]}
+                      rehypePlugins={[[rehypeKatex, rehypeKatexOptions]]}
+                    >
+                      {normalizeMarkdownMath(reparsedResult)}
+                    </ReactMarkdown>
                   </div> : <pre className="whitespace-pre-wrap font-mono text-[11px]">{reparsedResult}</pre>}
                 </div>
                 <p className="text-[11px] text-[var(--pq-text-faint)]">{l('结果已填入编辑区，可继续手动调整后保存。', 'The result is in the editor; adjust it manually before saving.')}</p>

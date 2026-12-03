@@ -27,7 +27,15 @@ import { useLocaleText } from '../../i18n/uiLanguage';
 import { confirmAction } from '../../ui/confirmHost';
 import { toast } from '../../ui/toast';
 import { IconButton } from '../../ui/button';
-import { buildRenderableBlocks, extractCaptionFromMineruBlock, extractTextFromMineruBlock, extractTableHtmlFromMineruBlock, renderListMarkdownContent } from '../../services/mineru';
+import {
+  buildRenderableBlocks,
+  extractCaptionFromMineruBlock,
+  extractMineruHeadingLevel,
+  extractTableFootnoteFromMineruBlock,
+  extractTableHtmlFromMineruBlock,
+  extractTextFromMineruBlock,
+  renderListMarkdownContent,
+} from '../../services/mineru';
 import { htmlTableToMarkdown } from '../../utils/markdown';
 import type { BlockReparseOverrideApi } from '../../services/blockReparseOverrides';
 import type {
@@ -307,12 +315,13 @@ function BlockViewer({
       // Markdown 渲染器也不会把它当表格显示。
       const caption = extractCaptionFromMineruBlock(block).trim();
       const table = htmlTableToMarkdown(extractTableHtmlFromMineruBlock(block) ?? '').trim();
+      const footnote = extractTableFootnoteFromMineruBlock(block).trim();
 
       if (!table) {
         return extractTextFromMineruBlock(block);
       }
 
-      return [caption, table].filter(Boolean).join('\n\n');
+      return [caption, table, footnote].filter(Boolean).join('\n\n');
     }
 
     if (block.type === 'list') {
@@ -321,8 +330,10 @@ function BlockViewer({
 
     if (block.type === 'title') {
       const title = extractTextFromMineruBlock(block).trim();
-
-      return title ? `## ${title}` : '';
+      if (!title) return '';
+      if (/^#{1,6}\s+/.test(title)) return title;
+      const level = Math.max(1, Math.min(4, extractMineruHeadingLevel(block) ?? 2));
+      return `${'#'.repeat(level)} ${title}`;
     }
 
     if (block.type === 'equation') {

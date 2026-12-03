@@ -9,6 +9,7 @@ import type {
 } from '../types/reader';
 import { isValidBBox } from '../utils/bbox.ts';
 import {
+  htmlTableToMarkdown,
   normalizeMarkdownMath,
   normalizeRawLatexExpression,
   sanitizeDropCapArtifacts,
@@ -16,6 +17,8 @@ import {
 } from '../utils/markdown.ts';
 import { joinReadableText } from '../utils/text.ts';
 import { sanitizeMineruAssetReference } from '../shared/mineruCachePaths.cjs';
+
+export { htmlTableToMarkdown };
 
 // MinerU content 对象中的结构性字段：资产路径、几何与排版元数据。
 // 文本提取与 Markdown fallback 都必须忽略它们，避免把 images/<hash>.jpg
@@ -82,174 +85,6 @@ function getRecord(input: unknown): Record<string, unknown> | null {
   return input && typeof input === 'object' && !Array.isArray(input)
     ? (input as Record<string, unknown>)
     : null;
-}
-
-const HTML_NAMED_ENTITIES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  nbsp: ' ',
-  ensp: ' ',
-  emsp: ' ',
-  thinsp: ' ',
-  ndash: '–',
-  mdash: '—',
-  minus: '−',
-  times: '×',
-  divide: '÷',
-  plusmn: '±',
-  le: '≤',
-  ge: '≥',
-  ne: '≠',
-  approx: '≈',
-  deg: '°',
-  micro: 'μ',
-  alpha: 'α',
-  beta: 'β',
-  gamma: 'γ',
-  delta: 'δ',
-  epsilon: 'ε',
-  theta: 'θ',
-  lambda: 'λ',
-  mu: 'μ',
-  pi: 'π',
-  sigma: 'σ',
-  tau: 'τ',
-  phi: 'φ',
-  omega: 'ω',
-  Delta: 'Δ',
-  Sigma: 'Σ',
-  Omega: 'Ω',
-};
-
-function decodeHtmlEntities(input: string): string {
-  if (!input || !input.includes('&')) {
-    return input;
-  }
-
-  return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, entity: string) => {
-    if (entity.startsWith('#x') || entity.startsWith('#X')) {
-      const codePoint = Number.parseInt(entity.slice(2), 16);
-      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : full;
-    }
-    if (entity.startsWith('#')) {
-      const codePoint = Number.parseInt(entity.slice(1), 10);
-      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : full;
-    }
-    return HTML_NAMED_ENTITIES[entity] ?? full;
-  });
-}
-
-function stripHtml(input: string): string {
-  return decodeHtmlEntities(
-    input
-      .replace(/<br\s*\/?>/gi, ' ')
-      .replace(/<[^>]*>/g, ' '),
-  )
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function parsePositiveSpanAttr(attrs: string, name: 'colspan' | 'rowspan'): number {
-  const match = attrs.match(new RegExp(`\\b${name}\\s*=\\s*(?:"(\\d+)"|'(\\d+)'|(\\d+))`, 'i'));
-  const value = Number(match?.[1] ?? match?.[2] ?? match?.[3] ?? 1);
-  if (!Number.isFinite(value) || value < 1) {
-    return 1;
-  }
-  return Math.min(32, Math.floor(value));
-}
-
-function escapeMarkdownTableCell(value: string): string {
-  return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
-}
-
-/**
- * 将 MinerU 输出的表格 HTML 转换为规范 Markdown 表格：
- * - 解码 HTML 实体并保留表头与列对齐结构；
- * - 正确展开 colspan / rowspan 占用网格，避免数值错列；
- * - 非表格 HTML 安全退化为实体解码后的纯文本。
- */
-export function htmlTableToMarkdown(input: string): string {
-  const source = typeof input === 'string' ? input.trim() : '';
-  if (!source) {
-    return '';
-  }
-
-  const rowMatches = [...source.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
-  if (rowMatches.length === 0) {
-    return stripHtml(source);
-  }
-
-  const grid: string[][] = [];
-
-  for (let rowIndex = 0; rowIndex < rowMatches.length; rowIndex += 1) {
-    const rowHtml = rowMatches[rowIndex]?.[1] ?? '';
-    const cellMatches = [...rowHtml.matchAll(/<(th|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi)];
-    if (cellMatches.length === 0) {
-      continue;
-    }
-
-    if (!grid[rowIndex]) {
-      grid[rowIndex] = [];
-    }
-    const row = grid[rowIndex];
-    let colCursor = 0;
-
-    for (const cellMatch of cellMatches) {
-      const attrs = cellMatch[2] ?? '';
-      const rawCell = cellMatch[3] ?? '';
-
-      while (row[colCursor] !== undefined) {
-        colCursor += 1;
-      }
-
-      const colspan = parsePositiveSpanAttr(attrs, 'colspan');
-      const rowspan = parsePositiveSpanAttr(attrs, 'rowspan');
-      const cellText = escapeMarkdownTableCell(stripHtml(rawCell));
-
-      for (let r = 0; r < rowspan; r += 1) {
-        const targetRowIndex = rowIndex + r;
-        if (!grid[targetRowIndex]) {
-          grid[targetRowIndex] = [];
-        }
-        for (let c = 0; c < colspan; c += 1) {
-          const targetCol = colCursor + c;
-          if (grid[targetRowIndex][targetCol] === undefined) {
-            // 第一格保留正文；colspan/rowspan 衍生占位格留空（表头跨列保留首格标签，避免重复噪声）。
-            grid[targetRowIndex][targetCol] = r === 0 && c === 0 ? cellText : '';
-          }
-        }
-      }
-
-      colCursor += colspan;
-    }
-  }
-
-  const denseRows = grid.filter((row) => Array.isArray(row) && row.some((cell) => Boolean(cell)));
-  if (denseRows.length === 0) {
-    return stripHtml(source);
-  }
-
-  const columnCount = denseRows.reduce((max, row) => Math.max(max, row.length), 0);
-  if (columnCount <= 0) {
-    return stripHtml(source);
-  }
-
-  const normalizedRows = denseRows.map((row) =>
-    Array.from({ length: columnCount }, (_, colIndex) => row[colIndex] ?? ''),
-  );
-  const formatRow = (cells: string[]) => `| ${cells.join(' | ')} |`;
-  const separator = `| ${Array.from({ length: columnCount }, () => '---').join(' | ')} |`;
-
-  const [headerRow, ...bodyRows] = normalizedRows;
-  const lines = [formatRow(headerRow), separator, ...bodyRows.map(formatRow)];
-  return lines.join('\n');
 }
 
 function removeSpelledMineruTokenNoise(value: string): string {
@@ -412,6 +247,14 @@ function normalizeRawBlockType(rawType: unknown): string {
     return 'equation';
   }
 
+  if (lowerType.includes('algorithm')) {
+    return 'algorithm';
+  }
+
+  if (lowerType.includes('code')) {
+    return 'code';
+  }
+
   if (lowerType.includes('list')) {
     return 'list';
   }
@@ -539,8 +382,8 @@ function cleanMineruListText(value: string): string {
     .replace(/\btext\s*ist\s*text\b/gi, '')
     .replace(/\btextlist\s*text\b/gi, '')
     // eslint-disable-next-line no-control-regex -- 需要匹配并剔除不可见控制字符，保持原有字节级语义
-    .replace(/\btext\s*(?=[\x00\u2022\u25cf\u25aa\u25ab\u25e6\ufffd*+-])/gi, '')
-    .replace(/\s+/g, ' ')
+    .replace(/\btext\s*(?=[\x00\u2022\u25cf\u25aa\u25ab\u25e6\ufffd])/gi, '')
+    .replace(/[ \t]+/g, ' ')
     .trim();
 }
 
@@ -553,7 +396,18 @@ function isMineruListMetadataNoise(value: string): boolean {
 
   return normalized === 'text' || normalized === 'list' || normalized === 'textlist';
 }
-function splitBulletListItems(value: string): string[] {
+
+interface ParsedListItem {
+  kind: 'ordered' | 'prefixed' | 'unordered';
+  marker: string;
+  text: string;
+}
+
+const ORDERED_LIST_MARKER_PATTERN = /^(\d+[.)])\s+([\s\S]+)$/;
+const PREFIXED_LIST_MARKER_PATTERN = /^(\(\d+\)|\[\d+\]|[a-zA-Z]\))\s+([\s\S]+)$/;
+const UNORDERED_LIST_MARKER_PATTERN = /^[-*+]\s+([\s\S]+)$/;
+
+function splitListItems(value: string): ParsedListItem[] {
   const cleaned = cleanMineruListText(value);
 
   if (!cleaned) {
@@ -563,15 +417,43 @@ function splitBulletListItems(value: string): string[] {
   const normalized = cleaned
     // eslint-disable-next-line no-control-regex -- 需要匹配并剔除不可见控制字符，保持原有字节级语义
     .replace(/\s*[\x00\u2022\u25cf\u25aa\u25ab\u25e6\ufffd]\s*/g, '\n- ')
-    .replace(/\btext\s+(?=[\u4e00-\u9fff])/gi, '\n- ')
-    .replace(/\s+(?=\d+[.)]\s+)/g, '\n');
+    .replace(/(?<=\S)[ \t]+(?=\d+[.)]\s+)/g, '\n')
+    .replace(/(?<=\S)[ \t]+(?=\[\d+\]\s+)/g, '\n');
 
-  return normalized
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => line.replace(/^[-*+]\s+/, '').replace(/^\d+[.)]\s+/, '').trim())
-    .filter((line) => Boolean(line) && !isMineruListMetadataNoise(line));
+  const items: ParsedListItem[] = [];
+
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || isMineruListMetadataNoise(line)) {
+      continue;
+    }
+
+    const orderedMatch = line.match(ORDERED_LIST_MARKER_PATTERN);
+    if (orderedMatch) {
+      const text = orderedMatch[2].trim();
+      if (text && !isMineruListMetadataNoise(text)) {
+        items.push({ kind: 'ordered', marker: orderedMatch[1], text });
+      }
+      continue;
+    }
+
+    const prefixedMatch = line.match(PREFIXED_LIST_MARKER_PATTERN);
+    if (prefixedMatch) {
+      const text = prefixedMatch[2].trim();
+      if (text && !isMineruListMetadataNoise(text)) {
+        items.push({ kind: 'prefixed', marker: prefixedMatch[1], text });
+      }
+      continue;
+    }
+
+    const unorderedMatch = line.match(UNORDERED_LIST_MARKER_PATTERN);
+    const body = (unorderedMatch ? unorderedMatch[1] : line).trim();
+    if (body && !isMineruListMetadataNoise(body)) {
+      items.push({ kind: 'unordered', marker: '-', text: body });
+    }
+  }
+
+  return items;
 }
 
 function getMineruListItems(input: unknown): unknown[] {
@@ -604,10 +486,26 @@ export function renderListMarkdownContent(input: unknown): string {
     const record = getRecord(item);
     const content = record?.item_content ?? record?.list_content ?? record?.content ?? item;
 
-    return splitBulletListItems(renderInlineMarkdownContent(content));
+    return splitListItems(renderInlineMarkdownContent(content));
   });
 
-  return items.map((item) => `- ${item}`).join('\n');
+  if (items.length === 0) {
+    return '';
+  }
+
+  const allPrefixed = items.every((item) => item.kind === 'prefixed');
+  if (allPrefixed) {
+    return items.map((item) => `${item.marker} ${item.text}`).join('\n\n');
+  }
+
+  return items
+    .map((item) => {
+      if (item.kind === 'ordered' || item.kind === 'prefixed') {
+        return `${item.marker} ${item.text}`;
+      }
+      return `- ${item.text}`;
+    })
+    .join('\n');
 }
 
 export function extractTableHtmlFromMineruBlock(
@@ -688,6 +586,143 @@ export function extractCaptionFromMineruBlock(block: PositionedMineruBlock): str
   }
 }
 
+export function extractTableFootnoteFromMineruBlock(block: PositionedMineruBlock): string {
+  if (block.type !== 'table') {
+    return '';
+  }
+  return extractTypedContentText(block, ['table_footnote', 'footnote'], {
+    allowFallback: false,
+  });
+}
+
+function inferHeadingLevelFromText(titleText: string): number {
+  const trimmed = titleText.trim();
+  if (!trimmed) {
+    return 2;
+  }
+  if (/^(?:\d+\.\d+\.\d+(?:\.\d+)*|[A-Z]\.\d+\.\d+)\.?\s+/.test(trimmed)) {
+    return 4;
+  }
+  if (/^(?:\d+\.\d+|[A-Z]\.\d+)\.?\s+/.test(trimmed)) {
+    return 3;
+  }
+  if (
+    /^(?:\d+\.?|[IVX]+\.|Appendix\b|References\b|Abstract\b|Acknowledgments?\b|Conclusion\b|第[一二三四五六七八九十百\d]+[章节])/i.test(
+      trimmed,
+    )
+  ) {
+    return 2;
+  }
+  return 2;
+}
+
+function extractRawPreservedText(input: unknown): string {
+  if (input == null) {
+    return '';
+  }
+  if (typeof input === 'string') {
+    return input.replace(/\r\n?/g, '\n');
+  }
+  if (Array.isArray(input)) {
+    return input
+      .map((item) => {
+        if (typeof item === 'string') {
+          return item.replace(/\r\n?/g, '\n');
+        }
+        return renderInlineMarkdownContent(item);
+      })
+      .join('');
+  }
+  return renderInlineMarkdownContent(input);
+}
+
+function extractCodeFromMineruBlock(block: PositionedMineruBlock): {
+  caption: string;
+  language: string;
+  code: string;
+} {
+  const content = getRecord(block.content);
+  const caption = extractTypedContentText(block, ['code_caption', 'caption'], {
+    allowFallback: false,
+  });
+  const rawCodeSource =
+    content?.code_body ??
+    content?.code_content ??
+    content?.text ??
+    content?.content ??
+    block.content;
+  const code = extractRawPreservedText(rawCodeSource).replace(/^\n+|\n+$/g, '');
+
+  const rawLangCandidates = [content?.language, content?.lang, content?.sub_type];
+  let language = '';
+  for (const candidate of rawLangCandidates) {
+    if (typeof candidate !== 'string') continue;
+    const normalized = candidate.trim().toLowerCase();
+    if (
+      normalized &&
+      normalized !== 'code' &&
+      normalized !== 'algorithm' &&
+      /^[a-z0-9+#._-]{1,24}$/i.test(normalized)
+    ) {
+      language = normalized;
+      break;
+    }
+  }
+
+  return { caption, language, code };
+}
+
+export function extractAlgorithmFromMineruBlock(block: PositionedMineruBlock): {
+  caption: string;
+  lines: string[];
+} {
+  const content = getRecord(block.content);
+  const caption = extractTypedContentText(block, ['algorithm_caption', 'code_caption', 'caption'], {
+    allowFallback: false,
+  });
+  const rawBodySource =
+    content?.algorithm_content ??
+    content?.code_body ??
+    content?.text ??
+    content?.content ??
+    block.content;
+  const rawBody = extractRawPreservedText(rawBodySource);
+  const lines = rawBody
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/, ''))
+    .filter((line, index, arr) => {
+      if (line.trim()) return true;
+      // 去掉首尾空行，保留正文内部合理空行
+      return index > 0 && index < arr.length - 1;
+    });
+
+  return { caption, lines };
+}
+
+function formatTableMarkdownParts(
+  block: PositionedMineruBlock,
+  options: { forTranslation?: boolean } = {},
+): string {
+  const caption = extractCaptionFromMineruBlock(block).trim();
+  const tableHtml = extractTableHtmlFromMineruBlock(block);
+  const rawTableMarkdown = tableHtml ? htmlTableToMarkdown(tableHtml).trim() : '';
+  const footnote = extractTableFootnoteFromMineruBlock(block).trim();
+
+  let tableMarkdown = rawTableMarkdown;
+  if (options.forTranslation && tableMarkdown) {
+    const tableLines = tableMarkdown.split('\n');
+    const isOversized = tableMarkdown.length > 3500 || tableLines.length > 32;
+    if (isOversized) {
+      // 超长表格在单块翻译中仅保留表头（首行 + 分隔行），避免拖垮翻译批次
+      tableMarkdown = tableLines.slice(0, 2).join('\n');
+    }
+  }
+
+  const combined = [caption, tableMarkdown, footnote].filter(Boolean).join('\n\n');
+  return combined;
+}
+
 function toMarkdownFragment(block: PositionedMineruBlock, plainText: string): string {
   // 手动/AI 修正后的文本优先：用户已经确认过结构与版式，不再套用原始块类型模板。
   const textOverride = block.textOverride?.trim();
@@ -700,8 +735,15 @@ function toMarkdownFragment(block: PositionedMineruBlock, plainText: string): st
   const safeText = plainText || `未提取到 ${block.type} 文本`;
 
   switch (block.type) {
-    case 'title':
-      return `## ${structuredMarkdown || safeText}`;
+    case 'title': {
+      const headingBody = structuredMarkdown || safeText;
+      if (/^#{1,6}\s+/.test(headingBody)) {
+        return headingBody;
+      }
+      const rawLevel = extractMineruHeadingLevel(block) ?? inferHeadingLevelFromText(headingBody);
+      const clampedLevel = Math.max(1, Math.min(4, rawLevel));
+      return `${'#'.repeat(clampedLevel)} ${headingBody}`;
+    }
     case 'list': {
       const listMarkdown = renderListMarkdownContent(block.content);
       const fallbackListMarkdown = renderListMarkdownContent(structuredMarkdown || safeText);
@@ -712,25 +754,33 @@ function toMarkdownFragment(block: PositionedMineruBlock, plainText: string): st
       const mathText = extractMathText(block.content);
       return mathText ? `$$\n${mathText}\n$$` : structuredMarkdown || safeText;
     }
+    case 'code': {
+      const { caption, language, code } = extractCodeFromMineruBlock(block);
+      const body = code || safeText;
+      const fence = body.includes('```') ? '````' : '```';
+      const fenced = `${fence}${language}\n${body}\n${fence}`;
+      return caption ? `${caption}\n\n${fenced}` : fenced;
+    }
     case 'algorithm': {
-      if (structuredMarkdown) {
-        return structuredMarkdown
-          .split('\n')
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .join('\n\n');
+      const { caption, lines } = extractAlgorithmFromMineruBlock(block);
+      const body = lines.join('\n');
+      if (caption && body) {
+        return `${caption}\n${body}`;
       }
-      return safeText;
+      return caption || body || structuredMarkdown || safeText;
     }
     case 'image': {
       // 无图注且无 OCR 正文的视觉块不产生文本片段：纯资源路径不应成为
       // 翻译单元，界面也不需要“未提取到文本”之类的占位说明。
       const imageText = structuredMarkdown || plainText;
-      return imageText ? `**图片说明** ${imageText}` : '';
+      return imageText || '';
     }
     case 'table': {
-      const tableText = structuredMarkdown || plainText;
-      return tableText ? `**表格说明** ${tableText}` : '';
+      const formatted = formatTableMarkdownParts(block);
+      if (formatted) {
+        return formatted;
+      }
+      return structuredMarkdown || plainText || '';
     }
     case 'caption':
       return `> ${structuredMarkdown || safeText}`;
@@ -821,6 +871,14 @@ function mapFlatContentType(rawBlock: Record<string, unknown>): string {
     return 'equation';
   }
 
+  if (lowerType.includes('algorithm')) {
+    return 'algorithm';
+  }
+
+  if (lowerType.includes('code')) {
+    return 'code';
+  }
+
   if (lowerType.includes('table')) {
     return 'table';
   }
@@ -844,6 +902,7 @@ function pickFlatContent(rawBlock: Record<string, unknown>): Record<string, unkn
   const contentKeys = [
     'text',
     'text_level',
+    'level',
     'table_body',
     'table_caption',
     'table_footnote',
@@ -855,8 +914,11 @@ function pickFlatContent(rawBlock: Record<string, unknown>): Record<string, unkn
     'algorithm_caption',
     'img_path',
     'code_body',
+    'code_content',
     'code_caption',
     'code_footnote',
+    'language',
+    'lang',
     'sub_type',
   ];
   const content: Record<string, unknown> = {};
@@ -1409,12 +1471,13 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
   }
 
   if (block.type === 'table') {
-    // 图注和表格正文都要进入索引：只有图注时表格正文无法被检索到。
+    // 图注、表格正文与表注都进入索引，确保 RAG 与摘要完整可见。
     const caption = extractCaptionFromMineruBlock(block);
     const tableHtml = extractTableHtmlFromMineruBlock(block);
     const tableText = tableHtml ? htmlTableToMarkdown(tableHtml) : '';
+    const footnote = extractTableFootnoteFromMineruBlock(block);
 
-    return [caption, tableText].map((value) => value.trim()).filter(Boolean).join('\n\n');
+    return [caption, tableText, footnote].map((value) => value.trim()).filter(Boolean).join('\n\n');
   }
 
   if (block.type === 'image') {
@@ -1435,12 +1498,31 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
     return extractMathText(block.content);
   }
 
+  if (block.type === 'code') {
+    const { caption, code } = extractCodeFromMineruBlock(block);
+    return [caption, code].filter(Boolean).join('\n\n');
+  }
+
+  if (block.type === 'algorithm') {
+    const { caption, lines } = extractAlgorithmFromMineruBlock(block);
+    return [caption, lines.join('\n')].filter(Boolean).join('\n');
+  }
+
   return sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content)));
 }
 
 export function extractTranslatableMarkdownFromMineruBlock(
   block: PositionedMineruBlock,
 ): string {
+  if (block.textOverride?.trim()) {
+    return block.textOverride.trim();
+  }
+  if (block.type === 'table') {
+    const formatted = formatTableMarkdownParts(block, { forTranslation: true });
+    if (formatted) {
+      return formatted;
+    }
+  }
   const plainText = extractTextFromMineruBlock(block);
   return toMarkdownFragment(block, plainText);
 }
@@ -1453,6 +1535,10 @@ export function buildRenderableBlocks(
     const plainText = extractTextFromMineruBlock(block);
     const mathText = block.type === 'equation' ? extractMathText(block.content) : undefined;
     const tableHtml = block.type === 'table' ? extractTableHtmlFromMineruBlock(block) : undefined;
+    const tableFootnote =
+      block.type === 'table' ? extractTableFootnoteFromMineruBlock(block) || undefined : undefined;
+    const algorithmData =
+      block.type === 'algorithm' ? extractAlgorithmFromMineruBlock(block) : undefined;
     const captionText =
       block.type === 'table' || block.type === 'image'
         ? extractCaptionFromMineruBlock(block)
@@ -1472,6 +1558,8 @@ export function buildRenderableBlocks(
       markdown: toMarkdownFragment(block, plainText),
       mathText,
       tableHtml,
+      tableFootnote,
+      algorithmData,
       captionText,
       assetPath:
         usableMineruPath && assetReference

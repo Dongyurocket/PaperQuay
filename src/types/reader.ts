@@ -40,6 +40,8 @@ export type MineruKnownBlockType =
   | "table"
   | "caption"
   | "equation"
+  | "code"
+  | "algorithm"
   | "page_header"
   | "page_footer"
   | "page_number"
@@ -97,6 +99,11 @@ export interface RenderableMineruBlock {
   markdown: string;
   mathText?: string;
   tableHtml?: string;
+  tableFootnote?: string;
+  algorithmData?: {
+    caption: string;
+    lines: string[];
+  };
   captionText?: string;
   assetPath?: string;
   assetCacheDir?: string;

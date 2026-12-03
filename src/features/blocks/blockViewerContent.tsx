@@ -1,4 +1,6 @@
 import {
+  AlertTriangle,
+  Columns2,
   Expand,
   ImageIcon,
   Languages,
@@ -9,7 +11,6 @@ import {
   Sparkles,
   Table2,
 } from 'lucide-react';
-import katex from 'katex';
 import {
   memo,
   useEffect,
@@ -39,12 +40,17 @@ import { usePdfBlockCrop } from '../pdf/pdfBlockCrop';
 import { cn } from '../../utils/cn';
 import { Dialog } from '../../ui/dialog';
 import {
+  createRehypeKatexOptions,
+  remarkPreprocessKatex,
+  renderAcademicKatex,
+} from '../../utils/katexConfig';
+import {
   normalizeMarkdownMath,
   normalizeRawLatexExpression,
   remarkFixGluedLatex,
   remarkSuperscriptPlugin,
 } from '../../utils/markdown';
-import { sanitizeMineruTableHtml } from '../../utils/safeHtml';
+import { sanitizeAndRenderMineruTableHtml } from '../../utils/safeHtml';
 
 function hasActiveTextSelection() {
   const selection = window.getSelection();
@@ -121,12 +127,14 @@ function EquationContentComponent({
   block,
   pdfSource,
   onToggleCrop,
+  onOpenReparse,
 }: {
   latex: string;
   scale: number;
   block?: PositionedMineruBlock;
   pdfSource?: PdfSource;
   onToggleCrop?: () => void;
+  onOpenReparse?: (block: PositionedMineruBlock, mode: 'manual' | 'ai') => void;
 }) {
   const l = useLocaleText();
   const [showInlineCrop, setShowInlineCrop] = useState(false);
@@ -137,51 +145,57 @@ function EquationContentComponent({
     return normalizeRawLatexExpression(rawLatex);
   }, [latex]);
 
-  const renderedEquation = useMemo(() => {
-    try {
-      return {
-        html: katex.renderToString(normalizedLatex, {
-          displayMode: true,
-          throwOnError: true,
-          strict: 'ignore',
-          trust: false,
-        }),
-        error: '',
-      };
-    } catch (error) {
-      return {
-        html: '',
-        error: error instanceof Error ? error.message : 'KaTeX render failed',
-      };
+  const renderedEquation = useMemo(
+    () => renderAcademicKatex(normalizedLatex, { displayMode: true }),
+    [normalizedLatex],
+  );
+
+  const hasValidBBox = Boolean(block && isValidBBox(block.bbox) && pdfSource);
+
+  const triggerCrop = () => {
+    if (onToggleCrop) {
+      onToggleCrop();
+    } else {
+      setShowInlineCrop((prev) => !prev);
     }
-  }, [normalizedLatex]);
+  };
 
   if (!renderedEquation.html) {
-    const hasValidBBox = block && isValidBBox(block.bbox) && pdfSource;
-
     return (
       <div className="my-1 overflow-x-auto rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3.5 py-3 text-[var(--pq-danger)] ">
-        <div className="mb-2 flex items-center justify-between">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-[0.16em]">
-            Formula parse failed
+            {l('公式解析失败', 'Formula parse failed')}
           </span>
-          {hasValidBBox ? (
-            <button
-              type="button"
-              onClick={() => {
-                if (onToggleCrop) {
-                  onToggleCrop();
-                } else {
-                  setShowInlineCrop((prev) => !prev);
-                }
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-surface-1)] px-2.5 py-1 text-xs font-semibold text-[var(--pq-danger)] shadow-xs transition-colors hover:bg-[var(--pq-error-bg)]"
-              title={l('使用 PDF.js 裁剪并展示该区域的原版矢量图', 'Crop and display the original vector region using PDF.js')}
-            >
-              <Scan className="h-3.5 w-3.5" />
-              <span>{l('查看原 PDF 切片', 'View PDF Crop')}</span>
-            </button>
-          ) : null}
+          <div className="flex items-center gap-1.5">
+            {hasValidBBox ? (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  triggerCrop();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-surface-1)] px-2.5 py-1 text-xs font-semibold text-[var(--pq-danger)] shadow-xs transition-colors hover:bg-[var(--pq-error-bg)]"
+                title={l('使用 PDF.js 裁剪并展示该区域的原版矢量图', 'Crop and display the original vector region using PDF.js')}
+              >
+                <Scan className="h-3.5 w-3.5" />
+                <span>{l('查看原 PDF 切片', 'View PDF Crop')}</span>
+              </button>
+            ) : null}
+            {block && onOpenReparse ? (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenReparse(block, 'ai');
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)] bg-[var(--pq-surface-1)] px-2.5 py-1 text-xs font-semibold text-[var(--pq-accent)] shadow-xs transition-colors hover:bg-[var(--pq-accent-bg)]"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{l('AI 重析', 'AI Re-parse')}</span>
+              </button>
+            ) : null}
+          </div>
         </div>
         <pre className="whitespace-pre-wrap text-xs leading-relaxed">
           {normalizedLatex || latex}
@@ -203,11 +217,59 @@ function EquationContentComponent({
   }
 
   return (
-    <div
-      className="my-1 overflow-x-auto overflow-y-hidden rounded-xl bg-[var(--pq-surface-2)] px-3 py-2 text-[var(--pq-text)] [&_.katex-display]:my-0 [&_.katex]:text-[var(--pq-text)]"
-      style={{ fontSize: `${15 * scale}px` }}
-      dangerouslySetInnerHTML={{ __html: renderedEquation.html }}
-    />
+    <div className="my-1 space-y-1.5">
+      <div
+        className="overflow-x-auto overflow-y-hidden rounded-xl bg-[var(--pq-surface-2)] px-3 py-2 text-[var(--pq-text)] [&_.katex-display]:my-0 [&_.katex]:text-[var(--pq-text)]"
+        style={{ fontSize: `${15 * scale}px` }}
+        dangerouslySetInnerHTML={{ __html: renderedEquation.html }}
+      />
+      {renderedEquation.degraded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-warning)]">
+          <div className="flex min-w-0 items-center gap-1.5" title={renderedEquation.error}>
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">
+              {l('部分符号未能完整渲染', 'Some symbols could not be fully rendered')}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {hasValidBBox ? (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  triggerCrop();
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] transition hover:text-[var(--pq-text)]"
+              >
+                <Scan className="h-3 w-3" />
+                <span>{l('查看原 PDF 切片', 'View PDF Crop')}</span>
+              </button>
+            ) : null}
+            {block && onOpenReparse ? (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenReparse(block, 'ai');
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)] bg-[var(--pq-surface-1)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg)]"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>{l('AI 重析', 'AI Re-parse')}</span>
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      {showInlineCrop && hasValidBBox && block && pdfSource ? (
+        <BlockPdfCropViewer
+          source={pdfSource}
+          block={block}
+          scale={scale}
+          onClose={() => setShowInlineCrop(false)}
+        />
+      ) : null}
+    </div>
   );
 }
 
@@ -221,6 +283,7 @@ function MarkdownContentComponent({
   scale: number;
 }) {
   const normalizedMarkdown = useMemo(() => normalizeMarkdownMath(markdown), [markdown]);
+  const rehypeKatexOptions = useMemo(() => createRehypeKatexOptions(), []);
   const bodyStyle = {
     fontSize: `${15 * scale}px`,
     lineHeight: `${31 * scale}px`,
@@ -228,9 +291,15 @@ function MarkdownContentComponent({
 
   return (
     <ReactMarkdown
-      className="prose prose-slate max-w-none prose-headings:tracking-tight prose-a:text-[var(--pq-accent)] prose-strong:text-[var(--pq-text)] dark:prose-invert dark:prose-strong:text-[var(--pq-text)] [&_.katex]:text-[var(--pq-text)] dark:[&_.katex]:text-[var(--pq-text)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-2"
-      remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkFixGluedLatex, remarkSuperscriptPlugin]}
-      rehypePlugins={[[rehypeKatex, { strict: 'ignore', throwOnError: false }]]}
+      className="prose prose-slate max-w-none prose-headings:tracking-tight prose-a:text-[var(--pq-accent)] prose-strong:text-[var(--pq-text)] dark:prose-invert dark:prose-strong:text-[var(--pq-text)] [&_.katex]:text-[var(--pq-text)] dark:[&_.katex]:text-[var(--pq-text)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:border [&_pre]:border-[var(--pq-border)] [&_pre]:bg-[var(--pq-surface-2)] [&_pre]:p-3.5 [&_pre]:font-mono [&_pre]:text-[0.86em] [&_pre]:leading-relaxed [&_pre]:text-[var(--pq-text)] [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-inherit"
+      remarkPlugins={[
+        [remarkGfm, { singleTilde: false }],
+        remarkMath,
+        remarkFixGluedLatex,
+        remarkPreprocessKatex,
+        remarkSuperscriptPlugin,
+      ]}
+      rehypePlugins={[[rehypeKatex, rehypeKatexOptions]]}
       components={{
         sup: ({ children }) => (
           <sup className="align-super text-[0.72em] font-medium leading-none text-[var(--pq-text)] dark:text-[var(--pq-text)]">
@@ -273,10 +342,10 @@ function MarkdownContentComponent({
         ),
         h1: ({ children }) => (
           <h1
-            className="my-0 font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            className="my-0 font-bold tracking-tight text-[var(--pq-text)] dark:text-[var(--pq-text)]"
             style={{
-              fontSize: `${30 * scale}px`,
-              lineHeight: `${40 * scale}px`,
+              fontSize: `${26 * scale}px`,
+              lineHeight: `${34 * scale}px`,
             }}
           >
             {children}
@@ -284,14 +353,36 @@ function MarkdownContentComponent({
         ),
         h2: ({ children }) => (
           <h2
-            className="my-0 font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            className="my-0 border-b border-[var(--pq-border)]/70 pb-1.5 font-semibold tracking-tight text-[var(--pq-text)] dark:text-[var(--pq-text)]"
             style={{
-              fontSize: `${25 * scale}px`,
-              lineHeight: `${36 * scale}px`,
+              fontSize: `${21 * scale}px`,
+              lineHeight: `${30 * scale}px`,
             }}
           >
             {children}
           </h2>
+        ),
+        h3: ({ children }) => (
+          <h3
+            className="my-0 font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            style={{
+              fontSize: `${17.5 * scale}px`,
+              lineHeight: `${26 * scale}px`,
+            }}
+          >
+            {children}
+          </h3>
+        ),
+        h4: ({ children }) => (
+          <h4
+            className="my-0 font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]"
+            style={{
+              fontSize: `${15.5 * scale}px`,
+              lineHeight: `${24 * scale}px`,
+            }}
+          >
+            {children}
+          </h4>
         ),
         blockquote: ({ children }) => (
           <blockquote
@@ -438,12 +529,15 @@ function AssetFigure({
   );
 }
 
+type TableViewMode = 'rendered' | 'snapshot' | 'compare';
+
 function TableContentComponent({
   assetPath,
   assetCacheDir,
   assetReference,
   captionText,
   tableHtml,
+  tableFootnote,
   fallbackMarkdown,
   translatedText,
   showTranslatedOnly,
@@ -455,6 +549,7 @@ function TableContentComponent({
   assetReference?: string;
   captionText?: string;
   tableHtml?: string;
+  tableFootnote?: string;
   fallbackMarkdown: string;
   translatedText?: string;
   showTranslatedOnly: boolean;
@@ -462,50 +557,135 @@ function TableContentComponent({
   scale: number;
 }) {
   const l = useLocaleText();
+  const [tableViewMode, setTableViewMode] = useState<TableViewMode>('rendered');
   const sanitizedTableHtml = useMemo(
-    () => (tableHtml ? sanitizeMineruTableHtml(tableHtml) : ''),
+    () => (tableHtml ? sanitizeAndRenderMineruTableHtml(tableHtml) : ''),
     [tableHtml],
   );
+  const hasRenderedTable = Boolean(sanitizedTableHtml);
+  const hasSnapshotAsset = Boolean(assetPath);
+  const showSnapshotFigure =
+    !hasRenderedTable || tableViewMode === 'snapshot' || tableViewMode === 'compare';
+  const showRenderedTable =
+    hasRenderedTable && (tableViewMode === 'rendered' || tableViewMode === 'compare');
 
   return (
-    <div className="space-y-4">
-      <AssetFigure
-        assetPath={assetPath}
-        assetCacheDir={assetCacheDir}
-        assetReference={assetReference}
-        label={captionText || l('表格截图', 'Table Snapshot')}
-        emptyText={l('没有找到对应的表格截图', 'No matching table snapshot was found')}
-        emptyIcon={<Table2 className="h-7 w-7" strokeWidth={1.8} />}
-        scale={scale}
-      />
-
-      {showTranslatedOnly ? (
-        <MarkdownContent markdown={translatedText || fallbackMarkdown} scale={scale} />
-      ) : (
-        <>
+    <div className="space-y-3">
+      {!showTranslatedOnly && (captionText || (hasRenderedTable && hasSnapshotAsset)) ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
           {captionText ? (
             <div
-              className="font-medium leading-6 text-[var(--pq-text-muted)]"
+              className="min-w-0 flex-1 font-medium text-[var(--pq-text)]"
               style={{
                 fontSize: `${14 * scale}px`,
-                lineHeight: `${24 * scale}px`,
+                lineHeight: `${22 * scale}px`,
               }}
             >
               {captionText}
             </div>
+          ) : (
+            <span className="text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
+              {l('表格', 'Table')}
+            </span>
+          )}
+          {hasRenderedTable && hasSnapshotAsset ? (
+            <div
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5 text-[11px]"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => setTableViewMode('rendered')}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors',
+                  tableViewMode === 'rendered'
+                    ? 'bg-[var(--pq-surface-1)] text-[var(--pq-text)] shadow-xs'
+                    : 'text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
+                )}
+              >
+                <Table2 className="h-3 w-3" />
+                <span>{l('渲染表格', 'Rendered')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTableViewMode('snapshot')}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors',
+                  tableViewMode === 'snapshot'
+                    ? 'bg-[var(--pq-surface-1)] text-[var(--pq-text)] shadow-xs'
+                    : 'text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
+                )}
+              >
+                <ImageIcon className="h-3 w-3" />
+                <span>{l('原表截图', 'Snapshot')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTableViewMode('compare')}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition-colors',
+                  tableViewMode === 'compare'
+                    ? 'bg-[var(--pq-surface-1)] text-[var(--pq-text)] shadow-xs'
+                    : 'text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
+                )}
+              >
+                <Columns2 className="h-3 w-3" />
+                <span>{l('上下对照', 'Compare')}</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {showTranslatedOnly ? (
+        <div className="space-y-3">
+          {hasSnapshotAsset && !translatedText ? (
+            <AssetFigure
+              assetPath={assetPath}
+              assetCacheDir={assetCacheDir}
+              assetReference={assetReference}
+              label={captionText || l('表格截图', 'Table Snapshot')}
+              emptyText={l('没有找到对应的表格截图', 'No matching table snapshot was found')}
+              emptyIcon={<Table2 className="h-7 w-7" strokeWidth={1.8} />}
+              scale={scale}
+            />
+          ) : null}
+          <MarkdownContent markdown={translatedText || fallbackMarkdown} scale={scale} />
+        </div>
+      ) : (
+        <>
+          {showSnapshotFigure ? (
+            <AssetFigure
+              assetPath={assetPath}
+              assetCacheDir={assetCacheDir}
+              assetReference={assetReference}
+              label={captionText || l('表格截图', 'Table Snapshot')}
+              emptyText={l('没有找到对应的表格截图', 'No matching table snapshot was found')}
+              emptyIcon={<Table2 className="h-7 w-7" strokeWidth={1.8} />}
+              scale={scale}
+            />
           ) : null}
 
-          {sanitizedTableHtml ? (
-            <div className="overflow-auto rounded-[20px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
+          {showRenderedTable ? (
+            <div className="overflow-auto rounded-[16px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
               <div
                 className="mineru-table min-w-max p-4"
                 style={{ fontSize: `${14 * scale}px` }}
                 dangerouslySetInnerHTML={{ __html: sanitizedTableHtml }}
               />
             </div>
-          ) : (
+          ) : !hasRenderedTable && fallbackMarkdown ? (
             <MarkdownContent markdown={fallbackMarkdown} scale={scale} />
-          )}
+          ) : null}
+
+          {tableFootnote ? (
+            <div
+              className="border-t border-[var(--pq-border)]/60 pt-2 text-[var(--pq-text-muted)]"
+              style={{ fontSize: `${12.5 * scale}px` }}
+            >
+              <MarkdownContent markdown={tableFootnote} scale={Math.max(0.82, scale * 0.86)} />
+            </div>
+          ) : null}
 
           {showBilingual && translatedText ? (
             <div className="rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 ">
@@ -523,6 +703,55 @@ function TableContentComponent({
 }
 
 const TableContent = memo(TableContentComponent);
+
+function AlgorithmContentComponent({
+  caption,
+  lines,
+  scale,
+}: {
+  caption: string;
+  lines: string[];
+  scale: number;
+}) {
+  return (
+    <div className="my-1 overflow-x-auto rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
+      {caption ? (
+        <div
+          className="border-b-2 border-[var(--pq-text)]/20 bg-[var(--pq-surface-2)]/70 px-4 py-2 font-semibold text-[var(--pq-text)]"
+          style={{ fontSize: `${14 * scale}px` }}
+        >
+          <MarkdownContent markdown={caption} scale={Math.max(0.88, scale * 0.94)} />
+        </div>
+      ) : null}
+      <div className="divide-y divide-[var(--pq-border)]/35 px-4 py-2.5 font-mono">
+        {lines.map((line, idx) => {
+          const leadingSpaces = line.match(/^[ \t]*/)?.[0] ?? '';
+          const indentCh = leadingSpaces.replace(/\t/g, '  ').length;
+          const trimmed = line.trim();
+          return (
+            <div
+              key={`${idx}-${trimmed.slice(0, 24)}`}
+              className="py-0.5 text-[var(--pq-text)]"
+              style={{
+                paddingLeft: `${Math.min(indentCh, 24) * 0.65}em`,
+                fontSize: `${13.5 * scale}px`,
+                lineHeight: `${22 * scale}px`,
+              }}
+            >
+              {trimmed ? (
+                <MarkdownContent markdown={trimmed} scale={Math.max(0.86, scale * 0.9)} />
+              ) : (
+                <span className="inline-block h-3" />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+const AlgorithmContent = memo(AlgorithmContentComponent);
 
 function ImageContentComponent({
   assetPath,
@@ -546,9 +775,10 @@ function ImageContentComponent({
   scale: number;
 }) {
   const l = useLocaleText();
+  const activeCaptionMarkdown = showTranslatedOnly ? translatedText || fallbackMarkdown : fallbackMarkdown;
 
   return (
-    <div className="space-y-4">
+    <figure className="m-0 space-y-3">
       <AssetFigure
         assetPath={assetPath}
         assetCacheDir={assetCacheDir}
@@ -559,10 +789,11 @@ function ImageContentComponent({
         scale={scale}
       />
 
-      <MarkdownContent
-        markdown={showTranslatedOnly ? translatedText || fallbackMarkdown : fallbackMarkdown}
-        scale={scale}
-      />
+      {activeCaptionMarkdown.trim() ? (
+        <figcaption className="px-1 text-[var(--pq-text-muted)]">
+          <MarkdownContent markdown={activeCaptionMarkdown} scale={Math.max(0.88, scale * 0.94)} />
+        </figcaption>
+      ) : null}
 
       {showBilingual && translatedText ? (
         <div className="rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 ">
@@ -573,7 +804,7 @@ function ImageContentComponent({
           <MarkdownContent markdown={translatedText} scale={scale} />
         </div>
       ) : null}
-    </div>
+    </figure>
   );
 }
 
@@ -735,7 +966,19 @@ function BlockItemComponent({
   registerRef,
 }: BlockItemProps) {
   const l = useLocaleText();
-  const { block, markdown, mathText, plainText, tableHtml, captionText, assetPath, assetCacheDir, assetReference } = renderable;
+  const {
+    block,
+    markdown,
+    mathText,
+    plainText,
+    tableHtml,
+    tableFootnote,
+    algorithmData,
+    captionText,
+    assetPath,
+    assetCacheDir,
+    assetReference,
+  } = renderable;
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const clickTimerRef = useRef<number | null>(null);
   const hasTranslation = Boolean(translatedText?.trim());
@@ -744,20 +987,27 @@ function BlockItemComponent({
   const baseMarkdown = customOverrideMarkdown || markdown;
   const effectiveMarkdown = showTranslatedOnly ? translatedText || baseMarkdown : baseMarkdown;
   const effectivePlainText = showTranslatedOnly ? translatedText || plainText : plainText;
-  const displayMarkdown = useMemo(
-    () =>
-      block.type === 'list'
-        ? renderListMarkdownContent(effectiveMarkdown || effectivePlainText || baseMarkdown)
-        : effectiveMarkdown,
-    [block.type, effectiveMarkdown, effectivePlainText, baseMarkdown],
-  );
-  const displayTranslatedMarkdown = useMemo(
-    () =>
-      block.type === 'list' && translatedText
-        ? renderListMarkdownContent(translatedText)
-        : translatedText,
-    [block.type, translatedText],
-  );
+  const hasStructuredListSyntax = (value: string) =>
+    /^\s*(?:[-*+]|\d+[.)]|\(\d+\)|\[\d+\]|[a-zA-Z]\))\s+/m.test(value);
+  const displayMarkdown = useMemo(() => {
+    if (block.type !== 'list') {
+      return effectiveMarkdown;
+    }
+    // 用户自定义编辑/AI 重析或已经具备规范列表标记的 Markdown 不再二次重写
+    if (customOverrideMarkdown || hasStructuredListSyntax(effectiveMarkdown)) {
+      return effectiveMarkdown;
+    }
+    return renderListMarkdownContent(effectiveMarkdown || effectivePlainText || baseMarkdown);
+  }, [block.type, customOverrideMarkdown, effectiveMarkdown, effectivePlainText, baseMarkdown]);
+  const displayTranslatedMarkdown = useMemo(() => {
+    if (block.type !== 'list' || !translatedText) {
+      return translatedText;
+    }
+    if (hasStructuredListSyntax(translatedText)) {
+      return translatedText;
+    }
+    return renderListMarkdownContent(translatedText);
+  }, [block.type, translatedText]);
 
   useEffect(
     () => () => {
@@ -983,6 +1233,7 @@ function BlockItemComponent({
               assetReference={assetReference}
               captionText={captionText}
               tableHtml={tableHtml}
+              tableFootnote={tableFootnote}
               fallbackMarkdown={markdown}
               translatedText={translatedText}
               showTranslatedOnly={showTranslatedOnly}
@@ -1000,6 +1251,13 @@ function BlockItemComponent({
                   block={block}
                   pdfSource={pdfSource}
                   onToggleCrop={onTogglePdfCrop}
+                  onOpenReparse={onOpenReparse}
+                />
+              ) : block.type === 'algorithm' && algorithmData && !showTranslatedOnly ? (
+                <AlgorithmContent
+                  caption={algorithmData.caption}
+                  lines={algorithmData.lines}
+                  scale={scale}
                 />
               ) : (
                 <MarkdownContent markdown={displayMarkdown} scale={scale} />

@@ -1,7 +1,7 @@
 # MinerU 识别链路、后处理正则化与排版美观度综合优化计划
 
 - 日期：2026-12-02（2026-12-03 基于 0.5.0 复核更新）
-- 状态：**进行中（D1–D5 均采用推荐方案）** — Batch 1 已完成并合并至 `main`；Batch 2 / Batch 3 待实施
+- 状态：**进行中（D1–D5 均采用推荐方案）** — Batch 1、Batch 2 已完成并合并至 `main`；Batch 3 实施中
 - 代码基线：`main` `3161656`（0.5.0；原规划基线为 `b8e6172` / 0.4.46）
 - 关联：
   - [2026-12-02 知识库检索、知识图谱、侧边会话与内置 Prompt 综合优化计划](2026-12-02-rag-graph-sidechat-prompts-optimization.md)（已于 0.5.0 完成 Batch 1–4 合并，与本计划存在 `htmlTableToMarkdown`、KaTeX 沙盒渲染、块悬停「问 AI」按钮及 `pdfBlockCrop` 复用四处衔接点）

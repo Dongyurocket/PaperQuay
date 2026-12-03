@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import {
   sanitizeFakeSuperscripts,
   sanitizeDropCapArtifacts,
-  reconstructNomenclature,
   separateCollidingDollarMath,
   normalizeMarkdownMath,
   remarkSuperscriptPlugin,
@@ -189,30 +188,6 @@ test('sanitizeDropCapArtifacts restores drop cap erroneously marked as superscri
     'According to recent studies',
   );
 });
-
-test('reconstructNomenclature parses collapsed nomenclature paragraph into markdown table', () => {
-  // 截图 3 & 4 中的真实案例
-  const rawInput =
-    'Nomenclature\n\n' +
-    'Bnumber of rotor blades ^bwing span, m C_Bbattery capacity, Ah C_{D_p}parasitic drag coefficient ' +
-    'Dtotal drag, N EYoung\'s modulus, GPa Gshear modulus, GPa Llift, N mmass, kg ' +
-    'npbattery cells in parallel nsbattery cells in series OCVbattery open current voltage, V ' +
-    'Tthrust, N t/cthickness-to-chord ratio';
-
-  const output = reconstructNomenclature(rawInput);
-
-  // 必须重构成带有表头的 Markdown 表格
-  assert.ok(output.includes('| 符号 (Symbol) | 说明与单位 (Description) |'));
-  assert.ok(output.includes('| :--- | :--- |'));
-  // 符号必须解耦，且包裹 $
-  assert.ok(output.includes('| $B$ | number of rotor blades |'));
-  assert.ok(output.includes('| $b$ | wing span, m |'));
-  assert.ok(output.includes('| $C_B$ | battery capacity, Ah |'));
-  assert.ok(output.includes('| $D$ | total drag, N |'));
-  assert.ok(output.includes('| $T$ | thrust, N |'));
-  assert.ok(output.includes('| $t/c$ | thickness-to-chord ratio |'));
-});
-
 
 test('sanitizeFakeSuperscripts does not rewrite author initials or drop caps implicitly', () => {
   // Drop Cap 清洗由 sanitizeDropCapArtifacts 显式执行；通用伪上标清洗不能

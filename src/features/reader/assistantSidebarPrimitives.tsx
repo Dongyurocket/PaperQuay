@@ -11,6 +11,7 @@ import type { PaperSummary, SelectedExcerpt } from '../../types/reader';
 import { confirmAction } from '../../ui/confirmHost';
 import { cn } from '../../utils/cn';
 import { normalizeMarkdownMath, remarkFixGluedLatex, remarkSuperscriptPlugin } from '../../utils/markdown';
+import { createRehypeKatexOptions, remarkPreprocessKatex } from '../../utils/katexConfig';
 import { readerMarkdownNormalizationCache } from './readerAssistantSidebarProps';
 import { getSummarySectionLabel, parseSummarySections, resolveSummaryPanelState, type SummarySectionKey } from './overview/summarySections';
 
@@ -229,8 +230,14 @@ const MarkdownPreview = memo(function MarkdownPreview({
           '[&_hr]:my-5 [&_hr]:border-[var(--pq-border)] [&_.katex]:text-[var(--pq-text)] [&_.katex-display]:my-4 [&_.katex-display]:overflow-x-auto [&_.katex-display]:overflow-y-hidden [&_.katex-display]:py-2',
           className,
         )}
-        remarkPlugins={[[remarkGfm, { singleTilde: false }], remarkMath, remarkFixGluedLatex, remarkSuperscriptPlugin]}
-        rehypePlugins={[[rehypeKatex, { strict: 'ignore', throwOnError: false }]]}
+        remarkPlugins={[
+          [remarkGfm, { singleTilde: false }],
+          remarkMath,
+          remarkFixGluedLatex,
+          remarkPreprocessKatex,
+          remarkSuperscriptPlugin,
+        ]}
+        rehypePlugins={[[rehypeKatex, createRehypeKatexOptions()]]}
         components={{
           sup: ({ children }) => (
             <sup className="align-super text-[0.72em] font-medium leading-none text-[var(--pq-text)] dark:text-[var(--pq-text)]">
