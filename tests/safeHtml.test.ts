@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 
-import { sanitizeMineruTableHtml } from '../src/utils/safeHtml.ts';
+import {
+  renderMathInSanitizedTableHtml,
+  sanitizeAndRenderMineruTableHtml,
+  sanitizeMineruTableHtml,
+} from '../src/utils/safeHtml.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>');
 Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
@@ -46,4 +50,39 @@ test('allowed table structure and attributes survive sanitization', () => {
 
 test('empty input yields an empty string', () => {
   assert.equal(sanitizeMineruTableHtml('   '), '');
+});
+
+test('table HTML renders $...$, \\(...\\) and <math> TeX annotations with KaTeX while stripping XSS', () => {
+  const html = `
+    <table>
+      <tr>
+        <th>Metric</th>
+        <th>Formula</th>
+      </tr>
+      <tr>
+        <td>$\\bm{x}_i + \\alpha$</td>
+        <td>\\(\\frac{1}{2} \\rho V^2\\)</td>
+      </tr>
+      <tr>
+        <td><math><semantics><mi>β</mi><annotation encoding="application/x-tex">\\beta^{2}</annotation></semantics></math></td>
+        <td><math><mi>x</mi><mo>+</mo><mn>1</mn></math></td>
+      </tr>
+      <tr>
+        <td><script>alert(1)</script><img src=x onerror="alert(2)">Safe $\\degree$</td>
+        <td><math><annotation encoding="application/x-tex"><script>alert(3)</script></annotation></math></td>
+      </tr>
+    </table>
+  `;
+
+  const rendered = sanitizeAndRenderMineruTableHtml(html);
+
+  assert.ok(rendered.includes('class="katex"'), 'expected KaTeX markup in rendered table');
+  assert.ok(rendered.includes('x + 1') || rendered.includes('x+1'), 'plain <math> without TeX annotation should preserve text');
+  assert.equal(rendered.includes('<script'), false, 'script tag must be stripped or escaped');
+  assert.equal(rendered.includes('onerror'), false, 'onerror handler must be stripped');
+  assert.equal(rendered.includes('<img'), false, 'img tag must be stripped');
+
+  // 已清洗文本再次执行 renderMathInSanitizedTableHtml 不会重复套壳
+  const idempotent = renderMathInSanitizedTableHtml(rendered);
+  assert.equal(idempotent.includes('class="katex"'), true);
 });

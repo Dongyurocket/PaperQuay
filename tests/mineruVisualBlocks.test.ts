@@ -288,3 +288,136 @@ test("adjacent equation_inline nodes stay in the same paragraph separated by a s
   assert.equal(renderable.markdown, "For variables $x_1$ $x_2$ we evaluate the bound.");
   assert.equal(renderable.markdown.includes("\n\n"), false);
 });
+
+test("H1-H4 headings map explicit levels and infer numbering hierarchy without forcing ##", () => {
+  const blocks = parseBlocks(
+    { type: "title", content: { title_content: [{ type: "text", content: "Paper Title" }], level: 1 } },
+    { type: "title", content: { title_content: [{ type: "text", content: "1 Introduction" }], level: 2 } },
+    { type: "title", content: { title_content: [{ type: "text", content: "1.1 Problem Setup" }], level: 3 } },
+    { type: "title", content: { title_content: [{ type: "text", content: "1.1.1 Assumptions" }], level: 4 } },
+    { type: "title", content: { title_content: [{ type: "text", content: "2.3 Heuristic Level 3" }] } },
+    { type: "title", content: { title_content: [{ type: "text", content: "2.3.1 Heuristic Level 4" }] } },
+  );
+
+  const rendered = buildRenderableBlocks(blocks, MINERU_JSON_PATH);
+  assert.equal(rendered[0].markdown, "# Paper Title");
+  assert.equal(rendered[1].markdown, "## 1 Introduction");
+  assert.equal(rendered[2].markdown, "### 1.1 Problem Setup");
+  assert.equal(rendered[3].markdown, "#### 1.1.1 Assumptions");
+  assert.equal(rendered[4].markdown, "### 2.3 Heuristic Level 3");
+  assert.equal(rendered[5].markdown, "#### 2.3.1 Heuristic Level 4");
+});
+
+test("code and algorithm blocks preserve indentation, language fences and line structure", () => {
+  const [codeBlock, algoBlock] = parseBlocks(
+    {
+      type: "code",
+      content: {
+        sub_type: "python",
+        code_caption: [{ type: "text", content: "Listing 1: Solver loop" }],
+        code_body: "def solve(x):\n    if x > 0:\n        return x\n    return 0",
+      },
+    },
+    {
+      type: "algorithm",
+      content: {
+        algorithm_caption: [{ type: "text", content: "Algorithm 1: Gradient Descent" }],
+        algorithm_content: "Input: learning rate $\\eta$\n  for t = 1 to T do\n    update $\\theta_t$\nOutput: $\\theta_T$",
+      },
+    },
+  );
+
+  assert.equal(codeBlock.type, "code");
+  assert.equal(algoBlock.type, "algorithm");
+
+  const [renderedCode, renderedAlgo] = buildRenderableBlocks([codeBlock, algoBlock], MINERU_JSON_PATH);
+  assert.equal(
+    renderedCode.markdown,
+    "Listing 1: Solver loop\n\n```python\ndef solve(x):\n    if x > 0:\n        return x\n    return 0\n```",
+  );
+  assert.ok(renderedAlgo.algorithmData);
+  assert.equal(renderedAlgo.algorithmData.caption, "Algorithm 1: Gradient Descent");
+  assert.deepEqual(renderedAlgo.algorithmData.lines, [
+    "Input: learning rate $\\eta$",
+    "  for t = 1 to T do",
+    "    update $\\theta_t$",
+    "Output: $\\theta_T$",
+  ]);
+  assert.equal(renderedAlgo.markdown.includes("\n\n"), false);
+});
+
+test("lists preserve ordered numbering, references and sentences containing 'text 中文', and overrides stay intact", () => {
+  const [orderedBlock, refBlock, proseTextBlock, overrideBlock] = parseBlocks(
+    {
+      type: "list",
+      content: {
+        list_items: [
+          { item_content: [{ type: "text", content: "1. First step" }] },
+          { item_content: [{ type: "text", content: "2. Second step" }] },
+        ],
+      },
+    },
+    {
+      type: "list",
+      content: {
+        list_items: [
+          { item_content: [{ type: "text", content: "[1] Smith et al., 2024." }] },
+          { item_content: [{ type: "text", content: "[2] Doe et al., 2025." }] },
+        ],
+      },
+    },
+    {
+      type: "list",
+      content: {
+        list_items: [
+          { item_content: [{ type: "text", content: "The text 中文描述保持完整。" }] },
+        ],
+      },
+    },
+    {
+      type: "list",
+      content: { list_items: [{ item_content: [{ type: "text", content: "old" }] }] },
+    },
+  );
+  overrideBlock.textOverride = "1. Custom item A\n2. Custom item B";
+
+  const rendered = buildRenderableBlocks([orderedBlock, refBlock, proseTextBlock, overrideBlock], MINERU_JSON_PATH);
+  assert.equal(rendered[0].markdown, "1. First step\n2. Second step");
+  assert.equal(rendered[1].markdown, "[1] Smith et al., 2024.\n\n[2] Doe et al., 2025.");
+  assert.equal(rendered[2].markdown, "- The text 中文描述保持完整。");
+  assert.equal(rendered[3].markdown, "1. Custom item A\n2. Custom item B");
+});
+
+test("English figure and table captions omit hardcoded Chinese prefixes and table translation includes body and footnote", () => {
+  const [imgBlock, tblBlock] = parseBlocks(
+    {
+      type: "image",
+      content: {
+        image_source: { path: "images/fig-en.jpg" },
+        image_caption: [{ type: "text", content: "Fig. 2 System architecture." }],
+      },
+    },
+    {
+      type: "table",
+      content: {
+        image_source: { path: "images/tbl-en.jpg" },
+        table_caption: [{ type: "text", content: "Table 1 Performance comparison." }],
+        html: "<table><tr><th>Model</th><th>Score</th></tr><tr><td>Ours</td><td>98.5</td></tr></table>",
+        table_footnote: [{ type: "text", content: "* Best result in bold." }],
+      },
+    },
+  );
+
+  const [renderedImg, renderedTbl] = buildRenderableBlocks([imgBlock, tblBlock], MINERU_JSON_PATH);
+  assert.equal(renderedImg.markdown, "Fig. 2 System architecture.");
+  assert.equal(renderedImg.markdown.includes("图片说明"), false);
+  assert.equal(renderedTbl.tableFootnote, "* Best result in bold.");
+  assert.equal(renderedTbl.markdown.includes("表格说明"), false);
+
+  const tableTranslationInput = extractTranslatableMarkdownFromMineruBlock(tblBlock);
+  assert.ok(tableTranslationInput.includes("Table 1 Performance comparison."));
+  assert.ok(tableTranslationInput.includes("| Model | Score |"));
+  assert.ok(tableTranslationInput.includes("| Ours | 98.5 |"));
+  assert.ok(tableTranslationInput.includes("* Best result in bold."));
+  assert.equal(tableTranslationInput.includes("表格说明"), false);
+});

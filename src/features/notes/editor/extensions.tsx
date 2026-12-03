@@ -25,6 +25,7 @@ import type { Note, NoteAnchor, NotePageKind, NoteTagSummary } from '../../../ty
 import type { UiLanguage } from '../../../types/reader';
 import { pickDocumentLocaleText, useLocaleText } from '../../../i18n/uiLanguage';
 import { cn } from '../../../utils/cn';
+import { createAcademicKatexMacros } from '../../../utils/katexConfig';
 import { HashTag } from '../extensions/HashTag';
 import { NoteAnchorLink } from '../extensions/NoteAnchorLink';
 import { PaperReference, type PaperReferenceLocation } from '../extensions/PaperReference';
@@ -374,8 +375,24 @@ export function createNoteEditorExtensions({
     CodeBlockLowlight.configure({ lowlight }),
     // Block formulas need display mode for constructs such as `\tag{4.24}`.
     // Keep inline formulas in the default inline mode so their layout is not changed.
-    BlockMath.configure({ katexOptions: { displayMode: true, throwOnError: false } }),
-    InlineMath.configure({ katexOptions: { displayMode: false, throwOnError: false } }),
+    BlockMath.configure({
+      katexOptions: {
+        displayMode: true,
+        throwOnError: false,
+        strict: 'ignore',
+        trust: false,
+        macros: createAcademicKatexMacros(),
+      },
+    }),
+    InlineMath.configure({
+      katexOptions: {
+        displayMode: false,
+        throwOnError: false,
+        strict: 'ignore',
+        trust: false,
+        macros: createAcademicKatexMacros(),
+      },
+    }),
     NoteComponentBlock,
     NoteAnchorBlock.configure({
       onClick: jumpToAnchorId,

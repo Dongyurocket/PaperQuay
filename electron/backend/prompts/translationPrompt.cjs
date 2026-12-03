@@ -58,7 +58,7 @@ function buildCoreTranslationLines(options = {}) {
     paperTitle ? `Paper context title (for domain terminology disambiguation only; do not prepend to output): "${paperTitle}".` : '',
     'Core academic translation rules:',
     '- Use precise, fluent academic prose suitable for scholarly publications.',
-    '- Preserve the original meaning, technical terminology, citations (e.g., [1], (Smith, 2023)), inline/display LaTeX equations ($...$, $$...$$), variable names, units, numbers, URLs, and Markdown structure exactly.',
+    '- Preserve the original meaning, technical terminology, citations (e.g., [1], (Smith, 2023)), inline/display LaTeX equations ($...$, $$...$$), variable names, units, numbers, URLs, and Markdown structure (including GFM table pipes `| ... |` and separator rows `| --- |`) exactly.',
     '- Keep established acronyms, model/dataset names, and code identifiers intact unless a standard translation is specified in the glossary.',
     '- Do not add explanations, comments, summaries, role labels, or <think> content.',
     glossaryBlock,

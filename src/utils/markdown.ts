@@ -21,14 +21,66 @@ const VARIABLE_RELATION_PATTERN = new RegExp(
 
 const MINERU_IMAGE_PATH_PATTERN = /(?:^|\s)(?:!\[[^\]]*\]\()?images\/[A-Za-z0-9._/-]+\.(?:png|jpe?g|webp)(?:\))?/gi;
 
+const HTML_NAMED_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ensp: ' ',
+  emsp: ' ',
+  thinsp: ' ',
+  ndash: '–',
+  mdash: '—',
+  minus: '−',
+  times: '×',
+  divide: '÷',
+  plusmn: '±',
+  le: '≤',
+  ge: '≥',
+  ne: '≠',
+  approx: '≈',
+  deg: '°',
+  micro: 'μ',
+  alpha: 'α',
+  beta: 'β',
+  gamma: 'γ',
+  delta: 'δ',
+  epsilon: 'ε',
+  theta: 'θ',
+  lambda: 'λ',
+  mu: 'μ',
+  pi: 'π',
+  sigma: 'σ',
+  tau: 'τ',
+  phi: 'φ',
+  omega: 'ω',
+  Delta: 'Δ',
+  Sigma: 'Σ',
+  Omega: 'Ω',
+};
+
 function decodeHtmlEntities(value: string) {
-  return value
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'");
+  if (!value || !value.includes('&')) {
+    return value;
+  }
+
+  return value.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, entity: string) => {
+    if (entity.startsWith('#x') || entity.startsWith('#X')) {
+      const codePoint = Number.parseInt(entity.slice(2), 16);
+      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : full;
+    }
+    if (entity.startsWith('#')) {
+      const codePoint = Number.parseInt(entity.slice(1), 10);
+      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
+        ? String.fromCodePoint(codePoint)
+        : full;
+    }
+    return HTML_NAMED_ENTITIES[entity] ?? HTML_NAMED_ENTITIES[entity.toLowerCase()] ?? full;
+  });
 }
 
 function htmlFormulaToLatex(value: string) {
@@ -80,20 +132,6 @@ function removeMineruFormulaImageNoise(line: string) {
 
 
 
-function compactLatexSpaces(value: string) {
-  return value
-    .replace(/\\\s+\\/g, '\\')
-    .replace(/\\\s+(?=[A-Za-z])/g, '\\')
-    .replace(/\s*([{},])\s*/g, '$1')
-    .replace(/\s*_\s*\{\s*([^{}]+?)\s*\}/g, (_match, subscript: string) => {
-      return `_{${subscript.replace(/\s+/g, '')}}`;
-    })
-    .replace(/\b([A-Z])\s+([A-Z])\b/g, '$1$2')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-
 function transformOutsideProtectedMath(value: string, transform: (segment: string) => string) {
   const protectedSegments: string[] = [];
   const protectedValue = value.replace(PROTECTED_MATH_PATTERN, (segment) => {
@@ -120,13 +158,6 @@ function normalizeTranslatedInlineLatex(value: string) {
   )
     .replace(/\\pmb\s*\{\s*([^{}]+?)\s*\}\s*_\s*\{\s*([^{}]+?)\s*\}/g, (_match, body: string, subscript: string) => {
       return `\\pmb{${body.replace(/\s+/g, '')}}_{${subscript.replace(/\s+/g, '')}}`;
-    })
-    .replace(/\b[A-Z](?:\s+[A-Z])?\s*=\s*\\\{\s*1\s*,\s*(?:\\ldots|\\dots|\.\s*\.\s*\.)\s*,\s*N\s*_\s*\{\s*[A-Z](?:\s+[A-Z])?\s*\}\s*\\\}/g, (match) => {
-      return `$${compactLatexSpaces(match)}$`;
-    })
-    .replace(/\\pmb\{x\}_\{i\s*j\s*k\s*r\}\s*,\s*i\s*\\in\s*I\s*\\cup\s*C\s*S\s*\\cup\s*C\s*E\s*,\s*j\s*\\in\s*I\s*\\cup\s*C\s*S\s*\\cup\s*C\s*E\s*,\s*k\s*\\in\s*K\s*,\s*r\s*\\in\s*R/g, '$\\pmb{x}_{ijkr},i\\in I\\cup CS\\cup CE,j\\in I\\cup CS\\cup CE,k\\in K,r\\in R$')
-    .replace(/\b[xst]\s*_\s*\{\s*[i j k r]+\s*\}(?:\s*,\s*i\s*\\in\s*I\s*\\cup\s*C\s*S\s*\\cup\s*C\s*E\s*,\s*k\s*\\in\s*K\s*,\s*r\s*\\in\s*R)?/g, (match) => {
-      return `$${compactLatexSpaces(match)}$`;
     })
     .replace(/\${3,}/g, () => '$$');
 }
@@ -248,8 +279,18 @@ function looksLikeStandaloneFormulaLine(value: string) {
   return hasLatexCommand && hasMathStructure && symbolDensity >= 0.08;
 }
 
+const LATEX_TEXT_COMMAND_PATTERN =
+  /\\(?:text|textrm|textbf|textit|textsf|texttt|textnormal|mathrm|mbox|operatorname)\s*\{[^{}]*\}/g;
+
 function compactOcrMathSpaces(value: string) {
-  let next = value
+  const protectedTextCommands: string[] = [];
+  let next = value.replace(LATEX_TEXT_COMMAND_PATTERN, (segment) => {
+    const token = `\uE104${protectedTextCommands.length}\uE105`;
+    protectedTextCommands.push(segment);
+    return token;
+  });
+
+  next = next
     .replace(/([A-Za-z0-9)\]}])\s+([_^])/g, '$1$2')
     .replace(/([_^])\{([A-Za-z0-9](?:\s+[A-Za-z0-9])+)\}/g, (_match, op: string, body: string) => {
       return `${op}{${body.replace(/\s+/g, '')}}`;
@@ -265,7 +306,10 @@ function compactOcrMathSpaces(value: string) {
     next = next.replace(/(\d\.\d+)\s+(?=\d\b)/g, '$1');
   } while (next !== prev);
 
-  return next;
+  return next.replace(
+    /\uE104(\d+)\uE105/g,
+    (_match, rawIndex) => protectedTextCommands[Number(rawIndex)] ?? '',
+  );
 }
 
 export function normalizeRawLatexExpression(value: string) {
@@ -591,100 +635,6 @@ export function sanitizeDropCapArtifacts(text: string): string {
   );
 
   return result;
-}
-
-/**
- * 识别并重构排版崩溃的术语表（Nomenclature / Notation / 变量定义表）
- * 将单段被压平、粘连、丢失等号与换行的文本还原为排版规范的 Markdown 表格
- */
-export function reconstructNomenclature(text: string): string {
-  if (!text || text.length < 30) {
-    return text;
-  }
-
-  // Only explicitly titled, plain-text legacy notation lists are eligible.
-  // Rendering paths must never infer table structure from ordinary prose.
-  const hasNomenclatureHeader = /^(?:#{1,6}\s+)?(?:Nomenclature|Notation|List of Symbols|Variables)[ \t]*\r?\n/i.test(text.trimStart());
-  if (!hasNomenclatureHeader || /[$\\|`<>]/.test(text)) {
-    return text;
-  }
-
-  // 提取可能的标题
-  let headerPrefix = '';
-  let bodyText = text;
-  const headerMatch = text.match(/^((?:#{1,6}\s+)?(?:Nomenclature|Notation|List of Symbols|Variables)\b[^\n]*\n*)/i);
-  if (headerMatch) {
-    headerPrefix = headerMatch[1].trim() + '\n\n';
-    bodyText = text.slice(headerMatch[0].length);
-  }
-
-  // 1. 去除误识别的前导上标符号并解耦粘连：如 ^bwing span -> \uE002b\uE003wing span
-  let cleaned = bodyText.replace(/\^([a-zA-Z])([a-z]{3,})/g, '\uE002$1\uE003$2');
-
-  // 2. 将所有粘连或独立的符号用定界符 \uE002[符号]\uE003 标记出来
-  // 大写单字母粘连：Bnumber -> \uE002B\uE003number, Dtotal -> \uE002D\uE003total, EYoung -> \uE002E\uE003Young
-  cleaned = cleaned.replace(/\b([BDEGLQT])([A-Z][a-z]{2,}|[a-z]{3,})\b/g, '\uE002$1\uE003$2');
-
-  // 典型学术双写/特异小写粘连：
-  cleaned = cleaned.replace(/\b(c)(chord)\b/g, '\uE002$1\uE003$2');
-  cleaned = cleaned.replace(/\b(m)(mass)\b/g, '\uE002$1\uE003$2');
-  cleaned = cleaned.replace(/\b(q)(dynamic)\b/g, '\uE002$1\uE003$2');
-  cleaned = cleaned.replace(/\b(r)(radial)\b/g, '\uE002$1\uE003$2');
-  cleaned = cleaned.replace(/\b(s)(shear)\b/g, '\uE002$1\uE003$2');
-  cleaned = cleaned.replace(/(?:^|[\s,])(t\/c)(thickness)\b/g, '\uE002$1\uE003$2');
-
-  // 缩写符号粘连或带空格：npbattery -> \uE002np\uE003battery, SOC battery -> \uE002SOC\uE003battery
-  cleaned = cleaned.replace(/\b(np|ns|OCV|SOC)\s*([a-z]{3,})\b/g, '\uE002$1\uE003$2');
-
-  // 带下标的变量粘连：严格区分带花括号和单字符无花括号下标，避免贪婪吞噬
-  // 如 C_Bbattery -> \uE002C_B\uE003battery, C_{D_p}parasitic -> \uE002C_{D_p}\uE003parasitic
-  cleaned = cleaned.replace(/([A-Za-z](?:_\{[^{}]+\}|_[A-Za-z0-9]|\^[0-9]+))\s*([a-z]{3,})/g, '\uE002$1\uE003$2');
-
-  // 带等号的条目：SOC = battery state of charge
-  cleaned = cleaned.replace(/(?:^|[\s,;])([A-Za-z\u0370-\u03FF\\](?:_[A-Za-z0-9,{}\\]+|\^[0-9]+)?|[A-Z]{2,4})\s*=\s*/g, '\uE002$1\uE003');
-
-  // 3. 按 \uE002 切分出所有条目
-  const segments = cleaned.split('\uE002');
-  const extractedRows: Array<{ symbol: string; desc: string }> = [];
-
-  for (const segment of segments) {
-    const delimIndex = segment.indexOf('\uE003');
-    if (delimIndex === -1) {
-      continue;
-    }
-
-    const sym = segment.slice(0, delimIndex).trim();
-    let desc = segment.slice(delimIndex + 1).trim();
-
-    // 去除描述开头的等号、制表符或冒号
-    desc = desc.replace(/^[=\t:\s-]+/, '').trim();
-
-    if (sym && desc) {
-      extractedRows.push({ symbol: sym, desc });
-    }
-  }
-
-  // 若通过切分获得了 3 个以上的有效条目，则重构成标准 Markdown 表格
-  if (extractedRows.length >= 3) {
-    const tableHeader = '| 符号 (Symbol) | 说明与单位 (Description) |\n| :--- | :--- |';
-    const tableBody = extractedRows
-      .map((row) => {
-        // 给纯数学符号自动添加 $ 包裹（如果尚未包裹）
-        const formattedSymbol =
-          row.symbol.startsWith('$') && row.symbol.endsWith('$')
-            ? row.symbol
-            : /[\\_^{}]|[A-Za-z]/.test(row.symbol)
-              ? `$${row.symbol}$`
-              : row.symbol;
-        return `| ${formattedSymbol} | ${row.desc.replace(/\|/g, '\\|')} |`;
-      })
-      .join('\n');
-
-    return `${headerPrefix}${tableHeader}\n${tableBody}`;
-  }
-
-  // Inconclusive reconstruction must preserve the source verbatim.
-  return text;
 }
 
 /**
@@ -1053,60 +1003,136 @@ export function normalizeMarkdownMath(markdown: string) {
   return output.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function parsePositiveSpanAttr(attrs: string, name: 'colspan' | 'rowspan'): number {
+  const match = attrs.match(new RegExp(`\\b${name}\\s*=\\s*(?:"(\\d+)"|'(\\d+)'|(\\d+))`, 'i'));
+  const value = Number(match?.[1] ?? match?.[2] ?? match?.[3] ?? 1);
+  if (!Number.isFinite(value) || value < 1) {
+    return 1;
+  }
+  return Math.min(32, Math.floor(value));
+}
+
 function normalizeTableCell(value: string): string {
-  return decodeHtmlEntities(
-    value
-      .replace(/<br\s*\/?>/gi, ' ')
-      .replace(/<[^>]+>/g, ' '),
-  )
+  // 1. 先处理 <math> 中的 TeX annotation（保留为行内公式）
+  let next = value.replace(/<math\b[^>]*>([\s\S]*?)<\/math>/gi, (_full, inner: string) => {
+    const texMatch = inner.match(
+      /<annotation\b[^>]*encoding\s*=\s*["'][^"']*tex[^"']*["'][^>]*>([\s\S]*?)<\/annotation>/i,
+    );
+    if (texMatch && texMatch[1].trim()) {
+      return `$${decodeHtmlEntities(texMatch[1]).trim()}$`;
+    }
+    return inner.replace(/<annotation\b[\s\S]*?<\/annotation>/gi, '').replace(/<[^>]+>/g, ' ');
+  });
+
+  // 2. 用私用区占位保护合法的 <sup> / <sub> 标签（去除属性与嵌套无关标签）
+  next = next
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<sup\b[^>]*>([\s\S]*?)<\/sup>/gi, (_m, inner: string) => {
+      const cleanedInner = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      return cleanedInner ? `\uE200${cleanedInner}\uE201` : '';
+    })
+    .replace(/<sub\b[^>]*>([\s\S]*?)<\/sub>/gi, (_m, inner: string) => {
+      const cleanedInner = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\s+/g, ' ').trim();
+      return cleanedInner ? `\uE202${cleanedInner}\uE203` : '';
+    })
+    .replace(/<[^>]+>/g, ' ');
+
+  // 3. 解码 HTML 实体并还原 <sup>/<sub>、紧凑标签衔接、转义管道符
+  return decodeHtmlEntities(next)
     .replace(/\s+/g, ' ')
+    .replace(/\s+([\uE200\uE202])/g, (_m, marker: string) => marker)
+    .replace(/\uE200([^\uE201]*)\uE201/g, '<sup>$1</sup>')
+    .replace(/\uE202([^\uE203]*)\uE203/g, '<sub>$1</sub>')
+    .replace(/\r?\n/g, ' ')
     .trim()
     .replace(/\|/g, '\\|');
 }
 
 /**
- * 把 MinerU 的表格 HTML 转成可直接编辑的 GFM Markdown 表格。
- *
- * 阅读视图与 AI 重析都以 Markdown 为交换格式；直接展示原始 HTML 既不可编辑，
- * 也不会被 Markdown 渲染器识别为表格。转换只保留纯文本与行/列结构，跨行跨列
- * 属性不展开（按原单元格顺序补齐），足以支持人工修正表格文字。
+ * 统一将 MinerU 表格 HTML 转为规范 GFM Markdown 表格（全仓库单一事实源）：
+ * - 完整解码命名与数字 HTML 实体；
+ * - 按二维占用网格展开 `colspan` / `rowspan` 避免多级表头与数据列错位；
+ * - 保留单元格中的 `<sup>` / `<sub>`、`$...$` / `\(...\)` 公式与 `<math>` TeX 注解；
+ * - `<br>` 规范为空格，非表格 HTML 安全退化为清洗后文本。
  */
 export function htmlTableToMarkdown(html: string): string {
-  const source = String(html ?? '');
+  const source = typeof html === 'string' ? html.trim() : '';
+  if (!source) {
+    return '';
+  }
+
   const tableMatch = /<table\b[\s\S]*?<\/table>/i.exec(source);
   const tableHtml = tableMatch ? tableMatch[0] : source;
-  const rows = Array.from(tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi));
+  const rowMatches = [...tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
 
-  if (rows.length === 0) {
+  if (rowMatches.length === 0) {
     return normalizeTableCell(tableHtml);
   }
 
-  const matrix: string[][] = [];
+  const grid: string[][] = [];
+  let logicalRowIndex = 0;
 
-  for (const row of rows) {
-    const cells = Array.from(row[1].matchAll(/<(t[dh])\b[^>]*>([\s\S]*?)<\/\1>/gi))
-      .map((cell) => normalizeTableCell(cell[2]));
-
-    if (cells.length > 0) {
-      matrix.push(cells);
+  for (const rowMatch of rowMatches) {
+    const rowHtml = rowMatch[1] ?? '';
+    const cellMatches = [...rowHtml.matchAll(/<(th|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi)];
+    if (cellMatches.length === 0) {
+      continue;
     }
+
+    if (!grid[logicalRowIndex]) {
+      grid[logicalRowIndex] = [];
+    }
+    const row = grid[logicalRowIndex];
+    let colCursor = 0;
+
+    for (const cellMatch of cellMatches) {
+      const attrs = cellMatch[2] ?? '';
+      const rawCell = cellMatch[3] ?? '';
+
+      while (row[colCursor] !== undefined) {
+        colCursor += 1;
+      }
+
+      const colspan = parsePositiveSpanAttr(attrs, 'colspan');
+      const rowspan = parsePositiveSpanAttr(attrs, 'rowspan');
+      const cellText = normalizeTableCell(rawCell);
+
+      for (let r = 0; r < rowspan; r += 1) {
+        const targetRowIndex = logicalRowIndex + r;
+        if (!grid[targetRowIndex]) {
+          grid[targetRowIndex] = [];
+        }
+        for (let c = 0; c < colspan; c += 1) {
+          const targetCol = colCursor + c;
+          if (grid[targetRowIndex][targetCol] === undefined) {
+            grid[targetRowIndex][targetCol] = r === 0 && c === 0 ? cellText : '';
+          }
+        }
+      }
+
+      colCursor += colspan;
+    }
+
+    logicalRowIndex += 1;
   }
 
-  if (matrix.length === 0) {
+  const denseRows = grid.filter((row) => Array.isArray(row) && row.some((cell) => Boolean(cell)));
+  if (denseRows.length === 0) {
     return normalizeTableCell(tableHtml);
   }
 
-  const columnCount = Math.max(...matrix.map((cells) => cells.length));
-  const padRow = (cells: string[]) => [
-    ...cells,
-    ...Array.from({ length: columnCount - cells.length }, () => ''),
-  ];
-  const [header, ...body] = matrix.map(padRow);
-  const lines = [
-    `| ${header.join(' | ')} |`,
-    `| ${header.map(() => '---').join(' | ')} |`,
-    ...body.map((cells) => `| ${cells.join(' | ')} |`),
-  ];
+  const columnCount = denseRows.reduce((max, row) => Math.max(max, row.length), 0);
+  if (columnCount <= 0) {
+    return normalizeTableCell(tableHtml);
+  }
 
+  const normalizedRows = denseRows.map((row) =>
+    Array.from({ length: columnCount }, (_, colIndex) => row[colIndex] ?? ''),
+  );
+  const formatRow = (cells: string[]) => `| ${cells.join(' | ')} |`;
+  const separator = `| ${Array.from({ length: columnCount }, () => '---').join(' | ')} |`;
+
+  const [headerRow, ...bodyRows] = normalizedRows;
+  const lines = [formatRow(headerRow), separator, ...bodyRows.map(formatRow)];
   return lines.join('\n');
 }

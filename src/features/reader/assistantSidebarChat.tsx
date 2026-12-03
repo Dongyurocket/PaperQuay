@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ReactNode } from 'react';
 import katex from 'katex';
+import { createAcademicKatexOptions, preprocessLatexForKatex } from '../../utils/katexConfig';
 import {
   ArrowUp,
   Bot,
@@ -419,13 +420,17 @@ function useReaderChatLocaleText() {
 
 function renderSandboxKatex(latex: string, displayMode: boolean): string {
   try {
-    return katex.renderToString(latex, {
-      displayMode,
-      throwOnError: false,
-      strict: 'ignore',
-      trust: false,
-      output: 'mathml',
-    });
+    const prepared = preprocessLatexForKatex(latex, { displayMode });
+    return katex.renderToString(
+      prepared,
+      createAcademicKatexOptions({
+        displayMode,
+        throwOnError: false,
+        strict: 'ignore',
+        trust: false,
+        output: 'mathml',
+      }),
+    );
   } catch {
     return displayMode ? `$$${latex}$$` : `$${latex}$`;
   }

@@ -1,16 +1,22 @@
 import type { ReactNode } from 'react';
 import katex from 'katex';
 
+import { createAcademicKatexOptions, preprocessLatexForKatex } from '../../utils/katexConfig';
+
 type MathTextProps = { value: string };
 
 function renderMath(latex: string, displayMode: boolean, key: string): ReactNode {
   try {
+    const prepared = preprocessLatexForKatex(latex.trim(), { displayMode });
     return (
       <span
         key={key}
         className={displayMode ? 'pq-note-excerpt-math pq-note-excerpt-math-display' : 'pq-note-excerpt-math'}
         dangerouslySetInnerHTML={{
-          __html: katex.renderToString(latex.trim(), { displayMode, throwOnError: false }),
+          __html: katex.renderToString(
+            prepared,
+            createAcademicKatexOptions({ displayMode, throwOnError: false }),
+          ),
         }}
       />
     );
