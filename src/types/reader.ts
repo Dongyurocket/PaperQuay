@@ -129,6 +129,33 @@ export interface TranslationSourceHashes {
   [blockId: string]: string;
 }
 
+export interface StructuredTableSlot {
+  slotId: string;
+  text: string;
+  kind: "caption" | "cell" | "footnote";
+}
+
+export interface StructuredTableWrapperTag {
+  open: string;
+  close: string;
+}
+
+export interface StructuredTableCellBinding {
+  start: number;
+  end: number;
+  slotId: string;
+  wrappers: StructuredTableWrapperTag[];
+}
+
+export interface StructuredTableTranslationPayload {
+  tableHtml: string;
+  caption: string;
+  footnote: string;
+  tableContext: string;
+  slots: StructuredTableSlot[];
+  cellBindings: StructuredTableCellBinding[];
+}
+
 export interface TranslationBlockInput {
   blockId: string;
   text: string;
@@ -136,6 +163,8 @@ export interface TranslationBlockInput {
   sourceHash?: string;
   /** 跨页/跨栏逻辑续段的前导块 ID，用于分批翻译时保持上下段同批送入 */
   continuationOfBlockId?: string;
+  /** 结构化 HTML 表格翻译载荷：仅抽取可翻译槽位送模型并按原 HTML 骨架原位回填 */
+  tablePayload?: StructuredTableTranslationPayload;
 }
 
 export interface SummaryBlockInput {
@@ -173,6 +202,8 @@ export interface OpenAICompatibleTranslateOptions {
   paperTitle?: string;
   glossary?: string;
   styleRules?: string;
+  /** 表格分批翻译时的表标题与列头上下文，仅用于短单元格术语消歧 */
+  tableContext?: string;
 }
 
 export interface OpenAICompatibleTranslateTextOptions {

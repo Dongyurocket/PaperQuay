@@ -54,6 +54,10 @@ import {
   remarkSuperscriptPlugin,
 } from '../../utils/markdown';
 import { sanitizeAndRenderMineruTableHtml } from '../../utils/safeHtml';
+import {
+  formatTranslatedTableContentAsMarkdown,
+  parseTranslatedTablePayload,
+} from '../../utils/tableTranslation';
 
 function hasActiveTextSelection() {
   const selection = window.getSelection();
@@ -486,6 +490,16 @@ function MarkdownContentComponent({
             {children}
           </blockquote>
         ),
+        table: ({ children }) => (
+          <div className="mineru-table-scroll my-2 rounded-[16px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
+            <div
+              className="mineru-table min-w-max p-4"
+              style={{ fontSize: `${14 * scale}px` }}
+            >
+              <table>{children}</table>
+            </div>
+          </div>
+        ),
       }}
     >
       {normalizedMarkdown}
@@ -652,25 +666,53 @@ function TableContentComponent({
 }) {
   const l = useLocaleText();
   const [tableViewMode, setTableViewMode] = useState<TableViewMode>('rendered');
+  const translatedTable = useMemo(
+    () => parseTranslatedTablePayload(translatedText),
+    [translatedText],
+  );
   const sanitizedTableHtml = useMemo(
     () => (tableHtml ? sanitizeAndRenderMineruTableHtml(tableHtml) : ''),
     [tableHtml],
   );
-  const hasRenderedTable = Boolean(sanitizedTableHtml);
+  const sanitizedTranslatedTableHtml = useMemo(
+    () =>
+      translatedTable?.tableHtml
+        ? sanitizeAndRenderMineruTableHtml(translatedTable.tableHtml)
+        : '',
+    [translatedTable],
+  );
+  const translatedTableFallbackMarkdown = useMemo(
+    () => (translatedTable ? formatTranslatedTableContentAsMarkdown(translatedTable) : ''),
+    [translatedTable],
+  );
+  const hasOriginalRenderedTable = Boolean(sanitizedTableHtml);
+  const hasTranslatedRenderedTable = Boolean(sanitizedTranslatedTableHtml);
+  const hasActiveRenderedTable = showTranslatedOnly
+    ? hasTranslatedRenderedTable
+    : hasOriginalRenderedTable;
   const hasSnapshotAsset = Boolean(assetPath);
+  const activeCaptionText = showTranslatedOnly
+    ? (translatedTable?.caption ?? '')
+    : (captionText ?? '');
+  const showTopBar = showTranslatedOnly
+    ? Boolean(
+        translatedTable &&
+          (activeCaptionText || (hasTranslatedRenderedTable && hasSnapshotAsset)),
+      )
+    : Boolean(captionText || (hasOriginalRenderedTable && hasSnapshotAsset));
   const showSnapshotFigure =
-    !hasRenderedTable || tableViewMode === 'snapshot' || tableViewMode === 'compare';
+    !hasActiveRenderedTable || tableViewMode === 'snapshot' || tableViewMode === 'compare';
   const showRenderedTable =
-    hasRenderedTable && (tableViewMode === 'rendered' || tableViewMode === 'compare');
+    hasActiveRenderedTable && (tableViewMode === 'rendered' || tableViewMode === 'compare');
 
   return (
     <div className="space-y-3">
-      {!showTranslatedOnly && (captionText || (hasRenderedTable && hasSnapshotAsset)) ? (
+      {showTopBar ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          {captionText ? (
+          {activeCaptionText ? (
             <div className="min-w-0 flex-1 font-medium text-[var(--pq-text)] [&_p]:font-medium [&_p]:text-[var(--pq-text)]">
               <MarkdownContent
-                markdown={captionText}
+                markdown={activeCaptionText}
                 scale={Math.max(0.88, scale * 0.94)}
                 compactMode
               />
@@ -680,7 +722,7 @@ function TableContentComponent({
               {l('表格', 'Table')}
             </span>
           )}
-          {hasRenderedTable && hasSnapshotAsset ? (
+          {hasActiveRenderedTable && hasSnapshotAsset ? (
             <div
               className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5 text-[11px]"
               onClick={(event) => event.stopPropagation()}
@@ -730,20 +772,60 @@ function TableContentComponent({
       ) : null}
 
       {showTranslatedOnly ? (
-        <div className="space-y-3">
-          {hasSnapshotAsset && !translatedText ? (
-            <AssetFigure
-              assetPath={assetPath}
-              assetCacheDir={assetCacheDir}
-              assetReference={assetReference}
-              label={captionText || l('表格截图', 'Table Snapshot')}
-              emptyText={l('没有找到对应的表格截图', 'No matching table snapshot was found')}
-              emptyIcon={<Table2 className="h-7 w-7" strokeWidth={1.8} />}
-              scale={scale}
-            />
-          ) : null}
-          <MarkdownContent markdown={translatedText || fallbackMarkdown} scale={scale} />
-        </div>
+        translatedTable ? (
+          <div className="space-y-3">
+            {hasSnapshotAsset && (tableViewMode === 'snapshot' || tableViewMode === 'compare') ? (
+              <AssetFigure
+                assetPath={assetPath}
+                assetCacheDir={assetCacheDir}
+                assetReference={assetReference}
+                label={translatedTable.caption || captionText || l('表格截图', 'Table Snapshot')}
+                emptyText={l('没有找到对应的表格截图', 'No matching table snapshot was found')}
+                emptyIcon={<Table2 className="h-7 w-7" strokeWidth={1.8} />}
+                scale={scale}
+              />
+            ) : null}
+
+            {showRenderedTable ? (
+              <div className="mineru-table-scroll rounded-[16px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
+                <div
+                  className="mineru-table min-w-max p-4"
+                  style={{ fontSize: `${14 * scale}px` }}
+                  dangerouslySetInnerHTML={{ __html: sanitizedTranslatedTableHtml }}
+                />
+              </div>
+            ) : !hasTranslatedRenderedTable && translatedTableFallbackMarkdown ? (
+              <MarkdownContent markdown={translatedTableFallbackMarkdown} scale={scale} />
+            ) : null}
+
+            {translatedTable.footnote ? (
+              <div
+                className="border-t border-[var(--pq-border)]/60 pt-2 text-[var(--pq-text-muted)]"
+                style={{ fontSize: `${12.5 * scale}px` }}
+              >
+                <MarkdownContent
+                  markdown={translatedTable.footnote}
+                  scale={Math.max(0.82, scale * 0.86)}
+                />
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {hasSnapshotAsset && !translatedText ? (
+              <AssetFigure
+                assetPath={assetPath}
+                assetCacheDir={assetCacheDir}
+                assetReference={assetReference}
+                label={captionText || l('表格截图', 'Table Snapshot')}
+                emptyText={l('没有找到对应的表格截图', 'No matching table snapshot was found')}
+                emptyIcon={<Table2 className="h-7 w-7" strokeWidth={1.8} />}
+                scale={scale}
+              />
+            ) : null}
+            <MarkdownContent markdown={translatedText || fallbackMarkdown} scale={scale} />
+          </div>
+        )
       ) : (
         <>
           {showSnapshotFigure ? (
@@ -766,7 +848,7 @@ function TableContentComponent({
                 dangerouslySetInnerHTML={{ __html: sanitizedTableHtml }}
               />
             </div>
-          ) : !hasRenderedTable && fallbackMarkdown ? (
+          ) : !hasOriginalRenderedTable && fallbackMarkdown ? (
             <MarkdownContent markdown={fallbackMarkdown} scale={scale} />
           ) : null}
 
@@ -785,7 +867,43 @@ function TableContentComponent({
                 <Languages className="h-3.5 w-3.5" strokeWidth={1.9} />
                 {l('译文', 'Translation')}
               </div>
-              <MarkdownContent markdown={translatedText} scale={scale} />
+              {translatedTable ? (
+                <div className="space-y-3">
+                  {translatedTable.caption ? (
+                    <div className="font-medium text-[var(--pq-text)] [&_p]:font-medium [&_p]:text-[var(--pq-text)]">
+                      <MarkdownContent
+                        markdown={translatedTable.caption}
+                        scale={Math.max(0.88, scale * 0.94)}
+                        compactMode
+                      />
+                    </div>
+                  ) : null}
+                  {hasTranslatedRenderedTable ? (
+                    <div className="mineru-table-scroll rounded-[14px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]">
+                      <div
+                        className="mineru-table min-w-max p-4"
+                        style={{ fontSize: `${14 * scale}px` }}
+                        dangerouslySetInnerHTML={{ __html: sanitizedTranslatedTableHtml }}
+                      />
+                    </div>
+                  ) : translatedTableFallbackMarkdown ? (
+                    <MarkdownContent markdown={translatedTableFallbackMarkdown} scale={scale} />
+                  ) : null}
+                  {translatedTable.footnote ? (
+                    <div
+                      className="border-t border-[var(--pq-border)]/60 pt-2 text-[var(--pq-text-muted)]"
+                      style={{ fontSize: `${12.5 * scale}px` }}
+                    >
+                      <MarkdownContent
+                        markdown={translatedTable.footnote}
+                        scale={Math.max(0.82, scale * 0.86)}
+                      />
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <MarkdownContent markdown={translatedText} scale={scale} />
+              )}
             </div>
           ) : null}
         </>

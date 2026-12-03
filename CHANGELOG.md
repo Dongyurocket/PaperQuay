@@ -4,6 +4,26 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.5.4] - 2026-12-04
+
+本版本解决 MinerU 表格识别完成后执行「翻译全文」无法完整翻译且排版丢失的问题，实现结构化 HTML 表格的槽位级保排版翻译、大表无截断分批翻译以及纯译文/双语/Markdown 表格的三线表渲染。
+
+详细记录见 `docs/changes/2026-12-04-structured-table-layout-translation.md`。
+
+### 修复
+
+- **结构化 HTML 表格槽位抽取与原位回填**：新增 `src/utils/tableTranslation.ts`，直接扫描 MinerU 表格 HTML 的叶子单元格（`<caption>`/`<th>`/`<td>`，支持嵌套表与畸形标签容错），仅抽取表标题、去重后的自然语言单元格与表注送模型翻译，智能跳过纯数字、纯单位量值、纯公式与 `C<sub>L</sub>`/`H<sub>2</sub>O` 等符号，译完后按原 DOM 骨架原位回填，完整保留 `rowspan`/`colspan`、多级 `<thead>`/`<tfoot>`、外层粗斜体、`<br>` 换行与单元格公式。
+- **取消 32 行大表截断并隔离分批调度**：移除 `src/services/mineru.ts` 中超过 32 行 / 3,500 字符砍掉表体的截断逻辑；在 `src/features/reader/readerTranslation.ts` 中独立调度表格块，大表按 `≤ 20 槽位 / ≤ 4,000 字符` 拆分子批次并向 `electron/backend/prompts/translationPrompt.cjs` 透传表标题与列头上下文（`tableContext`），纯数值表 0 请求原位保留，子批次异常不静默落盘残缺译文。
+- **纯译文/双语三线表排版与 GFM 表格样式修复**：`src/features/blocks/blockViewerContent.tsx` 的 `TableContentComponent` 在纯译文与双语模式下直接通过 `sanitizeAndRenderMineruTableHtml`（白名单清洗 + 单元格 KaTeX 渲染）输出 `.mineru-table-scroll` / `.mineru-table` 结构化译文表，保留表标题、表注与「渲染表格 / 原表截图 / 上下对照」切换；`MarkdownContentComponent` 补齐 `table` 三线表与横向滚动包装，修复手改/AI 重析与历史 Markdown 表格裸表渲染；`.mineru-table table` 字号随阅读器缩放联动。
+- **统一阅读器、文库页与 PDF 气泡链路**：抽出 `computeBlockTranslationSourceHash` 使旧版拍扁/截断表格缓存自动定向失效（正文段落译文继续复用）；文库页 `useReaderLibraryActions.ts` 改为复用 `buildBlockTranslationInputs` 与 `reconcileTranslations`；PDF 单栏点击气泡通过 `formatTranslationForMarkdownDisplay` 干净展示译文表。
+
+### 验证
+
+- `npm run lint`：0 error / 187 warning（阈值 206）。
+- `npm run build`（含 `bundle-preload.cjs`、6 套 tsconfig 含 `checkJs` 类型检查与 `vite build`）：通过。
+- `npm test`：1,728 项，1,718 通过、10 跳过、0 失败（含新增 `tests/tableTranslation.test.ts` 10 项回归测试）。
+- **验证边界**：未在最终打包后的 Windows 安装版窗口执行实机联网翻译与手工逐页目视验收，发布后由用户安装抽检。
+
 ## [0.5.3] - 2026-12-04
 
 本版本聚焦 MinerU 文本清洗与全仓正则边界收敛，解决 PDF 文本层基线抖动造成的正文/术语表假 `<sub>`/`<sup>` 畸变，并系统清除首字下沉、粘连 LaTeX、行内公式包裹、列表拆行与次级清洗模块中的过激误伤。

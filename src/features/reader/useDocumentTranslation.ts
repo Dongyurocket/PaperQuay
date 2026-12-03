@@ -34,10 +34,9 @@ import {
 import {
   buildBlockTranslationInput,
   buildBlockTranslationInputs,
-  hashTranslationSourceText,
+  computeBlockTranslationSourceHash,
   mergeSourceHashes,
   reconcileTranslations,
-  resolveBlockTranslationText,
   sameTranslationMap,
   withCurrentSourceHashes,
 } from "./translationSource";
@@ -205,9 +204,7 @@ export function useDocumentTranslation({
           continue;
         }
 
-        hashes[blockId] = hashTranslationSourceText(
-          resolveBlockTranslationText(block, getOverrideMarkdown),
-        );
+        hashes[blockId] = computeBlockTranslationSourceHash(block, getOverrideMarkdown);
       }
 
       return hashes;

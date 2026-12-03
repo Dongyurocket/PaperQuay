@@ -18,9 +18,6 @@ import {
   testOpenAICompatibleChat,
 } from '../../services/llm';
 import {
-  extractTranslatableMarkdownFromMineruBlock,
-} from '../../services/mineru';
-import {
   translateBlocksOpenAICompatible,
   translateTextOpenAICompatible,
 } from '../../services/translation';
@@ -69,7 +66,9 @@ import {
   translateBlocksBestEffort,
 } from './readerTranslation';
 import {
+  buildBlockTranslationInputs,
   buildTranslationSourceHashes,
+  reconcileTranslations,
   withCurrentSourceHashes,
 } from './translationSource';
 import {
@@ -590,13 +589,9 @@ export function useReaderLibraryActions({
 
       try {
         const previewContext = await loadLibraryPreviewBlocks(item);
-        const blocksToTranslate = previewContext.blocks
-          .map((block) => ({
-            blockId: block.blockId,
-            text: extractTranslatableMarkdownFromMineruBlock(block),
-          }))
-          .filter((block) => block.text.trim().length > 0);
+        const blocksToTranslate = buildBlockTranslationInputs(previewContext.blocks);
         const blocksToTranslateHashes = buildTranslationSourceHashes(blocksToTranslate);
+        const knownBlockIds = new Set(blocksToTranslate.map((block) => block.blockId));
 
         if (blocksToTranslate.length === 0) {
           throw new Error(
@@ -697,9 +692,25 @@ export function useReaderLibraryActions({
           () => null,
         );
         const currentSnapshot = libraryTranslationSnapshots[item.workspaceId] ?? null;
+        const reconciledCached = cachedTranslationResult
+          ? reconcileTranslations({
+              translations: cachedTranslationResult.translations,
+              storedHashes: cachedTranslationResult.sourceHashes,
+              currentHashes: blocksToTranslateHashes,
+              knownBlockIds,
+            })
+          : { translations: {}, sourceHashes: {} };
+        const reconciledSnapshot = currentSnapshot
+          ? reconcileTranslations({
+              translations: currentSnapshot.translations,
+              storedHashes: currentSnapshot.sourceHashes,
+              currentHashes: blocksToTranslateHashes,
+              knownBlockIds,
+            })
+          : { translations: {}, sourceHashes: {} };
         const resumedTranslations = mergeReaderTranslations(
-          cachedTranslationResult?.translations,
-          currentSnapshot?.translations,
+          reconciledCached.translations,
+          reconciledSnapshot.translations,
         );
         const resumedCount = Object.keys(resumedTranslations).length;
 

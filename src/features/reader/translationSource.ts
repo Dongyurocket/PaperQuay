@@ -1,10 +1,20 @@
-import { extractTranslatableMarkdownFromMineruBlock } from '../../services/mineru.ts';
+import {
+  extractCaptionFromMineruBlock,
+  extractTableFootnoteFromMineruBlock,
+  extractTableHtmlFromMineruBlock,
+  extractTranslatableMarkdownFromMineruBlock,
+} from '../../services/mineru.ts';
 import type {
   PositionedMineruBlock,
   TranslationBlockInput,
   TranslationMap,
   TranslationSourceHashes,
 } from '../../types/reader';
+import {
+  buildStructuredTableFingerprintSource,
+  extractStructuredTableTranslationPayload,
+  type StructuredTableTranslationPayload,
+} from '../../utils/tableTranslation.ts';
 
 /**
  * 块级源文本指纹。键是 blockId，值是生成译文时使用的源文本指纹。
@@ -64,6 +74,51 @@ export function resolveBlockTranslationText(
 }
 
 /**
+ * 解析表格块的结构化 HTML 翻译载荷：
+ * 仅对未被手动/AI 覆盖且带有原始 HTML 的 `table` 块启用，
+ * 使全文翻译得以保留 `rowspan` / `colspan` / 多级表头 / 数值与公式排版。
+ */
+export function resolveBlockTableTranslationPayload(
+  block: PositionedMineruBlock,
+  getOverrideMarkdown?: (blockId: string) => string | undefined,
+): StructuredTableTranslationPayload | null {
+  if (block.type !== 'table') {
+    return null;
+  }
+
+  const override = getOverrideMarkdown?.(block.blockId)?.trim() || block.textOverride?.trim();
+  if (override) {
+    return null;
+  }
+
+  const tableHtml = extractTableHtmlFromMineruBlock(block);
+  if (!tableHtml) {
+    return null;
+  }
+
+  return extractStructuredTableTranslationPayload({
+    tableHtml,
+    caption: extractCaptionFromMineruBlock(block),
+    footnote: extractTableFootnoteFromMineruBlock(block),
+  });
+}
+
+/**
+ * 计算单个结构块的当前翻译源指纹（单一事实源，供输入构造与缓存校验共用）。
+ */
+export function computeBlockTranslationSourceHash(
+  block: PositionedMineruBlock,
+  getOverrideMarkdown?: (blockId: string) => string | undefined,
+): string {
+  const tablePayload = resolveBlockTableTranslationPayload(block, getOverrideMarkdown);
+  if (tablePayload) {
+    return hashTranslationSourceText(buildStructuredTableFingerprintSource(tablePayload));
+  }
+
+  return hashTranslationSourceText(resolveBlockTranslationText(block, getOverrideMarkdown));
+}
+
+/**
  * 构造翻译输入。`text` 与 `sourceHash` 必须同时生成，保证“送进模型的文本”
  * 与“之后判定译文是否仍然有效”的指纹完全一致。
  */
@@ -75,7 +130,18 @@ export function buildBlockTranslationInput(
     return null;
   }
 
+  const tablePayload = resolveBlockTableTranslationPayload(block, getOverrideMarkdown);
   const text = resolveBlockTranslationText(block, getOverrideMarkdown);
+
+  if (tablePayload) {
+    const fallbackText = text || tablePayload.tableHtml;
+    return {
+      blockId: block.blockId,
+      text: fallbackText,
+      sourceHash: hashTranslationSourceText(buildStructuredTableFingerprintSource(tablePayload)),
+      tablePayload,
+    };
+  }
 
   return text
     ? {
@@ -100,7 +166,7 @@ export function buildBlockTranslationInputs(
 
 /** 为一批当前文档块生成指纹表。 */
 export function buildTranslationSourceHashes(
-  blocks: Iterable<Pick<TranslationBlockInput, 'blockId' | 'text'>>,
+  blocks: Iterable<Pick<TranslationBlockInput, 'blockId' | 'text' | 'sourceHash'>>,
 ): TranslationSourceHashes {
   const hashes: TranslationSourceHashes = {};
 
@@ -111,7 +177,7 @@ export function buildTranslationSourceHashes(
       continue;
     }
 
-    hashes[blockId] = hashTranslationSourceText(block.text);
+    hashes[blockId] = block.sourceHash?.trim() || hashTranslationSourceText(block.text);
   }
 
   return hashes;

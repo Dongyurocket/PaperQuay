@@ -20,6 +20,7 @@ import {
   parseMineruMarkdownPages,
   resolveMineruBlockContentSource,
 } from '../../../services/mineru';
+import { formatTranslationForMarkdownDisplay } from '../../../utils/tableTranslation';
 import { parseMineruPagesOffThread } from '../mineruParseWorker';
 import { extractMineruOutlineIndex, type MineruOutlineIndexItem } from '../mineruSegments.ts';
 import {
@@ -1251,7 +1252,9 @@ export function useReaderDocument(state: ReaderTabState) {
           return;
         }
 
-        const translatedText = blockTranslations[contentBlock.blockId]?.trim() ?? '';
+        const translatedText = formatTranslationForMarkdownDisplay(
+          blockTranslations[contentBlock.blockId],
+        ).trim();
 
         lastCapturedSelectionRef.current = null;
         autoTranslatedSelectionKeyRef.current = '';

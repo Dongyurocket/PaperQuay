@@ -770,27 +770,13 @@ export function extractAlgorithmFromMineruBlock(block: PositionedMineruBlock): {
   return { caption, lines };
 }
 
-function formatTableMarkdownParts(
-  block: PositionedMineruBlock,
-  options: { forTranslation?: boolean } = {},
-): string {
+function formatTableMarkdownParts(block: PositionedMineruBlock): string {
   const caption = extractCaptionFromMineruBlock(block).trim();
   const tableHtml = extractTableHtmlFromMineruBlock(block);
-  const rawTableMarkdown = tableHtml ? htmlTableToMarkdown(tableHtml).trim() : '';
+  const tableMarkdown = tableHtml ? htmlTableToMarkdown(tableHtml).trim() : '';
   const footnote = extractTableFootnoteFromMineruBlock(block).trim();
 
-  let tableMarkdown = rawTableMarkdown;
-  if (options.forTranslation && tableMarkdown) {
-    const tableLines = tableMarkdown.split('\n');
-    const isOversized = tableMarkdown.length > 3500 || tableLines.length > 32;
-    if (isOversized) {
-      // 超长表格在单块翻译中仅保留表头（首行 + 分隔行），避免拖垮翻译批次
-      tableMarkdown = tableLines.slice(0, 2).join('\n');
-    }
-  }
-
-  const combined = [caption, tableMarkdown, footnote].filter(Boolean).join('\n\n');
-  return combined;
+  return [caption, tableMarkdown, footnote].filter(Boolean).join('\n\n');
 }
 
 function toMarkdownFragment(block: PositionedMineruBlock, plainText: string): string {
@@ -1713,7 +1699,7 @@ export function extractTranslatableMarkdownFromMineruBlock(
     return block.textOverride.trim();
   }
   if (block.type === 'table') {
-    const formatted = formatTableMarkdownParts(block, { forTranslation: true });
+    const formatted = formatTableMarkdownParts(block);
     if (formatted) {
       return formatted;
     }

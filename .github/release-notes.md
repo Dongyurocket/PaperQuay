@@ -1,38 +1,34 @@
 # PaperQuay v{{VERSION}}
 
-本版本在 `v0.5.2` 基础上聚焦 **MinerU 文本清洗、假上下标还原与全仓正则边界收敛**，彻底解决 PDF 文本层基线抖动造成的正文/术语表碎下标畸变，并清除首字下沉、粘连 LaTeX、行内公式自动包裹、列表拆行与次级清洗模块中的过激误伤。
+本版本在 `v0.5.3` 基础上重点解决 **MinerU 识别表格在全文翻译中无法完整译出与排版丢失** 的问题，引入结构化 HTML 表格槽位级原位翻译与三线表保真渲染，让包含合并单元格、多级表头、数学公式和超长行数的学术表格在纯译文与双语模式下均可完整、原样排版呈现。
 
 ## 核心更新
 
-### 1. MinerU 假 `<sub>` / `<sup>` 两层精准清洗
-- **消除正文与术语表碎下标畸变**：重构 `src/utils/markdown.ts` 中的 `sanitizeFakeSuperscripts`（仅作用于代码块与数学区之外），以“形态精准还原 + 块级基线抖动兜底”两层策略清理 MinerU 在 `is_ocr: false` 下产出的假 `<sub>` / `<sup>`（如词中/词首/词尾碎下标、连续词串、跨引用后缀、所有格 `’<sub>s</sub>`、Unicode 数学斜体如 `𝐴<sub>𝑜</sub>𝐴` 等），同时完整保留化学式、物理量、翼型型号、引用上标、单位、作者脚注与商标符号（如 `H<sub>2</sub>O`、`C<sub>L</sub>`、`NACA 64<sub>2</sub>𝐴015`、`y<sup>+</sup>`、`<sup>[1]</sup>`、`MATLAB<sup>®</sup>`）。
-- **全链路同步清洗**：将假上下标清洗接入 `src/services/mineru.ts` 的正文、图注、脚注、列表与 RAG 分块抽取路径，并修复 `remarkSuperscriptPlugin` 对大写标签 `<SUP>`/`<SUB>` 漏匹配与嵌套标签提前闭合问题。
+### 1. 结构化 HTML 表格保排版翻译（保留 `rowspan` / `colspan` 与多级表头）
+- **原位槽位翻译，不再拍扁表格**：新增 `src/utils/tableTranslation.ts`，直接扫描 MinerU 表格 HTML 的叶子单元格（`<caption>`/`<th>`/`<td>`，兼容嵌套表与偶发未闭合 `<td>`），仅抽取表标题、去重后的自然语言单元格与表注送入翻译模型，译后按原 HTML DOM 骨架原位回填，100% 保留 `rowspan`、`colspan`、`<thead>`/`<tbody>`/`<tfoot>`、外层粗斜体与 `<br>` 换行。
+- **保护数值与公式零误改**：自动跳过纯数字、纯符号、纯单位量值（如 `1,013 kg`、`12.5 m/s`、`30 min`）、纯公式及 `C<sub>L</sub>`/`10<sup>-3</sup>`/`H<sub>2</sub>O` 等变量/化学式单元格，降低 token 消耗且杜绝模型误改实验数据；对公式内 `<`/`>` 符号做安全转义并自动配平白名单内联标签、拦截 XSS。
 
-### 2. 收敛高误伤核心正则（基于 197 篇真实论文缓存重放验证）
-- **首字下沉修复（`sanitizeDropCapArtifacts`）**：限定水平空格且要求紧接小写正文，增加数学上标黑名单并对 `A`/`I` 开头施加截断词干门槛，消除跨换行误合并及 `A VTOL` → `Avtol`、`W SR =` → `Wsr =`、`A<sup>T</sup>` → `At` 等误杀（真实语料命中从 60+ 降至 4）。
-- **粘连 LaTeX 拆分（`normalizeGluedLatex`）**：补全 KaTeX 内置命令与学术宏白名单，仅允许独立无参数学符号/算子作为拆分前缀，并改用零宽负向回顾 `(?<!\\)((?:\\\\)*)` 修复相邻命令漏拆（如 `\nabla\cdotu`），消除 `\textregistered`、`\textdegree`、`\mathbfit`、`\mathbbm`、`\argmax`、`\coloneqq` 等合法命令误拆（误拆率从 10/14 降至 0/4）。
-- **行内裸公式包裹（`wrapInlineLatexSegments`）**：扫描前保护 URL/DOI/邮箱，拦截 `snake_case` 标识符、悬空运算符、错序括号与目录点线，拆分左右边界并修剪前导英文词与句末标点（全库包裹数从 7,104 收敛至 2,756）。
-- **列表项拆分（`splitListItems`）**：移除盲目行中数字/括号编号/度数 `◦`/替换符 `\ufffd` 切分，仅在原始列表被打包为单条且存在严格递增序号时拆行，消除参考文献年份、编号与度数被拦腰斩断的问题（误拆从 3,281 降至 16）。
-- **原始 LaTeX、分隔 `$` 与温度/百分比边界**：保护 `\text{...}` 内部合法空格、LaTeX 换行后的 `\\r`/`\\\end{array}`/`\\ \tag{1}` 及 `\ .` 控制空格；温度包裹仅在受保护数学区外执行（不再重复套壳 `$0.1^{\circ}\mathrm{C}.$`）；禁止百分比跨行吞并小数或 `Table 1 5%`；保护中文紧贴块公式（`根据$$E=mc^2$$可知`）、代码围栏内文本、单行 `$$...$$` 尾随文本与独立图片行。
+### 2. 取消 32 行大表截断，支持超长表格完整分批翻译
+- **大表完整译出**：移除 `src/services/mineru.ts` 中超过 32 行或 3,500 字符即砍掉表体的硬截断逻辑。
+- **隔离调度 + 表上下文消歧**：`src/features/reader/readerTranslation.ts` 将表格块与正文段落隔离分批，大表槽位按 `≤ 20 条 / ≤ 4,000 字符` 拆分子批次并向 `electron/backend/prompts/translationPrompt.cjs` 透传表标题与列头摘要（`tableContext`），保证短单元格术语准确一致；纯数值表 0 请求原位保留，任一子批次失败时保留失败状态便于一键续译，中途取消立即止损。
+- **统一阅读器与文库页链路**：文库页全文翻译（`useReaderLibraryActions.ts`）统一复用 `buildBlockTranslationInputs` 与 `reconcileTranslations`；PDF 单栏点击表格翻译气泡自动转换为清晰 Markdown 表格展示。
 
-### 3. 次级清洗与渲染模块边界加固
-- `src/utils/katexConfig.ts`：`balanceLeftRightDelimiters` 改用零宽回顾并补全 `<`/`>`、`\lbrace`/`\rbrace`、`\lbrack`/`\rbrack` 与箭头类伸缩定界符。
-- `src/utils/safeHtml.ts` 与 `src/features/reader/readerQaCitations.ts`：拦截多词货币区间（如 `$5.00 in Q1 and $10.00`、`$5 million to $10 million`），防止误渲染为 KaTeX 公式。
-- `src/utils/text.ts`、`src/services/pdfMetadata.ts`、`electron/backend/aiCommands.cjs`、`src/shared/blockReparseSanitizer.cjs`：分别收敛划词空格合并、标题连字符去断词、译文前缀剥离与中文 AI 重析引导语剥离，避免误伤数字序列、标题破折号与正常学术句开头。
+### 3. 纯译文、双语与 Markdown 表格三线表排版升级
+- **译文表格同样拥有学术三线表与截图对照**：`src/features/blocks/blockViewerContent.tsx` 的 `TableContentComponent` 在纯译文与双语模式下均经 `sanitizeAndRenderMineruTableHtml`（白名单清洗 + 单元格 KaTeX 渲染）输出 `.mineru-table-scroll` / `.mineru-table` 容器，完整呈现译文标题、三线表体、表注，并在纯译文模式下保留「渲染表格 / 原表截图 / 上下对照」一键切换。
+- **补齐 GFM Markdown 表格样式**：为 `MarkdownContentComponent` 补充 `table` 三线表与横向滚动容器，修复手动编辑/AI 重析表格及旧版 Markdown 表格译文呈现为无边框裸表的问题；表格字号改为 `0.93em` 随阅读器缩放联动。
 
 ## 安装与升级
 
 - **安装包**：下载 `PaperQuay-{{VERSION}}-win-x64.exe` 直接覆盖安装（仅维护 Windows x64）。
-- **缓存与索引说明**：本版本不改动数据库结构、设置键名或本地 `.mineru-cache` 文件；打开已缓存论文即实时生效清洗结果，已建 RAG 索引的论文可在重建索引后同步清洗文本。若个别 PDF 原文文本层本身缺字，建议在阅读器内点击「重新识别」并开启 `强制 OCR` 或 `pipeline` 模式。
+- **旧译文缓存说明**：本版本升级了结构化表格源指纹。对于升级前已翻译过的论文，再次打开时仅旧版拍扁/截断的表格译文会自动标记失效，点击一次「翻译全文」或右键表格「重新翻译此块」即可仅重译表格，原有正文段落译文直接复用不重复消耗额度。
 
 ## 验证
 
 - `npm run lint`：0 error / 187 warning（阈值 206）。
-- `npm run build`（含 `bundle-preload.cjs`、6 套 tsconfig 类型检查与 `vite build`）：通过。
-- `npm test`：1,718 项，1,708 通过、10 跳过、0 失败（含新增 `tests/cleaningRegexAudit.test.ts` 14 项回归测试）。
-- 197 篇本地真实论文 MinerU 缓存（302,146 块）只读重放：SUAVE 论文假 `<sub>` 5,441 → 0，全库 `<sub>` 12,181 → 634，列表行中误拆 3,281 → 16，`\text{...}` 空格误删 25+ → 0，`normalizeGluedLatex` 合法命令误拆 10/14 → 0/4。
+- `npm run build`（含 `bundle-preload.cjs`、6 套 tsconfig 含 `checkJs` 类型检查与 `vite build`）：通过。
+- `npm test`：1,728 项，1,718 通过、10 跳过、0 失败（含新增 `tests/tableTranslation.test.ts` 10 项回归测试）。
 
 ## 已知限制与待验收项
 
 - 只发布和维护 Windows x64 安装包；Windows 安装包未代码签名。
-- 本轮未在最终打包后的 Windows 安装版窗口执行手工逐页目视验收，安装后建议重点打开此前出现碎下标的论文（如 SUAVE）及含公式、参考文献列表的论文抽检阅读渲染效果。
+- 本轮未在最终打包后的 Windows 安装版窗口执行实机联网翻译与手工逐页目视验收，安装后建议挑选含多级合并表头、单元格公式及超长表格（>35 行）的论文执行一次全文翻译，抽检纯译文与双语模式下的表格渲染效果。

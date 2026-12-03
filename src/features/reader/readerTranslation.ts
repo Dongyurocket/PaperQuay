@@ -4,6 +4,13 @@ import type {
   TranslationBlockOutput,
   TranslationMap,
 } from '../../types/reader';
+import {
+  reconstructTranslatedTablePayload,
+  type StructuredTableSlot,
+} from '../../utils/tableTranslation.ts';
+
+const TABLE_SLOT_MAX_ITEMS_PER_REQUEST = 20;
+const TABLE_SLOT_MAX_CHARS_PER_REQUEST = 4_000;
 
 export type TranslationTextFn = (zh: string, en: string) => string;
 
@@ -102,6 +109,55 @@ function mergeTranslationMaps(...translationMaps: Array<TranslationMap | null | 
   return merged;
 }
 
+function isMarkdownTableLikeText(text: string): boolean {
+  const lines = text.split('\n');
+  let pipeLineCount = 0;
+  let hasSeparator = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
+      pipeLineCount += 1;
+      if (/^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/.test(trimmed)) {
+        hasSeparator = true;
+      }
+    }
+  }
+  return pipeLineCount >= 2 && hasSeparator;
+}
+
+function shouldIsolateTranslationBlock(block: TranslationBlockInput): boolean {
+  return Boolean(block.tablePayload) || isMarkdownTableLikeText(block.text);
+}
+
+function chunkTableSlots(slots: StructuredTableSlot[]): StructuredTableSlot[][] {
+  const chunks: StructuredTableSlot[][] = [];
+  let current: StructuredTableSlot[] = [];
+  let currentChars = 0;
+
+  for (const slot of slots) {
+    const textLength = slot.text.length;
+    const wouldExceedCount = current.length >= TABLE_SLOT_MAX_ITEMS_PER_REQUEST;
+    const wouldExceedChars =
+      current.length > 0 && currentChars + textLength > TABLE_SLOT_MAX_CHARS_PER_REQUEST;
+
+    if (wouldExceedCount || wouldExceedChars) {
+      chunks.push(current);
+      current = [];
+      currentChars = 0;
+    }
+
+    current.push(slot);
+    currentChars += textLength;
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+
+  return chunks;
+}
+
 export function chunkTranslationBlocks(
   blocks: TranslationBlockInput[],
   size: number,
@@ -111,12 +167,28 @@ export function chunkTranslationBlocks(
   let index = 0;
 
   while (index < blocks.length) {
-    let end = Math.min(blocks.length, index + nextSize);
+    const first = blocks[index];
+    if (first && shouldIsolateTranslationBlock(first)) {
+      chunks.push([first]);
+      index += 1;
+      continue;
+    }
+
+    let end = index + 1;
+    while (
+      end < blocks.length &&
+      end - index < nextSize &&
+      !shouldIsolateTranslationBlock(blocks[end])
+    ) {
+      end += 1;
+    }
+
     // 跨页/跨栏高置信度续段尽量留在同一翻译批次中，保证上下文语义连贯（最多额外顺延 2 块）
     let extra = 0;
     while (
       end < blocks.length &&
       extra < 2 &&
+      !shouldIsolateTranslationBlock(blocks[end]) &&
       blocks[end]?.continuationOfBlockId &&
       blocks[end]?.continuationOfBlockId === blocks[end - 1]?.blockId
     ) {
@@ -226,7 +298,9 @@ export async function translateBlocksBestEffort({
   styleRules,
   translateBatch,
 }: TranslateBlocksBestEffortOptions): Promise<IncrementalTranslationResult> {
-  const requestedBlocks = blocks.filter((block) => block.text.trim().length > 0);
+  const requestedBlocks = blocks.filter(
+    (block) => block.text.trim().length > 0 || Boolean(block.tablePayload),
+  );
   const requestedBlockIds = buildRequestedBlockIds(requestedBlocks);
   const collectedTranslations = new Map<string, string>(
     Object.entries(buildAllowedTranslationMap(existingTranslations, requestedBlockIds)),
@@ -302,6 +376,100 @@ export async function translateBlocksBestEffort({
       }
 
       const batch = batches[currentIndex];
+      const structuredTableBlock =
+        batch.length === 1 && batch[0]?.tablePayload ? batch[0] : null;
+
+      if (structuredTableBlock?.tablePayload) {
+        const tablePayload = structuredTableBlock.tablePayload;
+        try {
+          const slotTranslations = new Map<string, string>();
+
+          if (tablePayload.slots.length > 0) {
+            const slotChunks = chunkTableSlots(tablePayload.slots);
+            const slotPrefix = `${structuredTableBlock.blockId}::`;
+
+            for (const slotChunk of slotChunks) {
+              if (signal?.aborted) {
+                return;
+              }
+
+              const slotBlocks: TranslationBlockInput[] = slotChunk.map((slot) => ({
+                blockId: `${slotPrefix}${slot.slotId}`,
+                text: slot.text,
+              }));
+              const outputs = await translateBatch({
+                apiKey,
+                apiMode,
+                baseUrl,
+                batchSize: slotBlocks.length,
+                blocks: slotBlocks,
+                concurrency: 1,
+                maxOutputTokens,
+                model,
+                reasoningEffort,
+                requestsPerMinute,
+                signal,
+                sourceLanguage,
+                targetLanguage,
+                temperature,
+                paperTitle,
+                glossary,
+                styleRules,
+                tableContext: tablePayload.tableContext || undefined,
+              });
+
+              if (signal?.aborted) {
+                return;
+              }
+
+              const expectedSlotIds = new Set(slotChunk.map((slot) => slot.slotId));
+              let matchedCount = 0;
+
+              for (const output of outputs) {
+                const translatedText = output.translatedText.trim();
+                if (!translatedText) {
+                  continue;
+                }
+                const resolvedSlotId = output.blockId.startsWith(slotPrefix)
+                  ? output.blockId.slice(slotPrefix.length)
+                  : output.blockId;
+                if (!expectedSlotIds.has(resolvedSlotId)) {
+                  continue;
+                }
+                slotTranslations.set(resolvedSlotId, translatedText);
+                matchedCount += 1;
+              }
+
+              if (matchedCount === 0) {
+                throw new Error('Translation returned no usable content.');
+              }
+            }
+          }
+
+          if (signal?.aborted) {
+            return;
+          }
+
+          const reconstructed = reconstructTranslatedTablePayload(tablePayload, slotTranslations);
+          collectedTranslations.set(structuredTableBlock.blockId, reconstructed);
+          failedBlocksById.delete(structuredTableBlock.blockId);
+          await emitProgress();
+        } catch (error) {
+          if (signal?.aborted) {
+            return;
+          }
+
+          const message = toErrorMessage(error).trim();
+          if (message) {
+            failureMessages.push(message);
+          }
+
+          failedBlocksById.set(structuredTableBlock.blockId, structuredTableBlock);
+          await emitProgress();
+        }
+
+        continue;
+      }
 
       try {
         const outputs = await translateBatch({

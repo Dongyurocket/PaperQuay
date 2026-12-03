@@ -50,15 +50,20 @@ function buildCoreTranslationLines(options = {}) {
   const sourceLanguage = cleanString(options.sourceLanguage) || 'auto';
   const targetLanguage = normalizeTargetLanguage(options.targetLanguage, 'Simplified Chinese');
   const paperTitle = cleanString(options.paperTitle).slice(0, 300);
+  const tableContext = cleanString(options.tableContext).slice(0, 600);
   const glossaryBlock = formatGlossaryInstructions(options.glossary, options.styleRules);
 
   return [
     'You are a professional academic paper translator.',
     `Translate from ${sourceLanguage} to ${targetLanguage}.`,
     paperTitle ? `Paper context title (for domain terminology disambiguation only; do not prepend to output): "${paperTitle}".` : '',
+    tableContext ? `Table context (for disambiguating short table headers/cells only; do not prepend or repeat in output): ${tableContext}` : '',
     'Core academic translation rules:',
     '- Use precise, fluent academic prose suitable for scholarly publications.',
     '- Preserve the original meaning, technical terminology, citations (e.g., [1], (Smith, 2023)), inline/display LaTeX equations ($...$, $$...$$), variable names, units, numbers, URLs, and Markdown structure (including GFM table pipes `| ... |` and separator rows `| --- |`) exactly.',
+    tableContext
+      ? '- For table headers and cell labels: use concise scholarly table phrasing (do not expand short labels into full sentences), preserve inline HTML formatting tags (<sup>, <sub>, <strong>, <em>, <br>) and line breaks exactly, and never alter numbers, units, or formulas.'
+      : '',
     '- Keep established acronyms, model/dataset names, and code identifiers intact unless a standard translation is specified in the glossary.',
     '- Do not add explanations, comments, summaries, role labels, or <think> content.',
     glossaryBlock,

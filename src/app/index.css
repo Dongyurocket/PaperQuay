@@ -861,7 +861,7 @@ select:focus-visible,
   border-top: 2px solid var(--pq-table-rule-strong);
   border-bottom: 2px solid var(--pq-table-rule-strong);
   color: var(--pq-table-text);
-  font-size: 13px;
+  font-size: 0.93em;
   line-height: 1.65;
   font-variant-numeric: tabular-nums;
 }
