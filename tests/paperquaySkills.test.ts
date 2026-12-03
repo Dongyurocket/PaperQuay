@@ -1,12 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const require = createRequire(import.meta.url);
 const { TOOLS } = require('../electron/mcp/mcpTools.cjs');
+const { compareSkills, copySkill } = require('../scripts/sync-skills.cjs');
+const {
+  inspectMcpConfigEntry,
+  parseCodexPaperQuayEntry,
+  readPaperQuayConfigEntry,
+} = require('../scripts/mcp-doctor.cjs');
 const mcpToolNames = TOOLS.map((tool: { name: string }) => tool.name);
 
 const SKILL_TOOLS: Record<string, string[]> = {
@@ -107,4 +114,98 @@ test('MCP integration guide documents every registered tool and repo skill', () 
   for (const skillName of Object.keys(SKILL_TOOLS)) {
     assert.ok(guide.includes(`skills/${skillName}/SKILL.md`), `MCP guide must reference ${skillName}`);
   }
+});
+
+test('sync-skills detects stale target metadata version and missing metadata', () => {
+  const tmpRoot = mkdtempSync(path.join(tmpdir(), 'paperquay-skills-sync-'));
+  try {
+    const sourceDir = path.join(repoRoot, 'skills');
+    for (const skillName of Object.keys(SKILL_TOOLS)) {
+      copySkill(skillName, { sourceDir, targetDir: tmpRoot, dryRun: false, version: '0.4.46' });
+    }
+
+    const stale = compareSkills({ sourceDir, targetDir: tmpRoot, version: '0.5.1' });
+    assert.equal(stale.missing.length, 0);
+    assert.equal(stale.changed.length, 0);
+    assert.deepEqual(stale.staleMeta, Object.keys(SKILL_TOOLS).sort());
+
+    for (const skillName of Object.keys(SKILL_TOOLS)) {
+      copySkill(skillName, { sourceDir, targetDir: tmpRoot, dryRun: false, version: '0.5.1' });
+    }
+    const fresh = compareSkills({ sourceDir, targetDir: tmpRoot, version: '0.5.1' });
+    assert.equal(fresh.missing.length, 0);
+    assert.equal(fresh.changed.length, 0);
+    assert.equal(fresh.staleMeta.length, 0);
+    assert.equal(fresh.orphaned.length, 0);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('mcp-doctor parses Proma, mcpServers JSON, and Codex TOML entries and flags missing env', () => {
+  const tmpRoot = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-doctor-'));
+  try {
+    const appDir = path.join(tmpRoot, 'app');
+    const bundleDir = path.join(appDir, 'resources', 'paperquay-mcp');
+    mkdirSync(bundleDir, { recursive: true });
+    const fakeExe = path.join(appDir, 'PaperQuay.exe');
+    const fakeServer = path.join(bundleDir, 'server.cjs');
+    writeFileSync(fakeExe, 'exe');
+    writeFileSync(fakeServer, 'server');
+    writeFileSync(path.join(bundleDir, 'bundle-manifest.json'), JSON.stringify({ version: '0.5.1', toolCount: 35 }));
+
+    const mcpServersPath = path.join(tmpRoot, 'mcp_config.json');
+    writeFileSync(mcpServersPath, JSON.stringify({
+      mcpServers: {
+        paperquay: {
+          command: fakeExe,
+          args: [fakeServer, '--data-dir', tmpRoot],
+          env: { ELECTRON_RUN_AS_NODE: '1' },
+        },
+      },
+    }));
+    const parsedStd = readPaperQuayConfigEntry(mcpServersPath);
+    assert.equal(parsedStd?.format, 'mcpServers-json');
+    const okResult = inspectMcpConfigEntry('Antigravity', mcpServersPath, parsedStd, {
+      expectedVersion: '0.5.1',
+      expectedToolCount: 35,
+    });
+    assert.equal(okResult.level, 'PASS');
+    assert.match(okResult.detail, /v0\.5\.1\/35 tools/);
+
+    const codexToml = [
+      '[mcp_servers.paperquay]',
+      `command = "${fakeExe.replace(/\\/g, '/')}"`,
+      `args = ["${fakeServer.replace(/\\/g, '/')}", "--data-dir", "${tmpRoot.replace(/\\/g, '/')}"]`,
+      '',
+      '[mcp_servers.paperquay.env]',
+      'ELECTRON_RUN_AS_NODE = "1"',
+    ].join('\n');
+    const parsedCodex = parseCodexPaperQuayEntry(codexToml);
+    assert.equal(parsedCodex?.format, 'codex-toml');
+    assert.equal(parsedCodex?.env.ELECTRON_RUN_AS_NODE, '1');
+    const codexOk = inspectMcpConfigEntry('Codex', 'config.toml', parsedCodex, {
+      expectedVersion: '0.5.1',
+      expectedToolCount: 35,
+    });
+    assert.equal(codexOk.level, 'PASS');
+
+    const missingEnv = inspectMcpConfigEntry('Broken', mcpServersPath, {
+      ...parsedStd,
+      env: {},
+    }, {
+      expectedVersion: '0.5.1',
+      expectedToolCount: 35,
+    });
+    assert.equal(missingEnv.level, 'WARN');
+    assert.match(missingEnv.detail, /ELECTRON_RUN_AS_NODE=1/);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('McpSettingsSection aligns Node.js requirement wording to 22.13', () => {
+  const source = readFileSync(path.join(repoRoot, 'src/app/settings/McpSettingsSection.tsx'), 'utf8');
+  assert.doesNotMatch(source, /22\.5/);
+  assert.match(source, /22\.13/);
 });

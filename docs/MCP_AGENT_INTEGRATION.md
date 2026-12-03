@@ -1,8 +1,8 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.5.0。更新日期：2026-12-03。
+> 适用版本：v0.5.1。更新日期：2026-12-03。
 
-PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`）。Proma、Pi、Codex、Claude 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
+PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
 
 服务版本与应用版本一致。客户端以 `initialize` 返回的 `serverInfo.version` 和 `tools/list` 为准，不要把本文参数当作固定接口。
 
@@ -34,10 +34,11 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId`、`limit`（默认 8，上限 30）、`mode` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`；另含 `retrievalMode`、`warning` |
 | `read_paper_content` | 读取文献正文分块 | `paperId`（必填）、`pageIndex`（从 0 开始）、`limit`（默认 20，上限 100） | 按页或顺序排列的结构化正文 |
 | `read_paper_figure` | 读取单个图表块 | `paperId`（必填）、`blockId`（如 `page-3-block-2`）、`pageIndex`（回退定位） | 图注、页码、块 ID、块类型；图片块在 8 MB 内返回一个 MCP image content block，超限或缺失时只返回元数据与说明；表格返回结构化表格文本 |
-| `search_notes` | 检索笔记 | `query`、`paperId`、`pageKind`、`limit`（默认 10）、`mode` | 笔记、`retrievalMode`、每条 `channels`、降级 `warning` |
-| `get_note` | 只读获取笔记正文及来源元数据 | `noteId`、`offset`、`limit`（最多 20000 字符） | 正文片段、标签、文件夹、双链、锚点和 `nextOffset`；锚点最多 100 条 |
+| `search_notes` | 检索笔记 | `query`、`paperId`、`linkedPaperId`、`pageKind`、`tag`、`type`、`noteIds`、`limit`（默认 10，上限 50）、`mode` | 笔记、`retrievalMode`、每条 `channels`（`vector`/`fts`/`exact`/`like`）、降级 `warning` |
+| `get_note` | 只读获取笔记正文及来源元数据 | `noteId`、`offset`、`limit`（默认 12000，最多 20000 字符） | 结构化 `contentJson`（`contentFormat: "tiptap-json"`，超 2 MB 时省略并置 `contentJsonTruncated`）、分页 `contentText`、标签、文件夹、双链、锚点、`updatedAt` 和 `nextOffset`；锚点最多 100 条 |
 | `list_note_tags` | 列出笔记标签与使用次数 | `paperId`（可选） | `tag`、`count` |
 | `list_note_folders` | 读取笔记文件夹树与版本 | 无 | `id`、`name`、`parentId`、`sortOrder`、`updatedAt`（写入前传给 `expectedUpdatedAt` / `expectedFolderVersions`） |
+| `preview_delete_papers` | 删除前预览（只读） | `paperIds`（必填）、`deleteFiles`、`deleteFilePaperIds` | 每篇 `updatedAt`、附件状态、将删除文件、共享文件、非受管路径；返回 `previewVersion` 供 `delete_papers` 使用 |
 
 已移出本地知识库（`ragEnabled: false`）的文献不会出现在 `search_knowledge_base` 结果中，`read_paper_content` 对其返回空。
 
@@ -58,10 +59,9 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `manage_category` | 创建、重命名、移动、删除分类 | `action`（必填）、`categoryId`、`name`、`parentId`、`sortOrder`、`expectedUpdatedAt`、`expectedCategoryVersions` | 重命名/移动/级联删除校验版本；`delete` 级联删除子分类，只解绑文献，返回受影响分类与文献数；系统分类不可修改 |
 | `set_paper_categories` | 调整文献分类 | `paperIds`（必填）、`add`/`remove`，或 `replace`（与前两者互斥）、`expectedUpdatedAt`（数字或 `{paperId: updatedAt}`） | 每篇的 `categoryIds` 与 `updatedAt`；任一版本冲突则整批不写入 |
 | `update_paper` | 更新元数据（白名单） | `paperId`（必填）、`expectedUpdatedAt`＋可更新字段，见下文 | 更新后的文献摘要与 `updatedAt`；未知字段报错；版本冲突返回 `PAPER_CONFLICT` |
-| `preview_delete_papers` | 删除前预览（只读） | `paperIds`（必填）、`deleteFiles`、`deleteFilePaperIds` | 每篇 `updatedAt`、附件状态、将删除文件、共享文件、非受管路径；返回 `previewVersion` |
-| `delete_papers` | 批量删除文献 | `paperIds`（必填）、`deleteFiles`（默认 `false`）、`deleteFilePaperIds`、`previewVersion`（应用运行时必填） | `deleted`、`deletedFileCount`、`fileErrors`、`partialFailure`；先提交数据库再删受管且未被共用的文件 |
-| `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填） | 复制到翻译版 PDF 目录（默认存储目录下的 `translated-pdfs`），替换已有翻译版；返回 `attachmentId`、`storedPath`、`relativePath`、`replaced`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
-| `remove_translated_pdf` | 移除翻译版 PDF | `paperId`（必填）、`deleteFile`（默认 `true`） | 先提交数据库再删除已入库副本；没有翻译版时报错 |
+| `delete_papers` | 批量删除文献（需先调用只读 `preview_delete_papers`） | `paperIds`（必填）、`deleteFiles`（默认 `false`）、`deleteFilePaperIds`、`previewVersion`（应用运行时必填） | `deleted`、`deletedFileCount`、`fileErrors`、`partialFailure`；先提交数据库再删受管且未被共用的文件 |
+| `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填）、`expectedUpdatedAt`（应用运行时必填） | 复制到翻译版 PDF 目录（默认存储目录下的 `translated-pdfs`），替换已有翻译版；返回 `attachmentId`、`storedPath`、`relativePath`、`replaced`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
+| `remove_translated_pdf` | 移除翻译版 PDF | `paperId`（必填）、`deleteFile`（默认 `true`）、`expectedUpdatedAt`（应用运行时必填） | 先提交数据库再删除已入库副本；没有翻译版时报错 |
 
 `update_paper` 可更新字段：`title`、`titleZh`、`authors`、`authorDetails`、`year`、`publication`、`doi`、`url`、`abstractText`、`itemType`、`publisher`、`institution`、`reportNumber`、`volume`、`issue`、`pages`、`isbn`、`issn`、`language`、`citationKey`、`keywords`、`tags`、`userNote`、`aiSummary`、`citation`、`isFavorite`。`import_pdfs` 的 `metadata` 支持其中的书目字段（不含 `userNote`、`aiSummary`、`citation`、`isFavorite`）。
 
@@ -76,7 +76,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | 工具 | 说明 | 主要参数 |
 | :--- | :--- | :--- |
 | `create_note` | 新建笔记 | `title`、`content`（至少一个非空；正文为 Markdown/纯文本）、`tags`（去掉 `#`，最多 30 个）、`paperId`（缺省为全局笔记）、`type`（`standalone`/`highlight`/`area`/`ai-chat`，默认 `standalone`）、`pageKind`、`folderId` |
-| `update_note` | 局部更新（需版本） | `noteId`（必填）、`expectedUpdatedAt`＋ `title`/`content`/`tags`/`pageKind`/`folderId` 至少一项；`tags` 整体替换；`pageKind` 传空串清除，`folderId` 传空串移到未分类 |
+| `update_note` | 局部更新（需版本） | `noteId`（必填）、`expectedUpdatedAt`＋ `title`/`content`/`contentJson`/`tags`/`pageKind`/`folderId`/`paperId` 至少一项；`content` 与 `contentJson` 互斥（`contentJson` 按结构化 Tiptap 文档原样写入，优先用于保真修改）；`tags` 整体替换；`pageKind`/`folderId`/`paperId` 传空串分别表示清除页面类型、移到未分类、解除文献绑定 |
 | `delete_note` | 软删除，并移出全文索引 | `noteId`（必填）、`expectedUpdatedAt` |
 | `create_note_folder` | 新建文件夹（可嵌套） | `name`（必填）、`parentId` |
 | `rename_note_folder` | 重命名文件夹 | `folderId`、`name`（均必填）、`expectedUpdatedAt` |
@@ -90,7 +90,8 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 - 正文中的 `[[笔记标题]]` 在目标笔记已存在时解析为双链；`#标签` 合并进标签。
 - 写入 `content` 时，共享 Markdown → Tiptap 解析器重建富文本 JSON，并清除 HTML 缓存。标题、列表、内联格式、代码块、引用块、表格、公式、双链和标签可以重建；只有已知锚点 ID 和唯一匹配本地文献的 `[n]` 引用恢复为专用节点，其余保留为普通文本。
-- **不要用 MCP 覆盖含摘录卡锚点的笔记正文**：锚点块和原文快照无法从 Markdown 重建。覆盖后锚点引用会丢失，编辑器再次保存时还会清理对应锚点数据。含文献引用或表格的笔记，覆盖时须保留 `[n]` + 文末参考文献列表和表格语法。这类笔记建议在应用内编辑，或只用 MCP 改标题、标签、文件夹。
+- 如需无损保留复杂富文本或摘录锚点块，优先基于 `get_note` 返回的 `contentJson` 精确修改并传给 `update_note` 的 `contentJson`（不要同时传 `content`）。
+- **不要用纯 Markdown `content` 覆盖含摘录卡锚点的笔记正文**：锚点块和原文快照无法从 Markdown 重建。覆盖后锚点引用会丢失，编辑器再次保存时还会清理对应锚点数据。含文献引用或表格的笔记，覆盖时须保留 `[n]` + 文末参考文献列表和表格语法。这类笔记建议改用 `contentJson`、在应用内编辑，或只用 MCP 改标题、标签、文件夹。
 - 批量删除前先列出待删清单，由用户确认。
 
 ## 写入安全护栏
@@ -119,7 +120,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 - [`paperquay-zotero-sync`](../skills/paperquay-zotero-sync/SKILL.md)：预检后选择性同步 Zotero
 - [`paperquay-research-workflow`](../skills/paperquay-research-workflow/SKILL.md)：任务级科研流程（摸底 → 精读 → 卡片 → 引用链 → 输出）
 
-`skills/` 是唯一事实源。改完运行 `npm run skills:sync` 同步到 Agent 工作区，`npm run mcp:doctor` 校验同步状态、工具数、文档计数与配置描述。
+`skills/` 是唯一事实源。改完运行 `npm run skills:sync`（自动同步已探测到的本机 Skills 目标目录，如工作区 `skills/`、`~/.agent-skills-canonical`，遇软链自动写向真实目录；也可用 `--target=<DIR>` 精确指定），运行 `npm run mcp:doctor` 校验版本、工具数、文档计数、数据目录、Skills 同步状态以及外部客户端 MCP 配置（Antigravity / Claude Code / Claude Desktop / Codex / Cursor / Proma）。需要批量更新 Proma 工作区 `description` 时可运行 `node scripts/sync-mcp-config.cjs --proma-all`。
 
 Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文为准。
 
@@ -162,7 +163,7 @@ Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文�
 
 其他客户端的格式：
 
-- **Claude Code / Claude Desktop**（Desktop 为 `claude_desktop_config.json`）、**Pi**（`~/.pi/agent/mcp.json` 或项目 `.mcp.json`）：`{"mcpServers": {"paperquay": {"command": ..., "args": [...], "env": {...}}}}`
+- **Antigravity**（`~/.gemini/config/mcp_config.json`）、**Claude Code**（`~/.claude.json`）、**Claude Desktop**（`claude_desktop_config.json`）、**Cursor**（`~/.cursor/mcp.json`）、**Pi**（`~/.pi/agent/mcp.json` 或项目 `.mcp.json`）：`{"mcpServers": {"paperquay": {"command": ..., "args": [...], "env": {...}}}}`
 - **Codex**（`~/.codex/config.toml` 或项目 `.codex/config.toml`）：
 
 ```toml
@@ -209,7 +210,7 @@ export PAPERQUAY_DATA_DIR="D:/MyPaperQuayData"
 - 关键词检索在停用词过滤后命中为空、分词失败、短词或特殊字符时回退到精确或 LIKE 模糊匹配。
 - 笔记向量只覆盖标题和可编辑正文，不含锚点证据和原文快照。向量由应用在保存、导入、vault 回导后生成；已有笔记可在笔记工具栏手动重建。`search_notes` 使用单次批量向量 KNN 与 `bm25` 相关性排序，空查询按笔记排序返回。
 
-**配置与隐私**：服务读取 `<数据目录>/.settings/paperquay.config.json` 中的 `settings.embeddingBaseUrl`、`embeddingModel`、`embeddingDimensions` 和 `secrets.embeddingApiKey`，应用内改配置后下一次调用即生效。混合检索会把查询文本发送到该 Embedding 端点。设 `PAPERQUAY_MCP_EMBEDDING=off` 可禁用这类请求，强制关键词检索。
+**配置与隐私**：服务读取 `<数据目录>/.settings/paperquay.config.json` 中的 `settings.embeddingBaseUrl`、`embeddingModel`、`embeddingDimensions` 和 `secrets.embeddingApiKey`，应用内改配置后下一次调用即生效。混合检索会把查询文本发送到该 Embedding 端点。设 `PAPERQUAY_MCP_EMBEDDING=off`（不区分大小写）可禁用这类请求，强制关键词检索。
 
 ## 使用示例
 

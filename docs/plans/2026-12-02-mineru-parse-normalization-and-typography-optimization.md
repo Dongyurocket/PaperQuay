@@ -4,7 +4,7 @@
 - 状态：**已全部完成并合并至 `main`（Batch 1–3，D1–D5 均采用推荐方案）**
   - Batch 1（P0）：`fix/p0-mineru-api-regex-outline` → 已合并（`5c883af`），见 [Batch 1 变更记录](../changes/2026-12-03-batch1-p0-mineru-api-regex-outline.md)
   - Batch 2（P1）：`feat/mineru-math-table-fidelity` → 已合并（`14420db`），见 [Batch 2 变更记录](../changes/2026-12-03-batch2-mineru-math-table-fidelity.md)
-  - Batch 3（P2）：`feat/reader-typography-and-mineru-controls` → 已完成验证与实机双主题抽检，见 [Batch 3 变更记录](../changes/2026-12-03-batch3-reader-typography-and-mineru-controls.md)
+  - Batch 3（P2）：`feat/reader-typography-and-mineru-controls` → 已合并（`0fec5ac`），见 [Batch 3 变更记录](../changes/2026-12-03-batch3-reader-typography-and-mineru-controls.md)
 - 代码基线：`main` `3161656`（0.5.0；原规划基线为 `b8e6172` / 0.4.46）
 - 关联：
   - [2026-12-02 知识库检索、知识图谱、侧边会话与内置 Prompt 综合优化计划](2026-12-02-rag-graph-sidechat-prompts-optimization.md)（已于 0.5.0 完成 Batch 1–4 合并，与本计划存在 `htmlTableToMarkdown`、KaTeX 沙盒渲染、块悬停「问 AI」按钮及 `pdfBlockCrop` 复用四处衔接点）

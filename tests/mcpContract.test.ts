@@ -144,6 +144,59 @@ test('tools/list returns the exported TOOLS array', async () => {
   assert.deepEqual(responders.results[0].result, { tools: TOOLS });
 });
 
+test('every tool declares valid MCP annotations aligned with read/write guards', () => {
+  const readOnlyTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === true);
+  const writeTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === false);
+
+  assert.equal(readOnlyTools.length, 21, 'expected 21 read-only MCP tools');
+  assert.equal(writeTools.length, 14, 'expected 14 write MCP tools');
+  assert.equal(readOnlyTools.length + writeTools.length, TOOLS.length);
+
+  for (const tool of TOOLS) {
+    assert.equal(typeof tool.annotations?.readOnlyHint, 'boolean', `${tool.name}.annotations.readOnlyHint`);
+    assert.equal(typeof tool.annotations?.destructiveHint, 'boolean', `${tool.name}.annotations.destructiveHint`);
+    assert.equal(typeof tool.annotations?.idempotentHint, 'boolean', `${tool.name}.annotations.idempotentHint`);
+    assert.equal(typeof tool.annotations?.openWorldHint, 'boolean', `${tool.name}.annotations.openWorldHint`);
+
+    const hasWriteGuard = Object.prototype.hasOwnProperty.call(
+      tool.inputSchema?.properties ?? {},
+      'allowWhileAppRunning',
+    );
+    assert.equal(
+      hasWriteGuard,
+      !tool.annotations.readOnlyHint,
+      `${tool.name} readOnlyHint must match allowWhileAppRunning presence`,
+    );
+  }
+});
+
+test('initialize negotiates supported protocol versions and falls back to 2024-11-05', async () => {
+  const { service } = createFakeService();
+  const modern = await callMessage(service, {
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'initialize',
+    params: { protocolVersion: '2025-03-26' },
+  });
+  assert.equal(modern.results[0].result.protocolVersion, '2025-03-26');
+
+  const legacy = await callMessage(service, {
+    jsonrpc: '2.0',
+    id: 12,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05' },
+  });
+  assert.equal(legacy.results[0].result.protocolVersion, '2024-11-05');
+
+  const fallback = await callMessage(service, {
+    jsonrpc: '2.0',
+    id: 13,
+    method: 'initialize',
+    params: { protocolVersion: '2099-01-01' },
+  });
+  assert.equal(fallback.results[0].result.protocolVersion, '2024-11-05');
+});
+
 test('initialize reports the server name and an injectable version', async () => {
   const { service } = createFakeService();
   const responders = await callMessage(
@@ -395,6 +448,22 @@ test('search_papers filters by tag and matches tags in free text', (t) => {
     assert.equal(freeText.total, 1);
     assert.equal(freeText.papers[0].id, 'paper-2');
   } finally {
+    cleanupDir(dataDir);
+  }
+});
+
+test('search_notes honors PAPERQUAY_MCP_EMBEDDING=off case-insensitively with whitespace', () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-embed-off-'));
+  const previous = process.env.PAPERQUAY_MCP_EMBEDDING;
+  try {
+    process.env.PAPERQUAY_MCP_EMBEDDING = ' OFF ';
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const result = service.searchNotes({ query: 'transformer', mode: 'hybrid' });
+    assert.equal(result.retrievalMode, 'keyword');
+    assert.match(String(result.warning ?? ''), /关键词检索/);
+  } finally {
+    if (previous === undefined) delete process.env.PAPERQUAY_MCP_EMBEDDING;
+    else process.env.PAPERQUAY_MCP_EMBEDDING = previous;
     cleanupDir(dataDir);
   }
 });

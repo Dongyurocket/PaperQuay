@@ -105,12 +105,12 @@ export function McpSettingsSection({
         <div className="rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-3 text-xs leading-5 text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-[var(--pq-surface-2)] dark:text-[var(--pq-text-muted)]">
           <div>
             {l('内嵌 Node', 'Embedded Node')}: {config?.nodeVersion || '—'}
-            {config ? ` · ${config.embeddedNodeSatisfiesSqlite ? 'node:sqlite OK' : l('低于 22.5', 'below 22.5')}` : ''}
+            {config ? ` · ${config.embeddedNodeSatisfiesSqlite ? 'node:sqlite OK' : l('低于 22.13', 'below 22.13')}` : ''}
           </div>
           <div className="mt-1">
             {l('系统 Node', 'System Node')}: {config?.systemNodeVersion || l('未检测到', 'Not detected')}
             {config?.systemNodeVersion
-              ? ` · ${config.systemNodeSatisfiesSqlite ? 'node:sqlite OK' : l('需要 22.5 或更高', '22.5 or newer required')}`
+              ? ` · ${config.systemNodeSatisfiesSqlite ? 'node:sqlite OK' : l('需要 22.13 或更高', '22.13 or newer required')}`
               : ''}
           </div>
           <div className="mt-1">
@@ -120,8 +120,8 @@ export function McpSettingsSection({
                 'The installed app launches this service with its Electron binary. A separate Node.js install is not required.',
               )
               : l(
-                '开发模式使用系统 Node。node:sqlite 需要 Node.js 22.5 或更高版本。',
-                'Development mode uses system Node. node:sqlite requires Node.js 22.5 or newer.',
+                '开发模式使用系统 Node。node:sqlite 需要 Node.js 22.13 或更高版本。',
+                'Development mode uses system Node. node:sqlite requires Node.js 22.13 or newer.',
               )}
           </div>
         </div>
@@ -155,8 +155,8 @@ export function McpSettingsSection({
           className="max-w-xs"
         >
           <option value="proma">Proma</option>
-          <option value="claude">Claude</option>
-          <option value="codex">Codex</option>
+          <option value="claude">Claude / Cursor / Antigravity (mcpServers)</option>
+          <option value="codex">Codex (TOML)</option>
         </SettingsSelect>
         <button
           type="button"

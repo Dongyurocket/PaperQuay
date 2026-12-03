@@ -1,6 +1,6 @@
 ---
 name: paperquay-knowledge-search
-description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识图谱邻域与阅读笔记检索。当用户要查文献库里有没有某篇论文、根据已入库论文回答、按页码或段落找证据、先看论文大纲再精读、查看论文插图或表格、查看论文的局部图谱关联（互引/语义相似/自定义关系/共同作者）、查看自己对某篇论文的高亮批注时使用。只读工具为 search_papers、get_library_overview、get_paper_details、get_paper_graph_neighbors、get_paper_brief、get_paper_outline、search_knowledge_base、read_paper_content、read_paper_figure、list_paper_references、export_citations、list_annotations、search_notes、get_note、list_note_tags、list_note_folders。写文库改用 paperquay-library-manage；Zotero 同步改用 paperquay-zotero-sync；笔记维护改用 paperquay-notes。
+description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识图谱邻域与阅读笔记检索。当用户要查文献库里有没有某篇论文、根据已入库论文回答、按页码或段落找证据、先看论文大纲再精读、查看论文插图或表格、查看论文的局部图谱关联（互引/语义相似/自定义关系/共同作者）、查看自己对某篇论文的高亮批注时使用。只读工具为 search_papers、get_library_overview、get_paper_details、get_paper_graph_neighbors、get_paper_brief、get_paper_outline、list_categories、search_knowledge_base、read_paper_content、read_paper_figure、list_paper_references、export_citations、list_annotations、search_notes、get_note、list_note_tags、list_note_folders。写文库改用 paperquay-library-manage；Zotero 同步改用 paperquay-zotero-sync；笔记维护改用 paperquay-notes。
 ---
 
 # PaperQuay 知识库检索
@@ -25,10 +25,11 @@ description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识�
 4. 长文先用 `get_paper_outline` 看章节骨架，再决定读哪几页。`blockId` 与 `read_paper_figure` 同一规则，可直接复用。
 5. 用 `search_knowledge_base` 取证据。保留每条结果的 `paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`，以及响应的 `retrievalMode` 和 `warning`。
 6. 解释命中片段前，用 `read_paper_content` 读取足够的相邻结构化正文；`pageIndex` 从 0 开始，`limit` 上限 100。
-7. 涉及插图或表格时，用 `read_paper_figure` 按 `blockId` 精确取块（`pageIndex` 作回退）。超限、缺失或客户端不支持看图时，只能依赖图注与表格文本，并明确说明没有真正查看图片。
-8. 需要了解某篇论文引用了什么时用 `list_paper_references`；`inLibrary: true` 的条目可以直接转成 `paperId` 继续精读。需要导出参考文献时用 `export_citations`（`bibtex`/`ris`/`csl-json`，单次最多 50 篇），不要凭记忆手写书目。
-9. `list_annotations` 读取用户自己标的高亮与区域批注（页码、原文、批注、颜色、bbox），适合回答「我在这篇里标记了什么」。它只读，不创建批注。
-10. `search_notes` 只检索用户笔记，可按 `paperId`、`pageKind`、`type` 过滤。`get_note` 读正文，被截断时按 `nextOffset` 继续。
+7. 涉及插图或表格时，用 `read_paper_figure` 按 `blockId` 精确取块（`pageIndex` 作回退）。图片块在 8 MiB 内返回 MCP image content block；表格返回结构化文本；超限、缺失或客户端不支持看图时，只能依赖图注与表格文本，并明确说明没有真正查看图片。
+8. 需要查看单篇文献的局部知识网络时，用 `get_paper_graph_neighbors` 一次拉取本地互引（`cites`/`citedBy`）、ABTT 互近邻语义相似论文、自定义关系、共同作者与关联笔记；缺 RAG 或笔记库时会在 `warnings` 中提示降级。
+9. 需要了解某篇论文完整参考文献时用 `list_paper_references`；`inLibrary: true` 的条目可以直接转成 `paperId` 继续精读。需要导出参考文献时用 `export_citations`（`bibtex`/`ris`/`csl-json`，单次最多 50 篇），不要凭记忆手写书目。
+10. `list_annotations` 读取用户自己标的高亮与区域批注（页码、原文、批注、颜色、bbox），适合回答「我在这篇里标记了什么」。它只读，不创建批注。
+11. `search_notes` 只检索用户笔记，可按 `paperId`、`linkedPaperId`、`pageKind`、`tag`、`type`、`noteIds` 过滤。`get_note` 读正文与结构化 `contentJson`，被截断时按 `nextOffset` 继续。
 
 ## 检索范围
 
@@ -42,7 +43,7 @@ description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识�
 
 ## 检索模式
 
-`search_knowledge_base` 与 `search_notes` 都支持 `mode`：`auto`（默认，有可用 Embedding 才混合检索）、`hybrid`（强制尝试混合，不可用时降级并返回 `warning`）、`keyword`（只用关键词，不发起网络请求）。`channels` 标明命中通道：`vector`、`fts`、`like`；`vector` + `fts` 双通道命中可信度最高，仅 `vector` 时防语义跑题，`like` 属于分词失败后的模糊回退。环境变量 `PAPERQUAY_MCP_EMBEDDING=off` 时强制关键词检索。
+`search_knowledge_base` 与 `search_notes` 都支持 `mode`：`auto`（默认，有可用 Embedding 才混合检索）、`hybrid`（强制尝试混合，不可用时降级并返回 `warning`）、`keyword`（只用关键词，不发起网络请求）。`channels` 标明命中通道：`vector`、`fts`、`exact`、`like`；`vector` + `fts` / `exact` 多通道命中可信度最高，`exact` 覆盖双字中文术语、双字英文缩写及公式/文献编号精确信号，仅 `vector` 时防语义跑题，`like` 属于分词失败或零命中后的模糊回退。环境变量 `PAPERQUAY_MCP_EMBEDDING=off`（不区分大小写）时强制关键词检索。
 
 ## 证据规则
 

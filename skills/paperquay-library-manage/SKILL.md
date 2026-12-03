@@ -18,14 +18,14 @@ description: PaperQuay 文库写入与分类管理。用于导入本地 PDF、�
 
 ## 导入
 
-- `import_pdfs` 的 `metadata` 按源路径精确键控；`importMode` 为 `copy`（默认）、`move` 或 `keep`，`move` 在数据库提交后才移除源文件。
+- `import_pdfs` 的 `metadata` 按源路径精确键控；分类可用 `targetCategoryId` 或 `categoryName`（二选一，后者不存在时自动创建根分类）；`importMode` 为 `copy`（默认取文库设置）、`move` 或 `keep`，`move` 在数据库提交后才移除源文件。
 - 重复导入返回 `existingPaperId`，并且不会追加目标分类；需要加分类时另外调用 `set_paper_categories`。
 - 按内容哈希查重，提供元数据时也按 DOI/标题查重。导入不抓取 Crossref 参考文献。
 - 报告部分失败：`errors` 里可能包含导入成功但源文件删除失败的条目，不要笼统说全部成功。
 
 ## 元数据更新
 
-- `update_paper` 只接受白名单字段，未知字段报错；`authors`、`authorDetails`、`keywords`、`tags` 都是整体替换。
+- `update_paper` 只接受白名单字段（含书目字段及 `userNote`、`aiSummary`、`citation`、`isFavorite`），未知字段报错；`authors`、`authorDetails`、`keywords`、`tags` 都是整体替换。收藏状态通过 `isFavorite` 修改，不能分配系统分类。
 - `authors` 是字符串数组；`authorDetails` 每项可含 `name`、`givenName`、`familyName`、`affiliation`、`orcid`，两者同时给出时以 `authorDetails` 为准。
 - `orcid` 必须匹配 `0000-0000-0000-000X` 并通过 MOD 11-2 校验位。
 - `language` 是文献自身的 BCP 47 标签（如 `zh-Hans`），与翻译版 PDF 无关；空串清除。
@@ -34,7 +34,7 @@ description: PaperQuay 文库写入与分类管理。用于导入本地 PDF、�
 
 ## 分类
 
-- `manage_category` 的 `rename`、`move`、`delete` 在应用运行时需要 `expectedUpdatedAt`；级联删除还要传覆盖全部后代分类的 `expectedCategoryVersions`，任一版本变化整批拒绝。
+- `manage_category` 的 `rename`、`move`、`delete` 在应用运行时需要 `expectedUpdatedAt`（取自 `list_categories`）；级联删除还要传覆盖全部后代分类的 `expectedCategoryVersions`，任一版本变化整批拒绝并返回 `CATEGORY_CONFLICT`。
 - 删除分类只解绑文献，绝不删除文献，结果返回 `affectedCategoryCount` 与 `affectedPaperCount`。
 - 系统分类（all/recent/uncategorized/favorites）不能修改、移动、删除，也不能作为父分类。
 - `set_paper_categories` 全批全或无：用 `add`/`remove` 调整，或用 `replace` 整体替换（两者互斥，`replace` 不能与 `add`/`remove` 同用）；`expectedUpdatedAt` 可传单个数字或 `{paperId: updatedAt}`。
@@ -47,8 +47,9 @@ description: PaperQuay 文库写入与分类管理。用于导入本地 PDF、�
 
 ## 翻译版 PDF
 
-- 附加前先读 `get_paper_details`；`attachments` 中 `kind: "translated-pdf"` 是该文献唯一的翻译版。
-- `attach_translated_pdf` 会替换已有翻译版；页数与原版不同时返回 `pageCountMismatch`，只警告、不拒绝附加，要告知用户。
+- 附加或移除前先读 `get_paper_details` 拿到 `updatedAt`；`attachments` 中 `kind: "translated-pdf"` 是该文献唯一的翻译版。
+- `attach_translated_pdf` 会替换已有翻译版；应用运行时需传 `expectedUpdatedAt`；页数与原版不同时返回 `pageCountMismatch`，只警告、不拒绝附加，要告知用户。
+- `remove_translated_pdf` 在应用运行时同样需传 `expectedUpdatedAt`；默认 `deleteFile: true` 删除库内副本。
 
 ## 护栏
 

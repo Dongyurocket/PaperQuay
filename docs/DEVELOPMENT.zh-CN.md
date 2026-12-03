@@ -57,8 +57,11 @@ npm run lint               # ESLint 检查（0 error，warnings <= 206）
 npm run typecheck          # 六套 tsconfig 类型检查（含 checkJs）
 npm run build              # preload 打包 + typecheck + vite build
 npm test                   # node --test "tests/*.test.ts" "tests/*.test.mjs"
-npm run skills:check       # 校验仓库 skills/ 与工作区同步
-npm run mcp:doctor         # 校验 MCP 版本、工具数、文档计数与数据目录
+npm run skills:sync        # 把仓库 skills/ 同步到自动探测到的本机目标目录（或用 --target 指定）
+npm run skills:check       # 校验仓库 skills/ 与目标目录内容及版本元数据一致
+npm run mcp:bundle         # 打包安装版 MCP 服务与 ragWorker 到 packaging/mcp/
+npm run mcp:doctor         # 校验 MCP 版本、工具数、文档计数、数据目录、Skills 同步与外部客户端配置
+npm run mcp:sync-config    # 同步 Proma mcp.json 描述（可用 --proma-all 批量更新所有 Proma 工作区）
 .\scripts\Run-Checks.ps1   # 依次运行 build 和 test
 ```
 

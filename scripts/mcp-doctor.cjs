@@ -3,19 +3,20 @@
 
 /**
  * PaperQuay MCP 自检：版本、工具数、文档一致性、数据目录、索引状态、
- * Agent skills 同步状态与 Proma MCP 配置描述。
+ * Agent skills 同步状态与常见外部客户端 MCP 配置健康检查。
  *
  * 用法：npm run mcp:doctor [-- --json] [-- --config=PATH]
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const { DatabaseSync } = require(path.join(REPO_ROOT, 'electron/backend/nodeSqlite.cjs'));
 const { TOOLS, SERVER_VERSION } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
 const { resolveAppPaths } = require(path.join(REPO_ROOT, 'electron/mcp/knowledgeMcpService.cjs'));
-const { compareSkills, defaultTarget } = require('./sync-skills.cjs');
+const { compareSkills, detectSkillTargets } = require('./sync-skills.cjs');
 
 const PKG = require(path.join(REPO_ROOT, 'package.json'));
 const DOC_PATH = path.join(REPO_ROOT, 'docs/MCP_AGENT_INTEGRATION.md');
@@ -57,6 +58,159 @@ function countRows(dbPath, sql) {
   } finally {
     try { db?.close(); } catch {}
   }
+}
+
+/**
+ * 轻量解析 Codex config.toml 中的 [mcp_servers.paperquay] 段（不读取其他段或密钥）。
+ */
+function parseCodexPaperQuayEntry(tomlText) {
+  const lines = String(tomlText || '').split(/\r?\n/);
+  let section = '';
+  let found = false;
+  let command = '';
+  let argsText = '';
+  let readingArgs = false;
+  let hasRunAsNode = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    const header = line.match(/^\[([^\]]+)\]$/);
+    if (header) {
+      section = header[1].trim();
+      readingArgs = false;
+      if (section === 'mcp_servers.paperquay') found = true;
+      continue;
+    }
+    if (section === 'mcp_servers.paperquay') {
+      if (readingArgs) {
+        argsText += ` ${line}`;
+        if (line.includes(']')) readingArgs = false;
+        continue;
+      }
+      const cmdMatch = line.match(/^command\s*=\s*"([^"]+)"/);
+      if (cmdMatch) command = cmdMatch[1].replace(/\\\\/g, '\\');
+      const argsMatch = line.match(/^args\s*=\s*(\[.*)$/);
+      if (argsMatch) {
+        argsText = argsMatch[1];
+        if (!argsText.includes(']')) readingArgs = true;
+      }
+      if (/ELECTRON_RUN_AS_NODE\s*=\s*["']?1["']?/.test(line)) {
+        hasRunAsNode = true;
+      }
+    } else if (section === 'mcp_servers.paperquay.env') {
+      if (/^ELECTRON_RUN_AS_NODE\s*=\s*["']?1["']?/.test(line)) {
+        hasRunAsNode = true;
+      }
+    }
+  }
+
+  if (!found) return null;
+  const args = [];
+  for (const match of argsText.matchAll(/"([^"]+)"/g)) {
+    args.push(match[1].replace(/\\\\/g, '\\'));
+  }
+  return {
+    format: 'codex-toml',
+    command,
+    args,
+    env: hasRunAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {},
+    description: null,
+  };
+}
+
+function readPaperQuayConfigEntry(configPath) {
+  if (!fs.existsSync(configPath)) return null;
+  if (configPath.toLowerCase().endsWith('.toml')) {
+    try {
+      return parseCodexPaperQuayEntry(fs.readFileSync(configPath, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+  const config = readJsonSafe(configPath);
+  if (!config || typeof config !== 'object') return null;
+  const promaEntry = config?.servers?.paperquay;
+  if (promaEntry && typeof promaEntry === 'object') {
+    return {
+      format: 'proma-json',
+      command: typeof promaEntry.command === 'string' ? promaEntry.command : '',
+      args: Array.isArray(promaEntry.args) ? promaEntry.args : [],
+      env: promaEntry.env && typeof promaEntry.env === 'object' ? promaEntry.env : {},
+      description: typeof promaEntry.description === 'string' ? promaEntry.description : null,
+    };
+  }
+  const standardEntry = config?.mcpServers?.paperquay;
+  if (standardEntry && typeof standardEntry === 'object') {
+    return {
+      format: 'mcpServers-json',
+      command: typeof standardEntry.command === 'string' ? standardEntry.command : '',
+      args: Array.isArray(standardEntry.args) ? standardEntry.args : [],
+      env: standardEntry.env && typeof standardEntry.env === 'object' ? standardEntry.env : {},
+      description: typeof standardEntry.description === 'string' ? standardEntry.description : null,
+    };
+  }
+  return null;
+}
+
+function discoverClientConfigs({ homeDir = os.homedir(), repoRoot = REPO_ROOT, platform = process.platform } = {}) {
+  const claudeDesktop = platform === 'win32'
+    ? path.join(process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json')
+    : platform === 'darwin'
+      ? path.join(homeDir, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json')
+      : path.join(homeDir, '.config', 'Claude', 'claude_desktop_config.json');
+
+  return [
+    { label: 'Workspace MCP', filePath: path.resolve(repoRoot, '..', 'mcp.json') },
+    { label: 'Antigravity', filePath: path.join(homeDir, '.gemini', 'config', 'mcp_config.json') },
+    { label: 'Claude Code', filePath: path.join(homeDir, '.claude.json') },
+    { label: 'Claude Desktop', filePath: claudeDesktop },
+    { label: 'Codex', filePath: path.join(homeDir, '.codex', 'config.toml') },
+    { label: 'Cursor', filePath: path.join(homeDir, '.cursor', 'mcp.json') },
+  ];
+}
+
+function inspectMcpConfigEntry(label, configPath, entry, { expectedVersion, expectedToolCount }) {
+  const issues = [];
+  const notes = [];
+  const entryScript = typeof entry.args?.[0] === 'string' ? entry.args[0] : '';
+
+  if (entry.command && path.isAbsolute(entry.command) && !fs.existsSync(entry.command)) {
+    issues.push(`command missing: ${entry.command}`);
+  }
+  if (!entryScript) {
+    issues.push('args[0] entry script is missing');
+  } else if (!fs.existsSync(entryScript)) {
+    issues.push(`entry missing: ${entryScript}`);
+  }
+
+  const isInstalledBundle = /paperquay-mcp[\\/]+server\.cjs$/i.test(entryScript);
+  if (isInstalledBundle) {
+    if (String(entry.env?.ELECTRON_RUN_AS_NODE || '') !== '1' && !/node(\.exe)?$/i.test(path.basename(entry.command || ''))) {
+      issues.push('installed bundle entry is missing ELECTRON_RUN_AS_NODE=1');
+    }
+    const manifestPath = path.join(path.dirname(entryScript), 'bundle-manifest.json');
+    const manifest = readJsonSafe(manifestPath);
+    if (manifest && manifest.version) {
+      notes.push(`installed bundle v${manifest.version}/${manifest.toolCount ?? '?'} tools`);
+    }
+  } else if (entryScript) {
+    notes.push('source entry');
+  }
+
+  if (typeof entry.description === 'string') {
+    const hasVersion = entry.description.includes(expectedVersion);
+    const hasToolCount = entry.description.includes(String(expectedToolCount));
+    if (!hasVersion || !hasToolCount) {
+      issues.push(`description stale (expected ${expectedVersion} / ${expectedToolCount} tools; run npm run mcp:sync-config)`);
+    }
+  }
+
+  const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+  if (issues.length > 0) {
+    return { level: 'WARN', name: `MCP config (${label})`, detail: `${configPath}${suffix} · ${issues.join('; ')}` };
+  }
+  return { level: 'PASS', name: `MCP config (${label})`, detail: `${configPath}${suffix}` };
 }
 
 function main() {
@@ -108,42 +262,54 @@ function main() {
       : `${paths.dataDir} · papers ${libraryCount} · ready indexes ${ragReady ?? 'n/a'} · notes ${noteCount ?? 'n/a'}`,
   );
 
-  const skillsTarget = defaultTarget();
-  if (!fs.existsSync(skillsTarget)) {
-    add(checks, 'WARN', 'Agent skills', `target directory not found: ${skillsTarget}`);
-  } else {
-    const diff = compareSkills({ targetDir: skillsTarget });
+  const skillTargets = detectSkillTargets();
+  for (const skillsTarget of skillTargets) {
+    if (!fs.existsSync(skillsTarget)) {
+      add(checks, 'WARN', 'Agent skills', `target directory not found: ${skillsTarget}`);
+      continue;
+    }
+    const diff = compareSkills({ targetDir: skillsTarget, version: PKG.version });
     const problems = diff.missing.length + diff.changed.length + diff.staleMeta.length + diff.orphaned.length;
     add(
       checks,
       problems === 0 ? 'PASS' : 'WARN',
       'Agent skills',
       problems === 0
-        ? `${diff.sourceNames.length} skills in sync at ${skillsTarget}`
-        : `out of sync (missing ${diff.missing.length}, stale ${diff.changed.length + diff.staleMeta.length}, orphaned ${diff.orphaned.length}); run npm run skills:sync`,
+        ? `${diff.sourceNames.length} skills in sync (v${PKG.version}) at ${skillsTarget}`
+        : `out of sync at ${skillsTarget} (missing ${diff.missing.length}, content ${diff.changed.length}, version ${diff.staleMeta.length}, orphaned ${diff.orphaned.length}); run npm run skills:sync`,
     );
   }
 
-  const configPath = args.config
-    ? path.resolve(args.config)
-    : path.resolve(REPO_ROOT, '..', 'mcp.json');
-  const config = readJsonSafe(configPath);
-  const description = config?.servers?.paperquay?.description;
-  if (!config) {
-    add(checks, 'WARN', 'MCP config', `not found or unreadable: ${configPath}`);
-  } else if (typeof description !== 'string') {
-    add(checks, 'WARN', 'MCP config', `paperquay entry has no description: ${configPath}`);
+  const explicitConfig = args.config || process.env.PAPERQUAY_MCP_CONFIG || '';
+  if (explicitConfig) {
+    const configPath = path.resolve(explicitConfig);
+    const entry = readPaperQuayConfigEntry(configPath);
+    if (!entry) {
+      add(checks, 'WARN', 'MCP config', `not found, unreadable, or missing paperquay entry: ${configPath}`);
+    } else {
+      const result = inspectMcpConfigEntry('custom', configPath, entry, {
+        expectedVersion: PKG.version,
+        expectedToolCount: TOOLS.length,
+      });
+      add(checks, result.level, result.name, result.detail);
+    }
   } else {
-    const hasVersion = description.includes(PKG.version);
-    const hasToolCount = description.includes(String(TOOLS.length));
-    add(
-      checks,
-      hasVersion && hasToolCount ? 'PASS' : 'WARN',
-      'MCP config',
-      hasVersion && hasToolCount
-        ? `description matches ${PKG.version} / ${TOOLS.length} tools`
-        : `description is stale (expected ${PKG.version} and ${TOOLS.length} tools); update it with npm run mcp:sync-config`,
-    );
+    const detected = [];
+    for (const candidate of discoverClientConfigs()) {
+      const entry = readPaperQuayConfigEntry(candidate.filePath);
+      if (entry) detected.push({ ...candidate, entry });
+    }
+    if (detected.length === 0) {
+      add(checks, 'WARN', 'MCP config', 'no external client MCP config with a paperquay entry was detected');
+    } else {
+      for (const item of detected) {
+        const result = inspectMcpConfigEntry(item.label, item.filePath, item.entry, {
+          expectedVersion: PKG.version,
+          expectedToolCount: TOOLS.length,
+        });
+        add(checks, result.level, result.name, result.detail);
+      }
+    }
   }
 
   const exitCode = checks.some((check) => check.level === 'FAIL') ? 1 : 0;
@@ -164,4 +330,11 @@ function main() {
   process.exit(exitCode);
 }
 
-main();
+if (require.main === module) main();
+
+module.exports = {
+  discoverClientConfigs,
+  inspectMcpConfigEntry,
+  parseCodexPaperQuayEntry,
+  readPaperQuayConfigEntry,
+};

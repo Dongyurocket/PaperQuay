@@ -1,6 +1,6 @@
 # PaperQuay UI 设计系统
 
-> 适用版本：v0.4.30。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
+> 适用版本：v0.5.1。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
 
 ## 一、设计令牌
 
@@ -23,8 +23,10 @@
 | 令牌 | 用途 | 浅色 | 深色 |
 | --- | --- | --- | --- |
 | `--pq-text` | 正文与标题 | `#1c1917` | `rgba(255,255,255,.92)` |
+| `--pq-reader-body` | 阅读器学术正文（WCAG AAA ≥ 7:1） | `#1f2328` | `rgba(255,255,255,.90)` |
 | `--pq-text-muted` | 次要说明、元信息 | `#57534e` | `rgba(255,255,255,.65)` |
 | `--pq-text-faint` | 占位符、弱提示、图标 | `#6b6a66` | `rgba(255,255,255,.55)` |
+| `--pq-font-reader-serif` | 阅读器学术衬线字体栈（`.pq-reader-serif`） | Georgia / Cambria / Noto Serif SC / Source Han Serif SC 等 | 同浅色 |
 
 > 未引用的令牌（`surface-elevated`、`text-quaternary`、`accent-light`、`accent-text`、`teal`、`success-button-*`、`motion`、`motion-slow`、`bg-solid`、`bg-subtle`）已删除；`tests/uiDesignTokens.test.ts` 会拒绝任何零引用令牌。
 >
@@ -81,12 +83,14 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 | 令牌 | 用途 | 浅色 | 深色 |
 | --- | --- | --- | --- |
-| `--pq-table-text` | 表格正文 | `#334155` | `#cbd5e1` |
-| `--pq-table-head-text` | 表头文字 | `#0f172a` | `#e2e8f0` |
-| `--pq-table-head-bg` | 表头底 | `rgba(248,250,252,.96)` | `rgba(15,23,42,.94)` |
-| `--pq-table-border` | 单元格边框 | `#e2e8f0` | `#1e293b` |
-| `--pq-table-row-alt-bg` | 隔行底 | `#fbfdff` | `#0f172a` |
-| `--pq-table-row-hover-bg` | 行悬停底 | `#f6f9fc` | `#1a2744` |
+| `--pq-table-text` | 表格正文 | `#1f2937` | `#d6dde6` |
+| `--pq-table-head-text` | 表头文字 | `#0f172a` | `#f1f5f9` |
+| `--pq-table-head-bg` | 表头底 | `rgba(248,250,252,.96)` | `rgba(26,26,26,.96)` |
+| `--pq-table-border` | 单元格边框 | `#e2e8f0` | `#2c3440` |
+| `--pq-table-rule-strong` | 学术三线表顶/底 2px 粗线 | `#334155` | `#94a3b8` |
+| `--pq-table-rule-mid` | 学术三线表表头 1.5px 中线 | `#94a3b8` | `#475569` |
+| `--pq-table-row-alt-bg` | 隔行底（保留令牌） | `#fbfdff` | `#161c24` |
+| `--pq-table-row-hover-bg` | 行悬停底 | `#f6f9fc` | `#1e293b` |
 | `--pq-scrollbar-thumb` / `-hover` | 滚动条滑块 | 蓝灰 34% / 42% | 白 12% / 20% |
 
 ### 1.7 焦点环与 kicker 对比度

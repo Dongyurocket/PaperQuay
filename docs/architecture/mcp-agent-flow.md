@@ -1,6 +1,6 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.5.0`，2026-12-03。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范，以及 Proma / Claude Code / Codex / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.5.1`，2026-12-03。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范，以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
 > 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输）→ `electron/mcp/mcpTools.cjs`（工具注册与 JSON-RPC）→ `electron/mcp/knowledgeMcpService.cjs`（数据与业务）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
@@ -22,8 +22,8 @@ flowchart TD
   A1 --> A2["按配置启动 stdio 子进程"]
   A2 --> B1["服务入口<br/>Node ≥ 22.13 检查<br/>process.title = paperquay-mcp<br/>解析 --data-dir"]
   B1 --> B2["stdio 逐行 JSON-RPC<br/>initialize / ping / tools/list / tools/call"]
-  B2 --> B3["initialize 返回协议 2024-11-05<br/>serverInfo paperquay-knowledge-mcp"]
-  B2 --> B4["tools/list 返回 35 个工具<br/>21 只读 + 14 写入"]
+  B2 --> B3["initialize 协商协议 2025-03-26 / 2024-11-05<br/>serverInfo paperquay-knowledge-mcp"]
+  B2 --> B4["tools/list 返回 35 个工具（含 annotations）<br/>21 只读 + 14 写入"]
   B2 --> B5["tools/call<br/>按名字查 handler + 补 schema 默认值"]
   A1 --> SK{"按任务选择 Skill"}
   SK --> K1["paperquay-knowledge-search<br/>17 个只读工具"]
@@ -105,8 +105,8 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | 传输 | readline 逐行读 stdin；每行一个 JSON-RPC 对象；stdout 每行一个响应；stderr 打日志；没有 `Content-Length` 帧。 | `bin/paperquay-mcp.cjs:86-135` |
 | 生命周期 | 一个进程一个 `PaperQuayKnowledgeService`；stdin 关闭、`exit`、`SIGINT`、`SIGTERM` 时关闭服务。 | `bin/paperquay-mcp.cjs:51-84` |
 | 协议方法 | 只实现 `initialize`、`ping`、`tools/list`、`tools/call`；通知只处理 `notifications/initialized`。 | `electron/mcp/mcpTools.cjs:830-925` |
-| `initialize` | 固定返回 `protocolVersion: '2024-11-05'`，`capabilities.tools.listChanged = false`，`serverInfo.name = 'paperquay-knowledge-mcp'`，版本取 `package.json`。 | `electron/mcp/mcpTools.cjs:843-855` |
-| `tools/list` | 返回完整 35 个工具描述，只有 `name` / `description` / `inputSchema`；没有 `annotations`、`readOnlyHint`、`outputSchema`，没有分页。 | `electron/mcp/mcpTools.cjs` |
+| `initialize` | 支持协议协商（客户端请求 `2025-03-26` 或 `2024-11-05` 时按请求返回，其余回退 `2024-11-05`）；返回 `capabilities.tools.listChanged = false`，`serverInfo.name = 'paperquay-knowledge-mcp'`，版本取 `package.json`。 | `electron/mcp/mcpTools.cjs` |
+| `tools/list` | 返回完整 35 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；没有 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` |
 | `tools/call` | 必须有 `params.name`；每次调用按名字构建 handler 映射；先补 schema 顶层默认值；未知工具报 `Unknown tool`。 | `electron/mcp/mcpTools.cjs:739-805, 868-915` |
 | 成功结果 | `content: [{type:'text', text: JSON.stringify(data, null, 2)}]`，`isError:false`；`read_paper_figure` 的图片在 8 MiB 内额外返回一个 `image` content block。 | `electron/mcp/mcpTools.cjs:868-915` |
 | 错误结果 | `isError:true`，文本为 `Error executing <tool>: [CODE: ]<message>`，可附 JSON `details`。 | `electron/mcp/mcpTools.cjs:900-914` |
@@ -159,7 +159,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `rename_note_folder` | 重命名文件夹 | 需 `expectedUpdatedAt` | notes |
 | `delete_note_folder` | 删除文件夹及子文件夹，笔记移到未分类 | 目标版本 + `expectedFolderVersions`；任一变化整批拒绝 `NOTE_CONFLICT` | notes |
 
-> `preview_delete_papers` 在 `docs/MCP_AGENT_INTEGRATION.md` 的“写入：文库管理”表里，但代码中它没有 `allowWhileAppRunning`，使用只读连接；21 / 14 的划分按“只读”计。
+> `preview_delete_papers` 没有 `allowWhileAppRunning`、使用只读连接，且 `annotations.readOnlyHint = true`；在 `docs/MCP_AGENT_INTEGRATION.md` 中也已归入只读表，与 21 只读 / 14 写入的划分一致。
 
 ## 4. 检索流程
 
@@ -293,16 +293,15 @@ afterPack
 
 ## 8. 已知差异与注意事项
 
-1. **Node 版本口径不一致**：设置页仍写 22.5，运行时检查要求 22.13，`package.json` engines 要求 ≥ 22.18；`docs/MCP_AGENT_INTEGRATION.md` 已按 22.13 更新。
-2. **`preview_delete_papers` 的分类**：文档把它放在“写入：文库管理”表，但代码是只读（无 `allowWhileAppRunning`，只读连接）；21 只读 / 14 写入的划分按只读计。
-3. **混合检索的 warning 不覆盖所有降级**：`PAPERQUAY_MCP_EMBEDDING=off` 或 RAG 库缺失时，`search_knowledge_base` 直接返回 keyword，不一定给 `warning`；只有缺配置、无索引、模型键不匹配、维度不一致、向量异常才给。
-4. **LIKE 降级条件**：文档说分词失败 / 短词 / 特殊字符会 LIKE；`search_knowledge_base` 实际只在融合结果为空时才 LIKE，部分命中不会触发；`search_notes` 才会在短 token / FTS 失败时 LIKE。
-5. **`list_categories` 不是只读连接**：它打开可写 library store，可能触发旧库迁移；其他只读工具用 `openReadOnlyDb`。
-6. **Zotero 同步不校验版本**：`paperquay_sync_from_zotero` 不读取 `guard.requireVersion`，重复文献路径也不带 `expectedUpdatedAt`；受检并行写的版本保护在这条路径上不完整。
-7. **`PAPERQUAY_MCP_EMBEDDING=off` 的大小写处理不一致**：`search_knowledge_base` 做了 trim + 小写，`search_notes` 用严格 `=== 'off'`。
-8. **协议面较窄**：没有版本协商（固定 2024-11-05）、没有 `resources` / `prompts`、没有 `annotations` / `readOnlyHint` / `outputSchema`；客户端只能从描述推断读写。
-9. **Skills 需要手动同步**：`npm run skills:sync` 只复制文件并写版本元数据，不会让应用或 Agent 自动安装；外部 Agent 实际加载哪一份取决于它的 Skill 目录配置。
-10. **外部写入通知是 best-effort**：`markExternalWrite` 失败只记日志，写入仍返回成功；`fs.watch` 失败会每 2 秒重试，没有强一致保证。
+> 2026-12-03（v0.5.1）：此前记录的「设置页 Node 22.5 口径漂移」「`preview_delete_papers` 文档归类」「`PAPERQUAY_MCP_EMBEDDING=off` 大小写不一致」「缺少 MCP `annotations` 与协议版本协商」「`sync-skills.cjs` 版本元信息漏检」均已修复。下面保留仍然存在的现状边界。
+
+1. **混合检索的 warning 不覆盖所有降级**：`PAPERQUAY_MCP_EMBEDDING=off` 或 RAG 库缺失时，`search_knowledge_base` 直接返回 keyword，不一定给 `warning`；只有缺配置、无索引、模型键不匹配、维度不一致、向量异常才给。
+2. **LIKE 降级条件**：文档说分词失败 / 短词 / 特殊字符会 LIKE；`search_knowledge_base` 实际只在融合结果为空时才 LIKE，部分命中不会触发；`search_notes` 才会在短 token / FTS 失败时 LIKE。
+3. **`list_categories` 不是只读连接**：它打开可写 library store，可能触发旧库迁移；其他只读工具用 `openReadOnlyDb`。
+4. **Zotero 同步不校验版本**：`paperquay_sync_from_zotero` 不读取 `guard.requireVersion`，重复文献路径也不带 `expectedUpdatedAt`；受检并行写的版本保护在这条路径上不完整。
+5. **协议扩展面仍聚焦工具调用**：当前实现了 `initialize`（`2025-03-26` / `2024-11-05` 协商）、`ping`、`tools/list`（含标准 `annotations`）与 `tools/call`，暂不提供 `resources` / `prompts` / `outputSchema`。
+6. **Skills 需要通过脚本同步**：`npm run skills:sync` 会自动同步已探测到的本机 Skills 目标目录（并校验 `paperquay-skill.json` 版本），不会由桌面应用自动安装；外部 Agent 实际加载哪一份取决于它的 Skill 目录配置。
+7. **外部写入通知是 best-effort**：`markExternalWrite` 失败只记日志，写入仍返回成功；`fs.watch` 失败会每 2 秒重试，没有强一致保证。
 
 ## 9. 关键文件
 

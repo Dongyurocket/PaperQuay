@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.5.0-2563eb?style=flat-square" alt="Version v0.5.0">
+  <img src="https://img.shields.io/badge/version-v0.5.1-2563eb?style=flat-square" alt="Version v0.5.1">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,13 +57,12 @@ PaperQuay is built for graduate students, researchers, and anyone who reads many
 
 ## Recent Updates
 
-- **v0.5.0**: major milestone across five feature and reliability batches: RAG v2 (`mineru-chunks-v4` Chinese & table-preserving chunking, stop-word filtering, short-term exact fallback, cosine `vec0`, per-paper diversity quota, conditional multi-turn query rewriting, and batched note KNN + BM25); unified prompt registry with `[S1]` citation badges, hover previews, streaming thinking collapse, retry/edit/delete turns, image paste & one-click figure/table/equation Q&A, `@page/@refs/@notes/@annotations` directives, and `/` quick templates; SQLite-backed QA session storage with cross-paper global chats, cross-session search, and `.pqbackup` path remapping; Knowledge Graph v2 fixing 8 UI/data bugs with section-weighted document vectors, adaptive ABTT mutual-kNN with bridge preservation, full local citation matching, Louvain topic communities, faceted filters, one-click community Q&A/reading-list generation, and the 35th MCP tool (`get_paper_graph_neighbors`); plus P0 fixes for multi-paper attribution, staged rebuild membership locks, LLM option forwarding, SSE flushing, and background tab persistence.
+- **v0.5.1**: comprehensive MinerU parsing, math/table fidelity, academic typography, and MCP/Skills upgrade. Fixed MinerU API v4 JSON body contract, polling backoff retries, and split/merge image path remapping; eliminated destructive drop-cap, control-space, and temperature regex bugs; unified `content_list_v2` heading levels and fixed cross-25-page segment boundaries. Added repository-wide unified KaTeX academic macros with graceful degradation (PDF crop/AI re-parse shortcuts + LaTeX copy), KaTeX rendering inside HTML table cells & captions with one-click Rendered/Screenshot/Compare switching, unified `htmlTableToMarkdown`, and H1–H4 / `code` / `algorithm` / ordered-list fidelity. Upgraded reader typography (AAA body contrast, Sans/Serif toggle, `76ch` reading measure, three-line academic tables, zero-shift floating block action capsule, scroll stability on block delete/header toggle, direct high-DPI `pdfBlockCrop`, and cross-page paragraph continuations advancing RAG to `mineru-chunks-v5`), plus global & per-paper MinerU model/language/OCR controls and cloud 200-page/200 MB splitting. Added standard MCP tool `annotations` & `2025-03-26` protocol negotiation across all 35 tools, fixed `skills:check` stale-version detection, and upgraded `mcp:doctor` multi-client config checks.
+- **v0.5.0**: major milestone across five feature and reliability batches: RAG v2 (Chinese & table-preserving chunking, stop-word filtering, short-term exact fallback, cosine `vec0`, per-paper diversity quota, conditional multi-turn query rewriting, and batched note KNN + BM25); unified prompt registry with `[S1]` citation badges, hover previews, streaming thinking collapse, retry/edit/delete turns, image paste & one-click figure/table/equation Q&A, `@page/@refs/@notes/@annotations` directives, and `/` quick templates; SQLite-backed QA session storage with cross-paper global chats, cross-session search, and `.pqbackup` path remapping; Knowledge Graph v2 fixing 8 UI/data bugs with section-weighted document vectors, adaptive ABTT mutual-kNN with bridge preservation, full local citation matching, Louvain topic communities, faceted filters, one-click community Q&A/reading-list generation, and the 35th MCP tool (`get_paper_graph_neighbors`); plus P0 fixes for multi-paper attribution, staged rebuild membership locks, LLM option forwarding, SSE flushing, and background tab persistence.
 - **v0.4.46**: expanded MCP to 34 tools (library overview, paper brief, outline, references, citation export, PDF annotations) and unified the 5 companion skills in `skills/` as the single source of truth.
 - **v0.4.45**: added manual editing and hiding of MinerU parse blocks with persistent `parse-edits/` overrides synced across reading, outline, translation, overview, Q&A, and RAG indexing.
 - **v0.4.44**: synchronized block translations after AI re-parsing using v2 block-level source-text hashes.
 - **v0.4.43**: restored 2D `fcose` spectral initialization for full knowledge-graph layouts.
-- **v0.4.41**: added paper-level RAG index status management, batch indexing, auto-retry, and paper-centric semantic knowledge graph views.
-- **v0.4.39**: completed the 12-batch code, architecture, and UI audit covering directory permissions, Vault reference deduplication, graph contrast, axe checks, and lazy workspace loading.
 
 See [CHANGELOG.md](./CHANGELOG.md) for the full history and [Releases](https://github.com/Dongyurocket/PaperQuay/releases) for installers.
 
@@ -76,13 +75,13 @@ See [CHANGELOG.md](./CHANGELOG.md) for the full history and [Releases](https://g
 | Library | SQLite stores papers, authors, categories, tags, attachments, notes, annotations, and settings; import PDFs by drag and drop and confirm metadata; copy, move, or keep files in place; multi-select actions and composable filters |
 | Metadata | OpenAlex lookup by DOI or title with Crossref fallback; LLM extraction from the first page for unmatched Chinese papers; author affiliations, ORCID, paper language, citation keys, and BibTeX export |
 | Categories and tags | Nested categories, drag-and-drop ordering, tags, favorites |
-| Parsing | MinerU cloud parsing with multi-key rotation, splitting and merging of long documents, and OCR retry; forced re-parse and self-healing image references |
-| Reader | Linked PDF and block views, annotations, reading heatmap, windowed rendering, immersive mode, typography cleanup, BBox fallback, per-block AI re-parsing, manual parse block editing/hiding, and hash-verified translation sync |
-| Translation | Full-text translation with v2 hash-verified block cache, selection translation, batch & standalone title translation, glossary and domain style rules, RPM throttling, translated-PDF attachments (with RetainPDF integration on Windows), and attachment language |
+| Parsing | MinerU API v4 cloud & self-hosted endpoint support; global and per-paper model (`vlm`/`pipeline`), language, and forced-OCR overrides; controlled multi-key concurrency, polling backoff retries, cloud 200-page/200 MB splitting, and self-healing image references |
+| Reader | Linked PDF and block views, annotations, reading heatmap, windowed rendering, immersive mode, zero-shift floating block capsule, Sans/Serif toggle, `76ch` measure, three-line tables with cell/caption KaTeX & Rendered/Screenshot/Compare switcher, unified KaTeX academic macros & LaTeX copy, `code`/`algorithm`/H1–H4 fidelity, direct high-DPI `pdfBlockCrop`, cross-page paragraph continuations, per-block AI re-parsing, and manual parse editing/hiding |
+| Translation | Full-text translation with v2 hash-verified block cache (continuation-aware batching and structured table translation), selection translation, batch & standalone title translation, glossary and domain style rules, RPM throttling, translated-PDF attachments (with RetainPDF integration on Windows), and attachment language |
 | Overviews | Background, problem, method, experiments, findings, conclusions, and limitations saved by section with context-window-aware trimming; cached overviews open instantly |
 | Reader Q&A | SQLite-backed sessions with cross-paper global chats and cross-session search; local RAG across current, selected, or whole-library scopes with conditional multi-turn query rewriting; `[S1]` citation badges with hover previews and cross-paper tab jumps, streaming thinking collapse, retry/edit/delete turns, image paste & one-click figure/table/equation prompts, `@page/@refs/@notes/@annotations` & `/` quick templates, sandboxed HTML math/citation rendering, and save/append to notes |
 | Notes | Tiptap rich text, 8 page kinds and 11 templates, wiki links, tags, paper references, excerpt cards, citation styles, note graph, Obsidian-compatible vault, and BM25 + batched KNN hybrid search |
-| Local RAG | Cosine vector KNN + FTS5 + short-term exact fallback + RRF hybrid search; `mineru-chunks-v4` Chinese & table-preserving chunking with per-paper diversity quota; paper-level status filter, batch build/update/retry, and auto-retry |
+| Local RAG | Cosine vector KNN + FTS5 + short-term exact fallback + RRF hybrid search; `mineru-chunks-v5` Chinese, table-preserving, and cross-page continuation-merging chunking with per-paper diversity quota; paper-level status filter, batch build/update/retry, and auto-retry |
 | Knowledge graph | Paper, note, tag, category, and citation nodes; section-weighted document vectors and adaptive ABTT mutual-kNN semantic edges with bridge preservation and explanations; full local citations, Louvain topic communities, faceted filtering, note health integration, BFS radial layout, LOD, and one-click community cross-paper Q&A or reading-list note generation |
 | Zotero | Reads a temporary copy of `zotero.sqlite`; full import or selective sync after browsing and filtering |
 | Backup | Password-protected single-file `.pqbackup` export and import including SQLite QA sessions, parse edits, caches, and cross-machine path remapping, with a rollback point after restore |
@@ -137,7 +136,7 @@ Optional external services:
 
 ## MCP and External Agents
 
-PaperQuay ships an MCP stdio server that lets external agents read the local SQLite data. It exposes 35 tools (21 read-only, 14 write).
+PaperQuay ships an MCP stdio server with `2025-03-26` / `2024-11-05` protocol negotiation and standard tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), letting external agents read local SQLite data directly. It exposes 35 tools (21 read-only, 14 write).
 
 - **Read-only search**: `get_library_overview`, `search_papers`, `get_paper_details`, `get_paper_brief`, `get_paper_outline`, `get_paper_graph_neighbors`, `search_knowledge_base`, `read_paper_content`, `read_paper_figure`, `list_paper_references`, `export_citations`, `list_annotations`, `search_notes`, `get_note`, `list_note_tags`, `list_note_folders`, `list_categories`, `preview_delete_papers`
 - **Zotero**: `zotero_list_collections`, `zotero_search_items`, `zotero_preview_sync`, `paperquay_sync_from_zotero`
@@ -174,7 +173,7 @@ node PaperQuay/scripts/sync-skills.cjs --target "<agent-skills-dir>"
 node PaperQuay/scripts/sync-skills.cjs --check --target "<agent-skills-dir>"
 ```
 
-Run `npm run skills:sync` when editing repository skills, and `npm run mcp:doctor` to verify version, tool count, documentation parity, and config descriptions.
+Run `npm run skills:sync` when editing repository skills (auto-detects local skill targets or accepts `--target`), and `npm run mcp:doctor` to verify version, tool count, documentation parity, skills sync status, and external client configs (Antigravity, Claude Code, Codex, Cursor, Proma).
 
 See the [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) for parameters, client configuration, and retrieval modes.
 

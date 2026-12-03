@@ -11,6 +11,96 @@
 
 const SERVER_NAME = 'paperquay-knowledge-mcp';
 const SERVER_VERSION = require('../../package.json').version;
+const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2025-03-26', '2024-11-05']);
+
+/**
+ * Negotiate an MCP protocol version with the client while preserving 2024-11-05
+ * as the fallback default for older clients and contract tests.
+ * @param {unknown} requested
+ */
+function resolveProtocolVersion(requested) {
+  if (typeof requested === 'string' && SUPPORTED_PROTOCOL_VERSIONS.includes(requested)) {
+    return requested;
+  }
+  return DEFAULT_PROTOCOL_VERSION;
+}
+
+const ANNOTATIONS_READ_LOCAL = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+
+const ANNOTATIONS_READ_EMBEDDING = Object.freeze({
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+});
+
+const ANNOTATIONS_WRITE_CREATE = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+});
+
+const ANNOTATIONS_WRITE_UPDATE = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+});
+
+const ANNOTATIONS_WRITE_DESTRUCTIVE = Object.freeze({
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false,
+});
+
+/** @type {Record<string, Readonly<{ readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean }>>} */
+const TOOL_ANNOTATIONS = Object.freeze({
+  // Read-only (21): 19 local SQLite/file tools + 2 optional-Embedding hybrid search tools
+  search_papers: ANNOTATIONS_READ_LOCAL,
+  get_paper_details: ANNOTATIONS_READ_LOCAL,
+  get_paper_graph_neighbors: ANNOTATIONS_READ_LOCAL,
+  search_knowledge_base: ANNOTATIONS_READ_EMBEDDING,
+  read_paper_content: ANNOTATIONS_READ_LOCAL,
+  search_notes: ANNOTATIONS_READ_EMBEDDING,
+  get_note: ANNOTATIONS_READ_LOCAL,
+  list_note_tags: ANNOTATIONS_READ_LOCAL,
+  list_note_folders: ANNOTATIONS_READ_LOCAL,
+  zotero_list_collections: ANNOTATIONS_READ_LOCAL,
+  zotero_search_items: ANNOTATIONS_READ_LOCAL,
+  zotero_preview_sync: ANNOTATIONS_READ_LOCAL,
+  read_paper_figure: ANNOTATIONS_READ_LOCAL,
+  get_library_overview: ANNOTATIONS_READ_LOCAL,
+  get_paper_brief: ANNOTATIONS_READ_LOCAL,
+  get_paper_outline: ANNOTATIONS_READ_LOCAL,
+  list_paper_references: ANNOTATIONS_READ_LOCAL,
+  export_citations: ANNOTATIONS_READ_LOCAL,
+  list_annotations: ANNOTATIONS_READ_LOCAL,
+  list_categories: ANNOTATIONS_READ_LOCAL,
+  preview_delete_papers: ANNOTATIONS_READ_LOCAL,
+  // Write (14): guarded by assertWritable() + allowWhileAppRunning
+  create_note: ANNOTATIONS_WRITE_CREATE,
+  update_note: ANNOTATIONS_WRITE_UPDATE,
+  delete_note: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  create_note_folder: ANNOTATIONS_WRITE_CREATE,
+  rename_note_folder: ANNOTATIONS_WRITE_UPDATE,
+  delete_note_folder: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  paperquay_sync_from_zotero: ANNOTATIONS_WRITE_CREATE,
+  import_pdfs: ANNOTATIONS_WRITE_CREATE,
+  manage_category: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  set_paper_categories: ANNOTATIONS_WRITE_UPDATE,
+  update_paper: ANNOTATIONS_WRITE_UPDATE,
+  delete_papers: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  attach_translated_pdf: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  remove_translated_pdf: ANNOTATIONS_WRITE_DESTRUCTIVE,
+});
 
 const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
   type: 'boolean',
@@ -25,7 +115,7 @@ const EXPECTED_UPDATED_AT_SCHEMA = {
     'The updatedAt value read from get_paper_details/list_categories. Required while PaperQuay is running. A single number applies to one record; an object maps paperId to updatedAt for batch tools. A mismatch is rejected with PAPER_CONFLICT and the current updatedAt.',
 };
 
-const TOOLS = [
+const RAW_TOOLS = [
   {
     name: 'search_papers',
     description:
@@ -163,7 +253,7 @@ const TOOLS = [
   {
     name: 'search_knowledge_base',
     description:
-      'Hybrid semantic + full-text search across the PaperQuay RAG knowledge base. Papers excluded from the local RAG index do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword results via reciprocal rank fusion; otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, relevance score, and the retrieval channels that matched each snippet.',
+      'Hybrid semantic + full-text + exact short-term/equation search across the PaperQuay RAG knowledge base. Papers excluded from the local RAG index (ragEnabled: false) do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword and exact short-term/formula signals via reciprocal rank fusion (with per-paper diversity quota); otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, relevance score, and the retrieval channels (vector/fts/exact/like) that matched each snippet.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -218,7 +308,7 @@ const TOOLS = [
   {
     name: 'search_notes',
     description:
-      'Search PaperQuay notes using vector + FTS5 + RRF when the reader Embedding API is configured; otherwise use keyword retrieval. Returns retrievalMode, channels and degradation warning.',
+      'Search PaperQuay notes using batched vector KNN + FTS5 BM25 + RRF when the reader Embedding API is configured; otherwise use keyword retrieval. Supports filtering by paperId, linkedPaperId, pageKind, tag, type, and noteIds. Returns retrievalMode, channels, and degradation warning.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -984,6 +1074,17 @@ const TOOLS = [
   },
 ];
 
+const TOOLS = RAW_TOOLS.map((tool) => {
+  const annotations = TOOL_ANNOTATIONS[tool.name];
+  if (!annotations) {
+    throw new Error(`Missing MCP tool annotations for ${tool.name}`);
+  }
+  return {
+    ...tool,
+    annotations: { ...annotations },
+  };
+});
+
 /**
  * Build the tool name -> handler map for one service instance. The map is the
  * single source of truth for dispatch; tests assert it matches TOOLS exactly.
@@ -1070,7 +1171,7 @@ async function handleToolCall(service, name, args) {
  *
  * @param {{
  *   service: object,
- *   message: { id?: unknown, method?: string, params?: { name?: string, arguments?: object } },
+ *   message: { id?: unknown, method?: string, params?: { name?: string, arguments?: object, protocolVersion?: string } },
  *   sendResult: Function,
  *   sendError: Function,
  *   serverVersion?: string,
@@ -1101,7 +1202,7 @@ async function handleMessage({
     switch (method) {
       case 'initialize':
         sendResult(id, {
-          protocolVersion: '2024-11-05',
+          protocolVersion: resolveProtocolVersion(params?.protocolVersion),
           capabilities: {
             tools: {
               listChanged: false,
@@ -1187,6 +1288,10 @@ async function handleMessage({
 module.exports = {
   SERVER_NAME,
   SERVER_VERSION,
+  DEFAULT_PROTOCOL_VERSION,
+  SUPPORTED_PROTOCOL_VERSIONS,
+  resolveProtocolVersion,
+  TOOL_ANNOTATIONS,
   TOOLS,
   createToolHandlers,
   applySchemaDefaults,

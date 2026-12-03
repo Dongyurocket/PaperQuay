@@ -13,16 +13,17 @@ description: 通过 PaperQuay MCP 维护笔记库：按版本读写笔记与文�
 - 确需并行写入时传 `allowWhileAppRunning: true`，并携带读取到的 `expectedUpdatedAt` / `expectedFolderVersions`。这是受检并行写：版本缺失或变化返回 `NOTE_CONFLICT`，不会静默覆盖。
 - 写入提交后桌面应用会刷新笔记列表；正在编辑的笔记显示「外部更新」横幅，由用户选择刷新或继续。
 - `PAPERQUAY_MCP_WRITE=off` 时所有写入工具禁用，该开关优先于 `allowWhileAppRunning`。
+- 存在待应用的 `.pqbackup` 恢复（`<数据目录上级>/PaperQuay-restore/pending.json`）时返回 `BACKUP_RESTORE_PENDING`，`allowWhileAppRunning` 无法覆盖，需先启动应用完成恢复。
 
 ## 笔记工具
 
 | 工具 | 说明 |
 | --- | --- |
-| `search_notes` | 只读。语义 + 关键词混合检索，可按 `paperId`、`pageKind` 过滤；返回 `retrievalMode`、`channels`、`warning`；空查询按笔记排序返回 |
-| `get_note` | 只读。按 ID 分页读取正文、标签、文件夹、双链、锚点与 `updatedAt`；`nextOffset` 继续读取，单次 `limit` 上限 20000 字符，锚点最多返回 100 条 |
+| `search_notes` | 只读。批量向量 KNN + FTS5 BM25 + RRF 混合检索，可按 `paperId`、`linkedPaperId`、`pageKind`、`tag`、`type`、`noteIds` 过滤；返回 `retrievalMode`、`channels`（`vector`/`fts`/`exact`/`like`）、`warning`；空查询按置顶与更新时间排序返回 |
+| `get_note` | 只读。按 ID 读取结构化 `contentJson`（`contentFormat: "tiptap-json"`，超 2 MB 省略并置 `contentJsonTruncated`）、分页 `contentText`、标签、文件夹、双链、锚点与 `updatedAt`；`nextOffset` 继续读取，单次 `limit` 上限 20000 字符，锚点最多返回 100 条 |
 | `list_note_tags` / `list_note_folders` | 只读。标签与使用次数 / 文件夹树（含 `updatedAt`，写入前作为版本） |
 | `create_note` | 新建；`title`、`content` 至少一个非空；`type` 为 `standalone`（默认）/`highlight`/`area`/`ai-chat`；`tags` 去 `#`、最多 30 个；可带 `paperId`、`pageKind`、`folderId` |
-| `update_note` | 局部更新 `title`/`content`/`tags`/`pageKind`/`folderId`；需 `expectedUpdatedAt` |
+| `update_note` | 局部更新 `title`/`content`/`contentJson`/`tags`/`pageKind`/`folderId`/`paperId`（`content` 与 `contentJson` 互斥，至少传一项；`paperId` 传空串转为全局笔记）；需 `expectedUpdatedAt` |
 | `delete_note` | 软删除并移出全文索引；需 `expectedUpdatedAt` |
 | `create_note_folder` / `rename_note_folder` / `delete_note_folder` | 文件夹管理；改名需版本，删除需目标版本 + `expectedFolderVersions`，其中笔记移到未分类并返回受影响 ID 与新版本 |
 
@@ -31,17 +32,17 @@ description: 通过 PaperQuay MCP 维护笔记库：按版本读写笔记与文�
 ## 写入流程（先读后写）
 
 1. `get_note` / `list_note_folders` 读取目标与版本。
-2. 只传需要修改的字段；`tags` 是整体替换，`pageKind` / `folderId` 传空串清除或移到未分类。
+2. 只传需要修改的字段；`tags` 是整体替换，`pageKind` / `folderId` / `paperId` 传空串分别表示清除页面类型、移到未分类、解除文献绑定。
 3. 冲突（`NOTE_CONFLICT`）时重新读取、合并本地意图，再用最新版本重试，不要自动覆盖。
 4. 写入后回读，核对标题、正文、标签、文件夹与 `updatedAt`，报告实际变更。
 
 ## 笔记宪章（红线）
 
-1. **Tiptap JSON 是唯一事实源**：MCP 写入 Markdown，写入时经共享解析器重建为富文本 JSON 并清除 HTML 缓存。标题、列表、内联格式、代码块、引用块、表格、公式、双链与标签可以重建；只有已知锚点 ID 和唯一匹配本地文献的 `[n]` 引用恢复为专用节点，其余保留普通文本。
-2. **锚点 ID 不可丢**：含锚点的笔记更新正文时，新 Markdown 必须保留每个 `paperquay://anchor/<id>` 链接；缺少任一锚点时服务返回 `NOTE_ANCHOR_MISSING` 并拒绝正文更新，此时只改标题、标签、文件夹或页面类型。
+1. **Tiptap JSON 是唯一事实源**：`update_note` 传 `content`（Markdown）时由共享解析器重建富文本 JSON 并清除 HTML 缓存，标题、列表、内联格式、代码块、引用块、表格、公式、双链与标签可重建，只有已知锚点 ID 和唯一匹配本地文献的 `[n]` 引用恢复为专用节点；如需在保留复杂富文本或摘录锚点块的前提下改写正文，优先基于 `get_note` 返回的 `contentJson` 精确修改并传 `contentJson`（不要与 `content` 同传）。
+2. **锚点 ID 不可丢**：含锚点的笔记更新正文时，新 `content` 或 `contentJson` 必须保留每个 `paperquay://anchor/<id>` 链接或 `noteAnchorBlock`；缺少任一锚点时服务返回 `NOTE_ANCHOR_MISSING` 并拒绝正文更新，此时只改标题、标签、文件夹或页面类型。
 3. **提炼可以自由，证据必须保真**：可以改写提炼正文，不得改写原文快照或伪造锚点。
 
-摘录卡锚点块与原文快照无法从 Markdown 还原，不要用 MCP 覆盖这类笔记正文；含文献引用或表格的笔记，覆盖正文时须保留 `[n]` + 文末参考文献列表和表格语法，否则只改元数据字段，建议在应用内编辑。
+摘录卡锚点块与原文快照无法从纯 Markdown 还原，不要用 Markdown `content` 覆盖这类笔记正文；含文献引用或表格的笔记用 `content` 覆盖时须保留 `[n]` + 文末参考文献列表和表格语法，否则改用 `contentJson` 或只改元数据字段，建议在应用内编辑。
 
 ## 文件夹与 Vault
 

@@ -4,6 +4,50 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.5.1] - 2026-12-03
+
+本版本合入 MinerU 解析链路、后处理正则化、数学/表格保真与学术级阅读排版三个批次升级（Batch 1–3），并完成全仓库项目文档、Skills 与 MCP 协议/配置工具的审阅优化。
+
+详细设计与实现见 `docs/changes/`：
+
+- Batch 1（P0）：`docs/changes/2026-12-03-batch1-p0-mineru-api-regex-outline.md`
+- Batch 2（P1）：`docs/changes/2026-12-03-batch2-mineru-math-table-fidelity.md`
+- Batch 3（P2）：`docs/changes/2026-12-03-batch3-reader-typography-and-mineru-controls.md`
+- 文档 / Skills / MCP 收口：`docs/changes/2026-12-03-docs-skills-mcp-optimization.md`
+
+### 新增
+
+- **全仓库统一 KaTeX 学术宏与优雅降级（Batch 2）**：新增 `src/utils/katexConfig.ts`，全仓库 6+ 处渲染点统一接入 `\bm`、`\label`、`\nonumber`、`\notag`、`\mbox`、`\degree`、`\celsius`、`\mathbbm` 等常用学术宏及 `eqnarray` → `aligned`、`{\rm}`/`{\bf}`、不配平 `\left`/`\right` 预处理；独立公式解析异常时先优雅降级并附「查看原 PDF 切片 / AI 重析」提示条，右下角支持悬停一键「复制 LaTeX」与超宽滚动渐变。
+- **HTML 表格单元格/表注 KaTeX 与视图切换（Batch 2 & 3）**：严格遵循「先白名单 DOM 清洗 → 再对纯文本节点注入可信 KaTeX（`trust: false`）」，支持单元格与表注内 `$...$`、`\(...\)` 与 `<math>` TeX 注解渲染；有可用渲染 HTML 时默认仅展示渲染表格，顶部支持「渲染表格 / 原表截图 / 上下对照」一键切换，下方独立呈现表注。
+- **学术级阅读排版与零位移交互（Batch 3）**：新增浅/深主题 WCAG AAA 阅读主色 `--pq-reader-body`、无衬线/学术衬线（`.pq-reader-serif`）一键切换、默认 `1.75` 行高与 `max-w-[76ch]` 居中阅读列（表格/图片/代码/算法与切片全宽展开）、学术三线表（`--pq-table-rule-strong`/`-mid`、`tabular-nums`）；块操作条升级为顶部绝对定位悬浮胶囊（实测垂直位移 `0px`），隐藏/删除单块或切换页眉页脚不再回顶。
+- **MinerU 全局与单篇识别参数控制（Batch 3）**：新增持久化设置 `readerFontFamily`、`mineruModelVersion`（`vlm`/`pipeline`）、`mineruLanguage`（`auto`/`ch`/`en` 等）与 `mineruOcrMode`（`auto`/`force`）；新增 `MineruReparseDialog.tsx` 支持单篇「重新识别…」临时覆盖三项参数；区分官方云端（>200 页或 >200 MB 自动分卷、多 Key 受控并发 `min(tokens, 2)`）与本地/局域网自建端点（不强行拆分）。
+- **局部高倍 PDF 直渲与跨页逻辑续段（Batch 3）**：`pdfBlockCrop.ts` 改为 PDF.js `transform` 矩阵直渲裁切区域（预览 `2.0x`、AI 视觉重析/带图提问 `2.75x`，400 万像素封顶）；`mineru.ts` 识别跨页/跨栏高置信度逻辑续段（不改动原始 `blockId` 与 `bbox`），阅读收紧段距、翻译不断批、RAG 合并续段并将 `MINERU_RAG_EXTRACTOR_VERSION` 升级至 `mineru-chunks-v5`。
+- **MCP 标准工具 `annotations` 与协议协商**：`electron/mcp/mcpTools.cjs` 支持 `2025-03-26` / `2024-11-05` 协议协商，为全部 35 个工具声明 `readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`（21 只读 / 14 写入与护栏强校验一致）。
+
+### 改进
+
+- **文档语义结构保真与表格转换收口（Batch 2）**：标题按层级与编号映射 H1–H4；`code` 与 `algorithm` 保留原始缩进并分别用 fenced code block 与伪代码卡片渲染；有序列表保留编号；收口统一 `htmlTableToMarkdown` 至 `src/utils/markdown.ts`（保留 `colspan`/`rowspan`、`<sup>`/`<sub>` 与公式），清理死代码与单篇论文特化硬编码；结构化表格翻译同时覆盖表题、GFM 表体与表注。
+- **Skills 与 MCP 运维脚本升级**：修复 `scripts/sync-skills.cjs` 的 `staleMeta` 版本漏检缺陷并支持自动探测多目标目录（保留跨客户端软链）；升级 `scripts/mcp-doctor.cjs` 自动检测 Antigravity / Claude Code / Claude Desktop / Codex / Cursor / Proma 客户端配置及安装版 `bundle-manifest.json`；`scripts/sync-mcp-config.cjs` 新增 `--proma-all` 批量更新；更新全部 5 个仓库 Skill 与全套项目文档。
+
+### 修复
+
+- **MinerU API v4 契约与分卷健壮性（Batch 1）**：去除 `/file-urls/batch` query string，按 v4 规范将 `enable_formula`/`enable_table`/`language`/`model_version` 与 `files[0].is_ocr` 写入 JSON body；为请求增加超时与轮询指数退避重试（401/403 快速失败）；分卷异常 `try ... finally` 清理临时目录；`mineruMerge.cjs` 精确重写 `middle.json` 与 `full.md` 图片路径。
+- **后处理正则误杀清零与 v2 标题统一（Batch 1）**：清除 Drop Cap 误杀 `$A^{T}$`/`$W^{Q}$`、`\ ` 误转 ` \\ `、`\ Omega` 删反斜杠、`$$$` 误替为单 `$`、损坏温度正则、内嵌括号公式与行内代码未保护、多行数学围栏串台及相邻行内公式被插 `\n\n`；抽出 `extractMineruHeadingLevel`/`extractMineruHeadingText` 兼容 `content_list_v2`，修复跨 25 页分段边界空壳表格挂钩。
+- **MCP 设置页与环境变量一致性**：统一 `McpSettingsSection.tsx` 的 Node 最低版本提示（`22.5` → `22.13`）与 `searchNotes` 的 `PAPERQUAY_MCP_EMBEDDING=off` 大小写/空白处理。
+
+### 升级说明
+
+- **平滑无损升级**：`MINERU_RAG_EXTRACTOR_VERSION` 升级至 `mineru-chunks-v5` 后，已建索引的文献会显示「RAG 待更新」，打开或提问时继续使用旧索引并在后台平滑暂存重建。
+- **验证边界**：Batch 3 已完成隔离用户目录的 Electron 浅/深双主题实机 CDP 抽检（零位移、不回顶、三线表/公式/衬线/MinerU 参数控件）；最终发布包未在安装版窗口重跑全量手工点选验收。
+
+### 验证
+
+- `npm run lint`：0 error / 187 warning（阈值 206）。
+- `npm run typecheck`：六套 tsconfig（含 `checkJs`）全部通过。
+- `npm run build`：通过（`bundle-preload.cjs` + `typecheck` + `vite build`）。
+- `npm test`：1,704 项，1,694 通过、10 跳过、0 失败。
+- `npm run skills:check` / `npm run mcp:bundle` / `npm run mcp:doctor`：5 个 Skills（v0.5.1）在 `C:\dev\skills` 与 `C:\Users\yusen\.agent-skills-canonical` 均同步；`mcp:doctor` **10 pass / 0 warn / 0 fail**。
+
 ## [0.5.0] - 2026-12-03
 
 本版本是继 0.4.46 后的次版本号里程碑迭代，合入 Batch 1 至 Batch 4 五个批次的核心能力升级与底层修复（141 个文件改动），覆盖本地 RAG 提质、统一 Prompt 注册表与侧边会话 UX、SQLite 会话持久化、知识图谱 v2 语义/引用重构与 Louvain 社区发现，以及第 35 个 MCP 工具。

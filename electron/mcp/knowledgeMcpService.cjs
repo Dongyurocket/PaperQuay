@@ -2441,7 +2441,8 @@ class PaperQuayKnowledgeService {
     const limit = Math.max(1, Math.min(50, Number(request.limit) || 10));
     // Keep unconfigured/keyword calls synchronous for existing local integrations.
     const legacy = this.searchNotesKeyword({ ...request, limit });
-    const embedding = request.mode === 'keyword' || process.env.PAPERQUAY_MCP_EMBEDDING === 'off'
+    const embeddingDisabled = cleanString(process.env.PAPERQUAY_MCP_EMBEDDING).toLowerCase() === 'off';
+    const embedding = request.mode === 'keyword' || embeddingDisabled
       ? null : resolveNoteEmbedding(this.appPaths);
     const db = this.getNotesDb();
     if (!db) return {

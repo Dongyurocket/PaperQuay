@@ -26,7 +26,7 @@ description: 以 PaperQuay 本地文献库为主线的科研工作流：从方�
 
 1. 对每篇候选先 `get_paper_brief`：一次拿到元数据、附件、索引状态、大纲、批注、笔记和参考文献；不要连续调用四五个单点工具。
 2. 长文用 `get_paper_outline` 定章节，再 `read_paper_content` 读对应页；`blockId` 可直接交给 `read_paper_figure` 取图或表。
-3. 需要原文证据时用 `search_knowledge_base`（可传 `paperId` 限定单篇），保留 `pageNumber`、`blockId`、`snippet` 与 `retrievalMode`；有 `warning` 时在结论里说明。
+3. 需要原文证据时用 `search_knowledge_base`（可传 `paperId` 限定单篇；双字术语、专有缩写或公式编号会自动走 `exact` 精确通道），保留 `pageNumber`、`blockId`、`snippet`、`channels` 与 `retrievalMode`；有 `warning` 时在结论里说明。
 4. 用户在这篇上做过标记时，用 `list_annotations` 读高亮与批注，优先回应用户已关注的点。
 5. 只读用户明确要求精读的篇目；其余做摘要级阅读，并标明「未精读」。
 
@@ -34,12 +34,12 @@ description: 以 PaperQuay 本地文献库为主线的科研工作流：从方�
 
 1. 一篇一张 `paper-card`：用 `create_note`（`pageKind: "paper-card"`，`paperId` 关联）写研究问题、方法、数据、结论、局限、可复用点。
 2. 引用原文时保留页码/`blockId`；需要贴原文时用摘录卡（`excerpt`），不要把长段原文塞进卡片正文。
-3. 写笔记前先 `search_notes` 查重，已有卡片用 `update_note` 增量修改，不重复建卡。
+3. 写笔记前先 `search_notes` 查重，已有卡片用 `update_note` 增量修改（修改含复杂富文本或锚点的笔记时遵守 `paperquay-notes` 的 `contentJson` 与锚点保真边界），不重复建卡。
 4. 卡片之间用 `[[双链]]` 连接到概念、方法或综述页；遵守 `docs/notes-charter.md` 的页面类型与锚点红线。
 
-### 4. 串联（顺着引用走）
+### 4. 串联（顺着引用与图谱走）
 
-1. `list_paper_references` 读某篇的参考文献；`inLibrary: true` 的条目直接拿 `paperId` 继续第 2 步，形成引用链。需要一次查看某篇论文的互引、ABTT 语义近邻、自定义关系与关联笔记时，直接调用 `get_paper_graph_neighbors`。
+1. `list_paper_references` 读某篇的参考文献；`inLibrary: true` 的条目直接拿 `paperId` 继续第 2 步，形成引用链。需要一次查看某篇论文的本地互引、ABTT 语义近邻、自定义关系、共同作者与关联笔记时，直接调用 `get_paper_graph_neighbors`。
 2. 需要补文献时，先看库里是否已有（DOI/标题匹配），再决定是否走 `paperquay-zotero-sync` 或外部检索；不要重复下载。
 3. 需要给用户一份可粘贴的书目时用 `export_citations`（`bibtex`/`ris`/`csl-json`），并按返回的 `missingPaperIds` 报告缺失项。
 4. 发现某篇没有索引时报告为「跳过」，不要把它当作「没有相关研究」。

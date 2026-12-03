@@ -2,37 +2,48 @@
 'use strict';
 
 /**
- * 把仓库 skills/ 中的 paperquay-* 技能同步到 Agent 工作区的 skills 目录。
+ * 把仓库 skills/ 中的 paperquay-* 技能同步到 Agent 工作区或全局规范 skills 目录。
  *
  * 仓库是唯一事实源：修改 SKILL.md 后运行 `npm run skills:sync`，
  * `npm run mcp:doctor` 会用 --check 校验目标是否与仓库一致。
  *
  * 用法：
- *   node scripts/sync-skills.cjs                 # 同步
- *   node scripts/sync-skills.cjs --check         # 只检查，不一致时退出码 1
- *   node scripts/sync-skills.cjs --target=DIR    # 指定目标目录
- *   node scripts/sync-skills.cjs --dry-run       # 打印将发生的变更
+ *   node scripts/sync-skills.cjs                       # 同步默认目标
+ *   node scripts/sync-skills.cjs --all                 # 同步所有自动探测到的本机目标目录
+ *   node scripts/sync-skills.cjs --check               # 只检查，不一致时退出码 1
+ *   node scripts/sync-skills.cjs --target=DIR          # 指定目标目录（可多次传参）
+ *   node scripts/sync-skills.cjs --dry-run             # 打印将发生的变更
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const SOURCE_DIR = path.join(REPO_ROOT, 'skills');
-const VERSION = require(path.join(REPO_ROOT, 'package.json')).version;
 const META_FILE = 'paperquay-skill.json';
 const PREFIX = 'paperquay-';
 
+function getCurrentVersion() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  return String(pkg.version || '');
+}
+
+const VERSION = getCurrentVersion();
+
 function parseArgs(argv) {
-  const options = { check: false, dryRun: false, target: '' };
+  const options = { check: false, dryRun: false, all: false, targets: [] };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--check') options.check = true;
     else if (arg === '--dry-run') options.dryRun = true;
+    else if (arg === '--all') options.all = true;
     else if (arg === '--target' && argv[index + 1]) {
-      options.target = argv[index + 1];
+      options.targets.push(argv[index + 1]);
       index += 1;
-    } else if (arg.startsWith('--target=')) options.target = arg.slice('--target='.length);
+    } else if (arg.startsWith('--target=')) {
+      options.targets.push(arg.slice('--target='.length));
+    }
   }
   return options;
 }
@@ -40,32 +51,104 @@ function parseArgs(argv) {
 function defaultTarget() {
   const fromEnv = process.env.PAPERQUAY_SKILLS_DIR;
   if (fromEnv) return path.resolve(fromEnv);
-  // 仓库位于 <workspace>/workspace-files，Agent 工作区的 skills 是同级的 skills/。
-  return path.resolve(REPO_ROOT, '..', 'skills');
+  // 兼容传统布局（<workspace>/workspace-files 与同级 skills/）以及 ~/.agent-skills-canonical。
+  const sibling = path.resolve(REPO_ROOT, '..', 'skills');
+  if (fs.existsSync(sibling)) return sibling;
+  const canonical = path.join(os.homedir(), '.agent-skills-canonical');
+  if (fs.existsSync(canonical)) return canonical;
+  return sibling;
+}
+
+function safeRealpath(dirPath) {
+  try {
+    return fs.realpathSync(dirPath);
+  } catch {
+    return path.resolve(dirPath);
+  }
+}
+
+function hasAnyPaperQuaySkill(dirPath) {
+  if (!fs.existsSync(dirPath)) return false;
+  try {
+    return fs.readdirSync(dirPath, { withFileTypes: true }).some(
+      (entry) => entry.name.startsWith(PREFIX) && (entry.isDirectory() || entry.isSymbolicLink()),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 探测本机实际承载 paperquay-* skills 的非软链目录（按真实路径去重）。
+ */
+function detectSkillTargets({ homeDir = os.homedir(), repoRoot = REPO_ROOT } = {}) {
+  const fromEnv = process.env.PAPERQUAY_SKILLS_DIR;
+  const candidates = [
+    ...(fromEnv ? [path.resolve(fromEnv)] : []),
+    path.resolve(repoRoot, '..', 'skills'),
+    path.join(homeDir, '.agent-skills-canonical'),
+    path.join(homeDir, '.claude', 'skills'),
+    path.join(homeDir, '.codex', 'skills'),
+    path.join(homeDir, '.agents', 'skills'),
+  ];
+
+  const seen = new Set();
+  const resolved = [];
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue;
+    // 只收集同级默认目录、env 指定目录，或已经包含 paperquay-* 真实目录（非指向其他目录的软链）的目标
+    const isExplicit = Boolean(fromEnv && path.resolve(candidate) === path.resolve(fromEnv))
+      || path.resolve(candidate) === path.resolve(repoRoot, '..', 'skills');
+    const entries = (() => {
+      try {
+        return fs.readdirSync(candidate, { withFileTypes: true }).filter((e) => e.name.startsWith(PREFIX));
+      } catch {
+        return [];
+      }
+    })();
+
+    if (!isExplicit && entries.length === 0) continue;
+    // 若该目录下全部 paperquay-* 都是软链（例如 ~/.claude/skills -> ~/.agent-skills-canonical），跳过避免破坏软链
+    if (!isExplicit && entries.every((entry) => entry.isSymbolicLink())) continue;
+
+    const real = safeRealpath(candidate);
+    if (seen.has(real)) continue;
+    seen.add(real);
+    resolved.push(candidate);
+  }
+
+  return resolved.length > 0 ? resolved : [defaultTarget()];
 }
 
 function listSkillNames(rootDir) {
   if (!fs.existsSync(rootDir)) return [];
   return fs.readdirSync(rootDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith(PREFIX))
+    .filter((entry) => (entry.isDirectory() || entry.isSymbolicLink()) && entry.name.startsWith(PREFIX))
     .filter((entry) => fs.existsSync(path.join(rootDir, entry.name, 'SKILL.md')))
     .map((entry) => entry.name)
     .sort();
 }
 
+function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function readSkillDir(dir) {
   const skillPath = path.join(dir, 'SKILL.md');
   if (!fs.existsSync(skillPath)) return null;
+  const metaPath = path.join(dir, META_FILE);
   return {
     content: fs.readFileSync(skillPath),
-    metaPath: path.join(dir, META_FILE),
-    meta: fs.existsSync(path.join(dir, META_FILE))
-      ? JSON.parse(fs.readFileSync(path.join(dir, META_FILE), 'utf8'))
-      : null,
+    metaPath,
+    meta: fs.existsSync(metaPath) ? readJsonSafe(metaPath) : null,
   };
 }
 
-function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget() } = {}) {
+function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget(), version = getCurrentVersion() } = {}) {
   const sourceNames = listSkillNames(sourceDir);
   const targetNames = listSkillNames(targetDir);
   const missing = sourceNames.filter((name) => !targetNames.includes(name));
@@ -75,12 +158,12 @@ function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget() } =
   for (const name of sourceNames) {
     const source = readSkillDir(path.join(sourceDir, name));
     const target = readSkillDir(path.join(targetDir, name));
-    if (!target) continue;
+    if (!source || !target) continue;
     if (!source.content.equals(target.content)) {
       changed.push(name);
       continue;
     }
-    if (source.meta && target.meta && source.meta.version !== VERSION) {
+    if (!target.meta || target.meta.version !== version) {
       staleMeta.push(name);
     }
   }
@@ -89,9 +172,19 @@ function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget() } =
   return { sourceNames, targetNames, missing, changed, staleMeta, orphaned };
 }
 
-function copySkill(name, { sourceDir, targetDir, dryRun }) {
+function copySkill(name, { sourceDir, targetDir, dryRun, version = getCurrentVersion() }) {
   const from = path.join(sourceDir, name);
-  const to = path.join(targetDir, name);
+  const rawTo = path.join(targetDir, name);
+  // 若目标本身是符号链接，写到其真实目录以免破坏跨客户端软链
+  let to = rawTo;
+  if (fs.existsSync(rawTo)) {
+    try {
+      if (fs.lstatSync(rawTo).isSymbolicLink()) {
+        to = fs.realpathSync(rawTo);
+      }
+    } catch {}
+  }
+
   if (dryRun) {
     console.log(`[dry-run] ${name} -> ${to}`);
     return;
@@ -106,55 +199,83 @@ function copySkill(name, { sourceDir, targetDir, dryRun }) {
   }
   fs.writeFileSync(path.join(to, META_FILE), JSON.stringify({
     name,
-    version: VERSION,
+    version,
     source: path.relative(REPO_ROOT, from).replace(/\\/g, '/'),
     syncedAt: new Date().toISOString(),
   }, null, 2) + '\n');
 }
 
+function resolveTargets(args) {
+  if (args.targets.length > 0) {
+    return [...new Set(args.targets.map((dir) => path.resolve(dir)))];
+  }
+  if (process.env.PAPERQUAY_SKILLS_DIR && !args.all) {
+    return [path.resolve(process.env.PAPERQUAY_SKILLS_DIR)];
+  }
+  return detectSkillTargets();
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const targetDir = args.target ? path.resolve(args.target) : defaultTarget();
+  const version = getCurrentVersion();
+  const targetDirs = resolveTargets(args);
 
   if (!fs.existsSync(SOURCE_DIR)) {
     console.error(`Skills source not found: ${SOURCE_DIR}`);
     process.exit(2);
   }
 
-  const diff = compareSkills({ targetDir });
-
   if (args.check) {
-    const problems = [];
-    if (diff.missing.length > 0) problems.push(`missing: ${diff.missing.join(', ')}`);
-    if (diff.changed.length > 0) problems.push(`stale content: ${diff.changed.join(', ')}`);
-    if (diff.staleMeta.length > 0) problems.push(`stale version: ${diff.staleMeta.join(', ')}`);
-    if (diff.orphaned.length > 0) problems.push(`orphaned: ${diff.orphaned.join(', ')}`);
-    if (problems.length > 0) {
-      console.error(`PaperQuay skills out of sync with ${targetDir}`);
-      for (const problem of problems) console.error(`- ${problem}`);
-      console.error('Run `npm run skills:sync` to update.');
+    let hasFailure = false;
+    for (const targetDir of targetDirs) {
+      const diff = compareSkills({ targetDir, version });
+      const problems = [];
+      if (diff.missing.length > 0) problems.push(`missing: ${diff.missing.join(', ')}`);
+      if (diff.changed.length > 0) problems.push(`stale content: ${diff.changed.join(', ')}`);
+      if (diff.staleMeta.length > 0) problems.push(`stale version: ${diff.staleMeta.join(', ')}`);
+      if (diff.orphaned.length > 0) problems.push(`orphaned: ${diff.orphaned.join(', ')}`);
+      if (problems.length > 0) {
+        hasFailure = true;
+        console.error(`PaperQuay skills out of sync with ${targetDir}`);
+        for (const problem of problems) console.error(`- ${problem}`);
+      } else {
+        console.log(`PaperQuay skills in sync (${diff.sourceNames.length}) at ${targetDir}: ${diff.sourceNames.join(', ')}`);
+      }
+    }
+    if (hasFailure) {
+      console.error('Run `npm run skills:sync` (or `node scripts/sync-skills.cjs --all`) to update.');
       process.exit(1);
     }
-    console.log(`PaperQuay skills in sync (${diff.sourceNames.length}): ${diff.sourceNames.join(', ')}`);
     return;
   }
 
-  for (const name of diff.sourceNames) {
-    copySkill(name, { sourceDir: SOURCE_DIR, targetDir, dryRun: args.dryRun });
-  }
-  for (const name of diff.orphaned) {
-    const target = path.join(targetDir, name);
-    if (args.dryRun) {
-      console.log(`[dry-run] remove orphaned ${target}`);
-    } else {
-      fs.rmSync(target, { recursive: true, force: true });
-      console.log(`removed orphaned ${name}`);
+  for (const targetDir of targetDirs) {
+    const diff = compareSkills({ targetDir, version });
+    for (const name of diff.sourceNames) {
+      copySkill(name, { sourceDir: SOURCE_DIR, targetDir, dryRun: args.dryRun, version });
     }
+    for (const name of diff.orphaned) {
+      const target = path.join(targetDir, name);
+      if (args.dryRun) {
+        console.log(`[dry-run] remove orphaned ${target}`);
+      } else {
+        fs.rmSync(target, { recursive: true, force: true });
+        console.log(`removed orphaned ${name} from ${targetDir}`);
+      }
+    }
+    console.log(`${args.dryRun ? 'Would sync' : 'Synced'} ${diff.sourceNames.length} PaperQuay skills (v${version}) -> ${targetDir}`);
   }
-
-  console.log(`${args.dryRun ? 'Would sync' : 'Synced'} ${diff.sourceNames.length} PaperQuay skills -> ${targetDir}`);
 }
 
 if (require.main === module) main();
 
-module.exports = { compareSkills, defaultTarget, listSkillNames, SOURCE_DIR, VERSION };
+module.exports = {
+  compareSkills,
+  copySkill,
+  defaultTarget,
+  detectSkillTargets,
+  hasAnyPaperQuaySkill,
+  listSkillNames,
+  SOURCE_DIR,
+  VERSION,
+};

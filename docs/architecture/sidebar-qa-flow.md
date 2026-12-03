@@ -1,6 +1,6 @@
 # 侧边栏问答：检索与回答流程
 
-> 核对基线：`0.5.0`，2026-12-03。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
+> 核对基线：`0.5.1`，2026-12-03。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
 >
 > 主要入口：`src/features/reader/AssistantSidebar.tsx` → `assistantSidebarChat.tsx` → `src/features/reader/hooks/useReaderQa.ts`（会话持久化经 `src/services/qaSessions.ts` → `electron/backend/qaSessionStore.cjs`）。检索与上下文装配在 `src/services/localRag.ts`、`src/features/reader/readerRag.ts`、`src/services/qaQueryRewrite.ts`、`electron/backend/rag/retrieval.cjs`；回答在主进程 `electron/backend/aiCommands.cjs` 与统一 Prompt 注册表 `electron/backend/prompts/`。
 
@@ -40,7 +40,7 @@ flowchart TD
   SCOPEDOK -->|是| MERGEOUT["合并多篇 Source [S1] / 引用<br/>记录跳过文献"]
   SCOPEDOK -->|否| SCOPEERR["报错：列出未就绪 / 被排除 /<br/>无正文 / 缺 PDF 的文献"]
   MERGEOUT --> PROMPT["主进程组装 prompt（prompts/qaPrompt.cjs）<br/>system：Markdown 或 HTML 视觉规则<br/>user：Paper + Selected Excerpt + Context + 最近 12 条（合并同角色）"]
-  RESOLVE --> PREP["prepareReaderRagDocument()<br/>mineru-chunks-v4（420-token + 表格保结构）"]
+  RESOLVE --> PREP["prepareReaderRagDocument()<br/>mineru-chunks-v5（420-token + 表格保结构 + 跨页续段合并）"]
   PREP --> SRC{"有可用来源？"}
   SRC -->|否| NOSRC["no-sources"]
   SRC -->|是| IDX{"每个来源的索引<br/>status=ready 且模型键一致？"}
@@ -121,7 +121,7 @@ flowchart TD
 
 `current` 范围由 `resolveLocalRag()` 先按 `ragSourceMode` 组装来源：
 
-- MinerU：采用 `mineru-chunks-v4` 按块切分（受 `parse-edits/` 编辑与隐藏状态统一影响）。`page_header`、`page_footer`、`page_number`、`page_footnote` 被丢弃；标题维护 `sectionId` / `sectionPath`（修复 `createMarkdownMineruBlock` 写入 `text_level`）；HTML 表格经 `htmlTableToMarkdown` 转为结构化 Markdown，超长表格切片自动重复表注与表头；引入 `DEFAULT_CHUNK_MAX_TOKENS = 420` 保护中文嵌入模型上限，避开 `$$...$$` / `\begin{...}` 公式块内部切分；分块正文附带 `[Paper: <Title> | Section: <SectionPath>]` 检索头；`uniqueChunks` 去重后连续重编号 `chunkIndex`。
+- MinerU：采用 `mineru-chunks-v5` 按块切分（受 `parse-edits/` 编辑与隐藏状态统一影响）。`page_header`、`page_footer`、`page_number`、`page_footnote` 被丢弃；标题统一复用 `extractMineruHeadingLevel` / `extractMineruHeadingText` 兼容 `content_list_v2` 的 `content.level` / `content.title_content[]` 维护 `sectionId` / `sectionPath`；跨页/跨栏逻辑续段（`continuationOfBlockId`）自动合并并处理英文连字符断词与中文无缝拼接；HTML 表格经统一 `htmlTableToMarkdown` 转为结构化 Markdown（保留 `<sup>`/`<sub>` 与公式），超长表格切片自动重复表注与表头；引入 `DEFAULT_CHUNK_MAX_TOKENS = 420` 保护中文嵌入模型上限，避开 `$$...$$` / `\begin{...}` 公式块内部切分；分块正文附带 `[Paper: <Title> | Section: <SectionPath>]` 检索头；`uniqueChunks` 去重后连续重编号 `chunkIndex`。
 - PDF：按 `# Page N` 分页，每页再按同样的长度与 token 上限切分；`chunkId` 形如 `pdf:<pageSection>:<index>`，邻接扩展放宽跨 1 页边界。
 - 一个来源只有在“规范化文本非空且至少产出 1 个 chunk”时才会加入检索；MinerU Markdown 有文本但结构块为空时不会产生 MinerU RAG 来源。
 
@@ -232,7 +232,7 @@ flowchart TD
 | 常量 | 值 | 位置 |
 | :--- | :--- | :--- |
 | chunk 目标长度 / 重叠 / token 上限 | 900 / 120 字符 / 420 tokens | `src/features/reader/readerRag.ts` |
-| MinerU 抽取器版本 | `mineru-chunks-v4` | `src/shared/ragIndexVersions.cjs` |
+| MinerU 抽取器版本 | `mineru-chunks-v5` | `src/shared/ragIndexVersions.cjs` |
 | `localRagTopK` 默认 / UI 范围 | 6 / 1-12 | `src/features/reader/readerShared.ts` |
 | 后端 topK 范围 / 候选数 | 1-100，默认 6 / `min(100, 2×topK)` | `electron/backend/rag/retrieval.cjs` |
 | 向量 KNN 过采样上限 / 下限 | `min(256, max(candidateLimit*8, 48))`（`cosine`） | `electron/shared/ragSearch.cjs` |
@@ -254,7 +254,7 @@ flowchart TD
 | `src/features/reader/readerQaScope.ts` | 选中文献的块 / PDF 文本加载与缓存、全库文献身份、范围失败文案。 |
 | `src/services/qaQueryRewrite.ts` | 多轮追问条件触发式轻量 Query 改写。 |
 | `src/services/localRag.ts` | 索引状态、懒建、暂存重建（含 `ragMembership` 锁）、逐来源检索、多文献范围与单次嵌入复用。 |
-| `src/features/reader/readerRag.ts` | `mineru-chunks-v4` 切块、表格保结构、`[S1]` 上下文装配、预算与引用对象。 |
+| `src/features/reader/readerRag.ts` | `mineru-chunks-v5` 切块、跨页逻辑续段合并、表格保结构、`[S1]` 上下文装配、预算与引用对象。 |
 | `src/shared/ragQueryUtils.cjs` | 停用词过滤、中文切分、FTS 词项、公式 / 文献编号、短词 exact 与词法覆盖率。 |
 | `electron/backend/rag/retrieval.cjs` | 桌面端检索入口：向量 + FTS + exact + RRF。 |
 | `electron/shared/ragSearch.cjs` | 桌面端与 MCP 共用的 KNN / FTS / RRF / exact / LIKE / 邻接片段。 |
