@@ -7,7 +7,11 @@ import type {
   ReaderSettings,
   WorkspaceItem,
 } from '../../types/reader.ts';
-import { extractTextFromMineruBlock } from '../../services/mineru.ts';
+import {
+  extractMineruHeadingLevel,
+  extractMineruHeadingText,
+  extractTextFromMineruBlock,
+} from '../../services/mineru.ts';
 import {
   chunkMatchesFormulaNumber,
   chunkMatchesReferenceEntry,
@@ -498,15 +502,7 @@ function headingLevel(block: PositionedMineruBlock): number | null {
     return null;
   }
 
-  const content = block.content;
-  if (content && typeof content === 'object' && 'text_level' in content) {
-    const level = Number((content as { text_level?: unknown }).text_level);
-    if (Number.isFinite(level) && level > 0) {
-      return Math.floor(level);
-    }
-  }
-
-  return 1;
+  return extractMineruHeadingLevel(block) ?? 1;
 }
 
 export function buildReaderRagDocumentKey(item: WorkspaceItem): string {
@@ -585,7 +581,7 @@ export function buildMineruRagChunks(
       while (headingStack.length > 0 && headingStack[headingStack.length - 1].level >= level) {
         headingStack.pop();
       }
-      const title = normalizeChunkText(extractTextFromMineruBlock(block)) || block.blockId;
+      const title = normalizeChunkText(extractMineruHeadingText(block)) || block.blockId;
       headingStack.push({ level, title });
       sectionId = block.blockId;
     }

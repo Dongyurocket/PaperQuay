@@ -9,7 +9,9 @@ import {
   parseMineruDocumentOffThread,
   parseMineruPagesOffThread,
 } from '../src/features/reader/mineruParseWorker.ts';
-import { buildMineruOutlineFromIndex } from '../src/features/pdf/pdfOutline.ts';
+import { buildMineruOutline, buildMineruOutlineFromIndex } from '../src/features/pdf/pdfOutline.ts';
+import { buildMineruRagChunks } from '../src/features/reader/readerRag.ts';
+import { flattenMineruPages } from '../src/services/mineru.ts';
 import type { MineruPage } from '../src/types/reader.ts';
 
 function createMockPages(pageCount: number, blocksPerPage: number): MineruPage[] {
@@ -126,4 +128,122 @@ test('parseMineruPagesOffThread and parseMineruDocumentOffThread support progres
   assert.equal(docResult.metadata.pageCount, 30);
   assert.ok(docResult.outlineIndex.length > 0);
   assert.equal(docResult.pages.length, 30);
+});
+
+test('content_list_v2 title_content[] and content.level populate outlineIndex, buildMineruOutline and RAG sectionPath', () => {
+  const v2Pages: MineruPage[] = [
+    [
+      {
+        type: 'title',
+        content: {
+          title_content: [{ type: 'text', content: '1 Introduction' }],
+          level: 1,
+        },
+      },
+      {
+        type: 'title',
+        content: {
+          title_content: [
+            { type: 'text', content: '1.1 Effect of ' },
+            { type: 'equation_inline', content: '\\alpha' },
+          ],
+          level: 2,
+        },
+      },
+      {
+        type: 'paragraph',
+        content: {
+          paragraph_content: [{ type: 'text', content: 'Body text under subsection 1.1.' }],
+        },
+      },
+    ],
+  ];
+
+  const parts = splitMineruPagesIntoParts(v2Pages, 25);
+  assert.equal(parts.outlineIndex.length, 2);
+  assert.equal(parts.outlineIndex[0].title, '1 Introduction');
+  assert.equal(parts.outlineIndex[0].level, 1);
+  assert.equal(parts.outlineIndex[1].title, '1.1 Effect of \\alpha');
+  assert.equal(parts.outlineIndex[1].level, 2);
+
+  const outlineFromIndex = buildMineruOutlineFromIndex(parts.outlineIndex);
+  assert.equal(outlineFromIndex.length, 1);
+  assert.equal(outlineFromIndex[0].children.length, 1);
+  assert.equal(outlineFromIndex[0].children[0].title, '1.1 Effect of \\alpha');
+
+  const flatBlocks = flattenMineruPages(v2Pages);
+  const outlineFromBlocks = buildMineruOutline(flatBlocks);
+  assert.equal(outlineFromBlocks.length, 1);
+  assert.equal(outlineFromBlocks[0].children.length, 1);
+
+  const chunks = buildMineruRagChunks(flatBlocks, { paperTitle: 'Demo Paper' });
+  const bodyChunk = chunks.find((c) => c.text.includes('Body text under subsection 1.1.'));
+  assert.ok(bodyChunk, 'expected body chunk');
+  assert.deepEqual(bodyChunk.sectionPath, ['1 Introduction', '1.1 Effect of \\alpha']);
+});
+
+test('splitMineruPagesIntoParts preserves cross-page table stub linkage across the 25-page segment boundary', () => {
+  const pages: MineruPage[] = [];
+  for (let p = 0; p < 28; p += 1) {
+    if (p === 24) {
+      // 第 25 页（segment 0 末页）：有内容表格
+      pages.push([
+        {
+          type: 'table',
+          content: {
+            html: '<table><tr><td>Metric</td><td>Value</td></tr></table>',
+            image_source: { path: 'images/table-p25.jpg' },
+          },
+          bbox: [50, 100, 950, 900],
+        },
+      ]);
+    } else if (p === 25) {
+      // 第 26 页（segment 1 首页）：跨页表格空壳块
+      pages.push([
+        {
+          type: 'table',
+          content: { image_source: { path: 'images/' } },
+          bbox: [50, 50, 950, 400],
+        },
+      ]);
+    } else if (p === 26) {
+      // 第 27 页（segment 1 内）：新表格
+      pages.push([
+        {
+          type: 'table',
+          content: {
+            html: '<table><tr><td>A</td><td>B</td></tr></table>',
+            image_source: { path: 'images/table-p27.jpg' },
+          },
+          bbox: [50, 100, 950, 900],
+        },
+      ]);
+    } else if (p === 27) {
+      // 第 28 页（segment 1 内）：该新表格的空壳块（验证 segment 1 内也保留全局 page-27 blockId）
+      pages.push([
+        {
+          type: 'table',
+          content: { image_source: { path: '' } },
+          bbox: [50, 50, 950, 400],
+        },
+      ]);
+    } else {
+      pages.push([{ type: 'paragraph', content: { text: `Page ${p + 1}` } }]);
+    }
+  }
+
+  const parts = splitMineruPagesIntoParts(pages, 25);
+  assert.equal(parts.segments.length, 2);
+
+  const page25Table = parts.segments[0].blocks.find((b) => b.pageIndex === 24);
+  const page26Stub = parts.segments[1].blocks.find((b) => b.pageIndex === 25);
+  const page27Table = parts.segments[1].blocks.find((b) => b.pageIndex === 26);
+  const page28Stub = parts.segments[1].blocks.find((b) => b.pageIndex === 27);
+
+  assert.equal(page25Table?.blockId, 'page-25-block-1');
+  assert.equal(page26Stub?.blockId, 'page-26-block-1');
+  assert.equal(page26Stub?.contentSourceBlockId, 'page-25-block-1');
+  assert.equal(page27Table?.blockId, 'page-27-block-1');
+  assert.equal(page28Stub?.blockId, 'page-28-block-1');
+  assert.equal(page28Stub?.contentSourceBlockId, 'page-27-block-1');
 });

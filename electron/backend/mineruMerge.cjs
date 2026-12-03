@@ -30,6 +30,49 @@ async function listRelativeFiles(dir, baseDir = dir) {
 }
 
 /**
+ * 将 Markdown 中 `![alt](target)` 与 HTML `<img src="target">` 的本地图片路径精确映射，
+ * 避免简单子串替换导致同前缀文件名（如 fig1.jpg 与 fig1.jpg_2.png）误替换或无 `images/` 前缀漏替。
+ * @param {string} markdown
+ * @param {(rawTarget: string) => string} remapTarget
+ * @returns {string}
+ */
+function remapMarkdownImagePaths(markdown, remapTarget) {
+  let output = markdown.replace(/!\[([^\]]*)\]\(([^)\r\n]+)\)/g, (full, alt, inner) => {
+    const trimmed = inner.trim();
+    if (!trimmed) return full;
+
+    if (trimmed.startsWith('<')) {
+      const closeBracket = trimmed.indexOf('>');
+      if (closeBracket > 1) {
+        const rawTarget = trimmed.slice(1, closeBracket);
+        const remapped = remapTarget(rawTarget);
+        if (remapped === rawTarget) return full;
+        return `![${alt}](<${remapped}>${trimmed.slice(closeBracket + 1)})`;
+      }
+    }
+
+    const titleMatch = trimmed.match(/^(\S+)([\s\S]*)$/);
+    if (!titleMatch) return full;
+    const rawTarget = titleMatch[1];
+    const suffix = titleMatch[2] ?? '';
+    const remapped = remapTarget(rawTarget);
+    if (remapped === rawTarget) return full;
+    return `![${alt}](${remapped}${suffix})`;
+  });
+
+  output = output.replace(
+    /(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi,
+    (full, prefix, quote, rawTarget) => {
+      const remapped = remapTarget(rawTarget);
+      if (remapped === rawTarget) return full;
+      return `${prefix}${quote}${remapped}${quote}`;
+    },
+  );
+
+  return output;
+}
+
+/**
  * 合并多个分卷的 MinerU 解析产物
  * @param {Array<{
  *   partIndex: number,
@@ -125,14 +168,18 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
       }
     }
 
-    // 3. 合并 middle.json
+    // 3. 合并 middle.json（同步重写 page 内嵌套图片引用路径）
     if (extracted.middleJsonText) {
       try {
         const parsedMiddle = JSON.parse(extracted.middleJsonText);
         if (parsedMiddle && Array.isArray(parsedMiddle.pdf_info)) {
           for (const pageInfo of parsedMiddle.pdf_info) {
             if (pageInfo && typeof pageInfo === 'object') {
-              const adjustedPage = { ...pageInfo };
+              const remappedPage = remapStringValuesDeep(pageInfo, remapImagePath);
+              const adjustedPage =
+                remappedPage && typeof remappedPage === 'object' && !Array.isArray(remappedPage)
+                  ? { ...remappedPage }
+                  : { ...pageInfo };
               if (typeof adjustedPage.page_idx === 'number') {
                 adjustedPage.page_idx = adjustedPage.page_idx + pageOffset;
               }
@@ -145,14 +192,29 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
       }
     }
 
-    // 4. 合并 markdownText
+    // 4. 合并 markdownText（仅改写 Markdown 图片与 HTML <img src> 中的本地图片路径）
     if (extracted.markdownText) {
-      let md = extracted.markdownText;
-      for (const [oldRel, newRel] of imageMap.entries()) {
-        if (oldRel.startsWith('images/')) {
-          md = md.split(oldRel).join(newRel);
+      const remapMarkdownTarget = (rawTarget) => {
+        const trimmed = rawTarget.trim();
+        if (!trimmed || /^(?:https?:|data:|blob:|file:|mailto:)/i.test(trimmed)) {
+          return rawTarget;
         }
-      }
+        const normalized = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+        if (imageMap.has(normalized)) {
+          const mapped = imageMap.get(normalized);
+          return mapped && !mapped.startsWith('images/') ? `images/${mapped}` : (mapped ?? rawTarget);
+        }
+        if (!IMAGE_FILE_PATTERN.test(normalized)) {
+          return rawTarget;
+        }
+        const base = path.basename(normalized);
+        if (imageMap.has(base)) {
+          return `images/${imageMap.get(base)}`;
+        }
+        return rawTarget;
+      };
+
+      const md = remapMarkdownImagePaths(extracted.markdownText, remapMarkdownTarget);
       markdownSections.push(md.trim());
     }
   }

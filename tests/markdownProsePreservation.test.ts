@@ -42,3 +42,30 @@ test('explicit legacy reconstruction leaves math, existing tables, code and ambi
     assert.equal(reconstructNomenclature(text), text);
   }
 });
+
+test('Batch 1 P0 regex fixes preserve valid math superscripts, control spaces, parentheses, inline code and Chinese temperatures', () => {
+  // 1. Drop Cap 不得误杀数学上标
+  for (const formula of ['$A^{T}$', '$W^{Q}$', '$X^{train}$', '$R^{MAX}$']) {
+    assert.equal(normalizeMarkdownMath(formula), formula, `formula damaged: ${formula}`);
+  }
+  assert.equal(
+    normalizeMarkdownMath('Compute $A^{T} W^{Q}$ on $X^{train}$ with bound $R^{MAX}$.'),
+    'Compute $A^{T} W^{Q}$ on $X^{train}$ with bound $R^{MAX}$.',
+  );
+
+  // 2. 保护含括号/方括号的 \(...\) 与 \[...\] 以及反引号行内代码
+  assert.equal(normalizeMarkdownMath(String.raw`Given \(f(x)=1\) and \[a[0]=1\].`).includes('$f(x)=1$'), true);
+  assert.equal(normalizeMarkdownMath(String.raw`Given \(f(x)=1\) and \[a[0]=1\].`).includes('a[0]=1'), true);
+  assert.equal(normalizeMarkdownMath('Set `foo_bar = 1` and `block_id` directly.'), 'Set `foo_bar = 1` and `block_id` directly.');
+
+  // 3. 多余 $ 归并为 $$ 而非单个 $
+  assert.equal(normalizeMarkdownMath('$$$x$$$'), '$$\nx\n$$');
+
+  // 4. 中文标点后接温度断行合并
+  assert.equal(normalizeMarkdownMath('20\n\u2218\nC，'), '$20^{\\circ}\\mathrm{C}$，');
+  assert.equal(normalizeMarkdownMath('温度为20\n\u2218\nC，保持稳定。'), '温度为$20^{\\circ}\\mathrm{C}$，保持稳定。');
+
+  // 5. 多行数学围栏成对闭合，不被内部其他标记串台
+  const fenced = '```latex\n$$\na = 1\n$$\n```';
+  assert.equal(normalizeMarkdownMath(fenced), '$$\na = 1\n$$');
+});

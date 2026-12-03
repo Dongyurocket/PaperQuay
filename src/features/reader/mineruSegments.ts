@@ -1,5 +1,12 @@
 import type { MineruBlockBase, MineruPage, PositionedMineruBlock } from '../../types/reader.ts';
-import { flattenMineruPages } from '../../services/mineru.ts';
+import {
+  extractMineruHeadingLevel,
+  extractMineruHeadingText,
+  flattenMineruPages,
+  type FlattenMineruPagesState,
+} from '../../services/mineru.ts';
+
+export { extractMineruHeadingLevel };
 
 export const MINERU_PARSE_PAGE_BATCH = 25;
 
@@ -39,20 +46,10 @@ export function sliceMineruPages<T>(pages: readonly T[], start: number, count: n
   return pages.slice(from, from + size);
 }
 
-export function extractMineruHeadingLevel(block: MineruBlockBase): number | null {
-  const content = block.content;
-  if (!content || typeof content !== 'object') {
-    return null;
-  }
-  const raw = (content as Record<string, unknown>).text_level;
-  const level = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
-  if (!Number.isFinite(level) || level <= 0) {
-    return null;
-  }
-  return Math.min(Math.round(level), 6);
-}
-
 export function extractMineruBlockText(block: MineruBlockBase): string {
+  if (block.type === 'title') {
+    return extractMineruHeadingText(block);
+  }
   const content = block.content;
   if (!content) return '';
   if (typeof content === 'string') return content;
@@ -61,7 +58,7 @@ export function extractMineruBlockText(block: MineruBlockBase): string {
     if (typeof raw.text === 'string') return raw.text;
     if (typeof raw.title === 'string') return raw.title;
   }
-  return '';
+  return extractMineruHeadingText(block);
 }
 
 /**
@@ -76,7 +73,7 @@ export function extractMineruOutlineIndex(pages: readonly MineruPage[]): MineruO
     for (let blockIndex = 0; blockIndex < page.length; blockIndex++) {
       const block = page[blockIndex];
       if (!block || block.type !== 'title') continue;
-      const text = extractMineruBlockText(block).trim();
+      const text = extractMineruHeadingText(block);
       if (!text) continue;
       const level = extractMineruHeadingLevel(block);
       items.push({
@@ -128,17 +125,16 @@ export function splitMineruPagesIntoParts(
       done: true,
     });
   } else {
+    const carryState: FlattenMineruPagesState = {
+      lastTextParagraph: null,
+      lastContentfulTable: null,
+    };
     for (let i = 0; i < totalSegments; i++) {
       const startPageIndex = i * safeBatch;
       const pageSlice = pages.slice(startPageIndex, startPageIndex + safeBatch);
-      const flattenedSlice = flattenMineruPages(pageSlice as MineruPage[]);
-      const correctedBlocks = flattenedSlice.map((b) => {
-        const actualPageIndex = startPageIndex + b.pageIndex;
-        return {
-          ...b,
-          pageIndex: actualPageIndex,
-          blockId: `page-${actualPageIndex + 1}-block-${b.blockIndex + 1}`,
-        };
+      const flattenedSlice = flattenMineruPages(pageSlice as MineruPage[], {
+        pageIndexOffset: startPageIndex,
+        state: carryState,
       });
 
       segments.push({
@@ -147,7 +143,7 @@ export function splitMineruPagesIntoParts(
         startPageIndex,
         pageCount: pageSlice.length,
         pages: pageSlice as MineruPage[],
-        blocks: correctedBlocks,
+        blocks: flattenedSlice,
         done: i === totalSegments - 1,
       });
     }

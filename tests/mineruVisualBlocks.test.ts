@@ -269,3 +269,22 @@ test("extractTextFromMineruBlock cleans OCR spaces inside inline equation spans"
   assert.match(text, /c_\{do\}/);
   assert.match(text, /\\sigma_\{tw\}/);
 });
+
+test("adjacent equation_inline nodes stay in the same paragraph separated by a single space", () => {
+  const [block] = parseBlocks({
+    type: "paragraph",
+    content: {
+      paragraph_content: [
+        { type: "text", content: "For variables " },
+        { type: "equation_inline", content: "x_1" },
+        { type: "equation_inline", content: "x_2" },
+        { type: "text", content: " we evaluate the bound." },
+      ],
+    },
+    bbox: [10, 20, 400, 100],
+  });
+
+  const [renderable] = buildRenderableBlocks([block], MINERU_JSON_PATH);
+  assert.equal(renderable.markdown, "For variables $x_1$ $x_2$ we evaluate the bound.");
+  assert.equal(renderable.markdown.includes("\n\n"), false);
+});

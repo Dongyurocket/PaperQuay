@@ -1,5 +1,8 @@
 import type { PositionedMineruBlock } from '../../types/reader.ts';
-import { extractTextFromMineruBlock } from '../../services/mineru.ts';
+import {
+  extractMineruHeadingLevel,
+  extractMineruHeadingText,
+} from '../../services/mineru.ts';
 import type { MineruOutlineIndexItem } from '../reader/mineruSegments.ts';
 
 export type ReaderOutlineSource = 'pdf-outline' | 'mineru-heading';
@@ -87,18 +90,8 @@ export function normalizePdfOutline(nodes: PdfJsOutlineNode[] | null | undefined
 }
 
 function readMineruHeadingLevel(block: PositionedMineruBlock): number | null {
-  const content = block.content;
-  if (!content || typeof content !== 'object') {
-    return null;
-  }
-
-  const raw = (content as Record<string, unknown>).text_level;
-  const level = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : NaN;
-  if (!Number.isFinite(level) || level <= 0) {
-    return null;
-  }
-
-  return Math.min(Math.round(level), MAX_OUTLINE_DEPTH);
+  const level = extractMineruHeadingLevel(block);
+  return level == null ? null : Math.min(level, MAX_OUTLINE_DEPTH);
 }
 
 /**
@@ -165,8 +158,8 @@ export function buildMineruOutline(blocks: PositionedMineruBlock[]): ReaderOutli
       continue;
     }
 
-    const title = extractTextFromMineruBlock(block);
-    if (!title.trim()) {
+    const title = extractMineruHeadingText(block);
+    if (!title) {
       continue;
     }
 

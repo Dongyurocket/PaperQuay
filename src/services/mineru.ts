@@ -303,7 +303,7 @@ function joinPath(basePath: string, ...segments: string[]): string {
 }
 
 function extractTypedContentText(
-  block: PositionedMineruBlock,
+  block: Pick<MineruBlockBase, 'content'>,
   preferredKeys: string[],
   options: { allowFallback?: boolean } = {},
 ): string {
@@ -328,6 +328,62 @@ function extractTypedContentText(
   }
 
   return joinReadableText(collectTextParts(block.content));
+}
+
+/**
+ * 统一提取 MinerU 标题块层级（单一事实源，兼容 v1 `text_level` 与 v2 `content.level`）。
+ */
+export function extractMineruHeadingLevel(block: MineruBlockBase): number | null {
+  if (!block || typeof block !== 'object') {
+    return null;
+  }
+
+  const content = getRecord(block.content);
+  const rawBlock = block as unknown as Record<string, unknown>;
+  const candidates = [content?.text_level, content?.level, rawBlock.text_level, rawBlock.level];
+
+  for (const raw of candidates) {
+    if (raw == null || raw === '') {
+      continue;
+    }
+    const level = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw.trim()) : NaN;
+    if (Number.isFinite(level) && level > 0) {
+      return Math.min(Math.round(level), 6);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 统一提取 MinerU 标题块文本（单一事实源，兼容 v2 `content.title_content[]` 及内嵌公式、v1 `text` / `title`）。
+ */
+export function extractMineruHeadingText(block: MineruBlockBase): string {
+  if (!block || typeof block !== 'object') {
+    return '';
+  }
+
+  const textOverride = (block as Partial<PositionedMineruBlock>).textOverride?.trim();
+  if (textOverride) {
+    return textOverride.replace(/^#{1,6}\s+/, '').replace(/\s+/g, ' ').trim();
+  }
+
+  const preferred = extractTypedContentText(block, ['title_content', 'text', 'title'], {
+    allowFallback: false,
+  });
+  if (preferred.trim()) {
+    return sanitizeFakeSuperscripts(preferred).replace(/\s+/g, ' ').trim();
+  }
+
+  const rawBlock = block as unknown as Record<string, unknown>;
+  for (const fallback of [rawBlock.text, rawBlock.title]) {
+    if (typeof fallback === 'string' && fallback.trim()) {
+      return sanitizeFakeSuperscripts(fallback).replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  const loose = extractTypedContentText(block, ['title_content', 'text', 'title']);
+  return sanitizeFakeSuperscripts(loose).replace(/\s+/g, ' ').trim();
 }
 
 function normalizeRawBlockType(rawType: unknown): string {
@@ -397,10 +453,12 @@ function renderInlineMarkdownContent(input: unknown): string {
       const rendered = renderInlineMarkdownContent(item);
       if (!rendered) continue;
       if (parts.length > 0) {
-        const last = parts[parts.length - 1].trimEnd();
-        // 避免相邻公式定界符相贴合成非法 $$ 导致 KaTeX 报错
-        if (last.endsWith('$') && rendered.trimStart().startsWith('$')) {
-          parts.push('\n\n');
+        const prevTrimmed = parts[parts.length - 1].trimEnd();
+        const nextTrimmed = rendered.trimStart();
+        // 避免相邻公式定界符相贴合成非法 $$：块级公式边界用段落换行，行内公式边界用单空格保持同段
+        if (prevTrimmed.endsWith('$') && nextTrimmed.startsWith('$')) {
+          const isDisplayBoundary = prevTrimmed.endsWith('$$') || nextTrimmed.startsWith('$$');
+          parts.push(isDisplayBoundary ? '\n\n' : ' ');
         }
       }
       parts.push(rendered);
@@ -1253,19 +1311,37 @@ export function parseMineruMarkdownPages(markdownText: string): MineruPage[] {
   return blocks.length > 0 ? [blocks] : [];
 }
 
-export function flattenMineruPages(pages: MineruPage[]): PositionedMineruBlock[] {
-  const blocks = pages.flatMap((page, pageIndex) =>
-    page.map((block, blockIndex) => ({
+export interface FlattenMineruPagesState {
+  lastTextParagraph: PositionedMineruBlock | null;
+  lastContentfulTable: PositionedMineruBlock | null;
+}
+
+export interface FlattenMineruPagesOptions {
+  pageIndexOffset?: number;
+  state?: FlattenMineruPagesState;
+}
+
+export function flattenMineruPages(
+  pages: MineruPage[],
+  options?: FlattenMineruPagesOptions,
+): PositionedMineruBlock[] {
+  const pageIndexOffset =
+    typeof options?.pageIndexOffset === 'number' && Number.isFinite(options.pageIndexOffset)
+      ? Math.max(0, Math.floor(options.pageIndexOffset))
+      : 0;
+  const blocks = pages.flatMap((page, localPageIndex) => {
+    const pageIndex = pageIndexOffset + localPageIndex;
+    return page.map((block, blockIndex) => ({
       ...block,
       blockId: `page-${pageIndex + 1}-block-${blockIndex + 1}`,
       pageIndex,
       blockIndex,
-    })),
-  );
-  let lastTextParagraph: PositionedMineruBlock | null = null;
-  let lastContentfulTable: PositionedMineruBlock | null = null;
+    }));
+  });
+  let lastTextParagraph: PositionedMineruBlock | null = options?.state?.lastTextParagraph ?? null;
+  let lastContentfulTable: PositionedMineruBlock | null = options?.state?.lastContentfulTable ?? null;
 
-  return blocks.map((block) => {
+  const flattened = blocks.map((block) => {
     const blockText = extractTextFromMineruBlock(block).trim();
     const isEmptyParagraphContinuation =
       block.type === 'paragraph' &&
@@ -1308,6 +1384,13 @@ export function flattenMineruPages(pages: MineruPage[]): PositionedMineruBlock[]
 
     return block;
   });
+
+  if (options?.state) {
+    options.state.lastTextParagraph = lastTextParagraph;
+    options.state.lastContentfulTable = lastContentfulTable;
+  }
+
+  return flattened;
 }
 
 export function resolveMineruBlockContentSource(
@@ -1345,9 +1428,7 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
   }
 
   if (block.type === 'title') {
-    return sanitizeFakeSuperscripts(
-      extractTypedContentText(block, ['title_content', 'text', 'title']),
-    );
+    return extractMineruHeadingText(block);
   }
 
   if (block.type === 'equation') {

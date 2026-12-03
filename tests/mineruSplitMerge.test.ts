@@ -312,3 +312,82 @@ test('mergeMineruParseResults remaps nested v2 asset paths in a flat array', asy
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('mergeMineruParseResults remaps middle.json image paths and avoids full.md filename prefix collisions', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-merge-middle-md-'));
+  try {
+    const part1Dir = path.join(tmpDir, 'part1');
+    const finalDir = path.join(tmpDir, 'final');
+
+    await fsp.mkdir(path.join(part1Dir, 'images'), { recursive: true });
+    await fsp.writeFile(path.join(part1Dir, 'images', 'fig1.png'), 'img-1');
+    await fsp.writeFile(path.join(part1Dir, 'images', 'fig1.png.webp'), 'img-1-webp');
+
+    const part1Middle = {
+      pdf_info: [
+        {
+          page_idx: 0,
+          para_blocks: [
+            {
+              type: 'image',
+              blocks: [{ lines: [{ spans: [{ image_path: 'fig1.png' }] }] }],
+            },
+            {
+              type: 'image',
+              blocks: [{ lines: [{ spans: [{ image_path: 'images/fig1.png.webp' }] }] }],
+            },
+          ],
+        },
+      ],
+    };
+
+    const rawMarkdown = [
+      '![first](images/fig1.png)',
+      '![second](images/fig1.png.webp)',
+      '![bare](fig1.png)',
+      '<img src="fig1.png" alt="html-bare" />',
+      '<img src="images/fig1.png.webp" alt="html-prefix" />',
+      '![remote](https://example.com/images/fig1.png)',
+      'Plain text mention images/fig1.png stays intact.',
+    ].join('\n');
+
+    const merged = await mergeMineruParseResults(
+      [
+        {
+          partIndex: 0,
+          pageOffset: 10,
+          pageCount: 1,
+          extracted: {
+            contentJsonText: JSON.stringify([]),
+            middleJsonText: JSON.stringify(part1Middle),
+            markdownText: rawMarkdown,
+            assetRootDir: part1Dir,
+          },
+        },
+      ],
+      finalDir,
+    );
+
+    const mergedMiddle = JSON.parse(merged.middleJsonText as string);
+    assert.equal(mergedMiddle.pdf_info[0].page_idx, 10);
+    assert.equal(
+      mergedMiddle.pdf_info[0].para_blocks[0].blocks[0].lines[0].spans[0].image_path,
+      'part_1_fig1.png',
+    );
+    assert.equal(
+      mergedMiddle.pdf_info[0].para_blocks[1].blocks[0].lines[0].spans[0].image_path,
+      'images/part_1_fig1.png.webp',
+    );
+
+    const md = merged.markdownText ?? '';
+    assert.ok(md.includes('![first](images/part_1_fig1.png)'), md);
+    assert.ok(md.includes('![second](images/part_1_fig1.png.webp)'), md);
+    assert.ok(md.includes('![bare](images/part_1_fig1.png)'), md);
+    assert.ok(md.includes('<img src="images/part_1_fig1.png" alt="html-bare" />'), md);
+    assert.ok(md.includes('<img src="images/part_1_fig1.png.webp" alt="html-prefix" />'), md);
+    assert.ok(md.includes('![remote](https://example.com/images/fig1.png)'), md);
+    assert.ok(md.includes('Plain text mention images/fig1.png stays intact.'), md);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

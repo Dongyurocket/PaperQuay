@@ -129,3 +129,16 @@ test('normalizeRawLatexExpression 清理 MinerU OCR 下标和小数空格噪声�
   );
   assert.equal(normalizeRawLatexExpression('c _ { d o }'), 'c_{do}');
 });
+
+test('normalizeRawLatexExpression and normalizeLatexExpression preserve control spaces and merge broken known commands', () => {
+  // 合法控制空格 \  不得被替换成换行 \\
+  assert.equal(normalizeRawLatexExpression('10\\ kg'), '10\\ kg');
+  assert.equal(normalizeRawLatexExpression('a = 1 \\\\ b = 2'), 'a = 1 \\\\ b = 2');
+  assert.equal(normalizeRawLatexExpression('a = 1 \\\\ \\alpha = 2'), 'a = 1 \\\\ \\alpha = 2');
+
+  // OCR 断开的已知 LaTeX 控制字合并并保留反斜杠（包括大写希腊字母）
+  assert.equal(normalizeRawLatexExpression('\\ Omega + \\ Delta + \\ alpha'), '\\Omega + \\Delta + \\alpha');
+  assert.equal(normalizeRawLatexExpression('\\ sum_{i=1}^{n} x_i'), '\\sum_{i=1}^{n} x_i');
+  assert.equal(normalizeMarkdownMath('where \\ Omega is angular velocity'), 'where $\\Omega$ is angular velocity');
+  assert.equal(normalizeMarkdownMath('$$\n10\\ kg\n$$'), '$$\n10\\ kg\n$$');
+});
