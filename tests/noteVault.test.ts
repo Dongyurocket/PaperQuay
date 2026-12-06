@@ -444,6 +444,22 @@ test('serializeNoteMarkdown：无 paperReference 时保留用户手写的参考�
   assert.match(markdown, /手写条目 A/);
 });
 
+test('Vault Markdown 图片导出后可重建 src、alt 与 title', () => {
+  const imageNote = {
+    contentJson: {
+      type: 'doc',
+      content: [{ type: 'image', attrs: {
+        src: 'data:image/png;base64,AAAA', alt: '论文结构图', title: 'Figure 1',
+      } }],
+    },
+  };
+  const markdown = serializeNoteMarkdown(imageNote, new Map());
+  assert.equal(markdown, '![论文结构图](data:image/png;base64,AAAA "Figure 1")');
+  const { parseMarkdownToTiptap } = require('../src/shared/markdownToTiptap.cjs');
+  const result = parseMarkdownToTiptap(markdown);
+  assert.deepEqual(result.content[0].attrs, imageNote.contentJson.content[0].attrs);
+});
+
 test('serializeNoteMarkdown：中英两份列表并存时只保留一份', () => {
   const papersById = new Map([
     ['p1', { id: 'p1', title: 'Known Paper', authors: [{ name: 'Author' }], year: '2024', publication: 'Journal' }],

@@ -27,6 +27,7 @@ import {
 } from '../pdfPageDomUtils';
 import type { AnnotationEditorTool } from '../PdfViewerToolbar';
 import type { PdfJsDocumentInit } from '../pdfDocumentSource';
+import { getPdfBlockCropDataUrl } from '../pdfBlockCrop';
 import {
   resolveOverlayOriginalPage,
   type BBoxPageSizeSource,
@@ -73,6 +74,7 @@ interface UsePdfBlockOverlayOptions {
   ) => PageSize | null;
   retrySavedScrollRestoreRef: MutableRef<() => void>;
   sourceSignature: string;
+  source: import('../../../types/reader').PdfSource;
   viewerRef: MutableRef<HTMLDivElement | null>;
 }
 
@@ -104,6 +106,7 @@ export function usePdfBlockOverlay({
   resolveOriginalPageForSources,
   retrySavedScrollRestoreRef,
   sourceSignature,
+  source,
   viewerRef,
 }: UsePdfBlockOverlayOptions) {
   const [pageHosts, setPageHosts] = useState<Record<number, PageHostState>>({});
@@ -505,7 +508,7 @@ export function usePdfBlockOverlay({
       const contentBlock = resolveBlockContentSource(block);
       const text = extractTranslatableMarkdownFromMineruBlock(contentBlock).trim();
 
-      if (!text) {
+      if (!text && !['image', 'table'].includes(block.type)) {
         return null;
       }
 
@@ -553,12 +556,26 @@ export function usePdfBlockOverlay({
 
       entries.push({
         id: 'add-block-to-note',
-        label: l('整块加入笔记', 'Add Whole Block to Note'),
+        label: ['image', 'table'].includes(blockContextMenu.block.type)
+          ? l('插入图片到笔记', 'Insert image into note') : l('整块加入笔记', 'Add Whole Block to Note'),
         icon: <FilePlus2 className="h-4 w-4" strokeWidth={1.9} />,
         tone: entries.length > 0 ? 'default' : 'accent',
         disabled: !selection,
-        onSelect: () => {
+        onSelect: async () => {
           if (selection) {
+            if (['image', 'table'].includes(blockContextMenu.block.type) && source) {
+              const src = await getPdfBlockCropDataUrl(source, blockContextMenu.block);
+              if (!src) return;
+              const caption = extractTextFromMineruBlock(blockContextMenu.block).trim() ||
+                l(`第 ${blockContextMenu.block.pageIndex + 1} 页图片`, `Figure on page ${blockContextMenu.block.pageIndex + 1}`);
+              selection.text = caption;
+              selection.image = {
+                src, alt: caption, title: caption, caption,
+                pageIndex: blockContextMenu.block.pageIndex,
+                blockId: blockContextMenu.block.blockId,
+                bbox: blockContextMenu.block.bbox,
+              };
+            }
             onAddBlockToNote(blockContextMenu.block, selection);
           }
         },
@@ -566,7 +583,7 @@ export function usePdfBlockOverlay({
     }
 
     return entries;
-  }, [blockContextMenu, buildBlockSelectionPayload, l, onAddBlockToNote, onAskBlockInQa]);
+  }, [blockContextMenu, buildBlockSelectionPayload, l, onAddBlockToNote, onAskBlockInQa, source]);
 
   useEffect(() => {
     const viewer = viewerRef.current;

@@ -306,7 +306,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
   const handleAddSelectionToNote = useCallback(async (excerptOverride?: SelectedExcerpt) => {
       const excerpt = excerptOverride ?? selectedExcerpt;
 
-      if (!excerpt?.text.trim()) {
+      if (!excerpt?.text.trim() && !excerpt?.image) {
         setStatusMessage(lRef.current('请先在 PDF 或正文中划词', 'Select text in the PDF or document first'));
         return;
       }
@@ -330,7 +330,9 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
 
       setActiveNoteId(targetNote.id);
       setAssistantActivePanel('notes');
-      setPendingNoteAnchorInsert(buildPendingNoteAnchorInsert(targetNote.id, anchor));
+      const request = buildPendingNoteAnchorInsert(targetNote.id, anchor);
+      request.image = excerpt.image;
+      setPendingNoteAnchorInsert(request);
       setStatusMessage(lRef.current('已插入当前笔记，保存后同步定位', 'Inserted into the current note. Save to sync the reference.'));
     }, [
       activeNoteId,
@@ -537,7 +539,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
     }, []);
   const handleAddBlockToNote = useCallback(
       (block: PositionedMineruBlock, selection: TextSelectionPayload) => {
-        const normalizedText = normalizeSelectedText(selection.text);
+        const normalizedText = normalizeSelectedText(selection.text || selection.image?.caption || selection.image?.alt || '');
 
         if (!normalizedText) {
           setStatusMessage(lRef.current('当前结构块没有可引用文本', 'This block has no text to cite.'));
@@ -566,6 +568,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           anchorClientRect: selection.anchorClientRect,
           placement: selection.placement,
           pdfLocation: blockPdfLocation,
+          image: selection.image,
         };
 
         setSelectedExcerpt(nextExcerpt);

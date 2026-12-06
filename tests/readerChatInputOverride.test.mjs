@@ -39,7 +39,7 @@ test('Enter submits the textarea value when the parent draft is stale', async ()
       error: '', hasBlocks: true, selectedExcerpt: null, attachments: [], qaModelPresets: [],
       selectedQaPresetId: '', qaRagEnabled: true, qaAnswerRenderMode: 'markdown',
       qaReasoningEffort: 'auto', screenshotLoading: false, onInputChange: noop,
-      onSubmit: (value) => submitted.push(value), onQaPresetChange: noop,
+      onSubmit: (value, onAccepted) => { submitted.push(value); onAccepted?.(); }, onQaPresetChange: noop,
       onQaRagEnabledChange: noop, onQaAnswerRenderModeChange: noop,
       onQaReasoningEffortChange: noop, onSessionCreate: noop, onSessionSelect: noop,
       onSessionDelete: noop, onAppendSelectedExcerpt: noop, onSelectImageAttachments: noop,
@@ -53,6 +53,7 @@ test('Enter submits the textarea value when the parent draft is stale', async ()
       textarea.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
     assert.deepEqual(submitted, ['new question']);
+    assert.equal(textarea.value, '');
   } finally {
     await act(async () => root.unmount());
     container.remove();

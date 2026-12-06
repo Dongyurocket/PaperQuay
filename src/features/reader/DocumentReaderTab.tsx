@@ -317,7 +317,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           qaReasoningEffort={qaReasoningEffort}
           screenshotLoading={screenshotBusy}
           onQaInputChange={setQaInput}
-          onQaSubmit={(inputOverride?: string) => void handleSubmitQa(inputOverride)}
+          onQaSubmit={handleSubmitQa}
           onQaStop={handleStopQa}
           onQaPresetChange={handleQaPresetChange}
           onQaRagEnabledChange={setQaRagEnabled}

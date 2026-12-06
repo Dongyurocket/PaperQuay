@@ -79,7 +79,9 @@ import {
 } from './noteEditorUtils';
 import { createNoteEditorExtensions } from './editor/extensions';
 import { useNoteEditorDraftPersistence } from './editor/draft';
-import { createImageEditorProps } from './editor/images';
+import { Fragment } from '@tiptap/pm/model';
+import { PAPERQUAY_FIGURE_DRAG_MIME } from './editor/figureDrag';
+import { createImageEditorProps, handleImageTransfer, imageInsertionPoint } from './editor/images';
 import {
   buildEditorContextMenuEntries,
   localizeNoteText,
@@ -771,6 +773,10 @@ export function NoteEditor({
     // 正文首键后 120ms 内切换/卸载时 revision 还没推进，靠这里判断要补建草稿。
     hasPendingContent: () => Boolean(snapshotTrackerRef.current?.hasPending()),
   });
+
+  useEffect(() => {
+    if (editor && !editor.isDestroyed) editor.view.dom.dataset.noteId = note?.id ?? '';
+  }, [editor, note?.id]);
   // flushLiveEditor 的 cleanup 先于 tracker 销毁执行，届时通过这个入口补建草稿。
   draftFlushRef.current = draftPersistence.flushDraft;
 
@@ -786,12 +792,17 @@ export function NoteEditor({
       from: editor.state.selection.from,
       to: editor.state.selection.to,
     };
-    const insertAt = clampDocPosition(editor, currentSelection.to);
+    const rawPos = clampDocPosition(editor, currentSelection.to);
+    const image = pendingAnchorInsert.image;
+    const content = [noteAnchorBlockFromAnchor(pendingAnchorInsert.anchor), paragraphNode()];
+    if (image) content.unshift({ type: 'image', attrs: { ...image } });
+    const insertAt = image ? imageInsertionPoint(editor.state.doc, rawPos,
+      Fragment.from(editor.schema.nodes.image.create({ ...image }))) : rawPos;
 
     editor
       .chain()
       .focus(insertAt)
-      .insertContentAt(insertAt, [noteAnchorBlockFromAnchor(pendingAnchorInsert.anchor), paragraphNode()], {
+      .insertContentAt(insertAt, content, {
         updateSelection: true,
       })
       .run();
@@ -1051,6 +1062,28 @@ export function NoteEditor({
       <div
         ref={editorBodyRef}
         className="pq-note-editor-body min-h-0 flex-1 overflow-y-auto"
+        onDragOverCapture={event => {
+          if (!editor || editor.isDestroyed || editor.view.dragging) return;
+          const data = event.dataTransfer;
+          const imageDrag = data.types.includes(PAPERQUAY_FIGURE_DRAG_MIME) ||
+            data.types.includes('text/uri-list') || data.types.includes('text/html') ||
+            Array.from(data.items).some(item => item.kind === 'file' && item.type.startsWith('image/'));
+          if (!imageDrag) return;
+          event.preventDefault();
+          event.currentTarget.dataset.imageDrag = 'true';
+          data.dropEffect = 'copy';
+        }}
+        onDragLeave={event => {
+          if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
+            delete event.currentTarget.dataset.imageDrag;
+          }
+        }}
+        onDropCapture={event => { delete event.currentTarget.dataset.imageDrag; }}
+        onDrop={event => {
+          if (!editor || editor.isDestroyed || editor.view.dragging || editor.view.dom.contains(event.target as Node)) return;
+          handleImageTransfer(editor.view, event.nativeEvent, event.dataTransfer, editor.state.doc.content.size,
+            () => editorNoteIdRef.current === note?.id);
+        }}
         onContextMenu={handleEditorContextMenu}
         onScroll={() => setEditorContextMenu(null)}
       >

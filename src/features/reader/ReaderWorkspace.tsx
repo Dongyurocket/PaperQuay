@@ -188,7 +188,7 @@ interface ReaderWorkspaceProps {
   screenshotLoading: boolean;
   qaRunningSessionIds?: string[];
   onQaInputChange: (value: string) => void;
-  onQaSubmit: (inputOverride?: string) => void;
+  onQaSubmit: (inputOverride?: string, onAccepted?: () => void) => void;
   onQaStop?: () => void;
   onQaPresetChange: (presetId: string) => void;
   onQaRagEnabledChange: (value: boolean) => void;
@@ -605,6 +605,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   />
                 ) : (
                   <BlockViewer
+                  paperId={currentDocument.itemKey}
+                  workspaceId={currentDocument.workspaceId}
                   blocks={blocks}
                   mineruPath={mineruPath}
                   pdfSource={pdfSource}

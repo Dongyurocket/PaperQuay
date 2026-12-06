@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type ReactNode } from 'react';
 import katex from 'katex';
 import { createAcademicKatexOptions, preprocessLatexForKatex } from '../../utils/katexConfig';
 import {
@@ -1056,6 +1056,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const qaContext = (assistantMessage ? streamEntry?.meta.qaContext : undefined) ?? message.qaContext;
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
+  const editInput = useImeSafeTextareaValue(editDraft, setEditDraft);
   const parsed = useMemo(() => {
     const raw = (
       assistantMessage ? cleanQaAssistantOutput(effectiveContent) : effectiveContent
@@ -1364,8 +1365,26 @@ const ChatMessageRow = memo(function ChatMessageRow({
           {editing ? (
             <div className="w-full min-w-[260px] rounded-2xl border border-[var(--pq-accent-border)] bg-[var(--pq-surface)] p-3 shadow-sm">
               <textarea
-                value={editDraft}
-                onChange={(event) => setEditDraft(event.target.value)}
+                value={editInput.value}
+                onChange={editInput.onChange}
+                onCompositionStart={editInput.onCompositionStart}
+                onCompositionEnd={editInput.onCompositionEnd}
+                onBlur={editInput.onBlur}
+                onKeyDown={(event) => {
+                  if (isImeComposing(event) || editInput.isComposingRef.current) return;
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    editInput.setValue(message.content);
+                    setEditing(false);
+                  }
+                  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !loading) {
+                    event.preventDefault();
+                    const text = event.currentTarget.value.trim();
+                    if (!text) return;
+                    setEditing(false);
+                    onEditAndResendMessage?.(message.id, text);
+                  }
+                }}
                 rows={3}
                 className="w-full resize-y rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2.5 py-2 text-sm leading-6 text-[var(--pq-text)] outline-none focus:border-[var(--pq-accent)]"
                 autoFocus
@@ -1374,7 +1393,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 <button
                   type="button"
                   onClick={() => {
-                    setEditDraft(message.content);
+                    editInput.setValue(message.content);
                     setEditing(false);
                   }}
                   className="rounded-lg border border-[var(--pq-border)] px-2.5 py-1 text-xs text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)]"
@@ -1383,9 +1402,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 </button>
                 <button
                   type="button"
-                  disabled={!editDraft.trim() || loading}
+                  disabled={!editInput.value.trim() || loading}
                   onClick={() => {
-                    const trimmed = editDraft.trim();
+                    const trimmed = editInput.value.trim();
                     if (!trimmed) return;
                     setEditing(false);
                     onEditAndResendMessage?.(message.id, trimmed);
@@ -1436,7 +1455,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               <button
                 type="button"
                 onClick={() => {
-                  setEditDraft(message.content);
+                  editInput.setValue(message.content);
                   setEditing(true);
                 }}
                 className="pq-icon-button h-6 w-6 rounded-lg text-[var(--pq-text-muted)]"
@@ -1807,7 +1826,7 @@ export interface ChatWorkspacePanelProps {
   chatFocusSignal?: number;
   activeNoteTitle?: string | null;
   onInputChange: (value: string) => void;
-  onSubmit: (inputOverride?: string) => void;
+  onSubmit: (inputOverride?: string, onAccepted?: () => void) => void;
   onStop?: () => void;
   onQaPresetChange: (presetId: string) => void;
   onQaRagEnabledChange: (value: boolean) => void;
@@ -2082,6 +2101,7 @@ export function ChatWorkspacePanel({
       }
       if (imageFiles.length === 0) return;
       event.preventDefault();
+      event.stopPropagation();
       const nextAttachments = await filesToChatAttachments(imageFiles);
       if (nextAttachments.length > 0) {
         onAddAttachments(nextAttachments);
@@ -2095,6 +2115,7 @@ export function ChatWorkspacePanel({
       if (!onAddAttachments) return;
       if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) {
         event.preventDefault();
+        event.stopPropagation();
         setDragOverComposer(true);
       }
     },
@@ -2112,6 +2133,7 @@ export function ChatWorkspacePanel({
       const droppedFiles = Array.from(event.dataTransfer?.files ?? []);
       if (droppedFiles.length === 0) return;
       event.preventDefault();
+      event.stopPropagation();
       const nextAttachments = await filesToChatAttachments(droppedFiles);
       if (nextAttachments.length > 0) {
         onAddAttachments(nextAttachments);
@@ -2375,19 +2397,22 @@ export function ChatWorkspacePanel({
     };
   }, [compactActionsOpen]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const textareaElement = textareaRef.current;
 
     if (!textareaElement) {
       return;
     }
 
-    textareaElement.style.height = '0px';
+    if (composerInput.isComposingRef.current) return;
+    const scrollTop = textareaElement.scrollTop;
+    textareaElement.style.height = 'auto';
     textareaElement.style.height = `${Math.min(
       textareaElement.scrollHeight,
       CHAT_COMPOSER_MAX_TEXTAREA_HEIGHT,
     )}px`;
-  }, [composerWidth, composerInput.value]);
+    textareaElement.scrollTop = scrollTop;
+  }, [composerWidth, composerInput.value, composerInput.isComposingRef]);
 
   useEffect(() => {
     if (!historyOpen) {
@@ -2617,7 +2642,7 @@ export function ChatWorkspacePanel({
                         key={tpl.id}
                         type="button"
                         onClick={() => {
-                          onInputChange(tpl.command);
+                          composerInput.setValue(tpl.command);
                           window.requestAnimationFrame(() => textareaRef.current?.focus());
                         }}
                         title={tpl.prompt}
@@ -2635,7 +2660,7 @@ export function ChatWorkspacePanel({
                     <button
                       key={prompt}
                       type="button"
-                      onClick={() => onInputChange(prompt)}
+                      onClick={() => composerInput.setValue(prompt)}
                       className="group/sg flex h-full items-start gap-2.5 rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3.5 py-3 text-left text-sm leading-6 text-[var(--pq-text-muted)] transition hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-text)]"
                     >
                       <Sparkles
@@ -2767,7 +2792,7 @@ export function ChatWorkspacePanel({
                     type="button"
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => {
-                      onInputChange(`${tpl.command} `);
+                      composerInput.setValue(`${tpl.command} `);
                       window.requestAnimationFrame(() => textareaRef.current?.focus());
                     }}
                     className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-[var(--pq-hover)]"
@@ -2791,7 +2816,7 @@ export function ChatWorkspacePanel({
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => {
                       const nextVal = composerInput.value.replace(/(^|\s)@[a-zA-Z0-9]*$/, `$1${item.token} `);
-                      onInputChange(nextVal);
+                      composerInput.setValue(nextVal);
                       window.requestAnimationFrame(() => textareaRef.current?.focus());
                     }}
                     className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-[var(--pq-hover)]"
@@ -2818,7 +2843,7 @@ export function ChatWorkspacePanel({
               onKeyDown={(event) => {
                 if (event.key === 'Tab' && matchingQuickTemplates.length > 0) {
                   event.preventDefault();
-                  onInputChange(`${matchingQuickTemplates[0].command} `);
+                  composerInput.setValue(`${matchingQuickTemplates[0].command} `);
                   return;
                 }
                 if (event.key === 'Enter' && !event.shiftKey) {
@@ -2828,7 +2853,7 @@ export function ChatWorkspacePanel({
 
                   event.preventDefault();
                   if (canSubmit) {
-                    onSubmit(event.currentTarget.value);
+                    onSubmit(event.currentTarget.value, composerInput.clear);
                   }
                 }
               }}
@@ -2964,7 +2989,10 @@ export function ChatWorkspacePanel({
 
               <button
                 type="button"
-                onClick={() => selectedSessionRunning ? onStop?.() : onSubmit(composerInput.value)}
+                onClick={() => {
+                  if (selectedSessionRunning) { onStop?.(); return; }
+                  onSubmit(textareaRef.current?.value ?? composerInput.value, composerInput.clear);
+                }}
                 disabled={selectedSessionRunning ? !onStop : !canSubmit}
                 title={selectedSessionRunning ? l('停止生成', 'Stop generating') : l('发送', 'Send')}
                 aria-label={selectedSessionRunning ? l('停止生成', 'Stop generating') : l('发送', 'Send')}

@@ -19,6 +19,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
@@ -30,6 +31,7 @@ import 'katex/dist/katex.min.css';
 
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { loadMineruAssetDataUrl } from '../../services/assets';
+import { writeFigureDragPayload, type NoteFigure } from '../notes/editor/figureDrag';
 import { renderListMarkdownContent } from '../../services/mineru';
 import type {
   PdfSource,
@@ -517,6 +519,7 @@ function AssetFigure({
   emptyText,
   emptyIcon,
   scale,
+  figure = {},
 }: {
   assetPath?: string;
   assetCacheDir?: string;
@@ -525,6 +528,7 @@ function AssetFigure({
   emptyText: string;
   emptyIcon: ReactNode;
   scale: number;
+  figure?: Omit<NoteFigure, 'src'>;
 }) {
   const l = useLocaleText();
   const figureRef = useRef<HTMLDivElement | null>(null);
@@ -535,6 +539,16 @@ function AssetFigure({
     shouldLoadAsset ? assetReference : undefined,
   );
   const [previewOpen, setPreviewOpen] = useState(false);
+  const dragEndedAtRef = useRef(0);
+  const handleFigureDragStart = (event: ReactDragEvent<HTMLElement>) => {
+    writeFigureDragPayload(event.dataTransfer, {
+      src: dataUrl,
+      alt: label,
+      title: label,
+      caption: label,
+      ...figure,
+    });
+  };
 
   useEffect(() => {
     setShouldLoadAsset(false);
@@ -576,20 +590,20 @@ function AssetFigure({
         className="overflow-hidden rounded-[22px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[0_12px_32px_rgba(15,23,42,0.05)]"
       >
         {dataUrl ? (
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              setPreviewOpen(true);
-            }}
-            className="group relative block w-full overflow-hidden bg-[var(--pq-surface-2)]"
-          >
-            <img src={dataUrl} alt={label} className="max-h-[420px] w-full object-contain" />
-            <span className="pointer-events-none absolute right-3 top-3 inline-flex items-center rounded-full bg-[var(--pq-overlay-strong)] px-2.5 py-1 text-xs text-[var(--pq-accent-button-text)] opacity-0 transition-opacity duration-200 group-hover:opacity-100">
+          <div draggable onDragStart={handleFigureDragStart} onDragEnd={() => { dragEndedAtRef.current = Date.now(); }}
+            className="group relative block w-full overflow-hidden bg-[var(--pq-surface-2)]">
+            <img src={dataUrl} alt={label} draggable={false}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (Date.now() - dragEndedAtRef.current > 120) setPreviewOpen(true);
+              }}
+              className="max-h-[420px] w-full cursor-grab object-contain active:cursor-grabbing" />
+            <button type="button" onClick={event => { event.stopPropagation(); setPreviewOpen(true); }}
+              className="absolute right-3 top-3 inline-flex items-center rounded-full bg-[var(--pq-overlay-strong)] px-2.5 py-1 text-xs text-[var(--pq-accent-button-text)] opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus:opacity-100">
               <Expand className="mr-1.5 h-3.5 w-3.5" strokeWidth={1.9} />
               {l('放大', 'Zoom')}
-            </span>
-          </button>
+            </button>
+          </div>
         ) : (
           <div
             className="flex flex-col items-center justify-center gap-3 bg-[var(--pq-surface-2)] px-4 text-[var(--pq-text-muted)]"
@@ -628,7 +642,7 @@ function AssetFigure({
               </button>
             </div>
             <div className="max-h-[calc(100vh-140px)] overflow-auto bg-[var(--pq-surface-2)] p-4">
-              <img src={dataUrl} alt={label} className="mx-auto h-auto max-w-full object-contain" />
+              <img src={dataUrl} alt={label} draggable onDragStart={handleFigureDragStart} className="mx-auto h-auto max-w-full object-contain" />
             </div>
           </div>
         </Dialog>
@@ -964,6 +978,7 @@ function AlgorithmContentComponent({
 const AlgorithmContent = memo(AlgorithmContentComponent);
 
 function ImageContentComponent({
+  figure,
   assetPath,
   assetCacheDir,
   assetReference,
@@ -974,6 +989,7 @@ function ImageContentComponent({
   showBilingual,
   scale,
 }: {
+  figure: Omit<NoteFigure, 'src'>;
   assetPath?: string;
   assetCacheDir?: string;
   assetReference?: string;
@@ -990,6 +1006,7 @@ function ImageContentComponent({
   return (
     <figure className="m-0 space-y-3">
       <AssetFigure
+        figure={figure}
         assetPath={assetPath}
         assetCacheDir={assetCacheDir}
         assetReference={assetReference}
@@ -1023,16 +1040,25 @@ const ImageContent = memo(ImageContentComponent);
 function BlockPdfCropViewer({
   source,
   block,
+  figure = {},
   onClose,
 }: {
   source: PdfSource;
   block: PositionedMineruBlock;
+  figure?: { paperId?: string; workspaceId?: string };
   scale: number;
   onClose?: () => void;
 }) {
   const l = useLocaleText();
   const { dataUrl, loading, error } = usePdfBlockCrop(source, block, true);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const cropLabel = l(`第 ${block.pageIndex + 1} 页原版切片`, `Page ${block.pageIndex + 1} original crop`);
+  const handleCropDrag = (event: ReactDragEvent<HTMLElement>) => {
+    if (dataUrl) writeFigureDragPayload(event.dataTransfer, {
+      src: dataUrl, alt: cropLabel, caption: cropLabel, ...figure,
+      blockId: block.blockId, pageIndex: block.pageIndex, bbox: block.bbox,
+    });
+  };
 
   return (
     <div className="my-2 rounded-2xl border border-[color-mix(in_srgb,var(--pq-accent)_40%,transparent)] bg-[var(--pq-surface-1)] p-3.5 shadow-sm">
@@ -1090,6 +1116,8 @@ function BlockPdfCropViewer({
           <img
             src={dataUrl}
             alt={l(`第 ${block.pageIndex + 1} 页原版切片`, `Page ${block.pageIndex + 1} original crop`)}
+            draggable
+            onDragStart={handleCropDrag}
             className="max-h-[560px] w-auto max-w-full cursor-zoom-in rounded object-contain"
             onClick={(e) => {
               e.stopPropagation();
@@ -1124,6 +1152,7 @@ function BlockPdfCropViewer({
               <img
                 src={dataUrl}
                 alt={l(`第 ${block.pageIndex + 1} 页原版切片`, `Page ${block.pageIndex + 1} original crop`)}
+                draggable onDragStart={handleCropDrag}
                 className="mx-auto h-auto max-w-full object-contain"
               />
             </div>
@@ -1138,6 +1167,8 @@ const WIDE_BLOCK_TYPES = new Set(['table', 'image', 'code', 'algorithm']);
 
 interface BlockItemProps {
   renderable: RenderableMineruBlock;
+  paperId?: string;
+  workspaceId?: string;
   active: boolean;
   hovered: boolean;
   flashing: boolean;
@@ -1160,6 +1191,8 @@ interface BlockItemProps {
 
 function BlockItemComponent({
   renderable,
+  paperId,
+  workspaceId,
   active,
   hovered,
   flashing,
@@ -1428,6 +1461,7 @@ function BlockItemComponent({
 
       {showPdfCrop && pdfSource && isValidBBox(block.bbox) ? (
         <BlockPdfCropViewer
+          figure={{ paperId, workspaceId }}
           source={pdfSource}
           block={block}
           scale={scale}
@@ -1473,6 +1507,7 @@ function BlockItemComponent({
 
           {block.type === 'image' ? (
             <ImageContent
+              figure={{ paperId, workspaceId, pageIndex: block.pageIndex, blockId: block.blockId, bbox: block.bbox }}
               assetPath={assetPath}
               assetCacheDir={assetCacheDir}
               assetReference={assetReference}
@@ -1552,6 +1587,8 @@ function BlockItemComponent({
 function areBlockItemPropsEqual(previous: BlockItemProps, next: BlockItemProps) {
   return (
     previous.renderable === next.renderable &&
+    previous.paperId === next.paperId &&
+    previous.workspaceId === next.workspaceId &&
     previous.customOverrideMarkdown === next.customOverrideMarkdown &&
     previous.active === next.active &&
     previous.hovered === next.hovered &&

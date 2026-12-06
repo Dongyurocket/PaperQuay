@@ -29,9 +29,9 @@ import { cn } from '../../utils/cn';
 import { focusTextPosition } from './noteEditorBlockUtils.ts';
 import { toggleTaskListAtSelection } from './noteTaskList.ts';
 import { toast } from '../../ui/toast';
+import { insertImageFilesIntoView } from './editor/images';
 import {
   componentBlockNode,
-  insertImageFilesIntoView,
   NOTE_TEMPLATES,
   paragraphNode,
   templateContentForLocale,

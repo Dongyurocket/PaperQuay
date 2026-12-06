@@ -265,6 +265,7 @@ function PdfViewer({
     resolveOriginalPageForSources: lifecycle.resolveOriginalPageForSources,
     retrySavedScrollRestoreRef,
     sourceSignature,
+    source,
     viewerRef,
   });
 

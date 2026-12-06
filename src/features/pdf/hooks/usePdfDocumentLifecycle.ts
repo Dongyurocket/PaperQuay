@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AnnotationEditorType,
+  AnnotationEditorUIManager,
   AnnotationMode,
   GlobalWorkerOptions,
   getDocument,
@@ -29,7 +30,11 @@ import {
   releasePdfLoadingTask,
   suppressPdfLifecycleRejection,
 } from '../pdfViewerUtils';
+import { installPdfJsAnnotationGuard, registerPdfAnnotationUiManager } from '../pdfJsAnnotationGuard';
 import { resolveToolMode } from './usePdfAnnotations';
+
+// PDF.js binds global event handlers in the manager constructor.
+installPdfJsAnnotationGuard(AnnotationEditorUIManager.prototype);
 
 GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.min.mjs',
@@ -150,6 +155,8 @@ export function usePdfDocumentLifecycle({
   // 换源时立即停止使用旧文档页数；缓存页签重新激活时也向父层同步。
   const pageCount = loadedPageCount?.documentInit === documentInit && loadedPageCount.revision === retryRevision
     ? loadedPageCount.count : 0;
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const pageCountRef = useRef(0);
   pageCountRef.current = pageCount;
   useEffect(() => {
@@ -321,6 +328,8 @@ export function usePdfDocumentLifecycle({
     firstPageRenderLoggedRef.current = false;
     perfMark('pdf:document-load-start');
 
+    let unregisterAnnotationGuard: (() => void) | undefined;
+    let handleEditorModeChanged: ((event: { mode: number }) => void) | undefined;
     let eventBus: PdfJsLoose = null;
     let linkService: PdfJsLoose = null;
     let handlePagesInit: (() => void) | null = null;
@@ -363,11 +372,17 @@ export function usePdfDocumentLifecycle({
 
         handleAnnotationEditorUiManager = (event) => {
           annotationEditorReadyRef.current = true;
+          unregisterAnnotationGuard?.();
           annotationEditorUiManagerRef.current = event.uiManager ?? null;
+          if (event.uiManager) {
+            unregisterAnnotationGuard = registerPdfAnnotationUiManager(event.uiManager, {
+              container, isActive: () => activeRef.current,
+            });
+          }
           applyPdfAnnotationToolColors(annotationEditorUiManagerRef.current, annotationColors);
 
           pdfViewer.annotationEditorMode = {
-            mode: resolveToolMode(editorToolRef.current),
+            mode: activeRef.current ? resolveToolMode(editorToolRef.current) : AnnotationEditorType.NONE,
             isFromKeyboard: false,
           };
         };
@@ -426,6 +441,15 @@ export function usePdfDocumentLifecycle({
           }
         };
 
+        handleEditorModeChanged = ({ mode }) => {
+          if (cancelled || mode === AnnotationEditorType.NONE) return;
+          if (!activeRef.current || ![AnnotationEditorType.FREETEXT, AnnotationEditorType.INK, AnnotationEditorType.HIGHLIGHT].includes(mode)) {
+            pdfViewer.annotationEditorMode = { mode: AnnotationEditorType.NONE, isFromKeyboard: false };
+            // The manager can change mode without updating PDFViewer's cached mode.
+            void annotationEditorUiManagerRef.current?.updateMode(AnnotationEditorType.NONE);
+          }
+        };
+        eventBus.on('annotationeditormodechanged', handleEditorModeChanged);
         eventBus.on('annotationeditoruimanager', handleAnnotationEditorUiManager);
         eventBus.on('annotationeditorstateschanged', handleEditorStatesChanged);
         eventBus.on('pagesinit', handlePagesInit);
@@ -469,6 +493,8 @@ export function usePdfDocumentLifecycle({
 
     return () => {
       cancelled = true;
+      unregisterAnnotationGuard?.();
+      if (eventBus && handleEditorModeChanged) eventBus.off('annotationeditormodechanged', handleEditorModeChanged);
       annotationEditorReadyRef.current = false;
       annotationEditorUiManagerRef.current = null;
       eventBusRef.current = null;

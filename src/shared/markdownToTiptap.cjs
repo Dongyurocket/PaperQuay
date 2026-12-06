@@ -115,7 +115,7 @@ function parseMarkdownToTiptap(markdown, options = {}) {
 
   function blocks(input) {
     const result = [];
-    const isSpecial = (line) => /^(?:#{1,6}\s|>\s?|```|~~~|[-*+]\s|\d+\.\s|---\s*$)/.test(line);
+    const isSpecial = (line) => /^(?:!\[|#{1,6}\s|>\s?|```|~~~|[-*+]\s|\d+\.\s|---\s*$)/.test(line);
     for (let i = 0; i < input.length;) {
       const line = input[i];
       if (!line.trim()) { i += 1; continue; }
@@ -131,6 +131,20 @@ function parseMarkdownToTiptap(markdown, options = {}) {
       const blockMath = line.match(/^\$\$\s*(.*?)\s*\$\$\s*$/);
       if (blockMath) {
         result.push({ type: 'blockMath', attrs: { latex: blockMath[1].trim() } });
+        i += 1;
+        continue;
+      }
+      const image = line.trim().match(/^!\[((?:\\.|[^\]\\])*)\]\((?:<([^<>]+)>|([^\s<>]+))(?:\s+"((?:\\.|[^"\\])*)")?\)$/);
+      if (image) {
+        const src = (image[2] || image[3]).trim();
+        const hasControlCharacter = Array.from(src).some(character => character.charCodeAt(0) < 32);
+        const safe = /^(?:data:image\/[\w.+-]+[;,]|https?:\/\/)/i.test(src) ||
+          (src && !/^[a-z][a-z\d+.-]*:|^[/\\]{2}/i.test(src) && !hasControlCharacter);
+        if (safe) result.push({ type: 'image', attrs: {
+          src, alt: image[1].replace(/\\([\\\]])/g, '$1') || null,
+          title: image[4]?.replace(/\\([\\"])/g, '$1') || null,
+        } });
+        else result.push({ type: 'paragraph', content: [{ type: 'text', text: line }] });
         i += 1;
         continue;
       }

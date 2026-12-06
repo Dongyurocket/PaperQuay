@@ -54,7 +54,7 @@ function createDropSubscription(callback) {
   };
 
   const handleDragEnter = (event) => {
-    if (!hasFileDrag(event)) {
+    if (event.defaultPrevented || !hasFileDrag(event)) {
       return;
     }
 
@@ -64,7 +64,7 @@ function createDropSubscription(callback) {
   };
 
   const handleDragOver = (event) => {
-    if (!hasFileDrag(event)) {
+    if (event.defaultPrevented || !hasFileDrag(event)) {
       return;
     }
 
@@ -86,7 +86,11 @@ function createDropSubscription(callback) {
   };
 
   const handleDrop = (event) => {
-    if (!hasFileDrag(event)) {
+    if (event.defaultPrevented && dragDepth > 0) {
+      dragDepth = 0;
+      emit({ type: 'leave', paths: [] });
+    }
+    if (event.defaultPrevented || !hasFileDrag(event)) {
       return;
     }
 

@@ -664,6 +664,7 @@ export type TextSelectionPlacement = "top" | "bottom";
 export type SelectedExcerptOrigin = "text-selection" | "pdf-block";
 
 export interface TextSelectionPayload {
+  image?: import('../features/notes/editor/figureDrag').NoteFigure;
   text: string;
   blockId?: string;
   anchorClientX: number;
@@ -681,6 +682,7 @@ export interface TextSelectionPayload {
 }
 
 export interface SelectedExcerpt {
+  image?: import('../features/notes/editor/figureDrag').NoteFigure;
   text: string;
   source: TextSelectionSource;
   origin?: SelectedExcerptOrigin;

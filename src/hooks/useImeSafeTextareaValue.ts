@@ -24,6 +24,22 @@ export function useImeSafeTextareaValue(
   const [draftValue, setDraftValue] = useState(value);
   const isComposingRef = useRef(false);
   const draftValueRef = useRef(value);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const setValue = useCallback((nextValue: string) => {
+    isComposingRef.current = false;
+    draftValueRef.current = nextValue;
+    setDraftValue(nextValue);
+    onValueChange(nextValue);
+  }, [onValueChange]);
+  const clear = useCallback(() => setValue(''), [setValue]);
+
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      if (isComposingRef.current) setValue(textareaRef.current?.value ?? draftValueRef.current);
+    };
+    window.addEventListener('blur', handleWindowBlur);
+    return () => window.removeEventListener('blur', handleWindowBlur);
+  }, [setValue]);
 
   useEffect(() => {
     if (!isComposingRef.current) {
@@ -34,6 +50,10 @@ export function useImeSafeTextareaValue(
 
   const handleChange = useCallback(
     (event: ChangeEvent<HTMLTextAreaElement>) => {
+      textareaRef.current = event.currentTarget;
+      if ((event.nativeEvent as InputEvent).isComposing === false) {
+        isComposingRef.current = false;
+      }
       const nextValue = event.target.value;
       const previousValue = draftValueRef.current;
       const isDeleting = nextValue.length < previousValue.length;
@@ -76,6 +96,8 @@ export function useImeSafeTextareaValue(
 
   return {
     value: draftValue,
+    setValue,
+    clear,
     isComposingRef,
     onChange: handleChange,
     onCompositionStart: handleCompositionStart,

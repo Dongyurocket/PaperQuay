@@ -360,7 +360,15 @@ export function createNoteEditorExtensions({
     }),
     Highlight.configure({ multicolor: true }),
     Link.configure({ openOnClick: false, autolink: true, linkOnPaste: true }),
-    Image.configure({ allowBase64: true }),
+    Image.extend({
+      addAttributes() {
+        return {
+          ...this.parent?.(),
+          ...Object.fromEntries(['caption', 'paperId', 'workspaceId', 'pageIndex', 'blockId', 'bbox']
+            .map(key => [key, { default: null, rendered: false }])),
+        };
+      },
+    }).configure({ allowBase64: true }),
     EditableTable.configure({ resizable: true, allowTableNodeSelection: false }),
     TableRow,
     TableCell,

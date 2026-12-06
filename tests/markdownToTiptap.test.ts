@@ -87,6 +87,15 @@ test('Markdown 解析器重建表格和块级公式', () => {
   assert.equal(doc.content[1].attrs.latex, 'P = \\rho V^3');
 });
 
+test('Markdown 图片块保留 alt/title 并拒绝危险协议', () => {
+  const doc = parseMarkdownToTiptap('![论文图注](data:image/png;base64,AAAA "Figure title")\n\n![危险](javascript:alert(1))');
+  assert.deepEqual(doc.content[0], {
+    type: 'image',
+    attrs: { src: 'data:image/png;base64,AAAA', alt: '论文图注', title: 'Figure title' },
+  });
+  assert.equal(doc.content[1].type, 'paragraph');
+});
+
 test('英文 References 小节同样映射正文引用', () => {
   const doc = parseMarkdownToTiptap(
     'First fact [1].\n\n## References\n1. Known Paper',

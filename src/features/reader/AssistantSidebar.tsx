@@ -102,7 +102,7 @@ export interface AssistantSidebarCoreProps {
   screenshotLoading?: boolean;
   chatLayoutMode?: 'compact' | 'workspace';
   onQaInputChange: (value: string) => void;
-  onQaSubmit: (inputOverride?: string) => void;
+  onQaSubmit: (inputOverride?: string, onAccepted?: () => void) => void;
   onQaStop?: () => void;
   onQaPresetChange: (presetId: string) => void;
   onQaRagEnabledChange: (value: boolean) => void;

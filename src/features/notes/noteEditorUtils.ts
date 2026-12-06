@@ -1,5 +1,4 @@
 import type { Editor, JSONContent } from '@tiptap/core';
-import type { EditorView } from '@tiptap/pm/view';
 import type { Note, NoteAnchor, NotePageKind } from '../../types/notes';
 import type { UiLanguage } from '../../types/reader';
 import { collectText, noteContentToTiptap } from './notesTiptap.ts';
@@ -1207,79 +1206,4 @@ export function mergeAnchors(baseAnchors: NoteAnchor[], extraAnchors: Iterable<N
   return Array.from(byId.values());
 }
 
-export function isImageFile(file: File): boolean {
-  return file.type.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(file.name);
-}
-
-export function getImageFilesFromDataTransfer(data: DataTransfer | null | undefined): File[] {
-  if (!data) return [];
-
-  const files: File[] = [];
-  const seen = new Set<string>();
-  const addFile = (file: File | null) => {
-    if (!file || !isImageFile(file)) return;
-    const key = `${file.name}:${file.size}:${file.lastModified}:${file.type}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    files.push(file);
-  };
-
-  for (const file of Array.from(data.files ?? [])) addFile(file);
-  for (const item of Array.from(data.items ?? [])) {
-    if (item.kind === 'file') addFile(item.getAsFile());
-  }
-
-  return files;
-}
-
-export function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.addEventListener('load', () => {
-      if (typeof reader.result === 'string') {
-        resolve(reader.result);
-      } else {
-        reject(new Error('Failed to read image'));
-      }
-    });
-    reader.addEventListener('error', () => reject(reader.error ?? new Error('Failed to read image')));
-    reader.readAsDataURL(file);
-  });
-}
-
-export function insertImageFilesIntoView(
-  view: EditorView,
-  files: File[],
-  position?: number | null,
-): boolean {
-  const imageFiles = files.filter(isImageFile);
-  const imageType = view.state.schema.nodes.image;
-  if (!imageType || imageFiles.length === 0) return false;
-
-  void (async () => {
-    view.focus();
-    let insertPos = typeof position === 'number' ? position : null;
-
-    for (const file of imageFiles) {
-      const src = await readFileAsDataUrl(file);
-      const imageNode = imageType.create({
-        src,
-        alt: file.name || 'pasted image',
-        title: file.name || 'pasted image',
-      });
-      const state = view.state;
-      const tr = typeof insertPos === 'number'
-        ? state.tr.insert(Math.max(0, Math.min(insertPos, state.doc.content.size)), imageNode)
-        : state.tr.replaceSelectionWith(imageNode);
-
-      view.dispatch(tr.scrollIntoView());
-      if (typeof insertPos === 'number') {
-        insertPos = Math.min(insertPos + imageNode.nodeSize, view.state.doc.content.size);
-      }
-    }
-  })().catch((error) => {
-    console.error('Failed to insert image into note editor.', error);
-  });
-
-  return true;
-}
+export { getImageFilesFromDataTransfer, isImageFile, readFileAsDataUrl } from './editor/imageFiles.ts';

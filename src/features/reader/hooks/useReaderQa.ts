@@ -1402,6 +1402,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       baseHistoryMessages: DocumentChatMessage[];
       turnAttachments: DocumentChatAttachment[];
       clearComposer: boolean;
+      onAccepted?: () => void;
     }) => {
       const expandedTemplate = expandQuickTemplateCommand(
         params.rawInput,
@@ -1499,6 +1500,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       persistSessionToSqlite(pendingSession, { pruneRemovedMessages: true });
       setSelectedQaSessionId(currentSession.id);
       if (params.clearComposer) {
+        params.onAccepted?.();
         setQaInput('');
         setQaAttachments([]);
         setQaDraftsBySessionId((drafts) => {
@@ -1778,13 +1780,14 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       settings,
       upsertSessionInLocalState,
     ]);
-  const handleSubmitQa = useCallback(async (inputOverride?: string) => {
+  const handleSubmitQa = useCallback(async (inputOverride?: string, onAccepted?: () => void) => {
       const currentSession = activeQaSession ?? createQaSession(localeRef.current);
       await submitQaTurn({
         rawInput: inputOverride ?? qaInput,
         baseHistoryMessages: currentSession.messages,
         turnAttachments: qaAttachments,
         clearComposer: true,
+        onAccepted,
       });
     }, [activeQaSession, localeRef, qaAttachments, qaInput, submitQaTurn]);
   const handleRegenerateQaMessage = useCallback(
@@ -2215,8 +2218,8 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
     return () => window.removeEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleOpenGlobalQa);
   }, [activateExternalGlobalQaSession, isActive]);
   const handleAssistantQaSubmit = useCallback(
-      (inputOverride?: string) => {
-        void handleSubmitQa(inputOverride);
+      (inputOverride?: string, onAccepted?: () => void) => {
+        void handleSubmitQa(inputOverride, onAccepted);
       },
       [handleSubmitQa],
     );

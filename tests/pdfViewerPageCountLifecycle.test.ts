@@ -167,10 +167,13 @@ const bundlePromise = build({
         export const GlobalWorkerOptions = {};
         export const AnnotationMode = {ENABLE_FORMS: 1};
         export const AnnotationEditorType = {NONE: 0, FREETEXT: 3, HIGHLIGHT: 9, INK: 15};
+        export class AnnotationEditorUIManager {}
         export const AnnotationEditorParamsType = {};`,
       'pdfjs-dist/web/pdf_viewer.mjs': `export const EventBus = __pdf.EventBus;
         export const PDFLinkService = __pdf.PDFLinkService;
         export const PDFViewer = __pdf.PDFViewer;`,
+      pdfBlockCrop: `export const getPdfBlockCropDataUrl = async () => null;
+        export const usePdfBlockCrop = () => ({dataUrl: null, loading: false, error: null});`,
       'lucide-react': `export function FilePlus2() {} export function Images() {} export function ListTree() {} export function MessageSquare() {}`,
       uiLanguage: `export const useLocaleText = () => __locale;`,
       useWheelScrollDelegate: `export const useWheelScrollDelegate = () => undefined;`,

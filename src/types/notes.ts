@@ -55,6 +55,7 @@ export interface NoteAnchor {
 }
 
 export interface NoteAnchorInsertRequest {
+  image?: import('../features/notes/editor/figureDrag').NoteFigure;
   requestId: string;
   noteId?: string;
   anchor: NoteAnchor;

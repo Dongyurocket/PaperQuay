@@ -28,6 +28,8 @@ import { useLocaleText } from '../../i18n/uiLanguage';
 import { confirmAction } from '../../ui/confirmHost';
 import { toast } from '../../ui/toast';
 import { IconButton } from '../../ui/button';
+import { loadMineruAssetDataUrl } from '../../services/assets';
+import { getPdfBlockCropDataUrl } from '../pdf/pdfBlockCrop';
 import {
   buildRenderableBlocks,
   extractCaptionFromMineruBlock,
@@ -68,6 +70,8 @@ import {
 } from './blockViewerWindow';
 
 interface BlockViewerProps {
+  paperId?: string;
+  workspaceId?: string;
   blocks: PositionedMineruBlock[];
   mineruPath: string;
   pdfSource?: PdfSource;
@@ -226,6 +230,7 @@ function selectionBelongsToContainer(container: HTMLElement | null) {
 }
 
 function BlockViewer({
+  paperId, workspaceId,
   blocks,
   mineruPath,
   pdfSource,
@@ -798,24 +803,48 @@ function BlockViewer({
 
     if (onAddBlockToNote) {
       const blockText = resolveContextMarkdown(contextMenu.block);
+      const figure = ['image', 'table'].includes(contextMenu.block.type);
 
       entries.push({
         id: 'add-block-to-note',
-        label: l('整块加入笔记', 'Add Whole Block to Note'),
+        label: figure ? l('插入图片到笔记', 'Insert image into note') : l('整块加入笔记', 'Add Whole Block to Note'),
         icon: <FilePlus2 className="h-4 w-4" strokeWidth={1.9} />,
         tone: 'accent',
-        disabled: !blockText,
-        onSelect: () => {
-          if (!blockText) {
+        disabled: !blockText && !figure,
+        onSelect: async () => {
+          if (!blockText && !figure) {
             return;
           }
-
+          const selection = createBlockSelectionPayload(contextMenu.block, blockText, {
+            clientX: contextMenu.x,
+            clientY: contextMenu.y,
+          });
+          if (figure) {
+            try {
+              const renderable = buildRenderableBlocks([contextMenu.block], mineruPath)[0];
+              let src = renderable?.assetCacheDir && renderable.assetReference
+                ? await loadMineruAssetDataUrl(renderable.assetCacheDir, renderable.assetReference)
+                : '';
+              if (!src && pdfSource) src = await getPdfBlockCropDataUrl(pdfSource, contextMenu.block) || '';
+              if (!src) {
+                toast.error(l('无法读取图片资源', 'Unable to load the figure image'));
+                return;
+              }
+              const caption = extractCaptionFromMineruBlock(contextMenu.block) || blockText || l('图片', 'Figure');
+              selection.text = caption;
+              selection.image = {
+                src, alt: caption, title: caption, caption,
+                paperId, workspaceId, pageIndex: contextMenu.block.pageIndex,
+                blockId: contextMenu.block.blockId, bbox: contextMenu.block.bbox,
+              };
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : l('无法读取图片资源', 'Unable to load the figure image'));
+              return;
+            }
+          }
           onAddBlockToNote(
             contextMenu.block,
-            createBlockSelectionPayload(contextMenu.block, blockText, {
-              clientX: contextMenu.x,
-              clientY: contextMenu.y,
-            }),
+            selection,
           );
         },
       });
@@ -892,9 +921,11 @@ function BlockViewer({
     onAddBlockToNote,
     onAskBlockInQa,
     onRetranslateBlock,
+    paperId,
     pdfSource,
     renderableBlocks,
     translationBusy,
+    workspaceId,
   ]);
 
   const emitSelectedText = () => {
@@ -1249,6 +1280,8 @@ function BlockViewer({
                 <BlockItem
                   key={renderable.block.blockId}
                   renderable={renderable}
+                  paperId={paperId}
+                  workspaceId={workspaceId}
                   pdfSource={pdfSource}
                   showPdfCrop={cropBlockIds.has(renderable.block.blockId)}
                   onTogglePdfCrop={() => handleToggleBlockCrop(renderable.block.blockId)}

@@ -470,7 +470,10 @@ function serializeBlock(node, ctx, indent = '') {
     }
     case 'image': {
       const src = cleanString(node.attrs?.src);
-      return src ? `${indent}![image](${src})` : '';
+      const alt = cleanString(node.attrs?.alt).replace(/[\\\]]/g, '\\$&');
+      const title = cleanString(node.attrs?.title).replace(/[\\"]/g, '\\$&');
+      const destination = /\s|[()]/.test(src) ? '<' + src + '>' : src;
+      return src ? `${indent}![${alt}](${destination}${title ? ` "${title}"` : ''})` : '';
     }
     default: {
       // 未知块（table/noteComponentBlock 等）：退化为纯文本，保证内容不丢。

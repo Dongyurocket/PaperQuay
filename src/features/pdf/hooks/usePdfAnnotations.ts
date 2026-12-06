@@ -208,11 +208,6 @@ export function usePdfAnnotations({
 
       uiManager.highlightSelection('paperquay_toolbar');
 
-      pdfViewer.annotationEditorMode = {
-        mode: AnnotationEditorType.NONE,
-        isFromKeyboard: false,
-      };
-      await waitForAnnotationEditorMode(AnnotationEditorType.NONE);
       setBooleanStateIfChanged(setHasLiveTextSelection, false);
     } catch (highlightError) {
       setDocumentError(
@@ -220,6 +215,11 @@ export function usePdfAnnotations({
           ? highlightError.message
           : lRef.current('创建 PDF 高亮失败', 'Failed to create the PDF highlight'),
       );
+    } finally {
+      if (pdfViewerRef.current === pdfViewer && annotationEditorUiManagerRef.current === uiManager) {
+        pdfViewer.annotationEditorMode = { mode: AnnotationEditorType.NONE, isFromKeyboard: false };
+        await uiManager.updateMode(AnnotationEditorType.NONE);
+      }
     }
   }, [
     clearPendingBlockSelect,
@@ -240,7 +240,13 @@ export function usePdfAnnotations({
   }, [annotationColors]);
 
   useEffect(() => {
-    editorToolRef.current = editorTool;
+    editorToolRef.current = active ? editorTool : 'none';
+    if (!active) {
+      annotationEditorUiManagerRef.current?.commitOrRemove?.();
+      annotationEditorUiManagerRef.current?.unselectAll?.();
+      setEditorTool('none');
+      if (annotationEditorReadyRef.current) void annotationEditorUiManagerRef.current?.updateMode(AnnotationEditorType.NONE);
+    }
     const pdfViewer = pdfViewerRef.current;
 
     if (!pdfViewer || !annotationEditorReadyRef.current) {
@@ -248,7 +254,7 @@ export function usePdfAnnotations({
     }
 
     pdfViewer.annotationEditorMode = {
-      mode: resolveToolMode(editorTool),
+      mode: active ? resolveToolMode(editorTool) : AnnotationEditorType.NONE,
       isFromKeyboard: false,
     };
 
@@ -259,7 +265,7 @@ export function usePdfAnnotations({
       onBlockHover(null);
       setBooleanStateIfChanged(setHasLiveTextSelection, false);
     }
-  }, [clearPendingBlockSelect, clearSelectionCommitTimer, editorTool, onBlockHover]);
+  }, [active, clearPendingBlockSelect, clearSelectionCommitTimer, editorTool, onBlockHover]);
 
   useEffect(() => {
     if (!active || !hasSelectedEditor) {
