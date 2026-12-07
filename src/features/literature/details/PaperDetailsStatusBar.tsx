@@ -62,17 +62,31 @@ function StatusChip({
       className={[
         'inline-flex h-7 items-center gap-1.5 rounded-[var(--pq-radius-sm)] border px-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50',
         error
-          ? 'border-[var(--pq-error-bg)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]'
+          ? 'border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-text)] hover:border-[color-mix(in_srgb,var(--pq-danger)_48%,transparent)]'
           : done
-            ? 'border-[var(--pq-success-bg)] bg-[var(--pq-success-bg)] text-[var(--pq-success)]'
+            ? 'border-[color-mix(in_srgb,var(--pq-success)_32%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-text)] hover:border-[color-mix(in_srgb,var(--pq-success)_48%,transparent)]'
             : running
-              ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
-              : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)]',
+              ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-text)]'
+              : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
       ].join(' ')}
     >
-      {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : icon}
-      {label}
-      {done ? <ChevronDown className="h-3 w-3 opacity-65" /> : null}
+      <span
+        aria-hidden="true"
+        className={[
+          'inline-flex shrink-0 items-center',
+          error
+            ? 'text-[var(--pq-danger)]'
+            : done
+              ? 'text-[var(--pq-success)]'
+              : running
+                ? 'text-[var(--pq-accent)]'
+                : 'text-[var(--pq-text-faint)]',
+        ].join(' ')}
+      >
+        {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : icon}
+      </span>
+      <span>{label}</span>
+      {done ? <ChevronDown aria-hidden="true" className="h-3 w-3 text-[var(--pq-text-muted)]" /> : null}
     </button>
   );
 }

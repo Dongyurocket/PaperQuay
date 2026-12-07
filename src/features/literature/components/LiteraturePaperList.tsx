@@ -54,9 +54,9 @@ export type LiteraturePaperListSortDirection = NonNullable<ListPapersRequest['so
 
 /** 小于该行数时保持原样全量渲染，避免小库引入虚拟列表的测量开销。 */
 export const PAPER_LIST_VIRTUALIZE_AFTER = 60;
-const ROW_GAP = 8;
-const DEFAULT_ROW_HEIGHT = 132;
-const COMPACT_ROW_HEIGHT = 84;
+const ROW_GAP = 0;
+const DEFAULT_ROW_HEIGHT = 92;
+const COMPACT_ROW_HEIGHT = 56;
 const VIRTUAL_OVERSCAN = 6;
 /** 焦点跨虚拟窗口时，等目标行挂载的轮询上限（30 帧 / 500ms）。 */
 const FOCUS_POLL_MAX_FRAMES = 30;
@@ -460,8 +460,8 @@ export default function LiteraturePaperList({
     clientY: number,
   ): { paperId: string; placement: 'before' | 'after' } | null => {
     const element = document.elementFromPoint(clientX, clientY);
-    const row = element?.closest<HTMLElement>('[data-paper-row-id]');
-    const paperId = row?.dataset.paperRowId;
+    const row = element?.closest<HTMLElement>('[data-paper-drop-id], [data-paper-row-id]');
+    const paperId = row?.dataset.paperDropId ?? row?.dataset.paperRowId;
 
     if (!row || !paperId) {
       return null;
@@ -890,6 +890,7 @@ export default function LiteraturePaperList({
               role="list"
               aria-label={l('文献列表', 'Paper list')}
               onKeyDown={handleListKeyDown}
+              className="pq-paper-list-stack overflow-hidden rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)] dark:shadow-none"
             >
               {/* 虚拟窗口上下高度占位：role=list 的内容模型只允许 listitem，
                   占位元素用 presentation + aria-hidden 保留高度但不进入可访问树。 */}

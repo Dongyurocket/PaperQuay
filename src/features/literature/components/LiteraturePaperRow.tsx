@@ -1,11 +1,10 @@
 import clsx from 'clsx';
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
-import { Check, GripVertical, Star } from 'lucide-react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react';
+import { Check, ChevronDown, GripVertical, Star } from 'lucide-react';
 import { useAppLocale, useLocaleText } from '../../../i18n/uiLanguage';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import type { LiteraturePaper } from '../../../types/library';
 import type { PdfReadingHeatmap } from '../../../types/reader';
-import { truncateMiddle } from '../../../utils/text';
 import { paperAuthors, paperPdfPath } from '../literatureUi';
 import { buildRagActionItems, type RagPaperAction } from '../ragActions';
 import { resolvePaperTitleDisplay, type PaperTitleDisplayMode } from '../titleDisplay';
@@ -56,6 +55,8 @@ export interface LiteraturePaperRowProps {
   onMeasure: (paperId: string, element: HTMLDivElement) => void;
 }
 
+const MAX_VISIBLE_TAGS = 3;
+
 function handleRowKeyDown(
   event: KeyboardEvent<HTMLDivElement>,
   paper: LiteraturePaper,
@@ -75,6 +76,39 @@ function handleRowKeyDown(
       shiftKey: event.shiftKey,
     });
   }
+}
+
+function StatusPill({
+  label,
+  title,
+  dotClassName,
+  pulse = false,
+  tone = 'neutral',
+}: {
+  label: string;
+  title?: string;
+  dotClassName: string;
+  pulse?: boolean;
+  tone?: 'neutral' | 'danger';
+}) {
+  return (
+    <span
+      data-paper-pill
+      title={title ?? label}
+      className={clsx(
+        'inline-flex h-5 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium leading-none',
+        tone === 'danger'
+          ? 'border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-text)]'
+          : 'border-[var(--pq-border)] bg-transparent text-[var(--pq-text-muted)]',
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={clsx('h-1.5 w-1.5 shrink-0 rounded-full', dotClassName, pulse && 'animate-pulse')}
+      />
+      <span>{label}</span>
+    </span>
+  );
 }
 
 function LiteraturePaperRowImpl({
@@ -127,6 +161,9 @@ function LiteraturePaperRowImpl({
     entries: MenuEntry[];
   } | null>(null);
   const rowRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  const metaId = useId();
 
   const reportMeasure = useCallback(() => {
     const element = rowRef.current;
@@ -147,8 +184,132 @@ function LiteraturePaperRowImpl({
 
   const titleDisplay = resolvePaperTitleDisplay(paper, titleDisplayMode);
   const pdfPath = paperPdfPath(paper, storageDir);
+  const missingPdf = !pdfPath;
+  const checkingMineru = Boolean(status?.checkingMineru);
   const mineruParsed = status?.mineruParsed ?? false;
   const overviewGenerated = status?.overviewGenerated ?? Boolean(paper.aiSummary?.trim());
+  const authorsText = paperAuthors(paper, locale);
+  const hasRealAuthors = paper.authors.length > 0;
+  const publicationText = paper.publication?.trim() ?? '';
+  const yearText = paper.year?.trim() ?? '';
+  const importedDateText = new Date(paper.importedAt).toLocaleDateString(locale);
+  const showLeadingSlot = multiSelectActive || manualSortingEnabled;
+  const showDivider = position < setSize;
+
+  const showRagChip = ragIndexAvailable || ragStatus === 'excluded';
+  const ragActiveIndexing = ragIndexing && ragStatus !== 'excluded';
+  const ragNeedsAttention = ragActiveIndexing || ragStatus === 'failed' || ragStatus === 'stale';
+  const ragChipLabel = ragActiveIndexing
+    ? l('RAG 索引中', 'RAG Indexing')
+    : ragStatus === 'excluded'
+      ? l('已排除', 'Excluded')
+      : ragStatus === 'ready'
+        ? l('RAG 已索引', 'RAG Indexed')
+        : ragStatus === 'stale'
+          ? l('RAG 待更新', 'RAG Stale')
+          : ragStatus === 'failed'
+            ? l('RAG 失败', 'RAG Failed')
+            : ragStatus === 'pending'
+              ? l('RAG 待索引', 'RAG Pending')
+              : l('RAG 未建', 'No RAG');
+  const ragChipTitle = ragActiveIndexing
+    ? l('正在建立 RAG 索引', 'Building RAG index')
+    : ragStatus === 'failed'
+      ? l('RAG 索引失败，点击重试或查看原因', 'RAG indexing failed; click to retry or view the reason')
+      : ragStatus === 'stale'
+        ? l('索引已过期，点击更新', 'Index is outdated; click to update')
+        : ragStatus === 'excluded'
+          ? l('该文献已移出本地知识库，点击管理', 'Excluded from local knowledge base; click to manage')
+          : ragStatus === 'ready'
+            ? l('RAG 已索引，点击管理', 'RAG indexed; click to manage')
+            : ragStatus === 'pending'
+              ? l('RAG 待索引，点击管理', 'RAG pending; click to manage')
+              : l('RAG 未建立，点击管理或建立索引', 'RAG not built; click to manage or build index');
+  const ragDotClass = ragActiveIndexing || ragStatus === 'ready'
+    ? 'bg-[var(--pq-accent)]'
+    : ragStatus === 'failed'
+      ? 'bg-[var(--pq-danger)]'
+      : ragStatus === 'stale'
+        ? 'bg-[var(--pq-warning)]'
+        : 'bg-[var(--pq-text-faint)]';
+  const ragChipToneClass = ragActiveIndexing
+    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]'
+    : ragStatus === 'failed'
+      ? 'border-[color-mix(in_srgb,var(--pq-danger)_34%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-text)]'
+      : ragStatus === 'stale'
+        ? 'border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]'
+        : ragStatus === 'ready' || ragStatus === 'pending'
+          ? 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)] hover:border-[var(--pq-accent-border)] hover:text-[var(--pq-text)]'
+          : 'border-dashed border-[var(--pq-border-strong)] bg-transparent text-[var(--pq-text-faint)] hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text-muted)]';
+
+  const openRagMenu = (anchor: HTMLButtonElement) => {
+    const rect = anchor.getBoundingClientRect();
+    setRagMenu({
+      x: rect.left,
+      y: rect.bottom + 4,
+      anchor,
+      entries: buildRagActionItems({
+        status: ragStatus,
+        ragIndexAvailable,
+        mineruParsed,
+        indexing: ragIndexing,
+        busy: ragIndexRunning,
+      }, l).map((item) => ({
+        id: `rag-${item.id}`,
+        label: item.label,
+        disabled: item.disabled,
+        hint: item.hint ?? (ragIndexRunning ? l('批量索引进行中', 'Batch indexing is running') : undefined),
+        tone: item.action === 'exclude' ? 'danger' as const : undefined,
+        onSelect: () => {
+          setRagMenu(null);
+          onRagAction(paper, item.action);
+        },
+      })),
+    });
+  };
+
+  const renderRagChip = () => (
+    <button
+      type="button"
+      data-paper-rag-chip
+      aria-haspopup="menu"
+      aria-expanded={Boolean(ragMenu)}
+      aria-label={l(`${ragChipLabel}（管理 RAG 索引）`, `${ragChipLabel} (manage RAG index)`)}
+      title={ragChipTitle}
+      onPointerDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.stopPropagation();
+        }
+      }}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openRagMenu(event.currentTarget);
+      }}
+      className={clsx(
+        'relative z-[2] inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border px-1.5 text-[11px] font-medium leading-none transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pq-accent)]',
+        ragChipToneClass,
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={clsx('h-1.5 w-1.5 shrink-0 rounded-full', ragDotClass, ragActiveIndexing && 'animate-pulse')}
+      />
+      <span>{ragChipLabel}</span>
+      <ChevronDown aria-hidden="true" className="h-3 w-3 shrink-0 opacity-65" strokeWidth={2} />
+    </button>
+  );
+
+  const hasStatusStrip = missingPdf || checkingMineru || mineruParsed || overviewGenerated || showRagChip;
+  const visibleTags = paper.tags.slice(0, MAX_VISIBLE_TAGS);
+  const overflowTags = paper.tags.slice(MAX_VISIBLE_TAGS);
+  const hasTags = visibleTags.length > 0;
+  const showFooterStrip = !compact && (hasStatusStrip || hasTags);
+  const titleTooltip = titleDisplay.secondary
+    ? `${titleDisplay.primary} — ${titleDisplay.secondary}`
+    : titleDisplay.primary;
 
   return (
     <div
@@ -157,15 +318,16 @@ function LiteraturePaperRowImpl({
       aria-setsize={setSize}
       aria-posinset={position}
       data-paper-row-index={position - 1}
-      className="pq-paper-row relative mb-2"
+      data-paper-drop-id={paper.id}
+      className={clsx(
+        'pq-paper-row relative',
+        showDivider && 'border-b border-[var(--pq-border)]',
+      )}
     >
       {dropPlacement === 'before' ? (
-        <div className="pointer-events-none absolute -top-1 left-3 right-3 z-10 h-0.5 rounded-full bg-[var(--pq-accent)]" />
+        <div className="pointer-events-none absolute -top-px left-3 right-3 z-10 h-0.5 rounded-full bg-[var(--pq-accent)]" />
       ) : null}
       <div
-        role="button"
-        tabIndex={0}
-        data-paper-row-id={paper.id}
         draggable={false}
         onPointerDown={(event) => onCategoryPointerDown(event, paper)}
         onPointerMove={onCategoryPointerMove}
@@ -179,6 +341,8 @@ function LiteraturePaperRowImpl({
         onContextMenu={(event) => onContextMenu(event, paper)}
         onClick={(event) => {
           if (suppressClick) return;
+          if ((event.target as HTMLElement).closest('button,[role="checkbox"],[data-paper-sort-handle]')) return;
+          triggerRef.current?.focus({ preventScroll: true });
           onSelectPaper(paper.id, {
             ctrlKey: event.ctrlKey,
             metaKey: event.metaKey,
@@ -186,218 +350,291 @@ function LiteraturePaperRowImpl({
           });
         }}
         onDoubleClick={() => onOpenPaper(paper)}
-        onKeyDown={(event) => handleRowKeyDown(event, paper, onOpenPaper, onSelectPaper)}
         className={clsx(
-          'pq-card pq-paper-row-card grid w-full gap-3 px-3 py-3 text-left transition',
-          compact && '!py-1.5',
+          'pq-paper-row-card group relative grid w-full items-start gap-x-3 text-left transition-colors',
+          compact ? 'py-2' : 'py-2.5',
+          showLeadingSlot ? 'pq-paper-row-card--leading pl-2.5 pr-4' : 'px-4',
           showReadingHeatmap && 'pq-paper-row-card--heatmap',
           manualSortingEnabled ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
           active
-            ? 'border-[var(--pq-accent-border-strong)] bg-[var(--pq-accent-soft)] ring-1 ring-[var(--pq-accent-ring)]'
+            ? 'bg-[var(--pq-accent-soft)]'
             : multiSelected
-              ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)]/60'
+              ? 'bg-[color-mix(in_srgb,var(--pq-accent)_7%,transparent)]'
               : dropPlacement
-                ? 'border-[var(--pq-accent-border-strong)] bg-[var(--pq-accent-soft)]'
-                : 'hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-surface-2)]',
-          sortDragging && 'opacity-60 ring-2 ring-[color-mix(in_srgb,var(--pq-accent)_30%,transparent)]',
-          categoryDragging && 'opacity-70 ring-2 ring-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)]',
+                ? 'bg-[var(--pq-accent-soft)]'
+                : 'hover:bg-[var(--pq-hover)]',
+          sortDragging && 'opacity-55',
+          categoryDragging && 'opacity-65',
         )}
       >
-        {multiSelectActive ? (
+        {/* 同级拉伸主触发器：避免 role="button" 包裹复选框 / RAG 按钮触发 axe nested-interactive。 */}
+        <div
+          ref={triggerRef}
+          role="button"
+          tabIndex={0}
+          data-paper-row-id={paper.id}
+          aria-labelledby={titleDisplay.primary ? titleId : undefined}
+          aria-label={titleDisplay.primary ? undefined : l('未命名文献', 'Untitled paper')}
+          aria-describedby={metaId}
+          aria-current={active ? 'true' : undefined}
+          onKeyDown={(event) => handleRowKeyDown(event, paper, onOpenPaper, onSelectPaper)}
+          className="pq-paper-row-trigger absolute inset-0 z-0"
+        />
+
+        {active ? (
           <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-1.5 left-0 z-[2] w-[3px] rounded-r-full bg-[var(--pq-accent)]"
+          />
+        ) : null}
+
+        {multiSelectActive ? (
+          <button
+            type="button"
             role="checkbox"
             aria-checked={multiSelected}
             aria-label={multiSelected ? l('取消选中该文献', 'Deselect this paper') : l('选中该文献', 'Select this paper')}
             title={multiSelected ? l('取消选中', 'Deselect') : l('选中', 'Select')}
+            onPointerDown={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
             onClick={(event) => {
               event.stopPropagation();
               onSelectPaper(paper.id, { ctrlKey: true });
             }}
-            className={clsx(
-              'mt-0.5 flex h-8 w-7 cursor-pointer items-center justify-center rounded-lg border transition',
-              multiSelected
-                ? 'border-[var(--pq-accent-border-strong)] bg-[var(--pq-accent)] text-[var(--pq-accent-button-text)]'
-                : 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-transparent hover:border-[var(--pq-accent-border)]',
-            )}
+            className="relative z-[2] flex h-5 w-6 cursor-pointer items-center justify-center rounded-[5px]"
           >
-            <Check className="h-4 w-4" strokeWidth={2.4} />
-          </span>
-        ) : (
+            <span
+              className={clsx(
+                'flex h-4 w-4 items-center justify-center rounded-[5px] border transition-colors',
+                multiSelected
+                  ? 'border-[var(--pq-accent)] bg-[var(--pq-accent)] text-[var(--pq-accent-button-text)]'
+                  : 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-1)] text-transparent group-hover:border-[var(--pq-accent-border-strong)]',
+              )}
+            >
+              <Check className="h-3 w-3" strokeWidth={2.6} />
+            </span>
+          </button>
+        ) : manualSortingEnabled ? (
           <span
             data-paper-sort-handle
             draggable={false}
-            title={
-              manualSortingEnabled
-                ? l('拖拽排序', 'Drag to reorder')
-                : l('切换到手动排序后可拖拽排序', 'Switch to manual order to drag-sort')
-            }
+            title={l('拖拽排序', 'Drag to reorder')}
+            onDoubleClick={(event) => event.stopPropagation()}
             onPointerDown={(event) => onSortPointerDown(event, paper)}
             onPointerMove={onSortPointerMove}
             onPointerUp={onSortPointerUp}
             onPointerCancel={onSortPointerCancel}
-            className={clsx(
-              'mt-0.5 flex h-8 w-7 items-center justify-center rounded-lg text-[var(--pq-text-faint)] transition',
-              manualSortingEnabled
-                ? 'cursor-grab hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-accent)] active:cursor-grabbing'
-                : 'cursor-not-allowed opacity-45',
-            )}
+            className="relative z-[2] flex h-5 w-6 cursor-grab items-center justify-center rounded-[var(--pq-radius-sm)] text-[var(--pq-text-faint)] opacity-35 transition hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-accent)] group-hover:opacity-90 active:cursor-grabbing"
           >
-            <GripVertical className="h-4 w-4" strokeWidth={1.8} />
+            <GripVertical className="h-3.5 w-3.5" strokeWidth={1.8} />
           </span>
-        )}
-        <span className="min-w-0">
-          <span className="flex min-w-0 items-center gap-2">
+        ) : null}
+
+        <span className="relative z-[1] min-w-0">
+          {/* 第 1 层：主标题（唯一视觉锚点） */}
+          <span className="flex min-w-0 items-center gap-1.5">
             {paper.isFavorite ? (
-              <Star className="h-3.5 w-3.5 shrink-0 text-[var(--pq-warning)] " fill="currentColor" strokeWidth={1.8} />
+              <Star
+                role="img"
+                aria-label={l('已收藏', 'Favorited')}
+                className="h-3.5 w-3.5 shrink-0 text-[var(--pq-warning)]"
+                fill="currentColor"
+                strokeWidth={1.8}
+              />
             ) : null}
-            <span className="block truncate text-sm font-semibold">
+            <span
+              id={titleId}
+              title={titleTooltip}
+              className={clsx(
+                'min-w-0 flex-1 truncate font-semibold leading-5 text-[var(--pq-text)]',
+                compact ? 'text-[13px]' : 'text-sm',
+              )}
+            >
               {titleDisplay.primary}
             </span>
+            {compact && (missingPdf || (showRagChip && ragNeedsAttention) || mineruParsed || overviewGenerated || (showRagChip && ragStatus === 'ready')) ? (
+              <span className="pq-card-badges ml-2 flex shrink-0 items-center gap-2">
+                {missingPdf ? (
+                  <StatusPill
+                    label={l('缺 PDF', 'No PDF')}
+                    title={l('缺少 PDF 附件', 'Missing PDF attachment')}
+                    dotClassName="bg-[var(--pq-danger)]"
+                    tone="danger"
+                  />
+                ) : null}
+                {showRagChip && ragNeedsAttention ? renderRagChip() : null}
+                {mineruParsed ? (
+                  <span
+                    title={l('MinerU 已解析', 'MinerU parsed')}
+                    className="inline-flex items-center gap-1 text-[11px] font-normal leading-5 text-[var(--pq-text-faint)]"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--pq-success)]" />
+                    <span>{l('已解析', 'Parsed')}</span>
+                  </span>
+                ) : null}
+                {showRagChip && ragStatus === 'ready' ? (
+                  <span
+                    title={l('RAG 已索引', 'RAG indexed')}
+                    className="inline-flex items-center gap-1 text-[11px] font-normal leading-5 text-[var(--pq-text-faint)]"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--pq-accent)]" />
+                    <span>RAG</span>
+                  </span>
+                ) : null}
+                {overviewGenerated ? (
+                  <span
+                    title={l('AI 概览已生成', 'AI overview ready')}
+                    className="inline-flex items-center gap-1 text-[11px] font-normal leading-5 text-[var(--pq-text-faint)]"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--pq-info)]" />
+                    <span>{l('概览', 'Overview')}</span>
+                  </span>
+                ) : null}
+              </span>
+            ) : null}
           </span>
-          {titleDisplay.secondary ? (
-            <span className="mt-0.5 block truncate text-xs text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
+
+          {titleDisplay.secondary && !compact ? (
+            <span
+              title={titleDisplay.secondary}
+              className="mt-0.5 block truncate text-xs leading-[18px] text-[var(--pq-text-muted)]"
+            >
               {titleDisplay.secondary}
             </span>
           ) : null}
-          <span className="mt-1 block truncate text-xs text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
-            {paperAuthors(paper, locale)}
-          </span>
-          <span className="pq-card-badges mt-2 flex flex-wrap gap-1.5">
+
+          {/* 第 2 层：次级题录元信息（作者 · 出版物 · 窄屏内联年份） */}
+          <span
+            id={metaId}
+            className={clsx(
+              'flex min-w-0 items-center gap-1.5',
+              compact ? 'mt-0.5 text-[11px] leading-4' : 'mt-1 text-xs leading-[18px]',
+            )}
+          >
             <span
               className={clsx(
-                'rounded-full border px-2 py-0.5 text-[11px] font-semibold',
-                status?.checkingMineru
-                  ? 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-white/[0.06] dark:text-[var(--pq-text-muted)]'
-                  : mineruParsed
-                    ? 'border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-success)] '
-                    : 'border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)] ',
+                'min-w-0 truncate',
+                hasRealAuthors ? 'text-[var(--pq-text-muted)]' : 'text-[var(--pq-text-faint)]',
               )}
             >
-              {status?.checkingMineru
-                ? l('MinerU 检测中', 'Checking MinerU')
-                : mineruParsed
-                  ? l('MinerU 已解析', 'MinerU Parsed')
-                  : l('MinerU 未解析', 'MinerU Not Parsed')}
+              {authorsText}
             </span>
-            {ragIndexAvailable || ragStatus === 'excluded' ? (
-              <button
-                type="button"
-                aria-haspopup="menu"
-                title={
-                  ragIndexing
-                    ? l('正在建立 RAG 索引', 'Building RAG index')
-                    : ragStatus === 'failed'
-                      ? l('RAG 索引失败，点击重试或查看原因', 'RAG indexing failed; click to retry or view the reason')
-                      : ragStatus === 'stale'
-                        ? l('索引已过期，点击更新', 'Index is outdated; click to update')
-                        : ragStatus === 'excluded'
-                        ? l('该文献已移出本地知识库', 'This paper is excluded from the local knowledge base')
-                        : l('管理 RAG 索引', 'Manage RAG index')
-                }
-                onPointerDown={(event) => event.stopPropagation()}
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  setRagMenu({
-                    x: rect.left,
-                    y: rect.bottom + 4,
-                    anchor: event.currentTarget,
-                    entries: buildRagActionItems({
-                      status: ragStatus,
-                      ragIndexAvailable,
-                      mineruParsed,
-                      indexing: ragIndexing,
-                      busy: ragIndexRunning,
-                    }, l).map((item) => ({
-                      id: `rag-${item.id}`,
-                      label: item.label,
-                      disabled: item.disabled,
-                      hint: item.hint ?? (ragIndexRunning ? l('批量索引进行中', 'Batch indexing is running') : undefined),
-                      tone: item.action === 'exclude' ? 'danger' as const : undefined,
-                      onSelect: () => {
-                        setRagMenu(null);
-                        onRagAction(paper, item.action);
-                      },
-                    })),
-                  });
-                }}
-                className={clsx(
-                  'cursor-pointer rounded-full border px-2 py-0.5 text-[11px] font-semibold transition hover:brightness-105 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pq-accent)]',
-                  ragIndexing && ragStatus !== 'excluded'
-                    ? 'border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
-                    : ragStatus === 'ready'
-                      ? 'border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
-                      : ragStatus === 'failed'
-                        ? 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)] '
-                        : ragStatus === 'stale'
-                          ? 'border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)] '
-                          : 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-white/[0.06] dark:text-[var(--pq-text-muted)]',
-                )}
-              >
-                {ragIndexing && ragStatus !== 'excluded'
-                  ? l('RAG 索引中', 'RAG Indexing')
-                  : ragStatus === 'excluded'
-                    ? l('已排除', 'Excluded')
-                    : ragStatus === 'ready'
-                      ? l('RAG 已索引', 'RAG Indexed')
-                      : ragStatus === 'stale'
-                        ? l('RAG 待更新', 'RAG Update Pending')
-                        : ragStatus === 'failed'
-                          ? l('RAG 索引失败', 'RAG Index Failed')
-                          : ragStatus === 'pending'
-                            ? l('RAG 待索引', 'RAG Pending')
-                            : l('RAG 未建立', 'RAG Not Built')}
-              </button>
+            {publicationText ? (
+              <>
+                <span aria-hidden="true" className="shrink-0 text-[var(--pq-text-faint)]">·</span>
+                <span
+                  title={publicationText}
+                  className="max-w-[42%] shrink-0 truncate text-[var(--pq-text-faint)]"
+                >
+                  {publicationText}
+                </span>
+              </>
             ) : null}
-            <span
-              className={clsx(
-                'rounded-full border px-2 py-0.5 text-[11px] font-semibold',
-                overviewGenerated
-                  ? 'border-[color-mix(in_srgb,var(--pq-info)_28%,transparent)] bg-[var(--pq-info-bg)] text-[var(--pq-info)] '
-                  : 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-white/[0.06] dark:text-[var(--pq-text-muted)]',
-              )}
-            >
-              {overviewGenerated
-                ? l('概览已生成', 'Overview Ready')
-                : l('概览未生成', 'No Overview')}
-            </span>
+            {yearText ? (
+              <span className="pq-card-year-inline shrink-0 items-center gap-1.5 tabular-nums text-[var(--pq-text-faint)]">
+                <span aria-hidden="true">·</span>
+                <span>{yearText}</span>
+              </span>
+            ) : null}
           </span>
-          {paper.tags.length > 0 ? (
-            <span className="pq-card-badges mt-2 flex flex-wrap gap-1.5">
-              {paper.tags.slice(0, 3).map((tag) => (
+
+          {/* 第 3 层：按 badge-chip-pill 语义分层的状态与分类单行（无内容时整行折叠） */}
+          {showFooterStrip ? (
+            <span className="pq-card-badges mt-2 flex flex-wrap items-center gap-1.5">
+              {missingPdf ? (
+                <StatusPill
+                  label={l('缺少 PDF', 'Missing PDF')}
+                  title={l('缺少 PDF 附件', 'Missing PDF attachment')}
+                  dotClassName="bg-[var(--pq-danger)]"
+                  tone="danger"
+                />
+              ) : null}
+              {checkingMineru ? (
+                <StatusPill
+                  label={l('检测中', 'Checking')}
+                  title={l('MinerU 检测中', 'Checking MinerU')}
+                  dotClassName="bg-[var(--pq-text-faint)]"
+                  pulse
+                />
+              ) : mineruParsed ? (
+                <StatusPill
+                  label={l('已解析', 'Parsed')}
+                  title={l('MinerU 已解析', 'MinerU parsed')}
+                  dotClassName="bg-[var(--pq-success)]"
+                />
+              ) : null}
+              {overviewGenerated ? (
+                <StatusPill
+                  label={l('概览', 'Overview')}
+                  title={l('AI 概览已生成', 'AI overview ready')}
+                  dotClassName="bg-[var(--pq-info)]"
+                />
+              ) : null}
+              {showRagChip ? renderRagChip() : null}
+              {hasStatusStrip && hasTags ? (
+                <span
+                  aria-hidden="true"
+                  className="mx-0.5 h-3 w-px shrink-0 bg-[var(--pq-border)]"
+                />
+              ) : null}
+              {visibleTags.map((tag) => (
                 <span
                   key={tag.id}
-                  className="rounded-full border border-[color-mix(in_srgb,var(--pq-info)_28%,transparent)] bg-[var(--pq-info-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--pq-info)] "
+                  data-paper-tag
+                  title={tag.name}
+                  className="inline-flex h-5 max-w-[180px] items-center rounded border border-[var(--pq-border-subtle)] bg-[var(--pq-hover)] px-1.5 text-[11px] font-normal leading-none text-[var(--pq-text-muted)]"
                 >
-                  {tag.name}
+                  <span className="truncate">{tag.name}</span>
                 </span>
               ))}
-              {paper.tags.length > 3 ? (
-                <span className="rounded-full bg-[var(--pq-surface-2)] px-2 py-0.5 text-[11px] font-semibold text-[var(--pq-text-muted)] dark:bg-white/[0.06] dark:text-[var(--pq-text-muted)]">
-                  +{paper.tags.length - 3}
+              {overflowTags.length > 0 ? (
+                <span
+                  data-paper-tag-overflow
+                  title={overflowTags.map((tag) => tag.name).join(' · ')}
+                  className="inline-flex h-5 items-center px-1 text-[11px] font-medium leading-none tabular-nums text-[var(--pq-text-faint)]"
+                >
+                  +{overflowTags.length}
                 </span>
               ) : null}
             </span>
           ) : null}
-          <span className="mt-2 block truncate text-[11px] text-[var(--pq-text-faint)] dark:text-[var(--pq-text-faint)]">
-            {pdfPath ? truncateMiddle(pdfPath, 68) : l('缺少 PDF 附件', 'Missing PDF attachment')}
-          </span>
         </span>
+
         {showReadingHeatmap ? (
-          <span className="pq-card-heatmap min-w-0 self-center">
-            <LiteratureReadingHeatmapPreview heatmap={heatmap} />
+          <span
+            className={clsx(
+              'pq-card-heatmap relative z-[1] min-w-0',
+              heatmap && heatmap.totalMs > 0 ? 'self-center' : 'self-start',
+            )}
+          >
+            <LiteratureReadingHeatmapPreview heatmap={heatmap} compact={compact} />
           </span>
         ) : null}
-        <span className="pq-card-year text-sm text-[var(--pq-text-muted)]">
-          {paper.year ?? 'n.d.'}
-        </span>
-        <span className="pq-card-date text-right text-xs text-[var(--pq-text-faint)]">
-          {new Date(paper.importedAt).toLocaleDateString()}
+
+        <span className="pq-card-trailing relative z-[1] min-w-0 text-right tabular-nums">
+          <span
+            title={yearText ? l(`出版年份：${yearText}`, `Year: ${yearText}`) : l('出版年份未知', 'Year unknown')}
+            className={clsx(
+              'pq-card-year block leading-5',
+              yearText
+                ? 'text-xs font-medium text-[var(--pq-text-muted)]'
+                : 'text-[11px] font-normal text-[var(--pq-text-faint)]',
+            )}
+          >
+            {yearText || 'n.d.'}
+          </span>
+          {!compact ? (
+            <span
+              title={l(`导入日期：${importedDateText}`, `Imported: ${importedDateText}`)}
+              className="pq-card-date mt-0.5 block text-[11px] leading-[18px] text-[var(--pq-text-faint)]"
+            >
+              {importedDateText}
+            </span>
+          ) : null}
         </span>
       </div>
       {dropPlacement === 'after' ? (
-        <div className="pointer-events-none absolute -bottom-1 left-3 right-3 z-10 h-0.5 rounded-full bg-[var(--pq-accent)]" />
+        <div className="pointer-events-none absolute -bottom-px left-3 right-3 z-10 h-0.5 rounded-full bg-[var(--pq-accent)]" />
       ) : null}
       {ragMenu ? (
         <Menu

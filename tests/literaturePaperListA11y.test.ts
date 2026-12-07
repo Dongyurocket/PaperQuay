@@ -18,7 +18,7 @@ import { JSDOM } from 'jsdom';
  * - 方向键只移动焦点，不改变选择；Enter/Space 行为保持不变。
  *
  * jsdom 不执行布局：clientHeight 为 0 时组件回退到 600 视口；行高测量为 0，
- * 因此窗口按默认行高 132+8 计算。ResizeObserver 未注入，组件走 undefined 分支。
+ * 因此窗口按默认行高 92 计算。ResizeObserver 未注入，组件走 undefined 分支。
  */
 
 const repoRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -51,13 +51,13 @@ export const useAppLocale = () => 'zh-CN';`,
   useWheelScrollDelegate: `export const useWheelScrollDelegate = () => () => {};`,
   paperHistory: `export const loadPaperHistoryMap = () => ({});
 export const PAPER_READING_HEATMAP_UPDATED_EVENT = 'pq-test:heatmap';`,
-  literatureUi: `export const paperAuthors = () => '';
-export const paperPdfPath = () => '';`,
+  literatureUi: `export const paperAuthors = (paper) => paper?.authors?.length ? paper.authors.map((a) => a.name).join(', ') : '未知作者';
+export const paperPdfPath = (paper) => paper?.attachments?.[0]?.storedPath ?? '';`,
   titleDisplay: `export const resolvePaperTitleDisplay = (paper) => ({ primary: paper.title, secondary: null });`,
   LiteratureReadingHeatmapPreview: `export default function LiteratureReadingHeatmapPreview() { return null; }`,
   LiteratureToolbar: `import React from 'react';
 export default function LiteratureToolbar() { return React.createElement('div', { 'data-toolbar': '' }); }`,
-  'lucide-react': ['BookOpenText', 'Check', 'GripVertical', 'SearchX', 'Star']
+  'lucide-react': ['BookOpenText', 'Check', 'ChevronDown', 'GripVertical', 'SearchX', 'Star']
     .map((name) => `export const ${name} = () => null;`)
     .join('\n'),
 };
@@ -583,4 +583,135 @@ test('ArrowUp, Home and ArrowDown cross virtual windows in both directions', asy
   t.diagnostic(
     `ArrowDown past window ${windowEnd}: mounted [${afterArrowDown[0]}..${afterArrowDown.at(-1)}], scrollTop ${scrollElement.scrollTop}, active ${activeRowId()}`,
   );
+});
+
+test('stacked paper rows separate pill, interactive RAG chip and tag semantics while suppressing default noise', async (t) => {
+  const cleanPaper = {
+    ...paper(0),
+    publication: 'Journal of Fluid Mechanics',
+    authors: [{ id: 'a1', name: 'A. Researcher', givenName: 'A.', familyName: 'Researcher', sortOrder: 0 }],
+    attachments: [{ storedPath: 'C:\\secret\\storage\\clean.pdf' }],
+  };
+  const missingPdfPaper = {
+    ...paper(1),
+    attachments: [],
+  };
+  const richPaper = {
+    ...paper(2),
+    aiSummary: 'Summary text',
+    attachments: [{ storedPath: 'C:\\secret\\storage\\rich.pdf' }],
+    tags: [
+      { id: 't1', name: 'eVTOL', color: null },
+      { id: 't2', name: 'Tiltrotor', color: null },
+      { id: 't3', name: 'Aeroacoustics', color: null },
+      { id: 't4', name: 'FWH', color: null },
+      { id: 't5', name: 'Hover', color: null },
+    ],
+  };
+
+  const selected: string[] = [];
+  const opened: string[] = [];
+  const view = await mountList({
+    ...baseProps([cleanPaper, missingPdfPaper, richPaper]),
+    paperStatuses: {
+      'paper-0': { mineruParsed: false, overviewGenerated: false },
+      'paper-1': { mineruParsed: false, overviewGenerated: false },
+      'paper-2': { mineruParsed: true, overviewGenerated: true },
+    },
+    ragIndexAvailable: true,
+    ragBadgeByDocumentKey: {
+      'paper-0': 'none',
+      'paper-1': 'none',
+      'paper-2': 'ready',
+    },
+    onSelectPaper: (id: string) => selected.push(id),
+    onOpenPaper: (item: any) => opened.push(item.id),
+  });
+  t.after(() => view.unmount());
+
+  // 默认自动排序下不显示无效的拖拽手柄；列表项 1..N-1 有分隔线，末项无分隔线。
+  assert.equal(view.container.querySelectorAll('[data-paper-sort-handle]').length, 0);
+  const items = [...view.container.querySelectorAll('[role="listitem"]')];
+  assert.equal(items[0].className.includes('border-b'), true);
+  assert.equal(items[1].className.includes('border-b'), true);
+  assert.equal(items[2].className.includes('border-b'), false);
+
+  // 未解析且无概览的健康文献不渲染负态大胶囊与原始磁盘路径，但展示期刊名。
+  const cleanItem = items[0];
+  assert.match(cleanItem.textContent ?? '', /Journal of Fluid Mechanics/);
+  assert.doesNotMatch(cleanItem.textContent ?? '', /MinerU 未解析|概览未生成|clean\.pdf/);
+  assert.equal(cleanItem.querySelectorAll('[data-paper-pill]').length, 0);
+
+  // 缺 PDF 附件提升为异常状态 Pill。
+  const missingItem = items[1];
+  assert.deepEqual(
+    [...missingItem.querySelectorAll('[data-paper-pill]')].map((el) => el.textContent),
+    ['缺少 PDF'],
+  );
+
+  // 已解析/概览为只读 Pill，RAG 为可交互菜单 Chip，分类标签为 Tag（最多 3 个 + 溢出计数）。
+  const richItem = items[2];
+  assert.deepEqual(
+    [...richItem.querySelectorAll('[data-paper-pill]')].map((el) => el.textContent),
+    ['已解析', '概览'],
+  );
+  assert.deepEqual(
+    [...richItem.querySelectorAll('[data-paper-tag]')].map((el) => el.textContent),
+    ['eVTOL', 'Tiltrotor', 'Aeroacoustics'],
+  );
+  assert.equal(richItem.querySelector('[data-paper-tag-overflow]')?.textContent, '+2');
+  assert.equal(richItem.querySelector('[data-paper-tag-overflow]')?.getAttribute('title'), 'FWH · Hover');
+
+  const ragChip = richItem.querySelector('[data-paper-rag-chip]') as HTMLButtonElement | null;
+  assert.ok(ragChip, 'RAG 状态应渲染为独立交互按钮');
+  assert.equal(ragChip!.tagName, 'BUTTON');
+  assert.equal(ragChip!.getAttribute('aria-haspopup'), 'menu');
+  assert.equal(ragChip!.getAttribute('aria-expanded'), 'false');
+
+  // 主触发器采用同级覆盖层：不含任何嵌套交互子节点，且通过 aria-labelledby 关联标题。
+  const richTrigger = rowButton(view.container, 'paper-2')!;
+  assert.equal(
+    richTrigger.querySelector('button, a, input, select, textarea, [role="button"], [role="checkbox"], [tabindex]'),
+    null,
+    'role="button" 主触发器不得嵌套任何交互控件',
+  );
+  const labelledBy = richTrigger.getAttribute('aria-labelledby');
+  assert.ok(labelledBy, '主触发器应关联标题 id');
+  assert.equal(dom.window.document.getElementById(labelledBy!)?.textContent, 'Paper 2');
+
+  // 在 RAG 按钮上按 Enter / Space 或双击不得触发行打开或选中。
+  ragChip!.focus();
+  await press(ragChip!, 'Enter');
+  await press(ragChip!, ' ');
+  await act(async () => {
+    ragChip!.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+  });
+  assert.deepEqual(opened, []);
+  assert.deepEqual(selected, []);
+
+  // 点击主触发器与双击主触发器仍可冒泡选中与打开。
+  await act(async () => {
+    richTrigger.click();
+    richTrigger.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+  });
+  assert.deepEqual(selected, ['paper-2']);
+  assert.deepEqual(opened, ['paper-2']);
+
+  // 多选模式下复选框为独立可聚焦 <button role="checkbox">，同样位于主触发器之外。
+  await view.render({
+    ...baseProps([cleanPaper, missingPdfPaper, richPaper]),
+    multiSelectedPaperIds: ['paper-0'],
+    sortBy: 'manual',
+  });
+  assert.equal(view.container.querySelectorAll('[data-paper-sort-handle]').length, 0, '多选态优先显示复选框');
+  const firstCheckbox = view.container.querySelector('[role="listitem"] button[role="checkbox"]');
+  assert.ok(firstCheckbox, '多选复选框应为独立 <button role="checkbox">');
+  assert.equal(rowButton(view.container, 'paper-0')!.contains(firstCheckbox), false);
+
+  // 退出多选并保持手动排序后显示拖拽手柄。
+  await view.render({
+    ...baseProps([cleanPaper, missingPdfPaper, richPaper]),
+    sortBy: 'manual',
+  });
+  assert.equal(view.container.querySelectorAll('[data-paper-sort-handle]').length, 3);
 });
