@@ -1,6 +1,6 @@
 # PaperQuay UI 设计系统
 
-> 适用版本：v0.5.2。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
+> 适用版本：v0.5.6（2026-12-07）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
 
 ## 一、设计令牌
 
@@ -93,6 +93,8 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 | `--pq-table-row-hover-bg` | 行悬停底 | `#f6f9fc` | `#1e293b` |
 | `--pq-scrollbar-thumb` / `-hover` | 滚动条滑块 | 蓝灰 34% / 42% | 白 12% / 20% |
 
+> `.mineru-table-scroll` 与 `.mineru-table` 同时服务于 MinerU 原始 HTML 表格、纯译文/双语结构化译文表以及 `MarkdownContentComponent` 中的 GFM Markdown 表格；`.mineru-table table` 字号为 `0.93em`，随阅读器缩放联动。
+
 ### 1.7 焦点环与 kicker 对比度
 
 - `.pq-input` 的 3px 实心 accent 焦点环与全局 `:focus-visible` 的 2px outline 对相邻表面均 ≥3:1：浅色最低 5.02:1（`#0f766e` 对 `--pq-bg-secondary`；白底 5.47:1），深色最低 8.13:1。
@@ -169,6 +171,21 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 - 工具栏**不换行**：按容器宽度分配可见项，放不下的低频操作进入 `⋯` 溢出菜单（`Menu`）。
 - 文档信息、统计和状态提示放进 `ⓘ` 的 `title` / `aria-label`，不额外占一行。
 - 阅读器沉浸模式由命令 `reader.toggle-immersive`（`Ctrl/Cmd+Shift+F`）切换，隐藏顶栏与工具行，`Esc` 退出。
+
+### 2.7 设置窗口公共原语（`src/app/settings/settingsPrimitives.tsx`）
+
+`AppSettingsWindow` 与 `ReaderPreferencesWindow` 共用同一套壳层与三层表单层次（画布分组标题 + `--pq-surface-1` 卡片 + `divide-y` 细分隔线，禁止三层卡片嵌套阴影）：
+
+| 原语 | 用途 |
+| --- | --- |
+| `SettingsSidebarNav` | `w-56` 分组单行侧栏导航（阅读器设置分为「常规与文库 / 解析与 AI / 数据与系统」三组共 10 项） |
+| `SettingsSectionHeader` | 主标题优先顶栏 + `Button` 关闭控件 |
+| `SettingsGroup` / `SettingsField` | 分组卡片容器（`--pq-radius-md` + `--pq-shadow-soft`）与字段包装 |
+| `SettingsRow` | 支持 `inline` 左右对照与 `stacked` 堆叠布局 |
+| `SettingsOptionGroup` | 单选模式切换（`role="radiogroup"` / `role="radio"` + 双主题高对比度指示点，复用于概览/问答/RAG 与 MCP 启动模式） |
+| `ToggleRow` | 开关行（`role="switch"` / `aria-checked`，支持 `embedded` 嵌入行模式） |
+| `SettingsInput` / `SettingsSelect` / `SettingsTextarea` | 统一复用 `.pq-input`、`8px` 圆角与高对比度焦点环 |
+| `BatchProgressCard` | 批量任务进度展示卡 |
 
 ## 三、字号与间距
 

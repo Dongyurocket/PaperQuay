@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security fixes go to the latest `main` branch and the latest published release (currently the 0.4.x line).
+Security fixes go to the latest `main` branch and the latest published release (currently the 0.5.x line).
 
 Since 0.4.24, official releases cover Windows x64 only. Builds for macOS, Linux or other platforms are self-built from source and are not maintained or tested by the maintainer.
 
@@ -23,10 +23,11 @@ If you find a vulnerability, contact the maintainer privately through GitHub or 
 The most important areas for PaperQuay are:
 
 - Local file access and PDF import handling.
-- API key storage and model endpoint configuration.
+- API key storage, model endpoint configuration, and encrypted `.pqbackup` archive handling.
+- HTML / Markdown sanitization (MinerU table rendering, sandboxed Q&A HTML preview, and note image URI validation).
 - Zotero database import and local SQLite data handling.
 - Release artifacts and installer integrity.
-- Agent tool calls that can modify paper metadata, tags, collections, or files.
+- Agent tool calls (MCP) that can modify paper metadata, tags, collections, notes, or files.
 
 ## Local Data Notice
 

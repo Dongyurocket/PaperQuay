@@ -1,7 +1,7 @@
 # PaperQuay MCP 检索准确度、文本质量与零摩擦接入修复计划
 
 - 日期：2026-12-04（2026-12-04 按 `v0.5.2` 修订；**2026-12-07 按 `v0.5.5` / `4caddff` 基线对齐并实施完成**）
-- 状态：**代码已实施（Batch 1–3 与 F11 全部落地并 FF 合并本地 `main`，未推送；`lint` / `build` / `mcp:bundle` / `test` / `mcp:doctor` 全绿；待执行 `npm run skills:sync`、Windows 打包实机验收与发版确认）**
+- 状态：**已实施并随 `v0.5.6`（`af4b687`）合并发布（Batch 1 `96aa90a`、Batch 2 `2297a5b`、Batch 3 `67ab4c8` 与 F11 全部落地）；待按需执行外部目录 `npm run skills:sync` 与 Windows 安装包实机抽检**
 - 变更记录：[2026-12-07 MCP 检索准确度、文本规范化与零摩擦接入修复落地](../changes/2026-12-07-mcp-retrieval-fidelity-and-integration-remediation.md)
 - 代码基线：`main` `4caddff`（`v0.5.5` + 识别清洗优化 Batch 1–4；原复盘基于 `a34f932` / `v0.5.1` 及 `0ea9162` / `v0.5.2`）
 - 关联文档（新增）：

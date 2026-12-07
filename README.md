@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.5.1-2563eb?style=flat-square" alt="Version v0.5.1">
+  <img src="https://img.shields.io/badge/version-v0.5.6-2563eb?style=flat-square" alt="Version v0.5.6">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,12 +57,13 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
-- **v0.5.1**：MinerU 解析链路、数学/表格保真、学术级排版与 MCP/Skills 全面升级。修正 MinerU API v4 请求体契约、轮询退避重试与分卷合并路径重写，清零 Drop Cap、控制空格与温度等多处公式/正文正则误杀，统一 `content_list_v2` 标题层级并修复跨 25 页分段断链；全仓库 6+ 处统一接入 KaTeX 学术宏与优雅降级（带原 PDF 切片/AI 重析与复制 LaTeX），HTML 表格支持单元格/表注 KaTeX 渲染与「渲染表格 / 原表截图 / 上下对照」一键切换，收口 `htmlTableToMarkdown` 并保真 H1–H4、`code`、`algorithm` 与有序列表；阅读器升级 AAA 正文主色、无衬线/衬线字体一键切换、76ch 行宽、学术三线表、零位移悬浮操作胶囊、删块/隐藏页眉不回顶、`pdfBlockCrop` 局部高倍直渲与跨页逻辑续段（RAG 升级 `mineru-chunks-v5`），开放全局与单篇 MinerU 模型/语言/OCR 参数及官方云端 200 页/200 MB 分卷；为 35 个 MCP 工具补齐标准 `annotations` 与 `2025-03-26` 协议协商，修复 `skills:check` 版本漏检并升级 `mcp:doctor` 多客户端配置自检。
-- **v0.5.0**：里程碑版本，涵盖五批核心升级与底层加固。RAG 升级中文与长表保结构分块、停用词与短词精确兜底、余弦 `vec0` 与单篇多样性配额、多轮追问条件 Query 改写及笔记批量 KNN + BM25；引入统一 Prompt 注册表、`[S1]` 引用徽章与悬停预览、流式思考过程折叠、消息重试/编辑/删除、贴图与图表公式块一键提问、`@page/@refs/@notes/@annotations` 指令与 `/` 快捷模板；侧边问答迁入 SQLite 主库支持跨文献全局会话、跨会话搜索与 `.pqbackup` 备份重映射；知识图谱清零 8 项交互与数据 Bug，重构章节加权文档向量、自适应 ABTT 互近邻与全量本地互引，新增 Louvain 主题社区发现、多维分面筛选、社区一键跨文献问答/生成阅读清单，以及第 35 个 MCP 工具 `get_paper_graph_neighbors`；同步修复多文献归属混乱、分阶段重建权限绕过、LLM 参数丢失、SSE 断帧及后台标签页回答丢失等 P0 缺陷。
-- **v0.4.46**：MCP 工具扩展至 34 个（新增文库总览、单篇精读上下文、大纲、参考文献、引用导出与 PDF 批注读取），并将 5 个配套 Skills 收敛为仓库单一事实源。
-- **v0.4.45**：新增 MinerU 识别结果手动编辑与多余块隐藏，解析编辑层持久化保存并统一生效至正文、目录、翻译、摘要、问答与 RAG 索引。
-- **v0.4.44**：修复 AI 重解析区块后译文不同步的问题，译文缓存升级 v2 按块校验源文本指纹。
-- **v0.4.43**：修复知识图谱全量布局退化为 45° 共线的问题（全量启用 `fcose` 谱初始化，增量保持就近落位）。
+- **v0.5.6**：整合两轮深度治理——**识别结果规则清洗与正则化优化**与 **MCP 检索准确度、文本规范化及零摩擦接入修复**。公式清洗收窄控制词白名单并保护尾随 `\ }` 与旧字体外层 `{}`，扩充 `\mathbfit`/`\textdegree`/`\textmu`/`\framebox`/`\eqref`/`\ref` 宏，多 `\tag` 独立公式转为行内编号，用递归嵌套环境栈重写 `\left`/`\right` 配平（197 篇真实论文 118,391 条公式严格失败 `231 → 85`，自伤回归 `40 → 0`）；修复表格公式内 `<`/`>` 截断（`27 → 0`）与非幂等块（`8 → 0`）；新增零 `require` 共享模块 `src/shared/typographyNormalize.cjs` 做双层排版归一（`rag_chunks_fts` 独立内容表对称折叠数学字母）、手改/AI 重析块跳过 OCR 启发式清洗、过滤 `page_aside_text` 边栏水印并同时保留图片图注与图脚注；MCP 统一三路关联笔记统计并新增严格只读 `notes_fts` 健康检查、`read_paper_content` 默认 `sourceType: "auto"` 单源去重与长文分页、跨工具双标 `pageIndex`/`pageNumber`、未声明参数软告警（`ignoredParameters`）、大纲 FNV-1a-64 指纹校验、`mineru-chunks-v6` / `summary-prompt-v6`（保留原文内部数值矛盾）、`bundle-manifest.json` `schemaVersion: 2`（含全源码图哈希）与免 `env` 启动器（`paperquay-mcp.cmd` / `paperquay-mcp.sh`）。
+- **v0.5.5**：修复阅读器侧边问答输入偶发锁死并完善文献图片入笔记流程。为 PDF.js 批注管理器全局键盘/剪贴板/拖放监听加装作用域守卫（后台标签复位批注模式、防拖图误入印章模式），加固 IME 输入法组合态与草稿同步；支持从结构块与原 PDF 切片携带图注和来源信息拖拽或经菜单快捷插入笔记（含尺寸体积优化与 Vault Markdown 图片 `src`/`alt`/`title` 安全往返）。
+- **v0.5.4**：实现结构化 HTML 表格槽位级保排版全文翻译。直接抽取叶子单元格并跳过纯数字/纯单位/纯公式与符号，完整保留 `rowspan`/`colspan`、多级表头、粗斜体、`<br>` 与公式；取消 32 行大表截断并按子批次独立调度；纯译文、双语及手改/历史 Markdown 表格均以学术三线表与横向滚动容器渲染。
+- **v0.5.3**：重构 MinerU 假 `<sub>`/`<sup>` 两层清洗并系统收敛全仓正则边界，清除 PDF 基线抖动碎上下标及首字下沉、粘连 LaTeX、行内裸公式包裹与列表拆行中的过激误伤。
+- **v0.5.2**：重构应用级与阅读器设置窗口的分组排版、三层表单层次与无障碍语义（统一 `w-56` 分组侧栏、10 个分区按「常规与文库 / 解析与 AI / 数据与系统」三组重排，补齐 `role="switch"` 与 `radiogroup` 原语，消除三层嵌套阴影并补全 AI 模型分区中文文案）。
+- **v0.5.1**：MinerU API v4 契约与分卷健壮性升级、全仓库统一 KaTeX 学术宏与优雅降级、HTML 表格单元格/表注 KaTeX 与视图切换、学术级排版（WCAG AAA 主色、无衬线/衬线切换、`76ch` 行宽、三线表、零位移悬浮操作胶囊）、局部高倍 `pdfBlockCrop`、跨页逻辑续段，以及 35 个 MCP 工具标准 `annotations` 与 `2025-03-26` 协议协商。
+- **v0.5.0**：RAG v2（中文与长表保结构分块、余弦 `vec0`、短词 `exact` 通道、多轮条件 Query 改写）、统一 Prompt 注册表与侧边会话 UX 升级、SQLite 问答会话持久化与跨文献全局会话、知识图谱 v2（章节加权文档向量、自适应 ABTT 互近邻、全量互引、Louvain 主题社区）及第 35 个 MCP 工具 `get_paper_graph_neighbors`。
 
 完整记录见 [CHANGELOG.md](./CHANGELOG.md)，安装包见 [Releases](https://github.com/Dongyurocket/PaperQuay/releases)。
 
@@ -76,16 +77,16 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 | 元数据 | 按 DOI 或标题查询 OpenAlex，Crossref 兜底；中文论文未命中时由模型提取首页信息；支持作者单位、ORCID、论文语言、引用键和 BibTeX 导出 |
 | 分类与标签 | 多级分类、拖拽排序、标签、收藏 |
 | 文档解析 | MinerU API v4 解析与自建本地端点支持；全局与单篇可配模型版本（`vlm`/`pipeline`）、语言与强制 OCR；多 Key 受控并发与轮询退避重试；官方云端 200 页/200 MB 自动分卷合并、解析缓存自愈 |
-| 阅读器 | PDF 与结构块联动、批注、阅读热力、长文档窗口化与零位移悬浮操作胶囊；无衬线/衬线学术排版、76ch 行宽、三线表与单元格 KaTeX（支持渲染/截图/对照切换）、全仓库统一 KaTeX 学术宏与复制 LaTeX、`code`/`algorithm`/H1–H4 保真、局部高倍 PDF 切片、跨页逻辑续段、单块 AI 重析与识别结果手动编辑/隐藏 |
-| 翻译 | 全文翻译与块级指纹缓存（跨页续段不断批、结构化表格翻译）、划词翻译、批量翻译标题、独立标题翻译；支持术语表、领域风格规则、RPM 限速、中文文献跳过及附加译版 PDF |
-| 论文概览 | 按背景、问题、方法、实验、发现、结论和局限分节保存，上下文预算自适应裁剪，打开即读缓存 |
-| 阅读器问答 | SQLite 持久化与跨文献全局会话、跨会话搜索；基于本地 RAG（当前文献/选定文献/全库）与多轮条件 Query 改写；`[S1]` 引用悬停预览与跨文献新标签跳转、流式思考折叠、重试/编辑/删除、`Ctrl+V` 贴图与图表公式块一键提问、`@page/@refs/@notes/@annotations` 与 `/` 快捷模板、HTML 沙盒公式定位及存为/追加笔记 |
-| 笔记 | Tiptap 富文本；8 种页面类型和 11 个模板；双链、标签、文献引用、摘录卡、引用样式、笔记图谱、Obsidian 兼容 vault 及 BM25 + 批量 KNN 混合检索 |
-| 本地 RAG | 向量 KNN（余弦距离）+ FTS5 + 短词精确兜底 + RRF 混合检索；`mineru-chunks-v5` 中文/长表保结构与跨页逻辑续段合并分块、单篇多样性配额；文献级状态筛选、选中批量建立/更新/重试与自动重试 |
+| 阅读器 | PDF 与结构块联动、批注、阅读热力、长文档窗口化与零位移悬浮操作胶囊；无衬线/衬线学术排版、76ch 行宽、三线表与单元格 KaTeX（支持渲染/截图/对照切换）、全仓库统一 KaTeX 学术宏（含多 `\tag` 降级与嵌套 `\left`/`\right` 配平）与复制 LaTeX；假 `<sub>`/`<sup>` 与双层排版归一、过滤 `page_aside_text` 并保留图注与图脚注、`code`/`algorithm`/H1–H4 保真、局部高倍 PDF 切片、跨页逻辑续段、单块 AI 重析与手改保护（跳过二次 OCR 启发式清洗），支持结构块/PDF 切片拖入笔记 |
+| 翻译 | 全文翻译与块级指纹缓存（跨页续段不断批）；结构化 HTML 表格槽位级保排版翻译（保留 `rowspan`/`colspan`/多级表头/公式，取消 32 行大表截断按子批次隔离调度，纯数值表 0 请求保留，纯译文/双语三线表渲染与 `<`/`>` 防截断）；划词翻译、批量/独立标题翻译；支持术语表、领域风格规则、RPM 限速、中文文献跳过及附加译版 PDF |
+| 论文概览 | 按背景、问题、方法、实验、发现、结论和局限分节保存，上下文预算自适应裁剪，保留原文内部数值矛盾（`summary-prompt-v6`），打开即读缓存 |
+| 阅读器问答 | SQLite 持久化与跨文献全局会话、跨会话搜索；PDF.js 批注全局事件隔离与 IME 安全输入；基于本地 RAG（当前文献/选定文献/全库）与多轮条件 Query 改写；`[S1]` 引用悬停预览与跨文献新标签跳转、流式思考折叠、重试/编辑/删除、`Ctrl+V` 贴图与图表公式块一键提问、`@page/@refs/@notes/@annotations` 与 `/` 快捷模板、HTML 沙盒公式定位及存为/追加笔记 |
+| 笔记 | Tiptap 富文本；8 种页面类型和 11 个模板；双链、标签、文献引用、摘录卡、引用样式、笔记图谱、支持从文献拖拽/菜单插入带图注图片、Obsidian 兼容 vault（含图片安全往返）及 BM25 + 批量 KNN 混合检索 |
+| 本地 RAG | 向量 KNN（余弦距离）+ FTS5 独立内容表（数学字母对称折叠）+ 短词精确兜底 + RRF 混合检索；`mineru-chunks-v6` 中文/长表保结构、过滤 `page_aside_text`、跨页逻辑续段合并与词边界重叠分块、单篇多样性配额；文献级状态筛选、选中批量建立/更新/重试与自动重试 |
 | 知识图谱 | 文献、笔记、标签、分类和引用节点；章节加权文档向量与自适应 ABTT 互近邻语义边（带桥接保护与可解释性）；全量本地互引、Louvain 主题社区发现、多维分面筛选、笔记体检联动、BFS 同心局部径向布局、LOD 与社区一键跨文献问答/生成阅读清单 |
 | Zotero | 读取 `zotero.sqlite` 临时副本，不改原库；支持全量导入或按分类、条件检索后选择性同步 |
-| 备份 | 密码保护的 `.pqbackup` 单文件导出与导入；完整包含 SQLite 问答会话、解析编辑层、缓存与跨机路径自动重映射，导入后重启替换并保留回滚点 |
-| 其他 | 浅色 / 深色主题、命令面板（`Ctrl+K`）、应用内更新检查 |
+| 备份 | 密码保护的 `.pqbackup` 单文件导出与导入（完整迁移 / 日常备份 / 自定义）；完整包含 SQLite 问答会话、解析编辑层、缓存与跨机路径自动重映射，导入后重启替换并保留回滚点 |
+| 其他 | 浅色 / 深色主题、分组设置窗口（常规与文库 / 解析与 AI / 数据与系统）、命令面板（`Ctrl+K`）、应用内更新检查 |
 
 操作步骤见[用户手册](./docs/USER_MANUAL.zh-CN.md)。
 
@@ -145,9 +146,9 @@ PaperQuay 内置 MCP stdio 服务，支持 `2025-03-26` / `2024-11-05` 协议协
 
 桌面应用运行时，写工具默认拒绝写入。需要并行写入时传 `allowWhileAppRunning: true`，并携带读取到的版本；版本冲突会返回 `PAPER_CONFLICT`、`CATEGORY_CONFLICT` 或 `NOTE_CONFLICT`。
 
-`PAPERQUAY_MCP_WRITE=off` 可全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 可禁用向量检索的网络请求。
+`PAPERQUAY_MCP_WRITE=off` 可全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 可禁用向量检索的网络请求。大纲、概览、批注与图表全线双标 `pageIndex`（0-based）与 `pageNumber`（1-based）；`read_paper_content` 默认 `sourceType: "auto"` 按页优先 `mineru-markdown`、缺页回退 `pdf-text`，支持页范围（闭区间 ≤ 20 页）与 `offset` 分页；除 `update_paper` 严格拒参外，其余工具收到未声明参数时返回 `ignoredParameters` 与软 `warning`。
 
-**接入方式**：安装包已内置 35 工具 MCP 服务，无需单独安装。安装版打开“设置 → MCP 服务”，复制 Proma、Claude 或 Codex 配置；它使用 `PaperQuay.exe` 和 `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`，无需另装 Node.js。源码用户使用 `node bin/paperquay-mcp.cjs`。
+**接入方式**：安装包已内置 35 工具 MCP 服务（含 `schemaVersion: 2` 源码图清单与免 `env` 启动器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`），无需单独安装。安装版打开“设置 → MCP 服务”，可切换**标准模式**（`PaperQuay.exe` + `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`）或**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，适用于禁用 `env` 的客户端），复制 Proma、Claude / Cursor / Antigravity 或 Codex 配置，无需另装 Node.js。开发模式下自动探测系统 Node.js（≥ 22.13）绝对路径运行 `bin/paperquay-mcp.cjs`。
 
 **源码运行 MCP**（Node.js ≥ 22.13）：克隆仓库后，把下面的片段放进 Agent 配置，`--data-dir` 指向本机 PaperQuay 数据目录（未指定时服务会自动探测）：
 
@@ -175,7 +176,7 @@ node PaperQuay/scripts/sync-skills.cjs --check --target "<Agent skills 目录>"
 
 常见目录：Proma 为工作区的 `skills/`；Claude Code 为 `~/.claude/skills`；Codex 为 `~/.codex/skills`；统一规范目录为 `~/.agent-skills-canonical`；其他 Agent 以其文档为准。安装器只复制 `paperquay-*` 目录并写入 `paperquay-skill.json` 版本元数据（遇到软链自动写入真实目标），不会改动目标里的其他 Skill。
 
-维护仓库内的 Skill 时运行 `npm run skills:sync`（自动同步已探测到的本机目标目录，也可用 `--target` 指定）；`npm run mcp:doctor` 检查版本、工具数、文档计数、数据目录、Skills 同步状态以及 Antigravity / Claude Code / Codex / Cursor / Proma 客户端配置。
+维护仓库内的 Skill 时运行 `npm run skills:sync`（自动同步已探测到的本机目标目录，也可用 `--target` 指定）；`npm run mcp:sync-config -- --init-proma=<工作区目录>`（可加 `--env-free`）可初始化 Proma 配置并自动生成 `.bak` 备份；`npm run mcp:doctor` 检查版本、工具数、文档版本头与工具计数、仓库 bundle 源码图、数据目录、只读 `notes_fts` 健康、Skills 同步状态以及 Antigravity / Claude Code / Codex / Cursor / Proma 客户端配置（含免 `env` 启动器与安装态哈希校验）。
 
 参数、客户端配置和检索模式见 [MCP 接入指南](./docs/MCP_AGENT_INTEGRATION.md)。
 
@@ -207,7 +208,8 @@ Electron 主进程负责文件系统、IPC、SQLite 持久化、Zotero 导入、
 ```bash
 npm ci                   # 安装依赖
 npm run dev              # 启动桌面开发模式
-npm run build            # 类型检查并构建前端
+npm run lint             # ESLint 检查
+npm run build            # preload 打包、类型检查并构建前端
 npm test                 # 运行测试
 npm run electron:build   # 构建桌面安装包
 ```

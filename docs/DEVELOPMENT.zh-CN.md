@@ -57,11 +57,12 @@ npm run lint               # ESLint 检查（0 error，warnings <= 206）
 npm run typecheck          # 六套 tsconfig 类型检查（含 checkJs）
 npm run build              # preload 打包 + typecheck + vite build
 npm test                   # node --test "tests/*.test.ts" "tests/*.test.mjs"
+npm run check              # 依次运行 build 与 test
 npm run skills:sync        # 把仓库 skills/ 同步到自动探测到的本机目标目录（或用 --target 指定）
 npm run skills:check       # 校验仓库 skills/ 与目标目录内容及版本元数据一致
-npm run mcp:bundle         # 打包安装版 MCP 服务与 ragWorker 到 packaging/mcp/
-npm run mcp:doctor         # 校验 MCP 版本、工具数、文档计数、数据目录、Skills 同步与外部客户端配置
-npm run mcp:sync-config    # 同步 Proma mcp.json 描述（可用 --proma-all 批量更新所有 Proma 工作区）
+npm run mcp:bundle         # 打包安装版 MCP 服务、ragWorker、免 env 启动器（.cmd/.sh）与 schemaVersion 2 清单到 packaging/mcp/
+npm run mcp:doctor         # 校验 MCP 版本、工具数、文档版本头与计数、bundle 源码图、数据目录、只读 notes_fts 健康、Skills 同步与外部客户端配置
+npm run mcp:sync-config    # 同步 Proma mcp.json 描述（--proma-all 批量更新；--init-proma=<dir> [--env-free] 初始化并自动 .bak 备份）
 .\scripts\Run-Checks.ps1   # 依次运行 build 和 test
 ```
 
@@ -72,6 +73,8 @@ node --test --test-concurrency=1 "tests/*.test.ts" "tests/*.test.mjs"
 ```
 
 改动 `electron/backend/backupImport.cjs` 后至少运行 `npm test`。恢复路径回归测试在 `tests/backupRestorePaths.test.ts`。
+
+通过 `vite.sharedCjs.ts` 在主进程与渲染层之间复用的 `src/shared/*.cjs` 模块（如 `typographyNormalize.cjs`、`parseEditFingerprint.cjs`）必须保持零 `require`，以便浏览器侧直接转译。
 
 ### Windows 构建报 `Access is denied`
 
@@ -101,7 +104,7 @@ git commit -m "fix: 简短描述问题"
 git push -u origin fix/简短问题名
 ```
 
-推送到 `main` 和 PR 会触发 `.github/workflows/build.yml`，在 Windows 上运行 `npm ci`、`npm run build` 和 `npm test`。
+推送到 `main` 和 PR 会触发 `.github/workflows/build.yml`，在 `windows-latest`（Node.js 24）上依次运行 `npm ci`、`npm run lint`、`npm run typecheck`、`npm run build`、`npm test` 与目录打包冒烟（`node electron/build.cjs --win --x64 --publish never --dir`，执行 `afterPack` 断言）。
 
 上游 PR 应聚焦一个问题，并附：
 

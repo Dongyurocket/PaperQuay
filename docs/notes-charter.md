@@ -46,8 +46,9 @@
 ## 4. 外部 Agent 与 MCP 写入边界
 
 - 应用内不再提供独立的 Agent 工作区或笔记 AI 润色；写作入口只保留手工编辑和阅读器问答/摘录。外部 Agent 一律经 MCP 写入同一条笔记存储路径。
-- MCP 写入要求：标题与正文不能同时为空，`type` 与 `pageKind` 只接受白名单值，标签最多保留前 30 个。桌面应用运行时写入必须携带 `expectedUpdatedAt`；冲突返回 `NOTE_CONFLICT`，不静默覆盖。
-- 含锚点的笔记更新正文时，必须保留每个 `paperquay://anchor/<id>` 链接；缺失锚点返回 `NOTE_ANCHOR_MISSING`，只允许改标题、标签、文件夹与页面类型。
+- MCP 写入要求：标题与正文不能同时为空，`type` 与 `pageKind` 只接受白名单值，标签最多保留前 30 个。桌面应用运行时默认拒绝写入；传 `allowWhileAppRunning: true` 并行写入时必须携带 `expectedUpdatedAt`（级联删文件夹还需 `expectedFolderVersions`），冲突返回 `NOTE_CONFLICT`，不静默覆盖。`PAPERQUAY_MCP_WRITE=off` 全局只读；存在待应用 `.pqbackup` 恢复时返回 `BACKUP_RESTORE_PENDING`。
+- `update_note` 支持 Markdown `content` 或结构化 Tiptap `contentJson`（`contentFormat: "tiptap-json"`，两者互斥）；需要无损保留复杂富文本或摘录锚点块时，优先基于 `get_note` 返回的 `contentJson` 精确修改。
+- 含锚点的笔记更新正文时，必须保留每个 `paperquay://anchor/<id>` 链接（或对应 `noteAnchorBlock`）；缺失锚点返回 `NOTE_ANCHOR_MISSING`，只允许改标题、标签、文件夹与页面类型。
 - Agent 新建页面时优先使用对应页面类型的模板（编辑器工具栏的模板菜单或 `/` 菜单）。
 - Agent 不得修改锚点与原文快照，不得把摘录卡的提炼正文当作原文引用回文献。
 
@@ -57,5 +58,5 @@
 
 - 每篇笔记对应一个 `.md` 文件，frontmatter 携带 `id`、`type`、`pageKind`、`paperId`、`folder`、`tags`、`sources`、`createdAt`、`updatedAt`、`anchors`。
 - `id` 是同步锚，不要在 Obsidian 侧修改；没有 `id` 的新文件在导入时按新笔记处理。
-- 富文本在 Markdown 中的表示：锚点芯片为 `paperquay://anchor/<id>` 链接；文献引用为 `[n]` 加文末 GB/T 7714 参考文献列表；行内公式与块级公式为 `$...$` / `$$...$$`；`[[双链]]` 与 `#标签` 原样保留。
-- 回导、MCP 笔记写入和编辑器缺失 `content_json` 时，由共享解析器 `src/shared/markdownToTiptap.cjs` 重建标题、列表、基础内联格式、代码块、引用块、公式、双链和标签。只有 frontmatter 或本地文库已知的锚点 ID 与 paperId 才恢复为专用节点，未知值保留为普通文本。
+- 富文本在 Markdown 中的表示：锚点芯片为 `paperquay://anchor/<id>` 链接；文献引用为 `[n]` 加文末 GB/T 7714 参考文献列表；行内公式与块级公式为 `$...$` / `$$...$$`；图片往返保留 `src`、`alt`、`title` 并拒绝危险 URI 协议；表格、`[[双链]]` 与 `#标签` 原样保留。
+- 回导、MCP 笔记写入和编辑器缺失 `content_json` 时，由共享解析器 `src/shared/markdownToTiptap.cjs` 重建标题、列表、基础内联格式、代码块、引用块、表格、图片、公式、双链和标签。只有 frontmatter 或本地文库已知的锚点 ID 与 paperId 才恢复为专用节点，未知值保留为普通文本。

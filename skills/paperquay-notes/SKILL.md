@@ -48,7 +48,7 @@ description: 通过 PaperQuay MCP 维护笔记库：按版本读写笔记与文�
 
 - 级联删除先读 `list_note_folders`，把所有受影响父子文件夹的 `updatedAt` 作为 `expectedFolderVersions` 传入；任一变化整批拒绝并返回 `NOTE_CONFLICT`。
 - 删除文件夹会把其中笔记移到未分类，不删除笔记。
-- Vault 同步只由用户触发：手动同步，或用户在设置中显式开启定时同步。挂载笔记页不会隐式同步。冲突会保留 `.conflict` 副本，不要删除冲突文件。
+- Vault 同步只由用户触发：手动同步，或用户在设置中显式开启定时同步。挂载笔记页不会隐式同步。冲突会保留 `--conflict-YYYYMMDD-HHmmss.md` 副本，不要删除冲突文件。
 
 ## 页面类型
 

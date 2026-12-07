@@ -97,11 +97,11 @@ flowchart TD
 
 | 步骤 | 实际行为 | 代码位置 |
 | :--- | :--- | :--- |
-| 入口 | `AssistantSidebar` 的 Chat 面板；`activePanel === 'chat'` 时才挂载 `ChatWorkspacePanel`。脱离浮动窗口复用同一面板且不卸载右侧其余面板（`readerDetachedSidebar.ts`）。 | `src/features/reader/AssistantSidebar.tsx`；`src/features/reader/readerFloatingAssistantPanel.tsx` |
-| 前置检查 | 必须有当前文献、非空问题（或展开后的 `/` 模板 / `@` 指令）、已选问答模型预设、模型已配置；同一会话正在回复时拒绝再次发送。 | `src/features/reader/hooks/useReaderQa.ts` |
+| 入口 | `AssistantSidebar` 的 Chat 面板；`activePanel === 'chat'` 时才挂载 `ChatWorkspacePanel`。脱离浮动窗口复用同一面板且不卸载右侧其余面板（`readerDetachedSidebar.ts`）。PDF.js 全局键盘/剪贴板/拖放监听由 `pdfJsAnnotationGuard.ts` 限定在活动 PDF 容器内，输入法组合态由 `useImeSafeTextareaValue.ts` 保护。 | `src/features/reader/AssistantSidebar.tsx`；`src/features/reader/readerFloatingAssistantPanel.tsx`；`src/features/pdf/pdfJsAnnotationGuard.ts` |
+| 前置检查 | 必须有当前文献、非空问题（或展开后的 `/` 模板 / `@` 指令）、已选问答模型预设、模型已配置；同一会话正在回复时拒绝再次发送。草稿仅在发送被接受后清空。 | `src/features/reader/hooks/useReaderQa.ts` |
 | 消息落盘 | 先写 user 消息和空的 assistant 占位；会话标题取首条用户消息前 36 字；问答会话持久化至 SQLite `qa_sessions` / `qa_messages`（支持单篇与跨文献全局会话，启动/打开时从 `localStorage` 无损迁移）。 | `src/features/reader/hooks/useReaderQa.ts`；`electron/backend/qaSessionStore.cjs` |
-| 上下文预算 | 仅当预设 `contextWindow > 0` 时计算：`contextWindow - maxOutputTokens - 估算最近 12 条消息 - (估算问题 + 800)`；`≤ 0` 直接报错。未填 `contextWindow` 时 `tokenBudget` 为 `undefined`，后续不裁剪。 | `src/features/reader/hooks/useReaderQa.ts:614-631`；`src/features/reader/readerRag.ts:60-63` |
-| 中止 | 每个会话一个 `AbortController`；切换文献、关闭标签页、点“停止”都会触发。`signal` 会传进 `resolveLocalRag()` / `resolveScopedLocalRag()`，因此当前文献与 `selected` 的索引、embedding、逐篇检索可以中止；`library` 分支的查询向量化和检索调用本身不接收 signal，只能中止外层等待。 | `src/features/reader/hooks/useReaderQa.ts:588-594, 779-794`；`src/services/localRag.ts:922-1179`；`src/features/reader/readerQaAbort.ts` |
+| 上下文预算 | 仅当预设 `contextWindow > 0` 时计算：`contextWindow - maxOutputTokens - 估算最近 12 条消息 - (估算问题 + 估算 @ 指令注入上下文 + 800)`；`≤ 0` 直接报错。未填 `contextWindow` 时 `tokenBudget` 为 `undefined`，后续不裁剪。 | `src/features/reader/hooks/useReaderQa.ts:1570-1586`；`src/features/reader/readerRag.ts:70-80` |
+| 中止 | 每个会话一个 `AbortController`；切换文献、关闭标签页、点“停止”都会触发。`signal` 会传进 `resolveLocalRag()` / `resolveScopedLocalRag()`，因此当前文献与 `selected` 的索引、embedding、逐篇检索可以中止；`library` 分支的查询向量化和检索调用本身不接收 signal，只能中止外层等待。 | `src/features/reader/hooks/useReaderQa.ts:499-555, 1519-1524`；`src/services/localRag.ts:440, 950`；`src/features/reader/readerQaAbort.ts` |
 
 ### 2. 源文本与 RAG 门控
 
@@ -115,14 +115,14 @@ flowchart TD
 | `selected` 且没有勾选任何文献 | — | 报错：至少选择一篇文献。 |
 | 以上都通过 | 调用 `resolveLocalRag()`。 | 调用 `resolveScopedLocalRag()`。 |
 
-默认值：`localRagEnabled = true`、`localRagTopK = 6`、`ragSourceMode = 'hybrid'`、`qaSourceMode = 'mineru-markdown'`（`src/features/reader/readerShared.ts:182-184, 220`）。
+默认值：`localRagEnabled = true`、`localRagTopK = 6`、`ragSourceMode = 'hybrid'`、`qaSourceMode = 'mineru-markdown'`（`src/features/reader/readerShared.ts:280-283, 327`）。
 
 ### 3. 索引准备与多文献范围
 
 `current` 范围由 `resolveLocalRag()` 先按 `ragSourceMode` 组装来源：
 
 - MinerU：采用 `mineru-chunks-v6` 按块切分（受 `parse-edits/` 编辑与隐藏状态统一影响）。`page_header`、`page_footer`、`page_number`、`page_footnote`、`page_aside_text` 被丢弃；标题统一复用 `extractMineruHeadingLevel` / `extractMineruHeadingText` 兼容 `content_list_v2` 的 `content.level` / `content.title_content[]` 维护 `sectionId` / `sectionPath`；跨页/跨栏逻辑续段（`continuationOfBlockId`）自动合并并处理英文连字符断词与中文无缝拼接；HTML 表格经统一 `htmlTableToMarkdown` 转为结构化 Markdown（保留 `<sup>`/`<sub>` 与公式），超长表格切片自动重复表注与表头；引入 `DEFAULT_CHUNK_MAX_TOKENS = 420` 保护中文嵌入模型上限，避开 `$$...$$` / `\begin{...}` 公式块内部切分；分块正文附带 `[Paper: <Title> | Section: <SectionPath>]` 检索头；`uniqueChunks` 去重后连续重编号 `chunkIndex`。
-- 两种来源均规范化公式与代码之外的连字、软连字符、零宽字符和控制字符，分块重叠起点对齐单词边界。PDF.js 按 `hasEOL` 保留换行，在空白折叠前修复断行连字符。
+- 两种来源均经 `src/shared/typographyNormalize.cjs` 规范化公式与代码之外的连字、软连字符、零宽字符和控制字符（保留展示层数学字母外观），分块重叠起点对齐单词边界；`rag_chunks_fts` 作为独立内容表在打开数据库时自动迁移回填，并通过 `normalizeTextForSearch` 对称折叠数学字母（`rag_chunks.text` 展示文本不变）。PDF.js 按 `hasEOL` 保留换行，在空白折叠前修复断行连字符。
 - PDF：按 `# Page N` 分页，每页再按同样的长度与 token 上限切分；`chunkId` 形如 `pdf:<pageSection>:<index>`，邻接扩展放宽跨 1 页边界。
 - 一个来源只有在“规范化文本非空且至少产出 1 个 chunk”时才会加入检索；MinerU Markdown 有文本但结构块为空时不会产生 MinerU RAG 来源。
 
@@ -259,7 +259,8 @@ flowchart TD
 | `src/shared/ragQueryUtils.cjs` | 停用词过滤、中文切分、FTS 词项、公式 / 文献编号、短词 exact 与词法覆盖率。 |
 | `electron/backend/rag/retrieval.cjs` | 桌面端检索入口：向量 + FTS + exact + RRF。 |
 | `electron/shared/ragSearch.cjs` | 桌面端与 MCP 共用的 KNN / FTS / RRF / exact / LIKE / 邻接片段。 |
-| `electron/backend/prompts/` | 7 类统一版本化内置 Prompt 注册表与安全扩展口。 |
+| `electron/backend/prompts/` | 7 类统一版本化内置 Prompt 注册表与安全扩展口（含 `qa-prompt-v2`、`summary-prompt-v6` 等）。 |
+| `src/shared/typographyNormalize.cjs` | 零 `require` 双层排版归一与 `page_aside_text` 等页边装饰块判定。 |
 | `electron/backend/aiCommands.cjs` | prompt 组装、流式模型调用（复用 `readOpenAiStreamResponse`）、取消。 |
 | `src/features/reader/readerQaCitations.ts` | `[S1]`/`[1]` 引用解析、代码与公式块隔离。 |
 | `src/features/reader/readerQaCommands.ts` | `@page/@refs/@notes/@annotations` 确定性指令与 `/` 快捷模板展开。 |

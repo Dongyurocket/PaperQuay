@@ -1,7 +1,7 @@
 # 识别结果规则清洗与正则化深度审计及优化计划
 
 - 日期：2026-12-07
-- 状态：**代码已实施（Batch 1–4 全部落地，采纳 D1–D5 推荐方案；`lint` / `build` / `test` / 197 篇全库只读重放已通过；待桌面端手工抽检与提交确认）**
+- 状态：**已实施（`4caddff`，Batch 1–4 与 D1–D5 全部落地）并随 `v0.5.6`（`af4b687`）发布；`lint` / `build` / `test` / 197 篇全库只读重放已通过；待桌面端手工抽检**
 - 变更记录：[2026-12-07 识别结果规则清洗与正则化优化落地](../changes/2026-12-07-recognition-cleaning-and-normalization-optimization.md)
 - 代码基线：`main` `43463dd`（`v0.5.5`；当前 RAG 抽取器版本 `mineru-chunks-v5`）
 - 审计方式：主代理逐文件核验 + 3 个只读 OpenAI Codex 子代理（`hualong/gpt-6.2-astra`）并行分域审计 + 本地真实 MinerU 缓存只读全量重放（**未修改任何源码、缓存或数据库**）

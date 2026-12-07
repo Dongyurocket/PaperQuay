@@ -24,7 +24,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `search_papers` | 检索文献元数据 | `query`、`tag`、`categoryId`（非系统分类含后代）、`author`、`yearFrom`/`yearTo`、`ragEnabled`、`sort`、`limit`（默认 10，上限 50）、`offset` | 文献列表，含 `ragEnabled`；另含 `matchedTotal`、`offset`、`hasMore` |
 | `get_library_overview` | 文库家底汇总 | `includeTags`、`recentLimit`、`topCategories` | 文献/收藏/未分类/附件数量、分类分布、最近入库、RAG 就绪与失败数、笔记统计、可选热门标签 |
 | `get_paper_brief` | 单篇精读上下文 | `paperId`、`includeOutline`、`outlineLimit`（1–200，默认 30）、`outlineMaxDepth`（1–6，默认 2）、`includeAiSummary`（默认 true）、`includeAnnotations`、`annotationLimit`、`referenceLimit` | 元数据、附件、索引、关联笔记、大纲及 `outline.returned`、`outline.truncated`、`aiSummaryMeta` |
-| `get_paper_outline` | 章节大纲 | `paperId`、`maxDepth`（默认 3） | 标题层级、`pageIndex`、`pageNumber`、`blockId`，缺少 MinerU 标题时回退 RAG |
+| `get_paper_outline` | 章节大纲 | `paperId`、`maxDepth`（默认 3） | 标题层级、`pageIndex`、`pageNumber`、`blockId`；应用经 FNV-1a-64 指纹校验的 `parse-edits` 覆盖，缺少 MinerU 标题时回退 RAG |
 | `list_paper_references` | 某篇的参考文献 | `paperId`、`limit`（上限 200）、`offset`、`resolveInLibrary` | 序号、DOI、标题、作者、年份、期刊；`inLibrary`/`paperId` 标记库内匹配 |
 | `export_citations` | 导出引用 | `paperIds`（1–50）、`format`（`bibtex`/`ris`/`csl-json`）、`includeAbstract` | 格式化文本、条数与 `missingPaperIds` |
 | `list_annotations` | PDF 高亮与区域批注 | `paperId`、`type`、`pageNumber`、`limit`、`offset` | `pageIndex`、`pageNumber`、原文、批注、颜色、bbox、笔记 ID |
@@ -137,9 +137,9 @@ Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文�
 
 ### 安装版（推荐）
 
-安装包把服务放在 asar 之外：`resources/paperquay-mcp/server.cjs`，同目录 `node_modules/` 下有 `sqlite-vec` 和当前平台的 `sqlite-vec-<os>-<arch>`。缺少时启动会报 `Cannot find module 'sqlite-vec'`。不要执行 asar 内的文件。
+安装包把服务放在 asar 之外：`resources/paperquay-mcp/server.cjs`（同目录还包含 `ragWorker.cjs`、`sql-wasm.wasm`、免环境变量启动器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`、`bundle-manifest.json` `schemaVersion: 2`，以及 `node_modules/` 下的 `sqlite-vec` 和当前平台 `sqlite-vec-<os>-<arch>`）。缺少 `sqlite-vec` 时启动会报 `Cannot find module 'sqlite-vec'`。不要执行 asar 内的文件。
 
-用应用自带的 `PaperQuay.exe` 并设置 `ELECTRON_RUN_AS_NODE=1` 启动，不需要另装 Node.js。设置页“MCP 服务”会按当前安装路径生成 Proma、Claude、Codex 的配置片段，并带上 `--data-dir`，优先复制该片段。Proma 示例：
+默认**标准模式**用应用自带的 `PaperQuay.exe` 并设置 `ELECTRON_RUN_AS_NODE=1` 启动，不需要另装 Node.js。设置页“MCP 服务”支持切换**标准模式**与**免环境变量兼容模式**（见下文[免环境变量启动](#免环境变量启动兼容禁用-env-的客户端)），并按当前安装路径生成 `Proma`、`Claude / Cursor / Antigravity (mcpServers)`、`Codex (TOML)` 的配置片段且带上 `--data-dir`，优先复制该片段。Proma 标准模式示例：
 
 ```json
 {
@@ -179,7 +179,7 @@ env = { ELECTRON_RUN_AS_NODE = "1" }
 
 ### 开发模式
 
-从源码运行时入口是 `bin/paperquay-mcp.cjs`，用系统 Node.js（22.13 或更高）启动，也可以执行 `npm run mcp`。配置格式同上，把 `command` 改为 `node`、`args` 第一项改为 `<仓库路径>/bin/paperquay-mcp.cjs`，并去掉 `env`。开发模式下设置页生成的片段也是这种形式。
+从源码运行时入口是 `bin/paperquay-mcp.cjs`，用系统 Node.js（22.13 或更高）启动，也可以执行 `npm run mcp`。开发模式下设置页会自动探测满足 `>= 22.13` 的系统 Node.js 绝对路径（未检测到时回退为 `node`），`args` 第一项为 `<仓库路径>/bin/paperquay-mcp.cjs` 且无需 `env`。
 
 ## 数据目录
 
@@ -230,4 +230,4 @@ Agent 调用 `search_knowledge_base({ query: "multi-head attention" })`，根据
 
 Windows 使用 `cmd.exe /d /c "<resources>\paperquay-mcp\paperquay-mcp.cmd" --data-dir <dir>`，避免 Node 22/24 的 `shell: false` 直接启动 cmd 文件时报 `EINVAL`。macOS/Linux 普通安装使用 `paperquay-mcp.sh`。AppImage 保持 `APPIMAGE` 与 `ELECTRON_RUN_AS_NODE=1`。也可用系统 Node >= 22.13 的绝对路径直连 `server.cjs --data-dir <dir>`。新 Proma 工作区可使用 `npm run mcp:sync-config -- --init-proma=<workspace-dir>`（可附加 `--env-free` 写入免环境变量配置，若目标文件已存在会自动生成带时间戳的 `.bak` 备份并保留其他 server）；默认不带 `--init-proma` 时（如 `--proma-all`）仍仅同步已有 `servers.paperquay.description`。
 
-`bundle-manifest.json` 的 `schemaVersion: 2` 记录 `runtimeEntry`、`workerFile`、`sourceEntry`、`sourceGraphSha256`、`inputFileCount` 和 `sourceFiles`。构建审计重算源码图哈希，`verifyInstalledMcpBundle` 在安装目录校验运行文件哈希和依赖。
+`bundle-manifest.json` 的 `schemaVersion: 2` 记录 `runtimeEntry`、`workerFile`、`sourceEntry`、`sourceWorkerEntry`、`entrySha256`、`serverSha256`、`workerSha256`、`sourceGraphSha256`、`inputFileCount`、`sourceFiles` 和 `toolCount`。构建审计重算源码图哈希，`verifyInstalledMcpBundle` 在安装目录校验运行文件哈希和依赖。

@@ -12,8 +12,8 @@ flowchart TD
     S1["设置 → MCP 服务"] --> S2["mcp_get_client_config"]
     S2 --> S3{"安装版？"}
     PKG["发布打包<br/>npm run mcp:bundle → packaging/mcp<br/>electron-builder → resources/paperquay-mcp"] --> S3
-    S3 -->|是| S4["entry = resources/paperquay-mcp/server.cjs<br/>command = 应用可执行文件<br/>env ELECTRON_RUN_AS_NODE=1<br/>AppImage 复制到 dataDir/mcp-runtime"]
-    S3 -->|否| S5["entry = bin/paperquay-mcp.cjs<br/>command = node"]
+    S3 -->|是| S4["标准模式：应用可执行文件 + server.cjs<br/>env ELECTRON_RUN_AS_NODE=1<br/>免 env 模式：paperquay-mcp.cmd（经 cmd.exe /d /c）/ .sh<br/>AppImage 复制到 dataDir/mcp-runtime（仅标准模式）"]
+    S3 -->|否| S5["entry = bin/paperquay-mcp.cjs<br/>command = 自动探测的系统 node 绝对路径（≥ 22.13）"]
     S4 --> S6["生成 Proma / Claude / Codex 片段<br/>附带 --data-dir"]
     S5 --> S6
     S6 --> S7["用户复制片段到 Agent 配置"]
@@ -74,13 +74,13 @@ MCP 有两条互相独立的路径，容易混淆：
 
 ### 1.1 安装版 vs 开发版
 
-| | 安装版 | 开发版 |
+| | 安装版（标准 / 免 `env` 兼容） | 开发版 |
 | :--- | :--- | :--- |
-| 服务入口 | `resources/paperquay-mcp/server.cjs` | `bin/paperquay-mcp.cjs` |
-| 启动命令 | 应用可执行文件（如 `PaperQuay.exe`） | `node` |
-| 参数 | `[entry, '--data-dir', <数据目录>]` | `[<仓库>/bin/paperquay-mcp.cjs, '--data-dir', <数据目录>]` |
-| 环境变量 | `ELECTRON_RUN_AS_NODE=1` | 无 |
-| Node 要求 | 用应用内嵌 Electron 作为 Node，不需要另装 | 系统 Node ≥ 22.13（`package.json` engines 要求 ≥ 22.18） |
+| 服务入口 | `resources/paperquay-mcp/server.cjs`（免 `env`：`paperquay-mcp.cmd` / `paperquay-mcp.sh`） | `bin/paperquay-mcp.cjs` |
+| 启动命令 | 标准：应用可执行文件（如 `PaperQuay.exe`）；免 `env`：Windows 为 `cmd.exe`，macOS/Linux 为 `paperquay-mcp.sh` | 自动探测的系统 Node 绝对路径（未检测到时回退 `node`） |
+| 参数 | 标准：`[entry, '--data-dir', <数据目录>]`；Windows 免 `env`：`['/d', '/c', '<cmd>', '--data-dir', <数据目录>]` | `[<仓库>/bin/paperquay-mcp.cjs, '--data-dir', <数据目录>]` |
+| 环境变量 | 标准：`ELECTRON_RUN_AS_NODE=1`；免 `env`：无（由包装脚本设置） | 无 |
+| Node 要求 | 用应用内嵌 Electron 作为 Node，不需要另装（也可直连系统 Node ≥ 22.13） | 系统 Node ≥ 22.13（`package.json` engines 要求 ≥ 22.18） |
 
 AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复制到 `<数据目录>/mcp-runtime`，让配置指向稳定路径；如果准备失败，会回退到挂载目录并在设置页显示 `stable` / `appdir` / `mount` 状态提示。
 
@@ -89,10 +89,10 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | 客户端 | 格式 |
 | :--- | :--- |
 | Proma | `{"servers":{"paperquay":{"type":"stdio","command":...,"args":[...],"env":{...},"enabled":true}}}` |
-| Claude Code / Claude Desktop / Pi | `{"mcpServers":{"paperquay":{"command":...,"args":[...],"env":{...}}}}` |
-| Codex | `[mcp_servers.paperquay]` TOML，`command`、`args`、`env = { ... }` |
+| Claude / Cursor / Antigravity (`mcpServers`) | `{"mcpServers":{"paperquay":{"command":...,"args":[...],"env":{...}}}}`（亦适用于 Claude Desktop / Pi） |
+| Codex (TOML) | `[mcp_servers.paperquay]` TOML，`command`、`args`、`env = { ... }` |
 
-设置页同时显示：安装版 / 开发版、入口路径、入口是否存在、内嵌 Node 版本、系统 Node 版本、`--data-dir` 说明、客户端下拉框、复制按钮和只读文本框。
+设置页同时显示：安装版 / 开发版、入口路径、入口是否存在、内嵌 Node 版本、系统 Node 版本、启动模式切换（`SettingsOptionGroup`：标准模式 / 免环境变量兼容模式）、`--data-dir` 说明、客户端下拉框、复制按钮和只读文本框。
 
 ## 2. 启动与协议
 
@@ -101,16 +101,16 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | Node 检查 | 低于 22.13 直接退出，并提示用应用内嵌 Electron 或升级 Node。 | `bin/paperquay-mcp.cjs:20-32` |
 | 进程标题 | 改为 `paperquay-mcp`，避免 `pgrep -x PaperQuay` 把 MCP 自身误判为桌面应用。 | `bin/paperquay-mcp.cjs:57-64` |
 | 参数 | 只解析 `--data-dir <path>` 和 `--data-dir=<path>`。 | `bin/paperquay-mcp.cjs:35-49` |
-| 数据目录 | 优先级：`--data-dir` → `PAPERQUAY_DATA_DIR` → 平台候选目录中第一个含 `paperquay-library.sqlite` 或 `paperquay-rag.sqlite` 的目录。 | `electron/mcp/knowledgeMcpService.cjs:394-446` |
+| 数据目录 | 优先级：`--data-dir` → `PAPERQUAY_DATA_DIR` → 平台候选目录中第一个含 `paperquay-library.sqlite` 或 `paperquay-rag.sqlite` 的目录。 | `electron/mcp/knowledgeMcpService.cjs:410-462` |
 | 传输 | readline 逐行读 stdin；每行一个 JSON-RPC 对象；stdout 每行一个响应；stderr 打日志；没有 `Content-Length` 帧。 | `bin/paperquay-mcp.cjs:86-135` |
-| 生命周期 | 一个进程一个 `PaperQuayKnowledgeService`；stdin 关闭、`exit`、`SIGINT`、`SIGTERM` 时关闭服务。 | `bin/paperquay-mcp.cjs:51-84` |
-| 协议方法 | 只实现 `initialize`、`ping`、`tools/list`、`tools/call`；通知只处理 `notifications/initialized`。 | `electron/mcp/mcpTools.cjs:830-925` |
-| `initialize` | 支持协议协商（客户端请求 `2025-03-26` 或 `2024-11-05` 时按请求返回，其余回退 `2024-11-05`）；返回 `capabilities.tools.listChanged = false`，`serverInfo.name = 'paperquay-knowledge-mcp'`，版本取 `package.json`。 | `electron/mcp/mcpTools.cjs` |
-| `tools/list` | 返回完整 35 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；没有 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` |
-| `tools/call` | 必须有 `params.name`；每次调用按名字构建 handler 映射；先补 schema 顶层默认值；未知工具报 `Unknown tool`。 | `electron/mcp/mcpTools.cjs:739-805, 868-915` |
-| 成功结果 | `content: [{type:'text', text: JSON.stringify(data, null, 2)}]`，`isError:false`；`read_paper_figure` 的图片在 8 MiB 内额外返回一个 `image` content block。 | `electron/mcp/mcpTools.cjs:868-915` |
-| 错误结果 | `isError:true`，文本为 `Error executing <tool>: [CODE: ]<message>`，可附 JSON `details`。 | `electron/mcp/mcpTools.cjs:900-914` |
-| 并发 | `handleMessage` 对每行是 fire-and-forget，多个 `tools/call` 可能并行；服务内部没有全局串行锁。 | `bin/paperquay-mcp.cjs:86-108` |
+| 生命周期 | 一个进程一个 `PaperQuayKnowledgeService`；stdin 关闭、`exit`、`SIGINT`、`SIGTERM` 时关闭服务。 | `bin/paperquay-mcp.cjs:51-84, 129-133` |
+| 协议方法 | 只实现 `initialize`、`ping`、`tools/list`、`tools/call`；通知只处理 `notifications/initialized`。 | `electron/mcp/mcpTools.cjs:1211-1320` |
+| `initialize` | 支持协议协商（客户端请求 `2025-03-26` 或 `2024-11-05` 时按请求返回，其余回退 `2024-11-05`）；返回 `capabilities.tools.listChanged = false`，`serverInfo.name = 'paperquay-knowledge-mcp'`，版本取 `package.json`。 | `electron/mcp/mcpTools.cjs:15-26, 1234-1248` |
+| `tools/list` | 返回完整 35 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；没有 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs:1253-1257` |
+| `tools/call` | 必须有 `params.name`；按名字查 handler 并补 schema 顶层默认值；未知工具报 `Unknown tool`；除 `update_paper` 严格拒参外，检测未声明参数并返回 `ignoredParameters` 与软 `warning`。 | `electron/mcp/mcpTools.cjs:1108-1209, 1259-1315` |
+| 成功结果 | `content: [{type:'text', text: JSON.stringify(data, null, 2)}]`，`isError:false`；`read_paper_figure` 的图片在 8 MiB 内额外返回一个 `image` content block。 | `electron/mcp/mcpTools.cjs:1268-1297` |
+| 错误结果 | `isError:true`，文本为 `Error executing <tool>: [CODE: ]<message>`，可附 JSON `details`。 | `electron/mcp/mcpTools.cjs:1299-1315` |
+| 并发 | `handleMessage` 对每行是 fire-and-forget，多个 `tools/call` 可能并行；服务内部没有全局串行锁。 | `bin/paperquay-mcp.cjs:116-127` |
 
 ## 3. 工具目录（35 个：21 只读 + 14 写入）
 
@@ -121,7 +121,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `search_papers` | 文献元数据：标题、中文标题、作者、期刊、DOI、标签、关键词 | `limit` 默认 10，最大 50；可按 `tag`、`categoryId`、`author`、`yearFrom`/`yearTo`、`ragEnabled` 过滤，`sort` = default/recent/year/title，`offset` 分页；返回 `matchedTotal`、`hasMore` | knowledge-search、library-manage |
 | `get_library_overview` | 文库汇总：文献 / 收藏 / 未分类 / 附件、分类分布、最近入库、RAG 就绪与失败、笔记统计 | `recentLimit` 默认 5；`topCategories` 默认 10；`includeTags` 默认 false | knowledge-search |
 | `get_paper_brief` | 单篇聚合：元数据、附件与翻译版、索引状态、大纲前 30 节、最近批注、笔记统计、参考文献 | `outlineLimit` 默认 30、最大 200；`outlineMaxDepth` 默认 2、最大 6；支持 `includeAiSummary`，返回大纲截断状态与关联笔记统计 | knowledge-search |
-| `get_paper_outline` | 章节大纲：MinerU 标题（v2 `title_content`/`level`、v1 `text_level`），缺失时回退 RAG `section_path` | `maxDepth` 默认 3，最大 6 | knowledge-search、research-workflow |
+| `get_paper_outline` | 章节大纲：MinerU 标题（v2 `title_content`/`level`、v1 `text_level`），经 FNV-1a-64 指纹校验应用 `parse-edits` 并清洗标题连字/伪上下标，缺失时回退 RAG `section_path` | `maxDepth` 默认 3，最大 6；双标 `pageIndex` / `pageNumber` | knowledge-search、research-workflow |
 | `list_paper_references` | 参考文献列表，按 DOI / 标题标记库内匹配 | `limit` 默认 50，最大 200；`resolveInLibrary` 默认 true | knowledge-search、research-workflow |
 | `export_citations` | BibTeX / RIS / CSL-JSON 导出 | `paperIds` 1–50；`format` 默认 bibtex | knowledge-search、research-workflow |
 | `list_annotations` | PDF 高亮 / 区域批注，按页码排序 | `type` 默认 all；`limit` 默认 50，最大 100 | knowledge-search、research-workflow |
@@ -207,7 +207,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 
 - `search_papers`：按标题、中文标题、作者、期刊、DOI、标签、关键词检索元数据；`limit` 默认 10，最大 50；可按分类（含后代）过滤。
 - `get_paper_details`：完整元数据、摘要、笔记、引用、附件、`updatedAt`、`ragEnabled`；附件区分原版 PDF 与翻译版 PDF。
-- `read_paper_content`：按页或顺序读结构化正文；`pageIndex` 从 0 开始，`limit` 默认 20，最大 100。
+- `read_paper_content`：按页、页范围或顺序读结构化正文；默认 `sourceType: "auto"` 按页优先 `mineru-markdown`、缺页回退 `pdf-text`；支持 0-based `pageIndex`、1-based `pageNumber`、闭区间 `pageStart`/`pageEnd`（最多 20 页）、`offset` 分页与仅标题页 `pageNotice`，`limit` 默认 20，最大 100。
 - `read_paper_figure`：读 MinerU 图表块；支持 `content_list` 等缓存变体；图片超过 8 MiB 或缺失时只返回元数据与图注；表格返回结构化文本。
 - `get_note`：分页读正文（`offset` / `limit`），返回标签、文件夹、双链、锚点、`contentJson`、`contentFormat`、`updatedAt`、`nextOffset`；`contentJson` 超过 2 MB 时省略。
 - `list_categories`：分类树与文献数；代码里打开的是可写 library store，不是只读连接。
@@ -274,15 +274,17 @@ npm run mcp:bundle
   → packaging/mcp/server.cjs（esbuild 打包 bin/paperquay-mcp.cjs）
   → packaging/mcp/ragWorker.cjs
   → packaging/mcp/sql-wasm.wasm
+  → packaging/mcp/paperquay-mcp.cmd（Windows CRLF 免 env 包装器）
+  → packaging/mcp/paperquay-mcp.sh（macOS/Linux LF 免 env 包装器，0755）
   → packaging/mcp/node_modules/sqlite-vec*
-  → packaging/mcp/bundle-manifest.json
+  → packaging/mcp/bundle-manifest.json（schemaVersion: 2，含 sourceGraphSha256 / inputFileCount / sourceFiles）
 
 electron-builder
   → extraResources: packaging/mcp → resources/paperquay-mcp
 
 afterPack
-  → 断言 server.cjs / ragWorker.cjs / sql-wasm.wasm / sqlite-vec 平台二进制存在
-  → 审计 bundle-manifest.json 的版本、入口 hash、工具数
+  → 断言 server.cjs / ragWorker.cjs / sql-wasm.wasm / 平台免 env 启动器 / sqlite-vec 平台二进制存在
+  → 审计 bundle-manifest.json 的 schemaVersion、版本、运行文件 hash、源码图 hash、工具数
 ```
 
 注意：
@@ -315,9 +317,10 @@ afterPack
 | `electron/backend/mcpClientConfig.cjs` | 安装版 / 开发版布局、启动命令、Proma / Claude / Codex 片段、AppImage 运行时。 |
 | `src/app/settings/McpSettingsSection.tsx` | 设置页“MCP 服务”区块、复制与诊断。 |
 | `skills/paperquay-*/SKILL.md` | 五个外部 Agent 作业规范（仓库唯一源）。 |
-| `scripts/sync-skills.cjs` / `scripts/mcp-doctor.cjs` | Skill 同步、MCP 版本 / 工具数 / 数据目录 / 配置自检。 |
+| `scripts/sync-skills.cjs` / `scripts/mcp-doctor.cjs` / `scripts/sync-mcp-config.cjs` | Skill 同步、MCP 全量自检（含源码图、文档版本头、免 `env` 入口、只读 `notes_fts` 健康）与 Proma 配置同步/初始化。 |
+| `src/shared/typographyNormalize.cjs` / `src/shared/parseEditFingerprint.cjs` | 零 `require` 共享排版归一（含 `sanitizeHeadingTextLite`）与 FNV-1a-64 大纲编辑指纹校验。 |
 | `docs/MCP_AGENT_INTEGRATION.md` | 用户向接入指南与工具说明。 |
-| `electron/mcpBundleManifest.cjs` | bundle manifest 生成与审计。 |
+| `electron/mcpBundleManifest.cjs` | `schemaVersion: 2` bundle manifest 生成、构建期源码图审计与安装态 `verifyInstalledMcpBundle`。 |
 | `electron/afterPack.cjs` | 打包后 sqlite-vec 资产断言与 manifest 审计。 |
 
 ## 接入与契约补充

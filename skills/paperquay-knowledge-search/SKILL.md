@@ -5,7 +5,7 @@ description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识�
 
 # PaperQuay 知识库检索
 
-只调用已配置的 `paperquay` MCP 只读工具。入口由用户配置决定（安装版是 `PaperQuay.exe` + `resources/paperquay-mcp/server.cjs`，开发版是 `bin/paperquay-mcp.cjs`），不要擅自改配置入口。参数以 MCP `tools/list` 和仓库 `docs/MCP_AGENT_INTEGRATION.md` 为准，不要在这里复制整份 schema。
+只调用已配置的 `paperquay` MCP 只读工具。入口由用户配置决定（安装版是 `PaperQuay.exe` + `resources/paperquay-mcp/server.cjs` 或免 `env` 包装器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`，开发版是 `bin/paperquay-mcp.cjs`），不要擅自改配置入口。参数以 MCP `tools/list` 和仓库 `docs/MCP_AGENT_INTEGRATION.md` 为准，不要在这里复制整份 schema。
 
 ## 工具分组
 
@@ -25,7 +25,7 @@ description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识�
 4. 长文先用 `get_paper_outline` 看章节骨架，再决定读哪几页。`blockId` 与 `read_paper_figure` 同一规则，可直接复用。
 5. 用 `search_knowledge_base` 取证据。保留每条结果的 `paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`，以及响应的 `retrievalMode` 和 `warning`。
 6. 解释命中片段前，用 `read_paper_content` 读取相邻正文。默认 `sourceType: "auto"` 按页优先 MinerU，缺页回退 PDF 文本并去重。支持 1-based `pageNumber`、闭区间 `pageStart`/`pageEnd`（最多 20 页）、`offset` 和 `limit`（上限 100），查看 `matchedTotal`、`hasMore`、`nextOffset` 与 `pageNotice`。
-7. 涉及插图或表格时，用 `read_paper_figure` 按 `blockId` 精确取块（`pageIndex` 作回退）。图片块在 8 MiB 内返回 MCP image content block；表格返回结构化文本；超限、缺失或客户端不支持看图时，只能依赖图注与表格文本，并明确说明没有真正查看图片。
+7. 涉及插图或表格时，用 `read_paper_figure` 按 `blockId` 精确取块（`pageIndex` 或 `pageNumber` 作回退）。图片块在 8 MiB 内返回 MCP image content block；表格返回结构化文本；超限、缺失或客户端不支持看图时，只能依赖图注与表格文本，并明确说明没有真正查看图片。
 8. 需要查看单篇文献的局部知识网络时，用 `get_paper_graph_neighbors` 一次拉取本地互引（`cites`/`citedBy`）、ABTT 互近邻语义相似论文、自定义关系、共同作者与关联笔记；缺 RAG 或笔记库时会在 `warnings` 中提示降级。
 9. 需要了解某篇论文完整参考文献时用 `list_paper_references`；`inLibrary: true` 的条目可以直接转成 `paperId` 继续精读。需要导出参考文献时用 `export_citations`（`bibtex`/`ris`/`csl-json`，单次最多 50 篇），不要凭记忆手写书目。
 10. `list_annotations` 读取用户自己标的高亮与区域批注（页码、原文、批注、颜色、bbox），适合回答「我在这篇里标记了什么」。它只读，不创建批注。
