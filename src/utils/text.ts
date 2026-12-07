@@ -50,8 +50,13 @@ export function normalizeSelectionText(value: string): string {
     .replace(new RegExp(`(${cjkChar})\\s+(${cjkClosePunctuation})`, 'g'), '$1$2')
     .replace(new RegExp(`(${cjkOpenPunctuation})\\s+(${cjkChar})`, 'g'), '$1$2')
     .replace(new RegExp(`(${cjkChar})\\s+(${cjkChar})`, 'g'), '$1$2')
-    // 仅合并连续单个英文字母拆字（如 PDF 标题 "S U A V E" -> "SUAVE"），避免粘连表格数字列 "1 2 3 4" 或 "a 1 m"
-    .replace(/\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b/g, (match) => match.replace(/\s+/g, ''));
+    // 至少四个拆字字母，保留连续字母枚举（如 A B C D）与短变量序列。
+    .replace(/\b(?:[A-Za-z]\s+){3,}[A-Za-z]\b/g, (match) => {
+      const letters = match.split(/\s+/);
+      const sequential = letters.every((letter, index) => index === 0
+        || letter.toLowerCase().charCodeAt(0) === letters[index - 1].toLowerCase().charCodeAt(0) + 1);
+      return sequential ? match : letters.join('');
+    });
 
   return text.trim();
 }

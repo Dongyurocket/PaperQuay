@@ -471,3 +471,64 @@ test('cleanTranslationText and sanitizeReparsedOutput preserve academic lead-in 
     'Urban air mobility',
   );
 });
+
+test('2026-12-07 optimization: preserves valid control spaces, trailing \\ }, decimal units, currency, 3-seg snake_case, and idempotency', () => {
+  // O1: single-letter macros & common subscript words after control space must NOT merge
+  assert.equal(normalizeRawLatexExpression(String.raw`V_{c}=0.7\ v_{h}`), String.raw`V_{c}=0.7\ v_{h}`);
+  assert.equal(normalizeRawLatexExpression(String.raw`d^{-} = - 0.2 m, \ d^{+} = 0.2 m`), String.raw`d^{-} = - 0.2 m, \ d^{+} = 0.2 m`);
+  assert.equal(normalizeRawLatexExpression(String.raw`x_{MAC\ ref}`), String.raw`x_{MAC\ ref}`);
+  assert.equal(normalizeRawLatexExpression(String.raw`\ alpha + \ Omega`), String.raw`\alpha + \Omega`);
+
+  // O3: trailing control space before closing brace must NOT turn into \}
+  assert.equal(normalizeRawLatexExpression(String.raw`x _ { w , \ }`), String.raw`x_{w, \ }`);
+
+  // O6: compactOcrMathSpaces must NOT glue unit "1 / s" into decimal literal
+  assert.equal(
+    normalizeRawLatexExpression(String.raw`u^{*} = - 0.00276 1 / s`).includes('0.002761'),
+    false,
+  );
+
+  // O4 & O5: 3+ segment snake_case code not wrapped; multi-char scripts braced; Chinese ~ range preserved visibly
+  const codeLine = 'call(F, with_respect_to=eta, derivative_init_guess=np.zeros(N))';
+  assert.equal(normalizeMarkdownMath(codeLine).includes('$derivative_init_guess'), false);
+  const braced = normalizeMarkdownMath('limit is 10^-3 and C_Lmax = 1.6');
+  assert.ok(!/\$[^$]*10\^-3[^$]*\$/.test(braced), braced);
+  const range = normalizeMarkdownMath('马赫数 M=0.7~0.8 区间');
+  assert.equal(/\$[^$]*0\.7~0\.8[^$]*\$/.test(range), false, range);
+
+  // O7: multi-line closing $$ with trailing text must NOT swallow following lines
+  const multiLine = normalizeMarkdownMath('$$\nx = 1\n$$ tail text\nnext line');
+  assert.ok(multiLine.includes('$$\nx = 1\n$$'), multiLine);
+  assert.ok(multiLine.includes('tail text'), multiLine);
+  assert.ok(multiLine.includes('next line'), multiLine);
+
+  // O12: Drop Cap glossary protection & low-density scientific subscript protection
+  assert.equal(
+    sanitizeDropCapArtifacts('J ESDU empirical sideforce correction factor'),
+    'J ESDU empirical sideforce correction factor',
+  );
+  assert.equal(
+    sanitizeDropCapArtifacts('A ALGORITHM improves convergence'),
+    'A ALGORITHM improves convergence',
+  );
+  assert.equal(
+    sanitizeFakeSuperscripts('with the thrust<sub>fraction</sub> variable'),
+    'with the thrust<sub>fraction</sub> variable',
+  );
+  assert.equal(
+    sanitizeFakeSuperscripts('objective is: mint<sub>f</sub>.'),
+    'objective is: mint<sub>f</sub>.',
+  );
+
+  // D4: skipOcrHeuristics preserves user-confirmed override markup
+  assert.equal(
+    normalizeMarkdownMath('V<sub>mean value</sub>', { skipOcrHeuristics: true }),
+    'V<sub>mean value</sub>',
+  );
+
+  // D1: idempotency on Figure cross-ref inside jittered paragraph
+  const jitter = 'Th<sub>e</sub> slope in F<sub>ig</sub>ure 2<sub>a,</sub> is linear.';
+  const once = normalizeMarkdownMath(jitter);
+  assert.equal(normalizeMarkdownMath(once), once);
+  assert.ok(once.includes('Figure 2a,'), once);
+});

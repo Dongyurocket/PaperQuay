@@ -1157,3 +1157,18 @@ test('note hybrid search runs a single partitioned vec0 KNN across 100 notes, ca
     cleanupDir(dir);
   }
 });
+
+
+test('multi-letter scientific symbols generate bounded LaTeX variants', () => {
+  const { extractShortSymbolTokens } = require('../src/shared/ragQueryUtils.cjs');
+  for (const symbol of ['Re_c', 'Ma_inf', 'St_d', 'Nu_x', 'Pr_t', 'Kn_d', 'Cd_0', 'SPL_max']) {
+    assert.deepEqual(extractShortSymbolTokens(symbol), [symbol]);
+    const [base, sub] = symbol.split('_');
+    const query = buildFtsMatchQuery(symbol);
+    for (const variant of [symbol, `${base}_{${sub}}`, `\\mathrm{${base}}_{${sub}}`, `${base}${sub}`]) {
+      assert.ok(query.includes(`"${variant}"`), `${symbol}: ${variant}`);
+    }
+  }
+  assert.deepEqual(extractShortSymbolTokens('max_iterations'), []);
+  assert.ok(extractShortSymbolTokens('C_L').includes('C_L'));
+});

@@ -235,3 +235,95 @@ test('pdf_read_metadata_preview parse timing benchmark', { skip: process.env.PAP
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+
+test('renderer metadata keeps scientific titles and inverted names with large author lists', async () => {
+  const previousWindow = (globalThis as any).window;
+  const payload: any = { info: {}, lines: [], firstPageText: '' };
+  (globalThis as any).window = { paperquay: { invoke: async () => payload } };
+  try {
+    const { extractLocalPdfMetadataPreview } = await import('../src/services/pdfMetadata.ts');
+    for (const title of ['PDF-based document analysis', 'Joint PDF Modeling of Turbulent Combustion', 'WPS in Atmospheric Modeling', 'Adobe Analytics for Scientific Documents', 'Abstract Algebra and Applications']) {
+      payload.info = { title };
+      assert.equal((await extractLocalPdfMetadataPreview('unrelated.pdf')).title, title);
+    }
+    for (const title of ['Untitled Document', 'Document 12', 'Microsoft Word - export', 'WPS Office', 'Adobe Acrobat', 'PDF Document', 'draft.docx']) {
+      payload.info = { title };
+      assert.equal((await extractLocalPdfMetadataPreview('unrelated.pdf')).title, null);
+    }
+    for (const prefix of ['【摘要】', '[Abstract]', 'Abstract:', '摘要：']) {
+      payload.info = { title: prefix + ' Algebra and Applications' };
+      assert.equal((await extractLocalPdfMetadataPreview('unrelated.pdf')).title, 'Algebra and Applications');
+    }
+    for (const author of ['Last, First', 'Smith, John', 'Smith, J.', 'Smith, J. A.']) {
+      payload.info = { author };
+      assert.deepEqual((await extractLocalPdfMetadataPreview('unrelated.pdf')).authors, [author]);
+    }
+    const authors = Array.from({ length: 12 }, (_, index) => 'Author Name' + index);
+    for (const separator of ['; ', ', ', ' and ']) {
+      payload.info = { author: authors.join(separator) };
+      assert.deepEqual((await extractLocalPdfMetadataPreview('unrelated.pdf')).authors, authors);
+    }
+    for (const [parts, expected] of [
+      [['Multi-', 'fidelity analysis'], 'Multi-fidelity analysis'],
+      [['Approxi-', 'mation methods'], 'Approximation methods'],
+      [['eVTOL - A Review'], 'eVTOL - A Review'],
+    ] as Array<[string[], string]>) {
+      payload.info = {};
+      payload.lines = parts.map((text, index) => ({ text, x: 60, y: 760 - index * 24, width: 200, avgHeight: 20, orderIndex: index }));
+      assert.equal((await extractLocalPdfMetadataPreview('unrelated.pdf')).title, expected);
+    }
+  } finally {
+    if (previousWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = previousWindow;
+  }
+});
+
+
+test('PDF.js summary extraction uses fragment geometry and explicit whitespace', async () => {
+  const ts = require('typescript');
+  const source = readFileSync(path.join(process.cwd(), 'src/services/summarySource.ts'), 'utf8')
+    .replaceAll('import.meta.url', JSON.stringify(new URL('../src/services/summarySource.ts', import.meta.url).href));
+  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  let items: unknown[] = [];
+  let cleaned = 0;
+  let destroyed = 0;
+  const pdfjs = {
+    GlobalWorkerOptions: {},
+    getDocument: () => ({ promise: Promise.resolve({
+      numPages: 1,
+      getPage: async () => ({ getTextContent: async () => ({ items }), cleanup: () => { cleaned += 1; } }),
+      destroy: async () => { destroyed += 1; },
+    }) }),
+  };
+  const dependencies: Record<string, unknown> = {
+    'react-pdf': { pdfjs },
+    './mineru': {},
+    '../utils/pdfJsCompatibility': { buildPdfJsDataDocumentInit: (data: Uint8Array) => ({ data }) },
+    '../shared/promptVersions.cjs': { SUMMARY_PROMPT_VERSION: 'test' },
+    './summaryLanguage': {},
+  };
+  const module = { exports: {} as { extractPdfTextByPdfJs: (data: Uint8Array) => Promise<string> } };
+  new Function('require', 'module', 'exports', compiled)((name: string) => {
+    assert.ok(name in dependencies, 'Unexpected dependency ' + name);
+    return dependencies[name];
+  }, module, module.exports);
+  const fragment = (str: string, x: number, y = 100, width = 20) => ({ str, transform: [10, 0, 0, 10, x, y], width, height: 10 });
+  const cases: Array<[unknown[], string]> = [
+    [[fragment('aero', 0), fragment('dynamic', 20)], 'aerodynamic'],
+    [[fragment('ordinary', 0), fragment('words', 23)], 'ordinary words'],
+    [[fragment('first', 0), fragment('second', 0, 85)], 'first second'],
+    [[{ str: 'aero' }, { str: 'dynamic' }], 'aerodynamic'],
+    [[{ str: 'C' }, { str: '_' }, { str: 'L' }], 'C_L'],
+    [[{ str: 'ordinary ' }, { str: 'words' }], 'ordinary words'],
+    [[{ str: 'first', hasEOL: true }, { str: 'second' }], 'first second'],
+    [[{ str: 'first' }, { str: '', hasEOL: true }, { str: 'second' }], 'first second'],
+    [[{ type: 'beginMarkedContent' }, { str: 'visible' }], 'visible'],
+  ];
+  for (const [fragments, expected] of cases) {
+    items = fragments;
+    assert.equal(await module.exports.extractPdfTextByPdfJs(new Uint8Array([1])), '# Page 1\n' + expected);
+  }
+  assert.equal(cleaned, cases.length);
+  assert.equal(destroyed, cases.length);
+});

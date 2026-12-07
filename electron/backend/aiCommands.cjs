@@ -1,3 +1,4 @@
+const { stripUnclosedThinkTags } = require('../../src/shared/blockReparseSanitizer.cjs');
 const crypto = require('node:crypto');
 const {
   QA_STREAM_EVENT,
@@ -153,17 +154,14 @@ function chunkTranslationBlocks(blocks) {
 }
 
 function stripThinkBlocks(text) {
-  let result = String(text ?? '').trim();
+  const source = String(text ?? '').trim();
+  const result = stripUnclosedThinkTags(source);
+  const unclosed = source.replace(/<(think|thought|scratchpad)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+  const openThinkMatch = unclosed.match(/<(?:think|thought|scratchpad)\b[^>]*>/i);
+  if (result || !openThinkMatch || openThinkMatch.index === undefined) return result;
 
-  result = result.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, '').trim();
-
-  const openThinkMatch = result.match(/<think\b[^>]*>/i);
-  if (!openThinkMatch || openThinkMatch.index === undefined) {
-    return result;
-  }
-
-  const beforeThink = result.slice(0, openThinkMatch.index).trim();
-  const afterThink = result.slice(openThinkMatch.index + openThinkMatch[0].length).trim();
+  const beforeThink = unclosed.slice(0, openThinkMatch.index).trim();
+  const afterThink = unclosed.slice(openThinkMatch.index + openThinkMatch[0].length).trim();
   const finalMarker = findLastFinalTranslationMarker(afterThink);
 
   if (finalMarker) {
@@ -191,7 +189,7 @@ function stripThinkBlocks(text) {
 }
 
 function findLastFinalTranslationMarker(text) {
-  const markerPattern = /(最终译文|最终翻译|最终结果|翻译结果|译文|final translation|translation|result)\s*[:：]\s*/gi;
+  const markerPattern = /(?:^|[\r\n])[ \t]*(?:最终译文|最终翻译|翻译结果|final translation)\s*[:：]\s*/gi;
   let match;
   let lastMatch = null;
 
@@ -222,7 +220,8 @@ function findLastRoleMarker(text) {
 
 function hasTranslationThinkOrMetaPrefix(text) {
   const source = String(text ?? '');
-  if (/<(?:think|thought)\b[^>]*>/i.test(source)) {
+  const unclosed = source.replace(/<(think|thought|scratchpad)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+  if (/<(?:think|thought|scratchpad)\b[^>]*>/i.test(unclosed)) {
     return true;
   }
   return /^\s*(?:(?:thinking|reasoning|thought|analysis|思考过程|思考|推理过程)\s*[:：]|(?:let'?s|i need to|i should|we need to|first,?\s+let'?s)\s+)/i.test(
@@ -271,8 +270,8 @@ function cleanTranslationText(text) {
     }
   }
 
-  result = result.replace(/<\/?(?:think|thought)\b[^>]*>/gi, '').trim();
-  return stripTranslationPrefixes(result, hasThinkOrPrefix);
+  result = result.replace(/<\/?(?:think|thought|scratchpad)\b[^>]*>/gi, '').trim();
+  return stripTranslationPrefixes(result, hasThinkOrPrefix || /<(?:think|thought|scratchpad)\b/i.test(raw));
 }
 
 const METADATA_EXTRACTION_TIMEOUT_MS = 60_000;

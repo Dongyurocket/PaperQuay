@@ -13,6 +13,41 @@ import { buildMineruRagChunks } from '../src/features/reader/readerRag.ts';
 import { buildBlockTranslationInputs } from '../src/features/reader/translationSource.ts';
 import { chunkTranslationBlocks } from '../src/features/reader/readerTranslation.ts';
 import type { MineruPage } from '../src/types/reader.ts';
+import { shouldCreateHotspot } from '../src/utils/bbox.ts';
+
+test('titles and page gaps prevent empty shells from linking to stale predecessors', () => {
+  for (const type of ['paragraph', 'table']) {
+    const source = { type, content: type === 'table' ? { html: '<table><tr><td>A</td></tr></table>' } : { text: 'Source content' } };
+    const empty = { type, content: {}, bbox: [100, 50, 900, 150] as [number, number, number, number] };
+    const afterTitle = flattenMineruPages([[source, { type: 'title', content: { text: 'Section' } }, empty]]);
+    assert.equal(afterTitle[2].contentSourceBlockId, undefined);
+    const distant = flattenMineruPages([[source], [], [], [empty]]);
+    assert.equal(distant[1].contentSourceBlockId, undefined);
+    const nearby = flattenMineruPages([[source], [], [empty]]);
+    assert.equal(nearby[1].contentSourceBlockId, nearby[0].blockId);
+  }
+});
+
+test('cross-page geometry rejects upper-page fragments while missing boxes retain textual continuation', () => {
+  const [prev, next] = flattenMineruPages([
+    [{ type: 'paragraph', content: { text: 'An unfinished fragment' }, bbox: [100, 100, 900, 300], bboxCoordinateSystem: 'normalized-1000' }],
+    [{ type: 'paragraph', content: { text: 'continues here' }, bbox: [100, 400, 900, 500], bboxCoordinateSystem: 'normalized-1000' }],
+  ]);
+  assert.equal(next.continuationOfBlockId, undefined);
+  assert.equal(isLikelyParagraphContinuation(prev, 'An unfinished fragment', { ...next, bbox: [100, 50, 900, 150] }, 'continues here'), false);
+  assert.equal(isLikelyParagraphContinuation({ ...prev, bbox: undefined }, 'An unfinished fragment', { ...next, bbox: undefined }, 'continues here'), true);
+  assert.equal(isLikelyParagraphContinuation({ ...prev, bbox: [100, 600, 900, 950] }, 'An unfinished fragment', { ...next, bbox: [100, 50, 900, 150] }, 'continues here'), true);
+});
+
+test('page aside text is excluded from hotspots and preserves the paragraph continuation chain', () => {
+  const blocks = flattenMineruPages([
+    [{ type: 'paragraph', content: { text: 'An unfinished fragment' } }],
+    [{ type: 'page_aside_text', content: { text: 'Aside' }, bbox: [0, 0, 100, 100] },
+      { type: 'paragraph', content: { text: 'continues here' } }],
+  ]);
+  assert.equal(shouldCreateHotspot(blocks[1]), false);
+  assert.equal(blocks[2].continuationOfBlockId, blocks[0].blockId);
+});
 
 test('empty paragraph blocks point to the previous paragraph content source', () => {
   const pages: MineruPage[] = [

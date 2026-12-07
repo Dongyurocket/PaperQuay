@@ -371,9 +371,7 @@ async function runSingleMineruParse({
     if (current.state === 'failed') {
       const rawErrMsg = current.err_msg || 'MinerU parse failed';
       if (
-        rawErrMsg.toLowerCase().includes('200 pages') ||
-        rawErrMsg.toLowerCase().includes('exceeds limit') ||
-        rawErrMsg.includes('200')
+        /\b200\s*pages?\b|200\s*页|page\s*(?:count|limit|num)[^.\n]{0,24}\b200\b|exceeds?\s*(?:page|max(?:imum)?\s*page|the\s*200[\s-]*page)|exceeds?\s*limit/i.test(rawErrMsg)
       ) {
         throw new Error(
           `MinerU 解析失败：PDF 页数超出 MinerU 云端单次 200 页限制（服务端提示: ${rawErrMsg}）。建议：请使用 PDF 工具将文档按 100~150 页拆分为分卷后再试；或在设置中配置本地部署的 MinerU 服务以解除页数限制。`,

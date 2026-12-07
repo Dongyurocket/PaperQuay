@@ -301,6 +301,45 @@ test('HTML cell scanner handles nested tables, <math> annotations, and malformed
   assert.match(parsed.tableHtml, /\$\\beta\^2\$ 系数/);
 });
 
+test('table scanner preserves comparison formulas, adjacent cells, and nested-table surrounding text', () => {
+  const tableHtml = `<table><tr><td> $V_{flutter} < 1.15 * V_D$ based on FAR § 25.629[4]</td><td>Streamlined strut ( $1/6 < t/c < 1/3$ )</td><td>Extremely improbable $< 10^{-9}$ </td><td>$a<b$ mass</td><td>$C_d < C_{d0}$ $C_1 > C_{l0}$</td><td>$C_d < C_{d0}$ $C_1 > C_{l0}$ margin</td></tr><tr><td>Outer <table><tr><td>Inner</td></tr></table> After</td></tr></table>`;
+  const payload = extractStructuredTableTranslationPayload({ tableHtml });
+  assert.ok(payload);
+
+  assert.deepEqual(payload.slots.map((slot) => slot.text), [
+    '$V_{flutter} < 1.15 * V_D$ based on FAR § 25.629[4]',
+    'Streamlined strut ( $1/6 < t/c < 1/3$ )',
+    'Extremely improbable $< 10^{-9}$',
+    '$a<b$ mass',
+    '$C_d < C_{d0}$ $C_1 > C_{l0}$ margin',
+    'Outer',
+    'Inner',
+    'After',
+  ]);
+
+  const translated = reconstructTranslatedTablePayload(
+    payload,
+    new Map(payload.slots.filter((slot) => slot.kind === 'cell').map((slot) => [slot.slotId, `译:${slot.text}`])),
+  );
+  const parsed = parseTranslatedTablePayload(translated);
+  assert.ok(parsed);
+  assert.match(parsed.tableHtml, /\$V_\{flutter\} &lt; 1\.15 \* V_D\$ based on FAR/);
+  assert.match(parsed.tableHtml, /\$1\/6 &lt; t\/c &lt; 1\/3\$/);
+  assert.match(parsed.tableHtml, /Extremely improbable \$&lt; 10\^{-9\}\$/);
+  assert.match(parsed.tableHtml, /\$a&lt;b\$ mass/);
+  assert.match(parsed.tableHtml, /<td>\$C_d < C_\{d0\}\$ \$C_1 > C_\{l0\}\$<\/td>/);
+  assert.match(parsed.tableHtml, /\$C_d &lt; C_\{d0\}\$ \$C_1 &gt; C_\{l0\}\$ margin/);
+  assert.match(parsed.tableHtml, /<td>译:Outer\s*<table><tr><td>译:Inner<\/td><\/tr><\/table>\s*译:After<\/td>/);
+});
+
+test('MathML without TeX annotation keeps a simple fraction separator', () => {
+  const payload = extractStructuredTableTranslationPayload({
+    tableHtml: '<table><tr><td><math><mfrac><mn>1</mn><mn>2</mn></mfrac></math> ratio</td></tr></table>',
+  });
+  assert.ok(payload);
+  assert.equal(payload.slots[0]?.text, '$1/2$ ratio');
+});
+
 test('oversized 45-row table translates completely across sub-batches without 32-row truncation', async () => {
   const rows = Array.from(
     { length: 45 },

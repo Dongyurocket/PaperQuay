@@ -16,6 +16,7 @@ const BASE_HEIGHTS: Record<string, number> = {
   page_footer: 36,
   page_number: 32,
   page_footnote: 40,
+  page_aside_text: 40,
 };
 
 const VISUAL_BLOCK_TYPES = new Set(['image', 'table', 'equation']);

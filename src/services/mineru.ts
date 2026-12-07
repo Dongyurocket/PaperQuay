@@ -15,8 +15,13 @@ import {
   sanitizeDropCapArtifacts,
   sanitizeFakeSuperscripts,
 } from '../utils/markdown.ts';
-import { joinReadableText } from '../utils/text.ts';
+import { joinReadableText as joinTextParts } from '../utils/text.ts';
 import { sanitizeMineruAssetReference } from '../shared/mineruCachePaths.cjs';
+import {
+  dehyphenateLineBreaks,
+  isPageDecorationBlockType,
+  normalizeDisplayTypography,
+} from '../shared/typographyNormalize.cjs';
 
 export { htmlTableToMarkdown };
 
@@ -25,6 +30,7 @@ export { htmlTableToMarkdown };
 // 之类的资源路径当作正文、图注或翻译输入。
 const STRUCTURAL_CONTENT_KEYS = new Set([
   'type',
+  'raw_type',
   'bbox',
   'path',
   'img_path',
@@ -41,6 +47,10 @@ const STRUCTURAL_CONTENT_KEYS = new Set([
   'bboxPageSize',
 ]);
 
+function joinReadableText(parts: string[]): string {
+  return joinTextParts(parts.map((part) => dehyphenateLineBreaks(part)));
+}
+
 function collectTextParts(input: unknown): string[] {
   if (input == null) {
     return [];
@@ -55,7 +65,25 @@ function collectTextParts(input: unknown): string[] {
   }
 
   if (Array.isArray(input)) {
-    return input.flatMap((item) => collectTextParts(item));
+    const inline = input.every((item) => typeof item === 'string' ||
+      /^(?:text|equation_inline|inline_equation|interline_equation|equation)$/.test(String(getRecord(item)?.type ?? '')));
+    if (!inline) {
+      return input.flatMap(collectTextParts);
+    }
+    let text = '';
+    let previousMath = false;
+    for (const item of input) {
+      const part = collectTextParts(item).join(' ');
+      const math = String(getRecord(item)?.type ?? '').includes('equation');
+      if (text && part && (previousMath || math) && !/\s$/.test(text) && !/^\s/.test(part)) {
+        text += ' ';
+      }
+      text += part;
+      if (part) {
+        previousMath = math;
+      }
+    }
+    return [text];
   }
 
   if (typeof input === 'object') {
@@ -140,20 +168,23 @@ function joinPath(basePath: string, ...segments: string[]): string {
 function extractTypedContentText(
   block: Pick<MineruBlockBase, 'content'>,
   preferredKeys: string[],
-  options: { allowFallback?: boolean } = {},
+  options: { allowFallback?: boolean; mode?: 'first' | 'concat' } = {},
 ): string {
   const content = getRecord(block.content);
 
   if (!content) {
     return options.allowFallback === false
       ? ''
-      : sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content)));
+      : sanitizeFakeSuperscripts(normalizeDisplayTypography(joinReadableText(collectTextParts(block.content))));
   }
 
-  const preferredParts = preferredKeys.flatMap((key) => collectTextParts(content[key]));
+  const preferredParts = preferredKeys.map((key) => joinReadableText(collectTextParts(content[key])))
+    .filter((text) => text.trim());
 
   if (preferredParts.length > 0) {
-    return sanitizeFakeSuperscripts(joinReadableText(preferredParts));
+    return sanitizeFakeSuperscripts(normalizeDisplayTypography(
+      options.mode === 'first' ? preferredParts[0] : joinReadableText(preferredParts),
+    ));
   }
 
   // 图注等语义字段必须支持严格模式：空 caption 不能回退到整个 content，
@@ -162,7 +193,7 @@ function extractTypedContentText(
     return '';
   }
 
-  return sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content)));
+  return sanitizeFakeSuperscripts(normalizeDisplayTypography(joinReadableText(collectTextParts(block.content))));
 }
 
 /**
@@ -205,6 +236,7 @@ export function extractMineruHeadingText(block: MineruBlockBase): string {
 
   const preferred = extractTypedContentText(block, ['title_content', 'text', 'title'], {
     allowFallback: false,
+    mode: 'first',
   });
   if (preferred.trim()) {
     return sanitizeFakeSuperscripts(preferred).replace(/\s+/g, ' ').trim();
@@ -213,7 +245,7 @@ export function extractMineruHeadingText(block: MineruBlockBase): string {
   const rawBlock = block as unknown as Record<string, unknown>;
   for (const fallback of [rawBlock.text, rawBlock.title]) {
     if (typeof fallback === 'string' && fallback.trim()) {
-      return sanitizeFakeSuperscripts(fallback).replace(/\s+/g, ' ').trim();
+      return sanitizeFakeSuperscripts(normalizeDisplayTypography(dehyphenateLineBreaks(fallback))).replace(/\s+/g, ' ').trim();
     }
   }
 
@@ -221,9 +253,13 @@ export function extractMineruHeadingText(block: MineruBlockBase): string {
   return sanitizeFakeSuperscripts(loose).replace(/\s+/g, ' ').trim();
 }
 
-function normalizeRawBlockType(rawType: unknown): string {
+function normalizeRawBlockType(rawType: unknown, textLevel?: unknown): string {
   const type = typeof rawType === 'string' ? rawType : 'paragraph';
   const lowerType = type.toLowerCase();
+
+  if (lowerType === 'text') {
+    return Number(textLevel) > 0 ? 'title' : 'paragraph';
+  }
 
   if (lowerType.includes('title')) {
     return 'title';
@@ -281,19 +317,21 @@ function extractMathText(input: unknown): string {
   return normalizeRawLatexExpression(joinReadableText(collectTextParts(input)));
 }
 
-function renderInlineMarkdownContent(input: unknown): string {
+function renderInlineMarkdownContent(input: unknown, listContext = false): string {
   if (input == null) {
     return '';
   }
 
   if (typeof input === 'string' || typeof input === 'number' || typeof input === 'boolean') {
-    return sanitizeFakeSuperscripts(String(input));
+    // eslint-disable-next-line no-control-regex -- 将 MinerU 列表项中 NUL 占位符转为项目符号以便拆项
+    const text = listContext ? String(input).replace(/\x00/g, '•') : String(input);
+    return sanitizeFakeSuperscripts(normalizeDisplayTypography(dehyphenateLineBreaks(text)));
   }
 
   if (Array.isArray(input)) {
     const parts: string[] = [];
     for (const item of input) {
-      const rendered = renderInlineMarkdownContent(item);
+      const rendered = renderInlineMarkdownContent(item, listContext);
       if (!rendered) continue;
       if (parts.length > 0) {
         const prevTrimmed = parts[parts.length - 1].trimEnd();
@@ -319,11 +357,13 @@ function renderInlineMarkdownContent(input: unknown): string {
 
   if (nodeType === 'text') {
     const textContent = record.content ?? record.text ?? record.value;
-    const str = typeof textContent === 'string' ? textContent : renderInlineMarkdownContent(textContent);
-    return sanitizeFakeSuperscripts(str);
+    const str = typeof textContent === 'string' ? textContent : renderInlineMarkdownContent(textContent, listContext);
+    // eslint-disable-next-line no-control-regex -- 将 MinerU 列表项中 NUL 占位符转为项目符号以便拆项
+    const normalizedInput = listContext ? str.replace(/\x00/g, '•') : str;
+    return sanitizeFakeSuperscripts(normalizeDisplayTypography(dehyphenateLineBreaks(normalizedInput)));
   }
 
-  if (nodeType === 'equation_inline') {
+  if (nodeType === 'equation_inline' || nodeType === 'inline_equation') {
     const mathText = extractMathText(record);
     return mathText ? `$${mathText}$` : '';
   }
@@ -356,7 +396,7 @@ function renderInlineMarkdownContent(input: unknown): string {
       continue;
     }
 
-    const rendered = renderInlineMarkdownContent(record[key]);
+    const rendered = renderInlineMarkdownContent(record[key], listContext);
 
     if (rendered) {
       return rendered;
@@ -368,12 +408,13 @@ function renderInlineMarkdownContent(input: unknown): string {
   // <table> 源码之类的噪声。
   return Object.entries(record)
     .filter(([key]) => !STRUCTURAL_CONTENT_KEYS.has(key) && key !== 'html')
-    .map(([, value]) => renderInlineMarkdownContent(value))
+    .map(([, value]) => renderInlineMarkdownContent(value, listContext))
     .join('');
 }
 
 function cleanMineruListText(value: string): string {
-  return removeSpelledMineruTokenNoise(value)
+  const lines = value.split(/\r?\n/).filter((line) => !isMineruListMetadataNoise(line));
+  return removeSpelledMineruTokenNoise(lines.join('\n'))
     // eslint-disable-next-line no-misleading-character-class -- 需要匹配零宽连接符等组合字符，保持原有语义
     .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
     .replace(/\btext\s*[_-]?\s*l\s*ist\s*text\b/gi, '')
@@ -390,11 +431,12 @@ function cleanMineruListText(value: string): string {
 function isMineruListMetadataNoise(value: string): boolean {
   const normalized = value
     // eslint-disable-next-line no-misleading-character-class -- 需要匹配零宽连接符等组合字符，保持原有语义
-    .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
-    .replace(/[^a-z]/gi, '')
-    .toLowerCase();
+    .replace(/[\u200b\u200c\u200d\ufeff\u2060]/g, '')
+    // eslint-disable-next-line no-control-regex -- Strip metadata control bytes only.
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .trim();
 
-  return normalized === 'text' || normalized === 'list' || normalized === 'textlist';
+  return !normalized || /^(?:text[\s_-]*list(?:\s+text)?|text\s+ist\s+text)$/i.test(normalized);
 }
 
 interface ParsedListItem {
@@ -406,6 +448,15 @@ interface ParsedListItem {
 const ORDERED_LIST_MARKER_PATTERN = /^(\d+[.)])\s+([\s\S]+)$/;
 const PREFIXED_LIST_MARKER_PATTERN = /^(\(\d+\)|\[\d+\]|[a-zA-Z]\))\s+([\s\S]+)$/;
 const UNORDERED_LIST_MARKER_PATTERN = /^[-*+]\s+([\s\S]+)$/;
+
+function hasPackedListBoundary(prefix: string): boolean {
+  const endsInReference = /\b(?:Eq\.?|Fig\.?|Tab\.?|Sec\.?|Ref\.?|No\.?|Part|Step|Case|Chapter|Appendix|Vol\.?|pp\.?)$/i.test(prefix);
+  const endsInOrdinalLabel = /\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+(?:part|step|case|chapter|appendix)$/i.test(prefix);
+  if (endsInReference && !endsInOrdinalLabel) {
+    return false;
+  }
+  return /[.!?。！？;；:：)\]]$/.test(prefix) || prefix.length >= 12;
+}
 
 function splitPackedSequentialMarkersInLine(line: string): string {
   const trimmed = line.trim();
@@ -431,6 +482,11 @@ function splitPackedSequentialMarkersInLine(line: string): string {
         break;
       }
       const splitAt = searchFrom + match.index;
+      const prefix = result.slice(result.lastIndexOf('\n', splitAt) + 1, splitAt).trimEnd();
+      if (!hasPackedListBoundary(prefix)) {
+        searchFrom = splitAt + match[0].length + String(expected).length + 1;
+        continue;
+      }
       const wsLen = match[0].length;
       result = `${result.slice(0, splitAt)}\n${result.slice(splitAt + wsLen)}`;
       searchFrom = splitAt + 1 + String(expected).length + 2;
@@ -454,6 +510,11 @@ function splitPackedSequentialMarkersInLine(line: string): string {
         break;
       }
       const splitAt = searchFrom + match.index;
+      const prefix = result.slice(result.lastIndexOf('\n', splitAt) + 1, splitAt).trimEnd();
+      if (!hasPackedListBoundary(prefix)) {
+        searchFrom = splitAt + match[0].length + String(expected).length + 1;
+        continue;
+      }
       const wsLen = match[0].length;
       result = `${result.slice(0, splitAt)}\n${result.slice(splitAt + wsLen)}`;
       searchFrom = splitAt + 1 + String(expected).length + 3;
@@ -463,7 +524,7 @@ function splitPackedSequentialMarkersInLine(line: string): string {
     return result;
   }
 
-  return trimmed;
+  return line;
 }
 
 function splitListItems(value: string, options: { splitPackedSequential?: boolean } = {}): ParsedListItem[] {
@@ -514,6 +575,10 @@ function splitListItems(value: string, options: { splitPackedSequential?: boolea
     }
 
     const unorderedMatch = line.match(UNORDERED_LIST_MARKER_PATTERN);
+    if (!unorderedMatch && /^\s+/.test(rawLine) && items.length > 0) {
+      items[items.length - 1].text += `\n  ${line}`;
+      continue;
+    }
     const body = (unorderedMatch ? unorderedMatch[1] : line).trim();
     if (body && !isMineruListMetadataNoise(body)) {
       items.push({ kind: 'unordered', marker: '-', text: body });
@@ -554,7 +619,7 @@ export function renderListMarkdownContent(input: unknown): string {
     const record = getRecord(item);
     const content = record?.item_content ?? record?.list_content ?? record?.content ?? item;
 
-    return splitListItems(sanitizeFakeSuperscripts(renderInlineMarkdownContent(content)), {
+    return splitListItems(sanitizeFakeSuperscripts(renderInlineMarkdownContent(content, true)), {
       splitPackedSequential,
     });
   });
@@ -582,9 +647,9 @@ export function extractTableHtmlFromMineruBlock(
   block: PositionedMineruBlock,
 ): string | undefined {
   const content = getRecord(block.content);
-  const html = content?.html ?? content?.table_body;
-
-  return typeof html === 'string' && html.trim() ? html : undefined;
+  return [content?.html, content?.table_body].find(
+    (html): html is string => typeof html === 'string' && /<table\b[^>]*>[\s\S]*<\/table\s*>/i.test(html),
+  );
 }
 
 export function extractMineruAssetPathFromBlock(
@@ -592,29 +657,24 @@ export function extractMineruAssetPathFromBlock(
 ): string | undefined {
   const content = getRecord(block.content);
   const imageSource = getRecord(content?.image_source);
-  const candidate =
-    imageSource?.path ??
-    content?.img_path ??
-    content?.path ??
-    content?.image_path;
+  for (const candidate of [imageSource?.path, content?.img_path, content?.path, content?.image_path]) {
+    if (typeof candidate !== 'string') {
+      continue;
+    }
 
-  if (typeof candidate !== 'string') {
-    return undefined;
+    const trimmed = candidate.trim();
+    // 跨页表格分片可能只保留目录名，继续尝试其他资产字段。
+    if (!trimmed || /[\\/]$/.test(trimmed)) {
+      continue;
+    }
+
+    const segments = trimmed.split(/[\\/]/).filter(Boolean);
+    const baseName = segments[segments.length - 1];
+    if (baseName && baseName !== '.' && baseName !== '..' && sanitizeMineruAssetReference(trimmed)) {
+      return trimmed;
+    }
   }
-
-  const trimmed = candidate.trim();
-
-  // MinerU 跨页合并表格后，后续分片的资源路径只剩目录没有文件名
-  //（如 v2 的 "images/"），不能作为资源文件加载，否则会把目录路径
-  // 传给后端读取并触发 “Path is not a file” 报错。
-  if (!trimmed || /[\\/]$/.test(trimmed)) {
-    return undefined;
-  }
-
-  const segments = trimmed.split(/[\\/]/).filter(Boolean);
-  const baseName = segments[segments.length - 1];
-
-  return baseName && baseName !== '.' && baseName !== '..' ? trimmed : undefined;
+  return undefined;
 }
 
 export function resolveMineruAssetPath(
@@ -699,11 +759,13 @@ function extractRawPreservedText(input: unknown): string {
         if (typeof item === 'string') {
           return item.replace(/\r\n?/g, '\n');
         }
-        return renderInlineMarkdownContent(item);
+        return extractRawPreservedText(item);
       })
       .join('');
   }
-  return renderInlineMarkdownContent(input);
+  const record = getRecord(input);
+  if (!record) return String(input);
+  return extractRawPreservedText(record.content ?? record.text ?? record.value ?? '');
 }
 
 function extractCodeFromMineruBlock(block: PositionedMineruBlock): {
@@ -828,8 +890,9 @@ function toMarkdownFragment(block: PositionedMineruBlock, plainText: string): st
     case 'image': {
       // 无图注且无 OCR 正文的视觉块不产生文本片段：纯资源路径不应成为
       // 翻译单元，界面也不需要“未提取到文本”之类的占位说明。
-      const imageText = structuredMarkdown || plainText;
-      return imageText || '';
+      const caption = extractTypedContentText(block, ['image_caption', 'chart_caption', 'caption'], { allowFallback: false });
+      const footnote = extractTypedContentText(block, ['image_footnote', 'chart_footnote', 'footnote'], { allowFallback: false });
+      return [caption, footnote].filter(Boolean).join('\n\n') || structuredMarkdown || plainText || '';
     }
     case 'table': {
       const formatted = formatTableMarkdownParts(block);
@@ -903,8 +966,8 @@ function normalizeMineruBlock(
   const bbox = readBBox(rawBlock.bbox);
 
   return {
-    type: normalizeRawBlockType(rawBlock.type),
-    content: rawBlock.content ?? null,
+    type: mapFlatContentType(rawBlock),
+    content: pickFlatContent(rawBlock),
     bbox,
     bboxCoordinateSystem: readCoordinateSystem(
       rawBlock.bboxCoordinateSystem,
@@ -915,43 +978,7 @@ function normalizeMineruBlock(
 }
 
 function mapFlatContentType(rawBlock: Record<string, unknown>): string {
-  const rawType = typeof rawBlock.type === 'string' ? rawBlock.type : 'text';
-  const lowerType = rawType.toLowerCase();
-  const textLevel = toFiniteNumber(rawBlock.text_level);
-
-  if (lowerType === 'text') {
-    return textLevel && textLevel > 0 ? 'title' : 'paragraph';
-  }
-
-  if (lowerType.includes('equation')) {
-    return 'equation';
-  }
-
-  if (lowerType.includes('algorithm')) {
-    return 'algorithm';
-  }
-
-  if (lowerType.includes('code')) {
-    return 'code';
-  }
-
-  if (lowerType.includes('table')) {
-    return 'table';
-  }
-
-  if (lowerType.includes('image')) {
-    return 'image';
-  }
-
-  if (lowerType.includes('chart') || lowerType.includes('figure')) {
-    return 'image';
-  }
-
-  if (lowerType.includes('list')) {
-    return 'list';
-  }
-
-  return rawType;
+  return normalizeRawBlockType(rawBlock.type, getRecord(rawBlock.content)?.text_level ?? rawBlock.text_level);
 }
 
 function pickFlatContent(rawBlock: Record<string, unknown>): Record<string, unknown> {
@@ -977,10 +1004,14 @@ function pickFlatContent(rawBlock: Record<string, unknown>): Record<string, unkn
     'lang',
     'sub_type',
   ];
-  const content: Record<string, unknown> = {};
+  contentKeys.push('html', 'image_source', 'path', 'image_path', 'caption', 'footnote',
+    'paragraph_content', 'title_content', 'list_content', 'list_items', 'math_content', 'latex');
+  const nestedContent = getRecord(rawBlock.content);
+  const content: Record<string, unknown> = nestedContent ? { ...nestedContent } :
+    rawBlock.content != null ? { value: rawBlock.content } : {};
 
   for (const key of contentKeys) {
-    if (key in rawBlock) {
+    if (!(key in content) && key in rawBlock) {
       content[key] = rawBlock[key];
     }
   }
@@ -1015,62 +1046,47 @@ function parseFlatContentList(items: unknown[]): MineruPage[] {
 }
 
 function mapMiddleBlockType(rawType: unknown): string {
-  const type = typeof rawType === 'string' ? rawType : 'paragraph';
-  const lowerType = type.toLowerCase();
-
-  if (lowerType.includes('title')) {
-    return 'title';
-  }
-
-  if (lowerType.includes('table')) {
-    return 'table';
-  }
-
-  if (lowerType.includes('image')) {
-    return 'image';
-  }
-
-  if (lowerType.includes('equation')) {
-    return 'equation';
-  }
-
-  if (lowerType.includes('list')) {
-    return 'list';
-  }
-
-  return 'paragraph';
+  return normalizeRawBlockType(rawType);
 }
 
 function extractMiddleContent(rawBlock: Record<string, unknown>): Record<string, unknown> {
-  const lines = Array.isArray(rawBlock.lines) ? rawBlock.lines : [];
-  const spanTextParts = lines.flatMap((line) => {
-    if (!line || typeof line !== 'object') {
-      return [];
+  const content = pickFlatContent(rawBlock);
+  const textLines: string[] = [];
+  const visit = (block: Record<string, unknown>) => {
+    const nestedContent = pickFlatContent(block);
+    for (const key of ['html', 'table_body', 'img_path', 'image_path', 'image_source']) {
+      if (nestedContent[key] && !content[key]) content[key] = nestedContent[key];
     }
-
-    const spans = (line as Record<string, unknown>).spans;
-
-    if (!Array.isArray(spans)) {
-      return [];
+    for (const line of Array.isArray(block.lines) ? block.lines : []) {
+      const spans = getRecord(line)?.spans;
+      if (!Array.isArray(spans)) continue;
+      const text = spans.map((span) => {
+        const rawSpan = getRecord(span);
+        if (!rawSpan) return '';
+        const type = rawSpan.type;
+        if (type === 'inline_equation' || type === 'interline_equation') {
+          const math = extractMathText(rawSpan);
+          return type === 'inline_equation' ? `$${math}$` : `$$\n${math}\n$$`;
+        }
+        if (type === 'text' || type == null) {
+          return extractRawPreservedText(rawSpan.content ?? rawSpan.text ?? '');
+        }
+        for (const key of ['html', 'table_body', 'img_path', 'image_path', 'image_source']) {
+          if (rawSpan[key] && !content[key]) content[key] = rawSpan[key];
+        }
+        return '';
+      }).join('');
+      if (text) textLines.push(text);
     }
-
-    return spans.flatMap((span) => {
-      if (!span || typeof span !== 'object') {
-        return [];
-      }
-
-      const rawSpan = span as Record<string, unknown>;
-
-      return collectTextParts(
-        rawSpan.content ?? rawSpan.text ?? rawSpan.latex ?? rawSpan.img_path ?? null,
-      );
-    });
-  });
-
-  return {
-    text: joinReadableText(spanTextParts),
-    raw_type: rawBlock.type,
+    for (const child of Array.isArray(block.blocks) ? block.blocks : []) {
+      const nested = getRecord(child);
+      if (nested) visit(nested);
+    }
   };
+  visit(rawBlock);
+  if (textLines.length > 0) content.text = textLines.join('\n');
+  content.raw_type = rawBlock.type;
+  return content;
 }
 
 function parseMiddleJson(raw: Record<string, unknown>): MineruPage[] {
@@ -1125,7 +1141,6 @@ export function parseMineruPages(payload: string | unknown): MineruPage[] {
       ) {
         const values = Object.values(pageCandidate as Record<string, unknown>);
         if (
-          values.length > 0 &&
           values.every((v) => v && typeof v === 'object' && 'type' in (v as Record<string, unknown>))
         ) {
           return values;
@@ -1440,13 +1455,6 @@ export interface FlattenMineruPagesOptions {
   state?: FlattenMineruPagesState;
 }
 
-const FLATTEN_PAGE_DECORATION_TYPES = new Set([
-  'page_header',
-  'page_footer',
-  'page_number',
-  'page_footnote',
-]);
-
 const CONTINUATION_TERMINAL_PUNCT_PATTERN = /[.!?:;。！？：；…]["”’」』)\]]*$/;
 const NON_CONTINUATION_NEXT_START_PATTERN =
   /^(?:[-*+•▪◦]\s+|\d+(?:\.\d+)*[.)、]\s+|\(\d+\)\s*|\[\d+\]\s*|[a-zA-Z]\)\s+|(?:Table|Tab\.|Fig\.|Figure|Algorithm|Listing|Theorem|Lemma|Proposition|Definition|Corollary|Proof|Remark|Appendix|Section|Chapter)\s*(?:\d|[A-Z]|[.:])|第[一二三四五六七八九十百\d]+[章节条款部分]|图\s*\d|表\s*\d|算法\s*\d|引理|定理|证明)/;
@@ -1490,6 +1498,16 @@ export function isLikelyParagraphContinuation(
   }
 
   const isNextPage = nextBlock.pageIndex === prevBlock.pageIndex + 1;
+  if (isNextPage) {
+    const prevFrac = normalizeBBoxFraction(prevBlock);
+    const nextFrac = normalizeBBoxFraction(nextBlock);
+    if (prevFrac && nextFrac && (
+      (prevFrac[3] < 0.45 && nextFrac[1] >= 0.25) ||
+      (prevFrac[1] < 0.25 && nextFrac[1] < 0.25 && prevFrac[3] < 0.35)
+    )) {
+      return false;
+    }
+  }
   let isSamePageNextColumn = false;
   if (!isNextPage && nextBlock.pageIndex === prevBlock.pageIndex) {
     const prevFrac = normalizeBBoxFraction(prevBlock);
@@ -1557,11 +1575,21 @@ export function flattenMineruPages(
     options?.state?.lastLogicalContinuationAnchor ?? null;
 
   const flattened = blocks.map((block) => {
-    if (FLATTEN_PAGE_DECORATION_TYPES.has(block.type)) {
+    if (isPageDecorationBlockType(block.type)) {
       // 页眉、页脚、页码与页脚注不应打断正文跨页续段的判定
       return block;
     }
 
+    if (block.type === 'title') {
+      lastTextParagraph = null;
+      lastContentfulTable = null;
+    }
+    if (lastTextParagraph && block.pageIndex - lastTextParagraph.pageIndex > 2) {
+      lastTextParagraph = null;
+    }
+    if (lastContentfulTable && block.pageIndex - lastContentfulTable.pageIndex > 2) {
+      lastContentfulTable = null;
+    }
     const blockText = extractTextFromMineruBlock(block).trim();
     const isEmptyParagraphContinuation =
       block.type === 'paragraph' &&
@@ -1655,7 +1683,9 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
     // 图注、表格正文与表注都进入索引，确保 RAG 与摘要完整可见。
     const caption = extractCaptionFromMineruBlock(block);
     const tableHtml = extractTableHtmlFromMineruBlock(block);
-    const tableText = tableHtml ? htmlTableToMarkdown(tableHtml) : '';
+    const markdown = getRecord(block.content)?.markdown;
+    const tableText = tableHtml ? htmlTableToMarkdown(tableHtml)
+      : typeof markdown === 'string' && isMarkdownTableBlock(markdown) ? normalizeDisplayTypography(markdown) : '';
     const footnote = extractTableFootnoteFromMineruBlock(block);
 
     return [caption, tableText, footnote].map((value) => value.trim()).filter(Boolean).join('\n\n');
@@ -1668,6 +1698,7 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
       'image_footnote',
       'chart_footnote',
       'caption',
+      'footnote',
     ]);
   }
 
@@ -1689,7 +1720,7 @@ export function extractTextFromMineruBlock(block: PositionedMineruBlock): string
     return [caption, lines.join('\n')].filter(Boolean).join('\n');
   }
 
-  return sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(joinReadableText(collectTextParts(block.content))));
+  return sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(normalizeDisplayTypography(joinReadableText(collectTextParts(block.content)))));
 }
 
 export function extractTranslatableMarkdownFromMineruBlock(

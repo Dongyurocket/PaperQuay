@@ -3,6 +3,7 @@ const path = require('node:path');
 const sqliteVec = require('sqlite-vec');
 const { DatabaseSync, sqlStringLiteral } = require('../nodeSqlite.cjs');
 const { toError } = require('../utils.cjs');
+const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
 
 const MAX_VECTOR_DIMENSION = 32768;
 
@@ -302,83 +303,54 @@ function dropFtsObjects(db) {
 
 function createFtsObjects(db, tokenizer) {
   db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS ${FTS_TABLE_NAME} USING fts5(
-      text,
-      content='rag_chunks',
-      content_rowid='id',
-      tokenize='${tokenizer}'
-    );
-
-    CREATE TRIGGER IF NOT EXISTS rag_chunks_ai AFTER INSERT ON rag_chunks BEGIN
-      INSERT INTO rag_chunks_fts(rowid, text) VALUES (new.id, new.text);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS rag_chunks_ad AFTER DELETE ON rag_chunks BEGIN
-      INSERT INTO rag_chunks_fts(rag_chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS rag_chunks_au AFTER UPDATE ON rag_chunks BEGIN
-      INSERT INTO rag_chunks_fts(rag_chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
-      INSERT INTO rag_chunks_fts(rowid, text) VALUES (new.id, new.text);
+    CREATE VIRTUAL TABLE ${FTS_TABLE_NAME} USING fts5(text, tokenize='${tokenizer}');
+    CREATE TRIGGER rag_chunks_ad AFTER DELETE ON rag_chunks BEGIN
+      DELETE FROM rag_chunks_fts WHERE rowid = old.id;
     END;
   `);
 }
 
 function rebuildFtsIndex(db, metaKey) {
-  db.exec(`INSERT INTO ${FTS_TABLE_NAME}(${FTS_TABLE_NAME}) VALUES('rebuild')`);
-  db.prepare(`
-    INSERT INTO rag_store_meta (key, value)
-    VALUES (?, ?)
+  db.exec(`DELETE FROM ${FTS_TABLE_NAME}`);
+  const insert = db.prepare(`INSERT INTO ${FTS_TABLE_NAME}(rowid, text) VALUES (?, ?)`);
+  for (const row of db.prepare('SELECT id, text FROM rag_chunks').iterate()) {
+    insert.run(row.id, normalizeTextForSearch(row.text));
+  }
+  const writeMeta = db.prepare(`
+    INSERT INTO rag_store_meta (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `).run(
-    metaKey,
-    String(Date.now()),
-  );
+  `);
+  writeMeta.run(metaKey, String(Date.now()));
+  writeMeta.run('fts_norm_version', 'v1');
 }
 
-// 中文全文检索依赖 FTS5 trigram 分词：unicode61 会把整段中文当成一个 token，
-// 导致中文关键词完全无法命中；trigram 按 3 字滑窗索引，天然支持中文子串匹配，
-// 对英文则退化为子串匹配（召回更高）。旧库使用 unicode61 时自动重建为 trigram。
 function initializeFtsSchema(db, { disabled = false } = {}) {
-  if (disabled) {
-    return false;
-  }
+  if (disabled) return false;
 
   try {
-    const existingTokenizer = existingFtsTokenizer(db);
-    let activeTokenizer = 'trigram';
-    let recreated = false;
+    const tokenizer = existingFtsTokenizer(db);
+    const version = db.prepare('SELECT value FROM rag_store_meta WHERE key = ?').get('fts_norm_version');
+    if (tokenizer === 'trigram' && version?.value === 'v1') return true;
 
-    try {
-      if (existingTokenizer !== 'trigram') {
+    const rebuild = (nextTokenizer) => {
+      db.exec('SAVEPOINT rag_fts_migration');
+      try {
         dropFtsObjects(db);
-        createFtsObjects(db, 'trigram');
-        recreated = true;
+        createFtsObjects(db, nextTokenizer);
+        rebuildFtsIndex(db, nextTokenizer === 'trigram' ? FTS_TRIGRAM_META_KEY : FTS_UNICODE61_META_KEY);
+        db.exec('RELEASE rag_fts_migration');
+      } catch (error) {
+        db.exec('ROLLBACK TO rag_fts_migration');
+        db.exec('RELEASE rag_fts_migration');
+        throw error;
       }
-    } catch (trigramError) {
-      // 运行环境 SQLite 过旧不支持 trigram 时回退到 unicode61，保持英文检索可用。
-      // 无条件重建：进入本分支时 FTS 对象可能已被 drop，按 existingTokenizer 条件跳过
-      // 会留下缺失 FTS 表的坏状态。
-      console.warn(
-        '[paperquay] FTS5 trigram tokenizer unavailable; falling back to unicode61.',
-        toError(trigramError),
-      );
-      activeTokenizer = 'unicode61';
-      dropFtsObjects(db);
-      createFtsObjects(db, 'unicode61');
-      recreated = true;
+    };
+    try {
+      rebuild('trigram');
+    } catch (error) {
+      console.warn('[paperquay] FTS5 trigram tokenizer unavailable; falling back to unicode61.', toError(error));
+      if (tokenizer !== 'unicode61' || version?.value !== 'v1') rebuild('unicode61');
     }
-
-    const metaKey =
-      activeTokenizer === 'trigram' ? FTS_TRIGRAM_META_KEY : FTS_UNICODE61_META_KEY;
-    const initialized = db
-      .prepare('SELECT value FROM rag_store_meta WHERE key = ?')
-      .get(metaKey);
-
-    if (recreated || !initialized) {
-      rebuildFtsIndex(db, metaKey);
-    }
-
     return true;
   } catch (error) {
     console.warn('[paperquay] SQLite FTS5 is unavailable; local RAG will use vector retrieval only.', toError(error));

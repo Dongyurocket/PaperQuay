@@ -39,6 +39,7 @@ import {
   extractTextFromMineruBlock,
   renderListMarkdownContent,
 } from '../../services/mineru';
+import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs';
 import { htmlTableToMarkdown } from '../../utils/markdown';
 import type { BlockReparseOverrideApi } from '../../services/blockReparseOverrides';
 import type {
@@ -275,12 +276,7 @@ function BlockViewer({
       );
 
       return hidePageDecorations
-        ? pageContentBlocks.filter(
-            (block) =>
-              !['page_header', 'page_footer', 'page_number', 'page_footnote'].includes(
-                block.type,
-              ),
-          )
+        ? pageContentBlocks.filter((block) => !isPageDecorationBlockType(block.type))
         : pageContentBlocks;
     },
     [blocks, hiddenBlockIds, hidePageDecorations],
@@ -391,7 +387,7 @@ function BlockViewer({
   ) => {
     // AI 重析始终引用原始 OCR（含表格标记）；手动编辑则从当前生效文本开始。
     const originalText = resolveOriginalText(block);
-    const currentText = blockOverrides[block.blockId] || originalText;
+    const currentText = blockOverrides[block.blockId] || block.textOverride || originalText;
 
     setReparseTarget({
       block,

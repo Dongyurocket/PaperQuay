@@ -13,6 +13,7 @@ type KatexMacroValue = string | ((context: KatexMacroContext) => string);
  */
 export const ACADEMIC_KATEX_MACROS: Readonly<Record<string, KatexMacroValue>> = Object.freeze({
   '\\bm': '\\boldsymbol{#1}',
+  '\\mathbfit': '\\boldsymbol{#1}',
   '\\label': (context: KatexMacroContext) => {
     context.consumeArgs(1);
     return '';
@@ -21,6 +22,11 @@ export const ACADEMIC_KATEX_MACROS: Readonly<Record<string, KatexMacroValue>> = 
   '\\notag': '',
   '\\mbox': '\\text{#1}',
   '\\degree': '^{\\circ}',
+  '\\textdegree': '^{\\circ}',
+  '\\textmu': '\\mu',
+  '\\framebox': '\\boxed{#1}',
+  '\\eqref': '\\text{(#1)}',
+  '\\ref': '\\text{#1}',
   '\\celsius': '^{\\circ}\\mathrm{C}',
   '\\mathbbm': '\\mathbb{#1}',
   '\\RR': '\\mathbb{R}',
@@ -96,29 +102,158 @@ function convertEqnarrayToAligned(latex: string): string {
 }
 
 function normalizeLegacyTexFonts(latex: string): string {
-  return latex
-    .replace(/\{\\rm\s+([^{}]+)\}/g, '\\mathrm{$1}')
-    .replace(/\{\\bf\s+([^{}]+)\}/g, '\\mathbf{$1}')
-    .replace(/\{\\it\s+([^{}]+)\}/g, '\\mathit{$1}')
-    .replace(/\{\\cal\s+([^{}]+)\}/g, '\\mathcal{$1}')
-    .replace(/\{\\sf\s+([^{}]+)\}/g, '\\mathsf{$1}')
-    .replace(/\{\\tt\s+([^{}]+)\}/g, '\\mathtt{$1}');
+  const conversions: Array<[string, string]> = [
+    ['rm', '\\mathrm'], ['bf', '\\mathbf'], ['it', '\\mathit'],
+    ['cal', '\\mathcal'], ['sf', '\\mathsf'], ['tt', '\\mathtt'],
+  ];
+  for (const [legacy, command] of conversions) {
+    const body = '((?:\\\\[A-Za-z]+(?:\\{[^{}]*\\})?|[^{}])+?)';
+    const contextual = new RegExp(`(\\\\[A-Za-z]+|[_^])(\\s*)\\{\\\\${legacy}\\s+${body}\\}`, 'g');
+    latex = latex.replace(contextual, (_match, prefix: string, spacing: string, content: string) =>
+      `${prefix}${spacing}{{${command}{${content}}}}`,
+    );
+    const standalone = new RegExp(`\\{\\\\${legacy}\\s+${body}\\}`, 'g');
+    latex = latex.replace(standalone, `${command}{$1}`);
+  }
+  return latex;
 }
 
 const LEFT_RIGHT_TOKEN_PATTERN =
   /(?<!\\)((?:\\\\)*)\\(left|right)(?=\s*(?:[()[\]|/.<>]|\\(?:[{}|]|langle|rangle|lvert|rvert|lVert|rVert|lceil|rceil|lfloor|rfloor|lbrace|rbrace|lbrack|rbrack|lgroup|rgroup|lmoustache|rmoustache|vert|Vert|backslash|uparrow|downarrow|updownarrow|Uparrow|Downarrow|Updownarrow)))/g;
 
-function balanceLeftRightDelimiters(latex: string): string {
-  if (!latex.includes('\\left') && !latex.includes('\\right')) {
-    return latex;
+const BALANCED_MATH_ENVIRONMENTS = new Set([
+  'aligned',
+  'alignedat',
+  'gathered',
+  'split',
+  'cases',
+  'dcases',
+  'array',
+  'darray',
+  'matrix',
+  'pmatrix',
+  'bmatrix',
+  'Bmatrix',
+  'vmatrix',
+  'Vmatrix',
+  'smallmatrix',
+]);
+
+const ENV_REQUIRED_ARG_COUNT: Record<string, number> = {
+  array: 1,
+  darray: 1,
+  alignedat: 1,
+};
+
+function countPrecedingBackslashes(value: string, index: number): number {
+  let count = 0;
+  let cursor = index - 1;
+  while (cursor >= 0 && value[cursor] === '\\') {
+    count += 1;
+    cursor -= 1;
+  }
+  return count;
+}
+
+function consumeBalancedBraceGroup(value: string, start: number): number {
+  let cursor = start;
+  while (cursor < value.length && /\s/.test(value[cursor])) {
+    cursor += 1;
+  }
+  if (value[cursor] !== '{') {
+    return start;
+  }
+  let depth = 0;
+  for (let i = cursor; i < value.length; i += 1) {
+    if (value[i] === '{' && countPrecedingBackslashes(value, i) % 2 === 0) {
+      depth += 1;
+    } else if (value[i] === '}' && countPrecedingBackslashes(value, i) % 2 === 0) {
+      depth -= 1;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return start;
+}
+
+function findMatchingEnvEnd(value: string, envName: string, bodyStart: number): { endStart: number; endAfter: number } | null {
+  const tokenRe = /\\(begin|end)\s*\{([A-Za-z*]+)\}/g;
+  tokenRe.lastIndex = bodyStart;
+  let depth = 1;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(value)) !== null) {
+    if (countPrecedingBackslashes(value, match.index) % 2 === 1) {
+      continue;
+    }
+    if (match[2] !== envName) {
+      continue;
+    }
+    if (match[1] === 'begin') {
+      depth += 1;
+    } else {
+      depth -= 1;
+      if (depth === 0) {
+        return { endStart: match.index, endAfter: tokenRe.lastIndex };
+      }
+    }
+  }
+  return null;
+}
+
+function balanceLeftRightUnit(unit: string, allowTrailingTag: boolean): string {
+  const tokens: Array<{ kind: 'left' | 'right' }> = [];
+  let cursor = 0;
+  let rebuilt = '';
+
+  while (cursor < unit.length) {
+    if (unit[cursor] === '\\' && countPrecedingBackslashes(unit, cursor) % 2 === 0) {
+      const beginMatch = unit.slice(cursor).match(/^\\begin\s*\{([A-Za-z*]+)\}/);
+      if (beginMatch) {
+        const envName = beginMatch[1];
+        const afterBegin = cursor + beginMatch[0].length;
+        const matched = findMatchingEnvEnd(unit, envName, afterBegin);
+        if (matched) {
+          if (BALANCED_MATH_ENVIRONMENTS.has(envName)) {
+            let bodyStart = afterBegin;
+            // 可选对齐参数（如 \begin{array}[t]{r l}）
+            const optMatch = unit.slice(bodyStart).match(/^\s*\[[^\]]*\]/);
+            if (optMatch) {
+              bodyStart += optMatch[0].length;
+            }
+            const reqArgs = ENV_REQUIRED_ARG_COUNT[envName] ?? 0;
+            for (let a = 0; a < reqArgs; a += 1) {
+              bodyStart = consumeBalancedBraceGroup(unit, bodyStart);
+            }
+            const header = unit.slice(cursor, bodyStart);
+            const innerBody = unit.slice(bodyStart, matched.endStart);
+            const closer = unit.slice(matched.endStart, matched.endAfter);
+            rebuilt += `${header}${balanceLeftRightEnvBody(innerBody)}${closer}`;
+          } else {
+            rebuilt += unit.slice(cursor, matched.endAfter);
+          }
+          cursor = matched.endAfter;
+          continue;
+        }
+      }
+
+      LEFT_RIGHT_TOKEN_PATTERN.lastIndex = cursor;
+      const lrMatch = LEFT_RIGHT_TOKEN_PATTERN.exec(unit);
+      if (lrMatch && lrMatch.index === cursor) {
+        tokens.push({ kind: lrMatch[2] === 'left' ? 'left' : 'right' });
+        rebuilt += lrMatch[0];
+        cursor += lrMatch[0].length;
+        continue;
+      }
+    }
+    rebuilt += unit[cursor];
+    cursor += 1;
   }
 
   let depth = 0;
   let missingLeft = 0;
-  LEFT_RIGHT_TOKEN_PATTERN.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = LEFT_RIGHT_TOKEN_PATTERN.exec(latex)) !== null) {
-    if (match[2] === 'left') {
+  for (const token of tokens) {
+    if (token.kind === 'left') {
       depth += 1;
     } else if (depth > 0) {
       depth -= 1;
@@ -129,16 +264,16 @@ function balanceLeftRightDelimiters(latex: string): string {
   const missingRight = depth;
 
   if (missingLeft === 0 && missingRight === 0) {
-    return latex;
+    return rebuilt;
   }
 
-  let output = latex;
+  let output = rebuilt;
   if (missingLeft > 0) {
     output = `${'\\left. '.repeat(missingLeft)}${output}`;
   }
   if (missingRight > 0) {
     const closing = ' \\right.'.repeat(missingRight);
-    const trailingTagMatch = output.match(/(\s*\\tag\*?\{[^{}]*\}\s*)$/);
+    const trailingTagMatch = allowTrailingTag ? output.match(/(\s*\\tag\*?\{[^{}]*\}\s*)$/) : null;
     if (trailingTagMatch && trailingTagMatch.index !== undefined) {
       output = `${output.slice(0, trailingTagMatch.index)}${closing}${trailingTagMatch[1]}`;
     } else {
@@ -149,6 +284,63 @@ function balanceLeftRightDelimiters(latex: string): string {
   return output;
 }
 
+function balanceLeftRightEnvBody(body: string): string {
+  const parts: string[] = [];
+  let cellStart = 0;
+  let cursor = 0;
+  let braceDepth = 0;
+
+  while (cursor < body.length) {
+    const ch = body[cursor];
+    if (ch === '\\' && countPrecedingBackslashes(body, cursor) % 2 === 0) {
+      const beginMatch = body.slice(cursor).match(/^\\begin\s*\{([A-Za-z*]+)\}/);
+      if (beginMatch) {
+        const matched = findMatchingEnvEnd(body, beginMatch[1], cursor + beginMatch[0].length);
+        if (matched) {
+          cursor = matched.endAfter;
+          continue;
+        }
+      }
+      if (braceDepth === 0 && body[cursor + 1] === '\\') {
+        parts.push(balanceLeftRightUnit(body.slice(cellStart, cursor), false));
+        const rowBreakMatch = body.slice(cursor).match(/^\\\\\*?(?:\s*\[[^\]]*\])?/);
+        const delim = rowBreakMatch ? rowBreakMatch[0] : '\\\\';
+        parts.push(delim);
+        cursor += delim.length;
+        cellStart = cursor;
+        continue;
+      }
+      cursor += 2;
+      continue;
+    }
+
+    if (ch === '{' && countPrecedingBackslashes(body, cursor) % 2 === 0) {
+      braceDepth += 1;
+    } else if (ch === '}' && countPrecedingBackslashes(body, cursor) % 2 === 0) {
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (ch === '&' && braceDepth === 0 && countPrecedingBackslashes(body, cursor) % 2 === 0) {
+      parts.push(balanceLeftRightUnit(body.slice(cellStart, cursor), false));
+      parts.push('&');
+      cursor += 1;
+      cellStart = cursor;
+      continue;
+    }
+
+    cursor += 1;
+  }
+
+  parts.push(balanceLeftRightUnit(body.slice(cellStart), false));
+  return parts.join('');
+}
+
+function balanceLeftRightDelimiters(latex: string): string {
+  if (!latex.includes('\\left') && !latex.includes('\\right')) {
+    return latex;
+  }
+
+  return balanceLeftRightUnit(latex, true);
+}
+
 function normalizeTagPlacement(latex: string, displayMode: boolean): string {
   if (!latex.includes('\\tag')) {
     return latex;
@@ -156,14 +348,56 @@ function normalizeTagPlacement(latex: string, displayMode: boolean): string {
 
   // 行内模式 KaTeX 不支持 \tag{...}，安全降级为括号编号以免报错
   if (!displayMode) {
-    return latex.replace(/\\tag\*?\{([^{}]*)\}/g, ' \\quad ($1)');
+    return replaceTags(latex, false);
   }
+
+  if (countTags(latex) >= 2) return replaceTags(latex, true);
 
   // 把位于 aligned / gathered / split 等内部末尾的 \tag{...} 提到环境外部
   return latex.replace(
-    /(\\tag\*?\{[^{}]*\})\s*(\\end\{(?:aligned|alignedat|gathered|split|cases|dcases|array)\})\s*$/,
+    /(\\tag\s*\*?\s*\{[^{}]*\})\s*(\\end\{(?:aligned|alignedat|gathered|split|cases|dcases|array)\})\s*$/,
     '$2 $1',
   );
+}
+
+function normalizeRepeatedScripts(latex: string): string {
+  return latex.replace(
+    /((?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])_(?:\{(?:\\[A-Za-z]+\{[^{}]*\}|[^{}])*\}|\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9]))_(\{[^{}]*\}|\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])|((?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])\^(?:\{[^{}]*\}|[A-Za-z0-9]))\^(\{[^{}]*\}|[A-Za-z0-9])/g,
+    (_match, subBase: string | undefined, subScript: string | undefined, supBase: string | undefined, supScript: string | undefined) => {
+      if (subBase) return `{${subBase}}_${subScript!.startsWith('{') ? subScript : `{${subScript}}`}`;
+      return `{${supBase}}^${supScript!.startsWith('{') ? supScript : `{${supScript}}`}`;
+    },
+  );
+}
+
+function findTagEnds(latex: string): Array<{ start: number; end: number; body: string; starred: boolean }> {
+  const tags: Array<{ start: number; end: number; body: string; starred: boolean }> = [];
+  const startPattern = /\\tag\s*(\*)?\s*\{/g;
+  let match: RegExpExecArray | null;
+  while ((match = startPattern.exec(latex)) !== null) {
+    let depth = 1;
+    let end = startPattern.lastIndex;
+    for (; end < latex.length && depth > 0; end += 1) {
+      if (latex[end] === '{') depth += 1;
+      else if (latex[end] === '}') depth -= 1;
+    }
+    if (depth === 0) tags.push({ start: match.index, end, body: latex.slice(startPattern.lastIndex, end - 1), starred: Boolean(match[1]) });
+    startPattern.lastIndex = end;
+  }
+  return tags;
+}
+
+function countTags(latex: string): number { return findTagEnds(latex).length; }
+
+function replaceTags(latex: string, displayMode: boolean): string {
+  const tags = findTagEnds(latex);
+  for (let index = tags.length - 1; index >= 0; index -= 1) {
+    const tag = tags[index];
+    const label = tag.starred ? tag.body : `(${tag.body})`;
+    const replacement = displayMode ? ` \\quad ${label}` : ` \\quad ${label}`;
+    latex = `${latex.slice(0, tag.start)}${replacement}${latex.slice(tag.end)}`;
+  }
+  return latex;
 }
 
 /**
@@ -186,6 +420,7 @@ export function preprocessLatexForKatex(
   next = convertEqnarrayToAligned(next);
   next = normalizeLegacyTexFonts(next);
   next = normalizeTagPlacement(next, displayMode);
+  next = normalizeRepeatedScripts(next);
   next = balanceLeftRightDelimiters(next);
   return next;
 }

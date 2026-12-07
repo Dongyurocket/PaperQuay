@@ -20,6 +20,7 @@ import {
   hasSourceOriginIntent,
 } from '../../shared/ragQueryUtils.cjs';
 import { textSignature } from './readerShared.ts';
+import { isPageDecorationBlockType, joinHyphenatedBreak } from '../../shared/typographyNormalize.cjs';
 
 export interface ReaderRagPreparedSource {
   sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>;
@@ -124,15 +125,8 @@ export function trimDocumentTextToTokenBudget(
 // content. They must not become RAG chunks or citation anchors, otherwise a
 // citation can point at a page-number block and clicking it highlights the page
 // number instead of the cited paragraph.
-const PAGE_DECORATION_BLOCK_TYPES = new Set([
-  'page_header',
-  'page_footer',
-  'page_number',
-  'page_footnote',
-]);
-
 function isPageDecorationBlock(block: PositionedMineruBlock): boolean {
-  return typeof block.type === 'string' && PAGE_DECORATION_BLOCK_TYPES.has(block.type);
+  return isPageDecorationBlockType(block.type);
 }
 
 function normalizeChunkText(value: string): string {
@@ -558,13 +552,7 @@ function joinContinuationPair(prevText: string, nextText: string): string {
   if (!left) return right;
   if (!right) return left;
 
-  if (/[A-Za-z]-$/.test(left) && /^[a-z]/.test(right)) {
-    return `${left.slice(0, -1)}${right}`;
-  }
-  if (/[\u4e00-\u9fff，、]$/.test(left) && /^[\u4e00-\u9fff，、]/.test(right)) {
-    return `${left}${right}`;
-  }
-  return `${left} ${right}`;
+  return joinHyphenatedBreak(left, right);
 }
 
 function joinRagBufferTexts(items: MineruChunkCandidate[]): string {

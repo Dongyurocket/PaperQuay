@@ -577,6 +577,7 @@ test('RAG store migrates a legacy unicode61 FTS table to trigram', () => {
       INSERT INTO rag_chunks_fts(rowid, text) VALUES (new.id, new.text);
     END;
     INSERT INTO rag_store_meta (key, value) VALUES ('rag_chunks_fts_v1', '1');
+    INSERT INTO rag_chunks (document_key, source_type, chunk_id, chunk_index, text) VALUES ('legacy', 'pdf-text', 'old', 0, 'ﬁnd 𝐂oefficient');
   `);
   legacyDb.close();
 
@@ -584,6 +585,13 @@ test('RAG store migrates a legacy unicode61 FTS table to trigram', () => {
 
   try {
     assert.equal(store.isFtsAvailable(), true);
+    const migratedDb = new DatabaseSync(databasePath);
+    try {
+      assert.equal(migratedDb.prepare("SELECT text FROM rag_chunks_fts WHERE rag_chunks_fts MATCH 'find'").get().text, 'find Coefficient');
+      assert.equal(migratedDb.prepare("SELECT text FROM rag_chunks WHERE document_key = 'legacy'").get().text, 'ﬁnd 𝐂oefficient');
+      migratedDb.prepare("DELETE FROM rag_chunks WHERE document_key = 'legacy'").run();
+      assert.equal(migratedDb.prepare('SELECT count(*) AS n FROM rag_chunks_fts').get().n, 0);
+    } finally { migratedDb.close(); }
 
     store.indexDocument({
       documentKey: 'doc-migrated',
@@ -1380,4 +1388,42 @@ test('legacy document vector cache is rebuilt with an embedding model key', () =
     verify.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+
+test('FTS normalizes indexed and query typography while retaining display text', () => {
+  const { dataDir, store } = createStore();
+  try {
+    const text = 'The ﬁlter coeﬃcient is 𝐂𝐋𝐀 and soft\u00ADware.';
+    store.indexDocument({
+      documentKey: 'normalized', sourceType: 'pdf-text', sourceSignature: 'sig',
+      embeddingModelKey: 'model', totalChunkCount: 1,
+      chunks: [{ chunkId: 'one', chunkIndex: 0, text, embedding: [1, 0] }],
+    });
+    const db = new DatabaseSync(path.join(dataDir, 'paperquay-rag.sqlite'));
+    try {
+      for (const query of ['filter', 'coeﬃcient', '𝐂𝐋𝐀', 'software']) {
+        const row = db.prepare('SELECT c.text FROM rag_chunks_fts f JOIN rag_chunks c ON c.id = f.rowid WHERE rag_chunks_fts MATCH ?').get(buildFtsMatchQuery(query));
+        assert.equal(row?.text, text, query);
+      }
+    } finally { db.close(); }
+  } finally {
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+
+test('scientific subscript symbols expand without matching snake case', () => {
+  const { extractShortSymbolTokens } = require('../src/shared/ragQueryUtils.cjs');
+  for (const symbol of ['Re_c', 'Ma_inf', 'St_d', 'Nu_x', 'Pr_t', 'Kn_d', 'Cd_0', 'SPL_max']) {
+    assert.deepEqual(extractShortSymbolTokens(symbol), [symbol]);
+    const [base, sub] = symbol.split('_');
+    const query = buildFtsMatchQuery(symbol);
+    for (const variant of [symbol, `${base}_{${sub}}`, `\\mathrm{${base}}_{${sub}}`, `${base}${sub}`]) {
+      assert.ok(query.includes(`"${variant}"`), `${symbol}: ${variant}`);
+    }
+  }
+  assert.deepEqual(extractShortSymbolTokens('max_iterations'), []);
+  assert.ok(extractShortSymbolTokens('C_L').includes('C_L'));
 });

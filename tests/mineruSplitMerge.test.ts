@@ -372,7 +372,7 @@ test('mergeMineruParseResults remaps middle.json image paths and avoids full.md 
     assert.equal(mergedMiddle.pdf_info[0].page_idx, 10);
     assert.equal(
       mergedMiddle.pdf_info[0].para_blocks[0].blocks[0].lines[0].spans[0].image_path,
-      'part_1_fig1.png',
+      'images/part_1_fig1.png',
     );
     assert.equal(
       mergedMiddle.pdf_info[0].para_blocks[1].blocks[0].lines[0].spans[0].image_path,
@@ -387,6 +387,61 @@ test('mergeMineruParseResults remaps middle.json image paths and avoids full.md 
     assert.ok(md.includes('<img src="images/part_1_fig1.png.webp" alt="html-prefix" />'), md);
     assert.ok(md.includes('![remote](https://example.com/images/fig1.png)'), md);
     assert.ok(md.includes('Plain text mention images/fig1.png stays intact.'), md);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('merge remaps only asset fields and scans balanced, escaped and angled Markdown paths', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-merge-assets-'));
+  try {
+    const partDir = path.join(tmpDir, 'part');
+    await fsp.mkdir(path.join(partDir, 'images'), { recursive: true });
+    for (const name of ['fig.jpg', 'fig(1).jpg', 'fig)2.jpg']) {
+      await fsp.writeFile(path.join(partDir, 'images', name), 'image');
+    }
+    const original = {
+      type: 'image', page_idx: 0, text: 'fig.jpg', content: {
+        text: 'images/fig.jpg', img_path: 'fig.jpg',
+        image_source: { path: 'images/fig(1).jpg', content: 'fig.jpg' },
+        children: [{ image_source: 'images/fig.jpg' }],
+        remote: ['https:', 'http:', 'data:', 'blob:', 'file:', 'mailto:'].map((scheme) => ({
+          img_path: `${scheme}//host/fig.jpg`,
+        })),
+      },
+    };
+    const markdown = [
+      '![b](images/fig(1).jpg)',
+      String.raw`![e](images/fig\)2.jpg "caption (one)")`,
+      '![a](<images/fig(1).jpg> "caption")',
+      '![remote](https://host/images/fig(1).jpg)',
+      '![broken](images/fig(1).jpg',
+      'Plain text images/fig.jpg',
+    ].join('\n');
+    const merged = await mergeMineruParseResults([{
+      partIndex: 0, pageOffset: 2, pageCount: 1,
+      extracted: {
+        assetRootDir: partDir, contentJsonText: JSON.stringify([original]),
+        middleJsonText: JSON.stringify({ pdf_info: [{ page_idx: 0, para_blocks: [original] }] }),
+        markdownText: markdown,
+      },
+    }], path.join(tmpDir, 'final'));
+    const block = JSON.parse(merged.contentJsonText!)[0];
+    assert.equal(block.text, original.text);
+    assert.equal(block.content.text, original.content.text);
+    assert.equal(block.content.img_path, 'images/part_1_fig.jpg');
+    assert.equal(block.content.image_source.path, 'images/part_1_fig(1).jpg');
+    assert.equal(block.content.image_source.content, 'fig.jpg');
+    assert.equal(block.content.children[0].image_source, 'images/part_1_fig.jpg');
+    assert.deepEqual(block.content.remote, original.content.remote);
+    const middleBlock = JSON.parse(merged.middleJsonText!).pdf_info[0].para_blocks[0];
+    assert.equal(middleBlock.content.img_path, 'images/part_1_fig.jpg');
+    assert.equal(middleBlock.text, 'fig.jpg');
+    assert.equal(merged.markdownText, markdown
+      .replace('![b](images/fig(1).jpg)', '![b](images/part_1_fig(1).jpg)')
+      .replace(String.raw`![e](images/fig\)2.jpg`, String.raw`![e](images/part_1_fig\)2.jpg`)
+      .replace('![a](<images/fig(1).jpg>', '![a](<images/part_1_fig(1).jpg>'));
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

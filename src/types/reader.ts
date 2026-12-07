@@ -46,6 +46,7 @@ export type MineruKnownBlockType =
   | "page_footer"
   | "page_number"
   | "page_footnote"
+  | "page_aside_text"
   | (string & {});
 
 export interface MineruBlockBase {

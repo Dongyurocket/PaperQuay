@@ -1,3 +1,4 @@
+const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
 const { withTransaction } = require('../nodeSqlite.cjs');
 const { cleanString, toError } = require('../utils.cjs');
 const {
@@ -794,6 +795,9 @@ function indexDocument(db, request) {
       WHERE id = ?
     `);
     const lastInsertedId = db.prepare('SELECT last_insert_rowid() AS id');
+    const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
+    const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
+    const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
     const insertVector = db.prepare(`
       INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
       VALUES (?, ?, ?, ?)
@@ -839,6 +843,11 @@ function indexDocument(db, request) {
           chunk.textVersion,
         );
         chunkRowId = Number(lastInsertedId.get().id);
+      }
+
+      if (insertFts) {
+        deleteFts.run(chunkRowId);
+        insertFts.run(chunkRowId, normalizeTextForSearch(chunk.text));
       }
 
       insertVector.run(
@@ -1403,6 +1412,8 @@ function commitStagedRebuild(db, request) {
         ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       );
       const lastInsertedId = db.prepare('SELECT last_insert_rowid() AS id');
+      const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
+      const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
       const insertVector = db.prepare(
         'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, ?)',
       );
@@ -1424,6 +1435,7 @@ function commitStagedRebuild(db, request) {
           row.text_version ?? null,
         );
         const chunkRowId = Number(lastInsertedId.get().id);
+        if (insertFts) insertFts.run(chunkRowId, normalizeTextForSearch(row.text));
         insertVector.run(BigInt(chunkRowId), documentKey, sourceType, row.embedding);
       }
     }

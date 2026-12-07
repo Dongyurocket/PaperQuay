@@ -176,7 +176,7 @@ export function BlockReparseModal({
     }
   };
 
-  const normalizedPreview = useMemo(() => normalizeMarkdownMath(draft), [draft]);
+  const normalizedPreview = useMemo(() => normalizeMarkdownMath(draft, { skipOcrHeuristics: true }), [draft]);
   const inputNotice = preparingImage
     ? l('正在准备原 PDF 区块切片…', 'Preparing the original PDF crop…')
     : imageDataUrl
@@ -329,7 +329,7 @@ export function BlockReparseModal({
                       ]}
                       rehypePlugins={[[rehypeKatex, rehypeKatexOptions]]}
                     >
-                      {normalizeMarkdownMath(reparsedResult)}
+                      {normalizeMarkdownMath(reparsedResult, { skipOcrHeuristics: true })}
                     </ReactMarkdown>
                   </div> : <pre className="whitespace-pre-wrap font-mono text-[11px]">{reparsedResult}</pre>}
                 </div>

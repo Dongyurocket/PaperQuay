@@ -13,6 +13,65 @@ import { buildMineruOutline, buildMineruOutlineFromIndex } from '../src/features
 import { buildMineruRagChunks } from '../src/features/reader/readerRag.ts';
 import { flattenMineruPages } from '../src/services/mineru.ts';
 import type { MineruPage } from '../src/types/reader.ts';
+import { readFile } from 'node:fs/promises';
+import { stripTypeScriptTypes } from 'node:module';
+
+test('OCR fallback selects the first source with meaningful content and uses the language ratio', async () => {
+  const desktopMockUrl = `data:text/javascript;base64,${Buffer.from(`
+    export const calls = [];
+    export const responses = [];
+    export async function runMineruCloudParse(options) {
+      calls.push(options);
+      return responses.shift();
+    }
+  `).toString('base64')}`;
+  const sourceUrl = new URL('../src/features/reader/mineruOcrFallback.ts', import.meta.url);
+  const source = stripTypeScriptTypes(await readFile(sourceUrl, 'utf8'))
+    .replace("'../../services/desktop'", JSON.stringify(desktopMockUrl))
+    .replace("'../../services/mineru'", JSON.stringify(new URL('../src/services/mineru.ts', import.meta.url).href))
+    .replace("'../../shared/typographyNormalize.cjs'", JSON.stringify(new URL('../src/shared/typographyNormalize.cjs', import.meta.url).href));
+  const api = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`) as typeof import('../src/features/reader/mineruOcrFallback.ts');
+  for (const count of [8, 9, 10, 11, 12]) {
+    assert.equal(api.detectMineruLanguageFromText('a'.repeat(1000) + '中'.repeat(count)), 'en');
+  }
+  assert.equal(api.detectMineruLanguageFromText('a'.repeat(92) + '中'.repeat(8)), 'ch');
+  assert.equal(api.detectMineruLanguageFromText('short'), 'ch');
+
+  const middleJsonText = JSON.stringify({ pdf_info: [{ para_blocks: [{ type: 'text', lines: [{ spans: [{ type: 'text', content: 'Middle body' }] }] }] }] });
+  const contentJsonText = JSON.stringify([[{ type: 'page_aside_text', content: { text: 'Decoration' } }, { type: 'image', content: { img_path: 'images/' } }]]);
+  const middle = api.selectValidMineruSource({ contentJsonText, middleJsonText, markdownText: 'Markdown body' });
+  assert.equal(middle.jsonText, middleJsonText);
+  assert.equal(middle.blockCount, 1);
+  const content = JSON.stringify([{ type: 'text', text: 'Preferred body' }]);
+  assert.equal(api.selectValidMineruSource({ contentJsonText: content, middleJsonText, markdownText: 'Body' }).jsonText, content);
+  for (const markdownText of ['Markdown body', '| A | B |\n| --- | --- |\n| 1 | 2 |', '![](images/fig.png)']) {
+    const markdown = api.selectValidMineruSource({ contentJsonText: '{invalid', middleJsonText: '{}', markdownText });
+    assert.equal(markdown.blockCount, 1);
+    assert.ok(Array.isArray(JSON.parse(markdown.jsonText)));
+  }
+  for (const block of [
+    { type: 'table', content: { html: '<table><tr><td>A</td></tr></table>' } },
+    { type: 'image', content: { img_path: 'images/fig.png' } },
+  ]) {
+    assert.equal(api.selectValidMineruSource({ contentJsonText: JSON.stringify([[block]]), middleJsonText: null, markdownText: null }).blockCount, 1);
+  }
+  assert.throws(() => api.selectValidMineruSource({ contentJsonText, middleJsonText: null, markdownText: '' }), /empty structured result/);
+
+  const mock = await import(desktopMockUrl);
+  mock.responses.push(
+    { contentJsonText, middleJsonText: null, markdownText: null },
+    { contentJsonText: content, middleJsonText: null, markdownText: null },
+  );
+  let retries = 0;
+  const retried = await api.runMineruCloudParseWithOcrFallback({ apiToken: 'test', pdfPath: 'paper.pdf' }, () => { retries += 1; });
+  assert.equal(retried.usedOcr, true);
+  assert.equal(retries, 1);
+  assert.deepEqual(mock.calls.map((call: { isOcr: boolean }) => call.isOcr), [false, true]);
+  mock.responses.push({ contentJsonText, middleJsonText, markdownText: null });
+  const fallback = await api.runMineruCloudParseWithOcrFallback({ apiToken: 'test', pdfPath: 'paper.pdf' });
+  assert.equal(fallback.usedOcr, false);
+  assert.equal(mock.calls.length, 3);
+});
 
 function createMockPages(pageCount: number, blocksPerPage: number): MineruPage[] {
   const pages: MineruPage[] = [];

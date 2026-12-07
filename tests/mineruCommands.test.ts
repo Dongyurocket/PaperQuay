@@ -376,3 +376,34 @@ test('run_mineru_cloud_parse runs split parts with controlled concurrency (max 2
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+
+test('cloud parse distinguishes explicit page limits from unrelated errors containing 200', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-mineru-page-limit-'));
+  try {
+    const pdfPath = path.join(tmpDir, 'paper.pdf');
+    await createSamplePdf(pdfPath, 1);
+    for (const message of ['upstream status 200 invalid payload', 'error E2001', '200 pages exceeded', '超出200页', 'page count exceeds 200', 'exceeds maximum page count', 'exceeds limit']) {
+      const commands = createMineruCommands({
+        appPaths: { mineruCacheDir: path.join(tmpDir, 'cache') },
+        pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
+        fetchImpl: async (url: string) => {
+          if (url.includes('/file-urls/batch')) return makeJsonResponse(200, {
+            code: 0, data: { batch_id: 'limit-test', file_urls: ['https://mineru.net/upload/limit-test'] },
+          });
+          if (url.includes('/upload/')) return { ok: true, status: 200 };
+          return makeJsonResponse(200, { code: 0, data: { extract_result: [{ state: 'failed', err_msg: message }] } });
+        },
+      });
+      await assert.rejects(commands.run_mineru_cloud_parse({ options: {
+        pdfPath, apiToken: 'token-page-limit-1234', pollIntervalMs: 1, retryBaseDelayMs: 1,
+      } }), (error: Error) => {
+        if (message.startsWith('upstream') || message.startsWith('error')) assert.equal(error.message, message);
+        else assert.match(error.message, /200 页限制/);
+        return true;
+      });
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

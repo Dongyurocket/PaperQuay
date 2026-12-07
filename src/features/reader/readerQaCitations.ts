@@ -145,6 +145,18 @@ function normalizeCitationLabel(raw: string): string {
   return raw.trim().replace(/^[sS]/, '');
 }
 
+function canExpandCitationGroup(
+  items: string[],
+  knownLabel: (label: string) => boolean,
+  precedingText: string,
+): boolean {
+  if (items.some((item) => /^[sS]/.test(item))) {
+    return items.some((item) => knownLabel(normalizeCitationLabel(item)));
+  }
+  return items.every(knownLabel)
+    && !/(?:(?:向量|数组|矩阵|区间|列表|坐标|取值|\b(?:vector|array|matrix|interval|range|tuple|set))\s*(?:为|是|=|:|：)?\s*|=\s*)$/i.test(precedingText);
+}
+
 /**
  * Injects Markdown citation links for `[S1]` (preferred) and legacy `[1]` (backward compat),
  * expanding grouped brackets like `[S1, S2]` or `[1，2]` while strictly skipping code blocks,
@@ -163,10 +175,9 @@ export function injectCitationLinks(
   return transformOutsideCodeAndMath(content, (prose) => {
     // Expand grouped markers: [S1, S2], [S1，S2], [1, 2], [1、2]
     const expanded = prose
-      .replace(/\[((?:[sS]?\d+)(?:\s*[,，、]\s*[sS]?\d+)+)\](?!\()/g, (match, group: string) => {
+      .replace(/\[((?:[sS]?\d+)(?:\s*[,，、]\s*[sS]?\d+)+)\](?!\()/g, (match, group: string, offset: number) => {
         const items = group.split(/\s*[,，、]\s*/).map((item) => item.trim());
-        const normalizedItems = items.map((item) => normalizeCitationLabel(item));
-        if (!normalizedItems.some((item) => labels.has(item))) {
+        if (!canExpandCitationGroup(items, (label) => labels.has(label), prose.slice(0, offset))) {
           return match;
         }
         return items.map((item) => `[${item}]`).join(' ');
@@ -196,9 +207,9 @@ export function replaceCitationsWithNoteAnchorLinks(
 
   return transformOutsideCodeAndMath(content, (prose) => {
     const expanded = prose
-      .replace(/\[((?:[sS]?\d+)(?:\s*[,，、]\s*[sS]?\d+)+)\](?!\()/g, (match, group: string) => {
+      .replace(/\[((?:[sS]?\d+)(?:\s*[,，、]\s*[sS]?\d+)+)\](?!\()/g, (match, group: string, offset: number) => {
         const items = group.split(/\s*[,，、]\s*/).map((item) => item.trim());
-        if (!items.some((item) => anchorByLabel.has(normalizeCitationLabel(item)))) {
+        if (!canExpandCitationGroup(items, (label) => anchorByLabel.has(label), prose.slice(0, offset))) {
           return match;
         }
         return items.map((item) => `[${item}]`).join(' ');

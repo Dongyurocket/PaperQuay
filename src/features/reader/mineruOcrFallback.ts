@@ -3,7 +3,15 @@ import {
   type MineruCloudParseOptions,
   type MineruCloudParseResult,
 } from '../../services/desktop';
-import { parseMineruPages } from '../../services/mineru';
+import {
+  parseMineruPages,
+  parseMineruMarkdownPages,
+  flattenMineruPages,
+  extractTextFromMineruBlock,
+  extractTableHtmlFromMineruBlock,
+  extractMineruAssetPathFromBlock,
+} from '../../services/mineru';
+import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs';
 import type { MineruModelVersion, MineruOcrMode } from '../../types/reader';
 
 export interface MineruParseWithFallbackResult {
@@ -36,11 +44,8 @@ export function detectMineruLanguageFromText(sampleText: string): 'ch' | 'en' {
   if (totalAlpha === 0) {
     return 'ch';
   }
-  if (cjkCount >= 12 && cjkCount / totalAlpha >= 0.08) {
-    return 'ch';
-  }
-  if (latinCount >= 20 && cjkCount < 8) {
-    return 'en';
+  if (totalAlpha >= 20) {
+    return cjkCount / totalAlpha >= 0.08 ? 'ch' : 'en';
   }
   return 'ch';
 }
@@ -62,12 +67,31 @@ export interface MineruParseRequest {
   pollIntervalSecs?: number;
 }
 
-function getMineruJsonText(result: MineruCloudParseResult): string {
-  return result.contentJsonText ?? result.middleJsonText ?? '';
-}
-
-function countParsedBlocks(jsonText: string): number {
-  return parseMineruPages(jsonText).reduce((count, page) => count + page.length, 0);
+export function selectValidMineruSource(
+  result: Pick<MineruCloudParseResult, 'contentJsonText' | 'middleJsonText' | 'markdownText'>,
+): { jsonText: string; blockCount: number } {
+  const sources = [result.contentJsonText, result.middleJsonText, result.markdownText];
+  for (const [index, source] of sources.entries()) {
+    if (!source?.trim()) {
+      continue;
+    }
+    try {
+      const pages = index === 2 ? parseMineruMarkdownPages(source) : parseMineruPages(source);
+      const blockCount = flattenMineruPages(pages).filter((block) =>
+        !isPageDecorationBlockType(block.type) && Boolean(
+          extractTextFromMineruBlock(block).trim() ||
+          extractTableHtmlFromMineruBlock(block) || extractMineruAssetPathFromBlock(block),
+        ),
+      ).length;
+      if (blockCount > 0) {
+        return { jsonText: index === 2 ? JSON.stringify(pages) : source, blockCount };
+      }
+    } catch {
+      // A malformed or empty source can still have a usable sibling artifact.
+      continue;
+    }
+  }
+  throw createEmptyResultError();
 }
 
 function createEmptyResultError() {
@@ -94,17 +118,7 @@ async function runAttempt(
     ...options,
     isOcr: usedOcr,
   });
-  const jsonText = getMineruJsonText(result);
-
-  if (!jsonText.trim()) {
-    throw createEmptyResultError();
-  }
-
-  const blockCount = countParsedBlocks(jsonText);
-
-  if (blockCount <= 0) {
-    throw createEmptyResultError();
-  }
+  const { jsonText, blockCount } = selectValidMineruSource(result);
 
   return {
     result,

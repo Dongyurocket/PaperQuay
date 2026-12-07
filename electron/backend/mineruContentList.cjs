@@ -110,6 +110,26 @@ function remapStringValuesDeep(value, remap) {
 }
 
 /**
+ * @param {unknown} value
+ * @param {(input: string) => string | null | undefined} remap
+ * @returns {unknown}
+ */
+function remapAssetPathValuesDeep(value, remap) {
+  if (Array.isArray(value)) return value.map((item) => remapAssetPathValuesDeep(item, remap));
+  if (!value || typeof value !== 'object') return value;
+  const output = {};
+  for (const [key, nested] of Object.entries(value)) {
+    if (ASSET_PATH_KEYS.has(key) && typeof nested === 'string') {
+      const mapped = remap(nested);
+      output[key] = typeof mapped === 'string' ? mapped : nested;
+    } else {
+      output[key] = remapAssetPathValuesDeep(nested, remap);
+    }
+  }
+  return output;
+}
+
+/**
  * 收集一个块内所有结构性的资源路径字符串（不扫描正文文本，避免把正文里
  * 恰好出现的文件名当成资源引用）。
  *
@@ -159,4 +179,5 @@ module.exports = {
   isBlockEntry,
   mapContentListBlocks,
   remapStringValuesDeep,
+  remapAssetPathValuesDeep,
 };

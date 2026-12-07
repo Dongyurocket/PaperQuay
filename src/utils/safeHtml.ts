@@ -1,7 +1,7 @@
 import katex from 'katex';
 
 import { createAcademicKatexOptions, preprocessLatexForKatex } from './katexConfig.ts';
-import { normalizeRawLatexExpression } from './markdown.ts';
+import { isLikelyCurrencySpan, normalizeRawLatexExpression } from './markdown.ts';
 
 const ALLOWED_TABLE_TAGS = new Set([
   'table',
@@ -59,6 +59,34 @@ const DROP_WITH_SUBTREE = new Set([
   'canvas',
 ]);
 
+function formatMathMl(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? '';
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const element = node as Element;
+  const children = Array.from(element.childNodes, formatMathMl);
+  const parts = children.map((child) => child.trim()).filter(Boolean);
+  const [base = '', second = '', third = ''] = parts;
+  switch (element.localName) {
+    case 'mfrac': {
+      const group = (part: string) => /[\s+−*/^=<>×÷-]/u.test(part) ? '(' + part + ')' : part;
+      return group(base) + '/' + group(second);
+    }
+    case 'msup': return base + '^{' + second + '}';
+    case 'msub': return base + '_{' + second + '}';
+    case 'msubsup': return base + '_{' + second + '}^{' + third + '}';
+    case 'msqrt': return '√(' + children.join('').trim() + ')';
+    case 'mroot': return 'root(' + second + ', ' + base + ')';
+    case 'mfenced': {
+      const separators = Array.from((element.getAttribute('separators') ?? ',').replace(/\s/g, ''));
+      const inner = parts.map((part, i) => i === 0 ? part :
+        (separators[Math.min(i - 1, separators.length - 1)] ?? '') + part).join('');
+      return (element.getAttribute('open') ?? '(') + inner + (element.getAttribute('close') ?? ')');
+    }
+    case 'annotation-xml': return '';
+    default: return children.join('');
+  }
+}
+
 function extractSafeMathReplacementText(mathElement: Element): string {
   // 先剔除任何可能藏在 <math> 内部的危险子树
   for (const dangerous of Array.from(mathElement.querySelectorAll('script, style, iframe, object, embed, svg'))) {
@@ -83,7 +111,7 @@ function extractSafeMathReplacementText(mathElement: Element): string {
     annotation.remove();
   }
 
-  return (mathElement.textContent ?? '').replace(/\s+/g, ' ').trim();
+  return formatMathMl(mathElement).replace(/\s+/g, ' ').trim();
 }
 
 function sanitizeNode(node: Node): void {
@@ -170,7 +198,7 @@ export function sanitizeMineruTableHtml(html: string): string {
   }
 
   const parser = new DOMParser();
-  const documentNode = parser.parseFromString(html, 'text/html');
+  const documentNode = parser.parseFromString(escapeCellMathComparisons(html), 'text/html');
 
   for (const child of Array.from(documentNode.body.childNodes)) {
     sanitizeNode(child);
@@ -179,18 +207,64 @@ export function sanitizeMineruTableHtml(html: string): string {
   return documentNode.body.innerHTML;
 }
 
-const TABLE_TEXT_MATH_PATTERN =
-  /(?<!\\)\$\$([\s\S]+?)(?<!\\)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)\$(?!\$)([^$\n]+?)(?<!\\)\$(?!\$)/g;
+export function isEscapedDelimiter(text: string, index: number): boolean {
+  let start = index;
+  while (start > 0 && text[start - 1] === '\\') start--;
+  return (index - start) % 2 === 1;
+}
 
-function isLikelyCurrencySpan(expression: string): boolean {
-  // 例如 "$5 to $10" 中的 "5 to " 或 "$5.00 in Q1 and $10.00" 中的 "5.00 in Q1 and "：
-  // 以数字起头、不含任何 LaTeX 命令或数学关系/脚本符，且后接英文词并留尾随空格
-  if (/[\\_^=<>~{}[\]]/.test(expression)) {
-    return false;
+// Keep offsets in the original text so even backslash runs survive replacement.
+export function* findTextMathSpans(text: string) {
+  const openings = /\$\$?|\\[([]/g;
+  const nextClosing = new Map<string, number>();
+  for (let match; (match = openings.exec(text));) {
+    const start = match.index;
+    const delimiter = match[0];
+    if (isEscapedDelimiter(text, start)) continue;
+    if (delimiter === '$' && /(?:nm|km)\/$/i.test(text.slice(Math.max(0, start - 3), start))) continue;
+    const close = delimiter === '\\(' ? '\\)' : delimiter === '\\[' ? '\\]' : delimiter;
+    const contentStart = openings.lastIndex;
+    let closing = nextClosing.get(close);
+    if (closing === undefined || closing < contentStart) {
+      closing = text.indexOf(close, contentStart);
+      while (closing >= 0 && isEscapedDelimiter(text, closing)) {
+        closing = text.indexOf(close, closing + 1);
+      }
+      nextClosing.set(close, closing < 0 ? Infinity : closing);
+    }
+    if (closing < 0 || !Number.isFinite(closing)) continue;
+    const expression = text.slice(contentStart, closing);
+    const end = closing + close.length;
+    if (!expression.trim()) continue;
+    if (delimiter === '$') {
+      if (expression.includes('\n')) continue;
+      const currency = isLikelyCurrencySpan(text.slice(start, end + 1)) ||
+        /^\d[\d,.]*(?:\s+[a-z][\w,./-]*)*\s+$/i.test(expression);
+      if (currency) {
+        if (/\d/.test(text.charAt(end))) openings.lastIndex = end;
+        continue;
+      }
+    }
+    yield { start, end, expression, displayMode: delimiter === '$$' || delimiter === '\\[' };
+    openings.lastIndex = end;
   }
-  return /^\d[\d,.]*(?:\s*(?:k|m|b|bn|million|billion|thousand|usd|eur|gbp|cad|cny|rmb))?(?:\s+[A-Za-z–-][A-Za-z0-9,./–-]*)*\s+$/i.test(
-    expression,
-  );
+}
+
+function escapeCellMathComparisons(html: string): string {
+  return html.replace(/(<t[dh](?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(?=<\/?(?:td|th|tr|table)\b|$)/gi,
+    (_cell, tag: string, body: string) => {
+      let result = tag;
+      let cursor = 0;
+      for (const { start, end } of findTextMathSpans(body)) {
+        result += body.slice(cursor, start);
+        result += body.slice(start, end).replace(/<([a-z][a-z0-9:-]*)(?=\s*(?:\/?>)|\s+[a-z_:][^<>$]*>)|<(?=[a-z])/gi,
+          (match, name?: string) => name && (ALLOWED_TABLE_TAGS.has(name.toLowerCase()) ||
+            DROP_WITH_SUBTREE.has(name.toLowerCase()) || name.toLowerCase() === 'math')
+            ? match : '&lt;' + match.slice(1));
+        cursor = end;
+      }
+      return result + body.slice(cursor);
+    });
 }
 
 function renderSingleTableMathExpression(expression: string, displayMode: boolean): string {
@@ -220,33 +294,11 @@ function transformTextNodeMath(textNode: Text, parser: DOMParser): void {
     return;
   }
 
-  TABLE_TEXT_MATH_PATTERN.lastIndex = 0;
-  const matches = Array.from(rawText.matchAll(TABLE_TEXT_MATH_PATTERN));
-  if (matches.length === 0) {
-    return;
-  }
-
   const fragment = ownerDocument.createDocumentFragment();
   let cursor = 0;
   let mutated = false;
 
-  for (const match of matches) {
-    const start = match.index ?? 0;
-    const full = match[0];
-    const displayExpr = match[1] ?? match[2];
-    const inlineParenExpr = match[3];
-    const inlineDollarExpr = match[4];
-
-    if (inlineDollarExpr !== undefined && isLikelyCurrencySpan(inlineDollarExpr)) {
-      continue;
-    }
-
-    const expression = displayExpr ?? inlineParenExpr ?? inlineDollarExpr ?? '';
-    const displayMode = displayExpr !== undefined;
-    if (!expression.trim()) {
-      continue;
-    }
-
+  for (const { start, end, expression, displayMode } of findTextMathSpans(rawText)) {
     let renderedHtml = '';
     try {
       renderedHtml = renderSingleTableMathExpression(expression, displayMode);
@@ -267,7 +319,7 @@ function transformTextNodeMath(textNode: Text, parser: DOMParser): void {
       fragment.appendChild(ownerDocument.importNode(mathChild, true));
     }
 
-    cursor = start + full.length;
+    cursor = end;
     mutated = true;
   }
 

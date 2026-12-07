@@ -88,3 +88,15 @@ test('mergeRemoteMetadataIntoDraft can replace a filename-derived title', () => 
 
   assert.equal(merged.title, 'A Review of Task Allocation Methods for UAVs');
 });
+
+
+test('metadata merging preserves research titles containing software and format names', () => {
+  const preview = { title: 'Replacement research title', authors: [], year: null, publication: null, doi: null, firstPageText: null };
+  for (const title of ['PDF-based document analysis', 'Joint PDF Modeling of Turbulent Combustion', 'WPS in Atmospheric Modeling', 'Adobe Analytics for Scientific Documents']) {
+    assert.equal(mergeLocalPdfMetadataIntoDraft(createDraft({ title }), preview).title, title);
+    assert.equal(mergeLocalPdfMetadataIntoDraft(createDraft(), { ...preview, title }).title, title);
+  }
+  for (const title of ['Untitled Document', 'Document 12', 'Microsoft Word - export', 'WPS Office', 'Adobe Acrobat', 'PDF Document', 'download.pdf', 'draft.docx']) {
+    assert.equal(mergeLocalPdfMetadataIntoDraft(createDraft({ title }), preview).title, preview.title);
+  }
+});

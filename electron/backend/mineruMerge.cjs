@@ -4,7 +4,7 @@ const path = require('node:path');
 const {
   IMAGE_FILE_PATTERN,
   mapContentListBlocks,
-  remapStringValuesDeep,
+  remapAssetPathValuesDeep,
 } = require('./mineruContentList.cjs');
 
 /**
@@ -37,28 +37,36 @@ async function listRelativeFiles(dir, baseDir = dir) {
  * @returns {string}
  */
 function remapMarkdownImagePaths(markdown, remapTarget) {
-  let output = markdown.replace(/!\[([^\]]*)\]\(([^)\r\n]+)\)/g, (full, alt, inner) => {
-    const trimmed = inner.trim();
-    if (!trimmed) return full;
-
-    if (trimmed.startsWith('<')) {
-      const closeBracket = trimmed.indexOf('>');
-      if (closeBracket > 1) {
-        const rawTarget = trimmed.slice(1, closeBracket);
-        const remapped = remapTarget(rawTarget);
-        if (remapped === rawTarget) return full;
-        return `![${alt}](<${remapped}>${trimmed.slice(closeBracket + 1)})`;
-      }
+  const imageStart = /!\[(?:\\.|[^\]\\])*\]\([ \t]*/g;
+  let output = '';
+  let cursor = 0;
+  while (imageStart.exec(markdown) !== null) {
+    const start = imageStart.lastIndex;
+    const angled = markdown[start] === '<';
+    const targetStart = start + (angled ? 1 : 0);
+    let end = targetStart;
+    let depth = 0;
+    for (; end < markdown.length; end += 1) {
+      const ch = markdown[end];
+      if (ch === '\\') { end += 1; continue; }
+      if (angled ? ch === '>' : (depth === 0 && (ch === ')' || /\s/.test(ch)))) break;
+      if (!angled && ch === '(') depth += 1;
+      if (!angled && ch === ')') depth -= 1;
+      if (ch === '\r' || ch === '\n') break;
     }
-
-    const titleMatch = trimmed.match(/^(\S+)([\s\S]*)$/);
-    if (!titleMatch) return full;
-    const rawTarget = titleMatch[1];
-    const suffix = titleMatch[2] ?? '';
-    const remapped = remapTarget(rawTarget);
-    if (remapped === rawTarget) return full;
-    return `![${alt}](${remapped}${suffix})`;
-  });
+    if (end >= markdown.length || (angled && markdown[end] !== '>')) continue;
+    const suffixStart = end + (angled ? 1 : 0);
+    const suffix = markdown.slice(suffixStart).match(/^[ \t]*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))[ \t]*\)|^[ \t]*\)/);
+    if (!suffix) continue;
+    const rawTarget = markdown.slice(targetStart, end);
+    const decoded = rawTarget.replace(/\\([()])/g, '$1');
+    const remapped = remapTarget(decoded);
+    const target = remapped === decoded ? rawTarget : (rawTarget.includes('\\') ? remapped.replace(/[()]/g, '\\$&') : remapped);
+    output += markdown.slice(cursor, targetStart) + target;
+    cursor = end;
+    imageStart.lastIndex = suffixStart + suffix[0].length;
+  }
+  output += markdown.slice(cursor);
 
   output = output.replace(
     /(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi,
@@ -117,7 +125,7 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
           await fsp.copyFile(srcImgPath, destImgPath);
 
           imageMap.set(`images/${imgName}`, `images/${newImgName}`);
-          imageMap.set(imgName, newImgName);
+          imageMap.set(imgName, `images/${newImgName}`);
         }
       } catch (err) {
         console.warn(`[MinerU Merge] Failed to copy images for part ${partIndex + 1}:`, err);
@@ -129,12 +137,12 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
     // 2. 否则要求字符串本身带图片扩展名，再用 basename 命中本卷图片，
     //    避免把正文里恰好出现的同名字符串一并改写。
     const remapImagePath = (rawPath) => {
-      if (!rawPath || typeof rawPath !== 'string') return rawPath;
+      if (!rawPath || typeof rawPath !== 'string' || /^(?:https?:|data:|blob:|file:|mailto:)/i.test(rawPath.trim())) return rawPath;
       const normalized = rawPath.replace(/\\/g, '/');
       if (imageMap.has(normalized)) return imageMap.get(normalized);
       if (!IMAGE_FILE_PATTERN.test(normalized.trim())) return rawPath;
       const base = path.basename(normalized);
-      if (imageMap.has(base)) return `images/${imageMap.get(base)}`;
+      if (imageMap.has(base)) return imageMap.get(base) ?? rawPath;
       return rawPath;
     };
 
@@ -148,7 +156,7 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
       try {
         const parsed = JSON.parse(extracted.contentJsonText);
         const normalized = mapContentListBlocks(parsed, (block) => {
-          const adjusted = remapStringValuesDeep(block, remapImagePath);
+          const adjusted = /** @type {Record<string, unknown>} */ (remapAssetPathValuesDeep(block, remapImagePath));
 
           if (adjusted && typeof adjusted === 'object' && !Array.isArray(adjusted)) {
             if (typeof adjusted.page_idx === 'number') {
@@ -175,7 +183,7 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
         if (parsedMiddle && Array.isArray(parsedMiddle.pdf_info)) {
           for (const pageInfo of parsedMiddle.pdf_info) {
             if (pageInfo && typeof pageInfo === 'object') {
-              const remappedPage = remapStringValuesDeep(pageInfo, remapImagePath);
+              const remappedPage = remapAssetPathValuesDeep(pageInfo, remapImagePath);
               const adjustedPage =
                 remappedPage && typeof remappedPage === 'object' && !Array.isArray(remappedPage)
                   ? { ...remappedPage }
@@ -209,7 +217,7 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
         }
         const base = path.basename(normalized);
         if (imageMap.has(base)) {
-          return `images/${imageMap.get(base)}`;
+          return imageMap.get(base) ?? rawTarget;
         }
         return rawTarget;
       };

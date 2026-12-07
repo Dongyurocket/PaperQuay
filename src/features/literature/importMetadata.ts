@@ -2,17 +2,6 @@ import type { LocalPdfMetadataPreview, MetadataLookupResult } from '../../types/
 import { getFileNameFromPath } from '../../utils/text.ts';
 import type { ImportDraftItem } from './importTypes';
 
-const GENERIC_TITLE_TOKENS = [
-  'untitled',
-  'document',
-  'article',
-  'paper',
-  'pdf',
-  'download',
-  '中国知网',
-  'cnki',
-];
-
 function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, ' ').trim();
 }
@@ -46,7 +35,8 @@ function titleLooksGeneric(title: string): boolean {
     return true;
   }
 
-  return GENERIC_TITLE_TOKENS.some((token) => normalized.includes(token));
+  return /^(?:untitled(?:\s+(?:document|pdf))?|document\s*\d*|article|paper|download|microsoft\s+word(?:\s*[-–—:].*)?|wps(?:\s*(?:文字|文档|office))?|adobe(?:\s+acrobat(?:\s+.*)?)?|acrobat|pdf(?:\s+document)?|sciencedirect|中国知网|cnki)$/i.test(normalized)
+    || /\.(?:pdf|docx?)$/i.test(normalized);
 }
 
 export function canAutoReplaceTitle(currentTitle: string, path: string): boolean {

@@ -38,7 +38,16 @@ const CJK_ONLY_RE = new RegExp(`^[${CJK_CHAR_CLASS}]+$`, 'u');
 const CJK_STOP_BOUNDARY_RE = /(?:这篇论文|这篇文章|哪里来的|哪儿来的|是什么|有哪些|怎么样|为什么|在哪里|哪里来|哪儿来|哪来的|什么|怎么|如何|哪些|哪个|请问|帮我|帮忙|一下|一点|能否|可以|这个|那个|这些|那些|本文|这篇|关于|以及|或者|并且|而且|但是|因此|所以|如果|如何|的|了|吗|呢|吧|啊|呀|是|在|和|与|及|或|从|由|到|为|中|里|有|把|被|将|让|给|对|于|以|都|也|还|就)+/g;
 
 function cleanText(value) {
-  return typeof value === 'string' ? value.trim() : '';
+  if (typeof value !== 'string') return '';
+  const ligatures = { 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬀ': 'ff', 'ﬃ': 'ffi', 'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st' };
+  return value.replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (char) => ligatures[char])
+    // eslint-disable-next-line no-control-regex -- 剥离 PDF/OCR 泄漏的软连字符、零宽字符与非空白控制字符
+    .replace(/[\u00AD\u200B-\u200D\uFEFF\u2060\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+    .replace(/[\u{1D400}-\u{1D7FF}\u2102\u210A-\u2113\u2115\u2119-\u211D\u2124\u2128\u212C-\u212D\u212F-\u2131\u2133-\u2134]/gu, (char) => {
+      if (char === 'ℎ') return 'h';
+      const folded = char.normalize('NFKC');
+      return Array.from(folded).length === 1 ? folded : char;
+    }).trim();
 }
 
 function stripRagQueryTemplateNoise(rawQuery) {
@@ -154,7 +163,7 @@ function extractShortSymbolTokens(text) {
 
   const symbols = [];
   const seen = new Set();
-  const tokenPattern = new RegExp(`(^|[^A-Za-z0-9_])([A-Za-z](?:_[A-Za-z0-9]{1,3}|[A-Za-z0-9]{1,2}))(?=$|[^A-Za-z0-9_])`, 'g');
+  const tokenPattern = new RegExp(`(^|[^A-Za-z0-9_])((?:Re|Ma|St|Nu|Pr|Kn|Cd|SPL)_[A-Za-z0-9]{1,3}|[A-Za-z](?:_[A-Za-z0-9]{1,3}|[A-Za-z0-9]{1,2}))(?=$|[^A-Za-z0-9_])`, 'g');
 
   for (const match of source.matchAll(tokenPattern)) {
     const token = match[2];
@@ -178,6 +187,12 @@ function buildSymbolLatexVariants(symbol) {
 
   const variants = [];
   const seen = new Set();
+
+  const multiMatch = cleaned.match(/^((?:Re|Ma|St|Nu|Pr|Kn|Cd|SPL))_([A-Za-z0-9]{1,3})$/);
+  if (multiMatch) {
+    const [, base, sub] = multiMatch;
+    return [cleaned, `${base}_{${sub}}`, `\\mathrm{${base}}_{${sub}}`, `${base}${sub}`];
+  }
 
   const underscoreMatch = cleaned.match(/^([A-Za-z])_([A-Za-z0-9]{1,3})$/);
   const compactMatch = cleaned.match(/^([A-Za-z])([A-Za-z0-9]{1,2})$/);

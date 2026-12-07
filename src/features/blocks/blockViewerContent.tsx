@@ -370,16 +370,21 @@ const EquationContent = memo(EquationContentComponent);
 
 function MarkdownContentComponent({
   markdown,
+  skipOcrHeuristics = false,
   scale,
   compactMode = false,
   readerFontFamily = 'sans',
 }: {
+  skipOcrHeuristics?: boolean;
   markdown: string;
   scale: number;
   compactMode?: boolean;
   readerFontFamily?: ReaderFontFamily;
 }) {
-  const normalizedMarkdown = useMemo(() => normalizeMarkdownMath(markdown), [markdown]);
+  const normalizedMarkdown = useMemo(
+    () => normalizeMarkdownMath(markdown, { skipOcrHeuristics }),
+    [markdown, skipOcrHeuristics],
+  );
   const rehypeKatexOptions = useMemo(() => createRehypeKatexOptions(), []);
   const bodyStyle = {
     fontSize: `${15 * scale}px`,
@@ -1231,7 +1236,8 @@ function BlockItemComponent({
   const hasTranslation = Boolean(translatedText?.trim());
   const showTranslatedOnly = hasTranslation && translationDisplayMode === 'translated';
   const showBilingual = hasTranslation && translationDisplayMode === 'bilingual';
-  const baseMarkdown = customOverrideMarkdown || markdown;
+  const overrideMarkdown = customOverrideMarkdown || block.textOverride;
+  const baseMarkdown = overrideMarkdown || markdown;
   const effectiveMarkdown = showTranslatedOnly ? translatedText || baseMarkdown : baseMarkdown;
   const effectivePlainText = showTranslatedOnly ? translatedText || plainText : plainText;
   const hasStructuredListSyntax = (value: string) =>
@@ -1241,11 +1247,11 @@ function BlockItemComponent({
       return effectiveMarkdown;
     }
     // 用户自定义编辑/AI 重析或已经具备规范列表标记的 Markdown 不再二次重写
-    if (customOverrideMarkdown || hasStructuredListSyntax(effectiveMarkdown)) {
+    if (overrideMarkdown || hasStructuredListSyntax(effectiveMarkdown)) {
       return effectiveMarkdown;
     }
     return renderListMarkdownContent(effectiveMarkdown || effectivePlainText || baseMarkdown);
-  }, [block.type, customOverrideMarkdown, effectiveMarkdown, effectivePlainText, baseMarkdown]);
+  }, [block.type, overrideMarkdown, effectiveMarkdown, effectivePlainText, baseMarkdown]);
   const displayTranslatedMarkdown = useMemo(() => {
     if (block.type !== 'list' || !translatedText) {
       return translatedText;
@@ -1467,10 +1473,11 @@ function BlockItemComponent({
           scale={scale}
           onClose={onTogglePdfCrop}
         />
-      ) : customOverrideMarkdown ? (
+      ) : overrideMarkdown ? (
         <>
           <MarkdownContent
             markdown={effectiveMarkdown}
+            skipOcrHeuristics={!showTranslatedOnly}
             scale={scale}
             compactMode={compactMode}
             readerFontFamily={readerFontFamily}

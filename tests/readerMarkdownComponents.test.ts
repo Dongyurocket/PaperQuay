@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { resolve, isAbsolute } from 'node:path';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { rolldown } from 'rolldown';
 
 const require = createRequire(import.meta.url);
 const React = require('react');
@@ -10,37 +11,49 @@ const markdown = '复查 15~30 天。速度 50~200 cm/s。对照区间 0~25，�
 const block = { blockId: 'page-4-block-6', pageIndex: 3, blockIndex: 5, type: 'paragraph', content: markdown };
 
 const components = (async () => {
-  const result = await build({
-    stdin: {
-      contents: `import React from 'react'; import {renderToStaticMarkup} from 'react-dom/server';
-        import {BlockItem} from './src/features/blocks/blockViewerContent.tsx';
-        import {BlockReparseModal} from './src/features/blocks/BlockReparseModal.tsx';
-        import {MarkdownPreview} from './src/features/reader/assistantSidebarPrimitives.tsx';
-        export {BlockReparseModal};
-        export const renderTree = (tree) => renderToStaticMarkup(tree);
-        export const renderBlock = (props) => renderToStaticMarkup(React.createElement(BlockItem, props));
-        export const renderSidebar = (props) => renderToStaticMarkup(React.createElement(MarkdownPreview, props));`,
-      resolveDir: process.cwd(), loader: 'tsx',
-    },
-    bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', write: false,
-    loader: { '.css': 'empty' }, external: ['react', 'react-dom/server', 'react/jsx-runtime'], logLevel: 'silent',
-    plugins: [{ name: 'reader-markdown-fixtures', setup(builder) {
-      const fixtures: Record<string, string> = {
-        uiLanguage: `export const useLocaleText = () => (zh) => zh;`,
-        pdfBlockCrop: `export const usePdfBlockCrop = () => ({dataUrl: '', loading: false, error: ''});
-          export const getPdfBlockCropDataUrl = async () => null;`,
-        blockReparse: `export const getAvailableReparseModelPresets = async () => [{id: 'text-test', label: 'Text test', supportsVision: false}];
-          export const reparseBlockWithAi = async () => ({reparsedText: __reparsedText});`,
-      };
-      builder.onResolve({ filter: /.*/ }, (args) => {
-        const name = args.path.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
-        return fixtures[name] ? { path: name, namespace: 'reader-markdown-fixture' } : undefined;
-      });
-      builder.onLoad({ filter: /.*/, namespace: 'reader-markdown-fixture' }, (args) => ({ contents: fixtures[args.path], loader: 'js' }));
-    } }],
+  const entry = `import React from 'react'; import {renderToStaticMarkup} from 'react-dom/server';
+    import BlockViewer from './src/features/blocks/BlockViewer.tsx';
+    import {BlockItem} from './src/features/blocks/blockViewerContent.tsx';
+    import {BlockReparseModal} from './src/features/blocks/BlockReparseModal.tsx';
+    import {MarkdownPreview} from './src/features/reader/assistantSidebarPrimitives.tsx';
+    import {NoteMathText} from './src/features/notes/NoteMathText.tsx';
+    export {BlockReparseModal};
+    export const renderViewer = props => renderToStaticMarkup(React.createElement(BlockViewer, props));
+    export const renderNote = value => renderToStaticMarkup(React.createElement(NoteMathText, {value}));
+    export const renderTree = (tree) => renderToStaticMarkup(tree);
+    export const renderBlock = (props) => renderToStaticMarkup(React.createElement(BlockItem, props));
+    export const renderSidebar = (props) => renderToStaticMarkup(React.createElement(MarkdownPreview, props));`;
+  const fixtures: Record<string, string> = {
+    uiLanguage: `export const useLocaleText = () => (zh) => zh;`,
+    pdfBlockCrop: `export const usePdfBlockCrop = () => ({dataUrl: '', loading: false, error: ''});
+      export const getPdfBlockCropDataUrl = async () => null;`,
+    blockReparse: `export const getAvailableReparseModelPresets = async () => [{id: 'text-test', label: 'Text test', supportsVision: false}];
+      export const reparseBlockWithAi = async () => ({reparsedText: __reparsedText});`,
+  };
+  const bundle = await rolldown({
+    input: 'reader-markdown-entry', platform: 'node',
+    external: (id) => !id.startsWith('.') && !isAbsolute(id) && !id.startsWith('\0') &&
+      id !== 'reader-markdown-entry' && !id.endsWith('.css'),
+    plugins: [{
+      name: 'reader-markdown-fixtures',
+      resolveId(id, importer) {
+        if (id === 'reader-markdown-entry') return '\0entry';
+        if (id.endsWith('.css')) return '\0empty-style';
+        const name = id.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
+        if (Object.hasOwn(fixtures, name)) return '\0fixture-' + name;
+        if (importer === '\0entry' && id.startsWith('./')) return resolve(id);
+      },
+      load(id) {
+        if (id === '\0entry') return entry;
+        if (id === '\0empty-style') return 'export {}';
+        if (id.startsWith('\0fixture-')) return fixtures[id.slice(9)];
+      },
+    }],
   });
+  const { output } = await bundle.generate({ format: 'cjs' });
+  await bundle.close();
   const module = { exports: {} as any };
-  new Function('require', 'module', 'exports', '__reparsedText', result.outputFiles[0].text)(require, module, module.exports, markdown);
+  new Function('require', 'module', 'exports', '__reparsedText', output[0].code)(require, module, module.exports, markdown + ' V<sub>mean value</sub>');
   return module.exports;
 })();
 
@@ -114,12 +127,12 @@ class ModalLifecycle {
   unmount() { for (const hook of this.hooks) hook.cleanup?.(); }
 }
 
-function repairButton(tree: any): any {
-  if (Array.isArray(tree)) return tree.map(repairButton).find(Boolean);
+function findButton(tree: any, label: string): any {
+  if (Array.isArray(tree)) return tree.map((item) => findButton(item, label)).find(Boolean);
   if (!tree || typeof tree !== 'object') return undefined;
   const children = tree.props?.children;
-  if (tree.type === 'button' && (children === '开始文本修复' || (Array.isArray(children) && children.includes('开始文本修复')))) return tree;
-  return repairButton(tree.props?.children);
+  if (tree.type === 'button' && (children === label || (Array.isArray(children) && children.includes(label)))) return tree;
+  return findButton(tree.props?.children, label);
 }
 
 test('actual block reparse modal keeps numerical ranges in the completed repair preview', async () => {
@@ -128,12 +141,63 @@ test('actual block reparse modal keeps numerical ranges in the completed repair 
   try {
     modal.render();
     await Promise.resolve();
-    const button = repairButton(modal.render());
+    const button = findButton(modal.render(), '开始文本修复');
     assert.ok(button, 'The actual text-repair action should be rendered');
     assert.equal(button.props.disabled, false);
     await button.props.onClick();
     const html = renderTree(modal.render());
     assert.ok(html.includes('文本修复结果'));
+    assert.match(html, /V<sub\b[^>]*>mean value<\/sub>/);
     assertRanges(html);
   } finally { modal.unmount(); }
+});
+
+test('note excerpts retain punctuation and prose after an unfinished formula', async () => {
+  const { renderNote } = await components;
+  const html = renderNote('值为 $\\alpha，后续说明');
+  assert.match(html, /class="katex"/);
+  assert.match(html, /，后续说明<\/span>$/);
+  for (const literal of ['\\$x$', '\\$\\alpha，后续', '$5-$10', '$9.5 billion and $10.2']) {
+    assert.equal(renderNote(literal), '<span>' + literal + '</span>');
+  }
+  assert.match(renderNote('\\\\$x$'), /^<span>\\\\<\/span>.*class="katex"/);
+});
+
+test('confirmed block overrides retain handwritten subscript and transpose markup', async () => {
+  const { renderBlock } = await components;
+  const props = blockProps();
+  const edited = 'V<sub>mean value</sub> and A<sup>T</sup>B';
+  for (const html of [
+    renderBlock({ ...props, customOverrideMarkdown: edited }),
+    renderBlock({ ...props, renderable: { ...props.renderable, block: { ...block, textOverride: edited } } }),
+  ]) {
+    assert.match(html, /V<sub\b[^>]*>mean value<\/sub>/);
+    assert.match(html, /A<sup\b[^>]*>T<\/sup>B/);
+  }
+});
+
+test('manual preview retains handwritten subscript markup', async () => {
+  const { BlockReparseModal, renderTree } = await components;
+  const modal = new ModalLifecycle(BlockReparseModal, {
+    block, initialText: markdown, currentText: 'V<sub>mean value</sub>', hasCustomOverride: true,
+    storageReady: true, onApply() {}, onClose() {},
+  });
+  try {
+    modal.render();
+    findButton(modal.render(), '预览').props.onClick();
+    assert.match(renderTree(modal.render()), /V<sub\b[^>]*>mean value<\/sub>/);
+  } finally { modal.unmount(); }
+});
+
+test('the viewer hides page_aside_text only when page decorations are hidden', async () => {
+  const { renderViewer } = await components;
+  const aside = { ...block, type: 'page_aside_text', blockId: 'watermark', content: 'Downloaded by reader' };
+  const props = {
+    blocks: [block, aside], translations: {}, translationDisplayMode: 'original', hideToolbar: true,
+    blockReparse: { edits: [], overrides: {}, hiddenBlockIds: new Set() },
+  };
+  assert.match(renderViewer({ ...props, hidePageDecorations: false }), /data-block-id="watermark"/);
+  const filtered = renderViewer({ ...props, hidePageDecorations: true });
+  assert.doesNotMatch(filtered, /data-block-id="watermark"/);
+  assert.match(filtered, /data-block-id="page-4-block-6"/);
 });

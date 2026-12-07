@@ -1,6 +1,7 @@
 import { invoke } from '../platform/electron/core.ts';
 import type { LocalPdfMetadataPreview } from '../types/metadata.ts';
 import { getFileNameFromPath } from '../utils/text.ts';
+import { joinHyphenatedBreak } from '../shared/typographyNormalize.cjs';
 
 /**
  * D4-13：整份 PDF 不再以 base64 经过 IPC。主进程的
@@ -59,17 +60,8 @@ function looksGenericTitle(value: string, path: string): boolean {
     return true;
   }
 
-  return [
-    'untitled',
-    'microsoft word',
-    'wps',
-    'adobe',
-    'acrobat',
-    'pdf',
-    'sciencedirect',
-    '中国知网',
-    'cnki',
-  ].some((token) => normalized.includes(token));
+  return /^(?:untitled(?:\s+(?:document|pdf))?|document\s*\d*|microsoft\s+word(?:\s*[-–—:].*)?|wps(?:\s*(?:文字|文档|office))?|adobe(?:\s+acrobat(?:\s+.*)?)?|acrobat|pdf(?:\s+document)?|sciencedirect|中国知网|cnki)$/i.test(normalized)
+    || /\.(?:pdf|docx?)$/i.test(normalized);
 }
 
 function isArticleTypeLine(value: string): boolean {
@@ -118,7 +110,7 @@ function isPublisherOrHeaderLine(value: string): boolean {
 
 function cleanTitleCandidate(value: string, path: string): string | null {
   const normalized = normalizeWhitespace(value)
-    .replace(/^(?:[【[]\s*)?(?:摘要|abstract)\s*(?:[】\]])?/i, '')
+    .replace(/^(?:【\s*(?:摘要|abstract)\s*】|\[\s*(?:摘要|abstract)\s*\]|(?:摘要|abstract)\s*[:：])\s*[:：]?\s*/i, '')
     .trim();
 
   if (
@@ -155,7 +147,12 @@ function splitAuthors(value: string): string[] {
     return primary;
   }
 
-  if (normalized.includes(',') && normalized.split(',').length <= 4) {
+  // A single surname followed by given names or initials is one inverted name.
+  if (/^[\p{L}'’-]+\s*,\s*[\p{L}][\p{L}.'’-]*(?:\s+[\p{L}][\p{L}.'’-]*)*$/u.test(normalized)) {
+    return [normalized];
+  }
+
+  if (normalized.includes(',')) {
     const commaSplit = normalized
       .split(/\s*,\s*/g)
       .map((part) => part.trim())
@@ -182,7 +179,7 @@ function cleanAuthorsCandidate(value: string): string[] {
     return /[一-鿿A-Za-z]/.test(author);
   });
 
-  return authors.length <= 8 ? authors : [];
+  return authors.slice(0, 64);
 }
 
 function extractDoiCandidate(value: string): string | null {
@@ -274,9 +271,9 @@ function sortedFontBuckets(lines: TextLine[]): number[] {
 }
 
 function joinTitleLines(lines: TextLine[]): string {
-  return normalizeWhitespace(lines.map((line) => line.text).join(' '))
-    // 仅修复行尾英文断词连字符（如 "Multi- fidelity"），保留标题中的破折号分隔（如 "eVTOL - A Review"）
-    .replace(/([A-Za-z])-\s+([a-z])/g, '$1$2')
+  const title = lines.map((line) => line.text.trim()).filter(Boolean)
+    .reduce((left, right) => left ? joinHyphenatedBreak(left, right) : right, '');
+  return normalizeWhitespace(title)
     .replace(/\s+([,.;:!?，。；：！？])/g, '$1')
     .replace(/([([{（【])\s+/g, '$1')
     .replace(/\s+([)\]}）】])/g, '$1')

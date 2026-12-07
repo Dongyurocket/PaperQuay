@@ -21,6 +21,45 @@ function normalizePdfPageText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+interface PdfTextFragment {
+  str?: string;
+  hasEOL?: boolean;
+  transform?: number[];
+  width?: number;
+  height?: number;
+}
+
+function joinPdfTextItems(items: Array<PdfTextFragment | { type: string }>): string {
+  let text = '';
+  let previous: PdfTextFragment | undefined;
+  for (const item of items) {
+    if (!('str' in item) || typeof item.str !== 'string') continue;
+    if (previous && !/\s$/.test(text) && !/^\s/.test(item.str)) {
+      const left = previous.transform;
+      const right = item.transform;
+      const fontHeight = Math.max(
+        previous.height || 0,
+        Math.hypot(left?.[2] ?? 0, left?.[3] ?? 0),
+        1,
+      );
+      const hasGeometry = left && right && Number.isFinite(left[4])
+        && Number.isFinite(left[5]) && Number.isFinite(right[4])
+        && Number.isFinite(right[5]) && Number.isFinite(previous.width);
+      if (previous.hasEOL || (hasGeometry && (
+        Math.abs(right[5] - left[5]) > fontHeight * 0.5
+        || right[4] - (left[4] + previous.width!) > fontHeight * 0.18
+      ))) {
+        text += ' ';
+      }
+    }
+    text += item.str;
+    // Empty end-of-line items still delimit the preceding visible text.
+    if (item.hasEOL) text += '\n';
+    if (item.str) previous = item;
+  }
+  return text;
+}
+
 export function buildSummaryBlockInputs(
   blocks: PositionedMineruBlock[],
 ): SummaryBlockInput[] {
@@ -65,9 +104,7 @@ export async function extractPdfTextByPdfJs(
       const page = await pdfDocument.getPage(pageNumber);
       const textContent = await page.getTextContent();
       const pageText = normalizePdfPageText(
-        textContent.items
-          .map((item) => ('str' in item ? item.str : ''))
-          .join(' '),
+        joinPdfTextItems(textContent.items),
       );
 
       if (pageText) {

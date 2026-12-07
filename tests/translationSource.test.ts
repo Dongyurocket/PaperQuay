@@ -25,6 +25,13 @@ function textBlock(
   };
 }
 
+test('translation inputs retain existing page-decoration translation behavior', () => {
+  for (const type of ['header', 'footer', 'page_number', 'page_footnote', 'page_aside_text']) {
+    const input = buildBlockTranslationInput(textBlock(`decoration-${type}`, 'Readable decoration', { type }));
+    assert.equal(input?.text, 'Readable decoration');
+  }
+});
+
 test('hashTranslationSourceText is deterministic and distinguishes edited text', () => {
   assert.equal(
     hashTranslationSourceText('Urban air mobility'),

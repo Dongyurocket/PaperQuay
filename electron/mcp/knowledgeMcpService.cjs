@@ -1,6 +1,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { parseEditFilePath, sanitizeParseEdits } = require('../backend/parseEditCommands.cjs');
+const { sanitizeHeadingTextLite } = require('../../src/shared/typographyNormalize.cjs');
 const sqliteVec = require('sqlite-vec');
 const { DatabaseSync } = require('../backend/nodeSqlite.cjs');
 const { embedTexts } = require('../backend/utils.cjs');
@@ -541,7 +543,7 @@ function blockHeadingText(block) {
  * 从 MinerU 缓存提取章节标题（content_list / content_list_v2 / middle.json）。
  * 返回第一个命中标题的缓存，避免同一篇文档多份缓存重复输出。
  */
-function collectMineruOutline({ cacheRoot, paperId, paperTitle, maxDepth }) {
+function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, maxDepth }) {
   const candidateCaches = [];
   const seenDirectories = new Set();
 
@@ -565,6 +567,13 @@ function collectMineruOutline({ cacheRoot, paperId, paperTitle, maxDepth }) {
         continue;
       }
 
+      let edits = {};
+      try {
+        const editPath = parseEditFilePath({ dataDir }, jsonPath);
+        const editFile = JSON.parse(fs.readFileSync(editPath, 'utf8'));
+        edits = sanitizeParseEdits(editFile.blocks).blocks;
+      } catch {}
+
       const sections = [];
       const pushHeading = (block, pageIndex, blockIndex, nested) => {
         if (!block || typeof block !== 'object') return;
@@ -572,7 +581,13 @@ function collectMineruOutline({ cacheRoot, paperId, paperTitle, maxDepth }) {
         // content_list_v2 用 type=title；content_list v1 用 type=text + text_level。
         const isHeading = block.type === 'title' || (block.type === 'text' && level !== null);
         if (!isHeading) return;
-        const title = blockHeadingText(block);
+        const blockId = `page-${pageIndex + 1}-block-${blockIndex + 1}`;
+        const edit = edits[blockId];
+        if (edit?.deleted) return;
+        const override = typeof edit?.text === 'string' ? edit.text.trim() : '';
+        const title = override
+          ? override.replace(/^#{1,6}\s+/, '').replace(/\s+/g, ' ').trim()
+          : sanitizeHeadingTextLite(blockHeadingText(block));
         if (!title) return;
         const effectiveLevel = level ?? 1;
         if (effectiveLevel > maxDepth) return;
@@ -580,7 +595,7 @@ function collectMineruOutline({ cacheRoot, paperId, paperTitle, maxDepth }) {
           level: effectiveLevel,
           title: title.slice(0, 300),
           pageIndex,
-          blockId: `page-${pageIndex + 1}-block-${blockIndex + 1}`,
+          blockId,
           ...(nested ? { nested: true } : {}),
         });
       };
@@ -1165,6 +1180,7 @@ class PaperQuayKnowledgeService {
 
     const mineru = collectMineruOutline({
       cacheRoot: this.resolveMineruCacheDir(),
+      dataDir: this.appPaths.dataDir,
       paperId: id,
       paperTitle: details.title,
       maxDepth: depth,

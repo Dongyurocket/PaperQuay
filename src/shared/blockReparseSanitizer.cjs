@@ -8,10 +8,10 @@
 function stripUnclosedThinkTags(text) {
   let result = String(text ?? '').trim();
   // Remove closed think/thought blocks first.
-  result = result.replace(/<(?:think|thought)\b[^>]*>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
+  result = result.replace(/<(?:think|thought|scratchpad)\b[^>]*>[\s\S]*?<\/(?:think|thought|scratchpad)>/gi, '').trim();
 
   // Handle unclosed opening <think> or <thought> tag (e.g. truncated reasoning stream).
-  const openMatch = result.match(/<(?:think|thought)\b[^>]*>/i);
+  const openMatch = result.match(/<(?:think|thought|scratchpad)\b[^>]*>/i);
   if (openMatch && openMatch.index !== undefined) {
     const before = result.slice(0, openMatch.index).trim();
     const after = result.slice(openMatch.index + openMatch[0].length).trim();
@@ -28,7 +28,7 @@ function stripUnclosedThinkTags(text) {
   }
 
   // Strip any stray closing </think> or </thought> tags.
-  result = result.replace(/<\/(?:think|thought)\b[^>]*>/gi, '').trim();
+  result = result.replace(/<\/(?:think|thought|scratchpad)\b[^>]*>/gi, '').trim();
   return result;
 }
 
@@ -50,10 +50,11 @@ function sanitizeReparsedOutput(rawText) {
   // 仅剥离明确包含重析/整理提示词的中文客套前缀（如"这是重新识别整理后的内容："），
   // 绝不误删正常学术中文段落开头（如"以下假设成立：..."、"如下表所示：..."）。
   text = text.replace(
-    /^(?:(?:(?:这是|以下|为您|如下)[^\n\r：:]{0,20}(?:重新识别|重析|修正|整理|还原|提取|修复|格式化)[^\n\r：:]{0,16}|重新识别结果|修复结果|识别结果)\s*[：:]\s*)+/i,
+    /^(?:(?:(?:这是|以下|为您|如下)[^\n\r：:]{0,20}(?:重新识别|重析|修正|整理|还原|提取|修复|格式化)[^\n\r：:]{0,16})\s*[：:]\s*)+/i,
     '',
   );
 
+  text = text.replace(/^(?:(?:重新识别结果|修复结果|识别结果)[ \t]*[：:][ \t]*\r?\n\s*)+/i, '');
   return text.trim();
 }
 

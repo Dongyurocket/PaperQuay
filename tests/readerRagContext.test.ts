@@ -429,3 +429,45 @@ test('mergeHybridSourceRetrievals prevents RRF vs L2 distance scale mismatch fro
   assert.equal(merged.length, 2);
   assert.ok(merged.some((item) => item.chunkId === 'pdf:6:0'), 'FTS-matched formula chunk must survive hybrid merge');
 });
+
+
+test('MinerU chunks exclude page asides and join explicit continuations consistently', () => {
+  for (const [left, right, expected] of [
+    ['aero-', 'structural analysis', 'aero-structural analysis'],
+    ['medium-', 'size aircraft', 'medium-size aircraft'],
+    ['Multi-', 'fidelity analysis', 'Multi-fidelity analysis'],
+    ['approxi-', 'mation methods', 'approximation methods'],
+    ['中文', '续接', '中文续接'],
+    ['ordinary', 'English prose', 'ordinary English prose'],
+  ]) {
+    const chunks = buildMineruRagChunks([
+      { type: 'paragraph', blockId: 'left', pageIndex: 0, blockIndex: 0, content: { text: left } },
+      { type: 'page_aside_text', blockId: 'aside', pageIndex: 0, blockIndex: 1, content: { text: 'Page decoration' } },
+      { type: 'paragraph', blockId: 'right', pageIndex: 1, blockIndex: 0, continuationOfBlockId: 'left', content: { text: right } },
+    ]);
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0].text, expected);
+  }
+});
+
+test('selection normalization preserves letter enumerations and repairs PDF split words', async () => {
+  const { normalizeSelectionText } = await import('../src/utils/text.ts');
+  for (const text of ['A B C', 'A B C D', 'x y z', '1 2 3 4', 'for a 1 m wing']) {
+    assert.equal(normalizeSelectionText(text), text);
+  }
+  assert.equal(normalizeSelectionText('S U A V E'), 'SUAVE');
+});
+
+test('bare citation groups require complete labels and a citation-compatible context', async () => {
+  const { injectCitationLinks, replaceCitationsWithNoteAnchorLinks } = await import('../src/features/reader/readerQaCitations.ts');
+  const citations = [{ label: '1' }, { label: '2' }] as any;
+  const anchors = new Map([['1', { id: 'a1', label: 'Source 1' }], ['2', { id: 'a2', label: 'Source 2' }]]);
+  for (const text of ['向量为 [1, 2]', '数组是 [1, 2]', '矩阵 [1, 2]', '区间：[1, 2]', '列表 [1, 2]', '坐标 [1, 2]', '取值 [1, 2]', 'vector [1, 2]', 'array: [1, 2]', 'matrix [1, 2]', 'interval [1, 2]', 'range [1, 2]', 'tuple [1, 2]', 'set [1, 2]', 'x = [1, 2]', 'Evidence [1, 3]']) {
+    assert.equal(injectCitationLinks(text, citations), text);
+    assert.equal(replaceCitationsWithNoteAnchorLinks(text, anchors), text);
+  }
+  assert.equal(injectCitationLinks('Evidence [1, 2]', citations), 'Evidence [1](#cite-1) [2](#cite-2)');
+  assert.equal(replaceCitationsWithNoteAnchorLinks('Evidence [1, 2]', anchors), 'Evidence [Source 1](paperquay://anchor/a1) [Source 2](paperquay://anchor/a2)');
+  assert.equal(injectCitationLinks('向量为 [S1, S3]', citations), '向量为 [1](#cite-1) [S3]');
+  assert.equal(replaceCitationsWithNoteAnchorLinks('向量为 [S1, S3]', anchors), '向量为 [Source 1](paperquay://anchor/a1) [S3]');
+});

@@ -170,6 +170,71 @@ function findTagEnd(html: string, startIndex: number): number {
   return -1;
 }
 
+function isPotentialTagStart(html: string, index: number): boolean {
+  const next = html[index + 1] ?? '';
+  if (/^[A-Za-z!]$/.test(next) || next === '?') {
+    return true;
+  }
+  return next === '/' && /^[A-Za-z]$/.test(html[index + 2] ?? '');
+}
+
+function isTableHardBoundary(html: string, index: number): boolean {
+  return /^<\/(?:td|th|tr|caption|thead|tbody|tfoot|table)\b/i.test(html.slice(index));
+}
+
+function consumeMathText(
+  text: string,
+  state: { mode: '$' | '$$' | '\\(' | '\\[' | null; slashRun: number },
+): void {
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    const escaped = state.slashRun % 2 === 1;
+
+    if (ch === '\\') {
+      if (!escaped && state.mode === null && (text[index + 1] === '(' || text[index + 1] === '[')) {
+        state.mode = text.slice(index, index + 2) as '\\(' | '\\[';
+        state.slashRun = 0;
+        index += 2;
+        continue;
+      }
+      if (!escaped && state.mode && (text[index + 1] === ')' || text[index + 1] === ']')) {
+        const expected = state.mode === '\\(' ? ')' : ']';
+        if (text[index + 1] === expected) {
+          state.mode = null;
+          state.slashRun = 0;
+          index += 2;
+          continue;
+        }
+      }
+      state.slashRun += 1;
+      index += 1;
+      continue;
+    }
+
+    if (ch === '$' && !escaped) {
+      const isDouble = text[index + 1] === '$';
+      if (state.mode === '$$' && isDouble) {
+        state.mode = null;
+        index += 2;
+      } else if (state.mode === '$' && !isDouble) {
+        state.mode = null;
+        index += 1;
+      } else if (state.mode === null) {
+        state.mode = isDouble ? '$$' : '$';
+        index += isDouble ? 2 : 1;
+      } else {
+        index += isDouble ? 2 : 1;
+      }
+      state.slashRun = 0;
+      continue;
+    }
+
+    state.slashRun = 0;
+    index += 1;
+  }
+}
+
 /**
  * 扫描 HTML 表格中的叶子单元格（<caption> / <th> / <td>），严格记录原始起止字符偏移。
  * - 支持引号内含 `>` 的属性与 HTML 注释；
@@ -182,29 +247,43 @@ function scanTableLeafCells(html: string): ScannedLeafCell[] {
     openTagEnd: number;
     tableDepth: number;
     hasNestedTable: boolean;
+    nestedTableRanges: Array<{ start: number; end: number }>;
     inHeaderSection: boolean;
     rowIndex: number;
   }
 
   const cells: ScannedLeafCell[] = [];
   const openCells: OpenCellFrame[] = [];
+  const openTables: Array<{ start: number; parent: OpenCellFrame | null }> = [];
   let tableDepth = 0;
   let inThead = false;
   let rowIndex = -1;
   let index = 0;
+  const mathState = { mode: null as '$' | '$$' | '\\(' | '\\[' | null, slashRun: 0 };
 
   const closeTopCell = (closeTagStart: number) => {
     const frame = openCells.pop();
-    if (!frame || frame.hasNestedTable) {
+    if (!frame) {
       return;
     }
-    cells.push({
-      tag: frame.tag,
-      start: frame.openTagEnd,
-      end: closeTagStart,
-      inHeaderSection: frame.inHeaderSection,
-      rowIndex: frame.rowIndex,
-    });
+    const segments = frame.nestedTableRanges.length > 0
+      ? [frame.openTagEnd, ...frame.nestedTableRanges.flatMap((range) => [range.start, range.end]), closeTagStart]
+      : [frame.openTagEnd, closeTagStart];
+    for (let segment = 0; segment + 1 < segments.length; segment += 2) {
+      const start = segments[segment];
+      const end = segments[segment + 1];
+      if (html.slice(start, end).trim()) {
+        cells.push({
+          tag: frame.tag,
+          start,
+          end,
+          inHeaderSection: frame.inHeaderSection,
+          rowIndex: frame.rowIndex,
+        });
+      }
+    }
+    mathState.mode = null;
+    mathState.slashRun = 0;
   };
 
   const closeOpenCellsAtDepth = (depth: number, closeTagStart: number) => {
@@ -219,9 +298,18 @@ function scanTableLeafCells(html: string): ScannedLeafCell[] {
       break;
     }
 
+    consumeMathText(html.slice(index, ltIndex), mathState);
+
+    if (!isPotentialTagStart(html, ltIndex) || (mathState.mode !== null && !isTableHardBoundary(html, ltIndex))) {
+      consumeMathText(html[ltIndex], mathState);
+      index = ltIndex + 1;
+      continue;
+    }
+
     if (html.startsWith('<!--', ltIndex)) {
       const commentEnd = html.indexOf('-->', ltIndex + 4);
       index = commentEnd === -1 ? html.length : commentEnd + 3;
+      mathState.slashRun = 0;
       continue;
     }
 
@@ -232,6 +320,7 @@ function scanTableLeafCells(html: string): ScannedLeafCell[] {
 
     const rawTag = html.slice(ltIndex + 1, gtIndex).trim();
     index = gtIndex + 1;
+    mathState.slashRun = 0;
 
     if (!rawTag || rawTag.startsWith('!') || rawTag.startsWith('?')) {
       continue;
@@ -256,12 +345,22 @@ function scanTableLeafCells(html: string): ScannedLeafCell[] {
 
     if (tagName === 'table') {
       if (!isClosing && !isSelfClosing) {
-        if (openCells.length > 0) {
-          openCells[openCells.length - 1].hasNestedTable = true;
+        const parent = openCells[openCells.length - 1] ?? null;
+        if (parent) {
+          parent.hasNestedTable = true;
+          parent.nestedTableRanges.push({ start: ltIndex, end: -1 });
         }
+        openTables.push({ start: ltIndex, parent });
         tableDepth += 1;
       } else if (isClosing) {
         closeOpenCellsAtDepth(tableDepth, ltIndex);
+        const table = openTables.pop();
+        if (table?.parent) {
+          const range = table.parent.nestedTableRanges.find((candidate) => candidate.start === table.start && candidate.end === -1);
+          if (range) {
+            range.end = gtIndex + 1;
+          }
+        }
         tableDepth = Math.max(0, tableDepth - 1);
         if (tableDepth === 0) {
           inThead = false;
@@ -314,6 +413,7 @@ function scanTableLeafCells(html: string): ScannedLeafCell[] {
             openTagEnd: gtIndex + 1,
             tableDepth,
             hasNestedTable: false,
+            nestedTableRanges: [],
             inHeaderSection: tableDepth === 1 && (inThead || tagName === 'th'),
             rowIndex: tableDepth === 1 ? rowIndex : -1,
           });
@@ -333,7 +433,7 @@ function scanTableLeafCells(html: string): ScannedLeafCell[] {
   }
 
   closeOpenCellsAtDepth(tableDepth, html.length);
-  return cells;
+  return cells.sort((left, right) => left.start - right.start || left.end - right.end);
 }
 
 function stripDangerousSubtrees(html: string): string {
@@ -436,34 +536,48 @@ function extractMathToInlineLatex(html: string): string {
       const tex = decodeHtmlEntities(texMatch[1]).trim();
       return isBlock ? `$$${tex}$$` : `$${tex}$`;
     }
-    return decodeHtmlEntities(
-      inner.replace(/<annotation\b[\s\S]*?<\/annotation>/gi, '').replace(/<[^>]+>/g, ' '),
-    )
+    const fallback = decodeHtmlEntities(inner.replace(/<annotation\b[\s\S]*?<\/annotation>/gi, ''))
+      .replace(/<mfrac\b[^>]*>([\s\S]*?)<\/mfrac>/gi, (_m, fraction: string) => {
+        const values = fraction.match(/<m(?:n|i|text)\b[^>]*>([\s\S]*?)<\/m(?:n|i|text)>/gi) ?? [];
+        return values.length >= 2
+          ? `${(values[0] ?? '').replace(/<[^>]+>/g, '')}/${(values[1] ?? '').replace(/<[^>]+>/g, '')}`
+          : fraction;
+      })
+      .replace(/<msup\b[^>]*>([\s\S]*?)<\/msup>/gi, '$1^$2')
+      .replace(/<msub\b[^>]*>([\s\S]*?)<\/msub>/gi, '$1_$2')
+      .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    const isBlock = /\bdisplay\s*=\s*["']?block["']?/i.test(full);
+    return isBlock ? `$$${fallback}$$` : `$${fallback}$`;
   });
 }
 
 function extractTranslatableCellText(innerHtml: string): string {
   const cleaned = extractMathToInlineLatex(stripDangerousSubtrees(innerHtml));
-  const placeholders: string[] = [];
-  const stash = (value: string) => {
-    const token = `\uE210${placeholders.length}\uE211`;
-    placeholders.push(value);
+  const mathPlaceholders: string[] = [];
+  const inlinePlaceholders: string[] = [];
+  const stashMath = (value: string) => {
+    const token = `\uE210${mathPlaceholders.length}\uE211`;
+    mathPlaceholders.push(value);
+    return token;
+  };
+  const stashInline = (value: string) => {
+    const token = `\uE220${inlinePlaceholders.length}\uE221`;
+    inlinePlaceholders.push(value);
     return token;
   };
 
-  let next = cleaned
+  let next = cleaned.replace(PROTECTED_MATH_SEGMENT_PATTERN, stashMath)
     .replace(/<\/p>\s*<p\b[^>]*>/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<(sup|sub|strong|em|b|i)\b[^>]*>/gi, (_m, tag: string) => stash(`<${tag.toLowerCase()}>`))
-    .replace(/<\/(sup|sub|strong|em|b|i)\s*>/gi, (_m, tag: string) => stash(`</${tag.toLowerCase()}>`))
+    .replace(/<(sup|sub|strong|em|b|i)\b[^>]*>/gi, (_m, tag: string) => stashInline(`<${tag.toLowerCase()}>`))
+    .replace(/<\/(sup|sub|strong|em|b|i)\s*>/gi, (_m, tag: string) => stashInline(`</${tag.toLowerCase()}>`))
     .replace(/<[^>]+>/g, ' ');
 
-  next = decodeHtmlEntities(next).replace(
-    /\uE210(\d+)\uE211/g,
-    (_m, idx: string) => placeholders[Number(idx)] ?? '',
-  );
+  next = decodeHtmlEntities(next)
+    .replace(/\uE220(\d+)\uE221/g, (_m, idx: string) => inlinePlaceholders[Number(idx)] ?? '')
+    .replace(/\uE210(\d+)\uE211/g, (_m, idx: string) => mathPlaceholders[Number(idx)] ?? '');
 
   return next
     .split('\n')

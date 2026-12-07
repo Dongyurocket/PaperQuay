@@ -5,11 +5,14 @@ import { normalizeTranslationMap } from "../src/features/reader/readerTranslatio
 import {
   buildRenderableBlocks,
   extractCaptionFromMineruBlock,
+  extractMineruAssetPathFromBlock,
+  extractMineruHeadingText,
   extractTableHtmlFromMineruBlock,
   extractTextFromMineruBlock,
   extractTranslatableMarkdownFromMineruBlock,
   flattenMineruPages,
   parseMineruPages,
+  renderListMarkdownContent,
 } from "../src/services/mineru.ts";
 
 const MINERU_JSON_PATH = "C:/cache/document-demo/content_list_v2.json";
@@ -21,6 +24,102 @@ function parseBlocks(...rawBlocks: Record<string, unknown>[]) {
 function normalizeAssetPath(path: string | undefined): string {
   return (path ?? "").replace(/\\/g, "/");
 }
+
+test('list metadata filtering preserves legitimate English and mixed-language items', () => {
+  for (const text of ['- text', '- list', '2. text 中文']) {
+    assert.equal(renderListMarkdownContent(text), text);
+  }
+  assert.equal(renderListMarkdownContent('text_list\ntext list text\ntext ist text\n\u200b\u0001'), '');
+  assert.equal(renderListMarkdownContent('1. Alpha\n  continuation\n2. Beta'), '1. Alpha\n  continuation\n2. Beta');
+});
+
+test('packed list markers respect scholarly references and require item boundaries', () => {
+  for (const prefix of ['Eq.', 'Fig.', 'Tab.', 'Sec.', 'Ref.', 'No.', 'Part', 'Step', 'Case', 'Chapter', 'Appendix', 'Vol.', 'pp.']) {
+    const text = `1. See ${prefix} 2. for proof`;
+    assert.equal(renderListMarkdownContent(text), text);
+  }
+  assert.equal(renderListMarkdownContent('1. A 2. B'), '1. A 2. B');
+  assert.equal(renderListMarkdownContent('1. Alpha. 2. Beta'), '1. Alpha.\n2. Beta');
+  assert.equal(renderListMarkdownContent('1. First step 2. Second step 3. Third step'),
+    '1. First step\n2. Second step\n3. Third step');
+});
+
+test('image and chart markdown retain captions together with footnotes', () => {
+  for (const type of ['image', 'chart']) {
+    const [block] = parseBlocks({ type, content: {
+      [`${type}_caption`]: 'Fig. 1 Caption', [`${type}_footnote`]: 'Footnote text',
+      img_path: 'images/fig.png',
+    } });
+    assert.equal(extractTranslatableMarkdownFromMineruBlock(block), 'Fig. 1 Caption\n\nFootnote text');
+  }
+});
+
+test('flat and page containers preserve nested content and fill missing v1 aliases', () => {
+  const table = { type: 'table', page_idx: 0, content: { html: '<table><tr><td>A</td></tr></table>' } };
+  for (const payload of [[table], [[table]]]) {
+    const [block] = flattenMineruPages(parseMineruPages(payload));
+    assert.equal(extractTableHtmlFromMineruBlock(block), table.content.html);
+  }
+  const blocks = flattenMineruPages(parseMineruPages([
+    { type: 'text', text_level: 0, content: { text: 'body' } },
+    { type: 'text', text_level: 2, text: 'heading', content: {} },
+  ]));
+  assert.deepEqual(blocks.map((block) => block.type), ['paragraph', 'title']);
+  assert.deepEqual(blocks.map(extractTextFromMineruBlock), ['body', 'heading']);
+  const pages = parseMineruPages([{}, { '0': { type: 'paragraph', content: { text: 'hello' } } }]);
+  assert.equal(pages[0].length, 0);
+  assert.equal(extractTextFromMineruBlock(flattenMineruPages(pages)[0]), 'hello');
+});
+
+test('middle JSON traverses nested blocks and excludes structural and image spans from text', () => {
+  const blocks = flattenMineruPages(parseMineruPages({ pdf_info: [{ page_idx: 0, para_blocks: [
+    { type: 'text', blocks: [{ blocks: [{ lines: [{ spans: [
+      { type: 'text', content: 'co' }, { type: 'text', content: 'operate ' },
+      { type: 'inline_equation', content: 'x+1' },
+      { type: 'image', img_path: 'images/nested.png' },
+    ] }] }] }] },
+    { type: 'table', blocks: [{ html: '<table><tr><td>A</td></tr></table>' }] },
+    { type: 'algorithm', lines: [{ spans: [{ type: 'text', content: 'ﬁ = 1' }] }] },
+    { type: 'figure', blocks: [{ lines: [{ spans: [{ type: 'image', img_path: 'images/fig.png' }] }] }] },
+    { type: 'chart', lines: [] },
+  ] }] }));
+  assert.equal(extractTextFromMineruBlock(blocks[0]), 'cooperate $x+1$');
+  assert.equal(extractTableHtmlFromMineruBlock(blocks[1]), '<table><tr><td>A</td></tr></table>');
+  assert.equal(blocks[2].type, 'algorithm');
+  assert.equal(extractTextFromMineruBlock(blocks[2]), 'ﬁ = 1');
+  assert.equal(extractMineruAssetPathFromBlock(blocks[3]), 'images/fig.png');
+  assert.equal(blocks[4].type, 'image');
+  assert.equal(extractTextFromMineruBlock(blocks[4]), '');
+});
+
+test('text spans preserve boundaries and heading aliases choose the first nonempty text', () => {
+  const [latin, chinese, heading, table, image] = parseBlocks(
+    { type: 'paragraph', content: { paragraph_content: [{ type: 'text', content: 'co' }, { type: 'text', content: 'operate' }] } },
+    { type: 'paragraph', content: { paragraph_content: ['你', '好'] } },
+    { type: 'title', content: { title_content: 'Intro', text: 'Intro' } },
+    { type: 'table', content: { html: '', table_body: '<table><tr><td>A</td></tr></table>' } },
+    { type: 'image', content: { image_source: { path: 'images/' }, img_path: 'images/valid.png' } },
+  );
+  assert.equal(extractTextFromMineruBlock(latin), 'cooperate');
+  assert.equal(extractTextFromMineruBlock(chinese), '你好');
+  assert.equal(extractMineruHeadingText(heading), 'Intro');
+  assert.ok(extractTableHtmlFromMineruBlock(table));
+  assert.equal(extractMineruAssetPathFromBlock(image), 'images/valid.png');
+});
+
+test('display typography and line-break dehyphenation preserve mathematical letters and code', () => {
+  const prose = 'ﬁeld ﬂow 𝐀 aero-\ndynamics propeller-\nmounted';
+  const [paragraph, code, equation] = parseBlocks(
+    { type: 'paragraph', content: { text: prose } },
+    { type: 'code', content: { code_body: 'ﬁeld\naero-\ndynamics' } },
+    { type: 'equation', content: { math_content: '𝐀+ﬁ' } },
+  );
+  assert.equal(extractTextFromMineruBlock(paragraph), 'field flow 𝐀 aerodynamics propeller-mounted');
+  assert.equal(extractTranslatableMarkdownFromMineruBlock(paragraph), 'field flow 𝐀 aerodynamics propeller-mounted');
+  assert.equal(extractTextFromMineruBlock(code), 'ﬁeld\naero-\ndynamics');
+  assert.equal(extractTextFromMineruBlock(equation), '𝐀+ﬁ');
+  assert.equal(extractTextFromMineruBlock({ ...paragraph, textOverride: prose }), prose);
+});
 
 test("chart block with chart_caption is normalized to image with a resolved asset", () => {
   const [block] = parseBlocks({

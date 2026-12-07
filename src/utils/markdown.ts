@@ -1,14 +1,5 @@
 import { sanitizeReparsedOutput } from '../shared/blockReparseSanitizer.cjs';
 
-const MATH_FENCE_START_PATTERN = /^```(?:latex|tex|math|katex)\s*$/i;
-const CODE_FENCE_PATTERN = /^```/;
-const CODE_PROTECTION_PATTERN = /(```[\s\S]*?```|``[^`\n]+``|`[^`\n]+`)/g;
-const PROTECTED_CODE_AND_MATH_PATTERN =
-  /(```[\s\S]*?```|(?<!\$)\$\$(?!\$)(?:\\\$|[^$])+?(?<!\$)\$\$(?!\$)|(?<!\$)\$(?!\$)(?:\\\$|[^$\n])+?(?<!\$)\$(?!\$)|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|``[^`\n]+``|`[^`\n]+`)/g;
-const PROTECTED_MATH_PATTERN =
-  /(```[\s\S]*?```|(?<!\$)\$\$(?!\$)(?:\\\$|[^$])+?(?<!\$)\$\$(?!\$)|(?<!\$)\$(?!\$)(?:\\\$|[^$\n])+?(?<!\$)\$(?!\$)|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|``[^`\n]+``|`[^`\n]+`|<[^>]+>)/g;
-const PROTECTED_INLINE_SCAN_PATTERN =
-  /(```[\s\S]*?```|(?<!\$)\$\$(?!\$)(?:\\\$|[^$])+?(?<!\$)\$\$(?!\$)|(?<!\$)\$(?!\$)(?:\\\$|[^$\n])+?(?<!\$)\$(?!\$)|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|``[^`\n]+``|`[^`\n]+`|<[^>]+>|https?:\/\/[^\s<>()]+|www\.[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+|\bdoi:\s*10\.\d{4,9}\/\S+|\b10\.\d{4,9}\/[^\s,;)'"<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)/gi;
 const INLINE_FORMULA_START_PATTERN =
   /[A-Za-z0-9\\\u0370-\u03FF\u1F00-\u1FFF]/;
 const INLINE_FORMULA_CHAR_PATTERN =
@@ -64,7 +55,112 @@ const HTML_NAMED_ENTITIES: Record<string, string> = {
   Delta: 'Δ',
   Sigma: 'Σ',
   Omega: 'Ω',
+  rho: 'ρ', eta: 'η', zeta: 'ζ', iota: 'ι', kappa: 'κ', nu: 'ν', xi: 'ξ', upsilon: 'υ', chi: 'χ', psi: 'ψ',
+  Gamma: 'Γ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π', Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ',
+  infin: '∞', part: '∂', nabla: '∇', sum: '∑', prod: '∏', int: '∫', radic: '√', prop: '∝', equiv: '≡', sim: '∼', cong: '≅',
+  isin: '∈', notin: '∉', cap: '∩', cup: '∪', larr: '←', rarr: '→', harr: '↔', rArr: '⇒', hArr: '⇔',
+  forall: '∀', exist: '∃', empty: '∅', perp: '⊥', ang: '∠', prime: '′', Prime: '″', hellip: '…', bull: '•', middot: '·',
+  copy: '©', reg: '®', trade: '™', lsquo: '‘', rsquo: '’', ldquo: '“', rdquo: '”', permil: '‰', dagger: '†', Dagger: '‡', sect: '§', para: '¶',
 };
+
+export function isLikelyCurrencySpan(expression: string): boolean {
+  if (!expression || !expression.includes('$')) return false;
+  const value = expression.replace(/\\\$/g, '');
+  if (/(?:nm|km)\s*\/\$/.test(value)) return true;
+  return /\$\s*\d[\d,.]*(?:\s*(?:billion|million|thousand))?\s*(?:and|to|至|到|或|[-–—/,;&])\s*\$\s*\d/.test(value)
+    || /\$\s*\d[\d,.]*\s*\[[^\]]*\]\s*\([^)]*\bat\s+\$/.test(value)
+    || /\$\s*\d[\d,.]*\s*\/\s*(?:km|mi|kg|h)?\s*\(\s*\$/.test(value);
+}
+
+function countPrecedingBackslashes(value: string, index: number): number {
+  let count = 0;
+  for (let i = index - 1; i >= 0 && value[i] === '\\'; i -= 1) count += 1;
+  return count;
+}
+
+function currencyDollarPositions(value: string): Set<number> {
+  const positions = new Set<number>();
+  const pairs = /\$\s*\d[\d,.]*(?:\s*(?:billion|million|thousand))?\s*(?:(?:and|to|至|到|或|[-–—/,;&])\s*|\[[^\]\n]*\]\s*\([^\n$]*?\bat\s+|\/\s*[A-Za-z]+\s*\(\s*)\$\s*\d[\d,.]*/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pairs.exec(value)) !== null) {
+    for (let i = match.index; i < pairs.lastIndex; i += 1) {
+      if (value[i] === '$' && countPrecedingBackslashes(value, i) % 2 === 0) positions.add(i);
+    }
+    pairs.lastIndex = value.indexOf('$', match.index + 1);
+  }
+  for (const unit of value.matchAll(/(?:nm|km)\s*\/\$/g)) positions.add(unit.index! + unit[0].length - 1);
+  return positions;
+}
+
+function scanProtectedSegments(value: string, includeHtml = false, codeOnly = false): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const currency = currencyDollarPositions(value);
+  const findClose = (start: number, delimiter: string, allowNewline: boolean) => {
+    if (countPrecedingBackslashes(value, start) % 2 === 1) return -1;
+    for (let i = start + delimiter.length; i <= value.length - delimiter.length; i += 1) {
+      if (value.startsWith(delimiter, i) && countPrecedingBackslashes(value, i) % 2 === 0) {
+        if (currency.has(i) || (delimiter === '$' && (value[i - 1] === '$' || value[i + 1] === '$'))) continue;
+        if (allowNewline || !value.slice(start, i + delimiter.length).includes('\n')) return i + delimiter.length;
+      }
+    }
+    return -1;
+  };
+  let index = 0;
+  while (index < value.length) {
+    if (index === 0 || value[index - 1] === '\n') {
+      const fence = value.slice(index).match(/^ {0,3}(`{3,}|~{3,})[^\n]*(?:\n|$)/);
+      if (fence) {
+        const close = new RegExp('^ {0,3}' + fence[1][0] + '{' + fence[1].length + ',}[ \\t]*(?:\\n|$)', 'gm');
+        close.lastIndex = index + fence[0].length;
+        const end = close.exec(value);
+        const stop = end ? close.lastIndex : value.length;
+        ranges.push([index, stop]); index = stop; continue;
+      }
+      const indent = value.slice(index).match(/^(?: {4}|\t)[^\n]*(?:\n|$)/);
+      if (indent) { ranges.push([index, index + indent[0].length]); index += indent[0].length; continue; }
+    }
+    if (value[index] === '`') {
+      const delimiter = value.slice(index).match(/^`+/)![0];
+      const end = value.indexOf(delimiter, index + delimiter.length);
+      if (end >= 0) { ranges.push([index, end + delimiter.length]); index = end + delimiter.length; continue; }
+    }
+    if (!codeOnly && value.startsWith('\\(', index) && countPrecedingBackslashes(value, index) % 2 === 0) {
+      let end = value.indexOf('\\)', index + 2);
+      while (end >= 0 && countPrecedingBackslashes(value, end) % 2 === 1) end = value.indexOf('\\)', end + 2);
+      if (end >= 0) { ranges.push([index, end + 2]); index = end + 2; continue; }
+    }
+    if (!codeOnly && value.startsWith('\\[', index) && countPrecedingBackslashes(value, index) % 2 === 0) {
+      let end = value.indexOf('\\]', index + 2);
+      while (end >= 0 && countPrecedingBackslashes(value, end) % 2 === 1) end = value.indexOf('\\]', end + 2);
+      if (end >= 0) { ranges.push([index, end + 2]); index = end + 2; continue; }
+    }
+    if (!codeOnly && value[index] === '$' && countPrecedingBackslashes(value, index) % 2 === 0) {
+      if (!currency.has(index)) {
+        const delimiter = value.startsWith('$$', index) ? '$$' : '$';
+        const end = findClose(index, delimiter, delimiter === '$$');
+        if (end >= 0) { ranges.push([index, end]); index = end; continue; }
+      }
+    }
+    if (includeHtml && value[index] === '<') {
+      const html = value.slice(index).match(/^<\/?[A-Za-z][^>]*>/);
+      if (html) { ranges.push([index, index + html[0].length]); index += html[0].length; continue; }
+    }
+    index += 1;
+  }
+  return ranges;
+}
+
+function replaceProtectedSegments(value: string, transform: (segment: string) => string, includeHtml = false) {
+  const ranges = scanProtectedSegments(value, includeHtml);
+  if (ranges.length === 0) return transform(value);
+  let output = '';
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    output += transform(value.slice(cursor, start)) + value.slice(start, end);
+    cursor = end;
+  }
+  return output + transform(value.slice(cursor));
+}
 
 function decodeHtmlEntities(value: string) {
   if (!value || !value.includes('&')) {
@@ -104,15 +200,24 @@ function htmlFormulaToLatex(value: string) {
 
 function normalizeExplicitMathSyntax(markdown: string) {
   const codeSegments: string[] = [];
-  const protectedMarkdown = markdown.replace(CODE_PROTECTION_PATTERN, (segment) => {
+  const protect = (segment: string) => {
     const token = `\uE102${codeSegments.length}\uE103`;
     codeSegments.push(segment);
     return token;
-  });
+  };
+  let protectedMarkdown = '';
+  let cursor = 0;
+  for (const [start, end] of scanProtectedSegments(markdown)) {
+    const segment = markdown.slice(start, end);
+    protectedMarkdown += markdown.slice(cursor, start);
+    protectedMarkdown += segment.startsWith('\\(') || segment.startsWith('\\[') ? segment : protect(segment);
+    cursor = end;
+  }
+  protectedMarkdown += markdown.slice(cursor);
 
   return protectedMarkdown
-    .replace(/\\\[(.*?)\\\]/gs, (_, expression: string) => `\n$$\n${normalizeLatexExpression(expression)}\n$$\n`)
-    .replace(/\\\((.*?)\\\)/gs, (_, expression: string) => `$${normalizeLatexExpression(expression)}$`)
+    .replace(/(?<!\\)((?:\\\\)*)\\\[([\s\S]*?)(?<!\\)\\\]/g, (_, pairs: string, expression: string) => `${pairs}\n$$\n${normalizeLatexExpression(expression)}\n$$\n`)
+    .replace(/(?<!\\)((?:\\\\)*)\\\(([\s\S]*?)(?<!\\)\\\)/g, (_, pairs: string, expression: string) => `${pairs}$${normalizeLatexExpression(expression)}$`)
     .replace(/<div\s+class=["']formula["'][^>]*>(.*?)<\/div>/gis, (_, expression: string) => {
       const latex = htmlFormulaToLatex(expression);
       return latex ? `\n$$\n${latex}\n$$\n` : '';
@@ -141,36 +246,16 @@ function removeMineruFormulaImageNoise(line: string) {
 }
 
 function transformOutsideCodeAndMath(value: string, transform: (segment: string) => string) {
-  const protectedSegments: string[] = [];
-  const protectedValue = value.replace(PROTECTED_CODE_AND_MATH_PATTERN, (segment) => {
-    const token = `\uE106${protectedSegments.length}\uE107`;
-    protectedSegments.push(segment);
-    return token;
-  });
-
-  return transform(protectedValue).replace(
-    /\uE106(\d+)\uE107/g,
-    (_match, rawIndex) => protectedSegments[Number(rawIndex)] ?? '',
-  );
+  return replaceProtectedSegments(value, transform);
 }
 
 function transformOutsideProtectedMath(value: string, transform: (segment: string) => string) {
-  const protectedSegments: string[] = [];
-  const protectedValue = value.replace(PROTECTED_MATH_PATTERN, (segment) => {
-    const token = `\uE100${protectedSegments.length}\uE101`;
-    protectedSegments.push(segment);
-    return token;
-  });
-
-  return transform(protectedValue).replace(
-    /\uE100(\d+)\uE101/g,
-    (_match, rawIndex) => protectedSegments[Number(rawIndex)] ?? '',
-  );
+  return replaceProtectedSegments(value, transform, true);
 }
 
 function mergeSpacedLatexControlWords(value: string): string {
   return value.replace(/(?<!\\)((?:\\\\)*)\\[ \t]+([A-Za-z]+)/g, (match, pairs: string, word: string) =>
-    LATEX_CONTROL_WORD_SET.has(word) ? `${pairs}\\${word}` : match,
+    SPACED_MERGEABLE_LATEX_WORD_SET.has(word) ? `${pairs}\\${word}` : match,
   );
 }
 
@@ -187,11 +272,13 @@ function normalizeTranslatedInlineLatex(value: string) {
 function normalizeMineruFragmentedMathText(value: string) {
   let nextValue = transformOutsideProtectedMath(value, (segment) => {
     let next = normalizeTranslatedInlineLatex(segment);
+    next = next.replace(/(-?\d+(?:\.\d+)?)[ \t]*[°∘][ \t]*F/g, (_m, degree: string) => `$${degree}^{\\circ}\\mathrm{F}$`)
+      .replace(/(\d)∘(?![ \t\n]*C)/g, '$1°');
 
     // 仅在受保护数学区之外包裹裸露的 LaTeX 温度，避免把已有的 $0.1^{\circ}\mathrm{C}.$ 重复套壳成 $$...$.$
     next = next.replace(
-      /(-?\d+(?:\.\d+)?)\s*\^\{\\circ\}\s*\\mathrm\{C\}/g,
-      (_match, degree: string) => `$${degree}^{\\circ}\\mathrm{C}$`,
+      /(-?\d+(?:\.\d+)?)\s*\^\{\\circ\}\s*\\mathrm\{([CF])\}/g,
+      (_match, degree: string, unit: string) => `$${degree}^{\\circ}\\mathrm{${unit}}$`,
     );
 
     // MinerU/translation can split temperatures into one token per line, e.g.
@@ -317,40 +404,49 @@ function looksLikeStandaloneFormulaLine(value: string) {
   return hasLatexCommand && hasMathStructure && symbolDensity >= 0.08;
 }
 
-const LATEX_TEXT_COMMAND_PATTERN =
-  /\\(?:text|textrm|textbf|textit|textsf|texttt|textnormal|mathrm|mbox|operatorname)\s*\{[^{}]*\}/g;
+const LATEX_TEXT_COMMAND_NAME_PATTERN = /\\(?:text|textrm|textbf|textit|textsf|texttt|textnormal|mathrm|mbox|hbox|operatorname\*?|intertext|tag\*?|label|href|url)\s*\{/g;
+
+function scanLatexTextCommands(value: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  LATEX_TEXT_COMMAND_NAME_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LATEX_TEXT_COMMAND_NAME_PATTERN.exec(value)) !== null) {
+    const open = value.indexOf('{', match.index);
+    let depth = 0;
+    for (let i = open; i < value.length; i += 1) {
+      if (value[i] === '{' && countPrecedingBackslashes(value, i) % 2 === 0) depth += 1;
+      if (value[i] === '}' && countPrecedingBackslashes(value, i) % 2 === 0) {
+        depth -= 1;
+        if (depth === 0) { ranges.push([match.index, i + 1]); LATEX_TEXT_COMMAND_NAME_PATTERN.lastIndex = i + 1; break; }
+      }
+    }
+  }
+  return ranges;
+}
 
 function protectLatexTextCommands(value: string, transform: (segment: string) => string): string {
-  const protectedTextCommands: string[] = [];
-  const masked = value.replace(LATEX_TEXT_COMMAND_PATTERN, (segment) => {
-    const token = `\uE104${protectedTextCommands.length}\uE105`;
-    protectedTextCommands.push(segment);
-    return token;
-  });
-
-  return transform(masked).replace(
-    /\uE104(\d+)\uE105/g,
-    (_match, rawIndex) => protectedTextCommands[Number(rawIndex)] ?? '',
-  );
+  const ranges = scanLatexTextCommands(value);
+  if (ranges.length === 0) return transform(value);
+  let output = '';
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    output += transform(value.slice(cursor, start)) + value.slice(start, end);
+    cursor = end;
+  }
+  return output + transform(value.slice(cursor));
 }
 
 function compactOcrMathSpaces(value: string) {
   return protectLatexTextCommands(value, (segment) => {
-    let next = segment
-      .replace(/([A-Za-z0-9)\]}])\s+([_^])/g, '$1$2')
-      .replace(/([_^])\{([A-Za-z0-9](?:\s+[A-Za-z0-9])+)\}/g, (_match, op: string, body: string) => {
-        return `${op}{${body.replace(/\s+/g, '')}}`;
+    const next = segment
+      .replace(/([A-Za-z0-9)\]}])[ \t]+([_^])/g, '$1$2')
+      .replace(/([_^])\{([A-Za-z0-9](?:[ \t]+[A-Za-z0-9])+)\}/g, (_match, op: string, body: string) => {
+        return op + '{' + body.replace(/[ \t]+/g, '') + '}';
       })
-      .replace(/([_^])\{(\d+(?:\s*\.\s*\d+(?:\s+\d+)*))\}/g, (_match, op: string, body: string) => {
-        return `${op}{${body.replace(/\s+/g, '')}}`;
-      })
-      .replace(/(\d)\.\s+(\d)/g, '$1.$2');
-
-    let prev: string;
-    do {
-      prev = next;
-      next = next.replace(/(\d\.\d+)\s+(?=\d\b)/g, '$1');
-    } while (next !== prev);
+      .replace(/(?<![\d.])(\d+)[ \t]*\.[ \t]*(\d(?:[ \t]+\d(?!\d|[ \t]*\/))*)(?!\d)/g, (match, whole: string, fraction: string) => {
+        if (!/[ \t]/.test(match) || !/[ \t]/.test(fraction)) return match.replace(/[ \t]*\.[ \t]*/, '.');
+        return whole + '.' + fraction.replace(/[ \t]+/g, '');
+      });
 
     return next;
   });
@@ -369,14 +465,18 @@ export function normalizeRawLatexExpression(value: string) {
           // 仅清理非反斜杠后的水平空格+标点，保护 `\ ,` / `\ .` 控制空格与跨行标点
           .replace(/(?<!\\)[ \t]+([,.;:])/g, '$1')
           .replace(/\{\s+/g, '{')
-          .replace(/\s+\}/g, '}')
+          .replace(/[ \t]+(?=\})/g, (match, offset: number, source: string) => {
+            let slashCount = 0;
+            for (let i = offset - 1; i >= 0 && source[i] === String.fromCharCode(92); i -= 1) slashCount += 1;
+            return slashCount % 2 === 1 ? match : '';
+          })
           .replace(/(?<!\\)((?:\\\\)*)\\[ \t]*end\{array\}/g, '$1\\end{array}')
           .replace(/(?<!\\)\\\\end\{array\}/g, '\\end{array}')
           .replace(/(?<!\\)((?:\\\\)*)\\[ \t]+(?=\\(?:sum|boldsymbol|forall))/g, '$1 \\ ')
           .replace(/(?<!\\)((?:\\\\)*)\\[ \t]+(?=\\tag)/g, '$1 '),
       )
         .replace(/[ \t]{2,}/g, ' ')
-        .trim(),
+        ,
   );
 
   return normalizeGluedLatex(compactOcrMathSpaces(normalized));
@@ -518,7 +618,7 @@ function canStartInlineFormulaCandidate(value: string, index: number) {
 
 const URL_OR_PATH_FRAGMENT_PATTERN =
   /(?:https?:\/\/|www\.|\.(?:org|com|gov|net|edu|pdf|html?|jsp|php|xml|json)\b|\/[A-Za-z0-9_-]{3,}\/[A-Za-z0-9_-]{3,})/i;
-const SNAKE_CASE_IDENTIFIER_PATTERN = /\b[A-Za-z]{2,}_[A-Za-z0-9]{2,}\b/;
+const SNAKE_CASE_IDENTIFIER_PATTERN = /(?<![A-Za-z0-9_])[A-Za-z]{2,}(?:_[A-Za-z0-9]+)+(?![A-Za-z0-9_])/;
 
 function looksLikeInlineFormulaSegment(value: string) {
   const trimmed = stripTrailingLatexLabel(value.trim());
@@ -561,13 +661,13 @@ function looksLikeInlineFormulaSegment(value: string) {
 
   const hasLatexCommand = /\\[A-Za-z]+/.test(trimmed);
   // 下标 `_` 仅认单 ASCII 字母或闭合括号为底（或带 `{...}` 的显式下标），拒绝 `1_1` / `foo_bar`；上标 `^` 允许数字底（如 `10^6`）
+  if (!hasLatexCommand && (/\b[A-Za-z]_(?!(?:max|min|ref|tot|eff|avg|req|inf)\b)[a-z]{3,}\b/.test(trimmed) || /\d+[ \t]+[A-Za-z]_\d/.test(trimmed))) return false;
   const hasExplicitBraceScript = /(?:[A-Za-z0-9)}\]])\s*[_^]\s*\{[^{}]+\}/.test(trimmed);
   const hasSimpleSub = /(?:^|[^A-Za-z0-9_/-])(?:[A-Za-z]|[)}\]])_[A-Za-z0-9\\][A-Za-z0-9]{0,3}(?![A-Za-z0-9_])/.test(trimmed);
   const hasSimpleSup = /(?:^|[^A-Za-z0-9_/-])(?:[A-Za-z0-9]+|[)}\]])\^(?:\{[^{}]+\}|-?[A-Za-z0-9\\]{1,4})(?![A-Za-z0-9^])/.test(trimmed);
   const hasSubOrSup = hasExplicitBraceScript || hasSimpleSub || hasSimpleSup;
   const hasMathOperator =
     /[=<>]/.test(trimmed) || INLINE_MATH_COMMAND_PATTERN.test(trimmed);
-  const hasMathSpacing = /~/.test(trimmed);
   const hasSymbolicVariable = new RegExp(
     `(?:^|[\\s,(])${SYMBOLIC_VARIABLE_PATTERN.source}(?:[\\s,),]|$)`,
   ).test(trimmed);
@@ -577,7 +677,7 @@ function looksLikeInlineFormulaSegment(value: string) {
     hasLatexCommand ||
     hasSubOrSup ||
     hasVariableRelation ||
-    ((hasMathOperator || hasMathSpacing) && hasSymbolicVariable)
+    (hasMathOperator && hasSymbolicVariable)
   );
 }
 
@@ -636,9 +736,12 @@ function wrapInlineLatexSegmentsInText(value: string) {
       core &&
       looksLikeInlineFormulaSegment(core) &&
       isInlineFormulaStartBoundary(value[index - 1]) &&
-      isInlineFormulaEndBoundary(value[coreEndIndex])
+      isInlineFormulaEndBoundary(value[coreEndIndex]) &&
+      !(/\d+[ \t]+$/.test(value.slice(0, index)) && /^[A-Za-z]_\d/.test(core) && !/\\[A-Za-z]+/.test(core))
     ) {
-      const normalized = normalizeLatexExpression(core);
+      const normalized = protectLatexTextCommands(normalizeLatexExpression(core), (fragment) => fragment
+        .replace(/([_^])(-?[A-Za-z0-9]{2,}|-\d+)/g, '$1{$2}')
+        .replace(/([\dA-Za-z])~(?=\d)/g, '$1\\sim '));
 
       output += `${leading}$${normalized}$${trailing}`;
       index = end;
@@ -658,11 +761,19 @@ function wrapInlineLatexSegments(line: string) {
   }
 
   const protectedSegments: string[] = [];
-  const protectedLine = line.replace(PROTECTED_INLINE_SCAN_PATTERN, (segment) => {
+  const protect = (segment: string) => {
     const token = `\uE000${protectedSegments.length}\uE001`;
     protectedSegments.push(segment);
     return token;
-  });
+  };
+  let protectedLine = '';
+  let cursor = 0;
+  for (const [start, end] of scanProtectedSegments(line, true)) {
+    protectedLine += line.slice(cursor, start) + protect(line.slice(start, end));
+    cursor = end;
+  }
+  protectedLine += line.slice(cursor);
+  protectedLine = protectedLine.replace(/https?:\/\/[^\s<>()]+|www\.[^\s<>]+|\bdoi:\s*10\.\d{4,9}\/\S+|\b10\.\d{4,9}\/[^\s,;)'"<>]+|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gi, protect);
 
   // 表格行按单元格分别处理：`INLINE_FORMULA_CHAR_PATTERN` 含 `|`，候选串会跨过单元格
   // 分隔符把下一格的裸 LaTeX 一起吞进来，补出的 `$` 就分别落在相邻两格里；
@@ -891,7 +1002,7 @@ function sanitizeFakeSubSuperscriptsOutsideMath(text: string): string {
       fakeSupCount += 1;
       return `${left}${ch}`;
     });
-    result = result.replace(/<sub\b[^>]*>([–—'’"“”=,.;:!?/\\]{1,2})<\/sub>/gi, (_m, ch: string) => {
+    result = result.replace(/<sub\b[^>]*>([–—'’"“”=,.;:!?/\\、，。；： \t]{1,8})<\/sub>/gi, (_m, ch: string) => {
       fakeSubCount += 1;
       return ch;
     });
@@ -908,7 +1019,9 @@ function sanitizeFakeSubSuperscriptsOutsideMath(text: string): string {
 
     // 7c. 词中伪上下标（使用 lookahead 避免 `sepa<sup>r</sup>a<sup>t</sup>e` / `A<sub>a</sub>r<sub>o</sub>n` 重叠漏洗）
     // 注意：仅匹配字母/连字符/URL 点碎片，绝不误伤 H<sub>2</sub>O、CO<sub>2</sub>、Al<sub>2</sub>O<sub>3</sub>
-    result = result.replace(IN_WORD_SUB_SUP_PATTERN, (_m, left: string, rawTag: string, inner: string) => {
+    result = result.replace(IN_WORD_SUB_SUP_PATTERN, (full, left: string, rawTag: string, inner: string, offset: number, source: string) => {
+      const stem = source.slice(0, offset + left.length).match(/[A-Za-z]+$/)?.[0] ?? '';
+      if (fakeSubCount < 2 && fakeSupCount === 0 && /^[A-Za-z]$/.test(inner) && /^[A-Z]/.test(source.slice(offset + full.length)) && /^(?:[A-Z]|[A-Z][a-z])$/.test(stem)) return full;
       if (rawTag.toLowerCase() === 'sub') fakeSubCount += 1;
       else fakeSupCount += 1;
       return `${left}${inner}`;
@@ -944,9 +1057,10 @@ function sanitizeFakeSubSuperscriptsOutsideMath(text: string): string {
           return full;
         }
         // 保留单位缩写 lb<sub>f</sub>（磅力）
-        if (stem === 'lb' && inner === 'f') {
+        if (/^(?:lb_[fm]|kg_[fm]|mm_Hg|in_Hg)$/.test(`${stem}_${inner}`)) {
           return full;
         }
+        if (fakeSubCount === 0 && fakeSupCount === 0 && (/^(?:fraction|max|min|ref|tot|eff|crit|tip|root|val|opt|avg|req|init|inf|cruise|hover|sub|sup)$/.test(inner) || (/^min/.test(stem) && inner.length === 1))) return full;
         fakeSubCount += 1;
         return `${stem}${inner}`;
       },
@@ -963,14 +1077,14 @@ function sanitizeFakeSubSuperscriptsOutsideMath(text: string): string {
 
     // 7h. 浮空无底符号的普通词伪下标/伪上标（前面是空白/行首/标点，且内容是 >=2 字母小写英文词或长英文词，绝非合法下标或作者角标）
     result = result.replace(
-      /(^|[\s"'([—–-])<sub\b[^>]*>([a-z]{2,16}[,.;:]?|[A-Z][a-z]{2,15}[,.;:]?)<\/sub>(?=[\s,.;:!?)\]]|$)/g,
+      /(^|[\s"'([—–+-])<sub\b[^>]*>([a-z]{2,16}[,.;:]?|[A-Z][a-z]{2,15}[,.;:]?)<\/sub>(?=[\s,.;:!?)\]]|$)/g,
       (_m, lead: string, inner: string) => {
         fakeSubCount += 1;
         return `${lead}${inner}`;
       },
     );
     result = result.replace(
-      /(^|[\s"'([—–-])<sup\b[^>]*>([A-Za-z]{3,16}[,.;:]?)<\/sup>(?=[\s,.;:!?)\]]|$)/g,
+      /(^|[\s"'([—–+-])<sup\b[^>]*>([A-Za-z]{3,16}[,.;:]?)<\/sup>(?=[\s,.;:!?)\]]|$)/g,
       (full, lead: string, inner: string) => {
         // 保留极少数可能单独出现的序数或罗马数字
         if (/^(?:st|nd|rd|th|[IVXLCDM]{1,4})$/i.test(inner)) {
@@ -989,6 +1103,7 @@ function sanitizeFakeSubSuperscriptsOutsideMath(text: string): string {
   // 8. Layer 2 段落级基线抖动兜底：若同段已确认出现多处伪 <sub>（如 SUAVE/AIAA PDF 基线漂移），
   // 进一步还原残留的单字母+小写碎片（如 i<sub>s</sub>、t<sub>o</sub>、d<sub>rag</sub>、f<sub>orce</sub>、H<sub>z</sub>、W<sub>e</sub>、T<sub>o</sub>、O<sub>n</sub>、B<sub>y</sub>、S<sub>c</sub>iP<sub>y.</sub>），
   // 同时严格保留数字/化学式/全大写变量下标（H<sub>2</sub>O、LH<sub>2</sub>、C<sub>L</sub>、P<sub>0</sub>、V<sub>∞</sub>、NACA 64<sub>2</sub>）。
+  const beforeLayer2 = result;
   if (fakeSubCount >= 2) {
     result = result.replace(
       /([A-Za-z])<sub\b[^>]*>([a-z]{1,12}-?[,.;:]?)<\/sub>(?=[^A-Za-z]|$)/g,
@@ -1020,6 +1135,25 @@ function sanitizeFakeSubSuperscriptsOutsideMath(text: string): string {
         return `${stem}${inner}`;
       },
     );
+  }
+
+  if (fakeSubCount > 0 || fakeSupCount > 0 || result !== beforeLayer2) {
+    result = result
+      .replace(CROSS_REF_SUPERSCRIPT_PATTERN, (_match, prefix: string, digits: string) => `${prefix} ${digits.replace(/\s+/g, '')}`)
+      .replace(CROSS_REF_SUB_SUFFIX_PATTERN, '$1$2$3');
+    let previous = '';
+    while (result !== previous) {
+      previous = result;
+      result = result
+        .replace(CONSECUTIVE_CROSS_REF_SUPERSCRIPT_PATTERN, '$1$2')
+        .replace(CROSS_REF_COMMA_SPACING_PATTERN, '$1, $2');
+    }
+    if (result !== beforeLayer2) {
+      result = result.replace(
+        /(^|[\s"'([—–=-])<sup\b[^>]*>([A-Za-z]{1,4})<\/sup>(?=[a-z]{2,})/g,
+        '$1$2',
+      );
+    }
   }
 
   return result;
@@ -1086,6 +1220,19 @@ const DROP_CAP_MATH_SUPERSCRIPT_BLOCKLIST = new Set([
 const TRUNCATED_DROP_CAP_STEM_PATTERN =
   /^(?:CC|DD|FF|GG|LL|MM|NN|PP|RR|SS|TT|LT|MP|NC|ND|NG|NK|NT|NV|RB|RC|RD|RF|RG|RK|RL|RM|RN|RP|RS|RT|RV|CT|FT|PT|XT)[A-Z]{2,}$/;
 
+// 常见缩写、机构与单字母术语组合（避免术语表 "J ESDU empirical..." 或 "K MEANS clustering..." 被误合为 Drop Cap）
+const DROP_CAP_ACRONYM_BLOCKLIST = new Set([
+  'ESDU', 'NASA', 'AIAA', 'VTOL', 'EVTOL', 'STOL', 'CTOL', 'CFD', 'RANS', 'URANS', 'LES', 'DNS', 'DES',
+  'FEM', 'FEA', 'BEM', 'BEMT', 'FWH', 'UAM', 'AAM', 'UAV', 'UAS', 'FAA', 'EASA', 'ICAO', 'IEEE', 'ASME',
+  'NATO', 'AGARD', 'NACA', 'ONERA', 'DLR', 'JAXA', 'SUAVE', 'HEPS', 'RAY', 'AXIS', 'SPLINE', 'TEST',
+  'MEANS', 'NET', 'SCORE', 'VALUE', 'RING', 'STEP', 'BODY', 'CODE', 'CURVE', 'FORCE', 'BFGS', 'ALPHA',
+  'BETA', 'SQUARED', 'MODEL', 'TABLE', 'MATRIX',
+]);
+
+// 冠词 A / 人称代词 I 仅在剩余词干明确为截断词根时视为 Drop Cap（绝不误杀 "A ALGORITHM"、"A FRAMEWORK"、"A VTOL"）
+const TRUNCATED_AI_DROP_CAP_PREFIX_PATTERN =
+  /^(?:BSTRACT|CCORDING|DDITION|DVANCE|ERODYNAMIC|IRCRAFT|LTERNAT|LTHOUGH|NALYS|PPLICAT|PPROACH|RTIFICIAL|SSEMBL|SSESS|SSUM|TTENT|UTOMAT|UTONOM|VAILAB|VIAT|MPLEMENT|MPORTAN|MPROV|NCLUD|NCREAS|NDIVID|NDUSTR|NFORMAT|NITIAL|NNOVAT|NPUT|NSPECT|NSTEAD|NTEGR|NTEREST|NTERNAL|NTRODUC|NVESTIG|SOLAT|TERAT)[A-Z]*$/;
+
 /**
  * 清洗并修复学术论文首字下沉（Drop Cap / Initial Cap）在 OCR/MinerU 中被误判为上标或分离的缺陷
  * 典型模式：
@@ -1111,7 +1258,7 @@ export function sanitizeDropCapArtifacts(text: string): string {
           !tail.trim() &&
           !DROP_CAP_MATH_SUPERSCRIPT_BLOCKLIST.has(restWord) &&
           /^[ \t]+(?:<sup>)?[a-z]{2,}\b/.test(afterMatch);
-        if (!hasInnerProse && !hasFollowingProse) {
+        if (DROP_CAP_MATH_SUPERSCRIPT_BLOCKLIST.has(restWord) || (!hasInnerProse && !hasFollowingProse)) {
           return full;
         }
         const normalizedWord = firstChar + restWord.toLowerCase();
@@ -1129,7 +1276,7 @@ export function sanitizeDropCapArtifacts(text: string): string {
           !tail.trim() &&
           !DROP_CAP_MATH_SUPERSCRIPT_BLOCKLIST.has(restWord) &&
           /^[ \t]+[a-z]{2,}\b/.test(afterMatch);
-        if (!hasInnerProse && !hasFollowingProse) {
+        if (DROP_CAP_MATH_SUPERSCRIPT_BLOCKLIST.has(restWord) || (!hasInnerProse && !hasFollowingProse)) {
           return full;
         }
         const normalizedWord = firstChar + restWord.toLowerCase();
@@ -1138,11 +1285,14 @@ export function sanitizeDropCapArtifacts(text: string): string {
     );
 
     // 3. 修复单字符与大写词干之间因排版分块产生的水平断裂空格（例如 "U RBAN air mobility" -> "Urban air mobility"）
-    // 严格要求：仅水平空格（禁跨换行）、紧接小写英文正文词（排除全大写标题/封面、Fortran 注释、W SR = 符号定义），
-    // 且对冠词 A / 代词 I 仅在明显为截断词干时触发（绝不误杀 "A VTOL"、"A HEPS"、"A CFD"、"A SUAVE"、"A NASA"）。
+    // 严格要求：仅水平空格（禁跨换行）、紧接小写英文正文词（排除全大写标题/封面、Fortran 注释、W SR = 符号定义与术语表缩写），
+    // 且对冠词 A / 代词 I 仅在明显为截断词干时触发（绝不误杀 "A VTOL"、"A ALGORITHM"、"A NASA"）。
     result = result.replace(
       /(^|[\n\r])\b([B-HJ-Z])[ \t]+([A-Z]{2,12})(?=[ \t]+[a-z]{2,}\b)/g,
-      (_full, prefix: string, firstChar: string, restWord: string) => {
+      (full, prefix: string, firstChar: string, restWord: string) => {
+        if (DROP_CAP_ACRONYM_BLOCKLIST.has(restWord) || DROP_CAP_MATH_SUPERSCRIPT_BLOCKLIST.has(restWord)) {
+          return full;
+        }
         return `${prefix}${firstChar}${restWord.toLowerCase()}`;
       },
     );
@@ -1150,7 +1300,13 @@ export function sanitizeDropCapArtifacts(text: string): string {
     result = result.replace(
       /(^|[\n\r])\b([AI])[ \t]+([A-Z]{4,12})(?=[ \t]+[a-z]{2,}\b)/g,
       (full, prefix: string, firstChar: string, restWord: string) => {
-        if (restWord.length < 6 && !TRUNCATED_DROP_CAP_STEM_PATTERN.test(restWord)) {
+        if (DROP_CAP_ACRONYM_BLOCKLIST.has(restWord) || DROP_CAP_MATH_SUPERSCRIPT_BLOCKLIST.has(restWord)) {
+          return full;
+        }
+        if (
+          !TRUNCATED_DROP_CAP_STEM_PATTERN.test(restWord) &&
+          !TRUNCATED_AI_DROP_CAP_PREFIX_PATTERN.test(restWord)
+        ) {
           return full;
         }
         return `${prefix}${firstChar}${restWord.toLowerCase()}`;
@@ -1176,11 +1332,17 @@ export function separateCollidingDollarMath(text: string): string {
   // 保护代码块与行内代码，并仅在处于已打开的单 `$` 行内公式上下文中把 `$A$$B$` 拆分为 `$A$ $B$`，
   // 绝不误伤中/英文紧贴的合法块公式（如 `根据$$E=mc^2$$可知`、`如下：$$a+b=c$$。`）。
   const codeSegments: string[] = [];
-  const masked = text.replace(CODE_PROTECTION_PATTERN, (segment) => {
+  let masked = '';
+  let codeCursor = 0;
+  for (const [start, end] of scanProtectedSegments(text, false, true)) {
+    const segment = text.slice(start, end);
+    masked += text.slice(codeCursor, start);
     const token = `\uE108${codeSegments.length}\uE109`;
     codeSegments.push(segment);
-    return token;
-  });
+    masked += token;
+    codeCursor = end;
+  }
+  masked += text.slice(codeCursor);
 
   const processed = masked
     .split('\n')
@@ -1188,15 +1350,16 @@ export function separateCollidingDollarMath(text: string): string {
       if (!line.includes('$$')) {
         return line;
       }
+      const currency = currencyDollarPositions(line);
       let out = '';
       let inInline = false;
       let inDisplay = false;
       let i = 0;
 
       while (i < line.length) {
-        if (line[i] === '\\' && i + 1 < line.length && line[i + 1] === '$') {
-          out += '\\$';
-          i += 2;
+        if (line[i] === '$' && (countPrecedingBackslashes(line, i) % 2 === 1 || currency.has(i))) {
+          out += '$';
+          i += 1;
           continue;
         }
 
@@ -1261,7 +1424,7 @@ export function separateCollidingDollarMath(text: string): string {
 const LATEX_CONTROL_WORD_SET = new Set(
   [
     // 希腊字母（小写 / 大写 / var 变体）
-    'alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega digamma varkappa varcoppa',
+    'mathbfit textdegree textmu framebox eqref ref alpha beta gamma delta epsilon zeta eta theta vartheta iota kappa lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega digamma varkappa varcoppa',
     'Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega',
     'varGamma varDelta varTheta varLambda varXi varPi varSigma varUpsilon varPhi varPsi varOmega',
     // 函数与极限类算子（含 KaTeX 与 ACADEMIC_KATEX_MACROS）
@@ -1310,6 +1473,17 @@ const LATEX_CONTROL_WORD_SET = new Set(
     .join(' ')
     .split(/\s+/)
     .filter(Boolean),
+);
+
+const SPACED_MERGEABLE_LATEX_WORD_SET = new Set(
+  [
+    'alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega',
+    'Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega',
+    'sum prod coprod int iint iiint oint bigcup bigcap frac dfrac tfrac cfrac sqrt binom',
+    'leq geq neq approx equiv simeq cong propto subset supset subseteq supseteq notin leftarrow rightarrow leftrightarrow Leftarrow Rightarrow Leftrightarrow mapsto',
+    'times cdot pm mp div infty partial nabla forall exists emptyset cdots ldots vdots ddots circ degree',
+    'mathrm mathbf mathit mathsf mathtt mathcal mathbb boldsymbol pmb bm operatorname quad qquad',
+  ].join(' ').split(/\s+/).filter((word) => word.length >= 2),
 );
 
 // 仅允许由真正“独立无参数学符号/算子/间距命令”作为粘连拆分前缀（如 \pir -> \pi r、\Omegar -> \Omega r、\sumT -> \sum T），
@@ -1401,21 +1575,16 @@ export function remarkFixGluedLatex() {
 export function remarkSuperscriptPlugin() {
   return (tree: RemarkNode) => {
     function findMatchingCloseTagIndex(children: RemarkNode[], startIndex: number, tagName: 'sup' | 'sub'): number {
-      const openRe = new RegExp(`^<${tagName}\\b[^>]*>`, 'i');
-      const closeRe = new RegExp(`<\\/${tagName}\\s*>`, 'i');
+      const tags = new RegExp(`<(/?)${tagName}\\b[^>]*>`, 'gi');
       let depth = 1;
       for (let j = startIndex + 1; j < children.length; j++) {
         const candidate = children[j];
         if (candidate.type !== 'html' || typeof candidate.value !== 'string') {
           continue;
         }
-        if (closeRe.test(candidate.value)) {
-          depth -= 1;
-          if (depth === 0) {
-            return j;
-          }
-        } else if (openRe.test(candidate.value)) {
-          depth += 1;
+        for (const match of candidate.value.matchAll(tags)) {
+          depth += match[1] ? -1 : 1;
+          if (depth === 0) return j;
         }
       }
       return -1;
@@ -1426,6 +1595,10 @@ export function remarkSuperscriptPlugin() {
       const newChildren: RemarkNode[] = [];
       for (let i = 0; i < children.length; i++) {
         const child = children[i];
+        if (child.type === 'html' && typeof child.value === 'string' && /<(sup|sub)\b[^>]*>[\s\S]*?<\/\1>/i.test(child.value)) {
+          newChildren.push(...processChildren([{ ...child, type: 'text' }]));
+          continue;
+        }
         if (child.type === 'html' && typeof child.value === 'string' && /^<sup\b[^>]*>/i.test(child.value)) {
           const closeIndex = findMatchingCloseTagIndex(children, i, 'sup');
           if (closeIndex !== -1) {
@@ -1512,14 +1685,13 @@ export function remarkSuperscriptPlugin() {
   };
 }
 
-export function normalizeMarkdownMath(markdown: string) {
+export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuristics?: boolean }) {
   if (!markdown.trim()) {
     return markdown;
   }
 
-  const sanitizedMarkdown = separateCollidingDollarMath(
-    sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(markdown)),
-  );
+  let sanitizedMarkdown = separateCollidingDollarMath(markdown);
+  if (!options?.skipOcrHeuristics) sanitizedMarkdown = sanitizeDropCapArtifacts(sanitizeFakeSuperscripts(sanitizedMarkdown));
   const preparedMarkdown = normalizeExplicitMathSyntax(
     normalizeMineruFragmentedMathText(sanitizedMarkdown),
   );
@@ -1528,6 +1700,9 @@ export function normalizeMarkdownMath(markdown: string) {
   let mathFenceBuffer: string[] | null = null;
   let mathFenceCloser: '$$' | '```' | null = null;
   let insideOtherFence = false;
+  let fenceCharacter = '`';
+  let fenceLength = 3;
+  let mathPrefix = '';
 
   const flushMathFence = () => {
     if (mathFenceBuffer === null) {
@@ -1541,22 +1716,25 @@ export function normalizeMarkdownMath(markdown: string) {
     const expression = normalizeRawLatexExpression(rawExpression);
 
     if (expression) {
-      output.push('$$');
+      output.push(mathPrefix + '$$');
       output.push(expression);
-      output.push('$$');
+      output.push(mathPrefix.replace(/[-*+] /g, '  ') + '$$');
     }
 
     mathFenceBuffer = null;
     mathFenceCloser = null;
+    mathPrefix = '';
   };
 
   for (const line of lines) {
     const rawTrimmed = line.trim();
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    const closesFence = fenceMatch && fenceMatch[1][0] === fenceCharacter && fenceMatch[1].length >= fenceLength && !fenceMatch[2].trim();
 
     if (insideOtherFence) {
       output.push(line);
 
-      if (CODE_FENCE_PATTERN.test(rawTrimmed)) {
+      if (closesFence) {
         insideOtherFence = false;
       }
 
@@ -1566,31 +1744,61 @@ export function normalizeMarkdownMath(markdown: string) {
     if (mathFenceBuffer !== null) {
       const isClosingFence =
         mathFenceCloser === '$$'
-          ? rawTrimmed === '$$'
-          : CODE_FENCE_PATTERN.test(rawTrimmed);
+          ? /^(?:>\s*)?\$\$/.test(rawTrimmed)
+          : closesFence;
       if (isClosingFence) {
+        const dollarFence = mathFenceCloser === '$$';
         flushMathFence();
+        if (dollarFence) {
+          const tail = rawTrimmed.replace(/^(?:>\s*)?\$\$/, '').trim();
+          if (tail) output.push(wrapInlineLatexSegments(tail));
+        }
       } else {
-        mathFenceBuffer.push(removeMineruFormulaImageNoise(line));
+        mathFenceBuffer.push(removeMineruFormulaImageNoise(mathPrefix.includes('>') ? line.replace(/^\s*> ?/, '') : line));
       }
 
       continue;
     }
 
-    if (MATH_FENCE_START_PATTERN.test(rawTrimmed)) {
+    if (/^(?: {4}|\t)/.test(line)) { output.push(line); continue; }
+
+    if (fenceMatch) {
+      fenceCharacter = fenceMatch[1][0];
+      fenceLength = fenceMatch[1].length;
+    }
+    if (fenceMatch && /^(?:latex|tex|math|katex)\s*$/i.test(fenceMatch[2].trim())) {
       mathFenceBuffer = [];
       mathFenceCloser = '```';
       continue;
     }
 
-    if (CODE_FENCE_PATTERN.test(rawTrimmed)) {
+    if (fenceMatch) {
       insideOtherFence = true;
       output.push(line);
       continue;
     }
 
-    const cleanedLine = removeMineruFormulaImageNoise(normalizeSeparatedDollarLine(line));
+    const cleanedLine = removeMineruFormulaImageNoise(normalizeSeparatedDollarLine(line.replace(/^\${3,}(.*?)\${3,}$/, (_m, inner: string) => '$$' + inner + '$$')));
     const trimmed = cleanedLine.trim();
+
+    const prefixedDisplay = cleanedLine.match(/^([ \t]*(?:[-*+] |>[ \t]*))\$\$(.*)$/);
+    if (prefixedDisplay && !prefixedDisplay[2].includes('$$')) {
+      mathPrefix = prefixedDisplay[1];
+      mathFenceBuffer = prefixedDisplay[2].trim() ? [prefixedDisplay[2]] : [];
+      mathFenceCloser = '$$';
+      continue;
+    }
+
+    if (!trimmed.startsWith('$$') || (trimmed.match(/\$\$/g)?.length ?? 0) > 2) {
+      let normalizedLine = '';
+      let cursor = 0;
+      for (const [start, end] of scanProtectedSegments(cleanedLine)) {
+        const segment = cleanedLine.slice(start, end);
+        normalizedLine += cleanedLine.slice(cursor, start) + (segment.startsWith('$$') ? '$$' + normalizeRawLatexExpression(segment.slice(2, -2)) + '$$' : segment);
+        cursor = end;
+      }
+      if (cursor) { output.push(wrapInlineLatexSegments(normalizedLine + cleanedLine.slice(cursor))); continue; }
+    }
 
     if (trimmed.startsWith('$$')) {
       const restOfLine = cleanedLine.slice(cleanedLine.indexOf('$$') + 2);
@@ -1627,7 +1835,7 @@ export function normalizeMarkdownMath(markdown: string) {
 
   flushMathFence();
 
-  return output.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return output.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd();
 }
 
 function parsePositiveSpanAttr(attrs: string, name: 'colspan' | 'rowspan'): number {
@@ -1639,6 +1847,30 @@ function parsePositiveSpanAttr(attrs: string, name: 'colspan' | 'rowspan'): numb
   return Math.min(32, Math.floor(value));
 }
 
+function flattenMathMl(value: string): string {
+  const stack: Array<{ tag: string; children: string[] }> = [{ tag: '', children: [] }];
+  for (const token of value.match(/<[^>]+>|[^<]+/g) ?? []) {
+    const tag = token.match(/^<(\/?)([\w:-]+)/);
+    if (!tag) {
+      stack[stack.length - 1].children.push(decodeHtmlEntities(token).trim());
+    } else if (!tag[1] && !token.endsWith('/>')) {
+      stack.push({ tag: tag[2].toLowerCase(), children: [] });
+    } else if (tag[1] && stack.length > 1) {
+      const node = stack.pop()!;
+      const parts = node.children.filter(Boolean);
+      let text = parts.join('');
+      if (node.tag === 'mfrac') text = parts.join('/');
+      if (node.tag === 'msup') text = `${parts[0] ?? ''}^{${parts[1] ?? ''}}`;
+      if (node.tag === 'msub') text = `${parts[0] ?? ''}_{${parts[1] ?? ''}}`;
+      if (node.tag === 'msubsup') text = `${parts[0] ?? ''}_{${parts[1] ?? ''}}^{${parts[2] ?? ''}}`;
+      if (node.tag === 'msqrt') text = `√(${text})`;
+      if (node.tag === 'annotation') text = '';
+      stack[stack.length - 1].children.push(text);
+    }
+  }
+  return stack[0].children.join('');
+}
+
 function normalizeTableCell(value: string): string {
   // 1. 先处理 <math> 中的 TeX annotation（保留为行内公式）
   let next = value.replace(/<math\b[^>]*>([\s\S]*?)<\/math>/gi, (_full, inner: string) => {
@@ -1648,8 +1880,18 @@ function normalizeTableCell(value: string): string {
     if (texMatch && texMatch[1].trim()) {
       return `$${decodeHtmlEntities(texMatch[1]).trim()}$`;
     }
-    return inner.replace(/<annotation\b[\s\S]*?<\/annotation>/gi, '').replace(/<[^>]+>/g, ' ');
+    return flattenMathMl(inner);
   });
+
+  const mathSegments: string[] = [];
+  let cursor = 0;
+  let masked = '';
+  for (const [start, end] of scanProtectedSegments(next)) {
+    masked += next.slice(cursor, start) + `\uE204${mathSegments.length}\uE205`;
+    mathSegments.push(next.slice(start, end));
+    cursor = end;
+  }
+  next = masked + next.slice(cursor);
 
   // 2. 用私用区占位保护合法的 <sup> / <sub> 标签（去除属性与嵌套无关标签）
   next = next
@@ -1670,6 +1912,7 @@ function normalizeTableCell(value: string): string {
     .replace(/\s+([\uE200\uE202])/g, (_m, marker: string) => marker)
     .replace(/\uE200([^\uE201]*)\uE201/g, '<sup>$1</sup>')
     .replace(/\uE202([^\uE203]*)\uE203/g, '<sub>$1</sub>')
+    .replace(/\uE204(\d+)\uE205/g, (_match, index: string) => decodeHtmlEntities(mathSegments[Number(index)]))
     .replace(/\r?\n/g, ' ')
     .trim()
     .replace(/\|/g, '\\|');
@@ -1688,9 +1931,43 @@ export function htmlTableToMarkdown(html: string): string {
     return '';
   }
 
-  const tableMatch = /<table\b[\s\S]*?<\/table>/i.exec(source);
-  const tableHtml = tableMatch ? tableMatch[0] : source;
-  const rowMatches = [...tableHtml.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
+  const tables: string[] = [];
+  const tableStack: number[] = [];
+  for (const match of source.matchAll(/<\/?table\b[^>]*>/gi)) {
+    if (!/^<\//.test(match[0])) tableStack.push(match.index!);
+    else if (tableStack.length) {
+      const start = tableStack.pop()!;
+      if (!tableStack.length) tables.push(source.slice(start, match.index! + match[0].length));
+    }
+  }
+  if (tables.length > 1) return tables.map(htmlTableToMarkdown).join('\n\n');
+  const tableHtml = tables[0] ?? source;
+  const rowMatches: Array<Array<{ attrs: string; content: string }>> = [];
+  let tableDepth = 0;
+  let rowCells: Array<{ attrs: string; content: string }> | null = null;
+  let cell: { attrs: string; content: string } | null = null;
+  let cellStart = 0;
+  for (const match of tableHtml.matchAll(/<\/?(?:table|tr|th|td)\b[^>]*>/gi)) {
+    const tag = match[0].match(/^<(\/?)(\w+)/)!;
+    const closing = Boolean(tag[1]);
+    const name = tag[2].toLowerCase();
+    if (name === 'table') {
+      tableDepth += closing ? -1 : 1;
+      continue;
+    }
+    if (tableDepth !== (tables.length ? 1 : 0)) continue;
+    if (name === 'tr') {
+      if (!closing) { rowCells = []; rowMatches.push(rowCells); }
+      else rowCells = null;
+    } else if (!closing && rowCells) {
+      cell = { attrs: match[0], content: '' };
+      rowCells.push(cell);
+      cellStart = match.index! + match[0].length;
+    } else if (closing && cell) {
+      cell.content = tableHtml.slice(cellStart, match.index!);
+      cell = null;
+    }
+  }
 
   if (rowMatches.length === 0) {
     return normalizeTableCell(tableHtml);
@@ -1699,12 +1976,7 @@ export function htmlTableToMarkdown(html: string): string {
   const grid: string[][] = [];
   let logicalRowIndex = 0;
 
-  for (const rowMatch of rowMatches) {
-    const rowHtml = rowMatch[1] ?? '';
-    const cellMatches = [...rowHtml.matchAll(/<(th|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi)];
-    if (cellMatches.length === 0) {
-      continue;
-    }
+  for (const cellMatches of rowMatches) {
 
     if (!grid[logicalRowIndex]) {
       grid[logicalRowIndex] = [];
@@ -1713,8 +1985,23 @@ export function htmlTableToMarkdown(html: string): string {
     let colCursor = 0;
 
     for (const cellMatch of cellMatches) {
-      const attrs = cellMatch[2] ?? '';
-      const rawCell = cellMatch[3] ?? '';
+      const attrs = cellMatch.attrs;
+      let rawCell = cellMatch.content;
+      const nestedStack: number[] = [];
+      const nestedRanges: Array<[number, number]> = [];
+      for (const nested of rawCell.matchAll(/<\/?table\b[^>]*>/gi)) {
+        if (!/^<\//.test(nested[0])) nestedStack.push(nested.index!);
+        else if (nestedStack.length) {
+          const start = nestedStack.pop()!;
+          if (!nestedStack.length) nestedRanges.push([start, nested.index! + nested[0].length]);
+        }
+      }
+      for (const [start, end] of nestedRanges.reverse()) {
+        const compact = htmlTableToMarkdown(rawCell.slice(start, end)).split('\n')
+          .filter((line) => !/^\|[\s|:-]+\|$/.test(line))
+          .map((line) => line.replace(/^\|\s*|\s*\|$/g, '').replace(/ \| /g, ', ')).join(' / ');
+        rawCell = rawCell.slice(0, start) + ' ' + compact + ' ' + rawCell.slice(end);
+      }
 
       while (row[colCursor] !== undefined) {
         colCursor += 1;
@@ -1743,12 +2030,12 @@ export function htmlTableToMarkdown(html: string): string {
     logicalRowIndex += 1;
   }
 
-  const denseRows = grid.filter((row) => Array.isArray(row) && row.some((cell) => Boolean(cell)));
+  const denseRows = grid.slice(0, rowMatches.length);
   if (denseRows.length === 0) {
     return normalizeTableCell(tableHtml);
   }
 
-  const columnCount = denseRows.reduce((max, row) => Math.max(max, row.length), 0);
+  const columnCount = denseRows.reduce((max, row) => Math.max(max, row.length), 1);
   if (columnCount <= 0) {
     return normalizeTableCell(tableHtml);
   }

@@ -1,3 +1,4 @@
+import { isPageDecorationBlockType } from '../shared/typographyNormalize.cjs';
 import type { CSSProperties } from 'react';
 import type { BBox, PositionedMineruBlock } from '../types/reader';
 
@@ -12,13 +13,6 @@ export interface BBoxRect {
   width: number;
   height: number;
 }
-
-const HOTSPOT_EXCLUDED_TYPES = new Set([
-  'page_header',
-  'page_footer',
-  'page_number',
-  'page_footnote',
-]);
 
 export function isValidBBox(bbox?: BBox): bbox is BBox {
   if (!bbox || bbox.length !== 4) {
@@ -40,7 +34,7 @@ export function isValidBBox(bbox?: BBox): bbox is BBox {
 export function shouldCreateHotspot(
   block: Pick<PositionedMineruBlock, 'type' | 'bbox'>,
 ): boolean {
-  return isValidBBox(block.bbox) && !HOTSPOT_EXCLUDED_TYPES.has(block.type);
+  return isValidBBox(block.bbox) && !isPageDecorationBlockType(block.type);
 }
 
 export function bboxToRect(

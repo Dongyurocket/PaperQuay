@@ -18,6 +18,7 @@ test('ACADEMIC_KATEX_MACROS renders common academic LaTeX macros cleanly without
     String.raw`25\degree, 30\celsius`,
     String.raw`\mbox{and } \mathbbm{1}_{x>0} \in \RR \cup \NN \cup \ZZ`,
     String.raw`\EE[X] = \argmax_{x} f(x)`,
+    String.raw`\mathbfit{x} + 90\textdegree + \textmu + \framebox{a} + \eqref{1} + \ref{x}`,
   ];
 
   for (const expr of cases) {
@@ -75,6 +76,66 @@ test('renderAcademicKatex applies D4 graceful fallback when encountering an unkn
   assert.equal(syntaxResult.degraded, true);
   assert.ok(syntaxResult.error.length > 0);
   assert.ok(syntaxResult.html.includes('katex-error'), 'syntax failure should emit katex-error');
+});
+
+test('legacy font normalization preserves grouping in macro and script arguments', () => {
+  const expressions = [
+    String.raw`\bar{\bf f}`,
+    String.raw`\dot{\bf \Phi}`,
+    String.raw`\tilde{\bf A}`,
+    String.raw`\hat{\bf n}_j \hat{\bf r}_i`,
+    String.raw`\vec{\cal T}`,
+    String.raw`\widehat{\sf E}`,
+    String.raw`{\bf \Phi} + {\cal D}`,
+  ];
+  for (const expr of expressions) {
+    const result = renderAcademicKatex(expr, { displayMode: true });
+    assert.equal(result.degraded, false, `${expr}: ${result.error}`);
+  }
+  assert.equal(preprocessLatexForKatex(String.raw`{\bf f}`), String.raw`\mathbf{f}`);
+  assert.equal(preprocessLatexForKatex(String.raw`\bar{\bf f}`), String.raw`\bar{{\mathbf{f}}}`);
+});
+
+test('multiple display tags degrade to inline row labels and render strictly', () => {
+  const tagged = [
+    String.raw`\begin{array}{r l} a &= 1 \tag{1} \\ b &= 2 \tag{2} \end{array}`,
+    String.raw`a = 1 \tag{1} \\ b = 2 \tag{2}`,
+    String.raw`\begin{array}{r l} a &= 1 \tag{\mathrm{A}} \\ b &= 2 \tag{\text{1a}} \end{array}`,
+  ];
+  for (const expr of tagged) {
+    const prepared = preprocessLatexForKatex(expr, { displayMode: true });
+    assert.equal(prepared.includes('\\tag'), false, prepared);
+    assert.doesNotThrow(() => katex.renderToString(prepared, createAcademicKatexOptions({ displayMode: true, throwOnError: true })));
+  }
+});
+
+test('delimiter balancing is local to environment rows and array cells', () => {
+  const sources = [
+    String.raw`\begin{aligned}\left( x\end{aligned}`,
+    String.raw`\begin{array}{r l}\left( x & y \right)\end{array}`,
+    String.raw`\begin{cases}x & \left(y\\z & t\end{cases}`,
+    String.raw`\left\{\begin{array}{c}\ddot{\beta}_{c}\\\ddot{\beta}_{s}\end{array}\right\}`,
+    String.raw`\begin{array}{l}\left[\begin{array}{c c}a & b\\c & d\end{array}\right]\end{array}`,
+    String.raw`\left\{\begin{array}{l l}\left[\begin{array}{c}d\\C_{T}\end{array}\right] & x\end{array}\right.`,
+  ];
+  for (const source of sources) {
+    const prepared = preprocessLatexForKatex(source, { displayMode: true });
+    assert.doesNotThrow(() => katex.renderToString(prepared, createAcademicKatexOptions({ displayMode: true, throwOnError: true })));
+  }
+  const nested = String.raw`\left\{\begin{array}{c}\ddot{\beta}_{c}\\\ddot{\beta}_{s}\end{array}\right\}`;
+  assert.equal(preprocessLatexForKatex(nested, { displayMode: true }), nested);
+});
+
+test('repeated same-direction scripts are grouped while ordinary mixed scripts remain intact', () => {
+  const sources = [
+    [String.raw`W_{0}_{calc.}`, String.raw`{W_{0}}_{calc.}`],
+    [String.raw`C_L_{\alpha_h}`, String.raw`{C_L}_{\alpha_h}`],
+    [String.raw`\hat{f}_{\mathrm{LW}}_{1+1/2}`, String.raw`{\hat{f}_{\mathrm{LW}}}_{1+1/2}`],
+    [String.raw`x^{2}^{3}`, String.raw`{x^{2}}^{3}`],
+  ];
+  for (const [source, expected] of sources) assert.equal(preprocessLatexForKatex(source), expected);
+  assert.equal(preprocessLatexForKatex(String.raw`x_i^2 + x'_i + f''(x)`), String.raw`x_i^2 + x'_i + f''(x)`);
+  assert.doesNotThrow(() => katex.renderToString(preprocessLatexForKatex(String.raw`W_{0}_{calc.}`), createAcademicKatexOptions({ throwOnError: true })));
 });
 
 test('createAcademicKatexOptions clones macros so \\def in one formula does not leak into another', () => {
