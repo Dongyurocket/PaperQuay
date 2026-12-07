@@ -260,6 +260,8 @@ test('list_annotations returns highlights and areas ordered by page', () => {
 
     assert.equal(all.total, 2);
     assert.equal(all.annotations[0].pageNumber, 1);
+    assert.equal(all.annotations[0].pageIndex, 0);
+    assert.equal(all.annotations[1].pageIndex, 1);
     assert.equal(all.annotations[0].type, 'area');
     assert.equal(all.annotations[1].pageNumber, 2);
     assert.equal(all.annotations[1].color, 'yellow');
@@ -288,12 +290,15 @@ test('get_paper_outline reads MinerU headings and falls back to RAG section path
     assert.equal(mineru.sections[0].blockId, 'page-1-block-1');
     assert.equal(mineru.sections[1].level, 2);
     assert.equal(mineru.sections[1].pageIndex, 1);
+    assert.equal(mineru.sections[1].pageNumber, 2);
 
     const rag = service.getPaperOutline({ paperId: 'p3' });
     assert.equal(rag.source, 'rag');
     assert.equal(rag.total, 2);
     assert.equal(rag.sections[0].title, '1 Introduction');
     assert.equal(rag.sections[1].level, 2);
+    assert.equal(rag.sections[1].pageIndex, 1);
+    assert.equal(rag.sections[1].pageNumber, 2);
     assert.equal(rag.sections[1].sectionPath, '2 Method > 2.1 Solver');
 
     const none = service.getPaperOutline({ paperId: 'p2' });
@@ -346,5 +351,104 @@ test('paper brief and graph count the same distinct linked notes', () => {
     assert.equal(service.getPaperBrief({ paperId: 'p2' }).notes.total, 0);
     const graph = service.getPaperGraphNeighbors({ paperId: 'p1', includeSemantic: false, includeCitations: false, includeCoAuthors: false, includeCustomRelations: false });
     assert.ok(graph.linkedNotes.some((note: any) => note.noteId === 'global'));
+  } finally { cleanupDir(dataDir); }
+});
+
+
+test('content supports page aliases, ranges, source fallback, pagination and heading notices', () => {
+  const dataDir = setupFixture();
+  try {
+    const db = new DatabaseSync(path.join(dataDir, 'paperquay-rag.sqlite'));
+    db.exec(`ALTER TABLE rag_chunks ADD COLUMN block_type TEXT;
+      INSERT INTO rag_indexes VALUES ('p1', 'mineru-markdown', 'MinerU', 's', 'm', 8, 2, 2, 2, 1, 'ready');
+      INSERT INTO rag_indexes VALUES ('p1', 'pdf-text', 'PDF', 's', 'm', 8, 3, 3, 3, 1, 'ready');
+      INSERT INTO rag_chunks (document_key, source_type, chunk_id, chunk_index, page_index, text, block_type) VALUES
+        ('p1', 'mineru-markdown', 'm0', 0, 0, '# Introduction', 'title'),
+        ('p1', 'mineru-markdown', 'm1', 1, 1, 'MinerU body', 'text'),
+        ('p1', 'pdf-text', 'p0', 0, 0, 'Duplicate introduction', 'text'),
+        ('p1', 'pdf-text', 'p1', 1, 1, 'Duplicate body', 'text'),
+        ('p1', 'pdf-text', 'p2', 2, 2, 'Fallback body', 'text');`);
+    db.close();
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const single = service.readPaperContent({ paperId: 'p1', pageNumber: 1 });
+    assert.equal(single.chunks[0].text, '# Introduction');
+    assert.equal(single.chunks[0].pageIndex, 0);
+    assert.equal(single.chunks[0].pageNumber, 1);
+    assert.match(single.pageNotice, /previous page.*next page/);
+    assert.deepEqual(service.readPaperContent({ paperId: 'p1', pageIndex: 0 }), single);
+    assert.equal(service.readPaperContent({ paperId: 'p1', pageNumber: 2 }).pageNotice, undefined);
+    const range = service.readPaperContent({ paperId: 'p1', pageStart: 1, pageEnd: 3 });
+    assert.deepEqual(range.chunks.map((c: any) => c.chunkId), ['m0', 'm1', 'p2']);
+    assert.deepEqual(range.availableSources, ['mineru-markdown', 'pdf', 'pdf-text']);
+    assert.equal(range.effectiveSource, 'mixed');
+    assert.equal(range.fallbackUsed, true);
+    assert.deepEqual(range.fallbackPages, [3]);
+    assert.equal(range.pageNotice, undefined);
+    assert.equal(range.matchedTotal, 3);
+    assert.equal(range.hasMore, false);
+    assert.equal(range.nextOffset, null);
+    const first = service.readPaperContent({ paperId: 'p1', pageStart: 1, pageEnd: 3, limit: 2 });
+    assert.equal(first.matchedTotal, 3);
+    assert.equal(first.offset, 0);
+    assert.equal(first.hasMore, true);
+    assert.equal(first.nextOffset, 2);
+    const last = service.readPaperContent({ paperId: 'p1', pageStart: 1, pageEnd: 3, offset: first.nextOffset, limit: 2 });
+    assert.equal(last.chunks[0].chunkId, 'p2');
+    assert.equal(last.hasMore, false);
+    assert.equal(last.nextOffset, null);
+    assert.equal(service.readPaperContent({ paperId: 'p1', offset: 99 }).chunks.length, 0);
+    for (const sourceType of ['auto', 'all', 'mineru-markdown', 'pdf-text']) {
+      const whole = service.readPaperContent({ paperId: 'p1', sourceType });
+      const selected = service.readPaperContent({ paperId: 'p1', sourceType, pageStart: 1, pageEnd: 3 });
+      assert.deepEqual(selected.chunks, whole.chunks);
+      assert.equal(service.readPaperContent({ paperId: 'p1', sourceType, pageStart: 2 }).matchedTotal,
+        service.readPaperContent({ paperId: 'p1', sourceType, pageEnd: 2 }).matchedTotal);
+    }
+    for (const args of [
+      { pageIndex: 0, pageNumber: 1 }, { pageNumber: 1, pageStart: 1 },
+      { pageIndex: 0, pageEnd: 1 }, { pageStart: 3, pageEnd: 1 },
+      { pageStart: 1, pageEnd: 21 }, { pageNumber: 0 }, { offset: -1 }, { offset: 0.5 },
+    ]) assert.throws(() => service.readPaperContent({ paperId: 'p1', ...args }));
+    assert.equal(service.readPaperContent({ paperId: 'p1', pageStart: 1, pageEnd: 20 }).matchedTotal, 3);
+    const disabled = service.readPaperContent({ paperId: 'p2', offset: 4 });
+    assert.equal(disabled.matchedTotal, 0);
+    assert.equal(disabled.offset, 4);
+    assert.equal(disabled.hasMore, false);
+    assert.equal(disabled.nextOffset, null);
+  } finally { cleanupDir(dataDir); }
+});
+
+test('brief controls outline depth and truncation and labels the raw AI summary', () => {
+  const dataDir = setupFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const brief = service.getPaperBrief({ paperId: 'p1', outlineLimit: 1, includeAiSummary: false });
+    assert.equal(brief.paper.aiSummary, null);
+    assert.deepEqual(brief.aiSummaryMeta, {
+      generatedByAi: true, charCount: 'Short summary'.length, included: false,
+      notice: 'AI-derived navigation summary; verify exact numbers and claims against source pages/figures.',
+    });
+    assert.equal(brief.outline.total, 2);
+    assert.equal(brief.outline.returned, 1);
+    assert.equal(brief.outline.truncated, true);
+    assert.equal(brief.outline.sections[0].pageNumber, 1);
+    const shallow = service.getPaperBrief({ paperId: 'p1', outlineMaxDepth: 1 });
+    assert.equal(shallow.outline.total, 1);
+    assert.equal(shallow.outline.truncated, false);
+    assert.equal(shallow.paper.aiSummary, 'Short summary');
+    assert.equal(shallow.aiSummaryMeta.included, true);
+    assert.equal(service.getPaperBrief({ paperId: 'p2' }).aiSummaryMeta.charCount, 0);
+    const sections = Array.from({ length: 52 }, (_, pageIndex) => ({ type: 'title', text: `Section ${pageIndex}`, text_level: 3, page_idx: pageIndex }));
+    const cache = buildMineruCachePaths(path.join(dataDir, '.mineru-cache'), {
+      workspaceId: 'native-library:p1', itemKey: 'p1', title: 'Electric Propulsion for eVTOL',
+    });
+    writeFileSync(cache.contentListJsonPath, JSON.stringify(sections));
+    const limited = service.getPaperBrief({ paperId: 'p1', outlineMaxDepth: 3 });
+    assert.equal(limited.outline.returned, 30);
+    assert.equal(limited.outline.truncated, true);
+    const full = service.getPaperBrief({ paperId: 'p1', outlineLimit: 200, outlineMaxDepth: 3 });
+    assert.equal(full.outline.returned, 52);
+    assert.equal(full.outline.truncated, false);
+    assert.equal(full.outline.sections[51].pageNumber, 52);
   } finally { cleanupDir(dataDir); }
 });

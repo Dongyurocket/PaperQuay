@@ -8,7 +8,7 @@ const {
   createMcpWorkerBundleOptions,
   resolveMcpBundlePaths,
 } = require('./bundleMcpConfig.cjs');
-const { writeMcpBundleManifest } = require('../electron/mcpBundleManifest.cjs');
+const { collectSourceFilesFromMetafiles, writeMcpBundleManifest } = require('../electron/mcpBundleManifest.cjs');
 
 const projectRoot = resolveMcpBundlePaths().root;
 
@@ -39,10 +39,10 @@ async function bundleMcp({ outDir } = {}) {
   fs.rmSync(targetOutDir, { recursive: true, force: true });
   fs.mkdirSync(targetOutDir, { recursive: true });
 
-  await esbuild.build(createMcpBundleOptions({ outDir: targetOutDir }));
+  const mainResult = await esbuild.build(createMcpBundleOptions({ outDir: targetOutDir }));
   // D3-2：MCP 的 ragWorkerHost 以 __dirname/ragWorker.cjs 启动 worker；
   // 安装版必须把 worker 与 server.cjs 放在同一目录，并让它自带依赖闭包。
-  await esbuild.build(createMcpWorkerBundleOptions({ outDir: targetOutDir }));
+  const workerResult = await esbuild.build(createMcpWorkerBundleOptions({ outDir: targetOutDir }));
 
   const wasmSource = path.join(projectRoot, 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
   if (!copyIfExists(wasmSource, path.join(targetOutDir, 'sql-wasm.wasm'))) {
@@ -55,7 +55,8 @@ async function bundleMcp({ outDir } = {}) {
   }
 
   // D3-13：记录源入口/产物 hash 与工具数，afterPack 校验 stale bundle。
-  const manifest = writeMcpBundleManifest({ root: projectRoot, outDir: targetOutDir });
+  const sourceFiles = collectSourceFilesFromMetafiles(projectRoot, [mainResult.metafile, workerResult.metafile]);
+  const manifest = writeMcpBundleManifest({ root: projectRoot, outDir: targetOutDir, sourceFiles });
 
   return {
     outDir: targetOutDir,

@@ -70,6 +70,7 @@ test('read_paper_figure returns image metadata and base64 for an image block', (
     assert.equal(figure.found, true);
     assert.equal(figure.evidenceKind, 'image');
     assert.equal(figure.pageIndex, 0);
+    assert.equal(figure.pageNumber, 1);
     assert.equal(figure.caption, 'Figure 1: Rotor noise directivity');
     assert.equal(figure.imageAvailable, true);
     assert.equal(figure.mimeType, 'image/png');
@@ -90,6 +91,10 @@ test('read_paper_figure returns table text and resolves page fallback', () => {
 
     const byPage = service.readPaperFigure({ paperId, pageIndex: 0 });
     assert.equal(byPage.blockId, 'page-1-block-1');
+    assert.deepEqual(service.readPaperFigure({ paperId, pageNumber: 1 }), byPage);
+    assert.deepEqual(service.readPaperFigure({ paperId, pageIndex: 0, pageNumber: 1 }), byPage);
+    assert.throws(() => service.readPaperFigure({ paperId, pageIndex: 0, pageNumber: 2 }), /pageNumber must equal pageIndex/);
+    assert.throws(() => service.readPaperFigure({ paperId, pageNumber: 0 }), /positive integer/);
   } finally {
     cleanupDir(dir);
   }
@@ -101,7 +106,13 @@ test('read_paper_figure reports missing blocks without throwing', () => {
     const missing = service.readPaperFigure({ paperId, blockId: 'page-9-block-9' });
     assert.equal(missing.found, false);
     assert.ok(missing.reason);
-    assert.throws(() => service.readPaperFigure({ paperId }), /blockId or pageIndex/);
+    assert.equal(missing.pageIndex, null);
+    assert.equal(missing.pageNumber, null);
+    const missingPage = service.readPaperFigure({ paperId, pageNumber: 9 });
+    assert.equal(missingPage.found, false);
+    assert.equal(missingPage.pageIndex, 8);
+    assert.equal(missingPage.pageNumber, 9);
+    assert.throws(() => service.readPaperFigure({ paperId }), /read_paper_figure requires blockId, pageIndex, or pageNumber/);
   } finally {
     cleanupDir(dir);
   }

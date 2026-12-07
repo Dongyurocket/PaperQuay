@@ -115,7 +115,10 @@ test('Prompt Registry exposes all 7 prompt modules and syncs SUMMARY_PROMPT_VERS
   }
 
   assert.equal(prompts.PROMPT_VERSIONS.summary, SUMMARY_PROMPT_VERSION);
-  assert.equal(SUMMARY_PROMPT_VERSION, 'summary-prompt-v5');
+  assert.equal(SUMMARY_PROMPT_VERSION, 'summary-prompt-v6');
+  assert.ok(prompts.buildPaperSummaryPrompt().includes(
+    'If the paper contains internal numerical discrepancies or differing definitions across sections, tables, or figures (e.g. prose vs. table values), report both values with their context/location instead of silently reconciling them into a single figure.',
+  ));
 });
 
 test('QA prompt enforces [S1] evidence boundaries in both Markdown and HTML modes and appends additionalInstructions safely', () => {

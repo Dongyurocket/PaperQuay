@@ -20,7 +20,7 @@ import {
   hasSourceOriginIntent,
 } from '../../shared/ragQueryUtils.cjs';
 import { textSignature } from './readerShared.ts';
-import { isPageDecorationBlockType, joinHyphenatedBreak } from '../../shared/typographyNormalize.cjs';
+import { isPageDecorationBlockType, joinHyphenatedBreak, normalizeDisplayTypography } from '../../shared/typographyNormalize.cjs';
 
 export interface ReaderRagPreparedSource {
   sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>;
@@ -130,7 +130,7 @@ function isPageDecorationBlock(block: PositionedMineruBlock): boolean {
 }
 
 function normalizeChunkText(value: string): string {
-  return value
+  return normalizeDisplayTypography(value)
     .replace(/\r\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

@@ -18,6 +18,7 @@ const {
   resolveMcpBundlePaths,
 } = require('../scripts/bundleMcpConfig.cjs');
 const { bundleMcp } = require('../scripts/bundle-mcp.cjs');
+const { auditMcpBundle, verifyInstalledMcpBundle } = require('../electron/mcpBundleManifest.cjs');
 
 const projectRoot = path.resolve('.');
 
@@ -56,6 +57,8 @@ test('shared MCP bundle config describes the packaging layout and esbuild option
   assert.equal(MCP_BUNDLE_OPTIONS.absWorkingDir, projectRoot);
   assert.deepEqual(MCP_BUNDLE_OPTIONS.entryPoints, [MCP_BUNDLE_ENTRY]);
   assert.equal(MCP_BUNDLE_OPTIONS.bundle, true);
+  assert.equal(MCP_BUNDLE_OPTIONS.metafile, true);
+  assert.equal(createMcpBundleOptions({ write: false }).metafile, true);
   assert.equal(MCP_BUNDLE_OPTIONS.platform, 'node');
   assert.equal(MCP_BUNDLE_OPTIONS.format, 'cjs');
   assert.equal(MCP_BUNDLE_OPTIONS.target, 'node22');
@@ -76,6 +79,7 @@ test('shared MCP bundle config describes the packaging layout and esbuild option
   assert.equal(MCP_BUNDLE_WORKER_ENTRY, 'electron/backend/ragWorker.cjs');
   assert.equal(MCP_BUNDLE_WORKER_OUT_FILE, 'ragWorker.cjs');
   const workerOptions = createMcpWorkerBundleOptions({ write: false });
+  assert.equal(workerOptions.metafile, true);
   assert.deepEqual(workerOptions.entryPoints, [path.join(projectRoot, 'electron', 'backend', 'ragWorker.cjs')]);
   assert.equal(workerOptions.outfile, path.join(projectRoot, 'packaging', 'mcp', 'ragWorker.cjs'));
   assert.deepEqual(workerOptions.external, ['sqlite-vec', 'sqlite-vec-*']);
@@ -101,6 +105,7 @@ test('the shared entry bundles with sqlite-vec kept external', async () => {
   const result = await build(createMcpBundleOptions({ write: false }));
 
   assert.equal(result.errors.length, 0);
+  assert.ok(result.metafile?.inputs['bin/paperquay-mcp.cjs']);
   assert.ok(result.outputFiles && result.outputFiles.length > 0, 'esbuild must produce output');
   const output = result.outputFiles[0];
   assert.ok(output.path.endsWith('server.cjs'), output.path);
@@ -113,6 +118,7 @@ test('the rag worker entry bundles as a self-contained worker script', async () 
   const result = await build(createMcpWorkerBundleOptions({ write: false }));
 
   assert.equal(result.errors.length, 0);
+  assert.ok(result.metafile?.inputs['electron/backend/ragWorker.cjs']);
   assert.ok(result.outputFiles && result.outputFiles.length > 0);
   const output = result.outputFiles[0];
   assert.ok(output.path.endsWith('ragWorker.cjs'), output.path);
@@ -143,7 +149,19 @@ test(
       assert.ok(result.sqlitePackages.includes('sqlite-vec'));
 
       const manifest = JSON.parse(readFileSync(path.join(outDir, 'bundle-manifest.json'), 'utf8'));
-      assert.equal(manifest.entry, 'bin/paperquay-mcp.cjs');
+      assert.equal(manifest.schemaVersion, 2);
+      assert.equal(manifest.runtimeEntry, 'server.cjs');
+      assert.equal(manifest.workerFile, 'ragWorker.cjs');
+      assert.equal(manifest.sourceEntry, 'bin/paperquay-mcp.cjs');
+      assert.equal(manifest.sourceWorkerEntry, 'electron/backend/ragWorker.cjs');
+      assert.match(manifest.sourceGraphSha256, /^[0-9a-f]{64}$/);
+      assert.equal(manifest.inputFileCount, manifest.sourceFiles.length);
+      assert.ok(manifest.sourceFiles.includes('bin/paperquay-mcp.cjs'));
+      assert.ok(manifest.sourceFiles.includes('electron/backend/ragWorker.cjs'));
+      assert.ok(manifest.sourceFiles.includes('electron/mcp/knowledgeMcpService.cjs'));
+      assert.ok(manifest.sourceFiles.every((file: string) => !file.includes('node_modules')));
+      assert.deepEqual(auditMcpBundle({ root: projectRoot, outDir }), []);
+      assert.deepEqual(verifyInstalledMcpBundle({ bundleDir: outDir }), []);
       assert.equal(manifest.toolCount, require('../electron/mcp/mcpTools.cjs').TOOLS.length);
       assert.equal(manifest.version, JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version);
       assert.match(manifest.entrySha256, /^[0-9a-f]{64}$/);

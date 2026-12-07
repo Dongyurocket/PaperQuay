@@ -299,9 +299,13 @@ test('PDF.js summary extraction uses fragment geometry and explicit whitespace',
   const dependencies: Record<string, unknown> = {
     'react-pdf': { pdfjs },
     './mineru': {},
+    './mineru.ts': {},
     '../utils/pdfJsCompatibility': { buildPdfJsDataDocumentInit: (data: Uint8Array) => ({ data }) },
+    '../utils/pdfJsCompatibility.ts': { buildPdfJsDataDocumentInit: (data: Uint8Array) => ({ data }) },
     '../shared/promptVersions.cjs': { SUMMARY_PROMPT_VERSION: 'test' },
+    '../shared/typographyNormalize.cjs': require('../src/shared/typographyNormalize.cjs'),
     './summaryLanguage': {},
+    './summaryLanguage.ts': {},
   };
   const module = { exports: {} as { extractPdfTextByPdfJs: (data: Uint8Array) => Promise<string> } };
   new Function('require', 'module', 'exports', compiled)((name: string) => {

@@ -1,4 +1,3 @@
-import { pdfjs } from 'react-pdf';
 import type {
   PositionedMineruBlock,
   SummaryBlockInput,
@@ -6,19 +5,15 @@ import type {
 import {
   buildRenderableBlocks,
   extractTextFromMineruBlock,
-} from './mineru';
-import { buildPdfJsDataDocumentInit } from '../utils/pdfJsCompatibility';
+} from './mineru.ts';
+import { buildPdfJsDataDocumentInit } from '../utils/pdfJsCompatibility.ts';
 import { SUMMARY_PROMPT_VERSION } from '../shared/promptVersions.cjs';
-export { resolveSummaryOutputLanguage } from './summaryLanguage';
+import { dehyphenateLineBreaks } from '../shared/typographyNormalize.cjs';
+export { resolveSummaryOutputLanguage } from './summaryLanguage.ts';
 export { SUMMARY_PROMPT_VERSION };
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL(
-  'pdfjs-dist/build/pdf.worker.min.mjs',
-  import.meta.url,
-).toString();
-
-function normalizePdfPageText(text: string): string {
-  return text.replace(/\s+/g, ' ').trim();
+export function normalizePdfPageText(text: string): string {
+  return dehyphenateLineBreaks(text).replace(/\s+/g, ' ').trim();
 }
 
 interface PdfTextFragment {
@@ -29,7 +24,7 @@ interface PdfTextFragment {
   height?: number;
 }
 
-function joinPdfTextItems(items: Array<PdfTextFragment | { type: string }>): string {
+export function joinPdfTextItems(items: Array<PdfTextFragment | { type: string }>): string {
   let text = '';
   let previous: PdfTextFragment | undefined;
   for (const item of items) {
@@ -87,6 +82,11 @@ export async function extractPdfTextByPdfJs(
   pdfData: Uint8Array,
   maxPages?: number,
 ): Promise<string> {
+  const { pdfjs } = await import('react-pdf');
+  pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+    'pdfjs-dist/build/pdf.worker.min.mjs',
+    import.meta.url,
+  ).toString();
   // pdf.js 可能会转移传入的 ArrayBuffer，这里始终复制一份，避免后续再次问答或摘要时原始数据被 detached。
   const safePdfData = new Uint8Array(pdfData);
   const loadingTask = pdfjs.getDocument(

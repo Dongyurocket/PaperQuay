@@ -19,6 +19,7 @@ const MCP_BUNDLE_OPTIONS = Object.freeze({
   absWorkingDir: repoRoot,
   entryPoints: [MCP_BUNDLE_ENTRY],
   bundle: true,
+  metafile: true,
   platform: 'node',
   format: 'cjs',
   target: 'node22',

@@ -1,28 +1,24 @@
 'use strict';
 
-/**
- * MCP bundle manifest（D3-13）。
- *
- * `npm run mcp:bundle` 在 packaging/mcp 写入 bundle-manifest.json，记录源入口
- * hash、server/worker 产物 hash、工具数与版本；afterPack 在打包前复核这些值。
- * 这样即使有人跳过 bundleMcp 直接运行 electron-builder，也会因为 stale bundle
- * 被拒绝，而不是把旧工具集打进安装包。
- */
-
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
 const MCP_BUNDLE_MANIFEST_FILE = 'bundle-manifest.json';
-const MCP_BUNDLE_SCHEMA_VERSION = 1;
+const MCP_BUNDLE_SCHEMA_VERSION = 2;
 const MCP_BUNDLE_SOURCE_ENTRY = 'bin/paperquay-mcp.cjs';
+const MCP_BUNDLE_SOURCE_WORKER_ENTRY = 'electron/backend/ragWorker.cjs';
 const MCP_BUNDLE_SERVER_FILE = 'server.cjs';
 const MCP_BUNDLE_WORKER_FILE = 'ragWorker.cjs';
 
+/** @typedef {{ root?: string, outDir?: string, sourceFiles?: string[] }} BundleOptions */
+
+/** @param {string} filePath */
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
 }
 
+/** @param {string} root */
 function readPackageVersion(root) {
   const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   return String(packageJson.version ?? '');
@@ -32,97 +28,213 @@ function currentToolCount() {
   return require('./mcp/mcpTools.cjs').TOOLS.length;
 }
 
+/** @param {string} root @param {string} [outDir] */
 function resolveBundleDir(root, outDir) {
   return outDir ? path.resolve(outDir) : path.join(path.resolve(root), 'packaging', 'mcp');
 }
 
-/** 生成 manifest；调用时 server.cjs 与 ragWorker.cjs 必须已经落盘。 */
-/** @param {{ root?: string, outDir?: string }} [options] */
-function createMcpBundleManifest({ root, outDir } = {}) {
+/** Normalize an input before resolving it so traversal cannot be hidden by resolve().
+ * @param {string} root @param {string} filePath
+ */
+function normalizeSourcePath(root, filePath) {
+  if (typeof filePath !== 'string' || !filePath || filePath.includes('\0')) {
+    throw new Error(`invalid source path ${String(filePath)}`);
+  }
+  const portablePath = filePath.replace(/\\/g, '/');
+  const segments = portablePath.split('/');
+  if (segments.includes('..') || segments.includes('node_modules')
+    || portablePath.replace(/^[A-Za-z]:\//, '').includes(':')) {
+    throw new Error(`invalid source path ${filePath}`);
+  }
+  const relative = path.relative(path.resolve(root), path.resolve(root, portablePath)).replace(/\\/g, '/');
+  if (!relative || relative.split('/').includes('..') || path.isAbsolute(relative)
+    || /^[A-Za-z]:/.test(relative)) {
+    throw new Error(`source path escapes root: ${filePath}`);
+  }
+  return relative;
+}
+
+/** @param {string} root @param {string[]} sourceFiles */
+function normalizeSourceFiles(root, sourceFiles) {
+  return [...new Set(sourceFiles.map((file) => normalizeSourcePath(root, file)))].sort();
+}
+
+/** Return null when a source file is missing. Invalid paths throw.
+ * @param {string} root @param {string[]} sourceFiles
+ * @returns {string | null}
+ */
+function computeSourceGraphSha256(root, sourceFiles) {
+  const hash = crypto.createHash('sha256');
+  for (const relative of normalizeSourceFiles(root, sourceFiles)) {
+    const absolute = path.resolve(root, relative);
+    if (!fs.existsSync(absolute)) return null;
+    hash.update(`${relative}\0${sha256File(absolute)}\n`);
+  }
+  return hash.digest('hex');
+}
+
+/** @param {string} root
+ * @param {Array<{ inputs: Record<string, unknown> } | undefined>} metafiles
+ * @returns {string[]}
+ */
+function collectSourceFilesFromMetafiles(root, metafiles) {
+  const files = new Set();
+  for (const metafile of metafiles) {
+    for (const input of Object.keys(metafile?.inputs ?? {})) {
+      try {
+        files.add(normalizeSourcePath(root, input));
+      } catch {
+        // External packages, virtual namespaces and out-of-repository inputs.
+      }
+    }
+  }
+  return [...files].sort();
+}
+
+/** Generate a manifest after server.cjs and ragWorker.cjs have been written.
+ * @param {BundleOptions} [options]
+ */
+function buildMcpBundleManifest({ root, outDir, sourceFiles } = {}) {
   const resolvedRoot = path.resolve(root ?? path.join(__dirname, '..'));
   const bundleDir = resolveBundleDir(resolvedRoot, outDir);
+  const defaultFiles = [MCP_BUNDLE_SOURCE_ENTRY];
+  if (fs.existsSync(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_WORKER_ENTRY))) {
+    defaultFiles.push(MCP_BUNDLE_SOURCE_WORKER_ENTRY);
+  }
+  const inputs = normalizeSourceFiles(resolvedRoot, sourceFiles ?? defaultFiles);
+  if (inputs.length === 0) throw new Error('MCP sourceFiles must contain at least one input');
+  const sourceGraphSha256 = computeSourceGraphSha256(resolvedRoot, inputs);
+  if (sourceGraphSha256 === null) throw new Error('MCP sourceFiles contains a missing source file');
   return {
     schemaVersion: MCP_BUNDLE_SCHEMA_VERSION,
     name: 'paperquay-mcp',
     version: readPackageVersion(resolvedRoot),
-    entry: MCP_BUNDLE_SOURCE_ENTRY,
+    runtimeEntry: MCP_BUNDLE_SERVER_FILE,
+    workerFile: MCP_BUNDLE_WORKER_FILE,
+    sourceEntry: MCP_BUNDLE_SOURCE_ENTRY,
+    sourceWorkerEntry: MCP_BUNDLE_SOURCE_WORKER_ENTRY,
     entrySha256: sha256File(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_ENTRY)),
+    sourceGraphSha256,
+    inputFileCount: inputs.length,
+    sourceFiles: inputs,
     serverSha256: sha256File(path.join(bundleDir, MCP_BUNDLE_SERVER_FILE)),
     workerSha256: sha256File(path.join(bundleDir, MCP_BUNDLE_WORKER_FILE)),
     toolCount: currentToolCount(),
   };
 }
 
-/** @param {{ root?: string, outDir?: string }} [options] */
-function writeMcpBundleManifest({ root, outDir } = {}) {
+/** @param {BundleOptions} [options] */
+function writeMcpBundleManifest({ root, outDir, sourceFiles } = {}) {
   const bundleDir = resolveBundleDir(root ?? path.join(__dirname, '..'), outDir);
-  const manifest = createMcpBundleManifest({ root, outDir });
-  fs.writeFileSync(
-    path.join(bundleDir, MCP_BUNDLE_MANIFEST_FILE),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-  );
+  const manifest = buildMcpBundleManifest({ root, outDir, sourceFiles });
+  fs.writeFileSync(path.join(bundleDir, MCP_BUNDLE_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
   return manifest;
 }
 
-/** @param {{ root?: string, outDir?: string }} [options] */
+/** @param {BundleOptions} [options] @returns {Record<string, unknown>} */
 function readMcpBundleManifest({ root, outDir } = {}) {
   const bundleDir = resolveBundleDir(root ?? path.join(__dirname, '..'), outDir);
-  return JSON.parse(fs.readFileSync(path.join(bundleDir, MCP_BUNDLE_MANIFEST_FILE), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(path.join(bundleDir, MCP_BUNDLE_MANIFEST_FILE), 'utf8'));
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error('bundle manifest must be a JSON object');
+  }
+  return manifest;
 }
 
-/**
- * 对比 manifest 与当前源码/产物。返回问题列表；空数组表示 bundle 是最新的。
- * 不抛错，便于测试与 afterPack 统一处理。
+/** @param {string} bundleDir @param {Record<string, unknown>} manifest
+ * @returns {string[]}
  */
-/**
- * @param {{ root?: string, outDir?: string }} [options]
+function auditRuntimeFiles(bundleDir, manifest) {
+  const problems = [];
+  if (manifest.schemaVersion !== MCP_BUNDLE_SCHEMA_VERSION) {
+    problems.push(`bundle manifest schema ${String(manifest.schemaVersion)} is not supported`);
+  }
+  if (manifest.name !== 'paperquay-mcp') problems.push('bundle manifest name must be paperquay-mcp');
+  for (const [field, file, hashField] of [
+    ['runtimeEntry', MCP_BUNDLE_SERVER_FILE, 'serverSha256'],
+    ['workerFile', MCP_BUNDLE_WORKER_FILE, 'workerSha256'],
+  ]) {
+    // Only these fixed local filenames may be opened, regardless of manifest input.
+    if (manifest[field] !== file) problems.push(`bundle manifest ${field} must be ${file}`);
+    try {
+      if (sha256File(path.join(bundleDir, file)) !== manifest[hashField]) {
+        problems.push(`${file} does not match the manifest (stale or modified bundle); run "npm run mcp:bundle"`);
+      }
+    } catch (error) {
+      problems.push(`missing ${file} or unreadable runtime file: ${String(error)}`);
+    }
+  }
+  return problems;
+}
+
+/** Verify an installed bundle using only its packaged files.
+ * @param {{ bundleDir: string }} options @returns {string[]}
+ */
+function verifyInstalledMcpBundle({ bundleDir }) {
+  try {
+    const manifest = readMcpBundleManifest({ outDir: bundleDir });
+    const problems = auditRuntimeFiles(bundleDir, manifest);
+    for (const asset of ['sql-wasm.wasm', 'node_modules/sqlite-vec/package.json']) {
+      try {
+        if (!fs.statSync(path.join(bundleDir, asset)).isFile()) throw new Error('expected a file');
+      } catch {
+        problems.push(`missing required runtime asset ${asset}`);
+      }
+    }
+    return problems;
+  } catch (error) {
+    return [`missing bundle-manifest.json or bundle manifest is unreadable: ${String(error)}`];
+  }
+}
+
+/** Compare the manifest with repository sources and bundled outputs.
+ * @param {BundleOptions} [options] @returns {string[]}
  */
 function auditMcpBundle({ root, outDir } = {}) {
   const resolvedRoot = path.resolve(root ?? path.join(__dirname, '..'));
   const bundleDir = resolveBundleDir(resolvedRoot, outDir);
   /** @type {string[]} */
   const problems = [];
-
-  for (const file of [MCP_BUNDLE_SERVER_FILE, MCP_BUNDLE_WORKER_FILE, MCP_BUNDLE_MANIFEST_FILE]) {
-    if (!fs.existsSync(path.join(bundleDir, file))) {
-      problems.push(`missing ${file} in ${path.relative(resolvedRoot, bundleDir) || bundleDir}; run "npm run mcp:bundle"`);
-    }
-  }
-  if (problems.length > 0) return problems;
-
-  /** @type {{ schemaVersion?: number, version?: string, entry?: string, entrySha256?: string, serverSha256?: string, workerSha256?: string, toolCount?: number }} */
-  let manifest;
   try {
-    manifest = readMcpBundleManifest({ root: resolvedRoot, outDir });
+    const manifest = readMcpBundleManifest({ outDir: bundleDir });
+    problems.push(...auditRuntimeFiles(bundleDir, manifest));
+    for (const [field, expected] of [
+      ['sourceEntry', MCP_BUNDLE_SOURCE_ENTRY],
+      ['sourceWorkerEntry', MCP_BUNDLE_SOURCE_WORKER_ENTRY],
+    ]) {
+      if (manifest[field] !== expected) problems.push(`bundle manifest ${field} must be ${expected}`);
+    }
+    if (manifest.entrySha256 !== sha256File(path.join(resolvedRoot, MCP_BUNDLE_SOURCE_ENTRY))) {
+      problems.push('MCP source entry changed after bundling (stale bundle); run "npm run mcp:bundle"');
+    }
+    const version = readPackageVersion(resolvedRoot);
+    if (manifest.version !== version) {
+      problems.push(`bundle version ${String(manifest.version)} does not match package.json ${version}`);
+    }
+    const toolCount = currentToolCount();
+    if (manifest.toolCount !== toolCount) {
+      problems.push(`bundle exposes ${String(manifest.toolCount)} tools, source exposes ${toolCount}`);
+    }
+    if (!Array.isArray(manifest.sourceFiles) || manifest.sourceFiles.length === 0) {
+      problems.push('bundle manifest sourceFiles must be a nonempty array');
+      return problems;
+    }
+    if (manifest.inputFileCount !== manifest.sourceFiles.length) {
+      problems.push('bundle manifest inputFileCount does not match sourceFiles.length');
+    }
+    const inputs = normalizeSourceFiles(resolvedRoot, manifest.sourceFiles);
+    if (JSON.stringify(inputs) !== JSON.stringify(manifest.sourceFiles)) {
+      problems.push('bundle manifest sourceFiles must be unique, sorted POSIX relative paths');
+    }
+    const missing = inputs.filter((file) => !fs.existsSync(path.join(resolvedRoot, file)));
+    if (missing.length > 0) {
+      problems.push(`missing sourceFiles: ${missing.join(', ')}; run "npm run mcp:bundle"`);
+    } else if (computeSourceGraphSha256(resolvedRoot, inputs) !== manifest.sourceGraphSha256) {
+      problems.push('MCP source dependency graph changed after bundling (stale bundle); run "npm run mcp:bundle"');
+    }
   } catch (error) {
-    problems.push(`bundle manifest is unreadable: ${error instanceof Error ? error.message : String(error)}`);
-    return problems;
+    problems.push(`MCP bundle audit failed (missing bundle-manifest.json, unreadable manifest or source): ${String(error)}`);
   }
-
-  if (manifest.schemaVersion !== MCP_BUNDLE_SCHEMA_VERSION) {
-    problems.push(`bundle manifest schema ${String(manifest.schemaVersion)} is not supported`);
-  }
-  if (manifest.entry !== MCP_BUNDLE_SOURCE_ENTRY) {
-    problems.push(`bundle manifest entry is ${String(manifest.entry)}, expected ${MCP_BUNDLE_SOURCE_ENTRY}`);
-  }
-
-  const expected = createMcpBundleManifest({ root: resolvedRoot, outDir });
-  if (manifest.entrySha256 !== expected.entrySha256) {
-    problems.push('MCP source entry changed after bundling (stale bundle); run "npm run mcp:bundle"');
-  }
-  if (manifest.serverSha256 !== expected.serverSha256) {
-    problems.push('server.cjs does not match the manifest (stale or modified bundle); run "npm run mcp:bundle"');
-  }
-  if (manifest.workerSha256 !== expected.workerSha256) {
-    problems.push('ragWorker.cjs does not match the manifest (stale or modified bundle); run "npm run mcp:bundle"');
-  }
-  if (manifest.version !== expected.version) {
-    problems.push(`bundle version ${String(manifest.version)} does not match package.json ${expected.version}`);
-  }
-  if (manifest.toolCount !== expected.toolCount) {
-    problems.push(`bundle exposes ${String(manifest.toolCount)} tools, source exposes ${expected.toolCount}`);
-  }
-
   return problems;
 }
 
@@ -130,10 +242,15 @@ module.exports = {
   MCP_BUNDLE_MANIFEST_FILE,
   MCP_BUNDLE_SCHEMA_VERSION,
   MCP_BUNDLE_SOURCE_ENTRY,
+  MCP_BUNDLE_SOURCE_WORKER_ENTRY,
   MCP_BUNDLE_SERVER_FILE,
   MCP_BUNDLE_WORKER_FILE,
-  createMcpBundleManifest,
+  computeSourceGraphSha256,
+  collectSourceFilesFromMetafiles,
+  buildMcpBundleManifest,
+  createMcpBundleManifest: buildMcpBundleManifest,
   writeMcpBundleManifest,
   readMcpBundleManifest,
   auditMcpBundle,
+  verifyInstalledMcpBundle,
 };

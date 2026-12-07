@@ -6,7 +6,7 @@
  */
 const PROMPT_VERSIONS = Object.freeze({
   qa: 'qa-prompt-v2',
-  summary: 'summary-prompt-v5',
+  summary: 'summary-prompt-v6',
   translation: 'translation-prompt-v2',
   noteDistill: 'note-distill-prompt-v2',
   metadata: 'metadata-prompt-v2',

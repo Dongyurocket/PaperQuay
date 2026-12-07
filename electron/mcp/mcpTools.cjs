@@ -294,8 +294,13 @@ const RAW_TOOLS = [
         },
         pageIndex: {
           type: 'integer',
+          minimum: 0,
           description: '0-based page index to read chunks from a specific page.',
         },
+        pageNumber: { type: 'integer', minimum: 1, description: '1-based page number, mutually exclusive with pageIndex and page ranges.' },
+        pageStart: { type: 'integer', minimum: 1, description: 'Inclusive 1-based range start, defaults to pageEnd. Maximum span 20 pages.' },
+        pageEnd: { type: 'integer', minimum: 1, description: 'Inclusive 1-based range end, defaults to pageStart.' },
+        offset: { type: 'integer', minimum: 0, default: 0, description: 'Matched chunk offset for pagination.' },
         sourceType: {
           type: 'string',
           enum: ['auto', 'mineru-markdown', 'pdf-text', 'all'],
@@ -683,8 +688,10 @@ const RAW_TOOLS = [
       properties: {
         paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
         blockId: { type: 'string', description: 'MinerU block ID, e.g. page-3-block-2.' },
+        pageNumber: { type: 'integer', minimum: 1, description: '1-based alias for pageIndex. Both must identify the same page when supplied together.' },
         pageIndex: {
           type: 'integer',
+          minimum: 0,
           description: '0-based page fallback: return the first figure/table on this page when blockId is omitted.',
         },
       },
@@ -724,6 +731,9 @@ const RAW_TOOLS = [
       type: 'object',
       properties: {
         paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
+        outlineLimit: { type: 'integer', minimum: 1, maximum: 200, default: 30, description: 'Maximum outline sections to include.' },
+        outlineMaxDepth: { type: 'integer', minimum: 1, maximum: 6, default: 2, description: 'Maximum outline heading depth.' },
+        includeAiSummary: { type: 'boolean', default: true, description: 'Include the AI-derived navigation summary.' },
         includeOutline: {
           type: 'boolean',
           description: 'Include the section outline (MinerU headings, RAG section paths as fallback).',
@@ -1161,6 +1171,21 @@ function applySchemaDefaults(name, args) {
   return normalized || source;
 }
 
+/** @param {unknown} value @returns {value is Record<string, any>} */
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object'
+    && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+}
+
+/** @param {string} toolName @param {unknown} args @returns {string[]} */
+function detectUnknownArguments(toolName, args) {
+  if (!isPlainObject(args)) return [];
+  const tool = TOOLS.find((item) => item.name === toolName);
+  if (!tool) return [];
+  const properties = tool.inputSchema?.properties ?? {};
+  return Object.keys(args).filter((key) => !Object.prototype.hasOwnProperty.call(properties, key));
+}
+
 async function handleToolCall(service, name, args) {
   const handlers = createToolHandlers(service);
   const handler = handlers[name];
@@ -1239,7 +1264,13 @@ async function handleMessage({
         }
 
         try {
-          const data = await handleToolCall(service, name, toolArgs || {});
+          let data = await handleToolCall(service, name, toolArgs || {});
+          const unknownKeys = detectUnknownArguments(name, toolArgs);
+          if (name !== 'update_paper' && unknownKeys.length > 0 && isPlainObject(data)) {
+            const warning = `Ignored unsupported parameter(s): ${unknownKeys.join(', ')}. Check tools/list for supported arguments.`;
+            data = { ...data, ignoredParameters: unknownKeys, warning: data.warning ? `${data.warning} ${warning}` : warning };
+            console.error(`[paperquay-mcp] ${name}: ${warning}`);
+          }
           if (name === 'read_paper_figure' && data && typeof data === 'object' && data.base64) {
             const { base64, mimeType, ...metadata } = data;
             sendResult(id, {
@@ -1301,6 +1332,7 @@ module.exports = {
   TOOLS,
   createToolHandlers,
   applySchemaDefaults,
+  detectUnknownArguments,
   handleToolCall,
   handleMessage,
 };

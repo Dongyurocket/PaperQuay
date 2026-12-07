@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { joinPdfTextItems, normalizePdfPageText } from '../src/services/summarySource.ts';
 import {
   PAGE_DECORATION_BLOCK_TYPES, isPageDecorationBlockType,
   normalizeDisplayTypography, foldMathAlphanumerics, normalizeTextForSearch,
@@ -26,6 +27,50 @@ test('search folding is restricted to mathematical alphanumerics and cleans nois
   assert.equal(foldMathAlphanumerics('𝐶𝐿 𝑅𝑒𝑐 𝜌𝛼 ℎℝℕℤℂℚℙℓℏ ²³½™'), 'CL Rec ρα hRNZCQPlħ ²³½™');
   assert.equal(normalizeTextForSearch('$𝐶ﬁ\u200B\u00AD\x01$ `ﬂ` ²½™'), '$Cfi$ `fl` ²½™');
   assert.equal(normalizeDisplayTypography('𝐶𝐿 𝜌'), '𝐶𝐿 𝜌');
+});
+
+test('LaTeX environments protect nested content and require matching environment names', () => {
+  const spans = [
+    String.raw`\begin{equation}ﬁ\u00AD \begin{aligned}aero-
+dynamics & ﬂ\end{aligned}\end{equation}`,
+    String.raw`\begin{aligned}ﬁ\begin{aligned}ﬂ\end{aligned}ﬀ\end{aligned}`,
+    String.raw`\begin{equation}ﬁ\end{aligned}ﬂ\end{equation}`,
+    '$a - b$', String.raw`$$\text{eff}$$`,
+    '`ﬁ aero-\ndynamics`', '```latex\nﬂ eV-\nTOL\n```',
+  ];
+  for (const span of spans) {
+    const input = `ﬁ ${span} aero-\ndynamics`;
+    assert.equal(normalizeDisplayTypography(input), `fi ${span} aero-\ndynamics`);
+    assert.equal(dehyphenateLineBreaks(input), `fi ${span} aerodynamics`);
+  }
+  assert.equal(normalizeDisplayTypography(String.raw`\begin{equation}ﬁ\end{aligned}`),
+    String.raw`\begin{equation}fi\end{aligned}`);
+  assert.equal(normalizeDisplayTypography(String.raw`\\begin{equation}ﬁ\end{equation}`),
+    String.raw`\\begin{equation}fi\end{equation}`);
+});
+
+test('line-break normalization joins controlled acronyms and preserves compound hyphens', () => {
+  for (const [input, expected] of [
+    ['eV-\nTOL', 'eVTOL'], ['iP-\r\n  ADS', 'iPADS'], ['uA-\nV', 'uA-\nV'],
+    ['multi-\nGPU', 'multi-GPU'], ['non-\nASCII', 'non-ASCII'],
+    ['non-\nUTF', 'non-UTF'], ['sub-\nGHz', 'sub-GHz'], ['high-\nSNR', 'high-SNR'],
+    ['well-\nknown', 'well-known'], ['tilt-\nrotor', 'tilt-rotor'], ['re-\nentry', 're-entry'],
+    ['aero-\nstructural', 'aero-structural'], ['medium-\nsize', 'medium-size'],
+    ['Multi-\nfidelity', 'Multi-fidelity'], ['aero-\ndynamics', 'aerodynamics'],
+    ['slip-\nstream', 'slipstream'], ['approxi-\nmation', 'approximation'],
+    ['tilt-rotor well-known eV-scale multi-GPU', 'tilt-rotor well-known eV-scale multi-GPU'],
+    ['ﬁ ﬂ ﬀ ﬃ ﬄ ﬅ ﬆ a\u00AD\u200B\u200C\u200D\uFEFF\u2060\x01b', 'fi fl ff ffi ffl st st ab'],
+  ]) assert.equal(dehyphenateLineBreaks(input), expected);
+});
+
+test('PDF text-item EOL boundaries survive joining until dehyphenation', () => {
+  const joined = joinPdfTextItems([
+    { str: 'eV-', hasEOL: true }, { str: 'TOL aero-', hasEOL: true },
+    { str: 'dynamics multi-' }, { str: '', hasEOL: true },
+    { type: 'beginMarkedContent' }, { str: 'GPU ﬁ\u00AD\u200B\x01' },
+  ]);
+  assert.equal(joined, 'eV-\nTOL aero-\ndynamics multi-\nGPU ﬁ\u00AD\u200B\x01');
+  assert.equal(normalizePdfPageText(joined), 'eVTOL aerodynamics multi-GPU fi');
 });
 
 test('conservative joins preserve compound prefixes and join ordinary and soft hyphen breaks', () => {

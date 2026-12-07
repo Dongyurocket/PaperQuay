@@ -12,6 +12,7 @@ const {
   TOOLS,
   createToolHandlers,
   handleToolCall,
+  detectUnknownArguments,
   handleMessage,
 } = require('../electron/mcp/mcpTools.cjs');
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
@@ -466,4 +467,68 @@ test('search_notes honors PAPERQUAY_MCP_EMBEDDING=off case-insensitively with wh
     else process.env.PAPERQUAY_MCP_EMBEDDING = previous;
     cleanupDir(dataDir);
   }
+});
+
+
+test('unknown arguments are detected only on plain objects', () => {
+  assert.deepEqual(detectUnknownArguments('get_paper_outline', { paperId: 'p1', typo: true }), ['typo']);
+  for (const value of [null, [], 'oops', new Date()]) {
+    assert.deepEqual(detectUnknownArguments('get_paper_outline', value), []);
+  }
+  assert.deepEqual(detectUnknownArguments('get_paper_brief', { outlineLimit: 200, outlineMaxDepth: 3, includeAiSummary: false }), []);
+});
+
+test('tools/call warns on ignored parameters and preserves existing warnings and service data', async () => {
+  for (const existing of [undefined, 'Existing retrieval warning.']) {
+    const original = { ok: true, ...(existing ? { warning: existing } : {}) };
+    const { service } = createFakeService({ getPaperOutline: () => original });
+    const response = await callMessage(service, { id: 1, method: 'tools/call', params: {
+      name: 'get_paper_outline', arguments: { paperId: 'p1', outlineLimit: 200, typo: true },
+    } });
+    const result = response.results[0].result;
+    assert.equal(result.isError, false);
+    const data = JSON.parse(result.content[0].text);
+    assert.equal(data.ok, true);
+    assert.deepEqual(data.ignoredParameters, ['outlineLimit', 'typo']);
+    const notice = 'Ignored unsupported parameter(s): outlineLimit, typo. Check tools/list for supported arguments.';
+    assert.equal(data.warning, existing ? `${existing} ${notice}` : notice);
+    assert.deepEqual(original, { ok: true, ...(existing ? { warning: existing } : {}) });
+  }
+});
+
+test('ignored parameter warnings preserve figure image transport and skip non-object data', async () => {
+  const { service } = createFakeService({ readPaperFigure: () => ({ found: true, base64: 'AAAA', warning: 'Asset warning.' }) });
+  const response = await callMessage(service, { id: 1, method: 'tools/call', params: {
+    name: 'read_paper_figure', arguments: { paperId: 'p1', typo: 1 },
+  } });
+  assert.equal(response.results[0].result.content[1].type, 'image');
+  const data = JSON.parse(response.results[0].result.content[0].text);
+  assert.deepEqual(data.ignoredParameters, ['typo']);
+  assert.match(data.warning, /^Asset warning[.] Ignored/);
+  for (const value of [null, [], 'value']) {
+    const fake = createFakeService({ getPaperOutline: () => value });
+    const response = await callMessage(fake.service, { id: 2, method: 'tools/call', params: {
+      name: 'get_paper_outline', arguments: { typo: true },
+    } });
+    assert.deepEqual(JSON.parse(response.results[0].result.content[0].text), value);
+  }
+});
+
+test('update_paper still rejects unknown fields through tools/call', async () => {
+  const dataDir = setupLibraryFixture();
+  try {
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    assert.throws(() => service.updatePaper({ paperId: 'paper-1', title: 'Changed', typo: true }), /unknown|unsupported/i);
+    const response = await callMessage(service, { id: 1, method: 'tools/call', params: {
+      name: 'update_paper', arguments: { paperId: 'paper-1', title: 'Changed', typo: true },
+    } });
+    assert.equal(response.results[0].result.isError, true);
+    assert.match(response.results[0].result.content[0].text, /unknown|unsupported/i);
+    const db = new DatabaseSync(path.join(dataDir, 'paperquay-library.sqlite'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT title FROM papers WHERE id = ?').get('paper-1').title, 'Attention Is All You Need');
+    } finally {
+      db.close();
+    }
+  } finally { cleanupDir(dataDir); }
 });

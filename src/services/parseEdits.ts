@@ -1,6 +1,7 @@
 import type { MineruBlockBase, PositionedMineruBlock } from '../types/reader';
 import { extractTableHtmlFromMineruBlock, extractTextFromMineruBlock } from './mineru.ts';
 import type { MineruOutlineIndexItem } from '../features/reader/mineruSegments.ts';
+import { computeBlockFingerprintFromParts } from '../shared/parseEditFingerprint.cjs';
 
 /**
  * 解析结果手动编辑（Parse Edits）。
@@ -50,19 +51,6 @@ export interface AppliedMineruBlockEdits {
   textOverrides: Record<string, string>;
 }
 
-function fnv1a64Hex(input: string): string {
-  let hash = 0xcbf29ce484222325n;
-  const prime = 0x100000001b3n;
-  const mask = 0xffffffffffffffffn;
-
-  for (let index = 0; index < input.length; index += 1) {
-    hash ^= BigInt(input.charCodeAt(index));
-    hash = (hash * prime) & mask;
-  }
-
-  return hash.toString(16).padStart(16, '0');
-}
-
 function readRawBlockText(block: MineruBlockBase): string {
   if (!block.textOverride) {
     return extractTextFromMineruBlock(block as PositionedMineruBlock);
@@ -78,7 +66,7 @@ export function computeMineruBlockFingerprint(block: MineruBlockBase): string {
     ? extractTableHtmlFromMineruBlock(block as PositionedMineruBlock) ?? ''
     : '';
 
-  return fnv1a64Hex([block.type, readRawBlockText(block).trim(), tableHtml.trim()].join('\u0000'));
+  return computeBlockFingerprintFromParts(block.type, readRawBlockText(block), tableHtml);
 }
 
 export function isMineruParseEditBlockId(value: string): boolean {

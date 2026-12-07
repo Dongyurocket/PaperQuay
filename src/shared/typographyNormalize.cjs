@@ -24,6 +24,29 @@ function transformProse(text, transform) {
   let start = 0;
   let index = 0;
   while (index < text.length) {
+    const environment = !isEscaped(text, index) && text[index] === '\\'
+      ? text.slice(index).match(/^\\begin\{([^{}]+)\}/)
+      : null;
+    if (environment) {
+      const tokens = /\\(begin|end)\{([^{}]+)\}/g;
+      tokens.lastIndex = index + environment[0].length;
+      let depth = 1;
+      let token;
+      while ((token = tokens.exec(text)) !== null) {
+        if (token[2] !== environment[1] || isEscaped(text, token.index)) continue;
+        depth += token[1] === 'begin' ? 1 : -1;
+        if (depth === 0) break;
+      }
+      if (depth === 0) {
+        output += transform(text.slice(start, index));
+        output += text.slice(index, tokens.lastIndex);
+        index = tokens.lastIndex;
+        start = index;
+      } else {
+        index += environment[0].length;
+      }
+      continue;
+    }
     let delimiter = '';
     let closing = '';
     if (!isEscaped(text, index)) {
@@ -133,8 +156,14 @@ function joinHyphenatedBreak(left, right) {
 function dehyphenateLineBreaks(text) {
   return transformProse(text, (prose) => {
     const expanded = prose.replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (ch) => LIGATURES[ch]);
-    return cleanTypography(expanded.replace(/\b([A-Za-z]{2,})(-\u00AD?|\u00AD)[ \t]*\r?\n[ \t]*([a-z]{2,})\b/g,
-      (_full, left, hyphen, right) => joinHyphenatedBreak(left + hyphen, right)));
+    const joined = expanded.replace(/\b([A-Za-z]{2,})(-\u00AD?|\u00AD)[ \t]*\r?\n[ \t]*([a-z]{2,})\b/g,
+      (_full, left, hyphen, right) => joinHyphenatedBreak(left + hyphen, right));
+    return cleanTypography(joined.replace(/\b([A-Za-z]{2,})-[ \t]*\r?\n[ \t]*([A-Z][A-Za-z]*)\b/g,
+      (full, left, right) => {
+        if (isCompoundHyphenPrefix(left)) return `${left}-${right}`;
+        return /^[a-z]{1,2}[A-Z]+$/.test(left) && /^[A-Z]{2,}/.test(right)
+          ? left + right : full;
+      }));
   });
 }
 

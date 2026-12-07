@@ -240,6 +240,7 @@ function buildPaperSummaryPrompt(options = {}) {
     'Keep JSON object keys exactly as: originalTitle, title, overview, background, researchProblem, approach, experimentSetup, keyFindings, conclusions, limitations, takeaways, keywords.',
     'Do NOT include an "abstract" field.',
     'Field depth and evidence requirements:',
+    'If the paper contains internal numerical discrepancies or differing definitions across sections, tables, or figures (e.g. prose vs. table values), report both values with their context/location instead of silently reconciling them into a single figure.',
     '- originalTitle: verbatim original title of the paper in its source language (do not translate).',
     `- title: localized paper title in ${outputLanguage} (may equal originalTitle if already in ${outputLanguage}).`,
     '- overview: concise executive synthesis of the core problem, proposed solution, and primary contributions.',

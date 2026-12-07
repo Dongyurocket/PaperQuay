@@ -47,6 +47,7 @@
     "electron/preload.cjs",
     "electron/shared/zoteroDomain.cjs",
     "src/shared/blockReparseSanitizer.cjs",
+    "src/shared/parseEditFingerprint.cjs",
     "src/shared/typographyNormalize.cjs",
     "src/shared/graphCommunities.cjs",
     "src/shared/mineruCachePaths.cjs",

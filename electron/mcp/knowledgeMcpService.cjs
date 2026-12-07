@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { parseEditFilePath, sanitizeParseEdits } = require('../backend/parseEditCommands.cjs');
+const { computeBlockFingerprintFromParts } = require('../../src/shared/parseEditFingerprint.cjs');
 const { sanitizeHeadingTextLite } = require('../../src/shared/typographyNormalize.cjs');
 const sqliteVec = require('sqlite-vec');
 const { DatabaseSync } = require('../backend/nodeSqlite.cjs');
@@ -583,7 +584,24 @@ function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, maxDept
         const isHeading = block.type === 'title' || (block.type === 'text' && level !== null);
         if (!isHeading) return;
         const blockId = `page-${pageIndex + 1}-block-${blockIndex + 1}`;
-        const edit = edits[blockId];
+        let edit = edits[blockId];
+        const rawHeadingText = blockHeadingText(block);
+        if (edit && /^[0-9a-f]{16}$/i.test(edit.hash)) {
+          const candidates = [rawHeadingText, sanitizeHeadingTextLite(rawHeadingText)];
+          const spans = block.content?.title_content;
+          if (Array.isArray(spans)) {
+            const inlineSpans = spans.map((item) => typeof item === 'string'
+              ? item : item?.type === 'equation_inline' ? `$${item.content}$` : item?.content)
+              .filter((item) => typeof item === 'string');
+            for (const separator of ['', ' ']) {
+              const blockHeadingTextWithInlineMath = inlineSpans.join(separator).trim();
+              candidates.push(blockHeadingTextWithInlineMath, sanitizeHeadingTextLite(blockHeadingTextWithInlineMath));
+            }
+          }
+          if (!candidates.some((text) => computeBlockFingerprintFromParts(block.type, text, '') === edit.hash.toLowerCase())) {
+            edit = undefined;
+          }
+        }
         if (edit?.deleted) return;
         const override = typeof edit?.text === 'string' ? edit.text.trim() : '';
         const title = override
@@ -596,6 +614,7 @@ function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, maxDept
           level: effectiveLevel,
           title: title.slice(0, 300),
           pageIndex,
+          pageNumber: pageIndex !== null && pageIndex !== undefined ? pageIndex + 1 : null,
           blockId,
           ...(nested ? { nested: true } : {}),
         });
@@ -1228,7 +1247,8 @@ class PaperQuayKnowledgeService {
               level: Math.max(1, parts.length),
               title: parts[parts.length - 1] || pathValue,
               sectionPath: pathValue,
-              pageIndex: row.pageIndex === null ? null : Number(row.pageIndex),
+              pageIndex: row.pageIndex == null ? null : Number(row.pageIndex),
+              pageNumber: row.pageIndex == null ? null : Number(row.pageIndex) + 1,
               chunkCount: Number(row.chunkCount) || 0,
             };
           }).filter((section) => section.level <= depth);
@@ -1827,7 +1847,8 @@ class PaperQuayKnowledgeService {
           noteId: row.id,
           type: row.type,
           title: row.title || null,
-          pageNumber: row.pageNumber === null ? null : Number(row.pageNumber),
+          pageNumber: row.pageNumber == null ? null : Number(row.pageNumber),
+          pageIndex: row.pageNumber == null ? null : Number(row.pageNumber) - 1,
           excerpt: row.excerpt || null,
           comment: row.contentText || row.content || '',
           color: row.highlightColor || null,
@@ -1852,6 +1873,9 @@ class PaperQuayKnowledgeService {
   getPaperBrief({
     paperId = '',
     includeOutline = true,
+    outlineLimit = 30,
+    outlineMaxDepth = 2,
+    includeAiSummary = true,
     includeAnnotations = true,
     annotationLimit = 5,
     referenceLimit = 10,
@@ -1892,8 +1916,9 @@ class PaperQuayKnowledgeService {
     const annotations = includeAnnotations
       ? this.listAnnotations({ paperId: id, limit: boundedInt(annotationLimit, 5, 1, 20) })
       : null;
+    const safeOutlineLimit = boundedInt(outlineLimit, 30, 1, 200);
     const outline = includeOutline
-      ? this.getPaperOutline({ paperId: id, maxDepth: 2 })
+      ? this.getPaperOutline({ paperId: id, maxDepth: boundedInt(outlineMaxDepth, 2, 1, 6) })
       : null;
 
     return {
@@ -1910,14 +1935,20 @@ class PaperQuayKnowledgeService {
         tags: details.tags,
         categoryIds: details.categoryIds,
         ragEnabled: details.ragEnabled,
-        aiSummary: details.aiSummary,
+        aiSummary: includeAiSummary ? details.aiSummary : null,
         userNote: details.userNote,
         updatedAt: details.updatedAt,
+      },
+      aiSummaryMeta: {
+        generatedByAi: true,
+        charCount: typeof details.aiSummary === 'string' ? details.aiSummary.length : 0,
+        included: Boolean(includeAiSummary),
+        notice: 'AI-derived navigation summary; verify exact numbers and claims against source pages/figures.',
       },
       attachments: details.attachments,
       knowledgeBase: index,
       notes: notesStats,
-      ...(outline ? { outline: { source: outline.source, total: outline.total, sections: outline.sections.slice(0, 30) } } : {}),
+      ...(outline ? { outline: { source: outline.source, total: outline.total, sections: outline.sections.slice(0, safeOutlineLimit), truncated: outline.total > safeOutlineLimit, returned: outline.sections.slice(0, safeOutlineLimit).length } } : {}),
       ...(annotations ? { annotations: { total: annotations.total, items: annotations.annotations } } : {}),
       references: { total: references.total, items: references.references },
     };
@@ -2336,14 +2367,31 @@ class PaperQuayKnowledgeService {
     }
   }
 
-  readPaperContent({ paperId, pageIndex = null, limit = 20, sourceType = 'auto' } = {}) {
+  readPaperContent({ paperId, pageIndex = null, pageNumber = null, pageStart = null, pageEnd = null, offset = 0, limit = 20, sourceType = 'auto' } = {}) {
     const id = cleanString(paperId);
     if (!id) throw new Error('paperId is required');
 
     if (!['auto', 'mineru-markdown', 'pdf-text', 'all'].includes(sourceType)) throw new Error(`Invalid sourceType: ${sourceType}`);
 
+    const hasPageIndex = pageIndex !== null && pageIndex !== undefined;
+    const hasPageNumber = pageNumber !== null && pageNumber !== undefined;
+    const hasRange = pageStart != null || pageEnd != null;
+    if (hasPageIndex && hasPageNumber) throw new Error('pageIndex and pageNumber are mutually exclusive');
+    if (hasRange && (hasPageIndex || hasPageNumber)) throw new Error('pageStart/pageEnd are mutually exclusive with pageIndex/pageNumber');
+    for (const [name, value] of Object.entries({ pageIndex, pageNumber, pageStart, pageEnd, offset })) {
+      if (value != null && (!Number.isSafeInteger(value) || value < (name === 'pageIndex' || name === 'offset' ? 0 : 1))) {
+        throw new Error(`${name} must be an integer >= ${name === 'pageIndex' || name === 'offset' ? 0 : 1}`);
+      }
+    }
+    const rangeStart = pageStart ?? pageEnd;
+    const rangeEnd = pageEnd ?? pageStart;
+    if (hasRange && rangeStart > rangeEnd) throw new Error('pageStart must be <= pageEnd');
+    if (hasRange && rangeEnd - rangeStart + 1 > 20) throw new Error('Page range must span at most 20 pages');
+    const wantedPage = hasPageNumber ? pageNumber - 1 : pageIndex;
+    const emptyPaging = { matchedTotal: 0, offset, hasMore: false, nextOffset: null };
+
     if (this.getExcludedPaperIds().has(id)) {
-      return { paperId: id, chunks: [], total: 0 };
+      return { paperId: id, chunks: [], total: 0, ...emptyPaging };
     }
 
     const ragDb = this.getRagDb();
@@ -2351,22 +2399,25 @@ class PaperQuayKnowledgeService {
       return {
         chunks: [],
         total: 0,
+        ...emptyPaging,
         message: `RAG database not found at: ${this.appPaths.ragDatabasePath}`,
       };
     }
 
     try {
-      const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
+      const safeLimit = boundedInt(limit, 20, 1, 100);
+      const blockTypeSelect = getTableColumns(ragDb, 'rag_chunks').has('block_type') ? ', c.block_type' : '';
       const ready = getTableColumns(ragDb, 'rag_indexes').has('status');
       const readyClause = ready ? "AND EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND i.status = 'ready')" : '';
       const sourceSql = ready
         ? "SELECT DISTINCT source_type AS sourceType FROM rag_indexes WHERE document_key = ? AND source_type != 'note' AND status = 'ready' ORDER BY source_type"
         : "SELECT DISTINCT source_type AS sourceType FROM rag_chunks WHERE document_key = ? AND source_type != 'note' ORDER BY source_type";
       const availableSources = ragDb.prepare(sourceSql).all(id).map((row) => row.sourceType);
-      const hasPage = pageIndex !== null && pageIndex !== undefined && pageIndex !== '';
+      const hasPage = hasPageIndex || hasPageNumber;
       const conditions = ["c.document_key = ?", "c.source_type != 'note'"];
       const params = [id];
-      if (hasPage) { conditions.push('c.page_index = ?'); params.push(Number(pageIndex)); }
+      if (hasPage) { conditions.push('c.page_index = ?'); params.push(wantedPage); }
+      if (hasRange) { conditions.push('c.page_index BETWEEN ? AND ?'); params.push(rangeStart - 1, rangeEnd - 1); }
       if (sourceType !== 'all' && sourceType !== 'auto') { conditions.push('c.source_type = ?'); params.push(sourceType); }
       const dual = sourceType === 'auto' && availableSources.includes('mineru-markdown') && availableSources.includes('pdf-text');
       if (dual) {
@@ -2375,12 +2426,17 @@ class PaperQuayKnowledgeService {
         conditions.push('c.source_type = ?'); params.push(availableSources[0]);
       }
       const order = sourceType === 'all' ? 'c.source_type ASC, c.chunk_index ASC' : 'COALESCE(c.page_index, 999999), c.chunk_index';
-      const rows = ragDb.prepare(`SELECT c.chunk_id AS chunkId, c.source_type AS sourceType, c.chunk_index AS chunkIndex, c.page_index AS pageIndex, c.block_id AS blockId, c.text FROM rag_chunks c WHERE ${conditions.join(' AND ')} ${readyClause} ORDER BY ${order} LIMIT ?`).all(...params, safeLimit);
+      const matchedTotal = Number(ragDb.prepare(`SELECT COUNT(*) AS n FROM rag_chunks c WHERE ${conditions.join(' AND ')} ${readyClause}`).get(...params)?.n) || 0;
+      const rows = ragDb.prepare(`SELECT c.chunk_id AS chunkId, c.source_type AS sourceType, c.chunk_index AS chunkIndex, c.page_index AS pageIndex, c.block_id AS blockId, c.text${blockTypeSelect} FROM rag_chunks c WHERE ${conditions.join(' AND ')} ${readyClause} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...params, safeLimit, offset);
       const chunks = rows.map((row) => ({ ...row, pageIndex: row.pageIndex !== null ? Number(row.pageIndex) : null, pageNumber: row.pageIndex !== null ? Number(row.pageIndex) + 1 : null }));
       const fallbackPages = dual ? [...new Set(chunks.filter((row) => row.sourceType === 'pdf-text' && row.pageIndex !== null).map((row) => row.pageIndex + 1))].sort((x, y) => x - y) : [];
       const returnedSources = [...new Set(chunks.map((row) => row.sourceType))];
       const effectiveSource = sourceType === 'all' ? 'all' : sourceType !== 'auto' ? sourceType : returnedSources.length > 1 ? 'mixed' : returnedSources[0] || availableSources[0] || null;
-      return { paperId: id, chunks, total: chunks.length, availableSources, effectiveSource, fallbackUsed: dual && chunks.some((row) => row.sourceType === 'pdf-text'), fallbackPages };
+      const hasMore = offset + chunks.length < matchedTotal;
+      const headingOnly = hasPage && chunks.length > 0 && chunks.every((chunk) =>
+        chunk.block_type === 'title' || /^(?:#{1,6}[^\S\r\n]+[^\r\n]+(?:\r?\n|$))+$/u.test(String(chunk.text).trim()));
+      return { paperId: id, chunks, matchedTotal, offset, hasMore, nextOffset: hasMore ? offset + chunks.length : null,
+        ...(headingOnly ? { pageNotice: 'This page only contains heading chunk(s). Body text may continue from the previous page or begin on the next page.' } : {}), total: chunks.length, availableSources, effectiveSource, fallbackUsed: dual && chunks.some((row) => row.sourceType === 'pdf-text'), fallbackPages };
     } finally {
       ragDb.close();
     }
@@ -3227,16 +3283,18 @@ class PaperQuayKnowledgeService {
   }
 
   /** 按 paperId + blockId 读取 MinerU 图表资产；pageIndex 仅作回退定位。 */
-  readPaperFigure({ paperId = '', blockId = '', pageIndex = null } = {}) {
+  readPaperFigure({ paperId = '', blockId = '', pageIndex = null, pageNumber = null } = {}) {
     const targetId = cleanString(paperId);
     if (!targetId) throw new Error('paperId is required');
     const wantedBlockId = cleanString(blockId);
-    const hasPageIndex = pageIndex !== null && pageIndex !== undefined && pageIndex !== '';
-    const wantedPage = hasPageIndex && Number.isInteger(Number(pageIndex)) && Number(pageIndex) >= 0
-      ? Number(pageIndex)
-      : null;
+    const hasPageIndex = pageIndex !== null && pageIndex !== undefined;
+    const hasPageNumber = pageNumber !== null && pageNumber !== undefined;
+    if (hasPageIndex && (!Number.isSafeInteger(pageIndex) || pageIndex < 0)) throw new Error('pageIndex must be a non-negative integer');
+    if (hasPageNumber && (!Number.isSafeInteger(pageNumber) || pageNumber < 1)) throw new Error('pageNumber must be a positive integer');
+    if (hasPageIndex && hasPageNumber && pageNumber !== pageIndex + 1) throw new Error('pageNumber must equal pageIndex + 1');
+    const wantedPage = hasPageNumber ? pageNumber - 1 : hasPageIndex ? pageIndex : null;
     if (!wantedBlockId && wantedPage === null) {
-      throw new Error('read_paper_figure requires blockId or pageIndex');
+      throw new Error('read_paper_figure requires blockId, pageIndex, or pageNumber');
     }
 
     const details = this.getPaperDetails({ paperId: targetId });
@@ -3256,6 +3314,7 @@ class PaperQuayKnowledgeService {
         paperId: targetId,
         blockId: wantedBlockId || null,
         pageIndex: wantedPage,
+        pageNumber: wantedPage == null ? null : wantedPage + 1,
         found: false,
         reason: 'No matching MinerU block was found in the cached content list.',
         title: details.title,
@@ -3271,6 +3330,7 @@ class PaperQuayKnowledgeService {
       paperTitle: details.title,
       blockId: computedBlockId,
       pageIndex: located.pageIndex,
+      pageNumber: located.pageIndex == null ? null : located.pageIndex + 1,
       type,
       evidenceKind,
       caption,
