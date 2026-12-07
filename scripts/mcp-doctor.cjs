@@ -16,6 +16,8 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const { DatabaseSync } = require(path.join(REPO_ROOT, 'electron/backend/nodeSqlite.cjs'));
 const { TOOLS, SERVER_VERSION } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
 const { resolveAppPaths } = require(path.join(REPO_ROOT, 'electron/mcp/knowledgeMcpService.cjs'));
+const { auditMcpBundle, verifyInstalledMcpBundle } = require(path.join(REPO_ROOT, 'electron/mcpBundleManifest.cjs'));
+const { checkNotesFtsHealth } = require(path.join(REPO_ROOT, 'electron/backend/noteSearch.cjs'));
 const { compareSkills, detectSkillTargets } = require('./sync-skills.cjs');
 
 const PKG = require(path.join(REPO_ROOT, 'package.json'));
@@ -173,26 +175,66 @@ function discoverClientConfigs({ homeDir = os.homedir(), repoRoot = REPO_ROOT, p
 function inspectMcpConfigEntry(label, configPath, entry, { expectedVersion, expectedToolCount }) {
   const issues = [];
   const notes = [];
-  const entryScript = typeof entry.args?.[0] === 'string' ? entry.args[0] : '';
+  const command = String(entry.command || '');
+  const commandBase = path.basename(command).toLowerCase();
+  const args = Array.isArray(entry.args) ? entry.args.map(String) : [];
+  const commandIsCmd = commandBase === 'cmd.exe';
+  const commandIsNode = commandBase === 'node' || commandBase === 'node.exe';
+  const cmdIndex = args.findIndex((arg) => /^\/c$/i.test(arg));
+  const cmdScript = cmdIndex >= 0 ? args[cmdIndex + 1] : '';
+  const directLauncherScript = /paperquay-mcp\.(cmd|sh)$/i.test(command) ? command : '';
+  const entryScript = commandIsCmd && cmdScript
+    ? cmdScript
+    : (typeof args[0] === 'string' ? args[0] : directLauncherScript);
+  const launcherScript = directLauncherScript || (commandIsCmd && cmdScript
+    ? cmdScript
+    : /paperquay-mcp\.cmd$/i.test(entryScript) || /paperquay-mcp\.sh$/i.test(entryScript)
+      ? entryScript
+      : '');
+  const envFreeLauncher = Boolean(
+    /paperquay-mcp\.cmd$/i.test(launcherScript) && commandIsCmd && cmdIndex >= 0
+      || /paperquay-mcp\.(cmd|sh)$/i.test(entryScript)
+      || Boolean(directLauncherScript),
+  );
 
-  if (entry.command && path.isAbsolute(entry.command) && !fs.existsSync(entry.command)) {
-    issues.push(`command missing: ${entry.command}`);
+  if (command && path.isAbsolute(command) && !fs.existsSync(command) && !commandIsCmd) {
+    issues.push(`command missing: ${command}`);
   }
   if (!entryScript) {
     issues.push('args[0] entry script is missing');
-  } else if (!fs.existsSync(entryScript)) {
+  } else if (!envFreeLauncher && !fs.existsSync(entryScript)) {
     issues.push(`entry missing: ${entryScript}`);
   }
 
-  const isInstalledBundle = /paperquay-mcp[\\/]+server\.cjs$/i.test(entryScript);
+  if (commandIsCmd && cmdIndex < 0) issues.push('cmd.exe launcher is missing /c');
+  if (commandIsCmd && cmdIndex >= 0 && !cmdScript) issues.push('cmd.exe launcher is missing its .cmd path');
+  if (commandIsNode && command === 'node') notes.push('hint: use an absolute Node.js >= 22.13 path to avoid fnm/nvm PATH drift');
+  if (/paperquay-mcp\.cmd$/i.test(entryScript) && !commandIsCmd) {
+    notes.push('env-free Windows launcher (cmd.exe /d /c avoids Node 22/24 spawn EINVAL with shell:false)');
+  }
+  if (/paperquay-mcp\.sh$/i.test(entryScript)) notes.push('env-free Unix launcher');
+
+  const serverScript = args.find((arg) => /(?:^|[\\/])server\.cjs$/i.test(arg)) || '';
+  const launcherBundleDir = launcherScript && fs.existsSync(path.join(path.dirname(launcherScript), 'bundle-manifest.json'))
+    ? path.dirname(launcherScript)
+    : '';
+  const isInstalledBundle = Boolean(serverScript) || /paperquay-mcp[\\/]+server\.cjs$/i.test(entryScript) || Boolean(launcherBundleDir);
+  const bundleDir = isInstalledBundle ? (path.dirname(serverScript || entryScript) || launcherBundleDir) : '';
   if (isInstalledBundle) {
-    if (String(entry.env?.ELECTRON_RUN_AS_NODE || '') !== '1' && !/node(\.exe)?$/i.test(path.basename(entry.command || ''))) {
+    if (!envFreeLauncher && String(entry.env?.ELECTRON_RUN_AS_NODE || '') !== '1' && !commandIsNode) {
       issues.push('installed bundle entry is missing ELECTRON_RUN_AS_NODE=1');
     }
-    const manifestPath = path.join(path.dirname(entryScript), 'bundle-manifest.json');
+    const manifestPath = path.join(bundleDir || path.dirname(entryScript), 'bundle-manifest.json');
     const manifest = readJsonSafe(manifestPath);
     if (manifest && manifest.version) {
       notes.push(`installed bundle v${manifest.version}/${manifest.toolCount ?? '?'} tools`);
+      if (manifest.version !== expectedVersion) {
+        issues.push(`installed bundle version lags behind repo (installed v${manifest.version} vs repo v${expectedVersion})`);
+      }
+      if (manifest.schemaVersion === 2 && bundleDir) {
+        const integrityProblems = verifyInstalledMcpBundle({ bundleDir });
+        if (integrityProblems.length > 0) issues.push(`bundle integrity corruption: ${integrityProblems.join(', ')}`);
+      }
     }
   } else if (entryScript) {
     notes.push('source entry');
@@ -208,9 +250,61 @@ function inspectMcpConfigEntry(label, configPath, entry, { expectedVersion, expe
 
   const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
   if (issues.length > 0) {
-    return { level: 'WARN', name: `MCP config (${label})`, detail: `${configPath}${suffix} · ${issues.join('; ')}` };
+    const integrityFailure = issues.some((issue) => issue.startsWith('bundle integrity corruption:'));
+    return { level: integrityFailure ? 'FAIL' : 'WARN', name: `MCP config (${label})`, detail: `${configPath}${suffix} · ${issues.join('; ')}` };
   }
   return { level: 'PASS', name: `MCP config (${label})`, detail: `${configPath}${suffix}` };
+}
+
+function checkRepoMcpBundle(root = REPO_ROOT) {
+  const bundleDir = path.join(root, 'packaging', 'mcp');
+  if (!fs.existsSync(bundleDir)) return null;
+  const problems = auditMcpBundle({ root });
+  return {
+    level: problems.length > 0 ? 'WARN' : 'PASS',
+    name: 'Repo MCP bundle',
+    detail: problems.length > 0
+      ? `stale/invalid (${problems.join('; ')}); run npm run mcp:bundle`
+      : `${bundleDir} is consistent`,
+  };
+}
+
+function checkDocsVersionHeader(root = REPO_ROOT, version = PKG.version) {
+  const docPath = path.join(root, 'docs', 'MCP_AGENT_INTEGRATION.md');
+  try {
+    const doc = fs.readFileSync(docPath, 'utf8');
+    const match = doc.match(/适用版本：v([^\s。]+)/);
+    if (!match) return { level: 'WARN', name: 'Docs version header', detail: 'docs/MCP_AGENT_INTEGRATION.md has no 适用版本 header' };
+    return {
+      level: match[1] === version ? 'PASS' : 'WARN',
+      name: 'Docs version header',
+      detail: match[1] === version ? `v${version}` : `docs v${match[1]} vs package.json v${version}`,
+    };
+  } catch {
+    return { level: 'WARN', name: 'Docs version header', detail: 'docs/MCP_AGENT_INTEGRATION.md not found or unreadable' };
+  }
+}
+
+function checkNotesFtsIndex(dataDir) {
+  const notesDbPath = path.join(dataDir, 'paperquay-notes.sqlite');
+  if (!fs.existsSync(notesDbPath)) return { level: 'WARN', name: 'Notes FTS index', detail: `${notesDbPath} not found` };
+  let db;
+  try {
+    db = new DatabaseSync(notesDbPath, { readOnly: true, timeout: 5000 });
+    const health = checkNotesFtsHealth(db);
+    if (health.stale) {
+      return {
+        level: 'WARN',
+        name: 'Notes FTS index',
+        detail: `stale (indexed ${health.ftsCount} / live ${health.liveCount} / missing ${health.missingCount}); open PaperQuay desktop app to auto-rebuild`,
+      };
+    }
+    return { level: 'PASS', name: 'Notes FTS index', detail: `healthy (indexed ${health.ftsCount} / live ${health.liveCount} / missing ${health.missingCount})` };
+  } catch (error) {
+    return { level: 'WARN', name: 'Notes FTS index', detail: `unreadable: ${error.message}` };
+  } finally {
+    try { db?.close(); } catch {}
+  }
 }
 
 function main() {
@@ -246,6 +340,11 @@ function main() {
     );
   }
 
+  const repoBundleCheck = checkRepoMcpBundle(REPO_ROOT);
+  if (repoBundleCheck) add(checks, repoBundleCheck.level, repoBundleCheck.name, repoBundleCheck.detail);
+  const docsVersionCheck = checkDocsVersionHeader(REPO_ROOT, PKG.version);
+  add(checks, docsVersionCheck.level, docsVersionCheck.name, docsVersionCheck.detail);
+
   const paths = resolveAppPaths();
   const libraryCount = countRows(paths.libraryDatabasePath, 'SELECT COUNT(*) FROM papers');
   const ragReady = countRows(
@@ -261,6 +360,8 @@ function main() {
       ? `${paths.dataDir} (library database not found; set --data-dir or PAPERQUAY_DATA_DIR)`
       : `${paths.dataDir} · papers ${libraryCount} · ready indexes ${ragReady ?? 'n/a'} · notes ${noteCount ?? 'n/a'}`,
   );
+  const notesFtsCheck = checkNotesFtsIndex(paths.dataDir);
+  add(checks, notesFtsCheck.level, notesFtsCheck.name, notesFtsCheck.detail);
 
   const skillTargets = detectSkillTargets();
   for (const skillsTarget of skillTargets) {
@@ -333,6 +434,9 @@ function main() {
 if (require.main === module) main();
 
 module.exports = {
+  checkDocsVersionHeader,
+  checkNotesFtsIndex,
+  checkRepoMcpBundle,
   discoverClientConfigs,
   inspectMcpConfigEntry,
   parseCodexPaperQuayEntry,

@@ -199,6 +199,23 @@ test('mcp-doctor parses Proma, mcpServers JSON, and Codex TOML entries and flags
     });
     assert.equal(missingEnv.level, 'WARN');
     assert.match(missingEnv.detail, /ELECTRON_RUN_AS_NODE=1/);
+
+    const windowsLauncher = inspectMcpConfigEntry('Windows launcher', mcpServersPath, {
+      command: 'cmd.exe',
+      args: ['/d', '/c', path.join(tmpRoot, 'paperquay-mcp.cmd')],
+      env: {},
+    }, { expectedVersion: '0.5.1', expectedToolCount: 35 });
+    assert.equal(windowsLauncher.level, 'PASS');
+    assert.doesNotMatch(windowsLauncher.detail, /missing ELECTRON_RUN_AS_NODE/);
+
+    const unixLauncherPath = path.join(tmpRoot, 'paperquay-mcp.sh');
+    writeFileSync(unixLauncherPath, '#!/bin/sh\n');
+    const unixLauncher = inspectMcpConfigEntry('Unix launcher', unixLauncherPath, {
+      command: unixLauncherPath,
+      args: [unixLauncherPath],
+      env: {},
+    }, { expectedVersion: '0.5.1', expectedToolCount: 35 });
+    assert.equal(unixLauncher.level, 'PASS');
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
   }

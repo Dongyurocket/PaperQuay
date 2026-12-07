@@ -1,7 +1,8 @@
 # PaperQuay MCP 检索准确度、文本质量与零摩擦接入修复计划
 
-- 日期：2026-12-04（2026-12-04 按 `v0.5.2` 修订；**2026-12-07 按 `v0.5.5` / `4caddff` 基线对齐**）
-- 状态：**实施中（D1–D5 全部采用推荐方案；2026-12-07 已对齐 `4caddff`，按 Batch 1–3 独立分支串行推进并 FF 合并 `main`）**
+- 日期：2026-12-04（2026-12-04 按 `v0.5.2` 修订；**2026-12-07 按 `v0.5.5` / `4caddff` 基线对齐并实施完成**）
+- 状态：**代码已实施（Batch 1–3 与 F11 全部落地并 FF 合并本地 `main`，未推送；`lint` / `build` / `mcp:bundle` / `test` / `mcp:doctor` 全绿；待执行 `npm run skills:sync`、Windows 打包实机验收与发版确认）**
+- 变更记录：[2026-12-07 MCP 检索准确度、文本规范化与零摩擦接入修复落地](../changes/2026-12-07-mcp-retrieval-fidelity-and-integration-remediation.md)
 - 代码基线：`main` `4caddff`（`v0.5.5` + 识别清洗优化 Batch 1–4；原复盘基于 `a34f932` / `v0.5.1` 及 `0ea9162` / `v0.5.2`）
 - 关联文档（新增）：
   - [2026-12-07 识别结果规则清洗与正则化优化落地](../changes/2026-12-07-recognition-cleaning-and-normalization-optimization.md)（`4caddff`，已落地 `src/shared/typographyNormalize.cjs`、`summarySource.ts` `hasEOL` 几何拼接与 `rag_chunks_fts` 对称归一）

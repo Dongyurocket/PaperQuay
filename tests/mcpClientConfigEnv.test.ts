@@ -36,6 +36,10 @@ test('AppImage snippets prefer the stable APPIMAGE path', () => {
     systemNodeVersion: '22.18.0',
     installedEntry: stableEntry,
   });
+  assert.deepEqual(config.envFreeLauncher, {
+    supported: false, reason: 'appimage', command: '', args: [], launcherPath: '', exists: false,
+  });
+  assert.equal(config.envFreeSnippets, undefined);
   assert.equal(config.command, appImage);
   assert.equal(config.launchCommand, appImage);
   assert.equal(config.entry, stableEntry);
@@ -47,6 +51,26 @@ test('AppImage snippets prefer the stable APPIMAGE path', () => {
   assert.equal(snippet.mcpServers.paperquay.command, appImage);
   assert.doesNotMatch(config.snippets.codex, /\.mount_/);
   assert.match(config.snippets.codex, /mcp-runtime/);
+});
+
+test('development env-free launch resolves a detected absolute Node path', () => {
+  const root = path.join(tmpdir(), `paperquay-mcp-dev-node-${process.pid}-${Math.random().toString(16).slice(2)}`);
+  const entry = path.join(root, 'bin', 'paperquay-mcp.cjs');
+  mkdirSync(path.dirname(entry), { recursive: true });
+  writeFileSync(entry, '// source');
+  const systemNodePath = { path: path.join(root, 'node'), version: 'v22.13.0' };
+  try {
+    const config = buildMcpClientConfig({
+      isPackaged: false, appPath: root, env: {}, systemNodeVersion: '22.13.0', systemNodePath,
+    });
+    assert.equal(config.command, systemNodePath.path);
+    assert.equal(config.envFreeLauncher.mode, 'node-direct');
+    assert.equal(config.envFreeLauncher.command, systemNodePath.path);
+    assert.equal(config.envFreeLauncher.systemNodePath, systemNodePath.path);
+    assert.equal(JSON.parse(config.envFreeSnippets.claude).mcpServers.paperquay.env, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('AppImage snippets fall back to APPDIR plus the executable name', () => {

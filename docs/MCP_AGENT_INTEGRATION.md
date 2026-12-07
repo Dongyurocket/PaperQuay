@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.5.1。更新日期：2026-12-03。
+> 适用版本：v0.5.5。更新日期：2026-12-07。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
 
@@ -23,17 +23,17 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | :--- | :--- | :--- | :--- |
 | `search_papers` | 检索文献元数据 | `query`、`tag`、`categoryId`（非系统分类含后代）、`author`、`yearFrom`/`yearTo`、`ragEnabled`、`sort`、`limit`（默认 10，上限 50）、`offset` | 文献列表，含 `ragEnabled`；另含 `matchedTotal`、`offset`、`hasMore` |
 | `get_library_overview` | 文库家底汇总 | `includeTags`、`recentLimit`、`topCategories` | 文献/收藏/未分类/附件数量、分类分布、最近入库、RAG 就绪与失败数、笔记统计、可选热门标签 |
-| `get_paper_brief` | 单篇精读上下文（复合） | `paperId`、`includeOutline`、`includeAnnotations`、`annotationLimit`、`referenceLimit` | 元数据摘要、附件与翻译版状态、索引状态、大纲前 30 节、最近批注、笔记统计、参考文献 |
-| `get_paper_outline` | 章节大纲 | `paperId`、`maxDepth`（默认 3） | 标题层级、页码、`blockId`；无 MinerU 标题时回退 RAG `section_path` |
+| `get_paper_brief` | 单篇精读上下文 | `paperId`、`includeOutline`、`outlineLimit`（1–200，默认 30）、`outlineMaxDepth`（1–6，默认 2）、`includeAiSummary`（默认 true）、`includeAnnotations`、`annotationLimit`、`referenceLimit` | 元数据、附件、索引、关联笔记、大纲及 `outline.returned`、`outline.truncated`、`aiSummaryMeta` |
+| `get_paper_outline` | 章节大纲 | `paperId`、`maxDepth`（默认 3） | 标题层级、`pageIndex`、`pageNumber`、`blockId`，缺少 MinerU 标题时回退 RAG |
 | `list_paper_references` | 某篇的参考文献 | `paperId`、`limit`（上限 200）、`offset`、`resolveInLibrary` | 序号、DOI、标题、作者、年份、期刊；`inLibrary`/`paperId` 标记库内匹配 |
 | `export_citations` | 导出引用 | `paperIds`（1–50）、`format`（`bibtex`/`ris`/`csl-json`）、`includeAbstract` | 格式化文本、条数与 `missingPaperIds` |
-| `list_annotations` | PDF 高亮与区域批注 | `paperId`、`type`（`all`/`highlight`/`area`）、`pageNumber`、`limit`、`offset` | 页码、原文、批注、颜色、bbox、笔记 ID |
+| `list_annotations` | PDF 高亮与区域批注 | `paperId`、`type`、`pageNumber`、`limit`、`offset` | `pageIndex`、`pageNumber`、原文、批注、颜色、bbox、笔记 ID |
 | `get_paper_details` | 读取单篇详情 | `paperId`（必填） | 完整元数据、摘要、笔记、AI 概览、分类 ID、`ragEnabled`、`attachments`（`kind: "pdf"` 为原版，`"translated-pdf"` 为唯一的翻译版） |
 | `get_paper_graph_neighbors` | 单篇知识图谱邻域（引用、语义、关系、合作者、笔记） | `paperId`（必填）、`includeCitations`/`includeSemantic`/`includeCustomRelations`/`includeCoAuthors`/`includeNotes`、`semanticNeighbors`（默认 8）、`minCenteredCosine`（默认 0.15）、`bridge`（默认 `true`）、`limit`（默认 20） | `citations.cites`/`citedBy`、`semanticNeighbors`（含 `similarity`/`isBridge`）、`customRelations`、`coAuthors`、`linkedNotes`、`meta`；缺 RAG/笔记库时降级附带 `warnings` |
 | `list_categories` | 读取文库分类树 | 无 | 系统与用户分类、`parentId`、`sortOrder`、`paperCount`（含后代） |
 | `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId`、`limit`（默认 8，上限 30）、`mode` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`；另含 `retrievalMode`、`warning` |
-| `read_paper_content` | 读取文献正文分块 | `paperId`（必填）、`pageIndex`（从 0 开始）、`limit`（默认 20，上限 100） | 按页或顺序排列的结构化正文 |
-| `read_paper_figure` | 读取单个图表块 | `paperId`（必填）、`blockId`（如 `page-3-block-2`）、`pageIndex`（回退定位） | 图注、页码、块 ID、块类型；图片块在 8 MB 内返回一个 MCP image content block，超限或缺失时只返回元数据与说明；表格返回结构化表格文本 |
+| `read_paper_content` | 读取文献正文分块 | `paperId`、`sourceType`（默认 `auto`）、`pageIndex`、`pageNumber`、`pageStart`/`pageEnd`、`limit`、`offset` | 正文、来源及回退信息、`matchedTotal`、`hasMore`、`nextOffset`、`pageNotice` |
+| `read_paper_figure` | 读取单个图表块 | `paperId`、`blockId`、`pageIndex` 或 `pageNumber` 回退定位 | 图注、双标页码、块 ID、块类型、图片或结构化表格文本 |
 | `search_notes` | 检索笔记 | `query`、`paperId`、`linkedPaperId`、`pageKind`、`tag`、`type`、`noteIds`、`limit`（默认 10，上限 50）、`mode` | 笔记、`retrievalMode`、每条 `channels`（`vector`/`fts`/`exact`/`like`）、降级 `warning` |
 | `get_note` | 只读获取笔记正文及来源元数据 | `noteId`、`offset`、`limit`（默认 12000，最多 20000 字符） | 结构化 `contentJson`（`contentFormat: "tiptap-json"`，超 2 MB 时省略并置 `contentJsonTruncated`）、分页 `contentText`、标签、文件夹、双链、锚点、`updatedAt` 和 `nextOffset`；锚点最多 100 条 |
 | `list_note_tags` | 列出笔记标签与使用次数 | `paperId`（可选） | `tag`、`count` |
@@ -217,3 +217,17 @@ export PAPERQUAY_DATA_DIR="D:/MyPaperQuayData"
 > “在 PaperQuay 知识库里查 Transformer 多头注意力的解释，给出文献和页码。”
 
 Agent 调用 `search_knowledge_base({ query: "multi-head attention" })`，根据返回的 `paperTitle`、`pageNumber`、`snippet` 作答，并给出如“根据《Attention Is All You Need》第 2 页……”的引用。
+
+## 检索与参数边界
+
+`get_paper_brief.notes` 按 `paper_id`、`linked_paper_id`、`note_paper_links` 三路并集去重。大纲、批注和图表返回 0-based `pageIndex` 与 1-based `pageNumber`，对外引用使用后者。
+
+`read_paper_content` 的 `auto` 按页优先 `mineru-markdown`，缺页回退 `pdf-text`。页范围为闭区间，单次最多 20 页。单页仅含标题时查看 `pageNotice`，用 `offset` 和 `nextOffset` 续读。
+
+`aiSummary` 仅用于阅读导航，关键数值、表格与原文内部矛盾须回查原文页码或图表。`search_notes` 的 FTS 滞后 `warning` 表示已自动 LIKE 补全，打开桌面端可自动重建索引。未声明参数通常被忽略并在结果中返回 `ignoredParameters` 和 `warning`，`update_paper` 对未知字段严格报错。
+
+## 免环境变量启动（兼容禁用 `env` 的客户端）
+
+Windows 使用 `cmd.exe /d /c "<resources>\paperquay-mcp\paperquay-mcp.cmd" --data-dir <dir>`，避免 Node 22/24 的 `shell: false` 直接启动 cmd 文件时报 `EINVAL`。macOS/Linux 普通安装使用 `paperquay-mcp.sh`。AppImage 保持 `APPIMAGE` 与 `ELECTRON_RUN_AS_NODE=1`。也可用系统 Node >= 22.13 的绝对路径直连 `server.cjs --data-dir <dir>`。新 Proma 工作区可使用 `npm run mcp:sync-config -- --init-proma=<workspace-dir>`（可附加 `--env-free` 写入免环境变量配置，若目标文件已存在会自动生成带时间戳的 `.bak` 备份并保留其他 server）；默认不带 `--init-proma` 时（如 `--proma-all`）仍仅同步已有 `servers.paperquay.description`。
+
+`bundle-manifest.json` 的 `schemaVersion: 2` 记录 `runtimeEntry`、`workerFile`、`sourceEntry`、`sourceGraphSha256`、`inputFileCount` 和 `sourceFiles`。构建审计重算源码图哈希，`verifyInstalledMcpBundle` 在安装目录校验运行文件哈希和依赖。

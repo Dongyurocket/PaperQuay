@@ -129,6 +129,10 @@ async function assertMcpBundle(context) {
   if (problems.length > 0) {
     throw new Error(`MCP bundle audit failed:\n${problems.join('\n')}`);
   }
+  if (['win32', 'darwin', 'linux'].includes(context.electronPlatformName)) {
+    const launcher = context.electronPlatformName === 'win32' ? 'paperquay-mcp.cmd' : 'paperquay-mcp.sh';
+    await assertFile(path.join(mcpDir, launcher), `PaperQuay MCP ${context.electronPlatformName} launcher`);
+  }
   console.log('[afterPack] verified MCP bundle manifest (entry hash, tool count, worker)');
 }
 

@@ -24,7 +24,7 @@ description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识�
 3. 要读某篇时，先调 `get_paper_brief` 一次拿齐元数据、附件/翻译状态、索引状态、大纲、批注、笔记统计和参考文献；只有需要完整字段或 `updatedAt` 时才单独调 `get_paper_details`。
 4. 长文先用 `get_paper_outline` 看章节骨架，再决定读哪几页。`blockId` 与 `read_paper_figure` 同一规则，可直接复用。
 5. 用 `search_knowledge_base` 取证据。保留每条结果的 `paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`，以及响应的 `retrievalMode` 和 `warning`。
-6. 解释命中片段前，用 `read_paper_content` 读取足够的相邻结构化正文；`pageIndex` 从 0 开始，`limit` 上限 100。
+6. 解释命中片段前，用 `read_paper_content` 读取相邻正文。默认 `sourceType: "auto"` 按页优先 MinerU，缺页回退 PDF 文本并去重。支持 1-based `pageNumber`、闭区间 `pageStart`/`pageEnd`（最多 20 页）、`offset` 和 `limit`（上限 100），查看 `matchedTotal`、`hasMore`、`nextOffset` 与 `pageNotice`。
 7. 涉及插图或表格时，用 `read_paper_figure` 按 `blockId` 精确取块（`pageIndex` 作回退）。图片块在 8 MiB 内返回 MCP image content block；表格返回结构化文本；超限、缺失或客户端不支持看图时，只能依赖图注与表格文本，并明确说明没有真正查看图片。
 8. 需要查看单篇文献的局部知识网络时，用 `get_paper_graph_neighbors` 一次拉取本地互引（`cites`/`citedBy`）、ABTT 互近邻语义相似论文、自定义关系、共同作者与关联笔记；缺 RAG 或笔记库时会在 `warnings` 中提示降级。
 9. 需要了解某篇论文完整参考文献时用 `list_paper_references`；`inLibrary: true` 的条目可以直接转成 `paperId` 继续精读。需要导出参考文献时用 `export_citations`（`bibtex`/`ris`/`csl-json`，单次最多 50 篇），不要凭记忆手写书目。
@@ -53,3 +53,13 @@ description: PaperQuay 本地文献库、RAG 证据、图表、批注、知识�
 - 不编造来源、页码、块或检索结果。
 - 关键词检索、索引缺失、图片超限或出现 `warning` 而限制把握时，直接说明。
 - 这些工具只读。文库修改、翻译版 PDF 和笔记写入分别属于另外三个技能。
+
+## 接入与证据边界
+
+- 当前会话工具列表没有 `paperquay` MCP 工具时，提示用户按 PaperQuay 设置页或 `npm run mcp:doctor` 完成接入并开启下一轮。禁止手写临时 JSON-RPC 脚本绕过客户端权限与审计层。
+- `aiSummary` 仅作阅读导航地图，不得直接作为精确数字或结论依据。关键数值、表格与原文内部矛盾必须回查原文页码或图表。
+- `search_notes` 出现 FTS 滞后 `warning` 时，已自动通过 LIKE 补全。提示用户打开 PaperQuay 桌面端自动重建索引。
+
+`get_paper_brief.notes` 仅统计当前论文关联笔记，按 `paper_id`、`linked_paper_id`、`note_paper_links` 三路并集去重。`outlineLimit` 范围 1–200、默认 30，`outlineMaxDepth` 范围 1–6、默认 2，`includeAiSummary` 默认 true。检查 `outline.truncated`、`outline.returned` 和 `aiSummaryMeta`。
+
+`get_paper_outline`、`get_paper_brief.outline.sections`、`list_annotations` 和 `read_paper_figure` 双标 0-based `pageIndex` 与 1-based `pageNumber`。对外引用统一使用 `pageNumber`，勿混用两种页码。

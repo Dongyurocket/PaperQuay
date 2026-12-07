@@ -11,6 +11,36 @@ const require = createRequire(import.meta.url);
 const { buildMcpClientConfig } = require('../electron/backend/mcpClientConfig.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
+test('Windows MCP cmd launcher runs through cmd.exe without Electron environment', { skip: process.platform !== 'win32' }, async () => {
+  const root = createScratchRoot();
+  try {
+    const wrapperPath = path.join(root, 'paperquay-mcp.cmd');
+    const outputPath = path.join(root, 'launcher-smoke.txt');
+    fs.writeFileSync(wrapperPath, `@echo off\r\n> "${outputPath}" echo %~1 %~2\r\n`, 'utf8');
+    const minimalEnvWithoutElectronRunAsNode = {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      TEMP: process.env.TEMP,
+    };
+    delete minimalEnvWithoutElectronRunAsNode.ELECTRON_RUN_AS_NODE;
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn('cmd.exe', ['/d', '/c', wrapperPath, '--data-dir', root], {
+        shell: false,
+        env: minimalEnvWithoutElectronRunAsNode,
+        windowsHide: true,
+      });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => { stderr += chunk; });
+      child.once('error', reject);
+      child.once('exit', (code) => code === 0 ? resolve(code) : reject(new Error(`cmd.exe exited ${code}: ${stderr}`)));
+    });
+    assert.equal(result, 0);
+    assert.equal(fs.readFileSync(outputPath, 'utf8').trim(), `--data-dir ${root}`);
+  } finally {
+    removeScratchRoot(root);
+  }
+});
+
 // F5：本机 %TEMP% 下 esbuild 落盘会被安全软件锁住（`Access is denied`）。
 // 这里需要真实 bundle 供子进程启动，所以改为写到仓库内 .tmp-test/（已在 .gitignore），
 // 并对 EACCES/EPERM 做有限重试。

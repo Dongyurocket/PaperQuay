@@ -1,6 +1,6 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.5.1`，2026-12-03。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范，以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.5.5`，2026-12-07。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范，以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
 > 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输）→ `electron/mcp/mcpTools.cjs`（工具注册与 JSON-RPC）→ `electron/mcp/knowledgeMcpService.cjs`（数据与业务）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
@@ -120,7 +120,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | :--- | :--- | :--- | :--- |
 | `search_papers` | 文献元数据：标题、中文标题、作者、期刊、DOI、标签、关键词 | `limit` 默认 10，最大 50；可按 `tag`、`categoryId`、`author`、`yearFrom`/`yearTo`、`ragEnabled` 过滤，`sort` = default/recent/year/title，`offset` 分页；返回 `matchedTotal`、`hasMore` | knowledge-search、library-manage |
 | `get_library_overview` | 文库汇总：文献 / 收藏 / 未分类 / 附件、分类分布、最近入库、RAG 就绪与失败、笔记统计 | `recentLimit` 默认 5；`topCategories` 默认 10；`includeTags` 默认 false | knowledge-search |
-| `get_paper_brief` | 单篇聚合：元数据、附件与翻译版、索引状态、大纲前 30 节、最近批注、笔记统计、参考文献 | `annotationLimit` 默认 5；`referenceLimit` 默认 10 | knowledge-search |
+| `get_paper_brief` | 单篇聚合：元数据、附件与翻译版、索引状态、大纲前 30 节、最近批注、笔记统计、参考文献 | `outlineLimit` 默认 30、最大 200；`outlineMaxDepth` 默认 2、最大 6；支持 `includeAiSummary`，返回大纲截断状态与关联笔记统计 | knowledge-search |
 | `get_paper_outline` | 章节大纲：MinerU 标题（v2 `title_content`/`level`、v1 `text_level`），缺失时回退 RAG `section_path` | `maxDepth` 默认 3，最大 6 | knowledge-search、research-workflow |
 | `list_paper_references` | 参考文献列表，按 DOI / 标题标记库内匹配 | `limit` 默认 50，最大 200；`resolveInLibrary` 默认 true | knowledge-search、research-workflow |
 | `export_citations` | BibTeX / RIS / CSL-JSON 导出 | `paperIds` 1–50；`format` 默认 bibtex | knowledge-search、research-workflow |
@@ -128,8 +128,8 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `get_paper_details` | 单篇完整元数据、摘要、笔记、引用、附件、`updatedAt`、`ragEnabled` | `paperId` 必填 | knowledge-search、library-manage |
 | `get_paper_graph_neighbors` | 单篇知识图谱邻域：本地互引、语义近邻（自适应 ABTT + 桥接）、自定义关系、共同作者、关联笔记 | `paperId` 必填；`semanticNeighbors` 默认 8、`minCenteredCosine` 默认 0.15、`bridge` 默认 true、`limit` 默认 20 | knowledge-search、research-workflow |
 | `search_knowledge_base` | RAG 证据：文献、页码、块 ID、片段、分数、通道 | `limit` 默认 8，最大 30；`mode` = auto / hybrid / keyword | knowledge-search |
-| `read_paper_content` | 文献正文分块，可按页读取 | `pageIndex` 从 0 开始；`limit` 默认 20，最大 100 | knowledge-search |
-| `read_paper_figure` | MinerU 图表块；表格返回结构化文本，图片在 8 MiB 内返回 image block | `paperId` + `blockId` 必填，`pageIndex` 可回退 | knowledge-search |
+| `read_paper_content` | 文献正文分块，可按页读取 | `sourceType: auto` 按页回退；支持 1-based `pageNumber`、闭区间页范围和 `offset` | knowledge-search |
+| `read_paper_figure` | MinerU 图表块；表格返回结构化文本，图片在 8 MiB 内返回 image block | `paperId` 必填；以 `blockId` 或 `pageIndex` / `pageNumber` 定位 | knowledge-search |
 | `search_notes` | 笔记检索：关键词 / 混合 | `limit` 默认 10，最大 50；可按 `paperId`、`pageKind` 过滤 | knowledge-search、notes |
 | `get_note` | 笔记正文、标签、文件夹、双链、锚点、`contentJson` / `contentFormat`、`updatedAt` | `offset` 默认 0；`limit` 默认 12000，最大 20000；锚点最多 100 条；`contentJson` 超过 2,000,000 字符时省略并置 `contentJsonTruncated` | knowledge-search、notes |
 | `list_note_tags` | 标签与使用次数 | 可按 `paperId` 过滤 | knowledge-search、notes |
@@ -296,7 +296,7 @@ afterPack
 > 2026-12-03（v0.5.1）：此前记录的「设置页 Node 22.5 口径漂移」「`preview_delete_papers` 文档归类」「`PAPERQUAY_MCP_EMBEDDING=off` 大小写不一致」「缺少 MCP `annotations` 与协议版本协商」「`sync-skills.cjs` 版本元信息漏检」均已修复。下面保留仍然存在的现状边界。
 
 1. **混合检索的 warning 不覆盖所有降级**：`PAPERQUAY_MCP_EMBEDDING=off` 或 RAG 库缺失时，`search_knowledge_base` 直接返回 keyword，不一定给 `warning`；只有缺配置、无索引、模型键不匹配、维度不一致、向量异常才给。
-2. **LIKE 降级条件**：文档说分词失败 / 短词 / 特殊字符会 LIKE；`search_knowledge_base` 实际只在融合结果为空时才 LIKE，部分命中不会触发；`search_notes` 才会在短 token / FTS 失败时 LIKE。
+2. **LIKE 降级条件**：文档说分词失败 / 短词 / 特殊字符会 LIKE；`search_knowledge_base` 实际只在融合结果为空时才 LIKE，部分命中不会触发；`search_notes` 在短 token、FTS 失败或索引滞后时使用 LIKE 补全。
 3. **`list_categories` 不是只读连接**：它打开可写 library store，可能触发旧库迁移；其他只读工具用 `openReadOnlyDb`。
 4. **Zotero 同步不校验版本**：`paperquay_sync_from_zotero` 不读取 `guard.requireVersion`，重复文献路径也不带 `expectedUpdatedAt`；受检并行写的版本保护在这条路径上不完整。
 5. **协议扩展面仍聚焦工具调用**：当前实现了 `initialize`（`2025-03-26` / `2024-11-05` 协商）、`ping`、`tools/list`（含标准 `annotations`）与 `tools/call`，暂不提供 `resources` / `prompts` / `outputSchema`。
@@ -319,3 +319,11 @@ afterPack
 | `docs/MCP_AGENT_INTEGRATION.md` | 用户向接入指南与工具说明。 |
 | `electron/mcpBundleManifest.cjs` | bundle manifest 生成与审计。 |
 | `electron/afterPack.cjs` | 打包后 sqlite-vec 资产断言与 manifest 审计。 |
+
+## 接入与契约补充
+
+Windows 免环境变量入口经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，macOS/Linux 普通安装使用 `paperquay-mcp.sh`，AppImage 保持 `APPIMAGE` 与 `ELECTRON_RUN_AS_NODE=1`。系统 Node >= 22.13 的绝对路径也可直连 `server.cjs`。
+
+`bundle-manifest.json` 的 `schemaVersion: 2` 记录源码图与运行文件。构建审计重算 `sourceGraphSha256`，`verifyInstalledMcpBundle` 校验安装文件及依赖。工具调用发现未知参数时，除 `update_paper` 严格拒绝外，继续执行并返回 `ignoredParameters` 和 `warning`。
+
+`read_paper_content` 默认按页优先 MinerU、缺页回退 PDF，支持 `pageNumber`、最多 20 页的闭区间和 `offset`。大纲、图表与批注返回 0-based `pageIndex` 和 1-based `pageNumber`。笔记 FTS 滞后时自动 LIKE 补全并告警，打开桌面端可自动重建。

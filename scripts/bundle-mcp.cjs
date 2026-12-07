@@ -54,6 +54,32 @@ async function bundleMcp({ outDir } = {}) {
     throw new Error('sqlite-vec was not found in node_modules');
   }
 
+  fs.writeFileSync(
+    path.join(targetOutDir, 'paperquay-mcp.cmd'),
+    '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"%~dp0..\\..\\PaperQuay.exe" "%~dp0server.cjs" %*\r\n',
+    'utf8',
+  );
+  const shellLauncher = [
+    '#!/bin/sh',
+    'SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+    'if [ -d "$SCRIPT_DIR/../../MacOS" ]; then',
+    '  APP_BIN="$SCRIPT_DIR/../../MacOS/PaperQuay"',
+    'else',
+    '  APP_BIN="$SCRIPT_DIR/../../paperquay"',
+    '  if [ ! -x "$APP_BIN" ]; then APP_BIN="$SCRIPT_DIR/../../PaperQuay"; fi',
+    'fi',
+    'exec env ELECTRON_RUN_AS_NODE=1 "$APP_BIN" "$SCRIPT_DIR/server.cjs" "$@"',
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(targetOutDir, 'paperquay-mcp.sh'), shellLauncher, 'utf8');
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(path.join(targetOutDir, 'paperquay-mcp.sh'), 0o755);
+    } catch {
+      // Some development filesystems do not support executable mode bits.
+    }
+  }
+
   // D3-13：记录源入口/产物 hash 与工具数，afterPack 校验 stale bundle。
   const sourceFiles = collectSourceFilesFromMetafiles(projectRoot, [mainResult.metafile, workerResult.metafile]);
   const manifest = writeMcpBundleManifest({ root: projectRoot, outDir: targetOutDir, sourceFiles });

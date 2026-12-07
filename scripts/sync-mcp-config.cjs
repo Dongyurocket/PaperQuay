@@ -9,6 +9,7 @@
  *   node scripts/sync-mcp-config.cjs --check
  *   node scripts/sync-mcp-config.cjs --config=C:/path/to/mcp.json
  *   node scripts/sync-mcp-config.cjs --proma-all [--check]
+ *   node scripts/sync-mcp-config.cjs --init-proma=C:/workspace [--env-free]
  */
 
 const fs = require('node:fs');
@@ -20,11 +21,20 @@ const PKG = require(path.join(REPO_ROOT, 'package.json'));
 const { TOOLS } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
 
 function parseArgs(argv) {
-  const options = { check: false, promaAll: false, configs: [] };
+  const options = { check: false, promaAll: false, configs: [], initProma: '', initPromaProvided: false, envFree: false };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--check') options.check = true;
     else if (arg === '--proma-all') options.promaAll = true;
+    else if (arg === '--env-free') options.envFree = true;
+    else if (arg === '--init-proma' && argv[index + 1] && !argv[index + 1].startsWith('--')) {
+      options.initProma = argv[index + 1];
+      options.initPromaProvided = true;
+      index += 1;
+    } else if (arg === '--init-proma' || arg.startsWith('--init-proma=')) {
+      options.initProma = arg.startsWith('--init-proma=') ? arg.slice('--init-proma='.length) : '';
+      options.initPromaProvided = true;
+    }
     else if (arg === '--config' && argv[index + 1]) {
       options.configs.push(argv[index + 1]);
       index += 1;
@@ -33,6 +43,51 @@ function parseArgs(argv) {
     }
   }
   return options;
+}
+
+function buildPaperQuayServerConfig({ envFree = false, repoRoot = REPO_ROOT } = {}) {
+  if (envFree) {
+    if (process.platform === 'win32') {
+      return {
+        command: 'cmd.exe',
+        args: ['/d', '/c', path.join(repoRoot, 'paperquay-mcp.cmd')],
+        env: {},
+      };
+    }
+    return { command: path.join(repoRoot, 'paperquay-mcp.sh'), args: [], env: {} };
+  }
+  return {
+    command: process.execPath,
+    args: [path.join(repoRoot, 'bin', 'paperquay-mcp.cjs')],
+    env: { ELECTRON_RUN_AS_NODE: '1' },
+  };
+}
+
+function initPromaWorkspaceMcpConfig({ workspaceDir, envFree = false, serverConfig, now = new Date(), repoRoot = REPO_ROOT } = {}) {
+  if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) throw new Error('--init-proma requires a workspace directory');
+  const resolvedWorkspaceDir = path.resolve(workspaceDir);
+  if (!fs.existsSync(resolvedWorkspaceDir) || !fs.statSync(resolvedWorkspaceDir).isDirectory()) {
+    throw new Error(`Proma workspace directory does not exist: ${resolvedWorkspaceDir}`);
+  }
+  const configPath = path.join(resolvedWorkspaceDir, 'mcp.json');
+  let config = { servers: {} };
+  let backupPath = null;
+  if (fs.existsSync(configPath)) {
+    try {
+      config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    } catch (error) {
+      throw new Error(`Cannot parse ${configPath}: ${error.message}`);
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`Invalid Proma config object: ${configPath}`);
+    if (!config.servers || typeof config.servers !== 'object' || Array.isArray(config.servers)) config.servers = {};
+    const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+    backupPath = `${configPath}.bak-${stamp}`;
+    fs.copyFileSync(configPath, backupPath);
+  }
+  const entry = serverConfig ? { ...serverConfig } : buildPaperQuayServerConfig({ envFree, repoRoot });
+  config.servers.paperquay = { ...entry, description: buildDescription() };
+  fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  return { configPath, backupPath, entry: config.servers.paperquay };
 }
 
 function buildDescription({ version = PKG.version, toolCount = TOOLS.length } = {}) {
@@ -94,6 +149,17 @@ function syncOneConfig(configPath, { check = false, description = buildDescripti
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.initPromaProvided) {
+    try {
+      const result = initPromaWorkspaceMcpConfig({ workspaceDir: args.initProma, envFree: args.envFree });
+      console.log(`Initialized ${result.configPath}`);
+      if (result.backupPath) console.log(`  Backup: ${result.backupPath}`);
+      return;
+    } catch (error) {
+      console.error(error.message);
+      process.exit(2);
+    }
+  }
   const description = buildDescription();
   const targets = args.configs.length > 0
     ? [...new Set(args.configs.map((item) => path.resolve(item)))]
@@ -134,4 +200,11 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { buildDescription, discoverPromaConfigs, syncOneConfig };
+module.exports = {
+  buildDescription,
+  buildPaperQuayServerConfig,
+  discoverPromaConfigs,
+  initPromaWorkspaceMcpConfig,
+  parseArgs,
+  syncOneConfig,
+};

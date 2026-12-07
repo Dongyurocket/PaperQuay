@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 
 import { invoke } from '../../platform/electron/core';
 import { describeMcpRuntimeNotice, type McpRuntimeInfo } from './mcpRuntimeNotice';
-import { SettingsField, SettingsSelect } from './settingsPrimitives';
+import { SettingsField, SettingsOptionGroup, SettingsSelect } from './settingsPrimitives';
 import type { ReaderPreferencesLocalizer } from './settingsTypes';
 
 type McpSnippetClient = 'proma' | 'claude' | 'codex';
@@ -21,6 +21,8 @@ interface McpClientConfig {
   systemNodeSatisfiesSqlite: boolean;
   launchHint: string;
   snippets: Record<McpSnippetClient, string>;
+  envFreeLauncher?: { supported: boolean; mode?: string; reason?: string; systemNodePath?: string; systemNodeVersion?: string };
+  envFreeSnippets?: Record<McpSnippetClient, string>;
   /** AppImage 挂载/稳定目录状态；旧版后端可能不返回。 */
   mcpRuntime?: McpRuntimeInfo;
 }
@@ -35,6 +37,7 @@ export function McpSettingsSection({
   const [config, setConfig] = useState<McpClientConfig | null>(null);
   const [error, setError] = useState('');
   const [client, setClient] = useState<McpSnippetClient>('proma');
+  const [launchMode, setLaunchMode] = useState<'standard' | 'env-free'>('standard');
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
 
@@ -58,7 +61,11 @@ export function McpSettingsSection({
 
   if (!active) return null;
 
-  const snippet = config?.snippets[client] ?? '';
+  const envFreeSupported = config?.envFreeLauncher?.supported !== false;
+  const selectedLaunchMode = envFreeSupported ? launchMode : 'standard';
+  const snippet = selectedLaunchMode === 'env-free'
+    ? (config?.envFreeSnippets?.[client] ?? config?.snippets[client] ?? '')
+    : (config?.snippets[client] ?? '');
   const installed = config?.mode === 'installed';
   const runtimeNotice = config ? describeMcpRuntimeNotice(config.mcpRuntime, l) : null;
 
@@ -137,6 +144,37 @@ export function McpSettingsSection({
           {runtimeNotice}
         </div>
       ) : null}
+
+      <div className="space-y-2">
+        <SettingsOptionGroup
+          ariaLabel={l('MCP 启动模式', 'MCP launch mode')}
+          value={selectedLaunchMode}
+          onChange={setLaunchMode}
+          columns={2}
+          options={[
+            {
+              value: 'standard',
+              label: l('标准模式', 'Standard'),
+              description: l('Electron + ELECTRON_RUN_AS_NODE', 'Electron + ELECTRON_RUN_AS_NODE'),
+            },
+            {
+              value: 'env-free',
+              label: l('免环境变量兼容模式', 'Env-free compatible'),
+              description: l('适用于不允许 env 配置的客户端', 'For clients that disallow env configuration'),
+            },
+          ]}
+        />
+        {config?.envFreeLauncher?.supported === false ? (
+          <p role="status" className="text-xs leading-5 text-[var(--pq-text-muted)]">
+            {l('AppImage 暂不支持免环境变量模式，请使用标准模式。', 'Env-free mode is unavailable in AppImage. Use Standard mode.')}
+          </p>
+        ) : null}
+        {selectedLaunchMode === 'env-free' && config?.envFreeLauncher?.systemNodePath ? (
+          <p className="text-xs leading-5 text-[var(--pq-text-muted)]">
+            {l('也可直接使用 Node.js 22.13 或更高版本运行 server.cjs，无需 env。', 'Direct Node.js 22.13+ execution of server.cjs is also supported without env.')}
+          </p>
+        ) : null}
+      </div>
 
       <div className="space-y-2.5 border-t border-[var(--pq-border-soft)] pt-3.5">
         <div className="text-[11px] leading-5 text-[var(--pq-text-faint)]">

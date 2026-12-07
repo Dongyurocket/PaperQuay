@@ -7,6 +7,42 @@ const { execFileSync } = require('node:child_process');
 // 过低时由 MCP 启动检查给出明确错误，而不是运行期抛 "No such module"。
 const MIN_NODE = [22, 13, 0];
 
+/** @param {{ fs?: typeof fs, execFileSync?: typeof execFileSync, process?: NodeJS.Process, platform?: NodeJS.Platform }} [deps] */
+function probeSystemNodePath(deps = {}) {
+  const fileSystem = deps.fs || fs;
+  const run = deps.execFileSync || execFileSync;
+  const runtime = deps.process || process;
+  const platform = deps.platform || runtime.platform;
+  const candidates = [];
+  if (!runtime.versions?.electron && runtime.execPath) {
+    candidates.push(runtime.execPath);
+  } else {
+    try {
+      const output = run(platform === 'win32' ? 'where' : 'which', ['node'], {
+        encoding: 'utf8', timeout: 1500, windowsHide: true,
+      });
+      candidates.push(...String(output).split(/\r?\n/).map((item) => item.trim()).filter(Boolean));
+    } catch {
+      return null;
+    }
+  }
+  for (const candidate of candidates) {
+    try {
+      const absolutePath = path.resolve(candidate);
+      if (!path.isAbsolute(absolutePath) || !fileSystem.existsSync(absolutePath)) continue;
+      const version = String(run(absolutePath, ['--version'], {
+        encoding: 'utf8', timeout: 1500, windowsHide: true,
+      })).trim();
+      if (/^v\d+\.\d+\.\d+/.test(version) && nodeSatisfiesSqlite(version)) {
+        return { path: absolutePath, version };
+      }
+    } catch {
+      // Continue to another candidate if PATH contains an unusable Node binary.
+    }
+  }
+  return null;
+}
+
 function nodeVersionParts(version) {
   return String(version || '')
     .replace(/^v/, '')
@@ -177,6 +213,8 @@ function buildMcpClientConfig({
   env = process.env,
   installedEntry = '',
   runtimeReason = '',
+  systemNodePath = undefined,
+  platform = process.platform,
 } = {}) {
   const layout = resolveMcpLayout({ isPackaged, resourcesPath, appPath });
   const stableRuntime = Boolean(isPackaged && installedEntry);
@@ -184,10 +222,18 @@ function buildMcpClientConfig({
     ? { mode: 'installed', entry: installedEntry }
     : layout;
   const installed = resolvedLayout.mode === 'installed';
-  const command = installed ? resolveInstalledCommand({ execPath, env }) : 'node';
+  const mount = resolveMcpRuntimeMount({ env });
+  const appImageMode = Boolean(isPackaged && mount.mounted);
+  const detectedSystemNode = systemNodePath !== undefined
+    ? systemNodePath
+    : (systemNodeVersion === undefined ? probeSystemNodePath() : null);
+  const command = installed
+    ? resolveInstalledCommand({ execPath, env })
+    : (detectedSystemNode?.path || 'node');
   const args = dataDir ? [resolvedLayout.entry, '--data-dir', dataDir] : [resolvedLayout.entry];
   const launchEnv = installed ? { ELECTRON_RUN_AS_NODE: '1' } : {};
-  const probedSystemNode = systemNodeVersion === undefined ? probeSystemNode() : systemNodeVersion;
+  const probedSystemNode = detectedSystemNode?.version
+    || (systemNodeVersion === undefined ? probeSystemNode() : systemNodeVersion);
   const embeddedNodeOk = nodeSatisfiesSqlite(nodeVersion);
   const systemNodeOk = probedSystemNode ? nodeSatisfiesSqlite(probedSystemNode) : false;
 
@@ -195,7 +241,6 @@ function buildMcpClientConfig({
   // mode 语义：stable=AppImage + 稳定入口；appdir=入口稳定但 command 仍在临时挂载；
   // mount=准备失败、明确回退挂载入口；installed=普通安装包，resources 入口本身稳定；
   // source=开发态源码入口。
-  const mount = resolveMcpRuntimeMount({ env });
   const mcpRuntime = { mode: 'stable', prepared: stableRuntime };
   if (stableRuntime) {
     if (mount.source === 'APPDIR') {
@@ -212,6 +257,37 @@ function buildMcpClientConfig({
     mcpRuntime.prepared = true;
   } else {
     mcpRuntime.mode = 'source';
+  }
+
+  let envFreeLauncher;
+  let envFreeSnippets;
+  if (appImageMode) {
+    envFreeLauncher = { supported: false, reason: 'appimage', command: '', args: [], launcherPath: '', exists: false };
+  } else if (!installed) {
+    envFreeLauncher = {
+      supported: true, mode: 'node-direct', command, args, launcherPath: resolvedLayout.entry, exists: true,
+      ...(detectedSystemNode ? { systemNodePath: detectedSystemNode.path, systemNodeVersion: detectedSystemNode.version } : {}),
+    };
+    envFreeSnippets = buildSnippets({ command, args, env: {} });
+  } else if (platform === 'win32') {
+    const launcherPath = path.join(resourcesPath || '', 'paperquay-mcp', 'paperquay-mcp.cmd');
+    const launcherCommand = 'cmd.exe';
+    const launcherArgs = ['/d', '/c', launcherPath, ...(dataDir ? ['--data-dir', dataDir] : [])];
+    envFreeLauncher = {
+      supported: true, mode: 'cmd-wrapper', command: launcherCommand, args: launcherArgs, launcherPath,
+      exists: fs.existsSync(launcherPath),
+      ...(detectedSystemNode ? { systemNodePath: detectedSystemNode.path, systemNodeVersion: detectedSystemNode.version } : {}),
+    };
+    envFreeSnippets = buildSnippets({ command: launcherCommand, args: launcherArgs, env: {} });
+  } else {
+    const launcherPath = path.join(resourcesPath || '', 'paperquay-mcp', 'paperquay-mcp.sh');
+    const launcherArgs = dataDir ? ['--data-dir', dataDir] : [];
+    envFreeLauncher = {
+      supported: true, mode: 'sh-wrapper', command: launcherPath, args: launcherArgs, launcherPath,
+      exists: fs.existsSync(launcherPath),
+      ...(detectedSystemNode ? { systemNodePath: detectedSystemNode.path, systemNodeVersion: detectedSystemNode.version } : {}),
+    };
+    envFreeSnippets = buildSnippets({ command: launcherPath, args: launcherArgs, env: {} });
   }
 
   return {
@@ -233,6 +309,11 @@ function buildMcpClientConfig({
       ? 'Installed launch uses the app Electron binary with ELECTRON_RUN_AS_NODE=1, so a separate Node.js install is not required.'
       : 'Development launch uses system Node. node:sqlite requires Node.js 22.13 or newer.',
     snippets: buildSnippets({ command, args, env: launchEnv }),
+    envFreeLauncher,
+    ...(envFreeSnippets ? { envFreeSnippets } : {}),
+    ...(detectedSystemNode ? { systemNodePath: detectedSystemNode.path } : {}),
+    devNodeHint: !installed && !detectedSystemNode ? 'System Node.js 22.13 or newer was not detected.' : undefined,
+    nodeResolution: !installed ? (detectedSystemNode ? 'absolute-system-node' : 'path-node-fallback') : undefined,
   };
 }
 
@@ -289,6 +370,7 @@ module.exports = {
   buildMcpClientConfig,
   createMcpClientConfigCommands,
   nodeSatisfiesSqlite,
+  probeSystemNodePath,
   prepareMcpRuntimeDirectory,
   resolveInstalledCommand,
   resolveMcpRuntimeMount,
