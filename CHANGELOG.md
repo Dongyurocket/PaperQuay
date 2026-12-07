@@ -4,6 +4,34 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.5.7] - 2026-12-07
+
+本版本对**文库文献卡片**实施减噪与信息层级重构，将分散的浮卡收敛为统一的堆叠列表（Stacked List），按 `badge-chip-pill` 语义明确区分只读状态胶囊、可交互 RAG 碎片、分类标签与溢出计数，并同步修复右侧详情状态栏 `StatusChip` 浅色对比度与文献行 `nested-interactive` 无障碍缺陷（浅色、浅色多选、深色三组实机 `axe` 均清零）。
+
+### 修复与改进
+
+- **文库堆叠列表与容器查询（`LiteraturePaperList.tsx`、`src/app/index.css`）**：将逐行带阴影与 `mb-2` 间距的 `.pq-card` 浮卡收敛为单一 `pq-paper-list-stack` 边框容器与 `1px` 细分隔线（`role="list"` 直接子元素保持仅 `listitem` / `presentation`）；虚拟行高估算收敛为 `ROW_GAP = 0`、`DEFAULT_ROW_HEIGHT = 92`、`COMPACT_ROW_HEIGHT = 56`（`contain-intrinsic-size: auto 92px`）；按 `@container paperlist` 重配 `<480px` / `≥480px` / `≥560px` / `≥720px` 级联列宽，窄屏在作者行内联显示年份；不折行规则扩展至 `.pq-card-badges > button`；行内缩焦点环使用 `outline-offset: -2px` 避免被 `overflow-hidden` 裁切。
+- **文献行三层信息层级与 `badge-chip-pill` 减噪（`LiteraturePaperRow.tsx`）**：
+  - 第 1 层为主标题（唯一视觉锚点，配 `role="img"` 收藏星标）与双语副标题；第 2 层补入 `paper.publication` 合并为 `作者 · 出版物`；第 3 层合并状态与分类标签为单行，无内容时整行折叠；右侧将年份与导入日期合并为单一右对齐 `tabular-nums` 堆叠列，选中行使用左侧 `3px` `--pq-accent` 指示条。
+  - 移除默认负态噪音胶囊（`MinerU 未解析` 橙色警示、`概览未生成` 灰框）与每行底部的原始磁盘 PDF 路径；正态 `已解析` / `概览` 与 `检测中` 改用全圆角细框 **Pill** + 6px 语义色点（配 `--pq-text-muted` 满足 WCAG AA+）；缺 PDF 附件提升为 `--pq-error-bg` 异常 **Pill**（`缺少 PDF`）。
+  - RAG 状态改为 `rounded-[6px]` + `ChevronDown` 的可交互 **Chip**（补 `aria-expanded`、双语 `aria-label` 与 Label-in-Name 顺序，拦截 `Enter` / `Space` / 双击冒泡）；`paper.tags` 改为平涂中性微圆角 **Tag**（`rounded`，消除与 `概览` 同用 `--pq-info` 青色的冲突），最多 3 个 + 等宽 `+N` 溢出 **Badge**（`title` 列出折叠标签）。
+  - 自动排序下隐藏无效 `GripVertical` 拖拽手柄释放标题宽度，仅在多选或手动排序时保留左侧 `24px` 槽位；紧凑密度收敛为严格 2 行，标题行右侧用无框 `色点 + 短词`（`已解析` / `RAG` / `概览`）替代孤立圆点，异常状态保持高亮。
+- **阅读热力列减噪（`LiteratureReadingHeatmapPreview.tsx`）**：去掉每行重复的 `阅读热力` 标题；移除未读文献的亮蓝横线（`getReadingHeatColor(0)`）与厚边框空盒，改为右对齐静默 `未读`（紧凑模式为 `—`），与标题/年份对齐首行基线；已读文献保留紧凑迷你折线图与 `tabular-nums` 时长。
+- **文库无障碍清零（`PaperDetailsStatusBar.tsx`、`LiteraturePaperRow.tsx`、`LiteraturePaperList.tsx`）**：
+  - 右侧详情状态栏 `StatusChip` 的 `done` / `error` / `running` 三态统一改为语义色图标 + 柔和语义底/边框 + `--pq-text` 高对比中性字色，修复浅色下 `--pq-success`（`2.95:1`）与 `--pq-danger`（`4.13:1`）对比度不足问题。
+  - 将 `[data-paper-row-id]`（`role="button"`、`tabIndex={0}`）拆为 `absolute inset-0 z-0` 的空同级覆盖层 `.pq-paper-row-trigger`（通过 `aria-labelledby` / `aria-describedby` 关联标题与题录），多选复选框升级为独立可聚焦 `<button role="checkbox">`，彻底消除 `nested-interactive`；`findPointerDropTarget` 增加 `[data-paper-drop-id]` 命中兜底。
+- **回归测试（`tests/literaturePaperListA11y.test.ts`）**：新增用例覆盖负态胶囊与磁盘路径抑制、期刊名展示、`缺少 PDF` 异常 Pill、Pill / RAG Chip / Tag 与 `+N` 溢出分层、RAG 按钮键盘与双击防冒泡、无嵌套交互节点结构断言、多选 `<button role="checkbox">` 独立性及自动/手动排序手柄显隐。
+
+### 验证
+
+- `npm run lint`：0 错误、187 条警告（阈值 206）。
+- `npm run build`（preload + 6 套 tsconfig 含 `checkJs` + Vite 构建）：通过。
+- `npm test`：1,817 项，1,807 通过、10 跳过、0 失败。
+- `npm run mcp:bundle`：通过（`v0.5.7`）。
+- `npm run mcp:doctor`：8 pass、5 warn（外部 Skill 镜像与本机旧版客户端已装 bundle 待更新）、0 fail（仓库 `packaging/mcp` 与文档版本头 `v0.5.7` 一致）。
+- 隔离 Electron 实机 `axe` 扫描与双主题截图（5 篇合成 PDF，覆盖双语标题、收藏、多标签 `+2` 溢出、已排除 RAG 交互 Chip、舒适/紧凑密度、自动/手动排序与多选态）：浅色 `0 violations`、浅色多选 `0 violations`、深色 `0 violations`。
+- **验收边界**：尚未在打包后的 Windows 安装版窗口执行真实文库大数据量滚动与拖拽排序手工抽检；仓库外非文库模块存量 `--pq-success` 浅底标签保持原样，未在本轮越界改动。
+
 ## [0.5.6] - 2026-12-07
 
 本版本整合两轮深度治理：**识别结果规则清洗与正则化优化（Batch 1–4）** 与 **MCP 检索准确度、文本规范化与零摩擦接入修复（Batch 1–3 + F11）**，在 197 篇真实论文缓存（301,643 块 / 118,391 条公式 / 217,059 单元格）只读重放中将公式 KaTeX 严格模式总失败从 `231` 降至 `85`（−63.2%，清洗自伤回归 `40 → 0`），表格 `<`/`>` 截断与非幂等块全部归零，同时补齐 MCP 笔记统计、双源去重、页码双标、全源码图 `bundle-manifest`（`schemaVersion: 2`）与免 `env` 启动器。

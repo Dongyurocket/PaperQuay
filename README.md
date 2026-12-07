@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.5.6-2563eb?style=flat-square" alt="Version v0.5.6">
+  <img src="https://img.shields.io/badge/version-v0.5.7-2563eb?style=flat-square" alt="Version v0.5.7">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,6 +57,7 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
+- **v0.5.7**：文库文献卡片减噪、堆叠列表重构与无障碍清零。将分散的浮卡改为统一外框 + 1px 细分隔线的堆叠列表（虚拟行高 `92px` / 紧凑 `56px`），按三层结构重排卡片（主标题 / `作者 · 出版物` / 状态与标签单行）并合并右侧 `年份 / 导入日期` 等宽堆叠列；按 `badge-chip-pill` 语义分层（移除默认负态噪音胶囊与每行原始磁盘路径，正态 `已解析` / `概览` 采用全圆角细框 Pill + 语义色点，`缺少 PDF` 提升为异常 Pill，RAG 改为带下拉箭头的圆角矩形交互 Chip，分类标签改为平涂中性微圆角 Tag 最多 3 个 + `+N` 溢出 Badge）；自动排序下隐藏无效拖拽手柄；重构紧凑模式为严格 2 行并移除未读热力列的亮蓝横线；同步修复右侧 `PaperDetailsStatusBar` `StatusChip` 浅色对比度并采用同级拉伸触发器消除文献行 `nested-interactive`（浅色、浅色多选、深色三组实机 `axe` 均 0 违规）。
 - **v0.5.6**：整合两轮深度治理——**识别结果规则清洗与正则化优化**与 **MCP 检索准确度、文本规范化及零摩擦接入修复**。公式清洗收窄控制词白名单并保护尾随 `\ }` 与旧字体外层 `{}`，扩充 `\mathbfit`/`\textdegree`/`\textmu`/`\framebox`/`\eqref`/`\ref` 宏，多 `\tag` 独立公式转为行内编号，用递归嵌套环境栈重写 `\left`/`\right` 配平（197 篇真实论文 118,391 条公式严格失败 `231 → 85`，自伤回归 `40 → 0`）；修复表格公式内 `<`/`>` 截断（`27 → 0`）与非幂等块（`8 → 0`）；新增零 `require` 共享模块 `src/shared/typographyNormalize.cjs` 做双层排版归一（`rag_chunks_fts` 独立内容表对称折叠数学字母）、手改/AI 重析块跳过 OCR 启发式清洗、过滤 `page_aside_text` 边栏水印并同时保留图片图注与图脚注；MCP 统一三路关联笔记统计并新增严格只读 `notes_fts` 健康检查、`read_paper_content` 默认 `sourceType: "auto"` 单源去重与长文分页、跨工具双标 `pageIndex`/`pageNumber`、未声明参数软告警（`ignoredParameters`）、大纲 FNV-1a-64 指纹校验、`mineru-chunks-v6` / `summary-prompt-v6`（保留原文内部数值矛盾）、`bundle-manifest.json` `schemaVersion: 2`（含全源码图哈希）与免 `env` 启动器（`paperquay-mcp.cmd` / `paperquay-mcp.sh`）。
 - **v0.5.5**：修复阅读器侧边问答输入偶发锁死并完善文献图片入笔记流程。为 PDF.js 批注管理器全局键盘/剪贴板/拖放监听加装作用域守卫（后台标签复位批注模式、防拖图误入印章模式），加固 IME 输入法组合态与草稿同步；支持从结构块与原 PDF 切片携带图注和来源信息拖拽或经菜单快捷插入笔记（含尺寸体积优化与 Vault Markdown 图片 `src`/`alt`/`title` 安全往返）。
 - **v0.5.4**：实现结构化 HTML 表格槽位级保排版全文翻译。直接抽取叶子单元格并跳过纯数字/纯单位/纯公式与符号，完整保留 `rowspan`/`colspan`、多级表头、粗斜体、`<br>` 与公式；取消 32 行大表截断并按子批次独立调度；纯译文、双语及手改/历史 Markdown 表格均以学术三线表与横向滚动容器渲染。
