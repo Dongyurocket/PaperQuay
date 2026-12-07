@@ -116,3 +116,40 @@ test('FTS backfill excludes soft-deleted notes and repairs stale extra rows', ()
     cleanup(dataDir);
   }
 });
+
+
+test('read-only stale FTS merges matching live notes, including equal-count corruption', () => {
+  const { dataDir, databasePath, store } = createStore();
+  try {
+    const first = store.createNote({ paperId: 'p1', type: 'standalone', title: 'alpha first', content: 'alpha text common' });
+    const second = store.createNote({ paperId: 'p1', type: 'standalone', title: 'alpha second', content: 'alpha text common' });
+    const removed = store.createNote({ paperId: 'p1', type: 'standalone', title: 'alpha deleted', content: 'alpha text common' });
+    store.deleteNote({ id: removed.id });
+    const db = new DatabaseSync(databasePath);
+    db.prepare('DELETE FROM notes_fts WHERE note_id = ?').run(second.id);
+    const { keywordNotes, checkNotesFtsHealth } = require('../electron/backend/noteSearch.cjs');
+    for (const equalCount of [false, true]) {
+      if (equalCount) db.prepare('INSERT INTO notes_fts (note_id, title, content_text, excerpt) VALUES (?, ?, ?, ?)').run(removed.id, 'alpha deleted', 'alpha common', '');
+      const readOnlyDb = new DatabaseSync(databasePath, { readOnly: true });
+      const result = keywordNotes(readOnlyDb, { query: 'alpha', limit: 10 });
+      assert.deepEqual(new Set(result.rows.map((row: any) => row.id)), new Set([first.id, second.id]));
+      assert.match(result.warning, /索引/);
+      const multiword = keywordNotes(readOnlyDb, { query: 'alpha common', limit: 10 });
+      assert.deepEqual(new Set(multiword.rows.map((row: any) => row.id)), new Set([first.id, second.id]));
+      assert.equal(checkNotesFtsHealth(readOnlyDb).stale, true);
+      readOnlyDb.close();
+      if (equalCount) assert.equal(result.ftsHealth.missingCount, 1);
+    }
+    db.close();
+  } finally { store.close(); cleanup(dataDir); }
+});
+
+test('note chunk overlap starts on complete English words', () => {
+  const { chunkNote } = require('../electron/backend/noteSearch.cjs');
+  const text = ('研究内容 alpha thesis considers multiple important scientific questions. ').repeat(70);
+  const chunks = chunkNote({ id: 'x', content: text }, 240);
+  assert.ok(chunks.length > 2);
+  for (const chunk of chunks.slice(1)) {
+    assert.match(chunk.text, /^(研究内容|alpha|thesis|considers|multiple|important|scientific|questions)/);
+  }
+});

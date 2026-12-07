@@ -56,6 +56,7 @@ const {
   normalizeCitationKey,
 } = require('../backend/metadataValidation.cjs');
 const { UPDATABLE_PAPER_FIELDS } = require('../backend/paperMetadataFields.cjs');
+const { buildPaperNotesPredicate, checkNotesFtsHealth } = require('../backend/noteSearch.cjs');
 const { createNoteStore, queryNoteTags, queryNoteFolders, extractNoteAnchorIds } = require('../backend/noteStore.cjs');
 const { parseMarkdownToTiptap } = require('../../src/shared/markdownToTiptap.cjs');
 const {
@@ -1147,21 +1148,27 @@ class PaperQuayKnowledgeService {
     }
   }
 
-  getNotesStats() {
+  getNotesStats({ paperId = '' } = {}) {
     const notesDb = this.getNotesDb();
     if (!notesDb) return { notes: { available: false } };
     try {
       if (getTableColumns(notesDb, 'notes').size === 0) return { notes: { available: false } };
-      const rows = notesDb.prepare(`
-        SELECT type, COUNT(*) AS n FROM notes WHERE deleted_at IS NULL GROUP BY type
-      `).all();
+      const predicate = paperId ? buildPaperNotesPredicate(notesDb, paperId) : null;
+      const rows = notesDb.prepare(`SELECT type, COUNT(*) AS n FROM notes WHERE deleted_at IS NULL ${predicate ? `AND ${predicate.sql}` : ''} GROUP BY type`).all(...(predicate?.params || []));
       const byType = {};
       let total = 0;
       for (const row of rows) {
         byType[row.type] = Number(row.n) || 0;
         total += Number(row.n) || 0;
       }
-      return { notes: { available: true, total, byType } };
+      if (paperId) {
+        const direct = buildPaperNotesPredicate(notesDb, paperId, { paperIdOnly: true });
+        const directCount = Number(notesDb.prepare(`SELECT COUNT(*) AS n FROM notes WHERE deleted_at IS NULL AND ${direct.sql}`).get(...direct.params).n);
+        // Linked notes are those in the union that were not already counted as direct notes.
+        return { notes: { available: true, scope: 'paper', paperId, total, byType, directCount, linkedCount: total - directCount } };
+      }
+      const health = checkNotesFtsHealth(notesDb);
+      return { notes: { available: true, total, byType, ...(health.stale ? { ftsIndexed: health.ftsCount, ftsStale: true } : {}) } };
     } finally {
       notesDb.close();
     }
@@ -1628,11 +1635,9 @@ class PaperQuayKnowledgeService {
         try {
           const noteCols = getTableColumns(notesDb, 'notes');
           if (noteCols.size > 0) {
-            const hasLinkedCol = noteCols.has('linked_paper_id');
-            const whereClause = hasLinkedCol
-              ? 'deleted_at IS NULL AND (paper_id = ? OR linked_paper_id = ?)'
-              : 'deleted_at IS NULL AND paper_id = ?';
-            const params = hasLinkedCol ? [id, id, safeLimit] : [id, safeLimit];
+            const predicate = buildPaperNotesPredicate(notesDb, id);
+            const whereClause = `deleted_at IS NULL AND ${predicate.sql}`;
+            const params = [...predicate.params, safeLimit];
             const noteRows = notesDb.prepare(`
               SELECT id, title, type, page_kind AS pageKind, updated_at AS updatedAt
               FROM notes
@@ -1882,7 +1887,7 @@ class PaperQuayKnowledgeService {
       }
     }
 
-    const notesStats = this.getNotesStats().notes;
+    const notesStats = this.getNotesStats({ paperId: id }).notes;
     const references = this.listPaperReferences({ paperId: id, limit: boundedInt(referenceLimit, 10, 1, 50), resolveInLibrary: true });
     const annotations = includeAnnotations
       ? this.listAnnotations({ paperId: id, limit: boundedInt(annotationLimit, 5, 1, 20) })
@@ -2331,9 +2336,11 @@ class PaperQuayKnowledgeService {
     }
   }
 
-  readPaperContent({ paperId, pageIndex = null, limit = 20 } = {}) {
+  readPaperContent({ paperId, pageIndex = null, limit = 20, sourceType = 'auto' } = {}) {
     const id = cleanString(paperId);
     if (!id) throw new Error('paperId is required');
+
+    if (!['auto', 'mineru-markdown', 'pdf-text', 'all'].includes(sourceType)) throw new Error(`Invalid sourceType: ${sourceType}`);
 
     if (this.getExcludedPaperIds().has(id)) {
       return { paperId: id, chunks: [], total: 0 };
@@ -2350,45 +2357,30 @@ class PaperQuayKnowledgeService {
 
     try {
       const safeLimit = Math.max(1, Math.min(100, Number(limit) || 20));
-      const conditions = ['c.document_key = ?', "c.source_type != 'note'"];
-      if (getTableColumns(ragDb, 'rag_indexes').has('status')) {
-        conditions.push("EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND i.status = 'ready')");
-      }
+      const ready = getTableColumns(ragDb, 'rag_indexes').has('status');
+      const readyClause = ready ? "AND EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND i.status = 'ready')" : '';
+      const sourceSql = ready
+        ? "SELECT DISTINCT source_type AS sourceType FROM rag_indexes WHERE document_key = ? AND source_type != 'note' AND status = 'ready' ORDER BY source_type"
+        : "SELECT DISTINCT source_type AS sourceType FROM rag_chunks WHERE document_key = ? AND source_type != 'note' ORDER BY source_type";
+      const availableSources = ragDb.prepare(sourceSql).all(id).map((row) => row.sourceType);
+      const hasPage = pageIndex !== null && pageIndex !== undefined && pageIndex !== '';
+      const conditions = ["c.document_key = ?", "c.source_type != 'note'"];
       const params = [id];
-
-      if (pageIndex !== null && pageIndex !== undefined && pageIndex !== '') {
-        conditions.push('page_index = ?');
-        params.push(Number(pageIndex));
+      if (hasPage) { conditions.push('c.page_index = ?'); params.push(Number(pageIndex)); }
+      if (sourceType !== 'all' && sourceType !== 'auto') { conditions.push('c.source_type = ?'); params.push(sourceType); }
+      const dual = sourceType === 'auto' && availableSources.includes('mineru-markdown') && availableSources.includes('pdf-text');
+      if (dual) {
+        conditions.push("(c.source_type = 'mineru-markdown' OR (c.source_type = 'pdf-text' AND NOT EXISTS (SELECT 1 FROM rag_chunks m WHERE m.document_key = c.document_key AND m.source_type = 'mineru-markdown' AND m.page_index IS c.page_index)))");
+      } else if (sourceType === 'auto' && availableSources.length) {
+        conditions.push('c.source_type = ?'); params.push(availableSources[0]);
       }
-
-      params.push(safeLimit);
-
-      const sql = `
-        SELECT
-          chunk_id AS chunkId,
-          source_type AS sourceType,
-          chunk_index AS chunkIndex,
-          page_index AS pageIndex,
-          block_id AS blockId,
-          text
-        FROM rag_chunks c
-        WHERE ${conditions.join(' AND ')}
-        ORDER BY chunk_index
-        LIMIT ?
-      `;
-
-      const rows = ragDb.prepare(sql).all(...params);
-      const chunks = rows.map((row) => ({
-        chunkId: row.chunkId,
-        sourceType: row.sourceType,
-        chunkIndex: row.chunkIndex,
-        pageIndex: row.pageIndex !== null ? Number(row.pageIndex) : null,
-        pageNumber: row.pageIndex !== null ? Number(row.pageIndex) + 1 : null,
-        blockId: row.blockId,
-        text: row.text,
-      }));
-
-      return { paperId: id, chunks, total: chunks.length };
+      const order = sourceType === 'all' ? 'c.source_type ASC, c.chunk_index ASC' : 'COALESCE(c.page_index, 999999), c.chunk_index';
+      const rows = ragDb.prepare(`SELECT c.chunk_id AS chunkId, c.source_type AS sourceType, c.chunk_index AS chunkIndex, c.page_index AS pageIndex, c.block_id AS blockId, c.text FROM rag_chunks c WHERE ${conditions.join(' AND ')} ${readyClause} ORDER BY ${order} LIMIT ?`).all(...params, safeLimit);
+      const chunks = rows.map((row) => ({ ...row, pageIndex: row.pageIndex !== null ? Number(row.pageIndex) : null, pageNumber: row.pageIndex !== null ? Number(row.pageIndex) + 1 : null }));
+      const fallbackPages = dual ? [...new Set(chunks.filter((row) => row.sourceType === 'pdf-text' && row.pageIndex !== null).map((row) => row.pageIndex + 1))].sort((x, y) => x - y) : [];
+      const returnedSources = [...new Set(chunks.map((row) => row.sourceType))];
+      const effectiveSource = sourceType === 'all' ? 'all' : sourceType !== 'auto' ? sourceType : returnedSources.length > 1 ? 'mixed' : returnedSources[0] || availableSources[0] || null;
+      return { paperId: id, chunks, total: chunks.length, availableSources, effectiveSource, fallbackUsed: dual && chunks.some((row) => row.sourceType === 'pdf-text'), fallbackPages };
     } finally {
       ragDb.close();
     }
@@ -2456,13 +2448,12 @@ class PaperQuayKnowledgeService {
     const query = cleanString(request.query);
     const limit = Math.max(1, Math.min(50, Number(request.limit) || 10));
     // Keep unconfigured/keyword calls synchronous for existing local integrations.
-    const legacy = this.searchNotesKeyword({ ...request, limit });
     const embeddingDisabled = cleanString(process.env.PAPERQUAY_MCP_EMBEDDING).toLowerCase() === 'off';
     const embedding = request.mode === 'keyword' || embeddingDisabled
       ? null : resolveNoteEmbedding(this.appPaths);
     const db = this.getNotesDb();
     if (!db) return {
-      ...legacy, retrievalMode: 'keyword',
+      notes: [], total: 0, message: `Notes database not found at: ${this.appPaths.notesDatabasePath}`, retrievalMode: 'keyword',
       ...(query && request.mode !== 'keyword' ? { warning: '笔记库不可用，已降级为关键词检索。' } : {}),
     };
     let keyword;
@@ -2472,14 +2463,18 @@ class PaperQuayKnowledgeService {
       db.close();
       throw error;
     }
+    const mapNote = (row, channels, score) => ({
+      id: row.id, paperId: row.paper_id, type: row.type, pageKind: row.page_kind ?? null,
+      title: row.title, content: row.content_text || row.content, excerpt: row.excerpt || null,
+      pageNumber: row.pdf_page_number || null, highlightColor: row.highlight_color || null,
+      isFavorite: Boolean(row.is_favorite), updatedAt: row.updated_at, channels,
+      ...(score === undefined ? {} : { score }),
+    });
     if (!query || !embedding) {
+      const notes = keyword.rows.map((row) => mapNote(row, [keyword.channel]));
       db.close();
-      return {
-        ...legacy, retrievalMode: 'keyword',
-        notes: legacy.notes.map((note) => ({ ...note, channels: [keyword.channel] })),
-        ...(query && request.mode !== 'keyword'
-          ? { warning: 'Embedding 未配置或已禁用，已降级为关键词检索。' } : {}),
-      };
+      const warning = [query && request.mode !== 'keyword' ? 'Embedding 未配置或已禁用，已降级为关键词检索。' : '', keyword.warning].filter(Boolean).join(' ');
+      return { notes, total: notes.length, retrievalMode: 'keyword', ...(keyword.ftsHealth ? { ftsHealth: keyword.ftsHealth } : {}), ...(warning ? { warning } : {}) };
     }
     const run = async () => {
       let ragDb;
@@ -2496,164 +2491,12 @@ class PaperQuayKnowledgeService {
         });
         // Recheck after network/worker awaits: a concurrent delete must invalidate the hit.
         const notes = result.notes.filter((row) => db.prepare('SELECT 1 FROM notes WHERE id = ? AND deleted_at IS NULL').get(row.id))
-          .map((row) => ({
-            id: row.id, paperId: row.paper_id, type: row.type, pageKind: row.page_kind ?? null,
-            title: row.title, content: row.content_text || row.content, excerpt: row.excerpt || null,
-            pageNumber: row.pdf_page_number || null, highlightColor: row.highlight_color || null,
-            isFavorite: Boolean(row.is_favorite), updatedAt: row.updated_at, channels: row.channels, score: row.score,
-          }));
-        return { ...result, notes, total: notes.length };
+          .map((row) => mapNote(row, row.channels, row.score));
+        const warning = [result.warning, keyword.warning].filter(Boolean).join(' ');
+        return { ...result, notes, total: notes.length, ...(keyword.ftsHealth ? { ftsHealth: keyword.ftsHealth } : {}), ...(warning ? { warning } : {}) };
       } finally { ragDb?.close(); db.close(); }
     };
     return run();
-  }
-
-  searchNotesKeyword({
-    query = '',
-    paperId = '',
-    pageKind = '',
-    tag = '',
-    type = '',
-    noteIds = [],
-    linkedPaperId = '',
-    limit = 10,
-  } = {}) {
-    const db = this.getNotesDb();
-    if (!db) {
-      return {
-        notes: [],
-        total: 0,
-        message: `Notes database not found at: ${this.appPaths.notesDatabasePath}`,
-      };
-    }
-
-    try {
-      const cleanQuery = cleanString(query).toLowerCase();
-      const targetPaperId = cleanString(paperId);
-      const targetPageKind = cleanString(pageKind);
-      const targetTag = cleanString(tag).replace(/^#/, '');
-      const targetType = cleanString(type);
-      const targetLinkedPaperId = cleanString(linkedPaperId);
-      const targetNoteIds = Array.isArray(noteIds)
-        ? [...new Set(noteIds.map(cleanString).filter(Boolean))]
-        : [];
-      const safeLimit = Math.max(1, Math.min(50, Number(limit) || 10));
-      const noteColumns = new Set(db.prepare('PRAGMA table_info(notes)').all().map((row) => row.name));
-      const hasPageKind = noteColumns.has('page_kind');
-
-      const conditions = ['deleted_at IS NULL'];
-      const params = [];
-
-      if (targetNoteIds.length > 0) {
-        conditions.push('id IN (SELECT value FROM json_each(?))');
-        params.push(JSON.stringify(targetNoteIds));
-      }
-      if (targetPaperId) {
-        conditions.push('(paper_id = ? OR linked_paper_id = ?)');
-        params.push(targetPaperId, targetPaperId);
-      }
-      if (targetLinkedPaperId) {
-        conditions.push('linked_paper_id = ?');
-        params.push(targetLinkedPaperId);
-      }
-      if (targetType) {
-        if (!['highlight', 'area', 'standalone', 'ai-chat'].includes(targetType)) {
-          throw new Error(`Unsupported note type: ${targetType}`);
-        }
-        conditions.push('type = ?');
-        params.push(targetType);
-      }
-      if (targetTag) {
-        conditions.push('id IN (SELECT note_id FROM note_tags WHERE lower(tag) = lower(?))');
-        params.push(targetTag);
-      }
-      if (targetPageKind) {
-        if (!['paper-card', 'concept', 'synthesis', 'qa', 'excerpt', 'index', 'log', 'overview'].includes(targetPageKind)) {
-          throw new Error(`Unsupported note page kind: ${targetPageKind}`);
-        }
-        if (!hasPageKind) {
-          return { notes: [], total: 0 };
-        }
-        conditions.push('page_kind = ?');
-        params.push(targetPageKind);
-      }
-
-      const selectSql = `
-        SELECT
-          id,
-          paper_id AS paperId,
-          type,
-          ${hasPageKind ? 'page_kind' : 'NULL'} AS pageKind,
-          title,
-          content_text AS contentText,
-          content,
-          excerpt,
-          pdf_page_number AS pageNumber,
-          highlight_color AS highlightColor,
-          is_favorite AS isFavorite,
-          created_at AS createdAt,
-          updated_at AS updatedAt
-        FROM notes
-      `;
-      const orderLimitSql = `
-        ORDER BY is_pinned DESC, updated_at DESC, created_at DESC, id ASC
-        LIMIT ?
-      `;
-
-      let rows;
-      if (cleanQuery) {
-        const ftsExists = db.prepare(
-          `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts' LIMIT 1`,
-        ).get();
-        const queryTokens = cleanQuery.split(/\s+/).filter(Boolean);
-        // trigram 对少于 3 个字符的 token 不可检索；这类短查询直接走
-        // LIKE，避免中文短词在 FTS 路径下出现假阴性。
-        if (ftsExists && queryTokens.every((token) => token.length >= 3)) {
-          try {
-            const ftsQuery = queryTokens
-              .map((token) => `"${token.replaceAll('"', '""')}"`)
-              .join(' AND ');
-            const ftsConditions = [...conditions, 'notes.id IN (SELECT note_id FROM notes_fts WHERE notes_fts MATCH ?)'];
-            const ftsParams = [...params, ftsQuery, safeLimit];
-            rows = db.prepare(`${selectSql} WHERE ${ftsConditions.join(' AND ')} ${orderLimitSql}`).all(...ftsParams);
-          } catch {
-            rows = undefined;
-          }
-        }
-
-        if (!rows || rows.length === 0) {
-          const pattern = `%${cleanQuery}%`;
-          const likeConditions = [...conditions, `(
-            lower(title) LIKE ?
-            OR lower(content) LIKE ?
-            OR lower(COALESCE(content_text, '')) LIKE ?
-            OR lower(COALESCE(excerpt, '')) LIKE ?
-          )`];
-          rows = db.prepare(`${selectSql} WHERE ${likeConditions.join(' AND ')} ${orderLimitSql}`)
-            .all(...params, pattern, pattern, pattern, pattern, safeLimit);
-        }
-      } else {
-        rows = db.prepare(`${selectSql} WHERE ${conditions.join(' AND ')} ${orderLimitSql}`)
-          .all(...params, safeLimit);
-      }
-      const notes = rows.map((row) => ({
-        id: row.id,
-        paperId: row.paperId,
-        type: row.type,
-        pageKind: row.pageKind,
-        title: row.title,
-        content: row.contentText || row.content,
-        excerpt: row.excerpt || null,
-        pageNumber: row.pageNumber || null,
-        highlightColor: row.highlightColor || null,
-        isFavorite: Boolean(row.isFavorite),
-        updatedAt: row.updatedAt,
-      }));
-
-      return { notes, total: notes.length };
-    } finally {
-      db.close();
-    }
   }
 
   async zoteroListCollections({ dataDir = '' } = {}) {

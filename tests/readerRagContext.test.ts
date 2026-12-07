@@ -41,6 +41,111 @@ test('PDF chunks preserve first, later, and empty-page locations', () => {
   assert.equal(buildPdfRagChunks('Plain text without a page marker.')[0]?.pageIndex, null);
 });
 
+test('PDF overlap advances past chopped English words, identifiers and numeric tokens', () => {
+  for (const token of ['This', 'identifier_name', 'well-known', '123.14']) {
+    const prefix = `${'background '.repeat(70)}${'x'.repeat(6)} `;
+    assert.equal(prefix.length, 777);
+    const phrase = `${token} thesis considers the Chicago transportation network`;
+    const text = `${`${prefix}${phrase} ${'supporting evidence '.repeat(10)}`.slice(0, 898)}. ${'Further analysis supports these findings. '.repeat(60)}`;
+    const chunks = buildPdfRagChunks(text);
+
+    assert.ok(chunks.length > 2);
+    assert.equal(chunks[0].endOffset, 900);
+    assert.equal(chunks[1].startOffset, 777 + token.length + 1);
+    assert.match(chunks[1].text, /^thesis considers the Chicago/);
+    for (const chunk of chunks.slice(1)) {
+      const start = chunk.startOffset!;
+      assert.equal(/[A-Za-z0-9_]/.test(text[start - 1]) && /[A-Za-z0-9_]/.test(text[start]), false);
+      assert.doesNotMatch(chunk.text, /^(?:s thesis|\.14|-known)/);
+    }
+  }
+});
+
+test('PDF overlap chooses the first sentence start with at least 24 characters of context', () => {
+  for (const punctuation of ['. ', '! ', '? ', '。” ', '！', '？', '；', '\n']) {
+    const prefix = 'background '.repeat(72);
+    const firstSentence = `Mixed 中文 and English evidence${punctuation}`;
+    const firstStart = prefix.length + firstSentence.length;
+    const secondSentence = `First meaningful overlap${punctuation}`;
+    const text = `${`${prefix}${firstSentence}${secondSentence}${'supporting evidence '.repeat(10)}`.slice(0, 898)}. ${'More findings follow. '.repeat(70)}`;
+    const chunks = buildPdfRagChunks(text);
+
+    assert.equal(chunks[0].endOffset, 900);
+    assert.equal(chunks[1].startOffset, firstStart);
+    assert.match(chunks[1].text, /^First meaningful overlap/);
+    assert.ok(chunks[0].endOffset! - firstStart >= 24);
+  }
+});
+
+test('PDF overlap ignores decimal and unspaced abbreviation dots and too-late sentences', () => {
+  const prefix = `${'background '.repeat(70)}${'x'.repeat(6)} `;
+  const text = `${`${prefix}This thesis uses 3.14 and e.g.data in a well-known model ${'evidence '.repeat(15)}`.slice(0, 880)}. Late sentence. ${'Further observations follow. '.repeat(70)}`;
+  const chunks = buildPdfRagChunks(text);
+
+  assert.equal(chunks[0].endOffset, 897);
+  assert.equal(chunks[1].startOffset, prefix.length);
+  assert.match(chunks[1].text, /^This thesis uses 3\.14 and e\.g\.data/);
+});
+
+test('PDF overlap falls back to punctuation separators and skips leading whitespace', () => {
+  for (const overlap of ['word,next', '    next']) {
+    const text = `${'x'.repeat(778)}${overlap}${'y'.repeat(120 - overlap.length)}. ${'More evidence follows. '.repeat(70)}`;
+    const chunks = buildPdfRagChunks(text);
+
+    assert.equal(chunks[0].endOffset, 900);
+    assert.equal(chunks[1].startOffset, overlap.startsWith('word') ? 783 : 782);
+    assert.match(chunks[1].text, /^next/);
+  }
+});
+
+test('PDF chunks make strict forward progress through long unspaced tokens', () => {
+  const text = 'a'.repeat(3_600);
+  const chunks = buildPdfRagChunks(text);
+
+  assert.equal(chunks.length, 4);
+  assert.equal(chunks.map((chunk) => chunk.text).join(''), text);
+  for (let index = 1; index < chunks.length; index += 1) {
+    assert.equal(chunks[index].startOffset, chunks[index - 1].endOffset);
+    assert.ok(chunks[index].startOffset! > chunks[index - 1].startOffset!);
+  }
+});
+
+test('PDF overlap keeps display math intact when aligning sentence and token boundaries', () => {
+  for (const prefix of ['x'.repeat(790), 'x'.repeat(778)]) {
+    const math = '$$a + b. c + d = 3.14$$';
+    const text = `${`${prefix}${math} ${'evidence '.repeat(20)}`.slice(0, 898)}. ${'Further findings follow. '.repeat(70)}`;
+    const chunks = buildPdfRagChunks(text);
+    const mathStart = text.indexOf('$$');
+    const mathEnd = mathStart + math.length;
+
+    assert.ok(chunks.length > 1 && chunks.length < 10);
+    assert.equal(chunks[1].startOffset, mathStart);
+    for (const [index, chunk] of chunks.entries()) {
+      assert.equal(chunk.startOffset! > mathStart && chunk.startOffset! < mathEnd, false);
+      assert.equal(chunk.endOffset! > mathStart && chunk.endOffset! < mathEnd, false);
+      if (chunk.text.includes('$$')) assert.ok(chunk.text.includes(math));
+      if (index > 0) assert.ok(chunk.startOffset! > chunks[index - 1].startOffset!);
+    }
+  }
+});
+
+test('PDF chunks advance past a long protected display math block', () => {
+  const math = `$$${'a+b='.repeat(275)}0$$`;
+  const text = `${math} ${'Following evidence supports the conclusion. '.repeat(60)}`;
+  const chunks = buildPdfRagChunks(text);
+  const mathStart = text.indexOf('$$');
+  const mathEnd = mathStart + math.length;
+
+  assert.ok(chunks.length > 2 && chunks.length < 10);
+  assert.equal(chunks.filter((chunk) => chunk.text.includes(math)).length, 1);
+  assert.ok(chunks.some((chunk) => chunk.startOffset === mathEnd));
+  for (const [index, chunk] of chunks.entries()) {
+    assert.equal(chunk.startOffset! > mathStart && chunk.startOffset! < mathEnd, false);
+    assert.equal(chunk.endOffset! > mathStart && chunk.endOffset! < mathEnd, false);
+    if (index > 0) assert.ok(chunk.startOffset! > chunks[index - 1].startOffset!);
+  }
+});
+
 test('legacy PDF first-page hit gets a location only when its text matches', () => {
   const chunks = buildPdfRagChunks(`# Page 3\n${'First nonempty page. '.repeat(100)}\n# Page 4\nNext page.`);
   const preparedSources = [{ sourceType: 'pdf-text' as const, sourceSignature: 'sig', chunks }];

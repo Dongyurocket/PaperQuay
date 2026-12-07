@@ -325,3 +325,26 @@ test('get_paper_brief aggregates metadata, index, outline, notes and references'
     cleanupDir(dataDir);
   }
 });
+
+
+test('paper brief and graph count the same distinct linked notes', () => {
+  const dataDir = setupFixture();
+  try {
+    const db = new DatabaseSync(path.join(dataDir, 'paperquay-notes.sqlite'));
+    db.exec(`ALTER TABLE notes ADD COLUMN linked_paper_id TEXT;
+      ALTER TABLE notes ADD COLUMN page_kind TEXT;
+      CREATE TABLE note_paper_links (note_id TEXT, paper_id TEXT);
+      INSERT INTO notes VALUES ('global', 'global-notes', 'standalone', 'Global', 'alpha', 'alpha', NULL, NULL, NULL, NULL, 1, 1, NULL, NULL, NULL);
+      INSERT INTO notes VALUES ('deleted', 'p1', 'standalone', 'Deleted', 'alpha', 'alpha', NULL, NULL, NULL, NULL, 1, 1, 1, NULL, NULL);
+      INSERT INTO note_paper_links VALUES ('global', 'p1'), ('n1', 'p1');`);
+    db.close();
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+    const stats = service.getPaperBrief({ paperId: 'p1' }).notes;
+    assert.equal(stats.total, 4);
+    assert.equal(stats.directCount, 3);
+    assert.equal(stats.linkedCount, 1);
+    assert.equal(service.getPaperBrief({ paperId: 'p2' }).notes.total, 0);
+    const graph = service.getPaperGraphNeighbors({ paperId: 'p1', includeSemantic: false, includeCitations: false, includeCoAuthors: false, includeCustomRelations: false });
+    assert.ok(graph.linkedNotes.some((note: any) => note.noteId === 'global'));
+  } finally { cleanupDir(dataDir); }
+});

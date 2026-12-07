@@ -289,8 +289,44 @@ function findNextChunkStart(
     return previousEnd;
   }
 
-  const nextWhitespace = text.slice(overlapStart).search(/\S/);
-  return nextWhitespace < 0 ? previousEnd : overlapStart + nextWhitespace;
+  const overlapText = text.slice(overlapStart, previousEnd);
+  const sentenceBoundary = /(?:[。！？；][”’」』）)]*\s*|[.!?][”’」』）)]*\s+|\n+\s*)/g;
+  for (const match of overlapText.matchAll(sentenceBoundary)) {
+    const candidate = overlapStart + match.index + match[0].length;
+    if (
+      candidate > previousStart &&
+      candidate < previousEnd &&
+      previousEnd - candidate >= 24 &&
+      !findEnclosingSpan(candidate, protectedSpans)
+    ) {
+      return candidate;
+    }
+  }
+
+  let candidate = overlapStart;
+  if (
+    overlapStart > previousStart &&
+    (
+      (/[A-Za-z0-9_]/.test(text[overlapStart - 1]) && /[A-Za-z0-9_]/.test(text[overlapStart])) ||
+      /(?:[A-Za-z0-9_][.-]|[.-][A-Za-z0-9_])/.test(text.slice(overlapStart - 1, overlapStart + 1))
+    )
+  ) {
+    // Prefer whitespace so decimal points and hyphens stay with their token.
+    const separator = overlapText.match(/\s+\S/) ?? overlapText.match(/[^A-Za-z0-9_.-]\s*\S/);
+    candidate = separator ? overlapStart + separator.index! + separator[0].length - 1 : previousEnd;
+  } else if (/\s/.test(text[overlapStart])) {
+    const nextNonWhitespace = overlapText.search(/\S/);
+    candidate = nextNonWhitespace < 0 ? previousEnd : overlapStart + nextNonWhitespace;
+  }
+
+  const candidateSpan = findEnclosingSpan(candidate, protectedSpans);
+  if (candidateSpan) {
+    candidate = candidateSpan.start > previousStart && candidateSpan.start >= overlapStart
+      ? candidateSpan.start
+      : candidateSpan.end;
+  }
+
+  return candidate >= previousEnd || candidate <= previousStart ? previousEnd : candidate;
 }
 
 function splitTextWithOverlap(

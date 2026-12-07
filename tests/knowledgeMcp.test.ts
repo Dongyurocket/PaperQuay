@@ -890,3 +890,48 @@ test('read_paper_figure rejects image assets outside the current MinerU cache di
     cleanupDir(dataDir);
   }
 });
+
+
+test('read_paper_content selects MinerU per page and reports PDF fallback', () => {
+  const dataDir = setupTestEnvironment();
+  try {
+    const db = new DatabaseSync(path.join(dataDir, 'paperquay-rag.sqlite'));
+    db.exec(`CREATE TABLE rag_indexes (document_key TEXT, source_type TEXT, status TEXT);
+      INSERT INTO rag_indexes VALUES ('paper-1', 'mineru-markdown', 'ready'), ('paper-1', 'pdf-text', 'ready');
+      INSERT INTO rag_chunks (document_key, source_type, chunk_id, chunk_index, page_index, text) VALUES
+      ('paper-1', 'pdf-text', 'pdf-0', 0, 0, 'duplicate'),
+      ('paper-1', 'pdf-text', 'pdf-2', 1, 2, 'fallback');`);
+    db.close();
+    const service = new PaperQuayKnowledgeService({ dataDir });
+    const mixed = service.readPaperContent({ paperId: 'paper-1' });
+    assert.equal(mixed.total, 3);
+    assert.equal(mixed.effectiveSource, 'mixed');
+    assert.deepEqual(mixed.fallbackPages, [3]);
+    const page = service.readPaperContent({ paperId: 'paper-1', pageIndex: 2 });
+    assert.equal(page.effectiveSource, 'pdf-text');
+    assert.equal(page.fallbackUsed, true);
+    assert.equal(service.readPaperContent({ paperId: 'paper-1', sourceType: 'pdf-text' }).total, 2);
+    assert.deepEqual(service.readPaperContent({ paperId: 'paper-1', sourceType: 'all' }).chunks.map((c: any) => c.sourceType), ['mineru-markdown', 'mineru-markdown', 'pdf-text', 'pdf-text']);
+    assert.throws(() => service.readPaperContent({ paperId: 'paper-1', sourceType: 'bad' }), /sourceType/);
+  } finally { cleanupDir(dataDir); }
+});
+
+
+test('keyword note search follows link table in FTS and filter-only queries', () => {
+  const dataDir = setupTestEnvironment();
+  try {
+    const db = new DatabaseSync(path.join(dataDir, 'paperquay-notes.sqlite'));
+    db.exec(`CREATE TABLE note_paper_links (note_id TEXT, paper_id TEXT);
+      INSERT INTO note_paper_links VALUES ('n-1', 'paper-2');
+      CREATE VIRTUAL TABLE notes_fts USING fts5(note_id UNINDEXED, title, content_text, excerpt, tokenize='trigram');
+      INSERT INTO notes_fts SELECT id, title, content_text, COALESCE(excerpt, '') FROM notes;`);
+    db.close();
+    const service = new PaperQuayKnowledgeService({ dataDir });
+    for (const query of ['线性投影', '']) {
+      const result = service.searchNotes({ query, paperId: 'paper-2', mode: 'keyword' });
+      assert.equal(result.total, 1);
+      assert.equal(result.notes[0].id, 'n-1');
+      if (query) assert.ok(result.notes[0].channels.includes('fts'));
+    }
+  } finally { cleanupDir(dataDir); }
+});

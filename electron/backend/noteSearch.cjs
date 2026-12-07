@@ -58,34 +58,65 @@ function scoreNoteLikeRow(row, query, terms) {
   return score;
 }
 
-function noteConditions(db, request) {
+function buildPaperNotesPredicate(db, paperId, { tableAlias = '', paperIdOnly = false } = {}) {
+  const col = (name) => tableAlias ? `${tableAlias}.${name}` : name;
+  const clauses = [`${col('paper_id')} = ?`];
+  const params = [paperId];
+  if (!paperIdOnly) {
+    const columns = new Set(db.prepare('PRAGMA table_info(notes)').all().map((row) => row.name));
+    if (columns.has('linked_paper_id')) { clauses.push(`${col('linked_paper_id')} = ?`); params.push(paperId); }
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_paper_links'").get()) {
+      clauses.push(`${col('id')} IN (SELECT npl.note_id FROM note_paper_links npl WHERE npl.paper_id = ?)`);
+      params.push(paperId);
+    }
+  }
+  return { sql: `(${clauses.join(' OR ')})`, params };
+}
+
+function checkNotesFtsHealth(db) {
+  const liveCount = Number(db.prepare('SELECT COUNT(*) AS n FROM notes WHERE deleted_at IS NULL').get().n);
+  const exists = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'").get());
+  if (!exists) return { exists, stale: false, liveCount, ftsCount: 0, missingCount: 0 };
+  const ftsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM notes_fts').get().n);
+  const missingCount = ftsCount === liveCount ? Number(db.prepare('SELECT COUNT(*) AS n FROM notes n LEFT JOIN notes_fts f ON f.note_id = n.id WHERE n.deleted_at IS NULL AND f.note_id IS NULL').get().n) : 0;
+  return { exists, stale: ftsCount !== liveCount || missingCount > 0, liveCount, ftsCount, missingCount };
+}
+
+function noteConditions(db, request, { tableAlias = '' } = {}) {
+  const col = (name) => tableAlias ? `${tableAlias}.${name}` : name;
   const columns = new Set(db.prepare('PRAGMA table_info(notes)').all().map((row) => row.name));
-  const conditions = ['deleted_at IS NULL'];
+  const conditions = [`${col('deleted_at')} IS NULL`];
   const params = [];
   if (Array.isArray(request.noteIds)) {
-    conditions.push('id IN (SELECT value FROM json_each(?))');
-    params.push(JSON.stringify(request.noteIds.filter((id) => typeof id === 'string')));
+    const ids = request.noteIds.filter((id) => typeof id === 'string');
+    if (ids.length === 0) {
+      conditions.push('0');
+    } else {
+      conditions.push(`${col('id')} IN (SELECT value FROM json_each(?))`);
+      params.push(JSON.stringify(ids));
+    }
   }
   if (request.paperId) {
-    conditions.push(request.paperIdOnly ? 'paper_id = ?' : '(paper_id = ? OR linked_paper_id = ?)');
-    params.push(request.paperId);
-    if (!request.paperIdOnly) params.push(request.paperId);
+    const predicate = buildPaperNotesPredicate(db, request.paperId, { tableAlias, paperIdOnly: request.paperIdOnly });
+    conditions.push(predicate.sql);
+    params.push(...predicate.params);
   }
   if (request.pageKind) {
     if (!PAGE_KINDS.includes(request.pageKind)) throw new Error(`Unsupported note page kind: ${request.pageKind}`);
-    conditions.push(columns.has('page_kind') ? 'page_kind = ?' : '0');
+    conditions.push(columns.has('page_kind') ? `${col('page_kind')} = ?` : '0');
     if (columns.has('page_kind')) params.push(request.pageKind);
   }
   if (request.linkedPaperId) {
-    conditions.push('linked_paper_id = ?');
-    params.push(request.linkedPaperId);
+    conditions.push(columns.has('linked_paper_id') ? `${col('linked_paper_id')} = ?` : '0');
+    if (columns.has('linked_paper_id')) params.push(request.linkedPaperId);
   }
   if (request.type) {
-    conditions.push('type = ?');
+    if (!['highlight', 'area', 'standalone', 'ai-chat'].includes(request.type)) throw new Error(`Unsupported note type: ${request.type}`);
+    conditions.push(`${col('type')} = ?`);
     params.push(request.type);
   }
   if (request.tag) {
-    conditions.push('id IN (SELECT note_id FROM note_tags WHERE lower(tag) = lower(?))');
+    conditions.push(`${col('id')} IN (SELECT note_id FROM note_tags WHERE lower(tag) = lower(?))`);
     params.push(String(request.tag).replace(/^#/, ''));
   }
   return { conditions, params };
@@ -102,16 +133,7 @@ function keywordNotes(db, request = {}) {
   const query = rawQuery.toLowerCase();
   const limit = Math.max(1, Math.min(100, Number(request.limit) || 10));
   const { conditions, params } = noteConditions(db, request);
-  const qualifiedConditions = conditions.map((clause) =>
-    clause.replace(/\b(deleted_at|id|paper_id|linked_paper_id|page_kind|type)\b/g, (col, _g, offset, full) => {
-      // 不替换子查询内 `SELECT note_id FROM note_tags` 等已无冲突字段；仅限定顶层 notes 列。
-      const before = full.slice(0, offset);
-      if (/\bFROM\s+note_tags\b/i.test(before) || /\bSELECT\s+value\b/i.test(before)) {
-        return col;
-      }
-      return `n.${col}`;
-    }),
-  );
+  const qualifiedConditions = noteConditions(db, request, { tableAlias: 'n' }).conditions;
   const defaultOrder = 'ORDER BY is_pinned DESC, updated_at DESC, created_at DESC, id ASC LIMIT ?';
 
   if (!query) {
@@ -122,6 +144,9 @@ function keywordNotes(db, request = {}) {
   const ftsExists = Boolean(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'").get(),
   );
+  const health = ftsExists ? checkNotesFtsHealth(db) : null;
+  const warning = health?.stale ? `notes_fts 索引与有效笔记数不一致（索引 ${health.ftsCount} / 有效 ${health.liveCount}${health.missingCount > 0 ? `，缺失 ${health.missingCount}` : ''}），已启用 LIKE 补全；建议打开 PaperQuay 桌面端自动重建笔记全文索引。` : '';
+  const healthInfo = warning ? { ftsHealth: health, warning } : {};
   const rawWhitespaceTokens = query.split(/\s+/).filter(Boolean);
   const shortTerms = extractShortCoreTerms(rawQuery);
   const contentTerms = tokenizeMixedLanguageText(rawQuery, { includeCjkBigrams: false });
@@ -189,7 +214,7 @@ function keywordNotes(db, request = {}) {
   // 当存在 <3 字符核心词（如双字中文“模型/误差”、双字英文缩写 RL/KL）或 FTS 0 行时，
   // 通过有界 LIKE 通道补全并按标题/正文命中相关性排序。
   let likeRows = [];
-  if (ftsRows.length === 0 || shortTerms.length > 0) {
+  if (ftsRows.length === 0 || shortTerms.length > 0 || health?.stale) {
     const likeTerms = [];
     const seenLike = new Set();
     const pushLike = (term) => {
@@ -198,7 +223,9 @@ function keywordNotes(db, request = {}) {
       seenLike.add(cleaned);
       likeTerms.push(cleaned);
     };
-    if (query.length >= 2) pushLike(query);
+    if (strictWhitespaceAnd) {
+      for (const term of rawWhitespaceTokens) pushLike(term);
+    } else if (query.length >= 2) pushLike(query);
     for (const term of shortTerms.slice(0, 6)) pushLike(term);
 
     if (likeTerms.length > 0) {
@@ -215,12 +242,12 @@ function keywordNotes(db, request = {}) {
       const rawCandidates = db.prepare(`
         SELECT * FROM notes
         WHERE ${conditions.join(' AND ')}
-          AND (${likeClauses.join(' OR ')})
+          AND (${likeClauses.join(strictWhitespaceAnd ? ' AND ' : ' OR ')})
         ORDER BY is_pinned DESC, updated_at DESC, created_at DESC, id ASC
         LIMIT ?
       `).all(...params, ...likeParams, candidateLimit);
 
-      const scoreTerms = shortTerms.length > 0 ? shortTerms : [rawQuery];
+      const scoreTerms = strictWhitespaceAnd ? rawWhitespaceTokens : shortTerms.length > 0 ? shortTerms : [rawQuery];
       likeRows = rawCandidates
         .map((row) => ({
           row,
@@ -239,17 +266,17 @@ function keywordNotes(db, request = {}) {
 
   if (ftsRows.length > 0) {
     if (likeRows.length === 0) {
-      return { rows: ftsRows.slice(0, limit), channel: 'fts' };
+      return { rows: ftsRows.slice(0, limit), channel: 'fts', ...healthInfo };
     }
     const merged = new Map();
     for (const row of ftsRows) merged.set(row.id, row);
     for (const row of likeRows) {
       if (!merged.has(row.id)) merged.set(row.id, row);
     }
-    return { rows: [...merged.values()].slice(0, limit), channel: 'fts' };
+    return { rows: [...merged.values()].slice(0, limit), channel: 'fts', ...healthInfo };
   }
 
-  return { rows: likeRows.slice(0, limit), channel: 'like' };
+  return { rows: likeRows.slice(0, limit), channel: 'like', ...healthInfo };
 }
 
 function noteProse(note) {
@@ -350,9 +377,21 @@ function splitLongSection(text, maxChars) {
     if (piece) parts.push(piece);
     if (end >= text.length) break;
     const overlap = Math.min(120, Math.max(24, Math.floor((end - start) * 0.2)));
-    start = Math.max(start + 1, end - overlap);
-    const whitespace = text.slice(start).search(/\S/);
-    if (whitespace >= 0) start += whitespace;
+    const rawOverlapStart = Math.max(start + 1, end - overlap);
+    let nextStart = rawOverlapStart;
+    for (const match of text.slice(rawOverlapStart, end).matchAll(/[.!?。！？；\n]\s*/g)) {
+      const candidate = rawOverlapStart + match.index + match[0].length;
+      if (candidate > start && end - candidate >= 24) nextStart = candidate;
+    }
+    if (nextStart === rawOverlapStart) {
+      if (/\s/.test(text[nextStart])) {
+        while (nextStart < end && /\s/.test(text[nextStart])) nextStart++;
+      } else if (/[A-Za-z0-9_]/.test(text[nextStart - 1]) && /[A-Za-z0-9_]/.test(text[nextStart])) {
+        while (nextStart < end && /[A-Za-z0-9_]/.test(text[nextStart])) nextStart++;
+        while (nextStart < end && /\s/.test(text[nextStart])) nextStart++;
+      }
+    }
+    start = Math.max(start + 1, nextStart);
   }
   return parts;
 }
@@ -388,4 +427,4 @@ function fuseNotes(vectorRows, keywordRows, channel, limit) {
   }));
 }
 
-module.exports = { keywordNotes, eligibleNoteRows, chunkNote, noteSignature, noteProse, fuseNotes };
+module.exports = { buildPaperNotesPredicate, checkNotesFtsHealth, keywordNotes, eligibleNoteRows, chunkNote, noteSignature, noteProse, fuseNotes };

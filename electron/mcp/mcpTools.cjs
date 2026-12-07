@@ -296,6 +296,12 @@ const RAW_TOOLS = [
           type: 'integer',
           description: '0-based page index to read chunks from a specific page.',
         },
+        sourceType: {
+          type: 'string',
+          enum: ['auto', 'mineru-markdown', 'pdf-text', 'all'],
+          default: 'auto',
+          description: 'Auto prefers mineru-markdown on each page and falls back to pdf-text on pages without MinerU content.',
+        },
         limit: {
           type: 'integer',
           description: 'Maximum chunks to return (default 20, max 100).',
