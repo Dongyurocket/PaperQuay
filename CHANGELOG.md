@@ -4,6 +4,36 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.5.6] - 2026-12-07
+
+本版本整合两轮深度治理：**识别结果规则清洗与正则化优化（Batch 1–4）** 与 **MCP 检索准确度、文本规范化与零摩擦接入修复（Batch 1–3 + F11）**，在 197 篇真实论文缓存（301,643 块 / 118,391 条公式 / 217,059 单元格）只读重放中将公式 KaTeX 严格模式总失败从 `231` 降至 `85`（−63.2%，清洗自伤回归 `40 → 0`），表格 `<`/`>` 截断与非幂等块全部归零，同时补齐 MCP 笔记统计、双源去重、页码双标、全源码图 `bundle-manifest`（`schemaVersion: 2`）与免 `env` 启动器。
+
+详细记录见 `docs/changes/2026-12-07-recognition-cleaning-and-normalization-optimization.md` 与 `docs/changes/2026-12-07-mcp-retrieval-fidelity-and-integration-remediation.md`。
+
+### 修复与改进
+
+- **公式清洗与 KaTeX 预处理止伤（`src/utils/markdown.ts`、`src/utils/katexConfig.ts`）**：收窄 `mergeSpacedLatexControlWords` 至无歧义多字母命令白名单，消除对合法 `\ ` 控制空格与 `\ ref` 的误合并；保护尾随 `\ }`；`normalizeLegacyTexFonts` 在前导宏/上下标场景保留外层 `{}`（修复 `\bar{\bf f}` 等重音公式）；扩充 6 个学术宏（`\mathbfit`/`\textdegree`/`\textmu`/`\framebox`/`\eqref`/`\ref`）；多 `\tag` 独立公式转为行内编号标签；用递归嵌套环境栈扫描器重写 `balanceLeftRightDelimiters`；修复嵌套花括号 `\text{...}`、同行货币/奇偶 `\$`、3+ 段 `snake_case`、中文区间 `~`、小数后独立单位数字、多行 `$$` 边界与 `normalizeMarkdownMath` 全部非幂等块（`8 → 0`）。
+- **表格 `<`/`>` 防截断、安全 HTML 与手改保护**：`src/utils/tableTranslation.ts` 与 `htmlTableToMarkdown` 修复公式内未转义 `<`/`>` 导致的截断（`27 → 0` / `2 → 0`），支持嵌套 `<table>` 外层正文抽取回写与 MathML `<mfrac>` 降级；`safeHtml.ts` 与 `NoteMathText.tsx` 补齐奇偶反斜杠、货币识别与尾随正文保留；人工编辑/AI 重析覆盖块透传 `skipOcrHeuristics: true`，避免二次启发式误伤。
+- **双层排版归一、MinerU 产物与次级模块收敛**：新增零 `require` 共享模块 `src/shared/typographyNormalize.cjs`（展示层展开 Unicode 连字、剥离 `\u00AD`/零宽/控制符并保留数学字母外观，检索层 `rag_chunks_fts` 独立内容表自动迁移并对称折叠数学字母）；保守断词保留复合词前缀（`aero-structural`、`Multi-fidelity`）同时正确闭合 `aerodynamics` 与跨行 `eV-\nTOL`；统一过滤 `page_aside_text`（`869/869`）；图片块同时保留图注与图脚注（`250/250`）；收敛列表过滤、分卷资产路径改写、译文/重析思考块剥离、PDF 元数据、划词合并与问答引用边界。
+- **MCP 检索数据正确性与分块重叠修复（Batch 1）**：`get_paper_brief`、`search_notes({ paperId })` 与 `get_paper_graph_neighbors` 统一按 `paper_id` / `linked_paper_id` / `note_paper_links` 三路去重并集统计，消除软删除与跨篇串库及 `noteSearch.cjs` 正则表别名陷阱；移除 `search_notes` 丢弃新结果的旧路径并新增严格只读 `checkNotesFtsHealth`（含等行数反连缺行检查、LIKE 补全与 `warning`）；`read_paper_content` 新增 `sourceType`（默认 `'auto'` 按页优先 `mineru-markdown`、缺页回退 `pdf-text`）；修复 `readerRag.ts` 与 `noteSearch.cjs` 重叠切片腰斩英文词尾问题。
+- **MCP 契约统一、F11 大纲指纹校验与 `v6` 版本递增（Batch 2）**：`get_paper_outline`、`get_paper_brief`、`list_annotations`、`read_paper_figure` 全线双标 `pageIndex`（0-based）与 `pageNumber`（1-based）；`read_paper_content` 支持 `pageNumber`、`pageStart`/`pageEnd`（最多 20 页）、`offset` 分页与仅标题页 `pageNotice`；`get_paper_brief` 支持 `outlineLimit` / `outlineMaxDepth` / `includeAiSummary` 与 `aiSummaryMeta`；非 `update_paper` 工具对未声明参数返回 `ignoredParameters` 与软 `warning`（工具总数保持 35）；新增 `src/shared/parseEditFingerprint.cjs` 供渲染端与 MCP 大纲共用 FNV-1a-64 指纹跳过过期编辑；`summarySource.ts` 接入 `dehyphenateLineBreaks`；`MINERU_RAG_EXTRACTOR_VERSION` 递增为 `mineru-chunks-v6`（旧库标记「RAG 待更新」，按需重建不静默重算远程 Embedding）；`summaryPrompt.cjs` 新增保留原文内部数值矛盾硬约束并升至 `summary-prompt-v6`。
+- **Manifest v2、免 `env` 启动器与自检工具增强（Batch 3）**：`bundle-manifest.json` 升级 `schemaVersion: 2`（含全依赖图 `sourceGraphSha256`、`sourceFiles`、`inputFileCount` 与不依赖源码目录的 `verifyInstalledMcpBundle`）；随包生成 `paperquay-mcp.cmd`（Windows 经 `cmd.exe /d /c` 规避 Node 22/24 `shell: false` `EINVAL`）与 `paperquay-mcp.sh`（AppImage 保持 `APPIMAGE` + `ELECTRON_RUN_AS_NODE=1`），并在 `McpSettingsSection.tsx` 复用 `SettingsOptionGroup` 提供双语切换与开发态系统 Node 绝对路径探测；增强 `mcp-doctor.cjs`（免 `env` 入口、源码图、文档版本头、只读 `notes_fts` 健康检查）与 `sync-mcp-config.cjs`（`--init-proma` / `--env-free` + `.bak` 备份）；同步仓库 `skills/` 与项目文档，新增 120 页长文档回归套件。
+
+### 升级提示
+
+- **RAG 索引**：因 `mineru-chunks-v5 → v6`，既有已索引文献将在文库页显示「RAG 待更新」角标，可按需/手动重建（`rag_chunks_fts` 会在打开数据库时自动迁移回填，不影响正常阅读与检索）。
+- **翻译缓存**：含 Unicode 连字的文献（`22 / 197` 篇样本）在展示层展开连字与剥离零宽字符后，对应块源指纹会更新并触发修正性重译。
+
+### 验证
+
+- `npm run lint`：0 错误、187 条警告（阈值 206）。
+- `npm run build`（含 preload 打包、6 套 tsconfig 含 `checkJs` 与 Vite 构建）：通过。
+- `npm run mcp:bundle`：通过（`schemaVersion: 2` / `v0.5.6`，`auditMcpBundle` 与 `verifyInstalledMcpBundle` 均返回空问题列表）。
+- `npm test`：1,816 项，1,806 通过、10 跳过、0 失败。
+- `npm run mcp:doctor`：8 pass、5 warn（2 处外部 Skill 镜像待执行 `npm run skills:sync` + 3 处本机客户端已装 bundle 为 `v0.5.5` 待覆盖安装 `v0.5.6`）、0 fail（本机 `Notes FTS index` 7/7 健康，仓库 `packaging/mcp` 与文档版本头 `v0.5.6` 均一致）。
+- 197 篇真实论文缓存只读重放：公式失败 `231 → 85`（自伤 `40 → 0`）、表格 `<`/`>` 截断 `27 → 0`、非幂等块 `8 → 0`、连字/软连字符/零宽/控制符残留全部归零、`page_aside_text` `869/869` 过滤、图片脚注 `250/250` 保留、MCP 标题连字与伪上下标残留归零。
+- **验收边界**：本轮未在最终 Windows 安装包桌面窗口逐页手工抽检，未执行外部目录 `npm run skills:sync`，由发布后用户安装抽检。
+
 ## [0.5.5] - 2026-12-07
 
 本版本修复阅读器侧边问答输入偶发失灵，并完善从论文结构块和 PDF 切片拖拽、快捷插入图片到笔记的流程。
