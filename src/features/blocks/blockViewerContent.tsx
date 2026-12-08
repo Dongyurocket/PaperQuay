@@ -32,7 +32,7 @@ import 'katex/dist/katex.min.css';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { loadMineruAssetDataUrl } from '../../services/assets';
 import { writeFigureDragPayload, type NoteFigure } from '../notes/editor/figureDrag';
-import { renderListMarkdownContent } from '../../services/mineru';
+import { renderListMarkdownContent, stripMathDelimitersForPlainText } from '../../services/mineru';
 import type {
   PdfSource,
   PositionedMineruBlock,
@@ -536,6 +536,7 @@ function AssetFigure({
   figure?: Omit<NoteFigure, 'src'>;
 }) {
   const l = useLocaleText();
+  const plainLabel = stripMathDelimitersForPlainText(label).trim();
   const figureRef = useRef<HTMLDivElement | null>(null);
   const [shouldLoadAsset, setShouldLoadAsset] = useState(false);
   const { dataUrl, loading, error } = useMineruAssetDataUrl(
@@ -548,8 +549,8 @@ function AssetFigure({
   const handleFigureDragStart = (event: ReactDragEvent<HTMLElement>) => {
     writeFigureDragPayload(event.dataTransfer, {
       src: dataUrl,
-      alt: label,
-      title: label,
+      alt: plainLabel,
+      title: plainLabel,
       caption: label,
       ...figure,
     });
@@ -597,7 +598,7 @@ function AssetFigure({
         {dataUrl ? (
           <div draggable onDragStart={handleFigureDragStart} onDragEnd={() => { dragEndedAtRef.current = Date.now(); }}
             className="group relative block w-full overflow-hidden bg-[var(--pq-surface-2)]">
-            <img src={dataUrl} alt={label} draggable={false}
+            <img src={dataUrl} alt={plainLabel} draggable={false}
               onClick={(event) => {
                 event.stopPropagation();
                 if (Date.now() - dragEndedAtRef.current > 120) setPreviewOpen(true);
@@ -647,7 +648,7 @@ function AssetFigure({
               </button>
             </div>
             <div className="max-h-[calc(100vh-140px)] overflow-auto bg-[var(--pq-surface-2)] p-4">
-              <img src={dataUrl} alt={label} draggable onDragStart={handleFigureDragStart} className="mx-auto h-auto max-w-full object-contain" />
+              <img src={dataUrl} alt={plainLabel} draggable onDragStart={handleFigureDragStart} className="mx-auto h-auto max-w-full object-contain" />
             </div>
           </div>
         </Dialog>
@@ -1261,6 +1262,14 @@ function BlockItemComponent({
     }
     return renderListMarkdownContent(translatedText);
   }, [block.type, translatedText]);
+  const residualContentText = showTranslatedOnly
+    ? displayMarkdown
+    : overrideMarkdown
+      ? displayMarkdown
+      : [displayMarkdown, effectivePlainText, captionText, tableHtml, tableFootnote].filter(Boolean).join('\n');
+  const hasResidualReplacementGlyph = !['equation'].includes(block.type)
+    && ['paragraph', 'title', 'list', 'image', 'table'].includes(block.type)
+    && residualContentText.includes('\uFFFD');
 
   useEffect(
     () => () => {
@@ -1462,6 +1471,43 @@ function BlockItemComponent({
               ) : null}
             </button>
           ) : null}
+        </div>
+      ) : null}
+
+      {hasResidualReplacementGlyph ? (
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-warning)]">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            {l('含未还原符号 �', 'Contains unrecovered �')}
+          </span>
+          <span className="flex items-center gap-1.5">
+            {hasCropAction ? (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onTogglePdfCrop?.();
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 py-0.5 font-medium text-[var(--pq-text-muted)] transition hover:text-[var(--pq-text)]"
+              >
+                <Scan className="h-3 w-3" />
+                {l('查看 PDF 切片', 'View PDF Crop')}
+              </button>
+            ) : null}
+            {onOpenReparse ? (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onOpenReparse(block, 'ai');
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)] bg-[var(--pq-surface-1)] px-2 py-0.5 font-medium text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg)]"
+              >
+                <Sparkles className="h-3 w-3" />
+                {l('AI 重析', 'AI Re-parse')}
+              </button>
+            ) : null}
+          </span>
         </div>
       ) : null}
 

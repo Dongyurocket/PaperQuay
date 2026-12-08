@@ -17,6 +17,8 @@ export interface RagIndexStatusRow {
 export interface RagAggregateOptions {
   /** 当前配置的 embedding 模型；模型不一致的 ready 索引同样视为待更新。 */
   embeddingModelKey?: string;
+  /** 当前 MinerU 抽取器版本；由 renderer facade / Electron caller 注入。 */
+  extractorVersion?: string;
 }
 
 export function isRagIndexStale(

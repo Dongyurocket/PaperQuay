@@ -1424,7 +1424,7 @@ export function separateCollidingDollarMath(text: string): string {
 const LATEX_CONTROL_WORD_SET = new Set(
   [
     // 希腊字母（小写 / 大写 / var 变体）
-    'mathbfit textdegree textmu framebox eqref ref alpha beta gamma delta epsilon zeta eta theta vartheta iota kappa lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega digamma varkappa varcoppa',
+    'mathbfit textdegree textmu framebox eqref ref cosine Breve astrosun itOmega dprime alpha beta gamma delta epsilon zeta eta theta vartheta iota kappa lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega digamma varkappa varcoppa',
     'Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega',
     'varGamma varDelta varTheta varLambda varXi varPi varSigma varUpsilon varPhi varPsi varOmega',
     // 函数与极限类算子（含 KaTeX 与 ACADEMIC_KATEX_MACROS）
@@ -1466,7 +1466,7 @@ const LATEX_CONTROL_WORD_SET = new Set(
     // 间距与幻影
     'quad qquad enspace enskip thinspace medspace thickspace negthinspace negmedspace negthickspace tmspace nobreakspace nobreak space hspace vspace hskip mskip mkern kern hphantom vphantom phantom smash strut rlap llap clap raisebox raise lower rule allowbreak vcenter hfill vfill',
     // 环境、宏定义与结构
-    'begin end begingroup endgroup bgroup egroup hline hdashline cr newline nonumber notag tag label ref eqref substack subarray sideset array arraystretch matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix cases dcases aligned alignedat gathered split darray multline multicolumn intertext href url class cssId htmlClass htmlData htmlId htmlStyle includegraphics def gdef edef xdef let futurelet newcommand renewcommand providecommand global noexpand expandafter relax show message errmessage verb char TeX LaTeX KaTeX And',
+    'begin end begingroup endgroup bgroup egroup hline hdashline cr newline nonumber notag tag label ref eqref substack subarray sideset array arraystretch matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix cases dcases aligned alignedat gathered split darray multline multicolumn intertext href url class cssId htmlClass htmlData htmlId htmlStyle includegraphics def gdef edef xdef let futurelet newcommand renewcommand providecommand global noexpand expandafter relax show message errmessage verb char TeX LaTeX KaTeX And sp',
     // 字号
     'tiny scriptsize footnotesize small normalsize large Large LARGE huge Huge',
   ]

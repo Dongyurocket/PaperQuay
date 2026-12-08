@@ -359,6 +359,16 @@ export async function readMineruAssetBytes(
   }
 }
 
+export async function readMineruRepairPatch(directory: string, pdfPath?: string) {
+  return invoke<{ sourceSignature: string; pdfFingerprint: string; patch: unknown; fallbackOriginPdfPath: string | null }>(
+    'read_mineru_repair_patch', { directory, pdfPath },
+  );
+}
+
+export async function writeMineruRepairPatch(directory: string, patch: unknown) {
+  return invoke<{ saved: boolean; path: string }>('write_mineru_repair_patch', { directory, patch });
+}
+
 export async function writeLocalBinaryFile(path: string, data: Uint8Array): Promise<void> {
   try {
     await invoke('write_binary_file_base64', {
@@ -443,7 +453,11 @@ export interface MineruCloudParseResult {
   contentJsonPath: string | null;
   middleJsonPath: string | null;
   markdownPath: string | null;
+  layoutJsonPath: string | null;
   zipEntries: string[];
+  mineruBackend?: string;
+  mineruOcrEnable?: boolean;
+  mineruVersion?: string;
 }
 
 export async function runMineruCloudParse(
@@ -465,6 +479,30 @@ export interface MineruCacheRepairReport {
   fixed: number;
   unresolved: number;
   unresolvedSamples: string[];
+}
+
+export interface MineruCachePruneReport {
+  rootDir: string;
+  dryRun: boolean;
+  scannedDirs: number;
+  affectedDirs: number;
+  orphanCount: number;
+  reclaimableBytes: number;
+  deletedCount: number;
+  freedBytes: number;
+  failedCount: number;
+  samplePaths: string[];
+}
+
+export async function pruneMineruCacheOrphans(
+  rootDir: string,
+  dryRun = true,
+): Promise<MineruCachePruneReport> {
+  try {
+    return await invoke<MineruCachePruneReport>('prune_mineru_cache_orphans', { rootDir, dryRun });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '扫描并清理冗余 MinerU 缓存失败'));
+  }
 }
 
 /**

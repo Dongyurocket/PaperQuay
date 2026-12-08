@@ -261,6 +261,7 @@ async function mergeMineruParseResults(parts, finalExtractDir) {
     contentJsonPath: mergedContentJsonText ? finalContentJsonPath : null,
     middleJsonPath: mergedMiddleJsonText ? finalMiddleJsonPath : null,
     markdownPath: mergedMarkdownText ? finalMarkdownPath : null,
+    layoutJsonPath: null,
     zipEntries,
   };
 }

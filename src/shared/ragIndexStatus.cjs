@@ -1,7 +1,5 @@
 'use strict';
 
-const { MINERU_RAG_EXTRACTOR_VERSION } = require('./ragIndexVersions.cjs');
-
 /**
  * RAG 索引状态的共享纯函数。
  *
@@ -24,7 +22,8 @@ function isRagIndexStale(entry, options) {
 
   if (
     entry.sourceType === 'mineru-markdown' &&
-    (entry.extractorVersion ?? '') !== MINERU_RAG_EXTRACTOR_VERSION
+    options?.extractorVersion &&
+    (entry.extractorVersion ?? '') !== options.extractorVersion
   ) {
     return true;
   }

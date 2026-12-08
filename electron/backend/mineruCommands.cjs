@@ -390,7 +390,21 @@ async function runSingleMineruParse({
   });
   if (!zipResponse.ok) throw new Error(`MinerU zip download failed: HTTP ${zipResponse.status}`);
 
-  const extracted = await readZipWithAdm(Buffer.from(await zipResponse.arrayBuffer()), extractDir);
+  const sourceStat = await fsp.stat(pdfPath).catch(() => null);
+  const resolvedPdfPath = path.resolve(pdfPath);
+  const resolvedExtractDir = path.resolve(extractDir);
+  const relativePdfPath = path.relative(resolvedExtractDir, resolvedPdfPath);
+  const hasExternalReadableSourcePdf = Boolean(
+    sourceStat?.isFile()
+    && (relativePdfPath === '..'
+      || relativePdfPath.startsWith(`..${path.sep}`)
+      || path.isAbsolute(relativePdfPath)),
+  );
+  const extracted = await readZipWithAdm(
+    Buffer.from(await zipResponse.arrayBuffer()),
+    extractDir,
+    { skipOriginPdf: hasExternalReadableSourcePdf },
+  );
 
   return {
     batchId,
@@ -597,6 +611,11 @@ function createMineruCommands(context) {
         const usedTokens = Array.from(
           new Set(orderedPartResults.map((p) => p.extracted.usedToken).filter(Boolean)),
         ).join(', ');
+        const layoutMetadata = orderedPartResults.find((part) =>
+          part.extracted.mineruBackend !== undefined
+          || part.extracted.mineruOcrEnable !== undefined
+          || part.extracted.mineruVersion !== undefined,
+        )?.extracted;
 
         return {
           batchId: orderedPartResults.map((p) => p.extracted.batchId).join(','),
@@ -608,6 +627,9 @@ function createMineruCommands(context) {
           isSplitMerged: true,
           splitPartCount: orderedPartResults.length,
           totalPageCount,
+          mineruBackend: layoutMetadata?.mineruBackend,
+          mineruOcrEnable: layoutMetadata?.mineruOcrEnable,
+          mineruVersion: layoutMetadata?.mineruVersion,
           ...merged,
         };
       } finally {

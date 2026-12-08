@@ -9,6 +9,7 @@ const require = createRequire(import.meta.url);
 const preloadSource = readFileSync(new URL('../electron/preload.cjs', import.meta.url), 'utf8');
 const { RENDERER_ALLOWED_COMMANDS } = require('../electron/ipcAllowlist.cjs');
 const { RESTORE_MARKER_KEY } = require('../src/shared/rendererStorageRestore.cjs');
+const { remapRendererStorage } = require('../src/shared/rendererStorageRemap.cjs');
 const { bundlePreload } = require('../scripts/bundle-preload.cjs');
 
 // Objects created inside the vm context have a different Object prototype, so
@@ -95,6 +96,9 @@ function loadPreload({
       }
       if (moduleName === '../src/shared/rendererStorageRestore.cjs') {
         return require('../src/shared/rendererStorageRestore.cjs');
+      }
+      if (moduleName === '../src/shared/rendererStorageRemap.cjs') {
+        return { remapRendererStorage };
       }
       throw new Error(`Unexpected preload require: ${moduleName}`);
     },

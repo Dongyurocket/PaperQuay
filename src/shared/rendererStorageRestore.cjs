@@ -1,6 +1,11 @@
 'use strict';
 
-const { remapRendererStorage } = require('./rendererStorageRemap.cjs');
+/**
+ * @typedef {(
+ *   state: Record<string, unknown>,
+ *   options?: Record<string, unknown>
+ * ) => { state: Record<string, unknown>; warnings: string[] }} RendererStorageRemapper
+ */
 
 // 恢复完成标记：preload 在每次文档加载时都会同步取回同一份 restore payload；
 // 没有标记时，ack 丢失或页面重复加载会反复 clear() localStorage，把用户在恢复后
@@ -29,9 +34,24 @@ function markerValue(restoreId, failedKeys) {
  * 返回 { skipped, failedKeys, warnings }；重复加载同一 restoreId 时 skipped=true。
  * 标记只在 clear + 写入完成后落盘，写失败（配额）也会落标记，避免每次加载都清空；
  * clear 本身失败则不落标记，下一次加载仍会重试。
+ * @param {*} storage
+ * @param {*} payload
+ * @param {{ platform?: string, remapRendererStorage?: RendererStorageRemapper }} [options]
+ * @returns {{ skipped: boolean, failedKeys: string[], warnings: string[] } | null}
  */
-function restoreRendererStorage(storage, payload, { platform = process.platform } = {}) {
+function restoreRendererStorage(
+  storage,
+  payload,
+  { platform = process.platform, remapRendererStorage } = {},
+) {
   if (!storage || !payload?.restoreId || !payload.state || typeof payload.state !== 'object') return null;
+  if (typeof remapRendererStorage !== 'function') {
+    return {
+      skipped: false,
+      failedKeys: ['__renderer_storage_remap_unavailable__'],
+      warnings: [],
+    };
+  }
 
   const completed = readMarker(storage);
   if (completed?.restoreId === payload.restoreId) {

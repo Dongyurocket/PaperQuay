@@ -9,6 +9,7 @@ const { buildEmbeddingModelKey, resolveEmbeddingConfigFromDocument } = require('
 const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
 const { DOCUMENT_GEOMETRY_VERSION } = require('./rag/retrieval.cjs');
 const { aggregateRagIndexStatus, groupRagIndexStatuses } = require('../../src/shared/ragIndexStatus.cjs');
+const { MINERU_RAG_EXTRACTOR_VERSION } = require('../../src/shared/ragIndexVersions.cjs');
 const { computeGraphRevision, createGraphSnapshotCache } = require('./graphSnapshotCache.cjs');
 const { detectGraphCommunities, extractTopicTokens } = require('../../src/shared/graphCommunities.cjs');
 
@@ -1230,7 +1231,10 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
           paper.id,
           entries.length === 0
             ? 'none'
-            : aggregateRagIndexStatus(entries, { embeddingModelKey: embeddingModelKey || undefined }),
+            : aggregateRagIndexStatus(entries, {
+              embeddingModelKey: embeddingModelKey || undefined,
+              extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
+            }),
         );
 
         const matchesActiveModel = (entry) => (

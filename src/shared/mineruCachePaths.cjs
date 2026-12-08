@@ -52,6 +52,7 @@ function buildCachePaths(rootDir, directoryName) {
     contentListJsonPath: joinPath(directory, 'content_list.json'),
     middleJsonPath: joinPath(directory, 'middle.json'),
     markdownPath: joinPath(directory, 'full.md'),
+    pdfjsRepairPatchPath: joinPath(directory, 'pdfjs_repair_patch.json'),
     translationsDir: joinPath(directory, 'translations'),
     summariesDir: joinPath(directory, 'summaries'),
   };

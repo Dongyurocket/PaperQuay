@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -9,6 +9,8 @@ const require = createRequire(import.meta.url);
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 const { buildMineruCachePathCandidates, getMineruJsonPathCandidates } = require('../src/shared/mineruCachePaths.cjs');
 const { parseEditFilePath } = require('../electron/backend/parseEditCommands.cjs');
+const { computeBlockFingerprintFromParts } = require('../src/shared/parseEditFingerprint.cjs');
+const { computeRepairBlockOrigHash, PDFJS_REPAIR_PATCH_FILENAME } = require('../src/shared/pdfjsBlockRepairCore.cjs');
 
 test('outline cleans headings and honors parse edits from the application data directory', () => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-outline-test-'));
@@ -106,4 +108,71 @@ test('outline verifies 64-bit fingerprints and accepts renderer inline math join
       assert.equal(section.pageNumber, 1);
     }
   } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});
+
+test('MCP outline overlays only matching PDF.js patches and keeps parse edits on top', () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-outline-pdfjs-'));
+  try {
+    const cacheRoot = path.join(dataDir, 'cache');
+    const service = new PaperQuayKnowledgeService({ dataDir });
+    service.resolveMineruCacheDir = () => cacheRoot;
+    service.getPaperDetails = () => ({ title: 'Patch test' });
+    const cache = buildMineruCachePathCandidates(cacheRoot, {
+      workspaceId: 'native-library:p1', itemKey: 'p1', title: 'Patch test',
+    })[0];
+    const jsonPath = getMineruJsonPathCandidates(cache)[0];
+    mkdirSync(path.dirname(jsonPath), { recursive: true });
+
+    const blocks = [
+      { type: 'title', content: { title_content: [{ type: 'text', content: 'Raw heading' }] } },
+      { type: 'title', content: { title_content: [{ type: 'text', content: 'Raw override' }] } },
+      { type: 'title', content: { title_content: [{ type: 'text', content: 'Hidden heading' }] } },
+    ];
+    writeFileSync(jsonPath, JSON.stringify([blocks]));
+    const sourceStat = statSync(jsonPath);
+    const sourceSignature = `${path.basename(jsonPath)}:${sourceStat.mtimeMs}:${sourceStat.size}`;
+    const sidecarPath = path.join(path.dirname(jsonPath), PDFJS_REPAIR_PATCH_FILENAME);
+    const repairEntry = (block: any, text: string) => ({
+      origHash: computeRepairBlockOrigHash(block),
+      spans: { 'title_content.0.content': text },
+    });
+    const makePatch = (signature: string) => ({
+      schemaVersion: 1,
+      sourceSignature: signature,
+      blocks: {
+        'page-1-block-1': repairEntry(blocks[0], 'PDF repaired heading'),
+        'page-1-block-2': repairEntry(blocks[1], 'PDF repaired override'),
+        'page-1-block-3': repairEntry(blocks[2], 'PDF repaired hidden'),
+      },
+    });
+    writeFileSync(sidecarPath, JSON.stringify(makePatch(sourceSignature)));
+
+    const editPath = parseEditFilePath({ dataDir }, jsonPath);
+    mkdirSync(path.dirname(editPath), { recursive: true });
+    writeFileSync(editPath, JSON.stringify({ blocks: {
+      'page-1-block-2': {
+        hash: computeBlockFingerprintFromParts('title', 'Raw override'),
+        text: '# Manual override',
+      },
+      'page-1-block-3': {
+        hash: computeBlockFingerprintFromParts('title', 'Hidden heading'),
+        deleted: true,
+      },
+    } }));
+
+    const matched = service.getPaperOutline({ paperId: 'p1' });
+    assert.deepEqual(matched.sections.map((section: { title: string }) => section.title), [
+      'PDF repaired heading',
+      'Manual override',
+    ]);
+
+    writeFileSync(sidecarPath, JSON.stringify(makePatch('content_list_v2.json:stale:0')));
+    const stale = service.getPaperOutline({ paperId: 'p1' });
+    assert.deepEqual(stale.sections.map((section: { title: string }) => section.title), [
+      'Raw heading',
+      'Manual override',
+    ]);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });

@@ -25,7 +25,15 @@ const { resolveTranslatedPdfStorageDir } = require('./translatedPdfAttachments.c
 const CONTENT_LIST_FILE_NAMES = ['content_list_v2.json', 'content_list.json'];
 const PARSE_OUTPUT_FILE_NAMES = ['content_list_v2.json', 'content_list.json', 'middle.json', 'full.md'];
 const CACHE_MARKER_FILE_NAMES = [...PARSE_OUTPUT_FILE_NAMES];
+const REPARSE_EXTRA_FILE_NAMES = ['layout.json', 'pdfjs_repair_patch.json'];
+const LEGACY_UUID_ARTIFACT_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_(?:content_list(?:_v2)?\.json|model\.json|origin\.pdf)$/i;
+const ORPHAN_UUID_ARTIFACT_PATTERN = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_(content_list_v2\.json|content_list\.json|model\.json|origin\.pdf)$/i;
+const NEVER_PRUNE_CACHE_NAMES = new Set([
+  'content_list_v2.json', 'content_list.json', 'middle.json', 'layout.json',
+  'full.md', 'paper_reader_manifest.json', 'pdfjs_repair_patch.json',
+]);
 const MAX_MINERU_ASSET_BYTES = 64 * 1024 * 1024;
+const MAX_REPAIR_PATCH_BYTES = 10 * 1024 * 1024;
 const BACKUP_TARGET_NAMES = ['translations', 'summaries', 'images'];
 const BACKUP_SUFFIX_PATTERN = /\.bak-\d+$/;
 
@@ -239,6 +247,25 @@ async function prepareMineruCacheForReparse({ directory }) {
     removedFiles.push(name);
   }
 
+  const extraNames = new Set([
+    ...REPARSE_EXTRA_FILE_NAMES,
+    ...existing.filter((name) => LEGACY_UUID_ARTIFACT_PATTERN.test(name)),
+  ]);
+  for (const name of extraNames) {
+    const source = path.join(resolvedDirectory, name);
+    let stat;
+    try {
+      stat = await fsp.lstat(source);
+    } catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue;
+      throw error;
+    }
+    if (!stat.isFile()) continue;
+    const destination = `${source}.bak-${stamp}`;
+    await fsp.rename(source, destination);
+    backups.push({ name, backupName: path.basename(destination) });
+  }
+
   return { directory: resolvedDirectory, removedStaleBackups, backups, removedFiles };
 }
 
@@ -373,7 +400,7 @@ function createMineruCacheCommands(context) {
    * pathPolicy 的读根内。UNC/设备路径在 pathPolicy 做 realpath 之前拒绝，
    * 避免 SMB 探测。
    */
-  function assertReadableCacheDirectory(directory) {
+  function assertReadableCacheDirectory(directory, { requireMarker = true } = {}) {
     const raw = cleanString(directory);
     if (!raw || !path.isAbsolute(raw) || isUncPath(raw) || hasUnsafePathSyntax(raw)) {
       throw new Error('MinerU cache directory is not allowed');
@@ -392,11 +419,111 @@ function createMineruCacheCommands(context) {
     if (!stat.isDirectory()) {
       throw new Error('MinerU cache directory is not a MinerU cache directory');
     }
-    if (!CACHE_MARKER_FILE_NAMES.some((name) => fs.existsSync(path.join(resolved, name)))) {
+    if (requireMarker && !CACHE_MARKER_FILE_NAMES.some((name) => fs.existsSync(path.join(resolved, name)))) {
       throw new Error('MinerU cache directory is not a MinerU cache directory');
     }
 
     return resolved;
+  }
+
+  async function pruneMineruCacheOrphans({ rootDir, dryRun = true } = {}) {
+    if (typeof dryRun !== 'boolean') throw new Error('dryRun must be a boolean');
+    const rawRoot = cleanString(rootDir);
+    if (!rawRoot || !path.isAbsolute(rawRoot) || isUncPath(rawRoot) || hasUnsafePathSyntax(rawRoot)) {
+      throw new Error('MinerU cache directory is not allowed');
+    }
+    const safeRoot = dryRun
+      ? assertReadableCacheDirectory(rawRoot, { requireMarker: false })
+      : assertAllowedCacheDirectory(rawRoot);
+    const rootStat = await fsp.lstat(safeRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      throw new Error('MinerU cache directory is not a regular directory');
+    }
+    if (!dryRun) {
+      if (typeof pathPolicy?.isWriteAllowed === 'function' && !pathPolicy.isWriteAllowed(safeRoot)) {
+        throw new Error('MinerU cache directory is not writable');
+      }
+      await fsp.access(safeRoot, fs.constants.W_OK);
+    }
+
+    const report = {
+      rootDir: safeRoot,
+      dryRun,
+      scannedDirs: 0,
+      affectedDirs: 0,
+      orphanCount: 0,
+      reclaimableBytes: 0,
+      deletedCount: 0,
+      freedBytes: 0,
+      failedCount: 0,
+      samplePaths: [],
+    };
+    const children = await fsp.readdir(safeRoot, { withFileTypes: true });
+    for (const child of children) {
+      const childPath = path.join(safeRoot, child.name);
+      let childStat;
+      try {
+        childStat = await fsp.lstat(childPath);
+      } catch {
+        continue;
+      }
+      if (!childStat.isDirectory() || childStat.isSymbolicLink()) continue;
+      report.scannedDirs += 1;
+
+      const groups = new Map();
+      let fileNames;
+      try {
+        fileNames = await fsp.readdir(childPath);
+      } catch {
+        report.failedCount += 1;
+        continue;
+      }
+      for (const fileName of fileNames) {
+        if (NEVER_PRUNE_CACHE_NAMES.has(fileName.toLowerCase())) continue;
+        const match = ORPHAN_UUID_ARTIFACT_PATTERN.exec(fileName);
+        if (!match) continue;
+        const filePath = path.join(childPath, fileName);
+        let stat;
+        try {
+          stat = await fsp.lstat(filePath);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        const suffix = match[2].toLowerCase();
+        const group = groups.get(suffix) ?? [];
+        group.push({ name: fileName, path: filePath, size: stat.size, mtimeMs: stat.mtimeMs });
+        groups.set(suffix, group);
+      }
+
+      const orphans = [];
+      for (const group of groups.values()) {
+        if (group.length <= 1) continue;
+        group.sort((left, right) =>
+          right.mtimeMs - left.mtimeMs
+          || (right.name > left.name ? 1 : right.name < left.name ? -1 : 0));
+        orphans.push(...group.slice(1));
+      }
+      if (orphans.length === 0) continue;
+      report.affectedDirs += 1;
+      report.orphanCount += orphans.length;
+
+      for (const orphan of orphans) {
+        report.reclaimableBytes += orphan.size;
+        if (report.samplePaths.length < 50) {
+          report.samplePaths.push(path.relative(safeRoot, orphan.path).split(path.sep).join('/'));
+        }
+        if (dryRun) continue;
+        try {
+          await fsp.unlink(orphan.path);
+          report.deletedCount += 1;
+          report.freedBytes += orphan.size;
+        } catch {
+          report.failedCount += 1;
+        }
+      }
+    }
+    return report;
   }
 
   return {
@@ -417,6 +544,70 @@ function createMineruCacheCommands(context) {
         directory: assertAllowedCacheDirectory(directory),
         success: success !== false,
       });
+    },
+
+    async prune_mineru_cache_orphans({ rootDir, dryRun = true } = {}) {
+      return pruneMineruCacheOrphans({ rootDir, dryRun });
+    },
+
+    async read_mineru_repair_patch({ directory, pdfPath } = {}) {
+      const safeDirectory = assertReadableCacheDirectory(directory);
+      let contentFileName = 'content_list_v2.json';
+      let contentStat = await fsp.stat(path.join(safeDirectory, contentFileName)).catch(() => null);
+      if (!contentStat) {
+        contentFileName = 'content_list.json';
+        contentStat = await fsp.stat(path.join(safeDirectory, contentFileName)).catch(() => null);
+      }
+      const patchPath = path.join(safeDirectory, 'pdfjs_repair_patch.json');
+      let patch = null;
+      try {
+        const raw = await fsp.readFile(patchPath, 'utf8');
+        if (Buffer.byteLength(raw, 'utf8') <= MAX_REPAIR_PATCH_BYTES) {
+          const parsed = JSON.parse(raw);
+          if (parsed?.schemaVersion === 1 && parsed.blocks && typeof parsed.blocks === 'object') patch = parsed;
+        }
+      } catch { /* Missing or corrupt sidecars are treated as absent. */ }
+      let pdfFingerprint = '';
+      if (typeof pdfPath === 'string' && pdfPath.trim()) {
+        const rawPdfPath = pdfPath.trim();
+        let resolvedPdfPath = '';
+        if (path.isAbsolute(rawPdfPath)) {
+          if (!isUncPath(rawPdfPath) && !hasUnsafePathSyntax(rawPdfPath)) {
+            const candidate = path.resolve(rawPdfPath);
+            if (typeof pathPolicy?.isReadAllowed === 'function' && pathPolicy.isReadAllowed(candidate)) {
+              resolvedPdfPath = candidate;
+            }
+          }
+        } else {
+          const resolved = resolveMineruAssetPath(safeDirectory, rawPdfPath);
+          if (resolved.path && pathPolicy?.isReadAllowed?.(resolved.path)) resolvedPdfPath = resolved.path;
+        }
+        if (resolvedPdfPath) {
+          const pdfStat = await fsp.stat(resolvedPdfPath).catch(() => null);
+          if (pdfStat?.isFile()) pdfFingerprint = `${pdfStat.size}:${pdfStat.mtimeMs}`;
+        }
+      }
+      const origins = (await fsp.readdir(safeDirectory)).filter((name) => name.endsWith('_origin.pdf'));
+      const originStats = await Promise.all(origins.map(async (name) => ({ name, stat: await fsp.stat(path.join(safeDirectory, name)).catch(() => null) })));
+      const newest = originStats.filter((entry) => entry.stat?.isFile()).sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs)[0];
+      return {
+        sourceSignature: contentStat ? `${contentFileName}:${contentStat.mtimeMs}:${contentStat.size}` : '',
+        pdfFingerprint,
+        patch,
+        fallbackOriginPdfPath: newest ? path.join(safeDirectory, newest.name) : null,
+      };
+    },
+
+    async write_mineru_repair_patch({ directory, patch } = {}) {
+      const safeDirectory = assertAllowedCacheDirectory(directory);
+      if (!patch || patch.schemaVersion !== 1 || !patch.blocks || typeof patch.blocks !== 'object') {
+        throw new Error('Invalid PDF.js repair patch');
+      }
+      const serialized = `${JSON.stringify(patch)}\n`;
+      if (Buffer.byteLength(serialized, 'utf8') > MAX_REPAIR_PATCH_BYTES) throw new Error('PDF.js repair patch is too large');
+      const filePath = path.join(safeDirectory, 'pdfjs_repair_patch.json');
+      await writeTextFileAtomically(filePath, serialized);
+      return { saved: true, path: filePath };
     },
 
     async read_mineru_asset_base64({ cacheDir, assetPath } = {}) {

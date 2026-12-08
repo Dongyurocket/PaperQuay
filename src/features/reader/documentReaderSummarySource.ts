@@ -10,6 +10,7 @@ import {
 } from '../../utils/mineruCache.ts';
 import { getPdfSourceSignature } from '../pdf/pdfDocumentSource.ts';
 import { extractTextFromMineruBlock } from '../../services/mineru.ts';
+import { getUnpatchedMineruBlockContent } from '../../shared/pdfjsBlockRepairCore.cjs';
 
 type ReadLocalTextFileIfExists = (path: string) => Promise<string | null>;
 type BuildMineruMarkdownDocument = (
@@ -217,6 +218,13 @@ export async function loadMineruMarkdownDocument({
   buildFallbackMarkdown: BuildMineruMarkdownDocument;
   l: Localize;
 }): Promise<string> {
+  const hasPdfjsRepairPatch = flatBlocks.some((block) =>
+    getUnpatchedMineruBlockContent(block.content) !== block.content);
+  if (hasPdfjsRepairPatch) {
+    const repairedMarkdown = buildFallbackMarkdown(flatBlocks, mineruPath);
+    if (repairedMarkdown.trim()) return repairedMarkdown;
+  }
+
   const candidatePaths = resolveMineruMarkdownCandidatePaths({
     item,
     mineruCacheDir,

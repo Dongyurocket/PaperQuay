@@ -5,6 +5,7 @@ export interface MineruCachePaths {
   contentListJsonPath: string;
   middleJsonPath: string;
   markdownPath: string;
+  pdfjsRepairPatchPath: string;
   translationsDir: string;
   summariesDir: string;
 }

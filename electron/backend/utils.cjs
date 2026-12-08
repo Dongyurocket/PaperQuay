@@ -1760,7 +1760,30 @@ function assertSafeZipEntryName(entryName) {
   return normalized;
 }
 
-async function readZipWithAdm(zipBytes, extractDir) {
+function extractLayoutTailMetadata(bufferOrTailString) {
+  const tail = Buffer.isBuffer(bufferOrTailString)
+    ? bufferOrTailString.subarray(Math.max(0, bufferOrTailString.length - 512)).toString('utf8')
+    : String(bufferOrTailString ?? '').slice(-512);
+  const readJsonValue = (key) => {
+    const match = tail.match(new RegExp(`"${key}"\\s*:\\s*("(?:\\\\.|[^"\\\\])*"|true|false|null|-?\\d+(?:\\.\\d+)?)`));
+    if (!match) return undefined;
+    try {
+      return JSON.parse(match[1]);
+    } catch {
+      return undefined;
+    }
+  };
+  const backend = readJsonValue('_backend');
+  const ocrEnable = readJsonValue('_ocr_enable');
+  const version = readJsonValue('_version_name');
+  return {
+    mineruBackend: typeof backend === 'string' ? backend : undefined,
+    mineruOcrEnable: typeof ocrEnable === 'boolean' ? ocrEnable : undefined,
+    mineruVersion: typeof version === 'string' ? version : undefined,
+  };
+}
+
+async function readZipWithAdm(zipBytes, extractDir, options = {}) {
   const AdmZip = require('adm-zip');
   const zip = new AdmZip(Buffer.from(zipBytes));
   const entries = zip.getEntries().filter((entry) => !entry.isDirectory);
@@ -1776,6 +1799,8 @@ async function readZipWithAdm(zipBytes, extractDir) {
   let contentJsonPath = null;
   let middleJsonPath = null;
   let markdownPath = null;
+  let layoutJsonPath = null;
+  let layoutTailMetadata = {};
   let totalBytes = 0;
 
   await fsp.mkdir(extractDir, { recursive: true });
@@ -1794,33 +1819,58 @@ async function readZipWithAdm(zipBytes, extractDir) {
       );
     }
 
-    const outputPath = path.join(extractDir, normalized);
-    await fsp.mkdir(path.dirname(outputPath), { recursive: true });
+    const lower = normalized.toLowerCase();
+    if (options.skipOriginPdf === true && lower.endsWith('_origin.pdf')) {
+      continue;
+    }
+
     const data = entry.getData();
 
     if (data.length > MAX_ZIP_ENTRY_BYTES) {
       throw new Error(`MinerU zip entry is too large after extraction: ${normalized}`);
     }
 
+    const isLayoutJson = lower.endsWith('layout.json');
+    const isJson = lower.endsWith('.json');
+    const isMarkdown = lower.endsWith('.md');
+    if (isLayoutJson) {
+      layoutJsonPath = path.join(extractDir, normalized);
+      layoutTailMetadata = extractLayoutTailMetadata(data);
+    }
+
+    const outputPath = path.join(extractDir, normalized);
+    await fsp.mkdir(path.dirname(outputPath), { recursive: true });
     await fsp.writeFile(outputPath, data);
 
-    const lower = normalized.toLowerCase();
-    const text = data.toString('utf8');
+    const text = !isLayoutJson && (isJson || isMarkdown) ? data.toString('utf8') : null;
 
-    if (lower.endsWith('content_list_v2.json') || (!contentJsonText && lower.includes('content_list') && lower.endsWith('.json'))) {
+    if (lower.endsWith('content_list_v2.json') || (!contentJsonText && lower.includes('content_list') && isJson)) {
       contentJsonText = text;
       contentJsonPath = outputPath;
     }
 
-    if (lower.endsWith('middle.json') || (!middleJsonText && lower.includes('middle') && lower.endsWith('.json'))) {
+    if (lower.endsWith('middle.json') || (!middleJsonText && lower.includes('middle') && isJson)) {
       middleJsonText = text;
       middleJsonPath = outputPath;
     }
 
-    if (lower.endsWith('full.md') || (!markdownText && lower.endsWith('.md'))) {
+    if (lower.endsWith('full.md') || (!markdownText && isMarkdown)) {
       markdownText = text;
       markdownPath = outputPath;
     }
+  }
+
+  if (
+    !middleJsonText
+    && layoutJsonPath
+    && (contentJsonText == null || !isValidJsonText(contentJsonText))
+  ) {
+    const layoutStat = await fsp.stat(layoutJsonPath);
+    if (layoutStat.size > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error(`MinerU zip entry is too large after extraction: ${path.basename(layoutJsonPath)}`);
+    }
+    middleJsonText = await fsp.readFile(layoutJsonPath, 'utf8');
+    middleJsonPath = layoutJsonPath;
   }
 
   return {
@@ -1831,8 +1881,20 @@ async function readZipWithAdm(zipBytes, extractDir) {
     contentJsonPath,
     middleJsonPath,
     markdownPath,
+    layoutJsonPath,
     zipEntries,
+    ...layoutTailMetadata,
   };
+}
+
+function isValidJsonText(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 module.exports = {
@@ -1845,6 +1907,7 @@ module.exports = {
   cleanString,
   completionEndpoint,
   embedTexts,
+  extractLayoutTailMetadata,
   embeddingsEndpoint,
   ensureFile,
   fileNameFromPath,

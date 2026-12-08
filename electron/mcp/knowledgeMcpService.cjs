@@ -3,6 +3,12 @@ const path = require('node:path');
 const os = require('node:os');
 const { parseEditFilePath, sanitizeParseEdits } = require('../backend/parseEditCommands.cjs');
 const { computeBlockFingerprintFromParts } = require('../../src/shared/parseEditFingerprint.cjs');
+const {
+  applyPdfjsRepairPatchToBlocks,
+  getUnpatchedMineruBlockContent,
+  PDFJS_REPAIR_PATCH_FILENAME,
+  PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
+} = require('../../src/shared/pdfjsBlockRepairCore.cjs');
 const { sanitizeHeadingTextLite } = require('../../src/shared/typographyNormalize.cjs');
 const sqliteVec = require('sqlite-vec');
 const { DatabaseSync } = require('../backend/nodeSqlite.cjs');
@@ -251,6 +257,36 @@ function flattenMineruBlocks(parsed) {
   return output;
 }
 
+function readMatchingPdfjsRepairPatch(jsonPath) {
+  try {
+    const stat = fs.statSync(jsonPath);
+    if (!stat.isFile()) return null;
+    const sourceSignature = `${path.basename(jsonPath)}:${stat.mtimeMs}:${stat.size}`;
+    const patchPath = path.join(path.dirname(jsonPath), PDFJS_REPAIR_PATCH_FILENAME);
+    const patchStat = fs.statSync(patchPath);
+    if (!patchStat.isFile() || patchStat.size > 10 * 1024 * 1024) return null;
+    const patch = JSON.parse(fs.readFileSync(patchPath, 'utf8'));
+    return patch?.schemaVersion === PDFJS_REPAIR_PATCH_SCHEMA_VERSION
+      && patch.sourceSignature === sourceSignature
+      ? patch
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyMatchingPdfjsRepairPatch(jsonPath, parsed) {
+  const patch = readMatchingPdfjsRepairPatch(jsonPath);
+  if (!patch) return parsed;
+  for (const entry of flattenMineruBlocks(parsed)) {
+    const blockId = entry.block.blockId || `page-${entry.pageIndex + 1}-block-${entry.blockIndex + 1}`;
+    const candidate = { ...entry.block, blockId };
+    const patched = applyPdfjsRepairPatchToBlocks([candidate], patch, { pageIndex: entry.pageIndex })[0];
+    if (patched !== candidate) entry.block.content = patched.content;
+  }
+  return parsed;
+}
+
 /**
  * 按 paperId + blockId/pageIndex 在 MinerU 缓存中定位块。
  * 与阅读器共用缓存目录构造器；同时接受 content_list_v2 / content_list /
@@ -280,6 +316,7 @@ function locateMineruFigureBlock({ cacheRoot, paperId, paperTitle, blockId, page
         continue;
       }
 
+      applyMatchingPdfjsRepairPatch(jsonPath, parsed);
       const blocks = flattenMineruBlocks(parsed);
       const match = blocks.find((entry) => {
         const computedId = `page-${entry.pageIndex + 1}-block-${entry.blockIndex + 1}`;
@@ -569,6 +606,7 @@ function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, maxDept
         continue;
       }
 
+      applyMatchingPdfjsRepairPatch(jsonPath, parsed);
       let edits = {};
       try {
         const editPath = parseEditFilePath({ dataDir }, jsonPath);
@@ -585,10 +623,15 @@ function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, maxDept
         if (!isHeading) return;
         const blockId = `page-${pageIndex + 1}-block-${blockIndex + 1}`;
         let edit = edits[blockId];
-        const rawHeadingText = blockHeadingText(block);
+        const repairedHeadingText = blockHeadingText(block);
+        const originalBlock = {
+          ...block,
+          content: getUnpatchedMineruBlockContent(block.content),
+        };
+        const rawHeadingText = blockHeadingText(originalBlock);
         if (edit && /^[0-9a-f]{16}$/i.test(edit.hash)) {
           const candidates = [rawHeadingText, sanitizeHeadingTextLite(rawHeadingText)];
-          const spans = block.content?.title_content;
+          const spans = originalBlock.content?.title_content;
           if (Array.isArray(spans)) {
             const inlineSpans = spans.map((item) => typeof item === 'string'
               ? item : item?.type === 'equation_inline' ? `$${item.content}$` : item?.content)
@@ -606,7 +649,7 @@ function collectMineruOutline({ cacheRoot, dataDir, paperId, paperTitle, maxDept
         const override = typeof edit?.text === 'string' ? edit.text.trim() : '';
         const title = override
           ? override.replace(/^#{1,6}\s+/, '').replace(/\s+/g, ' ').trim()
-          : sanitizeHeadingTextLite(blockHeadingText(block));
+          : sanitizeHeadingTextLite(repairedHeadingText);
         if (!title) return;
         const effectiveLevel = level ?? 1;
         if (effectiveLevel > maxDepth) return;
@@ -4339,6 +4382,7 @@ module.exports = {
   resolveAppPaths,
   resolveDefaultDataDir,
   locateMineruFigureBlock,
+  readMatchingPdfjsRepairPatch,
   // 导出供测试注入 fake execFileSync 验证护栏进程过滤。
   detectDesktopAppRunning,
 };

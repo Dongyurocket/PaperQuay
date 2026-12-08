@@ -57,11 +57,17 @@ test('shared CJS aggregation matches the renderer facade', () => {
 
   for (const entries of cases) {
     assert.equal(
-      sharedStatus.aggregateRagIndexStatus(entries, { embeddingModelKey: 'other-model' }),
+      sharedStatus.aggregateRagIndexStatus(entries, {
+        embeddingModelKey: 'other-model',
+        extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
+      }),
       aggregateRagIndexStatus(entries, { embeddingModelKey: 'other-model' }),
     );
     assert.equal(
-      sharedStatus.isRagIndexStale(entries[0] ?? makeStatus({}), { embeddingModelKey: 'other-model' }),
+      sharedStatus.isRagIndexStale(entries[0] ?? makeStatus({}), {
+        embeddingModelKey: 'other-model',
+        extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
+      }),
       isRagIndexStale(entries[0] ?? makeStatus({}), { embeddingModelKey: 'other-model' }),
     );
   }

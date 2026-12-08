@@ -443,6 +443,13 @@ export function useReaderLibraryPreview({
       dataId?: string;
       fileName?: string;
       zipEntries?: string[];
+      modelVersion?: MineruCacheManifest['modelVersion'];
+      language?: string;
+      usedOcr?: boolean;
+      mineruBackend?: string;
+      mineruOcrEnable?: boolean;
+      mineruVersion?: string;
+      qualitySummary?: MineruCacheManifest['qualitySummary'];
     }) =>
       writeMineruParseCache({
         ...options,

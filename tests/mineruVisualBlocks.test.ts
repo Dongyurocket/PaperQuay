@@ -7,12 +7,14 @@ import {
   extractCaptionFromMineruBlock,
   extractMineruAssetPathFromBlock,
   extractMineruHeadingText,
+  extractPlainCaptionFromMineruBlock,
   extractTableHtmlFromMineruBlock,
   extractTextFromMineruBlock,
   extractTranslatableMarkdownFromMineruBlock,
   flattenMineruPages,
   parseMineruPages,
   renderListMarkdownContent,
+  stripMathDelimitersForPlainText,
 } from "../src/services/mineru.ts";
 
 const MINERU_JSON_PATH = "C:/cache/document-demo/content_list_v2.json";
@@ -31,6 +33,75 @@ test('list metadata filtering preserves legitimate English and mixed-language it
   }
   assert.equal(renderListMarkdownContent('text_list\ntext list text\ntext ist text\n\u200b\u0001'), '');
   assert.equal(renderListMarkdownContent('1. Alpha\n  continuation\n2. Beta'), '1. Alpha\n  continuation\n2. Beta');
+});
+
+test('inline math boundaries follow D4 spacing and preserve text currency', () => {
+  const cases: Array<[unknown[], string]> = [
+    [[{ type: 'equation_inline', content: 'x' }, { type: 'text', content: 'ranging' }], '$x$ ranging'],
+    [[{ type: 'equation_inline', content: 'x' }, { type: 'text', content: '2' }], '$x$ 2'],
+    [[{ type: 'equation_inline', content: 'x' }, { type: 'text', content: '[26]' }], '$x$ [26]'],
+    [[{ type: 'equation_inline', content: 'x' }, { type: 'text', content: '(for' }], '$x$ (for'],
+    [[{ type: 'equation_inline', content: 'L/D' }, { type: 'text', content: '(越大越好)' }], '$L/D$(越大越好)'],
+    [[{ type: 'text', content: '中文' }, { type: 'equation_inline', content: 'x' }, { type: 'text', content: '中文' }], '中文$x$中文'],
+    [[{ type: 'text', content: 'word' }, { type: 'equation_inline', content: '^{a}' }], 'word$^{a}$'],
+    [[{ type: 'text', content: 'word' }, { type: 'equation_inline', content: 'x' }], 'word $x$'],
+    [[{ type: 'equation_inline', content: 'x' }, { type: 'equation_inline', content: 'y' }], '$x$ $y$'],
+    [[[{ type: 'equation_inline', content: 'x' }, { type: 'text', content: 'nested' }]], '$x$ nested'],
+    [[{ type: 'paragraph_content', content: [{ type: 'equation_inline', content: 'x' }] }, { type: 'text', content: 'container' }], '$x$ container'],
+    [[{ type: 'equation' , content: 'x' }, { type: 'text', content: 'then' }], '$$\nx\n$$\n\nthen'],
+    [[{ type: 'text', content: 'Cost $5' }, { type: 'equation_inline', content: 'x' }], 'Cost $5 $x$'],
+  ];
+  for (const [content, expected] of cases) {
+    const [block] = parseBlocks({ type: 'paragraph', content });
+    assert.equal(buildRenderableBlocks([block])[0].markdown, expected);
+  }
+  for (const operator of ['=', '<', '>', '+', '±', '×', '≤', '≥', '≈']) {
+    const [block] = parseBlocks({ type: 'paragraph', content: [{ type: 'equation_inline', content: 'x' }, { type: 'text', content: operator }] });
+    assert.equal(buildRenderableBlocks([block])[0].markdown, `$x$ ${operator}`);
+  }
+  for (const tail of [',', '.', ';', ':', '!', '?', ')', ']', '}', "'s", '-axis', '/', '%', '°', '，', '。']) {
+    const [block] = parseBlocks({ type: 'paragraph', content: [{ type: 'equation_inline', content: 'x' }, { type: 'text', content: tail }] });
+    assert.equal(buildRenderableBlocks([block])[0].markdown, `$x$${tail}`);
+  }
+});
+
+test('nested inline parts retain their actual edge kinds and plain captions preserve currency', () => {
+  const [block] = parseBlocks({
+    type: 'paragraph',
+    content: [[{ type: 'text', content: 'see ' }, { type: 'equation_inline', content: 'x' }], { type: 'text', content: 'ranging' }],
+  });
+  assert.equal(buildRenderableBlocks([block])[0].markdown, 'see $x$ ranging');
+  assert.equal(stripMathDelimitersForPlainText('Value $C_L$ and $$x+y$$'), 'Value C_L and x+y');
+  assert.equal(stripMathDelimitersForPlainText('Cost from $5 to $10'), 'Cost from $5 to $10');
+  assert.equal(stripMathDelimitersForPlainText(String.raw`Price \$100`), String.raw`Price \$100`);
+});
+
+test('fallback content ignores trailing empty fields when carrying inline math edge kind', () => {
+  const [block] = parseBlocks({
+    type: 'paragraph',
+    content: [
+      { type: 'custom', content: { first: { type: 'equation_inline', content: 'x' }, trailing: '' } },
+      { type: 'text', content: 'ranging' },
+    ],
+  });
+  assert.equal(buildRenderableBlocks([block])[0].markdown, '$x$ ranging');
+});
+
+test('visual captions and footnotes preserve inline math in markdown and expose plain alt text', () => {
+  const [image, table] = parseBlocks(
+    { type: 'image', content: { image_source: { path: 'images/demo.jpg' }, image_caption: [{ type: 'text', content: 'Coefficient ' }, { type: 'equation_inline', content: 'C_L' }, { type: 'text', content: ' lift' }], image_footnote: [{ type: 'text', content: 'Value ' }, { type: 'equation_inline', content: 'x' }, { type: 'text', content: ' varies' }] } },
+    { type: 'table', content: { table_caption: [{ type: 'text', content: 'Table ' }, { type: 'equation_inline', content: 'x' }], table_footnote: [{ type: 'text', content: 'At ' }, { type: 'equation_inline', content: 'y' }] } },
+  );
+  assert.equal(extractCaptionFromMineruBlock(image), 'Coefficient $C_L$ lift');
+  assert.equal(extractPlainCaptionFromMineruBlock(image), 'Coefficient C_L lift');
+  assert.equal(extractTranslatableMarkdownFromMineruBlock(image), 'Coefficient $C_L$ lift\n\nValue $x$ varies');
+  assert.equal(extractCaptionFromMineruBlock(table), 'Table $x$');
+  assert.match(extractTranslatableMarkdownFromMineruBlock(table), /At \$y\$/);
+  const [chart] = parseBlocks({ type: 'chart', content: { chart_caption: [{ type: 'text', content: 'Chart ' }, { type: 'equation_inline', content: 'R^2' }] } });
+  assert.equal(extractCaptionFromMineruBlock(chart), 'Chart $R^2$');
+  assert.match(extractTranslatableMarkdownFromMineruBlock(chart), /Chart \$R\^2\$/);
+  const [emptyImage] = parseBlocks({ type: 'image', content: { image_source: { path: 'images/demo.jpg' } } });
+  assert.equal(extractCaptionFromMineruBlock(emptyImage), '');
 });
 
 test('packed list markers respect scholarly references and require item boundaries', () => {

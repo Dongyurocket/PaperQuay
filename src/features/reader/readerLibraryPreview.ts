@@ -1,8 +1,10 @@
 import {
   readLocalBinaryFile,
   readLocalTextFileIfExists,
+  readMineruRepairPatch,
   writeLocalTextFile,
 } from '../../services/desktop';
+import { applyCachedPdfjsRepairPatch as applyCachedRepairPatch } from './pdfjsRepairPatch';
 import {
   buildMineruMarkdownDocument,
   buildSummaryBlockInputs,
@@ -17,6 +19,7 @@ import {
 } from '../../services/mineru';
 import type {
   PaperSummary,
+  MineruPage,
   PositionedMineruBlock,
   ReaderSettings,
   TranslationMap,
@@ -62,6 +65,14 @@ type PreviewSummaryRequest = {
   documentText: string;
   errorMessage: string;
 };
+
+/** Apply only a sidecar tied to this exact cached JSON; failures leave raw pages usable. */
+export async function applyCachedPdfjsRepairPatch(
+  jsonPath: string,
+  pages: MineruPage[],
+): Promise<{ pages: MineruPage[]; patched: boolean }> {
+  return applyCachedRepairPatch(jsonPath, pages, readMineruRepairPatch);
+}
 
 export function resolvePreviewJsonCandidatePaths(
   item: WorkspaceItem,
@@ -174,6 +185,13 @@ export async function writeMineruParseCache({
   dataId,
   fileName,
   zipEntries,
+  modelVersion,
+  language,
+  usedOcr,
+  mineruBackend,
+  mineruOcrEnable,
+  mineruVersion,
+  qualitySummary,
   mineruCacheDir,
 }: {
   item: WorkspaceItem;
@@ -186,6 +204,13 @@ export async function writeMineruParseCache({
   dataId?: string;
   fileName?: string;
   zipEntries?: string[];
+  modelVersion?: MineruCacheManifest['modelVersion'];
+  language?: string;
+  usedOcr?: boolean;
+  mineruBackend?: string;
+  mineruOcrEnable?: boolean;
+  mineruVersion?: string;
+  qualitySummary?: MineruCacheManifest['qualitySummary'];
   mineruCacheDir: string;
 }) {
   if (!mineruCacheDir.trim()) {
@@ -218,6 +243,13 @@ export async function writeMineruParseCache({
     dataId,
     fileName,
     zipEntries,
+    modelVersion,
+    language,
+    usedOcr,
+    mineruBackend,
+    mineruOcrEnable,
+    mineruVersion,
+    qualitySummary,
   };
 
   writeTasks.push(
@@ -252,7 +284,10 @@ export async function loadReaderLibraryPreviewBlocks({
           const jsonText = await readLocalTextFileIfExists(candidatePath);
           if (!jsonText) continue;
 
-          const pages = parseMineruPages(jsonText);
+          const { pages } = await applyCachedPdfjsRepairPatch(
+            candidatePath,
+            parseMineruPages(jsonText),
+          );
           const blocks = flattenMineruPages(pages);
 
           return {
@@ -278,7 +313,7 @@ export async function loadReaderLibraryPreviewBlocks({
         const jsonText = await readLocalTextFileIfExists(siblingJsonPath);
         if (!jsonText) continue;
 
-        const pages = parseMineruPages(jsonText);
+        const { pages } = await applyCachedPdfjsRepairPatch(siblingJsonPath, parseMineruPages(jsonText));
         const blocks = flattenMineruPages(pages);
 
         return {

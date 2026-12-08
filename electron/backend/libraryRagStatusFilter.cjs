@@ -4,6 +4,7 @@ const {
   aggregateRagIndexStatus,
   groupRagIndexStatuses,
 } = require('../../src/shared/ragIndexStatus.cjs');
+const { MINERU_RAG_EXTRACTOR_VERSION } = require('../../src/shared/ragIndexVersions.cjs');
 
 const RAG_STATUS_VALUES = new Set(['ready', 'stale', 'pending', 'failed', 'none']);
 
@@ -38,9 +39,10 @@ function applyRagStatusFilter(request, input = {}) {
     const grouped = groupRagIndexStatuses(
       Array.isArray(input.statuses) ? input.statuses : [],
     );
-    const options = input.embeddingModelKey
-      ? { embeddingModelKey: input.embeddingModelKey }
-      : undefined;
+    const options = {
+      extractorVersion: MINERU_RAG_EXTRACTOR_VERSION,
+      ...(input.embeddingModelKey ? { embeddingModelKey: input.embeddingModelKey } : {}),
+    };
 
     matchingIds = enabledPapers
       .filter((paper) => aggregateRagIndexStatus(grouped[paper.id], options) === ragStatus)

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, X } from 'lucide-react';
+import { AlertCircle, RefreshCw, X } from 'lucide-react';
 
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { Dialog } from '../../ui/dialog';
@@ -10,6 +10,7 @@ import type {
   MineruParseOverrides,
   UiLanguage,
 } from '../../types/reader';
+import type { MineruParseQualitySummary } from './parseQuality';
 import { buildMineruLanguageOptions } from './readerShared';
 
 export interface MineruReparseDialogProps {
@@ -18,6 +19,14 @@ export interface MineruReparseDialogProps {
   defaultModelVersion?: MineruModelVersion;
   defaultLanguage?: string;
   defaultOcrMode?: MineruOcrMode;
+  qualitySummary?: MineruParseQualitySummary | null;
+  lastParseMeta?: {
+    modelVersion?: MineruModelVersion;
+    language?: string;
+    usedOcr?: boolean;
+    mineruOcrEnable?: boolean;
+    mineruVersion?: string;
+  } | null;
   onConfirm: (overrides: MineruParseOverrides) => void | Promise<void>;
   onClose: () => void;
 }
@@ -28,6 +37,8 @@ export function MineruReparseDialog({
   defaultModelVersion = 'vlm',
   defaultLanguage = 'auto',
   defaultOcrMode = 'auto',
+  qualitySummary = null,
+  lastParseMeta = null,
   onConfirm,
   onClose,
 }: MineruReparseDialogProps) {
@@ -48,6 +59,9 @@ export function MineruReparseDialog({
   }
 
   const languageOptions = buildMineruLanguageOptions(uiLanguage);
+  const residualCount = (qualitySummary?.fffdRemaining ?? 0) + (qualitySummary?.exoticCmapCount ?? 0);
+  const recommendForceOcr = residualCount > 0
+    && (lastParseMeta?.mineruOcrEnable === false || lastParseMeta?.usedOcr === false);
 
   return (
     <Dialog open={open} onClose={onClose} size="md">
@@ -67,6 +81,17 @@ export function MineruReparseDialog({
       </div>
 
       <div className="space-y-4 px-5 py-4">
+        {recommendForceOcr ? (
+          <div role="status" className="flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--pq-warning)_30%,transparent)] bg-[var(--pq-warning-bg)] p-3 text-xs text-[var(--pq-warning)]">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <p className="leading-5">
+              {l(
+                `上次使用 ${lastParseMeta?.modelVersion ?? 'VLM'} 普通模式（OCR 关闭）后仍有 ${residualCount} 处乱码。建议本次选择「强制 OCR」，避免重复生成相同结果。`,
+                `The last ${lastParseMeta?.modelVersion ?? 'VLM'} parse ran with OCR disabled and left ${residualCount} text defects. Choose Force OCR to avoid repeating the same result.`,
+              )}
+            </p>
+          </div>
+        ) : null}
         <p className="text-xs leading-5 text-[var(--pq-text-muted)]">
           {l(
             '将忽略解析缓存，重新上传 PDF 并消耗解析额度。以下参数仅覆盖本次识别任务，不会修改全局默认设置。',

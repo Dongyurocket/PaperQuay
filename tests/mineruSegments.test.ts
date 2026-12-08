@@ -13,6 +13,7 @@ import { buildMineruOutline, buildMineruOutlineFromIndex } from '../src/features
 import { buildMineruRagChunks } from '../src/features/reader/readerRag.ts';
 import { flattenMineruPages } from '../src/services/mineru.ts';
 import type { MineruPage } from '../src/types/reader.ts';
+import type { PdfTextHealthReport } from '../src/features/reader/pdfHealthProbe.ts';
 import { readFile } from 'node:fs/promises';
 import { stripTypeScriptTypes } from 'node:module';
 
@@ -71,6 +72,63 @@ test('OCR fallback selects the first source with meaningful content and uses the
   const fallback = await api.runMineruCloudParseWithOcrFallback({ apiToken: 'test', pdfPath: 'paper.pdf' });
   assert.equal(fallback.usedOcr, false);
   assert.equal(mock.calls.length, 3);
+
+  const damagedProbe: PdfTextHealthReport = {
+    sampledPages: 5,
+    sampleText: `English cover and abstract. ${'中文正文研究方法与实验结果。'.repeat(12)}`,
+    avgCharsPerPage: 120,
+    fffdCount: 4,
+    fffdRate: 0.01,
+    puaCount: 0,
+    puaRate: 0,
+    exoticCmapCount: 0,
+    mathAlphaCount: 0,
+    recommendedOcr: true,
+    reasons: ['fffd-corrupted'],
+  };
+  mock.responses.push({ contentJsonText: content, middleJsonText: null, markdownText: null });
+  let selectedReport: unknown = null;
+  const directOcr = await api.runDocumentParseWithFallback({
+    pdfPath: 'paper.pdf',
+    mineruApiToken: 'test',
+    modelVersion: 'vlm',
+    language: 'auto',
+    ocrMode: 'auto',
+    detectHealthProbe: async () => damagedProbe,
+    onAutoOcrSelected: (report: unknown) => { selectedReport = report; },
+  });
+  assert.equal(directOcr.usedOcr, true);
+  assert.equal(directOcr.resolvedLanguage, 'ch');
+  assert.equal(directOcr.modelVersion, 'vlm');
+  assert.equal(selectedReport, damagedProbe);
+  assert.equal(mock.calls.at(-1).isOcr, true);
+  assert.equal(mock.calls.at(-1).language, 'ch');
+
+  const healthyMathProbe = {
+    ...damagedProbe,
+    sampleText: `${'Readable English research text. '.repeat(8)}𝑥𝑦𝛼𝛽`,
+    fffdCount: 0,
+    fffdRate: 0,
+    mathAlphaCount: 4,
+    recommendedOcr: false,
+    reasons: [],
+  };
+  mock.responses.push(
+    { contentJsonText: '[]', middleJsonText: null, markdownText: null },
+    { contentJsonText: content, middleJsonText: null, markdownText: null },
+  );
+  let documentRetryCount = 0;
+  const withRetry = await api.runDocumentParseWithFallback({
+    pdfPath: 'paper.pdf',
+    mineruApiToken: 'test',
+    language: 'auto',
+    ocrMode: 'auto',
+    healthProbe: healthyMathProbe,
+  }, () => { documentRetryCount += 1; });
+  assert.equal(withRetry.usedOcr, true);
+  assert.equal(documentRetryCount, 1);
+  assert.equal(withRetry.resolvedLanguage, 'en');
+  assert.deepEqual(mock.calls.slice(-2).map((call: { isOcr: boolean }) => call.isOcr), [false, true]);
 });
 
 function createMockPages(pageCount: number, blocksPerPage: number): MineruPage[] {

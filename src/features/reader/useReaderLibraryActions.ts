@@ -76,6 +76,9 @@ import {
   readTranslationCache,
 } from './readerTranslationCache';
 import { indexLibraryPaperMineruSource } from './libraryRagIndexing';
+import { probePdfForMineruParse } from './pdfHealthProbe';
+import { assessMineruParseQuality } from './parseQuality';
+import { parseMineruPages } from '../../services/mineru';
 import type { UseReaderLibraryActionsOptions } from './readerLibraryActionTypes';
 import { useReaderLibraryBatchActions } from './useReaderLibraryBatchActions';
 
@@ -426,6 +429,18 @@ export function useReaderLibraryActions({
           modelVersion: settings.mineruModelVersion,
           language: settings.mineruLanguage,
           ocrMode: settings.mineruOcrMode,
+          detectHealthProbe: () => probePdfForMineruParse(pdfPath),
+          onAutoOcrSelected: () => {
+            const message = l(
+              '检测到 PDF 文本层质量异常，已自动启用 OCR 识别。',
+              'The PDF text layer looks unreliable, so OCR is enabled for this parse.',
+            );
+            updateLibraryPreviewOperation(
+              item,
+              createPaperTaskState('mineru', 'running', message, 25, 100),
+              { loading: true, error: '', statusMessage: message },
+            );
+          },
           timeoutSecs: 900,
           pollIntervalSecs: 5,
         }, () => {
@@ -456,6 +471,7 @@ export function useReaderLibraryActions({
           );
         }
 
+        const qualitySummary = assessMineruParseQuality(parseMineruPages(jsonText));
         const savedPaths = await saveLibraryMineruParseCache({
           item,
           pdfPath,
@@ -467,6 +483,13 @@ export function useReaderLibraryActions({
           dataId: result.dataId,
           fileName: result.fileName,
           zipEntries: result.zipEntries,
+          modelVersion: parseResult.modelVersion,
+          language: parseResult.resolvedLanguage,
+          usedOcr: parseResult.usedOcr,
+          mineruBackend: result.mineruBackend,
+          mineruOcrEnable: result.mineruOcrEnable,
+          mineruVersion: result.mineruVersion,
+          qualitySummary,
         }).catch(() => null);
         const resolvedJsonPath =
           result.contentJsonPath ||

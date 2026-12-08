@@ -37,6 +37,51 @@ test('ACADEMIC_KATEX_MACROS renders common academic LaTeX macros cleanly without
   assert.equal(htmlOnly.includes('eq:1'), false, `\\label argument leaked into HTML: ${htmlOnly}`);
 });
 
+test('targeted KaTeX recovery repairs observed syntax while preserving already-valid source', () => {
+  const valid = [String.raw`\text{normal text}`, String.raw`a \\ b`, String.raw`\begin{aligned}a & = b\end{aligned}`];
+  for (const formula of valid) {
+    const output = preprocessLatexForKatex(formula, { displayMode: true });
+    assert.equal(output, formula);
+    assert.doesNotThrow(() => katex.renderToString(output, createAcademicKatexOptions({ throwOnError: true })));
+  }
+  const repairCases = [
+    [String.raw`x = 1 \ `, String.raw`x = 1`],
+    [String.raw`\text{if k_{x}=0}`, String.raw`\text{if $k_{x}=0$}`],
+    [String.raw`\mathrm{L&P}`, String.raw`\mathrm{L\&P}`],
+    [String.raw`W_0_{\text{calculated}}`, String.raw`{W_0}_{\text{calculated}}`],
+    [String.raw`^{\prime\prime}^{\prime\prime}`, String.raw`^{\prime\prime\prime\prime}`],
+    [String.raw`\text{for 0\leq\psi_w\leq 2\pi / N_{b}}`, String.raw`\text{for $0\leq\psi_w\leq 2\pi / N_{b}$}`],
+    [String.raw`(u_{i})_`, String.raw`(u_{i})`],
+    [String.raw`(\2.50/\text{gal})`, String.raw`(\$2.50/\text{gal})`],
+    [String.raw`x\sp{2}`, String.raw`x^{2}`],
+  ];
+  for (const [source, expected] of repairCases) {
+    const prepared = preprocessLatexForKatex(source, { displayMode: false });
+    assert.equal(prepared, expected);
+    assert.doesNotThrow(() => katex.renderToString(prepared, createAcademicKatexOptions({ displayMode: false, throwOnError: true })));
+  }
+  assert.doesNotThrow(() => katex.renderToString(preprocessLatexForKatex(String.raw`E_{\mathrm{A\ & P}}`, { displayMode: false }), createAcademicKatexOptions({ displayMode: false, throwOnError: true })));
+  assert.equal(preprocessLatexForKatex(String.raw`\mathrm{A \& B}`, { displayMode: false }), String.raw`\mathrm{A \& B}`);
+  assert.equal(preprocessLatexForKatex(String.raw`\mathrm{A & B & C}`, { displayMode: false }), String.raw`\mathrm{A \& B \& C}`);
+  const proseCases = [
+    [String.raw`\text{Area, ft^2, estimated using Eq. 1}`, String.raw`\text{Area, $ft^2$, estimated using Eq. 1}`],
+    [String.raw`\text{scale by \sqrt{\frac{A}{B}} or with Eq. 2.}`, String.raw`\text{scale by $\sqrt{\frac{A}{B}}$ or with Eq. 2.}`],
+    [String.raw`\text{for all j\neq i}`, String.raw`\text{for all $j\neq i$}`],
+    [String.raw`\text{if W\leq 6000 lb_{f}}`, String.raw`\text{if $W\leq 6000 lb_{f}$}`],
+    [String.raw`\text{for NENG\leq 4}`, String.raw`\text{for $NENG\leq 4$}`],
+    [String.raw`\text{Acceleration due to gravity (ft/ s ^ {2} or m/ s ^ {2})}`, String.raw`\text{Acceleration due to gravity (ft/ $s ^ {2}$ or m/ $s ^ {2}$)}`],
+  ];
+  for (const [source, expected] of proseCases) {
+    const prepared = preprocessLatexForKatex(source, { displayMode: false });
+    assert.equal(prepared, expected);
+  }
+  for (const macro of [String.raw`\cosine`, String.raw`\Breve{V}`, String.raw`\astrosun`, String.raw`\itOmega`, String.raw`\dprime`, String.raw`\sp`, String.raw`\space`]) {
+    const prepared = preprocessLatexForKatex(macro, { displayMode: false });
+    assert.doesNotThrow(() => katex.renderToString(prepared, createAcademicKatexOptions({ displayMode: false, throwOnError: true })), macro);
+  }
+  assert.equal(preprocessLatexForKatex(String.raw`\space`, { displayMode: false }), String.raw`\space`);
+});
+
 test('preprocessLatexForKatex normalizes eqnarray, legacy TeX fonts, unbalanced left/right and tag placement', () => {
   const eqnarray = String.raw`\begin{eqnarray*} a & = & b + c \\ d & = & e \end{eqnarray*}`;
   const eqResult = renderAcademicKatex(eqnarray, { displayMode: true });
@@ -136,6 +181,13 @@ test('repeated same-direction scripts are grouped while ordinary mixed scripts r
   for (const [source, expected] of sources) assert.equal(preprocessLatexForKatex(source), expected);
   assert.equal(preprocessLatexForKatex(String.raw`x_i^2 + x'_i + f''(x)`), String.raw`x_i^2 + x'_i + f''(x)`);
   assert.doesNotThrow(() => katex.renderToString(preprocessLatexForKatex(String.raw`W_{0}_{calc.}`), createAcademicKatexOptions({ throwOnError: true })));
+});
+
+test('decimal values stay in the same wrapped inline math expression', () => {
+  const source = String.raw`\text{for S_c = 1.5 ft^2}`;
+  const prepared = preprocessLatexForKatex(source);
+  assert.ok(prepared.includes('$S_c = 1.5 ft^2$'), prepared);
+  assert.ok(!prepared.includes('$S_c = 1$.5'), prepared);
 });
 
 test('createAcademicKatexOptions clones macros so \\def in one formula does not leak into another', () => {

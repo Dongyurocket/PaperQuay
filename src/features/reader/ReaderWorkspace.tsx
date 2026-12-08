@@ -4,6 +4,7 @@ import { Minimize2 } from 'lucide-react';
 import BlockViewer from '../blocks/BlockViewer';
 import PdfViewer from '../pdf/PdfViewer';
 import type { BlockReparseOverrideApi } from '../../services/blockReparseOverrides';
+import { readLocalTextFileIfExists, readMineruRepairPatch } from '../../services/desktop';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import type { LiteratureCategory, LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
 import type { QaScopePaperOption } from './assistantSidebarChat';
@@ -21,6 +22,8 @@ import {
   type ReaderWorkspaceDocument,
 } from './readerWorkspaceShared';
 import type { MineruOutlineIndexItem } from './mineruSegments.ts';
+import type { MineruParseQualitySummary } from './parseQuality';
+import { isMineruCacheManifest } from './documentReaderManifest';
 import {
   buildReaderImmersiveCommand,
   getReaderImmersiveVisibility,
@@ -240,6 +243,17 @@ interface ReaderWorkspaceProps {
   onToggleLeftSidebar: () => void;
   onAttachAssistant: () => void;
   showLibraryToggle?: boolean;
+  qualitySummary?: MineruParseQualitySummary | null;
+  lastParseMeta?: {
+    modelVersion?: MineruModelVersion;
+    language?: string;
+    usedOcr?: boolean;
+    mineruOcrEnable?: boolean;
+    mineruVersion?: string;
+  } | null;
+  pdfjsRecoveredSlots?: number;
+  onResidualQualitySummaryChange?: (summary: MineruParseQualitySummary) => void;
+  onForceOcrReparse?: () => void;
 }
 
 export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: boolean }) {
@@ -631,6 +645,9 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   onRetranslateBlock={onRetranslateBlock}
                   blockReparse={props.blockReparse}
                   onBlockReparseApplied={props.onBlockReparseApplied}
+                  pdfjsRecoveredSlots={props.pdfjsRecoveredSlots ?? 0}
+                  onResidualQualitySummaryChange={props.onResidualQualitySummaryChange}
+                  onForceOcrReparse={props.onForceOcrReparse}
                   onTranslationDisplayModeChange={props.onTranslationDisplayModeChange}
                   onTextSelect={handleBlockTextSelect}
                   />
@@ -711,7 +728,68 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
   );
   const [immersiveReading, setImmersiveReading] = useState(false);
   const [reparseDialogOpen, setReparseDialogOpen] = useState(false);
+  const [dialogOcrMode, setDialogOcrMode] = useState<MineruOcrMode | null>(null);
+  const [liveQualitySummary, setLiveQualitySummary] = useState<MineruParseQualitySummary | null>(null);
+  const [persistedQualitySummary, setPersistedQualitySummary] = useState<MineruParseQualitySummary | null>(null);
+  const [lastParseMeta, setLastParseMeta] = useState<ReaderWorkspaceProps['lastParseMeta']>(null);
+  const [pdfjsRecoveredSlots, setPdfjsRecoveredSlots] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    setLiveQualitySummary(null);
+    setPersistedQualitySummary(null);
+    setLastParseMeta(null);
+    setPdfjsRecoveredSlots(0);
+    const path = props.mineruPath.trim();
+    if (!path || path.startsWith('cloud:')) return () => { cancelled = true; };
+    const separator = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+    if (separator < 0) return () => { cancelled = true; };
+    const directory = path.slice(0, separator + 1);
+    const manifestPath = `${directory}paper_reader_manifest.json`;
+    const sourcePdfPath = props.pdfSource?.kind === 'local-path' ? props.pdfSource.path : undefined;
+    void Promise.all([
+      readLocalTextFileIfExists(manifestPath).catch(() => null),
+      readMineruRepairPatch(directory, sourcePdfPath).catch(() => null),
+    ]).then(([manifestText, repairState]) => {
+      if (cancelled) return;
+      if (manifestText) {
+        try {
+          const parsed: unknown = JSON.parse(manifestText);
+          if (isMineruCacheManifest(parsed)) {
+            setPersistedQualitySummary(parsed.qualitySummary ?? null);
+            setLastParseMeta({
+              modelVersion: parsed.modelVersion,
+              language: parsed.language,
+              usedOcr: parsed.usedOcr,
+              mineruOcrEnable: parsed.mineruOcrEnable,
+              mineruVersion: parsed.mineruVersion,
+            });
+          }
+        } catch {
+          // Older or incomplete manifests are optional diagnostics metadata.
+        }
+      }
+      const patch = repairState?.patch as {
+        sourceSignature?: string;
+        pdfFingerprint?: string;
+        stats?: { recoveredSlots?: number };
+      } | null | undefined;
+      const patchMatches = Boolean(patch
+        && patch.sourceSignature === repairState?.sourceSignature
+        && (!patch.pdfFingerprint || patch.pdfFingerprint === repairState?.pdfFingerprint));
+      setPdfjsRecoveredSlots(patchMatches ? Math.max(0, patch?.stats?.recoveredSlots ?? 0) : 0);
+    });
+    return () => { cancelled = true; };
+  }, [props.mineruPath, props.pdfSource]);
+
+  const handleResidualQualitySummaryChange = useCallback((summary: MineruParseQualitySummary) => {
+    setLiveQualitySummary(summary);
+  }, []);
+  const openForceOcrReparse = useCallback(() => {
+    setDialogOcrMode('force');
+    setReparseDialogOpen(true);
+  }, []);
   const openReparseDialog = useCallback(() => {
+    setDialogOcrMode(null);
     setReparseDialogOpen(true);
   }, []);
   const floatingAssistantChatProps = {
@@ -887,7 +965,13 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
           aiConfigured={props.overviewConfigured}
         />
       ) : (
-        <ReadingStage {...props} immersiveReading={immersiveReading} />
+        <ReadingStage
+          {...props}
+          immersiveReading={immersiveReading}
+          pdfjsRecoveredSlots={pdfjsRecoveredSlots}
+          onResidualQualitySummaryChange={handleResidualQualitySummaryChange}
+          onForceOcrReparse={openForceOcrReparse}
+        />
       )}
 
       {immersiveVisibility.showExitControl ? (
@@ -916,9 +1000,14 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
         uiLanguage={props.uiLanguage}
         defaultModelVersion={props.mineruModelVersion}
         defaultLanguage={props.mineruLanguage}
-        defaultOcrMode={props.mineruOcrMode}
+        defaultOcrMode={dialogOcrMode ?? props.mineruOcrMode}
+        qualitySummary={liveQualitySummary ?? persistedQualitySummary}
+        lastParseMeta={lastParseMeta}
         onConfirm={(overrides) => onForceReparse(overrides)}
-        onClose={() => setReparseDialogOpen(false)}
+        onClose={() => {
+          setReparseDialogOpen(false);
+          setDialogOcrMode(null);
+        }}
       />
 
     </div>

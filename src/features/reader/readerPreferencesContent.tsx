@@ -18,7 +18,11 @@ import {
 } from 'lucide-react';
 import clsx from 'clsx';
 
-import { getPathAuthorizationStatus, openExternalUrl } from '../../services/desktop';
+import {
+  getPathAuthorizationStatus,
+  openExternalUrl,
+  pruneMineruCacheOrphans,
+} from '../../services/desktop';
 import { formatFileSize } from '../../utils/files';
 import type {
   PathAuthorizationStatus,
@@ -56,6 +60,9 @@ import { BackupTransferSection } from '../../app/settings/BackupTransferSection'
 import { ReaderPreferencesModelsSection } from './readerPreferencesModelsSection';
 import { McpSettingsSection } from '../../app/settings/McpSettingsSection';
 import { UpdateSettingsSection } from '../../app/settings/UpdateSettingsSection';
+import { Button } from '../../ui/button';
+import { confirmAction } from '../../ui/confirmHost';
+import { toast } from '../../ui/toast';
 import type {
   ReaderPreferencesLocalizer,
   ReaderPreferencesSectionDescriptor,
@@ -454,6 +461,7 @@ export function ReaderPreferencesContent({
     message: string;
   }>({ status: 'idle', message: '' });
   const [showMineruTokens, setShowMineruTokens] = useState(false);
+  const [mineruCachePruneBusy, setMineruCachePruneBusy] = useState(false);
   const mineruTokens = parseMineruTokens(mineruApiToken);
   const embeddingConfigured = Boolean(
     settings.embeddingBaseUrl.trim() && settings.embeddingModel.trim() && embeddingApiKey.trim(),
@@ -495,6 +503,47 @@ export function ReaderPreferencesContent({
           )
           : l(`连接失败：${rawMessage}`, `Failed: ${rawMessage}`),
       });
+    }
+  };
+
+  const handlePruneMineruCache = async () => {
+    const rootDir = settings.mineruCacheDir.trim();
+    if (!rootDir || mineruCachePruneBusy) return;
+    setMineruCachePruneBusy(true);
+    try {
+      const preview = await pruneMineruCacheOrphans(rootDir, true);
+      if (preview.orphanCount === 0) {
+        toast({ tone: 'info', message: l('未发现重复的 MinerU 历史缓存文件', 'No duplicate legacy MinerU cache files found') });
+        return;
+      }
+
+      const reclaimable = formatFileSize(preview.reclaimableBytes);
+      const confirmed = await confirmAction({
+        title: l('清理冗余 MinerU 缓存？', 'Prune redundant MinerU cache files?'),
+        description: l(
+          `扫描 ${preview.scannedDirs} 个缓存目录，在 ${preview.affectedDirs} 个目录中发现 ${preview.orphanCount} 个旧副本，可回收约 ${reclaimable}。`,
+          `Scanned ${preview.scannedDirs} cache directories. Found ${preview.orphanCount} older duplicates in ${preview.affectedDirs} directories, reclaiming about ${reclaimable}.`,
+        ),
+        confirmLabel: l(`清理 ${preview.orphanCount} 个文件`, `Prune ${preview.orphanCount} files`),
+        danger: true,
+      });
+      if (!confirmed) return;
+
+      const result = await pruneMineruCacheOrphans(rootDir, false);
+      toast({
+        tone: result.failedCount > 0 ? 'info' : 'success',
+        message: l(
+          `已清理 ${result.deletedCount} 个文件，释放 ${formatFileSize(result.freedBytes)}${result.failedCount ? `；${result.failedCount} 个文件未能删除` : ''}`,
+          `Pruned ${result.deletedCount} files and freed ${formatFileSize(result.freedBytes)}${result.failedCount ? `; ${result.failedCount} could not be deleted` : ''}`,
+        ),
+      });
+    } catch (error) {
+      toast({
+        tone: 'error',
+        message: error instanceof Error ? error.message : l('扫描缓存失败', 'Failed to scan the cache'),
+      });
+    } finally {
+      setMineruCachePruneBusy(false);
     }
   };
 
@@ -1275,6 +1324,20 @@ export function ReaderPreferencesContent({
                 )}
               />
               <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  disabled={!settings.mineruCacheDir.trim() || mineruCachePruneBusy}
+                  onClick={() => void handlePruneMineruCache()}
+                  title={l(
+                    '先预览再确认；只删除同一文献目录中较旧的重复 UUID 历史文件。',
+                    'Preview first, then confirm. Only older duplicate UUID artifacts in the same paper folder are removed.',
+                  )}
+                >
+                  {mineruCachePruneBusy
+                    ? <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
+                    : <ScanText className="h-3.5 w-3.5" strokeWidth={1.8} />}
+                  {l('扫描并清理冗余缓存', 'Scan & Prune Redundant Cache')}
+                </Button>
                 <button
                   type="button"
                   onClick={() => void selectDirectoryAndRefresh(onSelectMineruCacheDir, 'mineruCacheDir')}

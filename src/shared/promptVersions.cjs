@@ -10,7 +10,7 @@ const PROMPT_VERSIONS = Object.freeze({
   translation: 'translation-prompt-v2',
   noteDistill: 'note-distill-prompt-v2',
   metadata: 'metadata-prompt-v2',
-  blockReparse: 'block-reparse-v2',
+  blockReparse: 'block-reparse-v3',
   queryRewrite: 'query-rewrite-v1',
 });
 

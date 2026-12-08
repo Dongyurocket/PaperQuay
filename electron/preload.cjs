@@ -1,5 +1,6 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const { restoreRendererStorage: applyRestorePayload } = require('../src/shared/rendererStorageRestore.cjs');
+const { remapRendererStorage } = require('../src/shared/rendererStorageRemap.cjs');
 const { isRendererCommandAllowed } = require('./ipcAllowlist.cjs');
 
 function restoreRendererStorage() {
@@ -13,7 +14,10 @@ function restoreRendererStorage() {
 
   let result;
   try {
-    result = applyRestorePayload(window.localStorage, payload, { platform: process.platform });
+    result = applyRestorePayload(window.localStorage, payload, {
+      platform: process.platform,
+      remapRendererStorage,
+    });
   } catch {
     result = { failedKeys: ['__localStorage_restore__'], warnings: [] };
   }

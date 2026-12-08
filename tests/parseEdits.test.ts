@@ -10,6 +10,7 @@ import {
   sanitizeMineruBlockEdits,
 } from '../src/services/parseEdits.ts';
 import type { PositionedMineruBlock } from '../src/types/reader.ts';
+import { applyPdfjsRepairPatchToBlocks, computeRepairBlockOrigHash } from '../src/shared/pdfjsBlockRepairCore.cjs';
 
 function paragraph(blockId: string, text: string, pageIndex = 0): PositionedMineruBlock {
   return {
@@ -30,6 +31,19 @@ test('block fingerprint is stable and sensitive to content and type', () => {
   assert.equal(computeMineruBlockFingerprint(block), computeMineruBlockFingerprint(same));
   assert.notEqual(computeMineruBlockFingerprint(block), computeMineruBlockFingerprint(changedText));
   assert.notEqual(computeMineruBlockFingerprint(block), computeMineruBlockFingerprint(changedType));
+});
+
+test('parse-edit fingerprints remain based on raw content after a repair sidecar is applied', () => {
+  const raw = paragraph('page-1-block-1', 'chord � and');
+  const edit = { hash: computeMineruBlockFingerprint(raw), text: 'User correction' };
+  const patch = {
+    schemaVersion: 1,
+    blocks: { [raw.blockId]: { origHash: computeRepairBlockOrigHash(raw), spans: { 'content.text': 'chord $c$ and' } } },
+  };
+  const patched = applyPdfjsRepairPatchToBlocks([raw], patch)[0];
+  assert.equal((patched.content as { text: string }).text, 'chord $c$ and');
+  assert.equal(computeMineruBlockFingerprint(patched), edit.hash);
+  assert.equal(applyMineruBlockEdits([patched], { [raw.blockId]: edit }).blocks[0].textOverride, 'User correction');
 });
 
 test('applyMineruBlockEdits applies text overrides and removes hidden blocks', () => {

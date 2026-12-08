@@ -13,12 +13,15 @@ import {
 } from '../../services/mineru';
 import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs';
 import type { MineruModelVersion, MineruOcrMode } from '../../types/reader';
+import type { PdfTextHealthReport } from './pdfHealthProbe';
 
 export interface MineruParseWithFallbackResult {
   result: MineruCloudParseResult;
   jsonText: string;
   blockCount: number;
   usedOcr: boolean;
+  resolvedLanguage: string;
+  modelVersion: MineruModelVersion;
 }
 
 /** 当前唯一的结构识别引擎标签。缓存契约统一为 MinerU。 */
@@ -63,6 +66,9 @@ export interface MineruParseRequest {
   ocrMode?: MineruOcrMode;
   sampleText?: string;
   detectSampleText?: () => Promise<string>;
+  healthProbe?: PdfTextHealthReport | null;
+  detectHealthProbe?: () => Promise<PdfTextHealthReport | null>;
+  onAutoOcrSelected?: (report: PdfTextHealthReport) => void;
   timeoutSecs?: number;
   pollIntervalSecs?: number;
 }
@@ -125,6 +131,8 @@ async function runAttempt(
     jsonText,
     blockCount,
     usedOcr,
+    resolvedLanguage: options.language ?? 'ch',
+    modelVersion: options.modelVersion === 'pipeline' ? 'pipeline' : 'vlm',
   };
 }
 
@@ -159,9 +167,19 @@ export async function runDocumentParseWithFallback(
   const ocrMode: MineruOcrMode = request.ocrMode === 'force' ? 'force' : 'auto';
   const rawLanguage = (request.language ?? 'auto').trim();
 
+  let healthReport = request.healthProbe ?? null;
+  if (!healthReport && request.detectHealthProbe && (rawLanguage === 'auto' || ocrMode === 'auto')) {
+    try {
+      healthReport = await request.detectHealthProbe();
+    } catch {
+      healthReport = null;
+    }
+  }
+
   let resolvedLanguage = rawLanguage || 'auto';
   if (resolvedLanguage === 'auto') {
-    let sample = request.sampleText ?? '';
+    let sample = healthReport?.sampleText ?? '';
+    if (!sample) sample = request.sampleText ?? '';
     if (!sample && request.detectSampleText) {
       try {
         sample = await request.detectSampleText();
@@ -172,7 +190,13 @@ export async function runDocumentParseWithFallback(
     resolvedLanguage = detectMineruLanguageFromText(sample);
   }
 
-  return runMineruCloudParseWithOcrFallback(
+  const useOcrImmediately = ocrMode === 'force'
+    || (ocrMode === 'auto' && healthReport?.recommendedOcr === true);
+  if (ocrMode === 'auto' && healthReport?.recommendedOcr) {
+    request.onAutoOcrSelected?.(healthReport);
+  }
+
+  const result = await runMineruCloudParseWithOcrFallback(
     {
       apiToken: request.mineruApiToken.trim(),
       apiBaseUrl: request.mineruApiBaseUrl,
@@ -182,10 +206,15 @@ export async function runDocumentParseWithFallback(
       modelVersion,
       enableFormula: true,
       enableTable: true,
-      isOcr: ocrMode === 'force',
+      isOcr: useOcrImmediately,
       timeoutSecs: request.timeoutSecs ?? 900,
       pollIntervalSecs: request.pollIntervalSecs ?? 5,
     },
     onRetry,
   );
+  return {
+    ...result,
+    resolvedLanguage,
+    modelVersion,
+  };
 }

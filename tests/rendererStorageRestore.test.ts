@@ -3,7 +3,15 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 
 const require = createRequire(import.meta.url);
-const { RESTORE_MARKER_KEY, restoreRendererStorage } = require('../src/shared/rendererStorageRestore.cjs');
+const {
+  RESTORE_MARKER_KEY,
+  restoreRendererStorage: restoreRendererStorageCore,
+} = require('../src/shared/rendererStorageRestore.cjs');
+const { remapRendererStorage } = require('../src/shared/rendererStorageRemap.cjs');
+
+function restoreRendererStorage(storage: MemoryStorage, data: unknown, options: Record<string, unknown> = {}) {
+  return restoreRendererStorageCore(storage, data, { ...options, remapRendererStorage });
+}
 
 class MemoryStorage {
   map = new Map<string, string>();

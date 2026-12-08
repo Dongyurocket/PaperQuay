@@ -9,6 +9,8 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import {
+  AlertTriangle,
+  ArrowDown,
   FilePlus2,
   Info,
   MessageSquare,
@@ -18,6 +20,7 @@ import {
   Sparkles,
   Trash2,
   Type,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -28,11 +31,15 @@ import { useLocaleText } from '../../i18n/uiLanguage';
 import { confirmAction } from '../../ui/confirmHost';
 import { toast } from '../../ui/toast';
 import { IconButton } from '../../ui/button';
+import { Button } from '../../ui/button';
+import { Dialog } from '../../ui/dialog';
 import { loadMineruAssetDataUrl } from '../../services/assets';
 import { getPdfBlockCropDataUrl } from '../pdf/pdfBlockCrop';
+import { getAvailableReparseModelPresets, reparseBlockWithAi } from '../../services/blockReparse';
 import {
   buildRenderableBlocks,
   extractCaptionFromMineruBlock,
+  extractPlainCaptionFromMineruBlock,
   extractMineruHeadingLevel,
   extractTableFootnoteFromMineruBlock,
   extractTableHtmlFromMineruBlock,
@@ -42,6 +49,8 @@ import {
 import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs';
 import { htmlTableToMarkdown } from '../../utils/markdown';
 import type { BlockReparseOverrideApi } from '../../services/blockReparseOverrides';
+import type { MineruParseQualitySummary } from '../reader/parseQuality';
+import { assessMineruParseQuality } from '../reader/parseQuality';
 import type {
   PdfSource,
   PositionedMineruBlock,
@@ -101,6 +110,9 @@ interface BlockViewerProps {
   onBlockReparseApplied?: (block: PositionedMineruBlock) => void;
   onTranslationDisplayModeChange?: (mode: TranslationDisplayMode) => void;
   onTextSelect?: (selection: TextSelectionPayload) => void;
+  pdfjsRecoveredSlots?: number;
+  onResidualQualitySummaryChange?: (summary: MineruParseQualitySummary) => void;
+  onForceOcrReparse?: () => void;
 }
 
 const CONTENT_MIN_SCALE = 0.85;
@@ -258,6 +270,9 @@ function BlockViewer({
   onBlockReparseApplied,
   onTranslationDisplayModeChange,
   onTextSelect,
+  pdfjsRecoveredSlots = 0,
+  onResidualQualitySummaryChange,
+  onForceOcrReparse,
 }: BlockViewerProps) {
   const l = useLocaleText();
   const {
@@ -281,6 +296,35 @@ function BlockViewer({
     },
     [blocks, hiddenBlockIds, hidePageDecorations],
   );
+  const diagnosticBlocks = useMemo(
+    () => visibleBlocks.filter((block) => !isPageDecorationBlockType(block.type)).map((block) => {
+      const override = blockOverrides[block.blockId] || block.textOverride;
+      return override ? { ...block, content: { text: override }, textOverride: override } : block;
+    }),
+    [blockOverrides, visibleBlocks],
+  );
+  const diagnosticQuality = useMemo(
+    () => assessMineruParseQuality([diagnosticBlocks], { pdfjsRecoveredSlots }),
+    [diagnosticBlocks, pdfjsRecoveredSlots],
+  );
+  const diagnosticTextById = useMemo(
+    () => new Map(diagnosticBlocks.map((block) => [block.blockId, extractTextFromMineruBlock(block)])),
+    [diagnosticBlocks],
+  );
+  const hasExoticCmapCluster = diagnosticQuality.exoticCmapCount >= 3;
+  const residualBlockIds = useMemo(
+    () => diagnosticBlocks
+      .filter((block) => {
+        const text = diagnosticTextById.get(block.blockId) ?? '';
+        // eslint-disable-next-line no-misleading-character-class -- count each broken-CMap Indic code point, including combining marks.
+        return text.includes('\uFFFD') || (hasExoticCmapCluster && /[\u0D80-\u0DFF\u0900-\u0D7F\u1200-\u137F]/u.test(text));
+      })
+      .map((block) => block.blockId),
+    [diagnosticBlocks, diagnosticTextById, hasExoticCmapCluster],
+  );
+  useEffect(() => {
+    onResidualQualitySummaryChange?.(diagnosticQuality);
+  }, [diagnosticQuality, onResidualQualitySummaryChange]);
   const [blockWindow, setBlockWindow] = useState<VirtualWindow>(() =>
     resolveVirtualWindow({
       itemCount: visibleBlocks.length,
@@ -344,6 +388,29 @@ function BlockViewer({
     mode: 'manual' | 'ai';
   } | null>(null);
   const [editsDialogOpen, setEditsDialogOpen] = useState(false);
+  const [dismissedDiagnosticPaths, setDismissedDiagnosticPaths] = useState<Set<string>>(() => new Set());
+  const [residualCursor, setResidualCursor] = useState(0);
+  const [visionPresetId, setVisionPresetId] = useState('');
+  const [aiRepairDialogOpen, setAiRepairDialogOpen] = useState(false);
+  const [aiRepairRunning, setAiRepairRunning] = useState(false);
+  const [aiRepairProgress, setAiRepairProgress] = useState({ completed: 0, total: 0 });
+  const [aiRepairError, setAiRepairError] = useState('');
+  const cancelAiRepairRef = useRef(false);
+
+  useEffect(() => {
+    let disposed = false;
+    void getAvailableReparseModelPresets().then((presets) => {
+      if (disposed) return;
+      const visionPreset = presets.find((preset) =>
+        preset.supportsVision === true
+        && Boolean(preset.apiKey.trim() && preset.baseUrl.trim() && preset.model.trim()),
+      );
+      setVisionPresetId(visionPreset?.id ?? '');
+    }).catch(() => {
+      if (!disposed) setVisionPresetId('');
+    });
+    return () => { disposed = true; };
+  }, []);
 
   const resolveOriginalText = useCallback((block: PositionedMineruBlock) => {
     if (block.type === 'table') {
@@ -380,6 +447,68 @@ function BlockViewer({
 
     return extractTextFromMineruBlock(block);
   }, []);
+  const residualTargetBlocks = useMemo(
+    () => visibleBlocks.filter((block) =>
+      residualBlockIds.includes(block.blockId) && Boolean(pdfSource && isValidBBox(block.bbox)),
+    ),
+    [pdfSource, residualBlockIds, visibleBlocks],
+  );
+  const aiRepairBatchTargets = residualTargetBlocks.slice(0, 20);
+  const diagnosticDismissed = dismissedDiagnosticPaths.has(mineruPath);
+
+  const handleStartAiRepairBatch = useCallback(async () => {
+    if (aiRepairRunning || !visionPresetId || !pdfSource || !aiRepairBatchTargets.length) return;
+    cancelAiRepairRef.current = false;
+    setAiRepairError('');
+    setAiRepairRunning(true);
+    setAiRepairProgress({ completed: 0, total: aiRepairBatchTargets.length });
+    let failures = 0;
+    let firstFailure = '';
+    for (const [index, block] of aiRepairBatchTargets.entries()) {
+      if (cancelAiRepairRef.current) break;
+      try {
+        const imageDataUrl = await getPdfBlockCropDataUrl(pdfSource, block, { mode: 'ai' });
+        if (!imageDataUrl) throw new Error(l('未能生成 PDF 切片', 'Could not create the PDF crop'));
+        const result = await reparseBlockWithAi({
+          text: resolveOriginalText(block),
+          blockType: block.type,
+          imageDataUrl,
+          preferredPresetId: visionPresetId,
+        });
+        if (!result.reparsedText.trim()) throw new Error(l('AI 未返回可保存的文本', 'AI returned no text to save'));
+        await blockReparse.saveOverride(block.blockId, result.reparsedText.trim());
+        onBlockReparseApplied?.(block);
+      } catch (reason) {
+        failures += 1;
+        if (!firstFailure) firstFailure = reason instanceof Error ? reason.message : String(reason);
+      }
+      setAiRepairProgress({ completed: index + 1, total: aiRepairBatchTargets.length });
+    }
+    const wasCancelled = cancelAiRepairRef.current;
+    cancelAiRepairRef.current = false;
+    setAiRepairRunning(false);
+    if (failures) {
+      setAiRepairError(l(
+        `${failures} 个块未能完成修复：${firstFailure}`,
+        `${failures} block${failures === 1 ? '' : 's'} could not be repaired: ${firstFailure}`,
+      ));
+    } else if (wasCancelled) {
+      setAiRepairError(l('已停止后续块的修复。', 'Remaining block repairs were stopped.'));
+    }
+  }, [
+    aiRepairBatchTargets,
+    aiRepairRunning,
+    blockReparse,
+    l,
+    onBlockReparseApplied,
+    pdfSource,
+    resolveOriginalText,
+    visionPresetId,
+  ]);
+
+  const closeResidualDiagnostics = useCallback(() => {
+    setDismissedDiagnosticPaths((current) => new Set(current).add(mineruPath));
+  }, [mineruPath]);
 
   const handleOpenReparse = useCallback((
     block: PositionedMineruBlock,
@@ -518,6 +647,32 @@ function BlockViewer({
 
     setBlockWindow((current) => (areVirtualWindowsEqual(current, next) ? current : next));
   }, [getItemSize]);
+  const handleNextResidualBlock = useCallback(() => {
+    if (!residualBlockIds.length) return;
+    const nextIndex = residualCursor % residualBlockIds.length;
+    const blockId = residualBlockIds[nextIndex];
+    const block = visibleBlocks.find((item) => item.blockId === blockId);
+    setResidualCursor((nextIndex + 1) % residualBlockIds.length);
+    if (!block) return;
+    onBlockClick(block);
+    const index = visibleBlocks.findIndex((item) => item.blockId === blockId);
+    const scroller = listRef.current;
+    if (scroller && index >= 0) {
+      scroller.scrollTo({
+        top: getVirtualOffset(index, getItemSize),
+        behavior: smoothScroll ? 'smooth' : 'auto',
+      });
+      updateListWindow();
+      window.requestAnimationFrame(() => {
+        updateListWindow();
+        window.requestAnimationFrame(() => {
+          const element = blockRefs.current[blockId];
+          element?.scrollIntoView({ behavior: smoothScroll ? 'smooth' : 'auto', block: 'center' });
+        });
+      });
+    }
+    setFlashBlockId(blockId);
+  }, [getItemSize, onBlockClick, residualBlockIds, residualCursor, smoothScroll, updateListWindow, visibleBlocks]);
 
   const scheduleListWindowUpdate = useCallback(() => {
     if (windowRafRef.current) {
@@ -827,9 +982,10 @@ function BlockViewer({
                 return;
               }
               const caption = extractCaptionFromMineruBlock(contextMenu.block) || blockText || l('图片', 'Figure');
+              const plainCaption = extractPlainCaptionFromMineruBlock(contextMenu.block) || blockText || l('图片', 'Figure');
               selection.text = caption;
               selection.image = {
-                src, alt: caption, title: caption, caption,
+                src, alt: plainCaption, title: plainCaption, caption,
                 paperId, workspaceId, pageIndex: contextMenu.block.pageIndex,
                 blockId: contextMenu.block.blockId, bbox: contextMenu.block.bbox,
               };
@@ -1156,6 +1312,65 @@ function BlockViewer({
       onMouseUp={active ? () => scheduleSelectionCommit() : undefined}
       onKeyUp={active ? () => scheduleSelectionCommit() : undefined}
     >
+      {residualBlockIds.length > 0 && !diagnosticDismissed ? (
+        <div role="status" className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--pq-warning)_30%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs text-[var(--pq-warning)]">
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span className="leading-5">
+              {pdfjsRecoveredSlots > 0
+                ? l(
+                    `已自动还原 ${pdfjsRecoveredSlots} 处缺失符号，仍余 ${diagnosticQuality.fffdRemaining || diagnosticQuality.exoticCmapCount} 处（涉及 ${residualBlockIds.length} 个块）`,
+                    `Automatically restored ${pdfjsRecoveredSlots} missing symbols; ${diagnosticQuality.fffdRemaining || diagnosticQuality.exoticCmapCount} remain across ${residualBlockIds.length} blocks.`,
+                  )
+                : diagnosticQuality.fffdRemaining > 0
+                  ? l(
+                      `检测到 ${diagnosticQuality.fffdRemaining} 处未还原符号（涉及 ${residualBlockIds.length} 个块）`,
+                      `Found ${diagnosticQuality.fffdRemaining} unrecovered symbols across ${residualBlockIds.length} blocks.`,
+                    )
+                  : l(
+                      `检测到 ${diagnosticQuality.exoticCmapCount} 处异常字体字符（涉及 ${residualBlockIds.length} 个块）`,
+                      `Found ${diagnosticQuality.exoticCmapCount} mis-mapped font characters across ${residualBlockIds.length} blocks.`,
+                    )}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="secondary" onClick={handleNextResidualBlock}>
+              <ArrowDown className="h-3.5 w-3.5" />
+              {l('下一处 �', 'Next �')}
+            </Button>
+            {visionPresetId && pdfSource && aiRepairBatchTargets.length > 0 ? (
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => {
+                  setAiRepairError('');
+                  setAiRepairProgress({ completed: 0, total: aiRepairBatchTargets.length });
+                  setAiRepairDialogOpen(true);
+                }}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {l('逐块 AI 视觉重析', 'AI Repair Blocks')}
+              </Button>
+            ) : null}
+            {onForceOcrReparse ? (
+              <Button size="sm" variant="secondary" onClick={onForceOcrReparse}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                {l('强制 OCR 重新识别', 'Force OCR Re-parse')}
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="w-[var(--pq-control-sm)] justify-center px-0"
+              aria-label={l('关闭诊断提示', 'Dismiss diagnostics')}
+              title={l('关闭此文档的提示', 'Dismiss for this document')}
+              onClick={closeResidualDiagnostics}
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      ) : null}
       {!hideToolbar ? (
         <div className="sticky top-0 z-40 px-3 pt-1">
           <div className="pq-toolbar mx-auto flex h-9 w-fit max-w-full items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] px-2">
@@ -1353,6 +1568,70 @@ function BlockViewer({
           onRestoreAll={blockReparse.restoreAll}
           onClose={() => setEditsDialogOpen(false)}
         />
+      ) : null}
+
+      {aiRepairDialogOpen ? (
+        <Dialog
+          open
+          onClose={() => {
+            if (!aiRepairRunning) setAiRepairDialogOpen(false);
+          }}
+          size="md"
+          dismissOnBackdrop={!aiRepairRunning}
+          labelledBy="pq-residual-ai-repair-title"
+        >
+          <div className="space-y-4 p-5">
+            <div>
+              <h2 id="pq-residual-ai-repair-title" className="text-sm font-semibold text-[var(--pq-text)]">
+                {l('逐块 AI 视觉重析', 'AI visual block repair')}
+              </h2>
+              <p className="mt-1 text-xs leading-5 text-[var(--pq-text-muted)]">
+                {l(
+                  `将按顺序处理 ${aiRepairBatchTargets.length} 个带 PDF 切片的目标块${residualTargetBlocks.length > aiRepairBatchTargets.length ? `（本批最多 20 个，共 ${residualTargetBlocks.length} 个）` : ''}。每块都会调用一次已配置的视觉模型，结果直接保存为 parse-edits 覆盖。`,
+                  `This will process ${aiRepairBatchTargets.length} blocks with PDF crops${residualTargetBlocks.length > aiRepairBatchTargets.length ? ` (up to 20 in this batch, ${residualTargetBlocks.length} total)` : ''}. Each block uses one configured vision-model request, and its result is saved as a parse-edits override.`,
+                )}
+              </p>
+            </div>
+            {aiRepairRunning ? (
+              <div className="space-y-2" role="status" aria-live="polite">
+                <div className="flex justify-between text-xs text-[var(--pq-text-muted)]">
+                  <span>{l('正在逐块修复', 'Repairing blocks')}</span>
+                  <span>{aiRepairProgress.completed}/{aiRepairProgress.total}</span>
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-[var(--pq-surface-3)]">
+                  <div
+                    className="h-full rounded-full bg-[var(--pq-accent)] transition-[width]"
+                    style={{ width: `${aiRepairProgress.total ? (aiRepairProgress.completed / aiRepairProgress.total) * 100 : 0}%` }}
+                  />
+                </div>
+              </div>
+            ) : null}
+            {aiRepairError ? (
+              <p role="status" className="rounded-lg bg-[var(--pq-warning-bg)] px-3 py-2 text-xs text-[var(--pq-warning)]">
+                {aiRepairError}
+              </p>
+            ) : null}
+            <div className="flex justify-end gap-2">
+              {aiRepairRunning ? (
+                <Button
+                  variant="secondary"
+                  onClick={() => { cancelAiRepairRef.current = true; }}
+                >
+                  {l('停止后续块', 'Cancel remaining')}
+                </Button>
+              ) : (
+                <>
+                  <Button variant="secondary" onClick={() => setAiRepairDialogOpen(false)}>
+                    {l('取消', 'Cancel')}
+                  </Button>
+                  <Button variant="primary" onClick={() => void handleStartAiRepairBatch()}>
+                    {l('开始修复', 'Start repair')}
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        </Dialog>
       ) : null}
     </div>
   );

@@ -1,0 +1,110 @@
+import { getDocument, type PDFDocumentProxy } from 'pdfjs-dist';
+import type { MineruPage } from '../../types/reader';
+import { buildPdfJsDataDocumentInit } from '../../utils/pdfJsCompatibility';
+import {
+  PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
+  normalizePdfJsTextItems,
+  repairPageBlocksWithPdfItems,
+} from '../../shared/pdfjsBlockRepairCore.cjs';
+
+export interface PdfjsRepairPatch {
+  schemaVersion: 1;
+  sourceSignature: string;
+  pdfFingerprint: string;
+  generatedAt: string;
+  stats: {
+    totalSlots: number;
+    recoveredSlots: number;
+    unrecoveredSlots: number;
+    splitWordsFixed: number;
+    fDropFixed: number;
+  };
+  blocks: Record<string, { origHash: string; spans: Record<string, string> }>;
+}
+
+export interface RepairMineruPagesOptions {
+  pages: MineruPage[];
+  pdfDocument?: PDFDocumentProxy;
+  pdfBytes?: Uint8Array;
+  sourceSignature: string;
+  pdfFingerprint: string;
+  priorityPageIndex?: number;
+  perPageTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (completed: number, total: number) => void;
+  onPatchUpdate?: (patch: PdfjsRepairPatch) => void | Promise<void>;
+}
+
+function containsRepairableReplacement(page: MineruPage): boolean {
+  return page.some((block) => !['page_header', 'page_footer', 'page_number', 'page_footnote', 'page_aside_text'].includes(block.type)
+    && JSON.stringify(block.content).includes('\uFFFD'));
+}
+
+export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptions): Promise<PdfjsRepairPatch | null> {
+  const candidates = options.pages.map((page, index) => containsRepairableReplacement(page) ? index : -1).filter((index) => index >= 0);
+  if (!candidates.length || options.signal?.aborted) return null;
+  let document = options.pdfDocument;
+  let ownsDocument = false;
+  const blocks: PdfjsRepairPatch['blocks'] = {};
+  const stats = { totalSlots: 0, recoveredSlots: 0, unrecoveredSlots: 0, splitWordsFixed: 0, fDropFixed: 0 };
+  try {
+    if (!document) {
+      if (!options.pdfBytes) return null;
+      document = await getDocument(buildPdfJsDataDocumentInit(options.pdfBytes) as Parameters<typeof getDocument>[0]).promise;
+      ownsDocument = true;
+    }
+    const priority = options.priorityPageIndex ?? 0;
+    candidates.sort((left, right) => Math.abs(left - priority) - Math.abs(right - priority));
+    for (let offset = 0; offset < candidates.length; offset += 1) {
+      if (options.signal?.aborted) break;
+      const pageIndex = candidates[offset];
+      const task = (async () => {
+        const page = await document!.getPage(pageIndex + 1);
+        const viewport = page.getViewport({ scale: 1 });
+        const text = await page.getTextContent();
+        return {
+          items: normalizePdfJsTextItems(text.items, viewport.transform, viewport.width, viewport.height),
+          pageSize: [viewport.width, viewport.height] as [number, number],
+        };
+      })();
+      const timeout = options.perPageTimeoutMs ?? 5000;
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const timer = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error('PDF.js page repair timed out')), timeout);
+      });
+      try {
+        const pageData = await Promise.race([task, timer]);
+        const result = repairPageBlocksWithPdfItems(options.pages[pageIndex], pageData.items, { pageIndex, pageSize: pageData.pageSize });
+        Object.assign(blocks, result.blocks);
+        for (const key of Object.keys(stats) as Array<keyof typeof stats>) stats[key] += result.stats[key];
+      } catch {
+        // An individual page failure leaves its original replacement characters intact.
+      }
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      options.onProgress?.(offset + 1, candidates.length);
+      if (options.onPatchUpdate && (offset + 1) % 10 === 0 && Object.keys(blocks).length) {
+        await options.onPatchUpdate({
+          schemaVersion: PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
+          sourceSignature: options.sourceSignature,
+          pdfFingerprint: options.pdfFingerprint,
+          generatedAt: new Date().toISOString(),
+          stats: { ...stats },
+          blocks: { ...blocks },
+        });
+      }
+    }
+    if (!Object.keys(blocks).length) return null;
+    const patch: PdfjsRepairPatch = {
+      schemaVersion: PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
+      sourceSignature: options.sourceSignature,
+      pdfFingerprint: options.pdfFingerprint,
+      generatedAt: new Date().toISOString(),
+      stats,
+      blocks,
+    };
+    if (options.onPatchUpdate && candidates.length % 10 !== 0) await options.onPatchUpdate(patch);
+    return patch;
+  } finally {
+    if (ownsDocument && document) await document.destroy();
+  }
+}

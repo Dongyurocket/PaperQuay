@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { runDocumentParseWithFallback } from './mineruOcrFallback';
+import { probePdfForMineruParse } from './pdfHealthProbe';
+import { assessMineruParseQuality } from './parseQuality';
+import { parseMineruPages } from '../../services/mineru';
 import { resolveSummaryOutputLanguage } from '../../services/summarySource';
 import { buildMineruCachePaths } from '../../utils/mineruCache';
 import { indexLibraryPaperMineruSource } from './libraryRagIndexing';
@@ -243,7 +246,7 @@ export function useReaderLibraryBatchActions({
               const cachePaths = settings.mineruCacheDir.trim()
                 ? buildMineruCachePaths(settings.mineruCacheDir.trim(), item)
                 : null;
-              const { result, jsonText } = await runDocumentParseWithFallback({
+              const parseResult = await runDocumentParseWithFallback({
                 documentKey: item.workspaceId,
                 pdfPath,
                 extractDir: cachePaths?.directory,
@@ -252,9 +255,11 @@ export function useReaderLibraryBatchActions({
                 modelVersion: settings.mineruModelVersion,
                 language: settings.mineruLanguage,
                 ocrMode: settings.mineruOcrMode,
+                detectHealthProbe: () => probePdfForMineruParse(pdfPath),
                 timeoutSecs: 900,
                 pollIntervalSecs: 5,
               });
+              const { result, jsonText } = parseResult;
 
               if (!jsonText?.trim()) {
                 throw new Error(
@@ -265,6 +270,7 @@ export function useReaderLibraryBatchActions({
                 );
               }
 
+              const qualitySummary = assessMineruParseQuality(parseMineruPages(jsonText));
               const savedPaths = await saveLibraryMineruParseCache({
                 item,
                 pdfPath,
@@ -276,6 +282,13 @@ export function useReaderLibraryBatchActions({
                 dataId: result.dataId,
                 fileName: result.fileName,
                 zipEntries: result.zipEntries,
+                modelVersion: parseResult.modelVersion,
+                language: parseResult.resolvedLanguage,
+                usedOcr: parseResult.usedOcr,
+                mineruBackend: result.mineruBackend,
+                mineruOcrEnable: result.mineruOcrEnable,
+                mineruVersion: result.mineruVersion,
+                qualitySummary,
               }).catch(() => null);
 
               const resolvedJsonPath =

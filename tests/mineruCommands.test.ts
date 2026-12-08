@@ -9,6 +9,7 @@ import { PDFDocument } from 'pdf-lib';
 
 const require = createRequire(import.meta.url);
 const { createMineruCommands } = require('../electron/backend/mineruCommands.cjs');
+const { readZipWithAdm } = require('../electron/backend/utils.cjs');
 
 function createZipBuffer(files: Record<string, string>): Buffer {
   const zip = new AdmZip();
@@ -17,6 +18,55 @@ function createZipBuffer(files: Record<string, string>): Buffer {
   }
   return zip.toBuffer();
 }
+
+test('readZipWithAdm skips binary decoding, extracts layout metadata, falls back to layout, and can omit origin PDF', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-mineru-layout-'));
+  const skippedDir = path.join(root, 'skip-origin');
+  const defaultDir = path.join(root, 'keep-origin');
+  const pdfBytes = Buffer.from('%PDF-1.7\0binary-pdf-data', 'binary');
+  const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0x00, 0x81, 0x20]);
+  const layout = JSON.stringify({
+    pdf_info: [{ page_idx: 0, para_blocks: [{ type: 'text', content: { text: 'from layout' } }] }],
+    _backend: 'hybrid',
+    _ocr_enable: true,
+    _version_name: '3.4.4',
+  });
+  const zip = new AdmZip();
+  zip.addFile('content_list_v2.json', Buffer.from('{invalid json', 'utf8'));
+  zip.addFile('layout.json', Buffer.from(layout, 'utf8'));
+  zip.addFile('paper_origin.pdf', pdfBytes);
+  zip.addFile('images/page.jpg', jpgBytes);
+  const zipBytes = zip.toBuffer();
+  const originalToString = Buffer.prototype.toString;
+  const decodedBinaryEntries: string[] = [];
+  Buffer.prototype.toString = function patchedToString(
+    encoding?: BufferEncoding,
+    start?: number,
+    end?: number,
+  ) {
+    if (encoding === 'utf8' && (this.equals(pdfBytes) || this.equals(jpgBytes))) decodedBinaryEntries.push(encoding);
+    return originalToString.call(this, encoding, start, end);
+  };
+  try {
+    const skipped = await readZipWithAdm(zipBytes, skippedDir, { skipOriginPdf: true });
+    assert.equal(skipped.middleJsonText, layout);
+    assert.equal(skipped.middleJsonPath, skipped.layoutJsonPath);
+    assert.match(skipped.layoutJsonPath, /layout\.json$/);
+    assert.equal(skipped.mineruBackend, 'hybrid');
+    assert.equal(skipped.mineruOcrEnable, true);
+    assert.equal(skipped.mineruVersion, '3.4.4');
+    assert.ok(skipped.zipEntries.includes('paper_origin.pdf'));
+    assert.equal(await fsp.stat(path.join(skippedDir, 'paper_origin.pdf')).catch(() => null), null);
+    assert.ok(await fsp.stat(path.join(skippedDir, 'images', 'page.jpg')));
+    assert.equal(decodedBinaryEntries.length, 0, 'PDF and image entries are never converted to UTF-8');
+
+    await readZipWithAdm(zipBytes, defaultDir);
+    assert.ok(await fsp.stat(path.join(defaultDir, 'paper_origin.pdf')), 'origin PDF extraction remains the default');
+  } finally {
+    Buffer.prototype.toString = originalToString;
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
 
 async function createSamplePdf(filePath: string, pageCount: number) {
   const doc = await PDFDocument.create();
@@ -150,6 +200,72 @@ test('run_mineru_cloud_parse sends MinerU v4 params in JSON body without query s
     assert.equal(files[0].name, 'paper.pdf');
     assert.equal(files[0].is_ocr, true);
     assert.equal('is_ocr' in (batchCall.body ?? {}), false, 'is_ocr should be on files[] entry per MinerU v4 schema');
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('run_mineru_cloud_parse preserves both is_ocr values for VLM requests', async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'paperquay-mineru-vlm-ocr-'));
+  try {
+    const pdfPath = path.join(tmpDir, 'paper.pdf');
+    const cacheDir = path.join(tmpDir, 'cache');
+    await fsp.mkdir(cacheDir, { recursive: true });
+    await createSamplePdf(pdfPath, 1);
+    const zipBuffer = createZipBuffer({
+      'content_list_v2.json': JSON.stringify([[{ type: 'paragraph', content: { text: 'Synthetic result' } }]]),
+    });
+    const batchRequests: Array<Record<string, unknown>> = [];
+    let taskIndex = 0;
+    const fakeFetch = async (url: string, init: RequestInit = {}) => {
+      if (url.includes('/file-urls/batch')) {
+        taskIndex += 1;
+        batchRequests.push(JSON.parse(String(init.body || '{}')) as Record<string, unknown>);
+        return makeJsonResponse(200, {
+          code: 0,
+          data: {
+            batch_id: `vlm-${taskIndex}`,
+            file_urls: [`https://mineru.net/upload/vlm-${taskIndex}`],
+          },
+        });
+      }
+      if (/https:\/\/mineru\.net\/upload\/vlm-\d+$/.test(url)) return { ok: true, status: 200 };
+      if (/\/extract-results\/batch\/vlm-\d+$/.test(url)) {
+        return makeJsonResponse(200, {
+          code: 0,
+          data: {
+            extract_result: [{
+              file_name: 'paper.pdf',
+              state: 'done',
+              full_zip_url: `https://mineru.net/download/vlm-${taskIndex}`,
+            }],
+          },
+        });
+      }
+      if (/https:\/\/mineru\.net\/download\/vlm-\d+$/.test(url)) return makeBinaryResponse(200, zipBuffer);
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+    const commands = createMineruCommands({
+      appPaths: { mineruCacheDir: cacheDir },
+      pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
+      fetchImpl: fakeFetch,
+    });
+
+    for (const isOcr of [true, false]) {
+      await commands.run_mineru_cloud_parse({
+        options: {
+          pdfPath,
+          apiToken: 'test-token',
+          modelVersion: 'vlm',
+          isOcr,
+          pollIntervalMs: 1,
+          retryBaseDelayMs: 1,
+        },
+      });
+    }
+    const values = batchRequests.map((body) => (body.files as Array<Record<string, unknown>>)[0].is_ocr);
+    assert.deepEqual(values, [true, false]);
+    assert.ok(batchRequests.every((body) => body.model_version === 'vlm'));
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

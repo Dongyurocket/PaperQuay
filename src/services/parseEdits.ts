@@ -2,6 +2,7 @@ import type { MineruBlockBase, PositionedMineruBlock } from '../types/reader';
 import { extractTableHtmlFromMineruBlock, extractTextFromMineruBlock } from './mineru.ts';
 import type { MineruOutlineIndexItem } from '../features/reader/mineruSegments.ts';
 import { computeBlockFingerprintFromParts } from '../shared/parseEditFingerprint.cjs';
+import { getUnpatchedMineruBlockContent } from '../shared/pdfjsBlockRepairCore.cjs';
 
 /**
  * 解析结果手动编辑（Parse Edits）。
@@ -52,18 +53,16 @@ export interface AppliedMineruBlockEdits {
 }
 
 function readRawBlockText(block: MineruBlockBase): string {
-  if (!block.textOverride) {
-    return extractTextFromMineruBlock(block as PositionedMineruBlock);
-  }
-
-  // 指纹必须针对 MinerU 原始内容计算，否则编辑保存后再次打开会把自身当成原始内容。
-  return extractTextFromMineruBlock({ ...block, textOverride: undefined } as PositionedMineruBlock);
+  const rawContent = getUnpatchedMineruBlockContent(block.content);
+  const rawBlock = { ...block, content: rawContent, textOverride: undefined } as PositionedMineruBlock;
+  return extractTextFromMineruBlock(rawBlock);
 }
 
 /** 计算原始块的内容指纹；同一块在重新解析后会得到不同指纹。 */
 export function computeMineruBlockFingerprint(block: MineruBlockBase): string {
+  const rawBlock = { ...block, content: getUnpatchedMineruBlockContent(block.content), textOverride: undefined } as PositionedMineruBlock;
   const tableHtml = block.type === 'table'
-    ? extractTableHtmlFromMineruBlock(block as PositionedMineruBlock) ?? ''
+    ? extractTableHtmlFromMineruBlock(rawBlock) ?? ''
     : '';
 
   return computeBlockFingerprintFromParts(block.type, readRawBlockText(block), tableHtml);

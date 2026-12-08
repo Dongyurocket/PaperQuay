@@ -194,6 +194,13 @@ test('Block reparse prompt passes blockType, isolates customPrompt in user messa
   });
 
   assert.match(systemPrompt, /equation/i);
+  assert.equal(prompts.PROMPT_VERSIONS.blockReparse, 'block-reparse-v3');
+  assert.match(systemPrompt, /U\+FFFD/);
+  assert.match(systemPrompt, /private-use garbled glyph/);
+  assert.match(systemPrompt, /Cambria Math/);
+  assert.match(systemPrompt, /coeficient.*coefficient/);
+  assert.match(systemPrompt, /eficiency.*efficiency/);
+  assert.match(systemPrompt, /in tentionally.*intentionally/);
   assert.doesNotMatch(systemPrompt, /Ensure display math uses aligned/);
   assert.match(userContent, /Additional User Request/);
   assert.match(userContent, /Ensure display math uses aligned environment\./);

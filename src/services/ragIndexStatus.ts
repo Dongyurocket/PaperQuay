@@ -1,9 +1,10 @@
 import type { RagDocumentIndexStatus } from '../types/reader';
 import type { RagAggregateOptions, RagAggregateStatus } from '../shared/ragIndexStatus.cjs';
+import { MINERU_RAG_EXTRACTOR_VERSION } from '../shared/ragIndexVersions.ts';
 import {
-  aggregateRagIndexStatus,
+  aggregateRagIndexStatus as aggregateRagIndexStatusCore,
   groupRagIndexStatuses,
-  isRagIndexStale,
+  isRagIndexStale as isRagIndexStaleCore,
 } from '../shared/ragIndexStatus.cjs';
 
 /**
@@ -15,11 +16,27 @@ import {
  * 「按 RAG 状态筛选」共用同一套实现。
  */
 
-export {
-  aggregateRagIndexStatus,
-  groupRagIndexStatuses,
-  isRagIndexStale,
-};
+export function aggregateRagIndexStatus(
+  entries: Parameters<typeof aggregateRagIndexStatusCore>[0],
+  options?: RagAggregateOptions,
+): RagAggregateStatus {
+  return aggregateRagIndexStatusCore(entries, {
+    ...options,
+    extractorVersion: options?.extractorVersion ?? MINERU_RAG_EXTRACTOR_VERSION,
+  });
+}
+
+export function isRagIndexStale(
+  entry: Parameters<typeof isRagIndexStaleCore>[0],
+  options?: RagAggregateOptions,
+): boolean {
+  return isRagIndexStaleCore(entry, {
+    ...options,
+    extractorVersion: options?.extractorVersion ?? MINERU_RAG_EXTRACTOR_VERSION,
+  });
+}
+
+export { groupRagIndexStatuses };
 export type { RagAggregateOptions, RagAggregateStatus };
 
 /** 索引状态发生变化（批量/单篇/自动索引完成，或一次索引开始）后派发的事件，供各工作区刷新角标。 */

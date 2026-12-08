@@ -15,6 +15,7 @@
     "electron/backend/mcpClientConfig.cjs",
     "electron/backend/metadataValidation.cjs",
     "electron/backend/mineruAssetPaths.cjs",
+    "src/shared/pdfjsBlockRepairCore.cjs",
     "electron/backend/mineruContentList.cjs",
     "electron/backend/mineruMerge.cjs",
     "electron/backend/nodeSqlite.cjs",

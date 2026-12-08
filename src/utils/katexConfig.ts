@@ -46,6 +46,11 @@ export const ACADEMIC_KATEX_MACROS: Readonly<Record<string, KatexMacroValue>> = 
   '\\Cov': '\\operatorname{Cov}',
   '\\xspace': '',
   '\\emph': '\\textit{#1}',
+  '\\cosine': '\\cos',
+  '\\Breve': '\\breve{#1}',
+  '\\astrosun': '\\odot',
+  '\\itOmega': '\\mathit{\\Omega}',
+  '\\dprime': "\\prime\\prime",
 });
 
 /**
@@ -362,12 +367,205 @@ function normalizeTagPlacement(latex: string, displayMode: boolean): string {
 
 function normalizeRepeatedScripts(latex: string): string {
   return latex.replace(
-    /((?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])_(?:\{(?:\\[A-Za-z]+\{[^{}]*\}|[^{}])*\}|\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9]))_(\{[^{}]*\}|\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])|((?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])\^(?:\{[^{}]*\}|[A-Za-z0-9]))\^(\{[^{}]*\}|[A-Za-z0-9])/g,
+    /((?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])_(?:\{(?:\\[A-Za-z]+\{[^{}]*\}|[^{}])*\}|\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9]))_(\{(?:[^{}]|\{[^{}]*\})*\}|\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])|((?:\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])\^(?:\{[^{}]*\}|[A-Za-z0-9]))\^(\{(?:[^{}]|\{[^{}]*\})*\}|\\[A-Za-z]+(?:\{[^{}]*\})?|[A-Za-z0-9])/g,
     (_match, subBase: string | undefined, subScript: string | undefined, supBase: string | undefined, supScript: string | undefined) => {
       if (subBase) return `{${subBase}}_${subScript!.startsWith('{') ? subScript : `{${subScript}}`}`;
       return `{${supBase}}^${supScript!.startsWith('{') ? supScript : `{${supScript}}`}`;
     },
   );
+}
+
+function strictKatexPasses(latex: string, displayMode: boolean): boolean {
+  try {
+    katex.renderToString(latex, createAcademicKatexOptions({ displayMode, throwOnError: true }));
+    return true;
+  } catch { return false; }
+}
+
+const MATH_RELATION_COMMAND_PATTERN = /\\(?:leq|geq|leqslant|geqslant|neq|approx|equiv|times|cdot|pm|mp|in|notin|subset|subseteq|propto|to|rightarrow|leftarrow|Rightarrow)\b/;
+const MATH_SYMBOL_COMMAND_PATTERN = /\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|chi|psi|omega|Delta|Gamma|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega|sqrt|frac|left)\b/;
+function hasUnescapedDollar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    if (value[index] === '$' && countPrecedingBackslashes(value, index) % 2 === 0) return true;
+  }
+  return false;
+}
+
+function readMathAtomEnd(value: string, start: number): number {
+  let cursor = start;
+  if (value[cursor] === '\\') {
+    const control = value.slice(cursor).match(/^\\[A-Za-z]+/);
+    if (!control) return cursor + 1;
+    const command = control[0];
+    cursor += command.length;
+    if (command === '\\sqrt' || command === '\\frac') {
+      const argumentCount = command === '\\frac' ? 2 : 1;
+      for (let index = 0; index < argumentCount; index += 1) {
+        const groupEnd = consumeBalancedBraceGroup(value, cursor);
+        if (groupEnd > cursor) cursor = groupEnd;
+      }
+      return cursor;
+    }
+    if (command === '\\left') {
+      const right = value.indexOf('\\right', cursor);
+      if (right >= 0) {
+        const delimiter = value.slice(right).match(/^\\right\s*(?:\\[A-Za-z]+|.)/);
+        if (delimiter) return right + delimiter[0].length;
+      }
+    }
+  } else {
+    const token = value.slice(cursor).match(/^(?:\d+(?:\.\d+)?|[A-Za-z0-9]+)/);
+    if (!token) return cursor;
+    cursor += token[0].length;
+  }
+
+  while (cursor < value.length) {
+    const scriptStart = cursor;
+    while (/[ \t]/.test(value[cursor] ?? '')) cursor += 1;
+    if (value[cursor] !== '_' && value[cursor] !== '^') {
+      cursor = scriptStart;
+      break;
+    }
+    cursor += 1;
+    while (/[ \t]/.test(value[cursor] ?? '')) cursor += 1;
+    if (value[cursor] === '{') {
+      const groupEnd = consumeBalancedBraceGroup(value, cursor);
+      if (groupEnd === cursor) break;
+      cursor = groupEnd;
+    } else {
+      const operandEnd = readMathAtomEnd(value, cursor);
+      if (operandEnd === cursor) break;
+      cursor = operandEnd;
+    }
+  }
+  return cursor;
+}
+
+function findMathExpressionEnd(value: string, start: number): number {
+  let end = readMathAtomEnd(value, start);
+  if (end === start) return start;
+  while (end < value.length) {
+    const gapStart = end;
+    while (/[ \t]/.test(value[end] ?? '')) end += 1;
+    const relation = value.slice(end).match(/^(?:\\(?:leq|geq|leqslant|geqslant|neq|approx|equiv|times|cdot|pm|mp|in|notin|subset|subseteq|propto|to|rightarrow|leftarrow|Rightarrow)\b|[=<>+×≤≥≈])/);
+    if (relation) {
+      end += relation[0].length;
+      while (/[ \t]/.test(value[end] ?? '')) end += 1;
+      const operandEnd = readMathAtomEnd(value, end);
+      if (operandEnd === end) return gapStart === end ? end : gapStart;
+      end = operandEnd;
+      continue;
+    }
+    if (value[end] === '/') {
+      end += 1;
+      while (/[ \t]/.test(value[end] ?? '')) end += 1;
+      const operandEnd = readMathAtomEnd(value, end);
+      if (operandEnd === end) return gapStart;
+      end = operandEnd;
+      continue;
+    }
+    const adjacentCommand = value.slice(end).match(/^\\[A-Za-z]+/);
+    if (adjacentCommand && MATH_SYMBOL_COMMAND_PATTERN.test(adjacentCommand[0])) {
+      const atomEnd = readMathAtomEnd(value, end);
+      if (atomEnd > end) {
+        end = atomEnd;
+        continue;
+      }
+    }
+    const unit = value.slice(end).match(/^[A-Za-z]+(?=\s*[_^])/);
+    if (unit) {
+      const unitEnd = readMathAtomEnd(value, end);
+      if (unitEnd > end) {
+        end = unitEnd;
+        continue;
+      }
+    }
+    return gapStart === end ? end : gapStart;
+  }
+  return end;
+}
+
+function wrapTightMathFragments(body: string): string {
+  if (hasUnescapedDollar(body)) return body;
+  const starts = /\\(?:sqrt|frac|left|alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|chi|psi|omega|Delta|Gamma|Theta|Lambda|Pi|Sigma|Phi|Psi|Omega)\b|[A-Za-z0-9]+(?=\s*[_^]|\s*\\(?:leq|geq|leqslant|geqslant|neq|approx|equiv|times|cdot|pm|mp|in|notin|subset|subseteq|propto)\b)/g;
+  let output = '';
+  let sourceCursor = 0;
+  let lastWrappedEnd = -1;
+  let match: RegExpExecArray | null;
+  while ((match = starts.exec(body)) !== null) {
+    const start = match.index;
+    if (start < lastWrappedEnd) continue;
+    const end = findMathExpressionEnd(body, start);
+    if (end <= start) continue;
+    output += body.slice(sourceCursor, start) + `$${body.slice(start, end).trim()}$`;
+    sourceCursor = end;
+    lastWrappedEnd = end;
+    starts.lastIndex = end;
+  }
+  return lastWrappedEnd < 0 ? body : output + body.slice(sourceCursor);
+}
+
+function repairMathInsideTextCommands(latex: string): string {
+  let cursor = 0;
+  let output = '';
+  const commandPattern = /\\(text|textit|textbf)\s*\{/g;
+  while (commandPattern.exec(latex) !== null) {
+    const open = commandPattern.lastIndex - 1;
+    const end = consumeBalancedBraceGroup(latex, open);
+    if (end === open) continue;
+    output += latex.slice(cursor, open + 1);
+    output += wrapTightMathFragments(latex.slice(open + 1, end - 1)) + '}';
+    cursor = end;
+    commandPattern.lastIndex = end;
+  }
+  return output + latex.slice(cursor);
+}
+
+function hasSuspiciousTextMath(latex: string): boolean {
+  const commandPattern = /\\(text|textit|textbf)\s*\{/g;
+  while (commandPattern.exec(latex) !== null) {
+    const open = commandPattern.lastIndex - 1;
+    const end = consumeBalancedBraceGroup(latex, open);
+    if (end === open) continue;
+    const body = latex.slice(open + 1, end - 1);
+    if (!hasUnescapedDollar(body) && (/[_^]/.test(body) || MATH_SYMBOL_COMMAND_PATTERN.test(body) || MATH_RELATION_COMMAND_PATTERN.test(body))) return true;
+    commandPattern.lastIndex = end;
+  }
+  return false;
+}
+
+function escapeAmpersandsInsideTextGroups(latex: string): string {
+  let cursor = 0;
+  let output = '';
+  const commandPattern = /\\(text|textit|textbf|mathrm)\s*\{/g;
+  while (commandPattern.exec(latex) !== null) {
+    const open = commandPattern.lastIndex - 1;
+    const end = consumeBalancedBraceGroup(latex, open);
+    if (end === open) continue;
+    output += latex.slice(cursor, open + 1);
+    const body = latex.slice(open + 1, end - 1).replace(/(?<!\\)&/g, '\\&');
+    output += body + '}';
+    cursor = end;
+    commandPattern.lastIndex = end;
+  }
+  return cursor ? output + latex.slice(cursor) : latex;
+}
+
+function repairSuspiciousLatex(latex: string, displayMode: boolean): string {
+  let candidate = latex.replace(/(?<!\\)(\\+)[ \t]*$/g, (run) => run.length % 2 ? run.slice(0, -1) : run.trimEnd());
+  candidate = candidate.replace(/(?<!\\)\\sp(?![A-Za-z])/g, '^');
+  candidate = candidate.replace(/(?:\^\{\\prime(?:\\prime)*\}){2,}/g, (groups) => `^{${groups.match(/\\prime/g)?.join('') ?? ''}}`);
+  candidate = candidate.replace(/(?<!\\)([_^])\s*$/g, '');
+  candidate = escapeAmpersandsInsideTextGroups(candidate);
+
+  const suspiciousText = hasSuspiciousTextMath(candidate);
+  const suspiciousCurrency = /(?<!\\)\\\d+(?:\.\d{1,2})?(?=\s*\/)/.test(candidate);
+  if (candidate === latex && !suspiciousText && !suspiciousCurrency) return latex;
+  if (strictKatexPasses(latex, displayMode)) return latex;
+
+  if (suspiciousText) candidate = repairMathInsideTextCommands(candidate);
+  if (suspiciousCurrency) candidate = candidate.replace(/(?<!\\)\\(\d+(?:\.\d{1,2})?)(?=\s*\/)/g, '\\$$$1');
+  return candidate !== latex && strictKatexPasses(candidate, displayMode) ? candidate : latex;
 }
 
 function findTagEnds(latex: string): Array<{ start: number; end: number; body: string; starred: boolean }> {
@@ -416,12 +614,16 @@ export function preprocessLatexForKatex(
   }
 
   const displayMode = options.displayMode !== false;
-  let next = latex.trim();
+  let next = latex.replace(/[ \t]+$/g, '');
+  const trailingBackslashes = next.match(/\\+$/)?.[0] ?? '';
+  if (trailingBackslashes.length % 2 === 1) next = next.slice(0, -1);
+  next = next.trim();
   next = convertEqnarrayToAligned(next);
   next = normalizeLegacyTexFonts(next);
   next = normalizeTagPlacement(next, displayMode);
   next = normalizeRepeatedScripts(next);
   next = balanceLeftRightDelimiters(next);
+  next = repairSuspiciousLatex(next, displayMode);
   return next;
 }
 

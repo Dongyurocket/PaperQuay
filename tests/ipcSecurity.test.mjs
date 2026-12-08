@@ -388,10 +388,17 @@ test('MinerU zip extraction rejects traversal, alternate data streams, device na
     );
 
     const extracted = await readZipWithAdm(
-      buildZip([['content_list.json', '[]'], ['images/p1.png', 'png']]),
+      buildZip([
+        ['content_list.json', '[]'],
+        ['images/p1.png', 'png'],
+        ['layout.json', '{"pdf_info":[],"_backend":"hybrid","_ocr_enable":false,"_version_name":"3.4.4"}'],
+      ]),
       path.join(root, 'ok'),
     );
     assert.equal(extracted.contentJsonText, '[]');
+    assert.equal(extracted.mineruBackend, 'hybrid');
+    assert.equal(extracted.mineruOcrEnable, false);
+    assert.equal(extracted.mineruVersion, '3.4.4');
     assert.equal(readFileSync(path.join(root, 'ok', 'images', 'p1.png'), 'utf8'), 'png');
   } finally {
     rmSync(root, { recursive: true, force: true });

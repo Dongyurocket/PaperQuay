@@ -90,16 +90,83 @@ function transformProse(text, transform) {
 /** @type {Record<string, string>} */
 const LIGATURES = { 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬀ': 'ff', 'ﬃ': 'ffi', 'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st' };
 
+// Microsoft Symbol encoding, with Wingdings-specific ambiguities handled before this map.
+const SYMBOL_GLYPHS = Object.freeze({
+  '\uF020': ' ', '\uF021': '!', '\uF022': '∀', '\uF023': '#', '\uF024': '∃', '\uF025': '%',
+  '\uF026': '&', '\uF027': '∋', '\uF028': '(', '\uF029': ')', '\uF02A': '*', '\uF02B': '+',
+  '\uF02C': ',', '\uF02D': '−', '\uF02E': '.', '\uF02F': '/',
+  '\uF030': '0', '\uF031': '1', '\uF032': '2', '\uF033': '3', '\uF034': '4', '\uF035': '5',
+  '\uF036': '6', '\uF037': '7', '\uF038': '8', '\uF039': '9', '\uF03A': ':', '\uF03B': ';',
+  '\uF03C': '<', '\uF03D': '=', '\uF03E': '>', '\uF03F': '?', '\uF040': '≅', '\uF041': 'Α',
+  '\uF042': 'Β', '\uF043': 'Χ', '\uF044': 'Δ', '\uF045': 'Ε', '\uF046': 'Φ', '\uF047': 'Γ',
+  '\uF048': 'Η', '\uF049': 'Ι', '\uF04A': 'ϑ', '\uF04B': 'Κ', '\uF04C': 'Λ', '\uF04D': 'Μ',
+  '\uF04E': 'Ν', '\uF04F': 'Ο', '\uF050': 'Π', '\uF051': 'Θ', '\uF052': 'Ρ', '\uF053': 'Σ',
+  '\uF054': 'Τ', '\uF055': 'Υ', '\uF056': 'ς', '\uF057': 'Ω', '\uF058': 'Ξ', '\uF059': 'Ψ',
+  '\uF05A': 'Ζ', '\uF05B': '[', '\uF05C': '∴', '\uF05D': ']', '\uF05E': '⊥', '\uF05F': '_',
+  '\uF060': '‾', '\uF061': 'α', '\uF062': 'β', '\uF063': 'χ', '\uF064': 'δ', '\uF065': 'ε',
+  '\uF066': 'φ', '\uF067': 'γ', '\uF068': 'η', '\uF069': 'ι', '\uF06A': 'ϕ', '\uF06B': 'κ',
+  '\uF06C': 'λ', '\uF06D': 'μ', '\uF06E': 'ν', '\uF06F': 'ο', '\uF070': 'π', '\uF071': 'θ',
+  '\uF072': 'ρ', '\uF073': 'σ', '\uF074': 'τ', '\uF075': 'υ', '\uF076': 'ϖ', '\uF077': 'ω',
+  '\uF078': 'ξ', '\uF079': 'ψ', '\uF07A': 'ζ', '\uF07B': '{', '\uF07C': '|', '\uF07D': '}',
+  '\uF07E': '~', '\uF0A1': 'ϒ', '\uF0A2': '′', '\uF0A3': '≤', '\uF0A4': '⁄', '\uF0A5': '∞',
+  '\uF0A6': 'ƒ', '\uF0A7': '♣', '\uF0A8': '♦', '\uF0A9': '♥', '\uF0AA': '♠', '\uF0AB': '↔',
+  '\uF0AC': '←', '\uF0AD': '↑', '\uF0AE': '→', '\uF0AF': '↓', '\uF0B0': '°', '\uF0B1': '±',
+  '\uF0B2': '″', '\uF0B3': '≥', '\uF0B4': '×', '\uF0B5': '∝', '\uF0B6': '∂', '\uF0B7': '•',
+  '\uF0B8': '÷', '\uF0B9': '≠', '\uF0BA': '≡', '\uF0BB': '≈', '\uF0BC': '…', '\uF0BD': '⏐',
+  '\uF0BE': '⎯', '\uF0BF': '↵', '\uF0C0': 'ℵ', '\uF0C1': 'ℑ', '\uF0C2': 'ℜ', '\uF0C3': '℘',
+  '\uF0C4': '⊗', '\uF0C5': '⊕', '\uF0C6': '∅', '\uF0C7': '∩', '\uF0C8': '∪', '\uF0C9': '⊃',
+  '\uF0CA': '⊇', '\uF0CB': '⊄', '\uF0CC': '⊂', '\uF0CD': '⊆', '\uF0CE': '∈', '\uF0CF': '∉',
+  '\uF0D0': '∠', '\uF0D1': '∇', '\uF0D2': '®', '\uF0D3': '©', '\uF0D4': '™', '\uF0D5': '∏',
+  '\uF0D6': '√', '\uF0D7': '⋅', '\uF0D8': '¬', '\uF0D9': '∧', '\uF0DA': '∨', '\uF0DB': '⇔',
+  '\uF0DC': '⇐', '\uF0DD': '⇑', '\uF0DE': '⇒', '\uF0DF': '⇓', '\uF0E0': '◊', '\uF0E1': '⟨',
+  '\uF0E2': '®', '\uF0E3': '©', '\uF0E4': '™', '\uF0E5': '∑', '\uF0E6': '⎛', '\uF0E7': '⎜',
+  '\uF0E8': '⎝', '\uF0E9': '⎡', '\uF0EA': '⎢', '\uF0EB': '⎣', '\uF0EC': '⎧', '\uF0ED': '⎨',
+  '\uF0EE': '⎩', '\uF0EF': '⎪', '\uF0F1': '⟩', '\uF0F2': '∫', '\uF0F3': '⌠',
+  '\uF0F4': '⎮', '\uF0F5': '⌡', '\uF0F6': '⎞', '\uF0F7': '⎟', '\uF0F8': '⎠', '\uF0F9': '⎤',
+  '\uF0FA': '⎥', '\uF0FB': '⎦', '\uF0FC': '⎫', '\uF0FD': '⎬', '\uF0FE': '⎭',
+  '\uF095': '·',
+});
+const ADOBE_BRACKETS = Object.freeze({
+  '\uF8EB': '⎛', '\uF8EC': '⎜', '\uF8ED': '⎝', '\uF8EE': '⎡', '\uF8EF': '⎢',
+  '\uF8F0': '⎣', '\uF8F1': '⎧', '\uF8F2': '⎨', '\uF8F3': '⎩', '\uF8F4': '⎪',
+  '\uF8F5': '⎮', '\uF8F6': '⎞', '\uF8F7': '⎟', '\uF8F8': '⎠', '\uF8F9': '⎤',
+  '\uF8FA': '⎥', '\uF8FB': '⎦', '\uF8FC': '⎫', '\uF8FD': '⎬', '\uF8FE': '⎭',
+});
+
+function restoreTruncatedMathAlphanumerics(text) {
+  if ((text.match(/[\uAC00-\uD3FF]/g)?.length ?? 0) >= 2) return text;
+  return text.replace(/[\uD400-\uD7A3]/g, (ch, offset) => {
+    if (/[\uAC00-\uD3FF]/.test(text.slice(Math.max(0, offset - 3), offset + 4))) return ch;
+    const point = ch.charCodeAt(0) + 0x10000;
+    const candidate = String.fromCodePoint(point);
+    return /\P{Cn}/u.test(candidate) ? candidate : ch;
+  });
+}
+
 /** @param {string} text @returns {string} */
 function cleanTypography(text) {
-  return text.replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (ch) => LIGATURES[ch])
+  const cleaned = text.replace(/(^|\n)([ \t]*)[\uF06C\uF075\uF076\uF0A7\uF0A8\uF0B7\uF0D8\uF0FC][ \t]+(?=\S)/g, '$1$2• ')
+    .replace(/([\p{L}\p{N}])([ \t]*)<sup>[\uF0E0\uF0DE\uF0DF\uF0E8]<\/sup>([ \t]*)(?=[\p{L}\p{N}])/gu, '$1$2<sup>→</sup>$3')
+    .replace(/([\p{L}\p{N}])([ \t]*)[\uF0E0\uF0DE\uF0DF\uF0E8]([ \t]*)(?=[\p{L}\p{N}])/gu, '$1$2→$3')
+    .replace(/[\uF020-\uF0FF]/g, (ch) => SYMBOL_GLYPHS[ch] || ch)
+    .replace(/[\uF8EB-\uF8FE]/g, (ch) => ADOBE_BRACKETS[ch] || ch)
+    .replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (ch) => LIGATURES[ch])
+    .replace(/[\u00A0\u2000-\u200A\u202F\u205F]/g, ' ')
+    // eslint-disable-next-line no-misleading-character-class -- noncharacters and variation selectors are intentionally removed
+    .replace(/[\uFDD0-\uFDEF\uFFFE\uFFFF\uFE00]/g, '');
+  const restored = restoreTruncatedMathAlphanumerics(cleaned);
+  const normalized = restored
+    .replace(/(\s)([\u0300-\u0308\u030A\u030C])([A-Za-z\u0370-\u03FF\u{1D400}-\u{1D7FF}])/gu, '$1$3$2')
     // eslint-disable-next-line no-control-regex -- 剥离 PDF/OCR 泄漏的软连字符、零宽字符与非空白控制字符
     .replace(/[\u00AD\u200B-\u200D\uFEFF\u2060\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+  return tightenInlineCompoundHyphens(repairClosedLigatureFDrop(normalized));
 }
 
 /** @param {string} text @returns {string} */
 function normalizeDisplayTypography(text) {
-  return transformProse(text, cleanTypography);
+  return tightenInlineCompoundHyphens(
+    repairClosedLigatureFDrop(transformProse(text, cleanTypography)),
+  );
 }
 
 /** @param {string} text @returns {string} */
@@ -121,6 +188,70 @@ const COMPOUND_PREFIXES = new Set(('multi non anti pre post sub super semi pseud
 /** @param {string} word @returns {boolean} */
 function isCompoundHyphenPrefix(word) {
   return COMPOUND_PREFIXES.has(word.toLowerCase());
+}
+
+const CLOSED_FDROP_PATTERN = /\b(?:diferent(?:ly|ial|ials|iate|iated|iating|iation)?|diferences?|coeficients?|eficien(?:tly|cies|cy|t)|efect(?:s|ive|ively|iveness|ed|ing)?|afect(?:s|ed|ing)?|suficien(?:tly|cies|cy|t)|takeofs?|tradeofs?|ofsets?(?:ting)?|cutofs?|liftofs?|runofs?|payofs?|dropofs?|fallofs?|rollofs?|of-design|ofline|ofshore|stifness|stifeners?|difus(?:e|ed|es|ing|ion|ivity|er|ers)|bafl(?:e|es|ed|ing)|sufix(?:es)?|ineficien(?:tly|cies|cy|t)|insuficien(?:tly|cies|cy|t)|inefective(?:ly|ness)?|unafected|indiferen(?:t|ce)|eforts?|sufers?|sufered|sufering|dificult(?:y|ies)?|cofer)\b/gi;
+const INLINE_COMPOUND_RIGHT_BLOCKLIST = new Set((
+  'and or nor to of in on at by for with from as vs versus via into onto over under than that this these those the a an is are was were be whether prefix suffix cited see also not but und oder bis bzw sowie mit von zu im am der die das den dem des ein eine nicht als wie'
+).split(' '));
+const INLINE_COMPOUND_DASH_SUBSTITUTES = new Set((
+  'example aircraft note step part case model data state point line mode level order rate phase field space'
+).split(' '));
+const PROTECTED_TEXT_TOKEN = /https?:\/\/[^\s<>()]+|10\.\d{4,}\/[^\s<>"')\]]+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const CURRENCY_PER_UNIT = /\$\s*\d[\d,]*(?:\.\d+)?\s*\/\s*[A-Za-z][A-Za-z0-9^]*/g;
+
+function mapOutsideLinks(text, transform) {
+  let output = '';
+  let cursor = 0;
+  for (const match of text.matchAll(PROTECTED_TEXT_TOKEN)) {
+    const start = match.index;
+    output += transform(text.slice(cursor, start));
+    output += match[0];
+    cursor = start + match[0].length;
+  }
+  return output + transform(text.slice(cursor));
+}
+
+function transformClosedC7Prose(text, transform) {
+  let marker = '\uE000PaperQuayCurrencyDollar\uE001';
+  while (text.includes(marker)) marker += '\uE000';
+  const protectedCurrency = text.replace(CURRENCY_PER_UNIT, (amount) => amount.replace(/\$/g, marker));
+  return transformProse(protectedCurrency, (prose) =>
+    mapOutsideLinks(prose, transform)).split(marker).join('$');
+}
+
+function preserveWordCase(source, target) {
+  if (source === source.toUpperCase()) return target.toUpperCase();
+  if (source[0] === source[0].toUpperCase() && source.slice(1) === source.slice(1).toLowerCase()) {
+    return target[0].toUpperCase() + target.slice(1).toLowerCase();
+  }
+  return target;
+}
+
+/** Repair only closed, corpus-audited single-f typos; ambiguous short words stay unchanged.
+ * @param {string} text @returns {string}
+ */
+function repairClosedLigatureFDrop(text) {
+  return transformClosedC7Prose(text, (value) =>
+    value.replace(CLOSED_FDROP_PATTERN, (word) =>
+      preserveWordCase(word, `${word[0]}${word.slice(1).replace(/f/i, 'ff')}`)));
+}
+
+/** Tighten known inline compounds without merging suspended compounds or dash punctuation.
+ * @param {string} text @returns {string}
+ */
+function tightenInlineCompoundHyphens(text) {
+  return transformClosedC7Prose(text, (value) =>
+    value.replace(/\b([A-Za-z]{2,})-[ \t]+([a-z]{2,})\b/g, (full, left, right, offset) => {
+      const leftWord = left.toLowerCase();
+      const rightWord = right.toLowerCase();
+      if (!isCompoundHyphenPrefix(left)) return full;
+      if (INLINE_COMPOUND_RIGHT_BLOCKLIST.has(rightWord)) return full;
+      if (INLINE_COMPOUND_DASH_SUBSTITUTES.has(leftWord) && !(leftWord === 'space' && rightWord === 'time')) return full;
+      if (/[–—][ \t]*$/.test(value.slice(0, offset))) return full;
+      if (/\b[A-Za-z]+-[ \t]+(?:and|or|nor)[ \t]+$/i.test(value.slice(0, offset))) return full;
+      return `${left}-${right}`;
+    }));
 }
 
 const CLOSED_COMPOUND_STEM_PATTERNS = [
@@ -202,8 +333,12 @@ module.exports = {
   PAGE_DECORATION_BLOCK_TYPES,
   isPageDecorationBlockType,
   normalizeDisplayTypography,
+  cleanTypography,
+  restoreTruncatedMathAlphanumerics,
   foldMathAlphanumerics,
   normalizeTextForSearch,
+  repairClosedLigatureFDrop,
+  tightenInlineCompoundHyphens,
   isCompoundHyphenPrefix,
   joinHyphenatedBreak,
   dehyphenateLineBreaks,

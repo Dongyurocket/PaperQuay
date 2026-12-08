@@ -3,6 +3,7 @@ import type {
   ModelReasoningEffort,
   ModelRuntimeConfig,
   ModelRuntimeRole,
+  MineruModelVersion,
   OpenAICompatibleApiMode,
   PaperSummary,
   PositionedMineruBlock,
@@ -19,6 +20,7 @@ import type {
   WorkspaceItem,
 } from '../../types/reader';
 import type { LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
+import type { MineruParseQualitySummary } from './parseQuality';
 import { resolvePaperPdfAttachment, resolvePaperTranslatedPdfAttachment } from '../../utils/libraryPaper.ts';
 import { getFileNameFromPath } from '../../utils/text.ts';
 
@@ -752,6 +754,13 @@ export interface MineruCacheManifest {
   dataId?: string;
   fileName?: string;
   zipEntries?: string[];
+  modelVersion?: MineruModelVersion;
+  language?: string;
+  usedOcr?: boolean;
+  mineruBackend?: string;
+  mineruOcrEnable?: boolean;
+  mineruVersion?: string;
+  qualitySummary?: MineruParseQualitySummary;
 }
 
 export const EMPTY_LIBRARY_PREVIEW_STATE: LibraryPreviewState = {
