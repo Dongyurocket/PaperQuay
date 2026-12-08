@@ -4,6 +4,49 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.0] - 2026-12-08
+
+本版本为**识别质量提升、本地 `PDF.js` 无损恢复 `U+FFFD` 与规则清洗/正则化二期治理里程碑（Batch 1–4）**。在 209 篇真实 MinerU 缓存（24,597 页 / 310,669 块 / 126,989 条公式）只读重放中，零云端额度恢复 `93.8%` 代表文献缺失数学字母（目标原文献 `30/30` 全部还原），补齐行内公式边界空格与图/表注 `$...$` 定界符，将 KaTeX 严格模式失败降至 `37` 次 / `31` 条唯一（`0` 自伤），清零目标 PUA、UCS-2 截断假韩文、非常规空白/非字符与闭合词表 `ff` 掉字，并补齐前置多页健康探针、质量摘要持久化、残余 `U+FFFD` 诊断闭环、ZIP 解包瘦身与冗余缓存手动清理。
+
+详细记录见 `docs/changes/2026-12-08-batch4-pdfjs-cache-and-typography-cleanup.md`。
+
+### 新增与改进
+
+- **本地 `PDF.js` 无损恢复 `U+FFFD`（Batch 2 / R1）**：
+  - 新增零 `require()` 共享核心 `src/shared/pdfjsBlockRepairCore.cjs` 与渲染层驱动 `src/features/reader/pdfjsBlockRepair.ts`，支持完整 `U+1D400–U+1D7FF`、`U+210E` 与组合重音行内 LaTeX 映射（按 D1 转 `$c$` / `$\beta$` / `$R$` / `$\bar{x}$`，保留 `<sub>`/`<sup>`/`$...$` 防双包与 `\delta r` 命令间距）。
+  - 实现 UTF-16 码元对齐 `normalizeWithRawRanges`（兼容代理对与 `ff`/连字/HTML 标签）、跨 span 块级锚点、L1–L4 四级恢复（双侧唯一锚点、单侧强锚点+码点类守卫、组合重音协同、无连字符断词 `in tentionally → intentionally` 与同块 `ff` 掉字回填）、表格 HTML 文本节点安全修补与放宽 bbox 重试。
+  - 按 D2 原子读写独立派生 sidecar `<cacheDir>/pdfjs_repair_patch.json`（原始 `content_list_v2.json` 只读不变；外部绝对 `pdfPath` 经 `pathPolicy` 校验计算指纹），阅读器后台异步刷新且不重置滚动条、支持 `AbortController` 切文取消与 `fallbackOriginPdfPath` 回退；`parseEdits.ts` 通过 `WeakMap` 始终对原始未修补块计算指纹，保持既有 `parse-edits` 不失效且优先级最高。
+- **行内公式空格、图注定界符与 KaTeX 残余修复（Batch 1 / C1–C3）**：
+  - `src/services/mineru.ts` 引入单遍 O(n) `renderInlineMarkdownPart`，按 D4 补齐行内公式与正文边界空格（`20,602 → 0`，保留 CJK 紧排与标点/`'s`/`-axis`/上标脚注 `$^{a}$`/货币 `$5`）。
+  - 新增 `extractTypedInlineMarkdown`、`extractPlainCaptionFromMineruBlock` 与货币/转义安全的 `stripMathDelimitersForPlainText`，恢复图/表/代码/算法题注与脚注的 `$...$`（`0 / 3,254` 缺失），同时保持图片 `alt`/`title` 为去 `$` 纯文本。
+  - `src/utils/katexConfig.ts` 与 `src/utils/markdown.ts` 修复尾随奇数 `\` / `\ ` 误裁、`\text|\textit|\textbf{...}` 内嵌裸数学紧致包裹（含前导变量与小数原子 `1.5`，不吞并尾部英文句子）、`(?<!\\)&` 全量转义、缺失宏（`\cosine` / `\Breve` / `\astrosun` / `\itOmega` / `\dprime` / `\sp`）、嵌套花括号双上下标、连续撇号、尾随悬空 `_`/`^` 与 `(\2.50/\text{gal})` 货币数字；快路径跳过合法公式重复校验（全库预处理 `12,882 ms → 1,369 ms`，严格失败 `37` 次 / `31` 条唯一，`0` 自伤）。
+- **字体编码、空白与连字掉字归一（Batch 2 & 4 / C4–C7）**：
+  - `src/shared/typographyNormalize.cjs` 完成上下文感知 Symbol / Wingdings / Adobe PUA 映射（行首项目符号 `•` 与流程箭头 `→` 优先分流，`U+F020–U+F0FF` 按官方 `SYMBOL.TXT` 对齐，`U+F8EB–U+F8FE` 按 Unicode 3.2 非连续映射，`2,513 → 0`；保留 `U+E000–U+EFFF` 防撞内部占位符）。
+  - 新增 UCS-2 16 位截断数学字母恢复 `restoreTruncatedMathAlphanumerics`（`130 → 0`，真韩文 `3/3` 保留）、非常规空白与非字符归一（`NBSP` `6,355` + 特殊空格 `134` + 非字符 `4` 全部归零，幂等违例 `0`）。
+  - 新增经 209 篇语料审计的零歧义闭合 `ff` 掉字词表 `repairClosedLigatureFDrop`（`8,115 → 0`，48 篇；跳过代码/数学/URL/DOI/Email 与 `$数字/单位` 货币，剔除 `bufet`/`trafic`/`oficial`/`afixed` 潜在冲突项并同步 `ragQueryUtils.cjs`）及受控行内 `word- word` 复合词空格收敛（`14 / 737` 收敛，保护 `Luft- und` / `X- and Y-` / `optimiza- cited` / `example- battery`）。
+- **源头健康探针、质量摘要与残余 `U+FFFD` 交互闭环（Batch 3 / R2–R5 / P4）**：
+  - 新增 `src/features/reader/pdfHealthProbe.ts`（最多抽样 5 页），按 D3 接入 `mineruOcrFallback.ts`（仅扫描件/坏 CMap 首次直切 `is_ocr: true`，正常 PDF 不浪费双倍云端额度）；补齐文献库单篇/批量 `detectHealthProbe` 与阅读器 `onRetry`。
+  - 新增 `src/features/reader/parseQuality.ts`（`assessMineruParseQuality`），扩展 `MineruCacheManifest` 可选向后兼容字段，并在 `electron/backend/utils.cjs` 仅读 `layout.json` 尾部 512 字节提取 `_backend` / `_ocr_enable` / `_version_name`。
+  - 阅读器新增可按文档关闭的残余 `U+FFFD` 诊断提示条（「下一处」循环跳转、受控 `Dialog` 逐块 AI 视觉重析与中途取消、「强制 OCR 重新识别」）、单块警示微标与 `MineruReparseDialog` 推荐强制 OCR 提示；`blockReparsePrompt.cjs` 强化缺字/连字/断词修复条款并升至 `block-reparse-v3`。
+- **缓存卫生与跨端 sidecar 一致性（Batch 4 / P1–P3）**：
+  - `readZipWithAdm` 跳过 `.pdf`/图片等二进制 UTF-8 解码，识别 `layoutJsonPath` 并在主 JSON 缺失/损坏时次级回退，按 D6 支持外部原 PDF 已可读时跳过重复写入 `*_origin.pdf`。
+  - `prepareMineruCacheForReparse` 备份旧 `layout.json`、`pdfjs_repair_patch.json` 与历史 UUID 产物（成功清理、失败保留回退）；新增 `prune_mineru_cache_orphans` 与设置页「扫描并清理冗余缓存」（先 `dryRun` 预览、后确认，仅清理同目录较旧重复 UUID 副本，本机 209 篇样本可释放 `374,718,042 bytes` / `357.4 MiB`）。
+  - 新增 `src/features/reader/pdfjsRepairPatch.ts`，预览、摘要/翻译、RAG 索引与 MCP（`knowledgeMcpService.cjs` 大纲与图块定位）统一叠合 `sourceSignature` 匹配的 sidecar；全仓 `src/shared/*.cjs` 清零 `require()` 调用（含 `ragIndexStatus.cjs` 与 `rendererStorageRestore.cjs` 调用侧注入）。
+
+### 升级提示
+
+- **RAG 索引版本保持 `mineru-chunks-v6`**：为避免静默触发既有 `ready` 索引的后台分阶段重建与远程 Embedding 重算，本版本暂不递增 `MINERU_RAG_EXTRACTOR_VERSION`。
+- **翻译缓存指纹预期变化**：行内公式补空格、题注/脚注保留 `$...$`、`U+FFFD` 恢复、PUA/UCS-2 还原及 `ff` 掉字修复会改变对应受损块的源文本指纹，属修正性重译预期。
+
+### 验证
+
+- `npm run lint`：0 错误、187 条警告（阈值 206）。
+- `npm run build`（preload + 6 套 tsconfig 含 `checkJs` + Vite 构建）：通过。
+- 全量串行测试 `node --test --test-concurrency=1 "tests/*.test.ts" "tests/*.test.mjs"`：1,867 项，1,857 通过、10 跳过、0 失败（默认并发下偶发命中 `tests/noteVaultPerf.test.ts` `< 16 ms` 停顿阈值，隔离复跑 2/2 通过，`maxEventLoopDelay ≈ 4.0–4.1 ms`）。
+- `npm run mcp:bundle` / `npm run mcp:doctor`：通过（8 pass / 5 warn / 0 fail，`v0.6.0` / 35 tools / 活文档版本头一致）。
+- 209 篇真实 `.mineru-cache` 只读重放：通过（写入/删除 `0` 字节）。
+- **验收边界**：尚未在打包后的 Windows 安装版窗口对代表文献（含 `U+FFFD` 恢复、PUA/UCS-2、残余坏 CMap 提示条、中文混排图注公式及设置页冗余缓存清理）执行手工目视抽检。
+
 ## [0.5.7] - 2026-12-07
 
 本版本对**文库文献卡片**实施减噪与信息层级重构，将分散的浮卡收敛为统一的堆叠列表（Stacked List），按 `badge-chip-pill` 语义明确区分只读状态胶囊、可交互 RAG 碎片、分类标签与溢出计数，并同步修复右侧详情状态栏 `StatusChip` 浅色对比度与文献行 `nested-interactive` 无障碍缺陷（浅色、浅色多选、深色三组实机 `axe` 均清零）。
