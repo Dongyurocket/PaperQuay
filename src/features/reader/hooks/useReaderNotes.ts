@@ -28,7 +28,7 @@ import type {
   TextSelectionPayload,
 } from '../../../types/reader';
 import {
-  normalizeSelectedText,
+  normalizeStructuredSelectedText,
 } from '../documentReaderShared';
 import {
   buildQuoteMarkdown as buildNoteQuoteMarkdown,
@@ -41,13 +41,18 @@ import { noteErrorMessage } from '../../notes/notesText';
 import { distillExcerpt, reidentifyExcerptImage } from '../../../services/noteDistill';
 import {
   buildDistillPreviewCommit,
+  buildDistillPreviewGenerationInput,
   cancelDistillPreview,
   confirmDistillPreview,
   createDistillPreviewState,
+  getDistillPreviewSource,
   markDistillPreviewProcessing,
   markDistillPreviewReady,
+  updateDistillPreviewBlocks,
 } from '../../notes/noteDistillPreview';
+import type { DistillPreviewState } from '../../notes/noteDistillPreview';
 import { getPdfBlockCropDataUrl } from '../../pdf/pdfBlockCrop';
+import { isValidBBox } from '../../../utils/bbox';
 import { loadQaModelPreset } from '../../../services/modelPresets';
 import { resolveNoteDistillOutputLanguage } from '../readerShared';
 import { buildQaNoteAppendPatch, buildQaNoteContent } from '../readerQaNote';
@@ -76,6 +81,8 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
 
   // 连续刷新（NOTE_CHANGED 事件可能连发）时丢弃旧请求的晚到分页结果。
   const notesReloadGenerationRef = useRef(0);
+  // Synchronous lock also covers StrictMode effects and clicks before React rerenders.
+  const distillOperationRef = useRef<symbol | null>(null);
 
   const reloadNotes = useCallback(async () => {
       const generation = notesReloadGenerationRef.current + 1;
@@ -385,68 +392,124 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       distillPreview,
     ]);
   const distillPreviewBlock = useMemo(
-      () => (distillPreview?.selectedExcerpt.blockId ? blockById.get(distillPreview.selectedExcerpt.blockId) ?? null : null),
+      (): PositionedMineruBlock | null => {
+        const excerpt = distillPreview?.selectedExcerpt;
+        const block = excerpt?.blockId ? blockById.get(excerpt.blockId) : null;
+        if (block && isValidBBox(block.bbox)) return block;
+        const location = excerpt?.pdfLocation;
+        if (!location || !isValidBBox(location.bbox)) return null;
+        return {
+          blockId: excerpt.blockId ?? 'distill-selection',
+          blockIndex: 0,
+          pageIndex: location.pageNumber - 1,
+          type: 'paragraph',
+          content: excerpt.text,
+          bbox: location.bbox,
+          bboxCoordinateSystem: location.bboxCoordinateSystem,
+          bboxPageSize: location.bboxPageSize,
+        };
+      },
       [blockById, distillPreview],
     );
   const canReidentifyDistillPreview = Boolean(
       distillPreview &&
+        (distillPreview.selectedExcerpt.blockIds?.length ?? 0) <= 1 &&
         distillVisionAvailable &&
         pdfSource &&
-        distillPreviewBlock?.bbox &&
-        distillPreviewBlock.bbox.length >= 4,
+        isValidBBox(distillPreviewBlock?.bbox),
     );
+  const reidentifiableDistillBlockIds = useMemo(() => (
+      distillVisionAvailable && pdfSource
+        ? (distillPreview?.selectedExcerpt.structuredBlocks ?? [])
+            .filter((block) => (block.blockType === 'equation' || block.blockType === 'table')
+              && isValidBBox(blockById.get(block.blockId)?.bbox))
+            .map((block) => block.blockId)
+        : []
+    ), [blockById, distillPreview, distillVisionAvailable, pdfSource]);
+  const generateDistillDraft = useCallback((preview: DistillPreviewState) => {
+      const anchor = createNoteAnchorFromSelection(
+        getDistillPreviewSource(preview),
+        currentDocument.workspaceId,
+        currentDocument.title,
+      );
+      const input = buildDistillPreviewGenerationInput(preview, distillPreviewAppendTarget);
+      return distillExcerpt({
+        text: input.text,
+        blocks: input.blocks,
+        sectionPath: input.sectionPath,
+        distillMode: input.distillMode,
+        userFocus: input.userFocus,
+        appendContext: input.appendContext,
+        paperTitle: currentDocument.title,
+        pageLabel: anchor.label,
+        outputLanguage: resolveNoteDistillOutputLanguage(settings),
+      });
+    }, [currentDocument.title, currentDocument.workspaceId, distillPreviewAppendTarget, settings]);
   const handleGenerateDistillPreview = useCallback(async () => {
-      if (!distillPreview || selectionDistilling) return;
+      if (!distillPreview || !distillPreview.sourceText.trim() || distillOperationRef.current) return;
+      const operation = Symbol('distill');
+      distillOperationRef.current = operation;
       setSelectionDistilling(true);
       setDistillPreview(markDistillPreviewProcessing(distillPreview));
       try {
-        const sourceText = distillPreview.aiEnhanced
-          ? distillPreview.sourceText
-          : distillPreview.originalText;
-        const anchor = createNoteAnchorFromSelection(
-          { ...distillPreview.selectedExcerpt, text: sourceText },
-          currentDocument.workspaceId,
-          currentDocument.title,
-        );
-        const distilled = await distillExcerpt({
-          text: sourceText,
-          paperTitle: currentDocument.title,
-          pageLabel: anchor.label,
-          outputLanguage: resolveNoteDistillOutputLanguage(settings),
-        });
+        const distilled = await generateDistillDraft(distillPreview);
+        if (distillOperationRef.current !== operation) return;
         setDistillPreview((current) =>
-          current
+          current?.selectedExcerpt === distillPreview.selectedExcerpt
             ? markDistillPreviewReady(current, {
-                title: distilled.title,
-                text: distilled.text,
-                sourceText,
+                ...distilled,
+                sourceText: distillPreview.sourceText,
                 aiEnhanced: current.aiEnhanced,
               })
             : current,
         );
       } catch (error) {
+        if (distillOperationRef.current !== operation) return;
         // 提炼错误已带稳定码，界面只显示双语映射，不回显后端原始 message。
         setStatusMessage(noteErrorMessage(error, lRef.current));
-        setDistillPreview((current) => (current ? { ...current, phase: 'ready' } : current));
+        setDistillPreview((current) => (current ? { ...current, phase: 'editing' } : current));
       } finally {
-        setSelectionDistilling(false);
+        if (distillOperationRef.current === operation) {
+          distillOperationRef.current = null;
+          setSelectionDistilling(false);
+        }
       }
-    }, [currentDocument.title, currentDocument.workspaceId, distillPreview, selectionDistilling]);
-  const handleReidentifyDistillPreview = useCallback(async () => {
-      if (!distillPreview || !canReidentifyDistillPreview || !pdfSource || !distillPreviewBlock) return;
+    }, [distillPreview, generateDistillDraft, lRef, setDistillPreview, setSelectionDistilling, setStatusMessage]);
+  const handleReidentifyDistillPreview = useCallback(async (blockId?: string) => {
+      if (!distillPreview || !pdfSource || distillOperationRef.current) return;
+      const structuredBlock = blockId
+        ? distillPreview.selectedExcerpt.structuredBlocks?.find((block) => block.blockId === blockId)
+        : undefined;
+      const targetBlock = blockId ? blockById.get(blockId) : distillPreviewBlock;
+      if (!targetBlock || (blockId
+        ? !reidentifiableDistillBlockIds.includes(blockId) || !distillPreview.activeBlockIds.includes(blockId)
+        : !canReidentifyDistillPreview)) return;
+      const operation = Symbol('reidentify');
+      distillOperationRef.current = operation;
+      setSelectionDistilling(true);
       setDistillVisionBusy(true);
+      setDistillPreview({ ...distillPreview, phase: 'processing', blockReidentifyingId: blockId ?? null });
       try {
-        const imageDataUrl = await getPdfBlockCropDataUrl(pdfSource, distillPreviewBlock);
+        const imageDataUrl = await getPdfBlockCropDataUrl(pdfSource, targetBlock, { mode: 'ai' });
         if (!imageDataUrl) throw new Error('无法生成选区 PDF 切片。');
         const result = await reidentifyExcerptImage({
-          text: distillPreview.originalText,
+          text: structuredBlock
+            ? distillPreview.blockSourceOverrides[structuredBlock.blockId] ?? structuredBlock.text
+            : distillPreview.sourceText,
           imageDataUrl,
         });
         if (!result.reparsedText.trim()) throw new Error('视觉模型未返回可用的重识别内容。');
+        if (distillOperationRef.current !== operation) return;
+        const sourceBlockId = structuredBlock?.blockId
+          ?? distillPreview.selectedExcerpt.structuredBlocks?.[0]?.blockId;
+        const next = sourceBlockId
+          ? updateDistillPreviewBlocks(distillPreview, {
+              blockSourceOverrides: { ...distillPreview.blockSourceOverrides, [sourceBlockId]: result.reparsedText },
+            })
+          : { ...distillPreview, phase: 'editing' as const, sourceText: result.reparsedText };
         setDistillPreview((current) => (current
           ? {
-              ...current,
-              sourceText: result.reparsedText,
+              ...next,
               reidentifyRequested: true,
               aiEnhanced: true,
               fallbackNotice: null,
@@ -454,63 +517,60 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           : current));
         setStatusMessage(lRef.current('已完成重识别，请生成提炼稿预览', 'Re-recognition finished. Generate the draft preview.'));
       } catch (error) {
+        if (distillOperationRef.current !== operation) return;
+        const fallbackNotice = lRef.current(
+          `重识别失败，已回退纯文本提炼：${noteErrorMessage(error, lRef.current)}`,
+          `Re-recognition failed; fell back to text-only distillation: ${noteErrorMessage(error, lRef.current)}`,
+        );
         setDistillPreview((current) => (current
           ? {
               ...current,
-              sourceText: current.originalText,
               reidentifyRequested: false,
-              aiEnhanced: false,
-              fallbackNotice: lRef.current(
-                `重识别失败，已回退纯文本提炼：${noteErrorMessage(error, lRef.current)}`,
-                `Re-recognition failed; fell back to text-only distillation: ${noteErrorMessage(error, lRef.current)}`,
-              ),
+              fallbackNotice,
             }
           : current));
-        setSelectionDistilling(true);
         try {
-          const fallbackAnchor = createNoteAnchorFromSelection(
-            { ...distillPreview.selectedExcerpt, text: distillPreview.originalText },
-            currentDocument.workspaceId,
-            currentDocument.title,
-          );
-          const fallback = await distillExcerpt({
-            text: distillPreview.originalText,
-            paperTitle: currentDocument.title,
-            pageLabel: fallbackAnchor.label,
-            outputLanguage: resolveNoteDistillOutputLanguage(settings),
-          });
+          const fallback = await generateDistillDraft(distillPreview);
+          if (distillOperationRef.current !== operation) return;
           setDistillPreview((current) =>
             current
               ? markDistillPreviewReady(current, {
-                  title: fallback.title,
-                  text: fallback.text,
-                  sourceText: current.originalText,
-                  aiEnhanced: false,
-                  fallbackNotice: lRef.current(
-                    '重识别失败，已自动回退纯文本提炼。',
-                    'Re-recognition failed; automatically fell back to text-only distillation.',
-                  ),
+                  ...fallback,
+                  sourceText: distillPreview.sourceText,
+                  aiEnhanced: distillPreview.aiEnhanced,
+                  fallbackNotice,
                 })
               : current,
           );
         } catch (fallbackError) {
+          if (distillOperationRef.current !== operation) return;
           setStatusMessage(noteErrorMessage(fallbackError, lRef.current));
-        } finally {
-          setSelectionDistilling(false);
+          setDistillPreview((current) => (current ? { ...current, phase: 'editing' } : current));
         }
       } finally {
-        setDistillVisionBusy(false);
+        if (distillOperationRef.current === operation) {
+          distillOperationRef.current = null;
+          setSelectionDistilling(false);
+          setDistillVisionBusy(false);
+          setDistillPreview((current) => (current ? { ...current, blockReidentifyingId: null } : current));
+        }
       }
     }, [
       canReidentifyDistillPreview,
-      currentDocument.title,
-      currentDocument.workspaceId,
+      blockById,
       distillPreview,
       distillPreviewBlock,
       pdfSource,
+      generateDistillDraft,
+      reidentifiableDistillBlockIds,
+      lRef,
+      setDistillPreview,
+      setDistillVisionBusy,
+      setSelectionDistilling,
+      setStatusMessage,
     ]);
-  const commitDistillPreview = useCallback(async (direct = false) => {
-      if (!distillPreview || !distillPreview.distilledText.trim()) return;
+  const commitDistillPreview = useCallback(async () => {
+      if (!distillPreview || distillOperationRef.current || !distillPreview.distilledText.trim()) return;
       const committed = buildDistillPreviewCommit({
         state: distillPreview,
         paperId: currentDocument.workspaceId,
@@ -521,25 +581,30 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       if (!committed) return;
 
       if (committed.kind === 'append') {
-        await handleUpdateNote(committed.noteId, committed.patch);
+        const updated = await handleUpdateNote(committed.noteId, committed.patch);
+        if (!updated) return;
         setStatusMessage(lRef.current('已追加提炼到当前摘录卡', 'Appended the distilled excerpt to the current card'));
       } else {
         const created = await handleCreateNote(committed.request);
-        if (created) setStatusMessage(lRef.current('已生成提炼式摘录卡', 'Created a distilled excerpt card'));
+        if (!created) return;
+        setStatusMessage(lRef.current('已生成提炼式摘录卡', 'Created a distilled excerpt card'));
       }
-      setDistillPreview((current) => (current ? (direct ? confirmDistillPreview(current) : confirmDistillPreview(current)) : current));
+      setDistillPreview((current) => (current ? confirmDistillPreview(current) : current));
       setDistillPreview(null);
       setDistillPreviewAppendTarget(null);
-    }, [currentDocument.title, currentDocument.workspaceId, distillPreview, distillPreviewAppendTarget, handleCreateNote, handleUpdateNote, locale]);
+    }, [currentDocument.title, currentDocument.workspaceId, distillPreview, distillPreviewAppendTarget, handleCreateNote, handleUpdateNote, locale, lRef, setDistillPreview, setDistillPreviewAppendTarget, setStatusMessage]);
   const handleCancelDistillPreview = useCallback(() => {
+      distillOperationRef.current = null;
+      setSelectionDistilling(false);
+      setDistillVisionBusy(false);
       setDistillPreview((current) => (current ? cancelDistillPreview(current) : current));
       setDistillPreview(null);
       setDistillPreviewAppendTarget(null);
       setStatusMessage(lRef.current('已取消提炼，未写入笔记', 'Distillation cancelled; no note was written'));
-    }, []);
+    }, [lRef, setDistillPreview, setDistillPreviewAppendTarget, setDistillVisionBusy, setSelectionDistilling, setStatusMessage]);
   const handleAddBlockToNote = useCallback(
       (block: PositionedMineruBlock, selection: TextSelectionPayload) => {
-        const normalizedText = normalizeSelectedText(selection.text || selection.image?.caption || selection.image?.alt || '');
+        const normalizedText = normalizeStructuredSelectedText(selection.text || selection.image?.caption || selection.image?.alt || '');
 
         if (!normalizedText) {
           setStatusMessage(lRef.current('当前结构块没有可引用文本', 'This block has no text to cite.'));
@@ -562,6 +627,10 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           source: 'blocks',
           origin: 'pdf-block',
           blockId: selection.blockId ?? block.blockId,
+          blockIds: selection.blockIds,
+          pageRange: selection.pageRange,
+          structuredBlocks: selection.structuredBlocks,
+          sectionPath: selection.sectionPath,
           createdAt: Date.now(),
           anchorClientX: selection.anchorClientX,
           anchorClientY: selection.anchorClientY,
@@ -948,7 +1017,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
     pendingBlockAnchorJump,
   ]);
 
-  return { activeExcerptCard, applyNoteAnchorJump, canReidentifyDistillPreview, commitDistillPreview, distillPreviewBlock, effect_247, effect_248, effect_249, effect_250, effect_251, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleCreateNote, handleCreateStandaloneNote, handleDeleteNote, handleDistillSelectionToNote, handleGenerateDistillPreview, handleJumpToNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote, reloadNotes };
+  return { activeExcerptCard, applyNoteAnchorJump, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, distillPreviewBlock, effect_247, effect_248, effect_249, effect_250, effect_251, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleCreateNote, handleCreateStandaloneNote, handleDeleteNote, handleDistillSelectionToNote, handleGenerateDistillPreview, handleJumpToNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote, reloadNotes };
 }
 
 export type ReaderNotesApi = ReturnType<typeof useReaderNotes>;

@@ -1,7 +1,11 @@
 import { invoke } from '../platform/electron/core';
 import { listen } from '../platform/electron/event';
 import type {
+  DocumentChatCitation,
+  DocumentChatQaContext,
   OpenAICompatibleQaOptions,
+  QaRetrievalStep,
+  QaRetrievalTrace,
 } from '../types/reader';
 import { cleanQaAssistantOutput } from '../utils/qaOutput';
 
@@ -9,14 +13,44 @@ const QA_STREAM_EVENT = 'paperquay://qa-stream';
 
 interface QaStreamEventPayload {
   requestId: string;
-  kind: 'delta' | 'thinking_delta' | 'done' | 'error';
+  kind:
+    | 'delta'
+    | 'thinking_delta'
+    | 'round_start'
+    | 'tool_step'
+    | 'citations_snapshot'
+    | 'draft_text_to_step'
+    | 'done'
+    | 'error';
   text?: string | null;
   error?: string | null;
+  round?: number;
+  maxRounds?: number;
+  step?: QaRetrievalStep;
+  citations?: DocumentChatCitation[];
+  qaContextPatch?: Partial<DocumentChatQaContext>;
+  finalCitations?: DocumentChatCitation[];
+  retrievalTrace?: QaRetrievalTrace;
+  usage?: QaRetrievalTrace['usage'];
+  fallbackReason?: string;
 }
 
 interface QaStreamHandlers {
   onDelta?: (text: string, fullText: string) => void;
   onThinkingDelta?: (text: string, fullThinking: string) => void;
+  onRoundStart?: (round: number, maxRounds: number) => void;
+  onToolStep?: (step: QaRetrievalStep) => void;
+  onCitationsSnapshot?: (
+    citations: DocumentChatCitation[],
+    qaContextPatch?: Partial<DocumentChatQaContext>,
+  ) => void;
+  onDraftTextToStep?: (round: number, text: string) => void;
+  onRetrievalDone?: (payload: {
+    finalCitations?: DocumentChatCitation[];
+    retrievalTrace?: QaRetrievalTrace;
+    usage?: QaRetrievalTrace['usage'];
+    fallbackReason?: string;
+  }) => void;
   onDone?: (fullText: string) => void;
   onError?: (message: string) => void;
 }
@@ -52,6 +86,7 @@ export async function askDocumentOpenAICompatibleStream(
   let answer = '';
   let thinking = '';
   let streamError = '';
+  let retrievalDoneReceived = false;
   const unlisten = await listen<QaStreamEventPayload>(QA_STREAM_EVENT, (event) => {
     const payload = event.payload;
 
@@ -83,6 +118,26 @@ export async function askDocumentOpenAICompatibleStream(
       return;
     }
 
+    if (payload.kind === 'round_start') {
+      handlers.onRoundStart?.(payload.round ?? 0, payload.maxRounds ?? 0);
+      return;
+    }
+
+    if (payload.kind === 'tool_step' && payload.step) {
+      handlers.onToolStep?.(payload.step);
+      return;
+    }
+
+    if (payload.kind === 'citations_snapshot') {
+      handlers.onCitationsSnapshot?.(payload.citations ?? [], payload.qaContextPatch);
+      return;
+    }
+
+    if (payload.kind === 'draft_text_to_step') {
+      handlers.onDraftTextToStep?.(payload.round ?? 0, payload.text ?? '');
+      return;
+    }
+
     if (payload.kind === 'error') {
       streamError = payload.error || '论文问答流式输出失败';
       handlers.onError?.(streamError);
@@ -90,6 +145,13 @@ export async function askDocumentOpenAICompatibleStream(
     }
 
     if (payload.kind === 'done') {
+      retrievalDoneReceived = true;
+      handlers.onRetrievalDone?.({
+        finalCitations: payload.finalCitations,
+        retrievalTrace: payload.retrievalTrace,
+        usage: payload.usage,
+        fallbackReason: payload.fallbackReason,
+      });
       handlers.onDone?.(cleanQaAssistantOutput(answer));
     }
   });
@@ -98,7 +160,17 @@ export async function askDocumentOpenAICompatibleStream(
   try {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     signal?.addEventListener('abort', abort, { once: true });
-    const completedAnswer = await invoke<string | void>('ask_document_openai_compatible_stream', {
+    const completedResult = await invoke<
+      | string
+      | void
+      | {
+          answer?: string;
+          finalCitations?: DocumentChatCitation[];
+          retrievalTrace?: QaRetrievalTrace;
+          usage?: QaRetrievalTrace['usage'];
+          fallbackReason?: string;
+        }
+    >('ask_document_openai_compatible_stream', {
       requestId,
       options,
     });
@@ -108,7 +180,19 @@ export async function askDocumentOpenAICompatibleStream(
       throw new Error(streamError);
     }
 
-    return cleanQaAssistantOutput(typeof completedAnswer === 'string' ? completedAnswer : answer);
+    if (completedResult && typeof completedResult === 'object') {
+      if (!retrievalDoneReceived) {
+        retrievalDoneReceived = true;
+        handlers.onRetrievalDone?.({
+          finalCitations: completedResult.finalCitations,
+          retrievalTrace: completedResult.retrievalTrace,
+          usage: completedResult.usage,
+          fallbackReason: completedResult.fallbackReason,
+        });
+      }
+      return cleanQaAssistantOutput(completedResult.answer ?? answer);
+    }
+    return cleanQaAssistantOutput(typeof completedResult === 'string' ? completedResult : answer);
   } catch (error) {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     const message = toErrorMessage(error, streamError || '调用论文问答流式接口失败');

@@ -530,6 +530,23 @@ export function ReaderPreferencesModelsSection({
                       </div>
                       <div className="space-y-1.5">
                         <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                          {l('工具调用能力', 'Tool Calling')}
+                        </div>
+                        <SettingsSelect
+                          value={preset.supportsTools ?? 'auto'}
+                          onChange={(event) =>
+                            onQaModelPresetChange(preset.id, {
+                              supportsTools: event.target.value as QaModelPreset['supportsTools'],
+                            })
+                          }
+                        >
+                          <option value="auto">{l('自动', 'Auto')}</option>
+                          <option value="on">{l('开启', 'On')}</option>
+                          <option value="off">{l('关闭', 'Off')}</option>
+                        </SettingsSelect>
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-[var(--pq-text-muted)]">
                           {l('最大输出', 'Max Output Tokens')}
                         </div>
                         <PresetNumberField
@@ -544,6 +561,21 @@ export function ReaderPreferencesModelsSection({
                           normalize={(next) => createQaPreset({ maxOutputTokens: next }).maxOutputTokens}
                           onCommit={(next) => onQaModelPresetChange(preset.id, { maxOutputTokens: next })}
                         />
+                      </div>
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                          {l('工具调用能力', 'Tool Calling')}
+                        </div>
+                        <SettingsSelect
+                          value={preset.supportsTools ?? 'auto'}
+                          onChange={(event) => onQaModelPresetChange(preset.id, {
+                            supportsTools: event.target.value as QaModelPreset['supportsTools'],
+                          })}
+                        >
+                          <option value="auto">{l('自动', 'Auto')}</option>
+                          <option value="on">{l('开启', 'On')}</option>
+                          <option value="off">{l('关闭', 'Off')}</option>
+                        </SettingsSelect>
                       </div>
                       <div className="space-y-1.5">
                         <div className="text-xs font-medium text-[var(--pq-text-muted)]">

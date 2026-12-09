@@ -159,6 +159,12 @@ function createRagStore(appPaths, options = {}) {
     retrieveDocumentChunks(request) {
       return retrieval.retrieveDocumentChunks(db, request, ftsAvailable);
     },
+    retrieveKeywordChunks(request) {
+      return retrieval.retrieveKeywordChunks(db, request, ftsAvailable);
+    },
+    readDocumentPages(request) {
+      return retrieval.readDocumentPages(db, request);
+    },
     retrieveNoteVectors(request) {
       return retrieval.retrieveNoteVectors(db, request);
     },

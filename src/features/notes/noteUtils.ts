@@ -2,7 +2,7 @@ import type { JSONContent } from '@tiptap/core';
 import type { Note, NoteAnchor, NoteFolder, NoteType } from '../../types/notes';
 import type { SelectedExcerpt } from '../../types/reader';
 import { pickDocumentLocaleText } from '../../i18n/documentLocale.ts';
-import { collectText, noteContentToTiptap } from './notesTiptap.ts';
+import { collectText, normalizeAnchorPageLabel, noteContentToTiptap } from './notesTiptap.ts';
 
 /** notes_list 单次最多返回的条数（主进程侧同样的上限）。 */
 export const NOTE_LIST_PAGE_SIZE = 5000;
@@ -208,19 +208,36 @@ export function createNoteAnchorFromSelection(
   const excerpt = selectedExcerpt.text.trim();
   const pageNumber = selectedExcerpt.pdfLocation?.pageNumber;
   const excerptTitle = titleFromText(excerpt, '引用');
+  const blockIds = selectedExcerpt.blockIds?.length
+    ? [...new Set(selectedExcerpt.blockIds)]
+    : selectedExcerpt.structuredBlocks?.map((block) => block.blockId);
+  const multiBlock = (blockIds?.length ?? 0) > 1;
+  const firstPage = selectedExcerpt.pageRange?.startPage ?? pageNumber;
+  const lastPage = selectedExcerpt.pageRange?.endPage ?? firstPage;
+  const pageLabel = firstPage
+    ? lastPage && lastPage !== firstPage ? `P${firstPage}–P${lastPage}` : `P${firstPage}`
+    : excerptTitle;
 
   return {
     id: `anchor-${now}-${Math.random().toString(16).slice(2, 8)}`,
     paperId: paperId?.trim() || undefined,
-    label: pageNumber ? `P${pageNumber}` : excerptTitle,
+    label: multiBlock
+      ? pickDocumentLocaleText(`${pageLabel} · ${blockIds!.length}块`, `${pageLabel} · ${blockIds!.length} blocks`)
+      : pageNumber
+        ? `P${pageNumber}`
+        : firstPage
+          ? `P${firstPage}`
+          : excerptTitle,
     sourceTitle: sourceTitle?.replace(/\s+/g, ' ').trim() || undefined,
     excerpt,
     source: selectedExcerpt.source,
-    blockId: selectedExcerpt.blockId ?? null,
+    blockId: blockIds?.[0] ?? selectedExcerpt.blockId ?? null,
+    ...(blockIds?.length ? { blockIds } : {}),
     pageIndex:
-      typeof selectedExcerpt.pdfLocation?.pageNumber === 'number'
-        ? Math.max(0, selectedExcerpt.pdfLocation.pageNumber - 1)
+      typeof firstPage === 'number'
+        ? Math.max(0, firstPage - 1)
         : null,
+    ...(multiBlock ? { pageEndIndex: typeof lastPage === 'number' ? Math.max(0, lastPage - 1) : null } : {}),
     pdfLocation: selectedExcerpt.pdfLocation,
     createdAt: now,
   };
@@ -228,7 +245,9 @@ export function createNoteAnchorFromSelection(
 
 export function noteAnchorBlockFromAnchor(anchor: NoteAnchor): JSONContent {
   const label =
-    anchor.pdfLocation?.pageNumber
+    /\bP\s*\d+(?:\s*[–-]\s*P?\s*\d+|\s*·\s*\d+\s*(?:块|blocks?))/iu.test(anchor.label)
+      ? normalizeAnchorPageLabel(anchor.label)
+      : anchor.pdfLocation?.pageNumber
       ? `P${anchor.pdfLocation.pageNumber}`
       : typeof anchor.pageIndex === 'number'
         ? `P${anchor.pageIndex + 1}`
@@ -244,6 +263,8 @@ export function noteAnchorBlockFromAnchor(anchor: NoteAnchor): JSONContent {
       sourceTitle,
       excerpt: anchor.excerpt,
       aiEnhanced: anchor.aiEnhanced === true,
+      ...(anchor.blockIds ? { blockIds: [...anchor.blockIds] } : {}),
+      ...(anchor.pageEndIndex !== undefined ? { pageEndIndex: anchor.pageEndIndex } : {}),
     },
   };
 }

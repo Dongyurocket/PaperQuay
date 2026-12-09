@@ -293,7 +293,11 @@ function mergeChatCompletionChunks(chunks) {
           const currentFunction = currentToolCall.function ?? { name: '', arguments: '' };
           const nextFunction = {
             ...currentFunction,
-            name: currentFunction.name || cleanString(toolCallDelta.function?.name),
+            name: (() => {
+              const currentName = currentFunction.name || '';
+              const incomingName = typeof toolCallDelta.function?.name === 'string' ? toolCallDelta.function.name : '';
+              return !incomingName || incomingName === currentName ? currentName : currentName + incomingName;
+            })(),
             arguments: `${currentFunction.arguments ?? ''}${typeof toolCallDelta.function?.arguments === 'string' ? toolCallDelta.function.arguments : ''}`,
           };
 
@@ -302,6 +306,7 @@ function mergeChatCompletionChunks(chunks) {
             id: currentToolCall.id || cleanString(toolCallDelta.id),
             type: currentToolCall.type || cleanString(toolCallDelta.type) || 'function',
             function: nextFunction,
+            ...(toolCallDelta.extra_content !== undefined ? { extra_content: toolCallDelta.extra_content } : {}),
           };
         }
 
@@ -380,6 +385,7 @@ function normalizeResponsesFinishStatus(data) {
 function mergeResponsesChunks(chunks) {
   const outputParts = [];
   const reasoningSummaryParts = [];
+  const reasoningItems = new Map();
   const functionCallsById = new Map();
   const functionCallsByIndex = new Map();
   let base = null;
@@ -423,28 +429,34 @@ function mergeResponsesChunks(chunks) {
     const outputIndex = Number.isFinite(chunk.output_index) ? chunk.output_index : null;
     const item = chunk.item || chunk.output_item;
 
-    if (item && (item.type === 'function_call' || eventType === 'response.output_item.added' || eventType === 'response.output_item.done')) {
+    if (item?.type === 'reasoning' && (eventType === 'response.output_item.added' || eventType === 'response.output_item.done')) {
+      const key = outputIndex !== null ? `index:${outputIndex}` : (item.id ? `id:${item.id}` : `item:${reasoningItems.size}`);
+      reasoningItems.set(key, { ...reasoningItems.get(key), ...item });
+    }
+
+    if (item?.type === 'function_call') {
       const callId = cleanString(item.call_id || item.id);
       const name = cleanString(item.name);
       const args = typeof item.arguments === 'string' ? item.arguments : '';
       const existing = (callId ? functionCallsById.get(callId) : null) ||
         (outputIndex !== null ? functionCallsByIndex.get(outputIndex) : null) || {
-          id: callId,
+          id: cleanString(item.id) || callId,
           call_id: callId,
           type: 'function_call',
           name,
           arguments: '',
         };
 
-      const updated = {
-        ...existing,
+      const updated = Object.assign(existing, {
+        ...item,
         id: existing.id || callId,
         call_id: existing.call_id || callId,
         name: existing.name || name,
         arguments: args || existing.arguments,
-      };
+      });
 
       if (updated.call_id) functionCallsById.set(updated.call_id, updated);
+      if (item.id) functionCallsById.set(item.id, updated);
       if (outputIndex !== null) functionCallsByIndex.set(outputIndex, updated);
     }
 
@@ -511,7 +523,9 @@ function mergeResponsesChunks(chunks) {
   let output = Array.isArray(base?.output) ? [...base.output] : [];
 
   if (output.length === 0) {
-    if (reasoningSummaryText) {
+    if (reasoningItems.size > 0) {
+      output.push(...reasoningItems.values());
+    } else if (reasoningSummaryText) {
       output.push({
         type: 'reasoning',
         summary: [{ type: 'summary_text', text: reasoningSummaryText }],
@@ -739,14 +753,15 @@ function messagesToChatCompletionsMessages(messages) {
 
     const toolCalls = role === 'assistant' && Array.isArray(message?.toolCalls)
       ? message.toolCalls
-        .map((toolCall) => {
-          const id = cleanString(toolCall?.id);
+        .map((toolCall, index) => {
+          const id = cleanString(toolCall?.id) || `call_synth_${index}`;
           const name = cleanString(toolCall?.name);
 
           if (!id || !name) return null;
           return {
             id,
             type: 'function',
+            ...((toolCall?.extraContent ?? toolCall?.extra_content) !== undefined ? { extra_content: toolCall.extraContent ?? toolCall.extra_content } : {}),
             function: {
               name,
               arguments: JSON.stringify(toolCall?.arguments && typeof toolCall.arguments === 'object'
@@ -759,7 +774,13 @@ function messagesToChatCompletionsMessages(messages) {
       : [];
 
     if (role === 'assistant' && toolCalls.length > 0) {
-      return { role, content: text || null, tool_calls: toolCalls };
+      const reasoning = message?.reasoningContent ?? message?.reasoning_content;
+      const extra = message?.extraContent ?? message?.extra_content;
+      return {
+        role, content: text || null, tool_calls: toolCalls,
+        ...(typeof reasoning === 'string' && reasoning.trim() ? { reasoning_content: reasoning } : {}),
+        ...(extra !== undefined ? { extra_content: extra } : {}),
+      };
     }
 
     const imageParts = (Array.isArray(message?.attachments) ? message.attachments : [])
@@ -840,6 +861,10 @@ function messagesToResponseInput(messages) {
       continue;
     }
 
+    if (role === 'assistant' && Array.isArray(message?.rawReasoningItems)) {
+      inputItems.push(...message.rawReasoningItems.filter((item) => item?.type === 'reasoning'));
+    }
+
     const parts = [];
     if (content) {
       parts.push({ type: role === 'assistant' ? 'output_text' : 'input_text', text: content });
@@ -857,8 +882,8 @@ function messagesToResponseInput(messages) {
     }
 
     if (role === 'assistant' && Array.isArray(message?.toolCalls)) {
-      for (const toolCall of message.toolCalls) {
-        const callId = cleanString(toolCall?.id);
+      for (const [index, toolCall] of message.toolCalls.entries()) {
+        const callId = cleanString(toolCall?.id) || `call_synth_${index}`;
         const name = cleanString(toolCall?.name);
 
         if (callId && name) {
@@ -1209,6 +1234,13 @@ function parseToolArguments(value) {
   }
 }
 
+function shouldDowngradeToolCalling(status, errorText) {
+  if (![400, 404, 422, 501].includes(status)) return false;
+  const text = String(errorText ?? '').toLowerCase().replace(/[-_]+/g, ' ');
+  if (/context\s+length|maximum\s+context|max\s+tokens|quota|balance|insufficient|api\s+key|unauthorized|invalid\s+model|model\s+not\s+found|rate\s+limit/.test(text)) return false;
+  return /tool|function.?call|not\s+support|unsupported/.test(text);
+}
+
 function pickToolCalls(data) {
   const calls = [];
   const message = data?.choices?.[0]?.message;
@@ -1221,7 +1253,8 @@ function pickToolCalls(data) {
     if (!name) continue;
 
     calls.push({
-      id: cleanString(toolCall?.id),
+      id: cleanString(toolCall?.id) || `call_synth_${calls.length}`,
+      ...(toolCall?.extra_content !== undefined ? { extraContent: toolCall.extra_content } : {}),
       type: cleanString(toolCall?.type) || 'function',
       name,
       arguments: parseToolArguments(rawArguments),
@@ -1234,7 +1267,8 @@ function pickToolCalls(data) {
 
     if (name) {
       calls.push({
-        id: '',
+        id: `call_synth_${calls.length}`,
+        ...(message.function_call.extra_content !== undefined ? { extraContent: message.function_call.extra_content } : {}),
         type: 'function',
         name,
         arguments: parseToolArguments(message.function_call.arguments),
@@ -1250,7 +1284,7 @@ function pickToolCalls(data) {
 
     if (type === 'function_call' && name) {
       calls.push({
-        id: cleanString(outputItem?.call_id || outputItem?.id),
+        id: cleanString(outputItem?.call_id || outputItem?.id) || `call_synth_${calls.length}`,
         type,
         name,
         arguments: parseToolArguments(rawArguments),
@@ -1265,7 +1299,7 @@ function pickToolCalls(data) {
 
       if (contentType === 'function_call' && contentName) {
         calls.push({
-          id: cleanString(contentItem?.call_id || contentItem?.id),
+          id: cleanString(contentItem?.call_id || contentItem?.id) || `call_synth_${calls.length}`,
           type: contentType,
           name: contentName,
           arguments: parseToolArguments(contentRawArguments),
@@ -1504,6 +1538,16 @@ async function readOpenAiStreamResponse(response, options = {}, handlers = {}) {
 
       chunks.push(chunk);
       handlers.onEvent?.(chunk);
+      for (const choice of Array.isArray(chunk?.choices) ? chunk.choices : []) {
+        for (const delta of Array.isArray(choice?.delta?.tool_calls) ? choice.delta.tool_calls : []) {
+          handlers.onToolCallDelta?.(delta, chunk);
+        }
+      }
+      if ((eventType === 'response.output_item.added' || eventType === 'response.output_item.done') && (chunk.item || chunk.output_item)?.type === 'function_call') {
+        handlers.onToolCallDelta?.(chunk.item || chunk.output_item, chunk);
+      } else if (eventType === 'response.function_call_arguments.delta' || eventType === 'response.function_call.arguments.delta') {
+        handlers.onToolCallDelta?.(chunk, chunk);
+      }
 
       const textDelta = pickStreamTextDelta(chunk, effectiveApiMode);
       if (textDelta) {
@@ -1918,6 +1962,8 @@ module.exports = {
   isPdf,
   listOpenAiModels,
   mergeOpenAiStreamChunks,
+  messagesToChatCompletionsMessages,
+  messagesToResponseInput,
   modelRequestError,
   modelsEndpoint,
   normalizeApiMode,
@@ -1937,6 +1983,7 @@ module.exports = {
   readRequestJson,
   readZipWithAdm,
   safeFileName,
+  shouldDowngradeToolCalling,
   toError,
   toWellFormedText,
   writeJson,

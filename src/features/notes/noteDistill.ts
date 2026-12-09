@@ -25,6 +25,11 @@ function excerptCardTag(locale: UiLanguage): string {
   return pickLocaleText(locale, '摘录卡', 'Excerpt card');
 }
 
+function excerptCardTags(locale: UiLanguage, selectedTags: string[], existingTags: string[] = []): string[] {
+  return [...new Set([excerptCardTag(locale), ...existingTags, ...selectedTags]
+    .map((tag) => tag.trim()).filter(Boolean))];
+}
+
 export interface DistilledExcerptSource {
   text: string;
   aiEnhanced?: boolean;
@@ -38,6 +43,13 @@ export function buildDistilledExcerptSource(
   return {
     ...selectedExcerpt,
     text,
+    // Source edits must preserve multi-block provenance independently of the editable draft.
+    ...(selectedExcerpt.blockIds ? { blockIds: [...selectedExcerpt.blockIds] } : {}),
+    ...(selectedExcerpt.structuredBlocks ? {
+      structuredBlocks: selectedExcerpt.structuredBlocks.map((block) => ({ ...block })),
+    } : {}),
+    ...(selectedExcerpt.sectionPath ? { sectionPath: [...selectedExcerpt.sectionPath] } : {}),
+    ...(selectedExcerpt.pageRange ? { pageRange: { ...selectedExcerpt.pageRange } } : {}),
     ...(source?.aiEnhanced ? { aiEnhanced: true } : {}),
   };
 }
@@ -56,6 +68,7 @@ export function buildDistilledExcerptNoteCreateRequest({
   sourceText,
   aiEnhanced = false,
   locale = 'zh-CN',
+  selectedTags = [],
 }: {
   paperId: string;
   selectedExcerpt: SelectedExcerpt;
@@ -65,6 +78,7 @@ export function buildDistilledExcerptNoteCreateRequest({
   sourceText?: string;
   aiEnhanced?: boolean;
   locale?: UiLanguage;
+  selectedTags?: string[];
 }): CreateNoteRequest {
   const sourceExcerpt = buildDistilledExcerptSource(selectedExcerpt, {
     text: sourceText ?? selectedExcerpt.text,
@@ -94,7 +108,7 @@ export function buildDistilledExcerptNoteCreateRequest({
     excerpt: anchor.excerpt,
     pdfLocation: selectedExcerpt.pdfLocation ?? null,
     anchors: [anchor],
-    tags: [excerptCardTag(locale)],
+    tags: excerptCardTags(locale, selectedTags),
     color: '#dbeafe',
   };
 }
@@ -116,6 +130,8 @@ export function buildDistilledExcerptAppendPatch({
   distilledText,
   sourceText,
   aiEnhanced = false,
+  selectedTags = [],
+  locale = 'zh-CN',
 }: {
   note: Note;
   paperId: string;
@@ -124,6 +140,8 @@ export function buildDistilledExcerptAppendPatch({
   distilledText: string;
   sourceText?: string;
   aiEnhanced?: boolean;
+  selectedTags?: string[];
+  locale?: UiLanguage;
 }): { patch: UpdateNoteRequest; anchor: NoteAnchor } {
   const sourceExcerpt = buildDistilledExcerptSource(selectedExcerpt, {
     text: sourceText ?? selectedExcerpt.text,
@@ -165,6 +183,7 @@ export function buildDistilledExcerptAppendPatch({
       contentJson,
       contentText,
       anchors: [...(note.anchors ?? []), anchor],
+      tags: excerptCardTags(locale, selectedTags, note.tags),
     },
   };
 }

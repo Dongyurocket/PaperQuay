@@ -6,6 +6,7 @@ import type {
   DocumentChatQaContext,
   DocumentChatRenderMode,
   DocumentChatSession,
+  QaRetrievalTrace,
 } from '../../types/reader';
 import type { LocaleTextFn, ReaderWorkspaceDocument } from './readerWorkspaceShared.ts';
 import { formatReaderDocumentMeta } from './readerWorkspaceShared.ts';
@@ -45,6 +46,12 @@ export interface BuildReaderAssistantSidebarInput {
   qaModelPresets: AssistantSidebarCoreProps['qaModelPresets'];
   selectedQaPresetId: AssistantSidebarCoreProps['selectedQaPresetId'];
   qaRagEnabled: AssistantSidebarCoreProps['qaRagEnabled'];
+  qaRetrievalMode: AssistantSidebarCoreProps['qaRetrievalMode'];
+  retrievalRound: AssistantSidebarCoreProps['retrievalRound'];
+  retrievalMaxRounds: AssistantSidebarCoreProps['retrievalMaxRounds'];
+  retrievalSteps: AssistantSidebarCoreProps['retrievalSteps'];
+  retrievalCitations: AssistantSidebarCoreProps['retrievalCitations'];
+  retrievalTrace: AssistantSidebarCoreProps['retrievalTrace'];
   qaScopeMode: AssistantSidebarCoreProps['qaScopeMode'];
   qaScopePaperIds: AssistantSidebarCoreProps['qaScopePaperIds'];
   qaScopePaperOptions: AssistantSidebarCoreProps['qaScopePaperOptions'];
@@ -63,6 +70,7 @@ export interface BuildReaderAssistantSidebarInput {
   onQaStop?: AssistantSidebarCoreProps['onQaStop'];
   onQaPresetChange: AssistantSidebarCoreProps['onQaPresetChange'];
   onQaRagEnabledChange: AssistantSidebarCoreProps['onQaRagEnabledChange'];
+  onQaRetrievalModeChange: AssistantSidebarCoreProps['onQaRetrievalModeChange'];
   onQaScopeChange: AssistantSidebarCoreProps['onQaScopeChange'];
   onQaAnswerRenderModeChange: AssistantSidebarCoreProps['onQaAnswerRenderModeChange'];
   onQaReasoningEffortChange: AssistantSidebarCoreProps['onQaReasoningEffortChange'];
@@ -143,6 +151,12 @@ export function buildReaderAssistantSidebarProps(
     qaModelPresets: input.qaModelPresets,
     selectedQaPresetId: input.selectedQaPresetId,
     qaRagEnabled: input.qaRagEnabled,
+    qaRetrievalMode: input.qaRetrievalMode,
+    retrievalRound: input.retrievalRound,
+    retrievalMaxRounds: input.retrievalMaxRounds,
+    retrievalSteps: input.retrievalSteps,
+    retrievalCitations: input.retrievalCitations,
+    retrievalTrace: input.retrievalTrace,
     qaScopeMode: input.qaScopeMode,
     qaScopePaperIds: input.qaScopePaperIds,
     qaScopePaperOptions: input.qaScopePaperOptions,
@@ -161,6 +175,7 @@ export function buildReaderAssistantSidebarProps(
     onQaStop: input.onQaStop,
     onQaPresetChange: input.onQaPresetChange,
     onQaRagEnabledChange: input.onQaRagEnabledChange,
+    onQaRetrievalModeChange: input.onQaRetrievalModeChange,
     onQaScopeChange: input.onQaScopeChange,
     onQaAnswerRenderModeChange: input.onQaAnswerRenderModeChange,
     onQaReasoningEffortChange: input.onQaReasoningEffortChange,
@@ -218,6 +233,11 @@ export interface ReaderQaStreamMeta {
   modelId?: string;
   modelLabel?: string;
   renderMode?: DocumentChatRenderMode;
+  retrievalTrace?: QaRetrievalTrace;
+  retrievalRound?: number;
+  retrievalMaxRounds?: number;
+  retrievalActiveTool?: string;
+  retrievalDraftNotes?: Array<{ round: number; text: string }>;
 }
 
 export interface ReaderQaStreamEntry {

@@ -11,6 +11,7 @@ import {
 import {
   AlertTriangle,
   ArrowDown,
+  CheckSquare,
   FilePlus2,
   Info,
   MessageSquare,
@@ -55,13 +56,13 @@ import type {
   PdfSource,
   PositionedMineruBlock,
   ReaderFontFamily,
+  SelectedExcerpt,
   TextSelectionPayload,
   TranslationDisplayMode,
   TranslationMap,
 } from '../../types/reader';
 import { isValidBBox } from '../../utils/bbox';
 import { cn } from '../../utils/cn';
-import { normalizeSelectionText } from '../../utils/text';
 import {
   areVirtualWindowsEqual,
   getVirtualOffset,
@@ -69,6 +70,13 @@ import {
   type VirtualWindow,
 } from '../../utils/virtualWindow';
 import { BlockItem } from './blockViewerContent';
+import { extractStructuredBlocksPayload } from './blockSourceExtractor';
+import { MultiBlockSelectionBar } from './MultiBlockSelectionBar';
+import {
+  collectSelectedBlockIds,
+  handleMathAwareCopy,
+  serializeBlockSelectionRange,
+} from './blockSelectionSerializer';
 import { BlockReparseModal } from './BlockReparseModal';
 import { ParseEditsDialog } from './ParseEditsDialog';
 import {
@@ -103,6 +111,10 @@ interface BlockViewerProps {
   onBlockClick: (block: PositionedMineruBlock) => void;
   onAddBlockToNote?: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
   onAskBlockInQa?: (block: PositionedMineruBlock) => void;
+  activeExcerptCardTitle?: string | null;
+  onDistillBlocks?: (options: { excerpt: SelectedExcerpt; appendToActiveCard?: boolean }) => void;
+  onAddBlocksToNote?: (excerpt: SelectedExcerpt) => void;
+  onAddBlocksToQa?: (excerpt: SelectedExcerpt) => void;
   onRetranslateBlock?: (block: PositionedMineruBlock) => void;
   /** AI 重解析覆盖：与翻译流程共享同一份状态。 */
   blockReparse: BlockReparseOverrideApi;
@@ -149,33 +161,34 @@ function clampContentScale(nextScale: number) {
   return Math.min(CONTENT_MAX_SCALE, Math.max(CONTENT_MIN_SCALE, Number(nextScale.toFixed(2))));
 }
 
-function getScopedSelectionPayload(container: HTMLElement | null): TextSelectionPayload | null {
+function getScopedSelectionPayload(
+  container: HTMLElement | null,
+  blockRefs: Record<string, HTMLDivElement | null>,
+  blocks: PositionedMineruBlock[],
+): TextSelectionPayload | null {
   const selection = window.getSelection();
 
   if (!container || !selection || selection.isCollapsed || selection.rangeCount === 0) {
     return null;
   }
 
-  const text = normalizeSelectionText(selection.toString());
-
-  if (!text) {
-    return null;
-  }
-
   const range = selection.getRangeAt(0);
-  const commonAncestor = range.commonAncestorContainer;
-  const targetNode =
-    commonAncestor.nodeType === Node.TEXT_NODE ? commonAncestor.parentElement : commonAncestor;
-
-  if (!targetNode || !container.contains(targetNode)) {
+  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
     return null;
   }
 
+  const { text } = serializeBlockSelectionRange(range, container);
+  if (!text) return null;
+  const blockIds = collectSelectedBlockIds(range, container)
+    .filter((blockId) => Boolean(blockRefs[blockId]));
+  const blocksById = new Map(blocks.map((block) => [block.blockId, block]));
+  const selectedBlocks = blockIds.flatMap((id) => {
+    const block = blocksById.get(id);
+    return block ? [block] : [];
+  });
+  const firstLocatedBlock = selectedBlocks.find((block) => isValidBBox(block.bbox));
+  const pages = selectedBlocks.map((block) => block.pageIndex + 1);
   const rangeRect = range.getBoundingClientRect();
-  const blockElement = targetNode instanceof Element
-    ? targetNode.closest<HTMLElement>('[data-block-id]')
-    : null;
-  const blockId = blockElement?.dataset.blockId;
   const anchorClientX =
     rangeRect.width > 0 ? rangeRect.left + rangeRect.width / 2 : rangeRect.left;
   const anchorClientY = rangeRect.bottom;
@@ -195,7 +208,19 @@ function getScopedSelectionPayload(container: HTMLElement | null): TextSelection
     anchorClientY,
     anchorClientRect,
     placement: 'bottom',
-    blockId: blockId || undefined,
+    blockId: blockIds[0],
+    blockIds,
+    pdfLocation: firstLocatedBlock
+      ? {
+          pageNumber: firstLocatedBlock.pageIndex + 1,
+          bbox: firstLocatedBlock.bbox,
+          bboxCoordinateSystem: firstLocatedBlock.bboxCoordinateSystem,
+          bboxPageSize: firstLocatedBlock.bboxPageSize,
+        }
+      : undefined,
+    pageRange: pages.length
+      ? { startPage: Math.min(...pages), endPage: Math.max(...pages) }
+      : undefined,
   };
 }
 
@@ -265,6 +290,10 @@ function BlockViewer({
   onBlockClick,
   onAddBlockToNote,
   onAskBlockInQa,
+  activeExcerptCardTitle,
+  onDistillBlocks,
+  onAddBlocksToNote,
+  onAddBlocksToQa,
   onRetranslateBlock,
   blockReparse,
   onBlockReparseApplied,
@@ -296,6 +325,72 @@ function BlockViewer({
     },
     [blocks, hiddenBlockIds, hidePageDecorations],
   );
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedBlockIds, setSelectedBlockIds] = useState<Set<string>>(() => new Set());
+  const [lastSelectedAnchorId, setLastSelectedAnchorId] = useState<string | null>(null);
+  const [multiSelectSource, setMultiSelectSource] = useState<'original' | 'translated'>('original');
+  const selectionStateRef = useRef({ multiSelectMode, lastSelectedAnchorId, visibleBlocks });
+  selectionStateRef.current = { multiSelectMode, lastSelectedAnchorId, visibleBlocks };
+  const exitMultiSelect = useCallback(() => {
+    setMultiSelectMode(false);
+    setSelectedBlockIds(new Set());
+    setLastSelectedAnchorId(null);
+    setMultiSelectSource('original');
+  }, []);
+  useEffect(() => { exitMultiSelect(); }, [mineruPath, exitMultiSelect]);
+  useEffect(() => {
+    const visibleIds = new Set(visibleBlocks.map((block) => block.blockId));
+    setSelectedBlockIds((current) => {
+      const next = new Set([...current].filter((id) => visibleIds.has(id)));
+      return next.size === current.size ? current : next;
+    });
+    setLastSelectedAnchorId((current) => current && visibleIds.has(current) ? current : null);
+  }, [visibleBlocks]);
+  const handleMultiSelectBlock = useCallback((block: PositionedMineruBlock, event: ReactMouseEvent): boolean => {
+    const state = selectionStateRef.current;
+    const anchorIndex = state.visibleBlocks.findIndex((item) => item.blockId === state.lastSelectedAnchorId);
+    const rangeSelect = event.shiftKey && anchorIndex >= 0;
+    if (!state.multiSelectMode && !event.ctrlKey && !event.metaKey && !rangeSelect) return false;
+    event.preventDefault();
+    setMultiSelectMode(true);
+    if (rangeSelect) {
+      const endIndex = state.visibleBlocks.findIndex((item) => item.blockId === block.blockId);
+      if (endIndex >= 0) {
+        const ids = state.visibleBlocks.slice(Math.min(anchorIndex, endIndex), Math.max(anchorIndex, endIndex) + 1)
+          .map((item) => item.blockId);
+        setSelectedBlockIds((current) => new Set([...current, ...ids]));
+      }
+    } else {
+      setSelectedBlockIds((current) => {
+        const next = new Set(current);
+        if (next.has(block.blockId)) next.delete(block.blockId);
+        else next.add(block.blockId);
+        return next;
+      });
+      setLastSelectedAnchorId(block.blockId);
+    }
+    return true;
+  }, []);
+  const removeSelectedBlock = useCallback((blockId: string) => {
+    setSelectedBlockIds((current) => {
+      const next = new Set(current);
+      next.delete(blockId);
+      return next;
+    });
+    setLastSelectedAnchorId((current) => current === blockId ? null : current);
+  }, []);
+  const selectedBlocks = useMemo(
+    () => visibleBlocks.filter((block) => selectedBlockIds.has(block.blockId)),
+    [selectedBlockIds, visibleBlocks],
+  );
+  const selectedOrderById = useMemo(
+    () => new Map(selectedBlocks.map((block, index) => [block.blockId, index + 1])),
+    [selectedBlocks],
+  );
+  const multiSelectPayload = useMemo(() => extractStructuredBlocksPayload({
+    visibleBlocks, selectedBlockIds, blockOverrides, translations, preferredSource: multiSelectSource,
+  }), [visibleBlocks, selectedBlockIds, blockOverrides, translations, multiSelectSource]);
+  const hasSelectedTranslations = selectedBlocks.some((block) => Boolean(translations[block.blockId]?.trim()));
   const diagnosticBlocks = useMemo(
     () => visibleBlocks.filter((block) => !isPageDecorationBlockType(block.type)).map((block) => {
       const override = blockOverrides[block.blockId] || block.textOverride;
@@ -363,6 +458,7 @@ function BlockViewer({
     [mineruPath, windowedVisibleBlocks],
   );
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const blockRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const heightMapRef = useRef<Record<string, number>>({});
@@ -396,6 +492,18 @@ function BlockViewer({
   const [aiRepairProgress, setAiRepairProgress] = useState({ completed: 0, total: 0 });
   const [aiRepairError, setAiRepairError] = useState('');
   const cancelAiRepairRef = useRef(false);
+  useEffect(() => {
+    if (!active || !multiSelectMode) return;
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || contextMenu || reparseTarget
+        || editsDialogOpen || aiRepairDialogOpen
+        || document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], dialog[open]')) return;
+      event.preventDefault();
+      exitMultiSelect();
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => window.removeEventListener('keydown', handleEscape);
+  }, [active, multiSelectMode, contextMenu, reparseTarget, editsDialogOpen, aiRepairDialogOpen, exitMultiSelect]);
 
   useEffect(() => {
     let disposed = false;
@@ -926,6 +1034,38 @@ function BlockViewer({
     }
 
     const entries: ContextMenuEntry[] = [];
+    const blockExcerpt = extractStructuredBlocksPayload({
+      visibleBlocks,
+      selectedBlockIds: [contextMenu.block.blockId],
+      blockOverrides,
+    }).toSelectedExcerpt();
+    if (onDistillBlocks) {
+      entries.push({
+        id: 'distill-block',
+        label: l('AI 提炼此块为摘录卡', 'AI distill this block to an excerpt card'),
+        icon: <Sparkles className="h-4 w-4" />,
+        disabled: !blockExcerpt.text.trim(),
+        onSelect: () => onDistillBlocks({ excerpt: blockExcerpt }),
+      });
+      if (activeExcerptCardTitle) entries.push({
+        id: 'distill-block-append',
+        label: l('AI 提炼并追加到当前摘录卡', 'AI distill and append to current excerpt card'),
+        icon: <FilePlus2 className="h-4 w-4" />,
+        disabled: !blockExcerpt.text.trim(),
+        onSelect: () => onDistillBlocks({ excerpt: blockExcerpt, appendToActiveCard: true }),
+      });
+    }
+    entries.push({
+      id: 'start-multi-select',
+      label: l('从此块开始多选提炼', 'Start selecting blocks here'),
+      icon: <CheckSquare className="h-4 w-4" />,
+      onSelect: () => {
+        setMultiSelectMode(true);
+        setSelectedBlockIds(new Set([contextMenu.block.blockId]));
+        setLastSelectedAnchorId(contextMenu.block.blockId);
+        setMultiSelectSource('original');
+      },
+    });
 
     const resolveContextMarkdown = (block: PositionedMineruBlock) => {
       const fromWindow = renderableBlocks
@@ -1063,6 +1203,9 @@ function BlockViewer({
     return entries;
   }, [
     blockOverrides,
+    visibleBlocks,
+    activeExcerptCardTitle,
+    onDistillBlocks,
     contextMenu,
     cropBlockIds,
     handleDeleteBlock,
@@ -1081,12 +1224,15 @@ function BlockViewer({
   ]);
 
   const emitSelectedText = () => {
-    if (!onTextSelect) {
+    if (!onTextSelect || selectionStateRef.current.multiSelectMode) {
       return;
     }
 
     window.requestAnimationFrame(() => {
-      const selection = getScopedSelectionPayload(containerRef.current);
+      if (selectionStateRef.current.multiSelectMode) return;
+      const selection = getScopedSelectionPayload(
+        contentRef.current, blockRefs.current, windowParamsRef.current.visibleBlocks,
+      );
 
       if (!selection) {
         lastSelectionRef.current = null;
@@ -1240,10 +1386,13 @@ function BlockViewer({
     }
 
     const isEventInsideContainer = (event: Event) => {
-      const container = containerRef.current;
+      const container = contentRef.current;
       const target = event.target;
 
-      return Boolean(container && target instanceof Node && container.contains(target));
+      return Boolean(container && target instanceof Node && container.contains(target)
+        && !(target instanceof Element && target.closest(
+          '[data-pq-selection-ignore="true"], button, input, textarea, [contenteditable="true"]',
+        )));
     };
 
     const handleSelectionStart = (event: MouseEvent | PointerEvent) => {
@@ -1272,7 +1421,7 @@ function BlockViewer({
     };
 
     const handleSelectionChange = () => {
-      const selectionInside = selectionBelongsToContainer(containerRef.current);
+      const selectionInside = selectionBelongsToContainer(contentRef.current);
 
       if (!selectionStartedInsideRef.current && !selectionInside) {
         return;
@@ -1308,12 +1457,10 @@ function BlockViewer({
   return (
     <div
       ref={containerRef}
-      className="flex h-full min-h-0 flex-col bg-[var(--pq-bg-primary)] text-[var(--pq-text)]"
-      onMouseUp={active ? () => scheduleSelectionCommit() : undefined}
-      onKeyUp={active ? () => scheduleSelectionCommit() : undefined}
+      className="relative flex h-full min-h-0 flex-col bg-[var(--pq-bg-primary)] text-[var(--pq-text)]"
     >
       {residualBlockIds.length > 0 && !diagnosticDismissed ? (
-        <div role="status" className="mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--pq-warning)_30%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs text-[var(--pq-warning)]">
+        <div data-pq-selection-ignore="true" role="status" className="select-none mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--pq-warning)_30%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs text-[var(--pq-warning)]">
           <div className="flex min-w-0 items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span className="leading-5">
@@ -1372,7 +1519,7 @@ function BlockViewer({
         </div>
       ) : null}
       {!hideToolbar ? (
-        <div className="sticky top-0 z-40 px-3 pt-1">
+        <div data-pq-selection-ignore="true" className="select-none sticky top-0 z-40 px-3 pt-1">
           <div className="pq-toolbar mx-auto flex h-9 w-fit max-w-full items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] px-2">
             <IconButton
               className="shrink-0"
@@ -1384,6 +1531,19 @@ function BlockViewer({
             >
               <Info className="h-4 w-4" strokeWidth={1.8} />
             </IconButton>
+
+            <Button
+              data-pq-selection-ignore="true"
+              size="sm"
+              variant="ghost"
+              aria-pressed={multiSelectMode}
+              title={l('多选块（Ctrl/Cmd 单击，Shift 连选）', 'Select blocks (Ctrl/Cmd click, Shift range)')}
+              className={cn('select-none shrink-0 px-2 text-[11px]', multiSelectMode && 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]')}
+              onClick={() => multiSelectMode ? exitMultiSelect() : setMultiSelectMode(true)}
+            >
+              <CheckSquare className="mr-1 h-3.5 w-3.5" />
+              {l('多选块', 'Select blocks')}
+            </Button>
 
             {editCount > 0 ? (
               <button
@@ -1479,7 +1639,19 @@ function BlockViewer({
         className={cn('min-h-0 flex-1 overflow-y-auto', compactMode ? 'px-6 py-6' : 'px-8 py-8')}
         onScroll={scheduleListWindowUpdate}
       >
-        <article className={cn('mx-auto max-w-[960px]', compactMode ? 'pb-12' : 'pb-16')}>
+        <article
+          ref={contentRef}
+          data-block-viewer-content
+          onCopy={handleMathAwareCopy}
+          onPointerDownCapture={(event) => {
+            const state = selectionStateRef.current;
+            if (event.shiftKey && state.lastSelectedAnchorId
+              && !(event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"]')) {
+              event.preventDefault();
+            }
+          }}
+          className={cn('mx-auto max-w-[960px]', selectedBlockIds.size ? 'pb-60' : compactMode ? 'pb-12' : 'pb-16')}
+        >
           <div
             style={{
               paddingTop: blockWindow.paddingStart,
@@ -1499,6 +1671,9 @@ function BlockViewer({
                   active={renderable.block.blockId === activeBlockId}
                   hovered={renderable.block.blockId === hoveredBlockId}
                   flashing={renderable.block.blockId === flashBlockId}
+                  multiSelectMode={multiSelectMode}
+                  selectedOrder={selectedOrderById.get(renderable.block.blockId) ?? null}
+                  onMultiSelectBlock={handleMultiSelectBlock}
                   scale={contentScale}
                   showBlockMeta={showBlockMeta}
                   compactMode={compactMode}
@@ -1515,18 +1690,33 @@ function BlockViewer({
               ))}
             </div>
           </div>
-
-          <div className="mt-8 flex justify-center">
-            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-1.5 text-xs text-[var(--pq-text-faint)] shadow-[var(--pq-shadow-soft)]">
-              <Sparkles className="h-3.5 w-3.5" strokeWidth={1.9} />
-              {l(
-                '左侧 PDF 与右侧结构块保持几何联动',
-                'The PDF on the left stays geometrically linked with the structured blocks on the right',
-              )}
-            </div>
-          </div>
         </article>
+        <div data-pq-selection-ignore="true" className="select-none mt-8 flex justify-center">
+          <div className="inline-flex items-center gap-2 rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-1.5 text-xs text-[var(--pq-text-faint)] shadow-[var(--pq-shadow-soft)]">
+            <Sparkles className="h-3.5 w-3.5" strokeWidth={1.9} />
+            {l(
+              '左侧 PDF 与右侧结构块保持几何联动',
+              'The PDF on the left stays geometrically linked with the structured blocks on the right',
+            )}
+          </div>
+        </div>
       </div>
+
+      {selectedBlocks.length > 0 ? (
+        <MultiBlockSelectionBar
+          payload={multiSelectPayload}
+          selectedBlocks={selectedBlocks}
+          source={multiSelectSource}
+          hasTranslations={hasSelectedTranslations}
+          activeExcerptCardTitle={activeExcerptCardTitle}
+          onSourceChange={setMultiSelectSource}
+          onRemove={removeSelectedBlock}
+          onExit={exitMultiSelect}
+          onDistill={onDistillBlocks}
+          onAddToNote={onAddBlocksToNote}
+          onAddToQa={onAddBlocksToQa}
+        />
+      ) : null}
 
       {contextMenu ? (
         <ContextMenu

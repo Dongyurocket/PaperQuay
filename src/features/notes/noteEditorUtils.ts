@@ -1,7 +1,7 @@
 import type { Editor, JSONContent } from '@tiptap/core';
 import type { Note, NoteAnchor, NotePageKind } from '../../types/notes';
 import type { UiLanguage } from '../../types/reader';
-import { collectText, noteContentToTiptap } from './notesTiptap.ts';
+import { collectText, normalizeAnchorPageLabel as normalizeStoredAnchorPageLabel, noteContentToTiptap } from './notesTiptap.ts';
 import { normalizeTagInput } from './noteUtils.ts';
 
 export interface NoteTemplate {
@@ -407,11 +407,7 @@ export function componentBlockNode(title = 'Component'): JSONContent {
 }
 
 export function normalizeAnchorPageLabel(value: string): string {
-  const normalized = value.replace(/\s+/g, ' ').trim();
-  const pageMatch = normalized.match(/\bP\s*(\d+)\b/i);
-
-  if (pageMatch) return `P${pageMatch[1]}`;
-  return normalized || '定位';
+  return normalizeStoredAnchorPageLabel(value);
 }
 
 export function normalizeAnchorSourceTitle(sourceTitle: string, sourceLabel: string): string {

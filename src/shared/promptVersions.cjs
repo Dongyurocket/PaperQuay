@@ -5,10 +5,10 @@
  * Bumping SUMMARY_PROMPT_VERSION invalidates stale overview caches cleanly.
  */
 const PROMPT_VERSIONS = Object.freeze({
-  qa: 'qa-prompt-v2',
+  qa: 'qa-prompt-v3',
   summary: 'summary-prompt-v6',
   translation: 'translation-prompt-v2',
-  noteDistill: 'note-distill-prompt-v2',
+  noteDistill: 'note-distill-prompt-v3',
   metadata: 'metadata-prompt-v2',
   blockReparse: 'block-reparse-v3',
   queryRewrite: 'query-rewrite-v1',

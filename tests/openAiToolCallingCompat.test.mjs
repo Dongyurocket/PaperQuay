@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
+const { messagesToChatCompletionsMessages: chat, messagesToResponseInput: responses,
+  mergeOpenAiStreamChunks: merge, pickToolCalls, readOpenAiStreamResponse,
+  shouldDowngradeToolCalling } = require('../electron/backend/utils.cjs');
+
+const call = { name: 'search', arguments: { q: 'test' } };
+const chatChunk = (tool) => ({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...tool }] } }] });
+const sse = (chunks) => new Response(chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join(''), { status: 200 });
+
+test('assistant tool calls preserve reasoning and extra content only on tool messages', () => {
+  const signature = { google: { thought_signature: 'abc' } };
+  const result = chat([{ role: 'assistant', content: '', reasoningContent: '  reasoning  ', extraContent: signature,
+    toolCalls: [{ ...call, extra_content: signature }] },
+    { role: 'assistant', content: 'history', reasoning_content: 'old', extraContent: signature },
+    { role: 'assistant', toolCalls: [call], reasoning_content: '' }]);
+  assert.equal(result[0].reasoning_content, '  reasoning  ');
+  assert.deepEqual(result[0].extra_content, signature);
+  assert.deepEqual(result[0].tool_calls[0].extra_content, signature);
+  assert.equal(result[0].tool_calls[0].id, 'call_synth_0');
+  assert.deepEqual(result[1], { role: 'assistant', content: 'history' });
+  assert.ok(!('reasoning_content' in result[2]));
+  assert.equal(chat([{ role: 'assistant', reasoning_content: 'reason', toolCalls: [call] }])[0].reasoning_content, 'reason');
+});
+
+test('chat fragments join names, ignore repeated full names, and preserve synthetic IDs across rounds', () => {
+  const merged = merge([chatChunk({ function: { name: 'sea', arguments: '{"q":' }, extra_content: { signature: 's' } }),
+    chatChunk({ function: { name: 'rch', arguments: '"test"}' } }),
+    chatChunk({ function: { name: 'search' } })], 'chat_completions');
+  const calls = pickToolCalls(merged);
+  assert.deepEqual(calls[0], { id: 'call_synth_0', type: 'function', name: 'search',
+    arguments: { q: 'test' }, rawArguments: '{"q":"test"}', extraContent: { signature: 's' } });
+  const next = chat([{ role: 'assistant', toolCalls: calls }, { role: 'tool', toolCallId: calls[0].id, content: 'ok' }]);
+  assert.equal(next[0].tool_calls[0].id, next[1].tool_call_id);
+  assert.deepEqual(next[0].tool_calls[0].extra_content, { signature: 's' });
+  assert.equal(pickToolCalls({ choices: [{ message: { function_call: { name: 'x', arguments: '{}' } } }] })[0].id, 'call_synth_0');
+  assert.equal(responses([{ role: 'assistant', toolCalls: [call] }]).input[0].call_id, 'call_synth_0');
+});
+
+test('responses streams retain reasoning items and merge only function calls', () => {
+  const reasoning = { type: 'reasoning', id: 'r1', summary: [], encrypted_content: 'encrypted' };
+  const func = { type: 'function_call', id: 'f1', call_id: 'c1', name: 'search', arguments: '' };
+  const chunks = [
+    { type: 'response.output_item.added', output_index: 0, item: { type: 'reasoning', id: 'r1' } },
+    { type: 'response.output_item.done', output_index: 0, item: reasoning },
+    { type: 'response.output_item.added', output_index: 1, item: func },
+    { type: 'response.function_call_arguments.delta', output_index: 1, item_id: 'f1', delta: '{"q":1}' },
+    { type: 'response.output_item.done', output_index: 1, item: { ...func, arguments: '{"q":1}' } },
+    { type: 'response.output_item.done', output_index: 2, item: { type: 'message', id: 'm1' } },
+  ];
+  const result = merge(chunks, 'responses');
+  assert.deepEqual(result.output, [reasoning, { ...func, arguments: '{"q":1}' }]);
+  const input = responses([{ role: 'assistant', content: 'text', rawReasoningItems: [reasoning, { type: 'message' }], toolCalls: pickToolCalls(result) }]).input;
+  assert.deepEqual(input.map((x) => x.type), ['reasoning', 'message', 'function_call']);
+  assert.deepEqual(input[0], reasoning);
+  const terminal = merge([...chunks, { type: 'response.completed', response: { output: [reasoning, { ...func, arguments: '{}' }] } }], 'responses');
+  assert.deepEqual(terminal.output, [reasoning, { ...func, arguments: '{}' }]);
+  assert.equal(merge([{ type: 'response.reasoning_summary_text.delta', delta: 'thinking' }], 'responses').output[0].summary[0].text, 'thinking');
+});
+
+test('stream callback receives tool deltas in both protocols', async () => {
+  const chatEvents = [chatChunk({ function: { name: 'search' } }), chatChunk({ function: { arguments: '{}' } })];
+  const seen = [];
+  await readOpenAiStreamResponse(sse(chatEvents), { apiMode: 'chat_completions' }, { onToolCallDelta: (delta, chunk) => seen.push([delta, chunk]) });
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0][0].function.name, 'search');
+  assert.deepEqual(seen[0][1], chatEvents[0]);
+  const responseEvents = [{ type: 'response.output_item.added', output_index: 0, item: { type: 'function_call', name: 'search', call_id: 'c' } },
+    { type: 'response.function_call_arguments.delta', output_index: 0, delta: '{}' }];
+  const responseSeen = [];
+  await readOpenAiStreamResponse(sse(responseEvents), { apiMode: 'responses' }, { onToolCallDelta: (delta) => responseSeen.push(delta) });
+  assert.equal(responseSeen.length, 2);
+  assert.equal(responseSeen[0].name, 'search');
+  assert.equal(responseSeen[1].delta, '{}');
+});
+
+test('tool capability downgrade excludes unrelated failures', () => {
+  for (const status of [400, 404, 422, 501]) {
+    assert.equal(shouldDowngradeToolCalling(status, 'tools is not supported'), true);
+    assert.equal(shouldDowngradeToolCalling(status, 'invalid tool_choice'), true);
+    for (const message of ['context_length_exceeded tool', 'maximum-context tool', 'max_tokens tool', 'insufficient_quota tool', 'model_not_found tool', 'invalid-model tool', 'api_key tool', 'rate-limit tool', 'balance tool']) {
+      assert.equal(shouldDowngradeToolCalling(status, message), false, message);
+    }
+  }
+  assert.equal(shouldDowngradeToolCalling(401, 'Unauthorized tool'), false);
+  assert.equal(shouldDowngradeToolCalling(429, 'rate limit tool'), false);
+  assert.equal(shouldDowngradeToolCalling(400, 'bad request'), false);
+});
+
+test('openAiChat returns unsuccessful streaming response with readable body', async () => {
+  const { openAiChat } = require('../electron/backend/utils.cjs');
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response('tools unsupported', { status: 400 });
+    const result = await openAiChat({ baseUrl: 'https://example.invalid/v1', model: 'model' }, [], { stream: true, maxRetries: 0 });
+    assert.equal(result.status, 400);
+    assert.equal(await result.text(), 'tools unsupported');
+  } finally {
+    globalThis.fetch = original;
+  }
+});

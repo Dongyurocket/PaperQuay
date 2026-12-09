@@ -40,5 +40,9 @@ export function noteAnchorDisplayText(value: string | null | undefined, l: Local
   if (text === '定位') return l('定位', 'Location');
   if (text === '引用') return l('引用', 'Reference');
   if (text === 'Reference') return l('引用', 'Reference');
+  const multiBlockMatch = text.match(/^(P\d+(?:–P\d+)?)\s*·\s*(\d+)\s*(?:块|blocks?)$/i);
+  if (multiBlockMatch) {
+    return l(`${multiBlockMatch[1]} · ${multiBlockMatch[2]}块`, `${multiBlockMatch[1]} · ${multiBlockMatch[2]} blocks`);
+  }
   return value ?? '';
 }

@@ -282,6 +282,8 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   localRagEnabled: true,
   localRagTopK: 6,
   qaQueryRewriteEnabled: true,
+  qaRetrievalMode: 'single',
+  qaMaxRounds: 4,
   ragSourceMode: 'hybrid',
   ragAutoIndexAfterParse: true,
   ragAutoRetryFailed: false,
@@ -351,6 +353,7 @@ export const DEFAULT_QA_PRESET: QaModelPreset = {
   apiMode: 'chat_completions',
   labelCustomized: false,
   supportsVision: false,
+  supportsTools: 'auto',
 };
 
 export const DEFAULT_SECRETS: ReaderSecrets = {
@@ -531,6 +534,10 @@ export function createQaPreset(partial?: Partial<QaModelPreset>): QaModelPreset 
         ? Math.max(256, Math.min(200_000, Math.trunc(partial.maxOutputTokens)))
         : undefined,
     supportsVision: partial?.supportsVision === true,
+    supportsTools:
+      partial?.supportsTools === 'on' || partial?.supportsTools === 'off'
+        ? partial.supportsTools
+        : 'auto',
   };
 }
 
@@ -957,6 +964,10 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
     localRagEnabled: merged.localRagEnabled !== false,
     localRagTopK: clampLocalRagTopK(merged.localRagTopK),
     qaQueryRewriteEnabled: merged.qaQueryRewriteEnabled !== false,
+    qaRetrievalMode: merged.qaRetrievalMode === 'adaptive' ? 'adaptive' : 'single',
+    qaMaxRounds: Number.isFinite(merged.qaMaxRounds)
+      ? Math.min(6, Math.max(2, Math.trunc(merged.qaMaxRounds)))
+      : DEFAULT_SETTINGS.qaMaxRounds,
     ragSourceMode: normalizeRagSourceMode(merged.ragSourceMode),
     ragAutoIndexAfterParse: merged.ragAutoIndexAfterParse !== false,
     ragAutoRetryFailed: merged.ragAutoRetryFailed === true,

@@ -2,9 +2,14 @@ import { invoke } from '../platform/electron/core';
 import { loadQaModelPreset } from './modelPresets';
 import { reparseBlockWithAi } from './blockReparse';
 
+export type NoteDistillMode = 'auto' | 'concise' | 'equation' | 'method' | 'result';
+export type NoteDistillKind = 'definition' | 'method' | 'equation' | 'result' | 'background' | 'synthesis';
+
 export interface NoteDistillResult {
   title: string;
   text: string;
+  kind?: string;
+  suggestedTags?: string[];
 }
 
 export interface NoteDistillReidentifyResult {
@@ -50,10 +55,23 @@ function errorDetail(error: unknown): string | undefined {
  * 返回可编辑的提炼正文；原文由调用方以锚点块保真留存。
  */
 export async function distillExcerpt(request: {
-  text: string;
+  text?: string;
   paperTitle?: string;
   pageLabel?: string;
   outputLanguage?: string;
+  blocks?: Array<{
+    index: number;
+    type: string;
+    page?: number;
+    text: string;
+  }>;
+  sectionPath?: string[];
+  distillMode?: NoteDistillMode;
+  userFocus?: string;
+  appendContext?: {
+    cardTitle?: string;
+    existingSummary?: string;
+  };
 }): Promise<NoteDistillResult> {
   const model = await loadQaModelPreset();
 
@@ -65,10 +83,15 @@ export async function distillExcerpt(request: {
     return await invoke<NoteDistillResult>('notes_distill_excerpt_openai_compatible', {
       options: {
         ...model,
-        text: request.text,
+        text: request.text ?? '',
         paperTitle: request.paperTitle ?? '',
         pageLabel: request.pageLabel ?? '',
         outputLanguage: request.outputLanguage ?? 'follow-excerpt',
+        blocks: request.blocks,
+        sectionPath: request.sectionPath,
+        distillMode: request.distillMode ?? 'auto',
+        userFocus: request.userFocus,
+        appendContext: request.appendContext,
       },
     });
   } catch (error) {

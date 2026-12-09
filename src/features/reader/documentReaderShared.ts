@@ -15,7 +15,7 @@ import type { LiteraturePaperTaskState } from '../../types/library';
 import type { AssistantSidebarCoreProps } from './AssistantSidebar';
 import { readLocalBinaryFile } from '../../services/desktop';
 import { bytesToDataUrl, decodeUtf8, formatFileSize, guessMimeTypeFromPath, isImagePath, isTextLikePath } from '../../utils/files';
-import { getFileNameFromPath, normalizeSelectionText as normalizeTextSelection } from '../../utils/text';
+import { getFileNameFromPath, normalizeSelectionText as normalizeTextSelection, normalizeStructuredSelectionText } from '../../utils/text';
 import { pickLocaleText } from './readerShared';
 export {
   appendUniqueLocalPath,
@@ -123,6 +123,10 @@ export function isEditableTarget(target: EventTarget | null): boolean {
 
 export function normalizeSelectedText(text: string): string {
   return normalizeTextSelection(text).slice(0, 2_000);
+}
+
+export function normalizeStructuredSelectedText(text: string, maxLength = 12_000): string {
+  return normalizeStructuredSelectionText(text, { maxLength });
 }
 
 export function formatQuoteMarkdown(text: string): string {

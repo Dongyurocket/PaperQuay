@@ -87,6 +87,12 @@ export interface AssistantSidebarCoreProps {
   qaModelPresets: QaModelPreset[];
   selectedQaPresetId: string;
   qaRagEnabled: boolean;
+  qaRetrievalMode: import('../../types/reader').QaRetrievalMode;
+  retrievalRound: number;
+  retrievalMaxRounds: number;
+  retrievalSteps: import('../../types/reader').QaRetrievalStep[];
+  retrievalCitations: DocumentChatCitation[];
+  retrievalTrace: import('../../types/reader').QaRetrievalTrace | null;
   qaScopeMode: ReaderQaScopeMode;
   qaScopePaperIds: string[];
   qaScopePaperOptions: QaScopePaperOption[];
@@ -106,6 +112,7 @@ export interface AssistantSidebarCoreProps {
   onQaStop?: () => void;
   onQaPresetChange: (presetId: string) => void;
   onQaRagEnabledChange: (value: boolean) => void;
+  onQaRetrievalModeChange: (value: import('../../types/reader').QaRetrievalMode | null) => void;
   onQaScopeChange: (mode: ReaderQaScopeMode, paperIds: string[]) => void;
   onQaAnswerRenderModeChange: (mode: DocumentChatRenderMode) => void;
   onQaReasoningEffortChange: (reasoningEffort: ModelReasoningEffort) => void;
@@ -198,6 +205,12 @@ function AssistantSidebar({
   qaModelPresets,
   selectedQaPresetId,
   qaRagEnabled,
+  qaRetrievalMode,
+  retrievalRound,
+  retrievalMaxRounds,
+  retrievalSteps,
+  retrievalCitations,
+  retrievalTrace,
   qaScopeMode,
   qaScopePaperIds,
   qaScopePaperOptions,
@@ -218,6 +231,7 @@ function AssistantSidebar({
   onQaStop,
   onQaPresetChange,
   onQaRagEnabledChange,
+  onQaRetrievalModeChange,
   onQaScopeChange,
   onQaAnswerRenderModeChange,
   onQaReasoningEffortChange,
@@ -338,6 +352,12 @@ function AssistantSidebar({
                 qaModelPresets={qaModelPresets}
                 selectedQaPresetId={selectedQaPresetId}
                 qaRagEnabled={qaRagEnabled}
+                qaRetrievalMode={qaRetrievalMode}
+                retrievalRound={retrievalRound}
+                retrievalMaxRounds={retrievalMaxRounds}
+                retrievalSteps={retrievalSteps}
+                retrievalCitations={retrievalCitations}
+                retrievalTrace={retrievalTrace}
                 qaScopeMode={qaScopeMode}
                 qaScopePaperIds={qaScopePaperIds}
                 qaScopePaperOptions={qaScopePaperOptions}
@@ -355,6 +375,7 @@ function AssistantSidebar({
                 onStop={onQaStop}
                 onQaPresetChange={onQaPresetChange}
                 onQaRagEnabledChange={onQaRagEnabledChange}
+                onQaRetrievalModeChange={onQaRetrievalModeChange}
                 onQaScopeChange={onQaScopeChange}
                 onQaAnswerRenderModeChange={onQaAnswerRenderModeChange}
                 onQaReasoningEffortChange={onQaReasoningEffortChange}

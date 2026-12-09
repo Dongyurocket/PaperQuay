@@ -82,11 +82,14 @@ function sourceLabelFromAnchorParagraph(node: JSONContent) {
   return text || '摘录';
 }
 
-function normalizeAnchorPageLabel(value: string) {
+export function normalizeAnchorPageLabel(value: string): string {
   const normalized = value.replace(/\s+/g, ' ').trim();
-  const pageMatch = normalized.match(/\bP\s*(\d+)\b/i);
+  const pageMatch = normalized.match(/\bP\s*(\d+)\b(?:\s*[–-]\s*P?\s*(\d+)\b)?(?:\s*·\s*(\d+)\s*(块|blocks?))?/i);
 
-  if (pageMatch) return `P${pageMatch[1]}`;
+  if (pageMatch) {
+    const unit = pageMatch[4] ? (/^b/i.test(pageMatch[4]) ? ' blocks' : '块') : '';
+    return `P${pageMatch[1]}${pageMatch[2] ? `–P${pageMatch[2]}` : ''}${pageMatch[3] ? ` · ${pageMatch[3]}${unit}` : ''}`;
+  }
   return normalized || '定位';
 }
 
@@ -122,6 +125,7 @@ function noteAnchorBlockFromLegacy(
 
   const anchor = note.anchors.find((item) => item.id === anchorId) ?? null;
   const label =
+    ((anchor?.blockIds?.length ?? 0) > 1 ? anchor?.label : '') ||
     String(anchorLink?.attrs?.label || '').trim() ||
     (anchor?.pdfLocation?.pageNumber ? `P${anchor.pdfLocation.pageNumber}` : '定位');
   const sourceLabel = sourceLabelFromAnchorParagraph(paragraph);
@@ -136,6 +140,8 @@ function noteAnchorBlockFromLegacy(
       sourceTitle: normalizeAnchorSourceTitle(anchor?.sourceTitle || '', sourceLabel),
       excerpt,
       aiEnhanced: anchor?.aiEnhanced === true,
+      ...(anchor?.blockIds ? { blockIds: [...anchor.blockIds] } : {}),
+      ...(anchor?.pageEndIndex !== undefined ? { pageEndIndex: anchor.pageEndIndex } : {}),
     },
   };
 }

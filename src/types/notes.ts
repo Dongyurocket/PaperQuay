@@ -49,7 +49,9 @@ export interface NoteAnchor {
   /** The immutable snapshot was produced by an explicit user-confirmed AI re-identification. */
   aiEnhanced?: boolean;
   blockId?: string | null;
+  blockIds?: string[];
   pageIndex?: number | null;
+  pageEndIndex?: number | null;
   pdfLocation?: NotePdfLocation;
   createdAt: number;
 }

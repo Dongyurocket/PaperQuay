@@ -1,9 +1,10 @@
-import type { ReactNode } from 'react';
+import { cloneElement, isValidElement, useEffect, useRef, type ReactNode, type Ref } from 'react';
 import katex from 'katex';
 
 import { createAcademicKatexOptions, preprocessLatexForKatex } from '../../utils/katexConfig';
 
 import { findTextMathSpans, isEscapedDelimiter } from '../../utils/safeHtml';
+import { handleMathAwareCopy } from '../blocks/blockSelectionSerializer';
 
 type MathTextProps = { value: string };
 
@@ -28,6 +29,25 @@ function renderMath(latex: string, displayMode: boolean, key: string): ReactNode
 }
 
 export function NoteMathText({ value }: MathTextProps) {
+  const contentStartRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const container = contentStartRef.current?.parentElement;
+    if (!container) return;
+    // Keep the fragment markup; copy may target the surrounding Tiptap editor.
+    const onCopy = (event: ClipboardEvent) => {
+      if (!event.clipboardData) return;
+      handleMathAwareCopy({
+        currentTarget: container,
+        target: event.target,
+        clipboardData: event.clipboardData,
+        defaultPrevented: event.defaultPrevented,
+        preventDefault: () => event.preventDefault(),
+      });
+    };
+    container.ownerDocument.addEventListener('copy', onCopy);
+    return () => container.ownerDocument.removeEventListener('copy', onCopy);
+  }, [value]);
+
   const nodes: ReactNode[] = [];
   let cursor = 0;
   let index = 0;
@@ -54,5 +74,8 @@ export function NoteMathText({ value }: MathTextProps) {
     }
   }
 
+  if (isValidElement<{ ref?: Ref<HTMLElement> }>(nodes[0])) {
+    nodes[0] = cloneElement(nodes[0], { ref: contentStartRef });
+  }
   return <>{nodes}</>;
 }

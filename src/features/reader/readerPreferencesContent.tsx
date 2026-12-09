@@ -2077,6 +2077,44 @@ export function ReaderPreferencesContent({
             />
 
             <SettingsRow
+              label={l('默认问答检索模式', 'Default QA Retrieval Mode')}
+              description={l(
+                '单轮使用一次 RAG 检索；多轮允许模型调用只读学术检索工具继续查证。',
+                'Single runs one RAG retrieval; Adaptive lets the model use read-only academic retrieval tools.',
+              )}
+            >
+              <SettingsOptionGroup
+                ariaLabel={l('默认问答检索模式', 'Default QA Retrieval Mode')}
+                value={settings.qaRetrievalMode}
+                options={[
+                  { value: 'single', label: l('单轮', 'Single') },
+                  { value: 'adaptive', label: l('多轮', 'Adaptive') },
+                ]}
+                onChange={(value) => onSettingChange('qaRetrievalMode', value as ReaderSettings['qaRetrievalMode'])}
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              layout="inline"
+              htmlFor="pq-pref-qa-max-rounds"
+              label={l('多轮最大轮数', 'Adaptive Max Rounds')}
+              description={l('范围 2–6，默认 4。', 'Range 2–6; default 4.')}
+              controlClassName="sm:w-40"
+            >
+              <input
+                id="pq-pref-qa-max-rounds"
+                type="range"
+                min={2}
+                max={6}
+                step={1}
+                value={settings.qaMaxRounds}
+                onChange={(event) => onSettingChange('qaMaxRounds', Number(event.target.value))}
+                className="w-full accent-[var(--pq-accent)]"
+              />
+              <span className="w-6 text-right text-sm font-medium text-[var(--pq-text)]">{settings.qaMaxRounds}</span>
+            </SettingsRow>
+
+            <SettingsRow
               label={l('检索来源模式', 'Retrieval Source Mode')}
               description={l(
                 '决定本地 RAG 建立与检索向量片段时优先使用的文档内容源。',

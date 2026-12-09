@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
 
 import {
   buildPendingNoteAnchorInsert,
@@ -18,6 +20,9 @@ import {
 } from '../src/features/reader/documentReaderNotes.ts';
 import type { Note, NoteAnchor } from '../src/types/notes.ts';
 import type { SelectedExcerpt } from '../src/types/reader.ts';
+import { createNoteAnchorFromSelection, noteAnchorBlockFromAnchor } from '../src/features/notes/noteUtils.ts';
+import { normalizeAnchorPageLabel } from '../src/features/notes/noteEditorUtils.ts';
+import { collectText, noteContentToTiptap } from '../src/features/notes/notesTiptap.ts';
 
 function note(overrides: Partial<Note> = {}): Note {
   return {
@@ -48,6 +53,122 @@ function anchor(overrides: Partial<NoteAnchor> = {}): NoteAnchor {
     ...overrides,
   };
 }
+
+test('multi-block anchors retain full provenance and jump to the first block', () => {
+  const excerpt: SelectedExcerpt = {
+    text: 'Context\n\n$$\nx=1\n$$\n\nExplanation\n\nTable',
+    source: 'blocks', createdAt: 1,
+    blockId: 'stale-clicked-last',
+    blockIds: ['a', 'b', 'c', 'd'],
+    pageRange: { startPage: 3, endPage: 4 },
+    pdfLocation: { pageNumber: 3, bbox: [10, 20, 30, 40] },
+  };
+  const result = createNoteAnchorFromSelection(excerpt, 'paper-1', 'Source');
+  assert.equal(result.blockId, 'a');
+  assert.deepEqual(result.blockIds, ['a', 'b', 'c', 'd']);
+  assert.equal(result.pageIndex, 2);
+  assert.equal(result.pageEndIndex, 3);
+  assert.equal(result.label, 'P3–P4 · 4块');
+  const node = noteAnchorBlockFromAnchor(result);
+  assert.equal(node.attrs?.label, 'P3–P4 · 4块');
+  assert.deepEqual(node.attrs?.blockIds, ['a', 'b', 'c', 'd']);
+  assert.equal(node.attrs?.pageEndIndex, 3);
+  assert.match(collectText({ type: 'doc', content: [node] }), /P3–P4 · 4块/);
+  const detail = buildNoteAnchorJumpDetail(note(), result);
+  const target = resolveNoteAnchorJumpTarget(detail, [
+    { blockId: 'd', pageIndex: 3 }, { blockId: 'a', pageIndex: 2 },
+  ]);
+  assert.equal(target.block?.blockId, 'a');
+  assert.equal(target.pageIndex, 2);
+  assert.equal(buildNoteAnchorPdfHighlightTarget(detail)?.pageIndex, 2);
+});
+
+test('same-page multi-block labels and both normalizers keep range and block count', () => {
+  const result = createNoteAnchorFromSelection({
+    text: 'three blocks', source: 'blocks', createdAt: 1,
+    blockIds: ['a', 'b', 'c'], pageRange: { startPage: 3, endPage: 3 },
+  });
+  assert.equal(result.label, 'P3 · 3块');
+  assert.equal(result.pageIndex, 2);
+  assert.equal(result.pageEndIndex, 2);
+  for (const label of ['P3–P4 · 4块', 'P3 · 3块', 'P3–P4', 'P3']) {
+    assert.equal(normalizeAnchorPageLabel(label), label);
+    assert.match(collectText({ type: 'noteAnchorBlock', attrs: { label } }), new RegExp(label));
+  }
+  assert.equal(normalizeAnchorPageLabel(' PDF P 3 - P 4 · 4 块 '), 'P3–P4 · 4块');
+});
+
+test('legacy single-block anchors retain P3 with optional multi-block fields absent', () => {
+  const result = createNoteAnchorFromSelection({
+    text: 'legacy', source: 'pdf', blockId: 'single', createdAt: 1,
+    pdfLocation: { pageNumber: 3 },
+  });
+  assert.equal(result.label, 'P3');
+  assert.equal(result.pageIndex, 2);
+  assert.equal(result.blockId, 'single');
+  assert.equal(result.blockIds, undefined);
+  assert.equal(result.pageEndIndex, undefined);
+  assert.equal(noteAnchorBlockFromAnchor(result).attrs?.label, 'P3');
+});
+
+test('legacy anchor upgrade preserves aggregate labels, block IDs and last page', () => {
+  const sourceAnchor = anchor({
+    blockId: 'a', blockIds: ['a', 'b'], pageIndex: 2, pageEndIndex: 3,
+    label: 'P3–P4 · 2块',
+  });
+  const content = noteContentToTiptap(note({
+    anchors: [sourceAnchor],
+    contentJson: { type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'noteAnchorLink', attrs: { anchorId: sourceAnchor.id, label: 'P3' } }] },
+      { type: 'blockquote', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'original' }] }] },
+    ] },
+  }));
+  const upgraded = content.content?.find((node) => node.type === 'noteAnchorBlock');
+  assert.equal(upgraded?.attrs?.label, 'P3–P4 · 2块');
+  assert.deepEqual(upgraded?.attrs?.blockIds, ['a', 'b']);
+  assert.equal(upgraded?.attrs?.pageEndIndex, 3);
+});
+
+test('QA override inserts complete structured Markdown and page range, opens chat and leaves prior selection intact', () => {
+  const url = new URL('../src/features/reader/hooks/useReaderAnnotations.ts', import.meta.url);
+  const source = ts.createSourceFile(url.pathname, readFileSync(url, 'utf8'), ts.ScriptTarget.Latest, true);
+  const hook = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'useReaderAnnotations');
+  assert.ok(hook);
+  const code = ts.transpileModule(
+    hook.getText(source).replace(/^export /, '') + '\nreturn useReaderAnnotations;',
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
+  ).outputText;
+  const getHandlers = new Function('useCallback', code)((callback: unknown) => callback);
+  let qaInput = 'Existing question';
+  let activePanel = 'notes';
+  let focusCount = 0;
+  const previous: SelectedExcerpt = { text: 'Previous text selection', source: 'pdf', createdAt: 1 };
+  const state = {
+    selectedExcerpt: previous,
+    assistantDetached: true,
+    settings: { enableSelectionTranslation: false },
+    lRef: { current: (zh: string) => zh },
+    setQaInput: (update: (current: string) => string) => { qaInput = update(qaInput); },
+    setAssistantActivePanel: (panel: string) => { activePanel = panel; },
+    bumpChatFocusSignal: () => { focusCount += 1; },
+    setStatusMessage() {},
+  };
+  const handlers = getHandlers(state, { blockById: new Map() }, {});
+  const text = 'Structured paragraph. '.repeat(130) + '\n\n$$\n\\theta = \\frac{x}{y}\n$$\n\n| x |\n| --- |\n| 2 |';
+  handlers.handleAppendSelectedExcerptToQa({
+    text, source: 'blocks', createdAt: 2, blockId: 'a', blockIds: ['a', 'b'],
+    pageRange: { startPage: 3, endPage: 4 },
+  });
+  assert.match(qaInput, /^Existing question\n\n/);
+  assert.match(qaInput, /第 3–4 页/);
+  assert.match(qaInput, /a, b/);
+  assert.ok(qaInput.includes(text));
+  assert.equal(activePanel, 'chat');
+  assert.equal(focusCount, 1);
+  assert.equal(state.selectedExcerpt, previous);
+  handlers.handleAppendSelectedExcerptToQa();
+  assert.match(qaInput, /Previous text selection/);
+});
 
 test('buildReaderNotesEditorSourceId namespaces source ids by tab', () => {
   assert.equal(

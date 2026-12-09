@@ -2,6 +2,11 @@
 @tailwind components;
 @tailwind utilities;
 
+[data-pq-selection-ignore="true"] {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 :root {
   color-scheme: light;
   --pq-bg-primary: #fafaf9;

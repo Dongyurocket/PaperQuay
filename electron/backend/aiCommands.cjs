@@ -1,3 +1,4 @@
+const { runAdaptiveQaLoop } = require('./qaAgenticLoop.cjs');
 const { stripUnclosedThinkTags } = require('../../src/shared/blockReparseSanitizer.cjs');
 const crypto = require('node:crypto');
 const {
@@ -641,17 +642,66 @@ function createAiCommands(context) {
 
     async notes_distill_excerpt_openai_compatible({ options }) {
       const text = notePolishText(options?.text);
-      if (!text) {
+      const blocks = Array.isArray(options?.blocks)
+        ? options.blocks
+          .filter((block) => block && typeof block === 'object')
+          .map((block, position) => ({
+            index: Number.isFinite(block.index) ? Math.trunc(block.index) : position + 1,
+            type: typeof block.type === 'string' ? block.type.trim().slice(0, 40) : '',
+            page: Number.isFinite(block.page) ? block.page : undefined,
+            text: notePolishText(block.text),
+          }))
+          .filter((block) => block.text)
+        : [];
+      if (!text && blocks.length === 0) {
         throw new Error('请先在 PDF 中选中需要提炼的内容。');
       }
+      const sectionPath = Array.isArray(options?.sectionPath)
+        ? options.sectionPath
+          .filter((item) => typeof item === 'string')
+          .map((item) => item.trim().slice(0, 160))
+          .filter(Boolean)
+          .slice(0, 12)
+        : [];
+      const distillMode = ['auto', 'concise', 'equation', 'method', 'result'].includes(options?.distillMode)
+        ? options.distillMode
+        : 'auto';
+      const userFocus = typeof options?.userFocus === 'string'
+        ? options.userFocus.trim().slice(0, 400)
+        : '';
+      const appendContext = options?.appendContext && typeof options.appendContext === 'object'
+        ? {
+          cardTitle: typeof options.appendContext.cardTitle === 'string'
+            ? options.appendContext.cardTitle.trim().slice(0, 200)
+            : '',
+          existingSummary: typeof options.appendContext.existingSummary === 'string'
+            ? options.appendContext.existingSummary.trim().slice(0, 6_000)
+            : '',
+        }
+        : null;
+      const excerpt = text || blocks.map((block) => block.text).join('\n\n');
       const data = await openAiChat(options, [
-        { role: 'system', content: buildNoteDistillPrompt({ outputLanguage: options?.outputLanguage }) },
+        {
+          role: 'system',
+          content: buildNoteDistillPrompt({
+            outputLanguage: options?.outputLanguage,
+            distillMode,
+            hasSectionPath: sectionPath.length > 0,
+            isMultiBlock: blocks.length > 1,
+            isAppend: Boolean(appendContext),
+          }),
+        },
         {
           role: 'user',
           content: JSON.stringify({
             paperTitle: typeof options?.paperTitle === 'string' ? options.paperTitle.trim().slice(0, 300) : '',
             pageLabel: typeof options?.pageLabel === 'string' ? options.pageLabel.trim().slice(0, 30) : '',
-            excerpt: text,
+            sectionPath,
+            distillMode,
+            userFocus,
+            appendContext,
+            blocks,
+            excerpt,
           }),
         },
       ], { responseFormat: { type: 'json_object' }, temperature: 0.2, timeoutMs: 120_000 });
@@ -681,6 +731,11 @@ function createAiCommands(context) {
       activeQaControllers.get(key)?.abort();
       activeQaControllers.set(key, controller);
       try {
+        if (options?.adaptiveRetrieval?.enabled === true) {
+          const result = await runAdaptiveQaLoop({ options, context, signal: controller.signal,
+            streamEvent: (payload) => safeSend({ requestId, ...payload }) });
+          return result;
+        }
         const response = await openAiChat(options, qaMessages(options), {
           stream: true,
           signal: controller.signal,

@@ -69,6 +69,9 @@ electron/backend/noteHybridSearch.cjs
 electron/backend/noteSearch.cjs
 electron/backend/noteVault.cjs
 electron/backend/pathPolicy.cjs
+electron/backend/qaAgenticLoop.cjs
+electron/backend/qaEvidenceRegistry.cjs
+electron/backend/qaRetrievalToolbox.cjs
 electron/backend/rag/indexing.cjs
 electron/backend/rag/runs.cjs
 electron/backend/ragStore.cjs
@@ -125,6 +128,12 @@ tests/mcpClientLaunch.test.mjs
 tests/mineruCacheSharing.test.mjs
 tests/noteRetrievalBenchmark.test.mjs
 tests/retainPdfIntegration.test.mjs
+tests/jsonHelpers.test.mjs
+tests/noteDistillPrompt.test.mjs
+tests/openAiToolCallingCompat.test.mjs
+tests/qaAgenticLoop.test.mjs
+tests/qaEvidenceRegistry.test.mjs
+tests/qaRetrievalToolbox.test.mjs
 tests/secretStorage.test.mjs
 ```
 

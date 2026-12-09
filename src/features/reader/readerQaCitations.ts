@@ -4,6 +4,24 @@ export function buildCitationHref(label: string): string {
   return `#cite-${label}`;
 }
 
+export function selectCitationCapsules<T extends Pick<DocumentChatCitation, 'label'>>(
+  citations: T[],
+  answerText: string,
+): { visible: T[]; hiddenCount: number } {
+  const referenced = citations.filter(({ label }) =>
+    answerText.includes(`[S${label}]`) || answerText.includes(`[${label}]`),
+  );
+  const unreferenced = citations.filter(({ label }) =>
+    !answerText.includes(`[S${label}]`) && !answerText.includes(`[${label}]`),
+  );
+  if (citations.length <= 12) return { visible: citations, hiddenCount: 0 };
+  const unreferencedVisibleCount = Math.max(0, 12 - referenced.length);
+  return {
+    visible: [...referenced, ...unreferenced.slice(0, unreferencedVisibleCount)],
+    hiddenCount: Math.max(0, unreferenced.length - unreferencedVisibleCount),
+  };
+}
+
 /**
  * Splits Markdown into protected segments (fenced code, inline code, display/inline LaTeX)
  * and plain prose segments so citation injection never corrupts code or math like `$a[1]$` or `arr[1]`.

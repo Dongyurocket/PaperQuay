@@ -31,6 +31,8 @@ const RAG_WORKER_METHODS = [
   'replaceWithSnapshot',
   'reportFailure',
   'retrieveDocumentChunks',
+  'retrieveKeywordChunks',
+  'readDocumentPages',
   'retrieveNoteVectors',
   'removeNoteIndex',
   'removeDocumentIndex',

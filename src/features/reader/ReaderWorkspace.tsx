@@ -142,6 +142,9 @@ interface ReaderWorkspaceProps {
   onBlockClick: (block: PositionedMineruBlock) => void;
   onAddBlockToNote: (block: PositionedMineruBlock, selection: TextSelectionPayload) => void;
   onAskBlockInQa?: (block: PositionedMineruBlock) => void;
+  onDistillBlocks?: (options: { excerpt: SelectedExcerpt; appendToActiveCard?: boolean }) => void;
+  onAddBlocksToNote?: (excerpt: SelectedExcerpt) => void;
+  onAddBlocksToQa?: (excerpt: SelectedExcerpt) => void;
   onRetranslateBlock: (block: PositionedMineruBlock) => void;
   onTranslationDisplayModeChange: (mode: TranslationDisplayMode) => void;
   onReaderFontFamilyChange?: (fontFamily: ReaderFontFamily) => void;
@@ -179,6 +182,12 @@ interface ReaderWorkspaceProps {
   qaModelPresets: QaModelPreset[];
   selectedQaPresetId: string;
   qaRagEnabled: boolean;
+  qaRetrievalMode: import('../../types/reader').QaRetrievalMode;
+  retrievalRound: number;
+  retrievalMaxRounds: number;
+  retrievalSteps: import('../../types/reader').QaRetrievalStep[];
+  retrievalCitations: DocumentChatCitation[];
+  retrievalTrace: import('../../types/reader').QaRetrievalTrace | null;
   qaScopeMode: ReaderQaScopeMode;
   qaScopePaperIds: string[];
   qaScopePaperOptions: QaScopePaperOption[];
@@ -195,6 +204,7 @@ interface ReaderWorkspaceProps {
   onQaStop?: () => void;
   onQaPresetChange: (presetId: string) => void;
   onQaRagEnabledChange: (value: boolean) => void;
+  onQaRetrievalModeChange: (value: import('../../types/reader').QaRetrievalMode | null) => void;
   onQaScopeChange: (mode: ReaderQaScopeMode, paperIds: string[]) => void;
   onQaAnswerRenderModeChange: (mode: DocumentChatRenderMode) => void;
   onQaReasoningEffortChange: (reasoningEffort: ModelReasoningEffort) => void;
@@ -642,6 +652,10 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   onBlockClick={onBlockClick}
                   onAddBlockToNote={onAddBlockToNote}
                   onAskBlockInQa={onAskBlockInQa}
+                  activeExcerptCardTitle={activeExcerptCardTitle}
+                  onDistillBlocks={props.onDistillBlocks}
+                  onAddBlocksToNote={props.onAddBlocksToNote}
+                  onAddBlocksToQa={props.onAddBlocksToQa}
                   onRetranslateBlock={onRetranslateBlock}
                   blockReparse={props.blockReparse}
                   onBlockReparseApplied={props.onBlockReparseApplied}
@@ -808,6 +822,12 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     qaModelPresets: props.qaModelPresets,
     selectedQaPresetId: props.selectedQaPresetId,
     qaRagEnabled: props.qaRagEnabled,
+    qaRetrievalMode: props.qaRetrievalMode,
+    retrievalRound: props.retrievalRound,
+    retrievalMaxRounds: props.retrievalMaxRounds,
+    retrievalSteps: props.retrievalSteps,
+    retrievalCitations: props.retrievalCitations,
+    retrievalTrace: props.retrievalTrace,
     qaScopeMode: props.qaScopeMode,
     qaScopePaperIds: props.qaScopePaperIds,
     qaScopePaperOptions: props.qaScopePaperOptions,
@@ -824,6 +844,7 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     onStop: props.onQaStop,
     onQaPresetChange: props.onQaPresetChange,
     onQaRagEnabledChange: props.onQaRagEnabledChange,
+    onQaRetrievalModeChange: props.onQaRetrievalModeChange,
     onQaScopeChange: props.onQaScopeChange,
     onQaAnswerRenderModeChange: props.onQaAnswerRenderModeChange,
     onQaReasoningEffortChange: props.onQaReasoningEffortChange,

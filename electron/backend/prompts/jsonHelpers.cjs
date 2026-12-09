@@ -10,6 +10,53 @@ const LATEX_ESCAPE_COMMANDS = {
   t: /^(?:theta|Theta|tau|times|tilde|text|textbf|textit|textrm|texttt|mathrm|tan|tanh|to|top|triangle|triangledown|triangleright|triangleleft|tag|tfrac|tiny|toprule|textstyle)(?![a-zA-Z])/,
 };
 
+// JSON.parse turns an unescaped \t or \r into a control character before the
+// parsed value reaches the normal LaTeX repair path. These suffixes describe
+// the command after the first character has been consumed as the JSON escape.
+const CONTROL_CHAR_LATEX_SUFFIXES = {
+  t: /^(?:heta|Theta|au|imes|ilde|ext(?:bf|it|rm|tt|style)?|frac|riangle(?:down|left|right)?|oprule|iny|an|anh|o|op|ag)(?![a-zA-Z])/,
+  r: /^(?:ho|ightarrow|ight|angle|ceil|floor|harpoonup|harpoondown|ightharpoonup|ightharpoondown|m|ef|eal|e)(?![a-zA-Z])/,
+};
+
+const SHORT_CONTROL_CHAR_LATEX_SUFFIXES = new Set(['an', 'anh', 'o', 'op', 'ag', 'm', 'ef', 'eal', 'e']);
+
+function isInsideDollarMath(value, index) {
+  let inMath = false;
+  let escaped = false;
+  for (let cursor = 0; cursor < index; cursor += 1) {
+    const character = value[cursor];
+    if (character === '\\' && !escaped) {
+      escaped = true;
+      continue;
+    }
+    if (character === '$' && !escaped) {
+      inMath = !inMath;
+      while (cursor + 1 < index && value[cursor + 1] === '$') cursor += 1;
+    }
+    escaped = false;
+  }
+  return inMath;
+}
+
+function matchesControlCharLatexSuffix(value, index, code) {
+  const suffixPattern = code === 0x09
+    ? CONTROL_CHAR_LATEX_SUFFIXES.t
+    : CONTROL_CHAR_LATEX_SUFFIXES.r;
+  const match = suffixPattern.exec(value.slice(index + 1));
+  if (!match) return false;
+
+  const suffix = match[0];
+  // Control characters from \t/\r are also common in prose. Require math
+  // context for every t/r suffix so a normal tab before the word "text" is
+  // never rewritten as a LaTeX command.
+  if (!SHORT_CONTROL_CHAR_LATEX_SUFFIXES.has(suffix) && isInsideDollarMath(value, index)) {
+    return true;
+  }
+  return isInsideDollarMath(value, index) ||
+    value[index - 1] === '$' ||
+    value[index + suffix.length + 1] === '$';
+}
+
 /**
  * Repairs unescaped single LaTeX backslashes inside JSON string literals.
  * Preserves valid JSON escapes (\\", \\\\, \\/, \\uXXXX, and prose \\n/\\r/\\t).
@@ -85,7 +132,8 @@ function repairJsonLatexBackslashes(raw) {
 
 function hasControlCharLatexCorruption(value) {
   if (typeof value === 'string') {
-    // \x08 (\b) or \x0c (\f) followed by letters almost always came from unescaped \beta/\bar/\frac
+    // \x08 (\b) or \x0c (\f) followed by letters almost always came from
+    // unescaped \beta/\bar/\frac.
     for (let i = 0; i < value.length - 1; i += 1) {
       const code = value.charCodeAt(i);
       if (code === 0x08 || code === 0x0c) {
@@ -93,6 +141,14 @@ function hasControlCharLatexCorruption(value) {
         if ((nextCode >= 65 && nextCode <= 90) || (nextCode >= 97 && nextCode <= 122)) {
           return true;
         }
+      }
+
+      // Exclude a normal CRLF pair. A lone \r followed by a known LaTeX
+      // suffix is the JSON.parse form of an unescaped \rho/\right/etc.
+      if ((code === 0x09 || code === 0x0d) &&
+          !(code === 0x0d && value.charCodeAt(i + 1) === 0x0a) &&
+          matchesControlCharLatexSuffix(value, i, code)) {
+        return true;
       }
     }
     return false;
@@ -190,6 +246,7 @@ function appendAdditionalInstructions(basePrompt, additionalInstructions, maxLen
 module.exports = {
   appendAdditionalInstructions,
   extractJsonCandidates,
+  hasControlCharLatexCorruption,
   parseJsonObjectTolerant,
   repairJsonLatexBackslashes,
 };

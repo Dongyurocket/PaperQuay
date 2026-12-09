@@ -44,6 +44,7 @@ import { isValidBBox } from '../../utils/bbox';
 import { usePdfBlockCrop } from '../pdf/pdfBlockCrop';
 import { cn } from '../../utils/cn';
 import { Dialog } from '../../ui/dialog';
+import { IconButton } from '../../ui/button';
 import {
   createRehypeKatexOptions,
   remarkPreprocessKatex,
@@ -203,7 +204,9 @@ function EquationContentComponent({
       return;
     }
 
-    void navigator.clipboard.writeText(contentToCopy).then(() => {
+    void navigator.clipboard.writeText(
+      event.altKey ? contentToCopy : `$$\n${contentToCopy}\n$$`,
+    ).then(() => {
       setCopiedLatex(true);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -226,7 +229,7 @@ function EquationContentComponent({
   if (!renderedEquation.html) {
     return (
       <div className="my-1 overflow-x-auto rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3.5 py-3 text-[var(--pq-danger)] ">
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div data-pq-selection-ignore="true" className="select-none mb-2 flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-[0.16em]">
             {l('公式解析失败', 'Formula parse failed')}
           </span>
@@ -260,10 +263,10 @@ function EquationContentComponent({
             ) : null}
           </div>
         </div>
-        <pre className="whitespace-pre-wrap text-xs leading-relaxed">
+        <pre data-pq-math="display" data-pq-latex={normalizedLatex} className="whitespace-pre-wrap text-xs leading-relaxed">
           {normalizedLatex || latex}
         </pre>
-        <div className="mt-2 text-xs opacity-80">{renderedEquation.error}</div>
+        <div data-pq-selection-ignore="true" className="select-none mt-2 text-xs opacity-80">{renderedEquation.error}</div>
 
         {showInlineCrop && hasValidBBox && block && pdfSource ? (
           <div className="mt-3">
@@ -284,6 +287,8 @@ function EquationContentComponent({
       <div className="group/eq relative rounded-xl bg-[var(--pq-surface-2)]">
         <div
           ref={scrollContainerRef}
+          data-pq-math="display"
+          data-pq-latex={normalizedLatex}
           className="overflow-x-auto overflow-y-hidden rounded-xl px-3.5 py-2.5 text-[var(--pq-text)] [&_.katex-display]:my-0 [&_.katex]:text-[var(--pq-text)]"
           style={{ fontSize: `${15 * scale}px` }}
           dangerouslySetInnerHTML={{ __html: renderedEquation.html }}
@@ -293,14 +298,15 @@ function EquationContentComponent({
         ) : null}
         <button
           type="button"
+          data-pq-selection-ignore="true"
           onClick={handleCopyLatex}
           className={cn(
-            'absolute bottom-1.5 right-2 z-10 inline-flex items-center gap-1 rounded-md border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm transition-opacity duration-150 hover:text-[var(--pq-text)]',
+            'select-none absolute bottom-1.5 right-2 z-10 inline-flex items-center gap-1 rounded-md border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm transition-opacity duration-150 hover:text-[var(--pq-text)]',
             copiedLatex
               ? 'opacity-100 text-[var(--pq-success)]'
               : 'opacity-0 pointer-events-none group-hover/eq:opacity-100 group-hover/eq:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto',
           )}
-          title={l('复制公式 LaTeX 源码', 'Copy formula LaTeX source')}
+          title={l('复制带 $$ 的 LaTeX；按住 Alt 点击复制裸源码', 'Copy LaTeX with $$; Alt-click to copy raw source')}
           aria-label={l('复制 LaTeX', 'Copy LaTeX')}
         >
           {copiedLatex ? (
@@ -317,7 +323,7 @@ function EquationContentComponent({
         </button>
       </div>
       {renderedEquation.degraded ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-warning)]">
+        <div data-pq-selection-ignore="true" className="select-none flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-warning)]">
           <div className="flex min-w-0 items-center gap-1.5" title={renderedEquation.error}>
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
@@ -605,14 +611,16 @@ function AssetFigure({
               }}
               className="max-h-[420px] w-full cursor-grab object-contain active:cursor-grabbing" />
             <button type="button" onClick={event => { event.stopPropagation(); setPreviewOpen(true); }}
-              className="absolute right-3 top-3 inline-flex items-center rounded-full bg-[var(--pq-overlay-strong)] px-2.5 py-1 text-xs text-[var(--pq-accent-button-text)] opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus:opacity-100">
+              data-pq-selection-ignore="true"
+              className="select-none absolute right-3 top-3 inline-flex items-center rounded-full bg-[var(--pq-overlay-strong)] px-2.5 py-1 text-xs text-[var(--pq-accent-button-text)] opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus:opacity-100">
               <Expand className="mr-1.5 h-3.5 w-3.5" strokeWidth={1.9} />
               {l('放大', 'Zoom')}
             </button>
           </div>
         ) : (
           <div
-            className="flex flex-col items-center justify-center gap-3 bg-[var(--pq-surface-2)] px-4 text-[var(--pq-text-muted)]"
+            data-pq-selection-ignore="true"
+            className="select-none flex flex-col items-center justify-center gap-3 bg-[var(--pq-surface-2)] px-4 text-[var(--pq-text-muted)]"
             style={{ minHeight: `${180 * scale}px` }}
           >
             <span className="inline-flex h-14 w-14 items-center justify-center rounded-full bg-[var(--pq-surface-2)] text-[var(--pq-text-faint)] shadow-sm">
@@ -738,13 +746,14 @@ function TableContentComponent({
               />
             </div>
           ) : (
-            <span className="text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
+            <span data-pq-selection-ignore="true" className="select-none text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">
               {l('表格', 'Table')}
             </span>
           )}
           {hasActiveRenderedTable && hasSnapshotAsset ? (
             <div
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5 text-[11px]"
+              data-pq-selection-ignore="true"
+              className="select-none inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5 text-[11px]"
               onClick={(event) => event.stopPropagation()}
             >
               <button
@@ -883,7 +892,7 @@ function TableContentComponent({
 
           {showBilingual && translatedText ? (
             <div className="rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 ">
-              <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--pq-accent)]">
+              <div data-pq-selection-ignore="true" className="select-none mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--pq-accent)]">
                 <Languages className="h-3.5 w-3.5" strokeWidth={1.9} />
                 {l('译文', 'Translation')}
               </div>
@@ -1030,7 +1039,7 @@ function ImageContentComponent({
 
       {showBilingual && translatedText ? (
         <div className="rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 ">
-          <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--pq-accent)]">
+          <div data-pq-selection-ignore="true" className="select-none mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--pq-accent)]">
             <Languages className="h-3.5 w-3.5" strokeWidth={1.9} />
             {l('译文', 'Translation')}
           </div>
@@ -1068,7 +1077,7 @@ function BlockPdfCropViewer({
 
   return (
     <div className="my-2 rounded-2xl border border-[color-mix(in_srgb,var(--pq-accent)_40%,transparent)] bg-[var(--pq-surface-1)] p-3.5 shadow-sm">
-      <div className="mb-2.5 flex items-center justify-between text-xs text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
+      <div data-pq-selection-ignore="true" className="select-none mb-2.5 flex items-center justify-between text-xs text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
         <div className="flex items-center gap-1.5 font-medium text-[var(--pq-accent)] ">
           <Scan className="h-4 w-4" />
           <span>{l('原版 PDF 切片', 'Original PDF Crop')}</span>
@@ -1107,14 +1116,14 @@ function BlockPdfCropViewer({
       </div>
 
       {loading ? (
-        <div className="flex h-32 items-center justify-center rounded-xl bg-[var(--pq-surface-2)]">
+        <div data-pq-selection-ignore="true" className="select-none flex h-32 items-center justify-center rounded-xl bg-[var(--pq-surface-2)]">
           <div className="flex items-center gap-2 text-xs text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
             <RefreshCw className="h-4 w-4 animate-spin text-[var(--pq-accent)]" />
             <span>{l('正在从原版 PDF 提取矢量切片…', 'Cropping vector slice from original PDF...')}</span>
           </div>
         </div>
       ) : error || !dataUrl ? (
-        <div className="rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs text-[var(--pq-danger)] ">
+        <div data-pq-selection-ignore="true" className="select-none rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs text-[var(--pq-danger)] ">
           {error || l('未能截取切片图像', 'Failed to crop PDF region')}
         </div>
       ) : (
@@ -1178,6 +1187,9 @@ interface BlockItemProps {
   active: boolean;
   hovered: boolean;
   flashing: boolean;
+  multiSelectMode: boolean;
+  selectedOrder: number | null;
+  onMultiSelectBlock: (block: PositionedMineruBlock, event: ReactMouseEvent) => boolean;
   scale: number;
   showBlockMeta: boolean;
   compactMode: boolean;
@@ -1202,6 +1214,9 @@ function BlockItemComponent({
   active,
   hovered,
   flashing,
+  multiSelectMode,
+  selectedOrder,
+  onMultiSelectBlock,
   scale,
   showBlockMeta,
   compactMode,
@@ -1280,7 +1295,23 @@ function BlockItemComponent({
     [],
   );
 
+  const handleMultiSelectClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if ((event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"], [data-pq-selection-ignore="true"]')) return;
+    const pointerStart = pointerStartRef.current;
+    if (pointerStart && Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 4) return;
+    // Capture before image previews and other body handlers can stop propagation.
+    if (onMultiSelectBlock(block, event)) {
+      pointerStartRef.current = null;
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+        clickTimerRef.current = null;
+      }
+      event.stopPropagation();
+    }
+  };
+
   const handleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if ((event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"], [data-pq-selection-ignore="true"]')) return;
     const pointerStart = pointerStartRef.current;
     pointerStartRef.current = null;
 
@@ -1292,13 +1323,12 @@ function BlockItemComponent({
       }
     }
 
-    if (hasActiveTextSelection()) {
-      return;
-    }
-
     if (clickTimerRef.current !== null) {
       window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
     }
+
+    if (hasActiveTextSelection()) return;
 
     clickTimerRef.current = window.setTimeout(() => {
       clickTimerRef.current = null;
@@ -1325,12 +1355,17 @@ function BlockItemComponent({
       data-block-id={block.blockId}
       data-continuation-of={block.continuationOfBlockId}
       onPointerDown={(event) => {
+        if ((multiSelectMode || event.ctrlKey || event.metaKey)
+          && !(event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"]')) {
+          event.preventDefault();
+        }
         pointerStartRef.current = {
           x: event.clientX,
           y: event.clientY,
         };
       }}
       onClick={handleClick}
+      onClickCapture={handleMultiSelectClick}
       onContextMenu={(event) => onContextMenu?.(block, event)}
       className={cn(
         'group relative cursor-text select-text rounded-[18px] border border-transparent transition-[background-color,box-shadow,border-color] duration-200',
@@ -1341,8 +1376,31 @@ function BlockItemComponent({
           'bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-float)]',
         hovered && !active && 'bg-[var(--pq-surface-2)]',
         flashing && 'ring-2 ring-[color-mix(in_srgb,var(--pq-accent)_40%,transparent)]',
+        multiSelectMode && 'cursor-pointer',
+        selectedOrder !== null && 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)]',
       )}
     >
+      {multiSelectMode ? (
+        <div data-pq-selection-ignore="true" className="select-none absolute -left-6 top-2 z-20 flex flex-col items-center text-[var(--pq-accent)]">
+          <IconButton
+            data-pq-selection-ignore="true"
+            className="select-none"
+            size="sm"
+            role="checkbox"
+            aria-checked={selectedOrder !== null}
+            aria-label={l(`选择第 ${block.pageIndex + 1} 页第 ${block.blockIndex + 1} 块`, `Select block ${block.blockIndex + 1} on page ${block.pageIndex + 1}`)}
+            onClick={(event) => {
+              event.stopPropagation();
+              onMultiSelectBlock(block, event);
+            }}
+          >
+            <span className="flex h-3.5 w-3.5 items-center justify-center rounded border border-[var(--pq-accent-border)] bg-[var(--pq-surface-1)]">
+              {selectedOrder !== null ? <Check className="h-3 w-3" /> : null}
+            </span>
+          </IconButton>
+          {selectedOrder !== null ? <span className="text-[10px] font-medium">#{selectedOrder}</span> : null}
+        </div>
+      ) : null}
       <div
         className={cn(
           'absolute bottom-2 left-0 top-2 w-1 rounded-full bg-transparent transition-colors duration-200',
@@ -1354,7 +1412,8 @@ function BlockItemComponent({
       {showFloatingMeta ? (
         <div
           data-block-meta-badge
-          className="pointer-events-none absolute -top-2.5 left-3 z-10 flex items-center gap-1.5 rounded-full border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[10px] leading-tight text-[var(--pq-accent)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm"
+          data-pq-selection-ignore="true"
+          className="select-none pointer-events-none absolute -top-2.5 left-3 z-10 flex items-center gap-1.5 rounded-full border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[10px] leading-tight text-[var(--pq-accent)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm"
         >
           {active && showBlockMeta ? (
             <>
@@ -1379,8 +1438,9 @@ function BlockItemComponent({
       {hasActionButtons ? (
         <div
           data-block-action-bar
+          data-pq-selection-ignore="true"
           className={cn(
-            'absolute -top-3 right-2.5 z-20 flex items-center gap-1 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-1.5 py-0.5 shadow-[var(--pq-shadow-soft)] backdrop-blur-sm transition-opacity duration-150',
+            'select-none absolute -top-3 right-2.5 z-20 flex items-center gap-1 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-1.5 py-0.5 shadow-[var(--pq-shadow-soft)] backdrop-blur-sm transition-opacity duration-150',
             keepActionsVisible
               ? 'pointer-events-auto opacity-100'
               : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100',
@@ -1475,7 +1535,7 @@ function BlockItemComponent({
       ) : null}
 
       {hasResidualReplacementGlyph ? (
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-warning)]">
+        <div data-pq-selection-ignore="true" className="select-none mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-2.5 py-1.5 text-[11px] text-[var(--pq-warning)]">
           <span className="inline-flex items-center gap-1.5 font-medium">
             <AlertTriangle className="h-3.5 w-3.5" />
             {l('含未还原符号 �', 'Contains unrecovered �')}
@@ -1530,7 +1590,7 @@ function BlockItemComponent({
           />
           {showBilingual && translatedText ? (
             <div className="mt-4 rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3 dark:border-white/10 dark:bg-[var(--pq-surface-1)]">
-              <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold text-[var(--pq-accent)]">
+              <div data-pq-selection-ignore="true" className="select-none mb-2 flex items-center gap-2 text-[11px] font-semibold text-[var(--pq-accent)]">
                 <Languages className="h-3.5 w-3.5" />{l('译文（基于原始识别）', 'Translation (original OCR)')}
               </div>
               <MarkdownContent
@@ -1617,7 +1677,7 @@ function BlockItemComponent({
 
               {showBilingual && translatedText && block.type !== 'equation' ? (
                 <div className="mt-4 rounded-[18px] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-4 py-3">
-                  <div className="mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--pq-accent)]">
+                  <div data-pq-selection-ignore="true" className="select-none mb-2 flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--pq-accent)]">
                     <Languages className="h-3.5 w-3.5" strokeWidth={1.9} />
                     {l('译文', 'Translation')}
                   </div>
@@ -1646,6 +1706,9 @@ function areBlockItemPropsEqual(previous: BlockItemProps, next: BlockItemProps) 
     previous.active === next.active &&
     previous.hovered === next.hovered &&
     previous.flashing === next.flashing &&
+    previous.multiSelectMode === next.multiSelectMode &&
+    previous.selectedOrder === next.selectedOrder &&
+    previous.onMultiSelectBlock === next.onMultiSelectBlock &&
     previous.scale === next.scale &&
     previous.showBlockMeta === next.showBlockMeta &&
     previous.compactMode === next.compactMode &&

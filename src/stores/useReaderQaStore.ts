@@ -2,9 +2,13 @@ import { useMemo } from 'react';
 import { create } from 'zustand';
 import type {
   DocumentChatAttachment,
+  DocumentChatCitation,
   DocumentChatRenderMode,
   DocumentChatSession,
   ModelReasoningEffort,
+  QaRetrievalMode,
+  QaRetrievalStep,
+  QaRetrievalTrace,
 } from '../types/reader.ts';
 
 type StateSetter<T> = (value: T | ((current: T) => T)) => void;
@@ -28,10 +32,16 @@ export interface ReaderQaTabState {
   qaAttachments: DocumentChatAttachment[];
   selectedQaPresetId: string;
   qaRagEnabled: boolean;
+  qaRetrievalMode: QaRetrievalMode | null;
   qaAnswerRenderMode: DocumentChatRenderMode;
   qaReasoningEffort: ModelReasoningEffort;
   qaRunningSessionIds: string[];
   qaError: string;
+  retrievalTrace: QaRetrievalTrace | null;
+  retrievalRound: number;
+  retrievalMaxRounds: number;
+  retrievalSteps: QaRetrievalStep[];
+  retrievalCitations: DocumentChatCitation[];
 }
 
 export interface ReaderQaTabActions {
@@ -45,10 +55,16 @@ export interface ReaderQaTabActions {
   setQaAttachments: StateSetter<DocumentChatAttachment[]>;
   setSelectedQaPresetId: StateSetter<string>;
   setQaRagEnabled: StateSetter<boolean>;
+  setQaRetrievalMode: StateSetter<QaRetrievalMode | null>;
   setQaAnswerRenderMode: StateSetter<DocumentChatRenderMode>;
   setQaReasoningEffort: StateSetter<ModelReasoningEffort>;
   setQaRunningSessionIds: StateSetter<string[]>;
   setQaError: StateSetter<string>;
+  setRetrievalTrace: StateSetter<QaRetrievalTrace | null>;
+  setRetrievalRound: StateSetter<number>;
+  setRetrievalMaxRounds: StateSetter<number>;
+  setRetrievalSteps: StateSetter<QaRetrievalStep[]>;
+  setRetrievalCitations: StateSetter<DocumentChatCitation[]>;
 }
 
 export type ReaderQaTab = ReaderQaTabState & ReaderQaTabActions;
@@ -65,10 +81,16 @@ function createDefaultTabState(): ReaderQaTabState {
     qaAttachments: [],
     selectedQaPresetId: '',
     qaRagEnabled: true,
+    qaRetrievalMode: null,
     qaAnswerRenderMode: 'markdown',
     qaReasoningEffort: 'auto',
     qaRunningSessionIds: [],
     qaError: '',
+    retrievalTrace: null,
+    retrievalRound: 0,
+    retrievalMaxRounds: 0,
+    retrievalSteps: [],
+    retrievalCitations: [],
   };
 }
 
@@ -121,10 +143,16 @@ export function createReaderQaTabActions(tabId: string): ReaderQaTabActions {
     setQaAttachments: (value) => setField(tabId, 'qaAttachments', value),
     setSelectedQaPresetId: (value) => setField(tabId, 'selectedQaPresetId', value),
     setQaRagEnabled: (value) => setField(tabId, 'qaRagEnabled', value),
+    setQaRetrievalMode: (value) => setField(tabId, 'qaRetrievalMode', value),
     setQaAnswerRenderMode: (value) => setField(tabId, 'qaAnswerRenderMode', value),
     setQaReasoningEffort: (value) => setField(tabId, 'qaReasoningEffort', value),
     setQaRunningSessionIds: (value) => setField(tabId, 'qaRunningSessionIds', value),
     setQaError: (value) => setField(tabId, 'qaError', value),
+    setRetrievalTrace: (value) => setField(tabId, 'retrievalTrace', value),
+    setRetrievalRound: (value) => setField(tabId, 'retrievalRound', value),
+    setRetrievalMaxRounds: (value) => setField(tabId, 'retrievalMaxRounds', value),
+    setRetrievalSteps: (value) => setField(tabId, 'retrievalSteps', value),
+    setRetrievalCitations: (value) => setField(tabId, 'retrievalCitations', value),
   };
 }
 

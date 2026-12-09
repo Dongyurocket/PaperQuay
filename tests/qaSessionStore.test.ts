@@ -186,6 +186,16 @@ test('UPSERT is idempotent, preserves child messages without cascade wipe, strip
           modelLabel: idx % 2 === 1 ? 'GPT-5' : undefined,
           renderMode: idx % 2 === 1 ? 'markdown' : undefined,
           citations: idx === 1 ? [{ index: 1, documentKey: 'native-library:paper-1', paperTitle: 'Paper 1', page: 4, quote: 'quote' } as never] : undefined,
+          retrievalTrace: idx === 1 ? {
+            mode: 'adaptive',
+            roundsUsed: 2,
+            maxRounds: 4,
+            toolCallCount: 3,
+            totalEvidenceCount: 5,
+            totalDurationMs: 2100,
+            steps: [],
+            roundNotes: [],
+          } : undefined,
           attachments: idx === 0
             ? [{
                 id: 'att-1',
@@ -226,6 +236,7 @@ test('UPSERT is idempotent, preserves child messages without cascade wipe, strip
     assert.equal(saved.messages[1].thinking, '思考链 #1');
     assert.equal(saved.messages[1].thinkingDurationMs, 1235);
     assert.equal(saved.messages[1].citations?.[0]?.documentKey, 'native-library:paper-1');
+    assert.equal(saved.messages[1].retrievalTrace?.roundsUsed, 2);
 
     // 1) 仅更新会话元数据（不传 messages），严禁触发 ON DELETE CASCADE 清空子消息。
     qaStore.upsertSession(

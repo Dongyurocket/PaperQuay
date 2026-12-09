@@ -60,3 +60,36 @@ export function normalizeSelectionText(value: string): string {
 
   return text.trim();
 }
+
+/** Preserve Markdown structure and the exact spacing inside math delimiters. */
+export function normalizeStructuredSelectionText(
+  value: string,
+  options: { maxLength?: number } = {},
+): string {
+  const cleaned = value
+    .replace(/\r\n?/g, '\n')
+    // eslint-disable-next-line no-control-regex -- Strip invisible controls but keep tabs and line breaks.
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200B-\u200D\u2060\uFEFF]/g, '');
+  const mathPattern = /(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)\$[^$\n]*?(?<!\\)\$/g;
+  let cursor = 0;
+  let text = '';
+  for (const match of cleaned.matchAll(mathPattern)) {
+    text += cleaned.slice(cursor, match.index).replace(/\n(?:[ \t]*\n){2,}/g, '\n\n');
+    text += match[0];
+    cursor = match.index! + match[0].length;
+  }
+  text = (text + cleaned.slice(cursor).replace(/\n(?:[ \t]*\n){2,}/g, '\n\n')).trim();
+
+  if (options.maxLength !== undefined && text.length > options.maxLength) {
+    let end = Math.max(0, Math.floor(options.maxLength));
+    // Keep a length limit from turning a complete formula into an unmatched fence.
+    for (const match of text.matchAll(mathPattern)) {
+      if (match.index! < end && match.index! + match[0].length > end) {
+        end = match.index!;
+        break;
+      }
+    }
+    text = text.slice(0, end).trimEnd();
+  }
+  return text;
+}

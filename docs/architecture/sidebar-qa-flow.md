@@ -266,3 +266,37 @@ flowchart TD
 | `src/features/reader/readerQaCommands.ts` | `@page/@refs/@notes/@annotations` 确定性指令与 `/` 快捷模板展开。 |
 | `src/features/reader/readerQaContext.ts` | 角标、真实范围提示、状态文案。 |
 | `src/features/reader/assistantSidebarChat.tsx` | 聊天 UI、思考折叠、HTML KaTeX 沙盒、悬停预览、跨文献跳转、消息与会话操作。 |
+
+### 11. 自适应多轮检索（Batch 3）
+
+`ReaderSettings.qaRetrievalMode` 保存全局默认值（默认 `single`），`useReaderQaStore` 为每个阅读标签页保存可清除的覆盖值。侧边栏 RAG 控件提供“单轮 / 多轮”切换；设置页另可设置默认模式及 2–6 轮上限（默认 4）。
+
+多轮模式仅在 RAG 已开启、Embedding 配置完整且本轮种子检索成功时进入后端 Agent 循环。前端不再先做独立 Query 改写，直接把原问题、种子证据、范围论文身份及 Embedding 配置交给循环。种子 topK 为 `current = min(4, localRagTopK)`、`selected = 2/篇`、`library = 6`。循环最多 10 次工具调用，证据预算默认 16,000 tokens；MVP 只开放 `search_evidence`、`get_paper_outline`、`read_paper_pages`、`expand_chunk_context`、`lookup_references`、`list_scope_papers` 六个只读工具。
+
+```mermaid
+sequenceDiagram
+  participant UI as Sidebar / useReaderQa
+  participant QA as ask_document_openai_compatible_stream
+  participant Loop as qaAgenticLoop
+  participant Tools as qaRetrievalToolbox + EvidenceRegistry
+  UI->>UI: 按 scope 执行种子 RAG 检索
+  UI->>QA: 原问题 + seed citations + adaptiveRetrieval
+  QA->>Loop: 创建本轮 registry 与只读工具箱
+  loop 最多配置轮数（2–6，默认 4）/ 10 次工具调用
+    Loop-->>UI: round_start(round, maxRounds)
+    Loop-->>UI: tool_step(step: running / done)
+    Loop->>Tools: 执行允许的 academic read-only tool
+    Tools-->>Loop: 证据、命中数与新 citation IDs
+    Loop-->>UI: citations_snapshot(citations, qaContextPatch)
+    Loop-->>UI: draft_text_to_step(round, text)（工具调用前的临时草稿）
+  end
+  Loop-->>UI: delta（最终回答）
+  Loop-->>UI: done(finalCitations, retrievalTrace, usage, fallbackReason)
+  UI->>UI: 更新可点击引用、审计轨迹并提交回答与引用
+```
+
+前端桥接器消费 `round_start`、`tool_step`、`citations_snapshot`、`draft_text_to_step` 与 `done`。引用快照会立即更新流式消息，因此回答中的 `[S<n>]` 可在生成中点击；转入工具执行的临时草稿被清空，并作为最多 400 字的 round note 保存在轨迹中。最终轨迹随 assistant 消息写入 SQLite `retrieval_trace_json`，包括轮数、工具调用数、证据数、耗时、停止 / 回退原因、每步参数摘要和新增引用。
+
+模型预设的 `supportsTools` 可为 `auto`、`on` 或 `off`；`off` 禁用 Agent 路径。若服务端拒绝工具调用，循环自动退回普通单轮回答，并在完成轨迹中写明回退原因。侧栏轨迹块运行时显示轮次与当前工具，完成后可展开查看每步命中、耗时、参数和新增引用。引用总数超过 12 时优先显示答案中实际引用的项目，其余项目折叠为 `+N 条已检索 / +N retrieved`。
+
+新增的 `tests/readerAdaptiveQa.test.ts` 由 `tsconfig.tests.json` 的 `tests/**/*.ts` glob 自动纳入类型检查；无需扩展 backlog allowlist。

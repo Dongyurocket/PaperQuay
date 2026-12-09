@@ -4,12 +4,14 @@ import {
 } from '../../../services/mineru';
 import type {
   PaperAnnotation,
+  SelectedExcerpt,
   TextSelectionPayload,
   TextSelectionSource,
 } from '../../../types/reader';
 import {
   isEditableTarget,
   normalizeSelectedText,
+  normalizeStructuredSelectedText,
 } from '../documentReaderShared';
 
 
@@ -28,7 +30,9 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
         return;
       }
 
-      const normalizedText = normalizeSelectedText(selection.text);
+      const normalizedText = source === 'blocks'
+        ? normalizeStructuredSelectedText(selection.text)
+        : normalizeSelectedText(selection.text);
 
       if (!normalizedText) {
         return;
@@ -75,6 +79,10 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
         text: normalizedText,
         source,
         blockId: selection.blockId,
+        blockIds: selection.blockIds,
+        pageRange: selection.pageRange,
+        structuredBlocks: selection.structuredBlocks,
+        sectionPath: selection.sectionPath,
         createdAt: Date.now(),
         anchorClientX: Number.isFinite(selection.anchorClientX)
           ? selection.anchorClientX
@@ -93,32 +101,44 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           : lRef.current('已选中结构块文本', 'Selected text from the structured block'),
       );
     }, [resetSelectedExcerptTranslationState, settings.enableSelectionTranslation]);
-  const handleAppendSelectedExcerptToQa = useCallback(() => {
-      if (!selectedExcerpt) {
+  const handleAppendSelectedExcerptToQa = useCallback((excerptOverride?: SelectedExcerpt) => {
+      const excerpt = excerptOverride ?? selectedExcerpt;
+      if (!excerpt) {
         return;
       }
 
-      const matchedBlock = selectedExcerpt.blockId ? blockById.get(selectedExcerpt.blockId) : undefined;
+      const matchedBlock = excerpt.blockId ? blockById.get(excerpt.blockId) : undefined;
       const pageNumber =
-        selectedExcerpt.pdfLocation?.pageNumber ??
+        excerpt.pdfLocation?.pageNumber ??
         (matchedBlock ? matchedBlock.pageIndex + 1 : undefined);
+      const pageRange = excerpt.pageRange;
+      const pageLabel = pageRange
+        ? pageRange.startPage === pageRange.endPage
+          ? lRef.current(`第 ${pageRange.startPage} 页`, `Page ${pageRange.startPage}`)
+          : lRef.current(
+              `第 ${pageRange.startPage}–${pageRange.endPage} 页`,
+              `Pages ${pageRange.startPage}–${pageRange.endPage}`,
+            )
+        : pageNumber ? lRef.current(`第 ${pageNumber} 页`, `Page ${pageNumber}`) : '';
       const locationParts = [
-        pageNumber ? lRef.current(`第 ${pageNumber} 页`, `Page ${pageNumber}`) : '',
-        selectedExcerpt.blockId ? selectedExcerpt.blockId : '',
+        pageLabel,
+        excerpt.blockIds?.length
+          ? excerpt.blockIds.join(', ')
+          : excerpt.blockId ?? '',
       ].filter(Boolean);
       const locationMeta = locationParts.length > 0 ? ` [${locationParts.join(' · ')}]` : '';
 
       const excerptPrompt = lRef.current(
-        `请结合这段划词内容${locationMeta}回答：\n“${selectedExcerpt.text}”`,
-        `Answer with this selected excerpt${locationMeta} in mind:\n"${selectedExcerpt.text}"`,
+        `请结合这段摘录内容${locationMeta}回答：\n“${excerpt.text}”`,
+        `Answer with this selected excerpt${locationMeta} in mind:\n"${excerpt.text}"`,
       );
 
       setQaInput((current) => (current.trim() ? `${current}\n\n${excerptPrompt}` : excerptPrompt));
-      if (!assistantDetached) {
+      if (excerptOverride || !assistantDetached) {
         setAssistantActivePanel('chat');
       }
       bumpChatFocusSignal();
-      setStatusMessage(lRef.current('已将划词内容加入问答输入框', 'Added the selected excerpt to the QA input'));
+      setStatusMessage(lRef.current('已将摘录内容加入问答输入框', 'Added the selected excerpt to the QA input'));
     }, [assistantDetached, blockById, bumpChatFocusSignal, selectedExcerpt, setAssistantActivePanel]);
   const handleClearSelectedExcerpt = useCallback(() => {
       lastCapturedSelectionRef.current = null;

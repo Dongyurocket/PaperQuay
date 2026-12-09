@@ -13,6 +13,7 @@ import { cn } from '../../utils/cn';
 import { normalizeMarkdownMath, remarkFixGluedLatex, remarkSuperscriptPlugin } from '../../utils/markdown';
 import { createRehypeKatexOptions, remarkPreprocessKatex } from '../../utils/katexConfig';
 import { readerMarkdownNormalizationCache } from './readerAssistantSidebarProps';
+import { handleMathAwareCopy } from '../blocks/blockSelectionSerializer';
 import { getSummarySectionLabel, parseSummarySections, resolveSummaryPanelState, type SummarySectionKey } from './overview/summarySections';
 
 function SectionCard({
@@ -212,6 +213,7 @@ const MarkdownPreview = memo(function MarkdownPreview({
   const fallback = <MarkdownFallback content={content} />;
 
   return (
+    <div onCopy={handleMathAwareCopy}>
     <MarkdownRenderBoundary resetKey={normalized.content} fallback={fallback}>
       <ReactMarkdown
         className={cn(
@@ -255,6 +257,7 @@ const MarkdownPreview = memo(function MarkdownPreview({
         {normalized.content}
       </ReactMarkdown>
     </MarkdownRenderBoundary>
+    </div>
   );
 });
 

@@ -24,6 +24,8 @@ const SETTING_KEYS = Object.freeze([
   'localRagEnabled',
   'localRagTopK',
   'qaQueryRewriteEnabled',
+  'qaRetrievalMode',
+  'qaMaxRounds',
   'ragSourceMode',
   'ragAutoIndexAfterParse',
   'ragAutoRetryFailed',

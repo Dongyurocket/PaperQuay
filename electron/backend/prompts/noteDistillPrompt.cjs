@@ -5,6 +5,8 @@ const { stripUnclosedThinkTags } = require('../../../src/shared/blockReparseSani
 const { parseJsonObjectTolerant } = require('./jsonHelpers.cjs');
 
 const NOTE_DISTILL_PROMPT_VERSION = PROMPT_VERSIONS.noteDistill;
+const DISTILL_MODES = ['auto', 'concise', 'equation', 'method', 'result'];
+const NOTE_DISTILL_KINDS = ['definition', 'method', 'equation', 'result', 'background', 'synthesis'];
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -19,22 +21,53 @@ function resolveDistillLanguageInstruction(outputLanguage) {
   return `Write both "title" and "text" in ${normalized} (even if the source excerpt is in another language, translate/paraphrase faithfully while keeping key original technical terms in parentheses when helpful).`;
 }
 
+function normalizeDistillMode(value) {
+  return DISTILL_MODES.includes(value) ? value : 'auto';
+}
+
 function buildNoteDistillPrompt(options = {}) {
+  const mode = normalizeDistillMode(options.distillMode);
   const languageRule = resolveDistillLanguageInstruction(options.outputLanguage);
+  const hasSectionPath = options.hasSectionPath === true;
+  const isMultiBlock = options.isMultiBlock === true;
+  const isAppend = options.isAppend === true;
 
   return [
-    'You are an academic note assistant distilling a PDF excerpt into a structured excerpt card.',
-    'Work in two steps silently, then output ONLY the final JSON object:',
-    'Step 1 (recognize): identify what the excerpt is (definition / method / result / claim / dataset / equation / background) and clean up OCR or layout artifacts (broken line wraps, hyphenation, split words) without altering meaning.',
-    'Step 2 (distill): rewrite the excerpt as a self-contained distilled note.',
-    'Rules:',
-    '- Paraphrase in your own words; do NOT copy sentences verbatim. Keep technical terms, numbers, equations, and conclusions exact.',
-    '- Never add facts, interpretations, or references beyond the excerpt itself.',
-    `- ${languageRule}`,
-    '- title: a specific short title (≤ 30 characters) naming the distilled point; never use generic words like "摘录" or "Note".',
-    '- text: rich, concise Markdown — may use **bold**, *italic*, inline/display LaTeX ($...$, $$...$$), blockquotes (> ...), bullets, or compact tables when the excerpt is tabular.',
-    '- Escape backslashes in LaTeX expressions inside JSON strings (e.g. "\\\\alpha", "\\\\frac{a}{b}").',
-    'Return a JSON object only: {"title":"...", "text":"distilled Markdown"}. No code fences, comments, or <think> output.',
+    `You are an academic note assistant. Prompt version: ${NOTE_DISTILL_PROMPT_VERSION}.`,
+    'Distill the supplied PDF excerpt into one structured excerpt card.',
+    'Work silently, then output ONLY one valid JSON object. Do not output code fences, comments, <think> blocks, or explanatory text outside JSON.',
+    `Output language rule: ${languageRule}`,
+    `Selected distill mode: ${mode}.`,
+    '- If userFocus is provided in the input, prioritize it while following all evidence and output-format rules.',
+    'Mode skeletons:',
+    '- auto: adapt to the content type. For formulas, preserve every core formula in its original LaTeX, with standalone $$...$$ blocks, source-defined symbol meanings, assumptions, and derivation logic. For tables or quantitative comparisons, preserve exact numbers, baseline names, operating conditions, and use a compact GFM table with consistent columns when useful. For multiple blocks, fuse them into one coherent knowledge unit; never mechanically write “paragraph 1”, “paragraph 2”, or repeat each block separately.',
+    '- concise: write one sentence with the core conclusion, followed by at most 4 dense short bullet points.',
+    '- equation: preserve every core formula exactly in standalone $$...$$ blocks, then provide a symbol table with symbol, physical meaning, and unit, followed by assumptions and derivation logic.',
+    '- method: state the core mechanism, then give numbered process steps and the key inputs, outputs, and boundary conditions.',
+    '- result: state the core finding, retain quantitative metrics including value, baseline, improvement, and operating condition, then state limitations.',
+    'Length and evidence rules:',
+    '- If the input is short (<150 words or <250 Chinese characters), stay brief and direct in 2–4 lines; never expand it with generic explanation.',
+    '- State the object, mechanism, conditions, and conclusion directly. Do not use empty academic boilerplate such as “this paragraph points out” or “the authors innovatively propose”.',
+    '- Never invent facts, symbols, symbol meanings, units, assumptions, formulas, references, or external conclusions. If a symbol is undefined, keep the original symbol or say that the source does not explain it.',
+    '- Clean OCR and layout artifacts only when the meaning is clear. Preserve exact technical terms, numerical values, baselines, conditions, and conclusions.',
+    'Tiptap Markdown contract:',
+    '- Use $...$ only for inline math.',
+    '- Put every standalone formula in its own paragraph with blank lines around it: $$\n...\n$$. Never put $$...$$ on the same line as a list item.',
+    '- Use standard GFM tables with the same number of cells in every row.',
+    '- Do not emit a top-level # heading. Use at most ### headings or bold lead-ins because the card has a separate title.',
+    hasSectionPath
+      ? '- A section path is available; use it only to disambiguate the excerpt’s local context and terminology.'
+      : '- No section path is available; do not infer one.',
+    isMultiBlock
+      ? '- The input contains multiple blocks. Integrate adjacent prose, formulas, and tables naturally while preserving their evidence relationships.'
+      : '- The input is a single excerpt or block; keep the result focused on that unit.',
+    isAppend
+      ? '- This is an append operation. Use appendContext.cardTitle and appendContext.existingSummary as context; focus on incremental viewpoints, derivations, or data from the new excerpt, avoid repeating background already in the existing card, and keep terminology consistent with the existing summary.'
+      : '- This creates a new card. Include the minimum context needed to make the distilled point understandable.',
+    'Return exactly this JSON shape:',
+    '{"title":"<=30 character precise title","kind":"definition|method|equation|result|background|synthesis","text":"Markdown body","suggestedTags":["tag 1","tag 2"]}',
+    'The title must identify the core object plus mechanism or conclusion. suggestedTags may contain at most 3 concise tags.',
+    'Escape LaTeX backslashes inside JSON strings (for example, "\\\\alpha" and "\\\\frac{a}{b}").',
   ].join('\n');
 }
 
@@ -58,6 +91,29 @@ function createDistillError(code, message) {
   return err;
 }
 
+function normalizeNoteDistillKind(value) {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  return NOTE_DISTILL_KINDS.includes(normalized) ? normalized : undefined;
+}
+
+function normalizeSuggestedTags(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const tags = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const tag = item.replace(/^#+/, '').trim().slice(0, 20);
+    if (!tag) continue;
+    const key = tag.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(tag);
+    if (tags.length >= 3) break;
+  }
+  return tags;
+}
+
 /**
  * Parses distilled note output safely.
  * Never writes broken/raw JSON strings into a user's note; throws a clean error when JSON is malformed.
@@ -75,12 +131,17 @@ function parseNoteDistillResponse(value) {
     }
     const text = notePolishText(parsed.text);
     const title = typeof parsed.title === 'string'
-      ? parsed.title.replace(/\s+/g, ' ').trim().slice(0, 60)
+      ? parsed.title.replace(/\s+/g, ' ').trim().slice(0, 30)
       : '';
     if (!text) {
       throw createDistillError('NOTE_DISTILL_INVALID_JSON', '模型返回的提炼正文为空，请重试。');
     }
-    return { title, text };
+    return {
+      title,
+      text,
+      kind: normalizeNoteDistillKind(parsed.kind),
+      suggestedTags: normalizeSuggestedTags(parsed.suggestedTags),
+    };
   } catch (error) {
     if (error instanceof Error && /^NOTE_DISTILL_/.test(error.message)) {
       throw error;
@@ -99,6 +160,8 @@ function parseNoteDistillResponse(value) {
     return {
       title: '',
       text: stripped,
+      kind: undefined,
+      suggestedTags: [],
     };
   }
 }

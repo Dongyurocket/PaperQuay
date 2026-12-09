@@ -19,7 +19,7 @@ import {
 } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { all, createLowlight } from 'lowlight';
-import type { MutableRefObject } from 'react';
+import { useState, type MutableRefObject } from 'react';
 import type { LiteraturePaper } from '../../../types/library';
 import type { Note, NoteAnchor, NotePageKind, NoteTagSummary } from '../../../types/notes';
 import type { UiLanguage } from '../../../types/reader';
@@ -49,6 +49,7 @@ import {
 import { isAiEnhancedAnchor, noteAnchorProvenanceLabel } from '../noteUtils';
 import { runSlashCommand } from './slashMenu';
 import { EditableTable } from './tableCell';
+import { Button } from '../../../ui/button';
 
 const lowlight = createLowlight(all);
 
@@ -130,6 +131,8 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
     l,
   );
   const excerpt = String(node.attrs.excerpt || '');
+  const collapsible = excerpt.length > 360 || excerpt.split(/\r?\n/).length > 6;
+  const [expanded, setExpanded] = useState(false);
   const aiEnhanced = isAiEnhancedAnchor({ aiEnhanced: node.attrs.aiEnhanced === true });
   const provenanceLabel = noteAnchorProvenanceLabel({ aiEnhanced }, l);
   const onClick = (extension.options as NoteAnchorBlockOptions).onClick;
@@ -142,11 +145,29 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
       data-type="note-anchor-block"
       spellCheck={false}
     >
-      <blockquote className="pq-note-anchor-card-quote" contentEditable={false}>
+      <blockquote className={cn('pq-note-anchor-card-quote', collapsible && !expanded && 'max-h-36 overflow-hidden')} contentEditable={false}>
         <span aria-hidden="true">“</span>
         {excerpt ? <NoteMathText value={excerpt} /> : l('无摘录文本', 'No excerpt text')}
         <span aria-hidden="true">”</span>
       </blockquote>
+      {collapsible ? (
+        <Button
+          data-pq-selection-ignore="true"
+          className="select-none px-2 text-xs"
+          size="sm"
+          variant="ghost"
+          contentEditable={false}
+          aria-expanded={expanded}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setExpanded((value) => !value);
+          }}
+        >
+          {expanded ? l('收起原文', 'Collapse source') : l('展开原文', 'Expand source')}
+        </Button>
+      ) : null}
       <figcaption className="pq-note-anchor-card-meta" contentEditable={false}>
         <span className="pq-note-anchor-card-source" title={sourceTitle}>{sourceTitle}</span>
         {provenanceLabel ? (
@@ -159,7 +180,8 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
         ) : null}
         <button
           type="button"
-          className="pq-note-anchor-card-page"
+          data-pq-selection-ignore="true"
+          className="select-none pq-note-anchor-card-page"
           onMouseDown={(event) => event.preventDefault()}
           onClick={(event) => {
             event.preventDefault();
@@ -233,6 +255,29 @@ const NoteAnchorBlock = TiptapNode.create<NoteAnchorBlockOptions>({
         parseHTML: (element) => element.getAttribute('data-note-anchor-ai-enhanced') === 'true',
         renderHTML: (attributes) =>
           attributes.aiEnhanced ? { 'data-note-anchor-ai-enhanced': 'true' } : {},
+      },
+      blockIds: {
+        default: null,
+        parseHTML: (element) => {
+          try {
+            const ids: unknown = JSON.parse(element.getAttribute('data-note-anchor-block-ids') || 'null');
+            return Array.isArray(ids) && ids.every((id) => typeof id === 'string') ? ids : null;
+          } catch {
+            return null;
+          }
+        },
+        renderHTML: (attributes) => Array.isArray(attributes.blockIds)
+          ? { 'data-note-anchor-block-ids': JSON.stringify(attributes.blockIds) } : {},
+      },
+      pageEndIndex: {
+        default: null,
+        parseHTML: (element) => {
+          const raw = element.getAttribute('data-note-anchor-page-end-index');
+          const index = raw === null ? NaN : Number(raw);
+          return Number.isInteger(index) && index >= 0 ? index : null;
+        },
+        renderHTML: (attributes) => Number.isInteger(attributes.pageEndIndex) && attributes.pageEndIndex >= 0
+          ? { 'data-note-anchor-page-end-index': String(attributes.pageEndIndex) } : {},
       },
     };
   },

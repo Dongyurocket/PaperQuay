@@ -58,6 +58,8 @@ import type {
   QaSessionSearchHit,
   ReaderQaScopeMode,
   RagChunkContextSlice,
+  QaRetrievalMode,
+  QaRetrievalTrace,
 } from '../../../types/reader';
 import {
   loadPaperHistory,
@@ -116,7 +118,7 @@ import type { ReaderAnnotationsApi } from './useReaderAnnotations';
 const MAX_QA_IMAGE_BYTES = 8 * 1024 * 1024;
 
 export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentApi, summaryApi: ReaderSummaryApi, notesApi: ReaderNotesApi, annotationsApi: ReaderAnnotationsApi) {
-  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, annotations, assistantActivePanel, assistantDetached, bumpChatFocusSignal, capturingScreenshot, chatFocusSignal, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, isActive, lRef, lastDocumentSignatureRef, libraryCategories, libraryStorageDir, loadLibraryPreviewBlocks, locale, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaDraftsBySessionId, qaError, qaExternalSession, qaExternalSessionRef, qaGlobalSessions, qaGlobalSessionsRef, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRunningSessionIds, qaRunningSessionIdsRef, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, ragBadgeByDocumentKey, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaDraftsBySessionId, setQaError, setQaExternalSession, setQaGlobalSessions, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
+  const { activeNoteId, activeQaPreset, activeQaSession, aiConfigured, annotations, assistantActivePanel, assistantDetached, bumpChatFocusSignal, capturingScreenshot, chatFocusSignal, currentDocument, document, embeddingApiKey, flatBlocks, forceSaveCurrentPaperHistoryRef, isActive, lRef, lastDocumentSignatureRef, libraryCategories, libraryStorageDir, loadLibraryPreviewBlocks, locale, localeRef, notePaperCandidates, notes, notesError, notesLoading, notesSaving, onBridgeStateChange, onNotePaperClick, onOpenPreferences, onQaActivePresetChange, pdfSource, pdfTextCacheRef, pendingNoteAnchorInsert, qaAbortControllersRef, qaAbortWorkspaceRef, qaAnswerRenderMode, qaAttachments, qaConfigured, qaDraftsBySessionId, qaError, qaExternalSession, qaExternalSessionRef, qaGlobalSessions, qaGlobalSessionsRef, qaHistoryExpectedRef, qaHistoryGenerationRef, qaHistoryReadyWorkspaceRef, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRetrievalMode, qaRunningSessionIds, qaRunningSessionIdsRef, qaScopeDocumentsRef, qaScopeMode, qaScopePaperIds, qaScopeSessionIdRef, qaSessions, qaSessionsRef, ragBadgeByDocumentKey, readerLocaleText, readerNoteEditorSourceId, readerNoteExternalUpdate, retrievalCitations, retrievalMaxRounds, retrievalRound, retrievalSteps, retrievalTrace, screenshotBusy, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, setAssistantActivePanel, setAssistantDetached, setCapturingScreenshot, setQaAnswerRenderMode, setQaAttachments, setQaDraftsBySessionId, setQaError, setQaExternalSession, setQaGlobalSessions, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRetrievalMode, setQaRunningSessionIds, setQaScopeMode, setQaScopePaperIds, setQaSessions, setQaWorkspaceId, setRetrievalCitations, setRetrievalMaxRounds, setRetrievalRound, setRetrievalSteps, setRetrievalTrace, setSelectedQaPresetId, setSelectedQaSessionId, setStatusMessage, setWorkspaceStage, settings, statusMessage, tabId } = state;
   const { activateBlock, blockReparse, currentJsonName, currentPdfName, documentSource, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleTranslateDocument, handleTranslateSelectedExcerpt, loadCachedPdfDocumentText, openDocumentItem, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, summaryBlockInputs, translatedCount, translating } = documentApi;
   const { handleGeneratePaperSummary, loadMineruMarkdownForSummary } = summaryApi;
   const { handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCreateStandaloneNote, handleDeleteNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote } = notesApi;
@@ -361,6 +363,17 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
       // 关闭本地 RAG 时自动将生效范围回退到当前文献，避免范围选择器隐藏后停留在 selected/library 锁死。
       const effectiveQaScopeMode: ReaderQaScopeMode = ragEnabledForQa ? qaScopeMode : 'current';
+      const effectiveRetrievalMode: QaRetrievalMode =
+        qaRetrievalMode ?? settings.qaRetrievalMode ?? 'single';
+      const adaptiveSeedTopK =
+        effectiveQaScopeMode === 'current'
+          ? Math.min(4, settings.localRagTopK)
+          : effectiveQaScopeMode === 'selected'
+            ? 2
+            : 6;
+      const retrievalSettings = effectiveRetrievalMode === 'adaptive'
+        ? { ...settings, localRagTopK: adaptiveSeedTopK }
+        : settings;
       const scopedQa = effectiveQaScopeMode !== 'current';
       let pdfDocumentText = '';
       let mineruDocumentText = '';
@@ -426,7 +439,13 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       // 决策 D3：多轮追问条件触发式 Query 改写（仅第 2 轮起且较短或含指代词；4s 超时失败静默回退）。
       let retrievalQuestion = question;
       let rewrittenQuery: string | undefined;
-      if (ragEnabledForQa && embeddingConfigured && activeQaPreset && options?.historyMessages?.length) {
+      if (
+        effectiveRetrievalMode !== 'adaptive' &&
+        ragEnabledForQa &&
+        embeddingConfigured &&
+        activeQaPreset &&
+        options?.historyMessages?.length
+      ) {
         const rewrite = await rewriteQaQueryIfNeeded({
           question,
           history: options.historyMessages.map((msg) => ({
@@ -500,7 +519,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           scope: { mode: effectiveQaScopeMode, paperIds: qaScopePaperIds },
           documents,
           libraryItems,
-          settings,
+          settings: retrievalSettings,
           embedding,
           question: retrievalQuestion,
           excerptText: selectedExcerpt?.text,
@@ -546,7 +565,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       } else if (ragEnabledForQa && currentDocument && embeddingConfigured) {
         ragResolution = await resolveLocalRag({
           item: currentDocument,
-          settings,
+          settings: retrievalSettings,
           embedding,
           question: retrievalQuestion,
           excerptText: selectedExcerpt?.text,
@@ -627,6 +646,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       qaScopeMode,
       qaScopePaperIds,
       selectedExcerpt?.text,
+      qaRetrievalMode,
       settings,
       settings.qaSourceMode,
       summaryBlockInputs,
@@ -1514,6 +1534,11 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         current.includes(currentSession.id) ? current : [...current, currentSession.id],
       );
       setQaError('');
+      setRetrievalTrace(null);
+      setRetrievalRound(0);
+      setRetrievalMaxRounds(0);
+      setRetrievalSteps([]);
+      setRetrievalCitations([]);
 
       const requestGeneration = qaHistoryGenerationRef.current;
       const controller = new AbortController();
@@ -1526,6 +1551,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       let streamedThinking = '';
       let thinkingStartedAt: number | null = null;
       let thinkingFinishedAt: number | null = null;
+      let finalRetrievalTrace: QaRetrievalTrace | undefined;
       // Enriched with qaContext/citations once the request resolves; deltas never rebuild it.
       let streamAssistantMessage: DocumentChatMessage = nextAssistantMessage;
       const commitStreamedAnswer = (answer: string) => {
@@ -1652,6 +1678,33 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           readerQaStreamStore.updateThinking(currentSession.id, nextAssistantMessage.id, fullThinking);
         };
 
+        const updateStreamingCitations = (citations: DocumentChatCitation[], qaContextPatch?: Record<string, unknown>) => {
+          if (!isRequestCurrent()) return;
+          streamAssistantMessage = {
+            ...streamAssistantMessage,
+            citations,
+            qaContext: streamAssistantMessage.qaContext
+              ? { ...streamAssistantMessage.qaContext, ...qaContextPatch }
+              : streamAssistantMessage.qaContext,
+          };
+          setRetrievalCitations(citations);
+          readerQaStreamStore.update(currentSession.id, nextAssistantMessage.id, streamedAnswer, {
+            citations,
+            qaContext: qaContextPatch
+              ? { ...qaRequest.qaContext, ...qaContextPatch }
+              : qaRequest.qaContext,
+          });
+        };
+
+        const adaptiveEnabled =
+          (qaRetrievalMode ?? settings.qaRetrievalMode ?? 'single') === 'adaptive' &&
+          activeQaPreset.supportsTools !== 'off' &&
+          qaRagEnabled &&
+          settings.localRagEnabled &&
+          settings.ragSourceMode !== 'off' &&
+          qaRequest.qaContext.retrievalState === 'retrieved' &&
+          Boolean(embeddingApiKey.trim() && settings.embeddingBaseUrl.trim() && settings.embeddingModel.trim());
+
         const answer = await askDocumentOpenAICompatibleStream(
           {
             baseUrl: activeQaPreset.baseUrl,
@@ -1673,10 +1726,77 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
             documentText: qaRequest.documentText,
             blocks: qaRequest.blocks,
             messages: nextMessages.slice(-12),
+            ...(adaptiveEnabled
+              ? {
+                  adaptiveRetrieval: {
+                    enabled: true,
+                    maxRounds: settings.qaMaxRounds,
+                    maxToolCalls: 10,
+                    maxEvidenceTokens: 16_000,
+                    scopeMode: qaRequest.qaContext.scopeMode ?? 'current',
+                    currentDocumentKey: currentDocument.workspaceId,
+                    scopePapers: notePaperCandidates as unknown as Array<Record<string, unknown>>,
+                    embedding: {
+                      baseUrl: settings.embeddingBaseUrl,
+                      apiKey: embeddingApiKey.trim(),
+                      model: settings.embeddingModel,
+                      dimensions: settings.embeddingDimensions,
+                      timeoutSeconds: settings.embeddingRequestTimeoutSeconds,
+                    },
+                    seedCitations: qaRequest.citations,
+                  },
+                }
+              : {}),
           },
           {
             onDelta: (_delta, fullText) => updateStreamingAnswer(fullText),
             onThinkingDelta: (_delta, fullThinking) => updateStreamingThinking(fullThinking),
+            onRoundStart: (round, maxRounds) => {
+              setRetrievalRound(round);
+              setRetrievalMaxRounds(maxRounds);
+            },
+            onToolStep: (step) => {
+              setRetrievalSteps((current) => {
+                const index = current.findIndex((item) => item.id === step.id && item.round === step.round);
+                if (index < 0) return [...current, step];
+                const next = [...current];
+                next[index] = step;
+                return next;
+              });
+            },
+            onCitationsSnapshot: updateStreamingCitations,
+            onDraftTextToStep: (round, text) => {
+              setRetrievalTrace((current) => ({
+                ...(current ?? {
+                  mode: 'adaptive',
+                  roundsUsed: round,
+                  maxRounds: settings.qaMaxRounds,
+                  toolCallCount: 0,
+                  totalEvidenceCount: 0,
+                  totalDurationMs: 0,
+                  steps: [],
+                  roundNotes: [],
+                }),
+                roundNotes: [
+                  ...(current?.roundNotes ?? []),
+                  { round, text: text.slice(0, 400) },
+                ],
+              }));
+              updateStreamingAnswer('');
+            },
+            onRetrievalDone: ({ finalCitations, retrievalTrace, fallbackReason }) => {
+              if (finalCitations) updateStreamingCitations(finalCitations);
+              if (retrievalTrace) {
+                finalRetrievalTrace = fallbackReason
+                  ? { ...retrievalTrace, fallbackReason }
+                  : retrievalTrace;
+                streamAssistantMessage = {
+                  ...streamAssistantMessage,
+                  retrievalTrace: finalRetrievalTrace,
+                };
+                setRetrievalTrace(finalRetrievalTrace);
+              }
+            },
           },
           controller.signal,
         );
@@ -1766,6 +1886,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       qaRunningSessionIds,
       qaScopeMode,
       qaScopePaperIds,
+      qaRetrievalMode,
       removePlaceholderInLocalState,
       resolveQaRequest,
       selectedExcerpt?.text,
@@ -1774,6 +1895,11 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
       setQaError,
       setQaInput,
       setQaRunningSessionIds,
+      setRetrievalCitations,
+      setRetrievalMaxRounds,
+      setRetrievalRound,
+      setRetrievalSteps,
+      setRetrievalTrace,
       setQaSessions,
       setSelectedQaSessionId,
       setStatusMessage,
@@ -2283,6 +2409,12 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           qaModelPresets,
           selectedQaPresetId,
           qaRagEnabled,
+          qaRetrievalMode: qaRetrievalMode ?? settings.qaRetrievalMode,
+          retrievalRound,
+          retrievalMaxRounds,
+          retrievalSteps,
+          retrievalCitations,
+          retrievalTrace,
           qaScopeMode,
           qaScopePaperIds,
           qaScopePaperOptions,
@@ -2301,6 +2433,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
           onQaStop: handleStopQa,
           onQaPresetChange: handleQaPresetChange,
           onQaRagEnabledChange: setQaRagEnabled,
+          onQaRetrievalModeChange: setQaRetrievalMode,
           onQaScopeChange: updateQaScope,
           onQaAnswerRenderModeChange: setQaAnswerRenderMode,
           onQaReasoningEffortChange: setQaReasoningEffort,
@@ -2407,6 +2540,12 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         qaMessages,
         qaModelPresets,
         qaRagEnabled,
+        qaRetrievalMode,
+        retrievalRound,
+        retrievalMaxRounds,
+        retrievalSteps,
+        retrievalCitations,
+        retrievalTrace,
         qaReasoningEffort,
         qaScopeMode,
         qaScopePaperIds,
@@ -2429,6 +2568,7 @@ export function useReaderQa(state: ReaderTabState, documentApi: ReaderDocumentAp
         setQaAnswerRenderMode,
         setQaInput,
         setQaRagEnabled,
+        setQaRetrievalMode,
         setQaReasoningEffort,
         settings.qaQuickTemplates,
         statusMessage,

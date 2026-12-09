@@ -2,6 +2,8 @@ const { cleanString, toError } = require('../utils.cjs');
 const {
   buildFtsMatchQuery,
   computeQueryTermCoverage,
+  dedupeCrossSourceByPage,
+  applyPerPaperDiversityQuota,
 } = require('../../../src/shared/ragQueryUtils.cjs');
 const {
   assembleNeighborSnippets,
@@ -919,7 +921,121 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
   };
 }
 
+function retrieveKeywordChunks(db, request, ftsAvailable) {
+  const documentKey = cleanString(request?.documentKey) || null;
+  const suppliedKeys = Array.isArray(request?.documentKeys) ? request.documentKeys.map(cleanString).filter(Boolean) : null;
+  const canonical = (key) => key.replace(/^native-library:/, '');
+  const excludedDocumentKeys = new Set(
+    Array.from(request?.excludedDocumentKeys ?? [], cleanString).filter(Boolean)
+      .flatMap((key) => [key, canonical(key), `native-library:${canonical(key)}`]),
+  );
+  const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
+  const topK = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)));
+  const empty = () => request?.includeDiagnostics === true
+    ? { results: [], ftsStatus: 'not-queried', ftsHitCount: 0 } : [];
+  // The shared single-document FTS path returns before applying exclusions.
+  // Enforce the intersection here, including an explicitly empty whitelist.
+  if (documentKey && (excludedDocumentKeys.has(documentKey) || (suppliedKeys && !suppliedKeys.includes(documentKey)))) return empty();
+  const documentKeys = suppliedKeys?.filter((key) => !excludedDocumentKeys.has(key)) ?? (documentKey ? [documentKey] : null);
+  if (documentKeys && !documentKeys.length) return empty();
+  const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
+  const fts = searchFts(db, {
+    documentKey, documentKeys, sourceType, queryText,
+    dimension: null,
+    modelKey: cleanString(request?.embeddingModelKey || request?.modelKey) || null,
+    sourceSignature: cleanString(request?.sourceSignature) || null,
+    excludedDocumentKeys,
+    limit: Math.min(MAX_RAG_RETRIEVAL_TOP_K, topK * 4),
+  }, ftsAvailable);
+  const ftsKeys = new Set(fts.ftsRows.map(ragResultKey));
+  const exactKeys = new Set(fts.exactRows.map(ragResultKey));
+  const metadata = db.prepare(`SELECT chunk_index AS chunkIndex, section_path AS sectionPath
+    FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?`);
+  const candidates = fts.rows
+    .filter((row) => row.sourceType !== 'note' && !excludedDocumentKeys.has(row.documentKey))
+    .map((row) => {
+      const details = metadata.get(row.documentKey, row.sourceType, row.chunkId);
+      return {
+        ...row,
+        chunkIndex: details?.chunkIndex,
+        sectionPath: parseStoredSectionPath(details?.sectionPath),
+        channels: [
+          ...(ftsKeys.has(ragResultKey(row)) ? ['fts'] : []),
+          ...(exactKeys.has(ragResultKey(row)) || row.exactMatched ? ['exact'] : []),
+        ],
+        termCoverage: computeQueryTermCoverage(row.text, queryText),
+      };
+    });
+  const results = applyPerPaperDiversityQuota(dedupeCrossSourceByPage(candidates), topK);
+  if (request?.includeNeighborSnippets === true) {
+    const snippets = assembleNeighborSnippets(db, results);
+    for (const row of results) {
+      const snippet = snippets.get(ragResultKey(row));
+      if (snippet && snippet !== row.text) row.snippet = snippet;
+    }
+  }
+  if (request?.includeDiagnostics === true) {
+    let indexCoverage;
+    if (request?.includeIndexCoverage === true && documentKeys) {
+      const keys = [...new Set(suppliedKeys ?? documentKeys)];
+      const eligible = keys.filter((key) => !excludedDocumentKeys.has(key));
+      const conditions = ["status = 'ready'", "source_type IN ('mineru-markdown', 'pdf-text')",
+        'document_key IN (SELECT value FROM json_each(?))'];
+      const args = [JSON.stringify(eligible)];
+      for (const [column, value] of [
+        ['source_type', sourceType],
+        ['embedding_model_key', cleanString(request?.embeddingModelKey || request?.modelKey)],
+        ['source_signature', cleanString(request?.sourceSignature)],
+      ]) {
+        if (value) { conditions.push(`${column} = ?`); args.push(value); }
+      }
+      const ready = Number(db.prepare(`SELECT COUNT(DISTINCT document_key) AS count
+        FROM rag_indexes WHERE ${conditions.join(' AND ')}`).get(...args).count);
+      indexCoverage = { total: keys.length, excluded: keys.length - eligible.length, ready, unavailable: eligible.length - ready };
+    }
+    return { results, ftsStatus: fts.status, ftsHitCount: fts.rows.length, ...(indexCoverage ? { indexCoverage } : {}) };
+  }
+  return results;
+}
+
+function readDocumentPages(db, request) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const sourceType = request?.sourceType ?? 'auto';
+  if (!['auto', 'mineru-markdown', 'pdf-text'].includes(sourceType)) throw new Error('Invalid page sourceType');
+  const pageStart = request?.pageStart;
+  const requestedEnd = request?.pageEnd ?? pageStart;
+  if (!Number.isInteger(pageStart) || pageStart < 1 || !Number.isInteger(requestedEnd) || requestedEnd < pageStart) {
+    throw new Error('pageStart/pageEnd must be 1-based integers with pageEnd >= pageStart');
+  }
+  const pageEnd = Math.min(requestedEnd, pageStart + 2);
+  const truncated = pageEnd < requestedEnd;
+  const result = {
+    documentKey, pageStart, pageEnd, slices: [], truncated,
+    ...(truncated ? { message: '最多读取 3 页；请从下一页继续。', truncationReason: 'page-limit' } : {}),
+  };
+  const canonical = (key) => cleanString(key).replace(/^native-library:/, '');
+  if (Array.from(request?.excludedDocumentKeys ?? []).some((key) => canonical(key) === canonical(documentKey))) return result;
+  const rows = db.prepare(`
+    SELECT c.document_key AS documentKey, c.source_type AS sourceType,
+      c.chunk_id AS chunkId, c.chunk_index AS chunkIndex, c.page_index AS pageIndex,
+      c.block_id AS blockId, c.text, c.section_path AS sectionPath
+    FROM rag_chunks c JOIN rag_indexes i
+      ON i.document_key = c.document_key AND i.source_type = c.source_type
+    WHERE c.document_key = ? AND i.status = 'ready'
+      AND c.source_type IN ('mineru-markdown', 'pdf-text')
+      AND c.page_index BETWEEN ? AND ?
+      ${sourceType === 'auto' ? '' : 'AND c.source_type = ?'}
+    ORDER BY c.page_index, c.chunk_index, c.chunk_id
+  `).all(documentKey, pageStart - 1, pageEnd - 1, ...(sourceType === 'auto' ? [] : [sourceType]));
+  const mineruPages = new Set(rows.filter((row) => row.sourceType === 'mineru-markdown').map((row) => row.pageIndex));
+  result.slices = rows
+    .filter((row) => sourceType !== 'auto' || row.sourceType === 'mineru-markdown' || !mineruPages.has(row.pageIndex))
+    .map((row) => ({ ...row, sectionPath: parseStoredSectionPath(row.sectionPath) }));
+  return result;
+}
+
 function retrieveDocumentChunks(db, request, ftsAvailable) {
+  if (request?.mode === 'keyword') return retrieveKeywordChunks(db, request, ftsAvailable);
   const rawDocKey = cleanString(request?.documentKey);
   const rawDocKeys = Array.isArray(request?.documentKeys)
     ? request.documentKeys.map(cleanString).filter(Boolean)
@@ -1206,10 +1322,12 @@ module.exports = {
   VECTOR_NORM_EPSILON,
   buildDocumentGeometry,
   getChunkContext,
+  readDocumentPages,
   listDocumentSimilarities,
   normalizeVector,
   resolveAdaptiveGeometryComponents,
   retrieveDocumentChunks,
+  retrieveKeywordChunks,
   retrieveNoteVectors,
   retrieveVectorChunks,
   searchFts,

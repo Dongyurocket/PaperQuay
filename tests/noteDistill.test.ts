@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDistilledExcerptAppendPatch, buildDistilledExcerptNoteCreateRequest, isExcerptCard } from '../src/features/notes/noteDistill.ts';
+import { buildDistilledExcerptAppendPatch, buildDistilledExcerptNoteCreateRequest, buildDistilledExcerptSource, isExcerptCard } from '../src/features/notes/noteDistill.ts';
+import type { Note } from '../src/types/notes.ts';
 import type { SelectedExcerpt } from '../src/types/reader.ts';
 
 function selectedExcerpt(): SelectedExcerpt {
@@ -182,4 +183,73 @@ test('isExcerptCard requires at least one anchor', () => {
   assert.equal(isExcerptCard(null), false);
   assert.equal(isExcerptCard({ anchors: [] } as never), false);
   assert.equal(isExcerptCard({ anchors: [{ id: 'a1' }] } as never), true);
+});
+
+test('selected tags merge with the localized base tag without duplicates or empty tags', () => {
+  for (const [locale, baseTag] of [['zh-CN', '摘录卡'], ['en-US', 'Excerpt card']] as const) {
+    const selectedTags = [baseTag, ' Gate ', 'Gate', '', 'Retrieval'];
+    const request = buildDistilledExcerptNoteCreateRequest({
+      paperId: 'paper-1', selectedExcerpt: selectedExcerpt(),
+      distilledTitle: 'Gate', distilledText: 'Summary.', locale, selectedTags,
+    });
+    assert.deepEqual(request.tags, [baseTag, 'Gate', 'Retrieval']);
+    assert.deepEqual(selectedTags, [baseTag, ' Gate ', 'Gate', '', 'Retrieval']);
+
+    const note = { ...request, id: 'card', tags: [baseTag, 'Existing', 'Gate'] } as Note;
+    const { patch } = buildDistilledExcerptAppendPatch({
+      note, paperId: 'paper-1', selectedExcerpt: selectedExcerpt(),
+      distilledText: 'Increment.', locale, selectedTags,
+    });
+    assert.deepEqual(patch.tags, [baseTag, 'Existing', 'Gate', 'Retrieval']);
+    assert.deepEqual(note.tags, [baseTag, 'Existing', 'Gate']);
+  }
+});
+
+test('multi-block distill creates one aggregate immutable snapshot with range and full IDs', () => {
+  const excerpt: SelectedExcerpt = {
+    ...selectedExcerpt(), source: 'blocks', blockId: 'a', blockIds: ['a', 'b', 'c', 'd'],
+    pageRange: { startPage: 3, endPage: 4 },
+    sectionPath: ['Methods', 'Model'],
+    structuredBlocks: [
+      { blockId: 'a', blockType: 'paragraph', pageIndex: 2, text: 'Original' },
+      { blockId: 'b', blockType: 'equation', pageIndex: 2, text: '$$\nx=1\n$$' },
+      { blockId: 'c', blockType: 'paragraph', pageIndex: 3, text: 'Symbols' },
+      { blockId: 'd', blockType: 'table', pageIndex: 3, text: '| x |\n| --- |\n| 1 |' },
+    ],
+    text: 'Original\n\n$$\nx=1\n$$\n\nSymbols\n\n| x |\n| --- |\n| 1 |',
+  };
+  const request = buildDistilledExcerptNoteCreateRequest({
+    paperId: 'paper-1', selectedExcerpt: excerpt,
+    distilledTitle: 'Model', distilledText: 'Summary with $x$.', sourceText: excerpt.text,
+  });
+  assert.equal(request.anchors?.length, 1);
+  assert.equal(request.anchors?.[0].label, 'P3–P4 · 4块');
+  assert.equal(request.anchors?.[0].excerpt, excerpt.text);
+  assert.deepEqual(request.anchors?.[0].blockIds, excerpt.blockIds);
+  assert.equal(request.anchors?.[0].pageEndIndex, 3);
+  const snapshots = request.contentJson?.content?.filter((node) => node.type === 'noteAnchorBlock');
+  assert.equal(snapshots?.length, 1);
+  assert.equal(snapshots?.[0].attrs?.label, 'P3–P4 · 4块');
+  assert.deepEqual(snapshots?.[0].attrs?.blockIds, excerpt.blockIds);
+  assert.match(request.contentText ?? '', /P3–P4 · 4块/);
+
+  const source = buildDistilledExcerptSource(excerpt);
+  source.blockIds!.push('mutated');
+  source.structuredBlocks![0].text = 'changed';
+  source.pageRange!.endPage = 9;
+  assert.deepEqual(excerpt.blockIds, ['a', 'b', 'c', 'd']);
+  assert.equal(excerpt.structuredBlocks![0].text, 'Original');
+  assert.equal(excerpt.pageRange!.endPage, 4);
+
+  const existing = { ...request, id: 'note-1', createdAt: 1, updatedAt: 1 } as Note;
+  const before = JSON.stringify(existing);
+  const { patch, anchor } = buildDistilledExcerptAppendPatch({
+    note: existing, paperId: 'paper-1', selectedExcerpt: excerpt, distilledText: 'Increment.',
+  });
+  assert.equal(JSON.stringify(existing), before);
+  assert.equal(patch.anchors?.length, 2);
+  assert.equal(anchor.label, 'P3–P4 · 4块');
+  assert.deepEqual(anchor.blockIds, excerpt.blockIds);
+  assert.equal(patch.contentJson?.content?.filter((node) => node.type === 'noteAnchorBlock').length, 2);
+  assert.match(String(patch.contentJson?.content?.at(-1)?.content?.[0]?.text), /我的想法/);
 });

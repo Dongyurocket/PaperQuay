@@ -121,6 +121,7 @@ function ensureQaSessionSchema(db) {
       model_label TEXT,
       render_mode TEXT,
       qa_context_json TEXT,
+      retrieval_trace_json TEXT,
       citations_json TEXT,
       attachments_meta_json TEXT,
       created_at INTEGER NOT NULL,
@@ -146,6 +147,7 @@ function ensureQaSessionSchema(db) {
   ensureColumn(db, 'qa_messages', 'model_label', 'TEXT');
   ensureColumn(db, 'qa_messages', 'render_mode', 'TEXT');
   ensureColumn(db, 'qa_messages', 'qa_context_json', 'TEXT');
+  ensureColumn(db, 'qa_messages', 'retrieval_trace_json', 'TEXT');
   ensureColumn(db, 'qa_messages', 'citations_json', 'TEXT');
   ensureColumn(db, 'qa_messages', 'attachments_meta_json', 'TEXT');
 
@@ -280,6 +282,7 @@ function normalizeMessageInput(input, seq, fallbackTimestamp) {
   const rawRenderMode = cleanString(input.renderMode ?? input.render_mode);
   const renderMode = VALID_RENDER_MODES.has(rawRenderMode) ? rawRenderMode : null;
   const qaContext = input.qaContext && typeof input.qaContext === 'object' ? input.qaContext : null;
+  const retrievalTrace = input.retrievalTrace && typeof input.retrievalTrace === 'object' ? input.retrievalTrace : null;
   const citations = Array.isArray(input.citations) && input.citations.length > 0 ? input.citations : null;
   const attachmentsMeta = sanitizeAttachmentsMeta(input.attachments);
   const createdAt = toTimestamp(input.createdAt ?? input.created_at, fallbackTimestamp);
@@ -295,6 +298,7 @@ function normalizeMessageInput(input, seq, fallbackTimestamp) {
     modelLabel,
     renderMode,
     qaContextJson: qaContext ? JSON.stringify(qaContext) : null,
+    retrievalTraceJson: retrievalTrace ? JSON.stringify(retrievalTrace) : null,
     citationsJson: citations ? JSON.stringify(citations) : null,
     attachmentsMetaJson: attachmentsMeta ? JSON.stringify(attachmentsMeta) : null,
     createdAt,
@@ -394,6 +398,7 @@ function normalizeSessionInput(input) {
  */
 function mapMessageRow(row) {
   const qaContext = parseJsonSafe(row.qa_context_json, undefined);
+  const retrievalTrace = parseJsonSafe(row.retrieval_trace_json, undefined);
   const citations = parseJsonSafe(row.citations_json, undefined);
   const attachments = parseJsonSafe(row.attachments_meta_json, undefined);
 
@@ -409,6 +414,7 @@ function mapMessageRow(row) {
   if (typeof row.model_label === 'string' && row.model_label) message.modelLabel = row.model_label;
   if (row.render_mode === 'markdown' || row.render_mode === 'html') message.renderMode = row.render_mode;
   if (qaContext && typeof qaContext === 'object') message.qaContext = qaContext;
+  if (retrievalTrace && typeof retrievalTrace === 'object') message.retrievalTrace = retrievalTrace;
   if (Array.isArray(citations) && citations.length > 0) message.citations = citations;
   if (Array.isArray(attachments) && attachments.length > 0) message.attachments = attachments;
   if (typeof row.thinking === 'string' && row.thinking) message.thinking = row.thinking;
@@ -471,6 +477,7 @@ function loadMessagesBySessionIds(db, sessionIds) {
       model_label,
       render_mode,
       qa_context_json,
+      retrieval_trace_json,
       citations_json,
       attachments_meta_json,
       created_at
@@ -567,10 +574,11 @@ function upsertSessionInternal(db, normalized, options = {}) {
         model_label,
         render_mode,
         qa_context_json,
+        retrieval_trace_json,
         citations_json,
         attachments_meta_json,
         created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         session_id = excluded.session_id,
         seq = excluded.seq,
@@ -582,6 +590,7 @@ function upsertSessionInternal(db, normalized, options = {}) {
         model_label = excluded.model_label,
         render_mode = excluded.render_mode,
         qa_context_json = excluded.qa_context_json,
+        retrieval_trace_json = excluded.retrieval_trace_json,
         citations_json = excluded.citations_json,
         attachments_meta_json = excluded.attachments_meta_json,
         created_at = excluded.created_at
@@ -602,6 +611,7 @@ function upsertSessionInternal(db, normalized, options = {}) {
         msg.modelLabel,
         msg.renderMode,
         msg.qaContextJson,
+        msg.retrievalTraceJson,
         msg.citationsJson,
         msg.attachmentsMetaJson,
         msg.createdAt,

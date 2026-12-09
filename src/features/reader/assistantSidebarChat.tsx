@@ -52,6 +52,9 @@ import type {
   ModelReasoningEffort,
   QaModelPreset,
   QaQuickPromptTemplate,
+  QaRetrievalMode,
+  QaRetrievalStep,
+  QaRetrievalTrace,
   QaSessionScopeType,
   QaSessionSearchHit,
   ReaderQaScopeMode,
@@ -76,6 +79,7 @@ import {
   enhanceHtmlFragmentForSandbox,
   findCitationByHref,
   injectCitationLinks,
+  selectCitationCapsules,
 } from './readerQaCitations';
 import { filterQuickTemplates } from './readerQaCommands';
 
@@ -1002,6 +1006,82 @@ function ThinkingProcessBlock({
   );
 }
 
+function RetrievalTraceBlock({
+  mode,
+  round,
+  maxRounds,
+  steps,
+  citations,
+  trace,
+  loading,
+  l,
+}: {
+  mode: QaRetrievalMode;
+  round: number;
+  maxRounds: number;
+  steps: QaRetrievalStep[];
+  citations: DocumentChatCitation[];
+  trace: QaRetrievalTrace | null;
+  loading: boolean;
+  l: ReaderChatLocaleText;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const activeStep = steps.find((step) => step.status === 'running') ?? steps[steps.length - 1];
+  if (mode !== 'adaptive' && !trace && !loading) return null;
+  const title = trace?.fallbackReason
+    ? trace.fallbackReason === 'tools-unsupported'
+      ? l('模型不支持工具调用，已自动回退单轮检索', 'Model does not support tool calling; fell back to single-round retrieval')
+      : l('已自动回退单轮检索', 'Fell back to single-round retrieval')
+    : loading
+      ? l(
+          `正在多轮检索 · 第 ${round || 1}/${maxRounds || 4} 轮${activeStep ? ` · ${activeStep.tool}` : ''} · 已收集 ${citations.length} 条证据`,
+          `Adaptive retrieving · Round ${round || 1}/${maxRounds || 4}${activeStep ? ` · ${activeStep.tool}` : ''} · ${citations.length} evidence collected`,
+        )
+      : l(
+          `智能多轮检索 · ${trace?.roundsUsed ?? round} 轮 · ${trace?.toolCallCount ?? steps.length} 次调用 · ${trace?.totalEvidenceCount ?? citations.length} 条证据 · ${((trace?.totalDurationMs ?? 0) / 1000).toFixed(1)}s`,
+          `Adaptive retrieval · ${trace?.roundsUsed ?? round} rounds · ${trace?.toolCallCount ?? steps.length} calls · ${trace?.totalEvidenceCount ?? citations.length} evidence · ${((trace?.totalDurationMs ?? 0) / 1000).toFixed(1)}s`,
+        );
+
+  return (
+    <div className="mb-3 overflow-hidden rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)]">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((value) => !value)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
+      >
+        {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--pq-accent)]" /> : <Search className="h-3.5 w-3.5 text-[var(--pq-accent)]" />}
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+        {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+      </button>
+      {expanded ? (
+        <div className="space-y-2 border-t border-[var(--pq-border-soft)] px-3 py-2.5 text-[11px] text-[var(--pq-text-muted)]">
+          {steps.map((step) => (
+            <div key={`${step.round}:${step.id}`} className="rounded-lg border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)] px-2 py-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-[var(--pq-text)]">R{step.round} · {step.tool}</span>
+                <span>{step.hitCount} hits · {step.durationMs}ms</span>
+              </div>
+              {step.argsPreview ? <div className="mt-1 truncate">{JSON.stringify(step.argsPreview)}</div> : null}
+              {step.newCitationIds.length > 0 ? (
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {step.newCitationIds.map((id) => <span key={id} className="rounded-full bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[var(--pq-accent)]">[{id}]</span>)}
+                </div>
+              ) : null}
+            </div>
+          ))}
+          {trace?.roundNotes.map((note) => (
+            <div key={`note:${note.round}`} className="rounded-lg bg-[var(--pq-surface-1)] px-2 py-1.5">
+              <span className="font-medium text-[var(--pq-text)]">R{note.round} · {l('临时草稿', 'Draft note')}</span>
+              <div className="mt-1 whitespace-pre-wrap">{note.text}</div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 interface ChatMessageRowProps {
   message: DocumentChatMessage;
   sessionId: string;
@@ -1020,6 +1100,12 @@ interface ChatMessageRowProps {
   onEditAndResendMessage?: (messageId: string, nextContent: string) => void;
   onDeleteMessage?: (messageId: string) => void;
   onStreamingContentChange?: () => void;
+  retrievalMode?: QaRetrievalMode;
+  retrievalRound?: number;
+  retrievalMaxRounds?: number;
+  retrievalSteps?: QaRetrievalStep[];
+  retrievalCitations?: DocumentChatCitation[];
+  retrievalTrace?: QaRetrievalTrace | null;
 }
 
 /**
@@ -1044,6 +1130,12 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onEditAndResendMessage,
   onDeleteMessage,
   onStreamingContentChange,
+  retrievalMode = 'single',
+  retrievalRound = 0,
+  retrievalMaxRounds = 0,
+  retrievalSteps = [],
+  retrievalCitations = [],
+  retrievalTrace = null,
 }: ChatMessageRowProps) {
   const streamEntry = useReaderQaStreamEntry(sessionId, message.id);
   const isStreaming = streamEntry !== null;
@@ -1073,6 +1165,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
         : raw,
     };
   }, [assistantMessage, citations, effectiveContent, message.renderMode]);
+  const citationCapsules = useMemo(
+    () => selectCitationCapsules(citations ?? [], parsed.raw),
+    [citations, parsed.raw],
+  );
   const qaContextBadge = assistantMessage ? formatQaContextBadge(qaContext, l) : null;
   const qaContextHint = assistantMessage ? formatQaContextHint(qaContext, l) : null;
   const qaContextBadgeTone = assistantMessage
@@ -1104,6 +1200,18 @@ const ChatMessageRow = memo(function ChatMessageRow({
     >
       {assistantMessage ? (
         <div className="w-full min-w-0">
+          {(isStreaming && retrievalMode === 'adaptive' && retrievalRound > 0) || message.retrievalTrace ? (
+            <RetrievalTraceBlock
+              mode={message.retrievalTrace?.mode ?? retrievalMode}
+              round={retrievalRound || message.retrievalTrace?.roundsUsed || 0}
+              maxRounds={retrievalMaxRounds || message.retrievalTrace?.maxRounds || 0}
+              steps={message.retrievalTrace?.steps ?? retrievalSteps}
+              citations={retrievalCitations.length ? retrievalCitations : citations ?? []}
+              trace={message.retrievalTrace ?? retrievalTrace}
+              loading={isStreaming && loading && retrievalRound > 0}
+              l={l}
+            />
+          ) : null}
           {effectiveThinking ? (
             <ThinkingProcessBlock
               thinking={effectiveThinking}
@@ -1182,7 +1290,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
           {assistantMessage && citations && citations.length > 0 ? (
             <div className="mt-3 flex flex-wrap gap-2">
-              {citations.map((citation) => (
+              {citationCapsules.visible.map((citation) => (
                 <span
                   key={citation.id}
                   className="inline-flex items-center overflow-hidden rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[11px] text-[var(--pq-accent)]"
@@ -1230,6 +1338,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   ) : null}
                 </span>
               ))}
+              {citationCapsules.hiddenCount > 0 ? (
+                <span className="inline-flex items-center rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2.5 py-1 text-[11px] text-[var(--pq-text-muted)]">
+                  {l(
+                    `+${citationCapsules.hiddenCount} 条已检索`,
+                    `+${citationCapsules.hiddenCount} retrieved`,
+                  )}
+                </span>
+              ) : null}
             </div>
           ) : null}
 
@@ -1812,6 +1928,12 @@ export interface ChatWorkspacePanelProps {
   qaModelPresets: QaModelPreset[];
   selectedQaPresetId: string;
   qaRagEnabled: boolean;
+  qaRetrievalMode: QaRetrievalMode;
+  retrievalRound: number;
+  retrievalMaxRounds: number;
+  retrievalSteps: QaRetrievalStep[];
+  retrievalCitations: DocumentChatCitation[];
+  retrievalTrace: QaRetrievalTrace | null;
   qaScopeMode: ReaderQaScopeMode;
   qaScopePaperIds: string[];
   qaScopePaperOptions: QaScopePaperOption[];
@@ -1830,6 +1952,7 @@ export interface ChatWorkspacePanelProps {
   onStop?: () => void;
   onQaPresetChange: (presetId: string) => void;
   onQaRagEnabledChange: (value: boolean) => void;
+  onQaRetrievalModeChange: (value: QaRetrievalMode | null) => void;
   onQaScopeChange: (mode: ReaderQaScopeMode, paperIds: string[]) => void;
   onQaAnswerRenderModeChange: (mode: DocumentChatRenderMode) => void;
   onQaReasoningEffortChange: (reasoningEffort: ModelReasoningEffort) => void;
@@ -1877,6 +2000,12 @@ export function ChatWorkspacePanel({
   qaModelPresets,
   selectedQaPresetId,
   qaRagEnabled,
+  qaRetrievalMode,
+  retrievalRound,
+  retrievalMaxRounds,
+  retrievalSteps,
+  retrievalCitations,
+  retrievalTrace,
   qaScopeMode,
   qaScopePaperIds,
   qaScopePaperOptions,
@@ -1895,6 +2024,7 @@ export function ChatWorkspacePanel({
   onStop,
   onQaPresetChange,
   onQaRagEnabledChange,
+  onQaRetrievalModeChange,
   onQaScopeChange,
   onQaAnswerRenderModeChange,
   onQaReasoningEffortChange,
@@ -2695,6 +2825,12 @@ export function ChatWorkspacePanel({
                   onEditAndResendMessage={onEditAndResendMessage}
                   onDeleteMessage={onDeleteMessage}
                   onStreamingContentChange={handleStreamingContentChange}
+                  retrievalMode={qaRetrievalMode}
+                  retrievalRound={retrievalRound}
+                  retrievalMaxRounds={retrievalMaxRounds}
+                  retrievalSteps={retrievalSteps}
+                  retrievalCitations={retrievalCitations}
+                  retrievalTrace={retrievalTrace}
                 />
               ))}
 
@@ -3015,6 +3151,26 @@ export function ChatWorkspacePanel({
 
           {qaRagEnabled ? (
             <div className="mt-2 flex flex-wrap items-center gap-1 px-1 text-[11px] text-[var(--pq-text-faint)]">
+              <span className="mr-1">{l('检索模式', 'Retrieval')}</span>
+              {([
+                ['single', l('单轮', 'Single')],
+                ['adaptive', l('多轮', 'Adaptive')],
+              ] as const).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => onQaRetrievalModeChange(mode)}
+                  className={cn(
+                    'rounded-full border px-2 py-0.5 transition',
+                    qaRetrievalMode === mode
+                      ? 'border-[var(--pq-accent)] bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
+                      : 'border-[var(--pq-border)] text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+              <span className="mx-1 h-3 w-px bg-[var(--pq-border)]" />
               <span className="mr-1">{l('检索范围', 'Scope')}
               </span>
               {([

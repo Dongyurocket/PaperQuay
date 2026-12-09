@@ -39,10 +39,24 @@ function buildCoreResearchQaRules(responseLanguage) {
   ].join('\n');
 }
 
+function buildAdaptiveQaRules(responseLanguage) {
+  return [
+    'Adaptive retrieval rules:',
+    '- Assess whether Round-0 context and seeds suffice; if so answer directly without calling tools.',
+    '- Run independent queries in parallel; alternate Chinese and English terminology and symbols, using mode: "keyword" for exact terms.',
+    '- Consult the outline before locating sections; read_paper_pages covers 1–3 pages, or use expand_chunk_context with an existing Sn.',
+    '- Never repeat identical tool calls. If evidence remains missing, stop and acknowledge the gap.',
+    '- Use only actual seed or tool evidence identifiers [S1], [S2]; never invent them or confuse them with bibliography references [1].',
+    '- Omit filler introductions on tool-calling rounds. In HTML visual mode output renderable HTML only in the final answer.',
+    `- Answer in ${responseLanguage}.`,
+  ].join('\n');
+}
+
 function buildMarkdownQaPrompt(options = {}) {
   const responseLanguage = resolveResponseLanguage(options);
   const core = [
     buildCoreResearchQaRules(responseLanguage),
+    ...(options?.adaptiveRetrieval?.enabled === true ? ['', buildAdaptiveQaRules(responseLanguage)] : []),
     '',
     'Formatting & clarity:',
     '- Lead with the direct conclusion, then present mechanism, evidence, and limitations concisely.',
@@ -58,6 +72,7 @@ function buildHtmlVisualQaPrompt(options = {}) {
   const responseLanguage = resolveResponseLanguage(options);
   const core = [
     buildCoreResearchQaRules(responseLanguage),
+    ...(options?.adaptiveRetrieval?.enabled === true ? ['', buildAdaptiveQaRules(responseLanguage)] : []),
     '',
     'Response quality:',
     '- Be clear, vivid, and well-structured; lead with the core conclusion, then explain mechanism, evidence, and implications.',
@@ -161,6 +176,7 @@ function buildQaMessages(options = {}) {
 
 module.exports = {
   QA_PROMPT_VERSION,
+  buildAdaptiveQaRules,
   buildHtmlVisualQaPrompt,
   buildMarkdownQaPrompt,
   buildQaMessages,

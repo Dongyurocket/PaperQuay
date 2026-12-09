@@ -441,6 +441,8 @@ export interface QaModelPreset {
   maxOutputTokens?: number;
   /** Opt-in because OpenAI-compatible providers do not expose a reliable capability probe. */
   supportsVision?: boolean;
+  /** Whether this preset may be used for adaptive tool-calling retrieval. */
+  supportsTools?: 'auto' | 'on' | 'off';
 }
 
 export type ModelReasoningEffort = "auto" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -597,6 +599,7 @@ export interface DocumentChatMessage {
   thinking?: string;
   /** 思考过程持续耗时（毫秒）。 */
   thinkingDurationMs?: number;
+  retrievalTrace?: QaRetrievalTrace;
 }
 
 export interface QaQuickPromptTemplate {
@@ -611,6 +614,39 @@ export interface QaQuickPromptTemplate {
 export type ReaderQaScopeMode = "current" | "selected" | "library";
 
 export type QaSessionScopeType = "paper" | "global";
+
+export type QaRetrievalMode = 'single' | 'adaptive';
+
+export interface QaRetrievalStep {
+  id: string;
+  round: number;
+  tool: string;
+  status: 'running' | 'done' | 'duplicate' | 'error';
+  summary?: string;
+  argsPreview?: Record<string, unknown>;
+  hitCount: number;
+  newCitationIds: string[];
+  durationMs: number;
+  error?: string;
+}
+
+export interface QaRetrievalTrace {
+  mode: QaRetrievalMode;
+  roundsUsed: number;
+  maxRounds: number;
+  toolCallCount: number;
+  totalEvidenceCount: number;
+  totalDurationMs: number;
+  stopReason?: string;
+  fallbackReason?: string;
+  steps: QaRetrievalStep[];
+  roundNotes: Array<{ round: number; text: string }>;
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+}
 
 export interface DocumentChatSession {
   id: string;
@@ -664,10 +700,22 @@ export type TextSelectionPlacement = "top" | "bottom";
 
 export type SelectedExcerptOrigin = "text-selection" | "pdf-block";
 
+export interface StructuredExcerptBlock {
+  blockId: string;
+  blockType: MineruKnownBlockType;
+  pageIndex: number;
+  text: string;
+  hasBBox?: boolean;
+}
+
 export interface TextSelectionPayload {
   image?: import('../features/notes/editor/figureDrag').NoteFigure;
   text: string;
   blockId?: string;
+  blockIds?: string[];
+  structuredBlocks?: StructuredExcerptBlock[];
+  sectionPath?: string[];
+  pageRange?: { startPage: number; endPage: number };
   anchorClientX: number;
   anchorClientY: number;
   anchorClientRect?: ClientAnchorRect;
@@ -688,6 +736,10 @@ export interface SelectedExcerpt {
   source: TextSelectionSource;
   origin?: SelectedExcerptOrigin;
   blockId?: string;
+  blockIds?: string[];
+  structuredBlocks?: StructuredExcerptBlock[];
+  sectionPath?: string[];
+  pageRange?: { startPage: number; endPage: number };
   createdAt: number;
   anchorClientX?: number;
   anchorClientY?: number;
@@ -728,6 +780,18 @@ export interface OpenAICompatibleQaOptions {
   additionalInstructions?: string;
   directiveContext?: string;
   qaScopeMode?: ReaderQaScopeMode;
+  adaptiveRetrieval?: {
+    enabled: boolean;
+    maxRounds?: number;
+    maxToolCalls?: number;
+    maxEvidenceTokens?: number;
+    scopeMode?: ReaderQaScopeMode;
+    currentDocumentKey?: string;
+    scopePapers?: Array<Record<string, unknown>>;
+    embedding?: Record<string, unknown>;
+    seedCitations?: DocumentChatCitation[];
+    fallbackMessages?: DocumentChatMessage[];
+  };
   title: string;
   authors?: string;
   year?: string;
@@ -813,6 +877,10 @@ export interface ReaderSettings {
   localRagTopK: number;
   /** 多轮追问条件触发 Query 改写；默认开启。 */
   qaQueryRewriteEnabled: boolean;
+  /** QA 默认检索模式；每个阅读标签页可单独覆盖。 */
+  qaRetrievalMode: QaRetrievalMode;
+  /** 自适应检索最大轮数（2–6）。 */
+  qaMaxRounds: number;
   ragSourceMode: RagSourceMode;
   /** MinerU 解析完成后自动把该文献纳入本地索引；默认开。 */
   ragAutoIndexAfterParse: boolean;
