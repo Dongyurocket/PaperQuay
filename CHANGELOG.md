@@ -4,6 +4,30 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.1] - 2026-12-10
+
+本版本完成**阅读器跨块划词净化、公式高保真复制与多选块提炼（`note-distill-prompt-v3`）**以及**侧边栏问答自适应多轮检索（Adaptive Multi-Round Retrieval）**两项核心能力升级。
+
+### 新增与改进
+
+- **阅读器划词净化、公式高保真复制与跨块溯源（Plan 2 / Batch 1）**：
+  - 为全部 10 类非正文控件（悬浮操作栏、元信息徽章、公式复制按钮、解析降级条、表格视图切换栏、双语译文标题、残余 `U+FFFD` 警告条、图片放大占位、切片顶栏、工具栏/页脚）统一标注 `data-pq-selection-ignore="true"` 与 `select-none`，划词边界容器收窄至正文 `<article data-block-viewer-content>`。
+  - 新增 `src/features/blocks/blockSelectionSerializer.ts` 与 `normalizeStructuredSelectionText()`，跨块提取时自动剔除控件文字、扩展截断的 `.katex` / `.katex-display` 边界、从 `data-pq-latex` / `annotation[encoding="application/x-tex"]` 还原标准 `$...$` / `$$...$$`、将表格还原为 GFM Markdown 并保留有序 `blockIds[]` 与 `pageRange`；绑定 `onCopy` 拦截器支持原生 `Ctrl+C` 高保真复制。
+- **块级多选与块真源提炼工作流（Plan 2 / Batch 2）**：
+  - 新增 `blockSourceExtractor.ts` 与 `MultiBlockSelectionBar.tsx`，在 `BlockViewer` 支持工具栏多选开关、`Ctrl/Cmd+单击`、`Shift+连选`、`Esc` 退出及右键菜单入口，底部悬浮动作条一键提炼/追加摘录卡、合并加笔记、加入问答与复制 Markdown，并保留不可篡改的聚合 `noteAnchorBlock`（支持跨页溯源与长原文折叠）。
+- **提炼 Prompt v3 与 `NoteDistillPreviewPanel` 重构（Plan 2 / Batch 3–4）**：
+  - `src/shared/promptVersions.cjs` 升级 `noteDistill` 至 `note-distill-prompt-v3`，扩展 `jsonHelpers.cjs` 覆盖 `\t` / `\r` 误吞 LaTeX 命令修复；`NoteDistillPreviewPanel.tsx` 支持打开后自动生成（D5）、5 档 `distillMode` 芯片（`auto` / `concise` / `equation` / `method` / `result`）、可选 `userFocus` 输入、多块取消勾选与单块视觉重识别、“编辑源码 / KaTeX 渲染预览”双视图、可勾选 `suggestedTags` 合并（D6），并移除冗余“直接保存”按钮。
+- **侧边栏问答自适应多轮检索（Plan 1 / Batch 0–3）**：
+  - 加固 `electron/backend/utils.cjs` 双协议 `tool_calls`（`reasoning_content` / Responses `reasoning` 延续、分片函数名拼接、`shouldDowngradeToolCalling` 400 自动降级单轮）。
+  - 新增 `qaEvidenceRegistry.cjs`（单调递增 `[Sn]` 编号与 16,000 tokens 证据上限）、`qaRetrievalToolbox.cjs`（6 个严格只读工具与范围白名单权限校验）与 `qaAgenticLoop.cjs`（`maxRounds = 4`、总调用 `≤ 10`、连续零新增早停、`qa-prompt-v3` 与 `AbortSignal` 全链路穿透）。
+  - 前端 `useReaderQa` / `useReaderQaStore` / `assistantSidebarChat.tsx` 接入增量 SSE 事件（`round_start`、`tool_step`、`citations_snapshot`、`draft_text_to_step`、`done`）、可折叠 `RetrievalTraceBlock`、单轮/多轮一键切换、超 12 条引用折叠（`+N 条已检索`），并在 `appSettingsContract.cjs` 与偏好设置新增默认检索模式、最大轮数与模型 `supportsTools` 选项。
+
+### 验证
+
+- `npm run check`（`preload:bundle` + 6 套 tsconfig 含 `checkJs` + `vite build` + `npm test`）：2,005 项，1,995 通过、10 跳过、0 失败。
+- `npm run lint`：0 错误、184 条警告（阈值 206）。
+- `git diff --check`：通过。
+
 ## [0.6.0] - 2026-12-08
 
 本版本为**识别质量提升、本地 `PDF.js` 无损恢复 `U+FFFD` 与规则清洗/正则化二期治理里程碑（Batch 1–4）**。在 209 篇真实 MinerU 缓存（24,597 页 / 310,669 块 / 126,989 条公式）只读重放中，零云端额度恢复 `93.8%` 代表文献缺失数学字母（目标原文献 `30/30` 全部还原），补齐行内公式边界空格与图/表注 `$...$` 定界符，将 KaTeX 严格模式失败降至 `37` 次 / `31` 条唯一（`0` 自伤），清零目标 PUA、UCS-2 截断假韩文、非常规空白/非字符与闭合词表 `ff` 掉字，并补齐前置多页健康探针、质量摘要持久化、残余 `U+FFFD` 诊断闭环、ZIP 解包瘦身与冗余缓存手动清理。

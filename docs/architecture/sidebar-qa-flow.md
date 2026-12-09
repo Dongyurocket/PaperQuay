@@ -1,6 +1,6 @@
 # 侧边栏问答：检索与回答流程
 
-> 核对基线：`0.6.0`，2026-12-08。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
+> 核对基线：`0.6.1`，2026-12-10。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
 >
 > 主要入口：`src/features/reader/AssistantSidebar.tsx` → `assistantSidebarChat.tsx` → `src/features/reader/hooks/useReaderQa.ts`（会话持久化经 `src/services/qaSessions.ts` → `electron/backend/qaSessionStore.cjs`）。检索与上下文装配在 `src/services/localRag.ts`、`src/features/reader/readerRag.ts`、`src/services/qaQueryRewrite.ts`、`electron/backend/rag/retrieval.cjs`；回答在主进程 `electron/backend/aiCommands.cjs` 与统一 Prompt 注册表 `electron/backend/prompts/`。
 
