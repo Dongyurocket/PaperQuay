@@ -36,6 +36,32 @@ function loadFunctions<T>(url: URL, names: string[], dependencies: Record<string
   return exports as T;
 }
 
+function loadExportedConstants<T>(url: URL, names: string[]): T {
+  const source = ts.createSourceFile(url.pathname, readFileSync(url, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const values: string[] = [];
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement)) {
+      continue;
+    }
+    const isExported = statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+    if (!isExported) {
+      continue;
+    }
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name) || !names.includes(declaration.name.text)) {
+        continue;
+      }
+      assert.ok(declaration.initializer, `${declaration.name.text} has an initializer`);
+      values.push(`${JSON.stringify(declaration.name.text)}: (${declaration.initializer.getText(source)})`);
+    }
+  }
+  assert.equal(values.length, names.length);
+  const code = ts.transpileModule(`return ({ ${values.join(', ')} });`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return new Function(code)() as T;
+}
+
 function fixture(html: string) {
   const dom = new JSDOM(`<!doctype html><article data-block-viewer-content>${html}</article>`);
   const document = dom.window.document;
@@ -329,6 +355,41 @@ test('a non-editable note snapshot inside Tiptap can copy math while the editor 
   assert.equal(buildMathAwareCopyText(select(dom, range), container), null);
 });
 
+test('selection length limits are exported with defensive capture and auto-translation thresholds', () => {
+  const limits = loadExportedConstants<{
+    AUTO_TRANSLATE_SELECTION_MAX_CHARS: number;
+    DEFAULT_SELECTION_MAX_CHARS: number;
+  }>(new URL('../src/features/reader/documentReaderShared.ts', import.meta.url), [
+    'AUTO_TRANSLATE_SELECTION_MAX_CHARS',
+    'DEFAULT_SELECTION_MAX_CHARS',
+  ]);
+  assert.equal(limits.AUTO_TRANSLATE_SELECTION_MAX_CHARS, 3_000);
+  assert.equal(limits.DEFAULT_SELECTION_MAX_CHARS, 500_000);
+});
+
+test('default selection normalization preserves 5,000 PDF and 20,000 structured characters', () => {
+  const limits = loadExportedConstants<{
+    AUTO_TRANSLATE_SELECTION_MAX_CHARS: number;
+    DEFAULT_SELECTION_MAX_CHARS: number;
+  }>(new URL('../src/features/reader/documentReaderShared.ts', import.meta.url), [
+    'AUTO_TRANSLATE_SELECTION_MAX_CHARS',
+    'DEFAULT_SELECTION_MAX_CHARS',
+  ]);
+  const normalizers = loadFunctions<{
+    normalizeSelectedText: (text: string, maxLength?: number) => string;
+    normalizeStructuredSelectedText: (text: string, maxLength?: number) => string;
+  }>(new URL('../src/features/reader/documentReaderShared.ts', import.meta.url), [
+    'normalizeSelectedText', 'normalizeStructuredSelectedText',
+  ], { normalizeTextSelection: normalizeSelectionText, normalizeStructuredSelectionText, ...limits });
+  const pdfText = 'p'.repeat(5_000);
+  const structuredText = 's'.repeat(20_000);
+  assert.equal(normalizers.normalizeSelectedText(pdfText), pdfText);
+  assert.equal(normalizers.normalizeStructuredSelectedText(structuredText), structuredText);
+  assert.equal(normalizers.normalizeSelectedText('x'.repeat(5_000), 2_000).length, 2_000);
+  assert.equal(normalizers.normalizeStructuredSelectedText('x'.repeat(20_000), 12_000).length, 12_000);
+  assert.equal(normalizers.normalizeStructuredSelectedText('A $$\nx+y\n$$ B', 7), 'A');
+});
+
 test('structured normalization removes controls and collapses blank lines outside math only', () => {
   const formula = '$$\n' + String.raw`\begin{aligned}
 f( x ) &= \left( a + b \right) \\
@@ -384,12 +445,19 @@ test('BlockViewer payload restores first-block anchoring, first valid bbox and p
 });
 
 test('annotation capture preserves long structured excerpts and QA includes their page range', () => {
+  const limits = loadExportedConstants<{
+    AUTO_TRANSLATE_SELECTION_MAX_CHARS: number;
+    DEFAULT_SELECTION_MAX_CHARS: number;
+  }>(new URL('../src/features/reader/documentReaderShared.ts', import.meta.url), [
+    'AUTO_TRANSLATE_SELECTION_MAX_CHARS',
+    'DEFAULT_SELECTION_MAX_CHARS',
+  ]);
   const normalizers = loadFunctions<{
     normalizeSelectedText: (text: string) => string;
     normalizeStructuredSelectedText: (text: string, maxLength?: number) => string;
   }>(new URL('../src/features/reader/documentReaderShared.ts', import.meta.url), [
     'normalizeSelectedText', 'normalizeStructuredSelectedText',
-  ], { normalizeTextSelection: normalizeSelectionText, normalizeStructuredSelectionText });
+  ], { normalizeTextSelection: normalizeSelectionText, normalizeStructuredSelectionText, ...limits });
   type AnnotationHandlers = {
     handleTextSelect: (payload: TextSelectionPayload, source: TextSelectionSource) => void;
     handleAppendSelectedExcerptToQa: () => void;
@@ -433,6 +501,7 @@ test('annotation capture preserves long structured excerpts and QA includes thei
   assert.ok(captured.qaInput.includes('b1, b2, b3'));
   assert.ok(captured.qaInput.includes(`$$\n${displayLatex}\n$$`));
   useReaderAnnotations(state, documentApi, {}).handleTextSelect(payload, 'pdf');
-  assert.equal(captured.excerpt!.text.length, 2_000);
-  assert.equal(normalizers.normalizeStructuredSelectedText('x'.repeat(12_100)).length, 12_000);
+  assert.ok(captured.excerpt!.text.length > 3_000);
+  assert.ok(captured.excerpt!.text.length < text.length);
+  assert.equal(normalizers.normalizeStructuredSelectedText('x'.repeat(12_100)).length, 12_100);
 });

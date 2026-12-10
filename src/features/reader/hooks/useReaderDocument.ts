@@ -77,6 +77,7 @@ import { getPdfSourceSignature } from '../../pdf/pdfDocumentSource';
 import {
   buildRemotePdfDownloadPath,
   clampPaneRatio,
+  DEFAULT_SELECTION_MAX_CHARS,
   getMineruJsonDisplayName,
   getPreviewPdfName,
   isSameLocalPath,
@@ -1368,7 +1369,9 @@ export function useReaderDocument(state: ReaderTabState) {
           return;
         }
 
-        const blockText = extractTranslatableMarkdownFromMineruBlock(contentBlock).trim().slice(0, 4_000);
+        const blockText = extractTranslatableMarkdownFromMineruBlock(contentBlock)
+          .trim()
+          .slice(0, DEFAULT_SELECTION_MAX_CHARS);
 
         if (!blockText) {
           return;

@@ -367,12 +367,24 @@ function normalizeAnchors(value) {
     const pdfLocation = normalizePdfLocation(item.pdfLocation);
     // 位置字段必须原样保留：润色锚点只带 blockId/pageIndex，丢了就再也跳不回原文。
     const blockId = cleanString(item.blockId) || undefined;
+    const blockIds = Array.isArray(item.blockIds)
+      ? [...new Set(item.blockIds.map(cleanString).filter(Boolean))]
+      : [];
     const pageIndexValue = Math.trunc(Number(item.pageIndex));
     const pageIndex =
       item.pageIndex === null || item.pageIndex === undefined
         ? undefined
         : Number.isSafeInteger(pageIndexValue) && pageIndexValue >= 0
           ? pageIndexValue
+          : undefined;
+    const pageEndIndexValue = Math.trunc(Number(item.pageEndIndex));
+    const pageEndIndex =
+      item.pageEndIndex === null
+        ? null
+        : item.pageEndIndex !== undefined
+          && Number.isSafeInteger(pageEndIndexValue)
+          && pageEndIndexValue >= 0
+          ? pageEndIndexValue
           : undefined;
     const createdAt = normalizeTimestamp(item.createdAt) || now();
 
@@ -386,7 +398,9 @@ function normalizeAnchors(value) {
       source,
       ...(aiEnhanced ? { aiEnhanced: true } : {}),
       blockId,
+      ...(blockIds.length ? { blockIds } : {}),
       pageIndex,
+      ...(pageEndIndex !== undefined ? { pageEndIndex } : {}),
       pdfLocation: pdfLocation ?? undefined,
       createdAt,
     });

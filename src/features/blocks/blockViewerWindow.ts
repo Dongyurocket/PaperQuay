@@ -1,6 +1,179 @@
+import type { VirtualWindow } from '../../utils/virtualWindow';
+
 export const BLOCK_ITEM_GAP_PX = 4;
 export const BLOCK_WINDOW_OVERSCAN = 8;
 export const BLOCK_WINDOW_VIEWPORT_FALLBACK_PX = 900;
+export const DEFAULT_MAX_PINNED_SELECTION_SPAN = 120;
+
+function clampWindowIndex(value: number, itemCount: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+
+  return Math.min(itemCount, Math.max(0, Math.floor(value)));
+}
+
+function sumItemSizes(
+  startIndex: number,
+  endIndex: number,
+  getItemSize: (index: number) => number,
+): number {
+  let total = 0;
+
+  for (let index = startIndex; index < endIndex; index += 1) {
+    total += Math.max(0, getItemSize(index));
+  }
+
+  return total;
+}
+
+/**
+ * Expands the virtual window so a long drag selection can keep its anchor blocks mounted.
+ * The viewport window is preserved whenever possible; when the requested span exceeds the
+ * defensive cap, the far side away from the viewport is trimmed.
+ */
+export function expandVirtualWindowForSelection(options: {
+  window: VirtualWindow;
+  itemCount: number;
+  getItemSize: (index: number) => number;
+  anchorRange: { minIndex: number; maxIndex: number } | null;
+  buffer?: number;
+  maxPinnedSpan?: number;
+}): { window: VirtualWindow; spanCapped: boolean } {
+  const { window, getItemSize, anchorRange } = options;
+  const itemCount = Math.max(0, Math.floor(options.itemCount));
+
+  if (!anchorRange || itemCount <= 0) {
+    return { window, spanCapped: false };
+  }
+
+  const buffer = Math.max(0, Math.floor(options.buffer ?? 2));
+  const maxPinnedSpan = Math.max(
+    0,
+    Math.floor(options.maxPinnedSpan ?? DEFAULT_MAX_PINNED_SELECTION_SPAN),
+  );
+  const viewportStart = clampWindowIndex(window.startIndex, itemCount);
+  const viewportEnd = Math.max(
+    viewportStart,
+    clampWindowIndex(Math.max(window.startIndex, window.endIndex), itemCount),
+  );
+  const rangeStart = clampWindowIndex(
+    Math.min(anchorRange.minIndex, anchorRange.maxIndex),
+    itemCount,
+  );
+  const rangeEnd = clampWindowIndex(
+    Math.max(anchorRange.minIndex, anchorRange.maxIndex) + 1,
+    itemCount,
+  );
+
+  let nextStart = Math.min(viewportStart, Math.max(0, rangeStart - buffer));
+  let nextEnd = Math.max(viewportEnd, Math.min(itemCount, rangeEnd + buffer));
+
+  if (nextEnd < nextStart) {
+    nextEnd = nextStart;
+  }
+
+  let spanCapped = false;
+
+  if (nextEnd - nextStart > maxPinnedSpan) {
+    spanCapped = true;
+    const viewportSpan = viewportEnd - viewportStart;
+
+    if (viewportSpan >= maxPinnedSpan) {
+      // A viewport larger than the cap cannot be preserved in full; retain its leading edge.
+      nextStart = viewportStart;
+      nextEnd = Math.min(itemCount, viewportStart + maxPinnedSpan);
+    } else {
+      let overflow = nextEnd - nextStart - maxPinnedSpan;
+      const topExtension = viewportStart - nextStart;
+      const bottomExtension = nextEnd - viewportEnd;
+
+      if (topExtension >= bottomExtension) {
+        const trimTop = Math.min(topExtension, overflow);
+        nextStart += trimTop;
+        overflow -= trimTop;
+
+        if (overflow > 0) {
+          nextEnd -= Math.min(bottomExtension, overflow);
+        }
+      } else {
+        const trimBottom = Math.min(bottomExtension, overflow);
+        nextEnd -= trimBottom;
+        overflow -= trimBottom;
+
+        if (overflow > 0) {
+          nextStart += Math.min(topExtension, overflow);
+        }
+      }
+
+      if (nextEnd - nextStart > maxPinnedSpan) {
+        nextEnd = Math.min(nextEnd, nextStart + maxPinnedSpan);
+      }
+    }
+  }
+
+  const paddingStart = sumItemSizes(0, nextStart, getItemSize);
+  const renderedSize = sumItemSizes(nextStart, nextEnd, getItemSize);
+  const paddingEnd = Math.max(0, window.totalSize - paddingStart - renderedSize);
+
+  return {
+    window: {
+      startIndex: nextStart,
+      endIndex: nextEnd,
+      paddingStart,
+      paddingEnd,
+      totalSize: window.totalSize,
+    },
+    spanCapped,
+  };
+}
+
+/** Resolve a heading and everything beneath it until the next sibling or higher heading. */
+export function resolveSectionBlockIds<T extends { blockId: string; type: string }>(
+  visibleBlocks: readonly T[],
+  headingBlockId: string,
+  getHeadingLevel: (block: T) => number | null | undefined,
+): string[] {
+  const headingIndex = visibleBlocks.findIndex((block) => block.blockId === headingBlockId);
+  const headingBlock = visibleBlocks[headingIndex];
+
+  if (!headingBlock || headingBlock.type !== 'title') {
+    return [];
+  }
+
+  const rawHeadingLevel = getHeadingLevel(headingBlock);
+  const headingLevel =
+    typeof rawHeadingLevel === 'number' && Number.isFinite(rawHeadingLevel)
+      ? rawHeadingLevel
+      : 1;
+  const blockIds = [headingBlock.blockId];
+
+  for (let index = headingIndex + 1; index < visibleBlocks.length; index += 1) {
+    const block = visibleBlocks[index];
+
+    if (block.type === 'title') {
+      const level = getHeadingLevel(block);
+
+      if (typeof level === 'number' && Number.isFinite(level) && level <= headingLevel) {
+        break;
+      }
+    }
+
+    blockIds.push(block.blockId);
+  }
+
+  return blockIds;
+}
+
+/** Resolve all visible blocks on one 0-based page, preserving document order. */
+export function resolvePageBlockIds<T extends { blockId: string; pageIndex: number }>(
+  visibleBlocks: readonly T[],
+  pageIndex: number,
+): string[] {
+  return visibleBlocks
+    .filter((block) => block.pageIndex === pageIndex)
+    .map((block) => block.blockId);
+}
 
 const BASE_HEIGHTS: Record<string, number> = {
   title: 72,

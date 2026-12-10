@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import type { ClientAnchorRect, SelectedExcerpt } from '../../types/reader';
 import { MarkdownPreview } from './assistantSidebarPrimitives';
+import { AUTO_TRANSLATE_SELECTION_MAX_CHARS } from './documentReaderShared';
 
 function clampSelectionPopoverPosition(value: number, min: number, max: number) {
   if (max < min) {
@@ -15,6 +16,10 @@ function clampSelectionPopoverPosition(value: number, min: number, max: number) 
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
+}
+
+function formatExactCharCount(value: number): string {
+  return value.toLocaleString();
 }
 
 function normalizeAnchorRect(rect: ClientAnchorRect | undefined): ClientAnchorRect | undefined {
@@ -322,6 +327,23 @@ export function SelectionQuickActions({
     : selectedExcerpt.source === 'pdf'
       ? l('PDF 划词', 'PDF Selection')
       : l('正文划词', 'Block Selection');
+  const capturedCharCount = selectedExcerpt.text.length;
+  const formattedCharCount = formatExactCharCount(capturedCharCount);
+  const capturedBlockCount = selectedExcerpt.blockIds?.length ?? 0;
+  const capturedScaleLabel = capturedBlockCount > 1
+    ? l(
+        `${capturedBlockCount} 块 · ${formattedCharCount} 字符`,
+        `${capturedBlockCount} blocks · ${formattedCharCount} chars`,
+      )
+    : l(`${formattedCharCount} 字符`, `${formattedCharCount} chars`);
+  const autoTranslationSkippedForLength =
+    !isPdfBlockExcerpt &&
+    autoTranslateSelection &&
+    aiConfigured &&
+    !selectedExcerptTranslation.trim() &&
+    !selectedExcerptTranslating &&
+    !selectedExcerptError &&
+    capturedCharCount > AUTO_TRANSLATE_SELECTION_MAX_CHARS;
   const translationTitle = isPdfBlockExcerpt
     ? l('段落译文', 'Paragraph Translation')
     : l('划词翻译', 'Selection Translation');
@@ -333,30 +355,35 @@ export function SelectionQuickActions({
       ? selectedExcerptError
       : selectedExcerptTranslation.trim()
         ? selectedExcerptTranslation
-        : isPdfBlockExcerpt
-          ? aiConfigured
-            ? l(
-                '当前段落还没有缓存译文。可以先运行全文翻译，或点击“立即翻译”单独翻译这段。',
-                'This paragraph has no cached translation yet. Run full translation first, or click “Translate Now” for this paragraph.',
-              )
-            : l(
-                '当前段落还没有缓存译文。请先运行全文翻译，或在设置中配置模型后单独翻译。',
-                'This paragraph has no cached translation yet. Run full translation first, or configure a model to translate it separately.',
-              )
-        : aiConfigured
-          ? autoTranslateSelection
-            ? l(
-                '已捕获划词内容，稍后会在这里显示译文。',
-                'The selected text has been captured. Its translation will appear here shortly.',
-              )
-            : l(
-                '已捕获划词内容，点击“立即翻译”获取译文。',
-                'The selected text has been captured. Click “Translate Now” to get the translation.',
-              )
-          : l(
-              'AI 服务尚未配置，请先在设置中完成模型配置。',
-              'AI service is not configured yet. Complete the model setup in Preferences first.',
-            );
+        : autoTranslationSkippedForLength
+          ? l(
+              `选中内容较长（${formattedCharCount} 字符，超过自动翻译的 ${formatExactCharCount(AUTO_TRANSLATE_SELECTION_MAX_CHARS)} 字符上限），已跳过自动翻译；可点击“立即翻译”手动翻译，或直接提炼 / 加入笔记。`,
+              `This selection is long (${formattedCharCount} chars, above the ${formatExactCharCount(AUTO_TRANSLATE_SELECTION_MAX_CHARS)}-char auto-translation limit), so automatic translation was skipped. Click “Translate Now”, or distill / add it to a note directly.`,
+            )
+          : isPdfBlockExcerpt
+            ? aiConfigured
+              ? l(
+                  '当前段落还没有缓存译文。可以先运行全文翻译，或点击“立即翻译”单独翻译这段。',
+                  'This paragraph has no cached translation yet. Run full translation first, or click “Translate Now” for this paragraph.',
+                )
+              : l(
+                  '当前段落还没有缓存译文。请先运行全文翻译，或在设置中配置模型后单独翻译。',
+                  'This paragraph has no cached translation yet. Run full translation first, or configure a model to translate it separately.',
+                )
+            : aiConfigured
+              ? autoTranslateSelection
+                ? l(
+                    '已捕获划词内容，稍后会在这里显示译文。',
+                    'The selected text has been captured. Its translation will appear here shortly.',
+                  )
+                : l(
+                    '已捕获划词内容，点击“立即翻译”获取译文。',
+                    'The selected text has been captured. Click “Translate Now” to get the translation.',
+                  )
+              : l(
+                  'AI 服务尚未配置，请先在设置中完成模型配置。',
+                  'AI service is not configured yet. Complete the model setup in Preferences first.',
+                );
 
   const popover = (
     <div
@@ -376,8 +403,13 @@ export function SelectionQuickActions({
       >
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <div className="inline-flex items-center rounded-full border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--pq-accent)]">
-              {sourceLabel}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="inline-flex items-center rounded-full border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-2.5 py-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--pq-accent)]">
+                {sourceLabel}
+              </div>
+              <span className="inline-flex items-center rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--pq-text-muted)]">
+                {capturedScaleLabel}
+              </span>
             </div>
             <div className="mt-2 max-h-20 overflow-hidden text-sm font-medium leading-6 text-[var(--pq-text-muted)]">
               <MarkdownPreview
@@ -395,6 +427,21 @@ export function SelectionQuickActions({
             <X className="h-4 w-4" strokeWidth={1.9} />
           </button>
         </div>
+
+        {selectedExcerpt.incompleteCrossPageTextLayer ? (
+          <div
+            role="status"
+            className="mt-3 flex items-start gap-2 rounded-xl border border-[color-mix(in_srgb,var(--pq-warning)_30%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-warning)]"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>
+              {l(
+                '跨页 PDF 划选可能漏掉尚未渲染文本层的页面；建议在右侧使用「多选块」+ Shift 连选获取完整内容。',
+                'Cross-page PDF selection may miss pages whose text layer is not rendered yet. Use Multi-Block Selection with Shift range in the right pane for complete content.',
+              )}
+            </span>
+          </div>
+        ) : null}
 
         <div className="mt-3 rounded-2xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5">
           <div className="mb-1 text-[11px] font-semibold uppercase tracking-[0.14em] text-[var(--pq-text-faint)]">

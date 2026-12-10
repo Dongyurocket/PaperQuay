@@ -22,19 +22,25 @@ const {
   buildHtmlVisualQaPrompt,
   buildMarkdownQaPrompt,
   buildMetadataExtractionPrompt,
+  buildNoteDistillMapPrompt,
   buildNoteDistillPrompt,
+  buildNoteDistillReducePrompt,
   buildPaperSummaryPrompt,
   buildQaMessages,
   buildQueryRewriteSystemPrompt,
   buildTitleTranslationPrompt,
+  chunkDistillInput,
+  estimateTextTokens,
   normalizeExtractedMetadata,
   notePolishText,
   parseAndNormalizeSummaryResponse,
   parseJsonObjectTolerant,
   parseNoteDistillResponse,
   parseTranslationBatchOutput,
+  resolveDistillTokenBudget,
   sanitizeAiReparsedOutput,
   trimSummaryDocumentForContextWindow,
+  trimTextToTokenBudget,
 } = require('./prompts/index.cjs');
 
 const TEST_MODEL_TIMEOUT_MS = 20_000;
@@ -45,6 +51,8 @@ const TRANSLATION_REQUEST_TIMEOUT_MS = 120_000;
 const TRANSLATION_MAX_ATTEMPTS = 3;
 const TRANSLATION_MAX_BLOCKS_PER_REQUEST = 20;
 const TRANSLATION_MAX_CHARS_PER_REQUEST = 8_000;
+const NOTE_DISTILL_REQUEST_TIMEOUT_MS = 120_000;
+const NOTE_DISTILL_MAP_CONCURRENCY = 2;
 const activeQaControllers = new Map();
 const activeTranslationControllers = new Map();
 const translationRateLimitState = new Map();
@@ -108,6 +116,54 @@ function isRetryableTranslationError(error) {
     return true;
   }
   return false;
+}
+
+function createCodedAiError(code, message) {
+  const error = new Error(`${code}: ${message}`);
+  error.code = code;
+  return error;
+}
+
+function isChatOutputTruncated(data) {
+  return (
+    data?.choices?.[0]?.finish_reason === 'length'
+    || (
+      data?.status === 'incomplete'
+      && data?.incomplete_details?.reason === 'max_output_tokens'
+    )
+  );
+}
+
+function parseNoteDistillResponseWithTruncation(data) {
+  try {
+    return parseNoteDistillResponse(pickChatText(data));
+  } catch (error) {
+    if (isChatOutputTruncated(data)) {
+      throw createCodedAiError(
+        'NOTE_DISTILL_OUTPUT_TRUNCATED',
+        '模型输出达到长度上限，提炼结果 JSON 未完整返回。',
+      );
+    }
+    throw error;
+  }
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+  if (!items.length) return [];
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index], index);
+    }
+  }));
+
+  return results;
 }
 
 /**
@@ -669,47 +725,234 @@ function createAiCommands(context) {
       const userFocus = typeof options?.userFocus === 'string'
         ? options.userFocus.trim().slice(0, 400)
         : '';
+      const budget = resolveDistillTokenBudget(options);
       const appendContext = options?.appendContext && typeof options.appendContext === 'object'
         ? {
           cardTitle: typeof options.appendContext.cardTitle === 'string'
             ? options.appendContext.cardTitle.trim().slice(0, 200)
             : '',
           existingSummary: typeof options.appendContext.existingSummary === 'string'
-            ? options.appendContext.existingSummary.trim().slice(0, 6_000)
+            ? trimTextToTokenBudget(
+              options.appendContext.existingSummary.trim(),
+              budget.appendSummaryMaxTokens,
+            )
             : '',
         }
         : null;
-      const excerpt = text || blocks.map((block) => block.text).join('\n\n');
-      const data = await openAiChat(options, [
+      const basePayload = {
+        paperTitle: typeof options?.paperTitle === 'string'
+          ? options.paperTitle.trim().slice(0, 300)
+          : '',
+        pageLabel: typeof options?.pageLabel === 'string'
+          ? options.pageLabel.trim().slice(0, 30)
+          : '',
+        sectionPath,
+        distillMode,
+        userFocus,
+        appendContext,
+      };
+      const buildSourcePayload = (chunk) => (
+        chunk.kind === 'blocks' && chunk.blocks.length
+          ? { ...basePayload, blocks: chunk.blocks }
+          : { ...basePayload, excerpt: chunk.text }
+      );
+      const buildSourcePayloadOptions = (chunk) => ({
+        outputLanguage: options?.outputLanguage,
+        distillMode,
+        hasSectionPath: sectionPath.length > 0,
+        isMultiBlock: chunk.blocks.length > 1,
+        isAppend: Boolean(appendContext),
+      });
+      const fullSourceChunk = blocks.length
+        ? { kind: 'blocks', blocks, text: '' }
+        : { kind: 'text', blocks: [], text };
+      const fullPayload = buildSourcePayload(fullSourceChunk);
+      const inputChars = blocks.length
+        ? blocks.reduce((total, block) => total + block.text.length, 0)
+        : text.length;
+      const estimatedInputTokens = estimateTextTokens(JSON.stringify(fullPayload));
+      const singlePassMeta = {
+        chunked: false,
+        chunkCount: 1,
+        inputChars,
+        estimatedInputTokens,
+      };
+      const runSinglePass = async () => {
+        const data = await openAiChat(options, [
+          {
+            role: 'system',
+            content: buildNoteDistillPrompt(buildSourcePayloadOptions(fullSourceChunk)),
+          },
+          {
+            role: 'user',
+            content: JSON.stringify(fullPayload),
+          },
+        ], {
+          responseFormat: { type: 'json_object' },
+          temperature: 0.2,
+          timeoutMs: NOTE_DISTILL_REQUEST_TIMEOUT_MS,
+        });
+        const result = parseNoteDistillResponseWithTruncation(data);
+        if (!result.text) {
+          throw new Error('模型没有返回可用的提炼内容，请重试。');
+        }
+        return { ...result, meta: singlePassMeta };
+      };
+
+      // Never split a payload that already fits the request budget; the smaller
+      // chunk budget is only a target once Map-Reduce is actually required.
+      if (estimatedInputTokens <= budget.inputTokenBudget) {
+        return runSinglePass();
+      }
+
+      const chunks = chunkDistillInput({
+        blocks,
+        text,
+        maxTokens: budget.chunkTokenBudget,
+      });
+      if (!chunks.length) {
+        throw new Error('请先在 PDF 中选中需要提炼的内容。');
+      }
+      if (chunks.length <= 1) {
+        return runSinglePass();
+      }
+      const meta = {
+        chunked: true,
+        chunkCount: chunks.length,
+        inputChars,
+        estimatedInputTokens,
+      };
+
+      const mapDigests = await mapWithConcurrency(
+        chunks,
+        NOTE_DISTILL_MAP_CONCURRENCY,
+        async (chunk, chunkIndex) => {
+          const data = await openAiChat(options, [
+            {
+              role: 'system',
+              content: buildNoteDistillMapPrompt({
+                ...buildSourcePayloadOptions(chunk),
+                batchIndex: chunkIndex + 1,
+                totalBatches: chunks.length,
+              }),
+            },
+            {
+              role: 'user',
+              content: JSON.stringify(buildSourcePayload(chunk)),
+            },
+          ], {
+            temperature: 0.2,
+            timeoutMs: NOTE_DISTILL_REQUEST_TIMEOUT_MS,
+          });
+          if (isChatOutputTruncated(data)) {
+            throw createCodedAiError(
+              'NOTE_DISTILL_OUTPUT_TRUNCATED',
+              `Map batch ${chunkIndex + 1} output was truncated.`,
+            );
+          }
+          const digest = stripThinkBlocks(pickChatText(data)).trim();
+          if (!digest) {
+            throw createCodedAiError(
+              'NOTE_DISTILL_EMPTY',
+              `Map batch ${chunkIndex + 1} returned no usable digest.`,
+            );
+          }
+          return digest;
+        },
+      );
+
+      let reducedDigests = mapDigests;
+      if (estimateTextTokens(reducedDigests.join('\n\n')) > budget.inputTokenBudget) {
+        const digestGroups = chunkDistillInput({
+          blocks: reducedDigests.map((digest, index) => ({
+            index: index + 1,
+            type: 'digest',
+            text: digest,
+          })),
+          text: '',
+          maxTokens: budget.chunkTokenBudget,
+        });
+        reducedDigests = await mapWithConcurrency(
+          digestGroups,
+          NOTE_DISTILL_MAP_CONCURRENCY,
+          async (group, groupIndex) => {
+            const groupDigests = group.blocks.map((block) => ({
+              batchIndex: block.index,
+              text: block.text,
+            }));
+            const data = await openAiChat(options, [
+              {
+                role: 'system',
+                content: buildNoteDistillReducePrompt({
+                  ...buildSourcePayloadOptions({ kind: 'blocks', blocks: group.blocks, text: '' }),
+                  batchCount: groupDigests.length,
+                  intermediate: true,
+                }),
+              },
+              {
+                role: 'user',
+                content: JSON.stringify({
+                  ...basePayload,
+                  batchCount: groupDigests.length,
+                  digests: groupDigests,
+                }),
+              },
+            ], {
+              temperature: 0.2,
+              timeoutMs: NOTE_DISTILL_REQUEST_TIMEOUT_MS,
+            });
+            if (isChatOutputTruncated(data)) {
+              throw createCodedAiError(
+                'NOTE_DISTILL_OUTPUT_TRUNCATED',
+                `Intermediate reduce group ${groupIndex + 1} output was truncated.`,
+              );
+            }
+            const digest = stripThinkBlocks(pickChatText(data)).trim();
+            if (!digest) {
+              throw createCodedAiError(
+                'NOTE_DISTILL_EMPTY',
+                `Intermediate reduce group ${groupIndex + 1} returned no usable digest.`,
+              );
+            }
+            return digest;
+          },
+        );
+      }
+
+      const orderedDigests = reducedDigests.map((digest, index) => ({
+        batchIndex: index + 1,
+        text: digest,
+      }));
+      const finalData = await openAiChat(options, [
         {
           role: 'system',
-          content: buildNoteDistillPrompt({
-            outputLanguage: options?.outputLanguage,
-            distillMode,
-            hasSectionPath: sectionPath.length > 0,
-            isMultiBlock: blocks.length > 1,
-            isAppend: Boolean(appendContext),
+          content: buildNoteDistillReducePrompt({
+            ...buildSourcePayloadOptions({
+              kind: 'blocks',
+              blocks: reducedDigests.map((digest) => ({ text: digest })),
+              text: '',
+            }),
+            batchCount: orderedDigests.length,
           }),
         },
         {
           role: 'user',
           content: JSON.stringify({
-            paperTitle: typeof options?.paperTitle === 'string' ? options.paperTitle.trim().slice(0, 300) : '',
-            pageLabel: typeof options?.pageLabel === 'string' ? options.pageLabel.trim().slice(0, 30) : '',
-            sectionPath,
-            distillMode,
-            userFocus,
-            appendContext,
-            blocks,
-            excerpt,
+            ...basePayload,
+            batchCount: orderedDigests.length,
+            digests: orderedDigests,
           }),
         },
-      ], { responseFormat: { type: 'json_object' }, temperature: 0.2, timeoutMs: 120_000 });
-      const result = parseNoteDistillResponse(pickChatText(data));
+      ], {
+        responseFormat: { type: 'json_object' },
+        temperature: 0.2,
+        timeoutMs: NOTE_DISTILL_REQUEST_TIMEOUT_MS,
+      });
+      const result = parseNoteDistillResponseWithTruncation(finalData);
       if (!result.text) {
         throw new Error('模型没有返回可用的提炼内容，请重试。');
       }
-      return result;
+      return { ...result, meta };
     },
 
     async ask_document_openai_compatible_stream({ requestId, options }, event) {
@@ -903,10 +1146,13 @@ module.exports = {
   buildHtmlVisualQaPrompt,
   buildMarkdownQaPrompt,
   buildMetadataExtractionPrompt,
+  buildNoteDistillMapPrompt,
   buildNoteDistillPrompt,
+  buildNoteDistillReducePrompt,
   buildPaperSummaryPrompt,
   buildTitleTranslationPrompt,
   cleanTranslationText,
+  isChatOutputTruncated,
   normalizeExtractedMetadata,
   parseAndNormalizeSummaryResponse,
   parseNoteDistillResponse,

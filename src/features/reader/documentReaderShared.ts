@@ -29,6 +29,10 @@ export {
 export const MIN_LEFT_PANE_RATIO = 0.28;
 export const MAX_LEFT_PANE_RATIO = 0.72;
 export const PANE_RATIO_STORAGE_KEY = 'paper-reader-pane-ratio-v2';
+/** Defensive anti-OOM ceiling for captured selections; normal selections stay complete. */
+export const DEFAULT_SELECTION_MAX_CHARS = 500_000;
+/** Long selections keep their full excerpt text but skip automatic translation. */
+export const AUTO_TRANSLATE_SELECTION_MAX_CHARS = 3_000;
 
 export interface ReaderTabBridgeState {
   translating: boolean;
@@ -121,11 +125,17 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'));
 }
 
-export function normalizeSelectedText(text: string): string {
-  return normalizeTextSelection(text).slice(0, 2_000);
+export function normalizeSelectedText(
+  text: string,
+  maxLength = DEFAULT_SELECTION_MAX_CHARS,
+): string {
+  return normalizeTextSelection(text).slice(0, maxLength);
 }
 
-export function normalizeStructuredSelectedText(text: string, maxLength = 12_000): string {
+export function normalizeStructuredSelectedText(
+  text: string,
+  maxLength = DEFAULT_SELECTION_MAX_CHARS,
+): string {
   return normalizeStructuredSelectionText(text, { maxLength });
 }
 

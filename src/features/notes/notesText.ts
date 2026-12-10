@@ -40,6 +40,10 @@ const NOTE_ERROR_TEXT: Record<string, { zh: string; en: string }> = {
     en: 'Configure a QA or agent model in model settings first',
   },
   NOTE_DISTILL_FAILED: { zh: '提炼摘录失败', en: 'Failed to distill the excerpt' },
+  NOTE_DISTILL_OUTPUT_TRUNCATED: {
+    zh: '提炼结果因模型最大输出长度限制被截断，请在模型设置中调大最大输出 Token、切换到「精炼要点」模式或缩小单次选区后重试',
+    en: 'The distilled output was truncated by the model max output token limit. Increase max output tokens in model settings, switch to Concise mode, or narrow the selection and try again.',
+  },
 };
 
 const STABLE_CODE_PATTERN = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/;

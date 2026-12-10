@@ -10,6 +10,12 @@ export interface NoteDistillResult {
   text: string;
   kind?: string;
   suggestedTags?: string[];
+  meta?: {
+    chunked: boolean;
+    chunkCount: number;
+    inputChars: number;
+    estimatedInputTokens: number;
+  };
 }
 
 export interface NoteDistillReidentifyResult {
@@ -35,9 +41,18 @@ export async function reidentifyExcerptImage(request: {
  * 不能把 message 直接展示给用户（否则英文界面会出现中文原文）。
  */
 class NoteDistillError extends Error {
-  readonly code: 'NOTE_DISTILL_MODEL_MISSING' | 'NOTE_DISTILL_FAILED';
+  readonly code:
+    | 'NOTE_DISTILL_MODEL_MISSING'
+    | 'NOTE_DISTILL_FAILED'
+    | 'NOTE_DISTILL_OUTPUT_TRUNCATED';
 
-  constructor(code: 'NOTE_DISTILL_MODEL_MISSING' | 'NOTE_DISTILL_FAILED', detail?: string) {
+  constructor(
+    code:
+      | 'NOTE_DISTILL_MODEL_MISSING'
+      | 'NOTE_DISTILL_FAILED'
+      | 'NOTE_DISTILL_OUTPUT_TRUNCATED',
+    detail?: string,
+  ) {
     super(detail ? `${code}: ${detail}` : code);
     this.name = 'NoteDistillError';
     this.code = code;
@@ -48,6 +63,18 @@ function errorDetail(error: unknown): string | undefined {
   if (error instanceof Error && error.message.trim()) return error.message.trim();
   if (typeof error === 'string' && error.trim()) return error.trim();
   return undefined;
+}
+
+function isDistillOutputTruncatedError(error: unknown): boolean {
+  if (
+    typeof error === 'object'
+    && error !== null
+    && (error as { code?: unknown }).code === 'NOTE_DISTILL_OUTPUT_TRUNCATED'
+  ) {
+    return true;
+  }
+
+  return /NOTE_DISTILL_OUTPUT_TRUNCATED/.test(errorDetail(error) ?? '');
 }
 
 /**
@@ -95,6 +122,9 @@ export async function distillExcerpt(request: {
       },
     });
   } catch (error) {
+    if (isDistillOutputTruncatedError(error)) {
+      throw new NoteDistillError('NOTE_DISTILL_OUTPUT_TRUNCATED', errorDetail(error));
+    }
     throw new NoteDistillError('NOTE_DISTILL_FAILED', errorDetail(error));
   }
 }

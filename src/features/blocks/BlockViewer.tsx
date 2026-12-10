@@ -83,8 +83,12 @@ import {
   BLOCK_ITEM_GAP_PX,
   BLOCK_WINDOW_OVERSCAN,
   BLOCK_WINDOW_VIEWPORT_FALLBACK_PX,
+  DEFAULT_MAX_PINNED_SELECTION_SPAN,
   estimateBlockHeight,
+  expandVirtualWindowForSelection,
   resolveBlockListScrollTransition,
+  resolvePageBlockIds,
+  resolveSectionBlockIds,
 } from './blockViewerWindow';
 
 interface BlockViewerProps {
@@ -337,7 +341,13 @@ function BlockViewer({
     setLastSelectedAnchorId(null);
     setMultiSelectSource('original');
   }, []);
-  useEffect(() => { exitMultiSelect(); }, [mineruPath, exitMultiSelect]);
+  useEffect(() => {
+    exitMultiSelect();
+    selectionAnchorBlockIndexRef.current = null;
+    activeSelectionBlockRangeRef.current = null;
+    isPointerSelectingRef.current = false;
+    spanCappedToastShownRef.current = false;
+  }, [mineruPath, exitMultiSelect]);
   useEffect(() => {
     const visibleIds = new Set(visibleBlocks.map((block) => block.blockId));
     setSelectedBlockIds((current) => {
@@ -469,6 +479,10 @@ function BlockViewer({
   const lastScrolledRequestRef = useRef<string | null>(null);
   const lastSelectionRef = useRef<{ text: string; emittedAt: number } | null>(null);
   const selectionStartedInsideRef = useRef(false);
+  const selectionAnchorBlockIndexRef = useRef<number | null>(null);
+  const isPointerSelectingRef = useRef(false);
+  const activeSelectionBlockRangeRef = useRef<{ minIndex: number; maxIndex: number } | null>(null);
+  const spanCappedToastShownRef = useRef(false);
   const selectionCommitTimerRef = useRef<number | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     block: PositionedMineruBlock;
@@ -745,16 +759,48 @@ function BlockViewer({
 
   const updateListWindow = useCallback(() => {
     const scroller = listRef.current;
-    const next = resolveVirtualWindow({
+    const baseWindow = resolveVirtualWindow({
       itemCount: windowParamsRef.current.visibleBlocks.length,
       getItemSize,
       scrollOffset: scroller?.scrollTop ?? 0,
       viewportSize: scroller?.clientHeight || BLOCK_WINDOW_VIEWPORT_FALLBACK_PX,
       overscan: BLOCK_WINDOW_OVERSCAN,
     });
+    const anchorIndex = selectionAnchorBlockIndexRef.current;
+    const activeRange = activeSelectionBlockRangeRef.current;
+    let anchorRange = activeRange;
 
-    setBlockWindow((current) => (areVirtualWindowsEqual(current, next) ? current : next));
-  }, [getItemSize]);
+    if (isPointerSelectingRef.current && anchorIndex !== null) {
+      anchorRange = {
+        minIndex: activeRange ? Math.min(anchorIndex, activeRange.minIndex) : anchorIndex,
+        maxIndex: activeRange ? Math.max(anchorIndex, activeRange.maxIndex) : anchorIndex,
+      };
+    }
+
+    const expanded = anchorRange
+      ? expandVirtualWindowForSelection({
+          window: baseWindow,
+          itemCount: windowParamsRef.current.visibleBlocks.length,
+          getItemSize,
+          anchorRange,
+        })
+      : { window: baseWindow, spanCapped: false };
+
+    if (expanded.spanCapped && !spanCappedToastShownRef.current) {
+      spanCappedToastShownRef.current = true;
+      toast({
+        tone: 'info',
+        key: 'block-selection-span-capped',
+        message: l(
+          `本次选区超过 ${DEFAULT_MAX_PINNED_SELECTION_SPAN} 块的固定渲染上限，远端块可能无法参与划选；请改用右侧「多选块」+ Shift 连选获取超长选区。`,
+          `This selection exceeds the ${DEFAULT_MAX_PINNED_SELECTION_SPAN}-block pinned-rendering limit, so distant blocks may not stay mounted. Use Multi-Block Selection with Shift range for ultra-long selections.`,
+        ),
+      });
+    }
+
+    setBlockWindow((current) =>
+      areVirtualWindowsEqual(current, expanded.window) ? current : expanded.window);
+  }, [getItemSize, l]);
   const handleNextResidualBlock = useCallback(() => {
     if (!residualBlockIds.length) return;
     const nextIndex = residualCursor % residualBlockIds.length;
@@ -1065,6 +1111,39 @@ function BlockViewer({
         setLastSelectedAnchorId(contextMenu.block.blockId);
         setMultiSelectSource('original');
       },
+    });
+
+    const selectBlockIds = (blockIds: string[]) => {
+      if (!blockIds.length) {
+        return;
+      }
+
+      setMultiSelectMode(true);
+      setSelectedBlockIds(new Set(blockIds));
+      setLastSelectedAnchorId(blockIds[blockIds.length - 1] ?? null);
+      setMultiSelectSource('original');
+    };
+
+    if (contextMenu.block.type === 'title') {
+      const sectionBlockIds = resolveSectionBlockIds(
+        visibleBlocks,
+        contextMenu.block.blockId,
+        (block) => extractMineruHeadingLevel(block) ?? 2,
+      );
+      entries.push({
+        id: 'select-section-blocks',
+        label: l('选中本节全部块', 'Select all blocks in section'),
+        icon: <CheckSquare className="h-4 w-4" />,
+        onSelect: () => selectBlockIds(sectionBlockIds),
+      });
+    }
+
+    const pageBlockIds = resolvePageBlockIds(visibleBlocks, contextMenu.block.pageIndex);
+    entries.push({
+      id: 'select-page-blocks',
+      label: l('选中当前页全部块', 'Select all blocks on page'),
+      icon: <CheckSquare className="h-4 w-4" />,
+      onSelect: () => selectBlockIds(pageBlockIds),
     });
 
     const resolveContextMarkdown = (block: PositionedMineruBlock) => {
@@ -1395,8 +1474,39 @@ function BlockViewer({
         )));
     };
 
+    const getBlockIndexForTarget = (target: EventTarget | null): number | null => {
+      const container = contentRef.current;
+
+      if (!container || !(target instanceof Element)) {
+        return null;
+      }
+
+      const blockElement = target.closest<HTMLElement>('[data-block-id]');
+
+      if (!blockElement || !container.contains(blockElement)) {
+        return null;
+      }
+
+      const blockId = blockElement.dataset.blockId;
+      const index = blockId
+        ? windowParamsRef.current.visibleBlocks.findIndex((block) => block.blockId === blockId)
+        : -1;
+
+      return index >= 0 ? index : null;
+    };
+
     const handleSelectionStart = (event: MouseEvent | PointerEvent) => {
-      selectionStartedInsideRef.current = isEventInsideContainer(event);
+      const selectionInside = isEventInsideContainer(event);
+      selectionStartedInsideRef.current = selectionInside;
+
+      if (!selectionInside) {
+        return;
+      }
+
+      isPointerSelectingRef.current = true;
+      spanCappedToastShownRef.current = false;
+      activeSelectionBlockRangeRef.current = null;
+      selectionAnchorBlockIndexRef.current = getBlockIndexForTarget(event.target);
     };
 
     const handleMouseSelectionCommit = (event: MouseEvent) => {
@@ -1404,12 +1514,25 @@ function BlockViewer({
         selectionStartedInsideRef.current || isEventInsideContainer(event);
 
       selectionStartedInsideRef.current = false;
+      isPointerSelectingRef.current = false;
 
-      if (!shouldReadSelection) {
-        return;
+      const selection = window.getSelection();
+      const hasActiveSelectionInside = Boolean(
+        selection
+        && !selection.isCollapsed
+        && selection.toString().trim()
+        && selectionBelongsToContainer(contentRef.current),
+      );
+
+      if (shouldReadSelection) {
+        scheduleSelectionCommit();
       }
 
-      scheduleSelectionCommit();
+      if (!hasActiveSelectionInside) {
+        selectionAnchorBlockIndexRef.current = null;
+        activeSelectionBlockRangeRef.current = null;
+        scheduleListWindowUpdate();
+      }
     };
 
     const handleKeyboardSelectionCommit = (event: KeyboardEvent) => {
@@ -1421,10 +1544,58 @@ function BlockViewer({
     };
 
     const handleSelectionChange = () => {
-      const selectionInside = selectionBelongsToContainer(contentRef.current);
+      const container = contentRef.current;
+      const selection = window.getSelection();
+      const activeSelectionInside = Boolean(
+        container
+        && selection
+        && !selection.isCollapsed
+        && selection.rangeCount > 0
+        && selection.toString().trim()
+        && selectionBelongsToContainer(container),
+      );
 
-      if (!selectionStartedInsideRef.current && !selectionInside) {
+      if (activeSelectionInside && container && selection) {
+        const selectedBlockIds = collectSelectedBlockIds(selection.getRangeAt(0), container);
+        const indexes = selectedBlockIds.flatMap((blockId) => {
+          const index = windowParamsRef.current.visibleBlocks
+            .findIndex((block) => block.blockId === blockId);
+          return index >= 0 ? [index] : [];
+        });
+
+        if (selectionAnchorBlockIndexRef.current !== null) {
+          indexes.push(selectionAnchorBlockIndexRef.current);
+        }
+
+        if (indexes.length) {
+          const nextRange = {
+            minIndex: Math.min(...indexes),
+            maxIndex: Math.max(...indexes),
+          };
+          const currentRange = activeSelectionBlockRangeRef.current;
+          activeSelectionBlockRangeRef.current = currentRange
+            ? {
+                minIndex: Math.min(currentRange.minIndex, nextRange.minIndex),
+                maxIndex: Math.max(currentRange.maxIndex, nextRange.maxIndex),
+              }
+            : nextRange;
+          scheduleListWindowUpdate();
+        }
+
         return;
+      }
+
+      if (isPointerSelectingRef.current) {
+        return;
+      }
+
+      if (
+        selectionAnchorBlockIndexRef.current !== null
+        || activeSelectionBlockRangeRef.current !== null
+      ) {
+        selectionAnchorBlockIndexRef.current = null;
+        activeSelectionBlockRangeRef.current = null;
+        scheduleListWindowUpdate();
       }
     };
 
@@ -1436,13 +1607,17 @@ function BlockViewer({
 
     return () => {
       clearSelectionCommitTimer();
+      selectionAnchorBlockIndexRef.current = null;
+      activeSelectionBlockRangeRef.current = null;
+      isPointerSelectingRef.current = false;
+      spanCappedToastShownRef.current = false;
       document.removeEventListener('pointerdown', handleSelectionStart);
       document.removeEventListener('mousedown', handleSelectionStart);
       document.removeEventListener('mouseup', handleMouseSelectionCommit);
       document.removeEventListener('keyup', handleKeyboardSelectionCommit);
       document.removeEventListener('selectionchange', handleSelectionChange);
     };
-  }, [active, onTextSelect]);
+  }, [active, onTextSelect, scheduleListWindowUpdate]);
 
   if (visibleBlocks.length === 0) {
     return (

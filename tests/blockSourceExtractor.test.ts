@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
-import { extractStructuredBlocksPayload } from '../src/features/blocks/blockSourceExtractor.ts';
+import {
+  DEFAULT_STRUCTURED_BLOCKS_MAX_CHARS,
+  extractStructuredBlocksPayload,
+} from '../src/features/blocks/blockSourceExtractor.ts';
 import { encodeTranslatedTablePayload } from '../src/utils/tableTranslation.ts';
 import type { PositionedMineruBlock } from '../src/types/reader.ts';
 
@@ -39,6 +42,7 @@ test('unordered selections follow visible document order, ignoring duplicate and
   assert.deepEqual(payload.pageRange, { startPage: 3, endPage: 4 });
   assert.equal(payload.selectedBlockCount, 2);
   assert.equal(payload.truncated, false);
+  assert.equal(payload.totalChars, payload.text.length);
   const excerpt = payload.toSelectedExcerpt();
   assert.equal(excerpt.blockId, 'a');
   assert.equal(excerpt.source, 'blocks');
@@ -171,41 +175,97 @@ test('page range is 1-based and location uses the first valid selected bbox with
   assert.deepEqual(payload.structuredBlocks.map((item) => item.hasBBox), [false, true]);
 });
 
-test('15 block limit retains a truthful prefix and explicitly flags truncation', () => {
+test('default extraction keeps 30 blocks and more than 25,000 characters intact', () => {
+  const visibleBlocks = Array.from({ length: 30 }, (_, index) =>
+    block(`b${index}`, 'paragraph', `block-${String(index).padStart(2, '0')}-${'x'.repeat(991)}`));
+  const payload = extractStructuredBlocksPayload({
+    visibleBlocks, selectedBlockIds: visibleBlocks.map((item) => item.blockId),
+  });
+  assert.equal(DEFAULT_STRUCTURED_BLOCKS_MAX_CHARS, 500_000);
+  assert.equal(payload.selectedBlockCount, 30);
+  assert.equal(payload.structuredBlocks.length, 30);
+  assert.equal(payload.text.length, 30_000 + 29 * 2);
+  assert.ok(payload.totalChars > 25_000);
+  assert.equal(payload.totalChars, payload.text.length);
+  assert.equal(payload.truncated, false);
+  assert.equal(payload.truncatedReason, undefined);
+  assert.deepEqual(payload.blockIds, visibleBlocks.map((item) => item.blockId));
+});
+
+test('explicit maxBlocks retains a truthful prefix and explicitly flags truncation', () => {
   const visibleBlocks = Array.from({ length: 16 }, (_, index) => block(`b${index}`));
-  const payload = extractStructuredBlocksPayload({ visibleBlocks, selectedBlockIds: visibleBlocks.map((item) => item.blockId) });
+  const payload = extractStructuredBlocksPayload({
+    visibleBlocks,
+    selectedBlockIds: visibleBlocks.map((item) => item.blockId),
+    maxBlocks: 15,
+  });
   assert.equal(payload.selectedBlockCount, 16);
   assert.equal(payload.structuredBlocks.length, 15);
   assert.equal(payload.truncatedReason, 'maxBlocks');
   assert.equal(payload.truncated, true);
+  assert.equal(payload.totalChars, payload.text.length);
   assert.deepEqual(payload.toSelectedExcerpt().blockIds, visibleBlocks.slice(0, 15).map((item) => item.blockId));
 });
 
-test('12,000 character limit includes separators and never slices a formula or table', () => {
+test('explicit character limit includes separators and never slices a formula or table', () => {
   const first = block('a', 'paragraph', 'a'.repeat(11_990));
   const visibleBlocks = [first, block('b', 'equation', '\\theta=123456789')];
-  const payload = extractStructuredBlocksPayload({ visibleBlocks, selectedBlockIds: ['a', 'b'] });
+  const payload = extractStructuredBlocksPayload({
+    visibleBlocks, selectedBlockIds: ['a', 'b'], maxChars: 12_000,
+  });
   assert.equal(payload.text.length, 11_990);
+  assert.equal(payload.totalChars, 11_990);
   assert.deepEqual(payload.blockIds, ['a']);
   assert.equal(payload.truncatedReason, 'maxChars');
   assert.equal(extractStructuredBlocksPayload({
-    visibleBlocks: [block('exact', 'paragraph', 'a'.repeat(12_000))], selectedBlockIds: ['exact'],
+    visibleBlocks: [block('exact', 'paragraph', 'a'.repeat(12_000))],
+    selectedBlockIds: ['exact'],
+    maxChars: 12_000,
   }).truncated, false);
   const oversized = extractStructuredBlocksPayload({
-    visibleBlocks: [block('huge', 'paragraph', 'a'.repeat(12_001))], selectedBlockIds: ['huge'],
+    visibleBlocks: [block('huge', 'paragraph', 'a'.repeat(12_001))],
+    selectedBlockIds: ['huge'],
+    maxChars: 12_000,
   });
   assert.equal(oversized.truncated, true);
-  assert.equal(oversized.text, '');
-  assert.deepEqual(oversized.blockIds, []);
+  assert.equal(oversized.truncatedReason, 'maxChars');
+  assert.equal(oversized.text, 'a'.repeat(12_000));
+  assert.equal(oversized.totalChars, 12_000);
+  assert.deepEqual(oversized.blockIds, ['huge']);
+});
+
+test('a single oversized first block keeps a formula-safe non-empty prefix', () => {
+  const formulaText = `${'a'.repeat(100)}\n\n$$\nx+y\n$$\n\n${'b'.repeat(200)}`;
+  const payload = extractStructuredBlocksPayload({
+    visibleBlocks: [block('huge', 'paragraph', '')],
+    selectedBlockIds: ['huge'],
+    blockOverrides: { huge: formulaText },
+    maxChars: 105,
+  });
+  assert.equal(payload.truncated, true);
+  assert.equal(payload.truncatedReason, 'maxChars');
+  assert.equal(payload.text, 'a'.repeat(100));
+  assert.equal(payload.totalChars, 100);
+  assert.deepEqual(payload.blockIds, ['huge']);
+  assert.doesNotMatch(payload.text, /\$/);
 });
 
 test('custom limits, simultaneous limits, and empty selection are explicit', () => {
   const visibleBlocks = [block('a'), block('b'), block('c')];
-  const payload = extractStructuredBlocksPayload({ visibleBlocks, selectedBlockIds: ['a', 'b', 'c'], maxBlocks: 2, maxChars: 1 });
+  const payload = extractStructuredBlocksPayload({
+    visibleBlocks, selectedBlockIds: ['a', 'b', 'c'], maxBlocks: 2, maxChars: 1,
+  });
   assert.equal(payload.text, 'a');
+  assert.equal(payload.totalChars, 1);
   assert.equal(payload.truncatedReason, 'maxBlocksAndChars');
+  const blockLimited = extractStructuredBlocksPayload({
+    visibleBlocks, selectedBlockIds: ['a', 'b', 'c'], maxBlocks: 2,
+  });
+  assert.equal(blockLimited.text, 'a\n\nb');
+  assert.equal(blockLimited.truncatedReason, 'maxBlocks');
   const empty = extractStructuredBlocksPayload({ visibleBlocks, selectedBlockIds: [] });
   assert.equal(empty.text, '');
+  assert.equal(empty.totalChars, 0);
   assert.equal(empty.pageRange, undefined);
   assert.equal(empty.pdfLocation, undefined);
   assert.equal(empty.truncated, false);

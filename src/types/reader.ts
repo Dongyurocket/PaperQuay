@@ -716,6 +716,8 @@ export interface TextSelectionPayload {
   structuredBlocks?: StructuredExcerptBlock[];
   sectionPath?: string[];
   pageRange?: { startPage: number; endPage: number };
+  /** Cross-page PDF selection may span pages whose text layer is not currently mounted. */
+  incompleteCrossPageTextLayer?: boolean;
   anchorClientX: number;
   anchorClientY: number;
   anchorClientRect?: ClientAnchorRect;
@@ -740,6 +742,7 @@ export interface SelectedExcerpt {
   structuredBlocks?: StructuredExcerptBlock[];
   sectionPath?: string[];
   pageRange?: { startPage: number; endPage: number };
+  incompleteCrossPageTextLayer?: boolean;
   createdAt: number;
   anchorClientX?: number;
   anchorClientY?: number;

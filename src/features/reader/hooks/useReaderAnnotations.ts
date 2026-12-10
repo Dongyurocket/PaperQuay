@@ -9,6 +9,7 @@ import type {
   TextSelectionSource,
 } from '../../../types/reader';
 import {
+  AUTO_TRANSLATE_SELECTION_MAX_CHARS,
   isEditableTarget,
   normalizeSelectedText,
   normalizeStructuredSelectedText,
@@ -81,6 +82,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
         blockId: selection.blockId,
         blockIds: selection.blockIds,
         pageRange: selection.pageRange,
+        incompleteCrossPageTextLayer: selection.incompleteCrossPageTextLayer,
         structuredBlocks: selection.structuredBlocks,
         sectionPath: selection.sectionPath,
         createdAt: Date.now(),
@@ -308,6 +310,11 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
       !settings.enableSelectionTranslation ||
       !settings.autoTranslateSelection
     ) {
+      return;
+    }
+
+    // Keep the full captured excerpt; only skip the automatic translation request.
+    if (selectedExcerpt.text.length > AUTO_TRANSLATE_SELECTION_MAX_CHARS) {
       return;
     }
 

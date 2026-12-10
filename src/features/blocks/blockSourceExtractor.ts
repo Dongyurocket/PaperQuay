@@ -15,6 +15,9 @@ import {
   formatTranslatedTableContentAsMarkdown,
   parseTranslatedTablePayload,
 } from '../../utils/tableTranslation.ts';
+import { normalizeStructuredSelectionText } from '../../utils/text.ts';
+
+export const DEFAULT_STRUCTURED_BLOCKS_MAX_CHARS = 500_000;
 
 export interface StructuredBlocksPayloadOptions {
   visibleBlocks: PositionedMineruBlock[];
@@ -28,6 +31,7 @@ export interface StructuredBlocksPayloadOptions {
 
 export interface StructuredBlocksPayload {
   text: string;
+  totalChars: number;
   blockIds: string[];
   structuredBlocks: StructuredExcerptBlock[];
   sectionPath: string[];
@@ -88,8 +92,8 @@ export function extractStructuredBlocksPayload(options: StructuredBlocksPayloadO
   const {
     visibleBlocks, blockOverrides = {}, translations = {}, preferredSource = 'original',
   } = options;
-  const maxChars = Math.max(0, Math.floor(options.maxChars ?? 12_000));
-  const maxBlocks = Math.max(0, Math.floor(options.maxBlocks ?? 15));
+  const maxChars = Math.max(0, Math.floor(options.maxChars ?? DEFAULT_STRUCTURED_BLOCKS_MAX_CHARS));
+  const maxBlocks = Math.max(0, Math.floor(options.maxBlocks ?? Number.POSITIVE_INFINITY));
   const selectedIds = new Set(options.selectedBlockIds);
   const selected = visibleBlocks.filter((block) => selectedIds.has(block.blockId));
   const firstIndex = selected.length ? visibleBlocks.indexOf(selected[0]) : 0;
@@ -121,6 +125,20 @@ export function extractStructuredBlocksPayload(options: StructuredBlocksPayloadO
     // not fit is omitted, and the action bar explicitly reports the retained prefix.
     if (chars + separator + text.length > maxChars) {
       charsExceeded = true;
+      if (structuredBlocks.length === 0 && maxChars > 0) {
+        // A single oversized first block must never collapse the entire payload to empty.
+        // Retain a formula-safe prefix so local copy/note actions remain usable.
+        const prefix = normalizeStructuredSelectionText(text, { maxLength: maxChars });
+        if (prefix) {
+          structuredBlocks.push({
+            blockId: block.blockId,
+            blockType: block.type,
+            pageIndex: block.pageIndex,
+            text: prefix,
+            hasBBox: isValidBBox(block.bbox),
+          });
+        }
+      }
       break;
     }
     chars += separator + text.length;
@@ -138,8 +156,10 @@ export function extractStructuredBlocksPayload(options: StructuredBlocksPayloadO
   const located = included.find((block) => isValidBBox(block.bbox));
   const pages = included.map((block) => block.pageIndex + 1);
   const blocksExceeded = selected.length > maxBlocks;
+  const text = structuredBlocks.map((block) => block.text).filter(Boolean).join('\n\n');
   const payload: StructuredBlocksPayload = {
-    text: structuredBlocks.map((block) => block.text).filter(Boolean).join('\n\n'),
+    text,
+    totalChars: text.length,
     blockIds,
     structuredBlocks,
     sectionPath: headings.map((heading) => heading.text),

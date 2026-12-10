@@ -123,6 +123,33 @@ export function getScopedSelectionPayload(container: HTMLElement | null): TextSe
   }
 
   const range = selection.getRangeAt(0);
+  const startPageElement = nodeToElement(range.startContainer)?.closest('.page[data-page-number]');
+  const endPageElement = nodeToElement(range.endContainer)?.closest('.page[data-page-number]');
+  const startPage =
+    startPageElement instanceof HTMLElement ? Number(startPageElement.dataset.pageNumber) : NaN;
+  const endPage =
+    endPageElement instanceof HTMLElement ? Number(endPageElement.dataset.pageNumber) : NaN;
+  let incompleteCrossPageTextLayer = false;
+
+  if (
+    Number.isFinite(startPage)
+    && Number.isFinite(endPage)
+    && startPage > 0
+    && endPage > startPage
+  ) {
+    for (let pageNumber = startPage; pageNumber <= endPage; pageNumber += 1) {
+      const pageElement = container.querySelector<HTMLElement>(
+        `.page[data-page-number="${pageNumber}"]`,
+      );
+      const textLayer = pageElement?.querySelector<HTMLElement>('.textLayer');
+
+      if (!pageElement || !textLayer || !textLayer.textContent?.trim()) {
+        incompleteCrossPageTextLayer = true;
+        break;
+      }
+    }
+  }
+
   const commonAncestor = range.commonAncestorContainer;
   const commonAncestorElement = nodeToElement(commonAncestor);
   const anchorElement = nodeToElement(selection.anchorNode);
@@ -184,6 +211,7 @@ export function getScopedSelectionPayload(container: HTMLElement | null): TextSe
     anchorClientRect,
     placement: 'bottom',
     pdfLocation,
+    ...(incompleteCrossPageTextLayer ? { incompleteCrossPageTextLayer: true } : {}),
   };
 }
 

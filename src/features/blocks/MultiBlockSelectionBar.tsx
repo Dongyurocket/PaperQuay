@@ -7,6 +7,10 @@ import { toast } from '../../ui/toast';
 import { cn } from '../../utils/cn';
 import type { StructuredBlocksPayload } from './blockSourceExtractor';
 
+function formatCompactCharCount(value: number): string {
+  return value >= 1_000 ? `${(value / 1_000).toFixed(1)}k` : String(value);
+}
+
 export interface MultiBlockSelectionBarProps {
   payload: StructuredBlocksPayload;
   selectedBlocks: PositionedMineruBlock[];
@@ -32,6 +36,23 @@ export function MultiBlockSelectionBar({
   const start = Math.min(...pages);
   const end = Math.max(...pages);
   const pageLabel = pages.length ? start === end ? `P${start}` : `P${start}–P${end}` : '';
+  const compactCharCount = formatCompactCharCount(payload.totalChars);
+  const selectionSummary = [
+    l(`已选 ${selectedBlocks.length} 块`, `${selectedBlocks.length} blocks selected`),
+    pageLabel,
+    l(`${compactCharCount} 字符`, `${compactCharCount} chars`),
+  ].filter(Boolean).join(' · ');
+  const truncatedScope = payload.selectedBlockCount > 1
+    ? l(
+        `前 ${payload.blockIds.length}/${payload.selectedBlockCount} 块`,
+        `the first ${payload.blockIds.length} of ${payload.selectedBlockCount} blocks`,
+      )
+    : l('当前块的安全前缀', 'a safe prefix of this block');
+  const truncatedLimit = payload.truncatedReason === 'maxBlocks'
+    ? l('块数', 'block count')
+    : payload.truncatedReason === 'maxChars'
+      ? l('字符', 'character count')
+      : l('块数或字符', 'block or character count');
   const disabled = !payload.text.trim();
   const controlProps = { 'data-pq-selection-ignore': 'true', className: 'select-none px-2 text-xs' } as const;
 
@@ -55,7 +76,7 @@ export function MultiBlockSelectionBar({
         <div className="flex flex-wrap items-center gap-1">
           <Button {...controlProps} size="sm" variant="ghost" aria-expanded={expanded} aria-controls={listId} onClick={() => setExpanded((value) => !value)}>
             <CheckSquare className="mr-1 h-3.5 w-3.5" />
-            {l(`已选 ${selectedBlocks.length} 块`, `${selectedBlocks.length} blocks selected`)} · {pageLabel}
+            {selectionSummary}
             <ChevronDown className={cn('ml-1 h-3.5 w-3.5', expanded && 'rotate-180')} />
           </Button>
           {payload.formulaCount || payload.tableCount ? (
@@ -84,8 +105,16 @@ export function MultiBlockSelectionBar({
         {payload.truncated ? (
           <p role="status" className="px-2 text-xs text-[var(--pq-warning)]">
             {l(
-              `超过 15 块或 12,000 字符上限，本次仅使用前 ${payload.blockIds.length} 个完整块；可移除块后重试。`,
-              `Limit: 15 blocks / 12,000 characters. Using the first ${payload.blockIds.length} complete blocks; remove blocks to retry.`,
+              `已达到单次提取的${truncatedLimit}上限，本次仅保留${truncatedScope}（${payload.totalChars.toLocaleString()} 字符）；复制 Markdown 与加入笔记也仅包含此范围。`,
+              `The single-extraction ${truncatedLimit} limit was reached. Only ${truncatedScope} (${payload.totalChars.toLocaleString()} chars) is included; Copy Markdown and Add to Note use this same range.`,
+            )}
+          </p>
+        ) : null}
+        {!payload.truncated && payload.totalChars > 20_000 ? (
+          <p role="status" className="px-2 text-xs text-[var(--pq-text-muted)]">
+            {l(
+              '内容较长，AI 提炼将自动分段处理；复制 Markdown 与加入笔记均保留完整文本。',
+              'This selection is long. AI distillation will process it in chunks automatically; Copy Markdown and Add to Note keep the full text.',
             )}
           </p>
         ) : null}

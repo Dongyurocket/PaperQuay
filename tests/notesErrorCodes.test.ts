@@ -92,6 +92,14 @@ test('distill error codes map bilingually', () => {
   );
   assert.equal(noteErrorMessage('NOTE_DISTILL_FAILED: upstream 500', en), 'Failed to distill the excerpt');
   assert.equal(noteErrorMessage('NOTE_DISTILL_FAILED: upstream 500', zh), '提炼摘录失败');
+  assert.equal(
+    noteErrorMessage('NOTE_DISTILL_OUTPUT_TRUNCATED: model output incomplete', zh),
+    '提炼结果因模型最大输出长度限制被截断，请在模型设置中调大最大输出 Token、切换到「精炼要点」模式或缩小单次选区后重试',
+  );
+  assert.equal(
+    noteErrorMessage('NOTE_DISTILL_OUTPUT_TRUNCATED: model output incomplete', en),
+    'The distilled output was truncated by the model max output token limit. Increase max output tokens in model settings, switch to Concise mode, or narrow the selection and try again.',
+  );
 });
 
 test('noteSearchWarningText maps known backend warnings and never returns raw text', () => {
@@ -192,6 +200,19 @@ test('distillExcerpt throws stable-code errors instead of Chinese messages', asy
       assert.ok(error instanceof Error);
       assert.equal(noteErrorCode(error), 'NOTE_DISTILL_FAILED');
       assert.match(error.message, /^NOTE_DISTILL_FAILED: .*upstream exploded/);
+      return true;
+    });
+
+    globals.__distillInvoke = async () => {
+      throw new Error(
+        "Error invoking remote method 'paperquay:invoke': Error: NOTE_DISTILL_OUTPUT_TRUNCATED: JSON incomplete",
+      );
+    };
+    await assert.rejects(distillExcerpt({ text: 'x' }), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(noteErrorCode(error), 'NOTE_DISTILL_OUTPUT_TRUNCATED');
+      assert.match(error.message, /^NOTE_DISTILL_OUTPUT_TRUNCATED: /);
+      assert.match(error.message, /JSON incomplete/);
       return true;
     });
 
@@ -304,5 +325,6 @@ test('noteDistill source no longer throws raw Chinese messages (static guard)', 
   const source = readFileSync(resolve(process.cwd(), 'src/services/noteDistill.ts'), 'utf8');
   assert.match(source, /NOTE_DISTILL_MODEL_MISSING/);
   assert.match(source, /NOTE_DISTILL_FAILED/);
+  assert.match(source, /NOTE_DISTILL_OUTPUT_TRUNCATED/);
   assert.doesNotMatch(source, /throw new Error\('请先在模型设置中配置可用的问答或 Agent 模型。'\)/);
 });

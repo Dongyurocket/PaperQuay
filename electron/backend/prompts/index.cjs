@@ -5,6 +5,8 @@ const qaPrompt = require('./qaPrompt.cjs');
 const summaryPrompt = require('./summaryPrompt.cjs');
 const translationPrompt = require('./translationPrompt.cjs');
 const noteDistillPrompt = require('./noteDistillPrompt.cjs');
+const noteDistillChunking = require('./noteDistillChunking.cjs');
+const tokenBudget = require('./tokenBudget.cjs');
 const metadataPrompt = require('./metadataPrompt.cjs');
 const blockReparsePrompt = require('./blockReparsePrompt.cjs');
 const queryRewritePrompt = require('./queryRewritePrompt.cjs');
@@ -40,6 +42,8 @@ const PROMPT_REGISTRY = Object.freeze({
     id: 'noteDistill',
     version: PROMPT_VERSIONS.noteDistill,
     buildSystemPrompt: noteDistillPrompt.buildNoteDistillPrompt,
+    buildMapPrompt: noteDistillPrompt.buildNoteDistillMapPrompt,
+    buildReducePrompt: noteDistillPrompt.buildNoteDistillReducePrompt,
     parseResponse: noteDistillPrompt.parseNoteDistillResponse,
   },
   metadata: {
@@ -71,6 +75,8 @@ module.exports = {
   ...summaryPrompt,
   ...translationPrompt,
   ...noteDistillPrompt,
+  ...noteDistillChunking,
+  ...tokenBudget,
   ...metadataPrompt,
   ...blockReparsePrompt,
   ...queryRewritePrompt,

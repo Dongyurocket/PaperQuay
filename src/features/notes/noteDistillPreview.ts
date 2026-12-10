@@ -19,6 +19,7 @@ export interface DistillPreviewState {
   reidentifyRequested: boolean;
   aiEnhanced: boolean;
   fallbackNotice: string | null;
+  distillMeta?: NoteDistillResult['meta'] | null;
   distillMode: NoteDistillMode;
   userFocus: string;
   suggestedTags: string[];
@@ -44,6 +45,7 @@ export function createDistillPreviewState(input: {
     reidentifyRequested: false,
     aiEnhanced: false,
     fallbackNotice: null,
+    distillMeta: null,
     distillMode: 'auto',
     userFocus: '',
     suggestedTags: [],
@@ -121,7 +123,7 @@ export function getDistillPreviewSource(state: DistillPreviewState): SelectedExc
 }
 
 export function markDistillPreviewProcessing(state: DistillPreviewState): DistillPreviewState {
-  return { ...state, phase: 'processing', fallbackNotice: null };
+  return { ...state, phase: 'processing', fallbackNotice: null, distillMeta: null };
 }
 
 export function markDistillPreviewReady(
@@ -136,6 +138,7 @@ export function markDistillPreviewReady(
     sourceText: result.sourceText?.trim() || state.sourceText,
     aiEnhanced: result.aiEnhanced === true,
     fallbackNotice: result.fallbackNotice ?? null,
+    distillMeta: result.meta ?? null,
     suggestedTags: [...(result.suggestedTags ?? [])],
     selectedTags: [...(result.suggestedTags ?? [])],
     kind: result.kind,

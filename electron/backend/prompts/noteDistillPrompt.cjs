@@ -5,6 +5,7 @@ const { stripUnclosedThinkTags } = require('../../../src/shared/blockReparseSani
 const { parseJsonObjectTolerant } = require('./jsonHelpers.cjs');
 
 const NOTE_DISTILL_PROMPT_VERSION = PROMPT_VERSIONS.noteDistill;
+const MAX_NOTE_DISTILL_TEXT_CHARS = 500_000;
 const DISTILL_MODES = ['auto', 'concise', 'equation', 'method', 'result'];
 const NOTE_DISTILL_KINDS = ['definition', 'method', 'equation', 'result', 'background', 'synthesis'];
 
@@ -12,13 +13,18 @@ function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
-function resolveDistillLanguageInstruction(outputLanguage) {
+function resolveDistillLanguageInstruction(outputLanguage, options = {}) {
   const lang = cleanString(outputLanguage);
+  const includeTitle = options.includeTitle !== false;
   if (!lang || lang === 'follow-excerpt') {
-    return 'Keep the excerpt language: Chinese excerpt → Simplified Chinese note; English excerpt → English note.';
+    return includeTitle
+      ? 'Keep the excerpt language: Chinese excerpt → Simplified Chinese note; English excerpt → English note.'
+      : 'Keep the excerpt language: Chinese excerpt → Simplified Chinese Markdown; English excerpt → English Markdown.';
   }
   const normalized = /^(?:chinese|zh|zh-cn|简体中文|中文)$/i.test(lang) ? 'Simplified Chinese' : lang;
-  return `Write both "title" and "text" in ${normalized} (even if the source excerpt is in another language, translate/paraphrase faithfully while keeping key original technical terms in parentheses when helpful).`;
+  return includeTitle
+    ? `Write both "title" and "text" in ${normalized} (even if the source excerpt is in another language, translate/paraphrase faithfully while keeping key original technical terms in parentheses when helpful).`
+    : `Write the Markdown digest in ${normalized} (even if the source excerpt is in another language, translate/paraphrase faithfully while keeping key original technical terms in parentheses when helpful).`;
 }
 
 function normalizeDistillMode(value) {
@@ -35,6 +41,7 @@ function buildNoteDistillPrompt(options = {}) {
   return [
     `You are an academic note assistant. Prompt version: ${NOTE_DISTILL_PROMPT_VERSION}.`,
     'Distill the supplied PDF excerpt into one structured excerpt card.',
+    'The input may arrive either as structured "blocks" or as a plain "excerpt"; treat whichever field is present as the complete source selection.',
     'Work silently, then output ONLY one valid JSON object. Do not output code fences, comments, <think> blocks, or explanatory text outside JSON.',
     `Output language rule: ${languageRule}`,
     `Selected distill mode: ${mode}.`,
@@ -47,6 +54,7 @@ function buildNoteDistillPrompt(options = {}) {
     '- result: state the core finding, retain quantitative metrics including value, baseline, improvement, and operating condition, then state limitations.',
     'Length and evidence rules:',
     '- If the input is short (<150 words or <250 Chinese characters), stay brief and direct in 2–4 lines; never expand it with generic explanation.',
+    '- If the input spans multiple blocks or exceeds 2,000 characters, organize the result with logical ### subheadings or grouped bullets and cover all key points, formulas, tables, and quantitative findings from the beginning, middle, and end without dropping the later portion.',
     '- State the object, mechanism, conditions, and conclusion directly. Do not use empty academic boilerplate such as “this paragraph points out” or “the authors innovatively propose”.',
     '- Never invent facts, symbols, symbol meanings, units, assumptions, formulas, references, or external conclusions. If a symbol is undefined, keep the original symbol or say that the source does not explain it.',
     '- Clean OCR and layout artifacts only when the meaning is clear. Preserve exact technical terms, numerical values, baselines, conditions, and conclusions.',
@@ -71,8 +79,86 @@ function buildNoteDistillPrompt(options = {}) {
   ].join('\n');
 }
 
+function normalizeBatchNumber(value, fallback) {
+  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : fallback;
+}
+
+function buildNoteDistillMapPrompt(options = {}) {
+  const mode = normalizeDistillMode(options.distillMode);
+  const languageRule = resolveDistillLanguageInstruction(options.outputLanguage, {
+    includeTitle: false,
+  });
+  const batchIndex = normalizeBatchNumber(options.batchIndex, 1);
+  const totalBatches = Math.max(batchIndex, normalizeBatchNumber(options.totalBatches, 1));
+  const isReduceStage = options.stage === 'reduce';
+
+  return [
+    `You are an academic note assistant. Prompt version: ${NOTE_DISTILL_PROMPT_VERSION}.`,
+    isReduceStage
+      ? `Reduce stage: merge ${totalBatches} ordered intermediate digests into one faithful consolidated Markdown digest.`
+      : `Map stage: extract a faithful intermediate digest for batch ${batchIndex} of ${totalBatches}.`,
+    `Output language rule: ${languageRule}`,
+    `Selected distill mode: ${mode}.`,
+    '- If userFocus is provided in the input, prioritize it while preserving all source evidence.',
+    'This is an intermediate step. Output plain Markdown only; do not output JSON, code fences, or explanatory commentary.',
+    'Preserve every core point, exact LaTeX formula, symbol definition, unit, numerical value, baseline, operating condition, table finding, limitation, and conclusion in this input.',
+    'Deduplicate only genuine repetition. Never invent facts, formulas, symbols, units, or conclusions.',
+    'Cover the input from beginning to end; do not drop later details.',
+    options.hasSectionPath === true
+      ? 'A section path is available in the input; use it only for local terminology and context.'
+      : 'Do not infer a section path that is not present in the input.',
+    '- Use $...$ for inline math and standalone $$...$$ paragraphs for display math.',
+    '- Use standard GFM tables with consistent columns when preserving tabular evidence.',
+  ].join('\n');
+}
+
+function buildNoteDistillReducePrompt(options = {}) {
+  const mode = normalizeDistillMode(options.distillMode);
+  const languageRule = resolveDistillLanguageInstruction(options.outputLanguage);
+  const batchCount = normalizeBatchNumber(options.batchCount, 1);
+  const isAppend = options.isAppend === true;
+
+  if (options.intermediate === true) {
+    return buildNoteDistillMapPrompt({
+      ...options,
+      stage: 'reduce',
+      batchIndex: 1,
+      totalBatches: batchCount,
+    });
+  }
+
+  return [
+    `You are an academic note assistant. Prompt version: ${NOTE_DISTILL_PROMPT_VERSION}.`,
+    `Reduce stage: merge ${batchCount} ordered intermediate digests into ONE coherent excerpt card.`,
+    `Output language rule: ${languageRule}`,
+    `Selected distill mode: ${mode}.`,
+    '- If userFocus is provided in the input, prioritize it while preserving all source evidence.',
+    'Remove duplication while preserving every major point, exact LaTeX formula, symbol/unit, quantitative finding, baseline, condition, and conclusion from all digests.',
+    'If digests conflict, keep both values and note the source context instead of silently reconciling them.',
+    'Never invent facts, formulas, symbols, units, assumptions, references, or external conclusions.',
+    options.hasSectionPath === true
+      ? 'A section path is available; use it only to disambiguate local terminology.'
+      : 'Do not infer a section path that is not present in the input.',
+    isAppend
+      ? 'Use appendContext.cardTitle and appendContext.existingSummary as context, focus on incremental content, avoid repeating existing background, and keep terminology consistent.'
+      : 'Create a new card with only the minimum context required for clarity.',
+    'Tiptap Markdown contract:',
+    '- Use $...$ only for inline math.',
+    '- Put standalone formulas in their own paragraphs with blank lines around them: $$\n...\n$$.',
+    '- Use standard GFM tables with the same number of cells in every row.',
+    '- Do not emit a top-level # heading; use at most ### headings or bold lead-ins.',
+    'Work silently, then output ONLY one valid JSON object. Do not output code fences, comments, <think> blocks, or explanatory text outside JSON.',
+    'Return exactly this JSON shape:',
+    '{"title":"<=30 character precise title","kind":"definition|method|equation|result|background|synthesis","text":"Markdown body","suggestedTags":["tag 1","tag 2"]}',
+    'The title must identify the core object plus mechanism or conclusion. suggestedTags may contain at most 3 concise tags.',
+    'Escape LaTeX backslashes inside JSON strings (for example, "\\\\alpha" and "\\\\frac{a}{b}").',
+  ].join('\n');
+}
+
 function notePolishText(value) {
-  return typeof value === 'string' ? value.trim().slice(0, 60_000) : '';
+  return typeof value === 'string'
+    ? value.trim().slice(0, MAX_NOTE_DISTILL_TEXT_CHARS)
+    : '';
 }
 
 function looksLikeMalformedJsonPayload(raw) {
@@ -168,7 +254,10 @@ function parseNoteDistillResponse(value) {
 
 module.exports = {
   NOTE_DISTILL_PROMPT_VERSION,
+  MAX_NOTE_DISTILL_TEXT_CHARS,
+  buildNoteDistillMapPrompt,
   buildNoteDistillPrompt,
+  buildNoteDistillReducePrompt,
   notePolishText,
   parseNoteDistillResponse,
 };

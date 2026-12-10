@@ -131,6 +131,20 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
     l,
   );
   const excerpt = String(node.attrs.excerpt || '');
+  const blockIds = (Array.isArray(node.attrs.blockIds) ? node.attrs.blockIds : [])
+    .filter((value: unknown): value is string => typeof value === 'string' && value.trim().length > 0);
+  const compactCharCount = excerpt.length >= 1_000
+    ? `${(excerpt.length / 1_000).toFixed(1)}k`
+    : String(excerpt.length);
+  const expandLabel = blockIds.length > 1
+    ? l(
+        `展开原文（${blockIds.length} 块 · ${compactCharCount} 字符）`,
+        `Expand source (${blockIds.length} blocks · ${compactCharCount} chars)`,
+      )
+    : l(
+        `展开原文（${compactCharCount} 字符）`,
+        `Expand source (${compactCharCount} chars)`,
+      );
   const collapsible = excerpt.length > 360 || excerpt.split(/\r?\n/).length > 6;
   const [expanded, setExpanded] = useState(false);
   const aiEnhanced = isAiEnhancedAnchor({ aiEnhanced: node.attrs.aiEnhanced === true });
@@ -145,7 +159,14 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
       data-type="note-anchor-block"
       spellCheck={false}
     >
-      <blockquote className={cn('pq-note-anchor-card-quote', collapsible && !expanded && 'max-h-36 overflow-hidden')} contentEditable={false}>
+      <blockquote
+        className={cn(
+          'pq-note-anchor-card-quote',
+          collapsible && !expanded && 'max-h-36 overflow-hidden',
+          collapsible && expanded && 'max-h-[480px] overflow-y-auto',
+        )}
+        contentEditable={false}
+      >
         <span aria-hidden="true">“</span>
         {excerpt ? <NoteMathText value={excerpt} /> : l('无摘录文本', 'No excerpt text')}
         <span aria-hidden="true">”</span>
@@ -165,7 +186,7 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
             setExpanded((value) => !value);
           }}
         >
-          {expanded ? l('收起原文', 'Collapse source') : l('展开原文', 'Expand source')}
+          {expanded ? l('收起原文', 'Collapse source') : expandLabel}
         </Button>
       ) : null}
       <figcaption className="pq-note-anchor-card-meta" contentEditable={false}>
