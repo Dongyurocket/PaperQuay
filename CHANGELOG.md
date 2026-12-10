@@ -4,6 +4,32 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.2] - 2026-12-10
+
+本版本彻底解除**阅读器选块、跨屏划选复制与摘录提炼笔记的内容长度截断限制**（Batch 1–4），将「全量无损采集/复制/存原文」与「模型单次上下文预算」解耦，并支持超长选区自动分段归约提炼（Map-Reduce，`note-distill-prompt-v4`）。
+
+### 新增与改进
+
+- **解除选块与划选硬截断（Batch 1）**：
+  - `src/features/blocks/blockSourceExtractor.ts` 取消默认 15 块 / 12,000 字符硬上限（默认不限块数，改用 `500,000` 字符防 OOM 上限并输出 `totalChars`），修复首块超限时整批变空导致按钮全灰的边界缺陷；`MultiBlockSelectionBar.tsx` 展示块数、页码与字数规模，并取消硬截断阻断提示。
+  - `documentReaderShared.ts` / `useReaderDocument.ts` 移除 PDF 划词 2,000 字符、纯 PDF 点击单块 4,000 字符及正文划选 12,000 字符静默截断；`useReaderAnnotations.ts` 与 `readerSelectionQuickActions.tsx` 将自动划词翻译保护独立为 `AUTO_TRANSLATE_SELECTION_MAX_CHARS = 3,000`（超长仅跳过自动翻译并展示完整字数徽标与手动翻译引导）。
+- **跨屏划选虚拟窗口包络与快捷选块（Batch 2）**：
+  - `src/features/blocks/blockViewerWindow.ts` 与 `BlockViewer.tsx` 实现 `expandVirtualWindowForSelection`（`DEFAULT_MAX_PINNED_SELECTION_SPAN = 120`，精确守恒上下 padding），在拖选及选区存活期间固定锚点块防止 DOM 卸载导致跨屏划选 / `Ctrl+C` 丢前段；右键菜单新增「选中本节全部块」与「选中当前页全部块」。
+  - `src/features/pdf/pdfPageDomUtils.ts` 检测 PDF 跨页划选未渲染 `.textLayer` 缺口并在划词浮层提示右侧多选块。
+- **后端提炼去冗余、动态上下文预算与自动 Map-Reduce（Batch 3）**：
+  - 新增 `electron/backend/prompts/tokenBudget.cjs`（复用于 `summaryPrompt.cjs`）与 `noteDistillChunking.cjs`（按块/段落/句子边界切分，保护 `$$...$$`、`$...$` 与 GFM 表格行不劈断），两者纳入 `tsconfig.checkjs.json`。
+  - `src/shared/promptVersions.cjs` 与 `noteDistillPrompt.cjs` 升级至 `note-distill-prompt-v4`（`notePolishText` 提至 500k 防御线，补充长文首尾全覆盖规则及 Map/Reduce 提示词）；`aiCommands.cjs` 消除多块请求重复发送 `excerpt`（省约 50% 输入 Token），超预算自动执行 2 并发 Map-Reduce 并剥离 `<think>` 块，精准映射 Chat/Responses 输出截断为 `NOTE_DISTILL_OUTPUT_TRUNCATED`。
+- **多块锚点持久化与长原文稳态化（Batch 4）**：
+  - `electron/backend/noteStore.cjs` 的 `normalizeAnchors()` 完整保留去重 `blockIds` 与 `pageEndIndex`（SQLite 与 Vault Markdown 30,000 字符含公式往返无损）。
+  - `NoteDistillPreviewPanel.tsx` / `noteDistillPreview.ts` 新增源文本规模徽标、>10 块单块限高滚动与「已自动分 K 段整合」徽章；`src/features/notes/editor/extensions.tsx` 为 `NoteAnchorBlockView` 补齐展开按钮块数/字数提示与展开态 `max-h-[480px] overflow-y-auto`。
+
+### 验证
+
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 `checkJs` + `vite build`）：通过。
+- `npm run lint`：0 错误、184 条警告（阈值 206）。
+- `npm test`：2,035 项回归（新增及改动测试 48/48 + 35/35 + 19/19 全部通过；`noteVaultPerf.test.ts` 单跑 2/2 通过，最大停顿 4.48ms < 16ms）。
+- `git diff --check`：通过。
+
 ## [0.6.1] - 2026-12-10
 
 本版本完成**阅读器跨块划词净化、公式高保真复制与多选块提炼（`note-distill-prompt-v3`）**以及**侧边栏问答自适应多轮检索（Adaptive Multi-Round Retrieval）**两项核心能力升级。
