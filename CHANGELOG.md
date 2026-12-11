@@ -4,6 +4,32 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.3] - 2026-12-11
+
+本版本完成 **6 批次 / 44 项全链路综合缺陷修复、性能优化、架构拆解与工程门禁清零**（详细记录与 Windows 打包版实机验收报告见 `docs/changes/2026-12-11-comprehensive-remediation-and-acceptance.md`）。
+
+### 修复与安全加固
+
+- **安全边界与主进程韧性（A1–A7）**：`pathPolicy` 移除通用 `dataDir` 写根并封堵 `restore-summary.json` 删目录链路；Notes Vault 接入 `pathPolicy`、防 `.paperquay-vault.json` 路径穿越、修 `2^N` 冲突风暴并加互斥锁；修复 `zoteroCommands` 漏 `await`、`readZipWithAdm` 真实解压字节校验与远程下载 SSRF 防护、RetainPDF `spawn` `error` 监听与并发锁、`localPdfProtocol` 416/`URIError` 与 `HtmlAnswerFrame` 净化清理。
+- **自适应多轮 QA、选区护栏与 Map-Reduce（B1–B6）**：修复自适应 QA `selected` 范围失效、`draft_text_to_step` 缓冲串台、收尾轮越界与双协议 `tool_calls` 合并；为 500k 选区建立 Embedding / QA / 翻译 / 预览 / `localStorage` 独立护栏；Map-Reduce 补取消 IPC 并消除僵尸请求与双击重存；落地自适应 QA Batch 4 只读工具（`read_paper_figure` 含视觉附件与 `supportsVision` 透传、`search_notes_and_annotations` 独立 `[N*]`/`[ANN*]` 标注、`get_paper_graph_neighbors`）；修复 `qaSessionStore` 边界缺陷并在桌面与 MCP 删文事务内原子级联清理 QA 会话。
+- **Desktop ↔ MCP 一致性与工具链（C1–C10）**：共享 `paperIdentity.cjs` 与 `mineruBlockAdapter.cjs` 打通 `native-library:` 前缀、MinerU v1/v2/`middle.json` 与 `parse-edits` 哈希键；MCP 进程优雅退出并禁用误删桌面活跃 RAG staging；消除伪只读写盘并落实 `PAPERQUAY_MCP_EMBEDDING=off`；对齐多译版 `language`/`attachmentId`/`deletedFile`、图谱/参考文献归一化与 JSON-RPC 2.0/Schema 校验；修复 `sync-mcp-config --env-free`、`mcp-doctor` 存在性校验、`citationFormat`/`bibtex.ts` 显式键碰撞、`search_notes(auto)`、`yearTo` 与 `sync-skills` 递归哈希。
+- **阅读器、RAG 与后端存储性能（D1–D7）**：缓存 `BlockViewer` `renderableBlocks` 恢复 `memo` 并修拖拽选区卡死；修复 Local RAG 中止误写 60s 冷却、`ragWorker` 串行队列与 `ragSearch` 排除短路；修复 MathML `<msup>`/`<msub>` 损坏公式、PDF.js 计数条刷新、`page.cleanup()`/Canvas 释放与旋转几何、云端解析 `documentOpenGenerationRef` 守卫与 MinerU 重解析回滚备份；统一 SQLite `busy_timeout: 5000`、事务内 `compactVectorTable` 与保留快照 `user_version`；消除轻量命令全库 `store.load()`、异步化 Node 探测、外网超时/Crossref 并发上限与批量删共享 PDF 清理。
+- **四工作区 UX、对比度与无障碍（E1–E8）**：修复 `appSettingsCache` 密钥保存缓存回退并收敛单设置窗口；修复 `noteStore.updateNote` 冻结 `wordCount` 与 `notes_fts` 失同步、笔记工具栏/中文斜杠/删笔记确认、图谱 `pending`/`excluded` 筛选与保存锁死、文库状态栏与排除确认；浅色语义字色全量升至 WCAG AA `>= 4.5:1`（含修复阅读器快捷模板标签对比度）并清零 `bg-white/*` 逃逸；补齐双语/ARIA、全局 IME 守卫与 `Dialog` 焦点陷阱。
+
+### 架构、门禁与发布卫生（F1–F6）
+
+- **God Modules 拆分与工具收敛**：拆解 `knowledgeMcpService.cjs`（11 模块）、`assistantSidebarChat.tsx`（9 模块）、`useReaderQa.ts`（5 模块）、`utils.cjs`（5 模块），全部单文件 `<= 800` 行；收敛 6 组重复工具为单一真源。
+- **类型与 Lint 门禁清零**：`electron/` + `bin/`（123/123）与 `src/shared/`（19/19）达成 100% `checkJs` 覆盖并由单向棘轮锁定；184 条 `react-hooks/exhaustive-deps` 告警全部修复清零，`npm run lint` 收紧为 `--max-warnings 0`。
+- **打包瘦身与显式索引刷新入口**：移除零调用死依赖 `sql.js`/`sql-wasm.wasm` 与 4 个死 `src/services/*` 模块，`afterPack.cjs` 在 `app.asar` 缺失或损坏时硬失败；保持 `MINERU_RAG_EXTRACTOR_VERSION = 'mineru-chunks-v6'`，在设置页与文库批量栏提供纯本地比对 + 二次确认的「检查受解析更新影响的索引」入口；补齐 CI `mcp:doctor --ci` 与无头 `axe` 门禁。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `electron+bin` / `src/shared` `checkJs` + Vite 构建）：通过。
+- `npm test`：2,176 项（2,164 通过、0 失败、12 项 opt-in 跳过）。
+- `npm run mcp:doctor`（14 pass / 0 warn / 0 fail）、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail）、`npm run skills:check`（5/5 同步）与 `git diff --check`：全部通过。
+- 隔离 `--user-data-dir` Windows 打包版实机验收与 `PAPERQUAY_AXE=1` 双主题扫描：全部通过（0 `axe` violations、0 渲染异常）。
+
 ## [0.6.2] - 2026-12-10
 
 本版本彻底解除**阅读器选块、跨屏划选复制与摘录提炼笔记的内容长度截断限制**（Batch 1–4），将「全量无损采集/复制/存原文」与「模型单次上下文预算」解耦，并支持超长选区自动分段归约提炼（Map-Reduce，`note-distill-prompt-v4`）。
