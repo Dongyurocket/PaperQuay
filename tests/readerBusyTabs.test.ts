@@ -27,7 +27,7 @@ function session(id: string, messages: DocumentChatMessage[] = []): DocumentChat
 }
 
 function readSource(relativePath: string): string {
-  return readFileSync(path.join(process.cwd(), relativePath), 'utf8');
+  return readFileSync(path.join(process.cwd(), relativePath), 'utf8').replace(/\r\n/g, '\n');
 }
 
 test('a QA-only busy tab stays mounted past the mount limit', () => {

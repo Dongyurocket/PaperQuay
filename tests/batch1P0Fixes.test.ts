@@ -827,7 +827,7 @@ test('Group 4: RagChunkContextPreview key alignment resolves native-library bare
 
 test('Group 4: background Tab QA persistence, multi-citation regex, garbled copy fix, RAG-off scope fallback & useMemo deps', () => {
   const root = process.cwd();
-  const read = (rel: string) => readFileSync(path.join(root, rel), 'utf8');
+  const read = (rel: string) => readFileSync(path.join(root, rel), 'utf8').replace(/\r\n/g, '\n');
 
   // 1. useReaderDocument.ts QA persistence & unload flush useEffects are no longer gated by !isActive
   const docHook = read('src/features/reader/hooks/useReaderDocument.ts');
