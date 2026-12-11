@@ -1,6 +1,7 @@
 import type { JSONContent } from '@tiptap/core';
 import type { Note, NoteAnchor, UpdateNoteRequest } from '../../types/notes';
-import type { DocumentChatCitation } from '../../types/reader';
+import type { DocumentChatCitation, QaResearchSkillMeta } from '../../types/reader';
+import { getQaResearchSkill } from '../../shared/qaResearchSkills.cjs';
 import { parseMarkdownToTiptap } from '../../shared/markdownToTiptap.cjs';
 import { collectText } from '../notes/notesTiptap.ts';
 import { noteAnchorBlockFromAnchor } from '../notes/noteUtils.ts';
@@ -13,7 +14,8 @@ export function buildQaNoteContent(input: {
   paperTitle: string;
   messageId: string;
   createdAt: number;
-}): { content: string; contentJson: JSONContent; anchors: NoteAnchor[] } {
+  researchSkill?: QaResearchSkillMeta;
+}): { content: string; contentJson: JSONContent; anchors: NoteAnchor[]; pageKind: NonNullable<Note['pageKind']> } {
   const anchors: NoteAnchor[] = [];
   const anchorByCitationLabel = new Map<string, { id: string; label: string }>();
   const unlocated: string[] = [];
@@ -57,6 +59,7 @@ export function buildQaNoteContent(input: {
   return {
     content: baseContent,
     anchors,
+    pageKind: getQaResearchSkill(input.researchSkill?.id)?.noteExportPageKind ?? 'qa',
     contentJson: {
       ...document,
       content: [...(document.content ?? []), ...anchors.map(noteAnchorBlockFromAnchor)],

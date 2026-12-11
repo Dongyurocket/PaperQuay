@@ -15,18 +15,21 @@ const {
 } = require('./domains/shared.cjs');
 const {
   getPaperOutline,
+  listPaperFiguresAndTables,
   locateMineruFigureBlock,
   readMatchingPdfjsRepairPatch,
   readPaperFigure,
   resolveMineruCacheDir,
 } = require('./domains/mineru.cjs');
 const papersDomain = require('./domains/papers.cjs');
+const paperBriefsDomain = require('./domains/paperBriefs.cjs');
 const papersWriteDomain = require('./domains/papersWrite.cjs');
 const translatedPdfsDomain = require('./domains/translatedPdfs.cjs');
 const notesDomain = require('./domains/notes.cjs');
 const ragDomain = require('./domains/rag.cjs');
 const graphDomain = require('./domains/graph.cjs');
 const zoteroDomain = require('./domains/zotero.cjs');
+const qaSessionsDomain = require('./domains/qaSessions.cjs');
 
 /** @returns {any} */
 function loadLibraryStoreModule() {
@@ -165,7 +168,9 @@ class PaperQuayKnowledgeService {
    */
   assertWritable(allowWhileAppRunning) {
     if (String(process.env.PAPERQUAY_MCP_WRITE || '').trim().toLowerCase() === 'off') {
-      throw new Error('MCP write tools are disabled (PAPERQUAY_MCP_WRITE=off)');
+      throw Object.assign(new Error('MCP write tools are disabled (PAPERQUAY_MCP_WRITE=off)'), {
+        code: 'MCP_WRITE_DISABLED',
+      });
     }
 
     const pendingRestorePath = path.join(path.dirname(this.appPaths.dataDir), 'PaperQuay-restore', 'pending.json');
@@ -189,18 +194,18 @@ class PaperQuayKnowledgeService {
     }
 
     if (running === true) {
-      throw new Error(
+      throw Object.assign(new Error(
         '检测到 PaperQuay 桌面应用正在运行，已拒绝写入。'
         + '如需并行写入，显式传入 allowWhileAppRunning: true，并携带 expectedUpdatedAt（或删除预览版本）；'
         + '版本冲突会拒绝，不会静默覆盖。'
         + '也可以先关闭 PaperQuay 再重试。',
-      );
+      ), { code: 'APP_RUNNING_WRITE_BLOCKED' });
     }
     if (running === null) {
-      throw new Error(
+      throw Object.assign(new Error(
         '无法确认 PaperQuay 桌面应用是否正在运行，已保守拒绝写入。'
         + '请关闭可能运行的桌面实例后重试；若确认需要并行写，可显式传入 allowWhileAppRunning: true 并携带版本。',
-      );
+      ), { code: 'APP_RUNNING_WRITE_BLOCKED' });
     }
 
     return { running: false, requireVersion: false, warning: null };
@@ -231,6 +236,7 @@ class PaperQuayKnowledgeService {
   listAnnotations(options = {}) { return papersDomain.listAnnotations(this, options); }
   /** @param {Record<string, any>} [options] */
   getPaperBrief(options = {}) { return papersDomain.getPaperBrief(this, options); }
+  getPapersBrief(options = {}) { return paperBriefsDomain.getPapersBrief(this, options); }
   /** @param {Record<string, any>} [options] */
   getPaperDetails(options = {}) { return papersDomain.getPaperDetails(this, options); }
   listCategories() { return papersDomain.listCategories(this); }
@@ -241,6 +247,7 @@ class PaperQuayKnowledgeService {
   getPaperOutline(options = {}) { return getPaperOutline(this, options); }
   /** @param {Record<string, any>} [options] */
   readPaperFigure(options = {}) { return readPaperFigure(this, options); }
+  listPaperFiguresAndTables(options = {}) { return listPaperFiguresAndTables(this, options); }
 
   // ---- RAG Domain ----
   getKnowledgeBaseStats() { return ragDomain.getKnowledgeBaseStats(this); }
@@ -255,6 +262,10 @@ class PaperQuayKnowledgeService {
   searchKnowledgeBase(options = {}) { return ragDomain.searchKnowledgeBase(this, options); }
   /** @param {Record<string, any>} [options] */
   readPaperContent(options = {}) { return ragDomain.readPaperContent(this, options); }
+
+  // ---- QA Sessions Read Domain ----
+  listQaSessions(options = {}) { return qaSessionsDomain.listQaSessions(this, options); }
+  getQaSession(options = {}) { return qaSessionsDomain.getQaSession(this, options); }
 
   // ---- Graph & References Domain ----
   /** @param {Record<string, any>} [options] */

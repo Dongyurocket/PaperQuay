@@ -6,6 +6,7 @@ import type {
   QaModelPreset,
   RagStorageStats,
   ReaderSettings,
+  ReaderSecrets,
 } from '../../types/reader';
 import type { LibrarySettings } from '../../types/library';
 import type { RagBatchOptions } from './useReaderRagIndexActions';
@@ -35,6 +36,8 @@ export interface ReaderPreferencesWindowProps {
   settings: ReaderSettings;
   librarySettings: LibrarySettings | null;
   zoteroLocalDataDir: string;
+  retainPdfCredentials?: Pick<ReaderSecrets, 'retainPdfPaddleToken' | 'retainPdfMineruToken' | 'retainPdfTranslationApiKey'>;
+  onRetainPdfCredentialChange?: (key: 'retainPdfPaddleToken' | 'retainPdfMineruToken' | 'retainPdfTranslationApiKey', value: string) => void;
   mineruApiToken: string;
   translationApiKey: string;
   summaryApiKey: string;

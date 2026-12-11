@@ -13,6 +13,7 @@ import {
 } from '../src/features/literature/retainPdfUiState.ts';
 import type {
   RetainPdfJob,
+  RetainPdfStageActions,
   RetainPdfStatus,
   RetainPdfTranslationEvent,
 } from '../src/services/retainPdf.ts';
@@ -252,6 +253,9 @@ const MOCKS: Record<string, string> = {
     export const getRetainPdfTranslation = (paperId) => globalThis.__retainPdfUiTest.getTranslation(paperId);
     export const startRetainPdfTranslationOnce = (paperId) => globalThis.__retainPdfUiTest.start(paperId);
     export const cancelRetainPdfTranslation = (paperId) => globalThis.__retainPdfUiTest.cancel(paperId);
+    export const getRetainPdfStageActions = (paperId) => globalThis.__retainPdfUiTest.getStageActions?.(paperId) ?? Promise.resolve({ available: false, jobId: '', stages: [] });
+    export const retryRetainPdfStage = (paperId, request) => globalThis.__retainPdfUiTest.retryStage?.(paperId, request) ?? Promise.reject(new Error('stage retry unavailable'));
+    export const downloadRetainPdfSideBySide = (paperId) => globalThis.__retainPdfUiTest.sideBySide?.(paperId) ?? Promise.reject(new Error('side-by-side unavailable'));
   `,
   event: `
     export async function listen(eventName, handler) {
@@ -312,6 +316,9 @@ interface PanelHarness {
   root: ReturnType<typeof createRoot>;
   startCalls: string[];
   cancelCalls: string[];
+  stageActionsCalls: string[];
+  retryStageCalls: Array<{ paperId: string; request: unknown }>;
+  sideBySideCalls: string[];
   listeners: Set<(event: { event: string; payload: RetainPdfTranslationEvent }) => void>;
   statusCalls: number;
   translationCalls: number;
@@ -342,9 +349,15 @@ async function mountPanel(options: {
   hasPdf?: boolean;
   locale?: 'zh-CN' | 'en-US';
   deferredTranslation?: boolean;
+  stageActionsValue?: RetainPdfStageActions;
+  retryResult?: RetainPdfJob;
+  sideBySideResult?: RetainPdfJob;
 } = {}): Promise<PanelHarness> {
   const startCalls: string[] = [];
   const cancelCalls: string[] = [];
+  const stageActionsCalls: string[] = [];
+  const retryStageCalls: Array<{ paperId: string; request: unknown }> = [];
+  const sideBySideCalls: string[] = [];
   const listeners = new Set<any>();
   let statusCalls = 0;
   let translationCalls = 0;
@@ -378,6 +391,18 @@ async function mountPanel(options: {
       cancelCalls.push(paperId);
       return cancelResult;
     },
+    getStageActions: async (paperId: string) => {
+      stageActionsCalls.push(paperId);
+      return options.stageActionsValue ?? { available: false, jobId: '', stages: [] };
+    },
+    retryStage: async (paperId: string, request: unknown) => {
+      retryStageCalls.push({ paperId, request });
+      return options.retryResult ?? job({ status: 'running' });
+    },
+    sideBySide: async (paperId: string) => {
+      sideBySideCalls.push(paperId);
+      return options.sideBySideResult ?? job({ status: 'attached' });
+    },
   };
 
   const container = document.createElement('div');
@@ -398,6 +423,9 @@ async function mountPanel(options: {
     root,
     startCalls,
     cancelCalls,
+    stageActionsCalls,
+    retryStageCalls,
+    sideBySideCalls,
     listeners,
     get statusCalls() { return statusCalls; },
     get translationCalls() { return translationCalls; },
@@ -495,6 +523,79 @@ test('失败时只显示映射后的错误，重试调用 start 并回到进行�
     assert.deepEqual(harness.startCalls, ['paper-1']);
     assert.equal(harness.hasButton('取消翻译'), true);
     assert.equal(harness.hasButton('重试'), false, '运行中不显示重试');
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test('Batch 5 阶段操作按钮按 stage-actions 展示并发送准确请求', async () => {
+  const harness = await mountPanel({
+    jobValue: job({
+      status: 'failed',
+      failureCode: 'translation_unresolved_items',
+      error: 'unresolved items',
+    }),
+    stageActionsValue: {
+      available: true,
+      jobId: 'job-1',
+      stages: [
+        { stage: 'translation', can_retry: true, create_new_job: true },
+        { stage: 'render', can_retry: true, create_new_job: false },
+        { stage: 'ocr', can_retry: true, create_new_job: true },
+      ],
+    },
+    retryResult: job({
+      status: 'failed',
+      failureCode: 'translation_unresolved_items',
+      error: 'unresolved items',
+    }),
+  });
+  try {
+    await waitFor(() => (
+      harness.hasButton('仅重试翻译')
+      && harness.hasButton('原地重渲染')
+      && harness.hasButton('彻底重跑')
+      && harness.hasButton('允许部分导出并重试')
+    ), 'stage retry buttons');
+    assert.deepEqual(harness.stageActionsCalls, ['paper-1']);
+
+    await harness.click('允许部分导出并重试');
+    await harness.click('仅重试翻译');
+    await harness.click('原地重渲染');
+    await harness.click('彻底重跑');
+
+    assert.deepEqual(harness.retryStageCalls, [
+      {
+        paperId: 'paper-1',
+        request: { stage: 'translation', createNewJob: true, allowPartialExport: true },
+      },
+      {
+        paperId: 'paper-1',
+        request: { stage: 'translation', createNewJob: true },
+      },
+      {
+        paperId: 'paper-1',
+        request: { stage: 'render', createNewJob: false },
+      },
+      {
+        paperId: 'paper-1',
+        request: { stage: 'ocr', createNewJob: true, forceFullReprocess: true },
+      },
+    ]);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+test('Batch 5 ready 状态提供双栏对照 PDF 下载并触发 IPC', async () => {
+  const harness = await mountPanel({
+    jobValue: job({ status: 'attached' }),
+    sideBySideResult: job({ status: 'attached' }),
+  });
+  try {
+    await waitFor(() => harness.hasButton('下载双栏对照 PDF'), 'side-by-side download button');
+    await harness.click('下载双栏对照 PDF');
+    assert.deepEqual(harness.sideBySideCalls, ['paper-1']);
   } finally {
     await harness.unmount();
   }
@@ -774,5 +875,68 @@ test('切换文献后迟到的旧任务结果不会覆盖新文献状态', async
     await act(async () => { root.unmount(); });
     container.remove();
     delete (globalThis as any).__retainPdfUiTest;
+  }
+});
+
+test('R1: encrypted credentials show upgrade/override guidance in both locales', async () => {
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const status = availableStatus();
+    status.config = { ...status.config!, ready: false, credentialEncryptedInRetainPdf: true, missing: ['PaddleOCR Token'] };
+    const state = deriveRetainPdfUiState({ status, job: null, hasPdf: true });
+    assert.equal(state.unavailableReason, 'credentialEncrypted');
+    assert.equal(state.canStart, false);
+    const harness = await mountPanel({ locale, statusValue: status });
+    try {
+      assert.match(harness.text(), locale === 'zh-CN' ? /升级 RetainPDF.*PaperQuay 设置/ : /Upgrade RetainPDF.*PaperQuay settings/);
+      assert.equal(harness.hasButton(locale === 'zh-CN' ? '开始翻译' : 'Start translation'), false);
+    } finally { await harness.unmount(); }
+  }
+  assert.equal(mapRetainPdfError(new Error('encrypted_credential_rejected')), 'credentialEncrypted');
+  assert.equal(mapRetainPdfError({ errorCode: 'encrypted_credential_rejected' }), 'credentialEncrypted');
+});
+
+test('R1: pending capability check leaves Start enabled and explains the launch check', async () => {
+  const status = availableStatus({ running: false });
+  status.config = { ...status.config!, ready: false, credentialEncryptedInRetainPdf: true, pendingCredentialRefCheck: true };
+  assert.equal(deriveRetainPdfUiState({ status, job: null, hasPdf: true }).canStart, true);
+  const harness = await mountPanel({ statusValue: status });
+  try {
+    assert.equal(harness.hasButton('开始翻译'), true);
+    assert.match(harness.text(), /自动检查凭证复用能力/);
+  } finally { await harness.unmount(); }
+});
+
+test('R5: degraded status is a gentle notice and keeps translation enabled', async () => {
+  const status = availableStatus({ degraded: true, healthStatus: 'degraded' });
+  const state = deriveRetainPdfUiState({ status, job: null, hasPdf: true });
+  assert.equal(state.degraded, true);
+  assert.equal(state.canStart, true);
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const harness = await mountPanel({ statusValue: status, locale });
+    try {
+      assert.match(harness.text(), locale === 'zh-CN' ? /暂时降级.*任务仍可提交/ : /components degraded.*jobs can still be submitted/);
+      assert.equal(harness.hasButton(locale === 'zh-CN' ? '开始翻译' : 'Start translation'), true);
+    } finally { await harness.unmount(); }
+  }
+});
+
+test('R7: structured failure advice is localized and never renders raw suggestions or stacks', async () => {
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const harness = await mountPanel({ locale, jobValue: job({
+      status: 'failed', failureCode: 'translation_unresolved_items', failedStage: 'translation',
+      failureCategory: 'quality', retryable: false, suggestion: 'at handler (secret stack trace)',
+    }) });
+    try {
+      assert.match(harness.text(), locale === 'zh-CN' ? /部分导出.*重试翻译阶段/ : /partial export.*translation stage/);
+      assert.doesNotMatch(harness.text(), /secret stack trace|at handler/);
+    } finally { await harness.unmount(); }
+  }
+  for (const [fields, expected] of [
+    [{ retryable: true }, 'retry'], [{ retryable: false }, 'checkSettings'],
+    [{ failureCategory: 'authentication' }, 'credential'],
+    [{ failureCode: 'encrypted_credential_rejected' }, 'credential'],
+  ] as const) {
+    const state = deriveRetainPdfUiState({ status: availableStatus(), hasPdf: true, job: job({ status: 'failed', ...fields }) });
+    assert.equal(state.failureAdvice, expected);
   }
 });

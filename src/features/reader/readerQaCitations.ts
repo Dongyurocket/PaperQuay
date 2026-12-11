@@ -203,7 +203,8 @@ export function injectCitationLinks(
       .replace(/\](?=\[[sS]?\d+\])/g, '] ');
 
     // Link [S1] or [1] (not already followed by a markdown link target `(...)`)
-    return expanded.replace(/\[([sS]?)(\d+)\](?!\()/g, (match, _prefix: string, num: string) => {
+    return expanded.replace(/\[((?:[sS]|N|ANN)?)(\d+)\](?!\()/g, (match, prefix: string, number: string) => {
+      const num = prefix === 'N' || prefix === 'ANN' ? `${prefix}${number}` : number;
       if (!labels.has(num)) {
         return match;
       }
@@ -278,7 +279,7 @@ export function findCitationByHref(
   }
 
   const normalizedHref = normalizeCitationHref(href);
-  const labelMatch = normalizedHref.match(/^#cite-(\d+)$/);
+  const labelMatch = normalizedHref.match(/^#cite-((?:N|ANN)?\d+)$/);
 
   if (!labelMatch) {
     return null;

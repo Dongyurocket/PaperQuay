@@ -83,7 +83,7 @@ test('mcp-doctor verifies env-free launchers exist on disk, fails when missing, 
     const missingCmdPath = path.join(tmpRoot, 'missing-dir', 'paperquay-mcp.cmd');
     const missingCmdResult = inspectMcpConfigEntry('missing-cmd', path.join(tmpRoot, 'mcp.json'), {
       command: 'cmd.exe', args: ['/d', '/c', missingCmdPath], env: {},
-    }, { expectedVersion: '0.5.5', expectedToolCount: 35 });
+    }, { expectedVersion: '0.5.5', expectedToolCount: 39 });
     assert.equal(missingCmdResult.level, 'FAIL');
     assert.match(missingCmdResult.detail, /launcher missing:/);
     assert.doesNotMatch(missingCmdResult.detail, /source entry/);
@@ -91,7 +91,7 @@ test('mcp-doctor verifies env-free launchers exist on disk, fails when missing, 
     const missingShPath = path.join(tmpRoot, 'missing-dir', 'paperquay-mcp.sh');
     const missingShResult = inspectMcpConfigEntry('missing-sh', path.join(tmpRoot, 'mcp.json'), {
       command: missingShPath, args: ['--data-dir', tmpRoot], env: {},
-    }, { expectedVersion: '0.5.5', expectedToolCount: 35 });
+    }, { expectedVersion: '0.5.5', expectedToolCount: 39 });
     assert.equal(missingShResult.level, 'FAIL');
     assert.match(missingShResult.detail, /launcher missing:/);
     assert.doesNotMatch(missingShResult.detail, /source entry/);
@@ -100,7 +100,7 @@ test('mcp-doctor verifies env-free launchers exist on disk, fails when missing, 
     writeFileSync(cmdPath, '@echo off\r\n');
     const cmdResult = inspectMcpConfigEntry('cmd', path.join(tmpRoot, 'mcp.json'), {
       command: 'cmd.exe', args: ['/d', '/c', cmdPath, '--data-dir', tmpRoot], env: {},
-    }, { expectedVersion: '0.5.5', expectedToolCount: 35 });
+    }, { expectedVersion: '0.5.5', expectedToolCount: 39 });
     assert.equal(cmdResult.level, 'PASS');
     assert.doesNotMatch(cmdResult.detail, /missing ELECTRON_RUN_AS_NODE/);
     assert.doesNotMatch(cmdResult.detail, /source entry/);
@@ -109,19 +109,18 @@ test('mcp-doctor verifies env-free launchers exist on disk, fails when missing, 
     writeFileSync(shPath, '#!/bin/sh\n');
     const shResult = inspectMcpConfigEntry('sh', path.join(tmpRoot, 'mcp.json'), {
       command: shPath, args: ['--data-dir', tmpRoot], env: {},
-    }, { expectedVersion: '0.5.5', expectedToolCount: 35 });
+    }, { expectedVersion: '0.5.5', expectedToolCount: 39 });
     assert.equal(shResult.level, 'PASS');
     assert.doesNotMatch(shResult.detail, /source entry/);
 
     const nodeResult = inspectMcpConfigEntry('node', path.join(tmpRoot, 'mcp.json'), {
       command: 'node', args: [path.join(tmpRoot, 'server.cjs')], env: { ELECTRON_RUN_AS_NODE: '1' },
-    }, { expectedVersion: '0.5.5', expectedToolCount: 35 });
+    }, { expectedVersion: '0.5.5', expectedToolCount: 39 });
     assert.match(nodeResult.detail, /absolute Node\.js >= 22\.13/);
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
-
 test('mcp-doctor parses Codex TOML single-quoted paths and # characters inside quotes without truncation', () => {
   const tmpRoot = mkdtempSync(path.join(tmpdir(), 'paperquay-toml-'));
   try {
@@ -183,10 +182,10 @@ test('mcp-doctor distinguishes valid, tampered, and lagging schema v2 bundles', 
   try {
     const bundleDir = makeBundle(tmpRoot, '0.5.5');
     const entry = { command: 'node', args: [path.join(bundleDir, 'server.cjs')], env: { ELECTRON_RUN_AS_NODE: '1' } };
-    assert.equal(inspectMcpConfigEntry('valid', 'mcp.json', entry, { expectedVersion: '0.5.5', expectedToolCount: 35 }).level, 'PASS');
+    assert.equal(inspectMcpConfigEntry('valid', 'mcp.json', entry, { expectedVersion: '0.5.5', expectedToolCount: 39 }).level, 'PASS');
 
     writeFileSync(path.join(bundleDir, 'server.cjs'), 'tampered');
-    const tampered = inspectMcpConfigEntry('tampered', 'mcp.json', entry, { expectedVersion: '0.5.5', expectedToolCount: 35 });
+    const tampered = inspectMcpConfigEntry('tampered', 'mcp.json', entry, { expectedVersion: '0.5.5', expectedToolCount: 39 });
     assert.equal(tampered.level, 'FAIL');
     assert.match(tampered.detail, /bundle integrity corruption/);
 
@@ -195,7 +194,7 @@ test('mcp-doctor distinguishes valid, tampered, and lagging schema v2 bundles', 
       const lagDir = makeBundle(lagRoot, '0.5.4');
       const lagging = inspectMcpConfigEntry('lagging', 'mcp.json', {
         command: 'node', args: [path.join(lagDir, 'server.cjs')], env: { ELECTRON_RUN_AS_NODE: '1' },
-      }, { expectedVersion: '0.5.5', expectedToolCount: 35 });
+      }, { expectedVersion: '0.5.5', expectedToolCount: 39 });
       assert.equal(lagging.level, 'WARN');
       assert.match(lagging.detail, /installed v0\.5\.4 vs repo v0\.5\.5/);
     } finally {

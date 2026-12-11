@@ -28,11 +28,13 @@ interface QaStreamEventPayload {
   maxRounds?: number;
   step?: QaRetrievalStep;
   citations?: DocumentChatCitation[];
+  noteCitations?: DocumentChatCitation[];
   qaContextPatch?: Partial<DocumentChatQaContext>;
   finalCitations?: DocumentChatCitation[];
   retrievalTrace?: QaRetrievalTrace;
   usage?: QaRetrievalTrace['usage'];
   fallbackReason?: string;
+  provenanceSummary?: QaRetrievalTrace['provenanceSummary'];
 }
 
 interface QaStreamHandlers {
@@ -50,6 +52,7 @@ interface QaStreamHandlers {
     retrievalTrace?: QaRetrievalTrace;
     usage?: QaRetrievalTrace['usage'];
     fallbackReason?: string;
+    provenanceSummary?: QaRetrievalTrace['provenanceSummary'];
   }) => void;
   onDone?: (fullText: string) => void;
   onError?: (message: string) => void;
@@ -129,7 +132,7 @@ export async function askDocumentOpenAICompatibleStream(
     }
 
     if (payload.kind === 'citations_snapshot') {
-      handlers.onCitationsSnapshot?.(payload.citations ?? [], payload.qaContextPatch);
+      handlers.onCitationsSnapshot?.([...(payload.citations ?? []), ...(payload.noteCitations ?? [])], payload.qaContextPatch);
       return;
     }
 
@@ -148,10 +151,12 @@ export async function askDocumentOpenAICompatibleStream(
     if (payload.kind === 'done') {
       retrievalDoneReceived = true;
       handlers.onRetrievalDone?.({
-        finalCitations: payload.finalCitations,
+        finalCitations: payload.finalCitations
+          ? [...payload.finalCitations, ...(payload.noteCitations ?? [])] : undefined,
         retrievalTrace: payload.retrievalTrace,
         usage: payload.usage,
         fallbackReason: payload.fallbackReason,
+        provenanceSummary: payload.provenanceSummary,
       });
       handlers.onDone?.(cleanQaAssistantOutput(answer));
     }
@@ -167,9 +172,11 @@ export async function askDocumentOpenAICompatibleStream(
       | {
           answer?: string;
           finalCitations?: DocumentChatCitation[];
+          noteCitations?: DocumentChatCitation[];
           retrievalTrace?: QaRetrievalTrace;
           usage?: QaRetrievalTrace['usage'];
           fallbackReason?: string;
+          provenanceSummary?: QaRetrievalTrace['provenanceSummary'];
         }
     >('ask_document_openai_compatible_stream', {
       requestId,
@@ -185,10 +192,12 @@ export async function askDocumentOpenAICompatibleStream(
       if (!retrievalDoneReceived) {
         retrievalDoneReceived = true;
         handlers.onRetrievalDone?.({
-          finalCitations: completedResult.finalCitations,
+          finalCitations: completedResult.finalCitations
+            ? [...completedResult.finalCitations, ...(completedResult.noteCitations ?? [])] : undefined,
           retrievalTrace: completedResult.retrievalTrace,
           usage: completedResult.usage,
           fallbackReason: completedResult.fallbackReason,
+          provenanceSummary: completedResult.provenanceSummary,
         });
       }
       return cleanQaAssistantOutput(completedResult.answer ?? answer);

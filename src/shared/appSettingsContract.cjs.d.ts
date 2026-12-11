@@ -32,6 +32,7 @@ export interface LegacyAppSettingsSnapshot {
 export const APP_SETTINGS_VERSION: number;
 export const NOTE_CITATION_STYLES: readonly string[];
 export const SETTING_KEYS: readonly (keyof ReaderSettings)[];
+/** Includes optional RetainPDF credential overrides, encrypted with all other secrets. */
 export const SECRET_KEYS: readonly (keyof ReaderSecrets)[];
 
 export function assertSettingsRevision(

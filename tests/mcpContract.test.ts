@@ -10,15 +10,17 @@ const {
   SERVER_NAME,
   SERVER_VERSION,
   TOOLS,
+  PROMPTS,
   createToolHandlers,
   handleToolCall,
   detectUnknownArguments,
+  parseStructuredErrorText,
   handleMessage,
 } = require('../electron/mcp/mcpTools.cjs');
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
-const EXPECTED_TOOL_COUNT = 35;
+const EXPECTED_TOOL_COUNT = 39;
 
 function createFakeService(overrides: Record<string, (...args: any[]) => any> = {}) {
   const calls: Array<{ method: string; args: any[] }> = [];
@@ -50,7 +52,7 @@ function createResponders() {
   };
 }
 
-async function callMessage(service: any, message: any, serverVersion?: string) {
+async function callMessage(service: any, message: any, serverVersion?: string, context: any = {}) {
   const responders = createResponders();
   await handleMessage({
     service,
@@ -58,6 +60,7 @@ async function callMessage(service: any, message: any, serverVersion?: string) {
     sendResult: responders.sendResult,
     sendError: responders.sendError,
     ...(serverVersion ? { serverVersion } : {}),
+    ...context,
   });
   return responders;
 }
@@ -69,6 +72,21 @@ function schemaDefault(toolName: string, property: string) {
 }
 
 const camelCase = (name: string) => name.replace(/_([a-z])/g, (_match, char: string) => char.toUpperCase());
+
+function minimalArguments(tool: any) {
+  const args: Record<string, any> = {};
+  for (const key of tool.inputSchema?.required ?? []) {
+    const schema = tool.inputSchema.properties[key];
+    if (schema.enum?.length) args[key] = schema.enum[0];
+    else if (schema.type === 'array') args[key] = [];
+    else if (schema.type === 'object') args[key] = {};
+    else if (schema.type === 'boolean') args[key] = false;
+    else if (schema.type === 'integer') args[key] = schema.minimum ?? 0;
+    else if (schema.type === 'number') args[key] = 0;
+    else args[key] = 'test';
+  }
+  return args;
+}
 
 test('tool registry exposes the expected uniquely named tools', () => {
   assert.equal(TOOLS.length, EXPECTED_TOOL_COUNT);
@@ -126,7 +144,7 @@ test('schema defaults are applied before dispatch to the service', async () => {
     if (defaults.length === 0) continue;
 
     const { service, calls } = createFakeService();
-    await handleToolCall(service, tool.name, {});
+     await handleToolCall(service, tool.name, minimalArguments(tool));
 
     assert.equal(calls.length, 1, `${tool.name} must dispatch exactly once`);
     const received = calls[0].args[0] ?? {};
@@ -149,7 +167,7 @@ test('every tool declares valid MCP annotations aligned with read/write guards',
   const readOnlyTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === true);
   const writeTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === false);
 
-  assert.equal(readOnlyTools.length, 21, 'expected 21 read-only MCP tools');
+  assert.equal(readOnlyTools.length, 25, 'expected 25 read-only MCP tools');
   assert.equal(writeTools.length, 14, 'expected 14 write MCP tools');
   assert.equal(readOnlyTools.length + writeTools.length, TOOLS.length);
 
@@ -180,6 +198,10 @@ test('initialize negotiates supported protocol versions and falls back to 2024-1
     params: { protocolVersion: '2025-03-26' },
   });
   assert.equal(modern.results[0].result.protocolVersion, '2025-03-26');
+  assert.deepEqual(modern.results[0].result.capabilities.resources, {
+    subscribe: false,
+    listChanged: false,
+  });
 
   const legacy = await callMessage(service, {
     jsonrpc: '2.0',
@@ -196,6 +218,63 @@ test('initialize negotiates supported protocol versions and falls back to 2024-1
     params: { protocolVersion: '2099-01-01' },
   });
   assert.equal(fallback.results[0].result.protocolVersion, '2024-11-05');
+});
+
+test('protocol session negotiation controls structuredContent while preserving text JSON', async () => {
+  const { service } = createFakeService({ searchPapers: () => ({ papers: [{ id: 'p1' }] }) });
+  const session: Record<string, string> = {};
+  const modernInit = await callMessage(service, {
+    jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' },
+  }, undefined, { session });
+  assert.equal(modernInit.results[0].result.protocolVersion, '2025-06-18');
+  assert.equal(session.protocolVersion, '2025-06-18');
+  const modern = await callMessage(service, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'search_papers', arguments: { query: 'attention' } },
+  }, undefined, { session });
+  assert.deepEqual(modern.results[0].result.structuredContent, { papers: [{ id: 'p1' }] });
+  assert.deepEqual(JSON.parse(modern.results[0].result.content[0].text), { papers: [{ id: 'p1' }] });
+
+  const legacySession: Record<string, string> = {};
+  await callMessage(service, {
+    jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2024-11-05' },
+  }, undefined, { session: legacySession });
+  const legacy = await callMessage(service, {
+    jsonrpc: '2.0', id: 4, method: 'tools/call',
+    params: { name: 'search_papers', arguments: { query: 'attention' } },
+  }, undefined, { session: legacySession });
+  assert.equal(Object.prototype.hasOwnProperty.call(legacy.results[0].result, 'structuredContent'), false);
+
+  const { service: nullService } = createFakeService({ getQaSession: () => null });
+  const missingData = await callMessage(nullService, {
+    jsonrpc: '2.0', id: 5, method: 'tools/call',
+    params: { name: 'get_qa_session', arguments: { sessionId: 'missing' } },
+  }, undefined, { session: { protocolVersion: '2025-06-18' } });
+  assert.equal(missingData.results[0].result.isError, false);
+  assert.equal(JSON.parse(missingData.results[0].result.content[0].text), null);
+  assert.equal(Object.prototype.hasOwnProperty.call(missingData.results[0].result, 'structuredContent'), false);
+});
+
+test('structured error envelopes expose retry guidance and stable text parsing', async () => {
+  let invocationCount = 0;
+  const { service } = createFakeService({
+    updatePaper: () => {
+      invocationCount += 1;
+      throw Object.assign(new Error('stale version'), { code: 'PAPER_CONFLICT', details: { currentUpdatedAt: 4 } });
+    },
+  });
+  const session: Record<string, string> = { protocolVersion: '2025-03-26' };
+  const response = await callMessage(service, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'update_paper', arguments: { paperId: 'p1', title: 'x' } },
+  }, undefined, { session });
+  const result = response.results[0].result;
+  assert.equal(invocationCount, 1);
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.errorCode, 'PAPER_CONFLICT');
+  assert.equal(result.structuredContent.retryable, true);
+  assert.match(result.structuredContent.recoveryHint, /re-read|Re-read/i);
+  assert.equal(parseStructuredErrorText(result.content[0].text).details.currentUpdatedAt, 4);
 });
 
 test('initialize reports the server name and an injectable version', async () => {
@@ -219,7 +298,7 @@ test('tools/call dispatches to the matching service method and wraps text conten
       jsonrpc: '2.0',
       id: index + 1,
       method: 'tools/call',
-      params: { name: tool.name, arguments: {} },
+       params: { name: tool.name, arguments: minimalArguments(tool) },
     });
 
     assert.equal(responders.errors.length, 0, `${tool.name} must not produce a JSON-RPC error`);
@@ -312,7 +391,7 @@ test('write conflicts keep PAPER_CONFLICT, NOTE_CONFLICT, and CATEGORY_CONFLICT 
       jsonrpc: '2.0',
       id: 1,
       method: 'tools/call',
-      params: { name: tool, arguments: {} },
+       params: { name: tool, arguments: minimalArguments(TOOLS.find((item: any) => item.name === tool)) },
     });
 
     const result = responders.results[0].result;
@@ -338,19 +417,61 @@ test('tools/call without a tool name returns JSON-RPC -32602', async () => {
   assert.equal(responders.errors[0].message, 'Tool name is required');
 });
 
-test('unknown methods return JSON-RPC -32601', async () => {
-  const { service } = createFakeService();
+test('resources methods are registered and unknown methods return JSON-RPC -32601', async () => {
+  const { service } = createFakeService({
+    getLibraryOverview: () => ({ available: true, papers: 2 }),
+    getPaperBrief: ({ paperId }: any) => ({ paperId }),
+    getPaperOutline: ({ paperId }: any) => ({ paperId, sections: [] }),
+  });
+  const resources = await callMessage(service, {
+    jsonrpc: '2.0', id: 30, method: 'resources/list', params: {},
+  });
+  assert.equal(resources.errors.length, 0);
+  assert.equal(resources.results[0].result.resources.length, 2);
+  const templates = await callMessage(service, {
+    jsonrpc: '2.0', id: 31, method: 'resources/templates/list', params: {},
+  });
+  assert.equal(templates.errors.length, 0);
+  assert.equal(templates.results[0].result.resourceTemplates.length, 2);
+  const overview = await callMessage(service, {
+    jsonrpc: '2.0', id: 33, method: 'resources/read',
+    params: { uri: 'paperquay://library/overview' },
+  });
+  assert.equal(overview.errors.length, 0);
+  assert.deepEqual(JSON.parse(overview.results[0].result.contents[0].text), { available: true, papers: 2 });
+  const charter = await callMessage(service, {
+    jsonrpc: '2.0', id: 34, method: 'resources/read',
+    params: { uri: 'paperquay://notes/charter' },
+  });
+  assert.match(charter.results[0].result.contents[0].text, /PaperQuay 笔记宪章/);
+  const brief = await callMessage(service, {
+    jsonrpc: '2.0', id: 35, method: 'resources/read',
+    params: { uri: 'paperquay://paper/p1/brief' },
+  });
+  assert.deepEqual(JSON.parse(brief.results[0].result.contents[0].text), { paperId: 'p1' });
+  const invalidResource = await callMessage(service, {
+    jsonrpc: '2.0', id: 36, method: 'resources/read',
+    params: { uri: 'paperquay://paper/p1/unknown' },
+  });
+  assert.equal(invalidResource.errors[0].code, -32002);
+  const missingPaperResource = await callMessage(createFakeService({
+    getPaperBrief: () => { throw new Error('Paper does not exist: missing'); },
+  }).service, {
+    jsonrpc: '2.0', id: 37, method: 'resources/read',
+    params: { uri: 'paperquay://paper/missing/brief' },
+  });
+  assert.equal(missingPaperResource.errors[0].code, -32002);
   const responders = await callMessage(service, {
     jsonrpc: '2.0',
-    id: 3,
-    method: 'resources/list',
+    id: 32,
+    method: 'not/a_method',
     params: {},
   });
   assert.equal(responders.results.length, 0);
   assert.equal(responders.errors.length, 1);
-  assert.equal(responders.errors[0].id, 3);
+  assert.equal(responders.errors[0].id, 32);
   assert.equal(responders.errors[0].code, -32601);
-  assert.equal(responders.errors[0].message, 'Method not found: resources/list');
+  assert.equal(responders.errors[0].message, 'Method not found: not/a_method');
 });
 
 // Windows 上杀毒/索引软件可能短暂持有临时目录句柄，重试后仍失败则由 OS 兜底清理。
@@ -472,40 +593,28 @@ test('unknown arguments are detected only on plain objects', () => {
   assert.deepEqual(detectUnknownArguments('get_paper_brief', { outlineLimit: 200, outlineMaxDepth: 3, includeAiSummary: false }), []);
 });
 
-test('tools/call warns on ignored parameters and preserves existing warnings and service data', async () => {
-  for (const existing of [undefined, 'Existing retrieval warning.']) {
-    const original = { ok: true, ...(existing ? { warning: existing } : {}) };
-    const { service } = createFakeService({ getPaperOutline: () => original });
-    const response = await callMessage(service, { id: 1, method: 'tools/call', params: {
-      name: 'get_paper_outline', arguments: { paperId: 'p1', outlineLimit: 200, typo: true },
-    } });
-    const result = response.results[0].result;
-    assert.equal(result.isError, false);
-    const data = JSON.parse(result.content[0].text);
-    assert.equal(data.ok, true);
-    assert.deepEqual(data.ignoredParameters, ['outlineLimit', 'typo']);
-    const notice = 'Ignored unsupported parameter(s): outlineLimit, typo. Check tools/list for supported arguments.';
-    assert.equal(data.warning, existing ? `${existing} ${notice}` : notice);
-    assert.deepEqual(original, { ok: true, ...(existing ? { warning: existing } : {}) });
-  }
+test('tools/call rejects unknown parameters before dispatch and includes spelling suggestions', async () => {
+  const { service, calls } = createFakeService({ getPaperOutline: () => ({ ok: true }) });
+  const response = await callMessage(service, { id: 1, method: 'tools/call', params: {
+    name: 'get_paper_outline', arguments: { paperId: 'p1', fromYear: 2000 },
+  } });
+  const result = response.results[0].result;
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /INVALID_ARGUMENTS/);
+  const envelope = parseStructuredErrorText(result.content[0].text);
+  assert.equal(envelope.errorCode, 'INVALID_ARGUMENTS');
+  assert.deepEqual(envelope.details.unknownKeys, ['fromYear']);
+  assert.ok(envelope.details.suggestions.fromYear.includes('maxDepth') === false);
+  assert.equal(calls.length, 0, 'invalid arguments must not invoke the handler');
 });
 
-test('ignored parameter warnings preserve figure image transport and skip non-object data', async () => {
-  const { service } = createFakeService({ readPaperFigure: () => ({ found: true, base64: 'AAAA', warning: 'Asset warning.' }) });
+test('invalid arguments preserve structured error semantics for image tools', async () => {
+  const { service } = createFakeService({ readPaperFigure: () => ({ found: true, base64: 'AAAA' }) });
   const response = await callMessage(service, { id: 1, method: 'tools/call', params: {
     name: 'read_paper_figure', arguments: { paperId: 'p1', typo: 1 },
   } });
-  assert.equal(response.results[0].result.content[1].type, 'image');
-  const data = JSON.parse(response.results[0].result.content[0].text);
-  assert.deepEqual(data.ignoredParameters, ['typo']);
-  assert.match(data.warning, /^Asset warning[.] Ignored/);
-  for (const value of [null, [], 'value']) {
-    const fake = createFakeService({ getPaperOutline: () => value });
-    const response = await callMessage(fake.service, { id: 2, method: 'tools/call', params: {
-      name: 'get_paper_outline', arguments: { typo: true },
-    } });
-    assert.deepEqual(JSON.parse(response.results[0].result.content[0].text), value);
-  }
+  assert.equal(response.results[0].result.isError, true);
+  assert.match(response.results[0].result.content[0].text, /INVALID_ARGUMENTS/);
 });
 
 test('update_paper still rejects unknown fields through tools/call', async () => {
@@ -525,4 +634,39 @@ test('update_paper still rejects unknown fields through tools/call', async () =>
       db.close();
     }
   } finally { cleanupDir(dataDir); }
+});
+
+
+test('prompts/list exposes all six registered prompts', async () => {
+  const { service } = createFakeService();
+  const response = await callMessage(service, { jsonrpc: '2.0', id: 900, method: 'prompts/list' });
+  assert.equal(response.errors.length, 0);
+  assert.deepEqual(response.results[0].result.prompts.map((prompt: any) => prompt.name), PROMPTS.map((prompt: any) => prompt.name));
+  assert.equal(PROMPTS.length, 6);
+});
+
+test('prompts/get renders each prompt and rejects missing, unknown, or extra arguments', async () => {
+  const { service } = createFakeService();
+  for (const prompt of PROMPTS as any[]) {
+    const args = Object.fromEntries(prompt.arguments.map((arg: any) => [arg.name, arg.name === 'paperIds' ? ['p1'] : arg.name === 'saveToNote' ? 'true' : 'example']));
+    const response = await callMessage(service, { jsonrpc: '2.0', id: `prompt-${prompt.name}`, method: 'prompts/get', params: { name: prompt.name, arguments: args } });
+    assert.equal(response.errors.length, 0, prompt.name);
+    assert.equal(response.results[0].result.messages[0].content.type, 'text');
+    assert.match(response.results[0].result.messages[0].content.text, /locatorState|页码|证据/);
+  }
+  for (const prompt of PROMPTS as any[]) {
+    const required = prompt.arguments.find((arg: any) => arg.required);
+    const response = await callMessage(service, { jsonrpc: '2.0', id: `missing-${prompt.name}`, method: 'prompts/get', params: { name: prompt.name, arguments: {} } });
+    assert.equal(response.errors[0]?.code, -32602, required.name);
+  }
+  const unknown = await callMessage(service, { jsonrpc: '2.0', id: 920, method: 'prompts/get', params: { name: 'paperquay_not_real' } });
+  assert.equal(unknown.errors[0]?.code, -32602);
+  const extra = await callMessage(service, { jsonrpc: '2.0', id: 921, method: 'prompts/get', params: { name: 'paperquay_xray_paper', arguments: { paperId: 'p1', surprise: 'x' } } });
+  assert.equal(extra.errors[0]?.code, -32602);
+});
+
+test('initialize declares prompts capability', async () => {
+  const { service } = createFakeService();
+  const response = await callMessage(service, { jsonrpc: '2.0', id: 930, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+  assert.deepEqual(response.results[0].result.capabilities.prompts, { listChanged: false });
 });

@@ -263,3 +263,22 @@ test('E1: a failed secrets patch rolls back to the last confirmed canonicalSecre
   assert.equal(failed.code, 'SETTINGS_CONFLICT');
   assert.equal(cache.getAppSettingsSecretsSnapshot()?.embeddingApiKey, 'confirmed-key');
 });
+
+test('RetainPDF overrides hydrate, update, clear and remain separate from settings patches', async () => {
+  const main = createMainStore();
+  (globalThis as any).__appSettingsBridge = main;
+  cache.resetAppSettingsCache();
+  await cache.hydrateAppSettings();
+  for (const key of ['retainPdfPaddleToken', 'retainPdfMineruToken', 'retainPdfTranslationApiKey']) {
+    assert.equal(cache.getAppSettingsSecretsSnapshot()?.[key], '');
+  }
+  const overrides = { retainPdfPaddleToken: 'paddle', retainPdfMineruToken: 'mineru', retainPdfTranslationApiKey: 'translation' };
+  assert.equal((await cache.patchAppSettingsSecretsAndSync(overrides)).ok, true);
+  await cache.patchAppSettingsAndSync({ smoothScroll: false });
+  cache.resetAppSettingsCache();
+  await cache.hydrateAppSettings();
+  for (const [key, value] of Object.entries(overrides)) assert.equal(cache.getAppSettingsSecretsSnapshot()?.[key], value);
+  assert.equal((await cache.patchAppSettingsSecretsAndSync({ retainPdfPaddleToken: '' })).ok, true);
+  assert.equal(cache.getAppSettingsSecretsSnapshot()?.retainPdfPaddleToken, '');
+  assert.equal(cache.getAppSettingsSecretsSnapshot()?.retainPdfMineruToken, 'mineru');
+});

@@ -87,6 +87,8 @@ function createMessageDispatcher({
   sendError,
   sendRaw,
   toolAnnotations,
+  session = {},
+  protocolVersion,
   onError = (error) => {
     console.error('[PaperQuay MCP] Unhandled message error:', error?.message || error);
   },
@@ -95,7 +97,15 @@ function createMessageDispatcher({
   let writeChain = Promise.resolve();
 
   function dispatch(message) {
-    const run = () => Promise.resolve(handleMessage({ service, message, sendResult, sendError, sendRaw }))
+    const run = () => Promise.resolve(handleMessage({
+      service,
+      message,
+      sendResult,
+      sendError,
+      sendRaw,
+      session,
+      protocolVersion,
+    }))
       .catch((error) => {
         onError(error);
       });
@@ -190,6 +200,8 @@ function main() {
     sendError,
     sendRaw: sendJsonRpc,
     toolAnnotations: TOOL_ANNOTATIONS,
+    session: {},
+    protocolVersion: undefined,
   });
 
   const rl = readline.createInterface({

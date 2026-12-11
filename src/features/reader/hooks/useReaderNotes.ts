@@ -865,11 +865,13 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           paperTitle: currentDocument.title,
           messageId: message.id,
           createdAt: message.createdAt,
+          researchSkill: message.researchSkill,
         });
 
         void handleCreateNote({
           paperId: currentDocument.workspaceId,
           type: 'ai-chat',
+          ...(message.researchSkill ? { pageKind: noteContent.pageKind } : {}),
           title: titleFromText(question || answer, lRef.current('AI 对话笔记', 'AI Chat Note')),
           content: noteContent.content,
           contentJson: noteContent.contentJson,

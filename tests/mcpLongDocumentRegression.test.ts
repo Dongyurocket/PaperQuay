@@ -155,10 +155,8 @@ test('long document retrieval, note isolation and MCP parameter defense', async 
       return result;
     }
     const outline = await call('get_paper_outline', { paperId: 'a', outlineLimit: 200 });
-    assert.equal(outline.isError, false);
-    const payload = JSON.parse(outline.content[0].text);
-    assert.deepEqual(payload.ignoredParameters, ['outlineLimit']);
-    assert.ok(payload.warning);
+    assert.equal(outline.isError, true);
+    assert.match(outline.content[0].text, /INVALID_ARGUMENTS/);
     const invalid = await call('update_paper', { paperId: 'a', unknownField: true });
     assert.equal(invalid.isError, true);
   } finally {

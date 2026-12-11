@@ -369,7 +369,7 @@ function searchExactSignalChunks(db, {
   const suppliedKeys = toDocumentKeys(documentKeys);
   const boundedScopeKeys = scopedKey && suppliedKeys.length <= 1
     ? [scopedKey]
-    : (suppliedKeys.length > 0 && suppliedKeys.length <= 20 ? suppliedKeys : []);
+    : (suppliedKeys.length > 0 && suppliedKeys.length <= 30 ? suppliedKeys : []);
 
   // 全库或超大选定范围下不做无界全表扫描：仅在存在 <3 字符核心词时走有界 SQL LIKE 预筛。
   const useBoundedScan = boundedScopeKeys.length > 0 && hasStructuralSignals;

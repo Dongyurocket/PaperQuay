@@ -49,7 +49,8 @@ export function RagChunkContextPreview({
   }, [citation.id, citation.chunkId, effectiveDocumentKey]);
 
   useEffect(() => {
-    if (!citation.chunkId || !effectiveDocumentKey) {
+    if (!citation.chunkId || !effectiveDocumentKey ||
+      (citation.sourceType !== 'pdf-text' && citation.sourceType !== 'mineru-markdown')) {
       return;
     }
 

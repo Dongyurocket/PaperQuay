@@ -20,6 +20,7 @@ export type RetainPdfRunningStage =
   | 'attaching';
 
 export type RetainPdfUnavailableReason =
+  | 'credentialEncrypted'
   | 'notInstalled'
   | 'configMissing'
   | 'configIncomplete'
@@ -27,6 +28,7 @@ export type RetainPdfUnavailableReason =
   | 'statusUnknown';
 
 export type RetainPdfErrorKind =
+  | 'credentialEncrypted'
   | 'notInstalled'
   | 'configIncomplete'
   | 'missingPdf'
@@ -35,6 +37,18 @@ export type RetainPdfErrorKind =
   | 'timeout'
   | 'canceled'
   | 'unknown';
+
+export type RetainPdfFailureAdvice = 'partialExport' | 'credential' | 'retry' | 'checkSettings';
+
+export function retainPdfFailureAdvice(job: RetainPdfJob | null): RetainPdfFailureAdvice | null {
+  if (!job || !FAILED_STATUSES.includes(job.status)) return null;
+  if (job.failureCode === 'translation_unresolved_items') return 'partialExport';
+  if (job.failureCode === 'encrypted_credential_rejected') return 'credential';
+  if (job.failureCategory === 'authentication' || job.failureCategory === 'credential') return 'credential';
+  if (job.retryable === true) return 'retry';
+  if (job.suggestion || job.failureCode || job.retryable === false) return 'checkSettings';
+  return null;
+}
 
 export interface RetainPdfPageCountMismatch {
   original: number;
@@ -53,6 +67,8 @@ export interface RetainPdfUiState {
   errorKind: RetainPdfErrorKind | null;
   pageCountMismatch: RetainPdfPageCountMismatch | null;
   job: RetainPdfJob | null;
+  degraded: boolean;
+  failureAdvice: RetainPdfFailureAdvice | null;
 }
 
 export interface RetainPdfUiInput {
@@ -114,6 +130,10 @@ export function mapRetainPdfError(error: unknown): RetainPdfErrorKind {
       ? error
       : '';
 
+  if (/encrypted_credential_rejected|safe:v1:|凭证已加密|加密凭证/.test(message)
+    || (typeof error === 'object' && error !== null && 'errorCode' in error && error.errorCode === 'encrypted_credential_rejected')) {
+    return 'credentialEncrypted';
+  }
   if (!message.trim()) {
     return 'unknown';
   }
@@ -159,8 +179,8 @@ function unavailableReasonOf(
   if (!status.config) {
     return 'configMissing';
   }
-  if (!status.config.ready) {
-    return 'configIncomplete';
+  if (!status.config.ready && !status.config.pendingCredentialRefCheck) {
+    return status.config.credentialEncryptedInRetainPdf ? 'credentialEncrypted' : 'configIncomplete';
   }
   return null;
 }
@@ -179,6 +199,8 @@ export function deriveRetainPdfUiState(input: RetainPdfUiInput): RetainPdfUiStat
     errorKind: null,
     pageCountMismatch: null,
     job,
+    degraded: input.status?.degraded === true,
+    failureAdvice: retainPdfFailureAdvice(job),
   };
 
   const runningStage = runningStageOf(job?.status);
@@ -227,7 +249,7 @@ export function deriveRetainPdfUiState(input: RetainPdfUiInput): RetainPdfUiStat
       phase: 'failed',
       canStart: true,
       canRetry: true,
-      errorKind: mapRetainPdfError(job.error),
+      errorKind: mapRetainPdfError(job.failureCode === 'encrypted_credential_rejected' ? job.failureCode : job.error),
     };
   }
 

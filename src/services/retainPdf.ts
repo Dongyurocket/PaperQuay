@@ -18,6 +18,8 @@ export interface RetainPdfConfigSummary {
   ready: boolean;
   missing: string[];
   configPath: string;
+  credentialEncryptedInRetainPdf?: boolean;
+  pendingCredentialRefCheck?: boolean;
 }
 
 export interface RetainPdfProgress {
@@ -27,6 +29,11 @@ export interface RetainPdfProgress {
 }
 
 export interface RetainPdfJob {
+  failureCode?: string;
+  failedStage?: string;
+  failureCategory?: string;
+  retryable?: boolean;
+  suggestion?: string;
   paperId: string;
   paperTitle: string;
   jobId: string;
@@ -42,12 +49,22 @@ export interface RetainPdfJob {
 }
 
 export interface RetainPdfStatus {
+  degraded?: boolean;
+  healthStatus?: string;
+  supportsDesktopCredentialRef?: boolean;
   installed: boolean;
   running: boolean;
   apiBase: string;
   executablePath: string;
   config: RetainPdfConfigSummary | null;
   jobs: RetainPdfJob[];
+}
+
+export interface RetainPdfStageActions {
+  available: boolean;
+  jobId: string;
+  stages: Array<Record<string, unknown> | string>;
+  [key: string]: unknown;
 }
 
 export interface RetainPdfTranslationEvent {
@@ -115,6 +132,41 @@ export async function cancelRetainPdfTranslation(paperId: string): Promise<Retai
     return await invoke<RetainPdfJob>('retainpdf_cancel_translation', { paperId });
   } catch (error) {
     throw new Error(toErrorMessage(error, '取消 RetainPDF 翻译失败'));
+  }
+}
+
+export async function getRetainPdfStageActions(paperId: string): Promise<RetainPdfStageActions> {
+  try {
+    return await invoke<RetainPdfStageActions>('retainpdf_get_stage_actions', { paperId });
+  } catch {
+    return { available: false, jobId: '', stages: [] };
+  }
+}
+
+export async function retryRetainPdfStage(
+  paperId: string,
+  request: {
+    stage: 'ocr' | 'translation' | 'render';
+    createNewJob?: boolean;
+    forceFullReprocess?: boolean;
+    allowPartialExport?: boolean;
+  },
+): Promise<RetainPdfJob & { attachedToActiveDerivedJob?: boolean }> {
+  try {
+    return await invoke<RetainPdfJob & { attachedToActiveDerivedJob?: boolean }>('retainpdf_retry_stage', {
+      paperId,
+      ...request,
+    });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '重试 RetainPDF 阶段失败'));
+  }
+}
+
+export async function downloadRetainPdfSideBySide(paperId: string): Promise<RetainPdfJob> {
+  try {
+    return await invoke<RetainPdfJob>('retainpdf_download_side_by_side', { paperId });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '下载双栏对照 PDF 失败'));
   }
 }
 

@@ -149,6 +149,7 @@ function ensureQaSessionSchema(db) {
   ensureColumn(db, 'qa_messages', 'render_mode', 'TEXT');
   ensureColumn(db, 'qa_messages', 'qa_context_json', 'TEXT');
   ensureColumn(db, 'qa_messages', 'retrieval_trace_json', 'TEXT');
+  ensureColumn(db, 'qa_messages', 'skill_meta_json', 'TEXT');
   ensureColumn(db, 'qa_messages', 'citations_json', 'TEXT');
   ensureColumn(db, 'qa_messages', 'attachments_meta_json', 'TEXT');
 
@@ -300,6 +301,8 @@ function normalizeMessageInput(input, seq, fallbackTimestamp) {
     renderMode,
     qaContextJson: qaContext ? JSON.stringify(qaContext) : null,
     retrievalTraceJson: retrievalTrace ? JSON.stringify(retrievalTrace) : null,
+    skillMetaJson: input.researchSkill || input.locatorState || input.evidenceAudit
+      ? JSON.stringify({ researchSkill: input.researchSkill, locatorState: input.locatorState, evidenceAudit: input.evidenceAudit }) : null,
     citationsJson: citations ? JSON.stringify(citations) : null,
     attachmentsMetaJson: attachmentsMeta ? JSON.stringify(attachmentsMeta) : null,
     createdAt,
@@ -406,6 +409,7 @@ function normalizeSessionInput(input) {
  * @param {any} row
  */
 function mapMessageRow(row) {
+  const skillMeta = parseJsonSafe(row.skill_meta_json, null);
   const qaContext = parseJsonSafe(row.qa_context_json, undefined);
   const retrievalTrace = parseJsonSafe(row.retrieval_trace_json, undefined);
   const citations = parseJsonSafe(row.citations_json, undefined);
@@ -419,6 +423,11 @@ function mapMessageRow(row) {
     createdAt: Number(row.created_at) || 0,
   };
 
+  if (skillMeta && typeof skillMeta === 'object') {
+    for (const key of ['researchSkill', 'locatorState', 'evidenceAudit']) {
+      if (skillMeta[key] !== undefined) message[key] = skillMeta[key];
+    }
+  }
   if (typeof row.model_id === 'string' && row.model_id) message.modelId = row.model_id;
   if (typeof row.model_label === 'string' && row.model_label) message.modelLabel = row.model_label;
   if (row.render_mode === 'markdown' || row.render_mode === 'html') message.renderMode = row.render_mode;
@@ -487,6 +496,7 @@ function loadMessagesBySessionIds(db, sessionIds) {
       render_mode,
       qa_context_json,
       retrieval_trace_json,
+      skill_meta_json,
       citations_json,
       attachments_meta_json,
       created_at
@@ -740,10 +750,11 @@ function upsertSessionInternal(db, normalized, options = {}) {
         render_mode,
         qa_context_json,
         retrieval_trace_json,
+        skill_meta_json,
         citations_json,
         attachments_meta_json,
         created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         seq = excluded.seq,
         role = excluded.role,
@@ -755,6 +766,7 @@ function upsertSessionInternal(db, normalized, options = {}) {
         render_mode = excluded.render_mode,
         qa_context_json = excluded.qa_context_json,
         retrieval_trace_json = excluded.retrieval_trace_json,
+        skill_meta_json = excluded.skill_meta_json,
         citations_json = excluded.citations_json,
         attachments_meta_json = excluded.attachments_meta_json,
         created_at = excluded.created_at
@@ -777,6 +789,7 @@ function upsertSessionInternal(db, normalized, options = {}) {
         msg.renderMode,
         msg.qaContextJson,
         msg.retrievalTraceJson,
+        msg.skillMetaJson,
         msg.citationsJson,
         msg.attachmentsMetaJson,
         msg.createdAt,

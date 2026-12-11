@@ -4,6 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { isolateRetainPdf } from './support/retainPdfIsolation.mjs';
+
+await isolateRetainPdf();
 
 const require = createRequire(import.meta.url);
 const {
@@ -13,17 +16,6 @@ const {
 
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
-
-// 隔离本机可能安装的 RetainPDF：否则 detectRetainPdf 会读取真实的
-// %APPDATA%\retain-pdf-desktop 并让测试结果依赖机器状态。
-const ISOLATED_ROOT = path.join(os.tmpdir(), 'paperquay-retainpdf-isolated');
-process.env.APPDATA = path.join(ISOLATED_ROOT, 'appdata');
-process.env.LOCALAPPDATA = path.join(ISOLATED_ROOT, 'localappdata');
-process.env.ProgramFiles = path.join(ISOLATED_ROOT, 'programfiles');
-process.env['ProgramFiles(x86)'] = path.join(ISOLATED_ROOT, 'programfiles-x86');
-process.env.RETAINPDF_USER_DATA_DIR = path.join(ISOLATED_ROOT, 'userdata');
-process.env.RETAINPDF_RUNTIME_PORTS_FILE = path.join(ISOLATED_ROOT, 'runtime-ports.json');
-process.env.RETAINPDF_EXE = path.join(ISOLATED_ROOT, 'missing-retainpdf.exe');
 
 function jobRecord(overrides) {
   const now = Date.now();
@@ -125,6 +117,28 @@ test('a stale active record no longer reports "already running" when translation
       integration.retainpdf_start_translation({ paperId: 'paper-1' }),
       (error) => !/已有 RetainPDF 翻译任务/.test(String(error?.message ?? '')),
     );
+  } finally {
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});
+
+test('R7: a restart retains structured terminal diagnostics without contacting a remote job', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-diagnostics-'));
+  try {
+    await fs.writeFile(path.join(root, '.retainpdf-jobs.json'), JSON.stringify({ version: 1, jobs: [jobRecord({
+      status: 'failed', jobId: 'job-failed', failureCode: 'translation_unresolved_items',
+      failedStage: 'translation', failureCategory: 'quality', retryable: false, suggestion: 'Enable partial export',
+    })] }));
+    const integration = createRetainPdfIntegration({
+      appPaths: { dataDir: root }, store: { getPaper: () => null },
+      detectFn: async () => ({ running: false, executablePath: '', apiBase: '' }),
+    });
+    const recovered = await integration.retainpdf_get_translation({ paperId: 'paper-1' });
+    assert.equal(recovered.failureCode, 'translation_unresolved_items');
+    assert.equal(recovered.failedStage, 'translation');
+    assert.equal(recovered.failureCategory, 'quality');
+    assert.equal(recovered.retryable, false);
+    assert.equal(recovered.suggestion, 'Enable partial export');
   } finally {
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }

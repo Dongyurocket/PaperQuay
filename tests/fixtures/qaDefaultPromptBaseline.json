@@ -1,0 +1,194 @@
+[
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "7727ae149d13a3fa3e692065bb0eb2d501bc1a8497938a27e3ab1fec78093e09",
+    "length": 1977
+  },
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "3178c31c819b778d19ac932059e3379da945b7827e8c7c7b174f8131de687ea8",
+    "length": 2165
+  },
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "a7c4d8dbbe127453bc9856ed5eaec86a2da87e85fb1ad1e3afd1dfea8d0d2c8f",
+    "length": 2747
+  },
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "ed6084404bda2e384db384d4bf9810962cf991e9d767aa3356d00ceedbf77bb8",
+    "length": 2935
+  },
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "4d0a829dcbe0c6e2ba2427a1b4f1b3264a0910550cb008cf916ffb59530cbbd3",
+    "length": 1995
+  },
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "a635e803deafe6ac0bf9fc229705e7ad1eab032b0002c7dddd08419b7a007ac6",
+    "length": 2183
+  },
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "7044ec96eaca328cc8ee0f1702e132710727709f54f4f31a7f33c84209218664",
+    "length": 2754
+  },
+  {
+    "options": {
+      "answerRenderMode": "markdown",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "0db1595ffba782d4e89dbaf703d5fd97a5c04e18ea487f5f8f2a1feff2c9302c",
+    "length": 2942
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "08daec44ab718c336854cbdf252ff68200190e3375567844b23821785534e3ca",
+    "length": 3898
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "ba1828a483a165a4a00f41689c5d22eb4aa9574dc5d79e0449c5a936d7a64df1",
+    "length": 4086
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "e17585b9b1c6c02ef4376b39f47f6ffba05c27f293b6153ffe41c07e2ddbe3f1",
+    "length": 4668
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "Simplified Chinese",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "c247813a610d54388a9097c190ec8b5a9e8f029e335f08e000374de70ec51a18",
+    "length": 4856
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "751f98a3669312d2aae771a66c9bc132cc44dd2c5d55ff50bfe404f7854b6352",
+    "length": 3916
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": false
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "cdbebe65ba8232b60355dd614e75c20c2ad6baeebd0363970b4aa5fc06af8f46",
+    "length": 4104
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": ""
+    },
+    "sha256": "afaa1d09fbf49ae927a986b495086cb077fb0d65220c33963d4192d740dc2872",
+    "length": 4675
+  },
+  {
+    "options": {
+      "answerRenderMode": "html",
+      "responseLanguage": "English",
+      "adaptiveRetrieval": {
+        "enabled": true
+      },
+      "additionalInstructions": "Be concise."
+    },
+    "sha256": "178e5a36a86e07467dcb51f2c3ef442864dfa899ce0c1d93d23d3081241ee274",
+    "length": 4863
+  }
+]

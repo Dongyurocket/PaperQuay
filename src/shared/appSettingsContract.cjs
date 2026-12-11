@@ -80,6 +80,7 @@ const SETTING_KEYS = Object.freeze([
   'summaryAdditionalInstructions',
   'noteDistillOutputLanguage',
   'qaQuickTemplates',
+  'qaCustomResearchSkills',
   'qaActivePresetId',
   'noteCitationStyle',
   'notesVaultAutoSyncEnabled',
@@ -87,6 +88,9 @@ const SETTING_KEYS = Object.freeze([
 ]);
 
 const SECRET_KEYS = Object.freeze([
+  'retainPdfPaddleToken',
+  'retainPdfMineruToken',
+  'retainPdfTranslationApiKey',
   'mineruApiToken',
   'translationApiKey',
   'summaryApiKey',

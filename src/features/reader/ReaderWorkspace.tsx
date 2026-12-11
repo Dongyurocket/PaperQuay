@@ -194,6 +194,9 @@ interface ReaderWorkspaceProps {
   qaScopePaperOptions: QaScopePaperOption[];
   qaScopeCategories?: LiteratureCategory[];
   qaQuickTemplates?: QaQuickPromptTemplate[];
+  qaCustomResearchSkills?: import('../../types/reader').QaResearchSkill[];
+  activeResearchSkillId?: string | null;
+  onSelectResearchSkill?: (id: string | null) => void;
   chatFocusSignal?: number;
   activeNoteTitle?: string | null;
   qaAnswerRenderMode: DocumentChatRenderMode;
@@ -869,6 +872,9 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     qaScopePaperOptions: props.qaScopePaperOptions,
     qaScopeCategories: props.qaScopeCategories,
     qaQuickTemplates: props.qaQuickTemplates,
+    qaCustomResearchSkills: props.qaCustomResearchSkills,
+    activeResearchSkillId: props.activeResearchSkillId,
+    onSelectResearchSkill: props.onSelectResearchSkill,
     chatFocusSignal: props.chatFocusSignal,
     activeNoteTitle: props.activeNoteTitle,
     qaAnswerRenderMode: props.qaAnswerRenderMode,

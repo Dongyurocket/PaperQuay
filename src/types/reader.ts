@@ -539,6 +539,10 @@ export type DocumentChatQaContextState =
   | "excluded";
 
 export interface DocumentChatQaContext {
+  /** Trusted application provenance; never populated from model output. */
+  fallbackOnly?: boolean;
+  summaryOnly?: boolean;
+  selectionWithoutPage?: boolean;
   /** 因预算或索引未就绪被跳过的文献标题。 */
   skippedPaperTitles?: string[];
   /** 证据段因上下文预算被截去的数量。 */
@@ -565,7 +569,7 @@ export type DocumentChatEvidenceKind = "text" | "image" | "table" | "equation";
 export interface DocumentChatCitation {
   id: string;
   label: string;
-  sourceType: Exclude<RagSourceMode, "off" | "hybrid">;
+  sourceType: Exclude<RagSourceMode, "off" | "hybrid"> | 'note' | 'annotation';
   pageIndex: number | null;
   blockId?: string | null;
   /** 锚点切片 ID，供「查看上下文」邻接查询使用。 */
@@ -584,6 +588,31 @@ export interface DocumentChatCitation {
 
 export type DocumentChatRenderMode = "markdown" | "html";
 
+export type QaLocatorState = 'page-grounded' | 'structure-grounded' | 'source-limited';
+
+export interface QaResearchSkillMeta {
+  id: string;
+  version: string;
+  label?: string;
+  labelEn?: string;
+}
+
+export interface QaEvidenceAuditSummary {
+  danglingCitations: string[];
+  noteAsPaperWarnings: string[];
+  unanchoredQuantCount: number;
+  locatorState: QaLocatorState;
+  singleRoundFallback: boolean;
+  provenanceSummary?: {
+    totalMapSources: number;
+    preservedCount: number;
+    fidelityRate: number;
+    fabricatedSourceIds: string[];
+    droppedSources: Array<[string, string]>;
+    backfilled: boolean;
+  };
+}
+
 export interface DocumentChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -600,6 +629,9 @@ export interface DocumentChatMessage {
   /** 思考过程持续耗时（毫秒）。 */
   thinkingDurationMs?: number;
   retrievalTrace?: QaRetrievalTrace;
+  researchSkill?: QaResearchSkillMeta;
+  locatorState?: QaLocatorState;
+  evidenceAudit?: QaEvidenceAuditSummary;
 }
 
 export interface QaQuickPromptTemplate {
@@ -609,6 +641,26 @@ export interface QaQuickPromptTemplate {
   label: string;
   prompt: string;
   builtin?: boolean;
+}
+
+export interface QaResearchSkill {
+  id: string;
+  command: string;
+  slashCommand?: string;
+  label: string;
+  labelEn: string;
+  summary?: string;
+  version: string;
+  allowedScopes: Array<'current' | 'selected' | 'library'>;
+  recommendedRetrievalMode: 'single' | 'adaptive';
+  minLocatorLevel: 'page-grounded' | 'structure-grounded';
+  noteExportPageKind: 'paper-card' | 'synthesis' | 'concept' | 'qa';
+  outputMode?: 'structured-card' | 'markdown';
+  cardSchemaId?: string;
+  cloudPrivacyNotice?: boolean;
+  retrievalHints?: { preferOutlineFirst?: boolean; preferFiguresAndTables?: boolean; preferAnnotations?: boolean };
+  promptDelta: string;
+  custom?: boolean;
 }
 
 export type ReaderQaScopeMode = "current" | "selected" | "library";
@@ -646,6 +698,7 @@ export interface QaRetrievalTrace {
     completionTokens?: number;
     totalTokens?: number;
   };
+  provenanceSummary?: QaEvidenceAuditSummary['provenanceSummary'];
 }
 
 export interface DocumentChatSession {
@@ -771,6 +824,11 @@ export interface OpenAICompatibleSummaryOptions {
 }
 
 export interface OpenAICompatibleQaOptions {
+  researchSkillId?: string;
+  customResearchSkills?: QaResearchSkill[];
+  synthesisMapReduce?: boolean;
+  synthesisSources?: DocumentChatCitation[];
+  question?: string;
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -952,6 +1010,8 @@ export interface ReaderSettings {
   noteDistillOutputLanguage: string;
   /** 侧边会话快捷指令模板（内置 /methods 等，支持增删改）。 */
   qaQuickTemplates: QaQuickPromptTemplate[];
+  /** 用户声明式科研模式；只允许通过 qaResearchSkills.cjs 校验后的对象。 */
+  qaCustomResearchSkills: QaResearchSkill[];
   qaActivePresetId: string;
   noteCitationStyle: "gbt7714" | "apa7" | "ieee";
   notesVaultAutoSyncEnabled: boolean;
@@ -959,6 +1019,9 @@ export interface ReaderSettings {
 }
 
 export interface ReaderSecrets {
+  retainPdfPaddleToken?: string;
+  retainPdfMineruToken?: string;
+  retainPdfTranslationApiKey?: string;
   mineruApiToken: string;
   translationApiKey: string;
   summaryApiKey: string;

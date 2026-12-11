@@ -33,6 +33,7 @@ export interface ReaderQaTabState {
   selectedQaPresetId: string;
   qaRagEnabled: boolean;
   qaRetrievalMode: QaRetrievalMode | null;
+  activeResearchSkillId: string | null;
   qaAnswerRenderMode: DocumentChatRenderMode;
   qaReasoningEffort: ModelReasoningEffort;
   qaRunningSessionIds: string[];
@@ -56,6 +57,7 @@ export interface ReaderQaTabActions {
   setSelectedQaPresetId: StateSetter<string>;
   setQaRagEnabled: StateSetter<boolean>;
   setQaRetrievalMode: StateSetter<QaRetrievalMode | null>;
+  setActiveResearchSkillId: StateSetter<string | null>;
   setQaAnswerRenderMode: StateSetter<DocumentChatRenderMode>;
   setQaReasoningEffort: StateSetter<ModelReasoningEffort>;
   setQaRunningSessionIds: StateSetter<string[]>;
@@ -82,6 +84,7 @@ function createDefaultTabState(): ReaderQaTabState {
     selectedQaPresetId: '',
     qaRagEnabled: true,
     qaRetrievalMode: null,
+    activeResearchSkillId: null,
     qaAnswerRenderMode: 'markdown',
     qaReasoningEffort: 'auto',
     qaRunningSessionIds: [],
@@ -144,6 +147,7 @@ export function createReaderQaTabActions(tabId: string): ReaderQaTabActions {
     setSelectedQaPresetId: (value) => setField(tabId, 'selectedQaPresetId', value),
     setQaRagEnabled: (value) => setField(tabId, 'qaRagEnabled', value),
     setQaRetrievalMode: (value) => setField(tabId, 'qaRetrievalMode', value),
+    setActiveResearchSkillId: (value) => setField(tabId, 'activeResearchSkillId', value),
     setQaAnswerRenderMode: (value) => setField(tabId, 'qaAnswerRenderMode', value),
     setQaReasoningEffort: (value) => setField(tabId, 'qaReasoningEffort', value),
     setQaRunningSessionIds: (value) => setField(tabId, 'qaRunningSessionIds', value),

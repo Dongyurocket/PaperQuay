@@ -237,7 +237,7 @@ async function runAdaptiveQaLoop({ options = {}, context = {}, streamEvent = () 
       }
       const newCount = (registry.listCitations().length - before)
         + ((registry.listNoteCitations?.().length ?? 0) - beforeNotes);
-      emit({ kind: 'citations_snapshot', citations: registry.listCitations() });
+      emit({ kind: 'citations_snapshot', citations: registry.listCitations(), noteCitations: registry.listNoteCitations?.() ?? [] });
       zeroRounds = newCount === 0 && !progress ? zeroRounds + 1 : 0;
       if (budgetBlocked || registry.getBudget().remainingEvidenceTokens <= 0) forceReason = 'evidence-budget';
       else if (totalCalls >= maxToolCalls) forceReason = 'max-tool-calls';

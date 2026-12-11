@@ -6,6 +6,21 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { buildQaNoteContent } from '../src/features/reader/readerQaNote.ts';
 import { resolveNoteAnchorLocation } from '../src/features/notes/noteAnchorLocation.ts';
+import { QA_RESEARCH_SKILLS } from '../src/shared/qaResearchSkills.cjs';
+
+test('research modes choose the intended note page kind and preserve source anchors', () => {
+  for (const skill of QA_RESEARCH_SKILLS) {
+    const result = buildQaNoteContent({
+      content: 'Evidence [S1]', citations: [{ id: '1', label: '1', paperId: 'source-paper', sourceType: 'pdf-text', pageIndex: 2 }],
+      paperId: 'current', paperTitle: 'Paper', messageId: 'msg', createdAt: 1,
+      researchSkill: { id: skill.id, version: skill.version },
+    });
+    assert.equal(result.pageKind, skill.noteExportPageKind);
+    assert.equal(result.anchors[0].paperId, 'source-paper');
+    assert.match(JSON.stringify(result.contentJson), /"type":"noteAnchorLink","attrs":\{"anchorId":"qa:msg:0"/);
+    assert.equal(result.anchors[0].pageIndex, 2);
+  }
+});
 
 const require = createRequire(import.meta.url);
 const { createNoteStore } = require('../electron/backend/noteStore.cjs');

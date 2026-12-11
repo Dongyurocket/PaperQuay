@@ -226,6 +226,9 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           qaScopePaperOptions={qaScopePaperOptions}
           qaScopeCategories={state.libraryCategories}
           qaQuickTemplates={settings.qaQuickTemplates}
+          qaCustomResearchSkills={settings.qaCustomResearchSkills}
+          activeResearchSkillId={state.activeResearchSkillId}
+          onSelectResearchSkill={state.setActiveResearchSkillId}
           chatFocusSignal={chatFocusSignal}
           activeNoteTitle={activeNoteTitle}
           qaAnswerRenderMode={qaAnswerRenderMode}

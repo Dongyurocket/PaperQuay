@@ -152,14 +152,16 @@ function hashSkillDirectory(rootDir) {
         walk(full, rel);
       } else if (entry.isFile()) {
         files.push({ rel, full });
+      } else if (entry.isSymbolicLink()) {
+        files.push({ rel, full, link: true });
       }
     }
   };
   walk(rootDir);
-  for (const { rel, full } of files) {
+  for (const { rel, full, link } of files) {
     hash.update(rel);
     hash.update('\0');
-    hash.update(fs.readFileSync(full));
+    hash.update(link ? `symlink:${fs.readlinkSync(full)}` : fs.readFileSync(full));
     hash.update('\0');
   }
   return hash.digest('hex');
@@ -218,14 +220,31 @@ function copySkill(name, { sourceDir, targetDir, dryRun, version = getCurrentVer
     console.log(`[dry-run] ${name} -> ${to}`);
     return;
   }
-  fs.rmSync(to, { recursive: true, force: true });
   fs.mkdirSync(to, { recursive: true });
-  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-    const sourcePath = path.join(from, entry.name);
-    const targetPath = path.join(to, entry.name);
-    if (entry.isDirectory()) fs.cpSync(sourcePath, targetPath, { recursive: true });
-    else fs.copyFileSync(sourcePath, targetPath);
-  }
+  const syncDirectory = (sourcePath, targetPath) => {
+    const sourceEntries = fs.readdirSync(sourcePath, { withFileTypes: true });
+    const sourceNames = new Set(sourceEntries.map((entry) => entry.name));
+    for (const existing of fs.readdirSync(targetPath, { withFileTypes: true })) {
+      if (sourceNames.has(existing.name) || existing.isSymbolicLink()) continue;
+      const stalePath = path.join(targetPath, existing.name);
+      fs.rmSync(stalePath, { recursive: true, force: true });
+    }
+    for (const entry of sourceEntries) {
+      const sourceChild = path.join(sourcePath, entry.name);
+      const targetChild = path.join(targetPath, entry.name);
+      let targetStat;
+      try { targetStat = fs.lstatSync(targetChild); } catch {}
+      if (targetStat?.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (targetStat && !targetStat.isDirectory()) fs.rmSync(targetChild, { force: true });
+        fs.mkdirSync(targetChild, { recursive: true });
+        syncDirectory(sourceChild, targetChild);
+      } else if (entry.isFile()) {
+        fs.copyFileSync(sourceChild, targetChild);
+      }
+    }
+  };
+  syncDirectory(from, to);
   fs.writeFileSync(path.join(to, META_FILE), JSON.stringify({
     name,
     version,
@@ -288,8 +307,12 @@ function main() {
       if (args.dryRun) {
         console.log(`[dry-run] remove orphaned ${target}`);
       } else {
-        fs.rmSync(target, { recursive: true, force: true });
-        console.log(`removed orphaned ${name} from ${targetDir}`);
+        if (fs.lstatSync(target).isSymbolicLink()) {
+          console.log(`preserved orphaned symlink ${name} in ${targetDir}`);
+        } else {
+          fs.rmSync(target, { recursive: true, force: true });
+          console.log(`removed orphaned ${name} from ${targetDir}`);
+        }
       }
     }
     console.log(`${args.dryRun ? 'Would sync' : 'Synced'} ${diff.sourceNames.length} PaperQuay skills (v${version}) -> ${targetDir}`);

@@ -23,6 +23,7 @@ import type { LiteraturePaper, LiteraturePaperTaskState } from '../../types/libr
 import type { MineruParseQualitySummary } from './parseQuality';
 import { resolvePaperPdfAttachment, resolvePaperTranslatedPdfAttachment } from '../../utils/libraryPaper.ts';
 import { getFileNameFromPath } from '../../utils/text.ts';
+import { validateCustomResearchSkillsList } from '../../shared/qaResearchSkills.cjs';
 
 export const SETTINGS_STORAGE_KEY = 'paper-reader-settings-v3';
 export const SECRETS_STORAGE_KEY = 'paper-reader-secrets-v1';
@@ -338,6 +339,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   summaryAdditionalInstructions: '',
   noteDistillOutputLanguage: 'follow-excerpt',
   qaQuickTemplates: DEFAULT_QA_QUICK_TEMPLATES.map((item) => ({ ...item })),
+  qaCustomResearchSkills: [],
   qaActivePresetId: 'default',
   noteCitationStyle: 'gbt7714',
   notesVaultAutoSyncEnabled: false,
@@ -357,6 +359,9 @@ export const DEFAULT_QA_PRESET: QaModelPreset = {
 };
 
 export const DEFAULT_SECRETS: ReaderSecrets = {
+  retainPdfPaddleToken: '',
+  retainPdfMineruToken: '',
+  retainPdfTranslationApiKey: '',
   mineruApiToken: '',
   translationApiKey: '',
   summaryApiKey: '',
@@ -1017,6 +1022,10 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       ? merged.noteDistillOutputLanguage.trim()
       : 'follow-excerpt',
     qaQuickTemplates: normalizeQaQuickTemplates(merged.qaQuickTemplates),
+    qaCustomResearchSkills: validateCustomResearchSkillsList(
+      merged.qaCustomResearchSkills,
+      normalizeQaQuickTemplates(merged.qaQuickTemplates),
+    ).skills as ReaderSettings['qaCustomResearchSkills'],
     noteCitationStyle:
       merged.noteCitationStyle === 'apa7' || merged.noteCitationStyle === 'ieee'
         ? merged.noteCitationStyle

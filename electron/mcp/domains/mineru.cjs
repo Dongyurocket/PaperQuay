@@ -21,8 +21,10 @@ const {
 } = require('../../../src/shared/mineruBlockAdapter.cjs');
 const { resolveMineruAssetPath: resolveMineruAssetPathShared } = require('../../backend/mineruAssetPaths.cjs');
 const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { computeLocatorState } = require('../../../src/shared/locatorState.cjs');
 const {
   blockCaptionText,
+  blockFootnoteText,
   blockHeadingLevel,
   blockHeadingText,
   extractBlockTableHtml,
@@ -565,9 +567,170 @@ function readPaperFigure(service, { paperId = '', blockId = '', pageIndex = null
   };
 }
 
+/**
+ * List normalized MinerU evidence blocks without opening any write-capable
+ * store. The same normalization, PDF.js patch overlay, and parse-edit
+ * matching used by readPaperFigure/getPaperOutline are intentionally reused.
+ *
+ * @param {any} service
+ * @param {{
+ *   paperId?: string;
+ *   kinds?: string[];
+ *   pageStart?: number|null;
+ *   pageEnd?: number|null;
+ *   limit?: number;
+ *   offset?: number;
+ * }} [options]
+ */
+function listPaperFiguresAndTables(service, {
+  paperId = '',
+  kinds = null,
+  pageStart = null,
+  pageEnd = null,
+  limit = 50,
+  offset = 0,
+} = {}) {
+  const id = canonicalPaperId(paperId);
+  if (!id) throw new Error('paperId is required');
+  const details = service.getPaperDetails({ paperId: id });
+  if (!details) throw new Error(`Paper does not exist: ${id}`);
+  const allowedKinds = new Set(['image', 'table', 'equation', 'chart']);
+  const requestedKinds = kinds == null ? [...allowedKinds] : [...new Set(kinds)];
+  if (!Array.isArray(kinds) && kinds != null) throw new Error('kinds must be an array');
+  if (requestedKinds.some((kind) => !allowedKinds.has(kind))) {
+    throw new Error('kinds must contain only image, table, equation, or chart');
+  }
+  const safeLimit = boundedInt(limit, 50, 1, 200);
+  const safeOffset = boundedInt(offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  const start = pageStart == null ? null : Number(pageStart);
+  const end = pageEnd == null ? null : Number(pageEnd);
+  if (start != null && (!Number.isSafeInteger(start) || start < 1)) throw new Error('pageStart must be a positive integer');
+  if (end != null && (!Number.isSafeInteger(end) || end < 1)) throw new Error('pageEnd must be a positive integer');
+  if (start != null && end != null && start > end) throw new Error('pageStart must be <= pageEnd');
+
+  const cacheRoot = service.resolveMineruCacheDir();
+  const seenDirectories = new Set();
+  /** @type {Array<Record<string, any>>} */
+  const allItems = [];
+  const candidateCaches = [];
+  for (const item of [
+    { workspaceId: `native-library:${id}`, itemKey: id, title: details.title },
+    { workspaceId: id, itemKey: id, title: details.title },
+  ]) {
+    for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
+      if (seenDirectories.has(cachePaths.directory)) continue;
+      seenDirectories.add(cachePaths.directory);
+      candidateCaches.push(cachePaths);
+    }
+  }
+
+  const textFromValue = (value) => {
+    if (typeof value === 'string') return value.trim();
+    if (Array.isArray(value)) {
+      return value.map((item) => typeof item === 'string' ? item : item?.content ?? item?.text ?? '')
+        .filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+    }
+    return '';
+  };
+  const classify = (block) => {
+    const type = cleanString(block?.type).toLowerCase();
+    const rawType = cleanString(block?.rawType || block?.content?.raw_type).toLowerCase();
+    const caption = blockCaptionText(block);
+    const content = block?.content && typeof block.content === 'object' ? block.content : {};
+    const hasEquationField = Object.keys(content).some((key) => /equation|formula|latex|math_content/i.test(key));
+    if (type === 'table' || rawType === 'table') return 'table';
+    if (type === 'chart' || rawType === 'chart' || /chart|plot|graph/i.test(caption)) return 'chart';
+    if (/equation|formula/i.test(type) || hasEquationField) return 'equation';
+    if (type === 'image' || rawType === 'image' || type === 'figure') return 'image';
+    return null;
+  };
+
+  for (const cachePaths of candidateCaches) {
+    for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      } catch {
+        continue;
+      }
+      const blocks = loadNormalizedMineruBlocks(jsonPath, parsed);
+      const edits = loadMineruParseEdits(service.appPaths.dataDir, jsonPath);
+      for (const entry of blocks) {
+        const { block, pageIndex, blockId } = entry;
+        const kind = classify(block);
+        if (!kind) continue;
+        const edit = resolveMatchingFigureParseEdit(block, edits[blockId]);
+        if (edit?.deleted) continue;
+        const pageNumber = pageIndex == null ? null : Number(pageIndex) + 1;
+        const caption = typeof edit?.text === 'string' && edit.text.trim()
+          ? edit.text.trim()
+          : blockCaptionText(block);
+        const tableHtml = extractBlockTableHtml(block);
+        const content = block?.content && typeof block.content === 'object' ? block.content : {};
+        const previewText = kind === 'table'
+          ? stripHtmlText(tableHtml) || caption
+          : kind === 'equation'
+            ? textFromValue(
+              content.math_content
+              ?? content.equation_content
+              ?? content.equation
+              ?? content.formula
+              ?? content.latex
+              ?? content.text
+              ?? /** @type {any} */ (block)?.text
+              ?? '',
+            )
+            : [caption, blockFootnoteText(block)].filter(Boolean).join(' — ');
+        const asset = blockAssetPath(block);
+        const assetResolution = asset ? resolveMineruFigureAsset(cachePaths.directory, asset) : null;
+        allItems.push({
+          blockId,
+          pageIndex: pageIndex == null ? null : Number(pageIndex),
+          pageNumber,
+          type: cleanString(block?.type) || kind,
+          kind,
+          caption: caption || null,
+          hasImageAsset: Boolean(assetResolution?.path && fs.existsSync(assetResolution.path)),
+          previewText: String(previewText || '').slice(0, 1000),
+          locatorState: computeLocatorState({ paperId: id, pageIndex, blockId }),
+        });
+      }
+      if (allItems.length > 0) break;
+    }
+    if (allItems.length > 0) break;
+  }
+
+  const total = allItems.length;
+  const filtered = allItems.filter((item) => {
+    if (!requestedKinds.includes(item.kind)) return false;
+    if (start != null && (item.pageNumber == null || item.pageNumber < start)) return false;
+    if (end != null && (item.pageNumber == null || item.pageNumber > end)) return false;
+    return true;
+  });
+  const items = filtered.slice(safeOffset, safeOffset + safeLimit);
+  const countsByKind = Object.fromEntries([...allowedKinds].map((kind) => [
+    kind,
+    filtered.filter((item) => item.kind === kind).length,
+  ]));
+  const hasMore = safeOffset + items.length < filtered.length;
+  return {
+    paperId: id,
+    items,
+    total,
+    matchedTotal: filtered.length,
+    offset: safeOffset,
+    hasMore,
+    nextOffset: hasMore ? safeOffset + items.length : null,
+    countsByKind,
+  };
+}
+
 module.exports = {
   collectMineruOutline,
   getPaperOutline,
+  listPaperFiguresAndTables,
+  loadNormalizedMineruBlocks,
+  loadMineruParseEdits,
   locateMineruFigureBlock,
   readMatchingPdfjsRepairPatch,
   readPaperFigure,

@@ -1,0 +1,32 @@
+version: 1
+routes:
+  deep-reading:
+    reference: references/deep-reading-xray-card.md
+    trigger: 单篇深度精读、图表核验或论文卡沉淀
+    tools: [get_paper_brief, get_paper_outline, list_paper_figures_and_tables, read_paper_content, read_paper_figure, list_annotations, search_notes, create_note]
+    prompt: paperquay_xray_paper
+  mece-synthesis:
+    reference: references/mece-literature-synthesis.md
+    trigger: 多篇文献对比、主题综合或研究脉络
+    tools: [get_papers_brief, search_knowledge_base, get_paper_graph_neighbors, list_paper_references, create_note]
+    prompt: paperquay_mece_synthesis
+  critical-audit:
+    reference: references/critical-audit-and-review.md
+    trigger: 论证审阅、数据一致性与竞争解释审计
+    tools: [get_paper_brief, read_paper_content, list_paper_figures_and_tables, read_paper_figure]
+    prompt: paperquay_forensic_audit
+  idea-stress-test:
+    reference: references/idea-and-hypothesis-test.md
+    trigger: 研究想法、机制或可检验假设压力测试
+    tools: [search_knowledge_base, get_papers_brief, get_paper_graph_neighbors]
+    prompt: paperquay_idea_stress_test
+  ref-verification:
+    reference: references/ref-cross-verification.md
+    trigger: 书目字段核验与交叉验真
+    tools: [list_paper_references, export_citations, get_paper_details, update_paper]
+    prompt: paperquay_prepare_evidence_packet
+  evidence-handoff:
+    reference: references/evidence-handoff-contract.md
+    trigger: 证据包整理或侧边栏 QA 交接
+    tools: [search_knowledge_base, read_paper_content, list_qa_sessions, get_qa_session, get_paper_details, export_citations]
+    prompt: paperquay_prepare_evidence_packet

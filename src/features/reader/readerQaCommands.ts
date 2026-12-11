@@ -4,8 +4,19 @@ import type {
   PaperAnnotation,
   PositionedMineruBlock,
   QaQuickPromptTemplate,
+  QaResearchSkill,
 } from '../../types/reader';
 import { extractTextFromMineruBlock } from '../../services/mineru.ts';
+import { QA_RESEARCH_SKILLS } from '../../shared/qaResearchSkills.cjs';
+
+export { parseQaResearchSkillCommand, findQaResearchSkillBySlashCommand } from '../../shared/qaResearchSkills.cjs';
+
+export function filterQaResearchSkills(input: string, customSkills: QaResearchSkill[] = []) {
+  const trimmed = input.trimStart().toLowerCase();
+  if (!trimmed.startsWith('/') || /\s/.test(trimmed)) return [];
+  return [...QA_RESEARCH_SKILLS, ...customSkills].filter((skill) => skill.command.startsWith(trimmed) ||
+    skill.label.toLowerCase().includes(trimmed.slice(1)) || skill.labelEn.toLowerCase().includes(trimmed.slice(1)));
+}
 
 export interface ParsedQaDirective {
   kind: 'page' | 'refs' | 'notes' | 'annotations';

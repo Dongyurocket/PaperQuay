@@ -1,4 +1,6 @@
 import { useCallback } from 'react';
+import { getQaResearchSkill, parseQaResearchSkillCommand } from '../../../shared/qaResearchSkills.cjs';
+import { auditQaAssistantResponse, normalizeQaResearchCard } from '../readerQaEvidenceAudit';
 import { readLocalBinaryFile } from '../../../services/desktop';
 import { trimDocumentTextToTokenBudget } from '../readerRag';
 import { expandQuickTemplateCommand, resolveQaDirectives } from '../readerQaCommands';
@@ -55,7 +57,7 @@ export function useQaStreaming(
   sessionsApi: QaSessionsApi,
 ) {
   const {
-    activeQaPreset, activeQaSession, annotations, currentDocument, embeddingApiKey,
+    activeQaPreset, activeQaSession, activeResearchSkillId, setActiveResearchSkillId, annotations, currentDocument, embeddingApiKey,
     forceSaveCurrentPaperHistoryRef, lRef, libraryStorageDir, loadLibraryPreviewBlocks,
     localeRef, notePaperCandidates, notes, onOpenPreferences, pdfSource,
     qaAbortControllersRef, qaAnswerRenderMode, qaAttachments, qaConfigured,
@@ -92,9 +94,13 @@ export function useQaStreaming(
           : effectiveQaScopeMode === 'selected'
             ? 2
             : 6;
-      const retrievalSettings = effectiveRetrievalMode === 'adaptive'
-        ? { ...settings, localRagTopK: adaptiveSeedTopK }
-        : settings;
+      const budgetTopK = options?.tokenBudget === undefined
+        ? settings.localRagTopK : Math.max(1, Math.floor(options.tokenBudget / 400));
+      const retrievalSettings = {
+        ...settings,
+        localRagTopK: Math.min(settings.localRagTopK, budgetTopK,
+          effectiveRetrievalMode === 'adaptive' ? adaptiveSeedTopK : settings.localRagTopK),
+      };
       const scopedQa = effectiveQaScopeMode !== 'current';
 
       const { pdfDocumentText, mineruDocumentText } = await loadQaDocumentTexts({
@@ -300,12 +306,24 @@ export function useQaStreaming(
       clearComposer: boolean;
       onAccepted?: () => void;
     }) => {
+      const customResearchSkills = settings.qaCustomResearchSkills ?? [];
+      const parsedSkill = parseQaResearchSkillCommand(params.rawInput, customResearchSkills);
+      const turnSkill = parsedSkill.skill ?? getQaResearchSkill(activeResearchSkillId, customResearchSkills);
+      if (parsedSkill.skill) setActiveResearchSkillId(parsedSkill.skill.id);
       const expandedTemplate = expandQuickTemplateCommand(
-        params.rawInput,
+        parsedSkill.question || (turnSkill ? lRef.current(`请执行${turnSkill.label}。`, `Run ${turnSkill.labelEn}.`) : ''),
         settings.qaQuickTemplates ?? [],
       );
       const question = expandedTemplate.expanded.trim();
       if (!currentDocument || !question) return;
+      const effectiveScope = qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off' ? qaScopeMode : 'current';
+      if (turnSkill && !turnSkill.allowedScopes.includes(effectiveScope)) {
+        setQaError(lRef.current(
+          `「${turnSkill.label}」不支持当前范围，请在模式状态条切换到允许的检索范围。`,
+          `"${turnSkill.labelEn}" requires a different scope. Switch scope in the research mode bar.`,
+        ));
+        return;
+      }
 
       const validationIssue = validateQaTurnPreconditions({
         activeQaPreset,
@@ -343,6 +361,11 @@ export function useQaStreaming(
         turnAttachments: params.turnAttachments,
         locale: localeRef.current,
       });
+      if (turnSkill) {
+        nextAssistantMessage.researchSkill = {
+          id: turnSkill.id, version: turnSkill.version, label: turnSkill.label, labelEn: turnSkill.labelEn,
+        };
+      }
 
       upsertSessionInLocalState(pendingSession);
       // 立即将已提交的用户问题持久化到 SQLite（自动过滤空 assistant 占位）。
@@ -381,6 +404,25 @@ export function useQaStreaming(
       // Enriched with qaContext/citations once the request resolves; deltas never rebuild it.
       let streamAssistantMessage: DocumentChatMessage = nextAssistantMessage;
       const commitStreamedAnswer = (answer: string) => {
+        if (turnSkill?.outputMode === 'structured-card') answer = normalizeQaResearchCard(answer);
+        const evidenceAudit = auditQaAssistantResponse({
+          content: answer,
+          citations: streamAssistantMessage.citations,
+          qaContext: streamAssistantMessage.qaContext,
+          skillId: turnSkill?.id,
+          retrievalMode: streamAssistantMessage.retrievalTrace?.fallbackReason ||
+            streamAssistantMessage.retrievalTrace?.stopReason === 'fallback-single'
+            ? 'single' : streamAssistantMessage.retrievalTrace?.mode ?? 'single',
+          recommendedRetrievalMode: turnSkill?.recommendedRetrievalMode,
+        });
+        if (streamAssistantMessage.retrievalTrace?.provenanceSummary) {
+          evidenceAudit.provenanceSummary = streamAssistantMessage.retrievalTrace.provenanceSummary;
+        }
+        streamAssistantMessage = {
+          ...streamAssistantMessage,
+          locatorState: evidenceAudit.locatorState,
+          ...(turnSkill ? { evidenceAudit } : {}),
+        };
         streamedAnswer = answer;
         const durationMs =
           thinkingStartedAt !== null
@@ -418,16 +460,26 @@ export function useQaStreaming(
           paperItemKey: currentDocument.itemKey,
         });
 
+        const adaptiveBudgetEnabled = (qaRetrievalMode ?? settings.qaRetrievalMode) === 'adaptive' &&
+          activeQaPreset.supportsTools !== 'off' && qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
         const tokenBudget = computeQaTokenBudget({
           activeQaPreset,
           nextMessages,
           directiveContext: directiveResolution.injectedContext,
           question,
           l: lRef.current,
+          activeSkillId: turnSkill?.id,
+          selectedExcerpt,
+          additionalInstructions: settings.qaAdditionalInstructions,
+          adaptiveRetrievalEnabled: adaptiveBudgetEnabled,
+          answerRenderMode: qaAnswerRenderMode,
+          responseLanguage: settings.uiLanguage === 'en-US' ? 'English' : 'Simplified Chinese',
+          scopeMode: effectiveScope,
         });
         const qaRequest = await awaitQaRequest(
           resolveQaRequest(question, {
-            tokenBudget,
+            tokenBudget: tokenBudget === undefined || !adaptiveBudgetEnabled
+              ? tokenBudget : Math.max(1, Math.floor(tokenBudget * 0.4)),
             signal: controller.signal,
             historyMessages: params.baseHistoryMessages,
           }),
@@ -458,7 +510,13 @@ export function useQaStreaming(
 
         streamAssistantMessage = {
           ...nextAssistantMessage,
-          qaContext: qaRequest.qaContext,
+          qaContext: {
+            ...qaRequest.qaContext,
+            ...(selectedExcerpt?.text && !(Number.isSafeInteger(selectedExcerpt.pdfLocation?.pageNumber) && Number(selectedExcerpt.pdfLocation?.pageNumber) > 0) &&
+              !(Number.isSafeInteger(selectedExcerpt.pageRange?.startPage) && Number(selectedExcerpt.pageRange?.startPage) > 0) &&
+              !(selectedExcerpt.structuredBlocks?.length && selectedExcerpt.structuredBlocks.every((block) => Number.isSafeInteger(block.pageIndex) && block.pageIndex >= 0))
+              ? { selectionWithoutPage: true } : {}),
+          },
           citations: qaRequest.citations,
         };
         readerQaStreamStore.start(currentSession.id, nextAssistantMessage.id, {
@@ -518,6 +576,13 @@ export function useQaStreaming(
 
         const answer = await askDocumentOpenAICompatibleStream(
           {
+            researchSkillId: turnSkill?.id,
+            customResearchSkills,
+            question,
+            synthesisMapReduce: turnSkill?.id === 'mece-synthesis' &&
+              effectiveScope !== 'current' &&
+              (qaRequest.documentText?.length ?? 0) > 24_000,
+            synthesisSources: qaRequest.citations,
             baseUrl: activeQaPreset.baseUrl,
             apiKey: activeQaPreset.apiKey.trim(),
             model: activeQaPreset.model,
@@ -548,6 +613,7 @@ export function useQaStreaming(
                     embedding,
                     seedCitations: qaRequest.citations,
                     supportsVision: Boolean(activeQaPreset.supportsVision),
+                    tokenBudget,
                   }),
                 }
               : {}),
@@ -614,13 +680,13 @@ export function useQaStreaming(
       }
     },
     [
-      activeQaPreset, activeQaSession, annotations, blockReparse.effectiveBlocks, currentDocument,
+      activeQaPreset, activeQaSession, activeResearchSkillId, setActiveResearchSkillId, annotations, blockReparse.effectiveBlocks, currentDocument,
       embeddingApiKey, forceSaveCurrentPaperHistoryRef, lRef, loadCachedPdfDocumentText, localeRef,
       notePaperCandidates, notes, onOpenPreferences, pdfSource, persistSessionToSqlite,
       qaAbortControllersRef, qaAnswerRenderMode, qaConfigured, qaHistoryGenerationRef,
       qaHistoryReadyWorkspaceRef, qaRagEnabled, qaReasoningEffort, qaRetrievalMode,
       qaRunningSessionIds, qaScopeMode, qaScopePaperIds, removePlaceholderInLocalState,
-      resolveQaRequest, selectedExcerpt?.text, setQaAttachments, setQaDraftsBySessionId,
+      resolveQaRequest, selectedExcerpt, setQaAttachments, setQaDraftsBySessionId,
       setQaError, setQaInput, setQaRunningSessionIds, setQaSessions, setRetrievalCitations,
       setRetrievalMaxRounds, setRetrievalRound, setRetrievalSteps, setRetrievalTrace,
       setSelectedQaSessionId, setStatusMessage, settings, upsertSessionInLocalState,

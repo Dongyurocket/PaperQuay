@@ -1,4 +1,11 @@
-import type { AssistantPanelKey } from '../../types/reader';
+import type { AssistantPanelKey, QaResearchSkill } from '../../types/reader';
+
+/** Shared by the docked sidebar, workspace and floating window prop bridges. */
+export interface ReaderResearchModeControls {
+  activeResearchSkillId?: string | null;
+  qaCustomResearchSkills?: QaResearchSkill[];
+  onSelectResearchSkill?: (id: string | null) => void;
+}
 
 /**
  * 决定阅读器右侧栏容器是否保持挂载。

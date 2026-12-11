@@ -451,10 +451,10 @@ export function useReaderSettings({
 
         primeAppSettingsCache(migrated, secretDocument);
         setSettings(nextConfig.settings);
-        setReaderSecrets(nextConfig.secrets ?? DEFAULT_SECRETS);
+        setReaderSecrets({ ...DEFAULT_SECRETS, ...nextConfig.secrets });
         setZoteroLocalDataDirState(nextConfig.zoteroLocalDataDir.trim());
         persistedSettingsRef.current = nextConfig.settings;
-        persistedSecretsRef.current = nextConfig.secrets ?? DEFAULT_SECRETS;
+        persistedSecretsRef.current = { ...DEFAULT_SECRETS, ...nextConfig.secrets };
         setConfigPersistenceEnabled(true);
         setConfigLoadError('');
         clearLegacyAppSettingsStorage();

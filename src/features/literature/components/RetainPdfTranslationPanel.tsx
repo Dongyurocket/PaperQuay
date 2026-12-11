@@ -5,11 +5,15 @@ import { listen } from '../../../platform/electron/event';
 import {
   RETAINPDF_TRANSLATION_EVENT,
   cancelRetainPdfTranslation,
+  downloadRetainPdfSideBySide,
+  getRetainPdfStageActions,
   getRetainPdfStatus,
   getRetainPdfTranslation,
+  retryRetainPdfStage,
   startRetainPdfTranslationOnce,
   type RetainPdfJob,
   type RetainPdfStatus,
+  type RetainPdfStageActions,
   type RetainPdfTranslationEvent,
 } from '../../../services/retainPdf';
 import { Button } from '../../../ui/button';
@@ -61,6 +65,8 @@ function runningStageLabel(l: LocaleText, stage: RetainPdfRunningStage | null): 
 
 function unavailableText(l: LocaleText, ui: RetainPdfUiState): string {
   switch (ui.unavailableReason) {
+    case 'credentialEncrypted':
+      return l('RetainPDF 凭证已加密，当前版本无法复用。请升级 RetainPDF，或在 PaperQuay 设置的 RetainPDF 凭证覆盖区填写密钥。', 'RetainPDF credentials are encrypted and cannot be reused by this version. Upgrade RetainPDF or enter credential overrides in PaperQuay settings.');
     case 'notInstalled':
       return l(
         '未检测到本机的 RetainPDF，安装后即可在此发起翻译。',
@@ -86,6 +92,8 @@ function unavailableText(l: LocaleText, ui: RetainPdfUiState): string {
 
 function actionErrorText(l: LocaleText, kind: RetainPdfErrorKind | null): string {
   switch (kind) {
+    case 'credentialEncrypted':
+      return l('RetainPDF 凭证已加密，当前版本无法复用。请升级 RetainPDF，或在 PaperQuay 设置的 RetainPDF 凭证覆盖区填写密钥。', 'RetainPDF credentials are encrypted and cannot be reused by this version. Upgrade RetainPDF or enter credential overrides in PaperQuay settings.');
     case 'notInstalled':
       return l('未检测到本机的 RetainPDF，请先安装后重试。', 'RetainPDF was not found. Install it and try again.');
     case 'configIncomplete':
@@ -117,7 +125,9 @@ export default function RetainPdfTranslationPanel({
   const [job, setJob] = useState<RetainPdfJob | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusFailed, setStatusFailed] = useState(false);
-  const [busy, setBusy] = useState<'start' | 'cancel' | null>(null);
+  const [busy, setBusy] = useState<'start' | 'cancel' | 'retry' | 'sideBySide' | null>(null);
+  const [stageActions, setStageActions] = useState<RetainPdfStageActions | null>(null);
+  const stageActionsRequestRef = useRef('');
   const [actionError, setActionError] = useState<RetainPdfErrorKind | null>(null);
   const requestRef = useRef(0);
   const eventVersionRef = useRef(0);
@@ -201,6 +211,17 @@ export default function RetainPdfTranslationPanel({
     [status, job, hasPdf, statusFailed, translatedAttachmentId],
   );
 
+  useEffect(() => {
+    const stablePhase = ui.phase === 'failed' || ui.phase === 'ready' || ui.phase === 'canceled';
+    const key = `${paperId}:${job?.jobId ?? ''}:${ui.phase}`;
+    if (!status?.running || !job?.jobId || !stablePhase || stageActionsRequestRef.current === key) return;
+    stageActionsRequestRef.current = key;
+    void Promise.resolve()
+      .then(() => getRetainPdfStageActions(paperId))
+      .then(setStageActions)
+      .catch(() => {});
+  }, [job?.jobId, paperId, status?.running, ui.phase]);
+
   const refreshJob = useCallback(async () => {
     try {
       setJob(await getRetainPdfTranslation(paperId));
@@ -239,6 +260,59 @@ export default function RetainPdfTranslationPanel({
     }
   };
 
+  const stageAvailable = (stage: string, createNewJob: boolean) => {
+    if (stageActions?.available !== true) return false;
+    const values = stageActions?.stages ?? [];
+    if (!values.length) return true;
+    return values.some((item) => {
+      if (typeof item === 'string') return item.includes(stage);
+      if (!item || typeof item !== 'object') return false;
+      const action = item as Record<string, unknown>;
+      const actionStage = action.stage ?? action.name ?? action.action;
+      if (actionStage !== stage) return false;
+      if (action.can_retry === false || action.available === false || action.enabled === false) return false;
+      if (typeof action.create_new_job === 'boolean') {
+        return action.create_new_job === createNewJob;
+      }
+      const mode = typeof action.mode === 'string' ? action.mode : '';
+      return createNewJob || /in[_ -]?place|render/i.test(mode);
+    });
+  };
+
+  const handleRetryStage = async (request: {
+    stage: 'ocr' | 'translation' | 'render';
+    createNewJob: boolean;
+    forceFullReprocess?: boolean;
+    allowPartialExport?: boolean;
+  }) => {
+    if (busy || !job?.jobId) return;
+    setBusy('retry');
+    setActionError(null);
+    try {
+      setJob(await retryRetainPdfStage(paperId, request));
+      stageActionsRequestRef.current = '';
+    } catch (error) {
+      setActionError(mapRetainPdfError(error));
+      void refreshJob();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSideBySide = async () => {
+    if (busy || !job?.jobId) return;
+    setBusy('sideBySide');
+    setActionError(null);
+    try {
+      setJob(await downloadRetainPdfSideBySide(paperId));
+      onChangedRef.current?.();
+    } catch (error) {
+      setActionError(mapRetainPdfError(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const startLabel = busy === 'start'
     ? l('正在启动…', 'Starting…')
     : ui.phase === 'failed'
@@ -272,6 +346,16 @@ export default function RetainPdfTranslationPanel({
         </p>
       ) : (
         <>
+          {ui.degraded ? (
+            <p role="status" className="mt-1.5 text-[var(--pq-text-muted)]">
+              {l('RetainPDF 服务已运行，部分组件暂时降级；任务仍可提交。', 'RetainPDF is running with some components degraded; jobs can still be submitted.')}
+            </p>
+          ) : null}
+          {status?.config?.pendingCredentialRefCheck ? (
+            <p className="mt-1.5 text-[var(--pq-text-muted)]">
+              {l('启动 RetainPDF 后将自动检查凭证复用能力。', 'Credential reuse will be checked automatically after RetainPDF starts.')}
+            </p>
+          ) : null}
           {ui.phase === 'running' ? (
             <>
               <div className="mt-1.5 flex items-center gap-1.5 text-[var(--pq-text-muted)]">
@@ -310,6 +394,17 @@ export default function RetainPdfTranslationPanel({
             <div className="mt-1.5 space-y-0.5">
               <p className="text-[var(--pq-danger)]">{l('上次翻译失败。', 'The last translation failed.')}</p>
               <p className="text-[var(--pq-text-muted)]">{actionErrorText(l, ui.errorKind)}</p>
+              {ui.failureAdvice ? (
+                <p className="text-[var(--pq-text-muted)]">
+                  {ui.failureAdvice === 'partialExport'
+                    ? l('存在未完成的翻译项。可在 RetainPDF 中启用部分导出，或仅重试翻译阶段。', 'Some items remain untranslated. Enable partial export in RetainPDF or retry only the translation stage.')
+                    : ui.failureAdvice === 'credential'
+                      ? actionErrorText(l, 'credentialEncrypted')
+                      : ui.failureAdvice === 'retry'
+                        ? l('服务报告此失败可重试；请稍后重试，或在 RetainPDF 中重试失败阶段。', 'The service reports this failure can be retried. Try again later or retry the failed stage in RetainPDF.')
+                        : l('请在 RetainPDF 中查看失败阶段的诊断建议并检查设置后重试。', 'Review the failed stage diagnostics in RetainPDF and check its settings before retrying.')}
+                </p>
+              ) : null}
             </div>
           ) : null}
 
@@ -320,9 +415,14 @@ export default function RetainPdfTranslationPanel({
           ) : null}
 
           {ui.phase === 'ready' ? (
-            <p className="mt-1.5 text-[var(--pq-success)]">
-              {l('译版 PDF 已附加。', 'Translated PDF attached.')}
-            </p>
+            <>
+              <p className="mt-1.5 text-[var(--pq-success)]">{l('译版 PDF 已附加。', 'Translated PDF attached.')}</p>
+              {status?.running && job?.jobId ? (
+                <Button size="sm" variant="secondary" className="mt-2" disabled={busy !== null} onClick={() => void handleSideBySide()}>
+                  {busy === 'sideBySide' ? l('正在下载…', 'Downloading…') : l('下载双栏对照 PDF', 'Download side-by-side PDF')}
+                </Button>
+              ) : null}
+            </>
           ) : null}
 
           {ui.phase === 'unavailable' ? (
@@ -370,6 +470,30 @@ export default function RetainPdfTranslationPanel({
                   {startLabel}
                 </Button>
               )}
+            </div>
+          ) : null}
+          {status?.running && job?.jobId && (ui.phase === 'failed' || ui.phase === 'canceled') ? (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {job.failureCode === 'translation_unresolved_items' ? (
+                <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'translation', createNewJob: true, allowPartialExport: true })}>
+                  {l('允许部分导出并重试', 'Allow partial export and retry')}
+                </Button>
+              ) : null}
+              {stageAvailable('translation', true) ? (
+                <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'translation', createNewJob: true })}>
+                  {l('仅重试翻译', 'Retry translation only')}
+                </Button>
+              ) : null}
+              {stageAvailable('render', false) ? (
+                <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'render', createNewJob: false })}>
+                  {l('原地重渲染', 'Re-render in place')}
+                </Button>
+              ) : null}
+              {stageAvailable('ocr', true) ? (
+                <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'ocr', createNewJob: true, forceFullReprocess: true })}>
+                  {l('彻底重跑', 'Full reprocess')}
+                </Button>
+              ) : null}
             </div>
           ) : null}
         </>

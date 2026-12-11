@@ -30,7 +30,10 @@ import {
 import type { OpenGlobalQaSessionEventDetail } from '../../../app/appEvents';
 import { formatQaSessionAsMarkdown } from '../readerQaCommands';
 import { buildMineruMarkdownDocument } from '../../../services/summarySource';
-import { estimateRagTokens } from '../readerRag';
+import { estimateTextTokens } from '../../../shared/qaTokenEstimate.cjs';
+import { buildHtmlVisualQaPrompt, buildMarkdownQaPrompt } from '../../../shared/qaPromptSystem.cjs';
+import { getQaResearchSkill } from '../../../shared/qaResearchSkills.cjs';
+import { getToolDefinitions } from '../../../shared/qaToolDefinitions.cjs';
 import {
   buildQaSessionTitle,
   createChatMessage,
@@ -533,18 +536,40 @@ export function computeQaTokenBudget(params: {
   directiveContext: string;
   question: string;
   l: LocalizeFn;
+  activeSkillId?: string | null;
+  selectedExcerpt?: string | { text: string } | null;
+  additionalInstructions?: string;
+  adaptiveRetrievalEnabled?: boolean;
+  answerRenderMode?: DocumentChatRenderMode;
+  responseLanguage?: string;
+  scopeMode?: ReaderQaScopeMode;
 }): number | undefined {
   const { activeQaPreset, nextMessages, directiveContext, question, l } = params;
   // 模型上下文预算：仅在填写 contextWindow 时装箱；未填写时交由服务端处理。
   const contextWindow = Number(activeQaPreset.contextWindow) || 0;
   if (contextWindow <= 0) return undefined;
-  const outputTokens = Number(activeQaPreset.maxOutputTokens) || 0;
-  const historyTokens = estimateRagTokens(
+  const outputTokens = Number(activeQaPreset.maxOutputTokens) > 0
+    ? Number(activeQaPreset.maxOutputTokens) : Math.min(4096, Math.floor(contextWindow * 0.25));
+  const historyTokens = estimateTextTokens(
     nextMessages.slice(-12).map((message) => message.content).join('\n'),
   );
-  const directiveTokens = estimateRagTokens(directiveContext);
-  const promptOverhead = estimateRagTokens(question) + directiveTokens + 800;
-  const tokenBudget = contextWindow - outputTokens - historyTokens - promptOverhead;
+  const buildSystem = params.answerRenderMode === 'html' ? buildHtmlVisualQaPrompt : buildMarkdownQaPrompt;
+  const systemTokens = estimateTextTokens(buildSystem({
+    responseLanguage: params.responseLanguage,
+    additionalInstructions: params.additionalInstructions,
+    adaptiveRetrieval: { enabled: params.adaptiveRetrievalEnabled },
+  }, getQaResearchSkill(params.activeSkillId)));
+  const selection = typeof params.selectedExcerpt === 'string' ? params.selectedExcerpt : params.selectedExcerpt?.text ?? '';
+  const directiveTokens = estimateTextTokens(directiveContext);
+  const toolSchemaAllowance = params.adaptiveRetrievalEnabled
+    ? estimateTextTokens(JSON.stringify(getToolDefinitions({ scopeMode: params.scopeMode }))) : 0;
+  // buildQaMessages folds the question into the last user message.
+  const lastMessage = nextMessages[nextMessages.length - 1];
+  const questionTokens = lastMessage?.role === 'user' && lastMessage?.content === question
+    ? 0 : estimateTextTokens(question);
+  const envelopeAllowance = 128 + nextMessages.slice(-12).length * 8;
+  const tokenBudget = contextWindow - outputTokens - historyTokens - questionTokens - systemTokens -
+    estimateTextTokens(selection) - directiveTokens - toolSchemaAllowance - envelopeAllowance;
   if (tokenBudget <= 0) {
     throw new Error(l(
       '提示、历史消息和输出预算已占满模型上下文窗口，请缩短问题或降低最大输出长度。',
@@ -663,15 +688,21 @@ export function createQaAdaptiveStreamTracker(params: {
       finalCitations,
       retrievalTrace,
       fallbackReason,
+      provenanceSummary,
     }: {
       finalCitations?: DocumentChatCitation[];
       retrievalTrace?: QaRetrievalTrace;
       fallbackReason?: string;
+      provenanceSummary?: QaRetrievalTrace['provenanceSummary'];
     }) => {
       if (!isRequestCurrent()) return;
       if (finalCitations) updateStreamingCitations(finalCitations);
       if (retrievalTrace) {
-        finalRetrievalTrace = fallbackReason ? { ...retrievalTrace, fallbackReason } : retrievalTrace;
+        finalRetrievalTrace = {
+          ...retrievalTrace,
+          ...(fallbackReason ? { fallbackReason } : {}),
+          ...(provenanceSummary ? { provenanceSummary } : {}),
+        };
         setAssistantMessage({ ...getAssistantMessage(), retrievalTrace: finalRetrievalTrace });
         readerQaStreamStore.updateMeta(sessionId, messageId, {
           retrievalTrace: finalRetrievalTrace,

@@ -526,15 +526,27 @@ function getPaperBrief(service, {
   const ragDb = service.getRagDb();
   if (ragDb) {
     try {
-      if (getTableColumns(ragDb, 'rag_indexes').size > 0) {
+      const ragIndexColumns = getTableColumns(ragDb, 'rag_indexes');
+      if (ragIndexColumns.size > 0) {
         const docCandidates = paperIdCandidates(id);
         const docPlaceholders = docCandidates.map(() => '?').join(', ');
+        const totalChunksExpression = ragIndexColumns.has('total_chunk_count')
+          ? 'total_chunk_count'
+          : 'NULL';
+        const indexedChunksExpression = ragIndexColumns.has('indexed_chunk_count')
+          ? 'indexed_chunk_count'
+          : 'NULL';
+        const indexedAtExpression = ragIndexColumns.has('indexed_at')
+          ? 'indexed_at'
+          : 'NULL';
         const row = ragDb.prepare(`
-          SELECT status, total_chunk_count AS totalChunks, indexed_chunk_count AS indexedChunks, indexed_at AS indexedAt
+          SELECT status, ${totalChunksExpression} AS totalChunks,
+            ${indexedChunksExpression} AS indexedChunks,
+            ${indexedAtExpression} AS indexedAt
           FROM rag_indexes WHERE document_key IN (${docPlaceholders}) AND source_type != 'note'
           ORDER BY CASE WHEN status = 'ready' THEN 0 ELSE 1 END,
             CASE WHEN document_key = ? THEN 0 ELSE 1 END,
-            indexed_at DESC LIMIT 1
+            ${indexedAtExpression} DESC LIMIT 1
         `).get(...docCandidates, id);
         index = row
           ? {

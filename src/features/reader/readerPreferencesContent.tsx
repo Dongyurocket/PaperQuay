@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   BookOpenText,
@@ -68,6 +68,12 @@ import type {
   ReaderPreferencesSectionDescriptor,
   ReaderPreferencesWindowProps,
 } from './readerPreferencesTypes';
+import {
+  parseCustomResearchSkillsImport,
+  serializeCustomResearchSkillsExport,
+  validateCustomResearchSkillsList,
+} from '../../shared/qaResearchSkills.cjs';
+import type { QaResearchSkill } from '../../types/reader';
 
 interface ReaderPreferencesContentProps
   extends Pick<
@@ -75,6 +81,9 @@ interface ReaderPreferencesContentProps
     | 'settings'
     | 'librarySettings'
     | 'zoteroLocalDataDir'
+    | 'retainPdfCredentials'
+    | 'onRetainPdfCredentialChange'
+    | 'translationApiKey'
     | 'mineruApiToken'
     | 'embeddingApiKey'
     | 'qaModelPresets'
@@ -324,6 +333,9 @@ export function ReaderPreferencesContent({
   librarySettings,
   zoteroLocalDataDir,
   mineruApiToken,
+  translationApiKey,
+  retainPdfCredentials,
+  onRetainPdfCredentialChange,
   embeddingApiKey,
   qaModelPresets,
   zoteroApiKey,
@@ -466,7 +478,68 @@ export function ReaderPreferencesContent({
   }>({ status: 'idle', message: '' });
   const [showMineruTokens, setShowMineruTokens] = useState(false);
   const [mineruCachePruneBusy, setMineruCachePruneBusy] = useState(false);
+  const [customSkillsImportText, setCustomSkillsImportText] = useState('');
+  const [customSkillsImportError, setCustomSkillsImportError] = useState('');
+  const [customSkillsDrafts, setCustomSkillsDrafts] = useState<QaResearchSkill[]>(settings.qaCustomResearchSkills ?? []);
   const mineruTokens = parseMineruTokens(mineruApiToken);
+  useEffect(() => {
+    setCustomSkillsDrafts(settings.qaCustomResearchSkills ?? []);
+  }, [settings.qaCustomResearchSkills]);
+  const customSkillsValidation = useMemo(
+    () => validateCustomResearchSkillsList(customSkillsDrafts, settings.qaQuickTemplates ?? []),
+    [customSkillsDrafts, settings.qaQuickTemplates],
+  );
+  const updateCustomSkills = (next: QaResearchSkill[]) => {
+    setCustomSkillsDrafts(next);
+    const result = validateCustomResearchSkillsList(next, settings.qaQuickTemplates ?? []);
+    if (result.ok) {
+      setCustomSkillsImportError('');
+      onSettingChange('qaCustomResearchSkills', result.skills as ReaderSettings['qaCustomResearchSkills']);
+    }
+  };
+  const addCustomSkill = () => {
+    const next: QaResearchSkill = {
+      id: `custom-${Date.now()}`,
+      command: `/research-${(customSkillsDrafts.length + 1).toString(36)}`,
+      label: l('新科研模式', 'New research mode'),
+      labelEn: 'New research mode',
+      summary: '',
+      version: '1.0.0',
+      allowedScopes: ['current'],
+      recommendedRetrievalMode: 'single',
+      minLocatorLevel: 'structure-grounded',
+      noteExportPageKind: 'qa',
+      outputMode: 'markdown',
+      promptDelta: '',
+      custom: true,
+    };
+    setCustomSkillsDrafts((current) => [...current, next]);
+  };
+  const importCustomSkills = (text: string) => {
+    const result = parseCustomResearchSkillsImport(text, settings.qaQuickTemplates ?? []);
+    if (!result.ok) {
+      setCustomSkillsImportError(result.errors.join('；'));
+      return;
+    }
+    setCustomSkillsImportError('');
+    setCustomSkillsImportText('');
+    setCustomSkillsDrafts(result.skills as QaResearchSkill[]);
+    onSettingChange('qaCustomResearchSkills', result.skills as ReaderSettings['qaCustomResearchSkills']);
+  };
+  const exportCustomSkills = (format: 'json' | 'yaml') => {
+    try {
+      const body = serializeCustomResearchSkillsExport(customSkillsDrafts, format);
+      const blob = new Blob([body], { type: format === 'yaml' ? 'text/yaml' : 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `paperquay-research-skills.${format}`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      setCustomSkillsImportError(error instanceof Error ? error.message : String(error));
+    }
+  };
   const embeddingConfigured = Boolean(
     settings.embeddingBaseUrl.trim() && settings.embeddingModel.trim() && embeddingApiKey.trim(),
   );
@@ -1140,6 +1213,41 @@ export function ReaderPreferencesContent({
 
       {activeSection === 'mineru' ? (
         <>
+          <SettingsGroup
+            title={l('RetainPDF 凭证覆盖', 'RetainPDF credential overrides')}
+            description={l(
+              '仅旧版 RetainPDF 加密凭证无法复用时填写；可留空或清空。凭证随 PaperQuay 密钥加密保存。',
+              'Optional: fill in only when encrypted credentials in older RetainPDF cannot be reused. Stored with PaperQuay encrypted secrets.',
+            )}
+          >
+            {([
+              ['retainPdfPaddleToken', 'PaddleOCR Token', ''],
+              ['retainPdfMineruToken', 'MinerU Token', parseMineruTokens(mineruApiToken)[0] ?? ''],
+              ['retainPdfTranslationApiKey', l('翻译 API Key', 'Translation API Key'), translationApiKey],
+            ] as const).map(([key, label, existing]) => (
+              <SettingsRow key={key} htmlFor={`pq-pref-${key}`} label={label}>
+                <div className="flex items-center gap-2">
+                  <SettingsInput
+                    id={`pq-pref-${key}`}
+                    type="password"
+                    autoComplete="off"
+                    value={retainPdfCredentials?.[key] ?? ''}
+                    onChange={(event) => onRetainPdfCredentialChange?.(key, event.target.value)}
+                    placeholder={l('可选覆盖凭证', 'Optional credential override')}
+                  />
+                  {key !== 'retainPdfPaddleToken' ? (
+                    <Button size="sm" variant="secondary" disabled={!existing} onClick={() => onRetainPdfCredentialChange?.(key, existing)}>
+                      {l('复用现有', 'Reuse existing')}
+                    </Button>
+                  ) : null}
+                  <Button size="sm" variant="secondary" onClick={() => onRetainPdfCredentialChange?.(key, '')}>
+                    {l('清空', 'Clear')}
+                  </Button>
+                </div>
+              </SettingsRow>
+            ))}
+          </SettingsGroup>
+
           <SettingsGroup
             title={l('接口凭证与服务地址', 'API Credentials & Endpoint')}
             description={l(
@@ -1842,7 +1950,6 @@ export function ReaderPreferencesContent({
               </label>
             </div>
           </SettingsField>
-
           <SettingsGroup
             title={l('翻译术语表与领域风格规则', 'Translation Glossary & Domain Style Rules')}
             description={l(
@@ -2377,6 +2484,56 @@ export function ReaderPreferencesContent({
               </SettingsSelect>
             </SettingsRow>
           </SettingsGroup>
+
+          <SettingsField
+            label={l('自定义科研模式', 'Custom Research Modes')}
+            description={l(
+              '使用声明式提示词扩展侧边栏科研模式。每个模式最多 450 tokens，始终受 L1 证据规则保护。',
+              'Add declarative research modes for the sidebar. Each prompt is limited to 450 tokens and remains subject to the protected L1 evidence rules.',
+            )}
+          >
+            <div className="space-y-2.5">
+              {customSkillsDrafts.map((skill, index) => (
+                <div key={`${skill.id}-${index}`} className="space-y-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3">
+                  <div className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
+                    <SettingsInput value={skill.id} placeholder="id" onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, id: event.target.value } : item))} />
+                    <SettingsInput value={skill.command} placeholder="/command" className="font-mono" onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, command: event.target.value } : item))} />
+                    <SettingsInput value={skill.label} placeholder={l('名称', 'Label')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, label: event.target.value } : item))} />
+                    <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => {
+                      const next = customSkillsDrafts.filter((_, i) => i !== index);
+                      setCustomSkillsDrafts(next);
+                      onSettingChange('qaCustomResearchSkills', next);
+                    }}>{l('删除', 'Delete')}</button>
+                  </div>
+                  <SettingsInput value={skill.summary ?? ''} placeholder={l('一句话用途说明（最多 160 字符）', 'One-line summary (max 160 chars)')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, summary: event.target.value } : item))} />
+                  <SettingsTextarea rows={3} value={skill.promptDelta} placeholder={l('声明式方法论提示词（最多 450 tokens）', 'Declarative method prompt (max 450 tokens)')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, promptDelta: event.target.value } : item))} />
+                </div>
+              ))}
+              {customSkillsValidation.errors.length > 0 ? (
+                <div role="alert" className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs text-[var(--pq-danger)]">
+                  {customSkillsValidation.errors.join('；')}
+                </div>
+              ) : null}
+              {customSkillsImportError ? <div role="alert" className="text-xs text-[var(--pq-danger)]">{customSkillsImportError}</div> : null}
+              <SettingsTextarea rows={3} value={customSkillsImportText} onChange={(event) => setCustomSkillsImportText(event.target.value)} placeholder={l('粘贴 JSON 或 YAML 后导入', 'Paste JSON or YAML to import')} />
+              <div className="flex flex-wrap gap-2">
+                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => importCustomSkills(customSkillsImportText)} disabled={!customSkillsImportText.trim()}>{l('导入文本', 'Import text')}</button>
+                <label className="pq-button cursor-pointer px-3 py-1.5 text-xs">
+                  {l('导入文件', 'Import file')}
+                  <input type="file" accept=".json,.yaml,.yml,application/json,text/yaml" className="hidden" onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (!file) return;
+                    void file.text().then(importCustomSkills).catch((error) => setCustomSkillsImportError(String(error)));
+                    event.currentTarget.value = '';
+                  }} />
+                </label>
+                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={addCustomSkill}>{l('新增', 'Add')}</button>
+                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => exportCustomSkills('json')} disabled={!customSkillsValidation.ok}>{l('导出 JSON', 'Export JSON')}</button>
+                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => exportCustomSkills('yaml')} disabled={!customSkillsValidation.ok}>{l('导出 YAML', 'Export YAML')}</button>
+                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => { setCustomSkillsDrafts([]); onSettingChange('qaCustomResearchSkills', []); }}>{l('重置默认', 'Reset')}</button>
+              </div>
+            </div>
+          </SettingsField>
 
           <SettingsField
             label={l('侧边会话快捷模板（/ 指令）', 'Sidechat Quick Templates (/ Commands)')}

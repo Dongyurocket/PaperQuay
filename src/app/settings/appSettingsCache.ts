@@ -72,6 +72,9 @@ function normalizeSecrets(value: Partial<ReaderSecrets> | null | undefined): Rea
   return {
     ...DEFAULT_SECRETS,
     ...(value ?? {}),
+    retainPdfPaddleToken: value?.retainPdfPaddleToken ?? '',
+    retainPdfMineruToken: value?.retainPdfMineruToken ?? '',
+    retainPdfTranslationApiKey: value?.retainPdfTranslationApiKey ?? '',
     qaModelPresets: normalizeQaModelPresets(value?.qaModelPresets),
   };
 }

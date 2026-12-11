@@ -5,6 +5,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { isolateRetainPdf } from './support/retainPdfIsolation.mjs';
+
+await isolateRetainPdf();
 
 process.env.PAPERQUAY_RETAINPDF_POLL_MS = '20';
 
@@ -51,6 +54,10 @@ test('RetainPDF translation flow uploads, polls, downloads, and attaches the tra
     const url = new URL(request.url, 'http://127.0.0.1');
     if (url.pathname === '/health') {
       sendJson(response, { code: 0, message: 'ok', data: { status: 'up' } });
+      return;
+    }
+    if (url.pathname === '/api/v1/capabilities') {
+      sendJson(response, { code: 0, data: {} });
       return;
     }
     if (request.headers['x-api-key'] !== 'retain-pdf-desktop') {
@@ -169,8 +176,294 @@ test('RetainPDF translation flow uploads, polls, downloads, and attaches the tra
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     delete process.env.RETAINPDF_API_BASE;
     delete process.env.RETAINPDF_DESKTOP_CONFIG_FILE;
   }
+});
+
+const { createAppSettingsStore } = require('../electron/backend/appSettings.cjs');
+const { detectRetainPdf } = require('../electron/backend/retainPdfIntegration.cjs');
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function waitFor(check, message = 'condition') {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const result = await check();
+    if (result) return result;
+    await delay(2);
+  }
+  throw new Error(`Timed out waiting for ${message}`);
+}
+
+async function fixture(t, options = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-scenario-'));
+  const dataDir = path.join(root, 'data');
+  await fs.mkdir(dataDir);
+  const sourcePath = path.join(root, 'source.pdf');
+  const configPath = path.join(root, 'desktop-config.json');
+  await fs.writeFile(sourcePath, '%PDF-1.4\nfixture\n%%EOF\n');
+  await fs.writeFile(configPath, JSON.stringify(options.desktop ?? {
+    paddleToken: 'ocr', modelApiKey: 'key',
+  }));
+  const appSettings = createAppSettingsStore({ appPaths: { dataDir, configPath: path.join(root, 'settings.json') } });
+  if (options.secrets) appSettings.patchSecrets(options.secrets);
+  const created = [];
+  const canceled = [];
+  const retryDelays = [];
+  let uploads = 0;
+  let polls = 0;
+  const server = http.createServer(async (request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    if (url.pathname === '/health') return sendJson(response, { code: 0, data: { status: options.health ?? 'up' } });
+    if (url.pathname === '/api/v1/capabilities') return sendJson(response, { code: 0, data: options.capabilities ?? {} });
+    if (url.pathname === '/api/v1/uploads') {
+      uploads++;
+      await readRequestBody(request);
+      await options.onUpload?.();
+      return sendJson(response, { code: 0, data: { upload_id: 'upload' } });
+    }
+    if (url.pathname === '/api/v1/jobs') {
+      created.push(JSON.parse(await readRequestBody(request)));
+      await options.onCreate?.();
+      return sendJson(response, { code: 0, data: { job_id: 'job', status: 'queued' } });
+    }
+    if (url.pathname === '/api/v1/jobs/job/cancel') {
+      canceled.push('job');
+      return sendJson(response, { code: 0, data: { status: 'canceled' } });
+    }
+    if (url.pathname === '/api/v1/jobs/job') {
+      const action = options.polls?.[polls] ?? { status: 'canceled' };
+      polls++;
+      if (action === 'network') { request.destroy(); return; }
+      if (typeof action === 'number') {
+        response.writeHead(action, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: { code: `http_${action}` } }));
+        return;
+      }
+      return sendJson(response, { code: 0, data: { job_id: 'job', ...action } });
+    }
+    response.writeHead(404);
+    response.end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  process.env.RETAINPDF_API_BASE = `http://127.0.0.1:${server.address().port}`;
+  process.env.RETAINPDF_DESKTOP_CONFIG_FILE = configPath;
+  const commands = createRetainPdfIntegration({
+    store: { getPaper: () => ({ id: 'p1', title: 'Paper', attachments: [{ kind: 'pdf', storedPath: sourcePath }] }) },
+    appPaths: { dataDir }, appSettings,
+    polling: { intervalMs: 1, delay: async (ms) => { retryDelays.push(ms); } },
+    ...(options.dependencies ?? {}),
+  });
+  t.after(async () => {
+    const job = await commands.retainpdf_get_translation({ paperId: 'p1' });
+    if (job && !['failed', 'canceled', 'attached'].includes(job.status)) {
+      await commands.retainpdf_cancel_translation({ paperId: 'p1' });
+    }
+    await delay(20);
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  const getJob = () => commands.retainpdf_get_translation({ paperId: 'p1' });
+  const terminal = () => waitFor(async () => {
+    const job = await getJob();
+    return ['failed', 'canceled', 'attached'].includes(job?.status) ? job : null;
+  }, 'terminal job');
+  return { root, commands, created, canceled, retryDelays, getJob, terminal, uploads: () => uploads, polls: () => polls };
+}
+
+const desktopRefs = {
+  supports_desktop_credential_ref: true,
+  desktop_credentials: { has_paddle_token: true, has_translation_api_key: true },
+};
+const encryptedConfig = { paddleToken: 'safe:v1:ocr', modelApiKey: 'safe:v1:key' };
+
+test('R1/R5: live degraded capabilities resolve encrypted desktop credentials end to end', async (t) => {
+  const f = await fixture(t, { desktop: encryptedConfig, capabilities: desktopRefs, health: 'degraded' });
+  const status = await f.commands.retainpdf_get_status();
+  assert.equal(status.running, true);
+  assert.equal(status.degraded, true);
+  assert.equal(status.healthStatus, 'degraded');
+  assert.equal(status.supportsDesktopCredentialRef, true);
+  assert.equal(status.config.ready, true);
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  await f.terminal();
+  assert.equal(f.created[0].ocr.credential_ref, 'env:RETAIN_PADDLE_API_TOKEN');
+  assert.equal(f.created[0].translation.credential_ref, 'env:RETAIN_TRANSLATION_API_KEY');
+  assert.equal(f.created[0].ocr.paddle_token, '');
+  assert.equal(f.created[0].translation.api_key, '');
+  assert.doesNotMatch(JSON.stringify(f.created), /safe:v1:/);
+});
+
+test('R1: launch is allowed while references are pending, then live capabilities re-normalize the job', async (t) => {
+  let launched = false;
+  const f = await fixture(t, {
+    desktop: encryptedConfig, capabilities: desktopRefs,
+    dependencies: {
+      detectFn: async () => launched ? detectRetainPdf() : { running: false, executablePath: 'mock-installed.exe' },
+      ensureFn: async () => { launched = true; return detectRetainPdf(); },
+    },
+  });
+  const before = await f.commands.retainpdf_get_status();
+  assert.equal(before.config.ready, false);
+  assert.equal(before.config.pendingCredentialRefCheck, true);
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  await f.terminal();
+  assert.equal(launched, true);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].ocr.credential_ref, 'env:RETAIN_PADDLE_API_TOKEN');
+});
+
+test('R1: old full API with encrypted credentials never uploads or submits', async (t) => {
+  const f = await fixture(t, { desktop: encryptedConfig });
+  const status = await f.commands.retainpdf_get_status();
+  assert.equal(status.config.ready, false);
+  assert.equal(status.config.credentialEncryptedInRetainPdf, true);
+  assert.equal(status.config.pendingCredentialRefCheck, false);
+  await assert.rejects(f.commands.retainpdf_start_translation({ paperId: 'p1' }), /凭证已加密/);
+  assert.equal(f.uploads(), 0);
+  assert.equal(f.created.length, 0);
+});
+
+test('R1: PaperQuay overrides decrypt from the single appSettings store without plaintext persistence', async (t) => {
+  const f = await fixture(t, {
+    desktop: encryptedConfig,
+    secrets: { retainPdfPaddleToken: 'override-ocr-test', retainPdfTranslationApiKey: 'override-key-test', retainPdfMineruToken: 'override-mineru-test' },
+  });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  await f.terminal();
+  assert.equal(f.created[0].ocr.paddle_token, 'override-ocr-test');
+  assert.equal(f.created[0].translation.api_key, 'override-key-test');
+  const persisted = await fs.readFile(path.join(f.root, 'settings.json'), 'utf8');
+  assert.doesNotMatch(persisted, /override-ocr-test|override-key-test|override-mineru-test/);
+  assert.match(persisted, /secretsEncrypted/);
+});
+
+test('R6: cancel while creation is in flight immediately cancels the newly returned remote job', async (t) => {
+  const entered = deferred();
+  const release = deferred();
+  const f = await fixture(t, { onCreate: async () => { entered.resolve(); await release.promise; } });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  await entered.promise;
+  await f.commands.retainpdf_cancel_translation({ paperId: 'p1' });
+  release.resolve();
+  await waitFor(() => f.canceled.length === 1, 'remote cancel');
+  const job = await f.getJob();
+  assert.equal(job.status, 'canceled');
+  assert.equal(job.jobId, 'job');
+  assert.equal(f.polls(), 0);
+});
+
+test('R6: cancel while uploading prevents job creation', async (t) => {
+  const entered = deferred();
+  const release = deferred();
+  const f = await fixture(t, { onUpload: async () => { entered.resolve(); await release.promise; } });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  await entered.promise;
+  await f.commands.retainpdf_cancel_translation({ paperId: 'p1' });
+  release.resolve();
+  await delay(20);
+  assert.equal((await f.getJob()).status, 'canceled');
+  assert.equal(f.created.length, 0);
+});
+
+test('R6: cancel during service launch prevents upload and submission', async (t) => {
+  const entered = deferred();
+  const release = deferred();
+  const f = await fixture(t, { dependencies: {
+    ensureFn: async () => { entered.resolve(); await release.promise; return detectRetainPdf(); },
+  } });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  await entered.promise;
+  await f.commands.retainpdf_cancel_translation({ paperId: 'p1' });
+  release.resolve();
+  await delay(20);
+  assert.equal((await f.getJob()).status, 'canceled');
+  assert.equal(f.uploads(), 0);
+  assert.equal(f.created.length, 0);
+});
+
+test('R7: network/5xx/429 retry backoff recovers and successful snapshots reset consecutive failures', async (t) => {
+  const f = await fixture(t, { polls: [
+    'network', 500, 429, 503, 502, { status: 'running' }, 503, { status: 'canceled' },
+  ] });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  assert.equal((await f.terminal()).status, 'canceled');
+  assert.deepEqual(f.retryDelays, [2500, 5000, 10000, 15000, 15000, 1, 2500]);
+  assert.equal(f.polls(), 8);
+});
+
+test('R7: a sixth consecutive transient failure terminates instead of retrying forever', async (t) => {
+  const f = await fixture(t, { polls: [503, 503, 503, 503, 503, 503] });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  const job = await f.terminal();
+  assert.equal(job.status, 'failed');
+  assert.equal(f.polls(), 6);
+  assert.deepEqual(f.retryDelays, [2500, 5000, 10000, 15000, 15000]);
+});
+
+for (const status of [400, 401, 403, 404]) {
+  test(`R7: HTTP ${status} fails immediately without retry delays`, async (t) => {
+    const f = await fixture(t, { polls: [status] });
+    await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+    const job = await f.terminal();
+    assert.equal(job.status, 'failed');
+    assert.equal(job.failureCode, `http_${status}`);
+    assert.equal(f.polls(), 1);
+    assert.deepEqual(f.retryDelays, []);
+  });
+}
+
+test('R7: structured failure fields reach individual and aggregate public job records', async (t) => {
+  const f = await fixture(t, { polls: [{ status: 'failed', failure: {
+    summary: 'Unresolved items', failure_code: 'translation_unresolved_items', failed_stage: 'translation',
+    failure_category: 'quality', retryable: false, suggestion: 'Enable partial export',
+  } }] });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  const job = await f.terminal();
+  assert.equal(job.failureCode, 'translation_unresolved_items');
+  assert.equal(job.failedStage, 'translation');
+  assert.equal(job.failureCategory, 'quality');
+  assert.equal(job.retryable, false);
+  assert.equal(job.suggestion, 'Enable partial export');
+  const status = await f.commands.retainpdf_get_status();
+  assert.equal(status.jobs[0].failureCode, job.failureCode);
+  assert.equal(status.jobs[0].retryable, false);
+});
+
+test('R1: pending launch against an older server fails before any upload or submission', async (t) => {
+  let launched = false;
+  const f = await fixture(t, {
+    desktop: encryptedConfig,
+    dependencies: {
+      detectFn: async () => launched ? detectRetainPdf() : { running: false, executablePath: 'mock-installed.exe' },
+      ensureFn: async () => { launched = true; return detectRetainPdf(); },
+    },
+  });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  assert.equal((await f.terminal()).status, 'failed');
+  assert.equal(f.uploads(), 0);
+  assert.equal(f.created.length, 0);
+});
+
+test('R7: request timeouts enter transient backoff and recover on the next response', async (t) => {
+  const f = await fixture(t);
+  const originalFetch = globalThis.fetch;
+  let timeoutCount = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).endsWith('/api/v1/jobs/job') && timeoutCount++ === 0) {
+      throw new DOMException('Timed out', 'AbortError');
+    }
+    return originalFetch(url, init);
+  });
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  assert.equal((await f.terminal()).status, 'canceled');
+  assert.deepEqual(f.retryDelays, [2500]);
+  assert.equal(f.polls(), 1);
 });

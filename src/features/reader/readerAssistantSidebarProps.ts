@@ -10,8 +10,9 @@ import type {
 } from '../../types/reader';
 import type { LocaleTextFn, ReaderWorkspaceDocument } from './readerWorkspaceShared.ts';
 import { formatReaderDocumentMeta } from './readerWorkspaceShared.ts';
+import type { ReaderResearchModeControls } from './readerDetachedSidebar';
 
-export interface BuildReaderAssistantSidebarInput {
+export interface BuildReaderAssistantSidebarInput extends ReaderResearchModeControls {
   l: LocaleTextFn;
   activePanel: AssistantPanelKey;
   onActivePanelChange: (panel: AssistantPanelKey) => void;
@@ -57,6 +58,7 @@ export interface BuildReaderAssistantSidebarInput {
   qaScopePaperOptions: AssistantSidebarCoreProps['qaScopePaperOptions'];
   qaScopeCategories?: AssistantSidebarCoreProps['qaScopeCategories'];
   qaQuickTemplates?: AssistantSidebarCoreProps['qaQuickTemplates'];
+  qaCustomResearchSkills?: AssistantSidebarCoreProps['qaCustomResearchSkills'];
   qaAnswerRenderMode: AssistantSidebarCoreProps['qaAnswerRenderMode'];
   qaReasoningEffort: AssistantSidebarCoreProps['qaReasoningEffort'];
   qaLoading: AssistantSidebarCoreProps['qaLoading'];
@@ -162,6 +164,9 @@ export function buildReaderAssistantSidebarProps(
     qaScopePaperOptions: input.qaScopePaperOptions,
     qaScopeCategories: input.qaScopeCategories,
     qaQuickTemplates: input.qaQuickTemplates,
+    qaCustomResearchSkills: input.qaCustomResearchSkills,
+    activeResearchSkillId: input.activeResearchSkillId,
+    onSelectResearchSkill: input.onSelectResearchSkill,
     qaAnswerRenderMode: input.qaAnswerRenderMode,
     qaReasoningEffort: input.qaReasoningEffort,
     qaLoading: input.qaLoading,
@@ -228,6 +233,8 @@ export function buildReaderAssistantSidebarProps(
  * answer is committed into `qaSessions` once, when the stream finishes.
  */
 export interface ReaderQaStreamMeta {
+  researchSkill?: DocumentChatMessage['researchSkill'];
+  locatorState?: DocumentChatMessage['locatorState'];
   qaContext?: DocumentChatQaContext;
   citations?: DocumentChatCitation[];
   modelId?: string;

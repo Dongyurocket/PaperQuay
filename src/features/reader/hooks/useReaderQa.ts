@@ -23,6 +23,8 @@ export function useReaderQa(
   annotationsApi: ReaderAnnotationsApi,
 ) {
   const {
+    activeResearchSkillId,
+    setActiveResearchSkillId,
     activeNoteId,
     activeQaSession,
     aiConfigured,
@@ -264,6 +266,8 @@ export function useReaderQa(
         qaScopePaperOptions,
         qaScopeCategories: libraryCategories,
         qaQuickTemplates: settings.qaQuickTemplates ?? [],
+        activeResearchSkillId,
+        onSelectResearchSkill: setActiveResearchSkillId,
         qaAnswerRenderMode,
         qaReasoningEffort,
         qaLoading: selectedQaSessionLoading,
@@ -321,6 +325,8 @@ export function useReaderQa(
       }),
     [
       activeNoteId,
+      activeResearchSkillId,
+      setActiveResearchSkillId,
       activeNoteTitle,
       activeQaSession,
       aiConfigured,

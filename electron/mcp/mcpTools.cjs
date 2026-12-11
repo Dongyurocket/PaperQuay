@@ -11,8 +11,10 @@
 
 const SERVER_NAME = 'paperquay-knowledge-mcp';
 const SERVER_VERSION = require('../../package.json').version;
+const { NOTES_CHARTER } = require('./notesCharter.cjs');
+const { PROMPTS, getPrompt } = require('./prompts.cjs');
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
-const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2025-03-26', '2024-11-05']);
+const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze(['2025-06-18', '2025-03-26', '2024-11-05']);
 
 /**
  * Negotiate an MCP protocol version with the client while preserving 2024-11-05
@@ -63,7 +65,7 @@ const ANNOTATIONS_WRITE_DESTRUCTIVE = Object.freeze({
 
 /** @type {Record<string, Readonly<{ readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean }>>} */
 const TOOL_ANNOTATIONS = Object.freeze({
-  // Read-only (21): 19 local SQLite/file tools + 2 optional-Embedding hybrid search tools
+  // Read-only (25): existing 21 plus four high-value research/QA projections.
   search_papers: ANNOTATIONS_READ_LOCAL,
   get_paper_details: ANNOTATIONS_READ_LOCAL,
   get_paper_graph_neighbors: ANNOTATIONS_READ_LOCAL,
@@ -85,6 +87,10 @@ const TOOL_ANNOTATIONS = Object.freeze({
   list_annotations: ANNOTATIONS_READ_LOCAL,
   list_categories: ANNOTATIONS_READ_LOCAL,
   preview_delete_papers: ANNOTATIONS_READ_LOCAL,
+  list_paper_figures_and_tables: ANNOTATIONS_READ_LOCAL,
+  get_papers_brief: ANNOTATIONS_READ_LOCAL,
+  list_qa_sessions: ANNOTATIONS_READ_LOCAL,
+  get_qa_session: ANNOTATIONS_READ_LOCAL,
   // Write (14): guarded by assertWritable() + allowWhileAppRunning
   create_note: ANNOTATIONS_WRITE_CREATE,
   update_note: ANNOTATIONS_WRITE_UPDATE,
@@ -265,6 +271,11 @@ const RAW_TOOLS = [
           type: 'string',
           description: 'Optional paper ID to narrow down search to a single document.',
         },
+        paperIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional 1-30 paper IDs to search together. Mutually exclusive with paperId; duplicates are removed while preserving order.',
+        },
         limit: {
           type: 'integer',
           description: 'Maximum number of evidence snippets to return (default 8, max 30).',
@@ -318,6 +329,10 @@ const RAW_TOOLS = [
           description: 'Maximum chunks to return (default 20, max 100).',
           default: 20,
         },
+        blockId: { type: 'string', description: 'Return a chunk neighborhood around this MinerU block ID; mutually exclusive with page filters and chunkId.' },
+        chunkId: { type: 'string', description: 'Return a chunk neighborhood around this RAG chunk ID; mutually exclusive with page filters and blockId.' },
+        around: { type: 'integer', minimum: 0, maximum: 10, default: 2, description: 'Number of same-source neighboring chunks on each side of the anchor (0-10).' },
+        maxChars: { type: 'integer', minimum: 500, maximum: 80000, default: 24000, description: 'Character budget for returned chunk text (500-80000).' },
       },
       required: ['paperId'],
     },
@@ -705,6 +720,27 @@ const RAW_TOOLS = [
     },
   },
   {
+    name: 'list_paper_figures_and_tables',
+    description:
+      'List normalized MinerU image, chart, table, and equation blocks for one paper after PDF.js repair patches and parse edits are applied. image includes ordinary image blocks; chart is a separate kind and is included only when requested explicitly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
+        kinds: {
+          type: 'array',
+          items: { type: 'string', enum: ['image', 'table', 'equation', 'chart'] },
+          description: 'Kinds to include. Omit for image, table, equation, and chart; kinds:["image"] excludes chart blocks.',
+        },
+        pageStart: { type: 'integer', minimum: 1, description: 'Inclusive 1-based page filter.' },
+        pageEnd: { type: 'integer', minimum: 1, description: 'Inclusive 1-based page filter.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, default: 50, description: 'Maximum returned items.' },
+        offset: { type: 'integer', minimum: 0, default: 0, description: 'Result offset.' },
+      },
+      required: ['paperId'],
+    },
+  },
+  {
     name: 'get_library_overview',
     description:
       'Summarize the whole PaperQuay library in one call: paper counts, favorites, uncategorized records, attachments, top categories, recent imports, RAG index health, and note counts. Use it before broad searches to see what exists.',
@@ -762,6 +798,55 @@ const RAW_TOOLS = [
         },
       },
       required: ['paperId'],
+    },
+  },
+  {
+    name: 'get_papers_brief',
+    description:
+      'Get lightweight deep-reading briefs for 1-20 papers in one call, preserving input order and returning missingPaperIds. Includes metadata, attachment/index state, a bounded outline, note/annotation counts, and reference counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperIds: { type: 'array', items: { type: 'string' }, description: '1-20 paper IDs; duplicates are removed while preserving order.' },
+        includeOutline: { type: 'boolean', default: true },
+        outlineLimit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
+        outlineMaxDepth: { type: 'integer', minimum: 1, maximum: 6, default: 2 },
+        includeAiSummary: { type: 'boolean', default: false },
+        includeAnnotations: { type: 'boolean', default: false },
+        annotationLimit: { type: 'integer', minimum: 0, maximum: 20, default: 5 },
+        referenceLimit: { type: 'integer', minimum: 0, maximum: 50, default: 5 },
+      },
+      required: ['paperIds'],
+    },
+  },
+  {
+    name: 'list_qa_sessions',
+    description:
+      'Read-only list of saved PaperQuay QA sessions. It gracefully returns an empty page when the optional QA tables do not exist and never runs schema migration.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: { type: 'string', description: 'Match a paper workspace_id or a selected scope paper ID.' },
+        scopeType: { type: 'string', enum: ['all', 'paper', 'global'], default: 'all' },
+        query: { type: 'string', description: 'Case-insensitive substring filter over session titles and message content.' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
+        offset: { type: 'integer', minimum: 0, default: 0 },
+      },
+    },
+  },
+  {
+    name: 'get_qa_session',
+    description:
+      'Read one saved QA session with messages ordered by seq, parsed citations/retrievalTrace/qaContext/attachments metadata, and a bounded character budget.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        includeRetrievalTrace: { type: 'boolean', default: true },
+        includeThinking: { type: 'boolean', default: false },
+        maxChars: { type: 'integer', minimum: 1000, maximum: 120000, default: 40000 },
+      },
+      required: ['sessionId'],
     },
   },
   {
@@ -1124,6 +1209,7 @@ function createToolHandlers(service) {
     search_papers: (args) => service.searchPapers(args),
     get_library_overview: (args) => service.getLibraryOverview(args),
     get_paper_brief: (args) => service.getPaperBrief(args),
+    get_papers_brief: (args) => service.getPapersBrief(args),
     get_paper_outline: (args) => service.getPaperOutline(args),
     list_paper_references: (args) => service.listPaperReferences(args),
     export_citations: (args) => service.exportCitations(args),
@@ -1133,6 +1219,9 @@ function createToolHandlers(service) {
     search_knowledge_base: (args) => service.searchKnowledgeBase(args),
     read_paper_content: (args) => service.readPaperContent(args),
     read_paper_figure: (args) => service.readPaperFigure(args),
+    list_paper_figures_and_tables: (args) => service.listPaperFiguresAndTables(args),
+    list_qa_sessions: (args) => service.listQaSessions(args),
+    get_qa_session: (args) => service.getQaSession(args),
     search_notes: (args) => service.searchNotes(args),
     get_note: (args) => service.getNote(args),
     create_note: (args) => service.createNote(args),
@@ -1200,13 +1289,292 @@ function detectUnknownArguments(toolName, args) {
   return Object.keys(args).filter((key) => !Object.prototype.hasOwnProperty.call(properties, key));
 }
 
+function editDistance(left, right) {
+  const a = String(left).toLowerCase();
+  const b = String(right).toLowerCase();
+  const row = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    let diagonal = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const above = row[j];
+      row[j] = a[i - 1] === b[j - 1]
+        ? diagonal
+        : Math.min(diagonal + 1, row[j] + 1, row[j - 1] + 1);
+      diagonal = above;
+    }
+  }
+  return row[b.length];
+}
+
+function suggestArgumentKey(key, allowedKeys) {
+  const normalized = String(key).toLowerCase();
+  return allowedKeys
+    .map((candidate) => {
+      const candidateLower = candidate.toLowerCase();
+      const distance = editDistance(key, candidate);
+      const substring = candidateLower.includes(normalized) || normalized.includes(candidateLower);
+      const caseMatch = candidateLower === normalized;
+      const sameLetters = candidateLower.split('').sort().join('') === normalized.split('').sort().join('');
+      return { candidate, distance, substring, caseMatch, sameLetters };
+    })
+    .filter((item) => item.caseMatch || item.substring || item.sameLetters || item.distance <= Math.max(2, Math.floor(String(key).length / 3)))
+    .sort((a, b) => (
+      Number(b.caseMatch) - Number(a.caseMatch)
+      || Number(b.substring) - Number(a.substring)
+      || Number(b.sameLetters) - Number(a.sameLetters)
+      || a.distance - b.distance
+      || a.candidate.localeCompare(b.candidate)
+    ))
+    .slice(0, 3)
+    .map((item) => item.candidate);
+}
+
+function typeMatches(value, schema) {
+  const types = Array.isArray(schema?.type) ? schema.type : [schema?.type];
+  if (types.includes('null') && value === null) return true;
+  if (value === null) return false;
+  for (const type of types) {
+    if (type === 'string' && typeof value === 'string') return true;
+    if (type === 'integer' && Number.isSafeInteger(value)) return true;
+    if (type === 'number' && typeof value === 'number' && Number.isFinite(value)) return true;
+    if (type === 'boolean' && typeof value === 'boolean') return true;
+    if (type === 'array' && Array.isArray(value)) return true;
+    if (type === 'object' && isPlainObject(value)) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate a tool call before its handler is looked up or invoked.
+ *
+ * @param {string} name
+ * @param {unknown} args
+ * @returns {Record<string, any>}
+ */
+function validateToolArguments(name, args) {
+  const tool = TOOLS.find((item) => item.name === name);
+  const allowedKeys = Object.keys(tool?.inputSchema?.properties ?? {});
+  if (!tool) {
+    throw Object.assign(new Error(`Unknown tool: ${name}`), {
+      code: 'UNKNOWN_TOOL',
+      details: {
+        tool: name,
+        unknownKeys: [],
+        allowedKeys: [],
+        suggestions: {},
+        issues: [{ path: '', keyword: 'tool', message: 'Tool is not registered.' }],
+      },
+    });
+  }
+  if (args !== undefined && !isPlainObject(args)) {
+    throw Object.assign(new Error('Tool arguments must be a JSON object'), {
+      code: 'INVALID_ARGUMENTS',
+      details: {
+        tool: name,
+        unknownKeys: [],
+        allowedKeys,
+        suggestions: {},
+        issues: [{ path: '', keyword: 'type', expected: 'object', actual: typeof args }],
+      },
+    });
+  }
+  const source = args === undefined ? {} : args;
+  const unknownKeys = Object.keys(source).filter((key) => !allowedKeys.includes(key));
+  const suggestions = Object.fromEntries(
+    unknownKeys.map((key) => [key, suggestArgumentKey(key, allowedKeys)]),
+  );
+  const issues = [];
+  for (const required of tool.inputSchema?.required ?? []) {
+    if (!Object.prototype.hasOwnProperty.call(source, required) || source[required] === undefined) {
+      issues.push({ path: required, keyword: 'required', message: `${required} is required` });
+    }
+  }
+  for (const [key, value] of Object.entries(source)) {
+    const schema = tool.inputSchema?.properties?.[key];
+    if (!schema) continue;
+    if (!typeMatches(value, schema)) {
+      issues.push({
+        path: key,
+        keyword: 'type',
+        expected: schema.type,
+        actual: Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value,
+      });
+      continue;
+    }
+    if (schema.enum && !schema.enum.includes(value)) {
+      issues.push({ path: key, keyword: 'enum', allowed: schema.enum, actual: value });
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      if (schema.minimum !== undefined && value < schema.minimum) {
+        issues.push({ path: key, keyword: 'minimum', minimum: schema.minimum, actual: value });
+      }
+      if (schema.maximum !== undefined && value > schema.maximum) {
+        issues.push({ path: key, keyword: 'maximum', maximum: schema.maximum, actual: value });
+      }
+    }
+    if (Array.isArray(value) && schema.items?.type) {
+      value.forEach((item, index) => {
+        if (!typeMatches(item, schema.items)) {
+          issues.push({
+            path: `${key}[${index}]`,
+            keyword: 'type',
+            expected: schema.items.type,
+            actual: item === null ? 'null' : Array.isArray(item) ? 'array' : typeof item,
+          });
+        } else if (schema.items.enum && !schema.items.enum.includes(item)) {
+          issues.push({ path: `${key}[${index}]`, keyword: 'enum', allowed: schema.items.enum, actual: item });
+        }
+      });
+    }
+  }
+  if (unknownKeys.length > 0 || issues.length > 0) {
+    const fragments = [
+      unknownKeys.length > 0 ? `Unknown argument(s): ${unknownKeys.join(', ')}` : '',
+      issues.map((issue) => issue.message || `${issue.path} is invalid`).join('; '),
+    ].filter(Boolean);
+    throw Object.assign(new Error(fragments.join('. ')), {
+      code: 'INVALID_ARGUMENTS',
+      details: { tool: name, unknownKeys, allowedKeys, suggestions, issues },
+    });
+  }
+  return /** @type {Record<string, any>} */ (source);
+}
+
 async function handleToolCall(service, name, args) {
+  const validatedArgs = validateToolArguments(name, args);
   const handlers = createToolHandlers(service);
   const handler = handlers[name];
   if (typeof handler !== 'function') {
-    throw new Error(`Unknown tool: ${name}`);
+    throw Object.assign(new Error(`Unknown tool: ${name}`), { code: 'UNKNOWN_TOOL' });
   }
-  return handler(applySchemaDefaults(name, args));
+  return handler(applySchemaDefaults(name, validatedArgs));
+}
+
+const RESOURCE_LIST = Object.freeze([
+  {
+    uri: 'paperquay://library/overview',
+    name: 'library-overview',
+    description: 'Current PaperQuay library, attachment, note, category, and RAG overview.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'paperquay://notes/charter',
+    name: 'notes-charter',
+    description: 'PaperQuay Notes Charter: page types, anchor preservation, and evidence boundaries.',
+    mimeType: 'text/markdown',
+  },
+]);
+
+const RESOURCE_TEMPLATES = Object.freeze([
+  {
+    uriTemplate: 'paperquay://paper/{paperId}/brief',
+    name: 'paper-brief',
+    description: 'Lightweight deep-reading brief for a PaperQuay paper.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: 'paperquay://paper/{paperId}/outline',
+    name: 'paper-outline',
+    description: 'Structured MinerU/RAG outline for a PaperQuay paper.',
+    mimeType: 'application/json',
+  },
+]);
+
+function resourceNotFound(uri) {
+  return Object.assign(new Error(`Resource not found: ${uri}`), {
+    code: 'RESOURCE_NOT_FOUND',
+    details: { uri },
+  });
+}
+
+function readResource(service, uri) {
+  if (uri === 'paperquay://library/overview') {
+    return { uri, mimeType: 'application/json', text: JSON.stringify(service.getLibraryOverview(), null, 2) };
+  }
+  if (uri === 'paperquay://notes/charter') {
+    return { uri, mimeType: 'text/markdown', text: NOTES_CHARTER };
+  }
+  const match = /^paperquay:\/\/paper\/([^/]+)\/(brief|outline)$/.exec(String(uri || ''));
+  if (match) {
+    const paperId = decodeURIComponent(match[1]);
+    let data;
+    try {
+      data = match[2] === 'brief'
+        ? service.getPaperBrief({ paperId })
+        : service.getPaperOutline({ paperId });
+    } catch (error) {
+      if (/does not exist|not found/i.test(String(error?.message || ''))) {
+        throw resourceNotFound(uri);
+      }
+      throw error;
+    }
+    return { uri, mimeType: 'application/json', text: JSON.stringify(data, null, 2) };
+  }
+  throw resourceNotFound(uri);
+}
+
+function errorCodeFor(error) {
+  if (typeof error?.code === 'string' && error.code) return error.code;
+  const message = String(error?.message || '');
+  if (/PAPERQUAY_MCP_WRITE=off|write tools are disabled/i.test(message)) return 'MCP_WRITE_DISABLED';
+  if (/桌面应用正在运行|app.*running|parallel write/i.test(message)) return 'APP_RUNNING_WRITE_BLOCKED';
+  if (/anchor|锚点/i.test(message)) return 'NOTE_ANCHOR_MISSING';
+  if (/conflict|stale version|版本冲突/i.test(message)) return 'PAPER_CONFLICT';
+  return 'TOOL_EXECUTION_ERROR';
+}
+
+function errorRecoveryHint(code) {
+  return {
+    INVALID_ARGUMENTS: 'Check tools/list for the declared schema, correct the highlighted fields, and retry.',
+    UNKNOWN_TOOL: 'Call tools/list and use a registered tool name.',
+    NOTE_CONFLICT: 'Re-read the note, refresh expectedUpdatedAt, and retry the intended change.',
+    PAPER_CONFLICT: 'Re-read the paper or preview, refresh expectedUpdatedAt, and retry the intended change.',
+    BACKUP_RESTORE_PENDING: 'Wait for PaperQuay startup recovery to finish, then retry the write.',
+    APP_RUNNING_WRITE_BLOCKED: 'Close PaperQuay and retry, or explicitly allow a checked parallel write with its version token.',
+    MCP_WRITE_DISABLED: 'Unset PAPERQUAY_MCP_WRITE=off or enable MCP writes before retrying.',
+    NOTE_ANCHOR_MISSING: 'Read the note contentJson and preserve every anchor before retrying the content update.',
+    RESOURCE_NOT_FOUND: 'Call resources/list or resources/templates/list and use a valid URI.',
+    TOOL_EXECUTION_ERROR: 'Inspect the message and details, then correct the source data or retry if the failure is transient.',
+  }[code] || 'Inspect the message and details, then retry when the underlying condition is resolved.';
+}
+
+function errorRetryable(code) {
+  return new Set([
+    'NOTE_CONFLICT',
+    'PAPER_CONFLICT',
+    'BACKUP_RESTORE_PENDING',
+    'APP_RUNNING_WRITE_BLOCKED',
+  ]).has(code);
+}
+
+function createErrorEnvelope(tool, error) {
+  const errorCode = errorCodeFor(error);
+  return {
+    ok: false,
+    errorCode,
+    tool,
+    message: String(error?.message || error || 'Tool execution failed'),
+    retryable: errorRetryable(errorCode),
+    details: error?.details && typeof error.details === 'object' ? error.details : {},
+    recoveryHint: errorRecoveryHint(errorCode),
+  };
+}
+
+function parseStructuredErrorText(text) {
+  const source = String(text || '');
+  const marker = source.lastIndexOf('\n{');
+  if (marker < 0) return null;
+  try {
+    const parsed = JSON.parse(source.slice(marker + 1));
+    return parsed && parsed.ok === false && parsed.errorCode ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function supportsStructuredContent(protocolVersion) {
+  return protocolVersion === '2025-03-26' || protocolVersion === '2025-06-18';
 }
 
 /**
@@ -1219,6 +1587,8 @@ async function handleToolCall(service, name, args) {
  *   sendError: Function,
  *   sendRaw?: Function,
  *   serverVersion?: string,
+ *   session?: { protocolVersion?: string },
+ *   protocolVersion?: string,
  * }} options
  */
 async function handleSingleMessage({
@@ -1227,6 +1597,8 @@ async function handleSingleMessage({
   sendResult,
   sendError,
   serverVersion = SERVER_VERSION,
+  session,
+  protocolVersion,
 }) {
   if (!isPlainObject(message)) {
     sendError(null, -32600, 'Invalid Request');
@@ -1263,15 +1635,24 @@ async function handleSingleMessage({
 
   try {
     switch (method) {
-      case 'initialize':
+      case 'initialize': {
+        const negotiatedProtocolVersion = resolveProtocolVersion(
+          typeof params?.protocolVersion === 'string' ? params.protocolVersion : undefined,
+        );
+        if (session && typeof session === 'object') {
+          session.protocolVersion = negotiatedProtocolVersion;
+        }
         sendResult(id, {
-          protocolVersion: resolveProtocolVersion(
-            typeof params?.protocolVersion === 'string' ? params.protocolVersion : undefined,
-          ),
+          protocolVersion: negotiatedProtocolVersion,
           capabilities: {
             tools: {
               listChanged: false,
             },
+            resources: {
+              subscribe: false,
+              listChanged: false,
+            },
+            prompts: { listChanged: false },
           },
           serverInfo: {
             name: SERVER_NAME,
@@ -1279,6 +1660,7 @@ async function handleSingleMessage({
           },
         });
         break;
+      }
 
       case 'ping':
         sendResult(id, {});
@@ -1290,6 +1672,44 @@ async function handleSingleMessage({
         });
         break;
 
+      case 'resources/list':
+        sendResult(id, { resources: RESOURCE_LIST });
+        break;
+
+      case 'prompts/list':
+        sendResult(id, { prompts: PROMPTS });
+        break;
+
+      case 'prompts/get': {
+        const name = typeof params?.name === 'string' ? params.name : '';
+        if (!name) { sendError(id, -32602, 'Prompt name is required'); break; }
+        try { sendResult(id, getPrompt(name, params?.arguments ?? {})); }
+        catch (promptError) { sendError(id, -32602, promptError?.message || String(promptError)); }
+        break;
+      }
+
+      case 'resources/templates/list':
+        sendResult(id, { resourceTemplates: RESOURCE_TEMPLATES });
+        break;
+
+      case 'resources/read': {
+        const uri = typeof params?.uri === 'string' ? params.uri : '';
+        if (!uri) {
+          sendError(id, -32602, 'Resource URI is required');
+          break;
+        }
+        try {
+          sendResult(id, { contents: [readResource(service, uri)] });
+        } catch (resourceError) {
+          if (resourceError?.code === 'RESOURCE_NOT_FOUND') {
+            sendError(id, -32002, resourceError.message, resourceError.details);
+          } else {
+            sendError(id, -32602, resourceError?.message || String(resourceError));
+          }
+        }
+        break;
+      }
+
       case 'tools/call': {
         const name = typeof params?.name === 'string' ? params.name : '';
         const toolArgs = params?.arguments;
@@ -1297,19 +1717,14 @@ async function handleSingleMessage({
           sendError(id, -32602, 'Tool name is required');
           break;
         }
-        if (toolArgs !== undefined && !isPlainObject(toolArgs)) {
+        if (Object.prototype.hasOwnProperty.call(params || {}, 'arguments')
+          && !isPlainObject(toolArgs)) {
           sendError(id, -32602, 'Tool arguments must be a JSON object');
           break;
         }
-
         try {
-          let data = await handleToolCall(service, name, toolArgs || {});
-          const unknownKeys = detectUnknownArguments(name, toolArgs);
-          if (name !== 'update_paper' && unknownKeys.length > 0 && isPlainObject(data)) {
-            const warning = `Ignored unsupported parameter(s): ${unknownKeys.join(', ')}. Check tools/list for supported arguments.`;
-            data = { ...data, ignoredParameters: unknownKeys, warning: data.warning ? `${data.warning} ${warning}` : warning };
-            console.error(`[paperquay-mcp] ${name}: ${warning}`);
-          }
+          const data = await handleToolCall(service, name, toolArgs || {});
+          const currentProtocolVersion = session?.protocolVersion || protocolVersion || DEFAULT_PROTOCOL_VERSION;
           if (name === 'read_paper_figure' && data && typeof data === 'object' && data.base64) {
             const { base64, mimeType, ...metadata } = data;
             sendResult(id, {
@@ -1318,6 +1733,9 @@ async function handleSingleMessage({
                 { type: 'image', data: base64, mimeType: mimeType || 'image/jpeg' },
               ],
               isError: false,
+              ...(supportsStructuredContent(currentProtocolVersion) && isPlainObject(metadata)
+                ? { structuredContent: metadata }
+                : {}),
             });
           } else {
             sendResult(id, {
@@ -1328,24 +1746,30 @@ async function handleSingleMessage({
                 },
               ],
               isError: false,
+              ...(supportsStructuredContent(currentProtocolVersion) && isPlainObject(data)
+                ? { structuredContent: data }
+                : {}),
             });
           }
         } catch (toolError) {
           const rawMessage = String(toolError?.message ?? '');
-          const codePrefix = toolError?.code && !rawMessage.startsWith(`${toolError.code}:`)
-            ? `${toolError.code}: `
+          const envelope = createErrorEnvelope(name, toolError);
+          const codePrefix = envelope.errorCode && !rawMessage.startsWith(`${envelope.errorCode}:`)
+            ? `${envelope.errorCode}: `
             : '';
-          const details = toolError?.details && typeof toolError.details === 'object'
-            ? `\n${JSON.stringify(toolError.details)}`
+          const details = envelope.details && Object.keys(envelope.details).length > 0
+            ? `\n${JSON.stringify(envelope.details)}`
             : '';
+          const currentProtocolVersion = session?.protocolVersion || protocolVersion || DEFAULT_PROTOCOL_VERSION;
           sendResult(id, {
             content: [
               {
                 type: 'text',
-                text: `Error executing ${name}: ${codePrefix}${rawMessage}${details}`,
+                text: `Error executing ${name}: ${codePrefix}${rawMessage}${details}\n${JSON.stringify(envelope, null, 2)}`,
               },
             ],
             isError: true,
+            ...(supportsStructuredContent(currentProtocolVersion) ? { structuredContent: envelope } : {}),
           });
         }
         break;
@@ -1369,6 +1793,8 @@ async function handleSingleMessage({
  *   sendError: Function,
  *   sendRaw?: Function,
  *   serverVersion?: string,
+ *   session?: { protocolVersion?: string },
+ *   protocolVersion?: string,
  * }} options
  */
 async function handleMessage({
@@ -1378,6 +1804,8 @@ async function handleMessage({
   sendError,
   sendRaw,
   serverVersion = SERVER_VERSION,
+  session,
+  protocolVersion,
 }) {
   if (Array.isArray(message)) {
     if (message.length === 0) {
@@ -1391,6 +1819,8 @@ async function handleMessage({
         service,
         message: item,
         serverVersion,
+        session,
+        protocolVersion,
         sendResult: (id, result) => {
           responses.push({ jsonrpc: '2.0', id, result });
         },
@@ -1419,7 +1849,15 @@ async function handleMessage({
     return;
   }
 
-  await handleSingleMessage({ service, message, sendResult, sendError, serverVersion });
+  await handleSingleMessage({
+    service,
+    message,
+    sendResult,
+    sendError,
+    serverVersion,
+    session,
+    protocolVersion,
+  });
 }
 
 module.exports = {
@@ -1430,9 +1868,16 @@ module.exports = {
   resolveProtocolVersion,
   TOOL_ANNOTATIONS,
   TOOLS,
+  PROMPTS,
+  getPrompt,
   createToolHandlers,
   applySchemaDefaults,
   detectUnknownArguments,
+  validateToolArguments,
+  createErrorEnvelope,
+  parseStructuredErrorText,
+  RESOURCE_LIST,
+  RESOURCE_TEMPLATES,
   handleToolCall,
   handleMessage,
 };

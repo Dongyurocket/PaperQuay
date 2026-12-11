@@ -253,3 +253,24 @@ test('a corrupt or future settings file fails loudly instead of being replaced',
     paths.cleanup();
   }
 });
+
+test('RetainPDF override secrets join the encrypted contract, can be cleared and survive reload', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'paperquay-retainpdf-secrets-'));
+  const paths = { dataDir: path.join(root, 'data'), configPath: path.join(root, 'settings.json') };
+  try {
+    const store = createAppSettingsStore({ appPaths: paths });
+    const patch = { retainPdfPaddleToken: 'paddle-test-key', retainPdfMineruToken: 'mineru-test-key', retainPdfTranslationApiKey: 'translation-test-key' };
+    for (const key of Object.keys(patch)) assert.ok(contract.SECRET_KEYS.includes(key));
+    assert.equal(store.patchSecrets(patch).ok, true);
+    const serialized = readFileSync(paths.configPath, 'utf8');
+    for (const value of Object.values(patch)) assert.equal(serialized.includes(value), false);
+    const reloaded = createAppSettingsStore({ appPaths: paths });
+    assert.deepEqual(reloaded.getSecrets(), patch);
+    reloaded.patchSecrets({ retainPdfPaddleToken: '', retainPdfMineruToken: '', retainPdfTranslationApiKey: '' });
+    assert.deepEqual(createAppSettingsStore({ appPaths: paths }).getSecrets(), {
+      retainPdfPaddleToken: '', retainPdfMineruToken: '', retainPdfTranslationApiKey: '',
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

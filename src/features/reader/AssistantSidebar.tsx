@@ -35,7 +35,7 @@ import type {
 import { cn } from '../../utils/cn';
 import { perfMark, perfMeasure } from '../../utils/perfTrace';
 import { ChatPanel, ChatWorkspacePanel, type QaScopePaperOption } from './assistantSidebarChat';
-import { resolveSidebarEffectivePanel } from './readerDetachedSidebar';
+import { resolveSidebarEffectivePanel, type ReaderResearchModeControls } from './readerDetachedSidebar';
 import {
   InfoDrawerContent,
   TranslateDrawerContent,
@@ -52,7 +52,7 @@ const LazyNotesSidebar = lazy(() => {
   });
 });
 
-export interface AssistantSidebarCoreProps {
+export interface AssistantSidebarCoreProps extends ReaderResearchModeControls {
   activePanel: AssistantPanelKey;
   onActivePanelChange: (panel: AssistantPanelKey) => void;
   documentTitle?: string;
@@ -98,6 +98,7 @@ export interface AssistantSidebarCoreProps {
   qaScopePaperOptions: QaScopePaperOption[];
   qaScopeCategories?: LiteratureCategory[];
   qaQuickTemplates?: QaQuickPromptTemplate[];
+  qaCustomResearchSkills?: import('../../types/reader').QaResearchSkill[];
   chatFocusSignal?: number;
   activeNoteTitle?: string | null;
   qaAnswerRenderMode: DocumentChatRenderMode;
@@ -216,6 +217,9 @@ function AssistantSidebar({
   qaScopePaperOptions,
   qaScopeCategories,
   qaQuickTemplates,
+  qaCustomResearchSkills,
+  activeResearchSkillId,
+  onSelectResearchSkill,
   chatFocusSignal,
   activeNoteTitle,
   qaAnswerRenderMode,
@@ -363,6 +367,9 @@ function AssistantSidebar({
                 qaScopePaperOptions={qaScopePaperOptions}
                 qaScopeCategories={qaScopeCategories}
                 qaQuickTemplates={qaQuickTemplates}
+                qaCustomResearchSkills={qaCustomResearchSkills}
+                activeResearchSkillId={activeResearchSkillId}
+                onSelectResearchSkill={onSelectResearchSkill}
                 qaAnswerRenderMode={qaAnswerRenderMode}
                 qaReasoningEffort={qaReasoningEffort}
                 screenshotLoading={screenshotLoading}

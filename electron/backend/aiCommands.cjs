@@ -449,6 +449,58 @@ function documentContext(options) {
 }
 
 const qaMessages = buildQaMessages;
+const {
+  groupSynthesisSourcesByPaper,
+  buildSynthesisMapPrompt,
+  parseAndValidateSynthesisMapOutput,
+  buildSynthesisReducePrompt,
+  verifyAndBackfillSynthesisReduce,
+} = require('../../src/shared/qaSynthesisMapReduce.cjs');
+
+async function runSynthesisMapReduce(options, signal, streamEvent) {
+  const sources = Array.isArray(options.synthesisSources) ? options.synthesisSources : [];
+  const paperIds = new Set(sources.map((source) => String(source?.paperId ?? '').trim()).filter(Boolean));
+  if (paperIds.size < 2) return null;
+  const grouped = groupSynthesisSourcesByPaper(sources, {
+    tokenBudget: options.synthesisTokenBudget,
+  });
+  const mapRecords = [];
+  for (const batch of grouped.batches) {
+    if (signal?.aborted) throw Object.assign(new Error('QA request aborted'), { name: 'AbortError' });
+    const allowedByPaper = Object.fromEntries(batch.papers.map((paper) => [
+      paper.paperId,
+      paper.sources.map((source) => source.sourceId),
+    ]));
+    const response = await openAiChat(options, [
+      { role: 'system', content: buildSynthesisMapPrompt({ question: options.question, responseLanguage: options.responseLanguage, papers: batch.papers }) },
+      { role: 'user', content: JSON.stringify(batch.papers) },
+    ], { responseFormat: { type: 'json_object' }, signal, timeoutMs: options.timeoutMs ?? QA_STREAM_TIMEOUT_MS, maxRetries: 0 });
+    const parsed = parseAndValidateSynthesisMapOutput(pickChatText(response), allowedByPaper);
+    mapRecords.push(...parsed.papers);
+  }
+  if (signal?.aborted) throw Object.assign(new Error('QA request aborted'), { name: 'AbortError' });
+  const reduceResponse = await openAiChat(options, [
+    { role: 'system', content: buildSynthesisReducePrompt({ question: options.question, mapRecords, responseLanguage: options.responseLanguage }) },
+    { role: 'user', content: JSON.stringify({ papers: mapRecords }) },
+  ], { signal, timeoutMs: options.timeoutMs ?? QA_STREAM_TIMEOUT_MS, maxRetries: 0 });
+  const checked = verifyAndBackfillSynthesisReduce(pickChatText(reduceResponse), mapRecords);
+  const retrievalTrace = {
+    mode: 'adaptive',
+    roundsUsed: grouped.batches.length + 1,
+    maxRounds: grouped.batches.length + 1,
+    toolCallCount: 0,
+    totalEvidenceCount: sources.length,
+    totalDurationMs: 0,
+    stopReason: 'synthesis-map-reduce',
+    steps: [],
+    roundNotes: [],
+    provenanceSummary: checked.provenanceSummary,
+  };
+  streamEvent({ kind: 'citations_snapshot', citations: sources });
+  streamEvent({ kind: 'delta', text: checked.augmentedText });
+  streamEvent({ kind: 'done', finalCitations: sources, retrievalTrace, provenanceSummary: checked.provenanceSummary });
+  return { answer: checked.augmentedText, finalCitations: sources, retrievalTrace, provenanceSummary: checked.provenanceSummary };
+}
 
 function createAiCommands(context) {
   const { ragStore, store } = context;
@@ -1229,6 +1281,14 @@ function createAiCommands(context) {
       activeQaControllers.get(key)?.abort();
       activeQaControllers.set(key, controller);
       try {
+        if (options?.synthesisMapReduce === true) {
+          const synthesisResult = await runSynthesisMapReduce(
+            options,
+            controller.signal,
+            (payload) => safeSend({ requestId, ...payload }),
+          );
+          if (synthesisResult) return synthesisResult;
+        }
         if (options?.adaptiveRetrieval?.enabled === true) {
           const adaptiveContext = {
             ...(context?.appPaths ? { appPaths: context.appPaths } : {}),

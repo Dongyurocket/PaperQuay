@@ -56,14 +56,18 @@
     "tests/readerSettingsHydration.test.mjs",
     "tests/rendererDeadModules.test.mjs",
     "tests/retainPdfIntegration.test.mjs",
+    "tests/retainPdfStageRetryFlow.test.mjs",
     "tests/secretStorage.test.mjs",
     "tests/support/electronCdp.mjs",
     "tests/support/installerSmoke.mjs",
     "tests/support/pdfFixtures.mjs",
     "tests/support/perfAudit.mjs",
+    "tests/support/retainPdfIsolation.mjs",
     "tests/support/windowsDialog.mjs",
     "tests/testTempHygiene.test.mjs",
     "tests/windowMinWidth.test.mjs",
-    "tests/workspaceRestore.test.mjs"
+    "tests/workspaceRestore.test.mjs",
+    "tests/skillsContract.test.mjs",
+    "tests/qaResearchPersistence.test.mjs"
   ]
 }

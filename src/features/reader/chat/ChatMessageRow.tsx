@@ -42,6 +42,7 @@ import {
 } from './ChatMessagePrimitives';
 import { HtmlAnswerPreview, shouldRenderHtmlAnswerPreview } from './HtmlAnswerFrame';
 import { RetrievalTraceBlock } from './RetrievalTraceBlock';
+import { normalizeQaResearchCard } from '../readerQaEvidenceAudit';
 
 /**
  * Subscribes one chat row to the transient streaming slice for its own message. Completed
@@ -139,9 +140,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   const [editDraft, setEditDraft] = useState(message.content);
   const editInput = useImeSafeTextareaValue(editDraft, setEditDraft);
   const parsed = useMemo(() => {
-    const raw = (
+    let raw = (
       assistantMessage ? cleanQaAssistantOutput(effectiveContent) : effectiveContent
     ).trim();
+    if (message.researchSkill?.id === 'paper-card') raw = normalizeQaResearchCard(raw);
     const htmlAnswer = assistantMessage && message.renderMode === 'html';
     const renderHtmlPreview = htmlAnswer && shouldRenderHtmlAnswerPreview(raw);
 
@@ -153,7 +155,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
         ? injectCitationLinks(raw, citations)
         : raw,
     };
-  }, [assistantMessage, citations, effectiveContent, message.renderMode]);
+  }, [assistantMessage, citations, effectiveContent, message.renderMode, message.researchSkill?.id]);
   const citationCapsules = useMemo(
     () => selectCitationCapsules(citations ?? [], parsed.raw),
     [citations, parsed.raw],
@@ -189,6 +191,39 @@ export const ChatMessageRow = memo(function ChatMessageRow({
     >
       {assistantMessage ? (
         <div className="w-full min-w-0">
+          {message.researchSkill || message.evidenceAudit ? (
+            <div data-testid="qa-research-meta" className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--pq-text-muted)]">
+              {message.researchSkill ? <span className="max-w-full break-words rounded-full bg-[var(--pq-accent-soft)] px-2 py-0.5 text-[var(--pq-accent)]">{l(message.researchSkill.label ?? message.researchSkill.id, message.researchSkill.labelEn ?? message.researchSkill.id)}</span> : null}
+              {message.locatorState ? (
+                <span className={cn('max-w-full break-words rounded-full px-2 py-0.5',
+                  message.locatorState === 'page-grounded' ? 'bg-[var(--pq-success-bg)] text-[var(--pq-success)]'
+                    : message.locatorState === 'structure-grounded' ? 'bg-[var(--pq-info-bg)] text-[var(--pq-info)]' : 'bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]')}>
+                  {message.locatorState === 'page-grounded' ? l('定位已验证（可跳原文）', 'Page location verified')
+                    : message.locatorState === 'structure-grounded' ? l('结构定位（可跳原文）', 'Structural location available') : l('证据受限', 'Limited evidence')}
+                </span>
+              ) : null}
+              {message.evidenceAudit?.singleRoundFallback ? <span className="break-words text-[var(--pq-warning)]">{l('单轮受限检索（覆盖范围小于多轮模式）', 'Single-round retrieval (less coverage than adaptive)')}</span> : null}
+              {message.evidenceAudit?.provenanceSummary ? (
+                <span className="break-words text-[var(--pq-success)]">
+                  {l(
+                    `多篇溯源保真率 ${Math.round(message.evidenceAudit.provenanceSummary.fidelityRate * 100)}%`,
+                    `Multi-paper provenance fidelity ${Math.round(message.evidenceAudit.provenanceSummary.fidelityRate * 100)}%`,
+                  )}
+                </span>
+              ) : null}
+              {message.evidenceAudit && (message.evidenceAudit.danglingCitations.length > 0 || message.evidenceAudit.noteAsPaperWarnings.length > 0 || message.evidenceAudit.unanchoredQuantCount > 0) ? (
+                <details className="max-w-full">
+                  <summary className="cursor-pointer text-[var(--pq-warning)]">{l('证据审计提醒', 'Evidence audit reminders')}</summary>
+                  <div className="break-words">
+                    {message.evidenceAudit.danglingCitations.length ? <p>{l('悬空引用', 'Unknown citations')}: {message.evidenceAudit.danglingCitations.join(', ')}</p> : null}
+                    {message.evidenceAudit.noteAsPaperWarnings.length ? <p>{l('笔记/批注可能被误作原文', 'Notes/annotations may be presented as paper claims')}: {message.evidenceAudit.noteAsPaperWarnings.join(', ')}</p> : null}
+                    {message.evidenceAudit.unanchoredQuantCount ? <p>{l('未锚定数值/强断言段落', 'Unanchored quantitative/strong claim paragraphs')}: {message.evidenceAudit.unanchoredQuantCount}</p> : null}
+                  </div>
+                </details>
+              ) : null}
+              <span className="w-full break-words">{l('已登记的 [Sn] 可跳原文；语义支持需人工核对。', 'Registered [Sn] links open sources; semantic support requires manual review.')}</span>
+            </div>
+          ) : null}
           {showRetrievalTrace ? (
             <RetrievalTraceBlock
               mode={effectiveTrace?.mode ?? retrievalMode}

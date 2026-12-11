@@ -49,10 +49,11 @@ import {
 } from './chat/chatHelpers';
 import { ChatMessageRow } from './chat/ChatMessageRow';
 import { QaComposerBar } from './chat/QaComposerBar';
+import type { ReaderResearchModeControls } from './readerDetachedSidebar';
 
 export type { QaScopePaperOption };
 
-export interface ChatWorkspacePanelProps {
+export interface ChatWorkspacePanelProps extends ReaderResearchModeControls {
   sessions: DocumentChatSession[];
   globalSessions?: DocumentChatSession[];
   activeSession?: DocumentChatSession | null;
@@ -79,6 +80,7 @@ export interface ChatWorkspacePanelProps {
   qaScopePaperOptions: QaScopePaperOption[];
   qaScopeCategories?: LiteratureCategory[];
   qaQuickTemplates?: QaQuickPromptTemplate[];
+  qaCustomResearchSkills?: import('../../types/reader').QaResearchSkill[];
   qaAnswerRenderMode: DocumentChatRenderMode;
   qaReasoningEffort: ModelReasoningEffort;
   screenshotLoading: boolean;
@@ -151,6 +153,9 @@ export function ChatWorkspacePanel({
   qaScopePaperOptions,
   qaScopeCategories = [],
   qaQuickTemplates = [],
+  qaCustomResearchSkills = [],
+  activeResearchSkillId,
+  onSelectResearchSkill,
   qaAnswerRenderMode,
   qaReasoningEffort,
   screenshotLoading,
@@ -671,6 +676,10 @@ export function ChatWorkspacePanel({
           qaScopePaperOptions={qaScopePaperOptions}
           qaScopeCategories={qaScopeCategories}
           qaQuickTemplates={qaQuickTemplates}
+          qaCustomResearchSkills={qaCustomResearchSkills}
+          activeResearchSkillId={activeResearchSkillId}
+          onSelectResearchSkill={onSelectResearchSkill}
+          modelBaseUrl={activePreset?.baseUrl}
           qaAnswerRenderMode={qaAnswerRenderMode}
           qaReasoningEffort={qaReasoningEffort}
           screenshotLoading={screenshotLoading}

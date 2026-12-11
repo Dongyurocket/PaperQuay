@@ -112,6 +112,7 @@ test('reader QA bridge forwards adaptive retrieval events and uses returned meta
   const previousWindow = globalThis.window;
   const previousFetch = globalThis.fetch;
   const citations = [{ id: 'e1', label: 'S1', sourceType: 'mineru-markdown', pageIndex: 0 }];
+  const noteCitations = [{ id: 'n1', label: 'N1', sourceType: 'note', pageIndex: null }];
   const retrievalTrace = {
     mode: 'adaptive',
     roundsUsed: 2,
@@ -138,17 +139,18 @@ test('reader QA bridge forwards adaptive retrieval events and uses returned meta
         const send = (payload) => handlers.listener?.({ event: 'paperquay://qa-stream', payload: { requestId: args.requestId, ...payload } });
         send({ kind: 'round_start', round: 1, maxRounds: 4 });
         send({ kind: 'tool_step', step });
-        send({ kind: 'citations_snapshot', citations });
+        assert.equal(args.options.researchSkillId, 'forensic-audit');
+        send({ kind: 'citations_snapshot', citations, noteCitations });
         send({ kind: 'draft_text_to_step', round: 1, text: 'provisional text' });
         send({ kind: 'delta', text: 'Final answer [S1].' });
-        return { answer: 'Final answer [S1].', finalCitations: citations, retrievalTrace, fallbackReason: 'tools-unsupported' };
+        return { answer: 'Final answer [S1].', finalCitations: citations, noteCitations, retrievalTrace, fallbackReason: 'tools-unsupported' };
       }
       return undefined;
     },
   } };
   try {
     const answer = await askDocumentOpenAICompatibleStream({
-      baseUrl: 'https://example.test/v1', apiKey: 'key', model: 'model', title: 'Paper', messages: [],
+      baseUrl: 'https://example.test/v1', apiKey: 'key', model: 'model', title: 'Paper', messages: [], researchSkillId: 'forensic-audit',
     }, {
       onRoundStart: (...values) => events.push(['round_start', ...values]),
       onToolStep: (value) => events.push(['tool_step', value]),
@@ -164,9 +166,11 @@ test('reader QA bridge forwards adaptive retrieval events and uses returned meta
     assert.equal(events[0][1], 1);
     assert.equal(events[1][1].tool, 'search_evidence');
     assert.equal(events[2][1][0].label, 'S1');
+    assert.equal(events[2][1][1].label, 'N1');
     assert.equal(events[3][2], 'provisional text');
     assert.equal(events[5][1].fallbackReason, 'tools-unsupported');
     assert.equal(events[5][1].retrievalTrace.roundsUsed, 2);
+    assert.equal(events[5][1].finalCitations[1].label, 'N1');
   } finally {
     globalThis.window = previousWindow;
     globalThis.fetch = previousFetch;

@@ -15,6 +15,7 @@ export interface BuildAdaptiveRetrievalOptionsInput {
   embedding: Record<string, unknown>;
   seedCitations: DocumentChatCitation[];
   supportsVision?: boolean;
+  tokenBudget?: number;
 }
 
 export function buildAdaptiveRetrievalOptions(
@@ -33,7 +34,7 @@ export function buildAdaptiveRetrievalOptions(
     enabled: true,
     maxRounds: params.maxRounds,
     maxToolCalls: 10,
-    maxEvidenceTokens: 16_000,
+    maxEvidenceTokens: params.tokenBudget === undefined ? 16_000 : Math.max(1, Math.min(16_000, Math.floor(params.tokenBudget * 0.6))),
     ...(params.supportsVision ? { supportsVision: true } : {}),
     scopeMode: params.scopeMode,
     currentDocumentKey: params.currentDocumentKey,
