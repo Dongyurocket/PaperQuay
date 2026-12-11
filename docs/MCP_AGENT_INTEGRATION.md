@@ -1,8 +1,8 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.6.3。更新日期：2026-12-11。
+> 适用版本：v0.6.4。更新日期：2026-12-12。
 
-PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
+PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-06-18`、`2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。协商到 `2025-03-26` 或更新版本时，工具成功响应会额外提供 `structuredContent`；旧客户端继续使用 `content[0].text` JSON 文本。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文和笔记。写入操作受独立护栏约束。
 
 服务版本与应用版本一致。客户端以 `initialize` 返回的 `serverInfo.version` 和 `tools/list` 为准，不要把本文参数当作固定接口。
 
@@ -15,7 +15,9 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 ## 工具一览
 
-共 35 个工具：21 个只读，14 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。
+共 39 个工具：25 个只读，14 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。
+
+服务同时提供 MCP Resources：`paperquay://library/overview`、`paperquay://notes/charter`，以及 `paperquay://paper/{paperId}/brief`、`paperquay://paper/{paperId}/outline` 两个动态资源模板。图表目录中的 `kind: "chart"` 与普通 `kind: "image"` 分开统计；传 `kinds: ["image"]` 时不会把图表混入普通图片结果。
 
 ### 只读：文献、知识库与笔记检索
 
@@ -31,9 +33,13 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `get_paper_details` | 读取单篇详情 | `paperId`（必填） | 完整元数据、摘要、笔记、AI 概览、分类 ID、`ragEnabled`、`attachments`（含 `language` BCP 47 标签；`kind: "pdf"` 为原版，`"translated-pdf"` 支持多语种/多版本翻译版） |
 | `get_paper_graph_neighbors` | 单篇知识图谱邻域（引用、语义、关系、合作者、笔记） | `paperId`（必填）、`includeCitations`/`includeSemantic`/`includeCustomRelations`/`includeCoAuthors`/`includeNotes`、`semanticNeighbors`（默认 8）、`minCenteredCosine`（默认 0.15）、`bridge`（默认 `true`）、`limit`（默认 20） | `citations.cites`/`citedBy`、`semanticNeighbors`（含 `similarity`/`isBridge`）、`customRelations`、`coAuthors`、`linkedNotes`、`meta`；缺 RAG/笔记库时降级附带 `warnings` |
 | `list_categories` | 读取文库分类树 | 无 | 系统与用户分类、`parentId`、`sortOrder`、`paperCount`（含后代） |
-| `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId`、`limit`（默认 8，上限 30）、`mode`、`maxChunksPerPaper` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`；另含 `retrievalMode`、`warning` |
-| `read_paper_content` | 读取文献正文分块 | `paperId`、`sourceType`（默认 `auto`）、`pageIndex`、`pageNumber`、`pageStart`/`pageEnd`、`limit`、`offset` | 正文、来源及回退信息、`matchedTotal`、`hasMore`、`nextOffset`、`pageNotice` |
+| `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId` 或 `paperIds`（二选一，最多 30 篇）、`limit`（默认 8，上限 30）、`mode`、`maxChunksPerPaper` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`、`locatorState`；多篇检索另含 `scopePaperIds`、`retrievalMode`、`warning` |
+| `read_paper_content` | 读取文献正文分块 | `paperId`、`sourceType`（默认 `auto`）、`pageIndex`、`pageNumber`、`pageStart`/`pageEnd`、`limit`、`offset`，或 `blockId`/`chunkId` + `around`（默认 2）锚定邻域；`maxChars`（500–80000，默认 24000） | 正文、来源及回退信息、每块和顶层 `locatorState`、`matchedTotal`、`hasMore`、`nextOffset`、`truncated`、`returnedChars`、`maxChars` |
 | `read_paper_figure` | 读取单个图表块 | `paperId`、`blockId`、`pageIndex` 或 `pageNumber` 回退定位 | 图注、双标页码、块 ID、块类型、图片或结构化表格文本 |
+| `list_paper_figures_and_tables` | 列出 MinerU 图、表、公式与图表块 | `paperId`（必填）、`kinds`（`image`/`table`/`equation`/`chart`）、`pageStart`/`pageEnd`、`limit`（默认 50，上限 200）、`offset` | `{ blockId, pageIndex, pageNumber, type, kind, caption, hasImageAsset, previewText, locatorState }`；图表使用 `kind: "chart"`，传 `kinds: ["image"]` 会排除图表 |
+| `get_papers_brief` | 批量获取文献精读上下文 | `paperIds`（1–20，去重保序）、`includeOutline`、`outlineLimit`（默认 15，上限 50）、`outlineMaxDepth`、`includeAiSummary`、`includeAnnotations`、`annotationLimit`、`referenceLimit` | `{ papers, count, missingPaperIds }`；每项含元数据、附件/译版状态、索引状态、裁剪后的大纲、批注与笔记数、引用数 |
+| `list_qa_sessions` | 只读列出 QA 会话 | `paperId`、`scopeType`（`all`/`paper`/`global`）、`query`、`limit`（默认 20，上限 50）、`offset` | 分页会话摘要：范围、RAG 模式、目标文献、消息数、时间与最后消息预览；缺少 QA 表时返回空页 |
+| `get_qa_session` | 只读读取 QA 会话及消息 | `sessionId`（必填）、`includeRetrievalTrace`（默认 true）、`includeThinking`（默认 false）、`maxChars`（1000–120000，默认 40000） | 完整会话与按 `seq` 排序的消息，解析 `citations`、`retrievalTrace`、`qaContext`、`attachmentsMeta`，并返回 `truncated`/`returnedChars` |
 | `search_notes` | 检索笔记 | `query`、`paperId`、`linkedPaperId`、`pageKind`、`tag`、`type`、`noteIds`、`limit`（默认 10，上限 50）、`mode` | 笔记、`retrievalMode`、每条 `channels`（`vector`/`fts`/`exact`/`like`）、降级 `warning` |
 | `get_note` | 只读获取笔记正文及来源元数据 | `noteId`、`offset`、`limit`（默认 12000，最多 20000 字符） | 结构化 `contentJson`（`contentFormat: "tiptap-json"`，超 2 MB 时省略并置 `contentJsonTruncated`）、分页 `contentText`、标签、文件夹、双链、锚点、`updatedAt` 和 `nextOffset`；锚点最多 100 条 |
 | `list_note_tags` | 列出笔记标签与使用次数 | `paperId`（可选） | `tag`、`count` |
@@ -231,3 +237,8 @@ Agent 调用 `search_knowledge_base({ query: "multi-head attention" })`，根据
 Windows 使用 `cmd.exe /d /c "<resources>\paperquay-mcp\paperquay-mcp.cmd" --data-dir <dir>`，避免 Node 22/24 的 `shell: false` 直接启动 cmd 文件时报 `EINVAL`。macOS/Linux 普通安装使用 `paperquay-mcp.sh`。AppImage 保持 `APPIMAGE` 与 `ELECTRON_RUN_AS_NODE=1`。也可用系统 Node >= 22.13 的绝对路径直连 `server.cjs --data-dir <dir>`。新 Proma 工作区可使用 `npm run mcp:sync-config -- --init-proma=<workspace-dir>`（可附加 `--env-free` 写入免环境变量配置，若目标文件已存在会自动生成带时间戳的 `.bak` 备份并保留其他 server）；默认不带 `--init-proma` 时（如 `--proma-all`）仍仅同步已有 `servers.paperquay.description`。
 
 `bundle-manifest.json` 的 `schemaVersion: 2` 记录 `runtimeEntry`、`workerFile`、`sourceEntry`、`sourceWorkerEntry`、`entrySha256`、`serverSha256`、`workerSha256`、`sourceGraphSha256`、`inputFileCount`、`sourceFiles` 和 `toolCount`。构建审计重算源码图哈希，`verifyInstalledMcpBundle` 在安装目录校验运行文件哈希和依赖。
+
+
+## MCP Prompts
+
+服务声明 `capabilities.prompts.listChanged: false`，支持 `prompts/list` 与 `prompts/get`。六个内置提示为 `paperquay_xray_paper`、`paperquay_build_paper_card`、`paperquay_mece_synthesis`、`paperquay_forensic_audit`、`paperquay_idea_stress_test`、`paperquay_prepare_evidence_packet`。通过 `prompts/list` 获取参数定义，再以 `prompts/get` 提供参数；必填项为空、未知参数或未知名称返回 JSON-RPC `-32602`。提示要求使用真实工具核对正文位置，并保留 `locatorState` 与证据等级边界。

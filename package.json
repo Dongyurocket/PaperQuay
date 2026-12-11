@@ -1,7 +1,7 @@
 {
   "name": "paperquay",
   "private": true,
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "AI-assisted desktop literature reader and library manager.",
   "author": {
     "name": "PaperQuay Developers",
@@ -39,6 +39,7 @@
     "adm-zip": "^0.5.16",
     "electron-updater": "^6.8.9",
     "eventsource-parser": "^3.1.0",
+    "js-yaml": "^4.3.3",
     "pdf-lib": "^1.17.1",
     "sqlite-vec": "^0.1.9"
   },
