@@ -200,6 +200,22 @@ test('E1: no light-only bg-white or bg-slate-50 surfaces remain anywhere in src'
   assert.deepEqual(violations, [], `add a dark: counterpart or use var(--pq-surface-*):\n${violations.join('\n')}`);
 });
 
+test('E6: no translucent bg-white/* or dark:bg-white/* escapes remain in src', () => {
+  const escapePattern = /(?:^|[\s'"`])(?:dark:)?bg-white\/[0-9]+/;
+  const violations: string[] = [];
+
+  for (const filePath of walk(path.resolve('src'))) {
+    const relativePath = path.relative(process.cwd(), filePath);
+    for (const { line, text } of codeLines(readFileSync(filePath, 'utf8'))) {
+      if (escapePattern.test(text)) {
+        violations.push(`${relativePath}:${line}: ${text.trim()}`);
+      }
+    }
+  }
+
+  assert.deepEqual(violations, [], `replace bg-white/* and dark:bg-white/* with var(--pq-surface-*):\n${violations.join('\n')}`);
+});
+
 /** 收集 index.css 两个主题块里定义的 --pq-* 令牌。 */
 function cssTokenNames(css: string): string[] {
   return [...new Set([...css.matchAll(/(--pq-[a-z0-9-]+)\s*:/g)].map((match) => match[1]))];

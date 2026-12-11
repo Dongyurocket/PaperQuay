@@ -1,6 +1,12 @@
 const path = require('node:path');
-const { cleanString, readRequestJson, safeFileName } = require('./utils.cjs');
-const { downloadUrlToFile } = require('./httpIO.cjs');
+const { cleanString, safeFileName } = require('./utils.cjs');
+const {
+  DEFAULT_JSON_MAX_BYTES,
+  DEFAULT_JSON_TIMEOUT_MS,
+  downloadUrlToFile,
+  fetchJsonLimited,
+  resolveLimit,
+} = require('./httpIO.cjs');
 
 const ZOTERO_API_BASE = 'https://api.zotero.org';
 
@@ -53,26 +59,33 @@ function safePdfFilename(input, fallbackKey) {
   return name.toLowerCase().endsWith('.pdf') ? name : `${name}.pdf`;
 }
 
-async function loadPdfChild(apiKey, userId, itemKey) {
-  const response = await fetch(
+async function loadPdfChild(apiKey, userId, itemKey, httpOptions = {}) {
+  const children = await fetchJsonLimited(
     `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items/${encodeURIComponent(itemKey)}/children?format=json&limit=100`,
-    { headers: zoteroHeaders(apiKey) },
+    'Zotero child items',
+    {
+      headers: zoteroHeaders(apiKey),
+      timeoutMs: resolveLimit(httpOptions?.timeoutMs, DEFAULT_JSON_TIMEOUT_MS),
+      maxBytes: resolveLimit(httpOptions?.maxBytes, DEFAULT_JSON_MAX_BYTES),
+      signal: httpOptions?.signal,
+    },
   );
-  const children = await readRequestJson(response, 'Zotero child items');
 
   return (children ?? []).find((child) =>
     child?.data?.itemType === 'attachment' && child?.data?.contentType === 'application/pdf',
   ) ?? null;
 }
 
-async function lookupZoteroKey(apiKey) {
+async function lookupZoteroKey(apiKey, options = {}) {
   const trimmed = cleanString(apiKey);
   if (!trimmed) throw new Error('Zotero API key cannot be empty');
 
-  const response = await fetch(`${ZOTERO_API_BASE}/keys/${encodeURIComponent(trimmed)}`, {
+  const data = await fetchJsonLimited(`${ZOTERO_API_BASE}/keys/${encodeURIComponent(trimmed)}`, 'Zotero key', {
     headers: zoteroHeaders(trimmed),
+    timeoutMs: resolveLimit(options?.timeoutMs, DEFAULT_JSON_TIMEOUT_MS),
+    maxBytes: resolveLimit(options?.maxBytes, DEFAULT_JSON_MAX_BYTES),
+    signal: options?.signal,
   });
-  const data = await readRequestJson(response, 'Zotero key');
 
   return {
     userId: String(data.userID ?? data.user_id ?? ''),
@@ -84,21 +97,29 @@ async function listZoteroLibraryItems(options) {
   const apiKey = cleanString(options.apiKey);
   const userId = cleanString(options.userId);
   const limit = Math.max(1, Math.min(50, options.limit ?? 20));
+  const httpOptions = {
+    timeoutMs: resolveLimit(options?.timeoutMs, DEFAULT_JSON_TIMEOUT_MS),
+    maxBytes: resolveLimit(options?.maxBytes, DEFAULT_JSON_MAX_BYTES),
+    signal: options?.signal,
+  };
 
   if (!apiKey) throw new Error('Zotero API key cannot be empty');
   if (!userId) throw new Error('Zotero user id cannot be empty');
 
-  const response = await fetch(
+  const items = await fetchJsonLimited(
     `${ZOTERO_API_BASE}/users/${encodeURIComponent(userId)}/items/top?format=json&sort=dateModified&direction=desc&limit=${limit}`,
-    { headers: zoteroHeaders(apiKey) },
+    'Zotero items',
+    {
+      headers: zoteroHeaders(apiKey),
+      ...httpOptions,
+    },
   );
-  const items = await readRequestJson(response, 'Zotero items');
   const output = [];
 
   for (const item of items ?? []) {
     const itemType = item?.data?.itemType || 'unknown';
     const directAttachment = itemType === 'attachment' && item?.data?.contentType === 'application/pdf' ? item : null;
-    const attachment = directAttachment ?? await loadPdfChild(apiKey, userId, item.key);
+    const attachment = directAttachment ?? await loadPdfChild(apiKey, userId, item.key, httpOptions);
 
     output.push({
       itemKey: item.key,

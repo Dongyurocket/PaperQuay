@@ -44,6 +44,7 @@ const ALLOWED_ENTRY_KINDS = new Set([
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
 
 function codedError(code, message, cause) {
+  /** @type {Error & { code?: string }} */
   const error = new Error(message, cause ? { cause } : undefined);
   error.code = code;
   return error;
@@ -837,6 +838,7 @@ async function ensureSafeParent(destinationRoot, relativePath) {
   return outputPath;
 }
 
+/** @param {any} opened @param {{ destinationDir?: string; resolveDestination?: Function; onEntry?: Function; onProgress?: Function; signal?: AbortSignal; phase?: string }} [options] */
 async function processEntries(opened, { destinationDir, resolveDestination, onEntry, onProgress, signal, phase = 'verifying' } = {}) {
   const dataHash = crypto.createHash('sha256');
   dataHash.update(opened.wrappedDek);

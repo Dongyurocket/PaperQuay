@@ -36,11 +36,26 @@ jobs:
       - name: Typecheck (renderer, configs, electron, tests)
         run: npm run typecheck
 
-      - name: Typecheck and build frontend
-        run: npm run build
+      - name: Bundle preload
+        run: npm run preload:bundle
+
+      - name: Build frontend
+        run: npx vite build
+
+      - name: Bundle MCP runtime
+        run: npm run mcp:bundle
+
+      - name: Verify MCP runtime (CI doctor)
+        run: node scripts/mcp-doctor.cjs --ci
 
       - name: Run tests
         run: npm test
+
+      - name: Headless UI and axe accessibility smoke
+        run: node --test tests/axeAudit.test.mjs
+        env:
+          PAPERQUAY_AXE: "1"
+          PAPERQUAY_AUDIT_ROOT: ${{ runner.temp }}/paperquay-audit
 
       - name: Packaging smoke (afterPack assertions)
         run: node electron/build.cjs --win --x64 --publish never --dir

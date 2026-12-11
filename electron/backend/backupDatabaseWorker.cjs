@@ -3,23 +3,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { parentPort, workerData } = require('node:worker_threads');
-const { DatabaseSync, sqlStringLiteral } = require('./nodeSqlite.cjs');
-
-function loadSqliteVec(db) {
-  const sqliteVec = require('sqlite-vec');
-  db.enableLoadExtension(true);
-  try {
-    const loadablePath = typeof sqliteVec.getLoadablePath === 'function' ? sqliteVec.getLoadablePath() : '';
-    if (loadablePath) db.loadExtension(loadablePath.replace(/\.asar([\\/])/, '.asar.unpacked$1'));
-    else sqliteVec.load(db);
-  } finally {
-    db.enableLoadExtension(false);
-  }
-}
+const { openSqliteWithTimeout, sqlStringLiteral } = require('./nodeSqlite.cjs');
+const { loadSqliteVec } = require('../shared/sqliteVec.cjs');
 
 function openDatabase(filePath, { rag = false, readOnly = false } = {}) {
-  const db = new DatabaseSync(filePath, { readOnly, allowExtension: rag, timeout: 5000 });
-  if (rag) loadSqliteVec(db);
+  const db = openSqliteWithTimeout(filePath, { readOnly, allowExtension: rag });
+  if (rag) loadSqliteVec(db, { toggleExtension: true });
   return db;
 }
 
@@ -68,8 +57,11 @@ function runSnapshot() {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   fs.rmSync(targetPath, { force: true });
 
+  let sourceUserVersion = 0;
   const source = openDatabase(sourcePath, { rag: kind === 'rag', readOnly: true });
   try {
+    const versionRow = source.prepare('PRAGMA user_version').get();
+    sourceUserVersion = Number(versionRow?.user_version) || 0;
     source.exec(`VACUUM main INTO ${sqlStringLiteral(targetPath)}`);
   } finally {
     source.close();
@@ -77,15 +69,19 @@ function runSnapshot() {
 
   const snapshot = openDatabase(targetPath, { rag: kind === 'rag' });
   try {
-    snapshot.exec('PRAGMA user_version = 1');
+    const preservedVersion = Number.isSafeInteger(sourceUserVersion) && sourceUserVersion > 0
+      ? sourceUserVersion
+      : 1;
+    snapshot.exec(`PRAGMA user_version = ${preservedVersion}`);
     const row = snapshot.prepare(deep ? 'PRAGMA integrity_check' : 'PRAGMA quick_check').get();
     const value = row ? Object.values(row)[0] : '';
     if (value !== 'ok') {
+      /** @type {Error & { code?: string }} */
       const error = new Error(`Database integrity check failed: ${value}`);
       error.code = 'DB_INTEGRITY_FAILED';
       throw error;
     }
-    return { counts: countRows(snapshot, kind), userVersion: 1 };
+    return { counts: countRows(snapshot, kind), userVersion: preservedVersion };
   } finally {
     snapshot.close();
   }

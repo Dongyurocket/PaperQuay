@@ -97,7 +97,32 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
     for (let index = 0; index < remaining.length; index += batchSize) {
       throwIfAborted(input.signal);
       const batch = remaining.slice(index, index + batchSize);
-      const embedded = await embedRagChunks(batch, input.embedding);
+      const embedPromise = embedRagChunks(batch, input.embedding);
+      const embedded = input.signal
+        ? await new Promise<Awaited<typeof embedPromise>>((resolve, reject) => {
+            if (input.signal?.aborted) {
+              embedPromise.catch(() => {});
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+              return;
+            }
+            const onAbort = () => {
+              embedPromise.catch(() => {});
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+            };
+            input.signal?.addEventListener('abort', onAbort, { once: true });
+            embedPromise.then(
+              (result) => {
+                input.signal?.removeEventListener('abort', onAbort);
+                resolve(result);
+              },
+              (err) => {
+                input.signal?.removeEventListener('abort', onAbort);
+                reject(err);
+              },
+            );
+          })
+        : await embedPromise;
+      throwIfAborted(input.signal);
       await ragStageEmbeddedChunks({
         documentKey: input.documentKey,
         sourceType: input.sourceType,

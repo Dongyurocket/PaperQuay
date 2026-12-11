@@ -35,6 +35,29 @@ export interface RepairMineruPagesOptions {
   onPatchUpdate?: (patch: PdfjsRepairPatch) => void | Promise<void>;
 }
 
+type PdfjsRepairPatchListener = (patch: PdfjsRepairPatch) => void;
+
+const repairPatchListeners = new Set<PdfjsRepairPatchListener>();
+
+export function subscribePdfjsRepairPatchApplied(
+  listener: PdfjsRepairPatchListener,
+): () => void {
+  repairPatchListeners.add(listener);
+  return () => {
+    repairPatchListeners.delete(listener);
+  };
+}
+
+function notifyPdfjsRepairPatchApplied(patch: PdfjsRepairPatch): void {
+  for (const listener of [...repairPatchListeners]) {
+    try {
+      listener(patch);
+    } catch {
+      // Listener errors must never disrupt background PDF.js repair.
+    }
+  }
+}
+
 function containsRepairableReplacement(page: MineruPage): boolean {
   return page.some((block) => !['page_header', 'page_footer', 'page_number', 'page_footnote', 'page_aside_text'].includes(block.type)
     && JSON.stringify(block.content).includes('\uFFFD'));
@@ -47,11 +70,13 @@ export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptio
   let ownsDocument = false;
   const blocks: PdfjsRepairPatch['blocks'] = {};
   const stats = { totalSlots: 0, recoveredSlots: 0, unrecoveredSlots: 0, splitWordsFixed: 0, fDropFixed: 0 };
+  let lastNotifiedPatchOffset = -1;
   try {
     if (!document) {
       if (!options.pdfBytes) return null;
       document = await getDocument(buildPdfJsDataDocumentInit(options.pdfBytes) as Parameters<typeof getDocument>[0]).promise;
       ownsDocument = true;
+      if (options.signal?.aborted) return null;
     }
     const priority = options.priorityPageIndex ?? 0;
     candidates.sort((left, right) => Math.abs(left - priority) - Math.abs(right - priority));
@@ -60,40 +85,78 @@ export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptio
       const pageIndex = candidates[offset];
       const task = (async () => {
         const page = await document!.getPage(pageIndex + 1);
-        const viewport = page.getViewport({ scale: 1 });
-        const text = await page.getTextContent();
-        return {
-          items: normalizePdfJsTextItems(text.items, viewport.transform, viewport.width, viewport.height),
-          pageSize: [viewport.width, viewport.height] as [number, number],
-        };
+        try {
+          const viewport = page.getViewport({ scale: 1 });
+          const text = await page.getTextContent();
+          return {
+            items: normalizePdfJsTextItems(text.items, viewport.transform, viewport.width, viewport.height),
+            pageSize: [viewport.width, viewport.height] as [number, number],
+          };
+        } finally {
+          try {
+            if (typeof page.cleanup === 'function') {
+              page.cleanup();
+            }
+          } catch {
+            // Ignore cleanup errors on cancelled or destroyed pages.
+          }
+        }
       })();
+      void task.catch(() => undefined);
+
       const timeout = options.perPageTimeoutMs ?? 5000;
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       const timer = new Promise<never>((_resolve, reject) => {
         timeoutHandle = setTimeout(() => reject(new Error('PDF.js page repair timed out')), timeout);
       });
+      void timer.catch(() => undefined);
+
+      let onAbort: (() => void) | undefined;
+      const racers: Array<Promise<{ items: ReturnType<typeof normalizePdfJsTextItems>; pageSize: [number, number] }>> = [task, timer];
+      if (options.signal) {
+        const abortPromise = new Promise<never>((_resolve, reject) => {
+          if (options.signal!.aborted) {
+            reject(new Error('PDF.js page repair aborted'));
+            return;
+          }
+          onAbort = () => reject(new Error('PDF.js page repair aborted'));
+          options.signal!.addEventListener('abort', onAbort, { once: true });
+        });
+        void abortPromise.catch(() => undefined);
+        racers.push(abortPromise);
+      }
+
       try {
-        const pageData = await Promise.race([task, timer]);
+        const pageData = await Promise.race(racers);
+        if (options.signal?.aborted) break;
         const result = repairPageBlocksWithPdfItems(options.pages[pageIndex], pageData.items, { pageIndex, pageSize: pageData.pageSize });
         Object.assign(blocks, result.blocks);
         for (const key of Object.keys(stats) as Array<keyof typeof stats>) stats[key] += result.stats[key];
       } catch {
-        // An individual page failure leaves its original replacement characters intact.
+        // An individual page failure or abort leaves its original replacement characters intact.
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+        if (onAbort && options.signal) options.signal.removeEventListener('abort', onAbort);
       }
-      if (timeoutHandle) clearTimeout(timeoutHandle);
+
+      if (options.signal?.aborted) break;
       options.onProgress?.(offset + 1, candidates.length);
       if (options.onPatchUpdate && (offset + 1) % 10 === 0 && Object.keys(blocks).length) {
-        await options.onPatchUpdate({
+        const partialPatch: PdfjsRepairPatch = {
           schemaVersion: PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
           sourceSignature: options.sourceSignature,
           pdfFingerprint: options.pdfFingerprint,
           generatedAt: new Date().toISOString(),
           stats: { ...stats },
           blocks: { ...blocks },
-        });
+        };
+        await options.onPatchUpdate(partialPatch);
+        if (options.signal?.aborted) break;
+        lastNotifiedPatchOffset = offset;
+        notifyPdfjsRepairPatchApplied(partialPatch);
       }
     }
-    if (!Object.keys(blocks).length) return null;
+    if (options.signal?.aborted || !Object.keys(blocks).length) return null;
     const patch: PdfjsRepairPatch = {
       schemaVersion: PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
       sourceSignature: options.sourceSignature,
@@ -102,7 +165,13 @@ export async function repairMineruPagesWithPdfJs(options: RepairMineruPagesOptio
       stats,
       blocks,
     };
-    if (options.onPatchUpdate && candidates.length % 10 !== 0) await options.onPatchUpdate(patch);
+    if (options.onPatchUpdate && candidates.length % 10 !== 0) {
+      await options.onPatchUpdate(patch);
+      if (options.signal?.aborted) return null;
+    }
+    if (lastNotifiedPatchOffset !== candidates.length - 1) {
+      notifyPdfjsRepairPatchApplied(patch);
+    }
     return patch;
   } finally {
     if (ownsDocument && document) await document.destroy();

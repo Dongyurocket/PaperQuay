@@ -70,7 +70,13 @@ interface DocumentReaderTabProps {
 
 function DocumentReaderTab(props: DocumentReaderTabProps) {
   const state = useReaderTabState(props);
-  const { activeBlockId, activeNoteId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, document, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryPreviewSummary, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onBridgeStateChange, onLibraryPreviewSync, onOpenPreferences, onOpenStandalonePdf, onPendingNoteAnchorJumpHandled, onReaderFontFamilyChange, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, paperSummarySourceKey, pdfData, pdfHighlightSignal, pdfOpenFailed, pdfSource, pendingBlockAnchorJump, pendingNoteAnchorJump, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRetrievalMode, retrievalCitations, retrievalMaxRounds, retrievalRound, retrievalSteps, retrievalTrace, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readerNoteEditorSourceId, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setActiveNoteId, setDistillPreview, setNotes, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRetrievalMode, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, tabId, translationConfigured, translationTargetLanguageLabel, workspaceStage, zoteroLocalDataDir } = state;
+  const { activeBlockId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onOpenPreferences, onOpenStandalonePdf, onReaderFontFamilyChange, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, pdfData, pdfHighlightSignal, pdfSource, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRetrievalMode, retrievalCitations, retrievalMaxRounds, retrievalRound, retrievalSteps, retrievalTrace, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRetrievalMode, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, translationTargetLanguageLabel, workspaceStage } = state;
+
+  useEffect(() => {
+    localeRef.current = locale;
+    lRef.current = l;
+  }, [l, lRef, locale, localeRef]);
+
   const documentApi = useReaderDocument(state);
   const summaryApi = useReaderSummary(state, documentApi);
   const notesApi = useReaderNotes(state, documentApi);
@@ -78,109 +84,9 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
   const qaApi = useReaderQa(state, documentApi, summaryApi, notesApi, annotationsApi);
   const { activeBlockSummary, annotationSaveDirectory, availablePdfOptions, blockReparse, blockTranslations, canOpenOriginalPdf, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleCancelDocumentTranslation, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, mineruOutlineIndex, originalPdfPath, pdfReadingHeatmap, pdfScrollPosition, resetLayout, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal } = documentApi;
   const { handleGeneratePaperSummary } = summaryApi;
-  const { activeExcerptCard, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote } = notesApi;
+  const { activeExcerptCard, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, distillCommitting, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handlePatchDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleSelectAnnotation, handleTextSelect } = annotationsApi;
   const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAttachAssistant, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRefreshQaSessions, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSearchQaSessions, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolvePaperTitleByWorkspaceId, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
-
-  useEffect(documentApi.effect_81, [document.translatedPdfPath, document.workspaceId]);
-  useEffect(() => {
-      localeRef.current = locale;
-      lRef.current = l;
-    }, [l, locale]);
-  useEffect(qaApi.effect_116, [currentDocument.workspaceId]);
-  useEffect(qaApi.effect_117, [activeQaSession]);
-  useEffect(documentApi.effect_152, [documentApi.annotationSaveDirectory, documentApi.currentLocalPdfPath]);
-  useEffect(summaryApi.effect_162, [
-    currentDocument,
-    documentApi.currentJsonName,
-    documentApi.currentPdfName,
-    flatBlocks.length,
-    libraryOperation,
-    summaryApi.libraryPreviewSourceKey,
-    onLibraryPreviewSync,
-    paperSummary,
-    paperSummaryError,
-    paperSummaryLoading,
-    statusMessage,
-  ]);
-  useEffect(documentApi.effect_188, [documentApi.pdfTextSourceKey]);
-  useEffect(annotationsApi.effect_196, [
-    documentApi.activateBlock,
-    documentApi.blockById,
-    documentApi.createSelectionHighlightTarget,
-    selectedExcerpt,
-    documentApi.selectedExcerptTranslation,
-    settings.highlightSelectionTranslation,
-  ]);
-  useEffect(annotationsApi.effect_197, [
-    annotationsApi.handleClearSelectedExcerpt,
-    selectedExcerpt,
-    settings.enablePdfParagraphTranslationPopover,
-    settings.enableSelectionTranslation,
-  ]);
-  useEffect(qaApi.effect_236, [currentDocument.workspaceId]);
-  useEffect(qaApi.effect_244, [currentDocument.workspaceId]);
-  useEffect(qaApi.effect_245, [currentDocument.workspaceId, qaSessions, selectedQaSessionId]);
-  useEffect(documentApi.effect_246, [
-    currentDocument.workspaceId,
-    pdfSource,
-  ]);
-  useEffect(notesApi.effect_247, [currentDocument.itemKey, currentDocument.source, zoteroLocalDataDir]);
-  useEffect(notesApi.effect_248, [notesApi.reloadNotes]);
-  useEffect(notesApi.effect_249, [activeNoteId, readerNoteEditorSourceId, notesApi.reloadNotes, setActiveNoteId, setNotes]);
-  useEffect(notesApi.effect_250, [
-    notesApi.applyNoteAnchorJump,
-    currentDocument.workspaceId,
-    onPendingNoteAnchorJumpHandled,
-    documentApi.pdfDocumentError,
-    pdfOpenFailed,
-    pdfSource,
-    pendingNoteAnchorJump,
-  ]);
-  useEffect(notesApi.effect_251, [
-    notesApi.applyNoteAnchorJump,
-    flatBlocks.length,
-    onPendingNoteAnchorJumpHandled,
-    pendingBlockAnchorJump,
-  ]);
-  useEffect(documentApi.effect_252, [flatBlocks]);
-  useEffect(documentApi.effect_253, [documentApi.saveCurrentPaperHistory]);
-  useEffect(documentApi.effect_254, [
-    currentDocument.workspaceId,
-    qaSessions,
-    documentApi.saveCurrentPaperHistory,
-    selectedQaPresetId,
-    selectedQaSessionId,
-  ]);
-  useEffect(documentApi.effect_255, [currentDocument.workspaceId]);
-  useEffect(qaApi.effect_265, [document.attachmentKey, document.workspaceId, documentApi.openDocumentItem]);
-  useEffect(summaryApi.effect_266, [libraryPreviewSummary, paperSummary, paperSummaryLoading]);
-  useEffect(summaryApi.effect_267, [
-    currentDocument,
-    libraryOperation,
-    paperSummaryLoading,
-    summaryApi.paperSummaryNextSourceKey,
-    paperSummarySourceKey,
-    summaryApi.tryLoadSavedSummary,
-  ]);
-  useEffect(summaryApi.effect_268, [
-    currentDocument,
-    summaryApi.handleGeneratePaperSummary,
-    paperSummaryLoading,
-    summaryApi.paperSummaryNextSourceKey,
-    paperSummarySourceKey,
-    settings.autoGenerateSummary,
-    summaryConfigured,
-  ]);
-  useEffect(annotationsApi.effect_269, [
-    documentApi.handleTranslateSelectedExcerpt,
-    selectedExcerpt,
-    settings.autoTranslateSelection,
-    settings.enableSelectionTranslation,
-    translationConfigured,
-  ]);
-  useEffect(annotationsApi.effect_270, [documentApi.clearSelection, annotationsApi.handleClearSelectedExcerpt, isActive]);
-  useEffect(qaApi.effect_277, [qaApi.bridgeState, onBridgeStateChange, tabId]);
 
   return (
       <div className="relative h-full min-h-0" hidden={!isActive}>
@@ -384,10 +290,11 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
             canReidentify={canReidentifyDistillPreview}
             reidentifiableBlockIds={reidentifiableDistillBlockIds}
             reidentifying={distillVisionBusy}
-            onStateChange={(patch) => setDistillPreview((current) => (current ? { ...current, ...patch } : current))}
+            committing={distillCommitting}
+            onStateChange={handlePatchDistillPreview}
             onGenerate={() => void handleGenerateDistillPreview()}
             onReidentify={(blockId) => void handleReidentifyDistillPreview(blockId)}
-            onConfirm={() => void commitDistillPreview()}
+            onConfirm={commitDistillPreview}
             onCancel={handleCancelDistillPreview}
           />
         ) : null}

@@ -17,6 +17,7 @@ function createAppPaths(app) {
     dataDir,
     configPath: path.join(dataDir, '.settings', 'paperquay.config.json'),
     mineruCacheDir: path.join(dataDir, '.mineru-cache'),
+    parseEditsDir: path.join(dataDir, 'parse-edits'),
     remotePdfDownloadDir: path.join(dataDir, '.downloads', 'pdfs'),
     libraryPath: path.join(dataDir, 'paperquay-library.json'),
     libraryDatabasePath: path.join(dataDir, 'paperquay-library.sqlite'),
@@ -220,11 +221,13 @@ function paperMatches(paper, request, library) {
   const status = progress >= 1 ? 'finished' : (paper.lastReadAt != null || progress > 0) ? 'reading' : 'unread';
   if (['unread', 'reading', 'finished'].includes(request?.readStatus) && request.readStatus !== status) return false;
   if (Number.isFinite(request?.readAfter) && (paper.lastReadAt == null || paper.lastReadAt < request.readAfter)) return false;
-  for (const [field, predicate] of [
+  /** @type {Array<[string, (a: any) => boolean]>} */
+  const attachmentChecks = [
     ['hasPdf', (a) => a.kind === 'pdf' && !a.missing],
     ['hasTranslatedPdf', (a) => a.kind === 'translated-pdf' && !a.missing],
     ['missingFile', (a) => Boolean(a.missing)],
-  ]) {
+  ];
+  for (const [field, predicate] of attachmentChecks) {
     if (typeof request?.[field] === 'boolean' && (paper.attachments || []).some(predicate) !== request[field]) return false;
   }
   if (typeof request?.hasSummary === 'boolean' && Boolean(paper.aiSummary?.trim()) !== request.hasSummary) return false;

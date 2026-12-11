@@ -1,6 +1,7 @@
 import type { Editor, JSONContent } from '@tiptap/core';
 import type { Note, NoteAnchor, NotePageKind } from '../../types/notes';
 import type { UiLanguage } from '../../types/reader';
+import { pickDocumentLocaleText } from '../../i18n/documentLocale.ts';
 import { collectText, normalizeAnchorPageLabel as normalizeStoredAnchorPageLabel, noteContentToTiptap } from './notesTiptap.ts';
 import { normalizeTagInput } from './noteUtils.ts';
 
@@ -410,22 +411,37 @@ export function normalizeAnchorPageLabel(value: string): string {
   return normalizeStoredAnchorPageLabel(value);
 }
 
-export function normalizeAnchorSourceTitle(sourceTitle: string, sourceLabel: string): string {
+const ANCHOR_SOURCE_TITLE_FALLBACK = { zh: '文献', en: 'Paper' } as const;
+
+export function normalizeAnchorSourceTitle(
+  sourceTitle: string,
+  sourceLabel: string,
+  locale?: UiLanguage | null,
+): string {
   const explicitTitle = sourceTitle.replace(/\s+/g, ' ').trim();
   if (
     explicitTitle &&
     !/^PDF\b/i.test(explicitTitle) &&
     !/^P\s*\d+\b/i.test(explicitTitle) &&
-    !/^(摘录|正文摘录|引用摘录)$/u.test(explicitTitle)
+    !/^(摘录|正文摘录|引用摘录|Excerpt)$/iu.test(explicitTitle)
   ) {
     return explicitTitle;
   }
 
+  const fallback = locale === 'en-US'
+    ? ANCHOR_SOURCE_TITLE_FALLBACK.en
+    : locale === 'zh-CN'
+      ? ANCHOR_SOURCE_TITLE_FALLBACK.zh
+      : pickDocumentLocaleText(ANCHOR_SOURCE_TITLE_FALLBACK.zh, ANCHOR_SOURCE_TITLE_FALLBACK.en);
   const legacyLabel = sourceLabel.replace(/\s+/g, ' ').trim();
-  if (!legacyLabel) return '文献';
-  if (/^PDF\b/i.test(legacyLabel)) return '文献';
-  if (/^P\s*\d+\b/i.test(legacyLabel)) return '文献';
-  if (/^(摘录|正文摘录|引用摘录)$/u.test(legacyLabel)) return '文献';
+  if (
+    !legacyLabel ||
+    /^PDF\b/i.test(legacyLabel) ||
+    /^P\s*\d+\b/i.test(legacyLabel) ||
+    /^(摘录|正文摘录|引用摘录|Excerpt)$/iu.test(legacyLabel)
+  ) {
+    return fallback;
+  }
 
   return legacyLabel;
 }
@@ -781,7 +797,7 @@ export const BASE_SLASH_COMMANDS: NoteSlashCommandItem[] = [
   { id: 'heading-3', label: 'Heading 3', labelZh: '三级标题', description: 'Small section title', descriptionZh: '小节标题', aliases: ['h3'] },
   { id: 'bullet-list', label: 'Bullet list', labelZh: '无序列表', description: 'Unordered list', descriptionZh: '项目符号列表', aliases: ['ul', 'list'] },
   { id: 'ordered-list', label: 'Ordered list', labelZh: '有序列表', description: 'Numbered list', descriptionZh: '编号列表', aliases: ['ol', 'number'] },
-  { id: 'task-list', label: 'Task list', labelZh: '任务列表', description: 'Checklist with tasks', descriptionZh: '带勾选框的任务清单', aliases: ['todo', 'check'] },
+  { id: 'task-list', label: 'Task list', labelZh: '任务列表', description: 'Checklist with tasks', descriptionZh: '带勾选框的待办任务清单', aliases: ['todo', 'check'] },
   { id: 'quote', label: 'Quote', labelZh: '引用', description: 'Quoted or extracted text', descriptionZh: '引用或摘录文本', aliases: ['blockquote', 'cite'] },
   { id: 'code-block', label: 'Code block', labelZh: '代码块', description: 'Preformatted code block', descriptionZh: '预格式代码块', aliases: ['code', 'pre'] },
   { id: 'table', label: 'Table', labelZh: '表格', description: 'Insert a 3 x 3 table', descriptionZh: '插入 3×3 表格', aliases: ['grid'] },
@@ -794,6 +810,7 @@ export const BASE_SLASH_COMMANDS: NoteSlashCommandItem[] = [
     label: template.label,
     labelEn: template.labelEn,
     description: template.description,
+    descriptionZh: `模板 - ${template.description}`,
     descriptionEn: `Template - ${template.descriptionEn}`,
     aliases: ['template', template.id],
   })),
@@ -825,8 +842,10 @@ export function slashCommandItems(query: string): NoteSlashCommandItem[] {
     const haystack = [
       item.id,
       item.label,
+      item.labelZh ?? '',
       item.labelEn ?? '',
       item.description ?? '',
+      item.descriptionZh ?? '',
       item.descriptionEn ?? '',
       ...(item.aliases ?? []),
     ].join(' ').toLocaleLowerCase();

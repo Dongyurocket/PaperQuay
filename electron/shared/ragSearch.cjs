@@ -6,6 +6,7 @@
  * use the same FTS5, KNN, RRF, LIKE fallback, and neighbor-snippet semantics.
  */
 
+const { paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const {
   computeQueryTermCoverage,
   extractFormulaNumbers,
@@ -36,14 +37,17 @@ function toExcludedSet(value) {
     const cleaned = cleanString(item);
     if (!cleaned) continue;
     out.add(cleaned);
-    if (cleaned.startsWith('native-library:')) {
-      const stripped = cleaned.slice('native-library:'.length).trim();
-      if (stripped) out.add(stripped);
-    } else if (!cleaned.startsWith('note:') && !cleaned.startsWith('standalone:')) {
-      out.add(`native-library:${cleaned}`);
+    for (const candidate of paperIdCandidates(cleaned)) {
+      out.add(candidate);
     }
   }
   return out;
+}
+
+function isKeyExcluded(key, excludedSet) {
+  if (!key || !excludedSet || excludedSet.size === 0) return false;
+  if (excludedSet.has(key)) return true;
+  return paperIdCandidates(key).some((candidate) => excludedSet.has(candidate));
 }
 
 function toDocumentKeys(value) {
@@ -210,13 +214,17 @@ function appendScopeFilter(conditions, params, {
   const excluded = toExcludedSet(excludedDocumentKeys);
 
   if (scopedKey) {
+    if (sourceType !== 'note' && isKeyExcluded(scopedKey, excluded)) {
+      conditions.push('1 = 0');
+      return;
+    }
     conditions.push('c.document_key = ?');
     params.push(scopedKey);
     if (sourceType) {
       conditions.push('c.source_type = ?');
       params.push(sourceType);
-    } else if (excluded.has(scopedKey) && excludeNotes) {
-      conditions.push("c.source_type = 'note'");
+    } else if (excludeNotes) {
+      conditions.push("c.source_type != 'note'");
     }
     return;
   }
@@ -237,6 +245,7 @@ function appendScopeFilter(conditions, params, {
   }
 }
 
+/** @param {any} db @param {Record<string, any>} [options] */
 function searchFtsChunks(db, {
   matchQuery,
   documentKey = null,
@@ -257,6 +266,7 @@ function searchFtsChunks(db, {
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
   const conditions = ['rag_chunks_fts MATCH ?'];
+  /** @type {any[]} */
   const params = [query];
   const join = appendReadyFilter(conditions, params, readyMode, { dimension, modelKey, sourceSignature });
   appendScopeFilter(conditions, params, {
@@ -323,6 +333,8 @@ function escapeSqlLikePattern(value) {
  * - `< 3` 字符核心词（如双字中文“模型/误差/收敛”、双字英文缩写 RL/KL/3D）
  *   通过有界 SQL `LIKE` 预筛 + JS 边界精评覆盖单篇、选定与全库作用域，
  *   弥补 FTS5 `trigram` 无法召回 `< 3` 字符词条的盲区。
+ * @param {any} db
+ * @param {Record<string, any>} [options]
  */
 function searchExactSignalChunks(db, {
   queryText,
@@ -350,6 +362,10 @@ function searchExactSignalChunks(db, {
     formulaNumbers.length > 0 || referenceNumbers.length > 0 || shortSymbols.length > 0;
 
   const scopedKey = cleanString(documentKey);
+  const excludedForExact = toExcludedSet(excludedDocumentKeys);
+  if (scopedKey && sourceType !== 'note' && isKeyExcluded(scopedKey, excludedForExact)) {
+    return [];
+  }
   const suppliedKeys = toDocumentKeys(documentKeys);
   const boundedScopeKeys = scopedKey && suppliedKeys.length <= 1
     ? [scopedKey]
@@ -468,6 +484,8 @@ function mergeRankedRows(primaryRows, secondaryRows, limit) {
  *   并记录精确 `(document_key, source_type)` 合法对避免跨源串模；
  * - 使用受控过采样上限（不再 `knnLimit = 4096`），先在向量层按距离裁剪，
  *   再仅对入围 `rowid` 回表读取 `rag_chunks.text`。
+ * @param {any} db
+ * @param {Record<string, any>} [options]
  */
 function searchVectorChunks(db, {
   queryVector,
@@ -489,6 +507,9 @@ function searchVectorChunks(db, {
   const scopedKey = cleanString(documentKey);
   const targetKeys = scopedKey ? [] : toDocumentKeys(documentKeys);
   const excluded = toExcludedSet(excludedDocumentKeys);
+  if (scopedKey && sourceType !== 'note' && isKeyExcluded(scopedKey, excluded)) {
+    return [];
+  }
   const distanceMetric = getVectorTableDistanceMetric(db, dim);
 
   // 受控过采样：既为跨源/精确分区校验留出余量，又避免大库拉取 4096 行文本。
@@ -499,6 +520,7 @@ function searchVectorChunks(db, {
 
   if (requireReady) {
     const countConditions = ["i.status = 'ready'", 'i.embedding_dimension = ?'];
+    /** @type {any[]} */
     const countParams = [dim];
     if (modelKey) {
       countConditions.push('i.embedding_model_key = ?');
@@ -544,6 +566,7 @@ function searchVectorChunks(db, {
   }
 
   const vecConditions = ['v.embedding MATCH ?', 'k = ?'];
+  /** @type {any[]} */
   const vecParams = [toFloat32Array(queryVector), knnLimit];
 
   if (requireReady) {
@@ -660,7 +683,11 @@ function searchVectorChunks(db, {
   }
 }
 
-/** LIKE fallback used when FTS and vector channels both return nothing. */
+/**
+ * LIKE fallback used when FTS and vector channels both return nothing.
+ * @param {any} db
+ * @param {Record<string, any>} [options]
+ */
 function searchLikeChunks(db, {
   query,
   documentKey = null,
@@ -679,6 +706,7 @@ function searchLikeChunks(db, {
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
   const conditions = ['lower(c.text) LIKE ?'];
+  /** @type {any[]} */
   const params = [`%${text.toLowerCase()}%`];
   const join = appendReadyFilter(conditions, params, readyMode, { dimension, modelKey, sourceSignature });
   appendScopeFilter(conditions, params, {
@@ -955,6 +983,7 @@ module.exports = {
   hasVectorTable,
   toFloat32Array,
   hasExactQuerySignals,
+  appendScopeFilter,
   searchFtsChunks,
   searchExactSignalChunks,
   mergeRankedRows,

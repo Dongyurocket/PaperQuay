@@ -1,8 +1,9 @@
 const { stripRagQueryTemplateNoise } = require('../../src/shared/ragQueryUtils.cjs');
+const { canonicalPaperId } = require('../../src/shared/paperIdentity.cjs');
 
 // Keep non-library identities intact (standalone:/zotero-local: are not aliases).
 function canonicalDocumentKey(value) {
-  return typeof value === 'string' ? value.trim().replace(/^native-library:/, '') : '';
+  return canonicalPaperId(value);
 }
 
 // stripRagQueryTemplateNoise also applies the shared C7 cleanText normalization.
@@ -42,9 +43,13 @@ function createEvidenceRegistry(options = {}) {
   const maxEvidenceTokens = Math.floor(finite(options.maxEvidenceTokens, windowBudget));
   const byKey = new Map();
   const byId = new Map();
+  const noteByKey = new Map();
+  const noteById = new Map();
   const papers = new Map();
   const paperHandles = new Map();
   let usedEvidenceTokens = 0;
+  let noteCounter = 0;
+  let annotationCounter = 0;
 
   function registerPaper(paper) {
     if (typeof paper === 'string') paper = { paperId: paper, documentKey: paper };
@@ -107,11 +112,58 @@ function createEvidenceRegistry(options = {}) {
     return { citationId, alreadySeen: false, citation: { ...citation } };
   }
 
+  function registerNoteEvidence(item) {
+    const noteId = typeof item?.noteId === 'string'
+      ? item.noteId.trim()
+      : typeof item?.id === 'string'
+        ? item.id.trim()
+        : '';
+    if (!noteId) {
+      return { error: 'INVALID_NOTE_EVIDENCE', message: '笔记或批注必须具备有效 ID。' };
+    }
+    const isAnnotation = item?.kind === 'annotation' || item?.type === 'highlight' || item?.type === 'area';
+    const key = `${isAnnotation ? 'annotation' : 'note'}::${noteId}`;
+    const previous = noteByKey.get(key);
+    if (previous) {
+      return { citationId: previous.citationId, alreadySeen: true, citation: { ...previous } };
+    }
+    const text = item.text ?? item.comment ?? item.excerpt ?? item.previewText ?? '';
+    const tokens = estimateTokens(text);
+    if (usedEvidenceTokens + tokens > maxEvidenceTokens) {
+      return { error: 'EVIDENCE_BUDGET_EXCEEDED', message: '证据预算已用尽，请基于已有证据作答。' };
+    }
+    const paperId = canonicalDocumentKey(item.paperId || item.documentKey || '');
+    const pageIndex = Number.isInteger(item.pageIndex) && item.pageIndex >= 0
+      ? item.pageIndex
+      : Number.isInteger(item.pageNumber) && item.pageNumber >= 1
+        ? item.pageNumber - 1
+        : null;
+    const number = isAnnotation ? ++annotationCounter : ++noteCounter;
+    const citationId = isAnnotation ? `ANN${number}` : `N${number}`;
+    const citation = {
+      id: `${isAnnotation ? 'ann-cite' : 'note-cite'}:${number}`,
+      label: citationId,
+      citationId,
+      noteId,
+      sourceType: isAnnotation ? 'annotation' : 'note',
+      evidenceKind: isAnnotation ? 'annotation' : 'note',
+      ...(paperId ? { paperId, documentKey: item.documentKey || `native-library:${paperId}` } : {}),
+      ...(item.title ? { title: String(item.title) } : {}),
+      pageIndex,
+      previewText: trimToTokens(text, 200),
+    };
+    usedEvidenceTokens += tokens;
+    noteByKey.set(key, citation);
+    noteById.set(citationId, citation);
+    return { citationId, alreadySeen: false, citation: { ...citation } };
+  }
+
   for (const paper of options.papers ?? options.scopePapers ?? []) registerPaper(paper);
   for (const citation of options.seedCitations ?? []) registerEvidence(citation);
   return {
     registerEvidence,
     register: registerEvidence,
+    registerNoteEvidence,
     registerPaper,
     resolvePaperRef,
     getByCitationId(input) {
@@ -120,7 +172,23 @@ function createEvidenceRegistry(options = {}) {
       const citation = citationId ? byId.get(citationId) : null;
       return citation ? { ...citation, citationId } : null;
     },
+    getNoteByCitationId(input) {
+      if (typeof input !== 'string') return null;
+      const trimmed = input.trim();
+      const noteMatch = trimmed.match(/^(?:[nN]|note-cite:)([1-9]\d*)$/);
+      if (noteMatch) {
+        const found = noteById.get(`N${noteMatch[1]}`);
+        return found ? { ...found } : null;
+      }
+      const annMatch = trimmed.match(/^(?:ann|ANN|ann-cite:)([1-9]\d*)$/);
+      if (annMatch) {
+        const found = noteById.get(`ANN${annMatch[1]}`);
+        return found ? { ...found } : null;
+      }
+      return null;
+    },
     listCitations() { return Array.from(byId.values(), (citation) => ({ ...citation })); },
+    listNoteCitations() { return Array.from(noteById.values(), (citation) => ({ ...citation })); },
     getBudget() {
       return { maxEvidenceTokens, usedEvidenceTokens, remainingEvidenceTokens: maxEvidenceTokens - usedEvidenceTokens };
     },

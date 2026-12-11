@@ -33,9 +33,36 @@ export function OverviewProcessMenu({ tasks, cancelling, aiConfigured, summarySo
   const taskBusy = tasks.loading || tasks.translating || tasks.summaryLoading || tasks.operation?.status === 'running';
   // Callback-only rerenders keep the confirmation valid. Task/eligibility transitions do not,
   // including a running task that finishes before the user approves the old dialog.
-  const scope = useMemo(() => ({}), [tasks.operation, tasks.loading, tasks.translating, tasks.summaryLoading,
-    tasks.blockCount, tasks.translatedCount, tasks.translationCompleted, tasks.translationTotal,
-    tasks.hasSummary, tasks.summaryError, aiConfigured, summarySourceReady]);
+  const scope = useMemo(
+    () => ({
+      operation: tasks.operation,
+      loading: tasks.loading,
+      translating: tasks.translating,
+      summaryLoading: tasks.summaryLoading,
+      blockCount: tasks.blockCount,
+      translatedCount: tasks.translatedCount,
+      translationCompleted: tasks.translationCompleted,
+      translationTotal: tasks.translationTotal,
+      hasSummary: tasks.hasSummary,
+      summaryError: tasks.summaryError,
+      aiConfigured,
+      summarySourceReady,
+    }),
+    [
+      tasks.operation,
+      tasks.loading,
+      tasks.translating,
+      tasks.summaryLoading,
+      tasks.blockCount,
+      tasks.translatedCount,
+      tasks.translationCompleted,
+      tasks.translationTotal,
+      tasks.hasSummary,
+      tasks.summaryError,
+      aiConfigured,
+      summarySourceReady,
+    ],
+  );
   const latest = useRef({ scope, taskBusy, tasks, aiConfigured, summarySourceReady, onParse, onReparse, onTranslate, onGenerate, onOpenJson });
   latest.current = { scope, taskBusy, tasks, aiConfigured, summarySourceReady, onParse, onReparse, onTranslate, onGenerate, onOpenJson };
   const runAction = async (action: 'parse' | 'reparse' | 'translate' | 'summary' | 'open-json') => {

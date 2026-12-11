@@ -27,7 +27,7 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "electron:build": "npm run build && node electron/build.cjs",
     "preload:bundle": "node scripts/bundle-preload.cjs",
-    "lint": "eslint . --max-warnings 206"
+    "lint": "eslint . --max-warnings 0"
   },
   "bin": {
     "paperquay-mcp": "./bin/paperquay-mcp.cjs"
@@ -40,7 +40,6 @@
     "electron-updater": "^6.8.9",
     "eventsource-parser": "^3.1.0",
     "pdf-lib": "^1.17.1",
-    "sql.js": "^1.13.0",
     "sqlite-vec": "^0.1.9"
   },
   "devDependencies": {
@@ -154,7 +153,6 @@
     ],
     "asar": true,
     "asarUnpack": [
-      "node_modules/sql.js/dist/sql-wasm.wasm",
       "node_modules/sqlite-vec-*/**/*"
     ],
     "toolsets": {
@@ -192,7 +190,6 @@
       "node_modules/debug/**/*",
       "node_modules/ms/**/*",
       "node_modules/eventsource-parser/**/*",
-      "node_modules/sql.js/**/*",
       "node_modules/sqlite-vec/**/*",
       "node_modules/sqlite-vec-*/*",
       "node_modules/pdf-lib/**/*",

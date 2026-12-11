@@ -157,6 +157,8 @@ export function usePdfDocumentLifecycle({
     ? loadedPageCount.count : 0;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const annotationColorsRef = useRef(annotationColors);
+  annotationColorsRef.current = annotationColors;
   const pageCountRef = useRef(0);
   pageCountRef.current = pageCount;
   useEffect(() => {
@@ -219,7 +221,9 @@ export function usePdfDocumentLifecycle({
 
   useEffect(() => {
     setZoomLabel((current) =>
-      current === 'Fit Width' || current === '适合宽度' ? l('适合宽度', 'Fit width') : current,
+      current === 'Fit Width' || current === 'Fit width' || current === '适合宽度'
+        ? l('适合宽度', 'Fit width')
+        : current,
     );
   }, [l]);
 
@@ -300,14 +304,22 @@ export function usePdfDocumentLifecycle({
     restoredScrollKeyRef.current = '';
     setNumberStateIfChanged(setCurrentPage, initialPage);
     setStringStateIfChanged(setZoomLabel, '100%');
-    setDocumentError('');
+    setDocumentErrorSnapshot(null);
     viewerApiRef.current.clearSelectionCommitTimer?.();
     viewerApiRef.current.clearPendingBlockSelect?.();
-  }, [documentInit]);
+  }, [
+    currentPageRef,
+    documentInit,
+    lastPageSyncTokenRef,
+    restoredScrollKeyRef,
+    setCurrentPage,
+    viewerApiRef,
+  ]);
 
   useEffect(() => {
     const container = containerRef.current;
     const viewer = viewerRef.current;
+    const resetPageThumbnails = viewerApiRef.current.resetPageThumbnails;
 
     if (!container || !viewer || !documentInit) {
       if (!documentInit) {
@@ -379,7 +391,10 @@ export function usePdfDocumentLifecycle({
               container, isActive: () => activeRef.current,
             });
           }
-          applyPdfAnnotationToolColors(annotationEditorUiManagerRef.current, annotationColors);
+          applyPdfAnnotationToolColors(
+            annotationEditorUiManagerRef.current,
+            annotationColorsRef.current,
+          );
 
           pdfViewer.annotationEditorMode = {
             mode: activeRef.current ? resolveToolMode(editorToolRef.current) : AnnotationEditorType.NONE,
@@ -525,7 +540,7 @@ export function usePdfDocumentLifecycle({
       detachPdfViewerDocument(pdfViewerToDetach, linkService);
       pdfDocumentRef.current = null;
       pdfViewerRef.current = null;
-      viewerApiRef.current.resetPageThumbnails?.();
+      resetPageThumbnails?.();
       viewer.textContent = '';
 
       const loadingTaskToDestroy = loadingTaskRef.current;
@@ -539,7 +554,20 @@ export function usePdfDocumentLifecycle({
 
       setLoading(false);
     };
-  }, [documentInit, retryRevision, sourceSignature]);
+  }, [
+    containerRef,
+    currentPageRef,
+    documentInit,
+    editorToolRef,
+    lRef,
+    retryRevision,
+    setCurrentPage,
+    setDocumentError,
+    setHasSelectedEditor,
+    sourceSignature,
+    viewerApiRef,
+    viewerRef,
+  ]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -568,7 +596,7 @@ export function usePdfDocumentLifecycle({
     return () => {
       container.removeEventListener('wheel', handleWheel);
     };
-  }, [active, documentInit]);
+  }, [active, containerRef, documentInit]);
 
   return {
     annotationEditorReadyRef,

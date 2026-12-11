@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, utimesSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, utimesSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
@@ -838,7 +838,7 @@ test('vault 导出按 noteId 跟随改名，回导后仍恢复双链关系', asy
   }
 });
 
-test('vault 双侧修改生成冲突副本且 DB 保持应用侧内容', async () => {
+test('vault 双侧修改生成剥离 id 的冲突副本、收敛原文件且连续同步 3 次不翻倍', async () => {
   const { dir, vaultDir, noteStore, vault } = setup();
   try {
     const note = noteStore.createNote({ title: '冲突', content: '初始' });
@@ -848,11 +848,28 @@ test('vault 双侧修改生成冲突副本且 DB 保持应用侧内容', async (
     writeFileSync(filePath, exported.replace('初始', '文件侧修改'));
     noteStore.updateNote({ id: note.id, patch: { content: '应用侧修改', contentText: '应用侧修改' } });
 
-    const stats = await vault.syncNow();
-    assert.equal(stats.conflicts, 1);
+    const stats1 = await vault.syncNow();
+    assert.equal(stats1.conflicts, 1);
     assert.equal(noteStore.getNote({ id: note.id }).contentText, '应用侧修改');
-    assert.ok(readdirSync(vaultDir).some((name) => name.startsWith('冲突--conflict-') && name.endsWith('.md')));
-    assert.match(readFileSync(filePath, 'utf8'), /文件侧修改/);
+    const conflictFiles1 = readdirSync(vaultDir).filter((name) => name.startsWith('冲突--conflict-') && name.endsWith('.md'));
+    assert.equal(conflictFiles1.length, 1);
+    const conflictRaw = readFileSync(path.join(vaultDir, conflictFiles1[0]), 'utf8');
+    const conflictParsed = decodeFrontmatter(conflictRaw);
+    assert.equal(conflictParsed.fields.id, undefined, '冲突副本必须剥离原 id');
+    assert.equal(conflictParsed.fields.conflictOf, note.id);
+    assert.match(conflictParsed.body, /文件侧修改/);
+    assert.match(readFileSync(filePath, 'utf8'), /应用侧修改/);
+
+    // 连续再同步 2 次（共 3 次）：不得再次产生冲突副本或导入冲突副本为新笔记。
+    const stats2 = await vault.syncNow();
+    const stats3 = await vault.syncNow();
+    assert.equal(stats2.conflicts, 0);
+    assert.equal(stats3.conflicts, 0);
+    assert.equal(stats2.created, 0);
+    assert.equal(stats3.created, 0);
+    const conflictFilesAfter = readdirSync(vaultDir).filter((name) => name.startsWith('冲突--conflict-') && name.endsWith('.md'));
+    assert.equal(conflictFilesAfter.length, 1);
+    assert.equal(noteStore.listAllNotes({ includeDeleted: false }).length, 1);
   } finally {
     noteStore.close();
     cleanupDir(dir);
@@ -1001,5 +1018,150 @@ test('MCP note writes export to the vault and vault edits import back', async ()
   } finally {
     noteStore.close();
     cleanupDir(dir);
+  }
+});
+
+test('A2: 未授权 Vault 目录被 notes_vault_update_settings 与 syncNow 拒绝', async () => {
+  const { createPathPolicy } = require('../electron/backend/pathPolicy.cjs');
+  const { createNoteCommands } = require('../electron/backend/noteCommands.cjs');
+  const dir = mkdtempSync(path.join(tmpdir(), 'paperquay-vault-auth-'));
+  const outsideVault = mkdtempSync(path.join(tmpdir(), 'paperquay-vault-unapproved-'));
+  const noteStore = createNoteStore({
+    dataDir: dir,
+    notesDatabasePath: path.join(dir, 'paperquay-notes.sqlite'),
+  });
+  const library = { settings: { notesVaultDir: '' }, papers: [] as any[] };
+  const store = {
+    load: () => library,
+    loadSettings: () => library.settings,
+    saveSettings: async (settings: any) => {
+      library.settings = { ...settings };
+    },
+  };
+  const pathPolicy = createPathPolicy({
+    appPaths: {
+      dataDir: dir,
+      configPath: path.join(dir, '.settings', 'paperquay.config.json'),
+      mineruCacheDir: path.join(dir, '.mineru-cache'),
+      remotePdfDownloadDir: path.join(dir, '.downloads', 'pdfs'),
+    },
+    store,
+    approvedReadPaths: new Set(),
+    approvedWritePaths: new Set(),
+  });
+  const vault = createNoteVault({ noteStore, store, pathPolicy } as any);
+  const commands = createNoteCommands({ noteStore, noteVault: vault, store, pathPolicy } as any);
+
+  try {
+    await assert.rejects(
+      () => commands.notes_vault_update_settings({ settings: { dir: outsideVault } }),
+      /未经授权/,
+    );
+    // 借 .pdf 后缀目录企图绕过附件同目录写例外也必须被拒绝。
+    const knownDir = mkdtempSync(path.join(tmpdir(), 'paperquay-vault-known-'));
+    try {
+      pathPolicy.approveReadPath(path.join(knownDir, 'paper.pdf'));
+      await assert.rejects(
+        () => commands.notes_vault_update_settings({ settings: { dir: path.join(knownDir, 'evil.pdf') } }),
+        /未经授权/,
+      );
+    } finally {
+      cleanupDir(knownDir);
+    }
+    assert.equal(library.settings.notesVaultDir, '');
+
+    pathPolicy.approveWritePath(outsideVault);
+    const saved = await commands.notes_vault_update_settings({ settings: { dir: outsideVault } });
+    assert.equal(saved.dir, outsideVault);
+    const stats = await vault.syncNow();
+    assert.equal(stats.cancelled, false);
+  } finally {
+    noteStore.close();
+    cleanupDir(dir);
+    cleanupDir(outsideVault);
+  }
+});
+
+test('A2: 清单含路径穿越条目 ../../outside.md 时被拦截且外部文件完好', async () => {
+  const { dir, vaultDir, noteStore, vault } = setup();
+  const outsideFile = path.join(dir, 'outside-victim.md');
+  writeFileSync(outsideFile, 'DO NOT DELETE', 'utf8');
+  try {
+    const note = noteStore.createNote({ title: '正常笔记', content: '内容' });
+    await vault.syncNow();
+
+    const manifestPath = path.join(vaultDir, '.paperquay-vault.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    // 1. 阶段 3 删除清理注入路径穿越。
+    manifest.files['ghost-deleted-note'] = '../outside-victim.md';
+    // 2. 阶段 2 重命名清理注入路径穿越。
+    manifest.files[note.id] = '../outside-victim.md';
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
+    noteStore.updateNote({ id: note.id, patch: { title: '重命名后笔记' } });
+    await vault.syncNow({ confirmRemoval: true });
+
+    assert.equal(existsSync(outsideFile), true, '外部文件绝不可被 manifest 路径穿越删除');
+    assert.equal(readFileSync(outsideFile, 'utf8'), 'DO NOT DELETE');
+  } finally {
+    noteStore.close();
+    cleanupDir(dir);
+  }
+});
+
+test('A2: 后台同步执行中途并发触发手动 syncNow 严格串行化且不产生重复笔记', async () => {
+  const { dir, vaultDir, noteStore, vault } = setup();
+  try {
+    await vault.syncNow();
+    for (let i = 0; i < 40; i += 1) {
+      writeFileSync(path.join(vaultDir, `外部新建-${String(i).padStart(2, '0')}.md`), `正文 ${i}\n`, 'utf8');
+    }
+
+    const bgPromise = vault.syncNow({ background: true });
+    // 推进若干事件循环切片，确保后台同步真正进入 Stage 1 并已导入部分无 id 文件后再触发手动同步。
+    for (let tick = 0; tick < 5; tick += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const manualPromise = vault.syncNow();
+    const [bgStats, manualStats] = await Promise.all([bgPromise, manualPromise]);
+
+    assert.equal(bgStats.cancelled, false);
+    assert.equal(manualStats.cancelled, false);
+    assert.equal(bgStats.created + manualStats.created, 40);
+    assert.equal(noteStore.listAllNotes({ includeDeleted: false }).length, 40);
+  } finally {
+    noteStore.close();
+    cleanupDir(dir);
+  }
+});
+
+test('A2: 阶段 1 扫描与阶段 2 导出均拒绝通过 junction/符号链接逃逸 vaultDir', async (t) => {
+  const { dir, vaultDir, noteStore, vault } = setup();
+  const outsideDir = mkdtempSync(path.join(tmpdir(), 'paperquay-vault-outside-'));
+  const outsideSecret = path.join(outsideDir, '逃逸目标.md');
+  writeFileSync(outsideSecret, 'OUTSIDE_INTACT', 'utf8');
+  try {
+    mkdirSync(vaultDir, { recursive: true });
+    const linkDir = path.join(vaultDir, '链接目录');
+    try {
+      symlinkSync(outsideDir, linkDir, 'junction');
+    } catch (error: any) {
+      t.skip(`junction unavailable: ${error?.message ?? error}`);
+      return;
+    }
+
+    // 在应用内创建同名文件夹及同名笔记，尝试让 Stage 2 写入链接目录/逃逸目标.md。
+    const folder = noteStore.createFolder({ name: '链接目录' });
+    noteStore.createNote({ title: '逃逸目标', content: 'OVERWRITE_ATTEMPT', folderId: folder.id });
+
+    await vault.syncNow();
+
+    // 外部文件既不得被导入为笔记，也不得被 Stage 2 覆盖。
+    assert.equal(readFileSync(outsideSecret, 'utf8'), 'OUTSIDE_INTACT');
+    assert.equal(noteStore.listAllNotes({ includeDeleted: false }).length, 1);
+  } finally {
+    noteStore.close();
+    cleanupDir(dir);
+    cleanupDir(outsideDir);
   }
 });

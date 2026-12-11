@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createNote as createStoredNote,
   deleteNote as deleteStoredNote,
@@ -53,6 +53,7 @@ import {
 import type { DistillPreviewState } from '../../notes/noteDistillPreview';
 import { getPdfBlockCropDataUrl } from '../../pdf/pdfBlockCrop';
 import { isValidBBox } from '../../../utils/bbox';
+import { isSamePaperId } from '../../../shared/paperIdentity.cjs';
 import { loadQaModelPreset } from '../../../services/modelPresets';
 import { resolveNoteDistillOutputLanguage } from '../readerShared';
 import { buildQaNoteAppendPatch, buildQaNoteContent } from '../readerQaNote';
@@ -83,6 +84,44 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
   const notesReloadGenerationRef = useRef(0);
   // Synchronous lock also covers StrictMode effects and clicks before React rerenders.
   const distillOperationRef = useRef<symbol | null>(null);
+  const distillCommittingRef = useRef(false);
+  const distillAbortControllerRef = useRef<AbortController | null>(null);
+  const distillPreviewRef = useRef<DistillPreviewState | null>(distillPreview);
+  distillPreviewRef.current = distillPreview;
+  const mountedRef = useRef(true);
+  const [distillCommitting, setDistillCommitting] = useState(false);
+
+  const abortActiveDistill = useCallback(() => {
+    const controller = distillAbortControllerRef.current;
+    if (controller) {
+      distillAbortControllerRef.current = null;
+      controller.abort();
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      queueMicrotask(() => {
+        if (!mountedRef.current) {
+          distillOperationRef.current = null;
+          abortActiveDistill();
+        }
+      });
+    };
+  }, [abortActiveDistill]);
+
+  const handlePatchDistillPreview = useCallback((patch: Partial<DistillPreviewState>) => {
+    if (distillPreviewRef.current) {
+      distillPreviewRef.current = { ...distillPreviewRef.current, ...patch };
+    }
+    setDistillPreview((current) => {
+      const next = current ? { ...current, ...patch } : current;
+      distillPreviewRef.current = next;
+      return next;
+    });
+  }, [setDistillPreview]);
 
   const reloadNotes = useCallback(async () => {
       const generation = notesReloadGenerationRef.current + 1;
@@ -121,18 +160,18 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       } finally {
         if (notesReloadGenerationRef.current === generation) setNotesLoading(false);
       }
-    }, [setActiveNoteId, setNotes, setNotesError, setNotesLoading]);
+    }, [lRef, setActiveNoteId, setNotes, setNotesError, setNotesLoading, setReaderNoteExternalUpdate]);
   const handleSelectNote = useCallback((note: Note) => {
       setActiveNoteId(note.id);
       setAssistantActivePanel('notes');
-    }, []);
+    }, [setActiveNoteId, setAssistantActivePanel]);
   const handleJumpToNote = useCallback((note: Note) => {
       setActiveNoteId(note.id);
       setSelectedAnnotationId(null);
       setWorkspaceStage('reading');
       setAssistantActivePanel('notes');
 
-      if (note.paperId && note.paperId !== currentDocument.workspaceId) {
+      if (note.paperId && !isSamePaperId(note.paperId, currentDocument.workspaceId)) {
         setStatusMessage(lRef.current('该笔记属于其他文献，请先打开对应文献', 'This note belongs to another paper. Open that paper first.'));
         return;
       }
@@ -152,7 +191,17 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           `Located note: ${noteDisplayTitle(note.title, lRef.current)}`,
         ),
       );
-    }, [currentDocument.workspaceId, setActiveNoteId, setAssistantActivePanel]);
+    }, [
+      currentDocument.workspaceId,
+      lRef,
+      setActiveNoteId,
+      setActivePdfHighlight,
+      setAssistantActivePanel,
+      setPdfHighlightSignal,
+      setSelectedAnnotationId,
+      setStatusMessage,
+      setWorkspaceStage,
+    ]);
   const applyNoteAnchorJump = useCallback((detail: JumpToNoteAnchorEventDetail) => {
       const agentRagJump = detail.jumpSource === 'agent-rag';
       const label = detail.anchorLabel
@@ -220,12 +269,28 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         ),
       );
       return true;
-    }, [activateBlock, flatBlocks, pdfPageCount, restoringDocumentBlocks, setActiveNoteId, setAssistantActivePanel]);
+    }, [
+      activateBlock,
+      flatBlocks,
+      lRef,
+      pdfPageCount,
+      restoringDocumentBlocks,
+      setActiveBlockId,
+      setActiveNoteId,
+      setActivePdfHighlight,
+      setAssistantActivePanel,
+      setHoveredBlockId,
+      setPdfHighlightSignal,
+      setPendingBlockAnchorJump,
+      setSelectedAnnotationId,
+      setStatusMessage,
+      setWorkspaceStage,
+    ]);
   const handleJumpToNoteAnchor = useCallback((note: Note, anchor: NoteAnchor) => {
       const targetWorkspaceId = resolveNoteAnchorWorkspaceId(note, anchor);
       const detail = buildNoteAnchorJumpDetail(note, anchor);
 
-      if (targetWorkspaceId && targetWorkspaceId !== currentDocument.workspaceId) {
+      if (targetWorkspaceId && !isSamePaperId(targetWorkspaceId, currentDocument.workspaceId)) {
         setActiveNoteId(note.id);
         setAssistantActivePanel('notes');
         emitJumpToNoteAnchor(detail);
@@ -265,7 +330,18 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           setNotesSaving(false);
         }
       },
-      [currentDocument.workspaceId, readerNoteEditorSourceId],
+      [
+        currentDocument.workspaceId,
+        lRef,
+        readerNoteEditorSourceId,
+        setActiveNoteId,
+        setAssistantActivePanel,
+        setNotes,
+        setNotesError,
+        setNotesSaving,
+        setReaderNoteExternalUpdate,
+        setStatusMessage,
+      ],
     );
   const handleCreateStandaloneNote = useCallback(() => {
       void handleCreateNote({
@@ -276,7 +352,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         tags: [],
         color: '#f3f4f6',
       });
-    }, [currentDocument.workspaceId, handleCreateNote]);
+    }, [currentDocument.workspaceId, handleCreateNote, lRef]);
   const handleUpdateNote = useCallback(async (
       noteId: string,
       patch: UpdateNoteRequest,
@@ -309,7 +385,15 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         setNotesSaving(false);
       }
       return savedNote;
-    }, [readerNoteEditorSourceId]);
+    }, [
+      lRef,
+      readerNoteEditorSourceId,
+      setNotes,
+      setNotesError,
+      setNotesSaving,
+      setReaderNoteExternalUpdate,
+      setStatusMessage,
+    ]);
   const handleAddSelectionToNote = useCallback(async (excerptOverride?: SelectedExcerpt) => {
       const excerpt = excerptOverride ?? selectedExcerpt;
 
@@ -346,10 +430,13 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       currentDocument.title,
       currentDocument.workspaceId,
       handleCreateNote,
+      lRef,
       notes,
       selectedExcerpt,
       setActiveNoteId,
       setAssistantActivePanel,
+      setPendingNoteAnchorInsert,
+      setStatusMessage,
     ]);
   const activeExcerptCard = (() => {
       const target = resolveReaderNoteAnchorTarget(notes, activeNoteId);
@@ -382,14 +469,15 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       }
     }, [
       activeNoteId,
-      currentDocument.title,
-      currentDocument.workspaceId,
-      handleCreateNote,
-      handleUpdateNote,
+      distillPreview,
+      lRef,
       notes,
       selectedExcerpt,
       selectionDistilling,
-      distillPreview,
+      setDistillPreview,
+      setDistillPreviewAppendTarget,
+      setDistillVisionAvailable,
+      setStatusMessage,
     ]);
   const distillPreviewBlock = useMemo(
       (): PositionedMineruBlock | null => {
@@ -426,7 +514,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
             .map((block) => block.blockId)
         : []
     ), [blockById, distillPreview, distillVisionAvailable, pdfSource]);
-  const generateDistillDraft = useCallback((preview: DistillPreviewState) => {
+  const generateDistillDraft = useCallback((preview: DistillPreviewState, signal?: AbortSignal) => {
       const anchor = createNoteAnchorFromSelection(
         getDistillPreviewSource(preview),
         currentDocument.workspaceId,
@@ -443,78 +531,91 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         paperTitle: currentDocument.title,
         pageLabel: anchor.label,
         outputLanguage: resolveNoteDistillOutputLanguage(settings),
-      });
+      }, signal);
     }, [currentDocument.title, currentDocument.workspaceId, distillPreviewAppendTarget, settings]);
   const handleGenerateDistillPreview = useCallback(async () => {
-      if (!distillPreview || !distillPreview.sourceText.trim() || distillOperationRef.current) return;
+      const latestPreview = distillPreviewRef.current;
+      if (!latestPreview || !latestPreview.sourceText.trim() || distillOperationRef.current) return;
       const operation = Symbol('distill');
+      const controller = new AbortController();
       distillOperationRef.current = operation;
+      abortActiveDistill();
+      distillAbortControllerRef.current = controller;
       setSelectionDistilling(true);
-      setDistillPreview(markDistillPreviewProcessing(distillPreview));
+      setDistillPreview((current) => (current ? markDistillPreviewProcessing(current) : current));
       try {
-        const distilled = await generateDistillDraft(distillPreview);
-        if (distillOperationRef.current !== operation) return;
+        const distilled = await generateDistillDraft(latestPreview, controller.signal);
+        if (distillOperationRef.current !== operation || controller.signal.aborted) return;
         setDistillPreview((current) =>
-          current?.selectedExcerpt === distillPreview.selectedExcerpt
+          current?.selectedExcerpt === latestPreview.selectedExcerpt
             ? markDistillPreviewReady(current, {
                 ...distilled,
-                sourceText: distillPreview.sourceText,
+                sourceText: current.sourceText,
                 aiEnhanced: current.aiEnhanced,
               })
             : current,
         );
       } catch (error) {
-        if (distillOperationRef.current !== operation) return;
+        if (distillOperationRef.current !== operation || controller.signal.aborted) return;
         // 提炼错误已带稳定码，界面只显示双语映射，不回显后端原始 message。
         setStatusMessage(noteErrorMessage(error, lRef.current));
         setDistillPreview((current) => (current ? { ...current, phase: 'editing' } : current));
       } finally {
+        if (distillAbortControllerRef.current === controller) {
+          distillAbortControllerRef.current = null;
+        }
         if (distillOperationRef.current === operation) {
           distillOperationRef.current = null;
           setSelectionDistilling(false);
         }
       }
-    }, [distillPreview, generateDistillDraft, lRef, setDistillPreview, setSelectionDistilling, setStatusMessage]);
+    }, [abortActiveDistill, generateDistillDraft, lRef, setDistillPreview, setSelectionDistilling, setStatusMessage]);
   const handleReidentifyDistillPreview = useCallback(async (blockId?: string) => {
-      if (!distillPreview || !pdfSource || distillOperationRef.current) return;
+      const latestPreview = distillPreviewRef.current;
+      if (!latestPreview || !pdfSource || distillOperationRef.current) return;
       const structuredBlock = blockId
-        ? distillPreview.selectedExcerpt.structuredBlocks?.find((block) => block.blockId === blockId)
+        ? latestPreview.selectedExcerpt.structuredBlocks?.find((block) => block.blockId === blockId)
         : undefined;
       const targetBlock = blockId ? blockById.get(blockId) : distillPreviewBlock;
       if (!targetBlock || (blockId
-        ? !reidentifiableDistillBlockIds.includes(blockId) || !distillPreview.activeBlockIds.includes(blockId)
+        ? !reidentifiableDistillBlockIds.includes(blockId) || !latestPreview.activeBlockIds.includes(blockId)
         : !canReidentifyDistillPreview)) return;
       const operation = Symbol('reidentify');
       distillOperationRef.current = operation;
+      abortActiveDistill();
       setSelectionDistilling(true);
       setDistillVisionBusy(true);
-      setDistillPreview({ ...distillPreview, phase: 'processing', blockReidentifyingId: blockId ?? null });
+      setDistillPreview((current) => (current
+        ? { ...current, phase: 'processing', blockReidentifyingId: blockId ?? null }
+        : current));
       try {
         const imageDataUrl = await getPdfBlockCropDataUrl(pdfSource, targetBlock, { mode: 'ai' });
         if (!imageDataUrl) throw new Error('无法生成选区 PDF 切片。');
+        const currentPreview = distillPreviewRef.current ?? latestPreview;
         const result = await reidentifyExcerptImage({
           text: structuredBlock
-            ? distillPreview.blockSourceOverrides[structuredBlock.blockId] ?? structuredBlock.text
-            : distillPreview.sourceText,
+            ? currentPreview.blockSourceOverrides[structuredBlock.blockId] ?? structuredBlock.text
+            : currentPreview.sourceText,
           imageDataUrl,
         });
         if (!result.reparsedText.trim()) throw new Error('视觉模型未返回可用的重识别内容。');
         if (distillOperationRef.current !== operation) return;
-        const sourceBlockId = structuredBlock?.blockId
-          ?? distillPreview.selectedExcerpt.structuredBlocks?.[0]?.blockId;
-        const next = sourceBlockId
-          ? updateDistillPreviewBlocks(distillPreview, {
-              blockSourceOverrides: { ...distillPreview.blockSourceOverrides, [sourceBlockId]: result.reparsedText },
-            })
-          : { ...distillPreview, phase: 'editing' as const, sourceText: result.reparsedText };
-        setDistillPreview((current) => (current
-          ? {
-              ...next,
-              reidentifyRequested: true,
-              aiEnhanced: true,
-              fallbackNotice: null,
-            }
-          : current));
+        setDistillPreview((current) => {
+          if (!current) return current;
+          const sourceBlockId = structuredBlock?.blockId
+            ?? current.selectedExcerpt.structuredBlocks?.[0]?.blockId;
+          const next = sourceBlockId
+            ? updateDistillPreviewBlocks(current, {
+                blockSourceOverrides: { ...current.blockSourceOverrides, [sourceBlockId]: result.reparsedText },
+              })
+            : { ...current, phase: 'editing' as const, sourceText: result.reparsedText };
+          return {
+            ...next,
+            reidentifyRequested: true,
+            aiEnhanced: true,
+            fallbackNotice: null,
+          };
+        });
         setStatusMessage(lRef.current('已完成重识别，请生成提炼稿预览', 'Re-recognition finished. Generate the draft preview.'));
       } catch (error) {
         if (distillOperationRef.current !== operation) return;
@@ -529,23 +630,31 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
               fallbackNotice,
             }
           : current));
+        const fallbackPreview = distillPreviewRef.current ?? latestPreview;
+        const controller = new AbortController();
+        abortActiveDistill();
+        distillAbortControllerRef.current = controller;
         try {
-          const fallback = await generateDistillDraft(distillPreview);
-          if (distillOperationRef.current !== operation) return;
+          const fallback = await generateDistillDraft(fallbackPreview, controller.signal);
+          if (distillOperationRef.current !== operation || controller.signal.aborted) return;
           setDistillPreview((current) =>
             current
               ? markDistillPreviewReady(current, {
                   ...fallback,
-                  sourceText: distillPreview.sourceText,
-                  aiEnhanced: distillPreview.aiEnhanced,
+                  sourceText: current.sourceText,
+                  aiEnhanced: current.aiEnhanced,
                   fallbackNotice,
                 })
               : current,
           );
         } catch (fallbackError) {
-          if (distillOperationRef.current !== operation) return;
+          if (distillOperationRef.current !== operation || controller.signal.aborted) return;
           setStatusMessage(noteErrorMessage(fallbackError, lRef.current));
           setDistillPreview((current) => (current ? { ...current, phase: 'editing' } : current));
+        } finally {
+          if (distillAbortControllerRef.current === controller) {
+            distillAbortControllerRef.current = null;
+          }
         }
       } finally {
         if (distillOperationRef.current === operation) {
@@ -556,9 +665,9 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         }
       }
     }, [
+      abortActiveDistill,
       canReidentifyDistillPreview,
       blockById,
-      distillPreview,
       distillPreviewBlock,
       pdfSource,
       generateDistillDraft,
@@ -570,9 +679,10 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       setStatusMessage,
     ]);
   const commitDistillPreview = useCallback(async () => {
-      if (!distillPreview || distillOperationRef.current || !distillPreview.distilledText.trim()) return;
+      const latestPreview = distillPreviewRef.current;
+      if (!latestPreview || distillOperationRef.current || distillCommittingRef.current || !latestPreview.distilledText.trim()) return;
       const committed = buildDistillPreviewCommit({
-        state: distillPreview,
+        state: latestPreview,
         paperId: currentDocument.workspaceId,
         sourceTitle: currentDocument.title,
         appendTarget: distillPreviewAppendTarget,
@@ -580,28 +690,43 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       });
       if (!committed) return;
 
-      if (committed.kind === 'append') {
-        const updated = await handleUpdateNote(committed.noteId, committed.patch);
-        if (!updated) return;
-        setStatusMessage(lRef.current('已追加提炼到当前摘录卡', 'Appended the distilled excerpt to the current card'));
-      } else {
-        const created = await handleCreateNote(committed.request);
-        if (!created) return;
-        setStatusMessage(lRef.current('已生成提炼式摘录卡', 'Created a distilled excerpt card'));
+      const operation = Symbol('commit-distill');
+      distillOperationRef.current = operation;
+      distillCommittingRef.current = true;
+      setDistillCommitting(true);
+
+      try {
+        if (committed.kind === 'append') {
+          const updated = await handleUpdateNote(committed.noteId, committed.patch);
+          if (!updated) return;
+          setStatusMessage(lRef.current('已追加提炼到当前摘录卡', 'Appended the distilled excerpt to the current card'));
+        } else {
+          const created = await handleCreateNote(committed.request);
+          if (!created) return;
+          setStatusMessage(lRef.current('已生成提炼式摘录卡', 'Created a distilled excerpt card'));
+        }
+        setDistillPreview((current) => (current ? confirmDistillPreview(current) : current));
+        setDistillPreview(null);
+        setDistillPreviewAppendTarget(null);
+      } finally {
+        if (distillOperationRef.current === operation) {
+          distillOperationRef.current = null;
+        }
+        distillCommittingRef.current = false;
+        setDistillCommitting(false);
       }
-      setDistillPreview((current) => (current ? confirmDistillPreview(current) : current));
-      setDistillPreview(null);
-      setDistillPreviewAppendTarget(null);
-    }, [currentDocument.title, currentDocument.workspaceId, distillPreview, distillPreviewAppendTarget, handleCreateNote, handleUpdateNote, locale, lRef, setDistillPreview, setDistillPreviewAppendTarget, setStatusMessage]);
+    }, [currentDocument.title, currentDocument.workspaceId, distillPreviewAppendTarget, handleCreateNote, handleUpdateNote, locale, lRef, setDistillPreview, setDistillPreviewAppendTarget, setStatusMessage]);
   const handleCancelDistillPreview = useCallback(() => {
+      if (distillCommittingRef.current) return;
       distillOperationRef.current = null;
+      abortActiveDistill();
       setSelectionDistilling(false);
       setDistillVisionBusy(false);
       setDistillPreview((current) => (current ? cancelDistillPreview(current) : current));
       setDistillPreview(null);
       setDistillPreviewAppendTarget(null);
       setStatusMessage(lRef.current('已取消提炼，未写入笔记', 'Distillation cancelled; no note was written'));
-    }, [lRef, setDistillPreview, setDistillPreviewAppendTarget, setDistillVisionBusy, setSelectionDistilling, setStatusMessage]);
+    }, [abortActiveDistill, lRef, setDistillPreview, setDistillPreviewAppendTarget, setDistillVisionBusy, setSelectionDistilling, setStatusMessage]);
   const handleAddBlockToNote = useCallback(
       (block: PositionedMineruBlock, selection: TextSelectionPayload) => {
         const normalizedText = normalizeStructuredSelectedText(selection.text || selection.image?.caption || selection.image?.alt || '');
@@ -644,13 +769,13 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         resetSelectedExcerptTranslationState();
         void handleAddSelectionToNote(nextExcerpt);
       },
-      [handleAddSelectionToNote, resetSelectedExcerptTranslationState],
+      [handleAddSelectionToNote, lRef, resetSelectedExcerptTranslationState, setSelectedExcerpt, setStatusMessage],
     );
   const handlePendingNoteAnchorInsertHandled = useCallback((requestId: string) => {
       setPendingNoteAnchorInsert((current) =>
         current?.requestId === requestId ? null : current,
       );
-    }, []);
+    }, [setPendingNoteAnchorInsert]);
   const handleDeleteNote = useCallback(async (noteId: string) => {
       setNotesSaving(true);
       setNotesError('');
@@ -673,7 +798,16 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       } finally {
         setNotesSaving(false);
       }
-    }, [readerNoteEditorSourceId]);
+    }, [
+      lRef,
+      readerNoteEditorSourceId,
+      setActiveNoteId,
+      setNotes,
+      setNotesError,
+      setNotesSaving,
+      setReaderNoteExternalUpdate,
+      setStatusMessage,
+    ]);
   const handleReaderNoteExternalUpdateApply = useCallback((note: Note) => {
       setReaderNoteExternalUpdate((current) => (current?.id === note.id ? null : current));
       setNotes((current) => {
@@ -685,7 +819,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         return sortReaderNotes(nextNotes);
       });
       setActiveNoteId((current) => current ?? note.id);
-    }, [setActiveNoteId, setNotes]);
+    }, [setActiveNoteId, setNotes, setReaderNoteExternalUpdate]);
   const findQaSessionForNote = useCallback(
       (predicate: (item: NonNullable<typeof activeQaSession>) => boolean) => {
         const candidates = [
@@ -752,7 +886,9 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         currentDocument.title,
         findQaSessionForNote,
         handleCreateNote,
+        lRef,
         selectedQaSessionId,
+        setStatusMessage,
       ],
     );
   const handleAppendAssistantMessageToNote = useCallback(
@@ -813,9 +949,11 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         findQaSessionForNote,
         handleSaveAssistantMessageAsNote,
         handleUpdateNote,
+        lRef,
         notes,
         setActiveNoteId,
         setAssistantActivePanel,
+        setStatusMessage,
       ],
     );
   const handleSaveSessionAsNote = useCallback(
@@ -856,47 +994,49 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
         currentDocument.workspaceId,
         findQaSessionForNote,
         handleCreateNote,
+        lRef,
         locale,
+        setStatusMessage,
       ],
     );
-  const effect_247 = useCallback(() => {
-    if (currentDocument.source !== 'zotero-local' || !currentDocument.itemKey.trim()) {
-      setZoteroRelatedNotes([]);
-      setZoteroRelatedNotesLoading(false);
-      setZoteroRelatedNotesError('');
+  useEffect(() => {
+    if (currentDocument.source !== 'zotero-local' || !(currentDocument.itemKey ?? '').trim()) {
+      setZoteroRelatedNotes?.([]);
+      setZoteroRelatedNotesLoading?.(false);
+      setZoteroRelatedNotesError?.('');
       return;
     }
 
-    if (!zoteroLocalDataDir.trim()) {
-      setZoteroRelatedNotes([]);
-      setZoteroRelatedNotesLoading(false);
-      setZoteroRelatedNotesError('');
+    if (!(zoteroLocalDataDir ?? '').trim()) {
+      setZoteroRelatedNotes?.([]);
+      setZoteroRelatedNotesLoading?.(false);
+      setZoteroRelatedNotesError?.('');
       return;
     }
 
     let cancelled = false;
 
-    setZoteroRelatedNotesLoading(true);
-    setZoteroRelatedNotesError('');
+    setZoteroRelatedNotesLoading?.(true);
+    setZoteroRelatedNotesError?.('');
 
     void listLocalZoteroRelatedNotes({
       dataDir: zoteroLocalDataDir.trim(),
       itemKey: currentDocument.itemKey,
     })
-      .then((notes) => {
+      .then((nextNotes) => {
         if (cancelled) {
           return;
         }
 
-        setZoteroRelatedNotes(notes);
+        setZoteroRelatedNotes?.(nextNotes);
       })
       .catch((nextError) => {
         if (cancelled) {
           return;
         }
 
-        setZoteroRelatedNotes([]);
-        setZoteroRelatedNotesError(
+        setZoteroRelatedNotes?.([]);
+        setZoteroRelatedNotesError?.(
           nextError instanceof Error
             ? nextError.message
             : lRef.current('加载 Zotero 关联笔记失败', 'Failed to load Zotero related notes'),
@@ -907,17 +1047,31 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
           return;
         }
 
-        setZoteroRelatedNotesLoading(false);
+        setZoteroRelatedNotesLoading?.(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [currentDocument.itemKey, currentDocument.source, zoteroLocalDataDir]);
-  const effect_248 = useCallback(() => {
+  }, [
+    currentDocument.itemKey,
+    currentDocument.source,
+    lRef,
+    setZoteroRelatedNotes,
+    setZoteroRelatedNotesError,
+    setZoteroRelatedNotesLoading,
+    zoteroLocalDataDir,
+  ]);
+  useEffect(() => {
+    if (typeof setNotesLoading !== 'function') {
+      return;
+    }
     void reloadNotes();
-  }, [reloadNotes]);
-  const effect_249 = useCallback(() => {
+  }, [reloadNotes, setNotesLoading]);
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
     const handleNoteChanged = (event: Event) => {
       const detail = (event as CustomEvent<NoteChangedEventDetail>).detail;
       if (!detail?.noteId) return;
@@ -963,8 +1117,15 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
 
     window.addEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
     return () => window.removeEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
-  }, [activeNoteId, readerNoteEditorSourceId, reloadNotes, setActiveNoteId, setNotes]);
-  const effect_250 = useCallback(() => {
+  }, [
+    activeNoteId,
+    readerNoteEditorSourceId,
+    reloadNotes,
+    setActiveNoteId,
+    setNotes,
+    setReaderNoteExternalUpdate,
+  ]);
+  useEffect(() => {
     if (!pendingNoteAnchorJump) {
       return;
     }
@@ -976,7 +1137,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       ''
     ).trim();
 
-    if (targetWorkspaceId && targetWorkspaceId !== currentDocument.workspaceId) {
+    if (targetWorkspaceId && !isSamePaperId(targetWorkspaceId, currentDocument.workspaceId)) {
       return;
     }
 
@@ -996,13 +1157,15 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
   }, [
     applyNoteAnchorJump,
     currentDocument.workspaceId,
+    lRef,
     onPendingNoteAnchorJumpHandled,
     pdfDocumentError,
     pdfOpenFailed,
     pdfSource,
     pendingNoteAnchorJump,
+    setStatusMessage,
   ]);
-  const effect_251 = useCallback(() => {
+  useEffect(() => {
     if (!pendingBlockAnchorJump || flatBlocks.length === 0) {
       return;
     }
@@ -1017,7 +1180,7 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
     pendingBlockAnchorJump,
   ]);
 
-  return { activeExcerptCard, applyNoteAnchorJump, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, distillPreviewBlock, effect_247, effect_248, effect_249, effect_250, effect_251, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleCreateNote, handleCreateStandaloneNote, handleDeleteNote, handleDistillSelectionToNote, handleGenerateDistillPreview, handleJumpToNote, handleJumpToNoteAnchor, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote, reloadNotes };
+  return { activeExcerptCard, applyNoteAnchorJump, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, distillCommitting, distillPreviewBlock, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleCreateNote, handleCreateStandaloneNote, handleDeleteNote, handleDistillSelectionToNote, handleGenerateDistillPreview, handleJumpToNote, handleJumpToNoteAnchor, handlePatchDistillPreview, handlePendingNoteAnchorInsertHandled, handleReaderNoteExternalUpdateApply, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote, handleSelectNote, handleUpdateNote, reloadNotes };
 }
 
 export type ReaderNotesApi = ReturnType<typeof useReaderNotes>;

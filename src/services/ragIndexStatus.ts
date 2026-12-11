@@ -125,7 +125,13 @@ export interface RagIndexOverview {
   excluded: number;
 }
 
-export type RagBatchMode = 'missing' | 'failed' | 'stale' | 'rebuild' | 'all-legacy';
+export type RagBatchMode =
+  | 'missing'
+  | 'failed'
+  | 'stale'
+  | 'parse-updated'
+  | 'rebuild'
+  | 'all-legacy';
 
 /** 文献库批量栏发起的 RAG 索引请求。 */
 export interface RagBatchRequest {
@@ -148,9 +154,17 @@ export interface RagBatchSkipped {
   other: number;
 }
 
+export interface RagParseUpdatedDetails {
+  checkedReady: number;
+  affectedCount: number;
+  pdfjsRepairedCount: number;
+  parseEditedCount: number;
+}
+
 export interface RagBatchSelection {
   candidateIds: string[];
   skipped: RagBatchSkipped;
+  parseUpdated?: RagParseUpdatedDetails;
 }
 
 /**
@@ -185,7 +199,9 @@ export function selectRagBatchTargets(
           ? target.status === 'failed'
           : mode === 'stale'
             ? target.status === 'stale'
-            : target.status !== 'ready';
+            : mode === 'parse-updated'
+              ? target.status === 'ready' || target.status === 'stale'
+              : target.status !== 'ready';
 
     if (matches) {
       candidateIds.push(target.paperId);

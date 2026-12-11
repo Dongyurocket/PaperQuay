@@ -788,8 +788,10 @@ export interface OpenAICompatibleQaOptions {
     maxRounds?: number;
     maxToolCalls?: number;
     maxEvidenceTokens?: number;
+    supportsVision?: boolean;
     scopeMode?: ReaderQaScopeMode;
     currentDocumentKey?: string;
+    allowedPaperIds?: string[];
     scopePapers?: Array<Record<string, unknown>>;
     embedding?: Record<string, unknown>;
     seedCitations?: DocumentChatCitation[];

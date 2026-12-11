@@ -132,6 +132,12 @@ export function useReaderSettings({
     (zh, en) => pickLocaleText(settings.uiLanguage, zh, en),
     [settings.uiLanguage],
   );
+  const lRef = useRef(l);
+  lRef.current = l;
+  const setErrorRef = useRef(setError);
+  setErrorRef.current = setError;
+  const setStatusMessageRef = useRef(setStatusMessage);
+  setStatusMessageRef.current = setStatusMessage;
 
   const qaModelPresets = readerSecrets.qaModelPresets;
 
@@ -496,14 +502,14 @@ export function useReaderSettings({
           return;
         }
 
-        const message = l(
+        const message = lRef.current(
           `读取设置文件失败，已暂停写回以保护 API Key：${defaultPaths?.configPath ?? ''}（${error instanceof Error ? error.message : String(error)}）。修复或删除该文件后重启应用。`,
           `Failed to read the settings file. Writing is paused to protect API keys: ${defaultPaths?.configPath ?? ''} (${error instanceof Error ? error.message : String(error)}). Fix or remove the file, then restart the app.`,
         );
         console.error('Failed to read the app settings document.', error);
         setConfigLoadError(message);
-        setError(message);
-        setStatusMessage(message);
+        setErrorRef.current(message);
+        setStatusMessageRef.current(message);
         toast({ tone: 'error', message, duration: 0, key: 'reader-config-load-error' });
       } finally {
         if (!cancelled) {
@@ -541,6 +547,20 @@ export function useReaderSettings({
     const next = getAppSettingsSnapshot();
     if (!next) return;
 
+    if (persistedSettingsRef.current) {
+      const previousPersisted = persistedSettingsRef.current;
+      if (
+        !valuesEqual(previousPersisted.noteCitationStyle, next.settings.noteCitationStyle) ||
+        !valuesEqual(previousPersisted.uiLanguage, next.settings.uiLanguage)
+      ) {
+        persistedSettingsRef.current = {
+          ...previousPersisted,
+          noteCitationStyle: next.settings.noteCitationStyle,
+          uiLanguage: next.settings.uiLanguage,
+        };
+      }
+    }
+
     setSettings((current) => {
       if (
         valuesEqual(current.noteCitationStyle, next.settings.noteCitationStyle) &&
@@ -571,7 +591,9 @@ export function useReaderSettings({
 
     void patchAppSettingsAndSync(patch).then((result) => {
       if (result.ok) {
-        persistedSettingsRef.current = settings;
+        persistedSettingsRef.current = persistedSettingsRef.current
+          ? { ...persistedSettingsRef.current, ...patch }
+          : settings;
         return;
       }
 
@@ -591,7 +613,9 @@ export function useReaderSettings({
 
     void patchAppSettingsSecretsAndSync(patch).then((result) => {
       if (result.ok) {
-        persistedSecretsRef.current = readerSecrets;
+        persistedSecretsRef.current = persistedSecretsRef.current
+          ? { ...persistedSecretsRef.current, ...patch }
+          : readerSecrets;
         return;
       }
 

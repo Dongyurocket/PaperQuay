@@ -206,8 +206,6 @@ export function useNoteEditorDraftPersistence({
     writePendingDraft(payload, snapshot);
   }, [
     appliedUpdatedAtRef,
-    editorNoteIdRef,
-    editorSourceIdRef,
     lastSavedSignatureRef,
     loadedNoteIdRef,
     pendingAnchorsRef,

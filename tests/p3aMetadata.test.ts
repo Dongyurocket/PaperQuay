@@ -348,10 +348,12 @@ test('desktop and MCP metadata update allowlists share one field definition', ()
   // paperMetadataFields.cjs，MCP 也直接引用它。断言跟随实际依赖链。
   const desktopSource = readFileSync(path.resolve('electron/backend/libraryCommands.cjs'), 'utf8');
   const sharedDomainSource = readFileSync(path.resolve('electron/shared/libraryDomain.cjs'), 'utf8');
-  const mcpSource = readFileSync(path.resolve('electron/mcp/knowledgeMcpService.cjs'), 'utf8');
+  const mcpFacadeSource = readFileSync(path.resolve('electron/mcp/knowledgeMcpService.cjs'), 'utf8');
+  const mcpWriteSource = readFileSync(path.resolve('electron/mcp/domains/papersWrite.cjs'), 'utf8');
   assert.match(desktopSource, /applyPaperMetadataPatch/);
   assert.match(sharedDomainSource, /UPDATABLE_PAPER_FIELDS/);
-  assert.match(mcpSource, /UPDATABLE_PAPER_FIELDS/);
+  assert.match(mcpFacadeSource, /domains\/papersWrite\.cjs/);
+  assert.match(mcpWriteSource, /UPDATABLE_PAPER_FIELDS/);
   assert.deepEqual(UPDATABLE_PAPER_FIELDS, [
     'title', 'titleZh', 'year', 'publication', 'doi', 'url', 'abstractText', 'itemType',
     'publisher', 'institution', 'reportNumber', 'volume', 'issue', 'pages', 'isbn', 'issn',

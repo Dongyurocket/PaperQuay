@@ -115,7 +115,6 @@ async function assertMcpSqliteVec(context) {
   const { packageName, extensionFile } = sqliteVecPlatformPackage(context.electronPlatformName, context.arch);
 
   await assertFile(path.join(mcpDir, 'server.cjs'), 'PaperQuay MCP server');
-  await assertFile(path.join(mcpDir, 'sql-wasm.wasm'), 'PaperQuay MCP sql.js wasm');
   await assertFile(path.join(mcpDir, 'ragWorker.cjs'), 'PaperQuay MCP rag worker');
   await assertFile(path.join(mcpDir, 'node_modules', 'sqlite-vec', 'package.json'), 'sqlite-vec package');
   await assertFile(path.join(mcpDir, 'node_modules', packageName, extensionFile), 'sqlite-vec native extension');
@@ -156,26 +155,41 @@ async function assertPackagedRuntimeDependencies(context) {
     throw new Error(`Packaging dependency audit failed:\n${problems.join('\n')}`);
   }
 
-  // D8-4：不仅检查源码配置，还要在真实 asar/安装目录里确认每个运行时包存在。
+  // D8-4 / F5：不仅检查源码配置，还要在真实 asar/安装目录里确认每个运行时包存在。
+  // 当 asar 启用（或存在 app.asar）但无法读取/解析时，直接中止打包，不再静默回退到 resources/app。
   const resourcesDir = context.packager.getResourcesDir(context.appOutDir);
   const asarPath = path.join(resourcesDir, 'app.asar');
+  const asarConfig = context.packager?.config?.asar;
   let listing = null;
+  let asarExists = false;
   try {
     await fs.access(asarPath);
-    // @electron/asar 按路径缓存索引；同进程内重建 asar 后必须清缓存再读。
-    asar.uncacheAll();
-    listing = new Set(
-      asar.listPackage(asarPath, { isPack: false }).map((entry) => entry.split(path.sep).join('/').replace(/^\/+/, '')),
-    );
-  } catch (error) {
-    // 损坏的 app.asar 不应阻断打包，但必须留下可诊断的日志：直接静默回退会让
-    // 「依赖校验偶然改用 app/」难以排查。错误原文保留，便于定位是头部 pickle
-    // 损坏还是文件被占用。
-    console.warn(
-      `[afterPack] failed to read app.asar (${error?.name || 'Error'}: ${error?.message || error}); `
-        + 'falling back to resources/app for the runtime dependency audit.',
-    );
-    listing = null;
+    asarExists = true;
+  } catch (accessError) {
+    if (accessError?.code !== 'ENOENT') {
+      throw new Error(
+        `[afterPack] Failed to access app.asar (${accessError?.name || 'Error'}: ${accessError?.message || accessError}); aborting packaging.`,
+      );
+    }
+    if (asarConfig) {
+      throw new Error(
+        `[afterPack] app.asar is missing at ${asarPath} while build.asar is enabled; aborting packaging.`,
+      );
+    }
+  }
+
+  if (asarExists) {
+    try {
+      // @electron/asar 按路径缓存索引；同进程内重建 asar 后必须清缓存再读。
+      asar.uncacheAll();
+      listing = new Set(
+        asar.listPackage(asarPath, { isPack: false }).map((entry) => entry.split(path.sep).join('/').replace(/^\/+/, '')),
+      );
+    } catch (error) {
+      throw new Error(
+        `[afterPack] Failed to read app.asar (${error?.name || 'Error'}: ${error?.message || error}); aborting packaging instead of falling back to resources/app.`,
+      );
+    }
   }
 
   const missing = [];

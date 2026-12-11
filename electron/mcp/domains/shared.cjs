@@ -1,0 +1,318 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { execFileSync } = require('node:child_process');
+const { DatabaseSync } = require('../../backend/nodeSqlite.cjs');
+const { loadSqliteVec } = require('../../shared/sqliteVec.cjs');
+const {
+  assertRecordVersion,
+  versionConflictCode,
+  versionKindLabel,
+} = require('../../shared/recordVersion.cjs');
+const { normalizeCitationKey } = require('../../backend/metadataValidation.cjs');
+
+/** @param {unknown} value */
+function cleanString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** @param {unknown} mode */
+function normalizeRetrievalMode(mode) {
+  const value = cleanString(mode).toLowerCase();
+  if (value === 'hybrid' || value === 'keyword') return value;
+  return 'auto';
+}
+
+/** @param {{ requireVersion?: boolean } | null | undefined} guard */
+function isVersionRequiredWrite(guard) {
+  return guard?.requireVersion === true;
+}
+
+/**
+ * @param {unknown} value
+ * @param {string[]} paperIds
+ * @returns {Map<string, number> | null}
+ */
+function readExpectedVersions(value, paperIds) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return new Map(paperIds.map((paperId) => [paperId, value]));
+  }
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const record = /** @type {Record<string, unknown>} */ (value);
+    /** @type {Map<string, number>} */
+    const map = new Map();
+    for (const paperId of paperIds) {
+      const candidate = record[paperId];
+      if (candidate !== undefined && candidate !== null) map.set(paperId, Number(candidate));
+    }
+    return map;
+  }
+  throw new Error('expectedUpdatedAt must be a number or an object mapping paperId to updatedAt');
+}
+
+/**
+ * 文件删除前的受管路径判断（同步版）。
+ * 只允许删除 PaperQuay 存储目录内的真实文件；外部引用路径一律保留。
+ * @param {string} filePath
+ * @param {{ storageDir?: string; translatedPdfDir?: string }} [settings]
+ */
+function isRealManagedFilePathSync(filePath, settings = {}) {
+  try {
+    const realFile = fs.realpathSync(filePath);
+    const roots = [settings.storageDir, settings.translatedPdfDir]
+      .filter((value) => typeof value === 'string' && value.trim());
+    for (const root of roots) {
+      let realRoot;
+      try {
+        realRoot = fs.realpathSync(/** @type {string} */ (root));
+      } catch {
+        continue;
+      }
+      const relative = path.relative(realRoot, realFile);
+      if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+
+/** @param {unknown} extra */
+function citationKeyFromZoteroExtra(extra) {
+  const line = cleanString(extra)
+    .split(/\r?\n/)
+    .find((item) => /^citation\s+key\s*:/i.test(item));
+  if (!line) return null;
+
+  const rawValue = cleanString(line.replace(/^citation\s+key\s*:/i, ''));
+  if (!rawValue) return null;
+
+  try {
+    return normalizeCitationKey(rawValue);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 笔记对外返回的精简形状：避免 contentJson 等大字段撑爆 MCP 响应。
+ * @param {Record<string, any> | null | undefined} note
+ */
+function slimNote(note) {
+  if (!note || typeof note !== 'object') return null;
+  return {
+    id: note.id,
+    paperId: note.paperId,
+    linkedPaperId: note.linkedPaperId ?? null,
+    type: note.type,
+    pageKind: note.pageKind ?? null,
+    title: note.title,
+    content: note.contentText || note.content || '',
+    excerpt: note.excerpt ?? null,
+    folderId: note.folderId ?? null,
+    tags: Array.isArray(note.tags) ? note.tags : [],
+    linkedNoteIds: Array.isArray(note.linkedNoteIds) ? note.linkedNoteIds : [],
+    linkedPaperIds: Array.isArray(note.linkedPaperIds) ? note.linkedPaperIds : [],
+    isFavorite: Boolean(note.isFavorite),
+    isPinned: Boolean(note.isPinned),
+    wordCount: note.wordCount ?? 0,
+    anchors: Array.isArray(note.anchors) ? note.anchors : [],
+    createdAt: note.createdAt,
+    updatedAt: note.updatedAt,
+  };
+}
+
+function resolveDefaultDataDir() {
+  if (process.env.PAPERQUAY_DATA_DIR && cleanString(process.env.PAPERQUAY_DATA_DIR)) {
+    return path.resolve(cleanString(process.env.PAPERQUAY_DATA_DIR));
+  }
+
+  const platform = process.platform;
+  /** @type {string[]} */
+  let candidates = [];
+
+  if (platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+    candidates = [
+      path.join(appData, 'PaperQuay', 'PaperQuay'),
+      path.join(appData, 'paperquay', 'PaperQuay'),
+      path.join(appData, 'PaperQuay'),
+      path.join(appData, 'paperquay'),
+    ];
+  } else if (platform === 'darwin') {
+    const home = os.homedir();
+    candidates = [
+      path.join(home, 'Library', 'Application Support', 'PaperQuay', 'PaperQuay'),
+      path.join(home, 'Library', 'Application Support', 'PaperQuay'),
+    ];
+  } else {
+    const home = os.homedir();
+    candidates = [
+      path.join(home, '.config', 'PaperQuay', 'PaperQuay'),
+      path.join(home, '.config', 'PaperQuay'),
+    ];
+  }
+
+  for (const candidate of candidates) {
+    if (
+      fs.existsSync(path.join(candidate, 'paperquay-library.sqlite')) ||
+      fs.existsSync(path.join(candidate, 'paperquay-rag.sqlite'))
+    ) {
+      return candidate;
+    }
+  }
+
+  return candidates[0] || path.join(os.homedir(), 'PaperQuay');
+}
+
+/** @param {string} [customDataDir] */
+function resolveAppPaths(customDataDir = '') {
+  const dataDir = customDataDir ? path.resolve(customDataDir) : resolveDefaultDataDir();
+
+  return {
+    dataDir,
+    configPath: path.join(dataDir, '.settings', 'paperquay.config.json'),
+    libraryDatabasePath: path.join(dataDir, 'paperquay-library.sqlite'),
+    notesDatabasePath: path.join(dataDir, 'paperquay-notes.sqlite'),
+    ragDatabasePath: path.join(dataDir, 'paperquay-rag.sqlite'),
+  };
+}
+
+/**
+ * @param {string} databasePath
+ * @param {{ allowExtension?: boolean }} [options]
+ * @returns {any}
+ */
+function openReadOnlyDb(databasePath, { allowExtension = false } = {}) {
+  if (!fs.existsSync(databasePath)) {
+    return null;
+  }
+
+  try {
+    const db = new DatabaseSync(databasePath, { readOnly: true, timeout: 5000, allowExtension });
+
+    if (allowExtension) {
+      try {
+        // sqlite-vec 扩展加载是连接级操作，只读连接上同样可以执行 vec0 查询。
+        loadSqliteVec(db, { toggleExtension: true });
+      } catch (extensionError) {
+        // 扩展不可用时退化为普通只读连接，保证关键词检索仍可用。
+        const message = extensionError instanceof Error ? extensionError.message : String(extensionError);
+        console.warn('[PaperQuay MCP] sqlite-vec extension unavailable; vector retrieval disabled.', message);
+        try {
+          db.close();
+        } catch {}
+        return new DatabaseSync(databasePath, { readOnly: true, timeout: 5000 });
+      }
+    }
+
+    return db;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[PaperQuay MCP] Failed to open database at ${databasePath}:`, message);
+    return null;
+  }
+}
+
+/**
+ * @param {any} db
+ * @param {string} tableName
+ * @returns {Set<string>}
+ */
+function getTableColumns(db, tableName) {
+  try {
+    return new Set(db.prepare(`PRAGMA table_info(${tableName})`).all().map((/** @type {any} */ c) => String(c.name)));
+  } catch {
+    return new Set();
+  }
+}
+
+/**
+ * @param {unknown} value
+ * @param {number} fallback
+ * @param {number} min
+ * @param {number} max
+ */
+function boundedInt(value, fallback, min, max) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
+/**
+ * 返回 true（在运行）/ false（未运行）/ null（无法检测）。
+ * deps 仅用于测试注入：execFileSync / selfPid / platform。
+ * @param {{ execFileSync?: Function; selfPid?: number | string; platform?: string }} [deps]
+ * @returns {boolean | null}
+ */
+function detectDesktopAppRunning(deps = {}) {
+  const exec = typeof deps.execFileSync === 'function' ? deps.execFileSync : execFileSync;
+  const selfPid = String(deps.selfPid ?? process.pid);
+  const platform = deps.platform ?? process.platform;
+  try {
+    if (platform === 'win32') {
+      const output = String(exec('tasklist', ['/FI', 'IMAGENAME eq PaperQuay.exe', '/NH', '/FO', 'CSV'], { encoding: 'utf8' }));
+      const otherPids = output
+        .split(/\r?\n/)
+        .map((line) => /^"PaperQuay\.exe","(\d+)"/i.exec(line.trim())?.[1])
+        .filter((pid) => pid && pid !== selfPid);
+      if (otherPids.length === 0) return false;
+
+      const script = "Get-CimInstance Win32_Process -Filter \"Name='PaperQuay.exe'\""
+        + " | Where-Object { $_.CommandLine -notmatch 'paperquay-mcp' }"
+        + ' | Select-Object -ExpandProperty ProcessId';
+      const desktopPids = String(exec(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { encoding: 'utf8' },
+      ));
+      return desktopPids
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .some((pid) => pid && pid !== selfPid);
+    }
+    const processNames = platform === 'linux' ? ['PaperQuay', 'paperquay'] : ['PaperQuay'];
+    let anySucceeded = false;
+    for (const procName of processNames) {
+      try {
+        const output = String(exec('pgrep', ['-x', procName], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }));
+        anySucceeded = true;
+        if (output.split(/\s+/).some((pid) => pid && pid !== selfPid)) {
+          return true;
+        }
+      } catch (error) {
+        if (error && typeof error === 'object' && /** @type {any} */ (error).status === 1) {
+          anySucceeded = true;
+          continue;
+        }
+        throw error;
+      }
+    }
+    return anySucceeded ? false : null;
+  } catch (error) {
+    if (error && typeof error === 'object' && /** @type {any} */ (error).status === 1) return false;
+    return null;
+  }
+}
+
+module.exports = {
+  assertRecordVersion,
+  boundedInt,
+  citationKeyFromZoteroExtra,
+  cleanString,
+  detectDesktopAppRunning,
+  getTableColumns,
+  isRealManagedFilePathSync,
+  isVersionRequiredWrite,
+  normalizeRetrievalMode,
+  openReadOnlyDb,
+  readExpectedVersions,
+  resolveAppPaths,
+  resolveDefaultDataDir,
+  slimNote,
+  versionConflictCode,
+  versionKindLabel,
+};

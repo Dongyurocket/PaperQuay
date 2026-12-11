@@ -8,6 +8,7 @@ const {
   extractShortCoreTerms,
   tokenizeMixedLanguageText,
 } = require('../../src/shared/ragQueryUtils.cjs');
+const { paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 
 /** @typedef {'paper' | 'global'} QaSessionScopeType */
 /** @typedef {'current' | 'selected' | 'library'} QaRagScopeMode */
@@ -366,7 +367,14 @@ function normalizeSessionInput(input) {
       ? input.scopePaperIds
       : [];
   const scopePaperIds = [...new Set(rawPaperIds.map(cleanString).filter(Boolean))];
-  const presetId = cleanString(input.presetId ?? input.preset_id) || null;
+  const hasPresetId =
+    Object.prototype.hasOwnProperty.call(input, 'presetId')
+    || Object.prototype.hasOwnProperty.call(input, 'preset_id');
+  const rawPresetId = Object.prototype.hasOwnProperty.call(input, 'presetId')
+    ? input.presetId
+    : input.preset_id;
+  const presetIdProvided = hasPresetId && rawPresetId !== undefined;
+  const presetId = cleanString(rawPresetId) || null;
 
   const firstMessageTime = normalizedMessages?.[0]?.createdAt;
   const lastMessageTime = normalizedMessages?.[normalizedMessages.length - 1]?.createdAt;
@@ -387,6 +395,7 @@ function normalizeSessionInput(input) {
     scopePaperIds,
     scopePaperIdsJson: JSON.stringify(scopePaperIds),
     presetId,
+    presetIdProvided,
     createdAt,
     updatedAt,
     messages: normalizedMessages,
@@ -518,11 +527,113 @@ function loadMessageCountsBySessionIds(db, sessionIds) {
 }
 
 /**
+ * 合并已有消息与新导入消息并分配严格单调的 `seq`（0..N-1），
+ * 保留时间顺序与同时间戳内的相对次序，避免以原始循环下标覆写造成 `seq` 碰撞或乱序。
+ *
+ * @param {Array<{ id: string, seq: number, createdAt: number }>} existingRows
+ * @param {Array<{ id: string, createdAt: number }>} acceptedMessages
+ * @returns {Map<string, number>}
+ */
+function computeMergedMessageSeqMap(existingRows, acceptedMessages) {
+  /** @type {Map<string, number>} */
+  const seqById = new Map();
+  if (existingRows.length === 0) {
+    for (let i = 0; i < acceptedMessages.length; i += 1) {
+      seqById.set(acceptedMessages[i].id, i);
+    }
+    return seqById;
+  }
+
+  /** @type {Map<string, { id: string, existingSeq: number, existingOrder: number, createdAt: number }>} */
+  const existingById = new Map();
+  for (let i = 0; i < existingRows.length; i += 1) {
+    const row = existingRows[i];
+    existingById.set(row.id, {
+      id: row.id,
+      existingSeq: row.seq,
+      existingOrder: i,
+      createdAt: row.createdAt,
+    });
+  }
+
+  const hasNewMessages = acceptedMessages.some((msg) => !existingById.has(msg.id));
+  if (!hasNewMessages) {
+    // 仅局部更新既有消息内容时，保持会话内原有 seq 不漂移。
+    for (const row of existingRows) {
+      seqById.set(row.id, row.seq);
+    }
+    return seqById;
+  }
+
+  /** @type {Map<string, number>} */
+  const incomingOrderById = new Map();
+  /** @type {Map<string, { id: string, createdAt: number }>} */
+  const incomingById = new Map();
+  for (let i = 0; i < acceptedMessages.length; i += 1) {
+    const msg = acceptedMessages[i];
+    incomingOrderById.set(msg.id, i);
+    incomingById.set(msg.id, msg);
+  }
+
+  // 按 createdAt 分桶排序，桶内保持既有消息次序并将新消息插入其紧后锚点之前（无锚点则追加）。
+  /** @type {Map<number, { existing: string[], incomingNew: string[] }>} */
+  const buckets = new Map();
+  /** @param {number} ts */
+  const getBucket = (ts) => {
+    let bucket = buckets.get(ts);
+    if (!bucket) {
+      bucket = { existing: [], incomingNew: [] };
+      buckets.set(ts, bucket);
+    }
+    return bucket;
+  };
+
+  for (const row of existingRows) {
+    const updated = incomingById.get(row.id);
+    const ts = updated ? updated.createdAt : row.createdAt;
+    getBucket(ts).existing.push(row.id);
+  }
+  for (const msg of acceptedMessages) {
+    if (!existingById.has(msg.id)) {
+      getBucket(msg.createdAt).incomingNew.push(msg.id);
+    }
+  }
+
+  const sortedTimestamps = [...buckets.keys()].sort((a, b) => a - b);
+  /** @type {string[]} */
+  const mergedOrder = [];
+  for (const ts of sortedTimestamps) {
+    const bucket = buckets.get(ts);
+    if (!bucket) continue;
+    const ordered = [...bucket.existing];
+    for (const newId of bucket.incomingNew) {
+      const newIncomingPos = incomingOrderById.get(newId) ?? Number.MAX_SAFE_INTEGER;
+      let insertAt = ordered.length;
+      for (let idx = 0; idx < ordered.length; idx += 1) {
+        const anchorIncomingPos = incomingOrderById.get(ordered[idx]);
+        if (anchorIncomingPos !== undefined && anchorIncomingPos > newIncomingPos) {
+          insertAt = idx;
+          break;
+        }
+      }
+      ordered.splice(insertAt, 0, newId);
+    }
+    mergedOrder.push(...ordered);
+  }
+
+  for (let i = 0; i < mergedOrder.length; i += 1) {
+    seqById.set(mergedOrder[i], i);
+  }
+  return seqById;
+}
+
+/**
  * 在已有事务中执行单条会话及消息的严格 UPSERT（不使用 INSERT OR REPLACE）。
  *
  * @param {any} db
  * @param {ReturnType<typeof normalizeSessionInput>} normalized
  * @param {{ pruneRemovedMessages?: boolean }} [options]
+ * @returns {{ acceptedMessageCount: number, skippedForeignMessageCount: number }}
  */
 function upsertSessionInternal(db, normalized, options = {}) {
   const pruneRemovedMessages = options.pruneRemovedMessages !== false;
@@ -545,7 +656,7 @@ function upsertSessionInternal(db, normalized, options = {}) {
       title = excluded.title,
       rag_scope_mode = excluded.rag_scope_mode,
       scope_paper_ids_json = excluded.scope_paper_ids_json,
-      preset_id = COALESCE(excluded.preset_id, qa_sessions.preset_id),
+      preset_id = CASE WHEN ? THEN excluded.preset_id ELSE qa_sessions.preset_id END,
       created_at = MIN(qa_sessions.created_at, excluded.created_at),
       updated_at = excluded.updated_at
   `).run(
@@ -558,9 +669,63 @@ function upsertSessionInternal(db, normalized, options = {}) {
     normalized.presetId,
     normalized.createdAt,
     normalized.updatedAt,
+    normalized.presetIdProvided ? 1 : 0,
   );
 
+  let acceptedMessageCount = 0;
+  let skippedForeignMessageCount = 0;
+
   if (Array.isArray(normalized.messages)) {
+    const incomingIds = [...new Set(normalized.messages.map((/** @type {any} */ msg) => msg.id))];
+    /** @type {Set<string>} */
+    const foreignIds = new Set();
+    if (incomingIds.length > 0) {
+      const idPlaceholders = incomingIds.map(() => '?').join(', ');
+      const ownerRows = db.prepare(
+        `SELECT id, session_id FROM qa_messages WHERE id IN (${idPlaceholders})`,
+      ).all(...incomingIds);
+      for (const ownerRow of ownerRows) {
+        if (String(ownerRow.session_id) !== normalized.id) {
+          foreignIds.add(String(ownerRow.id));
+        }
+      }
+    }
+
+    /** @type {any[]} */
+    const acceptedMessages = [];
+    /** @type {Set<string>} */
+    const seenIncomingIds = new Set();
+    for (const msg of normalized.messages) {
+      if (!msg) continue;
+      if (foreignIds.has(msg.id)) {
+        skippedForeignMessageCount += 1;
+        continue;
+      }
+      if (seenIncomingIds.has(msg.id)) continue;
+      seenIncomingIds.add(msg.id);
+      acceptedMessages.push(msg);
+    }
+    acceptedMessageCount = acceptedMessages.length;
+
+    /** @type {Array<{ id: string, seq: number, createdAt: number }>} */
+    const existingRows = pruneRemovedMessages
+      ? []
+      : db.prepare(`
+          SELECT id, seq, created_at
+          FROM qa_messages
+          WHERE session_id = ?
+          ORDER BY seq ASC, created_at ASC, id ASC
+        `).all(normalized.id).map((/** @type {any} */ row) => ({
+          id: String(row.id),
+          seq: Number(row.seq) || 0,
+          createdAt: Number(row.created_at) || 0,
+        }));
+
+    /** @type {Map<string, number>} */
+    const seqById = pruneRemovedMessages
+      ? new Map(acceptedMessages.map((msg, index) => [msg.id, index]))
+      : computeMergedMessageSeqMap(existingRows, acceptedMessages);
+
     const upsertMessage = db.prepare(`
       INSERT INTO qa_messages (
         id,
@@ -580,7 +745,6 @@ function upsertSessionInternal(db, normalized, options = {}) {
         created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
-        session_id = excluded.session_id,
         seq = excluded.seq,
         role = excluded.role,
         content = excluded.content,
@@ -594,15 +758,16 @@ function upsertSessionInternal(db, normalized, options = {}) {
         citations_json = excluded.citations_json,
         attachments_meta_json = excluded.attachments_meta_json,
         created_at = excluded.created_at
+      WHERE qa_messages.session_id = excluded.session_id
     `);
 
-    for (let index = 0; index < normalized.messages.length; index += 1) {
-      const msg = normalized.messages[index];
-      if (!msg) continue;
+    for (let index = 0; index < acceptedMessages.length; index += 1) {
+      const msg = acceptedMessages[index];
+      const nextSeq = seqById.get(msg.id) ?? index;
       upsertMessage.run(
         msg.id,
         normalized.id,
-        index,
+        nextSeq,
         msg.role,
         msg.content,
         msg.thinking,
@@ -618,11 +783,24 @@ function upsertSessionInternal(db, normalized, options = {}) {
       );
     }
 
+    if (!pruneRemovedMessages && existingRows.length > 0) {
+      const updateExistingSeq = db.prepare(
+        'UPDATE qa_messages SET seq = ? WHERE id = ? AND session_id = ?',
+      );
+      for (const row of existingRows) {
+        if (seenIncomingIds.has(row.id)) continue;
+        const nextSeq = seqById.get(row.id);
+        if (nextSeq !== undefined && nextSeq !== row.seq) {
+          updateExistingSeq.run(nextSeq, row.id, normalized.id);
+        }
+      }
+    }
+
     if (pruneRemovedMessages) {
-      if (normalized.messages.length === 0) {
+      if (acceptedMessages.length === 0) {
         db.prepare('DELETE FROM qa_messages WHERE session_id = ?').run(normalized.id);
       } else {
-        const keepIds = normalized.messages.map((/** @type {any} */ msg) => msg.id);
+        const keepIds = acceptedMessages.map((/** @type {any} */ msg) => msg.id);
         const placeholders = keepIds.map(() => '?').join(', ');
         db.prepare(
           `DELETE FROM qa_messages WHERE session_id = ? AND id NOT IN (${placeholders})`,
@@ -632,6 +810,7 @@ function upsertSessionInternal(db, normalized, options = {}) {
   }
 
   syncSessionFts(db, normalized.id);
+  return { acceptedMessageCount, skippedForeignMessageCount };
 }
 
 /**
@@ -850,6 +1029,82 @@ function remapQaSessionPathsInDb(db, mapper = {}) {
 }
 
 /**
+ * 将 FTS5 `bm25()`（越负越相关）单调映射到 `(0, 10)` 区间。
+ *
+ * @param {unknown} rawScore
+ * @returns {number}
+ */
+function normalizeBm25Bonus(rawScore) {
+  const num = Number(rawScore);
+  if (!Number.isFinite(num)) return 5;
+  if (num <= 0) {
+    const neg = -num;
+    return 1 + (9 * neg) / (neg + 4);
+  }
+  return 1 / (1 + num);
+}
+
+/**
+ * 删除指定文献（支持裸 `paperId`、`native-library:<paperId>` 或数组）对应的单篇 `qa_sessions`、
+ * 子表 `qa_messages` 及 `qa_search_fts` 索引行，避免文献删除后残留孤儿会话。
+ *
+ * @param {any} db
+ * @param {string | string[]} paperIdOrIds
+ * @returns {{ deletedCount: number, deletedSessionIds: string[] }}
+ */
+function deleteSessionsForPaperInDb(db, paperIdOrIds) {
+  if (!db || !tableExists(db, 'qa_sessions')) {
+    return { deletedCount: 0, deletedSessionIds: [] };
+  }
+  const rawList = Array.isArray(paperIdOrIds) ? paperIdOrIds : [paperIdOrIds];
+  /** @type {string[]} */
+  const candidates = [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+  for (const raw of rawList) {
+    for (const candidate of paperIdCandidates(raw)) {
+      if (candidate && !seen.has(candidate)) {
+        seen.add(candidate);
+        candidates.push(candidate);
+      }
+    }
+  }
+  if (candidates.length === 0) {
+    return { deletedCount: 0, deletedSessionIds: [] };
+  }
+
+  const run = () => {
+    const wsPlaceholders = candidates.map(() => '?').join(', ');
+    const sessionRows = db.prepare(`
+      SELECT id
+      FROM qa_sessions
+      WHERE scope_type = 'paper'
+        AND workspace_id IN (${wsPlaceholders})
+    `).all(...candidates);
+
+    const deletedSessionIds = sessionRows.map((/** @type {any} */ row) => String(row.id));
+    if (deletedSessionIds.length === 0) {
+      return { deletedCount: 0, deletedSessionIds: [] };
+    }
+
+    const idPlaceholders = deletedSessionIds.map(() => '?').join(', ');
+    if (tableExists(db, 'qa_search_fts')) {
+      db.prepare(`DELETE FROM qa_search_fts WHERE session_id IN (${idPlaceholders})`).run(...deletedSessionIds);
+    }
+    if (tableExists(db, 'qa_messages')) {
+      db.prepare(`DELETE FROM qa_messages WHERE session_id IN (${idPlaceholders})`).run(...deletedSessionIds);
+    }
+    const res = db.prepare(`DELETE FROM qa_sessions WHERE id IN (${idPlaceholders})`).run(...deletedSessionIds);
+    return {
+      deletedCount: Number(res.changes) || deletedSessionIds.length,
+      deletedSessionIds,
+    };
+  };
+
+  return db.isTransaction ? run() : withTransaction(db, run);
+}
+
+/**
  * 创建 QA 会话 SQLite 存储服务。
  * 支持传入：
  * - `() => DatabaseSync`（复用主库 `libraryDatabaseStore` 连接，并自动跟随快照替换重连）；
@@ -1013,7 +1268,26 @@ function createQaSessionStore(dbSource) {
     },
 
     /**
-     * 跨会话关键词搜索（支持会话标题与消息正文；FTS5 trigram + BM25 + <3 字符 LIKE 兜底）。
+     * 级联删除指定文献关联的单篇 QA 会话、消息与 FTS 索引行。
+     * 同时兼容裸 `paperId` 与 `native-library:<paperId>`。
+     *
+     * @param {string | string[]} paperId
+     */
+    deleteSessionsForPaper(paperId) {
+      return deleteSessionsForPaperInDb(getDb(), paperId);
+    },
+
+    /**
+     * 批量级联删除多篇文献关联的单篇 QA 会话。
+     *
+     * @param {string[]} paperIds
+     */
+    deleteSessionsForPapers(paperIds) {
+      return deleteSessionsForPaperInDb(getDb(), Array.isArray(paperIds) ? paperIds : []);
+    },
+
+    /**
+     * 跨会话关键词搜索（支持会话标题与消息正文；FTS5 trigram + BM25 + 严格受限 LIKE 兜底）。
      *
      * @param {{ query?: string, scopeType?: 'paper' | 'global' | 'all', workspaceId?: string | null, limit?: number }} [request]
      */
@@ -1108,29 +1382,51 @@ function createQaSessionStore(dbSource) {
         rawWhitespaceTokens.length >= 2 &&
         rawWhitespaceTokens.every((token) => token.length >= 3);
 
+      // 构建用于覆盖率判断的核心词组（去重并忽略被更长词完全包含的 3 字切分碎片）。
+      /** @type {string[]} */
+      const rawCoreTerms = rawWhitespaceTokens.length >= 2
+        ? rawWhitespaceTokens
+        : [...new Set([...contentTerms, ...shortTerms].filter((term) => term.length >= 2))];
+      const coreTerms = rawCoreTerms.filter(
+        (term, idx) => !rawCoreTerms.some((other, otherIdx) =>
+          otherIdx !== idx && other.length > term.length && other.toLowerCase().includes(term.toLowerCase()),
+        ),
+      );
+
       let ftsRows = [];
       let crossRowAndMode = false;
+      /** @type {'none' | 'and' | 'exact' | 'or'} */
+      let ftsMatchTier = 'none';
       if (ftsExists) {
         if (strictWhitespaceAnd) {
           const andMatch = rawWhitespaceTokens
             .map((token) => `"${token.replaceAll('"', '""')}"`)
             .join(' AND ');
           ftsRows = runFts(andMatch);
-          if (ftsRows.length === 0 && orMatchQuery) {
+          if (ftsRows.length > 0) {
+            ftsMatchTier = 'and';
+          } else if (orMatchQuery) {
             // 允许查询词分别命中标题和消息（如 "Transformer softmax"）。
             ftsRows = runFts(orMatchQuery);
             crossRowAndMode = ftsRows.length > 0;
+            if (crossRowAndMode) ftsMatchTier = 'and';
           }
         } else if (orMatchQuery && ftsEligibleTerms.length > 0) {
           const exactPhrase =
-            rawWhitespaceTokens.length === 1 && rawQuery.length >= 3 && rawQuery.length <= 8
+            rawWhitespaceTokens.length === 1 && rawQuery.length >= 3 && rawQuery.length <= 24
               ? `"${rawQuery.replaceAll('"', '""')}"`
               : '';
           if (exactPhrase) {
             ftsRows = runFts(exactPhrase);
+            if (ftsRows.length > 0) {
+              ftsMatchTier = 'exact';
+            }
           }
           if (ftsRows.length === 0) {
             ftsRows = runFts(orMatchQuery);
+            if (ftsRows.length > 0) {
+              ftsMatchTier = 'or';
+            }
           }
         }
       }
@@ -1150,20 +1446,73 @@ function createQaSessionStore(dbSource) {
         });
       }
 
+      /** @type {Map<string, number>} */
+      const ftsSessionCoverage = new Map();
+      if (ftsRows.length > 0 && ftsMatchTier === 'or' && coreTerms.length >= 2) {
+        const ftsSessionIds = [...new Set(ftsRows.map((/** @type {any} */ row) => String(row.session_id)))];
+        const sidPlaceholders = ftsSessionIds.map(() => '?').join(', ');
+        /** @type {Map<string, string[]>} */
+        const sessionTexts = new Map();
+        const titleRows = db.prepare(
+          `SELECT id, title FROM qa_sessions WHERE id IN (${sidPlaceholders})`,
+        ).all(...ftsSessionIds);
+        for (const tRow of titleRows) {
+          sessionTexts.set(String(tRow.id), [String(tRow.title ?? '')]);
+        }
+        const msgRows = db.prepare(
+          `SELECT session_id, content FROM qa_messages WHERE session_id IN (${sidPlaceholders})`,
+        ).all(...ftsSessionIds);
+        for (const mRow of msgRows) {
+          const sid = String(mRow.session_id);
+          const arr = sessionTexts.get(sid);
+          if (arr) arr.push(String(mRow.content ?? ''));
+          else sessionTexts.set(sid, [String(mRow.content ?? '')]);
+        }
+        for (const sid of ftsSessionIds) {
+          const combined = (sessionTexts.get(sid) || []).join(' ');
+          let matchedCount = 0;
+          for (const term of coreTerms) {
+            if (termMatchesText(combined, term)) matchedCount += 1;
+          }
+          ftsSessionCoverage.set(sid, matchedCount / coreTerms.length);
+        }
+      }
+
       for (const row of ftsRows) {
+        const sid = String(row.session_id);
         const isTitleRow = !cleanString(row.message_id);
-        const rankBonus = Number.isFinite(Number(row.rank_score)) ? Math.max(0.1, 10 - Number(row.rank_score)) : 5;
+        const bm25Bonus = normalizeBm25Bonus(row.rank_score);
+        let score;
+        if (ftsMatchTier === 'and' || ftsMatchTier === 'exact') {
+          // Tier 1：多词 FTS AND / 精确短语命中（40..54），始终高于 FTS OR 与 LIKE 兜底。
+          score = 40 + bm25Bonus + (isTitleRow ? 4 : 0);
+        } else {
+          const coverage = ftsSessionCoverage.get(sid);
+          if (coverage !== undefined && coverage >= 1) {
+            // FTS OR 候选若经会话文本复核覆盖全部核心词，晋升至 Tier 1。
+            score = 40 + bm25Bonus + (isTitleRow ? 4 : 0);
+          } else {
+            // Tier 2：部分词 FTS OR 命中（20..38）。
+            const coverageBonus = coverage !== undefined ? coverage * 5 : 0;
+            score = 20 + bm25Bonus + coverageBonus + (isTitleRow ? 3 : 0);
+          }
+        }
         recordHit(
-          String(row.session_id),
-          isTitleRow ? rankBonus + 4 : rankBonus,
+          sid,
+          score,
           isTitleRow,
           isTitleRow ? null : String(row.message_id),
           String(row.content ?? ''),
         );
       }
 
-      // 兜底 LIKE 通道：覆盖 <3 字符中文双字词/英文缩写、单字词或 FTS 未命中情形。
-      if (candidates.size === 0 || shortTerms.length > 0 || rawQuery.length < 3) {
+      // 兜底 LIKE 通道：仅在 FTS 不可用、FTS 零命中，或查询完全由 <3 字符短词/未分词项组成时触发，
+      // 且分数严格压在 3..8 区间，绝不允许单次 LIKE OR 命中反超 FTS 多词 AND / OR 命中。
+      const untokenizableShortQuery = ftsEligibleTerms.length === 0 || rawQuery.length < 3;
+      const shouldRunLikeFallback =
+        !ftsExists || candidates.size === 0 || untokenizableShortQuery;
+
+      if (shouldRunLikeFallback) {
         /** @type {string[]} */
         const likeTerms = [];
         const seen = new Set();
@@ -1174,25 +1523,37 @@ function createQaSessionStore(dbSource) {
           seen.add(t);
           likeTerms.push(t);
         };
-        addLike(queryLower);
-        for (const term of shortTerms.slice(0, 6)) addLike(term);
+        if (strictWhitespaceAnd) {
+          for (const token of rawWhitespaceTokens) addLike(token);
+        } else {
+          addLike(queryLower);
+          for (const term of shortTerms.slice(0, 6)) addLike(term);
+          if (ftsEligibleTerms.length === 0) {
+            for (const token of rawWhitespaceTokens.slice(0, 6)) addLike(token);
+          }
+        }
 
         if (likeTerms.length > 0) {
+          const joinOp = strictWhitespaceAnd ? ' AND ' : ' OR ';
           const titleClauses = likeTerms.map(() => "lower(s.title) LIKE ? ESCAPE '\\'");
           const titleParams = likeTerms.map((term) => `%${escapeSqlLike(term)}%`);
           const matchedTitleSessions = db.prepare(`
             SELECT s.id, s.title
             FROM qa_sessions s
             WHERE ${whereSql}
-              AND (${titleClauses.join(' OR ')})
+              AND (${titleClauses.join(joinOp)})
             ORDER BY s.updated_at DESC
             LIMIT ?
           `).all(...params, ...titleParams, limit * 2);
 
           for (const row of matchedTitleSessions) {
-            const matched = likeTerms.some((term) => termMatchesText(row.title, term));
-            if (matched) {
-              recordHit(String(row.id), 12, true, null, '');
+            const matchedCount = likeTerms.filter((term) => termMatchesText(row.title, term)).length;
+            const passed = strictWhitespaceAnd ? matchedCount === likeTerms.length : matchedCount > 0;
+            if (passed) {
+              const exactOrAll = termMatchesText(row.title, queryLower)
+                || (coreTerms.length > 0 && coreTerms.every((term) => termMatchesText(row.title, term)));
+              const likeScore = exactOrAll ? 7 : 4.5 + Math.min(1.5, matchedCount * 0.5);
+              recordHit(String(row.id), likeScore, true, null, '');
             }
           }
 
@@ -1203,15 +1564,19 @@ function createQaSessionStore(dbSource) {
             FROM qa_messages m
             JOIN qa_sessions s ON s.id = m.session_id
             WHERE ${whereSql}
-              AND (${msgClauses.join(' OR ')})
+              AND (${msgClauses.join(joinOp)})
             ORDER BY s.updated_at DESC, m.seq ASC
             LIMIT ?
           `).all(...params, ...msgParams, limit * 4);
 
           for (const row of matchedMessages) {
-            const matched = likeTerms.some((term) => termMatchesText(row.content, term));
-            if (matched) {
-              recordHit(String(row.session_id), 8, false, String(row.message_id), String(row.content ?? ''));
+            const matchedCount = likeTerms.filter((term) => termMatchesText(row.content, term)).length;
+            const passed = strictWhitespaceAnd ? matchedCount === likeTerms.length : matchedCount > 0;
+            if (passed) {
+              const exactOrAll = termMatchesText(row.content, queryLower)
+                || (coreTerms.length > 0 && coreTerms.every((term) => termMatchesText(row.content, term)));
+              const likeScore = exactOrAll ? 5.5 : 3 + Math.min(1.5, matchedCount * 0.5);
+              recordHit(String(row.session_id), likeScore, false, String(row.message_id), String(row.content ?? ''));
             }
           }
         }
@@ -1299,9 +1664,9 @@ function createQaSessionStore(dbSource) {
           const existing = selectExisting.get(normalized.id);
 
           if (!existing) {
-            upsertSessionInternal(db, normalized, { pruneRemovedMessages: false });
+            const res = upsertSessionInternal(db, normalized, { pruneRemovedMessages: false });
             importedCount += 1;
-            messageCount += normalized.messages?.length ?? 0;
+            messageCount += res.acceptedMessageCount;
             continue;
           }
 
@@ -1322,16 +1687,16 @@ function createQaSessionStore(dbSource) {
               skippedCount += 1;
               continue;
             }
-            // 导入项更新：以 UPSERT 合并，不裁剪 SQLite 既有子消息。
-            upsertSessionInternal(db, normalized, { pruneRemovedMessages: false });
+            // 导入项更新：以 UPSERT 合并，单调分配 seq 且不裁剪 SQLite 既有子消息。
+            const res = upsertSessionInternal(db, normalized, { pruneRemovedMessages: false });
             updatedCount += 1;
-            messageCount += incomingMsgCount;
+            messageCount += res.acceptedMessageCount;
             continue;
           }
 
-          upsertSessionInternal(db, normalized, { pruneRemovedMessages: true });
+          const res = upsertSessionInternal(db, normalized, { pruneRemovedMessages: true });
           updatedCount += 1;
-          messageCount += normalized.messages?.length ?? 0;
+          messageCount += res.acceptedMessageCount;
         }
       });
 
@@ -1342,6 +1707,8 @@ function createQaSessionStore(dbSource) {
 
 module.exports = {
   createQaSessionStore,
+  deleteSessionsForPaper: deleteSessionsForPaperInDb,
+  deleteSessionsForPaperInDb,
   ensureQaSessionSchema,
   rebuildQaSearchFtsIfStale,
   remapQaSessionPathsInDb,

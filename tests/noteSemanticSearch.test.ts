@@ -146,7 +146,10 @@ test('unconfigured MCP and IPC preserve FTS AND and short-token LIKE without emb
     });
     const result = await service.searchNotes({ query: 'alpha beta' });
     assert.equal(result.retrievalMode, 'keyword');
-    assert.match(result.warning, /Embedding/);
+    assert.equal(result.warning, undefined);
+    const hybridResult = await service.searchNotes({ query: 'alpha beta', mode: 'hybrid' });
+    assert.equal(hybridResult.retrievalMode, 'keyword');
+    assert.match(hybridResult.warning, /Embedding/);
     assert.deepEqual(result.notes.map((n: any) => n.id), [both.id]);
     assert.deepEqual(result.notes[0].channels, ['fts']);
     assert.deepEqual((await service.searchNotes({ query: '短词' })).notes.map((n: any) => n.id), [short.id]);

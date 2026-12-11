@@ -19,6 +19,11 @@ import {
 import { joinReadableText as joinTextParts } from '../utils/text.ts';
 import { sanitizeMineruAssetReference } from '../shared/mineruCachePaths.cjs';
 import {
+  extractMiddleBlockContent,
+  normalizeRawBlockType,
+  pickFlatContent,
+} from '../shared/mineruBlockAdapter.cjs';
+import {
   dehyphenateLineBreaks,
   isPageDecorationBlockType,
   normalizeDisplayTypography,
@@ -279,51 +284,6 @@ export function extractMineruHeadingText(block: MineruBlockBase): string {
 
   const loose = extractTypedContentText(block, ['title_content', 'text', 'title']);
   return sanitizeFakeSuperscripts(loose).replace(/\s+/g, ' ').trim();
-}
-
-function normalizeRawBlockType(rawType: unknown, textLevel?: unknown): string {
-  const type = typeof rawType === 'string' ? rawType : 'paragraph';
-  const lowerType = type.toLowerCase();
-
-  if (lowerType === 'text') {
-    return Number(textLevel) > 0 ? 'title' : 'paragraph';
-  }
-
-  if (lowerType.includes('title')) {
-    return 'title';
-  }
-
-  if (lowerType.includes('table')) {
-    return 'table';
-  }
-
-  if (lowerType.includes('image')) {
-    return 'image';
-  }
-
-  // MinerU v2 会把图表/插图输出为 chart（部分版本为 figure）；它们带有
-  // image_source 本地资产，应统一走图片渲染分支，而不是普通 Markdown 文本。
-  if (lowerType.includes('chart') || lowerType.includes('figure')) {
-    return 'image';
-  }
-
-  if (lowerType.includes('equation')) {
-    return 'equation';
-  }
-
-  if (lowerType.includes('algorithm')) {
-    return 'algorithm';
-  }
-
-  if (lowerType.includes('code')) {
-    return 'code';
-  }
-
-  if (lowerType.includes('list')) {
-    return 'list';
-  }
-
-  return type;
 }
 
 function extractMathText(input: unknown): string {
@@ -1098,44 +1058,6 @@ function mapFlatContentType(rawBlock: Record<string, unknown>): string {
   return normalizeRawBlockType(rawBlock.type, getRecord(rawBlock.content)?.text_level ?? rawBlock.text_level);
 }
 
-function pickFlatContent(rawBlock: Record<string, unknown>): Record<string, unknown> {
-  const contentKeys = [
-    'text',
-    'text_level',
-    'level',
-    'table_body',
-    'table_caption',
-    'table_footnote',
-    'image_caption',
-    'image_footnote',
-    'chart_caption',
-    'chart_footnote',
-    'algorithm_content',
-    'algorithm_caption',
-    'img_path',
-    'code_body',
-    'code_content',
-    'code_caption',
-    'code_footnote',
-    'language',
-    'lang',
-    'sub_type',
-  ];
-  contentKeys.push('html', 'image_source', 'path', 'image_path', 'caption', 'footnote',
-    'paragraph_content', 'title_content', 'list_content', 'list_items', 'math_content', 'latex');
-  const nestedContent = getRecord(rawBlock.content);
-  const content: Record<string, unknown> = nestedContent ? { ...nestedContent } :
-    rawBlock.content != null ? { value: rawBlock.content } : {};
-
-  for (const key of contentKeys) {
-    if (!(key in content) && key in rawBlock) {
-      content[key] = rawBlock[key];
-    }
-  }
-
-  return Object.keys(content).length > 0 ? content : { value: rawBlock.content ?? null };
-}
-
 function parseFlatContentList(items: unknown[]): MineruPage[] {
   const pages: MineruPage[] = [];
 
@@ -1167,43 +1089,10 @@ function mapMiddleBlockType(rawType: unknown): string {
 }
 
 function extractMiddleContent(rawBlock: Record<string, unknown>): Record<string, unknown> {
-  const content = pickFlatContent(rawBlock);
-  const textLines: string[] = [];
-  const visit = (block: Record<string, unknown>) => {
-    const nestedContent = pickFlatContent(block);
-    for (const key of ['html', 'table_body', 'img_path', 'image_path', 'image_source']) {
-      if (nestedContent[key] && !content[key]) content[key] = nestedContent[key];
-    }
-    for (const line of Array.isArray(block.lines) ? block.lines : []) {
-      const spans = getRecord(line)?.spans;
-      if (!Array.isArray(spans)) continue;
-      const text = spans.map((span) => {
-        const rawSpan = getRecord(span);
-        if (!rawSpan) return '';
-        const type = rawSpan.type;
-        if (type === 'inline_equation' || type === 'interline_equation') {
-          const math = extractMathText(rawSpan);
-          return type === 'inline_equation' ? `$${math}$` : `$$\n${math}\n$$`;
-        }
-        if (type === 'text' || type == null) {
-          return extractRawPreservedText(rawSpan.content ?? rawSpan.text ?? '');
-        }
-        for (const key of ['html', 'table_body', 'img_path', 'image_path', 'image_source']) {
-          if (rawSpan[key] && !content[key]) content[key] = rawSpan[key];
-        }
-        return '';
-      }).join('');
-      if (text) textLines.push(text);
-    }
-    for (const child of Array.isArray(block.blocks) ? block.blocks : []) {
-      const nested = getRecord(child);
-      if (nested) visit(nested);
-    }
-  };
-  visit(rawBlock);
-  if (textLines.length > 0) content.text = textLines.join('\n');
-  content.raw_type = rawBlock.type;
-  return content;
+  return extractMiddleBlockContent(rawBlock, {
+    formatSpanMath: (rawSpan) => extractMathText(rawSpan),
+    formatSpanText: (value) => extractRawPreservedText(value),
+  });
 }
 
 function parseMiddleJson(raw: Record<string, unknown>): MineruPage[] {
@@ -1856,11 +1745,27 @@ export function extractTranslatableMarkdownFromMineruBlock(
   return toMarkdownFragment(block, plainText);
 }
 
+const RENDERABLE_BLOCK_CACHE = new WeakMap<
+  PositionedMineruBlock,
+  Map<string, RenderableMineruBlock>
+>();
+const MAX_RENDERABLE_PATH_VARIANTS_PER_BLOCK = 8;
+
 export function buildRenderableBlocks(
   blocks: PositionedMineruBlock[],
   mineruPath?: string,
 ): RenderableMineruBlock[] {
+  const usableMineruPath =
+    mineruPath && !mineruPath.startsWith('cloud:') ? mineruPath : undefined;
+  const cacheKey = usableMineruPath ?? '';
+
   return blocks.map((block) => {
+    let cachedByPath = RENDERABLE_BLOCK_CACHE.get(block);
+    const cached = cachedByPath?.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
     const plainText = extractTextFromMineruBlock(block);
     const mathText = block.type === 'equation' ? extractMathText(block.content) : undefined;
     const tableHtml = block.type === 'table' ? extractTableHtmlFromMineruBlock(block) : undefined;
@@ -1876,12 +1781,10 @@ export function buildRenderableBlocks(
     const assetReference = relativeAssetPath
       ? sanitizeMineruAssetReference(relativeAssetPath) ?? undefined
       : undefined;
-    const usableMineruPath =
-      mineruPath && !mineruPath.startsWith('cloud:') ? mineruPath : undefined;
     const assetCacheDir =
       usableMineruPath && assetReference ? getDirectoryPath(usableMineruPath) : undefined;
 
-    return {
+    const renderable: RenderableMineruBlock = {
       block,
       plainText,
       markdown: toMarkdownFragment(block, plainText),
@@ -1898,6 +1801,16 @@ export function buildRenderableBlocks(
       assetReference,
       isInteractive: isValidBBox(block.bbox),
     };
+
+    if (!cachedByPath) {
+      cachedByPath = new Map();
+      RENDERABLE_BLOCK_CACHE.set(block, cachedByPath);
+    } else if (cachedByPath.size >= MAX_RENDERABLE_PATH_VARIANTS_PER_BLOCK) {
+      cachedByPath.clear();
+    }
+    cachedByPath.set(cacheKey, renderable);
+
+    return renderable;
   });
 }
 

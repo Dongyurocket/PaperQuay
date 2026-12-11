@@ -100,6 +100,7 @@ const RENDERER_ALLOWED_COMMANDS = new Set([
   'notes_backlinks',
   'notes_create',
   'notes_delete',
+  'notes_distill_cancel',
   'notes_distill_excerpt_openai_compatible',
   'notes_folder_create',
   'notes_folder_delete',

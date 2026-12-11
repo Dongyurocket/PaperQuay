@@ -50,6 +50,9 @@ function createMainStore(initial: { settings?: Record<string, unknown> } = {}) {
         return { ok: true, ...publicDoc() };
       }
       if (command === 'app_settings_patch_secrets') {
+        if (args.expectedRevision !== undefined && args.expectedRevision !== state.revision) {
+          return { ok: false, code: 'SETTINGS_CONFLICT', current: publicDoc() };
+        }
         state.secrets = { ...state.secrets, ...(args.patch ?? {}) };
         state.revision += 1;
         return { ok: true, ...publicDoc() };
@@ -64,6 +67,7 @@ const bundle = await build({
     contents: `
       export * from './src/app/settings/appSettingsCache.ts';
       export { loadNoteCitationStyle, saveNoteCitationStyle } from './src/features/notes/bibliography.ts';
+      export { loadModelPresetById } from './src/services/modelPresets.ts';
     `,
     resolveDir: process.cwd(),
     loader: 'ts',
@@ -103,12 +107,18 @@ const cache = module.exports as {
   hydrateAppSettings: () => Promise<unknown>;
   resetAppSettingsCache: () => void;
   getAppSettingsSnapshot: () => { revision: number; settings: Record<string, unknown> } | null;
+  getAppSettingsSecretsSnapshot: () => Record<string, unknown> | null;
   patchAppSettingsAndSync: (
+    patch: Record<string, unknown>,
+    options?: { expectedRevision?: number; rebaseOnConflict?: boolean },
+  ) => Promise<{ ok: boolean; code?: string; snapshot?: { revision: number; settings: Record<string, unknown> } }>;
+  patchAppSettingsSecretsAndSync: (
     patch: Record<string, unknown>,
     options?: { expectedRevision?: number; rebaseOnConflict?: boolean },
   ) => Promise<{ ok: boolean; code?: string; snapshot?: { revision: number; settings: Record<string, unknown> } }>;
   loadNoteCitationStyle: () => string;
   saveNoteCitationStyle: (style: string) => Promise<void>;
+  loadModelPresetById: (id?: string | null) => Promise<{ id: string; apiKey: string; model: string } | null>;
 };
 
 test('Notes apa7 survives a later Reader write and a restart hydration', async () => {
@@ -179,4 +189,77 @@ test('a conflict on an explicitly stale citation-style write is rejected', async
   assert.equal(result.ok, false);
   assert.equal(result.code, 'SETTINGS_CONFLICT');
   assert.equal(main.state.settings.noteCitationStyle, 'gbt7714');
+});
+
+test('E1: saving a new API key updates canonicalSecrets immediately without restart', async () => {
+  const main = createMainStore();
+  main.state.secrets = {
+    translationApiKey: 'old-translation-key',
+    qaModelPresets: [
+      {
+        id: 'default',
+        name: 'Default',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'gpt-4o-mini',
+        apiKey: 'old-qa-key',
+        apiMode: 'chat_completions',
+      },
+    ],
+  };
+  (globalThis as any).__appSettingsBridge = main;
+  cache.resetAppSettingsCache();
+  await cache.hydrateAppSettings();
+
+  const initialPreset = await cache.loadModelPresetById('default');
+  assert.equal(initialPreset?.apiKey, 'old-qa-key');
+
+  const outcome = await cache.patchAppSettingsSecretsAndSync({
+    translationApiKey: 'new-translation-key',
+    qaModelPresets: [
+      {
+        id: 'default',
+        name: 'Default',
+        baseUrl: 'https://api.example.com/v1',
+        model: 'gpt-4o-mini',
+        apiKey: 'fresh-qa-key-2026',
+        apiMode: 'chat_completions',
+      },
+    ],
+  });
+  assert.equal(outcome.ok, true);
+
+  // 持久化完成且 pendingSecrets 清空后，内存快照与模型预设读取必须立即返回新 Key（不得回退旧值）。
+  assert.equal(cache.getAppSettingsSecretsSnapshot()?.translationApiKey, 'new-translation-key');
+  const updatedPreset = await cache.loadModelPresetById('default');
+  assert.equal(updatedPreset?.apiKey, 'fresh-qa-key-2026');
+
+  // 非密钥设置写入不得把 ReaderSettings 字段污染进 canonicalSecrets 快照
+  const settingsOutcome = await cache.patchAppSettingsAndSync({ smoothScroll: false, noteCitationStyle: 'apa7' });
+  assert.equal(settingsOutcome.ok, true);
+  const secretsAfterSettingsPatch = cache.getAppSettingsSecretsSnapshot() as Record<string, unknown> | null;
+  assert.equal(Object.prototype.hasOwnProperty.call(secretsAfterSettingsPatch ?? {}, 'smoothScroll'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(secretsAfterSettingsPatch ?? {}, 'noteCitationStyle'), false);
+  assert.equal(secretsAfterSettingsPatch?.translationApiKey, 'new-translation-key');
+});
+
+test('E1: a failed secrets patch rolls back to the last confirmed canonicalSecrets', async () => {
+  const main = createMainStore();
+  main.state.secrets = { embeddingApiKey: 'confirmed-key' };
+  (globalThis as any).__appSettingsBridge = main;
+  cache.resetAppSettingsCache();
+  await cache.hydrateAppSettings();
+
+  const staleRevision = cache.getAppSettingsSnapshot()!.revision;
+  await main.invoke('app_settings_patch', {
+    patch: { smoothScroll: false },
+    expectedRevision: staleRevision,
+  });
+
+  const failed = await cache.patchAppSettingsSecretsAndSync(
+    { embeddingApiKey: 'rejected-key' },
+    { expectedRevision: staleRevision, rebaseOnConflict: false },
+  );
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, 'SETTINGS_CONFLICT');
+  assert.equal(cache.getAppSettingsSecretsSnapshot()?.embeddingApiKey, 'confirmed-key');
 });

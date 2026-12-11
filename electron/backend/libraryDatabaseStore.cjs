@@ -8,7 +8,10 @@ const {
   libraryOrderClause,
   normalizePage,
 } = require('./libraryQuery.cjs');
-const { ensureQaSessionSchema } = require('./qaSessionStore.cjs');
+const {
+  deleteSessionsForPaperInDb,
+  ensureQaSessionSchema,
+} = require('./qaSessionStore.cjs');
 
 function openDatabase(databasePath) {
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
@@ -639,6 +642,7 @@ function deletePapersFromDb(db, paperIds = []) {  const ids = [...new Set((Array
     for (const paperId of ids) {
       deleted += Number(statement.run(paperId).changes) || 0;
     }
+    deleteSessionsForPaperInDb(db, ids);
     return deleted;
   });
 }
@@ -1172,47 +1176,11 @@ function nextUpdatedAt(previous) {
   return Math.max(Date.now(), (Number(previous) || 0) + 1);
 }
 
-function versionConflictError(kind, idValue, expectedUpdatedAt, currentUpdatedAt) {
-  const label = kind === 'category' ? 'Category' : 'Paper';
-  const code = kind === 'category' ? 'CATEGORY_CONFLICT' : 'PAPER_CONFLICT';
-  const error = new Error(
-    `${code}: ${label} ${idValue} was modified outside this call `
-    + `(expected updatedAt ${expectedUpdatedAt ?? 'none'}, current ${currentUpdatedAt ?? 'none'}). `
-    + 'Re-read the record and retry.',
-  );
-  error.code = code;
-  error.details = {
-    kind,
-    id: idValue,
-    expectedUpdatedAt: expectedUpdatedAt ?? null,
-    currentUpdatedAt: currentUpdatedAt ?? null,
-    retry: 're-read',
-  };
-  return error;
-}
-
-function versionRequiredError(kind, idValue) {
-  const label = kind === 'category' ? 'Category' : 'Paper';
-  const code = kind === 'category' ? 'CATEGORY_CONFLICT' : 'PAPER_CONFLICT';
-  const error = new Error(
-    `${code}: ${label} ${idValue} requires expectedUpdatedAt while PaperQuay is running. `
-    + 'Read the current version first, then retry the write.',
-  );
-  error.code = code;
-  error.details = { kind, id: idValue, reason: 'missing-version', retry: 're-read' };
-  return error;
-}
-
-function assertRecordVersion(kind, idValue, expectedUpdatedAt, currentUpdatedAt, requireVersion) {
-  const hasExpected = expectedUpdatedAt !== undefined && expectedUpdatedAt !== null;
-  if (!hasExpected) {
-    if (requireVersion) throw versionRequiredError(kind, idValue);
-    return;
-  }
-  if (Number(expectedUpdatedAt) !== Number(currentUpdatedAt ?? 0)) {
-    throw versionConflictError(kind, idValue, expectedUpdatedAt, currentUpdatedAt ?? 0);
-  }
-}
+const {
+  assertRecordVersion,
+  versionConflictError,
+  versionRequiredError,
+} = require('../shared/recordVersion.cjs');
 
 /**
  * 单篇文献的版本检查写入：读取、校验、变更与 UPSERT 在同一事务内完成。
@@ -1224,7 +1192,10 @@ function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, 
   if (!current) throw new Error(`Paper does not exist: ${idValue}`);
 
   assertRecordVersion('paper', idValue, expectedUpdatedAt, current.updatedAt, requireVersion);
-  change(current);
+  const changeResult = change(current);
+  if (changeResult === false) {
+    return current;
+  }
   current.updatedAt = nextUpdatedAt(current.updatedAt);
   writePaperRowAndRelations(db, current);
   return getPaperFromDb(db, idValue);
@@ -1247,7 +1218,12 @@ function applyPaperChanges(db, { changes = [], requireVersion = false } = {}) {
   });
 }
 
-/** 分类单行写入：创建或更新，可带版本检查。 */
+/**
+ * 分类单行写入：创建或更新，可带版本检查。
+ * @param {any} db
+ * @param {any} category
+ * @param {{ expectedUpdatedAt?: number | null; requireVersion?: boolean }} [options]
+ */
 function saveCategoryToDb(db, category, { expectedUpdatedAt, requireVersion = false } = {}) {
   const idValue = cleanString(category?.id);
   if (!idValue) throw new Error('Category id is required');
@@ -1312,6 +1288,8 @@ function getCategoryFromDb(db, categoryId) {
 /**
  * 删除文献的原子路径：同一事务内读取文献、生成删除预览并校验 previewVersion，再删除记录。
  * `describe` 由调用方提供，返回 { previewVersion, ... }；不匹配即抛 PAPER_CONFLICT。
+ * @param {any} db
+ * @param {{ paperIds?: string[]; expectedPreviewVersion?: string | null; requirePreview?: boolean; describe?: Function }} [options]
  */
 function deletePapersWithPreviewFromDb(db, {
   paperIds = [],
@@ -1336,12 +1314,14 @@ function deletePapersWithPreviewFromDb(db, {
     });
 
     if (requirePreview && !expectedPreviewVersion) {
+      /** @type {Error & { code?: string; details?: Record<string, unknown> }} */
       const error = new Error('Delete preview version is required while PaperQuay is running.');
       error.code = 'PAPER_CONFLICT';
       error.details = { reason: 'missing-preview-version', retry: 'preview' };
       throw error;
     }
     if (expectedPreviewVersion && description.previewVersion !== expectedPreviewVersion) {
+      /** @type {Error & { code?: string; details?: Record<string, unknown> }} */
       const error = new Error(
         'Delete preview is stale: papers or attachments changed after the preview. Re-run the preview and retry.',
       );
@@ -1357,19 +1337,46 @@ function deletePapersWithPreviewFromDb(db, {
 
     const deleteStatement = db.prepare('DELETE FROM papers WHERE id = ?');
     for (const paper of papers) deleteStatement.run(paper.id);
+    deleteSessionsForPaperInDb(db, papers.map((paper) => paper.id));
 
     return { ...description, papers: papers.map((paper) => ({ id: paper.id, title: paper.title })) };
   });
 }
 
-function deleteCategoriesFromDb(db, { categoryIds = [], expectedVersions = null, requireVersion = false } = {}) {
-  const ids = [...new Set((Array.isArray(categoryIds) ? categoryIds : []).map(cleanString).filter(Boolean))];
-  if (ids.length === 0) return { deletedCategoryIds: [], affectedPaperIds: [] };
+function deleteCategoriesFromDb(db, {
+  categoryIds = [],
+  expectedVersions = null,
+  requireVersion = false,
+  strictDescendantVersions = false,
+} = {}) {
+  const seedIds = [...new Set((Array.isArray(categoryIds) ? categoryIds : []).map(cleanString).filter(Boolean))];
+  if (seedIds.length === 0) return { deletedCategoryIds: [], affectedPaperIds: [] };
 
   return withTransaction(db, () => {
+    // 在事务内基于最新分类树实时递归收集全部后代，避免并发新增子分类变成孤儿或漏检版本。
+    const allRows = db.prepare('SELECT id, parent_id AS parentId, is_system AS isSystem FROM categories').all();
+    const byId = new Map(allRows.map((row) => [row.id, row]));
+    for (const seedId of seedIds) {
+      if (!byId.has(seedId)) throw new Error(`Category does not exist: ${seedId}`);
+    }
+
+    const expandedIds = new Set(seedIds);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const row of allRows) {
+        if (row.parentId && expandedIds.has(row.parentId) && !expandedIds.has(row.id)) {
+          expandedIds.add(row.id);
+          changed = true;
+        }
+      }
+    }
+
+    const ids = [...expandedIds];
     const rows = ids.map((categoryId) => {
       const category = getCategoryFromDb(db, categoryId);
       if (!category) throw new Error(`Category does not exist: ${categoryId}`);
+      if (category.isSystem) throw new Error('系统分类不能修改或删除');
       return category;
     });
 
@@ -1377,7 +1384,9 @@ function deleteCategoriesFromDb(db, { categoryIds = [], expectedVersions = null,
       for (const category of rows) {
         const expected = expectedVersions[category.id];
         if (expected === undefined || expected === null) {
-          if (requireVersion) throw versionRequiredError('category', category.id);
+          if (requireVersion || strictDescendantVersions) {
+            throw versionRequiredError('category', category.id);
+          }
           continue;
         }
         assertRecordVersion('category', category.id, expected, category.updatedAt, requireVersion);
@@ -1398,13 +1407,14 @@ function deleteCategoriesFromDb(db, { categoryIds = [], expectedVersions = null,
   });
 }
 
-/** 单篇删除：papers 行删除后关联表（含 paper_references）经外键级联清理。 */
+/** 单篇删除：papers 行删除后关联表（含 paper_references 与单篇 QA 会话）同事务级联清理。 */
 function deletePaperFromDb(db, paperId) {
   const id = cleanString(paperId);
   if (!id) return;
 
   withTransaction(db, () => {
     db.prepare('DELETE FROM papers WHERE id = ?').run(id);
+    deleteSessionsForPaperInDb(db, id);
   });
 }
 
@@ -2015,5 +2025,6 @@ module.exports = {
   createLibraryDatabaseStore,
   getPaperFromDb,
   findAttachmentsByStoredPathInDb,
+  listCategoriesWithCountsFromDb,
   loadLibrarySettingsFromDb,
 };

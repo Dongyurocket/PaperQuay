@@ -190,8 +190,8 @@ function relationStorePath(appPaths) {
 
 let retiredAiRelationMigrationInFlight = false;
 
-function readRelationStore(appPaths) {
-  if (!retiredAiRelationMigrationInFlight) {
+function readRelationStore(appPaths, { readOnly = false } = {}) {
+  if (!readOnly && !retiredAiRelationMigrationInFlight) {
     retiredAiRelationMigrationInFlight = true;
     try {
       migrateRetiredAiRelations(appPaths);
@@ -217,12 +217,21 @@ function readRelationStore(appPaths) {
   try {
     raw = JSON.parse(rawText);
   } catch {
+    if (readOnly) {
+      throw Object.assign(
+        new Error(`Knowledge graph relation store is corrupted: ${filePath}.`),
+        { code: 'GRAPH_RELATION_STORE_CORRUPT', backupPath: null },
+      );
+    }
     throw corruptedRelationStoreError(filePath);
   }
 
+  const relations = Array.isArray(raw?.relations) ? raw.relations : [];
   return {
     version: 1,
-    relations: Array.isArray(raw?.relations) ? raw.relations : [],
+    relations: readOnly
+      ? relations.filter((relation) => cleanString(relation?.type) !== 'ai_suggested')
+      : relations,
   };
 }
 
@@ -348,8 +357,8 @@ function migrateRetiredAiRelations(appPaths) {
   return { cleaned: retired.length, backupPath };
 }
 
-function listCustomRelations(appPaths) {
-  return readRelationStore(appPaths)
+function listCustomRelations(appPaths, options = {}) {
+  return readRelationStore(appPaths, { readOnly: Boolean(options?.readOnly) })
     .relations
     .map((item) => normalizeCustomRelation(item, { strict: false }))
     .filter(Boolean);
@@ -1222,6 +1231,11 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
       const statuses = await Promise.resolve(ragStore.listIndexStatuses());
       const grouped = groupRagIndexStatuses(Array.isArray(statuses) ? statuses : []);
       for (const paper of library.papers) {
+        if (paper.ragEnabled === false) {
+          ragStatusByPaperId.set(paper.id, 'excluded');
+          canonicalDocKeyByPaperId.set(paper.id, paper.id);
+          continue;
+        }
         const bareEntries = grouped[paper.id] ?? [];
         const prefixedKey = `${NATIVE_LIBRARY_PREFIX}${paper.id}`;
         const prefixedEntries = grouped[prefixedKey] ?? [];
@@ -1299,7 +1313,7 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
         readingProgress: Number.isFinite(Number(paper.readingProgress))
           ? Math.max(0, Math.min(1, Number(paper.readingProgress)))
           : 0,
-        ragStatus: ragStatusByPaperId.get(paper.id) ?? 'none',
+        ragStatus: paper.ragEnabled === false ? 'excluded' : (ragStatusByPaperId.get(paper.id) ?? 'none'),
         size: 26,
       });
     }
@@ -1694,8 +1708,11 @@ function createKnowledgeGraphCommands(context) {
       const cached = snapshotCache.get(request, revision);
       if (cached) return cached;
 
+      const startGen = typeof snapshotCache.stats === 'function'
+        ? snapshotCache.stats().generation
+        : undefined;
       const snapshot = await createKnowledgeGraphSnapshot(context, request);
-      snapshotCache.set(request, revision, snapshot);
+      snapshotCache.set(request, revision, snapshot, startGen);
       return snapshot;
     },
     knowledge_graph_invalidate_cache() {
@@ -1708,6 +1725,7 @@ function createKnowledgeGraphCommands(context) {
     knowledge_graph_list_relations() {
       return listCustomRelations(context.appPaths);
     },
+    /** @param {{ request?: Record<string, any> }} args */
     knowledge_graph_create_relation({ request = {} }) {
       if (request.type && request.type !== 'custom_relation') {
         throw new Error('Invalid graph relation type.');
@@ -1735,6 +1753,7 @@ function createKnowledgeGraphCommands(context) {
       snapshotCache.invalidate();
       return relation;
     },
+    /** @param {{ relationId?: string; request?: Record<string, any> }} args */
     knowledge_graph_update_relation({ relationId = '', request = {} }) {
       const targetId = cleanString(relationId);
       if (!targetId) throw new Error('relationId is required');
@@ -1812,5 +1831,6 @@ module.exports = {
   migrateRetiredAiRelations,
   normalizeCustomRelation,
   normalizeDoi,
+  normalizeReferenceCandidate,
   referenceCandidatesFromCache,
 };

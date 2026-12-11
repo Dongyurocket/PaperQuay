@@ -64,41 +64,56 @@ test('attach_translated_pdf copies, replaces, and removes the stored translation
     const firstSource = writeFakePdf(sourceDir, 'translated-v1.pdf', 'v1');
     const secondSource = writeFakePdf(sourceDir, 'translated-v2.pdf', 'v2');
 
-    const first = await service.attachTranslatedPdf({ paperId, sourcePath: firstSource });
+    const first = await service.attachTranslatedPdf({ paperId, sourcePath: firstSource, language: 'zh-CN' });
+    assert.equal(first.attached, true);
+    assert.equal(first.duplicate, false);
     assert.equal(first.replaced, false);
+    assert.equal(first.language, 'zh-CN');
     assert.equal(first.pageCountMismatch, null);
     assert.equal(existsSync(first.storedPath), true);
     assert.match(first.storedPath, /translated-pdfs/);
     assert.equal(existsSync(firstSource), true);
 
+    // Re-attaching identical bytes reports duplicate: true without copying again.
+    const dup = await service.attachTranslatedPdf({ paperId, sourcePath: firstSource, language: 'zh-CN' });
+    assert.equal(dup.attached, false);
+    assert.equal(dup.duplicate, true);
+    assert.equal(dup.replaced, false);
+    assert.equal(dup.attachmentId, first.attachmentId);
+
     const details = service.getPaperDetails({ paperId });
     const translated = details.attachments.filter((item: { kind: string }) => item.kind === 'translated-pdf');
     assert.equal(translated.length, 1);
     assert.equal(translated[0].id, first.attachmentId);
+    assert.equal(translated[0].language, 'zh-CN');
     assert.equal(typeof translated[0].relativePath, 'string');
 
-    const second = await service.attachTranslatedPdf({ paperId, sourcePath: secondSource });
-    assert.equal(second.replaced, true);
+    const second = await service.attachTranslatedPdf({ paperId, sourcePath: secondSource, language: 'ja' });
+    assert.equal(second.attached, true);
+    assert.equal(second.duplicate, false);
+    assert.equal(second.replaced, false);
+    assert.equal(second.language, 'ja');
     assert.notEqual(second.attachmentId, first.attachmentId);
     assert.equal(existsSync(first.storedPath), true);
     assert.equal(existsSync(second.storedPath), true);
 
-    const replacedDetails = service.getPaperDetails({ paperId });
+    const multiDetails = service.getPaperDetails({ paperId });
     assert.equal(
-      replacedDetails.attachments.filter((item: { kind: string }) => item.kind === 'translated-pdf').length,
+      multiDetails.attachments.filter((item: { kind: string }) => item.kind === 'translated-pdf').length,
       2,
     );
 
-    const removed = await service.removeTranslatedPdf({ paperId, deleteFile: true });
-    assert.equal(removed.attachmentId, second.attachmentId);
-    assert.equal(existsSync(second.storedPath), false);
-    assert.equal(existsSync(secondSource), true);
+    const removed = await service.removeTranslatedPdf({ paperId, attachmentId: first.attachmentId, deleteFile: true });
+    assert.equal(removed.attachmentId, first.attachmentId);
+    assert.equal(removed.deletedFile, true);
+    assert.equal(existsSync(first.storedPath), false);
+    assert.equal(existsSync(firstSource), true);
     const afterRemove = service.getPaperDetails({ paperId });
     assert.equal(
       afterRemove.attachments.filter((item: { kind: string }) => item.kind === 'translated-pdf').length,
       1,
     );
-    assert.equal(afterRemove.attachments.find((item: { kind: string }) => item.kind === 'translated-pdf').id, first.attachmentId);
+    assert.equal(afterRemove.attachments.find((item: { kind: string }) => item.kind === 'translated-pdf').id, second.attachmentId);
   } finally {
     cleanupDir(dir);
   }

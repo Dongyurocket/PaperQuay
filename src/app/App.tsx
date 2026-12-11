@@ -1,4 +1,4 @@
-import { Component, Suspense, lazy, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
 import {
   FilePlus2,
   GitBranch,
@@ -38,9 +38,7 @@ import { useWorkspaceRestore, type AppWorkspaceKey } from './useWorkspaceRestore
 import { startExternalWriteBridge } from '../services/externalWrite';
 import { cleanupRetiredAgentLocalState } from '../services/retiredAgentCleanup';
 import { ensureQaSessionsMigratedToSqlite } from '../services/qaSessions';
-import { AppSettingsWindow } from './settings/AppSettingsWindow';
 import { getAppSettingsSnapshot } from './settings/appSettingsCache';
-import { useAppSettingsStore } from './settings/useAppSettingsStore';
 
 type UiLanguage = 'zh-CN' | 'en-US';
 
@@ -84,6 +82,7 @@ const LazyGraphWorkspace = lazy(() => {
 interface WorkspaceErrorBoundaryProps {
   children: ReactNode;
   name: string;
+  uiLanguage: UiLanguage;
   resetKey: string;
 }
 
@@ -110,11 +109,14 @@ class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProps, Work
 
   render() {
     if (this.state.error) {
+      const isEnglish = this.props.uiLanguage === 'en-US';
       return (
         <div className="flex h-full min-h-0 items-center justify-center rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-6">
           <div className="max-w-xl rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface)] p-4 shadow-[var(--pq-shadow-soft)]">
             <div className="text-sm font-semibold text-[var(--pq-text)]">
-              {this.props.name} workspace failed to load
+              {isEnglish
+                ? `${this.props.name} workspace failed to load`
+                : `${this.props.name}工作区加载失败`}
             </div>
             <pre className="mt-3 max-h-44 overflow-auto whitespace-pre-wrap rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] p-3 text-xs leading-5 text-[var(--pq-text-muted)]">
               {this.state.error.message}
@@ -124,7 +126,7 @@ class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProps, Work
               className="pq-button mt-3 h-8 px-3 text-xs"
               onClick={() => this.setState({ error: null })}
             >
-              Reload workspace
+              {isEnglish ? 'Reload workspace' : '重新加载工作区'}
             </button>
           </div>
         </div>
@@ -250,14 +252,14 @@ function App() {
     };
   }, []);
 
-  const dispatchReaderAction = (action: () => void) => {
+  const dispatchReaderAction = useCallback((action: () => void) => {
     setActiveTab(HOME_TAB_ID);
     window.setTimeout(action, 0);
-  };
+  }, [setActiveTab]);
 
-  const handleOpenStandalonePdf = () => {
+  const handleOpenStandalonePdf = useCallback(() => {
     dispatchReaderAction(emitOpenStandalonePdf);
-  };
+  }, [dispatchReaderAction]);
 
   useEffect(() => {
     const handleJumpToReader = () => {
@@ -281,16 +283,21 @@ function App() {
     };
   }, [setActiveTab]);
 
-  const handleOpenPreferences = () => {
-    // 文库（Reader）保留完整阅读设置窗口；Notes / Graph 打开应用级设置，
-    // 两者共享 backup/MCP/updates 组件与主进程设置文档。
-    if (activeWorkspace === 'library') {
-      emitOpenPreferences();
+  const handleOpenPreferences = useCallback(() => {
+    // D4：全应用收敛为单一设置窗口（ReaderPreferencesWindow），通过 Portal 覆盖在任意工作区上方；
+    // 从笔记或图谱工作区进入时默认定位到「常规」（含界面语言与笔记/Vault 设置）。
+    if (activeWorkspace === 'notes' || activeWorkspace === 'graph') {
+      emitOpenPreferences('general');
       return;
     }
 
-    useAppSettingsStore.getState().openSettings('general');
-  };
+    emitOpenPreferences();
+  }, [activeWorkspace]);
+
+  const handleCycleThemeMode = useCallback(() => {
+    const nextMode = themeMode === 'light' ? 'dark' : themeMode === 'dark' ? 'system' : 'light';
+    setThemeMode(nextMode);
+  }, [setThemeMode, themeMode]);
 
   // 全局命令与快捷键：App 层统一注册导航类动作，feature 层可按需追加。
   useEffect(() => {
@@ -306,7 +313,7 @@ function App() {
         id: 'nav.notes',
         title: isEnglish ? 'Go to Notes' : '切换到笔记',
         group: isEnglish ? 'Navigation' : '导航',
-        keywords: ['notes', 'bijij'],
+        keywords: ['notes', 'biji'],
         run: () => openNotesTab(),
       },
       {
@@ -354,24 +361,19 @@ function App() {
       },
     ]);
   }, [
-    activeWorkspace,
     closeTab,
+    handleCycleThemeMode,
+    handleOpenPreferences,
     handleOpenStandalonePdf,
     isEnglish,
     openGraphTab,
     openNotesTab,
     setActiveTab,
-    themeMode,
   ]);
 
   useGlobalShortcuts({
     onCommandPalette: () => setCommandPaletteOpen((value) => !value),
   });
-
-  const handleCycleThemeMode = () => {
-    const nextMode = themeMode === 'light' ? 'dark' : themeMode === 'dark' ? 'system' : 'light';
-    setThemeMode(nextMode);
-  };
 
   const handleWindowMinimize = () => {
     void appWindow.minimize().catch(console.error);
@@ -564,7 +566,11 @@ function App() {
               className="h-full min-h-0 overflow-hidden"
               hidden={activeWorkspace !== 'library'}
             >
-              <WorkspaceErrorBoundary name="Library" resetKey={activeWorkspace}>
+              <WorkspaceErrorBoundary
+                name={isEnglish ? 'Library' : '文库'}
+                uiLanguage={uiLanguage}
+                resetKey={activeWorkspace}
+              >
                 <Reader workspaceActive={activeWorkspace === 'library'} />
               </WorkspaceErrorBoundary>
             </div>
@@ -576,7 +582,11 @@ function App() {
               className="h-full min-h-0 overflow-hidden rounded-[var(--pq-radius-md)]"
               hidden={activeWorkspace !== 'notes'}
             >
-              <WorkspaceErrorBoundary name="Notes" resetKey={activeWorkspace}>
+              <WorkspaceErrorBoundary
+                name={isEnglish ? 'Notes' : '笔记'}
+                uiLanguage={uiLanguage}
+                resetKey={activeWorkspace}
+              >
                 {mountNotes ? (
                   <Suspense fallback={null}>
                     <LazyNotesWorkspace workspaceActive={activeWorkspace === 'notes'} />
@@ -592,7 +602,11 @@ function App() {
               className="h-full min-h-0 overflow-hidden rounded-[var(--pq-radius-md)]"
               hidden={activeWorkspace !== 'graph'}
             >
-              <WorkspaceErrorBoundary name="Graph" resetKey={activeWorkspace}>
+              <WorkspaceErrorBoundary
+                name={isEnglish ? 'Graph' : '图谱'}
+                uiLanguage={uiLanguage}
+                resetKey={activeWorkspace}
+              >
                 {mountGraph ? (
                   <Suspense fallback={null}>
                     <LazyGraphWorkspace workspaceActive={activeWorkspace === 'graph'} />
@@ -606,7 +620,6 @@ function App() {
         <Toaster />
         <TaskCenter />
         <ConfirmHost />
-        <AppSettingsWindow />
         <CommandPalette open={commandPaletteOpen} onClose={() => setCommandPaletteOpen(false)} />
       </div>
     </AppLocaleProvider>

@@ -23,6 +23,8 @@ interface PaperDetailsStatusBarProps {
   onTranslatePaper?: (paper: LiteraturePaper) => void;
   onGenerateSummary?: (paper: LiteraturePaper) => void;
   onSetRagMembership?: (paper: LiteraturePaper, enabled: boolean) => void;
+  /** 移出本地知识库必须走统一的二次确认回调，禁止绕过删索引确认对话框。 */
+  onRequestExcludeRag?: (paper: LiteraturePaper) => void;
   onIndexPaperRag?: (paper: LiteraturePaper) => void;
   onGenerateTranslatedPdf?: (paper: LiteraturePaper) => void;
   onAttachTranslatedPdf?: (paper: LiteraturePaper) => void;
@@ -37,11 +39,16 @@ interface OpenMenu {
   entries: MenuEntry[];
 }
 
+type StatusChipTone = 'neutral' | 'muted' | 'success' | 'warning' | 'danger' | 'accent';
+
 function StatusChip({
   label,
   done,
   running,
   error,
+  tone,
+  hasMenu,
+  dataRagStatus,
   disabled,
   onClick,
   icon,
@@ -50,43 +57,61 @@ function StatusChip({
   done: boolean;
   running?: boolean;
   error?: boolean;
+  tone?: StatusChipTone;
+  hasMenu?: boolean;
+  dataRagStatus?: string;
   disabled?: boolean;
   onClick: (button: HTMLButtonElement) => void;
   icon: React.ReactNode;
 }) {
+  const resolvedTone: StatusChipTone = tone ?? (
+    error ? 'danger' : done ? 'success' : running ? 'accent' : 'neutral'
+  );
+  const showChevron = hasMenu ?? done;
   return (
     <button
       type="button"
+      data-rag-status={dataRagStatus}
+      data-chip-tone={resolvedTone}
+      aria-haspopup={showChevron ? 'menu' : undefined}
       disabled={disabled}
       onClick={(event) => onClick(event.currentTarget)}
       className={[
         'inline-flex h-7 items-center gap-1.5 rounded-[var(--pq-radius-sm)] border px-2 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50',
-        error
+        resolvedTone === 'danger'
           ? 'border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-text)] hover:border-[color-mix(in_srgb,var(--pq-danger)_48%,transparent)]'
-          : done
-            ? 'border-[color-mix(in_srgb,var(--pq-success)_32%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-text)] hover:border-[color-mix(in_srgb,var(--pq-success)_48%,transparent)]'
-            : running
-              ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-text)]'
-              : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+          : resolvedTone === 'warning'
+            ? 'border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)] hover:border-[color-mix(in_srgb,var(--pq-warning)_48%,transparent)]'
+            : resolvedTone === 'success'
+              ? 'border-[color-mix(in_srgb,var(--pq-success)_32%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-text)] hover:border-[color-mix(in_srgb,var(--pq-success)_48%,transparent)]'
+              : resolvedTone === 'accent'
+                ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-text)]'
+                : resolvedTone === 'muted'
+                  ? 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)]'
+                  : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
       ].join(' ')}
     >
       <span
         aria-hidden="true"
         className={[
           'inline-flex shrink-0 items-center',
-          error
+          resolvedTone === 'danger'
             ? 'text-[var(--pq-danger)]'
-            : done
-              ? 'text-[var(--pq-success)]'
-              : running
-                ? 'text-[var(--pq-accent)]'
-                : 'text-[var(--pq-text-faint)]',
+            : resolvedTone === 'warning'
+              ? 'text-[var(--pq-warning)]'
+              : resolvedTone === 'success'
+                ? 'text-[var(--pq-success)]'
+                : resolvedTone === 'accent'
+                  ? 'text-[var(--pq-accent)]'
+                  : resolvedTone === 'muted'
+                    ? 'text-[var(--pq-text-muted)]'
+                    : 'text-[var(--pq-text-faint)]',
         ].join(' ')}
       >
         {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : icon}
       </span>
       <span>{label}</span>
-      {done ? <ChevronDown aria-hidden="true" className="h-3 w-3 text-[var(--pq-text-muted)]" /> : null}
+      {showChevron ? <ChevronDown aria-hidden="true" className="h-3 w-3 text-[var(--pq-text-muted)]" /> : null}
     </button>
   );
 }
@@ -103,6 +128,7 @@ export default function PaperDetailsStatusBar({
   onTranslatePaper,
   onGenerateSummary,
   onSetRagMembership,
+  onRequestExcludeRag,
   onIndexPaperRag,
   onGenerateTranslatedPdf,
   onAttachTranslatedPdf,
@@ -141,7 +167,17 @@ export default function PaperDetailsStatusBar({
     }
   };
 
-  const ragDone = paper.ragEnabled === false || ragStatus === 'ready' || ragStatus === 'stale';
+  const effectiveRagStatus: LiteraturePaperRagStatus = paper.ragEnabled === false ? 'excluded' : ragStatus;
+  const ragTone: StatusChipTone = effectiveRagStatus === 'failed'
+    ? 'danger'
+    : effectiveRagStatus === 'stale'
+      ? 'warning'
+      : effectiveRagStatus === 'excluded'
+        ? 'muted'
+        : effectiveRagStatus === 'ready'
+          ? 'success'
+          : 'neutral';
+  const ragDone = effectiveRagStatus === 'ready';
   const mineruDone = Boolean(paperStatus?.mineruParsed || mineruTask?.status === 'success');
   const translationDone = translationTask?.status === 'success';
   const overviewDone = Boolean(paper.aiSummary?.trim() || overviewTask?.status === 'success');
@@ -149,13 +185,22 @@ export default function PaperDetailsStatusBar({
   const progress = useMemo(() => actionState ? getPaperTaskProgress(actionState) : null, [actionState]);
 
   const ragEntries: MenuEntry[] = [
-    {
-      id: 'toggle-rag',
-      label: paper.ragEnabled === false ? l('加入知识库', 'Include in Knowledge Base') : l('移出知识库', 'Exclude from Knowledge Base'),
-      icon: <Database className="h-4 w-4" />,
-      disabled: !onSetRagMembership || ragBusy,
-      onSelect: () => onSetRagMembership?.(paper, paper.ragEnabled === false),
-    },
+    paper.ragEnabled === false
+      ? {
+          id: 'toggle-rag',
+          label: l('加入知识库', 'Include in Knowledge Base'),
+          icon: <Database className="h-4 w-4" />,
+          disabled: !onSetRagMembership || ragBusy,
+          onSelect: () => onSetRagMembership?.(paper, true),
+        }
+      : {
+          id: 'toggle-rag',
+          label: l('移出知识库', 'Exclude from Knowledge Base'),
+          icon: <Database className="h-4 w-4" />,
+          tone: 'danger',
+          disabled: !onRequestExcludeRag || ragBusy,
+          onSelect: () => onRequestExcludeRag?.(paper),
+        },
     ...(paper.ragEnabled === false || !onIndexPaperRag ? [] : [{
       id: 'build-rag-index',
       label: ragStatus === 'failed'
@@ -202,7 +247,7 @@ export default function PaperDetailsStatusBar({
   return (
     <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-2.5">
       <div className="flex flex-wrap items-center gap-1.5">
-        <StatusChip label={ragStatusLabel(ragStatus, l)} done={ragDone} error={ragStatus === 'failed'} disabled={ragBusy && !ragDone} icon={<Database className="h-3.5 w-3.5" />} onClick={(button) => showMenu(button, ragEntries)} />
+        <StatusChip label={ragStatusLabel(effectiveRagStatus, l)} done={ragDone} tone={ragTone} hasMenu dataRagStatus={effectiveRagStatus} disabled={ragBusy && effectiveRagStatus === 'none'} icon={<Database className="h-3.5 w-3.5" />} onClick={(button) => showMenu(button, ragEntries)} />
         <StatusChip label="MinerU" done={mineruDone} running={mineruTask?.status === 'running'} error={mineruTask?.status === 'error'} disabled={!mineruDone && (anyTaskRunning || !onRunMineruParse)} icon={<Sparkles className="h-3.5 w-3.5" />} onClick={(button) => runOrMenu(button, mineruDone, mineruTask?.status === 'running', onRunMineruParse ? () => onRunMineruParse(paper) : undefined, 'MinerU')} />
         <StatusChip label={l('全文翻译', 'Translation')} done={translationDone} running={translationTask?.status === 'running'} error={translationTask?.status === 'error'} disabled={!translationDone && (anyTaskRunning || !onTranslatePaper)} icon={<Languages className="h-3.5 w-3.5" />} onClick={(button) => runOrMenu(button, translationDone, translationTask?.status === 'running', onTranslatePaper ? () => onTranslatePaper(paper) : undefined, l('全文翻译', 'translation'))} />
         <StatusChip label={l('AI 概览', 'AI Overview')} done={overviewDone} running={overviewTask?.status === 'running'} error={overviewTask?.status === 'error'} disabled={!overviewDone && (anyTaskRunning || !onGenerateSummary)} icon={<FileText className="h-3.5 w-3.5" />} onClick={(button) => runOrMenu(button, overviewDone, overviewTask?.status === 'running', onGenerateSummary ? () => onGenerateSummary(paper) : undefined, l('概览', 'Overview'))} />

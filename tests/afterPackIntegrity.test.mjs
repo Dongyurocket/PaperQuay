@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -7,6 +9,7 @@ const require = createRequire(import.meta.url);
 const {
   assertAsarIntegrityResourceEntries,
   assertPackagedElectronFuses,
+  assertPackagedRuntimeDependencies,
   assertWindowsAsarIntegrityResource,
   electronExecutablePath,
   resolveElectronFuseConfig,
@@ -192,4 +195,42 @@ test('non-Windows platforms skip the PE resource check', async () => {
     },
   });
   assert.equal(reads, 0);
+});
+
+test('F5: assertPackagedRuntimeDependencies hard-fails on missing or corrupt app.asar when asar is enabled', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pq-afterpack-asar-'));
+  try {
+    const resourcesDir = path.join(dir, 'resources');
+    await fs.mkdir(path.join(resourcesDir, 'app', 'electron'), { recursive: true });
+    await fs.writeFile(path.join(resourcesDir, 'app', 'electron', 'preload.bundle.cjs'), '// fallback\n');
+
+    const makeCtx = (asarConfig) => ({
+      appOutDir: dir,
+      electronPlatformName: 'win32',
+      packager: {
+        projectDir: process.cwd(),
+        config: { asar: asarConfig },
+        getResourcesDir: () => resourcesDir,
+      },
+    });
+
+    // Missing app.asar must hard-fail for both boolean true and object asar configs
+    await assert.rejects(
+      assertPackagedRuntimeDependencies(makeCtx(true)),
+      /app\.asar is missing/i,
+    );
+    await assert.rejects(
+      assertPackagedRuntimeDependencies(makeCtx({ smartUnpack: true })),
+      /app\.asar is missing/i,
+    );
+
+    // Corrupt app.asar must hard-fail instead of falling back to resources/app
+    await fs.writeFile(path.join(resourcesDir, 'app.asar'), 'NOT_A_VALID_ASAR_ARCHIVE');
+    await assert.rejects(
+      assertPackagedRuntimeDependencies(makeCtx(true)),
+      /Failed to read app\.asar/i,
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

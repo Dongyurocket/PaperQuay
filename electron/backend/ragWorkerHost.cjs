@@ -61,6 +61,7 @@ const DEFAULT_MAX_RESTARTS = 3;
 const DEFAULT_RESTART_WINDOW_MS = 60_000;
 
 function makeWorkerError(message, code) {
+  /** @type {Error & { code?: string }} */
   const error = new Error(message);
   if (code) error.code = code;
   return error;
@@ -257,6 +258,7 @@ function createRagWorkerStore(appPaths, options = {}) {
     } else {
       const closeId = nextId;
       nextId += 1;
+      /** @type {(ok: boolean) => void} */
       let settleReply = () => {};
       const closedReply = new Promise((resolve) => {
         settleReply = resolve;

@@ -20,7 +20,7 @@ function flushAsync() {
 // deepStrictEqual would fail on identical structure. Round-trip before comparing.
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-function createMainHarness() {
+function createMainHarness({ singleInstanceLock = true } = {}) {
   process.env.VITE_DEV_SERVER_URL = DEV_SERVER_URL;
 
   const ipcHandlers = new Map();
@@ -32,6 +32,8 @@ function createMainHarness() {
   const ackCalls = [];
   const backendInvokeCalls = [];
   const approvedReadPaths = [];
+  const approvedReadPathBatches = [];
+  const restoreCalls = [];
   const loadCalls = [];
   const exitCalls = [];
   const clipboardState = { text: '' };
@@ -112,7 +114,7 @@ function createMainHarness() {
 
   const app = {
     isPackaged: false,
-    requestSingleInstanceLock: () => true,
+    requestSingleInstanceLock: () => singleInstanceLock,
     whenReady: () => readyPromise,
     on(event, handler) {
       appListeners.set(event, handler);
@@ -142,13 +144,20 @@ function createMainHarness() {
     approveReadPath(filePath) {
       approvedReadPaths.push(filePath);
     },
+    approveReadPaths(filePaths) {
+      approvedReadPathBatches.push([...filePaths]);
+      approvedReadPaths.push(...filePaths);
+    },
     pathPolicy: { isPdfPathAllowed: () => false },
     close() {},
     shutdown: async () => ({ drained: true }),
   };
 
   const backupImport = {
-    applyPendingBackupRestore: async () => ({}),
+    applyPendingBackupRestore: async () => {
+      restoreCalls.push('applyPendingBackupRestore');
+      return {};
+    },
     repairRestoredBackupPaths: async () => {},
     cleanupOrphanBackupImports: async () => {},
     getRendererRestorePayload: () => restorePayload,
@@ -269,6 +278,8 @@ function createMainHarness() {
     ackCalls,
     backendInvokeCalls,
     approvedReadPaths,
+    approvedReadPathBatches,
+    restoreCalls,
     loadCalls,
     restorePayload,
     exitCalls,
@@ -419,17 +430,31 @@ test('will-navigate allows the trusted dev URL and blocks https/file escapes', a
   ]);
 });
 
-test('preload read-path approval is limited to the main window and string paths', async () => {
+test('preload read-path approval is limited to the main window trusted frame and string paths', async () => {
   const harness = createMainHarness();
   await harness.ready();
   const approve = harness.ipcListeners.get('paperquay:approve-read-paths');
   const mainContentsId = harness.mainContentsId();
 
-  approve({ sender: { id: mainContentsId + 1 } }, ['C:\\papers\\a.pdf']);
+  approve({ sender: { id: mainContentsId + 1 }, senderFrame: TRUSTED_FRAME }, ['C:\\papers\\a.pdf']);
   assert.deepEqual(harness.approvedReadPaths, []);
 
-  approve({ sender: { id: mainContentsId } }, ['C:\\papers\\a.pdf', 42, '', null]);
-  assert.deepEqual(harness.approvedReadPaths, ['C:\\papers\\a.pdf']);
+  // Missing frame, subframe, or untrusted URL must be rejected even on mainContentsId.
+  approve({ sender: { id: mainContentsId } }, ['C:\\papers\\a.pdf']);
+  approve({ sender: { id: mainContentsId }, senderFrame: { url: DEV_SERVER_URL, parent: {} } }, ['C:\\papers\\a.pdf']);
+  approve({ sender: { id: mainContentsId }, senderFrame: { url: 'https://evil.example', parent: null } }, ['C:\\papers\\a.pdf']);
+  assert.deepEqual(harness.approvedReadPaths, []);
+
+  approve({ sender: { id: mainContentsId }, senderFrame: TRUSTED_FRAME }, ['C:\\papers\\a.pdf', 'C:\\papers\\b.pdf', 42, '', null]);
+  assert.deepEqual(harness.approvedReadPaths, ['C:\\papers\\a.pdf', 'C:\\papers\\b.pdf']);
+  assert.equal(harness.approvedReadPathBatches.length, 1, 'multiple dragged paths must trigger exactly 1 batch approval call');
+});
+
+test('A5: failed single-instance lock aborts whenReady before restore or window creation', async () => {
+  const harness = createMainHarness({ singleInstanceLock: false });
+  await harness.ready();
+  assert.equal(harness.windows.length, 0);
+  assert.deepEqual(harness.restoreCalls, []);
 });
 
 test('clipboard commands run in the main process and accept only bounded strings', async () => {

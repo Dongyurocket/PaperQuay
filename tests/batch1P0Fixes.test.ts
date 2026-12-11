@@ -388,7 +388,14 @@ test('Group 2: commitStagedRebuild enforces exact chunkId set, cleanupOrphanStag
       db.prepare(
         "INSERT INTO rag_index_staging_meta (document_key, source_type, source_signature, embedding_model_key, extractor_version, total_chunk_count, started_at) VALUES ('doc-1', 'pdf-text', 'pdf-sig-2', 'model-a', NULL, 1, 1)",
       ).run();
+      // Default 1h time-window guard protects recent staging rows; forced/aged cleanup removes orphans.
       cleanupOrphanStaging(db);
+      const recentMineruStaging = db
+        .prepare("SELECT COUNT(*) AS count FROM rag_index_staging WHERE document_key = 'doc-1' AND source_type = 'mineru-markdown'")
+        .get() as { count: number };
+      assert.ok(recentMineruStaging.count > 0, 'recent orphan staging rows must be preserved by default time window');
+
+      cleanupOrphanStaging(db, { force: true });
 
       const mineruStaging = db
         .prepare("SELECT COUNT(*) AS count FROM rag_index_staging WHERE document_key = 'doc-1' AND source_type = 'mineru-markdown'")
@@ -822,29 +829,41 @@ test('Group 4: background Tab QA persistence, multi-citation regex, garbled copy
   const root = process.cwd();
   const read = (rel: string) => readFileSync(path.join(root, rel), 'utf8');
 
-  // 1. useReaderDocument.ts effect_254 & effect_255 are no longer gated by !isActive
+  // 1. useReaderDocument.ts QA persistence & unload flush useEffects are no longer gated by !isActive
   const docHook = read('src/features/reader/hooks/useReaderDocument.ts');
-  const e254Start = docHook.indexOf('const effect_254');
-  const e255Start = docHook.indexOf('const effect_255');
+  const e254Marker = docHook.lastIndexOf('qaHistoryReadyWorkspaceRef.current !== currentDocument.workspaceId');
+  const e254Start = docHook.lastIndexOf('useEffect(() => {', e254Marker);
+  const e255Marker = docHook.indexOf('const handleBeforeUnload = () => forceSaveCurrentPaperHistoryRef.current();', e254Marker);
+  const e255Start = docHook.lastIndexOf('useEffect(() => {', e255Marker);
   const e255End = docHook.indexOf('const handleSplitResizeStart', e255Start);
-  assert.doesNotMatch(docHook.slice(e254Start, e255Start), /!isActive/, 'effect_254 must persist background tabs too');
-  assert.doesNotMatch(docHook.slice(e255Start, e255End), /!isActive/, 'effect_255 must flush background tabs on unload/unmount');
+  assert.ok(e254Start > 0 && e255Start > e254Start && e255End > e255Start, 'inline persistence and unload useEffects must exist');
+  assert.doesNotMatch(docHook.slice(e254Start, e255Start), /!isActive/, 'QA persistence effect must persist background tabs too');
+  assert.doesNotMatch(docHook.slice(e255Start, e255End), /!isActive/, 'unload flush effect must flush background tabs on unload/unmount');
 
-  // 2. useReaderQa.ts commits trigger immediate persistence, pass maxOutputTokens, fall back scope when RAG off, and include 4 scope deps in useMemo
+  // 2. useQaStreaming.ts & useReaderQa.ts commits trigger immediate persistence, pass maxOutputTokens, fall back scope when RAG off, and include 4 scope deps in useMemo
+  const qaStreamingHook = read('src/features/reader/hooks/useQaStreaming.ts');
   const qaHook = read('src/features/reader/hooks/useReaderQa.ts');
-  assert.match(qaHook, /forceSaveCurrentPaperHistoryRef\.current\(\)/);
-  assert.match(qaHook, /maxOutputTokens:\s*activeQaPreset\.maxOutputTokens/);
-  assert.match(qaHook, /effectiveQaScopeMode:\s*ReaderQaScopeMode\s*=\s*ragEnabledForQa\s*\?\s*qaScopeMode\s*:\s*'current'/);
+  assert.match(qaStreamingHook, /forceSaveCurrentPaperHistoryRef\.current\(\)/);
+  assert.match(qaStreamingHook, /maxOutputTokens:\s*activeQaPreset\.maxOutputTokens/);
+  assert.match(qaStreamingHook, /effectiveQaScopeMode:\s*ReaderQaScopeMode\s*=\s*ragEnabledForQa\s*\?\s*qaScopeMode\s*:\s*'current'/);
   const memoStart = qaHook.indexOf('const assistantSidebarProps = useMemo');
-  const memoEnd = qaHook.indexOf('const effect_265', memoStart);
+  const memoEnd = qaHook.indexOf('const handleBridgeTranslate', memoStart);
+  assert.ok(memoStart > 0 && memoEnd > memoStart, 'assistantSidebarProps useMemo must exist before bridge handlers');
   const memoBlock = qaHook.slice(memoStart, memoEnd);
-  const memoDeps = memoBlock.slice(memoBlock.lastIndexOf('['), memoBlock.lastIndexOf(']'));
+  const memoDepsStart = memoBlock.indexOf('[\n      activeNoteId');
+  const memoDepsEnd = memoBlock.indexOf('],', memoDepsStart);
+  assert.ok(memoDepsStart > 0 && memoDepsEnd > memoDepsStart, 'assistantSidebarProps useMemo must declare a dependency array');
+  const memoDeps = memoBlock.slice(memoDepsStart, memoDepsEnd);
   for (const dep of ['qaScopeMode', 'qaScopePaperIds', 'qaScopePaperOptions', 'updateQaScope']) {
     assert.match(memoDeps, new RegExp(`\\b${dep}\\b`), `assistantSidebarProps useMemo must depend on ${dep}`);
   }
 
-  // 3. readerQaCitations.ts & assistantSidebarChat.tsx support Chinese punctuation & [S1, S2] without garbled '?' or '路'
-  const chatUi = read('src/features/reader/assistantSidebarChat.tsx');
+  // 3. readerQaCitations.ts & assistantSidebarChat.tsx (+ chat/*) support Chinese punctuation & [S1, S2] without garbled '?' or '路'
+  const chatUi = [
+    read('src/features/reader/assistantSidebarChat.tsx'),
+    read('src/features/reader/chat/QaComposerBar.tsx'),
+    read('src/features/reader/chat/chatHelpers.ts'),
+  ].join('\n');
   const citeUtils = read('src/features/reader/readerQaCitations.ts');
   assert.ok(citeUtils.includes('[,，、]'));
   assert.ok(citeUtils.includes('.split(/\\s*[,，、]\\s*/)'));

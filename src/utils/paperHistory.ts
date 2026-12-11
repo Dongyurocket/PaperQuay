@@ -7,6 +7,7 @@ import type {
   PdfReadingHeatmap,
   PdfScrollPosition,
 } from '../types/reader';
+import { capAnnotationQuote } from '../features/reader/selectionGuards.ts';
 import { emitToast } from '../ui/toastBridge.ts';
 
 const PAPER_HISTORY_LEGACY_KEY = 'paper-reader-paper-history-v1';
@@ -148,10 +149,11 @@ function buildLegacySession(
 }
 
 function stripAnnotationForHistory(annotation: PaperAnnotation): PaperAnnotation {
+  const quote = annotation.quote ? capAnnotationQuote(annotation.quote) : annotation.quote;
   return {
     ...annotation,
     note: annotation.note.trim(),
-    quote: annotation.quote?.trim(),
+    quote,
     updatedAt: annotation.updatedAt || annotation.createdAt || Date.now(),
   };
 }

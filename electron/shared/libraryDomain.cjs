@@ -43,6 +43,7 @@ function normalizeTitleForDuplicate(value) {
  * Duplicate detection shared by desktop import and MCP import.
  * Priority: content hash, then normalized DOI, then normalized title.
  *
+ * @param {Record<string, any>} [args]
  * @returns {{ paper: object, reason: 'content-hash' | 'doi' | 'title' } | null}
  */
 function findDuplicatePaper({ papers, contentHash, doi, title } = {}) {
@@ -82,6 +83,7 @@ function findDuplicatePaper({ papers, contentHash, doi, title } = {}) {
  * Reproduce the desktop attachment naming rule:
  * - `autoRenameFiles === false` -> `${paperId}-${fileName}`
  * - otherwise -> `buildPdfAssetFileName` with the configured naming rule.
+ * @param {Record<string, any>} [args]
  */
 function buildImportedAttachmentFileName({ settings, paperId, attachmentId, fileName, metadata } = {}) {
   const meta = metadata && typeof metadata === 'object' ? metadata : {};
@@ -101,6 +103,7 @@ function buildImportedAttachmentFileName({ settings, paperId, attachmentId, file
     year: meta.year,
     title: meta.title || path.basename(originalFileName, path.extname(originalFileName)),
     role: 'original',
+    language: undefined,
     stableId: attachmentId,
     fileNamingRule: effectiveSettings.fileNamingRule,
   });
@@ -109,8 +112,11 @@ function buildImportedAttachmentFileName({ settings, paperId, attachmentId, file
 /**
  * Apply an `update_paper` metadata patch to a paper object.
  * `language: ''` and `language: null` both clear the value to null.
+ * @param {Record<string, any>} paper
+ * @param {Record<string, any>} [patch]
  */
 function applyPaperMetadataPatch(paper, patch = {}) {
+  /** @type {Record<string, any>} */
   const source = patch && typeof patch === 'object' ? patch : {};
 
   for (const key of UPDATABLE_PAPER_FIELDS) {
@@ -179,6 +185,7 @@ function normalizeImportedLanguage(value) {
 /**
  * Build the persisted paper record for an imported PDF. Callers keep ownership
  * of `source`, `sortOrder`, category assignment, and their public result shape.
+ * @param {Record<string, any>} [args]
  */
 function buildImportedPaperRecord({
   paperId,

@@ -3,6 +3,15 @@
 const DEFAULT_DISTILL_CONTEXT_WINDOW = 32_000;
 const MIN_DISTILL_INPUT_TOKENS = 2_500;
 const DISTILL_SYSTEM_OVERHEAD_TOKENS = 1_800;
+const MAX_PROTECTED_MATH_CHARS = 4_000;
+
+function isEscaped(source, index) {
+  let backslashes = 0;
+  for (let cursor = index - 1; cursor >= 0 && source.charCodeAt(cursor) === 92; cursor -= 1) {
+    backslashes += 1;
+  }
+  return backslashes % 2 === 1;
+}
 
 function estimateTextTokens(text) {
   if (!text) return 0;
@@ -43,12 +52,47 @@ function resolveDistillTokenBudget(options = {}) {
 /** Protected math/table ranges used to avoid cutting semantic units in half. */
 function collectProtectedTextRanges(text) {
   const source = String(text ?? '');
+  /** @type {Array<{ start: number, end: number }>} */
   const ranges = [];
-  const mathPattern = /(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<!\\)\$[^$\n]*?(?<!\\)\$/g;
+  /** @type {Array<{ start: number, end: number }>} */
+  const displayRanges = [];
 
-  for (const match of source.matchAll(mathPattern)) {
+  /** @type {number[]} */
+  const displayDelimiters = [];
+  for (let index = 0; index < source.length - 1; index += 1) {
+    if (
+      source.charCodeAt(index) === 36
+      && source.charCodeAt(index + 1) === 36
+      && !isEscaped(source, index)
+    ) {
+      displayDelimiters.push(index);
+      index += 1;
+    }
+  }
+
+  for (let i = 0; i + 1 < displayDelimiters.length; ) {
+    const start = displayDelimiters[i];
+    const closeStart = displayDelimiters[i + 1];
+    const end = closeStart + 2;
+    const body = source.slice(start + 2, closeStart);
+    if (end - start <= MAX_PROTECTED_MATH_CHARS && !/\r?\n[ \t]*\r?\n/.test(body)) {
+      const range = { start, end };
+      displayRanges.push(range);
+      ranges.push(range);
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+
+  const inlineMathPattern = /(?<!\\)(?<!\$)\$(?!\$)[^$\n]+?(?<!\\)\$(?!\$)/g;
+  for (const match of source.matchAll(inlineMathPattern)) {
     if (match.index === undefined) continue;
-    ranges.push({ start: match.index, end: match.index + match[0].length });
+    const start = match.index;
+    const end = start + match[0].length;
+    if (end - start > MAX_PROTECTED_MATH_CHARS) continue;
+    if (displayRanges.some((range) => start >= range.start && end <= range.end)) continue;
+    ranges.push({ start, end });
   }
 
   let lineStart = 0;
@@ -60,6 +104,7 @@ function collectProtectedTextRanges(text) {
   }
 
   ranges.sort((left, right) => left.start - right.start || left.end - right.end);
+  /** @type {Array<{ start: number, end: number }>} */
   const merged = [];
   for (const range of ranges) {
     const previous = merged[merged.length - 1];
@@ -97,16 +142,15 @@ function trimTextToTokenBudget(text, maxTokens) {
   if (!source || limit <= 0) return '';
   if (estimateTextTokens(source) <= limit) return source;
 
-  let cut = findMaxCharIndexForTokenBudget(source, limit);
-  if (cut <= 0) return '';
+  const hardCut = findMaxCharIndexForTokenBudget(source, limit);
+  if (hardCut <= 0) return '';
 
+  let cut = hardCut;
   const protectedRanges = collectProtectedTextRanges(source);
   const containingRange = protectedRanges.find((range) => range.start < cut && range.end > cut);
-  if (containingRange) {
+  if (containingRange && containingRange.start > 0 && source.slice(0, containingRange.start).trim()) {
     cut = containingRange.start;
   }
-
-  if (cut <= 0) return '';
 
   const boundaryWindowStart = Math.max(0, cut - 160);
   const lineBreak = source.lastIndexOf('\n', cut - 1);
@@ -119,13 +163,15 @@ function trimTextToTokenBudget(text, maxTokens) {
     cut = bestBreak;
   }
 
-  return source.slice(0, cut).trimEnd();
+  const trimmed = source.slice(0, cut).trimEnd();
+  return trimmed || source.slice(0, hardCut).trimEnd();
 }
 
 module.exports = {
   DEFAULT_DISTILL_CONTEXT_WINDOW,
   MIN_DISTILL_INPUT_TOKENS,
   DISTILL_SYSTEM_OVERHEAD_TOKENS,
+  MAX_PROTECTED_MATH_CHARS,
   collectProtectedTextRanges,
   estimateTextTokens,
   findMaxCharIndexForTokenBudget,

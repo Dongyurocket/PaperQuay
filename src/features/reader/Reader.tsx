@@ -760,8 +760,10 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     ragIndexPaused,
     ragIndexProgress,
     ragIndexRunning,
+    ragCheckingParseUpdated,
     ragIndexingDocumentKey,
     handleBatchRagIndex,
+    handleCheckParseUpdatedRagIndexes,
     previewBatchRagIndex,
     handleCancelRagIndex,
     handleIndexPaperRag,
@@ -1150,6 +1152,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       const message = nextError instanceof Error ? nextError.message : l('附加翻译版 PDF 失败', 'Failed to attach the translated PDF');
       setError(message);
       setStatusMessage(message);
+      throw nextError;
     }
   }, [translatedPdfAttachDraft, resolvedLibraryPapers, l, librarySettings?.storageDir, handleWorkspaceItemResolved, setError, setStatusMessage]);
 
@@ -1431,9 +1434,11 @@ function Reader({ workspaceActive = true }: ReaderProps) {
           ragIndexPaused={ragIndexPaused}
           ragIndexProgress={ragIndexProgress}
           ragIndexRunning={ragIndexRunning}
+          ragCheckingParseUpdated={ragCheckingParseUpdated}
           ragStorageStats={ragStorageInfo}
           ragCompacting={ragCompacting}
           onBatchRagIndex={(options) => void handleBatchRagIndex(options)}
+          onCheckParseUpdatedRagIndexes={() => void handleCheckParseUpdatedRagIndexes()}
           onCompactRagStorage={() => void handleCompactRagStorage()}
           onToggleRagIndexPause={handleToggleRagIndexPause}
           onCancelRagIndex={handleCancelRagIndex}

@@ -107,6 +107,7 @@ export function NotesGraphView({
   onOpenNote: (noteId: string) => void;
 }) {
   const [highlightCategory, setHighlightCategory] = useState<NoteHealthCategory | null>(null);
+  const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const l = useLocaleText();
   const locale = useAppLocale();
   const report = useMemo(() => buildNoteHealthReport(notes), [notes]);
@@ -155,7 +156,7 @@ export function NotesGraphView({
       <svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         className="min-h-0 flex-1"
-        role="img"
+        role="group"
         aria-label={l('笔记图谱', 'Notes graph')}
       >
         {edges.map((edge) => {
@@ -181,19 +182,39 @@ export function NotesGraphView({
           const dimmed = highlightCategory !== null && !highlighted;
           const radius = nodeRadius(node.note);
           const title = noteDisplayTitle(node.note.title, l);
+          const focused = focusedNodeId === node.note.id;
           return (
             <g
               key={node.note.id}
               transform={`translate(${node.x}, ${node.y})`}
               opacity={dimmed ? 0.25 : 1}
-              style={{ cursor: 'pointer' }}
+              tabIndex={0}
+              role="button"
+              aria-label={l(`打开笔记：${title}（${node.group}）`, `Open note: ${title} (${node.group})`)}
+              className="cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--pq-accent)]"
               onClick={() => onOpenNote(node.note.id)}
+              onFocus={() => setFocusedNodeId(node.note.id)}
+              onBlur={() => setFocusedNodeId((current) => (current === node.note.id ? null : current))}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                  event.preventDefault();
+                  onOpenNote(node.note.id);
+                }
+              }}
             >
+              {focused ? (
+                <circle
+                  r={radius + (highlighted ? 7 : 5)}
+                  fill="none"
+                  stroke="var(--pq-accent)"
+                  strokeWidth={2}
+                />
+              ) : null}
               <circle
                 r={radius + (highlighted ? 3 : 0)}
                 fill={TYPE_COLORS[node.note.type ?? 'standalone'] ?? TYPE_COLORS.standalone}
-                stroke={highlighted ? '#f43f5e' : 'var(--pq-bg-primary)'}
-                strokeWidth={highlighted ? 2.5 : 1.5}
+                stroke={highlighted ? '#f43f5e' : focused ? 'var(--pq-accent)' : 'var(--pq-bg-primary)'}
+                strokeWidth={highlighted || focused ? 2.5 : 1.5}
               />
               <text
                 y={radius + 12}

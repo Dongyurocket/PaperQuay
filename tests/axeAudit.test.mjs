@@ -9,7 +9,11 @@ import {
 import { writePdfFixtures } from './support/pdfFixtures.mjs';
 
 const ENABLED = process.env.PAPERQUAY_AXE === '1';
-const ASSET_DIR = path.resolve('docs/assets/audit-2026-11-24');
+const ASSET_DIR = process.env.PAPERQUAY_AXE_OUT_DIR
+  ? path.resolve(process.env.PAPERQUAY_AXE_OUT_DIR)
+  : process.env.PAPERQUAY_AUDIT_ROOT
+    ? path.join(path.resolve(process.env.PAPERQUAY_AUDIT_ROOT), 'axe-assets')
+    : path.resolve('docs/assets/audit-2026-11-24');
 const REPORT_PATH = path.join(ASSET_DIR, 'axe-report.json');
 
 /**
@@ -76,7 +80,7 @@ async function openGraph(app) {
 
 async function openSettings(app) {
   await clickAria(app, '设置');
-  await app.waitFor(`Boolean(document.querySelector('#pq-app-settings-title'))`, { timeoutMs: 30_000 });
+  await app.waitFor(`Boolean(document.querySelector('#pq-preferences-title'))`, { timeoutMs: 30_000 });
 }
 
 async function openSettingsSection(app, label, readyText) {
@@ -92,7 +96,7 @@ async function closeSettings(app) {
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     return true;
   })()`);
-  await app.waitFor(`!document.querySelector('#pq-app-settings-title')`, { timeoutMs: 15_000 });
+  await app.waitFor(`!document.querySelector('#pq-preferences-title')`, { timeoutMs: 15_000 });
 }
 
 function serious(violations) {

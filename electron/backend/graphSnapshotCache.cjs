@@ -165,7 +165,16 @@ function createGraphSnapshotCache(options = {}) {
       return entry.snapshot;
     },
 
-    set(request, revision, snapshot) {
+    /**
+     * @param {unknown} request
+     * @param {string} revision
+     * @param {any} snapshot
+     * @param {number} [expectedGeneration]
+     */
+    set(request, revision, snapshot, expectedGeneration = undefined) {
+      if (expectedGeneration !== undefined && expectedGeneration !== generation) {
+        return snapshot;
+      }
       const timestamp = now();
       purgeExpired(timestamp);
       const key = `${revision}\u0000${stableStringify(request ?? {})}`;

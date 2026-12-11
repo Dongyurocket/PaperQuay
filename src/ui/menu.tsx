@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '../utils/cn';
 
@@ -21,6 +21,7 @@ import { cn } from '../utils/cn';
 export interface MenuItem {
   id: string;
   label: string;
+  hint?: string;
   icon?: ReactNode;
   disabled?: boolean;
   checked?: boolean;
@@ -45,9 +46,15 @@ function isSeparator(entry: MenuEntry): entry is { type: 'separator'; id: string
 }
 
 function estimateMenuHeight(entries: MenuEntry[], hasTitle: boolean) {
-  const itemCount = entries.filter((entry) => !isSeparator(entry)).length;
-  const separatorCount = entries.length - itemCount;
-  return (hasTitle ? 42 : 8) + itemCount * 34 + separatorCount * 9 + 10;
+  let height = (hasTitle ? 42 : 8) + 10;
+  for (const entry of entries) {
+    if (isSeparator(entry)) {
+      height += 9;
+    } else {
+      height += entry.hint ? 50 : 34;
+    }
+  }
+  return height;
 }
 
 function clampPosition(x: number, y: number, width: number, height: number) {
@@ -70,6 +77,13 @@ export function Menu({
 }: MenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const restoreFocus = useCallback(() => {
+    const target = keyboardAnchor ?? restoreFocusRef.current;
+    target?.focus?.();
+  }, [keyboardAnchor]);
 
   useEffect(() => {
     restoreFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -80,13 +94,13 @@ export function Menu({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
         restoreFocus();
         return;
       }
       if (event.key === 'Tab') {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
         restoreFocus();
         return;
       }
@@ -102,12 +116,7 @@ export function Menu({
     };
     document.addEventListener('keydown', handleDocumentKeyDown, true);
     return () => document.removeEventListener('keydown', handleDocumentKeyDown, true);
-  }, [keyboardAnchor]);
-
-  const restoreFocus = () => {
-    const target = keyboardAnchor ?? restoreFocusRef.current;
-    target?.focus?.();
-  };
+  }, [keyboardAnchor, restoreFocus]);
 
   const position = clampPosition(x, y, width, estimateMenuHeight(entries, Boolean(title)));
 
@@ -156,7 +165,8 @@ export function Menu({
                   void entry.onSelect();
                 }}
                 className={cn(
-                  'flex h-8 w-full items-center gap-2 rounded-[var(--pq-radius-sm)] px-2.5 text-left text-xs font-medium transition disabled:opacity-45',
+                  'flex gap-2 rounded-[var(--pq-radius-sm)] px-2.5 text-left text-xs font-medium transition disabled:opacity-45',
+                  entry.hint ? 'min-h-8 w-full items-start py-1.5' : 'h-8 w-full items-center',
                   keyboardAnchor && '!rounded-[var(--pq-radius-sm)]',
                   entry.tone === 'danger'
                     ? 'text-[var(--pq-error)] hover:bg-[var(--pq-error-bg)]'
@@ -165,8 +175,19 @@ export function Menu({
                       : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
                 )}
               >
-                {entry.icon ? <span className="flex h-4 w-4 shrink-0 items-center justify-center">{entry.icon}</span> : null}
-                <span className="truncate">{entry.label}</span>
+                {entry.icon ? (
+                  <span className={cn('flex h-4 w-4 shrink-0 items-center justify-center', entry.hint && 'mt-0.5')}>
+                    {entry.icon}
+                  </span>
+                ) : null}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{entry.label}</span>
+                  {entry.hint ? (
+                    <span className="mt-0.5 block text-[11px] font-normal leading-4 text-[var(--pq-text-muted)]">
+                      {entry.hint}
+                    </span>
+                  ) : null}
+                </span>
               </button>
             );
           })}

@@ -43,13 +43,33 @@ interface DialogProps {
 }
 
 const FOCUSABLE = [
-  'a[href]',
-  'button:not([disabled]):not([tabindex="-1"])',
-  'textarea:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
+  'a[href]:not([tabindex="-1"]):not([aria-hidden="true"])',
+  'button:not([disabled]):not([tabindex="-1"]):not([aria-hidden="true"])',
+  'textarea:not([disabled]):not([tabindex="-1"]):not([aria-hidden="true"])',
+  'input:not([disabled]):not([type="hidden"]):not([tabindex="-1"]):not([aria-hidden="true"])',
+  'select:not([disabled]):not([tabindex="-1"]):not([aria-hidden="true"])',
+  '[tabindex]:not([tabindex="-1"]):not([aria-hidden="true"])',
 ].join(',');
+
+function isVisibleFocusable(element: HTMLElement): boolean {
+  if (element.hasAttribute('hidden') || element.getAttribute('aria-hidden') === 'true') {
+    return false;
+  }
+  if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+    return false;
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+  }
+  return element.offsetParent !== null || element === document.activeElement;
+}
+
+function getFocusableElements(panel: HTMLElement): HTMLElement[] {
+  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(isVisibleFocusable);
+}
 
 /**
  * 打开中的对话框栈（后开者在上）。
@@ -111,8 +131,7 @@ export function Dialog({
     const panel = panelRef.current;
     if (!panel) return;
 
-    const focusable = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE))
-      .filter((element) => element.offsetParent !== null || element === document.activeElement);
+    const focusable = getFocusableElements(panel);
 
     if (focusable.length === 0) {
       event.preventDefault();
@@ -145,8 +164,9 @@ export function Dialog({
     // 无 DOM 环境（Node 里用 renderToStaticMarkup 合成渲染）不建立副作用。
     if (typeof document === 'undefined') return undefined;
 
+    const dialogId = dialogIdRef.current;
     previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    pushDialog(dialogIdRef.current);
+    pushDialog(dialogId);
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     document.addEventListener('keydown', handleKeyDown, true);
@@ -156,13 +176,13 @@ export function Dialog({
       const panel = panelRef.current;
       if (!panel) return;
 
-      const focusable = panel.querySelector<HTMLElement>(FOCUSABLE);
+      const focusable = getFocusableElements(panel)[0] ?? null;
       (focusable ?? panel).focus();
     });
 
     return () => {
       window.cancelAnimationFrame(frame);
-      removeDialog(dialogIdRef.current);
+      removeDialog(dialogId);
       document.removeEventListener('keydown', handleKeyDown, true);
       document.body.style.overflow = previousOverflow;
       previousFocusRef.current?.focus?.();

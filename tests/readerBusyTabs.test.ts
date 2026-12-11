@@ -82,11 +82,12 @@ test('idle tabs and unknown bridge ids are never reported busy', () => {
 });
 
 test('switching tabs in the same workspace does not abort a running answer', () => {
-  const hookSource = readSource('src/features/reader/hooks/useReaderQa.ts');
-  const effectStart = hookSource.indexOf('const effect_244');
-  const effectEnd = hookSource.indexOf('const effect_245');
-  assert.ok(effectStart >= 0 && effectEnd > effectStart, 'effect_244 is present');
-  const effectBody = hookSource.slice(effectStart, effectEnd);
+  const sessionsHookSource = readSource('src/features/reader/hooks/useQaSessions.ts');
+  const markerIndex = sessionsHookSource.indexOf('const workspaceChanged =');
+  const effectStart = sessionsHookSource.lastIndexOf('useEffect(() => {', markerIndex);
+  const effectEnd = sessionsHookSource.indexOf('  useEffect(() => {', markerIndex);
+  assert.ok(effectStart >= 0 && effectEnd > effectStart, 'workspace hydration useEffect is present');
+  const effectBody = sessionsHookSource.slice(effectStart, effectEnd);
 
   // 只有工作区（文档）变化才中止进行中的回答。
   const branchIndex = effectBody.indexOf('if (workspaceChanged)');
@@ -96,11 +97,18 @@ test('switching tabs in the same workspace does not abort a running answer', () 
   assert.match(branchBody, /controller\.abort\(\)/, 'the abort call belongs to the workspaceChanged branch');
   assert.equal((effectBody.match(/\.abort\(\)/g) ?? []).length, 1, 'no other unconditional abort');
 
-  // effect 只随文档工作区重跑：切换标签只改变 isActive/activeTabId，不会触发它。
-  assert.match(effectBody, /\}, \[currentDocument\.workspaceId\]\);/);
+  // effect 依赖文档工作区与稳定 refs/setters，不依赖 isActive/activeTabId，切换标签不会触发它。
+  const depsStart = effectBody.lastIndexOf('}, [');
+  const depsEnd = effectBody.indexOf(']);', depsStart);
+  assert.ok(depsStart >= 0 && depsEnd > depsStart, 'workspace hydration effect declares a dependency array');
+  const deps = effectBody.slice(depsStart, depsEnd);
+  assert.match(deps, /\bcurrentDocument\.workspaceId\b/);
+  assert.doesNotMatch(deps, /\bisActive\b|\bactiveTabId\b/);
 
+  const qaHookSource = readSource('src/features/reader/hooks/useReaderQa.ts');
+  assert.match(qaHookSource, /useQaSessions\(state\)/);
   const tabSource = readSource('src/features/reader/DocumentReaderTab.tsx');
-  assert.match(tabSource, /useEffect\(qaApi\.effect_244, \[currentDocument\.workspaceId\]\)/);
+  assert.match(tabSource, /useReaderQa\(state,/);
 });
 
 test('abort cleanup removes an empty placeholder and keeps a partial answer', () => {
@@ -131,11 +139,11 @@ test('abort cleanup removes an empty placeholder and keeps a partial answer', ()
   );
 
   // 钩子的 finally 分支把两种清理规则接到会话状态上。
-  const hookSource = readSource('src/features/reader/hooks/useReaderQa.ts');
+  const hookSource = readSource('src/features/reader/hooks/useQaStreaming.ts');
   const turnStart = hookSource.indexOf('const submitQaTurn');
   const submitStart = turnStart >= 0 ? turnStart : hookSource.indexOf('const handleSubmitQa');
   const finallyStart = hookSource.indexOf('} finally {', submitStart);
-  const finallyEnd = hookSource.indexOf('}, [', finallyStart);
+  const finallyEnd = hookSource.indexOf('    },\n    [', finallyStart);
   assert.ok(finallyStart >= 0 && finallyEnd > finallyStart, 'finally block is present');
   const finallyBody = hookSource.slice(finallyStart, finallyEnd);
   assert.match(finallyBody, /resolveReaderQaStreamAbortCleanup\(/);

@@ -6,9 +6,8 @@ import path from 'node:path';
 const root = process.cwd();
 const read = (relativePath) => readFileSync(path.join(root, relativePath), 'utf8');
 
-test('app-level settings live under src/app/settings and are mounted by App', () => {
+test('app-level settings sections live under src/app/settings and converge into a single settings window', () => {
   for (const relativePath of [
-    'src/app/settings/AppSettingsWindow.tsx',
     'src/app/settings/BackupTransferSection.tsx',
     'src/app/settings/BackupPasswordDialog.tsx',
     'src/app/settings/BackupProgressPanel.tsx',
@@ -16,12 +15,13 @@ test('app-level settings live under src/app/settings and are mounted by App', ()
     'src/app/settings/UpdateSettingsSection.tsx',
     'src/app/settings/settingsPrimitives.tsx',
     'src/app/settings/settingsTypes.ts',
-    'src/app/settings/useAppSettingsStore.ts',
   ]) {
     assert.equal(existsSync(path.join(root, relativePath)), true, `${relativePath} must exist`);
   }
 
   for (const removed of [
+    'src/app/settings/AppSettingsWindow.tsx',
+    'src/app/settings/useAppSettingsStore.ts',
     'src/features/reader/BackupTransferSection.tsx',
     'src/features/reader/BackupPasswordDialog.tsx',
     'src/features/reader/BackupProgressPanel.tsx',
@@ -29,13 +29,13 @@ test('app-level settings live under src/app/settings and are mounted by App', ()
     'src/features/reader/readerPreferencesUpdateSection.tsx',
     'src/features/reader/readerPreferencesPrimitives.tsx',
   ]) {
-    assert.equal(existsSync(path.join(root, removed)), false, `${removed} must be moved out of features/reader`);
+    assert.equal(existsSync(path.join(root, removed)), false, `${removed} must stay removed`);
   }
 
   const app = read('src/app/App.tsx');
-  assert.match(app, /<AppSettingsWindow\s*\/>/);
-  assert.match(app, /openSettings\('general'\)/);
-  assert.match(app, /activeWorkspace === 'library'/);
+  assert.equal(/<AppSettingsWindow\b/.test(app), false, 'App must not mount a split AppSettingsWindow');
+  assert.match(app, /emitOpenPreferences\('general'\)/);
+  assert.match(app, /emitOpenPreferences\(\)/);
 });
 
 test('Reader preferences reuse the app-level sections instead of owning them', () => {

@@ -48,11 +48,96 @@ function parseArgs() {
   return options;
 }
 
+function isWriteMessage(message, toolAnnotations) {
+  if (Array.isArray(message)) {
+    return message.some((item) => isWriteMessage(item, toolAnnotations));
+  }
+  if (!message || message.method !== 'tools/call') return false;
+  const toolName = typeof message.params?.name === 'string' ? message.params.name : '';
+  if (!toolName) return false;
+  const annotation = toolAnnotations?.[toolName];
+  return Boolean(annotation && annotation.readOnlyHint === false);
+}
+
+function waitWithTimeout(promise, timeoutMs) {
+  if (!(Number(timeoutMs) > 0)) {
+    return promise.then(() => false);
+  }
+  let timer;
+  return Promise.race([
+    promise.then(() => false),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(true), timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
+/**
+ * Tracks all in-flight JSON-RPC requests and serializes mutating tool calls
+ * (`readOnlyHint === false`) so concurrent writes never overlap while read-only
+ * queries remain concurrent.
+ */
+function createMessageDispatcher({
+  handleMessage,
+  service,
+  sendResult,
+  sendError,
+  sendRaw,
+  toolAnnotations,
+  onError = (error) => {
+    console.error('[PaperQuay MCP] Unhandled message error:', error?.message || error);
+  },
+}) {
+  const inFlight = new Set();
+  let writeChain = Promise.resolve();
+
+  function dispatch(message) {
+    const run = () => Promise.resolve(handleMessage({ service, message, sendResult, sendError, sendRaw }))
+      .catch((error) => {
+        onError(error);
+      });
+
+    let task;
+    if (isWriteMessage(message, toolAnnotations)) {
+      const queued = writeChain.then(run, run);
+      writeChain = queued.catch(() => {});
+      task = queued;
+    } else {
+      task = run();
+    }
+
+    inFlight.add(task);
+    task.finally(() => {
+      inFlight.delete(task);
+    });
+    return task;
+  }
+
+  async function drain({ timeoutMs = 0 } = {}) {
+    const drainLoop = async () => {
+      while (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight]);
+      }
+    };
+    const timedOut = await waitWithTimeout(drainLoop(), timeoutMs);
+    return { drained: !timedOut && inFlight.size === 0, timedOut, remaining: inFlight.size };
+  }
+
+  return {
+    dispatch,
+    drain,
+    pendingCount: () => inFlight.size,
+  };
+}
+
 function main() {
   assertSupportedNodeVersion();
 
   const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
-  const { SERVER_VERSION, handleMessage } = require('../electron/mcp/mcpTools.cjs');
+  const { SERVER_VERSION, TOOL_ANNOTATIONS, handleMessage } = require('../electron/mcp/mcpTools.cjs');
 
   // ELECTRON_RUN_AS_NODE 模式下本进程的映像名仍是 PaperQuay.exe。改写进程标题让
   // Linux/macOS 的 pgrep -x PaperQuay 不匹配本服务进程（写护栏自误报防护的一环；
@@ -71,15 +156,6 @@ function main() {
   function closeService() {
     try {
       service.close();
-    } catch {}
-  }
-  process.on('exit', closeService);
-  for (const signal of ['SIGINT', 'SIGTERM']) {
-    try {
-      process.on(signal, () => {
-        closeService();
-        process.exit(0);
-      });
     } catch {}
   }
 
@@ -107,11 +183,96 @@ function main() {
     });
   }
 
+  const dispatcher = createMessageDispatcher({
+    handleMessage,
+    service,
+    sendResult,
+    sendError,
+    sendRaw: sendJsonRpc,
+    toolAnnotations: TOOL_ANNOTATIONS,
+  });
+
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
     terminal: false,
   });
+
+  let shutdownPromise = null;
+  let signalCount = 0;
+
+  function flushStdout() {
+    return new Promise((resolve) => {
+      if (!process.stdout.writable || process.stdout.destroyed) {
+        resolve();
+        return;
+      }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(done, 500);
+      timer.unref?.();
+      try {
+        process.stdout.write('', done);
+      } catch {
+        done();
+      }
+    });
+  }
+
+  function shutdown(reason, { inFlightTimeoutMs = 30_000, backgroundTimeoutMs = 5000 } = {}) {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      if (reason) {
+        console.error(`[PaperQuay MCP] ${reason}`);
+      }
+      const inFlightResult = await dispatcher.drain({ timeoutMs: inFlightTimeoutMs });
+      if (inFlightResult.timedOut) {
+        console.error(`[PaperQuay MCP] Shutdown timed out waiting for ${inFlightResult.remaining} in-flight request(s).`);
+      }
+      if (typeof service.drainBackgroundWork === 'function') {
+        try {
+          await service.drainBackgroundWork({ timeoutMs: backgroundTimeoutMs });
+        } catch (error) {
+          console.error('[PaperQuay MCP] Failed to drain background work:', error?.message || error);
+        }
+      }
+      closeService();
+      await flushStdout();
+      process.exit(0);
+    })();
+    return shutdownPromise;
+  }
+
+  process.on('exit', closeService);
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    try {
+      process.on(signal, () => {
+        signalCount += 1;
+        if (signalCount >= 2) {
+          console.error(`[PaperQuay MCP] Received second ${signal}, forcing exit.`);
+          closeService();
+          process.exit(1);
+        }
+        const alreadyShuttingDown = Boolean(shutdownPromise);
+        void shutdown(`Received ${signal}, shutting down.`, { inFlightTimeoutMs: 5000, backgroundTimeoutMs: 5000 });
+        try { rl.close(); } catch {}
+        if (alreadyShuttingDown) {
+          // If EOF shutdown was already waiting on a longer budget, bound it tightly on signal.
+          const forceTimer = setTimeout(() => {
+            console.error(`[PaperQuay MCP] Shutdown timed out after ${signal}, forcing exit.`);
+            closeService();
+            process.exit(0);
+          }, 5000);
+          forceTimer.unref?.();
+        }
+      });
+    } catch {}
+  }
 
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -119,7 +280,7 @@ function main() {
 
     try {
       const json = JSON.parse(trimmed);
-      void handleMessage({ service, message: json, sendResult, sendError });
+      dispatcher.dispatch(json);
     } catch (parseError) {
       console.error('[PaperQuay MCP] JSON parse error on input line:', parseError.message);
       sendError(null, -32700, 'Parse error');
@@ -127,9 +288,7 @@ function main() {
   });
 
   rl.on('close', () => {
-    console.error('[PaperQuay MCP] Stdio stream closed, shutting down.');
-    closeService();
-    process.exit(0);
+    void shutdown('Stdio stream closed, shutting down.', { inFlightTimeoutMs: 30_000, backgroundTimeoutMs: 5000 });
   });
 
   console.error(`[PaperQuay MCP] Server started (version: ${SERVER_VERSION}, dataDir: ${service.appPaths.dataDir})`);
@@ -139,4 +298,10 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { assertSupportedNodeVersion, parseArgs, main };
+module.exports = {
+  assertSupportedNodeVersion,
+  parseArgs,
+  main,
+  isWriteMessage,
+  createMessageDispatcher,
+};

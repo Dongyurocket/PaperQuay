@@ -82,7 +82,7 @@ export function usePdfSelection({
     };
     onTextSelect(selection);
     return true;
-  }, [onTextSelect]);
+  }, [activeRef, containerRef, editorToolRef, onTextSelect]);
 
   const scheduleSelectionCommit = useCallback(
     (delay = PDF_SELECTION_COMMIT_RETRY_DELAYS[0], attempt = 0) => {
@@ -121,7 +121,7 @@ export function usePdfSelection({
         selectionCommitAttemptRef.current = 0;
       }, delay);
     },
-    [active, emitSelectedText, onTextSelect],
+    [active, activeRef, editorToolRef, emitSelectedText, onTextSelect],
   );
 
   useEffect(
@@ -221,7 +221,7 @@ export function usePdfSelection({
       document.removeEventListener('keyup', handleKeyboardSelectionCommit);
       document.removeEventListener('selectionchange', handleSelectionChange);
     };
-  }, [active, clearPendingBlockSelect, onTextSelect, scheduleSelectionCommit]);
+  }, [active, clearPendingBlockSelect, containerRef, editorToolRef, onTextSelect, scheduleSelectionCommit]);
 
   return {
     clearPendingBlockSelect,

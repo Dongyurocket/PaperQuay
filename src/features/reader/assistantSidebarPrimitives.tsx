@@ -13,6 +13,7 @@ import { cn } from '../../utils/cn';
 import { normalizeMarkdownMath, remarkFixGluedLatex, remarkSuperscriptPlugin } from '../../utils/markdown';
 import { createRehypeKatexOptions, remarkPreprocessKatex } from '../../utils/katexConfig';
 import { readerMarkdownNormalizationCache } from './readerAssistantSidebarProps';
+import { buildExcerptPreview } from './selectionGuards';
 import { handleMathAwareCopy } from '../blocks/blockSelectionSerializer';
 import { getSummarySectionLabel, parseSummarySections, resolveSummaryPanelState, type SummarySectionKey } from './overview/summarySections';
 
@@ -299,7 +300,10 @@ function SummaryPanel({
     mounted.current = lifetime;
     return () => { mounted.current = null; };
   }, []);
-  const scope = useMemo(() => ({}), [paperSummary, loading, hasBlocks, aiConfigured]);
+  const scope = useMemo(
+    () => ({ paperSummary, loading, hasBlocks, aiConfigured }),
+    [paperSummary, loading, hasBlocks, aiConfigured],
+  );
   const latest = useRef({ scope, paperSummary, loading, hasBlocks, aiConfigured, onGenerateSummary });
   latest.current = { scope, paperSummary, loading, hasBlocks, aiConfigured, onGenerateSummary };
   useEffect(() => setActionError(''), [paperSummary]);
@@ -489,6 +493,15 @@ function SelectionPanel({
 }) {
   const l = useLocaleText();
   const isPdfBlockExcerpt = selectedExcerpt?.origin === 'pdf-block';
+  const [excerptExpanded, setExcerptExpanded] = useState(false);
+  useEffect(() => {
+    setExcerptExpanded(false);
+  }, [selectedExcerpt]);
+  const excerptPreview = useMemo(
+    () => buildExcerptPreview(selectedExcerpt?.text ?? ''),
+    [selectedExcerpt?.text],
+  );
+  const renderedExcerptText = excerptExpanded ? (selectedExcerpt?.text ?? '') : excerptPreview.previewText;
 
   return (
     <SectionCard
@@ -527,7 +540,23 @@ function SelectionPanel({
       ) : (
         <>
           <div className="rounded-[22px] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-4 py-4">
-            <MarkdownPreview content={selectedExcerpt.text} />
+            <MarkdownPreview content={renderedExcerptText} />
+            {excerptPreview.truncated ? (
+              <div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--pq-border-soft)] pt-2 text-xs text-[var(--pq-text-faint)]">
+                <span>
+                  {excerptExpanded
+                    ? l(`已展开全文（${excerptPreview.totalChars.toLocaleString()} 字）`, `Showing full selection (${excerptPreview.totalChars.toLocaleString()} chars)`)
+                    : l(`已折叠剩余 ${excerptPreview.omittedChars.toLocaleString()} 字`, `${excerptPreview.omittedChars.toLocaleString()} more chars folded`)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExcerptExpanded((current) => !current)}
+                  className="font-medium text-[var(--pq-accent)] hover:underline"
+                >
+                  {excerptExpanded ? l('收起预览', 'Collapse preview') : l('展开全文', 'Show full text')}
+                </button>
+              </div>
+            ) : null}
           </div>
 
           {selectedExcerptError ? (

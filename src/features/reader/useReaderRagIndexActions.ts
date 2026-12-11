@@ -16,8 +16,13 @@ import {
   type RagIndexOverview,
 } from '../../services/ragIndexStatus';
 import type { RagDocumentIndexStatus, ReaderSettings, WorkspaceItem } from '../../types/reader';
-import { indexLibraryPaperMineruSource } from './libraryRagIndexing';
+import {
+  indexLibraryPaperMineruSource,
+  inspectLibraryPaperMineruRagRefresh,
+} from './libraryRagIndexing';
 import { EMPTY_BATCH_PROGRESS, sleep, type BatchProgressState } from './readerShared';
+import { confirmAction } from '../../ui/confirmHost';
+import { toast } from '../../ui/toast';
 
 type LocaleTextPicker = <T>(zh: T, en: T) => T;
 
@@ -57,10 +62,12 @@ export interface UseReaderRagIndexActionsResult {
   ragIndexPaused: boolean;
   ragIndexProgress: BatchProgressState;
   ragIndexRunning: boolean;
+  ragCheckingParseUpdated: boolean;
   ragIndexingDocumentKey: string;
   ragStatusByDocumentKey: Record<string, RagDocumentIndexStatus[]>;
   previewBatchRagIndex: (options?: RagBatchOptions) => Promise<RagBatchSelection | null>;
   handleBatchRagIndex: (options?: RagBatchOptions) => Promise<void>;
+  handleCheckParseUpdatedRagIndexes: (options?: { paperIds?: string[] }) => Promise<void>;
   handleCancelRagIndex: () => void;
   handleIndexPaperRag: (documentKey: string) => Promise<void>;
   handleToggleRagIndexPause: () => void;
@@ -83,6 +90,7 @@ export function useReaderRagIndexActions({
   const [statusEntries, setStatusEntries] = useState<RagDocumentIndexStatus[]>([]);
   const [ragIndexRunning, setRagIndexRunning] = useState(false);
   const [ragIndexPaused, setRagIndexPaused] = useState(false);
+  const [ragCheckingParseUpdated, setRagCheckingParseUpdated] = useState(false);
   const [ragIndexingDocumentKey, setRagIndexingDocumentKey] = useState('');
   const [ragIndexProgress, setRagIndexProgress] =
     useState<BatchProgressState>(EMPTY_BATCH_PROGRESS);
@@ -301,14 +309,72 @@ export function useReaderRagIndexActions({
     };
   }, [aggregateOptions, mergedParseStatusMap, ragStatusByDocumentKey]);
 
+  const inspectParseUpdatedSelection = useCallback(async (
+    entries: typeof indexableItems,
+  ): Promise<{ selection: RagBatchSelection; entries: typeof indexableItems }> => {
+    const base = buildBatchSelection(entries, 'parse-updated');
+    const affectedEntries: typeof indexableItems = [];
+    let checkedReady = 0;
+    let pdfjsRepairedCount = 0;
+    let parseEditedCount = 0;
+    const skipped = { ...base.selection.skipped };
+
+    for (const entry of base.entries) {
+      const existingParse = await findExistingMineruJson(entry.item);
+      if (!existingParse) {
+        skipped.unparsed += 1;
+        continue;
+      }
+
+      const blocks = flattenMineruPages(parseMineruPages(existingParse.jsonText));
+      const check = await inspectLibraryPaperMineruRagRefresh({
+        item: entry.item,
+        settings,
+        blocks,
+        mineruPath: existingParse.path,
+        existingStatuses: ragStatusByDocumentKey[entry.documentKey],
+        l,
+      });
+      if (check.reason !== 'not-ready' && check.reason !== 'no-content') {
+        checkedReady += 1;
+      }
+      if (check.needsRefresh) {
+        affectedEntries.push(entry);
+        if (check.hasPdfjsRepairPatch) pdfjsRepairedCount += 1;
+        if (check.hasParseEdits) parseEditedCount += 1;
+      } else {
+        skipped.ready += 1;
+      }
+    }
+
+    return {
+      selection: {
+        candidateIds: affectedEntries.map((entry) => entry.documentKey),
+        skipped,
+        parseUpdated: {
+          checkedReady,
+          affectedCount: affectedEntries.length,
+          pdfjsRepairedCount,
+          parseEditedCount,
+        },
+      },
+      entries: affectedEntries,
+    };
+  }, [buildBatchSelection, findExistingMineruJson, l, ragStatusByDocumentKey, settings]);
+
   const previewBatchRagIndex = useCallback(async (options: RagBatchOptions = {}) => {
     if (!ragIndexAvailable) {
       return null;
     }
 
     const entries = await resolveBatchEntries(options.paperIds);
-    return buildBatchSelection(entries, options.mode ?? 'all-legacy').selection;
-  }, [buildBatchSelection, ragIndexAvailable, resolveBatchEntries]);
+    const mode = options.mode ?? 'all-legacy';
+    if (mode === 'parse-updated') {
+      const inspected = await inspectParseUpdatedSelection(entries);
+      return inspected.selection;
+    }
+    return buildBatchSelection(entries, mode).selection;
+  }, [buildBatchSelection, inspectParseUpdatedSelection, ragIndexAvailable, resolveBatchEntries]);
 
   const handleBatchRagIndex = useCallback(
     async (options: RagBatchOptions = {}) => {
@@ -340,7 +406,9 @@ export function useReaderRagIndexActions({
         lastAutoRetryAtRef.current = 0;
       }
       const batchEntries = await resolveBatchEntries(options.paperIds);
-      const { selection, entries: candidates } = buildBatchSelection(batchEntries, mode);
+      const { selection, entries: candidates } = mode === 'parse-updated'
+        ? await inspectParseUpdatedSelection(batchEntries)
+        : buildBatchSelection(batchEntries, mode);
 
       if (candidates.length === 0) {
         const skipped = selection.skipped;
@@ -353,9 +421,14 @@ export function useReaderRagIndexActions({
             ? l(`选中范围内没有索引失败的文献。${detail}`, `No failed indexes in the selected scope. ${detail}`)
             : mode === 'stale'
               ? l(`选中范围内没有需要更新的索引。${detail}`, `No stale indexes in the selected scope. ${detail}`)
-              : mode === 'rebuild'
-                ? l(`选中范围内没有可重建的文献。${detail}`, `No papers can be rebuilt in the selected scope. ${detail}`)
-                : l(`选中范围内没有需要建立索引的文献。${detail}`, `No papers need indexing in the selected scope. ${detail}`),
+              : mode === 'parse-updated'
+                ? l(
+                  `已检查 ${selection.parseUpdated?.checkedReady ?? 0} 篇已就绪文献，均与当前解析/清洗结果一致，无需刷新。`,
+                  `Checked ${selection.parseUpdated?.checkedReady ?? 0} ready papers — all match current parsed/cleaned content; no refresh needed.`,
+                )
+                : mode === 'rebuild'
+                  ? l(`选中范围内没有可重建的文献。${detail}`, `No papers can be rebuilt in the selected scope. ${detail}`)
+                  : l(`选中范围内没有需要建立索引的文献。${detail}`, `No papers need indexing in the selected scope. ${detail}`),
         );
         return;
       }
@@ -483,10 +556,98 @@ export function useReaderRagIndexActions({
     [
       buildBatchSelection,
       indexOneItem,
+      inspectParseUpdatedSelection,
       l,
       ragIndexAvailable,
       refreshRagIndexStatuses,
       resolveBatchEntries,
+      setStatusMessage,
+    ],
+  );
+
+  const handleCheckParseUpdatedRagIndexes = useCallback(
+    async (options: { paperIds?: string[] } = {}) => {
+      if (runningRef.current || paperIndexRunningRef.current || ragCheckingParseUpdated) {
+        return;
+      }
+      if (!ragIndexAvailable) {
+        setStatusMessage(
+          l(
+            '请先在设置中启用本地 RAG 并完成 Embedding 配置。',
+            'Enable local RAG and finish the embedding configuration in settings first.',
+          ),
+        );
+        return;
+      }
+
+      setRagCheckingParseUpdated(true);
+      try {
+        const selection = await previewBatchRagIndex({
+          mode: 'parse-updated',
+          paperIds: options.paperIds,
+        });
+        if (!selection) {
+          return;
+        }
+        const checkedReady = selection.parseUpdated?.checkedReady ?? 0;
+        const affectedCount = selection.candidateIds.length;
+        if (affectedCount === 0) {
+          const message = l(
+            `已本地检查 ${checkedReady} 篇就绪文献，均与当前解析/清洗结果一致，无需刷新。`,
+            `Checked ${checkedReady} ready papers locally — all match current parsed/cleaned content; no refresh needed.`,
+          );
+          setStatusMessage(message);
+          toast.info(message);
+          return;
+        }
+
+        const pdfjsCount = selection.parseUpdated?.pdfjsRepairedCount ?? 0;
+        const editCount = selection.parseUpdated?.parseEditedCount ?? 0;
+        const breakdownPartsZh: string[] = [];
+        const breakdownPartsEn: string[] = [];
+        if (pdfjsCount > 0) {
+          breakdownPartsZh.push(`含 PDF.js 字符修复 ${pdfjsCount} 篇`);
+          breakdownPartsEn.push(`${pdfjsCount} with PDF.js character repair`);
+        }
+        if (editCount > 0) {
+          breakdownPartsZh.push(`含手工块编辑 ${editCount} 篇`);
+          breakdownPartsEn.push(`${editCount} with manual block edits`);
+        }
+        const breakdownZh = breakdownPartsZh.length > 0 ? `（${breakdownPartsZh.join('、')}）` : '';
+        const breakdownEn = breakdownPartsEn.length > 0 ? ` (${breakdownPartsEn.join(', ')})` : '';
+
+        const confirmed = await confirmAction({
+          title: l('刷新受解析更新影响的 RAG 索引', 'Refresh Parse-Updated RAG Indexes'),
+          description: l(
+            `本地已核对 ${checkedReady} 篇已就绪文献，发现 ${affectedCount} 篇的当前解析/清洗文本与已存 RAG 索引不一致${breakdownZh}。确认后仅对这 ${affectedCount} 篇调用 Embedding 服务重建索引，其余文献保持不变。`,
+            `Locally checked ${checkedReady} ready papers and found ${affectedCount} whose parsed/cleaned content differs from the stored RAG index${breakdownEn}. Confirm to call the embedding service for only these ${affectedCount} papers; all other indexes remain untouched.`,
+          ),
+          confirmLabel: l(`刷新这 ${affectedCount} 篇`, `Refresh ${affectedCount} Papers`),
+          cancelLabel: l('取消', 'Cancel'),
+        });
+        if (!confirmed) {
+          return;
+        }
+
+        await handleBatchRagIndex({
+          mode: 'rebuild',
+          paperIds: selection.candidateIds,
+          reason: 'manual',
+          force: true,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error ?? '');
+        toast.error(l(`检查索引差异失败：${message}`, `Failed to check index changes: ${message}`));
+      } finally {
+        setRagCheckingParseUpdated(false);
+      }
+    },
+    [
+      handleBatchRagIndex,
+      l,
+      previewBatchRagIndex,
+      ragCheckingParseUpdated,
+      ragIndexAvailable,
       setStatusMessage,
     ],
   );
@@ -700,10 +861,12 @@ export function useReaderRagIndexActions({
     ragIndexPaused,
     ragIndexProgress,
     ragIndexRunning,
+    ragCheckingParseUpdated,
     ragIndexingDocumentKey,
     ragStatusByDocumentKey,
     previewBatchRagIndex,
     handleBatchRagIndex,
+    handleCheckParseUpdatedRagIndexes,
     handleCancelRagIndex,
     handleIndexPaperRag,
     handleToggleRagIndexPause,

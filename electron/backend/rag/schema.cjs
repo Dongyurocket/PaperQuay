@@ -1,35 +1,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const sqliteVec = require('sqlite-vec');
 const { DatabaseSync, sqlStringLiteral } = require('../nodeSqlite.cjs');
 const { toError } = require('../utils.cjs');
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
+const { loadSqliteVec } = require('../../shared/sqliteVec.cjs');
 
 const MAX_VECTOR_DIMENSION = 32768;
-
-function resolveSqliteVecLoadablePath() {
-  const loadablePath = typeof sqliteVec.getLoadablePath === 'function'
-    ? sqliteVec.getLoadablePath()
-    : '';
-  const unpackedPath = loadablePath.replace(/\.asar([\\/])/, '.asar.unpacked$1');
-
-  if (unpackedPath !== loadablePath && fs.existsSync(unpackedPath)) {
-    return unpackedPath;
-  }
-
-  return loadablePath;
-}
-
-function loadSqliteVec(db) {
-  const loadablePath = resolveSqliteVecLoadablePath();
-
-  if (loadablePath) {
-    db.loadExtension(loadablePath);
-    return;
-  }
-
-  sqliteVec.load(db);
-}
 
 function normalizeVectorDimension(value) {
   const dimension = Number(value);
@@ -378,6 +354,7 @@ function cleanupOrphanFailedStatuses(db) {
   }
 }
 
+/** @param {string} databasePath @param {Record<string, any>} [options] @param {{ backfillDocumentVectors?: Function }} [helpers] */
 function openDatabase(databasePath, options = {}, { backfillDocumentVectors } = {}) {
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
 
@@ -448,51 +425,58 @@ function compactVectorTable(db, dimension) {
   }
 
   const copyTable = `${table}_compact`;
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS ${copyTable} (
-      rowid INTEGER PRIMARY KEY,
-      document_key TEXT NOT NULL,
-      source_type TEXT NOT NULL,
-      embedding BLOB NOT NULL
-    );
-  `);
-
-  // 批量 SQL 复制：逐行绑定 20 万 × 16 KB 向量会慢到不可接受。
-  const batchSize = 500;
-  const selectSourceBoundary = db.prepare(`
-    SELECT rowid FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT 1 OFFSET ?
-  `);
-  const insertCopyRange = db.prepare(`
-    INSERT OR IGNORE INTO ${copyTable} (rowid, document_key, source_type, embedding)
-    SELECT rowid, document_key, source_type, embedding FROM ${table}
-    WHERE rowid > ? AND rowid <= ?
-  `);
-  const copyMaxRowid = db.prepare(`SELECT MAX(rowid) AS rowid FROM ${table} WHERE rowid > ?`);
-  let cursor = Number(
-    db.prepare(`SELECT MAX(rowid) AS rowid FROM ${copyTable}`).get()?.rowid ?? 0,
-  );
   let copied = 0;
 
-  for (;;) {
-    const boundary = selectSourceBoundary.get(BigInt(cursor), batchSize - 1);
-
-    if (!boundary) {
-      const maxRow = copyMaxRowid.get(BigInt(cursor))?.rowid;
-      if (maxRow === null || maxRow === undefined) {
-        break;
-      }
-      copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(maxRow))?.changes) || 0;
-      cursor = Number(maxRow);
-      break;
+  // D6：整段压缩（复制 + DROP + 重建 + 回填 + 清表 + 写标记）全部包裹在
+  // BEGIN IMMEDIATE 事务中，防止复制与切表之间有并发写入静默丢失，并在异常时安全回滚。
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (readStoreMeta(db, markerKey)) {
+      db.exec('COMMIT');
+      return { dimension: normalizedDimension, skipped: true, rows: 0 };
     }
 
-    const upper = Number(boundary.rowid);
-    copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(upper))?.changes) || 0;
-    cursor = upper;
-  }
+    db.exec(`DROP TABLE IF EXISTS ${copyTable}`);
+    db.exec(`
+      CREATE TABLE ${copyTable} (
+        rowid INTEGER PRIMARY KEY,
+        document_key TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        embedding BLOB NOT NULL
+      );
+    `);
 
-  db.exec('BEGIN');
-  try {
+    // 批量 SQL 复制：逐行绑定 20 万 × 16 KB 向量会慢到不可接受。
+    const batchSize = 500;
+    const selectSourceBoundary = db.prepare(`
+      SELECT rowid FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT 1 OFFSET ?
+    `);
+    const insertCopyRange = db.prepare(`
+      INSERT OR IGNORE INTO ${copyTable} (rowid, document_key, source_type, embedding)
+      SELECT rowid, document_key, source_type, embedding FROM ${table}
+      WHERE rowid > ? AND rowid <= ?
+    `);
+    const copyMaxRowid = db.prepare(`SELECT MAX(rowid) AS rowid FROM ${table} WHERE rowid > ?`);
+    let cursor = 0;
+
+    for (;;) {
+      const boundary = selectSourceBoundary.get(BigInt(cursor), batchSize - 1);
+
+      if (!boundary) {
+        const maxRow = copyMaxRowid.get(BigInt(cursor))?.rowid;
+        if (maxRow === null || maxRow === undefined) {
+          break;
+        }
+        copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(maxRow))?.changes) || 0;
+        cursor = Number(maxRow);
+        break;
+      }
+
+      const upper = Number(boundary.rowid);
+      copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(upper))?.changes) || 0;
+      cursor = upper;
+    }
+
     db.exec(`DROP TABLE ${table}`);
     db.exec(`
       CREATE VIRTUAL TABLE ${table}
@@ -514,7 +498,6 @@ function compactVectorTable(db, dimension) {
     `);
     cursor = 0;
 
-    // 外层事务已开启：导入失败时连同 DROP/CREATE 一起回滚，copy 表保留供下次续跑。
     for (;;) {
       const boundary = selectCopyBoundary.get(BigInt(cursor), batchSize - 1);
 
@@ -540,7 +523,9 @@ function compactVectorTable(db, dimension) {
     db.prepare('INSERT OR IGNORE INTO rag_vec_dimensions (dimension) VALUES (?)').run(normalizedDimension);
     db.exec('COMMIT');
   } catch (error) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch {}
     throw error;
   }
 

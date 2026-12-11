@@ -78,7 +78,6 @@ import {
 import { indexLibraryPaperMineruSource } from './libraryRagIndexing';
 import { probePdfForMineruParse } from './pdfHealthProbe';
 import { assessMineruParseQuality } from './parseQuality';
-import { parseMineruPages } from '../../services/mineru';
 import type { UseReaderLibraryActionsOptions } from './readerLibraryActionTypes';
 import { useReaderLibraryBatchActions } from './useReaderLibraryBatchActions';
 
@@ -340,6 +339,11 @@ export function useReaderLibraryActions({
       }));
       setStatusMessage(l(`正在解析：${item.title}`, `Parsing: ${item.title}`));
 
+      const cachePaths = settings.mineruCacheDir.trim()
+        ? buildMineruCachePaths(settings.mineruCacheDir.trim(), item)
+        : null;
+      let reparsePrepared = false;
+
       try {
         // force 时跳过「复用已有结果」分支，走完整的重新识别流程。
         const existingParse = force ? null : await findExistingMineruJson(item);
@@ -386,12 +390,7 @@ export function useReaderLibraryActions({
           throw new Error(missingCredential);
         }
 
-        const cachePaths = settings.mineruCacheDir.trim()
-          ? buildMineruCachePaths(settings.mineruCacheDir.trim(), item)
-          : null;
-
         // 重新识别前先隔离旧产物：译文按 blockId 索引，顺序变化后会静默错配。
-        let reparsePrepared = false;
         if (force && cachePaths) {
           await prepareMineruReparse(cachePaths.directory);
           reparsePrepared = true;
@@ -471,7 +470,22 @@ export function useReaderLibraryActions({
           );
         }
 
-        const qualitySummary = assessMineruParseQuality(parseMineruPages(jsonText));
+        // 主线程仅解析一次 JSON：复用 parsedState.pages 计算质量摘要，避免对大文档重复 JSON.parse。
+        const initialJsonPath =
+          result.contentJsonPath ||
+          result.middleJsonPath ||
+          (cachePaths
+            ? result.contentJsonText?.trim()
+              ? cachePaths.contentJsonPath
+              : cachePaths.middleJsonPath
+            : 'content_list_v2.json');
+        const parsedState = syncLibraryParsedState(
+          item,
+          jsonText,
+          initialJsonPath,
+          l(`已完成 ${providerLabel} 解析`, `${providerLabel} parsing finished`),
+        );
+        const qualitySummary = assessMineruParseQuality(parsedState.pages);
         const savedPaths = await saveLibraryMineruParseCache({
           item,
           pdfPath,
@@ -499,18 +513,13 @@ export function useReaderLibraryActions({
               ? savedPaths.contentJsonPath
               : savedPaths.middleJsonPath
             : 'content_list_v2.json');
+        const completionStatus = savedPaths
+          ? l(
+              `已完成 ${providerLabel} 解析并写入缓存：${savedPaths.directory}`,
+              `${providerLabel} parsing finished and was cached in: ${savedPaths.directory}`,
+            )
+          : l(`已完成 ${providerLabel} 解析`, `${providerLabel} parsing finished`);
 
-        const parsedState = syncLibraryParsedState(
-          item,
-          jsonText,
-          resolvedJsonPath,
-          savedPaths
-            ? l(
-                `已完成 ${providerLabel} 解析并写入缓存：${savedPaths.directory}`,
-                `${providerLabel} parsing finished and was cached in: ${savedPaths.directory}`,
-              )
-            : l(`已完成 ${providerLabel} 解析`, `${providerLabel} parsing finished`),
-        );
         scheduleLibraryItemRagIndexing(
           item,
           parsedState,
@@ -529,6 +538,8 @@ export function useReaderLibraryActions({
           {
             loading: false,
             error: '',
+            currentJsonName: getFileNameFromPath(resolvedJsonPath),
+            statusMessage: completionStatus,
           },
         );
         window.dispatchEvent(
@@ -547,6 +558,10 @@ export function useReaderLibraryActions({
           reparsePrepared = false;
         }
       } catch (nextError) {
+        if (reparsePrepared && cachePaths) {
+          await finishMineruCacheReparse(cachePaths.directory, false).catch(() => undefined);
+          reparsePrepared = false;
+        }
         const message =
           nextError instanceof Error
             ? nextError.message

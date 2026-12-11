@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Command, CornerDownLeft, Search } from 'lucide-react';
 import { cn } from '../utils/cn';
+import { isImeComposing } from '../utils/ime';
 import { useLocaleText } from '../i18n/uiLanguage';
 import { Dialog } from './dialog';
 import { formatShortcut, listCommands, subscribeCommands, type AppCommand } from './commands';
@@ -75,6 +76,10 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
 
   // 面板内的方向键与回车；Esc 与焦点归还由 Dialog 负责。
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event)) {
+      return;
+    }
+
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       setActiveIndex((current) => (filtered.length === 0 ? 0 : (current + 1) % filtered.length));
@@ -127,7 +132,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             ref={inputRef}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={l('搜索操作、文献或笔记…', 'Search commands, papers, or notes…')}
+            placeholder={l('搜索命令…', 'Search commands…')}
             className="min-w-0 flex-1 bg-transparent text-sm text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]"
             role="combobox"
             aria-expanded

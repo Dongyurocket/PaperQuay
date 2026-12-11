@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Editor } from '@tiptap/core';
 import { useEditorState } from '@tiptap/react';
@@ -40,7 +40,9 @@ import {
 import { extractNoteReferences, referenceListHeadingForLocale, upsertNoteReferenceList } from './noteReferences';
 import { NOTE_CITATION_STYLE_OPTIONS, type NoteCitationStyle } from './bibliography';
 import type { LiteraturePaper } from '../../types/library';
+import type { NoteAnchor } from '../../types/notes';
 import { useAppLocale, useLocaleText } from '../../i18n/uiLanguage';
+import { isImeComposing } from '../../utils/ime';
 
 const TABLE_MENU_WIDTH = 208;
 const TABLE_MENU_HEIGHT = 230;
@@ -63,6 +65,7 @@ function getFloatingMenuPosition(anchor: HTMLElement, width: number, height: num
 
 interface ToolbarButtonProps {
   active?: boolean;
+  ariaExpanded?: boolean;
   buttonRef?: React.Ref<HTMLButtonElement>;
   disabled?: boolean;
   title: string;
@@ -70,12 +73,14 @@ interface ToolbarButtonProps {
   children: React.ReactNode;
 }
 
-function ToolbarButton({ active, buttonRef, disabled, title, onClick, children }: ToolbarButtonProps) {
+function ToolbarButton({ active, ariaExpanded, buttonRef, disabled, title, onClick, children }: ToolbarButtonProps) {
   return (
     <button
       ref={buttonRef}
       type="button"
       title={title}
+      aria-label={title}
+      aria-expanded={ariaExpanded}
       disabled={disabled}
       onClick={onClick}
       className={cn(
@@ -131,6 +136,7 @@ const EMPTY_TOOLBAR_STATE: ToolbarEditorState = {
 export function NoteEditorToolbar({
   editor,
   papers = [],
+  anchors = [],
   citationStyle = 'gbt7714',
   onCitationStyleChange,
   referencePickerOpen = false,
@@ -139,6 +145,7 @@ export function NoteEditorToolbar({
 }: {
   editor: Editor | null;
   papers?: LiteraturePaper[];
+  anchors?: NoteAnchor[];
   citationStyle?: NoteCitationStyle;
   onCitationStyleChange?: (style: NoteCitationStyle) => void;
   referencePickerOpen?: boolean;
@@ -160,6 +167,17 @@ export function NoteEditorToolbar({
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const tableButtonRef = useRef<HTMLButtonElement | null>(null);
   const tableMenuRef = useRef<HTMLDivElement | null>(null);
+  const templateContainerRef = useRef<HTMLDivElement | null>(null);
+  const referencePickerContainerRef = useRef<HTMLDivElement | null>(null);
+  const inputMenuRef = useRef<HTMLFormElement | null>(null);
+  const mathButtonRef = useRef<HTMLButtonElement | null>(null);
+  const linkButtonRef = useRef<HTMLButtonElement | null>(null);
+  const imageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const closeReferencePicker = useCallback(() => {
+    setReferenceQuery('');
+    setReferenceListHint('');
+    onReferencePickerClose?.();
+  }, [onReferencePickerClose]);
   const editorState = useEditorState({
     editor,
     selector: ({ editor: currentEditor }) => {
@@ -203,7 +221,7 @@ export function NoteEditorToolbar({
     };
 
     updateTableMenuPosition();
-    const closeOnOutsidePointer = (event: PointerEvent) => {
+    const closeOnOutsidePointer = (event: Event) => {
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (tableButtonRef.current?.contains(target) || tableMenuRef.current?.contains(target)) return;
@@ -217,15 +235,93 @@ export function NoteEditorToolbar({
     window.addEventListener('resize', updateTableMenuPosition);
     window.addEventListener('scroll', updateTableMenuPosition, true);
     window.addEventListener('pointerdown', closeOnOutsidePointer);
+    window.addEventListener('mousedown', closeOnOutsidePointer);
     window.addEventListener('keydown', closeOnEscape);
 
     return () => {
       window.removeEventListener('resize', updateTableMenuPosition);
       window.removeEventListener('scroll', updateTableMenuPosition, true);
       window.removeEventListener('pointerdown', closeOnOutsidePointer);
+      window.removeEventListener('mousedown', closeOnOutsidePointer);
       window.removeEventListener('keydown', closeOnEscape);
     };
   }, [tableOpen]);
+
+  useEffect(() => {
+    if (!templateOpen) return undefined;
+
+    const closeOnOutside = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (templateContainerRef.current?.contains(target)) return;
+      setTemplateOpen(false);
+    };
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setTemplateOpen(false);
+    };
+
+    window.addEventListener('pointerdown', closeOnOutside);
+    window.addEventListener('mousedown', closeOnOutside);
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      window.removeEventListener('pointerdown', closeOnOutside);
+      window.removeEventListener('mousedown', closeOnOutside);
+      window.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [templateOpen]);
+
+  useEffect(() => {
+    if (!referencePickerOpen) return undefined;
+
+    const closeOnOutside = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (referencePickerContainerRef.current?.contains(target)) return;
+      closeReferencePicker();
+    };
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') closeReferencePicker();
+    };
+
+    window.addEventListener('pointerdown', closeOnOutside);
+    window.addEventListener('mousedown', closeOnOutside);
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      window.removeEventListener('pointerdown', closeOnOutside);
+      window.removeEventListener('mousedown', closeOnOutside);
+      window.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [closeReferencePicker, referencePickerOpen]);
+
+  useEffect(() => {
+    if (!inputMenu) return undefined;
+
+    const closeOnOutside = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (
+        inputMenuRef.current?.contains(target) ||
+        mathButtonRef.current?.contains(target) ||
+        linkButtonRef.current?.contains(target) ||
+        imageButtonRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setInputMenu(null);
+    };
+    const closeOnEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setInputMenu(null);
+    };
+
+    window.addEventListener('pointerdown', closeOnOutside);
+    window.addEventListener('mousedown', closeOnOutside);
+    window.addEventListener('keydown', closeOnEscape);
+    return () => {
+      window.removeEventListener('pointerdown', closeOnOutside);
+      window.removeEventListener('mousedown', closeOnOutside);
+      window.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [inputMenu]);
 
   useEffect(() => {
     if (referencePickerOpen) {
@@ -248,6 +344,7 @@ export function NoteEditorToolbar({
 
     setInputMenu(null);
     setTemplateOpen(false);
+    if (referencePickerOpen) closeReferencePicker();
     setTableOpen(nextOpen);
     if (nextOpen && tableButtonRef.current) {
       setTableMenuPosition(getFloatingMenuPosition(tableButtonRef.current, TABLE_MENU_WIDTH, TABLE_MENU_HEIGHT));
@@ -260,6 +357,7 @@ export function NoteEditorToolbar({
 
     setTableOpen(false);
     setTemplateOpen(false);
+    if (referencePickerOpen) closeReferencePicker();
     setInputMenu({ kind, value: kind === 'math' ? 'E = mc^2' : previousUrl });
   };
   const insertTemplate = (template: NoteTemplate) => {
@@ -280,11 +378,6 @@ export function NoteEditorToolbar({
       paper.id.toLocaleLowerCase().includes(normalizedReferenceQuery) ||
       (paper.title ?? '').toLocaleLowerCase().includes(normalizedReferenceQuery))
     .slice(0, 8);
-  const closeReferencePicker = () => {
-    setReferenceQuery('');
-    setReferenceListHint('');
-    onReferencePickerClose?.();
-  };
   const insertPaperReference = (paper: LiteraturePaper) => {
     chain()
       .insertContent([
@@ -295,8 +388,8 @@ export function NoteEditorToolbar({
     closeReferencePicker();
   };
   const insertReferenceList = () => {
-    // 实时从当前文档派生，保证与编辑器内容一致（点击时才读取，避免 stale render）。
-    const entries = extractNoteReferences(editor.getJSON());
+    // 实时从当前文档与锚点派生，保证摘录卡引用的文献一并进入文末参考文献列表。
+    const entries = extractNoteReferences(editor.getJSON(), anchors);
     if (entries.length === 0) {
       setReferenceListHint(l('笔记中还没有参考文献引用，请先插入引用。', 'No references in this note yet. Insert a citation first.'));
       return;
@@ -384,13 +477,16 @@ export function NoteEditorToolbar({
       <ToolbarButton title={l('组件块', 'Component')} onClick={insertComponentBlock}>
         <FileText className="h-3.5 w-3.5" strokeWidth={1.8} />
       </ToolbarButton>
-      <div className="relative">
+      <div ref={templateContainerRef} className="relative">
         <button
           type="button"
           className="pq-button h-7 gap-1 px-2 text-xs"
+          aria-expanded={templateOpen}
+          aria-haspopup="menu"
           onClick={() => {
             setInputMenu(null);
             setTableOpen(false);
+            if (referencePickerOpen) closeReferencePicker();
             setTemplateOpen((open) => !open);
           }}
           title={l('插入模板', 'Insert template')}
@@ -415,10 +511,12 @@ export function NoteEditorToolbar({
           </div>
         ) : null}
       </div>
-      <div className="relative">
+      <div ref={referencePickerContainerRef} className="relative">
         <button
           type="button"
           className="pq-button h-7 gap-1 px-2 text-xs"
+          aria-expanded={referencePickerOpen}
+          aria-haspopup="dialog"
           onClick={() => {
             setInputMenu(null);
             setTableOpen(false);
@@ -439,6 +537,7 @@ export function NoteEditorToolbar({
                 value={referenceQuery}
                 onChange={(event) => setReferenceQuery(event.target.value)}
                 onKeyDown={(event) => {
+                  if (isImeComposing(event)) return;
                   if (event.key === 'Escape') closeReferencePicker();
                   if (event.key === 'Enter' && filteredReferencePapers[0]) {
                     event.preventDefault();
@@ -446,6 +545,7 @@ export function NoteEditorToolbar({
                   }
                 }}
                 placeholder={l('搜索文献标题或 ID', 'Search paper title or ID')}
+                aria-label={l('搜索文献标题或 ID', 'Search paper title or ID')}
                 className="pq-input h-8 w-full px-2 text-xs"
               />
             </div>
@@ -504,6 +604,7 @@ export function NoteEditorToolbar({
           buttonRef={tableButtonRef}
           title={l('表格', 'Table')}
           active={tableOpen}
+          ariaExpanded={tableOpen}
           onClick={toggleTableMenu}
         >
           <Table2 className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -548,13 +649,13 @@ export function NoteEditorToolbar({
           document.body,
         ) : null}
       </div>
-      <ToolbarButton title={l('公式', 'Math')} onClick={() => openInputMenu('math')}>
+      <ToolbarButton buttonRef={mathButtonRef} title={l('公式', 'Math')} onClick={() => openInputMenu('math')}>
         <Sigma className="h-3.5 w-3.5" strokeWidth={1.8} />
       </ToolbarButton>
-      <ToolbarButton title={l('链接', 'Link')} active={editorState.isLink} onClick={() => openInputMenu('link')}>
+      <ToolbarButton buttonRef={linkButtonRef} title={l('链接', 'Link')} active={editorState.isLink} onClick={() => openInputMenu('link')}>
         <Link2 className="h-3.5 w-3.5" strokeWidth={1.8} />
       </ToolbarButton>
-      <ToolbarButton title={l('图片', 'Image')} onClick={() => openInputMenu('image')}>
+      <ToolbarButton buttonRef={imageButtonRef} title={l('图片', 'Image')} onClick={() => openInputMenu('image')}>
         <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.8} />
       </ToolbarButton>
       <input
@@ -572,6 +673,7 @@ export function NoteEditorToolbar({
       />
       {inputMenu ? (
         <form
+          ref={inputMenuRef}
           className="absolute right-3 top-9 z-30 flex w-[min(320px,calc(100%-24px))] items-center gap-2 rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface)] p-2 shadow-[var(--pq-shadow-dialog)]"
           onSubmit={(event) => {
             event.preventDefault();
@@ -583,9 +685,20 @@ export function NoteEditorToolbar({
             value={inputMenu.value}
             onChange={(event) => setInputMenu({ ...inputMenu, value: event.target.value })}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) {
+                if (event.key === 'Enter') event.preventDefault();
+                return;
+              }
               if (event.key === 'Escape') setInputMenu(null);
             }}
             placeholder={
+              inputMenu.kind === 'link'
+                ? l('输入链接地址', 'Enter link URL')
+                : inputMenu.kind === 'image'
+                  ? l('输入图片地址或本地 data URL', 'Enter an image URL or a local data URL')
+                  : l('输入 LaTeX 公式', 'Enter a LaTeX formula')
+            }
+            aria-label={
               inputMenu.kind === 'link'
                 ? l('输入链接地址', 'Enter link URL')
                 : inputMenu.kind === 'image'

@@ -292,7 +292,7 @@ export function usePdfBlockOverlay({
     }
 
     return changed;
-  }, []);
+  }, [viewerRef]);
 
   const refreshPdfViewerLayout = useCallback(() => {
     const pdfViewer = pdfViewerRef.current;
@@ -323,7 +323,13 @@ export function usePdfBlockOverlay({
     if (syncPageHosts()) {
       retrySavedScrollRestoreRef.current();
     }
-  }, [sourceSignature, syncPageHosts]);
+  }, [
+    activeRef,
+    containerRef,
+    pdfViewerRef,
+    retrySavedScrollRestoreRef,
+    syncPageHosts,
+  ]);
 
   const resetPageHosts = useCallback(() => {
     pageHostsRef.current = {};
@@ -409,7 +415,15 @@ export function usePdfBlockOverlay({
       resizeObserverRef.current = null;
       mutationObserverRef.current = null;
     };
-  }, [active, refreshPdfViewerLayout, retrySavedScrollRestoreRef, syncPageHosts]);
+  }, [
+    active,
+    activeRef,
+    containerRef,
+    refreshPdfViewerLayout,
+    retrySavedScrollRestoreRef,
+    syncPageHosts,
+    viewerRef,
+  ]);
 
   useEffect(() => {
     if (!active) {
@@ -989,15 +1003,18 @@ export function usePdfBlockOverlay({
     blockClickOpensQuickActions,
     blocksByPage,
     clearPendingBlockSelect,
+    editorToolRef,
     onBlockHover,
     onBlockSelect,
     onAddBlockToNote,
     onAskBlockInQa,
     pageHosts,
+    pendingBlockSelectTimerRef,
     buildBlockPdfLocation,
     hasTranslatableBlockText,
     resolveBlockContentSource,
     resolveOriginalPageForSources,
+    viewerRef,
   ]);
 
   return {

@@ -186,8 +186,8 @@ const NOTES_I18N_GUARDED_FILES = [
   'src/features/notes/noteEditorUtils.ts',
   'src/features/notes/noteReferences.ts',
   'src/features/notes/noteDistill.ts',
-  'src/services/noteSystemPages.ts',
-  'src/services/noteAggregation.ts',
+  'src/features/literature/components/TranslatedPdfLanguageBatchDialog.tsx',
+  'src/features/literature/components/TranslatedPdfLanguageConfirmDialog.tsx',
 ];
 
 /**
@@ -234,13 +234,6 @@ const NOTES_I18N_LINE_ALLOWLIST: Record<string, RegExp[]> = {
   // 参考文献列表的默认标题是写入文档的数据（旧文档兼容），英文标题按 locale 选择。
   'src/features/notes/noteReferences.ts': [
     /REFERENCE_LIST_HEADING = '参考文献'/,
-  ],
-  // 体检修复指令发给外部 Agent（MCP write_notes），不是用户可见 UI，指令正文保持中文。
-  'src/services/noteAggregation.ts': [
-    /请根据以下笔记体检报告/,
-    /删除类问题只列出清单/,
-    /断链修复必须优先/,
-    /只可新增真实锚点/,
   ],
 };
 

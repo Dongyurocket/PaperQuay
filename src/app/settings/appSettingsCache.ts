@@ -267,7 +267,7 @@ async function runSecretsPatch(
   options: SettingsPatchOptions,
 ): Promise<SettingsPatchOutcome> {
   try {
-    if (!canonical) {
+    if (!canonical || !canonicalSecrets) {
       await hydrateAppSettings();
     }
 
@@ -287,6 +287,10 @@ async function runSecretsPatch(
     }
 
     if (result.ok) {
+      canonicalSecrets = normalizeSecrets({
+        ...(canonicalSecrets ?? {}),
+        ...patch,
+      });
       applyCanonical(result);
     } else if (isFailedResult(result)) {
       applyCanonical(result.current);

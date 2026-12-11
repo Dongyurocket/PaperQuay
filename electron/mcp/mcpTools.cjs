@@ -98,7 +98,7 @@ const TOOL_ANNOTATIONS = Object.freeze({
   set_paper_categories: ANNOTATIONS_WRITE_UPDATE,
   update_paper: ANNOTATIONS_WRITE_UPDATE,
   delete_papers: ANNOTATIONS_WRITE_DESTRUCTIVE,
-  attach_translated_pdf: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  attach_translated_pdf: ANNOTATIONS_WRITE_CREATE,
   remove_translated_pdf: ANNOTATIONS_WRITE_DESTRUCTIVE,
 });
 
@@ -172,7 +172,7 @@ const RAW_TOOLS = [
   {
     name: 'get_paper_details',
     description:
-      'Get complete bibliographic metadata, abstract, notes, citations, and attachments for a specific paper by its paperId. Includes ragEnabled (false means excluded from the local RAG index). attachments include id, kind, storedPath, relativePath, fileName, fileSize, and missing. kind "translated-pdf" is the single translated PDF attached for side-by-side reading; kind "pdf" is the original file.',
+      'Get complete bibliographic metadata, abstract, notes, citations, and attachments for a specific paper by its paperId. Includes ragEnabled (false means excluded from the local RAG index). attachments include id, kind, language (BCP 47 tag or null), storedPath, relativePath, fileName, fileSize, and missing. kind "translated-pdf" entries are translated PDFs attached for side-by-side reading (multiple languages/editions supported); kind "pdf" is the original file.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -276,6 +276,12 @@ const RAW_TOOLS = [
           description:
             "Retrieval mode. 'auto' (default) uses vector hybrid retrieval when an embedding API is configured, otherwise keyword-only. 'hybrid' requires vector retrieval and reports a warning when unavailable. 'keyword' forces FTS5 keyword-only search.",
           default: 'auto',
+        },
+        maxChunksPerPaper: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 20,
+          description: 'Optional per-paper diversity cap when searching across multiple papers.',
         },
       },
       required: ['query'],
@@ -960,7 +966,7 @@ const RAW_TOOLS = [
           description: 'Detailed authors, replacing the existing list; takes precedence over authors. Each item accepts name, givenName, familyName, affiliation, and ORCID.',
           items: { type: 'object' },
         },
-        year: { description: 'Publication year.' },
+        year: { type: ['string', 'integer', 'null'], description: 'Publication year.' },
         publication: { type: 'string' },
         doi: { type: 'string' },
         url: { type: 'string' },
@@ -1051,12 +1057,16 @@ const RAW_TOOLS = [
   {
     name: 'attach_translated_pdf',
     description:
-      'Attach a local translated PDF to a paper. Copies the file into the library translated-pdf directory and replaces any existing translated-pdf attachment for that paper. Returns attachmentId, storedPath, relativePath, replaced, and pageCountMismatch when the translated page count differs from the original. Does not reject on a page-count mismatch. Refused while the desktop app is running unless allowWhileAppRunning is true.',
+      'Attach a local translated PDF to a paper. Copies the file into the library translated-pdf directory and appends a translated-pdf attachment (multiple languages/versions are kept; duplicate content hashes return duplicate: true without copying again). Returns attachmentId, language, storedPath, relativePath, attached, duplicate, replaced (false), and pageCountMismatch when the translated page count differs from the original. Does not reject on a page-count mismatch. Refused while the desktop app is running unless allowWhileAppRunning is true.',
     inputSchema: {
       type: 'object',
       properties: {
         paperId: { type: 'string', description: 'The unique ID of the paper in PaperQuay.' },
         sourcePath: { type: 'string', description: 'Absolute path of the translated PDF to attach.' },
+        language: {
+          type: 'string',
+          description: 'Optional BCP 47 language tag for the translated PDF (e.g. zh-CN, en, ja; defaults to und).',
+        },
         expectedUpdatedAt: {
           type: 'number',
           description: 'Paper updatedAt from get_paper_details. Required while PaperQuay is running.',
@@ -1069,14 +1079,18 @@ const RAW_TOOLS = [
   {
     name: 'remove_translated_pdf',
     description:
-      'Remove the translated-pdf attachment from a paper. By default also deletes the stored copy after the database commit. Refused while the desktop app is running unless allowWhileAppRunning is true.',
+      'Remove a translated-pdf attachment from a paper. Specify attachmentId to remove a specific edition when multiple translated PDFs exist; if omitted, removes the most recently attached translated PDF. By default also deletes the stored managed copy after the database commit and reports truthful deletedFile.',
     inputSchema: {
       type: 'object',
       properties: {
         paperId: { type: 'string', description: 'The unique ID of the paper in PaperQuay.' },
+        attachmentId: {
+          type: 'string',
+          description: 'Optional translated-pdf attachment ID from get_paper_details. Defaults to the latest translated-pdf attachment.',
+        },
         deleteFile: {
           type: 'boolean',
-          description: 'Also delete the stored translated PDF (default true).',
+          description: 'Also delete the stored translated PDF if managed and unshared (default true).',
           default: true,
         },
         expectedUpdatedAt: {
@@ -1196,33 +1210,51 @@ async function handleToolCall(service, name, args) {
 }
 
 /**
- * Handle one decoded JSON-RPC message. The transport supplies the service and
- * the two response writers, which keeps this function testable without stdio.
- * `serverVersion` is injectable so the bundled server can report its own version.
+ * Handle one decoded JSON-RPC message or JSON-RPC 2.0 batch array.
  *
  * @param {{
  *   service: object,
- *   message: { id?: unknown, method?: string, params?: { name?: string, arguments?: object, protocolVersion?: string } },
+ *   message: unknown,
  *   sendResult: Function,
  *   sendError: Function,
+ *   sendRaw?: Function,
  *   serverVersion?: string,
  * }} options
  */
-async function handleMessage({
+async function handleSingleMessage({
   service,
   message,
   sendResult,
   sendError,
   serverVersion = SERVER_VERSION,
 }) {
-  if (!message || typeof message !== 'object') {
+  if (!isPlainObject(message)) {
+    sendError(null, -32600, 'Invalid Request');
     return;
   }
 
-  const { id, method, params } = message;
+  const hasId = Object.prototype.hasOwnProperty.call(message, 'id');
+  const id = message.id;
+  const method = message.method;
+  const params = isPlainObject(message.params) ? message.params : undefined;
 
-  // 通知类消息无须回复 id
-  if (id === undefined || id === null) {
+  // JSON-RPC 2.0: explicit id: null (or non-string/non-number id) is invalid, not a notification.
+  if (hasId && id !== undefined) {
+    if (id === null || (typeof id !== 'string' && typeof id !== 'number')) {
+      sendError(null, -32600, 'Invalid Request: request id must be a string or number');
+      return;
+    }
+  }
+
+  // JSON-RPC 2.0: every request or notification must have a non-empty string `method`.
+  // Invalid objects like `{}` or `{"foo":"boo"}` (with no `id`) must return -32600, not be dropped.
+  if (typeof method !== 'string' || !method) {
+    sendError(hasId && id !== undefined ? id : null, -32600, 'Invalid Request: method must be a non-empty string');
+    return;
+  }
+
+  // Notifications omit `id` (or `id === undefined`).
+  if (!hasId || id === undefined) {
     if (method === 'notifications/initialized') {
       console.error('[PaperQuay MCP] Client initialized successfully.');
     }
@@ -1233,7 +1265,9 @@ async function handleMessage({
     switch (method) {
       case 'initialize':
         sendResult(id, {
-          protocolVersion: resolveProtocolVersion(params?.protocolVersion),
+          protocolVersion: resolveProtocolVersion(
+            typeof params?.protocolVersion === 'string' ? params.protocolVersion : undefined,
+          ),
           capabilities: {
             tools: {
               listChanged: false,
@@ -1257,9 +1291,14 @@ async function handleMessage({
         break;
 
       case 'tools/call': {
-        const { name, arguments: toolArgs } = params || {};
+        const name = typeof params?.name === 'string' ? params.name : '';
+        const toolArgs = params?.arguments;
         if (!name) {
           sendError(id, -32602, 'Tool name is required');
+          break;
+        }
+        if (toolArgs !== undefined && !isPlainObject(toolArgs)) {
+          sendError(id, -32602, 'Tool arguments must be a JSON object');
           break;
         }
 
@@ -1318,8 +1357,69 @@ async function handleMessage({
     }
   } catch (error) {
     console.error('[PaperQuay MCP] Unhandled error:', error);
-    sendError(id, -32603, `Internal error: ${error.message}`);
+    sendError(id, -32603, `Internal error: ${error instanceof Error ? error.message : String(error)}`);
   }
+}
+
+/**
+ * @param {{
+ *   service: object,
+ *   message: unknown,
+ *   sendResult: Function,
+ *   sendError: Function,
+ *   sendRaw?: Function,
+ *   serverVersion?: string,
+ * }} options
+ */
+async function handleMessage({
+  service,
+  message,
+  sendResult,
+  sendError,
+  sendRaw,
+  serverVersion = SERVER_VERSION,
+}) {
+  if (Array.isArray(message)) {
+    if (message.length === 0) {
+      sendError(null, -32600, 'Invalid Request: empty batch');
+      return;
+    }
+    /** @type {Array<Record<string, unknown>>} */
+    const responses = [];
+    for (const item of message) {
+      await handleSingleMessage({
+        service,
+        message: item,
+        serverVersion,
+        sendResult: (id, result) => {
+          responses.push({ jsonrpc: '2.0', id, result });
+        },
+        sendError: (id, code, msg, data) => {
+          responses.push({
+            jsonrpc: '2.0',
+            id,
+            error: { code, message: msg, ...(data !== undefined ? { data } : {}) },
+          });
+        },
+      });
+    }
+    if (responses.length > 0) {
+      if (typeof sendRaw === 'function') {
+        sendRaw(responses);
+      } else {
+        for (const response of responses) {
+          if ('result' in response) sendResult(response.id, response.result);
+          else if (response.error && typeof response.error === 'object') {
+            const err = /** @type {{ code: number, message: string, data?: unknown }} */ (response.error);
+            sendError(response.id, err.code, err.message, err.data);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  await handleSingleMessage({ service, message, sendResult, sendError, serverVersion });
 }
 
 module.exports = {

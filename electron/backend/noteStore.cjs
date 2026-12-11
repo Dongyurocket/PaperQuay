@@ -3,6 +3,7 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { DatabaseSync, sqlStringLiteral, withTransaction } = require('./nodeSqlite.cjs');
 const { cleanString, id, now } = require('./utils.cjs');
+const { canonicalPaperId, isSamePaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 
 const NOTE_TYPES = new Set(['highlight', 'area', 'standalone', 'ai-chat']);
 const NOTE_PAGE_KINDS = new Set([
@@ -544,6 +545,7 @@ function extractNoteAnchorIds(value, output = new Set()) {
 function noteTargetError(code, message, details) {
   // Electron IPC 只保留 message，error.code 会丢失；把稳定码写进 message 前缀，
   // 渲染层才能在真实 IPC 拒绝里映射 PAPER_NOT_FOUND / FOLDER_NOT_FOUND。
+  /** @type {Error & { code?: string; details?: any }} */
   const error = new Error(`${code}: ${message}`);
   error.code = code;
   error.details = details;
@@ -554,6 +556,8 @@ function noteTargetError(code, message, details) {
  * 笔记目标校验：folder 必须存在于同一 notes 库；paper 是否存在由调用方注入
  * （MCP 使用文库只读连接），这样 noteStore 不依赖文库路径，桌面写路径行为不变。
  * 事务内执行，校验失败会整体回滚，不留下绑定到不可见目标的笔记。
+ * @param {any} db
+ * @param {Record<string, any>} [targets]
  */
 function assertNoteTargets(db, { paperId, linkedPaperId, folderId, assertPaperExists } = {}) {
   const validatePaper = (candidate) => {
@@ -562,9 +566,13 @@ function assertNoteTargets(db, { paperId, linkedPaperId, folderId, assertPaperEx
       targetPaperId
       && targetPaperId !== GLOBAL_NOTES_PAPER_ID
       && typeof assertPaperExists === 'function'
-      && !assertPaperExists(targetPaperId)
     ) {
-      throw noteTargetError('PAPER_NOT_FOUND', `Paper does not exist: ${targetPaperId}`, { paperId: targetPaperId });
+      const canonical = canonicalPaperId(targetPaperId);
+      const exists = assertPaperExists(targetPaperId)
+        || Boolean(canonical && canonical !== targetPaperId && assertPaperExists(canonical));
+      if (!exists) {
+        throw noteTargetError('PAPER_NOT_FOUND', `Paper does not exist: ${targetPaperId}`, { paperId: targetPaperId });
+      }
     }
   };
 
@@ -581,27 +589,64 @@ function assertNoteTargets(db, { paperId, linkedPaperId, folderId, assertPaperEx
   }
 }
 
+function hasDefinedOwn(object, key) {
+  return Boolean(object) && Object.prototype.hasOwnProperty.call(object, key) && object[key] !== undefined;
+}
+
 function normalizeNoteInput(input, existing = null) {
   const timestamp = now();
-  const contentJson = normalizeContentJson(input?.contentJson, existing?.contentJson);
-  const contentHtml =
-    input?.contentHtml === undefined
-      ? existing?.contentHtml ?? null
-      : cleanString(input.contentHtml) || null;
-  const fallbackContentText =
-    textFromJsonContent(contentJson) ||
-    stripHtml(contentHtml) ||
-    (typeof input?.content === 'string' ? input.content : existing?.content ?? '');
-  const contentText =
-    input?.contentText === undefined
-      ? existing?.contentText ?? fallbackContentText
-      : cleanString(input.contentText) || fallbackContentText;
+  const hasJsonPatch = hasDefinedOwn(input, 'contentJson');
+  const hasHtmlPatch = hasDefinedOwn(input, 'contentHtml');
+  const hasContentStringPatch = hasDefinedOwn(input, 'content') && typeof input.content === 'string';
+  const hasContentTextPatch = hasDefinedOwn(input, 'contentText');
+  const hasContentPatch = Boolean(existing) && (hasJsonPatch || hasHtmlPatch || hasContentStringPatch);
+  const hasAnyBodyChange = !existing || hasContentPatch || hasContentTextPatch;
+
+  const contentJson = hasJsonPatch
+    ? normalizeContentJson(input.contentJson, null)
+    : hasContentPatch || (Boolean(existing) && hasContentTextPatch)
+      ? null
+      : normalizeContentJson(undefined, existing?.contentJson);
+  const contentHtml = hasHtmlPatch
+    ? cleanString(input.contentHtml) || null
+    : hasContentPatch || (Boolean(existing) && hasContentTextPatch)
+      ? null
+      : existing?.contentHtml ?? null;
+
+  // 局部更新正文（只传 contentJson / contentHtml / content 中的一项或多项）时，
+  // 必须仅从本轮新传入的正文字段重算纯文本，避免回退到 existing 旧字段。
+  let fallbackContentText;
+  if (hasContentPatch) {
+    fallbackContentText =
+      (hasJsonPatch ? textFromJsonContent(contentJson) : '') ||
+      (hasHtmlPatch ? stripHtml(contentHtml) : '') ||
+      (hasContentStringPatch ? input.content : '');
+  } else {
+    fallbackContentText =
+      textFromJsonContent(contentJson) ||
+      stripHtml(contentHtml) ||
+      (typeof input?.content === 'string' ? input.content : existing?.content ?? '');
+  }
+
+  let contentText;
+  if (hasContentTextPatch) {
+    contentText = hasContentPatch || !existing
+      ? (cleanString(input.contentText) || fallbackContentText)
+      : cleanString(input.contentText);
+  } else if (hasContentPatch) {
+    contentText = fallbackContentText;
+  } else {
+    contentText = existing?.contentText ?? fallbackContentText;
+  }
+
   const content =
     typeof input?.content === 'string'
       ? input.content
-      : typeof existing?.content === 'string'
-        ? existing.content
-        : contentText;
+      : hasContentPatch || hasContentTextPatch
+        ? contentText
+        : typeof existing?.content === 'string'
+          ? existing.content
+          : contentText;
   const linkedPaperId =
     input?.linkedPaperId === undefined
       ? existing?.linkedPaperId ?? null
@@ -633,6 +678,25 @@ function normalizeNoteInput(input, existing = null) {
     ...normalizeStringList(input?.linkedPaperIds ?? existing?.linkedPaperIds),
     ...extractPaperRefsFromText(contentText),
   ]);
+  const hasExplicitExcerpt = hasDefinedOwn(input, 'excerpt');
+  const excerpt = hasExplicitExcerpt
+    ? cleanString(input.excerpt) || null
+    : hasAnyBodyChange
+      ? (contentText ? contentText.slice(0, 200) : null)
+      : existing?.excerpt ?? (contentText ? contentText.slice(0, 200) : null);
+  const hasExplicitWordCount =
+    hasDefinedOwn(input, 'wordCount')
+    && input.wordCount !== null
+    && input.wordCount !== ''
+    && Number.isFinite(Number(input.wordCount))
+    && Number.isSafeInteger(Math.trunc(Number(input.wordCount)));
+  const wordCount = hasExplicitWordCount
+    ? Math.max(0, Math.trunc(Number(input.wordCount)))
+    : hasAnyBodyChange
+      ? countWords(contentText)
+      : Number.isSafeInteger(Math.trunc(Number(existing?.wordCount)))
+        ? Math.max(0, Math.trunc(Number(existing.wordCount)))
+        : countWords(contentText);
 
   return {
     id: cleanString(input?.id ?? existing?.id) || id('note'),
@@ -644,10 +708,7 @@ function normalizeNoteInput(input, existing = null) {
     contentJson,
     contentHtml,
     contentText,
-    excerpt:
-      input?.excerpt === undefined
-        ? existing?.excerpt ?? (contentText ? contentText.slice(0, 200) : null)
-        : cleanString(input.excerpt) || null,
+    excerpt,
     pdfLocation,
     anchors,
     aiChatId:
@@ -668,10 +729,7 @@ function normalizeNoteInput(input, existing = null) {
       input?.deletedAt === undefined
         ? existing?.deletedAt ?? null
         : normalizeTimestamp(input.deletedAt),
-    wordCount:
-      Number.isSafeInteger(Math.trunc(Number(input?.wordCount)))
-        ? Math.max(0, Math.trunc(Number(input.wordCount)))
-        : Number(existing?.wordCount) || countWords(contentText),
+    wordCount,
     isFavorite: normalizeBoolean(input?.isFavorite, existing?.isFavorite),
     isPinned: normalizeBoolean(input?.isPinned, existing?.isPinned),
     linkedNoteIds: normalizeStringList([
@@ -913,7 +971,7 @@ function saveRelations(db, note) {
   for (const link of resolveNoteLinks(db, note)) {
     insertNoteLink.run(note.id, link.targetNoteId, link.linkText, timestamp);
   }
-  for (const paperId of note.linkedPaperIds.filter((paperId) => paperId !== note.paperId)) {
+  for (const paperId of note.linkedPaperIds.filter((linkedId) => !isSamePaperId(linkedId, note.paperId))) {
     insertPaperLink.run(note.id, paperId);
   }
 }
@@ -1026,6 +1084,7 @@ function getNoteById(db, noteId, options = {}) {
 }
 
 function noteConflictError(message) {
+  /** @type {Error & { code?: string; details?: any }} */
   const error = new Error(`NOTE_CONFLICT: ${message}`);
   error.code = 'NOTE_CONFLICT';
   error.details = { retry: 're-read' };
@@ -1053,8 +1112,13 @@ function queryNoteTags(db, request = {}) {
   const where = [hasDeletedAt ? 'notes.deleted_at IS NULL' : '1 = 1'];
 
   if (paperId) {
-    where.push('notes.paper_id = ?');
-    args.push(paperId);
+    const candidates = paperIdCandidates(paperId);
+    if (candidates.length > 0) {
+      where.push(`notes.paper_id IN (${candidates.map(() => '?').join(', ')})`);
+      args.push(...candidates);
+    } else {
+      where.push('0');
+    }
   }
 
   return db.prepare(`
@@ -1119,12 +1183,22 @@ function createNoteStore(appPaths) {
       where.push('deleted_at IS NULL');
     }
     if (paperId) {
-      where.push('paper_id = ?');
-      args.push(paperId);
+      const candidates = paperIdCandidates(paperId);
+      if (candidates.length > 0) {
+        where.push(`paper_id IN (${candidates.map(() => '?').join(', ')})`);
+        args.push(...candidates);
+      } else {
+        where.push('0');
+      }
     }
     if (linkedPaperId) {
-      where.push('linked_paper_id = ?');
-      args.push(linkedPaperId);
+      const candidates = paperIdCandidates(linkedPaperId);
+      if (candidates.length > 0) {
+        where.push(`linked_paper_id IN (${candidates.map(() => '?').join(', ')})`);
+        args.push(...candidates);
+      } else {
+        where.push('0');
+      }
     }
     if (NOTE_TYPES.has(type)) {
       where.push('type = ?');
@@ -1217,7 +1291,8 @@ function createNoteStore(appPaths) {
         assertNoteTargets(db, { folderId: request.patch.folderId });
       }
 
-      const note = normalizeNoteInput({ ...existing, ...(request.patch ?? {}), id: noteId }, existing);
+      const patch = request?.patch && typeof request.patch === 'object' ? request.patch : {};
+      const note = normalizeNoteInput({ ...patch, id: noteId }, existing);
 
       // paperId / linkedPaperId 显式变化时在事务内校验目标文献存在，失败整体回滚。
       if (request?.patch && (
@@ -1332,7 +1407,7 @@ function createNoteStore(appPaths) {
         // 版本快照必须覆盖全部将被删除的文件夹（目标 + 后代）。缺失条目意味着
         // 调用方读到的树不完整，继续删除可能误删并发新建/移动的子文件夹。
         const missingIds = rows
-          .map((row) => row.id)
+          .map((row) => String(row.id))
           .filter((rowId) => expected[rowId] === undefined || expected[rowId] === null);
         if (missingIds.length > 0) {
           throw noteConflictError(
@@ -1340,7 +1415,7 @@ function createNoteStore(appPaths) {
           );
         }
         for (const row of rows) {
-          const wanted = expected[row.id];
+          const wanted = expected[String(row.id)];
           if (Number(wanted) !== Number(row.updated_at)) {
             throw noteConflictError(`文件夹 ${row.id} 已被其他操作修改，请刷新或确认后重试。`);
           }

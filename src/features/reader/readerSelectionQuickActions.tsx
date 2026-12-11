@@ -4,6 +4,7 @@ import { AlertTriangle, X } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import type { ClientAnchorRect, SelectedExcerpt } from '../../types/reader';
 import { MarkdownPreview } from './assistantSidebarPrimitives';
+import { buildExcerptPreview } from './selectionGuards';
 import { AUTO_TRANSLATE_SELECTION_MAX_CHARS } from './documentReaderShared';
 
 function clampSelectionPopoverPosition(value: number, min: number, max: number) {
@@ -385,6 +386,8 @@ export function SelectionQuickActions({
                   'AI service is not configured yet. Complete the model setup in Preferences first.',
                 );
 
+  const excerptPreview = buildExcerptPreview(selectedExcerpt.text);
+
   const popover = (
     <div
       className="pointer-events-none fixed z-[10000]"
@@ -413,10 +416,18 @@ export function SelectionQuickActions({
             </div>
             <div className="mt-2 max-h-20 overflow-hidden text-sm font-medium leading-6 text-[var(--pq-text-muted)]">
               <MarkdownPreview
-                content={selectedExcerpt.text}
+                content={excerptPreview.previewText}
                 className="text-sm font-medium leading-6 text-[var(--pq-text-muted)] [&_.katex-display]:my-1 [&_p]:my-0 [&_p]:leading-6"
               />
             </div>
+            {excerptPreview.truncated ? (
+              <div className="mt-1 text-[11px] text-[var(--pq-text-faint)]">
+                {l(
+                  `预览已折叠剩余 ${excerptPreview.omittedChars.toLocaleString()} 字（复制/提炼/问答均保留完整选区）`,
+                  `${excerptPreview.omittedChars.toLocaleString()} more chars folded in preview (full selection preserved)`,
+                )}
+              </div>
+            ) : null}
           </div>
           <button
             type="button"

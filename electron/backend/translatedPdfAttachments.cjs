@@ -11,11 +11,7 @@ const {
   safeFileName,
 } = require('./utils.cjs');
 const { buildPdfAssetFileName } = require('./pdfAssetGovernance.cjs');
-
-function comparablePath(filePath) {
-  const resolved = path.resolve(filePath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
+const { comparablePath } = require('../shared/pathUtils.cjs');
 
 function isSamePath(left, right) {
   return comparablePath(left) === comparablePath(right);
@@ -106,6 +102,7 @@ async function compareTranslatedPdfPageCounts(paper, translatedPath) {
   return { original: originalCount, translated: translatedCount };
 }
 
+/** @param {Record<string, any>} options */
 async function addTranslatedPdfAttachment({
   paper,
   sourcePath,
@@ -200,7 +197,9 @@ async function addTranslatedPdfAttachment({
 
     return {
       attachment,
-      replaced: replaced.length > 0,
+      attached: true,
+      duplicate: false,
+      replaced: false,
       pageCountMismatch,
     };
   } catch (error) {
@@ -245,14 +244,20 @@ async function removeTranslatedPdfAttachment({
 
   const storageDir = storageDirFor(settings, appPaths);
   const targetDir = resolveTranslatedPdfStorageDir(settings, appPaths);
+  let deletedFile = false;
   if (
     deleteFile !== false &&
     await canDeleteOwnedFile(listAttachmentsByStoredPath, attachment, [storageDir, targetDir])
   ) {
-    await fsp.rm(attachment.storedPath, { force: true }).catch(() => {});
+    try {
+      await fsp.unlink(attachment.storedPath);
+      deletedFile = true;
+    } catch {
+      deletedFile = false;
+    }
   }
 
-  return { attachment };
+  return { attachment, deletedFile };
 }
 
 module.exports = {

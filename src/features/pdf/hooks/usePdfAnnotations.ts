@@ -124,7 +124,7 @@ export function usePdfAnnotations({
         };
       });
     },
-    [],
+    [setAnnotationColors],
   );
 
   const waitForAnnotationEditorMode = useCallback((mode: number, timeout = 240) => {
@@ -157,7 +157,7 @@ export function usePdfAnnotations({
 
       eventBus.on('annotationeditormodechanged', handleModeChanged);
     });
-  }, []);
+  }, [eventBusRef, pdfViewerRef]);
 
   const handleDeleteSelected = useCallback(() => {
     const uiManager = annotationEditorUiManagerRef.current;
@@ -171,7 +171,7 @@ export function usePdfAnnotations({
       source: pdfViewerRef.current,
       name: 'delete',
     });
-  }, []);
+  }, [annotationEditorUiManagerRef, eventBusRef, pdfViewerRef]);
 
   const handleCreatePdfHighlight = useCallback(async () => {
     const pdfViewer = pdfViewerRef.current;
@@ -179,7 +179,7 @@ export function usePdfAnnotations({
 
     if (!pdfViewer || !uiManager) {
       setDocumentError(
-        lRef.current('PDF annotation tools are not ready yet.', 'PDF annotation tools are not ready yet.'),
+        lRef.current('PDF 批注工具尚未就绪。', 'PDF annotation tools are not ready yet.'),
       );
       return;
     }
@@ -187,7 +187,7 @@ export function usePdfAnnotations({
     if (!selectionBelongsToContainer(containerRef.current) || !hasActiveTextSelection()) {
       setDocumentError(
         lRef.current(
-          'Select text in the PDF before creating a highlight.',
+          '请先在 PDF 中选中文本，再创建高亮。',
           'Select text in the PDF before creating a highlight.',
         ),
       );
@@ -222,8 +222,14 @@ export function usePdfAnnotations({
       }
     }
   }, [
+    annotationEditorUiManagerRef,
     clearPendingBlockSelect,
     clearSelectionCommitTimer,
+    containerRef,
+    lRef,
+    pdfViewerRef,
+    setDocumentError,
+    setHasLiveTextSelection,
     waitForAnnotationEditorMode,
   ]);
 
@@ -237,7 +243,7 @@ export function usePdfAnnotations({
     }
 
     applyPdfAnnotationToolColors(annotationEditorUiManagerRef.current, annotationColors);
-  }, [annotationColors]);
+  }, [annotationColors, annotationEditorReadyRef, annotationEditorUiManagerRef]);
 
   useEffect(() => {
     editorToolRef.current = active ? editorTool : 'none';
@@ -265,7 +271,18 @@ export function usePdfAnnotations({
       onBlockHover(null);
       setBooleanStateIfChanged(setHasLiveTextSelection, false);
     }
-  }, [active, clearPendingBlockSelect, clearSelectionCommitTimer, editorTool, onBlockHover]);
+  }, [
+    active,
+    annotationEditorReadyRef,
+    annotationEditorUiManagerRef,
+    clearPendingBlockSelect,
+    clearSelectionCommitTimer,
+    editorTool,
+    editorToolRef,
+    onBlockHover,
+    pdfViewerRef,
+    setHasLiveTextSelection,
+  ]);
 
   useEffect(() => {
     if (!active || !hasSelectedEditor) {
@@ -331,7 +348,12 @@ export function usePdfAnnotations({
         protectedSourcePath &&
         normalizePathForCompare(targetPath) === normalizePathForCompare(protectedSourcePath)
       ) {
-        throw new Error('Cannot overwrite the original PDF. Save annotations to a separate file.');
+        throw new Error(
+          lRef.current(
+            '不能覆盖原始 PDF，请将批注保存到单独文件。',
+            'Cannot overwrite the original PDF. Save annotations to a separate file.',
+          ),
+        );
       }
 
       const nextBytes = await pdfDocument.saveDocument();
@@ -364,7 +386,17 @@ export function usePdfAnnotations({
     } finally {
       setSaving(false);
     }
-  }, [currentPdfName, defaultSaveDirectory, onSaveSuccess, originalPdfPath, saving, source]);
+  }, [
+    currentPdfName,
+    defaultSaveDirectory,
+    lRef,
+    onSaveSuccess,
+    originalPdfPath,
+    pdfDocumentRef,
+    saving,
+    setDocumentError,
+    source,
+  ]);
 
   return {
     activeColorTool,

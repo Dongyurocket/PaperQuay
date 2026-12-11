@@ -96,6 +96,7 @@ interface LiteraturePaperListProps {
   selectAllState?: SelectionCheckState;
   onToggleSelectAll?: () => void;
   searchQuery: string;
+  selectedCategoryId?: string | null;
   filters: LibraryFilterState;
   onFiltersChange: (filters: LibraryFilterState) => void;
   ragStatusDisabled?: boolean;
@@ -159,6 +160,7 @@ export default function LiteraturePaperList({
   selectAllState = 'none',
   onToggleSelectAll,
   searchQuery,
+  selectedCategoryId = null,
   filters,
   onFiltersChange,
   ragStatusDisabled = false,
@@ -288,6 +290,29 @@ export default function LiteraturePaperList({
     setMeasureRevision((value) => value + 1);
   }, [compact]);
 
+  // 切换分类、搜索、筛选或排序时归零虚拟列表滚动位置，避免停留在空白底部。
+  const scrollResetKey = useMemo(() => JSON.stringify({
+    selectedCategoryId: selectedCategoryId ?? null,
+    searchQuery,
+    sortBy,
+    sortDirection,
+    filters,
+  }), [filters, searchQuery, selectedCategoryId, sortBy, sortDirection]);
+  const prevScrollResetKeyRef = useRef(scrollResetKey);
+  useEffect(() => {
+    if (prevScrollResetKeyRef.current === scrollResetKey) return;
+    prevScrollResetKeyRef.current = scrollResetKey;
+    if (scrollFrameRef.current !== null) {
+      window.cancelAnimationFrame(scrollFrameRef.current);
+      scrollFrameRef.current = null;
+    }
+    pendingScrollTopRef.current = 0;
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+    setScrollTop(0);
+  }, [scrollResetKey]);
+
   useEffect(() => () => {
     if (measureFrameRef.current !== null) window.cancelAnimationFrame(measureFrameRef.current);
     if (scrollFrameRef.current !== null) window.cancelAnimationFrame(scrollFrameRef.current);
@@ -316,7 +341,7 @@ export default function LiteraturePaperList({
   }, [compact, papers]);
 
   const virtualWindow = useMemo<VirtualWindow | null>(() => {
-    if (!virtualize) return null;
+    if (!virtualize || measureRevision < 0) return null;
     return resolveVirtualWindow({
       itemCount: papers.length,
       getItemSize: getPaperItemSize,
@@ -324,7 +349,7 @@ export default function LiteraturePaperList({
       viewportSize: viewportHeight,
       overscan: VIRTUAL_OVERSCAN,
     });
-  }, [getPaperItemSize, measureRevision, scrollTop, viewportHeight, virtualize]);
+  }, [getPaperItemSize, measureRevision, papers.length, scrollTop, viewportHeight, virtualize]);
 
   const handleListScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
@@ -420,7 +445,7 @@ export default function LiteraturePaperList({
   }, [focusPaperRow, papers.length]);
 
   const heatmapsByPaperId = useMemo(() => {
-    if (!showReadingHeatmap || papers.length === 0) {
+    if (heatmapRevision < 0 || !showReadingHeatmap || papers.length === 0) {
       return {} as Record<string, PdfReadingHeatmap | null>;
     }
 
@@ -717,6 +742,7 @@ export default function LiteraturePaperList({
         status={status}
         heatmap={heatmapsByPaperId[paper.id] ?? null}
         ragStatus={ragStatus}
+        ragStatusUnavailable={ragStatusUnavailable}
         ragIndexing={indexingRag}
         ragIndexRunning={ragIndexRunning}
         ragIndexAvailable={ragIndexAvailable}
@@ -772,6 +798,7 @@ export default function LiteraturePaperList({
     ragIndexAvailable,
     ragIndexRunning,
     ragIndexingDocumentKey,
+    ragStatusUnavailable,
     resetCategoryDrag,
     resetSortDrag,
     selectedPaperId,
@@ -810,6 +837,21 @@ export default function LiteraturePaperList({
         statusMessage={statusMessage} error={error}
       />
 
+      {ragStatusUnavailable ? (
+        <div
+          data-rag-status-unavailable
+          role="status"
+          className="flex items-center gap-2 border-b border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-1.5 text-xs text-[var(--pq-warning)]"
+        >
+          <span>
+            {l(
+              '本地 RAG 索引库当前不可用，列表中的索引状态暂不可读，RAG 状态筛选已降级。',
+              'Local RAG index store is unavailable; per-paper index status cannot be read and RAG status filtering is degraded.',
+            )}
+          </span>
+        </div>
+      ) : null}
+
       {/* 工具栏批量条已有可见的选中计数（非 live）；这里只补读屏播报，避免视觉重复。 */}
       <span
         data-paper-selection-status
@@ -839,7 +881,7 @@ export default function LiteraturePaperList({
           </div>
         ) : papers.length === 0 ? (
           hasActiveFilters ? (
-            <div role="status" className="rounded-2xl border border-dashed border-[var(--pq-border)] bg-white/60 p-8 text-center dark:bg-white/5">
+            <div role="status" className="rounded-2xl border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-8 text-center">
               <SearchX className="mx-auto h-9 w-9 text-[var(--pq-text-faint)] dark:text-[var(--pq-text-muted)]" strokeWidth={1.7} />
               <div className="mt-4 text-lg font-semibold">
                 {l('没有符合条件的文献', 'No matching papers')}
@@ -871,7 +913,7 @@ export default function LiteraturePaperList({
               </div>
             </div>
           ) : (
-            <div role="status" className="rounded-2xl border border-dashed border-[var(--pq-border)] bg-white/60 p-8 text-center dark:bg-white/5">
+            <div role="status" className="rounded-2xl border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-8 text-center">
               <BookOpenText className="mx-auto h-9 w-9 text-[var(--pq-text-faint)] dark:text-[var(--pq-text-muted)]" strokeWidth={1.7} />
               <div className="mt-4 text-lg font-semibold">
                 {l('还没有文献', 'No papers yet')}

@@ -422,7 +422,7 @@ function setupLibraryFixture() {
   return dataDir;
 }
 
-test('search_papers filters by tag and matches tags in free text', (t) => {
+test('search_papers filters by tag and matches tags in free text', () => {
   const dataDir = setupLibraryFixture();
   try {
     const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
@@ -439,13 +439,7 @@ test('search_papers filters by tag and matches tags in free text', (t) => {
     assert.equal(otherTag.total, 1);
     assert.equal(otherTag.papers[0].id, 'paper-1');
 
-    // 已知漂移（S3/D3-9）：search_papers schema 声称可搜 tags，但 handler 的自由文本条件
-    // 目前不含 tags。共享域 agent 修复前保持 skipped，修复落地后自动转为真实断言。
     const freeText = service.searchPapers({ query: 'visiontag' });
-    if (!freeText.papers.some((paper: any) => paper.id === 'paper-2')) {
-      t.skip('search_papers free-text query does not match tags yet (S3 drift; owned by the shared-domain agent)');
-      return;
-    }
     assert.equal(freeText.total, 1);
     assert.equal(freeText.papers[0].id, 'paper-2');
   } finally {

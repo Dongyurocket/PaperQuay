@@ -53,6 +53,8 @@ import { Button } from '../../../ui/button';
 
 const lowlight = createLowlight(all);
 
+export const WIKI_LINK_SUGGESTION_LIMIT = 12;
+
 function NoteComponentBlockView({ node, selected, updateAttributes }: NodeViewProps) {
   const l = useLocaleText();
   const title = typeof node.attrs.title === 'string' && node.attrs.title.trim()
@@ -383,6 +385,12 @@ export interface NoteEditorExtensionOptions {
     headingPlaceholder: string;
     bodyPlaceholder: string;
   };
+  /** 动态读取最新本地化文案，避免语言切换重建编辑器时丢失未保存内容。 */
+  getText?: () => {
+    untitled: string;
+    headingPlaceholder: string;
+    bodyPlaceholder: string;
+  };
   noteId: string | null;
   /** 当前界面语言：斜杠命令插入模板正文时使用。 */
   locale: UiLanguage;
@@ -401,6 +409,7 @@ export interface NoteEditorExtensionOptions {
 
 export function createNoteEditorExtensions({
   text,
+  getText,
   noteId,
   locale,
   slashCommandItems,
@@ -442,8 +451,12 @@ export function createNoteEditorExtensions({
     TaskList,
     TaskItem.configure({ nested: true }),
     Placeholder.configure({
-      placeholder: ({ node }) =>
-        node.type.name === 'heading' ? text.headingPlaceholder : text.bodyPlaceholder,
+      placeholder: ({ node }) => {
+        const currentText = getText ? getText() : text;
+        return node.type.name === 'heading'
+          ? currentText.headingPlaceholder
+          : currentText.bodyPlaceholder;
+      },
     }),
     CharacterCount,
     CodeBlockLowlight.configure({ lowlight }),
@@ -508,15 +521,29 @@ export function createNoteEditorExtensions({
       HTMLAttributes: { class: 'pq-tiptap-token pq-tiptap-wiki-link' },
       items: (query) => {
         const normalized = normalizeSuggestionQuery(query, ['[[']);
-        return latestCandidatesRef.current.notes
+        const currentText = getText ? getText() : text;
+        const matches = latestCandidatesRef.current.notes
           .filter((item) => item.id !== noteId)
-          .filter((item) => !normalized || item.title.toLocaleLowerCase().includes(normalized))
-          .slice(normalized ? 0 : undefined, normalized ? 8 : undefined)
-          .map((item): NoteSuggestionItem => ({
+          .filter((item) => !normalized || item.title.toLocaleLowerCase().includes(normalized));
+        const total = matches.length;
+        const visible = matches.slice(0, WIKI_LINK_SUGGESTION_LIMIT);
+        const remaining = total - visible.length;
+        return visible.map((item, index): NoteSuggestionItem => {
+          const excerpt = item.contentText || item.excerpt || item.content || '';
+          const overflowHint = remaining > 0 && index === visible.length - 1
+            ? pickDocumentLocaleText(
+                `共 ${total} 条（还有 ${remaining} 条，继续输入筛选）`,
+                `${total} notes (${remaining} more — type to filter)`,
+              )
+            : '';
+          return {
             id: item.id,
-            label: item.title || text.untitled,
-            description: item.contentText || item.excerpt || item.content || '',
-          }));
+            label: item.title || currentText.untitled,
+            description: overflowHint
+              ? (excerpt ? `${excerpt} · ${overflowHint}` : overflowHint)
+              : excerpt,
+          };
+        });
       },
       onClick: (noteId) => onOpenNote?.(noteId),
     }),
@@ -532,11 +559,14 @@ export function createNoteEditorExtensions({
         return Array.from(values.entries())
           .filter(([tag]) => !normalized || tag.toLocaleLowerCase().includes(normalized))
           .slice(0, 8)
-          .map(([tag, count]) => ({
-            id: tag,
-            label: tag,
-            description: `${count || 0} notes`,
-          }));
+          .map(([tag, count]) => {
+            const noteCount = count || 0;
+            return {
+              id: tag,
+              label: tag,
+              description: pickDocumentLocaleText(`共 ${noteCount} 条`, `${noteCount} notes`),
+            };
+          });
       },
       onClick: (tag) => onTagClick?.(tag),
     }),

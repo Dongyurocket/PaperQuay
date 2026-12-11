@@ -167,7 +167,6 @@ test('generated development and packaged MCP configurations launch the same tool
       target: 'node22', outfile: path.join(bundleDir, 'server.cjs'),
       external: ['sqlite-vec', 'sqlite-vec-*'], legalComments: 'none', logLevel: 'silent',
     });
-    fs.copyFileSync(require.resolve('sql.js/dist/sql-wasm.wasm'), path.join(bundleDir, 'sql-wasm.wasm'));
     const modules = path.resolve('node_modules');
     for (const name of fs.readdirSync(modules).filter((item) => item === 'sqlite-vec' || item.startsWith('sqlite-vec-'))) {
       fs.cpSync(path.join(modules, name), path.join(bundleDir, 'node_modules', name), { recursive: true });

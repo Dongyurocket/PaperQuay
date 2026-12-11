@@ -51,7 +51,7 @@ export default function LiteratureReadingTimeChart({
         </div>
       </div>
 
-      <div className="mt-4 flex h-28 items-end gap-1.5 rounded-xl border border-[var(--pq-border)] bg-white/55 px-3 py-3 dark:bg-white/5">
+      <div className="mt-4 flex h-28 items-end gap-1.5 rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-3">
         {bars.map((value, index) => {
           const ratio = maxBarMs > 0 ? value / maxBarMs : 0;
           const height = hasReadingTime ? Math.max(6, Math.round(ratio * 92)) : 4;
@@ -77,7 +77,7 @@ export default function LiteratureReadingTimeChart({
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
-        <div className="rounded-lg border border-[var(--pq-border)] bg-white/50 px-3 py-2 dark:bg-white/5">
+        <div className="rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2">
           <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)] dark:text-[var(--pq-text-faint)]">
             {l('活跃区段', 'Active Segments')}
           </div>
@@ -85,7 +85,7 @@ export default function LiteratureReadingTimeChart({
             {activeBarCount}/{READING_TIME_CHART_BAR_COUNT}
           </div>
         </div>
-        <div className="rounded-lg border border-[var(--pq-border)] bg-white/50 px-3 py-2 dark:bg-white/5">
+        <div className="rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2">
           <div className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)] dark:text-[var(--pq-text-faint)]">
             {l('最后阅读', 'Last Read')}
           </div>
@@ -96,7 +96,7 @@ export default function LiteratureReadingTimeChart({
       </div>
 
       {!hasReadingTime ? (
-        <div className="mt-3 rounded-xl border border-dashed border-[var(--pq-border)] bg-white/40 px-3 py-2 text-xs leading-5 text-[var(--pq-text-muted)] dark:bg-white/5">
+        <div className="mt-3 rounded-xl border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs leading-5 text-[var(--pq-text-muted)]">
           {l(
             '打开阅读器并停留阅读后，这里会显示各位置累计阅读时间。',
             'Open the reader and spend time on the PDF to populate this chart.',

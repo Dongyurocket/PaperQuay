@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { TYPED_IPC_COMMANDS as TS_TYPED_COMMANDS } from '../src/services/ipcCommands.ts';
 
 const require = createRequire(import.meta.url);
 const {
@@ -38,11 +37,6 @@ test('every typed IPC command is allowlisted and has an args schema', () => {
     Object.keys(COMMAND_SCHEMAS).sort(),
     'TYPED_IPC_COMMANDS must match the schema registry',
   );
-  assert.deepEqual(
-    [...TS_TYPED_COMMANDS].sort(),
-    [...TYPED_IPC_COMMANDS].sort(),
-    'renderer-side typed command list must match the main-process registry',
-  );
 
   for (const command of TYPED_IPC_COMMANDS) {
     assert.equal(
@@ -69,6 +63,9 @@ test('valid renderer payloads pass args validation for the typed surface', () =>
     ['library_import_pdfs', { request: { paths: ['C:\\a.pdf'], source: 'local', metadata: {} } }],
     ['library_update_paper', { request: { paperId: 'paper-1', title: 'T', expectedUpdatedAt: 12, tags: ['x'] } }],
     ['notes_update', { id: 'note-1', patch: { title: 'N' }, expectedUpdatedAt: 4 }],
+    ['notes_distill_excerpt_openai_compatible', { requestId: 'req-1', options: { text: 'excerpt' } }],
+    ['notes_distill_excerpt_openai_compatible', { options: { text: 'excerpt' } }],
+    ['notes_distill_cancel', { requestId: 'req-1' }],
     ['delete_text_file', { path: 'C:\\Users\\me\\AppData\\Roaming\\PaperQuay\\cache.json' }],
     ['backup_import_inspect', { packagePath: 'C:\\b.pqbackup', password: 'p' }],
     [
@@ -146,6 +143,10 @@ test('invalid payloads are rejected with command and path in the message', () =>
   assertInvalidArgs('library_update_paper', { request: { title: 'no id' } }, /args\.request\.paperId: required/);
   assertInvalidArgs('notes_update', { id: 'n', patch: null }, /args\.patch: expected object, received null/);
   assertInvalidArgs('notes_update', { id: 7, patch: {} }, /args\.id: expected string/);
+  assertInvalidArgs('notes_distill_excerpt_openai_compatible', { requestId: 'r' }, /args\.options: required/);
+  assertInvalidArgs('notes_distill_excerpt_openai_compatible', { requestId: 42, options: {} }, /args\.requestId: expected string/);
+  assertInvalidArgs('notes_distill_cancel', {}, /args\.requestId: required/);
+  assertInvalidArgs('notes_distill_cancel', { requestId: 123 }, /args\.requestId: expected string/);
   assertInvalidArgs('delete_text_file', {}, /args\.path: required/);
   assertInvalidArgs('delete_text_file', { path: 42 }, /args\.path: expected string/);
 

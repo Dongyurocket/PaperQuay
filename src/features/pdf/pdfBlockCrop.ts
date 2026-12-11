@@ -200,52 +200,67 @@ export async function getPdfBlockCropDataUrl(
       }
 
       const page = await pdfDoc.getPage(pageNumber);
-      const unscaledViewport = page.getViewport({ scale: 1.0 });
+      let finalCanvas: HTMLCanvasElement | null = null;
+      try {
+        const unscaledViewport = page.getViewport({ scale: 1.0 });
 
-      const baseSize = resolveBBoxBaseSize(block, {
-        width: unscaledViewport.width,
-        height: unscaledViewport.height,
-      });
+        const baseSize = resolveBBoxBaseSize(block, {
+          width: unscaledViewport.width,
+          height: unscaledViewport.height,
+        });
 
-      const rect = bboxToRect(
-        block.bbox,
-        baseSize,
-        { width: unscaledViewport.width, height: unscaledViewport.height },
-      );
+        const rect = bboxToRect(
+          block.bbox,
+          baseSize,
+          { width: unscaledViewport.width, height: unscaledViewport.height },
+        );
 
-      const plan = computeDirectCropCanvasPlan(
-        rect,
-        { width: unscaledViewport.width, height: unscaledViewport.height },
-        cropOptions,
-      );
-      if (!plan) {
-        return null;
+        const plan = computeDirectCropCanvasPlan(
+          rect,
+          { width: unscaledViewport.width, height: unscaledViewport.height },
+          cropOptions,
+        );
+        if (!plan) {
+          return null;
+        }
+
+        const viewport = page.getViewport({ scale: plan.effectiveScale });
+        finalCanvas = document.createElement('canvas');
+        finalCanvas.width = plan.canvasWidth;
+        finalCanvas.height = plan.canvasHeight;
+
+        const finalCtx = finalCanvas.getContext('2d', { alpha: false });
+        if (!finalCtx) {
+          return null;
+        }
+
+        finalCtx.fillStyle = '#ffffff';
+        finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+
+        await page.render({
+          canvasContext: finalCtx,
+          viewport,
+          transform: plan.transform,
+          background: '#ffffff',
+        }).promise;
+
+        const dataUrl = finalCanvas.toDataURL('image/png');
+        cropDataUrlCache.set(cacheKey, dataUrl);
+
+        return dataUrl;
+      } finally {
+        if (finalCanvas) {
+          finalCanvas.width = 0;
+          finalCanvas.height = 0;
+        }
+        try {
+          if (typeof page.cleanup === 'function') {
+            page.cleanup();
+          }
+        } catch {
+          // Ignore PDF.js page cleanup errors during teardown.
+        }
       }
-
-      const viewport = page.getViewport({ scale: plan.effectiveScale });
-      const finalCanvas = document.createElement('canvas');
-      finalCanvas.width = plan.canvasWidth;
-      finalCanvas.height = plan.canvasHeight;
-
-      const finalCtx = finalCanvas.getContext('2d', { alpha: false });
-      if (!finalCtx) {
-        return null;
-      }
-
-      finalCtx.fillStyle = '#ffffff';
-      finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
-
-      await page.render({
-        canvasContext: finalCtx,
-        viewport,
-        transform: plan.transform,
-        background: '#ffffff',
-      }).promise;
-
-      const dataUrl = finalCanvas.toDataURL('image/png');
-      cropDataUrlCache.set(cacheKey, dataUrl);
-
-      return dataUrl;
     } catch (innerError) {
       // 若文档加载失败，清理错误的缓存条目
       if (!cachedEntry.doc) {

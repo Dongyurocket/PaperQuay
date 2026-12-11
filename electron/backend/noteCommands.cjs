@@ -41,6 +41,7 @@ function createNoteCommands(context) {
   const { noteStore, noteVault } = context;
 
   return {
+    /** @param {{ request?: Record<string, any> }} args */
     async notes_search({ request = {} }) {
       const { resolveNoteEmbedding } = require('./noteEmbedding.cjs');
       const { hybridNotes } = require('./noteHybridSearch.cjs');
@@ -65,6 +66,7 @@ function createNoteCommands(context) {
     },
     notes_rebuild_index() { return context.noteIndexer.rebuild(); },
     notes_index_status() { return context.noteIndexer.status(); },
+    /** @param {{ request?: Record<string, any> }} args */
     notes_list({ request = {} }) {
       const offset = Math.max(0, Math.trunc(Number(request?.offset)) || 0);
       if (!offset) return noteStore.listNotes(request);
@@ -133,6 +135,7 @@ function createNoteCommands(context) {
       return noteVault.getSettings();
     },
 
+    /** @param {{ settings?: Record<string, any> }} [args] */
     async notes_vault_update_settings({ settings } = {}) {
       const next = settings ?? {};
       // cancelAutoSync 是渲染层清理函数发来的内部取消请求：只中断在跑的
@@ -140,6 +143,13 @@ function createNoteCommands(context) {
       if (next.cancelAutoSync === true) {
         noteVault.cancelAutoSync();
         if (next.dir === undefined) return noteVault.getSettings();
+      }
+      const nextDir = typeof next.dir === 'string' ? next.dir.trim() : '';
+      if (nextDir && context.pathPolicy && typeof context.pathPolicy.isWriteAllowed === 'function') {
+        const path = require('node:path');
+        if (!context.pathPolicy.isWriteAllowed(path.join(nextDir, '.paperquay-vault.json'))) {
+          throw new Error('笔记 vault 目录未经授权，请通过目录选择框重新选择。');
+        }
       }
       const saved = await noteVault.updateSettings(next);
       // 自动同步已关闭时，调度器启动的后台同步不应继续占用主线程。
@@ -149,6 +159,7 @@ function createNoteCommands(context) {
       return saved;
     },
 
+    /** @param {{ options?: Record<string, any> }} [args] */
     async notes_vault_sync_now({ options } = {}) {
       // syncNow 对小 vault 同步返回、对大 vault / 后台模式返回 Promise；统一 await。
       return await noteVault.syncNow(options ?? {});

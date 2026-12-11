@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { isImeComposing } from '../utils/ime.ts';
 
 /**
  * 全局动作注册表与快捷键。
@@ -26,6 +27,8 @@ export interface AppCommand {
   shortcut?: string;
   /** Hidden workspaces can leave commands registered without taking shortcuts. */
   isAvailable?: () => boolean;
+  /** 允许在输入框/可编辑区域中依然触发该组合快捷键（例如查找 mod+f）。 */
+  allowInEditable?: boolean;
   run: () => void | Promise<void>;
 }
 
@@ -118,11 +121,16 @@ export function formatShortcut(value: string): string {
 }
 
 function isEditableTarget(target: EventTarget | null) {
-  if (!(target instanceof HTMLElement)) return false;
+  if (!target || typeof target !== 'object') return false;
 
-  if (target.isContentEditable) return true;
+  if (typeof HTMLElement !== 'undefined' && !(target instanceof HTMLElement)) {
+    return false;
+  }
 
-  const tag = target.tagName.toLowerCase();
+  const candidate = target as { isContentEditable?: boolean; tagName?: unknown };
+  if (candidate.isContentEditable) return true;
+
+  const tag = typeof candidate.tagName === 'string' ? candidate.tagName.toLowerCase() : '';
 
   return tag === 'input' || tag === 'textarea' || tag === 'select';
 }
@@ -132,50 +140,79 @@ interface GlobalShortcutOptions {
   onCommandPalette: () => void;
 }
 
+export interface GlobalShortcutEventLike {
+  key: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  target: EventTarget | null;
+  preventDefault: () => void;
+}
+
+/**
+ * 动态分派已注册命令的全局组合快捷键。
+ * 输入法合成期间不拦截；单键输入不拦截（必须携带 mod 或 alt 修饰键）。
+ */
+export function dispatchGlobalShortcutEvent(
+  event: GlobalShortcutEventLike,
+  options: GlobalShortcutOptions & { mac?: boolean },
+): boolean {
+  if (isImeComposing(event)) {
+    return false;
+  }
+
+  const mac = options.mac ?? isMacPlatform();
+  const modPressed = mac ? event.metaKey : event.ctrlKey;
+  const key = event.key.toLowerCase();
+
+  // 命令面板开关：面板打开时由面板自己处理 Escape。
+  if (modPressed && !event.shiftKey && !event.altKey && key === 'k') {
+    event.preventDefault();
+    options.onCommandPalette();
+    return true;
+  }
+
+  if (!modPressed && !event.altKey) {
+    return false;
+  }
+
+  const command = listCommands().find((item) => {
+    if (!item.shortcut) return false;
+    const parsed = parseShortcut(item.shortcut);
+    return (
+      parsed.key === key &&
+      parsed.mod === modPressed &&
+      parsed.shift === event.shiftKey &&
+      parsed.alt === event.altKey
+    );
+  });
+
+  if (!command) {
+    return false;
+  }
+
+  const allowInEditable =
+    command.allowInEditable === true ||
+    (modPressed && !event.shiftKey && !event.altKey && key === 'f');
+
+  if (!allowInEditable && isEditableTarget(event.target)) {
+    return false;
+  }
+
+  event.preventDefault();
+  void command.run();
+  return true;
+}
+
 export function useGlobalShortcuts({ onCommandPalette }: GlobalShortcutOptions) {
   useEffect(() => {
     const mac = isMacPlatform();
 
     const handler = (event: KeyboardEvent) => {
-      const modPressed = mac ? event.metaKey : event.ctrlKey;
-
-      // 命令面板开关：面板打开时由面板自己处理 Escape。
-      if (modPressed && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        onCommandPalette();
-        return;
-      }
-
-      if (!modPressed || event.altKey) return;
-
-      const key = event.key.toLowerCase();
-      const command = listCommands().find((item) => {
-        if (!item.shortcut) return false;
-        const parsed = parseShortcut(item.shortcut);
-        return parsed.key === key && parsed.mod && parsed.shift === event.shiftKey && parsed.alt === event.altKey;
-      });
-
-      if (key === 'f') {
-        if (command) { event.preventDefault(); void command.run(); }
-        return;
-      }
-
-      // Cmd/Ctrl+W 关闭当前标签：无输入焦点时也要生效；输入框内不拦截，交给浏览器行为。
-      if (key === 'w' && !isEditableTarget(event.target)) {
-        if (command) {
-          event.preventDefault();
-          void command.run();
-        }
-
-        return;
-      }
-
-      if (key === ',' && !isEditableTarget(event.target)) {
-        if (command) {
-          event.preventDefault();
-          void command.run();
-        }
-      }
+      dispatchGlobalShortcutEvent(event, { onCommandPalette, mac });
     };
 
     window.addEventListener('keydown', handler);

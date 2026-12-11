@@ -23,6 +23,7 @@ const ERROR_MESSAGES = {
   RESTORE_LOCK_CONFLICT: '恢复已暂存，但应用未能自动重启；请手动启动 PaperQuay。',
   BACKUP_DESTINATION_EXISTS: '目标文件已存在，请选择新的文件名。',
   INVALID_DESTINATION: '备份文件不能保存在 PaperQuay 数据或源目录中。',
+  UNAUTHORIZED_EXPORT_DESTINATION: '导出路径未授权或不安全：请通过应用的文件保存对话框选择本机目标路径。',
   UNSAFE_DESTINATION: '恢复目录不安全：不能位于 PaperQuay 数据目录、旧文献库、MinerU 缓存或笔记 Vault 内，目标目录本身也不能是链接。请改选一个新的空目录。',
   INVALID_PASSWORD: '请输入有效的备份密码。',
 };
@@ -63,10 +64,29 @@ function createBackupCommands(context) {
   // 备份包路径同样只认 backup_select_package 本次会话返回的值：渲染层可以伪造
   // 任意绝对路径，inspect 在打开容器（尤其是 UNC 的 SMB 探测）之前必须拒绝。
   const authorizedPackages = new Set();
+  // 导出目标同样只认 backup_select_destination 本次会话返回的保存路径，禁止渲染层向任意磁盘/UNC 写包。
+  const authorizedExportDestinations = new Set();
 
   function comparablePackagePath(value) {
     const resolved = path.resolve(value);
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  function registerExportDestination(filePath) {
+    if (typeof filePath !== 'string' || !filePath.trim() || !path.isAbsolute(filePath)) return;
+    if (isUncPath(filePath) || hasUnsafePathSyntax(filePath)) return;
+    authorizedExportDestinations.add(comparablePackagePath(filePath));
+  }
+
+  function authorizedExportDestination(value) {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw || !path.isAbsolute(raw) || isUncPath(raw) || hasUnsafePathSyntax(raw)) {
+      throw restoreTargetError('UNAUTHORIZED_EXPORT_DESTINATION', 'Backup destination must be an authorized local path selected through the application dialog');
+    }
+    if (!authorizedExportDestinations.has(comparablePackagePath(raw))) {
+      throw restoreTargetError('UNAUTHORIZED_EXPORT_DESTINATION', 'Backup destination must be selected through the application dialog');
+    }
+    return path.resolve(raw);
   }
 
   function registerPackagePath(packagePath) {
@@ -166,7 +186,9 @@ function createBackupCommands(context) {
         defaultPath: path.join(context.app?.getPath?.('documents') || context.appPaths.dataDir, `PaperQuay-Backup-${stamp}.pqbackup`),
         filters: [{ name: 'PaperQuay backup', extensions: ['pqbackup'] }],
       });
-      return result.canceled ? null : result.filePath || null;
+      const selected = result.canceled ? null : result.filePath || null;
+      if (selected) registerExportDestination(selected);
+      return selected;
     }
     if (kind === 'package') {
       const result = await dialog.showOpenDialog(window, {
@@ -281,8 +303,9 @@ function createBackupCommands(context) {
     async backup_export_start(args, event) {
       return withTask('export', async (signal) => {
         try {
+          const destinationPath = authorizedExportDestination(args?.destinationPath);
           return await exportRunner(context, {
-            destinationPath: args?.destinationPath,
+            destinationPath,
             password: args?.password,
             options: args?.options,
             rendererState: args?.rendererState || {},

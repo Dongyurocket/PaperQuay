@@ -135,3 +135,44 @@ test('every src/stores module is imported by at least one other renderer source 
     'dead store modules must be deleted or justified in ZERO_REFERENCE_ALLOWLIST with evidence',
   );
 });
+
+test('F5: every src/services module is imported by at least one other renderer source file and retired services stay deleted', () => {
+  for (const retired of [
+    'src/services/noteSystemPages.ts',
+    'src/services/noteAggregation.ts',
+    'src/services/readerConfig.ts',
+    'src/services/ipcCommands.ts',
+  ]) {
+    assert.equal(existsSync(path.join(root, retired)), false, `${retired} must stay deleted`);
+  }
+
+  const servicesRoot = path.join(srcRoot, 'services');
+  const serviceFiles = walk(servicesRoot).filter((file) => file.endsWith('.ts'));
+  assert.ok(serviceFiles.length > 0, 'src/services must contain service modules');
+
+  const specifiersByFile = new Map(
+    rendererSources.map((file) => [file, collectModuleSpecifiers(readSource(file))]),
+  );
+
+  const zeroReferenceServices = [];
+  for (const serviceFile of serviceFiles) {
+    const imported = rendererSources.some((importer) => {
+      if (importer === serviceFile) {
+        return false;
+      }
+      return [...specifiersByFile.get(importer)].some((specifier) =>
+        referencesStoreModule(importer, specifier, serviceFile),
+      );
+    });
+
+    if (!imported) {
+      zeroReferenceServices.push(path.relative(root, serviceFile));
+    }
+  }
+
+  assert.deepEqual(
+    zeroReferenceServices,
+    [],
+    'dead service modules must be deleted instead of accumulating under src/services/',
+  );
+});

@@ -116,7 +116,7 @@ export function usePaperSelection({
     setStatusMessage(
       l('筛选条件已变化，选择已清空。', 'The filter changed, so the selection was cleared.'),
     );
-  }, [filters, l, searchQuery, selectedCategoryId]);
+  }, [filters, l, searchQuery, selectedCategoryId, setStatusMessage]);
 
   const clearMultiSelection = useCallback(() => {
     setPaperSelection(EMPTY_PAPER_SELECTION);
@@ -158,7 +158,7 @@ export function usePaperSelection({
       setSelectionAnchorId(paperId);
       setSelectedPaperId(paperId);
     },
-    [papers, selectedPaperId, selectionAnchorId],
+    [papers, selectedPaperId, selectionAnchorId, setSelectedPaperId],
   );
 
   const resolveSelectedPapers = useCallback(async (ids: string[]) => {
@@ -199,7 +199,7 @@ export function usePaperSelection({
       const paper = found.get(id);
       return paper ? [paper] : [];
     });
-  }, [demoLibrary, paperSort.sortBy, paperSort.sortDirection, filters, mineruPaperIds, searchQuery, selectedCategoryId]);
+  }, [demoLibrary, paperSort, papersRef, filters, mineruPaperIds, searchQuery, selectedCategoryId]);
 
   const handleToggleSelectAll = useCallback(async () => {
     if (selectionCheckState(paperSelectionRef.current, papersTotal) === 'all') {
@@ -238,7 +238,7 @@ export function usePaperSelection({
     } finally {
       if (selectionQueryGuard.isLatest(selectionRequest)) setBatchWorking(false);
     }
-  }, [demoLibrary, l, papersTotal, filters, mineruPaperIds, paperSort, resolveDemoPapers, searchQuery, selectedCategoryId, selectionQueryGuard]);
+  }, [demoLibrary, l, papersTotal, filters, mineruPaperIds, paperSort, resolveDemoPapers, searchQuery, selectedCategoryId, selectionQueryGuard, setBatchWorking, setError, setStatusMessage]);
 
   return {
     paperSelection,

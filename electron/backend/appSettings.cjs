@@ -110,6 +110,7 @@ function createAppSettingsStore({
     return { ok: true, ...buildPublicAppSettings(document), ...extra };
   }
 
+  /** @param {any} patchValue @param {{ expectedRevision?: number; requireRevision?: boolean }} [options] */
   function patch(patchValue, { expectedRevision, requireRevision = false } = {}) {
     const document = loadDocument();
 
@@ -142,6 +143,7 @@ function createAppSettingsStore({
     return { ok: true, ...buildPublicAppSettings(next) };
   }
 
+  /** @param {any} patchValue @param {{ expectedRevision?: number; requireRevision?: boolean }} [options] */
   function patchSecrets(patchValue, { expectedRevision, requireRevision = false } = {}) {
     const document = loadDocument();
     decryptSecrets(document);
@@ -175,6 +177,7 @@ function createAppSettingsStore({
     return { ok: true, ...buildPublicAppSettings(next) };
   }
 
+  /** @param {any} value @param {{ expectedRevision?: number; requireRevision?: boolean }} [options] */
   function patchZoteroDir(value, { expectedRevision, requireRevision = false } = {}) {
     const document = loadDocument();
 

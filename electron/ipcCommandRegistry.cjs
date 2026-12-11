@@ -41,6 +41,7 @@ const SUPPORTED_TYPES = new Set([
 ]);
 
 function schemaFailure(message) {
+  /** @type {Error & { code?: string }} */
   const error = new Error(message);
   error.code = 'IPC_SCHEMA_UNSUPPORTED';
   return error;
@@ -365,6 +366,30 @@ const COMMAND_SCHEMAS = {
     ),
     result: { type: 'object' },
   },
+  notes_distill_excerpt_openai_compatible: {
+    args: objectSchema(
+      {
+        requestId: { type: 'string' },
+        options: objectSchema(
+          {
+            requestId: { type: 'string' },
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'object' },
+  },
+  notes_distill_cancel: {
+    args: objectSchema(
+      {
+        requestId: { type: 'string' },
+      },
+      { required: ['requestId'] },
+    ),
+    result: { type: 'boolean' },
+  },
   delete_text_file: {
     args: objectSchema(
       {
@@ -619,6 +644,7 @@ function commandSchema(command) {
 }
 
 function validationError(prefix, command, message) {
+  /** @type {Error & { code?: string }} */
   const error = new Error(`${prefix}: ${command}: ${message}`);
   error.code = prefix;
   return error;
@@ -631,6 +657,7 @@ function validationError(prefix, command, message) {
 function validateSchemaValue(value, schema, { path = 'value', errorPrefix = 'IPC_INVALID_VALUE' } = {}) {
   assertSupportedSchema(schema, path);
   validateValue(value, schema, path, (message) => {
+    /** @type {Error & { code?: string }} */
     const error = new Error(`${errorPrefix}: ${message}`);
     error.code = errorPrefix;
     throw error;

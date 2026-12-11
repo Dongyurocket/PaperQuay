@@ -36,6 +36,7 @@ function createAppSettingsCommands(context) {
       return appSettings.getSecrets();
     },
 
+    /** @param {{ patch?: Record<string, any>; zoteroLocalDataDir?: string; expectedRevision?: number }} [args] */
     app_settings_patch({ patch, zoteroLocalDataDir, expectedRevision } = {}) {
       const result = appSettings.patch(patch ?? {}, { expectedRevision });
 
@@ -59,10 +60,12 @@ function createAppSettingsCommands(context) {
       return result;
     },
 
+    /** @param {{ patch?: Record<string, any>; expectedRevision?: number }} [args] */
     app_settings_patch_secrets({ patch, expectedRevision } = {}) {
       return appSettings.patchSecrets(patch ?? {}, { expectedRevision });
     },
 
+    /** @param {{ settings?: Record<string, any>; secrets?: Record<string, any>; noteCitationStyle?: string; zoteroLocalDataDir?: string }} [args] */
     app_settings_migrate_legacy({ settings, secrets, noteCitationStyle, zoteroLocalDataDir } = {}) {
       const result = appSettings.migrateLegacy({
         settings,

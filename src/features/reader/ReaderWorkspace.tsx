@@ -23,6 +23,7 @@ import {
 } from './readerWorkspaceShared';
 import type { MineruOutlineIndexItem } from './mineruSegments.ts';
 import type { MineruParseQualitySummary } from './parseQuality';
+import { subscribePdfjsRepairPatchApplied } from './pdfjsBlockRepair';
 import { isMineruCacheManifest } from './documentReaderManifest';
 import {
   buildReaderImmersiveCommand,
@@ -328,6 +329,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     onTranslateSelectedExcerpt,
     onClearSelectedExcerpt,
     onPdfAnnotationSaveSuccess,
+    onPdfPageCountChange,
+    onPdfDocumentErrorChange,
     onSelectAnnotation,
     aiConfigured,
     active,
@@ -347,17 +350,17 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   const leftUsesOriginal = pdfCompareMode && Boolean(compareOriginalSource);
   const leftPdfData = leftUsesOriginal || originalUnavailable ? null : pdfData;
   const handleLeftPageCountChange = useCallback((count: number) => {
-    props.onPdfPageCountChange?.(count, leftPdfSource, leftPdfData);
-  }, [leftPdfData, leftPdfSource, props.onPdfPageCountChange]);
+    onPdfPageCountChange?.(count, leftPdfSource, leftPdfData);
+  }, [leftPdfData, leftPdfSource, onPdfPageCountChange]);
   const handleLeftDocumentErrorChange = useCallback((error: string) => {
-    props.onPdfDocumentErrorChange?.(error, leftPdfSource);
-  }, [leftPdfSource, props.onPdfDocumentErrorChange]);
+    onPdfDocumentErrorChange?.(error, leftPdfSource);
+  }, [leftPdfSource, onPdfDocumentErrorChange]);
   useEffect(() => {
     if (originalUnavailable) {
-      props.onPdfPageCountChange?.(0, null, null);
-      props.onPdfDocumentErrorChange?.('', null);
+      onPdfPageCountChange?.(0, null, null);
+      onPdfDocumentErrorChange?.('', null);
     }
-  }, [originalUnavailable, props.onPdfPageCountChange, props.onPdfDocumentErrorChange]);
+  }, [originalUnavailable, onPdfPageCountChange, onPdfDocumentErrorChange]);
   const leftPageSyncContext = originalUnavailable ? '' : pdfCompareMode && originalPdfPath
     ? getPdfSourceSignature(leftPdfSource)
     : pdfScrollPosition?.sourceKey ?? '';
@@ -432,6 +435,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   const pendingLeftPageSyncTokenRef = useRef<number | null>(null);
   const pageSyncTokenRef = useRef(0);
   const pdfCompareContextRef = useRef('');
+  const pdfScrollPageRef = useRef(pdfScrollPosition?.page);
+  pdfScrollPageRef.current = pdfScrollPosition?.page;
   const pdfCompareContextKey = [
     currentDocument.workspaceId,
     leftPageSyncContext,
@@ -443,8 +448,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     const contextChanged = pdfCompareContextRef.current !== pdfCompareContextKey;
     pdfCompareContextRef.current = pdfCompareContextKey;
     const initialPage = contextChanged
-      ? pdfScrollPosition?.page ?? 1
-      : lastLeftPageRef.current ?? pdfScrollPosition?.page ?? 1;
+      ? pdfScrollPageRef.current ?? 1
+      : lastLeftPageRef.current ?? pdfScrollPageRef.current ?? 1;
     lastLeftPageRef.current = initialPage;
     lastRightPageRef.current = null;
 
@@ -747,6 +752,25 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
   const [persistedQualitySummary, setPersistedQualitySummary] = useState<MineruParseQualitySummary | null>(null);
   const [lastParseMeta, setLastParseMeta] = useState<ReaderWorkspaceProps['lastParseMeta']>(null);
   const [pdfjsRecoveredSlots, setPdfjsRecoveredSlots] = useState(0);
+  const [repairPatchRevision, setRepairPatchRevision] = useState(0);
+  const prevRepairBlocksRef = useRef({ mineruPath: props.mineruPath, blocks: props.blocks });
+
+  useEffect(() => subscribePdfjsRepairPatchApplied(() => {
+    setRepairPatchRevision((current) => current + 1);
+  }), []);
+
+  useEffect(() => {
+    const previous = prevRepairBlocksRef.current;
+    if (
+      previous.mineruPath === props.mineruPath
+      && previous.blocks !== props.blocks
+      && props.blocks.length > 0
+    ) {
+      setRepairPatchRevision((current) => current + 1);
+    }
+    prevRepairBlocksRef.current = { mineruPath: props.mineruPath, blocks: props.blocks };
+  }, [props.blocks, props.mineruPath]);
+
   useEffect(() => {
     let cancelled = false;
     setLiveQualitySummary(null);
@@ -759,29 +783,41 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     if (separator < 0) return () => { cancelled = true; };
     const directory = path.slice(0, separator + 1);
     const manifestPath = `${directory}paper_reader_manifest.json`;
-    const sourcePdfPath = props.pdfSource?.kind === 'local-path' ? props.pdfSource.path : undefined;
-    void Promise.all([
-      readLocalTextFileIfExists(manifestPath).catch(() => null),
-      readMineruRepairPatch(directory, sourcePdfPath).catch(() => null),
-    ]).then(([manifestText, repairState]) => {
-      if (cancelled) return;
-      if (manifestText) {
-        try {
-          const parsed: unknown = JSON.parse(manifestText);
-          if (isMineruCacheManifest(parsed)) {
-            setPersistedQualitySummary(parsed.qualitySummary ?? null);
-            setLastParseMeta({
-              modelVersion: parsed.modelVersion,
-              language: parsed.language,
-              usedOcr: parsed.usedOcr,
-              mineruOcrEnable: parsed.mineruOcrEnable,
-              mineruVersion: parsed.mineruVersion,
-            });
-          }
-        } catch {
-          // Older or incomplete manifests are optional diagnostics metadata.
+    void readLocalTextFileIfExists(manifestPath).catch(() => null).then((manifestText) => {
+      if (cancelled || !manifestText) return;
+      try {
+        const parsed: unknown = JSON.parse(manifestText);
+        if (isMineruCacheManifest(parsed)) {
+          setPersistedQualitySummary(parsed.qualitySummary ?? null);
+          setLastParseMeta({
+            modelVersion: parsed.modelVersion,
+            language: parsed.language,
+            usedOcr: parsed.usedOcr,
+            mineruOcrEnable: parsed.mineruOcrEnable,
+            mineruVersion: parsed.mineruVersion,
+          });
         }
+      } catch {
+        // Older or incomplete manifests are optional diagnostics metadata.
       }
+    });
+    return () => { cancelled = true; };
+  }, [props.mineruPath, props.pdfSource]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const path = props.mineruPath.trim();
+    if (!path || path.startsWith('cloud:')) return () => { cancelled = true; };
+    const separator = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+    if (separator < 0) return () => { cancelled = true; };
+    const directory = path.slice(0, separator + 1);
+    const sourcePdfPath = props.pdfSource?.kind === 'local-path' ? props.pdfSource.path : undefined;
+    void (async () => {
+      let repairState = await readMineruRepairPatch(directory, sourcePdfPath).catch(() => null);
+      if (!repairState?.pdfFingerprint && repairState?.fallbackOriginPdfPath) {
+        repairState = await readMineruRepairPatch(directory, repairState.fallbackOriginPdfPath).catch(() => repairState);
+      }
+      if (cancelled) return;
       const patch = repairState?.patch as {
         sourceSignature?: string;
         pdfFingerprint?: string;
@@ -791,9 +827,9 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
         && patch.sourceSignature === repairState?.sourceSignature
         && (!patch.pdfFingerprint || patch.pdfFingerprint === repairState?.pdfFingerprint));
       setPdfjsRecoveredSlots(patchMatches ? Math.max(0, patch?.stats?.recoveredSlots ?? 0) : 0);
-    });
+    })();
     return () => { cancelled = true; };
-  }, [props.mineruPath, props.pdfSource]);
+  }, [props.mineruPath, props.pdfSource, repairPatchRevision]);
 
   const handleResidualQualitySummaryChange = useCallback((summary: MineruParseQualitySummary) => {
     setLiveQualitySummary(summary);

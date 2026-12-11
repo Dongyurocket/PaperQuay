@@ -365,7 +365,7 @@ export default function LiteratureCategorySidebar({
           <button
             type="button"
             onClick={() => onCreateCategory(null)}
-            className="pq-icon-button h-8 w-8 border border-[var(--pq-border)] bg-white/65 dark:bg-white/5"
+            className="pq-icon-button h-8 w-8 border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
             title={l('新建分类', 'New Category')}
           >
             <FolderPlus className="h-4 w-4" strokeWidth={1.9} />

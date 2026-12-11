@@ -148,7 +148,11 @@ export default function LiteratureLibraryView({
   const [paperSaving, setPaperSaving] = useState(false);
   const [citationKeys, setCitationKeys] = useState<Array<{ id: string; citationKey?: string | null }>>([]);
   const [dialogBusy, setDialogBusy] = useState(false);
-  const [bibExportMenuOpen, setBibExportMenuOpen] = useState(false);
+  const [bibExportMenu, setBibExportMenu] = useState<{
+    x: number;
+    y: number;
+    anchor: HTMLButtonElement;
+  } | null>(null);
   const [paperContextMenu, setPaperContextMenu] = useState<PaperContextMenuState | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<LibraryConfirmDialogState | null>(null);
   const [titleDisplayMode, setTitleDisplayMode] = useState<PaperTitleDisplayMode>(
@@ -246,6 +250,7 @@ export default function LiteratureLibraryView({
     categories,
     papers,
     papersTotal,
+    ragStatusAvailable,
     papersLoadingMore,
     paperStatuses,
     loading,
@@ -299,6 +304,12 @@ export default function LiteratureLibraryView({
     resolveSelectedPapers,
     handleToggleSelectAll,
   } = selection;
+
+  useEffect(() => {
+    if (selectedCount === 0) {
+      setBibExportMenu(null);
+    }
+  }, [selectedCount]);
 
   useEffect(() => {
     try {
@@ -477,8 +488,10 @@ export default function LiteratureLibraryView({
 
     switch (action) {
       case 'include':
+        void batch.applyRagMembership([paper.id], true);
+        return;
       case 'exclude':
-        void batch.applyRagMembership([paper.id], action === 'include');
+        setConfirmDialog({ kind: 'exclude-rag-paper', paper });
         return;
       case 'open-details':
         setSelectedPaperId(paper.id);
@@ -510,6 +523,14 @@ export default function LiteratureLibraryView({
         return;
       }
       if (selection.candidateIds.length === 0) {
+        if (mode === 'parse-updated') {
+          const checkedReady = selection.parseUpdated?.checkedReady ?? 0;
+          setStatusMessage(l(
+            `已本地检查 ${checkedReady} 篇已就绪文献，均与当前解析/清洗结果一致，无需刷新。`,
+            `Checked ${checkedReady} ready papers locally — all match current parsed/cleaned content; no refresh needed.`,
+          ));
+          return;
+        }
         const skipped = selection.skipped;
         setStatusMessage(l(
           `选中范围内没有可索引的文献（未解析 ${skipped.unparsed}，已排除 ${skipped.excluded}，已就绪 ${skipped.ready}，待索引 ${skipped.pending}）。`,
@@ -726,56 +747,21 @@ export default function LiteratureLibraryView({
               </button>
             ) : null}
             {onBatchExportBib ? (
-              <span className="relative">
-                <button
-                  type="button"
-                  disabled={batchWorking}
-                  onClick={() => setBibExportMenuOpen((current) => !current)}
-                  className="pq-button px-2.5 py-1 text-xs disabled:opacity-50"
-                >
-                  {l('导出 Bib', 'Export Bib')}
-                </button>
-                {bibExportMenuOpen ? (
-                  <span className="absolute left-0 top-full z-30 mt-1 flex min-w-[168px] flex-col rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-1 shadow-lg">
-                    <button
-                      type="button"
-                      className="rounded-lg px-3 py-1.5 text-left text-xs hover:bg-[var(--pq-accent-soft)]"
-                      onClick={() => {
-                        setBibExportMenuOpen(false);
-                        void resolveSelectedPapers(paperSelectionRef.current.ids)
-                          .then((resolved) => onBatchExportBib(resolved, 'merged'))
-                          .catch((nextError) => {
-                            const message = nextError instanceof Error
-                              ? nextError.message
-                              : l('读取选中文献失败', 'Failed to load the selected papers');
-                            setError(message);
-                            setStatusMessage(message);
-                          });
-                      }}
-                    >
-                      {l('合并为单个 .bib', 'Merge into one .bib')}
-                    </button>
-                    <button
-                      type="button"
-                      className="rounded-lg px-3 py-1.5 text-left text-xs hover:bg-[var(--pq-accent-soft)]"
-                      onClick={() => {
-                        setBibExportMenuOpen(false);
-                        void resolveSelectedPapers(paperSelectionRef.current.ids)
-                          .then((resolved) => onBatchExportBib(resolved, 'separate'))
-                          .catch((nextError) => {
-                            const message = nextError instanceof Error
-                              ? nextError.message
-                              : l('读取选中文献失败', 'Failed to load the selected papers');
-                            setError(message);
-                            setStatusMessage(message);
-                          });
-                      }}
-                    >
-                      {l('每篇一个 .bib 文件', 'One .bib per paper')}
-                    </button>
-                  </span>
-                ) : null}
-              </span>
+              <button
+                type="button"
+                disabled={batchWorking}
+                aria-haspopup="menu"
+                aria-expanded={Boolean(bibExportMenu)}
+                onClick={(event) => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  setBibExportMenu((current) => (
+                    current ? null : { x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget }
+                  ));
+                }}
+                className="pq-button px-2.5 py-1 text-xs disabled:opacity-50"
+              >
+                {l('导出 Bib', 'Export Bib')}
+              </button>
             ) : null}
             <select
               value=""
@@ -830,6 +816,7 @@ export default function LiteratureLibraryView({
               <option value="missing">{l('补建未建立', 'Build missing')}</option>
               <option value="failed">{l('重试失败', 'Retry failed')}</option>
               <option value="stale">{l('更新过期', 'Update stale')}</option>
+              <option value="parse-updated">{l('检查解析更新并刷新', 'Refresh parse-updated')}</option>
               <option value="rebuild">{l('重建全部', 'Rebuild all')}</option>
             </select>
             <button
@@ -902,9 +889,12 @@ export default function LiteratureLibraryView({
             selectAllState={selectAllState}
             onToggleSelectAll={() => void handleToggleSelectAll()}
             searchQuery={searchQuery}
+            selectedCategoryId={selectedCategoryId}
             filters={filters}
             onFiltersChange={setFilters}
             ragStatusDisabled={Boolean(demoLibrary)}
+            ragStatusUnavailable={!demoLibrary && ragStatusAvailable === false}
+            ragIndexRunning={ragIndexRunning}
             tags={libraryTags}
             libraryTotal={categories.find((category) => category.id === selectedCategoryId)?.paperCount ?? categories.find((category) => category.systemKey === 'all')?.paperCount ?? papersTotal}
             sortBy={paperSort.sortBy}
@@ -958,7 +948,7 @@ export default function LiteratureLibraryView({
             'mx-auto h-full w-px transition',
             categorySidebarResizing
               ? 'bg-[var(--pq-accent)] shadow-[0_0_0_3px_rgba(45,212,191,0.16)]'
-              : 'bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)] dark:bg-white/10 ',
+              : 'bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)]',
           ].join(' ')}
         />
       </div>
@@ -966,7 +956,7 @@ export default function LiteratureLibraryView({
       <div className="h-full min-h-0 overflow-hidden">
         {selectedCount >= 2 ? (
           <div className="flex h-full min-h-0 flex-col overflow-y-auto p-4">
-            <div className="rounded-[22px] border border-[var(--pq-border)] bg-white/70 p-4 dark:bg-white/5">
+            <div className="rounded-[22px] border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] p-4">
               <div className="text-xs font-semibold uppercase tracking-[0.18em] text-[var(--pq-text-faint)]">
                 {l('批量操作', 'Batch Operations')}
               </div>
@@ -1060,7 +1050,7 @@ export default function LiteratureLibraryView({
             'mx-auto h-full w-px transition',
             detailsPanelResizing
               ? 'bg-[var(--pq-accent)] shadow-[0_0_0_3px_rgba(45,212,191,0.16)]'
-              : 'bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)] dark:bg-white/10 ',
+              : 'bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)]',
           ].join(' ')}
         />
       </div>
@@ -1076,6 +1066,48 @@ export default function LiteratureLibraryView({
             </div>
           </div>
         </div>
+      ) : null}
+
+      {bibExportMenu && onBatchExportBib ? (
+        <Menu
+          x={bibExportMenu.x}
+          y={bibExportMenu.y}
+          keyboardAnchor={bibExportMenu.anchor}
+          width={216}
+          entries={[
+            {
+              id: 'export-bib-merged',
+              label: l('合并为单个 .bib', 'Merge into one .bib'),
+              onSelect: () => {
+                void resolveSelectedPapers(paperSelectionRef.current.ids)
+                  .then((resolved) => onBatchExportBib(resolved, 'merged'))
+                  .catch((nextError) => {
+                    const message = nextError instanceof Error
+                      ? nextError.message
+                      : l('读取选中文献失败', 'Failed to load the selected papers');
+                    setError(message);
+                    setStatusMessage(message);
+                  });
+              },
+            },
+            {
+              id: 'export-bib-separate',
+              label: l('每篇一个 .bib 文件', 'One .bib per paper'),
+              onSelect: () => {
+                void resolveSelectedPapers(paperSelectionRef.current.ids)
+                  .then((resolved) => onBatchExportBib(resolved, 'separate'))
+                  .catch((nextError) => {
+                    const message = nextError instanceof Error
+                      ? nextError.message
+                      : l('读取选中文献失败', 'Failed to load the selected papers');
+                    setError(message);
+                    setStatusMessage(message);
+                  });
+              },
+            },
+          ]}
+          onClose={() => setBibExportMenu(null)}
+        />
       ) : null}
 
       {paperContextMenu ? (
@@ -1245,10 +1277,15 @@ export default function LiteratureLibraryView({
                       'This deletes the paper’s existing index. The PDF, parsed content, and notes stay. It must be indexed again before it can be retrieved.',
                     )
                     : confirmDialog?.kind === 'batch-rag-index'
-                      ? l(
-                        `将处理 ${confirmDialog.selection.candidateIds.length} 篇文献并调用 Embedding 服务。跳过：未解析 ${confirmDialog.selection.skipped.unparsed}、已排除 ${confirmDialog.selection.skipped.excluded}、已就绪 ${confirmDialog.selection.skipped.ready}、待索引 ${confirmDialog.selection.skipped.pending}、其他 ${confirmDialog.selection.skipped.other}。执行后可在批量栏暂停或取消。`,
-                        `This will process ${confirmDialog.selection.candidateIds.length} papers and call the embedding service. Skipped: ${confirmDialog.selection.skipped.unparsed} unparsed, ${confirmDialog.selection.skipped.excluded} excluded, ${confirmDialog.selection.skipped.ready} ready, ${confirmDialog.selection.skipped.pending} pending, ${confirmDialog.selection.skipped.other} other. You can pause or cancel from the batch bar.`,
-                      )
+                      ? confirmDialog.mode === 'parse-updated'
+                        ? l(
+                          `已本地核对 ${confirmDialog.selection.parseUpdated?.checkedReady ?? confirmDialog.selection.candidateIds.length} 篇已就绪文献，发现 ${confirmDialog.selection.candidateIds.length} 篇受解析修复/清洗更新影响（含 PDF.js 修复 ${confirmDialog.selection.parseUpdated?.pdfjsRepairedCount ?? 0} 篇、手工编辑 ${confirmDialog.selection.parseUpdated?.parseEditedCount ?? 0} 篇）。确认后将仅对这 ${confirmDialog.selection.candidateIds.length} 篇调用 Embedding 服务刷新索引。`,
+                          `Checked ${confirmDialog.selection.parseUpdated?.checkedReady ?? confirmDialog.selection.candidateIds.length} ready papers locally and found ${confirmDialog.selection.candidateIds.length} affected by parse/cleaning updates (${confirmDialog.selection.parseUpdated?.pdfjsRepairedCount ?? 0} with PDF.js repair, ${confirmDialog.selection.parseUpdated?.parseEditedCount ?? 0} with manual edits). Confirm to call the embedding service for only these ${confirmDialog.selection.candidateIds.length} papers.`,
+                        )
+                        : l(
+                          `将处理 ${confirmDialog.selection.candidateIds.length} 篇文献并调用 Embedding 服务。跳过：未解析 ${confirmDialog.selection.skipped.unparsed}、已排除 ${confirmDialog.selection.skipped.excluded}、已就绪 ${confirmDialog.selection.skipped.ready}、待索引 ${confirmDialog.selection.skipped.pending}、其他 ${confirmDialog.selection.skipped.other}。执行后可在批量栏暂停或取消。`,
+                          `This will process ${confirmDialog.selection.candidateIds.length} papers and call the embedding service. Skipped: ${confirmDialog.selection.skipped.unparsed} unparsed, ${confirmDialog.selection.skipped.excluded} excluded, ${confirmDialog.selection.skipped.ready} ready, ${confirmDialog.selection.skipped.pending} pending, ${confirmDialog.selection.skipped.other} other. You can pause or cancel from the batch bar.`,
+                        )
                       : ''
         }
         confirmLabel={
@@ -1300,7 +1337,7 @@ export default function LiteratureLibraryView({
 
           if (confirmDialog.kind === 'batch-rag-index') {
             const request = {
-              mode: confirmDialog.mode,
+              mode: confirmDialog.mode === 'parse-updated' ? ('rebuild' as const) : confirmDialog.mode,
               paperIds: confirmDialog.selection.candidateIds,
             };
             setConfirmDialog(null);

@@ -31,17 +31,7 @@ const AUTHORIZATION_REASONS = Object.freeze({
   UNSAFE: 'unsafe',
 });
 
-function comparablePath(filePath) {
-  const resolved = path.resolve(filePath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
-
-function isWithinRoot(absolutePath, root) {
-  const comparableAbsolute = comparablePath(absolutePath);
-  const comparableRoot = comparablePath(root);
-  const rootWithSep = comparableRoot.endsWith(path.sep) ? comparableRoot : `${comparableRoot}${path.sep}`;
-  return comparableAbsolute === comparableRoot || comparableAbsolute.startsWith(rootWithSep);
-}
+const { comparablePath, isWithinRoot } = require('../shared/pathUtils.cjs');
 
 function isUncPath(filePath) {
   const raw = String(filePath ?? '');
@@ -144,9 +134,45 @@ function createPathPolicy({
     }
   }
 
+  const PROTECTED_SQLITE_PATTERN = /\.sqlite(?:-(?:wal|shm|journal))?$/i;
+  const PROTECTED_EXACT_NAMES = new Set([
+    'paperquay.config.json',
+    '.retainpdf-jobs.json',
+    'paperquay-library.json',
+  ]);
+  const ALLOWED_MARKER_NAMES = new Set([
+    '.paperquay-mineru-cache.json',
+  ]);
+
   function isProtectedMainFile(absolutePath) {
-    return comparablePath(canonicalizeExistingAncestor(absolutePath))
-      === comparablePath(canonicalizeExistingAncestor(approvalsFilePath));
+    const canonical = canonicalizeExistingAncestor(absolutePath);
+    const comparable = comparablePath(canonical);
+    if (comparable === comparablePath(canonicalizeExistingAncestor(approvalsFilePath))) {
+      return true;
+    }
+    if (appPaths.configPath && comparable === comparablePath(canonicalizeExistingAncestor(appPaths.configPath))) {
+      return true;
+    }
+    const baseName = path.basename(canonical).toLowerCase();
+    if (PROTECTED_SQLITE_PATTERN.test(baseName) || PROTECTED_EXACT_NAMES.has(baseName)) {
+      return true;
+    }
+    const dataDir = cleanString(appPaths.dataDir);
+    if (dataDir) {
+      const canonicalDataDir = canonicalizeExistingAncestor(dataDir);
+      const settingsDir = path.join(canonicalDataDir, '.settings');
+      if (isWithinRoot(canonical, settingsDir)) {
+        return true;
+      }
+      if (
+        isWithinRoot(canonical, canonicalDataDir) &&
+        baseName.startsWith('.paperquay-') &&
+        !ALLOWED_MARKER_NAMES.has(baseName)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function loadSettings() {
@@ -194,13 +220,29 @@ function createPathPolicy({
     ]);
   }
 
+  function defaultParseEditsDir() {
+    return cleanString(appPaths.parseEditsDir)
+      || (appPaths.dataDir ? path.join(appPaths.dataDir, 'parse-edits') : '');
+  }
+
+  function defaultRemotePdfDownloadDir() {
+    return cleanString(appPaths.remotePdfDownloadDir)
+      || (appPaths.dataDir ? path.join(appPaths.dataDir, '.downloads', 'pdfs') : '');
+  }
+
+  function defaultStorageDir() {
+    return appPaths.dataDir ? path.join(appPaths.dataDir, 'paperquay-data') : '';
+  }
+
   function writeRoots() {
     const settings = loadSettings();
     return expandRoots([
-      appPaths.dataDir,
-      // 默认 MinerU 缓存目录由主进程决定，始终可写；自定义目录只能来自对话框授权。
+      // 仅放行主进程明确指定的受控子目录，不再将整个 appPaths.dataDir 暴露给通用写 IPC，
+      // 避免渲染层覆写 SQLite 数据库或 .settings/ 下的配置/恢复元数据。
       appPaths.mineruCacheDir,
-      settings.storageDir,
+      defaultParseEditsDir(),
+      defaultRemotePdfDownloadDir(),
+      settings.storageDir || defaultStorageDir(),
       ...approvedWritePaths,
     ]);
   }
@@ -274,7 +316,7 @@ function createPathPolicy({
     const absolute = resolveForCheck(filePath);
     if (!absolute) return false;
     const approvedPaths = mode === 'read' ? approvedReadPaths : approvedWritePaths;
-    for (const root of approvedPaths) {
+    for (const root of expandRoots([...approvedPaths])) {
       if (isWithinRoot(absolute, root)) return true;
     }
     return false;
@@ -363,8 +405,8 @@ function createPathPolicy({
    */
   function approveReadDirectory(directoryPath) {
     const raw = cleanString(directoryPath);
-    if (!raw) return;
-    const absolute = safeRealpathSync(path.resolve(raw)) ?? path.resolve(raw);
+    if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) return;
+    const absolute = canonicalizeExistingAncestor(path.resolve(raw));
     if (approvedReadPaths.has(absolute)) return;
     approvedReadPaths.add(absolute);
     persistApprovals();
@@ -376,7 +418,7 @@ function createPathPolicy({
 
     for (const filePath of Array.isArray(filePaths) ? filePaths : []) {
       const raw = cleanString(filePath);
-      if (!raw) continue;
+      if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) continue;
       const absolute = safeRealpathSync(path.resolve(raw)) ?? path.resolve(raw);
       const directory = safeRealpathSync(path.dirname(absolute)) ?? path.dirname(absolute);
       if (!approvedReadPaths.has(absolute)) {
@@ -395,9 +437,8 @@ function createPathPolicy({
 
   function approveWritePath(filePath) {
     const raw = cleanString(filePath);
-    if (!raw) return;
-    const absolute = path.resolve(raw);
-    const resolved = safeRealpathSync(absolute) ?? absolute;
+    if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) return;
+    const resolved = canonicalizeExistingAncestor(path.resolve(raw));
     if (approvedWritePaths.has(resolved)) return;
     approvedWritePaths.add(resolved);
     persistApprovals();

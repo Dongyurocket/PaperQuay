@@ -138,7 +138,10 @@ test('QA override inserts complete structured Markdown and page range, opens cha
     hook.getText(source).replace(/^export /, '') + '\nreturn useReaderAnnotations;',
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
   ).outputText;
-  const getHandlers = new Function('useCallback', code)((callback: unknown) => callback);
+  const getHandlers = new Function('useCallback', 'useEffect', code)(
+    (callback: unknown) => callback,
+    () => {},
+  );
   let qaInput = 'Existing question';
   let activePanel = 'notes';
   let focusCount = 0;

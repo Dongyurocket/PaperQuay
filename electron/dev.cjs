@@ -106,7 +106,7 @@ async function startElectron() {
     return;
   }
 
-  electronProcess = spawn(ELECTRON, ['.'], {
+  electronProcess = spawn(/** @type {string} */ (/** @type {unknown} */ (ELECTRON)), ['.'], {
     stdio: 'inherit',
     env: {
       ...process.env,

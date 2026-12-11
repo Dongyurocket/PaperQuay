@@ -1,4 +1,5 @@
 const { cleanString, toError } = require('../utils.cjs');
+const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const {
   buildFtsMatchQuery,
   computeQueryTermCoverage,
@@ -921,14 +922,26 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
   };
 }
 
+function expandExcludedDocumentKeys(values) {
+  const out = new Set();
+  const source = values instanceof Set
+    ? [...values]
+    : (Array.isArray(values) ? values : []);
+  for (const item of source) {
+    const cleaned = cleanString(item);
+    if (!cleaned) continue;
+    out.add(cleaned);
+    for (const candidate of paperIdCandidates(cleaned)) {
+      out.add(candidate);
+    }
+  }
+  return out;
+}
+
 function retrieveKeywordChunks(db, request, ftsAvailable) {
   const documentKey = cleanString(request?.documentKey) || null;
   const suppliedKeys = Array.isArray(request?.documentKeys) ? request.documentKeys.map(cleanString).filter(Boolean) : null;
-  const canonical = (key) => key.replace(/^native-library:/, '');
-  const excludedDocumentKeys = new Set(
-    Array.from(request?.excludedDocumentKeys ?? [], cleanString).filter(Boolean)
-      .flatMap((key) => [key, canonical(key), `native-library:${canonical(key)}`]),
-  );
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
   const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
   const topK = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)));
   const empty = () => request?.includeDiagnostics === true
@@ -966,6 +979,7 @@ function retrieveKeywordChunks(db, request, ftsAvailable) {
         termCoverage: computeQueryTermCoverage(row.text, queryText),
       };
     });
+  /** @type {Array<Record<string, any>>} */
   const results = applyPerPaperDiversityQuota(dedupeCrossSourceByPage(candidates), topK);
   if (request?.includeNeighborSnippets === true) {
     const snippets = assembleNeighborSnippets(db, results);
@@ -1013,8 +1027,8 @@ function readDocumentPages(db, request) {
     documentKey, pageStart, pageEnd, slices: [], truncated,
     ...(truncated ? { message: '最多读取 3 页；请从下一页继续。', truncationReason: 'page-limit' } : {}),
   };
-  const canonical = (key) => cleanString(key).replace(/^native-library:/, '');
-  if (Array.from(request?.excludedDocumentKeys ?? []).some((key) => canonical(key) === canonical(documentKey))) return result;
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  if (paperIdCandidates(documentKey).some((key) => excludedDocumentKeys.has(key))) return result;
   const rows = db.prepare(`
     SELECT c.document_key AS documentKey, c.source_type AS sourceType,
       c.chunk_id AS chunkId, c.chunk_index AS chunkIndex, c.page_index AS pageIndex,
@@ -1045,7 +1059,7 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
   const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
   const modelKey = cleanString(request?.embeddingModelKey) || null;
   const sourceSignature = cleanString(request?.sourceSignature) || null;
-  const excludedDocumentKeys = new Set(Array.isArray(request?.excludedDocumentKeys) ? request.excludedDocumentKeys.map(cleanString).filter(Boolean) : []);
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
   const topK = Math.min(
     MAX_RAG_RETRIEVAL_TOP_K,
     Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)),
@@ -1107,7 +1121,9 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
     let indexCoverage;
     if (request?.includeIndexCoverage === true && documentKeys && sourceType !== 'note') {
       const keys = [...new Set(documentKeys)];
-      const eligible = keys.filter((key) => !excludedDocumentKeys.has(key));
+      const eligible = keys.filter(
+        (key) => !excludedDocumentKeys.has(key) && !paperIdCandidates(key).some((candidate) => excludedDocumentKeys.has(candidate)),
+      );
       const clauses = ["status = 'ready'", 'embedding_dimension = ?', "source_type IN ('mineru-markdown', 'pdf-text')", 'document_key IN (SELECT value FROM json_each(?))'];
       const args = [dimension, JSON.stringify(eligible)];
       if (sourceType) {

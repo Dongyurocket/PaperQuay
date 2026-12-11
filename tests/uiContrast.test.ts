@@ -255,3 +255,54 @@ test('reader body text token (--pq-reader-body) achieves >=7:1 AAA contrast on r
     }
   }
 });
+
+test('E6: all semantic and subtle text tokens reach >=4.5:1 WCAG AA on every surface and tinted background in both themes', () => {
+  const surfaces = ['--pq-bg-primary', '--pq-surface-1', '--pq-surface-2', '--pq-surface-3'] as const;
+  const semanticPairs = [
+    ['--pq-accent', '--pq-accent-bg'],
+    ['--pq-success', '--pq-success-bg'],
+    ['--pq-warning', '--pq-warning-bg'],
+    ['--pq-danger', '--pq-error-bg'],
+    ['--pq-info', '--pq-info-bg'],
+  ] as const;
+
+  for (const [theme, tokens, resolve] of [
+    ['light', lightTokens, resolveLight],
+    ['dark', darkTokens, resolveDark],
+  ] as const) {
+    for (const textToken of ['--pq-text', '--pq-text-muted', '--pq-text-faint'] as const) {
+      const fgRaw = tokenColor(tokens, resolve, textToken);
+      for (const surface of surfaces) {
+        const bg = tokenColor(tokens, resolve, surface);
+        const fg = composite(fgRaw, bg);
+        const ratio = contrastRatio(fg, bg);
+        assert.ok(
+          ratio >= 4.5,
+          `${theme} ${textToken} on ${surface} must reach >=4.5:1 AA, got ${ratio.toFixed(2)}:1`,
+        );
+      }
+    }
+
+    for (const [fgToken, tintToken] of semanticPairs) {
+      const fgRaw = tokenColor(tokens, resolve, fgToken);
+      const tintRaw = tokenColor(tokens, resolve, tintToken);
+      for (const surface of surfaces) {
+        const baseBg = tokenColor(tokens, resolve, surface);
+        const directFg = composite(fgRaw, baseBg);
+        const directRatio = contrastRatio(directFg, baseBg);
+        assert.ok(
+          directRatio >= 4.5,
+          `${theme} ${fgToken} on ${surface} must reach >=4.5:1 AA, got ${directRatio.toFixed(2)}:1`,
+        );
+
+        const tintedBg = composite(tintRaw, baseBg);
+        const tintedFg = composite(fgRaw, tintedBg);
+        const tintedRatio = contrastRatio(tintedFg, tintedBg);
+        assert.ok(
+          tintedRatio >= 4.5,
+          `${theme} ${fgToken} on ${tintToken}/${surface} must reach >=4.5:1 AA, got ${tintedRatio.toFixed(2)}:1`,
+        );
+      }
+    }
+  }
+});

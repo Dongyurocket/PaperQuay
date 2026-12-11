@@ -222,17 +222,17 @@ export function useReaderDocument(state: ReaderTabState) {
     setFlatBlocks(flattenMineruPages(repairedPages));
     setMineruOutlineIndex(extractMineruOutlineIndex(repairedPages));
     await writeMineruRepairPatch(directory, generated).catch(() => undefined);
-  }, []);
+  }, [setFlatBlocks, setMineruOutlineIndex, setMineruPages]);
   useEffect(() => () => repairAbortRef.current?.abort(), []);
 
-  const effect_81 = useCallback(() => {
+  useEffect(() => {
     setCurrentDocument((current) =>
       current.workspaceId === document.workspaceId &&
       (current.translatedPdfPath ?? '') !== (document.translatedPdfPath ?? '')
         ? { ...current, translatedPdfPath: document.translatedPdfPath }
         : current,
     );
-  }, [document.translatedPdfPath, document.workspaceId]);
+  }, [document.translatedPdfPath, document.workspaceId, setCurrentDocument]);
   const handleAttachTranslatedPdf = useCallback(async () => {
       if (!onAttachTranslatedPdf || currentDocument.source !== 'native-library') {
         return;
@@ -245,7 +245,7 @@ export function useReaderDocument(state: ReaderTabState) {
       } finally {
         setAttachTranslatedPdfBusy(false);
       }
-    }, [onAttachTranslatedPdf, currentDocument]);
+    }, [currentDocument, onAttachTranslatedPdf, setAttachTranslatedPdfBusy]);
   const handleGenerateTranslatedPdf = useCallback(async () => {
       if (currentDocument.source !== 'native-library') {
         return;
@@ -449,11 +449,18 @@ export function useReaderDocument(state: ReaderTabState) {
         currentDocument,
         isActive,
         mineruPath,
+        paperOpenedAtRef,
         paperSummary,
         paperSummarySourceKey,
         pdfPath,
+        pdfReadingHeatmapsRef,
+        pdfScrollPositionsRef,
         pdfSource,
+        qaHistoryReadyWorkspaceRef,
+        qaSessionsRef,
         readingViewMode,
+        selectedQaPresetIdRef,
+        selectedQaSessionIdRef,
         workspaceStage,
       ],
     );
@@ -474,7 +481,7 @@ export function useReaderDocument(state: ReaderTabState) {
 
       pdfScrollPositionsRef.current = next;
       saveCurrentPaperHistory(next, pdfReadingHeatmapsRef.current);
-    }, [recordLibraryReadingPosition, saveCurrentPaperHistory]);
+    }, [pdfReadingHeatmapsRef, pdfScrollPositionsRef, recordLibraryReadingPosition, saveCurrentPaperHistory]);
   const handlePdfReadingHeatmapChange = useCallback((heatmap: PdfReadingHeatmap) => {
       const next = upsertRecentPdfReadingHeatmap(pdfReadingHeatmapsRef.current, heatmap);
 
@@ -492,7 +499,7 @@ export function useReaderDocument(state: ReaderTabState) {
           },
         }),
       );
-    }, [saveCurrentPaperHistory]);
+    }, [currentDocument.workspaceId, pdfReadingHeatmapsRef, pdfScrollPositionsRef, saveCurrentPaperHistory]);
   const currentPdfVariantLabel = useMemo(
       () => resolveCurrentPdfVariantLabel({
         currentLocalPdfPath,
@@ -522,7 +529,7 @@ export function useReaderDocument(state: ReaderTabState) {
       }),
       [currentLocalPdfPath, currentPdfVariantLabel, l, originalPdfPath, projectPdfFiles],
     );
-  const effect_152 = useCallback(() => {
+  useEffect(() => {
     const fallbackFiles: LocalDirectoryFileEntry[] = currentLocalPdfPath
       ? [
           {
@@ -574,7 +581,7 @@ export function useReaderDocument(state: ReaderTabState) {
     return () => {
       cancelled = true;
     };
-  }, [annotationSaveDirectory, currentLocalPdfPath]);
+  }, [annotationSaveDirectory, currentLocalPdfPath, document.pdfVariants, document.source, setProjectPdfFiles]);
   const blockById = useMemo(
       () => new Map(flatBlocks.map((block) => [block.blockId, block])),
       [flatBlocks],
@@ -643,7 +650,37 @@ export function useReaderDocument(state: ReaderTabState) {
       setZoteroRelatedNotesError('');
       lastCapturedSelectionRef.current = null;
       autoTranslatedSelectionKeyRef.current = '';
-    }, [resetDocumentTranslationState]);
+    }, [
+      autoSummarySourceKeyRef,
+      autoTranslatedSelectionKeyRef,
+      cachedSummaryAttemptKeyRef,
+      cachedSummaryRequestIdRef,
+      lastCapturedSelectionRef,
+      pdfReadingHeatmapsRef,
+      pdfScrollPositionsRef,
+      resetDocumentTranslationState,
+      restoredHistoryRef,
+      setActiveBlockId,
+      setActivePdfHighlight,
+      setAnnotations,
+      setBlockScrollSignal,
+      setCapturingScreenshot,
+      setFlatBlocks,
+      setHoveredBlockId,
+      setLibraryOperation,
+      setMineruPages,
+      setMineruPath,
+      setPaperSummary,
+      setPaperSummaryError,
+      setPaperSummaryLoading,
+      setPaperSummarySourceKey,
+      setSelectedAnnotationId,
+      setSelectedExcerpt,
+      setSummaryCacheLoading,
+      setZoteroRelatedNotes,
+      setZoteroRelatedNotesError,
+      setZoteroRelatedNotesLoading,
+    ]);
   const applyMineruPages = useCallback(
       (
         pages: MineruPage[],
@@ -783,7 +820,7 @@ export function useReaderDocument(state: ReaderTabState) {
           },
         });
       },
-      [settings.mineruCacheDir],
+      [lRef, settings.mineruCacheDir],
     );
   const tryResolveSavedPdfPath = useCallback(
       async (item: WorkspaceItem) => {
@@ -855,24 +892,32 @@ export function useReaderDocument(state: ReaderTabState) {
           setStatusMessage(nextStatus);
         }
       },
-      [createHighlightTarget],
+      [
+        createHighlightTarget,
+        setActiveBlockId,
+        setActivePdfHighlight,
+        setBlockScrollSignal,
+        setHoveredBlockId,
+        setPdfHighlightSignal,
+        setStatusMessage,
+      ],
     );
   const clearSelection = useCallback(() => {
       setActiveBlockId(null);
       setHoveredBlockId(null);
       setActivePdfHighlight(null);
       setStatusMessage(lRef.current('已清除当前选中块', 'Cleared the current block selection'));
-    }, []);
+    }, [lRef, setActiveBlockId, setActivePdfHighlight, setHoveredBlockId, setStatusMessage]);
   const persistPaneWidthRatio = useCallback((ratio: number) => {
       latestPaneWidthRatioRef.current = ratio;
       setLeftPaneWidthRatio(ratio);
       // 只在比例确定时写一次，避免拖动过程中每帧同步写 localStorage。
       localStorage.setItem(PANE_RATIO_STORAGE_KEY, String(ratio));
-    }, []);
+    }, [latestPaneWidthRatioRef, setLeftPaneWidthRatio]);
   const resetLayout = useCallback(() => {
       persistPaneWidthRatio(0.5);
       setStatusMessage(lRef.current('已重置为默认布局', 'Restored the default layout'));
-    }, [persistPaneWidthRatio]);
+    }, [lRef, persistPaneWidthRatio, setStatusMessage]);
   const restorePdfScrollPositionsForSource = useCallback(
       (workspaceId: string, source: Exclude<PdfSource, null>, fallback: string) => {
         const history = loadPaperHistory(workspaceId);
@@ -882,7 +927,7 @@ export function useReaderDocument(state: ReaderTabState) {
         pdfScrollPositionsRef.current = nextHistory.pdfScrollPositions;
         pdfReadingHeatmapsRef.current = nextHistory.pdfReadingHeatmaps;
       },
-      [],
+      [pdfReadingHeatmapsRef, pdfScrollPositionsRef],
     );
   const openWorkspaceDocument = useCallback(
       async (
@@ -1132,12 +1177,29 @@ export function useReaderDocument(state: ReaderTabState) {
       },
       [
         applyMineruPages,
+        documentOpenGenerationRef,
+        lRef,
         onDocumentResolved,
         resetDocumentState,
         restorePdfScrollPositionsForSource,
         saveMineruParseCache,
+        setCurrentDocument,
+        setError,
+        setFlatBlocks,
+        setLoading,
+        setMineruOutlineIndex,
+        setMineruPages,
+        setMineruPath,
+        setPdfData,
+        setPdfOpenFailed,
+        setPdfPath,
+        setPdfSource,
+        setRestoringDocumentBlocks,
+        setStatusMessage,
+        setWorkspaceStage,
         settings.autoLoadSiblingJson,
         settings.remotePdfDownloadDir,
+        triggerBackgroundPdfjsRepair,
         tryLoadSavedMineruPages,
       ],
     );
@@ -1277,10 +1339,20 @@ export function useReaderDocument(state: ReaderTabState) {
       }
     }, [
       document,
+      documentOpenGenerationRef,
+      lRef,
       onOpenPreferences,
       onZoteroUserIdChange,
       openWorkspaceDocument,
       resetDocumentState,
+      setCurrentDocument,
+      setError,
+      setLoading,
+      setPdfData,
+      setPdfOpenFailed,
+      setPdfPath,
+      setPdfSource,
+      setStatusMessage,
       settings.remotePdfDownloadDir,
       tryResolveSavedPdfPath,
       zoteroApiKey,
@@ -1338,7 +1410,21 @@ export function useReaderDocument(state: ReaderTabState) {
       } finally {
         setLoading(false);
       }
-    }, [applyMineruPages, currentDocument, pdfPath, pdfSource, saveMineruParseCache]);
+    }, [
+      applyMineruPages,
+      currentDocument,
+      lRef,
+      pdfPath,
+      pdfSource,
+      saveMineruParseCache,
+      setError,
+      setFlatBlocks,
+      setLoading,
+      setMineruOutlineIndex,
+      setMineruPages,
+      setMineruPath,
+      setStatusMessage,
+    ]);
   const handlePdfBlockSelect = useCallback(
       (block: PositionedMineruBlock, context?: PdfBlockSelectContext) => {
         const contentBlock = resolveBlockContentSource(block);
@@ -1409,16 +1495,22 @@ export function useReaderDocument(state: ReaderTabState) {
       [
         activateBlock,
         applySelectedExcerptTranslation,
+        autoTranslatedSelectionKeyRef,
         blockTranslations,
         createHighlightTarget,
+        lRef,
+        lastCapturedSelectionRef,
         readingViewMode,
         resolveBlockContentSource,
+        setActivePdfHighlight,
+        setSelectedExcerpt,
+        setStatusMessage,
         settings.enablePdfParagraphTranslationPopover,
       ],
     );
   const handlePdfBlockHover = useCallback((block: PositionedMineruBlock | null) => {
       setHoveredBlockId(block?.blockId ?? null);
-    }, []);
+    }, [setHoveredBlockId]);
   const handleBlockClick = useCallback(
       (block: PositionedMineruBlock) => {
         activateBlock(block, lRef.current(
@@ -1428,7 +1520,7 @@ export function useReaderDocument(state: ReaderTabState) {
           syncBlockList: false,
         });
       },
-      [activateBlock],
+      [activateBlock, lRef],
     );
   const runDocumentParse = useCallback(async ({
     force,
@@ -1463,6 +1555,10 @@ export function useReaderDocument(state: ReaderTabState) {
         return;
       }
 
+      const generation = documentOpenGenerationRef.current;
+      const parseGenerationToken = generation.current();
+      const isCurrentGeneration = () => generation.isCurrent(parseGenerationToken);
+
       setLoading(true);
       setError('');
       const runningMessage = force
@@ -1488,6 +1584,11 @@ export function useReaderDocument(state: ReaderTabState) {
         if (force && cachePaths) {
           await prepareMineruReparse(cachePaths.directory);
           reparsePrepared = true;
+          if (!isCurrentGeneration()) {
+            await finishMineruCacheReparse(cachePaths.directory, false).catch(() => undefined);
+            reparsePrepared = false;
+            return;
+          }
         }
 
         const effectiveModelVersion = overrides?.modelVersion ?? settings.mineruModelVersion;
@@ -1517,6 +1618,7 @@ export function useReaderDocument(state: ReaderTabState) {
                 }
               : undefined,
           onAutoOcrSelected: () => {
+            if (!isCurrentGeneration()) return;
             const message = lRef.current(
               '检测到 PDF 文本层质量异常，已自动启用 OCR 识别。',
               'The PDF text layer looks unreliable, so OCR is enabled for this parse.',
@@ -1527,6 +1629,7 @@ export function useReaderDocument(state: ReaderTabState) {
           timeoutSecs: 900,
           pollIntervalSecs: 5,
         }, () => {
+          if (!isCurrentGeneration()) return;
           const message = lRef.current(
             '普通解析没有得到可用结构，正在切换 OCR 模式重试...',
             'No usable structure was returned. Retrying with OCR mode...',
@@ -1547,9 +1650,13 @@ export function useReaderDocument(state: ReaderTabState) {
 
         const pages = await parseMineruPagesOffThread(jsonText, {
           sourcePath: (result.contentJsonPath || result.middleJsonPath) ?? undefined,
-          onOutlineIndex: (outline) => setMineruOutlineIndex(outline),
+          onOutlineIndex: (outline) => {
+            if (isCurrentGeneration()) {
+              setMineruOutlineIndex(outline);
+            }
+          },
           onSegment: (_, { allPagesSoFar, segmentIndex }) => {
-            if (segmentIndex === 0 && allPagesSoFar.length > 0) {
+            if (isCurrentGeneration() && segmentIndex === 0 && allPagesSoFar.length > 0) {
               setMineruPages(allPagesSoFar);
               setFlatBlocks(flattenMineruPages(allPagesSoFar));
             }
@@ -1598,42 +1705,55 @@ export function useReaderDocument(state: ReaderTabState) {
               : savedPaths.middleJsonPath
             : `cloud:${result.fileName}:${result.batchId}`);
 
-        applyMineruPages(pages, nextMineruPath, {
-          item: currentDocument,
-          pdfPath,
-          pdfSource,
-          statusMessage: nextStatusMessage,
-        });
-        if (currentDocument && !nextMineruPath.startsWith('cloud:')) {
-          const repairDirectory = nextMineruPath.replace(/[\\/][^\\/]*$/, '');
-          void triggerBackgroundPdfjsRepair({
-            pages,
-            directory: repairDirectory,
-            pdfPath: pdfSource?.kind === 'local-path' ? pdfSource.path : undefined,
-            isCurrent: () => !repairAbortRef.current?.signal.aborted,
-          }).catch(() => undefined);
-        }
-        setStatusMessage(nextStatusMessage);
-        const blockCount = flattenMineruPages(pages).length;
-        updateLibraryOperation('mineru', 'success', nextStatusMessage, blockCount, blockCount || null);
-
         // 重新识别成功：新译文将基于新的 blockId 重新生成，可以丢弃备份代。
         if (reparsePrepared && cachePaths) {
           await finishMineruCacheReparse(cachePaths.directory, true).catch(() => undefined);
           reparsePrepared = false;
         }
+
+        // 等待多分钟云端解析期间若用户已切换 PDF，只保留磁盘缓存落盘，绝不覆写当前打开文档状态。
+        if (isCurrentGeneration()) {
+          applyMineruPages(pages, nextMineruPath, {
+            item: currentDocument,
+            pdfPath,
+            pdfSource,
+            statusMessage: nextStatusMessage,
+          });
+          if (currentDocument && !nextMineruPath.startsWith('cloud:')) {
+            const repairDirectory = nextMineruPath.replace(/[\\/][^\\/]*$/, '');
+            void triggerBackgroundPdfjsRepair({
+              pages,
+              directory: repairDirectory,
+              pdfPath: pdfSource?.kind === 'local-path' ? pdfSource.path : undefined,
+              isCurrent: () => isCurrentGeneration() && !repairAbortRef.current?.signal.aborted,
+            }).catch(() => undefined);
+          }
+          setStatusMessage(nextStatusMessage);
+          const blockCount = flattenMineruPages(pages).length;
+          updateLibraryOperation('mineru', 'success', nextStatusMessage, blockCount, blockCount || null);
+        }
       } catch (nextError) {
-        const message =
-          nextError instanceof Error ? nextError.message : lRef.current('云端解析失败', 'Cloud parsing failed');
-        setError(message);
-        setStatusMessage(lRef.current('云端解析失败', 'Cloud parsing failed'));
-        updateLibraryOperation('mineru', 'error', message, 100, 100);
+        if (reparsePrepared && cachePaths) {
+          await finishMineruCacheReparse(cachePaths.directory, false).catch(() => undefined);
+          reparsePrepared = false;
+        }
+        if (isCurrentGeneration()) {
+          const message =
+            nextError instanceof Error ? nextError.message : lRef.current('云端解析失败', 'Cloud parsing failed');
+          setError(message);
+          setStatusMessage(lRef.current('云端解析失败', 'Cloud parsing failed'));
+          updateLibraryOperation('mineru', 'error', message, 100, 100);
+        }
       } finally {
-        setLoading(false);
+        if (isCurrentGeneration()) {
+          setLoading(false);
+        }
       }
     }, [
       applyMineruPages,
       currentDocument,
+      documentOpenGenerationRef,
+      lRef,
       libraryOperation,
       mineruApiToken,
       onOpenPreferences,
@@ -1641,6 +1761,12 @@ export function useReaderDocument(state: ReaderTabState) {
       pdfPath,
       pdfSource,
       saveMineruParseCache,
+      setError,
+      setFlatBlocks,
+      setLoading,
+      setMineruOutlineIndex,
+      setMineruPages,
+      setStatusMessage,
       settings.mineruCacheDir,
       settings.mineruApiBaseUrl,
       settings.mineruModelVersion,
@@ -1657,11 +1783,12 @@ export function useReaderDocument(state: ReaderTabState) {
       [runDocumentParse],
     );
   const pdfTextSourceKey = `${currentDocument.workspaceId}::${getPdfSourceSignature(pdfSource, pdfPath || currentPdfName)}`;
-  const effect_188 = useCallback(() => {
+  useEffect(() => {
+    void pdfTextSourceKey;
     // PDF 身份变化即失效在途提取；旧 promise 的 then/finally 会通过 identity
     // 校验发现自己已被替换，不再回写共享缓存。
     pdfTextCacheRef.current.invalidate();
-  }, [pdfTextSourceKey]);
+  }, [pdfTextCacheRef, pdfTextSourceKey]);
   const loadCachedPdfDocumentText = useCallback(async () => {
       if (!pdfSource) {
         return '';
@@ -1684,7 +1811,7 @@ export function useReaderDocument(state: ReaderTabState) {
         loadPdfBinary(sourceForText)
           .then((bytes) => (bytes ? extractPdfTextByPdfJs(bytes) : '')),
       );
-    }, [pdfSource, pdfTextSourceKey]);
+    }, [pdfSource, pdfTextCacheRef, pdfTextSourceKey]);
   const legacyHandlePdfAnnotationSaveSuccess = useCallback((path: string) => {
       setStatusMessage(
         lRef.current(
@@ -1692,7 +1819,7 @@ export function useReaderDocument(state: ReaderTabState) {
           `Switched to the annotated PDF: ${path}`,
         ),
       );
-    }, []);
+    }, [lRef, setStatusMessage]);
   const switchCurrentPdfFile = useCallback(
       async (path: string, nextStatusMessage: string) => {
         repairAbortRef.current?.abort();
@@ -1733,7 +1860,17 @@ export function useReaderDocument(state: ReaderTabState) {
           generation.ifCurrent(token, () => setLoading(false));
         }
       },
-      [],
+      [
+        documentOpenGenerationRef,
+        lRef,
+        setCurrentDocument,
+        setError,
+        setLoading,
+        setPdfData,
+        setPdfPath,
+        setPdfSource,
+        setStatusMessage,
+      ],
     );
   const handlePdfAnnotationSaveSuccess = useCallback(
       (path: string) => {
@@ -1745,7 +1882,7 @@ export function useReaderDocument(state: ReaderTabState) {
           ),
         );
       },
-      [switchCurrentPdfFile],
+      [lRef, switchCurrentPdfFile],
     );
   const handleOpenOriginalPdf = useCallback(() => {
       if (!originalPdfPath) {
@@ -1760,7 +1897,7 @@ export function useReaderDocument(state: ReaderTabState) {
           `Switched to the original PDF: ${getFileNameFromPath(originalPdfPath)}`,
         ),
       );
-    }, [originalPdfPath, switchCurrentPdfFile]);
+    }, [lRef, originalPdfPath, setStatusMessage, switchCurrentPdfFile]);
   const handleSelectProjectPdf = useCallback(
       (path: string) => {
         if (!path.trim()) {
@@ -1779,9 +1916,9 @@ export function useReaderDocument(state: ReaderTabState) {
           ),
         );
       },
-      [currentLocalPdfPath, switchCurrentPdfFile],
+      [currentLocalPdfPath, lRef, switchCurrentPdfFile],
     );
-  const effect_246 = useCallback(() => {
+  useEffect(() => {
     if (!currentDocument.workspaceId || !pdfSource) {
       return;
     }
@@ -1812,9 +1949,19 @@ export function useReaderDocument(state: ReaderTabState) {
     }
   }, [
     currentDocument.workspaceId,
+    lRef,
+    paperOpenedAtRef,
     pdfSource,
+    pendingHistoryActiveBlockIdRef,
+    restoredHistoryRef,
+    setAnnotations,
+    setPaperSummary,
+    setPaperSummarySourceKey,
+    setReadingViewMode,
+    setStatusMessage,
+    setWorkspaceStage,
   ]);
-  const effect_252 = useCallback(() => {
+  useEffect(() => {
     const pendingBlockId = pendingHistoryActiveBlockIdRef.current;
 
     if (!pendingBlockId || flatBlocks.length === 0) {
@@ -1830,35 +1977,43 @@ export function useReaderDocument(state: ReaderTabState) {
 
     setActiveBlockId(targetBlock.blockId);
     setBlockScrollSignal((current) => current + 1);
-  }, [flatBlocks]);
-  const effect_253 = useCallback(() => {
+  }, [flatBlocks, pendingHistoryActiveBlockIdRef, setActiveBlockId, setBlockScrollSignal]);
+  useEffect(() => {
     saveCurrentPaperHistory();
   }, [saveCurrentPaperHistory]);
-  const effect_254 = useCallback(() => {
+  useEffect(() => {
     if (
       qaHistoryReadyWorkspaceRef.current !== currentDocument.workspaceId
     ) {
       return undefined;
     }
 
+    void qaSessions;
+    void saveCurrentPaperHistory;
+    void selectedQaPresetId;
+    void selectedQaSessionId;
     // 任意挂载 Tab（含后台 Tab）的 QA 会话变更都应落盘，不再受 isActive 门控。
     const timer = window.setTimeout(() => forceSaveCurrentPaperHistoryRef.current(), 300);
     return () => window.clearTimeout(timer);
   }, [
     currentDocument.workspaceId,
+    forceSaveCurrentPaperHistoryRef,
+    qaHistoryReadyWorkspaceRef,
     qaSessions,
     saveCurrentPaperHistory,
     selectedQaPresetId,
     selectedQaSessionId,
   ]);
-  const effect_255 = useCallback(() => {
+  useEffect(() => {
+    void currentDocument.workspaceId;
+    // Flush active and background reader tabs on unload or workspace switch.
     const handleBeforeUnload = () => forceSaveCurrentPaperHistoryRef.current();
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       forceSaveCurrentPaperHistoryRef.current();
     };
-  }, [currentDocument.workspaceId]);
+  }, [currentDocument.workspaceId, forceSaveCurrentPaperHistoryRef]);
   const handleSplitResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
       startSplitResize(event, {
         onStart: () => setIsDraggingSplitter(true),
@@ -1884,7 +2039,7 @@ export function useReaderDocument(state: ReaderTabState) {
       });
     };
 
-  return { activateBlock, activeBlock, activeBlockSummary, annotationSaveDirectory, applyMineruPages, applySelectedExcerptTranslation, availablePdfOptions, blockById, blockReparse, blockTranslations, canOpenOriginalPdf, clearSelection, compareOriginalPath, createHighlightTarget, createSelectionHighlightTarget, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, documentSource, effect_152, effect_188, effect_246, effect_252, effect_253, effect_254, effect_255, effect_81, effectivePdfData, effectiveSourceKey, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, hasDocument, legacyHandlePdfAnnotationSaveSuccess, loadCachedPdfDocumentText, mineruContentSignature, mineruOutlineIndex: editedMineruOutlineIndex, openDocumentItem, openWorkspaceDocument, originalPdfPath, pdfDocumentError, pdfPageCount, pdfReadingHeatmap, pdfScrollPosition, pdfScrollSourceKey, pdfTextSourceKey, persistPaneWidthRatio, recordLibraryReadingPosition, resetDocumentState, resetDocumentTranslationState, resetLayout, resetSelectedExcerptTranslationState, resolveBlockContentSource, restorePdfScrollPositionsForSource, runDocumentParse, saveCurrentPaperHistory, saveMineruParseCache, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, selectedSectionTitle, summaryBlockInputs, switchCurrentPdfFile, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal, tryLoadSavedMineruPages, tryResolveSavedPdfPath };
+  return { activateBlock, activeBlock, activeBlockSummary, annotationSaveDirectory, applyMineruPages, applySelectedExcerptTranslation, availablePdfOptions, blockById, blockReparse, blockTranslations, canOpenOriginalPdf, clearSelection, compareOriginalPath, createHighlightTarget, createSelectionHighlightTarget, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, documentSource, effectivePdfData, effectiveSourceKey, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, hasDocument, legacyHandlePdfAnnotationSaveSuccess, loadCachedPdfDocumentText, mineruContentSignature, mineruOutlineIndex: editedMineruOutlineIndex, openDocumentItem, openWorkspaceDocument, originalPdfPath, pdfDocumentError, pdfPageCount, pdfReadingHeatmap, pdfScrollPosition, pdfScrollSourceKey, pdfTextSourceKey, persistPaneWidthRatio, recordLibraryReadingPosition, resetDocumentState, resetDocumentTranslationState, resetLayout, resetSelectedExcerptTranslationState, resolveBlockContentSource, restorePdfScrollPositionsForSource, runDocumentParse, saveCurrentPaperHistory, saveMineruParseCache, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, selectedSectionTitle, summaryBlockInputs, switchCurrentPdfFile, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal, tryLoadSavedMineruPages, tryResolveSavedPdfPath };
 }
 
 export type ReaderDocumentApi = ReturnType<typeof useReaderDocument>;

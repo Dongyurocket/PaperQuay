@@ -21,6 +21,7 @@ import type {
   UpdateNoteRequest,
 } from '../../types/notes';
 import { cn } from '../../utils/cn';
+import { isImeComposing } from '../../utils/ime';
 import { confirmAction } from '../../ui/confirmHost';
 import { NotesContextMenu, type NotesContextMenuEntry } from './NotesContextMenu';
 import {
@@ -115,6 +116,7 @@ interface NoteEditorProps {
   papers?: LiteraturePaper[];
   pendingAnchorInsert?: NoteAnchorInsertRequest | null;
   onPendingAnchorInsertHandled?: (requestId: string) => void;
+  pendingHeadingJump?: { requestId: string; index: number; level: number; text: string } | null;
   compact?: boolean;
   workspaceActive?: boolean;
   editorSourceId?: string;
@@ -137,6 +139,7 @@ export function NoteEditor({
   papers = [],
   pendingAnchorInsert = null,
   onPendingAnchorInsertHandled,
+  pendingHeadingJump = null,
   compact = false,
   workspaceActive = true,
   editorSourceId,
@@ -190,9 +193,12 @@ export function NoteEditor({
   const loadedNoteIdRef = useRef<string | null>(note?.id ?? null);
   const appliedUpdatedAtRef = useRef<number | null>(note?.updatedAt ?? null);
   const dirtyRef = useRef(false);
+  // 每次用户输入单调递增，异步保存返回时据此判断保存期间是否又有新输入。
+  const editRevisionRef = useRef(0);
   // 正文首键后 120ms 节流窗口内 currentSignature 还没推进；用 liveDirty 立即
   // 点亮保存按钮/Ctrl+S，节流提交或保存成功后清除。
   const [liveDirty, setLiveDirty] = useState(false);
+  const [pendingAnchors, setPendingAnchors] = useState<NoteAnchor[]>([]);
   const restoringDraftRef = useRef(false);
   const draftContentSyncPendingRef = useRef(false);
   const pendingDraftRef = useRef<NoteEditorDraft | null>(null);
@@ -205,7 +211,10 @@ export function NoteEditor({
   const forceApplyIncomingRef = useRef(false);
   const lastSelectionRef = useRef<{ from: number; to: number } | null>(null);
   const handledAnchorInsertRequestRef = useRef('');
+  const handledHeadingJumpRequestRef = useRef('');
   const pendingAnchorsRef = useRef(new Map<string, NoteAnchor>());
+  const latestTextRef = useRef(TEXT);
+  latestTextRef.current = TEXT;
   const [citationStyle, setCitationStyle] = useState<NoteCitationStyle>(() => loadNoteCitationStyle());
   const latestCitationStyleRef = useRef<NoteCitationStyle>(citationStyle);
   // 切换/卸载时由 flushLiveEditor 调用的草稿冲刷入口（hook 在下方声明，运行期已就绪）。
@@ -243,9 +252,14 @@ export function NoteEditor({
     latestCandidatesRef.current = { notes, tags, papers };
   }, [notes, papers, tags]);
 
+  const effectiveAnchors = useMemo(
+    () => mergeAnchors(note?.anchors ?? [], pendingAnchors),
+    [note?.anchors, pendingAnchors],
+  );
+
   useEffect(() => {
-    latestAnchorsRef.current = note?.anchors ?? [];
-  }, [note?.anchors]);
+    latestAnchorsRef.current = effectiveAnchors;
+  }, [effectiveAnchors]);
 
   useEffect(() => {
     latestCitationStyleRef.current = citationStyle;
@@ -277,9 +291,11 @@ export function NoteEditor({
     latestNoteRef.current = note;
     setPageKind(note?.pageKind ?? null);
     if (note) {
+      let removed = false;
       for (const anchor of note.anchors) {
-        pendingAnchorsRef.current.delete(anchor.id);
+        if (pendingAnchorsRef.current.delete(anchor.id)) removed = true;
       }
+      if (removed) setPendingAnchors(Array.from(pendingAnchorsRef.current.values()));
     }
   }, [note]);
 
@@ -296,6 +312,7 @@ export function NoteEditor({
 
   const extensions = useMemo(() => createNoteEditorExtensions({
     text: TEXT,
+    getText: () => latestTextRef.current,
     noteId: note?.id ?? null,
     locale,
     slashCommandItems,
@@ -309,8 +326,9 @@ export function NoteEditor({
     setReferencePickerOpen,
     setPageKind,
     onPageKindChange,
-  }), [jumpToAnchorId, locale, note?.id, onOpenNote, onPaperClick, onTagClick]);
+  }), [TEXT, jumpToAnchorId, locale, note?.id, onOpenNote, onPageKindChange, onPaperClick, onTagClick]);
 
+  const editorBodyLabel = l('笔记正文', 'Note body');
   const editor = useEditor({
     extensions,
     content: noteContentToTiptap(note),
@@ -324,10 +342,11 @@ export function NoteEditor({
       attributes: {
         role: 'textbox',
         'aria-multiline': 'true',
-        'aria-label': l('笔记正文', 'Note body'),
+        'aria-label': editorBodyLabel,
       },
     },
     onUpdate: ({ editor: instance }) => {
+      editRevisionRef.current += 1;
       const tracker = snapshotTrackerRef.current;
       if (tracker) {
         // S5：按键只标记脏，快照按 120ms 节流合并，避免每次按键 getJSON+getHTML。
@@ -351,6 +370,13 @@ export function NoteEditor({
       lastSelectionRef.current = { from, to };
     },
   }, [note?.id]);
+
+  // 界面语言切换时刷新 contenteditable 的 aria-label 与 Placeholder 装饰，不重建编辑器以免丢字。
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    editor.view.dom.setAttribute('aria-label', editorBodyLabel);
+    editor.view.dispatch(editor.state.tr.setMeta('noteLocaleChanged', locale));
+  }, [editor, editorBodyLabel, locale]);
 
   const commitContentSnapshot = useCallback((content: ContentSnapshot, instance: Editor | null) => {
     // 草稿正文尚未回填到编辑器时，编辑器内容落后于草稿，不能覆盖权威快照。
@@ -455,10 +481,12 @@ export function NoteEditor({
 
   // S5：内容签名只在正文 revision 变化时重算；标题/标签/颜色按键复用缓存，
   // 不再重新遍历 contentJson（8 张 base64 截图约 11ms/键）。
-  const contentSignature = useMemo(
-    () => fastContentSignature(contentRef.current.contentJson, contentRef.current.contentText),
-    [revision],
-  );
+  const contentSignature = useMemo(() => {
+    void revision;
+    return fastContentSignature(contentRef.current.contentJson, contentRef.current.contentText);
+  }, [revision]);
+  const metadataDraftRef = useRef({ title, tagText, color });
+  metadataDraftRef.current = { title, tagText, color };
   const currentSignature = useMemo(
     () => fastSignatureFromContent({ title, tagText, color }, contentSignature),
     [color, contentSignature, tagText, title],
@@ -558,9 +586,9 @@ export function NoteEditor({
     });
     const localContent = flushContentSnapshot();
     const localSignature = fastSignature({
-      title,
-      tagText,
-      color,
+      title: metadataDraftRef.current.title,
+      tagText: metadataDraftRef.current.tagText,
+      color: metadataDraftRef.current.color,
       contentJson: localContent.contentJson,
       contentText: localContent.contentText,
     });
@@ -608,9 +636,9 @@ export function NoteEditor({
     const appliedUpdatedAt = appliedUpdatedAtRef.current ?? 0;
     const localContent = flushContentSnapshot();
     const localSignature = fastSignature({
-      title,
-      tagText,
-      color,
+      title: metadataDraftRef.current.title,
+      tagText: metadataDraftRef.current.tagText,
+      color: metadataDraftRef.current.color,
       contentJson: localContent.contentJson,
       contentText: localContent.contentText,
     });
@@ -643,6 +671,7 @@ export function NoteEditor({
         editor.commands.setContent(draft.snapshot.contentJson, { emitUpdate: false });
       }
       pendingAnchorsRef.current = new Map(draft.pendingAnchors.map((anchor) => [anchor.id, anchor]));
+      setPendingAnchors(draft.pendingAnchors);
       loadedNoteIdRef.current = noteId;
       setLoadedStateNoteId(noteId);
       const hasConflict = !draftSignatureMatches(draft.savedSignature);
@@ -677,6 +706,11 @@ export function NoteEditor({
         externalNoteRef.current = note;
       }
       return;
+    }
+
+    if (!sameNote || forceApplyIncoming) {
+      pendingAnchorsRef.current.clear();
+      setPendingAnchors([]);
     }
 
     if (!sameNote || !dirtyRef.current || forceApplyIncoming) {
@@ -722,11 +756,13 @@ export function NoteEditor({
     // 若列入依赖，每次元数据按键都会重跑本 effect 并推进 revision，导致内容签名缓存失效。
   }, [editor, flushContentSnapshot, note, note?.id, note?.updatedAt, setExternalUpdateState]);
 
+  const activeNoteRecordId = note?.id ?? null;
+
   useEffect(() => {
     // 只有恢复草稿后才需要把草稿正文补进编辑器；其余按键提交不走这里。
     if (!draftContentSyncPendingRef.current) return;
-    if (!editor || editor.isDestroyed || !note || loadedNoteIdRef.current !== note.id) return;
-    const draft = readNoteEditorDraft(editorSourceIdRef.current, note.id);
+    if (!editor || editor.isDestroyed || !activeNoteRecordId || loadedNoteIdRef.current !== activeNoteRecordId) return;
+    const draft = readNoteEditorDraft(editorSourceIdRef.current, activeNoteRecordId);
     if (!draft) {
       draftContentSyncPendingRef.current = false;
       return;
@@ -742,14 +778,14 @@ export function NoteEditor({
     if (contentHash(editor.getJSON()) !== contentHash(draft.snapshot.contentJson)) {
       let cancelled = false;
       queueMicrotask(() => {
-        if (cancelled || editor.isDestroyed || noteSessionRef.current.noteId !== note.id || currentSignatureRef.current !== draftFastSignature) return;
+        if (cancelled || editor.isDestroyed || noteSessionRef.current.noteId !== activeNoteRecordId || currentSignatureRef.current !== draftFastSignature) return;
         editor.commands.setContent(draft.snapshot.contentJson, { emitUpdate: false });
         draftContentSyncPendingRef.current = false;
       });
       return () => { cancelled = true; };
     }
     draftContentSyncPendingRef.current = false;
-  }, [currentSignature, editor, note?.id]);
+  }, [activeNoteRecordId, currentSignature, editor]);
 
   const draftPersistence = useNoteEditorDraftPersistence({
     note,
@@ -787,6 +823,7 @@ export function NoteEditor({
 
     handledAnchorInsertRequestRef.current = pendingAnchorInsert.requestId;
     pendingAnchorsRef.current.set(pendingAnchorInsert.anchor.id, pendingAnchorInsert.anchor);
+    setPendingAnchors(Array.from(pendingAnchorsRef.current.values()));
 
     const currentSelection = lastSelectionRef.current ?? {
       from: editor.state.selection.from,
@@ -817,6 +854,40 @@ export function NoteEditor({
     });
   }, [editor, flushSnapshot, note, onPendingAnchorInsertHandled, pendingAnchorInsert]);
 
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || !pendingHeadingJump) return;
+    if (handledHeadingJumpRequestRef.current === pendingHeadingJump.requestId) return;
+    handledHeadingJumpRequestRef.current = pendingHeadingJump.requestId;
+
+    const headings: Array<{ pos: number; text: string }> = [];
+    editor.state.doc.descendants((docNode, pos) => {
+      if (docNode.type.name === 'heading') {
+        const text = docNode.textContent.trim();
+        if (text) headings.push({ pos, text });
+      }
+    });
+    const target = headings[pendingHeadingJump.index]
+      ?? headings.find((item) => item.text === pendingHeadingJump.text);
+    if (!target) return;
+
+    const focusPos = clampDocPosition(editor, target.pos + 1);
+    editor.chain().focus(focusPos).scrollIntoView().run();
+    const domNode = editor.view.nodeDOM(target.pos);
+    if (domNode instanceof HTMLElement && typeof domNode.scrollIntoView === 'function') {
+      domNode.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [editor, pendingHeadingJump]);
+
+  const handleTitleChange = useCallback((nextTitle: string) => {
+    editRevisionRef.current += 1;
+    setTitle(nextTitle);
+  }, []);
+
+  const handleTagTextChange = useCallback((nextTagText: string) => {
+    editRevisionRef.current += 1;
+    setTagText(nextTagText);
+  }, []);
+
   const save = useCallback(async () => {
     if (!note || saving) return;
     const overwritingExternal = externalUpdateAvailableRef.current;
@@ -829,7 +900,8 @@ export function NoteEditor({
       danger: true,
     }))) return;
 
-    // 保存前同步冲刷节流快照，确保写入的是最新正文与 HTML。
+    // 保存前记录编辑代次并同步冲刷节流快照，确保写入的是最新正文与 HTML。
+    const savedRevision = editRevisionRef.current;
     const snapshot = flushSnapshot();
     const savedInputSignature = fastSignature({
       title,
@@ -899,13 +971,18 @@ export function NoteEditor({
       contentJson: snapshot.contentJson,
       contentText: snapshot.contentText,
     });
-    if (currentSignatureRef.current === savedInputSignature) {
-      clearNoteEditorDraft(editorSourceIdRef.current, note.id);
-      setTitle(nextTitle);
+    const unchangedDuringSave =
+      editRevisionRef.current === savedRevision &&
+      !snapshotTrackerRef.current?.hasPending();
+    if (unchangedDuringSave) {
+      if (currentSignatureRef.current === savedInputSignature || !dirtyRef.current) {
+        clearNoteEditorDraft(editorSourceIdRef.current, note.id);
+        setTitle(nextTitle);
+      }
+      setLiveDirty(false);
     }
-    setLiveDirty(false);
     setRevision((value) => value + 1);
-  }, [color, editor, flushSnapshot, l, note, onUpdate, pageKind, saving, setExternalUpdateState, tagText, title]);
+  }, [color, flushSnapshot, l, note, onUpdate, pageKind, saving, setExternalUpdateState, tagText, title]);
 
   const refreshFromExternalUpdate = useCallback(async () => {
     if (dirty && !(await confirmAction({
@@ -944,15 +1021,19 @@ export function NoteEditor({
       contentJson: incomingSnapshot.contentJson,
       contentText: incomingSnapshot.contentText,
     });
+    editRevisionRef.current += 1;
     pendingAnchorsRef.current.clear();
+    setPendingAnchors([]);
     externalNoteRef.current = null;
     clearNoteEditorDraft(editorSourceIdRef.current, incomingNote.id);
     setExternalUpdateState(false, incomingNote.id);
     onExternalUpdateApply?.(incomingNote);
+    setLiveDirty(false);
     setRevision((value) => value + 1);
   }, [dirty, editor, externalUpdateNote, l, note, onExternalUpdateApply, setExternalUpdateState]);
 
   const handleEditorKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event)) return;
     if ((event.ctrlKey || event.metaKey) && event.key.toLocaleLowerCase() === 's') {
       event.preventDefault();
       if (!dirty || saving) return;
@@ -1035,13 +1116,13 @@ export function NoteEditor({
         compact={compact}
         text={TEXT}
         title={title}
-        onTitleChange={setTitle}
+        onTitleChange={handleTitleChange}
         saving={saving}
         dirty={dirty}
         externalUpdateAvailable={externalUpdateAvailable}
         onRefresh={() => void refreshFromExternalUpdate()}
         tagText={tagText}
-        onTagTextChange={setTagText}
+        onTagTextChange={handleTagTextChange}
         tagEditorOpen={tagEditorOpen}
         onTagEditorToggle={() => setTagEditorOpen((value) => !value)}
         tagEditorRef={tagEditorRef}
@@ -1052,6 +1133,7 @@ export function NoteEditor({
       <NoteEditorToolbar
         editor={editor}
         papers={papers ?? []}
+        anchors={effectiveAnchors}
         citationStyle={citationStyle}
         onCitationStyleChange={handleCitationStyleChange}
         referencePickerOpen={referencePickerOpen}

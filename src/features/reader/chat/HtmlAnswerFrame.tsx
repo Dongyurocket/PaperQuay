@@ -1,0 +1,535 @@
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import katex from 'katex';
+import type { DocumentChatCitation } from '../../../types/reader';
+import { createAcademicKatexOptions, preprocessLatexForKatex } from '../../../utils/katexConfig';
+import { sanitizeHtmlAnswerFragment } from '../../../utils/safeHtml';
+import { MarkdownPreview } from '../assistantSidebarPrimitives';
+import {
+  enhanceHtmlFragmentForSandbox,
+  findCitationByHref,
+  injectCitationLinks,
+} from '../readerQaCitations';
+import { useDebouncedValue, useReaderChatLocaleText } from './chatHelpers';
+
+function stripHtmlFences(content: string): string {
+  const trimmed = content.trim();
+  const fenced = trimmed.match(/^```(?:html)?\s*([\s\S]*?)\s*```$/i);
+
+  if (fenced) {
+    return fenced[1].trim();
+  }
+
+  const firstFence = trimmed.match(/```(?:html)?\s*([\s\S]*?)```/i);
+
+  if (firstFence && trimmed.replace(firstFence[0], '').trim().length === 0) {
+    return firstFence[1].trim();
+  }
+
+  return trimmed
+    .replace(/^```(?:html)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
+function findRawHtmlFragmentBounds(content: string): { start: number; end: number } | null {
+  const startMatch = content.match(
+    /<(div|section|article|main|aside|figure|figcaption|details|summary|svg|table|ul|ol|p|h[1-6])(?=[\s>/]|(?:style|id|role|aria-|data-|class|width|height|viewBox)=)[^>]*>/i,
+  );
+
+  if (!startMatch || startMatch.index === undefined) {
+    return null;
+  }
+
+  const tagName = startMatch[1].toLowerCase();
+  const tagPattern = new RegExp(
+    `</?${tagName}(?=[\\s>/]|(?:style|id|role|aria-|data-|class|width|height|viewBox)=)[^>]*>`,
+    'gi',
+  );
+  tagPattern.lastIndex = startMatch.index;
+
+  let depth = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tagPattern.exec(content)) !== null) {
+    const tag = match[0];
+    const closing = /^<\s*\//.test(tag);
+    const selfClosing = /\/\s*>$/.test(tag);
+
+    if (closing) {
+      depth -= 1;
+    } else if (!selfClosing) {
+      depth += 1;
+    }
+
+    if (depth <= 0) {
+      return {
+        start: startMatch.index,
+        end: match.index + tag.length,
+      };
+    }
+  }
+
+  return {
+    start: startMatch.index,
+    end: content.length,
+  };
+}
+
+type HtmlAnswerSegment =
+  | {
+      kind: 'markdown';
+      content: string;
+    }
+  | {
+      kind: 'html';
+      content: string;
+    };
+
+function appendMarkdownSegment(segments: HtmlAnswerSegment[], content: string) {
+  const trimmed = content.trim();
+
+  if (trimmed) {
+    segments.push({ kind: 'markdown', content: trimmed });
+  }
+}
+
+function normalizeHtmlFragment(content: string): string {
+  let html = stripHtmlFences(content)
+    .replace(/^(?:html|htm)\s*(?=<)/i, '')
+    .trim();
+
+  html = html.replace(
+    /<(\/?)(div|section|article|main|aside|figure|figcaption|details|summary|svg|table|thead|tbody|tr|td|th|ul|ol|li|p|h[1-6]|span|strong|em|small)(?=(?:style|id|role|aria-|data-|class|width|height|viewBox)=)/gi,
+    '<$1$2 ',
+  );
+
+  return html;
+}
+
+function appendHtmlSegment(segments: HtmlAnswerSegment[], content: string) {
+  const trimmed = normalizeHtmlFragment(content);
+
+  if (trimmed) {
+    segments.push({ kind: 'html', content: trimmed });
+  }
+}
+
+function parseCodeFence(content: string): {
+  fenceStart: number;
+  contentStart: number;
+  contentEnd: number;
+  fenceEnd: number;
+  language: string;
+} | null {
+  const fenceMatch = content.match(/```+/);
+
+  if (!fenceMatch || fenceMatch.index === undefined) {
+    return null;
+  }
+
+  const fence = fenceMatch[0];
+  const fenceStart = fenceMatch.index;
+  let cursor = fenceStart + fence.length;
+
+  while (content[cursor] === ' ' || content[cursor] === '\t') {
+    cursor += 1;
+  }
+
+  const languageMatch = content.slice(cursor).match(/^([a-zA-Z0-9_-]+)/);
+  const language = (languageMatch?.[1] ?? '').trim().toLowerCase();
+
+  if (languageMatch) {
+    cursor += languageMatch[0].length;
+  }
+
+  while (content[cursor] === ' ' || content[cursor] === '\t') {
+    cursor += 1;
+  }
+
+  let contentStart = cursor;
+  const newlineMatch = content.slice(cursor).match(/^\r?\n/);
+
+  if (newlineMatch) {
+    contentStart = cursor + newlineMatch[0].length;
+  }
+
+  const closingIndex = content.indexOf(fence, contentStart);
+  const contentEnd = closingIndex >= 0 ? closingIndex : content.length;
+  const fenceEnd = closingIndex >= 0 ? closingIndex + fence.length : content.length;
+
+  return {
+    fenceStart,
+    contentStart,
+    contentEnd,
+    fenceEnd,
+    language,
+  };
+}
+
+function isHtmlFence(language: string, content: string): boolean {
+  if (language === 'html' || language === 'htm') {
+    return true;
+  }
+
+  if (language) {
+    return false;
+  }
+
+  return Boolean(findRawHtmlFragmentBounds(content.trim()));
+}
+
+function parseHtmlAnswerSegments(content: string): HtmlAnswerSegment[] {
+  const segments: HtmlAnswerSegment[] = [];
+  let rest = content.trim();
+
+  while (rest) {
+    const fence = parseCodeFence(rest);
+    const fenceIndex = fence?.fenceStart ?? -1;
+    const rawHtmlBounds = findRawHtmlFragmentBounds(rest);
+    const rawHtmlIndex = rawHtmlBounds?.start ?? -1;
+
+    if (fence && fenceIndex >= 0 && (rawHtmlIndex < 0 || fenceIndex <= rawHtmlIndex)) {
+      appendMarkdownSegment(segments, rest.slice(0, fenceIndex));
+
+      if (isHtmlFence(fence.language, rest.slice(fence.contentStart, fence.contentEnd))) {
+        appendHtmlSegment(segments, rest.slice(fence.contentStart, fence.contentEnd));
+      } else {
+        appendMarkdownSegment(segments, rest.slice(fence.fenceStart, fence.fenceEnd));
+      }
+
+      rest = rest.slice(fence.fenceEnd).trimStart();
+      continue;
+    }
+
+    if (rawHtmlBounds) {
+      appendMarkdownSegment(segments, rest.slice(0, rawHtmlBounds.start));
+      appendHtmlSegment(segments, rest.slice(rawHtmlBounds.start, rawHtmlBounds.end));
+      rest = rest.slice(rawHtmlBounds.end).trimStart();
+      continue;
+    }
+
+    appendMarkdownSegment(segments, rest);
+    break;
+  }
+
+  return segments;
+}
+
+function containsRenderableHtml(content: string): boolean {
+  return parseHtmlAnswerSegments(content).some((segment) => segment.kind === 'html');
+}
+
+export function shouldRenderHtmlAnswerPreview(content: string): boolean {
+  const trimmed = content.trim();
+
+  if (!trimmed) {
+    return false;
+  }
+
+  return (
+    containsRenderableHtml(trimmed) ||
+    /```+[ \t]*(?:html|htm)\b/i.test(trimmed) ||
+    /```+[ \t]*<(?:div|section|article|main|aside|figure|details|summary|svg|table|ul|ol|p|h[1-6])(?=[\s>/]|(?:style|id|role|aria-|data-|class|width|height|viewBox)=)/i.test(
+      trimmed,
+    )
+  );
+}
+
+function renderSandboxKatex(latex: string, displayMode: boolean): string {
+  try {
+    const prepared = preprocessLatexForKatex(latex, { displayMode });
+    return katex.renderToString(
+      prepared,
+      createAcademicKatexOptions({
+        displayMode,
+        throwOnError: false,
+        strict: 'ignore',
+        trust: false,
+        output: 'mathml',
+      }),
+    );
+  } catch {
+    return displayMode ? `$$${latex}$$` : `$${latex}$`;
+  }
+}
+
+function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]): string {
+  const normalized = normalizeHtmlFragment(fragment);
+  const sanitized = sanitizeHtmlAnswerFragment(normalized);
+  const html = enhanceHtmlFragmentForSandbox(sanitized, {
+    citations,
+    renderMath: renderSandboxKatex,
+  });
+
+  return `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:;" />
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        line-height: 1.65;
+        color: #0f172a;
+        background: transparent;
+      }
+      * { box-sizing: border-box; }
+      html {
+        margin: 0;
+        padding: 0;
+        min-width: 0;
+        overflow: hidden;
+        background: transparent;
+      }
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        min-width: 0;
+        overflow: hidden;
+        overflow-wrap: break-word;
+        word-break: normal;
+        background: transparent;
+      }
+      body > * {
+        width: 100% !important;
+        max-width: 100% !important;
+      }
+      body > *:first-child { margin-top: 0 !important; }
+      body > *:last-child { margin-bottom: 0 !important; }
+      div, section, article, aside, figure, figcaption, details, summary {
+        min-width: 0;
+      }
+      [style*="display:flex"],
+      [style*="display: flex"],
+      [style*="display:inline-flex"],
+      [style*="display: inline-flex"] {
+        max-width: 100%;
+        min-width: 0;
+        flex-wrap: wrap !important;
+      }
+      [style*="display:flex"] > *,
+      [style*="display: flex"] > *,
+      [style*="display:inline-flex"] > *,
+      [style*="display: inline-flex"] > * {
+        min-width: min(100%, 180px);
+        max-width: 100%;
+      }
+      [style*="display:grid"],
+      [style*="display: grid"] {
+        max-width: 100%;
+        min-width: 0;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)) !important;
+      }
+      h1, h2, h3, h4 { margin: 1.1em 0 0.55em; line-height: 1.25; color: #0f172a; }
+      h1 { font-size: 1.35rem; }
+      h2 { font-size: 1.15rem; }
+      h3 { font-size: 1rem; }
+      p, ul, ol, blockquote, table, pre { margin: 0.75em 0; }
+      ul, ol { padding-left: 1.35rem; }
+      a { color: #0d9488; }
+      table { width: 100%; border-collapse: collapse; overflow: hidden; }
+      th, td { border: 1px solid #e7e5e4; padding: 8px 10px; vertical-align: top; }
+      th { background: #f5f5f4; text-align: left; font-weight: 650; }
+      code { border-radius: 6px; background: #f5f5f4; padding: 0.1rem 0.35rem; color: #0f766e; }
+      pre {
+        max-width: 100%;
+        overflow-x: auto;
+        border-radius: 14px;
+        background: #0f172a;
+        padding: 12px;
+        color: #e2e8f0;
+      }
+      pre code { background: transparent; color: inherit; padding: 0; }
+      blockquote {
+        border-left: 4px solid #99f6e4;
+        background: #f0fdfa;
+        padding: 10px 12px;
+        color: #334155;
+      }
+      img, svg, canvas, video { max-width: 100%; height: auto; }
+      .katex-display { display: block; margin: 0.75em 0; overflow-x: auto; text-align: center; }
+      math { font-size: 1.05em; }
+      .pq-cite-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 5px;
+        margin: 0 2px;
+        border-radius: 9999px;
+        border: 1px solid #99f6e4;
+        background: #f0fdfa;
+        color: #0f766e;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1;
+        vertical-align: super;
+        cursor: pointer;
+      }
+      .pq-cite-badge:hover {
+        background: #ccfbf1;
+      }
+    </style>
+  </head>
+  <body>${html}</body>
+</html>`;
+}
+
+export function HtmlAnswerFrame({
+  content,
+  citations,
+  onCitationClick,
+}: {
+  content: string;
+  citations?: DocumentChatCitation[];
+  onCitationClick?: (citation: DocumentChatCitation) => void;
+}) {
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const citationBridgeCleanupRef = useRef<(() => void) | null>(null);
+  const frameId = useId();
+  const [height, setHeight] = useState(180);
+  const debouncedContent = useDebouncedValue(content, 80);
+  const srcDoc = useMemo(
+    () => buildSandboxHtml(debouncedContent, citations),
+    [citations, debouncedContent],
+  );
+
+  const attachCitationBridge = useCallback(() => {
+    const doc = iframeRef.current?.contentDocument;
+    if (!doc) return;
+    const handleClick = (event: MouseEvent) => {
+      const target = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-pq-cite]');
+      const label = target?.getAttribute('data-pq-cite');
+      if (!label) return;
+      event.preventDefault();
+      window.postMessage(
+        { type: 'paperquay-html-cite-click', frameId, label },
+        '*',
+      );
+    };
+    doc.addEventListener('click', handleClick);
+    return () => doc.removeEventListener('click', handleClick);
+  }, [frameId]);
+
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; frameId?: string; label?: string } | null;
+      if (!data || data.type !== 'paperquay-html-cite-click' || data.frameId !== frameId || !data.label) {
+        return;
+      }
+      const citation = findCitationByHref(`#cite-${data.label}`, citations);
+      if (citation && onCitationClick) {
+        onCitationClick(citation);
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [citations, frameId, onCitationClick]);
+
+  const resizeFrame = useCallback(() => {
+    const iframe = iframeRef.current;
+    const documentElement = iframe?.contentDocument?.documentElement;
+    const body = iframe?.contentDocument?.body;
+
+    if (!documentElement || !body) {
+      return;
+    }
+
+    const nextHeight = Math.ceil(
+      Math.max(documentElement.scrollHeight, body.scrollHeight, documentElement.offsetHeight, body.offsetHeight) + 4,
+    );
+
+    if (Number.isFinite(nextHeight)) {
+      const clampedHeight = Math.max(120, nextHeight);
+      setHeight((currentHeight) =>
+        Math.abs(currentHeight - clampedHeight) > 2 ? clampedHeight : currentHeight,
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    const firstFrame = window.requestAnimationFrame(resizeFrame);
+    const secondFrame = window.setTimeout(resizeFrame, 80);
+
+    return () => {
+      window.cancelAnimationFrame(firstFrame);
+      window.clearTimeout(secondFrame);
+    };
+  }, [debouncedContent, resizeFrame]);
+
+  useEffect(() => () => {
+    citationBridgeCleanupRef.current?.();
+    citationBridgeCleanupRef.current = null;
+  }, []);
+
+  const handleLoad = useCallback(() => {
+    resizeFrame();
+    citationBridgeCleanupRef.current?.();
+    citationBridgeCleanupRef.current = attachCitationBridge() ?? null;
+  }, [attachCitationBridge, resizeFrame]);
+
+  return (
+    <div className="w-full overflow-x-auto overscroll-x-contain">
+      <iframe
+        ref={iframeRef}
+        title="HTML answer preview"
+        sandbox="allow-same-origin"
+        scrolling="no"
+        srcDoc={srcDoc}
+        onLoad={handleLoad}
+        className="block w-full border-0 bg-transparent"
+        style={{
+          height,
+          width: '100%',
+          overflow: 'hidden',
+        }}
+      />
+    </div>
+  );
+}
+
+export function HtmlAnswerPreview({
+  content,
+  citations,
+  onCitationClick,
+}: {
+  content: string;
+  citations?: DocumentChatCitation[];
+  onCitationClick?: (citation: DocumentChatCitation) => void;
+}) {
+  const l = useReaderChatLocaleText();
+  const segments = useMemo(() => parseHtmlAnswerSegments(content), [content]);
+
+  if (segments.length === 0) {
+    return (
+      <div className="rounded-2xl border border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-accent)]">
+        {l('正在生成可视化回答...', 'Generating visual preview...')}
+      </div>
+    );
+  }
+
+  return (
+    <div className="w-full min-w-0 space-y-3">
+      {segments.map((segment, index) =>
+        segment.kind === 'html' ? (
+          <HtmlAnswerFrame
+            key={`html-${index}`}
+            content={segment.content}
+            citations={citations}
+            onCitationClick={onCitationClick}
+          />
+        ) : (
+          <MarkdownPreview
+            key={`markdown-${index}`}
+            content={injectCitationLinks(segment.content, citations)}
+            className="text-sm leading-7"
+          />
+        ),
+      )}
+    </div>
+  );
+}

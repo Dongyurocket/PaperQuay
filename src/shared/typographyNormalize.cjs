@@ -330,6 +330,7 @@ function sanitizeHeadingTextLite(text) {
 }
 
 module.exports = {
+  LIGATURES,
   PAGE_DECORATION_BLOCK_TYPES,
   isPageDecorationBlockType,
   normalizeDisplayTypography,

@@ -222,7 +222,6 @@ test('installed bundles verify without repository sources and detect output or a
   const { root, bundleDir } = createFixture();
   try {
     const manifest = writeMcpBundleManifest({ root, outDir: bundleDir });
-    writeFileSync(path.join(bundleDir, 'sql-wasm.wasm'), 'wasm');
     mkdirSync(path.join(bundleDir, 'node_modules/sqlite-vec'), { recursive: true });
     writeFileSync(path.join(bundleDir, 'node_modules/sqlite-vec/package.json'), '{}');
     rmSync(path.join(root, 'bin'), { recursive: true });
@@ -237,7 +236,7 @@ test('installed bundles verify without repository sources and detect output or a
       assert.ok(verifyInstalledMcpBundle({ bundleDir }).some((problem: string) => problem.includes(`missing ${file}`)));
       writeFileSync(path.join(bundleDir, file), original);
     }
-    for (const asset of ['sql-wasm.wasm', 'node_modules/sqlite-vec/package.json']) {
+    for (const asset of ['node_modules/sqlite-vec/package.json']) {
       const original = readFileSync(path.join(bundleDir, asset));
       rmSync(path.join(bundleDir, asset));
       assert.ok(verifyInstalledMcpBundle({ bundleDir }).some((problem: string) => problem.includes(asset)));

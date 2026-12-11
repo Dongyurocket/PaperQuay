@@ -1,5 +1,6 @@
 import type {
   PositionedMineruBlock,
+  RagDocumentIndexStatus,
   ReaderSettings,
   WorkspaceItem,
 } from '../../types/reader';
@@ -190,6 +191,212 @@ function resolveParseEditPath(
   return '';
 }
 
+export interface PreparedLibraryMineruSource {
+  documentKey: string;
+  title: string;
+  mineruSource: ReturnType<typeof prepareReaderRagDocument>['sources'][number] | null;
+  hasPdfjsRepairPatch: boolean;
+  hasParseEdits: boolean;
+}
+
+export interface PrepareLibraryMineruDeps {
+  readRepairPatch?: typeof readMineruRepairPatch;
+  readParseEdits?: typeof readMineruParseEdits;
+  readTextFile?: typeof readLocalTextFileIfExists;
+}
+
+/**
+ * 纯本地计算当前文献的 MinerU RAG 分块与内容签名（不触发任何远程 Embedding 请求），
+ * 同时叠加 PDF.js 修复补丁与手工 parse-edits，供索引写入与「检查受解析更新影响的索引」复用。
+ */
+export async function prepareLibraryPaperMineruSource(input: {
+  item: WorkspaceItem;
+  settings: Pick<
+    ReaderSettings,
+    | 'ragSourceMode'
+    | 'mineruCacheDir'
+  >;
+  blocks: PositionedMineruBlock[];
+  mineruPath: string;
+  markdownText?: string | null;
+  l: <T>(zh: T, en: T) => T;
+  deps?: PrepareLibraryMineruDeps;
+}): Promise<PreparedLibraryMineruSource> {
+  const readRepairPatch = input.deps?.readRepairPatch ?? readMineruRepairPatch;
+  const readParseEdits = input.deps?.readParseEdits ?? readMineruParseEdits;
+  const readTextFile = input.deps?.readTextFile ?? readLocalTextFileIfExists;
+
+  // PDF.js 派生补丁位于 raw MinerU JSON 与手工 parse-edits 之间。
+  let effectiveBlocks = input.blocks;
+  let hasPdfjsRepairPatch = false;
+  let hasParseEdits = false;
+  const parseEditPath = resolveParseEditPath(input.mineruPath, input.item, input.settings.mineruCacheDir);
+
+  if (parseEditPath) {
+    try {
+      const rawPath = input.mineruPath.trim();
+      const pathFileName = rawPath.split(/[\\/]/).pop()?.toLowerCase() ?? '';
+      const contentFileName = pathFileName === 'content_list.json'
+        ? 'content_list.json'
+        : 'content_list_v2.json';
+      const sidecar = await readRepairPatch(parseEditPath);
+      const patch = sidecar.patch as {
+        schemaVersion?: number;
+        sourceSignature?: string;
+      } | null;
+      if (
+        patch?.schemaVersion === 1
+        && patch.sourceSignature === sidecar.sourceSignature
+        && sidecar.sourceSignature.startsWith(`${contentFileName}:`)
+      ) {
+        effectiveBlocks = input.blocks.map((block) =>
+          applyPdfjsRepairPatchToBlocks([block], patch, { pageIndex: block.pageIndex })[0]);
+        hasPdfjsRepairPatch = effectiveBlocks.some((block, index) => block !== input.blocks[index]);
+      }
+    } catch {
+      // Sidecar errors must never block indexing; use the raw parsed blocks.
+    }
+  }
+
+  if (parseEditPath) {
+    try {
+      const file = await readParseEdits(parseEditPath);
+      const { edits } = sanitizeMineruBlockEdits(file.blocks);
+
+      if (Object.keys(edits).length > 0) {
+        const applied = applyMineruBlockEdits(effectiveBlocks, edits);
+
+        if (applied.appliedCount > 0) {
+          effectiveBlocks = applied.blocks;
+          hasParseEdits = true;
+        }
+      }
+    } catch {
+      // 编辑读取失败时退回原始解析结果，不阻断索引。
+    }
+  }
+
+  const mineruDocumentText = hasParseEdits
+    ? buildMineruMarkdownDocument(effectiveBlocks, input.mineruPath)
+    : hasPdfjsRepairPatch
+      ? buildMineruMarkdownDocument(effectiveBlocks, input.mineruPath)
+      : input.markdownText?.trim()
+        ? input.markdownText
+        : await loadMineruMarkdownDocument({
+            item: input.item,
+            flatBlocks: effectiveBlocks,
+            mineruPath: input.mineruPath,
+            mineruCacheDir: input.settings.mineruCacheDir,
+            readText: readTextFile,
+            buildFallbackMarkdown: buildMineruMarkdownDocument,
+            l: input.l,
+          }).catch(() => '');
+
+  const preparedDocument = prepareReaderRagDocument({
+    item: input.item,
+    settings: input.settings,
+    mineruBlocks: effectiveBlocks,
+    mineruDocumentText,
+    pdfDocumentText: '',
+  });
+  const mineruSource = preparedDocument.sources.find(
+    (source) => source.sourceType === 'mineru-markdown',
+  ) ?? null;
+
+  return {
+    documentKey: preparedDocument.documentKey,
+    title: preparedDocument.title,
+    mineruSource,
+    hasPdfjsRepairPatch,
+    hasParseEdits,
+  };
+}
+
+export interface MineruRagRefreshCheckResult {
+  needsRefresh: boolean;
+  reason: 'signature-changed' | 'extractor-changed' | 'up-to-date' | 'not-ready' | 'no-content';
+  hasPdfjsRepairPatch: boolean;
+  hasParseEdits: boolean;
+  storedSignature?: string;
+  currentSignature?: string;
+}
+
+/**
+ * Decision D7 (F6)：仅做本地签名与版本比对，识别因 PDF.js U+FFFD 修复、清洗规则或手工编辑
+ * 导致当前解析正文与已落盘 RAG 索引签名不一致的文献；绝不发起远程 Embedding 请求。
+ */
+export async function inspectLibraryPaperMineruRagRefresh(input: {
+  item: WorkspaceItem;
+  settings: Pick<ReaderSettings, 'ragSourceMode' | 'mineruCacheDir'>;
+  blocks: PositionedMineruBlock[];
+  mineruPath: string;
+  markdownText?: string | null;
+  existingStatuses: readonly RagDocumentIndexStatus[] | undefined;
+  l: <T>(zh: T, en: T) => T;
+  deps?: PrepareLibraryMineruDeps;
+}): Promise<MineruRagRefreshCheckResult> {
+  const existing = (input.existingStatuses ?? []).find(
+    (entry) => entry.sourceType === 'mineru-markdown' && entry.status === 'ready',
+  );
+  if (!existing) {
+    return {
+      needsRefresh: false,
+      reason: 'not-ready',
+      hasPdfjsRepairPatch: false,
+      hasParseEdits: false,
+    };
+  }
+
+  const prepared = await prepareLibraryPaperMineruSource({
+    item: input.item,
+    settings: input.settings,
+    blocks: input.blocks,
+    mineruPath: input.mineruPath,
+    markdownText: input.markdownText,
+    l: input.l,
+    deps: input.deps,
+  });
+  if (!prepared.mineruSource) {
+    return {
+      needsRefresh: false,
+      reason: 'no-content',
+      hasPdfjsRepairPatch: prepared.hasPdfjsRepairPatch,
+      hasParseEdits: prepared.hasParseEdits,
+    };
+  }
+
+  if ((existing.extractorVersion ?? '') !== (prepared.mineruSource.extractorVersion ?? '')) {
+    return {
+      needsRefresh: true,
+      reason: 'extractor-changed',
+      hasPdfjsRepairPatch: prepared.hasPdfjsRepairPatch,
+      hasParseEdits: prepared.hasParseEdits,
+      storedSignature: existing.sourceSignature,
+      currentSignature: prepared.mineruSource.sourceSignature,
+    };
+  }
+
+  if (existing.sourceSignature !== prepared.mineruSource.sourceSignature) {
+    return {
+      needsRefresh: true,
+      reason: 'signature-changed',
+      hasPdfjsRepairPatch: prepared.hasPdfjsRepairPatch,
+      hasParseEdits: prepared.hasParseEdits,
+      storedSignature: existing.sourceSignature,
+      currentSignature: prepared.mineruSource.sourceSignature,
+    };
+  }
+
+  return {
+    needsRefresh: false,
+    reason: 'up-to-date',
+    hasPdfjsRepairPatch: prepared.hasPdfjsRepairPatch,
+    hasParseEdits: prepared.hasParseEdits,
+    storedSignature: existing.sourceSignature,
+    currentSignature: prepared.mineruSource.sourceSignature,
+  };
+}
+
 export async function indexLibraryPaperMineruSource(input: {
   item: WorkspaceItem;
   settings: Pick<
@@ -224,84 +431,17 @@ export async function indexLibraryPaperMineruSource(input: {
     return { outcome: 'skipped' };
   }
 
-  // PDF.js 派生补丁位于 raw MinerU JSON 与手工 parse-edits 之间。
-  let effectiveBlocks = input.blocks;
-  let hasPdfjsRepairPatch = false;
-  let hasParseEdits = false;
-  const parseEditPath = resolveParseEditPath(input.mineruPath, input.item, input.settings.mineruCacheDir);
-
-  if (parseEditPath) {
-    try {
-      const rawPath = input.mineruPath.trim();
-      const pathFileName = rawPath.split(/[\\/]/).pop()?.toLowerCase() ?? '';
-      const contentFileName = pathFileName === 'content_list.json'
-        ? 'content_list.json'
-        : 'content_list_v2.json';
-      const sidecar = await readMineruRepairPatch(parseEditPath);
-      const patch = sidecar.patch as {
-        schemaVersion?: number;
-        sourceSignature?: string;
-      } | null;
-      if (
-        patch?.schemaVersion === 1
-        && patch.sourceSignature === sidecar.sourceSignature
-        && sidecar.sourceSignature.startsWith(`${contentFileName}:`)
-      ) {
-        effectiveBlocks = input.blocks.map((block) =>
-          applyPdfjsRepairPatchToBlocks([block], patch, { pageIndex: block.pageIndex })[0]);
-        hasPdfjsRepairPatch = effectiveBlocks.some((block, index) => block !== input.blocks[index]);
-      }
-    } catch {
-      // Sidecar errors must never block indexing; use the raw parsed blocks.
-    }
-  }
-
-  if (parseEditPath) {
-    try {
-      const file = await readMineruParseEdits(parseEditPath);
-      const { edits } = sanitizeMineruBlockEdits(file.blocks);
-
-      if (Object.keys(edits).length > 0) {
-        const applied = applyMineruBlockEdits(effectiveBlocks, edits);
-
-        if (applied.appliedCount > 0) {
-          effectiveBlocks = applied.blocks;
-          hasParseEdits = true;
-        }
-      }
-    } catch {
-      // 编辑读取失败时退回原始解析结果，不阻断索引。
-    }
-  }
-
-  const mineruDocumentText = hasParseEdits
-    ? buildMineruMarkdownDocument(effectiveBlocks, input.mineruPath)
-    : hasPdfjsRepairPatch
-      ? buildMineruMarkdownDocument(effectiveBlocks, input.mineruPath)
-    : input.markdownText?.trim()
-      ? input.markdownText
-      : await loadMineruMarkdownDocument({
-          item: input.item,
-          flatBlocks: effectiveBlocks,
-          mineruPath: input.mineruPath,
-          mineruCacheDir: input.settings.mineruCacheDir,
-          readText: readLocalTextFileIfExists,
-          buildFallbackMarkdown: buildMineruMarkdownDocument,
-          l: input.l,
-        }).catch(() => '');
-
-  const preparedDocument = prepareReaderRagDocument({
+  const prepared = await prepareLibraryPaperMineruSource({
     item: input.item,
     settings: input.settings,
-    mineruBlocks: effectiveBlocks,
-    mineruDocumentText,
-    pdfDocumentText: '',
+    blocks: input.blocks,
+    mineruPath: input.mineruPath,
+    markdownText: input.markdownText,
+    l: input.l,
   });
   const results: LibraryRagIndexResult[] = [];
   const includePdfText = wantsForcedPdfTextIndex(input.settings.ragSourceMode, input.force);
-  const mineruSource = preparedDocument.sources.find(
-    (source) => source.sourceType === 'mineru-markdown',
-  );
+  const mineruSource = prepared.mineruSource;
 
   if (!mineruSource && !includePdfText) {
     return { outcome: 'skipped' };
@@ -311,8 +451,8 @@ export async function indexLibraryPaperMineruSource(input: {
     // embedding 与索引写入失败已在内部记录状态并冷却，返回 failed；
     // 状态查询等前置 IPC 异常仍可能抛出，由调用方兜底展示。
     const result = await ensurePreparedSourceIndexed({
-      documentKey: preparedDocument.documentKey,
-      title: preparedDocument.title,
+      documentKey: prepared.documentKey,
+      title: prepared.title,
       sourceType: mineruSource.sourceType,
       sourceSignature: mineruSource.sourceSignature,
       extractorVersion: mineruSource.extractorVersion,

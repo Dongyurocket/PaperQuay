@@ -20,7 +20,9 @@ export interface OpenPreferencesEventDetail {
     | 'translation'
     | 'models'
     | 'embedding'
-    | 'summaryQa';
+    | 'summaryQa'
+    | 'mcp'
+    | 'updates';
 }
 
 export function emitOpenPreferences(section?: OpenPreferencesEventDetail['section']) {

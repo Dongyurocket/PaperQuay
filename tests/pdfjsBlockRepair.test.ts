@@ -6,6 +6,7 @@ import {
   applyPdfjsRepairPatchToPages,
   applyPdfjsRepairPatchToBlocks,
   computeRepairBlockOrigHash,
+  normalizePdfJsTextItems,
   repairCoRepairText,
   mathAlphanumericToLatex,
   repairPageBlocksWithPdfItems,
@@ -310,4 +311,142 @@ test('second-pass recovery maps offsets after the first pass changes sequence le
   ], { coRepair: false });
   assert.equal(result.blocks[block.blockId].spans['paragraph_content.0.content'], 'alpha targetstart $x$ targetmiddle ');
   assert.equal(result.blocks[block.blockId].spans['paragraph_content.1.content'], 'betaprefix $y$ betasuffix');
+});
+
+test('normalizePdfJsTextItems treats py as baseline on upright pages and computes exact rotated 90/270 geometry', () => {
+  // 0-degree upright PDF page (600x800): viewport transform [1, 0, 0, -1, 0, 800].
+  // Baseline at PDF (100, 700) maps to viewport (100, 100); 12pt ascent extends UP to y=88.
+  const upright = normalizePdfJsTextItems(
+    [{ str: 'Alpha', transform: [12, 0, 0, 12, 100, 700], width: 60, hasEOL: false }],
+    [1, 0, 0, -1, 0, 800],
+    600,
+    800,
+  );
+  assert.equal(upright.length, 1);
+  assert.ok(Math.abs(upright[0].x0 - (100 / 600) * 1000) < 1e-6);
+  assert.ok(Math.abs(upright[0].x1 - (160 / 600) * 1000) < 1e-6);
+  assert.ok(Math.abs(upright[0].y0 - (88 / 800) * 1000) < 1e-6, 'y0 must be ascender top above baseline');
+  assert.ok(Math.abs(upright[0].y1 - (100 / 800) * 1000) < 1e-6, 'y1 must sit on baseline py');
+
+  // 90-degree rotated page (mediaBox 600x800 -> viewport 800x600, transform [0, 1, 1, 0, 0, 0]).
+  // Landscape horizontal-on-screen text: PDF transform [0, 12, -12, 0, 100, 200], width 60 ->
+  // viewport baseline (200, 100) to (260, 100), ascender top at y=88.
+  const rotated90Horizontal = normalizePdfJsTextItems(
+    [{ str: 'left 𝑐 right', transform: [0, 12, -12, 0, 100, 200], width: 120, hasEOL: true }],
+    [0, 1, 1, 0, 0, 0],
+    800,
+    600,
+  );
+  assert.equal(rotated90Horizontal.length, 1);
+  assert.ok(Math.abs(rotated90Horizontal[0].x0 - (200 / 800) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated90Horizontal[0].x1 - (320 / 800) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated90Horizontal[0].y0 - (88 / 600) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated90Horizontal[0].y1 - (100 / 600) * 1000) < 1e-6);
+
+  // Upright PDF text on a 90-degree rotated page reads vertically downward in viewport:
+  // advance vector (0, 12), ascent vector (12, 0) -> x in [200, 212], y in [100, 160].
+  const rotated90Vertical = normalizePdfJsTextItems(
+    [{ str: 'Axis', transform: [12, 0, 0, 12, 100, 200], width: 60, hasEOL: false }],
+    [0, 1, 1, 0, 0, 0],
+    800,
+    600,
+  );
+  assert.equal(rotated90Vertical.length, 1);
+  assert.ok(Math.abs(rotated90Vertical[0].x0 - (200 / 800) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated90Vertical[0].x1 - (212 / 800) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated90Vertical[0].y0 - (100 / 600) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated90Vertical[0].y1 - (160 / 600) * 1000) < 1e-6);
+
+  // 270-degree rotated page (viewport 800x600, transform [0, -1, -1, 0, 800, 600]).
+  const rotated270Horizontal = normalizePdfJsTextItems(
+    [{ str: 'Beta', transform: [0, -14, 14, 0, 500, 600], width: 80, hasEOL: false }],
+    [0, -1, -1, 0, 800, 600],
+    800,
+    600,
+  );
+  assert.equal(rotated270Horizontal.length, 1);
+  assert.ok(Math.abs(rotated270Horizontal[0].x0 - (200 / 800) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated270Horizontal[0].x1 - (280 / 800) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated270Horizontal[0].y0 - (86 / 600) * 1000) < 1e-6);
+  assert.ok(Math.abs(rotated270Horizontal[0].y1 - (100 / 600) * 1000) < 1e-6);
+
+  // End-to-end recovery on the 90-degree rotated page matches the exact block bbox.
+  const rotatedBlock = {
+    type: 'paragraph',
+    blockId: 'page-1-block-rot90',
+    bbox: [245, 140, 410, 175] as [number, number, number, number],
+    content: { text: 'left \uFFFD right' },
+  };
+  const repaired = repairPageBlocksWithPdfItems([rotatedBlock], rotated90Horizontal, {
+    pageIndex: 0,
+    pageSize: [800, 600],
+    coRepair: false,
+  });
+  assert.equal(repaired.stats.recoveredSlots, 1);
+  assert.equal(repaired.blocks[rotatedBlock.blockId].spans.text, 'left $c$ right');
+});
+
+test('cross-span unapplied edits never double-count recoveredSlots or produce negative unrecoveredSlots', () => {
+  // Leading combining macron in span 0 + replacement slot in span 1 makes the edit cross [7, 9]
+  // across span boundary [0, 8) / [8, 16), so owner === -1 in both tight and wide passes.
+  const crossAccentBlock = {
+    type: 'paragraph',
+    blockId: 'page-1-block-cross-accent',
+    bbox: [0, 0, 1000, 1000] as [number, number, number, number],
+    content: {
+      paragraph_content: [
+        { type: 'text', content: 'prefix \u0304' },
+        { type: 'text', content: '\uFFFD suffix' },
+      ],
+    },
+  };
+  const accentResult = repairPageBlocksWithPdfItems([crossAccentBlock], [
+    { str: 'prefix 𝑥 suffix', x0: 0, y0: 0, x1: 900, y1: 100 },
+  ], { coRepair: false });
+  assert.equal(accentResult.stats.totalSlots, 1);
+  assert.equal(accentResult.stats.recoveredSlots, 0);
+  assert.equal(accentResult.stats.unrecoveredSlots, 1);
+  assert.ok(accentResult.stats.unrecoveredSlots >= 0);
+  assert.deepEqual(accentResult.blocks, {});
+
+  // Cross-span co-repair split word must not count splitWordsFixed when owner < 0.
+  const crossCoRepairBlock = {
+    type: 'paragraph',
+    blockId: 'page-1-block-cross-split',
+    bbox: [0, 0, 1000, 1000] as [number, number, number, number],
+    content: {
+      paragraph_content: [
+        { type: 'text', content: 'we compu ' },
+        { type: 'text', content: 'tational work' },
+      ],
+    },
+  };
+  const coRepairResult = repairPageBlocksWithPdfItems([crossCoRepairBlock], [
+    { str: 'we compu- tational work', x0: 0, y0: 0, x1: 900, y1: 100 },
+  ]);
+  assert.equal(coRepairResult.stats.splitWordsFixed, 0);
+  assert.deepEqual(coRepairResult.blocks, {});
+});
+
+test('repairCoRepairText never fuses valid multi-word English phrases while still fixing genuine broken fragments', () => {
+  const inlinePhrases = 'in real time for two dimensional high resolution full scale low speed open source steady state in flight tests';
+  const inlinePdf = 'in real-time for two-dimensional high-resolution full-scale low-speed open-source steady-state in-flight tests';
+  const inlineResult = repairCoRepairText(inlinePhrases, inlinePdf);
+  assert.equal(inlineResult.text, inlinePhrases);
+  assert.equal(inlineResult.splitWordsFixed, 0);
+  assert.doesNotMatch(inlineResult.text, /\b(?:realtime|twodimensional|highresolution|fullscale|lowspeed|opensource|steadystate|inflight)\b/i);
+
+  const lineBrokenPdf = 'in real- time for two- dimensional high- resolution full- scale models';
+  const lineBrokenInput = 'in real time for two dimensional high resolution full scale models';
+  const lineBrokenResult = repairCoRepairText(lineBrokenInput, lineBrokenPdf);
+  assert.equal(lineBrokenResult.text, lineBrokenInput);
+  assert.equal(lineBrokenResult.splitWordsFixed, 0);
+
+  // Genuine broken word splits across line breaks still merge cleanly.
+  const broken = repairCoRepairText(
+    'the compu tational aero dynamic real ization was in tentionally checked',
+    'the compu- tational aero- dynamic real- ization was in- tentionally checked',
+  );
+  assert.equal(broken.text, 'the computational aerodynamic realization was intentionally checked');
+  assert.equal(broken.splitWordsFixed, 4);
 });

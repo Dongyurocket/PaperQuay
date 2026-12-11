@@ -97,26 +97,50 @@ function createPdfStreamResponse(filePath, stat, request) {
     });
   }
 
-  let start = rangeMatch[1] ? Number(rangeMatch[1]) : NaN;
-  let end = rangeMatch[2] ? Number(rangeMatch[2]) : NaN;
-
-  if (!Number.isFinite(start) && Number.isFinite(end)) {
-    start = Math.max(0, fileSize - end);
-    end = fileSize - 1;
-  } else {
-    start = Number.isFinite(start) ? start : 0;
-    end = Number.isFinite(end) ? end : fileSize - 1;
-  }
-
-  start = Math.max(0, Math.min(fileSize - 1, Math.trunc(start)));
-  end = Math.max(start, Math.min(fileSize - 1, Math.trunc(end)));
-
-  if (fileSize <= 0 || start >= fileSize) {
+  const hasStart = rangeMatch[1].length > 0;
+  const hasEnd = rangeMatch[2].length > 0;
+  if (fileSize <= 0 || (!hasStart && !hasEnd)) {
     headers.set('content-range', `bytes */${fileSize}`);
     return new Response(null, {
       status: 416,
       headers,
     });
+  }
+
+  let start;
+  let end;
+
+  if (!hasStart && hasEnd) {
+    const suffixLength = Number(rangeMatch[2]);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) {
+      headers.set('content-range', `bytes */${fileSize}`);
+      return new Response(null, {
+        status: 416,
+        headers,
+      });
+    }
+    start = Math.max(0, fileSize - Math.trunc(suffixLength));
+    end = fileSize - 1;
+  } else {
+    const rawStart = Number(rangeMatch[1]);
+    const rawEnd = hasEnd ? Number(rangeMatch[2]) : fileSize - 1;
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
+      headers.set('content-range', `bytes */${fileSize}`);
+      return new Response(null, {
+        status: 416,
+        headers,
+      });
+    }
+    start = Math.trunc(rawStart);
+    end = Math.trunc(rawEnd);
+    if (start < 0 || start >= fileSize || end < start) {
+      headers.set('content-range', `bytes */${fileSize}`);
+      return new Response(null, {
+        status: 416,
+        headers,
+      });
+    }
+    end = Math.min(fileSize - 1, end);
   }
 
   headers.set('content-length', String(end - start + 1));
@@ -209,7 +233,14 @@ async function handlePdfJsAssetRequest(request) {
     return createPlainResponse('Unknown PDF.js asset source.', 404);
   }
 
-  const pathParts = decodeURIComponent(requestUrl.pathname)
+  let decodedPathname;
+  try {
+    decodedPathname = decodeURIComponent(requestUrl.pathname);
+  } catch {
+    return createPlainResponse('Invalid PDF.js asset path encoding.', 400);
+  }
+
+  const pathParts = decodedPathname
     .replace(/^\/+/, '')
     .split('/')
     .filter(Boolean);
@@ -248,6 +279,7 @@ module.exports = {
   LOCAL_PDF_PROTOCOL,
   PDFJS_ASSET_PROTOCOL,
   handleLocalPdfRequest,
+  handlePdfJsAssetRequest,
   registerLocalPdfProtocol,
   registerLocalPdfProtocolScheme,
 };

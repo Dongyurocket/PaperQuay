@@ -105,19 +105,25 @@ test('MCP read calls create at most one library store and id lookups never load(
     }
     assert.equal(factoryCalls.length, 0, 'id lookups must not create a library store');
 
-    // A store-backed read creates exactly one singleton across 100 calls.
+    // C5: list_categories is strictly read-only and must not instantiate the RW libraryStore.
     for (let index = 0; index < 100; index += 1) {
       const result = service.listCategories();
-      assert.equal(result.total, 0);
+      assert.equal(result.total, 4);
     }
+    assert.equal(factoryCalls.length, 0, 'read-only listCategories must not create a writable library store');
+
+    // A write/store-backed path creates exactly one singleton across repeated calls.
+    const firstStore = service.getLibraryStore();
+    assert.equal(service.getLibraryStore(), firstStore);
     assert.equal(factoryCalls.length, 1, 'singleton store must be created at most once');
-    assert.equal(stores[0].loadCalls, 0, 'listing categories must not hydrate the full library');
+    assert.equal(stores[0].loadCalls, 0);
     assert.equal(stores[0].closed, 0);
 
     // Interleaving id lookups must not create a second store nor call load().
     for (let index = 0; index < 20; index += 1) {
       service.getPaperDetails({ paperId: 'paper-1' });
       service.searchPapers({ query: 'transformer', limit: 5 });
+      service.listCategories();
       service.previewDeletePapers({ paperIds: ['paper-1'] });
     }
     assert.equal(factoryCalls.length, 1);

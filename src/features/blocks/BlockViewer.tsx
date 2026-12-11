@@ -35,6 +35,7 @@ import { IconButton } from '../../ui/button';
 import { Button } from '../../ui/button';
 import { Dialog } from '../../ui/dialog';
 import { loadMineruAssetDataUrl } from '../../services/assets';
+import { hasActiveTextSelection } from '../../utils/domSelection';
 import { getPdfBlockCropDataUrl } from '../pdf/pdfBlockCrop';
 import { getAvailableReparseModelPresets, reparseBlockWithAi } from '../../services/blockReparse';
 import {
@@ -155,12 +156,6 @@ function getEstimatedBlockPlainText(
   return extracted;
 }
 
-function hasActiveTextSelection() {
-  const selection = window.getSelection();
-
-  return Boolean(selection && !selection.isCollapsed && selection.toString().trim());
-}
-
 function clampContentScale(nextScale: number) {
   return Math.min(CONTENT_MAX_SCALE, Math.max(CONTENT_MIN_SCALE, Number(nextScale.toFixed(2))));
 }
@@ -169,6 +164,7 @@ function getScopedSelectionPayload(
   container: HTMLElement | null,
   blockRefs: Record<string, HTMLDivElement | null>,
   blocks: PositionedMineruBlock[],
+  blockIndexById?: ReadonlyMap<string, number>,
 ): TextSelectionPayload | null {
   const selection = window.getSelection();
 
@@ -181,15 +177,24 @@ function getScopedSelectionPayload(
     return null;
   }
 
-  const { text } = serializeBlockSelectionRange(range, container);
+  const { text, blockIds: serializedBlockIds } = serializeBlockSelectionRange(range, container);
   if (!text) return null;
-  const blockIds = collectSelectedBlockIds(range, container)
-    .filter((blockId) => Boolean(blockRefs[blockId]));
-  const blocksById = new Map(blocks.map((block) => [block.blockId, block]));
-  const selectedBlocks = blockIds.flatMap((id) => {
-    const block = blocksById.get(id);
-    return block ? [block] : [];
-  });
+  const blockIds = serializedBlockIds.filter((blockId) => Boolean(blockRefs[blockId]));
+  const selectedBlocks: PositionedMineruBlock[] = [];
+  if (blockIndexById) {
+    for (const id of blockIds) {
+      const index = blockIndexById.get(id);
+      if (index !== undefined && blocks[index]) {
+        selectedBlocks.push(blocks[index]);
+      }
+    }
+  } else {
+    const blocksById = new Map(blocks.map((block) => [block.blockId, block]));
+    for (const id of blockIds) {
+      const block = blocksById.get(id);
+      if (block) selectedBlocks.push(block);
+    }
+  }
   const firstLocatedBlock = selectedBlocks.find((block) => isValidBBox(block.bbox));
   const pages = selectedBlocks.map((block) => block.pageIndex + 1);
   const rangeRect = range.getBoundingClientRect();
@@ -329,6 +334,10 @@ function BlockViewer({
     },
     [blocks, hiddenBlockIds, hidePageDecorations],
   );
+  const visibleBlockIndexById = useMemo(
+    () => new Map(visibleBlocks.map((block, index) => [block.blockId, index])),
+    [visibleBlocks],
+  );
   const [multiSelectMode, setMultiSelectMode] = useState(false);
   const [selectedBlockIds, setSelectedBlockIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedAnchorId, setLastSelectedAnchorId] = useState<string | null>(null);
@@ -397,9 +406,15 @@ function BlockViewer({
     () => new Map(selectedBlocks.map((block, index) => [block.blockId, index + 1])),
     [selectedBlocks],
   );
+  const multiSelectTranslations =
+    multiSelectSource === 'original' ? undefined : translations;
   const multiSelectPayload = useMemo(() => extractStructuredBlocksPayload({
-    visibleBlocks, selectedBlockIds, blockOverrides, translations, preferredSource: multiSelectSource,
-  }), [visibleBlocks, selectedBlockIds, blockOverrides, translations, multiSelectSource]);
+    visibleBlocks,
+    selectedBlockIds,
+    blockOverrides,
+    translations: multiSelectTranslations,
+    preferredSource: multiSelectSource,
+  }), [visibleBlocks, selectedBlockIds, blockOverrides, multiSelectTranslations, multiSelectSource]);
   const hasSelectedTranslations = selectedBlocks.some((block) => Boolean(translations[block.blockId]?.trim()));
   const diagnosticBlocks = useMemo(
     () => visibleBlocks.filter((block) => !isPageDecorationBlockType(block.type)).map((block) => {
@@ -474,6 +489,7 @@ function BlockViewer({
   const heightMapRef = useRef<Record<string, number>>({});
   const itemResizeObserverRef = useRef<ResizeObserver | null>(null);
   const windowRafRef = useRef(0);
+  const selectionChangeRafRef = useRef(0);
   const visibleBlocksIdentityRef = useRef(visibleBlocks);
   const documentKeyRef = useRef(mineruPath);
   const lastScrolledRequestRef = useRef<string | null>(null);
@@ -718,6 +734,7 @@ function BlockViewer({
   const bilingualReading = translationDisplayMode === 'bilingual';
   const windowParamsRef = useRef({
     visibleBlocks,
+    visibleBlockIndexById,
     blockOverrides,
     contentScale,
     compactMode,
@@ -725,6 +742,7 @@ function BlockViewer({
   });
   windowParamsRef.current = {
     visibleBlocks,
+    visibleBlockIndexById,
     blockOverrides,
     contentScale,
     compactMode,
@@ -914,7 +932,7 @@ function BlockViewer({
           continue;
         }
 
-        const index = items.findIndex((block) => block.blockId === blockId);
+        const index = windowParamsRef.current.visibleBlockIndexById.get(blockId) ?? -1;
 
         if (index < 0) {
           continue;
@@ -1302,7 +1320,7 @@ function BlockViewer({
     workspaceId,
   ]);
 
-  const emitSelectedText = () => {
+  const emitSelectedText = useCallback(() => {
     if (!onTextSelect || selectionStateRef.current.multiSelectMode) {
       return;
     }
@@ -1310,7 +1328,10 @@ function BlockViewer({
     window.requestAnimationFrame(() => {
       if (selectionStateRef.current.multiSelectMode) return;
       const selection = getScopedSelectionPayload(
-        contentRef.current, blockRefs.current, windowParamsRef.current.visibleBlocks,
+        contentRef.current,
+        blockRefs.current,
+        windowParamsRef.current.visibleBlocks,
+        windowParamsRef.current.visibleBlockIndexById,
       );
 
       if (!selection) {
@@ -1334,16 +1355,16 @@ function BlockViewer({
       };
       onTextSelect(selection);
     });
-  };
+  }, [onTextSelect]);
 
-  const clearSelectionCommitTimer = () => {
+  const clearSelectionCommitTimer = useCallback(() => {
     if (selectionCommitTimerRef.current !== null) {
       window.clearTimeout(selectionCommitTimerRef.current);
       selectionCommitTimerRef.current = null;
     }
-  };
+  }, []);
 
-  const scheduleSelectionCommit = (delay = 48) => {
+  const scheduleSelectionCommit = useCallback((delay = 48) => {
     if (!active || !onTextSelect) {
       return;
     }
@@ -1353,7 +1374,7 @@ function BlockViewer({
       selectionCommitTimerRef.current = null;
       emitSelectedText();
     }, delay);
-  };
+  }, [active, clearSelectionCommitTimer, emitSelectedText, onTextSelect]);
 
   useLayoutEffect(() => {
     if (!active || !activeBlockId) {
@@ -1489,33 +1510,20 @@ function BlockViewer({
 
       const blockId = blockElement.dataset.blockId;
       const index = blockId
-        ? windowParamsRef.current.visibleBlocks.findIndex((block) => block.blockId === blockId)
-        : -1;
+        ? windowParamsRef.current.visibleBlockIndexById.get(blockId)
+        : undefined;
 
-      return index >= 0 ? index : null;
+      return index !== undefined ? index : null;
     };
 
-    const handleSelectionStart = (event: MouseEvent | PointerEvent) => {
-      const selectionInside = isEventInsideContainer(event);
-      selectionStartedInsideRef.current = selectionInside;
-
-      if (!selectionInside) {
-        return;
+    const cancelSelectionChangeFrame = () => {
+      if (selectionChangeRafRef.current) {
+        window.cancelAnimationFrame(selectionChangeRafRef.current);
+        selectionChangeRafRef.current = 0;
       }
-
-      isPointerSelectingRef.current = true;
-      spanCappedToastShownRef.current = false;
-      activeSelectionBlockRangeRef.current = null;
-      selectionAnchorBlockIndexRef.current = getBlockIndexForTarget(event.target);
     };
 
-    const handleMouseSelectionCommit = (event: MouseEvent) => {
-      const shouldReadSelection =
-        selectionStartedInsideRef.current || isEventInsideContainer(event);
-
-      selectionStartedInsideRef.current = false;
-      isPointerSelectingRef.current = false;
-
+    const clearPinnedSelectionIfCollapsed = () => {
       const selection = window.getSelection();
       const hasActiveSelectionInside = Boolean(
         selection
@@ -1524,15 +1532,63 @@ function BlockViewer({
         && selectionBelongsToContainer(contentRef.current),
       );
 
-      if (shouldReadSelection) {
-        scheduleSelectionCommit();
-      }
-
-      if (!hasActiveSelectionInside) {
+      if (
+        !hasActiveSelectionInside
+        && (selectionAnchorBlockIndexRef.current !== null
+          || activeSelectionBlockRangeRef.current !== null)
+      ) {
         selectionAnchorBlockIndexRef.current = null;
         activeSelectionBlockRangeRef.current = null;
         scheduleListWindowUpdate();
       }
+    };
+
+    const handleSelectionStart = (event: MouseEvent | PointerEvent) => {
+      if (typeof event.button === 'number' && event.button !== 0) {
+        return;
+      }
+      if (event.type === 'mousedown' && isPointerSelectingRef.current) {
+        return;
+      }
+
+      const selectionInside = isEventInsideContainer(event);
+      selectionStartedInsideRef.current = selectionInside;
+
+      if (!selectionInside) {
+        return;
+      }
+
+      cancelSelectionChangeFrame();
+      isPointerSelectingRef.current = true;
+      spanCappedToastShownRef.current = false;
+      activeSelectionBlockRangeRef.current = null;
+      selectionAnchorBlockIndexRef.current = getBlockIndexForTarget(event.target);
+    };
+
+    const handlePointerSelectionCommit = (event: MouseEvent | PointerEvent) => {
+      const wasSelecting = isPointerSelectingRef.current;
+      const shouldReadSelection =
+        selectionStartedInsideRef.current || wasSelecting || isEventInsideContainer(event);
+
+      selectionStartedInsideRef.current = false;
+      isPointerSelectingRef.current = false;
+
+      if (shouldReadSelection) {
+        scheduleSelectionCommit();
+      }
+
+      clearPinnedSelectionIfCollapsed();
+    };
+
+    const handleSelectionInterrupt = () => {
+      if (!isPointerSelectingRef.current && !selectionStartedInsideRef.current) {
+        return;
+      }
+
+      cancelSelectionChangeFrame();
+      selectionStartedInsideRef.current = false;
+      isPointerSelectingRef.current = false;
+      clearPinnedSelectionIfCollapsed();
     };
 
     const handleKeyboardSelectionCommit = (event: KeyboardEvent) => {
@@ -1543,7 +1599,7 @@ function BlockViewer({
       scheduleSelectionCommit();
     };
 
-    const handleSelectionChange = () => {
+    const processSelectionChange = () => {
       const container = contentRef.current;
       const selection = window.getSelection();
       const activeSelectionInside = Boolean(
@@ -1557,35 +1613,44 @@ function BlockViewer({
 
       if (activeSelectionInside && container && selection) {
         const selectedBlockIds = collectSelectedBlockIds(selection.getRangeAt(0), container);
-        const indexes = selectedBlockIds.flatMap((blockId) => {
-          const index = windowParamsRef.current.visibleBlocks
-            .findIndex((block) => block.blockId === blockId);
-          return index >= 0 ? [index] : [];
-        });
+        const indexById = windowParamsRef.current.visibleBlockIndexById;
+        let minIndex = Infinity;
+        let maxIndex = -1;
 
-        if (selectionAnchorBlockIndexRef.current !== null) {
-          indexes.push(selectionAnchorBlockIndexRef.current);
+        for (const blockId of selectedBlockIds) {
+          const index = indexById.get(blockId);
+          if (index !== undefined) {
+            if (index < minIndex) minIndex = index;
+            if (index > maxIndex) maxIndex = index;
+          }
         }
 
-        if (indexes.length) {
-          const nextRange = {
-            minIndex: Math.min(...indexes),
-            maxIndex: Math.max(...indexes),
-          };
+        if (isPointerSelectingRef.current && selectionAnchorBlockIndexRef.current !== null) {
+          const anchorIndex = selectionAnchorBlockIndexRef.current;
+          if (anchorIndex < minIndex) minIndex = anchorIndex;
+          if (anchorIndex > maxIndex) maxIndex = anchorIndex;
+        }
+
+        if (maxIndex >= 0 && minIndex <= maxIndex) {
           const currentRange = activeSelectionBlockRangeRef.current;
-          activeSelectionBlockRangeRef.current = currentRange
-            ? {
-                minIndex: Math.min(currentRange.minIndex, nextRange.minIndex),
-                maxIndex: Math.max(currentRange.maxIndex, nextRange.maxIndex),
-              }
-            : nextRange;
-          scheduleListWindowUpdate();
+          if (
+            !currentRange
+            || currentRange.minIndex !== minIndex
+            || currentRange.maxIndex !== maxIndex
+          ) {
+            activeSelectionBlockRangeRef.current = { minIndex, maxIndex };
+            scheduleListWindowUpdate();
+          }
         }
 
         return;
       }
 
       if (isPointerSelectingRef.current) {
+        if (selection?.isCollapsed && activeSelectionBlockRangeRef.current !== null) {
+          activeSelectionBlockRangeRef.current = null;
+          scheduleListWindowUpdate();
+        }
         return;
       }
 
@@ -1599,25 +1664,43 @@ function BlockViewer({
       }
     };
 
+    const handleSelectionChange = () => {
+      if (selectionChangeRafRef.current) {
+        return;
+      }
+      selectionChangeRafRef.current = window.requestAnimationFrame(() => {
+        selectionChangeRafRef.current = 0;
+        processSelectionChange();
+      });
+    };
+
     document.addEventListener('pointerdown', handleSelectionStart);
     document.addEventListener('mousedown', handleSelectionStart);
-    document.addEventListener('mouseup', handleMouseSelectionCommit);
+    document.addEventListener('pointerup', handlePointerSelectionCommit);
+    document.addEventListener('mouseup', handlePointerSelectionCommit);
+    document.addEventListener('pointercancel', handleSelectionInterrupt);
     document.addEventListener('keyup', handleKeyboardSelectionCommit);
     document.addEventListener('selectionchange', handleSelectionChange);
+    window.addEventListener('blur', handleSelectionInterrupt);
 
     return () => {
       clearSelectionCommitTimer();
+      cancelSelectionChangeFrame();
       selectionAnchorBlockIndexRef.current = null;
       activeSelectionBlockRangeRef.current = null;
       isPointerSelectingRef.current = false;
+      selectionStartedInsideRef.current = false;
       spanCappedToastShownRef.current = false;
       document.removeEventListener('pointerdown', handleSelectionStart);
       document.removeEventListener('mousedown', handleSelectionStart);
-      document.removeEventListener('mouseup', handleMouseSelectionCommit);
+      document.removeEventListener('pointerup', handlePointerSelectionCommit);
+      document.removeEventListener('mouseup', handlePointerSelectionCommit);
+      document.removeEventListener('pointercancel', handleSelectionInterrupt);
       document.removeEventListener('keyup', handleKeyboardSelectionCommit);
       document.removeEventListener('selectionchange', handleSelectionChange);
+      window.removeEventListener('blur', handleSelectionInterrupt);
     };
-  }, [active, onTextSelect, scheduleListWindowUpdate]);
+  }, [active, clearSelectionCommitTimer, onTextSelect, scheduleListWindowUpdate, scheduleSelectionCommit]);
 
   if (visibleBlocks.length === 0) {
     return (
@@ -1732,7 +1815,11 @@ function BlockViewer({
               >
                 <Pencil className="h-3.5 w-3.5" strokeWidth={1.9} />
                 {l(`识别结果 ${editCount}`, `Edits ${editCount}`)}
-                {staleCount > 0 ? <span className="text-[var(--pq-text-faint)]">· {staleCount} 失效</span> : null}
+                {staleCount > 0 ? (
+                  <span className="text-[var(--pq-text-faint)]">
+                    {l(`· ${staleCount} 失效`, `· ${staleCount} stale`)}
+                  </span>
+                ) : null}
               </button>
             ) : null}
 

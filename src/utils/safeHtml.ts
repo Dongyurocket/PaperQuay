@@ -386,3 +386,102 @@ export function sanitizeAndRenderMineruTableHtml(rawHtml: string): string {
   }
   return renderMathInSanitizedTableHtml(sanitized);
 }
+
+const SANDBOX_FORBIDDEN_WITH_SUBTREE = new Set([
+  'script',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'noscript',
+  'template',
+  'foreignobject',
+]);
+
+const SANDBOX_FORBIDDEN_VOID_OR_HEAD = new Set([
+  'meta',
+  'base',
+  'link',
+]);
+
+const URL_ATTR_NAMES = new Set([
+  'href',
+  'src',
+  'xlink:href',
+  'action',
+  'formaction',
+  'poster',
+  'background',
+]);
+
+function isUnsafeAnswerUrl(rawValue: string): boolean {
+  let compact = '';
+  for (let i = 0; i < rawValue.length; i += 1) {
+    if (rawValue.charCodeAt(i) > 0x20) {
+      compact += rawValue[i].toLowerCase();
+    }
+  }
+  return (
+    compact.startsWith('javascript:') ||
+    compact.startsWith('vbscript:') ||
+    compact.startsWith('data:text/html') ||
+    compact.startsWith('data:application/xhtml')
+  );
+}
+
+function sanitizeAnswerTree(root: Element): void {
+  for (const child of Array.from(root.childNodes)) {
+    if (child.nodeType === 8) {
+      child.parentNode?.removeChild(child);
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const el = child as Element;
+    const tag = el.tagName.toLowerCase();
+    if (SANDBOX_FORBIDDEN_WITH_SUBTREE.has(tag) || SANDBOX_FORBIDDEN_VOID_OR_HEAD.has(tag)) {
+      el.remove();
+      continue;
+    }
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on') || name === 'srcdoc') {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (URL_ATTR_NAMES.has(name) && isUnsafeAnswerUrl(attr.value)) {
+        el.removeAttribute(attr.name);
+      }
+    }
+    sanitizeAnswerTree(el);
+  }
+}
+
+/**
+ * A7：对沙箱 iframe 内的 LLM HTML 回答做纵深净化，剔除 `<meta http-equiv="refresh">`、
+ * `<base>`、`<script>`、`<iframe>`、`<object>`、`<embed>`、`<link>`、内联事件属性与
+ * `javascript:`/`data:text/html` URL，同时保留排版 HTML、内联样式、KaTeX/MathML、SVG 与引用徽标。
+ */
+export function sanitizeHtmlAnswerFragment(rawHtml: string): string {
+  if (!rawHtml || !rawHtml.trim()) {
+    return '';
+  }
+
+  if (typeof DOMParser !== 'undefined') {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(`<!doctype html><html><body>${rawHtml}</body></html>`, 'text/html');
+    sanitizeAnswerTree(doc.body);
+    return doc.body.innerHTML;
+  }
+
+  // 无 DOMParser 环境（如 Node 单测）下的保守静态净化回退
+  return rawHtml
+    .replace(/<(script|iframe|frame|frameset|object|embed|applet|noscript|template|foreignobject)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<\/?(meta|base|link|script|iframe|frame|frameset|object|embed|applet|template|foreignobject)\b[^>]*\/?>/gi, '')
+    .replace(/\s+(?:on[a-z]+|srcdoc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(
+      /\s+(?:href|src|xlink:href|action|formaction|poster|background)\s*=\s*(?:"\s*(?:javascript|vbscript|data:\s*(?:text\/html|application\/xhtml))[^"]*"|'\s*(?:javascript|vbscript|data:\s*(?:text\/html|application\/xhtml))[^']*'|(?:\s*(?:javascript|vbscript|data:\s*(?:text\/html|application\/xhtml))[^\s>]*))/gi,
+      '',
+    );
+}

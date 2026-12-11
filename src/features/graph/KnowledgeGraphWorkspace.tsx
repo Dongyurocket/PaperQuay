@@ -7,7 +7,9 @@ import {
   GitBranch,
   Link2,
   Loader2,
+  X,
 } from 'lucide-react';
+import { Menu, type MenuEntry } from '../../ui/menu';
 import {
   consumePendingGraphFocus,
   emitOpenGlobalQaSession,
@@ -33,6 +35,10 @@ import {
   listenLibraryReferenceProgress,
 } from '../../services/library';
 import { RAG_INDEX_STATUS_UPDATED_EVENT } from '../../services/ragIndexStatus.ts';
+import {
+  EXTERNAL_LIBRARY_WRITE_EVENT,
+  EXTERNAL_NOTES_WRITE_EVENT,
+} from '../../services/externalWrite';
 import {
   LIBRARY_READING_UPDATED_EVENT,
   NATIVE_PAPER_UPDATED_EVENT,
@@ -1363,9 +1369,23 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   const saveEdgeEdit = useCallback(async () => {
     if (!selectedEdge || !edgeEdit || selectedEdge.type !== 'custom_relation') return;
+    const nextLabel = edgeEdit.label.trim();
+    const nextDescription = edgeEdit.description.trim();
+    const nextWeight = Number(edgeEdit.weight);
+    const prevLabel = (selectedEdge.label ?? '').trim();
+    const prevDescription = (selectedEdge.description ?? '').trim();
+    const prevWeight = Number(selectedEdge.weight) || 0.58;
+    if (!nextLabel) return;
     setEdgeEdit((current) => (current ? { ...current, working: true } : current));
     setError('');
     try {
+      if (
+        nextLabel === prevLabel
+        && nextDescription === prevDescription
+        && Math.abs(nextWeight - prevWeight) < 1e-6
+      ) {
+        return;
+      }
       const updated = await updateKnowledgeGraphRelation(selectedEdge.id, {
         label: edgeEdit.label,
         description: edgeEdit.description,
@@ -1379,11 +1399,13 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       void invalidateKnowledgeGraphCache();
     } catch (updateError) {
       setError(updateError instanceof Error ? updateError.message : String(updateError));
+    } finally {
       setEdgeEdit((current) => (current ? { ...current, working: false } : current));
     }
   }, [edgeEdit, selectedEdge]);
 
   const startQuickRelation = useCallback((node: KnowledgeGraphNode) => {
+    if ((node.type !== 'paper' && node.type !== 'note') || node.isAggregatedCluster) return;
     setQuickRelationSourceNode(node);
     setRelationSourceNode(node);
     setSelectedNode(node);
@@ -1461,7 +1483,12 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     },
     onNodeContextMenu: (node, position) => {
       selectGraphNode(node);
-      setContextMenu({ x: position.x, y: position.y, node });
+      const rect = containerRef.current?.getBoundingClientRect();
+      setContextMenu({
+        x: (rect?.left ?? 0) + position.x,
+        y: (rect?.top ?? 0) + position.y,
+        node,
+      });
     },
     onHover: (payload) => {
       setHover(payload);
@@ -1506,6 +1533,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     onQuickRelationTarget: (node) => {
       const source = quickRelationSourceRef.current;
       if (!source || source.id === node.id) return false;
+      if ((node.type !== 'paper' && node.type !== 'note') || node.isAggregatedCluster) return false;
       void createRelation(source, node).then(() => setQuickRelationSourceNode(null));
       return true;
     },
@@ -1599,18 +1627,21 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     wasWorkspaceActiveRef.current = workspaceActive;
   }, [refreshGraph, workspaceActive]);
 
-  // 文献/笔记/RAG 变更后防抖刷新；位置由增量渲染保留。
+  // 文献/笔记/RAG 及外部 MCP 变更后失效客户端缓存并按活跃态防抖刷新；位置由增量渲染保留。
   useEffect(() => {
-    if (!workspaceActive) return undefined;
     const events = [
       NOTE_CHANGED_EVENT,
       NATIVE_PAPER_UPDATED_EVENT,
       LIBRARY_READING_UPDATED_EVENT,
       RAG_INDEX_STATUS_UPDATED_EVENT,
+      EXTERNAL_LIBRARY_WRITE_EVENT,
+      EXTERNAL_NOTES_WRITE_EVENT,
       'paperquay:native-summary-updated',
       'paperquay:native-mineru-status-updated',
     ];
     const schedule = () => {
+      invalidateKnowledgeGraphCache();
+      if (!workspaceActive) return;
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = window.setTimeout(() => {
         refreshTimerRef.current = null;
@@ -1627,7 +1658,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     };
   }, [refreshGraph, workspaceActive]);
 
-  // 文献库/阅读器/笔记“在图中查看”：切换视角并聚焦到指定节点。
+  // 文献库/阅读器/笔记“在图中查看”：切换视角并聚焦到指定节点，同时清除可能遮挡目标节点的筛选与搜索。
   useEffect(() => {
     const applyFocus = (detail: OpenGraphFocusEventDetail | null) => {
       if (!detail) return;
@@ -1636,6 +1667,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         || (detail.noteId ? `note:${detail.noteId}` : '');
       if (!nodeId) return;
       const isNote = nodeId.startsWith('note:');
+      setSearch('');
+      setDebouncedSearch('');
+      setFacets({ ...DEFAULT_GRAPH_FACETS });
+      setActiveNoteHealthCategory(null);
       setPerspective(isNote ? 'note' : 'paper');
       setEnabledNodeTypes(perspectiveNodeTypes(isNote ? 'note' : 'paper'));
       setEnabledEdgeTypes(perspectiveEdgeTypes(isNote ? 'note' : 'paper'));
@@ -1692,6 +1727,57 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         .includes(normalizedRelationTargetSearch);
     })
     .slice(0, 50);
+
+  const contextMenuEntries = useMemo<MenuEntry[]>(() => {
+    if (!contextMenu) return [];
+    const node = contextMenu.node;
+    const canOpen = node.type === 'paper' || node.type === 'note';
+    const isVirtualCluster = Boolean(node.isAggregatedCluster || node.id.startsWith('cluster:'));
+    const canCreateCustomRelation = (node.type === 'paper' || node.type === 'note') && !isVirtualCluster;
+    return [
+      {
+        id: 'graph-node-open',
+        label: l('打开', 'Open'),
+        icon: <FileText className="h-3.5 w-3.5" strokeWidth={1.8} />,
+        disabled: !canOpen,
+        hint: !canOpen ? l('仅文献/笔记可打开', 'Papers & notes only') : undefined,
+        onSelect: () => {
+          void openGraphNode(node).catch(console.error);
+        },
+      },
+      {
+        id: 'graph-node-local',
+        label: l('设为局部中心', 'Use as local center'),
+        icon: <Crosshair className="h-3.5 w-3.5" strokeWidth={1.8} />,
+        disabled: isVirtualCluster,
+        onSelect: () => {
+          focusLocalNode(node);
+        },
+      },
+      { type: 'separator', id: 'graph-node-relation-separator' },
+      {
+        id: 'graph-node-quick-relation',
+        label: l('从此节点添加连接', 'Add relation from here'),
+        icon: <Link2 className="h-3.5 w-3.5" strokeWidth={1.8} />,
+        disabled: !canCreateCustomRelation,
+        hint: !canCreateCustomRelation ? l('仅文献/笔记支持自定义关系', 'Papers & notes only') : undefined,
+        onSelect: () => {
+          startQuickRelation(node);
+        },
+      },
+      {
+        id: 'graph-node-relation-source',
+        label: l('设为关系起点', 'Set relation source'),
+        icon: <GitBranch className="h-3.5 w-3.5" strokeWidth={1.8} />,
+        disabled: !canCreateCustomRelation,
+        hint: !canCreateCustomRelation ? l('仅文献/笔记支持自定义关系', 'Papers & notes only') : undefined,
+        onSelect: () => {
+          setRelationSourceNode(node);
+          setCollapsedPanels((current) => ({ ...current, customRelations: false }));
+        },
+      },
+    ];
+  }, [contextMenu, focusLocalNode, l, openGraphNode, startQuickRelation]);
 
   const nodeCount = displaySnapshot?.nodes.length ?? 0;
   const edgeCount = displaySnapshot?.edges.length ?? 0;
@@ -1768,7 +1854,11 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         onRelationDescriptionChange={setRelationDescription}
         relationWorking={relationWorking}
         selectedNode={selectedNode}
-        onUseSelectedAsSource={() => selectedNode && setRelationSourceNode(selectedNode)}
+        onUseSelectedAsSource={() => {
+          if (selectedNode && (selectedNode.type === 'paper' || selectedNode.type === 'note') && !selectedNode.isAggregatedCluster) {
+            setRelationSourceNode(selectedNode);
+          }
+        }}
         onChooseRelationTarget={(node) => {
           selectGraphNode(node);
           if (relationSourceNode && relationSourceNode.id !== node.id) setRelationTargetNode(node);
@@ -1842,75 +1932,74 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           onToggleEdgeType={toggleEdgeType}
         />
 
-        {quickRelationSourceNode ? (
-          <div className="absolute left-4 top-4 flex items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-accent-border)] bg-[var(--pq-surface)] px-3 py-2 text-xs text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]">
-            <Link2 className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.8} />
-            <span className="max-w-[360px] truncate">
-              {l(`已选择起点：${displayNodeLabel(quickRelationSourceNode)}。点击另一个节点添加连接。`, `Source: ${displayNodeLabel(quickRelationSourceNode)}. Click another node to add a relation.`)}
-            </span>
-            <button
-              type="button"
-              onClick={cancelQuickRelation}
-              className="ml-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)]"
-            >
-              {l('取消', 'Cancel')}
-            </button>
+        {(error || actionNotice || quickRelationSourceNode) ? (
+          <div
+            data-graph-banner-stack
+            className="pointer-events-none absolute left-4 top-4 z-20 flex max-w-md flex-col gap-2"
+          >
+            {error ? (
+              <div
+                role="alert"
+                className="pointer-events-auto flex items-start gap-2 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-danger)] shadow-[var(--pq-shadow-float)]"
+              >
+                <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                <span className="min-w-0 flex-1">{error}</span>
+                <button
+                  type="button"
+                  onClick={() => setError('')}
+                  aria-label={l('关闭错误提示', 'Dismiss error')}
+                  title={l('关闭', 'Dismiss')}
+                  className="rounded p-0.5 text-[var(--pq-danger)] hover:bg-[color-mix(in_srgb,var(--pq-danger)_14%,transparent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+
+            {actionNotice && !error ? (
+              <div
+                role="status"
+                className="pointer-events-auto flex items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-3 py-2 text-xs text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]"
+              >
+                <span className="min-w-0 flex-1">{actionNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setActionNotice('')}
+                  aria-label={l('关闭提示', 'Dismiss notice')}
+                  className="rounded px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+                >
+                  {l('关闭', 'Dismiss')}
+                </button>
+              </div>
+            ) : null}
+
+            {quickRelationSourceNode ? (
+              <div className="pointer-events-auto flex items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-accent-border)] bg-[var(--pq-surface)] px-3 py-2 text-xs text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]">
+                <Link2 className="h-4 w-4 shrink-0 text-[var(--pq-accent)]" strokeWidth={1.8} />
+                <span className="min-w-0 flex-1 truncate">
+                  {l(`已选择起点：${displayNodeLabel(quickRelationSourceNode)}。点击另一个节点添加连接。`, `Source: ${displayNodeLabel(quickRelationSourceNode)}. Click another node to add a relation.`)}
+                </span>
+                <button
+                  type="button"
+                  onClick={cancelQuickRelation}
+                  className="ml-1 shrink-0 rounded px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+                >
+                  {l('取消', 'Cancel')}
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
         {contextMenu ? (
-          <div
-            className="absolute z-20 w-44 overflow-hidden rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] py-1 text-xs shadow-[var(--pq-shadow-float)]"
-            style={{
-              left: Math.min(contextMenu.x + 8, Math.max(8, (containerRef.current?.clientWidth ?? 220) - 188)),
-              top: Math.min(contextMenu.y + 8, Math.max(8, (containerRef.current?.clientHeight ?? 220) - 180)),
-            }}
-          >
-            <button
-              type="button"
-              disabled={!(contextMenu.node.type === 'paper' || contextMenu.node.type === 'note')}
-              onClick={() => {
-                const node = contextMenu.node;
-                setContextMenu(null);
-                void openGraphNode(node).catch(console.error);
-              }}
-              className="flex h-8 w-full items-center gap-2 px-3 text-left text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)] disabled:opacity-40"
-            >
-              <FileText className="h-3.5 w-3.5" strokeWidth={1.8} />
-              {l('打开', 'Open')}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                focusLocalNode(contextMenu.node);
-                setContextMenu(null);
-              }}
-              className="flex h-8 w-full items-center gap-2 px-3 text-left text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)]"
-            >
-              <Crosshair className="h-3.5 w-3.5" strokeWidth={1.8} />
-              {l('设为局部中心', 'Use as local center')}
-            </button>
-            <button
-              type="button"
-              onClick={() => startQuickRelation(contextMenu.node)}
-              className="flex h-8 w-full items-center gap-2 px-3 text-left text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)]"
-            >
-              <Link2 className="h-3.5 w-3.5" strokeWidth={1.8} />
-              {l('从此节点添加连接', 'Add relation from here')}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setRelationSourceNode(contextMenu.node);
-                setCollapsedPanels((current) => ({ ...current, customRelations: false }));
-                setContextMenu(null);
-              }}
-              className="flex h-8 w-full items-center gap-2 px-3 text-left text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)]"
-            >
-              <GitBranch className="h-3.5 w-3.5" strokeWidth={1.8} />
-              {l('设为关系起点', 'Set relation source')}
-            </button>
-          </div>
+          <Menu
+            x={contextMenu.x}
+            y={contextMenu.y}
+            title={displayNodeLabel(contextMenu.node)}
+            entries={contextMenuEntries}
+            onClose={() => setContextMenu(null)}
+            width={236}
+          />
         ) : null}
 
         {loading ? (
@@ -1919,26 +2008,6 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
               <Loader2 className="h-4 w-4 animate-spin" />
               {l('正在构建图谱...', 'Building graph...')}
             </div>
-          </div>
-        ) : null}
-
-        {error ? (
-          <div className="absolute left-4 top-4 z-20 flex max-w-md items-start gap-2 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-danger)] shadow-[var(--pq-shadow-float)]">
-            <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{error}</span>
-          </div>
-        ) : null}
-
-        {actionNotice && !error ? (
-          <div className="absolute left-4 top-4 z-20 flex max-w-md items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-3 py-2 text-xs text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]">
-            <span className="min-w-0 flex-1">{actionNotice}</span>
-            <button
-              type="button"
-              onClick={() => setActionNotice('')}
-              className="rounded px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)]"
-            >
-              {l('关闭', 'Dismiss')}
-            </button>
           </div>
         ) : null}
 

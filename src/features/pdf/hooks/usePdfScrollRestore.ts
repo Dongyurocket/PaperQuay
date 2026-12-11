@@ -165,7 +165,7 @@ export function usePdfScrollRestore({
       pageHeight: pageHeight > 0 ? pageHeight : undefined,
       updatedAt: Date.now(),
     };
-  }, [sourceSignature]);
+  }, [containerRef, currentPageRef, sourceSignature, viewerRef]);
 
   // 页数变化只更新进度计算，不能改变布局回调身份而触发同源 PDF 重载。
   const updateLocalScrollPosition = useCallback((options?: { syncPageState?: boolean }) => {
@@ -190,7 +190,7 @@ export function usePdfScrollRestore({
     }
 
     return nextPosition;
-  }, [buildCurrentScrollPosition]);
+  }, [buildCurrentScrollPosition, currentPageRef, pageCountRef, setCurrentPage]);
 
   const emitScrollPosition = useCallback((options?: { syncPageState?: boolean }) => {
     if (!onScrollPositionChange) {
@@ -210,7 +210,7 @@ export function usePdfScrollRestore({
     }
 
     onScrollPositionChange(nextPosition);
-  }, [onScrollPositionChange, updateLocalScrollPosition]);
+  }, [onScrollPositionChange, sourceSignatureRef, updateLocalScrollPosition]);
 
   const getSavedScrollPage = useCallback((pagesCount?: number) => {
     const position = scrollPositionRef.current;
@@ -223,7 +223,7 @@ export function usePdfScrollRestore({
     const page = Math.max(1, Math.round(position.page || 1));
 
     return pagesCount && pagesCount > 0 ? Math.min(page, pagesCount) : page;
-  }, []);
+  }, [sourceSignatureRef]);
 
   const applySavedScrollPosition = useCallback((options?: { force?: boolean }) => {
     const force = Boolean(options?.force);
@@ -297,7 +297,16 @@ export function usePdfScrollRestore({
     }, 80);
 
     return true;
-  }, [getSavedScrollPage, updateLocalScrollPosition, restoredScrollKeyRef]);
+  }, [
+    containerRef,
+    currentPageRef,
+    getSavedScrollPage,
+    restoredScrollKeyRef,
+    setCurrentPage,
+    sourceSignatureRef,
+    updateLocalScrollPosition,
+    viewerRef,
+  ]);
 
   const primeSavedScrollPage = useCallback((pdfViewer: PdfJsLoose, pagesCount?: number) => {
     const page = getSavedScrollPage(pagesCount);
@@ -319,7 +328,7 @@ export function usePdfScrollRestore({
     }
 
     return page;
-  }, [getSavedScrollPage]);
+  }, [currentPageRef, getSavedScrollPage, setCurrentPage]);
 
   const restoreSavedScroll = useCallback((options?: { force?: boolean }) => {
     const force = Boolean(options?.force);
@@ -342,7 +351,7 @@ export function usePdfScrollRestore({
     }
 
     scrollRestoreSchedulerRef.current.schedule(() => applySavedScrollPosition({ force }));
-  }, [applySavedScrollPosition]);
+  }, [applySavedScrollPosition, restoredScrollKeyRef, sourceSignatureRef]);
 
   const hasPendingExternalScrollRestore = useCallback(() => {
     const pendingRestoreKey = pendingScrollRestoreKeyRef.current;
@@ -354,7 +363,7 @@ export function usePdfScrollRestore({
     }
 
     return pendingRestoreKey === buildScrollRestoreKey(position);
-  }, []);
+  }, [sourceSignatureRef]);
 
   const retrySavedScrollRestore = useCallback(() => {
     restoreSavedScroll({ force: hasPendingExternalScrollRestore() });
@@ -368,7 +377,7 @@ export function usePdfScrollRestore({
     pendingScrollRestoreKeyRef.current = '';
     lastUserScrollAtRef.current = 0;
     setOutlineCollapsedIds(loadOutlineCollapsedIds(sourceSignature));
-  }, [sourceSignature]);
+  }, [restoredScrollKeyRef, setOutlineCollapsedIds, sourceSignature, sourceSignatureRef]);
 
   useEffect(() => {
     const currentPosition = scrollPositionRef.current;
@@ -400,7 +409,7 @@ export function usePdfScrollRestore({
     if (pageCount > 0) {
       onPageChange?.(currentPage);
     }
-  }, [currentPage, onPageChange, pageCount]);
+  }, [currentPage, currentPageRef, onPageChange, pageCount]);
 
   useEffect(() => {
     if (!scrollPosition || !sourceSignature || scrollPosition.sourceKey !== sourceSignature) {
@@ -432,7 +441,7 @@ export function usePdfScrollRestore({
     externalScrollRestoreKeyRef.current = restoreKey;
     pendingScrollRestoreKeyRef.current = restoreKey;
     restoreSavedScroll({ force: true });
-  }, [restoreSavedScroll, scrollPosition, sourceSignature]);
+  }, [currentPageRef, restoreSavedScroll, restoredScrollKeyRef, scrollPosition, sourceSignature]);
 
   const scrollToPage = useCallback(
     (pageIndex: number, _behavior?: ScrollBehavior) => {
@@ -473,7 +482,7 @@ export function usePdfScrollRestore({
         window.requestAnimationFrame(syncPageHosts);
       });
     },
-    [pageHosts, smoothScroll, syncPageHosts],
+    [containerRef, currentPageRef, pageHosts, pdfViewerRef, setCurrentPage, syncPageHosts],
   );
 
   useEffect(() => {
@@ -517,7 +526,18 @@ export function usePdfScrollRestore({
     // 对照同步必须即时定位，避免平滑滚动途经中间页时反向触发另一栏。
     scrollToPage(targetIndex, 'auto');
     onPageSyncApplied?.(appliedPage, pageSyncSignal.token);
-  }, [onPageSyncApplied, pageSyncSignal, pageCount, pageHosts, pagesInitialized, scrollToPage, sourceSignature]);
+  }, [
+    currentPageRef,
+    lastPageSyncTokenRef,
+    onPageSyncApplied,
+    pageCount,
+    pageHosts,
+    pageSyncSignal,
+    pagesInitialized,
+    pdfDocumentRef,
+    scrollToPage,
+    sourceSignature,
+  ]);
 
   const scrollToReadingProgress = useCallback(
     (progressRatio: number) => {
@@ -555,7 +575,16 @@ export function usePdfScrollRestore({
         emitScrollPosition();
       }, smoothScroll ? 280 : 80);
     },
-    [emitScrollPosition, pageCount, pageHosts, scrollToPage, smoothScroll],
+    [
+      containerRef,
+      currentPageRef,
+      emitScrollPosition,
+      pageCount,
+      pageHosts,
+      scrollToPage,
+      setCurrentPage,
+      smoothScroll,
+    ],
   );
 
   const { heatmap: localReadingHeatmap, maxBinMs: maxReadingHeatmapBinMs } =
@@ -665,12 +694,17 @@ export function usePdfScrollRestore({
     },
     [
       blockById,
+      containerRef,
+      currentPageRef,
       emitScrollPosition,
       pageHosts,
       resolveOriginalPageForSources,
+      restoredScrollKeyRef,
       scrollToPage,
+      setCurrentPage,
       syncPageHosts,
       updateLocalScrollPosition,
+      viewerRef,
     ],
   );
 
@@ -743,10 +777,11 @@ export function usePdfScrollRestore({
       // so tab switching preserves the live scroll position without restoring.
     };
   }, [
+    active,
+    containerRef,
     emitScrollPosition,
     hasPendingExternalScrollRestore,
     onScrollPositionChange,
-    active,
     sourceSignature,
     updateLocalScrollPosition,
   ]);

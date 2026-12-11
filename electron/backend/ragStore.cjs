@@ -20,7 +20,9 @@ function createRagStore(appPaths, options = {}) {
   let ftsAvailable = schema.initializeFtsSchema(db, { disabled: options.disableFts === true });
   let vectorBackfillClosed = false;
 
-  indexing.cleanupOrphanStaging(db);
+  if (options.skipOrphanStagingCleanup !== true) {
+    indexing.cleanupOrphanStaging(db);
+  }
 
   function scheduleVectorBackfill() {
     const timer = setImmediate(() => {
@@ -195,7 +197,9 @@ function createRagStore(appPaths, options = {}) {
           deferVectorBackfill: options.deferVectorBackfill === true,
         }, { backfillDocumentVectors: indexing.backfillDocumentVectors });
         ftsAvailable = schema.initializeFtsSchema(db, { disabled: options.disableFts === true });
-        indexing.cleanupOrphanStaging(db);
+        if (options.skipOrphanStagingCleanup !== true) {
+          indexing.cleanupOrphanStaging(db);
+        }
         if (!schema.readStoreMeta(db, schema.VECTOR_BACKFILL_META_KEY) && options.deferVectorBackfill !== true) {
           scheduleVectorBackfill();
         }

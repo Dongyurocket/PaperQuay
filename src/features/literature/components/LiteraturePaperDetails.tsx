@@ -12,6 +12,7 @@ import type {
 import type { PdfReadingHeatmap } from '../../../types/reader';
 import { loadPaperHistory, PAPER_READING_HEATMAP_UPDATED_EVENT } from '../../../utils/paperHistory';
 import { copyTextToClipboard } from '../../../utils/clipboard';
+import { isImeComposing } from '../../../utils/ime';
 import { paperToBibtexEntry } from '../../../utils/bibtex';
 import { formatBibliographyEntry } from '../../notes/bibliography';
 import { normalizeOrcid } from '../metadataValidation';
@@ -165,7 +166,7 @@ function InlineEditor({
       <label className="min-w-0">
         <span className="sr-only">{label}</span>
         <input autoFocus value={draftValue} aria-invalid={Boolean(error)} onChange={(event) => onChange(event.target.value)} onKeyDown={(event) => {
-          if (event.key === 'Enter') { event.preventDefault(); onCommit(); }
+          if (event.key === 'Enter' && !isImeComposing(event)) { event.preventDefault(); onCommit(); }
           if (event.key === 'Escape') { event.preventDefault(); onCancel(); }
         }} className="pq-input h-8 w-full px-2 text-sm" />
         {error ? <span className="mt-1 block text-xs text-[var(--pq-danger)]">{error}</span> : null}
@@ -279,16 +280,23 @@ export default function LiteraturePaperDetails({
     setReadingHeatmap(selectedPaper ? getLatestHeatmap(selectedPaper.id) : null);
   }, [selectedPaper]);
 
+  const currentPaperId = paper?.id ?? null;
+  const currentPaperAiSummary = paper?.aiSummary ?? '';
+  const currentPaperKeywords = paper?.keywords;
+
   useEffect(() => {
-    const handleHeatmap = () => { if (paper) setReadingHeatmap(getLatestHeatmap(paper.id)); };
+    const handleHeatmap = () => { if (currentPaperId) setReadingHeatmap(getLatestHeatmap(currentPaperId)); };
     window.addEventListener(PAPER_READING_HEATMAP_UPDATED_EVENT, handleHeatmap);
     return () => window.removeEventListener(PAPER_READING_HEATMAP_UPDATED_EVENT, handleHeatmap);
-  }, [paper?.id]);
+  }, [currentPaperId]);
 
   const toggleSection = (key: PaperDetailsSectionKey) => setSections((current) => ({ ...current, [key]: !current[key] }));
   const translatedPdf = paper ? paperTranslatedPdfAttachment(paper, storageDir) : null;
   const fileLocationEntries = usePaperFileLocationMenu({ paper, storageDir, mineruCacheDir, autoLoadSiblingJson, l });
-  const overviewSections = useMemo(() => paper ? parsePaperOverviewForDisplay(paper.aiSummary ?? '', l, paper.keywords ?? []) : [], [l, paper?.aiSummary, paper?.keywords]);
+  const overviewSections = useMemo(
+    () => (currentPaperId ? parsePaperOverviewForDisplay(currentPaperAiSummary, l, currentPaperKeywords ?? []) : []),
+    [currentPaperAiSummary, currentPaperId, currentPaperKeywords, l],
+  );
   const titleDisplay = paper ? resolvePaperTitleDisplay(paper, titleDisplayMode) : null;
 
   const closeEdit = () => {
@@ -407,6 +415,11 @@ export default function LiteraturePaperDetails({
     }
   };
 
+  const closeEditRef = useRef(closeEdit);
+  closeEditRef.current = closeEdit;
+  const saveRequestRef = useRef(saveRequest);
+  saveRequestRef.current = saveRequest;
+
   useEffect(() => {
     if (!editing || !paper || !draft) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -420,12 +433,12 @@ export default function LiteraturePaperDetails({
           const errors = validatePaperDraft(draft);
           setDraftErrors(errors);
           if (Object.keys(errors).length === 0) {
-            void saveRequest(buildPaperDraftUpdateRequest(paper, draft), draft.categories).catch(() => {});
+            void saveRequestRef.current(buildPaperDraftUpdateRequest(paper, draft), draft.categories).catch(() => {});
           }
         }
       } else if (event.key === 'Escape' && !recognitionOpen && !languageDialogOpen && !switchDialogOpen) {
         event.preventDefault();
-        closeEdit();
+        closeEditRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -559,6 +572,7 @@ export default function LiteraturePaperDetails({
             onTranslatePaper={onTranslatePaper}
             onGenerateSummary={onGenerateSummary}
             onSetRagMembership={onSetRagMembership}
+            onRequestExcludeRag={onSetRagMembership ? () => setExcludeConfirmOpen(true) : undefined}
             onIndexPaperRag={onIndexPaperRag}
             onGenerateTranslatedPdf={onGenerateTranslatedPdf}
             onAttachTranslatedPdf={onAttachTranslatedPdf}

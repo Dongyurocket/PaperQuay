@@ -236,6 +236,7 @@ function toProgressAdapter(onProgress, totalBytes, entries) {
   };
 }
 
+/** @param {any} context @param {{ destinationPath?: string; password?: string; options?: Record<string, any>; rendererState?: Record<string, any>; signal?: AbortSignal; onProgress?: Function; container?: any }} [args] */
 async function runBackupExport(context, {
   destinationPath,
   password,

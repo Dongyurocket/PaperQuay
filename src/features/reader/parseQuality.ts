@@ -35,8 +35,104 @@ function collectStrings(value: unknown, output: string[]): void {
   }
 }
 
-function countMatches(text: string, expression: RegExp): number {
-  return [...text.matchAll(expression)].length;
+const UNICODE_LETTER_OR_NUMBER_CHAR = /^[\p{L}\p{N}]$/u;
+const F_DROP_PATTERN = /\b(?:diferent|diferently|diference|diferences|coeficient|coeficients|eficien(?:t|cy|cies)|efect(?:s|ive|ively|ed|ing)?|afect(?:s|ed|ing)?|suficien(?:t|tly|cy)|takeof|tradeof)\b/giu;
+
+function countCharCode(text: string, targetCode: number): number {
+  const target = String.fromCharCode(targetCode);
+  let count = 0;
+  let cursor = text.indexOf(target);
+  while (cursor >= 0) {
+    count += 1;
+    cursor = text.indexOf(target, cursor + 1);
+  }
+  return count;
+}
+
+function countCodeUnitRange(text: string, minCode: number, maxCode: number): number {
+  let count = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= minCode && code <= maxCode) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function countRegexExec(text: string, expression: RegExp): number {
+  expression.lastIndex = 0;
+  let count = 0;
+  try {
+    while (expression.exec(text) !== null) {
+      count += 1;
+    }
+  } finally {
+    expression.lastIndex = 0;
+  }
+  return count;
+}
+
+function scanScriptAndExoticCmapCounts(text: string): {
+  letterCount: number;
+  latinCjkCount: number;
+  exoticCmapCount: number;
+} {
+  let letterCount = 0;
+  let latinCjkCount = 0;
+  let exoticRawCount = 0;
+
+  for (let index = 0; index < text.length;) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) {
+      if ((code >= 0x41 && code <= 0x5A) || (code >= 0x61 && code <= 0x7A)) {
+        letterCount += 1;
+        latinCjkCount += 1;
+      } else if (code >= 0x30 && code <= 0x39) {
+        letterCount += 1;
+      }
+      index += 1;
+      continue;
+    }
+
+    if (code >= 0x4E00 && code <= 0x9FFF) {
+      letterCount += 1;
+      latinCjkCount += 1;
+      index += 1;
+      continue;
+    }
+
+    const isExotic = (code >= 0x0900 && code <= 0x0DFF) || (code >= 0x1200 && code <= 0x137F);
+    if (isExotic) {
+      exoticRawCount += 1;
+    }
+
+    const point = text.codePointAt(index)!;
+    const width = point > 0xFFFF ? 2 : 1;
+    const char = width === 2 ? text.slice(index, index + 2) : text[index];
+    if (UNICODE_LETTER_OR_NUMBER_CHAR.test(char)) {
+      letterCount += 1;
+    }
+    index += width;
+  }
+
+  return {
+    letterCount,
+    latinCjkCount,
+    exoticCmapCount: letterCount > 0 && latinCjkCount / letterCount >= 0.7 ? exoticRawCount : 0,
+  };
+}
+
+function extractNonDecorationBlockTexts(pages: MineruPage[]): string[] {
+  const output: string[] = [];
+  for (const page of pages) {
+    for (const block of page) {
+      if (!isPageDecorationBlockType(block.type)) {
+        output.push(getBlockText(block));
+      }
+    }
+  }
+  return output;
 }
 
 function getBlockText(block: MineruPage[number]): string {
@@ -98,39 +194,61 @@ export function assessMineruParseQuality(
   options: MineruParseQualityOptions = {},
 ): MineruParseQualitySummary {
   const currentPages = Array.isArray(pages) ? pages : [];
-  const rawPages = Array.isArray(options.rawPages) ? options.rawPages : currentPages;
-  const getTexts = (source: MineruPage[]) => source.flatMap((page) => page
-    .filter((block) => !isPageDecorationBlockType(block.type))
-    .map(getBlockText));
-  const rawTexts = getTexts(rawPages);
-  const remainingTexts = getTexts(currentPages);
-  const rawText = rawTexts.join('\n');
+  const hasSeparateRawPages = Array.isArray(options.rawPages) && options.rawPages !== currentPages;
+  const remainingTexts = extractNonDecorationBlockTexts(currentPages);
   const remainingText = remainingTexts.join('\n');
-  const normalizedRemaining = normalizeDisplayTypography(remainingText);
-  const fffdRemaining = countMatches(remainingText, /\uFFFD/gu);
-  const letterCount = countMatches(remainingText, /[\p{L}\p{N}]/gu);
-  const latinCjkCount = countMatches(remainingText, /[A-Za-z\u4e00-\u9fff]/gu);
-  const exoticCmapCount = letterCount > 0 && latinCjkCount / letterCount >= 0.7
-    // eslint-disable-next-line no-misleading-character-class -- Indic combining marks are counted as independent corrupted PDF glyphs.
-    ? countMatches(remainingText, /[\u0D80-\u0DFF\u0900-\u0D7F\u1200-\u137F]/gu)
+  const rawText = hasSeparateRawPages
+    ? extractNonDecorationBlockTexts(options.rawPages!).join('\n')
+    : remainingText;
+  const sameText = rawText === remainingText;
+
+  const fffdRemaining = countCharCode(remainingText, 0xFFFD);
+  const fffdRaw = sameText ? fffdRemaining : countCharCode(rawText, 0xFFFD);
+
+  let fffdBlocks = 0;
+  for (const text of remainingTexts) {
+    if (text.includes('\uFFFD')) {
+      fffdBlocks += 1;
+    }
+  }
+
+  const remainingPuaBeforeNorm = countCodeUnitRange(remainingText, 0xE000, 0xF8FF);
+  const puaRaw = sameText ? remainingPuaBeforeNorm : countCodeUnitRange(rawText, 0xE000, 0xF8FF);
+  const rawUcs2Count = countCodeUnitRange(rawText, 0xD400, 0xD7A3);
+
+  let normalizedRemaining: string | null = null;
+  let normalizedRaw: string | null = null;
+  if (sameText) {
+    if (remainingPuaBeforeNorm > 0 || rawUcs2Count > 0) {
+      normalizedRemaining = normalizeDisplayTypography(remainingText);
+      normalizedRaw = normalizedRemaining;
+    }
+  } else {
+    if (remainingPuaBeforeNorm > 0) {
+      normalizedRemaining = normalizeDisplayTypography(remainingText);
+    }
+    if (rawUcs2Count > 0) {
+      normalizedRaw = normalizeDisplayTypography(rawText);
+    }
+  }
+
+  const puaRemaining = normalizedRemaining !== null
+    ? countCodeUnitRange(normalizedRemaining, 0xE000, 0xF8FF)
     : 0;
+  const ucs2TruncFixed = rawUcs2Count > 0 && normalizedRaw !== null
+    ? Math.max(0, rawUcs2Count - countCodeUnitRange(normalizedRaw, 0xD400, 0xD7A3))
+    : 0;
+  const { exoticCmapCount } = scanScriptAndExoticCmapCounts(remainingText);
 
   return {
-    fffdRaw: countMatches(rawText, /\uFFFD/gu),
+    fffdRaw,
     fffdRemaining,
-    fffdBlocks: remainingTexts.filter((text) => text.includes('\uFFFD')).length,
-    puaRaw: countMatches(rawText, /[\uE000-\uF8FF]/gu),
-    puaRemaining: countMatches(normalizedRemaining, /[\uE000-\uF8FF]/gu),
-    ucs2TruncFixed: Math.max(
-      0,
-      countMatches(rawText, /[\uD400-\uD7A3]/gu)
-        - countMatches(normalizeDisplayTypography(rawText), /[\uD400-\uD7A3]/gu),
-    ),
+    fffdBlocks,
+    puaRaw,
+    puaRemaining,
+    ucs2TruncFixed,
     exoticCmapCount,
-    fDropCount: countMatches(
-      remainingText,
-      /\b(?:diferent|diferently|diference|diferences|coeficient|coeficients|eficien(?:t|cy|cies)|efect(?:s|ive|ively|ed|ing)?|afect(?:s|ed|ing)?|suficien(?:t|tly|cy)|takeof|tradeof)\b/giu,
-    ),
+    fDropCount: countRegexExec(remainingText, F_DROP_PATTERN),
     katexDegradedCount: options.checkKatex
       ? countDegradedEquations(currentPages, Math.max(0, options.maxKatexBlocks ?? 500))
       : 0,

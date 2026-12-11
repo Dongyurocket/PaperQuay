@@ -265,9 +265,12 @@ export function useMetadataJobs({
     }
   };
 
+  const handleEnrichAllMetadataRef = useRef(handleEnrichAllMetadata);
+  handleEnrichAllMetadataRef.current = handleEnrichAllMetadata;
+
   useEffect(() => {
     const handleMetadataEnrichRequest = () => {
-      void handleEnrichAllMetadata();
+      void handleEnrichAllMetadataRef.current();
     };
 
     window.addEventListener(LIBRARY_METADATA_ENRICH_REQUEST_EVENT, handleMetadataEnrichRequest);
@@ -275,7 +278,7 @@ export function useMetadataJobs({
     return () => {
       window.removeEventListener(LIBRARY_METADATA_ENRICH_REQUEST_EVENT, handleMetadataEnrichRequest);
     };
-  }, [handleEnrichAllMetadata]);
+  }, []);
 
   const handleSubmitMetadataDialog = async () => {
     if (demoMode) {
@@ -589,6 +592,7 @@ export function useMetadataJobs({
       setTranslatedPdfAttachDraft(null);
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : l('附加翻译版 PDF 失败', 'Failed to attach the translated PDF'));
+      throw nextError;
     } finally { setPaperSaving(false); }
   };
 

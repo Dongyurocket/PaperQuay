@@ -656,7 +656,7 @@ test('PaperQuayKnowledgeService reports a warning for hybrid mode without embedd
 });
 
 test('PaperQuayKnowledgeService handles selective Zotero sync workflow', async () => {
-  const initSqlJs = require('sql.js');
+  const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
   const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
   const { resolveAppPaths } = require('../electron/mcp/knowledgeMcpService.cjs');
 
@@ -704,13 +704,10 @@ test('PaperQuayKnowledgeService handles selective Zotero sync workflow', async (
   store.save(library);
   store.close();
 
-  // 构建 Zotero 数据库 fixture
-  const SQL = await initSqlJs({
-    locateFile: () => require.resolve('sql.js/dist/sql-wasm.wasm'),
-  });
-  const zdb = new SQL.Database();
+  // 构建 Zotero 数据库 fixture（使用原生 node:sqlite，不依赖已移除的 sql.js）
+  const zdb = new DatabaseSync(path.join(zoteroDir, 'zotero.sqlite'));
 
-  zdb.run(`
+  zdb.exec(`
     create table itemAttachments (itemID integer, parentItemID integer, contentType text, path text);
     create table items (itemID integer primary key, key text, itemTypeID integer, dateModified text);
     create table itemTypes (itemTypeID integer primary key, typeName text);
@@ -723,39 +720,38 @@ test('PaperQuayKnowledgeService handles selective Zotero sync workflow', async (
     create table collectionItems (collectionID integer, itemID integer);
     create table deletedItems (itemID integer primary key, dateDeleted text);
   `);
-  zdb.run("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
-  zdb.run("insert into fields values (1, 'title'), (2, 'date'), (3, 'DOI')");
-  zdb.run("insert into collections values (10, 'COLL_AI', 'AI Papers', null)");
+  zdb.exec("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
+  zdb.exec("insert into fields values (1, 'title'), (2, 'date'), (3, 'DOI')");
+  zdb.exec("insert into collections values (10, 'COLL_AI', 'AI Papers', null)");
 
   // Item 1: 新文献，有本地 PDF
   const storage1 = path.join(zoteroDir, 'storage', 'ATT_1');
   mkdirSync(storage1, { recursive: true });
   writeFileSync(path.join(storage1, 'rl.pdf'), '%PDF-1.7\nSample RL Content');
-  zdb.run("insert into items values (1, 'PARENT_RL', 1, '2026-01-01')");
-  zdb.run("insert into items values (101, 'ATT_1', 2, '2026-01-01')");
-  zdb.run("insert into itemAttachments values (101, 1, 'application/pdf', 'storage:rl.pdf')");
-  zdb.run('insert into collectionItems values (10, 1)');
-  zdb.run("insert into itemDataValues values (1, 'Reinforcement Learning at Scale'), (2, '2025'), (3, '10.1000/rl-scale')");
-  zdb.run('insert into itemData values (1, 1, 1), (1, 2, 2), (1, 3, 3)');
+  zdb.exec("insert into items values (1, 'PARENT_RL', 1, '2026-01-01')");
+  zdb.exec("insert into items values (101, 'ATT_1', 2, '2026-01-01')");
+  zdb.exec("insert into itemAttachments values (101, 1, 'application/pdf', 'storage:rl.pdf')");
+  zdb.exec('insert into collectionItems values (10, 1)');
+  zdb.exec("insert into itemDataValues values (1, 'Reinforcement Learning at Scale'), (2, '2025'), (3, '10.1000/rl-scale')");
+  zdb.exec('insert into itemData values (1, 1, 1), (1, 2, 2), (1, 3, 3)');
 
   // Item 2: 重复文献 (DOI 10.1000/transformer)
   const storage2 = path.join(zoteroDir, 'storage', 'ATT_2');
   mkdirSync(storage2, { recursive: true });
   writeFileSync(path.join(storage2, 'transformer.pdf'), '%PDF-1.7\nTransformer duplicate');
-  zdb.run("insert into items values (2, 'PARENT_TRANSFORMER', 1, '2026-01-01')");
-  zdb.run("insert into items values (102, 'ATT_2', 2, '2026-01-01')");
-  zdb.run("insert into itemAttachments values (102, 2, 'application/pdf', 'storage:transformer.pdf')");
-  zdb.run('insert into collectionItems values (10, 2)');
-  zdb.run("insert into itemDataValues values (4, 'Attention Is All You Need'), (5, '10.1000/transformer')");
-  zdb.run('insert into itemData values (2, 1, 4), (2, 3, 5)');
+  zdb.exec("insert into items values (2, 'PARENT_TRANSFORMER', 1, '2026-01-01')");
+  zdb.exec("insert into items values (102, 'ATT_2', 2, '2026-01-01')");
+  zdb.exec("insert into itemAttachments values (102, 2, 'application/pdf', 'storage:transformer.pdf')");
+  zdb.exec('insert into collectionItems values (10, 2)');
+  zdb.exec("insert into itemDataValues values (4, 'Attention Is All You Need'), (5, '10.1000/transformer')");
+  zdb.exec('insert into itemData values (2, 1, 4), (2, 3, 5)');
 
   // Item 3: 缺少本地 PDF 附件
-  zdb.run("insert into items values (3, 'PARENT_NO_PDF', 1, '2026-01-01')");
-  zdb.run('insert into collectionItems values (10, 3)');
-  zdb.run("insert into itemDataValues values (6, 'Paper Without PDF')");
-  zdb.run('insert into itemData values (3, 1, 6)');
+  zdb.exec("insert into items values (3, 'PARENT_NO_PDF', 1, '2026-01-01')");
+  zdb.exec('insert into collectionItems values (10, 3)');
+  zdb.exec("insert into itemDataValues values (6, 'Paper Without PDF')");
+  zdb.exec('insert into itemData values (3, 1, 6)');
 
-  writeFileSync(path.join(zoteroDir, 'zotero.sqlite'), Buffer.from(zdb.export()));
   zdb.close();
 
   const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });

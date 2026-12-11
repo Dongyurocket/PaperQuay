@@ -32,6 +32,7 @@ let graphLayoutRequestSeq = 0;
 function getGraphLayoutClient(): GraphLayoutClient {
   if (!graphLayoutClient) {
     graphLayoutClient = createGraphLayoutClient({
+      supersedePending: true,
       runFallback: (request) => runMainThreadGraphLayout(request),
     });
   }

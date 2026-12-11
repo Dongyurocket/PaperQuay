@@ -49,18 +49,24 @@ function createZoteroCommands(context) {
       return fileCommands.select_directory({ title: 'Select Zotero data directory' }, event);
     },
 
+    /** @param {{ options?: Record<string, any> }} [args] */
     zotero_list_local_collections({ options } = {}) {
       return listLocalCollections(options ?? {});
     },
 
-    zotero_list_local_library_items({ options } = {}) {
-      return approveLocalPdfs(listLocalLibraryItems(options ?? {}));
+    /** @param {{ options?: Record<string, any> }} [args] */
+    async zotero_list_local_library_items({ options } = {}) {
+      const items = await listLocalLibraryItems(options ?? {});
+      return approveLocalPdfs(items);
     },
 
-    zotero_list_local_collection_items({ options } = {}) {
-      return approveLocalPdfs(listLocalCollectionItems(options ?? {}));
+    /** @param {{ options?: Record<string, any> }} [args] */
+    async zotero_list_local_collection_items({ options } = {}) {
+      const items = await listLocalCollectionItems(options ?? {});
+      return approveLocalPdfs(items);
     },
 
+    /** @param {{ options?: Record<string, any> }} [args] */
     zotero_list_related_notes({ options } = {}) {
       return listRelatedNotes(options ?? {});
     },

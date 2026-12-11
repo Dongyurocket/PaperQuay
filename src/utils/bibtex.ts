@@ -56,9 +56,19 @@ function authorFamilyName(author: LiteratureAuthor | undefined): string {
   return parts[parts.length - 1] ?? '';
 }
 
+function alphaKeySuffix(index: number): string {
+  let n = index;
+  let suffix = '';
+  while (n >= 0) {
+    suffix = String.fromCharCode(97 + (n % 26)) + suffix;
+    n = Math.floor(n / 26) - 1;
+  }
+  return suffix;
+}
+
 /**
  * 生成 citation key：第一作者姓 + 年份 + 标题首个实词（如 `chen2026electric`）。
- * 冲突时追加 b/c/... 后缀。
+ * 冲突时按 b/c/.../z/aa/ab... 追加字母后缀。
  */
 export function buildCitationKey(
   paper: LiteraturePaper,
@@ -74,6 +84,10 @@ export function buildCitationKey(
     base = `paper${paper.id.replace(/[^a-zA-Z0-9]/g, '')}`;
   }
 
+  return claimUniqueCitationKey(base, usedKeys);
+}
+
+function claimUniqueCitationKey(base: string, usedKeys?: Set<string>): string {
   if (!usedKeys) {
     return base;
   }
@@ -83,20 +97,15 @@ export function buildCitationKey(
     return base;
   }
 
-  const suffixes = 'bcdefghijklmnopqrstuvwxyz';
-
-  for (const suffix of suffixes) {
-    const candidate = `${base}${suffix}`;
-
-    if (!usedKeys.has(candidate)) {
-      usedKeys.add(candidate);
-      return candidate;
-    }
+  let index = 1;
+  let candidate = `${base}${alphaKeySuffix(index)}`;
+  while (usedKeys.has(candidate)) {
+    index += 1;
+    candidate = `${base}${alphaKeySuffix(index)}`;
   }
 
-  const fallback = `${base}-${paper.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6)}`;
-  usedKeys.add(fallback);
-  return fallback;
+  usedKeys.add(candidate);
+  return candidate;
 }
 
 const CONFERENCE_PATTERN =
@@ -191,7 +200,10 @@ export function paperToBibtexEntry(
 ): string {
   const dialect: BibDialect = options.dialect ?? 'bibtex';
   const entryType = inferBibtexEntryType(paper);
-  const citationKey = options.citationKey ?? paper.citationKey ?? buildCitationKey(paper, usedKeys);
+  const explicitKey = (options.citationKey ?? paper.citationKey ?? '').trim();
+  const citationKey = explicitKey
+    ? claimUniqueCitationKey(explicitKey, usedKeys)
+    : buildCitationKey(paper, usedKeys);
   const fields: Array<[string, string]> = [];
 
   fields.push(['title', escapeBibtexValue(paper.title.trim())]);

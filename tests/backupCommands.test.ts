@@ -75,7 +75,9 @@ test('backup commands expose expected selectors, estimate breakdown, status and 
 
 test('export task is mutually exclusive and cancellation aborts it through the public error mapper', async () => {
   const harness = createHarness({ backupExport: async (_context: unknown, options: { signal: AbortSignal; onProgress: (event: Record<string, unknown>) => void }) => abortableRunner(options) });
-  const exporting = harness.commands.backup_export_start({ destinationPath: path.join(tmpdir(), 'sample.pqbackup'), password: 'correct horse battery staple' }, harness.event);
+  const destinationPath = await harness.commands.backup_select_destination({}, harness.event);
+  assert.equal(destinationPath, path.join(tmpdir(), 'sample.pqbackup'));
+  const exporting = harness.commands.backup_export_start({ destinationPath, password: 'correct horse battery staple' }, harness.event);
   await new Promise((resolve) => setImmediate(resolve));
   await assert.rejects(
     harness.commands.backup_export_start({ destinationPath: path.join(tmpdir(), 'second.pqbackup'), password: 'correct horse battery staple' }, harness.event),
@@ -84,6 +86,32 @@ test('export task is mutually exclusive and cancellation aborts it through the p
   assert.deepEqual(await harness.commands.backup_export_cancel(), { cancelled: true });
   await assert.rejects(exporting, { code: 'CANCELLED', message: '操作已取消，未修改本机数据。' });
   assert.ok(harness.events.some((item) => item.event === 'paperquay://backup-progress'));
+});
+
+test('A4: backup_export_start rejects unregistered, UNC, and ADS export destinations', async () => {
+  let called = false;
+  const harness = createHarness({
+    backupExport: async () => {
+      called = true;
+      return { ok: true };
+    },
+  });
+
+  await assert.rejects(
+    harness.commands.backup_export_start({
+      destinationPath: path.join(tmpdir(), 'unselected.pqbackup'),
+      password: 'correct horse battery staple',
+    }, harness.event),
+    { code: 'UNAUTHORIZED_EXPORT_DESTINATION' },
+  );
+  await assert.rejects(
+    harness.commands.backup_export_start({
+      destinationPath: '\\\\server\\share\\evil.pqbackup',
+      password: 'correct horse battery staple',
+    }, harness.event),
+    { code: 'UNAUTHORIZED_EXPORT_DESTINATION' },
+  );
+  assert.equal(called, false);
 });
 
 test('import stage shares the cancellation command but inspection is not cancellable', async () => {

@@ -39,6 +39,7 @@ function sqliteFixture(t, options = {}) {
     libraryDatabasePath: path.join(dataDir, 'paperquay-library.sqlite'),
     ragDatabasePath: path.join(dataDir, 'paperquay-rag.sqlite'),
   };
+  /** @type {any} */
   const store = createRagStore(appPaths, options);
   const library = new DatabaseSync(appPaths.libraryDatabasePath);
   library.exec(`
@@ -65,20 +66,40 @@ function sqliteFixture(t, options = {}) {
 }
 
 function deferred() {
-  let resolve;
+  /** @type {(value?: any) => void} */
+  let resolve = () => {};
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 }
 
-test('OpenAI definitions expose five current tools and six selected/library read-only tools', async () => {
-  assert.equal(getToolDefinitions({ scopeMode: 'current' }).length, 5);
-  for (const scopeMode of ['selected', 'library']) {
-    const definitions = getToolDefinitions({ scopeMode });
-    assert.equal(definitions.length, 6);
-    assert.ok(definitions.every((definition) => definition.type === 'function' && definition.function.parameters.additionalProperties === false));
-    assert.ok(definitions.some((definition) => definition.function.name === 'list_scope_papers'));
-  }
+test('OpenAI definitions expose Batch 4 read-only tools per scope and honor includeNotes opt-out', async () => {
+  const currentDefs = getToolDefinitions({ scopeMode: 'current' });
+  assert.equal(currentDefs.length, 7);
+  assert.ok(currentDefs.some((d) => d.function.name === 'read_paper_figure'));
+  assert.ok(currentDefs.some((d) => d.function.name === 'search_notes_and_annotations'));
+  assert.ok(!currentDefs.some((d) => d.function.name === 'list_scope_papers'));
+  assert.ok(!currentDefs.some((d) => d.function.name === 'get_paper_graph_neighbors'));
+
+  const selectedDefs = getToolDefinitions({ scopeMode: 'selected' });
+  assert.equal(selectedDefs.length, 8);
+  assert.ok(selectedDefs.every((d) => d.type === 'function' && d.function.parameters.additionalProperties === false));
+  assert.ok(selectedDefs.some((d) => d.function.name === 'list_scope_papers'));
+  assert.ok(!selectedDefs.some((d) => d.function.name === 'get_paper_graph_neighbors'));
+
+  const libraryDefs = getToolDefinitions({ scopeMode: 'library' });
+  assert.equal(libraryDefs.length, 9);
+  assert.ok(libraryDefs.every((d) => d.type === 'function' && d.function.parameters.additionalProperties === false));
+  assert.ok(libraryDefs.some((d) => d.function.name === 'list_scope_papers'));
+  assert.ok(libraryDefs.some((d) => d.function.name === 'get_paper_graph_neighbors'));
+
+  const noNotesDefs = getToolDefinitions({ scopeMode: 'library', includeNotes: false });
+  assert.equal(noNotesDefs.length, 8);
+  assert.ok(!noNotesDefs.some((d) => d.function.name === 'search_notes_and_annotations'));
+
   assert.equal((await toolbox().execute('list_scope_papers')).error, 'SCOPE_DENIED');
+  assert.equal((await toolbox().execute('get_paper_graph_neighbors', { paperRef: 'a' })).error, 'SCOPE_DENIED');
+  assert.equal((await toolbox({ scopeMode: 'selected', allowedPaperIds: ['a'] }).execute('get_paper_graph_neighbors', { paperRef: 'a' })).error, 'SCOPE_DENIED');
+  assert.equal((await toolbox({ includeNotes: false }).execute('search_notes_and_annotations', { query: 'test' })).error, 'TOOL_DISABLED');
 });
 
 test('current and selected reject cross-scope real IDs, aliases, P handles and S anchors', async () => {
@@ -99,6 +120,7 @@ test('current and selected reject cross-scope real IDs, aliases, P handles and S
 });
 
 test('search filters unexpected worker rows and resolves P1/native aliases', async () => {
+  /** @type {any} */
   let request;
   const box = toolbox({
     papers: [{ paperId: 'a', documentKey: 'native-library:a', title: 'A' }],
@@ -263,6 +285,7 @@ test('page validation, source validation, ready status and exclusions are enforc
 });
 
 test('S2 expansion uses the original key, clamps neighbor counts, dedupes and rejects foreign slices', async () => {
+  /** @type {any} */
   let request;
   const box = toolbox({
     seedCitations: [chunk('a', { chunkId: 'seed' }), chunk('native-library:a')],
@@ -304,11 +327,13 @@ test('expansion is denied when its paper is excluded during the await', async ()
 
 test('all evidence tools enforce per-call token limits and the cumulative evidence ceiling', async () => {
   const longText = ('中文 "quoted" \n \\formula ').repeat(5000);
-  for (const [name, args, cap] of [
+  /** @type {Array<[string, Record<string, any>, number]>} */
+  const toolCases = [
     ['search_evidence', { query: 'rotor' }, 2500],
     ['read_paper_pages', { pageStart: 1 }, 2800],
     ['expand_chunk_context', { citationId: 'S1' }, 1800],
-  ]) {
+  ];
+  for (const [name, args, cap] of toolCases) {
     const box = toolbox({
       seedCitations: name === 'expand_chunk_context' ? [chunk()] : [],
       ragStore: mockStore({
@@ -645,7 +670,10 @@ test('auxiliary metadata also obeys the default single-tool 2500-token budget', 
 });
 
 test('an instance cannot expose library-only definitions by overriding its current scope', () => {
-  assert.equal(toolbox().getToolDefinitions({ scopeMode: 'library' }).length, 5);
+  const defs = (/** @type {any} */ (toolbox())).getToolDefinitions({ scopeMode: 'library' });
+  assert.equal(defs.length, 7);
+  assert.ok(!defs.some((d) => d.function.name === 'list_scope_papers'));
+  assert.ok(!defs.some((d) => d.function.name === 'get_paper_graph_neighbors'));
 });
 
 test('abort interrupts a pending permissions query', { timeout: 2000 }, async () => {
@@ -682,8 +710,9 @@ test('default utils.embedTexts receives cancellation and closes its pending HTTP
   await once(server, 'listening');
   t.after(async () => { server.closeAllConnections(); await new Promise((done) => server.close(done)); });
   const controller = new AbortController();
+  const addr = /** @type {import('node:net').AddressInfo} */ (server.address());
   const box = toolbox({
-    embedding: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'test', maxRetries: 0 },
+    embedding: { baseUrl: `http://127.0.0.1:${addr.port}/v1`, model: 'test', maxRetries: 0 },
     signal: controller.signal,
     ragStore: mockStore({ retrieveDocumentChunks: () => assert.fail('embedding must be cancelled before retrieval') }),
   });
@@ -730,7 +759,7 @@ test('toolbox reuses the knowledge service with matching PDF repair and manual e
   const service = new PaperQuayKnowledgeService({ dataDir });
   const cacheRoot = path.join(dataDir, 'cache');
   service.resolveMineruCacheDir = () => cacheRoot;
-  service.getPaperDetails = () => ({ title: 'Patch test' });
+  service.getPaperDetails = /** @type {any} */ (() => ({ title: 'Patch test' }));
   const cache = buildMineruCachePathCandidates(cacheRoot, { workspaceId: 'native-library:a', itemKey: 'a', title: 'Patch test' })[0];
   const jsonPath = getMineruJsonPathCandidates(cache)[0];
   mkdirSync(path.dirname(jsonPath), { recursive: true });
@@ -756,4 +785,150 @@ test('toolbox reuses the knowledge service with matching PDF repair and manual e
   const result = await box.execute('get_paper_outline');
   assert.deepEqual(result.sections.map((section) => section.title), ['Repaired heading', 'Manual override']);
   assert.deepEqual(box.registry.listCitations(), []);
+});
+
+test('evidenceResponse marks truncated=true when tiny remaining budget trims non-empty text to empty', async () => {
+  const quoteHeavy = '"'.repeat(40);
+  const box = toolbox({
+    maxEvidenceTokens: 5,
+    ragStore: mockStore({
+      retrieveKeywordChunks: () => [chunk('a', { chunkId: 'tiny-budget', text: quoteHeavy })],
+    }),
+  });
+  const result = await box.execute('search_evidence', { query: 'rotor' });
+  assert.equal(result.evidence.length, 0);
+  assert.equal(result.truncated, true);
+  assert.ok(result.message);
+});
+
+test('readDb opens SQLite databases with readOnly: true and timeout: 5000', async (t) => {
+  const { appPaths, store } = sqliteFixture(t);
+  const nodeSqlite = require('../electron/backend/nodeSqlite.cjs');
+  const OriginalDatabaseSync = nodeSqlite.DatabaseSync;
+  const capturedOptions = [];
+  nodeSqlite.DatabaseSync = class SpyDatabaseSync extends OriginalDatabaseSync {
+    constructor(filename, options) {
+      super(filename, options);
+      capturedOptions.push(options);
+    }
+  };
+  t.after(() => { nodeSqlite.DatabaseSync = OriginalDatabaseSync; });
+
+  const box = toolbox({ scopeMode: 'selected', allowedPaperIds: ['a', 'b'], appPaths, ragStore: store });
+  const result = await box.execute('lookup_references', { paperRef: 'a' });
+  assert.equal(result.available, true);
+  assert.ok(capturedOptions.length >= 1);
+  assert.ok(capturedOptions.every((opts) => opts?.readOnly === true && opts?.timeout === 5000));
+});
+
+test('Batch 4 read_paper_figure enforces scope, registers [Sn] evidence, and caps vision images at 2 per turn', async () => {
+  const box = toolbox({
+    scopeMode: 'selected',
+    allowedPaperIds: ['a'],
+    supportsVision: true,
+    papers: [{ paperId: 'a', documentKey: 'native-library:a', title: 'Rotor A' }],
+    figureSnapshot: {
+      a: [
+        { blockId: 'page-2-block-1', pageNumber: 2, type: 'table', evidenceKind: 'table', caption: 'Table 1: Hover performance', tableText: '| RPM | Thrust |\n| 1200 | 45 N |', imageAvailable: false },
+        { blockId: 'page-3-block-2', pageNumber: 3, type: 'image', evidenceKind: 'image', caption: 'Fig. 1: Wake contour', imageAvailable: true, mimeType: 'image/png', base64: 'iVBORw0KGgo=' },
+        { blockId: 'page-4-block-1', pageNumber: 4, type: 'image', evidenceKind: 'image', caption: 'Fig. 2: Noise spectrum', imageAvailable: true, mimeType: 'image/png', base64: 'iVBORw0KGgo=' },
+        { blockId: 'page-5-block-1', pageNumber: 5, type: 'image', evidenceKind: 'image', caption: 'Fig. 3: Drag polar', imageAvailable: true, mimeType: 'image/png', base64: 'iVBORw0KGgo=' },
+      ],
+    },
+  });
+
+  // Out-of-scope paper is denied.
+  assert.equal((await box.execute('read_paper_figure', { paperRef: 'b', pageNumber: 2 })).error, 'SCOPE_DENIED');
+  // Missing both blockId and pageNumber is invalid.
+  assert.equal((await box.execute('read_paper_figure', { paperRef: 'a' })).error, 'INVALID_ARGUMENT');
+
+  const tableRes = await box.execute('read_paper_figure', { paperRef: 'P1', blockId: 'page-2-block-1' });
+  assert.equal(tableRes.found, true);
+  assert.equal(tableRes.type, 'table');
+  assert.equal(tableRes.hasTableText, true);
+  assert.equal(tableRes.evidence.length, 1);
+  assert.equal(tableRes.evidence[0].citationId, 'S1');
+  assert.match(tableRes.evidence[0].text, /45 N/);
+
+  const fig1 = await box.execute('read_paper_figure', { paperRef: 'a', blockId: 'page-3-block-2', includeImage: true });
+  assert.equal(fig1.imageAttached, true);
+  assert.equal(fig1.base64, undefined, 'raw base64 must not bloat tool JSON output');
+  const fig2 = await box.execute('read_paper_figure', { paperRef: 'a', pageNumber: 4, includeImage: true });
+  assert.equal(fig2.imageAttached, true);
+  const fig3 = await box.execute('read_paper_figure', { paperRef: 'a', pageNumber: 5, includeImage: true });
+  assert.equal(fig3.imageAttached, false, 'single turn caps vision image attachments at 2');
+  const pending = box.drainPendingImages();
+  assert.equal(pending.length, 2);
+  assert.equal(box.drainPendingImages().length, 0);
+});
+
+test('Batch 4 search_notes_and_annotations reads SQLite read-only with independent [N*]/[ANN*] labels and scope checks', async (t) => {
+  const { appPaths, dataDir, store } = sqliteFixture(t);
+  const notesDbPath = path.join(dataDir, 'paperquay-notes.sqlite');
+  const notesDb = new DatabaseSync(notesDbPath);
+  try {
+    notesDb.exec(`
+      CREATE TABLE notes (
+        id TEXT PRIMARY KEY, paper_id TEXT, linked_paper_id TEXT, type TEXT NOT NULL,
+        page_kind TEXT, title TEXT, content TEXT, content_text TEXT, excerpt TEXT,
+        pdf_page_number INTEGER, highlight_color TEXT, is_pinned INTEGER DEFAULT 0,
+        is_favorite INTEGER DEFAULT 0, created_at INTEGER DEFAULT 1, updated_at INTEGER DEFAULT 1, deleted_at INTEGER
+      );
+      INSERT INTO notes (id, paper_id, type, title, content, content_text, excerpt, pdf_page_number) VALUES
+        ('n-a', 'native-library:a', 'standalone', '旋翼气动读书笔记', '悬停工况下推力提升显著', '悬停工况下推力提升显著', '悬停推力摘要', NULL),
+        ('ann-a', 'native-library:a', 'highlight', '高亮批注', '注意雷诺数影响', '注意雷诺数影响', 'Reynolds number effect', 3),
+        ('n-b', 'b', 'standalone', '论文B笔记', '噪声频谱分析记录', '噪声频谱分析记录', '', NULL),
+        ('n-c', 'c', 'standalone', '已排除论文C机密笔记', '绝不能泄露的悬停内容', '绝不能泄露的悬停内容', '', NULL),
+        ('n-global', NULL, 'standalone', '全局总结笔记', '全库悬停与噪声综述', '全库悬停与噪声综述', '', NULL);
+    `);
+    const dataVersionBefore = notesDb.prepare('PRAGMA data_version').get().data_version;
+
+    const fullPaths = { ...appPaths, notesDatabasePath: notesDbPath };
+
+    // current scope only returns paper a's notes & annotations; [N1]/[ANN1] do not pollute listCitations().
+    const currentBox = toolbox({ scopeMode: 'current', currentDocumentKey: 'native-library:a', appPaths: fullPaths, ragStore: store });
+    const currentRes = await currentBox.execute('search_notes_and_annotations', { query: '' });
+    assert.equal(currentRes.available, true);
+    assert.equal(currentRes.notes.length, 1);
+    assert.equal(currentRes.annotations.length, 1);
+    assert.equal(currentRes.notes[0].citationId, 'N1');
+    assert.equal(currentRes.annotations[0].citationId, 'ANN1');
+    assert.deepEqual(currentBox.registry.listCitations(), [], 'notes must stay separate from paper [Sn] citations');
+    assert.equal(currentBox.registry.listNoteCitations().length, 2);
+    assert.equal((await currentBox.execute('search_notes_and_annotations', { paperRef: 'b' })).error, 'SCOPE_DENIED');
+
+    // library scope includes standalone global notes and enabled papers, but excludes rag_enabled=0 paper c.
+    const libBox = toolbox({ scopeMode: 'library', appPaths: fullPaths, ragStore: store });
+    const libRes = await libBox.execute('search_notes_and_annotations', { query: '悬停' });
+    const hitIds = libRes.evidence.map((e) => e.noteId);
+    assert.ok(hitIds.includes('n-a'));
+    assert.ok(hitIds.includes('n-global'));
+    assert.ok(!hitIds.includes('n-c'), 'notes of ragEnabled=0 paper must never leak');
+    assert.equal(notesDb.prepare('PRAGMA data_version').get().data_version, dataVersionBefore, 'must perform zero writes');
+  } finally {
+    notesDb.close();
+  }
+});
+
+test('Batch 4 get_paper_graph_neighbors is library-only, read-only, filters excluded papers, and assigns paperRef handles', async (t) => {
+  const { appPaths, library, store } = sqliteFixture(t);
+  library.exec(`
+    CREATE TABLE authors (id TEXT PRIMARY KEY, paper_id TEXT, name TEXT, sort_order INTEGER DEFAULT 0);
+    INSERT INTO authors VALUES ('au1', 'a', 'Jane Doe', 0), ('au2', 'b', 'Jane Doe', 0), ('au3', 'c', 'Jane Doe', 0);
+    INSERT INTO paper_references VALUES ('b', 1, 'Rotor A', '10/a', 'Jane Doe', '2024');
+    INSERT INTO paper_references VALUES ('a', 20, 'Secret C', '10/c', 'Jane Doe', '2026');
+  `);
+  const libVersionBefore = library.prepare('PRAGMA data_version').get().data_version;
+
+  const box = toolbox({ scopeMode: 'library', appPaths, ragStore: store });
+  const res = await box.execute('get_paper_graph_neighbors', { paperRef: 'a' });
+  assert.equal(res.available, true);
+  assert.deepEqual(res.citations.cites.map((p) => p.paperId), ['b'], 'excluded paper c must be stripped from cites');
+  assert.deepEqual(res.citations.citedBy.map((p) => p.paperId), ['b']);
+  assert.deepEqual(res.coAuthors.map((p) => p.paperId), ['b'], 'excluded paper c must be stripped from coAuthors');
+  assert.ok(res.citations.cites[0].paperRef, 'neighbor paper receives a P-handle');
+  assert.equal(box.registry.resolvePaperRef(res.citations.cites[0].paperRef).paperId, 'b');
+  assert.equal((await box.execute('get_paper_graph_neighbors', { paperRef: 'c' })).error, 'SCOPE_DENIED');
+  assert.deepEqual(box.registry.listCitations(), [], 'graph neighbors are navigation metadata, not [Sn] citations');
+  assert.equal(library.prepare('PRAGMA data_version').get().data_version, libVersionBefore, 'must perform zero writes');
 });

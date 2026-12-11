@@ -25,6 +25,7 @@ export interface LiteraturePaperRowProps {
   status?: LiteraturePaperListStatus;
   heatmap: PdfReadingHeatmap | null;
   ragStatus: LiteraturePaperRagStatus;
+  ragStatusUnavailable?: boolean;
   ragIndexing: boolean;
   /** 批量索引进行中：禁用单篇写操作，避免两条路径同时写索引。 */
   ragIndexRunning?: boolean;
@@ -124,6 +125,7 @@ function LiteraturePaperRowImpl({
   status,
   heatmap,
   ragStatus,
+  ragStatusUnavailable = false,
   ragIndexing,
   ragIndexRunning = false,
   ragIndexAvailable,
@@ -196,48 +198,53 @@ function LiteraturePaperRowImpl({
   const showLeadingSlot = multiSelectActive || manualSortingEnabled;
   const showDivider = position < setSize;
 
-  const showRagChip = ragIndexAvailable || ragStatus === 'excluded';
-  const ragActiveIndexing = ragIndexing && ragStatus !== 'excluded';
-  const ragNeedsAttention = ragActiveIndexing || ragStatus === 'failed' || ragStatus === 'stale';
+  const showRagChip = ragIndexAvailable || ragStatusUnavailable || ragStatus === 'excluded';
+  const ragUnavailable = ragStatusUnavailable && ragStatus !== 'excluded';
+  const ragActiveIndexing = ragIndexing && ragStatus !== 'excluded' && !ragUnavailable;
+  const ragNeedsAttention = ragActiveIndexing || ragUnavailable || ragStatus === 'failed' || ragStatus === 'stale';
   const ragChipLabel = ragActiveIndexing
     ? l('RAG 索引中', 'RAG Indexing')
-    : ragStatus === 'excluded'
-      ? l('已排除', 'Excluded')
-      : ragStatus === 'ready'
-        ? l('RAG 已索引', 'RAG Indexed')
-        : ragStatus === 'stale'
-          ? l('RAG 待更新', 'RAG Stale')
-          : ragStatus === 'failed'
-            ? l('RAG 失败', 'RAG Failed')
-            : ragStatus === 'pending'
-              ? l('RAG 待索引', 'RAG Pending')
-              : l('RAG 未建', 'No RAG');
+    : ragUnavailable
+      ? l('RAG 不可用', 'RAG Unavailable')
+      : ragStatus === 'excluded'
+        ? l('已排除', 'Excluded')
+        : ragStatus === 'ready'
+          ? l('RAG 已索引', 'RAG Indexed')
+          : ragStatus === 'stale'
+            ? l('RAG 待更新', 'RAG Stale')
+            : ragStatus === 'failed'
+              ? l('RAG 失败', 'RAG Failed')
+              : ragStatus === 'pending'
+                ? l('RAG 待索引', 'RAG Pending')
+                : l('RAG 未建', 'No RAG');
   const ragChipTitle = ragActiveIndexing
     ? l('正在建立 RAG 索引', 'Building RAG index')
-    : ragStatus === 'failed'
-      ? l('RAG 索引失败，点击重试或查看原因', 'RAG indexing failed; click to retry or view the reason')
-      : ragStatus === 'stale'
-        ? l('索引已过期，点击更新', 'Index is outdated; click to update')
-        : ragStatus === 'excluded'
-          ? l('该文献已移出本地知识库，点击管理', 'Excluded from local knowledge base; click to manage')
-          : ragStatus === 'ready'
-            ? l('RAG 已索引，点击管理', 'RAG indexed; click to manage')
-            : ragStatus === 'pending'
-              ? l('RAG 待索引，点击管理', 'RAG pending; click to manage')
-              : l('RAG 未建立，点击管理或建立索引', 'RAG not built; click to manage or build index');
-  const ragDotClass = ragActiveIndexing || ragStatus === 'ready'
+    : ragUnavailable
+      ? l('本地 RAG 索引库不可用，无法读取索引状态', 'Local RAG index store is unavailable; index status cannot be read')
+      : ragStatus === 'failed'
+        ? l('RAG 索引失败，点击重试或查看原因', 'RAG indexing failed; click to retry or view the reason')
+        : ragStatus === 'stale'
+          ? l('索引已过期，点击更新', 'Index is outdated; click to update')
+          : ragStatus === 'excluded'
+            ? l('该文献已移出本地知识库，点击管理', 'Excluded from local knowledge base; click to manage')
+            : ragStatus === 'ready'
+              ? l('RAG 已索引，点击管理', 'RAG indexed; click to manage')
+              : ragStatus === 'pending'
+                ? l('RAG 待索引，点击管理', 'RAG pending; click to manage')
+                : l('RAG 未建立，点击管理或建立索引', 'RAG not built; click to manage or build index');
+  const ragDotClass = ragActiveIndexing || (!ragUnavailable && ragStatus === 'ready')
     ? 'bg-[var(--pq-accent)]'
-    : ragStatus === 'failed'
-      ? 'bg-[var(--pq-danger)]'
-      : ragStatus === 'stale'
-        ? 'bg-[var(--pq-warning)]'
+    : ragUnavailable || ragStatus === 'stale'
+      ? 'bg-[var(--pq-warning)]'
+      : ragStatus === 'failed'
+        ? 'bg-[var(--pq-danger)]'
         : 'bg-[var(--pq-text-faint)]';
   const ragChipToneClass = ragActiveIndexing
     ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]'
-    : ragStatus === 'failed'
-      ? 'border-[color-mix(in_srgb,var(--pq-danger)_34%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-text)]'
-      : ragStatus === 'stale'
-        ? 'border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]'
+    : ragUnavailable || ragStatus === 'stale'
+      ? 'border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]'
+      : ragStatus === 'failed'
+        ? 'border-[color-mix(in_srgb,var(--pq-danger)_34%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-text)]'
         : ragStatus === 'ready' || ragStatus === 'pending'
           ? 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)] hover:border-[var(--pq-accent-border)] hover:text-[var(--pq-text)]'
           : 'border-dashed border-[var(--pq-border-strong)] bg-transparent text-[var(--pq-text-faint)] hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text-muted)]';
@@ -452,7 +459,7 @@ function LiteraturePaperRowImpl({
             >
               {titleDisplay.primary}
             </span>
-            {compact && (missingPdf || (showRagChip && ragNeedsAttention) || mineruParsed || overviewGenerated || (showRagChip && ragStatus === 'ready')) ? (
+            {compact && (missingPdf || (showRagChip && (ragNeedsAttention || ragStatus === 'excluded' || (!ragUnavailable && ragStatus === 'ready'))) || mineruParsed || overviewGenerated) ? (
               <span className="pq-card-badges ml-2 flex shrink-0 items-center gap-2">
                 {missingPdf ? (
                   <StatusPill
@@ -462,7 +469,7 @@ function LiteraturePaperRowImpl({
                     tone="danger"
                   />
                 ) : null}
-                {showRagChip && ragNeedsAttention ? renderRagChip() : null}
+                {showRagChip && (ragNeedsAttention || ragStatus === 'excluded') ? renderRagChip() : null}
                 {mineruParsed ? (
                   <span
                     title={l('MinerU 已解析', 'MinerU parsed')}
@@ -472,7 +479,7 @@ function LiteraturePaperRowImpl({
                     <span>{l('已解析', 'Parsed')}</span>
                   </span>
                 ) : null}
-                {showRagChip && ragStatus === 'ready' ? (
+                {showRagChip && !ragUnavailable && ragStatus === 'ready' ? (
                   <span
                     title={l('RAG 已索引', 'RAG indexed')}
                     className="inline-flex items-center gap-1 text-[11px] font-normal leading-5 text-[var(--pq-text-faint)]"

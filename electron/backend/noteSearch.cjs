@@ -1,5 +1,6 @@
 const crypto = require('node:crypto');
 const { rrfFuse } = require('./ragStore.cjs');
+const { paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const {
   buildFtsMatchQuery,
   extractShortCoreTerms,
@@ -60,14 +61,22 @@ function scoreNoteLikeRow(row, query, terms) {
 
 function buildPaperNotesPredicate(db, paperId, { tableAlias = '', paperIdOnly = false } = {}) {
   const col = (name) => tableAlias ? `${tableAlias}.${name}` : name;
-  const clauses = [`${col('paper_id')} = ?`];
-  const params = [paperId];
+  const candidates = paperIdCandidates(paperId);
+  if (candidates.length === 0) {
+    return { sql: '(0)', params: [] };
+  }
+  const placeholders = candidates.map(() => '?').join(', ');
+  const clauses = [`${col('paper_id')} IN (${placeholders})`];
+  const params = [...candidates];
   if (!paperIdOnly) {
     const columns = new Set(db.prepare('PRAGMA table_info(notes)').all().map((row) => row.name));
-    if (columns.has('linked_paper_id')) { clauses.push(`${col('linked_paper_id')} = ?`); params.push(paperId); }
+    if (columns.has('linked_paper_id')) {
+      clauses.push(`${col('linked_paper_id')} IN (${placeholders})`);
+      params.push(...candidates);
+    }
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_paper_links'").get()) {
-      clauses.push(`${col('id')} IN (SELECT npl.note_id FROM note_paper_links npl WHERE npl.paper_id = ?)`);
-      params.push(paperId);
+      clauses.push(`${col('id')} IN (SELECT npl.note_id FROM note_paper_links npl WHERE npl.paper_id IN (${placeholders}))`);
+      params.push(...candidates);
     }
   }
   return { sql: `(${clauses.join(' OR ')})`, params };
@@ -107,8 +116,14 @@ function noteConditions(db, request, { tableAlias = '' } = {}) {
     if (columns.has('page_kind')) params.push(request.pageKind);
   }
   if (request.linkedPaperId) {
-    conditions.push(columns.has('linked_paper_id') ? `${col('linked_paper_id')} = ?` : '0');
-    if (columns.has('linked_paper_id')) params.push(request.linkedPaperId);
+    const linkedCandidates = paperIdCandidates(request.linkedPaperId);
+    if (columns.has('linked_paper_id') && linkedCandidates.length > 0) {
+      const placeholders = linkedCandidates.map(() => '?').join(', ');
+      conditions.push(`${col('linked_paper_id')} IN (${placeholders})`);
+      params.push(...linkedCandidates);
+    } else {
+      conditions.push('0');
+    }
   }
   if (request.type) {
     if (!['highlight', 'area', 'standalone', 'ai-chat'].includes(request.type)) throw new Error(`Unsupported note type: ${request.type}`);

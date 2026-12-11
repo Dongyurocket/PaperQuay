@@ -4,6 +4,7 @@ import type {
   StructuredTableTranslationPayload,
   StructuredTableWrapperTag,
 } from '../types/reader';
+import { decodeHtmlEntities } from '../shared/htmlEntities.cjs';
 import { htmlTableToMarkdown } from './markdown.ts';
 
 export type {
@@ -32,46 +33,6 @@ interface ScannedLeafCell {
   inHeaderSection: boolean;
   rowIndex: number;
 }
-
-const HTML_NAMED_ENTITIES: Record<string, string> = {
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-  nbsp: ' ',
-  ensp: ' ',
-  emsp: ' ',
-  thinsp: ' ',
-  ndash: '–',
-  mdash: '—',
-  minus: '−',
-  times: '×',
-  divide: '÷',
-  plusmn: '±',
-  le: '≤',
-  ge: '≥',
-  ne: '≠',
-  approx: '≈',
-  deg: '°',
-  micro: 'μ',
-  alpha: 'α',
-  beta: 'β',
-  gamma: 'γ',
-  delta: 'δ',
-  epsilon: 'ε',
-  theta: 'θ',
-  lambda: 'λ',
-  mu: 'μ',
-  pi: 'π',
-  sigma: 'σ',
-  tau: 'τ',
-  phi: 'φ',
-  omega: 'ω',
-  Delta: 'Δ',
-  Sigma: 'Σ',
-  Omega: 'Ω',
-};
 
 const DANGEROUS_SUBTREE_TAGS = new Set([
   'script',
@@ -119,28 +80,6 @@ const NON_TRANSLATABLE_STANDALONE_TOKENS = new Set([
 
 const PROTECTED_MATH_SEGMENT_PATTERN =
   /(?<!\\)\$\$[\s\S]+?(?<!\\)\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|(?<!\\)\$(?!\$)[^$\n]+?(?<!\\)\$(?!\$)/g;
-
-function decodeHtmlEntities(value: string): string {
-  if (!value || !value.includes('&')) {
-    return value;
-  }
-
-  return value.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, entity: string) => {
-    if (entity.startsWith('#x') || entity.startsWith('#X')) {
-      const codePoint = Number.parseInt(entity.slice(2), 16);
-      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : full;
-    }
-    if (entity.startsWith('#')) {
-      const codePoint = Number.parseInt(entity.slice(1), 10);
-      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
-        ? String.fromCodePoint(codePoint)
-        : full;
-    }
-    return HTML_NAMED_ENTITIES[entity] ?? HTML_NAMED_ENTITIES[entity.toLowerCase()] ?? full;
-  });
-}
 
 function escapeHtmlText(value: string): string {
   return value
@@ -526,6 +465,111 @@ function peelOuterFormattingWrappers(rawInnerHtml: string): {
   return { wrappers, innerHtml: current };
 }
 
+function extractMathmlDirectChildren(markup: string): string[] {
+  const children: string[] = [];
+  const source = markup.trim();
+  let pos = 0;
+
+  while (pos < source.length) {
+    const openIdx = source.indexOf('<', pos);
+    if (openIdx < 0) break;
+    const tagMatch = source.slice(openIdx).match(/^<([a-zA-Z][\w:-]*)\b[^>]*?(\/?)>/);
+    if (!tagMatch) {
+      pos = openIdx + 1;
+      continue;
+    }
+    const tagName = tagMatch[1].toLowerCase();
+    const selfClosing = tagMatch[2] === '/';
+    const afterOpen = openIdx + tagMatch[0].length;
+    if (selfClosing) {
+      children.push(source.slice(openIdx, afterOpen));
+      pos = afterOpen;
+      continue;
+    }
+    const tagRegex = new RegExp(`<(/?)${tagName}\\b[^>]*?(/?)>`, 'gi');
+    tagRegex.lastIndex = afterOpen;
+    let depth = 1;
+    let endPos = source.length;
+    let match: RegExpExecArray | null;
+    while ((match = tagRegex.exec(source)) !== null) {
+      const isClose = match[1] === '/';
+      const isSelf = match[2] === '/';
+      if (isClose) depth -= 1;
+      else if (!isSelf) depth += 1;
+      if (depth === 0) {
+        endPos = tagRegex.lastIndex;
+        break;
+      }
+    }
+    children.push(source.slice(openIdx, endPos));
+    pos = endPos;
+  }
+
+  return children;
+}
+
+function escapeMathmlLeafText(rawText: string): string {
+  return decodeHtmlEntities(rawText)
+    .replace(/\$/g, '\\$')
+    .replace(/%/g, '\\%')
+    .replace(/#/g, '\\#')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function wrapMathmlScriptBase(base: string): string {
+  return /[\^_]/.test(base) ? `{${base}}` : base;
+}
+
+function mathmlNodeToLatex(markup: string): string {
+  const trimmed = markup.trim();
+  if (!trimmed) return '';
+  if (/^<[a-zA-Z][\w:-]*\b[^>]*?\/>$/.test(trimmed)) {
+    return '';
+  }
+  const outer = trimmed.match(/^<([a-zA-Z][\w:-]*)\b[^>]*>([\s\S]*)<\/\1>$/i);
+  if (!outer) {
+    return escapeMathmlLeafText(trimmed.replace(/<[^>]+>/g, ' '));
+  }
+  const tag = outer[1].toLowerCase();
+  const inner = outer[2];
+
+  if (tag === 'mi' || tag === 'mn' || tag === 'mo' || tag === 'mtext' || tag === 'ms') {
+    return escapeMathmlLeafText(inner.replace(/<[^>]+>/g, ''));
+  }
+
+  const children = extractMathmlDirectChildren(inner);
+  if (tag === 'mfrac' && children.length >= 2) {
+    const num = mathmlNodeToLatex(children[0]);
+    const den = mathmlNodeToLatex(children[1]);
+    return `${num}/${den}`;
+  }
+  if (tag === 'msup' && children.length >= 2) {
+    const base = mathmlNodeToLatex(children[0]);
+    const sup = mathmlNodeToLatex(children[1]);
+    return base && sup ? `${wrapMathmlScriptBase(base)}^{${sup}}` : [base, sup].filter(Boolean).join('');
+  }
+  if (tag === 'msub' && children.length >= 2) {
+    const base = mathmlNodeToLatex(children[0]);
+    const sub = mathmlNodeToLatex(children[1]);
+    return base && sub ? `${wrapMathmlScriptBase(base)}_{${sub}}` : [base, sub].filter(Boolean).join('');
+  }
+  if (tag === 'msubsup' && children.length >= 3) {
+    const base = mathmlNodeToLatex(children[0]);
+    const sub = mathmlNodeToLatex(children[1]);
+    const sup = mathmlNodeToLatex(children[2]);
+    return base ? `${wrapMathmlScriptBase(base)}_{${sub}}^{${sup}}` : [sub, sup].filter(Boolean).join('');
+  }
+  if (tag === 'msqrt') {
+    const content = children.length > 0 ? children.map(mathmlNodeToLatex).filter(Boolean).join(' ') : mathmlNodeToLatex(inner);
+    return content ? `\\sqrt{${content}}` : '';
+  }
+  if (children.length > 0) {
+    return children.map(mathmlNodeToLatex).filter(Boolean).join(' ');
+  }
+  return escapeMathmlLeafText(inner.replace(/<[^>]+>/g, ' '));
+}
+
 function extractMathToInlineLatex(html: string): string {
   return html.replace(/<math\b[^>]*>([\s\S]*?)<\/math>/gi, (full, inner: string) => {
     const texMatch = inner.match(
@@ -536,18 +580,15 @@ function extractMathToInlineLatex(html: string): string {
       const tex = decodeHtmlEntities(texMatch[1]).trim();
       return isBlock ? `$$${tex}$$` : `$${tex}$`;
     }
-    const fallback = decodeHtmlEntities(inner.replace(/<annotation\b[\s\S]*?<\/annotation>/gi, ''))
-      .replace(/<mfrac\b[^>]*>([\s\S]*?)<\/mfrac>/gi, (_m, fraction: string) => {
-        const values = fraction.match(/<m(?:n|i|text)\b[^>]*>([\s\S]*?)<\/m(?:n|i|text)>/gi) ?? [];
-        return values.length >= 2
-          ? `${(values[0] ?? '').replace(/<[^>]+>/g, '')}/${(values[1] ?? '').replace(/<[^>]+>/g, '')}`
-          : fraction;
-      })
-      .replace(/<msup\b[^>]*>([\s\S]*?)<\/msup>/gi, '$1^$2')
-      .replace(/<msub\b[^>]*>([\s\S]*?)<\/msub>/gi, '$1_$2')
-      .replace(/<[^>]+>/g, ' ')
+    const withoutAnnotations = inner.replace(/<annotation(?:-xml)?\b[\s\S]*?<\/annotation(?:-xml)?>/gi, '');
+    const children = extractMathmlDirectChildren(withoutAnnotations);
+    const fallback = (children.length > 0
+      ? children.map(mathmlNodeToLatex).filter(Boolean).join(' ')
+      : mathmlNodeToLatex(withoutAnnotations)
+    )
       .replace(/\s+/g, ' ')
       .trim();
+    if (!fallback) return '';
     const isBlock = /\bdisplay\s*=\s*["']?block["']?/i.test(full);
     return isBlock ? `$$${fallback}$$` : `$${fallback}$`;
   });

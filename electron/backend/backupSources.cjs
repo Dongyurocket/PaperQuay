@@ -3,7 +3,7 @@ const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { DatabaseSync } = require('./nodeSqlite.cjs');
+const { openSqliteWithTimeout } = require('./nodeSqlite.cjs');
 const {
   DEFAULT_SNAPSHOT_TIMEOUT_MS,
   snapshotDatabaseInWorker,
@@ -193,18 +193,12 @@ async function walkFiles(rootDir, { warnings, kind, startedAt, signal, maxEntrie
   return files;
 }
 
+const { loadSqliteVec } = require('../shared/sqliteVec.cjs');
+
 function openReadOnly(databasePath, { rag = false } = {}) {
-  const db = new DatabaseSync(databasePath, { readOnly: true, allowExtension: rag });
+  const db = openSqliteWithTimeout(databasePath, { readOnly: true, allowExtension: rag });
   if (rag) {
-    const sqliteVec = require('sqlite-vec');
-    db.enableLoadExtension(true);
-    try {
-      const loadablePath = typeof sqliteVec.getLoadablePath === 'function' ? sqliteVec.getLoadablePath() : '';
-      if (loadablePath) db.loadExtension(loadablePath.replace(/\.asar([\\/])/, '.asar.unpacked$1'));
-      else sqliteVec.load(db);
-    } finally {
-      db.enableLoadExtension(false);
-    }
+    loadSqliteVec(db, { toggleExtension: true });
   }
   return db;
 }
@@ -244,6 +238,10 @@ function readCountsFast(databasePath, kind) {
   } finally { db.close(); }
 }
 
+/**
+ * @param {Record<string, any>} args
+ * @returns {Record<string, any>}
+ */
 function makeEntry({ kind, sourcePath, data, sourceRoot, relativePath, packagePath, name, stat, metadata = {}, compression = 'none' }) {
   const size = stat ? stat.size : Buffer.byteLength(data ?? Buffer.alloc(0));
   return {
@@ -261,6 +259,10 @@ function makeEntry({ kind, sourcePath, data, sourceRoot, relativePath, packagePa
   };
 }
 
+function canSnapshotRag(context) {
+  return Boolean(context.ragStore?.available && typeof context.ragStore.snapshotTo === 'function');
+}
+
 function workerSnapshotOptions(context, signal) {
   const configured = Number(context.backupSnapshotTimeoutMs);
   return {
@@ -274,6 +276,7 @@ function workerSnapshotOptions(context, signal) {
   };
 }
 
+/** @param {any} context @param {Record<string, any>} [args] */
 async function collectBackupSources(context, {
   stagingDir,
   rendererState = {},
@@ -283,6 +286,7 @@ async function collectBackupSources(context, {
   snapshots = true,
 } = {}) {
   const options = normalizeOptions(rawOptions);
+  /** @type {any[] & { truncated?: number }} */
   const warnings = [];
   const library = context.store.load();
   const config = readJsonFile(context.appPaths.configPath) || {};
@@ -357,11 +361,11 @@ async function collectBackupSources(context, {
       const entry = makeEntry({
         kind: 'database', sourcePath: targetPath, sourceRoot: 'dataDir', relativePath: fileName,
         packagePath: `data/${fileName}`, name: fileName, stat,
-        metadata: { databaseKind: kind, schemaVersion: 1 }, compression: 'none',
+        metadata: { databaseKind: kind, schemaVersion: snapshot.userVersion || 1 }, compression: 'none',
       });
       entries.push(entry);
     }
-    if (options.includeRag && context.ragStore?.available && typeof context.ragStore.snapshotTo === 'function') {
+    if (options.includeRag && canSnapshotRag(context)) {
       const targetPath = path.join(stagingDir, 'paperquay-rag.sqlite');
       const snapshot = await snapshotDatabaseInWorker({
         sourcePath: context.appPaths.ragDatabasePath,
@@ -375,16 +379,17 @@ async function collectBackupSources(context, {
       entries.push(makeEntry({
         kind: 'database', sourcePath: targetPath, sourceRoot: 'dataDir', relativePath: 'paperquay-rag.sqlite',
         packagePath: 'data/paperquay-rag.sqlite', name: 'paperquay-rag.sqlite', stat,
-        metadata: { databaseKind: 'rag', schemaVersion: 1 }, compression: 'none',
+        metadata: { databaseKind: 'rag', schemaVersion: snapshot.userVersion || 1 }, compression: 'none',
       }));
     } else if (options.includeRag) {
       pushWarning(warnings, { code: 'RAG_SNAPSHOT_UNAVAILABLE', kind: 'database' });
     }
   } else {
+    const ragEligible = canSnapshotRag(context);
     const databaseSources = [
       ['library', context.appPaths.libraryDatabasePath, 'paperquay-library.sqlite'],
       ['notes', context.appPaths.notesDatabasePath, 'paperquay-notes.sqlite'],
-      ...(options.includeRag && context.ragStore?.available && context.ragStore.execution === 'worker'
+      ...(options.includeRag && ragEligible
         ? [['rag', context.appPaths.ragDatabasePath, 'paperquay-rag.sqlite']]
         : []),
     ];
@@ -411,7 +416,7 @@ async function collectBackupSources(context, {
         name: fileName, stat: { size, mtimeMs }, metadata: { databaseKind }, compression: 'none',
       }));
     }
-    if (options.includeRag && (!context.ragStore?.available || context.ragStore.execution !== 'worker')) {
+    if (options.includeRag && !ragEligible) {
       pushWarning(warnings, { code: 'RAG_SNAPSHOT_UNAVAILABLE', kind: 'database' });
     }
   }
@@ -535,6 +540,7 @@ async function collectBackupSources(context, {
   };
 }
 
+/** @param {any} context @param {Record<string, any>} [args] */
 async function estimateBackupSources(context, { rendererState = {}, options, signal, startedAt = Date.now() } = {}) {
   const result = await collectBackupSources(context, { rendererState, options, signal, startedAt, snapshots: false, stagingDir: '' });
   const breakdown = {

@@ -56,11 +56,7 @@ function getSelectionRangeRect(range: Range): DOMRect {
   });
 }
 
-export function hasActiveTextSelection(): boolean {
-  const selection = window.getSelection();
-
-  return Boolean(selection && !selection.isCollapsed && selection.toString().trim());
-}
+export { hasActiveTextSelection } from '../../utils/domSelection.ts';
 
 export function ensurePageOverlayElement(pageElement: HTMLDivElement): HTMLDivElement {
   pageElement.style.position ||= 'relative';

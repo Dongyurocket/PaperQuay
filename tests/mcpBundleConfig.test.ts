@@ -129,7 +129,7 @@ test('the rag worker entry bundles as a self-contained worker script', async () 
 const sqliteVecInstalled = existsSync(path.join(projectRoot, 'node_modules', 'sqlite-vec'));
 
 test(
-  'bundleMcp writes server.cjs, sql-wasm.wasm, and sqlite-vec into a custom outDir',
+  'bundleMcp writes server.cjs, ragWorker.cjs, and sqlite-vec without retired sql-wasm.wasm',
   { skip: sqliteVecInstalled ? false : 'node_modules/sqlite-vec is not installed' },
   async () => {
     const outDir = createScratchRoot();
@@ -141,7 +141,7 @@ test(
       assert.ok(existsSync(path.join(outDir, 'server.cjs')), 'server.cjs must be written');
       assert.ok(existsSync(path.join(outDir, 'ragWorker.cjs')), 'ragWorker.cjs must be written for MCP note indexing');
       assert.ok(existsSync(path.join(outDir, 'bundle-manifest.json')), 'the bundle manifest must be written');
-      assert.ok(existsSync(path.join(outDir, 'sql-wasm.wasm')), 'sql-wasm.wasm must be copied');
+      assert.equal(existsSync(path.join(outDir, 'sql-wasm.wasm')), false, 'retired sql-wasm.wasm must not be copied');
       assert.ok(
         existsSync(path.join(outDir, 'node_modules', 'sqlite-vec', 'package.json')),
         'sqlite-vec must be copied into the bundle',

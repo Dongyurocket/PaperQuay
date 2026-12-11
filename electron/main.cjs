@@ -102,15 +102,18 @@ async function waitForSingleInstanceLock() {
   return false;
 }
 
+let abortStartup = false;
 singleInstanceLockAcquired = app.requestSingleInstanceLock();
 if (isRestoreResume) {
   try {
     restoreResumeLockFile = acquireRestoreResumeLock();
   } catch (error) {
+    abortStartup = true;
     dialog.showErrorBox('PaperQuay restore failed', String(error?.message || 'Restore is already running.'));
     app.quit();
   }
 } else if (!singleInstanceLockAcquired) {
+  abortStartup = true;
   app.quit();
 }
 
@@ -230,6 +233,7 @@ function createWindow() {
     showErrorBox: (title, content) => dialog.showErrorBox(title, content),
     showRecoveryDialog: async (details) => {
       const detail = `Reason: ${details?.reason || 'unknown'}${details?.exitCode != null ? ` (exit code ${details.exitCode})` : ''}`;
+      /** @type {import('electron').MessageBoxOptions} */
       const options = {
         type: 'error',
         title: 'PaperQuay window stopped',
@@ -428,13 +432,26 @@ ipcMain.on('paperquay:renderer-restore-ack', (event, payload) => {
 ipcMain.on('paperquay:approve-read-paths', (event, paths) => {
   try {
     assertTrustedIpcWebContents(event);
+    assertTrustedIpcSender(event);
   } catch {
     return;
   }
   if (!Array.isArray(paths)) return;
+  const validPaths = paths
+    .slice(0, 100)
+    .filter((candidate) => typeof candidate === 'string' && candidate.trim());
+  if (validPaths.length === 0) return;
   const backendInstance = getBackend();
-  for (const candidate of paths.slice(0, 100)) {
-    if (typeof candidate === 'string' && candidate) {
+  if (typeof backendInstance.approveReadPaths === 'function') {
+    try {
+      backendInstance.approveReadPaths(validPaths);
+    } catch {}
+  } else if (typeof backendInstance.pathPolicy?.approveReadPaths === 'function') {
+    try {
+      backendInstance.pathPolicy.approveReadPaths(validPaths);
+    } catch {}
+  } else {
+    for (const candidate of validPaths) {
       try {
         backendInstance.approveReadPath(candidate);
       } catch {}
@@ -451,6 +468,9 @@ app.on('second-instance', () => {
 });
 
 app.whenReady().then(async () => {
+  if (abortStartup) {
+    return;
+  }
   perfMark('app:ready');
 
   if (process.platform === 'win32') {
@@ -537,6 +557,11 @@ app.whenReady().then(async () => {
     externalWriteWatcher = createExternalWriteWatcher({
       dataDir: desktopMarkerDataDir,
       onChange: (payload) => {
+        try {
+          backend?.handleExternalWrite?.(payload);
+        } catch (error) {
+          console.warn('[paperquay] Failed to invalidate backend caches on external write.', error);
+        }
         for (const window of BrowserWindow.getAllWindows()) {
           if (window.isDestroyed()) continue;
           window.webContents.send('paperquay:event', 'paperquay://external-write', payload);

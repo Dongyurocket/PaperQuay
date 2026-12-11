@@ -52,11 +52,13 @@ function resolveMcpBundlePaths(root = repoRoot) {
 /**
  * Clone the shared options with the resolved root/outfile. Pass `write: false`
  * to dry-run the bundle (tests) or `outDir` to target a temporary directory.
+ * @param {{ root?: string, outDir?: string, outfile?: string, write?: boolean }} [args]
  */
 function createMcpBundleOptions({ root = repoRoot, outDir, outfile, write } = {}) {
   const paths = resolveMcpBundlePaths(root);
   const targetOutfile = outfile
     || (outDir ? path.join(path.resolve(outDir), MCP_BUNDLE_OUT_FILE) : paths.outfile);
+  /** @type {import('esbuild').BuildOptions} */
   const options = {
     ...MCP_BUNDLE_OPTIONS,
     absWorkingDir: paths.root,
@@ -67,10 +69,14 @@ function createMcpBundleOptions({ root = repoRoot, outDir, outfile, write } = {}
   return options;
 }
 
+/**
+ * @param {{ root?: string, outDir?: string, outfile?: string, write?: boolean }} [args]
+ */
 function createMcpWorkerBundleOptions({ root = repoRoot, outDir, outfile, write } = {}) {
   const paths = resolveMcpBundlePaths(root);
   const targetOutfile = outfile
     || (outDir ? path.join(path.resolve(outDir), MCP_BUNDLE_WORKER_OUT_FILE) : paths.workerOutfile);
+  /** @type {import('esbuild').BuildOptions} */
   const options = {
     ...MCP_WORKER_BUNDLE_OPTIONS,
     absWorkingDir: paths.root,

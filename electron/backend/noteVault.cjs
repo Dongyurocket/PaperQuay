@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { cleanString, now } = require('./utils.cjs');
+const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 const { parseMarkdownToTiptap } = require('../../src/shared/markdownToTiptap.cjs');
 
 // PaperQuay 笔记 Markdown vault 双向同步。
@@ -174,22 +175,135 @@ function contentHash(value) {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
 }
 
-function conflictPath(rel, timestamp) {
+function safeRealpathSync(filePath) {
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(filePath) : fs.realpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeExistingAncestor(filePath) {
+  const absolute = path.resolve(filePath);
+  const real = safeRealpathSync(absolute);
+  if (real) return real;
+  const suffix = [path.basename(absolute)];
+  let ancestor = path.dirname(absolute);
+  while (true) {
+    const realAncestor = safeRealpathSync(ancestor);
+    if (realAncestor) return path.join(realAncestor, ...suffix);
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) return absolute;
+    suffix.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+}
+
+async function safeRealpathAsync(filePath) {
+  try {
+    return fs.promises.realpath ? await fs.promises.realpath(filePath) : safeRealpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+async function canonicalizeExistingAncestorAsync(filePath) {
+  const absolute = path.resolve(filePath);
+  const real = await safeRealpathAsync(absolute);
+  if (real) return real;
+  const suffix = [path.basename(absolute)];
+  let ancestor = path.dirname(absolute);
+  while (true) {
+    const realAncestor = await safeRealpathAsync(ancestor);
+    if (realAncestor) return path.join(realAncestor, ...suffix);
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) return absolute;
+    suffix.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+}
+
+const { comparablePath } = require('../shared/pathUtils.cjs');
+
+/**
+ * 将 vault 内相对路径安全解析为真实绝对路径：
+ * 拒绝绝对路径、`..`、驱动器前缀、UNC/设备路径、ADS，以及经符号链接逃逸 vaultDir 的路径。
+ */
+function resolveVaultChildPath(vaultDir, rel, options = {}) {
+  if (typeof rel !== 'string') return null;
+  const raw = rel.trim();
+  if (!raw || raw.includes('\0')) return null;
+  if (hasUnsafePathSyntax(raw) || isUncPath(raw)) return null;
+  if (path.isAbsolute(raw) || /^[a-zA-Z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) {
+    return null;
+  }
+  const segments = raw.split(/[\\/]+/);
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..' || segment.includes(':'))) {
+    return null;
+  }
+  const verifyRealpath = options.verifyRealpath !== false;
+  const canonicalVaultRoot = options.canonicalVaultRoot
+    || (verifyRealpath ? canonicalizeExistingAncestor(path.resolve(vaultDir)) : path.resolve(vaultDir));
+  const candidate = path.resolve(canonicalVaultRoot, ...segments);
+  const resolvedCandidate = verifyRealpath ? canonicalizeExistingAncestor(candidate) : candidate;
+  if (
+    !isWithinRoot(resolvedCandidate, canonicalVaultRoot)
+    || comparablePath(resolvedCandidate) === comparablePath(canonicalVaultRoot)
+  ) {
+    return null;
+  }
+  return resolvedCandidate;
+}
+
+function* resolveVerifiedVaultChildFlow(vaultDir, rel, canonicalVaultRoot) {
+  const candidate = resolveVaultChildPath(vaultDir, rel, { canonicalVaultRoot, verifyRealpath: false });
+  if (!candidate) return null;
+  const realTarget = yield { type: 'realpath', abs: candidate };
+  if (
+    !realTarget
+    || !isWithinRoot(realTarget, canonicalVaultRoot)
+    || comparablePath(realTarget) === comparablePath(canonicalVaultRoot)
+  ) {
+    return null;
+  }
+  return realTarget;
+}
+
+function isConflictMarkdownFile(rel, fields) {
+  if (cleanString(fields?.conflictOf)) return true;
+  return /--conflict-\d{8}-\d{6}(?:-\d+)?\.md$/i.test(path.basename(rel));
+}
+
+function buildConflictFileContent(fields, body, noteId, timestamp) {
+  const nextFields = { ...(fields && typeof fields === 'object' ? fields : {}) };
+  delete nextFields.id;
+  nextFields.conflictOf = noteId;
+  nextFields.conflictAt = new Date(timestamp).toISOString();
+  const normalizedBody = String(body || '').replace(/^\n+/, '');
+  return `${encodeFrontmatter(nextFields)}\n\n${normalizedBody}${normalizedBody.endsWith('\n') ? '' : '\n'}`;
+}
+
+function conflictPath(rel, timestamp, sequence = 0) {
   const extension = path.extname(rel);
   const base = rel.slice(0, -extension.length);
   const stamp = new Date(timestamp).toISOString()
     .replace(/[-:]/g, '')
     .replace('T', '-')
     .slice(0, 15);
-  return `${base}--conflict-${stamp}${extension || '.md'}`;
+  const suffix = sequence > 0 ? `-${sequence + 1}` : '';
+  return `${base}--conflict-${stamp}${suffix}${extension || '.md'}`;
 }
 
-function* listMarkdownFilesFlow(rootDir) {
+function* listMarkdownFilesFlow(rootDir, canonicalVaultRoot) {
+  const vaultRoot = canonicalVaultRoot || path.resolve(rootDir);
   const result = [];
   const stack = [''];
   while (stack.length > 0) {
     const rel = stack.pop();
-    const abs = rel ? path.join(rootDir, rel) : rootDir;
+    const abs = rel
+      ? resolveVaultChildPath(rootDir, rel, { canonicalVaultRoot: vaultRoot, verifyRealpath: false })
+      : vaultRoot;
+    if (!abs) continue;
     let entries = [];
     try {
       entries = yield { type: 'readdir', abs };
@@ -198,31 +312,93 @@ function* listMarkdownFilesFlow(rootDir) {
     }
     for (const entry of entries) {
       if (entry.name.startsWith('.')) continue;
+      if (typeof entry.isSymbolicLink === 'function' && entry.isSymbolicLink()) continue;
       const entryRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
-        stack.push(entryRel);
-      } else if (/\.md$/i.test(entry.name)) {
-        result.push(entryRel);
+        const verifiedDir = yield* resolveVerifiedVaultChildFlow(rootDir, entryRel, vaultRoot);
+        if (verifiedDir) {
+          stack.push(entryRel);
+        }
+      } else if (entry.isFile() && /\.md$/i.test(entry.name)) {
+        if (resolveVaultChildPath(rootDir, entryRel, { canonicalVaultRoot: vaultRoot, verifyRealpath: false })) {
+          result.push(entryRel);
+        }
       }
     }
   }
   return result;
 }
 
+function assertPathWithinVaultSync(targetPath, vaultRoot) {
+  if (!vaultRoot) return;
+  const canonicalTarget = canonicalizeExistingAncestor(targetPath);
+  if (!isWithinRoot(canonicalTarget, vaultRoot)) {
+    /** @type {Error & { code?: string }} */
+    const error = new Error(`Vault path escaped root: ${targetPath}`);
+    error.code = 'EPERM';
+    throw error;
+  }
+}
+
+async function assertPathWithinVaultAsync(targetPath, vaultRoot) {
+  if (!vaultRoot) return;
+  const canonicalTarget = await canonicalizeExistingAncestorAsync(targetPath);
+  if (!isWithinRoot(canonicalTarget, vaultRoot)) {
+    /** @type {Error & { code?: string }} */
+    const error = new Error(`Vault path escaped root: ${targetPath}`);
+    error.code = 'EPERM';
+    throw error;
+  }
+}
+
 function executeIo(operation) {
   switch (operation.type) {
-    case 'readFile':
+    case 'readFile': {
+      const stat = fs.lstatSync(operation.abs);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        /** @type {Error & { code?: string }} */
+        const error = new Error(`Refusing to read symbolic link or non-file in vault: ${operation.abs}`);
+        error.code = 'EPERM';
+        throw error;
+      }
       return fs.readFileSync(operation.abs, operation.encoding || 'utf8');
+    }
     case 'stat':
       return fs.statSync(operation.abs);
     case 'readdir':
       return fs.readdirSync(operation.abs, { withFileTypes: true });
+    case 'realpath':
+      return canonicalizeExistingAncestor(operation.abs);
     case 'mkdir':
+      assertPathWithinVaultSync(operation.dir, operation.vaultRoot);
       return fs.mkdirSync(operation.dir, { recursive: true });
-    case 'writeFile':
+    case 'writeFile': {
+      assertPathWithinVaultSync(path.dirname(operation.abs), operation.vaultRoot);
+      let existingStat = null;
+      try {
+        existingStat = fs.lstatSync(operation.abs);
+      } catch (error) {
+        if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+      }
+      if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+        /** @type {Error & { code?: string }} */
+        const error = new Error(`Refusing to overwrite symbolic link or non-file in vault: ${operation.abs}`);
+        error.code = 'EPERM';
+        throw error;
+      }
       return fs.writeFileSync(operation.abs, operation.data, operation.encoding || 'utf8');
-    case 'remove':
-      return fs.rmSync(operation.abs, { force: true });
+    }
+    case 'remove': {
+      let stat;
+      try {
+        stat = fs.lstatSync(operation.abs);
+      } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return undefined;
+        throw error;
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+      return fs.unlinkSync(operation.abs);
+    }
     case 'utimes':
       return fs.utimesSync(operation.abs, operation.mtime, operation.mtime);
     default:
@@ -232,18 +408,52 @@ function executeIo(operation) {
 
 async function executeIoAsync(operation) {
   switch (operation.type) {
-    case 'readFile':
+    case 'readFile': {
+      const stat = await fs.promises.lstat(operation.abs);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        /** @type {Error & { code?: string }} */
+        const error = new Error(`Refusing to read symbolic link or non-file in vault: ${operation.abs}`);
+        error.code = 'EPERM';
+        throw error;
+      }
       return fs.promises.readFile(operation.abs, operation.encoding || 'utf8');
+    }
     case 'stat':
       return fs.promises.stat(operation.abs);
     case 'readdir':
       return fs.promises.readdir(operation.abs, { withFileTypes: true });
+    case 'realpath':
+      return canonicalizeExistingAncestorAsync(operation.abs);
     case 'mkdir':
+      await assertPathWithinVaultAsync(operation.dir, operation.vaultRoot);
       return fs.promises.mkdir(operation.dir, { recursive: true });
-    case 'writeFile':
+    case 'writeFile': {
+      await assertPathWithinVaultAsync(path.dirname(operation.abs), operation.vaultRoot);
+      let existingStat = null;
+      try {
+        existingStat = await fs.promises.lstat(operation.abs);
+      } catch (error) {
+        if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
+      }
+      if (existingStat && (existingStat.isSymbolicLink() || !existingStat.isFile())) {
+        /** @type {Error & { code?: string }} */
+        const error = new Error(`Refusing to overwrite symbolic link or non-file in vault: ${operation.abs}`);
+        error.code = 'EPERM';
+        throw error;
+      }
       return fs.promises.writeFile(operation.abs, operation.data, operation.encoding || 'utf8');
-    case 'remove':
-      return fs.promises.rm(operation.abs, { force: true });
+    }
+    case 'remove': {
+      let stat;
+      try {
+        stat = await fs.promises.lstat(operation.abs);
+      } catch (error) {
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return undefined;
+        throw error;
+      }
+      if (stat.isSymbolicLink() || !stat.isFile()) return undefined;
+      return fs.promises.unlink(operation.abs);
+    }
     case 'utimes':
       return fs.promises.utimes(operation.abs, operation.mtime, operation.mtime);
     default:
@@ -765,11 +975,25 @@ function createNoteVault(context) {
     };
   }
 
+  function assertVaultDirAllowed(dir) {
+    if (!dir) return;
+    if (isUncPath(dir) || hasUnsafePathSyntax(dir)) {
+      throw new Error(`笔记 vault 目录路径不安全：${dir}`);
+    }
+    // 用 manifest 探测子文件路径而非仅测 dir 本身，防止 <knownAttachmentDir>/evil.pdf 借 .pdf 写例外绕过。
+    const probeFile = path.join(dir, VAULT_MANIFEST_NAME);
+    if (context.pathPolicy && typeof context.pathPolicy.isWriteAllowed === 'function' && !context.pathPolicy.isWriteAllowed(probeFile)) {
+      throw new Error('笔记 vault 目录未经授权，请通过目录选择框重新选择。');
+    }
+  }
+
   async function updateSettings(settings) {
+    const dir = cleanString(settings?.dir);
+    assertVaultDirAllowed(dir);
     const library = store.load();
     library.settings = {
       ...library.settings,
-      notesVaultDir: cleanString(settings?.dir),
+      notesVaultDir: dir,
       notesVaultUpdatedAtMs: now(),
     };
     // 只写设置；整库保存会用旧快照覆盖并发的桌面/MCP 写入。
@@ -809,17 +1033,17 @@ function createNoteVault(context) {
 
   function* syncVaultFlow(vaultDir, options, stats) {
     yield { type: 'mkdir', dir: vaultDir };
+    const canonicalVaultRoot = yield { type: 'realpath', abs: path.resolve(vaultDir) };
 
     const manifest = yield* loadManifestFlow(vaultDir);
     const createdFolders = [];
-    const conflictNotes = new Set();
     const libraryPapers = store.load()?.papers;
     const papersById = new Map(
       (Array.isArray(libraryPapers) ? libraryPapers : []).map((paper) => [paper.id, paper]),
     );
 
     // ---- 阶段 1：导入（vault → DB）----
-    const files = yield* listMarkdownFilesFlow(vaultDir);
+    const files = yield* listMarkdownFilesFlow(vaultDir, canonicalVaultRoot);
     yield YIELD_OPERATION;
     let folders = noteStore.listFolders();
     // 同步必须看到全量笔记：listNotes 默认只返回 500 条，用它做后续清理判断会误删文件。
@@ -840,7 +1064,11 @@ function createNoteVault(context) {
       notesById.set(note.id, note);
     };
     for (const rel of files) {
-      const abs = path.join(vaultDir, rel);
+      const abs = resolveVaultChildPath(vaultDir, rel, { canonicalVaultRoot, verifyRealpath: false });
+      if (!abs) {
+        stats.skipped += 1;
+        continue;
+      }
       let raw;
       let stat;
       try {
@@ -851,6 +1079,11 @@ function createNoteVault(context) {
         continue;
       }
       const { fields, body } = decodeFrontmatter(raw);
+      // 冲突副本只供用户人工审阅，绝不再次匹配原笔记 id 或当作新笔记导入。
+      if (isConflictMarkdownFile(rel, fields)) {
+        stats.skipped += 1;
+        continue;
+      }
       const noteId = cleanString(fields.id);
       const titleFromFile = cleanString(
         path.basename(rel, path.extname(rel)).replace(/--[A-Za-z0-9_-]{4,}$/, ''),
@@ -887,13 +1120,28 @@ function createNoteVault(context) {
           (!meta.exportedUpdatedAt && stat.mtimeMs > Number(existing.updatedAt) + 1000);
 
         if (contentChanged && fileChangedSinceExport && dbChangedSinceExport) {
-          const conflictRel = conflictPath(rel, Date.now());
-          const conflictAbs = path.join(vaultDir, conflictRel);
-          yield { type: 'mkdir', dir: path.dirname(conflictAbs) };
-          yield { type: 'writeFile', abs: conflictAbs, data: raw };
+          const conflictTimestamp = Date.now();
+          let conflictRel = conflictPath(rel, conflictTimestamp, 0);
+          let conflictAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, conflictRel, canonicalVaultRoot);
+          for (let seq = 1; conflictAbs && seq < 50; seq += 1) {
+            let existsAlready = false;
+            try {
+              yield { type: 'stat', abs: conflictAbs };
+              existsAlready = true;
+            } catch {
+              existsAlready = false;
+            }
+            if (!existsAlready) break;
+            conflictRel = conflictPath(rel, conflictTimestamp, seq);
+            conflictAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, conflictRel, canonicalVaultRoot);
+          }
+          if (conflictAbs) {
+            const conflictData = buildConflictFileContent(fields, body, noteId, conflictTimestamp);
+            yield { type: 'mkdir', dir: path.dirname(conflictAbs) };
+            yield { type: 'writeFile', abs: conflictAbs, data: conflictData };
+          }
           stats.conflicts += 1;
           stats.skipped += 1;
-          conflictNotes.add(noteId);
         } else if (contentChanged && (fileIsNewer || fileChangedSinceExport)) {
           const folderId = resolveFolderByPath(dirSegments, folders, createdFolders);
           const saved = noteStore.updateNote({
@@ -954,20 +1202,40 @@ function createNoteVault(context) {
     const exportNotesById = new Map(notes.map((item) => [item.id, item]));
     yield YIELD_OPERATION;
 
+    const verifiedFolderDirs = new Map([['', canonicalVaultRoot]]);
     for (const note of notes) {
-      if (conflictNotes.has(note.id)) continue;
       const folderPath = buildFolderPath(note.folderId, foldersById);
+      if (!verifiedFolderDirs.has(folderPath)) {
+        const verifiedDir = yield* resolveVerifiedVaultChildFlow(vaultDir, folderPath, canonicalVaultRoot);
+        verifiedFolderDirs.set(folderPath, verifiedDir);
+      }
+      if (!verifiedFolderDirs.get(folderPath)) {
+        // 目标文件夹经符号链接/junction 逃逸出 vaultDir：拒绝读或写。
+        stats.skipped += 1;
+        continue;
+      }
       const baseName = sanitizeFileName(note.title);
       const expectedPrefix = folderPath ? `${folderPath}/` : '';
       // 标题或文件夹变化都让文件名跟随，旧文件在下方按 manifest 清理。
       let rel = `${expectedPrefix}${baseName}.md`;
+      let targetAbs = resolveVaultChildPath(vaultDir, rel, { canonicalVaultRoot, verifyRealpath: false });
+      if (!targetAbs) continue;
 
       const content = buildNoteFileContent(note, folderPath, papersById, exportNotesById);
       let existingContent = null;
+      let targetBlocked = false;
       try {
-        existingContent = yield { type: 'readFile', abs: path.join(vaultDir, rel), encoding: 'utf8' };
-      } catch {
+        existingContent = yield { type: 'readFile', abs: targetAbs, encoding: 'utf8' };
+      } catch (error) {
+        if (error?.code === 'EPERM') {
+          // 目标位置是符号链接或非普通文件：跳过写入，避免覆盖外部文件。
+          targetBlocked = true;
+        }
         existingContent = null;
+      }
+      if (targetBlocked) {
+        stats.skipped += 1;
+        continue;
       }
 
       if (existingContent !== content) {
@@ -979,14 +1247,23 @@ function createNoteVault(context) {
           (existingContent !== null && existingContent.includes(`id: ${note.id}\n`));
         if (existingContent !== null && !isOwnFile) {
           rel = `${expectedPrefix}${baseName}--${note.id.slice(-6)}.md`;
+          targetAbs = resolveVaultChildPath(vaultDir, rel, { canonicalVaultRoot, verifyRealpath: false });
+          if (!targetAbs) continue;
         }
-        const abs = path.join(vaultDir, rel);
-        yield { type: 'mkdir', dir: path.dirname(abs) };
-        yield { type: 'writeFile', abs, data: content };
+        try {
+          yield { type: 'mkdir', dir: path.dirname(targetAbs), vaultRoot: canonicalVaultRoot };
+          yield { type: 'writeFile', abs: targetAbs, data: content, vaultRoot: canonicalVaultRoot };
+        } catch (error) {
+          if (error?.code === 'EPERM') {
+            stats.skipped += 1;
+            continue;
+          }
+          throw error;
+        }
         // mtime 对齐 updatedAt，让阶段 1 的新旧比较在下次同步时稳定。
         const mtime = new Date(Number(note.updatedAt) || Date.now());
         try {
-          yield { type: 'utimes', abs, mtime };
+          yield { type: 'utimes', abs: targetAbs, mtime };
         } catch {
           // utimes 失败不影响正确性，只是下次同步可能多一次导入判断。
         }
@@ -996,10 +1273,13 @@ function createNoteVault(context) {
       // 旧路径（重命名/移动后）清理。
       const previousRel = manifest.files[note.id];
       if (previousRel && previousRel !== rel) {
-        try {
-          yield { type: 'remove', abs: path.join(vaultDir, previousRel) };
-        } catch {
-          // 忽略清理失败。
+        const previousAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, previousRel, canonicalVaultRoot);
+        if (previousAbs) {
+          try {
+            yield { type: 'remove', abs: previousAbs };
+          } catch {
+            // 忽略清理失败。
+          }
         }
       }
 
@@ -1028,11 +1308,14 @@ function createNoteVault(context) {
     } else {
       stats.removalConfirmationRequired = false;
       for (const [noteId, rel] of pendingRemovals) {
-        try {
-          yield { type: 'remove', abs: path.join(vaultDir, rel) };
-          stats.removed += 1;
-        } catch {
-          // 忽略清理失败。
+        const removeAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, rel, canonicalVaultRoot);
+        if (removeAbs) {
+          try {
+            yield { type: 'remove', abs: removeAbs };
+            stats.removed += 1;
+          } catch {
+            // 忽略清理失败。
+          }
         }
         delete manifest.files[noteId];
         delete manifest.metadata[noteId];
@@ -1046,18 +1329,28 @@ function createNoteVault(context) {
     return stats;
   }
 
-  // 正在运行的调度器同步（background:true）。禁用自动同步时由 cancelAutoSync()
-  // 请求中止；同一时刻只跟踪最新一次自动同步（重叠同步不应发生）。
-  let activeAutoSync = null;
+  // 正在运行的调度器同步（background:true）集合与全局串行互斥锁。
+  const activeAutoSyncHandles = new Set();
+  let activeSyncPromise = null;
 
-  // 返回 stats（小 vault，同步完成）或 Promise<stats>（大 vault / 后台模式）。
-  // 调用方统一 await 即可兼容两种返回；直接读取属性的旧调用只在小 vault 下成立。
+  function trackSyncResult(result) {
+    if (!result || typeof result.then !== 'function') return result;
+    const tracked = Promise.resolve(result).finally(() => {
+      if (activeSyncPromise === tracked) activeSyncPromise = null;
+    });
+    activeSyncPromise = tracked;
+    return tracked;
+  }
+
+  // 返回 stats（小 vault，同步完成）或 Promise<stats>（大 vault / 后台模式 / 排队串行）。
+  // 调用方统一 await 即可兼容两种返回；直接读取属性的旧调用只在无并发的小 vault 下成立。
   function syncNow(options = {}) {
     const settings = getSettings();
     const vaultDir = settings.dir;
     if (!vaultDir) {
       throw new Error('笔记 vault 目录未配置，请先在设置中选择目录。');
     }
+    assertVaultDirAllowed(vaultDir);
 
     const stats = createSyncStats(vaultDir);
     const externalCancelled = createCancellationCheck(options);
@@ -1077,22 +1370,35 @@ function createNoteVault(context) {
     const run = () => driveFlow(syncVaultFlow(vaultDir, options, stats), driveOptions);
 
     if (options.background === true) {
-      // 后台（调度器）同步：登记到 activeAutoSync；从微任务 + 异步驱动起步，
-      // 调用栈内不做文件 IO。
-      activeAutoSync = handle;
-      return Promise.resolve()
-        .then(run)
+      // 后台（调度器）同步：登记到 activeAutoSyncHandles 并排队等待前序同步结束；
+      // 从微任务 + 异步驱动起步，调用栈内不做文件 IO。
+      const previous = activeSyncPromise;
+      activeAutoSyncHandles.add(handle);
+      const start = () => (shouldCancel() ? { ...stats, cancelled: true } : run());
+      const chained = (previous ? previous.catch(() => undefined) : Promise.resolve())
+        .then(start)
         .finally(() => {
-          if (activeAutoSync === handle) activeAutoSync = null;
+          activeAutoSyncHandles.delete(handle);
         });
+      return trackSyncResult(chained);
     }
-    return run();
+
+    if (activeSyncPromise) {
+      // 手动同步等待在途同步干净落盘后再串行启动，避免中途打断 Stage 1 导入导致无 id 文件重复建笔记。
+      const previous = activeSyncPromise;
+      const chained = previous.catch(() => undefined).then(run);
+      return trackSyncResult(chained);
+    }
+
+    return trackSyncResult(run());
   }
 
-  // 中止在跑的调度器同步；返回是否确有任务被请求取消。手动同步不受影响。
+  // 中止所有在跑/排队的调度器同步；返回是否确有任务被请求取消。手动同步不受影响。
   function cancelAutoSync() {
-    if (!activeAutoSync) return false;
-    activeAutoSync.cancel();
+    if (activeAutoSyncHandles.size === 0) return false;
+    for (const handle of activeAutoSyncHandles) {
+      handle.cancel();
+    }
     return true;
   }
 
@@ -1108,6 +1414,7 @@ module.exports = {
   createNoteVault,
   decodeFrontmatter,
   encodeFrontmatter,
+  resolveVaultChildPath,
   sanitizeFileName,
   serializeNoteMarkdown,
   // 驱动层导出供测试注入假 IO 基准（1000 文件让出断言）。

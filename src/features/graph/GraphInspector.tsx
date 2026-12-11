@@ -18,6 +18,7 @@ import type {
 } from '../../types/knowledgeGraph.ts';
 import { GRAPH_EDGE_COLORS, localizeGraphNodeType, localizeNoteHealthIssue } from './graphPresentation.ts';
 import { cn } from '../../utils/cn';
+import { isImeComposing } from '../../utils/ime';
 
 export type GraphInspectorTab = 'overview' | 'connections' | 'stats';
 
@@ -110,29 +111,42 @@ export function GraphInspector(props: GraphInspectorProps) {
 
       {node ? (
         <>
-          <div className="flex shrink-0 gap-1 border-b border-[var(--pq-border)] px-2 py-1.5">
+          <div
+            role="tablist"
+            aria-label={props.l('节点详情页签', 'Node details tabs')}
+            className="flex shrink-0 gap-1 border-b border-[var(--pq-border)] px-2 py-1.5"
+          >
             {([
               ['overview', props.l('概览', 'Overview')],
               ['connections', props.l(`连接 ${props.connections.length}`, `Links ${props.connections.length}`)],
               ['stats', props.l('统计', 'Stats')],
-            ] as const).map(([id, zh]) => (
+            ] as const).map(([id, label]) => (
               <button
                 key={id}
+                id={`graph-inspector-tab-${id}`}
                 type="button"
+                role="tab"
+                aria-selected={tab === id}
+                aria-controls={`graph-inspector-panel-${id}`}
                 onClick={() => setTab(id)}
                 className={cn(
-                  'h-7 rounded-[var(--pq-radius-sm)] px-2 text-[11px] font-medium transition',
+                  'h-7 rounded-[var(--pq-radius-sm)] px-2 text-[11px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]',
                   tab === id
                     ? 'bg-[var(--pq-bg-secondary)] text-[var(--pq-text)]'
                     : 'text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
                 )}
               >
-                {zh}
+                {label}
               </button>
             ))}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-3">
+          <div
+            role="tabpanel"
+            id={`graph-inspector-panel-${tab}`}
+            aria-labelledby={`graph-inspector-tab-${tab}`}
+            className="min-h-0 flex-1 overflow-y-auto p-3"
+          >
             {tab === 'overview' ? (
               <>
                 {node.subtitle ? (
@@ -229,8 +243,9 @@ export function GraphInspector(props: GraphInspectorProps) {
                   </button>
                   <button
                     type="button"
+                    disabled={!(node.type === 'paper' || node.type === 'note') || Boolean(node.isAggregatedCluster)}
                     onClick={() => props.onStartQuickRelation(node)}
-                    className="pq-button h-8 px-3 text-xs"
+                    className="pq-button h-8 px-3 text-xs disabled:opacity-40"
                   >
                     <Link2 className="mr-1 h-3.5 w-3.5" /> {props.l('连线', 'Link')}
                   </button>
@@ -311,7 +326,8 @@ export function GraphInspector(props: GraphInspectorProps) {
                               type="button"
                               onClick={() => props.onSelectEdge(connection)}
                               title={props.l('查看关系详情', 'Inspect relation')}
-                              className="shrink-0 rounded px-1 py-0.5 text-[10px] text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface)] hover:text-[var(--pq-text)]"
+                              aria-label={props.l('查看关系详情', 'Inspect relation')}
+                              className="shrink-0 rounded px-1 py-0.5 text-[10px] text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
                             >
                               {directionLabel(connection, node, props.l)}
                             </button>
@@ -478,16 +494,26 @@ export function GraphInspector(props: GraphInspectorProps) {
               <input
                 value={props.edgeEdit.label}
                 maxLength={80}
+                aria-label={props.l('关系名', 'Relation label')}
                 onChange={(event) => props.onEdgeEditChange({ ...props.edgeEdit as GraphEdgeEditState, label: event.target.value })}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !isImeComposing(event)) {
+                    event.preventDefault();
+                    if (!props.edgeEdit?.working && props.edgeEdit?.label.trim()) {
+                      props.onSaveEdgeEdit();
+                    }
+                  }
+                }}
                 placeholder={props.l('关系名（最多 80 字）', 'Relation label (max 80 chars)')}
-                className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] outline-none"
+                className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
               />
               <textarea
                 value={props.edgeEdit.description}
                 maxLength={2000}
+                aria-label={props.l('关系说明', 'Relation description')}
                 onChange={(event) => props.onEdgeEditChange({ ...props.edgeEdit as GraphEdgeEditState, description: event.target.value })}
                 placeholder={props.l('说明（最多 2000 字）', 'Description (max 2000 chars)')}
-                className="min-h-14 w-full resize-none rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 py-2 text-xs leading-5 text-[var(--pq-text)] outline-none"
+                className="min-h-14 w-full resize-none rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 py-2 text-xs leading-5 text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
               />
               <label className="flex items-center gap-2 text-xs text-[var(--pq-text-muted)]">
                 {props.l('权重', 'Weight')}
@@ -496,9 +522,10 @@ export function GraphInspector(props: GraphInspectorProps) {
                   min={0.1}
                   max={1}
                   step={0.01}
+                  aria-label={props.l('关系权重', 'Relation weight')}
                   value={props.edgeEdit.weight}
                   onChange={(event) => props.onEdgeEditChange({ ...props.edgeEdit as GraphEdgeEditState, weight: Number(event.target.value) })}
-                  className="flex-1 accent-[var(--pq-accent)]"
+                  className="flex-1 accent-[var(--pq-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
                 />
                 <span className="w-10 text-right tabular-nums text-[var(--pq-text)]">{props.edgeEdit.weight.toFixed(2)}</span>
               </label>

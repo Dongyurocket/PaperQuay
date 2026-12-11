@@ -182,18 +182,31 @@ module.exports = { resolveNoteEmbedding, noteModelKey, indexNote, createNoteInde
 // MCP writes close their noteStore immediately. Index snapshots without retaining
 // that connection; close the single per-directory worker when the queue drains.
 const externalQueues = new Map();
-function enqueueExternalNote(appPaths, note) {
-  if (!note.deletedAt && !resolveNoteEmbedding(appPaths)) return;
-  let queue = externalQueues.get(appPaths.ragDatabasePath);
-  if (!queue) {
-    queue = new Map();
-    externalQueues.set(appPaths.ragDatabasePath, queue);
+const activeExternalDrains = new Set();
+
+function isMcpEmbeddingDisabled() {
+  return String(process.env.PAPERQUAY_MCP_EMBEDDING || '').trim().toLowerCase() === 'off';
+}
+
+function enqueueExternalNote(appPaths, note, options = {}) {
+  if (!note.deletedAt && (isMcpEmbeddingDisabled() || !resolveNoteEmbedding(appPaths))) return;
+  const key = appPaths.ragDatabasePath;
+  let state = externalQueues.get(key);
+  if (!state) {
+    const queue = new Map();
+    const createWorkerStore = typeof options.createWorkerStore === 'function'
+      ? options.createWorkerStore
+      : (paths, workerOpts) => require('./ragWorkerHost.cjs').createRagWorkerStore(paths, workerOpts);
+    let resolveDone;
+    const done = new Promise((resolve) => { resolveDone = resolve; });
+    state = { key, queue, done, worker: null, cancelled: false };
+    externalQueues.set(key, state);
+    activeExternalDrains.add(state);
     setImmediate(async () => {
-      const { createRagWorkerStore } = require('./ragWorkerHost.cjs');
-      let worker;
       try {
-        worker = createRagWorkerStore(appPaths);
-        while (queue.size) {
+        if (state.cancelled) return;
+        state.worker = createWorkerStore(appPaths, { skipOrphanStagingCleanup: true });
+        while (!state.cancelled && queue.size) {
           const [id, snapshot] = queue.entries().next().value;
           queue.delete(id);
           const { createNoteStore } = require('./noteStore.cjs');
@@ -201,9 +214,11 @@ function enqueueExternalNote(appPaths, note) {
           let latest;
           try { latest = notes.getNote({ id, includeDeleted: true }); }
           finally { notes.close(); }
-          const embedding = resolveNoteEmbedding(appPaths);
+          const embedding = isMcpEmbeddingDisabled() ? null : resolveNoteEmbedding(appPaths);
           if (!latest) latest = snapshot;
           if (!latest.deletedAt && !embedding) continue;
+          const worker = state.worker;
+          if (state.cancelled || !worker) return;
           try {
             if (latest.deletedAt) await worker.removeNoteIndex({ id });
             else await worker.indexNote({ note: latest, embedding });
@@ -213,14 +228,85 @@ function enqueueExternalNote(appPaths, note) {
       } catch (error) {
         console.warn('[paperquay] MCP note worker unavailable.', error.message);
       } finally {
-        externalQueues.delete(appPaths.ragDatabasePath);
+        if (externalQueues.get(key) === state) {
+          externalQueues.delete(key);
+        }
+        const worker = state.worker;
+        state.worker = null;
         if (worker) {
           try { await worker.close(); }
           catch (error) { console.warn('[paperquay] MCP note worker close failed.', error.message); }
         }
+        activeExternalDrains.delete(state);
+        resolveDone();
       }
     });
   }
-  queue.set(note.id, note);
+  state.queue.set(note.id, note);
 }
+
+/**
+ * Wait for pending MCP external note embedding queues to finish indexing and close
+ * their workers, bounded by `timeoutMs`.
+ */
+async function drainExternalQueues({ timeoutMs = 5000, ragDatabasePath = '' } = {}) {
+  const matchKey = typeof ragDatabasePath === 'string' && ragDatabasePath.trim()
+    ? ragDatabasePath.trim()
+    : '';
+  const collectStates = () => (
+    matchKey
+      ? [...activeExternalDrains].filter((entry) => entry.key === matchKey)
+      : [...activeExternalDrains]
+  );
+
+  if (collectStates().length === 0) {
+    return { drained: true, timedOut: false, remaining: 0 };
+  }
+
+  const budget = Number(timeoutMs);
+  const waitAll = async () => {
+    let states = collectStates();
+    while (states.length > 0) {
+      await Promise.allSettled(states.map((entry) => entry.done));
+      states = collectStates();
+    }
+  };
+
+  if (!(budget > 0)) {
+    await waitAll();
+    const remaining = collectStates().length;
+    return { drained: remaining === 0, timedOut: false, remaining };
+  }
+
+  let timer;
+  const timedOut = await Promise.race([
+    waitAll().then(() => false),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(true), budget);
+      timer.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+
+  const remainingStates = collectStates();
+  if (timedOut && remainingStates.length > 0) {
+    await Promise.allSettled(
+      remainingStates.map((entry) => {
+        entry.cancelled = true;
+        entry.queue.clear();
+        if (externalQueues.get(entry.key) === entry) {
+          externalQueues.delete(entry.key);
+        }
+        const worker = entry.worker;
+        entry.worker = null;
+        return worker ? worker.close({ timeoutMs: 0 }) : Promise.resolve();
+      }),
+    );
+  }
+
+  const remaining = collectStates().length;
+  return { drained: !timedOut && remaining === 0, timedOut, remaining };
+}
+
 module.exports.enqueueExternalNote = enqueueExternalNote;
+module.exports.drainExternalQueues = drainExternalQueues;

@@ -9,6 +9,7 @@ const {
   safeFileName,
   now,
 } = require('./utils.cjs');
+const { comparablePath } = require('../shared/pathUtils.cjs');
 const {
   DEFAULT_DOWNLOAD_MAX_BYTES,
   DEFAULT_DOWNLOAD_TIMEOUT_MS,
@@ -23,11 +24,6 @@ const MINERU_OUTPUT_FILE_NAMES = new Set([
   'middle.json',
   'full.md',
 ]);
-
-function comparablePath(filePath) {
-  const resolved = path.resolve(filePath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
 
 const RETRIABLE_WRITE_ERROR_CODES = new Set([
   'EBUSY',
@@ -44,6 +40,38 @@ function isRetriableWriteError(error) {
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+function delayWithSignal(milliseconds, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort);
+      resolve(true);
+    }, milliseconds);
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+  });
+}
+
+function imageFingerprint(image) {
+  if (!image || image.isEmpty?.()) return null;
+  if (typeof image.toBitmap === 'function') {
+    const size = typeof image.getSize === 'function' ? image.getSize() : null;
+    const raw = Buffer.from(image.toBitmap());
+    return { kind: 'bitmap', width: size?.width ?? 0, height: size?.height ?? 0, data: raw };
+  }
+  return { kind: 'png', width: 0, height: 0, data: Buffer.from(image.toPNG()) };
+}
+
+function isSameImageFingerprint(left, right) {
+  if (!left && !right) return true;
+  if (!left || !right) return false;
+  if (left.kind !== right.kind || left.width !== right.width || left.height !== right.height) return false;
+  return left.data.equals(right.data);
 }
 
 function isSamePath(left, right) {
@@ -141,7 +169,7 @@ function isWithinRoot(absolutePath, root) {
 
 function createFileCommands(context) {
   const { appPaths, approvedWritePaths, store } = context;
-  const { createPathPolicy } = require('./pathPolicy.cjs');
+  const { createPathPolicy, hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
   // 生产环境由 backend 注入与协议处理器共用的策略；测试可省略，按同样规则自建。
   const pathPolicy = context.pathPolicy ?? createPathPolicy({
     appPaths,
@@ -151,8 +179,14 @@ function createFileCommands(context) {
   });
   // 测试可注入目录列举器，模拟 OS 级不可读（EPERM/EACCES）。
   const listMineruCacheEntries = context.listMineruCacheEntries ?? listPaperQuayMineruCacheEntries;
-  // 测试可注入 shell；运行时使用 Electron 的 shell。
+  // 测试可注入 shell/clipboard/spawn/platform；运行时使用 Electron 原生对象。
   const shellApi = context.shell ?? shell;
+  const clipboardApi = context.clipboard ?? clipboard;
+  const spawnApi = context.spawn ?? spawn;
+  const platform = context.platform ?? process.platform;
+  const screenshotPollIntervalMs = resolveLimit(context.screenshotPollIntervalMs, 250);
+  const screenshotTimeoutMs = resolveLimit(context.screenshotTimeoutMs, 120_000);
+  let activeScreenshotCapture = null;
   // 自定义 MinerU 缓存目录由目录对话框授权并持久化；不再直接信任
   // 渲染层可写的配置文件（否则一次 write_text_file 就能把它改成 C:\）。
 
@@ -197,6 +231,7 @@ function createFileCommands(context) {
 
     const code = lastError?.code ? `${lastError.code}: ` : '';
     const message = lastError instanceof Error ? lastError.message : String(lastError ?? 'unknown error');
+    /** @type {Error & { code?: string; cause?: unknown }} */
     const wrapped = new Error(`写入文本文件失败: ${filePath}: ${code}${message}`);
     wrapped.code = lastError?.code;
     wrapped.cause = lastError;
@@ -208,35 +243,46 @@ function createFileCommands(context) {
   }
 
   /**
-   * 「在文件夹中显示」允许的范围：应用数据、文库存储、译版目录、MinerU 缓存、
-   * 远程下载目录、已批准的写入路径，以及文库附件（原始/存储路径）所在目录。
-   * 只做定位，不执行文件；范围外路径一律拒绝。
+   * 「在文件夹中显示」统一复用 pathPolicy 语义：
+   * 拒绝 UNC/ADS/设备路径，经 realpath 归一化后放行已授权读/写根及文库附件所在目录，
+   * 不再直接信任未经授权的 settings.translatedPdfDir。
    */
-  function isRevealAllowed(absolutePath) {
+  function isRevealAllowed(rawPath) {
+    const trimmed = cleanString(rawPath);
+    if (!trimmed || isUncPath(trimmed) || hasUnsafePathSyntax(trimmed)) {
+      return false;
+    }
+    if (pathPolicy.isReadAllowed(trimmed) || pathPolicy.isWriteAllowed(trimmed)) {
+      return true;
+    }
+    // 生产 store 已实现 isKnownAttachmentDirectory（上面 isReadAllowed 已查过），
+    // 仅在精简测试桩缺失该方法时才回退扫描 store.load()，避免拒绝路径时整库同步加载。
+    if (typeof store?.isKnownAttachmentDirectory === 'function' || typeof store?.load !== 'function') {
+      return false;
+    }
+    const fs = require('node:fs');
+    const canonicalize = (target) => {
+      const abs = path.resolve(target);
+      try {
+        return fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
+      } catch {
+        return abs;
+      }
+    };
+    const canonicalTarget = canonicalize(trimmed);
     const library = typeof store?.load === 'function' ? store.load() ?? {} : {};
-    const settings = library.settings ?? {};
-    const roots = [
-      appPaths.dataDir,
-      settings.storageDir || (appPaths.dataDir ? path.join(appPaths.dataDir, 'paperquay-data') : ''),
-      settings.translatedPdfDir,
-      appPaths.mineruCacheDir,
-      appPaths.remotePdfDownloadDir,
-      ...approvedWritePaths,
-    ];
-
+    const extraRoots = [];
     for (const paper of Array.isArray(library.papers) ? library.papers : []) {
       for (const attachment of Array.isArray(paper?.attachments) ? paper.attachments : []) {
         for (const attachmentPath of [attachment?.originalPath, attachment?.storedPath]) {
           const cleaned = cleanString(attachmentPath);
-          if (cleaned) roots.push(path.dirname(path.resolve(cleaned)));
+          if (cleaned && !isUncPath(cleaned) && !hasUnsafePathSyntax(cleaned)) {
+            extraRoots.push(canonicalize(path.dirname(path.resolve(cleaned))));
+          }
         }
       }
     }
-
-    return roots
-      .map((root) => cleanString(root))
-      .filter(Boolean)
-      .some((root) => isWithinRoot(absolutePath, path.resolve(root)));
+    return extraRoots.some((root) => isWithinRoot(canonicalTarget, root));
   }
 
   async function selectFiles(properties, filters, event) {
@@ -281,25 +327,58 @@ function createFileCommands(context) {
       return (await selectFiles(['openFile', 'multiSelections'], filters, event)) ?? [];
     },
 
-    async capture_system_screenshot() {
-      await fsp.mkdir(appPaths.screenshotDir, { recursive: true });
-      const outputPath = path.join(appPaths.screenshotDir, `system-screenshot-${now()}.png`);
-
-      if (process.platform !== 'win32') {
+    async capture_system_screenshot(args = {}, event) {
+      if (platform !== 'win32') {
         return null;
       }
 
-      const previousImage = clipboard.readImage().toPNG();
-      spawn('cmd', ['/C', 'start', '', 'ms-screenclip:'], { windowsHide: true, detached: true });
+      if (activeScreenshotCapture) {
+        /** @type {Error & { code?: string }} */
+        const error = new Error('A system screenshot capture is already in progress');
+        error.code = 'SCREENSHOT_CAPTURE_IN_PROGRESS';
+        throw error;
+      }
 
-      const deadline = Date.now() + 120000;
-      while (Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
-        const image = clipboard.readImage();
+      const externalSignal = args?.signal;
+      if (externalSignal?.aborted || event?.sender?.isDestroyed?.()) {
+        return null;
+      }
 
-        if (!image.isEmpty()) {
-          const bytes = image.toPNG();
-          if (!Buffer.from(bytes).equals(Buffer.from(previousImage))) {
+      const controller = new AbortController();
+      activeScreenshotCapture = controller;
+      const onAbort = () => controller.abort();
+      const sender = event?.sender;
+      externalSignal?.addEventListener?.('abort', onAbort, { once: true });
+      sender?.once?.('destroyed', onAbort);
+
+      try {
+        await fsp.mkdir(appPaths.screenshotDir, { recursive: true });
+        if (controller.signal.aborted) {
+          return null;
+        }
+
+        const outputPath = path.join(appPaths.screenshotDir, `system-screenshot-${now()}.png`);
+        const previousFingerprint = imageFingerprint(clipboardApi.readImage());
+        const child = spawnApi('cmd', ['/C', 'start', '', 'ms-screenclip:'], {
+          windowsHide: true,
+          detached: true,
+        });
+        child?.on?.('error', () => {});
+        child?.unref?.();
+
+        const deadline = Date.now() + screenshotTimeoutMs;
+        while (Date.now() < deadline && !controller.signal.aborted) {
+          const continued = await delayWithSignal(screenshotPollIntervalMs, controller.signal);
+          if (!continued || controller.signal.aborted || sender?.isDestroyed?.()) {
+            return null;
+          }
+
+          const image = clipboardApi.readImage();
+          const currentFingerprint = imageFingerprint(image);
+          if (currentFingerprint && !isSameImageFingerprint(previousFingerprint, currentFingerprint)) {
+            const bytes = currentFingerprint.kind === 'png'
+              ? currentFingerprint.data
+              : Buffer.from(image.toPNG());
             await fsp.writeFile(outputPath, bytes);
             const stat = await fsp.stat(outputPath);
             return {
@@ -310,9 +389,15 @@ function createFileCommands(context) {
             };
           }
         }
-      }
 
-      return null;
+        return null;
+      } finally {
+        externalSignal?.removeEventListener?.('abort', onAbort);
+        sender?.removeListener?.('destroyed', onAbort);
+        if (activeScreenshotCapture === controller) {
+          activeScreenshotCapture = null;
+        }
+      }
     },
 
     async open_external_url({ url }) {
@@ -530,10 +615,10 @@ function createFileCommands(context) {
       const trimmed = cleanString(targetPath);
       if (!trimmed) throw new Error('Path cannot be empty');
 
-      const absolutePath = path.resolve(trimmed);
-      if (!isRevealAllowed(absolutePath)) {
+      if (!isRevealAllowed(trimmed)) {
         throw new Error(`Revealing this path is not allowed: ${trimmed}`);
       }
+      const absolutePath = path.resolve(trimmed);
 
       let stat;
       try {
@@ -635,6 +720,8 @@ function createFileCommands(context) {
         timeoutMs: resolveLimit(context.httpLimits?.remoteDownloadTimeoutMs, DEFAULT_DOWNLOAD_TIMEOUT_MS),
         maxBytes: resolveLimit(context.httpLimits?.maxRemoteFileBytes, DEFAULT_DOWNLOAD_MAX_BYTES),
         label: 'Remote PDF download',
+        ssrfGuard: true,
+        lookup: context.dnsLookup,
       });
     },
 

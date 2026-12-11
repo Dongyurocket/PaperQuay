@@ -20,6 +20,7 @@ import {
   hasSourceOriginIntent,
 } from '../../shared/ragQueryUtils.cjs';
 import { textSignature } from './readerShared.ts';
+import { compressExcerptForRagQuery, MAX_RAG_QUERY_TOTAL_CHARS } from './selectionGuards.ts';
 import { isPageDecorationBlockType, joinHyphenatedBreak, normalizeDisplayTypography } from '../../shared/typographyNormalize.cjs';
 
 export interface ReaderRagPreparedSource {
@@ -934,9 +935,26 @@ export function buildRagRetrievalQuery(question: string, excerptText?: string | 
   const trimmedQuestion = question.trim();
   const trimmedExcerpt = excerptText?.trim();
 
-  return trimmedExcerpt
-    ? `Question:\n${trimmedQuestion}\n\nSelected excerpt:\n${trimmedExcerpt}`
-    : trimmedQuestion;
+  if (!trimmedExcerpt) {
+    return trimmedQuestion.length > MAX_RAG_QUERY_TOTAL_CHARS
+      ? compressExcerptForRagQuery(trimmedQuestion, MAX_RAG_QUERY_TOTAL_CHARS)
+      : trimmedQuestion;
+  }
+
+  const prefix = `Question:\n${trimmedQuestion}\n\nSelected excerpt:\n`;
+  if (prefix.length + trimmedExcerpt.length <= MAX_RAG_QUERY_TOTAL_CHARS) {
+    return `${prefix}${trimmedExcerpt}`;
+  }
+
+  const remainingForExcerpt = MAX_RAG_QUERY_TOTAL_CHARS - prefix.length;
+  if (remainingForExcerpt <= 60) {
+    return compressExcerptForRagQuery(trimmedQuestion, MAX_RAG_QUERY_TOTAL_CHARS);
+  }
+
+  const compressedExcerpt = compressExcerptForRagQuery(trimmedExcerpt, remainingForExcerpt);
+  return compressedExcerpt
+    ? `${prefix}${compressedExcerpt}`
+    : compressExcerptForRagQuery(trimmedQuestion, MAX_RAG_QUERY_TOTAL_CHARS);
 }
 
 function looksLikeSectionHeading(text: string): boolean {

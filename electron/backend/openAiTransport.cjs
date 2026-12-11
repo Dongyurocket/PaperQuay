@@ -1,0 +1,526 @@
+const {
+  DEFAULT_STREAM_TIMEOUT_MS,
+  isLikelySseResponse,
+  normalizeApiMode,
+  parseSseJsonResponse,
+} = require('./sseStreamParser.cjs');
+const {
+  buildChatRequestBody,
+  buildResponsesRequestBody,
+  isOpenAiReasoningModel,
+  messagesToChatCompletionsMessages,
+  messagesToResponseInput,
+} = require('./openAiRequestBuilder.cjs');
+
+const DEFAULT_CHAT_TIMEOUT_MS = 120_000;
+const DEFAULT_OPENAI_MAX_RETRIES = 2;
+const DEFAULT_OPENAI_RETRY_DELAY_MS = 400;
+const MAX_RETRY_AFTER_MS = 5_000;
+
+/** @param {unknown} value */
+function cleanString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** @param {unknown} error */
+function toError(error) {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string') return error;
+  return String(error ?? 'Unknown error');
+}
+
+/** @returns {any} */
+function loadHttpIO() {
+  return require('./httpIO.cjs');
+}
+
+// MinerU 从 PDF 数学符号/公式里可能解析出**落单的 UTF-16 代理字符**（例如 "\udc45"）。
+// JSON.stringify 会把它原样转义成 "\udc45"，OpenAI 兼容网关（如 SiliconFlow）会判定
+// 参数非法并整批返回 400 {"code":20015}，导致该文档的 RAG 索引永远建不完
+// （且报错信息看不出是文本问题）。这里只修复落单的代理码位——成对代理是正常字符
+// （emoji、扩展汉字），必须原样保留。
+/**
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function toWellFormedText(value) {
+  if (typeof value !== 'string' || !/[\uD800-\uDFFF]/.test(value)) {
+    return value;
+  }
+
+  if (typeof (/** @type {any} */ (value)).toWellFormed === 'function') {
+    return /** @type {any} */ ((/** @type {any} */ (value)).toWellFormed());
+  }
+
+  let output = '';
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        output += value[index] + value[index + 1];
+        index += 1;
+        continue;
+      }
+      output += '\uFFFD';
+      continue;
+    }
+
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      output += '\uFFFD';
+      continue;
+    }
+
+    output += value[index];
+  }
+
+  return /** @type {any} */ (output);
+}
+
+/**
+ * @param {any} value
+ * @returns {any}
+ */
+function sanitizeDeepStrings(value) {
+  if (typeof value === 'string') {
+    return toWellFormedText(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map(sanitizeDeepStrings);
+  }
+  if (value && typeof value === 'object') {
+    /** @type {Record<string, any>} */
+    const result = {};
+    for (const [key, item] of Object.entries(value)) {
+      result[key] = sanitizeDeepStrings(item);
+    }
+    return result;
+  }
+  return value;
+}
+
+/** @param {unknown} baseUrl */
+function normalizeBaseUrl(baseUrl) {
+  const trimmed = cleanString(baseUrl).replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/\/v\d+$/i.test(trimmed)) return trimmed;
+  if (/\/(chat\/completions|embeddings|models|responses?)$/i.test(trimmed)) {
+    return trimmed.replace(/\/(chat\/completions|embeddings|models|responses?)$/i, '');
+  }
+  return `${trimmed}/v1`;
+}
+
+/** @param {unknown} baseUrl */
+function chatEndpoint(baseUrl) {
+  const trimmed = cleanString(baseUrl).replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(trimmed)) return trimmed;
+  return `${normalizeBaseUrl(trimmed)}/chat/completions`;
+}
+
+/** @param {unknown} baseUrl */
+function responsesEndpoint(baseUrl) {
+  const trimmed = cleanString(baseUrl).replace(/\/+$/, '');
+  if (/\/responses?$/i.test(trimmed)) {
+    return trimmed.replace(/\/response$/i, '/responses');
+  }
+  return `${normalizeBaseUrl(trimmed)}/responses`;
+}
+
+/** @param {Record<string, any> | null | undefined} options */
+function completionEndpoint(options) {
+  return normalizeApiMode(options?.apiMode) === 'responses'
+    ? responsesEndpoint(options?.baseUrl)
+    : chatEndpoint(options?.baseUrl);
+}
+
+/** @param {string} endpoint */
+function safeEndpointOrigin(endpoint) {
+  try {
+    return new URL(endpoint).origin;
+  } catch {
+    return 'configured model endpoint';
+  }
+}
+
+/**
+ * @param {any} error
+ * @param {string} endpoint
+ * @param {AbortSignal | undefined} [signal]
+ */
+function modelRequestError(error, endpoint, signal) {
+  if (signal?.aborted || error?.name === 'AbortError') {
+    const aborted = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+    aborted.name = 'AbortError';
+    return aborted;
+  }
+
+  const code = cleanString(error?.cause?.code || error?.code).toUpperCase();
+  const timeout = error?.name === 'TimeoutError' || code === 'ETIMEDOUT';
+  const kind = timeout ? 'AGENT_MODEL_TIMEOUT' : 'AGENT_MODEL_NETWORK_ERROR';
+  const codeSuffix = code ? ` (${code})` : '';
+  return new Error(`${kind}${codeSuffix}: Unable to reach ${safeEndpointOrigin(endpoint)}.`);
+}
+
+/** @param {unknown} baseUrl */
+function embeddingsEndpoint(baseUrl) {
+  const trimmed = cleanString(baseUrl).replace(/\/+$/, '');
+  if (/\/embeddings$/i.test(trimmed)) return trimmed;
+  return `${normalizeBaseUrl(trimmed)}/embeddings`;
+}
+
+/** @param {unknown} baseUrl */
+function modelsEndpoint(baseUrl) {
+  const trimmed = cleanString(baseUrl).replace(/\/+$/, '');
+  if (/\/models$/i.test(trimmed)) return trimmed;
+  return `${normalizeBaseUrl(trimmed)}/models`;
+}
+
+/**
+ * @param {Response} response
+ * @param {string} label
+ */
+async function readRequestJson(response, label) {
+  const text = await response.text();
+  if (!response.ok) {
+    throw new Error(`${label} HTTP ${response.status}: ${text}`);
+  }
+
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (isLikelySseResponse(response, text)) {
+      return parseSseJsonResponse(text, label);
+    }
+
+    throw new Error(`${label} returned invalid JSON: ${toError(error)}`);
+  }
+}
+
+/** @param {number} status */
+function isRetryableHttpStatus(status) {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+/**
+ * @param {any} error
+ * @param {AbortSignal | undefined} externalSignal
+ */
+function isRetryableNetworkError(error, externalSignal) {
+  if (externalSignal?.aborted || error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+    return false;
+  }
+  const code = cleanString(error?.cause?.code || error?.code).toUpperCase();
+  if (['ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) {
+    return true;
+  }
+  const msg = cleanString(error?.message).toLowerCase();
+  return msg.includes('fetch failed') || msg.includes('network') || msg.includes('socket');
+}
+
+/** @param {Response} response */
+function parseRetryAfterMs(response) {
+  const raw = cleanString(response?.headers?.get?.('retry-after'));
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(seconds * 1000));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+    return Math.min(MAX_RETRY_AFTER_MS, dateMs - Date.now());
+  }
+  return 0;
+}
+
+/**
+ * @param {number} status
+ * @param {string} errorText
+ */
+function shouldDowngradeJsonObjectFormat(status, errorText) {
+  if (status !== 400) return false;
+  if (/context.?length|maximum context|max.?tokens|quota|balance|insufficient|api.?key|unauthorized|invalid.?model|model.?not.?found/i.test(errorText)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * @param {number} ms
+ * @param {AbortSignal | undefined} signal
+ * @returns {Promise<void>}
+ */
+function waitWithSignal(ms, signal) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+      err.name = 'AbortError';
+      reject(err);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * @param {Record<string, any>} options
+ * @param {Array<Record<string, any>>} messages
+ * @param {Record<string, any>} [extra]
+ */
+async function openAiChat(options, messages, extra = {}) {
+  const apiMode = normalizeApiMode(options?.apiMode);
+  const label = apiMode === 'responses' ? 'OpenAI-compatible responses' : 'OpenAI-compatible chat';
+  let currentExtra = extra;
+  let downgradedJsonFormat = false;
+  const hasJsonObjectFormat = extra.responseFormat?.type === 'json_object';
+  const timeoutMs = Number.isFinite(extra.timeoutMs) && extra.timeoutMs > 0
+    ? Math.trunc(extra.timeoutMs)
+    : extra.stream
+      ? DEFAULT_STREAM_TIMEOUT_MS
+      : DEFAULT_CHAT_TIMEOUT_MS;
+  const maxRetries = Number.isFinite(extra.maxRetries) && extra.maxRetries >= 0
+    ? Math.trunc(extra.maxRetries)
+    : DEFAULT_OPENAI_MAX_RETRIES;
+  const retryDelayMs = Number.isFinite(extra.retryDelayMs) && extra.retryDelayMs >= 0
+    ? Math.trunc(extra.retryDelayMs)
+    : DEFAULT_OPENAI_RETRY_DELAY_MS;
+
+  const endpoint = completionEndpoint(options);
+  /** @type {Record<string, string>} */
+  const headers = { 'Content-Type': 'application/json' };
+  const apiKey = cleanString(options?.apiKey);
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  let attempt = 0;
+  while (true) {
+    const rawBody = apiMode === 'responses'
+      ? buildResponsesRequestBody(options, messages, currentExtra)
+      : buildChatRequestBody(options, messages, currentExtra);
+    const body = sanitizeDeepStrings(rawBody);
+
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutTimer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          timeoutController.abort();
+        }, timeoutMs)
+      : null;
+    const signal = extra.signal && timeoutTimer && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([extra.signal, timeoutController.signal])
+      : extra.signal ?? (timeoutTimer ? timeoutController.signal : undefined);
+
+    /** @type {Response} */
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      });
+    } catch (error) {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (timedOut) {
+        const timeoutErr = new Error('Timeout');
+        timeoutErr.name = 'TimeoutError';
+        throw modelRequestError(timeoutErr, endpoint, extra.signal);
+      }
+      if (attempt < maxRetries && isRetryableNetworkError(error, extra.signal)) {
+        attempt += 1;
+        await waitWithSignal(retryDelayMs * 2 ** (attempt - 1), extra.signal);
+        continue;
+      }
+      throw modelRequestError(error, endpoint, extra.signal);
+    }
+
+    if (extra.stream) {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (!response.ok && isRetryableHttpStatus(response.status) && attempt < maxRetries) {
+        const retryAfterMs = parseRetryAfterMs(response);
+        await response.body?.cancel?.().catch(() => {});
+        attempt += 1;
+        await waitWithSignal(retryAfterMs || retryDelayMs * 2 ** (attempt - 1), extra.signal);
+        continue;
+      }
+      return response;
+    }
+
+    try {
+      if (!response.ok) {
+        const errorText = await response.text().catch(() => '');
+        if (hasJsonObjectFormat && !downgradedJsonFormat && shouldDowngradeJsonObjectFormat(response.status, errorText)) {
+          downgradedJsonFormat = true;
+          const { responseFormat: _dropped, ...restExtra } = currentExtra;
+          currentExtra = restExtra;
+          continue;
+        }
+        if (isRetryableHttpStatus(response.status) && attempt < maxRetries) {
+          const retryAfterMs = parseRetryAfterMs(response);
+          attempt += 1;
+          await waitWithSignal(retryAfterMs || retryDelayMs * 2 ** (attempt - 1), extra.signal);
+          continue;
+        }
+        throw new Error(`${label} HTTP ${response.status}: ${errorText}`);
+      }
+
+      return await readRequestJson(response, label);
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+    }
+  }
+}
+
+/** @param {Record<string, any>} options */
+async function listOpenAiModels(options) {
+  const {
+    DEFAULT_JSON_MAX_BYTES,
+    DEFAULT_JSON_TIMEOUT_MS,
+    fetchJsonLimited,
+    resolveLimit,
+  } = loadHttpIO();
+  const endpoint = modelsEndpoint(options.baseUrl);
+  /** @type {Record<string, string>} */
+  const headers = {};
+  const apiKey = cleanString(options.apiKey);
+
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const data = await fetchJsonLimited(endpoint, 'OpenAI-compatible models', {
+    headers,
+    timeoutMs: resolveLimit(options?.timeoutMs, DEFAULT_JSON_TIMEOUT_MS),
+    maxBytes: resolveLimit(options?.maxBytes, DEFAULT_JSON_MAX_BYTES),
+    signal: options?.signal,
+  });
+  const models = (Array.isArray(data?.data) ? data.data : [])
+    .map((/** @type {any} */ item) => ({
+      id: cleanString(typeof item === 'string' ? item : item?.id),
+      ownedBy: cleanString(item?.owned_by || item?.ownedBy) || undefined,
+      created: typeof item?.created === 'number' && Number.isFinite(item.created)
+        ? item.created
+        : undefined,
+    }))
+    .filter((/** @type {{ id: string }} */ item) => item.id)
+    .sort((/** @type {{ id: string }} */ left, /** @type {{ id: string }} */ right) => left.id.localeCompare(right.id));
+
+  return {
+    endpoint,
+    models,
+  };
+}
+
+/**
+ * @param {string | string[]} texts
+ * @param {Record<string, any>} embedding
+ */
+async function embedTexts(texts, embedding) {
+  /** @type {Record<string, any>} */
+  const body = {
+    model: embedding.model,
+    input: Array.isArray(texts)
+      ? texts.map((text) => toWellFormedText(text))
+      : toWellFormedText(texts),
+  };
+
+  if (embedding.dimensions) {
+    body.dimensions = embedding.dimensions;
+  }
+
+  /** @type {Record<string, string>} */
+  const headers = {
+    'Content-Type': 'application/json',
+  };
+  const apiKey = cleanString(embedding?.apiKey);
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const endpoint = embeddingsEndpoint(embedding.baseUrl);
+  const serializedBody = JSON.stringify(body);
+  const timeoutMs = Math.max(5, (embedding.timeoutSeconds ?? 30)) * 1000;
+  const maxRetries = Number.isInteger(embedding?.maxRetries) && embedding.maxRetries >= 0
+    ? embedding.maxRetries
+    : 2;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    if (embedding?.signal?.aborted) {
+      const aborted = new Error('Embedding request was cancelled.');
+      aborted.name = 'AbortError';
+      throw aborted;
+    }
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = embedding?.signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([embedding.signal, timeoutSignal])
+      : timeoutSignal;
+
+    /** @type {Response} */
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: serializedBody,
+        signal,
+      });
+    } catch (error) {
+      if (attempt < maxRetries && isRetryableNetworkError(error, embedding?.signal)) {
+        const delayMs = Math.min(4000, 400 * (2 ** attempt));
+        await waitWithSignal(delayMs, embedding?.signal);
+        continue;
+      }
+      throw error;
+    }
+
+    if (!response.ok && attempt < maxRetries && isRetryableHttpStatus(response.status)) {
+      const retryAfterMs = parseRetryAfterMs(response);
+      const delayMs = retryAfterMs > 0 ? retryAfterMs : Math.min(4000, 400 * (2 ** attempt));
+      await response.text().catch(() => '');
+      await waitWithSignal(delayMs, embedding?.signal);
+      continue;
+    }
+
+    const data = await readRequestJson(response, 'Embedding');
+    return (data.data ?? [])
+      .sort((/** @type {any} */ left, /** @type {any} */ right) => (left.index ?? 0) - (right.index ?? 0))
+      .map((/** @type {any} */ item) => item.embedding);
+  }
+
+  return [];
+}
+
+module.exports = {
+  buildChatRequestBody,
+  buildResponsesRequestBody,
+  chatEndpoint,
+  completionEndpoint,
+  embedTexts,
+  embeddingsEndpoint,
+  isOpenAiReasoningModel,
+  listOpenAiModels,
+  messagesToChatCompletionsMessages,
+  messagesToResponseInput,
+  modelRequestError,
+  modelsEndpoint,
+  normalizeBaseUrl,
+  openAiChat,
+  readRequestJson,
+  responsesEndpoint,
+  toWellFormedText,
+};

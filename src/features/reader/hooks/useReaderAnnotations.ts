@@ -1,4 +1,4 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import {
   extractTextFromMineruBlock,
 } from '../../../services/mineru';
@@ -8,6 +8,7 @@ import type {
   TextSelectionPayload,
   TextSelectionSource,
 } from '../../../types/reader';
+import { capAnnotationQuote } from '../selectionGuards';
 import {
   AUTO_TRANSLATE_SELECTION_MAX_CHARS,
   isEditableTarget,
@@ -102,7 +103,14 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           ? lRef.current('已选中 PDF 划词', 'Selected text from the PDF')
           : lRef.current('已选中结构块文本', 'Selected text from the structured block'),
       );
-    }, [resetSelectedExcerptTranslationState, settings.enableSelectionTranslation]);
+    }, [
+      lRef,
+      lastCapturedSelectionRef,
+      resetSelectedExcerptTranslationState,
+      setSelectedExcerpt,
+      setStatusMessage,
+      settings.enableSelectionTranslation,
+    ]);
   const handleAppendSelectedExcerptToQa = useCallback((excerptOverride?: SelectedExcerpt) => {
       const excerpt = excerptOverride ?? selectedExcerpt;
       if (!excerpt) {
@@ -141,15 +149,31 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
       }
       bumpChatFocusSignal();
       setStatusMessage(lRef.current('已将摘录内容加入问答输入框', 'Added the selected excerpt to the QA input'));
-    }, [assistantDetached, blockById, bumpChatFocusSignal, selectedExcerpt, setAssistantActivePanel]);
+    }, [
+      assistantDetached,
+      blockById,
+      bumpChatFocusSignal,
+      lRef,
+      selectedExcerpt,
+      setAssistantActivePanel,
+      setQaInput,
+      setStatusMessage,
+    ]);
   const handleClearSelectedExcerpt = useCallback(() => {
       lastCapturedSelectionRef.current = null;
       autoTranslatedSelectionKeyRef.current = '';
       setSelectedExcerpt(null);
       resetSelectedExcerptTranslationState();
       setStatusMessage(lRef.current('已清除划词内容', 'Cleared the selected excerpt'));
-    }, [resetSelectedExcerptTranslationState]);
-  const effect_196 = useCallback(() => {
+    }, [
+      autoTranslatedSelectionKeyRef,
+      lRef,
+      lastCapturedSelectionRef,
+      resetSelectedExcerptTranslationState,
+      setSelectedExcerpt,
+      setStatusMessage,
+    ]);
+  useEffect(() => {
     if (
       !selectedExcerpt ||
       !settings.highlightSelectionTranslation ||
@@ -182,9 +206,11 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
     createSelectionHighlightTarget,
     selectedExcerpt,
     selectedExcerptTranslation,
+    setActivePdfHighlight,
+    setPdfHighlightSignal,
     settings.highlightSelectionTranslation,
   ]);
-  const effect_197 = useCallback(() => {
+  useEffect(() => {
     if (!selectedExcerpt) {
       return;
     }
@@ -210,8 +236,9 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
         }
 
         const normalizedNote = note.trim();
-        const quote =
-          selectedExcerpt?.text.trim() || extractTextFromMineruBlock(activeBlock).slice(0, 240);
+        const quote = capAnnotationQuote(
+          selectedExcerpt?.text.trim() || extractTextFromMineruBlock(activeBlock).slice(0, 240),
+        );
 
         if (!normalizedNote && !quote) {
           setStatusMessage(lRef.current('批注内容不能为空', 'The annotation content cannot be empty'));
@@ -242,13 +269,13 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           ),
         );
       },
-      [activeBlock, selectedExcerpt],
+      [activeBlock, lRef, selectedExcerpt, setAnnotations, setSelectedAnnotationId, setStatusMessage],
     );
   const handleDeleteAnnotation = useCallback((annotationId: string) => {
       setAnnotations((current) => current.filter((annotation) => annotation.id !== annotationId));
       setSelectedAnnotationId((current) => (current === annotationId ? null : current));
       setStatusMessage(lRef.current('已删除批注', 'Deleted the annotation'));
-    }, []);
+    }, [lRef, setAnnotations, setSelectedAnnotationId, setStatusMessage]);
   const handleSelectAnnotation = useCallback(
       (annotationId: string) => {
         if (annotationId.startsWith('note-anchor:')) {
@@ -300,9 +327,19 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
           ),
         );
       },
-      [activateBlock, annotations, flatBlocks, handleJumpToNote, handleJumpToNoteAnchor, notes],
+      [
+        activateBlock,
+        annotations,
+        flatBlocks,
+        handleJumpToNote,
+        handleJumpToNoteAnchor,
+        lRef,
+        notes,
+        setSelectedAnnotationId,
+        setStatusMessage,
+      ],
     );
-  const effect_269 = useCallback(() => {
+  useEffect(() => {
     if (
       !selectedExcerpt ||
       selectedExcerpt.origin === 'pdf-block' ||
@@ -327,13 +364,14 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
     autoTranslatedSelectionKeyRef.current = autoTranslatedSelectionKey;
     void handleTranslateSelectedExcerpt(false);
   }, [
+    autoTranslatedSelectionKeyRef,
     handleTranslateSelectedExcerpt,
     selectedExcerpt,
     settings.autoTranslateSelection,
     settings.enableSelectionTranslation,
     translationConfigured,
   ]);
-  const effect_270 = useCallback(() => {
+  useEffect(() => {
     if (!isActive) {
       return;
     }
@@ -354,7 +392,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [clearSelection, handleClearSelectedExcerpt, isActive]);
 
-  return { effect_196, effect_197, effect_269, effect_270, handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleCreateAnnotation, handleDeleteAnnotation, handleSelectAnnotation, handleTextSelect };
+  return { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleCreateAnnotation, handleDeleteAnnotation, handleSelectAnnotation, handleTextSelect };
 }
 
 export type ReaderAnnotationsApi = ReturnType<typeof useReaderAnnotations>;

@@ -1,4 +1,7 @@
+const crypto = require('node:crypto');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const {
   MINERU_API_BASE,
@@ -13,9 +16,10 @@ const {
   readZipWithAdm,
   safeFileName,
 } = require('./utils.cjs');
+const { DEFAULT_DOWNLOAD_MAX_BYTES, downloadUrlToFile } = require('./httpIO.cjs');
 const { getPdfPageCount, planPdfSplits, splitPdfFiles } = require('./pdfSplitter.cjs');
 const { mergeMineruParseResults } = require('./mineruMerge.cjs');
-const { isWithinRoot } = require('./pathPolicy.cjs');
+const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 
 let globalMineruKeyIndex = 0;
 
@@ -70,25 +74,140 @@ function isAllowedMineruEndpoint(value) {
   return isPrivateIpv4(hostname);
 }
 
+function safeRealpathSync(filePath) {
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(filePath) : fs.realpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function canonicalizeExistingAncestor(filePath) {
+  const absolute = path.resolve(filePath);
+  const real = safeRealpathSync(absolute);
+  if (real) return real;
+  const suffix = [path.basename(absolute)];
+  let ancestor = path.dirname(absolute);
+  for (;;) {
+    const realAncestor = safeRealpathSync(ancestor);
+    if (realAncestor) return path.join(realAncestor, ...suffix);
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) return absolute;
+    suffix.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+}
+
+const { comparablePath } = require('../shared/pathUtils.cjs');
+
+function readConfiguredMineruCacheDir(appSettings) {
+  try {
+    return cleanString(appSettings?.getPublic?.()?.settings?.mineruCacheDir);
+  } catch {
+    return '';
+  }
+}
+
+function isForbiddenExtractTarget(canonicalTarget, appPaths) {
+  const targetComparable = comparablePath(canonicalTarget);
+  const dataDir = cleanString(appPaths?.dataDir);
+  if (dataDir) {
+    const canonicalDataDir = canonicalizeExistingAncestor(dataDir);
+    if (targetComparable === comparablePath(canonicalDataDir)) {
+      return true;
+    }
+    if (isWithinRoot(canonicalTarget, path.join(canonicalDataDir, '.settings'))) {
+      return true;
+    }
+  }
+
+  for (const dbPath of [
+    appPaths?.libraryDatabasePath,
+    appPaths?.notesDatabasePath,
+    appPaths?.ragDatabasePath,
+  ]) {
+    const cleaned = cleanString(dbPath);
+    if (!cleaned) continue;
+    const canonicalDbDir = canonicalizeExistingAncestor(path.dirname(cleaned));
+    if (targetComparable === comparablePath(canonicalDbDir)) {
+      return true;
+    }
+    const canonicalDbFile = canonicalizeExistingAncestor(cleaned);
+    if (targetComparable === comparablePath(canonicalDbFile)) {
+      return true;
+    }
+  }
+
+  for (const reservedDir of [
+    appPaths?.parseEditsDir,
+    appPaths?.remotePdfDownloadDir,
+    appPaths?.screenshotDir,
+  ]) {
+    const cleaned = cleanString(reservedDir);
+    if (!cleaned) continue;
+    if (isWithinRoot(canonicalTarget, canonicalizeExistingAncestor(cleaned))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
- * 解压目录只能落在 MinerU 缓存根目录内。渲染层传入的 extractDir 通常就是
- * 阅读器按缓存键算出的目录，这里只做包含校验；越界时回退到受控默认目录，
- * 而不是把攻击者指定的路径交给解压器。
+ * 解压目录只能落在确认的 MinerU 缓存根目录内（默认 appPaths.mineruCacheDir 或
+ * 已配置且经 pathPolicy 写授权的自定义 MinerU 缓存根）。禁止解压到 appPaths.dataDir
+ * 根目录、.settings、数据库目录或任意非缓存写授权目录；越界时回退到受控默认目录。
  */
-function resolveExtractDir(appPaths, requestedExtractDir, fallbackName, pathPolicy) {
+function resolveExtractDir(appPaths, requestedExtractDir, fallbackName, pathPolicy, appSettings) {
   const requested = cleanString(requestedExtractDir);
-  if (requested) {
+  if (requested && path.isAbsolute(requested) && !isUncPath(requested) && !hasUnsafePathSyntax(requested)) {
     const absolute = path.resolve(requested);
-    // 默认缓存根，或主进程已授权的自定义缓存目录（目录对话框/持久化授权）。
-    if (
-      isWithinRoot(absolute, appPaths.mineruCacheDir) ||
-      (pathPolicy && pathPolicy.isWriteAllowed(absolute))
-    ) {
-      return absolute;
+    const canonical = canonicalizeExistingAncestor(absolute);
+
+    if (!isForbiddenExtractTarget(canonical, appPaths)) {
+      const defaultCacheRoot = cleanString(appPaths?.mineruCacheDir);
+      if (defaultCacheRoot) {
+        const canonicalDefaultRoot = canonicalizeExistingAncestor(defaultCacheRoot);
+        if (isWithinRoot(canonical, canonicalDefaultRoot)) {
+          return isWithinRoot(absolute, path.resolve(defaultCacheRoot)) ? absolute : canonical;
+        }
+      }
+
+      const configuredRoot = readConfiguredMineruCacheDir(appSettings);
+      if (
+        configuredRoot
+        && path.isAbsolute(configuredRoot)
+        && !isUncPath(configuredRoot)
+        && !hasUnsafePathSyntax(configuredRoot)
+      ) {
+        const canonicalConfiguredRoot = canonicalizeExistingAncestor(configuredRoot);
+        const configuredApproved = typeof pathPolicy?.isApprovedPath === 'function'
+          ? pathPolicy.isApprovedPath(canonicalConfiguredRoot, 'write')
+          : Boolean(pathPolicy?.isWriteAllowed?.(canonicalConfiguredRoot));
+        const targetWritable = typeof pathPolicy?.isApprovedPath === 'function'
+          ? pathPolicy.isApprovedPath(canonical, 'write')
+          : Boolean(pathPolicy?.isWriteAllowed?.(canonical));
+        if (
+          configuredApproved
+          && targetWritable
+          && !isForbiddenExtractTarget(canonicalConfiguredRoot, appPaths)
+          && isWithinRoot(canonical, canonicalConfiguredRoot)
+        ) {
+          return isWithinRoot(absolute, path.resolve(configuredRoot)) ? absolute : canonical;
+        }
+      }
     }
   }
 
   return path.join(appPaths.mineruCacheDir, fallbackName);
+}
+
+function buildSplitWorkDir(mineruCacheDir, fileName) {
+  return path.join(
+    mineruCacheDir,
+    '.split-tmp',
+    `${safeFileName(path.basename(fileName, '.pdf'))}-${now()}-${crypto.randomUUID()}`,
+  );
 }
 
 const DEFAULT_MINERU_REQUEST_TIMEOUT_MS = 30_000;
@@ -164,6 +283,7 @@ function maskToken(token) {
 }
 
 function createHttpStatusError(label, status, bodyText) {
+  /** @type {Error & { httpStatus?: number }} */
   const err = new Error(`${label} HTTP ${status}: ${bodyText}`);
   err.httpStatus = status;
   return err;
@@ -185,6 +305,129 @@ function withTimeoutSignal(timeoutMs) {
   return undefined;
 }
 
+function combineAbortSignals(parentSignal, timeoutMs) {
+  const timeoutSignal = withTimeoutSignal(timeoutMs);
+  if (!parentSignal) return timeoutSignal;
+  if (!timeoutSignal) return parentSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([parentSignal, timeoutSignal]);
+  }
+  return parentSignal;
+}
+
+function createAbortError(signal) {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error('MinerU parse aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
+}
+
+function sleepWithSignal(delayMs, signal) {
+  throwIfAborted(signal);
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function downloadMineruZipToTempFile({
+  url,
+  tempZipPath,
+  timeoutMs,
+  maxBytes,
+  signal,
+  fetchImpl,
+  downloadUrlToFileImpl,
+}) {
+  if (typeof downloadUrlToFileImpl === 'function') {
+    await downloadUrlToFileImpl(url, tempZipPath, {
+      timeoutMs,
+      maxBytes,
+      signal,
+      label: 'MinerU zip download',
+    });
+    return;
+  }
+
+  if (typeof fetchImpl !== 'function') {
+    await downloadUrlToFile(url, tempZipPath, {
+      timeoutMs,
+      maxBytes,
+      signal,
+      label: 'MinerU zip download',
+    });
+    return;
+  }
+
+  // 测试注入自定义 fetchImpl 时仍严格落盘到临时文件并执行同口径大小/超时/取消限制。
+  await fsp.mkdir(path.dirname(tempZipPath), { recursive: true });
+  const zipResponse = await fetchImpl(url, {
+    signal: combineAbortSignals(signal, timeoutMs),
+  });
+  if (!zipResponse.ok) {
+    throw new Error(`MinerU zip download failed: HTTP ${zipResponse.status}`);
+  }
+  const declared = Number(zipResponse.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    /** @type {Error & { code?: string }} */
+    const err = new Error(`MinerU zip download response exceeds the ${maxBytes} byte limit`);
+    err.code = 'HTTP_RESPONSE_TOO_LARGE';
+    throw err;
+  }
+
+  if (zipResponse.body && typeof zipResponse.body.getReader === 'function') {
+    const reader = zipResponse.body.getReader();
+    let handle;
+    let total = 0;
+    try {
+      handle = await fsp.open(tempZipPath, 'w', 0o600);
+      for (;;) {
+        throwIfAborted(signal);
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          /** @type {Error & { code?: string }} */
+          const err = new Error(`MinerU zip download response exceeds the ${maxBytes} byte limit`);
+          err.code = 'HTTP_RESPONSE_TOO_LARGE';
+          throw err;
+        }
+        await handle.write(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+      if (handle) await handle.close().catch(() => {});
+    }
+    return;
+  }
+
+  const buffer = Buffer.from(await zipResponse.arrayBuffer());
+  if (buffer.length > maxBytes) {
+    /** @type {Error & { code?: string }} */
+    const err = new Error(`MinerU zip download response exceeds the ${maxBytes} byte limit`);
+    err.code = 'HTTP_RESPONSE_TOO_LARGE';
+    throw err;
+  }
+  await fsp.writeFile(tempZipPath, buffer);
+}
+
 async function readMineruJsonResponse(response, label) {
   const text = await response.text();
   if (!response.ok) {
@@ -193,6 +436,7 @@ async function readMineruJsonResponse(response, label) {
   try {
     return JSON.parse(text);
   } catch (error) {
+    /** @type {Error & { isNonRetryableApiError?: boolean }} */
     const parseErr = new Error(`${label} returned invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
     parseErr.isNonRetryableApiError = true;
     throw parseErr;
@@ -201,6 +445,7 @@ async function readMineruJsonResponse(response, label) {
 
 /**
  * 单个具体的 PDF 文件的 MinerU 云端解析生命周期（申请、上传、轮询、下载解压）
+ * @param {Record<string, any>} args
  */
 async function runSingleMineruParse({
   pdfPath,
@@ -211,8 +456,11 @@ async function runSingleMineruParse({
   options,
   extractDir,
   fetchImpl,
+  downloadUrlToFileImpl,
+  signal,
 }) {
   const fetchFn = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const abortSignal = signal ?? options.signal;
   const uploadUrlEndpoint = `${apiBaseUrl}/file-urls/batch`;
   const requestTimeoutMs =
     typeof options.requestTimeoutMs === 'number' && options.requestTimeoutMs > 0
@@ -226,6 +474,10 @@ async function runSingleMineruParse({
     typeof options.downloadTimeoutMs === 'number' && options.downloadTimeoutMs > 0
       ? options.downloadTimeoutMs
       : DEFAULT_MINERU_TRANSFER_TIMEOUT_MS;
+  const maxZipDownloadBytes =
+    typeof options.maxZipDownloadBytes === 'number' && options.maxZipDownloadBytes > 0
+      ? Math.floor(options.maxZipDownloadBytes)
+      : DEFAULT_DOWNLOAD_MAX_BYTES;
   const maxPollRetries =
     typeof options.maxPollRetries === 'number' && options.maxPollRetries >= 0
       ? Math.floor(options.maxPollRetries)
@@ -251,6 +503,7 @@ async function runSingleMineruParse({
   const keyAttemptErrors = [];
 
   for (let attempt = 0; attempt < tokens.length; attempt++) {
+    throwIfAborted(abortSignal);
     const candidateToken = tokens[(startKeyIndex + attempt) % tokens.length];
     try {
       const uploadResponse = await fetchFn(uploadUrlEndpoint, {
@@ -259,7 +512,7 @@ async function runSingleMineruParse({
           Authorization: `Bearer ${candidateToken}`,
           'Content-Type': 'application/json',
         },
-        signal: withTimeoutSignal(requestTimeoutMs),
+        signal: combineAbortSignals(abortSignal, requestTimeoutMs),
         body: JSON.stringify({
           enable_formula: enableFormula,
           enable_table: enableTable,
@@ -286,6 +539,9 @@ async function runSingleMineruParse({
       uploadUrl = curUploadUrl;
       break;
     } catch (error) {
+      if (abortSignal?.aborted) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : String(error);
       keyAttemptErrors.push(`Key[${maskToken(candidateToken)}]: ${message}`);
       if (attempt + 1 < tokens.length) {
@@ -302,10 +558,11 @@ async function runSingleMineruParse({
     throw new Error(keyAttemptErrors[0] || 'MinerU upload URL failed');
   }
 
+  throwIfAborted(abortSignal);
   const putResponse = await fetchFn(uploadUrl, {
     method: 'PUT',
     body: await fsp.readFile(pdfPath),
-    signal: withTimeoutSignal(uploadTimeoutMs),
+    signal: combineAbortSignals(abortSignal, uploadTimeoutMs),
   });
   if (!putResponse.ok) throw new Error(`MinerU PDF upload failed: HTTP ${putResponse.status}`);
 
@@ -318,20 +575,25 @@ async function runSingleMineruParse({
   let consecutivePollErrors = 0;
 
   while (Date.now() < timeoutAt) {
+    throwIfAborted(abortSignal);
     if (intervalMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, Math.max(0, timeoutAt - Date.now()))));
+      await sleepWithSignal(Math.min(intervalMs, Math.max(0, timeoutAt - Date.now())), abortSignal);
     }
+    throwIfAborted(abortSignal);
     if (Date.now() >= timeoutAt) break;
 
     let statusEnvelope;
     try {
       const statusResponse = await fetchFn(`${apiBaseUrl}/extract-results/batch/${batchId}`, {
         headers: { Authorization: `Bearer ${activeToken}`, Accept: '*/*' },
-        signal: withTimeoutSignal(requestTimeoutMs),
+        signal: combineAbortSignals(abortSignal, requestTimeoutMs),
       });
       statusEnvelope = await readMineruJsonResponse(statusResponse, 'MinerU status');
       consecutivePollErrors = 0;
     } catch (pollError) {
+      if (abortSignal?.aborted) {
+        throw pollError;
+      }
       if (!isRetryablePollError(pollError)) {
         throw pollError;
       }
@@ -348,7 +610,7 @@ async function runSingleMineruParse({
         throw pollError;
       }
       if (backoffMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, Math.min(backoffMs, remainingMs)));
+        await sleepWithSignal(Math.min(backoffMs, remainingMs), abortSignal);
       }
       continue;
     }
@@ -381,14 +643,10 @@ async function runSingleMineruParse({
     }
   }
 
+  throwIfAborted(abortSignal);
   if (!finalResult?.full_zip_url) {
     throw new Error(`MinerU parse timed out or missed full_zip_url: ${batchId}`);
   }
-
-  const zipResponse = await fetchFn(finalResult.full_zip_url, {
-    signal: withTimeoutSignal(downloadTimeoutMs),
-  });
-  if (!zipResponse.ok) throw new Error(`MinerU zip download failed: HTTP ${zipResponse.status}`);
 
   const sourceStat = await fsp.stat(pdfPath).catch(() => null);
   const resolvedPdfPath = path.resolve(pdfPath);
@@ -400,11 +658,29 @@ async function runSingleMineruParse({
       || relativePdfPath.startsWith(`..${path.sep}`)
       || path.isAbsolute(relativePdfPath)),
   );
-  const extracted = await readZipWithAdm(
-    Buffer.from(await zipResponse.arrayBuffer()),
-    extractDir,
-    { skipOriginPdf: hasExternalReadableSourcePdf },
-  );
+
+  // 先经 httpIO.downloadUrlToFile 流式限额下载至临时文件再解包，避免无上限 arrayBuffer() 内存暴涨。
+  const tempZipPath = path.join(os.tmpdir(), `paperquay-mineru-${process.pid}-${crypto.randomUUID()}.zip`);
+  let extracted;
+  try {
+    await downloadMineruZipToTempFile({
+      url: finalResult.full_zip_url,
+      tempZipPath,
+      timeoutMs: downloadTimeoutMs,
+      maxBytes: maxZipDownloadBytes,
+      signal: abortSignal,
+      fetchImpl,
+      downloadUrlToFileImpl,
+    });
+    const zipBuffer = await fsp.readFile(tempZipPath);
+    extracted = await readZipWithAdm(
+      zipBuffer,
+      extractDir,
+      { skipOriginPdf: hasExternalReadableSourcePdf },
+    );
+  } finally {
+    await fsp.rm(tempZipPath, { force: true }).catch(() => {});
+  }
 
   return {
     batchId,
@@ -418,7 +694,7 @@ async function runSingleMineruParse({
 }
 
 function createMineruCommands(context) {
-  const { appPaths, pathPolicy, fetchImpl } = context;
+  const { appPaths, appSettings, pathPolicy, fetchImpl, downloadUrlToFileImpl } = context;
 
   return {
     async run_mineru_cloud_parse({ options }) {
@@ -495,6 +771,7 @@ function createMineruCommands(context) {
           options.extractDir,
           fallbackExtractName,
           pathPolicy,
+          appSettings,
         );
         return await runSingleMineruParse({
           pdfPath,
@@ -505,15 +782,12 @@ function createMineruCommands(context) {
           options,
           extractDir: singleExtractDir,
           fetchImpl,
+          downloadUrlToFileImpl,
         });
       }
 
-      // 2. 官方云端超限（>200 页或 >200 MB）：按安全页数切片拆分
-      const splitWorkDir = path.join(
-        appPaths.mineruCacheDir,
-        '.split-tmp',
-        `${safeFileName(path.basename(fileName, '.pdf'))}-${now()}`,
-      );
+      // 2. 官方云端超限（>200 页或 >200 MB）：按安全页数切片拆分（UUID 防同毫秒碰撞）
+      const splitWorkDir = buildSplitWorkDir(appPaths.mineruCacheDir, fileName);
 
       let splitPdfResults = [];
       try {
@@ -526,6 +800,7 @@ function createMineruCommands(context) {
           options.extractDir,
           fallbackExtractName,
           pathPolicy,
+          appSettings,
         );
         return await runSingleMineruParse({
           pdfPath,
@@ -536,11 +811,12 @@ function createMineruCommands(context) {
           options,
           extractDir: singleExtractDir,
           fetchImpl,
+          downloadUrlToFileImpl,
         });
       }
 
       // 3. 受控并发执行分卷解析（多 Key 时并发度 min(tokens.length, 2)，单卷仍保留全 Key 故障切换），
-      // 任何阶段失败均在 finally 完整清理 splitWorkDir（含 extracted_part_*）
+      // 共享 AbortController 确保任一分卷失败即刻中止其余分卷轮询与上传；finally 完整清理 splitWorkDir。
       const configuredConcurrency =
         typeof options.maxSplitConcurrency === 'number' && options.maxSplitConcurrency > 0
           ? Math.floor(options.maxSplitConcurrency)
@@ -550,11 +826,23 @@ function createMineruCommands(context) {
         Math.min(tokens.length, configuredConcurrency, splitPdfResults.length),
       );
       const partResults = new Array(splitPdfResults.length);
+      const splitAbortController = new AbortController();
+      const externalSignal = options.signal;
+      const onExternalAbort = () => {
+        splitAbortController.abort(externalSignal?.reason);
+      };
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          splitAbortController.abort(externalSignal.reason);
+        } else {
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
       try {
         let nextCursor = 0;
         let firstError = null;
         const worker = async () => {
-          while (!firstError) {
+          while (!firstError && !splitAbortController.signal.aborted) {
             const idx = nextCursor;
             nextCursor += 1;
             if (idx >= splitPdfResults.length) {
@@ -566,12 +854,14 @@ function createMineruCommands(context) {
               const partParsed = await runSingleMineruParse({
                 pdfPath: part.path,
                 fileName: path.basename(part.path),
-                dataId: `paper_reader_part_${part.partIndex + 1}_${now()}`,
+                dataId: `paper_reader_part_${part.partIndex + 1}_${now()}_${crypto.randomUUID().slice(0, 8)}`,
                 tokens,
                 apiBaseUrl,
                 options,
                 extractDir: partExtractDir,
                 fetchImpl,
+                downloadUrlToFileImpl,
+                signal: splitAbortController.signal,
               });
 
               partResults[part.partIndex] = {
@@ -585,6 +875,7 @@ function createMineruCommands(context) {
             } catch (err) {
               if (!firstError) {
                 firstError = err;
+                splitAbortController.abort(err);
               }
               break;
             }
@@ -604,6 +895,7 @@ function createMineruCommands(context) {
           options.extractDir,
           fallbackExtractName,
           pathPolicy,
+          appSettings,
         );
 
         const merged = await mergeMineruParseResults(orderedPartResults, finalExtractDir);
@@ -633,6 +925,7 @@ function createMineruCommands(context) {
           ...merged,
         };
       } finally {
+        externalSignal?.removeEventListener('abort', onExternalAbort);
         await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
       }
     },
@@ -641,6 +934,7 @@ function createMineruCommands(context) {
 
 module.exports = {
   MAX_CLOUD_FILE_SIZE_BYTES,
+  buildSplitWorkDir,
   createMineruCommands,
   isAllowedMineruEndpoint,
   isOfficialMineruCloudEndpoint,

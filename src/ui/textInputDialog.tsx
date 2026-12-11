@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { Dialog } from './dialog';
+import { isImeComposing } from '../utils/ime';
 
 /**
  * 单行文本输入对话框。
@@ -94,7 +95,7 @@ export function TextInputDialog({
             placeholder={placeholder}
             onChange={(event) => setValue(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && trimmedValue && !busy) {
+              if (event.key === 'Enter' && !isImeComposing(event) && trimmedValue && !busy) {
                 event.preventDefault();
                 onSubmit(trimmedValue);
               }

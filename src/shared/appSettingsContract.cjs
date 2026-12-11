@@ -103,6 +103,7 @@ function isPlainObject(value) {
 }
 
 function contractError(code, message, details) {
+  /** @type {Error & { code?: string; details?: any }} */
   const error = new Error(`${code}: ${message}`);
   error.code = code;
   if (details) error.details = details;

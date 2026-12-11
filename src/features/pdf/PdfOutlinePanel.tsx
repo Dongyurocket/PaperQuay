@@ -82,7 +82,7 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={l('搜索标题', 'Search headings')}
-            className="h-7 w-full rounded-lg border border-[var(--pq-border)] bg-white/80 pl-7 pr-6 text-xs text-[var(--pq-text-muted)] outline-none transition focus:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:text-[var(--pq-text)] "
+            className="h-7 w-full rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] pl-7 pr-6 text-xs text-[var(--pq-text-muted)] outline-none transition focus:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] dark:text-[var(--pq-text)]"
           />
           {query ? (
             <button
@@ -101,7 +101,7 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
             onClick={onGoBack}
             title={l('返回上一个位置', 'Back to previous location')}
             aria-label={l('返回上一个位置', 'Back to previous location')}
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--pq-border)] bg-white text-[var(--pq-text-muted)] transition hover:border-[var(--pq-border-strong)] hover:text-[var(--pq-text-muted)] dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:text-[var(--pq-text-muted)] dark:hover:text-[var(--pq-text)]"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] transition hover:border-[var(--pq-border-strong)] hover:text-[var(--pq-text)]"
           >
             <CornerUpLeft className="h-3.5 w-3.5" strokeWidth={1.8} />
           </button>

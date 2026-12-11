@@ -28,11 +28,17 @@ export type MainThreadLayoutRunner = (
   request: GraphLayoutRequestPayload,
 ) => GraphLayoutPosition[] | Promise<GraphLayoutPosition[]>;
 
+export const GRAPH_LAYOUT_SUPERSEDED_ERROR = 'Graph layout request superseded by a newer request';
+
 export interface GraphLayoutClientOptions {
   createWorker?: () => LayoutWorkerLike | null;
   runFallback: MainThreadLayoutRunner;
   onFallback?: (error: unknown) => void;
   timeoutMs?: number;
+  /** Cancel and supersede any in-flight layout immediately when a newer request arrives. */
+  supersedePending?: boolean;
+  /** Maximum concurrent in-flight worker requests before older requests are superseded (default 2). */
+  maxConcurrent?: number;
 }
 
 export interface GraphLayoutRequestOptions {
@@ -79,11 +85,27 @@ function toError(value: unknown, fallback: string): Error {
 
 export function createGraphLayoutClient(options: GraphLayoutClientOptions): GraphLayoutClient {
   const createWorker = options.createWorker ?? defaultCreateWorker;
+  const maxConcurrent = options.supersedePending
+    ? 1
+    : Math.max(1, Math.trunc(Number(options.maxConcurrent) || 2));
+  const timeoutMs = Math.max(1, Number(options.timeoutMs) || 30000);
   // `undefined` means "not probed yet"; `null` means "worker unavailable".
   let worker: LayoutWorkerLike | null | undefined;
   let disposed = false;
   let nextRequestId = 1;
   const pending = new Map<number, PendingRequest>();
+
+  const terminateWorker = (target: LayoutWorkerLike | null | undefined) => {
+    if (!target) return;
+    if (worker === target) {
+      worker = undefined;
+    }
+    try {
+      target.terminate();
+    } catch {
+      // The worker is already unusable; nothing else to release.
+    }
+  };
 
   const runFallback = async (request: GraphLayoutRequestPayload): Promise<GraphLayoutPosition[]> => {
     try {
@@ -102,24 +124,43 @@ export function createGraphLayoutClient(options: GraphLayoutClientOptions): Grap
     void runFallback(entry.request).then(entry.resolve, entry.reject);
   };
 
+  const supersedePendingRequests = (reason: string) => {
+    if (pending.size === 0) return;
+    const entries = Array.from(pending.values());
+    pending.clear();
+    try {
+      // 终止当前正在计算旧布局的单线程 Worker，避免积压任务阻塞新请求并触发 30s 超时。
+      if (worker) {
+        terminateWorker(worker);
+      }
+    } finally {
+      for (const entry of entries) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error(reason));
+      }
+    }
+  };
+
   const handleWorkerFailure = (source: LayoutWorkerLike | null, error: unknown) => {
     // 迟到事件：旧 worker 在重建后才触发 onerror/exit，不能终止新 worker。
     if (worker !== source) return;
-    if (worker) {
-      try {
-        worker.terminate();
-      } catch {
-        // The worker is already unusable; nothing else to release.
-      }
-      worker = undefined;
-    }
+    terminateWorker(worker);
 
     const entries = Array.from(pending.values());
     pending.clear();
-    for (const entry of entries) {
-      clearTimeout(entry.timer);
+    if (entries.length === 0) return;
+
+    const latest = entries[entries.length - 1];
+    try {
+      for (let index = 0; index < entries.length - 1; index += 1) {
+        entries[index].reject(new Error(GRAPH_LAYOUT_SUPERSEDED_ERROR));
+      }
       options.onFallback?.(error);
-      settleWithFallback(entry);
+      settleWithFallback(latest);
+    } finally {
+      for (const entry of entries) {
+        clearTimeout(entry.timer);
+      }
     }
   };
 
@@ -145,14 +186,16 @@ export function createGraphLayoutClient(options: GraphLayoutClientOptions): Grap
 
       const entry = pending.get(parsed.id);
       if (!entry) return;
-      pending.delete(parsed.id);
-      clearTimeout(entry.timer);
-
-      if (parsed.ok) {
-        entry.resolve(parsed.positions);
-      } else {
-        options.onFallback?.(new Error('error' in parsed ? parsed.error : 'Graph layout worker failed'));
-        settleWithFallback(entry);
+      try {
+        if (parsed.ok) {
+          entry.resolve(parsed.positions);
+        } else {
+          options.onFallback?.(new Error('error' in parsed ? parsed.error : 'Graph layout worker failed'));
+          settleWithFallback(entry);
+        }
+      } finally {
+        pending.delete(parsed.id);
+        clearTimeout(entry.timer);
       }
     };
     currentWorker.onerror = (event) => {
@@ -177,6 +220,10 @@ export function createGraphLayoutClient(options: GraphLayoutClientOptions): Grap
         }),
       };
 
+      if (pending.size >= maxConcurrent) {
+        supersedePendingRequests(GRAPH_LAYOUT_SUPERSEDED_ERROR);
+      }
+
       const current = ensureWorker();
       if (!current) {
         return runFallback(request);
@@ -188,22 +235,27 @@ export function createGraphLayoutClient(options: GraphLayoutClientOptions): Grap
       return new Promise<GraphLayoutPosition[]>((resolve, reject) => {
         const timer = setTimeout(() => {
           if (!pending.has(id)) return;
-          handleWorkerFailure(current, new Error(`Graph layout worker timed out after ${options.timeoutMs ?? 30000}ms`));
-        }, Math.max(1, options.timeoutMs ?? 30000));
+          handleWorkerFailure(current, new Error(`Graph layout worker timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
         pending.set(id, { resolve, reject, request, timer });
+        let posted = false;
         try {
           current.postMessage({
             id,
             protocol: GRAPH_LAYOUT_WORKER_PROTOCOL,
             request,
           });
+          posted = true;
         } catch (error) {
-          pending.delete(id);
-          clearTimeout(timer);
           options.onFallback?.(error);
           settleWithFallback({ resolve, reject, request, timer });
           // 发送失败通常意味着 worker 已退出：让其他等待中的调用一起失败并在下次调用重建。
           handleWorkerFailure(current, error);
+        } finally {
+          if (!posted) {
+            pending.delete(id);
+            clearTimeout(timer);
+          }
         }
       });
     },
@@ -213,19 +265,25 @@ export function createGraphLayoutClient(options: GraphLayoutClientOptions): Grap
       disposed = true;
 
       if (worker) {
+        const target = worker;
+        worker = null;
         try {
-          worker.terminate();
+          target.terminate();
         } catch {
           // Ignore teardown errors from a worker that already failed.
         }
-        worker = null;
       }
 
       const entries = Array.from(pending.values());
       pending.clear();
-      for (const entry of entries) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error('Graph layout client has been disposed'));
+      try {
+        for (const entry of entries) {
+          entry.reject(new Error('Graph layout client has been disposed'));
+        }
+      } finally {
+        for (const entry of entries) {
+          clearTimeout(entry.timer);
+        }
       }
     },
   };

@@ -77,37 +77,81 @@ function isDistillOutputTruncatedError(error: unknown): boolean {
   return /NOTE_DISTILL_OUTPUT_TRUNCATED/.test(errorDetail(error) ?? '');
 }
 
+function createDistillAbortError(): Error {
+  const error = new Error('NOTE_DISTILL_CANCELLED: Distillation request was cancelled.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isDistillAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (
+    typeof error === 'object'
+    && error !== null
+    && (error as { code?: unknown }).code === 'NOTE_DISTILL_CANCELLED'
+  ) {
+    return true;
+  }
+
+  return /\bNOTE_DISTILL_CANCELLED\b/.test(errorDetail(error) ?? '');
+}
+
 /**
  * 提炼式摘录（痛点 8）：对 PDF 选区执行两步 CoT 提炼（识别清洗 → 改写提炼），
  * 返回可编辑的提炼正文；原文由调用方以锚点块保真留存。
  */
-export async function distillExcerpt(request: {
-  text?: string;
-  paperTitle?: string;
-  pageLabel?: string;
-  outputLanguage?: string;
-  blocks?: Array<{
-    index: number;
-    type: string;
-    page?: number;
-    text: string;
-  }>;
-  sectionPath?: string[];
-  distillMode?: NoteDistillMode;
-  userFocus?: string;
-  appendContext?: {
-    cardTitle?: string;
-    existingSummary?: string;
-  };
-}): Promise<NoteDistillResult> {
+export async function distillExcerpt(
+  request: {
+    text?: string;
+    paperTitle?: string;
+    pageLabel?: string;
+    outputLanguage?: string;
+    blocks?: Array<{
+      index: number;
+      type: string;
+      page?: number;
+      text: string;
+    }>;
+    sectionPath?: string[];
+    distillMode?: NoteDistillMode;
+    userFocus?: string;
+    appendContext?: {
+      cardTitle?: string;
+      existingSummary?: string;
+    };
+  },
+  signal?: AbortSignal,
+): Promise<NoteDistillResult> {
+  if (signal?.aborted) {
+    throw createDistillAbortError();
+  }
+
   const model = await loadQaModelPreset();
+
+  if (signal?.aborted) {
+    throw createDistillAbortError();
+  }
 
   if (!model?.apiKey?.trim() || !model.baseUrl?.trim() || !model.model?.trim()) {
     throw new NoteDistillError('NOTE_DISTILL_MODEL_MISSING');
   }
 
+  const requestId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `distill-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  let cancelSent = false;
+  const sendCancel = () => {
+    if (cancelSent) return;
+    cancelSent = true;
+    void invoke('notes_distill_cancel', { requestId }).catch(() => {});
+  };
+  if (signal) {
+    signal.addEventListener('abort', sendCancel, { once: true });
+  }
+
   try {
-    return await invoke<NoteDistillResult>('notes_distill_excerpt_openai_compatible', {
+    const result = await invoke<NoteDistillResult>('notes_distill_excerpt_openai_compatible', {
+      requestId,
       options: {
         ...model,
         text: request.text ?? '',
@@ -121,10 +165,19 @@ export async function distillExcerpt(request: {
         appendContext: request.appendContext,
       },
     });
+    if (signal?.aborted) {
+      throw createDistillAbortError();
+    }
+    return result;
   } catch (error) {
+    if (isDistillAbortError(error, signal)) {
+      throw createDistillAbortError();
+    }
     if (isDistillOutputTruncatedError(error)) {
       throw new NoteDistillError('NOTE_DISTILL_OUTPUT_TRUNCATED', errorDetail(error));
     }
     throw new NoteDistillError('NOTE_DISTILL_FAILED', errorDetail(error));
+  } finally {
+    signal?.removeEventListener('abort', sendCancel);
   }
 }

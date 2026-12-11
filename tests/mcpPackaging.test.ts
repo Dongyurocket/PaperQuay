@@ -66,7 +66,7 @@ test('installed MCP extraResources copies sqlite-vec outside the filtered node_m
   const bundleDir = path.join(projectRoot, 'packaging', 'mcp');
   const bundled = matcher(bundleDir, extraResources[0].filter);
   assert.equal(bundled.createFilter()(path.join(bundleDir, 'server.cjs'), stat(false)), true);
-  assert.equal(bundled.createFilter()(path.join(bundleDir, 'sql-wasm.wasm'), stat(false)), true);
+  assert.equal(bundled.createFilter()(path.join(bundleDir, 'ragWorker.cjs'), stat(false)), true);
   assert.equal(bundled.createFilter()(path.join(bundleDir, 'node_modules'), stat(true)), false);
   assert.equal(
     bundled.createFilter()(path.join(bundleDir, 'node_modules', 'sqlite-vec', 'package.json'), stat(false)),
@@ -201,7 +201,7 @@ test('afterPack also checks the resources/app layout when asar is disabled', asy
   }
 });
 
-test('afterPack falls back to resources/app when app.asar is corrupt', async (t) => {
+test('F5: afterPack hard-fails when app.asar is corrupt or missing under asar: true instead of falling back', async () => {
   const { closure, problems } = auditPackagingDependencies(projectRoot);
   assert.deepEqual(problems, []);
 
@@ -213,6 +213,7 @@ test('afterPack falls back to resources/app when app.asar is corrupt', async (t)
     appOutDir: stage,
     packager: {
       projectDir: projectRoot,
+      config: { asar: true },
       getResourcesDir: () => resources,
     },
   };
@@ -229,43 +230,20 @@ test('afterPack falls back to resources/app when app.asar is corrupt', async (t)
     await writePreloadEntry(appDir);
     await mkdir(resources, { recursive: true });
 
-    // 损坏的 asar（头部 pickle 无法解析，listPackage 抛 RangeError）不能阻断
-    // 打包：afterPack 必须回退到 resources/app 目录继续核对依赖闭包。
+    // asar: true 但 app.asar 缺失时必须直接中止，不得静默回退到 resources/app。
+    await assert.rejects(
+      assertPackagedRuntimeDependencies(context),
+      /app\.asar is missing.*build\.asar is enabled/,
+    );
+
+    // 损坏的 app.asar（头部 pickle 无法解析）必须直接抛错中止打包。
     const corruptBytes = Buffer.from(Array.from({ length: 4096 }, (_, index) => (index * 37 + 11) % 256));
     await writeFile(asarPath, corruptBytes);
     asar.uncacheAll();
 
-    // 回退必须留下可诊断的 console.warn：包含 asar 读取错误与回退说明，
-    // 否则打包日志只会表现为「依赖校验偶然改用 app/」。
-    const warn = t.mock.method(console, 'warn', () => {});
-
-    await assertPackagedRuntimeDependencies(context);
-
-    const diagnostics = warn.mock.calls
-      .map((call) => call.arguments
-        .map((value) => (value instanceof Error ? `${value.name}: ${value.message}` : String(value)))
-        .join(' '))
-      .filter((text) => text.includes('app.asar'));
-    assert.ok(diagnostics.length > 0, 'a corrupt app.asar must emit a fallback diagnostic');
-    assert.ok(
-      diagnostics.some((text) => text.includes('resources/app')
-        && /memory outside buffer bounds|RangeError/.test(text)),
-      `the diagnostic must carry the asar read error and the resources/app fallback; got: ${diagnostics.join(' | ')}`,
-    );
-
-    const victim = [...closure.values()].find((entry) => entry.path.includes('/node_modules/'))
-      ?? [...closure.values()][0];
-    const victimPath = victim.path.includes('/node_modules/')
-      ? `node_modules/${victim.name}`
-      : victim.path;
-    await rm(path.join(appDir, ...victimPath.split('/')), { recursive: true, force: true });
-
-    // 回退路径同样要拒绝缺失包，并报出具体包名而不是 asar 解析错误。
-    const escaped = victimPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     await assert.rejects(
       assertPackagedRuntimeDependencies(context),
-      new RegExp(escaped),
-      'a missing package under resources/app must still fail the post-pack assertion',
+      /Failed to read app\.asar.*aborting packaging/,
     );
   } finally {
     // @electron/asar 按路径缓存索引；临时目录删除后清掉，避免影响后续用例。

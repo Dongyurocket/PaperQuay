@@ -1,6 +1,6 @@
 // B7.3: graph control sidebar. Rendering-only; all state lives in the workspace.
 
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -225,8 +225,9 @@ function CollapsiblePanel({
     <section className="mt-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)]">
       <button
         type="button"
+        aria-expanded={!collapsed}
         onClick={onToggle}
-        className="flex h-9 w-full items-center gap-2 px-3 text-left text-xs font-semibold text-[var(--pq-text)]"
+        className="flex h-9 w-full items-center gap-2 rounded-[var(--pq-radius-sm)] px-3 text-left text-xs font-semibold text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
       >
         {collapsed
           ? <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--pq-text-muted)]" strokeWidth={1.8} />
@@ -257,20 +258,24 @@ function RangeField({
   onChange: (value: number) => void;
   suffix?: string;
 }) {
+  const inputId = useId();
   return (
     <div className="mb-2">
       <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--pq-text)]">
-        <span>{label}</span>
+        <label htmlFor={inputId}>{label}</label>
         <span className="tabular-nums text-[var(--pq-text-muted)]">{value}{suffix ?? ''}</span>
       </div>
       <input
+        id={inputId}
         type="range"
         min={min}
         max={max}
         step={step}
         value={value}
+        aria-label={label}
+        aria-valuetext={`${value}${suffix ?? ''}`}
         onChange={(event) => onChange(Number(event.target.value))}
-        className="w-full accent-[var(--pq-accent)]"
+        className="w-full accent-[var(--pq-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
       />
     </div>
   );
@@ -285,7 +290,17 @@ const VIEW_MODES: Array<{ id: GraphViewMode; zh: string; en: string; hintZh: str
 
 export function GraphSidebar(props: GraphSidebarProps) {
   const { l, isEnglish } = props;
+  const searchInputId = useId();
+  const viewModeSelectId = useId();
+  const yearMinId = useId();
+  const yearMaxId = useId();
+  const aggregateThresholdId = useId();
   const activeViewMode = VIEW_MODES.find((mode) => mode.id === props.viewMode) ?? VIEW_MODES[0];
+  const canUseSelectedAsSource = Boolean(
+    props.selectedNode
+    && (props.selectedNode.type === 'paper' || props.selectedNode.type === 'note')
+    && !props.selectedNode.isAggregatedCluster,
+  );
 
   return (
     <aside className="flex w-[292px] shrink-0 flex-col border-r border-[var(--pq-border)] bg-[var(--pq-surface-1)]">
@@ -318,19 +333,22 @@ export function GraphSidebar(props: GraphSidebarProps) {
           </button>
         </div>
 
-        <label className="mt-3 flex h-9 items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2">
+        <label htmlFor={searchInputId} className="mt-3 flex h-9 items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 focus-within:ring-2 focus-within:ring-[var(--pq-accent)]">
+          <span className="sr-only">{l('搜索文献、笔记、标签', 'Search papers, notes, tags')}</span>
           <Search className="h-4 w-4 shrink-0 text-[var(--pq-text-muted)]" strokeWidth={1.8} />
           <input
+            id={searchInputId}
             value={props.search}
             onChange={(event) => props.onSearchChange(event.target.value)}
+            aria-label={l('搜索文献、笔记、标签', 'Search papers, notes, tags')}
             placeholder={l('搜索文献、笔记、标签', 'Search papers, notes, tags')}
-            className="min-w-0 flex-1 bg-transparent text-xs text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]"
+            className="min-w-0 flex-1 rounded-[var(--pq-radius-sm)] bg-transparent text-xs text-[var(--pq-text)] placeholder:text-[var(--pq-text-faint)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
           />
           {props.search ? (
             <button
               type="button"
               onClick={() => props.onSearchChange('')}
-              className="rounded p-0.5 text-[var(--pq-text-faint)] hover:text-[var(--pq-text)]"
+              className="rounded p-0.5 text-[var(--pq-text-faint)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
               aria-label={l('清除搜索', 'Clear search')}
             >
               <X className="h-3.5 w-3.5" />
@@ -340,9 +358,10 @@ export function GraphSidebar(props: GraphSidebarProps) {
         {props.search ? (
           <div className="mt-1.5 flex items-center gap-2 text-[11px] text-[var(--pq-text-muted)]">
             <select
+              aria-label={l('搜索模式', 'Search mode')}
               value={props.searchMode}
               onChange={(event) => props.onSearchModeChange(event.target.value as GraphSearchMode)}
-              className="h-7 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px]"
+              className="h-7 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
             >
               <option value="spotlight">{l('聚光', 'Spotlight')}</option>
               <option value="filter">{l('仅显示匹配', 'Only matches')}</option>
@@ -358,12 +377,13 @@ export function GraphSidebar(props: GraphSidebarProps) {
         ) : null}
 
         <div className="mt-3">
-          <div className="mb-1.5 text-xs font-semibold text-[var(--pq-text)]">{l('视图模式', 'View Mode')}</div>
+          <label htmlFor={viewModeSelectId} className="mb-1.5 block text-xs font-semibold text-[var(--pq-text)]">{l('视图模式', 'View Mode')}</label>
           <select
+            id={viewModeSelectId}
             aria-label={l('视图模式', 'View mode')}
             value={props.viewMode}
             onChange={(event) => props.onViewModeChange(event.target.value as GraphViewMode)}
-            className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] outline-none"
+            className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
           >
             {VIEW_MODES.map((mode) => (
               <option key={mode.id} value={mode.id}>{isEnglish ? mode.en : mode.zh}</option>
@@ -407,14 +427,20 @@ export function GraphSidebar(props: GraphSidebarProps) {
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-3">
-        <div className="grid grid-cols-2 gap-1 rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] p-1">
+        <div
+          role="tablist"
+          aria-label={l('图谱范围', 'Graph scope')}
+          className="grid grid-cols-2 gap-1 rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] p-1"
+        >
           {(['global', 'local'] as LayoutMode[]).map((mode) => (
             <button
               key={mode}
               type="button"
+              role="tab"
+              aria-selected={props.layoutMode === mode}
               onClick={() => props.onLayoutModeChange(mode)}
               className={cn(
-                'h-8 rounded-[var(--pq-radius-sm)] text-xs font-medium transition',
+                'h-8 rounded-[var(--pq-radius-sm)] text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]',
                 props.layoutMode === mode
                   ? 'bg-[var(--pq-surface)] text-[var(--pq-text)] shadow-[var(--pq-shadow-soft)]'
                   : 'text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
@@ -509,6 +535,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
                   >
                     <button
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => {
                         if (!props.facets || !props.onFacetsChange) return;
                         props.onFacetsChange({
@@ -516,7 +543,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
                           communityId: selected ? '' : community.id,
                         });
                       }}
-                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                      className="flex min-w-0 flex-1 items-center gap-1.5 rounded-[var(--pq-radius-sm)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
                       title={community.label}
                     >
                       <span
@@ -563,18 +590,27 @@ export function GraphSidebar(props: GraphSidebarProps) {
           <CollapsiblePanel
             title={l('分面筛选', 'Facet Filters')}
             icon={<SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.8} />}
-            summary={props.hasActiveFacets ? l('已启用', 'Active') : undefined}
-            collapsed={props.collapsedPanels.facets !== false && !props.hasActiveFacets}
+            summary={props.hasActiveFacets ? (
+              <span
+                data-active-facets-badge
+                className="inline-flex items-center rounded-full bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--pq-accent)]"
+              >
+                {l('已启用', 'Active')}
+              </span>
+            ) : undefined}
+            collapsed={Boolean(props.collapsedPanels.facets)}
             onToggle={() => props.onTogglePanel('facets')}
           >
             <div className="space-y-2 text-[11px]">
               <div className="grid grid-cols-2 gap-1.5">
-                <label className="text-[var(--pq-text-muted)]">
+                <label htmlFor={yearMinId} className="text-[var(--pq-text-muted)]">
                   {l('起始年份', 'Year from')}
                   <input
+                    id={yearMinId}
                     type="number"
                     min={1900}
                     max={2100}
+                    aria-label={l('起始年份', 'Year from')}
                     value={props.facets.yearMin ?? ''}
                     placeholder="2015"
                     onChange={(event) => {
@@ -584,15 +620,17 @@ export function GraphSidebar(props: GraphSidebarProps) {
                         yearMin: raw ? Number(raw) : null,
                       });
                     }}
-                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
                   />
                 </label>
-                <label className="text-[var(--pq-text-muted)]">
+                <label htmlFor={yearMaxId} className="text-[var(--pq-text-muted)]">
                   {l('结束年份', 'Year to')}
                   <input
+                    id={yearMaxId}
                     type="number"
                     min={1900}
                     max={2100}
+                    aria-label={l('结束年份', 'Year to')}
                     value={props.facets.yearMax ?? ''}
                     placeholder="2026"
                     onChange={(event) => {
@@ -602,7 +640,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
                         yearMax: raw ? Number(raw) : null,
                       });
                     }}
-                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
+                    className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
                   />
                 </label>
               </div>
@@ -667,10 +705,11 @@ export function GraphSidebar(props: GraphSidebarProps) {
                   >
                     <option value="">{l('全部', 'All')}</option>
                     <option value="ready">{l('已就绪', 'Ready')}</option>
-                    <option value="indexing">{l('索引中', 'Indexing')}</option>
+                    <option value="pending">{l('待索引', 'Pending')}</option>
                     <option value="stale">{l('需更新', 'Stale')}</option>
                     <option value="failed">{l('失败', 'Failed')}</option>
                     <option value="none">{l('未索引', 'None')}</option>
+                    <option value="excluded">{l('已排除', 'Excluded')}</option>
                   </select>
                 </label>
               </div>
@@ -714,10 +753,11 @@ export function GraphSidebar(props: GraphSidebarProps) {
                   <button
                     key={issue}
                     type="button"
+                    aria-pressed={active}
                     disabled={count === 0}
                     onClick={() => props.onToggleNoteHealthCategory?.(issue)}
                     className={cn(
-                      'inline-flex items-center gap-1 rounded-[var(--pq-radius-sm)] border px-2 py-1 text-[11px] transition disabled:opacity-40',
+                      'inline-flex items-center gap-1 rounded-[var(--pq-radius-sm)] border px-2 py-1 text-[11px] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] disabled:opacity-40',
                       active
                         ? 'border-[var(--pq-warning)] bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] font-semibold text-[var(--pq-warning)]'
                         : 'border-[var(--pq-border)] bg-[var(--pq-surface)] text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
@@ -912,16 +952,18 @@ export function GraphSidebar(props: GraphSidebarProps) {
                 className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
               />
             </label>
-            <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--pq-text-muted)]">
+            <label htmlFor={aggregateThresholdId} className="flex items-center justify-between gap-2 text-[11px] text-[var(--pq-text-muted)]">
               {l('聚合阈值', 'Aggregate above')}
               <input
+                id={aggregateThresholdId}
                 type="number"
                 min={200}
                 max={10000}
                 step={100}
+                aria-label={l('聚合阈值', 'Aggregate above')}
                 value={props.aggregateThreshold}
                 onChange={(event) => props.onAggregateThresholdChange(Number(event.target.value))}
-                className="h-7 w-20 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-right text-[11px]"
+                className="h-7 w-20 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-right text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
               />
             </label>
           </div>
@@ -937,7 +979,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
           <div className="space-y-2">
             <button
               type="button"
-              disabled={!props.selectedNode}
+              disabled={!canUseSelectedAsSource}
               onClick={props.onUseSelectedAsSource}
               className="pq-button h-8 w-full justify-center px-2 text-xs disabled:opacity-40"
             >
@@ -948,8 +990,9 @@ export function GraphSidebar(props: GraphSidebarProps) {
             <input
               value={props.relationTargetSearch}
               onChange={(event) => props.onRelationTargetSearchChange(event.target.value)}
+              aria-label={l('搜索终点节点', 'Search target node')}
               placeholder={l('搜索终点节点', 'Search target node')}
-              className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] outline-none"
+              className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
             />
             <div className="max-h-36 overflow-auto rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)]">
               {props.relationTargetOptions.length > 0 ? props.relationTargetOptions.map((node) => (
@@ -958,7 +1001,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
                   type="button"
                   onClick={() => props.onChooseRelationTarget(node)}
                   className={cn(
-                    'flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-[11px] hover:bg-[var(--pq-bg-secondary)]',
+                    'flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-[11px] hover:bg-[var(--pq-bg-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]',
                     props.selectedNode?.id === node.id ? 'text-[var(--pq-accent)]' : 'text-[var(--pq-text-muted)]',
                   )}
                 >
@@ -974,14 +1017,16 @@ export function GraphSidebar(props: GraphSidebarProps) {
             <input
               value={props.relationLabel}
               onChange={(event) => props.onRelationLabelChange(event.target.value)}
+              aria-label={l('关系名称', 'Relation label')}
               placeholder={l('关系名，例如：方法相似', 'Relation label, e.g. similar method')}
-              className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] outline-none"
+              className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
             />
             <textarea
               value={props.relationDescription}
               onChange={(event) => props.onRelationDescriptionChange(event.target.value)}
+              aria-label={l('关系说明', 'Relation description')}
               placeholder={l('可选说明', 'Optional description')}
-              className="min-h-16 w-full resize-none rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 py-2 text-xs leading-5 text-[var(--pq-text)] outline-none"
+              className="min-h-16 w-full resize-none rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 py-2 text-xs leading-5 text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
             />
             <button
               type="button"
@@ -1093,14 +1138,14 @@ export function GraphSidebar(props: GraphSidebarProps) {
 
       <div className="border-t border-[var(--pq-border)] p-3">
         <div className="grid grid-cols-7 gap-1.5">
-          <button type="button" onClick={props.onRefresh} className="pq-button h-8 px-1.5 text-xs" title={l('刷新', 'Refresh')}>
-            <RefreshCw className="h-3.5 w-3.5" />
+          <button type="button" onClick={props.onRefresh} className="pq-button h-8 px-1.5 text-xs" title={l('刷新', 'Refresh')} aria-label={l('刷新', 'Refresh')}>
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
-          <button type="button" onClick={props.onRerunLayout} className="pq-button h-8 px-1.5 text-xs" title={l('重新布局', 'Re-layout')}>
-            <GitBranch className="h-3.5 w-3.5" />
+          <button type="button" onClick={props.onRerunLayout} className="pq-button h-8 px-1.5 text-xs" title={l('重新布局', 'Re-layout')} aria-label={l('重新布局', 'Re-layout')}>
+            <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
-          <button type="button" onClick={props.onFit} className="pq-button h-8 px-1.5 text-xs" title={l('适配视图', 'Fit view')}>
-            <Maximize2 className="h-3.5 w-3.5" />
+          <button type="button" onClick={props.onFit} className="pq-button h-8 px-1.5 text-xs" title={l('适配视图', 'Fit view')} aria-label={l('适配视图', 'Fit view')}>
+            <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -1108,14 +1153,15 @@ export function GraphSidebar(props: GraphSidebarProps) {
             disabled={!props.canFocusSelected}
             className="pq-button h-8 px-1.5 text-xs disabled:opacity-40"
             title={l('设为局部中心', 'Use as local center')}
+            aria-label={l('设为局部中心', 'Use as local center')}
           >
-            <Crosshair className="h-3.5 w-3.5" />
+            <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
-          <button type="button" onClick={props.onExportPng} className="pq-button h-8 px-1.5 text-xs" title={l('导出 PNG', 'Export PNG')}>
-            <Download className="h-3.5 w-3.5" />
+          <button type="button" onClick={props.onExportPng} className="pq-button h-8 px-1.5 text-xs" title={l('导出 PNG', 'Export PNG')} aria-label={l('导出 PNG', 'Export PNG')}>
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
-          <button type="button" onClick={props.onExportJson} className="pq-button h-8 px-1.5 text-xs" title={l('导出 JSON', 'Export JSON')}>
-            <FileJson2 className="h-3.5 w-3.5" />
+          <button type="button" onClick={props.onExportJson} className="pq-button h-8 px-1.5 text-xs" title={l('导出 JSON', 'Export JSON')} aria-label={l('导出 JSON', 'Export JSON')}>
+            <FileJson2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -1123,8 +1169,9 @@ export function GraphSidebar(props: GraphSidebarProps) {
             disabled={props.referenceSyncWorking}
             className="pq-button h-8 px-1.5 text-xs disabled:opacity-40"
             title={l('同步参考文献', 'Sync references')}
+            aria-label={l('同步参考文献', 'Sync references')}
           >
-            {props.referenceSyncWorking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
+            {props.referenceSyncWorking ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Link2 className="h-3.5 w-3.5" aria-hidden="true" />}
           </button>
         </div>
         {props.referenceSyncProgress ? (

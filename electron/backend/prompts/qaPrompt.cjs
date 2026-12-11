@@ -1,6 +1,58 @@
 'use strict';
 
 const { PROMPT_VERSIONS } = require('../../../src/shared/promptVersions.cjs');
+const { estimateTextTokens, trimTextToTokenBudget } = require('./tokenBudget.cjs');
+
+const DEFAULT_QA_EXCERPT_MAX_TOKENS = 4_000;
+
+function extractTailWithinTokenBudget(source, maxTokens) {
+  if (!source || maxTokens <= 0) return '';
+  // Slice a bounded forward window at the end of source (no O(N) whole-string reversal).
+  const maxWindowChars = Math.min(source.length, Math.max(256, maxTokens * 5 + 256));
+  const windowText = source.slice(source.length - maxWindowChars);
+  let low = 0;
+  let high = windowText.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (estimateTextTokens(windowText.slice(mid)) <= maxTokens) {
+      high = mid;
+    } else {
+      low = mid + 1;
+    }
+  }
+  let start = low;
+  if (start > 0 && start < windowText.length) {
+    const snapWindowEnd = Math.min(windowText.length, start + 160);
+    const newline = windowText.indexOf('\n', start);
+    if (newline >= 0 && newline < snapWindowEnd) {
+      start = newline + 1;
+    } else {
+      const space = windowText.indexOf(' ', start);
+      if (space >= 0 && space < snapWindowEnd) {
+        start = space + 1;
+      }
+    }
+  }
+  return windowText.slice(start).trimStart();
+}
+
+function budgetQaExcerptText(excerptText, maxTokens = DEFAULT_QA_EXCERPT_MAX_TOKENS) {
+  const normalized = cleanString(excerptText);
+  if (!normalized) return '';
+  const limit = Number.isFinite(Number(maxTokens)) && Number(maxTokens) > 0
+    ? Math.trunc(Number(maxTokens))
+    : DEFAULT_QA_EXCERPT_MAX_TOKENS;
+  if (estimateTextTokens(normalized) <= limit) return normalized;
+
+  const notice = '\n\n[... Selected excerpt truncated to fit context budget; use retrieval tools or page reader to inspect the full passage ...]\n\n';
+  const noticeTokens = estimateTextTokens(notice);
+  const available = Math.max(64, limit - noticeTokens);
+  const headBudget = Math.max(32, Math.floor(available * 0.65));
+  const tailBudget = Math.max(0, available - headBudget);
+  const head = trimTextToTokenBudget(normalized, headBudget) || normalized.slice(0, 200).trimEnd();
+  const tail = tailBudget > 32 ? extractTailWithinTokenBudget(normalized, tailBudget) : '';
+  return tail ? `${head}${notice}${tail}` : `${head}${notice.trimEnd()}`;
+}
 const { appendAdditionalInstructions } = require('./jsonHelpers.cjs');
 
 const QA_PROMPT_VERSION = PROMPT_VERSIONS.qa;
@@ -118,7 +170,7 @@ function buildQaMessages(options = {}) {
   if (!isMultiPaperScope && title) {
     contextParts.push(`Paper: ${title}`);
   }
-  const excerptText = cleanString(options.excerptText);
+  const excerptText = budgetQaExcerptText(options.excerptText, options.maxExcerptTokens);
   if (excerptText) {
     contextParts.push(`Selected Excerpt:\n"""\n${excerptText}\n"""`);
   }
@@ -175,7 +227,9 @@ function buildQaMessages(options = {}) {
 }
 
 module.exports = {
+  DEFAULT_QA_EXCERPT_MAX_TOKENS,
   QA_PROMPT_VERSION,
+  budgetQaExcerptText,
   buildAdaptiveQaRules,
   buildHtmlVisualQaPrompt,
   buildMarkdownQaPrompt,

@@ -9,7 +9,7 @@
  *   node scripts/sync-mcp-config.cjs --check
  *   node scripts/sync-mcp-config.cjs --config=C:/path/to/mcp.json
  *   node scripts/sync-mcp-config.cjs --proma-all [--check]
- *   node scripts/sync-mcp-config.cjs --init-proma=C:/workspace [--env-free]
+ *   node scripts/sync-mcp-config.cjs --init-proma=C:/workspace [--env-free] [--bundle-dir=DIR] [--data-dir=DIR]
  */
 
 const fs = require('node:fs');
@@ -19,9 +19,29 @@ const path = require('node:path');
 const REPO_ROOT = path.resolve(__dirname, '..');
 const PKG = require(path.join(REPO_ROOT, 'package.json'));
 const { TOOLS } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
+const { resolveAppPaths } = require(path.join(REPO_ROOT, 'electron/mcp/knowledgeMcpService.cjs'));
+
+function isExistingFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
 
 function parseArgs(argv) {
-  const options = { check: false, promaAll: false, configs: [], initProma: '', initPromaProvided: false, envFree: false };
+  const options = {
+    check: false,
+    promaAll: false,
+    configs: [],
+    initProma: '',
+    initPromaProvided: false,
+    envFree: false,
+    bundleDir: '',
+    bundleDirProvided: false,
+    dataDir: '',
+    dataDirProvided: false,
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--check') options.check = true;
@@ -34,8 +54,21 @@ function parseArgs(argv) {
     } else if (arg === '--init-proma' || arg.startsWith('--init-proma=')) {
       options.initProma = arg.startsWith('--init-proma=') ? arg.slice('--init-proma='.length) : '';
       options.initPromaProvided = true;
-    }
-    else if (arg === '--config' && argv[index + 1]) {
+    } else if (arg === '--bundle-dir' && argv[index + 1] && !argv[index + 1].startsWith('--')) {
+      options.bundleDir = argv[index + 1];
+      options.bundleDirProvided = true;
+      index += 1;
+    } else if (arg === '--bundle-dir' || arg.startsWith('--bundle-dir=')) {
+      options.bundleDir = arg.startsWith('--bundle-dir=') ? arg.slice('--bundle-dir='.length) : '';
+      options.bundleDirProvided = true;
+    } else if (arg === '--data-dir' && argv[index + 1] && !argv[index + 1].startsWith('--')) {
+      options.dataDir = argv[index + 1];
+      options.dataDirProvided = true;
+      index += 1;
+    } else if (arg === '--data-dir' || arg.startsWith('--data-dir=')) {
+      options.dataDir = arg.startsWith('--data-dir=') ? arg.slice('--data-dir='.length) : '';
+      options.dataDirProvided = true;
+    } else if (arg === '--config' && argv[index + 1]) {
       options.configs.push(argv[index + 1]);
       index += 1;
     } else if (arg.startsWith('--config=')) {
@@ -45,34 +78,143 @@ function parseArgs(argv) {
   return options;
 }
 
-function buildPaperQuayServerConfig({ envFree = false, repoRoot = REPO_ROOT } = {}) {
+function findCompanionAppExecutable(launcherPath, platform = process.platform) {
+  const launcherDir = path.dirname(path.resolve(launcherPath));
+  if (platform === 'win32') {
+    const exe = path.resolve(launcherDir, '..', '..', 'PaperQuay.exe');
+    return isExistingFile(exe) ? exe : null;
+  }
+  if (platform === 'darwin') {
+    const exe = path.resolve(launcherDir, '..', '..', 'MacOS', 'PaperQuay');
+    return isExistingFile(exe) ? exe : null;
+  }
+  for (const name of ['paperquay', 'PaperQuay']) {
+    const exe = path.resolve(launcherDir, '..', '..', name);
+    if (isExistingFile(exe)) return exe;
+  }
+  return null;
+}
+
+function resolveEnvFreeLauncher({ bundleDir = '', bundleDirProvided = false, repoRoot = REPO_ROOT, platform = process.platform } = {}) {
+  const launcherName = platform === 'win32' ? 'paperquay-mcp.cmd' : 'paperquay-mcp.sh';
+  const trimmedBundleDir = typeof bundleDir === 'string' ? bundleDir.trim() : '';
+
+  if (bundleDirProvided && !trimmedBundleDir) {
+    throw new Error(
+      `--bundle-dir requires an installed resources/paperquay-mcp directory containing ${launcherName}.`,
+    );
+  }
+
+  const assertRunnableInstalledLauncher = (candidate) => {
+    const companionExe = findCompanionAppExecutable(candidate, platform);
+    if (!companionExe) {
+      throw new Error(
+        `Env-free launcher ${candidate} is missing its companion PaperQuay executable (staging directories like packaging/mcp are not runnable). `
+        + 'Refusing to write a dead MCP config: pass --bundle-dir <installed-app>/resources/paperquay-mcp or omit --env-free to use the source entry.',
+      );
+    }
+    return candidate;
+  };
+
+  if (trimmedBundleDir) {
+    const resolvedBundleDir = path.resolve(trimmedBundleDir);
+    const candidates = [
+      path.join(resolvedBundleDir, launcherName),
+      path.join(resolvedBundleDir, 'paperquay-mcp', launcherName),
+      path.join(resolvedBundleDir, 'resources', 'paperquay-mcp', launcherName),
+    ];
+    for (const candidate of candidates) {
+      if (isExistingFile(candidate)) return assertRunnableInstalledLauncher(candidate);
+    }
+    throw new Error(
+      `Env-free launcher ${launcherName} was not found under --bundle-dir (${resolvedBundleDir}). `
+      + 'Refusing to write a dead MCP config: pass --bundle-dir <dir> pointing to an installed resources/paperquay-mcp directory.',
+    );
+  }
+
+  const resolvedRoot = path.resolve(repoRoot);
+  const installedCandidate = path.join(resolvedRoot, 'resources', 'paperquay-mcp', launcherName);
+  if (isExistingFile(installedCandidate)) {
+    return assertRunnableInstalledLauncher(installedCandidate);
+  }
+  throw new Error(
+    `Env-free launcher ${launcherName} was not found in installed layout ${path.join(resolvedRoot, 'resources', 'paperquay-mcp')}. `
+    + 'Refusing to write a dead MCP config: pass --bundle-dir <installed-app>/resources/paperquay-mcp (staging packaging/mcp is not runnable) or omit --env-free.',
+  );
+}
+
+function resolveConfiguredDataDir({ dataDir = undefined, env = process.env } = {}) {
+  if (dataDir === null) return '';
+  if (typeof dataDir === 'string' && dataDir.trim()) {
+    return path.resolve(dataDir.trim());
+  }
+  if (typeof env?.PAPERQUAY_DATA_DIR === 'string' && env.PAPERQUAY_DATA_DIR.trim()) {
+    return path.resolve(env.PAPERQUAY_DATA_DIR.trim());
+  }
+  const resolved = resolveAppPaths().dataDir;
+  return resolved ? path.resolve(resolved) : '';
+}
+
+function buildPaperQuayServerConfig({
+  envFree = false,
+  bundleDir = '',
+  bundleDirProvided = false,
+  dataDir = undefined,
+  repoRoot = REPO_ROOT,
+  platform = process.platform,
+  env = process.env,
+} = {}) {
+  const resolvedDataDir = resolveConfiguredDataDir({ dataDir, env });
+  const dataDirArgs = resolvedDataDir ? ['--data-dir', resolvedDataDir] : [];
   if (envFree) {
-    if (process.platform === 'win32') {
+    const launcherPath = resolveEnvFreeLauncher({ bundleDir, bundleDirProvided, repoRoot, platform });
+    if (platform === 'win32') {
       return {
+        type: 'stdio',
         command: 'cmd.exe',
-        args: ['/d', '/c', path.join(repoRoot, 'paperquay-mcp.cmd')],
+        args: ['/d', '/c', launcherPath, ...dataDirArgs],
         env: {},
+        enabled: true,
       };
     }
-    return { command: path.join(repoRoot, 'paperquay-mcp.sh'), args: [], env: {} };
+    return {
+      type: 'stdio',
+      command: launcherPath,
+      args: [...dataDirArgs],
+      env: {},
+      enabled: true,
+    };
   }
   return {
+    type: 'stdio',
     command: process.execPath,
-    args: [path.join(repoRoot, 'bin', 'paperquay-mcp.cjs')],
+    args: [path.join(repoRoot, 'bin', 'paperquay-mcp.cjs'), ...dataDirArgs],
     env: { ELECTRON_RUN_AS_NODE: '1' },
+    enabled: true,
   };
 }
 
-function initPromaWorkspaceMcpConfig({ workspaceDir, envFree = false, serverConfig, now = new Date(), repoRoot = REPO_ROOT } = {}) {
+function initPromaWorkspaceMcpConfig({
+  workspaceDir,
+  envFree = false,
+  bundleDir = '',
+  bundleDirProvided = false,
+  dataDir = undefined,
+  serverConfig,
+  now = new Date(),
+  repoRoot = REPO_ROOT,
+  platform = process.platform,
+  env = process.env,
+} = {}) {
   if (typeof workspaceDir !== 'string' || !workspaceDir.trim()) throw new Error('--init-proma requires a workspace directory');
   const resolvedWorkspaceDir = path.resolve(workspaceDir);
   if (!fs.existsSync(resolvedWorkspaceDir) || !fs.statSync(resolvedWorkspaceDir).isDirectory()) {
     throw new Error(`Proma workspace directory does not exist: ${resolvedWorkspaceDir}`);
   }
   const configPath = path.join(resolvedWorkspaceDir, 'mcp.json');
+  const hadExistingConfig = fs.existsSync(configPath);
   let config = { servers: {} };
-  let backupPath = null;
-  if (fs.existsSync(configPath)) {
+  if (hadExistingConfig) {
     try {
       config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
     } catch (error) {
@@ -80,12 +222,25 @@ function initPromaWorkspaceMcpConfig({ workspaceDir, envFree = false, serverConf
     }
     if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`Invalid Proma config object: ${configPath}`);
     if (!config.servers || typeof config.servers !== 'object' || Array.isArray(config.servers)) config.servers = {};
+  }
+  // Resolve and validate the server entry before creating any backup or touching disk.
+  const baseEntry = serverConfig
+    ? { ...serverConfig }
+    : buildPaperQuayServerConfig({ envFree, bundleDir, bundleDirProvided, dataDir, repoRoot, platform, env });
+  const entry = {
+    type: typeof baseEntry.type === 'string' && baseEntry.type ? baseEntry.type : 'stdio',
+    ...baseEntry,
+    enabled: typeof baseEntry.enabled === 'boolean' ? baseEntry.enabled : true,
+    description: buildDescription(),
+  };
+
+  let backupPath = null;
+  if (hadExistingConfig) {
     const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
     backupPath = `${configPath}.bak-${stamp}`;
     fs.copyFileSync(configPath, backupPath);
   }
-  const entry = serverConfig ? { ...serverConfig } : buildPaperQuayServerConfig({ envFree, repoRoot });
-  config.servers.paperquay = { ...entry, description: buildDescription() };
+  config.servers.paperquay = entry;
   fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
   return { configPath, backupPath, entry: config.servers.paperquay };
 }
@@ -151,7 +306,13 @@ function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.initPromaProvided) {
     try {
-      const result = initPromaWorkspaceMcpConfig({ workspaceDir: args.initProma, envFree: args.envFree });
+      const result = initPromaWorkspaceMcpConfig({
+        workspaceDir: args.initProma,
+        envFree: args.envFree,
+        bundleDir: args.bundleDir,
+        bundleDirProvided: args.bundleDirProvided,
+        dataDir: args.dataDirProvided ? args.dataDir : undefined,
+      });
       console.log(`Initialized ${result.configPath}`);
       if (result.backupPath) console.log(`  Backup: ${result.backupPath}`);
       return;
@@ -206,5 +367,7 @@ module.exports = {
   discoverPromaConfigs,
   initPromaWorkspaceMcpConfig,
   parseArgs,
+  resolveConfiguredDataDir,
+  resolveEnvFreeLauncher,
   syncOneConfig,
 };

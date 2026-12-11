@@ -8,12 +8,14 @@ const { Worker } = require('node:worker_threads');
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 120_000;
 
 function codedError(code, message, cause) {
+  /** @type {Error & { code?: string; cause?: unknown }} */
   const error = new Error(message);
   error.code = code;
   if (cause !== undefined) error.cause = cause;
   return error;
 }
 
+/** @param {{ sourcePath?: string; targetPath?: string; kind?: string; deep?: boolean; timeoutMs?: number; signal?: AbortSignal; createWorker?: Function }} [options] */
 function snapshotDatabaseInWorker({
   sourcePath,
   targetPath,

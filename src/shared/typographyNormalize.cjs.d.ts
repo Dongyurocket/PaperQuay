@@ -1,3 +1,4 @@
+export const LIGATURES: Readonly<Record<string, string>>;
 export const PAGE_DECORATION_BLOCK_TYPES: readonly string[];
 export function isPageDecorationBlockType(type: unknown): boolean;
 export function normalizeDisplayTypography(text: string): string;

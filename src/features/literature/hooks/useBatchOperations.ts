@@ -86,6 +86,16 @@ export interface BatchOperationsState {
   handleSaveBatchTranslatedPdfLanguage: (changes: TranslatedPdfLanguageChange[]) => Promise<void>;
 }
 
+export function countAffectedRagIndexes(
+  paperIds: readonly string[],
+  ragBadgeByDocumentKey?: Record<string, LiteraturePaperRagStatus>,
+): number {
+  return paperIds.filter((id) => {
+    const status = ragBadgeByDocumentKey?.[id];
+    return status === 'ready' || status === 'stale' || status === 'pending' || status === 'failed';
+  }).length;
+}
+
 /** 批量操作：加入/移出知识库、批量删除/收藏/移动分类、手动排序与批量译版语言。 */
 export function useBatchOperations({
   catalog,
@@ -185,10 +195,7 @@ export function useBatchOperations({
     const paperIds = paperSelectionRef.current.ids;
     if (paperIds.length === 0) return;
 
-    const indexedCount = paperIds.filter((id) => {
-      const status = ragBadgeByDocumentKey?.[id];
-      return status === 'ready' || status === 'pending' || status === 'failed';
-    }).length;
+    const indexedCount = countAffectedRagIndexes(paperIds, ragBadgeByDocumentKey);
     setConfirmDialog({ kind: 'exclude-rag-papers', paperIds, indexedCount });
   };
 
@@ -423,6 +430,7 @@ export function useBatchOperations({
       setStatusMessage(l(`已更新 ${result.changedCount} 个译版语言`, `Updated ${result.changedCount} translated PDF languages`));
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : l('批量更新失败，请刷新预览后重试', 'Batch update failed; refresh the preview and retry'));
+      throw nextError;
     } finally { setBatchWorking(false); }
   };
 

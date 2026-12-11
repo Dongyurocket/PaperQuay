@@ -6,8 +6,9 @@ if (!parentPort) {
 }
 
 const store = createRagStore(workerData.appPaths, workerData.options ?? {});
+let messageQueue = Promise.resolve();
 
-parentPort.on('message', async (message) => {
+async function dispatchMessage(message) {
   const id = message?.id;
   const method = message?.method;
 
@@ -34,4 +35,12 @@ parentPort.on('message', async (message) => {
       error: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+// Strict FIFO serialization guarantees async DB lifecycle operations such as
+// replaceWithSnapshot (which closes and reopens SQLite) never overlap with
+// concurrent retrieval or indexing calls on the same worker handle.
+parentPort.on('message', (message) => {
+  const run = () => dispatchMessage(message);
+  messageQueue = messageQueue.then(run, run);
 });

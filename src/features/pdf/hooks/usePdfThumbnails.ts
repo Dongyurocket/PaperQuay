@@ -234,7 +234,7 @@ export function usePdfThumbnails({
       }
       activePage = null;
     };
-  }, [active, documentInit, pageCount, thumbnailFocusPage, thumbnailsCollapsed]);
+  }, [active, documentInit, pageCount, pdfDocumentRef, thumbnailFocusPage, thumbnailsCollapsed]);
 
   return {
     handleThumbnailWheelCapture,

@@ -12,6 +12,54 @@ const {
 const OPENALEX_API_BASE = 'https://api.openalex.org';
 const LIBRARY_REFERENCE_PROGRESS_EVENT = 'paperquay://library-reference-progress';
 const MAX_CROSSREF_REFERENCES_PER_PAPER = 200;
+const CROSSREF_CONCURRENCY = 3;
+
+async function runWithConcurrency(items, concurrency, worker) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(Math.trunc(Number(concurrency) || 1), list.length));
+  const results = new Array(list.length);
+  let nextIndex = 0;
+
+  async function runWorker() {
+    for (;;) {
+      const current = nextIndex;
+      if (current >= list.length) break;
+      nextIndex += 1;
+      results[current] = await worker(list[current], current);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
+function createConcurrencyLimiter(concurrency = CROSSREF_CONCURRENCY) {
+  const limit = Math.max(1, Math.trunc(Number(concurrency) || CROSSREF_CONCURRENCY));
+  let active = 0;
+  const queue = [];
+
+  const pump = () => {
+    while (active < limit && queue.length > 0) {
+      const entry = queue.shift();
+      active += 1;
+      Promise.resolve()
+        .then(() => entry.task())
+        .then(entry.resolve, entry.reject)
+        .finally(() => {
+          active -= 1;
+          pump();
+        });
+    }
+  };
+
+  return function schedule(task) {
+    return new Promise((resolve, reject) => {
+      queue.push({ task, resolve, reject });
+      pump();
+    });
+  };
+}
 
 function firstString(...values) {
   for (const value of values) {
@@ -399,7 +447,7 @@ async function fetchCrossrefReferences(doi, paperId = '', limits) {
     .filter((reference) => reference.doi || reference.title || reference.unstructured);
 }
 
-function createLibraryMetadataCommands({ store, httpLimits }) {
+function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }) {
   return {
     async library_fetch_paper_references({ paperId, force = false }) {
       const targetPaperId = cleanString(paperId);
@@ -407,8 +455,9 @@ function createLibraryMetadataCommands({ store, httpLimits }) {
         throw new Error('Paper id is required');
       }
 
-      const library = store.load();
-      const paper = library.papers.find((item) => item.id === targetPaperId);
+      const paper = typeof store.getPaper === 'function'
+        ? store.getPaper(targetPaperId)
+        : store.load().papers.find((item) => item.id === targetPaperId);
       if (!paper) {
         throw new Error('Paper does not exist');
       }
@@ -424,11 +473,13 @@ function createLibraryMetadataCommands({ store, httpLimits }) {
 
       const refs = await fetchCrossrefReferences(paper.doi, targetPaperId, httpLimits);
       const saved = store.saveReferences(targetPaperId, refs);
+      graphSnapshotCache?.invalidate?.();
       return { paperId: targetPaperId, fetched: saved.length, skipped: false, references: saved };
     },
 
     async library_fetch_all_references({ force = false } = {}, event) {
       const papers = store.load().papers.filter((paper) => normalizeDoi(paper.doi));
+      let completed = 0;
       let fetched = 0;
       let skipped = 0;
       let failed = 0;
@@ -442,13 +493,14 @@ function createLibraryMetadataCommands({ store, httpLimits }) {
         failed,
       });
 
-      for (const [index, paper] of papers.entries()) {
+      await runWithConcurrency(papers, CROSSREF_CONCURRENCY, async (paper) => {
         const cached = store.loadReferences(paper.id);
         if (!force && cached.length > 0) {
           skipped += 1;
+          completed += 1;
           emitLibraryReferenceProgress(event?.sender, {
             status: 'running',
-            current: index + 1,
+            current: completed,
             total: papers.length,
             paperId: paper.id,
             title: paper.title,
@@ -456,22 +508,23 @@ function createLibraryMetadataCommands({ store, httpLimits }) {
             skipped,
             failed,
           });
-          await delay(50);
-          continue;
+          return;
         }
 
         try {
           const refs = await fetchCrossrefReferences(paper.doi, paper.id, httpLimits);
           store.saveReferences(paper.id, refs);
+          graphSnapshotCache?.invalidate?.();
           fetched += 1;
         } catch (error) {
           failed += 1;
           console.warn(`[PaperQuay] Failed to fetch Crossref references for ${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
         }
 
+        completed += 1;
         emitLibraryReferenceProgress(event?.sender, {
           status: 'running',
-          current: index + 1,
+          current: completed,
           total: papers.length,
           paperId: paper.id,
           title: paper.title,
@@ -480,7 +533,7 @@ function createLibraryMetadataCommands({ store, httpLimits }) {
           failed,
         });
         await delay(50);
-      }
+      });
 
       const result = { fetched, skipped, failed };
       emitLibraryReferenceProgress(event?.sender, {
@@ -493,13 +546,15 @@ function createLibraryMetadataCommands({ store, httpLimits }) {
     },
 
     async lookup_literature_metadata({ request }) {
-      const library = store.load();
+      const settings = typeof store.loadSettings === 'function'
+        ? store.loadSettings()
+        : store.load().settings;
       const doi = normalizeDoi(request?.doi);
       const title = cleanString(request?.title);
       if (!doi && !title) return null;
 
       const [openAlexResult, crossrefResult] = await Promise.all([
-        lookupOpenAlexMetadata({ doi, title, settings: library.settings, limits: httpLimits }).catch(() => null),
+        lookupOpenAlexMetadata({ doi, title, settings, limits: httpLimits }).catch(() => null),
         lookupCrossrefMetadata({ doi, title, limits: httpLimits }).catch(() => null),
       ]);
 
@@ -508,4 +563,10 @@ function createLibraryMetadataCommands({ store, httpLimits }) {
   };
 }
 
-module.exports = { createLibraryMetadataCommands, fetchCrossrefReferences };
+module.exports = {
+  CROSSREF_CONCURRENCY,
+  createConcurrencyLimiter,
+  createLibraryMetadataCommands,
+  fetchCrossrefReferences,
+  runWithConcurrency,
+};

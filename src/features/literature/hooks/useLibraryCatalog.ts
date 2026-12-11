@@ -574,8 +574,7 @@ export function useLibraryCatalog({
     }
   }, [
     demoLibrary,
-    paperSort.sortBy,
-    paperSort.sortDirection,
+    paperSort,
     papersLoadingMore,
     filters, mineruPaperIds,
     refreshMineruStatusesForPapers,
@@ -632,6 +631,11 @@ export function useLibraryCatalog({
     }
   }, [paperSort]);
 
+  const lRef = useRef(l);
+  lRef.current = l;
+  const refreshMineruStatusesForPapersRef = useRef(refreshMineruStatusesForPapers);
+  refreshMineruStatusesForPapersRef.current = refreshMineruStatusesForPapers;
+
   useEffect(() => {
     let cancelled = false;
 
@@ -648,7 +652,11 @@ export function useLibraryCatalog({
             demoLibrary.categories.some((category) => category.id === currentCategoryId)
               ? currentCategoryId
               : allCategory?.id ?? demoLibrary.categories[0]?.id ?? null;
-          const nextPapers = filterDemoPapers(demoLibrary, nextSelectedCategoryId, searchQuery);
+          const nextPapers = filterDemoPapers(
+            demoLibrary,
+            nextSelectedCategoryId,
+            queryStateRef.current.searchQuery,
+          );
 
           if (cancelled) {
             return;
@@ -701,7 +709,7 @@ export function useLibraryCatalog({
         setPapersTotal(initialPage.total);
         setRagStatusAvailable(initialPage.ragStatusAvailable ?? null);
         setSelectedPaperId(resolveSelectedPaperId(null, initialPage.papers));
-        setStatusMessage(l('文献库已就绪', 'Library is ready'));
+        setStatusMessage(lRef.current('文献库已就绪', 'Library is ready'));
         allPapersSnapshotRef.current = [];
 
         if (queryState.filters.mineruParsed) {
@@ -710,7 +718,7 @@ export function useLibraryCatalog({
           void fetchAllLibraryPapers().then((allPapers) => {
             if (cancelled) return;
             allPapersSnapshotRef.current = allPapers;
-            void refreshMineruStatusesForPapers(
+            void refreshMineruStatusesForPapersRef.current(
               allPapers,
               () => cancelled,
               snapshot.settings.storageDir ?? '',
@@ -724,7 +732,7 @@ export function useLibraryCatalog({
           const message =
             nextError instanceof Error
               ? nextError.message
-              : l('初始化文献库失败', 'Failed to initialize the library');
+              : lRef.current('初始化文献库失败', 'Failed to initialize the library');
           setError(message);
           setStatusMessage(message);
         }

@@ -376,7 +376,9 @@ function PdfViewer({
     return (
       <EmptyState
         title={l('等待打开 PDF', 'Open a PDF to start')}
-        description={l('After opening a paper, the original PDF will appear here and stay linked with the MinerU blocks on the right.', 'After opening a paper, the original PDF will appear here and stay linked with the MinerU blocks on the right.',
+        description={l(
+          '打开论文后，原始 PDF 会显示在这里，并与右侧 MinerU 结构块保持联动。',
+          'After opening a paper, the original PDF will appear here and stay linked with the MinerU blocks on the right.',
         )}
       />
     );
@@ -386,7 +388,9 @@ function PdfViewer({
     return (
       <EmptyState
         title={l('正在准备 PDF', 'Preparing the PDF')}
-        description={l('The desktop app is loading the PDF content for this document.', 'The desktop app is loading the PDF content for this document.',
+        description={l(
+          '桌面端正在为当前文档加载 PDF 内容。',
+          'The desktop app is loading the PDF content for this document.',
         )}
       />
     );

@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
-const { DatabaseSync } = require('./nodeSqlite.cjs');
+const { openSqliteWithTimeout } = require('./nodeSqlite.cjs');
 const defaultContainer = require('./backupContainer.cjs');
 const { canonicalPath, remapRendererStorage } = require('../../src/shared/rendererStorageRemap.cjs');
 const { pathInside, safeRelativePath, safeSegment } = require('./backupSources.cjs');
@@ -17,6 +17,7 @@ const PENDING_NAME = 'pending.json';
 const VAULT_MANIFEST = '.paperquay-vault.json';
 
 function codedError(code, message, cause) {
+  /** @type {Error & { code?: string }} */
   const error = new Error(message, cause ? { cause } : undefined);
   error.code = code;
   return error;
@@ -110,6 +111,20 @@ async function syncHandle(handle) {
   }
 }
 
+async function renameWithWindowsRetry(sourcePath, destinationPath) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await fsp.rename(sourcePath, destinationPath);
+      return;
+    } catch (error) {
+      const retryable = process.platform === 'win32'
+        && (error?.code === 'EPERM' || error?.code === 'EBUSY' || error?.code === 'EACCES');
+      if (!retryable || attempt === 4) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20 * (2 ** attempt)));
+    }
+  }
+}
+
 async function writeJsonAtomic(filePath, value) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
   const temporaryPath = `${filePath}.tmp`;
@@ -120,7 +135,7 @@ async function writeJsonAtomic(filePath, value) {
   } finally {
     await handle.close();
   }
-  await fsp.rename(temporaryPath, filePath);
+  await renameWithWindowsRetry(temporaryPath, filePath);
   const directory = await fsp.open(path.dirname(filePath), 'r').catch(() => null);
   if (directory) {
     try { await syncHandle(directory); } finally { await directory.close(); }
@@ -553,18 +568,12 @@ function isRegularFile(filePath) {
   try { return fs.statSync(filePath).isFile(); } catch { return false; }
 }
 
+const { loadSqliteVec } = require('../shared/sqliteVec.cjs');
+
 function openDatabase(filePath, { rag = false, readOnly = false } = {}) {
-  const db = new DatabaseSync(filePath, { readOnly, allowExtension: rag });
+  const db = openSqliteWithTimeout(filePath, { readOnly, allowExtension: rag });
   if (rag) {
-    const sqliteVec = require('sqlite-vec');
-    db.enableLoadExtension(true);
-    try {
-      const extensionPath = typeof sqliteVec.getLoadablePath === 'function' ? sqliteVec.getLoadablePath() : '';
-      if (extensionPath) db.loadExtension(extensionPath.replace(/\.asar([\\/])/, '.asar.unpacked$1'));
-      else sqliteVec.load(db);
-    } finally {
-      db.enableLoadExtension(false);
-    }
+    loadSqliteVec(db, { toggleExtension: true });
   }
   return db;
 }
@@ -667,7 +676,7 @@ function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}
   try {
     dbTransaction(db, () => {
       const settings = Object.fromEntries(db.prepare('SELECT key, value_json FROM library_settings').all().map((row) => {
-        try { return [row.key, JSON.parse(row.value_json)]; } catch { return [row.key, null]; }
+        try { return [row.key, JSON.parse(String(row.value_json))]; } catch { return [row.key, null]; }
       }));
       settings.storageDir = targets.libraryStorageDir;
       settings.translatedPdfDir = targets.translatedPdfDir;
@@ -998,7 +1007,7 @@ function readLibrarySettings(databasePath) {
     const db = openDatabase(databasePath, { readOnly: true });
     try {
       return Object.fromEntries(db.prepare('SELECT key, value_json FROM library_settings').all().map((row) => {
-        try { return [row.key, JSON.parse(row.value_json)]; } catch { return [row.key, null]; }
+        try { return [row.key, JSON.parse(String(row.value_json))]; } catch { return [row.key, null]; }
       }));
     } finally { db.close(); }
   } catch { return {}; }
@@ -1044,9 +1053,11 @@ async function installAssets(pending) {
   const vaultStage = path.join(pending.stagingAssetsDir, 'notes-vault');
   if (pending.oldLibraryDir && await exists(pending.targets.libraryStorageDir) && !(await exists(pending.oldLibraryDir))) {
     await moveDirectory(pending.targets.libraryStorageDir, pending.oldLibraryDir);
+    await writePreImportMarker(pending.oldLibraryDir, 'library', pending.restoreId);
   }
   if (pending.oldTranslatedPdfDir && await exists(pending.targets.translatedPdfDir) && !(await exists(pending.oldTranslatedPdfDir))) {
     await moveDirectory(pending.targets.translatedPdfDir, pending.oldTranslatedPdfDir);
+    await writePreImportMarker(pending.oldTranslatedPdfDir, 'translated', pending.restoreId);
   }
   await copyTreeNoOverwrite(libraryStage, pending.targets.libraryStorageDir, pending.warnings);
   await copyTreeNoOverwrite(translatedStage, pending.targets.translatedPdfDir, pending.warnings);
@@ -1114,6 +1125,7 @@ async function installRollbackAssets(pending) {
   }
   if (pending.rollbackLibraryDir && await exists(pending.rollbackLibraryDir) && !(await exists(libraryDestination))) {
     await moveDirectory(pending.rollbackLibraryDir, libraryDestination);
+    await fsp.rm(path.join(libraryDestination, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
   }
 
   const translatedDestination = pending.rollbackTranslatedDestination || pending.targets.translatedPdfDir;
@@ -1124,6 +1136,7 @@ async function installRollbackAssets(pending) {
   }
   if (pending.rollbackTranslatedPdfDir && await exists(pending.rollbackTranslatedPdfDir) && !(await exists(translatedDestination))) {
     await moveDirectory(pending.rollbackTranslatedPdfDir, translatedDestination);
+    await fsp.rm(path.join(translatedDestination, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
   }
 }
 
@@ -1199,6 +1212,10 @@ async function cleanupOrphanBackupImports(appPaths, { maxAgeMs = 24 * 60 * 60 * 
   return removed;
 }
 
+/**
+ * @param {any} appPaths
+ * @param {Record<string, any>} [options]
+ */
 async function applyPendingBackupRestore(appPaths, { dialog, marker, onError } = {}) {
   const base = rootPaths(getAppPaths(appPaths));
   let pending = readJsonSync(base.pendingPath, null);
@@ -1218,7 +1235,10 @@ async function applyPendingBackupRestore(appPaths, { dialog, marker, onError } =
       await persistStep(base, pending, 'swapping');
     }
     if (pending.step === 'swapping') {
-      if (await exists(base.dataDir) && !(await exists(pending.oldDataDir))) await moveDirectory(base.dataDir, pending.oldDataDir);
+      if (await exists(base.dataDir) && !(await exists(pending.oldDataDir))) {
+        await moveDirectory(base.dataDir, pending.oldDataDir);
+        await writePreImportMarker(pending.oldDataDir, 'data', pending.restoreId);
+      }
       if (!(await exists(base.dataDir)) && await exists(pending.stagingDataDir)) await moveDirectory(pending.stagingDataDir, base.dataDir);
       if (!(await exists(base.dataDir))) throw codedError('RESTORE_APPLY_FAILED', 'Neither the new nor old data directory is available');
       if (pending.mode === 'rollback') await installRollbackAssets(pending);
@@ -1261,6 +1281,13 @@ async function applyPendingBackupRestore(appPaths, { dialog, marker, onError } =
         warnings: pending.warnings || [],
       };
       await writeJsonAtomic(path.join(base.dataDir, '.settings', 'restore-summary.json'), summary);
+      if (pending.mode !== 'rollback') {
+        await recordDeletablePreImportDirs(base, [
+          pending.oldDataDir ? { path: pending.oldDataDir, role: 'data', restoreId: pending.restoreId } : null,
+          pending.oldLibraryDir ? { path: pending.oldLibraryDir, role: 'library', restoreId: pending.restoreId } : null,
+          pending.oldTranslatedPdfDir ? { path: pending.oldTranslatedPdfDir, role: 'translated', restoreId: pending.restoreId } : null,
+        ].filter(Boolean));
+      }
       pending.rendererRestorePath = restoreFile;
       await persistStep(base, pending, 'done');
     }
@@ -1342,7 +1369,7 @@ async function repairRestoredBackupPaths(appPaths) {
     const db = openDatabase(libraryDbPath);
     try {
       const settings = Object.fromEntries(db.prepare('SELECT key, value_json FROM library_settings').all().map((row) => {
-        try { return [row.key, JSON.parse(row.value_json)]; } catch { return [row.key, null]; }
+        try { return [row.key, JSON.parse(String(row.value_json))]; } catch { return [row.key, null]; }
       }));
       const libraryStorageDir = typeof settings.storageDir === 'string' ? settings.storageDir : '';
       const translatedPdfDir = typeof settings.translatedPdfDir === 'string' && settings.translatedPdfDir
@@ -1369,23 +1396,34 @@ async function repairRestoredBackupPaths(appPaths) {
   return { repaired: true, ...result };
 }
 
+/**
+ * @param {any} base
+ * @param {any} pending
+ * @param {any} error
+ * @param {Record<string, any>} [options]
+ */
 async function rollbackFailedRestore(base, pending, error, { dialog, onError } = {}) {
   const failedDir = `${base.dataDir}.failed-${pending.restoreId}`;
   const swapped = await exists(pending.oldDataDir);
   try {
     if (swapped) {
       if (await exists(base.dataDir) && !(await exists(failedDir))) await moveDirectory(base.dataDir, failedDir);
-      if (!(await exists(base.dataDir))) await moveDirectory(pending.oldDataDir, base.dataDir);
+      if (!(await exists(base.dataDir))) {
+        await moveDirectory(pending.oldDataDir, base.dataDir);
+        await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+      }
       if (pending.mode !== 'rollback') {
         if (pending.oldLibraryDir && await exists(pending.oldLibraryDir)) {
           if (await exists(pending.targets.libraryStorageDir)) {
             await moveDirectory(pending.targets.libraryStorageDir, `${pending.targets.libraryStorageDir}.failed-${pending.restoreId}`);
           }
           await moveDirectory(pending.oldLibraryDir, pending.targets.libraryStorageDir);
+          await fsp.rm(path.join(pending.targets.libraryStorageDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
         }
         if (pending.oldTranslatedPdfDir && await exists(pending.oldTranslatedPdfDir)) {
           if (await exists(pending.targets.translatedPdfDir)) await moveDirectory(pending.targets.translatedPdfDir, `${pending.targets.translatedPdfDir}.failed-${pending.restoreId}`);
           await moveDirectory(pending.oldTranslatedPdfDir, pending.targets.translatedPdfDir);
+          await fsp.rm(path.join(pending.targets.translatedPdfDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
         }
       }
     }
@@ -1410,6 +1448,10 @@ async function rollbackFailedRestore(base, pending, error, { dialog, onError } =
   if (dialog?.showErrorBox) dialog.showErrorBox('PaperQuay restore failed', `The previous data was restored when possible. Details: ${error.message}`);
 }
 
+/**
+ * @param {any} context
+ * @param {Record<string, any>} [args]
+ */
 async function prepareRollback(context, { oldDataDir, currentRendererState = {} } = {}) {
   const base = rootPaths(getAppPaths(context));
   if (await exists(base.pendingPath)) throw codedError('RESTORE_LOCK_CONFLICT', 'Another backup restore is already pending');
@@ -1569,31 +1611,183 @@ function directorySize(target) {
   return total;
 }
 
+const PRE_IMPORT_MARKER_FILE = '.paperquay-pre-import.json';
+const DELETABLE_PRE_IMPORT_FILE = 'deletable-pre-import.json';
+const PRE_IMPORT_DIR_PATTERN = /\.pre-import-\d+(?:-\d+)?$/;
+const PRE_IMPORT_DATA_DIR_PATTERN = /^PaperQuay\.pre-import-\d+(?:-\d+)?$/;
+
+function canonicalizeExistingPath(value) {
+  const resolved = path.resolve(String(value || ''));
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(resolved) : fs.realpathSync(resolved);
+  } catch {
+    const suffix = [path.basename(resolved)];
+    let ancestor = path.dirname(resolved);
+    while (true) {
+      try {
+        const realAncestor = fs.realpathSync.native ? fs.realpathSync.native(ancestor) : fs.realpathSync(ancestor);
+        return path.join(realAncestor, ...suffix);
+      } catch {
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) return resolved;
+        suffix.unshift(path.basename(ancestor));
+        ancestor = parent;
+      }
+    }
+  }
+}
+
+function comparableResolvedPath(value) {
+  const canonical = canonicalizeExistingPath(value);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+async function writePreImportMarker(targetDir, role, restoreId) {
+  const resolvedTarget = path.resolve(targetDir);
+  await writeJsonAtomic(path.join(resolvedTarget, PRE_IMPORT_MARKER_FILE), {
+    version: 1,
+    product: 'PaperQuay',
+    kind: 'pre-import-backup',
+    role,
+    restoreId: String(restoreId || ''),
+    targetPath: resolvedTarget,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+function deletableAllowlistPath(base) {
+  return path.join(base.restoreRoot, DELETABLE_PRE_IMPORT_FILE);
+}
+
+function readDeletableAllowlist(base) {
+  const raw = readJsonSync(deletableAllowlistPath(base), null);
+  return Array.isArray(raw?.entries) ? raw.entries.filter((entry) => entry && typeof entry.path === 'string') : [];
+}
+
+async function recordDeletablePreImportDirs(base, entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  const existing = readDeletableAllowlist(base);
+  const byPath = new Map(existing.map((entry) => [comparableResolvedPath(entry.path), entry]));
+  for (const entry of entries) {
+    const resolved = path.resolve(entry.path);
+    byPath.set(comparableResolvedPath(resolved), {
+      path: resolved,
+      role: entry.role,
+      restoreId: String(entry.restoreId || ''),
+      recordedAt: new Date().toISOString(),
+    });
+  }
+  await writeJsonAtomic(deletableAllowlistPath(base), {
+    version: 1,
+    entries: [...byPath.values()],
+  });
+}
+
+function hasValidPreImportMarker(target, expectedRoles) {
+  const marker = readJsonSync(path.join(target, PRE_IMPORT_MARKER_FILE), null);
+  if (!marker || marker.product !== 'PaperQuay' || marker.kind !== 'pre-import-backup') {
+    return false;
+  }
+  if (expectedRoles && !expectedRoles.includes(marker.role)) {
+    return false;
+  }
+  if (typeof marker.targetPath !== 'string' || !marker.targetPath) {
+    return false;
+  }
+  return comparableResolvedPath(marker.targetPath) === comparableResolvedPath(target);
+}
+
+function hasLegacyPreImportDataSignature(target) {
+  return fs.existsSync(path.join(target, '.settings'))
+    || fs.existsSync(path.join(target, 'paperquay-library.sqlite'))
+    || fs.existsSync(path.join(target, 'paperquay-notes.sqlite'));
+}
+
+/**
+ * @param {any} context
+ * @param {Record<string, any>} [args]
+ */
 function deleteOldData(context, { path: requestedPath } = {}) {
   const base = rootPaths(getAppPaths(context));
   const target = validateAbsoluteTarget(requestedPath, 'path');
+  const targetComparable = comparableResolvedPath(target);
+  const baseName = path.basename(target);
+
+  if (!PRE_IMPORT_DIR_PATTERN.test(baseName)) {
+    throw codedError('UNSAFE_DESTINATION', 'Refusing to delete a path without a PaperQuay pre-import suffix');
+  }
+
   const status = getBackupStatus(context);
-  const allowedData = status.oldDataDirs.some((candidate) => path.resolve(candidate) === target);
-  let allowedAsset = false;
-  const summaries = [readJsonSync(path.join(base.dataDir, '.settings', 'restore-summary.json'), null)];
-  for (const oldDir of status.oldDataDirs) summaries.push(readJsonSync(path.join(oldDir, '.settings', 'restore-summary.json'), null));
-  for (const summary of summaries) {
-    const candidates = [summary?.oldLibraryDir, summary?.oldTranslatedPdfDir].filter(Boolean);
-    if (candidates.some((candidate) => path.resolve(candidate) === target)) allowedAsset = true;
+  const isSiblingOfDataDir = comparableResolvedPath(path.dirname(target))
+    === comparableResolvedPath(path.dirname(base.dataDir));
+  const allowedData = isSiblingOfDataDir
+    && PRE_IMPORT_DATA_DIR_PATTERN.test(baseName)
+    && status.oldDataDirs.some((candidate) => comparableResolvedPath(candidate) === targetComparable);
+
+  // 绝不单独信任可能被篡改的 .settings/restore-summary.json：
+  // 资产备份目录必须同时位于主进程维护的 PaperQuay-restore/deletable-pre-import.json
+  // 只读白名单中，并在目录内携带主进程写入的 .paperquay-pre-import.json 标记文件。
+  const allowlist = readDeletableAllowlist(base);
+  const allowlistedAsset = allowlist.some(
+    (entry) => (entry.role === 'library' || entry.role === 'translated')
+      && comparableResolvedPath(entry.path) === targetComparable,
+  );
+
+  if (!allowedData && !allowlistedAsset) {
+    throw codedError('UNSAFE_DESTINATION', 'Refusing to delete a path that is not in the main-process pre-import allowlist');
   }
-  if (!allowedData && !allowedAsset) {
-    throw codedError('UNSAFE_DESTINATION', 'Refusing to delete a path that is not a recorded pre-import directory');
+
+  let targetStat = null;
+  try {
+    targetStat = fs.lstatSync(target);
+  } catch (error) {
+    if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') throw error;
   }
-  if (fs.existsSync(target)) {
+
+  if (targetStat) {
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
+      throw codedError('UNSAFE_DESTINATION', 'Refusing to delete a symbolic link or non-directory path');
+    }
     const realParent = fs.realpathSync(path.dirname(target));
     const realTarget = fs.realpathSync(target);
-    if (!pathInside(realParent, realTarget) || realTarget === realParent) throw codedError('UNSAFE_DESTINATION', 'Delete path escaped its allowed parent');
+    if (!pathInside(realParent, realTarget) || realTarget === realParent) {
+      throw codedError('UNSAFE_DESTINATION', 'Delete path escaped its allowed parent');
+    }
+    if (allowedData) {
+      const validDataMarker = hasValidPreImportMarker(target, ['data']) || hasLegacyPreImportDataSignature(target);
+      if (!validDataMarker) {
+        throw codedError('UNSAFE_DESTINATION', 'Refusing to delete a pre-import data directory missing PaperQuay backup markers');
+      }
+    } else if (!hasValidPreImportMarker(target, ['library', 'translated'])) {
+      throw codedError('UNSAFE_DESTINATION', 'Refusing to delete a pre-import asset directory missing its PaperQuay marker');
+    }
   }
-  const freedBytes = fs.existsSync(target) ? directorySize(target) : 0;
-  fs.rmSync(target, { recursive: true, force: true });
+
+  const freedBytes = targetStat ? directorySize(target) : 0;
+  if (targetStat) {
+    fs.rmSync(target, { recursive: true, force: true });
+  }
+
+  const remaining = allowlist.filter((entry) => comparableResolvedPath(entry.path) !== targetComparable);
+  if (remaining.length !== allowlist.length) {
+    try {
+      fs.mkdirSync(base.restoreRoot, { recursive: true });
+      fs.writeFileSync(
+        deletableAllowlistPath(base),
+        `${JSON.stringify({ version: 1, entries: remaining }, null, 2)}\n`,
+        'utf8',
+      );
+    } catch {
+      // 白名单清理失败不影响删除结果。
+    }
+  }
   return { ok: true, freedBytes };
 }
 
+/**
+ * @param {any} appPaths
+ * @param {Record<string, any>} [args]
+ */
 async function handleRendererRestoreAck(appPaths, { restoreId, failedKeys = [] } = {}) {
   const base = rootPaths(getAppPaths(appPaths));
   const restorePath = path.join(base.dataDir, '.settings', 'renderer-restore.json');

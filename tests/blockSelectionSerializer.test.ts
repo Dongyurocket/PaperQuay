@@ -466,6 +466,7 @@ test('annotation capture preserves long structured excerpts and QA includes thei
     useReaderAnnotations: (state: object, documentApi: object, notesApi: object) => AnnotationHandlers;
   }>(new URL('../src/features/reader/hooks/useReaderAnnotations.ts', import.meta.url), ['useReaderAnnotations'], {
     useCallback: (callback: unknown) => callback,
+    useEffect: () => {},
     ...normalizers,
     window: { innerWidth: 1000, innerHeight: 800 },
   });

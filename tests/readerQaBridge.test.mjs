@@ -172,3 +172,45 @@ test('reader QA bridge forwards adaptive retrieval events and uses returned meta
     globalThis.fetch = previousFetch;
   }
 });
+
+test('B2: draft_text_to_step resets accumulated answer buffer so round 2 deltas and done have zero round-1 residue', async () => {
+  const previousWindow = globalThis.window;
+  const fullTexts = [];
+  let doneText = '';
+  const handlers = {};
+  globalThis.window = { paperquay: {
+    async listen(_event, handler) {
+      handlers.listener = handler;
+      return () => { handlers.listener = undefined; };
+    },
+    async invoke(command, args) {
+      if (command === 'ask_document_openai_compatible_stream') {
+        const send = (payload) => handlers.listener?.({ event: 'paperquay://qa-stream', payload: { requestId: args.requestId, ...payload } });
+        send({ kind: 'delta', text: 'Round 1 provisional draft ' });
+        send({ kind: 'draft_text_to_step', round: 1, text: 'Round 1 provisional draft ' });
+        send({ kind: 'delta', text: 'Round 2 clean ' });
+        send({ kind: 'delta', text: 'answer.' });
+        send({ kind: 'done' });
+        return undefined;
+      }
+      return undefined;
+    },
+  } };
+  try {
+    const finalAnswer = await askDocumentOpenAICompatibleStream({
+      baseUrl: 'https://example.test/v1', apiKey: 'key', model: 'model', title: 'Paper', messages: [],
+    }, {
+      onDelta: (_delta, fullText) => fullTexts.push(fullText),
+      onDone: (text) => { doneText = text; },
+    });
+    assert.deepEqual(fullTexts, [
+      'Round 1 provisional draft',
+      'Round 2 clean',
+      'Round 2 clean answer.',
+    ]);
+    assert.equal(doneText, 'Round 2 clean answer.');
+    assert.equal(finalAnswer, 'Round 2 clean answer.');
+  } finally {
+    globalThis.window = previousWindow;
+  }
+});

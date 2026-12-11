@@ -123,6 +123,8 @@ export function usePdfOutline({
   // 仅作 canGoBack 的重渲染信号；真实栈在 outlineBackStackRef
   const [outlineBackCount, setOutlineBackCount] = useState(0);
   const blocksRef = useRef<PositionedMineruBlock[]>(blocks);
+  const mineruOutlineIndexRef = useRef(mineruOutlineIndex);
+  mineruOutlineIndexRef.current = mineruOutlineIndex;
   const onOutlineNavigateBlockRef = useRef(onOutlineNavigateBlock);
   const outlineRequestTokenRef = useRef(0);
   const outlineBackStackRef = useRef<number[]>([]);
@@ -174,8 +176,9 @@ export function usePdfOutline({
       }
 
       if (items.length === 0) {
-        if (mineruOutlineIndex && mineruOutlineIndex.length > 0) {
-          items = buildMineruOutlineFromIndex(mineruOutlineIndex);
+        const currentOutlineIndex = mineruOutlineIndexRef.current;
+        if (currentOutlineIndex && currentOutlineIndex.length > 0) {
+          items = buildMineruOutlineFromIndex(currentOutlineIndex);
           if (items.length > 0) {
             usedMineruFallback = true;
           }
@@ -227,7 +230,7 @@ export function usePdfOutline({
       }
       setOutlineItems((current) => (current ? [...current] : current));
     })();
-  }, [sidebarTab, thumbnailsCollapsed, pageCount, outlineItems]);
+  }, [outlineItems, pageCount, pdfDocumentRef, sidebarTab, thumbnailsCollapsed]);
 
   // MinerU 章节索引或结构块异步到达：PDF 无原生目录时，章节索引到达立即构建目录，无需等待正文块全部渲染
   useEffect(() => {
@@ -291,7 +294,7 @@ export function usePdfOutline({
         scrollToPage(item.pageIndex);
       }
     },
-    [scrollToPage],
+    [currentPageRef, lRef, linkServiceRef, scrollToPage],
   );
 
   const handleOutlineGoBack = useCallback(() => {
@@ -315,7 +318,7 @@ export function usePdfOutline({
       persistOutlineCollapsedIds(sourceSignatureRef.current, next);
       return next;
     });
-  }, []);
+  }, [setOutlineCollapsedIds, sourceSignatureRef]);
 
   return {
     handleOutlineGoBack,

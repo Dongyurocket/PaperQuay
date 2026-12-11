@@ -597,6 +597,7 @@ test('prepare_mineru_cache_dir skips migration from an unreadable previous direc
   const sourceCache = path.join(outsideRoot, 'document-secret');
   writeMineruCache(sourceCache);
   const targetDir = path.join(dataDir, '.mineru-cache-new');
+  policy.approveWritePath(targetDir);
 
   try {
     const prepared = await commands.prepare_mineru_cache_dir({
@@ -621,6 +622,7 @@ test('prepare_mineru_cache_dir skips migration when the previous directory listi
   const previousDir = path.join(dataDir, '.mineru-cache-previous');
   const targetDir = path.join(dataDir, '.mineru-cache-target');
   mkdirSync(previousDir, { recursive: true });
+  policy.approveWritePath(targetDir);
   const commands = createFileCommands({
     appPaths,
     approvedWritePaths: new Set(),

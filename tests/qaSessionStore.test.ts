@@ -259,6 +259,34 @@ test('UPSERT is idempotent, preserves child messages without cascade wipe, strip
     assert.equal(afterMetaUpdate?.presetId, 'preset-2');
     assert.equal(afterMetaUpdate?.messages.length, 120, 'metadata-only upsert must preserve all child messages');
 
+    // 1b) 显式传入 presetId: null 可清空 preset_id，未传 presetId 时保留既有值。
+    qaStore.upsertSession(
+      {
+        id: 'sess-120',
+        scopeType: 'paper',
+        workspaceId: 'native-library:paper-1',
+        title: '长对话压测（重命名）',
+        presetId: null,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_310_000,
+      },
+      { pruneRemovedMessages: false },
+    );
+    assert.equal(qaStore.getSession('sess-120')?.presetId, null, 'explicit presetId: null must clear preset_id');
+    qaStore.upsertSession(
+      {
+        id: 'sess-120',
+        scopeType: 'paper',
+        workspaceId: 'native-library:paper-1',
+        title: '长对话压测（重命名）',
+        presetId: 'preset-2',
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_320_000,
+      },
+      { pruneRemovedMessages: false },
+    );
+    assert.equal(qaStore.getSession('sess-120')?.presetId, 'preset-2');
+
     // 2) 更新部分消息且 pruneRemovedMessages=false，验证幂等更新且其余消息完好。
     qaStore.upsertSession(
       {

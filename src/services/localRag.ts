@@ -124,6 +124,72 @@ function isRagIndexExcludedMessage(message: string) {
   return message.includes('rag_index_excluded');
 }
 
+function createRagAbortError(message = 'Indexing aborted'): Error {
+  const error = new Error(message);
+  error.name = 'AbortError';
+  return error;
+}
+
+function isRagAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true;
+  }
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError',
+  );
+}
+
+function rethrowRagAbortError(error: unknown): never {
+  if (
+    error &&
+    typeof error === 'object' &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'AbortError'
+  ) {
+    throw error;
+  }
+  throw createRagAbortError();
+}
+
+function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    return Promise.reject(createRagAbortError());
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(createRagAbortError());
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        if (signal.aborted) {
+          reject(createRagAbortError());
+          return;
+        }
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(signal.aborted ? createRagAbortError() : error);
+      },
+    );
+  });
+}
+
 export async function ensurePreparedSourceIndexed(input: {
   documentKey: string;
   title: string;
@@ -150,13 +216,14 @@ export async function ensurePreparedSourceIndexed(input: {
   signal?: AbortSignal;
 }): Promise<RagIndexEnsureResult> {
   if (input.signal?.aborted) {
-    const error = new Error('Indexing aborted');
-    error.name = 'AbortError';
-    throw error;
+    throw createRagAbortError();
   }
   const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
   const extractorVersion = input.extractorVersion ?? null;
-  const currentStatus = await ragGetDocumentIndexStatus(input.documentKey, input.sourceType);
+  const currentStatus = await raceWithAbortSignal(
+    ragGetDocumentIndexStatus(input.documentKey, input.sourceType),
+    input.signal,
+  );
   const cachedFailure = getCachedRagIndexFailure(
     input.documentKey,
     input.sourceType,
@@ -268,7 +335,12 @@ export async function ensurePreparedSourceIndexed(input: {
     (currentStatus.status === 'pending' || currentStatus.status === 'ready') &&
     currentStatus.indexedChunkCount > 0;
   const existingChunkIds = hasMatchingProgress
-    ? new Set(await ragListIndexedChunkIds(input.documentKey, input.sourceType))
+    ? new Set(
+        await raceWithAbortSignal(
+          ragListIndexedChunkIds(input.documentKey, input.sourceType),
+          input.signal,
+        ),
+      )
     : null;
   const remainingChunks = existingChunkIds
     ? input.chunks.filter((chunk) => !existingChunkIds.has(chunk.chunkId))
@@ -296,6 +368,10 @@ export async function ensurePreparedSourceIndexed(input: {
     return { outcome: 'ready' };
   }
 
+  if (input.signal?.aborted) {
+    throw createRagAbortError();
+  }
+
   emitRagIndexStatusUpdated({
     documentKey: input.documentKey,
     status: 'pending',
@@ -306,11 +382,18 @@ export async function ensurePreparedSourceIndexed(input: {
   try {
     for (const batch of chunkItems(remainingChunks, input.batchSize)) {
       if (input.signal?.aborted) {
-        const error = new Error('Indexing aborted');
-        error.name = 'AbortError';
-        throw error;
+        throw createRagAbortError();
       }
-      const indexedChunks = await embedRagChunks(batch, input.embedding);
+      // Electron IPC cannot structured-clone AbortSignal across process boundaries,
+      // so race the embedding IPC call against input.signal to abort promptly without
+      // persisting partial batches or entering the failure cooldown cache.
+      const indexedChunks = await raceWithAbortSignal(
+        embedRagChunks(batch, input.embedding),
+        input.signal,
+      );
+      if (input.signal?.aborted) {
+        throw createRagAbortError();
+      }
       const indexedChunkById = new Map(indexedChunks.map((chunk) => [chunk.chunkId, chunk]));
       const contiguousReadyChunks = [];
 
@@ -325,20 +408,26 @@ export async function ensurePreparedSourceIndexed(input: {
       }
 
       if (contiguousReadyChunks.length > 0) {
-        await ragIndexDocument({
-          documentKey: input.documentKey,
-          title: input.title,
-          sourceType: input.sourceType,
-          sourceSignature: input.sourceSignature,
-          embeddingModelKey,
-          generationId: input.sourceSignature,
-          deferDocumentVectorRebuild: true,
-          totalChunkCount: input.chunks.length,
-          chunks: contiguousReadyChunks.map((chunk) => ({
-            ...chunk,
-            textVersion: chunk.textVersion ?? input.sourceSignature,
-          })),
-        });
+        if (input.signal?.aborted) {
+          throw createRagAbortError();
+        }
+        await raceWithAbortSignal(
+          ragIndexDocument({
+            documentKey: input.documentKey,
+            title: input.title,
+            sourceType: input.sourceType,
+            sourceSignature: input.sourceSignature,
+            embeddingModelKey,
+            generationId: input.sourceSignature,
+            deferDocumentVectorRebuild: true,
+            totalChunkCount: input.chunks.length,
+            chunks: contiguousReadyChunks.map((chunk) => ({
+              ...chunk,
+              textVersion: chunk.textVersion ?? input.sourceSignature,
+            })),
+          }),
+          input.signal,
+        );
       }
 
       if (contiguousReadyChunks.length !== batch.length) {
@@ -346,18 +435,25 @@ export async function ensurePreparedSourceIndexed(input: {
       }
     }
 
+    if (input.signal?.aborted) {
+      throw createRagAbortError();
+    }
+
     // 循环成功后按期望 chunkId 集收敛状态并清理可能的陈旧行，
     // 避免计数错位或历史残留导致状态停在 pending。
-    await ragFinalizeDocumentIndex({
-      documentKey: input.documentKey,
-      title: input.title,
-      sourceType: input.sourceType,
-      sourceSignature: input.sourceSignature,
-      embeddingModelKey,
-      totalChunkCount: input.chunks.length,
-      extractorVersion,
-      expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
-    });
+    await raceWithAbortSignal(
+      ragFinalizeDocumentIndex({
+        documentKey: input.documentKey,
+        title: input.title,
+        sourceType: input.sourceType,
+        sourceSignature: input.sourceSignature,
+        embeddingModelKey,
+        totalChunkCount: input.chunks.length,
+        extractorVersion,
+        expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
+      }),
+      input.signal,
+    );
 
     clearCachedRagIndexFailure(
       input.documentKey,
@@ -373,6 +469,10 @@ export async function ensurePreparedSourceIndexed(input: {
     });
     return { outcome: 'ready' };
   } catch (error) {
+    if (isRagAbortError(error, input.signal)) {
+      rethrowRagAbortError(error);
+    }
+
     const message = error instanceof Error ? error.message : String(error);
 
     if (isRagIndexExcludedMessage(message)) {

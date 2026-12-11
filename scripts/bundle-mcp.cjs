@@ -31,6 +31,7 @@ function copySqliteVec(targetNodeModules) {
 /**
  * Bundle the stdio server into packaging/mcp by default. Tests pass `outDir` to
  * build into a temporary directory with identical options.
+ * @param {{ outDir?: string }} [args]
  */
 async function bundleMcp({ outDir } = {}) {
   const defaultPaths = resolveMcpBundlePaths();
@@ -43,11 +44,6 @@ async function bundleMcp({ outDir } = {}) {
   // D3-2：MCP 的 ragWorkerHost 以 __dirname/ragWorker.cjs 启动 worker；
   // 安装版必须把 worker 与 server.cjs 放在同一目录，并让它自带依赖闭包。
   const workerResult = await esbuild.build(createMcpWorkerBundleOptions({ outDir: targetOutDir }));
-
-  const wasmSource = path.join(projectRoot, 'node_modules', 'sql.js', 'dist', 'sql-wasm.wasm');
-  if (!copyIfExists(wasmSource, path.join(targetOutDir, 'sql-wasm.wasm'))) {
-    throw new Error(`sql.js wasm was not found at ${wasmSource}`);
-  }
 
   const sqlitePackages = copySqliteVec(path.join(targetOutDir, 'node_modules'));
   if (!sqlitePackages.includes('sqlite-vec')) {

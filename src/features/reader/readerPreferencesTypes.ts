@@ -89,9 +89,11 @@ export interface ReaderPreferencesWindowProps {
   ragIndexPaused?: boolean;
   ragIndexProgress?: BatchProgressState;
   ragIndexRunning?: boolean;
+  ragCheckingParseUpdated?: boolean;
   ragStorageStats?: RagStorageStats | null;
   ragCompacting?: boolean;
   onBatchRagIndex?: (options?: RagBatchOptions) => void;
+  onCheckParseUpdatedRagIndexes?: () => void;
   onToggleRagIndexPause?: () => void;
   onCancelRagIndex?: () => void;
   onCompactRagStorage?: () => void;

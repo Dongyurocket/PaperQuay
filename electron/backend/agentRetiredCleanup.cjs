@@ -35,6 +35,7 @@ function writeCleanupMarker(appPaths, summary) {
   fs.renameSync(temporaryPath, filePath);
 }
 
+/** @param {any} appPaths @param {{ ragStore?: any }} [options] */
 function cleanupRetiredAgentData(appPaths, { ragStore } = {}) {
   const existing = readCleanupMarker(appPaths);
 

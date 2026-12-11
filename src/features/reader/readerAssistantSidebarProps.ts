@@ -236,8 +236,10 @@ export interface ReaderQaStreamMeta {
   retrievalTrace?: QaRetrievalTrace;
   retrievalRound?: number;
   retrievalMaxRounds?: number;
-  retrievalActiveTool?: string;
+  retrievalActiveTool?: string | null;
   retrievalDraftNotes?: Array<{ round: number; text: string }>;
+  retrievalSteps?: import('../../types/reader.ts').QaRetrievalStep[];
+  retrievalCitations?: DocumentChatCitation[];
 }
 
 export interface ReaderQaStreamEntry {
@@ -280,7 +282,7 @@ export function createReaderQaStreamScheduler(): ReaderQaStreamScheduler {
   };
 }
 
-function mergeReaderQaStreamMeta(
+export function mergeReaderQaStreamMeta(
   previous: ReaderQaStreamMeta | undefined,
   next: ReaderQaStreamMeta | undefined,
 ): ReaderQaStreamMeta {
@@ -288,18 +290,21 @@ function mergeReaderQaStreamMeta(
     return previous ?? {};
   }
 
+  const keys = Object.keys(next) as Array<keyof ReaderQaStreamMeta>;
   if (
     previous &&
-    previous.qaContext === next.qaContext &&
-    previous.citations === next.citations &&
-    previous.modelId === next.modelId &&
-    previous.modelLabel === next.modelLabel &&
-    previous.renderMode === next.renderMode
+    keys.every((key) => next[key] === undefined || Object.is(previous[key], next[key]))
   ) {
     return previous;
   }
 
-  return { ...previous, ...next };
+  const merged: ReaderQaStreamMeta = { ...previous };
+  for (const key of keys) {
+    if (next[key] !== undefined) {
+      (merged as Record<string, unknown>)[key] = next[key];
+    }
+  }
+  return merged;
 }
 
 export class ReaderQaStreamStore {
@@ -413,6 +418,25 @@ export class ReaderQaStreamStore {
       thinkingStartedAt,
       thinkingFinishedAt,
       updatedAt: now,
+      meta: mergedMeta,
+    });
+    this.stats.updates += 1;
+    this.queueNotification(key);
+  }
+
+  updateMeta(sessionId: string, messageId: string, meta: ReaderQaStreamMeta): void {
+    const key = buildReaderQaStreamKey(sessionId, messageId);
+    const previous = this.entries.get(key);
+    if (!previous) {
+      return;
+    }
+    const mergedMeta = mergeReaderQaStreamMeta(previous.meta, meta);
+    if (previous.meta === mergedMeta) {
+      return;
+    }
+    this.entries.set(key, {
+      ...previous,
+      updatedAt: this.now(),
       meta: mergedMeta,
     });
     this.stats.updates += 1;

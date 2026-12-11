@@ -1,4 +1,5 @@
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
+const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { withTransaction } = require('../nodeSqlite.cjs');
 const { cleanString, toError } = require('../utils.cjs');
 const {
@@ -15,6 +16,7 @@ const {
 
 const RAG_SOURCE_TYPES = new Set(['mineru-markdown', 'pdf-text', 'note']);
 const MAX_AGENT_LOG_STRING_LENGTH = 4096;
+const DEFAULT_ORPHAN_STAGING_MAX_AGE_MS = 3600_000;
 
 function normalizeDocumentKey(value) {
   const documentKey = cleanString(value);
@@ -672,19 +674,35 @@ function chunkIdsForSource(db, documentKey, sourceType) {
     .filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
-// 暂存复用会按批读取旧分块的文本索引；同一文献的一次重建内复用缓存，
-// 避免每个 200 条分块批次都重新扫描整篇文献的文本。
-const staleTextIndexCache = new Map();
+// 暂存复用会按批读取旧分块的文本索引；按 DatabaseSync 挂在 WeakMap 下，
+// 避免关闭库后的内存泄漏与跨库串读，并在单库内做有界 LRU。
+const MAX_STALE_TEXT_INDEX_CACHE_ENTRIES = 16;
+const staleTextIndexCache = new WeakMap();
 
-function clearStaleTextIndexCache(documentKey, sourceType) {
-  staleTextIndexCache.delete(documentKey + '::' + sourceType);
+function getDbStaleTextIndexCache(db, create = false) {
+  if (!db || typeof db !== 'object') return null;
+  let perDb = staleTextIndexCache.get(db);
+  if (!perDb && create) {
+    perDb = new Map();
+    staleTextIndexCache.set(db, perDb);
+  }
+  return perDb ?? null;
+}
+
+function clearStaleTextIndexCache(db, documentKey, sourceType) {
+  const perDb = getDbStaleTextIndexCache(db, false);
+  if (!perDb) return;
+  perDb.delete(documentKey + '::' + sourceType);
 }
 
 function oldChunkIdByText(db, documentKey, sourceType) {
   const cacheKey = documentKey + '::' + sourceType;
-  const cached = staleTextIndexCache.get(cacheKey);
+  const perDb = getDbStaleTextIndexCache(db, true);
+  const cached = perDb?.get(cacheKey);
 
   if (cached) {
+    perDb.delete(cacheKey);
+    perDb.set(cacheKey, cached);
     return cached;
   }
 
@@ -699,12 +717,20 @@ function oldChunkIdByText(db, documentKey, sourceType) {
     }
   }
 
-  staleTextIndexCache.set(cacheKey, map);
+  if (perDb) {
+    perDb.delete(cacheKey);
+    perDb.set(cacheKey, map);
+    while (perDb.size > MAX_STALE_TEXT_INDEX_CACHE_ENTRIES) {
+      const oldestKey = perDb.keys().next().value;
+      if (oldestKey === undefined) break;
+      perDb.delete(oldestKey);
+    }
+  }
   return map;
 }
 
 function deleteDocumentSourceData(db, documentKey, sourceType) {
-  clearStaleTextIndexCache(documentKey, sourceType);
+  clearStaleTextIndexCache(db, documentKey, sourceType);
   deleteVectorRowsByIds(db, chunkIdsForSource(db, documentKey, sourceType));
   db.prepare('DELETE FROM rag_chunks WHERE document_key = ? AND source_type = ?').run(documentKey, sourceType);
   db.prepare('DELETE FROM rag_indexes WHERE document_key = ? AND source_type = ?').run(documentKey, sourceType);
@@ -1125,6 +1151,7 @@ function prepareStagedRebuild(db, request) {
       (meta.extractor_version ?? null) === extractorVersion;
 
     if (!reusable) {
+      clearStaleTextIndexCache(db, documentKey, sourceType);
       db.prepare('DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = ?')
         .run(documentKey, sourceType);
       db.prepare('DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type = ?')
@@ -1477,7 +1504,7 @@ function failStagedRebuild(db, request) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
   const message = cleanString(request?.errorMessage) || 'RAG rebuild failed';
-  clearStaleTextIndexCache(documentKey, sourceType);
+  clearStaleTextIndexCache(db, documentKey, sourceType);
 
   db.prepare(
     'UPDATE rag_indexes SET rebuild_error = ?, rebuild_attempted_at = ? ' +
@@ -1487,9 +1514,9 @@ function failStagedRebuild(db, request) {
 }
 
 function discardStagedRebuild(db, request) {
-  clearStaleTextIndexCache(cleanString(request?.documentKey), cleanString(request?.sourceType));
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
+  clearStaleTextIndexCache(db, documentKey, sourceType);
   return withTransaction(db, () => {
     db.prepare('DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = ?')
       .run(documentKey, sourceType);
@@ -1499,23 +1526,80 @@ function discardStagedRebuild(db, request) {
   });
 }
 
-/** 启动清理：文献索引已被删除（或从未存在）的暂存行无法再提交，按 (document_key, source_type) 联合匹配。 */
-function cleanupOrphanStaging(db) {
+/**
+ * 启动清理：文献索引已被删除（或从未存在）且超过心跳时间窗（默认 1 小时）的暂存行无法再提交，
+ * 按 (document_key, source_type) 联合匹配。近期活跃暂存受保护，避免跨进程误删桌面端正在进行的建库。
+ */
+function cleanupOrphanStaging(db, options = {}) {
+  const force = options?.force === true;
+  const rawMaxAge = options?.maxAgeMs;
+  const maxAgeMs = rawMaxAge !== undefined && rawMaxAge !== null && Number.isFinite(Number(rawMaxAge)) && Number(rawMaxAge) >= 0
+    ? Number(rawMaxAge)
+    : DEFAULT_ORPHAN_STAGING_MAX_AGE_MS;
+  const nowMs = options?.nowMs !== undefined && options?.nowMs !== null && Number.isFinite(Number(options.nowMs))
+    ? Number(options.nowMs)
+    : Date.now();
+  const cutoff = nowMs - maxAgeMs;
+
   try {
-    db.exec(
-      'DELETE FROM rag_index_staging ' +
-      'WHERE NOT EXISTS (' +
-      '  SELECT 1 FROM rag_indexes ' +
-      '  WHERE rag_indexes.document_key = rag_index_staging.document_key ' +
-      '    AND rag_indexes.source_type = rag_index_staging.source_type' +
-      ');' +
-      'DELETE FROM rag_index_staging_meta ' +
-      'WHERE NOT EXISTS (' +
-      '  SELECT 1 FROM rag_indexes ' +
-      '  WHERE rag_indexes.document_key = rag_index_staging_meta.document_key ' +
-      '    AND rag_indexes.source_type = rag_index_staging_meta.source_type' +
-      ');',
-    );
+    withTransaction(db, () => {
+      if (force || maxAgeMs === 0) {
+        db.prepare(
+          'DELETE FROM rag_index_staging ' +
+          'WHERE NOT EXISTS (' +
+          '  SELECT 1 FROM rag_indexes ' +
+          '  WHERE rag_indexes.document_key = rag_index_staging.document_key ' +
+          '    AND rag_indexes.source_type = rag_index_staging.source_type' +
+          ')',
+        ).run();
+        db.prepare(
+          'DELETE FROM rag_index_staging_meta ' +
+          'WHERE NOT EXISTS (' +
+          '  SELECT 1 FROM rag_indexes ' +
+          '  WHERE rag_indexes.document_key = rag_index_staging_meta.document_key ' +
+          '    AND rag_indexes.source_type = rag_index_staging_meta.source_type' +
+          ')',
+        ).run();
+        return;
+      }
+
+      db.prepare(
+        'DELETE FROM rag_index_staging ' +
+        'WHERE NOT EXISTS (' +
+        '  SELECT 1 FROM rag_indexes ' +
+        '  WHERE rag_indexes.document_key = rag_index_staging.document_key ' +
+        '    AND rag_indexes.source_type = rag_index_staging.source_type' +
+        ') ' +
+        'AND NOT EXISTS (' +
+        '  SELECT 1 FROM rag_index_staging s2 ' +
+        '  WHERE s2.document_key = rag_index_staging.document_key ' +
+        '    AND s2.source_type = rag_index_staging.source_type ' +
+        '    AND s2.updated_at > ?' +
+        ') ' +
+        'AND NOT EXISTS (' +
+        '  SELECT 1 FROM rag_index_staging_meta m ' +
+        '  WHERE m.document_key = rag_index_staging.document_key ' +
+        '    AND m.source_type = rag_index_staging.source_type ' +
+        '    AND m.started_at > ?' +
+        ')',
+      ).run(cutoff, cutoff);
+
+      db.prepare(
+        'DELETE FROM rag_index_staging_meta ' +
+        'WHERE started_at <= ? ' +
+        'AND NOT EXISTS (' +
+        '  SELECT 1 FROM rag_indexes ' +
+        '  WHERE rag_indexes.document_key = rag_index_staging_meta.document_key ' +
+        '    AND rag_indexes.source_type = rag_index_staging_meta.source_type' +
+        ') ' +
+        'AND NOT EXISTS (' +
+        '  SELECT 1 FROM rag_index_staging s ' +
+        '  WHERE s.document_key = rag_index_staging_meta.document_key ' +
+        '    AND s.source_type = rag_index_staging_meta.source_type ' +
+        '    AND s.updated_at > ?' +
+        ')',
+      ).run(cutoff, cutoff);
+    });
   } catch (error) {
     console.warn('[paperquay] Failed to clean orphan RAG staging rows.', toError(error));
   }
@@ -1555,34 +1639,39 @@ function removeNoteIndex(db, { id }) {
 }
 
 function removeDocumentIndex(db, { documentKey }) {
-  const key = cleanString(documentKey);
-  if (!key) return { removed: false };
+  const keys = paperIdCandidates(documentKey);
+  if (keys.length === 0) return { removed: false };
 
   return withTransaction(db, () => {
+    const placeholders = keys.map(() => '?').join(', ');
     const indexCount = Number(
       db.prepare(
         `SELECT COUNT(*) AS count FROM rag_indexes
-         WHERE document_key = ? AND source_type != 'note'`,
-      ).get(key)?.count,
+         WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
+      ).get(...keys)?.count,
     ) || 0;
     const chunkCount = Number(
       db.prepare(
         `SELECT COUNT(*) AS count FROM rag_chunks
-         WHERE document_key = ? AND source_type != 'note'`,
-      ).get(key)?.count,
+         WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
+      ).get(...keys)?.count,
     ) || 0;
 
-    deleteDocumentSourceData(db, key, 'mineru-markdown');
-    deleteDocumentSourceData(db, key, 'pdf-text');
-    db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(key);
-    db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(key);
-    rebuildDocumentVectors(db, key);
+    for (const key of keys) {
+      deleteDocumentSourceData(db, key, 'mineru-markdown');
+      deleteDocumentSourceData(db, key, 'pdf-text');
+      db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(key);
+      db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(key);
+      rebuildDocumentVectors(db, key);
+    }
     return { removed: indexCount > 0 || chunkCount > 0 };
   });
 }
 
 module.exports = {
+  DEFAULT_ORPHAN_STAGING_MAX_AGE_MS,
   MAX_AGENT_LOG_STRING_LENGTH,
+  MAX_STALE_TEXT_INDEX_CACHE_ENTRIES,
   backfillDocumentVectors,
   countChunks,
   decodeEmbeddingValue,
@@ -1620,6 +1709,7 @@ module.exports = {
   rowToStatus,
   stageEmbeddedChunks,
   stageReusedChunks,
+  staleTextIndexCache,
   stampIndexExtractorVersion,
   runBoundedVectorBackfill,
   selectPrimaryDocumentSourceType,

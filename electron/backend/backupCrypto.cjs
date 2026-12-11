@@ -16,6 +16,7 @@ const KDF_PROFILE = Object.freeze({
 });
 
 function codedError(code, message, cause) {
+  /** @type {Error & { code?: string }} */
   const error = new Error(message, cause ? { cause } : undefined);
   error.code = code;
   return error;

@@ -12,6 +12,7 @@ const sse = (chunks) => new Response(chunks.map((chunk) => `data: ${JSON.stringi
 
 test('assistant tool calls preserve reasoning and extra content only on tool messages', () => {
   const signature = { google: { thought_signature: 'abc' } };
+  /** @type {any[]} */
   const result = chat([{ role: 'assistant', content: '', reasoningContent: '  reasoning  ', extraContent: signature,
     toolCalls: [{ ...call, extra_content: signature }] },
     { role: 'assistant', content: 'history', reasoning_content: 'old', extraContent: signature },
@@ -22,21 +23,25 @@ test('assistant tool calls preserve reasoning and extra content only on tool mes
   assert.equal(result[0].tool_calls[0].id, 'call_synth_0');
   assert.deepEqual(result[1], { role: 'assistant', content: 'history' });
   assert.ok(!('reasoning_content' in result[2]));
-  assert.equal(chat([{ role: 'assistant', reasoning_content: 'reason', toolCalls: [call] }])[0].reasoning_content, 'reason');
+  assert.equal((/** @type {any[]} */ (chat([{ role: 'assistant', reasoning_content: 'reason', toolCalls: [call] }])))[0].reasoning_content, 'reason');
 });
 
-test('chat fragments join names, ignore repeated full names, and preserve synthetic IDs across rounds', () => {
+test('chat fragments join names, ignore repeated full names, and generate unique synthetic IDs across rounds', () => {
   const merged = merge([chatChunk({ function: { name: 'sea', arguments: '{"q":' }, extra_content: { signature: 's' } }),
     chatChunk({ function: { name: 'rch', arguments: '"test"}' } }),
     chatChunk({ function: { name: 'search' } })], 'chat_completions');
   const calls = pickToolCalls(merged);
-  assert.deepEqual(calls[0], { id: 'call_synth_0', type: 'function', name: 'search',
+  assert.match(calls[0].id, /^call_synth_\d+_0$/);
+  assert.deepEqual({ ...calls[0], id: 'checked' }, { id: 'checked', type: 'function', name: 'search',
     arguments: { q: 'test' }, rawArguments: '{"q":"test"}', extraContent: { signature: 's' } });
+  /** @type {any[]} */
   const next = chat([{ role: 'assistant', toolCalls: calls }, { role: 'tool', toolCallId: calls[0].id, content: 'ok' }]);
   assert.equal(next[0].tool_calls[0].id, next[1].tool_call_id);
   assert.deepEqual(next[0].tool_calls[0].extra_content, { signature: 's' });
-  assert.equal(pickToolCalls({ choices: [{ message: { function_call: { name: 'x', arguments: '{}' } } }] })[0].id, 'call_synth_0');
-  assert.equal(responses([{ role: 'assistant', toolCalls: [call] }]).input[0].call_id, 'call_synth_0');
+  const secondRoundCall = pickToolCalls({ choices: [{ message: { function_call: { name: 'x', arguments: '{}' } } }] })[0];
+  assert.match(secondRoundCall.id, /^call_synth_\d+_0$/);
+  assert.notEqual(secondRoundCall.id, calls[0].id, 'synthetic IDs must not collide across rounds');
+  assert.equal((/** @type {any} */ (responses([{ role: 'assistant', toolCalls: [call] }]).input))[0].call_id, 'call_synth_0');
 });
 
 test('responses streams retain reasoning items and merge only function calls', () => {
@@ -52,7 +57,7 @@ test('responses streams retain reasoning items and merge only function calls', (
   ];
   const result = merge(chunks, 'responses');
   assert.deepEqual(result.output, [reasoning, { ...func, arguments: '{"q":1}' }]);
-  const input = responses([{ role: 'assistant', content: 'text', rawReasoningItems: [reasoning, { type: 'message' }], toolCalls: pickToolCalls(result) }]).input;
+  const input = /** @type {any[]} */ (responses([{ role: 'assistant', content: 'text', rawReasoningItems: [reasoning, { type: 'message' }], toolCalls: pickToolCalls(result) }]).input);
   assert.deepEqual(input.map((x) => x.type), ['reasoning', 'message', 'function_call']);
   assert.deepEqual(input[0], reasoning);
   const terminal = merge([...chunks, { type: 'response.completed', response: { output: [reasoning, { ...func, arguments: '{}' }] } }], 'responses');
@@ -100,4 +105,39 @@ test('openAiChat returns unsuccessful streaming response with readable body', as
   } finally {
     globalThis.fetch = original;
   }
+});
+
+test('chat streaming merges tool_calls deltas without index or id into the last active tool call', () => {
+  const merged = merge([
+    { choices: [{ index: 0, delta: { tool_calls: [{ id: 'c_no_idx', type: 'function', function: { name: 'search_evidence', arguments: '{"query":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: '"rotor"}' } }] } }] },
+  ], 'chat_completions');
+  const calls = pickToolCalls(merged);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, 'c_no_idx');
+  assert.equal(calls[0].name, 'search_evidence');
+  assert.deepEqual(calls[0].arguments, { query: 'rotor' });
+
+  const noIdMerged = merge([
+    { choices: [{ index: 0, delta: { tool_calls: [{ function: { name: 'read_paper_pages', arguments: '{"pageStart":' } }] } }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ function: { arguments: '2}' } }] } }] },
+  ], 'chat_completions');
+  const noIdCalls = pickToolCalls(noIdMerged);
+  assert.equal(noIdCalls.length, 1);
+  assert.equal(noIdCalls[0].name, 'read_paper_pages');
+  assert.deepEqual(noIdCalls[0].arguments, { pageStart: 2 });
+});
+
+test('responses streaming overwrites placeholder item_id with real call_id and preserves accumulated arguments', () => {
+  const chunks = [
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_placeholder', delta: '{"query":' },
+    { type: 'response.function_call_arguments.delta', output_index: 0, item_id: 'fc_placeholder', delta: '"tiltrotor"}' },
+    { type: 'response.output_item.done', output_index: 0, item: { type: 'function_call', id: 'fc_placeholder', call_id: 'call_real_42', name: 'search_evidence', arguments: '' } },
+  ];
+  const merged = merge(chunks, 'responses');
+  const calls = pickToolCalls(merged);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, 'call_real_42');
+  assert.equal(calls[0].name, 'search_evidence');
+  assert.deepEqual(calls[0].arguments, { query: 'tiltrotor' });
 });

@@ -629,8 +629,11 @@ export function filterGraphSnapshotByFacets(
       if (facets.readingProgress === 'reading' && (progress <= 0 || progress >= 0.99)) continue;
       if (facets.readingProgress === 'finished' && progress < 0.99) continue;
     }
-    if (facets.ragStatus && (node.ragStatus ?? 'none') !== facets.ragStatus) {
-      continue;
+    if (facets.ragStatus) {
+      const normalizedRagStatus = facets.ragStatus === 'indexing' ? 'pending' : facets.ragStatus;
+      if ((node.ragStatus ?? 'none') !== normalizedRagStatus) {
+        continue;
+      }
     }
     if (facets.communityId && node.clusterId !== facets.communityId) {
       continue;

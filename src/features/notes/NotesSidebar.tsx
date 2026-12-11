@@ -319,6 +319,7 @@ export function NotesSidebar({
   }, [
     canAddSelection,
     contextMenu,
+    l,
     onAddSelectionToNote,
     onCreateStandaloneNote,
     onDeleteNote,

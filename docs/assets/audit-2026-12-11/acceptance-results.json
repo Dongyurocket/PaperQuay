@@ -1,0 +1,189 @@
+{
+  "generatedAt": "2026-12-11T10:37:57.564Z",
+  "version": "0.6.2",
+  "artifacts": {
+    "installer": {
+      "name": "PaperQuay-0.6.2-win-x64.exe",
+      "bytes": 112871864,
+      "sha256": "da2cf03d760ad7e3879924b96f7c324258517776a04f9cea85d5cb6a877972e5"
+    },
+    "exe": {
+      "name": "win-unpacked/PaperQuay.exe",
+      "bytes": 226572800,
+      "sha256": "a592fe31d6e0970dd755dc305572a5adaa75293f92d34e8300721c037cd5743b"
+    },
+    "appAsar": {
+      "name": "win-unpacked/resources/app.asar",
+      "bytes": 33619591,
+      "sha256": "c966d210ab65c7f13a9b6bf0e22c6249de5ebcd030844f15808f19a7fdc39445"
+    },
+    "mcpServer": {
+      "name": "win-unpacked/resources/paperquay-mcp/server.cjs",
+      "bytes": 2529516,
+      "sha256": "d704a07d0ddbb00594e8912d55973db7aabf11376a59e9cdea4c1452c2737e95"
+    }
+  },
+  "mcpNodeModules": [
+    "sqlite-vec",
+    "sqlite-vec-windows-x64"
+  ],
+  "results": [
+    {
+      "name": "1. 打包版启动与 Preload 安全桥",
+      "status": "pass",
+      "detail": {
+        "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) paperquay/0.6.2 Chrome/148.0.7778.97 Electron/42.2.0 Safari/537.36",
+        "title": "PaperQuay",
+        "hasNodeRequire": false,
+        "hasProcess": false
+      },
+      "error": null
+    },
+    {
+      "name": "2. A1 安全边界与设置/密钥即时生效",
+      "status": "pass",
+      "detail": {
+        "writeBlocked": true,
+        "secretRoundTrip": true,
+        "pruneDryScannedDirs": 0
+      },
+      "error": null
+    },
+    {
+      "name": "3. 导入中英 PDF 夹具与 MinerU/Parse-Edits 种子",
+      "status": "pass",
+      "detail": {
+        "paperIds": [
+          "paper_mxiuqxxg_fcc8ef4d",
+          "paper_mxiuqxxi_e6859b92"
+        ],
+        "primaryId": "paper_mxiuqxxg_fcc8ef4d"
+      },
+      "error": null
+    },
+    {
+      "name": "4. 笔记字数动态刷新 (E2)、中文斜杠与 Vault 3 连同步无冲突风暴 (A2)",
+      "status": "pass",
+      "detail": {
+        "noteId": "note_mxiuqy2b_9c37f5bc",
+        "oldWords": 5,
+        "newWords": 32,
+        "mdFiles": 1
+      },
+      "error": null
+    },
+    {
+      "name": "5. MCP 桌面并发互通（35 工具 / parse-edits / figure / readOnly / EMBEDDING=off / 短连接）",
+      "status": "pass",
+      "detail": {
+        "serverVersion": "0.6.2",
+        "toolsCount": 35,
+        "parseEditVisibleInMcp": true,
+        "shortLivedResponses": 2
+      },
+      "error": null
+    },
+    {
+      "name": "6. 单设置窗口（Ctrl+,）与 F6/D7 解析更新刷新按钮可达性",
+      "status": "pass",
+      "detail": {
+        "openedViaCtrlComma": true,
+        "hasD7Button": true
+      },
+      "error": null
+    },
+    {
+      "name": "7. 浅/深双主题 + 双语切换 + 全工作区 axe-core WCAG 2.1 AA 扫描与脱敏截图",
+      "status": "pass",
+      "detail": {
+        "views": 11,
+        "violations": 0,
+        "seriousCritical": 0
+      },
+      "error": null
+    }
+  ],
+  "axe": {
+    "views": {
+      "light": {
+        "library": {
+          "violations": [],
+          "passes": 26,
+          "incompleteCount": 1,
+          "screenshot": "docs/assets/audit-2026-12-11/library-light.png"
+        },
+        "notes": {
+          "violations": [],
+          "passes": 23,
+          "incompleteCount": 0,
+          "screenshot": "docs/assets/audit-2026-12-11/notes-light.png"
+        },
+        "graph": {
+          "violations": [],
+          "passes": 22,
+          "incompleteCount": 0,
+          "screenshot": "docs/assets/audit-2026-12-11/graph-light.png"
+        },
+        "settings-rag": {
+          "violations": [],
+          "passes": 23,
+          "incompleteCount": 0,
+          "screenshot": "docs/assets/audit-2026-12-11/settings-rag-light.png"
+        },
+        "reader": {
+          "violations": [],
+          "passes": 23,
+          "incompleteCount": 1,
+          "screenshot": "docs/assets/audit-2026-12-11/reader-light.png"
+        }
+      },
+      "dark": {
+        "library": {
+          "violations": [],
+          "passes": 26,
+          "incompleteCount": 1,
+          "screenshot": "docs/assets/audit-2026-12-11/library-dark.png"
+        },
+        "notes": {
+          "violations": [],
+          "passes": 23,
+          "incompleteCount": 0,
+          "screenshot": "docs/assets/audit-2026-12-11/notes-dark.png"
+        },
+        "graph": {
+          "violations": [],
+          "passes": 22,
+          "incompleteCount": 0,
+          "screenshot": "docs/assets/audit-2026-12-11/graph-dark.png"
+        },
+        "settings-rag": {
+          "violations": [],
+          "passes": 23,
+          "incompleteCount": 0,
+          "screenshot": "docs/assets/audit-2026-12-11/settings-rag-dark.png"
+        },
+        "reader": {
+          "violations": [],
+          "passes": 23,
+          "incompleteCount": 1,
+          "screenshot": "docs/assets/audit-2026-12-11/reader-dark.png"
+        }
+      },
+      "en-light": {
+        "library": {
+          "violations": [],
+          "passes": 27,
+          "incompleteCount": 1,
+          "screenshot": "docs/assets/audit-2026-12-11/library-en-light.png"
+        }
+      }
+    },
+    "totals": {
+      "views": 11,
+      "violations": 0,
+      "seriousCritical": 0
+    }
+  },
+  "pass": 7,
+  "fail": 0
+}

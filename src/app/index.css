@@ -37,11 +37,11 @@
     serif;
   --pq-text-muted: #57534e;
   --pq-text-secondary: var(--pq-text-muted);
-  --pq-text-faint: #6b6a66;
+  --pq-text-faint: #5f5e5a;
   --pq-text-tertiary: var(--pq-text-faint);
-  --pq-accent: #0f766e;
-  --pq-accent-hover: #115e59;
-  --pq-accent-strong: #115e59;
+  --pq-accent: #0d6860;
+  --pq-accent-hover: #0a544e;
+  --pq-accent-strong: #0a544e;
   --pq-accent-soft: rgba(13, 148, 136, 0.1);
   --pq-accent-bg: var(--pq-accent-soft);
   --pq-accent-bg-hover: rgba(13, 148, 136, 0.15);
@@ -49,18 +49,18 @@
   --pq-accent-border-strong: rgba(13, 148, 136, 0.34);
   --pq-accent-ring: rgba(13, 148, 136, 0.16);
   --pq-accent-shadow: rgba(13, 148, 136, 0.12);
-  --pq-accent-button-bg: #0f766e;
-  --pq-accent-button-bg-hover: #115e59;
+  --pq-accent-button-bg: #0d6860;
+  --pq-accent-button-bg-hover: #0a544e;
   --pq-accent-button-text: #ffffff;
   --pq-focus-ring: var(--pq-accent-bg);
-  --pq-success: #16a34a;
+  --pq-success: #146c35;
   --pq-success-bg: rgba(22, 163, 74, 0.1);
   --pq-warning: #9a3412;
   --pq-warning-bg: rgba(194, 65, 12, 0.1);
-  --pq-danger: #dc2626;
+  --pq-danger: #a91919;
   --pq-error: var(--pq-danger);
   --pq-error-bg: rgba(220, 38, 38, 0.1);
-  --pq-info: #0891b2;
+  --pq-info: #0b657d;
   --pq-info-bg: rgba(8, 145, 178, 0.1);
   /* 按钮级语义令牌：实心状态按钮专用，浅色为「亮底 + 白字」。
      不要用 --pq-{semantic} 直接当实心按钮底：它是文字/图标色，深色主题下为亮色，白字会糊。

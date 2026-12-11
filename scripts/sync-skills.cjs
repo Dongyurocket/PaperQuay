@@ -137,12 +137,41 @@ function readJsonSafe(filePath) {
   }
 }
 
+const crypto = require('node:crypto');
+
+function hashSkillDirectory(rootDir) {
+  const hash = crypto.createHash('sha256');
+  const files = [];
+  const walk = (dir, prefix = '') => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (prefix === '' && entry.name === META_FILE) continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        files.push({ rel, full });
+      }
+    }
+  };
+  walk(rootDir);
+  for (const { rel, full } of files) {
+    hash.update(rel);
+    hash.update('\0');
+    hash.update(fs.readFileSync(full));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
 function readSkillDir(dir) {
   const skillPath = path.join(dir, 'SKILL.md');
   if (!fs.existsSync(skillPath)) return null;
   const metaPath = path.join(dir, META_FILE);
   return {
     content: fs.readFileSync(skillPath),
+    dirHash: hashSkillDirectory(dir),
     metaPath,
     meta: fs.existsSync(metaPath) ? readJsonSafe(metaPath) : null,
   };
@@ -159,7 +188,7 @@ function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget(), ve
     const source = readSkillDir(path.join(sourceDir, name));
     const target = readSkillDir(path.join(targetDir, name));
     if (!source || !target) continue;
-    if (!source.content.equals(target.content)) {
+    if (source.dirHash !== target.dirHash) {
       changed.push(name);
       continue;
     }

@@ -293,6 +293,7 @@ function createPdfMetadataCommands(context = {}) {
       stat = await fsp.stat(absolutePath);
     } catch (error) {
       if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+        /** @type {Error & { code?: string }} */
         const notFound = new Error(`PDF file not found: ${raw}`);
         notFound.code = 'PDF_NOT_FOUND';
         throw notFound;
@@ -371,6 +372,7 @@ function createPdfMetadataCommands(context = {}) {
   }
 
   return {
+    /** @param {{ path?: string }} [args] */
     async pdf_read_metadata_preview({ path: filePath } = {}) {
       return readMetadataPreview(filePath);
     },

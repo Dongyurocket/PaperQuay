@@ -18,16 +18,13 @@ const path = require('node:path');
 
 /**
  * 期望的运行时根依赖清单。实际根由 `collectRuntimeRequires` 扫描代码得出；
- * 二者必须一致（sql.js 没有静态 require，但 MCP bundle 复制其 wasm 资产，
- * 因此保留为显式根）。本清单只用于发现“依赖被误删/误移”这类回归，不是
- * 打包闭包的唯一来源。
+ * 二者必须一致。本清单只用于发现“依赖被误删/误移”这类回归，不是打包闭包的唯一来源。
  */
 const RUNTIME_DEPENDENCIES = Object.freeze([
   'adm-zip',
   'electron-updater',
   'eventsource-parser',
   'pdf-lib',
-  'sql.js',
   'sqlite-vec',
 ]);
 
@@ -53,7 +50,7 @@ const RENDERER_ONLY_DEPENDENCIES = [
 ];
 
 /** 已移除的未使用依赖：任何位置再次出现都视为回归。 */
-const REMOVED_DEPENDENCIES = ['temml'];
+const REMOVED_DEPENDENCIES = ['temml', 'sql.js'];
 
 /** 构建期/打包器提供的包：会在 electron/ 代码里出现，但不需要复制进 asar。 */
 const BUILD_ONLY_DEPENDENCIES = new Set([
@@ -279,12 +276,9 @@ function auditPackagingDependencies(root) {
   }
 
   const requires = collectRuntimeRequires(root);
-  // sql.js 没有静态 require：MCP bundle 仍复制 sql-wasm.wasm 作为旧库兼容资产，
-  // 所以它继续算作需要随包发布的运行时依赖。
-  const roots = [...new Set([
-    ...[...requires].filter((name) => !BUILD_ONLY_DEPENDENCIES.has(name)),
-    'sql.js',
-  ])].sort();
+  const roots = [...new Set(
+    [...requires].filter((name) => !BUILD_ONLY_DEPENDENCIES.has(name)),
+  )].sort();
 
   for (const name of requires) {
     if (BUILD_ONLY_DEPENDENCIES.has(name)) continue;
@@ -293,10 +287,9 @@ function auditPackagingDependencies(root) {
     }
   }
 
-  // 反向漂移：期望清单里的包若已不再被 require，应同步清理（sql.js 例外）。
+  // 反向漂移：期望清单里的包若已不再被 require，应同步清理。
   const scannedRoots = new Set(roots);
   for (const name of RUNTIME_DEPENDENCIES) {
-    if (name === 'sql.js') continue;
     if (!scannedRoots.has(name)) {
       problems.push(`RUNTIME_DEPENDENCIES lists "${name}" but no main-process require was found; update the expected list`);
     }

@@ -50,25 +50,40 @@ function authorFamilyName(author) {
   return parts[parts.length - 1] ?? '';
 }
 
+/** 将 1-based 序号映射为 b, c, ..., z, aa, ab, ...，避免超出 z 后溢出非字母字符。 */
+function alphaKeySuffix(index) {
+  let n = index;
+  let suffix = '';
+  while (n >= 0) {
+    suffix = String.fromCharCode(97 + (n % 26)) + suffix;
+    n = Math.floor(n / 26) - 1;
+  }
+  return suffix;
+}
+
+function claimUniqueCitationKey(base, usedKeys) {
+  if (!usedKeys) return base;
+  if (!usedKeys.has(base)) {
+    usedKeys.add(base);
+    return base;
+  }
+  let index = 1;
+  let candidate = `${base}${alphaKeySuffix(index)}`;
+  while (usedKeys.has(candidate)) {
+    index += 1;
+    candidate = `${base}${alphaKeySuffix(index)}`;
+  }
+  usedKeys.add(candidate);
+  return candidate;
+}
+
 function buildCitationKey(paper, usedKeys) {
   const family = normalizeAscii(authorFamilyName(paper?.authors?.[0])).toLowerCase().replace(/\s+/g, '');
   const year = text(paper?.year).replace(/[^0-9]/g, '').slice(0, 4);
   const titleWord = firstSignificantTitleWord(paper?.title);
   let base = `${family || 'paper'}${year || ''}${titleWord || 'untitled'}`;
   if (!base) base = `paper${String(paper?.id || '').replace(/[^a-zA-Z0-9]/g, '')}`;
-  if (!usedKeys) return base;
-  if (!usedKeys.has(base)) {
-    usedKeys.add(base);
-    return base;
-  }
-  let suffix = 98;
-  let candidate = base;
-  while (usedKeys.has(candidate)) {
-    suffix += 1;
-    candidate = `${base}${String.fromCharCode(suffix)}`;
-  }
-  usedKeys.add(candidate);
-  return candidate;
+  return claimUniqueCitationKey(base, usedKeys);
 }
 
 function inferBibtexEntryType(paper) {
@@ -113,7 +128,10 @@ function formatBibtexAuthors(authors) {
 function paperToBibtexEntry(paper, options, usedKeys) {
   const dialect = options.dialect === 'biblatex' ? 'biblatex' : 'bibtex';
   const entryType = inferBibtexEntryType(paper);
-  const citationKey = text(paper.citationKey) || buildCitationKey(paper, usedKeys);
+  const explicitKey = text(paper.citationKey);
+  const citationKey = explicitKey
+    ? claimUniqueCitationKey(explicitKey, usedKeys)
+    : buildCitationKey(paper, usedKeys);
   const fields = [];
   const hasField = (key) => fields.some(([name]) => name === key);
 
@@ -334,8 +352,14 @@ function formatCslJson(papers) {
       if (authors.length > 0) entry.author = authors;
       if (year) entry.issued = { 'date-parts': [[Number(year)]] };
       if (text(paper.publication)) entry['container-title'] = text(paper.publication);
-      if (text(paper.publisher)) entry.publisher = text(paper.publisher);
-      if (text(paper.institution)) entry.publisher = text(paper.institution);
+      if (text(paper.publisher)) {
+        entry.publisher = text(paper.publisher);
+      } else if (text(paper.institution)) {
+        entry.publisher = text(paper.institution);
+      }
+      if (text(paper.institution)) {
+        entry.authority = text(paper.institution);
+      }
       if (text(paper.volume)) entry.volume = text(paper.volume);
       if (text(paper.issue)) entry.issue = text(paper.issue);
       if (text(paper.pages)) entry.page = text(paper.pages);

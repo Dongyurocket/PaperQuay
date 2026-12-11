@@ -56,17 +56,12 @@ import {
   remarkFixGluedLatex,
   remarkSuperscriptPlugin,
 } from '../../utils/markdown';
+import { hasActiveTextSelection } from '../../utils/domSelection';
 import { sanitizeAndRenderMineruTableHtml } from '../../utils/safeHtml';
 import {
   formatTranslatedTableContentAsMarkdown,
   parseTranslatedTablePayload,
 } from '../../utils/tableTranslation';
-
-function hasActiveTextSelection() {
-  const selection = window.getSelection();
-
-  return Boolean(selection && !selection.isCollapsed && selection.toString().trim());
-}
 
 function useMineruAssetDataUrl(
   assetPath?: string,
@@ -1720,8 +1715,10 @@ function areBlockItemPropsEqual(previous: BlockItemProps, next: BlockItemProps) 
     previous.onOpenReparse === next.onOpenReparse &&
     previous.onAskBlockInQa === next.onAskBlockInQa &&
     previous.onClick === next.onClick &&
+    previous.onContextMenu === next.onContextMenu &&
     previous.registerRef === next.registerRef
   );
 }
 
+export { areBlockItemPropsEqual };
 export const BlockItem = memo(BlockItemComponent, areBlockItemPropsEqual);

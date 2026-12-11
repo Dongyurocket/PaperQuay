@@ -1,11 +1,193 @@
 const fs = require('node:fs');
+const fsp = require('node:fs/promises');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFile, execFileSync } = require('node:child_process');
 
 // node:sqlite 需要 Node.js 22.13+（22.5 起有实验实现，但 22.13 才稳定可用）；
 // 测试与构建要求 22.18+（package.json engines）。这里按最低可运行版本判定，
 // 过低时由 MCP 启动检查给出明确错误，而不是运行期抛 "No such module"。
 const MIN_NODE = [22, 13, 0];
+const DEFAULT_NODE_PROBE_CACHE_TTL_MS = 60_000;
+const DEFAULT_NODE_PROBE_TIMEOUT_MS = 1500;
+
+/** @typedef {{ path: string, version: string }} SystemNodeBinary */
+/** @typedef {{ systemNodePath: SystemNodeBinary | null, systemNodeVersion: string | null }} SystemNodeProbeResult */
+
+/** @type {{ value: SystemNodeProbeResult, expiresAt: number } | null} */
+let cachedSystemNodeProbe = null;
+/** @type {Promise<SystemNodeProbeResult> | null} */
+let pendingSystemNodeProbe = null;
+
+function clearSystemNodeProbeCache() {
+  cachedSystemNodeProbe = null;
+  pendingSystemNodeProbe = null;
+}
+
+/** @param {() => number} [nowFn] */
+function getFreshCachedSystemNodeProbe(nowFn = Date.now) {
+  if (!cachedSystemNodeProbe) return null;
+  if (nowFn() >= cachedSystemNodeProbe.expiresAt) {
+    cachedSystemNodeProbe = null;
+    return null;
+  }
+  return cachedSystemNodeProbe.value;
+}
+
+/**
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ timeout?: number, windowsHide?: boolean }} [options]
+ * @param {typeof execFile} [execFileFn]
+ * @returns {Promise<string>}
+ */
+function execFileTextAsync(command, args, options = {}, execFileFn = execFile) {
+  return new Promise((resolve, reject) => {
+    execFileFn(
+      command,
+      args,
+      {
+        encoding: 'utf8',
+        timeout: DEFAULT_NODE_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        ...options,
+      },
+      (error, stdout) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve(String(stdout ?? ''));
+      },
+    );
+  });
+}
+
+/**
+ * @param {{
+ *   fs?: { existsSync?: (target: string) => boolean },
+ *   fsp?: { access?: (target: string) => Promise<void> },
+ *   execFile?: typeof execFile,
+ *   process?: NodeJS.Process,
+ *   platform?: NodeJS.Platform,
+ *   timeoutMs?: number,
+ * }} [deps]
+ * @returns {Promise<SystemNodeBinary | null>}
+ */
+async function probeSystemNodePathAsync(deps = {}) {
+  const fileSystem = deps.fs;
+  const fspApi = deps.fsp || fsp;
+  const runAsync = deps.execFile || execFile;
+  const runtime = deps.process || process;
+  const platform = deps.platform || runtime.platform;
+  const timeout = Number.isFinite(deps.timeoutMs) && Number(deps.timeoutMs) > 0
+    ? Number(deps.timeoutMs)
+    : DEFAULT_NODE_PROBE_TIMEOUT_MS;
+  /** @type {string[]} */
+  const candidates = [];
+
+  if (!runtime.versions?.electron && runtime.execPath) {
+    candidates.push(runtime.execPath);
+  } else {
+    try {
+      const output = await execFileTextAsync(
+        platform === 'win32' ? 'where' : 'which',
+        ['node'],
+        { timeout },
+        runAsync,
+      );
+      candidates.push(...output.split(/\r?\n/).map((item) => item.trim()).filter(Boolean));
+    } catch {
+      return null;
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const absolutePath = path.resolve(candidate);
+      if (!path.isAbsolute(absolutePath)) continue;
+      const exists = typeof fileSystem?.existsSync === 'function'
+        ? fileSystem.existsSync(absolutePath)
+        : await (typeof fspApi.access === 'function'
+          ? fspApi.access(absolutePath).then(() => true, () => false)
+          : Promise.resolve(fs.existsSync(absolutePath)));
+      if (!exists) continue;
+      const version = (await execFileTextAsync(absolutePath, ['--version'], { timeout }, runAsync)).trim();
+      if (/^v\d+\.\d+\.\d+/.test(version) && nodeSatisfiesSqlite(version)) {
+        return { path: absolutePath, version };
+      }
+    } catch {
+      // Continue to another candidate if PATH contains an unusable Node binary.
+    }
+  }
+  return null;
+}
+
+/**
+ * @param {{ execFile?: typeof execFile, timeoutMs?: number }} [deps]
+ * @returns {Promise<string | null>}
+ */
+async function probeSystemNodeVersionAsync(deps = {}) {
+  const runAsync = deps.execFile || execFile;
+  const timeout = Number.isFinite(deps.timeoutMs) && Number(deps.timeoutMs) > 0
+    ? Number(deps.timeoutMs)
+    : 2000;
+  try {
+    const output = (await execFileTextAsync('node', ['-p', 'process.versions.node'], { timeout }, runAsync)).trim();
+    return output || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {{
+ *   fs?: { existsSync?: (target: string) => boolean },
+ *   fsp?: { access?: (target: string) => Promise<void> },
+ *   execFile?: typeof execFile,
+ *   process?: NodeJS.Process,
+ *   platform?: NodeJS.Platform,
+ *   timeoutMs?: number,
+ *   ttlMs?: number,
+ *   now?: () => number,
+ *   forceRefresh?: boolean,
+ * }} [deps]
+ * @returns {Promise<SystemNodeProbeResult>}
+ */
+async function probeSystemNodeCachedAsync(deps = {}) {
+  const nowFn = typeof deps.now === 'function' ? deps.now : Date.now;
+  const ttlMs = Number.isFinite(deps.ttlMs) && Number(deps.ttlMs) >= 0
+    ? Number(deps.ttlMs)
+    : DEFAULT_NODE_PROBE_CACHE_TTL_MS;
+
+  if (!deps.forceRefresh) {
+    const cached = getFreshCachedSystemNodeProbe(nowFn);
+    if (cached) return cached;
+    if (pendingSystemNodeProbe) return pendingSystemNodeProbe;
+  }
+
+  const probePromise = (async () => {
+    const systemNodePath = await probeSystemNodePathAsync(deps);
+    const systemNodeVersion = systemNodePath?.version || await probeSystemNodeVersionAsync(deps);
+    /** @type {SystemNodeProbeResult} */
+    const result = { systemNodePath, systemNodeVersion };
+    if (ttlMs > 0) {
+      cachedSystemNodeProbe = {
+        value: result,
+        expiresAt: nowFn() + ttlMs,
+      };
+    }
+    return result;
+  })();
+
+  pendingSystemNodeProbe = probePromise;
+  try {
+    return await probePromise;
+  } finally {
+    if (pendingSystemNodeProbe === probePromise) {
+      pendingSystemNodeProbe = null;
+    }
+  }
+}
 
 /** @param {{ fs?: typeof fs, execFileSync?: typeof execFileSync, process?: NodeJS.Process, platform?: NodeJS.Platform }} [deps] */
 function probeSystemNodePath(deps = {}) {
@@ -224,16 +406,25 @@ function buildMcpClientConfig({
   const installed = resolvedLayout.mode === 'installed';
   const mount = resolveMcpRuntimeMount({ env });
   const appImageMode = Boolean(isPackaged && mount.mounted);
+  const cachedProbe = !installed ? getFreshCachedSystemNodeProbe() : null;
   const detectedSystemNode = systemNodePath !== undefined
     ? systemNodePath
-    : (systemNodeVersion === undefined ? probeSystemNodePath() : null);
+    : (installed
+      ? null
+      : (systemNodeVersion === undefined
+        ? (cachedProbe ? cachedProbe.systemNodePath : probeSystemNodePath())
+        : null));
   const command = installed
     ? resolveInstalledCommand({ execPath, env })
     : (detectedSystemNode?.path || 'node');
   const args = dataDir ? [resolvedLayout.entry, '--data-dir', dataDir] : [resolvedLayout.entry];
   const launchEnv = installed ? { ELECTRON_RUN_AS_NODE: '1' } : {};
   const probedSystemNode = detectedSystemNode?.version
-    || (systemNodeVersion === undefined ? probeSystemNode() : systemNodeVersion);
+    || (systemNodeVersion !== undefined
+      ? systemNodeVersion
+      : (installed
+        ? null
+        : (cachedProbe ? cachedProbe.systemNodeVersion : probeSystemNode())));
   const embeddedNodeOk = nodeSatisfiesSqlite(nodeVersion);
   const systemNodeOk = probedSystemNode ? nodeSatisfiesSqlite(probedSystemNode) : false;
 
@@ -317,7 +508,14 @@ function buildMcpClientConfig({
   };
 }
 
-function createMcpClientConfigCommands({ app, appPaths }) {
+/**
+ * @param {{
+ *   app?: { isPackaged?: boolean, getAppPath?: () => string },
+ *   appPaths?: { dataDir?: string },
+ *   probeSystemNode?: () => Promise<SystemNodeProbeResult>,
+ * }} context
+ */
+function createMcpClientConfigCommands({ app, appPaths, probeSystemNode: customProbe }) {
   return {
     async mcp_get_client_config() {
       // AppImage（APPIMAGE 或 APPDIR）：把 bundle 固定到用户数据目录，避免 snippet 指向 /tmp/.mount_*。
@@ -325,6 +523,7 @@ function createMcpClientConfigCommands({ app, appPaths }) {
       let runtimeReason = '';
       const isPackaged = Boolean(app?.isPackaged);
       const dataDir = appPaths?.dataDir || '';
+      const appPath = typeof app?.getAppPath === 'function' ? app.getAppPath() : path.resolve(__dirname, '../..');
       if (shouldPrepareMcpRuntime({ env: process.env, isPackaged, dataDir })) {
         try {
           const prepared = prepareMcpRuntimeDirectory({
@@ -351,26 +550,43 @@ function createMcpClientConfigCommands({ app, appPaths }) {
           );
         }
       }
+
+      const layout = resolveMcpLayout({
+        isPackaged,
+        resourcesPath: process.resourcesPath,
+        appPath,
+      });
+      const skipDevNodeProbe = isPackaged || layout.mode === 'installed';
+      const probed = skipDevNodeProbe
+        ? { systemNodePath: null, systemNodeVersion: null }
+        : await (typeof customProbe === 'function' ? customProbe() : probeSystemNodeCachedAsync());
+
       return buildMcpClientConfig({
         isPackaged,
         execPath: process.execPath,
         resourcesPath: process.resourcesPath,
-        appPath: typeof app?.getAppPath === 'function' ? app.getAppPath() : path.resolve(__dirname, '../..'),
+        appPath,
         dataDir,
         nodeVersion: process.versions.node,
         env: process.env,
         installedEntry,
         runtimeReason,
+        systemNodePath: probed?.systemNodePath ?? null,
+        systemNodeVersion: probed?.systemNodeVersion ?? null,
       });
     },
   };
 }
 
 module.exports = {
+  DEFAULT_NODE_PROBE_CACHE_TTL_MS,
   buildMcpClientConfig,
+  clearSystemNodeProbeCache,
   createMcpClientConfigCommands,
   nodeSatisfiesSqlite,
+  probeSystemNodeCachedAsync,
   probeSystemNodePath,
+  probeSystemNodePathAsync,
   prepareMcpRuntimeDirectory,
   resolveInstalledCommand,
   resolveMcpRuntimeMount,

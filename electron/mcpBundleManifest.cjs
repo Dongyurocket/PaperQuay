@@ -174,7 +174,7 @@ function verifyInstalledMcpBundle({ bundleDir }) {
   try {
     const manifest = readMcpBundleManifest({ outDir: bundleDir });
     const problems = auditRuntimeFiles(bundleDir, manifest);
-    for (const asset of ['sql-wasm.wasm', 'node_modules/sqlite-vec/package.json']) {
+    for (const asset of ['node_modules/sqlite-vec/package.json']) {
       try {
         if (!fs.statSync(path.join(bundleDir, asset)).isFile()) throw new Error('expected a file');
       } catch {

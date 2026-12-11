@@ -41,8 +41,21 @@ function withTransaction(db, callback) {
   }
 }
 
+const sqliteModule = requireNodeSqlite();
+const DEFAULT_SQLITE_TIMEOUT_MS = 5000;
+
+function openSqliteWithTimeout(databasePath, options = {}) {
+  const normalized = options && typeof options === 'object' ? { ...options } : {};
+  if (normalized.timeout === undefined) {
+    normalized.timeout = DEFAULT_SQLITE_TIMEOUT_MS;
+  }
+  return new sqliteModule.DatabaseSync(databasePath, normalized);
+}
+
 module.exports = {
-  ...requireNodeSqlite(),
+  ...sqliteModule,
+  DEFAULT_SQLITE_TIMEOUT_MS,
+  openSqliteWithTimeout,
   sqlStringLiteral,
   withTransaction,
 };

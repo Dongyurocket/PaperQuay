@@ -185,20 +185,49 @@ function recoverSingleSideAnchor(original, start, end, slotLength, pdfText, box,
 }
 
 function normalizePdfJsTextItems(items, viewportTransform, pageWidth, pageHeight) {
-  const [a, b, c, d, e, f] = viewportTransform || [1, 0, 0, 1, 0, 0];
+  if (!Number.isFinite(pageWidth) || !Number.isFinite(pageHeight) || pageWidth <= 0 || pageHeight <= 0) {
+    return [];
+  }
+  const [a, b, c, d, e, f] = Array.isArray(viewportTransform) && viewportTransform.length >= 6
+    ? viewportTransform
+    : [1, 0, 0, 1, 0, 0];
+  const viewportScale = Math.hypot(a, b) || Math.hypot(c, d) || 1;
   return (Array.isArray(items) ? items : []).flatMap((item) => {
     if (!item || typeof item.str !== 'string' || !item.str) return [];
-    const transform = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
+    const transform = Array.isArray(item.transform) && item.transform.length >= 6
+      ? item.transform
+      : [1, 0, 0, 1, 0, 0];
+    // Compose viewportTransform * item.transform (PDF.js Util.transform):
+    // (tx0, tx1) is the text advance vector; (tx2, tx3) is the baseline-to-ascent vector.
+    const tx0 = a * transform[0] + c * transform[1];
+    const tx1 = b * transform[0] + d * transform[1];
+    const tx2 = a * transform[2] + c * transform[3];
+    const tx3 = b * transform[2] + d * transform[3];
     const px = a * transform[4] + c * transform[5] + e;
     const py = b * transform[4] + d * transform[5] + f;
-    const fontHeight = Math.hypot(b * transform[0] + d * transform[1], b * transform[2] + d * transform[3]) || 1;
-    const width = Math.max(fontHeight * 0.25, Math.abs(item.width || fontHeight * item.str.length));
+    const advanceScale = Math.hypot(tx0, tx1);
+    const ascentScale = Math.hypot(tx2, tx3);
+    const fontHeight = ascentScale || advanceScale || Math.abs(Number(item.height) || 0) || 1;
+    const rawWidth = typeof item.width === 'number' && Number.isFinite(item.width) && item.width !== 0
+      ? Math.abs(item.width) * viewportScale
+      : fontHeight * item.str.length;
+    const advanceLength = Math.max(fontHeight * 0.25, rawWidth);
+    const ux = advanceScale > 0 ? tx0 / advanceScale : 1;
+    const uy = advanceScale > 0 ? tx1 / advanceScale : 0;
+    const wx = ux * advanceLength;
+    const wy = uy * advanceLength;
+    const ax = ascentScale > 0 ? tx2 : 0;
+    const ay = ascentScale > 0 ? tx3 : -fontHeight;
+    const minX = Math.min(px, px + wx, px + ax, px + wx + ax);
+    const maxX = Math.max(px, px + wx, px + ax, px + wx + ax);
+    const minY = Math.min(py, py + wy, py + ay, py + wy + ay);
+    const maxY = Math.max(py, py + wy, py + ay, py + wy + ay);
     return [{
       str: item.str,
-      x0: Math.max(0, Math.min(1000, (px / pageWidth) * 1000)),
-      y0: Math.max(0, Math.min(1000, (py / pageHeight) * 1000)),
-      x1: Math.max(0, Math.min(1000, ((px + width) / pageWidth) * 1000)),
-      y1: Math.max(0, Math.min(1000, ((py + fontHeight) / pageHeight) * 1000)),
+      x0: Math.max(0, Math.min(1000, (minX / pageWidth) * 1000)),
+      y0: Math.max(0, Math.min(1000, (minY / pageHeight) * 1000)),
+      x1: Math.max(0, Math.min(1000, (maxX / pageWidth) * 1000)),
+      y1: Math.max(0, Math.min(1000, (maxY / pageHeight) * 1000)),
       hasEOL: Boolean(item.hasEOL),
     }];
   });
@@ -348,6 +377,75 @@ function formatRecoveredCandidate(original, start, end, candidate, accent = '') 
 
 const HYPHENATED_COMPOUNDS = new Set(['non dimensionalization','time history','all electric','high fidelity','multi fidelity','propulsion airframe','space time','well known']);
 
+const CLOSED_COMPOUND_STEM_PATTERNS = [
+  /^aero(?:dynamics?|dynamically|space|foils?|nautics?|nautical|acoustics?|elastic(?:ity)?|sols?|planes?|stats?)$/i,
+  /^thermo(?:dynamics?|dynamic|plastics?|couples?|stats?)$/i,
+  /^hydro(?:dynamics?|dynamic|foils?|statics?)$/i,
+  /^electro(?:magnetics?|nics?|static|chemical)$/i,
+  /^inter(?:actions?|active|play|faces?|polat(?:e|ed|es|ing|ion)|nal|fer(?:e|ence)|sect(?:ion)?)$/i,
+  /^slipstreams?$/i,
+  /^cooperat(?:e|ed|es|ing|ion|ive)$/i,
+  /^coefficients?$/i,
+  /^coordinates?$/i,
+];
+
+const NON_MERGE_LEFT_WORDS = new Set((
+  'real two three four five six seven eight nine ten one zero half full high low mid medium large small fine coarse '
+  + 'long short fast slow wide narrow deep shallow hard soft hot cold dry wet open closed free all well best worst '
+  + 'top bottom front rear side end first second third fourth single double dual triple steady unsteady static dynamic '
+  + 'active passive linear nonlinear local global near far cross self time space state data model physics neural machine '
+  + 'wind air ground flight hover cruise forward backward vertical horizontal wing blade rotor tilt prop duct tip root '
+  + 'hub span chord body tail flow lift drag noise sound cost mass weight power energy force load stress strain heat '
+  + 'grid mesh cell node wall shock vortex boundary stream mach reynolds angle speed rate scale order level phase mode '
+  + 'band pass line point field surface volume layer part step axis multi non anti post semi pseudo quasi auto '
+  + 'counter contra over under out off up down back on by for of to at as or and not no built fixed rotary fluid '
+  + 'propulsion airframe frequency battery hybrid electric fuel pitch roll yaw wake slip cut take trade run pay drop '
+  + 'fall set light dark heavy thick thin strong weak clean raw pure true false new old early late next last main core '
+  + 'base direct mixed coupled aligned curved flat round sharp smooth rough dense sparse stiff rigid smart safe fault '
+  + 'error mean peak left right inner outer upper lower human user ultra meta hyper extra trans bi tri poly few many '
+  + 'hand case peer black white carbon acid benefit study box the with from that this into onto than then when where '
+  + 'while which their there these those such each every some more most very also only just even both much other '
+  + 'another between through during before after above below about against within without'
+).split(' '));
+
+const NON_MERGE_RIGHT_WORDS = new Set((
+  'time dimensional dimensions dimension resolution scale scaled scaling speed order fidelity frequency level pressure '
+  + 'temperature altitude aspect ratio density velocity energy power cost noise drag lift load force stress strain mass '
+  + 'weight rate angle range term span chord field stream flow wave state space domain loop form source world model '
+  + 'based driven informed guided aided aware free like wise proof safe ready only wide long short high low deep step '
+  + 'stage phase mode band pass line point grid mesh cell node wall layer surface volume section plane axis rotor wing '
+  + 'blade tip root hub duct prop tunnel effect test flight hover cruise control system method solver scheme filter '
+  + 'network design board place situ vivo vitro house core chip bit way side end edge peak mean value error fault known '
+  + 'electric linear uniform zero steady static dynamic active passive local global direct coupled averaged accurate '
+  + 'marching stepping varying dependent independent invariant sensitive specific oriented centered aligned matched '
+  + 'balanced weighted limited bounded constrained optimized assisted enhanced enabled compatible compliant efficient '
+  + 'effective intensive critical grade class type style sized shaped bodied walled bladed winged engined powered '
+  + 'cooled heated filled coated plated bonded welded printed cast cut off out in up down on over under back history '
+  + 'airframe structure objective physics disciplinary processing computing learning training testing tracking sensing '
+  + 'imaging mapping planning routing matching fitting tuning sampling filtering coding decoding working making saving '
+  + 'sharing loading running acting moving rotating spinning lifting tilting flying hovering cruising reviewed trained '
+  + 'tuned validation descent consistent ended defined specified derived resolved computed measured observed predicted '
+  + 'estimated simulated evaluated generated extracted detected selected linked paired nested stacked layered graded '
+  + 'rated spaced timed phased locked looped fed led fit built made born bred rich poor less full bound ward wards '
+  + 'fold study box shot crafted fiber base benefit entry'
+).split(' '));
+
+const BOUND_SUFFIX_FRAGMENT = /^(?:i?[sz]ations?|i?[sz]ing|i?[sz]ed|tations?|tational|tions?|sions?|ments?|nesses?|ities|ity|ally|ably|ibly|ative|itive|eous|ious|ances?|ences?|icular|ular|ically|icals?|ing|ed|er|est)$/;
+
+function shouldMergeHyphenSplitPair(left, right) {
+  const merged = `${left}${right}`;
+  if (CLOSED_COMPOUND_STEM_PATTERNS.some((pattern) => pattern.test(merged))) {
+    return true;
+  }
+  if (NON_MERGE_RIGHT_WORDS.has(right)) {
+    return false;
+  }
+  if (NON_MERGE_LEFT_WORDS.has(left)) {
+    return BOUND_SUFFIX_FRAGMENT.test(right);
+  }
+  return true;
+}
+
 function repairCoRepairText(text, pdfText) {
   const edits = [];
   const splitPattern = /(?=\b([a-z]{2,}) ([a-z]{2,})\b)/g;
@@ -367,8 +465,12 @@ function repairCoRepairText(text, pdfText) {
     if ((leftAnchor && !pdfBefore.endsWith(leftAnchor)) || (rightAnchor && !pdfAfter.startsWith(rightAnchor))) continue;
     const merged = `${left}${right}`;
     const compoundPair = `${left} ${right}`.toLowerCase();
-    const replacement = HYPHENATED_COMPOUNDS.has(compoundPair) ? `${left}-${right}` : merged;
-    edits.push({ start, end, replacement, kind: 'split' });
+    if (HYPHENATED_COMPOUNDS.has(compoundPair)) {
+      edits.push({ start, end, replacement: `${left}-${right}`, kind: 'split' });
+      continue;
+    }
+    if (!shouldMergeHyphenSplitPair(left, right)) continue;
+    edits.push({ start, end, replacement: merged, kind: 'split' });
   }
   const mathRanges = [...text.matchAll(/\$[^$]*\$/g)].map((match) => [match.index, match.index + match[0].length]);
   for (const match of text.matchAll(/\b[A-Za-z]*f[A-Za-z]*\b/g)) {
@@ -466,8 +568,6 @@ function repairPageBlocksWithPdfItems(blocks, pdfItems, options = {}) {
         let joined = values.join('');
         if (options.coRepair !== false) {
           const coRepair = repairCoRepairText(joined, tightPdfText);
-          splitWordsFixed += coRepair.splitWordsFixed;
-          fDropFixed += coRepair.fDropFixed;
           for (const edit of coRepair.edits.slice().reverse()) {
             const owner = offsets.findIndex(([from, to]) => edit.start >= from && edit.end <= to);
             if (owner < 0) continue;
@@ -475,6 +575,8 @@ function repairPageBlocksWithPdfItems(blocks, pdfItems, options = {}) {
             const localStart = edit.start - from;
             const localEnd = edit.end - from;
             values[owner] = `${values[owner].slice(0, localStart)}${edit.replacement}${values[owner].slice(localEnd)}`;
+            if (edit.kind === 'split') splitWordsFixed += 1;
+            else if (edit.kind === 'fdrop') fDropFixed += 1;
           }
           rebuildOffsets();
           joined = values.join('');
@@ -482,7 +584,6 @@ function repairPageBlocksWithPdfItems(blocks, pdfItems, options = {}) {
         const slotCount = (joined.match(/�+/g) || []).length;
         if (slotCount) {
           const firstPass = recoverUniqueAnchors(joined, tightPdfText);
-          recoveredSlots += firstPass.recovered;
           for (const edit of firstPass.edits.slice().sort((left, right) => right.start - left.start)) {
             const owner = offsets.findIndex(([from, to]) => edit.start >= from && edit.end <= to);
             if (owner < 0) continue;
@@ -490,6 +591,7 @@ function repairPageBlocksWithPdfItems(blocks, pdfItems, options = {}) {
             const localStart = edit.start - from;
             const localEnd = edit.end - from;
             values[owner] = `${values[owner].slice(0, localStart)}${edit.replacement}${values[owner].slice(localEnd)}`;
+            recoveredSlots += 1;
           }
           rebuildOffsets();
           joined = values.join('');
@@ -497,7 +599,6 @@ function repairPageBlocksWithPdfItems(blocks, pdfItems, options = {}) {
             const widerText = pdfTextForBlock(block, pdfItems || [], { dx: 45, dy: 38 }, pageSize);
             if (widerText) {
               const secondPass = recoverUniqueAnchors(joined, widerText);
-              recoveredSlots += secondPass.recovered;
               for (const edit of secondPass.edits.slice().sort((left, right) => right.start - left.start)) {
                 const owner = offsets.findIndex(([from, to]) => edit.start >= from && edit.end <= to);
                 if (owner < 0) continue;
@@ -505,6 +606,7 @@ function repairPageBlocksWithPdfItems(blocks, pdfItems, options = {}) {
                 const localStart = edit.start - from;
                 const localEnd = edit.end - from;
                 values[owner] = `${values[owner].slice(0, localStart)}${edit.replacement}${values[owner].slice(localEnd)}`;
+                recoveredSlots += 1;
               }
             }
           }
@@ -572,7 +674,16 @@ function repairPageBlocksWithPdfItems(blocks, pdfItems, options = {}) {
     }
     if (Object.keys(spans).length) patchBlocks[blockId] = { origHash: computeRepairBlockOrigHash(block), spans };
   }
-  return { blocks: patchBlocks, stats: { totalSlots, recoveredSlots, unrecoveredSlots: totalSlots - recoveredSlots, splitWordsFixed, fDropFixed } };
+  return {
+    blocks: patchBlocks,
+    stats: {
+      totalSlots,
+      recoveredSlots,
+      unrecoveredSlots: Math.max(0, totalSlots - recoveredSlots),
+      splitWordsFixed,
+      fDropFixed,
+    },
+  };
 }
 
 function patchBlock(block, entry) {

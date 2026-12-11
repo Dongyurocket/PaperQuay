@@ -51,7 +51,12 @@ import {
   getNote,
   getNotesIndexStatus,
 } from '../../services/notes';
-import { EXTERNAL_NOTES_WRITE_EVENT } from '../../services/externalWrite';
+import * as externalWrite from '../../services/externalWrite';
+import {
+  LIBRARY_SETTINGS_UPDATED_EVENT,
+  NATIVE_PAPER_UPDATED_EVENT,
+} from '../literature/libraryEvents';
+import { isImeComposing } from '../../utils/ime';
 import { selectDirectory } from '../../services/desktop';
 import { loadSettings } from '../reader/readerShared';
 import { useAppSettingsSnapshot } from '../../app/settings/useAppSettings';
@@ -88,6 +93,8 @@ const NOTE_FOLDERS_MIGRATION_KEY = 'paperquay:note-folders-migrated:v1';
 const UNCATEGORIZED_FOLDER_ID = '__uncategorized__';
 const NOTE_DRAG_MIME = 'application/x-paperquay-note-id';
 const NOTES_WORKSPACE_EDITOR_SOURCE_ID = 'paperquay:notes-workspace-editor';
+const EXTERNAL_NOTES_WRITE = externalWrite.EXTERNAL_NOTES_WRITE_EVENT ?? 'paperquay:external-notes-write';
+const EXTERNAL_LIBRARY_WRITE = externalWrite.EXTERNAL_LIBRARY_WRITE_EVENT ?? 'paperquay:external-library-write';
 
 type FolderEditDraft =
   | { kind: 'create'; parentId: string | null; value: string }
@@ -283,6 +290,7 @@ function FolderInlineEditor({
           value={value}
           onChange={(event) => onChange(event.target.value)}
           onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
             if (event.key === 'Enter') {
               event.preventDefault();
               onCommit();
@@ -293,6 +301,7 @@ function FolderInlineEditor({
             }
           }}
           placeholder={placeholder}
+          aria-label={placeholder}
           className="min-w-0 flex-1 bg-transparent text-xs font-medium text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]"
         />
         <button
@@ -591,12 +600,14 @@ function NotesRightPanel({
   papers,
   onOpenNote,
   onOpenPaper,
+  onSelectHeading,
   onClose,
 }: {
   note: Note | null;
   papers: LiteraturePaper[];
   onOpenNote: (noteId: string) => void;
   onOpenPaper: (paperId: string, location?: PaperReferenceLocation) => void;
+  onSelectHeading?: (heading: { index: number; level: number; text: string }) => void;
   onClose: () => void;
 }) {
   const l = useLocaleText();
@@ -625,14 +636,17 @@ function NotesRightPanel({
           </button>
         </div>
         <div className="mt-3 space-y-1.5">
-          {outline.length > 0 ? outline.map((item) => (
-            <div
+          {outline.length > 0 ? outline.map((item, index) => (
+            <button
               key={item.id}
-              className="truncate rounded-md px-2 py-1 text-xs text-[var(--pq-text-muted)]"
+              type="button"
+              onClick={() => onSelectHeading?.({ index, level: item.level, text: item.text })}
+              title={item.text}
+              className="block w-full truncate rounded-md px-2 py-1 text-left text-xs text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
               style={{ paddingLeft: `${Math.min(22, 8 + (item.level - 1) * 10)}px` }}
             >
               {item.text}
-            </div>
+            </button>
           )) : (
             <div className="px-2 py-1 text-xs text-[var(--pq-text-faint)]">
               {l('暂无大纲', 'No outline')}
@@ -917,6 +931,12 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
   const [draggingNoteId, setDraggingNoteId] = useState<string | null>(null);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const [folderEditDraft, setFolderEditDraft] = useState<FolderEditDraft | null>(null);
+  const [pendingHeadingJump, setPendingHeadingJump] = useState<{
+    requestId: string;
+    index: number;
+    level: number;
+    text: string;
+  } | null>(null);
   const vaultAutoSyncLastRunRef = useRef<number | null>(null);
   const tabs = useTabsStore((state) => state.tabs);
   const activeTabId = useTabsStore((state) => state.activeTabId);
@@ -1028,7 +1048,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         openNoteTab(note.id, noteDisplayTitle(note.title, l));
       }
     },
-    [notes, openNoteTab, setActiveNoteId],
+    [l, notes, openNoteTab, setActiveNoteId],
   );
 
   const handleVaultSync = useCallback(async () => {
@@ -1187,23 +1207,56 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     }
   }, [activeNote, l, updateNoteTabTitle]);
 
-  // 文献候选只用于笔记里的文献引用/锚点跳转。工作区未激活时不预取，
-  // 避免每次启动都为隐藏的 Notes 分页拉全库。
-  const notesPapersLoadedRef = useRef(false);
+  // 文献候选用于笔记里的文献引用/锚点跳转：首次激活加载，并随文库变更事件和重新激活刷新。
+  const notesPapersDirtyRef = useRef(true);
+  const papersRequestGenerationRef = useRef(0);
+
+  const refreshPapers = useCallback(async () => {
+    const generation = papersRequestGenerationRef.current + 1;
+    papersRequestGenerationRef.current = generation;
+    try {
+      const loaded = await listAllLibraryPapers({ sortBy: 'updatedAt', sortDirection: 'desc' });
+      if (papersRequestGenerationRef.current !== generation) return;
+      notesPapersDirtyRef.current = false;
+      setPapers(loaded);
+    } catch {
+      if (papersRequestGenerationRef.current !== generation) return;
+      notesPapersDirtyRef.current = true;
+    }
+  }, []);
 
   useEffect(() => {
-    if (!workspaceActive || notesPapersLoadedRef.current) {
+    if (!workspaceActive) {
+      notesPapersDirtyRef.current = true;
       return;
     }
+    if (!notesPapersDirtyRef.current) return;
+    void refreshPapers();
+  }, [refreshPapers, workspaceActive]);
 
-    notesPapersLoadedRef.current = true;
-    void listAllLibraryPapers({ sortBy: 'updatedAt', sortDirection: 'desc' })
-      .then(setPapers)
-      .catch(() => {
-        notesPapersLoadedRef.current = false;
-        setPapers([]);
-      });
-  }, [workspaceActive]);
+  useEffect(() => {
+    const libraryEvents = [
+      NATIVE_PAPER_UPDATED_EVENT,
+      EXTERNAL_LIBRARY_WRITE,
+      LIBRARY_SETTINGS_UPDATED_EVENT,
+      'paperquay:native-summary-updated',
+    ];
+    const handleLibraryChange = () => {
+      notesPapersDirtyRef.current = true;
+      if (workspaceActive) {
+        void refreshPapers();
+      }
+    };
+
+    for (const eventName of libraryEvents) {
+      window.addEventListener(eventName, handleLibraryChange);
+    }
+    return () => {
+      for (const eventName of libraryEvents) {
+        window.removeEventListener(eventName, handleLibraryChange);
+      }
+    };
+  }, [refreshPapers, workspaceActive]);
 
   useEffect(() => {
     void loadNotes();
@@ -1244,6 +1297,14 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         handleDeletedNote(detail.noteId);
       }
 
+      // 自身工作区或同一 store 发起的变更已原地更新列表与标签，忽略回声避免重复全量拉取。
+      if (
+        detail.sourceId === NOTES_WORKSPACE_EDITOR_SOURCE_ID ||
+        useNotesStore.getState().isOwnNoteChange?.(detail)
+      ) {
+        return;
+      }
+
       window.setTimeout(() => {
         void loadNotes();
         void refreshTags();
@@ -1252,7 +1313,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
     window.addEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
     return () => window.removeEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
-  }, [handleDeletedNote, loadNotes, refreshFolders, refreshTags, updateNoteTabTitle]);
+  }, [handleDeletedNote, l, loadNotes, refreshFolders, refreshTags, updateNoteTabTitle]);
 
   // MCP/外部进程写入笔记：刷新列表，并按 noteId 逐个比较版本，只通知真正
   // 变化的笔记。旧实现把所有打开的标签一律标记为「外部更新」，会产生假冲突。
@@ -1292,8 +1353,8 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
       })();
     };
 
-    window.addEventListener(EXTERNAL_NOTES_WRITE_EVENT, handleExternalWrite);
-    return () => window.removeEventListener(EXTERNAL_NOTES_WRITE_EVENT, handleExternalWrite);
+    window.addEventListener(EXTERNAL_NOTES_WRITE, handleExternalWrite);
+    return () => window.removeEventListener(EXTERNAL_NOTES_WRITE, handleExternalWrite);
   }, [handleDeletedNote, loadNotes, refreshFolders, refreshTags]);
 
   const handleCreateNote = useCallback((targetFolderId: string | null = activeFolderId) => {
@@ -1311,7 +1372,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     }).then((note) => {
       openNoteTab(note.id, noteDisplayTitle(note.title, l));
     });
-  }, [activeFolderId, createWorkspaceNote, openNoteTab, tag]);
+  }, [activeFolderId, createWorkspaceNote, l, openNoteTab, tag]);
 
   const handleCreateNoteInCurrentFolder = useCallback(() => {
     handleCreateNote(activeFolderId);
@@ -1328,8 +1389,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData(NOTE_DRAG_MIME, note.id);
     event.dataTransfer.setData('text/plain', noteDisplayTitle(note.title, l));
-    setDraggingNoteId(note.id);
-  }, []);
+  }, [l]);
 
   const handleNoteDragEnd = useCallback(() => {
     setDraggingNoteId(null);
@@ -1449,6 +1509,35 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     setContextMenu({ kind: 'folder', x: event.clientX, y: event.clientY, folder });
   };
 
+  const confirmAndDeleteNote = useCallback(async (note: Note) => {
+    const title = noteDisplayTitle(note.title, l);
+    const confirmed = await confirmAction({
+      title: l(`删除笔记「${title}」`, `Delete note "${title}"`),
+      description: l(
+        '删除后该笔记将无法恢复，确定继续？',
+        'This note will be permanently deleted. Continue?',
+      ),
+      confirmLabel: l('删除笔记', 'Delete note'),
+      danger: true,
+    });
+    if (!confirmed) return;
+    await deleteWorkspaceNote(note.id);
+  }, [deleteWorkspaceNote, l]);
+
+  const handleSelectOutlineHeading = useCallback((heading: { index: number; level: number; text: string }) => {
+    setMainView('editor');
+    setPendingHeadingJump({
+      requestId: `outline-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+      ...heading,
+    });
+  }, []);
+
+  const folderPathById = useMemo(
+    () => new Map(folders.map((folder) => [folder.id, getFolderPath(folder, folders)])),
+    [folders],
+  );
+  const filterActive = Boolean(search.trim() || tag);
+
   const contextMenuEntries = useMemo<NotesContextMenuEntry[]>(() => {
     if (!contextMenu) return [];
 
@@ -1522,7 +1611,9 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           label: l('删除笔记', 'Delete note'),
           tone: 'danger',
           icon: <Trash2 className="h-4 w-4" strokeWidth={1.8} />,
-          onSelect: () => deleteWorkspaceNote(note.id),
+          onSelect: () => {
+            void confirmAndDeleteNote(note);
+          },
         },
       ];
     }
@@ -1590,9 +1681,9 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     ];
   }, [
     activeFolderId,
+    confirmAndDeleteNote,
     contextMenu,
     deleteFolder,
-    deleteWorkspaceNote,
     folders,
     l,
     handleCreateNote,
@@ -1672,9 +1763,36 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder={l('搜索', 'Search')}
+              aria-label={l('搜索笔记', 'Search notes')}
               className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-[var(--pq-text-faint)]"
             />
+            {search ? (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="shrink-0 text-[var(--pq-text-faint)] hover:text-[var(--pq-text)]"
+                title={l('清除搜索', 'Clear search')}
+                aria-label={l('清除搜索', 'Clear search')}
+              >
+                <X className="h-3 w-3" strokeWidth={1.8} />
+              </button>
+            ) : null}
           </label>
+
+          {tag ? (
+            <div className="mt-2 flex items-center gap-1.5" data-testid="active-tag-filter">
+              <button
+                type="button"
+                onClick={() => setTag(null)}
+                className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] px-2 py-0.5 text-xs font-medium text-[var(--pq-accent)] transition hover:bg-[var(--pq-active)]"
+                title={l(`清除标签筛选 #${tag}`, `Clear tag filter #${tag}`)}
+                aria-label={l(`清除标签筛选 #${tag}`, `Clear tag filter #${tag}`)}
+              >
+                <span className="truncate">#{tag}</span>
+                <X className="h-3 w-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
 
           {error ? (
             <div className="mt-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-error-bg)] bg-[var(--pq-error-bg)] px-2.5 py-1.5 text-xs text-[var(--pq-error)]">
@@ -1703,6 +1821,70 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
               <div className="h-7 animate-pulse rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)]" />
               <div className="h-7 animate-pulse rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)]" />
               <div className="h-7 animate-pulse rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)]" />
+            </div>
+          ) : filterActive ? (
+            <div className="space-y-2" data-testid="filtered-notes-list">
+              <div className="flex items-center justify-between gap-2 px-2">
+                <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--pq-text-faint)]">
+                  {l(`匹配结果 (${notes.length})`, `Matches (${notes.length})`)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setTag(null);
+                  }}
+                  className="text-[11px] text-[var(--pq-accent)] transition hover:underline"
+                >
+                  {l('清除筛选', 'Clear filters')}
+                </button>
+              </div>
+              {notes.length > 0 ? (
+                <div className="space-y-0.5">
+                  {notes.map((note) => {
+                    const folderLabel = note.folderId ? folderPathById.get(note.folderId) : null;
+                    const active = note.id === activeNote?.id;
+                    const dragging = draggingNoteId === note.id;
+                    return (
+                      <article
+                        key={note.id}
+                        draggable
+                        aria-grabbed={dragging}
+                        className={cn('group relative py-0.5 transition-opacity', dragging ? 'opacity-45' : '')}
+                        onDragStart={(event) => handleNoteDragStart(event, note)}
+                        onDragEnd={handleNoteDragEnd}
+                        onContextMenu={(event) => openNoteContextMenu(event, note)}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openNote(note.id)}
+                          className={cn(
+                            'relative flex w-full min-w-0 flex-col gap-0.5 rounded-[var(--pq-radius-sm)] px-2 py-1.5 text-left text-xs transition',
+                            active
+                              ? 'bg-[var(--pq-accent-bg)] text-[var(--pq-text)]'
+                              : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                          )}
+                        >
+                          {active ? <span className="absolute inset-y-1.5 left-0 w-0.5 rounded-full bg-[var(--pq-accent)]" /> : null}
+                          <span className="flex min-w-0 items-center gap-2">
+                            <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--pq-text-faint)]" strokeWidth={1.8} />
+                            <span className="truncate font-medium">
+                              {noteDisplayTitle(note.title, l)}
+                            </span>
+                          </span>
+                          {folderLabel ? (
+                            <span className="truncate pl-5 text-[11px] text-[var(--pq-text-faint)]">
+                              {folderLabel}
+                            </span>
+                          ) : null}
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <NotesEmptyState variant="list" />
+              )}
             </div>
           ) : (
             <div className="space-y-4">
@@ -1876,7 +2058,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         </div>
       </aside>
 
-      <main className="relative flex h-full min-w-0 flex-col overflow-hidden bg-[var(--pq-bg-primary)] p-3">
+      <div className="relative flex h-full min-w-0 flex-col overflow-hidden bg-[var(--pq-bg-primary)] p-3">
         {/* 入口放进文档流而非浮层：原先 absolute 定位会直接盖住笔记标题首行。 */}
         <div className="mb-2 flex shrink-0 items-center gap-2">
           <button
@@ -1934,6 +2116,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
                 return updated;
               }}
               editorSourceId={NOTES_WORKSPACE_EDITOR_SOURCE_ID}
+              pendingHeadingJump={pendingHeadingJump}
               onExternalUpdateChange={setNoteTabExternalUpdate}
               onOpenNote={openNote}
               onTagClick={setTag}
@@ -1944,7 +2127,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
             <NotesEmptyState variant="editor" />
           )
         ) : null}
-      </main>
+      </div>
 
       {rightPanelOpen ? (
         <NotesRightPanel
@@ -1952,6 +2135,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
           papers={papers}
           onOpenNote={openNote}
           onOpenPaper={handleOpenPaper}
+          onSelectHeading={handleSelectOutlineHeading}
           onClose={() => setRightPanelOpen(false)}
         />
       ) : null}

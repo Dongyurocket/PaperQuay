@@ -187,6 +187,7 @@ export function useImportFlow({
       importDrafts,
       l,
       selectedCategoryId,
+      setStatusMessage,
       showDemoLockedMessage,
     ],
   );
@@ -429,6 +430,9 @@ export function useImportFlow({
     }
   };
 
+  const handleImportZoteroLibraryRef = useRef(handleImportZoteroLibrary);
+  handleImportZoteroLibraryRef.current = handleImportZoteroLibrary;
+
   useEffect(() => {
     const handleLibrarySettingsUpdated = (event: Event) => {
       const detail = (event as CustomEvent<LibrarySettingsUpdatedEventDetail>).detail;
@@ -443,7 +447,7 @@ export function useImportFlow({
     const handleZoteroImportRequest = (event: Event) => {
       const detail = (event as CustomEvent<ZoteroImportRequestEventDetail>).detail;
 
-      void handleImportZoteroLibrary(detail?.dataDir);
+      void handleImportZoteroLibraryRef.current(detail?.dataDir);
     };
 
     window.addEventListener(LIBRARY_SETTINGS_UPDATED_EVENT, handleLibrarySettingsUpdated);
@@ -453,7 +457,7 @@ export function useImportFlow({
       window.removeEventListener(LIBRARY_SETTINGS_UPDATED_EVENT, handleLibrarySettingsUpdated);
       window.removeEventListener(ZOTERO_IMPORT_REQUEST_EVENT, handleZoteroImportRequest);
     };
-  }, [handleImportZoteroLibrary]);
+  }, [setSettings]);
 
   const handleImportPdfs = async () => {
     if (demoMode) {
@@ -577,7 +581,16 @@ export function useImportFlow({
         setMetadataWorking(false);
       }
     },
-    [demoMode, importDrafts, l, resolveLlmMetadataFallback, showDemoLockedMessage],
+    [
+      demoMode,
+      importDrafts,
+      l,
+      resolveLlmMetadataFallback,
+      setError,
+      setMetadataWorking,
+      setStatusMessage,
+      showDemoLockedMessage,
+    ],
   );
 
   useEffect(() => {

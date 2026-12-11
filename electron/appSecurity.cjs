@@ -126,6 +126,7 @@ function isPermissionAllowed(permission) {
   return ALLOWED_PERMISSIONS.has(String(permission ?? ''));
 }
 
+/** @param {{ isTrustedWebContents?: (webContents: any) => boolean; log?: (...args: any[]) => void }} [options] */
 function createPermissionHandlers({ isTrustedWebContents, log = console.warn } = {}) {
   function isTrusted(webContents) {
     try {

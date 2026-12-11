@@ -40,6 +40,7 @@ function describeStartupFailure(error) {
   ].join('\n');
 }
 
+/** @param {{ dialog?: any; app?: any; cleanup?: () => void; log?: (...args: any[]) => void }} [options] */
 function createStartupFailureHandler({
   dialog,
   app,
@@ -118,6 +119,7 @@ function describeRendererFailure(kind, details = {}) {
   }
 }
 
+/** @param {{ log?: (...args: any[]) => void; showErrorBox?: (title: string, content: string) => void; showRecoveryDialog?: (details: any) => Promise<string>; cleanup?: () => void; exit?: (code?: number) => void; reload?: () => void }} [options] */
 function createRendererFailureController({
   log = console.error,
   showErrorBox,

@@ -8,6 +8,7 @@ const { createFileCommands } = require('./backend/fileCommands.cjs');
 const { createIntegrationCommands } = require('./backend/integrationCommands.cjs');
 const { createKnowledgeGraphCommands } = require('./backend/knowledgeGraphCommands.cjs');
 const { createGraphSnapshotCache, wrapGraphInvalidatingCommands } = require('./backend/graphSnapshotCache.cjs');
+const { invalidateAttachmentAvailability } = require('./backend/libraryAttachmentAvailability.cjs');
 const { createLibraryCommands } = require('./backend/libraryCommands.cjs');
 const { createMcpClientConfigCommands } = require('./backend/mcpClientConfig.cjs');
 const { createMineruCacheCommands } = require('./backend/mineruCacheCommands.cjs');
@@ -70,7 +71,33 @@ function createUnavailableRagStore(error) {
   return {
     available: false,
     initializationError: message,
+    appendAgentRunEvent: fail,
+    clearAgentHistory() {
+      return { runs: 0, events: 0 };
+    },
     close() {},
+    commitStagedRebuild: fail,
+    compactStorage: fail,
+    createAgentRun: fail,
+    discardStagedRebuild: fail,
+    failStagedRebuild: fail,
+    finalizeDocumentIndex: fail,
+    finishAgentRun: fail,
+    getAgentRun: fail,
+    getAgentRunEvents: fail,
+    getChunkContext: fail,
+    getDocumentIndexStatus: fail,
+    indexDocument: fail,
+    isFtsAvailable() {
+      return false;
+    },
+    listAgentRunUsageBySession: fail,
+    listDocumentSimilarities() {
+      return [];
+    },
+    listIndexStatuses: fail,
+    listIndexedChunkIds: fail,
+    listInterruptedAgentRuns: fail,
     migrateFromLibraryRagIndexes(legacyRagIndexes = {}) {
       return {
         migratedCount: 0,
@@ -78,31 +105,43 @@ function createUnavailableRagStore(error) {
         errors: Object.keys(legacyRagIndexes).map((key) => ({ key, error: message })),
       };
     },
-    indexDocument: fail,
-    reportFailure: fail,
-    getDocumentIndexStatus: fail,
-    listIndexStatuses: fail,
     prepareStagedRebuild: fail,
-    stageReusedChunks: fail,
-    stageEmbeddedChunks: fail,
-    commitStagedRebuild: fail,
-    failStagedRebuild: fail,
-    discardStagedRebuild: fail,
-    stampIndexExtractorVersion: fail,
-    storageStats: fail,
-    compactStorage: fail,
-    retrieveDocumentChunks: fail,
-    getChunkContext: fail,
-    createAgentRun: fail,
-    appendAgentRunEvent: fail,
-    finishAgentRun: fail,
-    getAgentRun: fail,
-    getAgentRunEvents: fail,
-    listInterruptedAgentRuns: fail,
-    listAgentRunUsageBySession: fail,
-    snapshotTo: fail,
-    replaceWithSnapshot: fail,
+    readDocumentPages(request) {
+      const pageStart = Number.isInteger(request?.pageStart) ? request.pageStart : 1;
+      const pageEnd = Number.isInteger(request?.pageEnd) ? request.pageEnd : pageStart;
+      return {
+        documentKey: typeof request?.documentKey === 'string' ? request.documentKey : '',
+        pageStart,
+        pageEnd,
+        slices: [],
+        truncated: false,
+        message: `Local RAG storage is unavailable: ${message}`,
+      };
+    },
     removeDocumentIndex: fail,
+    removeNoteIndex: fail,
+    replaceWithSnapshot: fail,
+    reportFailure: fail,
+    retrieveDocumentChunks: fail,
+    retrieveKeywordChunks(request) {
+      return request?.includeDiagnostics === true
+        ? { results: [], ftsStatus: 'unavailable', ftsHitCount: 0 }
+        : [];
+    },
+    retrieveNoteVectors() {
+      return [];
+    },
+    snapshotTo: fail,
+    stageEmbeddedChunks: fail,
+    stageReusedChunks: fail,
+    stampIndexExtractorVersion: fail,
+    stepVectorBackfill() {
+      return { done: true, processed: 0 };
+    },
+    storageStats: fail,
+    vectorBackfillStatus() {
+      return { done: false, cursor: '' };
+    },
   };
 }
 
@@ -243,6 +282,7 @@ function createBackend({ app }) {
     return closePromise;
   }
 
+  /** @type {Record<string, any>} */
   const commands = {
     ...fileCommands,
     ...createAppSettingsCommands(context),
@@ -287,6 +327,16 @@ function createBackend({ app }) {
     approveReadPath(filePath) {
       pathPolicy.approveReadPath(filePath);
     },
+    approveReadPaths(filePaths) {
+      pathPolicy.approveReadPaths(filePaths);
+    },
+    handleExternalWrite(payload) {
+      const scope = payload?.scope;
+      graphSnapshotCache.invalidate();
+      if (!scope || scope === 'library') {
+        invalidateAttachmentAvailability();
+      }
+    },
     close: closeBackend,
     /**
      * Quit path: stop accepting note work, wait (bounded) for the queue to drain,
@@ -313,4 +363,4 @@ function createBackend({ app }) {
   };
 }
 
-module.exports = { createBackend, createCommandInvoker };
+module.exports = { createBackend, createCommandInvoker, createUnavailableRagStore };

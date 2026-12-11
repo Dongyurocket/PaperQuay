@@ -8,6 +8,7 @@ import {
   buildReaderQaStreamKey,
   buildStreamedQaSession,
   createBoundedStringCache,
+  mergeReaderQaStreamMeta,
   resolveReaderQaStreamAbortCleanup,
   type ReaderQaStreamScheduler,
 } from '../src/features/reader/readerAssistantSidebarProps.ts';
@@ -190,7 +191,7 @@ test('bounded string cache evicts least-recently-used entries and respects chara
 
 test('useReaderQa keeps deltas out of qaSessions and commits once at the end', () => {
   const hookSource = readFileSync(
-    path.join(process.cwd(), 'src/features/reader/hooks/useReaderQa.ts'),
+    path.join(process.cwd(), 'src/features/reader/hooks/useQaStreaming.ts'),
     'utf8',
   );
   const deltaStart = hookSource.indexOf('const updateStreamingAnswer');
@@ -204,17 +205,89 @@ test('useReaderQa keeps deltas out of qaSessions and commits once at the end', (
   assert.match(hookSource, /readerQaStreamStore\.finish\(/);
   assert.match(hookSource, /buildStreamedQaSession\(/, 'final answer is committed through the helper');
 
-  const chatSource = readFileSync(
-    path.join(process.cwd(), 'src/features/reader/assistantSidebarChat.tsx'),
+  const chatRowSource = readFileSync(
+    path.join(process.cwd(), 'src/features/reader/chat/ChatMessageRow.tsx'),
     'utf8',
   );
-  assert.match(chatSource, /useSyncExternalStore/, 'the streaming bubble subscribes to its own slice');
-  assert.match(chatSource, /memo\(/, 'history rows are memoized');
-  assert.match(chatSource, /cacheNormalization=\{!isStreaming\}/, 'streaming content bypasses the markdown cache');
+  assert.match(chatRowSource, /useSyncExternalStore/, 'the streaming bubble subscribes to its own slice');
+  assert.match(chatRowSource, /memo\(/, 'history rows are memoized');
+  assert.match(chatRowSource, /cacheNormalization=\{!isStreaming\}/, 'streaming content bypasses the markdown cache');
 
   const primitivesSource = readFileSync(
     path.join(process.cwd(), 'src/features/reader/assistantSidebarPrimitives.tsx'),
     'utf8',
   );
   assert.match(primitivesSource, /readerMarkdownNormalizationCache/);
+});
+
+test('B2: mergeReaderQaStreamMeta merges all retrieval fields and ReaderQaStreamStore isolates retrieval updates per message', () => {
+  const { scheduler, flush } = manualScheduler();
+  const store = new ReaderQaStreamStore({ scheduler, now: () => 100 });
+
+  const merged = mergeReaderQaStreamMeta(
+    { modelId: 'm1', retrievalRound: 1, retrievalMaxRounds: 4 },
+    {
+      retrievalRound: 2,
+      retrievalSteps: [{ id: 'tc-1', round: 1, tool: 'search_evidence', status: 'done', summary: 'ok', hitCount: 3, newCitationIds: ['S1'], durationMs: 40 }],
+      retrievalDraftNotes: [{ round: 1, text: 'draft 1' }],
+    },
+  );
+  assert.equal(merged.modelId, 'm1');
+  assert.equal(merged.retrievalRound, 2);
+  assert.equal(merged.retrievalMaxRounds, 4);
+  assert.equal(merged.retrievalSteps?.length, 1);
+  assert.equal(merged.retrievalDraftNotes?.length, 1);
+
+  let activeRowNotifications = 0;
+  let historyRowNotifications = 0;
+  let otherSessionNotifications = 0;
+  store.subscribe('s-1', 'm-active', () => { activeRowNotifications += 1; });
+  store.subscribe('s-1', 'm-history', () => { historyRowNotifications += 1; });
+  store.subscribe('s-2', 'm-active', () => { otherSessionNotifications += 1; });
+
+  store.start('s-1', 'm-active', { modelId: 'm1' });
+  store.updateMeta('s-1', 'm-active', {
+    retrievalRound: 1,
+    retrievalMaxRounds: 4,
+    retrievalSteps: [{ id: 'tc-1', round: 1, tool: 'search_evidence', status: 'running', summary: 'searching', hitCount: 0, newCitationIds: [], durationMs: 0 }],
+  });
+  flush();
+
+  assert.equal(activeRowNotifications, 1);
+  assert.equal(historyRowNotifications, 0, 'historical row in same session must receive 0 re-renders');
+  assert.equal(otherSessionNotifications, 0, 'other session must receive 0 cross-talk');
+  assert.equal(store.getSnapshot('s-1', 'm-active')?.meta.retrievalRound, 1);
+  assert.equal(store.getSnapshot('s-1', 'm-history'), null);
+  assert.equal(store.getSnapshot('s-2', 'm-active'), null);
+
+  // draft_text_to_step clears streamed text while preserving draft notes in meta.
+  store.update('s-1', 'm-active', 'round 1 draft text');
+  store.update('s-1', 'm-active', '', {
+    retrievalDraftNotes: [{ round: 1, text: 'round 1 draft text' }],
+  });
+  flush();
+  assert.equal(store.getSnapshot('s-1', 'm-active')?.text, '');
+  assert.equal(store.getSnapshot('s-1', 'm-active')?.meta.retrievalDraftNotes?.[0]?.text, 'round 1 draft text');
+});
+
+test('B2: qa.ts clears answer buffer on draft_text_to_step and assistantSidebarChat keeps ChatMessageRow isolated', () => {
+  const qaSource = readFileSync(path.join(process.cwd(), 'src/services/qa.ts'), 'utf8');
+  assert.match(qaSource, /if \(payload\.kind === 'draft_text_to_step'\)\s*\{\s*answer = '';/);
+
+  const traceSource = readFileSync(
+    path.join(process.cwd(), 'src/features/reader/chat/RetrievalTraceBlock.tsx'),
+    'utf8',
+  );
+  assert.match(traceSource, /trace\?\.roundNotes\?\.map\(/, 'roundNotes must use safe optional chaining');
+  const chatSource = readFileSync(
+    path.join(process.cwd(), 'src/features/reader/assistantSidebarChat.tsx'),
+    'utf8',
+  );
+  const rowRenderStart = chatSource.indexOf('{messages.map((message) => (');
+  const rowRenderEnd = chatSource.indexOf('))}', rowRenderStart);
+  assert.ok(rowRenderStart > 0 && rowRenderEnd > rowRenderStart);
+  const rowJsx = chatSource.slice(rowRenderStart, rowRenderEnd);
+  assert.doesNotMatch(rowJsx, /retrievalRound=/, 'ChatMessageRow must not receive tab-global retrievalRound prop');
+  assert.doesNotMatch(rowJsx, /retrievalSteps=/, 'ChatMessageRow must not receive tab-global retrievalSteps prop');
+  assert.doesNotMatch(rowJsx, /retrievalTrace=/, 'ChatMessageRow must not receive tab-global retrievalTrace prop');
 });

@@ -1,9 +1,28 @@
+const path = require('node:path');
+
 const UPDATE_REPOSITORY = {
   owner: 'Dongyurocket',
   repo: 'PaperQuay',
 };
 const UPDATE_CHANNEL = 'stable';
 const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${UPDATE_REPOSITORY.owner}/${UPDATE_REPOSITORY.repo}/releases/latest`;
+const RELEASE_CHECK_MAX_BYTES = 2 * 1024 * 1024;
+
+/**
+ * @returns {{
+ *   DEFAULT_JSON_MAX_BYTES: number,
+ *   DEFAULT_JSON_TIMEOUT_MS: number,
+ *   fetchJsonLimited: (
+ *     url: string,
+ *     label: string,
+ *     options?: { headers?: Record<string, string>, timeoutMs?: number, maxBytes?: number, signal?: AbortSignal },
+ *   ) => Promise<any>,
+ *   resolveLimit: (value: unknown, fallback: number) => number,
+ * }}
+ */
+function loadHttpIO() {
+  return require(path.join(__dirname, 'httpIO.cjs'));
+}
 
 function cleanVersion(value) {
   const text = String(value ?? '').trim().replace(/^app-v/i, '').replace(/^v/i, '');
@@ -105,20 +124,27 @@ function normalizeRelease(release) {
   };
 }
 
-async function fetchLatestRelease() {
-  const response = await fetch(LATEST_RELEASE_API_URL, {
+/**
+ * @param {{ timeoutMs?: number, maxBytes?: number, signal?: AbortSignal }} [options]
+ */
+async function fetchLatestRelease(options = {}) {
+  const {
+    DEFAULT_JSON_MAX_BYTES,
+    DEFAULT_JSON_TIMEOUT_MS,
+    fetchJsonLimited,
+    resolveLimit,
+  } = loadHttpIO();
+  const data = await fetchJsonLimited(LATEST_RELEASE_API_URL, 'GitHub release check', {
     headers: {
       Accept: 'application/vnd.github+json',
       'User-Agent': 'PaperQuay-Updater',
     },
+    timeoutMs: resolveLimit(options?.timeoutMs, DEFAULT_JSON_TIMEOUT_MS),
+    maxBytes: resolveLimit(options?.maxBytes, Math.min(RELEASE_CHECK_MAX_BYTES, DEFAULT_JSON_MAX_BYTES)),
+    signal: options?.signal,
   });
 
-  if (!response.ok) {
-    const text = await response.text().catch(() => '');
-    throw new Error(`GitHub release check failed: HTTP ${response.status}${text ? ` ${text}` : ''}`);
-  }
-
-  const release = normalizeRelease(await response.json());
+  const release = normalizeRelease(data);
   if (!release) {
     throw new Error('GitHub latest release did not include a valid PaperQuay version.');
   }
@@ -312,5 +338,6 @@ module.exports = {
   cleanVersion,
   compareVersions,
   createUpdateCommands,
+  fetchLatestRelease,
   getAutoUpdateSupport,
 };

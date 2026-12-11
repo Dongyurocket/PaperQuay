@@ -14,12 +14,29 @@ const HOOKS = [
   'useReaderNotes.ts',
   'useReaderAnnotations.ts',
   'useReaderQa.ts',
+  'useQaSessions.ts',
+  'useQaStreaming.ts',
+  'useQaCitations.ts',
+  'qaHookHelpers.ts',
+];
+
+const QA_SPLIT_FILES = [
+  'src/features/reader/hooks/useReaderQa.ts',
+  'src/features/reader/hooks/useQaSessions.ts',
+  'src/features/reader/hooks/useQaStreaming.ts',
+  'src/features/reader/hooks/useQaCitations.ts',
+  'src/features/reader/hooks/qaHookHelpers.ts',
 ];
 
 test('DocumentReaderTab is a thin composition shell over the reader hooks', () => {
   for (const hook of HOOKS) {
     const relativePath = `src/features/reader/hooks/${hook}`;
     assert.equal(existsSync(path.join(root, relativePath)), true, `${relativePath} must exist`);
+  }
+
+  for (const qaFile of QA_SPLIT_FILES) {
+    const count = lineCount(qaFile);
+    assert.ok(count <= 800, `${qaFile} must stay at or below 800 lines (got ${count})`);
   }
 
   const tabPath = 'src/features/reader/DocumentReaderTab.tsx';
@@ -56,47 +73,61 @@ test('DocumentReaderTab is a thin composition shell over the reader hooks', () =
   }
 });
 
-test('explicit effect wrappers keep the original execution order', () => {
+test('domain hooks own inline useEffects with zero shell-forwarding wrappers or eslint-disable comments', () => {
   const tab = read('src/features/reader/DocumentReaderTab.tsx');
-  const order = [
-    81, 116, 117, 152, 162, 188, 196, 197, 236, 244, 245, 246, 247, 248, 249, 250,
-    251, 252, 253, 254, 255, 265, 266, 267, 268, 269, 270, 277,
+  assert.equal((tab.match(/\beffect_\d+\b/g) ?? []).length, 0, 'DocumentReaderTab must not forward effect_xxx wrappers');
+  assert.equal(/eslint-disable/.test(tab), false, 'DocumentReaderTab must not use eslint-disable');
+  // Only the inline locale/l ref-sync effect remains in the shell.
+  assert.equal((tab.match(/useEffect\(/g) ?? []).length, 1);
+
+  const hooksOwningEffects = [
+    'src/features/reader/hooks/useReaderDocument.ts',
+    'src/features/reader/hooks/useReaderSummary.ts',
+    'src/features/reader/hooks/useReaderNotes.ts',
+    'src/features/reader/hooks/useReaderAnnotations.ts',
+    'src/features/reader/hooks/useReaderQa.ts',
+    'src/features/reader/hooks/useQaSessions.ts',
+    'src/features/reader/hooks/useQaCitations.ts',
   ];
 
-  let lastIndex = -1;
-  for (const effectId of order) {
-    const index = tab.indexOf(`effect_${effectId}`);
-    assert.ok(index > lastIndex, `effect_${effectId} must stay in its original order`);
-    lastIndex = index;
+  for (const hookPath of hooksOwningEffects) {
+    const source = read(hookPath);
+    assert.equal((source.match(/\beffect_\d+\b/g) ?? []).length, 0, `${hookPath} must not export effect_xxx wrappers`);
+    assert.match(source, /useEffect\(\s*\(\)\s*=>/, `${hookPath} must own inline useEffect calls`);
+    assert.equal(/eslint-disable/.test(source), false, `${hookPath} must not use eslint-disable`);
   }
 
-  // 28 extracted effects plus the locale ref-sync effect that never moved.
-  assert.equal((tab.match(/useEffect\(/g) ?? []).length, 29);
+  for (const hook of HOOKS) {
+    const source = read(`src/features/reader/hooks/${hook}`);
+    assert.equal(/eslint-disable/.test(source), false, `${hook} must not use eslint-disable`);
+  }
 });
 
 test('reader QA routes selected and library scopes through resolveScopedLocalRag', () => {
-  const qa = read('src/features/reader/hooks/useReaderQa.ts');
+  const qaStreaming = read('src/features/reader/hooks/useQaStreaming.ts');
 
-  assert.match(qa, /resolveScopedLocalRag/);
-  assert.match(qa, /loadScopedRagDocuments/);
-  assert.match(qa, /buildScopedRagLibraryItems/);
-  assert.match(qa, /describeScopedRagFailure/);
+  assert.match(qaStreaming, /resolveScopedLocalRag/);
+  assert.match(qaStreaming, /loadScopedRagDocuments/);
+  assert.match(qaStreaming, /buildScopedRagLibraryItems/);
+  assert.match(qaStreaming, /describeScopedRagFailure/);
 
-  const start = qa.indexOf('const resolveQaRequest');
-  const end = qa.indexOf('const handleOpenFloatingAssistant', start);
+  const start = qaStreaming.indexOf('const resolveQaRequest');
+  const end = qaStreaming.indexOf('const submitQaTurn', start);
   assert.notEqual(start, -1, 'resolveQaRequest must exist');
-  assert.notEqual(end, -1, 'resolveQaRequest must stay before the floating assistant handler');
+  assert.notEqual(end, -1, 'resolveQaRequest must stay before submitQaTurn');
 
-  const resolver = qa.slice(start, end);
+  const resolver = qaStreaming.slice(start, end);
   assert.match(resolver, /resolveScopedLocalRag\(/);
   assert.match(resolver, /qaScopePaperIds/);
 
-  const depsStart = resolver.lastIndexOf('}, [');
-  const depsEnd = resolver.indexOf(']);', depsStart);
+  const depsStart = resolver.lastIndexOf('},');
+  const depsArrayStart = resolver.indexOf('[', depsStart);
+  const depsEnd = resolver.indexOf('],', depsArrayStart);
   assert.notEqual(depsStart, -1, 'resolveQaRequest must declare a dependency array');
+  assert.notEqual(depsArrayStart, -1, 'resolveQaRequest dependency array must open');
   assert.notEqual(depsEnd, -1, 'resolveQaRequest dependency array must close');
 
-  const deps = resolver.slice(depsStart, depsEnd);
+  const deps = resolver.slice(depsArrayStart, depsEnd);
   assert.match(deps, /qaScopeMode/, 'qaScopeMode must invalidate the resolver when the scope changes');
   assert.match(deps, /qaScopePaperIds/, 'qaScopePaperIds must invalidate the resolver when the selection changes');
   assert.match(deps, /libraryStorageDir/);
@@ -110,6 +141,9 @@ test('reader hooks are acyclic: later domains may consume earlier APIs only', ()
   const notes = read('src/features/reader/hooks/useReaderNotes.ts');
   const annotations = read('src/features/reader/hooks/useReaderAnnotations.ts');
   const qa = read('src/features/reader/hooks/useReaderQa.ts');
+  const qaSessions = read('src/features/reader/hooks/useQaSessions.ts');
+  const qaCitations = read('src/features/reader/hooks/useQaCitations.ts');
+  const qaStreaming = read('src/features/reader/hooks/useQaStreaming.ts');
 
   assert.match(document, /from '\.\/readerTabContext'/);
   assert.match(summary, /documentApi: ReaderDocumentApi/);
@@ -117,6 +151,9 @@ test('reader hooks are acyclic: later domains may consume earlier APIs only', ()
   assert.match(annotations, /notesApi: ReaderNotesApi/);
   assert.match(qa, /notesApi: ReaderNotesApi/);
   assert.match(qa, /annotationsApi: ReaderAnnotationsApi/);
+  assert.match(qa, /useQaSessions\(state\)/);
+  assert.match(qa, /useQaCitations\(state, documentApi\)/);
+  assert.match(qa, /useQaStreaming\(state, documentApi, summaryApi, sessionsApi\)/);
 
   assert.equal(/ReaderNotesApi/.test(document), false);
   assert.equal(/ReaderAnnotationsApi/.test(document), false);
@@ -124,4 +161,7 @@ test('reader hooks are acyclic: later domains may consume earlier APIs only', ()
   assert.equal(/ReaderAnnotationsApi/.test(summary), false);
   assert.equal(/ReaderQaApi/.test(notes), false);
   assert.equal(/ReaderQaApi/.test(annotations), false);
+  assert.equal(/\buseReaderQa\b/.test(qaSessions), false);
+  assert.equal(/\buseReaderQa\b/.test(qaCitations), false);
+  assert.equal(/\buseReaderQa\b/.test(qaStreaming), false);
 });

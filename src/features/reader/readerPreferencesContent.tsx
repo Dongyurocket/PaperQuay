@@ -124,9 +124,11 @@ interface ReaderPreferencesContentProps
     | 'ragIndexPaused'
     | 'ragIndexProgress'
     | 'ragIndexRunning'
+    | 'ragCheckingParseUpdated'
     | 'ragStorageStats'
     | 'ragCompacting'
     | 'onBatchRagIndex'
+    | 'onCheckParseUpdatedRagIndexes'
     | 'onToggleRagIndexPause'
     | 'onCancelRagIndex'
     | 'onCompactRagStorage'
@@ -370,9 +372,11 @@ export function ReaderPreferencesContent({
   ragIndexPaused = false,
   ragIndexProgress,
   ragIndexRunning = false,
+  ragCheckingParseUpdated = false,
   ragStorageStats,
   ragCompacting = false,
   onBatchRagIndex,
+  onCheckParseUpdatedRagIndexes,
   onToggleRagIndexPause,
   onCancelRagIndex,
   onCompactRagStorage,
@@ -2235,6 +2239,26 @@ export function ReaderPreferencesContent({
                         className="inline-flex items-center justify-center rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--pq-warning)] transition hover:border-[var(--pq-warning)] disabled:opacity-55"
                       >
                         {l('更新过期索引', 'Update Outdated Indexes')}
+                      </button>
+                    ) : null}
+                    {onCheckParseUpdatedRagIndexes && !ragIndexRunning ? (
+                      <button
+                        type="button"
+                        onClick={onCheckParseUpdatedRagIndexes}
+                        disabled={
+                          !ragIndexAvailable
+                          || ragCheckingParseUpdated
+                          || (ragIndexOverview ? (ragIndexOverview.ready + ragIndexOverview.stale) === 0 : false)
+                        }
+                        className="pq-button px-3.5 py-2 text-xs"
+                        title={l(
+                          '仅在本地比对已就绪文献的 PDF.js 修复、清洗结果与手工编辑，确认后再仅对受影响文献调用 Embedding 刷新。',
+                          'Compare ready papers locally against PDF.js repairs, cleaned text, and manual edits before confirming any embedding refresh.',
+                        )}
+                      >
+                        {ragCheckingParseUpdated
+                          ? l('检查中...', 'Checking...')
+                          : l('检查受解析更新影响的索引', 'Check Parse-Updated Indexes')}
                       </button>
                     ) : null}
                     {ragIndexOverview && ragIndexOverview.failed > 0 && !ragIndexRunning ? (

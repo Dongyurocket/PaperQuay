@@ -108,3 +108,49 @@ test('the dialog focus trap skips tabindex=-1 elements and wraps in both directi
     container.remove();
   }
 });
+
+test('E8: Dialog skips non-button tabindex=-1 and visually hidden controls for initial focus and Tab wrap', async () => {
+  const container = dom.window.document.createElement('div');
+  dom.window.document.body.append(container);
+  const root = createRoot(container);
+
+  try {
+    await act(async () => root.render(React.createElement(
+      Dialog,
+      { open: true, onClose: () => {}, labelledBy: 'hidden-title' },
+      React.createElement('div', null,
+        React.createElement('h2', { id: 'hidden-title' }, 'Hidden focus filtering'),
+        React.createElement('a', { id: 'skip-link', href: '#x', tabIndex: -1 }, 'Skipped link'),
+        React.createElement('input', { id: 'skip-input', tabIndex: -1, defaultValue: 'skip' }),
+        React.createElement('button', { id: 'hidden-attr', type: 'button', hidden: true }, 'Hidden attr'),
+        React.createElement('button', { id: 'display-none', type: 'button', style: { display: 'none' } }, 'Display none'),
+        React.createElement('button', { id: 'visibility-hidden', type: 'button', style: { visibility: 'hidden' } }, 'Visibility hidden'),
+        React.createElement('div', { 'aria-hidden': 'true' },
+          React.createElement('button', { id: 'aria-hidden-child', type: 'button' }, 'Aria hidden child'),
+        ),
+        React.createElement('button', { id: 'visible-first', type: 'button' }, 'Visible first'),
+        React.createElement('select', { id: 'skip-select', tabIndex: -1 }, React.createElement('option', null, 'A')),
+        React.createElement('textarea', { id: 'skip-textarea', tabIndex: -1 }),
+        React.createElement('button', { id: 'visible-last', type: 'button' }, 'Visible last'),
+      ),
+    )));
+
+    await waitFor(
+      () => dom.window.document.activeElement?.id === 'visible-first',
+      'initial focus to skip hidden and tabindex=-1 controls',
+    );
+
+    const byId = (id) => dom.window.document.getElementById(id);
+    assert.equal(dom.window.document.activeElement, byId('visible-first'));
+
+    byId('visible-last').focus();
+    pressTab(false);
+    assert.equal(dom.window.document.activeElement, byId('visible-first'), 'Tab wraps directly to visible-first');
+
+    pressTab(true);
+    assert.equal(dom.window.document.activeElement, byId('visible-last'), 'Shift+Tab wraps directly to visible-last');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});

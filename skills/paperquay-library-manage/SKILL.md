@@ -47,9 +47,9 @@ description: PaperQuay 文库写入与分类管理。用于导入本地 PDF、�
 
 ## 翻译版 PDF
 
-- 附加或移除前先读 `get_paper_details` 拿到 `updatedAt`；`attachments` 中 `kind: "translated-pdf"` 是该文献唯一的翻译版。
-- `attach_translated_pdf` 会替换已有翻译版；应用运行时需传 `expectedUpdatedAt`；页数与原版不同时返回 `pageCountMismatch`，只警告、不拒绝附加，要告知用户。
-- `remove_translated_pdf` 在应用运行时同样需传 `expectedUpdatedAt`；默认 `deleteFile: true` 删除库内副本。
+- 附加或移除前先读 `get_paper_details` 拿到 `updatedAt`；`attachments` 中 `kind: "translated-pdf"` 支持多语种/多版本共存，每条附带 `id` 与 `language`（BCP 47 标签）。
+- `attach_translated_pdf` 追加一条译版附件（支持可选 `language` 参数；重复内容哈希会返回 `duplicate: true` 且不重复拷贝，`replaced` 恒为 `false`）；应用运行时需传 `expectedUpdatedAt`；页数与原版不同时返回 `pageCountMismatch`，只警告、不拒绝附加，要告知用户。
+- `remove_translated_pdf` 支持可选 `attachmentId` 指定要移除的译版（省略时默认移除最新一条）；应用运行时同样需传 `expectedUpdatedAt`；默认 `deleteFile: true` 删除库内受管且未被共用的副本并如实返回 `deletedFile`。
 
 ## 护栏
 

@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
-const initSqlJs = require('sql.js');
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const {
   listLocalCollections,
@@ -22,12 +21,9 @@ function prefsString(value: string): string {
 
 async function createZoteroFixture(count: number) {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-zotero-test-'));
-  const SQL = await initSqlJs({
-    locateFile: () => require.resolve('sql.js/dist/sql-wasm.wasm'),
-  });
-  const db = new SQL.Database();
+  const db = new DatabaseSync(path.join(dataDir, 'zotero.sqlite'));
 
-  db.run(`
+  db.exec(`
     create table itemAttachments (itemID integer, parentItemID integer, contentType text, path text);
     create table items (itemID integer primary key, key text, itemTypeID integer, dateModified text);
     create table itemTypes (itemTypeID integer primary key, typeName text);
@@ -40,9 +36,9 @@ async function createZoteroFixture(count: number) {
     create table collectionItems (collectionID integer, itemID integer);
     create table deletedItems (itemID integer primary key, dateDeleted text);
   `);
-  db.run("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
-  db.run("insert into fields values (1, 'title'), (2, 'date')");
-  db.run("insert into collections values (10, 'COLL', 'Collection', null)");
+  db.exec("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
+  db.exec("insert into fields values (1, 'title'), (2, 'date')");
+  db.exec("insert into collections values (10, 'COLL', 'Collection', null)");
 
   for (let index = 1; index <= count; index += 1) {
     const parentId = index;
@@ -55,16 +51,15 @@ async function createZoteroFixture(count: number) {
     mkdirSync(storageDir, { recursive: true });
     writeFileSync(path.join(storageDir, filename), '%PDF-1.7\n');
 
-    db.run(`insert into items values (${parentId}, '${parentKey}', 1, '2026-01-01')`);
-    db.run(`insert into items values (${attachmentId}, '${attachmentKey}', 2, '2026-01-01')`);
-    db.run(`insert into itemAttachments values (${attachmentId}, ${parentId}, 'application/pdf', 'storage:${filename}')`);
-    db.run(`insert into collectionItems values (10, ${parentId})`);
-    db.run(`insert into itemDataValues values (${index}, 'Paper ${index}')`);
-    db.run(`insert into itemData values (${parentId}, 1, ${index})`);
+    db.exec(`insert into items values (${parentId}, '${parentKey}', 1, '2026-01-01')`);
+    db.exec(`insert into items values (${attachmentId}, '${attachmentKey}', 2, '2026-01-01')`);
+    db.exec(`insert into itemAttachments values (${attachmentId}, ${parentId}, 'application/pdf', 'storage:${filename}')`);
+    db.exec(`insert into collectionItems values (10, ${parentId})`);
+    db.exec(`insert into itemDataValues values (${index}, 'Paper ${index}')`);
+    db.exec(`insert into itemData values (${parentId}, 1, ${index})`);
   }
 
-  db.run("insert into deletedItems values (1001, '2026-01-02')");
-  writeFileSync(path.join(dataDir, 'zotero.sqlite'), Buffer.from(db.export()));
+  db.exec("insert into deletedItems values (1001, '2026-01-02')");
   db.close();
 
   return dataDir;
@@ -74,10 +69,7 @@ async function createLinkedAttachmentFixture() {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-zotero-test-'));
   const linkedBaseDir = mkdtempSync(path.join(tmpdir(), 'paperquay-zotero-linked-'));
   const linkedPdfPath = path.join(linkedBaseDir, 'nested', 'linked.pdf');
-  const SQL = await initSqlJs({
-    locateFile: () => require.resolve('sql.js/dist/sql-wasm.wasm'),
-  });
-  const db = new SQL.Database();
+  const db = new DatabaseSync(path.join(dataDir, 'zotero.sqlite'));
 
   mkdirSync(path.dirname(linkedPdfPath), { recursive: true });
   writeFileSync(linkedPdfPath, '%PDF-1.7\n');
@@ -86,7 +78,7 @@ async function createLinkedAttachmentFixture() {
     `user_pref("extensions.zotero.baseAttachmentPath", "${prefsString(linkedBaseDir)}");\n`,
   );
 
-  db.run(`
+  db.exec(`
     create table itemAttachments (itemID integer, parentItemID integer, contentType text, path text);
     create table items (itemID integer primary key, key text, itemTypeID integer, dateModified text);
     create table itemTypes (itemTypeID integer primary key, typeName text);
@@ -99,20 +91,19 @@ async function createLinkedAttachmentFixture() {
     create table collectionItems (collectionID integer, itemID integer);
     create table deletedItems (itemID integer primary key, dateDeleted text);
   `);
-  db.run("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
-  db.run("insert into fields values (1, 'title'), (2, 'date')");
-  db.run("insert into collections values (10, 'COLL', 'Collection', null)");
-  db.run('insert into items values (?, ?, 1, ?)', [1, 'PARENT_LINKED', '2026-01-01']);
-  db.run('insert into items values (?, ?, 2, ?)', [2, 'ATT_LINKED', '2026-01-01']);
-  db.run('insert into itemAttachments values (?, ?, ?, ?)', [
+  db.exec("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
+  db.exec("insert into fields values (1, 'title'), (2, 'date')");
+  db.exec("insert into collections values (10, 'COLL', 'Collection', null)");
+  db.prepare('insert into items values (?, ?, 1, ?)').run(1, 'PARENT_LINKED', '2026-01-01');
+  db.prepare('insert into items values (?, ?, 2, ?)').run(2, 'ATT_LINKED', '2026-01-01');
+  db.prepare('insert into itemAttachments values (?, ?, ?, ?)').run(
     2,
     1,
     null,
     'attachments:nested/linked.pdf',
-  ]);
-  db.run('insert into collectionItems values (10, 1)');
+  );
+  db.prepare('insert into collectionItems values (10, 1)').run();
 
-  writeFileSync(path.join(dataDir, 'zotero.sqlite'), Buffer.from(db.export()));
   db.close();
 
   return { dataDir, linkedBaseDir, linkedPdfPath };

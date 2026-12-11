@@ -1,0 +1,725 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
+const { UPDATABLE_PAPER_FIELDS } = require('../../backend/paperMetadataFields.cjs');
+const { id, now, safeFileName, fileNameFromPath, hashBytes, isPdf } = require('../../backend/utils.cjs');
+const {
+  cleanString,
+  isRealManagedFilePathSync,
+  isVersionRequiredWrite,
+  openReadOnlyDb,
+  readExpectedVersions,
+} = require('./shared.cjs');
+
+/** @returns {any} */
+function loadLibraryDomain() {
+  return require('../../shared/libraryDomain.cjs');
+}
+
+/** @returns {any} */
+function loadLibraryDatabaseStore() {
+  return require('../../backend/libraryDatabaseStore.cjs');
+}
+
+/** @returns {any} */
+function loadRagStore() {
+  return require('../../backend/ragStore.cjs');
+}
+
+/**
+ * 与 library_import_pdfs 对齐：查重 → 复制/移动/引用 → 建记录。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function importPdfs(service, {
+  paths = [],
+  metadata = {},
+  targetCategoryId = '',
+  categoryName = '',
+  importMode = '',
+  allowWhileAppRunning = false,
+} = {}) {
+  const sourcePaths = (Array.isArray(paths) ? paths : []).map(cleanString).filter(Boolean);
+  if (sourcePaths.length === 0) {
+    throw new Error('paths must be a non-empty array of local PDF file paths');
+  }
+  const metadataByPath = metadata && typeof metadata === 'object' ? metadata : {};
+  const wantedCategoryId = cleanString(targetCategoryId);
+  const wantedCategoryName = cleanString(categoryName);
+  if (wantedCategoryId && wantedCategoryName) {
+    throw new Error('targetCategoryId and categoryName are mutually exclusive');
+  }
+  const mode = cleanString(importMode).toLowerCase();
+  if (mode && !['copy', 'move', 'keep'].includes(mode)) {
+    throw new Error(`importMode must be one of: copy, move, keep (got: ${importMode})`);
+  }
+
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const store = service.getLibraryStore();
+  const {
+    buildImportedAttachmentFileName,
+    buildImportedPaperRecord,
+    findDuplicatePaper,
+  } = loadLibraryDomain();
+
+  const snapshot = store.load();
+  const settings = snapshot.settings || {};
+  const storageDir = settings.storageDir || path.join(service.appPaths.dataDir, 'paperquay-data');
+  fs.mkdirSync(storageDir, { recursive: true });
+
+  /** @type {string | null} */
+  let resolvedCategoryId = null;
+  if (wantedCategoryId) {
+    const target = snapshot.categories.find((/** @type {any} */ item) => item.id === wantedCategoryId);
+    if (!target) throw new Error(`Category does not exist: ${wantedCategoryId}`);
+    if (target.isSystem) {
+      throw new Error(`系统分类由应用自动维护，不能作为导入目标分类: ${target.name} (${wantedCategoryId})`);
+    }
+    resolvedCategoryId = target.id;
+  } else if (wantedCategoryName) {
+    const existing = snapshot.categories.find(
+      (/** @type {any} */ item) => !item.isSystem && item.parentId === null
+        && item.name.toLowerCase() === wantedCategoryName.toLowerCase(),
+    );
+    if (existing) {
+      resolvedCategoryId = existing.id;
+    } else {
+      const category = store.saveCategory({
+        id: id('cat'),
+        name: wantedCategoryName,
+        parentId: null,
+        sortOrder: snapshot.categories.filter((/** @type {any} */ item) => item.parentId === null && !item.isSystem).length,
+        isSystem: false,
+        systemKey: null,
+        createdAt: now(),
+        updatedAt: now(),
+      });
+      snapshot.categories.push(category);
+      resolvedCategoryId = category.id;
+    }
+  }
+
+  const effectiveMode = mode || settings.importMode || 'copy';
+  const papers = [...snapshot.papers];
+  /** @type {Array<Record<string, any>>} */
+  const imported = [];
+  /** @type {Array<Record<string, any>>} */
+  const duplicates = [];
+  /** @type {Array<Record<string, any>>} */
+  const errors = [];
+
+  for (const sourcePath of sourcePaths) {
+    /** @type {string | null} */
+    let storedPath = null;
+    let movedFromSource = false;
+    try {
+      if (!isPdf(sourcePath)) throw new Error('Only PDF files can be imported');
+      if (!fs.existsSync(sourcePath) || !fs.statSync(sourcePath).isFile()) {
+        throw new Error(`File not found: ${sourcePath}`);
+      }
+
+      const bytes = fs.readFileSync(sourcePath);
+      const contentHash = hashBytes(bytes);
+      const itemMeta = metadataByPath[sourcePath] && typeof metadataByPath[sourcePath] === 'object'
+        ? metadataByPath[sourcePath]
+        : {};
+
+      const duplicate = findDuplicatePaper({
+        papers,
+        contentHash,
+        doi: itemMeta.doi,
+        title: itemMeta.title,
+      });
+
+      if (duplicate) {
+        duplicates.push({
+          sourcePath,
+          existingPaperId: duplicate.paper.id,
+          title: duplicate.paper.title,
+          reason: '文献已在文库中存在（内容哈希/DOI/标题匹配）',
+        });
+        continue;
+      }
+
+      const paperId = id('paper');
+      const attachmentId = id('att');
+      const fileName = safeFileName(fileNameFromPath(sourcePath));
+      storedPath = sourcePath;
+      /** @type {string | null} */
+      let relativePath = null;
+      if (effectiveMode !== 'keep') {
+        const storedName = buildImportedAttachmentFileName({
+          settings,
+          paperId,
+          attachmentId,
+          fileName,
+          metadata: itemMeta,
+        });
+        storedPath = path.join(storageDir, storedName);
+        fs.copyFileSync(sourcePath, storedPath);
+        relativePath = path.relative(storageDir, storedPath);
+      }
+      const stat = fs.statSync(storedPath);
+
+      const paper = buildImportedPaperRecord({
+        paperId,
+        attachmentId,
+        metadata: itemMeta,
+        source: 'local',
+        sortOrder: Math.min(0, ...papers.map((item) => item.sortOrder ?? 0)) - 1,
+        categoryIds: resolvedCategoryId ? [resolvedCategoryId] : [],
+        attachment: {
+          originalPath: sourcePath,
+          storedPath,
+          relativePath,
+          fileName,
+          fileSize: stat.size,
+          contentHash,
+        },
+      });
+
+      store.savePaper(paper);
+      papers.push(paper);
+      if (effectiveMode === 'move' && storedPath !== sourcePath) {
+        try {
+          fs.unlinkSync(sourcePath);
+          movedFromSource = true;
+        } catch (error) {
+          errors.push({
+            sourcePath,
+            error: `Imported but could not remove the source file: ${error instanceof Error ? error.message : String(error)}`,
+            importedPaperId: paperId,
+            partial: true,
+          });
+        }
+      }
+      imported.push({
+        id: paperId,
+        title: paper.title,
+        sourcePath,
+        storedPath,
+        categoryId: resolvedCategoryId,
+        updatedAt: paper.updatedAt,
+      });
+    } catch (error) {
+      if (storedPath && storedPath !== sourcePath && !movedFromSource) {
+        try {
+          fs.rmSync(storedPath, { force: true });
+        } catch {}
+      }
+      errors.push({
+        sourcePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  if (imported.length > 0) service.markExternalWrite('library');
+
+  return {
+    summary: {
+      totalRequested: sourcePaths.length,
+      importedCount: imported.length,
+      duplicateCount: duplicates.length,
+      failedCount: errors.filter((error) => error.partial !== true).length,
+      partialFailureCount: errors.filter((error) => error.partial === true).length,
+    },
+    imported,
+    duplicates,
+    errors,
+    categoryId: resolvedCategoryId,
+    importMode: effectiveMode,
+    ...(errors.some((error) => error.partial === true) ? { partialFailure: true } : {}),
+    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
+}
+
+/**
+ * 与 library_update_paper 对齐的元数据白名单更新；未知字段显式拒绝。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning = false, ...patch } = {}) {
+  const targetId = canonicalPaperId(paperId);
+  if (!targetId) throw new Error('paperId is required');
+  const specialFields = ['keywords', 'authors', 'tags', 'isFavorite'];
+  const unknown = Object.keys(patch).filter(
+    (key) => !UPDATABLE_PAPER_FIELDS.includes(key) && !specialFields.includes(key),
+  );
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unsupported update fields: ${unknown.join(', ')}. `
+      + `Updatable fields: ${[...UPDATABLE_PAPER_FIELDS, ...specialFields].join(', ')}`,
+    );
+  }
+  if (Object.keys(patch).length === 0) throw new Error('No fields to update');
+
+  const { applyPaperMetadataPatch } = loadLibraryDomain();
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const store = service.getLibraryStore();
+  const updated = store.applyPaperChange({
+    paperId: targetId,
+    expectedUpdatedAt,
+    requireVersion: isVersionRequiredWrite(guard),
+    /** @param {any} paper */
+    change(paper) {
+      applyPaperMetadataPatch(paper, patch);
+    },
+  });
+  service.markExternalWrite('library');
+
+  return {
+    paper: {
+      id: updated.id,
+      title: updated.title,
+      titleZh: updated.titleZh ?? null,
+      year: updated.year ?? null,
+      doi: updated.doi ?? null,
+      categoryIds: updated.categoryIds ?? [],
+      updatedAt: updated.updatedAt,
+    },
+    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
+}
+
+/**
+ * 批量分配/移除/重设非系统分类。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function setPaperCategories(service, {
+  paperIds = [],
+  add = [],
+  remove = [],
+  replace,
+  expectedUpdatedAt,
+  allowWhileAppRunning = false,
+} = {}) {
+  const ids = (Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean);
+  if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
+  /** @param {unknown} value */
+  const cleanIdList = (value) => (Array.isArray(value) ? value.map(cleanString).filter(Boolean) : []);
+  const addIds = cleanIdList(add);
+  const removeIds = cleanIdList(remove);
+  const replaceIds = replace === undefined ? null : cleanIdList(replace);
+  if (replaceIds && (addIds.length > 0 || removeIds.length > 0)) {
+    throw new Error('replace cannot be combined with add/remove');
+  }
+  if (!replaceIds && addIds.length === 0 && removeIds.length === 0) {
+    throw new Error('Provide add, remove, or replace with at least one category ID');
+  }
+
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const expectedVersions = readExpectedVersions(expectedUpdatedAt, ids);
+  const store = service.getLibraryStore();
+  const categories = store.listCategoriesWithCounts();
+  const requestedIds = [...new Set(replaceIds ?? [...addIds, ...removeIds])];
+  for (const categoryId of requestedIds) {
+    const category = categories.find((/** @type {any} */ item) => item.id === categoryId);
+    if (!category) throw new Error(`Category does not exist: ${categoryId}`);
+    if (category.isSystem) {
+      throw new Error(`系统分类不可手动分配: ${category.name} (${categoryId})。收藏请使用 update_paper 的 isFavorite 字段。`);
+    }
+  }
+
+  const updated = store.applyPaperChanges({
+    requireVersion: isVersionRequiredWrite(guard),
+    changes: ids.map((targetId) => ({
+      paperId: targetId,
+      expectedUpdatedAt: expectedVersions?.get(targetId),
+      /** @param {any} paper */
+      change(paper) {
+        let next = replaceIds ? [...replaceIds] : [...(paper.categoryIds || [])];
+        for (const categoryId of addIds) {
+          if (!next.includes(categoryId)) next.push(categoryId);
+        }
+        next = next.filter((categoryId) => !removeIds.includes(categoryId));
+        paper.categoryIds = next;
+      },
+    })),
+  }).map((/** @type {any} */ paper) => ({
+    id: paper.id,
+    title: paper.title,
+    categoryIds: paper.categoryIds ?? [],
+    updatedAt: paper.updatedAt,
+  }));
+  service.markExternalWrite('library');
+
+  return { updated, total: updated.length, ...(guard.warning ? { warning: guard.warning } : {}) };
+}
+
+/**
+ * 分类管理：create / rename / move / delete。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function manageCategory(service, {
+  action,
+  categoryId = '',
+  name = '',
+  parentId,
+  sortOrder,
+  expectedUpdatedAt,
+  expectedCategoryVersions,
+  allowWhileAppRunning = false,
+} = {}) {
+  const op = cleanString(action);
+  if (!['create', 'rename', 'move', 'delete'].includes(op)) {
+    throw new Error(`action must be one of: create, rename, move, delete (got: ${action})`);
+  }
+
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const requireVersion = isVersionRequiredWrite(guard);
+  const store = service.getLibraryStore();
+  const categories = store.listCategoriesWithCounts();
+
+  if (op === 'create') {
+    const categoryName = cleanString(name);
+    if (!categoryName) throw new Error('name is required for create');
+    let parent = null;
+    const wantedParentId = cleanString(parentId);
+    if (wantedParentId) {
+      parent = categories.find((/** @type {any} */ item) => item.id === wantedParentId) || null;
+      if (!parent) throw new Error(`Parent category does not exist: ${wantedParentId}`);
+      if (parent.isSystem) throw new Error('系统分类不能作为父级分类');
+    }
+    const category = {
+      id: id('cat'),
+      name: categoryName,
+      parentId: parent ? parent.id : null,
+      sortOrder: categories.filter(
+        (/** @type {any} */ item) => (item.parentId ?? null) === (parent ? parent.id : null) && !item.isSystem,
+      ).length,
+      isSystem: false,
+      systemKey: null,
+      createdAt: now(),
+      updatedAt: now(),
+    };
+    const saved = store.saveCategory(category);
+    service.markExternalWrite('library');
+    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+  }
+
+  const target = categories.find((/** @type {any} */ item) => item.id === cleanString(categoryId));
+  if (!target) throw new Error(`Category does not exist: ${categoryId}`);
+  if (target.isSystem) throw new Error('系统分类不能修改或删除');
+
+  if (op === 'rename') {
+    const nextName = cleanString(name);
+    if (!nextName) throw new Error('name is required for rename');
+    const saved = store.saveCategory(
+      { ...target, name: nextName },
+      { expectedUpdatedAt, requireVersion },
+    );
+    service.markExternalWrite('library');
+    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+  }
+
+  if (op === 'move') {
+    const nextParentId = cleanString(parentId) || null;
+    if (nextParentId) {
+      if (nextParentId === target.id) throw new Error('分类不能移动到自身之下');
+      const parent = categories.find((/** @type {any} */ item) => item.id === nextParentId);
+      if (!parent) throw new Error(`Parent category does not exist: ${nextParentId}`);
+      if (parent.isSystem) throw new Error('系统分类不能作为父级分类');
+      const seen = new Set([target.id]);
+      let cursor = parent;
+      while (cursor) {
+        if (seen.has(cursor.id)) throw new Error('分类不能移动到其子分类之下');
+        seen.add(cursor.id);
+        cursor = categories.find((/** @type {any} */ item) => item.id === cursor.parentId) || null;
+      }
+    }
+    const saved = store.saveCategory(
+      {
+        ...target,
+        parentId: nextParentId,
+        sortOrder: sortOrder != null ? sortOrder : target.sortOrder,
+      },
+      { expectedUpdatedAt, requireVersion },
+    );
+    service.markExternalWrite('library');
+    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+  }
+
+  /** @type {Record<string, number>} */
+  const versions = {};
+  if (expectedCategoryVersions && typeof expectedCategoryVersions === 'object') {
+    for (const [catId, ver] of Object.entries(expectedCategoryVersions)) {
+      if (ver !== undefined && ver !== null) versions[cleanString(catId)] = Number(ver);
+    }
+  }
+  if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== null) {
+    versions[target.id] = Number(expectedUpdatedAt);
+  }
+
+  const result = store.deleteCategories({
+    categoryIds: [target.id],
+    expectedVersions: Object.keys(versions).length > 0 ? versions : null,
+    requireVersion,
+    strictDescendantVersions: Boolean(requireVersion || Object.keys(versions).length > 0),
+  });
+  service.markExternalWrite('library');
+
+  return {
+    deletedCategoryIds: result.deletedCategoryIds,
+    affectedCategoryCount: result.deletedCategoryIds.length,
+    affectedPaperCount: result.affectedPaperIds.length,
+    affectedPaperIds: result.affectedPaperIds,
+    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
+}
+
+/**
+ * @param {{ papers: Array<Record<string, any>>; settings: Record<string, any>; findAttachmentsByStoredPath: (storedPath: string) => Array<Record<string, any>>; deleteFiles: boolean; deleteFilePaperIds: string[] }} options
+ */
+function describeDeletePreview({ papers: sourcePapers, settings, findAttachmentsByStoredPath, deleteFiles, deleteFilePaperIds }) {
+  const explicitFileIds = new Set(deleteFilePaperIds);
+  /** @type {Array<Record<string, any>>} */
+  const papers = [];
+  /** @type {Array<Record<string, any>>} */
+  const sharedFiles = [];
+  /** @type {Array<Record<string, any>>} */
+  const unmanagedFiles = [];
+  /** @type {Map<string, Record<string, any>>} */
+  const filesToDelete = new Map();
+
+  for (const paper of sourcePapers) {
+    const attachments = (paper.attachments || []).map((/** @type {any} */ attachment) => {
+      const references = findAttachmentsByStoredPath(attachment.storedPath || '');
+      const shared = references.some((entry) => entry.id !== attachment.id);
+      const managed = attachment.storedPath ? isRealManagedFilePathSync(attachment.storedPath, settings) : false;
+      const selectedForRemoval = deleteFiles === true || explicitFileIds.has(paper.id);
+      const willDelete = selectedForRemoval && !shared && managed;
+      if (shared && attachment.storedPath) {
+        sharedFiles.push({ paperId: paper.id, attachmentId: attachment.id, storedPath: attachment.storedPath });
+      } else if (selectedForRemoval && attachment.storedPath && !managed) {
+        unmanagedFiles.push({ paperId: paper.id, attachmentId: attachment.id, storedPath: attachment.storedPath });
+      }
+      if (willDelete && attachment.storedPath) {
+        filesToDelete.set(attachment.storedPath, { path: attachment.storedPath, paperId: paper.id, attachmentId: attachment.id });
+      }
+      return {
+        id: attachment.id,
+        kind: attachment.kind || 'pdf',
+        fileName: attachment.fileName ?? null,
+        storedPath: attachment.storedPath ?? null,
+        fileSize: attachment.fileSize ?? 0,
+        missing: Boolean(attachment.missing),
+        shared,
+        managed,
+        willDelete,
+      };
+    });
+    papers.push({
+      paperId: paper.id,
+      title: paper.title,
+      updatedAt: paper.updatedAt,
+      attachments,
+    });
+  }
+
+  const files = [...filesToDelete.values()];
+  const previewVersion = hashBytes(Buffer.from(JSON.stringify({
+    papers: papers.map((paper) => ({
+      paperId: paper.paperId,
+      updatedAt: paper.updatedAt,
+      attachments: paper.attachments.map((/** @type {any} */ attachment) => ({
+        id: attachment.id,
+        kind: attachment.kind,
+        fileSize: attachment.fileSize,
+        missing: attachment.missing,
+        storedPath: attachment.storedPath,
+      })),
+    })),
+    deleteFiles,
+    deleteFilePaperIds: [...explicitFileIds].sort(),
+  })));
+
+  return {
+    previewVersion,
+    papers,
+    summary: {
+      paperCount: papers.length,
+      attachmentCount: papers.reduce((count, paper) => count + paper.attachments.length, 0),
+      fileCount: files.length,
+      sharedFileCount: sharedFiles.length,
+      unmanagedFileCount: unmanagedFiles.length,
+    },
+    files,
+    sharedFiles,
+    unmanagedFiles,
+  };
+}
+
+/**
+ * 删除预览（只读）：列出目标文献的版本、附件与将删除/保留的文件。
+ * @param {any} service
+ * @param {{ paperIds?: string[]; deleteFiles?: boolean; deleteFilePaperIds?: string[] }} [options]
+ */
+function previewDeletePapers(service, { paperIds = [], deleteFiles = false, deleteFilePaperIds = [] } = {}) {
+  const ids = (Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean);
+  if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
+  const explicitFileIds = (Array.isArray(deleteFilePaperIds) ? deleteFilePaperIds : [])
+    .map(canonicalPaperId).filter(Boolean);
+  const unknownFileIds = explicitFileIds.filter((paperId) => !ids.includes(paperId));
+  if (unknownFileIds.length > 0) {
+    throw new Error(`deleteFilePaperIds must be a subset of paperIds: ${unknownFileIds.join(', ')}`);
+  }
+
+  const db = openReadOnlyDb(service.appPaths.libraryDatabasePath);
+  if (!db) {
+    return {
+      previewVersion: '',
+      papers: [],
+      summary: {
+        paperCount: 0,
+        attachmentCount: 0,
+        fileCount: 0,
+        sharedFileCount: 0,
+        unmanagedFileCount: 0,
+      },
+      files: [],
+      sharedFiles: [],
+      unmanagedFiles: [],
+      message: `Library database not found at: ${service.appPaths.libraryDatabasePath}`,
+    };
+  }
+  try {
+    const {
+      getPaperFromDb,
+      findAttachmentsByStoredPathInDb,
+      loadLibrarySettingsFromDb,
+    } = loadLibraryDatabaseStore();
+    const settings = loadLibrarySettingsFromDb(db);
+    const papers = ids.map((paperId) => {
+      const paper = getPaperFromDb(db, paperId);
+      if (!paper) throw new Error(`Paper does not exist: ${paperId}`);
+      return paper;
+    });
+    return service.describeDeletePreview({
+      papers,
+      settings,
+      findAttachmentsByStoredPath: (/** @type {string} */ storedPath) => findAttachmentsByStoredPathInDb(db, storedPath),
+      deleteFiles: deleteFiles === true,
+      deleteFilePaperIds: explicitFileIds,
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * MCP 删除文献时同步清理 RAG 索引。
+ * @param {any} service
+ * @param {string[]} paperIds
+ */
+function removeRagIndexes(service, paperIds) {
+  const ids = [...new Set((Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean))];
+  if (ids.length === 0 || !fs.existsSync(service.appPaths.ragDatabasePath)) {
+    return;
+  }
+
+  /** @type {any} */
+  let ragStore = null;
+  try {
+    const { createRagStore } = loadRagStore();
+    ragStore = createRagStore(service.appPaths, { skipOrphanStagingCleanup: true });
+    for (const paperId of ids) {
+      ragStore.removeDocumentIndex({ documentKey: paperId });
+    }
+  } catch (error) {
+    console.warn('[paperquay-mcp] Failed to remove RAG indexes for deleted papers.', error);
+  } finally {
+    try {
+      ragStore?.close();
+    } catch {}
+  }
+}
+
+/**
+ * 删除文献记录。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function deletePapers(service, {
+  paperIds = [],
+  deleteFiles = false,
+  deleteFilePaperIds = [],
+  previewVersion = '',
+  allowWhileAppRunning = false,
+} = {}) {
+  const ids = (Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean);
+  if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
+  const explicitFileIds = (Array.isArray(deleteFilePaperIds) ? deleteFilePaperIds : [])
+    .map(canonicalPaperId).filter(Boolean);
+  const missingFileIds = explicitFileIds.filter((paperId) => !ids.includes(paperId));
+  if (missingFileIds.length > 0) {
+    throw new Error(`deleteFilePaperIds must be a subset of paperIds: ${missingFileIds.join(', ')}`);
+  }
+
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const requireVersion = isVersionRequiredWrite(guard);
+  const expectedPreview = cleanString(previewVersion);
+  if (requireVersion && !expectedPreview) {
+    /** @type {Error & { code?: string; details?: Record<string, unknown> }} */
+    const error = new Error(
+      'delete_papers requires previewVersion while PaperQuay is running. '
+      + 'Call preview_delete_papers first, confirm with the user, then pass the previewVersion.',
+    );
+    error.code = 'PAPER_CONFLICT';
+    error.details = { reason: 'missing-preview-version', retry: 'preview' };
+    throw error;
+  }
+
+  const store = service.getLibraryStore();
+  const description = store.deletePapersWithPreview({
+    paperIds: ids,
+    expectedPreviewVersion: expectedPreview || null,
+    requirePreview: requireVersion,
+    /** @param {{ papers: any[]; settings: any; findAttachmentsByStoredPath: any }} args */
+    describe: ({ papers, settings, findAttachmentsByStoredPath }) => service.describeDeletePreview({
+      papers,
+      settings,
+      findAttachmentsByStoredPath,
+      deleteFiles: deleteFiles === true,
+      deleteFilePaperIds: explicitFileIds,
+    }),
+  });
+  service.markExternalWrite('library');
+  service.removeRagIndexes(ids);
+
+  const filesToDelete = description.files;
+  /** @type {Array<{ path: string; error: string }>} */
+  const fileErrors = [];
+  for (const file of filesToDelete) {
+    try {
+      fs.rmSync(file.path, { force: true });
+    } catch (error) {
+      fileErrors.push({ path: file.path, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
+  return {
+    deleted: description.papers,
+    total: description.papers.length,
+    deletedFileCount: filesToDelete.length - fileErrors.length,
+    fileErrors,
+    filesToDelete: filesToDelete.map((/** @type {any} */ file) => file.path),
+    ...(fileErrors.length > 0 ? { partialFailure: true } : {}),
+    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
+}
+
+module.exports = {
+  deletePapers,
+  describeDeletePreview,
+  importPdfs,
+  manageCategory,
+  previewDeletePapers,
+  removeRagIndexes,
+  setPaperCategories,
+  updatePaper,
+};

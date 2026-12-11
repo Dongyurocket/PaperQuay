@@ -36,146 +36,26 @@ const ZH_STOPWORDS = new Set([
 const CJK_CHAR_CLASS = '\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af';
 const CJK_ONLY_RE = new RegExp(`^[${CJK_CHAR_CLASS}]+$`, 'u');
 const CJK_STOP_BOUNDARY_RE = /(?:这篇论文|这篇文章|哪里来的|哪儿来的|是什么|有哪些|怎么样|为什么|在哪里|哪里来|哪儿来|哪来的|什么|怎么|如何|哪些|哪个|请问|帮我|帮忙|一下|一点|能否|可以|这个|那个|这些|那些|本文|这篇|关于|以及|或者|并且|而且|但是|因此|所以|如果|如何|的|了|吗|呢|吧|啊|呀|是|在|和|与|及|或|从|由|到|为|中|里|有|把|被|将|让|给|对|于|以|都|也|还|就)+/g;
-const CLOSED_FDROP_PATTERN = /\b(?:diferent(?:ly|ial|ials|iate|iated|iating|iation)?|diferences?|coeficients?|eficien(?:tly|cies|cy|t)|efect(?:s|ive|ively|iveness|ed|ing)?|afect(?:s|ed|ing)?|suficien(?:tly|cies|cy|t)|takeofs?|tradeofs?|ofsets?(?:ting)?|cutofs?|liftofs?|runofs?|payofs?|dropofs?|fallofs?|rollofs?|of-design|ofline|ofshore|stifness|stifeners?|difus(?:e|ed|es|ing|ion|ivity|er|ers)|bafl(?:e|es|ed|ing)|sufix(?:es)?|ineficien(?:tly|cies|cy|t)|insuficien(?:tly|cies|cy|t)|inefective(?:ly|ness)?|unafected|indiferen(?:t|ce)|eforts?|sufers?|sufered|sufering|dificult(?:y|ies)?|cofer)\b/gi;
-const QUERY_COMPOUND_PREFIXES = new Set(('multi non anti pre post sub super semi pseudo quasi cross self co re inter intra micro macro nano high low mid medium full half two three four one well long short fast slow real time free zero all bi tri poly aero hydro thermo electro magneto piezo visco turbo rotor wing blade tilt quad hex octo air ground flight hover cruise forward vertical horizontal steady unsteady single double dual open closed far near in out up down off on over under counter contra auto bio geo opt meta ultra hyper extra trans side end top tip root hub duct prop propeller pitch roll yaw wind wake slip flow lift drag noise sound cost data model physics neural deep large small fine coarse first second third state step axis span chord body fuselage tail nacelle battery hybrid electric fuel mass weight power energy force load stress strain heat grid mesh cell node wall shock vortex boundary stream mach reynolds angle speed rate scale order level phase mode band pass line point field space surface volume layer part').split(' '));
-const QUERY_COMPOUND_RIGHT_BLOCKLIST = new Set(('and or nor to of in on at by for with from as vs versus via into onto over under than that this these those the a an is are was were be whether prefix suffix cited see also not but und oder bis bzw sowie mit von zu im am der die das den dem des ein eine nicht als wie').split(' '));
-const QUERY_COMPOUND_DASH_SUBSTITUTES = new Set(('example aircraft note step part case model data state point line mode level order rate phase field space').split(' '));
-const PROTECTED_TEXT_TOKEN = /https?:\/\/[^\s<>()]+|10\.\d{4,}\/[^\s<>"')\]]+|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
-const CURRENCY_PER_UNIT = /\$\s*\d[\d,]*(?:\.\d+)?\s*\/\s*[A-Za-z][A-Za-z0-9^]*/g;
-
-function isEscaped(value, index) {
-  let count = 0;
-  while (index > 0 && value[--index] === '\\') count += 1;
-  return count % 2 === 1;
-}
-
-function transformQueryProse(text, transform) {
-  let output = '';
-  let start = 0;
-  let index = 0;
-  while (index < text.length) {
-    const environment = !isEscaped(text, index) && text[index] === '\\'
-      ? text.slice(index).match(/^\\begin\{([^{}]+)\}/)
-      : null;
-    if (environment) {
-      const tokens = /\\(begin|end)\{([^{}]+)\}/g;
-      tokens.lastIndex = index + environment[0].length;
-      let depth = 1;
-      let token;
-      while ((token = tokens.exec(text)) !== null) {
-        if (token[2] !== environment[1] || isEscaped(text, token.index)) continue;
-        depth += token[1] === 'begin' ? 1 : -1;
-        if (depth === 0) break;
-      }
-      if (depth === 0) {
-        output += transform(text.slice(start, index));
-        output += text.slice(index, tokens.lastIndex);
-        index = tokens.lastIndex;
-        start = index;
-      } else index += environment[0].length;
-      continue;
-    }
-    let delimiter = '';
-    let closing = '';
-    if (!isEscaped(text, index)) {
-      if (text[index] === '`') {
-        delimiter = text.slice(index).match(/^`+/)[0];
-        closing = delimiter;
-      } else if (text[index] === '$') {
-        delimiter = text.startsWith('$$', index) ? '$$' : '$';
-        closing = delimiter;
-      } else if (text.startsWith('\\(', index) || text.startsWith('\\[', index)) {
-        delimiter = text.slice(index, index + 2);
-        closing = delimiter === '\\(' ? '\\)' : '\\]';
-      }
-    }
-    if (!delimiter) {
-      index += 1;
-      continue;
-    }
-    let end = index + delimiter.length;
-    while (end < text.length) {
-      end = text.indexOf(closing, end);
-      if (end < 0) break;
-      const wrongRun = closing[0] === '`' &&
-        (text[end - 1] === '`' || text[end + closing.length] === '`');
-      if (!isEscaped(text, end) && !wrongRun) break;
-      end += closing.length;
-    }
-    if (end < 0 || end >= text.length) {
-      index += delimiter.length;
-      continue;
-    }
-    output += transform(text.slice(start, index));
-    output += text.slice(index, end + closing.length);
-    index = end + closing.length;
-    start = index;
-  }
-  return output + transform(text.slice(start));
-}
-
-function mapOutsideLinks(text, transform) {
-  let output = '';
-  let cursor = 0;
-  for (const match of text.matchAll(PROTECTED_TEXT_TOKEN)) {
-    const start = match.index;
-    output += transform(text.slice(cursor, start));
-    output += match[0];
-    cursor = start + match[0].length;
-  }
-  return output + transform(text.slice(cursor));
-}
-
-function transformQueryC7Prose(text, transform) {
-  let marker = '\uE000PaperQuayCurrencyDollar\uE001';
-  while (text.includes(marker)) marker += '\uE000';
-  const protectedCurrency = text.replace(CURRENCY_PER_UNIT, (amount) => amount.replace(/\$/g, marker));
-  return transformQueryProse(protectedCurrency, (prose) =>
-    mapOutsideLinks(prose, transform)).split(marker).join('$');
-}
-
-function applyClosedFDropCorrections(text) {
-  return text.replace(CLOSED_FDROP_PATTERN, (word) => {
-    const corrected = `${word[0]}${word.slice(1).replace(/f/i, 'ff')}`;
-    if (word === word.toUpperCase()) return corrected.toUpperCase();
-    if (word[0] === word[0].toUpperCase() && word.slice(1) === word.slice(1).toLowerCase()) {
-      return corrected[0].toUpperCase() + corrected.slice(1).toLowerCase();
-    }
-    return corrected;
-  });
-}
+const {
+  LIGATURES,
+  foldMathAlphanumerics,
+  repairClosedLigatureFDrop,
+  restoreTruncatedMathAlphanumerics,
+  tightenInlineCompoundHyphens,
+} = require('./typographyNormalize.cjs');
 
 function cleanText(value) {
   if (typeof value !== 'string') return '';
-  const ligatures = { 'ﬁ': 'fi', 'ﬂ': 'fl', 'ﬀ': 'ff', 'ﬃ': 'ffi', 'ﬄ': 'ffl', 'ﬅ': 'st', 'ﬆ': 'st' };
-  const cleaned = value.replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (char) => ligatures[char])
+  const cleaned = value.replace(/[ﬁﬂﬀﬃﬄﬅﬆ]/g, (char) => LIGATURES[char])
     .replace(/[\u00A0\u2000-\u200A\u202F\u205F]/g, ' ')
     // eslint-disable-next-line no-misleading-character-class -- noncharacters and variation selectors are intentionally removed
     .replace(/[\uFDD0-\uFDEF\uFFFE\uFFFF\uFE00]/g, '')
-    .replace(/[\uF020-\uF0FF\uF8EB-\uF8FE]/g, '')
-    .replace(/[\uD400-\uD7A3]/g, (char) => {
-      const codePoint = char.charCodeAt(0) + 0x10000;
-      const restored = String.fromCodePoint(codePoint);
-      return /\p{Assigned}/u.test(restored) ? restored : char;
-    })
+    .replace(/[\uF020-\uF0FF\uF8EB-\uF8FE]/g, '');
+  const restored = restoreTruncatedMathAlphanumerics(cleaned)
     // eslint-disable-next-line no-control-regex -- 剥离 PDF/OCR 泄漏的软连字符、零宽字符与非空白控制字符
-    .replace(/[\u00AD\u200B-\u200D\uFEFF\u2060\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
-    .replace(/[\u{1D400}-\u{1D7FF}\u2102\u210A-\u2113\u2115\u2119-\u211D\u2124\u2128\u212C-\u212D\u212F-\u2131\u2133-\u2134]/gu, (char) => {
-      if (char === 'ℎ') return 'h';
-      const folded = char.normalize('NFKC');
-      return Array.from(folded).length === 1 ? folded : char;
-    }).trim();
-  return transformQueryC7Prose(cleaned, (segment) =>
-    applyClosedFDropCorrections(segment.replace(/\b([A-Za-z]{2,})-[ \t]+([a-z]{2,})\b/g, (full, left, right, offset) => {
-      const leftWord = left.toLowerCase();
-      const rightWord = right.toLowerCase();
-      if (!QUERY_COMPOUND_PREFIXES.has(leftWord)) return full;
-      if (QUERY_COMPOUND_RIGHT_BLOCKLIST.has(rightWord)) return full;
-      if (QUERY_COMPOUND_DASH_SUBSTITUTES.has(leftWord) && !(leftWord === 'space' && rightWord === 'time')) return full;
-      if (/[–—][ \t]*$/.test(segment.slice(0, offset))) return full;
-      if (/\b[A-Za-z]+-[ \t]+(?:and|or|nor)[ \t]+$/i.test(segment.slice(0, offset))) return full;
-      return `${left}-${right}`;
-    })));
+    .replace(/[\u00AD\u200B-\u200D\uFEFF\u2060\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+  const folded = foldMathAlphanumerics(restored).trim();
+  return repairClosedLigatureFDrop(tightenInlineCompoundHyphens(folded));
 }
 
 function stripRagQueryTemplateNoise(rawQuery) {

@@ -23,6 +23,11 @@ import type {
 import {
   getModelRuntimeConfig,
 } from "./readerShared";
+import {
+  MAX_SELECTION_TRANSLATE_CHUNK_CHARS,
+  MAX_SELECTION_TRANSLATE_CHUNKS,
+  splitSelectionForTranslation,
+} from "./selectionGuards";
 import type { ReaderDocumentTranslationSnapshot } from "./documentReaderShared";
 
 import {
@@ -900,11 +905,7 @@ export function useDocumentTranslation({
     saveTranslationCache,
     setError,
     setStatusMessage,
-    settings.translationBatchSize,
-    settings.translationConcurrency,
-    settings.translationRequestsPerMinute,
-    settings.translationSourceLanguage,
-    settings.translationTargetLanguage,
+    settings,
     translating,
     translationModelPreset,
     translationSnapshot?.sourceHashes,
@@ -1184,9 +1185,7 @@ export function useDocumentTranslation({
       saveTranslationCache,
       setError,
       setStatusMessage,
-      settings.translationRequestsPerMinute,
-      settings.translationSourceLanguage,
-      settings.translationTargetLanguage,
+      settings,
       translating,
       publishTranslationProgress,
       settleTranslationTask,
@@ -1358,28 +1357,59 @@ export function useDocumentTranslation({
       );
 
       try {
-        const translatedText = (
-          await translateTextOpenAICompatible({
-            baseUrl: selectionTranslationModelPreset.baseUrl,
-            apiKey: selectionTranslationModelPreset.apiKey.trim(),
-            model: selectionTranslationModelPreset.model,
-            apiMode: selectionTranslationModelPreset.apiMode,
-            maxOutputTokens: selectionTranslationModelPreset.maxOutputTokens,
-            temperature: getModelRuntimeConfig(settings, "selectionTranslation")
-              .temperature,
-            reasoningEffort: getModelRuntimeConfig(
-              settings,
-              "selectionTranslation",
-            ).reasoningEffort,
-            sourceLanguage: settings.translationSourceLanguage,
-            targetLanguage: settings.translationTargetLanguage,
-            text: selectedExcerpt.text,
-            requestsPerMinute: settings.translationRequestsPerMinute,
-            paperTitle: currentDocument?.title || undefined,
-            glossary: settings.translationGlossary || undefined,
-            styleRules: settings.translationStyleRules || undefined,
-          })
-        ).trim();
+        const chunks = splitSelectionForTranslation(selectedExcerpt.text);
+        if (chunks.length > MAX_SELECTION_TRANSLATE_CHUNKS) {
+          const maxChars = (MAX_SELECTION_TRANSLATE_CHUNKS * MAX_SELECTION_TRANSLATE_CHUNK_CHARS).toLocaleString();
+          const message = lRef.current(
+            `选区超过单次划词翻译上限（${selectedExcerpt.text.length.toLocaleString()} / ${maxChars} 字符），请缩小选区，或改用「全文翻译」/「提炼摘录」。`,
+            `Selection exceeds the selection-translation cap (${selectedExcerpt.text.length.toLocaleString()} / ${maxChars} chars). Narrow the selection, or use Full Document Translation or Distill Excerpt instead.`,
+          );
+          setSelectedExcerptError(message);
+          setStatusMessage(message);
+          return;
+        }
+        const translatedParts: string[] = [];
+
+        for (let index = 0; index < chunks.length; index += 1) {
+          if (selectedExcerptRequestIdRef.current !== requestId) {
+            return;
+          }
+          if (chunks.length > 1) {
+            setStatusMessage(
+              lRef.current(
+                `正在分段翻译划词内容（${index + 1}/${chunks.length}）…`,
+                `Translating selected excerpt (${index + 1}/${chunks.length})...`,
+              ),
+            );
+          }
+          const part = (
+            await translateTextOpenAICompatible({
+              baseUrl: selectionTranslationModelPreset.baseUrl,
+              apiKey: selectionTranslationModelPreset.apiKey.trim(),
+              model: selectionTranslationModelPreset.model,
+              apiMode: selectionTranslationModelPreset.apiMode,
+              maxOutputTokens: selectionTranslationModelPreset.maxOutputTokens,
+              temperature: getModelRuntimeConfig(settings, "selectionTranslation")
+                .temperature,
+              reasoningEffort: getModelRuntimeConfig(
+                settings,
+                "selectionTranslation",
+              ).reasoningEffort,
+              sourceLanguage: settings.translationSourceLanguage,
+              targetLanguage: settings.translationTargetLanguage,
+              text: chunks[index],
+              requestsPerMinute: settings.translationRequestsPerMinute,
+              paperTitle: currentDocument?.title || undefined,
+              glossary: settings.translationGlossary || undefined,
+              styleRules: settings.translationStyleRules || undefined,
+            })
+          ).trim();
+          if (part) {
+            translatedParts.push(part);
+          }
+        }
+
+        const translatedText = translatedParts.join("\n\n").trim();
 
         if (selectedExcerptRequestIdRef.current !== requestId) {
           return;
@@ -1432,12 +1462,11 @@ export function useDocumentTranslation({
     },
     [
       onOpenPreferences,
+      currentDocument?.title,
       selectedExcerpt,
       selectionTranslationModelPreset,
       setStatusMessage,
-      settings.translationRequestsPerMinute,
-      settings.translationSourceLanguage,
-      settings.translationTargetLanguage,
+      settings,
       lRef,
     ],
   );

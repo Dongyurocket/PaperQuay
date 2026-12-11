@@ -134,6 +134,7 @@ export async function askDocumentOpenAICompatibleStream(
     }
 
     if (payload.kind === 'draft_text_to_step') {
+      answer = '';
       handlers.onDraftTextToStep?.(payload.round ?? 0, payload.text ?? '');
       return;
     }

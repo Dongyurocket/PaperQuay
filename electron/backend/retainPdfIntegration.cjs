@@ -257,8 +257,8 @@ async function waitForRetainPdf(timeoutMs = RETAINPDF_LAUNCH_WAIT_MS) {
   return detectRetainPdf();
 }
 
-async function ensureRetainPdfRunning() {
-  const detected = await detectRetainPdf();
+async function ensureRetainPdfRunning({ spawnFn = spawn, detectFn = detectRetainPdf, waitFn = waitForRetainPdf } = {}) {
+  const detected = await detectFn();
   if (detected.running) {
     return detected;
   }
@@ -266,15 +266,37 @@ async function ensureRetainPdfRunning() {
     throw new Error('未找到本机安装的 RetainPDF，请先安装或设置 RETAINPDF_EXE');
   }
 
-  const child = spawn(detected.executablePath, [], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: false,
-  });
-  child.unref();
+  let spawnError = null;
+  let child;
+  try {
+    child = spawnFn(detected.executablePath, [], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: false,
+    });
+  } catch (error) {
+    throw new Error(`启动 RetainPDF 失败：${error instanceof Error ? error.message : String(error)}`);
+  }
 
-  const launched = await waitForRetainPdf();
-  if (!launched.running) {
+  const spawnFailure = new Promise((_resolve, reject) => {
+    child?.on?.('error', (error) => {
+      spawnError = error;
+      reject(new Error(`启动 RetainPDF 失败：${error instanceof Error ? error.message : String(error)}`));
+    });
+  });
+  // 防止 waitFn 提前结束或抛出时 spawnFailure 成为未处理拒绝。
+  spawnFailure.catch(() => {});
+  child?.unref?.();
+
+  // 让出微任务/I/O tick，立刻捕获 ENOENT/EACCES 等同步或近同步启动失败，避免白等 30 秒且防止主进程未捕获崩溃。
+  await new Promise((resolve) => setImmediate(resolve));
+  if (spawnError) {
+    const err = /** @type {any} */ (spawnError);
+    throw new Error(`启动 RetainPDF 失败：${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const launched = await Promise.race([waitFn(), spawnFailure]);
+  if (!launched?.running) {
     throw new Error('已尝试启动 RetainPDF，但本地服务未在限定时间内就绪，请手动启动后重试');
   }
   return launched;
@@ -550,8 +572,9 @@ function broadcastRetainPdfEvent(payload) {
 async function uploadRetainPdf(apiBase, sourcePath) {
   const fileName = path.basename(sourcePath);
   let blob;
-  if (typeof fsp.openAsBlob === 'function') {
-    blob = await fsp.openAsBlob(sourcePath, { type: 'application/pdf' });
+  const fspAny = /** @type {any} */ (fsp);
+  if (typeof fspAny.openAsBlob === 'function') {
+    blob = await fspAny.openAsBlob(sourcePath, { type: 'application/pdf' });
   } else {
     blob = new Blob([await fsp.readFile(sourcePath)], { type: 'application/pdf' });
   }
@@ -604,7 +627,7 @@ async function downloadRetainPdf(apiBase, jobId, destinationPath) {
   await fsp.mkdir(path.dirname(destinationPath), { recursive: true });
   const temporaryPath = `${destinationPath}.part`;
   try {
-    await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(temporaryPath));
+    await pipeline(Readable.fromWeb(/** @type {any} */ (response.body)), fs.createWriteStream(temporaryPath));
     const stat = await fsp.stat(temporaryPath);
     if (stat.size < 1024) {
       throw new Error('RetainPDF 返回的译版 PDF 不完整');
@@ -923,67 +946,79 @@ function createRetainPdfIntegration({ store, appPaths }) {
     })
     .catch(() => {});
 
+  const startingInFlight = new Set();
+
   async function startTranslation({ paperId }) {
-    await ready;
     const targetPaperId = cleanString(paperId);
     if (!targetPaperId) {
       throw new Error('paperId is required');
     }
-
-    const existing = jobs.get(targetPaperId);
-    if (existing && isActiveStatus(existing.status)) {
-      if (!isStaleActiveRecord(existing)) {
-        throw new Error('该文献已有 RetainPDF 翻译任务在进行');
-      }
-      // 僵死的 active 记录不应永久阻塞重译：标记失败后按新任务重新开始。
-      failJob(existing, new Error('上一次 RetainPDF 任务已中断，已重新发起翻译'));
+    if (startingInFlight.has(targetPaperId)) {
+      throw new Error('该文献已有 RetainPDF 翻译任务在进行');
     }
+    // 同步占位，消除检查 jobs 与 jobs.set 之间跨 await 的双击 TOCTOU 竞态。
+    startingInFlight.add(targetPaperId);
 
-    const { paper } = await resolvePaperPdf(targetPaperId);
-    const detected = await detectRetainPdf();
-    if (!detected.running && !detected.executablePath) {
-      throw new Error('未找到本机安装的 RetainPDF，请先安装或设置 RETAINPDF_EXE');
-    }
-    const { configPath, raw } = await readRetainPdfDesktopConfig();
-    const config = normalizeRetainPdfDesktopConfig(raw);
-    if (!config.ready) {
-      throw new Error(`RetainPDF 配置不完整：${config.missing.join('、')}。请先在 RetainPDF 设置中完成配置`);
-    }
+    try {
+      await ready;
 
-    const now = Date.now();
-    const record = {
-      paperId: targetPaperId,
-      paperTitle: cleanString(paper.title) || path.basename(findPaperPdfPath(paper) || ''),
-      jobId: '',
-      status: 'starting',
-      stage: '',
-      stageDetail: '正在启动 RetainPDF',
-      progress: null,
-      error: '',
-      createdAt: now,
-      updatedAt: now,
-      attachmentId: '',
-      pageCountMismatch: null,
-      configPath,
-      cancelRequested: false,
-      attachAttempts: 0,
-    };
-    jobs.set(targetPaperId, record);
-    publish(record);
-    await persistJobs();
-
-    void (async () => {
-      try {
-        const detected = await ensureRetainPdfRunning();
-        await executeJob(record, detected.apiBase);
-      } catch (error) {
-        if (!record.cancelRequested) {
-          failJob(record, error);
+      const existing = jobs.get(targetPaperId);
+      if (existing && isActiveStatus(existing.status)) {
+        if (!isStaleActiveRecord(existing)) {
+          throw new Error('该文献已有 RetainPDF 翻译任务在进行');
         }
+        // 僵死的 active 记录不应永久阻塞重译：标记失败后按新任务重新开始。
+        failJob(existing, new Error('上一次 RetainPDF 任务已中断，已重新发起翻译'));
       }
-    })();
 
-    return publicJobRecord(record);
+      const { paper } = await resolvePaperPdf(targetPaperId);
+      const detected = await detectRetainPdf();
+      if (!detected.running && !detected.executablePath) {
+        throw new Error('未找到本机安装的 RetainPDF，请先安装或设置 RETAINPDF_EXE');
+      }
+      const { configPath, raw } = await readRetainPdfDesktopConfig();
+      const config = normalizeRetainPdfDesktopConfig(raw);
+      if (!config.ready) {
+        throw new Error(`RetainPDF 配置不完整：${config.missing.join('、')}。请先在 RetainPDF 设置中完成配置`);
+      }
+
+      const now = Date.now();
+      const record = {
+        paperId: targetPaperId,
+        paperTitle: cleanString(paper.title) || path.basename(findPaperPdfPath(paper) || ''),
+        jobId: '',
+        status: 'starting',
+        stage: '',
+        stageDetail: '正在启动 RetainPDF',
+        progress: null,
+        error: '',
+        createdAt: now,
+        updatedAt: now,
+        attachmentId: '',
+        pageCountMismatch: null,
+        configPath,
+        cancelRequested: false,
+        attachAttempts: 0,
+      };
+      jobs.set(targetPaperId, record);
+      publish(record);
+      await persistJobs();
+
+      void (async () => {
+        try {
+          const running = await ensureRetainPdfRunning();
+          await executeJob(record, running.apiBase);
+        } catch (error) {
+          if (!record.cancelRequested) {
+            failJob(record, error);
+          }
+        }
+      })();
+
+      return publicJobRecord(record);
+    } finally {
+      startingInFlight.delete(targetPaperId);
+    }
   }
 
   async function cancelTranslation({ paperId }) {
@@ -1051,6 +1086,7 @@ module.exports = {
   buildRetainPdfJobPayload,
   createRetainPdfIntegration,
   detectRetainPdf,
+  ensureRetainPdfRunning,
   extractRetainPdfProgress,
   findRetainPdfExecutable,
   isStaleActiveRecord,

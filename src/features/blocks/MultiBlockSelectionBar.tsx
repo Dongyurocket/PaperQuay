@@ -5,11 +5,8 @@ import type { PositionedMineruBlock, SelectedExcerpt } from '../../types/reader'
 import { Button, IconButton } from '../../ui/button';
 import { toast } from '../../ui/toast';
 import { cn } from '../../utils/cn';
+import { formatCompactCharCount } from '../../utils/textFormat';
 import type { StructuredBlocksPayload } from './blockSourceExtractor';
-
-function formatCompactCharCount(value: number): string {
-  return value >= 1_000 ? `${(value / 1_000).toFixed(1)}k` : String(value);
-}
 
 export interface MultiBlockSelectionBarProps {
   payload: StructuredBlocksPayload;
