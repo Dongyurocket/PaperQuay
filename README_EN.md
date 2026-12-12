@@ -79,20 +79,20 @@ See [CHANGELOG.md](./CHANGELOG.md) for the full history and [Releases](https://g
 
 | Module | Capabilities |
 | --- | --- |
-| Library | SQLite stores papers, authors, categories, tags, attachments, notes, annotations, and settings; import PDFs by drag and drop and confirm metadata; copy, move, or keep files in place; multi-select actions and composable filters |
+| Library | SQLite stores papers, authors, categories, tags, attachments, notes, annotations, and settings; import PDFs by drag and drop and confirm metadata; copy, move, or keep files in place; denoised stacked-list paper cards (WCAG AA & zero `nested-interactive`), multi-select actions, composable filters, and explicit local-diff "Check Parse-Updated Indexes" |
 | Metadata | OpenAlex lookup by DOI or title with Crossref fallback; LLM extraction from the first page for unmatched Chinese papers; author affiliations, ORCID, paper language, citation keys, and BibTeX export |
 | Categories and tags | Nested categories, drag-and-drop ordering, tags, favorites |
-| Parsing | MinerU API v4 cloud & self-hosted endpoint support; global and per-paper model (`vlm`/`pipeline`), language, and forced-OCR overrides; controlled multi-key concurrency, polling backoff retries, cloud 200-page/200 MB splitting, and self-healing image references |
-| Reader | Linked PDF and block views, annotations, reading heatmap, windowed rendering, immersive mode, zero-shift floating block capsule, Sans/Serif toggle, `76ch` measure, three-line tables with cell/caption KaTeX & Rendered/Screenshot/Compare switcher, unified KaTeX academic macros (multi-`\tag` inline labels & recursive `\left`/`\right` balancing) & LaTeX copy, fake `<sub>`/`<sup>` & dual-layer typography cleanup, `page_aside_text` filtering & figure caption+footnote retention, `code`/`algorithm`/H1–H4 fidelity, direct high-DPI `pdfBlockCrop`, cross-page continuations, per-block AI re-parsing & manual edits (skipping secondary OCR heuristics), and drag/menu figure insertion into notes |
-| Translation | Full-text translation with v2 hash-verified block cache (continuation-aware batching); slot-level layout-preserving HTML table translation (keeps `rowspan`/`colspan`, multi-row headers & formulas, no 32-row truncation, isolated sub-batches, zero requests for numeric-only tables, `<`/`>` safety, and three-line rendering in translated/bilingual modes); selection translation, batch & standalone title translation, glossary and domain style rules, RPM throttling, translated-PDF attachments (with RetainPDF integration on Windows), and attachment language |
+| Parsing | MinerU API v4 cloud & self-hosted endpoint support; multi-page `PDF.js` pre-parse health probe (auto-OCR upfront only on scans/broken CMaps), local `PDF.js` lossless `U+FFFD` recovery sidecar (`pdfjs_repair_patch.json`, original JSON untouched), post-parse quality summaries, residual-`U+FFFD` diagnostic banner & `block-reparse-v3`; global and per-paper model (`vlm`/`pipeline`), language, and forced-OCR overrides; controlled multi-key concurrency, polling backoff retries, cloud 200-page/200 MB splitting, self-healing image references, and preview-then-confirm Settings cache orphan pruning |
+| Reader | Linked PDF and block views, annotations, reading heatmap, windowed rendering, immersive mode, zero-shift floating block capsule, Sans/Serif toggle, `76ch` measure, three-line tables with cell/caption KaTeX & Rendered/Screenshot/Compare switcher, unified KaTeX academic macros & LaTeX copy; fake `<sub>`/`<sup>`, inline math spacing, caption/footnote `$...$`, PUA/UCS-2/`ff`-drop & dual-layer typography cleanup, `page_aside_text` filtering & figure caption+footnote retention; clean cross-block selection (10 non-prose UI groups excluded) & `Ctrl+C` LaTeX/GFM copy; multi-block selection (`Ctrl/Cmd+click`, `Shift+range`, select all blocks in section/page) with 120-block virtual window pinning (low caps removed, 500k anti-OOM ceiling); direct high-DPI `pdfBlockCrop`, cross-page continuations, per-block AI re-parsing & manual edits, and drag/menu figure insertion into notes |
+| Translation | Full-text translation with v2 hash-verified block cache (continuation-aware batching); slot-level layout-preserving HTML table translation (keeps `rowspan`/`colspan`, multi-row headers & formulas, no 32-row truncation, isolated sub-batches, zero requests for numeric-only tables, `<`/`>` safety, and three-line rendering in translated/bilingual modes); selection translation (independent 3,000-char auto-translate guard), batch & standalone title translation, glossary and domain style rules, RPM throttling; multi-language translated-PDF attachments and Windows RetainPDF v5.0.7+ integration (`capabilities`/`credential_ref` plaintext-free reuse & encrypted overrides, `stage-actions`/`retry-stage` translation retry / in-place rerender / full reprocess / partial export, `409 derived_job_active` background takeover, and side-by-side PDF download) |
 | Overviews | Background, problem, method, experiments, findings, conclusions, and limitations saved by section with context-window-aware trimming and source contradiction preservation (`summary-prompt-v6`); cached overviews open instantly |
-| Reader Q&A | SQLite-backed sessions with cross-paper global chats and cross-session search; scoped PDF.js annotation listener guard & IME-safe input; local RAG across current, selected, or whole-library scopes with conditional multi-turn query rewriting; `[S1]` citation badges with hover previews and cross-paper tab jumps, streaming thinking collapse, retry/edit/delete turns, image paste & one-click figure/table/equation prompts, `@page/@refs/@notes/@annotations` & `/` quick templates, sandboxed HTML math/citation rendering, and save/append to notes |
-| Notes | Tiptap rich text, 8 page kinds and 11 templates, wiki links, tags, paper references, excerpt cards, citation styles, note graph, drag/menu paper-figure insertion with captions & size optimization, Obsidian-compatible vault (with safe image round-trip), and BM25 + batched KNN hybrid search |
-| Local RAG | Cosine vector KNN + standalone `rag_chunks_fts` (symmetric math-alphanumeric folding) + short-term exact fallback + RRF hybrid search; `mineru-chunks-v6` Chinese, table-preserving, `page_aside_text`-filtered, cross-page continuation-merging chunking with word-boundary overlaps and per-paper diversity quota; paper-level status filter, batch build/update/retry, and auto-retry |
+| Reader Q&A | SQLite-backed sessions with cross-paper global chats and cross-session search; scoped PDF.js annotation listener guard & IME-safe input; supports default **single-round RAG** and **Adaptive Multi-Round Retrieval** (2–6 max rounds, up to 9 bounded read-only tools incl. `read_paper_figure` with `supportsVision`, `search_notes_and_annotations` `[N*]`/`[ANN*]`, `get_paper_graph_neighbors`, collapsible `RetrievalTraceBlock`, citation folding beyond 12); 6 built-in clean-room **sidebar research skills** (`/xray`, `/card`, `/audit`, `/synthesize`, `/idea`, `/polish`, 0 extra tokens for default QA, L1>L2>L3 prompt layering + real token budgeting, programmatic `locatorState` + `<5ms` deterministic evidence audit, provenance-preserving multi-paper `/synthesize` Map-Reduce, and custom declarative skills with JSON/YAML import/export); `[S1]` citation badges with hover previews & cross-paper jumps, streaming thinking collapse, retry/edit/delete turns, image paste & one-click figure/table/equation prompts, `@page/@refs/@notes/@annotations`, sandboxed HTML math/citation rendering, and mode-mapped `pageKind` save/append to notes |
+| Notes | Tiptap rich text, 8 page kinds and 11 templates, wiki links, tags, paper references, excerpt cards (`note-distill-prompt-v4`: 5 distill modes, multi-block management, KaTeX rendered preview, automatic chunked Map-Reduce when exceeding context budget, multi-block `blockIds`/`pageEndIndex` persistence, scrollable long-source anchors), citation styles, note graph, drag/menu paper-figure insertion with captions & size optimization, Obsidian-compatible vault (with safe image round-trip and path boundary hardening), and BM25 + batched KNN hybrid search |
+| Local RAG | Cosine vector KNN + standalone `rag_chunks_fts` (symmetric math-alphanumeric folding) + short-term exact fallback + RRF hybrid search; `mineru-chunks-v6` Chinese, table-preserving, `page_aside_text`-filtered, `pdfjs_repair_patch.json`-overlaid, cross-page continuation-merging chunking with word-boundary overlaps and per-paper diversity quota; paper-level status filter, batch build/update/retry, auto-retry, and explicit local-diff "Check Parse-Updated Indexes" |
 | Knowledge graph | Paper, note, tag, category, and citation nodes; section-weighted document vectors and adaptive ABTT mutual-kNN semantic edges with bridge preservation and explanations; full local citations, Louvain topic communities, faceted filtering, note health integration, BFS radial layout, LOD, and one-click community cross-paper Q&A or reading-list note generation |
 | Zotero | Reads a temporary copy of `zotero.sqlite`; full import or selective sync after browsing and filtering |
 | Backup | Password-protected single-file `.pqbackup` export and import (`Full Migration`, `Daily Backup`, or `Custom`) including SQLite QA sessions, parse edits, caches, and cross-machine path remapping, with a rollback point after restore |
-| Other | Light and dark themes, grouped settings windows (`Workspace` / `Parsing & AI` / `Data & System`), command palette (`Ctrl+K`), and in-app update checks |
+| Other | Light and dark themes (full light-theme WCAG AA semantic contrast ≥ 4.5:1), unified single settings window (`Workspace` / `Parsing & AI` / `Data & System`), command palette (`Ctrl+K`), and in-app update checks |
 
 See the [User Manual](./docs/USER_MANUAL.zh-CN.md) for operating instructions.
 
@@ -143,18 +143,20 @@ Optional external services:
 
 ## MCP and External Agents
 
-PaperQuay ships an MCP stdio server with `2025-03-26` / `2024-11-05` protocol negotiation and standard tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), letting external agents read local SQLite data directly. It exposes 35 tools (21 read-only, 14 write).
+PaperQuay ships an MCP stdio server with `2025-06-18` / `2025-03-26` / `2024-11-05` protocol negotiation, session-level `structuredContent` (for `>= 2025-03-26`), and standard tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), letting external agents read local SQLite data directly. It exposes **39 tools (25 read-only, 14 write)**, **4 MCP Resources**, and **6 MCP Prompts**.
 
-- **Read-only search**: `get_library_overview`, `search_papers`, `get_paper_details`, `get_paper_brief`, `get_paper_outline`, `get_paper_graph_neighbors`, `search_knowledge_base`, `read_paper_content`, `read_paper_figure`, `list_paper_references`, `export_citations`, `list_annotations`, `search_notes`, `get_note`, `list_note_tags`, `list_note_folders`, `list_categories`, `preview_delete_papers`
-- **Zotero**: `zotero_list_collections`, `zotero_search_items`, `zotero_preview_sync`, `paperquay_sync_from_zotero`
-- **Library writes**: `import_pdfs`, `manage_category`, `set_paper_categories`, `update_paper`, `delete_papers`, `attach_translated_pdf`, `remove_translated_pdf`
-- **Note maintenance**: `create_note`, `update_note`, `delete_note`, `create_note_folder`, `rename_note_folder`, `delete_note_folder`
+- **Read-only search (22)**: `get_library_overview`, `search_papers`, `get_paper_details`, `get_paper_brief`, `get_papers_brief`, `get_paper_outline`, `get_paper_graph_neighbors`, `search_knowledge_base`, `read_paper_content`, `read_paper_figure`, `list_paper_figures_and_tables`, `list_paper_references`, `export_citations`, `list_annotations`, `list_qa_sessions`, `get_qa_session`, `search_notes`, `get_note`, `list_note_tags`, `list_note_folders`, `list_categories`, `preview_delete_papers`
+- **Zotero (3 read + 1 write)**: `zotero_list_collections`, `zotero_search_items`, `zotero_preview_sync`, `paperquay_sync_from_zotero`
+- **Library writes (7)**: `import_pdfs`, `manage_category`, `set_paper_categories`, `update_paper`, `delete_papers`, `attach_translated_pdf`, `remove_translated_pdf`
+- **Note maintenance (6)**: `create_note`, `update_note`, `delete_note`, `create_note_folder`, `rename_note_folder`, `delete_note_folder`
+- **MCP Resources (4)**: static resources `paperquay://library/overview` and `paperquay://notes/charter` (bundled offline), plus dynamic templates `paperquay://paper/{paperId}/brief` and `paperquay://paper/{paperId}/outline`
+- **MCP Prompts (6)**: `paperquay_xray_paper`, `paperquay_build_paper_card`, `paperquay_mece_synthesis`, `paperquay_forensic_audit`, `paperquay_idea_stress_test`, `paperquay_prepare_evidence_packet`
 
 When the desktop app is running, write tools refuse to write by default. Pass `allowWhileAppRunning: true` and the version you read for checked parallel writes. Stale versions return `PAPER_CONFLICT`, `CATEGORY_CONFLICT`, or `NOTE_CONFLICT`.
 
-Set `PAPERQUAY_MCP_WRITE=off` for a read-only server. Set `PAPERQUAY_MCP_EMBEDDING=off` to disable network requests for vector search. Outline, brief, annotation, and figure tools expose both 0-based `pageIndex` and 1-based `pageNumber`; `read_paper_content` defaults to `sourceType: "auto"` (per-page `mineru-markdown` with `pdf-text` fallback) and supports closed page ranges (up to 20 pages) plus `offset` pagination; undeclared arguments return `ignoredParameters` and a soft `warning` (except `update_paper`, which rejects unknown fields strictly).
+Set `PAPERQUAY_MCP_WRITE=off` for a read-only server. Set `PAPERQUAY_MCP_EMBEDDING=off` to disable network requests for vector search. All tools enforce pre-dispatch strict argument validation—unknown keys, missing required fields, or type/enum/range errors return structured error envelopes (`INVALID_ARGUMENTS` with spelling suggestions, `retryable`, and `recoveryHint`). Outline, brief, annotation, and figure tools expose both 0-based `pageIndex` and 1-based `pageNumber`; `search_knowledge_base` supports either `paperId` or multi-paper `paperIds` (up to 30); `read_paper_content` defaults to `sourceType: "auto"` (per-page `mineru-markdown` with `pdf-text` fallback) and supports closed page ranges (up to 20 pages), `offset` pagination, `blockId`/`chunkId` + `around` neighborhood reads, and `maxChars` budgeting, with unified `locatorState`.
 
-**Setup**: the installer bundles the 35-tool MCP server (with `schemaVersion: 2` source-graph manifest and env-free launchers `paperquay-mcp.cmd` / `paperquay-mcp.sh`) with no separate install required. In the installed app, open **Settings → MCP Service**, choose **Standard** (`PaperQuay.exe` + `ELECTRON_RUN_AS_NODE=1` running `resources/paperquay-mcp/server.cjs`) or **Env-free compatible** (`cmd.exe /d /c paperquay-mcp.cmd` on Windows, for clients that disallow `env`), and copy the Proma, Claude / Cursor / Antigravity, or Codex snippet without installing Node.js. In development, Settings auto-detects the absolute path of system Node.js (≥ 22.13) to run `bin/paperquay-mcp.cjs`.
+**Setup**: the installer bundles the 39-tool MCP server (with `schemaVersion: 2` source-graph manifest and env-free launchers `paperquay-mcp.cmd` / `paperquay-mcp.sh`) with no separate install required. In the installed app, open **Settings → MCP Service**, choose **Standard** (`PaperQuay.exe` + `ELECTRON_RUN_AS_NODE=1` running `resources/paperquay-mcp/server.cjs`) or **Env-free compatible** (`cmd.exe /d /c paperquay-mcp.cmd` on Windows, for clients that disallow `env`), and copy the Proma, Claude / Cursor / Antigravity, or Codex snippet without installing Node.js. In development, Settings auto-detects the absolute path of system Node.js (≥ 22.13) to run `bin/paperquay-mcp.cjs`.
 
 **Running MCP from source** (Node.js ≥ 22.13): clone the repository and add the snippet below to your agent config, pointing `--data-dir` to your local PaperQuay data directory (auto-detected if omitted):
 
@@ -162,13 +164,13 @@ Set `PAPERQUAY_MCP_WRITE=off` for a read-only server. Set `PAPERQUAY_MCP_EMBEDDI
 {"servers":{"paperquay":{"type":"stdio","command":"node","args":["<repo>/bin/paperquay-mcp.cjs","--data-dir","<data-dir>"],"enabled":true}}}
 ```
 
-The [`skills/`](./skills) folder contains five companion skills (single source of truth):
+The [`skills/`](./skills) folder contains five self-contained companion skills (single source of truth, free of bare repo-relative paths and verified by `tests/skillsContract.test.mjs`):
 
-- `paperquay-knowledge-search`: evidence, outline, annotation, citation, and graph-neighbor search.
-- `paperquay-notes`: note and folder maintenance.
+- `paperquay-knowledge-search`: evidence, outline, annotation, citation, and graph-neighbor search (with `references/evidence-and-locator.md`).
+- `paperquay-notes`: note and folder maintenance (with `references/notes-charter-summary.md`).
 - `paperquay-zotero-sync`: preview, then sync.
 - `paperquay-library-manage`: library writes.
-- `paperquay-research-workflow`: end-to-end research workflow from landscape survey to synthesis notes.
+- `paperquay-research-workflow`: self-contained research workflow router (`manifest.yaml` + 6 progressive-disclosure `references/*.md` including the `Evidence Packet` handoff contract).
 
 ### Installing Skills from GitHub
 
@@ -180,27 +182,28 @@ node PaperQuay/scripts/sync-skills.cjs --target "<agent-skills-dir>"
 node PaperQuay/scripts/sync-skills.cjs --check --target "<agent-skills-dir>"
 ```
 
-Run `npm run skills:sync` when editing repository skills (auto-detects local skill targets or accepts `--target`), `npm run mcp:sync-config -- --init-proma=<workspace-dir>` (optionally with `--env-free`) to initialize a Proma config with automatic `.bak` backup, and `npm run mcp:doctor` to verify version, tool count, documentation version/count parity, repo bundle source graph, read-only `notes_fts` health, skills sync status, and external client configs (Antigravity, Claude Code, Codex, Cursor, Proma, including env-free launchers and installed bundle hashes).
+Run `npm run skills:sync` when editing repository skills (recursively copies `manifest.yaml` and `references/` with content-hash metadata to auto-detected local skill targets, or accepts `--target` / `--all`), `npm run mcp:sync-config -- --init-proma=<workspace-dir>` (optionally with `--env-free`) to initialize a Proma config with automatic `.bak` backup, and `npm run mcp:doctor` to verify version, tool count, documentation version/count parity, repo bundle source graph, read-only `notes_fts` health, skills sync status, and external client configs (Antigravity, Claude Code, Codex, Cursor, Proma, including env-free launchers and installed bundle hashes).
 
-See the [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) for parameters, client configuration, and retrieval modes.
+See the [MCP Integration Guide](./docs/MCP_AGENT_INTEGRATION.md) for parameters, Resources/Prompts, client configuration, and retrieval modes.
 
 ---
 
 ## Architecture
 
-The Electron main process handles the filesystem, IPC, SQLite persistence, Zotero import, updates, and packaging. The React renderer handles the UI. PDFs use PDF.js, notes use Tiptap / ProseMirror, and data lives in SQLite (sql.js) with sqlite-vec.
+The Electron main process handles the filesystem, IPC, SQLite persistence, Zotero import, updates, and packaging. The React renderer handles the UI. PDFs use PDF.js, notes use Tiptap / ProseMirror, and data lives in SQLite (Node.js built-in `node:sqlite`) with `sqlite-vec`.
 
 | Path | Responsibility |
 | --- | --- |
-| `src/features/literature/` | Library, import, category tree, paper details |
-| `src/features/reader/` | Reader, linked reading, overview, and reading Q&A |
+| `src/features/literature/` | Library, import, category tree, paper details, and RetainPDF integration |
+| `src/features/reader/` | Reader, linked reading, overview, adaptive Q&A, and research skills |
 | `src/features/pdf/` | PDF rendering, overlays, and annotations |
-| `src/features/blocks/` | MinerU block rendering |
+| `src/features/blocks/` | MinerU block rendering, clean selection, and multi-block selection |
 | `src/features/notes/` | Tiptap notes workspace and extensions |
+| `src/shared/` | Shared cross-process modules (typography normalization, PDF.js repair core, research skills, prompt versions) |
 | `src/services/`, `src/platform/electron/` | Renderer IPC wrappers |
 | `electron/` | Main process, preload, and backend commands |
-| `bin/paperquay-mcp.cjs`, `electron/mcp/` | MCP service |
-| `skills/` | Companion Agent Skills |
+| `bin/paperquay-mcp.cjs`, `electron/mcp/` | MCP service (modular `domains/`, Resources, and Prompts) |
+| `skills/` | Companion Agent Skills (`manifest.yaml` and `references/`) |
 | `tests/` | Automated tests |
 
 ---

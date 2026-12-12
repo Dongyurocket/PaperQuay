@@ -20,7 +20,7 @@ Requires Node.js 22.18 or newer (CI uses Node.js 24).
 ```bash
 npm ci                 # install dependencies
 npm run dev            # run the desktop app in development mode
-npm run lint           # run ESLint (0 errors, within --max-warnings baseline)
+npm run lint           # run ESLint (0 errors, 0 warnings via --max-warnings 0)
 npm run typecheck      # run all 6 tsconfig projects (including checkJs)
 npm run build          # bundle preload + typecheck + Vite production build
 npm test               # run tests/*.test.ts and tests/*.test.mjs
@@ -42,8 +42,9 @@ When testing against data, start the app with `--user-data-dir=<empty directory>
 - Update documentation when behavior, settings, release workflow, or user-facing text changes.
 - For UI changes, include screenshots or short recordings when possible. Capture them from the current build with temporary data, and remove personal paths, titles, and API keys.
 - For bug fixes, describe the root cause and how you verified the fix.
-- When changing `bin/paperquay-mcp.cjs`, `electron/mcp/`, or bundled dependencies, also run `npm run mcp:bundle` and `npm run mcp:doctor`.
-- Pull requests run the Build workflow on Windows with Node.js 24 (`npm ci`, `npm run lint`, `npm run typecheck`, `npm run build`, `npm test`, and packaging smoke `node electron/build.cjs --win --x64 --publish never --dir`); make sure it passes.
+- When changing `bin/paperquay-mcp.cjs`, `electron/mcp/`, or bundled dependencies, also run `npm run mcp:bundle` and `node scripts/mcp-doctor.cjs --ci` (plus `npm run mcp:doctor` locally).
+- When changing `skills/`, also run `npm run skills:check` (after `npm run skills:sync` if updating local skill directories) and `node --test tests/skillsContract.test.mjs`.
+- Pull requests run the Build workflow on Windows with Node.js 24 (`npm ci`, `npm run lint`, `npm run typecheck`, `npm run preload:bundle`, `npx vite build`, `npm run mcp:bundle`, `node scripts/mcp-doctor.cjs --ci`, `npm test`, headless UI/axe smoke `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`, and packaging smoke `node electron/build.cjs --win --x64 --publish never --dir`); make sure it passes.
 
 ## Licensing
 

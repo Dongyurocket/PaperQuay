@@ -1,6 +1,6 @@
 # PaperQuay UI 设计系统
 
-> 适用版本：v0.6.4（2026-12-12）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
+> 适用版本：v0.6.4（2026-12-13）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
 
 ## 一、设计令牌
 
@@ -25,7 +25,7 @@
 | `--pq-text` | 正文与标题 | `#1c1917` | `rgba(255,255,255,.92)` |
 | `--pq-reader-body` | 阅读器学术正文（WCAG AAA ≥ 7:1） | `#1f2328` | `rgba(255,255,255,.90)` |
 | `--pq-text-muted` | 次要说明、元信息 | `#57534e` | `rgba(255,255,255,.65)` |
-| `--pq-text-faint` | 占位符、弱提示、图标 | `#6b6a66` | `rgba(255,255,255,.55)` |
+| `--pq-text-faint` | 占位符、弱提示、图标 | `#5f5e5a` | `rgba(255,255,255,.55)` |
 | `--pq-font-reader-serif` | 阅读器学术衬线字体栈（`.pq-reader-serif`） | Georgia / Cambria / Noto Serif SC / Source Han Serif SC 等 | 同浅色 |
 
 > 未引用的令牌（`surface-elevated`、`text-quaternary`、`accent-light`、`accent-text`、`teal`、`success-button-*`、`motion`、`motion-slow`、`bg-solid`、`bg-subtle`）已删除；`tests/uiDesignTokens.test.ts` 会拒绝任何零引用令牌。
@@ -42,31 +42,32 @@
 
 ### 1.4 品牌色与语义色
 
-品牌基色以浅色主题的 `#0f766e`（teal-700）为准；深色主题只提亮，不改色相。浅色 accent 作为文字在白色/浅强调底上均 ≥4.5:1（对应 axe WCAG AA）。
+品牌基色以浅色主题的 `#0d6860`（174.7° 深青绿）为准；深色主题只提亮（`#2dd4bf`，172.5°），不改色相。浅色与深色的 accent 及全部语义色在四级表面及其对应浅底（`--pq-*-bg`）上均达到 WCAG AA ≥4.5:1。
 
 | 令牌 | 用途 | 浅色 | 深色 |
 | --- | --- | --- | --- |
-| `--pq-accent` | 选中态、图标、强调文字 | `#0f766e` | `#2dd4bf` |
-| `--pq-accent-hover` | 悬停 | `#115e59` | `#5eead4` |
+| `--pq-accent` | 选中态、图标、强调文字 | `#0d6860` | `#2dd4bf` |
+| `--pq-accent-hover` | 悬停 | `#0a544e` | `#5eead4` |
+| `--pq-accent-strong` | 更深/更亮强调变体 | `#0a544e` | `#99f6e4` |
 | `--pq-accent-soft` / `--pq-accent-bg` | 浅强调底（胶囊、选中行） | 10% 透明 | 14% 透明 |
 | `--pq-accent-border` | 强调边框 | 22% 透明 | 28% 透明 |
-| `--pq-accent-button-bg` | 主按钮底 | `#0f766e` | `#115e59` |
+| `--pq-accent-button-bg` / `-bg-hover` | 主按钮底 / 悬停 | `#0d6860` / `#0a544e` | `#115e59` / `#0f766e` |
 | `--pq-accent-button-text` | 主按钮文字 | `#ffffff` | `#ecfeff` |
 | `--pq-danger-button-bg` / `-bg-hover` / `-text` | 危险实心按钮 | `#dc2626` / `#b91c1c` / `#ffffff` | `#7f1d1d` / `#991b1b` / `#fee2e2` |
 | `--pq-warning-button-bg` / `-bg-hover` / `-text` | 警告实心按钮 | `#b45309` / `#92400e` / `#ffffff` | `#78350f` / `#92400e` / `#fef3c7` |
 
-实心按钮只用按钮级令牌：浅色是「亮底 + 白字」，深色是「深底 + 浅字」。不要把 `--pq-{semantic}` 当按钮底（深色下它是亮色，叠浅字失去对比度），也不要用 `--pq-{semantic}-bg`（10% 透明，按钮会消失）。危险/警告两组文字对底均 ≥4.5:1（最低为浅色 danger 4.83:1）；success 没有实心按钮场景，对应令牌已删除。
+实心按钮只用按钮级令牌：浅色是「亮底 + 白字」，深色是「深底 + 浅字」。不要把 `--pq-{semantic}` 当按钮底（深色下它是亮色，叠浅字失去对比度），也不要用 `--pq-{semantic}-bg`（10% 透明，按钮会消失）。主按钮与危险/警告两组文字对底均 ≥4.5:1（浅色 accent 6.63:1、深色 accent 7.29:1，最低为浅色 danger 4.83:1）；success 没有实心按钮场景，对应令牌已删除。
 
 语义色必须能靠色相与品牌色区分：
 
-| 语义 | 令牌 | 浅色 | 深色 | 色相 |
+| 语义 | 令牌 | 浅色 | 深色 | 色相（浅 / 深） |
 | --- | --- | --- | --- | --- |
-| 成功 | `--pq-success` | `#16a34a` | `#4ade80` | 142° |
-| 警告 | `--pq-warning` | `#9a3412` | `#fbbf24` | 15° |
-| 危险 | `--pq-danger` | `#dc2626` | `#f87171` | 0° |
-| 信息 | `--pq-info` | `#0891b2` | `#67e8f9` | 192° |
+| 成功 | `--pq-success` | `#146c35` | `#4ade80` | 142.5° / 141.9° |
+| 警告 | `--pq-warning` | `#9a3412` | `#fbbf24` | 15.0° / 43.3° |
+| 危险 | `--pq-danger` | `#a91919` | `#f87171` | 0° / 0° |
+| 信息 | `--pq-info` | `#0b657d` | `#67e8f9` | 192.6° / 187.0° |
 
-> **勿回退**：浅色 `--pq-success` 曾为 `#059669`（161°），与 accent（175°）几乎同色，「MinerU 已解析」与「RAG 已索引」徽标无法区分；深色 accent 曾为 `#86a89f`，与浅色品牌色不是同一颜色。两处均已修正。
+> **勿回退**：浅色 `--pq-success` 曾为 `#059669`（161°），与 accent（175°）几乎同色，「MinerU 已解析」与「RAG 已索引」徽标无法区分；深色 accent 曾为 `#86a89f`，与浅色品牌色不是同一颜色；浅色语义色此前在浅底上不足 4.5:1。以上均已在 v0.6.3 修正并由 `tests/uiContrast.test.ts`（E6）守卫。
 
 ### 1.5 圆角、阴影、动效
 
@@ -95,10 +96,11 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 > `.mineru-table-scroll` 与 `.mineru-table` 同时服务于 MinerU 原始 HTML 表格、纯译文/双语结构化译文表以及 `MarkdownContentComponent` 中的 GFM Markdown 表格；`.mineru-table table` 字号为 `0.93em`，随阅读器缩放联动。
 
-### 1.7 焦点环与 kicker 对比度
+### 1.7 焦点环、kicker 与全表面对比度
 
-- `.pq-input` 的 3px 实心 accent 焦点环与全局 `:focus-visible` 的 2px outline 对相邻表面均 ≥3:1：浅色最低 5.02:1（`#0f766e` 对 `--pq-bg-secondary`；白底 5.47:1），深色最低 8.13:1。
-- 笔记组件 kicker（`--pq-text-primary` on `--pq-accent-bg` 合成到 `--pq-bg-secondary`）≥4.5:1：浅色 14.32:1、深色 9.90:1。
+- `.pq-input` 的 3px 实心 accent 焦点环与全局 `:focus-visible` 的 2px outline 对相邻表面均 ≥3:1：浅色 `#0d6860` 对 `--pq-bg-secondary` 为 **6.08:1**（对 `--pq-bg-primary` 6.35:1、对白底 `--pq-surface-1` 6.63:1），深色 `#2dd4bf` 对 `--pq-bg-secondary` 为 **8.13:1**（对 `--pq-surface-1` 9.35:1）。
+- 笔记组件 kicker（`--pq-text-primary` on `--pq-accent-bg` 合成到 `--pq-bg-secondary`）≥4.5:1：浅色 **14.32:1**、深色 **9.90:1**。
+- 全表面 WCAG AA 守卫（`tests/uiContrast.test.ts` E6）：全部三级文字令牌（`--pq-text` / `--pq-text-muted` / `--pq-text-faint`）与全部语义色（`--pq-accent` / `--pq-success` / `--pq-warning` / `--pq-danger` / `--pq-info`）在浅/深双主题的四级表面（`--pq-bg-primary`、`--pq-surface-1`–`3`）及其对应浅底（`--pq-*-bg`）上均 ≥4.5:1（浅色最差组合为 `--pq-success` 在 `--pq-success-bg`/`--pq-surface-3` 上 **4.71:1**，深色最差组合为 `--pq-danger` 在 `--pq-error-bg`/`--pq-surface-3` 上 **4.57:1**）；`--pq-reader-body` 在阅读表面均达 WCAG AAA ≥7:1。
 - 数值由 `tests/uiContrast.test.ts` 解析真实令牌后计算；改令牌必须同步跑该用例。
 
 ## 二、组件约定
@@ -117,6 +119,9 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 | `.pq-toolbar` / `.pq-workspace-surface` | 工具栏 / 工作区表面 |
 | `.pq-chat-composer` / `.pq-chat-bubble-*` | 对话输入区与气泡 |
 | `.pq-nav-item` | 导航项、分段切换项 |
+| `.pq-paper-list` / `.pq-paper-row` / `.pq-paper-row-card` / `.pq-paper-row-trigger` | 文库堆叠列表容器查询（`<480` / `≥480` / `≥560` / `≥720px` 列宽级联）、`content-visibility: auto` 窗口化与内缩焦点环（外层容器配合语义类 `.pq-paper-list-stack`） |
+| `.pq-reader-serif` / `.pq-equation-overflow-fade` / `.pq-outline-row` | 阅读器学术衬线字体栈、宽公式右端淡出与目录行窗口化 |
+| `.pq-preferences-section-list` / `.pq-graph-canvas` | 设置窗口侧栏可见细滚动条 / 知识图谱画布令牌挂载类 |
 
 新增全局变体（如 `.pq-icon-button-accent`）必须同时适配浅色与深色令牌，并登记在本表。
 
@@ -160,7 +165,7 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 - 快捷键只在 `src/ui/commands.ts` 的注册表中声明：模块调用 `registerCommands()` 登记 `AppCommand`，`shortcut` 写成 `mod+w`、`mod+shift+f` 这类形式，`mod` 在 Windows 为 Ctrl、macOS 为 Cmd。
 - App 层的 `useGlobalShortcuts()` 统一监听并分派；组件不要自行 `window.addEventListener('keydown')` 注册全局快捷键。
-- `useGlobalShortcuts()` 只分派带 `mod` 的组合键，且按键位逐个放行（当前为 `mod+k` 命令面板、`f`、`w`、`,`）；新增其他键位时要同时扩展这里的分派。`mod+w`、`mod+,` 在输入框内不拦截。
+- `useGlobalShortcuts()`（通过 `dispatchGlobalShortcutEvent()`）在输入法合成期外动态分派已注册命令中所有带 `mod` 或 `alt` 修饰键的组合快捷键（`mod+k` 固定开关命令面板）；默认在输入框/可编辑区域内不拦截，仅 `allowInEditable: true` 的命令或 `mod+f` 例外。
 - 当前不可用的命令让 `isAvailable` 返回 `false`，它不会出现在命令面板中，快捷键也不触发。
 
 ### 2.6 顶栏、工具行与按钮尺寸
@@ -174,11 +179,11 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 ### 2.7 设置窗口公共原语（`src/app/settings/settingsPrimitives.tsx`）
 
-`AppSettingsWindow` 与 `ReaderPreferencesWindow` 共用同一套壳层与三层表单层次（画布分组标题 + `--pq-surface-1` 卡片 + `divide-y` 细分隔线，禁止三层卡片嵌套阴影）：
+自 v0.6.3 起，原双设置窗口已收敛为**单一设置窗口 `ReaderPreferencesWindow`**（原 `AppSettingsWindow` 已移除，由 `tests/appSettingsModuleStructure.test.mjs` 守卫）。应用侧栏、文库与阅读器均通过 `emitOpenPreferences()` 打开同一窗口，并在 `ReaderPreferencesContent` 中复用 `src/app/settings/` 下的 `BackupTransferSection`、`McpSettingsSection`、`UpdateSettingsSection` 与三层表单层次（画布分组标题 + `--pq-surface-1` 卡片 + `divide-y` 细分隔线，禁止三层卡片嵌套阴影）：
 
 | 原语 | 用途 |
 | --- | --- |
-| `SettingsSidebarNav` | `w-56` 分组单行侧栏导航（阅读器设置分为「常规与文库 / 解析与 AI / 数据与系统」三组共 10 项） |
+| `SettingsSidebarNav` | `w-56` 分组单行侧栏导航，共 3 组 10 项（`buildReaderPreferencesSections()`）：**常规与文库**（通用 / 文库与 Zotero / 阅读显示）、**解析与 AI**（AI 模型 / 文档解析 / 翻译 / 概览与问答，兼容旧入口 `embedding` 重定向至 `models`）、**数据与系统**（备份与迁移 / MCP 服务 / 软件更新） |
 | `SettingsSectionHeader` | 主标题优先顶栏 + `Button` 关闭控件 |
 | `SettingsGroup` / `SettingsField` | 分组卡片容器（`--pq-radius-md` + `--pq-shadow-soft`）与字段包装 |
 | `SettingsRow` | 支持 `inline` 左右对照与 `stacked` 堆叠布局 |
@@ -202,12 +207,14 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 5. **不用 CSS 属性选择器「补丁」修正硬编码色**（已删除的 `.pq-saas-scope [class*="text-slate-900"]` 就是反例），直接改源码用令牌。
 6. **不在未验证深色主题的情况下提交配色改动**。
 7. **实心强调 / 危险 / 警告按钮只用按钮级令牌**（`--pq-*-button-bg/-text`），不写裸 `text-white`；由 `tests/uiDesignTokens.test.ts` 守卫。
+8. **不使用半透明白底逃逸**（`bg-white/*`、`dark:bg-white/*`）或未配对的浅色 `bg-white` / `bg-slate-50`，一律改用 `var(--pq-surface-*)`；由 `tests/uiDesignTokens.test.ts`（E1 / E6）守卫。
 
 ## 五、已知约束
 
-- 浅色 `--pq-success`（3.30:1）对白底未达 WCAG AA 4.5:1，用于徽标、图标、加粗小字，不用于正文；需要正文级使用时另立更深的令牌，不直接加深品牌色。浅色 `--pq-accent` 已为 `#0f766e`：对白底 5.47:1、对 `--pq-bg-secondary` 5.02:1，可用于正文级强调。
-- 深色主按钮 `#ecfeff` on `#115e59` 为 7.29:1；深色 accent、success 对深底均在 9:1 以上。
-- 部分组件保留 `dark:bg-*`、`dark:text-*` 成对覆盖，用于语义令牌未覆盖的「浅底深字 / 深底浅字」反转场景，不要盲目删除。
+- 浅色与深色两套主题下，全部语义色（`--pq-accent`、`--pq-success`、`--pq-warning`、`--pq-danger`、`--pq-info`）与三级文字色（`--pq-text`、`--pq-text-muted`、`--pq-text-faint`）在四级表面及对应浅底（`--pq-*-bg`）上均已升至 WCAG AA ≥4.5:1（浅色 `--pq-accent` `#0d6860` 对白底 6.63:1、对 `--pq-bg-secondary` 6.08:1；浅色 `--pq-success` `#146c35` 对白底 6.51:1、最差浅底组合 4.71:1），可直接用于正文级状态文字与徽标。
+- 主按钮浅色 `#ffffff` on `#0d6860` 为 6.63:1，深色 `#ecfeff` on `#115e59` 为 7.29:1；深色 `--pq-accent`、`--pq-success` 对 `--pq-surface-1` 分别为 9.35:1 与 9.99:1（对全部深底均 ≥8:1）。
+- 全仓已清零 `bg-white/*` / `dark:bg-white/*`、硬编码调色板与裸 `text-white`，仅在 `tests/uiDesignTokens.test.ts` 白名单中保留两处刻意白底：`ToggleRow` 白色滑块圆点（`src/app/settings/settingsPrimitives.tsx`）与 PDF 切片预览衬底（`BlockReparseModal.tsx`）。
+- 极少数依赖深浅反转的表面若保留 `dark:` 成对覆盖，必须同步验证深浅主题对比度并通过 `tests/uiDesignTokens.test.ts` 与 `tests/uiContrast.test.ts`。
 
 ## 六、修改令牌的流程
 

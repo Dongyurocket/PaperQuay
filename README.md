@@ -79,20 +79,20 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 | 模块 | 能力 |
 | --- | --- |
-| 文献库 | SQLite 保存论文、作者、分类、标签、附件、笔记、批注和设置；拖拽导入 PDF，入库前确认元数据；支持复制、移动、保留原路径，多选批量和组合筛选 |
+| 文献库 | SQLite 保存论文、作者、分类、标签、附件、笔记、批注和设置；拖拽导入 PDF，入库前确认元数据；支持复制、移动、保留原路径，统一堆叠列表减噪展示（WCAG AA 无障碍）、多选批量、组合筛选与显式「检查受解析更新影响的索引」 |
 | 元数据 | 按 DOI 或标题查询 OpenAlex，Crossref 兜底；中文论文未命中时由模型提取首页信息；支持作者单位、ORCID、论文语言、引用键和 BibTeX 导出 |
 | 分类与标签 | 多级分类、拖拽排序、标签、收藏 |
-| 文档解析 | MinerU API v4 解析与自建本地端点支持；全局与单篇可配模型版本（`vlm`/`pipeline`）、语言与强制 OCR；多 Key 受控并发与轮询退避重试；官方云端 200 页/200 MB 自动分卷合并、解析缓存自愈 |
-| 阅读器 | PDF 与结构块联动、批注、阅读热力、长文档窗口化与零位移悬浮操作胶囊；无衬线/衬线学术排版、76ch 行宽、三线表与单元格 KaTeX（支持渲染/截图/对照切换）、全仓库统一 KaTeX 学术宏（含多 `\tag` 降级与嵌套 `\left`/`\right` 配平）与复制 LaTeX；假 `<sub>`/`<sup>` 与双层排版归一、过滤 `page_aside_text` 并保留图注与图脚注、`code`/`algorithm`/H1–H4 保真、局部高倍 PDF 切片、跨页逻辑续段、单块 AI 重析与手改保护（跳过二次 OCR 启发式清洗），支持结构块/PDF 切片拖入笔记 |
-| 翻译 | 全文翻译与块级指纹缓存（跨页续段不断批）；结构化 HTML 表格槽位级保排版翻译（保留 `rowspan`/`colspan`/多级表头/公式，取消 32 行大表截断按子批次隔离调度，纯数值表 0 请求保留，纯译文/双语三线表渲染与 `<`/`>` 防截断）；划词翻译、批量/独立标题翻译；支持术语表、领域风格规则、RPM 限速、中文文献跳过及附加译版 PDF |
+| 文档解析 | MinerU API v4 解析与自建本地端点支持；解析前多页 `PDF.js` 健康探针（仅扫描件/坏 CMap 首次直切强制 OCR）、本地 `PDF.js` 无损恢复 `U+FFFD` 派生 sidecar（`pdfjs_repair_patch.json`，不改写原始 JSON）、解析质量摘要、残余 `U+FFFD` 诊断条与 `block-reparse-v3`；全局与单篇可配模型版本（`vlm`/`pipeline`）、语言与强制 OCR；多 Key 受控并发与轮询退避重试、官方云端 200 页/200 MB 自动分卷合并、解析缓存自愈与设置页预览式冗余缓存清理 |
+| 阅读器 | PDF 与结构块联动、批注、阅读热力、长文档窗口化与零位移悬浮操作胶囊；无衬线/衬线学术排版、76ch 行宽、三线表与单元格 KaTeX（支持渲染/截图/对照切换）、全仓库统一 KaTeX 学术宏与复制 LaTeX；假 `<sub>`/`<sup>`、行内公式边界空格、图/表注 `$...$`、PUA/UCS-2/`ff` 掉字与双层排版归一、过滤 `page_aside_text` 并保留图注与图脚注；跨块划词净化（隔离 10 类非正文控件）与 `Ctrl+C` 高保真还原 `$...$`/`$$...$$`/GFM 表格；块级多选（`Ctrl/Cmd+单击`、`Shift+连选`、选中本节/当前页全部块）与 120 块虚拟窗口固定（解除低长度硬截断，500k 防 OOM 上限）；局部高倍 PDF 切片、跨页逻辑续段、单块 AI 重析与手改保护、结构块/PDF 切片拖入笔记 |
+| 翻译 | 全文翻译与块级指纹缓存（跨页续段不断批）；结构化 HTML 表格槽位级保排版翻译（保留 `rowspan`/`colspan`/多级表头/公式，取消 32 行大表截断按子批次隔离调度，纯数值表 0 请求保留，纯译文/双语三线表渲染与 `<`/`>` 防截断）；划词翻译（自动划词独立 3,000 字符保护阈值）、批量/独立标题翻译、术语表、领域风格规则、RPM 限速与中文文献跳过；支持多语种/多版本译版 PDF 附件及 Windows RetainPDF v5.0.7+ 全链路集成（`capabilities`/`credential_ref` 无明文凭证复用与加密覆盖、`stage-actions`/`retry-stage` 仅重试翻译/原地重渲染/彻底重跑/部分导出、后台接管与双栏对照 PDF 下载） |
 | 论文概览 | 按背景、问题、方法、实验、发现、结论和局限分节保存，上下文预算自适应裁剪，保留原文内部数值矛盾（`summary-prompt-v6`），打开即读缓存 |
-| 阅读器问答 | SQLite 持久化与跨文献全局会话、跨会话搜索；PDF.js 批注全局事件隔离与 IME 安全输入；基于本地 RAG（当前文献/选定文献/全库）与多轮条件 Query 改写；`[S1]` 引用悬停预览与跨文献新标签跳转、流式思考折叠、重试/编辑/删除、`Ctrl+V` 贴图与图表公式块一键提问、`@page/@refs/@notes/@annotations` 与 `/` 快捷模板、HTML 沙盒公式定位及存为/追加笔记 |
-| 笔记 | Tiptap 富文本；8 种页面类型和 11 个模板；双链、标签、文献引用、摘录卡、引用样式、笔记图谱、支持从文献拖拽/菜单插入带图注图片、Obsidian 兼容 vault（含图片安全往返）及 BM25 + 批量 KNN 混合检索 |
-| 本地 RAG | 向量 KNN（余弦距离）+ FTS5 独立内容表（数学字母对称折叠）+ 短词精确兜底 + RRF 混合检索；`mineru-chunks-v6` 中文/长表保结构、过滤 `page_aside_text`、跨页逻辑续段合并与词边界重叠分块、单篇多样性配额；文献级状态筛选、选中批量建立/更新/重试与自动重试 |
+| 阅读器问答 | SQLite 持久化与跨文献全局会话、跨会话搜索；PDF.js 批注全局事件隔离与 IME 安全输入；支持默认**单轮 RAG**与**自适应多轮检索**（2–6 轮上限、最多 9 个有界只读工具，含 `read_paper_figure` 视觉附件、`search_notes_and_annotations` `[N*]`/`[ANN*]` 与 `get_paper_graph_neighbors`、可折叠检索轨迹与超 12 条引用折叠）；内置 6 个洁净室**侧栏科研技能模式**（`/xray` `/card` `/audit` `/synthesize` `/idea` `/polish`，普通问答 0 额外 Token、L1>L2>L3 提示词优先级链、程序化 `locatorState` 与 `<5ms` 确定性证据审计、多篇 `/synthesize` 保溯源 Map-Reduce 及支持 JSON/YAML 导入导出的自定义声明式技能）；`[S1]` 引用悬停预览与跨文献新标签跳转、流式思考折叠、重试/编辑/删除、`Ctrl+V` 贴图、图表公式块一键提问、`@page/@refs/@notes/@annotations`、HTML 沙盒公式定位及按模式映射 `pageKind` 存为/追加笔记 |
+| 笔记 | Tiptap 富文本；8 种页面类型和 11 个模板；双链、标签、文献引用、摘录卡（`note-distill-prompt-v4`：5 档提炼模式、多块真源管理、KaTeX 渲染预览、超上下文预算自动分段 Map-Reduce、多块 `blockIds`/`pageEndIndex` 持久化与长原文限高滚动）、引用样式、笔记图谱、支持从文献拖拽/菜单插入带图注图片、Obsidian 兼容 vault（含图片安全往返与路径边界防护）及 BM25 + 批量 KNN 混合检索 |
+| 本地 RAG | 向量 KNN（余弦距离）+ FTS5 独立内容表（数学字母对称折叠）+ 短词精确兜底 + RRF 混合检索；`mineru-chunks-v6` 中文/长表保结构、过滤 `page_aside_text`、叠合 `pdfjs_repair_patch.json`、跨页逻辑续段合并与词边界重叠分块、单篇多样性配额；文献级状态筛选、选中批量建立/更新/重试、自动重试与显式本地比对「检查受解析更新影响的索引」 |
 | 知识图谱 | 文献、笔记、标签、分类和引用节点；章节加权文档向量与自适应 ABTT 互近邻语义边（带桥接保护与可解释性）；全量本地互引、Louvain 主题社区发现、多维分面筛选、笔记体检联动、BFS 同心局部径向布局、LOD 与社区一键跨文献问答/生成阅读清单 |
 | Zotero | 读取 `zotero.sqlite` 临时副本，不改原库；支持全量导入或按分类、条件检索后选择性同步 |
 | 备份 | 密码保护的 `.pqbackup` 单文件导出与导入（完整迁移 / 日常备份 / 自定义）；完整包含 SQLite 问答会话、解析编辑层、缓存与跨机路径自动重映射，导入后重启替换并保留回滚点 |
-| 其他 | 浅色 / 深色主题、分组设置窗口（常规与文库 / 解析与 AI / 数据与系统）、命令面板（`Ctrl+K`）、应用内更新检查 |
+| 其他 | 浅色 / 深色主题（浅色语义字色全量 WCAG AA ≥ 4.5:1）、统一单设置窗口（常规与文库 / 解析与 AI / 数据与系统）、命令面板（`Ctrl+K`）、应用内更新检查 |
 
 操作步骤见[用户手册](./docs/USER_MANUAL.zh-CN.md)。
 
@@ -143,18 +143,20 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## MCP 与外部 Agent
 
-PaperQuay 内置 MCP stdio 服务，支持 `2025-03-26` / `2024-11-05` 协议协商与标准工具 `annotations`（`readOnlyHint`/`destructiveHint` 等），外部 Agent 可直接读取本地 SQLite。当前提供 35 个工具（只读 21、写入 14）。
+PaperQuay 内置 MCP stdio 服务，支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商、会话级 `structuredContent`（`>= 2025-03-26`）与标准工具 `annotations`（`readOnlyHint`/`destructiveHint` 等），外部 Agent 可直接读取本地 SQLite。当前提供 **39 个工具（只读 25、写入 14）**、**4 个 MCP Resources** 与 **6 个 MCP Prompts**。
 
-- **只读检索**：`get_library_overview`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_paper_outline`、`get_paper_graph_neighbors`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_paper_references`、`export_citations`、`list_annotations`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
-- **Zotero**：`zotero_list_collections`、`zotero_search_items`、`zotero_preview_sync`、`paperquay_sync_from_zotero`
-- **文库写入**：`import_pdfs`、`manage_category`、`set_paper_categories`、`update_paper`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`
-- **笔记维护**：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`
+- **只读检索（22）**：`get_library_overview`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_papers_brief`、`get_paper_outline`、`get_paper_graph_neighbors`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_paper_figures_and_tables`、`list_paper_references`、`export_citations`、`list_annotations`、`list_qa_sessions`、`get_qa_session`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
+- **Zotero（3 读 + 1 写）**：`zotero_list_collections`、`zotero_search_items`、`zotero_preview_sync`、`paperquay_sync_from_zotero`
+- **文库写入（7）**：`import_pdfs`、`manage_category`、`set_paper_categories`、`update_paper`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`
+- **笔记维护（6）**：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`
+- **MCP Resources（4）**：静态资源 `paperquay://library/overview`、`paperquay://notes/charter`（随包离线可用），以及动态模板 `paperquay://paper/{paperId}/brief`、`paperquay://paper/{paperId}/outline`
+- **MCP Prompts（6）**：`paperquay_xray_paper`、`paperquay_build_paper_card`、`paperquay_mece_synthesis`、`paperquay_forensic_audit`、`paperquay_idea_stress_test`、`paperquay_prepare_evidence_packet`
 
 桌面应用运行时，写工具默认拒绝写入。需要并行写入时传 `allowWhileAppRunning: true`，并携带读取到的版本；版本冲突会返回 `PAPER_CONFLICT`、`CATEGORY_CONFLICT` 或 `NOTE_CONFLICT`。
 
-`PAPERQUAY_MCP_WRITE=off` 可全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 可禁用向量检索的网络请求。大纲、概览、批注与图表全线双标 `pageIndex`（0-based）与 `pageNumber`（1-based）；`read_paper_content` 默认 `sourceType: "auto"` 按页优先 `mineru-markdown`、缺页回退 `pdf-text`，支持页范围（闭区间 ≤ 20 页）与 `offset` 分页；除 `update_paper` 严格拒参外，其余工具收到未声明参数时返回 `ignoredParameters` 与软 `warning`。
+`PAPERQUAY_MCP_WRITE=off` 可全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 可禁用向量检索的网络请求。所有工具在执行前均进行严格参数校验，传入未知参数、缺失必填项或类型/枚举/边界越界时返回结构化错误信封（`INVALID_ARGUMENTS`，附拼写建议、`retryable` 与 `recoveryHint`）。大纲、概览、批注与图表全线双标 `pageIndex`（0-based）与 `pageNumber`（1-based）；`search_knowledge_base` 支持 `paperId` 或多篇 `paperIds`（最多 30 篇）；`read_paper_content` 默认 `sourceType: "auto"` 按页优先 `mineru-markdown`、缺页回退 `pdf-text`，支持页范围（闭区间 ≤ 20 页）、`offset` 分页、`blockId`/`chunkId` + `around` 邻域定位与 `maxChars` 预算控制，并统一返回 `locatorState`。
 
-**接入方式**：安装包已内置 35 工具 MCP 服务（含 `schemaVersion: 2` 源码图清单与免 `env` 启动器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`），无需单独安装。安装版打开“设置 → MCP 服务”，可切换**标准模式**（`PaperQuay.exe` + `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`）或**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，适用于禁用 `env` 的客户端），复制 Proma、Claude / Cursor / Antigravity 或 Codex 配置，无需另装 Node.js。开发模式下自动探测系统 Node.js（≥ 22.13）绝对路径运行 `bin/paperquay-mcp.cjs`。
+**接入方式**：安装包已内置 39 工具 MCP 服务（含 `schemaVersion: 2` 源码图清单与免 `env` 启动器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`），无需单独安装。安装版打开“设置 → MCP 服务”，可切换**标准模式**（`PaperQuay.exe` + `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`）或**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，适用于禁用 `env` 的客户端），复制 Proma、Claude / Cursor / Antigravity 或 Codex 配置，无需另装 Node.js。开发模式下自动探测系统 Node.js（≥ 22.13）绝对路径运行 `bin/paperquay-mcp.cjs`。
 
 **源码运行 MCP**（Node.js ≥ 22.13）：克隆仓库后，把下面的片段放进 Agent 配置，`--data-dir` 指向本机 PaperQuay 数据目录（未指定时服务会自动探测）：
 
@@ -162,13 +164,13 @@ PaperQuay 内置 MCP stdio 服务，支持 `2025-03-26` / `2024-11-05` 协议协
 {"servers":{"paperquay":{"type":"stdio","command":"node","args":["<仓库>/bin/paperquay-mcp.cjs","--data-dir","<数据目录>"],"enabled":true}}}
 ```
 
-仓库 [`skills/`](./skills) 提供五个配套 Skill，是唯一事实源：
+仓库 [`skills/`](./skills) 提供五个自包含配套 Skill，是唯一事实源（无裸仓库相对路径，由 `tests/skillsContract.test.mjs` 契约门禁校验）：
 
-- `paperquay-knowledge-search`：证据检索。
-- `paperquay-notes`：笔记维护。
+- `paperquay-knowledge-search`：证据检索（附 `references/evidence-and-locator.md`）。
+- `paperquay-notes`：笔记维护（附 `references/notes-charter-summary.md`）。
 - `paperquay-zotero-sync`：预检后同步。
 - `paperquay-library-manage`：文库写入。
-- `paperquay-research-workflow`：任务级科研流程。
+- `paperquay-research-workflow`：科研流程路由器（含 `manifest.yaml` 与 6 份渐进披露 `references/*.md` 及 `Evidence Packet` 交接契约）。
 
 ### 从 GitHub 安装 Skills
 
@@ -180,29 +182,30 @@ node PaperQuay/scripts/sync-skills.cjs --target "<Agent skills 目录>"
 node PaperQuay/scripts/sync-skills.cjs --check --target "<Agent skills 目录>"
 ```
 
-常见目录：Proma 为工作区的 `skills/`；Claude Code 为 `~/.claude/skills`；Codex 为 `~/.codex/skills`；统一规范目录为 `~/.agent-skills-canonical`；其他 Agent 以其文档为准。安装器只复制 `paperquay-*` 目录并写入 `paperquay-skill.json` 版本元数据（遇到软链自动写入真实目标），不会改动目标里的其他 Skill。
+常见目录：Proma 为工作区的 `skills/`；Claude Code 为 `~/.claude/skills`；Codex 为 `~/.codex/skills`；统一规范目录为 `~/.agent-skills-canonical`；其他 Agent 以其文档为准。安装器会递归复制 `paperquay-*` 目录（含 `manifest.yaml` 与 `references/`）并写入 `paperquay-skill.json` 版本与递归内容哈希元数据（遇到软链自动写入真实目标），不会改动目标里的其他 Skill。
 
-维护仓库内的 Skill 时运行 `npm run skills:sync`（自动同步已探测到的本机目标目录，也可用 `--target` 指定）；`npm run mcp:sync-config -- --init-proma=<工作区目录>`（可加 `--env-free`）可初始化 Proma 配置并自动生成 `.bak` 备份；`npm run mcp:doctor` 检查版本、工具数、文档版本头与工具计数、仓库 bundle 源码图、数据目录、只读 `notes_fts` 健康、Skills 同步状态以及 Antigravity / Claude Code / Codex / Cursor / Proma 客户端配置（含免 `env` 启动器与安装态哈希校验）。
+维护仓库内的 Skill 时运行 `npm run skills:sync`（自动同步已探测到的本机目标目录，也可用 `--target` 或 `--all` 指定）；`npm run mcp:sync-config -- --init-proma=<工作区目录>`（可加 `--env-free`）可初始化 Proma 配置并自动生成 `.bak` 备份；`npm run mcp:doctor` 检查版本、工具数、文档版本头与工具计数、仓库 bundle 源码图、数据目录、只读 `notes_fts` 健康、Skills 同步状态以及 Antigravity / Claude Code / Codex / Cursor / Proma 客户端配置（含免 `env` 启动器与安装态哈希校验）。
 
-参数、客户端配置和检索模式见 [MCP 接入指南](./docs/MCP_AGENT_INTEGRATION.md)。
+参数、Resources/Prompts、客户端配置和检索模式见 [MCP 接入指南](./docs/MCP_AGENT_INTEGRATION.md)。
 
 ---
 
 ## 技术架构
 
-Electron 主进程负责文件系统、IPC、SQLite 持久化、Zotero 导入、更新和打包；React 渲染进程负责界面。PDF 使用 PDF.js，笔记使用 Tiptap / ProseMirror，数据存于 SQLite（sql.js）和 sqlite-vec。
+Electron 主进程负责文件系统、IPC、SQLite 持久化、Zotero 导入、更新和打包；React 渲染进程负责界面。PDF 使用 PDF.js，笔记使用 Tiptap / ProseMirror，数据存于 SQLite（Node.js 内置 `node:sqlite`）和 `sqlite-vec`。
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/features/literature/` | 文献库、导入、分类树、文献详情 |
-| `src/features/reader/` | 阅读器、联动阅读、概览与阅读问答 |
+| `src/features/literature/` | 文献库、导入、分类树、文献详情与 RetainPDF 集成 |
+| `src/features/reader/` | 阅读器、联动阅读、概览、自适应问答与科研技能层 |
 | `src/features/pdf/` | PDF 渲染、覆盖层与批注 |
-| `src/features/blocks/` | MinerU 结构块渲染 |
+| `src/features/blocks/` | MinerU 结构块渲染、净化划词与块级多选 |
 | `src/features/notes/` | Tiptap 笔记工作区与扩展 |
+| `src/shared/` | 主进程与渲染进程共享模块（排版归一、PDF.js 修复核心、科研技能、提示词版本等） |
 | `src/services/`、`src/platform/electron/` | 渲染进程的 IPC 封装 |
 | `electron/` | 主进程、preload 与后端命令 |
-| `bin/paperquay-mcp.cjs`、`electron/mcp/` | MCP 服务 |
-| `skills/` | 配套 Agent Skills |
+| `bin/paperquay-mcp.cjs`、`electron/mcp/` | MCP 服务（含模块化 `domains/`、Resources 与 Prompts） |
+| `skills/` | 配套 Agent Skills（含 `manifest.yaml` 与 `references/`） |
 | `tests/` | 自动化测试 |
 
 ---

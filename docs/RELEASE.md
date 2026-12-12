@@ -8,7 +8,8 @@
 - `CHANGELOG.md` 已新增本版本条目。
 - `.github/release-notes.md` 已改为本次实际变更（`{{VERSION}}` 为版本占位符），否则 Release 会沿用上一版说明。
 - 活文档版本头与关键变更已同步（如 `docs/MCP_AGENT_INTEGRATION.md`、`docs/USER_MANUAL.zh-CN.md`、`docs/architecture/*.md`、`README.md`、`README_EN.md`）。
-- `npm ci`、`npm run lint`、`npm run typecheck`（六个 tsc 项目）、`npm run build`、`npm test`、`npm run mcp:bundle` 与 `npm run mcp:doctor` 通过（确认 `schemaVersion: 2` bundle 源码图、免 `env` 启动器、工具数与文档版本头一致）。Windows 构建报 `Access is denied` 时，按 [DEVELOPMENT.zh-CN.md](./DEVELOPMENT.zh-CN.md#windows-构建报-access-is-denied) 把 `TEMP`/`TMP` 指到仓库内目录。
+- `npm ci`、`npm run lint`（`--max-warnings 0`，0 error / 0 warning）、`npm run typecheck`（六个 tsc 项目，含 `electron/` + `bin/` + `src/shared/` 100% `checkJs`）、`npm run build`、`npm test`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（以及本机 `npm run mcp:doctor`）与无头 UI/无障碍冒烟（`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`）通过（确认 `schemaVersion: 2` bundle 源码图、免 `env` 启动器、工具数与文档版本头一致）。Windows 构建报 `Access is denied` 时，按 [DEVELOPMENT.zh-CN.md](./DEVELOPMENT.zh-CN.md#windows-构建报-access-is-denied) 把 `TEMP`/`TMP` 指到仓库内目录。
+- 涉及 `skills/` 更新时，先运行 `npm run skills:sync`（本机多目录可加 `-- --all`），并确认 `npm run skills:check` 与 `node --test tests/skillsContract.test.mjs` 通过。
 - 在 Windows 安装包上完成核心回归：启动、打开已有论文、导入 PDF、打开笔记、设置页和退出。验证使用 `--user-data-dir=<空目录>` 或一次性数据副本，不写入真实文库。
 - 涉及备份或恢复的改动：额外做一次导出与导入 smoke，包内含 MinerU 缓存和源机上打开过的 PDF，确认恢复后两者都能打开。
 - 没有提交 API key、数据库、PDF、解析结果或构建产物。
@@ -27,7 +28,7 @@ git push origin app-vX.Y.Z
 `.github/workflows/release.yml` 在推送 `app-v*` 标签时运行（也可手动触发，此时版本取 `package.json`），包含四个作业：
 
 1. `create-release`（`ubuntu-latest`）：创建或复用同名 Draft Release，标题为 `PaperQuay vX.Y.Z`，正文取自 `.github/release-notes.md`。
-2. `verify`（`windows-latest`、Node.js 24）：打包前先运行 `npm ci`、`npm run lint`、`npm run typecheck`、`npm run build` 和 `npm test`。
+2. `verify`（`windows-latest`、Node.js 24）：打包前依次运行 `npm ci`、`npm run lint`、`npm run typecheck`、`npm run preload:bundle`、`npx vite build`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm test` 与无头 UI/无障碍冒烟（`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`）。
 3. `build-electron`（`windows-latest`、Node.js 24）：运行 `npm ci`、`npm run build` 和 `node electron/build.cjs --win --x64 --publish never`（自动执行 `bundlePreload`、`bundleMcp` 与 `afterPack` 断言），上传 `.exe`（及 `.msi`，如有）、`.blockmap` 和 `stable.yml`，并删除旧的 `latest*.yml`。
 4. `publish-release`（`ubuntu-latest`）：待 `verify` 与 `build-electron` 全部成功后将 Draft 转为正式发布。
 

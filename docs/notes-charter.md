@@ -45,7 +45,7 @@
 
 ## 4. 外部 Agent 与 MCP 写入边界
 
-- 应用内不再提供独立的 Agent 工作区或笔记 AI 润色；写作入口只保留手工编辑和阅读器问答/摘录。外部 Agent 一律经 MCP 写入同一条笔记存储路径。
+- 应用内不再提供独立的 Agent 工作区或对已有笔记的后台自动 AI 润色/改写；写作入口只保留手工编辑和阅读器问答/摘录。阅读器侧栏提供显式触发的科研技能模式（内置 `/xray`、`/card`、`/audit`、`/synthesize`、`/idea`、`/polish` 及声明式自定义模式），仅在用户手动将问答结果保存为笔记时按模式映射 `pageKind`（`paper-card` / `synthesis` / `concept` / `qa`），不自动改写已有笔记或锚点。外部 Agent 一律经 MCP 写入同一条笔记存储路径。
 - MCP 写入要求：标题与正文不能同时为空，`type` 与 `pageKind` 只接受白名单值，标签最多保留前 30 个。桌面应用运行时默认拒绝写入；传 `allowWhileAppRunning: true` 并行写入时必须携带 `expectedUpdatedAt`（级联删文件夹还需 `expectedFolderVersions`），冲突返回 `NOTE_CONFLICT`，不静默覆盖。`PAPERQUAY_MCP_WRITE=off` 全局只读；存在待应用 `.pqbackup` 恢复时返回 `BACKUP_RESTORE_PENDING`。
 - `update_note` 支持 Markdown `content` 或结构化 Tiptap `contentJson`（`contentFormat: "tiptap-json"`，两者互斥）；需要无损保留复杂富文本或摘录锚点块时，优先基于 `get_note` 返回的 `contentJson` 精确修改。
 - 含锚点的笔记更新正文时，必须保留每个 `paperquay://anchor/<id>` 链接（或对应 `noteAnchorBlock`）；缺失锚点返回 `NOTE_ANCHOR_MISSING`，只允许改标题、标签、文件夹与页面类型。
