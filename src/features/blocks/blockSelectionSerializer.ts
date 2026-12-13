@@ -4,6 +4,7 @@ import { normalizeStructuredSelectionText } from '../../utils/text.ts';
 const IGNORED = '[data-pq-selection-ignore="true"], button, [role="toolbar"]';
 const DISPLAY_MATH = '[data-pq-math="display"], .katex-display';
 const MATH = `${DISPLAY_MATH}, .katex`;
+const CONTENT_MEDIA = `${MATH}, img, svg, canvas, video, audio`;
 const INPUT = 'input, textarea, select';
 const BLOCK = '[data-block-id], p, li, h1, h2, h3, h4, h5, h6, blockquote, pre, tr, ul, ol, div, section';
 
@@ -51,6 +52,41 @@ export function expandMathSelectionRange(range: Range, rootContainer?: HTMLEleme
   return expanded;
 }
 
+function rangeHasOverlapWithElement(element: Element, range: Range): boolean {
+  if (!element.firstChild) {
+    return range.startContainer !== element && range.endContainer !== element;
+  }
+  const elementRange = element.ownerDocument.createRange();
+  elementRange.selectNodeContents(element);
+  if (elementRange.compareBoundaryPoints(elementRange.START_TO_START, range) < 0) {
+    elementRange.setStart(range.startContainer, range.startOffset);
+  }
+  if (elementRange.compareBoundaryPoints(elementRange.END_TO_END, range) > 0) {
+    elementRange.setEnd(range.endContainer, range.endOffset);
+  }
+  return !elementRange.collapsed;
+}
+
+function hasSelectedBlockContent(node: Node, range: Range): boolean {
+  if (node.nodeType === 3) {
+    if (!range.intersectsNode(node)) return false;
+    const raw = node.nodeValue ?? '';
+    const start = node === range.startContainer ? range.startOffset : 0;
+    const end = node === range.endContainer ? range.endOffset : raw.length;
+    return raw.slice(start, end).trim().length > 0;
+  }
+  if (node.nodeType !== 1) return false;
+  const element = node as Element;
+  if (element.matches(IGNORED) || !range.intersectsNode(element)) return false;
+  if (element.matches(CONTENT_MEDIA)) {
+    return rangeHasOverlapWithElement(element, range);
+  }
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (hasSelectedBlockContent(child, range)) return true;
+  }
+  return false;
+}
+
 export function collectSelectedBlockIds(range: Range, container: HTMLElement): string[] {
   if (range.collapsed) return [];
   const elements = [
@@ -59,7 +95,7 @@ export function collectSelectedBlockIds(range: Range, container: HTMLElement): s
   ];
   const ids = new Set<string>();
   for (const element of elements) {
-    if (element.closest(IGNORED) || !range.intersectsNode(element)) continue;
+    if (element.closest(IGNORED) || !hasSelectedBlockContent(element, range)) continue;
     const id = element.getAttribute('data-block-id');
     if (id) ids.add(id);
   }

@@ -237,14 +237,14 @@ function importPdfs(service, {
 }
 
 /**
- * 与 library_update_paper 对齐的元数据白名单更新；未知字段显式拒绝。
+ * 与 library_update_paper 对齐的元数据白名单更新（另支持 ragEnabled 开关）；未知字段显式拒绝。
  * @param {any} service
  * @param {Record<string, any>} [options]
  */
 function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning = false, ...patch } = {}) {
   const targetId = canonicalPaperId(paperId);
   if (!targetId) throw new Error('paperId is required');
-  const specialFields = ['keywords', 'authors', 'tags', 'isFavorite'];
+  const specialFields = ['keywords', 'authors', 'tags', 'isFavorite', 'ragEnabled'];
   const unknown = Object.keys(patch).filter(
     (key) => !UPDATABLE_PAPER_FIELDS.includes(key) && !specialFields.includes(key),
   );
@@ -256,6 +256,13 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
   }
   if (Object.keys(patch).length === 0) throw new Error('No fields to update');
 
+  const hasRagEnabled = Object.prototype.hasOwnProperty.call(patch, 'ragEnabled');
+  if (hasRagEnabled && typeof patch.ragEnabled !== 'boolean') {
+    throw new Error('ragEnabled must be a boolean');
+  }
+  const { ragEnabled, ...metadataPatch } = patch;
+  const hasMetadataPatch = Object.keys(metadataPatch).length > 0;
+
   const { applyPaperMetadataPatch } = loadLibraryDomain();
   const guard = service.assertWritable(allowWhileAppRunning);
   const store = service.getLibraryStore();
@@ -263,11 +270,16 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
     paperId: targetId,
     expectedUpdatedAt,
     requireVersion: isVersionRequiredWrite(guard),
-    /** @param {any} paper */
-    change(paper) {
-      applyPaperMetadataPatch(paper, patch);
-    },
+    ragEnabled: hasRagEnabled ? ragEnabled : undefined,
+    change: hasMetadataPatch
+      ? /** @param {any} paper */ (paper) => {
+        applyPaperMetadataPatch(paper, metadataPatch);
+      }
+      : null,
   });
+  if (hasRagEnabled && ragEnabled === false) {
+    service.removeRagIndexes([targetId]);
+  }
   service.markExternalWrite('library');
 
   return {
@@ -278,6 +290,7 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
       year: updated.year ?? null,
       doi: updated.doi ?? null,
       categoryIds: updated.categoryIds ?? [],
+      ragEnabled: updated.ragEnabled !== false,
       updatedAt: updated.updatedAt,
     },
     ...(guard.warning ? { warning: guard.warning } : {}),
@@ -612,7 +625,7 @@ function previewDeletePapers(service, { paperIds = [], deleteFiles = false, dele
 }
 
 /**
- * MCP 删除文献时同步清理 RAG 索引。
+ * MCP 删除文献或排除 RAG 成员时同步清理文献 RAG 索引（保留笔记索引与原始文件）。
  * @param {any} service
  * @param {string[]} paperIds
  */
@@ -626,12 +639,15 @@ function removeRagIndexes(service, paperIds) {
   let ragStore = null;
   try {
     const { createRagStore } = loadRagStore();
-    ragStore = createRagStore(service.appPaths, { skipOrphanStagingCleanup: true });
+    ragStore = createRagStore(service.appPaths, {
+      skipOrphanStagingCleanup: true,
+      deferVectorBackfill: true,
+    });
     for (const paperId of ids) {
       ragStore.removeDocumentIndex({ documentKey: paperId });
     }
   } catch (error) {
-    console.warn('[paperquay-mcp] Failed to remove RAG indexes for deleted papers.', error);
+    console.warn('[paperquay-mcp] Failed to remove RAG indexes for papers.', error);
   } finally {
     try {
       ragStore?.close();

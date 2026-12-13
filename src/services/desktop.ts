@@ -29,6 +29,7 @@ export interface PathAuthorizationStatus {
   storageDir: PathAuthorizationStatusEntry;
   translatedPdfDir: PathAuthorizationStatusEntry;
   mineruCacheDir: PathAuthorizationStatusEntry;
+  notesVaultDir?: PathAuthorizationStatusEntry;
 }
 
 export interface LocalDirectoryFileEntry {
@@ -284,7 +285,7 @@ export async function getAppDefaultPaths(): Promise<AppDefaultPaths> {
 }
 
 /**
- * 只读查询文库/译版/MinerU 目录的授权状态。升级后自定义目录没有
+ * 只读查询文库/译版/MinerU/笔记 Vault 目录的授权状态。升级后自定义目录没有
  * `.paperquay-approved-roots.json` 记录时返回 missing-approval，设置页据此
  * 提示用户重新选择目录（select_directory 会登记授权）。
  */

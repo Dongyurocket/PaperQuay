@@ -1185,19 +1185,31 @@ const {
 /**
  * 单篇文献的版本检查写入：读取、校验、变更与 UPSERT 在同一事务内完成。
  * `change` 直接修改传入的文献对象，返回后统一刷新 updatedAt。
+ * 显式传入布尔 `ragEnabled` 时，在同一事务内更新 `papers.rag_enabled`，
+ * 保持 `savePaper`/`store.save` 不覆盖 `rag_enabled` 的防误覆盖不变式。
+ * @param {any} db
+ * @param {{ paperId: string; expectedUpdatedAt?: number | null; requireVersion?: boolean; ragEnabled?: boolean; change?: ((paper: any) => unknown) | null }} input
  */
-function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, change }) {
+function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, ragEnabled, change }) {
   const idValue = cleanString(paperId);
   const current = getPaperFromDb(db, idValue);
   if (!current) throw new Error(`Paper does not exist: ${idValue}`);
 
   assertRecordVersion('paper', idValue, expectedUpdatedAt, current.updatedAt, requireVersion);
-  const changeResult = change(current);
-  if (changeResult === false) {
+  const hasRagEnabled = typeof ragEnabled === 'boolean';
+  if (typeof change === 'function') {
+    const changeResult = change(current);
+    if (changeResult === false && !hasRagEnabled) {
+      return current;
+    }
+  } else if (!hasRagEnabled) {
     return current;
   }
   current.updatedAt = nextUpdatedAt(current.updatedAt);
   writePaperRowAndRelations(db, current);
+  if (hasRagEnabled) {
+    db.prepare('UPDATE papers SET rag_enabled = ? WHERE id = ?').run(ragEnabled ? 1 : 0, idValue);
+  }
   return getPaperFromDb(db, idValue);
 }
 
@@ -1209,7 +1221,11 @@ function applyPaperChanges(db, { changes = [], requireVersion = false } = {}) {
   return withTransaction(db, () => {
     const results = [];
     for (const change of changes) {
-      if (!change || !cleanString(change.paperId) || typeof change.change !== 'function') {
+      if (
+        !change
+        || !cleanString(change.paperId)
+        || (typeof change.change !== 'function' && typeof change.ragEnabled !== 'boolean')
+      ) {
         throw new Error('Each paper change requires paperId and change');
       }
       results.push(applyPaperChangeToDb(db, { ...change, requireVersion }));

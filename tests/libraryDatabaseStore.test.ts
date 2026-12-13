@@ -601,6 +601,30 @@ test('rag_enabled survives savePaper and full save, and can be toggled', () => {
       ragEnabled: true,
     });
     assert.deepEqual(Object.keys(ragSnapshot[0] ?? {}).sort(), ['id', 'ragEnabled']);
+
+    const beforeVersion = store.getPaper('paper-rag').updatedAt;
+    const disabledViaApply = store.applyPaperChange({
+      paperId: 'paper-rag',
+      expectedUpdatedAt: beforeVersion,
+      requireVersion: true,
+      ragEnabled: false,
+    });
+    assert.equal(disabledViaApply.ragEnabled, false);
+    assert.ok(disabledViaApply.updatedAt > beforeVersion);
+    assert.equal(store.getPaper('paper-rag').ragEnabled, false);
+
+    const combinedViaApply = store.applyPaperChange({
+      paperId: 'paper-rag',
+      expectedUpdatedAt: disabledViaApply.updatedAt,
+      requireVersion: true,
+      ragEnabled: true,
+      change(paper: { title: string }) {
+        paper.title = 'Atomic Rag Re-enabled';
+      },
+    });
+    assert.equal(combinedViaApply.title, 'Atomic Rag Re-enabled');
+    assert.equal(combinedViaApply.ragEnabled, true);
+    assert.equal(store.getPaper('paper-rag').ragEnabled, true);
   } finally {
     store?.close();
     rmSync(appPaths.dataDir, { recursive: true, force: true });

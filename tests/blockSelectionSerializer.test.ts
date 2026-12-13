@@ -233,6 +233,77 @@ test('single-block IDs resolve without an explicit root container', () => {
   assert.deepEqual(serializeBlockSelectionRange(range).blockIds, ['single']);
 });
 
+test('brushing only a neighboring block floating header does not include that block in blockIds', () => {
+  const { container, range } = fixture(
+    `<div data-block-id="b1">
+      <p>First block content.</p>
+      <div data-pq-selection-ignore="true">Trailing ignored note</div>
+    </div>
+    <div data-block-id="b2">
+      <div class="accent-bar"></div>
+      <div data-block-meta-badge data-pq-selection-ignore="true"><span>PARAGRAPH</span><span>P17 · #4</span></div>
+      <div data-block-action-bar data-pq-selection-ignore="true"><button type="button">编辑</button></div>
+      <p>Second block content.</p>
+    </div>
+    <div data-block-id="b3">
+      <div role="toolbar">渲染表格</div>
+      <button type="button">放大</button>
+      <figure><img src="fig.png" alt="Figure 1" /></figure>
+    </div>
+    <div data-block-id="b4">
+      <div data-block-meta-badge data-pq-selection-ignore="true">EQUATION P17 · #6</div>
+      <div data-pq-math="display" data-pq-latex="a + b">${math('a + b', true)}</div>
+    </div>`,
+  );
+
+  const b1Text = container.querySelector('[data-block-id="b1"] p')!.firstChild!;
+  const b1Trailing = container.querySelector('[data-block-id="b1"] [data-pq-selection-ignore="true"]')!.firstChild!;
+  const b2BadgeText = container.querySelector('[data-block-id="b2"] [data-block-meta-badge] span')!.firstChild!;
+  const b2ActionText = container.querySelector('[data-block-id="b2"] [data-block-action-bar] button')!.firstChild!;
+  const b2BodyText = container.querySelector('[data-block-id="b2"] p')!.firstChild!;
+  const b3ToolbarText = container.querySelector('[data-block-id="b3"] [role="toolbar"]')!.firstChild!;
+  const b3ButtonText = container.querySelector('[data-block-id="b3"] button')!.firstChild!;
+  const b3Figure = container.querySelector('[data-block-id="b3"] figure')!;
+  const b4BadgeText = container.querySelector('[data-block-id="b4"] [data-block-meta-badge]')!.firstChild!;
+  const b4Annotation = container.querySelector('[data-block-id="b4"] annotation')!.firstChild!;
+
+  range.setStart(b1Text, 0);
+  range.setEnd(b2BadgeText, 4);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b1']);
+  const brushedMeta = serializeBlockSelectionRange(range, container);
+  assert.equal(brushedMeta.text, 'First block content.');
+  assert.deepEqual(brushedMeta.blockIds, ['b1']);
+  assert.equal(brushedMeta.containsIgnoredControls, true);
+
+  range.setEnd(b2ActionText, 1);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b1']);
+  assert.deepEqual(serializeBlockSelectionRange(range, container).blockIds, ['b1']);
+
+  range.setStart(b2BodyText, 0);
+  range.setEnd(b3ToolbarText, 2);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b2']);
+
+  range.setEnd(b3ButtonText, 1);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b2']);
+
+  range.setEndAfter(b3Figure);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b2', 'b3']);
+
+  range.setEnd(b4BadgeText, 8);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b2', 'b3']);
+
+  range.setEnd(b4Annotation, 2);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b2', 'b3', 'b4']);
+
+  range.setStart(b1Trailing, 2);
+  range.setEnd(b2BodyText, 6);
+  assert.deepEqual(collectSelectedBlockIds(range, container), ['b2']);
+
+  range.setStart(b2BadgeText, 0);
+  range.setEnd(b2ActionText, 2);
+  assert.deepEqual(collectSelectedBlockIds(range, container), []);
+});
+
 test('block boundaries, list items, line breaks and preformatted indentation survive', () => {
   const { container, range } = fixture(
     '<h2>Heading</h2><p>First<br>second</p><ul><li>Item 1</li><li>Item 2</li></ul>'

@@ -274,3 +274,48 @@ test('search_notes keyword mode falls back to LIKE when FTS rows are missing', (
     cleanupDir(dir);
   }
 });
+
+test('update_note with contentJson skips tags inside noteAnchorBlock attrs and nested content', () => {
+  const { dir, service } = setup();
+  try {
+    const created = createRichNote(service);
+    const page: any = service.getNote({ noteId: created.id });
+    const nextDocument = {
+      type: 'doc',
+      content: [
+        {
+          type: 'paragraph',
+          content: [{ type: 'text', text: 'Analysis body #valid_topic' }],
+        },
+        {
+          type: 'noteAnchorBlock',
+          attrs: {
+            anchorId: 'anchor-roundtrip',
+            label: 'P17 · #4',
+            sourceTitle: 'Paper #12',
+            excerpt: 'PARAGRAPH P17 · #4 编辑 AI 重析原 PDF 切片 Case #2',
+          },
+          content: [
+            { type: 'paragraph', content: [{ type: 'text', text: 'Nested snapshot #4 #nested_only' }] },
+          ],
+        },
+      ],
+    };
+
+    service.updateNote({
+      noteId: created.id,
+      contentJson: nextDocument,
+      expectedUpdatedAt: page.note.updatedAt,
+    });
+
+    const reread: any = service.getNote({ noteId: created.id });
+    assert.deepEqual(reread.note.tags, ['valid_topic']);
+    assert.equal(reread.note.tags.includes('4'), false);
+    assert.deepEqual(
+      service.listNoteTags().tags.map((item: any) => item.tag),
+      ['valid_topic'],
+    );
+  } finally {
+    cleanupDir(dir);
+  }
+});

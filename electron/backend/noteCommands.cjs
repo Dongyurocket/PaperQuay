@@ -145,10 +145,16 @@ function createNoteCommands(context) {
         if (next.dir === undefined) return noteVault.getSettings();
       }
       const nextDir = typeof next.dir === 'string' ? next.dir.trim() : '';
-      if (nextDir && context.pathPolicy && typeof context.pathPolicy.isWriteAllowed === 'function') {
-        const path = require('node:path');
-        if (!context.pathPolicy.isWriteAllowed(path.join(nextDir, '.paperquay-vault.json'))) {
-          throw new Error('笔记 vault 目录未经授权，请通过目录选择框重新选择。');
+      if (nextDir) {
+        const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
+        if (isUncPath(nextDir) || hasUnsafePathSyntax(nextDir)) {
+          throw new Error(`NOTE_VAULT_DIR_UNSAFE: 笔记 vault 目录路径不安全：${nextDir}`);
+        }
+        if (context.pathPolicy && typeof context.pathPolicy.isWriteAllowed === 'function') {
+          const path = require('node:path');
+          if (!context.pathPolicy.isWriteAllowed(path.join(nextDir, '.paperquay-vault.json'))) {
+            throw new Error('NOTE_VAULT_UNAUTHORIZED: 笔记 vault 目录未经授权，请通过目录选择框重新选择。');
+          }
         }
       }
       const saved = await noteVault.updateSettings(next);

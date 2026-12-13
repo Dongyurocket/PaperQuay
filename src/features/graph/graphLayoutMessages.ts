@@ -380,3 +380,141 @@ export function parseLayoutWorkerResponse(raw: unknown): ParsedLayoutWorkerRespo
 
   return null;
 }
+
+export interface GraphPoint2D {
+  x: number;
+  y: number;
+}
+
+export const DEGENERATE_LAYOUT_MIN_NODES = 4;
+export const DEGENERATE_LAYOUT_MIN_MAJOR = 1e-3;
+export const DEGENERATE_LAYOUT_MIN_ASPECT_RATIO = 0.05;
+
+export function computeGraphLayoutSpread(
+  positions: readonly GraphPoint2D[],
+): { major: number; minor: number } {
+  const count = positions.length;
+  if (count === 0) {
+    return { major: 0, minor: 0 };
+  }
+
+  let sumX = 0;
+  let sumY = 0;
+  for (const point of positions) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      return { major: Number.NaN, minor: Number.NaN };
+    }
+    sumX += point.x;
+    sumY += point.y;
+  }
+  const meanX = sumX / count;
+  const meanY = sumY / count;
+
+  let sxx = 0;
+  let syy = 0;
+  let sxy = 0;
+  for (const point of positions) {
+    const dx = point.x - meanX;
+    const dy = point.y - meanY;
+    sxx += dx * dx;
+    syy += dy * dy;
+    sxy += dx * dy;
+  }
+  sxx /= count;
+  syy /= count;
+  sxy /= count;
+
+  const trace = sxx + syy;
+  const halfDiff = (sxx - syy) / 2;
+  const disc = Math.hypot(halfDiff, sxy);
+  const lambdaMax = trace / 2 + disc;
+  const lambdaMin = trace / 2 - disc;
+
+  return {
+    major: Math.sqrt(Math.max(0, lambdaMax)),
+    minor: Math.sqrt(Math.max(0, lambdaMin)),
+  };
+}
+
+/**
+ * 检测节点坐标是否退化为单点或准一维共线（如 45° 对角斜线）。
+ * 1–3 个节点天然可能共线，直接豁免返回 false。
+ */
+export function isDegenerateGraphLayout(
+  positions: readonly GraphPoint2D[],
+): boolean {
+  if (positions.length < DEGENERATE_LAYOUT_MIN_NODES) {
+    return false;
+  }
+
+  const { major, minor } = computeGraphLayoutSpread(positions);
+  return !Number.isFinite(major)
+    || !Number.isFinite(minor)
+    || major < DEGENERATE_LAYOUT_MIN_MAJOR
+    || minor / major < DEGENERATE_LAYOUT_MIN_ASPECT_RATIO;
+}
+
+export interface GraphUpdateLayoutStrategyInput {
+  previousNodeIds: ReadonlySet<string>;
+  nextNodeIds: ReadonlySet<string>;
+  scopeChanged: boolean;
+  layoutModeChanged: boolean;
+}
+
+export type GraphUpdateLayoutMode = 'full' | 'incremental';
+
+export interface GraphUpdateLayoutDecision {
+  strategy: GraphUpdateLayoutMode;
+  useCache: boolean;
+  incremental: boolean;
+  fit: boolean;
+  overlapRatio: number;
+}
+
+export const GRAPH_INCREMENTAL_MIN_OVERLAP_RATIO = 0.5;
+
+/**
+ * 判定图谱节点集合更新应走「缓存恢复/全量重排 + fit」还是「原地增量松弛」。
+ * 首次渲染、布局模式变化、筛选/社区/视图作用域变化、或新旧节点重合度低于 50% 时，
+ * 均走全量策略（先尝试合法缓存，未命中则全量谱布局并自动 fit）。
+ */
+export function resolveGraphUpdateLayoutStrategy(
+  input: GraphUpdateLayoutStrategyInput,
+): GraphUpdateLayoutDecision {
+  const { previousNodeIds, nextNodeIds, scopeChanged, layoutModeChanged } = input;
+  const denominator = Math.max(previousNodeIds.size, nextNodeIds.size);
+  let overlapCount = 0;
+  if (previousNodeIds.size > 0 && nextNodeIds.size > 0) {
+    const [smaller, larger] = previousNodeIds.size <= nextNodeIds.size
+      ? [previousNodeIds, nextNodeIds]
+      : [nextNodeIds, previousNodeIds];
+    for (const id of smaller) {
+      if (larger.has(id)) overlapCount += 1;
+    }
+  }
+  const overlapRatio = denominator > 0 ? overlapCount / denominator : 0;
+
+  const requireFullLayout = previousNodeIds.size === 0
+    || layoutModeChanged
+    || scopeChanged
+    || overlapCount === 0
+    || overlapRatio < GRAPH_INCREMENTAL_MIN_OVERLAP_RATIO;
+
+  if (requireFullLayout) {
+    return {
+      strategy: 'full',
+      useCache: true,
+      incremental: false,
+      fit: true,
+      overlapRatio,
+    };
+  }
+
+  return {
+    strategy: 'incremental',
+    useCache: false,
+    incremental: true,
+    fit: false,
+    overlapRatio,
+  };
+}

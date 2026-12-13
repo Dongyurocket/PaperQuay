@@ -338,3 +338,101 @@ test('search_papers 支持 categoryId（含后代分类），get_paper_details �
     cleanupDir(dir);
   }
 });
+
+test('update_paper 支持 ragEnabled 单独/组合更新，禁用时清理文献 RAG 索引且保留笔记索引', async () => {
+  const { createRagStore } = require('../electron/backend/ragStore.cjs');
+  const { dir, service } = setupFixture();
+  const pdfPath = writeFakePdf(dir, 'rag-member.pdf');
+  try {
+    const paperId = service.importPdfs({
+      paths: [pdfPath],
+      metadata: { [pdfPath]: { title: 'Rotor Aeroacoustics Benchmark' } },
+    }).imported[0].id;
+
+    const ragStore = createRagStore(
+      { dataDir: dir, ragDatabasePath: path.join(dir, 'paperquay-rag.sqlite') },
+      { skipOrphanStagingCleanup: true, deferVectorBackfill: true },
+    );
+    try {
+      ragStore.indexDocument({
+        documentKey: paperId,
+        sourceType: 'mineru-markdown',
+        sourceSignature: 'sig-paper-1',
+        embeddingModelKey: 'test-model',
+        embeddingDimension: 2,
+        chunks: [
+          {
+            chunkIndex: 0,
+            text: 'Tiltrotor hover acoustic blade vortex interaction benchmark data.',
+            sectionPath: 'Abstract',
+            pageNumber: 1,
+            embedding: [0.6, 0.8],
+          },
+        ],
+      });
+      ragStore.indexDocument({
+        documentKey: 'note:note-keep',
+        sourceType: 'note',
+        sourceSignature: 'sig-note-1',
+        embeddingModelKey: 'test-model',
+        embeddingDimension: 2,
+        chunks: [
+          {
+            chunkIndex: 0,
+            text: 'Personal synthesis note on rotor hover acoustic design.',
+            sectionPath: 'Note',
+            pageNumber: 1,
+            embedding: [0.6, 0.8],
+          },
+        ],
+      });
+    } finally {
+      ragStore.close();
+    }
+
+    const beforeSearch = await service.searchKnowledgeBase({ query: 'Tiltrotor hover acoustic', mode: 'keyword' });
+    assert.ok(beforeSearch.results.some((item: any) => item.paperId === paperId));
+    const beforeRead = service.readPaperContent({ paperId });
+    assert.equal(beforeRead.chunks.length, 1);
+
+    const disabled = service.updatePaper({ paperId, ragEnabled: false });
+    assert.equal(disabled.paper.ragEnabled, false);
+    assert.equal(service.getPaperDetails({ paperId }).ragEnabled, false);
+
+    const afterDisableSearch = await service.searchKnowledgeBase({ query: 'Tiltrotor hover acoustic', mode: 'keyword' });
+    assert.equal(afterDisableSearch.results.some((item: any) => item.paperId === paperId), false);
+    const afterDisableRead = service.readPaperContent({ paperId });
+    assert.equal(afterDisableRead.chunks.length, 0);
+
+    const verifyRag = createRagStore(
+      { dataDir: dir, ragDatabasePath: path.join(dir, 'paperquay-rag.sqlite') },
+      { skipOrphanStagingCleanup: true, deferVectorBackfill: true },
+    );
+    try {
+      const statuses = verifyRag.listIndexStatuses();
+      assert.equal(statuses.some((item: any) => item.documentKey === paperId && item.sourceType !== 'note'), false);
+      assert.equal(statuses.some((item: any) => item.documentKey === 'note:note-keep' && item.sourceType === 'note'), true);
+    } finally {
+      verifyRag.close();
+    }
+
+    const reenabled = service.updatePaper({ paperId, ragEnabled: true });
+    assert.equal(reenabled.paper.ragEnabled, true);
+    assert.equal(service.getPaperDetails({ paperId }).ragEnabled, true);
+    assert.equal(service.readPaperContent({ paperId }).chunks.length, 0);
+
+    const combined = service.updatePaper({ paperId, title: 'Combined Title Update', ragEnabled: false });
+    assert.equal(combined.paper.title, 'Combined Title Update');
+    assert.equal(combined.paper.ragEnabled, false);
+    const details = service.getPaperDetails({ paperId });
+    assert.equal(details.title, 'Combined Title Update');
+    assert.equal(details.ragEnabled, false);
+
+    assert.throws(() => service.updatePaper({ paperId, ragEnabled: 'false' as any }), /ragEnabled must be a boolean/);
+    assert.throws(() => service.updatePaper({ paperId, ragEnabled: null as any }), /ragEnabled must be a boolean/);
+    assert.throws(() => service.updatePaper({ paperId, ragEnabled: 0 as any }), /ragEnabled must be a boolean/);
+  } finally {
+    service.close();
+    cleanupDir(dir);
+  }
+});

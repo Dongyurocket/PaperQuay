@@ -330,11 +330,24 @@ function createPathPolicy({
    *   - missing-approval：已配置但没有任何授权记录，需要用户重新选择；
    *   - missing：未配置；
    *   - unsafe：空路径或设备/ADS 等不安全语法。
+   *
+   * 传入 `probeFileName`（如 `.paperquay-vault.json`）时，写模式严格按
+   * `isWriteAllowed(path.join(absolute, probeFileName))` 判定，不走 `probe.pdf`
+   * 附件写例外，与笔记 Vault 写入校验严格同口径。
+   *
+   * @param {string} filePath
+   * @param {{
+   *   mode?: 'read' | 'write';
+   *   defaultPaths?: string[];
+   *   trustedRoots?: string[];
+   *   probeFileName?: string;
+   * }} [options]
    */
   function getAuthorizationStatus(filePath, {
     mode = 'write',
     defaultPaths = [],
     trustedRoots = [],
+    probeFileName = '',
   } = {}) {
     const raw = cleanString(filePath);
     if (!raw) {
@@ -351,20 +364,27 @@ function createPathPolicy({
       };
     }
 
+    const normalizedProbeFileName = cleanString(probeFileName);
+    const probeWritable = mode === 'write' && normalizedProbeFileName
+      ? isWriteAllowed(path.join(absolute, normalizedProbeFileName))
+      : true;
+
     // 默认 MinerU 缓存根始终可用，调用方不必重复传入。
     // 必须和调用方传入的 defaultPaths 一样走 expandRoots，否则 Windows 8.3
     // 短路径（RUNNER~1）下内置根只有短形式，realpath 后的绝对路径匹配不上。
     const builtinDefaults = expandRoots(appPaths.mineruCacheDir ? [appPaths.mineruCacheDir] : []);
-    const isDefault = [...builtinDefaults, ...expandRoots(defaultPaths)]
+    const isDefault = probeWritable && [...builtinDefaults, ...expandRoots(defaultPaths)]
       .some((root) => isWithinRoot(absolute, root));
-    const isApproved = isApprovedPath(absolute, mode);
-    const isTrusted = expandRoots(trustedRoots).some((root) => isWithinRoot(absolute, root));
+    const isApproved = probeWritable && isApprovedPath(absolute, mode);
+    const isTrusted = probeWritable && expandRoots(trustedRoots).some((root) => isWithinRoot(absolute, root));
     // 已登记附件所在目录/文件按既有策略可读写（批注版与译版 PDF 的落点）。
     // 状态必须反映这一点，否则会出现「报 missing-approval、实际可读写」的矛盾。
     // 写模式下必须探测写权限：只读祖先授权不应把未授权的目录报成可写。
     const isAttachmentKnown = !(isDefault || isApproved || isTrusted)
       && (mode === 'write'
-        ? isWriteAllowed(absolute) || isWriteAllowed(path.join(absolute, 'probe.pdf'))
+        ? (normalizedProbeFileName
+          ? probeWritable
+          : isWriteAllowed(absolute) || isWriteAllowed(path.join(absolute, 'probe.pdf')))
         : isReadAllowed(raw));
     const authorized = isDefault || isApproved || isTrusted || isAttachmentKnown;
     const reason = isDefault

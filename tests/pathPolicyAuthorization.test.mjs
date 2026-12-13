@@ -153,7 +153,10 @@ test('path_authorization_status reports upgrade configs without approval records
     );
 
     const status = await commands.path_authorization_status();
-    assert.deepEqual(Object.keys(status).sort(), ['mineruCacheDir', 'storageDir', 'translatedPdfDir']);
+    assert.deepEqual(
+      Object.keys(status).sort(),
+      ['mineruCacheDir', 'notesVaultDir', 'storageDir', 'translatedPdfDir'],
+    );
 
     assert.equal(status.mineruCacheDir.reason, 'missing-approval');
     assert.equal(status.mineruCacheDir.authorized, false);
@@ -653,5 +656,75 @@ test('prepare_mineru_cache_dir skips migration when the previous directory listi
     assert.equal(existsSync(path.join(targetDir, '.paperquay-mineru-cache.json')), true);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('path_authorization_status covers notesVaultDir authorization, approval, attachment isolation, and empty config', async () => {
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-auth-vault-data-'));
+  const vaultDir = mkdtempSync(path.join(tmpdir(), 'paperquay-auth-vault-dir-'));
+  const knownAttachmentDir = mkdtempSync(path.join(tmpdir(), 'paperquay-auth-vault-attach-'));
+  const attachmentPdf = path.join(knownAttachmentDir, 'paper.pdf');
+  writeFileSync(attachmentPdf, '%PDF-1.7\n', 'utf8');
+  const appPaths = createAppPaths(dataDir);
+
+  try {
+    // Case 4: 未配置 notesVaultDir: '' 返回 path: '', reason: 'missing'
+    const emptyPolicy = createPolicy({ appPaths });
+    const emptyCommands = createCommands({
+      appPaths,
+      pathPolicy: emptyPolicy,
+      librarySettings: { storageDir: '', translatedPdfDir: '', notesVaultDir: '' },
+    });
+    const emptyStatus = await emptyCommands.path_authorization_status();
+    assert.deepEqual(emptyStatus.notesVaultDir, {
+      path: '',
+      exists: false,
+      authorized: false,
+      reason: 'missing',
+    });
+
+    // Case 1 & 2: 升级后已有 notesVaultDir 但无授权记录 -> missing-approval；
+    // 经 approveWritePath(vaultDir) 授权后 -> dialog-approved。
+    const upgradePolicy = createPolicy({ appPaths });
+    const upgradeCommands = createCommands({
+      appPaths,
+      pathPolicy: upgradePolicy,
+      librarySettings: { storageDir: '', translatedPdfDir: '', notesVaultDir: vaultDir },
+    });
+    const beforeApproval = await upgradeCommands.path_authorization_status();
+    assert.equal(beforeApproval.notesVaultDir.authorized, false);
+    assert.equal(beforeApproval.notesVaultDir.reason, 'missing-approval');
+    assert.equal(beforeApproval.notesVaultDir.exists, false);
+    assert.equal(beforeApproval.notesVaultDir.path, path.resolve(vaultDir));
+
+    upgradePolicy.approveWritePath(vaultDir);
+    const afterApproval = await upgradeCommands.path_authorization_status();
+    assert.equal(afterApproval.notesVaultDir.authorized, true);
+    assert.equal(afterApproval.notesVaultDir.reason, 'dialog-approved');
+    assert.equal(afterApproval.notesVaultDir.exists, true);
+
+    // Case 3: 仅含 .pdf 附件写例外的已知附件目录不能让 notesVaultDir 误报为已授权。
+    const attachPolicy = createPolicy({
+      appPaths,
+      knownAttachmentDirs: [knownAttachmentDir],
+      knownAttachmentPaths: [attachmentPdf],
+    });
+    attachPolicy.approveReadPath(attachmentPdf);
+    // 确认该目录确实具备 .pdf 写例外，但 .paperquay-vault.json 不可写。
+    assert.equal(attachPolicy.isWriteAllowed(path.join(knownAttachmentDir, 'probe.pdf')), true);
+    assert.equal(attachPolicy.isWriteAllowed(path.join(knownAttachmentDir, '.paperquay-vault.json')), false);
+    const attachCommands = createCommands({
+      appPaths,
+      pathPolicy: attachPolicy,
+      librarySettings: { storageDir: '', translatedPdfDir: '', notesVaultDir: knownAttachmentDir },
+    });
+    const attachStatus = await attachCommands.path_authorization_status();
+    assert.equal(attachStatus.notesVaultDir.authorized, false);
+    assert.equal(attachStatus.notesVaultDir.reason, 'missing-approval');
+    assert.equal(attachStatus.notesVaultDir.exists, false);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(vaultDir, { recursive: true, force: true });
+    rmSync(knownAttachmentDir, { recursive: true, force: true });
   }
 });

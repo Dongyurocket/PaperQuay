@@ -154,7 +154,10 @@ export function RagChunkContextPreview({
                 : 'rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-2.5'
             }
           >
-            <div className="mb-1.5 flex items-center gap-2 text-[11px] text-[var(--pq-text-faint)]">
+            <div
+              data-pq-selection-ignore="true"
+              className="select-none mb-1.5 flex items-center gap-2 text-[11px] text-[var(--pq-text-faint)]"
+            >
               <span
                 className={
                   slice.position === 'hit'

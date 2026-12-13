@@ -1908,7 +1908,7 @@ function BlockViewer({
           onPointerDownCapture={(event) => {
             const state = selectionStateRef.current;
             if (event.shiftKey && state.lastSelectedAnchorId
-              && !(event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"]')) {
+              && !(event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"], [data-pq-selection-ignore="true"]')) {
               event.preventDefault();
             }
           }}

@@ -881,6 +881,26 @@ test('E4/E7: KnowledgeGraphWorkspace unlocks saveEdgeEdit on no-op, clears block
   assert.match(source, /<Menu\s+x=\{contextMenu\.x\}\s+y=\{contextMenu\.y\}/);
 });
 
+test('Batch4/GraphLayout: shared headless builder preserves preset positions and workspace routes scope switches through full layout with timer cleanup', () => {
+  const headlessSource = readFileSync(path.resolve(repoRoot, 'src/features/graph/graphLayoutHeadless.ts'), 'utf8');
+  const workerSource = readFileSync(path.resolve(repoRoot, 'src/features/graph/graphLayout.worker.ts'), 'utf8');
+  const fallbackSource = readFileSync(path.resolve(repoRoot, 'src/features/graph/graphLayoutFallback.ts'), 'utf8');
+  const workspaceSource = readFileSync(path.resolve(repoRoot, 'src/features/graph/KnowledgeGraphWorkspace.tsx'), 'utf8');
+
+  // Layer 1: shared headless builder uses explicit preset layout and type-only cytoscape import.
+  assert.match(headlessSource, /import type cytoscape from ['"]cytoscape['"]/);
+  assert.match(headlessSource, /layout:\s*\{\s*name:\s*['"]preset['"]\s*\}/);
+  assert.match(workerSource, /runHeadlessGraphLayout/);
+  assert.match(fallbackSource, /runHeadlessGraphLayout/);
+
+  // Layer 2: workspace tracks graphScopeKey, uses resolveGraphUpdateLayoutStrategy, checks container size, and cleans up incremental timer.
+  assert.match(workspaceSource, /const graphScopeKey = useMemo\(/);
+  assert.match(workspaceSource, /facets\.communityId/);
+  assert.match(workspaceSource, /resolveGraphUpdateLayoutStrategy\(/);
+  assert.match(workspaceSource, /if \(incrementalLayoutTimer !== null\)\s*\{\s*window\.clearTimeout\(incrementalLayoutTimer\);/);
+  assert.match(workspaceSource, /if \(!graphContainerHasSize\(containerRef\.current\)\)\s*\{\s*pendingLayoutRef\.current = true;\s*return;\s*\}/);
+});
+
 // ============================================================================
 // 11. E8 UI: LiteraturePaperDetails blocks Enter during IME composition
 // ============================================================================

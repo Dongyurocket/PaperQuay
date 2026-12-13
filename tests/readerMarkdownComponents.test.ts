@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve, isAbsolute } from 'node:path';
 import test from 'node:test';
+import { JSDOM } from 'jsdom';
 import { rolldown } from 'rolldown';
+import { serializeBlockSelectionRange } from '../src/features/blocks/blockSelectionSerializer.ts';
 
 const require = createRequire(import.meta.url);
 const React = require('react');
@@ -200,4 +203,124 @@ test('the viewer hides page_aside_text only when page decorations are hidden', a
   const filtered = renderViewer({ ...props, hidePageDecorations: true });
   assert.doesNotMatch(filtered, /data-block-id="watermark"/);
   assert.match(filtered, /data-block-id="page-4-block-6"/);
+});
+
+test('rendered BlockItem floating headers enforce select-none and are stripped from cross-block selections', async () => {
+  const { renderBlock } = await components;
+  const pdfSource = { kind: 'local-path', path: '/fixtures/paper.pdf' };
+  const firstBlock = {
+    blockId: 'page-17-block-3',
+    pageIndex: 16,
+    blockIndex: 2,
+    type: 'paragraph',
+    content: 'First body sentence on page seventeen.',
+    bbox: [10, 20, 200, 80],
+  };
+  const secondBlock = {
+    blockId: 'page-17-block-4',
+    pageIndex: 16,
+    blockIndex: 3,
+    type: 'paragraph',
+    content: 'Second body sentence after header controls.',
+    bbox: [10, 90, 200, 150],
+  };
+
+  const firstHtml = renderBlock({
+    ...blockProps(),
+    renderable: {
+      block: firstBlock,
+      markdown: firstBlock.content,
+      plainText: firstBlock.content,
+      isInteractive: true,
+    },
+    multiSelectMode: false,
+    selectedOrder: null,
+    onMultiSelectBlock: () => false,
+    pdfSource,
+    onOpenReparse() {},
+    onTogglePdfCrop() {},
+  });
+  const secondHtml = renderBlock({
+    ...blockProps(),
+    renderable: {
+      block: secondBlock,
+      markdown: secondBlock.content,
+      plainText: secondBlock.content,
+      isInteractive: true,
+    },
+    active: true,
+    showBlockMeta: true,
+    multiSelectMode: false,
+    selectedOrder: null,
+    onMultiSelectBlock: () => false,
+    pdfSource,
+    onOpenReparse() {},
+    onTogglePdfCrop() {},
+  });
+
+  const dom = new JSDOM(`<!doctype html><article data-block-viewer-content>${firstHtml}${secondHtml}</article>`);
+  const document = dom.window.document;
+  const container = document.querySelector<HTMLElement>('article')!;
+  const firstEl = container.querySelector<HTMLElement>('[data-block-id="page-17-block-3"]')!;
+  const secondEl = container.querySelector<HTMLElement>('[data-block-id="page-17-block-4"]')!;
+
+  const metaBadge = secondEl.querySelector<HTMLElement>('[data-block-meta-badge]');
+  assert.ok(metaBadge, 'active block with showBlockMeta should render [data-block-meta-badge]');
+  assert.equal(metaBadge.getAttribute('data-pq-selection-ignore'), 'true');
+  assert.ok(metaBadge.classList.contains('select-none'));
+  assert.match(metaBadge.textContent ?? '', /paragraph/i);
+  assert.ok((metaBadge.textContent ?? '').includes('P17 · #4'));
+
+  const actionBar = secondEl.querySelector<HTMLElement>('[data-block-action-bar]');
+  assert.ok(actionBar, 'active block with reparse and crop actions should render [data-block-action-bar]');
+  assert.equal(actionBar.getAttribute('data-pq-selection-ignore'), 'true');
+  assert.ok(actionBar.classList.contains('select-none'));
+
+  const actionButtons = [...actionBar.querySelectorAll<HTMLButtonElement>('button')];
+  assert.equal(actionButtons.length, 3);
+  for (const button of actionButtons) {
+    assert.ok(button.classList.contains('select-none'));
+    assert.equal(button.getAttribute('type'), 'button');
+    assert.ok(button.getAttribute('aria-label')?.trim());
+  }
+  assert.deepEqual(
+    actionButtons.map((button) => button.textContent?.trim()),
+    ['编辑', 'AI 重析', '原 PDF 切片'],
+  );
+
+  const indexCss = readFileSync(new URL('../src/app/index.css', import.meta.url), 'utf8');
+  assert.match(
+    indexCss,
+    /\[data-pq-selection-ignore="true"\],\s*\[data-pq-selection-ignore="true"\]\s*\*\s*\{[^}]*user-select:\s*none;[^}]*-webkit-user-select:\s*none;/,
+  );
+
+  const firstParagraph = firstEl.querySelector('p')!;
+  const secondParagraph = secondEl.querySelector('p')!;
+  const range = document.createRange();
+  range.setStart(firstParagraph.firstChild!, 0);
+  range.setEnd(secondParagraph.firstChild!, secondParagraph.firstChild!.textContent!.length);
+
+  const rawSelection = range.toString();
+  for (const headerToken of ['P17', '#4', '编辑', 'AI 重析', '原 PDF 切片']) {
+    assert.ok(rawSelection.includes(headerToken), `raw cross-block range should cross rendered ${headerToken}`);
+  }
+
+  const serialized = serializeBlockSelectionRange(range, container);
+  assert.equal(
+    serialized.text,
+    'First body sentence on page seventeen.\n\nSecond body sentence after header controls.',
+  );
+  assert.doesNotMatch(serialized.text, /PARAGRAPH|paragraph|P17|#4|编辑|AI 重析|原 PDF 切片/);
+  assert.deepEqual(serialized.blockIds, ['page-17-block-3', 'page-17-block-4']);
+  assert.equal(serialized.containsIgnoredControls, true);
+
+  range.setEnd(metaBadge.firstChild!.firstChild!, 3);
+  const brushedMeta = serializeBlockSelectionRange(range, container);
+  assert.equal(brushedMeta.text, 'First body sentence on page seventeen.');
+  assert.deepEqual(brushedMeta.blockIds, ['page-17-block-3']);
+
+  range.setEnd(actionButtons[0].querySelector('span')!.firstChild!, 1);
+  const brushedAction = serializeBlockSelectionRange(range, container);
+  assert.equal(brushedAction.text, 'First body sentence on page seventeen.');
+  assert.deepEqual(brushedAction.blockIds, ['page-17-block-3']);
 });

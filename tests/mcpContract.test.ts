@@ -636,6 +636,88 @@ test('update_paper still rejects unknown fields through tools/call', async () =>
   } finally { cleanupDir(dataDir); }
 });
 
+test('update_paper accepts boolean ragEnabled and rejects non-boolean values through tools/call', async () => {
+  const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-contract-rag-'));
+  const store = createLibraryStore({ dataDir, libraryDatabasePath: path.join(dataDir, 'paperquay-library.sqlite') });
+  const library = store.load();
+  library.papers.push({
+    id: 'paper-1',
+    title: 'Attention Is All You Need',
+    titleZh: null,
+    year: '2017',
+    publication: 'NeurIPS',
+    doi: '10.1000/transformer',
+    url: null,
+    abstractText: null,
+    keywords: [],
+    importedAt: 1,
+    updatedAt: 1,
+    lastReadAt: null,
+    readingProgress: 0,
+    isFavorite: false,
+    userNote: null,
+    aiSummary: null,
+    citation: null,
+    source: 'local',
+    sortOrder: 0,
+    authors: [],
+    tags: [],
+    categoryIds: [],
+    attachments: [],
+  });
+  store.save(library);
+  store.close();
+
+  let service: any = null;
+  try {
+    service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+
+    const invalidString = await callMessage(service, {
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'update_paper', arguments: { paperId: 'paper-1', ragEnabled: 'false' } },
+    });
+    assert.equal(invalidString.results[0].result.isError, true);
+    assert.equal(parseStructuredErrorText(invalidString.results[0].result.content[0].text).errorCode, 'INVALID_ARGUMENTS');
+
+    const invalidNull = await callMessage(service, {
+      id: 11,
+      method: 'tools/call',
+      params: { name: 'update_paper', arguments: { paperId: 'paper-1', ragEnabled: null } },
+    });
+    assert.equal(invalidNull.results[0].result.isError, true);
+    assert.equal(parseStructuredErrorText(invalidNull.results[0].result.content[0].text).errorCode, 'INVALID_ARGUMENTS');
+
+    const disabled = await callMessage(service, {
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'update_paper', arguments: { paperId: 'paper-1', ragEnabled: false } },
+    });
+    assert.equal(disabled.results[0].result.isError, false);
+    const parsedDisabled = JSON.parse(disabled.results[0].result.content[0].text);
+    assert.equal(parsedDisabled.paper.ragEnabled, false);
+
+    const db = new DatabaseSync(path.join(dataDir, 'paperquay-library.sqlite'), { readOnly: true });
+    try {
+      assert.equal(db.prepare('SELECT rag_enabled FROM papers WHERE id = ?').get('paper-1').rag_enabled, 0);
+    } finally {
+      db.close();
+    }
+
+    const enabled = await callMessage(service, {
+      id: 13,
+      method: 'tools/call',
+      params: { name: 'update_paper', arguments: { paperId: 'paper-1', ragEnabled: true } },
+    });
+    assert.equal(enabled.results[0].result.isError, false);
+    assert.equal(JSON.parse(enabled.results[0].result.content[0].text).paper.ragEnabled, true);
+  } finally {
+    service?.close();
+    cleanupDir(dataDir);
+  }
+});
+
 
 test('prompts/list exposes all six registered prompts', async () => {
   const { service } = createFakeService();

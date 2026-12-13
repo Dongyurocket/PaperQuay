@@ -50,6 +50,7 @@ import {
   rebuildNotesIndex,
   getNote,
   getNotesIndexStatus,
+  type NotesVaultSyncStats,
 } from '../../services/notes';
 import * as externalWrite from '../../services/externalWrite';
 import {
@@ -85,6 +86,7 @@ import {
   buildVaultRemovalConfirm,
   buildVaultSyncDeferredMessage,
   buildVaultSyncMessage,
+  noteErrorCode,
   noteErrorMessage,
 } from './notesText';
 
@@ -790,22 +792,35 @@ export function useVaultAutoSyncSchedule({
     if (!enabled) return undefined;
 
     let cancelled = false;
+    let pausedForUnauthorizedKey: string | null = null;
 
     const runVaultSync = async () => {
+      let currentVaultKey: string | null = null;
       try {
         const vault = await getNotesVaultSettings();
-        if (!vault.dir || !shouldRunVaultAutoSync({
+        if (!vault.dir) {
+          pausedForUnauthorizedKey = null;
+          return;
+        }
+        // 升级后目录未授权时暂停后台重试，待用户重新选择或更新 vault 目录后再恢复。
+        currentVaultKey = `${vault.dir}\0${vault.updatedAtMs ?? 0}`;
+        if (pausedForUnauthorizedKey === currentVaultKey) return;
+        if (!shouldRunVaultAutoSync({
           now: Date.now(),
           lastRunAt: lastRunAtRef.current,
           intervalMinutes,
         })) return;
         lastRunAtRef.current = Date.now();
         await syncNotesVaultNow({ background: true });
+        pausedForUnauthorizedKey = null;
         if (!cancelled) {
           await loadNotes();
           await refreshFolders();
         }
-      } catch {
+      } catch (error) {
+        if (noteErrorCode(error) === 'NOTE_VAULT_UNAUTHORIZED' && currentVaultKey) {
+          pausedForUnauthorizedKey = currentVaultKey;
+        }
         // Automatic synchronization is intentionally silent.
       }
     };
@@ -1056,16 +1071,36 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     setVaultSyncing(true);
     setVaultMessage(null);
     try {
-      let settings = await getNotesVaultSettings();
+      const settings = await getNotesVaultSettings();
       if (!settings.dir) {
         const dir = await selectDirectory(l('选择笔记 vault 目录（可指向 Obsidian 库）', 'Choose a notes vault folder (an Obsidian vault works too)'));
         if (!dir) {
           setVaultMessage(l('未选择 vault 目录', 'No vault folder selected'));
           return;
         }
-        settings = await updateNotesVaultSettings({ dir });
+        await updateNotesVaultSettings({ dir });
       }
-      let stats = await syncNotesVaultNow();
+      let stats: NotesVaultSyncStats;
+      try {
+        stats = await syncNotesVaultNow();
+      } catch (syncError) {
+        const code = noteErrorCode(syncError);
+        if (code !== 'NOTE_VAULT_UNAUTHORIZED' && code !== 'VAULT_DIR_NOT_FOUND') {
+          throw syncError;
+        }
+        const dir = await selectDirectory(
+          l(
+            '重新授权或更换笔记 vault 目录（可指向原目录或 Obsidian 库）',
+            'Re-authorize or change the notes vault folder (you can pick the same folder or an Obsidian vault)',
+          ),
+        );
+        if (!dir) {
+          setVaultMessage(noteErrorMessage(syncError, l));
+          return;
+        }
+        await updateNotesVaultSettings({ dir });
+        stats = await syncNotesVaultNow();
+      }
       if (stats.removalConfirmationRequired) {
         const pendingRemovals = stats.pendingRemovals ?? 0;
         const confirmed = await confirmAction(buildVaultRemovalConfirm(pendingRemovals, l));

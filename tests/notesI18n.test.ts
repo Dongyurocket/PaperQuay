@@ -13,6 +13,7 @@ import {
   buildVaultRemovalConfirm,
   buildVaultSyncDeferredMessage,
   buildVaultSyncMessage,
+  noteErrorCode,
   noteErrorMessage,
 } from '../src/features/notes/notesText.ts';
 import { noteAnchorDisplayText, noteDisplayTitle } from '../src/features/notes/notesDisplay.ts';
@@ -109,11 +110,20 @@ const workspaceMocks: Record<string, string> = {
     export const renameNoteFolder = async (id, name) => ({ id, name, parentId: null });
     export const getNotesVaultSettings = async () => ({ dir: 'C:/vault', updatedAtMs: 0 });
     export const syncNotesVaultNow = async (options) => {
+      (globalThis.__notesVaultSyncCalls ??= []).push(options ?? {});
       const queue = globalThis.__notesVaultSyncResponses;
-      if (Array.isArray(queue) && queue.length > 0) return queue.shift();
+      if (Array.isArray(queue) && queue.length > 0) {
+        const next = queue.shift();
+        if (next instanceof Error) throw next;
+        if (typeof next === 'function') return next(options);
+        return next;
+      }
       return { vaultDir: 'C:/vault', exported: 0, imported: 0, created: 0, updated: 0, removed: 0, skipped: 0, conflicts: 0, total: 0, createdFolders: 0 };
     };
-    export const updateNotesVaultSettings = async (settings) => ({ dir: settings.dir, updatedAtMs: 0 });
+    export const updateNotesVaultSettings = async (settings) => {
+      (globalThis.__notesVaultSettingsUpdates ??= []).push(settings);
+      return { dir: settings.dir, updatedAtMs: Date.now() };
+    };
     export const rebuildNotesIndex = async () => ({ queued: 0 });
     export const getNote = async () => null;
     export const getNotesIndexStatus = async () => ({ pending: 0, running: false, completed: 0, failed: 0, lastError: null });`,
@@ -136,7 +146,11 @@ const workspaceMocks: Record<string, string> = {
   '../../stores/useTabsStore': `const state = { tabs: [], activeTabId: null, openNoteTab() {}, updateNoteTabTitle() {}, setNoteTabExternalUpdate() {}, closeTab() {} };
     export const useTabsStore = Object.assign((selector) => selector(state), { getState: () => state });`,
   '../../services/externalWrite': `export const EXTERNAL_NOTES_WRITE_EVENT = 'test:external-write';`,
-  '../../services/desktop': 'export const selectDirectory = async () => null;',
+  '../../services/desktop': `export const selectDirectory = async (title) => {
+      (globalThis.__notesSelectDirectoryTitles ??= []).push(title);
+      if (typeof globalThis.__notesSelectDirectory === 'function') return globalThis.__notesSelectDirectory(title);
+      return null;
+    };`,
   '../reader/readerShared': 'export const loadSettings = () => null;',
   '../../app/settings/useAppSettings': 'export const useAppSettingsSnapshot = () => null;',
   './notesQuickWins': 'export const shouldRunVaultAutoSync = () => false;',
@@ -349,6 +363,46 @@ test('noteErrorMessage maps known codes bilingually and never echoes backend tex
   const plainUnknown = noteErrorMessage('后端中文错误原文', zh);
   assert.equal(plainUnknown, '操作失败');
   assert.doesNotMatch(plainUnknown, /后端中文错误原文/);
+});
+
+test('noteErrorCode and noteErrorMessage handle NOTE_VAULT_UNAUTHORIZED (including IPC wrapper) and NOTE_VAULT_DIR_UNSAFE', () => {
+  const ipcWrapped = new Error(
+    "Error invoking remote method 'paperquay:invoke': Error: NOTE_VAULT_UNAUTHORIZED: 笔记 vault 目录未经授权，请通过目录选择框重新选择。",
+  );
+  assert.equal(noteErrorCode(ipcWrapped), 'NOTE_VAULT_UNAUTHORIZED');
+  assert.equal(
+    noteErrorCode("Error: Error invoking remote method 'paperquay:invoke': Error: NOTE_VAULT_UNAUTHORIZED: denied"),
+    'NOTE_VAULT_UNAUTHORIZED',
+  );
+  assert.equal(
+    noteErrorMessage(ipcWrapped, zh),
+    '笔记 vault 目录尚未授权，请通过目录选择框重新选择目录以授权',
+  );
+  const unauthorizedEn = noteErrorMessage(ipcWrapped, en);
+  assert.equal(
+    unauthorizedEn,
+    'Notes vault folder is not authorized yet. Select the folder again to grant access.',
+  );
+  assert.doesNotMatch(unauthorizedEn, CJK_PATTERN);
+
+  const unsafeErr = new Error(
+    "Error invoking remote method 'paperquay:invoke': Error: NOTE_VAULT_DIR_UNSAFE: 笔记 vault 目录路径不安全：\\\\server\\share\\vault",
+  );
+  assert.equal(noteErrorCode(unsafeErr), 'NOTE_VAULT_DIR_UNSAFE');
+  assert.equal(
+    noteErrorMessage(unsafeErr, zh),
+    '笔记 vault 目录路径不安全，请选择本机普通目录',
+  );
+  const unsafeEn = noteErrorMessage(unsafeErr, en);
+  assert.equal(unsafeEn, 'Notes vault path is unsafe. Choose a standard local folder.');
+  assert.doesNotMatch(unsafeEn, CJK_PATTERN);
+
+  const unconfiguredErr = new Error('NOTE_VAULT_DIR_NOT_CONFIGURED: 笔记 vault 目录未配置');
+  assert.equal(noteErrorCode(unconfiguredErr), 'NOTE_VAULT_DIR_NOT_CONFIGURED');
+  assert.equal(noteErrorMessage(unconfiguredErr, zh), '尚未配置笔记 vault 目录，请先选择目录');
+  const unconfiguredEn = noteErrorMessage(unconfiguredErr, en);
+  assert.equal(unconfiguredEn, 'Notes vault folder is not configured yet. Select a folder first.');
+  assert.doesNotMatch(unconfiguredEn, CJK_PATTERN);
 });
 
 test('NoteServiceError keeps the stable code and CODE: detail message', () => {

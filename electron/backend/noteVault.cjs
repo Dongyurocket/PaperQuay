@@ -978,12 +978,12 @@ function createNoteVault(context) {
   function assertVaultDirAllowed(dir) {
     if (!dir) return;
     if (isUncPath(dir) || hasUnsafePathSyntax(dir)) {
-      throw new Error(`笔记 vault 目录路径不安全：${dir}`);
+      throw new Error(`NOTE_VAULT_DIR_UNSAFE: 笔记 vault 目录路径不安全：${dir}`);
     }
     // 用 manifest 探测子文件路径而非仅测 dir 本身，防止 <knownAttachmentDir>/evil.pdf 借 .pdf 写例外绕过。
     const probeFile = path.join(dir, VAULT_MANIFEST_NAME);
     if (context.pathPolicy && typeof context.pathPolicy.isWriteAllowed === 'function' && !context.pathPolicy.isWriteAllowed(probeFile)) {
-      throw new Error('笔记 vault 目录未经授权，请通过目录选择框重新选择。');
+      throw new Error('NOTE_VAULT_UNAUTHORIZED: 笔记 vault 目录未经授权，请通过目录选择框重新选择。');
     }
   }
 
@@ -1348,7 +1348,7 @@ function createNoteVault(context) {
     const settings = getSettings();
     const vaultDir = settings.dir;
     if (!vaultDir) {
-      throw new Error('笔记 vault 目录未配置，请先在设置中选择目录。');
+      throw new Error('NOTE_VAULT_DIR_NOT_CONFIGURED: 笔记 vault 目录未配置，请先在设置中选择目录。');
     }
     assertVaultDirAllowed(vaultDir);
 

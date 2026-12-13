@@ -24,6 +24,18 @@ const NOTE_ERROR_TEXT: Record<string, { zh: string; en: string }> = {
   NOTE_VAULT_SETTINGS_READ_FAILED: { zh: '读取笔记 vault 设置失败', en: 'Failed to read notes vault settings' },
   NOTE_VAULT_SETTINGS_WRITE_FAILED: { zh: '保存笔记 vault 设置失败', en: 'Failed to save notes vault settings' },
   NOTE_VAULT_SYNC_FAILED: { zh: '同步笔记 vault 失败', en: 'Failed to sync the notes vault' },
+  NOTE_VAULT_UNAUTHORIZED: {
+    zh: '笔记 vault 目录尚未授权，请通过目录选择框重新选择目录以授权',
+    en: 'Notes vault folder is not authorized yet. Select the folder again to grant access.',
+  },
+  NOTE_VAULT_DIR_UNSAFE: {
+    zh: '笔记 vault 目录路径不安全，请选择本机普通目录',
+    en: 'Notes vault path is unsafe. Choose a standard local folder.',
+  },
+  NOTE_VAULT_DIR_NOT_CONFIGURED: {
+    zh: '尚未配置笔记 vault 目录，请先选择目录',
+    en: 'Notes vault folder is not configured yet. Select a folder first.',
+  },
   NOTE_FOLDERS_LIST_FAILED: { zh: '读取笔记文件夹失败', en: 'Failed to load note folders' },
   NOTE_FOLDER_CREATE_FAILED: { zh: '创建文件夹失败', en: 'Failed to create the folder' },
   NOTE_FOLDER_RENAME_FAILED: { zh: '重命名文件夹失败', en: 'Failed to rename the folder' },

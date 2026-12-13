@@ -455,3 +455,87 @@ test('note create/update validate paper and folder targets inside the write tran
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('tag extraction from contentJson skips noteAnchorBlock, reference nodes, and code while keeping prose tags and FTS contentText', () => {
+  const { dataDir, store } = createStore();
+
+  try {
+    const contentJson = {
+      type: 'doc',
+      content: [
+        {
+          type: 'noteAnchorBlock',
+          attrs: {
+            anchorId: 'anchor-polluted',
+            label: 'P17 · #4',
+            sourceLabel: '摘录 #99',
+            sourceTitle: 'Paper #88',
+            excerpt: 'PARAGRAPH P17 · #4 编辑 AI 重析原 PDF 切片 Case #2 #secret',
+          },
+          content: [
+            {
+              type: 'paragraph',
+              content: [
+                { type: 'text', text: 'Nested anchor text #nested_leak' },
+                { type: 'hashTag', attrs: { tag: 'nested_hashtag_leak' } },
+              ],
+            },
+          ],
+        },
+        {
+          type: 'codeBlock',
+          attrs: { language: 'c' },
+          content: [{ type: 'text', text: '#include <stdio.h>\n#define CASE_4 #4' }],
+        },
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'noteAnchorLink', attrs: { anchorId: 'anchor-polluted', label: 'P17 · #7' } },
+            { type: 'text', text: ' ' },
+            { type: 'paperReference', attrs: { paperId: 'paper-1', label: 'Ref #6' } },
+            { type: 'text', text: ' 行内代码 ' },
+            { type: 'text', text: '#inline_code_tag', marks: [{ type: 'code' }] },
+            { type: 'text', text: ' 与正文 #valid_tag 以及 ' },
+            { type: 'hashTag', attrs: { tag: 'explicit_node_tag' } },
+          ],
+        },
+      ],
+    };
+
+    // 模拟桌面编辑器传入已拼接 noteAnchorBlock 快照的 contentText
+    const created = store.createNote({
+      title: '锚点与代码标签隔离',
+      contentJson,
+      contentText: '引用 Paper #88 P17 · #4 PARAGRAPH P17 · #4 编辑 AI 重析原 PDF 切片 Case #2 #secret #valid_tag #explicit_node_tag',
+      tags: [],
+    });
+
+    assert.deepEqual([...created.tags].sort(), ['explicit_node_tag', 'valid_tag']);
+    assert.ok(created.contentText.includes('PARAGRAPH P17 · #4'), 'contentText must stay intact for FTS/preview');
+
+    // 模拟存量已污染标签 #4：用户清空 tags 后再次保存，#4 必须彻底清除、不再复活
+    const rawDb = new DatabaseSync(path.join(dataDir, 'paperquay-notes.sqlite'));
+    try {
+      rawDb.prepare('INSERT OR IGNORE INTO note_tags (note_id, tag) VALUES (?, ?)').run(created.id, '4');
+    } finally {
+      rawDb.close();
+    }
+    assert.ok(store.getNote({ id: created.id }).tags.includes('4'));
+
+    const cleaned = store.updateNote({ id: created.id, patch: { tags: [] } });
+    assert.deepEqual([...cleaned.tags].sort(), ['explicit_node_tag', 'valid_tag']);
+    assert.equal(cleaned.tags.includes('4'), false);
+
+    // 无 contentJson 的纯文本回退路径仍可正常提取正文标签，并跳过围栏/行内代码与锚点链接行
+    const plain = store.createNote({
+      title: '纯文本回退',
+      content: '> 📎 [P17 · #4](paperquay://anchor/a1)\n```c\n#include <math.h>\n```\n代码 `#code_skip` 正文 #plain_tag',
+      contentJson: null,
+      tags: [],
+    });
+    assert.deepEqual(plain.tags, ['plain_tag']);
+  } finally {
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

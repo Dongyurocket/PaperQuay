@@ -1351,7 +1351,7 @@ function BlockItemComponent({
       data-continuation-of={block.continuationOfBlockId}
       onPointerDown={(event) => {
         if ((multiSelectMode || event.ctrlKey || event.metaKey)
-          && !(event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"]')) {
+          && !(event.target as Element).closest('button, input, textarea, select, a, [contenteditable="true"], [data-pq-selection-ignore="true"]')) {
           event.preventDefault();
         }
         pointerStartRef.current = {
@@ -1448,7 +1448,7 @@ function BlockItemComponent({
                 event.stopPropagation();
                 onAskBlockInQa(block);
               }}
-              className="inline-flex items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)] bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition-colors hover:bg-[var(--pq-accent-bg-hover)]"
+              className="select-none inline-flex items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)] bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition-colors hover:bg-[var(--pq-accent-bg-hover)]"
               title={l('向 AI 提问此图/表/公式（自动裁剪并附带块内容）', 'Ask AI about this figure/table/equation')}
               aria-label={
                 block.type === 'image'
@@ -1477,7 +1477,7 @@ function BlockItemComponent({
                 event.stopPropagation();
                 onOpenReparse(block, 'manual');
               }}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] transition-colors hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
+              className="select-none inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] transition-colors hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
               title={l('手动编辑或删除此块的识别结果', 'Edit or delete this recognized block')}
               aria-label={l('编辑', 'Edit')}
             >
@@ -1492,7 +1492,7 @@ function BlockItemComponent({
                 event.stopPropagation();
                 onOpenReparse(block, 'ai');
               }}
-              className="inline-flex items-center gap-1 rounded-md bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition-colors hover:bg-[var(--pq-accent-bg-hover)]"
+              className="select-none inline-flex items-center gap-1 rounded-md bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition-colors hover:bg-[var(--pq-accent-bg-hover)]"
               title={l('使用 AI 大模型重新识别和修复此区块', 'Re-parse and format this block with AI')}
               aria-label={l('AI 重析', 'AI Re-parse')}
             >
@@ -1508,7 +1508,7 @@ function BlockItemComponent({
                 onTogglePdfCrop?.();
               }}
               className={cn(
-                'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors',
+                'select-none inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors',
                 showPdfCrop
                   ? 'bg-[var(--pq-accent-button-bg)] text-[var(--pq-accent-button-text)] hover:bg-[var(--pq-accent-button-bg-hover)]'
                   : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-accent-bg)] hover:text-[var(--pq-accent)]',

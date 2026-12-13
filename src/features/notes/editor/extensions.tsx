@@ -191,7 +191,11 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
           {expanded ? l('收起原文', 'Collapse source') : expandLabel}
         </Button>
       ) : null}
-      <figcaption className="pq-note-anchor-card-meta" contentEditable={false}>
+      <figcaption
+        data-pq-selection-ignore="true"
+        className="select-none pq-note-anchor-card-meta"
+        contentEditable={false}
+      >
         <span className="pq-note-anchor-card-source" title={sourceTitle}>{sourceTitle}</span>
         {provenanceLabel ? (
           <span
@@ -341,7 +345,7 @@ const NoteAnchorBlock = TiptapNode.create<NoteAnchorBlockOptions>({
       ]],
       [
         'figcaption',
-        { 'data-note-anchor-meta': 'true', class: 'pq-note-anchor-card-meta' },
+        { 'data-note-anchor-meta': 'true', 'data-pq-selection-ignore': 'true', class: 'select-none pq-note-anchor-card-meta' },
         ['span', {
           'data-note-anchor-source-title': 'true',
           class: 'pq-note-anchor-card-source',

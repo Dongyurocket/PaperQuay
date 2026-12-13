@@ -7,7 +7,9 @@
 
 import type { Core, LayoutOptions, NodeSingular } from 'cytoscape';
 import {
+  isDegenerateGraphLayout,
   positionsToMap,
+  resolveGraphUpdateLayoutStrategy,
   type GraphForceSettings,
   type GraphLayoutPosition,
 } from './graphLayoutMessages.ts';
@@ -17,7 +19,7 @@ import { runMainThreadGraphLayout } from './graphLayoutFallback.ts';
 export type LayoutMode = 'global' | 'local';
 export type LocalLayoutMode = 'force' | 'radial';
 
-const GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v2';
+export const GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v2';
 export const LEGACY_GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v1';
 const MAX_STORED_SIGNATURES = 3;
 const MAX_PERSISTED_NODES = 2000;
@@ -60,14 +62,18 @@ export function cleanupLegacyGraphPositions(): void {
 }
 
 /**
- * 按 graphSignature 读取坐标。清理旧版 v1 扁平缓存，防止不同筛选/局部图互相污染。
+ * 按 graphSignature 读取坐标。清理旧版 v1 扁平缓存，防止不同筛选/局部图互相污染；
+ * 若读出的签名坐标已退化为一维共线/重合点，自愈删除该污染条目（保留其他合法签名）并返回空 Map。
  */
 export function readStoredGraphPositions(signature: string): PositionMap {
   cleanupLegacyGraphPositions();
   try {
-    const raw = JSON.parse(localStorage.getItem(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
-    const entry = raw?.[signature];
-    if (entry && typeof entry === 'object') {
+    const parsed = JSON.parse(localStorage.getItem(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as unknown;
+    const raw = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+    const entry = raw[signature];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
       const result: PositionMap = new Map();
       for (const [id, value] of Object.entries(entry as Record<string, unknown>)) {
         const position = value as { x?: unknown; y?: unknown };
@@ -75,7 +81,17 @@ export function readStoredGraphPositions(signature: string): PositionMap {
         const y = Number(position?.y);
         if (id && Number.isFinite(x) && Number.isFinite(y)) result.set(id, { x, y });
       }
-      if (result.size > 0) return result;
+      if (result.size > 0) {
+        if (isDegenerateGraphLayout(Array.from(result.values()))) {
+          const next: Record<string, unknown> = {};
+          for (const [key, value] of Object.entries(raw)) {
+            if (key !== signature) next[key] = value;
+          }
+          localStorage.setItem(GRAPH_POSITIONS_STORAGE_KEY, JSON.stringify(next));
+          return new Map();
+        }
+        return result;
+      }
     }
   } catch {
     // Positions are a convenience; broken storage must not break the graph.
@@ -87,13 +103,28 @@ export function readStoredGraphPositions(signature: string): PositionMap {
 export function persistGraphPositions(cy: Core, signature: string) {
   if (cy.destroyed() || cy.nodes().length > MAX_PERSISTED_NODES) return;
   cleanupLegacyGraphPositions();
+  const points: Array<{ id: string; x: number; y: number }> = [];
+  cy.nodes().forEach((node) => {
+    const position = node.position();
+    points.push({ id: node.id(), x: position.x, y: position.y });
+  });
+  if (
+    points.length === 0
+    || points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))
+    || isDegenerateGraphLayout(points)
+  ) {
+    return;
+  }
+
   try {
-    const raw = JSON.parse(localStorage.getItem(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
+    const parsed = JSON.parse(localStorage.getItem(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as unknown;
+    const raw = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
     const positions: Record<string, { x: number; y: number }> = {};
-    cy.nodes().forEach((node) => {
-      const position = node.position();
-      positions[node.id()] = { x: position.x, y: position.y };
-    });
+    for (const point of points) {
+      positions[point.id] = { x: point.x, y: point.y };
+    }
 
     // 保留最近几个签名（筛选组合/局部中心），丢弃更旧的条目。
     const next: Record<string, unknown> = { [signature]: positions };
@@ -265,6 +296,8 @@ export interface RunGraphLayoutOptions {
   incremental?: boolean;
   /** 默认全局布局会 fit；力参数/增量布局应保留当前视口。 */
   fit?: boolean;
+  /** 可选自定义布局客户端（默认复用模块级单例，测试可注入）。 */
+  client?: GraphLayoutClient;
 }
 
 export interface RunGraphLayoutResult {
@@ -336,19 +369,34 @@ export async function runGraphLayout(
     weight: Number(edge.data('weight')) || 0,
   }));
 
+  const layoutClient = options.client ?? getGraphLayoutClient();
   try {
-    const result = await getGraphLayoutClient().requestLayout(nodes, edges, {
+    let result = await layoutClient.requestLayout(nodes, edges, {
       forces: options.forces,
       packComponents: options.mode === 'global',
       incremental: options.incremental,
     });
-    if (requestId !== graphLayoutRequestSeq) return null;
+    if (requestId !== graphLayoutRequestSeq || cy.destroyed()) return null;
+
+    // 第三层兜底：若增量布局仍产出退化共线坐标，自动改走一次全量谱布局（randomize:true）。
+    let retriedFullLayout = false;
+    if (options.incremental === true && isDegenerateGraphLayout(result)) {
+      retriedFullLayout = true;
+      const freshNodes = nodes.map(({ x: _x, y: _y, ...rest }) => rest);
+      result = await layoutClient.requestLayout(freshNodes, edges, {
+        forces: options.forces,
+        packComponents: options.mode === 'global',
+        incremental: false,
+      });
+      if (requestId !== graphLayoutRequestSeq || cy.destroyed()) return null;
+    }
+
     // 局部图：fcose 不锁定中心节点；布局后把中心平移到原点，再 cy.center。
     applyPresetLayout(
       cy,
       translatePositions(result, options.mode === 'local' ? options.localNodeId : undefined),
       {
-        fit: options.fit ?? options.mode !== 'local',
+        fit: retriedFullLayout ? true : (options.fit ?? options.mode !== 'local'),
         centerNodeId: options.mode === 'local' ? options.localNodeId : undefined,
         signature: options.signature,
       },
@@ -384,4 +432,8 @@ export function positionsFromCore(cy: Core): GraphLayoutPosition[] {
   return cy.nodes().map((node) => ({ ...node.position(), id: node.id() }));
 }
 
-export { positionsToMap };
+export {
+  isDegenerateGraphLayout,
+  positionsToMap,
+  resolveGraphUpdateLayoutStrategy,
+};

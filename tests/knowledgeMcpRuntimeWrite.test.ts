@@ -374,3 +374,43 @@ test('preview delete: opens the library read-only and never migrates or writes i
     cleanupDir(dir);
   }
 });
+
+test('runtime write: update_paper ragEnabled enforces expectedUpdatedAt and preserves rag_enabled on conflict', () => {
+  const { dir, service } = setupFixture();
+  const pdfPath = writeFakePdf(dir, 'rag-version.pdf');
+  try {
+    const paperId = service.importPdfs({ paths: [pdfPath], allowWhileAppRunning: true }).imported[0].id;
+    const before = service.getPaperDetails({ paperId });
+    assert.equal(before.ragEnabled, true);
+
+    assert.throws(
+      () => service.updatePaper({ paperId, ragEnabled: false, allowWhileAppRunning: true }),
+      (error: any) => error.code === 'PAPER_CONFLICT' && /requires expectedUpdatedAt/.test(error.message),
+    );
+    assert.equal(service.getPaperDetails({ paperId }).ragEnabled, true);
+
+    assert.throws(
+      () => service.updatePaper({
+        paperId,
+        ragEnabled: false,
+        expectedUpdatedAt: before.updatedAt - 1,
+        allowWhileAppRunning: true,
+      }),
+      (error: any) => error.code === 'PAPER_CONFLICT',
+    );
+    assert.equal(service.getPaperDetails({ paperId }).ragEnabled, true);
+
+    const updated = service.updatePaper({
+      paperId,
+      ragEnabled: false,
+      expectedUpdatedAt: before.updatedAt,
+      allowWhileAppRunning: true,
+    });
+    assert.equal(updated.paper.ragEnabled, false);
+    assert.ok(updated.paper.updatedAt > before.updatedAt);
+    assert.equal(service.getPaperDetails({ paperId }).ragEnabled, false);
+  } finally {
+    service.close();
+    cleanupDir(dir);
+  }
+});

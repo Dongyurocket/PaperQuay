@@ -544,7 +544,8 @@ function readLibrarySettings(store) {
 }
 
 /**
- * 只读授权状态：返回三类目录的 { path, exists, authorized, reason }。
+ * 只读授权状态：返回四类目录（文库存储、译文 PDF、MinerU 缓存、笔记 Vault）的
+ * { path, exists, authorized, reason }。
  *
  * 只用于设置页提示“已配置但未授权/目录不存在”，不授予任何权限；写权限仍由
  * pathPolicy 与目录对话框决定。
@@ -566,8 +567,14 @@ function buildPathAuthorizationStatus({ appPaths, appSettings, store, pathPolicy
     ? resolveTranslatedPdfStorageDir({ ...librarySettings, translatedPdfDir: '' }, appPaths)
     : '';
   const defaultMineruCacheDir = cleanString(appPaths.mineruCacheDir);
+  const notesVaultDir = cleanString(librarySettings.notesVaultDir);
+  const storageTrustedRoots = [cleanString(librarySettings.storageDir) || defaultStorageDir].filter(Boolean);
 
-  const describe = (value, { defaultPaths = [], trustedRoots = [] }) => {
+  /**
+   * @param {string} value
+   * @param {{ defaultPaths?: string[]; trustedRoots?: string[]; probeFileName?: string }} [options]
+   */
+  const describe = (value, { defaultPaths = [], trustedRoots = [], probeFileName = '' } = {}) => {
     const target = cleanString(value);
     if (!target) {
       return { path: '', exists: false, authorized: false, reason: 'missing' };
@@ -580,6 +587,7 @@ function buildPathAuthorizationStatus({ appPaths, appSettings, store, pathPolicy
       mode: 'write',
       defaultPaths,
       trustedRoots,
+      probeFileName,
     });
   };
 
@@ -587,13 +595,13 @@ function buildPathAuthorizationStatus({ appPaths, appSettings, store, pathPolicy
     storageDir: describe(cleanString(librarySettings.storageDir) || defaultStorageDir, {
       defaultPaths: [defaultStorageDir],
       // storageDir 沿用既有语义：pathPolicy 的写根直接信任该设置值。
-      trustedRoots: [cleanString(librarySettings.storageDir) || defaultStorageDir].filter(Boolean),
+      trustedRoots: storageTrustedRoots,
     }),
     translatedPdfDir: describe(translatedPdfDir, {
       defaultPaths: [defaultTranslatedPdfDir],
       // 与 pathPolicy 共用同一套信任根：仅默认 storageDir 覆盖默认译版位置；
       // 自定义译版目录（即便位于 dataDir 根下）必须经目录对话框授权，与 isWriteAllowed 严格一致。
-      trustedRoots: [cleanString(librarySettings.storageDir) || defaultStorageDir].filter(Boolean),
+      trustedRoots: storageTrustedRoots,
     }),
     mineruCacheDir: describe(
       cleanString(readerSettings.mineruCacheDir) || defaultMineruCacheDir,
@@ -603,6 +611,15 @@ function buildPathAuthorizationStatus({ appPaths, appSettings, store, pathPolicy
         trustedRoots: [],
       },
     ),
+    notesVaultDir: notesVaultDir
+      ? describe(notesVaultDir, {
+        defaultPaths: [],
+        // 与 noteVault.assertVaultDirAllowed 严格同口径：用 .paperquay-vault.json 探测写权限，
+        // 避免借已知附件目录的 .pdf 写例外误报为已授权。
+        trustedRoots: storageTrustedRoots,
+        probeFileName: '.paperquay-vault.json',
+      })
+      : { path: '', exists: false, authorized: false, reason: 'missing' },
   };
 }
 

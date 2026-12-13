@@ -6,10 +6,12 @@ import path from 'node:path';
 import {
   GRAPH_LAYOUT_WORKER_PROTOCOL,
   buildFcoseLayoutOptions,
+  isDegenerateGraphLayout,
   normalizeLayoutPositions,
   packDisconnectedComponents,
   parseLayoutWorkerResponse,
   positionsToMap,
+  resolveGraphUpdateLayoutStrategy,
   resolveLayoutBudget,
 } from '../src/features/graph/graphLayoutMessages.ts';
 import {
@@ -527,4 +529,324 @@ test('BFS radial levels place focus node at center and cleanupLegacyGraphPositio
       (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
     }
   }
+});
+
+function withMockLocalStorage(
+  initialEntries: Array<[string, string]>,
+  run: (storageMap: Map<string, string>) => Promise<void> | void,
+) {
+  const storageMap = new Map<string, string>(initialEntries);
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    removeItem(key: string) { storageMap.delete(key); },
+    getItem(key: string) { return storageMap.get(key) ?? null; },
+    setItem(key: string, val: string) { storageMap.set(key, val); },
+  };
+  const restore = () => {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+    }
+  };
+  try {
+    const maybePromise = run(storageMap);
+    if (maybePromise && typeof (maybePromise as Promise<void>).finally === 'function') {
+      return (maybePromise as Promise<void>).finally(restore);
+    }
+    restore();
+    return undefined;
+  } catch (error) {
+    restore();
+    throw error;
+  }
+}
+
+test('isDegenerateGraphLayout detects collinear/collapsed layouts and exempts graphs with fewer than 4 nodes', () => {
+  // < 4 nodes are exempt even if collinear.
+  assert.equal(isDegenerateGraphLayout([]), false);
+  assert.equal(isDegenerateGraphLayout([{ x: 0, y: 0 }]), false);
+  assert.equal(isDegenerateGraphLayout([{ x: 0, y: 0 }, { x: 10, y: 10 }]), false);
+  assert.equal(isDegenerateGraphLayout([{ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 20 }]), false);
+
+  // 45-degree diagonal (y === x)
+  const diagonal = Array.from({ length: 26 }, (_, i) => ({ x: i * 18, y: i * 18 }));
+  assert.equal(isDegenerateGraphLayout(diagonal), true);
+
+  // Horizontal & vertical lines
+  const horizontal = Array.from({ length: 8 }, (_, i) => ({ x: i * 30, y: 42 }));
+  const vertical = Array.from({ length: 8 }, (_, i) => ({ x: -15, y: i * 25 }));
+  assert.equal(isDegenerateGraphLayout(horizontal), true);
+  assert.equal(isDegenerateGraphLayout(vertical), true);
+
+  // Collapsed point (major < 1e-3)
+  const collapsed = Array.from({ length: 6 }, () => ({ x: 50, y: 50 }));
+  assert.equal(isDegenerateGraphLayout(collapsed), true);
+
+  // Nearly collinear (minor / major < 0.05)
+  const nearLine = Array.from({ length: 10 }, (_, i) => ({ x: i * 100, y: i * 100 + (i % 2 === 0 ? 1 : -1) }));
+  assert.equal(isDegenerateGraphLayout(nearLine), true);
+
+  // Non-finite coordinates
+  assert.equal(
+    isDegenerateGraphLayout([
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 0, y: 100 },
+      { x: Number.NaN, y: 100 },
+    ]),
+    true,
+  );
+
+  // Healthy 2D layouts
+  const square = [
+    { x: 0, y: 0 },
+    { x: 120, y: 0 },
+    { x: 0, y: 120 },
+    { x: 120, y: 120 },
+  ];
+  assert.equal(isDegenerateGraphLayout(square), false);
+
+  const circle = Array.from({ length: 16 }, (_, i) => ({
+    x: Math.cos((i / 16) * Math.PI * 2) * 200,
+    y: Math.sin((i / 16) * Math.PI * 2) * 140,
+  }));
+  assert.equal(isDegenerateGraphLayout(circle), false);
+});
+
+test('persistGraphPositions refuses degenerate coordinates and accepts healthy 2D coordinates', async () => {
+  const { default: cytoscape } = await import('cytoscape');
+  const {
+    GRAPH_POSITIONS_STORAGE_KEY,
+    persistGraphPositions,
+    readStoredGraphPositions,
+  } = await import('../src/features/graph/graphLayout.ts');
+
+  const degenerateCy = cytoscape({
+    headless: true,
+    layout: { name: 'preset' },
+    elements: Array.from({ length: 6 }, (_, i) => ({
+      data: { id: `d${i}` },
+      position: { x: i * 40, y: i * 40 },
+    })),
+  });
+  const healthyCy = cytoscape({
+    headless: true,
+    layout: { name: 'preset' },
+    elements: [
+      { data: { id: 'h0' }, position: { x: 0, y: 0 } },
+      { data: { id: 'h1' }, position: { x: 150, y: 10 } },
+      { data: { id: 'h2' }, position: { x: 20, y: 160 } },
+      { data: { id: 'h3' }, position: { x: 170, y: 150 } },
+    ],
+  });
+
+  try {
+    withMockLocalStorage([], (storageMap) => {
+      persistGraphPositions(degenerateCy, 'sig-degenerate');
+      assert.equal(storageMap.has(GRAPH_POSITIONS_STORAGE_KEY), false, 'degenerate layout must not be written');
+
+      persistGraphPositions(healthyCy, 'sig-healthy');
+      assert.equal(storageMap.has(GRAPH_POSITIONS_STORAGE_KEY), true);
+      const loaded = readStoredGraphPositions('sig-healthy');
+      assert.equal(loaded.size, 4);
+      assert.deepEqual(loaded.get('h3'), { x: 170, y: 150 });
+
+      // Attempting to persist degenerate layout under a new signature must not overwrite or add to storage.
+      persistGraphPositions(degenerateCy, 'sig-degenerate-2');
+      const storedObj = JSON.parse(storageMap.get(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
+      assert.deepEqual(Object.keys(storedObj), ['sig-healthy']);
+    });
+  } finally {
+    degenerateCy.destroy();
+    healthyCy.destroy();
+  }
+});
+
+test('readStoredGraphPositions self-heals poisoned entries while preserving valid signatures', async () => {
+  const {
+    GRAPH_POSITIONS_STORAGE_KEY,
+    readStoredGraphPositions,
+  } = await import('../src/features/graph/graphLayout.ts');
+
+  const initialCache = {
+    'sig-poisoned': {
+      p0: { x: 10, y: 10 },
+      p1: { x: 25, y: 25 },
+      p2: { x: 40, y: 40 },
+      p3: { x: 55, y: 55 },
+      p4: { x: 70, y: 70 },
+    },
+    'sig-valid': {
+      v0: { x: 0, y: 0 },
+      v1: { x: 200, y: 0 },
+      v2: { x: 0, y: 180 },
+      v3: { x: 210, y: 190 },
+    },
+  };
+
+  withMockLocalStorage(
+    [[GRAPH_POSITIONS_STORAGE_KEY, JSON.stringify(initialCache)]],
+    (storageMap) => {
+      const poisoned = readStoredGraphPositions('sig-poisoned');
+      assert.equal(poisoned.size, 0, 'poisoned signature must return empty Map');
+
+      const afterHeal = JSON.parse(storageMap.get(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
+      assert.equal('sig-poisoned' in afterHeal, false, 'poisoned entry must be deleted from localStorage');
+      assert.equal('sig-valid' in afterHeal, true, 'other valid entries must remain intact');
+
+      const valid = readStoredGraphPositions('sig-valid');
+      assert.equal(valid.size, 4);
+      assert.deepEqual(valid.get('v2'), { x: 0, y: 180 });
+    },
+  );
+});
+
+test('runGraphLayout automatically retries with incremental:false when incremental output is degenerate', async () => {
+  const { default: cytoscape } = await import('cytoscape');
+  const {
+    GRAPH_POSITIONS_STORAGE_KEY,
+    runGraphLayout,
+    readStoredGraphPositions,
+  } = await import('../src/features/graph/graphLayout.ts');
+
+  const cy = cytoscape({
+    headless: true,
+    layout: { name: 'preset' },
+    elements: [
+      { data: { id: 'n0', type: 'paper', size: 28, degree: 2 }, position: { x: 10, y: 10 } },
+      { data: { id: 'n1', type: 'paper', size: 28, degree: 2 }, position: { x: 20, y: 20 } },
+      { data: { id: 'n2', type: 'paper', size: 28, degree: 2 }, position: { x: 30, y: 30 } },
+      { data: { id: 'n3', type: 'paper', size: 28, degree: 2 }, position: { x: 40, y: 40 } },
+      { data: { id: 'e0', source: 'n0', target: 'n1', type: 'related_by_embedding', weight: 0.8 } },
+    ],
+  });
+
+  const calls: Array<{ incremental?: boolean; hasInputCoords: boolean }> = [];
+  const fakeClient = {
+    async requestLayout(nodes: Array<{ id: string; x?: number; y?: number }>, _edges: unknown[], opts?: { incremental?: boolean }) {
+      calls.push({
+        incremental: opts?.incremental,
+        hasInputCoords: nodes.some((node) => node.x !== undefined || node.y !== undefined),
+      });
+      if (calls.length === 1) {
+        // First incremental call returns a collapsed 45° diagonal.
+        return nodes.map((node, index) => ({ id: node.id, x: index * 30, y: index * 30 }));
+      }
+      // Retry with incremental:false returns a valid 2D layout.
+      return [
+        { id: 'n0', x: 0, y: 0 },
+        { id: 'n1', x: 180, y: 10 },
+        { id: 'n2', x: 15, y: 170 },
+        { id: 'n3', x: 190, y: 165 },
+      ];
+    },
+    dispose() {},
+  };
+
+  try {
+    await withMockLocalStorage([], async (storageMap) => {
+      const outcome = await runGraphLayout(cy, {
+        mode: 'global',
+        incremental: true,
+        fit: false,
+        signature: 'sig-retry',
+        client: fakeClient,
+      });
+      assert.equal(outcome?.strategy, 'fcose');
+      assert.equal(calls.length, 2, 'must retry once when incremental returns degenerate coordinates');
+      assert.equal(calls[0].incremental, true);
+      assert.equal(calls[1].incremental, false);
+      assert.equal(calls[1].hasInputCoords, false, 'full-layout retry should strip stale coordinates');
+
+      const applied = cy.nodes().map((node) => node.position());
+      assert.equal(isDegenerateGraphLayout(applied), false);
+      assert.equal(storageMap.has(GRAPH_POSITIONS_STORAGE_KEY), true);
+      assert.equal(readStoredGraphPositions('sig-retry').size, 4);
+    });
+  } finally {
+    cy.destroy();
+  }
+});
+
+test('resolveGraphUpdateLayoutStrategy separates full/cached scope switches from same-scope high-overlap updates', () => {
+  // 1. First render (no previous nodes) -> full + fit
+  const initial = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(),
+    nextNodeIds: new Set(['p1', 'p2', 'p3', 'p4']),
+    scopeChanged: false,
+    layoutModeChanged: false,
+  });
+  assert.equal(initial.strategy, 'full');
+  assert.equal(initial.useCache, true);
+  assert.equal(initial.incremental, false);
+  assert.equal(initial.fit, true);
+
+  // 2. Layout mode switch (global <-> local) -> full + fit
+  const modeSwitch = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(['p1', 'p2', 'p3', 'p4']),
+    nextNodeIds: new Set(['p1', 'p2', 'p3', 'p4']),
+    scopeChanged: false,
+    layoutModeChanged: true,
+  });
+  assert.equal(modeSwitch.strategy, 'full');
+  assert.equal(modeSwitch.incremental, false);
+  assert.equal(modeSwitch.fit, true);
+
+  // 3. Community / facet / viewMode / perspective switch (scopeChanged: true, even with high overlap) -> full + fit
+  const scopeSwitch = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5']),
+    nextNodeIds: new Set(['p1', 'p2', 'p3', 'p4']),
+    scopeChanged: true,
+    layoutModeChanged: false,
+  });
+  assert.equal(scopeSwitch.strategy, 'full');
+  assert.equal(scopeSwitch.useCache, true);
+  assert.equal(scopeSwitch.incremental, false);
+  assert.equal(scopeSwitch.fit, true);
+
+  // 4. Disjoint node sets (overlapCount === 0) -> full + fit
+  const disjoint = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(['a1', 'a2', 'a3']),
+    nextNodeIds: new Set(['b1', 'b2', 'b3']),
+    scopeChanged: false,
+    layoutModeChanged: false,
+  });
+  assert.equal(disjoint.strategy, 'full');
+  assert.equal(disjoint.overlapRatio, 0);
+  assert.equal(disjoint.fit, true);
+
+  // 5. Low overlap (< 50%) -> full + fit
+  const lowOverlap = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5']),
+    nextNodeIds: new Set(['p1', 'p2', 'n3', 'n4', 'n5']),
+    scopeChanged: false,
+    layoutModeChanged: false,
+  });
+  assert.equal(lowOverlap.strategy, 'full');
+  assert.equal(lowOverlap.overlapRatio, 0.4);
+  assert.equal(lowOverlap.fit, true);
+
+  // 6. Same scope + high overlap (>= 50%) -> incremental + fit: false
+  const boundaryOverlap = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(['p1', 'p2', 'p3', 'p4']),
+    nextNodeIds: new Set(['p1', 'p2', 'n3', 'n4']),
+    scopeChanged: false,
+    layoutModeChanged: false,
+  });
+  assert.equal(boundaryOverlap.strategy, 'incremental');
+  assert.equal(boundaryOverlap.useCache, false);
+  assert.equal(boundaryOverlap.incremental, true);
+  assert.equal(boundaryOverlap.fit, false);
+  assert.equal(boundaryOverlap.overlapRatio, 0.5);
+
+  const minorRefresh = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5']),
+    nextNodeIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5', 'p6']),
+    scopeChanged: false,
+    layoutModeChanged: false,
+  });
+  assert.equal(minorRefresh.strategy, 'incremental');
+  assert.equal(minorRefresh.incremental, true);
+  assert.equal(minorRefresh.fit, false);
 });

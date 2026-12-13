@@ -48,7 +48,10 @@ const DistillSourceBlockRow = memo(function DistillSourceBlockRow({
   );
   return (
     <li className="rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-3">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+      <div
+        data-pq-selection-ignore="true"
+        className="select-none mb-2 flex flex-wrap items-center justify-between gap-2"
+      >
         <label className="flex items-center gap-2 text-xs font-medium text-[var(--pq-text)]">
           <input
             type="checkbox"

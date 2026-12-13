@@ -22,7 +22,13 @@ import {
   getPathAuthorizationStatus,
   openExternalUrl,
   pruneMineruCacheOrphans,
+  selectDirectory,
 } from '../../services/desktop';
+import {
+  getNotesVaultSettings,
+  updateNotesVaultSettings,
+} from '../../services/notes';
+import { noteErrorMessage } from '../notes/notesText';
 import { formatFileSize } from '../../utils/files';
 import type {
   PathAuthorizationStatus,
@@ -161,7 +167,7 @@ const DEFAULT_LIBRARY_SETTINGS: LibrarySettings = {
 };
 
 type AuthorizationWarningStatus = PathAuthorizationStatusEntry | null | undefined;
-type AuthorizationField = 'storageDir' | 'translatedPdfDir' | 'mineruCacheDir';
+type AuthorizationField = 'storageDir' | 'translatedPdfDir' | 'mineruCacheDir' | 'notesVaultDir';
 
 /** 默认目录由应用按需创建；只有显式配置的目录缺失时才提示重新选择。 */
 function shouldWarnAboutPath(status: AuthorizationWarningStatus): status is PathAuthorizationStatusEntry {
@@ -171,18 +177,20 @@ function shouldWarnAboutPath(status: AuthorizationWarningStatus): status is Path
 }
 
 /**
- * 升级后自定义 MinerU/译版目录没有授权记录时的提示。
+ * 升级后自定义 MinerU/译版/笔记 Vault 目录没有授权记录时的提示。
  * 重新选择走既有 select_directory（主进程会登记读写授权），成功后写回设置。
  */
 function PathAuthorizationWarning({
   status,
   error,
+  unauthorizedMessage,
   disabled = false,
   l,
   onSelect,
 }: {
   status: AuthorizationWarningStatus;
   error?: string;
+  unauthorizedMessage?: string;
   disabled?: boolean;
   l: ReaderPreferencesLocalizer;
   onSelect: () => void;
@@ -197,10 +205,10 @@ function PathAuthorizationWarning({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span>
           {status && !status.authorized
-            ? l(
+            ? (unauthorizedMessage ?? l(
                 '该目录尚未获得授权，解析或保存会失败。请重新选择目录以授权。',
                 'This folder is not authorized yet; parsing or saving will fail. Select it again to grant access.',
-              )
+              ))
             : l('该目录不存在。请重新选择目录。', 'This folder does not exist. Select it again.')}
         </span>
         <button
@@ -415,12 +423,29 @@ export function ReaderPreferencesContent({
     onNativeLibrarySettingsChange({ [key]: value } as Partial<LibrarySettings>);
   };
 
+  const [notesVaultDir, setNotesVaultDir] = useState('');
+  const [notesVaultBusy, setNotesVaultBusy] = useState(false);
   const [authorizationStatus, setAuthorizationStatus] = useState<PathAuthorizationStatus | null>(null);
   const [authorizationError, setAuthorizationError] = useState<{
     field: AuthorizationField;
     message: string;
   } | null>(null);
   const authorizationRequestRef = useRef(0);
+
+  useEffect(() => {
+    if (activeSection !== 'general') return undefined;
+    let cancelled = false;
+    void getNotesVaultSettings()
+      .then((vault) => {
+        if (!cancelled) setNotesVaultDir(vault.dir ?? '');
+      })
+      .catch(() => {
+        // 读取失败时保持当前显示，不阻塞其它通用设置。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection]);
 
   const refreshAuthorizationStatus = useCallback(async () => {
     const requestId = authorizationRequestRef.current + 1;
@@ -441,7 +466,7 @@ export function ReaderPreferencesContent({
   }, []);
 
   useEffect(() => {
-    if (activeSection !== 'library' && activeSection !== 'mineru') return;
+    if (activeSection !== 'general' && activeSection !== 'library' && activeSection !== 'mineru') return;
 
     void refreshAuthorizationStatus();
   }, [
@@ -450,6 +475,7 @@ export function ReaderPreferencesContent({
     settings.mineruCacheDir,
     activeLibrarySettings.storageDir,
     activeLibrarySettings.translatedPdfDir,
+    notesVaultDir,
   ]);
 
   const selectDirectoryAndRefresh = useCallback(async (
@@ -463,14 +489,52 @@ export function ReaderPreferencesContent({
     } catch (nextError) {
       setAuthorizationError({
         field,
-        message: nextError instanceof Error
-          ? nextError.message
-          : l('重新选择目录失败', 'Failed to select the directory'),
+        message: field === 'notesVaultDir'
+          ? noteErrorMessage(nextError, l)
+          : nextError instanceof Error
+            ? nextError.message
+            : l('重新选择目录失败', 'Failed to select the directory'),
       });
     } finally {
       await refreshAuthorizationStatus();
     }
   }, [l, refreshAuthorizationStatus]);
+
+  const handleSelectNotesVaultDir = useCallback(async () => {
+    if (notesVaultBusy) return;
+    setNotesVaultBusy(true);
+    try {
+      const selected = await selectDirectory(
+        l(
+          '选择或重新授权笔记 vault 目录（可指向 Obsidian 库）',
+          'Select or re-authorize a notes vault folder (an Obsidian vault works too)',
+        ),
+      );
+      if (!selected) return;
+      const saved = await updateNotesVaultSettings({ dir: selected });
+      setNotesVaultDir(saved.dir);
+    } finally {
+      setNotesVaultBusy(false);
+    }
+  }, [l, notesVaultBusy]);
+
+  const handleUnbindNotesVaultDir = useCallback(async () => {
+    if (notesVaultBusy) return;
+    setNotesVaultBusy(true);
+    setAuthorizationError(null);
+    try {
+      const saved = await updateNotesVaultSettings({ dir: '' });
+      setNotesVaultDir(saved.dir);
+    } catch (nextError) {
+      setAuthorizationError({
+        field: 'notesVaultDir',
+        message: noteErrorMessage(nextError, l),
+      });
+    } finally {
+      setNotesVaultBusy(false);
+      await refreshAuthorizationStatus();
+    }
+  }, [l, notesVaultBusy, refreshAuthorizationStatus]);
 
   const [embeddingTestState, setEmbeddingTestState] = useState<{
     status: 'idle' | 'testing' | 'ok' | 'fail';
@@ -661,10 +725,68 @@ export function ReaderPreferencesContent({
           <SettingsGroup
             title={l('笔记与 Vault', 'Notes & Vault')}
             description={l(
-              '配置笔记 Vault 同步节奏与默认文献引用格式。',
-              'Configure Vault sync cadence and default bibliography citation format.',
+              '配置笔记 Vault 目录、同步节奏与默认文献引用格式。',
+              'Configure the notes Vault folder, sync cadence, and default bibliography citation format.',
             )}
           >
+            <SettingsRow
+              htmlFor="pq-pref-notes-vault-dir"
+              label={l('笔记 Vault 目录', 'Notes Vault Directory')}
+              description={l(
+                '用于与本机 Markdown 文件夹或 Obsidian 库双向同步笔记；更换或升级后需通过目录选择框重新授权。',
+                'Local folder or Obsidian vault for two-way Markdown note sync. Re-select via the directory picker after moving or upgrading to authorize access.',
+              )}
+            >
+              <SettingsInput
+                id="pq-pref-notes-vault-dir"
+                value={notesVaultDir}
+                readOnly
+                placeholder={l(
+                  '尚未配置笔记 Vault 目录（点击下方按钮选择）',
+                  'No notes vault folder configured yet (click below to choose)',
+                )}
+              />
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void selectDirectoryAndRefresh(handleSelectNotesVaultDir, 'notesVaultDir')}
+                  disabled={notesVaultBusy}
+                  className="pq-button px-3 py-1.5 text-xs"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  {notesVaultDir
+                    ? l('更换目录', 'Change Directory')
+                    : l('选择目录', 'Select Directory')}
+                </button>
+                {notesVaultDir ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleUnbindNotesVaultDir()}
+                    disabled={notesVaultBusy}
+                    className="pq-button px-3 py-1.5 text-xs"
+                  >
+                    {l('解绑目录', 'Unbind Directory')}
+                  </button>
+                ) : null}
+              </div>
+              {notesVaultDir ? (
+                <PathAuthorizationWarning
+                  status={authorizationStatus?.notesVaultDir}
+                  error={authorizationError?.field === 'notesVaultDir' ? authorizationError.message : undefined}
+                  unauthorizedMessage={l(
+                    '该目录尚未获得授权，笔记 Vault 同步会失败。请重新选择目录以授权。',
+                    'This folder is not authorized yet; notes vault sync will fail. Select it again to grant access.',
+                  )}
+                  disabled={notesVaultBusy}
+                  l={l}
+                  onSelect={() => void selectDirectoryAndRefresh(handleSelectNotesVaultDir, 'notesVaultDir')}
+                />
+              ) : authorizationError?.field === 'notesVaultDir' ? (
+                <p role="alert" className="mt-1 text-xs text-[var(--pq-danger)]">
+                  {authorizationError.message}
+                </p>
+              ) : null}
+            </SettingsRow>
             <ToggleRow
               embedded
               title={l('定时自动同步 Vault', 'Schedule Vault Sync')}

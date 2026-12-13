@@ -2,7 +2,8 @@
 @tailwind components;
 @tailwind utilities;
 
-[data-pq-selection-ignore="true"] {
+[data-pq-selection-ignore="true"],
+[data-pq-selection-ignore="true"] * {
   user-select: none;
   -webkit-user-select: none;
 }

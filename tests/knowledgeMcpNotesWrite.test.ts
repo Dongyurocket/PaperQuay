@@ -580,3 +580,48 @@ test('note writes advance the external notes revision marker', () => {
     cleanupDir(dir);
   }
 });
+
+test('update_note 移除历史 noteAnchorBlock 污染标签后不再复活且 list_note_tags 不包含该标签', () => {
+  const { dir, service } = setup();
+  try {
+    const seeded = service.withWritableNoteStore((store: any) => store.createNote({
+      paperId: 'global-notes',
+      type: 'standalone',
+      title: '含摘录快照笔记',
+      contentJson: {
+        type: 'doc',
+        content: [
+          {
+            type: 'noteAnchorBlock',
+            attrs: {
+              anchorId: 'anchor-p17',
+              label: 'P17 · #4',
+              sourceLabel: '摘录',
+              sourceTitle: 'Sample Paper',
+              excerpt: 'PARAGRAPH P17 · #4 编辑 AI 重析原 PDF 切片',
+            },
+          },
+          {
+            type: 'paragraph',
+            content: [{ type: 'text', text: '真实正文 #keep_me' }],
+          },
+        ],
+      },
+      anchors: [{ id: 'anchor-p17', paperId: 'paper-1', label: 'P17', excerpt: 'PARAGRAPH P17 · #4', createdAt: 1 }],
+      tags: ['4', 'keep_me'],
+    }));
+
+    assert.equal(service.getNote({ noteId: seeded.id }).note.tags.includes('4'), true);
+
+    const updated = service.updateNote({
+      noteId: seeded.id,
+      tags: ['keep_me'],
+      expectedUpdatedAt: seeded.updatedAt,
+    });
+    assert.deepEqual(updated.note.tags, ['keep_me']);
+    assert.deepEqual(service.getNote({ noteId: seeded.id }).note.tags, ['keep_me']);
+    assert.deepEqual(service.listNoteTags().tags.map((item: any) => item.tag), ['keep_me']);
+  } finally {
+    cleanupDir(dir);
+  }
+});

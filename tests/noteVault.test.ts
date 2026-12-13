@@ -281,7 +281,7 @@ test('未配置 vault 目录时报错；文件名清洗保留中文', () => {
       noteStore,
       store: { load: () => ({ settings: {} }), save: async () => undefined },
     } as any);
-    assert.throws(() => vault.syncNow(), /未配置/);
+    assert.throws(() => vault.syncNow(), { message: /^NOTE_VAULT_DIR_NOT_CONFIGURED:.*未配置/ });
     assert.equal(sanitizeFileName('a/b:c*d?'), 'a b c d');
     assert.equal(sanitizeFileName('注意力机制: 综述'), '注意力机制 综述');
   } finally {
@@ -1055,7 +1055,11 @@ test('A2: 未授权 Vault 目录被 notes_vault_update_settings 与 syncNow 拒�
   try {
     await assert.rejects(
       () => commands.notes_vault_update_settings({ settings: { dir: outsideVault } }),
-      /未经授权/,
+      { message: /^NOTE_VAULT_UNAUTHORIZED:.*未经授权/ },
+    );
+    await assert.rejects(
+      () => vault.updateSettings({ dir: outsideVault }),
+      { message: /^NOTE_VAULT_UNAUTHORIZED:.*未经授权/ },
     );
     // 借 .pdf 后缀目录企图绕过附件同目录写例外也必须被拒绝。
     const knownDir = mkdtempSync(path.join(tmpdir(), 'paperquay-vault-known-'));
@@ -1063,12 +1067,32 @@ test('A2: 未授权 Vault 目录被 notes_vault_update_settings 与 syncNow 拒�
       pathPolicy.approveReadPath(path.join(knownDir, 'paper.pdf'));
       await assert.rejects(
         () => commands.notes_vault_update_settings({ settings: { dir: path.join(knownDir, 'evil.pdf') } }),
-        /未经授权/,
+        { message: /^NOTE_VAULT_UNAUTHORIZED:.*未经授权/ },
       );
     } finally {
       cleanupDir(knownDir);
     }
+    // UNC 等不安全路径必须返回 NOTE_VAULT_DIR_UNSAFE 前缀。
+    await assert.rejects(
+      () => commands.notes_vault_update_settings({ settings: { dir: '\\\\server\\share\\vault' } }),
+      { message: /^NOTE_VAULT_DIR_UNSAFE:/ },
+    );
+    await assert.rejects(
+      () => vault.updateSettings({ dir: '\\\\server\\share\\vault' }),
+      { message: /^NOTE_VAULT_DIR_UNSAFE:/ },
+    );
     assert.equal(library.settings.notesVaultDir, '');
+
+    // 模拟升级场景：旧版库里已存有 notesVaultDir，但没有 .paperquay-approved-roots.json 授权记录。
+    library.settings.notesVaultDir = outsideVault;
+    assert.throws(
+      () => vault.syncNow(),
+      { message: /^NOTE_VAULT_UNAUTHORIZED:.*未经授权/ },
+    );
+    await assert.rejects(
+      () => commands.notes_vault_sync_now(),
+      { message: /^NOTE_VAULT_UNAUTHORIZED:.*未经授权/ },
+    );
 
     pathPolicy.approveWritePath(outsideVault);
     const saved = await commands.notes_vault_update_settings({ settings: { dir: outsideVault } });

@@ -448,7 +448,7 @@ function textFromJsonContent(value) {
       const sourceLabel = cleanString(node.attrs?.sourceLabel || '摘录');
       const sourceTitle = cleanString(node.attrs?.sourceTitle);
       const excerpt = cleanString(node.attrs?.excerpt);
-      chunks.push(`引用 ${excerpt} ${sourceTitle || sourceLabel} ${label}`);
+      chunks.push(`引用 ${sourceTitle || sourceLabel} ${label}`);
       if (excerpt) chunks.push(excerpt);
     } else if (node.type === 'noteComponentBlock') {
       const title = cleanString(node.attrs?.title);
@@ -464,6 +464,26 @@ function textFromJsonContent(value) {
   return chunks.join(' ').replace(/\s+/g, ' ').trim();
 }
 
+const TAG_SKIP_BLOCK_NODE_TYPES = new Set(['noteAnchorBlock', 'codeBlock']);
+const TAG_SKIP_INLINE_NODE_TYPES = new Set(['noteAnchorLink', 'paperReference']);
+const TAG_BLOCK_NODE_TYPES = new Set([
+  'doc',
+  'paragraph',
+  'heading',
+  'blockquote',
+  'bulletList',
+  'orderedList',
+  'listItem',
+  'taskList',
+  'taskItem',
+  'table',
+  'tableRow',
+  'tableCell',
+  'tableHeader',
+  'horizontalRule',
+  'noteComponentBlock',
+]);
+
 function extractTagsFromText(text) {
   const output = [];
   const regex = /(^|[\s([{"'，。；、])#([\p{L}\p{N}_-]{1,48})/gu;
@@ -474,6 +494,83 @@ function extractTagsFromText(text) {
     match = regex.exec(text);
   }
 
+  return output;
+}
+
+/**
+ * 纯文本回退场景（无 contentJson）：跳过围栏代码、行内代码与 Markdown 锚点引用行后再提取标签。
+ * @param {string} text
+ * @returns {string[]}
+ */
+function extractTagsFromPlainText(text) {
+  if (!text) return [];
+  const cleaned = String(text)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]+`/g, '\uFFFC')
+    .split(/\r?\n/)
+    .filter((line) => !/paperquay:\/\/anchor\//i.test(line))
+    .join('\n');
+  return extractTagsFromText(cleaned);
+}
+
+/**
+ * 基于 Tiptap contentJson 提取正文标签：整块跳过 noteAnchorBlock（含 attrs 与嵌套 content）、
+ * noteAnchorLink、paperReference、codeBlock 及行内 code mark，保留 hashTag 与正文普通 #tag。
+ * @param {any} value
+ * @returns {string[]}
+ */
+function extractTagsFromJsonContent(value) {
+  if (!value || typeof value !== 'object') return [];
+  /** @type {string[]} */
+  const output = [];
+  let buffer = '';
+
+  const flushBuffer = () => {
+    if (!buffer) return;
+    output.push(...extractTagsFromText(buffer));
+    buffer = '';
+  };
+
+  /** @param {any} node */
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (TAG_SKIP_BLOCK_NODE_TYPES.has(node.type)) {
+      flushBuffer();
+      return;
+    }
+    if (TAG_SKIP_INLINE_NODE_TYPES.has(node.type)) {
+      buffer += '\uFFFC';
+      return;
+    }
+    if (node.type === 'hashTag') {
+      const tag = cleanString(node.attrs?.tag || node.attrs?.label).replace(/^#+/, '');
+      if (tag) output.push(tag);
+      buffer += '\uFFFC';
+      return;
+    }
+    if (node.type === 'hardBreak') {
+      buffer += '\n';
+      return;
+    }
+    if (typeof node.text === 'string') {
+      const hasCodeMark = Array.isArray(node.marks)
+        && node.marks.some((/** @type {any} */ mark) => mark && mark.type === 'code');
+      buffer += hasCodeMark ? '\uFFFC' : node.text;
+      return;
+    }
+
+    const isBlock = TAG_BLOCK_NODE_TYPES.has(node.type);
+    if (isBlock) flushBuffer();
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) visit(child);
+    } else if (!isBlock) {
+      buffer += '\uFFFC';
+    }
+    if (isBlock) flushBuffer();
+  };
+
+  visit(value);
+  flushBuffer();
   return output;
 }
 
@@ -669,7 +766,9 @@ function normalizeNoteInput(input, existing = null) {
     ? existing?.anchors ?? []
     : normalizeAnchors(input.anchors);
   const explicitTags = normalizeTags(input?.tags ?? existing?.tags);
-  const extractedTags = normalizeTags(extractTagsFromText(contentText));
+  const extractedTags = normalizeTags(
+    contentJson ? extractTagsFromJsonContent(contentJson) : extractTagsFromPlainText(contentText),
+  );
   const linkedNoteTitles = normalizeStringList([
     ...normalizeStringList(input?.linkedNoteTitles),
     ...extractWikiTitlesFromText(contentText),
@@ -1498,4 +1597,10 @@ function createNoteStore(appPaths) {
   };
 }
 
-module.exports = { createNoteStore, queryNoteTags, queryNoteFolders, extractNoteAnchorIds };
+module.exports = {
+  createNoteStore,
+  queryNoteTags,
+  queryNoteFolders,
+  extractNoteAnchorIds,
+  extractTagsFromJsonContent,
+};
