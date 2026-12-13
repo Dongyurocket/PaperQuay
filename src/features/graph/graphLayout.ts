@@ -7,10 +7,13 @@
 
 import type { Core, LayoutOptions, NodeSingular } from 'cytoscape';
 import {
+  buildDeterministic2DFallbackPositions,
   isDegenerateGraphLayout,
+  isDegenerateGraphTopologyLayout,
   positionsToMap,
   resolveGraphUpdateLayoutStrategy,
   type GraphForceSettings,
+  type GraphLayoutEdgeInput,
   type GraphLayoutPosition,
 } from './graphLayoutMessages.ts';
 import { createGraphLayoutClient, type GraphLayoutClient } from './graphLayoutRunner.ts';
@@ -19,8 +22,9 @@ import { runMainThreadGraphLayout } from './graphLayoutFallback.ts';
 export type LayoutMode = 'global' | 'local';
 export type LocalLayoutMode = 'force' | 'radial';
 
-export const GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v2';
+export const GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v3';
 export const LEGACY_GRAPH_POSITIONS_STORAGE_KEY = 'paperquay-graph-positions-v1';
+export const LEGACY_GRAPH_POSITIONS_V2_STORAGE_KEY = 'paperquay-graph-positions-v2';
 const MAX_STORED_SIGNATURES = 3;
 const MAX_PERSISTED_NODES = 2000;
 // 超过该规模时 fcose 在 5k 节点上需要数分钟；未聚合的大图改用确定性网格，
@@ -56,16 +60,20 @@ type PositionMap = Map<string, { x: number; y: number }>;
 export function cleanupLegacyGraphPositions(): void {
   try {
     localStorage.removeItem(LEGACY_GRAPH_POSITIONS_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_GRAPH_POSITIONS_V2_STORAGE_KEY);
   } catch {
     // Ignore storage access errors in locked-down environments.
   }
 }
 
 /**
- * 按 graphSignature 读取坐标。清理旧版 v1 扁平缓存，防止不同筛选/局部图互相污染；
- * 若读出的签名坐标已退化为一维共线/重合点，自愈删除该污染条目（保留其他合法签名）并返回空 Map。
+ * 按 graphSignature 读取坐标。清理旧版 v1/v2 缓存，防止不同筛选/局部图或多分量退化缓存互相污染；
+ * 若读出的签名坐标已退化（整体或任一连通分量共线/塌缩），自愈删除该污染条目（保留其他合法签名）并返回空 Map。
  */
-export function readStoredGraphPositions(signature: string): PositionMap {
+export function readStoredGraphPositions(
+  signature: string,
+  edges?: readonly Pick<GraphLayoutEdgeInput, 'source' | 'target'>[],
+): PositionMap {
   cleanupLegacyGraphPositions();
   try {
     const parsed = JSON.parse(localStorage.getItem(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as unknown;
@@ -75,14 +83,18 @@ export function readStoredGraphPositions(signature: string): PositionMap {
     const entry = raw[signature];
     if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
       const result: PositionMap = new Map();
+      const points: GraphLayoutPosition[] = [];
       for (const [id, value] of Object.entries(entry as Record<string, unknown>)) {
         const position = value as { x?: unknown; y?: unknown };
         const x = Number(position?.x);
         const y = Number(position?.y);
-        if (id && Number.isFinite(x) && Number.isFinite(y)) result.set(id, { x, y });
+        if (id && Number.isFinite(x) && Number.isFinite(y)) {
+          result.set(id, { x, y });
+          points.push({ id, x, y });
+        }
       }
       if (result.size > 0) {
-        if (isDegenerateGraphLayout(Array.from(result.values()))) {
+        if (isDegenerateGraphTopologyLayout(points, edges)) {
           const next: Record<string, unknown> = {};
           for (const [key, value] of Object.entries(raw)) {
             if (key !== signature) next[key] = value;
@@ -103,15 +115,19 @@ export function readStoredGraphPositions(signature: string): PositionMap {
 export function persistGraphPositions(cy: Core, signature: string) {
   if (cy.destroyed() || cy.nodes().length > MAX_PERSISTED_NODES) return;
   cleanupLegacyGraphPositions();
-  const points: Array<{ id: string; x: number; y: number }> = [];
+  const points: GraphLayoutPosition[] = [];
   cy.nodes().forEach((node) => {
     const position = node.position();
     points.push({ id: node.id(), x: position.x, y: position.y });
   });
+  const edges = cy.edges().map((edge) => ({
+    source: edge.source().id(),
+    target: edge.target().id(),
+  }));
   if (
     points.length === 0
     || points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))
-    || isDegenerateGraphLayout(points)
+    || isDegenerateGraphTopologyLayout(points, edges)
   ) {
     return;
   }
@@ -378,9 +394,10 @@ export async function runGraphLayout(
     });
     if (requestId !== graphLayoutRequestSeq || cy.destroyed()) return null;
 
-    // 第三层兜底：若增量布局仍产出退化共线坐标，自动改走一次全量谱布局（randomize:true）。
+    // 第三层兜底：无论增量还是全量布局，只要产出整体或局部连通分量退化，
+    // 自动清空旧坐标改走一次全量谱布局（randomize:true）；仍退化则回退到确定性二维螺旋坐标。
     let retriedFullLayout = false;
-    if (options.incremental === true && isDegenerateGraphLayout(result)) {
+    if (isDegenerateGraphTopologyLayout(result, edges)) {
       retriedFullLayout = true;
       const freshNodes = nodes.map(({ x: _x, y: _y, ...rest }) => rest);
       result = await layoutClient.requestLayout(freshNodes, edges, {
@@ -389,6 +406,13 @@ export async function runGraphLayout(
         incremental: false,
       });
       if (requestId !== graphLayoutRequestSeq || cy.destroyed()) return null;
+
+      if (isDegenerateGraphTopologyLayout(result, edges)) {
+        result = buildDeterministic2DFallbackPositions(freshNodes, edges, {
+          packComponents: options.mode === 'global',
+          gap: freshNodes.some((node) => node.type === 'institution') ? 110 : undefined,
+        });
+      }
     }
 
     // 局部图：fcose 不锁定中心节点；布局后把中心平移到原点，再 cy.center。
@@ -416,7 +440,11 @@ export async function runGraphLayout(
 }
 
 export function applyStoredPositions(cy: Core, signature: string): number {
-  const stored = readStoredGraphPositions(signature);
+  const edges = cy.edges().map((edge) => ({
+    source: edge.source().id(),
+    target: edge.target().id(),
+  }));
+  const stored = readStoredGraphPositions(signature, edges);
   let restored = 0;
   cy.nodes().forEach((node) => {
     const position = stored.get(node.id());
@@ -434,6 +462,7 @@ export function positionsFromCore(cy: Core): GraphLayoutPosition[] {
 
 export {
   isDegenerateGraphLayout,
+  isDegenerateGraphTopologyLayout,
   positionsToMap,
   resolveGraphUpdateLayoutStrategy,
 };

@@ -5,8 +5,10 @@ import path from 'node:path';
 
 import {
   GRAPH_LAYOUT_WORKER_PROTOCOL,
+  buildDeterministic2DFallbackPositions,
   buildFcoseLayoutOptions,
   isDegenerateGraphLayout,
+  isDegenerateGraphTopologyLayout,
   normalizeLayoutPositions,
   packDisconnectedComponents,
   parseLayoutWorkerResponse,
@@ -490,12 +492,16 @@ test('layout requests preserve node type/size/degree and edge type/weight', asyn
   assert.equal(message.request.options.numIter, 600);
 });
 
-test('BFS radial levels place focus node at center and cleanupLegacyGraphPositions clears v1 cache', async () => {
+test('BFS radial levels place focus node at center and cleanupLegacyGraphPositions clears v1 and v2 caches', async () => {
   const {
+    GRAPH_POSITIONS_STORAGE_KEY,
     computeBfsRadialLevels,
     cleanupLegacyGraphPositions,
     LEGACY_GRAPH_POSITIONS_STORAGE_KEY,
+    LEGACY_GRAPH_POSITIONS_V2_STORAGE_KEY,
   } = await import('../src/features/graph/graphLayout.ts');
+
+  assert.equal(GRAPH_POSITIONS_STORAGE_KEY, 'paperquay-graph-positions-v3');
 
   const levels = computeBfsRadialLevels(
     ['center', 'hop1', 'hop2', 'isolated'],
@@ -512,6 +518,8 @@ test('BFS radial levels place focus node at center and cleanupLegacyGraphPositio
 
   const storageMap = new Map<string, string>([
     [LEGACY_GRAPH_POSITIONS_STORAGE_KEY, '{"paper:a":{"x":1,"y":2}}'],
+    [LEGACY_GRAPH_POSITIONS_V2_STORAGE_KEY, '{"sig-v2":{"paper:a":{"x":1,"y":1}}}'],
+    [GRAPH_POSITIONS_STORAGE_KEY, '{"sig-v3":{"paper:a":{"x":1,"y":2}}}'],
   ]);
   const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
   (globalThis as { localStorage?: unknown }).localStorage = {
@@ -522,6 +530,8 @@ test('BFS radial levels place focus node at center and cleanupLegacyGraphPositio
   try {
     cleanupLegacyGraphPositions();
     assert.equal(storageMap.has(LEGACY_GRAPH_POSITIONS_STORAGE_KEY), false);
+    assert.equal(storageMap.has(LEGACY_GRAPH_POSITIONS_V2_STORAGE_KEY), false);
+    assert.equal(storageMap.has(GRAPH_POSITIONS_STORAGE_KEY), true);
   } finally {
     if (prevStorage === undefined) {
       delete (globalThis as { localStorage?: unknown }).localStorage;
@@ -849,4 +859,268 @@ test('resolveGraphUpdateLayoutStrategy separates full/cached scope switches from
   assert.equal(minorRefresh.strategy, 'incremental');
   assert.equal(minorRefresh.incremental, true);
   assert.equal(minorRefresh.fit, false);
+
+  // 7. Degenerate previous positions -> force full + fit even with identical nodes & scope
+  const degeneratePrev = resolveGraphUpdateLayoutStrategy({
+    previousNodeIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5']),
+    nextNodeIds: new Set(['p1', 'p2', 'p3', 'p4', 'p5', 'p6']),
+    scopeChanged: false,
+    layoutModeChanged: false,
+    previousPositionsDegenerate: true,
+  });
+  assert.equal(degeneratePrev.strategy, 'full');
+  assert.equal(degeneratePrev.useCache, true);
+  assert.equal(degeneratePrev.incremental, false);
+  assert.equal(degeneratePrev.fit, true);
+});
+
+test('isDegenerateGraphTopologyLayout catches a collapsed connected component masked by isolated nodes', () => {
+  // 20 connected nodes collapsed on y === x, plus 20 isolated nodes in a horizontal row.
+  // Global point-cloud spread looks 2D, but topology check must flag the collapsed component.
+  const connectedPositions = Array.from({ length: 20 }, (_, i) => ({
+    id: `c${i}`,
+    x: i * 25,
+    y: i * 25,
+  }));
+  const isolatedPositions = Array.from({ length: 20 }, (_, i) => ({
+    id: `iso${i}`,
+    x: 600 + i * 35,
+    y: -120,
+  }));
+  const positions = [...connectedPositions, ...isolatedPositions];
+  const edges = [
+    ...Array.from({ length: 19 }, (_, i) => ({ source: `c${i}`, target: `c${i + 1}` })),
+    // Self-loops and missing endpoints must be ignored safely.
+    { source: 'c0', target: 'c0' },
+    { source: 'c0', target: 'missing-node' },
+  ];
+
+  assert.equal(isDegenerateGraphLayout(positions), false, 'global point cloud should appear 2D');
+  assert.equal(
+    isDegenerateGraphTopologyLayout(positions, edges),
+    true,
+    'topology detector must catch the collapsed 20-node connected component',
+  );
+
+  // Healthy 2D connected component + small 3-node collinear component (< 4 exempt) + isolated nodes -> healthy.
+  const healthyConnected = Array.from({ length: 12 }, (_, i) => ({
+    id: `h${i}`,
+    x: Math.cos((i / 12) * Math.PI * 2) * 180,
+    y: Math.sin((i / 12) * Math.PI * 2) * 140,
+  }));
+  const smallChain = [
+    { id: 's0', x: 400, y: 0 },
+    { id: 's1', x: 450, y: 50 },
+    { id: 's2', x: 500, y: 100 },
+  ];
+  const healthyEdges = [
+    ...Array.from({ length: 11 }, (_, i) => ({ source: `h${i}`, target: `h${i + 1}` })),
+    { source: 's0', target: 's1' },
+    { source: 's1', target: 's2' },
+  ];
+  assert.equal(
+    isDegenerateGraphTopologyLayout([...healthyConnected, ...smallChain, ...isolatedPositions], healthyEdges),
+    false,
+  );
+});
+
+test('multi-component poisoned caches are rejected by persist/read/apply while preserving healthy entries', async () => {
+  const { default: cytoscape } = await import('cytoscape');
+  const {
+    GRAPH_POSITIONS_STORAGE_KEY,
+    applyStoredPositions,
+    persistGraphPositions,
+    readStoredGraphPositions,
+  } = await import('../src/features/graph/graphLayout.ts');
+
+  const connectedNodes = Array.from({ length: 20 }, (_, i) => ({
+    data: { id: `c${i}` },
+    position: { x: i * 24, y: i * 24 },
+  }));
+  const isolatedNodes = Array.from({ length: 20 }, (_, i) => ({
+    data: { id: `iso${i}` },
+    position: { x: 650 + i * 32, y: -160 },
+  }));
+  const edges = Array.from({ length: 19 }, (_, i) => ({
+    data: { id: `e${i}`, source: `c${i}`, target: `c${i + 1}` },
+  }));
+  const edgeInputs = edges.map((edge) => ({ source: edge.data.source, target: edge.data.target }));
+
+  const poisonedPositionsObj: Record<string, { x: number; y: number }> = {};
+  for (const node of [...connectedNodes, ...isolatedNodes]) {
+    poisonedPositionsObj[node.data.id] = node.position;
+  }
+  const healthyPositionsObj = {
+    v0: { x: 0, y: 0 },
+    v1: { x: 200, y: 0 },
+    v2: { x: 0, y: 180 },
+    v3: { x: 210, y: 190 },
+  };
+
+  // Sanity check: global spread is non-degenerate, only component-level check detects it.
+  assert.equal(isDegenerateGraphLayout(Object.values(poisonedPositionsObj)), false);
+
+  const poisonedCy = cytoscape({
+    headless: true,
+    layout: { name: 'preset' },
+    elements: [...connectedNodes, ...isolatedNodes, ...edges],
+  });
+  const restoreTargetCy = cytoscape({
+    headless: true,
+    layout: { name: 'preset' },
+    elements: [
+      ...connectedNodes.map((n) => ({ data: n.data, position: { x: 0, y: 0 } })),
+      ...isolatedNodes.map((n) => ({ data: n.data, position: { x: 0, y: 0 } })),
+      ...edges,
+    ],
+  });
+
+  try {
+    withMockLocalStorage([], (storageMap) => {
+      persistGraphPositions(poisonedCy, 'sig-multi-poisoned');
+      assert.equal(
+        storageMap.has(GRAPH_POSITIONS_STORAGE_KEY),
+        false,
+        'persistGraphPositions must refuse a multi-component collapsed layout',
+      );
+    });
+
+    withMockLocalStorage(
+      [[
+        GRAPH_POSITIONS_STORAGE_KEY,
+        JSON.stringify({
+          'sig-multi-poisoned': poisonedPositionsObj,
+          'sig-healthy': healthyPositionsObj,
+        }),
+      ]],
+      (storageMap) => {
+        // readStoredGraphPositions with edges self-heals the poisoned entry while keeping healthy entries.
+        const loaded = readStoredGraphPositions('sig-multi-poisoned', edgeInputs);
+        assert.equal(loaded.size, 0);
+        const afterRead = JSON.parse(storageMap.get(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
+        assert.equal('sig-multi-poisoned' in afterRead, false);
+        assert.equal('sig-healthy' in afterRead, true);
+
+        // Re-seed and verify applyStoredPositions passes cy.edges() and restores 0 nodes while self-healing.
+        storageMap.set(
+          GRAPH_POSITIONS_STORAGE_KEY,
+          JSON.stringify({
+            'sig-multi-poisoned': poisonedPositionsObj,
+            'sig-healthy': healthyPositionsObj,
+          }),
+        );
+        const restoredCount = applyStoredPositions(restoreTargetCy, 'sig-multi-poisoned');
+        assert.equal(restoredCount, 0);
+        const afterApply = JSON.parse(storageMap.get(GRAPH_POSITIONS_STORAGE_KEY) || '{}') as Record<string, unknown>;
+        assert.equal('sig-multi-poisoned' in afterApply, false);
+        assert.equal('sig-healthy' in afterApply, true);
+      },
+    );
+  } finally {
+    poisonedCy.destroy();
+    restoreTargetCy.destroy();
+  }
+});
+
+test('runGraphLayout retries full layout when incremental:false produces a multi-component degenerate layout and falls back to 2D if retry still degenerates', async () => {
+  const { default: cytoscape } = await import('cytoscape');
+  const {
+    GRAPH_POSITIONS_STORAGE_KEY,
+    runGraphLayout,
+    readStoredGraphPositions,
+  } = await import('../src/features/graph/graphLayout.ts');
+
+  const connectedElements = Array.from({ length: 8 }, (_, i) => ({
+    data: { id: `c${i}`, type: 'paper', size: 28, degree: 2 },
+    position: { x: 0, y: 0 },
+  }));
+  const isolatedElements = Array.from({ length: 8 }, (_, i) => ({
+    data: { id: `iso${i}`, type: 'paper', size: 28, degree: 0 },
+    position: { x: 0, y: 0 },
+  }));
+  const edgeElements = Array.from({ length: 7 }, (_, i) => ({
+    data: { id: `e${i}`, source: `c${i}`, target: `c${i + 1}`, type: 'related_by_embedding', weight: 0.7 },
+  }));
+  const edgeInputs = edgeElements.map((edge) => ({ source: edge.data.source, target: edge.data.target }));
+
+  const makeDegenerateMultiComponentResult = () => [
+    ...Array.from({ length: 8 }, (_, i) => ({ id: `c${i}`, x: i * 30, y: i * 30 })),
+    ...Array.from({ length: 8 }, (_, i) => ({ id: `iso${i}`, x: 500 + i * 40, y: -150 })),
+  ];
+
+  // Case A: incremental:false returns multi-component degenerate first, then healthy 2D on retry.
+  const cyRecover = cytoscape({
+    headless: true,
+    layout: { name: 'preset' },
+    elements: [...connectedElements, ...isolatedElements, ...edgeElements],
+  });
+  const recoverCalls: Array<{ incremental?: boolean; hasInputCoords: boolean }> = [];
+  const recoverClient = {
+    async requestLayout(nodes: Array<{ id: string; x?: number; y?: number }>, _edges: unknown[], opts?: { incremental?: boolean }) {
+      recoverCalls.push({
+        incremental: opts?.incremental,
+        hasInputCoords: nodes.some((node) => node.x !== undefined || node.y !== undefined),
+      });
+      if (recoverCalls.length === 1) {
+        return makeDegenerateMultiComponentResult();
+      }
+      return buildDeterministic2DFallbackPositions(nodes, edgeInputs, { packComponents: true });
+    },
+    dispose() {},
+  };
+
+  // Case B: incremental:false returns degenerate on BOTH initial call and retry -> deterministic 2D fallback.
+  const cyFallback = cytoscape({
+    headless: true,
+    layout: { name: 'preset' },
+    elements: [...connectedElements, ...isolatedElements, ...edgeElements],
+  });
+  let fallbackCalls = 0;
+  const alwaysDegenerateClient = {
+    async requestLayout() {
+      fallbackCalls += 1;
+      return makeDegenerateMultiComponentResult();
+    },
+    dispose() {},
+  };
+
+  try {
+    await withMockLocalStorage([], async (storageMap) => {
+      const outcomeA = await runGraphLayout(cyRecover, {
+        mode: 'global',
+        incremental: false,
+        fit: true,
+        signature: 'sig-full-retry',
+        client: recoverClient,
+      });
+      assert.equal(outcomeA?.strategy, 'fcose');
+      assert.equal(recoverCalls.length, 2, 'must retry even when initial layout had incremental:false');
+      assert.equal(recoverCalls[0].incremental, false);
+      assert.equal(recoverCalls[1].incremental, false);
+      assert.equal(recoverCalls[1].hasInputCoords, false);
+      const appliedA = cyRecover.nodes().map((node) => ({ id: node.id(), ...node.position() }));
+      assert.equal(isDegenerateGraphTopologyLayout(appliedA, edgeInputs), false);
+      assert.equal(storageMap.has(GRAPH_POSITIONS_STORAGE_KEY), true);
+      assert.equal(readStoredGraphPositions('sig-full-retry', edgeInputs).size, 16);
+    });
+
+    await withMockLocalStorage([], async (storageMap) => {
+      const outcomeB = await runGraphLayout(cyFallback, {
+        mode: 'global',
+        incremental: false,
+        fit: true,
+        signature: 'sig-full-fallback',
+        client: alwaysDegenerateClient,
+      });
+      assert.equal(outcomeB?.strategy, 'fcose');
+      assert.equal(fallbackCalls, 2, 'must attempt exactly one retry before deterministic 2D fallback');
+      const appliedB = cyFallback.nodes().map((node) => ({ id: node.id(), ...node.position() }));
+      assert.equal(isDegenerateGraphTopologyLayout(appliedB, edgeInputs), false);
+      assert.equal(storageMap.has(GRAPH_POSITIONS_STORAGE_KEY), true);
+      assert.equal(readStoredGraphPositions('sig-full-fallback', edgeInputs).size, 16);
+    });
+  } finally {
+    cyRecover.destroy();
+    cyFallback.destroy();
+  }
 });

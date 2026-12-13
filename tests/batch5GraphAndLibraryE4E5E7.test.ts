@@ -1009,6 +1009,15 @@ test('Batch4/GraphLayout: shared headless builder preserves preset positions and
   assert.match(workspaceSource, /resolveGraphUpdateLayoutStrategy\(/);
   assert.match(workspaceSource, /if \(incrementalLayoutTimer !== null\)\s*\{\s*window\.clearTimeout\(incrementalLayoutTimer\);/);
   assert.match(workspaceSource, /if \(!graphContainerHasSize\(containerRef\.current\)\)\s*\{\s*pendingLayoutRef\.current = true;\s*return;\s*\}/);
+
+  // Layer 3: stale-snapshot requestKey guard, edge-only scope switches, degenerate-prev detection, and ResizeObserver pending layout drain.
+  assert.match(workspaceSource, /const loadRequestKey = useMemo\(/);
+  assert.match(workspaceSource, /snapshotState\.requestKey !== loadRequestKey/);
+  assert.match(workspaceSource, /const activeEdgeTypes =/);
+  assert.match(workspaceSource, /Number\(facets\.minSimilarity\) \|\| 0/);
+  assert.match(workspaceSource, /if \(nodesChanged \|\| layoutModeChanged \|\| scopeChanged\)/);
+  assert.match(workspaceSource, /previousPositionsDegenerate/);
+  assert.match(workspaceSource, /pendingLayoutRef\.current && graphContainerHasSize\(containerRef\.current\) && current\.nodes\(\)\.length > 0/);
 });
 
 // ============================================================================

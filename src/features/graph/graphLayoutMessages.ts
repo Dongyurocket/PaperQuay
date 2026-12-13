@@ -484,11 +484,99 @@ export function isDegenerateGraphLayout(
     || minor / major < DEGENERATE_LAYOUT_MIN_ASPECT_RATIO;
 }
 
+/**
+ * 拓扑感知退化检测：先判定整体坐标是否退化，再按连通分量逐一检测。
+ * 防止「主连通分量塌缩成 45° 斜线，但大量孤立节点平铺拉高全局短轴比」导致的漏检。
+ */
+export function isDegenerateGraphTopologyLayout(
+  positions: readonly GraphLayoutPosition[],
+  edges?: readonly Pick<GraphLayoutEdgeInput, 'source' | 'target'>[],
+): boolean {
+  if (isDegenerateGraphLayout(positions)) {
+    return true;
+  }
+  if (!edges || edges.length === 0 || positions.length < DEGENERATE_LAYOUT_MIN_NODES) {
+    return false;
+  }
+
+  const parent = new Map<string, string>();
+  for (const position of positions) {
+    parent.set(position.id, position.id);
+  }
+  const find = (value: string): string => {
+    let current = value;
+    while (parent.get(current) !== current) {
+      const next = parent.get(current) as string;
+      parent.set(current, parent.get(next) as string);
+      current = next;
+    }
+    return current;
+  };
+  const union = (left: string, right: string) => {
+    if (left === right || !parent.has(left) || !parent.has(right)) return;
+    const leftRoot = find(left);
+    const rightRoot = find(right);
+    if (leftRoot !== rightRoot) parent.set(rightRoot, leftRoot);
+  };
+
+  for (const edge of edges) {
+    union(edge.source, edge.target);
+  }
+
+  const groups = new Map<string, GraphLayoutPosition[]>();
+  for (const position of positions) {
+    const root = find(position.id);
+    const group = groups.get(root) ?? [];
+    group.push(position);
+    groups.set(root, group);
+  }
+
+  for (const group of groups.values()) {
+    if (group.length >= DEGENERATE_LAYOUT_MIN_NODES && isDegenerateGraphLayout(group)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * 确定性二维黄金角螺旋兜底坐标：当 fcose 重试后仍产出退化布局时使用，
+ * 确保任意节点集合都稳定铺开在二维平面中。
+ */
+export function buildDeterministic2DFallbackPositions(
+  nodes: readonly GraphLayoutNodeInput[],
+  edges?: readonly GraphLayoutEdgeInput[],
+  options?: { packComponents?: boolean; gap?: number },
+): GraphLayoutPosition[] {
+  const spiral: GraphLayoutPosition[] = nodes.map((node, index) => {
+    const angle = index * 2.399963229728653;
+    const radius = 56 * Math.sqrt(index + 1);
+    return {
+      id: node.id,
+      x: Math.cos(angle) * radius,
+      y: Math.sin(angle) * radius,
+    };
+  });
+
+  if (options?.packComponents !== false && edges && edges.length > 0) {
+    return packDisconnectedComponents(
+      nodes,
+      edges,
+      spiral,
+      options?.gap ? { gap: options.gap } : undefined,
+    );
+  }
+
+  return spiral;
+}
+
 export interface GraphUpdateLayoutStrategyInput {
   previousNodeIds: ReadonlySet<string>;
   nextNodeIds: ReadonlySet<string>;
   scopeChanged: boolean;
   layoutModeChanged: boolean;
+  previousPositionsDegenerate?: boolean;
 }
 
 export type GraphUpdateLayoutMode = 'full' | 'incremental';
@@ -505,13 +593,19 @@ export const GRAPH_INCREMENTAL_MIN_OVERLAP_RATIO = 0.5;
 
 /**
  * 判定图谱节点集合更新应走「缓存恢复/全量重排 + fit」还是「原地增量松弛」。
- * 首次渲染、布局模式变化、筛选/社区/视图作用域变化、或新旧节点重合度低于 50% 时，
+ * 首次渲染、布局模式变化、筛选/社区/视图作用域变化、既有坐标退化、或新旧节点重合度低于 50% 时，
  * 均走全量策略（先尝试合法缓存，未命中则全量谱布局并自动 fit）。
  */
 export function resolveGraphUpdateLayoutStrategy(
   input: GraphUpdateLayoutStrategyInput,
 ): GraphUpdateLayoutDecision {
-  const { previousNodeIds, nextNodeIds, scopeChanged, layoutModeChanged } = input;
+  const {
+    previousNodeIds,
+    nextNodeIds,
+    scopeChanged,
+    layoutModeChanged,
+    previousPositionsDegenerate,
+  } = input;
   const denominator = Math.max(previousNodeIds.size, nextNodeIds.size);
   let overlapCount = 0;
   if (previousNodeIds.size > 0 && nextNodeIds.size > 0) {
@@ -527,6 +621,7 @@ export function resolveGraphUpdateLayoutStrategy(
   const requireFullLayout = previousNodeIds.size === 0
     || layoutModeChanged
     || scopeChanged
+    || previousPositionsDegenerate === true
     || overlapCount === 0
     || overlapRatio < GRAPH_INCREMENTAL_MIN_OVERLAP_RATIO;
 

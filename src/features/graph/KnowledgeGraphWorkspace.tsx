@@ -81,6 +81,7 @@ import {
   cleanupLegacyGraphPositions,
   disposeGraphLayoutClient,
   graphContainerHasSize,
+  isDegenerateGraphTopologyLayout,
   persistGraphPositions,
   resolveGraphUpdateLayoutStrategy,
   runGraphLayout,
@@ -325,7 +326,11 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const refreshTimerRef = useRef<number | null>(null);
   const openNoteTab = useTabsStore((state) => state.openNoteTab);
 
-  const [snapshot, setSnapshot] = useState<KnowledgeGraphSnapshot | null>(null);
+  const [snapshotState, setSnapshotState] = useState<{
+    requestKey: string;
+    snapshot: KnowledgeGraphSnapshot;
+  } | null>(null);
+  const snapshot = snapshotState?.snapshot ?? null;
   const [selectedNode, setSelectedNode] = useState<KnowledgeGraphNode | null>(null);
   const [selectedEdge, setSelectedEdge] = useState<KnowledgeGraphEdge | null>(null);
   const [edgeEdit, setEdgeEdit] = useState<GraphEdgeEditState | null>(null);
@@ -665,6 +670,42 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   const serverSearchQuery = preferences.searchMode === 'filter' ? debouncedSearch : '';
 
+  const loadRequestKey = useMemo(() => JSON.stringify([
+    isInstitutionPerspective,
+    serverSearchQuery,
+    layoutMode,
+    localNodeId,
+    localDepth,
+    enabledEdgeTypes.related_by_embedding,
+    enabledEdgeTypes.paper_cites_paper,
+    enabledEdgeTypes.co_author,
+    enabledEdgeTypes.custom_relation,
+    enabledNodeTypes.note,
+    enabledNodeTypes.tag,
+    enabledNodeTypes.category,
+    enabledNodeTypes.reference,
+    preferences.aggregateEnabled,
+    debouncedEmbeddingNeighbors,
+    preferences.embeddingBridge,
+  ]), [
+    isInstitutionPerspective,
+    serverSearchQuery,
+    layoutMode,
+    localNodeId,
+    localDepth,
+    enabledEdgeTypes.related_by_embedding,
+    enabledEdgeTypes.paper_cites_paper,
+    enabledEdgeTypes.co_author,
+    enabledEdgeTypes.custom_relation,
+    enabledNodeTypes.note,
+    enabledNodeTypes.tag,
+    enabledNodeTypes.category,
+    enabledNodeTypes.reference,
+    preferences.aggregateEnabled,
+    debouncedEmbeddingNeighbors,
+    preferences.embeddingBridge,
+  ]);
+
   // 载入快照。聚光搜索不请求后端过滤，保留全图；仅“显示匹配”走服务端过滤。
   useEffect(() => {
     if (!workspaceActive) return undefined;
@@ -705,7 +746,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
               },
         );
         if (cancelled) return;
-        setSnapshot(graph);
+        setSnapshotState({ requestKey: loadRequestKey, snapshot: graph });
         setSelectedNode((current) =>
           current && graph.nodes.some((node) => node.id === current.id)
             ? graph.nodes.find((node) => node.id === current.id) ?? null
@@ -731,6 +772,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     };
   }, [
     workspaceActive,
+    loadRequestKey,
     isInstitutionPerspective,
     serverSearchQuery,
     preferences.aggregateEnabled,
@@ -760,6 +802,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       .filter((type) => enabledNodeTypes[type])
       .sort()
       .join(',');
+    const activeEdgeTypes = (Object.keys(enabledEdgeTypes) as KnowledgeGraphEdgeType[])
+      .filter((type) => enabledEdgeTypes[type])
+      .sort()
+      .join(',');
     const expandedCategories = Array.from(expandedCategoryIds).sort().join(',');
     return JSON.stringify([
       layoutMode,
@@ -774,15 +820,22 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       facets.tag ?? '',
       facets.readingProgress ?? 'all',
       facets.ragStatus ?? '',
+      Number(facets.minSimilarity) || 0,
+      debouncedEmbeddingNeighbors,
+      preferences.embeddingBridge,
       serverSearchQuery,
       activeNodeTypes,
+      activeEdgeTypes,
       expandedCategories,
     ]);
   }, [
+    debouncedEmbeddingNeighbors,
+    enabledEdgeTypes,
     enabledNodeTypes,
     expandedCategoryIds,
     facets.categoryId,
     facets.communityId,
+    facets.minSimilarity,
     facets.ragStatus,
     facets.readingProgress,
     facets.tag,
@@ -792,6 +845,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     localDepth,
     localNodeId,
     perspective,
+    preferences.embeddingBridge,
     serverSearchQuery,
     viewMode,
   ]);
@@ -873,7 +927,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   // 元素构建/增量更新。
   useEffect(() => {
     const cy = cyRef.current;
-    if (!cy || !displaySnapshot) return;
+    if (!cy || !displaySnapshot || !snapshotState || snapshotState.requestKey !== loadRequestKey) return;
 
     const renderer = (cy as unknown as { renderer?: () => { hideEdgesOnViewport?: boolean } }).renderer?.();
     if (renderer) {
@@ -908,16 +962,30 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     let incrementalLayoutTimer: number | null = null;
 
     cy.batch(() => {
-      if (nodesChanged || layoutModeChanged) {
+      if (nodesChanged || layoutModeChanged || scopeChanged) {
         const previousPositions = new Map(
           cy.nodes().map((node) => [node.id(), { ...node.position() }]),
         );
         const previousNodeIds = new Set(previousPositions.keys());
+        const previousEdges = cy.edges().map((edge) => ({
+          source: edge.source().id(),
+          target: edge.target().id(),
+        }));
+        const previousPositionList = Array.from(previousPositions.entries(), ([id, position]) => ({
+          id,
+          x: position.x,
+          y: position.y,
+        }));
+        const previousPositionsDegenerate = previousPositionList.length > 0 && (
+          previousPositionList.every((point) => point.x === 0 && point.y === 0)
+          || isDegenerateGraphTopologyLayout(previousPositionList, previousEdges)
+        );
         const layoutDecision = resolveGraphUpdateLayoutStrategy({
           previousNodeIds,
           nextNodeIds,
           scopeChanged,
           layoutModeChanged,
+          previousPositionsDegenerate,
         });
         cy.elements().remove();
         cy.add(elements as ElementDefinition[]);
@@ -967,6 +1035,26 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           return;
         }
 
+        const occupiedBuckets = new Map<string, number>();
+        const toBucketKey = (x: number, y: number) => `${Math.round(x * 1000)}:${Math.round(y * 1000)}`;
+        for (const position of previousPositions.values()) {
+          const key = toBucketKey(position.x, position.y);
+          occupiedBuckets.set(key, (occupiedBuckets.get(key) ?? 0) + 1);
+        }
+        const reserveDistinctPosition = (x: number, y: number) => {
+          const baseKey = toBucketKey(x, y);
+          const count = occupiedBuckets.get(baseKey) ?? 0;
+          occupiedBuckets.set(baseKey, count + 1);
+          if (count === 0) return { x, y };
+          const angle = count * 2.399963229728653;
+          const radius = 14 * Math.sqrt(count);
+          const nextX = x + Math.cos(angle) * radius;
+          const nextY = y + Math.sin(angle) * radius;
+          const nextKey = toBucketKey(nextX, nextY);
+          occupiedBuckets.set(nextKey, (occupiedBuckets.get(nextKey) ?? 0) + 1);
+          return { x: nextX, y: nextY };
+        };
+
         const neighbors = new Map<string, Array<{ x: number; y: number }>>();
         for (const edge of displaySnapshot.edges) {
           const sourcePosition = previousPositions.get(edge.source);
@@ -986,10 +1074,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           if (previousPositions.has(node.id())) continue;
           const list = neighbors.get(node.id());
           if (list?.length) {
-            node.position({
-              x: list.reduce((sum, item) => sum + item.x, 0) / list.length,
-              y: list.reduce((sum, item) => sum + item.y, 0) / list.length,
-            });
+            const avgX = list.reduce((sum, item) => sum + item.x, 0) / list.length;
+            const avgY = list.reduce((sum, item) => sum + item.y, 0) / list.length;
+            node.position(reserveDistinctPosition(avgX, avgY));
           }
         }
         let orphanIndex = 0;
@@ -997,7 +1084,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           if (previousPositions.has(node.id()) || neighbors.get(node.id())?.length) continue;
           const angle = orphanIndex * 2.399963229728653;
           const radius = 120 + 24 * Math.sqrt(orphanIndex + 1);
-          node.position({ x: Math.cos(angle) * radius, y: Math.sin(angle) * radius });
+          node.position(reserveDistinctPosition(Math.cos(angle) * radius, Math.sin(angle) * radius));
           orphanIndex += 1;
         }
         // 新增节点先就近落位，再做一次 bounded 的 randomize:false 布局，
@@ -1072,8 +1159,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     graphScopeKey,
     graphSignature,
     layoutMode,
+    loadRequestKey,
     localNodeId,
     preferences.colorBy,
+    snapshotState,
   ]);
 
   // 力参数/局部布局变化后防抖重排；不影响元素增量更新。
@@ -1396,12 +1485,15 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         createdAt: relation.createdAt,
         updatedAt: relation.updatedAt,
       };
-      setSnapshot((current) => current
+      setSnapshotState((current) => current
         ? {
             ...current,
-            edges: current.edges.some((item) => item.id === edge.id)
-              ? current.edges.map((item) => (item.id === edge.id ? edge : item))
-              : [...current.edges, edge],
+            snapshot: {
+              ...current.snapshot,
+              edges: current.snapshot.edges.some((item) => item.id === edge.id)
+                ? current.snapshot.edges.map((item) => (item.id === edge.id ? edge : item))
+                : [...current.snapshot.edges, edge],
+            },
           }
         : current);
       setEnabledEdgeTypes((current) => (current.custom_relation ? current : { ...current, custom_relation: true }));
@@ -1526,8 +1618,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     setError('');
     try {
       await deleteKnowledgeGraphRelation(relationId);
-      setSnapshot((current) => current
-        ? { ...current, edges: current.edges.filter((edge) => edge.id !== relationId) }
+      setSnapshotState((current) => current
+        ? {
+            ...current,
+            snapshot: {
+              ...current.snapshot,
+              edges: current.snapshot.edges.filter((edge) => edge.id !== relationId),
+            },
+          }
         : current);
       setSelectedEdge((current) => (current?.id === relationId ? null : current));
       void invalidateKnowledgeGraphCache();
@@ -1576,8 +1674,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         weight: edgeEdit.weight,
       });
       const nextEdge: KnowledgeGraphEdge = { ...selectedEdge, ...updated };
-      setSnapshot((current) => current
-        ? { ...current, edges: current.edges.map((edge) => (edge.id === nextEdge.id ? nextEdge : edge)) }
+      setSnapshotState((current) => current
+        ? {
+            ...current,
+            snapshot: {
+              ...current.snapshot,
+              edges: current.snapshot.edges.map((edge) => (edge.id === nextEdge.id ? nextEdge : edge)),
+            },
+          }
         : current);
       setSelectedEdge(nextEdge);
       void invalidateKnowledgeGraphCache();
@@ -1775,9 +1879,30 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         resizeTimerRef.current = window.setTimeout(() => {
           resizeTimerRef.current = null;
           const current = cyRef.current;
-          if (!current) return;
+          if (!current || current.destroyed()) return;
           current.resize();
-          if (!userAdjustedViewRef.current && current.nodes().length > 0) current.fit(undefined, 36);
+          if (pendingLayoutRef.current && graphContainerHasSize(containerRef.current) && current.nodes().length > 0) {
+            pendingLayoutRef.current = false;
+            void runGraphLayout(current, {
+              mode: renderedLayoutModeRef.current,
+              localLayout: layoutPrefsRef.current.localLayout,
+              localNodeId: localNodeIdRef.current,
+              forces: layoutPrefsRef.current.forces,
+              signature: layoutSignatureRef.current,
+              incremental: false,
+              fit: true,
+            }).then((result) => {
+              if (result) {
+                setPerf((currentPerf) => ({
+                  ...currentPerf,
+                  layoutMs: Math.round(result.durationMs),
+                  layoutStrategy: result.strategy,
+                }));
+              }
+            });
+          } else if (!userAdjustedViewRef.current && current.nodes().length > 0) {
+            current.fit(undefined, 36);
+          }
         }, 180);
       });
       resizeObserver.observe(containerRef.current);
