@@ -4,6 +4,36 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.5] - 2026-12-13
+
+本版本完成 **MCP `update_paper` `ragEnabled` 成员管理、笔记标签提取与块头选区加固、知识图谱主题社区 45° 对角退化修复与缓存自愈，以及 v0.6.4 笔记 Vault 同步 `pathPolicy` 升级授权死锁修复**（完整分析与实施方案见 `docs/plans/2026-12-13-mcp-rag-enabled-note-tag-block-header-and-graph-layout-plan.md`）。
+
+### 新增与修复
+
+- **MCP `update_paper` 暴露 `ragEnabled` 并补齐禁用清索引语义（Batch 1）**：
+  - 在 `electron/mcp/mcpTools.cjs` Schema 与 `electron/mcp/domains/papersWrite.cjs` 白名单开放布尔字段 `ragEnabled`，并在 `libraryDatabaseStore.cjs` 的 `applyPaperChangeToDb` 事务内显式持久化 `papers.rag_enabled`（保留 `savePaper`/`store.save` 防止旧快照误覆盖 `rag_enabled` 的不变式与 `expectedUpdatedAt` 乐观并发检查）。
+  - 置 `ragEnabled: false` 后自动清理 `paperquay-rag.sqlite` 中对应文献的正文 RAG 分块与索引（启用 `deferVectorBackfill: true`），同时保留 PDF 原件、MinerU 缓存及笔记索引；置 `true` 仅重新启用成员资格而不自动向量化；返回摘要新增 `ragEnabled` 字段并同步重建 `packaging/mcp/`。
+- **笔记标签提取跳过 `noteAnchorBlock` 与代码节点（Batch 2）**：
+  - 在 `electron/backend/noteStore.cjs` 新增基于 Tiptap `contentJson` 的结构化标签提取 `extractTagsFromJsonContent`，整块跳过 `noteAnchorBlock`（含 `attrs` 与嵌套 `content` 子节点）、`noteAnchorLink`、`paperReference`、`codeBlock` 及行内 `code` mark，解除历史快照污染标签（如 `#4`）手动或经 MCP 删除后立即复活的锁死；同步保留 `contentText` 供 FTS/摘要检索，并修复 `textFromJsonContent` 重复拼接 `excerpt` 的冗余。
+- **块头工具栏 `user-select: none` 加固与真实组件回归测试（Batch 3）**：
+  - 扩展 `src/app/index.css` 中 `[data-pq-selection-ignore="true"], [data-pq-selection-ignore="true"] *` 显式覆盖全部后代；修复 `blockSelectionSerializer.ts` 中 `collectSelectedBlockIds` 擦碰相邻块浮动块头误计 `blockId` 的边界缺陷；统一 `BlockViewer`/`BlockItem` 指针忽略选择器；补齐 `NoteAnchorBlockView`、`NoteDistillPreviewPanel` 与 `RagChunkContextPreview` 元信息头 `select-none` + `data-pq-selection-ignore="true"`，并新增真实 `BlockItem` 渲染端到端清洗回归测试。
+- **知识图谱选择主题社区 45° 斜线退化修复与缓存自愈（Batch 4）**：
+  - 抽出共享无头构建器 `src/features/graph/graphLayoutHeadless.ts` 供 Worker 与主线程 Fallback 共用，无头 `cytoscape` 显式传入 `layout: { name: 'preset' }` 根除默认 `NullLayout` 将全部初始坐标归零为 `(0, 0)` 进而被 CoSE 锁死在 `y === x` 斜线的数学根因。
+  - 引入 `graphScopeKey` 与 `resolveGraphUpdateLayoutStrategy`，将社区/分面/视图模式/视角/节点类型/过滤搜索/低重合切换改为「校验合法缓存 → 否则全量布局 + `fit: true`」，仅同作用域高重合刷新保留增量松弛并修复定时器 cleanup 与容器尺寸守卫。
+  - 新增 `isDegenerateGraphLayout` 协方差共线检测：落盘缓存拒绝退化坐标，读取缓存自动清除既有投毒签名且保留其余合法 2D 缓存，增量结果若仍退化则自动回退全量布局。
+- **笔记 Vault 同步 `pathPolicy` 升级授权死锁修复（Batch 5）**：
+  - `noteVault.cjs` 与 `noteCommands.cjs` 统一抛出 `NOTE_VAULT_UNAUTHORIZED:`、`NOTE_VAULT_DIR_UNSAFE:`、`NOTE_VAULT_DIR_NOT_CONFIGURED:` 稳定错误码并在 `notesText.ts` 补齐中英文文案，不再被吞成笼统「同步笔记 vault 失败」。
+  - `pathPolicy.getAuthorizationStatus` 新增可选 `probeFileName`，`buildPathAuthorizationStatus` 将 `notesVaultDir` 纳入授权检查并按 `.paperquay-vault.json` 与 `assertVaultDirAllowed` 严格同口径校验（不走 `.pdf` 附件写例外）。
+  - 打通双入口解死锁：笔记页点击同步遇 `NOTE_VAULT_UNAUTHORIZED` / `VAULT_DIR_NOT_FOUND` 自动拉起目录选择框重新授权并续跑同步（保留删除熔断确认），后台自动同步遇未授权暂停同版本无效重试；设置页「通用 → 笔记与 Vault」新增路径展示、「选择/更换目录」、「解绑目录」按钮及 `<PathAuthorizationWarning>` 告警条。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `checkJs` + Vite 构建）：通过。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；39 工具与 `v0.6.5` 文档/打包一致）、本机 `npm run mcp:doctor` 与 `npm run skills:check`：通过。
+- `npm test`：2,287 项（2,275 通过、0 失败、12 项 opt-in 跳过）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs` 与 `uiContrast` / `uiDesignTokens` / `windowMinWidth` / `skillsContract`：通过。
+
 ## [0.6.4] - 2026-12-12
 
 本版本完成 **RetainPDF v5.0.7+ 全链路兼容与阶段重试升级、PaperQuay MCP 协议加固与高价值检索补齐（39 工具 / 4 Resources / 6 Prompts）、外部 Agent Skills 自包含路由器体系及侧边栏问答科研技能层**（计划与决策记录见 `docs/plans/2026-12-12-retainpdf-v5-mcp-skills-and-research-qa-evolution-plan.md`）。

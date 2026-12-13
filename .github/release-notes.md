@@ -1,34 +1,37 @@
 # PaperQuay v{{VERSION}}
 
-本版本完成 **RetainPDF v5.0.7+ 全链路兼容与阶段重试升级、PaperQuay MCP 协议加固（39 工具 + 4 Resources + 6 Prompts）、外部 Agent Skills 自包含路由器体系与侧边栏问答科研技能层（内置 6 模式 + 定位审计 + 多篇保溯源 Map-Reduce + 自定义声明式技能）**（演进计划与决策记录见 `docs/plans/2026-12-12-retainpdf-v5-mcp-skills-and-research-qa-evolution-plan.md`）。
+本版本聚焦修复 **MCP `update_paper` 成员开关缺失、笔记摘录块标签污染与块头选区边界、知识图谱切换主题社区退化为 45° 斜线，以及 v0.6.4 笔记 Vault 同步授权死锁**（完整根因与方案见 `docs/plans/2026-12-13-mcp-rag-enabled-note-tag-block-header-and-graph-layout-plan.md`）。
 
 ## 核心更新
 
-- **RetainPDF v5.0.7+ 兼容修复与阶段级重试（Batch 1A & 5）**：
-  - 修复 `safe:v1:` 加密凭证被原样提交导致 401 的阻断问题：新增 `safe:v1:` 检测与 payload 递归防线，优先通过 `GET /api/v1/capabilities` 与白名单 `credential_ref`（`env:RETAIN_*`，无明文）复用新版 RetainPDF 桌面凭证，同时提供 PaperQuay 加密覆盖密钥与一键复用设置兜底。
-  - 修复 `workers=0`/`compile_workers=0` 被改写为 `100`/`8` 的并发回归，完整映射 `RenderInput` 15+ 白名单字段、`ocr.options`（剔除服务端保留键并保留显式 `false`）、`translation.options`（含 `agent_structure`/`toc_context`）、`none/full -> off/all` 枚举归一化与 300s 遗留超时拆分。
-  - 区分 `GET /health` `degraded` 状态与 42000 简易口避免重复拉起；修复创建期取消竞态与 5 次瞬断指数退避轮询；新增 `stage-actions`、`retry-stage`（仅重试翻译 / 原地重渲染 / 彻底重跑 / `allow_partial_export`）、`Idempotency-Key`、`409 derived_job_active` 后台接管与双栏对照 PDF 下载。
-- **MCP 协议加固与高价值检索补齐（Batch 2）**：
-  - 协议协商支持 `2025-06-18`、`2025-03-26`、`2024-11-05` 及会话级 `structuredContent`；全工具调用前严格参数校验（`INVALID_ARGUMENTS` 附带拼写建议）与统一结构化错误信封（含 `retryable` 与 `recoveryHint`）。
-  - 保持既有 35 个工具 100% 向后兼容，增量新增 4 个只读工具（总计 **39 工具：25 只读 / 14 写入**）：`list_paper_figures_and_tables`、`get_papers_brief`、`list_qa_sessions`、`get_qa_session`；增强 `search_knowledge_base(paperIds)` 多篇范围检索、`read_paper_content(blockId/chunkId, around, maxChars)` 与程序化 `locatorState`。
-  - 新增 4 个 MCP Resources（`paperquay://library/overview`、`paperquay://notes/charter`、`paperquay://paper/{paperId}/brief`、`paperquay://paper/{paperId}/outline`）与 6 个原生 MCP Prompts（`paperquay_xray_paper`、`paperquay_build_paper_card`、`paperquay_mece_synthesis`、`paperquay_forensic_audit`、`paperquay_idea_stress_test`、`paperquay_prepare_evidence_packet`）。
-- **外部 Agent Skills 渐进披露路由器与契约门禁（Batch 3）**：
-  - 保持 5 个 `paperquay-*` 技能名称稳定，清除全部运行态不可达的 `docs/...` 裸相对路径；`paperquay-research-workflow` 升级为 `SKILL.md` 路由器 + `manifest.yaml` + 6 份洁净室原创 `references/*.md`（含标准 `Evidence Packet` 交接契约与 `THIRD_PARTY_NOTICES.md`）。
-  - 加固 `scripts/sync-skills.cjs` 递归哈希与同步，新增 `tests/skillsContract.test.mjs` 自动拦截工具/参数/资源/Prompt 漂移、行数超限与外泄路径。
-- **侧边栏问答科研技能层、定位审计与多篇保溯源 Map-Reduce（Batch 4 & 5）**：
-  - 新增声明式技能注册表与首批 6 个内置模式（`/xray`、`/card`、`/audit`、`/synthesize`、`/idea`、`/polish`，单模式 `<= 450` tokens，普通问答 **0 额外 Token**）、L1 > L2 > L3 不可覆盖提示词链与真实 Token 预算联合核算。
-  - 新增基于可信元数据计算的 `locatorState` 状态机与 `< 5ms` 本地确定性审计器（悬空引用、笔记冒充原文、未锚定数值、单轮降级与语义人工核对分离标注），接入窄栏友好入口（`/` 分区、`+` 溢出菜单、默认隐藏可换行状态条、主操作行零新增常驻控件）、SQLite/MCP 双向持久化与按模式映射的笔记 `pageKind`。
-  - 落地多篇 `/synthesize` 保溯源 Map-Reduce（跨篇非法 `[Sn]` 过滤、捏造告警、遗漏来源回填与 `AbortSignal` 取消）及用户自定义声明式科研技能（450 token / 脚本 / 路径 / 命令冲突防线、JSON/YAML 导入导出与设置页管理）。
+- **MCP `update_paper` 支持 `ragEnabled`（Batch 1）**：
+  - Schema 与白名单开放布尔字段 `ragEnabled`，在 SQLite 事务内显式持久化 `papers.rag_enabled`，保持 `savePaper`/`store.save` 防覆盖不变式与 `expectedUpdatedAt` 乐观并发校验。
+  - 置 `ragEnabled: false` 时同步清理该文献的 RAG 分块与索引（保留 PDF、MinerU 缓存与笔记索引）；置 `true` 仅重新启用成员资格而不自动向量化；返回摘要补齐 `ragEnabled` 并重建 `packaging/mcp/`。
+- **笔记标签提取跳过 `noteAnchorBlock` 与代码节点（Batch 2）**：
+  - `noteStore.cjs` 改为基于 Tiptap `contentJson` 的结构化标签提取，整块跳过 `noteAnchorBlock`（含 `attrs` 与嵌套子节点）、`noteAnchorLink`、`paperReference`、`codeBlock` 与行内 `code` mark；解除旧快照污染标签（如 `#4`）删后复活锁死，同时保留 `contentText` 供全文检索与摘要。
+- **块头工具栏选区加固（Batch 3）**：
+  - CSS 显式覆盖 `[data-pq-selection-ignore="true"] *` 的 `user-select: none`；修复跨块拖选端点擦碰相邻块浮动块头误计 `blockId` 的边界问题；统一指针忽略选择器并为 `NoteAnchorBlockView`、`NoteDistillPreviewPanel`、`RagChunkContextPreview` 元信息头补齐 `select-none` 与 `data-pq-selection-ignore="true"`。
+- **知识图谱社区切换 45° 斜线修复与缓存自愈（Batch 4）**：
+  - 抽出共享无头构建器 `graphLayoutHeadless.ts` 并显式传入 `layout: { name: 'preset' }`，彻底修复无头 `NullLayout` 清零初始坐标导致增量 CoSE 锁死在 `y === x` 斜线的缺陷。
+  - 引入 `graphScopeKey` 与布局策略决策器：切换主题社区、分面筛选、视图模式、视角或低重合子图时自动查合法缓存或全量重排并 `fit` 适配视口；新增 `isDegenerateGraphLayout` 拒绝写入退化缓存、自动清除本机既有投毒斜线缓存并在增量结果异常时兜底回退全量布局。
+- **笔记 Vault 升级授权死锁修复（Batch 5）**：
+  - 后端统一透传 `NOTE_VAULT_UNAUTHORIZED` / `NOTE_VAULT_DIR_UNSAFE` / `NOTE_VAULT_DIR_NOT_CONFIGURED` 稳定错误码及双语文案；`path_authorization_status` 按 `.paperquay-vault.json` 写权限严格同口径纳入 `notesVaultDir`。
+  - 笔记页点击「同步笔记 vault」遇未授权自动弹目录选择框重新授权并续跑同步（保留删除熔断确认），后台定时同步遇未授权暂停同版本无效重试；设置页「通用 → 笔记与 Vault」新增当前路径展示、选择/更换目录、解绑目录及未授权告警条。
 
 ## 安装与升级
 
 - 下载 `PaperQuay-{{VERSION}}-win-x64.exe` 覆盖安装。本项目当前发布 Windows x64 安装包。
 
-## 验证
+## 验证与待完成桌面验收项
 
-- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
-- `npm run build`（`preload:bundle` + 6 套 tsconfig + Vite 构建）：通过。
-- `npm run mcp:bundle` 与 `npm run mcp:doctor -- --ci`（8 pass / 0 warn / 0 fail；39 工具与文档/打包一致）：通过。
-- `node scripts/sync-skills.cjs --check --all`（本机双目标 5/5 零漂移）：通过。
-- `npm test`：2,265 项回归（2,253 通过、0 失败、12 项 opt-in 跳过）。
-- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs` 与 24 场景窄栏 Electron 布局校验：通过。
+- **已完成自动化验证**：
+  - `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+  - `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `checkJs` + Vite 构建）：通过。
+  - `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；39 工具与版本一致）、本机 `npm run mcp:doctor` 与 `npm run skills:check`：通过。
+  - `npm test`：2,287 项回归（2,275 通过、0 失败、12 项 opt-in 跳过）。
+  - `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs` 与 `uiContrast` / `uiDesignTokens` / `windowMinWidth` / `skillsContract`：通过。
+- **待安装新版后人工复核的桌面端交互项**（使用隔离 `--user-data-dir` 或升级覆盖安装后验收）：
+  - MCP `update_paper({ paperId, ragEnabled: false/true })` 联动桌面文献库角标与知识库检索。
+  - 阅读器跨块拖选经过激活块头复制/加入笔记无块头残留，且含 `#4` 摘录不污染标签栏。
+  - 知识图谱「主题群落」点击多个主题社区与分面筛选后直接二维展开并居中适配（无需点击「重新布局」）。
+  - 升级场景下打开「设置 → 通用 → 笔记与 Vault」查看未授权提示，并在「笔记」页点击「同步笔记 vault」验证自动弹框重新授权并续跑同步。
