@@ -1532,8 +1532,15 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
   }
 
   if (includeEmbeddingEdges && ragStore?.available !== false && typeof ragStore?.listDocumentSimilarities === 'function') {
+    const ragEnabledPaperIds = new Set(
+      library.papers
+        .filter((paper) => paper.ragEnabled !== false)
+        .map((paper) => paper.id),
+    );
     const documentKeys = Array.from(new Set(
-      library.papers.map((paper) => canonicalDocKeyByPaperId.get(paper.id) || paper.id),
+      library.papers
+        .filter((paper) => paper.ragEnabled !== false)
+        .map((paper) => canonicalDocKeyByPaperId.get(paper.id) || paper.id),
     ));
     const similarities = await Promise.resolve(ragStore.listDocumentSimilarities({
       documentKeys,
@@ -1563,6 +1570,9 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
       const targetPaperId = resolvePaperReference(similarity.targetDocumentKey);
 
       if (!sourcePaperId || !targetPaperId || sourcePaperId === targetPaperId) {
+        continue;
+      }
+      if (!ragEnabledPaperIds.has(sourcePaperId) || !ragEnabledPaperIds.has(targetPaperId)) {
         continue;
       }
 

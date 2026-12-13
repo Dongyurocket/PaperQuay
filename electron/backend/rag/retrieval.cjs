@@ -1162,6 +1162,13 @@ function getChunkContext(db, request) {
     truncationReason: null,
   });
 
+  if (sourceType !== 'note') {
+    const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+    if (paperIdCandidates(documentKey).some((key) => excludedDocumentKeys.has(key))) {
+      return emptyResult('not-ready');
+    }
+  }
+
   const statusRow = getStatus(db, documentKey, sourceType);
   if (!statusRow || statusRow.status !== 'ready') {
     return emptyResult('not-ready');

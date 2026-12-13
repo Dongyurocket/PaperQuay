@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildRagActionItems,
+  ragStatusDescription,
   ragStatusLabel,
   type RagActionContext,
+  type RagPaperAction,
 } from '../src/features/literature/ragActions.ts';
 
 const l = (zh: string, _en: string) => zh;
+const lEn = (_zh: string, en: string) => en;
 
 function context(overrides: Partial<RagActionContext> = {}): RagActionContext {
   return {
@@ -89,4 +92,24 @@ test('unavailable RAG disables indexing but keeps membership actions', () => {
     ['exclude', false],
   ]);
   assert.deepEqual(actions({ status: 'excluded', ragIndexAvailable: false }), [['include', false]]);
+});
+
+test('excluded status description explains preserved index and immediate restore, and clear-index stays out of row quick menus', () => {
+  const zhDesc = ragStatusDescription('excluded', l);
+  const enDesc = ragStatusDescription('excluded', lEn);
+  assert.match(zhDesc, /已有索引.*保留/);
+  assert.match(zhDesc, /重新加入.*立即恢复/);
+  assert.match(enDesc, /existing index.*kept/i);
+  assert.match(enDesc, /re-including restores retrieval immediately/i);
+
+  const clearAction: RagPaperAction = 'clear-index';
+  assert.equal(clearAction, 'clear-index');
+  for (const status of ['ready', 'stale', 'pending', 'failed', 'none', 'excluded'] as const) {
+    const items = buildRagActionItems(context({ status }), l);
+    assert.equal(
+      items.some((item) => item.action === 'clear-index'),
+      false,
+      `quick menu for ${status} should not expose destructive clear-index`,
+    );
+  }
 });

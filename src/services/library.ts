@@ -382,6 +382,29 @@ export async function setLibraryRagMembership(
   }
 }
 
+export interface ClearPaperRagIndexResult {
+  paperId: string;
+  removed: boolean;
+}
+
+export async function clearLibraryPaperRagIndex(
+  paperId: string,
+): Promise<ClearPaperRagIndexResult> {
+  try {
+    const result = await invoke<ClearPaperRagIndexResult>('library_clear_paper_rag_index', {
+      request: { paperId },
+    });
+
+    if (typeof window !== 'undefined') {
+      emitRagIndexStatusUpdated({ documentKey: result.paperId || paperId });
+    }
+
+    return result;
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '清除文献索引失败'));
+  }
+}
+
 export async function deleteLibraryPaper(
   request: DeletePaperRequest,
 ): Promise<void> {

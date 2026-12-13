@@ -87,6 +87,7 @@ export default function PaperRagPanel({
     indexing,
     busy,
   }, l).filter((item) => ['build', 'retry', 'update', 'rebuild', 'parse-mineru'].includes(item.action));
+  const hasStoredIndex = entries.length > 0;
   const now = Date.now();
   const errors = entries.flatMap((entry) => {
     const coolingDown = typeof entry.cooldownUntil === 'number' && entry.cooldownUntil > now;
@@ -208,7 +209,7 @@ export default function PaperRagPanel({
           </div>
         ) : null}
 
-        {actionItems.length > 0 ? (
+        {actionItems.length > 0 || hasStoredIndex ? (
           <div className="flex flex-wrap items-center gap-1.5">
             {actionItems.map((item) => (
               <button
@@ -222,7 +223,18 @@ export default function PaperRagPanel({
                 {item.label}
               </button>
             ))}
-            {!ragIndexAvailable ? (
+            {hasStoredIndex ? (
+              <button
+                type="button"
+                data-rag-clear-index
+                className="pq-button !h-8 border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] px-2.5 text-xs text-[var(--pq-danger)] hover:border-[color-mix(in_srgb,var(--pq-danger)_48%,transparent)] hover:bg-[var(--pq-error-bg)] disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={indexing || busy}
+                onClick={() => onAction('clear-index')}
+              >
+                {l('清除索引', 'Clear index')}
+              </button>
+            ) : null}
+            {actionItems.length > 0 && !ragIndexAvailable ? (
               <span className="text-[11px] text-[var(--pq-text-muted)]">
                 {l('请先在设置中启用本地 RAG 并配置 Embedding。', 'Enable local RAG and configure embedding in settings first.')}
               </span>
@@ -232,8 +244,8 @@ export default function PaperRagPanel({
 
         <p className="text-[11px] leading-relaxed text-[var(--pq-text-faint)]">
           {l(
-            '移出知识库会删除这篇文献的索引，但保留 PDF、解析结果和笔记；重新加入不会自动建立索引。PDF 文本来源会在打开文献或重建全部来源时更新。',
-            'Excluding removes this paper’s index but keeps its PDF, parsed text and notes. Re-including does not build an index automatically. The PDF-text source refreshes when the paper is opened or all sources are rebuilt.',
+            '移出知识库仅暂停参与检索并保留已有索引，重新加入即恢复；如需释放空间，可点击“清除索引”手动删除（不影响 PDF、解析结果和笔记）。PDF 文本来源会在打开文献或重建全部来源时更新。',
+            'Excluding only pauses retrieval and keeps this paper’s existing index, which restores immediately on re-include. Use "Clear index" to manually delete the index and free space without affecting its PDF, parsed text, or notes. The PDF-text source refreshes when the paper is opened or all sources are rebuilt.',
           )}
         </p>
       </div>

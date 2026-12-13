@@ -339,7 +339,7 @@ test('search_papers 支持 categoryId（含后代分类），get_paper_details �
   }
 });
 
-test('update_paper 支持 ragEnabled 单独/组合更新，禁用时清理文献 RAG 索引且保留笔记索引', async () => {
+test('update_paper 支持 ragEnabled 单独/组合更新：禁用时保留文献 RAG 索引且隔离检索，重新启用立即恢复，删除文献仍清理索引', async () => {
   const { createRagStore } = require('../electron/backend/ragStore.cjs');
   const { dir, service } = setupFixture();
   const pdfPath = writeFakePdf(dir, 'rag-member.pdf');
@@ -410,7 +410,7 @@ test('update_paper 支持 ragEnabled 单独/组合更新，禁用时清理文献
     );
     try {
       const statuses = verifyRag.listIndexStatuses();
-      assert.equal(statuses.some((item: any) => item.documentKey === paperId && item.sourceType !== 'note'), false);
+      assert.equal(statuses.some((item: any) => item.documentKey === paperId && item.sourceType !== 'note' && item.status === 'ready'), true);
       assert.equal(statuses.some((item: any) => item.documentKey === 'note:note-keep' && item.sourceType === 'note'), true);
     } finally {
       verifyRag.close();
@@ -419,7 +419,10 @@ test('update_paper 支持 ragEnabled 单独/组合更新，禁用时清理文献
     const reenabled = service.updatePaper({ paperId, ragEnabled: true });
     assert.equal(reenabled.paper.ragEnabled, true);
     assert.equal(service.getPaperDetails({ paperId }).ragEnabled, true);
-    assert.equal(service.readPaperContent({ paperId }).chunks.length, 0);
+    const restoredRead = service.readPaperContent({ paperId });
+    assert.equal(restoredRead.chunks.length, 1);
+    const restoredSearch = await service.searchKnowledgeBase({ query: 'Tiltrotor hover acoustic', mode: 'keyword' });
+    assert.ok(restoredSearch.results.some((item: any) => item.paperId === paperId));
 
     const combined = service.updatePaper({ paperId, title: 'Combined Title Update', ragEnabled: false });
     assert.equal(combined.paper.title, 'Combined Title Update');
@@ -431,6 +434,20 @@ test('update_paper 支持 ragEnabled 单独/组合更新，禁用时清理文献
     assert.throws(() => service.updatePaper({ paperId, ragEnabled: 'false' as any }), /ragEnabled must be a boolean/);
     assert.throws(() => service.updatePaper({ paperId, ragEnabled: null as any }), /ragEnabled must be a boolean/);
     assert.throws(() => service.updatePaper({ paperId, ragEnabled: 0 as any }), /ragEnabled must be a boolean/);
+
+    // delete_papers 仍应彻底清理已删文献的 RAG 索引，同时保留笔记索引
+    service.deletePapers({ paperIds: [paperId] });
+    const verifyAfterDelete = createRagStore(
+      { dataDir: dir, ragDatabasePath: path.join(dir, 'paperquay-rag.sqlite') },
+      { skipOrphanStagingCleanup: true, deferVectorBackfill: true },
+    );
+    try {
+      const statusesAfterDelete = verifyAfterDelete.listIndexStatuses();
+      assert.equal(statusesAfterDelete.some((item: any) => item.documentKey === paperId && item.sourceType !== 'note'), false);
+      assert.equal(statusesAfterDelete.some((item: any) => item.documentKey === 'note:note-keep' && item.sourceType === 'note'), true);
+    } finally {
+      verifyAfterDelete.close();
+    }
   } finally {
     service.close();
     cleanupDir(dir);

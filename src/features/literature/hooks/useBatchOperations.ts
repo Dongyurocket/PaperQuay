@@ -33,8 +33,7 @@ export type LibraryConfirmDialogState =
   | { kind: 'delete-category'; category: LiteratureCategory }
   | { kind: 'delete-paper'; paper: LiteraturePaper; deleteFiles: boolean }
   | { kind: 'delete-papers'; paperIds: string[]; deleteFiles: boolean }
-  | { kind: 'exclude-rag-paper'; paper: LiteraturePaper }
-  | { kind: 'exclude-rag-papers'; paperIds: string[]; indexedCount: number }
+  | { kind: 'clear-paper-rag-index'; paper: LiteraturePaper }
   | {
     kind: 'batch-rag-index';
     paperIds: string[];
@@ -62,7 +61,6 @@ export interface BatchOperationsOptions {
   paperSelectionRef: MutableRefObject<PaperSelection>;
   resolveSelectedPapers: (ids: string[]) => Promise<LiteraturePaper[]>;
   clearMultiSelection: () => void;
-  ragBadgeByDocumentKey?: Record<string, LiteraturePaperRagStatus>;
 }
 
 export interface BatchOperationsState {
@@ -111,7 +109,6 @@ export function useBatchOperations({
   paperSelectionRef,
   resolveSelectedPapers,
   clearMultiSelection,
-  ragBadgeByDocumentKey,
 }: BatchOperationsOptions): BatchOperationsState {
   const {
     selectedCategory,
@@ -158,12 +155,12 @@ export function useBatchOperations({
             )
           : enabled
             ? l(
-              `已加入 ${successCount} 篇。未自动建立索引。`,
-              `Included ${successCount} papers. Indexes were not rebuilt.`,
+              `已加入 ${successCount} 篇；已有索引已恢复，未索引文献可手动建立。`,
+              `Included ${successCount} papers; preserved indexes restored.`,
             )
             : l(
-              `已移出 ${successCount} 篇。`,
-              `Excluded ${successCount} papers.`,
+              `已移出 ${successCount} 篇，已保留原有索引，重新加入即可恢复。`,
+              `Excluded ${successCount} papers. Existing indexes were kept and restore on re-include.`,
             ),
       );
       setConfirmDialog(null);
@@ -195,8 +192,7 @@ export function useBatchOperations({
     const paperIds = paperSelectionRef.current.ids;
     if (paperIds.length === 0) return;
 
-    const indexedCount = countAffectedRagIndexes(paperIds, ragBadgeByDocumentKey);
-    setConfirmDialog({ kind: 'exclude-rag-papers', paperIds, indexedCount });
+    void applyRagMembership(paperIds, false);
   };
 
   const handleBatchSetFavorite = async (favorite: boolean) => {

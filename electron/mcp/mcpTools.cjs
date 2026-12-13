@@ -1038,7 +1038,7 @@ const RAW_TOOLS = [
   {
     name: 'update_paper',
     description:
-      'Update bibliographic metadata or RAG membership of an existing paper. Only whitelisted fields are accepted: title, titleZh, authors (string[]), authorDetails (object[]), year, publication, doi, url, abstractText, itemType, publisher, institution, reportNumber, volume, issue, pages, isbn, issn, language (BCP 47), citationKey, keywords (string[]), tags (string[]), userNote, aiSummary, citation, isFavorite, ragEnabled (boolean). authorDetails takes precedence over authors when both are provided. Setting ragEnabled=false removes existing paper RAG chunks/indexes while preserving PDFs, MinerU cache, and notes; setting ragEnabled=true re-enables membership without auto-indexing. Unknown fields are rejected. Pass expectedUpdatedAt for checked parallel writes; stale versions return PAPER_CONFLICT.',
+      'Update bibliographic metadata or RAG membership of an existing paper. Only whitelisted fields are accepted: title, titleZh, authors (string[]), authorDetails (object[]), year, publication, doi, url, abstractText, itemType, publisher, institution, reportNumber, volume, issue, pages, isbn, issn, language (BCP 47), citationKey, keywords (string[]), tags (string[]), userNote, aiSummary, citation, isFavorite, ragEnabled (boolean). authorDetails takes precedence over authors when both are provided. Setting ragEnabled=false excludes the paper from RAG search and semantic similarity while preserving its existing RAG index (as well as PDFs, MinerU cache, and notes); setting ragEnabled=true re-enables membership and immediately restores any preserved index without rebuilding. Unknown fields are rejected. Pass expectedUpdatedAt for checked parallel writes; stale versions return PAPER_CONFLICT.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1075,7 +1075,7 @@ const RAW_TOOLS = [
         isFavorite: { type: 'boolean' },
         ragEnabled: {
           type: 'boolean',
-          description: 'Whether the paper participates in the RAG knowledge base. Setting false removes existing paper RAG chunks/indexes while preserving PDFs, MinerU cache, and notes; setting true re-enables membership without auto-indexing.',
+          description: 'Whether the paper participates in the RAG knowledge base. Setting false excludes the paper from RAG search and semantic similarity while preserving its existing RAG index (as well as PDFs, MinerU cache, and notes); setting true re-enables membership and immediately restores any preserved index without rebuilding.',
         },
         expectedUpdatedAt: {
           type: 'number',

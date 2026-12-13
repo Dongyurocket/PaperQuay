@@ -32,7 +32,7 @@ import { usePaperFileLocationMenu } from '../usePaperFileLocationMenu';
 import LiteratureReadingTimeChart from './LiteratureReadingTimeChart';
 import RetainPdfTranslationPanel from './RetainPdfTranslationPanel';
 import TranslatedPdfLanguageDialog from './TranslatedPdfLanguageDialog';
-import { ConfirmDialog, Dialog } from '../../../ui/dialog';
+import { Dialog } from '../../../ui/dialog';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import { toast } from '../../../ui/toast';
 
@@ -227,7 +227,6 @@ export default function LiteraturePaperDetails({
   const [switchDialogOpen, setSwitchDialogOpen] = useState(false);
   const [recognitionOpen, setRecognitionOpen] = useState(false);
   const [languageDialogOpen, setLanguageDialogOpen] = useState(false);
-  const [excludeConfirmOpen, setExcludeConfirmOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<MenuPosition | null>(null);
   const [inlineField, setInlineField] = useState<InlineFieldKey | null>(null);
   const [externalNotice, setExternalNotice] = useState<'changed' | 'conflict' | null>(null);
@@ -477,8 +476,7 @@ export default function LiteraturePaperDetails({
       { id: 'reidentify', label: l('按 DOI 重新识别…', 'Re-identify by DOI…'), icon: <Languages className="h-4 w-4" />, disabled: saving || editing || inlineField !== null, onSelect: () => setRecognitionOpen(true) },
       { type: 'separator', id: 'paper-menu-rag-separator' },
       { id: 'toggle-rag', label: paper.ragEnabled === false ? l('加入本地知识库', 'Include in Local Knowledge Base') : l('移出本地知识库', 'Exclude from Local Knowledge Base'), disabled: !onSetRagMembership || ragMembershipBusy, icon: <FileText className="h-4 w-4" />, onSelect: () => {
-        if (paper.ragEnabled === false) onSetRagMembership?.(paper, true);
-        else setExcludeConfirmOpen(true);
+        onSetRagMembership?.(paper, paper.ragEnabled === false);
       } },
       ...fileLocationEntries,
       { type: 'separator', id: 'paper-menu-delete-separator' },
@@ -572,7 +570,6 @@ export default function LiteraturePaperDetails({
             onTranslatePaper={onTranslatePaper}
             onGenerateSummary={onGenerateSummary}
             onSetRagMembership={onSetRagMembership}
-            onRequestExcludeRag={onSetRagMembership ? () => setExcludeConfirmOpen(true) : undefined}
             onIndexPaperRag={onIndexPaperRag}
             onGenerateTranslatedPdf={onGenerateTranslatedPdf}
             onAttachTranslatedPdf={onAttachTranslatedPdf}
@@ -654,7 +651,6 @@ export default function LiteraturePaperDetails({
       {openMenu ? <Menu x={openMenu.x} y={openMenu.y} entries={openMenu.entries} onClose={() => { setOpenMenu(null); openMenu.anchor.focus(); }} keyboardAnchor={openMenu.anchor} width={260} /> : null}
       {recognitionOpen ? <MetadataRecognitionDialog open paper={paper} pdfPath={paperPdfPath(paper, storageDir)} onClose={() => setRecognitionOpen(false)} onApply={(request) => saveRequest(request, paper.categoryIds).then(() => {})} /> : null}
       {languageDialogOpen && translatedPdf && onUpdateTranslatedPdfLanguage ? <TranslatedPdfLanguageDialog paperTitle={paper.title} fileName={translatedPdf.attachment.fileName} language={translatedPdf.attachment.language ?? null} saving={saving} onClose={() => setLanguageDialogOpen(false)} onSave={(language) => onUpdateTranslatedPdfLanguage(paper, translatedPdf.attachment.id, language).then(() => setLanguageDialogOpen(false))} onClear={() => onUpdateTranslatedPdfLanguage(paper, translatedPdf.attachment.id, null).then(() => setLanguageDialogOpen(false))} /> : null}
-      <ConfirmDialog open={excludeConfirmOpen} title={l('移出本地知识库', 'Exclude from Local Knowledge Base')} description={l('将删除该文献已建立的索引；PDF、解析结果和笔记保留。', 'This removes the paper index. The PDF, parsed content, and notes remain.')} confirmLabel={l('移出', 'Exclude')} cancelLabel={l('取消', 'Cancel')} busy={ragMembershipBusy} danger onClose={() => setExcludeConfirmOpen(false)} onConfirm={() => { setExcludeConfirmOpen(false); onSetRagMembership?.(paper, false); }} />
       <Dialog
         open={switchDialogOpen}
         onClose={() => {

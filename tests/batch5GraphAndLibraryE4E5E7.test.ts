@@ -341,6 +341,116 @@ test('E4: knowledgeGraphCommands maps ragEnabled: false to excluded and excludes
   assert.deepEqual(legacyIndexingFiltered.nodes.map((n) => n.id), ['paper:p-pending']);
 });
 
+test('E4: knowledgeGraphCommands excludes ragEnabled=false papers with preserved vectors from related_by_embedding edges and restores on re-include', async () => {
+  const { createRagStore } = require('../electron/backend/ragStore.cjs');
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-batch5-graph-excl-'));
+  const appPaths = {
+    dataDir,
+    ragDatabasePath: path.join(dataDir, 'paperquay-rag.sqlite'),
+  };
+  const ragStore = createRagStore(appPaths, { skipOrphanStagingCleanup: true, deferVectorBackfill: true });
+  let excludedRagEnabled = false;
+  const capturedRequests: any[] = [];
+
+  try {
+    for (const [id, vec] of [
+      ['p-a', [1, 0, 0, 0]],
+      ['p-b', [0.95, 0.31, 0, 0]],
+      ['p-excluded', [1, 0, 0, 0]],
+    ] as const) {
+      ragStore.indexDocument({
+        documentKey: id,
+        title: id,
+        sourceType: 'mineru-markdown',
+        sourceSignature: `sig-${id}`,
+        embeddingModelKey: 'model-test',
+        totalChunkCount: 1,
+        chunks: [{ chunkId: `c-${id}`, chunkIndex: 0, pageIndex: 0, text: `Body ${id}`, embedding: [...vec] }],
+      });
+    }
+
+    const makeContext = () => ({
+      appPaths,
+      store: {
+        load() {
+          return {
+            papers: [
+              { id: 'p-a', title: 'Paper A', authors: [], year: '2025', tags: [], categoryIds: [], ragEnabled: true },
+              { id: 'p-b', title: 'Paper B', authors: [], year: '2025', tags: [], categoryIds: [], ragEnabled: true },
+              { id: 'p-excluded', title: 'Excluded With Preserved Vector', authors: [], year: '2025', tags: [], categoryIds: [], ragEnabled: excludedRagEnabled },
+            ],
+            categories: [],
+          };
+        },
+        loadAllReferences: () => [],
+      },
+      noteStore: { listNotes: () => [] },
+      ragStore: {
+        available: true,
+        listIndexStatuses: () => ragStore.listIndexStatuses(),
+        listDocumentSimilarities: (req: any) => {
+          capturedRequests.push(req);
+          return ragStore.listDocumentSimilarities(req);
+        },
+      },
+    });
+
+    const excludedSnap = await createKnowledgeGraphSnapshot(makeContext(), {
+      includePapers: true,
+      includeEmbeddingEdges: true,
+      embeddingMinCenteredCosine: -1,
+    });
+    assert.deepEqual(capturedRequests[0].documentKeys.sort(), ['p-a', 'p-b']);
+    const excludedEmbeddingEdges = excludedSnap.edges.filter((edge: any) => edge.type === 'related_by_embedding');
+    assert.ok(excludedEmbeddingEdges.length >= 1, 'enabled papers still form embedding edges');
+    assert.equal(
+      excludedEmbeddingEdges.some((edge: any) => edge.source === 'paper:p-excluded' || edge.target === 'paper:p-excluded'),
+      false,
+      'excluded paper with preserved rag_document_vectors must never form related_by_embedding edges',
+    );
+    assert.equal(excludedSnap.metadata.graphQuality.semanticCoverage.indexed, 2);
+
+    // Defense-in-depth: even if ragStore returns an unfiltered edge touching an excluded paper, snapshot filters it out.
+    const defensiveSnap = await createKnowledgeGraphSnapshot({
+      ...makeContext(),
+      ragStore: {
+        available: true,
+        listIndexStatuses: () => ragStore.listIndexStatuses(),
+        listDocumentSimilarities: () => [
+          { sourceDocumentKey: 'p-a', targetDocumentKey: 'p-excluded', similarity: 0.99 },
+          { sourceDocumentKey: 'p-a', targetDocumentKey: 'p-b', similarity: 0.91 },
+        ],
+      },
+    }, { includePapers: true, includeEmbeddingEdges: true });
+    assert.deepEqual(
+      defensiveSnap.edges
+        .filter((edge: any) => edge.type === 'related_by_embedding')
+        .map((edge: any) => [edge.source, edge.target]),
+      [['paper:p-a', 'paper:p-b']],
+    );
+
+    // Re-enabling immediately restores semanticIndexed and embedding edges without rebuilding.
+    excludedRagEnabled = true;
+    const restoredSnap = await createKnowledgeGraphSnapshot(makeContext(), {
+      includePapers: true,
+      includeEmbeddingEdges: true,
+      embeddingMinCenteredCosine: -1,
+    });
+    assert.equal(restoredSnap.metadata.graphQuality.semanticCoverage.indexed, 3);
+    assert.equal(
+      restoredSnap.edges.some(
+        (edge: any) => edge.type === 'related_by_embedding'
+          && (edge.source === 'paper:p-excluded' || edge.target === 'paper:p-excluded'),
+      ),
+      true,
+      're-included paper immediately participates in related_by_embedding edges',
+    );
+  } finally {
+    ragStore.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 // ============================================================================
 // 3. E5 Backend: library_assign_paper_category rejects unknown & system categories
 // ============================================================================

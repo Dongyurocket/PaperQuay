@@ -793,6 +793,34 @@ test('MCP and shared ranking enforce per-paper diversity quota, cross-source ded
     const p2Count = res.results.filter((r) => r.documentKey === 'paper-2').length;
     assert.ok(p1Count <= 3, `expected per-paper diversity cap <= 3 for paper-1, got ${p1Count}`);
     assert.ok(p2Count >= 2, `expected paper-2 to gain slots via diversity cap, got ${p2Count}`);
+
+    // pickVectorDimension ignores excluded papers (both bare ID and native-library: prefix).
+    const ragDb = service.getRagDb({ withVec: true });
+    try {
+      const onlyExcluded = service.pickVectorDimension(
+        ragDb,
+        modelKey,
+        new Set(['paper-1', 'paper-2', 'paper-3', 'paper-excluded']),
+      );
+      assert.equal(onlyExcluded, null, 'pickVectorDimension must return null when all ready papers are excluded');
+
+      const withIncluded = service.pickVectorDimension(ragDb, modelKey, excluded);
+      assert.deepEqual(withIncluded, { dimension: 4, modelKeyMatched: true });
+    } finally {
+      ragDb?.close();
+    }
+
+    // When all papers are excluded in library.sqlite, hybrid search degrades to keyword cleanly.
+    const libUpdate = new DatabaseSync(path.join(dir, 'paperquay-library.sqlite'));
+    try {
+      libUpdate.exec("UPDATE papers SET rag_enabled = 0 WHERE id IN ('paper-1', 'paper-2', 'paper-3')");
+    } finally {
+      libUpdate.close();
+    }
+    const allExcludedRes = await service.searchKnowledgeBase({ query: 'Transformer attention', limit: 6, mode: 'hybrid' });
+    assert.equal(allExcludedRes.retrievalMode, 'keyword');
+    assert.equal(allExcludedRes.total, 0);
+    assert.match(String(('warning' in allExcludedRes && allExcludedRes.warning) || ''), /向量索引/);
   } finally {
     service.close();
     cleanupDir(dir);

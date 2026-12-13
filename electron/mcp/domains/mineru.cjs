@@ -359,7 +359,7 @@ function getPaperOutline(service, { paperId = '', maxDepth = 3 } = {}) {
     };
   }
 
-  const ragDb = service.getRagDb();
+  const ragDb = details.ragEnabled === false ? null : service.getRagDb();
   if (ragDb) {
     try {
       if (getTableColumns(ragDb, 'rag_chunks').has('section_path')) {

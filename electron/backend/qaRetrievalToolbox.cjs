@@ -335,7 +335,7 @@ function createQaRetrievalToolbox(deps = {}) {
     return { slices: preferred, pageStart, pageEnd, truncated: requestedEnd > pageEnd };
   }
 
-  async function outline(args, paper, signal) {
+  async function outline(args, paper, blocked, signal) {
     const maxDepth = integer(args.maxDepth, 3, 1, 4);
     let sections = [];
     if (paperExists(paper) && service()?.getPaperOutline) {
@@ -343,7 +343,7 @@ function createQaRetrievalToolbox(deps = {}) {
       sections = result?.sections ?? [];
     }
     if (!sections.length) sections = snapshot(deps.outlineSnapshot, paper, 'sections');
-    if (!sections.length) {
+    if (!sections.length && !blocked?.has(canonicalDocumentKey(paper.documentKey))) {
       sections = readDb('rag', (db) => {
         if (!hasTable(db, 'rag_chunks')) return [];
         const rows = db.prepare(`
@@ -843,21 +843,22 @@ function createQaRetrievalToolbox(deps = {}) {
       readDb('rag', (ragDb) => {
         if (!hasTable(ragDb, 'rag_document_vectors')) return;
         const { listDocumentSimilarities } = require('./rag/retrieval.cjs');
-        const modelRow = ragDb.prepare(`
-          SELECT embedding_model_key AS modelKey, COUNT(*) AS n
-          FROM rag_document_vectors
-          GROUP BY embedding_model_key
-          ORDER BY n DESC
-          LIMIT 1
-        `).get();
-        const modelKey = text(modelRow?.modelKey);
-        if (!modelKey) return;
         const activeKeys = [...new Set(
           [...libraryData.paperById.values()]
             .filter((item) => item.ragEnabled !== false && !blocked.has(item.paperId))
             .flatMap((item) => aliases(item.paperId)),
         )];
         if (activeKeys.length < 2) return;
+        const modelRow = ragDb.prepare(`
+          SELECT embedding_model_key AS modelKey, COUNT(*) AS n
+          FROM rag_document_vectors
+          WHERE document_key IN (SELECT value FROM json_each(?))
+          GROUP BY embedding_model_key
+          ORDER BY n DESC
+          LIMIT 1
+        `).get(JSON.stringify(activeKeys));
+        const modelKey = text(modelRow?.modelKey);
+        if (!modelKey) return;
         const edges = listDocumentSimilarities(ragDb, {
           documentKeys: activeKeys,
           embeddingModelKey: modelKey,
@@ -1127,7 +1128,7 @@ function createQaRetrievalToolbox(deps = {}) {
       if (!paper) return scopeDenied();
       const { response, excluded } = await guarded(async (blocked) => {
         if (!visible(paper.documentKey, blocked)) return scopeDenied();
-        if (name === 'get_paper_outline') return outline(args, paper, signal);
+        if (name === 'get_paper_outline') return outline(args, paper, blocked, signal);
         if (name === 'lookup_references') return references(args, paper, signal);
         if (name === 'read_paper_pages') return readPages(args, paper, blocked, signal);
         if (name === 'read_paper_figure') return readFigure(args, paper, signal);

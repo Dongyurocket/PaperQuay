@@ -522,7 +522,9 @@ function getPaperBrief(service, {
   if (!details) throw new Error(`Paper does not exist: ${id}`);
 
   /** @type {Record<string, any>} */
-  let index = { available: false, indexed: false };
+  let index = details.ragEnabled === false
+    ? { available: false, indexed: false, status: 'excluded', preservedIndex: false }
+    : { available: false, indexed: false };
   const ragDb = service.getRagDb();
   if (ragDb) {
     try {
@@ -548,16 +550,36 @@ function getPaperBrief(service, {
             CASE WHEN document_key = ? THEN 0 ELSE 1 END,
             ${indexedAtExpression} DESC LIMIT 1
         `).get(...docCandidates, id);
-        index = row
-          ? {
-              available: true,
-              indexed: row.status === 'ready',
-              status: row.status,
-              totalChunks: Number(row.totalChunks) || 0,
-              indexedChunks: Number(row.indexedChunks) || 0,
-              indexedAt: Number(row.indexedAt) || 0,
-            }
-          : { available: true, indexed: false, status: 'missing' };
+        if (details.ragEnabled === false) {
+          index = row
+            ? {
+                available: true,
+                indexed: false,
+                status: 'excluded',
+                preservedIndex: row.status === 'ready',
+                preservedStatus: row.status,
+                totalChunks: Number(row.totalChunks) || 0,
+                indexedChunks: Number(row.indexedChunks) || 0,
+                indexedAt: Number(row.indexedAt) || 0,
+              }
+            : {
+                available: true,
+                indexed: false,
+                status: 'excluded',
+                preservedIndex: false,
+              };
+        } else {
+          index = row
+            ? {
+                available: true,
+                indexed: row.status === 'ready',
+                status: row.status,
+                totalChunks: Number(row.totalChunks) || 0,
+                indexedChunks: Number(row.indexedChunks) || 0,
+                indexedAt: Number(row.indexedAt) || 0,
+              }
+            : { available: true, indexed: false, status: 'missing' };
+        }
       }
     } finally {
       ragDb.close();

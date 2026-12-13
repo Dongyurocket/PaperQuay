@@ -348,33 +348,39 @@ function getPaperGraphNeighbors(service, {
         if (getTableColumns(ragDb, 'rag_document_vectors').size === 0) {
           warnings.push('RAG document vectors table not found; semanticNeighbors degraded to empty.');
         } else {
+          const activeDocumentKeys = [...new Set(
+            [...paperById.values()]
+              .filter((paper) => paper.ragEnabled !== false)
+              .flatMap((paper) => paperIdCandidates(paper.id)),
+          )];
+          const activeKeysJson = JSON.stringify(activeDocumentKeys);
           const embeddingConfig = service.resolveEmbeddingConfig();
           const preferredKey = embeddingConfig ? buildEmbeddingModelKey(embeddingConfig) : '';
-          if (preferredKey) {
+          if (preferredKey && activeDocumentKeys.length > 0) {
             const hasPreferred = Boolean(
-              ragDb.prepare('SELECT 1 FROM rag_document_vectors WHERE embedding_model_key = ? LIMIT 1').get(preferredKey),
+              ragDb.prepare(`
+                SELECT 1 FROM rag_document_vectors
+                WHERE embedding_model_key = ? AND document_key IN (SELECT value FROM json_each(?))
+                LIMIT 1
+              `).get(preferredKey, activeKeysJson),
             );
             embeddingModelKey = hasPreferred ? preferredKey : null;
           }
-          if (!embeddingModelKey) {
+          if (!embeddingModelKey && activeDocumentKeys.length > 0) {
             const fallbackRow = ragDb.prepare(`
               SELECT embedding_model_key AS modelKey, COUNT(*) AS n
               FROM rag_document_vectors
+              WHERE document_key IN (SELECT value FROM json_each(?))
               GROUP BY embedding_model_key
               ORDER BY n DESC
               LIMIT 1
-            `).get();
+            `).get(activeKeysJson);
             embeddingModelKey = fallbackRow?.modelKey ? String(fallbackRow.modelKey) : null;
           }
 
           if (!embeddingModelKey) {
             warnings.push('No document vectors indexed yet; semanticNeighbors degraded to empty.');
           } else {
-            const activeDocumentKeys = [...new Set(
-              [...paperById.values()]
-                .filter((paper) => paper.ragEnabled !== false)
-                .flatMap((paper) => paperIdCandidates(paper.id)),
-            )];
             const edges = activeDocumentKeys.length >= 2
               ? listDocumentSimilarities(ragDb, {
                   documentKeys: activeDocumentKeys,

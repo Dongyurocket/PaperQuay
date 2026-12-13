@@ -277,9 +277,6 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
       }
       : null,
   });
-  if (hasRagEnabled && ragEnabled === false) {
-    service.removeRagIndexes([targetId]);
-  }
   service.markExternalWrite('library');
 
   return {
@@ -625,7 +622,7 @@ function previewDeletePapers(service, { paperIds = [], deleteFiles = false, dele
 }
 
 /**
- * MCP 删除文献或排除 RAG 成员时同步清理文献 RAG 索引（保留笔记索引与原始文件）。
+ * MCP 删除文献时同步清理文献 RAG 索引（保留笔记索引与原始文件）。
  * @param {any} service
  * @param {string[]} paperIds
  */

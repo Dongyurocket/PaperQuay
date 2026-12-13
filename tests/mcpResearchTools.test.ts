@@ -452,3 +452,104 @@ test('brief controls outline depth and truncation and labels the raw AI summary'
     assert.equal(full.outline.sections[51].pageNumber, 52);
   } finally { cleanupDir(dataDir); }
 });
+
+test('excluded papers with preserved RAG rows are omitted from overview stats, pickVectorDimension, and RAG outline fallback, and surface preservedIndex in get_paper_brief', () => {
+  const dataDir = setupFixture();
+  try {
+    const now = Date.now();
+    const lib = new DatabaseSync(path.join(dataDir, 'paperquay-library.sqlite'));
+    lib.exec(`
+      INSERT INTO papers VALUES
+        ('p4', 'Excluded Failed Paper', NULL, '2021', NULL, NULL, NULL,
+         NULL, 'journalArticle', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'en', NULL,
+         ${now - 500}, ${now - 400}, 0, NULL, NULL, NULL, 'local', 3, 0),
+        ('p5', 'Excluded No Index Paper', NULL, '2020', NULL, NULL, NULL,
+         NULL, 'journalArticle', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'en', NULL,
+         ${now - 400}, ${now - 300}, 0, NULL, NULL, NULL, 'local', 4, 0);
+    `);
+    lib.close();
+
+    // Give excluded papers p2 (ready via native-library: prefix) and p4 (failed) preserved RAG rows.
+    const rag = new DatabaseSync(path.join(dataDir, 'paperquay-rag.sqlite'));
+    rag.exec(`
+      INSERT INTO rag_indexes VALUES
+        ('native-library:p2', 'mineru-markdown', 'Rotor Noise Prediction', 'sig2', 'm1', 8, 5, 5, 5, ${now}, 'ready'),
+        ('p4', 'pdf-text', 'Excluded Failed Paper', 'sig4', 'm1', 8, 3, 0, 0, ${now}, 'failed'),
+        ('p2', 'pdf-text', 'Rotor Noise Prediction', 'sig2-pending', 'm1', 8, 2, 1, 1, ${now - 10}, 'pending');
+      INSERT INTO rag_chunks (document_key, source_type, chunk_id, chunk_index, page_index, text, section_path) VALUES
+        ('native-library:p2', 'mineru-markdown', 'ex-c1', 0, 0, 'Preserved excluded chunk 1', '1 Preserved Section'),
+        ('p2', 'pdf-text', 'ex-c2', 1, 1, 'Preserved excluded chunk 2', '2 Second Preserved Section');
+    `);
+    rag.close();
+
+    const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+
+    // 1. get_library_overview / getKnowledgeBaseStats excludes p2/native-library:p2/p4 from all index & chunk counters.
+    const overview = service.getLibraryOverview();
+    assert.equal(overview.library.ragDisabledPapers, 3);
+    assert.equal(overview.knowledgeBase.available, true);
+    assert.equal(overview.knowledgeBase.readyIndexes, 2, 'only enabled p1 and p3 count as readyIndexes');
+    assert.equal(overview.knowledgeBase.failedIndexes, 0, 'excluded p4 failed index must not be counted');
+    assert.equal(overview.knowledgeBase.pendingIndexes, 0, 'excluded p2 pending index must not be counted');
+    assert.equal(overview.knowledgeBase.chunks, 2, 'only enabled p3 chunks count');
+
+    // 2. get_paper_brief reports status=excluded + preserved index details for excluded papers.
+    const briefPreservedReady = service.getPaperBrief({ paperId: 'p2' });
+    assert.deepEqual(briefPreservedReady.knowledgeBase, {
+      available: true,
+      indexed: false,
+      status: 'excluded',
+      preservedIndex: true,
+      preservedStatus: 'ready',
+      totalChunks: 5,
+      indexedChunks: 5,
+      indexedAt: now,
+    });
+
+    const briefPreservedFailed = service.getPaperBrief({ paperId: 'p4' });
+    assert.deepEqual(briefPreservedFailed.knowledgeBase, {
+      available: true,
+      indexed: false,
+      status: 'excluded',
+      preservedIndex: false,
+      preservedStatus: 'failed',
+      totalChunks: 3,
+      indexedChunks: 0,
+      indexedAt: now,
+    });
+
+    const briefNoRow = service.getPaperBrief({ paperId: 'p5' });
+    assert.deepEqual(briefNoRow.knowledgeBase, {
+      available: true,
+      indexed: false,
+      status: 'excluded',
+      preservedIndex: false,
+    });
+
+    // Enabled paper retains exact existing knowledgeBase shape without preservedIndex fields.
+    const briefEnabled = service.getPaperBrief({ paperId: 'p1' });
+    assert.equal(briefEnabled.knowledgeBase.indexed, true);
+    assert.equal(briefEnabled.knowledgeBase.status, 'ready');
+    assert.equal('preservedIndex' in briefEnabled.knowledgeBase, false);
+
+    // 3. get_paper_outline skips preserved rag_chunks fallback when ragEnabled=false, while MinerU cache outline still works.
+    const outlineWithoutMineru = service.getPaperOutline({ paperId: 'p2' });
+    assert.equal(outlineWithoutMineru.source, 'none');
+    assert.equal(outlineWithoutMineru.total, 0);
+
+    const cachePathsP2 = buildMineruCachePaths(path.join(dataDir, '.mineru-cache'), {
+      workspaceId: 'native-library:p2',
+      itemKey: 'p2',
+      title: 'Rotor Noise Prediction',
+    });
+    mkdirSync(cachePathsP2.directory, { recursive: true });
+    writeFileSync(cachePathsP2.contentListJsonPath, JSON.stringify([
+      { type: 'title', text: '1 MinerU Heading', text_level: 1, page_idx: 0 },
+    ]));
+    const outlineWithMineru = service.getPaperOutline({ paperId: 'p2' });
+    assert.equal(outlineWithMineru.source, 'mineru');
+    assert.equal(outlineWithMineru.total, 1);
+  } finally {
+    cleanupDir(dataDir);
+  }
+});

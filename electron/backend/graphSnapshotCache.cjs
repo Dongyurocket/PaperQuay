@@ -26,6 +26,7 @@ const GRAPH_INVALIDATING_COMMANDS = new Set([
   'library_assign_paper_category',
   'library_batch_delete_papers',
   'library_batch_update_papers',
+  'library_clear_paper_rag_index',
   'library_create_category',
   'library_delete_category',
   'library_delete_paper',

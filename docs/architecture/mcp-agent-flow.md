@@ -213,7 +213,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `mode` | `auto`：有可用配置走混合，否则静默关键词；`hybrid`：强制尝试向量，不可用或失败时降级并给 `warning`；`keyword`：只走关键词，不发网络请求。 |
 | 范围与多样性 | `paperId` 与 `paperIds` 互斥；`paperIds` 接受 1–30 个有效 ID，去重保序并在响应返回 `scopePaperIds`。单篇直接截断至 `limit`，多篇/全库执行 `applyPerPaperDiversityQuota`（可传 `maxChunksPerPaper` 1–20）。 |
 | 向量开关 | `PAPERQUAY_MCP_EMBEDDING=off` 时关闭向量通道。 |
-| 排除文献 | `ragEnabled: false` 的文献不参与检索（`excludedKeys` 兼容 `native-library:` 前缀）；异步等待后会再次读取排除集合并过滤。 |
+| 排除文献 | `ragEnabled: false` 仅暂停参与检索并保留已有索引（重新设为 `true` 立即恢复）；`search_knowledge_base` 与 `read_paper_content` 按 `excludedKeys`（兼容 `native-library:` 前缀）过滤，异步等待后会再次读取排除集合并过滤。 |
 | FTS 与 `exact` | 复用 `buildFtsMatchQuery()`，剔除中英文停用词、为 4–6 字中文词追加 3 字重叠切分；另走有界 SQL `LIKE` + 词边界精确通道支持 `<3` 字符中文双字词、双字英文缩写与公式/文献编号，命中通道标为 `'exact'`。`limit` 默认 8，最大 30；`candidateLimit = min(100, max(limit * 3, 24))`。 |
 | 向量与 KNN | `resolveEmbeddingConfig()` 要求 `baseUrl` / `model`，`apiKey` 可为空（本地端点不发空 `Authorization`）；模型键为 `<baseUrl>::<model>::<dimensions 或 default>`；`knnLimit = min(256, max(candidateLimit * 8, 48))`；新库/整理后 `vec0` 使用 `distance_metric=cosine`（兼容旧 L2 表）。 |
 | 融合与 LIKE 降级 | 双通道都有结果时 `rrfFuse(k=60)`，再做 `dedupeCrossSourceByPage` 与多样性配额；只有融合结果为空时才执行 `LIKE`（并标 `channels: ['like']`）。 |

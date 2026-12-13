@@ -61,6 +61,7 @@ test('valid renderer payloads pass args validation for the typed surface', () =>
     ['app_settings_migrate_legacy', { settings: null, secrets: null, noteCitationStyle: 'apa7', zoteroLocalDataDir: null }],
     ['library_update_settings', { settings: { storageDir: 'C:\\papers', importMode: 'keep' } }],
     ['library_import_pdfs', { request: { paths: ['C:\\a.pdf'], source: 'local', metadata: {} } }],
+    ['library_clear_paper_rag_index', { request: { paperId: 'paper-1' } }],
     ['library_update_paper', { request: { paperId: 'paper-1', title: 'T', expectedUpdatedAt: 12, tags: ['x'] } }],
     ['notes_update', { id: 'note-1', patch: { title: 'N' }, expectedUpdatedAt: 4 }],
     ['notes_distill_excerpt_openai_compatible', { requestId: 'req-1', options: { text: 'excerpt' } }],
@@ -140,6 +141,9 @@ test('invalid payloads are rejected with command and path in the message', () =>
   );
   assertInvalidArgs('library_import_pdfs', { request: { paths: 'C:\\a.pdf' } }, /args\.request\.paths: expected array/);
 
+  assertInvalidArgs('library_clear_paper_rag_index', {}, /args\.request: required/);
+  assertInvalidArgs('library_clear_paper_rag_index', { request: {} }, /args\.request\.paperId: required/);
+  assertInvalidArgs('library_clear_paper_rag_index', { request: { paperId: 123 } }, /args\.request\.paperId: expected string/);
   assertInvalidArgs('library_update_paper', { request: { title: 'no id' } }, /args\.request\.paperId: required/);
   assertInvalidArgs('notes_update', { id: 'n', patch: null }, /args\.patch: expected object, received null/);
   assertInvalidArgs('notes_update', { id: 7, patch: {} }, /args\.id: expected string/);
@@ -232,6 +236,7 @@ test('validator supports the documented JSON Schema subset', () => {
 
 test('result validation is opt-in and reports JSON-pointer-ish paths', () => {
   assert.equal(validateIpcResult('rag_embed_text', [0.1, 0.2]), true);
+  assert.equal(validateIpcResult('library_clear_paper_rag_index', { paperId: 'paper-1', removed: true }), true);
   assert.equal(validateIpcResult('app_settings_get', { revision: 1, settings: {} }), true);
   // Commands without a declared result schema are not validated.
   assert.equal(validateIpcResult('rag_index_document', undefined), true);

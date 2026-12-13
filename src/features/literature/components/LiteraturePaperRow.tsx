@@ -266,7 +266,7 @@ function LiteraturePaperRowImpl({
         label: item.label,
         disabled: item.disabled,
         hint: item.hint ?? (ragIndexRunning ? l('批量索引进行中', 'Batch indexing is running') : undefined),
-        tone: item.action === 'exclude' ? 'danger' as const : undefined,
+        tone: item.action === 'clear-index' ? 'danger' as const : undefined,
         onSelect: () => {
           setRagMenu(null);
           onRagAction(paper, item.action);

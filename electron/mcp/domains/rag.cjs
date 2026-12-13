@@ -24,6 +24,28 @@ function loadSecretStorage() {
   return require('../../backend/secretStorage.cjs');
 }
 
+/**
+ * 将排除的文献 ID 规范展开为裸 ID 与 native-library: 前缀集合，供 SQL NOT IN 过滤使用。
+ * @param {Set<string> | string[] | null | undefined} excludedPaperIds
+ * @returns {string[]}
+ */
+function expandExcludedDocumentKeys(excludedPaperIds) {
+  /** @type {Set<string>} */
+  const out = new Set();
+  const source = excludedPaperIds instanceof Set
+    ? [...excludedPaperIds]
+    : (Array.isArray(excludedPaperIds) ? excludedPaperIds : []);
+  for (const item of source) {
+    const cleaned = cleanString(item);
+    if (!cleaned) continue;
+    out.add(cleaned);
+    for (const candidate of paperIdCandidates(cleaned)) {
+      out.add(candidate);
+    }
+  }
+  return [...out];
+}
+
 /** @param {any} service */
 function getKnowledgeBaseStats(service) {
   const ragDb = service.getRagDb();
@@ -31,19 +53,26 @@ function getKnowledgeBaseStats(service) {
   try {
     const indexCols = getTableColumns(ragDb, 'rag_indexes');
     if (indexCols.size === 0) return { knowledgeBase: { available: false } };
+    const excludedList = expandExcludedDocumentKeys(
+      typeof service.getExcludedPaperIds === 'function' ? service.getExcludedPaperIds() : null,
+    );
+    const excludeClause = excludedList.length > 0
+      ? ' AND document_key NOT IN (SELECT value FROM json_each(?))'
+      : '';
+    const excludeParams = excludedList.length > 0 ? [JSON.stringify(excludedList)] : [];
     const statusSelect = indexCols.has('status') ? 'status' : "'ready'";
     const canonicalDocKeyExpr = "CASE WHEN document_key LIKE 'native-library:%' THEN substr(document_key, 16) ELSE document_key END";
     const ready = Number(ragDb.prepare(`
-      SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE ${statusSelect} = 'ready' AND source_type != 'note'
-    `).get()?.n) || 0;
+      SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE ${statusSelect} = 'ready' AND source_type != 'note'${excludeClause}
+    `).get(...excludeParams)?.n) || 0;
     const failed = indexCols.has('status')
-      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'failed' AND source_type != 'note'`).get()?.n) || 0
+      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'failed' AND source_type != 'note'${excludeClause}`).get(...excludeParams)?.n) || 0
       : 0;
     const pending = indexCols.has('status')
-      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'pending' AND source_type != 'note'`).get()?.n) || 0
+      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'pending' AND source_type != 'note'${excludeClause}`).get(...excludeParams)?.n) || 0
       : 0;
     const chunks = getTableColumns(ragDb, 'rag_chunks').size > 0
-      ? Number(ragDb.prepare("SELECT COUNT(*) AS n FROM rag_chunks WHERE source_type != 'note'").get()?.n) || 0
+      ? Number(ragDb.prepare(`SELECT COUNT(*) AS n FROM rag_chunks WHERE source_type != 'note'${excludeClause}`).get(...excludeParams)?.n) || 0
       : 0;
     return { knowledgeBase: { available: true, readyIndexes: ready, failedIndexes: failed, pendingIndexes: pending, chunks } };
   } finally {
@@ -75,8 +104,9 @@ function resolveEmbeddingConfig(service) {
 /**
  * @param {any} ragDb
  * @param {string} modelKey
+ * @param {Set<string> | string[] | null} [excludedPaperIds]
  */
-function pickVectorDimension(ragDb, modelKey) {
+function pickVectorDimension(ragDb, modelKey, excludedPaperIds = null) {
   /** @type {Set<number>} */
   let registered;
   try {
@@ -93,13 +123,19 @@ function pickVectorDimension(ragDb, modelKey) {
     return null;
   }
 
+  const excludedList = expandExcludedDocumentKeys(excludedPaperIds);
+  const excludeClause = excludedList.length > 0
+    ? ' AND document_key NOT IN (SELECT value FROM json_each(?))'
+    : '';
+  const excludeParams = excludedList.length > 0 ? [JSON.stringify(excludedList)] : [];
+
   const rows = ragDb.prepare(`
     SELECT embedding_dimension AS dimension, embedding_model_key AS modelKey,
            COUNT(DISTINCT document_key) AS documentCount
     FROM rag_indexes
-    WHERE status = 'ready' AND source_type != 'note'
+    WHERE status = 'ready' AND source_type != 'note'${excludeClause}
     GROUP BY embedding_dimension, embedding_model_key
-  `).all().filter((/** @type {any} */ row) => registered.has(Number(row.dimension)));
+  `).all(...excludeParams).filter((/** @type {any} */ row) => registered.has(Number(row.dimension)));
 
   if (rows.length === 0) {
     return null;
@@ -304,7 +340,7 @@ async function searchKnowledgeBase(service, {
         try {
           embeddingModel = config.model;
           const embeddingModelKey = buildEmbeddingModelKey(config);
-          const pick = service.pickVectorDimension(ragDb, embeddingModelKey);
+          const pick = service.pickVectorDimension(ragDb, embeddingModelKey, excludedPaperIds);
 
           if (!pick) {
             warning = 'RAG 知识库中没有已完成的向量索引，已降级为关键词检索。';

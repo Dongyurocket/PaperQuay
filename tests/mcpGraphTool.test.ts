@@ -179,3 +179,116 @@ test('get_paper_graph_neighbors returns citations, semantic neighbors, custom re
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('get_paper_graph_neighbors isolates excluded papers with preserved vectors, picks active model from enabled papers, and restores on re-include', () => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), 'paperquay-mcp-graph-excl-'));
+  const appPaths = {
+    dataDir,
+    libraryDatabasePath: path.join(dataDir, 'paperquay-library.sqlite'),
+    notesDatabasePath: path.join(dataDir, 'paperquay-notes.sqlite'),
+    ragDatabasePath: path.join(dataDir, 'paperquay-rag.sqlite'),
+  };
+
+  const libraryStore = createLibraryStore(appPaths);
+  const ragStore = createRagStore(appPaths);
+  try {
+    libraryStore.save({
+      categories: [],
+      papers: [
+        { id: 'p1', title: 'Enabled A', authors: [], tags: [], categoryIds: [], ragEnabled: true },
+        { id: 'p2', title: 'Enabled B', authors: [], tags: [], categoryIds: [], ragEnabled: true },
+        { id: 'p-ex-1', title: 'Excluded 1', authors: [], tags: [], categoryIds: [], ragEnabled: true },
+        { id: 'p-ex-2', title: 'Excluded 2', authors: [], tags: [], categoryIds: [], ragEnabled: true },
+        { id: 'p-ex-3', title: 'Excluded 3', authors: [], tags: [], categoryIds: [], ragEnabled: true },
+      ],
+    });
+    // Enabled papers use model-active; three excluded papers use model-stale so naive COUNT(*) would pick model-stale.
+    ragStore.indexDocument({
+      documentKey: 'p1',
+      title: 'Enabled A',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 's1',
+      embeddingModelKey: 'model-active',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'c1', chunkIndex: 0, pageIndex: 0, text: 'A', embedding: [1, 0, 0, 0] }],
+    });
+    ragStore.indexDocument({
+      documentKey: 'p2',
+      title: 'Enabled B',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 's2',
+      embeddingModelKey: 'model-active',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'c2', chunkIndex: 0, pageIndex: 0, text: 'B', embedding: [0.95, 0.31, 0, 0] }],
+    });
+    ragStore.indexDocument({
+      documentKey: 'p-ex-1',
+      title: 'Excluded 1',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sx1',
+      embeddingModelKey: 'model-active',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'cx1', chunkIndex: 0, pageIndex: 0, text: 'X1', embedding: [1, 0, 0, 0] }],
+    });
+    for (const exId of ['p-ex-2', 'p-ex-3']) {
+      ragStore.indexDocument({
+        documentKey: exId,
+        title: exId,
+        sourceType: 'mineru-markdown',
+        sourceSignature: `s-${exId}`,
+        embeddingModelKey: 'model-stale',
+        totalChunkCount: 1,
+        chunks: [{ chunkId: `c-${exId}`, chunkIndex: 0, pageIndex: 0, text: exId, embedding: [1, 0, 0, 0] }],
+      });
+    }
+    libraryStore.setPapersRagEnabled(['p-ex-1', 'p-ex-2', 'p-ex-3'], false);
+  } finally {
+    ragStore.close();
+    libraryStore.close();
+  }
+
+  const service = new PaperQuayKnowledgeService({ dataDir, isAppRunning: () => false });
+  try {
+    const p1Neighbors = service.getPaperGraphNeighbors({
+      paperId: 'p1',
+      includeCitations: false,
+      includeCoAuthors: false,
+      includeCustomRelations: false,
+      includeNotes: false,
+      minCenteredCosine: -1,
+    });
+    assert.deepEqual(
+      p1Neighbors.semanticNeighbors.map((item: any) => item.paperId),
+      ['p2'],
+      'enabled p1 must see p2 under model-active and never leak excluded p-ex-1',
+    );
+
+    const excludedSelf = service.getPaperGraphNeighbors({
+      paperId: 'p-ex-1',
+      includeCitations: false,
+      includeCoAuthors: false,
+      includeCustomRelations: false,
+      includeNotes: false,
+      minCenteredCosine: -1,
+    });
+    assert.deepEqual(excludedSelf.semanticNeighbors, [], 'excluded paper must have no semanticNeighbors');
+
+    // Re-enabling p-ex-1 restores its semantic neighbor immediately without rebuilding.
+    service.updatePaper({ paperId: 'p-ex-1', ragEnabled: true });
+    const restored = service.getPaperGraphNeighbors({
+      paperId: 'p-ex-1',
+      includeCitations: false,
+      includeCoAuthors: false,
+      includeCustomRelations: false,
+      includeNotes: false,
+      minCenteredCosine: -1,
+    });
+    assert.ok(
+      restored.semanticNeighbors.some((item: any) => item.paperId === 'p1'),
+      're-included paper immediately restores semanticNeighbors from preserved vectors',
+    );
+  } finally {
+    service.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

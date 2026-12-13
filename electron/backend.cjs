@@ -26,9 +26,9 @@ const { externalWriteRevisions, readExternalWriteMarker } = require('./backend/e
 const { perfMark, perfMeasure } = require('./perfTrace.cjs');
 const { validateIpcArgs, validateIpcResult } = require('./ipcCommandRegistry.cjs');
 const {
+  clearPaperRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,
-  scheduleExcludedRagIndexReconciliation,
   setLibraryRagMembership,
 } = require('./backend/ragMembership.cjs');
 
@@ -310,15 +310,14 @@ function createBackend({ app }) {
   );
   commands.library_set_rag_membership = (args) => setLibraryRagMembership({
     store,
+    withPaperRagLock: paperRagLock.withPaperRagLock,
+  }, args);
+  commands.library_clear_paper_rag_index = (args) => clearPaperRagIndex({
+    store,
     ragStore,
     withPaperRagLock: paperRagLock.withPaperRagLock,
   }, args);
   wrapGraphInvalidatingCommands(commands, graphSnapshotCache);
-  scheduleExcludedRagIndexReconciliation({
-    store,
-    ragStore,
-    withPaperRagLock: paperRagLock.withPaperRagLock,
-  });
 
   return {
     appPaths,

@@ -1,6 +1,7 @@
 /**
- * 文献级 RAG 成员关系。
- * 标记写入与索引写入共用按 paperId 串行的锁；排除不是索引失败。
+ * 文献级 RAG 成员关系与单篇索引手动清理。
+ * 标记写入、索引写入与手动清理共用按 paperId 串行的锁；
+ * 移出知识库只改 rag_enabled 标记、保留已有索引，重新加入后立即恢复可用。
  */
 
 const RAG_INDEX_EXCLUDED_MESSAGE = 'rag_index_excluded';
@@ -99,7 +100,11 @@ function normalizeMembershipIds(paperIds) {
   return ids;
 }
 
-async function setLibraryRagMembership({ store, ragStore, withPaperRagLock }, args = {}) {
+/**
+ * @param {{ store: any; ragStore?: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
+ * @param {{ request?: { paperIds?: string[]; enabled?: boolean } }} [args]
+ */
+async function setLibraryRagMembership({ store, withPaperRagLock }, args = {}) {
   const request = args.request ?? {};
   if (typeof request.enabled !== 'boolean') {
     throw new Error('enabled must be a boolean');
@@ -123,13 +128,7 @@ async function setLibraryRagMembership({ store, ragStore, withPaperRagLock }, ar
         }
 
         store.setPapersRagEnabled([paperId], enabled);
-        let removed = false;
-        if (!enabled) {
-          const removal = await Promise.resolve(ragStore.removeDocumentIndex({ documentKey: paperId }));
-          removed = Boolean(removal?.removed);
-        }
-
-        return { paperId, enabled, removed };
+        return { paperId, enabled, removed: false };
       });
       papers.push(result);
     } catch (error) {
@@ -140,34 +139,30 @@ async function setLibraryRagMembership({ store, ragStore, withPaperRagLock }, ar
   return { papers, failures };
 }
 
-function scheduleExcludedRagIndexReconciliation({ store, ragStore, withPaperRagLock }) {
-  if (!ragStore?.available || typeof ragStore.removeDocumentIndex !== 'function') return;
-  if (typeof store?.listRagDisabledPaperIds !== 'function') return;
-
-  let ids = [];
-  try {
-    ids = store.listRagDisabledPaperIds();
-  } catch (error) {
-    console.warn('PaperQuay excluded RAG index reconciliation could not read papers.', error);
-    return;
+/**
+ * 手动清理单篇文献的本地 RAG 索引（mineru-markdown / pdf-text 及非笔记暂存），
+ * 不修改 papers.rag_enabled、PDF 附件、MinerU 缓存或笔记索引。
+ *
+ * @param {{ store: any; ragStore: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
+ * @param {{ request?: { paperId?: string } }} [args]
+ */
+async function clearPaperRagIndex({ store, ragStore, withPaperRagLock }, args = {}) {
+  const request = args.request ?? {};
+  const paperId = cleanId(request.paperId);
+  if (!paperId) {
+    throw new Error('paperId is required');
+  }
+  if (!store.getPaper(paperId)) {
+    throw new Error(`Unknown paper id: ${paperId}`);
   }
 
-  if (!Array.isArray(ids) || ids.length === 0) return;
-
-  const batchSize = 50;
-  void (async () => {
-    for (let offset = 0; offset < ids.length; offset += batchSize) {
-      const batch = ids.slice(offset, offset + batchSize);
-      for (const paperId of batch) {
-        await withPaperRagLock(paperId, async () => {
-          const paper = store.getPaper(paperId);
-          if (!paper || paper.ragEnabled !== false) return;
-          await Promise.resolve(ragStore.removeDocumentIndex({ documentKey: paperId }));
-        });
-      }
+  return withPaperRagLock(paperId, async () => {
+    if (!store.getPaper(paperId)) {
+      throw new Error(`Unknown paper id: ${paperId}`);
     }
-  })().catch((error) => {
-    console.warn('PaperQuay excluded RAG index reconciliation did not finish.', error);
+
+    const removal = await Promise.resolve(ragStore.removeDocumentIndex({ documentKey: paperId }));
+    return { paperId, removed: Boolean(removal?.removed) };
   });
 }
 
@@ -175,9 +170,9 @@ module.exports = {
   RAG_INDEX_EXCLUDED_MESSAGE,
   RAG_INDEX_WRITE_COMMANDS,
   assertPaperAllowsRagIndex,
+  clearPaperRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,
   ragIndexDocumentKey,
-  scheduleExcludedRagIndexReconciliation,
   setLibraryRagMembership,
 };

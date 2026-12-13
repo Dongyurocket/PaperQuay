@@ -932,3 +932,30 @@ test('Batch 4 get_paper_graph_neighbors is library-only, read-only, filters excl
   assert.deepEqual(box.registry.listCitations(), [], 'graph neighbors are navigation metadata, not [Sn] citations');
   assert.equal(library.prepare('PRAGMA data_version').get().data_version, libVersionBefore, 'must perform zero writes');
 });
+
+test('toolbox isolates excluded papers that retain preserved rag_chunks and rag_document_vectors', async (t) => {
+  const { appPaths, index, library, store } = sqliteFixture(t);
+  index('a', 'mineru-markdown', [chunk('a', { text: 'Rotor hover alpha', sectionPath: ['1 Alpha'], embedding: [1, 0, 0, 0] })], { model: 'model-active' });
+  index('b', 'mineru-markdown', [chunk('b', { text: 'Rotor hover beta', sectionPath: ['1 Beta'], embedding: [0.95, 0.31, 0, 0] })], { model: 'model-active' });
+  index('c', 'mineru-markdown', [chunk('c', { text: 'Excluded preserved chunk', sectionPath: ['1 Secret Section'], embedding: [1, 0, 0, 0] })], { model: 'model-stale' });
+  index('native-library:c', 'pdf-text', [chunk('native-library:c', { text: 'Excluded prefixed chunk', sectionPath: ['2 Secret Prefixed'], embedding: [1, 0, 0, 0] })], { model: 'model-stale' });
+
+  // Confirm c is rag_enabled = 0 in library.sqlite
+  assert.equal(library.prepare("SELECT rag_enabled FROM papers WHERE id = 'c'").get().rag_enabled, 0);
+
+  const box = toolbox({ scopeMode: 'library', appPaths, ragStore: store });
+  assert.equal((await box.execute('get_paper_outline', { paperRef: 'c' })).error, 'SCOPE_DENIED');
+  const graphRes = await box.execute('get_paper_graph_neighbors', {
+    paperRef: 'a',
+    includeCitations: false,
+    includeCoAuthors: false,
+    includeCustomRelations: false,
+    includeNotes: false,
+  });
+  assert.equal(graphRes.available, true);
+  assert.deepEqual(
+    graphRes.semanticNeighbors.map((item) => item.paperId),
+    ['b'],
+    'direct graph neighbor semantic model selection must ignore excluded papers with preserved vectors',
+  );
+});

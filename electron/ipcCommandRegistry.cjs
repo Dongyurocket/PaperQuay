@@ -314,6 +314,26 @@ const COMMAND_SCHEMAS = {
     ),
     result: { type: 'array', items: { type: 'object' } },
   },
+  library_clear_paper_rag_index: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            paperId: { type: 'string' },
+          },
+          { required: ['paperId'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        paperId: { type: 'string' },
+        removed: { type: 'boolean' },
+      },
+      { required: ['paperId', 'removed'] },
+    ),
+  },
   library_update_paper: {
     args: objectSchema(
       {

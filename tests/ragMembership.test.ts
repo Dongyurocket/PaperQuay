@@ -7,9 +7,13 @@ import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
+const { createLibraryCommands } = require('../electron/backend/libraryCommands.cjs');
 const { createRagStore } = require('../electron/backend/ragStore.cjs');
 const { createAiCommands } = require('../electron/backend/aiCommands.cjs');
+const { GRAPH_INVALIDATING_COMMANDS } = require('../electron/backend/graphSnapshotCache.cjs');
+const { isRendererCommandAllowed } = require('../electron/ipcAllowlist.cjs');
 const {
+  clearPaperRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,
   setLibraryRagMembership,
@@ -130,7 +134,7 @@ test('excluded paper index writes are rejected without a failed row', async () =
   }
 });
 
-test('membership removal waits for an in-flight index write', async () => {
+test('membership exclusion waits for an in-flight index write, preserves the index, and re-enabling restores retrieval immediately', async () => {
   const appPaths = createAppPaths();
   const store = createLibraryStore(appPaths);
   const rag = createRagStore({ ragDatabasePath: appPaths.ragDatabasePath });
@@ -161,12 +165,12 @@ test('membership removal waits for an in-flight index write', async () => {
         chunks: [{
           chunkId: 'c-1',
           chunkIndex: 0,
-          text: 'body',
+          text: 'preserved hover rotor acoustic body',
           embedding: [0.1, 0.2, 0.3, 0.4],
         }],
       },
     });
-    const removing = setLibraryRagMembership({
+    const excluding = setLibraryRagMembership({
       store,
       ragStore: rag,
       withPaperRagLock: lock.withPaperRagLock,
@@ -183,11 +187,201 @@ test('membership removal waits for an in-flight index write', async () => {
     assert.equal(store.getPaper('paper-1').ragEnabled, true);
     releaseWrite?.();
     await writing;
-    const result = await removing;
+    const result = await excluding;
     assert.equal(result.failures.length, 0);
-    assert.equal(result.papers[0].removed, true);
+    assert.equal(result.papers[0].enabled, false);
+    assert.equal(result.papers[0].removed, false);
     assert.equal(store.getPaper('paper-1').ragEnabled, false);
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-1', sourceType: 'pdf-text' })?.status, 'ready');
+
+    const aiCommands = createAiCommands({ store, ragStore: rag });
+    const excludedHits = await aiCommands.rag_retrieve_document_chunks({
+      request: {
+        queryEmbedding: [0.1, 0.2, 0.3, 0.4],
+        queryText: 'preserved hover rotor',
+        topK: 4,
+        embeddingModelKey: 'embedding-test',
+      },
+    });
+    assert.deepEqual(excludedHits, []);
+
+    const reenabling = await setLibraryRagMembership({
+      store,
+      withPaperRagLock: lock.withPaperRagLock,
+    }, { request: { paperIds: ['paper-1'], enabled: true } });
+    assert.equal(reenabling.failures.length, 0);
+    assert.equal(reenabling.papers[0].enabled, true);
+    assert.equal(reenabling.papers[0].removed, false);
+    assert.equal(store.getPaper('paper-1').ragEnabled, true);
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-1', sourceType: 'pdf-text' })?.status, 'ready');
+
+    const restoredHits = await aiCommands.rag_retrieve_document_chunks({
+      request: {
+        queryEmbedding: [0.1, 0.2, 0.3, 0.4],
+        queryText: 'preserved hover rotor',
+        topK: 4,
+        embeddingModelKey: 'embedding-test',
+      },
+    });
+    assert.equal(restoredHits.length, 1);
+    assert.equal(restoredHits[0].documentKey, 'paper-1');
+  } finally {
+    rag.close();
+    store.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('clearPaperRagIndex removes paper RAG rows under lock while preserving ragEnabled and note indexes', async () => {
+  assert.equal(isRendererCommandAllowed('library_clear_paper_rag_index'), true);
+  assert.equal(GRAPH_INVALIDATING_COMMANDS.has('library_clear_paper_rag_index'), true);
+
+  const appPaths = createAppPaths();
+  const store = createLibraryStore(appPaths);
+  const rag = createRagStore({ ragDatabasePath: appPaths.ragDatabasePath });
+  const lock = createPaperRagLock();
+  let releaseWrite: (() => void) | null = null;
+  const commands: Record<string, (args: any) => Promise<unknown>> = {
+    async rag_index_document({ request }) {
+      await new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      rag.indexDocument(request);
+    },
+    async rag_report_document_index_failure() {},
+    async rag_finalize_document_index() {},
+  };
+
+  try {
+    seedPaper(store, 'paper-1');
+    seedPaper(store, 'paper-excluded');
+    store.setPapersRagEnabled(['paper-excluded'], false);
+
+    // Seed both mineru-markdown (native-library prefix) and pdf-text plus a note index
+    rag.indexDocument({
+      documentKey: 'native-library:paper-1',
+      title: 'Paper 1',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-m',
+      embeddingModelKey: 'embedding-test',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'm-1', chunkIndex: 0, text: 'mineru body', embedding: [1, 0, 0, 0] }],
+    });
+    rag.indexDocument({
+      documentKey: 'paper-1',
+      title: 'Note Sharing Key',
+      sourceType: 'note',
+      sourceSignature: 'sig-note',
+      embeddingModelKey: 'embedding-test',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'n-1', chunkIndex: 0, text: 'note body', embedding: [0, 1, 0, 0] }],
+    });
+    rag.indexDocument({
+      documentKey: 'note:note-1',
+      title: 'Normal Note',
+      sourceType: 'note',
+      sourceSignature: 'sig-note-2',
+      embeddingModelKey: 'embedding-test',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'n-2', chunkIndex: 0, text: 'normal note body', embedding: [0, 1, 0, 0] }],
+    });
+
+    guardRagIndexCommands(commands, { store, withPaperRagLock: lock.withPaperRagLock });
+    const writing = commands.rag_index_document({
+      request: {
+        documentKey: 'paper-1',
+        title: 'Paper 1',
+        sourceType: 'pdf-text',
+        sourceSignature: 'sig-pdf',
+        embeddingModelKey: 'embedding-test',
+        totalChunkCount: 1,
+        chunks: [{ chunkId: 'p-1', chunkIndex: 0, text: 'pdf body', embedding: [1, 0, 0, 0] }],
+      },
+    });
+    const clearing = clearPaperRagIndex({
+      store,
+      ragStore: rag,
+      withPaperRagLock: lock.withPaperRagLock,
+    }, { request: { paperId: 'paper-1' } });
+
+    await new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        if (releaseWrite) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 5);
+    });
+    releaseWrite?.();
+    await writing;
+    const cleared = await clearing;
+    assert.deepEqual(cleared, { paperId: 'paper-1', removed: true });
+    assert.equal(store.getPaper('paper-1').ragEnabled, true, 'clearPaperRagIndex must not alter ragEnabled');
     assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-1', sourceType: 'pdf-text' }), null);
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'native-library:paper-1', sourceType: 'mineru-markdown' }), null);
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-1', sourceType: 'note' })?.status, 'ready');
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'note:note-1', sourceType: 'note' })?.status, 'ready');
+
+    const clearedAgain = await clearPaperRagIndex({
+      store,
+      ragStore: rag,
+      withPaperRagLock: lock.withPaperRagLock,
+    }, { request: { paperId: 'paper-1' } });
+    assert.deepEqual(clearedAgain, { paperId: 'paper-1', removed: false });
+
+    // Excluded paper with preserved index can also be cleared while keeping ragEnabled=false
+    rag.indexDocument({
+      documentKey: 'paper-excluded',
+      title: 'Excluded',
+      sourceType: 'pdf-text',
+      sourceSignature: 'sig-ex',
+      embeddingModelKey: 'embedding-test',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'e-1', chunkIndex: 0, text: 'excluded body', embedding: [1, 0, 0, 0] }],
+    });
+    const clearedExcluded = await clearPaperRagIndex({
+      store,
+      ragStore: rag,
+      withPaperRagLock: lock.withPaperRagLock,
+    }, { request: { paperId: 'paper-excluded' } });
+    assert.deepEqual(clearedExcluded, { paperId: 'paper-excluded', removed: true });
+    assert.equal(store.getPaper('paper-excluded').ragEnabled, false);
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-excluded', sourceType: 'pdf-text' }), null);
+
+    await assert.rejects(
+      () => clearPaperRagIndex({ store, ragStore: rag, withPaperRagLock: lock.withPaperRagLock }, { request: { paperId: '' } }),
+      /paperId is required/,
+    );
+    await assert.rejects(
+      () => clearPaperRagIndex({ store, ragStore: rag, withPaperRagLock: lock.withPaperRagLock }, { request: { paperId: 'unknown-paper' } }),
+      /Unknown paper id: unknown-paper/,
+    );
+  } finally {
+    rag.close();
+    store.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('library_delete_paper still removes RAG indexes for deleted papers', async () => {
+  const appPaths = createAppPaths();
+  const store = createLibraryStore(appPaths);
+  const rag = createRagStore({ ragDatabasePath: appPaths.ragDatabasePath });
+  try {
+    seedPaper(store, 'paper-del');
+    rag.indexDocument({
+      documentKey: 'paper-del',
+      title: 'To Delete',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-del',
+      embeddingModelKey: 'embedding-test',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'd-1', chunkIndex: 0, text: 'delete me', embedding: [1, 0, 0, 0] }],
+    });
+    const libraryCommands = createLibraryCommands({ appPaths, store, ragStore: rag });
+    await libraryCommands.library_delete_paper({ request: { paperId: 'paper-del' } });
+    assert.equal(store.getPaper('paper-del'), null);
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-del', sourceType: 'mineru-markdown' }), null);
   } finally {
     rag.close();
     store.close();
@@ -285,6 +479,13 @@ test('retrieval excludes stale paper indexes before ranking while preserving not
       documentKey: 'native-library:excluded', sourceType: 'pdf-text', chunkId: 'pdf-text-0',
     } });
     assert.equal(context.status, 'not-ready');
+    const directContext = rag.getChunkContext({
+      documentKey: 'native-library:excluded',
+      sourceType: 'pdf-text',
+      chunkId: 'pdf-text-0',
+      excludedDocumentKeys: ['excluded'],
+    });
+    assert.equal(directContext.status, 'not-ready');
   } finally {
     rag.close();
     store.close();

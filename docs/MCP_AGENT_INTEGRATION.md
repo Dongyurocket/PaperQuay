@@ -44,7 +44,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `list_note_folders` | 读取笔记文件夹树与版本 | 无 | `id`、`name`、`parentId`、`sortOrder`、`updatedAt`（写入前传给 `expectedUpdatedAt` / `expectedFolderVersions`） |
 | `preview_delete_papers` | 删除前预览（只读） | `paperIds`（必填）、`deleteFiles`、`deleteFilePaperIds` | 每篇 `updatedAt`、附件状态、将删除文件、共享文件、非受管路径；返回 `previewVersion` 供 `delete_papers` 使用 |
 
-已移出本地知识库（`ragEnabled: false`）的文献不会出现在 `search_knowledge_base` 结果中，`read_paper_content` 对其返回空。
+已移出本地知识库（`ragEnabled: false`）的文献不会出现在 `search_knowledge_base` 结果中，`read_paper_content` 对其返回空；其已有索引会被保留，重新启用 `ragEnabled: true` 后立即恢复检索。
 
 ### 只读：Zotero 本地库
 
@@ -74,7 +74,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 - `language` 为 BCP 47 标签（如 `en`、`zh-Hans`），无效时报错；传空串清除。`language` 表示文献语言，与翻译版 PDF 无关。
 - `citationKey` 须匹配 `^[A-Za-z0-9_:\-.]+$`；传空串清除。允许重复。
 - `authors`、`authorDetails`、`keywords`、`tags` 都是整体替换。
-- `ragEnabled` 为布尔值，控制文献是否参与 RAG 知识库检索；设为 `false` 会清除该文献已有的正文 RAG 分块与索引（保留 PDF、MinerU 缓存及笔记索引），设为 `true` 仅重新启用成员资格而不自动触发向量化。
+- `ragEnabled` 为布尔值，控制文献是否参与 RAG 知识库检索；设为 `false` 仅暂停参与检索并保留该文献已有的正文 RAG 分块与索引（同时保留 PDF、MinerU 缓存及笔记索引），重新设为 `true` 立即恢复已有索引的检索（若尚未建立索引则不会自动触发向量化）。
 
 ### 写入：笔记维护
 

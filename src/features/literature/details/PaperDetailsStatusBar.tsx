@@ -23,7 +23,7 @@ interface PaperDetailsStatusBarProps {
   onTranslatePaper?: (paper: LiteraturePaper) => void;
   onGenerateSummary?: (paper: LiteraturePaper) => void;
   onSetRagMembership?: (paper: LiteraturePaper, enabled: boolean) => void;
-  /** 移出本地知识库必须走统一的二次确认回调，禁止绕过删索引确认对话框。 */
+  /** 可选的自定义移出回调；未提供时直接调用 onSetRagMembership(paper, false)（移出保留索引，无需确认框）。 */
   onRequestExcludeRag?: (paper: LiteraturePaper) => void;
   onIndexPaperRag?: (paper: LiteraturePaper) => void;
   onGenerateTranslatedPdf?: (paper: LiteraturePaper) => void;
@@ -197,9 +197,14 @@ export default function PaperDetailsStatusBar({
           id: 'toggle-rag',
           label: l('移出知识库', 'Exclude from Knowledge Base'),
           icon: <Database className="h-4 w-4" />,
-          tone: 'danger',
-          disabled: !onRequestExcludeRag || ragBusy,
-          onSelect: () => onRequestExcludeRag?.(paper),
+          disabled: (!onRequestExcludeRag && !onSetRagMembership) || ragBusy,
+          onSelect: () => {
+            if (onRequestExcludeRag) {
+              onRequestExcludeRag(paper);
+            } else {
+              onSetRagMembership?.(paper, false);
+            }
+          },
         },
     ...(paper.ragEnabled === false || !onIndexPaperRag ? [] : [{
       id: 'build-rag-index',

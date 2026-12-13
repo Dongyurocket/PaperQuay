@@ -14,6 +14,7 @@ export type RagPaperAction =
   | 'rebuild'
   | 'exclude'
   | 'include'
+  | 'clear-index'
   | 'open-details'
   | 'parse-mineru';
 
@@ -55,7 +56,10 @@ export function ragStatusDescription(status: LiteraturePaperRagStatus, l: Locale
     pending: l('索引正在建立或尚未完成，完成后会自动刷新。', 'Indexing is queued or in progress; the status refreshes when it finishes.'),
     failed: l('最近一次索引失败，可查看原因后重试。', 'The last indexing attempt failed. Check the reason and retry.'),
     none: l('尚未建立索引；未解析的文献需要先运行 MinerU。', 'No index yet. Papers without parsed text need MinerU first.'),
-    excluded: l('该文献不参与本地知识库检索，但 PDF、解析结果和笔记都会保留。', 'This paper is excluded from local retrieval; its PDF, parsed text and notes are kept.'),
+    excluded: l(
+      '该文献不参与本地知识库检索；已有索引、PDF、解析结果和笔记都会保留，重新加入后立即恢复检索。',
+      'This paper is excluded from local knowledge base retrieval; its existing index, PDF, parsed text, and notes are kept, and re-including restores retrieval immediately.',
+    ),
   })[status];
 }
 

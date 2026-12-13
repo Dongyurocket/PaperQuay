@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent,
@@ -9,7 +10,7 @@ import {
 import { Database, GitBranch, Sparkles, Star, Tag, Trash2 } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { emitOpenGraphFocus } from '../../app/appEvents';
-import { listLibraryCitationKeys } from '../../services/library';
+import { clearLibraryPaperRagIndex, listLibraryCitationKeys } from '../../services/library';
 import type { LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
 import type { QaModelPreset, RagDocumentIndexStatus } from '../../types/reader';
 import type {
@@ -111,6 +112,8 @@ interface PaperContextMenuState {
   x: number;
   y: number;
 }
+
+const EMPTY_RAG_STATUS_ENTRIES: RagDocumentIndexStatus[] = [];
 
 export default function LiteratureLibraryView({
   onOpenPaper,
@@ -234,7 +237,6 @@ export default function LiteratureLibraryView({
     paperSelectionRef: selection.paperSelectionRef,
     resolveSelectedPapers: selection.resolveSelectedPapers,
     clearMultiSelection: selection.clearMultiSelection,
-    ragBadgeByDocumentKey,
   });
   const categoryActions = useCategoryActions({
     catalog,
@@ -276,6 +278,24 @@ export default function LiteratureLibraryView({
     setError,
     setSelectedPaperId,
   } = catalog;
+
+  const selectedPaperRagEntries = useMemo(() => {
+    if (!selectedPaper || !ragStatusEntriesByDocumentKey) {
+      return EMPTY_RAG_STATUS_ENTRIES;
+    }
+    const direct = ragStatusEntriesByDocumentKey[selectedPaper.id];
+    const legacy = ragStatusEntriesByDocumentKey[`native-library:${selectedPaper.id}`];
+    if (!direct?.length && !legacy?.length) {
+      return EMPTY_RAG_STATUS_ENTRIES;
+    }
+    if (!legacy?.length) {
+      return direct ?? EMPTY_RAG_STATUS_ENTRIES;
+    }
+    if (!direct?.length) {
+      return legacy;
+    }
+    return [...direct, ...legacy];
+  }, [ragStatusEntriesByDocumentKey, selectedPaper]);
 
   // citationKey 查重只需 id + key；不再为详情表单保留整库 LiteraturePaper 快照。
   useEffect(() => {
@@ -479,6 +499,38 @@ export default function LiteratureLibraryView({
     }
   };
 
+  const clearPaperRagIndexAfterConfirm = async (paper: LiteraturePaper) => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      setConfirmDialog(null);
+      return;
+    }
+
+    setBatchWorking(true);
+    setDialogBusy(true);
+    setError('');
+
+    try {
+      const result = await clearLibraryPaperRagIndex(paper.id);
+      await refreshAll();
+      setStatusMessage(
+        result.removed
+          ? l('已清除这篇文献的 RAG 索引。', 'Cleared RAG index for this paper.')
+          : l('这篇文献当前没有可清除的索引。', 'This paper has no RAG index to clear.'),
+      );
+      setConfirmDialog(null);
+    } catch (nextError) {
+      const message = nextError instanceof Error
+        ? nextError.message
+        : l('清除文献索引失败', 'Failed to clear paper RAG index');
+      setError(message);
+      setStatusMessage(message);
+    } finally {
+      setBatchWorking(false);
+      setDialogBusy(false);
+    }
+  };
+
   /** 行内角标与详情面板的共用动作入口。 */
   const handlePaperRagAction = useCallback((paper: LiteraturePaper, action: RagPaperAction) => {
     if (demoMode) {
@@ -491,7 +543,10 @@ export default function LiteratureLibraryView({
         void batch.applyRagMembership([paper.id], true);
         return;
       case 'exclude':
-        setConfirmDialog({ kind: 'exclude-rag-paper', paper });
+        void batch.applyRagMembership([paper.id], false);
+        return;
+      case 'clear-index':
+        setConfirmDialog({ kind: 'clear-paper-rag-index', paper });
         return;
       case 'open-details':
         setSelectedPaperId(paper.id);
@@ -652,11 +707,7 @@ export default function LiteratureLibraryView({
         ),
         onSelect: () => {
           setPaperContextMenu(null);
-          if (paper.ragEnabled === false) {
-            void batch.applyRagMembership([paper.id], true);
-            return;
-          }
-          setConfirmDialog({ kind: 'exclude-rag-paper', paper });
+          void batch.applyRagMembership([paper.id], paper.ragEnabled === false);
         },
       },
     ];
@@ -1014,7 +1065,7 @@ export default function LiteratureLibraryView({
                   ? ragBadgeByDocumentKey?.[selectedPaper.id] ?? 'none'
                   : 'none'
             }
-            ragStatusEntries={selectedPaper ? ragStatusEntriesByDocumentKey?.[selectedPaper.id] ?? [] : []}
+            ragStatusEntries={selectedPaperRagEntries}
             ragIndexAvailable={ragIndexAvailable}
             ragIndexing={Boolean(selectedPaper && ragIndexingDocumentKey === selectedPaper.id)}
             ragMembershipBusy={batchWorking}
@@ -1241,8 +1292,8 @@ export default function LiteratureLibraryView({
               ? l('移除翻译版 PDF', 'Remove Translated PDF')
               : confirmDialog?.kind === 'delete-papers'
                 ? l('批量删除文献', 'Delete Selected Papers')
-                : confirmDialog?.kind === 'exclude-rag-papers' || confirmDialog?.kind === 'exclude-rag-paper'
-                  ? l('移出本地知识库', 'Exclude from Local Knowledge Base')
+                : confirmDialog?.kind === 'clear-paper-rag-index'
+                  ? l('清除 RAG 索引', 'Clear RAG Index')
                   : confirmDialog?.kind === 'batch-rag-index'
                     ? l('批量建立 RAG 索引', 'Batch RAG Indexing')
                     : l('删除文献', 'Delete Paper')
@@ -1266,17 +1317,12 @@ export default function LiteratureLibraryView({
               : confirmDialog?.kind === 'remove-translated-pdf'
                 ? l(`移除“${confirmDialog.paper.title}”的翻译版 PDF（${confirmDialog.fileName}）？文献库中的副本文件会被删除，原始 PDF 不受影响。`, `Remove the translated PDF (${confirmDialog.fileName}) for "${confirmDialog.paper.title}"? The stored copy will be deleted. The original PDF is not affected.`,
                   )
-                : confirmDialog?.kind === 'exclude-rag-papers'
+                : confirmDialog?.kind === 'clear-paper-rag-index'
                   ? l(
-                    `移出选中的 ${confirmDialog.paperIds.length} 篇，其中 ${confirmDialog.indexedCount} 篇已有索引。将删除这些索引；PDF、解析结果和笔记保留；之后需要重新建立索引才能再被检索。`,
-                    `Exclude the selected ${confirmDialog.paperIds.length} papers, ${confirmDialog.indexedCount} of which already have an index. Those indexes will be deleted. PDFs, parsed content, and notes stay. Index them again before they can be retrieved.`,
+                    `永久清除“${confirmDialog.paper.title}”的本地 RAG 索引以释放存储空间？PDF 附件、MinerU 解析缓存、笔记以及是否参与知识库的设置都会保留；之后可随时重新建立索引。`,
+                    `Permanently clear the local RAG index for "${confirmDialog.paper.title}" to free storage space? Its PDF, MinerU cache, notes, and knowledge base membership setting are kept; you can rebuild the index anytime.`,
                   )
-                  : confirmDialog?.kind === 'exclude-rag-paper'
-                    ? l(
-                      '将删除该文献已建立的索引；PDF、解析结果和笔记保留；之后需要重新建立索引才能再被检索。',
-                      'This deletes the paper’s existing index. The PDF, parsed content, and notes stay. It must be indexed again before it can be retrieved.',
-                    )
-                    : confirmDialog?.kind === 'batch-rag-index'
+                  : confirmDialog?.kind === 'batch-rag-index'
                       ? confirmDialog.mode === 'parse-updated'
                         ? l(
                           `已本地核对 ${confirmDialog.selection.parseUpdated?.checkedReady ?? confirmDialog.selection.candidateIds.length} 篇已就绪文献，发现 ${confirmDialog.selection.candidateIds.length} 篇受解析修复/清洗更新影响（含 PDF.js 修复 ${confirmDialog.selection.parseUpdated?.pdfjsRepairedCount ?? 0} 篇、手工编辑 ${confirmDialog.selection.parseUpdated?.parseEditedCount ?? 0} 篇）。确认后将仅对这 ${confirmDialog.selection.candidateIds.length} 篇调用 Embedding 服务刷新索引。`,
@@ -1291,8 +1337,8 @@ export default function LiteratureLibraryView({
         confirmLabel={
           confirmDialog?.kind === 'batch-rag-index'
             ? l('开始索引', 'Start indexing')
-            : confirmDialog?.kind === 'exclude-rag-papers' || confirmDialog?.kind === 'exclude-rag-paper'
-              ? l('移出', 'Exclude')
+            : confirmDialog?.kind === 'clear-paper-rag-index'
+              ? l('清除索引', 'Clear index')
               : confirmDialog?.kind === 'remove-translated-pdf'
                 ? l('移除', 'Remove')
                 : l('删除', 'Delete')
@@ -1325,13 +1371,8 @@ export default function LiteratureLibraryView({
             return;
           }
 
-          if (confirmDialog.kind === 'exclude-rag-papers') {
-            void batch.applyRagMembership(confirmDialog.paperIds, false);
-            return;
-          }
-
-          if (confirmDialog.kind === 'exclude-rag-paper') {
-            void batch.applyRagMembership([confirmDialog.paper.id], false);
+          if (confirmDialog.kind === 'clear-paper-rag-index') {
+            void clearPaperRagIndexAfterConfirm(confirmDialog.paper);
             return;
           }
 

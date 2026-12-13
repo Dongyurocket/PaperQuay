@@ -252,8 +252,10 @@ class PaperQuayKnowledgeService {
   // ---- RAG Domain ----
   getKnowledgeBaseStats() { return ragDomain.getKnowledgeBaseStats(this); }
   resolveEmbeddingConfig() { return ragDomain.resolveEmbeddingConfig(this); }
-  /** @param {any} ragDb @param {string} modelKey */
-  pickVectorDimension(ragDb, modelKey) { return ragDomain.pickVectorDimension(ragDb, modelKey); }
+  /** @param {any} ragDb @param {string} modelKey @param {Set<string> | string[] | null} [excludedPaperIds] */
+  pickVectorDimension(ragDb, modelKey, excludedPaperIds) {
+    return ragDomain.pickVectorDimension(ragDb, modelKey, excludedPaperIds);
+  }
   /** @param {any} ragDb @param {any} options */
   retrieveVectorChunks(ragDb, options) { return ragDomain.retrieveVectorChunks(ragDb, options); }
   /** @param {string} queryText @param {Record<string, any>} config */
