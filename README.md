@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6.7-2563eb?style=flat-square" alt="Version v0.6.7">
+  <img src="https://img.shields.io/badge/version-v0.6.8-2563eb?style=flat-square" alt="Version v0.6.8">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,6 +57,7 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
+- **v0.6.8**：根治 **全新打开全局/多连通分量知识图谱时的 45° 斜线塌缩、历史 `v2` 缓存污染、增量重合坐标共线与切换视角时的陈旧快照冻结问题**。新增按连通分量（`>= 4` 节点）+ 全局联合判定的 `isDegenerateGraphTopologyLayout` 与确定性 2D 螺旋兜底 `buildDeterministic2DFallbackPositions`，消除孤立节点排布拉高全局纵横比导致主分量 45° 退化漏检的盲区；无头布局（`graphLayoutHeadless.ts`）在 `packDisconnectedComponents` 之前做退化拦截与去坐标随机重试，并对重合/退化非零输入做黄金角防重叠抖动；位置缓存升级至 `paperquay-graph-positions-v3` 并自动清理 `v1`/`v2` 历史投毒缓存，全量与增量布局统一触发退化自愈；`KnowledgeGraphWorkspace` 补齐 `loadRequestKey` 陈旧快照守卫、将边类型与语义阈值纳入 `graphScopeKey` 并在视角/边类型/阈值变化时触发重排，补齐增量新节点占格防碰撞与 `ResizeObserver` 挂起布局排空。
 - **v0.6.7**：完成 **文库质量分档与智能视图、MCP 44 工具批量治理与谱系图谱、机构视角知识图谱、Markdown 表格稳健粘贴及 QA 验真锚点直转笔记**。文献新增 `tier`（`T1`/`T2`/`T3`/`ref`/`archive`）、多标签 `AND`/`OR`/`NOT` 组合筛选与 SQLite 持久化「智能视图」（`saved_views`），阅读器可将任意智能视图选作动态 RAG 范围；分类新增 `default_rag_enabled` 默认策略与递归后代的无损批量知识库开关；完成 `normalizePaperYear`、中文主标题镜像去重及 `noteStore` 规范化 `paperId` 自动迁移；笔记编辑器升级多行 Markdown 表格解析与粘贴拦截（`markdownPaste.ts`）；补齐 `authors.ror_id` / `author_aliases`、OpenAlex 逐作者单位合并与共享 `authorIdentity.cjs`，知识图谱上线「机构视角」与 `graph` 外部写热刷新；MCP 扩充至 **44 工具（27 只读 / 17 写入）** 与 **7 个内置 Prompts**，新增 `set_papers_rag_enabled`、`batch_update_papers`、`get_library_graph_summary`、`list_graph_relations`、`manage_graph_relation`、`paperquay_lineage_graph`，增强 `search_papers`（上限 200 / 多标签 / `tier` / `missingFields`）与 `create_note`（验真 `anchors[]`、`fromQaSessionId` 直转）/`list_qa_sessions`（`undistilledOnly`），同步升级 3 个配套 Skills 与 3 份参考包。
 - **v0.6.6**：将 **「移出知识库」改为无损暂停并保留已有 RAG 索引，重新「加入知识库」即恢复检索，同时新增详情页手动「清除索引」入口**。桌面端 `library_set_rag_membership` 与 MCP `update_paper(ragEnabled: false)` 均不再物理删除 `rag_chunks`/`rag_indexes`/`rag_document_vectors`（同时停用启动清索引对账，保留 `paperId` 写锁拦截与删文时的索引清理）；全链路补齐排除文献过滤（桌面知识图谱语义边、图谱与侧栏工具箱向量模型选择、MCP `get_library_overview` 统计与 `pickVectorDimension`、`get_paper_brief` 排除态与保留索引元数据、`get_paper_outline` 的 RAG 回退及 `getChunkContext`）；前端单篇/批量移出与加入知识库改为直接切换无确认弹窗，详情页「本地知识库」面板在存在已存索引时提供带危险确认弹窗的「清除索引」按钮（接入 `library_clear_paper_rag_index`）。
 - **v0.6.5**：修复 **MCP `update_paper` 缺少 `ragEnabled`、笔记摘录块标签污染与块头选区边界、知识图谱切换主题社区退化为 45° 斜线，以及 v0.6.4 笔记 Vault 同步 `pathPolicy` 升级授权死锁**。MCP `update_paper` 开放布尔字段 `ragEnabled`（事务原子持久化、保留 `savePaper` 防覆盖不变式、`false` 时清理文献 RAG 索引并保留笔记与原件）；`noteStore` 改为基于 `contentJson` 的结构化标签提取并跳过 `noteAnchorBlock`/`codeBlock`/行内 `code`，解除历史快照标签（如 `#4`）删后复活锁死；加固 `[data-pq-selection-ignore="true"] *` 选区隔离、消除擦碰相邻块浮动块头误计 `blockId` 并补齐摘录/预览卡元信息头 `select-none`；无头 Cytoscape 显式传 `layout: { name: 'preset' }` 根除初始坐标归零与 45° 共线塌缩，为社区/分面/视角切换补全全量重排 + `fit` 与退化缓存自愈；统一 `NOTE_VAULT_UNAUTHORIZED` 稳定错误码、将 `notesVaultDir` 按 `.paperquay-vault.json` 纳入 `path_authorization_status`，并在笔记页自动拉起目录授权续跑、设置页「通用 → 笔记与 Vault」补齐目录展示、更换、解绑与授权告警条。

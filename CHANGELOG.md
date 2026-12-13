@@ -4,6 +4,37 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.8] - 2026-12-13
+
+本版本根治 **全新打开全局 / 多连通分量知识图谱时仍出现 45° 斜线塌缩、历史 `v2` 缓存投毒、增量重合非零坐标共线，以及切换视角/边类型时的陈旧快照冻结与漏重排问题**。
+
+### 修复与改进
+
+- **多连通分量退化检测盲区与确定性 2D 兜底（`graphLayoutMessages.ts`）**：
+  - 新增 `isDegenerateGraphTopologyLayout(positions, edges)`，在全局坐标协方差判定之外，对每个 `>= 4` 节点的连通分量独立执行共线检测；消除孤立节点被 `packDisconnectedComponents` 围排后将全局纵横比拉高（如 `0.027 → 0.8387`）而掩盖主分量 45° 退化的盲区。
+  - 新增 `buildDeterministic2DFallbackPositions(nodes, edges, options)` 作为随机重试仍退化时的确定性 2D 螺旋兜底；`resolveGraphUpdateLayoutStrategy` 新增 `previousPositionsDegenerate` 入参，发现内存态布局已退化时强制切回全量重排而非增量松弛。
+- **无头布局防共线与排布前退化拦截（`graphLayoutHeadless.ts`）**：
+  - `buildHeadlessGraphElements` 升级初始坐标净化：除 `(0, 0)` 外，同步丢弃退化/共线的有限非零输入，并对落入同一坐标桶的重合非零节点施加黄金角偏移（`14 * Math.sqrt(count)`），避免 `fcose`（`randomize: false`）触发 `layout-base` 的 `IGeometry.calcSeparationAmount`（`slope = 1.0`）精确锁死在 `y === x` 斜线。
+  - `runHeadlessGraphLayout` 将 `isDegenerateGraphTopologyLayout` 校验提前至 `packDisconnectedComponents` 之前；命中退化时剥离初始坐标并以 `randomize: true` + 全量预算重试一次，仍退化则回落至 `buildDeterministic2DFallbackPositions` 再分块排布；保持显式 `layout: { name: 'preset' }`。
+- **位置缓存升级至 `v3` 并自动清除历史 `v2` 投毒（`graphLayout.ts`）**：
+  - `GRAPH_POSITIONS_STORAGE_KEY` 升级为 `paperquay-graph-positions-v3`，新增 `LEGACY_GRAPH_POSITIONS_V2_STORAGE_KEY` 并在 `cleanupLegacyGraphPositions()` 中一并清理 `v1` 与 `v2` 历史缓存，防止早期版本落盘的多分量 45° 缓存跨版本残留。
+  - `readStoredGraphPositions`、`applyStoredPositions`、`persistGraphPositions` 与 `runGraphLayout` 统一改用带边拓扑的 `isDegenerateGraphTopologyLayout`，且 `runGraphLayout` 不再仅限 `incremental: true` 才执行退化重试与兜底。
+- **视角/边类型切换陈旧快照守卫与布局触发补齐（`KnowledgeGraphWorkspace.tsx`）**：
+  - 引入 `loadRequestKey` 与 `{ requestKey, snapshot }` 绑定守卫，杜绝切换视角（如 `note → reference`、`paper → semantic`、`global ↔ local`）时先用旧快照按新过滤规则跑出伪 0 边网格并提前吞掉重排触发。
+  - 将 `activeEdgeTypes`、`facets.minSimilarity`、`debouncedEmbeddingNeighbors` 与 `preferences.embeddingBridge` 纳入 `graphScopeKey`，并将重排触发条件扩展为 `nodesChanged || layoutModeChanged || scopeChanged`，修复切换边类型（如 `共同作者`）或语义阈值后不重排的问题。
+  - 传入 `previousPositionsDegenerate` 到布局策略决策，为增量新节点增加占格防碰撞分散，并在 `ResizeObserver` 中排空挂载期 `0×0` 容器积压的 `pendingLayoutRef`。
+- **回归测试补强**：
+  - 扩充 `tests/graphLayout.test.ts`、`tests/graphLayoutDegenerate.test.ts` 与 `tests/batch5GraphAndLibraryE4E5E7.test.ts`，覆盖多连通分量退化检测、重合非零坐标防 45° 塌缩、`v2 → v3` 缓存清理、陈旧快照守卫与视角/边类型切换重排（50 项图谱专项单测全通过）。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `checkJs` + Vite 构建）：通过。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；44 工具、4 Resources、7 Prompts 与 `v0.6.8` 文档/打包一致）与 `node --test tests/skillsContract.test.mjs`（4/4 通过）：通过。
+- `npm test`：2,329 项（2,317 通过、0 失败、12 项 opt-in 跳过）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`：通过。
+- 隔离副本桌面实测（215 篇文献文库副本 + 注入历史 `v2` 45° 投毒缓存）：自动清除 `paperquay-graph-positions-v2` 并生成正常 2D `v3` 全局图谱，`paper → institution → note → reference → semantic → paper` 及「共同作者」切换全部正常展开（0 控制台错误、0 未捕获异常）。
+
 ## [0.6.7] - 2026-12-13
 
 本版本完成 **文库质量分档与治理、MCP 44 工具批量写与谱系图谱升级、机构视角知识图谱与热刷新、Markdown 表格稳健粘贴及 QA 验真锚点直转笔记**（完整四阶段方案见 `docs/plans/2026-12-13-library-governance-mcp-graph-and-skills-iteration-plan.md`）。
