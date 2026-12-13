@@ -30,6 +30,7 @@ const FIELD_LABEL_EN: Record<PaperMetadataDifference['key'], string> = {
   authorDetails: 'Author details',
   language: 'Paper language',
   citationKey: 'Citation key',
+  tier: 'Tier',
   userNote: 'User note',
   aiSummary: 'AI overview',
   citation: 'Citation',

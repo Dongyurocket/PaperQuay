@@ -1,4 +1,4 @@
-export type KnowledgeGraphNodeType = 'paper' | 'note' | 'tag' | 'category' | 'reference';
+export type KnowledgeGraphNodeType = 'paper' | 'note' | 'tag' | 'category' | 'reference' | 'institution';
 
 export type KnowledgeGraphEdgeType =
   | 'paper_tag'
@@ -10,6 +10,8 @@ export type KnowledgeGraphEdgeType =
   | 'paper_cites_paper'
   | 'paper_reference'
   | 'co_author'
+  | 'co_author_institution'
+  | 'cites_institution'
   | 'custom_relation';
 
 export type KnowledgeGraphRagStatus = 'ready' | 'stale' | 'pending' | 'failed' | 'none' | 'excluded';
@@ -34,6 +36,15 @@ export interface GraphNoteHealthSummary {
   untitled: number;
   untagged: number;
   stale: number;
+}
+
+export interface GraphInstitutionCoverage {
+  papersWithAffiliation: number;
+  papersWithRor: number;
+  papersWithGroupTag: number;
+  papersCovered: number;
+  totalPapers: number;
+  institutionCount: number;
 }
 
 export interface KnowledgeGraphEdgeExplanation {
@@ -79,6 +90,12 @@ export interface KnowledgeGraphNode {
   clusterKey?: string;
   /** 笔记健康度问题（主图谱笔记视角体检）。 */
   healthIssues?: GraphNoteHealthIssue[];
+  /** 机构 / 课题组节点字段（perspective === 'institution'）。 */
+  rorId?: string;
+  institutionKind?: 'ror' | 'affiliation' | 'group';
+  paperCount?: number;
+  authorCount?: number;
+  paperIds?: string[];
   updatedAt?: number;
   folderId?: string | null;
   degree?: number;
@@ -104,6 +121,12 @@ export interface KnowledgeGraphEdge {
   /** 语义边可解释性依据（共同标签/共同引文/代表主题词）。 */
   explanation?: KnowledgeGraphEdgeExplanation;
   createdAt?: number;
+  /** 机构 / 课题组节点字段（perspective === 'institution'）。 */
+  rorId?: string;
+  institutionKind?: 'ror' | 'affiliation' | 'group';
+  paperCount?: number;
+  authorCount?: number;
+  paperIds?: string[];
   updatedAt?: number;
 }
 
@@ -143,11 +166,14 @@ export interface KnowledgeGraphSnapshot {
     returnedEdges?: number;
     communities?: GraphCommunitySummary[];
     noteHealth?: GraphNoteHealthSummary;
+    institutionCoverage?: GraphInstitutionCoverage;
     graphQuality?: GraphQuality;
   };
 }
 
 export interface KnowledgeGraphRequest {
+  /** 图谱视角；传入 'institution' 时返回机构 / 课题组聚合图。 */
+  perspective?: 'institution' | string;
   includePapers?: boolean;
   includeNotes?: boolean;
   includeTags?: boolean;
@@ -189,6 +215,12 @@ export interface KnowledgeGraphRelation {
   confidence?: number;
   weight?: number;
   createdAt?: number;
+  /** 机构 / 课题组节点字段（perspective === 'institution'）。 */
+  rorId?: string;
+  institutionKind?: 'ror' | 'affiliation' | 'group';
+  paperCount?: number;
+  authorCount?: number;
+  paperIds?: string[];
   updatedAt?: number;
 }
 

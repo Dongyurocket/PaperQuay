@@ -196,8 +196,12 @@ async function paperquaySyncFromZotero(service, {
   collectionKey = '',
   targetCategoryId = '',
   createCollectionCategory = true,
+  ragEnabled,
   allowWhileAppRunning = false,
 } = {}) {
+  if (ragEnabled !== undefined && typeof ragEnabled !== 'boolean') {
+    throw new Error('ragEnabled must be a boolean when provided');
+  }
   const guard = service.assertWritable(allowWhileAppRunning);
   const targetKeys = Array.isArray(itemKeys) ? itemKeys.map(cleanString).filter(Boolean) : [];
   const targetCollection = cleanString(collectionKey);
@@ -318,6 +322,9 @@ async function paperquaySyncFromZotero(service, {
         && (category.parentId ?? null) === (parentId ?? null)
         && category.name.trim().toLowerCase() === entry.name.trim().toLowerCase()
       ));
+      const parentCategory = parentId
+        ? snapshot.categories.find((/** @type {any} */ item) => item.id === parentId) ?? null
+        : null;
       const category = existing ?? store.saveCategory({
         id: id('cat'),
         name: entry.name,
@@ -325,6 +332,7 @@ async function paperquaySyncFromZotero(service, {
         sortOrder: snapshot.categories.filter((/** @type {any} */ item) => (item.parentId ?? null) === (parentId ?? null)).length,
         isSystem: false,
         systemKey: null,
+        defaultRagEnabled: parentCategory ? parentCategory.defaultRagEnabled !== false : true,
         createdAt: now(),
         updatedAt: now(),
       });
@@ -467,7 +475,25 @@ async function paperquaySyncFromZotero(service, {
         },
       });
 
-      store.savePaper(paper);
+      const categoriesById = new Map(snapshot.categories.map((/** @type {any} */ item) => [item.id, item]));
+      const assignedCategories = categoryIds
+        .map((catId) => categoriesById.get(catId))
+        .filter((/** @type {any} */ cat) => Boolean(cat) && !cat.isSystem);
+      const initialRagEnabled = typeof ragEnabled === 'boolean'
+        ? ragEnabled
+        : assignedCategories.length > 0 && assignedCategories.every((/** @type {any} */ cat) => cat.defaultRagEnabled === false)
+          ? false
+          : true;
+
+      if (typeof store.saveImportedPaper === 'function') {
+        store.saveImportedPaper(paper, { ragEnabled: initialRagEnabled });
+      } else {
+        store.savePaper(paper);
+        if (!initialRagEnabled && typeof store.setPapersRagEnabled === 'function') {
+          store.setPapersRagEnabled([paper.id], false);
+        }
+        paper.ragEnabled = initialRagEnabled;
+      }
       papers.push(paper);
       importedPapers.push({
         id: paper.id,
@@ -476,6 +502,7 @@ async function paperquaySyncFromZotero(service, {
         doi: paper.doi,
         zoteroItemKey: item.itemKey,
         categoryId: categoryIds[0] ?? null,
+        ragEnabled: initialRagEnabled,
         updatedAt: paper.updatedAt,
       });
     } catch (err) {

@@ -357,7 +357,7 @@ test('desktop and MCP metadata update allowlists share one field definition', ()
   assert.deepEqual(UPDATABLE_PAPER_FIELDS, [
     'title', 'titleZh', 'year', 'publication', 'doi', 'url', 'abstractText', 'itemType',
     'publisher', 'institution', 'reportNumber', 'volume', 'issue', 'pages', 'isbn', 'issn',
-    'language', 'citationKey', 'authorDetails', 'userNote', 'aiSummary', 'citation',
+    'language', 'citationKey', 'tier', 'authorDetails', 'userNote', 'aiSummary', 'citation',
   ]);
 });
 

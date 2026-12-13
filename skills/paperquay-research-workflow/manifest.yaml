@@ -30,3 +30,8 @@ routes:
     trigger: 证据包整理或侧边栏 QA 交接
     tools: [search_knowledge_base, read_paper_content, list_qa_sessions, get_qa_session, get_paper_details, export_citations]
     prompt: paperquay_prepare_evidence_packet
+  lineage-graph:
+    reference: references/lineage-graph-workflow.md
+    trigger: 课题组谱系、引文枢纽挖掘、作者变体审计或自定义图谱边建图
+    tools: [get_library_graph_summary, list_graph_relations, manage_graph_relation, get_paper_graph_neighbors, batch_update_papers, search_notes, create_note, update_note]
+    prompt: paperquay_lineage_graph

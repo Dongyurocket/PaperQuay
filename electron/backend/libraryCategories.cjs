@@ -63,6 +63,12 @@ function createLibraryCategoryCommands({ store }) {
       if (parentId) {
         assertCategoryParentAllowed(categories, categoryId, parentId);
       }
+      const parentCategory = parentId ? categories.find((item) => item.id === parentId) : null;
+      const defaultRagEnabled = typeof request?.defaultRagEnabled === 'boolean'
+        ? request.defaultRagEnabled
+        : parentCategory
+          ? parentCategory.defaultRagEnabled !== false
+          : true;
       const category = {
         id: categoryId,
         name,
@@ -70,6 +76,7 @@ function createLibraryCategoryCommands({ store }) {
         sortOrder: categories.filter((item) => (item.parentId ?? null) === parentId && !item.isSystem).length,
         isSystem: false,
         systemKey: null,
+        defaultRagEnabled,
         createdAt: now(),
         updatedAt: now(),
         paperCount: 0,
@@ -93,6 +100,9 @@ function createLibraryCategoryCommands({ store }) {
         category.parentId = nextParentId;
       }
       if (request.sortOrder != null) category.sortOrder = request.sortOrder;
+      if (typeof request.defaultRagEnabled === 'boolean') {
+        category.defaultRagEnabled = request.defaultRagEnabled;
+      }
       category.updatedAt = now();
 
       store.saveCategory(category);
@@ -172,6 +182,60 @@ function createLibraryCategoryCommands({ store }) {
       paper.updatedAt = now();
       store.savePaper(paper);
       return paper;
+    },
+
+    async library_list_saved_views() {
+      return store.listSavedViews();
+    },
+
+    async library_create_saved_view({ request }) {
+      const name = cleanString(request?.name);
+      if (!name) throw new Error('Saved view name cannot be empty');
+      const timestamp = now();
+      return store.saveSavedView({
+        id: cleanString(request?.id) || id('view'),
+        name,
+        filterJson: typeof request?.filterJson === 'string'
+          ? request.filterJson
+          : JSON.stringify(request?.filters ?? {}),
+        sortBy: cleanString(request?.sortBy) || null,
+        sortDirection: request?.sortDirection === 'asc' || request?.sortDirection === 'desc' ? request.sortDirection : null,
+        pinned: Boolean(request?.pinned),
+        sortOrder: request?.sortOrder,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
+    },
+
+    async library_update_saved_view({ request }) {
+      const viewId = cleanString(request?.id);
+      if (!viewId) throw new Error('Saved view id is required');
+      const existing = store.getSavedView(viewId);
+      if (!existing) throw new Error(`Saved view does not exist: ${viewId}`);
+      const nextName = request?.name !== undefined ? cleanString(request.name) : existing.name;
+      if (!nextName) throw new Error('Saved view name cannot be empty');
+      const nextFilterJson = request?.filterJson !== undefined
+        ? String(request.filterJson)
+        : request?.filters !== undefined
+          ? JSON.stringify(request.filters ?? {})
+          : existing.filterJson;
+      return store.saveSavedView({
+        ...existing,
+        name: nextName,
+        filterJson: nextFilterJson,
+        sortBy: request?.sortBy !== undefined ? (cleanString(request.sortBy) || null) : existing.sortBy,
+        sortDirection: request?.sortDirection !== undefined
+          ? (request.sortDirection === 'asc' || request.sortDirection === 'desc' ? request.sortDirection : null)
+          : existing.sortDirection,
+        pinned: request?.pinned !== undefined ? Boolean(request.pinned) : existing.pinned,
+        sortOrder: request?.sortOrder !== undefined ? request.sortOrder : existing.sortOrder,
+      });
+    },
+
+    async library_delete_saved_view({ viewId }) {
+      const idValue = cleanString(viewId);
+      if (!idValue) throw new Error('Saved view id is required');
+      return { deleted: store.deleteSavedView(idValue) };
     },
   };
 

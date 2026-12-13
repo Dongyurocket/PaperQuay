@@ -2,7 +2,10 @@
 
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { buildEmbeddingModelKey } = require('../../../src/shared/embeddingConfig.cjs');
+const { resolveAuthorIdentity } = require('../../../src/shared/authorIdentity.cjs');
 const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { listGraphRelations, manageGraphRelation } = require('./graphRelations.cjs');
+const { getLibraryGraphSummary, loadAuthorAliasMap } = require('./graphSummary.cjs');
 
 /** @returns {any} */
 function loadKnowledgeGraphCommands() {
@@ -213,9 +216,15 @@ function getPaperGraphNeighbors(service, {
 
     /** @type {Map<string, string[]>} */
     const authorsByPaper = new Map();
-    if (getTableColumns(db, 'authors').size > 0) {
+    /** @type {Map<string, Array<Record<string, any>>>} */
+    const authorDetailsByPaper = new Map();
+    const authorCols = getTableColumns(db, 'authors');
+    if (authorCols.size > 0) {
+      const orcidSelect = authorCols.has('orcid') ? ', orcid' : '';
+      const rorSelect = authorCols.has('ror_id') ? ', ror_id AS rorId' : '';
+      const affiliationSelect = authorCols.has('affiliation') ? ', affiliation' : '';
       const authorRows = db.prepare(`
-        SELECT paper_id AS paperId, name
+        SELECT paper_id AS paperId, name${orcidSelect}${rorSelect}${affiliationSelect}
         FROM authors
         ORDER BY paper_id, sort_order
       `).all();
@@ -225,8 +234,18 @@ function getPaperGraphNeighbors(service, {
         const list = authorsByPaper.get(row.paperId) ?? [];
         list.push(name);
         authorsByPaper.set(row.paperId, list);
+
+        const detailList = authorDetailsByPaper.get(row.paperId) ?? [];
+        detailList.push({
+          name,
+          orcid: row.orcid || null,
+          rorId: row.rorId || null,
+          affiliation: row.affiliation || null,
+        });
+        authorDetailsByPaper.set(row.paperId, detailList);
       }
     }
+    const aliasMap = loadAuthorAliasMap(db);
 
     const papersList = paperRows.map((/** @type {any} */ row) => ({
       id: row.id,
@@ -236,6 +255,7 @@ function getPaperGraphNeighbors(service, {
       publication: cleanString(row.publication) || null,
       ragEnabled: row.ragEnabled === undefined || row.ragEnabled === null ? true : Number(row.ragEnabled) !== 0,
       authors: authorsByPaper.get(row.id) ?? [],
+      authorDetails: authorDetailsByPaper.get(row.id) ?? [],
     }));
     for (const paper of papersList) {
       paperById.set(paper.id, paper);
@@ -314,20 +334,32 @@ function getPaperGraphNeighbors(service, {
     }
 
     if (includeCoAuthors) {
-      /** @param {unknown} value */
-      const normalizeAuthor = (value) =>
-        cleanString(value).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-      const targetAuthors = new Set(targetPaper.authors.map(normalizeAuthor).filter(Boolean));
+      /** @type {Map<string, string>} */
+      const targetAuthors = new Map();
+      for (const detail of targetPaper.authorDetails ?? []) {
+        const identity = resolveAuthorIdentity(detail, aliasMap);
+        if (identity.key && identity.key.length >= 2) {
+          targetAuthors.set(identity.key, identity.displayName || detail.name);
+        }
+      }
       if (targetAuthors.size > 0) {
         /** @type {Array<Record<string, any>>} */
         const matches = [];
         for (const other of papersList) {
           if (other.id === targetPaper.id) continue;
-          const shared = other.authors.filter((/** @type {string} */ name) => targetAuthors.has(normalizeAuthor(name)));
+          /** @type {string[]} */
+          const shared = [];
+          const seenKeys = new Set();
+          for (const detail of other.authorDetails ?? []) {
+            const identity = resolveAuthorIdentity(detail, aliasMap);
+            if (!identity.key || !targetAuthors.has(identity.key) || seenKeys.has(identity.key)) continue;
+            seenKeys.add(identity.key);
+            shared.push(targetAuthors.get(identity.key) || identity.displayName || detail.name);
+          }
           if (shared.length > 0) {
             matches.push({
               ...summarizePaper(other),
-              sharedAuthors: [...new Set(shared)],
+              sharedAuthors: shared,
             });
           }
         }
@@ -521,6 +553,9 @@ function getPaperGraphNeighbors(service, {
 }
 
 module.exports = {
+  getLibraryGraphSummary,
   getPaperGraphNeighbors,
+  listGraphRelations,
   listPaperReferences,
+  manageGraphRelation,
 };

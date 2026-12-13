@@ -58,6 +58,15 @@ const LIBRARY_COMMAND_NAMES = [
   'library_fetch_paper_references',
   'library_fetch_all_references',
   'lookup_literature_metadata',
+  'library_backfill_author_affiliations',
+  'library_list_author_aliases',
+  'library_upsert_author_alias',
+  'library_delete_author_alias',
+  'library_find_author_variant_candidates',
+  'library_list_saved_views',
+  'library_create_saved_view',
+  'library_update_saved_view',
+  'library_delete_saved_view',
 ];
 
 test('ragStore is a thin facade over schema/indexing/retrieval/runs layers', () => {

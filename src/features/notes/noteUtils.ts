@@ -2,7 +2,8 @@ import type { JSONContent } from '@tiptap/core';
 import type { Note, NoteAnchor, NoteFolder, NoteType } from '../../types/notes';
 import type { SelectedExcerpt } from '../../types/reader';
 import { pickDocumentLocaleText } from '../../i18n/documentLocale.ts';
-import { collectText, normalizeAnchorPageLabel, noteContentToTiptap } from './notesTiptap.ts';
+import { noteAnchorBlockFromAnchor as sharedNoteAnchorBlockFromAnchor } from '../../shared/noteAnchorBlocks.cjs';
+import { collectText, noteContentToTiptap } from './notesTiptap.ts';
 
 /** notes_list 单次最多返回的条数（主进程侧同样的上限）。 */
 export const NOTE_LIST_PAGE_SIZE = 5000;
@@ -244,29 +245,7 @@ export function createNoteAnchorFromSelection(
 }
 
 export function noteAnchorBlockFromAnchor(anchor: NoteAnchor): JSONContent {
-  const label =
-    /\bP\s*\d+(?:\s*[–-]\s*P?\s*\d+|\s*·\s*\d+\s*(?:块|blocks?))/iu.test(anchor.label)
-      ? normalizeAnchorPageLabel(anchor.label)
-      : anchor.pdfLocation?.pageNumber
-      ? `P${anchor.pdfLocation.pageNumber}`
-      : typeof anchor.pageIndex === 'number'
-        ? `P${anchor.pageIndex + 1}`
-        : '定位';
-  const sourceTitle = anchor.sourceTitle?.replace(/\s+/g, ' ').trim() || '文献';
-
-  return {
-    type: 'noteAnchorBlock',
-    attrs: {
-      anchorId: anchor.id,
-      label,
-      sourceLabel: anchor.source === 'blocks' ? '正文摘录' : '摘录',
-      sourceTitle,
-      excerpt: anchor.excerpt,
-      aiEnhanced: anchor.aiEnhanced === true,
-      ...(anchor.blockIds ? { blockIds: [...anchor.blockIds] } : {}),
-      ...(anchor.pageEndIndex !== undefined ? { pageEndIndex: anchor.pageEndIndex } : {}),
-    },
-  };
+  return sharedNoteAnchorBlockFromAnchor(anchor) as JSONContent;
 }
 
 export function isAiEnhancedAnchor(anchor: Pick<NoteAnchor, 'aiEnhanced'> | null | undefined): boolean {

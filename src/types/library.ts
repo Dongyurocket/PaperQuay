@@ -21,6 +21,7 @@ export interface LiteratureAuthor {
   givenName: string | null;
   familyName: string | null;
   affiliation?: string | null;
+  rorId?: string | null;
   orcid?: string | null;
   sortOrder: number;
 }
@@ -31,7 +32,69 @@ export interface LiteratureAuthorInput {
   givenName?: string | null;
   familyName?: string | null;
   affiliation?: string | null;
+  rorId?: string | null;
   orcid?: string | null;
+}
+
+export interface AuthorAlias {
+  aliasKey: string;
+  canonicalKey: string;
+  canonicalName: string;
+  canonicalOrcid: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UpsertAuthorAliasRequest {
+  aliasKey?: string;
+  aliasName?: string;
+  canonicalKey?: string;
+  canonicalName: string;
+  canonicalOrcid?: string | null;
+}
+
+export interface AuthorVariantCandidateGroup {
+  surname: string;
+  canonicalSuggestion: {
+    canonicalKey: string;
+    canonicalName: string;
+    canonicalOrcid: string | null;
+  };
+  confidence: 'high' | 'medium' | 'low';
+  highAmbiguitySurname: boolean;
+  sharedCoAuthorCount: number;
+  sharedInstitutionCount: number;
+  totalPaperCount: number;
+  variants: Array<{
+    key: string;
+    nameKey: string;
+    name: string;
+    orcid: string | null;
+    paperCount: number;
+    samplePaperIds: string[];
+    affiliations: string[];
+  }>;
+  warning?: string;
+}
+
+export interface BackfillAuthorAffiliationsResult {
+  total: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  updatedPaperIds: string[];
+}
+
+export interface LibraryAffiliationProgress {
+  status: 'running' | 'done' | 'error';
+  current: number;
+  total: number;
+  paperId?: string;
+  title?: string;
+  updated: number;
+  skipped: number;
+  failed: number;
+  updatedAt: number;
 }
 
 export interface LiteratureTag {
@@ -47,6 +110,7 @@ export interface LiteratureCategory {
   sortOrder: number;
   isSystem: boolean;
   systemKey: 'all' | 'recent' | 'uncategorized' | 'favorites' | string | null;
+  defaultRagEnabled?: boolean;
   createdAt: number;
   updatedAt: number;
   paperCount: number;
@@ -79,6 +143,43 @@ export type LiteratureItemType =
   | 'misc'
   | string;
 
+export type PaperTier = 'T1' | 'T2' | 'T3' | 'ref' | 'archive';
+export type PaperTierFilterValue = PaperTier | 'unassigned';
+
+export interface SavedLibraryView {
+  id: string;
+  name: string;
+  filterJson: string;
+  filters: Record<string, unknown>;
+  sortBy: ListPapersRequest['sortBy'] | null;
+  sortDirection: 'asc' | 'desc' | null;
+  pinned: boolean;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CreateSavedViewRequest {
+  name: string;
+  filterJson?: string;
+  filters?: Record<string, unknown>;
+  sortBy?: ListPapersRequest['sortBy'] | null;
+  sortDirection?: 'asc' | 'desc' | null;
+  pinned?: boolean;
+  sortOrder?: number;
+}
+
+export interface UpdateSavedViewRequest {
+  id: string;
+  name?: string;
+  filterJson?: string;
+  filters?: Record<string, unknown>;
+  sortBy?: ListPapersRequest['sortBy'] | null;
+  sortDirection?: 'asc' | 'desc' | null;
+  pinned?: boolean;
+  sortOrder?: number;
+}
+
 export interface LiteraturePaper {
   id: string;
   title: string;
@@ -89,6 +190,7 @@ export interface LiteraturePaper {
   url: string | null;
   abstractText: string | null;
   itemType?: LiteratureItemType | null;
+  tier?: PaperTier | null;
   publisher?: string | null;
   institution?: string | null;
   reportNumber?: string | null;
@@ -176,6 +278,7 @@ export type PaperListSummary = Pick<
   | 'year'
   | 'publication'
   | 'itemType'
+  | 'tier'
   | 'importedAt'
   | 'updatedAt'
   | 'lastReadAt'
@@ -262,6 +365,9 @@ export interface ListPapersRequest {
   ragStatus?: 'ready' | 'stale' | 'pending' | 'failed' | 'none' | null;
   favorite?: boolean | null;
   tagIds?: string[];
+  tagMatchMode?: 'any' | 'all';
+  excludeTagIds?: string[];
+  tiers?: PaperTierFilterValue[];
   yearFrom?: number | null;
   yearTo?: number | null;
   itemTypes?: string[];
@@ -296,6 +402,7 @@ export interface QueryPapersResult {
 export interface CreateCategoryRequest {
   name: string;
   parentId?: string | null;
+  defaultRagEnabled?: boolean;
 }
 
 export interface UpdateCategoryRequest {
@@ -303,6 +410,7 @@ export interface UpdateCategoryRequest {
   name?: string | null;
   parentId?: string | null;
   sortOrder?: number | null;
+  defaultRagEnabled?: boolean;
 }
 
 export interface MoveCategoryRequest {
@@ -332,6 +440,7 @@ export interface ImportPdfMetadata {
   authorDetails?: LiteratureAuthorInput[] | null;
   language?: string | null;
   citationKey?: string | null;
+  tier?: PaperTier | null;
 }
 
 export interface ImportPdfRequest {
@@ -339,6 +448,7 @@ export interface ImportPdfRequest {
   targetCategoryId?: string | null;
   importMode?: LibraryImportMode | null;
   source?: 'local' | 'zotero';
+  ragEnabled?: boolean | null;
   metadata?: Record<string, ImportPdfMetadata> | null;
 }
 
@@ -422,6 +532,7 @@ export interface UpdatePaperRequest {
   authorDetails?: LiteratureAuthorInput[] | null;
   language?: string | null;
   citationKey?: string | null;
+  tier?: PaperTier | null;
   userNote?: string | null;
   aiSummary?: string | null;
   citation?: string | null;

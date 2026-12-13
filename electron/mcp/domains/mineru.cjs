@@ -725,8 +725,11 @@ function listPaperFiguresAndTables(service, {
   };
 }
 
+const { findMineruBlockForPaper } = require('./mineruBlockLookup.cjs');
+
 module.exports = {
   collectMineruOutline,
+  findMineruBlockForPaper,
   getPaperOutline,
   listPaperFiguresAndTables,
   loadNormalizedMineruBlocks,

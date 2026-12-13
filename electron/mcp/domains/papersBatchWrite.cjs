@@ -1,0 +1,260 @@
+'use strict';
+
+const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
+const { UPDATABLE_PAPER_FIELDS } = require('../../backend/paperMetadataFields.cjs');
+const {
+  cleanString,
+  isVersionRequiredWrite,
+  readExpectedVersions,
+} = require('./shared.cjs');
+
+const MAX_BATCH_PAPER_MUTATIONS = 200;
+
+/** @returns {any} */
+function loadLibraryDomain() {
+  return require('../../shared/libraryDomain.cjs');
+}
+
+/**
+ * 批量无损切换文献的 RAG 知识库成员资格（仅切 rag_enabled，保留已有向量索引、PDF、MinerU 与笔记）。
+ * 单事务原子提交，任一版本冲突整批回滚。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function setPapersRagEnabled(service, {
+  paperIds = [],
+  ragEnabled,
+  expectedUpdatedAt,
+  allowWhileAppRunning = false,
+} = {}) {
+  if (typeof ragEnabled !== 'boolean') {
+    throw new Error('ragEnabled must be a boolean');
+  }
+  const ids = [...new Set((Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean))];
+  if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
+  if (ids.length > MAX_BATCH_PAPER_MUTATIONS) {
+    throw new Error(`At most ${MAX_BATCH_PAPER_MUTATIONS} papers can be updated per call`);
+  }
+
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const expectedVersions = readExpectedVersions(expectedUpdatedAt, ids);
+  const store = service.getLibraryStore();
+
+  const updated = store.applyPaperChanges({
+    requireVersion: isVersionRequiredWrite(guard),
+    changes: ids.map((targetId) => ({
+      paperId: targetId,
+      expectedUpdatedAt: expectedVersions?.get(targetId),
+      ragEnabled,
+      change: null,
+    })),
+  }).map((/** @type {any} */ paper) => ({
+    id: paper.id,
+    title: paper.title,
+    ragEnabled: paper.ragEnabled !== false,
+    updatedAt: paper.updatedAt,
+  }));
+  service.markExternalWrite('library');
+
+  return {
+    updated,
+    total: updated.length,
+    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
+}
+
+/**
+ * 批量增量更新元数据、标签（addTags/removeTags）与无损 RAG 成员资格。
+ * 前置校验所有条目后进入单事务原子提交，任一 PAPER_CONFLICT 或未知文献整批回滚。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function batchUpdatePapers(service, {
+  items = [],
+  allowWhileAppRunning = false,
+} = {}) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('items must be a non-empty array');
+  }
+  if (items.length > MAX_BATCH_PAPER_MUTATIONS) {
+    throw new Error(`At most ${MAX_BATCH_PAPER_MUTATIONS} items can be updated per call`);
+  }
+
+  const batchPatchAllowed = [...UPDATABLE_PAPER_FIELDS, 'keywords', 'authors', 'tags', 'isFavorite', 'ragEnabled'];
+  /** @type {Set<string>} */
+  const seenPaperIds = new Set();
+  /** @type {Array<{ paperId: string; expectedUpdatedAt?: number; ragEnabled?: boolean; metadataPatch: Record<string, any> | null }>} */
+  const prepared = [];
+
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`items[${index}] must be an object`);
+    }
+    const targetId = canonicalPaperId(item.paperId);
+    if (!targetId) throw new Error(`items[${index}].paperId is required`);
+    if (seenPaperIds.has(targetId)) {
+      throw new Error(`Duplicate paperId in batch_update_papers: ${targetId}`);
+    }
+    seenPaperIds.add(targetId);
+
+    const allowedItemKeys = new Set(['paperId', 'expectedUpdatedAt', 'addTags', 'removeTags', 'patch']);
+    const unknownItemKeys = Object.keys(item).filter((key) => !allowedItemKeys.has(key));
+    if (unknownItemKeys.length > 0) {
+      throw new Error(`items[${index}] has unsupported keys: ${unknownItemKeys.join(', ')}`);
+    }
+
+    const patch = item.patch === undefined ? {} : item.patch;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error(`items[${index}].patch must be an object`);
+    }
+    const unknownPatchKeys = Object.keys(patch).filter((key) => !batchPatchAllowed.includes(key));
+    if (unknownPatchKeys.length > 0) {
+      throw new Error(`items[${index}].patch has unsupported fields: ${unknownPatchKeys.join(', ')}`);
+    }
+
+    const hasAddTags = item.addTags !== undefined;
+    const hasRemoveTags = item.removeTags !== undefined;
+    if (hasAddTags && (!Array.isArray(item.addTags) || item.addTags.some((/** @type {unknown} */ v) => typeof v !== 'string'))) {
+      throw new Error(`items[${index}].addTags must be an array of strings`);
+    }
+    if (hasRemoveTags && (!Array.isArray(item.removeTags) || item.removeTags.some((/** @type {unknown} */ v) => typeof v !== 'string'))) {
+      throw new Error(`items[${index}].removeTags must be an array of strings`);
+    }
+    if (patch.tags !== undefined && (hasAddTags || hasRemoveTags)) {
+      throw new Error(`items[${index}]: patch.tags cannot be combined with addTags or removeTags`);
+    }
+
+    const hasRagEnabled = Object.prototype.hasOwnProperty.call(patch, 'ragEnabled');
+    if (hasRagEnabled && typeof patch.ragEnabled !== 'boolean') {
+      throw new Error(`items[${index}].patch.ragEnabled must be a boolean`);
+    }
+
+    const { ragEnabled, ...restPatch } = patch;
+    /** @type {Record<string, any>} */
+    const metadataPatch = { ...restPatch };
+    if (hasAddTags) metadataPatch.addTags = item.addTags;
+    if (hasRemoveTags) metadataPatch.removeTags = item.removeTags;
+
+    const hasMetadataPatch = Object.keys(metadataPatch).length > 0;
+    if (!hasMetadataPatch && !hasRagEnabled) {
+      throw new Error(`items[${index}] must specify at least one change in addTags, removeTags, or patch`);
+    }
+
+    prepared.push({
+      paperId: targetId,
+      expectedUpdatedAt: item.expectedUpdatedAt,
+      ragEnabled: hasRagEnabled ? ragEnabled : undefined,
+      metadataPatch: hasMetadataPatch ? metadataPatch : null,
+    });
+  }
+
+  const { applyPaperMetadataPatch } = loadLibraryDomain();
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const store = service.getLibraryStore();
+
+  const updated = store.applyPaperChanges({
+    requireVersion: isVersionRequiredWrite(guard),
+    changes: prepared.map((entry) => ({
+      paperId: entry.paperId,
+      expectedUpdatedAt: entry.expectedUpdatedAt,
+      ragEnabled: entry.ragEnabled,
+      change: entry.metadataPatch
+        ? /** @param {any} paper */ (paper) => {
+          applyPaperMetadataPatch(paper, entry.metadataPatch);
+        }
+        : null,
+    })),
+  }).map((/** @type {any} */ paper) => ({
+    id: paper.id,
+    title: paper.title,
+    titleZh: paper.titleZh ?? null,
+    year: paper.year ?? null,
+    doi: paper.doi ?? null,
+    tier: paper.tier ?? null,
+    categoryIds: paper.categoryIds ?? [],
+    tags: (paper.tags ?? []).map((/** @type {any} */ t) => t.name),
+    ragEnabled: paper.ragEnabled !== false,
+    updatedAt: paper.updatedAt,
+  }));
+  service.markExternalWrite('library');
+
+  return {
+    updated,
+    total: updated.length,
+    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
+}
+
+/**
+ * 批量分配/移除/重设非系统分类。
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function setPaperCategories(service, {
+  paperIds = [],
+  add = [],
+  remove = [],
+  replace,
+  expectedUpdatedAt,
+  allowWhileAppRunning = false,
+} = {}) {
+  const ids = (Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean);
+  if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
+  /** @param {unknown} value */
+  const cleanIdList = (value) => (Array.isArray(value) ? value.map(cleanString).filter(Boolean) : []);
+  const addIds = cleanIdList(add);
+  const removeIds = cleanIdList(remove);
+  const replaceIds = replace === undefined ? null : cleanIdList(replace);
+  if (replaceIds && (addIds.length > 0 || removeIds.length > 0)) {
+    throw new Error('replace cannot be combined with add/remove');
+  }
+  if (!replaceIds && addIds.length === 0 && removeIds.length === 0) {
+    throw new Error('Provide add, remove, or replace with at least one category ID');
+  }
+
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const expectedVersions = readExpectedVersions(expectedUpdatedAt, ids);
+  const store = service.getLibraryStore();
+  const categories = store.listCategoriesWithCounts();
+  const requestedIds = [...new Set(replaceIds ?? [...addIds, ...removeIds])];
+  for (const categoryId of requestedIds) {
+    const category = categories.find((/** @type {any} */ item) => item.id === categoryId);
+    if (!category) throw new Error(`Category does not exist: ${categoryId}`);
+    if (category.isSystem) {
+      throw new Error(`系统分类不可手动分配: ${category.name} (${categoryId})。收藏请使用 update_paper 的 isFavorite 字段。`);
+    }
+  }
+
+  const updated = store.applyPaperChanges({
+    requireVersion: isVersionRequiredWrite(guard),
+    changes: ids.map((targetId) => ({
+      paperId: targetId,
+      expectedUpdatedAt: expectedVersions?.get(targetId),
+      /** @param {any} paper */
+      change(paper) {
+        let next = replaceIds ? [...replaceIds] : [...(paper.categoryIds || [])];
+        for (const categoryId of addIds) {
+          if (!next.includes(categoryId)) next.push(categoryId);
+        }
+        next = next.filter((categoryId) => !removeIds.includes(categoryId));
+        paper.categoryIds = next;
+      },
+    })),
+  }).map((/** @type {any} */ paper) => ({
+    id: paper.id,
+    title: paper.title,
+    categoryIds: paper.categoryIds ?? [],
+    updatedAt: paper.updatedAt,
+  }));
+  service.markExternalWrite('library');
+
+  return { updated, total: updated.length, ...(guard.warning ? { warning: guard.warning } : {}) };
+}
+
+module.exports = {
+  MAX_BATCH_PAPER_MUTATIONS,
+  batchUpdatePapers,
+  setPaperCategories,
+  setPapersRagEnabled,
+};

@@ -34,6 +34,7 @@ const {
   applyPaperMetadataPatch,
   buildImportedPaperRecord,
 } = require('../shared/libraryDomain.cjs');
+const { normalizePaperTier } = require('./metadataValidation.cjs');
 const {
   CROSSREF_CONCURRENCY,
   createConcurrencyLimiter,
@@ -404,15 +405,6 @@ function createLibraryCommands(context) {
       return nextSettings;
     },
 
-    async library_list_tags() {
-      return store.listTags();
-    },
-
-    /** 详情表单的 citationKey 查重索引（只返回 id + key，不水合整库）。 */
-    async library_list_citation_keys() {
-      return store.listCitationKeys();
-    },
-
     async library_list_papers({ request = {} }) {
       const library = store.load();
       const filtered = await withRagStatusFilter(request);
@@ -464,8 +456,10 @@ function createLibraryCommands(context) {
 
       const favorite = typeof request.isFavorite === 'boolean' ? request.isFavorite : undefined;
       const addCategoryId = cleanString(request.addCategoryId);
-      if (favorite === undefined && !addCategoryId) {
-        throw new Error('isFavorite or addCategoryId is required');
+      const hasTier = Object.prototype.hasOwnProperty.call(request, 'tier') && request.tier !== undefined;
+      const normalizedTier = hasTier ? normalizePaperTier(request.tier) : undefined;
+      if (favorite === undefined && !addCategoryId && !hasTier) {
+        throw new Error('isFavorite, addCategoryId, or tier is required');
       }
       if (addCategoryId) {
         const category = store.getCategory(addCategoryId);
@@ -483,6 +477,7 @@ function createLibraryCommands(context) {
             if (addCategoryId && !paper.categoryIds.includes(addCategoryId)) {
               paper.categoryIds.push(addCategoryId);
             }
+            if (hasTier) paper.tier = normalizedTier;
           },
         })),
       });
@@ -675,10 +670,26 @@ function createLibraryCommands(context) {
         }
       }
 
+      const targetCategoryId = cleanString(request.targetCategoryId) || null;
+      const targetCategory = targetCategoryId
+        ? library.categories.find((item) => item.id === targetCategoryId) ?? null
+        : null;
+      const initialRagEnabled = typeof request.ragEnabled === 'boolean'
+        ? request.ragEnabled
+        : (targetCategory && !targetCategory.isSystem && targetCategory.defaultRagEnabled === false ? false : true);
+
       // 只插入本次新增的文献；已有记录与设置保持不动。
       for (const result of results) {
         if (result.status === 'imported' && result.paper) {
-          store.savePaper(result.paper);
+          if (typeof store.saveImportedPaper === 'function') {
+            store.saveImportedPaper(result.paper, { ragEnabled: initialRagEnabled });
+          } else {
+            store.savePaper(result.paper);
+            if (!initialRagEnabled && typeof store.setPapersRagEnabled === 'function') {
+              store.setPapersRagEnabled([result.paper.id], false);
+            }
+            result.paper.ragEnabled = initialRagEnabled;
+          }
         }
       }
       for (const sourcePath of moveSourcesAfterCommit) {
@@ -778,10 +789,6 @@ function createLibraryCommands(context) {
           );
         }
       }
-    },
-
-    async library_get_paper_references({ paperId }) {
-      return store.loadReferences(cleanString(paperId));
     },
   };
 

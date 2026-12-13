@@ -54,29 +54,33 @@ export function normalizeGraphForces(input?: Partial<GraphForceSettings> | null)
   };
 }
 
-/** 论文节点斥力基准 40k（repulsion=10）；标签/分类锚点 3×，笔记 0.75×。 */
+/** 论文节点斥力基准 40k（repulsion=10）；标签/分类锚点 3×，机构 1.5×，笔记 0.75×。 */
 export function resolveNodeRepulsion(forces: GraphForceSettings, type?: string): number {
   const base = Math.max(1000, 400 * forces.repulsion * forces.repulsion);
   if (type === 'tag' || type === 'category') return base * 3;
+  if (type === 'institution') return base * 1.5;
   if (type === 'note') return base * 0.75;
   return base;
 }
 
-/** 语义 110 / 引用 140 / 标签分类 220 的基准比值，随 UI 连线长度缩放。 */
+/** 语义 110 / 引用 140 / 跨机构合著 160 / 标签分类 220 的基准比值，随 UI 连线长度缩放。 */
 export function resolveIdealEdgeLength(forces: GraphForceSettings, type?: string): number {
   const factor = type === 'related_by_embedding'
     ? 110 / 180
-    : type === 'paper_cites_paper' || type === 'paper_reference'
+    : type === 'paper_cites_paper' || type === 'paper_reference' || type === 'cites_institution'
       ? 140 / 180
-      : type === 'paper_tag' || type === 'note_tag' || type === 'paper_category'
-        ? 220 / 180
-        : 1;
+      : type === 'co_author_institution'
+        ? 160 / 180
+        : type === 'paper_tag' || type === 'note_tag' || type === 'paper_category'
+          ? 220 / 180
+          : 1;
   return forces.edgeLength * factor;
 }
 
 export function resolveEdgeElasticity(type?: string): number {
   if (type === 'paper_tag' || type === 'note_tag' || type === 'paper_category') return 0.08;
   if (type === 'related_by_embedding') return 0.16;
+  if (type === 'co_author_institution' || type === 'cites_institution') return 0.22;
   return 0.2;
 }
 
@@ -319,28 +323,54 @@ export function packDisconnectedComponents(
     ));
 
   const byId = new Map(positions.map((position) => [position.id, position]));
-  let cursorX = 0;
-  let cursorY = 0;
-  let rowHeight = 0;
-  const packed: GraphLayoutPosition[] = [];
+  const packWithRowWidth = (rowWidth: number): GraphLayoutPosition[] => {
+    let cursorX = 0;
+    let cursorY = 0;
+    let rowHeight = 0;
+    const result: GraphLayoutPosition[] = [];
 
-  for (const item of ordered) {
-    const width = item.maxX - item.minX;
-    const height = item.maxY - item.minY;
-    if (cursorX > 0 && cursorX + width > maxRowWidth) {
-      cursorX = 0;
-      cursorY += rowHeight + gap;
-      rowHeight = 0;
+    for (const item of ordered) {
+      const width = item.maxX - item.minX;
+      const height = item.maxY - item.minY;
+      if (cursorX > 0 && cursorX + width > rowWidth) {
+        cursorX = 0;
+        cursorY += rowHeight + gap;
+        rowHeight = 0;
+      }
+      const offsetX = cursorX - item.minX;
+      const offsetY = cursorY - item.minY;
+      for (const id of item.ids) {
+        const position = byId.get(id);
+        if (!position) continue;
+        result.push({ id, x: position.x + offsetX, y: position.y + offsetY });
+      }
+      cursorX += width + gap;
+      rowHeight = Math.max(rowHeight, height);
     }
-    const offsetX = cursorX - item.minX;
-    const offsetY = cursorY - item.minY;
-    for (const id of item.ids) {
-      const position = byId.get(id);
-      if (!position) continue;
-      packed.push({ id, x: position.x + offsetX, y: position.y + offsetY });
+
+    return result;
+  };
+
+  const packed = packWithRowWidth(maxRowWidth);
+  // 若默认 1600px 行宽把多个小/孤立分量排进同一水平行导致一维退化（例如机构视角下多个独立机构），
+  // 按近似正方形目标行宽重新折行，保证二维铺开且保留不小于 gap 的分量间距。
+  if (
+    !options.maxRowWidth
+    && bounds.length >= 3
+    && isDegenerateGraphLayout(packed)
+  ) {
+    const maxComponentWidth = bounds.reduce(
+      (max, item) => Math.max(max, item.maxX - item.minX),
+      0,
+    );
+    const compactRowWidth = Math.max(
+      maxComponentWidth,
+      Math.sqrt(Math.max(1, totalArea)) - gap * 0.5,
+    );
+    const repacked = packWithRowWidth(compactRowWidth);
+    if (!isDegenerateGraphLayout(repacked)) {
+      return repacked;
     }
-    cursorX += width + gap;
-    rowHeight = Math.max(rowHeight, height);
   }
 
   return packed;

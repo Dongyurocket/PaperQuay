@@ -309,6 +309,13 @@ function LiteraturePaperRowImpl({
     </button>
   );
 
+  const tierValue = paper.tier ?? null;
+  const tierBadgeClass = tierValue === 'T1'
+    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-accent-strong)]'
+    : tierValue === 'T2'
+      ? 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-2)] text-[var(--pq-text)]'
+      : 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)]';
+
   const hasStatusStrip = missingPdf || checkingMineru || mineruParsed || overviewGenerated || showRagChip;
   const visibleTags = paper.tags.slice(0, MAX_VISIBLE_TAGS);
   const overflowTags = paper.tags.slice(MAX_VISIBLE_TAGS);
@@ -448,6 +455,18 @@ function LiteraturePaperRowImpl({
                 fill="currentColor"
                 strokeWidth={1.8}
               />
+            ) : null}
+            {tierValue ? (
+              <span
+                data-paper-tier={tierValue}
+                title={l(`文献分档：${tierValue}`, `Paper tier: ${tierValue}`)}
+                className={clsx(
+                  'inline-flex h-4 shrink-0 items-center rounded border px-1 text-[10px] font-semibold uppercase leading-none tracking-wide',
+                  tierBadgeClass,
+                )}
+              >
+                {tierValue}
+              </span>
             ) : null}
             <span
               id={titleId}

@@ -3,6 +3,7 @@ import type { Note, NoteAnchor, UpdateNoteRequest } from '../../types/notes';
 import type { DocumentChatCitation, QaResearchSkillMeta } from '../../types/reader';
 import { getQaResearchSkill } from '../../shared/qaResearchSkills.cjs';
 import { parseMarkdownToTiptap } from '../../shared/markdownToTiptap.cjs';
+import { buildAnchorsFromQaCitations } from '../../shared/noteAnchorBlocks.cjs';
 import { collectText } from '../notes/notesTiptap.ts';
 import { noteAnchorBlockFromAnchor } from '../notes/noteUtils.ts';
 import { replaceCitationsWithNoteAnchorLinks } from './readerQaCitations.ts';
@@ -16,35 +17,15 @@ export function buildQaNoteContent(input: {
   createdAt: number;
   researchSkill?: QaResearchSkillMeta;
 }): { content: string; contentJson: JSONContent; anchors: NoteAnchor[]; pageKind: NonNullable<Note['pageKind']> } {
-  const anchors: NoteAnchor[] = [];
-  const anchorByCitationLabel = new Map<string, { id: string; label: string }>();
-  const unlocated: string[] = [];
-
-  for (const [index, citation] of input.citations.entries()) {
-    const pageIndex = Number.isInteger(citation.pageIndex) && Number(citation.pageIndex) >= 0
-      ? citation.pageIndex : null;
-    const blockId = typeof citation.blockId === 'string' && citation.blockId.trim() ? citation.blockId.trim() : null;
-    if (pageIndex === null && !blockId) {
-      unlocated.push(`${citation.label}: ${citation.previewText ?? ''}`.trim());
-      continue;
-    }
-    const anchor: NoteAnchor = {
-      id: `qa:${input.messageId}:${index}`,
-      paperId: citation.paperId?.trim() || input.paperId,
-      label: pageIndex === null ? citation.label : `P${pageIndex + 1}`,
-      sourceTitle: citation.paperTitle?.trim() || input.paperTitle,
-      excerpt: citation.previewText ?? '',
-      source: citation.sourceType === 'pdf-text' ? 'pdf' : 'blocks',
-      pageIndex,
-      blockId,
-      createdAt: input.createdAt,
-    };
-    anchors.push(anchor);
-    const normalizedLabel = citation.label.trim().replace(/^[sS]/, '');
-    if (normalizedLabel) {
-      anchorByCitationLabel.set(normalizedLabel, { id: anchor.id, label: anchor.label });
-    }
-  }
+  const built = buildAnchorsFromQaCitations(input.citations, {
+    paperId: input.paperId,
+    paperTitle: input.paperTitle,
+    messageId: input.messageId,
+    createdAt: input.createdAt,
+  });
+  const anchors = built.anchors as NoteAnchor[];
+  const anchorByCitationLabel = built.anchorByCitationLabel;
+  const unlocated = built.unlocated;
 
   const baseContent = unlocated.length
     ? `${input.content}\n\n## Sources without a location\n\n${unlocated.map((value) => `- ${value}`).join('\n')}`

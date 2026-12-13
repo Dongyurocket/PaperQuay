@@ -2,6 +2,11 @@
 
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { parseMarkdownToTiptap } = require('../../../src/shared/markdownToTiptap.cjs');
+const { appendNoteAnchorBlocks } = require('../../../src/shared/noteAnchorBlocks.cjs');
+const {
+  buildValidatedNoteAnchors,
+  extractAnchorsFromQaSession,
+} = require('./noteAnchors.cjs');
 const {
   assertRecordVersion,
   cleanString,
@@ -300,6 +305,9 @@ function createNote(service, {
   type = '',
   pageKind = '',
   folderId = '',
+  anchors,
+  fromQaSessionId = '',
+  qaMessageIds,
   allowWhileAppRunning = false,
 } = {}) {
   const cleanTitle = cleanString(title);
@@ -318,8 +326,14 @@ function createNote(service, {
   if (pageKind && !['paper-card', 'concept', 'synthesis', 'qa', 'excerpt', 'index', 'log', 'overview'].includes(pageKind)) {
     throw new Error(`Unsupported note page kind: ${pageKind}`);
   }
+
+  const cleanFromQaSessionId = cleanString(fromQaSessionId);
+  if (qaMessageIds !== undefined && !cleanFromQaSessionId) {
+    throw new Error('qaMessageIds can only be used together with fromQaSessionId');
+  }
+
   const rawPaperId = cleanString(paperId);
-  const resolvedPaperId = rawPaperId ? canonicalPaperId(rawPaperId) : 'global-notes';
+  let resolvedPaperId = rawPaperId ? canonicalPaperId(rawPaperId) : 'global-notes';
   if (rawPaperId && !resolvedPaperId) {
     /** @type {Error & { code?: string; details?: Record<string, unknown> }} */
     const error = new Error(`PAPER_NOT_FOUND: Paper does not exist: ${rawPaperId}`);
@@ -327,23 +341,98 @@ function createNote(service, {
     error.details = { paperId: rawPaperId };
     throw error;
   }
+
+  /** @type {any} */
+  let qaSession = null;
+  /** @type {Array<Record<string, any>>} */
+  let selectedQaMessages = [];
+  /** @type {string | null} */
+  let aiChatId = null;
+  /** @type {string[]} */
+  let aiChatMessageIds = [];
+
+  if (cleanFromQaSessionId) {
+    qaSession = service.getQaSession({
+      sessionId: cleanFromQaSessionId,
+      includeRetrievalTrace: false,
+      includeThinking: false,
+      maxChars: 120000,
+    });
+    if (!qaSession) {
+      throw Object.assign(new Error(`QA session not found: ${cleanFromQaSessionId}`), {
+        code: 'NODE_NOT_FOUND',
+        details: { fromQaSessionId: cleanFromQaSessionId },
+      });
+    }
+    const allMessages = Array.isArray(qaSession.messages) ? qaSession.messages : [];
+    if (Array.isArray(qaMessageIds) && qaMessageIds.length > 0) {
+      const byId = new Map(allMessages.map((/** @type {any} */ m) => [m.id, m]));
+      for (const rawMsgId of qaMessageIds) {
+        const msgId = cleanString(rawMsgId);
+        const found = byId.get(msgId);
+        if (!found) {
+          throw Object.assign(
+            new Error(`QA message "${msgId}" was not found in session ${cleanFromQaSessionId}`),
+            { code: 'NODE_NOT_FOUND', details: { fromQaSessionId: cleanFromQaSessionId, messageId: msgId } },
+          );
+        }
+        selectedQaMessages.push(found);
+      }
+    } else {
+      const assistantWithCitations = allMessages.filter(
+        (/** @type {any} */ m) => m.role === 'assistant' && Array.isArray(m.citations) && m.citations.length > 0,
+      );
+      selectedQaMessages = assistantWithCitations.length > 0
+        ? assistantWithCitations
+        : allMessages.filter((/** @type {any} */ m) => m.role === 'assistant');
+    }
+    aiChatId = qaSession.sessionId;
+    aiChatMessageIds = [...new Set(selectedQaMessages.map((m) => cleanString(m.id)).filter(Boolean))];
+
+    if (!rawPaperId && qaSession.paperId) {
+      const sessionPaper = canonicalPaperId(qaSession.paperId);
+      if (sessionPaper && service.paperExists(sessionPaper)) {
+        resolvedPaperId = sessionPaper;
+      }
+    }
+  }
+
   return service.withWritableNoteStore((/** @type {any} */ store) => {
     const papers = service.listPaperStubsReadOnly();
+    const paperById = new Map(papers.map((/** @type {any} */ p) => [p.id, p]));
     const notes = store.listNotes({ includeDeleted: false });
+    const createdAt = Date.now();
+
+    /** @type {Array<{ id: string; [key: string]: any }>} */
+    let resolvedAnchors = [];
+    if (anchors !== undefined) {
+      resolvedAnchors = buildValidatedNoteAnchors(service, anchors, resolvedPaperId, paperById, createdAt);
+    } else if (qaSession) {
+      resolvedAnchors = extractAnchorsFromQaSession(qaSession, selectedQaMessages, paperById, createdAt);
+    }
+
+    const parsedDoc = parseMarkdownToTiptap(cleanContent, {
+      papers,
+      notes,
+      anchors: resolvedAnchors,
+    });
+    const contentJson = appendNoteAnchorBlocks(parsedDoc, resolvedAnchors);
+    const effectivePageKind = pageKind || (cleanFromQaSessionId ? 'qa' : null);
+
     const note = store.createNote({
       paperId: resolvedPaperId,
       type: noteType || 'standalone',
-      pageKind: pageKind || null,
+      pageKind: effectivePageKind,
       title: cleanTitle || '',
       content: cleanContent,
       contentText: cleanContent,
-      contentJson: parseMarkdownToTiptap(cleanContent, {
-        papers,
-        notes,
-      }),
+      contentJson,
       contentHtml: null,
       tags: cleanTags,
       folderId: cleanString(folderId) || null,
+      anchors: resolvedAnchors,
+      aiChatId,
+      aiChatMessageIds,
       assertPaperExists: (/** @type {string} */ targetPaperId) => service.paperExists(targetPaperId),
     });
     service.markExternalWrite('notes');

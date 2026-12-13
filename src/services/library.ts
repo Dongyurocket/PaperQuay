@@ -3,17 +3,22 @@ import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
 import { listen } from '../platform/electron/event';
 import type {
   AddAttachmentRequest,
+  AuthorAlias,
+  AuthorVariantCandidateGroup,
+  BackfillAuthorAffiliationsResult,
   UpdateTranslatedPdfLanguagesRequest,
   UpdateTranslatedPdfLanguagesResult,
   AssignPaperCategoryRequest,
   BatchDeletePapersResult,
   BatchUpdatePapersResult,
   CreateCategoryRequest,
+  CreateSavedViewRequest,
   DeletePaperRequest,
   FetchAllReferencesResult,
   FetchPaperReferencesResult,
   ImportedPdfResult,
   ImportPdfRequest,
+  LibraryAffiliationProgress,
   LibraryReferenceProgress,
   LibrarySettings,
   LibrarySnapshot,
@@ -21,6 +26,7 @@ import type {
   QueryPapersResult,
   PaperListSummary,
   PaperReference,
+  PaperTier,
   LiteratureAttachment,
   LiteratureCategory,
   LiteraturePaper,
@@ -30,12 +36,16 @@ import type {
   RelocateAttachmentRequest,
   RemoveAttachmentRequest,
   ReorderPapersRequest,
+  SavedLibraryView,
   SetPaperCategoriesRequest,
   UpdatePaperRequest,
   UpdateCategoryRequest,
+  UpdateSavedViewRequest,
+  UpsertAuthorAliasRequest,
 } from '../types/library';
 
 export const LIBRARY_REFERENCE_PROGRESS_EVENT = 'paperquay://library-reference-progress';
+export const LIBRARY_AFFILIATION_PROGRESS_EVENT = 'paperquay://library-affiliation-progress';
 
 function toErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message) {
@@ -218,11 +228,12 @@ export async function getLibraryPaperSummary(paperId: string): Promise<PaperList
   }
 }
 
-/** 批量收藏或移动分类：一个事务完成，避免全选后逐篇 IPC。 */
+/** 批量收藏、分档或移动分类：一个事务完成，避免全选后逐篇 IPC。 */
 export async function batchUpdateLibraryPapers(request: {
   paperIds: string[];
   isFavorite?: boolean;
   addCategoryId?: string;
+  tier?: PaperTier | null;
 }): Promise<BatchUpdatePapersResult> {
   try {
     return await invoke<BatchUpdatePapersResult>('library_batch_update_papers', { request });
@@ -382,6 +393,38 @@ export async function setLibraryRagMembership(
   }
 }
 
+export interface CategoryRagMembershipResult {
+  categoryId: string;
+  categoryName: string;
+  enabled: boolean;
+  totalPapers: number;
+  updatedCount: number;
+  sharedPaperCount: number;
+  papers: Array<{ paperId: string; enabled: boolean; removed: boolean }>;
+  failures: Array<{ paperId: string; error: string }>;
+}
+
+export async function setCategoryRagMembership(
+  categoryId: string,
+  enabled: boolean,
+): Promise<CategoryRagMembershipResult> {
+  try {
+    const result = await invoke<CategoryRagMembershipResult>('library_set_category_rag_membership', {
+      request: { categoryId, enabled },
+    });
+
+    if (typeof window !== 'undefined') {
+      for (const paper of result.papers) {
+        emitRagIndexStatusUpdated({ documentKey: paper.paperId });
+      }
+    }
+
+    return result;
+  } catch (error) {
+    throw new Error(toErrorMessage(error, enabled ? '将分类文献加入知识库失败' : '将分类文献移出知识库失败'));
+  }
+}
+
 export interface ClearPaperRagIndexResult {
   paperId: string;
   removed: boolean;
@@ -457,6 +500,42 @@ export async function removeLibraryAttachment(
   }
 }
 
+export async function listSavedLibraryViews(): Promise<SavedLibraryView[]> {
+  try {
+    return await invoke<SavedLibraryView[]>('library_list_saved_views');
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '读取智能视图失败'));
+  }
+}
+
+export async function createSavedLibraryView(
+  request: CreateSavedViewRequest,
+): Promise<SavedLibraryView> {
+  try {
+    return await invoke<SavedLibraryView>('library_create_saved_view', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '创建智能视图失败'));
+  }
+}
+
+export async function updateSavedLibraryView(
+  request: UpdateSavedViewRequest,
+): Promise<SavedLibraryView> {
+  try {
+    return await invoke<SavedLibraryView>('library_update_saved_view', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '更新智能视图失败'));
+  }
+}
+
+export async function deleteSavedLibraryView(viewId: string): Promise<{ deleted: boolean }> {
+  try {
+    return await invoke<{ deleted: boolean }>('library_delete_saved_view', { viewId });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '删除智能视图失败'));
+  }
+}
+
 export async function getLibraryPaperReferences(paperId: string): Promise<PaperReference[]> {
   try {
     return await invoke<PaperReference[]>('library_get_paper_references', { paperId });
@@ -492,4 +571,58 @@ export async function listenLibraryReferenceProgress(
       handler(payload);
     }
   });
+}
+
+export async function backfillLibraryAuthorAffiliations(
+  options: { paperIds?: string[]; force?: boolean } = {},
+): Promise<BackfillAuthorAffiliationsResult> {
+  try {
+    return await invoke<BackfillAuthorAffiliationsResult>('library_backfill_author_affiliations', options);
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '批量回填作者机构信息失败'));
+  }
+}
+
+export async function listenLibraryAffiliationProgress(
+  handler: (progress: LibraryAffiliationProgress) => void,
+): Promise<() => void> {
+  return listen<LibraryAffiliationProgress>(LIBRARY_AFFILIATION_PROGRESS_EVENT, ({ payload }) => {
+    if (payload) {
+      handler(payload);
+    }
+  });
+}
+
+export async function listAuthorAliases(): Promise<AuthorAlias[]> {
+  try {
+    return await invoke<AuthorAlias[]>('library_list_author_aliases');
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '读取作者别名失败'));
+  }
+}
+
+export async function upsertAuthorAlias(request: UpsertAuthorAliasRequest): Promise<AuthorAlias> {
+  try {
+    return await invoke<AuthorAlias>('library_upsert_author_alias', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '保存作者别名失败'));
+  }
+}
+
+export async function deleteAuthorAlias(aliasKey: string): Promise<{ deleted: boolean }> {
+  try {
+    return await invoke<{ deleted: boolean }>('library_delete_author_alias', { aliasKey });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '删除作者别名失败'));
+  }
+}
+
+export async function findAuthorVariantCandidates(
+  limit = 30,
+): Promise<AuthorVariantCandidateGroup[]> {
+  try {
+    return await invoke<AuthorVariantCandidateGroup[]>('library_find_author_variant_candidates', { limit });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '扫描作者名称变体失败'));
+  }
 }

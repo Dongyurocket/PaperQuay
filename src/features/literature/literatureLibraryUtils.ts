@@ -569,6 +569,7 @@ const PAPER_LIST_SUMMARY_KEYS: Array<keyof PaperListSummary> = [
   'year',
   'publication',
   'itemType',
+  'tier',
   'importedAt',
   'updatedAt',
   'lastReadAt',

@@ -274,6 +274,12 @@ class PaperQuayKnowledgeService {
   listPaperReferences(options = {}) { return graphDomain.listPaperReferences(this, options); }
   /** @param {Record<string, any>} [options] */
   getPaperGraphNeighbors(options = {}) { return graphDomain.getPaperGraphNeighbors(this, options); }
+  /** @param {Record<string, any>} [options] */
+  getLibraryGraphSummary(options = {}) { return graphDomain.getLibraryGraphSummary(this, options); }
+  /** @param {Record<string, any>} [options] */
+  listGraphRelations(options = {}) { return graphDomain.listGraphRelations(this, options); }
+  /** @param {Record<string, any>} [options] */
+  manageGraphRelation(options = {}) { return graphDomain.manageGraphRelation(this, options); }
 
   // ---- Notes Domain ----
   /** @param {Record<string, any>} [options] */
@@ -316,6 +322,10 @@ class PaperQuayKnowledgeService {
   importPdfs(options = {}) { return papersWriteDomain.importPdfs(this, options); }
   /** @param {Record<string, any>} [options] */
   updatePaper(options = {}) { return papersWriteDomain.updatePaper(this, options); }
+  /** @param {Record<string, any>} [options] */
+  setPapersRagEnabled(options = {}) { return papersWriteDomain.setPapersRagEnabled(this, options); }
+  /** @param {Record<string, any>} [options] */
+  batchUpdatePapers(options = {}) { return papersWriteDomain.batchUpdatePapers(this, options); }
   /** @param {Record<string, any>} [options] */
   setPaperCategories(options = {}) { return papersWriteDomain.setPaperCategories(this, options); }
   /** @param {Record<string, any>} [options] */

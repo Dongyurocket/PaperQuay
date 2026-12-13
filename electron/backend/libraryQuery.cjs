@@ -91,13 +91,44 @@ function buildLibraryFilter(db, request = {}) {
     where.push('p.is_favorite = ?');
     params.push(request.favorite ? 1 : 0);
   }
-  for (const [field, column] of [['tagIds', 't.id'], ['itemTypes', 'p.item_type']]) {
-    if (!Array.isArray(request[field]) || request[field].length === 0) continue;
-    const expression = `${column} IN (SELECT value FROM json_each(?))`;
-    where.push(field === 'tagIds'
-      ? `EXISTS (SELECT 1 FROM tags t WHERE t.paper_id = p.id AND ${expression})`
-      : expression);
-    params.push(JSON.stringify(request[field]));
+  if (Array.isArray(request.tagIds) && request.tagIds.length > 0) {
+    const cleanTagIds = [...new Set(request.tagIds.map(cleanString).filter(Boolean))];
+    if (cleanTagIds.length > 0) {
+      if (request.tagMatchMode === 'all') {
+        for (const idValue of cleanTagIds) {
+          where.push('EXISTS (SELECT 1 FROM tags t WHERE t.paper_id = p.id AND t.id = ?)');
+          params.push(idValue);
+        }
+      } else {
+        where.push('EXISTS (SELECT 1 FROM tags t WHERE t.paper_id = p.id AND t.id IN (SELECT value FROM json_each(?)))');
+        params.push(JSON.stringify(cleanTagIds));
+      }
+    }
+  }
+  if (Array.isArray(request.excludeTagIds) && request.excludeTagIds.length > 0) {
+    const cleanExcludeIds = [...new Set(request.excludeTagIds.map(cleanString).filter(Boolean))];
+    if (cleanExcludeIds.length > 0) {
+      where.push('NOT EXISTS (SELECT 1 FROM tags t WHERE t.paper_id = p.id AND t.id IN (SELECT value FROM json_each(?)))');
+      params.push(JSON.stringify(cleanExcludeIds));
+    }
+  }
+  if (Array.isArray(request.tiers) && request.tiers.length > 0) {
+    const cleanTiers = [...new Set(request.tiers.map(cleanString).filter(Boolean))];
+    const includeUnassigned = cleanTiers.includes('unassigned');
+    const assignedTiers = cleanTiers.filter((value) => value !== 'unassigned');
+    if (includeUnassigned && assignedTiers.length > 0) {
+      where.push("(p.tier IS NULL OR TRIM(p.tier) = '' OR p.tier IN (SELECT value FROM json_each(?)))");
+      params.push(JSON.stringify(assignedTiers));
+    } else if (includeUnassigned) {
+      where.push("(p.tier IS NULL OR TRIM(p.tier) = '')");
+    } else if (assignedTiers.length > 0) {
+      where.push('p.tier IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(assignedTiers));
+    }
+  }
+  if (Array.isArray(request.itemTypes) && request.itemTypes.length > 0) {
+    where.push('p.item_type IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(request.itemTypes));
   }
   if (Array.isArray(request.paperIds)) {
     where.push('p.id IN (SELECT value FROM json_each(?))');

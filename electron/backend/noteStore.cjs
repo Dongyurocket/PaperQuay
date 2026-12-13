@@ -173,6 +173,12 @@ function createSchema(db) {
     console.warn('PaperQuay notes FTS5 is unavailable; falling back to LIKE search.', error);
   }
 
+  try {
+    normalizeLegacyNotePaperIds(db);
+  } catch (error) {
+    console.warn('PaperQuay notes paperId canonicalization failed; continuing.', error);
+  }
+
   // 旧库/迁移后 FTS 表可能存在但内容缺失（例如早期版本先有笔记、后加
   // 全文索引），这类笔记此前会静默不可搜索。启动时比对有效笔记数与索引
   // 行数并全量回填；不回填已软删除笔记，避免旧残留行复活。
@@ -345,6 +351,86 @@ function normalizePdfLocation(value) {
   };
 }
 
+function normalizeNotePaperId(value) {
+  const cleaned = cleanString(value);
+  return cleaned ? canonicalPaperId(cleaned) : '';
+}
+
+/**
+ * 幂等迁移：剥离存量 notes.paper_id、notes.linked_paper_id、note_paper_links.paper_id
+ * 及 anchors[].paperId 中的 `native-library:` 前缀，不触碰 standalone:/zotero-local:/global-notes。
+ */
+function normalizeLegacyNotePaperIds(db) {
+  const hasPrefixedNotes = Boolean(
+    db.prepare(`
+      SELECT 1 FROM notes
+      WHERE paper_id LIKE 'native-library:%'
+         OR linked_paper_id LIKE 'native-library:%'
+         OR anchors LIKE '%native-library:%'
+      LIMIT 1
+    `).get(),
+  );
+  const hasPrefixedLinks = Boolean(
+    db.prepare(`
+      SELECT 1 FROM note_paper_links
+      WHERE paper_id LIKE 'native-library:%'
+      LIMIT 1
+    `).get(),
+  );
+  if (!hasPrefixedNotes && !hasPrefixedLinks) return 0;
+
+  return withTransaction(db, () => {
+    let changed = 0;
+    changed += Number(db.prepare(`
+      UPDATE notes
+      SET paper_id = substr(paper_id, 16)
+      WHERE paper_id LIKE 'native-library:%' AND length(paper_id) > 15
+    `).run().changes) || 0;
+    changed += Number(db.prepare(`
+      UPDATE notes
+      SET linked_paper_id = substr(linked_paper_id, 16)
+      WHERE linked_paper_id LIKE 'native-library:%' AND length(linked_paper_id) > 15
+    `).run().changes) || 0;
+
+    if (hasPrefixedLinks) {
+      db.prepare(`
+        INSERT OR IGNORE INTO note_paper_links (note_id, paper_id)
+        SELECT note_id, substr(paper_id, 16)
+        FROM note_paper_links
+        WHERE paper_id LIKE 'native-library:%' AND length(paper_id) > 15
+      `).run();
+      changed += Number(db.prepare(`
+        DELETE FROM note_paper_links
+        WHERE paper_id LIKE 'native-library:%' AND length(paper_id) > 15
+      `).run().changes) || 0;
+    }
+
+    const anchorRows = db.prepare(`
+      SELECT id, anchors FROM notes WHERE anchors LIKE '%native-library:%'
+    `).all();
+    if (anchorRows.length > 0) {
+      const updateAnchors = db.prepare('UPDATE notes SET anchors = ? WHERE id = ?');
+      for (const row of anchorRows) {
+        const parsed = parseJson(row.anchors, null);
+        if (!Array.isArray(parsed)) continue;
+        let touched = false;
+        const normalized = parsed.map((anchor) => {
+          if (anchor && typeof anchor === 'object' && typeof anchor.paperId === 'string' && anchor.paperId.startsWith('native-library:')) {
+            touched = true;
+            return { ...anchor, paperId: canonicalPaperId(anchor.paperId) };
+          }
+          return anchor;
+        });
+        if (touched) {
+          updateAnchors.run(JSON.stringify(normalized), row.id);
+          changed += 1;
+        }
+      }
+    }
+    return changed;
+  });
+}
+
 function normalizeAnchors(value) {
   if (!Array.isArray(value)) return [];
 
@@ -358,7 +444,7 @@ function normalizeAnchors(value) {
     if (seen.has(idValue)) continue;
 
     const excerpt = cleanString(item.excerpt);
-    const paperId = cleanString(item.paperId);
+    const paperId = normalizeNotePaperId(item.paperId);
     const label = cleanString(item.label) || (excerpt ? excerpt.slice(0, 48) : '');
     const sourceTitle = cleanString(item.sourceTitle);
     const source = ['pdf', 'blocks', 'ai-chat', 'manual'].includes(item.source)
@@ -746,10 +832,10 @@ function normalizeNoteInput(input, existing = null) {
           : contentText;
   const linkedPaperId =
     input?.linkedPaperId === undefined
-      ? existing?.linkedPaperId ?? null
-      : cleanString(input.linkedPaperId) || null;
+      ? (normalizeNotePaperId(existing?.linkedPaperId) || null)
+      : (normalizeNotePaperId(input.linkedPaperId) || null);
   const paperId =
-    cleanString(input?.paperId ?? existing?.paperId) ||
+    normalizeNotePaperId(input?.paperId ?? existing?.paperId) ||
     linkedPaperId ||
     GLOBAL_NOTES_PAPER_ID;
   const type = normalizeNoteType(input?.type ?? existing?.type);
@@ -774,8 +860,8 @@ function normalizeNoteInput(input, existing = null) {
     ...extractWikiTitlesFromText(contentText),
   ]);
   const linkedPaperIds = normalizeStringList([
-    ...normalizeStringList(input?.linkedPaperIds ?? existing?.linkedPaperIds),
-    ...extractPaperRefsFromText(contentText),
+    ...normalizeStringList(input?.linkedPaperIds ?? existing?.linkedPaperIds).map(normalizeNotePaperId),
+    ...extractPaperRefsFromText(contentText).map(normalizeNotePaperId),
   ]);
   const hasExplicitExcerpt = hasDefinedOwn(input, 'excerpt');
   const excerpt = hasExplicitExcerpt

@@ -140,6 +140,51 @@ async function setLibraryRagMembership({ store, withPaperRagLock }, args = {}) {
 }
 
 /**
+ * 按非系统分类（含全部后代分类）批量无损切换 RAG 成员资格；不删除已有索引。
+ * @param {{ store: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
+ * @param {{ request?: { categoryId?: string; enabled?: boolean } }} [args]
+ */
+async function setCategoryRagMembership({ store, withPaperRagLock }, args = {}) {
+  const request = args.request ?? {};
+  const categoryId = cleanId(request.categoryId);
+  if (!categoryId) {
+    throw new Error('categoryId is required');
+  }
+  if (typeof request.enabled !== 'boolean') {
+    throw new Error('enabled must be a boolean');
+  }
+
+  const scope = store.listCategorySubtreePaperScope(categoryId);
+  if (scope.paperIds.length === 0) {
+    return {
+      categoryId: scope.categoryId,
+      categoryName: scope.categoryName,
+      enabled: request.enabled,
+      totalPapers: 0,
+      updatedCount: 0,
+      sharedPaperCount: 0,
+      papers: [],
+      failures: [],
+    };
+  }
+
+  const result = await setLibraryRagMembership(
+    { store, withPaperRagLock },
+    { request: { paperIds: scope.paperIds, enabled: request.enabled } },
+  );
+  return {
+    categoryId: scope.categoryId,
+    categoryName: scope.categoryName,
+    enabled: request.enabled,
+    totalPapers: scope.paperIds.length,
+    updatedCount: result.papers.length,
+    sharedPaperCount: scope.sharedPaperIds.length,
+    papers: result.papers,
+    failures: result.failures,
+  };
+}
+
+/**
  * 手动清理单篇文献的本地 RAG 索引（mineru-markdown / pdf-text 及非笔记暂存），
  * 不修改 papers.rag_enabled、PDF 附件、MinerU 缓存或笔记索引。
  *
@@ -174,5 +219,6 @@ module.exports = {
   createPaperRagLock,
   guardRagIndexCommands,
   ragIndexDocumentKey,
+  setCategoryRagMembership,
   setLibraryRagMembership,
 };

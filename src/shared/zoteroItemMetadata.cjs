@@ -82,9 +82,29 @@ function zoteroItemIdentity(item) {
  * intentionally not authoritative for publication/DOI in the desktop import;
  * the MCP sync keeps the same behavior so both paths converge.
  */
+function normalizePaperYear(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 1000 && value <= 2199 ? String(value) : null;
+  }
+  const trimmed = cleanString(value);
+  if (!trimmed) return null;
+  const exactOrFloat = /^(\d{4})(?:\.0+)?$/.exec(trimmed);
+  if (exactOrFloat) {
+    const num = Number(exactOrFloat[1]);
+    return num >= 1000 && num <= 2199 ? String(num) : null;
+  }
+  const dateOrLocalized = /^(\d{4})(?:[-/年](?:\d{1,2}(?:[-/月]\d{1,2}日?)?|.*)|年)$/.exec(trimmed);
+  if (dateOrLocalized) {
+    const num = Number(dateOrLocalized[1]);
+    return num >= 1000 && num <= 2199 ? String(num) : null;
+  }
+  return null;
+}
+
 function buildZoteroItemMetadata(item) {
   const source = item && typeof item === 'object' ? item : {};
-  const year = String(source.year ?? '').trim();
+  const year = normalizePaperYear(source.year);
   const detailedAuthors = (Array.isArray(source.authors) ? source.authors : [])
     .map((author) => ({
       name: cleanString(author?.name),
@@ -101,7 +121,7 @@ function buildZoteroItemMetadata(item) {
   const metadata = {
     title: cleanString(source.title) || cleanString(source.attachmentFilename) || cleanString(source.itemKey),
     authors,
-    year: year && year !== '未知年份' && year !== 'Unknown Year' ? year : null,
+    year,
     publication: null,
     doi: null,
   };
@@ -138,4 +158,5 @@ module.exports = {
   canonicalizeBcp47Language,
   isValidCitationKey,
   normalizeOrcid,
+  normalizePaperYear,
 };

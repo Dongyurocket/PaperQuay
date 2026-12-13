@@ -258,7 +258,7 @@ function runLocalRadialLayout(cy: Core, localNodeId?: string) {
  * 目的是在用户关闭聚合时仍有可读、可交互的视图。
  */
 function runFastGridLayout(cy: Core) {
-  const typeOrder: Record<string, number> = { paper: 0, note: 1, reference: 2, tag: 3, category: 4 };
+  const typeOrder: Record<string, number> = { paper: 0, note: 1, reference: 2, tag: 3, category: 4, institution: 5 };
   const nodes = cy.nodes().toArray().sort((left, right) => {
     const leftType = typeOrder[String(left.data('type'))] ?? 9;
     const rightType = typeOrder[String(right.data('type'))] ?? 9;

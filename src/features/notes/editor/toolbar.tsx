@@ -38,6 +38,7 @@ import {
   type NoteEditorContextMenuState,
 } from '../noteEditorBlockUtils';
 import { buildTableContextMenuEntries, iconNode } from './tableCell';
+import { buildMarkdownTablePasteContent, type MarkdownPasteContext } from './markdownPaste';
 
 const NOTE_TEXT = {
   editorLoading: ['加载编辑器…', 'Loading editor...'],
@@ -109,6 +110,7 @@ export function buildEditorContextMenuEntries(
   editor: Editor,
   context: NoteEditorContextMenuState,
   l: LocaleText,
+  getMarkdownContext?: () => MarkdownPasteContext | undefined,
 ): NotesContextMenuEntry[] {
   const { from, to } = editor.state.selection;
   const hasSelection = from !== to && context.position >= from && context.position <= to;
@@ -149,13 +151,18 @@ export function buildEditorContextMenuEntries(
 
     if (!text || editor.isDestroyed) return;
 
+    const resolvePastePayload = () => {
+      if (editor.isActive('codeBlock')) return text;
+      return buildMarkdownTablePasteContent(text, getMarkdownContext?.()) ?? text;
+    };
+
     if (hasSelection) {
-      editor.chain().focus().insertContent(text).run();
+      editor.chain().focus().insertContent(resolvePastePayload()).run();
       return;
     }
 
     focusNoteBlock(editor, context.block, context.position);
-    editor.commands.insertContent(text);
+    editor.commands.insertContent(resolvePastePayload());
   };
 
   const tableEntries: NotesContextMenuEntry[] = context.inTable

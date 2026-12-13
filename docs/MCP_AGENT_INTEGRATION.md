@@ -15,28 +15,30 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 ## 工具一览
 
-共 39 个工具：25 个只读，14 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。服务同时提供 4 个 MCP Resources/模板（见[MCP Resources](#mcp-resources)）与 6 个内置 MCP Prompts（见[MCP Prompts](#mcp-prompts)）。图表目录中的 `kind: "chart"` 与普通 `kind: "image"` 分开统计；传 `kinds: ["image"]` 时不会把图表混入普通图片结果。
+共 44 个工具：27 个只读，17 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。服务同时提供 4 个 MCP Resources/模板（见[MCP Resources](#mcp-resources)）与 7 个内置 MCP Prompts（见[MCP Prompts](#mcp-prompts)）。图表目录中的 `kind: "chart"` 与普通 `kind: "image"` 分开统计；传 `kinds: ["image"]` 时不会把图表混入普通图片结果。
 
 ### 只读：文献、知识库与笔记检索
 
 | 工具 | 说明 | 主要参数 | 返回 |
 | :--- | :--- | :--- | :--- |
-| `search_papers` | 检索文献元数据 | `query`、`tag`、`categoryId`（非系统分类含后代）、`author`、`yearFrom`/`yearTo`、`ragEnabled`、`sort`、`limit`（默认 10，上限 50）、`offset` | 文献列表，含 `ragEnabled`；另含 `matchedTotal`、`offset`、`hasMore` |
+| `search_papers` | 检索文献元数据 | `query`、`tag`、`tags`、`tagMatchMode`（`all`/`any`）、`excludeTags`、`tier`/`tiers`（`T1`/`T2`/`T3`/`ref`/`archive`/`unassigned`）、`itemType`、`missingFields`、`missingMode`、`categoryId`（非系统分类含后代）、`author`、`yearFrom`/`yearTo`、`ragEnabled`、`sort`、`limit`（默认 10，上限 200）、`offset` | 文献列表，含 `tier`、`categoryIds`、`affiliations`、`referenceCount`、`hasTranslatedPdf`、`ragEnabled`；另含 `matchedTotal`、`offset`、`hasMore`、`nextOffset` |
 | `get_library_overview` | 文库家底汇总 | `includeTags`、`recentLimit`、`topCategories` | 文献/收藏/未分类/附件数量、分类分布、最近入库、RAG 就绪与失败数、笔记统计、可选热门标签 |
 | `get_paper_brief` | 单篇精读上下文 | `paperId`、`includeOutline`、`outlineLimit`（1–200，默认 30）、`outlineMaxDepth`（1–6，默认 2）、`includeAiSummary`（默认 true）、`includeAnnotations`、`annotationLimit`、`referenceLimit` | 元数据、附件、索引、关联笔记、大纲及 `outline.returned`、`outline.truncated`、`aiSummaryMeta` |
 | `get_paper_outline` | 章节大纲 | `paperId`、`maxDepth`（默认 3） | 标题层级、`pageIndex`、`pageNumber`、`blockId`；应用经 FNV-1a-64 指纹校验的 `parse-edits` 覆盖，缺少 MinerU 标题时回退 RAG |
 | `list_paper_references` | 某篇的参考文献 | `paperId`、`limit`（上限 200）、`offset`、`resolveInLibrary` | 序号、DOI、标题、作者、年份、期刊；`inLibrary`/`paperId` 标记库内匹配 |
 | `export_citations` | 导出引用 | `paperIds`（1–50）、`format`（`bibtex`/`ris`/`csl-json`）、`includeAbstract` | 格式化文本、条数与 `missingPaperIds` |
 | `list_annotations` | PDF 高亮与区域批注 | `paperId`、`type`、`pageNumber`、`limit`、`offset` | `pageIndex`、`pageNumber`、原文、批注、颜色、bbox、笔记 ID |
-| `get_paper_details` | 读取单篇详情 | `paperId`（必填） | 完整元数据、摘要、笔记、AI 概览、分类 ID、`ragEnabled`、`attachments`（含 `language` BCP 47 标签；`kind: "pdf"` 为原版，`"translated-pdf"` 支持多语种/多版本翻译版） |
-| `get_paper_graph_neighbors` | 单篇知识图谱邻域（引用、语义、关系、合作者、笔记） | `paperId`（必填）、`includeCitations`/`includeSemantic`/`includeCustomRelations`/`includeCoAuthors`/`includeNotes`、`semanticNeighbors`（默认 8）、`minCenteredCosine`（默认 0.15）、`bridge`（默认 `true`）、`limit`（默认 20） | `citations.cites`/`citedBy`、`semanticNeighbors`（含 `similarity`/`isBridge`）、`customRelations`、`coAuthors`、`linkedNotes`、`meta`；缺 RAG/笔记库时降级附带 `warnings` |
-| `list_categories` | 读取文库分类树（只读 SQLite 连接） | 无 | 系统与用户分类、`parentId`、`sortOrder`、`paperCount`（含后代）、`updatedAt` |
+| `get_paper_details` | 读取单篇详情 | `paperId`（必填） | 完整元数据（含 `tier` 与 `authorDetails[].rorId`）、摘要、笔记、AI 概览、分类 ID、`ragEnabled`、`attachments`（含 `language` BCP 47 标签；`kind: "pdf"` 为原版，`"translated-pdf"` 支持多语种/多版本翻译版） |
+| `get_paper_graph_neighbors` | 单篇知识图谱邻域（引用、语义、关系、合作者、笔记） | `paperId`（必填）、`includeCitations`/`includeSemantic`/`includeCustomRelations`/`includeCoAuthors`/`includeNotes`、`semanticNeighbors`（默认 8）、`minCenteredCosine`（默认 0.15）、`bridge`（默认 `true`）、`limit`（默认 20） | `citations.cites`/`citedBy`、`semanticNeighbors`（含 `similarity`/`isBridge`）、`customRelations`、`coAuthors`（遵循确定性归一与已确认 `author_aliases`）、`linkedNotes`、`meta`；缺 RAG/笔记库时降级附带 `warnings` |
+| `get_library_graph_summary` | 全局知识图谱分析（引文枢纽、作者变体、机构与社区） | `topN`（1–50，默认 15）、`includeCitationHubs`、`includeAuthorVariants`、`includeTagCooccurrence`、`includeInstitutions`、`includeCommunities`（默认 false）、`includeIsolated` | `overview`（含仅统计 `rag_enabled != 0` 的语义覆盖率）、`citationHubs`（`topCited`/`topCiting`）、`authorVariants`（带常见姓氏防误合并守卫）、`tagCooccurrence`、`institutions`（覆盖率/热门机构/跨校合著对）、`isolatedPapers`、可选 `communities` |
+| `list_graph_relations` | 列出自定义知识图谱关系边 | `nodeId`（`paper:<id>`、`note:<id>` 或裸 `paperId`）、`label`、`limit`（1–200，默认 50）、`offset` | 自定义边列表（含 `id`、`source`、`target`、`label`、`description`、`weight`、`updatedAt`）及分页信息 |
+| `list_categories` | 读取文库分类树（只读 SQLite 连接） | 无 | 系统与用户分类、`parentId`、`sortOrder`、`defaultRagEnabled`、`paperCount`（含后代）、`updatedAt` |
 | `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId` 或 `paperIds`（二选一，最多 30 篇）、`limit`（默认 8，上限 30）、`mode`、`maxChunksPerPaper` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`、`locatorState`；多篇检索另含 `scopePaperIds`、`retrievalMode`、`warning` |
 | `read_paper_content` | 读取文献正文分块 | `paperId`、`sourceType`（默认 `auto`）、`pageIndex`、`pageNumber`、`pageStart`/`pageEnd`、`limit`、`offset`，或 `blockId`/`chunkId` + `around`（默认 2）锚定邻域；`maxChars`（500–80000，默认 24000） | 正文、来源及回退信息、每块和顶层 `locatorState`、`matchedTotal`、`hasMore`、`nextOffset`、`truncated`、`returnedChars`、`maxChars` |
 | `read_paper_figure` | 读取单个图表块 | `paperId`、`blockId`、`pageIndex` 或 `pageNumber` 回退定位 | 图注、双标页码、块 ID、块类型、图片或结构化表格文本 |
 | `list_paper_figures_and_tables` | 列出 MinerU 图、表、公式与图表块 | `paperId`（必填）、`kinds`（`image`/`table`/`equation`/`chart`）、`pageStart`/`pageEnd`、`limit`（默认 50，上限 200）、`offset` | `{ blockId, pageIndex, pageNumber, type, kind, caption, hasImageAsset, previewText, locatorState }`；图表使用 `kind: "chart"`，传 `kinds: ["image"]` 会排除图表 |
 | `get_papers_brief` | 批量获取文献精读上下文 | `paperIds`（1–20，去重保序）、`includeOutline`、`outlineLimit`（默认 15，上限 50）、`outlineMaxDepth`、`includeAiSummary`、`includeAnnotations`、`annotationLimit`、`referenceLimit` | `{ papers, count, missingPaperIds }`；每项含元数据、附件/译版状态、索引状态、裁剪后的大纲、批注与笔记数、引用数 |
-| `list_qa_sessions` | 只读列出 QA 会话 | `paperId`、`scopeType`（`all`/`paper`/`global`）、`query`、`limit`（默认 20，上限 50）、`offset` | 分页会话摘要：范围、RAG 模式、目标文献、消息数、时间与最后消息预览；缺少 QA 表时返回空页 |
+| `list_qa_sessions` | 只读列出 QA 会话与蒸馏状态 | `paperId`、`scopeType`（`all`/`paper`/`global`）、`query`、`minMessageCount`（默认 0）、`undistilledOnly`（默认 false）、`limit`（默认 20，上限 50）、`offset` | 分页会话摘要：范围、RAG 模式、目标文献、消息数、`distilledNoteIds`、`paperHasCardNote`、时间与最后消息预览；缺少 QA 表时返回空页 |
 | `get_qa_session` | 只读读取 QA 会话及消息 | `sessionId`（必填）、`includeRetrievalTrace`（默认 true）、`includeThinking`（默认 false）、`maxChars`（1000–120000，默认 40000） | 完整会话与按 `seq` 排序的消息，解析 `citations`、`retrievalTrace`、`qaContext`、`attachmentsMeta`，以及来自 `skill_meta_json` 的 `researchSkill` / `locatorState` / `evidenceAudit`，并返回 `truncated`/`returnedChars` |
 | `search_notes` | 检索笔记 | `query`、`paperId`、`linkedPaperId`、`pageKind`、`tag`、`type`、`noteIds`、`limit`（默认 10，上限 50）、`mode` | 笔记、`retrievalMode`、每条 `channels`（`vector`/`fts`/`exact`/`like`）、降级 `warning` |
 | `get_note` | 只读获取笔记正文及来源元数据 | `noteId`、`offset`、`limit`（默认 12000，最多 20000 字符） | 结构化 `contentJson`（`contentFormat: "tiptap-json"`，超 2 MB 时省略并置 `contentJsonTruncated`）、分页 `contentText`、标签、文件夹、双链、锚点、`updatedAt` 和 `nextOffset`；锚点最多 100 条 |
@@ -58,16 +60,19 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 | 工具 | 说明 | 主要参数 | 返回与语义 |
 | :--- | :--- | :--- | :--- |
-| `paperquay_sync_from_zotero` | 从 Zotero 导入选定条目或分类 | `itemKeys`、`collectionKey`、`targetCategoryId`、`createCollectionCategory`（默认 `true`）、`dataDir` | 导入、重复与新建分类统计 |
-| `import_pdfs` | 批量导入本地 PDF | `paths`（必填，绝对路径）、`metadata`（按源路径键控）、`targetCategoryId` 或 `categoryName`（二选一，名称不存在时创建根分类）、`importMode`（`copy`/`move`/`keep`，默认取文库设置） | `imported`/`duplicates`/`errors`。按内容哈希查重，提供元数据时也按 DOI/标题查重；不抓取 Crossref 参考文献 |
-| `manage_category` | 创建、重命名、移动、删除分类 | `action`（必填）、`categoryId`、`name`、`parentId`、`sortOrder`、`expectedUpdatedAt`、`expectedCategoryVersions` | 重命名/移动/级联删除校验版本；`delete` 级联删除子分类，只解绑文献，返回受影响分类与文献数；系统分类不可修改 |
+| `paperquay_sync_from_zotero` | 从 Zotero 导入选定条目或分类 | `itemKeys`、`collectionKey`、`targetCategoryId`、`createCollectionCategory`（默认 `true`）、`ragEnabled`（可选覆盖）、`dataDir` | 导入、重复与新建分类统计；未显式传 `ragEnabled` 时继承目标分类 `defaultRagEnabled` |
+| `import_pdfs` | 批量导入本地 PDF | `paths`（必填，绝对路径）、`metadata`（按源路径键控）、`targetCategoryId` 或 `categoryName`（二选一，名称不存在时创建根分类）、`importMode`（`copy`/`move`/`keep`，默认取文库设置）、`ragEnabled`（可选覆盖） | `imported`/`duplicates`/`errors`。按内容哈希查重，提供元数据时也按 DOI/标题查重；未传 `ragEnabled` 时继承目标分类 `defaultRagEnabled`；不抓取 Crossref 参考文献 |
+| `manage_category` | 创建、更新、重命名、移动、删除分类 | `action`（`create`/`update`/`rename`/`move`/`delete`，必填）、`categoryId`、`name`、`parentId`、`sortOrder`、`defaultRagEnabled`、`expectedUpdatedAt`、`expectedCategoryVersions` | 更新/重命名/移动/级联删除校验版本；支持设置 `defaultRagEnabled`；`delete` 级联删除子分类，只解绑文献；系统分类不可修改 |
 | `set_paper_categories` | 调整文献分类 | `paperIds`（必填）、`add`/`remove`，或 `replace`（与前两者互斥）、`expectedUpdatedAt`（数字或 `{paperId: updatedAt}`） | 每篇的 `categoryIds` 与 `updatedAt`；任一版本冲突则整批不写入 |
-| `update_paper` | 更新元数据（白名单） | `paperId`（必填）、`expectedUpdatedAt`＋可更新字段，见下文 | 更新后的文献摘要与 `updatedAt`；未知字段报错；版本冲突返回 `PAPER_CONFLICT` |
+| `set_papers_rag_enabled` | 批量无损切换文献 RAG 知识库参与状态 | `paperIds`（1–200，必填）、`ragEnabled`（布尔，必填）、`expectedUpdatedAt`（数字或 `{paperId: updatedAt}`） | 单事务原子更新 `papers.rag_enabled`（保留已有索引与 PDF/MinerU/笔记，无损暂停/恢复）；任一版本冲突整批回滚返回 `PAPER_CONFLICT` |
+| `update_paper` | 更新元数据（白名单） | `paperId`（必填）、`expectedUpdatedAt`、`addTags`/`removeTags`（增量标签，与 `tags` 互斥）＋可更新字段，见下文 | 更新后的文献摘要与 `updatedAt`；未知字段报错；版本冲突返回 `PAPER_CONFLICT` |
+| `batch_update_papers` | 批量原子增量更新多篇文献元数据与标签 | `items`（1–200 条，含 `paperId`、`expectedUpdatedAt`、`addTags`/`removeTags`、`patch`） | 单 SQLite 事务原子提交；`addTags`/`removeTags` 大小写不敏感去重且与 `patch.tags` 互斥；任一校验失败或 `PAPER_CONFLICT` 整批回滚 |
+| `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱边 | `action`（`create`/`batch_create`/`update`/`delete`，必填）、`source`/`target`/`label`/`description`/`weight`、`relations`（1–100）、`relationId`、`expectedUpdatedAt` | 校验两端 `paper:<id>`/`note:<id>` 真实存在（否则 `NODE_NOT_FOUND`）；`update`/`delete` 校验乐观锁（`GRAPH_RELATION_CONFLICT`）；原子写 JSON 并触发桌面端 `graph` 外部写热刷新 |
 | `delete_papers` | 批量删除文献（需先调用只读 `preview_delete_papers`） | `paperIds`（必填）、`deleteFiles`（默认 `false`）、`deleteFilePaperIds`、`previewVersion`（应用运行时必填） | `deleted`、`deletedFileCount`、`fileErrors`、`partialFailure`；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions` / `qa_messages` / `qa_search_fts`），提交后清理 RAG 索引并删除受管且未被共用的文件 |
 | `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填）、`language`（可选 BCP 47 标签）、`expectedUpdatedAt`（应用运行时必填） | 复制到翻译版 PDF 目录并追加为一条 `translated-pdf` 附件（支持多语种/多版本共存，重复内容哈希返回 `duplicate: true`）；返回 `attachmentId`、`language`、`storedPath`、`relativePath`、`attached`、`duplicate`、`replaced: false`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
 | `remove_translated_pdf` | 移除翻译版 PDF | `paperId`（必填）、`attachmentId`（可选，默认最新译版）、`deleteFile`（默认 `true`）、`expectedUpdatedAt`（应用运行时必填） | 先提交数据库再删除库内受管且未被共用的副本，并如实返回 `deletedFile`；没有对应翻译版时报错 |
 
-`update_paper` 可更新字段：`title`、`titleZh`、`authors`、`authorDetails`、`year`、`publication`、`doi`、`url`、`abstractText`、`itemType`、`publisher`、`institution`、`reportNumber`、`volume`、`issue`、`pages`、`isbn`、`issn`、`language`、`citationKey`、`keywords`、`tags`、`userNote`、`aiSummary`、`citation`、`isFavorite`、`ragEnabled`。`import_pdfs` 的 `metadata` 支持其中的书目字段（不含 `userNote`、`aiSummary`、`citation`、`isFavorite`、`ragEnabled`）。
+`update_paper` / `batch_update_papers.items[].patch` 可更新字段：`title`、`titleZh`、`authors`、`authorDetails`、`year`、`publication`、`doi`、`url`、`abstractText`、`itemType`、`publisher`、`institution`、`reportNumber`、`volume`、`issue`、`pages`、`isbn`、`issn`、`language`、`citationKey`、`tier`（`T1`/`T2`/`T3`/`ref`/`archive` 或 `null`）、`keywords`、`tags`、`userNote`、`aiSummary`、`citation`、`isFavorite`、`ragEnabled`。`import_pdfs` 的 `metadata` 支持其中的书目字段（不含 `userNote`、`aiSummary`、`citation`、`isFavorite`、`ragEnabled`）。
 
 - `authors` 是字符串数组；`authorDetails` 是对象数组，每项可含 `name`、`givenName`、`familyName`、`affiliation`、`orcid`。两者同时提供时以 `authorDetails` 为准。
 - `orcid` 须符合 `0000-0000-0000-000X` 格式并通过 MOD 11-2 校验位，否则报错。
@@ -80,7 +85,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 | 工具 | 说明 | 主要参数 |
 | :--- | :--- | :--- |
-| `create_note` | 新建笔记 | `title`、`content`（至少一个非空；正文为 Markdown/纯文本）、`tags`（去掉 `#`，最多 30 个）、`paperId`（缺省为全局笔记）、`type`（`standalone`/`highlight`/`area`/`ai-chat`，默认 `standalone`）、`pageKind`、`folderId` |
+| `create_note` | 新建笔记（支持结构化锚点与 QA 会话直转） | `title`、`content`（至少一个非空；正文为 Markdown/纯文本）、`tags`（去掉 `#`，最多 30 个）、`paperId`（缺省为全局笔记或继承自 `fromQaSessionId`）、`type`（`standalone`/`highlight`/`area`/`ai-chat`，默认 `standalone`）、`pageKind`、`folderId`、`anchors`（最多 50 条；MinerU `blockId` 强制验真，不存在返回 `INVALID_ANCHOR_BLOCK`；纯 PDF 支持 `pageNumber`+`excerpt` 页级降级）、`fromQaSessionId`、`qaMessageIds`（自动落库 `aiChatId`/`aiChatMessageIds` 并带入 `noteAnchorBlock`） |
 | `update_note` | 局部更新（需版本） | `noteId`（必填）、`expectedUpdatedAt`＋ `title`/`content`/`contentJson`/`tags`/`pageKind`/`folderId`/`paperId` 至少一项；`content` 与 `contentJson` 互斥（`contentJson` 按结构化 Tiptap 文档原样写入，优先用于保真修改）；`tags` 整体替换；`pageKind`/`folderId`/`paperId` 传空串分别表示清除页面类型、移到未分类、解除文献绑定 |
 | `delete_note` | 软删除，并移出全文索引 | `noteId`（必填）、`expectedUpdatedAt` |
 | `create_note_folder` | 新建文件夹（可嵌套） | `name`（必填）、`parentId` |
@@ -120,10 +125,10 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 仓库 `skills/` 提供与 MCP 同步维护的作业规范：
 
 - [`paperquay-knowledge-search`](../skills/paperquay-knowledge-search/SKILL.md)：只读证据、图表、QA 会话与资源检索（含 `references/evidence-and-locator.md`）
-- [`paperquay-library-manage`](../skills/paperquay-library-manage/SKILL.md)：文库写入、译版附件与分类管理
-- [`paperquay-notes`](../skills/paperquay-notes/SKILL.md)：笔记与文件夹维护（含 `references/notes-charter-summary.md`）
+- [`paperquay-library-manage`](../skills/paperquay-library-manage/SKILL.md)：文库写入、质量分档与 RAG 净度治理、译版附件与分类管理（含 `references/tiering-and-rag-hygiene.md`）
+- [`paperquay-notes`](../skills/paperquay-notes/SKILL.md)：笔记、文件夹维护与 QA 定期蒸馏保鲜（含 `references/notes-charter-summary.md`、`references/qa-distill-and-overview-refresh.md`）
 - [`paperquay-zotero-sync`](../skills/paperquay-zotero-sync/SKILL.md)：预检后选择性同步 Zotero
-- [`paperquay-research-workflow`](../skills/paperquay-research-workflow/SKILL.md)：科研路由器（通过 `manifest.yaml` 按阶段路由至 6 份 `references/*.md` 方法包：`deep-reading`、`mece-synthesis`、`critical-audit`、`idea-stress-test`、`ref-verification`、`evidence-handoff`，并绑定所需 MCP 工具与内置 Prompt）
+- [`paperquay-research-workflow`](../skills/paperquay-research-workflow/SKILL.md)：科研路由器（通过 `manifest.yaml` 按阶段路由至 7 份 `references/*.md` 方法包：`deep-reading`、`mece-synthesis`、`critical-audit`、`idea-stress-test`、`ref-verification`、`evidence-handoff`、`lineage-graph`，并绑定所需 MCP 工具与内置 Prompt）
 
 `skills/` 是唯一事实源。改完运行 `npm run skills:sync`（`scripts/sync-skills.cjs` 递归同步 `SKILL.md`、`manifest.yaml` 与 `references/` 子目录并按整目录 SHA-256 校验，自动同步已探测到的本机 Skills 目标目录如工作区 `skills/`、`~/.agent-skills-canonical`，遇软链自动写向真实目录；也可用 `--target=<DIR>` 精确指定），运行 `npm run mcp:doctor` 校验版本、工具数、文档计数、数据目录、Skills 同步状态以及外部客户端 MCP 配置（Antigravity / Claude Code / Claude Desktop / Codex / Cursor / Proma）。仓库还通过 `tests/paperquaySkills.test.ts` 与 `tests/skillsContract.test.mjs` 强制校验：所有 Skill 及 `references/*.md`、`manifest.yaml` 中引用的工具、参数、Resource URI 与 Prompt 均已注册，不泄露仓库相对路径（`docs/*.md`），入口 `SKILL.md` 保持在行数上限内（路由器 `<= 95` 行，其余 `<= 120` 行），且递归同步能检测子文件单字节漂移。需要批量更新 Proma 工作区 `description` 时可运行 `node scripts/sync-mcp-config.cjs --proma-all`。
 
@@ -225,8 +230,8 @@ Agent 调用 `search_knowledge_base({ query: "multi-head attention" })`，根据
 
 ## 检索、参数校验与错误边界
 
-- **严格参数校验**：全部 39 个工具在进入 handler 前都经 `validateToolArguments` 严格校验：拒绝非对象参数、未声明参数、缺失必填字段，以及类型、`enum`、`minimum`/`maximum` 和数组元素校验失败。调用失败返回 `INVALID_ARGUMENTS`，`details` 包含 `tool`、`unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离为每个未知参数提供最多 3 个拼写建议）与 `issues`。服务不再静默忽略未声明参数。
-- **结构化错误信封与 `structuredContent`**：所有工具执行错误（含 `INVALID_ARGUMENTS`、`UNKNOWN_TOOL`、`PAPER_CONFLICT`、`NOTE_CONFLICT`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED`、`MCP_WRITE_DISABLED`、`NOTE_ANCHOR_MISSING`、`TOOL_EXECUTION_ERROR`）均返回统一结构化信封 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`；其中 `NOTE_CONFLICT`、`PAPER_CONFLICT`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED` 的 `retryable` 为 `true`。该信封同时附于 `content[0].text` 末尾，并在协商协议为 `2025-03-26` 或 `2025-06-18` 时作为 `structuredContent` 返回。
+- **严格参数校验**：全部 44 个工具在进入 handler 前都经 `validateToolArguments` 严格校验：拒绝非对象参数、未声明参数、缺失必填字段，以及类型、`enum`、`minimum`/`maximum` 和数组元素校验失败。调用失败返回 `INVALID_ARGUMENTS`，`details` 包含 `tool`、`unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离为每个未知参数提供最多 3 个拼写建议）与 `issues`。服务不再静默忽略未声明参数。
+- **结构化错误信封与 `structuredContent`**：所有工具执行错误（含 `INVALID_ARGUMENTS`、`UNKNOWN_TOOL`、`PAPER_CONFLICT`、`NOTE_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`NODE_NOT_FOUND`、`INVALID_ANCHOR_BLOCK`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED`、`MCP_WRITE_DISABLED`、`NOTE_ANCHOR_MISSING`、`TOOL_EXECUTION_ERROR`）均返回统一结构化信封 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`；其中 `NOTE_CONFLICT`、`PAPER_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED` 的 `retryable` 为 `true`。该信封同时附于 `content[0].text` 末尾，并在协商协议为 `2025-03-26` 或 `2025-06-18` 时作为 `structuredContent` 返回。
 - **`locatorState` 定位强度语义**：由共享模块 `src/shared/locatorState.cjs` 确定性计算，共三级——`page-grounded`（具备合法 `paperId` 与页码且非回退文本）、`structure-grounded`（缺少可靠页码，但具备 `blockId`/`chunkId`/`sectionTitle` 结构锚点）、`source-limited`（来源或解析信息不足以定位原文）。`locatorState` 仅描述位置锚定强度，不代表原文在语义上证实某项主张，引用时须逐条保留、不得升级。
 - **`search_knowledge_base(paperIds)` 边界**：`paperId` 与 `paperIds` 互斥；`paperIds` 接受 1–30 篇有效文献 ID，内部规范化去重并保序，多篇检索响应附带 `scopePaperIds`，并支持 `maxChunksPerPaper`（1–20）控制单篇多样性上限。
 - **`read_paper_content` 边界**：`auto` 按页优先 `mineru-markdown`，缺页回退 `pdf-text`。页范围 `pageStart`/`pageEnd` 为闭区间且单次最多 20 页；`blockId` 与 `chunkId` 互为排他且与 `pageIndex`/`pageNumber`/`pageStart`/`pageEnd` 互斥，用于按锚点读取同源前后各 `around`（0–10，默认 2）个邻接切片并标记 `isAnchor: true`。`maxChars`（500–80000，默认 24000）限制返回总字符数，响应同时给出每块与顶层的 `locatorState` 以及 `truncated`、`returnedChars`、`maxChars`。单页仅含标题时查看 `pageNotice`，用 `offset` 和 `nextOffset` 续读。
@@ -263,5 +268,6 @@ Windows 使用 `cmd.exe /d /c "<resources>\paperquay-mcp\paperquay-mcp.cmd" --da
 | `paperquay_forensic_audit` | 对论文主张、数值与图表进行一致性审计 | `paperId` | `focusClaims` |
 | `paperquay_idea_stress_test` | 用本地库反例与竞争解释压力测试研究想法 | `ideaSummary` | `categoryId` |
 | `paperquay_prepare_evidence_packet` | 整理带定位、证据等级（L1/L2/L3）与缺口的 Evidence Packet（可承接侧边栏 QA） | `researchQuestion` | `paperIds`、`citationStyle` |
+| `paperquay_lineage_graph` | 围绕课题组、引文枢纽、作者变体与方法继承构建学术谱系图谱 | `topic` | `categoryId`、`focusAuthors` |
 
 先通过 `prompts/list` 获取参数定义，再以 `prompts/get` 传入参数对象；未知 Prompt 名称、未知参数、必填项缺失或任意参数为空均返回 JSON-RPC `-32602`。所有内置提示都强制使用真实工具核对正文位置，并保留 `locatorState` 与证据等级边界。

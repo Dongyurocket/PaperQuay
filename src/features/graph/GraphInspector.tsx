@@ -16,7 +16,12 @@ import type {
   KnowledgeGraphEdge,
   KnowledgeGraphNode,
 } from '../../types/knowledgeGraph.ts';
-import { GRAPH_EDGE_COLORS, localizeGraphNodeType, localizeNoteHealthIssue } from './graphPresentation.ts';
+import {
+  GRAPH_EDGE_COLORS,
+  localizeGraphNodeType,
+  localizeInstitutionKind,
+  localizeNoteHealthIssue,
+} from './graphPresentation.ts';
 import { cn } from '../../utils/cn';
 import { isImeComposing } from '../../utils/ime';
 
@@ -155,12 +160,31 @@ export function GraphInspector(props: GraphInspectorProps) {
                   </p>
                 ) : null}
                 <div className="mt-3 space-y-1 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2">
-                  <StatRow label={props.l('度数', 'Degree')} value={node.degree ?? 0} />
-                  <StatRow label={props.l('年份', 'Year')} value={node.year || '—'} />
-                  <StatRow label={props.l('阅读进度', 'Reading')} value={`${Math.round((node.readingProgress ?? 0) * 100)}%`} />
-                  {node.ragStatus ? <StatRow label={props.l('RAG 状态', 'RAG')} value={props.ragStatusLabel(node.ragStatus)} /> : null}
-                  {node.categoryIds?.length ? <StatRow label={props.l('分类数', 'Collections')} value={String(node.categoryIds.length)} /> : null}
+                  {node.type === 'institution' ? (
+                    <>
+                      <StatRow label={props.l('类别', 'Kind')} value={localizeInstitutionKind(node.institutionKind, props.l)} />
+                      <StatRow label={props.l('论文数', 'Papers')} value={node.paperCount ?? node.paperIds?.length ?? 0} />
+                      <StatRow label={props.l('作者数', 'Authors')} value={node.authorCount ?? 0} />
+                      <StatRow label={props.l('度数', 'Degree')} value={node.degree ?? 0} />
+                    </>
+                  ) : (
+                    <>
+                      <StatRow label={props.l('度数', 'Degree')} value={node.degree ?? 0} />
+                      <StatRow label={props.l('年份', 'Year')} value={node.year || '—'} />
+                      <StatRow label={props.l('阅读进度', 'Reading')} value={`${Math.round((node.readingProgress ?? 0) * 100)}%`} />
+                      {node.ragStatus ? <StatRow label={props.l('RAG 状态', 'RAG')} value={props.ragStatusLabel(node.ragStatus)} /> : null}
+                      {node.categoryIds?.length ? <StatRow label={props.l('分类数', 'Collections')} value={String(node.categoryIds.length)} /> : null}
+                    </>
+                  )}
                 </div>
+                {node.rorId ? (
+                  <div
+                    className="mt-2 truncate rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] px-2 py-1 text-[11px] text-[var(--pq-text-muted)]"
+                    title={node.rorId}
+                  >
+                    ROR: {node.rorId}
+                  </div>
+                ) : null}
                 {node.categoryNames?.length ? (
                   <div className="mt-2 flex flex-wrap gap-1">
                     {node.categoryNames.slice(0, 6).map((name) => (
@@ -361,6 +385,14 @@ export function GraphInspector(props: GraphInspectorProps) {
                   <StatRow label={props.l('度数', 'Degree')} value={node.degree ?? 0} />
                   <StatRow label={props.l('可见连接', 'Visible links')} value={props.connections.length} />
                   <StatRow label={props.l('类型', 'Type')} value={localizeGraphNodeType(node.type, props.l)} />
+                  {node.type === 'institution' ? (
+                    <>
+                      <StatRow label={props.l('类别', 'Kind')} value={localizeInstitutionKind(node.institutionKind, props.l)} />
+                      <StatRow label={props.l('论文数', 'Papers')} value={node.paperCount ?? node.paperIds?.length ?? 0} />
+                      <StatRow label={props.l('作者数', 'Authors')} value={node.authorCount ?? 0} />
+                      {node.rorId ? <StatRow label="ROR ID" value={node.rorId} /> : null}
+                    </>
+                  ) : null}
                 </div>
                 {props.graphQuality ? (
                   <div className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2">

@@ -201,7 +201,7 @@ function paperToBibtexEntry(paper, options, usedKeys) {
   }
 
   const titleZh = text(paper.titleZh);
-  if (titleZh) {
+  if (titleZh && titleZh !== text(paper.title)) {
     fields.push([dialect === 'biblatex' ? 'titleaddon' : 'note', escapeBibtexValue(titleZh)]);
   }
 

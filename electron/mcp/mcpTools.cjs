@@ -65,10 +65,12 @@ const ANNOTATIONS_WRITE_DESTRUCTIVE = Object.freeze({
 
 /** @type {Record<string, Readonly<{ readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean }>>} */
 const TOOL_ANNOTATIONS = Object.freeze({
-  // Read-only (25): existing 21 plus four high-value research/QA projections.
+  // Read-only (27): library, graph, RAG, notes, QA, and Zotero inspection tools.
   search_papers: ANNOTATIONS_READ_LOCAL,
   get_paper_details: ANNOTATIONS_READ_LOCAL,
   get_paper_graph_neighbors: ANNOTATIONS_READ_LOCAL,
+  get_library_graph_summary: ANNOTATIONS_READ_LOCAL,
+  list_graph_relations: ANNOTATIONS_READ_LOCAL,
   search_knowledge_base: ANNOTATIONS_READ_EMBEDDING,
   read_paper_content: ANNOTATIONS_READ_LOCAL,
   search_notes: ANNOTATIONS_READ_EMBEDDING,
@@ -91,7 +93,7 @@ const TOOL_ANNOTATIONS = Object.freeze({
   get_papers_brief: ANNOTATIONS_READ_LOCAL,
   list_qa_sessions: ANNOTATIONS_READ_LOCAL,
   get_qa_session: ANNOTATIONS_READ_LOCAL,
-  // Write (14): guarded by assertWritable() + allowWhileAppRunning
+  // Write (17): guarded by assertWritable() + allowWhileAppRunning
   create_note: ANNOTATIONS_WRITE_CREATE,
   update_note: ANNOTATIONS_WRITE_UPDATE,
   delete_note: ANNOTATIONS_WRITE_DESTRUCTIVE,
@@ -101,8 +103,11 @@ const TOOL_ANNOTATIONS = Object.freeze({
   paperquay_sync_from_zotero: ANNOTATIONS_WRITE_CREATE,
   import_pdfs: ANNOTATIONS_WRITE_CREATE,
   manage_category: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  manage_graph_relation: ANNOTATIONS_WRITE_CREATE,
   set_paper_categories: ANNOTATIONS_WRITE_UPDATE,
+  set_papers_rag_enabled: ANNOTATIONS_WRITE_UPDATE,
   update_paper: ANNOTATIONS_WRITE_UPDATE,
+  batch_update_papers: ANNOTATIONS_WRITE_CREATE,
   delete_papers: ANNOTATIONS_WRITE_DESTRUCTIVE,
   attach_translated_pdf: ANNOTATIONS_WRITE_CREATE,
   remove_translated_pdf: ANNOTATIONS_WRITE_DESTRUCTIVE,
@@ -125,7 +130,7 @@ const RAW_TOOLS = [
   {
     name: 'search_papers',
     description:
-      'Search papers in the PaperQuay literature library by title, Chinese title, authors, publication, DOI, tags, or keywords. Each paper includes ragEnabled: false means the paper is excluded from the local RAG index.',
+      'Search papers in the PaperQuay literature library by title, Chinese title, authors, publication, DOI, itemType, tags (AND/OR/exclude), missingFields, or keywords. Returns categoryIds, affiliations, referenceCount, hasTranslatedPdf, ragEnabled, matchedTotal, hasMore, and nextOffset.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -137,18 +142,66 @@ const RAW_TOOLS = [
           type: 'string',
           description: 'Filter by a specific tag name.',
         },
+        tags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Filter by multiple tag names (combined according to tagMatchMode).',
+        },
+        tagMatchMode: {
+          type: 'string',
+          enum: ['any', 'all'],
+          default: 'all',
+          description: "How to combine multiple entries in tags: 'all' (AND, default) or 'any' (OR).",
+        },
+        excludeTags: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Exclude papers carrying any of these tag names (case-insensitive).',
+        },
+        tier: {
+          type: 'string',
+          enum: ['T1', 'T2', 'T3', 'ref', 'archive', 'unassigned'],
+          description: 'Filter by a single quality tier (or unassigned for untiered papers).',
+        },
+        tiers: {
+          type: 'array',
+          items: { type: 'string', enum: ['T1', 'T2', 'T3', 'ref', 'archive', 'unassigned'] },
+          description: 'Filter by multiple quality tiers (OR match, supports unassigned).',
+        },
+        itemType: {
+          type: ['string', 'array'],
+          items: { type: 'string' },
+          description: 'Filter by one or more item types (e.g. journalArticle, conferencePaper, book, thesis, report).',
+        },
+        missingFields: {
+          type: 'array',
+          items: {
+            type: 'string',
+            enum: ['doi', 'abstract', 'year', 'publication', 'authors', 'affiliation', 'titleZh', 'category', 'references', 'pdf'],
+          },
+          description: 'Filter papers missing specific metadata/relations for batch audits.',
+        },
+        missingMode: {
+          type: 'string',
+          enum: ['any', 'all'],
+          default: 'any',
+          description: "How to combine missingFields: 'any' (default) matches papers missing at least one listed field; 'all' requires all listed fields to be missing.",
+        },
         categoryId: {
           type: 'string',
           description: 'Filter by a category ID (see list_categories). Non-system categories include their descendants; system categories all/recent/uncategorized/favorites follow the app semantics.',
         },
         limit: {
           type: 'integer',
-          description: 'Maximum number of papers to return (default 10, max 50).',
+          minimum: 1,
+          maximum: 200,
+          description: 'Maximum number of papers to return (default 10, max 200).',
           default: 10,
         },
         offset: {
           type: 'integer',
-          description: 'Offset for paging through matches (default 0). Response includes matchedTotal and hasMore.',
+          minimum: 0,
+          description: 'Offset for paging through matches (default 0). Response includes matchedTotal, hasMore, and nextOffset.',
           default: 0,
         },
         author: {
@@ -254,6 +307,136 @@ const RAW_TOOLS = [
         },
       },
       required: ['paperId'],
+    },
+  },
+  {
+    name: 'get_library_graph_summary',
+    description:
+      'Analyze the whole PaperQuay knowledge graph (read-only): Top-N local citation hubs (cited-by / citing), suspected author name variants (guarded against common-surname false merges), tag co-occurrence pairs, institution/research-group coverage and cross-institution co-authorships, isolated papers, custom relation breakdown, optional Louvain communities, and RAG-enabled semantic coverage.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        topN: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 15,
+          description: 'Maximum items returned per ranked section (1-50, default 15).',
+        },
+        includeCitationHubs: {
+          type: 'boolean',
+          default: true,
+          description: 'Include Top-N local citation hubs (topCited & topCiting). Default true.',
+        },
+        includeAuthorVariants: {
+          type: 'boolean',
+          default: true,
+          description: 'Include suspected author name variant groups for human confirmation. Default true.',
+        },
+        includeTagCooccurrence: {
+          type: 'boolean',
+          default: true,
+          description: 'Include Top-N co-occurring tag pairs across papers. Default true.',
+        },
+        includeInstitutions: {
+          type: 'boolean',
+          default: true,
+          description: 'Include institution/research-group coverage, top institutions, and cross-institution co-authorships. Default true.',
+        },
+        includeCommunities: {
+          type: 'boolean',
+          default: false,
+          description: 'Compute Louvain communities across citations, co-authors, and custom relations. Default false.',
+        },
+        includeIsolated: {
+          type: 'boolean',
+          default: true,
+          description: 'Include isolated papers without local citation, co-author, or custom edges. Default true.',
+        },
+      },
+    },
+  },
+  {
+    name: 'list_graph_relations',
+    description:
+      'List manually authored custom knowledge-graph relations (read-only) with their id, source, target, label, description, weight, and updatedAt version token. Supports filtering by nodeId or label.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        nodeId: {
+          type: 'string',
+          description: 'Optional node ID filter (paper:<id>, note:<id>, or bare paperId).',
+        },
+        label: {
+          type: 'string',
+          description: 'Optional case-insensitive label filter.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          default: 50,
+          description: 'Maximum relations returned per page (1-200, default 50).',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Offset for pagination (default 0).',
+        },
+      },
+    },
+  },
+  {
+    name: 'manage_graph_relation',
+    description:
+      'Create, batch-create (up to 100), update, or delete custom knowledge-graph relations between verified local paper or note nodes. Accepts paper:<id>, note:<id>, or bare paperId. Enforces write guards, node existence checks, optimistic locking (expectedUpdatedAt -> GRAPH_RELATION_CONFLICT), atomic JSON writes, and desktop graph hot-refresh.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['create', 'batch_create', 'update', 'delete'],
+          description: 'Mutation action: create, batch_create, update, or delete.',
+        },
+        source: {
+          type: 'string',
+          description: 'For create: source node ID (paper:<id>, note:<id>, or bare paperId).',
+        },
+        target: {
+          type: 'string',
+          description: 'For create: target node ID (paper:<id>, note:<id>, or bare paperId).',
+        },
+        label: {
+          type: 'string',
+          description: 'For create/update: concise relation label (max 80 chars, e.g. 方法继承, 实验验证, 同课题组).',
+        },
+        description: {
+          type: 'string',
+          description: 'For create/update: optional evidence note or rationale (max 2000 chars).',
+        },
+        weight: {
+          type: 'number',
+          minimum: 0.1,
+          maximum: 1,
+          description: 'For create/update: optional edge weight between 0.1 and 1 (default 0.58).',
+        },
+        relations: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'For batch_create: 1-100 objects with { source, target, label, description?, weight? }.',
+        },
+        relationId: {
+          type: 'string',
+          description: 'For update/delete: custom relation ID from list_graph_relations.',
+        },
+        expectedUpdatedAt: {
+          type: 'number',
+          description: 'For update/delete: updatedAt read from list_graph_relations. Required while PaperQuay is running.',
+        },
+        allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
+      },
+      required: ['action'],
     },
   },
   {
@@ -404,7 +587,7 @@ const RAW_TOOLS = [
   {
     name: 'create_note',
     description:
-      'Create a new PaperQuay note. Tags and [[wiki-links]] inside the content are extracted automatically, the full-text index is updated, and the note is linked to a paper when paperId is given (otherwise it becomes a global note). Refused while the PaperQuay desktop app is running unless allowWhileAppRunning is true (the app UI holds an in-memory snapshot and will not show external writes until reload).',
+      'Create a new PaperQuay note. Tags and [[wiki-links]] inside the content are extracted automatically, the full-text index is updated, and the note is linked to a paper when paperId is given (otherwise it becomes a global note). Supports optional verified source anchors[] (up to 50; MinerU blockId is validated against parsed blocks/chunks and fake blockIds are rejected with INVALID_ANCHOR_BLOCK; non-MinerU papers support pageNumber/pageIndex + excerpt fallback) and fromQaSessionId (+ optional qaMessageIds) to distill a sidebar QA session with aiChatId provenance and clickable noteAnchorBlock cards. Refused while the PaperQuay desktop app is running unless allowWhileAppRunning is true.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -414,7 +597,7 @@ const RAW_TOOLS = [
         },
         content: {
           type: 'string',
-          description: 'Note body as Markdown/plain text. #tags and [[note titles]] inside are parsed into tags and wiki links.',
+          description: 'Note body as Markdown/plain text. #tags, [[note titles]], and [label](paperquay://anchor/<id>) links inside are parsed into structured Tiptap nodes.',
         },
         tags: {
           type: 'array',
@@ -423,7 +606,7 @@ const RAW_TOOLS = [
         },
         paperId: {
           type: 'string',
-          description: 'Paper ID to attach the note to. Omit for a global note.',
+          description: 'Paper ID to attach the note to. Omit for a global note (or auto-inherited from fromQaSessionId when available).',
         },
         type: {
           type: 'string',
@@ -433,11 +616,25 @@ const RAW_TOOLS = [
         pageKind: {
           type: 'string',
           enum: ['paper-card', 'concept', 'synthesis', 'qa', 'excerpt', 'index', 'log', 'overview'],
-          description: 'Structural page kind.',
+          description: 'Structural page kind (defaults to qa when fromQaSessionId is given and pageKind is omitted).',
         },
         folderId: {
           type: 'string',
           description: 'Note folder ID (see list_note_folders). Omit for uncategorized.',
+        },
+        anchors: {
+          type: 'array',
+          items: { type: 'object' },
+          description: 'Optional verified source anchors (max 50): { id?, paperId?, blockId?, pageNumber?, pageIndex?, excerpt?, label? }. MinerU blockIds are validated (invalid blockId -> INVALID_ANCHOR_BLOCK); non-MinerU anchors require pageNumber >= 1 (or pageIndex >= 0) and non-empty excerpt.',
+        },
+        fromQaSessionId: {
+          type: 'string',
+          description: 'Optional QA session ID (from list_qa_sessions) to record aiChatId/aiChatMessageIds provenance and auto-import located citations as noteAnchorBlock cards when anchors is omitted.',
+        },
+        qaMessageIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional subset of message IDs within fromQaSessionId to link and extract citations from.',
         },
         allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
       },
@@ -656,6 +853,10 @@ const RAW_TOOLS = [
           description: 'Whether to create/use a category matching the Zotero collection name when targetCategoryId is omitted (default true).',
           default: true,
         },
+        ragEnabled: {
+          type: 'boolean',
+          description: 'Optional override for initial RAG membership of newly imported papers; when omitted, respects target category defaultRagEnabled.',
+        },
         dataDir: {
           type: 'string',
           description: 'Optional custom Zotero data directory. Omit to auto-detect.',
@@ -694,6 +895,10 @@ const RAW_TOOLS = [
           type: 'string',
           enum: ['copy', 'move', 'keep'],
           description: "File handling mode; defaults to the library's importMode setting ('copy'). 'copy' copies into the storage dir, 'move' moves the original file, 'keep' references the original path without copying.",
+        },
+        ragEnabled: {
+          type: 'boolean',
+          description: 'Optional override for initial RAG membership of newly imported papers; when omitted, respects target category defaultRagEnabled.',
         },
         allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
       },
@@ -822,13 +1027,15 @@ const RAW_TOOLS = [
   {
     name: 'list_qa_sessions',
     description:
-      'Read-only list of saved PaperQuay QA sessions. It gracefully returns an empty page when the optional QA tables do not exist and never runs schema migration.',
+      'Read-only list of saved PaperQuay QA sessions with distillation tracking (distilledNoteIds and paperHasCardNote). Supports filtering by minMessageCount and undistilledOnly to locate high-value sessions ready for note distillation. Gracefully returns an empty page when optional QA tables do not exist.',
     inputSchema: {
       type: 'object',
       properties: {
         paperId: { type: 'string', description: 'Match a paper workspace_id or a selected scope paper ID.' },
         scopeType: { type: 'string', enum: ['all', 'paper', 'global'], default: 'all' },
         query: { type: 'string', description: 'Case-insensitive substring filter over session titles and message content.' },
+        minMessageCount: { type: 'integer', minimum: 0, default: 0, description: 'Only return sessions with at least this many messages (default 0).' },
+        undistilledOnly: { type: 'boolean', default: false, description: 'When true, return only sessions not yet linked to any active note via ai_chat_id (default false).' },
         limit: { type: 'integer', minimum: 1, maximum: 50, default: 20 },
         offset: { type: 'integer', minimum: 0, default: 0 },
       },
@@ -964,22 +1171,22 @@ const RAW_TOOLS = [
   {
     name: 'manage_category',
     description:
-      'Create, rename, move, or delete a PaperQuay library category. delete cascades to all descendant categories, unlinks papers (never deletes papers), and returns affected category/paper counts. System categories (all/recent/uncategorized/favorites) cannot be modified, moved, deleted, or used as a parent. rename/move/delete require expectedUpdatedAt while the app is running; cascading delete also accepts expectedCategoryVersions for every affected descendant.',
+      'Create, rename, move, update (e.g. defaultRagEnabled policy), or delete a PaperQuay library category. delete cascades to all descendant categories, unlinks papers (never deletes papers), and returns affected category/paper counts. System categories (all/recent/uncategorized/favorites) cannot be modified, moved, deleted, or used as a parent. rename/move/update/delete require expectedUpdatedAt while the app is running; cascading delete also accepts expectedCategoryVersions for every affected descendant.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['create', 'rename', 'move', 'delete'],
+          enum: ['create', 'rename', 'move', 'update', 'delete'],
           description: 'The operation to perform.',
         },
         categoryId: {
           type: 'string',
-          description: 'Target category ID (required for rename/move/delete).',
+          description: 'Target category ID (required for rename/move/update/delete).',
         },
         name: {
           type: 'string',
-          description: 'Category name (required for create/rename).',
+          description: 'Category name (required for create/rename; optional for update).',
         },
         parentId: {
           type: 'string',
@@ -987,7 +1194,11 @@ const RAW_TOOLS = [
         },
         sortOrder: {
           type: 'integer',
-          description: 'Optional explicit sort order applied by move.',
+          description: 'Optional explicit sort order applied by move or update.',
+        },
+        defaultRagEnabled: {
+          type: 'boolean',
+          description: 'Default initial RAG membership for papers newly imported into this category (default true; child categories inherit parent on create when omitted). Does not retroactively change existing papers.',
         },
         expectedUpdatedAt: {
           type: 'number',
@@ -1036,9 +1247,31 @@ const RAW_TOOLS = [
     },
   },
   {
+    name: 'set_papers_rag_enabled',
+    description:
+      'Batch toggle local RAG knowledge-base membership for 1-200 papers in one atomic transaction. Strictly preserves existing RAG indexes, PDFs, MinerU cache, and notes (setting ragEnabled=false pauses participation and excludes the papers from RAG search and semantic similarity; setting ragEnabled=true immediately restores preserved indexes). Any stale expectedUpdatedAt rejects the whole batch with PAPER_CONFLICT.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: '1-200 paper IDs to update. Every ID must exist, otherwise nothing is changed.',
+        },
+        ragEnabled: {
+          type: 'boolean',
+          description: 'true to include in the local RAG knowledge base; false to pause/exclude while preserving existing indexes.',
+        },
+        expectedUpdatedAt: EXPECTED_UPDATED_AT_SCHEMA,
+        allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
+      },
+      required: ['paperIds', 'ragEnabled'],
+    },
+  },
+  {
     name: 'update_paper',
     description:
-      'Update bibliographic metadata or RAG membership of an existing paper. Only whitelisted fields are accepted: title, titleZh, authors (string[]), authorDetails (object[]), year, publication, doi, url, abstractText, itemType, publisher, institution, reportNumber, volume, issue, pages, isbn, issn, language (BCP 47), citationKey, keywords (string[]), tags (string[]), userNote, aiSummary, citation, isFavorite, ragEnabled (boolean). authorDetails takes precedence over authors when both are provided. Setting ragEnabled=false excludes the paper from RAG search and semantic similarity while preserving its existing RAG index (as well as PDFs, MinerU cache, and notes); setting ragEnabled=true re-enables membership and immediately restores any preserved index without rebuilding. Unknown fields are rejected. Pass expectedUpdatedAt for checked parallel writes; stale versions return PAPER_CONFLICT.',
+      'Update bibliographic metadata, incremental tags (addTags/removeTags), or RAG membership of an existing paper. Only whitelisted fields are accepted: title, titleZh, authors (string[]), authorDetails (object[]), year, publication, doi, url, abstractText, itemType, publisher, institution, reportNumber, volume, issue, pages, isbn, issn, language (BCP 47), citationKey, keywords (string[]), tags (string[]), addTags (string[]), removeTags (string[]), userNote, aiSummary, citation, isFavorite, ragEnabled (boolean). tags cannot be combined with addTags/removeTags. authorDetails takes precedence over authors when both are provided. Setting ragEnabled=false excludes the paper from RAG search and semantic similarity while preserving its existing RAG index (as well as PDFs, MinerU cache, and notes); setting ragEnabled=true re-enables membership and immediately restores any preserved index without rebuilding. Unknown fields are rejected. Pass expectedUpdatedAt for checked parallel writes; stale versions return PAPER_CONFLICT.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1067,8 +1300,15 @@ const RAW_TOOLS = [
         issn: { type: 'string' },
         language: { type: 'string', description: 'Paper language as a BCP 47 tag, for example en or zh-Hans.' },
         citationKey: { type: 'string', description: 'Optional citation key matching ^[A-Za-z0-9_:\\-.]+$. Empty clears it; duplicate keys are allowed.' },
+        tier: {
+          type: ['string', 'null'],
+          enum: ['T1', 'T2', 'T3', 'ref', 'archive', '', null],
+          description: 'First-class quality/role tier (T1, T2, T3, ref, archive). Empty string or null clears it.',
+        },
         keywords: { type: 'array', items: { type: 'string' }, description: 'Full keyword list, replacing the existing one.' },
-        tags: { type: 'array', items: { type: 'string' }, description: 'Full tag list, replacing the existing one.' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Full tag list, replacing the existing one (mutually exclusive with addTags/removeTags).' },
+        addTags: { type: 'array', items: { type: 'string' }, description: 'Tags to add incrementally (case-insensitive deduplication; preserves existing tag casing).' },
+        removeTags: { type: 'array', items: { type: 'string' }, description: 'Tags to remove incrementally (case-insensitive match).' },
         userNote: { type: 'string' },
         aiSummary: { type: 'string' },
         citation: { type: 'string' },
@@ -1084,6 +1324,25 @@ const RAW_TOOLS = [
         allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
       },
       required: ['paperId'],
+    },
+  },
+  {
+    name: 'batch_update_papers',
+    description:
+      'Atomically update metadata, incremental tags (addTags/removeTags), and lossless ragEnabled flags for 1-200 papers in a single SQLite transaction. Each item targets a unique paperId and may provide addTags, removeTags, and/or patch (using the same whitelisted fields as update_paper). patch.tags is mutually exclusive with addTags/removeTags. Any validation error, unknown paperId, or stale expectedUpdatedAt rolls back the entire batch.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          description: '1-200 update entries, each with unique paperId, optional expectedUpdatedAt, addTags, removeTags, and/or patch.',
+          items: {
+            type: 'object',
+          },
+        },
+        allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
+      },
+      required: ['items'],
     },
   },
   {
@@ -1220,6 +1479,9 @@ function createToolHandlers(service) {
     list_annotations: (args) => service.listAnnotations(args),
     get_paper_details: (args) => service.getPaperDetails(args),
     get_paper_graph_neighbors: (args) => service.getPaperGraphNeighbors(args),
+    get_library_graph_summary: (args) => service.getLibraryGraphSummary(args),
+    list_graph_relations: (args) => service.listGraphRelations(args),
+    manage_graph_relation: (args) => service.manageGraphRelation(args),
     search_knowledge_base: (args) => service.searchKnowledgeBase(args),
     read_paper_content: (args) => service.readPaperContent(args),
     read_paper_figure: (args) => service.readPaperFigure(args),
@@ -1244,7 +1506,9 @@ function createToolHandlers(service) {
     list_categories: () => service.listCategories(),
     manage_category: (args) => service.manageCategory(args),
     set_paper_categories: (args) => service.setPaperCategories(args),
+    set_papers_rag_enabled: (args) => service.setPapersRagEnabled(args),
     update_paper: (args) => service.updatePaper(args),
+    batch_update_papers: (args) => service.batchUpdatePapers(args),
     preview_delete_papers: (args) => service.previewDeletePapers(args),
     delete_papers: (args) => service.deletePapers(args),
     attach_translated_pdf: (args) => service.attachTranslatedPdf(args),
@@ -1534,6 +1798,9 @@ function errorRecoveryHint(code) {
     UNKNOWN_TOOL: 'Call tools/list and use a registered tool name.',
     NOTE_CONFLICT: 'Re-read the note, refresh expectedUpdatedAt, and retry the intended change.',
     PAPER_CONFLICT: 'Re-read the paper or preview, refresh expectedUpdatedAt, and retry the intended change.',
+    GRAPH_RELATION_CONFLICT: 'Call list_graph_relations to refresh expectedUpdatedAt or inspect existing edges, then retry.',
+    NODE_NOT_FOUND: 'Verify that every paper:<id> or note:<id> exists using search_papers/search_notes before retrying.',
+    INVALID_ANCHOR_BLOCK: 'Inspect real blockId values with read_paper_content or list_paper_figures_and_tables before attaching anchors.',
     BACKUP_RESTORE_PENDING: 'Wait for PaperQuay startup recovery to finish, then retry the write.',
     APP_RUNNING_WRITE_BLOCKED: 'Close PaperQuay and retry, or explicitly allow a checked parallel write with its version token.',
     MCP_WRITE_DISABLED: 'Unset PAPERQUAY_MCP_WRITE=off or enable MCP writes before retrying.',
@@ -1547,6 +1814,7 @@ function errorRetryable(code) {
   return new Set([
     'NOTE_CONFLICT',
     'PAPER_CONFLICT',
+    'GRAPH_RELATION_CONFLICT',
     'BACKUP_RESTORE_PENDING',
     'APP_RUNNING_WRITE_BLOCKED',
   ]).has(code);

@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import type {
   GraphCommunitySummary,
+  GraphInstitutionCoverage,
   GraphNoteHealthIssue,
   GraphNoteHealthSummary,
   GraphQuality,
@@ -33,7 +34,7 @@ import type {
   KnowledgeGraphNode,
   KnowledgeGraphNodeType,
 } from '../../types/knowledgeGraph.ts';
-import type { LibraryReferenceProgress } from '../../types/library.ts';
+import type { LibraryAffiliationProgress, LibraryReferenceProgress } from '../../types/library.ts';
 import type { GraphColorMode, GraphFacetFilters } from './graphPresentation.ts';
 import {
   GRAPH_EDGE_COLORS,
@@ -49,7 +50,7 @@ import type {
 } from './graphPreferences.ts';
 import { cn } from '../../utils/cn';
 
-export type GraphPerspective = 'mixed' | 'paper' | 'note' | 'reference' | 'semantic' | 'custom';
+export type GraphPerspective = 'mixed' | 'paper' | 'note' | 'reference' | 'semantic' | 'institution' | 'custom';
 export type GraphViewMode = 'overview' | 'focus' | 'mixed' | 'custom';
 export type LayoutMode = 'global' | 'local';
 
@@ -181,6 +182,10 @@ export interface GraphSidebarProps {
   referenceSyncProgress: LibraryReferenceProgress | null;
   referenceSyncWorking: boolean;
   onSyncReferences: () => void;
+  institutionCoverage?: GraphInstitutionCoverage | null;
+  affiliationBackfillProgress?: LibraryAffiliationProgress | null;
+  affiliationBackfillWorking?: boolean;
+  onBackfillAffiliations?: () => void;
   onRefresh: () => void;
   onRerunLayout: () => void;
   onFit: () => void;
@@ -340,8 +345,12 @@ export function GraphSidebar(props: GraphSidebarProps) {
             id={searchInputId}
             value={props.search}
             onChange={(event) => props.onSearchChange(event.target.value)}
-            aria-label={l('搜索文献、笔记、标签', 'Search papers, notes, tags')}
-            placeholder={l('搜索文献、笔记、标签', 'Search papers, notes, tags')}
+            aria-label={props.perspective === 'institution'
+              ? l('搜索机构、课题组或 ROR ID', 'Search institutions, groups, or ROR ID')
+              : l('搜索文献、笔记、标签', 'Search papers, notes, tags')}
+            placeholder={props.perspective === 'institution'
+              ? l('搜索机构、课题组或 ROR ID', 'Search institutions, groups, or ROR ID')
+              : l('搜索文献、笔记、标签', 'Search papers, notes, tags')}
             className="min-w-0 flex-1 rounded-[var(--pq-radius-sm)] bg-transparent text-xs text-[var(--pq-text)] placeholder:text-[var(--pq-text-faint)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
           />
           {props.search ? (
@@ -450,6 +459,75 @@ export function GraphSidebar(props: GraphSidebarProps) {
             </button>
           ))}
         </div>
+
+        {props.perspective === 'institution' && (props.institutionCoverage || props.onBackfillAffiliations) ? (
+          <section
+            data-institution-coverage-card
+            className="mt-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] p-2.5 text-[11px]"
+          >
+            <div className="flex items-center justify-between gap-2 font-semibold text-[var(--pq-text)]">
+              <span>{l('机构覆盖情况', 'Institution Coverage')}</span>
+              {props.institutionCoverage ? (
+                <span className="tabular-nums text-[var(--pq-text-muted)]">
+                  {props.institutionCoverage.papersCovered}/{props.institutionCoverage.totalPapers}
+                </span>
+              ) : null}
+            </div>
+            {props.institutionCoverage ? (
+              <div className="mt-1 leading-4 text-[var(--pq-text-muted)]">
+                {l(
+                  `机构 ${props.institutionCoverage.institutionCount} · 含作者机构 ${props.institutionCoverage.papersWithAffiliation} · ROR ${props.institutionCoverage.papersWithRor} · 课题组标签 ${props.institutionCoverage.papersWithGroupTag}`,
+                  `${props.institutionCoverage.institutionCount} institutions · ${props.institutionCoverage.papersWithAffiliation} with affiliation · ${props.institutionCoverage.papersWithRor} ROR · ${props.institutionCoverage.papersWithGroupTag} group tags`,
+                )}
+              </div>
+            ) : null}
+            {props.onBackfillAffiliations && (
+              props.nodeCount === 0
+              || Boolean(props.affiliationBackfillWorking)
+              || Boolean(
+                props.institutionCoverage
+                && props.institutionCoverage.totalPapers > 0
+                && (
+                  props.institutionCoverage.papersWithAffiliation === 0
+                  || props.institutionCoverage.papersCovered < props.institutionCoverage.totalPapers
+                ),
+              )
+            ) ? (
+              <button
+                type="button"
+                disabled={Boolean(props.affiliationBackfillWorking)}
+                onClick={props.onBackfillAffiliations}
+                className="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-[var(--pq-radius-sm)] bg-[var(--pq-accent-button-bg)] px-2.5 text-xs font-medium text-[var(--pq-accent-button-text)] transition hover:bg-[var(--pq-accent-button-bg-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] disabled:opacity-50"
+              >
+                {props.affiliationBackfillWorking ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span className="truncate">
+                  {props.affiliationBackfillWorking
+                    ? l('正在回填作者机构...', 'Backfilling affiliations...')
+                    : l('通过 OpenAlex 回填作者机构', 'Backfill author affiliations via OpenAlex')}
+                </span>
+              </button>
+            ) : null}
+            {props.affiliationBackfillProgress ? (
+              <div className="mt-1.5 text-[10px] leading-4 text-[var(--pq-text-muted)]">
+                <div>
+                  {l(
+                    `进度 ${props.affiliationBackfillProgress.current}/${props.affiliationBackfillProgress.total} · 更新 ${props.affiliationBackfillProgress.updated} · 跳过 ${props.affiliationBackfillProgress.skipped}${props.affiliationBackfillProgress.failed > 0 ? ` · 失败 ${props.affiliationBackfillProgress.failed}` : ''}`,
+                    `Progress ${props.affiliationBackfillProgress.current}/${props.affiliationBackfillProgress.total} · updated ${props.affiliationBackfillProgress.updated} · skipped ${props.affiliationBackfillProgress.skipped}${props.affiliationBackfillProgress.failed > 0 ? ` · failed ${props.affiliationBackfillProgress.failed}` : ''}`,
+                  )}
+                </div>
+                {props.affiliationBackfillWorking && props.affiliationBackfillProgress.title ? (
+                  <div className="truncate text-[var(--pq-text-faint)]" title={props.affiliationBackfillProgress.title}>
+                    {props.affiliationBackfillProgress.title}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
 
         {props.layoutMode === 'local' ? (
           <CollapsiblePanel
@@ -774,7 +852,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
 
         <CollapsiblePanel
           title={l('节点类型', 'Node Types')}
-          summary={`${props.nodeTypes.filter((item) => props.enabledNodeTypes[item.type]).length}/${props.nodeTypes.length}`}
+          summary={`${props.nodeTypes.filter((item) => Boolean(props.enabledNodeTypes[item.type])).length}/${props.nodeTypes.length}`}
           collapsed={props.collapsedPanels.nodeTypes}
           onToggle={() => props.onTogglePanel('nodeTypes')}
         >
@@ -785,13 +863,13 @@ export function GraphSidebar(props: GraphSidebarProps) {
                 <label key={item.type} className="flex h-8 cursor-default items-center gap-2 rounded-[var(--pq-radius-sm)] px-2 text-xs text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)]">
                   <input
                     type="checkbox"
-                    checked={props.enabledNodeTypes[item.type]}
+                    checked={Boolean(props.enabledNodeTypes[item.type])}
                     onChange={() => props.onToggleNodeType(item.type)}
                     className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
                   />
                   <Icon className="h-3.5 w-3.5" strokeWidth={1.8} />
                   <span className="min-w-0 flex-1 truncate">{isEnglish ? item.en : item.zh}</span>
-                  <span className="tabular-nums text-[10px] text-[var(--pq-text-faint)]">{props.nodeTypeCounts[item.type]}</span>
+                  <span className="tabular-nums text-[10px] text-[var(--pq-text-faint)]">{props.nodeTypeCounts[item.type] ?? 0}</span>
                 </label>
               );
             })}
@@ -800,7 +878,7 @@ export function GraphSidebar(props: GraphSidebarProps) {
 
         <CollapsiblePanel
           title={l('关系类型', 'Edge Types')}
-          summary={`${props.edgeTypes.filter((item) => props.enabledEdgeTypes[item.type]).length}/${props.edgeTypes.length}`}
+          summary={`${props.edgeTypes.filter((item) => Boolean(props.enabledEdgeTypes[item.type])).length}/${props.edgeTypes.length}`}
           collapsed={props.collapsedPanels.edgeTypes}
           onToggle={() => props.onTogglePanel('edgeTypes')}
         >
@@ -809,13 +887,13 @@ export function GraphSidebar(props: GraphSidebarProps) {
               <label key={item.type} className="flex h-8 cursor-default items-center gap-2 rounded-[var(--pq-radius-sm)] px-2 text-xs text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)]">
                 <input
                   type="checkbox"
-                  checked={props.enabledEdgeTypes[item.type]}
+                  checked={Boolean(props.enabledEdgeTypes[item.type])}
                   onChange={() => props.onToggleEdgeType(item.type)}
                   className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
                 />
                 <span className="h-2 w-5 rounded-full" style={{ backgroundColor: GRAPH_EDGE_COLORS[item.type] }} />
                 <span className="min-w-0 flex-1 truncate">{isEnglish ? item.en : item.zh}</span>
-                <span className="tabular-nums text-[10px] text-[var(--pq-text-faint)]">{props.edgeTypeCounts[item.type]}</span>
+                <span className="tabular-nums text-[10px] text-[var(--pq-text-faint)]">{props.edgeTypeCounts[item.type] ?? 0}</span>
               </label>
             ))}
           </div>
@@ -1193,10 +1271,13 @@ export const GRAPH_NODE_TYPE_OPTIONS: GraphNodeTypeOption[] = [
   { type: 'tag', zh: '标签', en: 'Tags', icon: Filter },
   { type: 'category', zh: '分类', en: 'Collections', icon: GitBranch },
   { type: 'reference', zh: '引用', en: 'References', icon: Link2 },
+  { type: 'institution', zh: '机构 / 课题组', en: 'Institutions', icon: Layers },
 ];
 
 export const GRAPH_EDGE_TYPE_OPTIONS: GraphEdgeTypeOption[] = [
   { type: 'co_author', zh: '共同作者', en: 'Co-authors' },
+  { type: 'co_author_institution', zh: '跨机构合著', en: 'Cross-Institution Co-authorship' },
+  { type: 'cites_institution', zh: '机构互引', en: 'Cross-Institution Citations' },
   { type: 'related_by_embedding', zh: '语义相似', en: 'Embedding Related' },
   { type: 'note_paper', zh: '笔记引用文献', en: 'Note to Paper' },
   { type: 'note_link', zh: '笔记链接', en: 'Note Links' },

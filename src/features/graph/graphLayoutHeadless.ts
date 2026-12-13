@@ -95,9 +95,15 @@ export function runHeadlessGraphLayout(
       y: node.position('y'),
     }));
 
+    const hasInstitutionNodes = request.nodes.some((node) => node.type === 'institution');
     return request.options.packComponents === false
       ? positions
-      : packDisconnectedComponents(request.nodes, request.edges, positions);
+      : packDisconnectedComponents(
+          request.nodes,
+          request.edges,
+          positions,
+          hasInstitutionNodes ? { gap: 110 } : undefined,
+        );
   } finally {
     cy.destroy();
   }

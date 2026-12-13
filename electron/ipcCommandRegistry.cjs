@@ -305,6 +305,7 @@ const COMMAND_SCHEMAS = {
             targetCategoryId: optionalString,
             importMode: optionalString,
             source: { type: ['string', 'null'], enum: ['local', 'zotero', null] },
+            ragEnabled: { type: ['boolean', 'null'] },
             metadata: { type: ['object', 'null'] },
           },
           { required: ['paths'], additionalProperties: true },
@@ -313,6 +314,30 @@ const COMMAND_SCHEMAS = {
       { required: ['request'] },
     ),
     result: { type: 'array', items: { type: 'object' } },
+  },
+  library_set_category_rag_membership: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            categoryId: { type: 'string' },
+            enabled: { type: 'boolean' },
+          },
+          { required: ['categoryId', 'enabled'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        categoryId: { type: 'string' },
+        enabled: { type: 'boolean' },
+        totalPapers: { type: 'integer', minimum: 0 },
+        updatedCount: { type: 'integer', minimum: 0 },
+        sharedPaperCount: { type: 'integer', minimum: 0 },
+      },
+      { required: ['categoryId', 'enabled', 'totalPapers', 'updatedCount', 'sharedPaperCount'], additionalProperties: true },
+    ),
   },
   library_clear_paper_rag_index: {
     args: objectSchema(
@@ -359,6 +384,7 @@ const COMMAND_SCHEMAS = {
             issn: optionalString,
             language: optionalString,
             citationKey: optionalString,
+            tier: optionalString,
             userNote: optionalString,
             aiSummary: optionalString,
             citation: optionalString,
@@ -374,6 +400,94 @@ const COMMAND_SCHEMAS = {
       { required: ['request'] },
     ),
     result: { type: 'object' },
+  },
+  library_list_saved_views: {
+    args: objectSchema(),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  library_create_saved_view: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            name: { type: 'string' },
+            filterJson: { type: 'string' },
+            filters: { type: 'object' },
+            sortBy: optionalString,
+            sortDirection: optionalString,
+            pinned: { type: 'boolean' },
+            sortOrder: { type: 'integer' },
+          },
+          { required: ['name'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: { type: 'object' },
+  },
+  library_update_saved_view: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            filterJson: { type: 'string' },
+            filters: { type: 'object' },
+            sortBy: optionalString,
+            sortDirection: optionalString,
+            pinned: { type: 'boolean' },
+            sortOrder: { type: 'integer' },
+          },
+          { required: ['id'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: { type: 'object' },
+  },
+  library_delete_saved_view: {
+    args: objectSchema({ viewId: { type: 'string' } }, { required: ['viewId'] }),
+    result: objectSchema({ deleted: { type: 'boolean' } }, { required: ['deleted'] }),
+  },
+  library_backfill_author_affiliations: {
+    args: objectSchema({
+      paperIds: stringArraySchema(),
+      force: { type: 'boolean' },
+    }),
+    result: { type: 'object' },
+  },
+  library_list_author_aliases: {
+    args: objectSchema(),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  library_upsert_author_alias: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            aliasKey: { type: 'string' },
+            aliasName: { type: 'string' },
+            canonicalKey: { type: 'string' },
+            canonicalName: { type: 'string' },
+            canonicalOrcid: optionalString,
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: { type: 'object' },
+  },
+  library_delete_author_alias: {
+    args: objectSchema({ aliasKey: { type: 'string' } }, { required: ['aliasKey'] }),
+    result: objectSchema({ deleted: { type: 'boolean' } }, { required: ['deleted'] }),
+  },
+  library_find_author_variant_candidates: {
+    args: objectSchema({
+      limit: { type: 'integer', minimum: 1, maximum: 100 },
+    }),
+    result: { type: 'array', items: { type: 'object' } },
   },
   notes_update: {
     args: objectSchema(

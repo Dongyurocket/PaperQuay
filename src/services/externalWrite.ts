@@ -1,7 +1,7 @@
 import { invoke } from '../platform/electron/core.ts';
 import { listen } from '../platform/electron/event.ts';
 
-export type ExternalWriteScope = 'library' | 'notes';
+export type ExternalWriteScope = 'library' | 'notes' | 'graph';
 
 export interface ExternalWriteEventDetail {
   scope: ExternalWriteScope;
@@ -13,24 +13,28 @@ export interface ExternalWriteEventDetail {
 export const EXTERNAL_WRITE_EVENT = 'paperquay://external-write';
 export const EXTERNAL_LIBRARY_WRITE_EVENT = 'paperquay:external-library-write';
 export const EXTERNAL_NOTES_WRITE_EVENT = 'paperquay:external-notes-write';
+export const EXTERNAL_GRAPH_WRITE_EVENT = 'paperquay:external-graph-write';
 
 interface ExternalWriteRevisions {
   library: number;
   notes: number;
+  graph: number;
 }
 
 let started = false;
-let revisions: ExternalWriteRevisions = { library: 0, notes: 0 };
+let revisions: ExternalWriteRevisions = { library: 0, notes: 0, graph: 0 };
 
 function dispatch(detail: ExternalWriteEventDetail) {
-  window.dispatchEvent(new CustomEvent<ExternalWriteEventDetail>(
-    detail.scope === 'library' ? EXTERNAL_LIBRARY_WRITE_EVENT : EXTERNAL_NOTES_WRITE_EVENT,
-    { detail },
-  ));
+  const eventName = detail.scope === 'library'
+    ? EXTERNAL_LIBRARY_WRITE_EVENT
+    : detail.scope === 'graph'
+      ? EXTERNAL_GRAPH_WRITE_EVENT
+      : EXTERNAL_NOTES_WRITE_EVENT;
+  window.dispatchEvent(new CustomEvent<ExternalWriteEventDetail>(eventName, { detail }));
 }
 
 function applyRevisions(next: ExternalWriteRevisions, at = Date.now()) {
-  for (const scope of ['library', 'notes'] as const) {
+  for (const scope of ['library', 'notes', 'graph'] as const) {
     const revision = Number(next?.[scope]) || 0;
     if (revision > revisions[scope]) {
       const previousRevision = revisions[scope];

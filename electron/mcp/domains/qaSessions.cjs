@@ -33,12 +33,75 @@ function normalizeScopeType(value) {
   return scope;
 }
 
-function sessionItem(row, messages) {
+/**
+ * Read distillation linkage from the notes database (read-only, gracefully empty if absent).
+ * @param {any} service
+ * @returns {{ distilledBySessionId: Map<string, string[]>; papersWithCardNote: Set<string> }}
+ */
+function loadDistillationLookup(service) {
+  /** @type {Map<string, string[]>} */
+  const distilledBySessionId = new Map();
+  /** @type {Set<string>} */
+  const papersWithCardNote = new Set();
+
+  const notesDb = typeof service?.getNotesDb === 'function' ? service.getNotesDb() : null;
+  if (!notesDb) return { distilledBySessionId, papersWithCardNote };
+
+  try {
+    const cols = getTableColumns(notesDb, 'notes');
+    if (cols.size === 0) return { distilledBySessionId, papersWithCardNote };
+
+    if (cols.has('ai_chat_id')) {
+      const deletedFilter = cols.has('deleted_at') ? 'deleted_at IS NULL AND ' : '';
+      const rows = notesDb.prepare(`
+        SELECT id, ai_chat_id AS aiChatId
+        FROM notes
+        WHERE ${deletedFilter}ai_chat_id IS NOT NULL AND trim(ai_chat_id) != ''
+        ORDER BY updated_at DESC, id ASC
+      `).all();
+      for (const row of rows) {
+        const chatId = cleanString(row.aiChatId);
+        const noteId = cleanString(row.id);
+        if (!chatId || !noteId) continue;
+        const list = distilledBySessionId.get(chatId) ?? [];
+        list.push(noteId);
+        distilledBySessionId.set(chatId, list);
+      }
+    }
+
+    if (cols.has('page_kind')) {
+      const deletedFilter = cols.has('deleted_at') ? 'deleted_at IS NULL AND ' : '';
+      const linkedSelect = cols.has('linked_paper_id') ? ', linked_paper_id AS linkedPaperId' : '';
+      const cardRows = notesDb.prepare(`
+        SELECT paper_id AS paperId${linkedSelect}
+        FROM notes
+        WHERE ${deletedFilter}page_kind = 'paper-card'
+      `).all();
+      for (const row of cardRows) {
+        const pid = canonicalPaperId(row.paperId);
+        if (pid) papersWithCardNote.add(pid);
+        const lpid = canonicalPaperId(row.linkedPaperId);
+        if (lpid) papersWithCardNote.add(lpid);
+      }
+    }
+  } catch {
+    return { distilledBySessionId, papersWithCardNote };
+  } finally {
+    notesDb.close();
+  }
+
+  return { distilledBySessionId, papersWithCardNote };
+}
+
+function sessionItem(row, messages, distillation = null) {
   const scope = row.scopeType === 'global' ? 'global' : 'paper';
   const paperId = scope === 'paper' ? (canonicalPaperId(row.workspaceId) || row.workspaceId || null) : null;
   const last = messages[messages.length - 1];
+  const sessionId = String(row.sessionId);
+  const distilledNoteIds = distillation?.distilledBySessionId?.get(sessionId) ?? [];
+  const paperHasCardNote = Boolean(paperId && distillation?.papersWithCardNote?.has(paperId));
   return {
-    sessionId: String(row.sessionId),
+    sessionId,
     title: String(row.title ?? ''),
     scopeType: scope,
     paperId,
@@ -46,6 +109,8 @@ function sessionItem(row, messages) {
     scopePaperIds: scopePaperIds(row),
     presetId: row.presetId || null,
     messageCount: Number(row.messageCount) || messages.length,
+    distilledNoteIds,
+    paperHasCardNote,
     createdAt: Number(row.createdAt) || 0,
     updatedAt: Number(row.updatedAt) || 0,
     lastMessagePreview: cleanString(last?.content).slice(0, 240),
@@ -112,18 +177,22 @@ function readMessages(db, sessionId) {
 
 /**
  * @param {any} service
- * @param {{ paperId?: string; scopeType?: string; query?: string; limit?: number; offset?: number }} [options]
+ * @param {{ paperId?: string; scopeType?: string; query?: string; minMessageCount?: number; undistilledOnly?: boolean; limit?: number; offset?: number }} [options]
  */
 function listQaSessions(service, {
   paperId = '',
   scopeType = 'all',
   query = '',
+  minMessageCount = 0,
+  undistilledOnly = false,
   limit = 20,
   offset = 0,
 } = {}) {
   const safeScope = normalizeScopeType(scopeType);
   const safeLimit = boundedInt(limit, 20, 1, 50);
   const safeOffset = boundedInt(offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  const safeMinMessages = boundedInt(minMessageCount, 0, 0, 10000);
+  const onlyUndistilled = Boolean(undistilledOnly);
   const queryText = cleanString(query).toLowerCase();
   const wantedPaper = cleanString(paperId);
   const wantedCandidates = wantedPaper ? new Set(paperIdCandidates(wantedPaper)) : null;
@@ -132,6 +201,8 @@ function listQaSessions(service, {
     try { db?.close(); } catch {}
     return { sessions: [], total: 0, matchedTotal: 0, offset: safeOffset, hasMore: false, nextOffset: null };
   }
+
+  const distillation = loadDistillationLookup(service);
 
   try {
     const rows = readSessionRows(db);
@@ -142,16 +213,22 @@ function listQaSessions(service, {
       const selected = scopePaperIds(row);
       return wantedCandidates.has(workspace) || selected.some((id) => wantedCandidates.has(id));
     });
-    const matched = scoped.filter((row) => {
+    const matched = [];
+    for (const row of scoped) {
       const messages = readMessages(db, row.sessionId);
-      if (!queryText) return true;
-      return String(row.title ?? '').toLowerCase().includes(queryText)
-        || messages.some((message) => message.content.toLowerCase().includes(queryText));
-    });
-    const items = matched.slice(safeOffset, safeOffset + safeLimit).map((row) => {
-      const messages = readMessages(db, row.sessionId);
-      return sessionItem(row, messages);
-    });
+      if (safeMinMessages > 0 && messages.length < safeMinMessages) continue;
+      const distilledNoteIds = distillation.distilledBySessionId.get(String(row.sessionId)) ?? [];
+      if (onlyUndistilled && distilledNoteIds.length > 0) continue;
+      if (queryText) {
+        const hit = String(row.title ?? '').toLowerCase().includes(queryText)
+          || messages.some((message) => message.content.toLowerCase().includes(queryText));
+        if (!hit) continue;
+      }
+      matched.push({ row, messages });
+    }
+    const items = matched.slice(safeOffset, safeOffset + safeLimit).map(({ row, messages }) => (
+      sessionItem(row, messages, distillation)
+    ));
     const hasMore = safeOffset + items.length < matched.length;
     return {
       sessions: items,
@@ -227,7 +304,8 @@ function getQaSession(service, {
       messages.push(next);
       if (availableContent < content.length) break;
     }
-    const item = sessionItem(row, rawMessages);
+    const distillation = loadDistillationLookup(service);
+    const item = sessionItem(row, rawMessages, distillation);
     return {
       ...item,
       messages,

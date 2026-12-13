@@ -17,6 +17,7 @@ const UPDATABLE_PAPER_FIELDS = Object.freeze([
   'issn',
   'language',
   'citationKey',
+  'tier',
   'authorDetails',
   'userNote',
   'aiSummary',

@@ -1,15 +1,21 @@
 import clsx from 'clsx';
 import { useRef, useState, type DragEvent, type MouseEvent } from 'react';
 import {
+  Archive,
+  Bookmark,
   ChevronRight,
+  Database,
   FolderPlus,
   Pencil,
+  Plus,
+  RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { useAppLocale, useLocaleText } from '../../../i18n/uiLanguage';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import type {
   LiteratureCategory,
+  SavedLibraryView,
 } from '../../../types/library';
 import { useWheelScrollDelegate } from '../../../hooks/useWheelScrollDelegate';
 import {
@@ -25,7 +31,16 @@ interface LiteratureCategorySidebarProps {
   onSelectCategory: (categoryId: string) => void;
   onRenameCategory: (category: LiteratureCategory) => void;
   onDeleteCategory: (category: LiteratureCategory) => void;
+  onToggleCategoryDefaultRag?: (category: LiteratureCategory) => void;
+  onSetCategoryRagMembership?: (category: LiteratureCategory, enabled: boolean) => void;
   onCategoryMove: (categoryId: string, parentId: string | null) => void;
+  savedViews?: SavedLibraryView[];
+  activeSavedViewId?: string | null;
+  onSelectSavedView?: (view: SavedLibraryView) => void;
+  onCreateSavedView?: () => void;
+  onRenameSavedView?: (view: SavedLibraryView) => void;
+  onUpdateSavedViewRules?: (view: SavedLibraryView) => void;
+  onDeleteSavedView?: (view: SavedLibraryView) => void;
   externalDragOverCategoryId?: string | null;
   onCategoryDrop: (
     event: DragEvent<HTMLButtonElement>,
@@ -39,6 +54,12 @@ interface CategoryContextMenuState {
   category: FlatLiteratureCategory | null;
 }
 
+interface SavedViewContextMenuState {
+  x: number;
+  y: number;
+  view: SavedLibraryView;
+}
+
 export default function LiteratureCategorySidebar({
   categories,
   selectedCategoryId,
@@ -46,7 +67,16 @@ export default function LiteratureCategorySidebar({
   onSelectCategory,
   onRenameCategory,
   onDeleteCategory,
+  onToggleCategoryDefaultRag,
+  onSetCategoryRagMembership,
   onCategoryMove,
+  savedViews = [],
+  activeSavedViewId = null,
+  onSelectSavedView,
+  onCreateSavedView,
+  onRenameSavedView,
+  onUpdateSavedViewRules,
+  onDeleteSavedView,
   externalDragOverCategoryId = null,
   onCategoryDrop,
 }: LiteratureCategorySidebarProps) {
@@ -55,6 +85,8 @@ export default function LiteratureCategorySidebar({
   const rootRef = useRef<HTMLElement | null>(null);
   const handleWheelCapture = useWheelScrollDelegate({ rootRef });
   const [contextMenu, setContextMenu] = useState<CategoryContextMenuState | null>(null);
+  const [savedViewContextMenu, setSavedViewContextMenu] = useState<SavedViewContextMenuState | null>(null);
+  const [smartViewsCollapsed, setSmartViewsCollapsed] = useState(false);
   const [collapsedCategoryIds, setCollapsedCategoryIds] = useState<Set<string>>(() => new Set());
   const [dragOverCategoryId, setDragOverCategoryId] = useState<string | null>(null);
   const categoryIdsWithChildren = new Set(
@@ -186,6 +218,46 @@ export default function LiteratureCategorySidebar({
         icon: <Pencil className="h-4 w-4" strokeWidth={1.9} />,
         onSelect: () => onRenameCategory(category),
       },
+    );
+
+    if (onToggleCategoryDefaultRag || onSetCategoryRagMembership) {
+      entries.push({ type: 'separator', id: 'category-rag-separator' });
+    }
+
+    if (onToggleCategoryDefaultRag) {
+      const archiveOnly = category.defaultRagEnabled === false;
+      entries.push({
+        id: 'toggle-category-default-rag',
+        label: archiveOnly
+          ? l('新导入默认加入知识库', 'Default New Imports to KB')
+          : l('设为仅存档（新导入不入知识库）', 'Archive Only (Skip RAG on Import)'),
+        icon: archiveOnly
+          ? <Database className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />
+          : <Archive className="h-4 w-4 text-[var(--pq-text-muted)]" strokeWidth={1.9} />,
+        onSelect: () => onToggleCategoryDefaultRag(category),
+      });
+    }
+
+    if (onSetCategoryRagMembership) {
+      entries.push(
+        {
+          id: 'exclude-category-rag',
+          label: l('将该分类文献移出知识库', 'Exclude Category Papers from KB'),
+          disabled: category.paperCount === 0,
+          icon: <Archive className="h-4 w-4 text-[var(--pq-text-muted)]" strokeWidth={1.9} />,
+          onSelect: () => onSetCategoryRagMembership(category, false),
+        },
+        {
+          id: 'include-category-rag',
+          label: l('将该分类文献加入知识库', 'Include Category Papers in KB'),
+          disabled: category.paperCount === 0,
+          icon: <Database className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />,
+          onSelect: () => onSetCategoryRagMembership(category, true),
+        },
+      );
+    }
+
+    entries.push(
       { type: 'separator', id: 'delete-category-separator' },
       {
         id: 'delete-category',
@@ -330,6 +402,14 @@ export default function LiteratureCategorySidebar({
             )}
             <span className="shrink-0">{categoryIcon(category)}</span>
             <span className="truncate">{categoryDisplayName(category, locale)}</span>
+            {!category.isSystem && category.defaultRagEnabled === false ? (
+              <span
+                title={l('仅存档：导入该分类的新文献默认不加入本地知识库', 'Archive only: new papers imported here default to excluded from the local KB')}
+                className="shrink-0 rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pq-text-muted)]"
+              >
+                {l('不入库', 'No RAG')}
+              </span>
+            ) : null}
           </span>
           <span
             className={clsx(
@@ -397,6 +477,70 @@ export default function LiteratureCategorySidebar({
         <div className="space-y-1">
           {userCategories.map(renderCategoryRow)}
         </div>
+
+        {(onSelectSavedView || onCreateSavedView || savedViews.length > 0) ? (
+          <div className="mt-4 border-t border-[var(--pq-border)] pt-3">
+            <div className="mb-1.5 flex items-center justify-between px-1">
+              <button
+                type="button"
+                onClick={() => setSmartViewsCollapsed((current) => !current)}
+                aria-expanded={!smartViewsCollapsed}
+                className="flex min-w-0 items-center gap-1 text-[11px] font-semibold uppercase tracking-[0.1em] text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]"
+              >
+                <ChevronRight
+                  className={clsx('h-3.5 w-3.5 transition-transform', !smartViewsCollapsed && 'rotate-90')}
+                  strokeWidth={2}
+                />
+                <span>{l('智能视图', 'Smart Views')}</span>
+                <span className="ml-1 text-[10px] font-normal text-[var(--pq-text-faint)]">
+                  ({savedViews.length})
+                </span>
+              </button>
+              {onCreateSavedView ? (
+                <button
+                  type="button"
+                  onClick={onCreateSavedView}
+                  title={l('保存当前筛选为智能视图', 'Save current filters as Smart View')}
+                  aria-label={l('保存当前筛选为智能视图', 'Save current filters as Smart View')}
+                  className="pq-icon-button h-6 w-6"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+                </button>
+              ) : null}
+            </div>
+            {!smartViewsCollapsed ? (
+              savedViews.length === 0 ? (
+                <div className="px-2 py-1.5 text-[11px] text-[var(--pq-text-faint)]">
+                  {l('筛选后点击「保存为视图」可快速复用组合条件。', 'Apply filters and save a Smart View for one-click reuse.')}
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {savedViews.map((view) => (
+                    <button
+                      key={view.id}
+                      type="button"
+                      onClick={() => onSelectSavedView?.(view)}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        setContextMenu(null);
+                        setSavedViewContextMenu({ x: event.clientX, y: event.clientY, view });
+                      }}
+                      className={clsx(
+                        'flex w-full min-w-0 items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition',
+                        activeSavedViewId === view.id
+                          ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-accent-ring)]'
+                          : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                      )}
+                    >
+                      <Bookmark className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                      <span className="min-w-0 flex-1 truncate">{view.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       {contextMenu ? (
@@ -405,6 +549,38 @@ export default function LiteratureCategorySidebar({
           y={contextMenu.y}
           entries={contextMenuEntries()}
           onClose={closeContextMenu}
+        />
+      ) : null}
+
+      {savedViewContextMenu ? (
+        <Menu
+          x={savedViewContextMenu.x}
+          y={savedViewContextMenu.y}
+          entries={[
+            ...(onUpdateSavedViewRules ? [{
+              id: 'update-saved-view-rules',
+              label: l('用当前筛选覆盖视图规则', 'Update View with Current Filters'),
+              icon: <RefreshCw className="h-4 w-4" strokeWidth={1.9} />,
+              onSelect: () => onUpdateSavedViewRules(savedViewContextMenu.view),
+            }] : []),
+            ...(onRenameSavedView ? [{
+              id: 'rename-saved-view',
+              label: l('重命名视图', 'Rename View'),
+              icon: <Pencil className="h-4 w-4" strokeWidth={1.9} />,
+              onSelect: () => onRenameSavedView(savedViewContextMenu.view),
+            }] : []),
+            ...(onDeleteSavedView ? [
+              { type: 'separator' as const, id: 'delete-saved-view-sep' },
+              {
+                id: 'delete-saved-view',
+                label: l('删除视图', 'Delete View'),
+                tone: 'danger' as const,
+                icon: <Trash2 className="h-4 w-4" strokeWidth={1.9} />,
+                onSelect: () => onDeleteSavedView(savedViewContextMenu.view),
+              },
+            ] : []),
+          ]}
+          onClose={() => setSavedViewContextMenu(null)}
         />
       ) : null}
     </aside>

@@ -312,7 +312,7 @@ export function paperToBibtexEntry(
 
   const titleZh = paper.titleZh?.trim();
 
-  if (titleZh) {
+  if (titleZh && titleZh !== paper.title.trim()) {
     // BibLaTeX 有规范的 titleaddon 字段；BibTeX 方言放入 note 以兼容旧工具链。
     fields.push([dialect === 'biblatex' ? 'titleaddon' : 'note', escapeBibtexValue(titleZh)]);
   }

@@ -188,19 +188,32 @@ export default function PaperEditForm({
           <TextField label={l('论文语言', 'Paper Language')} value={draft.language} placeholder="en, zh-CN" error={errors.language ? translatedError(errors.language, l) : undefined} onChange={(language) => patch({ language })} />
           <TextField label={l('年份', 'Year')} value={draft.year} error={errors.year ? translatedError(errors.year, l) : undefined} onChange={(year) => patch({ year })} />
         </div>
-        <label className="block">
-          <span className="mb-1 block text-xs font-medium text-[var(--pq-text-muted)]">{l('文献类型', 'Item Type')}</span>
-          <select value={draft.itemType} onChange={(event) => patch({ itemType: event.target.value })} className="pq-input h-9 w-full px-2.5 text-sm">
-            <option value="journalArticle">{l('期刊论文', 'Journal Article')}</option>
-            <option value="book">{l('书籍', 'Book')}</option>
-            <option value="bookSection">{l('书籍章节', 'Book Section')}</option>
-            <option value="conferencePaper">{l('会议论文', 'Conference Paper')}</option>
-            <option value="thesis">{l('学位论文', 'Thesis')}</option>
-            <option value="report">{l('报告', 'Report')}</option>
-            <option value="preprint">{l('预印本', 'Preprint')}</option>
-            <option value="misc">{l('其他', 'Other')}</option>
-          </select>
-        </label>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-[var(--pq-text-muted)]">{l('文献类型', 'Item Type')}</span>
+            <select value={draft.itemType} onChange={(event) => patch({ itemType: event.target.value })} className="pq-input h-9 w-full px-2.5 text-sm">
+              <option value="journalArticle">{l('期刊论文', 'Journal Article')}</option>
+              <option value="book">{l('书籍', 'Book')}</option>
+              <option value="bookSection">{l('书籍章节', 'Book Section')}</option>
+              <option value="conferencePaper">{l('会议论文', 'Conference Paper')}</option>
+              <option value="thesis">{l('学位论文', 'Thesis')}</option>
+              <option value="report">{l('报告', 'Report')}</option>
+              <option value="preprint">{l('预印本', 'Preprint')}</option>
+              <option value="misc">{l('其他', 'Other')}</option>
+            </select>
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-[var(--pq-text-muted)]">{l('分档 / 角色', 'Tier / Role')}</span>
+            <select value={draft.tier} onChange={(event) => patch({ tier: event.target.value })} className="pq-input h-9 w-full px-2.5 text-sm">
+              <option value="">{l('未分档', 'Untiered')}</option>
+              <option value="T1">{l('T1 核心精读', 'T1 Core')}</option>
+              <option value="T2">{l('T2 重点参考', 'T2 Important')}</option>
+              <option value="T3">{l('T3 一般了解', 'T3 Background')}</option>
+              <option value="ref">{l('ref 工具参考', 'ref Reference')}</option>
+              <option value="archive">{l('archive 仅存档', 'archive Archive')}</option>
+            </select>
+          </label>
+        </div>
         <div>
           <div className="mb-1 flex items-center justify-between text-xs font-medium text-[var(--pq-text-muted)]">
             {l('作者', 'Authors')}

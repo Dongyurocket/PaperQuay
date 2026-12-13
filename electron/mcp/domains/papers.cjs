@@ -2,6 +2,7 @@
 
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { searchPapers } = require('./papersSearch.cjs');
 
 /** @returns {any} */
 function loadLibraryDatabaseStore() {
@@ -11,220 +12,6 @@ function loadLibraryDatabaseStore() {
 /** @returns {any} */
 function loadCitationFormat() {
   return require('../citationFormat.cjs');
-}
-
-/**
- * @param {any} service
- * @param {Record<string, any>} [options]
- */
-function searchPapers(service, {
-  query = '',
-  tag = '',
-  categoryId = '',
-  limit = 10,
-  offset = 0,
-  author = '',
-  yearFrom = null,
-  yearTo = null,
-  ragEnabled = null,
-  sort = '',
-} = {}) {
-  const db = service.getLibraryDb();
-  if (!db) {
-    return {
-      papers: [],
-      total: 0,
-      message: `Library database not found at: ${service.appPaths.libraryDatabasePath}`,
-    };
-  }
-
-  try {
-    const cleanQuery = cleanString(query).toLowerCase();
-    const cleanTag = cleanString(tag).toLowerCase();
-    const safeLimit = Math.max(1, Math.min(50, Number(limit) || 10));
-    const paperCols = getTableColumns(db, 'papers');
-
-    /** @type {string[]} */
-    const conditions = [];
-    /** @type {any[]} */
-    const params = [];
-
-    if (cleanTag) {
-      conditions.push(`p.id IN (SELECT paper_id FROM tags WHERE lower(name) = ?)`);
-      params.push(cleanTag);
-    }
-
-    const cleanCategoryId = cleanString(categoryId);
-    if (cleanCategoryId) {
-      const categoryRow = db.prepare(
-        `SELECT id, is_system AS isSystem, system_key AS systemKey FROM categories WHERE id = ?`,
-      ).get(cleanCategoryId);
-      if (!categoryRow) throw new Error(`Category does not exist: ${cleanCategoryId}`);
-
-      if (categoryRow.systemKey === 'favorites') {
-        conditions.push(`p.is_favorite = 1`);
-      } else if (categoryRow.systemKey === 'uncategorized') {
-        conditions.push(`p.id NOT IN (SELECT paper_id FROM paper_categories)`);
-      } else if (categoryRow.systemKey === 'recent') {
-        conditions.push(`p.id IN (SELECT id FROM papers ORDER BY imported_at DESC, title LIMIT 30)`);
-      } else if (!categoryRow.systemKey) {
-        const allowed = new Set([cleanCategoryId]);
-        const allCategories = db.prepare(`SELECT id, parent_id AS parentId FROM categories`).all();
-        let changed = true;
-        while (changed) {
-          changed = false;
-          for (const row of allCategories) {
-            if (row.parentId && allowed.has(row.parentId) && !allowed.has(row.id)) {
-              allowed.add(row.id);
-              changed = true;
-            }
-          }
-        }
-        const placeholders = [...allowed].map(() => '?').join(', ');
-        conditions.push(`p.id IN (SELECT paper_id FROM paper_categories WHERE category_id IN (${placeholders}))`);
-        params.push(...allowed);
-      }
-    }
-
-    const titleZhMatch = paperCols.has('title_zh') ? "OR lower(COALESCE(p.title_zh, '')) LIKE ?" : '';
-
-    const cleanAuthor = cleanString(author).toLowerCase();
-    if (cleanAuthor) {
-      conditions.push(`p.id IN (SELECT paper_id FROM authors WHERE lower(name) LIKE ?)`);
-      params.push(`%${cleanAuthor}%`);
-    }
-
-    const parsedYearFrom = Number(yearFrom);
-    if (Number.isFinite(parsedYearFrom) && parsedYearFrom > 0) {
-      conditions.push(`TRIM(COALESCE(p.year, '')) != '' AND CAST(p.year AS INTEGER) >= ?`);
-      params.push(Math.floor(parsedYearFrom));
-    }
-    const parsedYearTo = Number(yearTo);
-    if (Number.isFinite(parsedYearTo) && parsedYearTo > 0) {
-      conditions.push(`TRIM(COALESCE(p.year, '')) != '' AND CAST(p.year AS INTEGER) > 0 AND CAST(p.year AS INTEGER) <= ?`);
-      params.push(Math.floor(parsedYearTo));
-    }
-
-    if (ragEnabled === true || ragEnabled === false) {
-      if (paperCols.has('rag_enabled')) {
-        conditions.push(ragEnabled ? 'p.rag_enabled != 0' : 'p.rag_enabled = 0');
-      } else if (ragEnabled === false) {
-        conditions.push('1 = 0');
-      }
-    }
-
-    if (cleanQuery) {
-      conditions.push(`(
-        lower(p.title) LIKE ?
-        ${titleZhMatch}
-        OR lower(COALESCE(p.publication, '')) LIKE ?
-        OR lower(COALESCE(p.doi, '')) LIKE ?
-        OR lower(COALESCE(p.abstract_text, '')) LIKE ?
-        OR p.id IN (SELECT paper_id FROM authors WHERE lower(name) LIKE ?)
-        OR p.id IN (SELECT paper_id FROM paper_keywords WHERE lower(keyword) LIKE ?)
-        OR p.id IN (SELECT paper_id FROM tags WHERE lower(name) LIKE ?)
-      )`);
-      const pattern = `%${cleanQuery}%`;
-      params.push(pattern);
-      if (paperCols.has('title_zh')) params.push(pattern);
-      params.push(pattern, pattern, pattern, pattern, pattern, pattern);
-    }
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const matchCount = conditions.length > 0
-      ? Number(db.prepare(`SELECT COUNT(*) AS n FROM papers p ${whereClause}`).get(...params)?.n) || 0
-      : Number(db.prepare('SELECT COUNT(*) AS n FROM papers').get()?.n) || 0;
-    const safeOffset = boundedInt(offset, 0, 0, 100000);
-    const orderBy = sort === 'recent'
-      ? `${paperCols.has('imported_at') ? 'p.imported_at' : 'p.updated_at'} DESC, p.title`
-      : sort === 'year'
-        ? 'CAST(p.year AS INTEGER) DESC, p.title'
-        : sort === 'title'
-          ? 'lower(p.title)'
-          : 'p.sort_order, p.updated_at DESC';
-    const titleZhSelect = paperCols.has('title_zh') ? 'p.title_zh AS titleZh,' : 'NULL AS titleZh,';
-    const itemTypeSelect = paperCols.has('item_type') ? 'p.item_type AS itemType,' : "'journalArticle' AS itemType,";
-    const ragEnabledSelect = paperCols.has('rag_enabled') ? 'p.rag_enabled AS ragEnabled,' : '1 AS ragEnabled,';
-
-    const sql = `
-      SELECT
-        p.id,
-        p.title,
-        ${titleZhSelect}
-        p.year,
-        p.publication,
-        p.doi,
-        p.url,
-        ${paperCols.has('language') ? 'p.language AS language,' : 'NULL AS language,'}
-        ${paperCols.has('citation_key') ? 'p.citation_key AS citationKey,' : 'NULL AS citationKey,'}
-        ${itemTypeSelect}
-        ${ragEnabledSelect}
-        p.is_favorite AS isFavorite,
-        p.updated_at AS updatedAt
-      FROM papers p
-      ${whereClause}
-      ORDER BY ${orderBy}
-      LIMIT ? OFFSET ?
-    `;
-
-    params.push(safeLimit, safeOffset);
-    const rows = db.prepare(sql).all(...params);
-
-    const paperIds = rows.map((/** @type {any} */ r) => r.id);
-    /** @type {Map<string, string[]>} */
-    const authorsByPaper = new Map();
-    /** @type {Map<string, string[]>} */
-    const tagsByPaper = new Map();
-
-    if (paperIds.length > 0) {
-      const placeholders = paperIds.map(() => '?').join(', ');
-      const authorRows = db.prepare(`
-        SELECT paper_id, name FROM authors WHERE paper_id IN (${placeholders}) ORDER BY paper_id, sort_order
-      `).all(...paperIds);
-      for (const row of authorRows) {
-        const list = authorsByPaper.get(row.paper_id) ?? [];
-        list.push(row.name);
-        authorsByPaper.set(row.paper_id, list);
-      }
-
-      const tagRows = db.prepare(`
-        SELECT paper_id, name FROM tags WHERE paper_id IN (${placeholders}) ORDER BY paper_id, sort_order
-      `).all(...paperIds);
-      for (const row of tagRows) {
-        const list = tagsByPaper.get(row.paper_id) ?? [];
-        list.push(row.name);
-        tagsByPaper.set(row.paper_id, list);
-      }
-    }
-
-    const papers = rows.map((/** @type {any} */ row) => ({
-      id: row.id,
-      title: row.title,
-      titleZh: row.titleZh || null,
-      authors: authorsByPaper.get(row.id) || [],
-      year: row.year || null,
-      publication: row.publication || null,
-      doi: row.doi || null,
-      url: row.url || null,
-      language: row.language || null,
-      citationKey: row.citationKey || null,
-      itemType: row.itemType || 'journalArticle',
-      tags: tagsByPaper.get(row.id) || [],
-      isFavorite: Boolean(row.isFavorite),
-      ragEnabled: row.ragEnabled !== 0 && row.ragEnabled !== false,
-      updatedAt: Number(row.updatedAt) || 0,
-    }));
-
-    return {
-      papers,
-      total: papers.length,
-      matchedTotal: matchCount,
-      offset: safeOffset,
-      hasMore: safeOffset + papers.length < matchCount,
-    };
-  } finally {
-    db.close();
-  }
 }
 
 /**
@@ -606,6 +393,7 @@ function getPaperBrief(service, {
       publication: details.publication,
       doi: details.doi,
       itemType: details.itemType,
+      tier: details.tier ?? null,
       keywords: details.keywords,
       tags: details.tags,
       categoryIds: details.categoryIds,
@@ -659,9 +447,10 @@ function getPaperDetails(service, { paperId } = {}) {
     const authorCols = getTableColumns(db, 'authors');
     const affiliationSelect = authorCols.has('affiliation') ? 'affiliation' : 'NULL AS affiliation';
     const orcidSelect = authorCols.has('orcid') ? 'orcid' : 'NULL AS orcid';
+    const rorIdSelect = authorCols.has('ror_id') ? 'ror_id AS rorId' : 'NULL AS rorId';
     const authors = db.prepare(`
       SELECT id, name, given_name AS givenName, family_name AS familyName,
-        ${affiliationSelect}, ${orcidSelect}, sort_order AS sortOrder
+        ${affiliationSelect}, ${orcidSelect}, ${rorIdSelect}, sort_order AS sortOrder
       FROM authors WHERE paper_id = ? ORDER BY sort_order
     `).all(id);
 
@@ -702,6 +491,7 @@ function getPaperDetails(service, { paperId } = {}) {
       language: paper.language || null,
       citationKey: paper.citation_key || null,
       itemType: paper.item_type || 'journalArticle',
+      tier: paper.tier || null,
       publisher: paper.publisher || null,
       institution: paper.institution || null,
       reportNumber: paper.report_number || null,
@@ -752,6 +542,7 @@ function listCategories(service) {
       sortOrder: category.sortOrder ?? 0,
       isSystem: Boolean(category.isSystem),
       systemKey: category.systemKey ?? null,
+      defaultRagEnabled: category.isSystem ? true : category.defaultRagEnabled !== false,
       paperCount: category.paperCount ?? 0,
       updatedAt: category.updatedAt ?? null,
     }));

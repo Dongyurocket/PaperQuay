@@ -9,7 +9,11 @@ description: 当用户要在 PaperQuay 搜索、创建、修改或整理笔记�
 
 ## 主要工具
 
-只读：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`。写入：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`。
+只读：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_qa_sessions`、`get_qa_session`。写入：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`。
+
+## 专项流程
+
+- **QA 定期蒸馏与总览保鲜**：当用户要求排查未沉淀的侧边栏问答、将问答转为带原文锚点的 `paper-card`/`qa` 笔记或刷新 `overview`/`log` 导航时，先读取 `references/qa-distill-and-overview-refresh.md`。
 
 ## 写入护栏
 

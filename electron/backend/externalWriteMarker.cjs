@@ -17,7 +17,7 @@ const MARKER_FILE = '.paperquay-external-writes.sqlite';
 const LEGACY_MARKER_FILE = '.paperquay-external-writes.json';
 const MARKER_VERSION = 1;
 
-const WRITE_SCOPES = ['library', 'notes'];
+const WRITE_SCOPES = ['library', 'notes', 'graph'];
 
 function externalWriteMarkerPath(dataDir) {
   return path.join(dataDir, MARKER_FILE);
@@ -32,6 +32,7 @@ function emptyState() {
     version: MARKER_VERSION,
     library: { revision: 0, updatedAt: null, source: null },
     notes: { revision: 0, updatedAt: null, source: null },
+    graph: { revision: 0, updatedAt: null, source: null },
   };
 }
 
@@ -83,6 +84,7 @@ function readLegacyState(dataDir) {
       version: MARKER_VERSION,
       library: normalizeScope(payload.library),
       notes: normalizeScope(payload.notes),
+      graph: normalizeScope(payload.graph),
     };
   } catch {
     return null;
@@ -98,9 +100,9 @@ function readExternalWriteMarker(dataDir) {
       db = new DatabaseSync(filePath, { readOnly: true, timeout: 5000 });
       const state = readStateFromDb(db);
       // 事务提交前崩溃可能留下空库（尚未播种旧 JSON）：此时仍以旧基线为准。
-      if (state.library.revision === 0 && state.notes.revision === 0) {
+      if (state.library.revision === 0 && state.notes.revision === 0 && state.graph.revision === 0) {
         const legacyState = readLegacyState(dataDir);
-        if (legacyState && (legacyState.library.revision > 0 || legacyState.notes.revision > 0)) {
+        if (legacyState && (legacyState.library.revision > 0 || legacyState.notes.revision > 0 || legacyState.graph.revision > 0)) {
           return { status: 'known', filePath, state: legacyState };
         }
       }
@@ -136,6 +138,7 @@ function readExternalWriteMarker(dataDir) {
         version: MARKER_VERSION,
         library: normalizeScope(payload.library),
         notes: normalizeScope(payload.notes),
+        graph: normalizeScope(payload.graph),
       },
     };
   } catch {
@@ -210,6 +213,7 @@ function externalWriteRevisions(state) {
   return {
     library: Number(state?.library?.revision) || 0,
     notes: Number(state?.notes?.revision) || 0,
+    graph: Number(state?.graph?.revision) || 0,
   };
 }
 

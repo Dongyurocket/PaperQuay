@@ -8,9 +8,17 @@ const {
   normalizeDoi,
   normalizeTitleForDuplicate,
 } = require('../shared/libraryDomain.cjs');
+const {
+  buildAuthorAliasMap,
+  findAuthorVariantCandidates,
+  normalizeAuthorKey,
+  normalizeRorId,
+} = require('../../src/shared/authorIdentity.cjs');
+const { normalizeAuthor } = require('./libraryStore.cjs');
 
 const OPENALEX_API_BASE = 'https://api.openalex.org';
 const LIBRARY_REFERENCE_PROGRESS_EVENT = 'paperquay://library-reference-progress';
+const LIBRARY_AFFILIATION_PROGRESS_EVENT = 'paperquay://library-affiliation-progress';
 const MAX_CROSSREF_REFERENCES_PER_PAPER = 200;
 const CROSSREF_CONCURRENCY = 3;
 
@@ -228,14 +236,41 @@ function mapOpenAlexWork(item) {
     item.locations?.find((location) => location?.source?.display_name)?.source?.display_name ||
     null;
   const doi = normalizeDoi(item.doi);
+  const authorDetails = (Array.isArray(item.authorships) ? item.authorships : [])
+    .map((authorship) => {
+      const name = cleanString(authorship?.author?.display_name || authorship?.raw_author_name);
+      if (!name) return null;
+      const institutions = Array.isArray(authorship?.institutions) ? authorship.institutions : [];
+      const institutionNames = [...new Set(
+        institutions.map((institution) => cleanString(institution?.display_name)).filter(Boolean),
+      )];
+      const rawAffiliations = [...new Set(
+        (Array.isArray(authorship?.raw_affiliation_strings) ? authorship.raw_affiliation_strings : [])
+          .map(cleanString)
+          .filter(Boolean),
+      )];
+      const affiliation = institutionNames.join('; ') || rawAffiliations.join('; ') || null;
+      const rorId = institutions.map((institution) => normalizeRorId(institution?.ror)).find(Boolean) ?? null;
+      const orcid = safeNormalizeOrcid(authorship?.author?.orcid);
+      return {
+        name,
+        givenName: null,
+        familyName: null,
+        affiliation,
+        ...(rorId ? { rorId } : {}),
+        orcid,
+      };
+    })
+    .filter(Boolean);
+  const language = canonicalizeBcp47Language(item.language);
 
   return {
     source: 'openalex',
     doi: doi || null,
     title: firstString(item.title, item.display_name),
-    authors: (item.authorships ?? [])
-      .map((authorship) => cleanString(authorship?.author?.display_name))
-      .filter(Boolean),
+    authors: authorDetails.map((author) => author.name),
+    ...(authorDetails.length > 0 ? { authorDetails } : {}),
+    ...(language ? { language } : {}),
     year: normalizeYear(item.publication_year ?? item.publication_date),
     publication: cleanString(publication) || null,
     url: firstString(item.primary_location?.landing_page_url, item.doi, item.id),
@@ -281,6 +316,163 @@ function mapCrossrefWork(item) {
   };
 }
 
+function normalizeAuthorDetailInput(author) {
+  const name = cleanString(author?.name);
+  if (!name) return null;
+  const rorId = normalizeRorId(author?.rorId ?? author?.ror_id);
+  return {
+    name,
+    givenName: cleanString(author?.givenName) || null,
+    familyName: cleanString(author?.familyName) || null,
+    affiliation: cleanString(author?.affiliation) || null,
+    ...(rorId ? { rorId } : {}),
+    orcid: safeNormalizeOrcid(author?.orcid),
+  };
+}
+
+function authorSurnameToken(author) {
+  const familyKey = normalizeAuthorKey(author?.familyName);
+  if (familyKey) {
+    const parts = familyKey.split(' ').filter(Boolean);
+    return parts[parts.length - 1] || '';
+  }
+  const key = normalizeAuthorKey(author?.name);
+  const parts = key.split(' ').filter(Boolean);
+  return parts.length >= 2 ? parts[parts.length - 1] : (parts[0] || '');
+}
+
+function alignAuthorIndex(targetList, incomingAuthor, incomingIndex, incomingLength, matchedIndices) {
+  const incomingOrcid = safeNormalizeOrcid(incomingAuthor?.orcid);
+  if (incomingOrcid) {
+    const byOrcid = targetList.findIndex(
+      (candidate, idx) => !matchedIndices.has(idx) && safeNormalizeOrcid(candidate?.orcid) === incomingOrcid,
+    );
+    if (byOrcid >= 0) return byOrcid;
+  }
+
+  const incomingKey = normalizeAuthorKey(incomingAuthor);
+  if (incomingKey) {
+    const byName = targetList.findIndex(
+      (candidate, idx) => !matchedIndices.has(idx) && normalizeAuthorKey(candidate) === incomingKey,
+    );
+    if (byName >= 0) return byName;
+  }
+
+  if (
+    targetList.length === incomingLength
+    && incomingIndex >= 0
+    && incomingIndex < targetList.length
+    && !matchedIndices.has(incomingIndex)
+  ) {
+    const targetSurname = authorSurnameToken(targetList[incomingIndex]);
+    const incomingSurname = authorSurnameToken(incomingAuthor);
+    if (targetSurname && incomingSurname && targetSurname.length >= 2 && targetSurname === incomingSurname) {
+      return incomingIndex;
+    }
+  }
+
+  return -1;
+}
+
+function mergeAuthorDetailEntry(base, incoming) {
+  const rorId = normalizeRorId(base.rorId ?? base.ror_id) || normalizeRorId(incoming.rorId ?? incoming.ror_id);
+  return {
+    name: base.name || incoming.name,
+    givenName: base.givenName || incoming.givenName || null,
+    familyName: base.familyName || incoming.familyName || null,
+    affiliation: base.affiliation || incoming.affiliation || null,
+    ...(rorId ? { rorId } : {}),
+    orcid: base.orcid || incoming.orcid || null,
+  };
+}
+
+function mergeAuthorDetailsLists(baseList, incomingList) {
+  const normalizedIncoming = (Array.isArray(incomingList) ? incomingList : [])
+    .map(normalizeAuthorDetailInput)
+    .filter(Boolean);
+  if (normalizedIncoming.length === 0) return baseList;
+  if (!Array.isArray(baseList) || baseList.length === 0) {
+    return normalizedIncoming;
+  }
+
+  const next = baseList.map((entry) => ({ ...entry }));
+  const matchedIndices = new Set();
+  normalizedIncoming.forEach((incoming, incomingIndex) => {
+    const matchIndex = alignAuthorIndex(next, incoming, incomingIndex, normalizedIncoming.length, matchedIndices);
+    if (matchIndex >= 0) {
+      matchedIndices.add(matchIndex);
+      next[matchIndex] = mergeAuthorDetailEntry(next[matchIndex], incoming);
+    }
+  });
+  return next;
+}
+
+function mergePaperAuthorAffiliations(existingAuthors, lookedUpDetails, { force = false } = {}) {
+  const existing = Array.isArray(existingAuthors) ? existingAuthors : [];
+  const incoming = (Array.isArray(lookedUpDetails) ? lookedUpDetails : [])
+    .map(normalizeAuthorDetailInput)
+    .filter(Boolean);
+  if (incoming.length === 0) {
+    return { authors: existing, changed: false };
+  }
+
+  if (existing.length === 0) {
+    return {
+      authors: incoming.map((detail, index) => normalizeAuthor(detail, index)),
+      changed: true,
+    };
+  }
+
+  let changed = false;
+  const matchedIndices = new Set();
+  const next = existing.map((author, index) => ({ ...author, sortOrder: Number(author.sortOrder ?? index) || index }));
+
+  incoming.forEach((detail, incomingIndex) => {
+    const matchIndex = alignAuthorIndex(next, detail, incomingIndex, incoming.length, matchedIndices);
+    if (matchIndex < 0) return;
+    matchedIndices.add(matchIndex);
+    const target = next[matchIndex];
+    const nextAffiliation = detail.affiliation && (force || !cleanString(target.affiliation))
+      ? detail.affiliation
+      : (target.affiliation ?? null);
+    const incomingRor = normalizeRorId(detail.rorId);
+    const existingRor = normalizeRorId(target.rorId ?? target.ror_id);
+    const nextRorId = incomingRor && (force || !existingRor) ? incomingRor : existingRor;
+    const nextOrcid = detail.orcid && (force || !safeNormalizeOrcid(target.orcid))
+      ? detail.orcid
+      : (target.orcid ?? null);
+    const nextGivenName = detail.givenName && !cleanString(target.givenName)
+      ? detail.givenName
+      : (target.givenName ?? null);
+    const nextFamilyName = detail.familyName && !cleanString(target.familyName)
+      ? detail.familyName
+      : (target.familyName ?? null);
+
+    if (
+      nextAffiliation !== (target.affiliation ?? null)
+      || nextRorId !== existingRor
+      || nextOrcid !== (target.orcid ?? null)
+      || nextGivenName !== (target.givenName ?? null)
+      || nextFamilyName !== (target.familyName ?? null)
+    ) {
+      changed = true;
+      next[matchIndex] = {
+        ...target,
+        givenName: nextGivenName,
+        familyName: nextFamilyName,
+        affiliation: nextAffiliation,
+        orcid: nextOrcid,
+        ...(nextRorId ? { rorId: nextRorId } : {}),
+      };
+      if (!nextRorId) {
+        delete next[matchIndex].rorId;
+      }
+    }
+  });
+
+  return { authors: next, changed };
+}
+
 function mergeMetadataResults(...results) {
   const usefulResults = results.filter(hasMetadataValue);
   if (usefulResults.length === 0) {
@@ -312,19 +504,14 @@ function mergeMetadataResults(...results) {
     if (merged.authors.length === 0 && Array.isArray(result.authors) && result.authors.length > 0) {
       merged.authors = result.authors.map(cleanString).filter(Boolean);
     }
-    if (merged.authorDetails.length === 0 && Array.isArray(result.authorDetails) && result.authorDetails.length > 0) {
-      merged.authorDetails = result.authorDetails
-        .map((author) => ({
-          name: cleanString(author?.name),
-          givenName: cleanString(author?.givenName) || null,
-          familyName: cleanString(author?.familyName) || null,
-          affiliation: cleanString(author?.affiliation) || null,
-          orcid: safeNormalizeOrcid(author?.orcid),
-        }))
-        .filter((author) => author.name);
+    if (Array.isArray(result.authorDetails) && result.authorDetails.length > 0) {
+      merged.authorDetails = mergeAuthorDetailsLists(merged.authorDetails, result.authorDetails);
     }
   }
 
+  if (merged.authors.length === 0 && merged.authorDetails.length > 0) {
+    merged.authors = merged.authorDetails.map((author) => author.name);
+  }
   if (merged.authorDetails.length === 0) delete merged.authorDetails;
   if (!merged.language) delete merged.language;
 
@@ -383,6 +570,17 @@ function emitLibraryReferenceProgress(sender, payload) {
   }
 
   sender.send('paperquay:event', LIBRARY_REFERENCE_PROGRESS_EVENT, {
+    updatedAt: Date.now(),
+    ...payload,
+  });
+}
+
+function emitLibraryAffiliationProgress(sender, payload) {
+  if (!sender || typeof sender.send !== 'function') {
+    return;
+  }
+
+  sender.send('paperquay:event', LIBRARY_AFFILIATION_PROGRESS_EVENT, {
     updatedAt: Date.now(),
     ...payload,
   });
@@ -449,6 +647,19 @@ async function fetchCrossrefReferences(doi, paperId = '', limits) {
 
 function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }) {
   return {
+    async library_list_tags() {
+      return store.listTags();
+    },
+
+    /** 详情表单的 citationKey 查重索引（只返回 id + key，不水合整库）。 */
+    async library_list_citation_keys() {
+      return store.listCitationKeys();
+    },
+
+    async library_get_paper_references({ paperId }) {
+      return store.loadReferences(cleanString(paperId));
+    },
+
     async library_fetch_paper_references({ paperId, force = false }) {
       const targetPaperId = cleanString(paperId);
       if (!targetPaperId) {
@@ -560,13 +771,170 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
 
       return mergeMetadataResults(openAlexResult, crossrefResult);
     },
+
+    /**
+     * @param {{ paperIds?: string[]; force?: boolean }} [args]
+     * @param {any} [event]
+     */
+    async library_backfill_author_affiliations({ paperIds, force = false } = {}, event) {
+      const settings = typeof store.loadSettings === 'function'
+        ? store.loadSettings()
+        : store.load().settings;
+      if (settings?.openAlexEnabled === false) {
+        throw new Error('OpenAlex metadata lookup is disabled in settings.');
+      }
+
+      const requestedIds = Array.isArray(paperIds)
+        ? [...new Set(paperIds.map(cleanString).filter(Boolean))]
+        : [];
+      const candidatePapers = requestedIds.length > 0
+        ? requestedIds
+          .map((paperId) => (typeof store.getPaper === 'function'
+            ? store.getPaper(paperId)
+            : store.load().papers.find((item) => item.id === paperId)))
+          .filter(Boolean)
+        : store.load().papers;
+
+      const targets = candidatePapers.filter((paper) => {
+        if (!normalizeDoi(paper.doi) && !cleanString(paper.title)) return false;
+        if (force) return true;
+        const authors = Array.isArray(paper.authors) ? paper.authors : [];
+        if (authors.length === 0) return true;
+        return authors.some((author) => !cleanString(author?.affiliation) || !normalizeRorId(author?.rorId ?? author?.ror_id));
+      });
+
+      let completed = 0;
+      let updated = 0;
+      let skipped = candidatePapers.length - targets.length;
+      let failed = 0;
+      /** @type {string[]} */
+      const updatedPaperIds = [];
+
+      emitLibraryAffiliationProgress(event?.sender, {
+        status: 'running',
+        current: 0,
+        total: targets.length,
+        updated,
+        skipped,
+        failed,
+      });
+
+      await runWithConcurrency(targets, CROSSREF_CONCURRENCY, async (paper) => {
+        try {
+          const doi = normalizeDoi(paper.doi);
+          const title = cleanString(paper.title);
+          const lookedUp = await lookupOpenAlexMetadata({ doi, title, settings, limits: httpLimits });
+          const authorDetails = lookedUp?.authorDetails ?? [];
+          if (authorDetails.length === 0) {
+            skipped += 1;
+          } else {
+            let didChange = false;
+            if (typeof store.applyPaperChange === 'function') {
+              store.applyPaperChange({
+                paperId: paper.id,
+                change(current) {
+                  const merged = mergePaperAuthorAffiliations(current.authors, authorDetails, { force: Boolean(force) });
+                  if (!merged.changed) return false;
+                  current.authors = merged.authors;
+                  didChange = true;
+                  return true;
+                },
+              });
+            } else {
+              const merged = mergePaperAuthorAffiliations(paper.authors, authorDetails, { force: Boolean(force) });
+              if (merged.changed) {
+                store.savePaper({ ...paper, authors: merged.authors, updatedAt: Date.now() });
+                didChange = true;
+              }
+            }
+            if (didChange) {
+              updated += 1;
+              updatedPaperIds.push(paper.id);
+              graphSnapshotCache?.invalidate?.();
+            } else {
+              skipped += 1;
+            }
+          }
+        } catch (error) {
+          failed += 1;
+          console.warn(
+            `[PaperQuay] Failed to backfill OpenAlex affiliations for ${paper.id}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+
+        completed += 1;
+        emitLibraryAffiliationProgress(event?.sender, {
+          status: 'running',
+          current: completed,
+          total: targets.length,
+          paperId: paper.id,
+          title: paper.title,
+          updated,
+          skipped,
+          failed,
+        });
+        await delay(50);
+      });
+
+      const result = {
+        total: targets.length,
+        updated,
+        skipped,
+        failed,
+        updatedPaperIds,
+      };
+      emitLibraryAffiliationProgress(event?.sender, {
+        status: failed > 0 && updated === 0 ? 'error' : 'done',
+        current: targets.length,
+        total: targets.length,
+        ...result,
+      });
+      return result;
+    },
+
+    library_list_author_aliases() {
+      return typeof store.listAuthorAliases === 'function' ? store.listAuthorAliases() : [];
+    },
+
+    library_upsert_author_alias({ request }) {
+      if (typeof store.upsertAuthorAlias !== 'function') {
+        throw new Error('Author aliases store is unavailable');
+      }
+      const saved = store.upsertAuthorAlias(request);
+      graphSnapshotCache?.invalidate?.();
+      return saved;
+    },
+
+    library_delete_author_alias({ aliasKey }) {
+      if (typeof store.deleteAuthorAlias !== 'function') {
+        throw new Error('Author aliases store is unavailable');
+      }
+      const deleted = store.deleteAuthorAlias(aliasKey);
+      if (deleted) graphSnapshotCache?.invalidate?.();
+      return { deleted };
+    },
+
+    library_find_author_variant_candidates({ limit = 30 } = {}) {
+      const papers = store.load().papers;
+      const aliases = typeof store.listAuthorAliases === 'function' ? store.listAuthorAliases() : [];
+      return findAuthorVariantCandidates(papers, buildAuthorAliasMap(aliases), {
+        limit: Math.max(1, Math.min(100, Math.trunc(Number(limit) || 30))),
+      });
+    },
   };
 }
 
 module.exports = {
   CROSSREF_CONCURRENCY,
+  LIBRARY_AFFILIATION_PROGRESS_EVENT,
   createConcurrencyLimiter,
   createLibraryMetadataCommands,
   fetchCrossrefReferences,
+  lookupOpenAlexMetadata,
+  mapCrossrefWork,
+  mapOpenAlexWork,
+  mergeAuthorDetailsLists,
+  mergeMetadataResults,
+  mergePaperAuthorAffiliations,
   runWithConcurrency,
 };

@@ -20,7 +20,8 @@ export type GraphNodeShape =
   | 'round-rectangle'
   | 'diamond'
   | 'hexagon'
-  | 'rectangle';
+  | 'rectangle'
+  | 'octagon';
 
 export const GRAPH_NODE_COLORS: Record<KnowledgeGraphNodeType, string> = {
   paper: '#2563eb',
@@ -28,6 +29,7 @@ export const GRAPH_NODE_COLORS: Record<KnowledgeGraphNodeType, string> = {
   tag: '#d97706',
   category: '#7c3aed',
   reference: '#64748b',
+  institution: '#0d9488',
 };
 
 export const GRAPH_EDGE_COLORS: Record<KnowledgeGraphEdgeType, string> = {
@@ -40,6 +42,8 @@ export const GRAPH_EDGE_COLORS: Record<KnowledgeGraphEdgeType, string> = {
   paper_cites_paper: '#ef4444',
   paper_reference: '#64748b',
   co_author: '#06b6d4',
+  co_author_institution: '#0891b2',
+  cites_institution: '#f97316',
   custom_relation: '#14b8a6',
 };
 
@@ -54,6 +58,7 @@ export const DIRECTIONAL_EDGE_TYPES: ReadonlySet<KnowledgeGraphEdgeType> = new S
   'paper_reference',
   'note_paper',
   'note_link',
+  'cites_institution',
   'custom_relation',
 ]);
 
@@ -78,6 +83,8 @@ export function resolveNodeShape(type: KnowledgeGraphNodeType): GraphNodeShape {
       return 'hexagon';
     case 'reference':
       return 'rectangle';
+    case 'institution':
+      return 'octagon';
     case 'paper':
     default:
       return 'ellipse';
@@ -100,15 +107,15 @@ export function resolveNodeColor(
   mode: GraphColorMode,
 ): string {
   if (mode === 'cluster') {
-    return node.type === 'paper'
-      ? node.clusterColor || node.color || UNCATEGORIZED_COLOR
-      : GRAPH_NODE_COLORS[node.type];
+    if (node.type === 'paper') return node.clusterColor || node.color || UNCATEGORIZED_COLOR;
+    if (node.type === 'institution') return node.color || GRAPH_NODE_COLORS.institution;
+    return GRAPH_NODE_COLORS[node.type];
   }
 
   if (mode === 'category') {
-    return node.type === 'paper'
-      ? node.color || UNCATEGORIZED_COLOR
-      : GRAPH_NODE_COLORS[node.type];
+    if (node.type === 'paper') return node.color || UNCATEGORIZED_COLOR;
+    if (node.type === 'institution') return node.color || GRAPH_NODE_COLORS.institution;
+    return GRAPH_NODE_COLORS[node.type];
   }
 
   if (mode === 'year' && (node.type === 'paper' || node.type === 'reference')) {
@@ -304,13 +311,18 @@ export function resolveLodRatio(zoom: number, baseRatio = 0.2): number {
 /** B8 命名别名：LOD 可见边集合。 */
 export const computeLodVisibleEdgeIds = selectLodVisibleEdgeIds;
 
-export function nodeMatchesQuery(node: Pick<KnowledgeGraphNode, 'label' | 'subtitle' | 'tag' | 'categoryIds' | 'doi'>, query: string): boolean {  const normalized = query.trim().toLowerCase();
+export function nodeMatchesQuery(
+  node: Pick<KnowledgeGraphNode, 'label' | 'subtitle' | 'tag' | 'categoryIds' | 'doi' | 'rorId'>,
+  query: string,
+): boolean {
+  const normalized = query.trim().toLowerCase();
   if (!normalized) return false;
   return [
     node.label,
     node.subtitle,
     node.tag,
     node.doi,
+    node.rorId,
     ...(node.categoryIds ?? []),
   ]
     .filter(Boolean)
@@ -320,7 +332,7 @@ export function nodeMatchesQuery(node: Pick<KnowledgeGraphNode, 'label' | 'subti
 }
 
 export function matchGraphNodeIds(
-  nodes: readonly Pick<KnowledgeGraphNode, 'id' | 'label' | 'subtitle' | 'tag' | 'categoryIds' | 'doi'>[],
+  nodes: readonly Pick<KnowledgeGraphNode, 'id' | 'label' | 'subtitle' | 'tag' | 'categoryIds' | 'doi' | 'rorId'>[],
   query: string,
 ): Set<string> {
   const matched = new Set<string>();
@@ -702,8 +714,26 @@ export function localizeGraphNodeType(
       return l('分类', 'Collection');
     case 'reference':
       return l('引用', 'Reference');
+    case 'institution':
+      return l('机构 / 课题组', 'Institution');
     default:
       return String(type);
+  }
+}
+
+export function localizeInstitutionKind(
+  kind: KnowledgeGraphNode['institutionKind'],
+  l: (zh: string, en: string) => string,
+): string {
+  switch (kind) {
+    case 'ror':
+      return l('ROR 机构', 'ROR Institution');
+    case 'affiliation':
+      return l('机构名', 'Affiliation');
+    case 'group':
+      return l('自定义课题组', 'Research Group');
+    default:
+      return l('机构 / 课题组', 'Institution');
   }
 }
 

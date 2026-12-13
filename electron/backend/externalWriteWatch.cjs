@@ -19,7 +19,7 @@ function createExternalWriteWatcher({ dataDir, onChange }) {
   const check = () => {
     if (closed) return;
     const next = readRevisions();
-    for (const scope of ['library', 'notes']) {
+    for (const scope of ['library', 'notes', 'graph']) {
       if (next[scope] !== lastRevisions[scope]) {
         const payload = {
           scope,

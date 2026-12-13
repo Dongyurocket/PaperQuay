@@ -3,6 +3,12 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { DatabaseSync, sqlStringLiteral, withTransaction } = require('./nodeSqlite.cjs');
 const { cleanString, readJson, writeJsonSync } = require('./utils.cjs');
+const { normalizePaperYear } = require('./metadataValidation.cjs');
+const {
+  normalizeAuthorKey,
+  normalizeRorId,
+  safeNormalizeOrcid,
+} = require('../../src/shared/authorIdentity.cjs');
 const {
   buildLibraryFilter,
   libraryOrderClause,
@@ -41,6 +47,7 @@ function createSchema(db) {
       sort_order INTEGER NOT NULL,
       is_system INTEGER NOT NULL,
       system_key TEXT,
+      default_rag_enabled INTEGER NOT NULL DEFAULT 1,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -65,6 +72,7 @@ function createSchema(db) {
       issn TEXT,
       language TEXT,
       citation_key TEXT,
+      tier TEXT,
       imported_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       last_read_at INTEGER,
@@ -93,8 +101,18 @@ function createSchema(db) {
       family_name TEXT,
       affiliation TEXT,
       orcid TEXT,
+      ror_id TEXT,
       sort_order INTEGER NOT NULL,
       FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS author_aliases (
+      alias_key TEXT PRIMARY KEY,
+      canonical_key TEXT NOT NULL,
+      canonical_name TEXT NOT NULL,
+      canonical_orcid TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS tags (
@@ -206,11 +224,24 @@ function createSchema(db) {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS saved_views (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      filter_json TEXT NOT NULL,
+      sort_by TEXT,
+      sort_direction TEXT,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_papers_sort_order ON papers(sort_order);
     CREATE INDEX IF NOT EXISTS idx_papers_imported_at ON papers(imported_at);
     CREATE INDEX IF NOT EXISTS idx_papers_is_favorite ON papers(is_favorite);
     CREATE INDEX IF NOT EXISTS idx_attachments_paper_id ON attachments(paper_id);
     CREATE INDEX IF NOT EXISTS idx_authors_paper_id ON authors(paper_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_author_aliases_canonical_key ON author_aliases(canonical_key);
     CREATE INDEX IF NOT EXISTS idx_tags_paper_id ON tags(paper_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_paper_categories_category_id ON paper_categories(category_id);
     CREATE INDEX IF NOT EXISTS idx_paper_references_paper_id ON paper_references(paper_id);
@@ -230,10 +261,11 @@ function createSchema(db) {
       family_name TEXT,
       affiliation TEXT,
       orcid TEXT,
+      ror_id TEXT,
       sort_order INTEGER NOT NULL,
       FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
     )
-  `, 'id, paper_id, name, given_name, family_name, affiliation, orcid, sort_order');
+  `, 'id, paper_id, name, given_name, family_name, affiliation, orcid, ror_id, sort_order');
 
   migrateRepeatedIdListTable(db, 'tags', `
     CREATE TABLE tags (
@@ -265,8 +297,12 @@ function createSchema(db) {
   ensureColumn(db, 'papers', 'issn', 'TEXT');
   ensureColumn(db, 'papers', 'language', 'TEXT');
   ensureColumn(db, 'papers', 'citation_key', 'TEXT');
+  ensureColumn(db, 'papers', 'tier', 'TEXT');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_papers_tier ON papers(tier)');
   ensureColumn(db, 'authors', 'affiliation', 'TEXT');
   ensureColumn(db, 'authors', 'orcid', 'TEXT');
+  ensureColumn(db, 'authors', 'ror_id', 'TEXT');
+  ensureColumn(db, 'categories', 'default_rag_enabled', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'papers', 'rag_enabled', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'attachments', 'language', 'TEXT');
 
@@ -392,6 +428,7 @@ const PAPER_SELECT_COLUMNS = `
   issn,
   language,
   citation_key AS citationKey,
+  tier,
   imported_at AS importedAt,
   updated_at AS updatedAt,
   last_read_at AS lastReadAt,
@@ -416,6 +453,7 @@ const PAPER_SUMMARY_SELECT_COLUMNS = `
   year,
   publication,
   item_type AS itemType,
+  tier,
   imported_at AS importedAt,
   updated_at AS updatedAt,
   last_read_at AS lastReadAt,
@@ -430,10 +468,13 @@ const PAPER_SUMMARY_SELECT_COLUMNS = `
 function mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRows, attachmentRows }) {
   return paperRows.map((paper) => ({
     ...paper,
+    tier: paper.tier ?? null,
     isFavorite: Boolean(paper.isFavorite),
     ragEnabled: paper.ragEnabled !== 0 && paper.ragEnabled !== false,
     keywords: (keywordRows.get(paper.id) ?? []).map((row) => row.keyword),
-    authors: (authorRows.get(paper.id) ?? []).map(({ paper_id: _paperId, ...author }) => author),
+    authors: (authorRows.get(paper.id) ?? []).map(({ paper_id: _paperId, rorId, ...author }) => (
+      rorId ? { ...author, rorId } : author
+    )),
     tags: (tagRows.get(paper.id) ?? []).map(({ paper_id: _paperId, ...tag }) => tag),
     categoryIds: (categoryRows.get(paper.id) ?? []).map((row) => row.category_id),
     attachments: (attachmentRows.get(paper.id) ?? []).map(({ paper_id: _paperId, missing, ...attachment }) => ({
@@ -468,6 +509,7 @@ function hydratePaperRows(db, paperRows) {
       family_name AS familyName,
       affiliation,
       orcid,
+      ror_id AS rorId,
       sort_order AS sortOrder
     FROM authors
     WHERE paper_id IN (${placeholders})
@@ -584,6 +626,10 @@ function categoryCountsFromDb(db) {
 /** 分类列表 + 计数（替代 attachCategoryCounts(store.load())，不加载 papers）。 */
 function listCategoriesWithCountsFromDb(db) {
   const counts = categoryCountsFromDb(db);
+  const categoryCols = new Set(db.prepare('PRAGMA table_info(categories)').all().map((row) => row.name));
+  const defaultRagSelect = categoryCols.has('default_rag_enabled')
+    ? 'COALESCE(default_rag_enabled, 1) AS defaultRagEnabled,'
+    : '1 AS defaultRagEnabled,';
   const categories = db.prepare(`
     SELECT
       id,
@@ -592,17 +638,22 @@ function listCategoriesWithCountsFromDb(db) {
       sort_order AS sortOrder,
       is_system AS isSystem,
       system_key AS systemKey,
+      ${defaultRagSelect}
       created_at AS createdAt,
       updated_at AS updatedAt
     FROM categories
     ORDER BY is_system DESC, (parent_id IS NOT NULL), sort_order, name
   `).all();
 
-  return categories.map((category) => ({
-    ...category,
-    isSystem: Boolean(category.isSystem),
-    paperCount: category.isSystem ? counts.get(category.systemKey) ?? 0 : counts.get(category.id) ?? 0,
-  }));
+  return categories.map((category) => {
+    const isSystem = Boolean(category.isSystem);
+    return {
+      ...category,
+      isSystem,
+      defaultRagEnabled: isSystem ? true : (category.defaultRagEnabled !== 0 && category.defaultRagEnabled !== false),
+      paperCount: isSystem ? counts.get(category.systemKey) ?? 0 : counts.get(category.id) ?? 0,
+    };
+  });
 }
 
 function getPaperFromDb(db, paperId) {
@@ -695,6 +746,10 @@ function getPaperIdByAttachmentId(db, attachmentId) {
 
 function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
   const settings = loadKeyValueTable(db, 'library_settings');
+  const categoryCols = new Set(db.prepare('PRAGMA table_info(categories)').all().map((row) => row.name));
+  const defaultRagSelect = categoryCols.has('default_rag_enabled')
+    ? 'COALESCE(default_rag_enabled, 1) AS defaultRagEnabled,'
+    : '1 AS defaultRagEnabled,';
   const categories = db.prepare(`
     SELECT
       id,
@@ -703,15 +758,20 @@ function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
       sort_order AS sortOrder,
       is_system AS isSystem,
       system_key AS systemKey,
+      ${defaultRagSelect}
       created_at AS createdAt,
       updated_at AS updatedAt
     FROM categories
     ORDER BY is_system DESC, sort_order, name
-  `).all().map((category) => ({
-    ...category,
-    isSystem: Boolean(category.isSystem),
-    paperCount: 0,
-  }));
+  `).all().map((category) => {
+    const isSystem = Boolean(category.isSystem);
+    return {
+      ...category,
+      isSystem,
+      defaultRagEnabled: isSystem ? true : (category.defaultRagEnabled !== 0 && category.defaultRagEnabled !== false),
+      paperCount: 0,
+    };
+  });
   const authorRows = rowsByPaperId(db.prepare(`
     SELECT
       paper_id,
@@ -721,6 +781,7 @@ function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
       family_name AS familyName,
       affiliation,
       orcid,
+      ror_id AS rorId,
       sort_order AS sortOrder
     FROM authors
     ORDER BY paper_id, sort_order
@@ -988,6 +1049,7 @@ const PAPER_TABLE_COLUMNS = [
   'issn',
   'language',
   'citation_key',
+  'tier',
   'imported_at',
   'updated_at',
   'last_read_at',
@@ -1035,6 +1097,7 @@ function paperRowValues(paper) {
     paper.issn ?? null,
     paper.language ?? null,
     paper.citationKey ?? null,
+    paper.tier ?? null,
     Number(paper.importedAt) || 0,
     Number(paper.updatedAt) || 0,
     paper.lastReadAt ?? null,
@@ -1070,8 +1133,8 @@ function createPaperWriters(db) {
     VALUES (?, ?, ?)
   `);
   const insertAuthor = db.prepare(`
-    INSERT INTO authors (id, paper_id, name, given_name, family_name, affiliation, orcid, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO authors (id, paper_id, name, given_name, family_name, affiliation, orcid, ror_id, sort_order)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertTag = db.prepare(`
     INSERT INTO tags (id, paper_id, name, color, sort_order)
@@ -1120,6 +1183,7 @@ function createPaperWriters(db) {
           author.familyName ?? null,
           author.affiliation ?? null,
           author.orcid ?? null,
+          normalizeRorId(author.rorId ?? author.ror_id),
           Number(author.sortOrder ?? index) || 0,
         );
       });
@@ -1168,6 +1232,25 @@ function savePaperToDb(db, paper) {
   withTransaction(db, () => {
     writePaperRowAndRelations(db, paper);
   });
+  return paper;
+}
+
+/**
+ * 新建导入事务：写入文献并在显式/分类默认 `ragEnabled === false` 时同事务落盘 `rag_enabled = 0`，
+ * 不破坏 `savePaper` / `PAPER_UPSERT_ASSIGNMENTS` 永不覆写已有 `rag_enabled` 的不变式。
+ * @param {any} db
+ * @param {any} paper
+ * @param {{ ragEnabled?: boolean }} [options]
+ */
+function saveImportedPaperToDb(db, paper, { ragEnabled = true } = {}) {
+  const effectiveRagEnabled = ragEnabled !== false;
+  withTransaction(db, () => {
+    writePaperRowAndRelations(db, paper);
+    if (!effectiveRagEnabled) {
+      db.prepare('UPDATE papers SET rag_enabled = 0 WHERE id = ?').run(paper.id);
+    }
+  });
+  paper.ragEnabled = effectiveRagEnabled;
   return paper;
 }
 
@@ -1244,7 +1327,7 @@ function saveCategoryToDb(db, category, { expectedUpdatedAt, requireVersion = fa
   const idValue = cleanString(category?.id);
   if (!idValue) throw new Error('Category id is required');
   const existing = db.prepare(
-    'SELECT updated_at AS updatedAt, parent_id AS parentId FROM categories WHERE id = ?',
+    'SELECT updated_at AS updatedAt, parent_id AS parentId, COALESCE(default_rag_enabled, 1) AS defaultRagEnabled FROM categories WHERE id = ?',
   ).get(idValue);
 
   if (existing) {
@@ -1253,8 +1336,18 @@ function saveCategoryToDb(db, category, { expectedUpdatedAt, requireVersion = fa
     throw versionConflictError('category', idValue, expectedUpdatedAt, null);
   }
 
+  const isSystem = Boolean(category.isSystem);
+  const defaultRagEnabled = isSystem
+    ? true
+    : typeof category.defaultRagEnabled === 'boolean'
+      ? category.defaultRagEnabled
+      : existing
+        ? existing.defaultRagEnabled !== 0
+        : true;
   const next = {
     ...category,
+    isSystem,
+    defaultRagEnabled,
     updatedAt: existing ? nextUpdatedAt(existing.updatedAt) : (Number(category.updatedAt) || Date.now()),
   };
 
@@ -1264,14 +1357,15 @@ function saveCategoryToDb(db, category, { expectedUpdatedAt, requireVersion = fa
   }
   db.prepare(`
     INSERT INTO categories (
-      id, name, parent_id, sort_order, is_system, system_key, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      id, name, parent_id, sort_order, is_system, system_key, default_rag_enabled, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (id) DO UPDATE SET
       name = excluded.name,
       parent_id = excluded.parent_id,
       sort_order = excluded.sort_order,
       is_system = excluded.is_system,
       system_key = excluded.system_key,
+      default_rag_enabled = excluded.default_rag_enabled,
       updated_at = excluded.updated_at
   `).run(
     idValue,
@@ -1280,21 +1374,266 @@ function saveCategoryToDb(db, category, { expectedUpdatedAt, requireVersion = fa
     Number(next.sortOrder) || 0,
     boolToInteger(next.isSystem),
     next.systemKey ?? null,
+    boolToInteger(next.defaultRagEnabled),
     Number(next.createdAt) || Date.now(),
     Number(next.updatedAt) || Date.now(),
   );
 
-  return { ...next, isSystem: Boolean(next.isSystem) };
+  return { ...next, isSystem: Boolean(next.isSystem), defaultRagEnabled };
 }
 
 function getCategoryFromDb(db, categoryId) {
   const row = db.prepare(`
     SELECT id, name, parent_id AS parentId, sort_order AS sortOrder,
       is_system AS isSystem, system_key AS systemKey,
+      COALESCE(default_rag_enabled, 1) AS defaultRagEnabled,
       created_at AS createdAt, updated_at AS updatedAt
     FROM categories WHERE id = ?
   `).get(cleanString(categoryId));
-  return row ? { ...row, isSystem: Boolean(row.isSystem) } : null;
+  if (!row) return null;
+  const isSystem = Boolean(row.isSystem);
+  return {
+    ...row,
+    isSystem,
+    defaultRagEnabled: isSystem ? true : (row.defaultRagEnabled !== 0 && row.defaultRagEnabled !== false),
+  };
+}
+
+function mapSavedViewRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    filterJson: row.filterJson,
+    filters: parseJsonValue(row.filterJson, {}),
+    sortBy: row.sortBy ?? null,
+    sortDirection: row.sortDirection ?? null,
+    pinned: Boolean(row.pinned),
+    sortOrder: Number(row.sortOrder) || 0,
+    createdAt: Number(row.createdAt) || 0,
+    updatedAt: Number(row.updatedAt) || 0,
+  };
+}
+
+function listSavedViewsFromDb(db) {
+  return db.prepare(`
+    SELECT
+      id,
+      name,
+      filter_json AS filterJson,
+      sort_by AS sortBy,
+      sort_direction AS sortDirection,
+      pinned,
+      sort_order AS sortOrder,
+      created_at AS createdAt,
+      updated_at AS updatedAt
+    FROM saved_views
+    ORDER BY pinned DESC, sort_order ASC, created_at ASC, id ASC
+  `).all().map(mapSavedViewRow);
+}
+
+function getSavedViewFromDb(db, viewId) {
+  const row = db.prepare(`
+    SELECT
+      id,
+      name,
+      filter_json AS filterJson,
+      sort_by AS sortBy,
+      sort_direction AS sortDirection,
+      pinned,
+      sort_order AS sortOrder,
+      created_at AS createdAt,
+      updated_at AS updatedAt
+    FROM saved_views
+    WHERE id = ?
+  `).get(cleanString(viewId));
+  return mapSavedViewRow(row);
+}
+
+function saveSavedViewToDb(db, view) {
+  const idValue = cleanString(view?.id);
+  const name = cleanString(view?.name);
+  if (!idValue) throw new Error('Saved view id is required');
+  if (!name) throw new Error('Saved view name cannot be empty');
+  const filterJson = typeof view.filterJson === 'string'
+    ? view.filterJson
+    : JSON.stringify(view.filters ?? {});
+  const existing = getSavedViewFromDb(db, idValue);
+  const createdAt = existing ? existing.createdAt : (Number(view.createdAt) || Date.now());
+  const updatedAt = existing ? nextUpdatedAt(existing.updatedAt) : (Number(view.updatedAt) || createdAt);
+  const sortOrder = view.sortOrder != null
+    ? Number(view.sortOrder) || 0
+    : existing
+      ? existing.sortOrder
+      : (Number(db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM saved_views').get()?.next) || 0);
+
+  db.prepare(`
+    INSERT INTO saved_views (
+      id, name, filter_json, sort_by, sort_direction, pinned, sort_order, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (id) DO UPDATE SET
+      name = excluded.name,
+      filter_json = excluded.filter_json,
+      sort_by = excluded.sort_by,
+      sort_direction = excluded.sort_direction,
+      pinned = excluded.pinned,
+      sort_order = excluded.sort_order,
+      updated_at = excluded.updated_at
+  `).run(
+    idValue,
+    name,
+    filterJson,
+    cleanString(view.sortBy) || null,
+    view.sortDirection === 'asc' || view.sortDirection === 'desc' ? view.sortDirection : null,
+    boolToInteger(view.pinned),
+    sortOrder,
+    createdAt,
+    updatedAt,
+  );
+  return getSavedViewFromDb(db, idValue);
+}
+
+function deleteSavedViewFromDb(db, viewId) {
+  const idValue = cleanString(viewId);
+  if (!idValue) return false;
+  const result = db.prepare('DELETE FROM saved_views WHERE id = ?').run(idValue);
+  return Number(result.changes) > 0;
+}
+
+function normalizeAliasKeyInput(value) {
+  const raw = cleanString(value);
+  if (!raw) return '';
+  if (raw.toLowerCase().startsWith('orcid:')) {
+    const orcid = safeNormalizeOrcid(raw.slice(6));
+    return orcid ? `orcid:${orcid}` : '';
+  }
+  return normalizeAuthorKey(raw);
+}
+
+function mapAuthorAliasRow(row) {
+  if (!row) return null;
+  return {
+    aliasKey: row.aliasKey,
+    canonicalKey: row.canonicalKey,
+    canonicalName: row.canonicalName,
+    canonicalOrcid: row.canonicalOrcid ?? null,
+    createdAt: Number(row.createdAt) || 0,
+    updatedAt: Number(row.updatedAt) || 0,
+  };
+}
+
+function listAuthorAliasesFromDb(db) {
+  return db.prepare(`
+    SELECT
+      alias_key AS aliasKey,
+      canonical_key AS canonicalKey,
+      canonical_name AS canonicalName,
+      canonical_orcid AS canonicalOrcid,
+      created_at AS createdAt,
+      updated_at AS updatedAt
+    FROM author_aliases
+    ORDER BY canonical_name ASC, alias_key ASC
+  `).all().map(mapAuthorAliasRow);
+}
+
+function upsertAuthorAliasToDb(db, input = {}) {
+  const aliasKey = normalizeAliasKeyInput(input.aliasKey ?? input.alias_key ?? input.aliasName);
+  const canonicalOrcid = safeNormalizeOrcid(input.canonicalOrcid ?? input.canonical_orcid);
+  const canonicalName = cleanString(input.canonicalName ?? input.canonical_name);
+  const canonicalKey = normalizeAliasKeyInput(
+    input.canonicalKey ?? input.canonical_key ?? (canonicalOrcid ? `orcid:${canonicalOrcid}` : canonicalName),
+  );
+  if (!aliasKey) throw new Error('Author aliasKey is required');
+  if (!canonicalKey) throw new Error('Author canonicalKey is required');
+  if (!canonicalName) throw new Error('Author canonicalName is required');
+  if (aliasKey === canonicalKey) {
+    throw new Error('Author aliasKey and canonicalKey must differ');
+  }
+
+  const existing = db.prepare(
+    'SELECT created_at AS createdAt, updated_at AS updatedAt FROM author_aliases WHERE alias_key = ?',
+  ).get(aliasKey);
+  const createdAt = existing ? Number(existing.createdAt) || Date.now() : (Number(input.createdAt) || Date.now());
+  const updatedAt = existing ? nextUpdatedAt(existing.updatedAt) : (Number(input.updatedAt) || createdAt);
+
+  db.prepare(`
+    INSERT INTO author_aliases (
+      alias_key, canonical_key, canonical_name, canonical_orcid, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT (alias_key) DO UPDATE SET
+      canonical_key = excluded.canonical_key,
+      canonical_name = excluded.canonical_name,
+      canonical_orcid = excluded.canonical_orcid,
+      updated_at = excluded.updated_at
+  `).run(aliasKey, canonicalKey, canonicalName, canonicalOrcid, createdAt, updatedAt);
+
+  const row = db.prepare(`
+    SELECT
+      alias_key AS aliasKey,
+      canonical_key AS canonicalKey,
+      canonical_name AS canonicalName,
+      canonical_orcid AS canonicalOrcid,
+      created_at AS createdAt,
+      updated_at AS updatedAt
+    FROM author_aliases
+    WHERE alias_key = ?
+  `).get(aliasKey);
+  return mapAuthorAliasRow(row);
+}
+
+function deleteAuthorAliasFromDb(db, aliasKey) {
+  const key = normalizeAliasKeyInput(aliasKey);
+  if (!key) return false;
+  const result = db.prepare('DELETE FROM author_aliases WHERE alias_key = ?').run(key);
+  return Number(result.changes) > 0;
+}
+
+/**
+ * 收集非系统分类及其全部后代分类下的去重文献 ID，以及其中同时归属其他分类的共享文献 ID。
+ */
+function listCategorySubtreePaperScopeFromDb(db, categoryId) {
+  const category = getCategoryFromDb(db, categoryId);
+  if (!category) throw new Error(`Category does not exist: ${categoryId}`);
+  if (category.isSystem) throw new Error('System categories do not support bulk RAG membership toggling');
+
+  const categoryIds = db.prepare(`
+    WITH RECURSIVE d(id) AS (
+      SELECT ?
+      UNION
+      SELECT c.id FROM categories c JOIN d ON c.parent_id = d.id
+    )
+    SELECT id FROM d
+  `).all(category.id).map((row) => row.id);
+
+  const placeholders = categoryIds.map(() => '?').join(', ');
+  const paperIds = db.prepare(`
+    SELECT DISTINCT paper_id AS paperId
+    FROM paper_categories
+    WHERE category_id IN (${placeholders})
+    ORDER BY paper_id
+  `).all(...categoryIds).map((row) => row.paperId);
+
+  const sharedPaperIds = paperIds.length > 0
+    ? db.prepare(`
+        SELECT DISTINCT pc1.paper_id AS paperId
+        FROM paper_categories pc1
+        WHERE pc1.category_id IN (${placeholders})
+          AND EXISTS (
+            SELECT 1 FROM paper_categories pc2
+            WHERE pc2.paper_id = pc1.paper_id
+              AND pc2.category_id NOT IN (${placeholders})
+          )
+        ORDER BY pc1.paper_id
+      `).all(...categoryIds, ...categoryIds).map((row) => row.paperId)
+    : [];
+
+  return {
+    categoryId: category.id,
+    categoryName: category.name,
+    categoryIds,
+    paperIds,
+    sharedPaperIds,
+  };
 }
 
 /**
@@ -1459,21 +1798,25 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
         sort_order,
         is_system,
         system_key,
+        default_rag_enabled,
         created_at,
         updated_at
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const writers = createPaperWriters(db);
 
     for (const category of normalized.categories) {
+      const isSystem = Boolean(category.isSystem);
+      const defaultRagEnabled = isSystem ? true : category.defaultRagEnabled !== false;
       insertCategory.run(
         category.id,
         category.name,
         category.parentId ?? null,
         Number(category.sortOrder) || 0,
-        boolToInteger(category.isSystem),
+        boolToInteger(isSystem),
         category.systemKey ?? null,
+        boolToInteger(defaultRagEnabled),
         Number(category.createdAt) || 0,
         Number(category.updatedAt) || 0,
       );
@@ -1609,6 +1952,31 @@ function normalizeAttachmentPathSeparators(db) {
   });
 }
 
+/**
+ * 幂等启动清洗：将存量形如 "2024.0"、" 2024 "、"2024-05-01"、"2024年" 的年份归一为 4 位年份串；
+ * 不修改 updated_at，避免影响乐观并发版本。
+ */
+function normalizeStoredPaperYears(db) {
+  const candidates = db.prepare(`
+    SELECT id, year FROM papers
+    WHERE year IS NOT NULL AND NOT (year GLOB '[0-9][0-9][0-9][0-9]')
+  `).all();
+  if (candidates.length === 0) return 0;
+
+  return withTransaction(db, () => {
+    const update = db.prepare('UPDATE papers SET year = ? WHERE id = ?');
+    let fixed = 0;
+    for (const row of candidates) {
+      const normalized = normalizePaperYear(row.year);
+      if (normalized !== row.year) {
+        update.run(normalized, row.id);
+        fixed += 1;
+      }
+    }
+    return fixed;
+  });
+}
+
 function createLibraryDatabaseStore(appPaths, helpers) {
   let db = openDatabase(appPaths.libraryDatabasePath);
   const { normalizeLibrary } = helpers;
@@ -1656,6 +2024,13 @@ function createLibraryDatabaseStore(appPaths, helpers) {
   if (normalizedAttachmentPaths > 0) {
     console.warn(
       `[library] normalized ${normalizedAttachmentPaths} attachment path(s) to the platform separator`,
+    );
+  }
+
+  const normalizedYears = normalizeStoredPaperYears(db);
+  if (normalizedYears > 0) {
+    console.warn(
+      `[library] normalized ${normalizedYears} paper year value(s)`,
     );
   }
 
@@ -1717,6 +2092,38 @@ function createLibraryDatabaseStore(appPaths, helpers) {
 
     getCategory(categoryId) {
       return getCategoryFromDb(db, categoryId);
+    },
+
+    listCategorySubtreePaperScope(categoryId) {
+      return listCategorySubtreePaperScopeFromDb(db, categoryId);
+    },
+
+    listSavedViews() {
+      return listSavedViewsFromDb(db);
+    },
+
+    getSavedView(viewId) {
+      return getSavedViewFromDb(db, viewId);
+    },
+
+    saveSavedView(view) {
+      return withTransaction(db, () => saveSavedViewToDb(db, view));
+    },
+
+    deleteSavedView(viewId) {
+      return withTransaction(db, () => deleteSavedViewFromDb(db, viewId));
+    },
+
+    listAuthorAliases() {
+      return listAuthorAliasesFromDb(db);
+    },
+
+    upsertAuthorAlias(alias) {
+      return withTransaction(db, () => upsertAuthorAliasToDb(db, alias));
+    },
+
+    deleteAuthorAlias(aliasKey) {
+      return withTransaction(db, () => deleteAuthorAliasFromDb(db, aliasKey));
     },
 
     saveCategory(category, options = {}) {
@@ -1798,6 +2205,10 @@ function createLibraryDatabaseStore(appPaths, helpers) {
 
     savePaper(paper) {
       return savePaperToDb(db, paper);
+    },
+
+    saveImportedPaper(paper, options = {}) {
+      return saveImportedPaperToDb(db, paper, options);
     },
 
     recordPaperReading(paperId, lastReadAt, readingProgress) {

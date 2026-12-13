@@ -7,6 +7,7 @@ import {
   GitBranch,
   Link2,
   Loader2,
+  RefreshCw,
   X,
 } from 'lucide-react';
 import { Menu, type MenuEntry } from '../../ui/menu';
@@ -31,11 +32,14 @@ import {
   invalidateKnowledgeGraphCache,
 } from '../../services/knowledgeGraph';
 import {
+  backfillLibraryAuthorAffiliations,
   fetchAllLibraryReferences,
+  listenLibraryAffiliationProgress,
   listenLibraryReferenceProgress,
 } from '../../services/library';
 import { RAG_INDEX_STATUS_UPDATED_EVENT } from '../../services/ragIndexStatus.ts';
 import {
+  EXTERNAL_GRAPH_WRITE_EVENT,
   EXTERNAL_LIBRARY_WRITE_EVENT,
   EXTERNAL_NOTES_WRITE_EVENT,
 } from '../../services/externalWrite';
@@ -52,7 +56,7 @@ import type {
   KnowledgeGraphNodeType,
   KnowledgeGraphSnapshot,
 } from '../../types/knowledgeGraph';
-import type { LibraryReferenceProgress } from '../../types/library';
+import type { LibraryAffiliationProgress, LibraryReferenceProgress } from '../../types/library';
 import { perfMark, perfMeasure } from '../../utils/perfTrace.ts';
 import {
   aggregateGraphByCategory,
@@ -154,6 +158,13 @@ const GRAPH_PERSPECTIVES = [
     descriptionEn: 'Focus on sqlite-vec/RAG embedding similarity edges.',
   },
   {
+    id: 'institution' as GraphPerspective,
+    zh: '机构 / 课题组',
+    en: 'Institutions',
+    descriptionZh: '按作者机构（ROR/单位名）与「组:」标签聚合，查看跨机构合著与机构互引。',
+    descriptionEn: 'Aggregate papers by institution (ROR/affiliation) and group tags to inspect collaboration and citations.',
+  },
+  {
     id: 'custom' as GraphPerspective,
     zh: '自定义关系',
     en: 'Custom',
@@ -162,20 +173,36 @@ const GRAPH_PERSPECTIVES = [
   },
 ];
 
-const VISIBLE_NODE_TYPES = GRAPH_NODE_TYPE_OPTIONS.filter((item) => item.type !== 'reference');
-const VISIBLE_EDGE_TYPES = GRAPH_EDGE_TYPE_OPTIONS.filter((item) => item.type !== 'paper_reference');
+const VISIBLE_NODE_TYPES = GRAPH_NODE_TYPE_OPTIONS.filter(
+  (item) => item.type !== 'reference' && item.type !== 'institution',
+);
+const VISIBLE_EDGE_TYPES = GRAPH_EDGE_TYPE_OPTIONS.filter(
+  (item) => item.type !== 'paper_reference' && item.type !== 'co_author_institution' && item.type !== 'cites_institution',
+);
+const INSTITUTION_NODE_TYPES = GRAPH_NODE_TYPE_OPTIONS.filter((item) => item.type === 'institution');
+const INSTITUTION_EDGE_TYPES = GRAPH_EDGE_TYPE_OPTIONS.filter(
+  (item) => item.type === 'co_author_institution' || item.type === 'cites_institution',
+);
 
 const MAX_BACKEND_NODES = 3000;
 const MAX_BACKEND_EDGES_PER_NODE = 60;
 const AUTO_REFRESH_DEBOUNCE_MS = 800;
 
 function perspectiveNodeTypes(perspective: GraphPerspective): Record<KnowledgeGraphNodeType, boolean> {
-  const all = { paper: true, note: true, tag: true, category: true, reference: true };
+  const all: Record<KnowledgeGraphNodeType, boolean> = {
+    paper: true,
+    note: true,
+    tag: true,
+    category: true,
+    reference: true,
+    institution: false,
+  };
   if (perspective === 'paper') return { ...all, note: false, reference: false, tag: false, category: false };
   if (perspective === 'note') return { ...all, category: false, reference: false };
   if (perspective === 'reference') return { ...all, note: false, tag: false, category: false };
-  if (perspective === 'semantic') return { paper: true, note: false, tag: false, category: false, reference: false };
-  if (perspective === 'custom') return { paper: true, note: true, tag: false, category: false, reference: false };
+  if (perspective === 'semantic') return { paper: true, note: false, tag: false, category: false, reference: false, institution: false };
+  if (perspective === 'institution') return { paper: false, note: false, tag: false, category: false, reference: false, institution: true };
+  if (perspective === 'custom') return { paper: true, note: true, tag: false, category: false, reference: false, institution: false };
   return all;
 }
 
@@ -190,6 +217,8 @@ function perspectiveEdgeTypes(perspective: GraphPerspective): Record<KnowledgeGr
     paper_cites_paper: true,
     paper_reference: true,
     co_author: false,
+    co_author_institution: false,
+    cites_institution: false,
     custom_relation: false,
   };
   if (perspective === 'paper') {
@@ -202,10 +231,26 @@ function perspectiveEdgeTypes(perspective: GraphPerspective): Record<KnowledgeGr
     return { ...all, related_by_embedding: false, note_paper: false, note_link: false, paper_tag: false, note_tag: false, paper_category: false, co_author: false, custom_relation: false };
   }
   if (perspective === 'semantic') {
-    return { related_by_embedding: true, note_paper: false, note_link: false, paper_tag: false, note_tag: false, paper_category: false, paper_cites_paper: false, paper_reference: false, co_author: false, custom_relation: false };
+    return { ...all, related_by_embedding: true, note_paper: false, note_link: false, paper_tag: false, note_tag: false, paper_category: false, paper_cites_paper: false, paper_reference: false, co_author: false, custom_relation: false };
+  }
+  if (perspective === 'institution') {
+    return {
+      related_by_embedding: false,
+      note_paper: false,
+      note_link: false,
+      paper_tag: false,
+      note_tag: false,
+      paper_category: false,
+      paper_cites_paper: false,
+      paper_reference: false,
+      co_author: false,
+      co_author_institution: true,
+      cites_institution: true,
+      custom_relation: false,
+    };
   }
   if (perspective === 'custom') {
-    return { related_by_embedding: false, note_paper: false, note_link: false, paper_tag: false, note_tag: false, paper_category: false, paper_cites_paper: false, paper_reference: false, co_author: false, custom_relation: true };
+    return { ...all, related_by_embedding: false, note_paper: false, note_link: false, paper_tag: false, note_tag: false, paper_category: false, paper_cites_paper: false, paper_reference: false, co_author: false, custom_relation: true };
   }
   return all;
 }
@@ -228,7 +273,7 @@ function ragStatusLabel(status: KnowledgeGraphNode['ragStatus'], isEnglish: bool
 }
 
 function defaultColorByForPerspective(perspective: GraphPerspective): GraphColorMode {
-  if (perspective === 'paper' || perspective === 'semantic' || perspective === 'custom') return 'category';
+  if (perspective === 'paper' || perspective === 'semantic' || perspective === 'custom' || perspective === 'institution') return 'category';
   if (perspective === 'reference') return 'year';
   return 'type';
 }
@@ -321,6 +366,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const [relationWorking, setRelationWorking] = useState(false);
   const [referenceSyncProgress, setReferenceSyncProgress] = useState<LibraryReferenceProgress | null>(null);
   const [referenceSyncWorking, setReferenceSyncWorking] = useState(false);
+  const [affiliationBackfillProgress, setAffiliationBackfillProgress] = useState<LibraryAffiliationProgress | null>(null);
+  const [affiliationBackfillWorking, setAffiliationBackfillWorking] = useState(false);
   const [relationTargetSearch, setRelationTargetSearch] = useState('');
   const [refreshToken, setRefreshToken] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -378,9 +425,11 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     }
   }, [openNoteTab]);
 
+  const isInstitutionPerspective = perspective === 'institution';
+
   const facetedSnapshot = useMemo<KnowledgeGraphSnapshot | null>(
-    () => (snapshot ? filterGraphSnapshotByFacets(snapshot, facets) : null),
-    [facets, snapshot],
+    () => (snapshot ? (isInstitutionPerspective ? snapshot : filterGraphSnapshotByFacets(snapshot, facets)) : null),
+    [facets, isInstitutionPerspective, snapshot],
   );
 
   const hasActiveFacets = useMemo(
@@ -500,30 +549,26 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, [degreeByNode, displaySnapshot]);
 
   const baseNodeTypeCounts = useMemo(() => {
-    const counts: Record<KnowledgeGraphNodeType, number> = {
-      paper: 0, note: 0, tag: 0, category: 0, reference: 0,
-    };
-    for (const node of snapshot?.nodes ?? []) counts[node.type] += 1;
+    const counts = Object.fromEntries(GRAPH_NODE_TYPE_OPTIONS.map((item) => [item.type, 0])) as Record<KnowledgeGraphNodeType, number>;
+    for (const node of snapshot?.nodes ?? []) counts[node.type] = (counts[node.type] ?? 0) + 1;
     return counts;
   }, [snapshot]);
 
   const baseEdgeTypeCounts = useMemo(() => {
     const counts = Object.fromEntries(GRAPH_EDGE_TYPE_OPTIONS.map((item) => [item.type, 0])) as Record<KnowledgeGraphEdgeType, number>;
-    for (const edge of snapshot?.edges ?? []) counts[edge.type] += 1;
+    for (const edge of snapshot?.edges ?? []) counts[edge.type] = (counts[edge.type] ?? 0) + 1;
     return counts;
   }, [snapshot]);
 
   const nodeTypeCounts = useMemo(() => {
-    const counts: Record<KnowledgeGraphNodeType, number> = {
-      paper: 0, note: 0, tag: 0, category: 0, reference: 0,
-    };
-    for (const node of displaySnapshot?.nodes ?? []) counts[node.type] += 1;
+    const counts = Object.fromEntries(GRAPH_NODE_TYPE_OPTIONS.map((item) => [item.type, 0])) as Record<KnowledgeGraphNodeType, number>;
+    for (const node of displaySnapshot?.nodes ?? []) counts[node.type] = (counts[node.type] ?? 0) + 1;
     return counts;
   }, [displaySnapshot]);
 
   const edgeTypeCounts = useMemo(() => {
     const counts = Object.fromEntries(GRAPH_EDGE_TYPE_OPTIONS.map((item) => [item.type, 0])) as Record<KnowledgeGraphEdgeType, number>;
-    for (const edge of displaySnapshot?.edges ?? []) counts[edge.type] += 1;
+    for (const edge of displaySnapshot?.edges ?? []) counts[edge.type] = (counts[edge.type] ?? 0) + 1;
     return counts;
   }, [displaySnapshot]);
 
@@ -600,6 +645,24 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     };
   }, []);
 
+  useEffect(() => {
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    void listenLibraryAffiliationProgress((progress) => {
+      if (!cancelled) setAffiliationBackfillProgress(progress);
+    }).then((nextUnsubscribe) => {
+      if (cancelled) {
+        nextUnsubscribe();
+        return;
+      }
+      unsubscribe = nextUnsubscribe;
+    }).catch(console.error);
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, []);
+
   const serverSearchQuery = preferences.searchMode === 'filter' ? debouncedSearch : '';
 
   // 载入快照。聚光搜索不请求后端过滤，保留全图；仅“显示匹配”走服务端过滤。
@@ -613,23 +676,34 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       const startedAt = performance.now();
       perfMark('graph:snapshot');
       try {
-        const graph = await getKnowledgeGraph({
-          search: serverSearchQuery,
-          localNodeId: layoutMode === 'local' ? localNodeId : '',
-          localDepth: layoutMode === 'local' ? localDepth : 0,
-          includeEmbeddingEdges: enabledEdgeTypes.related_by_embedding,
-          includeReferences: enabledEdgeTypes.paper_cites_paper || enabledNodeTypes.reference,
-          includeCoAuthors: enabledEdgeTypes.co_author,
-          includeCustomRelations: enabledEdgeTypes.custom_relation,
-          includeNotes: enabledNodeTypes.note,
-          includeTags: enabledNodeTypes.tag,
-          includeCategories: enabledNodeTypes.category || preferences.aggregateEnabled,
-          embeddingStrategy: 'mutual-knn',
-          embeddingK: debouncedEmbeddingNeighbors,
-          embeddingBridge: preferences.embeddingBridge,
-          graphNodeLimit: MAX_BACKEND_NODES,
-          graphEdgeLimitPerNode: MAX_BACKEND_EDGES_PER_NODE,
-        });
+        const graph = await getKnowledgeGraph(
+          isInstitutionPerspective
+            ? {
+                perspective: 'institution',
+                search: serverSearchQuery,
+                localNodeId: layoutMode === 'local' ? localNodeId : '',
+                localDepth: layoutMode === 'local' ? localDepth : 0,
+                graphNodeLimit: MAX_BACKEND_NODES,
+                graphEdgeLimitPerNode: MAX_BACKEND_EDGES_PER_NODE,
+              }
+            : {
+                search: serverSearchQuery,
+                localNodeId: layoutMode === 'local' ? localNodeId : '',
+                localDepth: layoutMode === 'local' ? localDepth : 0,
+                includeEmbeddingEdges: enabledEdgeTypes.related_by_embedding,
+                includeReferences: enabledEdgeTypes.paper_cites_paper || enabledNodeTypes.reference,
+                includeCoAuthors: enabledEdgeTypes.co_author,
+                includeCustomRelations: enabledEdgeTypes.custom_relation,
+                includeNotes: enabledNodeTypes.note,
+                includeTags: enabledNodeTypes.tag,
+                includeCategories: enabledNodeTypes.category || preferences.aggregateEnabled,
+                embeddingStrategy: 'mutual-knn',
+                embeddingK: debouncedEmbeddingNeighbors,
+                embeddingBridge: preferences.embeddingBridge,
+                graphNodeLimit: MAX_BACKEND_NODES,
+                graphEdgeLimitPerNode: MAX_BACKEND_EDGES_PER_NODE,
+              },
+        );
         if (cancelled) return;
         setSnapshot(graph);
         setSelectedNode((current) =>
@@ -657,6 +731,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     };
   }, [
     workspaceActive,
+    isInstitutionPerspective,
     serverSearchQuery,
     preferences.aggregateEnabled,
     debouncedEmbeddingNeighbors,
@@ -1209,11 +1284,37 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     }
   }, [refreshGraph]);
 
+  const backfillAffiliations = useCallback(async () => {
+    setAffiliationBackfillWorking(true);
+    setError('');
+    setActionNotice('');
+    try {
+      const result = await backfillLibraryAuthorAffiliations();
+      setActionNotice(l(
+        `已完成作者机构回填：更新 ${result.updated} 篇，跳过 ${result.skipped} 篇${result.failed > 0 ? `，失败 ${result.failed} 篇` : ''}。`,
+        `Author affiliations backfilled: updated ${result.updated}, skipped ${result.skipped}${result.failed > 0 ? `, failed ${result.failed}` : ''}.`,
+      ));
+      refreshGraph();
+    } catch (backfillError) {
+      setError(backfillError instanceof Error ? backfillError.message : String(backfillError));
+    } finally {
+      setAffiliationBackfillWorking(false);
+    }
+  }, [l, refreshGraph]);
+
   const applyPerspective = useCallback((nextPerspective: GraphPerspective) => {
     setPerspective(nextPerspective);
     setEnabledNodeTypes(perspectiveNodeTypes(nextPerspective));
     setEnabledEdgeTypes(perspectiveEdgeTypes(nextPerspective));
-    if (nextPerspective === 'semantic') setLayoutMode('global');
+    if (nextPerspective === 'semantic' || nextPerspective === 'institution') {
+      setLayoutMode('global');
+    }
+    if (nextPerspective === 'institution' && !localNodeId.startsWith('institution:')) {
+      setLocalNodeId('');
+    } else if (nextPerspective !== 'institution' && localNodeId.startsWith('institution:')) {
+      setLocalNodeId('');
+      setLayoutMode('global');
+    }
     if (nextPerspective !== 'paper') setExpandedCategoryIds(new Set());
     if (!preferences.colorByOverridden) {
       const colorBy = defaultColorByForPerspective(nextPerspective);
@@ -1225,7 +1326,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         });
       }
     }
-  }, [preferences.colorBy, preferences.colorByOverridden]);
+  }, [localNodeId, preferences.colorBy, preferences.colorByOverridden]);
 
   const handleViewModeChange = useCallback((mode: GraphViewMode) => {
     if (mode === 'overview') {
@@ -1253,12 +1354,16 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   const toggleNodeType = useCallback((type: KnowledgeGraphNodeType) => {
     setEnabledNodeTypes((current) => ({ ...current, [type]: !current[type] }));
-    setPerspective('custom');
+    setPerspective((current) => (current === 'institution' && type === 'institution' ? current : 'custom'));
   }, []);
 
   const toggleEdgeType = useCallback((type: KnowledgeGraphEdgeType) => {
     setEnabledEdgeTypes((current) => ({ ...current, [type]: !current[type] }));
-    setPerspective('custom');
+    setPerspective((current) => (
+      current === 'institution' && (type === 'co_author_institution' || type === 'cites_institution')
+        ? current
+        : 'custom'
+    ));
   }, []);
 
   const togglePanel = useCallback((panel: string) => {
@@ -1716,6 +1821,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       RAG_INDEX_STATUS_UPDATED_EVENT,
       EXTERNAL_LIBRARY_WRITE_EVENT,
       EXTERNAL_NOTES_WRITE_EVENT,
+      EXTERNAL_GRAPH_WRITE_EVENT,
       'paperquay:native-summary-updated',
       'paperquay:native-mineru-status-updated',
     ];
@@ -1861,8 +1967,13 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   const nodeCount = displaySnapshot?.nodes.length ?? 0;
   const edgeCount = displaySnapshot?.edges.length ?? 0;
-  const visibleNodeTypes: GraphNodeTypeOption[] = VISIBLE_NODE_TYPES;
-  const visibleEdgeTypes: GraphEdgeTypeOption[] = VISIBLE_EDGE_TYPES;
+  const institutionCoverage = snapshot?.metadata?.institutionCoverage ?? null;
+  const visibleNodeTypes: GraphNodeTypeOption[] = isInstitutionPerspective
+    ? INSTITUTION_NODE_TYPES
+    : VISIBLE_NODE_TYPES;
+  const visibleEdgeTypes: GraphEdgeTypeOption[] = isInstitutionPerspective
+    ? INSTITUTION_EDGE_TYPES
+    : VISIBLE_EDGE_TYPES;
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface)]">
@@ -1962,6 +2073,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         referenceSyncProgress={referenceSyncProgress}
         referenceSyncWorking={referenceSyncWorking}
         onSyncReferences={() => void syncReferences()}
+        institutionCoverage={institutionCoverage}
+        affiliationBackfillProgress={affiliationBackfillProgress}
+        affiliationBackfillWorking={affiliationBackfillWorking}
+        onBackfillAffiliations={() => void backfillAffiliations()}
         onRefresh={refreshGraph}
         onRerunLayout={rerunLayout}
         onFit={fitGraph}
@@ -2092,10 +2207,54 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         ) : null}
 
         {!loading && !error && nodeCount === 0 ? (
-          <div className="absolute inset-0 flex items-center justify-center">
-            <div className="rounded-[var(--pq-radius-sm)] border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface)] px-4 py-8 text-center text-xs leading-5 text-[var(--pq-text-muted)]">
-              {l('暂无可显示的图谱节点。导入文献、创建笔记或完成 RAG 索引后再试。', 'No graph nodes yet. Import papers, create notes, or build RAG indexes first.')}
-            </div>
+          <div className="absolute inset-0 flex items-center justify-center p-4">
+            {isInstitutionPerspective ? (
+              <div className="flex max-w-md flex-col items-center rounded-[var(--pq-radius-sm)] border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface)] px-5 py-6 text-center text-xs leading-5 text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)]">
+                <p className="text-[var(--pq-text)] font-medium">
+                  {l('暂无机构或课题组节点', 'No institution or research group nodes yet')}
+                </p>
+                <p className="mt-1.5">
+                  {institutionCoverage && institutionCoverage.totalPapers > 0
+                    ? l(
+                        `当前文库共 ${institutionCoverage.totalPapers} 篇文献，已提取机构/课题组覆盖 ${institutionCoverage.papersCovered} 篇。可通过 OpenAlex 批量回填作者机构信息，或为文献添加「组:课题组名」标签。`,
+                        `${institutionCoverage.papersCovered}/${institutionCoverage.totalPapers} library papers have institution or group metadata. Backfill author affiliations via OpenAlex or tag papers with "group:<name>".`,
+                      )
+                    : l(
+                        '导入文献后可通过 OpenAlex 回填作者机构信息，或为文献添加「组:课题组名」标签构建机构与课题组网络。',
+                        'Import papers, backfill author affiliations via OpenAlex, or add "group:<name>" tags to build the institution network.',
+                      )}
+                </p>
+                <button
+                  type="button"
+                  disabled={affiliationBackfillWorking}
+                  onClick={() => void backfillAffiliations()}
+                  className="mt-3 inline-flex h-8 items-center justify-center gap-1.5 rounded-[var(--pq-radius-sm)] bg-[var(--pq-accent-button-bg)] px-3 text-xs font-medium text-[var(--pq-accent-button-text)] transition hover:bg-[var(--pq-accent-button-bg-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] disabled:opacity-50"
+                >
+                  {affiliationBackfillWorking ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>
+                    {affiliationBackfillWorking
+                      ? l('正在回填作者机构...', 'Backfilling affiliations...')
+                      : l('通过 OpenAlex 回填作者机构', 'Backfill author affiliations via OpenAlex')}
+                  </span>
+                </button>
+                {affiliationBackfillProgress ? (
+                  <div className="mt-2 text-[11px] text-[var(--pq-text-faint)]">
+                    {l(
+                      `进度 ${affiliationBackfillProgress.current}/${affiliationBackfillProgress.total} · 更新 ${affiliationBackfillProgress.updated} · 跳过 ${affiliationBackfillProgress.skipped}${affiliationBackfillProgress.failed > 0 ? ` · 失败 ${affiliationBackfillProgress.failed}` : ''}`,
+                      `Progress ${affiliationBackfillProgress.current}/${affiliationBackfillProgress.total} · updated ${affiliationBackfillProgress.updated} · skipped ${affiliationBackfillProgress.skipped}${affiliationBackfillProgress.failed > 0 ? ` · failed ${affiliationBackfillProgress.failed}` : ''}`,
+                    )}
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="rounded-[var(--pq-radius-sm)] border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface)] px-4 py-8 text-center text-xs leading-5 text-[var(--pq-text-muted)]">
+                {l('暂无可显示的图谱节点。导入文献、创建笔记或完成 RAG 索引后再试。', 'No graph nodes yet. Import papers, create notes, or build RAG indexes first.')}
+              </div>
+            )}
           </div>
         ) : null}
 

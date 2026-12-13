@@ -29,6 +29,7 @@ const {
   clearPaperRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,
+  setCategoryRagMembership,
   setLibraryRagMembership,
 } = require('./backend/ragMembership.cjs');
 
@@ -309,6 +310,10 @@ function createBackend({ app }) {
     readExternalWriteMarker(appPaths.dataDir).state,
   );
   commands.library_set_rag_membership = (args) => setLibraryRagMembership({
+    store,
+    withPaperRagLock: paperRagLock.withPaperRagLock,
+  }, args);
+  commands.library_set_category_rag_membership = (args) => setCategoryRagMembership({
     store,
     withPaperRagLock: paperRagLock.withPaperRagLock,
   }, args);

@@ -6,8 +6,10 @@ import {
   deleteLibraryCategory,
   listLibraryCategories,
   moveLibraryCategory,
+  setCategoryRagMembership,
   updateLibraryCategory,
 } from '../../../services/library';
+import { toast } from '../../../ui/toast';
 import type { LiteratureCategory, LiteraturePaper } from '../../../types/library';
 import type { LibraryCatalog } from './useLibraryCatalog';
 import type { LibraryConfirmDialogState } from './useBatchOperations';
@@ -38,6 +40,8 @@ export interface CategoryActionsState {
   handleSubmitCategoryName: (name: string) => Promise<void>;
   handleDeleteCategory: (category: LiteratureCategory) => void;
   deleteCategoryAfterConfirm: (category: LiteratureCategory) => Promise<void>;
+  handleToggleCategoryDefaultRag: (category: LiteratureCategory) => Promise<void>;
+  handleSetCategoryRagMembership: (category: LiteratureCategory, enabled: boolean) => Promise<void>;
   handleMoveCategory: (categoryId: string, parentId: string | null) => Promise<void>;
   assignPaperToCategory: (paperId: string, category: LiteratureCategory) => Promise<void>;
   handlePaperDropOnCategory: (paperId: string, categoryId: string) => void;
@@ -66,6 +70,7 @@ export function useCategoryActions({
     setCategories,
     setSelectedCategoryId,
     setSelectedPaperId,
+    refreshAll,
     refreshPapers,
     markCategoryQueryHandled,
     showDemoLockedMessage,
@@ -203,6 +208,93 @@ export function useCategoryActions({
     }
   };
 
+  const handleToggleCategoryDefaultRag = async (category: LiteratureCategory) => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+    if (category.isSystem) return;
+
+    const nextDefaultRagEnabled = category.defaultRagEnabled === false;
+    setError('');
+    try {
+      await updateLibraryCategory({
+        id: category.id,
+        defaultRagEnabled: nextDefaultRagEnabled,
+      });
+      setCategories(await listLibraryCategories());
+      const message = nextDefaultRagEnabled
+        ? l(
+          `分类「${category.name}」的新导入文献将默认加入本地知识库。`,
+          `New imports into "${category.name}" will default to included in the local KB.`,
+        )
+        : l(
+          `分类「${category.name}」已设为仅存档：新导入默认不入知识库（不影响已有文献）。`,
+          `"${category.name}" set to archive-only: new imports skip RAG by default (existing papers unchanged).`,
+        );
+      setStatusMessage(message);
+      toast.success(message);
+    } catch (nextError) {
+      const message =
+        nextError instanceof Error ? nextError.message : l('更新分类默认 RAG 策略失败', 'Failed to update category default RAG policy');
+      setError(message);
+      setStatusMessage(message);
+      toast.error(message);
+    }
+  };
+
+  const handleSetCategoryRagMembership = async (category: LiteratureCategory, enabled: boolean) => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+    if (category.isSystem) return;
+
+    setError('');
+    try {
+      const result = await setCategoryRagMembership(category.id, enabled);
+      await refreshAll();
+      if (result.totalPapers === 0) {
+        const emptyMessage = l(
+          `分类「${category.name}」及其子分类下暂无文献。`,
+          `No papers found in "${category.name}" or its subcategories.`,
+        );
+        setStatusMessage(emptyMessage);
+        toast.info(emptyMessage);
+        return;
+      }
+      const sharedHint = result.sharedPaperCount > 0
+        ? l(
+          `（其中 ${result.sharedPaperCount} 篇同时归属其他分类）`,
+          ` (${result.sharedPaperCount} also belong to other categories)`,
+        )
+        : '';
+      const failedHint = result.failures.length > 0
+        ? l(`，${result.failures.length} 篇失败`, `; ${result.failures.length} failed`)
+        : '';
+      const message = enabled
+        ? l(
+          `已将「${category.name}」下 ${result.updatedCount} 篇文献加入知识库${sharedHint}${failedHint}；已有索引已恢复。`,
+          `Included ${result.updatedCount} papers from "${category.name}" in the KB${sharedHint}${failedHint}; preserved indexes restored.`,
+        )
+        : l(
+          `已将「${category.name}」下 ${result.updatedCount} 篇文献移出知识库${sharedHint}${failedHint}；操作可逆，已保留原有向量索引、PDF 与笔记。`,
+          `Excluded ${result.updatedCount} papers from "${category.name}" from the KB${sharedHint}${failedHint}; reversible, existing vector indexes, PDFs, and notes kept.`,
+        );
+      setStatusMessage(message);
+      toast.success(message);
+    } catch (nextError) {
+      const message = nextError instanceof Error
+        ? nextError.message
+        : enabled
+          ? l('将分类文献加入知识库失败', 'Failed to include category papers in KB')
+          : l('将分类文献移出知识库失败', 'Failed to exclude category papers from KB');
+      setError(message);
+      setStatusMessage(message);
+      toast.error(message);
+    }
+  };
+
   const handleMoveCategory = async (categoryId: string, parentId: string | null) => {
     if (demoMode) {
       showDemoLockedMessage();
@@ -323,6 +415,8 @@ export function useCategoryActions({
     handleSubmitCategoryName,
     handleDeleteCategory,
     deleteCategoryAfterConfirm,
+    handleToggleCategoryDefaultRag,
+    handleSetCategoryRagMembership,
     handleMoveCategory,
     assignPaperToCategory,
     handlePaperDropOnCategory,

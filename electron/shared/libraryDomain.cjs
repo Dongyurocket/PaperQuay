@@ -11,7 +11,10 @@ const { buildPdfAssetFileName } = require('../backend/pdfAssetGovernance.cjs');
 const { UPDATABLE_PAPER_FIELDS } = require('../backend/paperMetadataFields.cjs');
 const {
   canonicalizeBcp47Language,
+  isChineseTitleText,
   normalizeCitationKey,
+  normalizePaperTier,
+  normalizePaperYear,
 } = require('../backend/metadataValidation.cjs');
 const { normalizeAuthor, normalizeTag } = require('../backend/libraryStore.cjs');
 const { now, safeFileName } = require('../backend/utils.cjs');
@@ -110,6 +113,51 @@ function buildImportedAttachmentFileName({ settings, paperId, attachmentId, file
 }
 
 /**
+ * Apply incremental tag additions/removals case-insensitively while preserving existing tag casing.
+ * @param {Array<{ id?: string; name?: string; color?: string | null }>} existingTags
+ * @param {{ addTags?: unknown; removeTags?: unknown }} [options]
+ */
+function applyIncrementalTags(existingTags, { addTags, removeTags } = {}) {
+  if (addTags !== undefined && (!Array.isArray(addTags) || addTags.some((item) => typeof item !== 'string'))) {
+    throw new Error('addTags must be an array of strings');
+  }
+  if (removeTags !== undefined && (!Array.isArray(removeTags) || removeTags.some((item) => typeof item !== 'string'))) {
+    throw new Error('removeTags must be an array of strings');
+  }
+
+  /** @type {Map<string, any>} */
+  const byLowerName = new Map();
+  for (const tag of Array.isArray(existingTags) ? existingTags : []) {
+    const name = cleanString(tag?.name);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (!byLowerName.has(key)) {
+      byLowerName.set(key, {
+        ...normalizeTag(name),
+        ...(tag?.id ? { id: tag.id } : {}),
+        ...(tag?.color !== undefined ? { color: tag.color } : {}),
+      });
+    }
+  }
+
+  for (const raw of Array.isArray(removeTags) ? removeTags : []) {
+    const name = cleanString(raw);
+    if (name) byLowerName.delete(name.toLowerCase());
+  }
+
+  for (const raw of Array.isArray(addTags) ? addTags : []) {
+    const name = cleanString(raw);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (!byLowerName.has(key)) {
+      byLowerName.set(key, normalizeTag(name));
+    }
+  }
+
+  return [...byLowerName.values()];
+}
+
+/**
  * Apply an `update_paper` metadata patch to a paper object.
  * `language: ''` and `language: null` both clear the value to null.
  * @param {Record<string, any>} paper
@@ -118,6 +166,10 @@ function buildImportedAttachmentFileName({ settings, paperId, attachmentId, file
 function applyPaperMetadataPatch(paper, patch = {}) {
   /** @type {Record<string, any>} */
   const source = patch && typeof patch === 'object' ? patch : {};
+
+  if (source.tags !== undefined && (source.addTags !== undefined || source.removeTags !== undefined)) {
+    throw new Error('tags cannot be combined with addTags or removeTags');
+  }
 
   for (const key of UPDATABLE_PAPER_FIELDS) {
     if (source[key] === undefined || key === 'authorDetails') continue;
@@ -131,6 +183,10 @@ function applyPaperMetadataPatch(paper, patch = {}) {
       }
     } else if (key === 'citationKey') {
       paper.citationKey = normalizeCitationKey(source.citationKey);
+    } else if (key === 'year') {
+      paper.year = normalizePaperYear(source.year);
+    } else if (key === 'tier') {
+      paper.tier = normalizePaperTier(source.tier);
     } else {
       paper[key] = source[key];
     }
@@ -154,7 +210,22 @@ function applyPaperMetadataPatch(paper, patch = {}) {
   }
   if (source.tags !== undefined) {
     if (!Array.isArray(source.tags)) throw new Error('tags must be an array of tag names');
-    paper.tags = source.tags.map(cleanString).filter(Boolean).map(normalizeTag);
+    const seenTags = new Set();
+    paper.tags = source.tags
+      .map(cleanString)
+      .filter((name) => {
+        if (!name) return false;
+        const lower = name.toLowerCase();
+        if (seenTags.has(lower)) return false;
+        seenTags.add(lower);
+        return true;
+      })
+      .map(normalizeTag);
+  } else if (source.addTags !== undefined || source.removeTags !== undefined) {
+    paper.tags = applyIncrementalTags(paper.tags, {
+      addTags: source.addTags,
+      removeTags: source.removeTags,
+    });
   }
   if (source.isFavorite != null) paper.isFavorite = Boolean(source.isFavorite);
 
@@ -203,11 +274,15 @@ function buildImportedPaperRecord({
   const fileName = safeFileName(cleanString(att.fileName));
   const fallbackTitle = path.basename(fileName, path.extname(fileName));
 
+  const title = cleanString(meta.title) || fallbackTitle;
+  const explicitTitleZh = cleanString(meta.titleZh);
+  const titleZh = explicitTitleZh || (isChineseTitleText(title) ? title : null);
+
   return {
     id: paperId,
-    title: cleanString(meta.title) || fallbackTitle,
-    titleZh: cleanString(meta.titleZh) || null,
-    year: meta.year ?? null,
+    title,
+    titleZh,
+    year: normalizePaperYear(meta.year),
     publication: meta.publication ?? null,
     doi: meta.doi ?? null,
     url: meta.url ?? null,
@@ -223,6 +298,7 @@ function buildImportedPaperRecord({
     issn: meta.issn ?? null,
     language: normalizeImportedLanguage(meta.language),
     citationKey: normalizeCitationKey(meta.citationKey),
+    tier: meta.tier !== undefined ? normalizePaperTier(meta.tier) : null,
     keywords: Array.isArray(meta.keywords) ? meta.keywords.map(cleanString).filter(Boolean) : [],
     importedAt: createdAt,
     updatedAt: createdAt,
@@ -257,6 +333,7 @@ function buildImportedPaperRecord({
 
 module.exports = {
   UPDATABLE_PAPER_FIELDS,
+  applyIncrementalTags,
   normalizeDoi,
   normalizeTitleForDuplicate,
   findDuplicatePaper,

@@ -10,8 +10,13 @@ const {
   isRealManagedFilePathSync,
   isVersionRequiredWrite,
   openReadOnlyDb,
-  readExpectedVersions,
 } = require('./shared.cjs');
+
+const {
+  batchUpdatePapers,
+  setPaperCategories,
+  setPapersRagEnabled,
+} = require('./papersBatchWrite.cjs');
 
 /** @returns {any} */
 function loadLibraryDomain() {
@@ -39,11 +44,15 @@ function importPdfs(service, {
   targetCategoryId = '',
   categoryName = '',
   importMode = '',
+  ragEnabled,
   allowWhileAppRunning = false,
 } = {}) {
   const sourcePaths = (Array.isArray(paths) ? paths : []).map(cleanString).filter(Boolean);
   if (sourcePaths.length === 0) {
     throw new Error('paths must be a non-empty array of local PDF file paths');
+  }
+  if (ragEnabled !== undefined && typeof ragEnabled !== 'boolean') {
+    throw new Error('ragEnabled must be a boolean when provided');
   }
   const metadataByPath = metadata && typeof metadata === 'object' ? metadata : {};
   const wantedCategoryId = cleanString(targetCategoryId);
@@ -71,6 +80,8 @@ function importPdfs(service, {
 
   /** @type {string | null} */
   let resolvedCategoryId = null;
+  /** @type {Record<string, any> | null} */
+  let resolvedCategory = null;
   if (wantedCategoryId) {
     const target = snapshot.categories.find((/** @type {any} */ item) => item.id === wantedCategoryId);
     if (!target) throw new Error(`Category does not exist: ${wantedCategoryId}`);
@@ -78,6 +89,7 @@ function importPdfs(service, {
       throw new Error(`系统分类由应用自动维护，不能作为导入目标分类: ${target.name} (${wantedCategoryId})`);
     }
     resolvedCategoryId = target.id;
+    resolvedCategory = target;
   } else if (wantedCategoryName) {
     const existing = snapshot.categories.find(
       (/** @type {any} */ item) => !item.isSystem && item.parentId === null
@@ -85,6 +97,7 @@ function importPdfs(service, {
     );
     if (existing) {
       resolvedCategoryId = existing.id;
+      resolvedCategory = existing;
     } else {
       const category = store.saveCategory({
         id: id('cat'),
@@ -93,13 +106,19 @@ function importPdfs(service, {
         sortOrder: snapshot.categories.filter((/** @type {any} */ item) => item.parentId === null && !item.isSystem).length,
         isSystem: false,
         systemKey: null,
+        defaultRagEnabled: true,
         createdAt: now(),
         updatedAt: now(),
       });
       snapshot.categories.push(category);
       resolvedCategoryId = category.id;
+      resolvedCategory = category;
     }
   }
+
+  const initialRagEnabled = typeof ragEnabled === 'boolean'
+    ? ragEnabled
+    : (resolvedCategory && resolvedCategory.defaultRagEnabled === false ? false : true);
 
   const effectiveMode = mode || settings.importMode || 'copy';
   const papers = [...snapshot.papers];
@@ -180,7 +199,15 @@ function importPdfs(service, {
         },
       });
 
-      store.savePaper(paper);
+      if (typeof store.saveImportedPaper === 'function') {
+        store.saveImportedPaper(paper, { ragEnabled: initialRagEnabled });
+      } else {
+        store.savePaper(paper);
+        if (!initialRagEnabled && typeof store.setPapersRagEnabled === 'function') {
+          store.setPapersRagEnabled([paper.id], false);
+        }
+        paper.ragEnabled = initialRagEnabled;
+      }
       papers.push(paper);
       if (effectiveMode === 'move' && storedPath !== sourcePath) {
         try {
@@ -201,6 +228,7 @@ function importPdfs(service, {
         sourcePath,
         storedPath,
         categoryId: resolvedCategoryId,
+        ragEnabled: initialRagEnabled,
         updatedAt: paper.updatedAt,
       });
     } catch (error) {
@@ -236,25 +264,29 @@ function importPdfs(service, {
   };
 }
 
+const SPECIAL_UPDATE_FIELDS = ['keywords', 'authors', 'tags', 'addTags', 'removeTags', 'isFavorite', 'ragEnabled'];
+
 /**
- * 与 library_update_paper 对齐的元数据白名单更新（另支持 ragEnabled 开关）；未知字段显式拒绝。
+ * 与 library_update_paper 对齐的元数据白名单更新（另支持 ragEnabled 开关与增量标签 addTags/removeTags）；未知字段显式拒绝。
  * @param {any} service
  * @param {Record<string, any>} [options]
  */
 function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning = false, ...patch } = {}) {
   const targetId = canonicalPaperId(paperId);
   if (!targetId) throw new Error('paperId is required');
-  const specialFields = ['keywords', 'authors', 'tags', 'isFavorite', 'ragEnabled'];
   const unknown = Object.keys(patch).filter(
-    (key) => !UPDATABLE_PAPER_FIELDS.includes(key) && !specialFields.includes(key),
+    (key) => !UPDATABLE_PAPER_FIELDS.includes(key) && !SPECIAL_UPDATE_FIELDS.includes(key),
   );
   if (unknown.length > 0) {
     throw new Error(
       `Unsupported update fields: ${unknown.join(', ')}. `
-      + `Updatable fields: ${[...UPDATABLE_PAPER_FIELDS, ...specialFields].join(', ')}`,
+      + `Updatable fields: ${[...UPDATABLE_PAPER_FIELDS, ...SPECIAL_UPDATE_FIELDS].join(', ')}`,
     );
   }
   if (Object.keys(patch).length === 0) throw new Error('No fields to update');
+  if (patch.tags !== undefined && (patch.addTags !== undefined || patch.removeTags !== undefined)) {
+    throw new Error('tags cannot be combined with addTags or removeTags');
+  }
 
   const hasRagEnabled = Object.prototype.hasOwnProperty.call(patch, 'ragEnabled');
   if (hasRagEnabled && typeof patch.ragEnabled !== 'boolean') {
@@ -286,7 +318,9 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
       titleZh: updated.titleZh ?? null,
       year: updated.year ?? null,
       doi: updated.doi ?? null,
+      tier: updated.tier ?? null,
       categoryIds: updated.categoryIds ?? [],
+      tags: (updated.tags ?? []).map((/** @type {any} */ t) => t.name),
       ragEnabled: updated.ragEnabled !== false,
       updatedAt: updated.updatedAt,
     },
@@ -295,73 +329,7 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
 }
 
 /**
- * 批量分配/移除/重设非系统分类。
- * @param {any} service
- * @param {Record<string, any>} [options]
- */
-function setPaperCategories(service, {
-  paperIds = [],
-  add = [],
-  remove = [],
-  replace,
-  expectedUpdatedAt,
-  allowWhileAppRunning = false,
-} = {}) {
-  const ids = (Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean);
-  if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
-  /** @param {unknown} value */
-  const cleanIdList = (value) => (Array.isArray(value) ? value.map(cleanString).filter(Boolean) : []);
-  const addIds = cleanIdList(add);
-  const removeIds = cleanIdList(remove);
-  const replaceIds = replace === undefined ? null : cleanIdList(replace);
-  if (replaceIds && (addIds.length > 0 || removeIds.length > 0)) {
-    throw new Error('replace cannot be combined with add/remove');
-  }
-  if (!replaceIds && addIds.length === 0 && removeIds.length === 0) {
-    throw new Error('Provide add, remove, or replace with at least one category ID');
-  }
-
-  const guard = service.assertWritable(allowWhileAppRunning);
-  const expectedVersions = readExpectedVersions(expectedUpdatedAt, ids);
-  const store = service.getLibraryStore();
-  const categories = store.listCategoriesWithCounts();
-  const requestedIds = [...new Set(replaceIds ?? [...addIds, ...removeIds])];
-  for (const categoryId of requestedIds) {
-    const category = categories.find((/** @type {any} */ item) => item.id === categoryId);
-    if (!category) throw new Error(`Category does not exist: ${categoryId}`);
-    if (category.isSystem) {
-      throw new Error(`系统分类不可手动分配: ${category.name} (${categoryId})。收藏请使用 update_paper 的 isFavorite 字段。`);
-    }
-  }
-
-  const updated = store.applyPaperChanges({
-    requireVersion: isVersionRequiredWrite(guard),
-    changes: ids.map((targetId) => ({
-      paperId: targetId,
-      expectedUpdatedAt: expectedVersions?.get(targetId),
-      /** @param {any} paper */
-      change(paper) {
-        let next = replaceIds ? [...replaceIds] : [...(paper.categoryIds || [])];
-        for (const categoryId of addIds) {
-          if (!next.includes(categoryId)) next.push(categoryId);
-        }
-        next = next.filter((categoryId) => !removeIds.includes(categoryId));
-        paper.categoryIds = next;
-      },
-    })),
-  }).map((/** @type {any} */ paper) => ({
-    id: paper.id,
-    title: paper.title,
-    categoryIds: paper.categoryIds ?? [],
-    updatedAt: paper.updatedAt,
-  }));
-  service.markExternalWrite('library');
-
-  return { updated, total: updated.length, ...(guard.warning ? { warning: guard.warning } : {}) };
-}
-
-/**
- * 分类管理：create / rename / move / delete。
+ * 分类管理：create / rename / move / update / delete。
  * @param {any} service
  * @param {Record<string, any>} [options]
  */
@@ -371,13 +339,17 @@ function manageCategory(service, {
   name = '',
   parentId,
   sortOrder,
+  defaultRagEnabled,
   expectedUpdatedAt,
   expectedCategoryVersions,
   allowWhileAppRunning = false,
 } = {}) {
   const op = cleanString(action);
-  if (!['create', 'rename', 'move', 'delete'].includes(op)) {
-    throw new Error(`action must be one of: create, rename, move, delete (got: ${action})`);
+  if (!['create', 'rename', 'move', 'update', 'delete'].includes(op)) {
+    throw new Error(`action must be one of: create, rename, move, update, delete (got: ${action})`);
+  }
+  if (defaultRagEnabled !== undefined && typeof defaultRagEnabled !== 'boolean') {
+    throw new Error('defaultRagEnabled must be a boolean when provided');
   }
 
   const guard = service.assertWritable(allowWhileAppRunning);
@@ -395,6 +367,11 @@ function manageCategory(service, {
       if (!parent) throw new Error(`Parent category does not exist: ${wantedParentId}`);
       if (parent.isSystem) throw new Error('系统分类不能作为父级分类');
     }
+    const effectiveDefaultRagEnabled = typeof defaultRagEnabled === 'boolean'
+      ? defaultRagEnabled
+      : parent
+        ? parent.defaultRagEnabled !== false
+        : true;
     const category = {
       id: id('cat'),
       name: categoryName,
@@ -404,6 +381,7 @@ function manageCategory(service, {
       ).length,
       isSystem: false,
       systemKey: null,
+      defaultRagEnabled: effectiveDefaultRagEnabled,
       createdAt: now(),
       updatedAt: now(),
     };
@@ -420,7 +398,29 @@ function manageCategory(service, {
     const nextName = cleanString(name);
     if (!nextName) throw new Error('name is required for rename');
     const saved = store.saveCategory(
-      { ...target, name: nextName },
+      {
+        ...target,
+        name: nextName,
+        ...(typeof defaultRagEnabled === 'boolean' ? { defaultRagEnabled } : {}),
+      },
+      { expectedUpdatedAt, requireVersion },
+    );
+    service.markExternalWrite('library');
+    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+  }
+
+  if (op === 'update') {
+    const nextName = cleanString(name);
+    if (!nextName && typeof defaultRagEnabled !== 'boolean' && sortOrder === undefined) {
+      throw new Error('update requires at least one of name, defaultRagEnabled, or sortOrder');
+    }
+    const saved = store.saveCategory(
+      {
+        ...target,
+        ...(nextName ? { name: nextName } : {}),
+        ...(typeof defaultRagEnabled === 'boolean' ? { defaultRagEnabled } : {}),
+        ...(sortOrder != null ? { sortOrder } : {}),
+      },
       { expectedUpdatedAt, requireVersion },
     );
     service.markExternalWrite('library');
@@ -727,6 +727,7 @@ function deletePapers(service, {
 }
 
 module.exports = {
+  batchUpdatePapers,
   deletePapers,
   describeDeletePreview,
   importPdfs,
@@ -734,5 +735,6 @@ module.exports = {
   previewDeletePapers,
   removeRagIndexes,
   setPaperCategories,
+  setPapersRagEnabled,
   updatePaper,
 };

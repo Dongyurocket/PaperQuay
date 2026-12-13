@@ -1,6 +1,7 @@
 const path = require('node:path');
 const { createLibraryDatabaseStore } = require('./libraryDatabaseStore.cjs');
 const { normalizeOrcid } = require('./metadataValidation.cjs');
+const { normalizeRorId } = require('../../src/shared/authorIdentity.cjs');
 const { hashBytes, now } = require('./utils.cjs');
 
 const SYSTEM_CATEGORIES = [
@@ -144,6 +145,7 @@ function normalizeAuthor(input, sortOrder) {
   const raw = typeof input === 'string' ? { name: input } : (input || {});
   const name = typeof raw.name === 'string' ? raw.name.trim() : '';
   const rawOrcid = typeof raw.orcid === 'string' ? raw.orcid.trim() : '';
+  const rorId = normalizeRorId(raw.rorId ?? raw.ror_id);
   return {
     id: typeof raw.id === 'string' && raw.id.trim()
       ? raw.id.trim()
@@ -152,6 +154,7 @@ function normalizeAuthor(input, sortOrder) {
     givenName: typeof raw.givenName === 'string' && raw.givenName.trim() ? raw.givenName.trim() : null,
     familyName: typeof raw.familyName === 'string' && raw.familyName.trim() ? raw.familyName.trim() : null,
     affiliation: typeof raw.affiliation === 'string' && raw.affiliation.trim() ? raw.affiliation.trim() : null,
+    ...(rorId ? { rorId } : {}),
     orcid: rawOrcid ? normalizeOrcid(rawOrcid) : null,
     sortOrder,
   };
@@ -208,7 +211,20 @@ function paperMatches(paper, request, library) {
   if (request?.tagId && !paper.tags.some((tag) => tag.id === request.tagId)) return false;
 
   if (typeof request?.favorite === 'boolean' && Boolean(paper.isFavorite) !== request.favorite) return false;
-  if (Array.isArray(request?.tagIds) && request.tagIds.length && !paper.tags.some((tag) => request.tagIds.includes(tag.id))) return false;
+  if (Array.isArray(request?.tagIds) && request.tagIds.length) {
+    const paperTagIds = new Set((paper.tags || []).map((tag) => tag.id));
+    const matched = request.tagMatchMode === 'all'
+      ? request.tagIds.every((id) => paperTagIds.has(id))
+      : request.tagIds.some((id) => paperTagIds.has(id));
+    if (!matched) return false;
+  }
+  if (Array.isArray(request?.excludeTagIds) && request.excludeTagIds.length) {
+    if ((paper.tags || []).some((tag) => request.excludeTagIds.includes(tag.id))) return false;
+  }
+  if (Array.isArray(request?.tiers) && request.tiers.length) {
+    const value = typeof paper.tier === 'string' && paper.tier.trim() ? paper.tier.trim() : 'unassigned';
+    if (!request.tiers.includes(value)) return false;
+  }
   if (Array.isArray(request?.itemTypes) && request.itemTypes.length && !request.itemTypes.includes(paper.itemType)) return false;
   if (Array.isArray(request?.paperIds) && !request.paperIds.includes(paper.id)) return false;
   if (Number.isInteger(request?.yearFrom) || Number.isInteger(request?.yearTo)) {

@@ -128,6 +128,20 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
       style: { 'background-color': GRAPH_NODE_COLORS.reference },
     },
     {
+      selector: 'node[type = "institution"]',
+      style: {
+        'background-color': 'data(color)',
+        'border-width': 2,
+      },
+    },
+    {
+      selector: 'node[type = "institution"][institutionKind = "group"]',
+      style: {
+        'border-style': 'dashed',
+        'border-width': 2.5,
+      },
+    },
+    {
       selector: 'node:selected',
       style: {
         'border-width': 4,
@@ -246,6 +260,22 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
       style: { 'line-color': GRAPH_EDGE_COLORS.co_author, 'line-style': 'dashed', opacity: 0.35 },
     },
     {
+      selector: 'edge[type = "co_author_institution"]',
+      style: {
+        'line-color': GRAPH_EDGE_COLORS.co_author_institution,
+        opacity: 0.72,
+      },
+    },
+    {
+      selector: 'edge[type = "cites_institution"]',
+      style: {
+        'line-color': GRAPH_EDGE_COLORS.cites_institution,
+        'target-arrow-shape': 'triangle',
+        'target-arrow-color': GRAPH_EDGE_COLORS.cites_institution,
+        opacity: 0.75,
+      },
+    },
+    {
       selector: 'edge[type = "custom_relation"]',
       style: {
         'line-color': GRAPH_EDGE_COLORS.custom_relation,
@@ -290,6 +320,9 @@ export function degradeStylesForWebgl(styles: StylesheetJson): StylesheetJson {
     const style = { ...rule.style };
     if (style['line-style'] === 'dashed' || style['line-style'] === 'dotted') {
       style['line-style'] = 'solid';
+    }
+    if (style['border-style'] === 'dashed' || style['border-style'] === 'dotted') {
+      style['border-style'] = 'solid';
     }
     delete style['line-dash-pattern'];
     return { selector: rule.selector, style };

@@ -83,12 +83,8 @@ import { useNoteEditorDraftPersistence } from './editor/draft';
 import { Fragment } from '@tiptap/pm/model';
 import { PAPERQUAY_FIGURE_DRAG_MIME } from './editor/figureDrag';
 import { createImageEditorProps, handleImageTransfer, imageInsertionPoint } from './editor/images';
-import {
-  buildEditorContextMenuEntries,
-  localizeNoteText,
-  NoteEditorFooter,
-  NoteEditorHeader,
-} from './editor/toolbar';
+import { composeEditorPasteProps, createMarkdownPasteHandler } from './editor/markdownPaste';
+import { buildEditorContextMenuEntries, localizeNoteText, NoteEditorFooter, NoteEditorHeader } from './editor/toolbar';
 import { slashCommandItems } from './editor/slashMenu';
 import { createTableCellEditorProps } from './editor/tableCell';
 import 'katex/dist/katex.min.css';
@@ -336,14 +332,16 @@ export function NoteEditor({
     shouldRerenderOnTransaction: false,
     editorProps: {
       ...createTableCellEditorProps(),
-      ...createImageEditorProps(),
+      ...composeEditorPasteProps(
+        createImageEditorProps(),
+        createMarkdownPasteHandler({
+          getEditor: () => editorRef.current,
+          getContext: () => ({ anchors: latestAnchorsRef.current, papers: latestCandidatesRef.current.papers, notes: latestCandidatesRef.current.notes }),
+        }),
+      ),
       // contenteditable 默认没有可访问名称；axe 的 label-content-name-mismatch
       // 会把它当成未标注控件。显式 textbox 角色让 aria-label 合法，标签随界面语言切换。
-      attributes: {
-        role: 'textbox',
-        'aria-multiline': 'true',
-        'aria-label': editorBodyLabel,
-      },
+      attributes: { role: 'textbox', 'aria-multiline': 'true', 'aria-label': editorBodyLabel },
     },
     onUpdate: ({ editor: instance }) => {
       editRevisionRef.current += 1;
@@ -475,8 +473,9 @@ export function NoteEditor({
 
   const editorContextMenuEntries = useMemo<NotesContextMenuEntry[]>(() => {
     if (!editor || editor.isDestroyed || !editorContextMenu) return [];
-
-    return buildEditorContextMenuEntries(editor, editorContextMenu, l);
+    return buildEditorContextMenuEntries(editor, editorContextMenu, l, () => ({
+      anchors: latestAnchorsRef.current, papers: latestCandidatesRef.current.papers, notes: latestCandidatesRef.current.notes,
+    }));
   }, [editor, editorContextMenu, l]);
 
   // S5：内容签名只在正文 revision 变化时重算；标题/标签/颜色按键复用缓存，

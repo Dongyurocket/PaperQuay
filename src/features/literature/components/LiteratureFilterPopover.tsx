@@ -2,7 +2,13 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { createPortal } from 'react-dom';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LibraryTagCount } from '../../../types/library';
-import { itemTypeLabel, LIBRARY_ITEM_TYPES, type LibraryFilterState } from '../libraryFilters';
+import {
+  itemTypeLabel,
+  LIBRARY_ITEM_TYPES,
+  PAPER_TIER_FILTER_VALUES,
+  paperTierLabel,
+  type LibraryFilterState,
+} from '../libraryFilters';
 
 interface Props {
   id: string;
@@ -14,10 +20,11 @@ interface Props {
   /** RAG 索引库不可用（非演示模式）。 */
   ragStatusUnavailable?: boolean;
   onChange: (filters: LibraryFilterState) => void;
+  onSaveAsView?: () => void;
   onClose: () => void;
 }
 
-export default function LiteratureFilterPopover({ id, anchor, filters, tags, ragStatusDisabled, ragStatusUnavailable = false, onChange, onClose }: Props) {
+export default function LiteratureFilterPopover({ id, anchor, filters, tags, ragStatusDisabled, ragStatusUnavailable = false, onChange, onSaveAsView, onClose }: Props) {
   const l = useLocaleText();
   const root = useRef<HTMLDivElement>(null);
   const [tagSearch, setTagSearch] = useState('');
@@ -72,9 +79,25 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
       <input type="checkbox" className="shrink-0 accent-[var(--pq-accent)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pq-accent)]" checked={checked} onChange={(event) => update(event.target.checked)} /><span className="min-w-0 [overflow-wrap:anywhere]">{label}</span>
     </label>
   );
-  const toggleArray = (field: 'tagIds' | 'itemTypes', id: string, checked: boolean) => set({
-    [field]: checked ? [...filters[field], id] : filters[field].filter((item) => item !== id),
-  });
+  const toggleArray = (field: 'tagIds' | 'excludeTagIds' | 'itemTypes' | 'tiers', value: string, checked: boolean) => {
+    const current = (filters[field] ?? []) as string[];
+    const next = checked ? [...new Set([...current, value])] : current.filter((item) => item !== value);
+    if (field === 'tagIds' && checked) {
+      set({
+        tagIds: next,
+        excludeTagIds: (filters.excludeTagIds ?? []).filter((item) => item !== value),
+      });
+      return;
+    }
+    if (field === 'excludeTagIds' && checked) {
+      set({
+        excludeTagIds: next,
+        tagIds: filters.tagIds.filter((item) => item !== value),
+      });
+      return;
+    }
+    set({ [field]: next } as Partial<LibraryFilterState>);
+  };
   const commitYears = () => {
     const valid = (s: string) => !s || /^[1-9]\d{3}$/.test(s);
     const from = yearFrom ? Number(yearFrom) : null;
@@ -105,12 +128,63 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
           </div>
           <div className="mt-2 flex gap-2">{[3, 5].map((n) => <button key={n} type="button" className="pq-button !h-8 px-2 text-xs" onClick={() => set({ yearFrom: new Date().getFullYear() - n + 1, yearTo: new Date().getFullYear() })}>{l(`近 ${n} 年`, `Last ${n} years`)}</button>)}</div>
         </fieldset>
+        <fieldset><legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('分档 / 角色', 'Tier / Role')}</legend>
+          <div className="mt-1 grid grid-cols-2">
+            {PAPER_TIER_FILTER_VALUES.map((tierValue) => (
+              <div key={tierValue}>
+                {checkbox(paperTierLabel(tierValue, l), (filters.tiers ?? []).includes(tierValue), (v) => toggleArray('tiers', tierValue, v))}
+              </div>
+            ))}
+          </div>
+        </fieldset>
         <fieldset><legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('文献类型', 'Paper type')}</legend>
           <div className="grid grid-cols-2">{LIBRARY_ITEM_TYPES.map((id) => <div key={id}>{checkbox(itemTypeLabel(id, l), filters.itemTypes.includes(id), (v) => toggleArray('itemTypes', id, v))}</div>)}</div>
         </fieldset>
-        <fieldset><legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('标签', 'Tags')}</legend>
+        <fieldset>
+          <div className="flex items-center justify-between gap-2">
+            <legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('标签', 'Tags')}</legend>
+            <div className="inline-flex rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                aria-pressed={(filters.tagMatchMode ?? 'any') === 'any'}
+                onClick={() => set({ tagMatchMode: 'any' })}
+                className={`rounded px-1.5 py-0.5 transition ${(filters.tagMatchMode ?? 'any') === 'any' ? 'bg-[var(--pq-surface-1)] font-medium text-[var(--pq-text)]' : 'text-[var(--pq-text-muted)]'}`}
+              >
+                {l('任一 (OR)', 'Any (OR)')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={filters.tagMatchMode === 'all'}
+                onClick={() => set({ tagMatchMode: 'all' })}
+                className={`rounded px-1.5 py-0.5 transition ${filters.tagMatchMode === 'all' ? 'bg-[var(--pq-surface-1)] font-medium text-[var(--pq-text)]' : 'text-[var(--pq-text-muted)]'}`}
+              >
+                {l('全部 (AND)', 'All (AND)')}
+              </button>
+            </div>
+          </div>
           <input aria-label={l('搜索标签', 'Search tags')} className="pq-input mt-1 h-9 w-full px-2 text-sm" value={tagSearch} onChange={(e) => setTagSearch(e.target.value)} placeholder={l('搜索标签', 'Search tags')} />
-          <div className="mt-1 max-h-32 overflow-auto">{visibleTags.map((tag) => <div key={tag.id}>{checkbox(`${tag.name} (${tag.count})`, filters.tagIds.includes(tag.id), (v) => toggleArray('tagIds', tag.id, v))}</div>)}</div>
+          <div className="mt-1 max-h-36 space-y-0.5 overflow-auto">
+            {visibleTags.map((tag) => {
+              const included = filters.tagIds.includes(tag.id);
+              const excluded = (filters.excludeTagIds ?? []).includes(tag.id);
+              return (
+                <div key={tag.id} className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    {checkbox(`${tag.name} (${tag.count})`, included, (v) => toggleArray('tagIds', tag.id, v))}
+                  </div>
+                  <button
+                    type="button"
+                    aria-pressed={excluded}
+                    title={excluded ? l('取消排除该标签', 'Stop excluding tag') : l('排除该标签 (NOT)', 'Exclude tag (NOT)')}
+                    onClick={() => toggleArray('excludeTagIds', tag.id, !excluded)}
+                    className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] transition ${excluded ? 'border-[color-mix(in_srgb,var(--pq-danger)_40%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]' : 'border-[var(--pq-border)] text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]'}`}
+                  >
+                    {excluded ? l('已排除', 'Excluded') : l('排除', 'NOT')}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
         </fieldset>
         <fieldset><legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('附件', 'Attachments')}</legend>
           {checkbox(l('有 PDF', 'Has PDF'), filters.hasPdf, (v) => set({ hasPdf: v }))}
@@ -158,6 +232,17 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
             <option value="">{l('全部', 'All')}</option><option value="local">{l('本地', 'Local')}</option><option value="zotero">{l('Zotero', 'Zotero')}</option>
           </select>
         </label>
+        {onSaveAsView ? (
+          <div className="border-t border-[var(--pq-border)] pt-3">
+            <button
+              type="button"
+              onClick={() => { onClose(); onSaveAsView(); }}
+              className="pq-button w-full justify-center text-xs"
+            >
+              {l('将当前筛选保存为智能视图…', 'Save current filters as Smart View…')}
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>, document.body,
   );

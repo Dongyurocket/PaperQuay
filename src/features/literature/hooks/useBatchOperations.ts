@@ -16,6 +16,7 @@ import {
 import type {
   LiteratureCategory,
   LiteraturePaper,
+  PaperTier,
   TranslatedPdfLanguageChange,
 } from '../../../types/library';
 import { ATTACHMENT_KIND_TRANSLATED_PDF } from '../../../utils/libraryPaper';
@@ -70,6 +71,7 @@ export interface BatchOperationsState {
   handleBatchIncludeRag: () => void;
   handleBatchExcludeRag: () => void;
   handleBatchSetFavorite: (favorite: boolean) => Promise<void>;
+  handleBatchSetTier: (tier: PaperTier | null) => Promise<void>;
   handleBatchMoveToCategory: (categoryId: string) => Promise<void>;
   handleBatchDeletePapers: () => void;
   deletePapersAfterConfirm: (paperIds: string[], deleteFiles: boolean) => Promise<void>;
@@ -222,6 +224,36 @@ export function useBatchOperations({
       const message = nextError instanceof Error
         ? nextError.message
         : l('批量更新收藏状态失败', 'Failed to update favorite status');
+      setError(message);
+      setStatusMessage(message);
+    } finally {
+      setBatchWorking(false);
+    }
+  };
+
+  const handleBatchSetTier = async (tier: PaperTier | null) => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+
+    const paperIds = paperSelectionRef.current.ids;
+    if (paperIds.length === 0) return;
+
+    setBatchWorking(true);
+    setError('');
+    try {
+      await batchUpdateLibraryPapers({ paperIds, tier });
+      await refreshAll();
+      setStatusMessage(
+        tier
+          ? l(`已将 ${paperIds.length} 篇文献设为 ${tier} 档。`, `Set ${paperIds.length} papers to tier ${tier}.`)
+          : l(`已清除 ${paperIds.length} 篇文献的分档。`, `Cleared tier for ${paperIds.length} papers.`),
+      );
+    } catch (nextError) {
+      const message = nextError instanceof Error
+        ? nextError.message
+        : l('批量设置文献分档失败', 'Failed to update paper tier');
       setError(message);
       setStatusMessage(message);
     } finally {
@@ -437,6 +469,7 @@ export function useBatchOperations({
     handleBatchIncludeRag,
     handleBatchExcludeRag,
     handleBatchSetFavorite,
+    handleBatchSetTier,
     handleBatchMoveToCategory,
     handleBatchDeletePapers,
     deletePapersAfterConfirm,

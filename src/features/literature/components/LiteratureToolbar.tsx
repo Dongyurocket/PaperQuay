@@ -38,6 +38,7 @@ interface Props {
   onImport: () => void;
   onAudit: () => void;
   onRefresh: () => void;
+  onSaveAsView?: () => void;
   statusMessage: string;
   error: string;
 }
@@ -127,10 +128,11 @@ export default function LiteratureToolbar(props: Props) {
     </div>
     {active.length > 0 && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
       {active.map((item) => <button key={item.id} type="button" onClick={() => props.onFilters(removeLibraryFilter(props.filters, item.id))} className="pq-chip inline-flex min-w-0 max-w-full items-center gap-1 !rounded-[var(--pq-radius-sm)] px-2 py-1" title={item.label} aria-label={l(`移除筛选：${item.label}`, `Remove filter: ${item.label}`)}><span className="truncate">{item.label}</span><X className="h-3 w-3 shrink-0" /></button>)}
-      <button type="button" className="text-[var(--pq-accent)] hover:underline" onClick={() => props.onFilters({ ...DEFAULT_LIBRARY_FILTERS, tagIds: [], itemTypes: [] })}>{l('清除全部', 'Clear all')}</button>
+      <button type="button" className="text-[var(--pq-accent)] hover:underline" onClick={() => props.onFilters({ ...DEFAULT_LIBRARY_FILTERS, tagIds: [], excludeTagIds: [], tiers: [], itemTypes: [] })}>{l('清除全部', 'Clear all')}</button>
+      {props.onSaveAsView ? <button type="button" className="text-[var(--pq-text-muted)] hover:text-[var(--pq-text)] hover:underline" onClick={props.onSaveAsView}>{l('保存为视图', 'Save as view')}</button> : null}
       <span className="ml-auto text-[var(--pq-text-muted)]">{l(`显示 ${props.total} / ${props.libraryTotal}`, `Showing ${props.total} / ${props.libraryTotal}`)}</span>
     </div>}
-    {filterOpen && filterRef.current && <LiteratureFilterPopover id={filterId} anchor={filterRef.current} filters={props.filters} tags={props.tags} ragStatusDisabled={props.ragStatusDisabled} ragStatusUnavailable={props.ragStatusUnavailable} onChange={props.onFilters} onClose={() => setFilterOpen(false)} />}
+    {filterOpen && filterRef.current && <LiteratureFilterPopover id={filterId} anchor={filterRef.current} filters={props.filters} tags={props.tags} ragStatusDisabled={props.ragStatusDisabled} ragStatusUnavailable={props.ragStatusUnavailable} onChange={props.onFilters} onSaveAsView={props.onSaveAsView} onClose={() => setFilterOpen(false)} />}
     {menu && <Menu x={menu.x} y={menu.y} entries={menu.entries} keyboardAnchor={menu.anchor} onClose={() => setMenu(null)} />}
   </header>;
 }

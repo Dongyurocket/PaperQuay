@@ -1,13 +1,27 @@
-import type { LibraryTagCount, ListPapersRequest, LiteraturePaper } from '../../types/library.ts';
+import type {
+  LibraryTagCount,
+  ListPapersRequest,
+  LiteraturePaper,
+  PaperTier,
+  PaperTierFilterValue,
+} from '../../types/library.ts';
 
 export const LIBRARY_FILTERS_STORAGE_KEY = 'paperquay-literature-filters-v1';
 export type LibraryReadStatus = 'unread' | 'reading' | 'finished';
 export type LibraryMembership = 'all' | 'included' | 'excluded';
 export type LibraryRagStatusFilter = 'all' | 'ready' | 'stale' | 'pending' | 'failed' | 'none';
+export type LibraryTagMatchMode = 'any' | 'all';
+
+export const PAPER_TIERS: readonly PaperTier[] = ['T1', 'T2', 'T3', 'ref', 'archive'];
+export const PAPER_TIER_FILTER_VALUES: readonly PaperTierFilterValue[] = ['T1', 'T2', 'T3', 'ref', 'archive', 'unassigned'];
+
 export interface LibraryFilterState {
   favorite: boolean;
   recentlyRead: boolean;
   tagIds: string[];
+  tagMatchMode: LibraryTagMatchMode;
+  excludeTagIds: string[];
+  tiers: PaperTierFilterValue[];
   yearFrom: number | null;
   yearTo: number | null;
   itemTypes: string[];
@@ -23,8 +37,8 @@ export interface LibraryFilterState {
 }
 
 export const DEFAULT_LIBRARY_FILTERS: LibraryFilterState = {
-  favorite: false, recentlyRead: false, tagIds: [], yearFrom: null, yearTo: null,
-  itemTypes: [], readStatus: null, hasPdf: false, hasTranslatedPdf: false,
+  favorite: false, recentlyRead: false, tagIds: [], tagMatchMode: 'any', excludeTagIds: [], tiers: [],
+  yearFrom: null, yearTo: null, itemTypes: [], readStatus: null, hasPdf: false, hasTranslatedPdf: false,
   missingFile: false, hasSummary: false, mineruParsed: false, source: '', ragMembership: 'all',
   ragStatus: 'all',
 };
@@ -34,24 +48,45 @@ export function serializeLibraryFilters(filters: LibraryFilterState): string {
 }
 
 export function parseLibraryFilters(value: string | null): LibraryFilterState {
-  const fallback = (): LibraryFilterState => ({ ...DEFAULT_LIBRARY_FILTERS, tagIds: [], itemTypes: [] });
+  const fallback = (): LibraryFilterState => ({
+    ...DEFAULT_LIBRARY_FILTERS,
+    tagIds: [],
+    excludeTagIds: [],
+    tiers: [],
+    itemTypes: [],
+  });
   try {
     if (!value) return fallback();
     const item = JSON.parse(value) as Record<string, unknown>;
     if (!item || typeof item !== 'object' || Array.isArray(item)) return fallback();
     const booleans = ['favorite', 'recentlyRead', 'hasPdf', 'hasTranslatedPdf', 'missingFile', 'hasSummary', 'mineruParsed'];
-    const strings = (value: unknown) => Array.isArray(value) && value.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
-    const year = (value: unknown) => value === null || (typeof value === 'number' && Number.isInteger(value) && value >= 1000 && value <= 9999);
-    // 旧版本没有 ragStatus：缺省回落 all，不要因为一个新增筛选丢掉用户已有的标签/年份。
+    const strings = (candidate: unknown) => Array.isArray(candidate) && candidate.every((entry) => typeof entry === 'string' && entry.trim().length > 0);
+    const year = (candidate: unknown) => candidate === null || (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 1000 && candidate <= 9999);
+    // 旧版本没有 ragStatus / tagMatchMode / excludeTagIds / tiers：缺省回落默认值，保留用户已有筛选。
     const ragStatus = item.ragStatus ?? 'all';
+    const tagMatchMode = item.tagMatchMode ?? 'any';
+    const excludeTagIds = item.excludeTagIds ?? [];
+    const tiers = item.tiers ?? [];
     if (booleans.some((key) => typeof item[key] !== 'boolean') || !strings(item.tagIds) || !strings(item.itemTypes)
+      || !strings(excludeTagIds)
+      || !Array.isArray(tiers) || !tiers.every((entry) => typeof entry === 'string' && (PAPER_TIER_FILTER_VALUES as readonly string[]).includes(entry))
+      || !['any', 'all'].includes(tagMatchMode as string)
       || !year(item.yearFrom) || !year(item.yearTo)
       || (typeof item.yearFrom === 'number' && typeof item.yearTo === 'number' && item.yearFrom > item.yearTo)
       || ![null, 'unread', 'reading', 'finished'].includes(item.readStatus as LibraryReadStatus | null)
       || !['', 'local', 'zotero'].includes(item.source as string)
       || !['all', 'included', 'excluded'].includes(item.ragMembership as string)
       || !['all', 'ready', 'stale', 'pending', 'failed', 'none'].includes(ragStatus as string)) return fallback();
-    return { ...DEFAULT_LIBRARY_FILTERS, ...item, ragStatus: ragStatus as LibraryRagStatusFilter, tagIds: [...new Set(item.tagIds as string[])], itemTypes: [...new Set(item.itemTypes as string[])] } as LibraryFilterState;
+    return {
+      ...DEFAULT_LIBRARY_FILTERS,
+      ...item,
+      ragStatus: ragStatus as LibraryRagStatusFilter,
+      tagMatchMode: tagMatchMode as LibraryTagMatchMode,
+      tagIds: [...new Set(item.tagIds as string[])],
+      excludeTagIds: [...new Set(excludeTagIds as string[])],
+      tiers: [...new Set(tiers as PaperTierFilterValue[])],
+      itemTypes: [...new Set(item.itemTypes as string[])],
+    } as LibraryFilterState;
   } catch { return fallback(); }
 }
 
@@ -75,6 +110,9 @@ export function buildPaperQuery(
     categoryId: category, search, ...sort,
     favorite: filters.favorite || null,
     tagIds: filters.tagIds,
+    ...(filters.tagIds.length > 0 && filters.tagMatchMode === 'all' ? { tagMatchMode: 'all' as const } : {}),
+    ...(filters.excludeTagIds?.length ? { excludeTagIds: filters.excludeTagIds } : {}),
+    ...(filters.tiers?.length ? { tiers: filters.tiers } : {}),
     yearFrom: filters.yearFrom, yearTo: filters.yearTo,
     itemTypes: filters.itemTypes, readStatus: filters.readStatus,
     hasPdf: filters.hasPdf || null, hasTranslatedPdf: filters.hasTranslatedPdf || null,
@@ -97,7 +135,15 @@ export function describeActiveFilters(filters: LibraryFilterState, l: LocaleText
   add(filters.recentlyRead, 'recentlyRead', '最近 30 天阅读', 'Read in the last 30 days');
   if (filters.readStatus) result.push({ id: 'readStatus', label: ({ unread: l('未读', 'Unread'), reading: l('在读', 'Reading'), finished: l('已读完', 'Finished') })[filters.readStatus] });
   if (filters.yearFrom !== null || filters.yearTo !== null) result.push({ id: 'year', label: `${filters.yearFrom ?? '…'}–${filters.yearTo ?? '…'}` });
+  for (const tier of filters.tiers ?? []) result.push({ id: `tier:${tier}`, label: paperTierLabel(tier, l) });
+  if (filters.tagIds.length > 1 && filters.tagMatchMode === 'all') {
+    result.push({ id: 'tagMatchMode', label: l('标签：全部匹配', 'Tags: match all') });
+  }
   for (const id of filters.tagIds) result.push({ id: `tag:${id}`, label: tags.find((tag) => tag.id === id)?.name ?? id });
+  for (const id of filters.excludeTagIds ?? []) {
+    const name = tags.find((tag) => tag.id === id)?.name ?? id;
+    result.push({ id: `excludeTag:${id}`, label: l(`排除：${name}`, `Exclude: ${name}`) });
+  }
   for (const id of filters.itemTypes) result.push({ id: `type:${id}`, label: itemTypeLabel(id, l) });
   add(filters.hasPdf, 'hasPdf', '有 PDF', 'Has PDF');
   add(filters.hasTranslatedPdf, 'hasTranslatedPdf', '有译版 PDF', 'Has translated PDF');
@@ -129,8 +175,23 @@ export function itemTypeLabel(value: string, l: LocaleText): string {
   return label ? l(...label) : value;
 }
 
+export function paperTierLabel(value: PaperTierFilterValue, l: LocaleText): string {
+  switch (value) {
+    case 'T1': return l('T1 核心精读', 'T1 Core');
+    case 'T2': return l('T2 重点参考', 'T2 Important');
+    case 'T3': return l('T3 一般了解', 'T3 Background');
+    case 'ref': return l('ref 工具参考', 'ref Reference');
+    case 'archive': return l('archive 仅存档', 'archive Archive');
+    case 'unassigned': return l('未分档', 'Untiered');
+    default: return value;
+  }
+}
+
 export function removeLibraryFilter(filters: LibraryFilterState, id: string): LibraryFilterState {
+  if (id.startsWith('tier:')) return { ...filters, tiers: (filters.tiers ?? []).filter((item) => item !== id.slice(5)) };
   if (id.startsWith('tag:')) return { ...filters, tagIds: filters.tagIds.filter((item) => item !== id.slice(4)) };
+  if (id.startsWith('excludeTag:')) return { ...filters, excludeTagIds: (filters.excludeTagIds ?? []).filter((item) => item !== id.slice(11)) };
+  if (id === 'tagMatchMode') return { ...filters, tagMatchMode: 'any' };
   if (id.startsWith('type:')) return { ...filters, itemTypes: filters.itemTypes.filter((item) => item !== id.slice(5)) };
   if (id === 'year') return { ...filters, yearFrom: null, yearTo: null };
   if (id in DEFAULT_LIBRARY_FILTERS) return { ...filters, [id]: DEFAULT_LIBRARY_FILTERS[id as keyof LibraryFilterState] };
@@ -142,9 +203,20 @@ export function matchesDemoLibraryFilters(paper: LiteraturePaper, filters: Libra
   const year = /^\d{4}$/.test(paper.year ?? '') ? Number(paper.year) : null;
   const progress = paper.readingProgress || 0;
   const status = progress >= 1 ? 'finished' : paper.lastReadAt != null || progress > 0 ? 'reading' : 'unread';
+  const paperTagIds = new Set(paper.tags.map((tag) => tag.id));
+  const paperTier: PaperTierFilterValue = paper.tier ?? 'unassigned';
+  const tagsOk = !filters.tagIds.length || (
+    filters.tagMatchMode === 'all'
+      ? filters.tagIds.every((id) => paperTagIds.has(id))
+      : filters.tagIds.some((id) => paperTagIds.has(id))
+  );
+  const excludeTagsOk = !(filters.excludeTagIds?.length) || !filters.excludeTagIds.some((id) => paperTagIds.has(id));
+  const tiersOk = !(filters.tiers?.length) || filters.tiers.includes(paperTier);
   return (!filters.favorite || paper.isFavorite)
     && (!filters.recentlyRead || (paper.lastReadAt != null && paper.lastReadAt >= Date.now() - 30 * 24 * 60 * 60 * 1000))
-    && (!filters.tagIds.length || paper.tags.some((tag) => filters.tagIds.includes(tag.id)))
+    && tagsOk
+    && excludeTagsOk
+    && tiersOk
     && ((filters.yearFrom === null && filters.yearTo === null) || (year !== null && (filters.yearFrom === null || year >= filters.yearFrom) && (filters.yearTo === null || year <= filters.yearTo)))
     && (!filters.itemTypes.length || filters.itemTypes.includes(paper.itemType ?? ''))
     && (!filters.readStatus || filters.readStatus === status)

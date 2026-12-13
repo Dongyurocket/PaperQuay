@@ -20,7 +20,7 @@ const {
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
-const EXPECTED_TOOL_COUNT = 39;
+const EXPECTED_TOOL_COUNT = 44;
 
 function createFakeService(overrides: Record<string, (...args: any[]) => any> = {}) {
   const calls: Array<{ method: string; args: any[] }> = [];
@@ -167,8 +167,8 @@ test('every tool declares valid MCP annotations aligned with read/write guards',
   const readOnlyTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === true);
   const writeTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === false);
 
-  assert.equal(readOnlyTools.length, 25, 'expected 25 read-only MCP tools');
-  assert.equal(writeTools.length, 14, 'expected 14 write MCP tools');
+  assert.equal(readOnlyTools.length, 27, 'expected 27 read-only MCP tools');
+  assert.equal(writeTools.length, 17, 'expected 17 write MCP tools');
   assert.equal(readOnlyTools.length + writeTools.length, TOOLS.length);
 
   for (const tool of TOOLS) {
@@ -719,12 +719,12 @@ test('update_paper accepts boolean ragEnabled and rejects non-boolean values thr
 });
 
 
-test('prompts/list exposes all six registered prompts', async () => {
+test('prompts/list exposes all seven registered prompts', async () => {
   const { service } = createFakeService();
   const response = await callMessage(service, { jsonrpc: '2.0', id: 900, method: 'prompts/list' });
   assert.equal(response.errors.length, 0);
   assert.deepEqual(response.results[0].result.prompts.map((prompt: any) => prompt.name), PROMPTS.map((prompt: any) => prompt.name));
-  assert.equal(PROMPTS.length, 6);
+  assert.equal(PROMPTS.length, 7);
 });
 
 test('prompts/get renders each prompt and rejects missing, unknown, or extra arguments', async () => {

@@ -120,6 +120,10 @@ function slimNote(note) {
     isPinned: Boolean(note.isPinned),
     wordCount: note.wordCount ?? 0,
     anchors: Array.isArray(note.anchors) ? note.anchors : [],
+    ...(note.aiChatId ? { aiChatId: note.aiChatId } : {}),
+    ...(Array.isArray(note.aiChatMessageIds) && note.aiChatMessageIds.length > 0
+      ? { aiChatMessageIds: note.aiChatMessageIds }
+      : {}),
     createdAt: note.createdAt,
     updatedAt: note.updatedAt,
   };

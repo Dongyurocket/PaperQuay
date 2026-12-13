@@ -10,8 +10,19 @@ import {
 import { Database, GitBranch, Sparkles, Star, Tag, Trash2 } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { emitOpenGraphFocus } from '../../app/appEvents';
-import { clearLibraryPaperRagIndex, listLibraryCitationKeys } from '../../services/library';
-import type { LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
+import {
+  clearLibraryPaperRagIndex,
+  createSavedLibraryView,
+  deleteSavedLibraryView,
+  listLibraryCitationKeys,
+  listSavedLibraryViews,
+  updateSavedLibraryView,
+} from '../../services/library';
+import type { LiteraturePaper, LiteraturePaperTaskState, PaperTier, SavedLibraryView } from '../../types/library';
+import {
+  parseLibraryFilters,
+  serializeLibraryFilters,
+} from './libraryFilters';
 import type { QaModelPreset, RagDocumentIndexStatus } from '../../types/reader';
 import type {
   RagBatchMode,
@@ -150,6 +161,13 @@ export default function LiteratureLibraryView({
   const [batchWorking, setBatchWorking] = useState(false);
   const [paperSaving, setPaperSaving] = useState(false);
   const [citationKeys, setCitationKeys] = useState<Array<{ id: string; citationKey?: string | null }>>([]);
+  const [savedViews, setSavedViews] = useState<SavedLibraryView[]>([]);
+  const [activeSavedViewId, setActiveSavedViewId] = useState<string | null>(null);
+  const [savedViewDialog, setSavedViewDialog] = useState<
+    | { mode: 'create' }
+    | { mode: 'rename'; view: SavedLibraryView }
+    | null
+  >(null);
   const [dialogBusy, setDialogBusy] = useState(false);
   const [bibExportMenu, setBibExportMenu] = useState<{
     x: number;
@@ -324,6 +342,123 @@ export default function LiteratureLibraryView({
     resolveSelectedPapers,
     handleToggleSelectAll,
   } = selection;
+
+  useEffect(() => {
+    if (demoLibrary) {
+      setSavedViews([]);
+      return undefined;
+    }
+    let cancelled = false;
+    void listSavedLibraryViews()
+      .then((views) => { if (!cancelled) setSavedViews(views); })
+      .catch(() => { if (!cancelled) setSavedViews([]); });
+    return () => { cancelled = true; };
+  }, [demoLibrary]);
+
+  const handleSelectSavedView = useCallback((view: SavedLibraryView) => {
+    const parsed = parseLibraryFilters(view.filterJson);
+    setFilters(parsed);
+    if (view.sortBy) {
+      setPaperSort({
+        sortBy: view.sortBy,
+        sortDirection: view.sortDirection === 'asc' ? 'asc' : 'desc',
+      });
+    }
+    const allCategory = categories.find((category) => category.systemKey === 'all');
+    if (allCategory && selectedCategoryId !== allCategory.id) {
+      handleSelectCategory(allCategory.id);
+    }
+    setActiveSavedViewId(view.id);
+    setStatusMessage(l(`已应用智能视图：${view.name}`, `Applied Smart View: ${view.name}`));
+  }, [categories, handleSelectCategory, l, selectedCategoryId, setFilters, setPaperSort, setStatusMessage]);
+
+  const handleOpenCreateSavedView = useCallback(() => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+    setSavedViewDialog({ mode: 'create' });
+  }, [demoMode, showDemoLockedMessage]);
+
+  const handleSubmitSavedViewName = useCallback(async (name: string) => {
+    if (!savedViewDialog) return;
+    setDialogBusy(true);
+    setError('');
+    try {
+      if (savedViewDialog.mode === 'create') {
+        const created = await createSavedLibraryView({
+          name,
+          filterJson: serializeLibraryFilters(filters),
+          sortBy: paperSort.sortBy,
+          sortDirection: paperSort.sortDirection,
+        });
+        setSavedViews(await listSavedLibraryViews());
+        setActiveSavedViewId(created.id);
+        const msg = l(`已保存智能视图：${created.name}`, `Saved Smart View: ${created.name}`);
+        setStatusMessage(msg);
+        toast.success(msg);
+      } else {
+        await updateSavedLibraryView({
+          id: savedViewDialog.view.id,
+          name,
+        });
+        setSavedViews(await listSavedLibraryViews());
+        const msg = l(`已重命名视图：${name}`, `Renamed Smart View: ${name}`);
+        setStatusMessage(msg);
+        toast.success(msg);
+      }
+      setSavedViewDialog(null);
+    } catch (nextError) {
+      const msg = nextError instanceof Error ? nextError.message : l('保存视图失败', 'Failed to save view');
+      setError(msg);
+      toast.error(msg);
+    } finally {
+      setDialogBusy(false);
+    }
+  }, [filters, l, paperSort.sortBy, paperSort.sortDirection, savedViewDialog, setError, setStatusMessage]);
+
+  const handleUpdateSavedViewRules = useCallback(async (view: SavedLibraryView) => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+    try {
+      await updateSavedLibraryView({
+        id: view.id,
+        filterJson: serializeLibraryFilters(filters),
+        sortBy: paperSort.sortBy,
+        sortDirection: paperSort.sortDirection,
+      });
+      setSavedViews(await listSavedLibraryViews());
+      setActiveSavedViewId(view.id);
+      const msg = l(`已更新视图「${view.name}」的筛选规则`, `Updated rules for Smart View "${view.name}"`);
+      setStatusMessage(msg);
+      toast.success(msg);
+    } catch (nextError) {
+      const msg = nextError instanceof Error ? nextError.message : l('更新视图失败', 'Failed to update view');
+      setError(msg);
+      toast.error(msg);
+    }
+  }, [demoMode, filters, l, paperSort.sortBy, paperSort.sortDirection, setError, setStatusMessage, showDemoLockedMessage]);
+
+  const handleDeleteSavedView = useCallback(async (view: SavedLibraryView) => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+    try {
+      await deleteSavedLibraryView(view.id);
+      setSavedViews(await listSavedLibraryViews());
+      setActiveSavedViewId((current) => (current === view.id ? null : current));
+      const msg = l(`已删除智能视图：${view.name}`, `Deleted Smart View: ${view.name}`);
+      setStatusMessage(msg);
+      toast.success(msg);
+    } catch (nextError) {
+      const msg = nextError instanceof Error ? nextError.message : l('删除视图失败', 'Failed to delete view');
+      setError(msg);
+      toast.error(msg);
+    }
+  }, [demoMode, l, setError, setStatusMessage, showDemoLockedMessage]);
 
   useEffect(() => {
     if (selectedCount === 0) {
@@ -763,7 +898,16 @@ export default function LiteratureLibraryView({
           onSelectCategory={handleSelectCategory}
           onRenameCategory={categoryActions.handleRenameCategory}
           onDeleteCategory={categoryActions.handleDeleteCategory}
+          onToggleCategoryDefaultRag={(category) => void categoryActions.handleToggleCategoryDefaultRag(category)}
+          onSetCategoryRagMembership={(category, enabled) => void categoryActions.handleSetCategoryRagMembership(category, enabled)}
           onCategoryMove={(categoryId, parentId) => void categoryActions.handleMoveCategory(categoryId, parentId)}
+          savedViews={savedViews}
+          activeSavedViewId={activeSavedViewId}
+          onSelectSavedView={handleSelectSavedView}
+          onCreateSavedView={handleOpenCreateSavedView}
+          onRenameSavedView={(view) => setSavedViewDialog({ mode: 'rename', view })}
+          onUpdateSavedViewRules={(view) => void handleUpdateSavedViewRules(view)}
+          onDeleteSavedView={(view) => void handleDeleteSavedView(view)}
           externalDragOverCategoryId={categoryActions.paperDragOverCategoryId}
           onCategoryDrop={(event, category) => void categoryActions.handleCategoryDrop(event, category)}
         />
@@ -814,6 +958,26 @@ export default function LiteratureLibraryView({
                 {l('导出 Bib', 'Export Bib')}
               </button>
             ) : null}
+            <select
+              value=""
+              disabled={batchWorking || demoMode}
+              onChange={(event) => {
+                const value = event.target.value;
+                event.target.value = '';
+                if (!value) return;
+                void batch.handleBatchSetTier(value === '__clear__' ? null : (value as PaperTier));
+              }}
+              className="pq-input h-7 max-w-[128px] px-2 text-xs disabled:opacity-50"
+              title={l('批量设置分档', 'Batch set tier')}
+            >
+              <option value="">{l('分档…', 'Tier…')}</option>
+              <option value="T1">{l('T1 核心精读', 'T1 Core')}</option>
+              <option value="T2">{l('T2 重点参考', 'T2 Important')}</option>
+              <option value="T3">{l('T3 一般了解', 'T3 Background')}</option>
+              <option value="ref">{l('ref 工具参考', 'ref Reference')}</option>
+              <option value="archive">{l('archive 仅存档', 'archive Archive')}</option>
+              <option value="__clear__">{l('清除分档', 'Clear tier')}</option>
+            </select>
             <select
               value=""
               disabled={batchWorking}
@@ -958,6 +1122,7 @@ export default function LiteratureLibraryView({
             onTitleDisplayModeChange={setTitleDisplayMode}
             onImportPdfs={() => void importFlow.handleImportPdfs()}
             onInspectPdfAssets={() => void pdfAssetAudit.handleInspectPdfAssets()}
+            onSaveAsView={demoMode ? undefined : handleOpenCreateSavedView}
             onRefresh={() => void refreshAll()
               .then(() => toast.success(l('文献库已刷新', 'Library refreshed')))
               .catch((nextError: unknown) => toast.error(nextError instanceof Error ? nextError.message : l('刷新失败', 'Refresh failed')))}
@@ -1258,6 +1423,30 @@ export default function LiteratureLibraryView({
           }
         }}
         onSubmit={(value) => void categoryActions.handleSubmitCategoryName(value)}
+      />
+
+      <LibraryTextInputDialog
+        open={savedViewDialog !== null}
+        title={
+          savedViewDialog?.mode === 'rename'
+            ? l('重命名智能视图', 'Rename Smart View')
+            : l('保存为智能视图', 'Save as Smart View')
+        }
+        description={
+          savedViewDialog?.mode === 'rename'
+            ? l('只修改视图名称，不改变已保存的筛选条件。', 'Only the view name changes; saved filter rules remain unchanged.')
+            : l('将当前筛选与排序条件保存为可一键复用的智能视图（同步可用于侧边栏 QA 检索范围）。', 'Save current filters and sort order as a reusable Smart View (also selectable as a QA retrieval scope).')
+        }
+        label={l('视图名称', 'View Name')}
+        initialValue={savedViewDialog?.mode === 'rename' ? savedViewDialog.view.name : ''}
+        placeholder={l('例如：T1 核心噪声机理', 'e.g. T1 Core Aeroacoustics')}
+        confirmLabel={savedViewDialog?.mode === 'rename' ? l('保存', 'Save') : l('创建视图', 'Save View')}
+        cancelLabel={l('取消', 'Cancel')}
+        busy={dialogBusy}
+        onClose={() => {
+          if (!dialogBusy) setSavedViewDialog(null);
+        }}
+        onSubmit={(value) => void handleSubmitSavedViewName(value)}
       />
 
       <LibraryTextInputDialog

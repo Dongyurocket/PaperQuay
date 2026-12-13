@@ -4,7 +4,12 @@ import type {
   KnowledgeGraphEdge,
   KnowledgeGraphNode,
 } from '../../types/knowledgeGraph.ts';
-import { GRAPH_EDGE_COLORS, localizeGraphNodeType, localizeNoteHealthIssue } from './graphPresentation.ts';
+import {
+  GRAPH_EDGE_COLORS,
+  localizeGraphNodeType,
+  localizeInstitutionKind,
+  localizeNoteHealthIssue,
+} from './graphPresentation.ts';
 import type { GraphHoverPayload } from './graphEvents.ts';
 
 export interface GraphTooltipProps {
@@ -61,12 +66,26 @@ export function GraphTooltip(props: GraphTooltipProps) {
             {node.healthIssues.map((issue) => localizeNoteHealthIssue(issue, l)).join(' · ')}
           </div>
         ) : null}
-        <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
-          {node.year ? <span>{node.year}</span> : null}
-          <span>{l('度数', 'Degree')} {node.degree ?? 0}</span>
-          {node.type === 'paper' ? <span>{l('阅读', 'Read')} {Math.round((node.readingProgress ?? 0) * 100)}%</span> : null}
-          {node.ragStatus ? <span>RAG {props.ragStatusLabel(node.ragStatus)}</span> : null}
-        </div>
+        {node.type === 'institution' ? (
+          <>
+            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-muted)]">
+              <span>{localizeInstitutionKind(node.institutionKind, l)}</span>
+              {node.rorId ? <span className="truncate">ROR: {node.rorId}</span> : null}
+            </div>
+            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
+              <span>{l('论文', 'Papers')} {node.paperCount ?? node.paperIds?.length ?? 0}</span>
+              <span>{l('作者', 'Authors')} {node.authorCount ?? 0}</span>
+              <span>{l('度数', 'Degree')} {node.degree ?? 0}</span>
+            </div>
+          </>
+        ) : (
+          <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
+            {node.year ? <span>{node.year}</span> : null}
+            <span>{l('度数', 'Degree')} {node.degree ?? 0}</span>
+            {node.type === 'paper' ? <span>{l('阅读', 'Read')} {Math.round((node.readingProgress ?? 0) * 100)}%</span> : null}
+            {node.ragStatus ? <span>RAG {props.ragStatusLabel(node.ragStatus)}</span> : null}
+          </div>
+        )}
       </div>
     );
   }
@@ -97,7 +116,13 @@ export function GraphTooltip(props: GraphTooltipProps) {
           {edge.isBridge ? <span className="text-[var(--pq-warning)]">{l('跨主题桥接', 'Bridge')}</span> : null}
           {edge.type === 'paper_cites_paper' ? <span>{l('引用，不代表相似', 'Citation, not similarity')}</span> : null}
           {edge.type === 'related_by_embedding' ? <span>{l('相似，不代表引用', 'Similarity, not citation')}</span> : null}
+          {(edge.type === 'co_author_institution' || edge.type === 'cites_institution') && edge.label ? (
+            <span>{edge.label}</span>
+          ) : null}
         </div>
+        {(edge.type === 'co_author_institution' || edge.type === 'cites_institution') && edge.description ? (
+          <div className="mt-1 line-clamp-2 text-[10px] text-[var(--pq-text-muted)]">{edge.description}</div>
+        ) : null}
         {edge.explanation && (
           edge.explanation.sharedTags?.length
           || edge.explanation.sharedCategories?.length

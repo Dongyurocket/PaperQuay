@@ -2,6 +2,7 @@ import type {
   LiteratureAuthorInput,
   LiteratureCategory,
   LiteraturePaper,
+  PaperTier,
   UpdatePaperRequest,
 } from '../../../types/library.ts';
 import { canonicalizeBcp47Language, isValidBcp47Language, isValidCitationKey, isValidOrcid, normalizeOrcid } from '../metadataValidation.ts';
@@ -10,6 +11,7 @@ export interface PaperDetailsDraft {
   title: string;
   titleZh: string;
   itemType: string;
+  tier: string;
   publisher: string;
   institution: string;
   reportNumber: string;
@@ -71,6 +73,7 @@ export function createPaperDetailsDraft(paper: LiteraturePaper): PaperDetailsDra
     title: paper.title,
     titleZh: paper.titleZh ?? '',
     itemType: paper.itemType ?? 'journalArticle',
+    tier: paper.tier ?? '',
     publisher: paper.publisher ?? '',
     institution: paper.institution ?? '',
     reportNumber: paper.reportNumber ?? '',
@@ -175,6 +178,7 @@ export function buildPaperDraftUpdateRequest(
     title: draft.title.trim() || paper.title,
     titleZh: nullable(draft.titleZh),
     itemType: draft.itemType || 'journalArticle',
+    tier: (nullable(draft.tier) as PaperTier | null),
     publisher: nullable(draft.publisher),
     institution: nullable(draft.institution),
     reportNumber: nullable(draft.reportNumber),
@@ -225,6 +229,8 @@ export function paperDraftChanged(paper: LiteraturePaper, draft: PaperDetailsDra
       if (comparable(request.tags) !== comparable(paper.tags.map((tag) => tag.name))) return true;
     } else if (field === 'keywords') {
       if (comparable(request.keywords) !== comparable(paper.keywords)) return true;
+    } else if (field === 'tier') {
+      if ((request.tier ?? null) !== (paper.tier ?? null)) return true;
     } else if (request[field] !== paper[field as keyof LiteraturePaper]) {
       return true;
     }

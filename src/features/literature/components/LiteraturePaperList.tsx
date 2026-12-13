@@ -117,6 +117,7 @@ interface LiteraturePaperListProps {
   onImportPdfs: () => void;
   onInspectPdfAssets: () => void;
   onRefresh: () => void;
+  onSaveAsView?: () => void;
   onSelectPaper: (paperId: string, modifiers?: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }) => void;
   onOpenPaper: (paper: LiteraturePaper) => void;
   onPaperDragStart: (
@@ -179,6 +180,7 @@ export default function LiteraturePaperList({
   onImportPdfs,
   onInspectPdfAssets,
   onRefresh,
+  onSaveAsView,
   onSelectPaper,
   onOpenPaper,
   onPaperDragStart,
@@ -201,6 +203,8 @@ export default function LiteraturePaperList({
       filters.favorite
       || filters.recentlyRead
       || (filters.tagIds?.length ?? 0) > 0
+      || (filters.excludeTagIds?.length ?? 0) > 0
+      || (filters.tiers?.length ?? 0) > 0
       || filters.yearFrom !== null
       || filters.yearTo !== null
       || (filters.itemTypes?.length ?? 0) > 0
@@ -834,6 +838,7 @@ export default function LiteraturePaperList({
         showHeatmap={showReadingHeatmap} onHeatmap={setShowReadingHeatmap}
         compact={compact} onCompact={setCompact}
         onImport={onImportPdfs} onAudit={onInspectPdfAssets} onRefresh={onRefresh}
+        onSaveAsView={onSaveAsView}
         statusMessage={statusMessage} error={error}
       />
 

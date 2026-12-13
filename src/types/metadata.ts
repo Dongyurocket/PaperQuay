@@ -14,6 +14,7 @@ export interface MetadataLookupResult {
     givenName?: string | null;
     familyName?: string | null;
     affiliation?: string | null;
+    rorId?: string | null;
     orcid?: string | null;
   }>;
   language?: string | null;

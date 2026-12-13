@@ -70,11 +70,11 @@ test('notes_create 校验 paper 存在：不存在的 paper 返回 PAPER_NOT_FOU
 test('阅读器 workspaceId 归一化：native-library: 前缀还原为文库主键，standalone: 放行', () => {
   const { dir, noteStore, commands } = setup();
   try {
-    // 阅读器标签页的 workspaceId 是 native-library:<paperId>，笔记沿用它。
+    // 阅读器标签页的 workspaceId 是 native-library:<paperId>，noteStore 写边界统一规范化为裸主键。
     const readerNote = commands.notes_create({
       request: { paperId: 'native-library:paper-1', title: '阅读器笔记' },
     });
-    assert.equal(readerNote.paperId, 'native-library:paper-1');
+    assert.equal(readerNote.paperId, 'paper-1');
 
     assert.throws(
       () => commands.notes_create({ request: { paperId: 'native-library:missing-paper', title: 'bad' } }),

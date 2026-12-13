@@ -1,4 +1,203 @@
 // Shared by Vite and Electron. Markdown is an interchange format, not the note store.
+const MAX_TABLE_ROW_CONTINUATIONS = 12;
+
+function findClosingBackticks(text, start, tickCount) {
+  let pos = start;
+  while (pos < text.length && text[pos] !== '\n') {
+    if (text[pos] === '`') {
+      let run = 0;
+      while (pos + run < text.length && text[pos + run] === '`') run += 1;
+      if (run === tickCount) return pos;
+      pos += run;
+      continue;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function findClosingInlineDollarMath(text, openIndex) {
+  if (openIndex + 1 >= text.length) return -1;
+  const firstInner = text[openIndex + 1];
+  if (firstInner === '$' || firstInner === '\n') return -1;
+  let containsPipe = false;
+  let pos = openIndex + 1;
+  while (pos < text.length && text[pos] !== '\n') {
+    if (text[pos] === '\\') {
+      pos += 2;
+      continue;
+    }
+    if (text[pos] === '|') {
+      containsPipe = true;
+      pos += 1;
+      continue;
+    }
+    if (text[pos] === '$') {
+      if (pos > openIndex + 1) {
+        if (!containsPipe) return pos;
+        const startsWithSpace = /\s/.test(firstInner);
+        const endsWithSpace = /\s/.test(text[pos - 1]);
+        const followedByDigit = /\d/.test(text[pos + 1] || '');
+        if (!startsWithSpace && !endsWithSpace && !followedByDigit) return pos;
+      }
+      return -1;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function findClosingBracketMath(text, openIndex) {
+  let pos = openIndex + 2;
+  while (pos < text.length && text[pos] !== '\n') {
+    if (text[pos] === '\\' && text[pos + 1] === ')') {
+      return pos > openIndex + 2 ? pos : -1;
+    }
+    pos += 1;
+  }
+  return -1;
+}
+
+function normalizeTableCellText(rawCell) {
+  return rawCell
+    .split('\n')
+    .map((segment) => segment.trim())
+    .join('\n')
+    .trim();
+}
+
+function parseTableRow(rowText) {
+  const trimmed = String(rowText || '').replace(/\r\n?/g, '\n').trim();
+  if (!trimmed) return null;
+
+  /** @type {string[]} */
+  const rawCells = [];
+  let current = '';
+  let sawPipe = false;
+  let lastPipeIndex = -1;
+
+  for (let i = 0; i < trimmed.length;) {
+    const ch = trimmed[i];
+    if (ch === '\\') {
+      if (trimmed[i + 1] === '(') {
+        const closeIdx = findClosingBracketMath(trimmed, i);
+        if (closeIdx >= 0) {
+          current += trimmed.slice(i, closeIdx + 2);
+          i = closeIdx + 2;
+          continue;
+        }
+        current += '\\(';
+        i += 2;
+        continue;
+      }
+      if (trimmed[i + 1] === '|') {
+        current += '|';
+        i += 2;
+        continue;
+      }
+      if (trimmed[i + 1] === '\\') {
+        current += '\\\\';
+        i += 2;
+        continue;
+      }
+      if (i + 1 < trimmed.length) {
+        current += trimmed.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      current += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      let tickCount = 0;
+      while (i + tickCount < trimmed.length && trimmed[i + tickCount] === '`') tickCount += 1;
+      const closeIdx = findClosingBackticks(trimmed, i + tickCount, tickCount);
+      if (closeIdx >= 0) {
+        current += trimmed.slice(i, closeIdx + tickCount);
+        i = closeIdx + tickCount;
+        continue;
+      }
+      current += trimmed.slice(i, i + tickCount);
+      i += tickCount;
+      continue;
+    }
+    if (ch === '$') {
+      if (trimmed[i + 1] === '$') {
+        current += '$$';
+        i += 2;
+        continue;
+      }
+      const closeIdx = findClosingInlineDollarMath(trimmed, i);
+      if (closeIdx >= 0) {
+        current += trimmed.slice(i, closeIdx + 1);
+        i = closeIdx + 1;
+        continue;
+      }
+      current += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      sawPipe = true;
+      lastPipeIndex = i;
+      rawCells.push(current);
+      current = '';
+      i += 1;
+      continue;
+    }
+    current += ch;
+    i += 1;
+  }
+
+  if (!sawPipe) return null;
+  rawCells.push(current);
+
+  const hasLeadingPipe = trimmed[0] === '|';
+  const hasTrailingPipe = lastPipeIndex === trimmed.length - 1;
+  if (hasLeadingPipe) rawCells.shift();
+  if (hasTrailingPipe && rawCells.length > 0) rawCells.pop();
+  if (rawCells.length === 0) return null;
+
+  return {
+    cells: rawCells.map(normalizeTableCellText),
+    hasLeadingPipe,
+    hasTrailingPipe,
+  };
+}
+
+function splitTableCells(rowText) {
+  const parsed = parseTableRow(rowText);
+  return parsed ? parsed.cells : null;
+}
+
+function isTableDividerRow(headerRow, dividerRow) {
+  if (!headerRow || !dividerRow) return false;
+  if (headerRow.cells.length === 0 || dividerRow.cells.length !== headerRow.cells.length) return false;
+  const bordered =
+    headerRow.hasLeadingPipe &&
+    headerRow.hasTrailingPipe &&
+    dividerRow.hasLeadingPipe &&
+    dividerRow.hasTrailingPipe;
+  if (headerRow.cells.length === 1) {
+    return bordered && /^:?-{3,}:?$/.test(dividerRow.cells[0]);
+  }
+  const cellPattern = bordered ? /^:?-{1,}:?$/ : /^:?-{2,}:?$/;
+  return dividerRow.cells.every((cell) => cellPattern.test(cell));
+}
+
+function isTableStopLine(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return true;
+  if (/^#{1,6}\s/.test(trimmed)) return true;
+  if (/^(?:```|~~~)/.test(trimmed)) return true;
+  if (/^>\s?/.test(trimmed)) return true;
+  if (/^(?:---+|___+|\*\*\*+)\s*$/.test(trimmed)) return true;
+  if (/^\$\$/.test(trimmed)) return true;
+  if (/^(?:[-*+]|\d+\.)\s+/.test(trimmed)) return true;
+  return false;
+}
+
 function parseMarkdownToTiptap(markdown, options = {}) {
   const anchors = new Set((options.anchors || []).map((anchor) => anchor.id));
   const papers = options.papers || [];
@@ -20,7 +219,7 @@ function parseMarkdownToTiptap(markdown, options = {}) {
     }
   }
 
-  function inline(source) {
+  function inline(source, breakOnNewline = false) {
     const result = [];
     function text(value, marks) {
       if (!value) return;
@@ -38,6 +237,17 @@ function parseMarkdownToTiptap(markdown, options = {}) {
     let i = 0;
     while (i < source.length) {
       const rest = source.slice(i);
+      const htmlBreak = rest.match(breakOnNewline ? /^<br\s*\/?>\n?/i : /^<br\s*\/?>/i);
+      if (htmlBreak) {
+        result.push({ type: 'hardBreak' });
+        i += htmlBreak[0].length;
+        continue;
+      }
+      if (breakOnNewline && source[i] === '\n') {
+        result.push({ type: 'hardBreak' });
+        i += 1;
+        continue;
+      }
       const bracketMath = rest.match(/^\\\(([^\n]+?)\\\)/);
       if (bracketMath) {
         result.push({ type: 'inlineMath', attrs: { latex: bracketMath[1].trim() } });
@@ -80,14 +290,16 @@ function parseMarkdownToTiptap(markdown, options = {}) {
         else text(ref[0]);
         i += ref[0].length; continue;
       }
-      const tag = (i === 0 || /[\s([{"'，。；、]/.test(source[i - 1])) && rest.match(/^#([\p{L}\p{N}_-]+)/u);
+      const prevChar = i > 0 ? source[i - 1] : '';
+      const canStartTag = i === 0 || /[\s([{"'，。；、]/.test(prevChar) || result[result.length - 1]?.type === 'hardBreak';
+      const tag = canStartTag && rest.match(/^#([\p{L}\p{N}_-]+)/u);
       if (tag) {
         result.push({ type: 'hashTag', attrs: { tag: tag[1] } });
         i += tag[0].length; continue;
       }
       const link = rest.match(/^\[([^\]\n]+)\]\(([^)\s]+)\)/);
       if (link) {
-        append(inline(link[1]), [{ type: 'link', attrs: { href: link[2] } }]);
+        append(inline(link[1], breakOnNewline), [{ type: 'link', attrs: { href: link[2] } }]);
         i += link[0].length; continue;
       }
       const marked = [
@@ -105,7 +317,7 @@ function parseMarkdownToTiptap(markdown, options = {}) {
         const end = rest.indexOf(delimiter, delimiter.length);
         const body = rest.slice(delimiter.length, end);
         if (type === 'code') text(body, [{ type }]);
-        else append(inline(body), [{ type }]);
+        else append(inline(body, breakOnNewline), [{ type }]);
         i += end + delimiter.length; continue;
       }
       text(source[i]); i += 1;
@@ -113,9 +325,22 @@ function parseMarkdownToTiptap(markdown, options = {}) {
     return result;
   }
 
+  function makeTableCell(cellType, cellText) {
+    const content = inline(cellText, true);
+    const paragraph = content.length ? { type: 'paragraph', content } : { type: 'paragraph' };
+    return { type: cellType, content: [paragraph] };
+  }
+
   function blocks(input) {
     const result = [];
     const isSpecial = (line) => /^(?:!\[|#{1,6}\s|>\s?|```|~~~|[-*+]\s|\d+\.\s|---\s*$)/.test(line);
+    const isTableStartAt = (index) => {
+      if (index + 1 >= input.length) return false;
+      const headerRow = parseTableRow(input[index]);
+      if (!headerRow) return false;
+      const dividerRow = parseTableRow(input[index + 1]);
+      return isTableDividerRow(headerRow, dividerRow);
+    };
     for (let i = 0; i < input.length;) {
       const line = input[i];
       if (!line.trim()) { i += 1; continue; }
@@ -156,27 +381,82 @@ function parseMarkdownToTiptap(markdown, options = {}) {
         result.push({ type: 'blockMath', attrs: { latex: math.join('\n').trim() } });
         continue;
       }
-      const splitTableRow = (value) => {
-        const trimmed = value.trim();
-        if (!trimmed.includes('|')) return null;
-        const body = trimmed.replace(/^\|/, '').replace(/\|$/, '');
-        const cells = body.split('|').map((cell) => cell.trim());
-        return cells.length > 0 ? cells : null;
-      };
-      const tableHeader = splitTableRow(line);
-      const tableDivider = i + 1 < input.length ? splitTableRow(input[i + 1]) : null;
-      const isTableDivider = tableDivider && tableDivider.length === tableHeader?.length &&
-        tableDivider.every((cell) => /^:?-{3,}:?$/.test(cell));
-      if (tableHeader && isTableDivider) {
+      const headerRow = parseTableRow(line);
+      const dividerRow = i + 1 < input.length ? parseTableRow(input[i + 1]) : null;
+      if (headerRow && isTableDividerRow(headerRow, dividerRow)) {
+        const headerCols = headerRow.cells.length;
+        const tableExpectsClosingPipe = headerRow.hasLeadingPipe && headerRow.hasTrailingPipe;
         const rows = [
-          { type: 'tableRow', content: tableHeader.map((cell) => ({ type: 'tableHeader', content: [{ type: 'paragraph', content: inline(cell) }] })) },
+          { type: 'tableRow', content: headerRow.cells.map((cell) => makeTableCell('tableHeader', cell)) },
         ];
         i += 2;
         while (i < input.length) {
-          const cells = splitTableRow(input[i]);
-          if (!cells || cells.length !== tableHeader.length) break;
-          rows.push({ type: 'tableRow', content: cells.map((cell) => ({ type: 'tableCell', content: [{ type: 'paragraph', content: inline(cell) }] })) });
+          const rowStartLine = input[i];
+          if (!rowStartLine.trim() || isTableStopLine(rowStartLine)) break;
+          const initialRow = parseTableRow(rowStartLine);
+          if (!initialRow) break;
+
+          let buffer = rowStartLine;
+          let currentRow = initialRow;
+          let continuations = 0;
           i += 1;
+
+          while (
+            continuations < MAX_TABLE_ROW_CONTINUATIONS &&
+            i < input.length &&
+            currentRow.cells.length < headerCols &&
+            !currentRow.hasTrailingPipe
+          ) {
+            const nextLine = input[i];
+            if (isTableStopLine(nextLine)) break;
+            const candidateText = `${buffer}\n${nextLine}`;
+            const candidateRow = parseTableRow(candidateText);
+            if (!candidateRow || candidateRow.cells.length > headerCols) break;
+            buffer = candidateText;
+            currentRow = candidateRow;
+            continuations += 1;
+            i += 1;
+          }
+
+          if (
+            tableExpectsClosingPipe &&
+            currentRow.cells.length === headerCols &&
+            !currentRow.hasTrailingPipe &&
+            continuations < MAX_TABLE_ROW_CONTINUATIONS
+          ) {
+            const maxExtra = MAX_TABLE_ROW_CONTINUATIONS - continuations;
+            let probeText = buffer;
+            for (let step = 0; step < maxExtra && i + step < input.length; step += 1) {
+              const nextLine = input[i + step];
+              if (isTableStopLine(nextLine)) break;
+              const nextTrimmed = nextLine.trim();
+              if (nextTrimmed.startsWith('|') && nextTrimmed !== '|') break;
+              probeText = `${probeText}\n${nextLine}`;
+              const probeRow = parseTableRow(probeText);
+              if (!probeRow || probeRow.cells.length > headerCols) break;
+              if (probeRow.hasTrailingPipe) {
+                buffer = probeText;
+                currentRow = probeRow;
+                i += step + 1;
+                break;
+              }
+            }
+          }
+
+          const normalizedCells = currentRow.cells.length > headerCols
+            ? [
+                ...currentRow.cells.slice(0, headerCols - 1),
+                currentRow.cells.slice(headerCols - 1).join(' | '),
+              ]
+            : [
+                ...currentRow.cells,
+                ...Array(headerCols - currentRow.cells.length).fill(''),
+              ];
+
+          rows.push({
+            type: 'tableRow',
+            content: normalizedCells.map((cell) => makeTableCell('tableCell', cell)),
+          });
         }
         result.push({ type: 'table', content: rows });
         continue;
@@ -214,7 +494,7 @@ function parseMarkdownToTiptap(markdown, options = {}) {
       }
       const paragraph = [line];
       i += 1;
-      while (i < input.length && input[i].trim() && !isSpecial(input[i])) paragraph.push(input[i++]);
+      while (i < input.length && input[i].trim() && !isSpecial(input[i]) && !isTableStartAt(i)) paragraph.push(input[i++]);
       result.push({ type: 'paragraph', content: inline(paragraph.join('\n')) });
     }
     return result;
@@ -223,4 +503,4 @@ function parseMarkdownToTiptap(markdown, options = {}) {
   return { type: 'doc', content: content.length ? content : [{ type: 'paragraph' }] };
 }
 
-module.exports = { parseMarkdownToTiptap };
+module.exports = { parseMarkdownToTiptap, splitTableCells };
