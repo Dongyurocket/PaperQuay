@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.6.5。更新日期：2026-12-13。
+> 适用版本：v0.6.6。更新日期：2026-12-13。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-06-18`、`2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。协商到 `2025-03-26` 或 `2025-06-18` 时，工具成功响应（普通 JSON 对象；`read_paper_figure` 附带图片时为其元数据对象）和失败响应（结构化错误信封）都会额外提供 `structuredContent`；旧客户端继续使用 `content[0].text` 中的 JSON 文本。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文、图表、侧边栏问答记录和笔记。写入操作受独立护栏与进程内写串行队列约束。
 

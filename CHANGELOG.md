@@ -4,6 +4,33 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.6] - 2026-12-13
+
+本版本将 **「移出知识库」改为无损暂停检索并保留已有 RAG 索引，重新「加入知识库」即刻恢复检索，同时在文献详情页提供带二次确认的手动「清除索引」入口**。
+
+### 新增与改进
+
+- **移出知识库保留 RAG 索引，重新加入即刻恢复**：
+  - `electron/backend/ragMembership.cjs` 中 `library_set_rag_membership(..., false)` 仅在 `paperId` 串行锁内将 `papers.rag_enabled` 置为 `0`，不再物理删除 `rag_chunks`、`rag_indexes` 与 `rag_document_vectors`；移除 `electron/backend.cjs` 启动时的 `scheduleExcludedRagIndexReconciliation` 自动清索引任务；保留 `guardRagIndexCommands` 写锁拦截，移出期间仍拒绝后台自动索引或未完成任务写入；删除文献（`library_delete_paper` / `delete_papers`）继续清理对应 RAG 索引。
+  - MCP `update_paper({ ragEnabled: false })`（`electron/mcp/domains/papersWrite.cjs`）同步改为只切换 `rag_enabled` 并保留索引，`ragEnabled: true` 立即恢复已有索引的可检索性（更新 `electron/mcp/mcpTools.cjs` 描述与活文档）。
+- **新增详情页手动「清除索引」能力**：
+  - 新增 `library_clear_paper_rag_index` IPC（同步注册到 `electron/backend.cjs`、`electron/ipcAllowlist.cjs`、`electron/ipcCommandRegistry.cjs` 与 `electron/backend/graphSnapshotCache.cjs`），在 `paperId` 锁内清理该文献的非笔记 RAG 索引，不改 `rag_enabled`、PDF 附件、MinerU 缓存及独立笔记索引。
+  - 详情页「本地知识库」面板（`PaperRagPanel.tsx`）在存在已存索引记录时（含已移出状态）显示「清除索引」按钮，点击后弹出危险确认对话框，确认后清除索引并实时广播刷新状态。
+- **单篇 / 批量移出与加入知识库改为直接切换**：
+  - 移除 `LiteratureLibraryView.tsx`、`useBatchOperations.ts`、`LiteraturePaperDetails.tsx`、`PaperDetailsStatusBar.tsx` 与 `LiteraturePaperRow.tsx` 中移出知识库的破坏性确认弹窗与危险色调，改为点击即切换并展示保留/恢复状态提示。
+- **全链路补齐排除文献过滤防泄漏**：
+  - 桌面知识图谱（`electron/backend/knowledgeGraphCommands.cjs`）构建语义相似边时过滤 `paper.ragEnabled !== false` 并做双向兜底，避免已移出文献的保留向量连出 `related_by_embedding` 边。
+  - 图谱邻居（`electron/mcp/domains/graph.cjs`）与侧边栏问答工具箱（`electron/backend/qaRetrievalToolbox.cjs`）选择活跃 `embedding_model_key` 时限定在已加入文献集合内，防止被大量已移出旧向量带偏；同步收口 `get_paper_outline` 的 `rag_chunks` 回退（`electron/mcp/domains/mineru.cjs`、`qaRetrievalToolbox.cjs`）与 `getChunkContext` 的 `excludedDocumentKeys` 校验（`electron/backend/rag/retrieval.cjs`）。
+  - MCP `get_library_overview`（`getKnowledgeBaseStats`）与 `pickVectorDimension`（`electron/mcp/domains/rag.cjs`）剔除 `rag_enabled = 0` 的文献；`get_paper_brief`（`electron/mcp/domains/papers.cjs`）对已移出文献返回 `indexed: false`、`status: 'excluded'` 及 `preservedIndex` / `preservedStatus` 元数据。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `checkJs` + Vite 构建）：通过。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；39 工具与 `v0.6.6` 文档/打包一致）与 `npm run skills:check`：通过。
+- `npm test`：2,298 项（2,286 通过、0 失败、12 项 opt-in 跳过）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`：通过。
+
 ## [0.6.5] - 2026-12-13
 
 本版本完成 **MCP `update_paper` `ragEnabled` 成员管理、笔记标签提取与块头选区加固、知识图谱主题社区 45° 对角退化修复与缓存自愈，以及 v0.6.4 笔记 Vault 同步 `pathPolicy` 升级授权死锁修复**（完整分析与实施方案见 `docs/plans/2026-12-13-mcp-rag-enabled-note-tag-block-header-and-graph-layout-plan.md`）。
