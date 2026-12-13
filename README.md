@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6.6-2563eb?style=flat-square" alt="Version v0.6.6">
+  <img src="https://img.shields.io/badge/version-v0.6.7-2563eb?style=flat-square" alt="Version v0.6.7">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,6 +57,7 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
+- **v0.6.7**：完成 **文库质量分档与智能视图、MCP 44 工具批量治理与谱系图谱、机构视角知识图谱、Markdown 表格稳健粘贴及 QA 验真锚点直转笔记**。文献新增 `tier`（`T1`/`T2`/`T3`/`ref`/`archive`）、多标签 `AND`/`OR`/`NOT` 组合筛选与 SQLite 持久化「智能视图」（`saved_views`），阅读器可将任意智能视图选作动态 RAG 范围；分类新增 `default_rag_enabled` 默认策略与递归后代的无损批量知识库开关；完成 `normalizePaperYear`、中文主标题镜像去重及 `noteStore` 规范化 `paperId` 自动迁移；笔记编辑器升级多行 Markdown 表格解析与粘贴拦截（`markdownPaste.ts`）；补齐 `authors.ror_id` / `author_aliases`、OpenAlex 逐作者单位合并与共享 `authorIdentity.cjs`，知识图谱上线「机构视角」与 `graph` 外部写热刷新；MCP 扩充至 **44 工具（27 只读 / 17 写入）** 与 **7 个内置 Prompts**，新增 `set_papers_rag_enabled`、`batch_update_papers`、`get_library_graph_summary`、`list_graph_relations`、`manage_graph_relation`、`paperquay_lineage_graph`，增强 `search_papers`（上限 200 / 多标签 / `tier` / `missingFields`）与 `create_note`（验真 `anchors[]`、`fromQaSessionId` 直转）/`list_qa_sessions`（`undistilledOnly`），同步升级 3 个配套 Skills 与 3 份参考包。
 - **v0.6.6**：将 **「移出知识库」改为无损暂停并保留已有 RAG 索引，重新「加入知识库」即恢复检索，同时新增详情页手动「清除索引」入口**。桌面端 `library_set_rag_membership` 与 MCP `update_paper(ragEnabled: false)` 均不再物理删除 `rag_chunks`/`rag_indexes`/`rag_document_vectors`（同时停用启动清索引对账，保留 `paperId` 写锁拦截与删文时的索引清理）；全链路补齐排除文献过滤（桌面知识图谱语义边、图谱与侧栏工具箱向量模型选择、MCP `get_library_overview` 统计与 `pickVectorDimension`、`get_paper_brief` 排除态与保留索引元数据、`get_paper_outline` 的 RAG 回退及 `getChunkContext`）；前端单篇/批量移出与加入知识库改为直接切换无确认弹窗，详情页「本地知识库」面板在存在已存索引时提供带危险确认弹窗的「清除索引」按钮（接入 `library_clear_paper_rag_index`）。
 - **v0.6.5**：修复 **MCP `update_paper` 缺少 `ragEnabled`、笔记摘录块标签污染与块头选区边界、知识图谱切换主题社区退化为 45° 斜线，以及 v0.6.4 笔记 Vault 同步 `pathPolicy` 升级授权死锁**。MCP `update_paper` 开放布尔字段 `ragEnabled`（事务原子持久化、保留 `savePaper` 防覆盖不变式、`false` 时清理文献 RAG 索引并保留笔记与原件）；`noteStore` 改为基于 `contentJson` 的结构化标签提取并跳过 `noteAnchorBlock`/`codeBlock`/行内 `code`，解除历史快照标签（如 `#4`）删后复活锁死；加固 `[data-pq-selection-ignore="true"] *` 选区隔离、消除擦碰相邻块浮动块头误计 `blockId` 并补齐摘录/预览卡元信息头 `select-none`；无头 Cytoscape 显式传 `layout: { name: 'preset' }` 根除初始坐标归零与 45° 共线塌缩，为社区/分面/视角切换补全全量重排 + `fit` 与退化缓存自愈；统一 `NOTE_VAULT_UNAUTHORIZED` 稳定错误码、将 `notesVaultDir` 按 `.paperquay-vault.json` 纳入 `path_authorization_status`，并在笔记页自动拉起目录授权续跑、设置页「通用 → 笔记与 Vault」补齐目录展示、更换、解绑与授权告警条。
 - **v0.6.4**：完成 **RetainPDF v5.0.7+ 全链路兼容与阶段重试升级、MCP 协议加固（39 工具 / 4 Resources / 6 Prompts）、Skills 渐进披露路由器与侧边栏科研技能层**。修复 RetainPDF `safe:v1:` 加密凭证阻断（支持 `capabilities` + 白名单 `credential_ref` 无明文复用与 PaperQuay 加密覆盖兜底）、`workers=0`/`compile_workers=0`、`RenderInput` 15+ 项映射、`ocr/translation.options`、`health degraded`、创建期取消竞态与 5 次指数退避轮询，并上线 `stage-actions` / `retry-stage`（原地重渲染 / 仅重试翻译 / 彻底重跑 / `allow_partial_export`）、`409 derived_job_active` 后台接管、`Idempotency-Key` 与双栏对照 PDF 下载；MCP 支持 `2025-06-18` 协商与 `structuredContent`、调用前严格参数校验（含拼写建议）与结构化错误信封，新增 4 只读工具（`list_paper_figures_and_tables`、`get_papers_brief`、`list_qa_sessions`、`get_qa_session`）、4 个 Resources 与 6 个 Prompts，增强 `search_knowledge_base(paperIds)` 与 `read_paper_content(blockId/chunkId, around, maxChars)`；5 个 Agent Skills 清除裸仓库相对路径并升级 `paperquay-research-workflow` 路由器（`manifest.yaml` + 6 份 `references/` + `skillsContract.test.mjs` 契约门禁）；侧边栏问答新增首批 6 个洁净室科研模式（`/xray` `/card` `/audit` `/synthesize` `/idea` `/polish`，普通问答 0 额外 Token）、L1>L2>L3 提示词优先级链与真实 Token 预算核算、程序化 `locatorState` 与 `<5ms` 确定性审计器、多篇 `/synthesize` 保溯源 Map-Reduce 及支持 JSON/YAML 导入导出的自定义声明式科研技能。
@@ -145,20 +146,20 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## MCP 与外部 Agent
 
-PaperQuay 内置 MCP stdio 服务，支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商、会话级 `structuredContent`（`>= 2025-03-26`）与标准工具 `annotations`（`readOnlyHint`/`destructiveHint` 等），外部 Agent 可直接读取本地 SQLite。当前提供 **39 个工具（只读 25、写入 14）**、**4 个 MCP Resources** 与 **6 个 MCP Prompts**。
+PaperQuay 内置 MCP stdio 服务，支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商、会话级 `structuredContent`（`>= 2025-03-26`）与标准工具 `annotations`（`readOnlyHint`/`destructiveHint` 等），外部 Agent 可直接读取本地 SQLite。当前提供 **44 个工具（只读 27、写入 17）**、**4 个 MCP Resources** 与 **7 个 MCP Prompts**。
 
-- **只读检索（22）**：`get_library_overview`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_papers_brief`、`get_paper_outline`、`get_paper_graph_neighbors`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_paper_figures_and_tables`、`list_paper_references`、`export_citations`、`list_annotations`、`list_qa_sessions`、`get_qa_session`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
+- **只读检索（24）**：`get_library_overview`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_papers_brief`、`get_paper_outline`、`get_paper_graph_neighbors`、`get_library_graph_summary`、`list_graph_relations`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_paper_figures_and_tables`、`list_paper_references`、`export_citations`、`list_annotations`、`list_qa_sessions`、`get_qa_session`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_categories`、`preview_delete_papers`
 - **Zotero（3 读 + 1 写）**：`zotero_list_collections`、`zotero_search_items`、`zotero_preview_sync`、`paperquay_sync_from_zotero`
-- **文库写入（7）**：`import_pdfs`、`manage_category`、`set_paper_categories`、`update_paper`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`
+- **文库与图谱写入（10）**：`import_pdfs`、`manage_category`、`set_paper_categories`、`set_papers_rag_enabled`、`update_paper`、`batch_update_papers`、`manage_graph_relation`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`
 - **笔记维护（6）**：`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`
 - **MCP Resources（4）**：静态资源 `paperquay://library/overview`、`paperquay://notes/charter`（随包离线可用），以及动态模板 `paperquay://paper/{paperId}/brief`、`paperquay://paper/{paperId}/outline`
-- **MCP Prompts（6）**：`paperquay_xray_paper`、`paperquay_build_paper_card`、`paperquay_mece_synthesis`、`paperquay_forensic_audit`、`paperquay_idea_stress_test`、`paperquay_prepare_evidence_packet`
+- **MCP Prompts（7）**：`paperquay_xray_paper`、`paperquay_build_paper_card`、`paperquay_mece_synthesis`、`paperquay_forensic_audit`、`paperquay_idea_stress_test`、`paperquay_prepare_evidence_packet`、`paperquay_lineage_graph`
 
 桌面应用运行时，写工具默认拒绝写入。需要并行写入时传 `allowWhileAppRunning: true`，并携带读取到的版本；版本冲突会返回 `PAPER_CONFLICT`、`CATEGORY_CONFLICT` 或 `NOTE_CONFLICT`。
 
 `PAPERQUAY_MCP_WRITE=off` 可全局只读，`PAPERQUAY_MCP_EMBEDDING=off` 可禁用向量检索的网络请求。所有工具在执行前均进行严格参数校验，传入未知参数、缺失必填项或类型/枚举/边界越界时返回结构化错误信封（`INVALID_ARGUMENTS`，附拼写建议、`retryable` 与 `recoveryHint`）。大纲、概览、批注与图表全线双标 `pageIndex`（0-based）与 `pageNumber`（1-based）；`search_knowledge_base` 支持 `paperId` 或多篇 `paperIds`（最多 30 篇）；`read_paper_content` 默认 `sourceType: "auto"` 按页优先 `mineru-markdown`、缺页回退 `pdf-text`，支持页范围（闭区间 ≤ 20 页）、`offset` 分页、`blockId`/`chunkId` + `around` 邻域定位与 `maxChars` 预算控制，并统一返回 `locatorState`。
 
-**接入方式**：安装包已内置 39 工具 MCP 服务（含 `schemaVersion: 2` 源码图清单与免 `env` 启动器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`），无需单独安装。安装版打开“设置 → MCP 服务”，可切换**标准模式**（`PaperQuay.exe` + `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`）或**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，适用于禁用 `env` 的客户端），复制 Proma、Claude / Cursor / Antigravity 或 Codex 配置，无需另装 Node.js。开发模式下自动探测系统 Node.js（≥ 22.13）绝对路径运行 `bin/paperquay-mcp.cjs`。
+**接入方式**：安装包已内置 44 工具 MCP 服务（含 `schemaVersion: 2` 源码图清单与免 `env` 启动器 `paperquay-mcp.cmd` / `paperquay-mcp.sh`），无需单独安装。安装版打开“设置 → MCP 服务”，可切换**标准模式**（`PaperQuay.exe` + `ELECTRON_RUN_AS_NODE=1` 启动 `resources/paperquay-mcp/server.cjs`）或**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，适用于禁用 `env` 的客户端），复制 Proma、Claude / Cursor / Antigravity 或 Codex 配置，无需另装 Node.js。开发模式下自动探测系统 Node.js（≥ 22.13）绝对路径运行 `bin/paperquay-mcp.cjs`。
 
 **源码运行 MCP**（Node.js ≥ 22.13）：克隆仓库后，把下面的片段放进 Agent 配置，`--data-dir` 指向本机 PaperQuay 数据目录（未指定时服务会自动探测）：
 
@@ -169,10 +170,10 @@ PaperQuay 内置 MCP stdio 服务，支持 `2025-06-18` / `2025-03-26` / `2024-1
 仓库 [`skills/`](./skills) 提供五个自包含配套 Skill，是唯一事实源（无裸仓库相对路径，由 `tests/skillsContract.test.mjs` 契约门禁校验）：
 
 - `paperquay-knowledge-search`：证据检索（附 `references/evidence-and-locator.md`）。
-- `paperquay-notes`：笔记维护（附 `references/notes-charter-summary.md`）。
+- `paperquay-notes`：笔记维护与 QA 蒸馏（附 `references/notes-charter-summary.md`、`references/qa-distill-and-overview-refresh.md`）。
 - `paperquay-zotero-sync`：预检后同步。
-- `paperquay-library-manage`：文库写入。
-- `paperquay-research-workflow`：科研流程路由器（含 `manifest.yaml` 与 6 份渐进披露 `references/*.md` 及 `Evidence Packet` 交接契约）。
+- `paperquay-library-manage`：文库写入、分档与 RAG 治理（附 `references/tiering-and-rag-hygiene.md`）。
+- `paperquay-research-workflow`：科研流程路由器（含 `manifest.yaml` 与 7 份渐进披露 `references/*.md` 及 `Evidence Packet` 交接契约）。
 
 ### 从 GitHub 安装 Skills
 

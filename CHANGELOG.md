@@ -4,6 +4,36 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.7] - 2026-12-13
+
+本版本完成 **文库质量分档与治理、MCP 44 工具批量写与谱系图谱升级、机构视角知识图谱与热刷新、Markdown 表格稳健粘贴及 QA 验真锚点直转笔记**（完整四阶段方案见 `docs/plans/2026-12-13-library-governance-mcp-graph-and-skills-iteration-plan.md`）。
+
+### 新增与改进
+
+- **Phase 1：元数据卫生、分类 RAG 策略与 MCP 批量治理（A5 + A1 + B1–B3 + C1）**：
+  - **元数据与笔记关联卫生（A5）**：新增 `normalizePaperYear`（清洗 `YYYY` / `YYYY-MM-DD` / 异常年份）、`titleZh` 中文主标题镜像与 3 处重复展示去重修复；`noteStore.cjs` 统一规范化 `paperId`（兼容 `native-library:` 前缀）并执行启动一次性迁移，修复笔记与文献三路关联统计漂移。
+  - **分类默认 RAG 策略与整类批量切换（A1）**：SQLite `categories` 表新增 `default_rag_enabled`（默认 `1`，新建/导入文献与 Zotero 同步未显式指定时自动继承目标分类策略）；新增 `library_set_category_rag_membership` IPC，支持按分类递归后代无损批量暂停/恢复 RAG 成员资格（保留已有索引），并接入分类树右键菜单与详情状态同步。
+  - **MCP 检索与批量写入升级（B1–B3）**：新增 `set_papers_rag_enabled`（1–200 篇单事务无损切换，乐观锁冲突整批回滚）与 `batch_update_papers`（1–200 篇原子批量更新，支持大小写不敏感增量 `addTags`/`removeTags`）；`update_paper` 同步新增增量 `addTags`/`removeTags` 与 `tier` 字段；增强 `search_papers`（`limit <= 200`、`itemType`、`tags` + `tagMatchMode: all|any`、`excludeTags`、`tier`/`tiers`、`missingFields`/`missingMode`、`nextOffset` 与稳定 `, p.id ASC` 排序）。
+  - **Skill 升级（C1）**：更新 `skills/paperquay-library-manage/`（新增 `references/tiering-and-rag-hygiene.md`），规范文库质量分档、缺项排查与批量 RAG 净度治理作业流程。
+- **Phase 2：文献分级 Tier、智能视图、动态 RAG 范围与表格粘贴（A2 + A4）**：
+  - **Tier 分档、多标签布尔筛选与智能视图（A2）**：SQLite `papers` 表新增 `tier`（`T1`/`T2`/`T3`/`ref`/`archive`/`null`），文库列表/筛选/详情/批量操作及 BibTeX 导出全面接入；新增多标签 `AND`/`OR` 与排除标签（`NOT`）组合筛选；新增 `saved_views` 表与桌面侧栏「智能视图」管理，并打通阅读器 `SelectedPapersScopePopover` 将智能视图直接选为动态 RAG 问答范围。
+  - **Markdown 表格稳健粘贴（A4）**：增强 `src/shared/markdownToTiptap.cjs` 容错多行续行单元格与对齐分隔行；新增桌面端 `src/features/notes/editor/markdownPaste.ts` 粘贴拦截器并接入 `NoteEditor.tsx` 与工具栏，解决直接粘贴学术 Markdown 表格碎裂成纯文本或错列的问题。
+- **Phase 3：作者单位/ROR、机构视角知识图谱与 MCP 谱系工具（A3 + B4 + C2）**：
+  - **作者单位与 ROR 身份沉淀（A3）**：SQLite 新增 `authors.ror_id` 与 `author_aliases` 表，升级 `mapOpenAlexWork` 与逐作者 `mergeMetadataResults` 保留单位/ORCID/ROR，提供 `library_backfill_author_affiliations` 批量补全；抽出共享模块 `src/shared/authorIdentity.cjs` 统一确定性姓名归一与常见姓氏防误合并守卫。
+  - **知识图谱机构视角与外部写热刷新（A3）**：前后端知识图谱新增 `perspective: 'institution'`（`knowledgeGraphCommands.cjs`、`KnowledgeGraphWorkspace.tsx`、`GraphSidebar.tsx`、`GraphInspector.tsx`、`GraphTooltip.tsx`、`GraphToolbar.tsx`、`graphPresentation.ts`、`graphStyles.ts`、`graphLayout*.ts`），支持课题组/机构节点聚合与跨机构合作网络展示；新增 `graph` 外部写标记与 `EXTERNAL_GRAPH_WRITE_EVENT` 热刷新。
+  - **MCP 谱系图谱工具与第 7 个内置 Prompt（B4 + C2）**：新增 3 个图谱工具（总计 **44 工具：27 只读 / 17 写入**）：`get_library_graph_summary`（引文枢纽、作者变体、机构统计、社区与孤立节点）、`list_graph_relations`、`manage_graph_relation`（校验 `NODE_NOT_FOUND` 与 `GRAPH_RELATION_CONFLICT` 乐观锁并触发桌面图谱热刷新）；新增第 7 个内置 Prompt `paperquay_lineage_graph`；`skills/paperquay-research-workflow` 新增第 7 条路由 `lineage-graph` 与 `references/lineage-graph-workflow.md`。
+- **Phase 4：QA 验真锚点直转笔记与未蒸馏队列（B5 + C3）**：
+  - **验真锚点与 QA 会话直转（B5）**：抽出共享模块 `src/shared/noteAnchorBlocks.cjs`，MCP `create_note` 新增 `anchors[]`（最多 50 条；MinerU `blockId` 强制在原文块/RAG 分块中验真，伪造 ID 返回 `INVALID_ANCHOR_BLOCK`；非 MinerU 纯 PDF 支持 `pageNumber`+`excerpt` 降级）与 `fromQaSessionId`/`qaMessageIds`（自动落库 `aiChatId`/`aiChatMessageIds` 并附带 `noteAnchorBlock`）；`list_qa_sessions` 新增 `minMessageCount`、`undistilledOnly` 筛选及 `distilledNoteIds`/`paperHasCardNote` 衍生字段。
+  - **Skill 升级（C3）**：更新 `skills/paperquay-notes/`（新增 `references/qa-distill-and-overview-refresh.md`），规范定期蒸馏高价值 QA 会话与刷新综述笔记的端到端流程。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `checkJs` + Vite 构建）：通过。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；44 工具、4 Resources、7 Prompts 与 `v0.6.7` 文档/打包一致）、本机 `npm run mcp:doctor` 与 `npm run skills:check`：通过。
+- `npm test`：2,324 项（2,312 通过、0 失败、12 项 opt-in 跳过）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`：通过。
+
 ## [0.6.6] - 2026-12-13
 
 本版本将 **「移出知识库」改为无损暂停检索并保留已有 RAG 索引，重新「加入知识库」即刻恢复检索，同时在文献详情页提供带二次确认的手动「清除索引」入口**。
