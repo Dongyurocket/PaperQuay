@@ -4,6 +4,37 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.10] - 2026-12-15
+
+本版本修复 **问答 Markdown 嵌套列表公式渲染报红（`remark-math` 节点 `data.hChildren` 未同步 + 列表内缩进 `$$...$$` 块级公式降级）**，并全面升级 **侧边栏科研模式易用性与提问引导（零输入一键直跑、动态占位符与示例骨架、检索友好的默认任务句及全宽度发现入口）**。
+
+### 修复
+
+- **全局修复 `remark-math` AST 预处理在 `ReactMarkdown + rehype-katex` 中静默失效（`src/utils/katexConfig.ts`、`src/utils/markdown.ts`）**：
+  - 新增并导出 `syncRemarkMathNodeValue`，在 `remarkPreprocessKatex` 与 `remarkFixGluedLatex` 改写 `math` / `inlineMath` 节点的 `value` 时同步更新 `node.data.hChildren` 文本叶子节点（保留块级公式的 `<code class="language-math math-display">` 结构），解决 `mdast-util-to-hast` 优先读取 `data.hChildren` 导致全仓 3 处 `ReactMarkdown` 管线（侧边栏问答/概览/翻译、阅读器结构块、块重析弹窗）中行内 `\tag{...}` 降级、`eqnarray` 转 `aligned`、旧字体、定界符配平及粘连控制序列修复全部失效的根因。
+- **修复嵌套列表内缩进 `$$...$$` 公式退化为行内公式报红与打断列表（`src/utils/markdown.ts`）**：
+  - `normalizeMarkdownMath` 新增活动列表内容缩进栈与 CommonMark 4 列制表符宽度计算，仅在相对当前活动列表正文缩进 `>= 4` 且非段落续行时才按缩进代码块跳过；
+  - 展开独立单行/多行 `$$...$$` 时保留原行前导缩进，使二级嵌套列表（缩进 4–6 空格）中的公式正常按居中块级公式渲染、保留右侧 `\tag{1}` 编号且不拆裂外层 `<ol>/<ul>/<li>`，同时保持顶层空行后 4 空格代码块与列表内围栏代码块不受误伤。
+
+### 新增与改进
+
+- **侧边栏科研模式输入分层与零输入一键直跑（`qaResearchSkills.cjs`、`qaResearchSkills.cjs.d.ts`、`reader.ts`、`useQaStreaming.ts`）**：
+  - 为 6 个内置科研模式补全双语 `summary`、`inputPolicy`（`optional` / `required`）、动态 `inputPlaceholder`、检索友好的 `defaultPrompt` 与 2 个 `starterPrompts`；自定义技能校验与 JSON/YAML 导入导出完整支持并向后兼容上述可选字段，不增加普通问答或 L1/L2/L3 系统提示词 Token 负担。
+  - `/card`、`/xray`、`/audit`、`/synthesize` 在范围与选定文献就绪时放开空输入直接运行（`Enter` 或点「运行」），提交时自动采用面向论文结构的 `defaultPrompt` 替代原先无学科语义的 `请执行<模式名>。`，改善 Round-0 RAG 初检质量；`/idea`、`/polish` 维持非空素材门控，提供带 `【...】` 填空骨架的示例芯片并自动选中首个占位段便于直接改写。
+- **模式状态条、斜杠菜单、空会话与宽栏入口补齐（`QaResearchModeBar.tsx`、`QaComposerBar.tsx`、`assistantSidebarChat.tsx`、`readerPreferencesContent.tsx`）**：
+  - 模式状态条展示用途说明、输入类型标签、`selected` 0 篇文献提示、「当前为单轮 · 切至多轮」一键按钮以及空输入框下显示的 2 个快捷示例芯片。
+  - `/` 菜单与窄栏 `+` 菜单补齐用途与输入类型徽标，支持按 `summary` 关键词过滤；空会话欢迎页主区上线科研模式卡片网格（旧 5 个快捷模板收拢至次级胶囊行）；宽栏/独立浮窗（`>540px`）新增「科研模式」弹出按钮，严守 `360 / 408 / 540px` 主操作行控件密度不变；设置页自定义科研模式新增可折叠「交互与引导设置（可选）」区。
+- **回归测试补强**：
+  - 在 `tests/katexConfig.test.ts`、`tests/markdownGluedLatex.test.ts`、`tests/cleaningRegexAudit.test.ts` 补齐真实 `ReactMarkdown + remark-math + rehype-katex` 端到端公式与嵌套列表回归测试，在 `tests/qaResearchSkills.test.ts` 与 `tests/qaComposerBarResearch.test.ts` 补齐直跑门控、示例骨架、单轮切多轮与宽栏入口测试。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `checkJs` + Vite 构建）：通过。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；44 工具、4 Resources、7 Prompts 与 `v0.6.10` 文档/打包一致）与 `node --test tests/skillsContract.test.mjs`（4/4 通过）：通过。
+- `npm test`：2,361 项（2,349 通过、0 失败、12 项 opt-in 跳过）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`：通过（全工作区明暗主题 0 违规）。
+
 ## [0.6.9] - 2026-12-14
 
 本版本大幅加速并加固阅读器 **「逐块 AI 视觉重析」全链路（受控并发 + 批量安全落盘 + 模型选择 + 请求级真取消 + WebP 分级同页批切）**，同时修复运行中提示计数漂移与已译文档批量修复漏重译两项现存缺陷。

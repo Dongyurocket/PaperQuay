@@ -1,6 +1,6 @@
 # 侧边栏问答：检索与回答流程
 
-> 核对基线：`0.6.9`，2026-12-15。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9 工具自适应多轮检索、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
+> 核对基线：`0.6.10`，2026-12-15。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9 工具自适应多轮检索、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
 >
 > 主要入口：`src/features/reader/AssistantSidebar.tsx` → `src/features/reader/assistantSidebarChat.tsx`（拆分至 `src/features/reader/chat/*.tsx`）→ `src/features/reader/hooks/useReaderQa.ts`（拆分至 `useQaSessions.ts`、`useQaCitations.ts`、`useQaStreaming.ts`、`qaHookHelpers.ts`；会话持久化经 `src/services/qaSessions.ts` → `electron/backend/qaSessionStore.cjs`）。检索与上下文装配在 `src/services/localRag.ts`、`src/features/reader/readerRag.ts`、`src/services/qaQueryRewrite.ts`、`electron/backend/rag/retrieval.cjs`；回答、多轮循环与多篇 Map-Reduce 在主进程 `electron/backend/aiCommands.cjs`、`electron/backend/qaAgenticLoop.cjs`、`electron/backend/qaRetrievalToolbox.cjs`、`electron/backend/prompts/qaPrompt.cjs` 与 `electron/backend/openAiTransport.cjs` / `sseStreamParser.cjs`。
 
