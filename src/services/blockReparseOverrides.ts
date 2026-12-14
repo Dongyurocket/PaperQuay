@@ -30,6 +30,8 @@ export interface BlockReparseOverrideApi {
   getOverrideMarkdown: (blockId: string) => string | undefined;
   /** 保存或更新文本修正；存储失败时抛出。 */
   saveOverride: (blockId: string, markdown: string) => Promise<void>;
+  /** 批量保存或更新多块文本修正，单次原子落盘；存储失败时抛出。 */
+  saveOverridesBatch?: (entries: ReadonlyArray<{ blockId: string; markdown: string }>) => Promise<void>;
   /** 隐藏一个多余的识别块。 */
   deleteBlock: (blockId: string) => Promise<void>;
   /** 恢复某个块的原始识别结果。 */

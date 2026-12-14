@@ -114,6 +114,7 @@ interface ReaderWorkspaceProps {
   /** AI 重解析覆盖与翻译共享的唯一状态。 */
   blockReparse: BlockReparseOverrideApi;
   onBlockReparseApplied?: (block: PositionedMineruBlock) => void;
+  onBlocksReparseApplied?: (blocks: PositionedMineruBlock[]) => void;
   translationDisplayMode: TranslationDisplayMode;
   translationLanguageLabel: string;
   activeBlockId: string | null;
@@ -667,6 +668,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   onRetranslateBlock={onRetranslateBlock}
                   blockReparse={props.blockReparse}
                   onBlockReparseApplied={props.onBlockReparseApplied}
+                  onBlocksReparseApplied={props.onBlocksReparseApplied}
                   pdfjsRecoveredSlots={props.pdfjsRecoveredSlots ?? 0}
                   onResidualQualitySummaryChange={props.onResidualQualitySummaryChange}
                   onForceOcrReparse={props.onForceOcrReparse}

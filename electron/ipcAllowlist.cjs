@@ -173,6 +173,7 @@ const RENDERER_ALLOWED_COMMANDS = new Set([
   'reader_secret_encrypt',
   'reader_secret_encryption_available',
   'repair_mineru_cache_images',
+  'reparse_block_cancel',
   'reparse_block_openai_compatible',
   'retainpdf_cancel_translation',
   'retainpdf_get_status',

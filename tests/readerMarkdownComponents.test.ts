@@ -28,8 +28,10 @@ const components = (async () => {
     export const renderSidebar = (props) => renderToStaticMarkup(React.createElement(MarkdownPreview, props));`;
   const fixtures: Record<string, string> = {
     uiLanguage: `export const useLocaleText = () => (zh) => zh;`,
-    pdfBlockCrop: `export const usePdfBlockCrop = () => ({dataUrl: '', loading: false, error: ''});
-      export const getPdfBlockCropDataUrl = async () => null;`,
+    pdfBlockCrop: `export const DEFAULT_AI_CROP_QUALITY = 0.9;
+      export const usePdfBlockCrop = () => ({dataUrl: '', loading: false, error: ''});
+      export const getPdfBlockCropDataUrl = async () => null;
+      export const getPdfPageBlockCropDataUrls = async () => new Map();`,
     blockReparse: `export const getAvailableReparseModelPresets = async () => [{id: 'text-test', label: 'Text test', supportsVision: false}];
       export const reparseBlockWithAi = async () => ({reparsedText: __reparsedText});`,
   };

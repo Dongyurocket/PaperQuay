@@ -74,7 +74,12 @@ export function useBlockReparseOverrides({
     error: '',
   });
   const editsRef = useRef<MineruBlockEdits>({});
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const scopeRef = useRef(scope);
+  const storageReadyRef = useRef(false);
   const storageReady = state.scope === scope && state.ready && Boolean(parsePath.trim());
+  scopeRef.current = scope;
+  storageReadyRef.current = storageReady;
 
   useEffect(() => {
     let disposed = false;
@@ -161,22 +166,33 @@ export function useBlockReparseOverrides({
     };
   }, [blocks, documentSource, mineruPath, parsePath, scope]);
 
-  const persistEdits = useCallback(
-    async (nextEdits: MineruBlockEdits): Promise<void> => {
-      if (!storageReady) {
-        throw new Error('解析版本已变化或存储尚未就绪，请重新打开此文献。');
-      }
+  const enqueuePersistEdits = useCallback(
+    (computeNextEdits: (current: MineruBlockEdits) => MineruBlockEdits): Promise<void> => {
+      const run = async (): Promise<void> => {
+        if (!storageReadyRef.current || scopeRef.current !== scope) {
+          throw new Error('解析版本已变化或存储尚未就绪，请重新打开此文献。');
+        }
 
-      // 先落盘再更新内存：写入失败不能被界面当成已保存。
-      await writeMineruParseEdits(parsePath, nextEdits);
-      editsRef.current = nextEdits;
-      setState((previous) =>
-        previous.scope === scope
-          ? { ...previous, edits: nextEdits, staleCount: 0, error: '' }
-          : previous,
-      );
+        const nextEdits = computeNextEdits(readEditsSnapshot(editsRef));
+
+        // 先落盘再更新内存：写入失败不能被界面当成已保存。
+        await writeMineruParseEdits(parsePath, nextEdits);
+        if (scopeRef.current !== scope) {
+          return;
+        }
+        editsRef.current = nextEdits;
+        setState((previous) =>
+          previous.scope === scope
+            ? { ...previous, edits: nextEdits, staleCount: 0, error: '' }
+            : previous,
+        );
+      };
+
+      const task = writeQueueRef.current.then(run, run);
+      writeQueueRef.current = task.catch(() => undefined);
+      return task;
     },
-    [parsePath, scope, storageReady],
+    [parsePath, scope],
   );
 
   const blockById = useMemo(
@@ -193,27 +209,47 @@ export function useBlockReparseOverrides({
     [],
   );
 
+  const saveOverridesBatch = useCallback(
+    async (entries: ReadonlyArray<{ blockId: string; markdown: string }>): Promise<void> => {
+      if (!entries.length) {
+        return;
+      }
+
+      const validated: Array<{ blockId: string; hash: string; text: string }> = [];
+      for (const entry of entries) {
+        const block = blockById.get(entry.blockId);
+        const text = entry.markdown.trim();
+
+        if (!block) {
+          throw new Error('找不到对应的解析块，编辑未保存。');
+        }
+        if (!text) {
+          throw new Error('编辑内容不能为空；如需移除该块，请使用「删除此块」。');
+        }
+
+        validated.push({
+          blockId: entry.blockId,
+          hash: computeMineruBlockFingerprint(block),
+          text,
+        });
+      }
+
+      await enqueuePersistEdits((current) => {
+        const next: MineruBlockEdits = { ...current };
+        for (const item of validated) {
+          next[item.blockId] = { hash: item.hash, text: item.text };
+        }
+        return next;
+      });
+    },
+    [blockById, enqueuePersistEdits],
+  );
+
   const saveOverride = useCallback(
     async (blockId: string, markdown: string): Promise<void> => {
-      const block = blockById.get(blockId);
-      const text = markdown.trim();
-
-      if (!block) {
-        throw new Error('找不到对应的解析块，编辑未保存。');
-      }
-      if (!text) {
-        throw new Error('编辑内容不能为空；如需移除该块，请使用「删除此块」。');
-      }
-
-      const current = readEditsSnapshot(editsRef);
-      const next: MineruBlockEdits = {
-        ...current,
-        [blockId]: { hash: computeMineruBlockFingerprint(block), text },
-      };
-
-      await persistEdits(next);
+      await saveOverridesBatch([{ blockId, markdown }]);
     },
-    [blockById, persistEdits],
+    [saveOverridesBatch],
   );
 
   const deleteBlock = useCallback(
@@ -224,31 +260,29 @@ export function useBlockReparseOverrides({
         throw new Error('找不到对应的解析块，删除未保存。');
       }
 
-      const current = readEditsSnapshot(editsRef);
-      const next: MineruBlockEdits = {
+      const hash = computeMineruBlockFingerprint(block);
+      await enqueuePersistEdits((current) => ({
         ...current,
-        [blockId]: { hash: computeMineruBlockFingerprint(block), deleted: true },
-      };
-
-      await persistEdits(next);
+        [blockId]: { hash, deleted: true },
+      }));
     },
-    [blockById, persistEdits],
+    [blockById, enqueuePersistEdits],
   );
 
   const restoreBlock = useCallback(
     async (blockId: string): Promise<void> => {
-      const current = readEditsSnapshot(editsRef);
-      const next: MineruBlockEdits = { ...current };
-      delete next[blockId];
-
-      await persistEdits(next);
+      await enqueuePersistEdits((current) => {
+        const next: MineruBlockEdits = { ...current };
+        delete next[blockId];
+        return next;
+      });
     },
-    [persistEdits],
+    [enqueuePersistEdits],
   );
 
   const restoreAll = useCallback(async (): Promise<void> => {
-    await persistEdits({});
-  }, [persistEdits]);
+    await enqueuePersistEdits(() => ({}));
+  }, [enqueuePersistEdits]);
 
   const edits = useMemo(
     () => (state.scope === scope ? state.edits : EMPTY_EDITS),
@@ -298,6 +332,7 @@ export function useBlockReparseOverrides({
       storageError,
       getOverrideMarkdown,
       saveOverride,
+      saveOverridesBatch,
       deleteBlock,
       restoreBlock,
       restoreAll,
@@ -313,6 +348,7 @@ export function useBlockReparseOverrides({
       restoreAll,
       restoreBlock,
       saveOverride,
+      saveOverridesBatch,
       staleCount,
       storageError,
       storageReady,

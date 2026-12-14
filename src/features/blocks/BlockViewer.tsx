@@ -11,6 +11,7 @@ import {
 import {
   AlertTriangle,
   ArrowDown,
+  Bot,
   CheckSquare,
   FilePlus2,
   Info,
@@ -36,7 +37,11 @@ import { Button } from '../../ui/button';
 import { Dialog } from '../../ui/dialog';
 import { loadMineruAssetDataUrl } from '../../services/assets';
 import { hasActiveTextSelection } from '../../utils/domSelection';
-import { getPdfBlockCropDataUrl } from '../pdf/pdfBlockCrop';
+import {
+  DEFAULT_AI_CROP_QUALITY,
+  getPdfBlockCropDataUrl,
+  getPdfPageBlockCropDataUrls,
+} from '../pdf/pdfBlockCrop';
 import { getAvailableReparseModelPresets, reparseBlockWithAi } from '../../services/blockReparse';
 import {
   buildRenderableBlocks,
@@ -56,6 +61,7 @@ import { assessMineruParseQuality } from '../reader/parseQuality';
 import type {
   PdfSource,
   PositionedMineruBlock,
+  QaModelPreset,
   ReaderFontFamily,
   SelectedExcerpt,
   TextSelectionPayload,
@@ -80,6 +86,12 @@ import {
 } from './blockSelectionSerializer';
 import { BlockReparseModal } from './BlockReparseModal';
 import { ParseEditsDialog } from './ParseEditsDialog';
+import {
+  clampAiRepairConcurrency,
+  DEFAULT_AI_REPAIR_CONCURRENCY,
+  runAiRepairBatch,
+  type AiRepairBatchProgress,
+} from './aiRepairBatchRunner';
 import {
   BLOCK_ITEM_GAP_PX,
   BLOCK_WINDOW_OVERSCAN,
@@ -125,6 +137,8 @@ interface BlockViewerProps {
   blockReparse: BlockReparseOverrideApi;
   /** 修复文本保存或恢复后触发（用于按新源文本重译该块）。 */
   onBlockReparseApplied?: (block: PositionedMineruBlock) => void;
+  /** 批量修复完成后统一触发，传入批前已有译文且本次修复成功的块列表。 */
+  onBlocksReparseApplied?: (blocks: PositionedMineruBlock[]) => void;
   onTranslationDisplayModeChange?: (mode: TranslationDisplayMode) => void;
   onTextSelect?: (selection: TextSelectionPayload) => void;
   pdfjsRecoveredSlots?: number;
@@ -135,7 +149,29 @@ interface BlockViewerProps {
 const CONTENT_MIN_SCALE = 0.85;
 const CONTENT_MAX_SCALE = 1.45;
 const CONTENT_SCALE_STEP = 0.05;
+const AI_REPAIR_PRESET_STORAGE_KEY = 'paperquay:ai-repair:preset-id';
+const AI_REPAIR_CONCURRENCY_STORAGE_KEY = 'paperquay:ai-repair:concurrency';
+const AI_REPAIR_LOW_REASONING_STORAGE_KEY = 'paperquay:ai-repair:low-reasoning';
+const AI_REPAIR_CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
 const BLOCK_ESTIMATE_TEXT_CACHE = new WeakMap<PositionedMineruBlock, string>();
+
+function readLocalPreference(key: string): string {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) ?? '' : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeLocalPreference(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage write errors in restricted environments.
+  }
+}
 
 function getEstimatedBlockPlainText(
   block: PositionedMineruBlock,
@@ -306,6 +342,7 @@ function BlockViewer({
   onRetranslateBlock,
   blockReparse,
   onBlockReparseApplied,
+  onBlocksReparseApplied,
   onTranslationDisplayModeChange,
   onTextSelect,
   pdfjsRecoveredSlots = 0,
@@ -516,12 +553,30 @@ function BlockViewer({
   const [editsDialogOpen, setEditsDialogOpen] = useState(false);
   const [dismissedDiagnosticPaths, setDismissedDiagnosticPaths] = useState<Set<string>>(() => new Set());
   const [residualCursor, setResidualCursor] = useState(0);
+  const [visionPresets, setVisionPresets] = useState<QaModelPreset[]>([]);
   const [visionPresetId, setVisionPresetId] = useState('');
+  const [aiRepairConcurrency, setAiRepairConcurrency] = useState<number>(() =>
+    clampAiRepairConcurrency(Number(readLocalPreference(AI_REPAIR_CONCURRENCY_STORAGE_KEY)), DEFAULT_AI_REPAIR_CONCURRENCY),
+  );
+  const [aiRepairLowReasoning, setAiRepairLowReasoning] = useState<boolean>(() =>
+    readLocalPreference(AI_REPAIR_LOW_REASONING_STORAGE_KEY) === '1',
+  );
   const [aiRepairDialogOpen, setAiRepairDialogOpen] = useState(false);
   const [aiRepairRunning, setAiRepairRunning] = useState(false);
-  const [aiRepairProgress, setAiRepairProgress] = useState({ completed: 0, total: 0 });
+  const [aiRepairSnapshotTotal, setAiRepairSnapshotTotal] = useState(0);
+  const [aiRepairProgress, setAiRepairProgress] = useState<AiRepairBatchProgress>({
+    completed: 0,
+    succeeded: 0,
+    failed: 0,
+    inFlight: 0,
+    total: 0,
+    savedCount: 0,
+    rateLimited: false,
+  });
+  const [aiRepairFailedBlocks, setAiRepairFailedBlocks] = useState<PositionedMineruBlock[]>([]);
+  const [aiRepairSummary, setAiRepairSummary] = useState('');
   const [aiRepairError, setAiRepairError] = useState('');
-  const cancelAiRepairRef = useRef(false);
+  const aiRepairAbortControllerRef = useRef<AbortController | null>(null);
   useEffect(() => {
     if (!active || !multiSelectMode) return;
     const handleEscape = (event: KeyboardEvent) => {
@@ -535,19 +590,44 @@ function BlockViewer({
     return () => window.removeEventListener('keydown', handleEscape);
   }, [active, multiSelectMode, contextMenu, reparseTarget, editsDialogOpen, aiRepairDialogOpen, exitMultiSelect]);
 
-  useEffect(() => {
+  const refreshVisionPresets = useCallback(() => {
     let disposed = false;
     void getAvailableReparseModelPresets().then((presets) => {
       if (disposed) return;
-      const visionPreset = presets.find((preset) =>
+      const availableVisionPresets = presets.filter((preset) =>
         preset.supportsVision === true
         && Boolean(preset.apiKey.trim() && preset.baseUrl.trim() && preset.model.trim()),
       );
-      setVisionPresetId(visionPreset?.id ?? '');
+      setVisionPresets(availableVisionPresets);
+      setVisionPresetId((current) => {
+        if (current && availableVisionPresets.some((preset) => preset.id === current)) {
+          return current;
+        }
+        const savedPresetId = readLocalPreference(AI_REPAIR_PRESET_STORAGE_KEY);
+        if (savedPresetId && availableVisionPresets.some((preset) => preset.id === savedPresetId)) {
+          return savedPresetId;
+        }
+        return availableVisionPresets[0]?.id ?? '';
+      });
     }).catch(() => {
-      if (!disposed) setVisionPresetId('');
+      if (!disposed) {
+        setVisionPresets([]);
+        setVisionPresetId('');
+      }
     });
     return () => { disposed = true; };
+  }, []);
+
+  useEffect(() => refreshVisionPresets(), [refreshVisionPresets]);
+
+  useEffect(() => {
+    if (!aiRepairDialogOpen) return undefined;
+    return refreshVisionPresets();
+  }, [aiRepairDialogOpen, refreshVisionPresets]);
+
+  useEffect(() => () => {
+    aiRepairAbortControllerRef.current?.abort();
+    aiRepairAbortControllerRef.current = null;
   }, []);
 
   const resolveOriginalText = useCallback((block: PositionedMineruBlock) => {
@@ -594,53 +674,198 @@ function BlockViewer({
   const aiRepairBatchTargets = residualTargetBlocks.slice(0, 20);
   const diagnosticDismissed = dismissedDiagnosticPaths.has(mineruPath);
 
-  const handleStartAiRepairBatch = useCallback(async () => {
-    if (aiRepairRunning || !visionPresetId || !pdfSource || !aiRepairBatchTargets.length) return;
-    cancelAiRepairRef.current = false;
+  const handleSelectVisionPreset = useCallback((nextPresetId: string) => {
+    setVisionPresetId(nextPresetId);
+    writeLocalPreference(AI_REPAIR_PRESET_STORAGE_KEY, nextPresetId);
+  }, []);
+
+  const handleSelectAiRepairConcurrency = useCallback((nextConcurrency: number) => {
+    const clamped = clampAiRepairConcurrency(nextConcurrency, DEFAULT_AI_REPAIR_CONCURRENCY);
+    setAiRepairConcurrency(clamped);
+    writeLocalPreference(AI_REPAIR_CONCURRENCY_STORAGE_KEY, String(clamped));
+  }, []);
+
+  const handleToggleAiRepairLowReasoning = useCallback((enabled: boolean) => {
+    setAiRepairLowReasoning(enabled);
+    writeLocalPreference(AI_REPAIR_LOW_REASONING_STORAGE_KEY, enabled ? '1' : '0');
+  }, []);
+
+  const handleStartAiRepairBatch = useCallback(async (overrideTargets?: PositionedMineruBlock[]) => {
+    const batchTargets = overrideTargets ?? aiRepairBatchTargets;
+    if (aiRepairRunning || !visionPresetId || !pdfSource || !batchTargets.length) return;
+
+    // 锁定本批快照与批前已有译文集合：运行期间增量落盘会导致 residualBlockIds 与
+    // blockTranslations 实时更新，不能直接读取变化后的列表。
+    const snapshotTargets = [...batchTargets];
+    const previouslyTranslatedIds = new Set(
+      snapshotTargets
+        .filter((block) => Boolean(translations[block.blockId]?.trim()))
+        .map((block) => block.blockId),
+    );
+    const abortController = new AbortController();
+    aiRepairAbortControllerRef.current = abortController;
+
     setAiRepairError('');
+    setAiRepairSummary('');
+    setAiRepairFailedBlocks([]);
+    setAiRepairSnapshotTotal(snapshotTargets.length);
     setAiRepairRunning(true);
-    setAiRepairProgress({ completed: 0, total: aiRepairBatchTargets.length });
-    let failures = 0;
-    let firstFailure = '';
-    for (const [index, block] of aiRepairBatchTargets.entries()) {
-      if (cancelAiRepairRef.current) break;
-      try {
-        const imageDataUrl = await getPdfBlockCropDataUrl(pdfSource, block, { mode: 'ai' });
-        if (!imageDataUrl) throw new Error(l('未能生成 PDF 切片', 'Could not create the PDF crop'));
-        const result = await reparseBlockWithAi({
-          text: resolveOriginalText(block),
-          blockType: block.type,
-          imageDataUrl,
-          preferredPresetId: visionPresetId,
-        });
-        if (!result.reparsedText.trim()) throw new Error(l('AI 未返回可保存的文本', 'AI returned no text to save'));
-        await blockReparse.saveOverride(block.blockId, result.reparsedText.trim());
-        onBlockReparseApplied?.(block);
-      } catch (reason) {
-        failures += 1;
-        if (!firstFailure) firstFailure = reason instanceof Error ? reason.message : String(reason);
+    setAiRepairProgress({
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      inFlight: 0,
+      total: snapshotTargets.length,
+      savedCount: 0,
+      rateLimited: false,
+    });
+
+    const persistBatch = async (entries: Array<{ block: PositionedMineruBlock; reparsedText: string }>) => {
+      const payload = entries.map((entry) => ({
+        blockId: entry.block.blockId,
+        markdown: entry.reparsedText.trim(),
+      }));
+      if (blockReparse.saveOverridesBatch) {
+        await blockReparse.saveOverridesBatch(payload);
+        return;
       }
-      setAiRepairProgress({ completed: index + 1, total: aiRepairBatchTargets.length });
+      for (const item of payload) {
+        await blockReparse.saveOverride(item.blockId, item.markdown);
+      }
+    };
+
+    // 同页多块共享一次 PDF getPage 解码与 WebP/分级倍率批切，避免反复解码同一页面。
+    const blocksByPage = new Map<number, PositionedMineruBlock[]>();
+    for (const block of snapshotTargets) {
+      const group = blocksByPage.get(block.pageIndex);
+      if (group) {
+        group.push(block);
+      } else {
+        blocksByPage.set(block.pageIndex, [block]);
+      }
     }
-    const wasCancelled = cancelAiRepairRef.current;
-    cancelAiRepairRef.current = false;
-    setAiRepairRunning(false);
-    if (failures) {
-      setAiRepairError(l(
-        `${failures} 个块未能完成修复：${firstFailure}`,
-        `${failures} block${failures === 1 ? '' : 's'} could not be repaired: ${firstFailure}`,
-      ));
-    } else if (wasCancelled) {
-      setAiRepairError(l('已停止后续块的修复。', 'Remaining block repairs were stopped.'));
+    const pageCropPromises = new Map<number, Promise<Map<string, string>>>();
+    const resolveBatchCropDataUrl = async (block: PositionedMineruBlock): Promise<string | null> => {
+      let pagePromise = pageCropPromises.get(block.pageIndex);
+      if (!pagePromise) {
+        const pageBlocks = blocksByPage.get(block.pageIndex) ?? [block];
+        pagePromise = getPdfPageBlockCropDataUrls(pdfSource, block.pageIndex, pageBlocks, {
+          mode: 'ai',
+          format: 'webp',
+          quality: DEFAULT_AI_CROP_QUALITY,
+          scaleByBlockType: true,
+        });
+        pageCropPromises.set(block.pageIndex, pagePromise);
+      }
+      const pageCrops = await pagePromise;
+      const cached = pageCrops.get(block.blockId);
+      if (cached) return cached;
+      return await getPdfBlockCropDataUrl(pdfSource, block, {
+        mode: 'ai',
+        format: 'webp',
+        quality: DEFAULT_AI_CROP_QUALITY,
+        blockType: block.type,
+        scaleByBlockType: true,
+      });
+    };
+
+    try {
+      const result = await runAiRepairBatch({
+        targets: snapshotTargets,
+        concurrency: aiRepairConcurrency,
+        signal: abortController.signal,
+        repairBlock: async (block, signal) => {
+          if (signal.aborted) {
+            const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          const imageDataUrl = await resolveBatchCropDataUrl(block);
+          if (!imageDataUrl) throw new Error(l('未能生成 PDF 切片', 'Could not create the PDF crop'));
+          const response = await reparseBlockWithAi({
+            text: resolveOriginalText(block),
+            blockType: block.type,
+            imageDataUrl,
+            preferredPresetId: visionPresetId,
+            signal,
+            reasoningEffort: aiRepairLowReasoning ? 'low' : undefined,
+            maxRetries: 0,
+          });
+          if (!response.reparsedText.trim()) {
+            throw new Error(l('AI 未返回可保存的文本', 'AI returned no text to save'));
+          }
+          return response.reparsedText.trim();
+        },
+        flushOverrides: persistBatch,
+        onProgress: (progress) => {
+          setAiRepairProgress(progress);
+        },
+      });
+
+      const repairedPreviouslyTranslated = result.succeeded
+        .map((entry) => entry.block)
+        .filter((block) => previouslyTranslatedIds.has(block.blockId));
+
+      if (repairedPreviouslyTranslated.length > 0) {
+        if (onBlocksReparseApplied) {
+          onBlocksReparseApplied(repairedPreviouslyTranslated);
+        } else if (repairedPreviouslyTranslated.length === 1) {
+          onBlockReparseApplied?.(repairedPreviouslyTranslated[0]);
+        }
+      }
+
+      setAiRepairFailedBlocks(result.failed.map((entry) => entry.block));
+
+      if (result.succeeded.length > 0) {
+        setAiRepairSummary(
+          l(
+            `已保存 ${result.succeeded.length}/${result.total} 个块的视觉重析结果${repairedPreviouslyTranslated.length > 0 ? `，已触发 ${repairedPreviouslyTranslated.length} 个已有译文块的统一重译` : ''}。`,
+            `Saved visual repairs for ${result.succeeded.length}/${result.total} blocks${repairedPreviouslyTranslated.length > 0 ? ` and queued batch retranslation for ${repairedPreviouslyTranslated.length} translated blocks` : ''}.`,
+          ),
+        );
+      }
+
+      if (result.abortedFatalReason) {
+        setAiRepairError(
+          l(
+            `已中止批量修复：${result.abortedFatalReason}`,
+            `Batch repair aborted: ${result.abortedFatalReason}`,
+          ),
+        );
+      } else if (result.failed.length > 0) {
+        const firstFailure = result.failed[0]?.message ?? '';
+        setAiRepairError(
+          l(
+            `${result.failed.length} 个块未能完成修复：${firstFailure}`,
+            `${result.failed.length} block${result.failed.length === 1 ? '' : 's'} could not be repaired: ${firstFailure}`,
+          ),
+        );
+      } else if (result.cancelled) {
+        setAiRepairError(
+          l(
+            '已停止后续块的修复，已完成块已保存。',
+            'Remaining block repairs were stopped; completed blocks have been saved.',
+          ),
+        );
+      }
+    } finally {
+      if (aiRepairAbortControllerRef.current === abortController) {
+        aiRepairAbortControllerRef.current = null;
+      }
+      setAiRepairRunning(false);
     }
   }, [
     aiRepairBatchTargets,
+    aiRepairConcurrency,
+    aiRepairLowReasoning,
     aiRepairRunning,
     blockReparse,
     l,
     onBlockReparseApplied,
+    onBlocksReparseApplied,
     pdfSource,
     resolveOriginalText,
+    translations,
     visionPresetId,
   ]);
 
@@ -1749,7 +1974,18 @@ function BlockViewer({
                 variant="primary"
                 onClick={() => {
                   setAiRepairError('');
-                  setAiRepairProgress({ completed: 0, total: aiRepairBatchTargets.length });
+                  setAiRepairSummary('');
+                  setAiRepairFailedBlocks([]);
+                  setAiRepairSnapshotTotal(aiRepairBatchTargets.length);
+                  setAiRepairProgress({
+                    completed: 0,
+                    succeeded: 0,
+                    failed: 0,
+                    inFlight: 0,
+                    total: aiRepairBatchTargets.length,
+                    savedCount: 0,
+                    rateLimited: false,
+                  });
                   setAiRepairDialogOpen(true);
                 }}
               >
@@ -2038,17 +2274,89 @@ function BlockViewer({
                 {l('逐块 AI 视觉重析', 'AI visual block repair')}
               </h2>
               <p className="mt-1 text-xs leading-5 text-[var(--pq-text-muted)]">
-                {l(
-                  `将按顺序处理 ${aiRepairBatchTargets.length} 个带 PDF 切片的目标块${residualTargetBlocks.length > aiRepairBatchTargets.length ? `（本批最多 20 个，共 ${residualTargetBlocks.length} 个）` : ''}。每块都会调用一次已配置的视觉模型，结果直接保存为 parse-edits 覆盖。`,
-                  `This will process ${aiRepairBatchTargets.length} blocks with PDF crops${residualTargetBlocks.length > aiRepairBatchTargets.length ? ` (up to 20 in this batch, ${residualTargetBlocks.length} total)` : ''}. Each block uses one configured vision-model request, and its result is saved as a parse-edits override.`,
-                )}
+                {aiRepairRunning
+                  ? l(
+                      `正在并发处理本批 ${aiRepairSnapshotTotal} 个带 PDF 切片的目标块（最大并发 ${aiRepairConcurrency}）。结果将分批保存为 parse-edits 覆盖。`,
+                      `Processing ${aiRepairSnapshotTotal} blocks with PDF crops in parallel (concurrency ${aiRepairConcurrency}). Results are saved in batches as parse-edits overrides.`,
+                    )
+                  : l(
+                      `将并发处理 ${aiRepairBatchTargets.length} 个带 PDF 切片的目标块${residualTargetBlocks.length > aiRepairBatchTargets.length ? `（本批最多 20 个，共 ${residualTargetBlocks.length} 个）` : ''}。每块调用一次选定的视觉模型，结果分批保存为 parse-edits 覆盖。`,
+                      `This will process ${aiRepairBatchTargets.length} blocks with PDF crops${residualTargetBlocks.length > aiRepairBatchTargets.length ? ` (up to 20 in this batch, ${residualTargetBlocks.length} total)` : ''}. Each block uses one vision-model request, saved in batches as parse-edits overrides.`,
+                    )}
               </p>
             </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_8.5rem]">
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)]">
+                <span className="flex items-center gap-1.5">
+                  <Bot className="h-3.5 w-3.5" />
+                  {l('视觉模型', 'Vision model')}
+                </span>
+                <select
+                  value={visionPresetId}
+                  disabled={aiRepairRunning || visionPresets.length === 0}
+                  onChange={(event) => handleSelectVisionPreset(event.target.value)}
+                  className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-xs text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60"
+                >
+                  {visionPresets.length === 0 ? (
+                    <option value="">{l('请先在设置中启用支持视觉的模型', 'Enable a vision model in Settings')}</option>
+                  ) : null}
+                  {visionPresets.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.label || preset.model}{preset.label && preset.label !== preset.model ? ` (${preset.model})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)]">
+                <span>{l('并发数', 'Concurrency')}</span>
+                <select
+                  value={aiRepairConcurrency}
+                  disabled={aiRepairRunning}
+                  onChange={(event) => handleSelectAiRepairConcurrency(Number(event.target.value))}
+                  className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-xs text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60"
+                >
+                  {AI_REPAIR_CONCURRENCY_OPTIONS.map((count) => (
+                    <option key={count} value={count}>
+                      {count === 1
+                        ? l('1（串行）', '1 (Serial)')
+                        : count === DEFAULT_AI_REPAIR_CONCURRENCY
+                          ? l(`${count}（推荐）`, `${count} (Recommended)`)
+                          : String(count)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <label className="flex items-start gap-2 rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs text-[var(--pq-text-muted)]">
+              <input
+                type="checkbox"
+                checked={aiRepairLowReasoning}
+                disabled={aiRepairRunning}
+                onChange={(event) => handleToggleAiRepairLowReasoning(event.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--pq-accent)]"
+              />
+              <span className="leading-5">
+                <span className="font-medium text-[var(--pq-text)]">
+                  {l('低思考提速（可选）', 'Low-reasoning fast mode (optional)')}
+                </span>
+                <span className="block text-[11px] text-[var(--pq-text-faint)]">
+                  {l(
+                    '请求时附带 reasoning_effort=low，适用于默认深度思考的视觉模型（如 Gemini 2.5 / GPT-5）；不支持该参数的第三方网关请保持关闭。',
+                    'Sends reasoning_effort=low for thinking vision models (e.g. Gemini 2.5 / GPT-5). Keep off for third-party gateways that reject this parameter.',
+                  )}
+                </span>
+              </span>
+            </label>
             {aiRepairRunning ? (
               <div className="space-y-2" role="status" aria-live="polite">
-                <div className="flex justify-between text-xs text-[var(--pq-text-muted)]">
-                  <span>{l('正在逐块修复', 'Repairing blocks')}</span>
-                  <span>{aiRepairProgress.completed}/{aiRepairProgress.total}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--pq-text-muted)]">
+                  <span>
+                    {l(
+                      `正在并发修复（进行中 ${aiRepairProgress.inFlight}，已落盘 ${aiRepairProgress.savedCount}${aiRepairProgress.failed > 0 ? `，失败 ${aiRepairProgress.failed}` : ''}）`,
+                      `Repairing (${aiRepairProgress.inFlight} in flight, ${aiRepairProgress.savedCount} saved${aiRepairProgress.failed > 0 ? `, ${aiRepairProgress.failed} failed` : ''})`,
+                    )}
+                  </span>
+                  <span className="tabular-nums">{aiRepairProgress.completed}/{aiRepairProgress.total}</span>
                 </div>
                 <div className="h-2 overflow-hidden rounded-full bg-[var(--pq-surface-3)]">
                   <div
@@ -2056,29 +2364,57 @@ function BlockViewer({
                     style={{ width: `${aiRepairProgress.total ? (aiRepairProgress.completed / aiRepairProgress.total) * 100 : 0}%` }}
                   />
                 </div>
+                {aiRepairProgress.rateLimited ? (
+                  <p className="text-[11px] text-[var(--pq-warning)]">
+                    {l('检测到接口限流（429），已自动降速为单并发并重试。', 'Rate limit (429) detected; throttled to single concurrency automatically.')}
+                  </p>
+                ) : null}
               </div>
+            ) : null}
+            {aiRepairSummary ? (
+              <p role="status" className="rounded-lg bg-[var(--pq-success-bg)] px-3 py-2 text-xs text-[var(--pq-success)]">
+                {aiRepairSummary}
+              </p>
             ) : null}
             {aiRepairError ? (
               <p role="status" className="rounded-lg bg-[var(--pq-warning-bg)] px-3 py-2 text-xs text-[var(--pq-warning)]">
                 {aiRepairError}
               </p>
             ) : null}
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               {aiRepairRunning ? (
                 <Button
+                  size="sm"
                   variant="secondary"
-                  onClick={() => { cancelAiRepairRef.current = true; }}
+                  onClick={() => { aiRepairAbortControllerRef.current?.abort(); }}
                 >
-                  {l('停止后续块', 'Cancel remaining')}
+                  {l('停止修复', 'Stop repair')}
                 </Button>
               ) : (
                 <>
-                  <Button variant="secondary" onClick={() => setAiRepairDialogOpen(false)}>
-                    {l('取消', 'Cancel')}
+                  <Button size="sm" variant="secondary" onClick={() => setAiRepairDialogOpen(false)}>
+                    {l('关闭', 'Close')}
                   </Button>
-                  <Button variant="primary" onClick={() => void handleStartAiRepairBatch()}>
-                    {l('开始修复', 'Start repair')}
-                  </Button>
+                  {aiRepairFailedBlocks.length > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={!visionPresetId || !storageReady}
+                      onClick={() => void handleStartAiRepairBatch(aiRepairFailedBlocks)}
+                    >
+                      {l(`重试失败块 (${aiRepairFailedBlocks.length})`, `Retry failed (${aiRepairFailedBlocks.length})`)}
+                    </Button>
+                  ) : null}
+                  {aiRepairBatchTargets.length > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!visionPresetId || !storageReady}
+                      onClick={() => void handleStartAiRepairBatch()}
+                    >
+                      {l('开始修复', 'Start repair')}
+                    </Button>
+                  ) : null}
                 </>
               )}
             </div>

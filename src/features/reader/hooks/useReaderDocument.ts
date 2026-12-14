@@ -305,6 +305,7 @@ export function useReaderDocument(state: ReaderTabState) {
       handleCancelDocumentTranslation,
       handleClearTranslations,
       handleRetranslateBlock,
+      handleRetranslateBlocks,
       handleTranslateDocument,
       handleTranslateSelectedExcerpt,
       resetDocumentTranslationState,
@@ -355,6 +356,23 @@ export function useReaderDocument(state: ReaderTabState) {
       void handleRetranslateBlock(block);
     },
     [blockTranslations, handleRetranslateBlock, translationModelPreset],
+  );
+  // 批量视觉修复结束后，把「批前原本已有译文且本次修复成功的块」一次性提交批量重译，
+  // 避免修复过程中逐块触发单块重译撞上 translating 锁而漏译，也避免与视觉请求争抢限流。
+  const handleBlocksReparseApplied = useCallback(
+    (blocks: PositionedMineruBlock[]) => {
+      if (!blocks.length) return;
+      const preset = translationModelPreset;
+      if (
+        !preset?.apiKey?.trim() ||
+        !preset.baseUrl?.trim() ||
+        !preset.model?.trim()
+      ) {
+        return;
+      }
+      void handleRetranslateBlocks(blocks);
+    },
+    [handleRetranslateBlocks, translationModelPreset],
   );
   const currentPdfName =
       pdfSource?.kind === 'remote-url'
@@ -2039,7 +2057,7 @@ export function useReaderDocument(state: ReaderTabState) {
       });
     };
 
-  return { activateBlock, activeBlock, activeBlockSummary, annotationSaveDirectory, applyMineruPages, applySelectedExcerptTranslation, availablePdfOptions, blockById, blockReparse, blockTranslations, canOpenOriginalPdf, clearSelection, compareOriginalPath, createHighlightTarget, createSelectionHighlightTarget, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, documentSource, effectivePdfData, effectiveSourceKey, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, hasDocument, legacyHandlePdfAnnotationSaveSuccess, loadCachedPdfDocumentText, mineruContentSignature, mineruOutlineIndex: editedMineruOutlineIndex, openDocumentItem, openWorkspaceDocument, originalPdfPath, pdfDocumentError, pdfPageCount, pdfReadingHeatmap, pdfScrollPosition, pdfScrollSourceKey, pdfTextSourceKey, persistPaneWidthRatio, recordLibraryReadingPosition, resetDocumentState, resetDocumentTranslationState, resetLayout, resetSelectedExcerptTranslationState, resolveBlockContentSource, restorePdfScrollPositionsForSource, runDocumentParse, saveCurrentPaperHistory, saveMineruParseCache, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, selectedSectionTitle, summaryBlockInputs, switchCurrentPdfFile, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal, tryLoadSavedMineruPages, tryResolveSavedPdfPath };
+  return { activateBlock, activeBlock, activeBlockSummary, annotationSaveDirectory, applyMineruPages, applySelectedExcerptTranslation, availablePdfOptions, blockById, blockReparse, blockTranslations, canOpenOriginalPdf, clearSelection, compareOriginalPath, createHighlightTarget, createSelectionHighlightTarget, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, documentSource, effectivePdfData, effectiveSourceKey, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, hasDocument, legacyHandlePdfAnnotationSaveSuccess, loadCachedPdfDocumentText, mineruContentSignature, mineruOutlineIndex: editedMineruOutlineIndex, openDocumentItem, openWorkspaceDocument, originalPdfPath, pdfDocumentError, pdfPageCount, pdfReadingHeatmap, pdfScrollPosition, pdfScrollSourceKey, pdfTextSourceKey, persistPaneWidthRatio, recordLibraryReadingPosition, resetDocumentState, resetDocumentTranslationState, resetLayout, resetSelectedExcerptTranslationState, resolveBlockContentSource, restorePdfScrollPositionsForSource, runDocumentParse, saveCurrentPaperHistory, saveMineruParseCache, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, selectedSectionTitle, summaryBlockInputs, switchCurrentPdfFile, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal, tryLoadSavedMineruPages, tryResolveSavedPdfPath };
 }
 
 export type ReaderDocumentApi = ReturnType<typeof useReaderDocument>;

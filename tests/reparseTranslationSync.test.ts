@@ -74,6 +74,8 @@ const harnessBundle = build({
         globalThis.__translationApi = api;
         globalThis.__applyOverride = (text) =>
           setOverrides(text ? { [blocks[0].blockId]: text } : {});
+        globalThis.__applyOverrides = (next) =>
+          setOverrides(next);
         return null;
       }
     `,
@@ -145,6 +147,7 @@ async function loadHarness() {
 interface TranslationApi {
   blockTranslations: Record<string, string>;
   handleRetranslateBlock: (block: unknown) => Promise<void>;
+  handleRetranslateBlocks: (blocks: unknown[]) => Promise<void>;
 }
 
 function currentApi(): TranslationApi {
@@ -252,6 +255,96 @@ test('applying a reparse override invalidates the old translation and retranslat
     hashTranslationSourceText('Repaired OCR text'),
   );
   assert.notEqual(saved.sourceHashes['page-1-block-1'], originalHash);
+
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});
+
+test('batch retranslation updates all repaired previously-translated blocks without dropping any', async () => {
+  cacheFiles.clear();
+  const multiBlocks = [
+    {
+      blockId: 'page-1-block-1',
+      pageIndex: 0,
+      blockIndex: 0,
+      type: 'text' as const,
+      content: 'Original block 1',
+    },
+    {
+      blockId: 'page-1-block-2',
+      pageIndex: 0,
+      blockIndex: 1,
+      type: 'text' as const,
+      content: 'Original block 2',
+    },
+    {
+      blockId: 'page-2-block-1',
+      pageIndex: 1,
+      blockIndex: 0,
+      type: 'text' as const,
+      content: 'Original block 3',
+    },
+  ];
+  const identity = createTranslationCacheIdentity(preset.baseUrl, preset.model, 'English');
+  const cachePath = buildMineruTranslationCachePath('C:/cache', item, 'Chinese', identity)!;
+
+  cacheFiles.set(cachePath, JSON.stringify({
+    version: 2,
+    sourceLanguage: 'English',
+    targetLanguage: 'Chinese',
+    translatedAt: '2026-11-20T00:00:00.000Z',
+    translations: {
+      'page-1-block-1': '旧译文1',
+      'page-1-block-2': '旧译文2',
+      'page-2-block-1': '旧译文3',
+    },
+    sourceHashes: {
+      'page-1-block-1': hashTranslationSourceText('Original block 1'),
+      'page-1-block-2': hashTranslationSourceText('Original block 2'),
+      'page-2-block-1': hashTranslationSourceText('Original block 3'),
+    },
+  }));
+
+  const { Harness } = await loadHarness();
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  await act(async () => {
+    root.render(React.createElement(Harness, {
+      item,
+      blocks: multiBlocks,
+      settings: { ...settings, translationBatchSize: 2, translationConcurrency: 2 },
+      preset,
+    }));
+  });
+  await waitFor(() => Object.keys(currentApi().blockTranslations).length === 3);
+
+  await act(async () => {
+    (globalThis as unknown as { __applyOverrides: (next: Record<string, string>) => void })
+      .__applyOverrides({
+        'page-1-block-1': 'Repaired block 1',
+        'page-1-block-2': 'Repaired block 2',
+        'page-2-block-1': 'Repaired block 3',
+      });
+  });
+  await waitFor(() => Object.keys(currentApi().blockTranslations).length === 0);
+
+  await act(async () => {
+    await currentApi().handleRetranslateBlocks(multiBlocks);
+  });
+  await waitFor(() => Object.keys(currentApi().blockTranslations).length === 3);
+
+  assert.equal(currentApi().blockTranslations['page-1-block-1'], '新译文（Repaired block 1）');
+  assert.equal(currentApi().blockTranslations['page-1-block-2'], '新译文（Repaired block 2）');
+  assert.equal(currentApi().blockTranslations['page-2-block-1'], '新译文（Repaired block 3）');
+
+  const saved = JSON.parse(cacheFiles.get(cachePath) ?? '{}');
+  assert.equal(saved.sourceHashes['page-1-block-1'], hashTranslationSourceText('Repaired block 1'));
+  assert.equal(saved.sourceHashes['page-1-block-2'], hashTranslationSourceText('Repaired block 2'));
+  assert.equal(saved.sourceHashes['page-2-block-1'], hashTranslationSourceText('Repaired block 3'));
 
   await act(async () => {
     root.unmount();

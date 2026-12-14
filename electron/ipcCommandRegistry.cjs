@@ -524,6 +524,15 @@ const COMMAND_SCHEMAS = {
     ),
     result: { type: 'boolean' },
   },
+  reparse_block_cancel: {
+    args: objectSchema(
+      {
+        requestId: { type: 'string' },
+      },
+      { required: ['requestId'] },
+    ),
+    result: { type: 'boolean' },
+  },
   delete_text_file: {
     args: objectSchema(
       {

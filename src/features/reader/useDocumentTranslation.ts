@@ -105,6 +105,7 @@ interface UseDocumentTranslationResult {
   handleCancelDocumentTranslation: () => void;
   handleClearTranslations: () => void;
   handleRetranslateBlock: (block: PositionedMineruBlock) => Promise<void>;
+  handleRetranslateBlocks: (blocks: readonly PositionedMineruBlock[]) => Promise<void>;
   handleTranslateDocument: () => Promise<void>;
   handleTranslateSelectedExcerpt: (
     openPreferencesOnMissingKey?: boolean,
@@ -944,28 +945,44 @@ export function useDocumentTranslation({
     );
   }, [setStatusMessage, updateLibraryOperation, lRef]);
 
-  const handleRetranslateBlock = useCallback(
-    async (block: PositionedMineruBlock) => {
-      if (translating || libraryOperationRunning) {
+  const handleRetranslateBlocks = useCallback(
+    async (blocks: readonly PositionedMineruBlock[]) => {
+      if (translating || libraryOperationRunning || blocks.length === 0) {
         return;
       }
 
-      const blockToTranslate = buildBlockTranslationInput(block, getOverrideMarkdown);
+      const uniqueBlocks: PositionedMineruBlock[] = [];
+      const seenBlockIds = new Set<string>();
+      for (const block of blocks) {
+        if (!block?.blockId || seenBlockIds.has(block.blockId)) continue;
+        seenBlockIds.add(block.blockId);
+        uniqueBlocks.push(block);
+      }
 
-      if (!blockToTranslate) {
-        const message = lRef.current(
-          "这个结构块没有可翻译文本",
-          "This structured block has no translatable text",
-        );
-        setStatusMessage(message);
+      const singleBlockMode = uniqueBlocks.length === 1;
+      const blocksToTranslate = uniqueBlocks
+        .map((block) => buildBlockTranslationInput(block, getOverrideMarkdown))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item));
+
+      if (blocksToTranslate.length === 0) {
+        if (singleBlockMode) {
+          const message = lRef.current(
+            "这个结构块没有可翻译文本",
+            "This structured block has no translatable text",
+          );
+          setStatusMessage(message);
+        }
         return;
       }
 
-      // 单块重译发生在“刚保存修复文本”之后：不能依赖上一次渲染的指纹表，
+      // 重译发生在“刚保存修复文本”之后：不能依赖上一次渲染的指纹表，
       // 必须使用本次输入同步算出的指纹。
-      const blockSourceHashes: Record<string, string> = blockToTranslate.sourceHash
-        ? { [block.blockId]: blockToTranslate.sourceHash }
-        : {};
+      const blockSourceHashes: Record<string, string> = {};
+      for (const item of blocksToTranslate) {
+        if (item.sourceHash) {
+          blockSourceHashes[item.blockId] = item.sourceHash;
+        }
+      }
 
       if (!translationModelPreset || !translationModelPreset.apiKey.trim()) {
         onOpenPreferences();
@@ -978,6 +995,7 @@ export function useDocumentTranslation({
         return;
       }
 
+      const totalTargets = blocksToTranslate.length;
       const requestId = documentTranslationRequestIdRef.current + 1;
       const abortController = new AbortController();
 
@@ -987,17 +1005,22 @@ export function useDocumentTranslation({
       setTranslating(true);
       setTranslationCancelling(false);
       setTranslationProgressCompleted(0);
-      setTranslationProgressTotal(1);
+      setTranslationProgressTotal(totalTargets);
       translationPublishGateRef.current = null;
-      publishTranslationProgress(0, 1, true);
+      publishTranslationProgress(0, totalTargets, true);
       setError("");
 
-      const startMessage = lRef.current(
-        `正在重新翻译第 ${block.pageIndex + 1} 页的结构块`,
-        `Retranslating the structured block on page ${block.pageIndex + 1}`,
-      );
+      const startMessage = singleBlockMode
+        ? lRef.current(
+            `正在重新翻译第 ${uniqueBlocks[0].pageIndex + 1} 页的结构块`,
+            `Retranslating the structured block on page ${uniqueBlocks[0].pageIndex + 1}`,
+          )
+        : lRef.current(
+            `正在重新翻译 ${totalTargets} 个已修复的结构块`,
+            `Retranslating ${totalTargets} repaired structured blocks`,
+          );
       setStatusMessage(startMessage);
-      updateLibraryOperation("translation", "running", startMessage, 0, 1);
+      updateLibraryOperation("translation", "running", startMessage, 0, totalTargets);
       let cacheWriteError: unknown = null;
 
       try {
@@ -1005,9 +1028,9 @@ export function useDocumentTranslation({
           apiKey: translationModelPreset.apiKey.trim(),
           apiMode: translationModelPreset.apiMode,
           baseUrl: translationModelPreset.baseUrl,
-          batchSize: 1,
-          blocks: [blockToTranslate],
-          concurrency: 1,
+          batchSize: singleBlockMode ? 1 : Math.max(1, settings.translationBatchSize),
+          blocks: blocksToTranslate,
+          concurrency: singleBlockMode ? 1 : Math.max(1, settings.translationConcurrency),
           existingTranslations: {},
           model: translationModelPreset.model,
           onProgress: async (progress) => {
@@ -1067,7 +1090,9 @@ export function useDocumentTranslation({
           blockTranslationsRef.current,
           result.translations,
         );
-        const translatedText = result.translations[block.blockId]?.trim() ?? "";
+        const retranslatedCount = blocksToTranslate.filter((item) =>
+          Boolean(result.translations[item.blockId]?.trim()),
+        ).length;
         const nextSourceHashes = withCurrentSourceHashes(
           nextTranslations,
           mergeSourceHashes(translationSourceHashesRef.current, blockSourceHashes),
@@ -1075,7 +1100,7 @@ export function useDocumentTranslation({
 
         applyTranslationState(nextTranslations, nextSourceHashes);
         setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
-        setTranslationProgressCompleted(translatedText ? 1 : 0);
+        setTranslationProgressCompleted(retranslatedCount);
         try {
           await saveTranslationCache(currentDocument, nextTranslations, nextSourceHashes);
           cacheWriteError = null;
@@ -1092,18 +1117,23 @@ export function useDocumentTranslation({
           : '';
 
         if (result.cancelled) {
-          const message = lRef.current(
-            "已取消单块重译，原有译文已保留。",
-            "Block retranslation cancelled. Existing translation was kept.",
-          );
+          const message = singleBlockMode
+            ? lRef.current(
+                "已取消单块重译，原有译文已保留。",
+                "Block retranslation cancelled. Existing translation was kept.",
+              )
+            : lRef.current(
+                `已取消批量重译（已完成 ${retranslatedCount}/${totalTargets} 块）。`,
+                `Batch retranslation cancelled (${retranslatedCount}/${totalTargets} completed).`,
+              );
           const finalMessage = `${message}${cacheStatusSuffix}`;
           setStatusMessage(finalMessage);
           updateLibraryOperation(
             "translation",
             cacheWriteError ? "error" : "success",
             finalMessage,
-            translatedText ? 1 : 0,
-            1,
+            retranslatedCount,
+            totalTargets,
           );
           if (cacheWriteError) {
             setError(translationCacheFailureMessage(cacheWriteError));
@@ -1114,13 +1144,18 @@ export function useDocumentTranslation({
           return;
         }
 
-        if (!translatedText) {
-          const message = lRef.current(
-            "这个结构块重译失败，已保留原有译文。",
-            "Failed to retranslate this block. Existing translation was kept.",
-          );
+        if (retranslatedCount === 0) {
+          const message = singleBlockMode
+            ? lRef.current(
+                "这个结构块重译失败，已保留原有译文。",
+                "Failed to retranslate this block. Existing translation was kept.",
+              )
+            : lRef.current(
+                `${totalTargets} 个已修复结构块重译失败，请稍后手动重译。`,
+                `Failed to retranslate ${totalTargets} repaired blocks. Please retry manually later.`,
+              );
           setStatusMessage(message);
-          updateLibraryOperation("translation", "error", message, 1, 1);
+          updateLibraryOperation("translation", "error", message, totalTargets, totalTargets);
           setError(
             sanitizeTranslationErrorMessage(
               result.failureMessages[0],
@@ -1132,18 +1167,28 @@ export function useDocumentTranslation({
           return;
         }
 
-        const message = lRef.current(
-          "已重新翻译当前结构块",
-          "Retranslated the selected structured block",
-        );
+        const message = singleBlockMode
+          ? lRef.current(
+              "已重新翻译当前结构块",
+              "Retranslated the selected structured block",
+            )
+          : retranslatedCount < totalTargets
+            ? lRef.current(
+                `已重新翻译 ${retranslatedCount}/${totalTargets} 个已修复结构块`,
+                `Retranslated ${retranslatedCount}/${totalTargets} repaired structured blocks`,
+              )
+            : lRef.current(
+                `已重新翻译 ${retranslatedCount} 个已修复结构块`,
+                `Retranslated ${retranslatedCount} repaired structured blocks`,
+              );
         const finalMessage = `${message}${cacheStatusSuffix}`;
         setStatusMessage(finalMessage);
         updateLibraryOperation(
           "translation",
           cacheWriteError ? "error" : "success",
           finalMessage,
-          1,
-          1,
+          retranslatedCount,
+          totalTargets,
         );
         if (cacheWriteError) {
           setError(translationCacheFailureMessage(cacheWriteError));
@@ -1163,7 +1208,7 @@ export function useDocumentTranslation({
         );
         setError(message);
         setStatusMessage(message);
-        updateLibraryOperation("translation", "error", message, 1, 1);
+        updateLibraryOperation("translation", "error", message, totalTargets, totalTargets);
         settleTranslationTask(requestId, "error", message);
       } finally {
         if (documentTranslationRequestIdRef.current === requestId) {
@@ -1193,6 +1238,13 @@ export function useDocumentTranslation({
       updateLibraryOperation,
       lRef,
     ],
+  );
+
+  const handleRetranslateBlock = useCallback(
+    async (block: PositionedMineruBlock) => {
+      await handleRetranslateBlocks([block]);
+    },
+    [handleRetranslateBlocks],
   );
 
   const handleClearTranslations = useCallback(() => {
@@ -1502,6 +1554,7 @@ export function useDocumentTranslation({
     handleCancelDocumentTranslation,
     handleClearTranslations,
     handleRetranslateBlock,
+    handleRetranslateBlocks,
     handleTranslateDocument,
     handleTranslateSelectedExcerpt,
     resetDocumentTranslationState,

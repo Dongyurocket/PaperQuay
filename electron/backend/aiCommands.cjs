@@ -57,7 +57,37 @@ const NOTE_DISTILL_MAX_REDUCE_ROUNDS = 3;
 const activeQaControllers = new Map();
 const activeDistillControllers = new Map();
 const activeTranslationControllers = new Map();
+const activeReparseControllers = new Map();
 const translationRateLimitState = new Map();
+
+function createBlockReparseCancelledError() {
+  /** @type {Error & { code?: string }} */
+  const cancelled = new Error('BLOCK_REPARSE_CANCELLED: Block reparse request was cancelled.');
+  cancelled.name = 'AbortError';
+  cancelled.code = 'BLOCK_REPARSE_CANCELLED';
+  return cancelled;
+}
+
+/** @param {any} error */
+function isBlockReparseCancelError(error) {
+  return error?.code === 'BLOCK_REPARSE_CANCELLED'
+    || (error?.name === 'AbortError' && /BLOCK_REPARSE_CANCELLED|AGENT_MODEL_ABORTED/.test(String(error?.message ?? '')));
+}
+
+/** @param {string} requestId @param {any} event */
+function reparseControllerKey(requestId, event) {
+  const senderId = event?.sender?.id ?? 0;
+  return `${senderId}:${requestId}`;
+}
+
+/** @param {unknown} value */
+function normalizeReparseReasoningEffort(value) {
+  const raw = cleanString(value).toLowerCase();
+  if (raw === 'minimal' || raw === 'low' || raw === 'medium' || raw === 'high') {
+    return raw;
+  }
+  return undefined;
+}
 
 function createDistillCancelledError() {
   /** @type {Error & { code?: string }} */
@@ -741,7 +771,7 @@ function createAiCommands(context) {
       return { cancelled: true };
     },
 
-    async reparse_block_openai_compatible({ options }) {
+    async reparse_block_openai_compatible({ requestId, options }, event) {
       const text = typeof options?.text === 'string' ? options.text.trim() : '';
       const imageDataUrl = typeof options?.imageDataUrl === 'string' ? options.imageDataUrl : '';
       if (!text && !imageDataUrl) throw new Error('未提供需要修复的文本或 PDF 切片。');
@@ -755,6 +785,18 @@ function createAiCommands(context) {
           throw new Error('PDF 切片超过 8 MB，请缩小识别范围。');
         }
       }
+      const resolvedRequestId = cleanString(requestId) || cleanString(options?.requestId);
+      const controller = resolvedRequestId ? new AbortController() : null;
+      const controllerKey = resolvedRequestId ? reparseControllerKey(resolvedRequestId, event) : '';
+      const sender = event?.sender;
+      const onSenderDestroyed = () => controller?.abort();
+      if (controller && controllerKey) {
+        activeReparseControllers.set(controllerKey, controller);
+        if (typeof sender?.once === 'function') {
+          sender.once('destroyed', onSenderDestroyed);
+        }
+      }
+
       const userContent = buildBlockReparseUserContent({
         text,
         blockType: options?.blockType,
@@ -762,14 +804,59 @@ function createAiCommands(context) {
       });
       // The shared API adapter translates attachments into image_url / input_image for both protocols.
       const attachments = imageDataUrl ? [{ kind: 'image', dataUrl: imageDataUrl }] : [];
-      // A failed vision request is surfaced directly; never spend a second request on silent fallback.
-      const data = await openAiChat(options, [
-        { role: 'system', content: buildBlockReparseSystemPrompt({ blockType: options?.blockType, imageDataUrl }) },
-        { role: 'user', content: userContent, attachments },
-      ], { temperature: 0.1, timeoutMs: 120_000 });
-      const result = sanitizeAiReparsedOutput(pickChatText(data));
-      if (!result) throw new Error('模型未返回可用的重析内容，请检查模型响应。');
-      return result;
+      const reasoningEffort = normalizeReparseReasoningEffort(options?.reasoningEffort);
+      const chatOptions = {
+        ...options,
+        reasoningEffort,
+      };
+      const extraOptions = {
+        temperature: 0.1,
+        timeoutMs: 120_000,
+        ...(controller ? { signal: controller.signal } : {}),
+        ...(Number.isInteger(options?.maxRetries) && options.maxRetries >= 0
+          ? { maxRetries: options.maxRetries }
+          : {}),
+      };
+
+      try {
+        // A failed vision request is surfaced directly; never spend a second request on silent fallback.
+        const data = await openAiChat(chatOptions, [
+          { role: 'system', content: buildBlockReparseSystemPrompt({ blockType: options?.blockType, imageDataUrl }) },
+          { role: 'user', content: userContent, attachments },
+        ], extraOptions);
+        if (controller?.signal.aborted) {
+          throw createBlockReparseCancelledError();
+        }
+        const result = sanitizeAiReparsedOutput(pickChatText(data));
+        if (!result) throw new Error('模型未返回可用的重析内容，请检查模型响应。');
+        return result;
+      } catch (error) {
+        if (controller?.signal.aborted || isBlockReparseCancelError(error)) {
+          throw createBlockReparseCancelledError();
+        }
+        throw error;
+      } finally {
+        if (controller && controllerKey) {
+          if (typeof sender?.removeListener === 'function') {
+            sender.removeListener('destroyed', onSenderDestroyed);
+          } else if (typeof sender?.off === 'function') {
+            sender.off('destroyed', onSenderDestroyed);
+          }
+          if (activeReparseControllers.get(controllerKey) === controller) {
+            activeReparseControllers.delete(controllerKey);
+          }
+        }
+      }
+    },
+
+    async reparse_block_cancel({ requestId }, event) {
+      const normalizedId = cleanString(requestId);
+      if (!normalizedId) return false;
+      const key = reparseControllerKey(normalizedId, event);
+      const controller = activeReparseControllers.get(key);
+      if (!controller) return false;
+      controller.abort();
+      return true;
     },
 
     async extract_literature_metadata_openai_compatible({ options }) {

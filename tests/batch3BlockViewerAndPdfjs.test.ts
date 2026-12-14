@@ -252,7 +252,7 @@ test('BlockViewer drag selection shrinks back, unlocks on pointercancel/blur, co
             };
           }
           if (args.path.includes('uiLanguage')) return { contents: 'const l = (zh) => zh; export const useLocaleText = () => l;', loader: 'js' };
-          if (args.path.includes('pdfBlockCrop')) return { contents: 'export const getPdfBlockCropDataUrl = async () => null;', loader: 'js' };
+          if (args.path.includes('pdfBlockCrop')) return { contents: 'export const DEFAULT_AI_CROP_QUALITY = 0.9; export const getPdfBlockCropDataUrl = async () => null; export const getPdfPageBlockCropDataUrls = async () => new Map();', loader: 'js' };
           if (args.path.includes('blockReparse')) return { contents: 'export const getAvailableReparseModelPresets = async () => []; export const reparseBlockWithAi = async () => ({ reparsedText: "" });', loader: 'js' };
           if (args.path.includes('confirmHost')) return { contents: 'export const confirmAction = async () => true;', loader: 'js' };
           if (args.path.includes('toast')) return { contents: 'export const toast = Object.assign(() => {}, { error() {} });', loader: 'js' };

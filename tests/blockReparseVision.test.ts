@@ -79,6 +79,86 @@ test('Responses API receives an input_image and reference text', async (t) => {
   const user = body.input.find((message: any) => message.role === 'user');
   assert.ok(user.content.some((part: any) => part.type === 'input_image' && part.image_url === image));
   assert.ok(user.content.some((part: any) => part.type === 'input_text' && part.text.includes('OCR')));
+  assert.equal(body.reasoning, undefined);
+});
+
+test('reparse accepts webp and jpeg data URLs and only injects reasoning_effort when explicitly requested', async (t) => {
+  const bodies: any[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    bodies.push(JSON.parse(String(init.body)));
+    return fakeReply('Repaired text');
+  });
+
+  const webp = 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=';
+  const jpeg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+
+  await commands.reparse_block_openai_compatible({
+    options: { ...options, text: 'OCR 1', imageDataUrl: webp },
+  });
+  await commands.reparse_block_openai_compatible({
+    options: { ...options, text: 'OCR 2', imageDataUrl: jpeg, reasoningEffort: 'low' },
+  });
+
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].reasoning_effort, undefined);
+  assert.equal(bodies[1].reasoning_effort, 'low');
+  assert.equal(bodies[0].messages[1].content[1].image_url.url, webp);
+  assert.equal(bodies[1].messages[1].content[1].image_url.url, jpeg);
+});
+
+test('reparse_block_cancel aborts an in-flight request for the matching sender only', async (t) => {
+  let observedSignal: AbortSignal | undefined;
+  let fetchStartedResolve: (() => void) | null = null;
+  const fetchStarted = new Promise<void>((resolve) => {
+    fetchStartedResolve = resolve;
+  });
+
+  t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+    observedSignal = init.signal ?? undefined;
+    fetchStartedResolve?.();
+    return await new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => {
+        const err = new Error('aborted');
+        err.name = 'AbortError';
+        reject(err);
+      }, { once: true });
+    });
+  });
+
+  const senderA = { sender: { id: 101 } };
+  const senderB = { sender: { id: 202 } };
+  const pending = commands.reparse_block_openai_compatible(
+    { requestId: 'req-cancel-1', options: { ...options, text: 'OCR', imageDataUrl: image, maxRetries: 0 } },
+    senderA,
+  );
+
+  await fetchStarted;
+  // Different sender cannot cancel senderA's request.
+  assert.equal(await commands.reparse_block_cancel({ requestId: 'req-cancel-1' }, senderB), false);
+  assert.equal(observedSignal?.aborted, false);
+
+  // Matching sender aborts the in-flight request immediately.
+  assert.equal(await commands.reparse_block_cancel({ requestId: 'req-cancel-1' }, senderA), true);
+  assert.equal(observedSignal?.aborted, true);
+
+  await assert.rejects(pending, (error: any) => error?.code === 'BLOCK_REPARSE_CANCELLED' && error?.name === 'AbortError');
+  // After cleanup, repeating cancel returns false.
+  assert.equal(await commands.reparse_block_cancel({ requestId: 'req-cancel-1' }, senderA), false);
+});
+
+test('reparse respects maxRetries=0 on HTTP 429 so batch scheduler controls backoff', async (t) => {
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ error: { message: 'rate limit exceeded' } }), { status: 429 });
+  });
+  await assert.rejects(
+    commands.reparse_block_openai_compatible({
+      options: { ...options, text: 'OCR', imageDataUrl: image, maxRetries: 0 },
+    }),
+    /429|rate limit/i,
+  );
+  assert.equal(calls, 1);
 });
 
 function memoryStorage() {

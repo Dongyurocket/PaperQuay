@@ -19,8 +19,12 @@ if (typeof window !== 'undefined' && GlobalWorkerOptions && workerUrl) {
   GlobalWorkerOptions.workerSrc = workerUrl;
 }
 
+export type PdfBlockCropFormat = 'png' | 'webp' | 'jpeg';
+
 export const DEFAULT_PREVIEW_CROP_SCALE = 2.0;
 export const DEFAULT_AI_CROP_SCALE = 2.75;
+export const DEFAULT_AI_TEXT_CROP_SCALE = 2.0;
+export const DEFAULT_AI_CROP_QUALITY = 0.9;
 export const MAX_CROP_CANVAS_PIXELS = 4_000_000;
 
 export interface PdfBlockCropOptions {
@@ -28,6 +32,85 @@ export interface PdfBlockCropOptions {
   mode?: 'preview' | 'ai';
   maxPixels?: number;
   padding?: number;
+  format?: PdfBlockCropFormat;
+  quality?: number;
+  blockType?: string;
+  scaleByBlockType?: boolean;
+}
+
+const HIGH_DETAIL_AI_CROP_KEYWORDS = [
+  'equation',
+  'formula',
+  'table',
+  'image',
+  'figure',
+  'caption',
+] as const;
+
+export function resolveAiCropScaleForBlockType(blockType?: string): number {
+  const normalized = typeof blockType === 'string' ? blockType.trim().toLowerCase() : '';
+  if (!normalized) {
+    return DEFAULT_AI_CROP_SCALE;
+  }
+
+  if (HIGH_DETAIL_AI_CROP_KEYWORDS.some((keyword) => normalized.includes(keyword))) {
+    return DEFAULT_AI_CROP_SCALE;
+  }
+
+  return DEFAULT_AI_TEXT_CROP_SCALE;
+}
+
+function normalizeCropQuality(quality?: number): number {
+  return typeof quality === 'number' && Number.isFinite(quality) && quality > 0 && quality <= 1
+    ? quality
+    : DEFAULT_AI_CROP_QUALITY;
+}
+
+function resolveEffectiveBaseScale(options: PdfBlockCropOptions): number {
+  if (typeof options.scale === 'number' && Number.isFinite(options.scale) && options.scale > 0) {
+    return options.scale;
+  }
+
+  if (options.mode === 'ai') {
+    return options.scaleByBlockType === true
+      ? resolveAiCropScaleForBlockType(options.blockType)
+      : DEFAULT_AI_CROP_SCALE;
+  }
+
+  return DEFAULT_PREVIEW_CROP_SCALE;
+}
+
+export function encodeCropCanvasDataUrl(
+  canvas: Pick<HTMLCanvasElement, 'toDataURL'>,
+  format: PdfBlockCropFormat = 'png',
+  quality = DEFAULT_AI_CROP_QUALITY,
+): string {
+  const safeQuality = normalizeCropQuality(quality);
+
+  if (format === 'webp') {
+    const webp = canvas.toDataURL('image/webp', safeQuality);
+    if (webp.startsWith('data:image/webp;')) {
+      return webp;
+    }
+
+    const jpeg = canvas.toDataURL('image/jpeg', safeQuality);
+    if (jpeg.startsWith('data:image/jpeg;')) {
+      return jpeg;
+    }
+
+    return canvas.toDataURL('image/png');
+  }
+
+  if (format === 'jpeg') {
+    const jpeg = canvas.toDataURL('image/jpeg', safeQuality);
+    if (jpeg.startsWith('data:image/jpeg;')) {
+      return jpeg;
+    }
+
+    return canvas.toDataURL('image/png');
+  }
+
+  return canvas.toDataURL('image/png');
 }
 
 export interface DirectCropCanvasPlan {
@@ -61,14 +144,11 @@ export function computeDirectCropCanvasPlan(
     return null;
   }
 
-  const baseScale =
-    typeof options.scale === 'number' && Number.isFinite(options.scale) && options.scale > 0
-      ? options.scale
-      : options.mode === 'ai'
-        ? DEFAULT_AI_CROP_SCALE
-        : DEFAULT_PREVIEW_CROP_SCALE;
+  const baseScale = resolveEffectiveBaseScale(options);
   const maxPixels =
-    typeof options.maxPixels === 'number' && options.maxPixels > 0
+    typeof options.maxPixels === 'number' &&
+    Number.isFinite(options.maxPixels) &&
+    options.maxPixels > 0
       ? options.maxPixels
       : MAX_CROP_CANVAS_PIXELS;
 
@@ -100,6 +180,8 @@ interface CachedPdfDocEntry {
   sourceKey: string;
 }
 
+type PdfPageProxy = Awaited<ReturnType<PDFDocumentProxy['getPage']>>;
+
 const cropDataUrlCache = new ByteBudgetLruCache<string>({
   maxBytes: DEFAULT_CROP_CACHE_BUDGET_BYTES,
   computeBytes: (url) => estimateDataUrlBytes(url),
@@ -126,6 +208,199 @@ export function getPdfBlockCropCacheStats() {
   };
 }
 
+function normalizeCropOptionsInput(
+  scaleOrOptions: number | PdfBlockCropOptions,
+): PdfBlockCropOptions {
+  return typeof scaleOrOptions === 'number' ? { scale: scaleOrOptions } : scaleOrOptions;
+}
+
+function resolveBlockCropOptions(
+  block: PositionedMineruBlock,
+  baseOptions: PdfBlockCropOptions,
+): PdfBlockCropOptions {
+  if (baseOptions.scaleByBlockType === true && baseOptions.blockType === undefined) {
+    return {
+      ...baseOptions,
+      blockType: block.type,
+    };
+  }
+  return baseOptions;
+}
+
+function buildCropCacheKey(
+  sourceKey: string,
+  block: PositionedMineruBlock,
+  cropOptions: PdfBlockCropOptions,
+): string {
+  const effectiveBaseScale = resolveEffectiveBaseScale(cropOptions);
+  const format: PdfBlockCropFormat = cropOptions.format ?? 'png';
+  const normalizedQuality = format === 'png' ? 1 : normalizeCropQuality(cropOptions.quality);
+  const normalizedPadding = cropOptions.padding ?? 6;
+  const normalizedMaxPixels =
+    typeof cropOptions.maxPixels === 'number' &&
+    Number.isFinite(cropOptions.maxPixels) &&
+    cropOptions.maxPixels > 0
+      ? cropOptions.maxPixels
+      : MAX_CROP_CANVAS_PIXELS;
+
+  // A reparse can reuse block IDs while moving or resizing their PDF regions.
+  return JSON.stringify([
+    sourceKey,
+    block.blockId,
+    block.pageIndex,
+    block.bbox,
+    block.bboxCoordinateSystem,
+    block.bboxPageSize,
+    effectiveBaseScale,
+    format,
+    normalizedQuality,
+    normalizedPadding,
+    normalizedMaxPixels,
+  ]);
+}
+
+function getOrCreatePdfDocEntry(source: PdfSource, sourceKey: string): CachedPdfDocEntry | null {
+  let cachedEntry = pdfDocCache.get(sourceKey);
+  if (!cachedEntry) {
+    const documentInit = buildPdfJsDocumentInit(source, null);
+    if (!documentInit) {
+      return null;
+    }
+
+    const loadingTask = getDocument(documentInit as Parameters<typeof getDocument>[0]);
+    const promise = loadingTask.promise;
+    cachedEntry = {
+      promise,
+      loadingTask,
+      sourceKey,
+    };
+    pdfDocCache.set(sourceKey, cachedEntry, {
+      bytes: estimatePdfDocumentBytes(null),
+      onEvict: (entry) => {
+        if (entry.loadingTask) {
+          releasePdfLoadingTask(entry.loadingTask);
+        }
+        if (entry.doc) {
+          releasePdfDocument(entry.doc);
+        }
+      },
+    });
+  }
+  return cachedEntry;
+}
+
+async function withBorrowedPdfPage<T>(
+  source: PdfSource,
+  sourceKey: string,
+  pageIndex: number,
+  task: (page: PdfPageProxy) => Promise<T>,
+): Promise<T | null> {
+  const cachedEntry = getOrCreatePdfDocEntry(source, sourceKey);
+  if (!cachedEntry) {
+    return null;
+  }
+
+  const releaseBorrow = pdfDocCache.acquire(sourceKey);
+  let pdfDoc: PDFDocumentProxy | null = null;
+
+  try {
+    pdfDoc = await cachedEntry.promise;
+    cachedEntry.doc = pdfDoc;
+    pdfDocCache.set(sourceKey, cachedEntry, {
+      bytes: estimatePdfDocumentBytes(pdfDoc),
+    });
+
+    const pageNumber = pageIndex + 1;
+    if (pageNumber < 1 || pageNumber > pdfDoc.numPages) {
+      return null;
+    }
+
+    const page = await pdfDoc.getPage(pageNumber);
+    try {
+      return await task(page);
+    } finally {
+      try {
+        if (typeof page.cleanup === 'function') {
+          page.cleanup();
+        }
+      } catch {
+        // Ignore PDF.js page cleanup errors during teardown.
+      }
+    }
+  } catch (innerError) {
+    // 若文档加载失败，清理错误的缓存条目
+    if (!cachedEntry.doc) {
+      pdfDocCache.delete(sourceKey);
+    }
+    throw innerError;
+  } finally {
+    releaseBorrow();
+  }
+}
+
+async function renderBlockCropOnPage(
+  page: PdfPageProxy,
+  unscaledViewport: { width: number; height: number },
+  block: PositionedMineruBlock,
+  cropOptions: PdfBlockCropOptions,
+): Promise<string | null> {
+  if (!isValidBBox(block.bbox)) {
+    return null;
+  }
+
+  const baseSize = resolveBBoxBaseSize(block, {
+    width: unscaledViewport.width,
+    height: unscaledViewport.height,
+  });
+
+  const rect = bboxToRect(
+    block.bbox,
+    baseSize,
+    { width: unscaledViewport.width, height: unscaledViewport.height },
+  );
+
+  const plan = computeDirectCropCanvasPlan(
+    rect,
+    { width: unscaledViewport.width, height: unscaledViewport.height },
+    cropOptions,
+  );
+  if (!plan) {
+    return null;
+  }
+
+  const viewport = page.getViewport({ scale: plan.effectiveScale });
+  let finalCanvas: HTMLCanvasElement | null = null;
+
+  try {
+    finalCanvas = document.createElement('canvas');
+    finalCanvas.width = plan.canvasWidth;
+    finalCanvas.height = plan.canvasHeight;
+
+    const finalCtx = finalCanvas.getContext('2d', { alpha: false });
+    if (!finalCtx) {
+      return null;
+    }
+
+    finalCtx.fillStyle = '#ffffff';
+    finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+
+    await page.render({
+      canvasContext: finalCtx,
+      viewport,
+      transform: plan.transform,
+      background: '#ffffff',
+    }).promise;
+
+    const format: PdfBlockCropFormat = cropOptions.format ?? 'png';
+    return encodeCropCanvasDataUrl(finalCanvas, format, cropOptions.quality);
+  } finally {
+    if (finalCanvas) {
+      finalCanvas.width = 0;
+      finalCanvas.height = 0;
+    }
+  }
+}
+
 export async function getPdfBlockCropDataUrl(
   source: PdfSource,
   block: PositionedMineruBlock,
@@ -135,145 +410,113 @@ export async function getPdfBlockCropDataUrl(
     return null;
   }
 
-  const cropOptions: PdfBlockCropOptions =
-    typeof scaleOrOptions === 'number' ? { scale: scaleOrOptions } : scaleOrOptions;
-  const normalizedScaleTag =
-    cropOptions.scale ?? (cropOptions.mode === 'ai' ? DEFAULT_AI_CROP_SCALE : DEFAULT_PREVIEW_CROP_SCALE);
-
+  const baseOptions = normalizeCropOptionsInput(scaleOrOptions);
+  const cropOptions = resolveBlockCropOptions(block, baseOptions);
   const sourceKey = getPdfSourceSignature(source) || 'default-pdf';
-  // A reparse can reuse block IDs while moving or resizing their PDF regions.
-  const cacheKey = JSON.stringify([
-    sourceKey,
-    block.blockId,
-    block.pageIndex,
-    block.bbox,
-    block.bboxCoordinateSystem,
-    block.bboxPageSize,
-    normalizedScaleTag,
-  ]);
+  const cacheKey = buildCropCacheKey(sourceKey, block, cropOptions);
 
-  if (cropDataUrlCache.has(cacheKey)) {
-    return cropDataUrlCache.get(cacheKey)!;
+  const cachedDataUrl = cropDataUrlCache.get(cacheKey);
+  if (cachedDataUrl !== undefined) {
+    return cachedDataUrl;
   }
 
   try {
-    let cachedEntry = pdfDocCache.get(sourceKey);
-    if (!cachedEntry) {
-      const documentInit = buildPdfJsDocumentInit(source, null);
-      if (!documentInit) {
-        return null;
-      }
-
-      const loadingTask = getDocument(documentInit as Parameters<typeof getDocument>[0]);
-      const promise = loadingTask.promise;
-      cachedEntry = {
-        promise,
-        loadingTask,
-        sourceKey,
-      };
-      pdfDocCache.set(sourceKey, cachedEntry, {
-        bytes: estimatePdfDocumentBytes(null),
-        onEvict: (entry) => {
-          if (entry.loadingTask) {
-            releasePdfLoadingTask(entry.loadingTask);
-          }
-          if (entry.doc) {
-            releasePdfDocument(entry.doc);
-          }
-        },
-      });
-    }
-
-    const releaseBorrow = pdfDocCache.acquire(sourceKey);
-    let pdfDoc: PDFDocumentProxy | null = null;
-
-    try {
-      pdfDoc = await cachedEntry.promise;
-      cachedEntry.doc = pdfDoc;
-      pdfDocCache.set(sourceKey, cachedEntry, {
-        bytes: estimatePdfDocumentBytes(pdfDoc),
-      });
-
-      const pageNumber = block.pageIndex + 1;
-      if (pageNumber < 1 || pageNumber > pdfDoc.numPages) {
-        return null;
-      }
-
-      const page = await pdfDoc.getPage(pageNumber);
-      let finalCanvas: HTMLCanvasElement | null = null;
-      try {
-        const unscaledViewport = page.getViewport({ scale: 1.0 });
-
-        const baseSize = resolveBBoxBaseSize(block, {
-          width: unscaledViewport.width,
-          height: unscaledViewport.height,
-        });
-
-        const rect = bboxToRect(
-          block.bbox,
-          baseSize,
-          { width: unscaledViewport.width, height: unscaledViewport.height },
-        );
-
-        const plan = computeDirectCropCanvasPlan(
-          rect,
-          { width: unscaledViewport.width, height: unscaledViewport.height },
-          cropOptions,
-        );
-        if (!plan) {
-          return null;
-        }
-
-        const viewport = page.getViewport({ scale: plan.effectiveScale });
-        finalCanvas = document.createElement('canvas');
-        finalCanvas.width = plan.canvasWidth;
-        finalCanvas.height = plan.canvasHeight;
-
-        const finalCtx = finalCanvas.getContext('2d', { alpha: false });
-        if (!finalCtx) {
-          return null;
-        }
-
-        finalCtx.fillStyle = '#ffffff';
-        finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
-
-        await page.render({
-          canvasContext: finalCtx,
-          viewport,
-          transform: plan.transform,
-          background: '#ffffff',
-        }).promise;
-
-        const dataUrl = finalCanvas.toDataURL('image/png');
+    return await withBorrowedPdfPage(source, sourceKey, block.pageIndex, async (page) => {
+      const unscaledViewport = page.getViewport({ scale: 1.0 });
+      const dataUrl = await renderBlockCropOnPage(page, unscaledViewport, block, cropOptions);
+      if (dataUrl) {
         cropDataUrlCache.set(cacheKey, dataUrl);
-
-        return dataUrl;
-      } finally {
-        if (finalCanvas) {
-          finalCanvas.width = 0;
-          finalCanvas.height = 0;
-        }
-        try {
-          if (typeof page.cleanup === 'function') {
-            page.cleanup();
-          }
-        } catch {
-          // Ignore PDF.js page cleanup errors during teardown.
-        }
       }
-    } catch (innerError) {
-      // 若文档加载失败，清理错误的缓存条目
-      if (!cachedEntry.doc) {
-        pdfDocCache.delete(sourceKey);
-      }
-      throw innerError;
-    } finally {
-      releaseBorrow();
-    }
+      return dataUrl;
+    });
   } catch (error) {
     console.error('Failed to render PDF block crop:', error);
     return null;
   }
+}
+
+export async function getPdfPageBlockCropDataUrls(
+  source: PdfSource,
+  pageIndex: number,
+  blocks: readonly PositionedMineruBlock[],
+  scaleOrOptions: number | PdfBlockCropOptions = DEFAULT_PREVIEW_CROP_SCALE,
+): Promise<Map<string, string>> {
+  const results = new Map<string, string>();
+  if (
+    !source ||
+    !Array.isArray(blocks) ||
+    blocks.length === 0 ||
+    !Number.isInteger(pageIndex) ||
+    pageIndex < 0 ||
+    typeof document === 'undefined'
+  ) {
+    return results;
+  }
+
+  const baseOptions = normalizeCropOptionsInput(scaleOrOptions);
+  const sourceKey = getPdfSourceSignature(source) || 'default-pdf';
+
+  const missedBlocks: Array<{
+    block: PositionedMineruBlock;
+    cropOptions: PdfBlockCropOptions;
+    cacheKey: string;
+  }> = [];
+
+  for (const block of blocks) {
+    if (!block || block.pageIndex !== pageIndex || !isValidBBox(block.bbox)) {
+      continue;
+    }
+
+    const cropOptions = resolveBlockCropOptions(block, baseOptions);
+    const cacheKey = buildCropCacheKey(sourceKey, block, cropOptions);
+    const cachedDataUrl = cropDataUrlCache.get(cacheKey);
+    if (cachedDataUrl !== undefined) {
+      results.set(block.blockId, cachedDataUrl);
+      continue;
+    }
+
+    missedBlocks.push({ block, cropOptions, cacheKey });
+  }
+
+  if (missedBlocks.length === 0) {
+    return results;
+  }
+
+  try {
+    await withBorrowedPdfPage(source, sourceKey, pageIndex, async (page) => {
+      const unscaledViewport = page.getViewport({ scale: 1.0 });
+
+      for (const item of missedBlocks) {
+        const cachedDataUrl = cropDataUrlCache.get(item.cacheKey);
+        if (cachedDataUrl !== undefined) {
+          results.set(item.block.blockId, cachedDataUrl);
+          continue;
+        }
+
+        try {
+          const dataUrl = await renderBlockCropOnPage(
+            page,
+            unscaledViewport,
+            item.block,
+            item.cropOptions,
+          );
+          if (dataUrl) {
+            cropDataUrlCache.set(item.cacheKey, dataUrl);
+            results.set(item.block.blockId, dataUrl);
+          }
+        } catch (blockError) {
+          console.error(
+            `Failed to render PDF block crop (${item.block.blockId}) on page ${pageIndex + 1}:`,
+            blockError,
+          );
+        }
+      }
+    });
+  } catch (error) {
+    console.error(`Failed to render PDF page ${pageIndex + 1} block crops:`, error);
+  }
+
+  return results;
 }
 
 export function usePdfBlockCrop(
