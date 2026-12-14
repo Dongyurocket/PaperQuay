@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6.8-2563eb?style=flat-square" alt="Version v0.6.8">
+  <img src="https://img.shields.io/badge/version-v0.6.9-2563eb?style=flat-square" alt="Version v0.6.9">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -57,6 +57,7 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
+- **v0.6.9**：大幅加速并加固阅读器 **「逐块 AI 视觉重析」全链路（受控并发 + 批量安全落盘 + 模型选择 + 请求级真取消 + WebP 分级同页批切）**，并修复两项批处理缺陷。新增纯调度引擎 `aiRepairBatchRunner.ts`（默认并发 `3`、弹窗支持 `1–4` 可调且记忆偏好，按页升序调度，遇 HTTP `429` 自动降并发冷却重试一次，遇 `401`/`403`/视觉不支持/存储异常快速熔断）；`useBlockReparseOverrides` 新增串行写锁队列与 `saveOverridesBatch` 单次原子批量落盘，消除并发写覆盖风险；`BlockViewer` 弹窗新增可用视觉模型选择器、可选「低思考提速（`reasoning_effort=low`）」勾选、实时进度汇总与「仅重试失败块」，并锁定批次快照修复运行中提示块数与进度总数漂移问题；新增 `handleRetranslateBlocks` 在整批修复完成后统一重译原本已译的修复块，修复逐块触发撞上 `translating` 锁静默漏译的问题；主进程新增 `reparse_block_cancel` IPC（按 `senderId:requestId` 隔离，同步登记白名单与 schema），停止修复时秒级中止所有在途请求；`pdfBlockCrop.ts` 新增 `getPdfPageBlockCropDataUrls` 同页单次解码批切、WebP 0.90（回退 JPEG/PNG）压缩编码及块类型分级倍率（公式/表格维持 `2.75x`，普通段落降为 `2.0x`）。
 - **v0.6.8**：根治 **全新打开全局/多连通分量知识图谱时的 45° 斜线塌缩、历史 `v2` 缓存污染、增量重合坐标共线与切换视角时的陈旧快照冻结问题**。新增按连通分量（`>= 4` 节点）+ 全局联合判定的 `isDegenerateGraphTopologyLayout` 与确定性 2D 螺旋兜底 `buildDeterministic2DFallbackPositions`，消除孤立节点排布拉高全局纵横比导致主分量 45° 退化漏检的盲区；无头布局（`graphLayoutHeadless.ts`）在 `packDisconnectedComponents` 之前做退化拦截与去坐标随机重试，并对重合/退化非零输入做黄金角防重叠抖动；位置缓存升级至 `paperquay-graph-positions-v3` 并自动清理 `v1`/`v2` 历史投毒缓存，全量与增量布局统一触发退化自愈；`KnowledgeGraphWorkspace` 补齐 `loadRequestKey` 陈旧快照守卫、将边类型与语义阈值纳入 `graphScopeKey` 并在视角/边类型/阈值变化时触发重排，补齐增量新节点占格防碰撞与 `ResizeObserver` 挂起布局排空。
 - **v0.6.7**：完成 **文库质量分档与智能视图、MCP 44 工具批量治理与谱系图谱、机构视角知识图谱、Markdown 表格稳健粘贴及 QA 验真锚点直转笔记**。文献新增 `tier`（`T1`/`T2`/`T3`/`ref`/`archive`）、多标签 `AND`/`OR`/`NOT` 组合筛选与 SQLite 持久化「智能视图」（`saved_views`），阅读器可将任意智能视图选作动态 RAG 范围；分类新增 `default_rag_enabled` 默认策略与递归后代的无损批量知识库开关；完成 `normalizePaperYear`、中文主标题镜像去重及 `noteStore` 规范化 `paperId` 自动迁移；笔记编辑器升级多行 Markdown 表格解析与粘贴拦截（`markdownPaste.ts`）；补齐 `authors.ror_id` / `author_aliases`、OpenAlex 逐作者单位合并与共享 `authorIdentity.cjs`，知识图谱上线「机构视角」与 `graph` 外部写热刷新；MCP 扩充至 **44 工具（27 只读 / 17 写入）** 与 **7 个内置 Prompts**，新增 `set_papers_rag_enabled`、`batch_update_papers`、`get_library_graph_summary`、`list_graph_relations`、`manage_graph_relation`、`paperquay_lineage_graph`，增强 `search_papers`（上限 200 / 多标签 / `tier` / `missingFields`）与 `create_note`（验真 `anchors[]`、`fromQaSessionId` 直转）/`list_qa_sessions`（`undistilledOnly`），同步升级 3 个配套 Skills 与 3 份参考包。
 - **v0.6.6**：将 **「移出知识库」改为无损暂停并保留已有 RAG 索引，重新「加入知识库」即恢复检索，同时新增详情页手动「清除索引」入口**。桌面端 `library_set_rag_membership` 与 MCP `update_paper(ragEnabled: false)` 均不再物理删除 `rag_chunks`/`rag_indexes`/`rag_document_vectors`（同时停用启动清索引对账，保留 `paperId` 写锁拦截与删文时的索引清理）；全链路补齐排除文献过滤（桌面知识图谱语义边、图谱与侧栏工具箱向量模型选择、MCP `get_library_overview` 统计与 `pickVectorDimension`、`get_paper_brief` 排除态与保留索引元数据、`get_paper_outline` 的 RAG 回退及 `getChunkContext`）；前端单篇/批量移出与加入知识库改为直接切换无确认弹窗，详情页「本地知识库」面板在存在已存索引时提供带危险确认弹窗的「清除索引」按钮（接入 `library_clear_paper_rag_index`）。

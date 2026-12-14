@@ -4,6 +4,40 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.9] - 2026-12-14
+
+本版本大幅加速并加固阅读器 **「逐块 AI 视觉重析」全链路（受控并发 + 批量安全落盘 + 模型选择 + 请求级真取消 + WebP 分级同页批切）**，同时修复运行中提示计数漂移与已译文档批量修复漏重译两项现存缺陷。
+
+### 新增与改进
+
+- **受控并发调度引擎（`src/features/blocks/aiRepairBatchRunner.ts`）**：
+  - 将原 `for ... await` 单线程串行重析重构为事件驱动的受控并发调度器（默认并发 `3`，支持弹窗内 `1–4` 调节并持久化偏好），按 `pageIndex` / `blockIndex` 升序派发任务提升同页局部性。
+  - 遇 HTTP `429` 限流时自动标记限流状态、将并发降至 `1` 并冷却退避后对该块重试一次（再次失败记为单块失败，不死循环）；遇 `401`/`403`/模型不支持视觉/存储未就绪等不可恢复错误触发快速熔断，立即停止派发后续块并中止在途请求，继续严守「视觉错误绝不静默降级为纯文本」契约。
+  - 支持增量序列化落盘（默认每完成 `3` 块或每 `1500ms` 以及批次结束/取消时触发），且仅在落盘成功后才计入 `succeeded` / `savedCount`，避免中途停止丢失已完成成果或误报未落盘条目。
+- **串行写锁队列与批量原子落盘（`useBlockReparseOverrides.ts`、`blockReparseOverrides.ts`）**：
+  - 新增 `saveOverridesBatch` 单次原子批量写盘，并在 `useBlockReparseOverrides` 内引入串行 `writeQueueRef` 写锁链与 `scopeRef` 文档切换守卫，根除并发修改 `editsRef` 时的写覆盖竞态，同时将多块修复产生的全文档 `parse-edits` 写盘与诊断重算合并为少量批次。
+- **视觉重析弹窗升级与计数漂移修复（`BlockViewer.tsx`）**：
+  - 弹窗内新增**可用视觉模型下拉选择器**（每次打开弹窗自动刷新 `supportsVision === true` 且配置完整的预设，记住上次选择，不再硬绑列表首位模型）、**并发数选择**（`1 / 2 / 3 / 4`）、实时进度统计（进行中 / 已落盘 / 失败 / 429 降速提示）与**仅重试失败块**按钮。
+  - 启动时冻结初始目标块快照总数，彻底修复运行期间因增量落盘导致 `residualBlockIds` 缩水而出现的“提示待处理数与进度条总数矛盾”的计数漂移问题。
+- **已译文档批后统一重译（`useDocumentTranslation.ts`、`useReaderDocument.ts`、`DocumentReaderTab.tsx`、`ReaderWorkspace.tsx`）**：
+  - 新增 `handleRetranslateBlocks` 与 `onBlocksReparseApplied`；批量修复启动前快照批前已有译文的 `blockId` 集合，修复期间不逐块抢占翻译锁，整批结束后将成功修复且原本有译文的块一次性提交批量重译，解决原先第 1 块锁住 `translating` 导致后续修复块静默漏译及争抢接口 RPM 的问题。
+- **主进程请求级真取消与可选低思考提速（`aiCommands.cjs`、`ipcAllowlist.cjs`、`ipcCommandRegistry.cjs`、`blockReparse.ts`）**：
+  - 新增 `reparse_block_cancel` IPC（按 `${senderId}:${requestId}` 隔离并随窗口销毁自动清理，同步登记白名单与参数 schema 并更新 `electron/preload.bundle.cjs`），点击「停止修复」可立即中止所有在途 HTTP 请求而非等待单次 120s 超时。
+  - 新增可选「低思考提速」勾选框（默认关闭以保证所有第三方 OpenAI 兼容网关零 400 回归；开启后透传 `reasoningEffort: 'low'`，适合 Gemini 2.5 / GPT-5 等默认深度思考的视觉模型）；批量调用时传 `maxRetries: 0` 将 429 退避权统一交由并发调度器管理。
+- **WebP 切片压缩、块类型分级倍率与同页批切复用（`pdfBlockCrop.ts`）**：
+  - 保留 `computeDirectCropCanvasPlan(..., { mode: 'ai' })` 默认 `2.75x` 行为不变；批量视觉修复启用 `WebP (quality 0.90)` 编码（不支持环境自动回退 `JPEG` → `PNG`）及块类型倍率分级（公式/表格/图片/图注维持 `2.75x`，普通正文/标题/列表降为 `2.0x`）。
+  - 新增 `getPdfPageBlockCropDataUrls` 同页批切入口，同页多个残缺块共享单次 `pdfDoc.getPage` 解码与统一 `page.cleanup()`，缓存键纳入格式、质量与倍率严格防串缓存。
+- **回归测试补强**：
+  - 新增 `tests/aiRepairBatchRunner.test.ts`（15 项）与 `tests/useBlockReparseOverridesQueue.test.ts`，扩展 `tests/reparseTranslationSync.test.ts`、`tests/blockReparseVision.test.ts` 与 `tests/pdfBlockCrop.test.ts`（累计 36 项视觉重析与批切专项回归全通过），同步更新 `tests/readerMarkdownComponents.test.ts` 与 `tests/batch3BlockViewerAndPdfjs.test.ts` 的 `pdfBlockCrop` 测试 stub。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 6 套 tsconfig 含 100% `checkJs` + Vite 构建）：通过。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；44 工具、4 Resources、7 Prompts 与 `v0.6.9` 文档/打包一致）与 `node --test tests/skillsContract.test.mjs`（4/4 通过）：通过。
+- `npm test`：2,353 项（2,341 通过、0 失败、12 项 opt-in 跳过）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`：通过。
+
 ## [0.6.8] - 2026-12-13
 
 本版本根治 **全新打开全局 / 多连通分量知识图谱时仍出现 45° 斜线塌缩、历史 `v2` 缓存投毒、增量重合非零坐标共线，以及切换视角/边类型时的陈旧快照冻结与漏重排问题**。
