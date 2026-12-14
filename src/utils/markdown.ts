@@ -1,5 +1,6 @@
 import { sanitizeReparsedOutput } from '../shared/blockReparseSanitizer.cjs';
 import { decodeHtmlEntities } from '../shared/htmlEntities.cjs';
+import { syncRemarkMathNodeValue } from './katexConfig.ts';
 
 const INLINE_FORMULA_START_PATTERN =
   /[A-Za-z0-9\\\u0370-\u03FF\u1F00-\u1FFF]/;
@@ -272,7 +273,8 @@ function normalizeSeparatedDollarLine(line: string) {
     return line;
   }
 
-  return `$$\n${normalizeLatexExpression(expression)}\n$$`;
+  const leadingIndent = line.match(/^[ \t]*/)?.[0] ?? '';
+  return `${leadingIndent}$$${normalizeLatexExpression(expression)}$$`;
 }
 
 function stripTrailingLatexLabel(value: string) {
@@ -1492,7 +1494,7 @@ export function remarkFixGluedLatex() {
         return;
       }
       if ((node.type === 'math' || node.type === 'inlineMath') && typeof node.value === 'string') {
-        node.value = normalizeGluedLatex(node.value);
+        syncRemarkMathNodeValue(node, normalizeGluedLatex(node.value));
       }
       const children = node.children;
       if (Array.isArray(children)) {
@@ -1618,6 +1620,96 @@ export function remarkSuperscriptPlugin() {
   };
 }
 
+function measureLeadingIndent(line: string): { width: number; raw: string } {
+  let width = 0;
+  let idx = 0;
+  while (idx < line.length) {
+    const ch = line[idx];
+    if (ch === ' ') {
+      width += 1;
+      idx += 1;
+    } else if (ch === '\t') {
+      width += 4 - (width % 4);
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return { width, raw: line.slice(0, idx) };
+}
+
+function stripLeadingIndentByWidth(value: string, targetWidth: number): string {
+  if (targetWidth <= 0) {
+    return value;
+  }
+  let col = 0;
+  let idx = 0;
+  while (idx < value.length && col < targetWidth) {
+    const ch = value[idx];
+    if (ch === ' ') {
+      col += 1;
+      idx += 1;
+    } else if (ch === '\t') {
+      const nextCol = col + (4 - (col % 4));
+      if (nextCol > targetWidth) {
+        return ' '.repeat(nextCol - targetWidth) + value.slice(idx + 1);
+      }
+      col = nextCol;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return value.slice(idx);
+}
+
+function isThematicBreakLine(trimmed: string): boolean {
+  return /^([-*_])(?:[ \t]*\1){2,}[ \t]*$/.test(trimmed);
+}
+
+function isNonParagraphBlockLine(trimmed: string): boolean {
+  return (
+    /^#{1,6}(?:[ \t]|$)/.test(trimmed) ||
+    isThematicBreakLine(trimmed) ||
+    trimmed.startsWith('>')
+  );
+}
+
+function parseListMarkerContentIndent(
+  line: string,
+  lineIndent: number,
+): { contentIndent: number; hasContent: boolean; isNonParagraphStart: boolean } | null {
+  const rest = line.replace(/^[ \t]*/, '');
+  if (isThematicBreakLine(rest)) {
+    return null;
+  }
+  const match = rest.match(/^([-*+]|\d{1,9}[.)])([ \t]*)(.*)$/);
+  if (!match) {
+    return null;
+  }
+  const marker = match[1];
+  const afterMarkerSpaces = match[2];
+  const content = match[3];
+  if (afterMarkerSpaces.length === 0 && content.length > 0) {
+    return null;
+  }
+  const afterMarkerCol = lineIndent + marker.length;
+  let spaceWidth = 0;
+  let col = afterMarkerCol;
+  for (const ch of afterMarkerSpaces) {
+    const delta = ch === '\t' ? 4 - (col % 4) : 1;
+    spaceWidth += delta;
+    col += delta;
+  }
+  const trimmedContent = content.trim();
+  const effectiveGap = !trimmedContent || spaceWidth >= 5 ? 1 : Math.max(1, spaceWidth);
+  return {
+    contentIndent: afterMarkerCol + effectiveGap,
+    hasContent: trimmedContent.length > 0,
+    isNonParagraphStart: trimmedContent.length > 0 && isNonParagraphBlockLine(trimmedContent),
+  };
+}
+
 export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuristics?: boolean }) {
   if (!markdown.trim()) {
     return markdown;
@@ -1635,7 +1727,20 @@ export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuri
   let insideOtherFence = false;
   let fenceCharacter = '`';
   let fenceLength = 3;
+  let otherFenceIndent = 0;
+  let mathFenceIndent = 0;
   let mathPrefix = '';
+  let mathBodyPrefix = '';
+  const listIndentStack: number[] = [];
+  let inParagraph = false;
+
+  const pushDisplayFormulaBlock = (expression: string, openPrefix: string, bodyPrefix: string) => {
+    output.push(openPrefix + '$$');
+    for (const exprLine of expression.split('\n')) {
+      output.push(exprLine.trim() ? bodyPrefix + exprLine : '');
+    }
+    output.push(bodyPrefix + '$$');
+  };
 
   const flushMathFence = () => {
     if (mathFenceBuffer === null) {
@@ -1649,26 +1754,36 @@ export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuri
     const expression = normalizeRawLatexExpression(rawExpression);
 
     if (expression) {
-      output.push(mathPrefix + '$$');
-      output.push(expression);
-      output.push(mathPrefix.replace(/[-*+] /g, '  ') + '$$');
+      pushDisplayFormulaBlock(expression, mathPrefix, mathBodyPrefix);
     }
 
     mathFenceBuffer = null;
     mathFenceCloser = null;
+    mathFenceIndent = 0;
     mathPrefix = '';
+    mathBodyPrefix = '';
   };
 
   for (const line of lines) {
     const rawTrimmed = line.trim();
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    const closesFence = fenceMatch && fenceMatch[1][0] === fenceCharacter && fenceMatch[1].length >= fenceLength && !fenceMatch[2].trim();
+    const { width: lineIndent, raw: rawLeadingIndent } = measureLeadingIndent(line);
+    const rawFenceMatch = line.match(/^([ \t]*)(`{3,}|~{3,})(.*)$/);
+    const isMatchingClosingFence = (baseIndent: number) =>
+      Boolean(
+        rawFenceMatch &&
+        lineIndent <= baseIndent + 3 &&
+        rawFenceMatch[2][0] === fenceCharacter &&
+        rawFenceMatch[2].length >= fenceLength &&
+        !rawFenceMatch[3].trim(),
+      );
 
     if (insideOtherFence) {
       output.push(line);
 
-      if (closesFence) {
+      if (isMatchingClosingFence(otherFenceIndent)) {
         insideOtherFence = false;
+        otherFenceIndent = 0;
+        inParagraph = false;
       }
 
       continue;
@@ -1678,47 +1793,100 @@ export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuri
       const isClosingFence =
         mathFenceCloser === '$$'
           ? /^(?:>\s*)?\$\$/.test(rawTrimmed)
-          : closesFence;
+          : isMatchingClosingFence(mathFenceIndent);
       if (isClosingFence) {
         const dollarFence = mathFenceCloser === '$$';
+        const tailPrefix = mathBodyPrefix;
         flushMathFence();
+        inParagraph = false;
         if (dollarFence) {
           const tail = rawTrimmed.replace(/^(?:>\s*)?\$\$/, '').trim();
-          if (tail) output.push(wrapInlineLatexSegments(tail));
+          if (tail) {
+            output.push(tailPrefix + wrapInlineLatexSegments(tail));
+            inParagraph = true;
+          }
         }
       } else {
-        mathFenceBuffer.push(removeMineruFormulaImageNoise(mathPrefix.includes('>') ? line.replace(/^\s*> ?/, '') : line));
+        const strippedLine = mathPrefix.includes('>')
+          ? line.replace(/^\s*> ?/, '')
+          : stripLeadingIndentByWidth(line, measureLeadingIndent(mathBodyPrefix).width);
+        mathFenceBuffer.push(removeMineruFormulaImageNoise(strippedLine));
       }
 
       continue;
     }
 
-    if (/^(?: {4}|\t)/.test(line)) { output.push(line); continue; }
+    // 空行不立即清空列表缩进栈，留给下一非空行的缩进决定是否仍在列表内
+    if (!rawTrimmed) {
+      inParagraph = false;
+      output.push(line);
+      continue;
+    }
+
+    while (listIndentStack.length > 0 && listIndentStack[listIndentStack.length - 1] > lineIndent) {
+      listIndentStack.pop();
+    }
+    const activeListIndent = listIndentStack.length > 0 ? listIndentStack[listIndentStack.length - 1] : 0;
+    const relativeIndent = lineIndent - activeListIndent;
+
+    // 仅在真正属于缩进代码块（相对当前活动列表正文缩进 >= 4 且非紧随无空行段落续行）时跳过
+    if (relativeIndent >= 4 && !inParagraph) {
+      output.push(line);
+      continue;
+    }
+
+    const fenceMatch =
+      rawFenceMatch &&
+      relativeIndent <= 3 &&
+      !(rawFenceMatch[2][0] === '`' && rawFenceMatch[3].includes('`'))
+        ? rawFenceMatch
+        : null;
 
     if (fenceMatch) {
-      fenceCharacter = fenceMatch[1][0];
-      fenceLength = fenceMatch[1].length;
+      fenceCharacter = fenceMatch[2][0];
+      fenceLength = fenceMatch[2].length;
     }
-    if (fenceMatch && /^(?:latex|tex|math|katex)\s*$/i.test(fenceMatch[2].trim())) {
+    if (fenceMatch && /^(?:latex|tex|math|katex)\s*$/i.test(fenceMatch[3].trim())) {
       mathFenceBuffer = [];
       mathFenceCloser = '```';
+      mathFenceIndent = lineIndent;
+      mathPrefix = rawLeadingIndent;
+      mathBodyPrefix = rawLeadingIndent;
+      inParagraph = false;
       continue;
     }
 
     if (fenceMatch) {
       insideOtherFence = true;
+      otherFenceIndent = lineIndent;
+      inParagraph = false;
       output.push(line);
       continue;
     }
 
-    const cleanedLine = removeMineruFormulaImageNoise(normalizeSeparatedDollarLine(line.replace(/^\${3,}(.*?)\${3,}$/, (_m, inner: string) => '$$' + inner + '$$')));
+    const listItem = relativeIndent <= 3 ? parseListMarkerContentIndent(line, lineIndent) : null;
+    if (listItem) {
+      listIndentStack.push(listItem.contentIndent);
+    }
+    const nextInParagraph = listItem
+      ? listItem.hasContent && !listItem.isNonParagraphStart
+      : !isNonParagraphBlockLine(rawTrimmed);
+
+    const cleanedLine = removeMineruFormulaImageNoise(
+      normalizeSeparatedDollarLine(
+        line.replace(/^([ \t]*)\${3,}(.*?)\${3,}$/, (_m, indent: string, inner: string) => `${indent}$$${inner}$$`),
+      ),
+    );
     const trimmed = cleanedLine.trim();
+    const blockIndent = relativeIndent <= 3 ? rawLeadingIndent : ' '.repeat(activeListIndent);
 
     const prefixedDisplay = cleanedLine.match(/^([ \t]*(?:[-*+] |>[ \t]*))\$\$(.*)$/);
     if (prefixedDisplay && !prefixedDisplay[2].includes('$$')) {
       mathPrefix = prefixedDisplay[1];
+      mathBodyPrefix = mathPrefix.replace(/[-*+] /g, '  ');
       mathFenceBuffer = prefixedDisplay[2].trim() ? [prefixedDisplay[2]] : [];
       mathFenceCloser = '$$';
+      inParagraph = false;
       continue;
     }
 
@@ -1730,7 +1898,11 @@ export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuri
         normalizedLine += cleanedLine.slice(cursor, start) + (segment.startsWith('$$') ? '$$' + normalizeRawLatexExpression(segment.slice(2, -2)) + '$$' : segment);
         cursor = end;
       }
-      if (cursor) { output.push(wrapInlineLatexSegments(normalizedLine + cleanedLine.slice(cursor))); continue; }
+      if (cursor) {
+        output.push(wrapInlineLatexSegments(normalizedLine + cleanedLine.slice(cursor)));
+        inParagraph = nextInParagraph;
+        continue;
+      }
     }
 
     if (trimmed.startsWith('$$')) {
@@ -1741,29 +1913,33 @@ export function normalizeMarkdownMath(markdown: string, options?: { skipOcrHeuri
         const expression = normalizeRawLatexExpression(restOfLine.slice(0, endIndex));
         const trailingAfterClose = restOfLine.slice(endIndex + 2);
         if (expression) {
-          output.push('$$');
-          output.push(expression);
-          output.push('$$');
+          pushDisplayFormulaBlock(expression, blockIndent, blockIndent);
         }
         if (trailingAfterClose.trim()) {
-          output.push(wrapInlineLatexSegments(trailingAfterClose.trim()));
+          output.push(blockIndent + wrapInlineLatexSegments(trailingAfterClose.trim()));
+          inParagraph = true;
+        } else {
+          inParagraph = false;
         }
         continue;
       }
 
+      mathPrefix = blockIndent;
+      mathBodyPrefix = blockIndent;
       mathFenceBuffer = restOfLine.trim() ? [restOfLine] : [];
       mathFenceCloser = '$$';
+      inParagraph = false;
       continue;
     }
 
     if (looksLikeStandaloneFormulaLine(trimmed)) {
-      output.push('$$');
-      output.push(normalizeLatexExpression(trimmed));
-      output.push('$$');
+      pushDisplayFormulaBlock(normalizeLatexExpression(trimmed), blockIndent, blockIndent);
+      inParagraph = false;
       continue;
     }
 
     output.push(wrapInlineLatexSegments(cleanedLine));
+    inParagraph = nextInParagraph;
   }
 
   flushMathFence();

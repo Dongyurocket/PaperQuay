@@ -643,6 +643,13 @@ export interface QaQuickPromptTemplate {
   builtin?: boolean;
 }
 
+export interface QaResearchSkillStarterPrompt {
+  label: string;
+  labelEn?: string;
+  prompt: string;
+  promptEn?: string;
+}
+
 export interface QaResearchSkill {
   id: string;
   command: string;
@@ -650,6 +657,13 @@ export interface QaResearchSkill {
   label: string;
   labelEn: string;
   summary?: string;
+  summaryEn?: string;
+  inputPolicy?: 'optional' | 'required';
+  inputPlaceholder?: string;
+  inputPlaceholderEn?: string;
+  defaultPrompt?: string;
+  defaultPromptEn?: string;
+  starterPrompts?: QaResearchSkillStarterPrompt[];
   version: string;
   allowedScopes: Array<'current' | 'selected' | 'library'>;
   recommendedRetrievalMode: 'single' | 'adaptive';

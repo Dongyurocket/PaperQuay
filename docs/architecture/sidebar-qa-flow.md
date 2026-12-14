@@ -1,6 +1,6 @@
 # 侧边栏问答：检索与回答流程
 
-> 核对基线：`0.6.9`，2026-12-14。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9 工具自适应多轮检索、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
+> 核对基线：`0.6.9`，2026-12-15。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9 工具自适应多轮检索、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
 >
 > 主要入口：`src/features/reader/AssistantSidebar.tsx` → `src/features/reader/assistantSidebarChat.tsx`（拆分至 `src/features/reader/chat/*.tsx`）→ `src/features/reader/hooks/useReaderQa.ts`（拆分至 `useQaSessions.ts`、`useQaCitations.ts`、`useQaStreaming.ts`、`qaHookHelpers.ts`；会话持久化经 `src/services/qaSessions.ts` → `electron/backend/qaSessionStore.cjs`）。检索与上下文装配在 `src/services/localRag.ts`、`src/features/reader/readerRag.ts`、`src/services/qaQueryRewrite.ts`、`electron/backend/rag/retrieval.cjs`；回答、多轮循环与多篇 Map-Reduce 在主进程 `electron/backend/aiCommands.cjs`、`electron/backend/qaAgenticLoop.cjs`、`electron/backend/qaRetrievalToolbox.cjs`、`electron/backend/prompts/qaPrompt.cjs` 与 `electron/backend/openAiTransport.cjs` / `sseStreamParser.cjs`。
 
@@ -363,12 +363,16 @@ v0.6.3–v0.6.4 关键运行机制：
   3. `unanchoredQuantCount`：在严格模式（`paper-card` / `forensic-audit` / `mece-synthesis`）下，含数值/强断言词汇却没有任何已注册 `[S*]` 锚点的非标题段落数。
   4. `singleRoundFallback`：模式推荐 `adaptive` 但实际以 `single` 执行（或降级回退单轮）的覆盖受限提醒。
 
-#### 12.4 窄栏 UI 入口与持久化 / MCP 互通
+#### 12.4 窄栏 / 宽栏 UI 引导、一键直跑与持久化 / MCP 互通
 
-- **窄栏 UI 入口**（`QaComposerBar.tsx`、`QaResearchModeBar.tsx`）：
-  - 输入 `/` 弹出两区补全菜单：**科研模式**（内置 6 个 + 已校验自定义技能，支持命令与中英文名过滤、上下键与 Enter/Tab 激活）与**快捷模板**。
-  - 窄栏/超窄栏紧凑模式下的 `+` 更多操作溢出菜单内置可折叠 `<details>`「科研模式」入口。
-  - 激活模式后输入框上方渲染 `QaResearchModeBar` 状态条：展示当前模式胶囊、退出按钮、范围不兼容时的一键切换按钮，以及 `/audit` 与 `/polish` 在非本地云端端点（`isCloudQaEndpoint` 排除 `localhost` / `127.x` / `::1`）下的一次性可关闭保密提醒。
+- **输入分层与空输入直跑**（`qaResearchSkills.cjs`、`QaComposerBar.tsx`、`useQaStreaming.ts`）：
+  - 所有内置及自定义技能通过可选声明字段 `inputPolicy`（`'optional' | 'required'`，默认 `'optional'`）、`summary` / `summaryEn`、`inputPlaceholder` / `inputPlaceholderEn`、`defaultPrompt` / `defaultPromptEn` 与 `starterPrompts`（最多 4 条）提供引导，不占用 `promptDelta` 预算，也不影响普通问答提示词。
+  - `/xray`、`/card`、`/audit`、`/synthesize` 属于 `optional` 模式：激活且范围/选定文献就绪时放行空输入直接发送，后端以各模式面向论文结构的 `defaultPrompt` 作为用户消息与 Round-0 检索锚点（避免无语义模板句拖累初检质量）；`/idea`、`/polish` 属于 `required` 模式，保持非空门控并在空发时给出清晰提示。
+- **全宽度发现入口与引导条**（`assistantSidebarChat.tsx`、`QaComposerBar.tsx`、`QaResearchModeBar.tsx`）：
+  - 空会话欢迎页主区直接提供科研模式卡片入口（带用途说明与输入类型徽标），旧快捷模板保留在次级轻量胶囊行。
+  - 输入 `/` 弹出两区补全菜单：**科研模式**（展示命令、名称、输入类型徽标与一句话说明，支持按 `summary` 关键词过滤、上下键与 Enter/Tab 激活）与**快捷模板**。
+  - 窄栏/超窄栏（`≤ 540px`）复用 `+` 更多操作溢出菜单内的 `<details>`「科研模式」入口；宽栏/独立浮窗（`> 540px`）在工具条提供独立的「科研模式」弹出按钮，同时保持 `360 / 408 / 540px` 主操作行控件密度不变。
+  - 激活模式后输入框上方渲染 `QaResearchModeBar` 状态条：展示模式胶囊、输入提示与一句话说明、范围不兼容一键切换、`selected` 0 篇提示、推荐多轮但当前单轮时的「当前为单轮 · 切至多轮」一键按钮、退出按钮、输入框为空时显示的 2 个可点选示例/骨架芯片（点选填入输入框并自动选中首个 `【...】` 占位文本），以及 `/audit` 与 `/polish` 在云端端点（`isCloudQaEndpoint` 排除 `localhost` / `127.x` / `::1`）下的一次性可关闭保密提醒。
 - **SQLite / MCP 双向持久化与笔记映射**：
   - `qa_messages.skill_meta_json` 存储 `{ researchSkill, locatorState, evidenceAudit }`（`electron/backend/qaSessionStore.cjs`），重启或跨标签页打开完整保留审计胶囊与模式标签。
   - 外部 Agent 调用 MCP `get_qa_session`（`electron/mcp/domains/qaSessions.cjs`）时同步解析返回 `researchSkill`、`locatorState` 与 `evidenceAudit`，可直接承接侧边栏科研产出。
@@ -386,6 +390,6 @@ v0.6.3–v0.6.4 关键运行机制：
 
 用户可在阅读器设置（`src/features/reader/readerPreferencesContent.tsx`）管理 `settings.qaCustomResearchSkills`（纯声明式对象数组，最多 `MAX_CUSTOM_SKILLS = 20` 个），支持表单编辑与 JSON / YAML 双向导入导出（`parseCustomResearchSkillsImport` / `serializeCustomResearchSkillsExport`）。所有配置在前端编辑保存和主进程 `qaPrompt.cjs` 消费前均经 `validateCustomResearchSkill` / `validateCustomResearchSkillsList`（`src/shared/qaResearchSkills.cjs`）双重拦截：
 
-- **字段与体积防线**：`id` 须匹配 `/^[a-z][a-z0-9-]{1,31}$/`，`command` 须匹配 `/^\/[a-z][a-z0-9-]{1,23}$/`，`label` 1–24 字符，`summary` ≤ 160 字符，`promptDelta` 非空且 `≤ 450 tokens`，`allowedScopes` 至少含一个合法范围；`noteExportPageKind` 限于 `paper-card` / `synthesis` / `concept` / `qa`。
+- **字段与体积防线**：`id` 须匹配 `/^[a-z][a-z0-9-]{1,31}$/`，`command` 须匹配 `/^\/[a-z][a-z0-9-]{1,23}$/`，`label` 1–24 字符，`summary` / `summaryEn` ≤ 160 字符，`promptDelta` 非空且 `≤ 450 tokens`，`allowedScopes` 至少含一个合法范围；`noteExportPageKind` 限于 `paper-card` / `synthesis` / `concept` / `qa`；可选交互引导字段 `inputPolicy` 限于 `optional` / `required`、`inputPlaceholder` ≤ 240 字符、`defaultPrompt` ≤ 300 字符、`starterPrompts` 最多 4 条。
 - **命令与 ID 冲突防线**：禁止覆盖 6 个内置科研命令（`BUILTIN_RESEARCH_COMMANDS`），禁止与现有自定义技能 ID/命令或 `qaQuickTemplates` 快捷模板命令冲突。
 - **脚本与路径安全防线**：拒绝越权键名（`FORBIDDEN_CUSTOM_KEYS`：`system`、`systemPrompt`、`l1`、`l1Rules`、`evidencePolicy`、`citationPolicy`、`override`/`overrides`、`priority`、`role`、`tools`、`allowUncited`、`disableEvidence`/`disableCitations`、`bypassEvidence`/`bypassL1`、`rawJavascript`、`script`、`exec`、`executable` 等），拒绝含 `<script`、`javascript:`、`eval(`、`new Function`、`require(`、`import(`、`child_process`、`file://` 的文本，并拒绝 Windows 盘符绝对路径、Unix 系统绝对路径（`/etc`、`/Users`、`/home`、`/var`、`/tmp`、`//`）与 `..` 路径穿越。

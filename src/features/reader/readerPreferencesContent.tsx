@@ -2629,6 +2629,32 @@ export function ReaderPreferencesContent({
                   </div>
                   <SettingsInput value={skill.summary ?? ''} placeholder={l('一句话用途说明（最多 160 字符）', 'One-line summary (max 160 chars)')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, summary: event.target.value } : item))} />
                   <SettingsTextarea rows={3} value={skill.promptDelta} placeholder={l('声明式方法论提示词（最多 450 tokens）', 'Declarative method prompt (max 450 tokens)')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, promptDelta: event.target.value } : item))} />
+                  <details className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+                    <summary className="cursor-pointer text-xs font-medium text-[var(--pq-text-muted)]">
+                      {l('交互与引导设置（可选）', 'Interaction & prompt guidance (optional)')}
+                    </summary>
+                    <div className="mt-2 space-y-2">
+                      <SettingsSelect
+                        aria-label={l('输入策略', 'Input policy')}
+                        value={skill.inputPolicy ?? 'optional'}
+                        onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, inputPolicy: event.target.value === 'required' ? 'required' : 'optional' } : item))}
+                      >
+                        <option value="optional">{l('可直接运行（输入可选）', 'Ready to run (input optional)')}</option>
+                        <option value="required">{l('需用户输入素材', 'User input required')}</option>
+                      </SettingsSelect>
+                      <SettingsInput
+                        value={skill.inputPlaceholder ?? ''}
+                        placeholder={l('输入框占位提示语（最多 240 字符）', 'Input placeholder hint (max 240 chars)')}
+                        onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, inputPlaceholder: event.target.value } : item))}
+                      />
+                      <SettingsTextarea
+                        rows={2}
+                        value={skill.defaultPrompt ?? ''}
+                        placeholder={l('留空直接运行时的默认任务句（最多 300 字符）', 'Default prompt when running with empty input (max 300 chars)')}
+                        onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, defaultPrompt: event.target.value } : item))}
+                      />
+                    </div>
+                  </details>
                 </div>
               ))}
               {customSkillsValidation.errors.length > 0 ? (

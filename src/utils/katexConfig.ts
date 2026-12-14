@@ -685,11 +685,58 @@ export function renderAcademicKatex(
   }
 }
 
-type RemarkMathNode = {
+type RemarkMathHastNode = {
+  type?: string;
+  tagName?: string;
+  value?: unknown;
+  properties?: Record<string, unknown>;
+  children?: RemarkMathHastNode[];
+};
+
+export type RemarkMathNode = {
   type?: string;
   value?: unknown;
   children?: RemarkMathNode[];
+  data?: {
+    hName?: unknown;
+    hProperties?: unknown;
+    hChildren?: unknown;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
 };
+
+function syncHastMathChildren(children: RemarkMathHastNode[], nextValue: string): boolean {
+  for (const child of children) {
+    if (!child || typeof child !== 'object') {
+      continue;
+    }
+    if (child.type === 'element' && Array.isArray(child.children)) {
+      if (syncHastMathChildren(child.children, nextValue)) {
+        return true;
+      }
+      child.children = [{ type: 'text', value: nextValue }];
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 同步更新 `remark-math` AST 节点的 `value` 与 `data.hChildren`。
+ * `mdast-util-to-hast` 转换时优先读取 `data.hChildren` 并忽略 `node.value`，
+ * 所有改写 `math` / `inlineMath` 节点的 remark 插件都需经由本函数同步两端。
+ */
+export function syncRemarkMathNodeValue(node: RemarkMathNode, nextValue: string): void {
+  node.value = nextValue;
+  const data = node.data;
+  if (!data || !Array.isArray(data.hChildren)) {
+    return;
+  }
+  if (!syncHastMathChildren(data.hChildren as RemarkMathHastNode[], nextValue)) {
+    data.hChildren = [{ type: 'text', value: nextValue }];
+  }
+}
 
 /**
  * remark 插件：在 rehype-katex 之前对所有 math / inlineMath 节点执行统一预处理。
@@ -701,9 +748,10 @@ export function remarkPreprocessKatex() {
         return;
       }
       if ((node.type === 'math' || node.type === 'inlineMath') && typeof node.value === 'string') {
-        node.value = preprocessLatexForKatex(node.value, {
+        const nextValue = preprocessLatexForKatex(node.value, {
           displayMode: node.type === 'math',
         });
+        syncRemarkMathNodeValue(node, nextValue);
       }
       if (Array.isArray(node.children)) {
         for (const child of node.children) {

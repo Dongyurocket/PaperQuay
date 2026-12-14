@@ -1,14 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { JSDOM } from 'jsdom';
 import katex from 'katex';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import ReactMarkdown from 'react-markdown';
+import rehypeKatex from 'rehype-katex';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 
 import {
   ACADEMIC_KATEX_MACROS,
   createAcademicKatexOptions,
+  createRehypeKatexOptions,
   preprocessLatexForKatex,
   remarkPreprocessKatex,
   renderAcademicKatex,
+  syncRemarkMathNodeValue,
 } from '../src/utils/katexConfig.ts';
+import {
+  normalizeMarkdownMath,
+  remarkFixGluedLatex,
+} from '../src/utils/markdown.ts';
 
 test('ACADEMIC_KATEX_MACROS renders common academic LaTeX macros cleanly without error', () => {
   const cases = [
@@ -199,19 +212,177 @@ test('createAcademicKatexOptions clones macros so \\def in one formula does not 
   assert.equal(second.degraded, true, 'temporary \\gdef from earlier render must not pollute shared macros');
 });
 
-test('remarkPreprocessKatex preprocesses math and inlineMath AST nodes', () => {
+test('remarkPreprocessKatex preprocesses math and inlineMath AST nodes and syncs data.hChildren', () => {
   const tree = {
     type: 'root',
     children: [
-      { type: 'math', value: String.raw`\begin{eqnarray} a & = & b \end{eqnarray}` },
-      { type: 'inlineMath', value: String.raw`{\rm Re} \tag{2}` },
+      {
+        type: 'math',
+        value: String.raw`\begin{eqnarray} a & = & b \end{eqnarray}`,
+        data: {
+          hName: 'pre',
+          hChildren: [
+            {
+              type: 'element',
+              tagName: 'code',
+              properties: { className: ['language-math', 'math-display'] },
+              children: [{ type: 'text', value: String.raw`\begin{eqnarray} a & = & b \end{eqnarray}` }],
+            },
+          ],
+        },
+      },
+      {
+        type: 'inlineMath',
+        value: String.raw`{\rm Re} \tag{2}`,
+        data: {
+          hName: 'code',
+          hProperties: { className: ['language-math', 'math-inline'] },
+          hChildren: [{ type: 'text', value: String.raw`{\rm Re} \tag{2}` }],
+        },
+      },
+      { type: 'inlineMath', value: String.raw`x = 1 \tag{3}` },
       { type: 'code', value: String.raw`\begin{eqnarray} untouched \end{eqnarray}` },
     ],
   };
 
   remarkPreprocessKatex()(tree);
   assert.ok(tree.children[0].value.includes('\\begin{aligned}'));
+  const mathCodeChild = (tree.children[0] as any).data.hChildren[0];
+  assert.equal(mathCodeChild.tagName, 'code');
+  assert.deepEqual(mathCodeChild.properties.className, ['language-math', 'math-display']);
+  assert.equal(mathCodeChild.children[0].value, tree.children[0].value);
+
   assert.equal(tree.children[1].value.includes('\\mathrm{Re}'), true);
   assert.equal(tree.children[1].value.includes('\\tag'), false);
-  assert.ok(tree.children[2].value.includes('\\begin{eqnarray}'));
+  assert.equal((tree.children[1] as any).data.hChildren[0].value, tree.children[1].value);
+
+  // 无 data.hChildren 的手写 mock 节点仅同步 value，不伪造 data
+  assert.equal(tree.children[2].value.includes('\\tag'), false);
+  assert.equal('data' in tree.children[2], false);
+
+  assert.ok(tree.children[3].value.includes('\\begin{eqnarray}'));
+
+  // 直接验证 syncRemarkMathNodeValue 兼容直接文本节点的 math mock
+  const directTextMath = {
+    type: 'math',
+    value: 'old',
+    data: { hChildren: [{ type: 'text', value: 'old' }] },
+  };
+  syncRemarkMathNodeValue(directTextMath, 'new');
+  assert.equal(directTextMath.value, 'new');
+  assert.deepEqual(directTextMath.data.hChildren, [{ type: 'text', value: 'new' }]);
+});
+
+function renderProductionMarkdown(markdown: string): { html: string; document: Document } {
+  const normalized = normalizeMarkdownMath(markdown);
+  const html = renderToStaticMarkup(
+    React.createElement(
+      ReactMarkdown,
+      {
+        remarkPlugins: [
+          [remarkGfm, { singleTilde: false }],
+          remarkMath,
+          remarkFixGluedLatex,
+          remarkPreprocessKatex,
+        ],
+        rehypePlugins: [[rehypeKatex, createRehypeKatexOptions()]],
+      },
+      normalized,
+    ),
+  );
+  const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`);
+  return { html, document: dom.window.document };
+}
+
+test('real ReactMarkdown + remark-math + rehype-katex renders nested list 5-space $$...\\tag{1}$$ as display math inside nested <li>', () => {
+  const markdown = [
+    '1. 单旋翼的噪声分量',
+    '   - 宽频噪声：用 Gill–Lee 半经验模型，其 1/3 倍频程声压级为 [8]',
+    String.raw`     $$\mathrm{SPL}_{1/3}=\frac{f_1\Delta^{0.6}}{(\Delta+f_2)^{f_3}+(C_T\Delta)^{f_4}}\tag{1}$$`,
+    '     其中 $f_1, f_2$ 为经验系数。',
+  ].join('\n');
+
+  const { html, document } = renderProductionMarkdown(markdown);
+  assert.equal(document.querySelectorAll('.katex-error').length, 0, `unexpected katex-error:\n${html}`);
+  assert.equal(html.includes('katex-error'), false, `unexpected katex-error markup:\n${html}`);
+
+  const topLists = document.querySelectorAll('body > ol');
+  assert.equal(topLists.length, 1, `expected single top-level <ol>, got:\n${html}`);
+  const nestedItems = topLists[0].querySelectorAll(':scope > li > ul > li');
+  assert.equal(nestedItems.length, 1, `expected single nested <li>, got:\n${html}`);
+
+  const nestedLi = nestedItems[0];
+  const displayBlocks = nestedLi.querySelectorAll('.katex-display');
+  assert.equal(displayBlocks.length, 1, `display equation must stay inside nested <li>:\n${html}`);
+  assert.ok(nestedLi.textContent?.includes('(1)'), `expected equation tag (1) inside nested <li>:\n${nestedLi.textContent}`);
+  assert.ok(nestedLi.textContent?.includes('为经验系数'), `continuation paragraph must stay inside nested <li>:\n${nestedLi.textContent}`);
+});
+
+test('real ReactMarkdown pipeline preserves 2-space and 3-space list-indented $$...\\tag{1}$$ inside <li> without splitting lists', () => {
+  const unorderedList = [
+    '- 第一项说明',
+    String.raw`  $$E = mc^2\tag{1}$$`,
+    '  后续解释',
+    '- 第二项说明',
+  ].join('\n');
+
+  const unordered = renderProductionMarkdown(unorderedList);
+  assert.equal(unordered.document.querySelectorAll('.katex-error').length, 0, unordered.html);
+  assert.equal(unordered.document.querySelectorAll('body > ul').length, 1, `unordered list was split:\n${unordered.html}`);
+  const ulItems = unordered.document.querySelectorAll('body > ul > li');
+  assert.equal(ulItems.length, 2);
+  assert.equal(ulItems[0].querySelectorAll('.katex-display').length, 1, unordered.html);
+  assert.ok(ulItems[0].textContent?.includes('(1)'));
+  assert.ok(ulItems[0].textContent?.includes('后续解释'));
+
+  const orderedList = [
+    '1. 第一步推导',
+    String.raw`   $$a^2 + b^2 = c^2\tag{2}$$`,
+    '   推导续行',
+    '2. 第二步结论',
+  ].join('\n');
+
+  const ordered = renderProductionMarkdown(orderedList);
+  assert.equal(ordered.document.querySelectorAll('.katex-error').length, 0, ordered.html);
+  assert.equal(ordered.document.querySelectorAll('body > ol').length, 1, `ordered list was split:\n${ordered.html}`);
+  const olItems = ordered.document.querySelectorAll('body > ol > li');
+  assert.equal(olItems.length, 2);
+  assert.equal(olItems[0].querySelectorAll('.katex-display').length, 1, ordered.html);
+  assert.ok(olItems[0].textContent?.includes('(2)'));
+  assert.ok(olItems[0].textContent?.includes('推导续行'));
+});
+
+test('real ReactMarkdown pipeline safely downgrades inline $...\\tag{1}$ and same-line prose $$...\\tag{1}$$ without katex-error', () => {
+  const markdown = [
+    '正文同行块定界符 $$E = mc^2\\tag{1}$$ 与行内公式 $a + b = c\\tag{2}$ 以及旧字体 ${\\rm Re} + {\\bf v}$ 均应正常渲染。',
+    '',
+    '$$',
+    String.raw`\begin{eqnarray} x & = & y + 1 \end{eqnarray}`,
+    '$$',
+  ].join('\n');
+
+  const { html, document } = renderProductionMarkdown(markdown);
+  assert.equal(document.querySelectorAll('.katex-error').length, 0, `unexpected katex-error:\n${html}`);
+  assert.equal(html.includes('katex-error'), false, html);
+  assert.ok(document.querySelectorAll('.katex').length >= 4, html);
+  assert.equal(document.querySelectorAll('.katex-display').length, 1, html);
+  const paragraphText = document.querySelector('p')?.textContent ?? '';
+  assert.ok(paragraphText.includes('(1)'), `expected downgraded tag (1) in paragraph: ${paragraphText}`);
+  assert.ok(paragraphText.includes('(2)'), `expected downgraded tag (2) in paragraph: ${paragraphText}`);
+});
+
+test('real ReactMarkdown pipeline keeps top-level and list-level indented code blocks as <pre><code>', () => {
+  const topLevelCode = '普通段落。\n\n    $$x = 1$$';
+  const top = renderProductionMarkdown(topLevelCode);
+  assert.equal(top.document.querySelectorAll('.katex').length, 0, top.html);
+  const topCode = top.document.querySelector('pre > code');
+  assert.ok(topCode, `expected <pre><code> for top-level 4-space block:\n${top.html}`);
+  assert.equal(topCode.textContent?.trim(), '$$x = 1$$');
+
+  const listCode = '- 代码示例：\n\n      $$x = 1$$';
+  const insideList = renderProductionMarkdown(listCode);
+  assert.equal(insideList.document.querySelectorAll('.katex').length, 0, insideList.html);
+  const listCodeEl = insideList.document.querySelector('ul > li > pre > code');
+  assert.ok(listCodeEl, `expected <pre><code> inside <li> for 6-space indented block:\n${insideList.html}`);
+  assert.equal(listCodeEl.textContent?.trim(), '$$x = 1$$');
 });

@@ -532,3 +532,69 @@ test('2026-12-07 optimization: preserves valid control spaces, trailing \\ }, de
   assert.equal(normalizeMarkdownMath(once), once);
   assert.ok(once.includes('Figure 2a,'), once);
 });
+
+test('normalizeMarkdownMath preserves list indentation, expands nested list $$ blocks idempotently, and keeps indented code blocks intact', () => {
+  const nestedSingleLine = [
+    '1. 单旋翼的噪声分量',
+    '   - 宽频噪声：用 Gill–Lee 半经验模型，其 1/3 倍频程声压级为 [8]',
+    String.raw`     $$\mathrm{SPL}_{1/3}=\frac{f_1\Delta^{0.6}}{(\Delta+f_2)^{f_3}+(C_T\Delta)^{f_4}}\tag{1}$$`,
+    '     其中 $f_1, f_2$ 为系数',
+  ].join('\n');
+
+  const expectedNested = [
+    '1. 单旋翼的噪声分量',
+    '   - 宽频噪声：用 Gill–Lee 半经验模型，其 1/3 倍频程声压级为 [8]',
+    '     $$',
+    String.raw`     \mathrm{SPL}_{1/3}=\frac{f_1\Delta^{0.6}}{(\Delta+f_2)^{f_3}+(C_T\Delta)^{f_4}}\tag{1}`,
+    '     $$',
+    '     其中 $f_1, f_2$ 为系数',
+  ].join('\n');
+
+  const onceNested = normalizeMarkdownMath(nestedSingleLine);
+  assert.equal(onceNested, expectedNested);
+  assert.equal(normalizeMarkdownMath(onceNested), onceNested, 'nested list single-line $$ normalization must be idempotent');
+
+  // 多行公式块在嵌套列表内保持缩进且幂等
+  const nestedMultiLine = [
+    '1. 外层',
+    '   - 内层推导',
+    '     $$',
+    String.raw`     \begin{aligned}`,
+    String.raw`     a &= 1 \\`,
+    String.raw`     b &= 2`,
+    String.raw`     \end{aligned}`,
+    '     $$',
+    '     后续说明',
+  ].join('\n');
+  const onceMulti = normalizeMarkdownMath(nestedMultiLine);
+  assert.equal(onceMulti, nestedMultiLine);
+  assert.equal(normalizeMarkdownMath(onceMulti), onceMulti, 'nested list multi-line $$ normalization must be idempotent');
+
+  // 2 空格、3 空格、10. 四空格与制表符嵌套列表均保留前导缩进且幂等
+  for (const sample of [
+    '- 第一项\n  $$x = 1\\tag{1}$$\n  续行',
+    '1. 第一项\n   $$x = 1\\tag{1}$$\n   续行',
+    '10. 第十项\n    $$x = 1\\tag{1}$$\n    续行',
+    '1. 外层\n\t- 内层\n\t  $$x = 1\\tag{1}$$\n\t  续行',
+  ]) {
+    const first = normalizeMarkdownMath(sample);
+    assert.ok(first.includes('$$\n'), `expected display fence expansion:\n${first}`);
+    assert.equal(normalizeMarkdownMath(first), first, `not idempotent:\n${first}`);
+  }
+
+  // 顶层空行后 4 空格缩进代码块与列表内 6 空格缩进代码块保持原样
+  const topCode = '普通段落。\n\n    $$x = 1$$';
+  assert.equal(normalizeMarkdownMath(topCode), topCode);
+  const listCode = '- 代码示例：\n\n      $$x = 1$$';
+  assert.equal(normalizeMarkdownMath(listCode), listCode);
+
+  // 嵌套列表内 5 空格围栏代码块不被误展开
+  const nestedFence = [
+    '1. 外层',
+    '   - 代码示例：',
+    '     ```python',
+    '     $$not_math$$',
+    '     ```',
+  ].join('\n');
+  assert.equal(normalizeMarkdownMath(nestedFence), nestedFence);
+});

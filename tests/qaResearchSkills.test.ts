@@ -36,6 +36,17 @@ test('six original declarative skills stay within 450 tokens and have complete c
   for (const skill of QA_RESEARCH_SKILLS) {
     assert.equal(skill.version, '1.0.0');
     assert.ok(skill.label && skill.labelEn && skill.allowedScopes.length && skill.noteExportPageKind);
+    assert.ok(skill.summary && skill.summaryEn, `${skill.id}: missing bilingual summary`);
+    assert.ok(['optional', 'required'].includes(skill.inputPolicy), `${skill.id}: invalid inputPolicy`);
+    assert.ok(skill.inputPlaceholder && skill.inputPlaceholderEn, `${skill.id}: missing placeholder`);
+    assert.equal(skill.starterPrompts?.length, 2, `${skill.id}: expected 2 starter prompts`);
+    for (const starter of skill.starterPrompts ?? []) {
+      assert.ok(starter.label && starter.labelEn && starter.prompt && starter.promptEn, `${skill.id}: incomplete starter`);
+    }
+    if (skill.inputPolicy === 'optional') {
+      assert.ok(skill.defaultPrompt && skill.defaultPromptEn, `${skill.id}: optional skill must define retrieval-friendly defaultPrompt`);
+      assert.doesNotMatch(skill.defaultPrompt, /^请执行/);
+    }
     assert.ok(['adaptive', 'single'].includes(skill.recommendedRetrievalMode));
     assert.ok(['page-grounded', 'structure-grounded'].includes(skill.minLocatorLevel));
     assert.ok(estimateTextTokens(skill.promptDelta) <= 450, `${skill.id}: ${estimateTextTokens(skill.promptDelta)}`);
@@ -47,6 +58,10 @@ test('six original declarative skills stay within 450 tokens and have complete c
     };
     walk(skill);
   }
+  assert.deepEqual(
+    QA_RESEARCH_SKILLS.filter((skill) => skill.inputPolicy === 'required').map((skill) => skill.id),
+    ['idea-stress', 'evidence-polish'],
+  );
   assert.equal(getQaResearchSkill('unknown'), null);
   assert.equal(getQaResearchSkill('paper-card')?.cardSchemaId, 'paper-card-v1');
 });
@@ -164,6 +179,32 @@ test('custom research skills enforce token, script, path, command, and L1 field 
     validCustomSkill,
     { ...validCustomSkill, id: 'custom-methods-2' },
   ]).ok, false);
+
+  assert.equal(validateCustomResearchSkill({ ...validCustomSkill, inputPolicy: 'auto' }).ok, false);
+  assert.equal(validateCustomResearchSkill({ ...validCustomSkill, inputPlaceholder: 'x'.repeat(241) }).ok, false);
+  assert.equal(validateCustomResearchSkill({ ...validCustomSkill, defaultPrompt: 'x'.repeat(301) }).ok, false);
+  assert.equal(validateCustomResearchSkill({
+    ...validCustomSkill,
+    starterPrompts: Array.from({ length: 5 }, (_, i) => ({ label: `L${i}`, prompt: `P${i}` })),
+  }).ok, false);
+  assert.equal(validateCustomResearchSkill({
+    ...validCustomSkill,
+    defaultPrompt: 'Read ../secret.txt',
+  }).ok, false);
+
+  const guidedCustom = {
+    ...validCustomSkill,
+    inputPolicy: 'required',
+    inputPlaceholder: '粘贴待核查的方法段落…',
+    defaultPrompt: '请核查方法段落中的实验控制与边界条件。',
+    starterPrompts: [{ label: '填入核查骨架', prompt: '请核查以下方法段落：【粘贴内容】' }],
+  };
+  const guidedJson = serializeCustomResearchSkillsExport([guidedCustom], 'json');
+  const guidedParsed = parseCustomResearchSkillsImport(guidedJson);
+  assert.equal(guidedParsed.ok, true);
+  assert.equal(guidedParsed.skills[0].inputPolicy, 'required');
+  assert.equal(guidedParsed.skills[0].inputPlaceholder, guidedCustom.inputPlaceholder);
+  assert.equal(guidedParsed.skills[0].starterPrompts?.length, 1);
 });
 
 test('custom research skills import and export round-trip through JSON and YAML', () => {

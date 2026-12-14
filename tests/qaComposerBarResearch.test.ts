@@ -123,6 +123,56 @@ test('message metadata distinguishes locator verification, semantic review, fall
   assert.equal(container.querySelector('[data-testid="qa-research-meta"]'), null);
 });
 
+test('optional modes allow empty quick-run with dynamic guidance; required modes keep empty send blocked until starter or text is entered', async () => {
+  const submitted: Array<string | undefined> = [];
+  measuredWidth = 408;
+  await render({ width: 408, showMessage: false, initialSkillId: 'paper-card', onSubmit: (value?: string) => submitted.push(value) });
+  const sendButton = button('发送') as HTMLButtonElement | null;
+  assert.ok(sendButton);
+  assert.equal(sendButton.disabled, false, 'optional mode should allow empty quick-run');
+  assert.match(container.querySelector('textarea')?.getAttribute('placeholder') ?? '', /可直接按 Enter 生成整篇 8 节论文卡/);
+  assert.equal(container.querySelectorAll('[data-testid="qa-research-starter"]').length, 2);
+  await key('Enter');
+  assert.deepEqual(submitted, ['']);
+
+  // Clicking a recommended-adaptive hint switches single -> adaptive.
+  assert.match(text(), /当前为单轮 · 切至多轮/);
+  await click(button('当前为单轮 · 切至多轮'));
+  assert.doesNotMatch(text(), /当前为单轮 · 切至多轮/);
+
+  // Required mode blocks empty submit, shows skeleton starter, and enables submit after clicking starter.
+  await render({ width: 408, showMessage: false, initialSkillId: 'idea-stress' });
+  const ideaSend = button('发送') as HTMLButtonElement | null;
+  assert.equal(ideaSend?.disabled, true, 'required mode should disable send while input is empty');
+  assert.match(container.querySelector('textarea')?.getAttribute('placeholder') ?? '', /写下你的研究想法/);
+  await click(container.querySelector('[data-testid="qa-research-starter"]'));
+  assert.match(container.querySelector('textarea')?.value ?? '', /我的研究想法\/假设是/);
+  assert.equal(container.querySelector('[data-testid="qa-research-starters"]'), null, 'starters hide once text is populated');
+  assert.equal((button('发送') as HTMLButtonElement | null)?.disabled, false);
+
+  // /synthesize with selected scope and 0 papers blocks empty submit and displays selection prompt.
+  await render({ width: 408, showMessage: false, initialSkillId: 'mece-synthesis', initialScope: 'selected', initialPaperIds: [] });
+  assert.equal((button('发送') as HTMLButtonElement | null)?.disabled, true);
+  assert.match(text(), /请先在下方选择至少 1 篇文献/);
+  await render({ width: 408, showMessage: false, initialSkillId: 'mece-synthesis', initialScope: 'selected', initialPaperIds: ['p1'] });
+  assert.equal((button('发送') as HTMLButtonElement | null)?.disabled, false);
+});
+
+test('wide composer exposes a visible research-mode selector button without typing slash', async () => {
+  measuredWidth = 720;
+  await render({ width: 720, showMessage: false });
+  const modeTrigger = button('科研模式');
+  assert.ok(modeTrigger, 'wide composer should expose a research mode button');
+  await click(modeTrigger);
+  const menu = container.querySelector('[role="menu"]');
+  assert.ok(menu);
+  assert.match(menu.textContent ?? '', /白板深度精读/);
+  assert.match(menu.textContent ?? '', /拆核心押注/);
+  await click(button('/audit'));
+  assert.equal(container.querySelector('[role="menu"]'), null);
+  assert.match(container.querySelector('[data-testid="qa-research-status"]')?.textContent ?? '', /法医级批判体检/);
+});
+
 test('research mode state remains independent across reader tabs', () => {
   useReaderQaStore.setState({ tabs: {} });
   useReaderQaStore.getState().setTabField('a', 'activeResearchSkillId', 'xray');

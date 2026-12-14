@@ -14,8 +14,14 @@ export { parseQaResearchSkillCommand, findQaResearchSkillBySlashCommand } from '
 export function filterQaResearchSkills(input: string, customSkills: QaResearchSkill[] = []) {
   const trimmed = input.trimStart().toLowerCase();
   if (!trimmed.startsWith('/') || /\s/.test(trimmed)) return [];
-  return [...QA_RESEARCH_SKILLS, ...customSkills].filter((skill) => skill.command.startsWith(trimmed) ||
-    skill.label.toLowerCase().includes(trimmed.slice(1)) || skill.labelEn.toLowerCase().includes(trimmed.slice(1)));
+  const keyword = trimmed.slice(1);
+  return [...QA_RESEARCH_SKILLS, ...customSkills].filter((skill) =>
+    skill.command.startsWith(trimmed) ||
+    skill.label.toLowerCase().includes(keyword) ||
+    skill.labelEn.toLowerCase().includes(keyword) ||
+    (skill.summary ?? '').toLowerCase().includes(keyword) ||
+    (skill.summaryEn ?? '').toLowerCase().includes(keyword),
+  );
 }
 
 export interface ParsedQaDirective {

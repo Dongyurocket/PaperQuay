@@ -26,6 +26,7 @@ import type {
   ModelReasoningEffort,
   QaModelPreset,
   QaQuickPromptTemplate,
+  QaResearchSkill,
   QaRetrievalMode,
   QaRetrievalStep,
   QaRetrievalTrace,
@@ -49,7 +50,9 @@ import {
 } from './chat/chatHelpers';
 import { ChatMessageRow } from './chat/ChatMessageRow';
 import { QaComposerBar } from './chat/QaComposerBar';
+import { QaEmptyResearchModeGrid } from './chat/QaResearchModeBar';
 import type { ReaderResearchModeControls } from './readerDetachedSidebar';
+import { QA_RESEARCH_SKILLS } from '../../shared/qaResearchSkills.cjs';
 
 export type { QaScopePaperOption };
 
@@ -571,28 +574,43 @@ export function ChatWorkspacePanel({
                 </h2>
                 <p className="mx-auto mt-2 max-w-sm text-sm leading-6 text-[var(--pq-text-muted)]">
                   {l(
-                    '可以直接提问、粘贴图片或拖入文件；输入 `/` 调用快捷模板，输入 `@page N` / `@refs` / `@notes` 注入定向上下文。',
-                    'Ask directly, paste images, or drop files. Type `/` for quick templates or `@page N` / `@refs` / `@notes` to pin context.',
+                    '可直接提问、粘贴图片或拖入文件；点选下方科研模式或输入 `/` 一键精读、体检与综述，输入 `@page N` / `@refs` / `@notes` 注入定向上下文。',
+                    'Ask directly, paste images, or drop files. Pick a research mode below or type `/` for structured reading, audits, and synthesis; use `@page N` / `@refs` / `@notes` to pin context.',
                   )}
                 </p>
 
+                <QaEmptyResearchModeGrid
+                  l={l}
+                  skills={[...(QA_RESEARCH_SKILLS as QaResearchSkill[]), ...qaCustomResearchSkills]}
+                  activeResearchSkillId={activeResearchSkillId}
+                  onSelectSkill={(skillId) => {
+                    onSelectResearchSkill?.(skillId);
+                    window.requestAnimationFrame(() => textareaRef.current?.focus());
+                  }}
+                />
+
                 {qaQuickTemplates.length > 0 ? (
-                  <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                    {qaQuickTemplates.slice(0, 6).map((tpl) => (
-                      <button
-                        key={tpl.id}
-                        type="button"
-                        onClick={() => {
-                          composerInput.setValue(tpl.command);
-                          window.requestAnimationFrame(() => textareaRef.current?.focus());
-                        }}
-                        title={tpl.prompt}
-                        className="rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
-                      >
-                        <span className="font-mono">{tpl.command}</span>
-                        <span className="ml-1">{tpl.label}</span>
-                      </button>
-                    ))}
+                  <div className="mt-4">
+                    <div className="mb-1.5 text-left text-[11px] font-medium text-[var(--pq-text-faint)]">
+                      {l('快捷模板', 'Quick templates')}
+                    </div>
+                    <div className="flex flex-wrap justify-start gap-1.5">
+                      {qaQuickTemplates.slice(0, 6).map((tpl) => (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          onClick={() => {
+                            composerInput.setValue(tpl.command);
+                            window.requestAnimationFrame(() => textareaRef.current?.focus());
+                          }}
+                          title={tpl.prompt}
+                          className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2.5 py-1 text-xs font-medium text-[var(--pq-text-muted)] transition hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-accent)]"
+                        >
+                          <span className="font-mono text-[var(--pq-accent)]">{tpl.command}</span>
+                          <span className="ml-1">{tpl.label}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 ) : null}
 

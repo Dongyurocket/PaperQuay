@@ -21,7 +21,6 @@ import {
   Plus,
   Quote,
   Square,
-  X,
 } from 'lucide-react';
 import { ReasoningEffortPicker } from '../../../components/ReasoningEffortPicker';
 import { isImeComposing, type useImeSafeTextareaValue } from '../../../hooks/useImeSafeTextareaValue';
@@ -37,10 +36,17 @@ import type {
   SelectedExcerpt,
 } from '../../../types/reader';
 import { cn } from '../../../utils/cn';
-import { formatFileSize } from '../../../utils/files';
 import { filterQaResearchSkills, filterQuickTemplates } from '../readerQaCommands';
 import { QA_RESEARCH_SKILLS, getQaResearchSkill } from '../../../shared/qaResearchSkills.cjs';
-import { QaResearchModeBar } from './QaResearchModeBar';
+import {
+  QaAtDirectiveMenu,
+  QaCompactResearchModeDetails,
+  QaComposerAttachmentsStrip,
+  QaResearchModeBar,
+  QaSlashCommandMenu,
+  QaWideResearchModeButton,
+  resolveQaComposerPlaceholder,
+} from './QaResearchModeBar';
 import {
   AT_DIRECTIVE_HINTS,
   CHAT_COMPOSER_COMPACT_WIDTH,
@@ -127,12 +133,18 @@ export function QaComposerBar({
 }: QaComposerBarProps) {
   const composerRef = useRef<HTMLDivElement | null>(null);
   const compactActionsMenuRef = useRef<HTMLDivElement | null>(null);
+  const wideResearchMenuRef = useRef<HTMLDivElement | null>(null);
   const [composerWidth, setComposerWidth] = useState(0);
   const [compactActionsOpen, setCompactActionsOpen] = useState(false);
+  const [wideResearchMenuOpen, setWideResearchMenuOpen] = useState(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
-  const activeSkill = getQaResearchSkill(activeResearchSkillId, qaCustomResearchSkills);
-  const matchingSkills = filterQaResearchSkills(composerInput.value, qaCustomResearchSkills);
+  const allResearchSkills = useMemo(
+    () => [...QA_RESEARCH_SKILLS, ...qaCustomResearchSkills] as QaResearchSkill[],
+    [qaCustomResearchSkills],
+  );
+  const activeSkill = getQaResearchSkill(activeResearchSkillId, qaCustomResearchSkills) as QaResearchSkill | null;
+  const matchingSkills = filterQaResearchSkills(composerInput.value, qaCustomResearchSkills) as QaResearchSkill[];
 
   const matchingQuickTemplates = useMemo(
     () => filterQuickTemplates(composerInput.value, qaQuickTemplates),
@@ -216,7 +228,37 @@ export function QaComposerBar({
     [onAddAttachments],
   );
 
-  const canSubmit = composerInput.value.trim().length > 0 && !selectedSessionRunning;
+  const handleSelectStarterPrompt = useCallback((prompt: string) => {
+    composerInput.setValue(prompt);
+    window.requestAnimationFrame(() => {
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      const placeholderMatch = prompt.match(/【[^】]+】|\[(?:describe|paste|what|Related Work)[^\]]+\]/);
+      if (placeholderMatch && placeholderMatch.index !== undefined) {
+        textarea.setSelectionRange(placeholderMatch.index, placeholderMatch.index + placeholderMatch[0].length);
+      } else {
+        textarea.setSelectionRange(prompt.length, prompt.length);
+      }
+    });
+  }, [composerInput, textareaRef]);
+
+  const effectiveScope: ReaderQaScopeMode = qaRagEnabled ? qaScopeMode : 'current';
+  const activeSkillScopeCompatible = !activeSkill || activeSkill.allowedScopes.includes(effectiveScope);
+  const selectedScopeNeedsPapers = effectiveScope === 'selected' && qaScopePaperIds.length === 0;
+  const activeSkillAllowsEmpty = Boolean(activeSkill && (activeSkill.inputPolicy ?? 'optional') === 'optional');
+  const canQuickRunActiveSkill = Boolean(
+    activeSkillAllowsEmpty && activeSkillScopeCompatible && !selectedScopeNeedsPapers,
+  );
+  const hasInputText = composerInput.value.trim().length > 0;
+  const canSubmit = !selectedSessionRunning && (hasInputText || canQuickRunActiveSkill);
+  const textareaPlaceholder = resolveQaComposerPlaceholder({
+    activeSkill,
+    activeSkillScopeCompatible,
+    selectedScopeNeedsPapers,
+    hasBlocks,
+    l,
+  });
   const composerActions = [
     {
       key: 'image',
@@ -321,10 +363,12 @@ export function QaComposerBar({
   useEffect(() => {
     if (!compactComposer) {
       setCompactActionsOpen(false);
+    } else {
+      setWideResearchMenuOpen(false);
     }
   }, [compactComposer]);
   useEffect(() => {
-    if (!compactActionsOpen) {
+    if (!compactActionsOpen && !wideResearchMenuOpen) {
       return undefined;
     }
 
@@ -334,8 +378,12 @@ export function QaComposerBar({
       if (target && compactActionsMenuRef.current?.contains(target)) {
         return;
       }
+      if (target && wideResearchMenuRef.current?.contains(target)) {
+        return;
+      }
 
       setCompactActionsOpen(false);
+      setWideResearchMenuOpen(false);
     };
 
     window.addEventListener('pointerdown', handlePointerDown);
@@ -343,7 +391,7 @@ export function QaComposerBar({
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, [compactActionsOpen]);
+  }, [compactActionsOpen, wideResearchMenuOpen]);
 
   useLayoutEffect(() => {
     const textareaElement = textareaRef.current;
@@ -365,54 +413,11 @@ export function QaComposerBar({
   return (
     <div className="border-t border-[var(--pq-border-soft)] bg-transparent px-4 pb-4 pt-3 sm:px-5">
       <div className="mx-auto w-full max-w-3xl">
-        {attachments.length > 0 ? (
-          <div className="mb-3 flex flex-wrap gap-2">
-            {attachments.map((attachment) => {
-              const AttachmentIcon =
-                attachment.kind === 'image'
-                  ? ImagePlus
-                  : attachment.kind === 'screenshot'
-                    ? Camera
-                    : Paperclip;
-
-              return (
-                <div
-                  key={attachment.id}
-                  className="pq-card group inline-flex items-center gap-3 rounded-xl px-3 py-2 text-xs text-[var(--pq-text-muted)]"
-                >
-                  {attachment.dataUrl &&
-                  (attachment.kind === 'image' || attachment.kind === 'screenshot') ? (
-                    <img
-                      src={attachment.dataUrl}
-                      alt={attachment.name}
-                      className="h-10 w-10 rounded-xl border border-[var(--pq-border)] object-cover"
-                    />
-                  ) : (
-                    <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]">
-                      <AttachmentIcon className="h-4 w-4" strokeWidth={1.8} />
-                    </span>
-                  )}
-                  <div className="min-w-0">
-                    <div className="max-w-[180px] truncate font-medium text-[var(--pq-text)]">
-                      {attachment.name}
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-[var(--pq-text-faint)]">
-                      {formatFileSize(attachment.size)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onRemoveAttachment(attachment.id)}
-                    className="pq-icon-button h-7 w-7 rounded-lg"
-                    aria-label={l('移除附件', 'Remove attachment')}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
+        <QaComposerAttachmentsStrip
+          l={l}
+          attachments={attachments}
+          onRemoveAttachment={onRemoveAttachment}
+        />
 
         <div
           ref={composerRef}
@@ -425,80 +430,41 @@ export function QaComposerBar({
           )}
         >
           {slashItems.length > 0 ? (
-            <div role="listbox" id="qa-slash-menu" aria-label={l('问答命令', 'QA commands')} className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-56 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
-              {matchingSkills.length ? (
-                <div className="px-2 py-1 text-[10px] font-semibold text-[var(--pq-text-faint)]">{l('科研模式', 'Research modes')}（{matchingSkills.length}）</div>
-              ) : null}
-              {matchingSkills.map((skill, index) => (
-                <button
-                  key={skill.id}
-                  id={`qa-slash-${index}`}
-                  role="option"
-                  aria-selected={selectedSlashIndex === index}
-                  type="button"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => selectSlashItem(index)}
-                  className={cn('flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-[var(--pq-hover)]', selectedSlashIndex === index && 'bg-[var(--pq-accent-soft)]')}
-                >
-                  <span className="shrink-0 font-mono text-[var(--pq-accent)]">{skill.command}</span>
-                  <span className="min-w-0 break-words">{l(skill.label, skill.labelEn)}</span>
-                </button>
-              ))}
-              {matchingQuickTemplates.length ? (
-              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)]">
-                {l('快捷模板', 'Quick Templates')}
-              </div>
-              ) : null}
-              {matchingQuickTemplates.map((tpl, index) => (
-                <button
-                  key={tpl.id}
-                  id={`qa-slash-${matchingSkills.length + index}`}
-                  role="option"
-                  aria-selected={selectedSlashIndex === matchingSkills.length + index}
-                  type="button"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => selectSlashItem(matchingSkills.length + index)}
-                  className={cn('flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-[var(--pq-hover)]', selectedSlashIndex === matchingSkills.length + index && 'bg-[var(--pq-accent-soft)]')}
-                >
-                  <span className="shrink-0 font-mono font-semibold text-[var(--pq-accent)]">
-                    {tpl.command}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[var(--pq-text)]">{tpl.label}</span>
-                </button>
-              ))}
-            </div>
+            <QaSlashCommandMenu
+              l={l}
+              matchingSkills={matchingSkills}
+              matchingQuickTemplates={matchingQuickTemplates}
+              selectedSlashIndex={selectedSlashIndex}
+              onSelectIndex={selectSlashItem}
+            />
           ) : matchingAtDirectives.length > 0 ? (
-            <div className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-48 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
-              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)]">
-                {l('定向注入上下文', 'Pin Direct Context')}
-              </div>
-              {matchingAtDirectives.map((item) => (
-                <button
-                  key={item.token}
-                  type="button"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    const nextVal = composerInput.value.replace(/(^|\s)@[a-zA-Z0-9]*$/, `$1${item.token} `);
-                    composerInput.setValue(nextVal);
-                    window.requestAnimationFrame(() => textareaRef.current?.focus());
-                  }}
-                  className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-[var(--pq-hover)]"
-                >
-                  <span className="shrink-0 font-mono font-semibold text-[var(--pq-accent)]">
-                    {item.token}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[var(--pq-text-muted)]">
-                    {l(item.zh, item.en)}
-                  </span>
-                </button>
-              ))}
-            </div>
+            <QaAtDirectiveMenu
+              l={l}
+              items={matchingAtDirectives}
+              onSelectToken={(token) => {
+                const nextVal = composerInput.value.replace(/(^|\s)@[a-zA-Z0-9]*$/, `$1${token} `);
+                composerInput.setValue(nextVal);
+                window.requestAnimationFrame(() => textareaRef.current?.focus());
+              }}
+            />
           ) : null}
 
           {activeSkill ? (
-            <QaResearchModeBar skill={activeSkill} l={l} scopeMode={qaScopeMode} ragEnabled={qaRagEnabled}
-              paperIds={qaScopePaperIds} modelBaseUrl={modelBaseUrl} onSelect={onSelectResearchSkill}
-              onRagChange={onQaRagEnabledChange} onScopeChange={onQaScopeChange} />
+            <QaResearchModeBar
+              skill={activeSkill}
+              l={l}
+              scopeMode={qaScopeMode}
+              ragEnabled={qaRagEnabled}
+              retrievalMode={qaRetrievalMode}
+              paperIds={qaScopePaperIds}
+              modelBaseUrl={modelBaseUrl}
+              showStarterPrompts={!hasInputText}
+              onSelect={onSelectResearchSkill}
+              onRagChange={onQaRagEnabledChange}
+              onRetrievalModeChange={(mode) => onQaRetrievalModeChange(mode)}
+              onScopeChange={onQaScopeChange}
+              onSelectStarterPrompt={handleSelectStarterPrompt}
+            />
           ) : null}
           <textarea
             ref={textareaRef}
@@ -532,17 +498,7 @@ export function QaComposerBar({
             }}
             aria-controls={slashItems.length ? 'qa-slash-menu' : undefined}
             aria-activedescendant={slashItems.length ? `qa-slash-${selectedSlashIndex}` : undefined}
-            placeholder={
-              hasBlocks
-                ? l(
-                    '输入问题（支持 / 模板、@page N / @refs / @notes、Ctrl+V 粘贴图片）。Enter 发送，Shift+Enter 换行。',
-                    'Ask a question (/ templates, @page N / @refs / @notes, Ctrl+V image). Enter to send, Shift+Enter for new line.',
-                  )
-                : l(
-                    '先加载文档结构块，可以获得更准确的回答。',
-                    'Load document blocks before asking questions for more accurate answers.',
-                  )
-            }
+            placeholder={textareaPlaceholder}
             className="min-h-[52px] w-full resize-none overflow-y-auto rounded-2xl border-0 bg-transparent px-1 py-1 text-[15px] leading-7 text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]"
           />
 
@@ -593,17 +549,16 @@ export function QaComposerBar({
                       const index = buttons.indexOf(event.target as HTMLElement);
                       buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
                     }}>
-                      <details>
-                        <summary className="cursor-pointer rounded-lg px-3 py-2 text-sm text-[var(--pq-text-muted)]">{l('科研模式', 'Research modes')}</summary>
-                        {[...QA_RESEARCH_SKILLS, ...qaCustomResearchSkills].map((skill) => (
-                          <button key={skill.id} type="button" aria-pressed={activeResearchSkillId === skill.id} className="flex w-full flex-wrap gap-1 rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--pq-hover)]" onClick={() => {
-                            onSelectResearchSkill?.(skill.id);
-                            setCompactActionsOpen(false);
-                          }}>
-                            <span className="font-mono text-[var(--pq-accent)]">{skill.command}</span><span>{l(skill.label, skill.labelEn)}</span>
-                          </button>
-                        ))}
-                      </details>
+                      <QaCompactResearchModeDetails
+                        l={l}
+                        skills={allResearchSkills}
+                        activeResearchSkillId={activeResearchSkillId}
+                        onSelectSkill={(skillId) => {
+                          onSelectResearchSkill?.(skillId);
+                          setCompactActionsOpen(false);
+                          window.requestAnimationFrame(() => textareaRef.current?.focus());
+                        }}
+                      />
                       {[
                         ...secondaryComposerActions,
                         ...(compactComposer
@@ -648,26 +603,42 @@ export function QaComposerBar({
               ) : null}
 
               {!compactComposer ? (
-                qaModeActions.map((action) => {
-                  const Icon = action.icon;
+                <>
+                  <QaWideResearchModeButton
+                    l={l}
+                    menuRef={wideResearchMenuRef}
+                    open={wideResearchMenuOpen}
+                    activeSkill={activeSkill}
+                    activeResearchSkillId={activeResearchSkillId}
+                    skills={allResearchSkills}
+                    onToggleOpen={() => setWideResearchMenuOpen((open) => !open)}
+                    onClose={() => setWideResearchMenuOpen(false)}
+                    onSelectSkill={(skillId) => {
+                      onSelectResearchSkill?.(skillId);
+                      if (skillId) window.requestAnimationFrame(() => textareaRef.current?.focus());
+                    }}
+                  />
+                  {qaModeActions.map((action) => {
+                    const Icon = action.icon;
 
-                  return (
-                    <button
-                      key={action.key}
-                      type="button"
-                      onClick={action.onClick}
-                      title={action.label}
-                      aria-label={action.label}
-                      className={cn(
-                        'pq-icon-button h-10 w-10 shrink-0 transition-all',
-                        action.active &&
-                          'border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-accent)] shadow-[0_0_0_3px_var(--pq-accent-ring)]',
-                      )}
-                    >
-                      <Icon className="h-4 w-4" strokeWidth={1.8} />
-                    </button>
-                  );
-                })
+                    return (
+                      <button
+                        key={action.key}
+                        type="button"
+                        onClick={action.onClick}
+                        title={action.label}
+                        aria-label={action.label}
+                        className={cn(
+                          'pq-icon-button h-10 w-10 shrink-0 transition-all',
+                          action.active &&
+                            'border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-accent)] shadow-[0_0_0_3px_var(--pq-accent-ring)]',
+                        )}
+                      >
+                        <Icon className="h-4 w-4" strokeWidth={1.8} />
+                      </button>
+                    );
+                  })}
+                </>
               ) : null}
 
               {!ultraCompactComposer ? (
@@ -688,7 +659,13 @@ export function QaComposerBar({
                 onSubmit(textareaRef.current?.value ?? composerInput.value, composerInput.clear);
               }}
               disabled={selectedSessionRunning ? !onStop : !canSubmit}
-              title={selectedSessionRunning ? l('停止生成', 'Stop generating') : l('发送', 'Send')}
+              title={
+                selectedSessionRunning
+                  ? l('停止生成', 'Stop generating')
+                  : !hasInputText && canQuickRunActiveSkill && activeSkill
+                    ? l(`直接运行 ${activeSkill.label}`, `Run ${activeSkill.labelEn}`)
+                    : l('发送', 'Send')
+              }
               aria-label={selectedSessionRunning ? l('停止生成', 'Stop generating') : l('发送', 'Send')}
               className={cn(
                 'pq-button-primary shrink-0 text-sm disabled:cursor-not-allowed disabled:!bg-[var(--pq-surface-3)] disabled:!text-[var(--pq-text-faint)] disabled:!opacity-100',
@@ -701,7 +678,11 @@ export function QaComposerBar({
                 <ArrowUp className="h-4 w-4" strokeWidth={1.9} />
               )}
               <span className={cn(compactComposer ? 'hidden' : 'hidden sm:inline')}>
-                {selectedSessionRunning ? l('停止', 'Stop') : l('发送', 'Send')}
+                {selectedSessionRunning
+                  ? l('停止', 'Stop')
+                  : !hasInputText && canQuickRunActiveSkill
+                    ? l('运行', 'Run')
+                    : l('发送', 'Send')}
               </span>
             </button>
           </div>
@@ -790,7 +771,11 @@ export function QaComposerBar({
           <span>
             {selectedSessionRunning
               ? l('模型回复中...', 'Model is replying...')
-              : l('Enter 发送 · Shift+Enter 换行', 'Enter to send · Shift+Enter for a new line')}
+              : canQuickRunActiveSkill && !hasInputText
+                ? l('Enter 直接运行 · 或输入聚焦问题', 'Enter to run · Or add a focus')
+                : activeSkill && activeSkill.inputPolicy === 'required' && !hasInputText
+                  ? l('输入素材后 Enter 发送 · Shift+Enter 换行', 'Add your input then Enter · Shift+Enter for new line')
+                  : l('Enter 发送 · Shift+Enter 换行', 'Enter to send · Shift+Enter for a new line')}
           </span>
         </div>
       </div>

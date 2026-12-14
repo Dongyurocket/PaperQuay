@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { QaComposerBar } from '../../src/features/reader/chat/QaComposerBar';
 import { ChatMessageRow } from '../../src/features/reader/chat/ChatMessageRow';
 import { useImeSafeTextareaValue } from '../../src/hooks/useImeSafeTextareaValue';
-import type { DocumentChatMessage, ReaderQaScopeMode } from '../../src/types/reader';
+import type { DocumentChatMessage, QaRetrievalMode, ReaderQaScopeMode } from '../../src/types/reader';
 
 const noop = () => {};
 export const researchMessage: DocumentChatMessage = {
@@ -13,15 +13,20 @@ export const researchMessage: DocumentChatMessage = {
   evidenceAudit: { danglingCitations: ['[S9]'], noteAsPaperWarnings: ['[S2]'], unanchoredQuantCount: 1, locatorState: 'page-grounded', singleRoundFallback: true },
 };
 export function QaResearchUiFixture({
-  width = 408, initialSkillId = null, initialInput = '', initialScope = 'current', modelBaseUrl = 'https://example.test/v1',
-  message = researchMessage, showMessage = true, detached = false,
+  width = 408, initialSkillId = null, initialInput = '', initialScope = 'current', initialPaperIds = [],
+  initialRetrievalMode = 'single', modelBaseUrl = 'https://example.test/v1',
+  message = researchMessage, showMessage = true, detached = false, onSubmit = noop,
 }: {
   width?: number; initialSkillId?: string | null; initialInput?: string; initialScope?: ReaderQaScopeMode;
+  initialPaperIds?: string[]; initialRetrievalMode?: QaRetrievalMode;
   modelBaseUrl?: string; message?: DocumentChatMessage; showMessage?: boolean; detached?: boolean;
+  onSubmit?: (inputOverride?: string, onAccepted?: () => void) => void;
 }) {
   const [input, setInput] = useState(initialInput);
   const [skill, setSkill] = useState(initialSkillId);
   const [scope, setScope] = useState<ReaderQaScopeMode>(initialScope);
+  const [paperIds, setPaperIds] = useState<string[]>(initialPaperIds);
+  const [retrievalMode, setRetrievalMode] = useState<QaRetrievalMode>(initialRetrievalMode);
   const [rag, setRag] = useState(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composerInput = useImeSafeTextareaValue(input, setInput);
@@ -33,11 +38,12 @@ export function QaResearchUiFixture({
         {showMessage ? <ChatMessageRow message={message} sessionId="fixture" l={l} locale="zh-CN" loading={false} copyFeedback={null} onCopy={noop} onCitationClick={noop} /> : null}
       </div>
       <QaComposerBar l={l} textareaRef={textareaRef} composerInput={composerInput} hasBlocks selectedExcerpt={null} attachments={[]}
-        qaRagEnabled={rag} qaRetrievalMode="single" qaScopeMode={scope} qaScopePaperIds={[]} qaScopePaperOptions={[]}
+        qaRagEnabled={rag} qaRetrievalMode={retrievalMode} qaScopeMode={scope} qaScopePaperIds={paperIds} qaScopePaperOptions={[]}
         qaQuickTemplates={['methods', 'limitations', 'derive', 'compare', 'critique'].map((command) => ({ id: command, command: `/${command}`, label: command, prompt: command }))}
         qaAnswerRenderMode="markdown" qaReasoningEffort="auto" screenshotLoading={false} selectedSessionRunning={false}
         activeResearchSkillId={skill} onSelectResearchSkill={setSkill} modelBaseUrl={modelBaseUrl}
-        onSubmit={noop} onQaRagEnabledChange={setRag} onQaRetrievalModeChange={noop} onQaScopeChange={setScope}
+        onSubmit={onSubmit} onQaRagEnabledChange={setRag} onQaRetrievalModeChange={(mode) => setRetrievalMode(mode ?? 'single')}
+        onQaScopeChange={(nextMode, nextIds) => { setScope(nextMode); setPaperIds(nextIds); }}
         onQaAnswerRenderModeChange={noop} onQaReasoningEffortChange={noop} onAppendSelectedExcerpt={noop}
         onSelectImageAttachments={noop} onSelectFileAttachments={noop} onCaptureScreenshot={noop} onRemoveAttachment={noop} />
     </div>

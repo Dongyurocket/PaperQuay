@@ -1,5 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import ReactMarkdown from 'react-markdown';
+import rehypeKatex from 'rehype-katex';
+import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
+import { createRehypeKatexOptions, remarkPreprocessKatex } from '../src/utils/katexConfig.ts';
 import {
   normalizeGluedLatex,
   normalizeMarkdownMath,
@@ -96,7 +104,7 @@ test('normalizeMarkdownMath 修复 $$ 块中的粘连命令', () => {
   assert.ok(!output.includes('\\pir'), `不应残留 \\pir，实际输出：${output}`);
 });
 
-test('remarkFixGluedLatex 修复 math/inlineMath 节点且不动 code 节点', () => {
+test('remarkFixGluedLatex 修复 math/inlineMath 节点（同步 data.hChildren）且不动 code 节点', () => {
   const tree = {
     type: 'root',
     children: [
@@ -104,18 +112,66 @@ test('remarkFixGluedLatex 修复 math/inlineMath 节点且不动 code 节点', (
         type: 'paragraph',
         children: [
           { type: 'text', value: '前缀 $\\pir^2$ 后缀' },
-          { type: 'inlineMath', value: '\\pir^2' },
+          {
+            type: 'inlineMath',
+            value: '\\pir^2',
+            data: {
+              hName: 'code',
+              hProperties: { className: ['language-math', 'math-inline'] },
+              hChildren: [{ type: 'text', value: '\\pir^2' }],
+            },
+          },
         ],
       },
-      { type: 'math', value: '\\sumT_{z}' },
+      {
+        type: 'math',
+        value: '\\sumT_{z}',
+        data: {
+          hName: 'pre',
+          hChildren: [
+            {
+              type: 'element',
+              tagName: 'code',
+              properties: { className: ['language-math', 'math-display'] },
+              children: [{ type: 'text', value: '\\sumT_{z}' }],
+            },
+          ],
+        },
+      },
       { type: 'code', value: '\\pir' },
     ],
   };
   remarkFixGluedLatex()(tree);
   assert.equal(tree.children[0].children[1].value, '\\pi r^2');
+  assert.equal((tree.children[0].children[1] as any).data.hChildren[0].value, '\\pi r^2');
   assert.equal(tree.children[1].value, '\\sum T_{z}');
+  assert.equal((tree.children[1] as any).data.hChildren[0].children[0].value, '\\sum T_{z}');
   assert.equal(tree.children[2].value, '\\pir'); // code 节点不碰
   assert.equal(tree.children[0].children[0].value, '前缀 $\\pir^2$ 后缀'); // text 节点不碰
+});
+
+test('真实 ReactMarkdown + remark-math + rehype-katex 管线下粘连命令 $\\pir^2$ 正常渲染无 katex-error', () => {
+  const markdown = '圆盘面积为 $\\pir^2$，翼型诱导项为 $\\frac{\\sigmaC_{d_0}}{8}$，旋翼拉力为 $\\sumT_{z}$。';
+  const html = renderToStaticMarkup(
+    React.createElement(
+      ReactMarkdown,
+      {
+        remarkPlugins: [
+          [remarkGfm, { singleTilde: false }],
+          remarkMath,
+          remarkFixGluedLatex,
+          remarkPreprocessKatex,
+        ],
+        rehypePlugins: [[rehypeKatex, createRehypeKatexOptions()]],
+      },
+      normalizeMarkdownMath(markdown),
+    ),
+  );
+  const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`);
+  assert.equal(dom.window.document.querySelectorAll('.katex-error').length, 0, html);
+  assert.equal(html.includes('katex-error'), false, html);
+  assert.equal(dom.window.document.querySelectorAll('.katex').length, 3, html);
+  assert.ok(!html.includes('\\pir'), `不应残留未拆分的 \\pir：\n${html}`);
 });
 
 test('normalizeRawLatexExpression 清理 MinerU OCR 下标和小数空格噪声且不误伤系数', () => {
