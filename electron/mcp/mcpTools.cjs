@@ -93,7 +93,8 @@ const TOOL_ANNOTATIONS = Object.freeze({
   get_papers_brief: ANNOTATIONS_READ_LOCAL,
   list_qa_sessions: ANNOTATIONS_READ_LOCAL,
   get_qa_session: ANNOTATIONS_READ_LOCAL,
-  // Write (17): guarded by assertWritable() + allowWhileAppRunning
+  preview_pdf_filename_normalization: ANNOTATIONS_READ_LOCAL,
+  // Write (18): guarded by assertWritable() + allowWhileAppRunning
   create_note: ANNOTATIONS_WRITE_CREATE,
   update_note: ANNOTATIONS_WRITE_UPDATE,
   delete_note: ANNOTATIONS_WRITE_DESTRUCTIVE,
@@ -111,6 +112,7 @@ const TOOL_ANNOTATIONS = Object.freeze({
   delete_papers: ANNOTATIONS_WRITE_DESTRUCTIVE,
   attach_translated_pdf: ANNOTATIONS_WRITE_CREATE,
   remove_translated_pdf: ANNOTATIONS_WRITE_DESTRUCTIVE,
+  normalize_pdf_filenames: ANNOTATIONS_WRITE_UPDATE,
 });
 
 const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
@@ -1450,6 +1452,89 @@ const RAW_TOOLS = [
       required: ['paperId'],
     },
   },
+  {
+    name: 'preview_pdf_filename_normalization',
+    description:
+      'Read-only preview of PDF filename normalization for original and translated PDFs using the library naming/regex config (or an optional overrideConfig). Classifies each attachment (rename, unchanged, skipped-external, skipped-missing, skipped-shared, etc.) and returns planHash required by normalize_pdf_filenames.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of paper IDs to scope the preview (omit to preview the entire library).',
+        },
+        attachmentIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of attachment IDs to scope the preview.',
+        },
+        roles: {
+          type: 'array',
+          items: { type: 'string', enum: ['original', 'translated'] },
+          description: 'Optional attachment role filter (original and/or translated).',
+        },
+        overrideConfig: {
+          type: 'object',
+          description: 'Optional temporary PdfNamingConfig override (templates, separator, regexRules, etc.) without modifying saved library settings.',
+        },
+        detectSiblingJson: {
+          type: 'boolean',
+          description: 'Check whether sibling MinerU JSON/Markdown files exist next to original PDFs (default false).',
+          default: false,
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 500,
+          default: 100,
+          description: 'Maximum number of operation rows to return (default 100, max 500); summary and planHash always cover the full matching scope.',
+        },
+      },
+    },
+  },
+  {
+    name: 'normalize_pdf_filenames',
+    description:
+      'Apply a previewed PDF filename normalization plan (using planHash from preview_pdf_filename_normalization) or roll back a previous operation (using rollbackOperationId). Operates strictly on managed original and translated PDFs with two-stage cycle/case-only safety, per-item SQLite transactions, path aliases, and lock isolation. Refused while PaperQuay desktop is running unless allowWhileAppRunning is true with expectedPaperVersions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        planHash: {
+          type: 'string',
+          description: 'SHA-256 planHash from preview_pdf_filename_normalization. Required when applying renames.',
+        },
+        attachmentIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional subset of attachment IDs from the preview to rename (omit to apply all renameable items in the preview).',
+        },
+        paperIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Must match the paperIds scope passed to preview_pdf_filename_normalization when applying.',
+        },
+        roles: {
+          type: 'array',
+          items: { type: 'string', enum: ['original', 'translated'] },
+          description: 'Must match the roles filter passed to preview_pdf_filename_normalization when applying.',
+        },
+        overrideConfig: {
+          type: 'object',
+          description: 'Must match the overrideConfig passed to preview_pdf_filename_normalization when applying.',
+        },
+        rollbackOperationId: {
+          type: 'string',
+          description: 'Operation ID returned by a previous normalize_pdf_filenames call to roll back (mutually exclusive with applying a plan).',
+        },
+        expectedPaperVersions: {
+          type: 'object',
+          description: 'Map of { [paperId]: updatedAt } required when allowWhileAppRunning is true.',
+        },
+        allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
+      },
+    },
+  },
 ];
 
 const TOOLS = RAW_TOOLS.map((tool) => {
@@ -1513,6 +1598,8 @@ function createToolHandlers(service) {
     delete_papers: (args) => service.deletePapers(args),
     attach_translated_pdf: (args) => service.attachTranslatedPdf(args),
     remove_translated_pdf: (args) => service.removeTranslatedPdf(args),
+    preview_pdf_filename_normalization: (args) => service.previewPdfFilenameNormalization(args),
+    normalize_pdf_filenames: (args) => service.normalizePdfFilenames(args),
   };
 }
 

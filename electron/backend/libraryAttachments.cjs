@@ -13,9 +13,15 @@ const {
   removeTranslatedPdfAttachment,
 } = require('./translatedPdfAttachments.cjs');
 const {
+  buildPdfAssetNamePlan,
   inspectPdfAssets,
-  planPdfAssetNames,
 } = require('./pdfAssetGovernance.cjs');
+const { previewPdfNamingSamples } = require('../shared/pdfNamingEngine.cjs');
+const {
+  applyPdfAssetNamePlan,
+  listPdfAssetOperationSummaries,
+  rollbackPdfAssetOperation,
+} = require('./pdfAssetRenameExecutor.cjs');
 const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
 
 function isSubPath(root, candidate) {
@@ -23,22 +29,76 @@ function isSubPath(root, candidate) {
   return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
-function createLibraryAttachmentCommands({ appPaths, pathPolicy, store }) {
+function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiveRetainPdfPaperIds }) {
   return {
     async library_inspect_pdf_assets() {
-      return inspectPdfAssets(store.load());
+      return inspectPdfAssets(store.load(), { appPaths });
     },
 
-    async library_plan_pdf_asset_names() {
+    /** @param {{ request?: any }} [input] */
+    async library_plan_pdf_asset_names(input = {}) {
+      const request = input?.request;
       const library = store.load();
-      const operations = planPdfAssetNames(library);
-      return {
-        createdAt: now(),
-        namingVersion: 1,
-        operations,
-        renameCount: operations.filter((item) => item.action === 'rename-preview' && item.ownership).length,
-        externalCount: operations.filter((item) => !item.ownership).length,
-      };
+      return buildPdfAssetNamePlan(library, {
+        ...(request && typeof request === 'object' ? request : {}),
+        appPaths,
+        pathPolicy,
+        activeRetainPdfPaperIds: getActiveRetainPdfPaperIds?.() ?? [],
+      });
+    },
+
+    /** @param {{ request?: any }} [input] */
+    async library_validate_pdf_naming_config(input = {}) {
+      const request = input?.request;
+      const requestObject = request && typeof request === 'object' ? request : {};
+      const samplePaperId = cleanString(requestObject.samplePaperId);
+      let samplePaper = null;
+      if (samplePaperId) {
+        if (typeof store.getPaper === 'function') {
+          samplePaper = store.getPaper(samplePaperId);
+        }
+        if (!samplePaper && typeof store.load === 'function') {
+          const library = store.load();
+          samplePaper = (library?.papers ?? []).find((paper) => paper?.id === samplePaperId) ?? null;
+        }
+      }
+      return previewPdfNamingSamples(requestObject.config ?? {}, samplePaper);
+    },
+
+    /** @param {{ request?: any }} [input] */
+    async library_apply_pdf_asset_names(input = {}) {
+      const request = input?.request;
+      const requestObject = request && typeof request === 'object' ? request : {};
+      return applyPdfAssetNamePlan({
+        store,
+        appPaths,
+        pathPolicy,
+        activeRetainPdfPaperIds: getActiveRetainPdfPaperIds?.() ?? [],
+        planHash: requestObject.planHash,
+        attachmentIds: requestObject.attachmentIds,
+        scope: requestObject.scope,
+        overrideConfig: requestObject.overrideConfig,
+      });
+    },
+
+    /** @param {{ request?: any }} [input] */
+    async library_rollback_pdf_asset_operation(input = {}) {
+      const request = input?.request;
+      return rollbackPdfAssetOperation({
+        store,
+        appPaths,
+        pathPolicy,
+        operationId: request?.operationId,
+      });
+    },
+
+    /** @param {{ request?: any }} [input] */
+    async library_list_pdf_asset_operations(input = {}) {
+      const request = input?.request;
+      return listPdfAssetOperationSummaries(store, {
+        limit: request?.limit,
+        activeOnly: Boolean(request?.activeOnly),
+      });
     },
 
     async library_relocate_attachment({ request }) {

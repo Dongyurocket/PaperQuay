@@ -320,6 +320,8 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     return summary;
   };
 
+  const retainPdfCommands = createRetainPdfIntegration(context);
+
   /** @type {Record<string, any>} */
   const commands = {
     ...fileCommands,
@@ -336,7 +338,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ...createIntegrationCommands(context),
     ...createUpdateCommands(context),
     ...createMcpClientConfigCommands(context),
-    ...createRetainPdfIntegration(context),
+    ...retainPdfCommands,
     ...require('./backend/secretStorage.cjs').createConfigSecretCommands(context),
   };
   guardRagIndexCommands(commands, {

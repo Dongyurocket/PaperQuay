@@ -70,6 +70,11 @@ import { useBatchOperations, type LibraryConfirmDialogState } from './hooks/useB
 import { useCategoryActions } from './hooks/useCategoryActions';
 import MetadataParseDialog from './dialogs/MetadataParseDialog';
 import PdfAssetAuditDialog from './dialogs/PdfAssetAuditDialog';
+import PdfFilenameNormalizeDialog, {
+  PdfNamingSyncPromptBanner,
+  usePdfNamingSync,
+  type PdfNormalizeDialogRequest,
+} from './dialogs/PdfFilenameNormalizeDialog';
 
 interface LiteratureLibraryViewProps {
   onOpenPaper: (paper: LiteraturePaper) => void;
@@ -161,6 +166,7 @@ function LiteratureLibraryView({
   const [working, setWorking] = useState(false);
   const [batchWorking, setBatchWorking] = useState(false);
   const [paperSaving, setPaperSaving] = useState(false);
+  const [pdfNormalizeDialog, setPdfNormalizeDialog] = useState<PdfNormalizeDialogRequest | null>(null);
   const [citationKeys, setCitationKeys] = useState<Array<{ id: string; citationKey?: string | null }>>([]);
   const [savedViews, setSavedViews] = useState<SavedLibraryView[]>([]);
   const [activeSavedViewId, setActiveSavedViewId] = useState<string | null>(null);
@@ -200,6 +206,13 @@ function LiteratureLibraryView({
     l,
     onPaperStatusesChange,
   });
+  const pdfNamingSync = usePdfNamingSync({
+    librarySettings: catalog.settings,
+    demoMode,
+    l,
+    refreshLibrary: catalog.refreshAll,
+    setStatusMessage: catalog.setStatusMessage,
+  });
   const selection = usePaperSelection({
     demoLibrary,
     papers: catalog.papers,
@@ -228,6 +241,7 @@ function LiteratureLibraryView({
     setPaperSaving,
     setDialogBusy,
     setConfirmDialog,
+    onPdfNamingSync: pdfNamingSync.runSync,
   });
   const importFlow = useImportFlow({
     catalog,
@@ -256,6 +270,8 @@ function LiteratureLibraryView({
     paperSelectionRef: selection.paperSelectionRef,
     resolveSelectedPapers: selection.resolveSelectedPapers,
     clearMultiSelection: selection.clearMultiSelection,
+    onPdfNamingSync: pdfNamingSync.runSync,
+    openPdfNormalizeDialog: setPdfNormalizeDialog,
   });
   const categoryActions = useCategoryActions({
     catalog,
@@ -915,6 +931,19 @@ function LiteratureLibraryView({
       </div>
 
       <div className="flex h-full min-h-0 flex-col overflow-hidden">
+        <PdfNamingSyncPromptBanner
+          prompt={pdfNamingSync.prompt}
+          onNormalizeNow={(prompt) => {
+            setPdfNormalizeDialog({
+              scope: {
+                paperIds: prompt.paperIds,
+                ...(prompt.roles ? { roles: prompt.roles } : {}),
+              },
+            });
+            pdfNamingSync.dismissPrompt();
+          }}
+          onDismiss={pdfNamingSync.dismissPrompt}
+        />
         {selectedCount > 0 ? (
           <div className="flex flex-wrap items-center gap-2 border-b border-[var(--pq-border)] bg-[var(--pq-accent-soft)] px-4 py-2">
             <span className="text-xs font-semibold text-[var(--pq-accent)]">
@@ -922,6 +951,14 @@ function LiteratureLibraryView({
             </span>
             <div className="mx-1 h-4 w-px bg-[var(--pq-border)]" />
             <button type="button" disabled={batchWorking || demoMode} onClick={() => void batch.handleBeginBatchTranslatedPdfLanguage()} className="pq-button px-2.5 py-1 text-xs disabled:opacity-50">{l('设置译版语言', 'Set translated PDF language')}</button>
+            <button
+              type="button"
+              disabled={batchWorking || demoMode}
+              onClick={() => void batch.handleOpenBatchPdfNormalizeDialog()}
+              className="pq-button px-2.5 py-1 text-xs disabled:opacity-50"
+            >
+              {l('规范化文件名…', 'Normalize Filenames…')}
+            </button>
             {onBatchTranslatePaperTitles ? (
               <button
                 type="button"
@@ -1242,6 +1279,8 @@ function LiteratureLibraryView({
             }}
             onIndexPaperRag={onIndexPaperRag ? (paper) => onIndexPaperRag(paper.id) : undefined}
             onDeletePaper={batch.handleDeletePaper}
+            onNormalizePdfNames={(paper) => setPdfNormalizeDialog({ scope: { paperIds: [paper.id] } })}
+            onNormalizeTranslatedPdfNames={(paper) => setPdfNormalizeDialog({ scope: { paperIds: [paper.id], roles: ['translated'] } })}
           />
         )}
       </div>
@@ -1391,8 +1430,22 @@ function LiteratureLibraryView({
         error={pdfAssetAudit.pdfAssetAuditError}
         inventory={pdfAssetAudit.pdfAssetInventory}
         namePlan={pdfAssetAudit.pdfAssetNamePlan}
+        operations={pdfAssetAudit.pdfAssetOperations}
         duplicateAttachmentIds={pdfAssetAudit.duplicatePdfAttachmentIds}
+        onRefresh={pdfAssetAudit.handleInspectPdfAssets}
         onClose={() => pdfAssetAudit.setPdfAssetAuditOpen(false)}
+      />
+
+      <PdfFilenameNormalizeDialog
+        open={pdfNormalizeDialog !== null}
+        title={pdfNormalizeDialog?.title}
+        scope={pdfNormalizeDialog?.scope}
+        overrideConfig={pdfNormalizeDialog?.overrideConfig}
+        onClose={() => setPdfNormalizeDialog(null)}
+        onApplied={() => {
+          pdfNamingSync.dismissPrompt();
+          return catalog.refreshAll();
+        }}
       />
 
       <LibraryTextInputDialog

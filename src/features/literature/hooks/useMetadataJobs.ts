@@ -39,6 +39,9 @@ import { fetchAllLibraryPapers, PAPER_PAGE_SIZE } from './useLibraryCatalog';
 import type { MetadataParseDialogState } from '../dialogs/MetadataParseDialog';
 import type { LibraryConfirmDialogState } from './useBatchOperations';
 import { buildManualMetadataUpdateRequest } from '../manualMetadataPatch';
+import { shouldTriggerPdfNamingSyncForMetadataRequest } from '../pdfFilenameNormalizeUi';
+
+type PdfNamingSyncKind = 'metadata' | 'translatedLanguage';
 
 type LocaleText = (zh: string, en: string) => string;
 
@@ -57,6 +60,7 @@ export interface MetadataJobsOptions {
   setPaperSaving: Dispatch<SetStateAction<boolean>>;
   setDialogBusy: Dispatch<SetStateAction<boolean>>;
   setConfirmDialog: Dispatch<SetStateAction<LibraryConfirmDialogState | null>>;
+  onPdfNamingSync?: (paperIds: string[], kind: PdfNamingSyncKind) => void | Promise<void>;
 }
 
 export interface MetadataJobsState {
@@ -102,6 +106,7 @@ export function useMetadataJobs({
   setPaperSaving,
   setDialogBusy,
   setConfirmDialog,
+  onPdfNamingSync,
 }: MetadataJobsOptions): MetadataJobsState {
   const {
     libraryStorageDir,
@@ -191,6 +196,7 @@ export function useMetadataJobs({
       let unchangedCount = 0;
       let missedCount = 0;
       let failedCount = 0;
+      const updatedPaperIds: string[] = [];
 
       for (const [index, paper] of allPapers.entries()) {
         setStatusMessage(
@@ -234,7 +240,8 @@ export function useMetadataJobs({
             continue;
           }
 
-          await updateLibraryPaper(updateRequest);
+          const updatedPaper = await updateLibraryPaper(updateRequest);
+          updatedPaperIds.push(updatedPaper?.id ?? paper.id);
           updatedCount += 1;
         } catch {
           failedCount += 1;
@@ -252,6 +259,9 @@ export function useMetadataJobs({
 
       if (failedCount > 0) {
         setError(message);
+      }
+      if (updatedPaperIds.length > 0) {
+        void onPdfNamingSync?.(updatedPaperIds, 'metadata');
       }
     } catch (nextError) {
         const message =
@@ -343,6 +353,7 @@ export function useMetadataJobs({
 
       const updatedPaper = await updateLibraryPaper(updateRequest);
       await reloadAfterPaperUpdate(updatedPaper);
+      void onPdfNamingSync?.([updatedPaper.id], 'metadata');
       setMetadataDialog(null);
       setStatusMessage(
         metadata
@@ -394,6 +405,9 @@ export function useMetadataJobs({
 
       await reloadAfterPaperUpdate(updatedPaper);
       setStatusMessage(l('文献信息已保存', 'Paper metadata saved'));
+      if (shouldTriggerPdfNamingSyncForMetadataRequest(request)) {
+        void onPdfNamingSync?.([updatedPaper.id], 'metadata');
+      }
       return updatedPaper;
     } catch (nextError) {
       const message =
@@ -637,6 +651,10 @@ export function useMetadataJobs({
         emitNativePaperUpdated(updatedPaper);
       }
       setStatusMessage(l('译版语言已更新', 'Translated PDF language updated'));
+      const syncedPaperIds = result.papers.length > 0
+        ? result.papers.map((updatedPaper) => updatedPaper.id)
+        : [paper.id];
+      void onPdfNamingSync?.(syncedPaperIds, 'translatedLanguage');
     } finally { setPaperSaving(false); }
   };
 

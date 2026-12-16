@@ -30,6 +30,7 @@ interface PaperDetailsStatusBarProps {
   onAttachTranslatedPdf?: (paper: LiteraturePaper) => void;
   onRemoveTranslatedPdf?: (paper: LiteraturePaper) => void;
   onSetTranslatedPdfLanguage?: () => void;
+  onNormalizeTranslatedPdfNames?: (paper: LiteraturePaper) => void;
 }
 
 interface OpenMenu {
@@ -134,6 +135,7 @@ export default function PaperDetailsStatusBar({
   onAttachTranslatedPdf,
   onRemoveTranslatedPdf,
   onSetTranslatedPdfLanguage,
+  onNormalizeTranslatedPdfNames,
 }: PaperDetailsStatusBarProps) {
   const l = useLocaleText();
   const [openMenu, setOpenMenu] = useState<OpenMenu | null>(null);
@@ -241,6 +243,7 @@ export default function PaperDetailsStatusBar({
     },
     ...(translatedPdf ? [
       { id: 'set-translated-language', label: l('设置译版语言', 'Set Translation Language'), icon: <Languages className="h-4 w-4" />, onSelect: () => onSetTranslatedPdfLanguage?.() },
+      { id: 'normalize-translated-pdf-name', label: l('规范化译版文件名…', 'Normalize Translated PDF Filename…'), icon: <FileText className="h-4 w-4" />, disabled: !onNormalizeTranslatedPdfNames, onSelect: () => onNormalizeTranslatedPdfNames?.(paper) },
       { id: 'show-translated-pdf', label: l('在文件夹中显示', 'Show in Folder'), icon: <FileText className="h-4 w-4" />, onSelect: async () => {
         const result = await revealLocalPath(translatedPdf.path);
         if (!result.ok) toast({ tone: 'error', message: l('无法打开译版 PDF 所在位置', 'Could not reveal the translated PDF'), description: result.message ?? translatedPdf.path });

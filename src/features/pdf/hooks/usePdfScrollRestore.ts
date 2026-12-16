@@ -128,6 +128,20 @@ export function usePdfScrollRestore({
     loadStoredBoolean(PDF_READING_HEATMAP_BAR_VISIBLE_STORAGE_KEY, true),
   );
   const scrollPositionRef = useRef<PdfScrollPosition | null>(scrollPosition);
+  const pageSyncSignalRef = useRef(pageSyncSignal);
+  pageSyncSignalRef.current = pageSyncSignal;
+  if (
+    scrollPosition &&
+    sourceSignature &&
+    scrollPosition.sourceKey === sourceSignature &&
+    (
+      !scrollPositionRef.current ||
+      scrollPositionRef.current.sourceKey !== sourceSignature ||
+      scrollPosition.updatedAt >= scrollPositionRef.current.updatedAt
+    )
+  ) {
+    scrollPositionRef.current = scrollPosition;
+  }
   const restoringScrollRef = useRef(false);
   const externalScrollRestoreKeyRef = useRef('');
   const pendingScrollRestoreKeyRef = useRef('');
@@ -216,13 +230,24 @@ export function usePdfScrollRestore({
     const position = scrollPositionRef.current;
     const sourceKey = sourceSignatureRef.current;
 
-    if (!position || !sourceKey || position.sourceKey !== sourceKey) {
-      return 1;
+    if (position && sourceKey && position.sourceKey === sourceKey) {
+      const page = Math.max(1, Math.round(position.page || 1));
+      return pagesCount && pagesCount > 0 ? Math.min(page, pagesCount) : page;
     }
 
-    const page = Math.max(1, Math.round(position.page || 1));
+    const syncSignal = pageSyncSignalRef.current;
+    if (
+      syncSignal &&
+      sourceKey &&
+      syncSignal.context === sourceKey &&
+      Number.isFinite(syncSignal.page) &&
+      syncSignal.page > 0
+    ) {
+      const page = Math.max(1, Math.round(syncSignal.page));
+      return pagesCount && pagesCount > 0 ? Math.min(page, pagesCount) : page;
+    }
 
-    return pagesCount && pagesCount > 0 ? Math.min(page, pagesCount) : page;
+    return 1;
   }, [sourceSignatureRef]);
 
   const applySavedScrollPosition = useCallback((options?: { force?: boolean }) => {
@@ -259,7 +284,9 @@ export function usePdfScrollRestore({
     const pageHeight = pageElement ? getPageElementHeight(pageElement) : 0;
 
     if (
+      !active ||
       !pageElement ||
+      container.clientHeight <= 0 ||
       pageHeight <= 0 ||
       (position.top > 0 && container.scrollHeight <= container.clientHeight)
     ) {
@@ -278,6 +305,14 @@ export function usePdfScrollRestore({
 
     restoringScrollRef.current = true;
     scrollInstantly(container, { top, left });
+    try {
+      const pdfViewer = pdfViewerRef.current;
+      if (pdfViewer?.pdfDocument && page > 0 && '_currentPageNumber' in pdfViewer) {
+        pdfViewer._currentPageNumber = page;
+      }
+    } catch {
+      // Ignore PDF.js internal page sync failures during layout transitions.
+    }
     currentPageRef.current = page;
     setNumberStateIfChanged(setCurrentPage, page);
     restoredScrollKeyRef.current = restoreKey;
@@ -298,9 +333,11 @@ export function usePdfScrollRestore({
 
     return true;
   }, [
+    active,
     containerRef,
     currentPageRef,
     getSavedScrollPage,
+    pdfViewerRef,
     restoredScrollKeyRef,
     setCurrentPage,
     sourceSignatureRef,
@@ -314,6 +351,11 @@ export function usePdfScrollRestore({
     currentPageRef.current = page;
     setNumberStateIfChanged(setCurrentPage, page);
 
+    const container = containerRef.current;
+    const previousScrollBehavior = container?.style.scrollBehavior;
+    if (container) {
+      container.style.scrollBehavior = 'auto';
+    }
     try {
       const viewerPageCount =
         typeof pdfViewer?.pagesCount === 'number' ? pdfViewer.pagesCount : 0;
@@ -325,10 +367,14 @@ export function usePdfScrollRestore({
       }
     } catch {
       // PDF.js may reject page changes before pages are initialized.
+    } finally {
+      if (container && previousScrollBehavior !== undefined) {
+        container.style.scrollBehavior = previousScrollBehavior;
+      }
     }
 
     return page;
-  }, [currentPageRef, getSavedScrollPage, setCurrentPage]);
+  }, [containerRef, currentPageRef, getSavedScrollPage, setCurrentPage]);
 
   const restoreSavedScroll = useCallback((options?: { force?: boolean }) => {
     const force = Boolean(options?.force);
@@ -406,10 +452,15 @@ export function usePdfScrollRestore({
   useEffect(() => {
     currentPageRef.current = currentPage;
 
-    if (pageCount > 0) {
+    if (
+      active &&
+      pageCount > 0 &&
+      !restoringScrollRef.current &&
+      !hasPendingExternalScrollRestore()
+    ) {
       onPageChange?.(currentPage);
     }
-  }, [currentPage, currentPageRef, onPageChange, pageCount]);
+  }, [active, currentPage, currentPageRef, hasPendingExternalScrollRestore, onPageChange, pageCount]);
 
   useEffect(() => {
     if (!scrollPosition || !sourceSignature || scrollPosition.sourceKey !== sourceSignature) {
@@ -443,6 +494,35 @@ export function usePdfScrollRestore({
     restoreSavedScroll({ force: true });
   }, [currentPageRef, restoreSavedScroll, restoredScrollKeyRef, scrollPosition, sourceSignature]);
 
+  useEffect(() => {
+    if (!active || !pagesInitialized || pageCount <= 0) {
+      return;
+    }
+
+    const position = scrollPositionRef.current;
+    const sourceKey = sourceSignatureRef.current;
+
+    if (!position || !sourceKey || position.sourceKey !== sourceKey) {
+      return;
+    }
+
+    const restoreKey = buildScrollRestoreKey(position);
+
+    if (restoredScrollKeyRef.current === restoreKey && !pendingScrollRestoreKeyRef.current) {
+      return;
+    }
+
+    restoreSavedScroll({ force: hasPendingExternalScrollRestore() || restoredScrollKeyRef.current !== restoreKey });
+  }, [
+    active,
+    hasPendingExternalScrollRestore,
+    pageCount,
+    pagesInitialized,
+    restoreSavedScroll,
+    restoredScrollKeyRef,
+    sourceSignatureRef,
+  ]);
+
   const scrollToPage = useCallback(
     (pageIndex: number, _behavior?: ScrollBehavior) => {
       const pageHost = pageHosts[pageIndex]?.element;
@@ -450,9 +530,16 @@ export function usePdfScrollRestore({
 
       const appliedPage = pageIndex + 1;
 
+      const previousScrollBehavior = container?.style.scrollBehavior;
+      if (container) {
+        container.style.scrollBehavior = 'auto';
+      }
       try {
         if (pdfViewerRef.current?.pdfDocument) {
           pdfViewerRef.current.currentPageNumber = appliedPage;
+          if ('_currentPageNumber' in pdfViewerRef.current) {
+            pdfViewerRef.current._currentPageNumber = appliedPage;
+          }
         }
       } catch {
         // PDF.js may reject page changes while pages are still being initialized.
@@ -460,18 +547,18 @@ export function usePdfScrollRestore({
 
       if (pageHost && container) {
         const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
-        const previousScrollBehavior = container.style.scrollBehavior;
-        container.style.scrollBehavior = 'auto';
         container.scrollTo({
           top: Math.min(Math.max(0, pageHost.offsetTop), maxTop),
           left: container.scrollLeft,
           behavior: 'auto',
         });
-        container.style.scrollBehavior = previousScrollBehavior;
       } else {
         pdfViewerRef.current?.scrollPageIntoView?.({
           pageNumber: appliedPage,
         });
+      }
+      if (container && previousScrollBehavior !== undefined) {
+        container.style.scrollBehavior = previousScrollBehavior;
       }
 
       currentPageRef.current = appliedPage;
@@ -486,12 +573,12 @@ export function usePdfScrollRestore({
   );
 
   useEffect(() => {
-    if (!pageSyncSignal || pageSyncSignal.token === lastPageSyncTokenRef.current) {
-      return;
+    if (!active || !pageSyncSignal || pageSyncSignal.token === lastPageSyncTokenRef.current) {
+      return undefined;
     }
 
     if (pageSyncSignal.context !== sourceSignature) {
-      return;
+      return undefined;
     }
 
     if (
@@ -501,7 +588,7 @@ export function usePdfScrollRestore({
       !pagesInitialized ||
       !pdfDocumentRef.current
     ) {
-      return;
+      return undefined;
     }
 
     const targetIndex = Math.min(
@@ -509,24 +596,49 @@ export function usePdfScrollRestore({
       pageCount - 1,
     );
 
-    // Wait until PDF.js has materialized the target page. Consuming the token before
-    // pagesinit lets the subsequent saved-position restore overwrite the sync jump.
-    if (!pageHosts[targetIndex]?.element) {
-      return;
-    }
+    const frame = window.requestAnimationFrame(() => {
+      if (pageSyncSignal.token === lastPageSyncTokenRef.current) {
+        return;
+      }
 
-    lastPageSyncTokenRef.current = pageSyncSignal.token;
-    const appliedPage = targetIndex + 1;
+      // Wait until PDF.js has materialized and laid out the target page at real
+      // non-zero geometry; consuming the token while hidden or before page-width
+      // rescale clamps scrollTo at 0 and bounces page 1 back to the paired pane.
+      const container = containerRef.current;
+      const targetElement = pageHosts[targetIndex]?.element;
+      const targetHeight = targetElement ? getPageElementHeight(targetElement) : 0;
+      if (
+        !container ||
+        container.clientHeight <= 0 ||
+        !targetElement ||
+        targetHeight <= 0 ||
+        (targetIndex > 0 && (container.scrollHeight <= container.clientHeight || targetElement.offsetTop <= 0))
+      ) {
+        return;
+      }
 
-    if (appliedPage === currentPageRef.current) {
+      lastPageSyncTokenRef.current = pageSyncSignal.token;
+      const appliedPage = targetIndex + 1;
+      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+      const expectedTargetTop = Math.min(Math.max(0, targetElement.offsetTop), maxTop);
+      const alreadyAtTarget =
+        appliedPage === currentPageRef.current &&
+        Math.abs(container.scrollTop - expectedTargetTop) <= Math.max(24, targetHeight * 0.25);
+
+      if (alreadyAtTarget) {
+        onPageSyncApplied?.(appliedPage, pageSyncSignal.token);
+        return;
+      }
+
+      // 对照同步必须即时定位，避免平滑滚动途经中间页时反向触发另一栏。
+      scrollToPage(targetIndex, 'auto');
       onPageSyncApplied?.(appliedPage, pageSyncSignal.token);
-      return;
-    }
+    });
 
-    // 对照同步必须即时定位，避免平滑滚动途经中间页时反向触发另一栏。
-    scrollToPage(targetIndex, 'auto');
-    onPageSyncApplied?.(appliedPage, pageSyncSignal.token);
+    return () => window.cancelAnimationFrame(frame);
   }, [
+    active,
+    containerRef,
     currentPageRef,
     lastPageSyncTokenRef,
     onPageSyncApplied,

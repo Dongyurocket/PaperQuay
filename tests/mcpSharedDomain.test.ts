@@ -194,8 +194,10 @@ test('desktop and MCP imports produce identical metadata and attachment naming',
     const desktopPaper = desktopResults[0].paper;
 
     // The MCP importer must create the same record from the same metadata; remove
-    // the desktop record first so duplicate detection does not mask the comparison.
+    // the desktop record and its copied file first so neither duplicate detection
+    // nor on-disk collision resolution masks the naming parity comparison.
     fixture.store.deletePaper(desktopPaper.id);
+    rmSync(desktopPaper.attachments[0].storedPath, { force: true });
 
     const mcpPdf = writePdf(fixture.dataDir, 'mcp-meta.pdf', 'mcp-meta');
     const mcpResult = fixture.service.importPdfs({
@@ -230,7 +232,7 @@ test('desktop and MCP imports produce identical metadata and attachment naming',
         metadata,
       }),
     );
-    assert.match(path.basename(mcpAttachment.storedPath), /^Ada_Lovelace_2024_Shared_Metadata_Paper__original__[0-9a-f]{8}\.pdf$/);
+    assert.equal(path.basename(mcpAttachment.storedPath), '2024_Lovelace_Shared_Metadata_Paper.pdf');
 
     // autoRenameFiles=false keeps the legacy `${paperId}-${fileName}` scheme in both paths.
     fixture.store.saveSettings({ ...settings, autoRenameFiles: false });

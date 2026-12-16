@@ -1,9 +1,14 @@
 import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 import {
   inspectLibraryPdfAssets,
+  listLibraryPdfAssetOperations,
   previewLibraryPdfAssetNames,
 } from '../../../services/library';
-import type { PdfAssetInventoryReport, PdfAssetNamePlan } from '../../../types/library';
+import type {
+  PdfAssetInventoryReport,
+  PdfAssetNamePlan,
+  PdfAssetOperationSummary,
+} from '../../../types/library';
 
 export interface PdfAssetAuditState {
   pdfAssetAuditOpen: boolean;
@@ -12,17 +17,19 @@ export interface PdfAssetAuditState {
   pdfAssetAuditError: string;
   pdfAssetInventory: PdfAssetInventoryReport | null;
   pdfAssetNamePlan: PdfAssetNamePlan | null;
+  pdfAssetOperations: PdfAssetOperationSummary[];
   duplicatePdfAttachmentIds: Set<string>;
   handleInspectPdfAssets: () => Promise<void>;
 }
 
-/** PDF 资产审计：检查已登记附件的存在性、hash 与命名计划（只读，不移动文件）。 */
+/** PDF 资产审计：检查已登记附件的存在性、hash、命名计划与近期改名操作记录。 */
 export function usePdfAssetAudit(): PdfAssetAuditState {
   const [pdfAssetAuditOpen, setPdfAssetAuditOpen] = useState(false);
   const [pdfAssetAuditLoading, setPdfAssetAuditLoading] = useState(false);
   const [pdfAssetAuditError, setPdfAssetAuditError] = useState('');
   const [pdfAssetInventory, setPdfAssetInventory] = useState<PdfAssetInventoryReport | null>(null);
   const [pdfAssetNamePlan, setPdfAssetNamePlan] = useState<PdfAssetNamePlan | null>(null);
+  const [pdfAssetOperations, setPdfAssetOperations] = useState<PdfAssetOperationSummary[]>([]);
   const duplicatePdfAttachmentIds = useMemo(
     () => new Set(pdfAssetInventory?.duplicateGroups.flatMap((group) => group.map((entry) => entry.attachmentId)) ?? []),
     [pdfAssetInventory],
@@ -33,12 +40,14 @@ export function usePdfAssetAudit(): PdfAssetAuditState {
     setPdfAssetAuditLoading(true);
     setPdfAssetAuditError('');
     try {
-      const [inventory, names] = await Promise.all([
+      const [inventory, names, operations] = await Promise.all([
         inspectLibraryPdfAssets(),
         previewLibraryPdfAssetNames(),
+        listLibraryPdfAssetOperations({ limit: 5 }),
       ]);
       setPdfAssetInventory(inventory);
       setPdfAssetNamePlan(names);
+      setPdfAssetOperations(operations ?? []);
     } catch (nextError) {
       setPdfAssetAuditError(nextError instanceof Error ? nextError.message : String(nextError));
     } finally {
@@ -53,6 +62,7 @@ export function usePdfAssetAudit(): PdfAssetAuditState {
     pdfAssetAuditError,
     pdfAssetInventory,
     pdfAssetNamePlan,
+    pdfAssetOperations,
     duplicatePdfAttachmentIds,
     handleInspectPdfAssets,
   };

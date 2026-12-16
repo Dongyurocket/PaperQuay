@@ -30,8 +30,15 @@ import type {
   LiteratureAttachment,
   LiteratureCategory,
   LiteraturePaper,
+  PdfAssetNamePlanRequest,
   PdfAssetInventoryReport,
   PdfAssetNamePlan,
+  PdfAssetOperationSummary,
+  PdfAssetRenameApplyRequest,
+  PdfAssetRenameApplyResult,
+  PdfAssetRollbackResult,
+  PdfNamingConfig,
+  PdfNamingValidationResult,
   MoveCategoryRequest,
   RelocateAttachmentRequest,
   RemoveAttachmentRequest,
@@ -91,11 +98,53 @@ export async function inspectLibraryPdfAssets(): Promise<PdfAssetInventoryReport
   }
 }
 
-export async function previewLibraryPdfAssetNames(): Promise<PdfAssetNamePlan> {
+export async function validateLibraryPdfNamingConfig(
+  request: { config?: Partial<PdfNamingConfig>; samplePaperId?: string } = {},
+): Promise<PdfNamingValidationResult> {
   try {
-    return await invoke<PdfAssetNamePlan>('library_plan_pdf_asset_names');
+    return await invoke<PdfNamingValidationResult>('library_validate_pdf_naming_config', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '校验 PDF 命名配置失败'));
+  }
+}
+
+export async function previewLibraryPdfAssetNames(
+  request?: PdfAssetNamePlanRequest,
+): Promise<PdfAssetNamePlan> {
+  try {
+    return await invoke<PdfAssetNamePlan>('library_plan_pdf_asset_names', { request });
   } catch (error) {
     throw new Error(toErrorMessage(error, '生成 PDF 命名预览失败'));
+  }
+}
+
+export async function applyLibraryPdfAssetNames(
+  request: PdfAssetRenameApplyRequest,
+): Promise<PdfAssetRenameApplyResult> {
+  try {
+    return await invoke<PdfAssetRenameApplyResult>('library_apply_pdf_asset_names', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '执行 PDF 文件名规范化失败'));
+  }
+}
+
+export async function rollbackLibraryPdfAssetOperation(
+  request: { operationId: string },
+): Promise<PdfAssetRollbackResult> {
+  try {
+    return await invoke<PdfAssetRollbackResult>('library_rollback_pdf_asset_operation', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '撤销 PDF 文件名规范化失败'));
+  }
+}
+
+export async function listLibraryPdfAssetOperations(
+  request: { limit?: number; activeOnly?: boolean } = {},
+): Promise<PdfAssetOperationSummary[]> {
+  try {
+    return await invoke<PdfAssetOperationSummary[]>('library_list_pdf_asset_operations', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '读取 PDF 改名操作记录失败'));
   }
 }
 

@@ -296,6 +296,139 @@ const COMMAND_SCHEMAS = {
     args: objectSchema({ settings: { type: 'object' } }, { required: ['settings'] }),
     result: { type: 'object' },
   },
+  library_validate_pdf_naming_config: {
+    args: objectSchema({
+      request: {
+        ...objectSchema(
+          {
+            config: { type: ['object', 'null'] },
+            samplePaperId: { type: ['string', 'null'] },
+          },
+          { additionalProperties: true },
+        ),
+        type: ['object', 'null'],
+      },
+    }),
+    result: objectSchema(
+      {
+        valid: { type: 'boolean' },
+        errors: { type: 'array', items: { type: 'object' } },
+        warnings: { type: 'array', items: { type: 'string' } },
+        samples: { type: ['object', 'null'] },
+      },
+      { required: ['valid', 'errors', 'warnings'], additionalProperties: true },
+    ),
+  },
+  library_plan_pdf_asset_names: {
+    args: objectSchema({
+      request: {
+        ...objectSchema({}, { additionalProperties: true }),
+        type: ['object', 'null'],
+      },
+    }),
+    result: objectSchema(
+      {
+        planHash: { type: 'string' },
+        operations: { type: 'array', items: { type: 'object' } },
+        summary: { type: 'object' },
+      },
+      { required: ['planHash', 'operations'], additionalProperties: true },
+    ),
+  },
+  library_apply_pdf_asset_names: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            planHash: { type: 'string' },
+            attachmentIds: stringArraySchema(),
+            scope: { type: ['object', 'null'] },
+            overrideConfig: { type: ['object', 'null'] },
+          },
+          { required: ['planHash'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        operationId: { type: 'string' },
+        status: { type: 'string', enum: ['completed', 'partial', 'failed', 'noop'] },
+        renamedCount: { type: 'integer', minimum: 0 },
+        skippedCount: { type: 'integer', minimum: 0 },
+        failedCount: { type: 'integer', minimum: 0 },
+        pathMap: { type: 'object' },
+        updatedPapers: { type: 'array', items: { type: 'object' } },
+        items: { type: 'array', items: { type: 'object' } },
+      },
+      {
+        required: [
+          'operationId',
+          'status',
+          'renamedCount',
+          'skippedCount',
+          'failedCount',
+          'pathMap',
+          'updatedPapers',
+          'items',
+        ],
+        additionalProperties: true,
+      },
+    ),
+  },
+  library_rollback_pdf_asset_operation: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            operationId: { type: 'string' },
+          },
+          { required: ['operationId'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        operationId: { type: 'string' },
+        status: { type: 'string', enum: ['rolled-back', 'partial', 'failed'] },
+        rolledBackCount: { type: 'integer', minimum: 0 },
+        conflictCount: { type: 'integer', minimum: 0 },
+        failedCount: { type: 'integer', minimum: 0 },
+        pathMap: { type: 'object' },
+        updatedPapers: { type: 'array', items: { type: 'object' } },
+        items: { type: 'array', items: { type: 'object' } },
+      },
+      {
+        required: [
+          'operationId',
+          'status',
+          'rolledBackCount',
+          'conflictCount',
+          'failedCount',
+          'pathMap',
+          'updatedPapers',
+          'items',
+        ],
+        additionalProperties: true,
+      },
+    ),
+  },
+  library_list_pdf_asset_operations: {
+    args: objectSchema({
+      request: {
+        ...objectSchema(
+          {
+            limit: { type: 'integer', minimum: 1, maximum: 500 },
+            activeOnly: { type: 'boolean' },
+          },
+          { additionalProperties: true },
+        ),
+        type: ['object', 'null'],
+      },
+    }),
+    result: { type: 'array', items: { type: 'object' } },
+  },
   library_import_pdfs: {
     args: objectSchema(
       {

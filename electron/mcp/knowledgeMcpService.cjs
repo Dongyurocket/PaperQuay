@@ -25,6 +25,7 @@ const papersDomain = require('./domains/papers.cjs');
 const paperBriefsDomain = require('./domains/paperBriefs.cjs');
 const papersWriteDomain = require('./domains/papersWrite.cjs');
 const translatedPdfsDomain = require('./domains/translatedPdfs.cjs');
+const pdfNamingDomain = require('./domains/pdfNaming.cjs');
 const notesDomain = require('./domains/notes.cjs');
 const ragDomain = require('./domains/rag.cjs');
 const graphDomain = require('./domains/graph.cjs');
@@ -348,6 +349,10 @@ class PaperQuayKnowledgeService {
   attachTranslatedPdf(options = {}) { return translatedPdfsDomain.attachTranslatedPdf(this, options); }
   /** @param {Record<string, any>} [options] */
   removeTranslatedPdf(options = {}) { return translatedPdfsDomain.removeTranslatedPdf(this, options); }
+  /** @param {Record<string, any>} [options] */
+  previewPdfFilenameNormalization(options = {}) { return pdfNamingDomain.previewPdfFilenameNormalization(this, options); }
+  /** @param {Record<string, any>} [options] */
+  normalizePdfFilenames(options = {}) { return pdfNamingDomain.normalizePdfFilenames(this, options); }
 }
 
 module.exports = {

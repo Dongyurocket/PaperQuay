@@ -1018,11 +1018,12 @@ async function downloadRetainPdfEndpoint(apiBase, jobId, suffix, destinationPath
   return destinationPath;
 }
 
-/** @param {{store: any; appPaths: any; appSettings?: any; polling?: {delay?: (ms: number) => Promise<void>; retryDelays?: number[]; intervalMs?: number}; detectFn?: Function; ensureFn?: Function}} context */
-function createRetainPdfIntegration({
-  store, appPaths, appSettings, polling = {},
-  detectFn = detectRetainPdf, ensureFn = ensureRetainPdfRunning,
-}) {
+/** @param {{store: any; appPaths: any; appSettings?: any; polling?: {delay?: (ms: number) => Promise<void>; retryDelays?: number[]; intervalMs?: number}; detectFn?: Function; ensureFn?: Function; getActiveRetainPdfPaperIds?: () => string[]}} context */
+function createRetainPdfIntegration(context) {
+  const {
+    store, appPaths, appSettings, polling = {},
+    detectFn = detectRetainPdf, ensureFn = ensureRetainPdfRunning,
+  } = context;
   async function normalizedConfig(raw, detected) {
     let secrets = {};
     try {
@@ -1195,6 +1196,7 @@ function createRetainPdfIntegration({
         sourcePath: destinationPath,
         kind: 'translated-pdf',
         language: 'zh-CN',
+        variant: 'sbs',
         settings: store.loadSettings(),
         appPaths,
         persist: async () => store.savePaper(paper),
@@ -1687,6 +1689,12 @@ function createRetainPdfIntegration({
     const detected = await ensureFn();
     if (!detected.running || !detected.apiBase) throw new Error('RetainPDF 服务未运行');
     return downloadSideBySideForRecord(record, detected.apiBase);
+  }
+
+  if (context && typeof context === 'object') {
+    context.getActiveRetainPdfPaperIds = () => [...jobs.values()]
+      .filter((record) => isActiveStatus(record.status))
+      .map((record) => record.paperId);
   }
 
   return {

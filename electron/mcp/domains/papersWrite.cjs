@@ -164,7 +164,8 @@ function importPdfs(service, {
 
       const paperId = id('paper');
       const attachmentId = id('att');
-      const fileName = safeFileName(fileNameFromPath(sourcePath));
+      const originalFileName = safeFileName(fileNameFromPath(sourcePath));
+      let fileName = originalFileName;
       storedPath = sourcePath;
       /** @type {string | null} */
       let relativePath = null;
@@ -173,12 +174,14 @@ function importPdfs(service, {
           settings,
           paperId,
           attachmentId,
-          fileName,
+          fileName: originalFileName,
           metadata: itemMeta,
+          storageDir,
         });
         storedPath = path.join(storageDir, storedName);
         fs.copyFileSync(sourcePath, storedPath);
         relativePath = path.relative(storageDir, storedPath);
+        fileName = storedName;
       }
       const stat = fs.statSync(storedPath);
 
@@ -191,6 +194,7 @@ function importPdfs(service, {
         categoryIds: resolvedCategoryId ? [resolvedCategoryId] : [],
         attachment: {
           originalPath: sourcePath,
+          originalFileName,
           storedPath,
           relativePath,
           fileName,

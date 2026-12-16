@@ -27,6 +27,7 @@ import { reorderPaperList } from '../literatureLibraryUtils';
 import { emitNativePaperUpdated } from '../libraryEvents';
 import type { PaperSelection } from '../paperSelection';
 import type { LibraryCatalog } from './useLibraryCatalog';
+import type { PdfNormalizeDialogRequest } from '../dialogs/PdfFilenameNormalizeDialog';
 
 type LocaleText = (zh: string, en: string) => string;
 
@@ -62,6 +63,8 @@ export interface BatchOperationsOptions {
   paperSelectionRef: MutableRefObject<PaperSelection>;
   resolveSelectedPapers: (ids: string[]) => Promise<LiteraturePaper[]>;
   clearMultiSelection: () => void;
+  onPdfNamingSync?: (paperIds: string[], kind: 'metadata' | 'translatedLanguage') => void | Promise<void>;
+  openPdfNormalizeDialog?: (request: PdfNormalizeDialogRequest) => void;
 }
 
 export interface BatchOperationsState {
@@ -84,6 +87,7 @@ export interface BatchOperationsState {
   ) => Promise<void>;
   handleBeginBatchTranslatedPdfLanguage: () => Promise<void>;
   handleSaveBatchTranslatedPdfLanguage: (changes: TranslatedPdfLanguageChange[]) => Promise<void>;
+  handleOpenBatchPdfNormalizeDialog: () => Promise<void>;
 }
 
 export function countAffectedRagIndexes(
@@ -111,6 +115,8 @@ export function useBatchOperations({
   paperSelectionRef,
   resolveSelectedPapers,
   clearMultiSelection,
+  onPdfNamingSync,
+  openPdfNormalizeDialog,
 }: BatchOperationsOptions): BatchOperationsState {
   const {
     selectedCategory,
@@ -456,10 +462,36 @@ export function useBatchOperations({
       }
       setTranslatedPdfLanguageBatch(null);
       setStatusMessage(l(`已更新 ${result.changedCount} 个译版语言`, `Updated ${result.changedCount} translated PDF languages`));
+      void onPdfNamingSync?.(
+        result.papers.map((paper) => paper.id),
+        'translatedLanguage',
+      );
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : l('批量更新失败，请刷新预览后重试', 'Batch update failed; refresh the preview and retry'));
       throw nextError;
     } finally { setBatchWorking(false); }
+  };
+
+  const handleOpenBatchPdfNormalizeDialog = async () => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+    const selectedIds = paperSelectionRef.current.ids;
+    if (selectedIds.length === 0) return;
+    try {
+      const selectedPapers = await resolveSelectedPapers(selectedIds);
+      const paperIds = selectedPapers.length > 0
+        ? selectedPapers.map((paper) => paper.id)
+        : selectedIds;
+      openPdfNormalizeDialog?.({ scope: { paperIds } });
+    } catch (nextError) {
+      const message = nextError instanceof Error
+        ? nextError.message
+        : l('读取选中文献失败', 'Failed to load the selected papers');
+      setError(message);
+      setStatusMessage(message);
+    }
   };
 
   return {
@@ -478,5 +510,6 @@ export function useBatchOperations({
     handlePaperReorder,
     handleBeginBatchTranslatedPdfLanguage,
     handleSaveBatchTranslatedPdfLanguage,
+    handleOpenBatchPdfNormalizeDialog,
   };
 }

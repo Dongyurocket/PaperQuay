@@ -114,6 +114,7 @@ import {
   computeMineruBlocksContentSignature,
 } from '../documentReaderSummarySource';
 import { formatReaderDocumentSource } from '../readerWorkspaceShared';
+import { computeReaderPathHotSync } from '../readerPdfPathSync.ts';
 
 
 function requestDeferredReaderStartupWork(callback: () => void) {
@@ -236,14 +237,53 @@ export function useReaderDocument(state: ReaderTabState) {
     cancelDeferredStartupWorkRef.current = null;
   }, []);
 
+  const hotSyncStateRef = useRef({
+    currentDocument,
+    pdfPath,
+    pdfSource,
+    paperSummarySourceKey,
+  });
+  hotSyncStateRef.current = {
+    currentDocument,
+    pdfPath,
+    pdfSource,
+    paperSummarySourceKey,
+  };
+
   useEffect(() => {
-    setCurrentDocument((current) =>
-      current.workspaceId === document.workspaceId &&
-      (current.translatedPdfPath ?? '') !== (document.translatedPdfPath ?? '')
-        ? { ...current, translatedPdfPath: document.translatedPdfPath }
-        : current,
-    );
-  }, [document.translatedPdfPath, document.workspaceId, setCurrentDocument]);
+    const snapshot = hotSyncStateRef.current;
+    const synced = computeReaderPathHotSync({
+      currentDocument: snapshot.currentDocument,
+      incomingDocument: document,
+      currentPdfPath: snapshot.pdfPath,
+      currentPdfSource: snapshot.pdfSource,
+      currentSummarySourceKey: snapshot.paperSummarySourceKey,
+      scrollPositions: pdfScrollPositionsRef.current,
+      readingHeatmaps: pdfReadingHeatmapsRef.current,
+    });
+    if (!synced.changed) return;
+
+    pdfScrollPositionsRef.current = synced.nextScrollPositions;
+    pdfReadingHeatmapsRef.current = synced.nextReadingHeatmaps;
+    setCurrentDocument(synced.nextDocument);
+    if (synced.nextPdfPath !== snapshot.pdfPath) {
+      setPdfPath(synced.nextPdfPath);
+    }
+    if (synced.nextPdfSource !== snapshot.pdfSource) {
+      setPdfSource(synced.nextPdfSource);
+    }
+    if (synced.nextSummarySourceKey !== snapshot.paperSummarySourceKey) {
+      setPaperSummarySourceKey(synced.nextSummarySourceKey);
+    }
+  }, [
+    document,
+    pdfReadingHeatmapsRef,
+    pdfScrollPositionsRef,
+    setCurrentDocument,
+    setPaperSummarySourceKey,
+    setPdfPath,
+    setPdfSource,
+  ]);
   const handleAttachTranslatedPdf = useCallback(async () => {
       if (!onAttachTranslatedPdf || currentDocument.source !== 'native-library') {
         return;
@@ -417,8 +457,23 @@ export function useReaderDocument(state: ReaderTabState) {
       () => effectiveSourceKey || (pdfSource ? getPdfSourceSignature(pdfSource, pdfPath || currentDocument.workspaceId) : ''),
       [currentDocument.workspaceId, effectiveSourceKey, pdfPath, pdfSource],
     );
+  const pendingHotSync = computeReaderPathHotSync({
+    currentDocument,
+    incomingDocument: document,
+    currentPdfPath: pdfPath,
+    currentPdfSource: pdfSource,
+    currentSummarySourceKey: paperSummarySourceKey,
+    scrollPositions: pdfScrollPositionsRef.current,
+    readingHeatmaps: pdfReadingHeatmapsRef.current,
+  });
+  const effectiveScrollPositions = pendingHotSync.changed
+    ? pendingHotSync.nextScrollPositions
+    : pdfScrollPositionsRef.current;
+  const effectiveReadingHeatmaps = pendingHotSync.changed
+    ? pendingHotSync.nextReadingHeatmaps
+    : pdfReadingHeatmapsRef.current;
   const pdfScrollPosition = pdfScrollSourceKey
-      ? pdfScrollPositionsRef.current[pdfScrollSourceKey] ?? null
+      ? effectiveScrollPositions[pdfScrollSourceKey] ?? null
       : null;
   const recordLibraryReadingPosition = useLibraryReadingTracking({
       document: currentDocument,
@@ -429,7 +484,7 @@ export function useReaderDocument(state: ReaderTabState) {
       position: pdfScrollPosition,
     });
   const pdfReadingHeatmap = pdfScrollSourceKey
-      ? pdfReadingHeatmapsRef.current[pdfScrollSourceKey] ?? null
+      ? effectiveReadingHeatmaps[pdfScrollSourceKey] ?? null
       : null;
   const saveCurrentPaperHistory = useCallback(
       (

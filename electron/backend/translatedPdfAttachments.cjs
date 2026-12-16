@@ -10,7 +10,11 @@ const {
   now,
   safeFileName,
 } = require('./utils.cjs');
-const { buildPdfAssetFileName } = require('./pdfAssetGovernance.cjs');
+const {
+  buildNormalizedPdfFileName,
+  readDirectoryOccupiedNamesSync,
+  resolvePdfNamingConfig,
+} = require('../shared/pdfNamingEngine.cjs');
 const { comparablePath } = require('../shared/pathUtils.cjs');
 
 function isSamePath(left, right) {
@@ -108,6 +112,7 @@ async function addTranslatedPdfAttachment({
   sourcePath,
   kind = 'translated-pdf',
   language = 'und',
+  variant = '',
   settings,
   appPaths,
   pathPolicy,
@@ -148,18 +153,40 @@ async function addTranslatedPdfAttachment({
   if (existingTranslated) {
     return { attachment: existingTranslated, replaced: false, duplicate: true, pageCountMismatch: null };
   }
-  const fileName = safeFileName(fileNameFromPath(cleanSource));
+  const sourceFileName = safeFileName(fileNameFromPath(cleanSource));
   const attachmentId = id('att');
-  const storedName = buildPdfAssetFileName({
-    author: paper.authors?.[0]?.name,
-    institution: paper.institution || paper.publisher,
-    year: paper.year,
-    title: paper.title,
-    role: 'translated',
-    language: attachmentLanguage,
-    stableId: attachmentId,
-    fileNamingRule: settings?.fileNamingRule,
-  });
+  const occupiedNames = readDirectoryOccupiedNamesSync(targetDir);
+  let storedName;
+  if (settings?.autoRenameFiles === false) {
+    const baseCandidate = `${attachmentId}-${sourceFileName}`;
+    storedName = occupiedNames.has(baseCandidate.toLowerCase())
+      ? `${attachmentId}-${Date.now().toString(36)}-${sourceFileName}`
+      : baseCandidate;
+  } else {
+    const namingConfig = resolvePdfNamingConfig(settings || {});
+    const primaryOriginal = (paper.attachments || []).find((att) => att?.kind === 'pdf' && att?.storedPath);
+    const originalStem = buildNormalizedPdfFileName({
+      paper,
+      fallbackFileName: primaryOriginal?.originalPath || primaryOriginal?.fileName || '',
+      role: 'original',
+      stableId: primaryOriginal?.id || paper.id,
+      pdfNamingConfig: namingConfig,
+      directoryPath: targetDir,
+    }).stem;
+    storedName = buildNormalizedPdfFileName({
+      paper,
+      fallbackFileName: sourceFileName,
+      role: 'translated',
+      language: attachmentLanguage,
+      variant: cleanString(variant),
+      originalStem,
+      stableId: attachmentId,
+      pdfNamingConfig: namingConfig,
+      directoryPath: targetDir,
+      occupiedNames,
+    }).fileName;
+  }
+  const fileName = storedName;
   const storedPath = path.join(targetDir, storedName);
   const replaced = (paper.attachments || []).filter((attachment) => attachment.kind === attachmentKind);
   const createdAt = Math.max(now(), ...replaced.map((attachment) => (Number(attachment.createdAt) || 0) + 1));

@@ -70,6 +70,8 @@ interface LiteraturePaperDetailsProps {
   onSetRagMembership?: (paper: LiteraturePaper, enabled: boolean) => void;
   onIndexPaperRag?: (paper: LiteraturePaper) => void;
   onDeletePaper?: (paper: LiteraturePaper) => void;
+  onNormalizePdfNames?: (paper: LiteraturePaper) => void;
+  onNormalizeTranslatedPdfNames?: (paper: LiteraturePaper) => void;
 }
 
 type InlineFieldKey = 'title' | 'year' | 'doi';
@@ -215,6 +217,8 @@ export default function LiteraturePaperDetails({
   onSetRagMembership,
   onIndexPaperRag,
   onDeletePaper,
+  onNormalizePdfNames,
+  onNormalizeTranslatedPdfNames,
 }: LiteraturePaperDetailsProps) {
   const l = useLocaleText();
   const rootRef = useRef<HTMLElement | null>(null);
@@ -479,6 +483,7 @@ export default function LiteraturePaperDetails({
         onSetRagMembership?.(paper, paper.ragEnabled === false);
       } },
       ...fileLocationEntries,
+      { id: 'normalize-pdf-filenames', label: l('规范化 PDF 文件名…', 'Normalize PDF Filenames…'), icon: <FileText className="h-4 w-4" />, disabled: !onNormalizePdfNames, onSelect: () => onNormalizePdfNames?.(paper) },
       { type: 'separator', id: 'paper-menu-delete-separator' },
       { id: 'delete-paper', label: l('删除文献…', 'Delete Paper…'), tone: 'danger', icon: <Trash2 className="h-4 w-4" />, disabled: !onDeletePaper, onSelect: () => onDeletePaper?.(paper) },
     ];
@@ -575,6 +580,7 @@ export default function LiteraturePaperDetails({
             onAttachTranslatedPdf={onAttachTranslatedPdf}
             onRemoveTranslatedPdf={onRemoveTranslatedPdf}
             onSetTranslatedPdfLanguage={() => setLanguageDialogOpen(true)}
+            onNormalizeTranslatedPdfNames={onNormalizeTranslatedPdfNames}
           />
 
           <PaperRagPanel

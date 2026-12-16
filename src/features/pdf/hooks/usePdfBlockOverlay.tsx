@@ -304,11 +304,13 @@ export function usePdfBlockOverlay({
       return;
     }
 
+    let viewerChanged = false;
     try {
       const previous = layoutViewportRef.current;
       const width = container.clientWidth;
       const height = container.clientHeight;
-      if (!previous || previous.viewer !== pdfViewer || previous.width !== width || previous.height !== height) {
+      viewerChanged = !previous || previous.viewer !== pdfViewer;
+      if (!previous || viewerChanged || previous.width !== width || previous.height !== height) {
         layoutViewportRef.current = { viewer: pdfViewer, width, height };
         // PDF.js update() renders visible pages but does not recalculate fit scales.
         // Reapply only fit presets; a user's numeric zoom must survive resizing.
@@ -322,7 +324,8 @@ export function usePdfBlockOverlay({
       // PDF.js can throw while a document is still being attached.
     }
 
-    if (syncPageHosts()) {
+    const hostsChanged = syncPageHosts();
+    if (hostsChanged || viewerChanged) {
       retrySavedScrollRestoreRef.current();
     }
   }, [

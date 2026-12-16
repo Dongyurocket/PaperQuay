@@ -439,6 +439,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   const pendingLeftPageSyncTokenRef = useRef<number | null>(null);
   const pageSyncTokenRef = useRef(0);
   const pdfCompareContextRef = useRef('');
+  const pdfCompareWorkspaceRef = useRef('');
   const pdfScrollPageRef = useRef(pdfScrollPosition?.page);
   pdfScrollPageRef.current = pdfScrollPosition?.page;
   const pdfCompareContextKey = [
@@ -449,9 +450,10 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   const rightPageSyncContext = translatedPdfPath ? `local:${translatedPdfPath}` : '';
 
   useEffect(() => {
-    const contextChanged = pdfCompareContextRef.current !== pdfCompareContextKey;
+    const workspaceChanged = pdfCompareWorkspaceRef.current !== currentDocument.workspaceId;
+    pdfCompareWorkspaceRef.current = currentDocument.workspaceId;
     pdfCompareContextRef.current = pdfCompareContextKey;
-    const initialPage = contextChanged
+    const initialPage = workspaceChanged
       ? pdfScrollPageRef.current ?? 1
       : lastLeftPageRef.current ?? pdfScrollPageRef.current ?? 1;
     lastLeftPageRef.current = initialPage;
@@ -468,7 +470,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     } else {
       pendingRightPageSyncTokenRef.current = null;
     }
-  }, [pdfCompareMode, pdfCompareContextKey, pdfCompareSyncEnabled, leftPageSyncContext, rightPageSyncContext]);
+  }, [currentDocument.workspaceId, pdfCompareMode, pdfCompareContextKey, pdfCompareSyncEnabled, leftPageSyncContext, rightPageSyncContext]);
 
   const handleLeftPdfPageChange = useCallback(
     (page: number) => {
@@ -621,6 +623,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               >
                 {pdfCompareMode ? (
                   <TranslatedPdfPane
+                    workspaceKey={currentDocument.workspaceId}
                     translatedPdfPath={translatedPdfPath}
                     fileName={translatedPdfPath ? getFileNameFromPath(translatedPdfPath) : ''}
                     pageSyncSignal={rightPageSyncSignal}

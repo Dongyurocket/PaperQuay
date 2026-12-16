@@ -107,7 +107,7 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     ) as AttachmentResult | undefined;
     assert.ok(firstAttachment);
     assert.equal(firstAttachment.storedPath.includes('translated-pdfs'), true);
-    assert.match(firstAttachment.storedPath, /translated-zh-CN/);
+    assert.match(firstAttachment.storedPath, /_zh-CN\.pdf$/);
     assert.equal(firstAttachment.language, 'zh-CN');
     assert.equal(existsSync(firstAttachment.storedPath), true);
     assert.equal(readFileSync(firstAttachment.storedPath, 'utf8'), '%PDF-1.7\ntranslated-v1\n');

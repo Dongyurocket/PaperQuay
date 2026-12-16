@@ -8,6 +8,7 @@ import type {
   PdfScrollPosition,
 } from '../types/reader';
 import { capAnnotationQuote } from '../features/reader/selectionGuards.ts';
+import { remapPaperHistoryRecordPaths } from '../features/reader/readerPdfPathSync.ts';
 import { emitToast } from '../ui/toastBridge.ts';
 
 const PAPER_HISTORY_LEGACY_KEY = 'paper-reader-paper-history-v1';
@@ -715,6 +716,56 @@ export function removePaperHistory(workspaceId: string): void {
   if (cachedHistoryMap) {
     delete cachedHistoryMap[workspaceId];
   }
+}
+
+/**
+ * PDF 原地改名/回滚后，按 `pathMap` 增量重映射受影响文献的历史记录分片，
+ * 保活阅读滚动位置、热力图、最近打开路径与 AI 摘要缓存键。
+ */
+export function remapPaperHistoryPaths(
+  pathMap: Record<string, string>,
+  workspaceIds?: string[],
+): number {
+  if (!pathMap || Object.keys(pathMap).length === 0) return 0;
+
+  const targetIds = new Set<string>();
+  if (Array.isArray(workspaceIds) && workspaceIds.length > 0) {
+    for (const workspaceId of workspaceIds) {
+      if (workspaceId) targetIds.add(workspaceId);
+    }
+  } else {
+    for (const entry of readIndex()) {
+      if (entry.workspaceId) targetIds.add(entry.workspaceId);
+    }
+    if (cachedHistoryMap) {
+      for (const workspaceId of Object.keys(cachedHistoryMap)) {
+        if (workspaceId) targetIds.add(workspaceId);
+      }
+    }
+    if (typeof localStorage !== 'undefined') {
+      try {
+        for (let index = 0; index < localStorage.length; index += 1) {
+          const key = localStorage.key(index);
+          if (key && key.startsWith(PAPER_HISTORY_RECORD_PREFIX)) {
+            const workspaceId = key.slice(PAPER_HISTORY_RECORD_PREFIX.length);
+            if (workspaceId) targetIds.add(workspaceId);
+          }
+        }
+      } catch {}
+    }
+  }
+
+  let updatedCount = 0;
+  for (const workspaceId of targetIds) {
+    const existing = loadPaperHistory(workspaceId);
+    if (!existing) continue;
+    const { record: remapped, changed } = remapPaperHistoryRecordPaths(existing, pathMap);
+    if (!changed) continue;
+    savePaperHistory(remapped);
+    updatedCount += 1;
+  }
+
+  return updatedCount;
 }
 
 export interface LegacyMigratedQaSession extends DocumentChatSession {

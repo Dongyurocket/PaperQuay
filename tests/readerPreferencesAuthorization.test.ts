@@ -48,9 +48,9 @@ async function flushMicrotasks() {
 }
 
 const PREFS_LUCIDE_ICONS = [
-  'Archive', 'BookOpenText', 'Cpu', 'Database', 'Eye', 'EyeOff', 'FolderOpen',
-  'Languages', 'Library', 'Loader2', 'MessageSquareText', 'RefreshCw', 'ScanText',
-  'Settings2', 'Wrench', 'X',
+  'AlertTriangle', 'Archive', 'BookOpenText', 'CheckCircle2', 'Cpu', 'Database',
+  'Eye', 'EyeOff', 'FolderOpen', 'Info', 'Languages', 'Library', 'Loader2',
+  'MessageSquareText', 'RefreshCw', 'ScanText', 'Settings2', 'Wrench', 'X',
 ];
 
 const NOTES_LUCIDE_ICONS = [

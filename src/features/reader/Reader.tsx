@@ -44,6 +44,7 @@ import type {
   LiteraturePaperTaskState,
 } from '../../types/library';
 import { ATTACHMENT_KIND_TRANSLATED_PDF } from '../../utils/libraryPaper';
+import { remapPaperHistoryPaths } from '../../utils/paperHistory';
 import type {
   RagStorageStats,
   DocumentChatSession,
@@ -1224,13 +1225,17 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     }
   }, [translatedPdfAttachDraft, resolvedLibraryPapers, l, librarySettings?.storageDir, handleWorkspaceItemResolved, setError, setStatusMessage]);
 
-  // 文献库视图中附加/移除翻译版 PDF 后，同步更新已打开的阅读标签页文档
+  // 文献库视图中附加/移除/改名 PDF 后，同步重映射阅读历史并热更新已打开的阅读标签页文档
   useEffect(() => {
     const handleNativePaperUpdated = (event: Event) => {
       const detail = (event as CustomEvent<NativePaperUpdatedEventDetail>).detail;
 
       if (!detail?.paper) {
         return;
+      }
+
+      if (detail.pathMap && Object.keys(detail.pathMap).length > 0) {
+        remapPaperHistoryPaths(detail.pathMap, [`native-library:${detail.paper.id}`]);
       }
 
       setResolvedLibraryPapers((current) => ({ ...current, [detail.paper.id]: detail.paper }));

@@ -528,7 +528,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 ## 8. MCP 与外部 Agent 接入
 
 - **启动方式**：安装版服务位于 `resources/paperquay-mcp/server.cjs`（附带 `schemaVersion: 2` 源码图清单与 `paperquay-mcp.cmd` / `paperquay-mcp.sh` 启动包装器）。“设置 → MCP 服务”支持切换**标准模式**（用应用自带 Electron 和 `ELECTRON_RUN_AS_NODE=1` 启动，无需另装 Node.js）与**免环境变量兼容模式**（Windows 经 `cmd.exe /d /c` 启动 `paperquay-mcp.cmd`，适用于禁用 `env` 的客户端；AppImage 保持标准模式），也可用系统 Node.js ≥ 22.13 绝对路径直连 `server.cjs`，按客户端（Proma、`Claude / Cursor / Antigravity`、`Codex`）一键生成配置。
-- **能力**：支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商与会话级 `structuredContent`（`>= 2025-03-26`），共提供 **44 个工具（27 个只读、17 个写入）**、**4 个 MCP Resources**（`library/overview`、离线打包的 `notes/charter`、`paper/{paperId}/brief`、`paper/{paperId}/outline`）与 **6 个 MCP Prompts**（`paperquay_xray_paper` 等）。能力涵盖文献检索与详情；文库统计、单篇与批量精读上下文（`get_paper_brief`/`get_papers_brief`）、章节大纲（支持 `parse-edits` FNV-1a-64 指纹校验）、参考文献与引用导出、PDF 批注读取、图表公式目录与读取（`list_paper_figures_and_tables`/`read_paper_figure`）、只读 QA 会话检索与读取（`list_qa_sessions`/`get_qa_session`）、单篇知识图谱邻域（`get_paper_graph_neighbors`）；知识库混合检索（支持单篇 `paperId` 或多篇 `paperIds`）、正文切片（默认 `sourceType: "auto"` 按页优先 MinerU、缺页回退 PDF，支持页范围、`offset` 分页、`blockId`/`chunkId` + `around` 邻域定位与 `maxChars` 预算，统一返回 `locatorState`）；Zotero 预检与同步；文库写入（删除文献同事务级联清理 QA 会话）；笔记维护（含只读 `notes_fts` 滞后探测与 LIKE 补全）。所有工具在调用前均执行严格参数校验（未知字段、缺必填项或类型/枚举/范围错误返回 `INVALID_ARGUMENTS` 附拼写建议与结构化错误信封 `retryable`/`recoveryHint`），大纲、概览、批注与图表全线双标 0-based `pageIndex` 与 1-based `pageNumber`。仓库 `skills/` 配套 5 个自包含 Skill（含 `paperquay-research-workflow` 路由器与递归同步脚本）。
+- **能力**：支持 `2025-06-18` / `2025-03-26` / `2024-11-05` 协议协商与会话级 `structuredContent`（`>= 2025-03-26`），共提供 **46 个工具（28 个只读、18 个写入）**、**4 个 MCP Resources**（`library/overview`、离线打包的 `notes/charter`、`paper/{paperId}/brief`、`paper/{paperId}/outline`）与 **6 个 MCP Prompts**（`paperquay_xray_paper` 等）。能力涵盖文献检索与详情；文库统计、单篇与批量精读上下文（`get_paper_brief`/`get_papers_brief`）、章节大纲（支持 `parse-edits` FNV-1a-64 指纹校验）、参考文献与引用导出、PDF 批注读取、图表公式目录与读取（`list_paper_figures_and_tables`/`read_paper_figure`）、只读 QA 会话检索与读取（`list_qa_sessions`/`get_qa_session`）、单篇知识图谱邻域（`get_paper_graph_neighbors`）；知识库混合检索（支持单篇 `paperId` 或多篇 `paperIds`）、正文切片（默认 `sourceType: "auto"` 按页优先 MinerU、缺页回退 PDF，支持页范围、`offset` 分页、`blockId`/`chunkId` + `around` 邻域定位与 `maxChars` 预算，统一返回 `locatorState`）；Zotero 预检与同步；文库写入（含原版与译版 PDF 文件名正则化预览/执行/撤销，删除文献同事务级联清理 QA 会话）；笔记维护（含只读 `notes_fts` 滞后探测与 LIKE 补全）。所有工具在调用前均执行严格参数校验（未知字段、缺必填项或类型/枚举/范围错误返回 `INVALID_ARGUMENTS` 附拼写建议与结构化错误信封 `retryable`/`recoveryHint`），大纲、概览、批注与图表全线双标 0-based `pageIndex` 与 1-based `pageNumber`。仓库 `skills/` 配套 5 个自包含 Skill（含 `paperquay-research-workflow` 路由器与递归同步脚本）。
 - **写入护栏**：
   1. `PAPERQUAY_MCP_WRITE=off` 时全局只读，优先级最高。
   2. 检测到桌面应用运行时默认拒绝写入。运行标记损坏或无法读取时，同样拒绝。
@@ -555,7 +555,7 @@ PaperQuay 内置 MCP stdio 服务。Codex、Claude 等外部 Agent 无需打开�
 | 分组 | 分区 | 关键项 |
 | --- | --- | --- |
 | 常规与文库 | 通用 | 界面语言、主题、基础行为、笔记与 Vault（引用样式、定时同步） |
-| 常规与文库 | 文库与 Zotero | 文献存储目录、导入规则与文库显示（含阅读热力）、命名规则、分类文件夹、OpenAlex Key / mailto、Zotero 目录 |
+| 常规与文库 | 文库与 Zotero | 文献存储目录、导入规则与文库显示（含阅读热力）、原版与译版 PDF 命名模板及自定义正则清洗规则与实时试算、分类文件夹、OpenAlex Key / mailto、Zotero 目录 |
 | 常规与文库 | 阅读显示 | 字体排版（无衬线/学术衬线）、滚动联动、阅读热力、布局与结构块显示选项 |
 | 解析与 AI | AI 模型 | 模型预设（基础连接 / 上下文窗口 / 工具调用 `supportsTools` 与视觉 `supportsVision` 能力）、功能角色绑定、本地 RAG Embedding |
 | 解析与 AI | 文档解析 | RetainPDF 凭证覆盖（PaddleOCR / MinerU / 翻译密钥与一键复用）、MinerU API Key、默认模型版本（`vlm`/`pipeline`）/语言/OCR 模式、缓存目录、自动解析、批量任务、图片引用修复、扫描并清理冗余缓存 |

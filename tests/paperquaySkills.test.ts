@@ -70,6 +70,8 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'delete_papers',
     'attach_translated_pdf',
     'remove_translated_pdf',
+    'preview_pdf_filename_normalization',
+    'normalize_pdf_filenames',
   ],
   'paperquay-notes': [
     'search_notes',

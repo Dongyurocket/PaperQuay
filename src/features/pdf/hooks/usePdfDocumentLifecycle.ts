@@ -411,8 +411,13 @@ export function usePdfDocumentLifecycle({
 
         handlePagesInit = () => {
           viewerApiRef.current.primeSavedScrollPage?.(pdfViewer, pdfViewer.pagesCount);
-          pdfViewer.currentScaleValue = 'page-width';
-          pdfViewer.update?.();
+          if (activeRef.current) {
+            pdfViewer.currentScaleValue = 'page-width';
+            pdfViewer.update?.();
+          } else {
+            pdfViewer.currentScaleValue = 'page-width';
+            viewerApiRef.current.primeSavedScrollPage?.(pdfViewer, pdfViewer.pagesCount);
+          }
           setStringStateIfChanged(setZoomLabel, lRef.current('适合宽度', 'Fit width'));
           viewerApiRef.current.syncPageHosts?.();
           viewerApiRef.current.restoreSavedScroll?.({ force: true });
@@ -421,6 +426,9 @@ export function usePdfDocumentLifecycle({
         };
 
         handlePageChanging = (event) => {
+          if (!activeRef.current) {
+            return;
+          }
           const pageNumber = Math.max(1, Math.round(event.pageNumber ?? 1));
           currentPageRef.current = pageNumber;
           setNumberStateIfChanged(setCurrentPage, pageNumber);

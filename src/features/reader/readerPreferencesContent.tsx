@@ -64,6 +64,7 @@ import {
 } from '../../app/settings/settingsPrimitives';
 import { BackupTransferSection } from '../../app/settings/BackupTransferSection';
 import { ReaderPreferencesModelsSection } from './readerPreferencesModelsSection';
+import PdfNamingSettingsSection from './PdfNamingSettingsSection';
 import { McpSettingsSection } from '../../app/settings/McpSettingsSection';
 import { UpdateSettingsSection } from '../../app/settings/UpdateSettingsSection';
 import { Button } from '../../ui/button';
@@ -972,22 +973,12 @@ export function ReaderPreferencesContent({
               </SettingsSelect>
             </SettingsRow>
 
-            <SettingsRow
-              htmlFor="pq-pref-file-naming-rule"
-              label={l('文件命名规则', 'File naming rule')}
-              description={l(
-                '自动重命名开启时生效，支持 {author}、{year}、{title} 占位符。',
-                'Used when automatic renaming is enabled. Supports {author}, {year}, and {title}.',
-              )}
-            >
-              <SettingsInput
-                id="pq-pref-file-naming-rule"
-                value={activeLibrarySettings.fileNamingRule}
-                onChange={(event) => updateLibrarySetting('fileNamingRule', event.target.value)}
-                placeholder="{author}_{year}_{title}"
-                className="font-mono"
-              />
-            </SettingsRow>
+            <PdfNamingSettingsSection
+              librarySettings={activeLibrarySettings}
+              disabled={libraryLoading}
+              l={l}
+              onChange={(patch) => onNativeLibrarySettingsChange(patch)}
+            />
 
             <ToggleRow
               embedded

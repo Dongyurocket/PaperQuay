@@ -28,6 +28,7 @@ const {
   resolveTranslatedPdfStorageDir,
 } = require('./translatedPdfAttachments.cjs');
 const { isRealManagedFilePath } = require('./pdfAssetGovernance.cjs');
+const { mergeAndValidateLibraryNamingSettings } = require('../shared/pdfNamingEngine.cjs');
 const {
   findDuplicatePaper,
   buildImportedAttachmentFileName,
@@ -186,7 +187,7 @@ async function migrateTranslatedPdfDirectory(library, previousDir, nextDir, stor
 }
 
 function createLibraryCommands(context) {
-  const { appPaths, appSettings, graphSnapshotCache, pathPolicy, qaSessionStore, ragStore, store } = context;
+  const { appPaths, appSettings, graphSnapshotCache, getActiveRetainPdfPaperIds, pathPolicy, qaSessionStore, ragStore, store } = context;
   const httpLimits = {
     timeoutMs: resolveLimit(context.httpLimits?.metadataTimeoutMs, DEFAULT_JSON_TIMEOUT_MS),
     maxBytes: resolveLimit(context.httpLimits?.metadataMaxBytes, DEFAULT_JSON_MAX_BYTES),
@@ -314,7 +315,7 @@ function createLibraryCommands(context) {
 
   const commands = {
     ...createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }),
-    ...createLibraryAttachmentCommands({ appPaths, pathPolicy, store }),
+    ...createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiveRetainPdfPaperIds }),
     ...createLibraryCategoryCommands({ store }),
 
     async library_init() {
@@ -354,9 +355,9 @@ function createLibraryCommands(context) {
         }
       }
 
+      /** @type {Record<string, any>} */
       const nextSettings = {
-        ...currentSettings,
-        ...settings,
+        ...mergeAndValidateLibraryNamingSettings(currentSettings, settings),
         importMode: settings.importMode || currentSettings.importMode,
       };
       const nextStorageDir = nextSettings.storageDir;
@@ -633,11 +634,7 @@ function createLibraryCommands(context) {
 
           if (importMode !== 'keep') {
             const storedName = buildImportedAttachmentFileName({
-              settings: library.settings,
-              paperId,
-              attachmentId,
-              fileName,
-              metadata,
+              settings: library.settings, paperId, attachmentId, fileName, metadata, storageDir,
             });
             storedPath = path.join(storageDir, storedName);
             if (await pathExists(storedPath)) throw new Error(`PDF destination already exists: ${storedPath}`);
@@ -656,9 +653,10 @@ function createLibraryCommands(context) {
             categoryIds: request.targetCategoryId ? [request.targetCategoryId] : [],
             attachment: {
               originalPath: normalizedSourcePath,
+              originalFileName,
               storedPath,
               relativePath,
-              fileName,
+              fileName: importMode !== 'keep' ? path.basename(storedPath) : fileName,
               fileSize: stat.size,
               contentHash,
             },

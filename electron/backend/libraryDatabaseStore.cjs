@@ -1,9 +1,11 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const { DatabaseSync, sqlStringLiteral, withTransaction } = require('./nodeSqlite.cjs');
 const { cleanString, readJson, writeJsonSync } = require('./utils.cjs');
 const { normalizePaperYear } = require('./metadataValidation.cjs');
+const { comparablePath } = require('../shared/pathUtils.cjs');
 const {
   normalizeAuthorKey,
   normalizeRorId,
@@ -768,6 +770,221 @@ function getPaperIdByAttachmentId(db, attachmentId) {
     .prepare('SELECT paper_id AS paperId FROM attachments WHERE id = ?')
     .get(cleanString(attachmentId));
   return row?.paperId ?? null;
+}
+
+/**
+ * Atomically persist a single attachment rename across the attachments table,
+ * paper timestamp, PDF asset governance tables and path alias log.
+ *
+ * @param {any} db
+ * @param {{
+ *   paperId?: string;
+ *   attachmentId?: string;
+ *   oldPath?: string;
+ *   newPath?: string;
+ *   relativePath?: string | null;
+ *   newFileName?: string;
+ *   contentHash?: string | null;
+ *   fileSize?: number | null;
+ *   operationId?: string;
+ *   libraryId?: string;
+ * }} input
+ */
+function commitAttachmentRenameInDb(db, input = {}) {
+  return withTransaction(db, () => {
+    const paperKey = cleanString(input.paperId);
+    const attachmentKey = cleanString(input.attachmentId);
+    const oldKey = cleanString(input.oldPath);
+    const newKey = cleanString(input.newPath);
+    if (!paperKey || !attachmentKey || !oldKey || !newKey) {
+      throw new Error('Attachment rename payload is incomplete');
+    }
+
+    const row = db.prepare(`
+      SELECT
+        id,
+        paper_id AS paperId,
+        kind,
+        original_path AS originalPath,
+        stored_path AS storedPath,
+        relative_path AS relativePath,
+        language,
+        file_name AS fileName,
+        file_size AS fileSize,
+        content_hash AS contentHash
+      FROM attachments
+      WHERE id = ?
+    `).get(attachmentKey);
+    if (!row) throw new Error(`Attachment does not exist: ${attachmentKey}`);
+    if (row.paperId !== paperKey) {
+      throw new Error(`Attachment does not belong to paper: ${attachmentKey}`);
+    }
+    if (comparablePath(row.storedPath) !== comparablePath(oldKey)) {
+      throw new Error(`Attachment stored path has drifted: ${attachmentKey}`);
+    }
+
+    const resolvedOld = path.resolve(oldKey);
+    const resolvedNew = path.resolve(newKey);
+    const timestamp = Date.now();
+    const nextFileName = cleanString(input.newFileName) || path.basename(resolvedNew);
+    const nextRelativePath = input.relativePath === undefined
+      ? (row.relativePath ?? null)
+      : (cleanString(input.relativePath) || null);
+    const operationId = cleanString(input.operationId);
+    const libraryId = cleanString(input.libraryId) || 'native-library';
+
+    db.prepare(`
+      UPDATE attachments
+      SET stored_path = ?, relative_path = ?, file_name = ?, missing = 0
+      WHERE id = ? AND paper_id = ?
+    `).run(resolvedNew, nextRelativePath, nextFileName, attachmentKey, paperKey);
+
+    db.prepare(`
+      UPDATE papers
+      SET updated_at = MAX(updated_at + 1, ?)
+      WHERE id = ?
+    `).run(timestamp, paperKey);
+
+    const existingBinding = db.prepare(`
+      SELECT
+        attachment_id AS attachmentId,
+        paper_id AS paperId,
+        asset_id AS assetId,
+        role,
+        language,
+        derived_from_asset_id AS derivedFromAssetId,
+        display_name AS displayName,
+        original_filename AS originalFilename
+      FROM pdf_attachment_bindings
+      WHERE attachment_id = ?
+    `).get(attachmentKey);
+    const existingAsset = existingBinding?.assetId
+      ? db.prepare(`
+          SELECT asset_id AS assetId, sha256, byte_length AS byteLength, format, created_at AS createdAt, availability
+          FROM pdf_assets WHERE asset_id = ?
+        `).get(existingBinding.assetId)
+      : null;
+
+    const assetId = existingAsset?.assetId || `pdf_asset_${attachmentKey}`;
+    const effectiveHash = cleanString(input.contentHash)
+      || cleanString(row.contentHash)
+      || cleanString(existingAsset?.sha256)
+      || '';
+    const fileSizeNumber = Number(input.fileSize);
+    const effectiveSize = Number.isFinite(fileSizeNumber) && fileSizeNumber >= 0
+      ? Math.trunc(fileSizeNumber)
+      : (Number(row.fileSize) || Number(existingAsset?.byteLength) || 0);
+
+    db.prepare(`
+      INSERT INTO pdf_assets (asset_id, sha256, byte_length, format, created_at, availability)
+      VALUES (?, ?, ?, 'application/pdf', ?, 'verified')
+      ON CONFLICT(asset_id) DO UPDATE SET
+        sha256 = excluded.sha256,
+        byte_length = excluded.byte_length,
+        availability = excluded.availability
+    `).run(
+      assetId,
+      effectiveHash,
+      effectiveSize,
+      Number(existingAsset?.createdAt) || timestamp,
+    );
+
+    const existingLocation = db.prepare(`
+      SELECT
+        location_id AS locationId,
+        root_id AS rootId,
+        ownership,
+        replica_role AS replicaRole
+      FROM pdf_asset_locations
+      WHERE asset_id = ?
+      ORDER BY (replica_role = 'primary') DESC, verified_at DESC, location_id ASC
+      LIMIT 1
+    `).get(assetId);
+    const locationId = existingLocation?.locationId || `pdf_location_${attachmentKey}`;
+
+    if (existingLocation) {
+      db.prepare(`
+        UPDATE pdf_asset_locations
+        SET absolute_path = ?, relative_path = ?, ownership = ?, replica_role = 'primary', verified_at = ?
+        WHERE location_id = ?
+      `).run(
+        resolvedNew,
+        nextRelativePath,
+        existingLocation.ownership || 'managed',
+        timestamp,
+        locationId,
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO pdf_asset_locations (
+          location_id, asset_id, root_id, relative_path, absolute_path, ownership, replica_role, verified_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'primary', ?)
+      `).run(
+        locationId,
+        assetId,
+        null,
+        nextRelativePath,
+        resolvedNew,
+        'managed',
+        timestamp,
+      );
+    }
+
+    const bindingRole = cleanString(existingBinding?.role)
+      || (row.kind === 'translated-pdf' ? 'translated' : 'original');
+    const preservedOriginalFilename = cleanString(existingBinding?.originalFilename)
+      || cleanString(row.fileName)
+      || path.basename(resolvedOld);
+    if (existingBinding) {
+      db.prepare(`
+        UPDATE pdf_attachment_bindings
+        SET paper_id = ?, asset_id = ?, role = ?, language = ?,
+          derived_from_asset_id = ?, display_name = ?, original_filename = ?
+        WHERE attachment_id = ?
+      `).run(
+        paperKey,
+        assetId,
+        bindingRole,
+        existingBinding.language ?? row.language ?? null,
+        existingBinding.derivedFromAssetId ?? null,
+        nextFileName,
+        preservedOriginalFilename,
+        attachmentKey,
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO pdf_attachment_bindings (
+          attachment_id, paper_id, asset_id, role, language, derived_from_asset_id, display_name, original_filename
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        attachmentKey,
+        paperKey,
+        assetId,
+        bindingRole,
+        row.language ?? null,
+        null,
+        nextFileName,
+        preservedOriginalFilename,
+      );
+    }
+
+    db.prepare(`
+      INSERT INTO pdf_path_aliases (
+        alias_id, library_id, old_locator, asset_id, location_id, operation_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT DO NOTHING
+    `).run(
+      `alias_${crypto.randomBytes(8).toString('hex')}`,
+      libraryId,
+      resolvedOld,
+      assetId,
+      locationId,
+      operationId,
+      timestamp,
+    );
+
+    return getPaperFromDb(db, paperKey);
+  });
 }
 
 function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
@@ -2176,6 +2393,10 @@ function createLibraryDatabaseStore(appPaths, helpers) {
       return findAttachmentsByStoredPathInDb(db, storedPath);
     },
 
+    commitAttachmentRename(input) {
+      return commitAttachmentRenameInDb(db, input);
+    },
+
     listAttachmentFilterSnapshot() {
       return listAttachmentFilterSnapshotFromDb(db);
     },
@@ -2359,6 +2580,7 @@ function createLibraryDatabaseStore(appPaths, helpers) {
       return this.getPdfAssetOperation(operation.operationId);
     },
 
+    /** @returns {Record<string, any> | null} */
     getPdfAssetOperation(operationId) {
       const row = db.prepare(`
         SELECT operation_id AS operationId, schema_version AS schemaVersion,

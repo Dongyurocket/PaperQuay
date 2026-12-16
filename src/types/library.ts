@@ -1,5 +1,56 @@
 export type LibraryImportMode = 'copy' | 'move' | 'keep';
 
+export type PdfNamingPreset = 'clean-academic' | 'legacy-stable-hash' | 'citation-key' | 'custom';
+export type PdfRegexScope = 'title' | 'titleZh' | 'author' | 'publication' | 'stem';
+export type PdfRegexApplyTo = 'both' | 'original' | 'translated';
+export type PdfNamingSyncPolicy = 'off' | 'prompt' | 'auto';
+
+export interface PdfFilenameRegexRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  scope: PdfRegexScope;
+  applyTo: PdfRegexApplyTo;
+  pattern: string;
+  flags: string;
+  replacement: string;
+}
+
+export interface PdfNamingConfig {
+  version: 1;
+  preset: PdfNamingPreset;
+  originalTemplate: string;
+  translatedTemplate: string;
+  preferChineseTitleForTranslated: boolean;
+  stableIdSuffixPolicy: 'on-conflict' | 'always';
+  maxLength: number;
+  separator: '_' | '-' | ' ';
+  titleCase: 'preserve' | 'lower' | 'title';
+  authorStyle: 'first-surname' | 'first-full' | 'first-et-al';
+  builtinNoiseCleanup: boolean;
+  regexRules: PdfFilenameRegexRule[];
+  syncOnMetadataUpdate: PdfNamingSyncPolicy;
+  syncOnTranslatedLanguageUpdate: PdfNamingSyncPolicy;
+}
+
+export interface PdfNamingValidationError {
+  field: string;
+  ruleId?: string;
+  message: string;
+}
+
+export interface PdfNamingValidationResult {
+  valid: boolean;
+  errors: PdfNamingValidationError[];
+  warnings: string[];
+  normalized: PdfNamingConfig;
+  samples: {
+    original: string;
+    translated: string;
+    translatedSideBySide: string;
+  } | null;
+}
+
 export interface LibrarySettings {
   storageDir: string;
   translatedPdfDir?: string;
@@ -7,6 +58,7 @@ export interface LibrarySettings {
   importMode: LibraryImportMode;
   autoRenameFiles: boolean;
   fileNamingRule: string;
+  pdfNamingConfig?: PdfNamingConfig;
   createCategoryFolders: boolean;
   folderWatchEnabled: boolean;
   preserveOriginalPath: boolean;
@@ -329,23 +381,120 @@ export interface PdfAssetInventoryReport {
   entries: PdfAssetInventoryEntry[];
 }
 
+export type PdfAssetRenameExecutionStatus =
+  | 'rename'
+  | 'unchanged'
+  | 'skipped-external'
+  | 'skipped-unauthorized'
+  | 'skipped-missing'
+  | 'blocked-active-job'
+  | 'skipped-shared';
+
 export interface PdfAssetNameOperation {
   paperId: string;
+  paperTitle?: string;
+  paperUpdatedAt?: number;
   attachmentId: string;
   role: string;
+  language?: string | null;
   currentPath: string;
+  currentFileName?: string;
   proposedPath: string;
+  proposedFileName?: string;
   contentHash: string | null;
+  fileSize?: number | null;
   action: 'unchanged' | 'rename-preview' | string;
+  executionStatus?: PdfAssetRenameExecutionStatus;
+  reason?: string;
   ownership: boolean;
+  usedConflictSuffix?: boolean;
+  isCaseOnlyRename?: boolean;
+  hasSiblingJson?: boolean;
+}
+
+export interface PdfAssetNamePlanSummary {
+  total: number;
+  renameCount: number;
+  originalRenameCount: number;
+  translatedRenameCount: number;
+  unchangedCount: number;
+  externalCount: number;
+  missingCount: number;
+  blockedCount: number;
+  sharedCount: number;
+  unauthorizedCount: number;
 }
 
 export interface PdfAssetNamePlan {
   createdAt: number;
   namingVersion: number;
+  planHash?: string;
+  config?: PdfNamingConfig;
   operations: PdfAssetNameOperation[];
   renameCount: number;
   externalCount: number;
+  summary?: PdfAssetNamePlanSummary;
+}
+
+export interface PdfAssetNamePlanRequest {
+  paperIds?: string[];
+  attachmentIds?: string[];
+  roles?: Array<'original' | 'translated'>;
+  overrideConfig?: Partial<PdfNamingConfig>;
+  detectSiblingJson?: boolean;
+}
+
+export interface PdfAssetRenameApplyRequest {
+  planHash: string;
+  attachmentIds: string[];
+  overrideConfig?: Partial<PdfNamingConfig>;
+  scope?: PdfAssetNamePlanRequest;
+}
+
+export interface PdfAssetRenameItemResult {
+  paperId: string;
+  attachmentId: string;
+  role: string;
+  oldPath: string;
+  newPath: string;
+  oldFileName: string;
+  newFileName: string;
+  state: 'renamed' | 'unchanged' | 'skipped' | 'failed-locked' | 'failed' | 'rolled-back' | 'rollback-conflict';
+  reason?: string;
+  error?: string;
+}
+
+export interface PdfAssetRenameApplyResult {
+  operationId: string;
+  status: 'completed' | 'partial' | 'failed' | 'noop';
+  renamedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  pathMap: Record<string, string>;
+  updatedPapers: LiteraturePaper[];
+  items: PdfAssetRenameItemResult[];
+}
+
+export interface PdfAssetRollbackResult {
+  operationId: string;
+  status: 'rolled-back' | 'partial' | 'failed';
+  rolledBackCount: number;
+  conflictCount: number;
+  failedCount: number;
+  pathMap: Record<string, string>;
+  updatedPapers: LiteraturePaper[];
+  items: PdfAssetRenameItemResult[];
+}
+
+export interface PdfAssetOperationSummary {
+  operationId: string;
+  status: 'running' | 'completed' | 'partial' | 'failed' | 'rolled-back' | string;
+  createdAt: number;
+  updatedAt: number;
+  plannedCount: number;
+  renamedCount: number;
+  failedCount: number;
+  hasPendingTempFiles: boolean;
 }
 
 export interface ListPapersRequest {

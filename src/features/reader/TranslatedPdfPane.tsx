@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react';
 import { BookCopy, FilePlus2, Link2, Sparkles, Unlink2 } from 'lucide-react';
 import PdfViewer from '../pdf/PdfViewer';
 import { useLocaleText } from '../../i18n/uiLanguage';
+import { resolveTranslatedPanePageState } from './readerPdfPathSync.ts';
 import type {
   PaperAnnotation,
   PdfSource,
@@ -9,6 +10,8 @@ import type {
 } from '../../types/reader';
 
 interface TranslatedPdfPaneProps {
+  /** 当前论文工作区标识：同文献译版改名时保持阅读页码不复位 */
+  workspaceKey?: string;
   /** 翻译版 PDF 本地路径；为空时渲染附加引导空状态 */
   translatedPdfPath: string;
   fileName?: string;
@@ -38,6 +41,7 @@ const EMPTY_ANNOTATIONS: PaperAnnotation[] = [];
  * 页码与原版一一对应，通过 pageSyncSignal / onPageChange 与左侧原版栏双向联动。
  */
 export default function TranslatedPdfPane({
+  workspaceKey = '',
   translatedPdfPath,
   fileName = '',
   pageSyncSignal = null,
@@ -58,17 +62,31 @@ export default function TranslatedPdfPane({
     () => translatedPdfPath ? { kind: 'local-path', path: translatedPdfPath } : null,
     [translatedPdfPath],
   );
-  const [pageCountSnapshot, setPageCountSnapshot] = useState({ path: '', count: 0 });
-  const [pageSnapshot, setPageSnapshot] = useState({ path: '', page: 1 });
-  const pageCount = pageCountSnapshot.path === translatedPdfPath ? pageCountSnapshot.count : 0;
-  const currentPage = pageSnapshot.path === translatedPdfPath ? pageSnapshot.page : 1;
+  const [pageCountSnapshot, setPageCountSnapshot] = useState({ workspaceKey: '', path: '', count: 0 });
+  const [pageSnapshot, setPageSnapshot] = useState({ workspaceKey: '', path: '', page: 1 });
+  const pageCount = resolveTranslatedPanePageState({
+    workspaceKey,
+    translatedPdfPath,
+    snapshotWorkspaceKey: pageCountSnapshot.workspaceKey,
+    snapshotPath: pageCountSnapshot.path,
+    snapshotValue: pageCountSnapshot.count,
+    fallback: 0,
+  });
+  const currentPage = resolveTranslatedPanePageState({
+    workspaceKey,
+    translatedPdfPath,
+    snapshotWorkspaceKey: pageSnapshot.workspaceKey,
+    snapshotPath: pageSnapshot.path,
+    snapshotValue: pageSnapshot.page,
+    fallback: 1,
+  });
   const handlePageCountChange = useCallback((count: number) => {
-    setPageCountSnapshot({ path: translatedPdfPath, count });
-  }, [translatedPdfPath]);
+    setPageCountSnapshot({ workspaceKey, path: translatedPdfPath, count });
+  }, [translatedPdfPath, workspaceKey]);
   const handlePageChange = useCallback((page: number) => {
-    setPageSnapshot({ path: translatedPdfPath, page });
+    setPageSnapshot({ workspaceKey, path: translatedPdfPath, page });
     onPageChange?.(page);
-  }, [onPageChange, translatedPdfPath]);
+  }, [onPageChange, translatedPdfPath, workspaceKey]);
 
   if (!translatedPdfPath) {
     return (

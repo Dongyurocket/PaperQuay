@@ -42,7 +42,8 @@ const fixtures: Record<string, string> = {
     export const useAppLocale = () => 'zh-CN';`,
   useWheelScrollDelegate: `export const useWheelScrollDelegate = () => () => {};`,
   paperHistory: `export const loadPaperHistory = () => null;
-    export const PAPER_READING_HEATMAP_UPDATED_EVENT = 'pq-test:heatmap';`,
+    export const PAPER_READING_HEATMAP_UPDATED_EVENT = 'pq-test:heatmap';
+    export const remapPaperHistoryPaths = () => {};`,
   clipboard: `export const copyTextToClipboard = async () => true;`,
   bibtex: `export const paperToBibtexEntry = () => '';`,
   bibliography: `export const formatBibliographyEntry = () => '';`,

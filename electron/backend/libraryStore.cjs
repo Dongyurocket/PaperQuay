@@ -3,6 +3,11 @@ const { createLibraryDatabaseStore } = require('./libraryDatabaseStore.cjs');
 const { normalizeOrcid } = require('./metadataValidation.cjs');
 const { normalizeRorId } = require('../../src/shared/authorIdentity.cjs');
 const { hashBytes, now } = require('./utils.cjs');
+const {
+  DEFAULT_ORIGINAL_TEMPLATE,
+  createDefaultPdfNamingConfig,
+  resolvePdfNamingConfig,
+} = require('../shared/pdfNamingEngine.cjs');
 
 const SYSTEM_CATEGORIES = [
   ['system-all', 'All Papers', 'all', 0],
@@ -39,7 +44,8 @@ function createDefaultLibrary(appPaths) {
       zoteroLocalDataDir: '',
       importMode: 'copy',
       autoRenameFiles: true,
-      fileNamingRule: '{author}_{year}_{title}',
+      fileNamingRule: DEFAULT_ORIGINAL_TEMPLATE,
+      pdfNamingConfig: createDefaultPdfNamingConfig(),
       createCategoryFolders: false,
       folderWatchEnabled: false,
       preserveOriginalPath: true,
@@ -67,10 +73,14 @@ function normalizeLibrary(raw, appPaths) {
   const rawObject = raw && typeof raw === 'object' ? raw : {};
   const { ragIndexes: _legacyRagIndexes, ...rawLibrary } = rawObject;
   const { backupEnabled: _legacyBackupEnabled, ...rawSettings } = rawLibrary.settings ?? {};
+  const mergedSettings = { ...defaults.settings, ...rawSettings };
+  const resolvedNamingConfig = resolvePdfNamingConfig(rawSettings);
+  mergedSettings.pdfNamingConfig = resolvedNamingConfig;
+  mergedSettings.fileNamingRule = resolvedNamingConfig.originalTemplate;
   const library = {
     ...defaults,
     ...rawLibrary,
-    settings: { ...defaults.settings, ...rawSettings },
+    settings: mergedSettings,
     categories: Array.isArray(rawLibrary.categories) ? rawLibrary.categories : defaults.categories,
     papers: Array.isArray(rawLibrary.papers) ? rawLibrary.papers : [],
   };

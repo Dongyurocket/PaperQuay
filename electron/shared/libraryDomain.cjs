@@ -7,7 +7,11 @@
  */
 
 const path = require('node:path');
-const { buildPdfAssetFileName } = require('../backend/pdfAssetGovernance.cjs');
+const {
+  buildNormalizedPdfFileName,
+  readDirectoryOccupiedNamesSync,
+  resolvePdfNamingConfig,
+} = require('./pdfNamingEngine.cjs');
 const { UPDATABLE_PAPER_FIELDS } = require('../backend/paperMetadataFields.cjs');
 const {
   canonicalizeBcp47Language,
@@ -85,10 +89,18 @@ function findDuplicatePaper({ papers, contentHash, doi, title } = {}) {
 /**
  * Reproduce the desktop attachment naming rule:
  * - `autoRenameFiles === false` -> `${paperId}-${fileName}`
- * - otherwise -> `buildPdfAssetFileName` with the configured naming rule.
+ * - otherwise -> unified `pdfNamingEngine` with on-disk collision resolution.
  * @param {Record<string, any>} [args]
  */
-function buildImportedAttachmentFileName({ settings, paperId, attachmentId, fileName, metadata } = {}) {
+function buildImportedAttachmentFileName({
+  settings,
+  paperId,
+  attachmentId,
+  fileName,
+  metadata,
+  storageDir,
+  occupiedNames,
+} = {}) {
   const meta = metadata && typeof metadata === 'object' ? metadata : {};
   const originalFileName = safeFileName(cleanString(fileName));
   const effectiveSettings = settings && typeof settings === 'object' ? settings : {};
@@ -97,19 +109,30 @@ function buildImportedAttachmentFileName({ settings, paperId, attachmentId, file
     return `${paperId}-${originalFileName}`;
   }
 
-  const firstAuthor = Array.isArray(meta.authors) ? meta.authors[0] : '';
-  const author = typeof firstAuthor === 'string' ? firstAuthor : firstAuthor?.name || '';
+  const config = resolvePdfNamingConfig(effectiveSettings);
+  const occupied = occupiedNames instanceof Set
+    ? occupiedNames
+    : (cleanString(storageDir) ? readDirectoryOccupiedNamesSync(storageDir) : null);
 
-  return buildPdfAssetFileName({
-    author,
+  return buildNormalizedPdfFileName({
+    authors: Array.isArray(meta.authorDetails) && meta.authorDetails.length > 0
+      ? meta.authorDetails
+      : (Array.isArray(meta.authors) ? meta.authors : []),
     institution: meta.institution || meta.publisher,
     year: meta.year,
-    title: meta.title || path.basename(originalFileName, path.extname(originalFileName)),
+    title: meta.title,
+    titleZh: meta.titleZh,
+    publication: meta.publication,
+    citationKey: meta.citationKey,
+    doi: meta.doi,
+    language: meta.language,
+    fallbackFileName: originalFileName,
     role: 'original',
-    language: undefined,
     stableId: attachmentId,
-    fileNamingRule: effectiveSettings.fileNamingRule,
-  });
+    pdfNamingConfig: config,
+    directoryPath: cleanString(storageDir) || null,
+    occupiedNames: occupied,
+  }).fileName;
 }
 
 /**
@@ -272,7 +295,12 @@ function buildImportedPaperRecord({
   const att = attachment && typeof attachment === 'object' ? attachment : {};
   const createdAt = Number.isFinite(timestamp) ? Number(timestamp) : now();
   const fileName = safeFileName(cleanString(att.fileName));
-  const fallbackTitle = path.basename(fileName, path.extname(fileName));
+  const sourceBaseName = safeFileName(
+    cleanString(att.originalFileName)
+    || (cleanString(att.originalPath) ? path.basename(cleanString(att.originalPath)) : '')
+    || fileName,
+  );
+  const fallbackTitle = path.basename(sourceBaseName, path.extname(sourceBaseName));
 
   const title = cleanString(meta.title) || fallbackTitle;
   const explicitTitleZh = cleanString(meta.titleZh);

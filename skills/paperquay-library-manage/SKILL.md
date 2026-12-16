@@ -15,6 +15,7 @@ description: 当用户要将 PDF 导入 PaperQuay、修改文献元数据或分�
 - 导入与归类：`import_pdfs`、`set_paper_categories`、`manage_category`（含 `defaultRagEnabled` 分类默认入库策略）。
 - 元数据与批量治理：`update_paper`（支持 `addTags`/`removeTags` 增量改标签）、`batch_update_papers`（单批最多 200 篇原子事务）、`set_papers_rag_enabled`（批量无损移出/恢复知识库参与，保留已有索引）。
 - 译版管理：`attach_translated_pdf`、`remove_translated_pdf`。
+- PDF 文件名正则化与规范化：先调用只读 `preview_pdf_filename_normalization` 预览原版与译版 PDF 的目标文件名、跳过/阻塞项并取得 `planHash`，经确认后再用 `normalize_pdf_filenames` 执行或按 `rollbackOperationId` 撤销。外部非受管路径与共享物理路径默认跳过不改名。
 - 删除文献：先 `preview_delete_papers` 呈现影响并取得明确确认，再用有效 `previewVersion` 调用 `delete_papers`。
 - 质量分档与 RAG 净度治理：按需读取 `references/tiering-and-rag-hygiene.md` 执行四步标准流程。
 - 写后回读，逐项报告成功、跳过和失败。

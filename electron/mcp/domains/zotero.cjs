@@ -487,13 +487,14 @@ async function paperquaySyncFromZotero(service, {
 
       const paperId = id('paper');
       const attachmentId = id('att');
-      const fileName = safeFileName(item.attachmentFilename || fileNameFromPath(sourcePath));
+      const originalFileName = safeFileName(item.attachmentFilename || fileNameFromPath(sourcePath));
       const storedName = buildImportedAttachmentFileName({
         settings,
         paperId,
         attachmentId,
-        fileName,
+        fileName: originalFileName,
         metadata,
+        storageDir,
       });
       storedPath = path.join(storageDir, storedName);
       fs.copyFileSync(sourcePath, storedPath);
@@ -510,9 +511,10 @@ async function paperquaySyncFromZotero(service, {
         categoryIds,
         attachment: {
           originalPath: sourcePath,
+          originalFileName,
           storedPath,
           relativePath,
-          fileName,
+          fileName: storedName,
           fileSize: stat.size,
           contentHash,
         },
