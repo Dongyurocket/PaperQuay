@@ -4,6 +4,29 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.17] - 2026-12-17
+
+本版本完成对上游 `v0.1.26` 近期提交的定向评估与 8 项高价值改动借鉴，涵盖 PDF 缩放防闪烁、阅读器防跳动、Qwen-MT 与自建 MinerU 兼容、免 API Key 微软免费翻译引擎以及文库分类校验与排序拖拽体验优化，同时保持本项目既有 `--pq-*` UI 体系、安全边界与测试契约完整不变。
+
+### 新增
+
+- **内置微软免费翻译引擎（免 API Key，`electron/backend/microsoftTranslate.cjs`）**：
+  - 接入微软 Edge 免费批量翻译接口，内置 LaTeX 公式（`$...$`、`$$...$$`、`\[...\]`、`\(...)`）与行内/代码块占位保护、按字符与条数分批重试及 `AbortSignal` 取消控制；
+  - 注册 `translate_text_microsoft_free` 与 `translate_blocks_microsoft_free` IPC 通道并同步纳入持久化设置契约与 `tsconfig.checkjs.json`；
+  - 接入全文块翻译、单块重译、划词翻译、文献库批量翻译及单篇/批量标题翻译（复用本地 `titleZh`）；默认引擎保持 `openai` 无感兼容已有配置，可在 **设置 → 翻译** 独立切换全文/标题与划词引擎并一键测试连通性。
+- **自建本地/局域网 MinerU `/file_parse` 免 Token 兼容**：
+  - 在严格保留既有 `isAllowedMineruEndpoint` SSRF 边界（仅放行官方云端 HTTPS 及回环/RFC1918/`.local` 地址）与 `pathPolicy` 读取白名单的前提下，非官方云端端点支持留空 API Token 并直连 `POST /file_parse` multipart 上传与 ZIP 限额解包；
+  - 前端新增 `mineruApiRequiresToken(apiBaseUrl)`，同步放行阅读器、文献库单篇/批量解析与设置页状态提示。
+- **文献拖拽排序/归类悬浮预览卡片**：在 `LiteraturePaperList` 指针拖拽排序与拖放归类时通过 Portal 渲染基于 `--pq-*` 令牌的跟随光标预览卡片，实时展示论文标题与目标分类名称。
+- **新增 4 组专项回归测试**：`tests/microsoftTranslate.test.mjs`、`tests/qwenMtCompatibility.test.mjs`、`tests/mineruLocalCompatibility.test.mjs`、`tests/upstreamLibraryAdoption.test.mjs`（全部纳入 `tsconfig.tests.mjs.json`）。
+
+### 修复与改进
+
+- **PDF 滚轮缩放锚定与重绘防闪烁**：将 `.pdf-annotation-scroll` 调整为 `scroll-behavior: auto` 以配合 PDF.js 同步锚定，`Ctrl+滚轮` 传入光标 `origin` 与 `drawingDelay: 60` 并补偿页盒几何偏移；通过 `pagerender` / `pagerendered` 配合 `.pq-pdf-render-pending` 在重绘完成前保留旧缩放层。
+- **阅读器划词译文高亮防跳动**：`activateBlock` 新增 `scrollPdfHighlight?: boolean`，划词译文返回并高亮原文时不再强行滚动 PDF 或双栏视口。
+- **Qwen-MT 翻译模型兼容**：在 `openAiRequestBuilder.cjs` 与 `aiCommands.cjs` 自动识别 `qwen-mt*` 模型，强制 `chat_completions`、剥离 `system` 消息与 `temperature`/`reasoning_effort`，改用单条 `user` 消息并附带 `translation_options: { source_lang, target_lang }`，保留本地取消控制、限流与超时机制。
+- **分类同级防重名校验与未读文献置后排序**：后端 `libraryCategories.cjs` 在新建/重命名/移动分类时拒绝同级忽略大小写重名，前端 `TextInputDialog` 支持 `validate` 实时行内报错；`libraryQuery.cjs` 与 `libraryStore.cjs` 按 `lastReadAt` 升降序排序时均保持未读文献（`last_read_at IS NULL`）位于已读文献之后。
+
 ## [0.6.16] - 2026-12-17
 
 本版本围绕工程严谨度、机械门禁防回归、纯 Node/Windows 鲁棒性与可复跑桌面实机验收体系完成系统加固，并补齐领域词汇表与关键架构决策记录（ADR）。
