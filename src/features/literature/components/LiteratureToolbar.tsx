@@ -113,7 +113,7 @@ export default function LiteratureToolbar(props: Props) {
           : props.selectAllState === 'partial'
             ? <SquareMinus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             : <Square className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
-        <span className="hidden [@container(min-width:480px)]:inline">{l(`全选 ${props.total}`, `Select all ${props.total}`)}</span>
+        <span className="hidden [@container(min-width:480px)]:inline">{l('全选', 'Select all')}&nbsp;</span><span className="hidden [@container(min-width:480px)]:inline">{props.total}</span>
       </button>
       <div className="relative min-w-0 flex-1">
         <Search className="pointer-events-none absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--pq-text-faint)]" />
