@@ -2,7 +2,11 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { Readable } = require('node:stream');
-const { protocol } = require('electron');
+const { protocol } = (
+  process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1'
+    ? require('electron')
+    : /** @type {typeof import('electron')} */ (/** @type {unknown} */ ({}))
+);
 const {
   PDFJS_ASSET_DIRS,
   resolvePdfJsAssetRoot,
@@ -17,10 +21,12 @@ const PDFJS_ASSET_PROTOCOL = 'paperquay-pdf-assets';
 function resolvePdfJsAssetRootAtRuntime() {
   let isPackaged = false;
 
-  try {
-    const electron = require('electron');
-    isPackaged = Boolean(electron?.app?.isPackaged);
-  } catch {}
+  if (process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1') {
+    try {
+      const electron = require('electron');
+      isPackaged = Boolean(electron?.app?.isPackaged);
+    } catch {}
+  }
 
   return resolvePdfJsAssetRoot({
     isPackaged,

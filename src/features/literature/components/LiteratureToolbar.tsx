@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
-import { ArrowDownUp, Check, FilePlus2, Filter, LayoutGrid, MoreHorizontal, Search, X } from 'lucide-react';
+import { ArrowDownUp, Check, FilePlus2, Filter, LayoutGrid, MoreHorizontal, Search, Square, SquareCheck, SquareMinus, X } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LibraryTagCount, ListPapersRequest } from '../../../types/library';
 import { registerCommands } from '../../../ui/commands';
@@ -108,7 +108,12 @@ export default function LiteratureToolbar(props: Props) {
         title={l('全选当前结果', 'Select all results')}
         disabled={props.working || props.total === 0 || !props.onToggleSelectAll} onClick={props.onToggleSelectAll}
         className="pq-button !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2">
-        <span aria-hidden="true">{props.selectAllState === 'all' ? '☑' : props.selectAllState === 'partial' ? '◩' : '□'}</span><span className="hidden [@container(min-width:480px)]:inline">{l('全选', 'Select all')}&nbsp;</span><span className="hidden [@container(min-width:480px)]:inline">{props.total}</span>
+        {props.selectAllState === 'all'
+          ? <SquareCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          : props.selectAllState === 'partial'
+            ? <SquareMinus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            : <Square className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+        <span className="hidden [@container(min-width:480px)]:inline">{l(`全选 ${props.total}`, `Select all ${props.total}`)}</span>
       </button>
       <div className="relative min-w-0 flex-1">
         <Search className="pointer-events-none absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--pq-text-faint)]" />

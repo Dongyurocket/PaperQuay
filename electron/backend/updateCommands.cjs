@@ -167,7 +167,11 @@ async function fetchLatestRelease(options = {}) {
  */
 function createUpdateCommands(context) {
   const { app } = context;
-  const shell = context.shell ?? require('electron').shell;
+  const shell = context.shell ?? (
+    process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1'
+      ? require('electron').shell
+      : undefined
+  );
   const autoUpdater = context.autoUpdater ?? require('electron-updater').autoUpdater;
   const resolveLatestRelease = typeof context.fetchLatestRelease === 'function'
     ? context.fetchLatestRelease

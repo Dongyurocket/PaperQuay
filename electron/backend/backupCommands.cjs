@@ -49,7 +49,11 @@ function emitProgress(sender, payload) {
 }
 
 function createBackupCommands(context) {
-  const electron = context.electron || require('electron');
+  const electron = context.electron || (
+    process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1'
+      ? require('electron')
+      : /** @type {any} */ ({})
+  );
   const dialog = context.dialog || electron.dialog;
   const shell = context.shell || electron.shell;
   const BrowserWindow = context.BrowserWindow || electron.BrowserWindow;

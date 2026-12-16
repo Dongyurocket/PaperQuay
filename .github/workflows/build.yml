@@ -36,6 +36,9 @@ jobs:
       - name: Audit production dependencies (high/critical)
         run: npm audit --omit=dev --audit-level=high
 
+      - name: Ensure Electron binary
+        run: node node_modules/electron/install.js
+
       - name: Run ESLint
         run: npm run lint
 

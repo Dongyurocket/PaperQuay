@@ -85,10 +85,12 @@ function loadPdfJs() {
 function resolveAssetRootAtRuntime() {
   let isPackaged = false;
 
-  try {
-    isPackaged = Boolean(require('electron')?.app?.isPackaged);
-  } catch {
-    // 纯 Node 测试环境没有 electron。
+  if (process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1') {
+    try {
+      isPackaged = Boolean(require('electron')?.app?.isPackaged);
+    } catch {
+      // 纯 Node 测试环境没有 electron。
+    }
   }
 
   return resolvePdfJsAssetRoot({

@@ -1,7 +1,11 @@
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { BrowserWindow, clipboard, dialog, shell } = require('electron');
+const { BrowserWindow, clipboard, dialog, shell } = (
+  process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1'
+    ? require('electron')
+    : /** @type {typeof import('electron')} */ (/** @type {unknown} */ ({}))
+);
 const {
   cleanString,
   ensureFile,

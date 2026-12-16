@@ -831,6 +831,9 @@ function publicJobRecord(record) {
 }
 
 function broadcastRetainPdfEvent(payload) {
+  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') {
+    return;
+  }
   try {
     const { BrowserWindow } = require('electron');
     for (const window of BrowserWindow.getAllWindows()) {
