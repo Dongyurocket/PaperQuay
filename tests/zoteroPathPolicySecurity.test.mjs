@@ -245,9 +245,10 @@ test('S1: approved Zotero PDF only grants single-file read permission without ex
     assert.equal(policy.isReadAllowed(zoteroDir), false, 'Zotero dir must not become a general read root');
     assert.equal(policy.isWriteAllowed(path.join(zoteroDir, 'probe.txt')), false, 'Zotero dir must not become writable');
 
+    const canonicalRealpath = (filePath) => (realpathSync.native ? realpathSync.native(filePath) : realpathSync(filePath));
     const items = await cmds.zotero_list_local_library_items({ options: { dataDir: zoteroDir } });
     assert.equal(items.length, 1);
-    assert.equal(realpathSync(items[0].localPdfPath), realpathSync(paperPdf));
+    assert.equal(canonicalRealpath(items[0].localPdfPath), canonicalRealpath(paperPdf));
 
     assert.equal(policy.isReadAllowed(paperPdf), true, 'listed PDF must be readable');
     assert.equal(policy.isReadAllowed(siblingSecret), false, 'sibling non-PDF must NOT be readable');

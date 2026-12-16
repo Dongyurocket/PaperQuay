@@ -11,6 +11,8 @@ const require = createRequire(import.meta.url);
 const { createMineruCommands } = require('../electron/backend/mineruCommands.cjs');
 const { readZipWithAdm } = require('../electron/backend/utils.cjs');
 
+const PUBLIC_DNS_LOOKUP = async () => [{ address: '47.117.160.189', family: 4 }];
+
 function createZipBuffer(files: Record<string, string>): Buffer {
   const zip = new AdmZip();
   for (const [name, content] of Object.entries(files)) {
@@ -167,6 +169,7 @@ test('run_mineru_cloud_parse sends MinerU v4 params in JSON body without query s
         isWriteAllowed: () => true,
       },
       fetchImpl: fakeFetch,
+      dnsLookup: PUBLIC_DNS_LOOKUP,
     });
 
     const result = await commands.run_mineru_cloud_parse({
@@ -249,6 +252,7 @@ test('run_mineru_cloud_parse preserves both is_ocr values for VLM requests', asy
       appPaths: { mineruCacheDir: cacheDir },
       pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
       fetchImpl: fakeFetch,
+      dnsLookup: PUBLIC_DNS_LOOKUP,
     });
 
     for (const isOcr of [true, false]) {
@@ -301,6 +305,7 @@ test('run_mineru_cloud_parse fails fast on 401/403 during polling without wastin
       appPaths: { mineruCacheDir: cacheDir },
       pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
       fetchImpl: fakeFetch,
+      dnsLookup: PUBLIC_DNS_LOOKUP,
     });
 
     await assert.rejects(
@@ -367,6 +372,7 @@ test('run_mineru_cloud_parse cleans up splitWorkDir and extracted_part_* when a 
       appPaths: { mineruCacheDir: cacheDir },
       pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
       fetchImpl: fakeFetch,
+      dnsLookup: PUBLIC_DNS_LOOKUP,
     });
 
     await assert.rejects(
@@ -460,6 +466,7 @@ test('run_mineru_cloud_parse runs split parts with controlled concurrency (max 2
       appPaths: { mineruCacheDir: cacheDir },
       pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
       fetchImpl: fakeFetch,
+      dnsLookup: PUBLIC_DNS_LOOKUP,
     });
 
     const result = await commands.run_mineru_cloud_parse({
@@ -503,6 +510,7 @@ test('cloud parse distinguishes explicit page limits from unrelated errors conta
       const commands = createMineruCommands({
         appPaths: { mineruCacheDir: path.join(tmpDir, 'cache') },
         pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
+        dnsLookup: PUBLIC_DNS_LOOKUP,
         fetchImpl: async (url: string) => {
           if (url.includes('/file-urls/batch')) return makeJsonResponse(200, {
             code: 0, data: { batch_id: 'limit-test', file_urls: ['https://mineru.net/upload/limit-test'] },

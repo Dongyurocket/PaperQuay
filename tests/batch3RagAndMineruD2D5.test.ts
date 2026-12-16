@@ -1051,8 +1051,27 @@ test('D5: buildSplitWorkDir generates unique UUID dirs in same millisecond and s
   await fsp.mkdir(cacheDir, { recursive: true });
   await createSamplePdf(pdfPath, 4);
 
+  const publicDnsLookup = async () => [{ address: '47.117.160.189', family: 4 }];
+  const waitForBarrier = (barrier: Promise<void>, signal?: AbortSignal | null) =>
+    new Promise<void>((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      const onAbort = () => resolve();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      barrier.finally(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+
   let part1Aborted = false;
   let part1PollCalls = 0;
+  let notifyPart1EnteredPoll!: () => void;
+  const part1EnteredPoll = new Promise<void>((resolve) => {
+    notifyPart1EnteredPoll = resolve;
+  });
 
   const fakeFetch = async (url: string, init: RequestInit = {}) => {
     if (url.includes('/file-urls/batch')) {
@@ -1060,8 +1079,8 @@ test('D5: buildSplitWorkDir generates unique UUID dirs in same millisecond and s
       const fileName = body.files?.[0]?.name || '';
       const isPart2 = /part[_-]?0*2/i.test(fileName);
       if (isPart2) {
-        // Delay slightly so part 1 is already inside its long poll wait / in-flight poll
-        await new Promise((r) => setTimeout(r, 40));
+        // Wait deterministically until part 1 has actually entered its in-flight poll request
+        await waitForBarrier(part1EnteredPoll, init.signal);
         return {
           ok: false,
           status: 500,
@@ -1099,6 +1118,7 @@ test('D5: buildSplitWorkDir generates unique UUID dirs in same millisecond and s
           return;
         }
         init.signal?.addEventListener('abort', onAbort, { once: true });
+        notifyPart1EnteredPoll();
       });
     }
     throw new Error(`Unexpected URL: ${url}`);
@@ -1109,6 +1129,7 @@ test('D5: buildSplitWorkDir generates unique UUID dirs in same millisecond and s
       appPaths: { dataDir: dir, mineruCacheDir: cacheDir },
       pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
       fetchImpl: fakeFetch,
+      dnsLookup: publicDnsLookup,
     });
 
     const startedAt = Date.now();
@@ -1140,13 +1161,18 @@ test('D5: buildSplitWorkDir generates unique UUID dirs in same millisecond and s
 
     // 3. Also verify a sibling sitting in a 30s pollIntervalMs sleep wakes and aborts immediately
     let pollInvokedDuringSleep = false;
+    let notifyPart1Uploaded!: () => void;
+    const part1Uploaded = new Promise<void>((resolve) => {
+      notifyPart1Uploaded = resolve;
+    });
     const sleepAbortFetch = async (url: string, init: RequestInit = {}) => {
       if (url.includes('/file-urls/batch')) {
         const body = JSON.parse(String(init.body || '{}')) as { files?: Array<{ name?: string }> };
         const fileName = body.files?.[0]?.name || '';
         const isPart2 = /part[_-]?0*2/i.test(fileName);
         if (isPart2) {
-          await new Promise((r) => setTimeout(r, 30));
+          await waitForBarrier(part1Uploaded, init.signal);
+          await new Promise((r) => setTimeout(r, 20));
           return {
             ok: false,
             status: 401,
@@ -1167,6 +1193,7 @@ test('D5: buildSplitWorkDir generates unique UUID dirs in same millisecond and s
         };
       }
       if (url === 'https://mineru.net/upload/sleep-1') {
+        notifyPart1Uploaded();
         return { ok: true, status: 200 };
       }
       if (url.includes('/extract-results/batch/batch-sleep-1')) {
@@ -1179,6 +1206,7 @@ test('D5: buildSplitWorkDir generates unique UUID dirs in same millisecond and s
       appPaths: { dataDir: dir, mineruCacheDir: cacheDir },
       pathPolicy: { assertReadAllowed() {}, isWriteAllowed: () => true },
       fetchImpl: sleepAbortFetch,
+      dnsLookup: publicDnsLookup,
     });
     const sleepStart = Date.now();
     await assert.rejects(
