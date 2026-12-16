@@ -19,7 +19,7 @@
 - **Electron Fuses、依赖漏洞与发布链加固**：
   - 启用 6 项受控 Electron Fuses（禁用 `NODE_OPTIONS` 与 `--inspect`、启用 Cookie 加密与 ASAR 完整性校验，保持 `runAsNode: true` 兼容安装版 MCP）并在 `afterPack` 强制断言；为全部高危边界 IPC 补齐运行时 Schema 与覆盖率棘轮（≥70 条）。
   - 完成两阶段依赖安全升级（`electron@42.11.18`、`adm-zip@0.6.1`、`@tiptap/*@3.35.2`、`prosemirror-view@1.44.4`、`electron-updater@6.8.12`、`builder-util-runtime@9.7.0`、`vite@8.4.4`、`postcss@8.5.35`、`electron-builder@26.18.1`），`npm audit --omit=dev --audit-level=high` 清零并接入 CI 门禁。
-  - 修复 `updateCommands` 在 `isUpdateAvailable: false` 时误判可下载的问题；CI 跳过默认 `npmmirror`、`release.yml` 调整为 `verify → create-release → build-electron → publish-release` 并新增版本一致性校验与防静默覆盖已发布 Release；新增 `tsconfig.scripts.json` 与 `.tmp-audit/` 默认审计输出。
+  - 修复 `updateCommands` 在 `isUpdateAvailable: false` 时误判可下载的问题；CI 跳过默认 `npmmirror`、`release.yml` 调整为 `verify → create-release → build-electron → publish-release` 并新增版本一致性校验与防静默覆盖已发布 Release；新增 `tsconfig.scripts.json` 与 `.tmp-audit/` 默认审计输出；同步修复 Windows 8.3 短路径与 MinerU 单元测试外网 DNS 竞态（`app-v0.6.11` 在 `verify` 门禁被拦截后按发布规范递增至 `0.6.12` 正式发布）。
 
 ## 安装与升级
 

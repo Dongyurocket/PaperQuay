@@ -4,6 +4,15 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.12] - 2026-12-16
+
+本版本正式发布 v0.6.11 的 **v0.6.10 全面审查 6 批次 / 30 项整改**（`app-v0.6.11` 在 GitHub Actions `verify` 阶段拦截了 2 项仅在 Windows CI 触发的测试问题且未创建正式 Release，遵循发布规范递增至 `0.6.12` 重新发布）。
+
+### 修复
+
+- **Windows 8.3 短路径单测一致性（`tests/zoteroPathPolicySecurity.test.mjs`）**：使用 `realpathSync.native` 对齐 `RUNNER~1` 与长路径比较，与仓库其余安全测试保持一致。
+- **MinerU 单元测试零外网 DNS 依赖与确定性同步（`tests/batch3RagAndMineruD2D5.test.ts`、`tests/mineruCommands.test.ts`）**：为 mock `fetchImpl` 的 MinerU 测试注入确定性 `dnsLookup`，并将分卷并发中止测试中的固定延时（`40 ms` / `30 ms`）替换为 Promise 同步屏障，消除 CI 下的真实外网 DNS 竞态。
+
 ## [0.6.11] - 2026-12-16
 
 本版本完成 **v0.6.10 全面审查 6 批次 / 30 项整改（5 P0 / 21 P1 / 4 P2）**，系统性加固安全边界、备份恢复、MCP 打包与存储并发、笔记与 Vault 完整性、AI/RAG/KaTeX、前端生命周期与渲染性能、Electron Fuses、依赖漏洞与 CI/Release 供应链。
