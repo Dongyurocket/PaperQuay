@@ -1,15 +1,19 @@
 # Evidence Packet 交接契约
 
-每条证据记录一个对象，字段如下：
+对应 MCP Prompt：`paperquay_prepare_evidence_packet`。
 
-- `evidenceId`：本次交接中稳定且唯一的标识。
-- `paperId`、`citationKey`、`bibtexEntry`：本地文献及可复核引文。
-- `pageNumber`、`blockId`、`locatorState`：定位信息；未知值留空，不推测。
+## 必需字段（每条证据一个对象）
+
+- `evidenceId`：本次交接内稳定且唯一的标识。
+- `paperId`、`citationKey`、`bibtexEntry`：本地文献与可复核引文（配合 `get_paper_details`、`export_citations`）。
+- `pageNumber`、`blockId`、`locatorState`：定位信息；未知值留空，不推测。`page-grounded` 可附页码，`structure-grounded` 只附结构块，`source-limited` 仅作线索。
 - `evidenceLevel`：`L1` 全文原文、`L2` 摘要、`L3` 仅元数据。
-- `verbatimExcerpt`：必要的短原文片段；不得改写后冒充引文。
-- `authorClaim`：作者在来源中的主张；`agentNote`：分析或解释，二者分开。
+- `verbatimExcerpt`：必要的短原文片段；禁止改写后冒充原文引文。
+- `authorClaim` 与 `agentNote`：作者原文主张与 Agent 分析严格分栏。
 - `openGaps`：未读上下文、定位限制、冲突或待核项。
 
-可选 `researchQuestion`、检索范围、排除/跳过记录和引用样式应随包附上。标记同一 `paperId` 的多条证据，不把多通道命中算作多篇来源。`page-grounded` 可附页码，`structure-grounded` 只能附结构块，`source-limited` 只作线索。
+## 承接侧边栏与完成判据
 
-承接桌面侧边栏：先 `list_qa_sessions` 查找相关会话，再用 `get_qa_session` 读取用户问题、回答与证据位置；将其视作用户讨论背景，重新核验关键证据，不把 AI 回答升级为原文证据。交接给下游写作技能时一并给出空缺与限制。
+1. 承接桌面侧边栏讨论时，先 `list_qa_sessions` 查找相关会话，再用 `get_qa_session` 读取问答与引用位置，随后经 `search_knowledge_base`/`read_paper_content` 回查关键原文，不把 AI 回答升级为原文证据。
+2. 包级元数据随附 `researchQuestion`、检索范围、排除/跳过记录与引用样式；标记同一 `paperId` 的多条证据，不把多通道命中计为多篇来源。
+3. **完成判据**：交付下游时同步呈现证据缺口与定位限制。

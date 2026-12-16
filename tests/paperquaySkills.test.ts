@@ -23,10 +23,12 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'get_paper_details',
     'get_paper_graph_neighbors',
     'get_paper_brief',
+    'get_papers_brief',
     'get_paper_outline',
     'list_categories',
     'search_knowledge_base',
     'read_paper_content',
+    'list_paper_figures_and_tables',
     'read_paper_figure',
     'list_paper_references',
     'export_citations',
@@ -35,21 +37,34 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'get_note',
     'list_note_tags',
     'list_note_folders',
+    'list_qa_sessions',
+    'get_qa_session',
   ],
   'paperquay-research-workflow': [
     'get_library_overview',
     'list_categories',
     'search_papers',
+    'get_paper_details',
     'get_paper_brief',
+    'get_papers_brief',
     'get_paper_outline',
     'search_knowledge_base',
     'read_paper_content',
+    'list_paper_figures_and_tables',
     'read_paper_figure',
     'list_annotations',
     'list_paper_references',
-    'get_paper_graph_neighbors',
     'export_citations',
+    'list_qa_sessions',
+    'get_qa_session',
+    'get_library_graph_summary',
+    'get_paper_graph_neighbors',
+    'list_graph_relations',
+    'manage_graph_relation',
+    'update_paper',
+    'batch_update_papers',
     'search_notes',
+    'get_note',
     'create_note',
     'update_note',
   ],
@@ -60,13 +75,17 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'paperquay_sync_from_zotero',
   ],
   'paperquay-library-manage': [
+    'get_library_overview',
     'search_papers',
     'get_paper_details',
     'list_categories',
     'import_pdfs',
     'manage_category',
     'set_paper_categories',
+    'set_papers_rag_enabled',
     'update_paper',
+    'batch_update_papers',
+    'preview_delete_papers',
     'delete_papers',
     'attach_translated_pdf',
     'remove_translated_pdf',
@@ -78,6 +97,9 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'get_note',
     'list_note_tags',
     'list_note_folders',
+    'list_qa_sessions',
+    'get_qa_session',
+    'list_annotations',
     'create_note',
     'update_note',
     'delete_note',
@@ -86,6 +108,32 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'delete_note_folder',
   ],
 };
+
+function readSkillBundleText(skillDir: string): string {
+  const chunks: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (/\.(md|yaml)$/i.test(entry.name)) {
+        chunks.push(readFileSync(full, 'utf8'));
+      }
+    }
+  };
+  walk(skillDir);
+  return chunks.join('\n');
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function skillDocumentsTool(bundleText: string, tool: string): boolean {
+  const escaped = escapeRegExp(tool);
+  return new RegExp(`\`${escaped}(?:\\([^\`]*\\))?\``).test(bundleText)
+    || new RegExp(`(?:^|[\\[,\\s])${escaped}(?=[\\],\\s]|$)`, 'm').test(bundleText);
+}
 
 test('repo skills cover the planned set and every referenced tool exists in MCP', () => {
   assert.equal(new Set(mcpToolNames).size, mcpToolNames.length, 'MCP tool names must be unique');
@@ -96,16 +144,25 @@ test('repo skills cover the planned set and every referenced tool exists in MCP'
     .sort();
   assert.deepEqual(skillDirs, Object.keys(SKILL_TOOLS).sort());
 
+  const coveredTools = new Set<string>();
   for (const [skillName, tools] of Object.entries(SKILL_TOOLS)) {
-    const skillPath = path.join(repoRoot, 'skills', skillName, 'SKILL.md');
+    const skillDir = path.join(repoRoot, 'skills', skillName);
+    const skillPath = path.join(skillDir, 'SKILL.md');
     const content = readFileSync(skillPath, 'utf8');
+    const bundleText = readSkillBundleText(skillDir);
     const frontmatterName = content.match(/^name:\s*(\S+)\s*$/m)?.[1];
     assert.equal(frontmatterName, skillName, `${skillName} frontmatter name mismatch`);
     for (const tool of tools) {
       assert.ok(mcpToolNames.includes(tool), `${skillName} references unknown MCP tool: ${tool}`);
-      assert.ok(content.includes(`\`${tool}\``), `${skillName} must document tool ${tool}`);
+      assert.ok(skillDocumentsTool(bundleText, tool), `${skillName} must document tool ${tool}`);
+      coveredTools.add(tool);
     }
   }
+  assert.deepEqual(
+    [...coveredTools].sort(),
+    [...new Set(mcpToolNames)].sort(),
+    'repo skills must cover every registered MCP tool',
+  );
 });
 
 test('MCP integration guide documents every registered tool and repo skill', () => {

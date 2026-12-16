@@ -8,7 +8,7 @@ routes:
   mece-synthesis:
     reference: references/mece-literature-synthesis.md
     trigger: 多篇文献对比、主题综合或研究脉络
-    tools: [get_papers_brief, search_knowledge_base, get_paper_graph_neighbors, list_paper_references, create_note]
+    tools: [get_library_overview, list_categories, search_papers, get_papers_brief, search_knowledge_base, get_paper_graph_neighbors, list_paper_references, create_note]
     prompt: paperquay_mece_synthesis
   critical-audit:
     reference: references/critical-audit-and-review.md
@@ -33,5 +33,5 @@ routes:
   lineage-graph:
     reference: references/lineage-graph-workflow.md
     trigger: 课题组谱系、引文枢纽挖掘、作者变体审计或自定义图谱边建图
-    tools: [get_library_graph_summary, list_graph_relations, manage_graph_relation, get_paper_graph_neighbors, batch_update_papers, search_notes, create_note, update_note]
+    tools: [get_library_graph_summary, list_graph_relations, manage_graph_relation, get_paper_graph_neighbors, search_papers, batch_update_papers, search_notes, get_note, create_note, update_note]
     prompt: paperquay_lineage_graph

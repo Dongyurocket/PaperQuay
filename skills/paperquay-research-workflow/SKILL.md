@@ -1,22 +1,24 @@
 ---
 name: paperquay-research-workflow
-description: 当用户需要围绕 PaperQuay 本地文献库完成多阶段科研工作时使用：精读、跨文献综合、批判审计、假设检验、引文核验或证据交接。单条书目、笔记编辑、导入和纯写作分别交给专用 Skill。
+description: PaperQuay 多阶段科研工作流路由：单篇深读与论文卡、多篇 MECE 文献综合、批判审计、研究想法压力测试、书目交叉核验、Evidence Packet 交接，以及课题组与学术谱系建图。单条检索、笔记维护、文库管理与 Zotero 同步分别使用对应 Skill。
 ---
 
-# PaperQuay 科研路由器
+# PaperQuay 科研工作流路由
 
-PaperQuay 提供本地证据发现、锚定、验证、沉淀与 Evidence Packet 上游供给。先按用户阶段读取 `manifest.yaml` 中对应的 `references/*.md`，仅加载当前任务所需方法包；工具以 `tools/list` 和 `resources/list` 为准。
+按当前任务阶段**直接读取下表对应的单个方法包**，只加载所需参考；路由对应的工具清单与 MCP Prompt 同时由 `manifest.yaml` 约束。缺少所需工具时直接披露能力缺口，不伪造结果。
 
-| 阶段 | 路由 |
-|---|---|
-| 单篇深读或论文卡 | `deep-reading` |
-| 多篇文献综合 | `mece-synthesis` |
-| 论文或论证审计 | `critical-audit` |
-| 新想法压力测试 | `idea-stress-test` |
-| 书目交叉核验 | `ref-verification` |
-| 证据整理与交接 | `evidence-handoff` |
-| 课题组与学术谱系建图 | `lineage-graph` |
+| 阶段 | 路由键 | 方法包（直接读取） | MCP Prompt |
+|---|---|---|---|
+| 单篇深读或论文卡 | `deep-reading` | `references/deep-reading-xray-card.md` | `paperquay_xray_paper` |
+| 多篇文献综合 | `mece-synthesis` | `references/mece-literature-synthesis.md` | `paperquay_mece_synthesis` |
+| 论文或论证审计 | `critical-audit` | `references/critical-audit-and-review.md` | `paperquay_forensic_audit` |
+| 新想法压力测试 | `idea-stress-test` | `references/idea-and-hypothesis-test.md` | `paperquay_idea_stress_test` |
+| 书目交叉核验 | `ref-verification` | `references/ref-cross-verification.md` | `paperquay_prepare_evidence_packet` |
+| 证据整理与交接 | `evidence-handoff` | `references/evidence-handoff-contract.md` | `paperquay_prepare_evidence_packet` |
+| 课题组与学术谱系建图 | `lineage-graph` | `references/lineage-graph-workflow.md` | `paperquay_lineage_graph` |
 
-尊重各参考包列出的必需工具和 MCP Prompt。总流程可用 `get_library_overview`、`list_categories`、`search_papers`、`get_paper_brief`、`get_paper_outline`、`search_knowledge_base`、`read_paper_content`、`read_paper_figure`、`list_annotations`、`list_paper_references`、`get_paper_graph_neighbors`、`get_library_graph_summary`、`list_graph_relations`、`manage_graph_relation`、`batch_update_papers`、`export_citations`、`search_notes`、`create_note`、`update_note`。无对应工具时披露能力缺口，不伪造结果。定位强度用 `page-grounded`、`structure-grounded`、`source-limited` 原样表达；`aiSummary` 仅作导航。
+## 通用边界
 
-此技能不代写论文、不制作科研图、不声称穷尽外部文献。成稿交给 `nature-writing`、`scientific-writing` 等下游技能；图形交给 `nature-figure`。多代理盲审只有在隔离的真实子代理可用且各自独立时才能称为盲审；否则明确降级为单代理审阅。
+- **证据口径**：`aiSummary` 仅作导航；定位强度原样保留 `page-grounded`、`structure-grounded`、`source-limited`，不升级定位等级。
+- **职责范围**：本技能负责本地证据发现、锚定、验证、笔记/图谱沉淀与 Evidence Packet 上游供给，不代写论文、不制作科研图，也不声称穷尽外部文献；成稿与制图交由下游专用写作/绘图技能承接。
+- **盲审诚实性**：仅在具备隔离且互不可见的真实子代理时称作盲审；否则明确标明“单代理审阅，未进行盲审”。
