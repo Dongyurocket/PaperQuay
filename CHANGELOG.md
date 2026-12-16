@@ -4,6 +4,33 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.15] - 2026-12-17
+
+本版本围绕外部 Agent 发现率、上下文负载与契约一致性全面优化 **5 个配套 Agent Skills（`skills/paperquay-*`）与测试门禁**，并同步校准 MCP 架构文档中的工具计数。
+
+### 改进
+
+- **补齐顶层 Skill 触发分支并前置关键触发词（`skills/paperquay-*/SKILL.md`）**：
+  - `paperquay-research-workflow` 顶层描述补齐 `lineage-graph`（课题组与学术谱系建图）分支；
+  - `paperquay-library-manage` 顶层描述补齐 PDF 文件名规范化/批量重命名分支；
+  - `paperquay-notes` 顶层描述补齐侧边栏 QA 蒸馏与 `overview`/`log` 刷新分支，消除与只读检索 Skill 的误路由风险；
+  - 5 个 Skill 统一将核心领域与动作关键词前置，提升自动触发准确度。
+- **消除重复堆砌、两跳路由与三源漂移（`skills/paperquay-knowledge-search/`、`skills/paperquay-research-workflow/`、`skills/paperquay-library-manage/`、`skills/paperquay-notes/`、`skills/paperquay-zotero-sync/`）**：
+  - 删除 `paperquay-knowledge-search/SKILL.md` 中三重复写的工具名墙，并将必守证据输出判据（`paperId`、页码/`blockId`、原样保留 `locatorState` 与缺口披露）提回顶层；
+  - `paperquay-research-workflow/SKILL.md` 路由表改为直指 `references/*.md` 与 MCP Prompt（消除每次必读 `manifest.yaml` 的两跳开销），补齐 `manifest.yaml` `lineage-graph` 漏列的 `search_papers` / `get_note` 与 `mece-synthesis` 盘点工具，移除对个人外部技能名（`nature-writing` / `nature-figure`）的硬编码，并统一全部 7 份参考包的「步骤 + 完成判据」结构；
+  - 精简 `library-manage`、`notes`、`zotero-sync` 及配套参考包中与 `SKILL.md` / `tools/list` 重复的规则与参数缓存。
+- **升级 Skills 契约测试棘轮与架构文档对齐（`tests/paperquaySkills.test.ts`、`docs/architecture/mcp-agent-flow.md`）**：
+  - `tests/paperquaySkills.test.ts` 改为扫描每个 Skill 目录下全部 `*.md` / `*.yaml`（兼容 `` `tool` ``、`` `tool(...)` `` 与 `manifest.yaml` 列表），不再倒逼顶层 `SKILL.md` 堆砌裸工具名，并新增棘轮断言确保 5 个 Skill 100% 覆盖 `electron/mcp/mcpTools.cjs` 注册的全部 **46 个 MCP 工具**；
+  - 校准 `docs/architecture/mcp-agent-flow.md` 流程图中只读/写入工具统计（28 只读 / 18 写入，`paperquay-library-manage` 6 读 + 10 写）。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 7 套 tsconfig 含 100% `checkJs` 与 `tsconfig.scripts.json` + `vite@8.4.4`）：通过。
+- `npm test`：2,495 项（2,483 通过、0 失败、12 项 opt-in 跳过），含 `tests/skillsContract.test.mjs` 与升级后的 `tests/paperquaySkills.test.ts`。
+- `npm run skills:sync`、`npm run skills:check`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm run mcp:doctor` 与 `npm audit --omit=dev --audit-level=high`：全部通过（46 工具、4 Resources、7 Prompts、5 Skills 与 `v0.6.15` 活文档一致，0 高危/严重生产漏洞）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`（Electron `42.11.18`）：全部明暗视图 0 违规通过。
+
 ## [0.6.14] - 2026-12-16
 
 本版本完整上线 **PDF（含翻译版 PDF）文件名规范化与正则清洗全链路（Batch 1–5）**，涵盖统一双模板与安全正则清洗引擎、受管目录原子改名与一键撤销、阅读器对照双栏无缝热同步、多入口桌面交互及 MCP 46 工具扩展。详细设计见 `docs/plans/2026-12-16-pdf-filename-normalization-plan.md`。

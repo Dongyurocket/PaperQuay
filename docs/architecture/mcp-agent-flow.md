@@ -1,6 +1,6 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.6.14`，2026-12-16。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.6.15`，2026-12-17。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
 > 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（46 工具注册、严格校验、Resources/Prompts 与 JSON-RPC 分发）→ `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`（各领域只读与写入实现）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
@@ -27,7 +27,7 @@ flowchart TD
   B2 --> B5["tools/call<br/>validateToolArguments 严格校验 + 补默认值<br/>只读并发 · 写工具进程内 writeChain 串行"]
   A1 --> SK{"按任务选择 Skill"}
   SK --> K1["paperquay-knowledge-search<br/>21 只读工具 + 4 Resources"]
-  SK --> K2["paperquay-library-manage<br/>5 读 + 9 写 + tiering 参考包"]
+  SK --> K2["paperquay-library-manage<br/>6 读 + 10 写 + tiering 参考包"]
   SK --> K3["paperquay-notes<br/>6 读 + 1 批注读 + 6 写 + 2 参考包"]
   SK --> K4["paperquay-zotero-sync<br/>4 核心读 + 1 写"]
   SK --> K5["paperquay-research-workflow<br/>路由器：manifest.yaml 7 路由 + 7 references"]
@@ -36,8 +36,8 @@ flowchart TD
   K3 --> B5
   K4 --> B5
   K5 --> B5
-  B5 --> R1["只读工具（27 个）<br/>每次调用打开只读 SQLite"]
-  B5 --> W1["写入工具（17 个）<br/>进程级可写 libraryStore / 独立 noteStore / 图谱边存储"]
+  B5 --> R1["只读工具（28 个）<br/>每次调用打开只读 SQLite"]
+  B5 --> W1["写入工具（18 个）<br/>进程级可写 libraryStore / 独立 noteStore / 图谱边存储"]
   R1 --> R2["search_knowledge_base<br/>paperId / paperIds（≤30）<br/>FTS5 + exact + 向量 KNN + RRF · 空结果再 LIKE"]
   R1 --> R3["search_notes<br/>BM25 + exact/LIKE + 单次批量笔记向量 KNN RRF"]
   R1 --> R4["papers / briefs / outline / graph / annotations<br/>read_paper_content（页或 blockId/chunkId 邻域）<br/>list_paper_figures_and_tables / read_paper_figure<br/>list_qa_sessions / get_qa_session / list_categories"]
