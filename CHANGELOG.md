@@ -4,6 +4,37 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.14] - 2026-12-16
+
+本版本完整上线 **PDF（含翻译版 PDF）文件名规范化与正则清洗全链路（Batch 1–5）**，涵盖统一双模板与安全正则清洗引擎、受管目录原子改名与一键撤销、阅读器对照双栏无缝热同步、多入口桌面交互及 MCP 46 工具扩展。详细设计见 `docs/plans/2026-12-16-pdf-filename-normalization-plan.md`。
+
+### 新增与改进
+
+- **统一命名与安全正则引擎（`electron/shared/pdfNamingEngine.cjs`、`electron/backend/pdfAssetGovernance.cjs`、`electron/backend/translatedPdfAttachments.cjs`、`electron/shared/libraryDomain.cjs`、`electron/backend/libraryCommands.cjs`）**：
+  - 支持原版（默认 `{year}_{authorLast}_{title}`）与译版（默认 `{originalStem}_{language}`）独立双模板、15 个占位符、3 套内置预设（`clean-academic` / `legacy-stable-hash` / `citation-key`）及中文译版优先使用中文标题选项；统一作者按 `sortOrder` 排序与中西文姓氏提取，并将规范化后的 `storedName` 同步写入 `attachment.fileName`（消除 UI 显示 `retainpdf-<24hex>.pdf` 临时名）。
+  - 内置下载噪声剥离（`1-s2.0-...`、arXiv 编号、`(1)` 副本尾缀及旧版稳定后缀残留）+ 最多 30 条有序自定义正则规则（`pattern`、`flags` 白名单 `g/i/u`、`replacement`、`scope`、`applyTo`），配备嵌套量词静态 ReDoS 拦截、512 字符切片上限与目录/扩展名隔离；结合父目录长度实施 Windows 240 字符完整路径预算裁剪（优先裁标题、严格保留年份/作者/译版语言与冲突 `__<shortId8>` 后缀）。
+  - 修复 `isRealManagedFilePath` 默认目录回退，`buildPdfAssetNamePlan` 生成 `planHash` 与完整执行状态（`rename`、`unchanged`、`skipped-external`、`skipped-unauthorized`、`skipped-missing`、`blocked-active-job`、`skipped-shared`），并在保存设置时强制校验配置合法性。
+- **原子物理改名、锁隔离与一键撤销（`electron/backend/pdfAssetRenameExecutor.cjs`、`electron/backend/libraryDatabaseStore.cjs`、`electron/backend/libraryAttachments.cjs`、`electron/backend/retainPdfIntegration.cjs`、`electron/ipcAllowlist.cjs`、`electron/ipcCommandRegistry.cjs`）**：
+  - 实施五重前置安全守卫（外链/`keep`、符号链接/Junction 逃逸、目录未授权、RetainPDF 活跃翻译任务、多附件共享物理文件硬性跳过），采用两阶段 `.pq-rename-*.tmp.pdf` 中转安全处理 Windows NTFS 仅大小写变更与链/环状改名依赖。
+  - 单条落盘后在同一 SQLite 事务中原子更新 `attachments`、`papers.updated_at`、`pdf_assets` / `pdf_asset_locations` / `pdf_attachment_bindings` 与 `pdf_path_aliases`（DB 异常即时磁盘补偿回滚）；外部程序占用（`EBUSY`/`EPERM`/`EACCES`）单条隔离跳过且不影响其余文件，支持按批次一键撤销（不覆盖被占用旧路径）与崩溃中断批次恢复。
+- **阅读器无缝热同步与历史缓存保活（`src/features/reader/readerPdfPathSync.ts`、`src/utils/paperHistory.ts`、`src/features/literature/libraryEvents.ts`、`src/features/reader/hooks/useReaderDocument.ts`、`src/features/reader/ReaderWorkspace.tsx`、`src/features/reader/TranslatedPdfPane.tsx`、`src/features/pdf/hooks/usePdfDocumentLifecycle.ts`、`src/features/pdf/hooks/usePdfScrollRestore.ts`、`src/features/pdf/hooks/usePdfBlockOverlay.tsx`）**：
+  - 改名与撤销后经 `pathMap` 重映射 `paperHistory` 分片（`localPdfPath`、`translatedPdfPath`、`lastPdfPath`、`pdfVariants`、`pdfScrollPositions`、`pdfReadingHeatmaps` 与 `paperSummarySourceKey`），并原地热更新已打开的阅读器标签页（含后台隐藏标签与 PDF 对照双栏）。
+  - 修复隐藏标签页重载时 `PDF.js` 误发 `pagechanging(1)`、`getSavedScrollPage` 未读取同源 `pageSyncSignal` 及 `pageSyncSignal` 过早短路导致双栏页码回退第 1 页的竞态，确保改名与撤销前后原版/译版双栏稳固停留在原阅读页码。
+- **设置页与多入口交互闭环（`src/features/reader/PdfNamingSettingsSection.tsx`、`src/features/literature/dialogs/PdfFilenameNormalizeDialog.tsx`、`src/features/literature/dialogs/PdfAssetAuditDialog.tsx`、`src/features/literature/pdfFilenameNormalizeUi.ts`、`src/features/literature/LiteratureLibraryView.tsx`、`src/features/literature/components/LiteraturePaperDetails.tsx`、`src/features/literature/details/PaperDetailsStatusBar.tsx`）**：
+  - 设置中心「文库与 Zotero」上线命名预设、占位符快捷芯片、可折叠自定义正则规则（含去重行内报错与高危正则拦截）、实时三样本试算卡片及元数据/译版语言更新联动策略（`off` / `prompt` / `auto`，默认 `prompt` 非阻塞提示条）。
+  - 升级「PDF 存储体检」支持勾选执行规范化、一键撤销上次整理与崩溃恢复横幅；在多选批量工具栏、单篇详情更多菜单与译版胶囊菜单新增「规范化文件名…」预览-勾选-执行弹窗。
+- **MCP 46 工具与配套 Skill 同步（`electron/mcp/domains/pdfNaming.cjs`、`electron/mcp/mcpTools.cjs`、`electron/mcp/knowledgeMcpService.cjs`、`skills/paperquay-library-manage/SKILL.md`、`docs/MCP_AGENT_INTEGRATION.md`、`docs/USER_MANUAL.zh-CN.md`）**：
+  - 新增只读工具 `preview_pdf_filename_normalization` 与受控写工具 `normalize_pdf_filenames`（支持 `planHash` 绑定、`overrideConfig`、`rollbackOperationId` 与 `allowWhileAppRunning` + `expectedPaperVersions` 乐观锁），MCP 工具总数增至 **46 个（28 只读 / 18 写入）**，同步更新 `paperquay-library-manage` Skill、用户手册与架构文档。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 7 套 tsconfig 含 100% `checkJs` 与 `tsconfig.scripts.json` + `vite@8.4.4`）：通过。
+- `npm test`：2,495 项（2,483 通过、0 失败、12 项 opt-in 跳过），含 5 组新增单测套件（`pdfNamingEngine`、`pdfAssetRenameExecutor`、`pdfRenameReaderSync`、`pdfFilenameNormalizeUi`、`pdfNamingMcp`）。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm run mcp:doctor`、`npm run skills:check` 与 `npm audit --omit=dev --audit-level=high`：全部通过（46 工具、5 Skills 与 `v0.6.14` 活文档一致，0 高危/严重生产漏洞）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`（Electron `42.11.18`）：16 个明暗视图全部 0 违规通过。
+- Windows 桌面端实机隔离验收（独立 `.tmp-work` `--user-data-dir`，不触碰 `%APPDATA%\PaperQuay`）：全部 6 项核心场景（乱名+3 译版冲突消解、ReDoS 拦截与合法正则实时试算落库、对照双栏第 3/6 页热同步、Windows `EBUSY` 外部文件锁隔离、一键撤销磁盘/DB/阅读器全链路回退、外链 `keep` 只读保护）及新建笔记回归均实机截图核验通过，0 运行时异常。
+
 ## [0.6.13] - 2026-12-16
 
 本版本正式发布 **v0.6.10 全面审查 6 批次 / 30 项整改**（`app-v0.6.12` 在 Windows CI 中捕获到 Electron 42 并行懒下载解压竞态与 `1024×768` 窄容器下工具栏全选按钮无障碍未决告警且未创建 Release，遵循发布规范修复后递增至 `0.6.13` 正式发布）。

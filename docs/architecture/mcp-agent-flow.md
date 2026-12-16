@@ -1,8 +1,8 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.6.13`，2026-12-16。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.6.14`，2026-12-16。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
-> 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（44 工具注册、严格校验、Resources/Prompts 与 JSON-RPC 分发）→ `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`（各领域只读与写入实现）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
+> 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（46 工具注册、严格校验、Resources/Prompts 与 JSON-RPC 分发）→ `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`（各领域只读与写入实现）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
 ## 图 2：MCP 服务、Skills 与外部 Agent
 
@@ -23,7 +23,7 @@ flowchart TD
   A2 --> B1["服务入口<br/>Node ≥ 22.13 检查<br/>process.title = paperquay-mcp<br/>解析 --data-dir"]
   B1 --> B2["stdio 逐行 JSON-RPC（支持 Batch 数组）<br/>initialize / ping / tools/* / resources/* / prompts/*"]
   B2 --> B3["initialize 协商 2025-06-18 / 2025-03-26 / 2024-11-05<br/>2025-03-26+ 附 structuredContent<br/>serverInfo paperquay-knowledge-mcp"]
-  B2 --> B4["tools/list：44 工具（27 只读 + 17 写入，含 annotations）<br/>resources/list + templates（4 项）· prompts/list（7 项）"]
+  B2 --> B4["tools/list：46 工具（28 只读 + 18 写入，含 annotations）<br/>resources/list + templates（4 项）· prompts/list（7 项）"]
   B2 --> B5["tools/call<br/>validateToolArguments 严格校验 + 补默认值<br/>只读并发 · 写工具进程内 writeChain 串行"]
   A1 --> SK{"按任务选择 Skill"}
   SK --> K1["paperquay-knowledge-search<br/>21 只读工具 + 4 Resources"]
@@ -106,8 +106,8 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | 并发与优雅停机 | `createMessageDispatcher` 追踪所有在途请求：只读请求并发执行，写入请求（`readOnlyHint === false`）进入进程级 `writeChain` 串行执行避免互相踩踏。stdin 关闭（30s 超时）或 `SIGINT`/`SIGTERM`（5s 超时，二次信号强退）时先排空在途请求与后台笔记向量队列（`service.drainBackgroundWork`，5s），关闭 `libraryStore` 并 flush stdout 后退出。 | `bin/paperquay-mcp.cjs` (`createMessageDispatcher` / `shutdown`)；`electron/mcp/knowledgeMcpService.cjs` (`drainBackgroundWork` / `close`) |
 | 协议方法 | 实现 `initialize`、`ping`、`tools/list`、`tools/call`、`resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、`prompts/get`；通知处理 `notifications/initialized`。 | `electron/mcp/mcpTools.cjs` (`handleSingleMessage`) |
 | `initialize` | 支持 `2025-06-18`、`2025-03-26`、`2024-11-05` 协商（其余回退 `2024-11-05`）；返回 `capabilities.tools.listChanged = false`、`capabilities.resources = { subscribe: false, listChanged: false }`、`capabilities.prompts.listChanged = false`；`serverInfo.name = 'paperquay-knowledge-mcp'`，版本取 `package.json`。 | `electron/mcp/mcpTools.cjs` (`resolveProtocolVersion` / `handleSingleMessage`) |
-| `tools/list` | 返回完整 44 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；不含 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` (`TOOLS`) |
-| `tools/call` 严格校验 | 调用前先经 `validateToolArguments` 校验全部 44 个工具：拒绝非对象参数、未声明参数、缺失必填项，以及类型、`enum`、`minimum`/`maximum`、数组元素校验错误。失败抛 `INVALID_ARGUMENTS`，`details` 含 `unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离，每键最多 3 条拼写建议）与 `issues`。校验通过后再由 `applySchemaDefaults` 补顶层默认值并派发 handler。 | `electron/mcp/mcpTools.cjs` (`validateToolArguments` / `applySchemaDefaults` / `handleToolCall`) |
+| `tools/list` | 返回完整 46 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；不含 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` (`TOOLS`) |
+| `tools/call` 严格校验 | 调用前先经 `validateToolArguments` 校验全部 46 个工具：拒绝非对象参数、未声明参数、缺失必填项，以及类型、`enum`、`minimum`/`maximum`、数组元素校验错误。失败抛 `INVALID_ARGUMENTS`，`details` 含 `unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离，每键最多 3 条拼写建议）与 `issues`。校验通过后再由 `applySchemaDefaults` 补顶层默认值并派发 handler。 | `electron/mcp/mcpTools.cjs` (`validateToolArguments` / `applySchemaDefaults` / `handleToolCall`) |
 | 成功结果 | `content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]`，`isError: false`；`read_paper_figure` 在 8 MiB 内额外附加 `image` content block。协商到 `2025-03-26` 或 `2025-06-18` 且返回值为普通对象时，额外返回 `structuredContent`（`read_paper_figure` 为不含 `base64`/`mimeType` 的元数据对象）。 | `electron/mcp/mcpTools.cjs` (`supportsStructuredContent` / `handleSingleMessage`) |
 | 错误结果与信封 | `isError: true`，由 `createErrorEnvelope` 生成 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`：`NOTE_CONFLICT` / `PAPER_CONFLICT` / `BACKUP_RESTORE_PENDING` / `APP_RUNNING_WRITE_BLOCKED` 标为 `retryable: true`。文本为 `Error executing <tool>: [CODE: ]<message>[\n<details>]\n<信封 JSON>`；协商到 `2025-03-26` / `2025-06-18` 时同时作为 `structuredContent` 返回。 | `electron/mcp/mcpTools.cjs` (`createErrorEnvelope` / `errorCodeFor` / `errorRetryable` / `errorRecoveryHint`) |
 
@@ -302,7 +302,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `paperquay-research-workflow` | 多阶段科研工作流路由器 | 入口 `SKILL.md` 与 `manifest.yaml` 7 条路由按需引入只读/图谱/笔记工具及全部 7 个内置 MCP Prompt | 按阶段读取 `manifest.yaml` 对应参考包：`deep-reading`、`mece-synthesis`、`critical-audit`、`idea-stress-test`、`ref-verification`、`evidence-handoff`、`lineage-graph`（`lineage-graph-workflow.md`）；保留 `locatorState` 边界，不代写论文/不制图 |
 
 双重契约测试覆盖：
-- `tests/paperquaySkills.test.ts`：断言 5 个 Skill 目录与基线工具表一致，所有引用工具均已在 MCP 注册，且 `docs/MCP_AGENT_INTEGRATION.md` 完整列出全部 44 个工具与 5 个 Skill。
+- `tests/paperquaySkills.test.ts`：断言 5 个 Skill 目录与基线工具表一致，所有引用工具均已在 MCP 注册，且 `docs/MCP_AGENT_INTEGRATION.md` 完整列出全部 46 个工具与 5 个 Skill。
 - `tests/skillsContract.test.mjs`：扫描全部 `skills/paperquay-*/**/*.{md,yaml}`，断言所有工具名、参数签名、Resource URI 与 Prompt 名均已注册，禁止泄露仓库相对路径（`docs/*.md`），断言 `manifest.yaml` 路由指向真实 `references/*.md` / 工具 / Prompt，断言入口 `SKILL.md` 行数上限（路由器 ≤ 95 行，其余 ≤ 120 行），并验证 `sync-skills.cjs` 递归复制与单字符变更检测。
 
 ## 7. 打包与发布
@@ -347,7 +347,7 @@ afterPack（electron/afterPack.cjs）
 | 文件 | 作用 |
 | :--- | :--- |
 | `bin/paperquay-mcp.cjs` | stdio 传输、参数解析、Node ≥ 22.13 检查、写串行调度（`createMessageDispatcher`）与优雅停机排空。 |
-| `electron/mcp/mcpTools.cjs` | 44 个工具 schema 与 `annotations`、严格参数校验（`validateToolArguments`）、结构化错误信封（`createErrorEnvelope`）、Resources / Prompts 与 JSON-RPC 分发。 |
+| `electron/mcp/mcpTools.cjs` | 46 个工具 schema 与 `annotations`、严格参数校验（`validateToolArguments`）、结构化错误信封（`createErrorEnvelope`）、Resources / Prompts 与 JSON-RPC 分发。 |
 | `electron/mcp/prompts.cjs` | 7 个内置 MCP Prompts 定义与严格参数校验。 |
 | `electron/mcp/notesCharter.cjs` | 静态内嵌的笔记宪章 Markdown，供 `paperquay://notes/charter` 打包后离线读取。 |
 | `electron/mcp/knowledgeMcpService.cjs` | 服务入口门面：数据目录、只读/可写连接管理、写护栏 `assertWritable`、外部写入标记与后台队列排空。 |
