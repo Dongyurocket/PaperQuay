@@ -115,7 +115,7 @@ export function QaResearchModeBar({
       <span className="max-w-full break-words rounded-full bg-[var(--pq-accent-soft)] px-2 py-0.5 font-medium text-[var(--pq-accent)]">
         {l(skill.label, skill.labelEn)}
       </span>
-      <span className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--pq-text-faint)]">
+      <span className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
         {inputHint}
       </span>
       {summaryText ? (
@@ -195,7 +195,7 @@ export function QaSlashCommandMenu({
   return (
     <div role="listbox" id="qa-slash-menu" aria-label={l('问答命令', 'QA commands')} className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-56 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
       {matchingSkills.length ? (
-        <div className="px-2 py-1 text-[10px] font-semibold text-[var(--pq-text-faint)]">{l('科研模式', 'Research modes')}（{matchingSkills.length}）</div>
+        <div className="px-2 py-1 text-[11px] font-semibold text-[var(--pq-text-faint)]">{l('科研模式', 'Research modes')}（{matchingSkills.length}）</div>
       ) : null}
       {matchingSkills.map((skill, index) => {
         const summaryText = l(skill.summary ?? '', skill.summaryEn ?? skill.summary ?? '').trim();
@@ -213,7 +213,7 @@ export function QaSlashCommandMenu({
             <div className="flex w-full items-center gap-2">
               <span className="shrink-0 font-mono text-[var(--pq-accent)]">{skill.command}</span>
               <span className="min-w-0 truncate font-medium text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-              <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--pq-text-faint)]">
+              <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
                 {formatResearchSkillBadge(skill, l)}
               </span>
             </div>
@@ -224,7 +224,7 @@ export function QaSlashCommandMenu({
         );
       })}
       {matchingQuickTemplates.length ? (
-        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)]">
+        <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)]">
           {l('快捷模板', 'Quick Templates')}
         </div>
       ) : null}
@@ -298,7 +298,7 @@ export function QaWideResearchModeButton({
             buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
           }}
         >
-          <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold text-[var(--pq-text-faint)]">
+          <div className="flex items-center justify-between px-2 py-1 text-[11px] font-semibold text-[var(--pq-text-faint)]">
             <span>{l('科研模式', 'Research modes')}</span>
             {activeSkill ? (
               <button type="button" onClick={() => { onSelectSkill(null); onClose(); }} className="text-[var(--pq-accent)] hover:underline">
@@ -323,7 +323,7 @@ export function QaWideResearchModeButton({
                 <div className="flex w-full items-center gap-1.5">
                   <span className="shrink-0 font-mono text-[var(--pq-accent)]">{skill.command}</span>
                   <span className="min-w-0 truncate font-medium text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-                  <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--pq-text-faint)]">
+                  <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
                     {formatResearchSkillBadge(skill, l)}
                   </span>
                 </div>
@@ -376,7 +376,7 @@ export function QaEmptyResearchModeGrid({
               <div className="flex w-full items-center gap-1.5">
                 <span className="shrink-0 font-mono text-xs font-semibold text-[var(--pq-accent)]">{skill.command}</span>
                 <span className="min-w-0 truncate text-xs font-semibold text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-                <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--pq-text-faint)]">
+                <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
                   {formatResearchSkillBadge(skill, l, { showMultiPaper: true })}
                 </span>
               </div>
@@ -461,7 +461,7 @@ export function QaAtDirectiveMenu({
 }) {
   return (
     <div className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-48 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
-      <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)]">
+      <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)]">
         {l('定向注入上下文', 'Pin Direct Context')}
       </div>
       {items.map((item) => (
@@ -509,7 +509,7 @@ export function QaCompactResearchModeDetails({
             <div className="flex w-full items-center gap-1.5">
               <span className="shrink-0 font-mono text-[var(--pq-accent)]">{skill.command}</span>
               <span className="min-w-0 truncate font-medium text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-              <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1 py-0.5 text-[10px] text-[var(--pq-text-faint)]">
+              <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
                 {formatResearchSkillBadge(skill, l, { compact: true })}
               </span>
             </div>

@@ -5,6 +5,20 @@ export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],
   theme: {
     extend: {
+      fontFamily: {
+        sans: [
+          'ui-sans-serif',
+          'system-ui',
+          '-apple-system',
+          'BlinkMacSystemFont',
+          '"Segoe UI"',
+          '"Noto Sans SC"',
+          '"PingFang SC"',
+          '"Microsoft YaHei UI"',
+          '"Microsoft YaHei"',
+          'sans-serif',
+        ],
+      },
       colors: {
         paper: {
           bg: 'var(--pq-bg-primary)',

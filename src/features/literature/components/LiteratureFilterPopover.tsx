@@ -237,7 +237,7 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
             <button
               type="button"
               onClick={() => { onClose(); onSaveAsView(); }}
-              className="pq-button w-full justify-center text-xs"
+              className="pq-button w-full justify-center px-3 py-1.5 text-xs"
             >
               {l('将当前筛选保存为智能视图…', 'Save current filters as Smart View…')}
             </button>

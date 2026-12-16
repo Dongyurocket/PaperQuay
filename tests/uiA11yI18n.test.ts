@@ -79,9 +79,11 @@ test('E4: raw form controls keep a visible focus ring and .pq-input uses a real 
 
 test('E4: ConfirmDialog danger button uses button-level tokens', () => {
   const source = read('src/ui/dialog.tsx');
+  const css = read('src/app/index.css');
 
-  assert.match(source, /bg-\[var\(--pq-danger-button-bg\)\]/);
-  assert.match(source, /text-\[var\(--pq-danger-button-text\)\]/);
+  assert.match(source, /pq-button-danger/);
+  assert.match(css, /\.pq-button-danger\s*\{[^}]*background:\s*var\(--pq-danger-button-bg\);/s);
+  assert.match(css, /\.pq-button-danger\s*\{[^}]*color:\s*var\(--pq-danger-button-text\);/s);
   assert.equal(/bg-\[var\(--pq-danger\)\] font-semibold text-white/.test(source), false);
 });
 

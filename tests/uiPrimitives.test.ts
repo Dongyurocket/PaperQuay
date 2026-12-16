@@ -99,6 +99,54 @@ test('D7-14: button primitives expose size/variant API backed by control tokens'
   assert.match(source, /<button[^>]*type="button"/s);
 });
 
+test('Button and IconButton provide typography, padding, nowrap, and shrink-0 defaults', () => {
+  const source = read('src/ui/button.tsx');
+
+  for (const token of ['inline-flex', 'shrink-0', 'items-center', 'justify-center', 'whitespace-nowrap']) {
+    assert.ok(source.includes(token), `Button base class must include ${token}`);
+  }
+  assert.match(source, /sm:\s*'[^']*px-2\.5[^']*text-xs/, 'sm Button must define default horizontal padding and text-xs');
+  assert.match(source, /md:\s*'[^']*px-3[^']*text-xs/, 'md Button must define default horizontal padding and text-xs');
+  assert.match(source, /pq-icon-button shrink-0/, 'IconButton must default to shrink-0');
+});
+
+test('every pq-button-* class used in src is defined in index.css with nowrap and shrink-0', () => {
+  const css = read('src/app/index.css');
+
+  for (const className of ['.pq-button', '.pq-button-secondary', '.pq-button-primary', '.pq-button-danger']) {
+    assert.ok(css.includes(className), `${className} must be defined in src/app/index.css`);
+  }
+  assert.match(css, /\.pq-button-danger\s*\{[^}]*var\(--pq-danger-button-bg\)/s);
+  assert.match(css, /\.pq-button-danger\s*\{[^}]*white-space:\s*nowrap/s);
+  assert.match(css, /\.pq-button-danger\s*\{[^}]*flex-shrink:\s*0/s);
+
+  const defined = new Set(
+    [...css.matchAll(/\.(pq-button(?:-[a-z0-9-]+)?)\b/g)].map((match) => match[1]),
+  );
+  const undefinedUsages: string[] = [];
+
+  function walkSrc(dir: string): string[] {
+    const out: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...walkSrc(full));
+      else if (/\.(ts|tsx)$/.test(entry.name)) out.push(full);
+    }
+    return out;
+  }
+
+  for (const filePath of walkSrc(path.resolve('src'))) {
+    const text = readFileSync(filePath, 'utf8');
+    for (const match of text.matchAll(/\b(pq-button(?:-[a-z0-9-]+)?)\b/g)) {
+      if (!defined.has(match[1])) {
+        undefinedUsages.push(`${path.relative(process.cwd(), filePath)}: .${match[1]}`);
+      }
+    }
+  }
+
+  assert.deepEqual(undefinedUsages, [], `undefined pq-button-* classes found:\n${undefinedUsages.join('\n')}`);
+});
+
 test('D7-14: dialog, block viewer toolbar and reasoning picker use the shared primitives', () => {
   const dialog = read('src/ui/dialog.tsx');
   assert.match(dialog, /import \{[^}]*IconButton[^}]*\} from '\.\/button'/, 'dialog must import IconButton');

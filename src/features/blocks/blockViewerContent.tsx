@@ -1419,7 +1419,7 @@ function BlockItemComponent({
               {selectedOrder !== null ? <Check className="h-3 w-3" /> : null}
             </span>
           </IconButton>
-          {selectedOrder !== null ? <span className="text-[10px] font-medium">#{selectedOrder}</span> : null}
+          {selectedOrder !== null ? <span className="text-[11px] font-medium">#{selectedOrder}</span> : null}
         </div>
       ) : null}
       <div
@@ -1434,7 +1434,7 @@ function BlockItemComponent({
         <div
           data-block-meta-badge
           data-pq-selection-ignore="true"
-          className="select-none pointer-events-none absolute -top-2.5 left-3 z-10 flex items-center gap-1.5 rounded-full border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[10px] leading-tight text-[var(--pq-accent)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm"
+          className="select-none pointer-events-none absolute -top-2.5 left-3 z-10 flex items-center gap-1.5 rounded-full border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] px-2 py-0.5 text-[11px] leading-tight text-[var(--pq-accent)] shadow-[var(--pq-shadow-soft)] backdrop-blur-sm"
         >
           {active && showBlockMeta ? (
             <>

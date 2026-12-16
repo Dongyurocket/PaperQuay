@@ -178,7 +178,7 @@ export default function PaperEditForm({
             {l('中文标题', 'Chinese Title')}
             {onTranslateTitle ? (
               <button type="button" className="pq-button px-2 py-1 text-[11px]" disabled={saving} onClick={() => void onTranslateTitle(paper).then((title) => { if (title) patch({ titleZh: title }); })}>
-                <Sparkles className="mr-1 inline h-3 w-3" />{l('AI 翻译', 'Translate')}
+                <Sparkles className="h-3 w-3" />{l('AI 翻译', 'Translate')}
               </button>
             ) : null}
           </span>
@@ -218,7 +218,7 @@ export default function PaperEditForm({
           <div className="mb-1 flex items-center justify-between text-xs font-medium text-[var(--pq-text-muted)]">
             {l('作者', 'Authors')}
             <button type="button" className="pq-button px-2 py-1 text-xs" onClick={() => patch({ authors: [...draft.authors, { name: '' }] })}>
-              <Plus className="mr-1 inline h-3 w-3" />{l('添加作者', 'Add Author')}
+              <Plus className="h-3 w-3" />{l('添加作者', 'Add Author')}
             </button>
           </div>
           {draft.authors.length === 0 ? <div className="py-2 text-xs text-[var(--pq-text-faint)]">{l('尚无作者', 'No authors')}</div> : null}

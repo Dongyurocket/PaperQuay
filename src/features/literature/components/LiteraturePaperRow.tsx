@@ -461,7 +461,7 @@ function LiteraturePaperRowImpl({
                 data-paper-tier={tierValue}
                 title={l(`文献分档：${tierValue}`, `Paper tier: ${tierValue}`)}
                 className={clsx(
-                  'inline-flex h-4 shrink-0 items-center rounded border px-1 text-[10px] font-semibold uppercase leading-none tracking-wide',
+                  'inline-flex h-[18px] shrink-0 items-center rounded border px-1 text-[11px] font-semibold uppercase leading-none tracking-wide',
                   tierBadgeClass,
                 )}
               >

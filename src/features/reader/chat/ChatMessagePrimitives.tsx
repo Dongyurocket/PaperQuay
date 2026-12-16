@@ -119,7 +119,7 @@ export function InlineCitationBadge({
               [S{citation.label}] {pageLabel}
             </span>
             {citation.evidenceKind && citation.evidenceKind !== 'text' ? (
-              <span className="rounded-full bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--pq-text-muted)]">
+              <span className="rounded-full bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] uppercase text-[var(--pq-text-muted)]">
                 {citation.evidenceKind}
               </span>
             ) : null}

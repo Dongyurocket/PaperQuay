@@ -110,7 +110,7 @@ export default function TranslatedPdfPane({
               onClick={onGenerateTranslatedPdf}
               className="pq-button h-9 px-4 text-sm"
             >
-              <Sparkles className="mr-2 h-4 w-4" strokeWidth={1.9} />
+              <Sparkles className="h-4 w-4" strokeWidth={1.9} />
               {l('用 RetainPDF 生成', 'Generate with RetainPDF')}
             </button>
           ) : null}
@@ -121,7 +121,7 @@ export default function TranslatedPdfPane({
               disabled={attaching}
               className="pq-button-primary h-9 px-4 text-sm"
             >
-              <FilePlus2 className="mr-2 h-4 w-4" strokeWidth={1.9} />
+              <FilePlus2 className="h-4 w-4" strokeWidth={1.9} />
               {attaching
                 ? l('正在附加…', 'Attaching…')
                 : l('附加翻译版 PDF', 'Attach Translated PDF')}

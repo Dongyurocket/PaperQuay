@@ -75,7 +75,8 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
         height: 'data(size)',
         shape: 'data(shape)',
         label: 'data(displayLabel)',
-        'font-family': 'Inter, ui-sans-serif, system-ui, sans-serif',
+        'font-family':
+          'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
         'font-size': 'mapData(size, 20, 60, 10, 13)',
         'min-zoomed-font-size': 6,
         'font-weight': 600,

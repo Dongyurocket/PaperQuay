@@ -40,14 +40,14 @@ export function GraphTooltip(props: GraphTooltipProps) {
         style={{ left, top }}
       >
         <div className="mb-1 flex items-center gap-1.5">
-          <span className="rounded bg-[var(--pq-bg-secondary)] px-1 py-0.5 text-[10px] text-[var(--pq-text-faint)]">
+          <span className="rounded bg-[var(--pq-bg-secondary)] px-1 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
             {localizeGraphNodeType(node.type, l)}
           </span>
           <span className="min-w-0 flex-1 truncate font-semibold text-[var(--pq-text)]">{props.displayNodeLabel(node)}</span>
         </div>
         {node.subtitle ? <div className="line-clamp-2">{node.subtitle}</div> : null}
         {node.clusterLabel ? (
-          <div className="mt-1 flex items-center gap-1 truncate text-[10px] text-[var(--pq-text-muted)]">
+          <div className="mt-1 flex items-center gap-1 truncate text-[11px] text-[var(--pq-text-muted)]">
             <span
               className="h-2 w-2 shrink-0 rounded-full"
               style={{ backgroundColor: node.clusterColor || 'var(--pq-accent)' }}
@@ -56,30 +56,30 @@ export function GraphTooltip(props: GraphTooltipProps) {
           </div>
         ) : null}
         {node.categoryNames?.length ? (
-          <div className="mt-1 line-clamp-1 text-[10px] text-[var(--pq-text-muted)]">{node.categoryNames.join(' · ')}</div>
+          <div className="mt-1 line-clamp-1 text-[11px] text-[var(--pq-text-muted)]">{node.categoryNames.join(' · ')}</div>
         ) : null}
         {node.tags?.length ? (
-          <div className="mt-0.5 line-clamp-1 text-[10px] text-[var(--pq-text-faint)]">#{node.tags.slice(0, 5).join(' #')}</div>
+          <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--pq-text-faint)]">#{node.tags.slice(0, 5).join(' #')}</div>
         ) : null}
         {node.healthIssues?.length ? (
-          <div className="mt-0.5 line-clamp-1 text-[10px] text-[var(--pq-warning)]">
+          <div className="mt-0.5 line-clamp-1 text-[11px] text-[var(--pq-warning)]">
             {node.healthIssues.map((issue) => localizeNoteHealthIssue(issue, l)).join(' · ')}
           </div>
         ) : null}
         {node.type === 'institution' ? (
           <>
-            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-muted)]">
+            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--pq-text-muted)]">
               <span>{localizeInstitutionKind(node.institutionKind, l)}</span>
               {node.rorId ? <span className="truncate">ROR: {node.rorId}</span> : null}
             </div>
-            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
+            <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--pq-text-faint)]">
               <span>{l('论文', 'Papers')} {node.paperCount ?? node.paperIds?.length ?? 0}</span>
               <span>{l('作者', 'Authors')} {node.authorCount ?? 0}</span>
               <span>{l('度数', 'Degree')} {node.degree ?? 0}</span>
             </div>
           </>
         ) : (
-          <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
+          <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-[var(--pq-text-faint)]">
             {node.year ? <span>{node.year}</span> : null}
             <span>{l('度数', 'Degree')} {node.degree ?? 0}</span>
             {node.type === 'paper' ? <span>{l('阅读', 'Read')} {Math.round((node.readingProgress ?? 0) * 100)}%</span> : null}
@@ -108,7 +108,7 @@ export function GraphTooltip(props: GraphTooltipProps) {
           {' → '}
           {target ? props.displayNodeLabel(target) : edge.target}
         </div>
-        <div className="mt-1 flex flex-wrap gap-x-2 text-[10px] text-[var(--pq-text-faint)]">
+        <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-[var(--pq-text-faint)]">
           {Number.isFinite(Number(edge.similarity)) ? (
             <span>{l('相似度', 'Similarity')} {Number(edge.similarity).toFixed(3)}{l('（中心化）', ' (centered)')}</span>
           ) : null}
@@ -121,7 +121,7 @@ export function GraphTooltip(props: GraphTooltipProps) {
           ) : null}
         </div>
         {(edge.type === 'co_author_institution' || edge.type === 'cites_institution') && edge.description ? (
-          <div className="mt-1 line-clamp-2 text-[10px] text-[var(--pq-text-muted)]">{edge.description}</div>
+          <div className="mt-1 line-clamp-2 text-[11px] text-[var(--pq-text-muted)]">{edge.description}</div>
         ) : null}
         {edge.explanation && (
           edge.explanation.sharedTags?.length
@@ -129,7 +129,7 @@ export function GraphTooltip(props: GraphTooltipProps) {
           || edge.explanation.sharedKeywords?.length
           || edge.explanation.sharedCitations?.length
         ) ? (
-          <div className="mt-1 line-clamp-2 text-[10px] text-[var(--pq-text-muted)]">
+          <div className="mt-1 line-clamp-2 text-[11px] text-[var(--pq-text-muted)]">
             {[
               edge.explanation.sharedTags?.length
                 ? `#${edge.explanation.sharedTags.slice(0, 2).join(' #')}`

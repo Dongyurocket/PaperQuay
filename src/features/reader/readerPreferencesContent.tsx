@@ -1387,6 +1387,7 @@ export function ReaderPreferencesContent({
                     value={retainPdfCredentials?.[key] ?? ''}
                     onChange={(event) => onRetainPdfCredentialChange?.(key, event.target.value)}
                     placeholder={l('可选覆盖凭证', 'Optional credential override')}
+                    className="min-w-0 flex-1"
                   />
                   {key !== 'retainPdfPaddleToken' ? (
                     <Button size="sm" variant="secondary" disabled={!existing} onClick={() => onRetainPdfCredentialChange?.(key, existing)}>
@@ -1595,9 +1596,10 @@ export function ReaderPreferencesContent({
                   'Choose a local directory to store MinerU outputs',
                 )}
               />
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   size="sm"
+                  variant="secondary"
                   disabled={!settings.mineruCacheDir.trim() || mineruCachePruneBusy}
                   onClick={() => void handlePruneMineruCache()}
                   title={l(
@@ -1610,34 +1612,34 @@ export function ReaderPreferencesContent({
                     : <ScanText className="h-3.5 w-3.5" strokeWidth={1.8} />}
                   {l('扫描并清理冗余缓存', 'Scan & Prune Redundant Cache')}
                 </Button>
-                <button
-                  type="button"
+                <Button
+                  size="sm"
+                  variant="secondary"
                   onClick={() => void selectDirectoryAndRefresh(onSelectMineruCacheDir, 'mineruCacheDir')}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
                   {l('选择目录', 'Select Directory')}
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
                   onClick={() => onSettingChange('mineruCacheDir', '')}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   {l('清空路径', 'Clear Path')}
-                </button>
+                </Button>
                 {onRepairMineruCacheImages ? (
-                  <button
-                    type="button"
+                  <Button
+                    size="sm"
+                    variant="secondary"
                     onClick={() => void onRepairMineruCacheImages()}
                     title={l(
                       '扫描全部缓存，把指向不存在文件的图片引用重新指向实际的 part_N_ 文件。幂等，可随时重复执行。',
                       'Scan every cache and repoint image references that point at missing files to the actual part_N_ files. Idempotent and safe to re-run.',
                     )}
-                    className="pq-button px-3 py-1.5 text-xs"
                   >
                     <Wrench className="h-3.5 w-3.5" strokeWidth={1.8} />
                     {l('修复图片引用', 'Repair Image References')}
-                  </button>
+                  </Button>
                 ) : null}
               </div>
               <PathAuthorizationWarning
@@ -2010,7 +2012,7 @@ export function ReaderPreferencesContent({
                   className="pq-button px-3.5 py-2 text-xs"
                 >
                   {msTranslateTestState.status === 'testing' ? (
-                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" strokeWidth={1.9} />
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.9} />
                   ) : null}
                   {l('测试微软免费翻译', 'Test Microsoft Translate')}
                 </button>

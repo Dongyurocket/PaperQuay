@@ -339,7 +339,7 @@ export function SelectedPapersScopePopover({
                     </span>
                     <span
                       className={cn(
-                        'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                        'shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium',
                         badge.tone === 'success' && 'bg-[var(--pq-success-bg)] text-[var(--pq-success)]',
                         badge.tone === 'warning' && 'bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]',
                         badge.tone === 'danger' && 'bg-[var(--pq-error-bg)] text-[var(--pq-danger)]',

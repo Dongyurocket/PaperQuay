@@ -356,3 +356,23 @@ test('D7-13: MinerU tables and scrollbars use semantic tokens in both themes', (
   assert.equal(/rgba?\(/.test(scrollbarBodies), false, 'scrollbar thumb colors must come from tokens');
   assert.equal(/#[0-9a-f]{3,8}/i.test(scrollbarBodies), false, 'scrollbar thumb colors must not hardcode hex');
 });
+
+test('UI typography enforces the >=11px minimum (no text-[8px]/[9px]/[10px])', () => {
+  const tinyFontPattern = /\btext-\[(?:[0-9]|10)px\]/;
+  const violations: string[] = [];
+
+  for (const filePath of walk(path.resolve('src'))) {
+    const relativePath = path.relative(process.cwd(), filePath);
+    for (const { line, text } of codeLines(readFileSync(filePath, 'utf8'))) {
+      if (tinyFontPattern.test(text)) {
+        violations.push(`${relativePath}:${line}: ${text.trim()}`);
+      }
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `design system §3 forbids font sizes below 11px (use text-[11px] or larger):\n${violations.join('\n')}`,
+  );
+});

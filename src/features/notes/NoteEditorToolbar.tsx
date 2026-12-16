@@ -707,13 +707,13 @@ export function NoteEditorToolbar({
             }
             className="pq-input h-8 min-w-0 flex-1 px-2 text-xs"
           />
-          <button type="submit" className="pq-button-primary h-8 px-3 text-xs">
+          <button type="submit" className="pq-button-primary h-8 shrink-0 px-3 text-xs">
             {l('插入', 'Insert')}
           </button>
           {inputMenu.kind === 'image' ? (
             <button
               type="button"
-              className="pq-button h-8 px-3 text-xs"
+              className="pq-button h-8 shrink-0 px-3 text-xs"
               onClick={() => imageInputRef.current?.click()}
             >
               {l('文件', 'File')}
@@ -721,7 +721,7 @@ export function NoteEditorToolbar({
           ) : null}
           <button
             type="button"
-            className="pq-icon-button h-8 w-8"
+            className="pq-icon-button h-8 w-8 shrink-0"
             onClick={() => setInputMenu(null)}
             title={l('关闭', 'Close')}
             aria-label={l('关闭', 'Close')}

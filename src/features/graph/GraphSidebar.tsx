@@ -322,7 +322,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
               {props.nodeCount} {l('节点', 'nodes')} · {props.edgeCount} {l('关系', 'edges')}
             </div>
             {props.samplingSummary ? (
-              <div className="truncate text-[10px] font-medium text-[var(--pq-text-faint)]" title={props.samplingSummary}>
+              <div className="truncate text-[11px] font-medium text-[var(--pq-text-faint)]" title={props.samplingSummary}>
                 {props.samplingSummary}
               </div>
             ) : null}
@@ -512,7 +512,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
               </button>
             ) : null}
             {props.affiliationBackfillProgress ? (
-              <div className="mt-1.5 text-[10px] leading-4 text-[var(--pq-text-muted)]">
+              <div className="mt-1.5 text-[11px] leading-4 text-[var(--pq-text-muted)]">
                 <div>
                   {l(
                     `进度 ${props.affiliationBackfillProgress.current}/${props.affiliationBackfillProgress.total} · 更新 ${props.affiliationBackfillProgress.updated} · 跳过 ${props.affiliationBackfillProgress.skipped}${props.affiliationBackfillProgress.failed > 0 ? ` · 失败 ${props.affiliationBackfillProgress.failed}` : ''}`,
@@ -573,7 +573,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                     onClick={props.onStartLocalQa}
                     className="pq-button h-7 flex-1 justify-center px-2 text-[11px]"
                   >
-                    <MessageSquare className="mr-1 h-3 w-3" /> {l('邻域问答', 'Local QA')}
+                    <MessageSquare className="h-3 w-3" /> {l('邻域问答', 'Local QA')}
                   </button>
                 ) : null}
                 {props.onCreateLocalReadingList ? (
@@ -582,7 +582,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                     onClick={props.onCreateLocalReadingList}
                     className="pq-button h-7 flex-1 justify-center px-2 text-[11px]"
                   >
-                    <BookOpen className="mr-1 h-3 w-3" /> {l('阅读清单', 'Reading list')}
+                    <BookOpen className="h-3 w-3" /> {l('阅读清单', 'Reading list')}
                   </button>
                 ) : null}
               </div>
@@ -631,7 +631,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                       <span className="min-w-0 flex-1 truncate font-medium text-[var(--pq-text)]">
                         {community.label}
                       </span>
-                      <span className="shrink-0 tabular-nums text-[10px] text-[var(--pq-text-faint)]">
+                      <span className="shrink-0 tabular-nums text-[11px] text-[var(--pq-text-faint)]">
                         {community.size}
                       </span>
                     </button>
@@ -671,7 +671,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             summary={props.hasActiveFacets ? (
               <span
                 data-active-facets-badge
-                className="inline-flex items-center rounded-full bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--pq-accent)]"
+                className="inline-flex items-center rounded-full bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--pq-accent)]"
               >
                 {l('已启用', 'Active')}
               </span>
@@ -869,7 +869,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                   />
                   <Icon className="h-3.5 w-3.5" strokeWidth={1.8} />
                   <span className="min-w-0 flex-1 truncate">{isEnglish ? item.en : item.zh}</span>
-                  <span className="tabular-nums text-[10px] text-[var(--pq-text-faint)]">{props.nodeTypeCounts[item.type] ?? 0}</span>
+                  <span className="tabular-nums text-[11px] text-[var(--pq-text-faint)]">{props.nodeTypeCounts[item.type] ?? 0}</span>
                 </label>
               );
             })}
@@ -893,7 +893,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                 />
                 <span className="h-2 w-5 rounded-full" style={{ backgroundColor: GRAPH_EDGE_COLORS[item.type] }} />
                 <span className="min-w-0 flex-1 truncate">{isEnglish ? item.en : item.zh}</span>
-                <span className="tabular-nums text-[10px] text-[var(--pq-text-faint)]">{props.edgeTypeCounts[item.type] ?? 0}</span>
+                <span className="tabular-nums text-[11px] text-[var(--pq-text-faint)]">{props.edgeTypeCounts[item.type] ?? 0}</span>
               </label>
             ))}
           </div>
@@ -926,7 +926,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             {l('互近邻会限制每篇的度数；关闭桥接后可观察真实的主题隔离。', 'Mutual neighbors cap each paper’s degree; disable bridging to inspect genuine topic isolation.')}
           </p>
           {props.graphQuality?.similarityMin != null && props.graphQuality?.similarityMax != null ? (
-            <p className="mt-1 text-[10px] leading-4 text-[var(--pq-text-faint)]">
+            <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-faint)]">
               {l(
                 `当前库中心化余弦范围 ${props.graphQuality.similarityMin.toFixed(3)}–${props.graphQuality.similarityMax.toFixed(3)}；仅作证据，不作为阈值。`,
                 `Centered cosine range ${props.graphQuality.similarityMin.toFixed(3)}–${props.graphQuality.similarityMax.toFixed(3)}; evidence only, not a threshold.`,
@@ -988,7 +988,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             </select>
           </label>
           {!props.webglSupported ? (
-            <p className="mt-1 text-[10px] leading-4 text-[var(--pq-text-faint)]">
+            <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-faint)]">
               {l('当前环境 WebGL 不可用或为软件渲染，已保持 Canvas。', 'WebGL is unavailable or software-rendered here; Canvas is kept.')}
             </p>
           ) : null}
@@ -1169,7 +1169,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                 </div>
               ) : null}
               {props.samplingSummary ? (
-                <div className="text-[10px] text-[var(--pq-text-faint)]">{props.samplingSummary}</div>
+                <div className="text-[11px] text-[var(--pq-text-faint)]">{props.samplingSummary}</div>
               ) : null}
               {props.perf.layoutStrategy === 'grid' ? (
                 <div className="text-[var(--pq-warning)]">
@@ -1179,13 +1179,13 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                   )}
                 </div>
               ) : null}
-              <div className="text-[10px] text-[var(--pq-text-faint)]">
+              <div className="text-[11px] text-[var(--pq-text-faint)]">
                 {l(
                   `快照 ${props.perf.snapshotMs ?? '—'}ms · 元素 ${props.perf.elementsMs ?? '—'}ms · 布局 ${props.perf.layoutMs ?? '—'}ms · 首帧 ${props.perf.firstFrameMs ?? '—'}ms`,
                   `Snapshot ${props.perf.snapshotMs ?? '—'}ms · elements ${props.perf.elementsMs ?? '—'}ms · layout ${props.perf.layoutMs ?? '—'}ms · first frame ${props.perf.firstFrameMs ?? '—'}ms`,
                 )}
               </div>
-              <div className="text-[10px] text-[var(--pq-text-faint)]">
+              <div className="text-[11px] text-[var(--pq-text-faint)]">
                 {l(
                   `交互帧 p50 ${props.perf.interactionP50 ?? '—'}ms · p95 ${props.perf.interactionP95 ?? '—'}ms · 布局 ${props.perf.layoutStrategy ?? '—'}`,
                   `Interaction frame p50 ${props.perf.interactionP50 ?? '—'}ms · p95 ${props.perf.interactionP95 ?? '—'}ms · layout ${props.perf.layoutStrategy ?? '—'}`,

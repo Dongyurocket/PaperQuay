@@ -270,7 +270,7 @@ function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]):
     <style>
       :root {
         color-scheme: light;
-        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
         line-height: 1.65;
         color: #0f172a;
         background: transparent;
@@ -332,7 +332,7 @@ function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]):
       a { color: #0d9488; }
       table { width: 100%; border-collapse: collapse; overflow: hidden; }
       th, td { border: 1px solid #e7e5e4; padding: 8px 10px; vertical-align: top; }
-      th { background: #f5f5f4; text-align: left; font-weight: 650; }
+      th { background: #f5f5f4; text-align: left; font-weight: 600; }
       code { border-radius: 6px; background: #f5f5f4; padding: 0.1rem 0.35rem; color: #0f766e; }
       pre {
         max-width: 100%;

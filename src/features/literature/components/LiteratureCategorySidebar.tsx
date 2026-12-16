@@ -405,7 +405,7 @@ export default function LiteratureCategorySidebar({
             {!category.isSystem && category.defaultRagEnabled === false ? (
               <span
                 title={l('仅存档：导入该分类的新文献默认不加入本地知识库', 'Archive only: new papers imported here default to excluded from the local KB')}
-                className="shrink-0 rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pq-text-muted)]"
+                className="shrink-0 rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)]"
               >
                 {l('不入库', 'No RAG')}
               </span>
@@ -492,7 +492,7 @@ export default function LiteratureCategorySidebar({
                   strokeWidth={2}
                 />
                 <span>{l('智能视图', 'Smart Views')}</span>
-                <span className="ml-1 text-[10px] font-normal text-[var(--pq-text-faint)]">
+                <span className="ml-1 text-[11px] font-normal text-[var(--pq-text-faint)]">
                   ({savedViews.length})
                 </span>
               </button>

@@ -315,9 +315,7 @@ export function ConfirmDialog({
             disabled={busy}
             className={cn(
               'px-4 py-2.5 text-sm disabled:opacity-60',
-              danger
-                ? 'rounded-2xl bg-[var(--pq-danger-button-bg)] font-semibold text-[var(--pq-danger-button-text)] transition hover:bg-[var(--pq-danger-button-bg-hover)]'
-                : 'pq-button-primary',
+              danger ? 'pq-button-danger' : 'pq-button-primary',
             )}
           >
             {confirmLabel}

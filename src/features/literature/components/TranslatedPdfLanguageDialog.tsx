@@ -102,7 +102,7 @@ export default function TranslatedPdfLanguageDialog({
             setDraft(event.target.value);
             setError('');
           }}
-          className="pq-input mt-1 w-full"
+          className="pq-input mt-1 w-full px-3 py-2 text-[13px]"
         >
           <option value="">{l('自定义 / 暂不设置', 'Custom / leave unset')}</option>
           <option value="zh-CN">{l('简体中文 (zh-CN)', 'Simplified Chinese (zh-CN)')}</option>
@@ -122,7 +122,7 @@ export default function TranslatedPdfLanguageDialog({
             setError('');
           }}
           placeholder={l('zh-CN、en、ja-JP…', 'zh-CN, en, ja-JP…')}
-          className="pq-input mt-2 w-full"
+          className="pq-input mt-2 w-full px-3 py-2 text-[13px]"
         />
         {error ? <p role="alert" className="mt-2 text-xs text-[var(--pq-danger)]">{error}</p> : null}
         <div className="mt-5 flex flex-wrap justify-between gap-2">

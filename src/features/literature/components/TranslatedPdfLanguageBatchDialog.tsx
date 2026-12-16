@@ -72,7 +72,7 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
             value={COMMON_LANGUAGES.includes(language) ? language : ''}
             aria-label={l('常用语言预设', 'Common language presets')}
             onChange={(event) => { setLanguage(event.target.value); setError(''); }}
-            className="pq-input"
+            className="pq-input px-3 py-2 text-[13px]"
           >
             <option value="">{l('自定义语言', 'Custom language')}</option>
             <option value="zh-CN">{l('简体中文 (zh-CN)', 'Simplified Chinese (zh-CN)')}</option>
@@ -94,7 +94,7 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
             onChange={(event) => { setLanguage(event.target.value); setError(''); }}
             aria-label={l('BCP 47 语言标签', 'BCP 47 language tag')}
             placeholder={l('例如 zh-CN 或 pt-BR', 'e.g. zh-CN or pt-BR')}
-            className="pq-input min-w-32 flex-1"
+            className="pq-input min-w-32 flex-1 px-3 py-2 text-[13px]"
           />
         </div>
       </div>

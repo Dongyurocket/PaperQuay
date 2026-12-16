@@ -66,7 +66,7 @@ export default function TranslatedPdfLanguageConfirmDialog({ paperTitle, fileNam
         aria-label={l('常用语言', 'Common language')}
         value={LANGUAGES.includes(language) ? language : ''}
         onChange={(event) => { setLanguage(event.target.value); setError(''); }}
-        className="pq-input mt-1 w-full"
+        className="pq-input mt-1 w-full px-3 py-2 text-[13px]"
       >
         <option value="">{l('暂不设置 / 自定义', 'Unset / Custom')}</option>
         <option value="zh-CN">{l('简体中文 (zh-CN)', 'Simplified Chinese (zh-CN)')}</option>
@@ -87,7 +87,7 @@ export default function TranslatedPdfLanguageConfirmDialog({ paperTitle, fileNam
         value={language}
         onChange={(event) => { setLanguage(event.target.value); setError(''); }}
         placeholder={l('自定义 BCP 47，例如 pt-BR', 'Custom BCP 47, e.g. pt-BR')}
-        className="pq-input mt-1 w-full"
+        className="pq-input mt-1 w-full px-3 py-2 text-[13px]"
       />
       {error ? <p role="alert" className="mt-2 text-sm text-[var(--pq-danger)]">{error}</p> : null}
       <div className="mt-5 flex justify-end gap-2">

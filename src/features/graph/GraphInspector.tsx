@@ -188,14 +188,14 @@ export function GraphInspector(props: GraphInspectorProps) {
                 {node.categoryNames?.length ? (
                   <div className="mt-2 flex flex-wrap gap-1">
                     {node.categoryNames.slice(0, 6).map((name) => (
-                      <span key={name} className="rounded bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[10px] text-[var(--pq-accent)]">{name}</span>
+                      <span key={name} className="rounded bg-[var(--pq-accent-bg)] px-1.5 py-0.5 text-[11px] text-[var(--pq-accent)]">{name}</span>
                     ))}
                   </div>
                 ) : null}
                 {node.tags?.length ? (
                   <div className="mt-2 flex flex-wrap gap-1">
                     {node.tags.slice(0, 8).map((tag) => (
-                      <span key={tag} className="rounded bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--pq-text-muted)]">#{tag}</span>
+                      <span key={tag} className="rounded bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)]">#{tag}</span>
                     ))}
                   </div>
                 ) : null}
@@ -242,7 +242,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                     {node.healthIssues.map((issue) => (
                       <span
                         key={issue}
-                        className="rounded bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pq-warning)]"
+                        className="rounded bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-warning)]"
                       >
                         {localizeNoteHealthIssue(issue, props.l)}
                       </span>
@@ -351,12 +351,12 @@ export function GraphInspector(props: GraphInspectorProps) {
                               onClick={() => props.onSelectEdge(connection)}
                               title={props.l('查看关系详情', 'Inspect relation')}
                               aria-label={props.l('查看关系详情', 'Inspect relation')}
-                              className="shrink-0 rounded px-1 py-0.5 text-[10px] text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+                              className="shrink-0 rounded px-1 py-0.5 text-[11px] text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface)] hover:text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
                             >
                               {directionLabel(connection, node, props.l)}
                             </button>
                           </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-[var(--pq-text-faint)]">
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--pq-text-faint)]">
                             {connection.type === 'related_by_embedding' && Number.isFinite(Number(connection.similarity))
                               ? <span>{props.l('相似度', 'Similarity')} {Number(connection.similarity).toFixed(3)}</span>
                               : null}
@@ -472,7 +472,7 @@ export function GraphInspector(props: GraphInspectorProps) {
               <div className="flex items-center justify-between font-semibold text-[var(--pq-text)]">
                 <span>{props.l('关联解释', 'Relation evidence')}</span>
                 {edge.isBridge ? (
-                  <span className="rounded bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pq-warning)]">
+                  <span className="rounded bg-[color-mix(in_srgb,var(--pq-warning)_16%,transparent)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-warning)]">
                     {props.l('跨主题桥接', 'Cross-topic bridge')}
                   </span>
                 ) : null}
@@ -487,7 +487,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                 <div className="flex flex-wrap items-center gap-1">
                   <span className="text-[var(--pq-text-faint)]">{props.l('共享标签：', 'Shared tags: ')}</span>
                   {edge.explanation.sharedTags.map((tag) => (
-                    <span key={tag} className="rounded bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[10px] text-[var(--pq-text-muted)]">#{tag}</span>
+                    <span key={tag} className="rounded bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)]">#{tag}</span>
                   ))}
                 </div>
               ) : null}
@@ -509,7 +509,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                           type="button"
                           disabled={!citedNode}
                           onClick={() => { if (citedNode) props.onSelectNode(citedNode); }}
-                          className="block w-full truncate rounded bg-[var(--pq-bg-secondary)] px-2 py-1 text-left text-[10px] text-[var(--pq-text)] hover:text-[var(--pq-accent)] disabled:opacity-60"
+                          className="block w-full truncate rounded bg-[var(--pq-bg-secondary)] px-2 py-1 text-left text-[11px] text-[var(--pq-text)] hover:text-[var(--pq-accent)] disabled:opacity-60"
                         >
                           {citation.title}
                         </button>

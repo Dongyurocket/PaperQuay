@@ -17,10 +17,13 @@ import { cn } from '../utils/cn';
 export type ButtonSize = 'sm' | 'md';
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
 
-/** 文字按钮只固定高度，宽度交给内容与调用方。 */
-const BUTTON_HEIGHT_CLASS: Record<ButtonSize, string> = {
-  sm: 'h-[var(--pq-control-sm)]',
-  md: 'h-[var(--pq-control-md)]',
+const BUTTON_BASE_CLASS =
+  'inline-flex shrink-0 items-center justify-center whitespace-nowrap font-semibold transition-colors disabled:opacity-55 disabled:shadow-none';
+
+/** 文字按钮统一高度、字号、水平内边距与图文间距，允许调用方通过 className 覆写。 */
+const BUTTON_SIZE_CLASS: Record<ButtonSize, string> = {
+  sm: 'h-[var(--pq-control-sm)] gap-1.5 px-2.5 text-xs',
+  md: 'h-[var(--pq-control-md)] gap-1.5 px-3 text-xs',
 };
 
 /** 图标按钮默认等宽高，保证 28/32px 的方形点击目标。 */
@@ -33,9 +36,8 @@ const BUTTON_VARIANT_CLASS: Record<ButtonVariant, string> = {
   primary: 'pq-button-primary',
   secondary: 'pq-button',
   ghost:
-    'rounded-[var(--pq-radius-sm)] font-semibold text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-  danger:
-    'rounded-[var(--pq-radius-sm)] border border-transparent bg-[var(--pq-danger-button-bg)] font-semibold text-[var(--pq-danger-button-text)] transition hover:bg-[var(--pq-danger-button-bg-hover)]',
+    'rounded-[var(--pq-radius-sm)] text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+  danger: 'pq-button-danger',
 };
 
 const ICON_VARIANT_CLASS: Record<ButtonVariant, string> = {
@@ -62,7 +64,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
     <button
       ref={ref}
       type={type}
-      className={cn(BUTTON_VARIANT_CLASS[variant], BUTTON_HEIGHT_CLASS[size], className)}
+      className={cn(BUTTON_BASE_CLASS, BUTTON_VARIANT_CLASS[variant], BUTTON_SIZE_CLASS[size], className)}
       {...rest}
     >
       {children}
@@ -85,7 +87,7 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
     <button
       ref={ref}
       type="button"
-      className={cn('pq-icon-button', ICON_VARIANT_CLASS[variant], ICON_SIZE_CLASS[size], className)}
+      className={cn('pq-icon-button shrink-0', ICON_VARIANT_CLASS[variant], ICON_SIZE_CLASS[size], className)}
       {...rest}
     >
       {children}

@@ -72,9 +72,9 @@ export function MultiBlockSelectionBar({
       <div className="pointer-events-auto flex max-w-full flex-col gap-2 rounded-[var(--pq-radius-lg)] border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] p-2 text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]">
         <div className="flex flex-wrap items-center gap-1">
           <Button {...controlProps} size="sm" variant="ghost" aria-expanded={expanded} aria-controls={listId} onClick={() => setExpanded((value) => !value)}>
-            <CheckSquare className="mr-1 h-3.5 w-3.5" />
+            <CheckSquare className="h-3.5 w-3.5" />
             {selectionSummary}
-            <ChevronDown className={cn('ml-1 h-3.5 w-3.5', expanded && 'rotate-180')} />
+            <ChevronDown className={cn('h-3.5 w-3.5', expanded && 'rotate-180')} />
           </Button>
           {payload.formulaCount || payload.tableCount ? (
             <span className="px-1 text-[11px] text-[var(--pq-text-muted)]">
@@ -132,7 +132,7 @@ export function MultiBlockSelectionBar({
           {activeExcerptCardTitle && onDistill ? <Button {...controlProps} size="sm" title={activeExcerptCardTitle} disabled={disabled} onClick={() => onDistill({ excerpt: payload.toSelectedExcerpt(), appendToActiveCard: true })}>{l('追加到当前卡', 'Append to current card')}</Button> : null}
           {onAddToNote ? <Button {...controlProps} size="sm" variant="ghost" disabled={disabled} onClick={() => onAddToNote(payload.toSelectedExcerpt())}>{l('合并加入笔记', 'Merge into note')}</Button> : null}
           {onAddToQa ? <Button {...controlProps} size="sm" variant="ghost" disabled={disabled} onClick={() => onAddToQa(payload.toSelectedExcerpt())}>{l('加入问答', 'Add to QA')}</Button> : null}
-          <Button {...controlProps} size="sm" variant="ghost" disabled={disabled} onClick={() => void copyMarkdown()}><Copy className="mr-1 h-3.5 w-3.5" />{l('复制 Markdown', 'Copy Markdown')}</Button>
+          <Button {...controlProps} size="sm" variant="ghost" disabled={disabled} onClick={() => void copyMarkdown()}><Copy className="h-3.5 w-3.5" />{l('复制 Markdown', 'Copy Markdown')}</Button>
         </div>
       </div>
     </div>

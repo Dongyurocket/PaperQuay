@@ -264,7 +264,7 @@ export default function ImportConfirmationDialog({
               className="pq-button px-4 py-2.5 text-sm text-[var(--pq-accent)] disabled:opacity-60"
             >
               <RefreshCw
-                className={metadataWorking ? 'mr-2 h-4 w-4 animate-spin' : 'mr-2 h-4 w-4'}
+                className={metadataWorking ? 'h-4 w-4 animate-spin' : 'h-4 w-4'}
                 strokeWidth={1.9}
               />
               {metadataWorking ? l('正在补全...', 'Enriching...') : l('自动补全元数据', 'Auto-Fill Metadata')}

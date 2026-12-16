@@ -2081,7 +2081,7 @@ function BlockViewer({
               className={cn('select-none shrink-0 px-2 text-[11px]', multiSelectMode && 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]')}
               onClick={() => multiSelectMode ? exitMultiSelect() : setMultiSelectMode(true)}
             >
-              <CheckSquare className="mr-1 h-3.5 w-3.5" />
+              <CheckSquare className="h-3.5 w-3.5" />
               {l('多选块', 'Select blocks')}
             </Button>
 

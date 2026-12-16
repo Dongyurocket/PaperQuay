@@ -831,8 +831,8 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
             <label className="block">
               <span className="mb-1.5 block text-xs font-medium text-[var(--pq-text-muted)]">{l('新文献库存储目录（必选）', 'New library storage directory (required)')}</span>
               <div className="flex gap-2">
-                <SettingsInput value={libraryDirectory} readOnly placeholder={l('请选择新目录，不要选择旧 dataDir 内部路径', 'Choose a new directory outside the old dataDir')} />
-                <button type="button" onClick={() => void handleChooseLibraryDirectory()} className="pq-button inline-flex shrink-0 items-center gap-1.5 px-3 py-2 text-xs">
+                <SettingsInput value={libraryDirectory} readOnly placeholder={l('请选择新目录，不要选择旧 dataDir 内部路径', 'Choose a new directory outside the old dataDir')} className="min-w-0 flex-1" />
+                <button type="button" onClick={() => void handleChooseLibraryDirectory()} className="pq-button inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2 text-xs">
                   <FolderOpen className="h-4 w-4" strokeWidth={1.8} />{l('选择目录', 'Select Directory')}
                 </button>
               </div>
@@ -841,11 +841,11 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-[var(--pq-text-muted)]">{l('笔记 Vault 目录（可选）', 'Notes vault directory (optional)')}</span>
                 <div className="flex gap-2">
-                  <SettingsInput value={vaultDirectory} readOnly placeholder={l('留空可跳过 Vault 恢复', 'Leave empty to skip restoring the vault')} />
-                  <button type="button" onClick={() => void handleChooseVaultDirectory()} className="pq-button inline-flex shrink-0 items-center gap-1.5 px-3 py-2 text-xs">
+                  <SettingsInput value={vaultDirectory} readOnly placeholder={l('留空可跳过 Vault 恢复', 'Leave empty to skip restoring the vault')} className="min-w-0 flex-1" />
+                  <button type="button" onClick={() => void handleChooseVaultDirectory()} className="pq-button inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2 text-xs">
                     <FolderOpen className="h-4 w-4" strokeWidth={1.8} />{l('选择目录', 'Select Directory')}
                   </button>
-                  {vaultDirectory ? <button type="button" onClick={() => setVaultDirectory('')} className="pq-button px-3 py-2 text-xs">{l('跳过', 'Skip')}</button> : null}
+                  {vaultDirectory ? <button type="button" onClick={() => setVaultDirectory('')} className="pq-button shrink-0 whitespace-nowrap px-3 py-2 text-xs">{l('跳过', 'Skip')}</button> : null}
                 </div>
               </label>
             ) : null}

@@ -387,7 +387,7 @@ export function ChatHistoryPopover({
                       <div className="flex items-center gap-1.5">
                         {isGlobal ? (
                           <span
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--pq-accent)]"
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)]"
                             title={l('跨文献全局会话', 'Cross-paper global chat')}
                           >
                             <Globe className="h-2.5 w-2.5" strokeWidth={2} />
