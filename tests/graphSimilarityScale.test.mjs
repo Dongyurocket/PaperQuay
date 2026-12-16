@@ -144,6 +144,7 @@ test('candidate vectors are truncated deterministically by document_key', () => 
 });
 
 test('allowed documentKeys are filtered in SQL before decoding', () => {
+  /** @type {any[] | null} */
   let receivedParams = null;
   const rows = makeRows(10, 4);
   const db = {

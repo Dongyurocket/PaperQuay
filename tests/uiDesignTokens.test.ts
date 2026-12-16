@@ -67,7 +67,7 @@ test('the dark-theme white-on-white surfaces use theme tokens', () => {  const e
   const violations: string[] = [];
 
   for (const relativePath of e1Files) {
-    const lines = readFileSync(path.resolve(relativePath), 'utf8').split('\n');
+    const lines = readFileSync(path.resolve(relativePath), 'utf8').replace(/\r\n/g, '\n').split('\n');
     lines.forEach((line, index) => {
       if (!/(^|[\s'"])bg-white($|[\s'"],)/.test(line)) {
         return;
@@ -91,7 +91,7 @@ function codeLines(source: string): Array<{ line: number; text: string }> {
   const output: Array<{ line: number; text: string }> = [];
   let inBlockComment = false;
 
-  source.split('\n').forEach((raw, index) => {
+  source.replace(/\r\n/g, '\n').split('\n').forEach((raw, index) => {
     let text = raw;
     if (inBlockComment) {
       const end = text.indexOf('*/');

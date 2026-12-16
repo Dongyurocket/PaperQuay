@@ -133,6 +133,7 @@
     "electron/pdfJsAssets.cjs",
     "electron/perfTrace.cjs",
     "electron/preload.cjs",
+    "electron/shared/electronRuntime.cjs",
     "electron/shared/libraryDomain.cjs",
     "electron/shared/pathUtils.cjs",
     "electron/shared/pdfNamingEngine.cjs",

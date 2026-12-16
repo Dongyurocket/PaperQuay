@@ -57,6 +57,9 @@ jobs:
       - name: Verify MCP runtime (CI doctor)
         run: node scripts/mcp-doctor.cjs --ci
 
+      - name: Verify living doc versions
+        run: npm run version:check
+
       - name: Run tests
         run: npm test
 

@@ -830,13 +830,15 @@ function publicJobRecord(record) {
   };
 }
 
+const { getElectronModule } = require('../shared/electronRuntime.cjs');
+
 function broadcastRetainPdfEvent(payload) {
-  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') {
+  const electron = getElectronModule();
+  if (!electron?.BrowserWindow) {
     return;
   }
   try {
-    const { BrowserWindow } = require('electron');
-    for (const window of BrowserWindow.getAllWindows()) {
+    for (const window of electron.BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed()) {
         window.webContents.send('paperquay:event', RETAINPDF_EVENT, payload);
       }

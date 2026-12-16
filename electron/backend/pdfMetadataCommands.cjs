@@ -82,16 +82,10 @@ function loadPdfJs() {
   return pdfJsModulePromise;
 }
 
-function resolveAssetRootAtRuntime() {
-  let isPackaged = false;
+const { getElectronModule } = require('../shared/electronRuntime.cjs');
 
-  if (process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1') {
-    try {
-      isPackaged = Boolean(require('electron')?.app?.isPackaged);
-    } catch {
-      // 纯 Node 测试环境没有 electron。
-    }
-  }
+function resolveAssetRootAtRuntime() {
+  const isPackaged = Boolean(getElectronModule()?.app?.isPackaged);
 
   return resolvePdfJsAssetRoot({
     isPackaged,

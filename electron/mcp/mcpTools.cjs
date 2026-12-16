@@ -65,7 +65,7 @@ const ANNOTATIONS_WRITE_DESTRUCTIVE = Object.freeze({
 
 /** @type {Record<string, Readonly<{ readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean }>>} */
 const TOOL_ANNOTATIONS = Object.freeze({
-  // Read-only (27): library, graph, RAG, notes, QA, and Zotero inspection tools.
+  // Read-only (28): library, graph, RAG, notes, QA, PDF naming preview, and Zotero inspection tools.
   search_papers: ANNOTATIONS_READ_LOCAL,
   get_paper_details: ANNOTATIONS_READ_LOCAL,
   get_paper_graph_neighbors: ANNOTATIONS_READ_LOCAL,

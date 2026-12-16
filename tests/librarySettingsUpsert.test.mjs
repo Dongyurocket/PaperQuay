@@ -58,6 +58,7 @@ test('saving library settings upserts rows instead of deleting and reinserting t
     }
 
     const autoRename = second.find((row) => row.key === 'autoRenameFiles');
+    assert.ok(autoRename && typeof autoRename.value_json === 'string');
     assert.equal(JSON.parse(autoRename.value_json), false);
   } finally {
     try {

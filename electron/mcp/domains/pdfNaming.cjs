@@ -1,6 +1,8 @@
 'use strict';
 
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
+const { loadLibraryFromDb } = require('../../backend/libraryDatabaseStore.cjs');
+const { normalizeLibrary } = require('../../backend/libraryStore.cjs');
 const { buildPdfAssetNamePlan } = require('../../backend/pdfAssetGovernance.cjs');
 const {
   applyPdfAssetNamePlan,
@@ -29,8 +31,19 @@ function normalizeStringList(values) {
  * @param {Record<string, any>} [options]
  */
 function previewPdfFilenameNormalization(service, options = {}) {
-  const store = service.getLibraryStore();
-  const library = store.load();
+  const db = service.getLibraryDb();
+  let library;
+  if (!db) {
+    library = normalizeLibrary({}, service.appPaths);
+  } else {
+    try {
+      library = loadLibraryFromDb(db, service.appPaths, normalizeLibrary);
+    } finally {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
   const paperIds = normalizePaperIdList(options.paperIds);
   const attachmentIds = normalizeStringList(options.attachmentIds);
   const roles = normalizeStringList(options.roles);

@@ -19,11 +19,12 @@ test('reader QA abort travels through the bridge and ignores other request event
   const controller = new AbortController();
   const deltas = [];
   let eventHandler;
+  /** @type {AbortSignal | undefined} */
   let requestSignal;
   let requestId;
   let unlistened = false;
   const sender = { id: 42, send(_channel, event, payload) { eventHandler?.({ event, payload }); } };
-  globalThis.window = { paperquay: {
+  globalThis.window = /** @type {any} */ ({ paperquay: {
     async listen(_event, handler) {
       eventHandler = handler;
       return () => { unlistened = true; eventHandler = undefined; };
@@ -32,7 +33,7 @@ test('reader QA abort travels through the bridge and ignores other request event
       if (command === 'ask_document_openai_compatible_stream') requestId = args.requestId;
       return commands[command](args, { sender });
     },
-  } };
+  } });
   globalThis.fetch = async (_url, options) => {
     requestSignal = options.signal;
     return new Promise((_resolve, reject) => {
@@ -66,7 +67,7 @@ test('reader QA keeps the completed answer when stream events arrive after IPC c
   let listener;
   const lateEvents = [];
   const sender = { id: 43, send(_channel, event, payload) { lateEvents.push({ event, payload }); } };
-  globalThis.window = { paperquay: {
+  globalThis.window = /** @type {any} */ ({ paperquay: {
     async listen(_event, handler) {
       listener = handler;
       return () => { listener = undefined; };
@@ -75,7 +76,7 @@ test('reader QA keeps the completed answer when stream events arrive after IPC c
       assert.equal(command, 'ask_document_openai_compatible_stream');
       return commands[command](args, { sender });
     },
-  } };
+  } });
   globalThis.fetch = async () => new Response(
     'data: {"choices":[{"delta":{"content":"Answer"}}]}\n\ndata: [DONE]\n\n',
     { headers: { 'content-type': 'text/event-stream' } },
@@ -129,7 +130,7 @@ test('reader QA bridge forwards adaptive retrieval events and uses returned meta
   };
   const events = [];
   const handlers = {};
-  globalThis.window = { paperquay: {
+  globalThis.window = /** @type {any} */ ({ paperquay: {
     async listen(_event, handler) {
       handlers.listener = handler;
       return () => { handlers.listener = undefined; };
@@ -147,7 +148,7 @@ test('reader QA bridge forwards adaptive retrieval events and uses returned meta
       }
       return undefined;
     },
-  } };
+  } });
   try {
     const answer = await askDocumentOpenAICompatibleStream({
       baseUrl: 'https://example.test/v1', apiKey: 'key', model: 'model', title: 'Paper', messages: [], researchSkillId: 'forensic-audit',
@@ -182,7 +183,7 @@ test('B2: draft_text_to_step resets accumulated answer buffer so round 2 deltas 
   const fullTexts = [];
   let doneText = '';
   const handlers = {};
-  globalThis.window = { paperquay: {
+  globalThis.window = /** @type {any} */ ({ paperquay: {
     async listen(_event, handler) {
       handlers.listener = handler;
       return () => { handlers.listener = undefined; };
@@ -199,7 +200,7 @@ test('B2: draft_text_to_step resets accumulated answer buffer so round 2 deltas 
       }
       return undefined;
     },
-  } };
+  } });
   try {
     const finalAnswer = await askDocumentOpenAICompatibleStream({
       baseUrl: 'https://example.test/v1', apiKey: 'key', model: 'model', title: 'Paper', messages: [],

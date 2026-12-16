@@ -5,6 +5,7 @@
     "noEmit": true
   },
   "include": [
+    "scripts/bump-version.cjs",
     "scripts/bundle-mcp.cjs",
     "scripts/bundle-preload.cjs",
     "scripts/bundleMcpConfig.cjs",

@@ -35,6 +35,15 @@ function createStorage(initial = {}) {
   };
 }
 
+/**
+ * @param {{
+ *   sendSync?: (...args: any[]) => any;
+ *   platform?: string;
+ *   storage?: ReturnType<typeof createStorage>;
+ *   source?: string;
+ *   allowLocalRequires?: boolean;
+ * }} [options]
+ */
 function loadPreload({
   sendSync = () => null,
   platform = 'win32',

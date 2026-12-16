@@ -48,7 +48,7 @@ test('library_init returns settings and category counts only, never the full lib
       if (property === 'load') {
         return (...args) => {
           loadCalls += 1;
-          return target.load(...args);
+          return Reflect.apply(target.load, target, args);
         };
       }
       const value = target[property];
@@ -317,7 +317,7 @@ test('attachment filters query only ids/attachments instead of hydrating the who
       if (property === 'load') {
         return (...args) => {
           loadCalls += 1;
-          return target.load(...args);
+          return Reflect.apply(target.load, target, args);
         };
       }
       const value = target[property];

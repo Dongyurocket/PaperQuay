@@ -56,8 +56,9 @@ test('attachment availability caches positive and negative stats within the TTL'
 
 test('attachment availability dedupes concurrent stats and supports explicit invalidation', async () => {
   let calls = 0;
+  /** @type {(() => void) | undefined} */
   let release;
-  const gate = new Promise((resolve) => { release = resolve; });
+  const gate = new Promise((resolve) => { release = () => resolve(undefined); });
   const cache = createAttachmentAvailabilityCache({
     ttlMs: 10_000,
     negativeTtlMs: 10_000,
@@ -76,6 +77,7 @@ test('attachment availability dedupes concurrent stats and supports explicit inv
   const second = resolveAttachmentFilters({ missingFile: true }, library, { cache });
   await Promise.resolve();
   assert.equal(calls, 1, 'the same path under two attachments is statted once');
+  assert.ok(release);
   release();
   await Promise.all([first, second]);
   assert.equal(calls, 1);

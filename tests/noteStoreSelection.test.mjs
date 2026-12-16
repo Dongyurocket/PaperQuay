@@ -35,11 +35,13 @@ test('a delayed update does not change the selected note', async () => {
   const first = { id: 'first', title: 'First', updatedAt: 1, isPinned: false };
   const second = { id: 'second', title: 'Second', updatedAt: 1, isPinned: false };
   useNotesStore.setState({ notes: [first, second], activeNoteId: first.id });
+  /** @type {((value: any) => void) | undefined} */
   let finish;
   globalThis.__testUpdateNote = () => new Promise((resolve) => { finish = resolve; });
   try {
     const pending = useNotesStore.getState().updateWorkspaceNote(first.id, { title: 'Saved' });
     useNotesStore.getState().setActiveNoteId(second.id);
+    assert.ok(finish);
     finish({ ...first, title: 'Saved', updatedAt: 2 });
     await pending;
     assert.equal(useNotesStore.getState().activeNoteId, second.id);

@@ -14,10 +14,18 @@ const path = require('node:path');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const { DatabaseSync } = require(path.join(REPO_ROOT, 'electron/backend/nodeSqlite.cjs'));
-const { TOOLS, SERVER_VERSION } = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
+const {
+  PROMPTS,
+  RESOURCE_LIST,
+  RESOURCE_TEMPLATES,
+  SERVER_VERSION,
+  TOOL_ANNOTATIONS,
+  TOOLS,
+} = require(path.join(REPO_ROOT, 'electron/mcp/mcpTools.cjs'));
 const { resolveAppPaths } = require(path.join(REPO_ROOT, 'electron/mcp/knowledgeMcpService.cjs'));
 const { auditMcpBundle, verifyInstalledMcpBundle } = require(path.join(REPO_ROOT, 'electron/mcpBundleManifest.cjs'));
 const { checkNotesFtsHealth } = require(path.join(REPO_ROOT, 'electron/backend/noteSearch.cjs'));
+const { checkVersionConsistency } = require('./bump-version.cjs');
 const { compareSkills, detectSkillTargets, listSkillNames } = require('./sync-skills.cjs');
 
 const PKG = require(path.join(REPO_ROOT, 'package.json'));
@@ -492,10 +500,18 @@ function checkSourceMcpRuntime(root = REPO_ROOT) {
 
 function checkDocsToolCount(root = REPO_ROOT, expectedToolCount = TOOLS.length, { strict = false } = {}) {
   const docPath = path.join(root, 'docs', 'MCP_AGENT_INTEGRATION.md');
+  const expectedReadOnly = TOOLS.filter((tool) => TOOL_ANNOTATIONS[tool.name]?.readOnlyHint === true).length;
+  const expectedWrite = TOOLS.length - expectedReadOnly;
+  const expectedResources = RESOURCE_LIST.length + RESOURCE_TEMPLATES.length;
+  const expectedPrompts = PROMPTS.length;
+  /** @type {string[]} */
+  const problems = [];
+
   let docToolCount = null;
+  let integrationDoc = '';
   try {
-    const doc = fs.readFileSync(docPath, 'utf8');
-    const match = doc.match(/共\s*(\d+)\s*个工具/);
+    integrationDoc = fs.readFileSync(docPath, 'utf8');
+    const match = integrationDoc.match(/共\s*(\d+)\s*个工具/);
     docToolCount = match ? Number(match[1]) : null;
   } catch {}
   if (docToolCount === null) {
@@ -505,11 +521,72 @@ function checkDocsToolCount(root = REPO_ROOT, expectedToolCount = TOOLS.length, 
       detail: 'docs/MCP_AGENT_INTEGRATION.md has no "共 N 个工具" line',
     };
   }
+  if (docToolCount !== expectedToolCount) {
+    problems.push(`MCP_AGENT_INTEGRATION.md total=${docToolCount} (expected ${expectedToolCount})`);
+  }
+  const splitMatch = integrationDoc.match(/(\d+)\s*个只读[，,]\s*(\d+)\s*个写入/);
+  if (splitMatch && (Number(splitMatch[1]) !== expectedReadOnly || Number(splitMatch[2]) !== expectedWrite)) {
+    problems.push(`MCP_AGENT_INTEGRATION.md split=${splitMatch[1]}/${splitMatch[2]} (expected ${expectedReadOnly}/${expectedWrite})`);
+  }
+
+  const flowPath = path.join(root, 'docs', 'architecture', 'mcp-agent-flow.md');
+  if (fs.existsSync(flowPath)) {
+    const flowDoc = fs.readFileSync(flowPath, 'utf8');
+    const roHeading = flowDoc.match(/###\s*3\.1\s*只读工具[（(](\d+)\s*个[）)]/);
+    const rwHeading = flowDoc.match(/###\s*3\.2\s*写入工具[（(](\d+)\s*个[）)]/);
+    if (!roHeading || Number(roHeading[1]) !== expectedReadOnly) {
+      problems.push(`mcp-agent-flow.md §3.1 read-only=${roHeading ? roHeading[1] : 'missing'} (expected ${expectedReadOnly})`);
+    }
+    if (!rwHeading || Number(rwHeading[1]) !== expectedWrite) {
+      problems.push(`mcp-agent-flow.md §3.2 write=${rwHeading ? rwHeading[1] : 'missing'} (expected ${expectedWrite})`);
+    }
+    const resHeading = flowDoc.match(/###\s*3\.3\s*MCP\s*Resources[（(](\d+)\s*项/);
+    if (!resHeading || Number(resHeading[1]) !== expectedResources) {
+      problems.push(`mcp-agent-flow.md §3.3 resources=${resHeading ? resHeading[1] : 'missing'} (expected ${expectedResources})`);
+    }
+    const promptHeading = flowDoc.match(/###\s*3\.4\s*MCP\s*Prompts[（(](\d+)\s*个/);
+    if (!promptHeading || Number(promptHeading[1]) !== expectedPrompts) {
+      problems.push(`mcp-agent-flow.md §3.4 prompts=${promptHeading ? promptHeading[1] : 'missing'} (expected ${expectedPrompts})`);
+    }
+    const missingInFlow = TOOLS
+      .map((tool) => tool.name)
+      .filter((name) => !flowDoc.includes(`| \`${name}\` |`));
+    if (missingInFlow.length > 0) {
+      problems.push(`mcp-agent-flow.md missing tool table row(s): ${missingInFlow.join(', ')}`);
+    }
+  }
+
   return {
-    level: docToolCount === expectedToolCount ? 'PASS' : 'FAIL',
+    level: problems.length === 0 ? 'PASS' : 'FAIL',
     name: 'Docs tool count',
-    detail: `docs says ${docToolCount}, registry has ${expectedToolCount}`,
+    detail: problems.length === 0
+      ? `docs says ${docToolCount} (${expectedReadOnly} read-only / ${expectedWrite} write), registry has ${expectedToolCount}`
+      : problems.join('; '),
   };
+}
+
+function checkLivingDocsVersion(root = REPO_ROOT, version = PKG.version, { strict = false } = {}) {
+  try {
+    const report = checkVersionConsistency(root, version);
+    if (report.ok) {
+      return {
+        level: 'PASS',
+        name: 'Living docs version sync',
+        detail: `v${version} consistent across ${report.checkedFiles.length} files`,
+      };
+    }
+    return {
+      level: strict ? 'FAIL' : 'WARN',
+      name: 'Living docs version sync',
+      detail: report.problems.join('; '),
+    };
+  } catch (error) {
+    return {
+      level: strict ? 'FAIL' : 'WARN',
+      name: 'Living docs version sync',
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 function checkRepoMcpBundle(root = REPO_ROOT, { bundleDir = '', strict = false } = {}) {
@@ -630,6 +707,9 @@ function runDoctor({ ci = false, config = '', bundleDir = '', root = REPO_ROOT, 
   const docsVersionCheck = checkDocsVersionHeader(resolvedRoot, expectedVersion, { strict: ci });
   add(checks, docsVersionCheck.level, docsVersionCheck.name, docsVersionCheck.detail);
 
+  const livingDocsCheck = checkLivingDocsVersion(resolvedRoot, expectedVersion, { strict: ci });
+  add(checks, livingDocsCheck.level, livingDocsCheck.name, livingDocsCheck.detail);
+
   if (ci) {
     const repoSkillsCheck = checkRepoSkills(resolvedRoot);
     add(checks, repoSkillsCheck.level, repoSkillsCheck.name, repoSkillsCheck.detail);
@@ -738,6 +818,7 @@ if (require.main === module) main();
 module.exports = {
   checkDocsToolCount,
   checkDocsVersionHeader,
+  checkLivingDocsVersion,
   checkNotesFtsIndex,
   checkRepoMcpBundle,
   checkRepoSkills,

@@ -2,10 +2,9 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { Readable } = require('node:stream');
+const { getElectronModule } = require('./shared/electronRuntime.cjs');
 const { protocol } = (
-  process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1'
-    ? require('electron')
-    : /** @type {typeof import('electron')} */ (/** @type {unknown} */ ({}))
+  getElectronModule() || /** @type {typeof import('electron')} */ (/** @type {unknown} */ ({}))
 );
 const {
   PDFJS_ASSET_DIRS,
@@ -19,14 +18,7 @@ const PDFJS_ASSET_PROTOCOL = 'paperquay-pdf-assets';
 // 开发态读 node_modules/pdfjs-dist；安装版读 extraResources 复制出的 resources/pdfjs。
 // 解析放到请求时执行，避免在纯 Node 测试环境里访问未初始化的 Electron app。
 function resolvePdfJsAssetRootAtRuntime() {
-  let isPackaged = false;
-
-  if (process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1') {
-    try {
-      const electron = require('electron');
-      isPackaged = Boolean(electron?.app?.isPackaged);
-    } catch {}
-  }
+  const isPackaged = Boolean(getElectronModule()?.app?.isPackaged);
 
   return resolvePdfJsAssetRoot({
     isPackaged,

@@ -307,6 +307,7 @@ module.exports = {
   createAppPaths,
   createLibraryStore,
   normalizeAuthor,
+  normalizeLibrary,
   normalizeTag,
   paperMatches,
   sortPapers,

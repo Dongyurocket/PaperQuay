@@ -20,16 +20,11 @@ const SECRETS_KEY_FILE = 'PaperQuay-secrets.key';
  * 仍然支持读取旧的 `enc:v1:`（safeStorage）密文；新写入一律用 `enc:v2:`。
  */
 
+const { getElectronModule } = require('../shared/electronRuntime.cjs');
+
 function getSafeStorage() {
-  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') {
-    return null;
-  }
-  try {
-    const electron = require('electron');
-    return electron && electron.safeStorage ? electron.safeStorage : null;
-  } catch {
-    return null;
-  }
+  const electron = getElectronModule();
+  return electron && electron.safeStorage ? electron.safeStorage : null;
 }
 
 function isSafeStorageAvailable() {

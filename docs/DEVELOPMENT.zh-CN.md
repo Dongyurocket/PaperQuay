@@ -77,7 +77,7 @@ node --test --test-concurrency=1 "tests/*.test.ts" "tests/*.test.mjs"
 
 `src/shared/*.cjs` 同时供 Electron 主进程（CommonJS）与渲染层（ESM）复用，末尾必须保持 `module.exports = { ... };` 扁平导出；开发态由 `vite.sharedCjs.ts` 基于 TypeScript AST 自动把顶层静态 `require()`（含解构、重命名与默认值）转为标准 ESM `import`，并把末尾 `module.exports` 转为 `export { ... };`，若转译后仍残留非注释裸 `require(` 则在开发构建期直接报错（fail fast）。生产构建由 Rolldown 处理 CJS 互操作，新增模块原则上仍优先保持纯逻辑与最小依赖、避免动态/条件 `require()`。
 
-`electron/`、`bin/` 与 `src/shared/` 的全部 `.cjs` 模块（当前 134/134 + 27/27 = 161 个，不含生成产物 `electron/preload.bundle.cjs`）已 100% 纳入 `tsconfig.checkjs.json`，6 个受跟踪构建/运维脚本（`scripts/*.cjs`）纳入 `tsconfig.scripts.json`（0 诊断），`tests/**/*.mjs` 当前纳入 52/74 个（`tsconfig.tests.mjs.json`），并由 `tests/checkjsAllowlist.test.mjs` 的单向棘轮锁定：新增 `.cjs` 或 `tests/**/*.mjs` 必须 0 诊断并登记到对应 tsconfig（现状与测试侧余量见 [typecheck-backlog.md](./typecheck-backlog.md)）。
+`electron/`、`bin/` 与 `src/shared/` 的全部 `.cjs` 模块（当前 138/138 + 27/27 = 165 个，不含生成产物 `electron/preload.bundle.cjs`）已 100% 纳入 `tsconfig.checkjs.json`，7 个受跟踪构建/运维脚本（`scripts/*.cjs`）纳入 `tsconfig.scripts.json`（0 诊断），`tests/**/*.mjs` 全部 76/76 个已 100% 纳入 `tsconfig.tests.mjs.json`（0 诊断），并由 `tests/checkjsAllowlist.test.mjs` 的单向棘轮锁定：新增 `.cjs` 或 `tests/**/*.mjs` 必须 0 诊断并登记到对应 tsconfig（清零记录与复扫口径见 [typecheck-backlog.md](./typecheck-backlog.md)）。
 
 ### Windows 构建报 `Access is denied`
 

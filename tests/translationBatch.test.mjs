@@ -32,7 +32,9 @@ function startServer(handler) {
   return new Promise((resolve) => {
     const server = http.createServer(handler);
     server.listen(0, '127.0.0.1', () => {
-      resolve({ server, port: server.address().port });
+      const address = server.address();
+      assert.ok(address && typeof address === 'object');
+      resolve({ server, port: address.port });
     });
   });
 }

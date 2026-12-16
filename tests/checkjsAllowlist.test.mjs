@@ -192,8 +192,6 @@ test('typecheck-backlog.md 与 allowlist 无漂移，未纳入文件都有记录
     assert.ok(!testsMjsInclude.includes(file), `文件已进入 allowlist，却仍在 backlog 表格：${file}`);
     tableEntries.set(file, count);
   }
-  assert.ok(tableEntries.size > 0, 'backlog 缺少逐文件错误表');
-
   // 文档中出现过的源码路径（表格 + 代码块）
   const documented = new Set(tableEntries.keys());
   for (const match of backlog.matchAll(/(?:electron|bin|tests)\/[\w./-]+\.(?:cjs|mjs)/g)) {
@@ -205,6 +203,16 @@ test('typecheck-backlog.md 与 allowlist 无漂移，未纳入文件都有记录
     ...walkJsFiles(path.join(rootDir, 'bin'), '.cjs'),
   ].filter((file) => file !== 'electron/preload.bundle.cjs');
   const testsMjsFiles = walkJsFiles(path.join(rootDir, 'tests'), '.mjs');
+
+  const remainingFiles = [
+    ...checkjsFiles.filter((file) => !checkjsInclude.includes(file)),
+    ...testsMjsFiles.filter((file) => !testsMjsInclude.includes(file)),
+  ];
+  if (remainingFiles.length > 0) {
+    assert.ok(tableEntries.size > 0, 'backlog 缺少逐文件错误表');
+  } else {
+    assert.equal(tableEntries.size, 0, '全部文件已纳入 allowlist，backlog 表格不应保留待清理项');
+  }
 
   for (const file of checkjsFiles) {
     assert.ok(
@@ -283,30 +291,8 @@ test('D6: electron/bin 所有 .cjs 必须在 tsconfig.checkjs.json 或冻结存�
     'Decision D6 阻断：新增 src/shared/*.cjs 文件必须纳入 tsconfig.checkjs.json',
   );
 
-  const LEGACY_UNCHECKED_TESTS_MJS = [
-    'tests/afterPackIntegrity.test.mjs',
-    'tests/appLifecycle.test.mjs',
-    'tests/appSecurity.test.mjs',
-    'tests/attachmentAvailabilityCache.test.mjs',
-    'tests/electronPreloadIntegration.test.mjs',
-    'tests/graphSimilarityScale.test.mjs',
-    'tests/graphSnapshotCache.test.mjs',
-    'tests/knowledgeGraphCommands.test.mjs',
-    'tests/libraryBatchCommands.test.mjs',
-    'tests/libraryPaperPaging.test.mjs',
-    'tests/librarySettingsUpsert.test.mjs',
-    'tests/noteEditorConflict.test.mjs',
-    'tests/noteRetrievalBenchmark.test.mjs',
-    'tests/noteStoreSelection.test.mjs',
-    'tests/notesSidebarSearch.test.mjs',
-    'tests/pathPolicyAuthorization.test.mjs',
-    'tests/pdfAssetGovernance.test.mjs',
-    'tests/readerQaBridge.test.mjs',
-    'tests/retainPdfIntegrationFlow.test.mjs',
-    'tests/retainPdfRecovery.test.mjs',
-    'tests/translationBatch.test.mjs',
-    'tests/vaultAutosyncReactivity.test.mjs',
-  ];
+  // Decision D6: tests/**/*.mjs 已 100% 清零迁入 tsconfig.tests.mjs.json（76/76）；严禁向此名单重新添加任何文件。
+  const LEGACY_UNCHECKED_TESTS_MJS = [];
   const testsMjsBacklogSet = new Set(LEGACY_UNCHECKED_TESTS_MJS);
   const testsMjsInclude = new Set(readJson(testsMjsConfigPath).include ?? []);
   const testsMjsFiles = walkJsFiles(path.join(rootDir, 'tests'), '.mjs');

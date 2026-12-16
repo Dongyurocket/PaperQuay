@@ -32,7 +32,7 @@ function makePaper(index) {
 function installBridge(total = 1200) {
   const papers = Array.from({ length: total }, (_, index) => makePaper(index));
   const calls = [];
-  globalThis.window = {
+  globalThis.window = /** @type {any} */ ({
     paperquay: {
       async invoke(command, args) {
         calls.push({ command, args });
@@ -60,7 +60,7 @@ function installBridge(total = 1200) {
         throw new Error(`Unexpected command: ${command}`);
       },
     },
-  };
+  });
   return { papers, calls };
 }
 
@@ -80,7 +80,7 @@ test('listAllLibraryPapers pages past the 1000-row clamp and returns every paper
 test('listAllLibraryPapers stops exactly at total and survives a shrinking library', async () => {
   let remaining = 1200;
   const calls = [];
-  globalThis.window = {
+  globalThis.window = /** @type {any} */ ({
     paperquay: {
       async invoke(command, args) {
         calls.push({ command, args });
@@ -100,7 +100,7 @@ test('listAllLibraryPapers stops exactly at total and survives a shrinking libra
         };
       },
     },
-  };
+  });
 
   const papers = await libraryService.listAllLibraryPapers();
 

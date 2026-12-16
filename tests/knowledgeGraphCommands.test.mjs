@@ -350,6 +350,7 @@ test('corrupted relation store is backed up and reported instead of treated as e
     await assert.rejects(
       async () => commands.knowledge_graph_list_relations(),
       (error) => {
+        assert.ok(error instanceof Error && 'code' in error);
         assert.equal(error.code, 'GRAPH_RELATION_STORE_CORRUPT');
         assert.match(error.message, /corrupt/i);
         assert.match(error.message, /corrupt\.json/);

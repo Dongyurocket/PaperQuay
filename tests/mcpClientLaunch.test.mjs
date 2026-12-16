@@ -10,6 +10,7 @@ import { build } from 'esbuild';
 const require = createRequire(import.meta.url);
 const { buildMcpClientConfig } = require('../electron/backend/mcpClientConfig.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
+const { createMcpBundleOptions } = require('../scripts/bundleMcpConfig.cjs');
 
 test('Windows MCP cmd launcher runs through cmd.exe without Electron environment', { skip: process.platform !== 'win32' }, async () => {
   const root = createScratchRoot();
@@ -163,9 +164,8 @@ test('generated development and packaged MCP configurations launch the same tool
   fs.mkdirSync(bundleDir, { recursive: true });
   try {
     await buildWithRetry({
-      entryPoints: ['bin/paperquay-mcp.cjs'], bundle: true, platform: 'node', format: 'cjs',
-      target: 'node22', outfile: path.join(bundleDir, 'server.cjs'),
-      external: ['sqlite-vec', 'sqlite-vec-*'], legalComments: 'none', logLevel: 'silent',
+      ...createMcpBundleOptions({ outfile: path.join(bundleDir, 'server.cjs') }),
+      logLevel: 'silent',
     });
     const modules = path.resolve('node_modules');
     for (const name of fs.readdirSync(modules).filter((item) => item === 'sqlite-vec' || item.startsWith('sqlite-vec-'))) {

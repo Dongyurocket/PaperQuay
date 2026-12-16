@@ -9,7 +9,12 @@ const {
   resolvePdfNamingConfig,
   validatePdfNamingConfig,
 } = require('../shared/pdfNamingEngine.cjs');
-const { comparablePath } = require('../shared/pathUtils.cjs');
+const {
+  comparablePath,
+  isWithinRoot,
+  safeRealpathSync,
+  samePath,
+} = require('../shared/pathUtils.cjs');
 
 /**
  * Legacy-compatible single-filename builder.
@@ -83,17 +88,16 @@ async function isRealManagedFilePath(filePath, settings = {}, appPaths = null) {
  */
 function isRealManagedFilePathSync(filePath, settings = {}, appPaths = null) {
   try {
-    const realFile = fs.realpathSync(filePath);
+    const realFile = safeRealpathSync(filePath);
     const { roots } = resolveManagedPdfRoots(settings, appPaths);
     for (const root of roots) {
       let realRoot;
       try {
-        realRoot = fs.realpathSync(root);
+        realRoot = safeRealpathSync(root);
       } catch {
         continue;
       }
-      const relative = path.relative(realRoot, realFile);
-      if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      if (isWithinRoot(realFile, realRoot) && !samePath(realFile, realRoot)) {
         return true;
       }
     }

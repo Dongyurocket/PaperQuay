@@ -101,7 +101,7 @@ test('sidebar scopes searches, discards stale results, and localizes backend war
     await waitFor(() => calls.length === 1, 'the first debounced search');
     assert.deepEqual(calls[0].request.noteIds, ['one', 'two']);
     const select = container.querySelector('select[aria-label="Filter note folders"]');
-    assert.ok(select);
+    assert.ok(select instanceof HTMLSelectElement);
     await waitFor(
       () => [...select.querySelectorAll('option')].some((option) => option.value === 'folder'),
       'the folder options',

@@ -165,14 +165,30 @@ async function fetchLatestRelease(options = {}) {
  *   platform?: string,
  * }} context
  */
+const { getElectronModule } = require('../shared/electronRuntime.cjs');
+
+function createNoopAutoUpdater() {
+  return {
+    channel: UPDATE_CHANNEL,
+    autoDownload: false,
+    autoInstallOnAppQuit: false,
+    allowPrerelease: false,
+    allowDowngrade: false,
+    logger: null,
+    on() {},
+    checkForUpdates: async () => null,
+    downloadUpdate: async () => null,
+    quitAndInstall() {},
+  };
+}
+
 function createUpdateCommands(context) {
   const { app } = context;
-  const shell = context.shell ?? (
-    process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1'
-      ? require('electron').shell
-      : undefined
+  const electron = getElectronModule();
+  const shell = context.shell ?? electron?.shell;
+  const autoUpdater = context.autoUpdater ?? (
+    electron ? require('electron-updater').autoUpdater : createNoopAutoUpdater()
   );
-  const autoUpdater = context.autoUpdater ?? require('electron-updater').autoUpdater;
   const resolveLatestRelease = typeof context.fetchLatestRelease === 'function'
     ? context.fetchLatestRelease
     : fetchLatestRelease;

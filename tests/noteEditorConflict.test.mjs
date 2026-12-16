@@ -44,7 +44,7 @@ const { NoteEditor } = module.exports;
 
 function note(id, title, updatedAt = 1) {
   return { id, paperId: 'global-notes', type: 'standalone', title, content: 'Body', contentText: 'Body',
-    contentJson: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Body' }] }] },
+    contentJson: { type: 'doc', content: /** @type {Array<Record<string, any>>} */ ([{ type: 'paragraph', content: [{ type: 'text', text: 'Body' }] }]) },
     contentHtml: '<p>Body</p>', aiChatMessageIds: [], anchors: [], tags: [], color: '#fef3c7',
     createdAt: 1, updatedAt, linkedPaperIds: [], linkedNoteIds: [], linkedNoteTitles: [], wordCount: 1 };
 }
@@ -203,6 +203,7 @@ test('restored drafts retain anchor metadata removed by an external version', as
   const original = note('anchored', 'Original');
   original.anchors = [anchor];
   original.contentJson.content.push({ type: 'noteAnchorBlock', attrs: { anchorId: anchor.id, label: 'P3', sourceLabel: '摘录', sourceTitle: 'Paper', excerpt: 'Evidence', aiEnhanced: false } });
+  /** @type {any} */
   let savedPatch;
   const onUpdate = async (_id, patch) => { savedPatch = patch; };
   const render = async (current) => act(async () => root.render(React.createElement(NoteEditor, { note: current, saving: false, onUpdate, editorSourceId: 'anchor-test' })));
@@ -214,6 +215,7 @@ test('restored drafts retain anchor metadata removed by an external version', as
     await render(note('anchored', 'External', 2));
     assert.equal(container.querySelector('input').value, 'Local draft');
     await click(container, '保存');
+    assert.ok(savedPatch);
     assert.deepEqual(savedPatch.anchors, [anchor]);
   } finally {
     await act(async () => root.unmount());

@@ -67,11 +67,11 @@ test('revision signatures change with mtime or size and tolerate missing files',
     ragDatabasePath: '/data/rag.sqlite',
     configPath: '/data/settings.json',
   };
-  const statSync = (filePath) => {
+  const statSync = /** @type {any} */ ((filePath) => {
     const entry = stats.get(filePath);
     if (!entry) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
     return entry;
-  };
+  });
 
   const first = computeGraphRevision(appPaths, { statSync });
   assert.equal(computeGraphRevision(appPaths, { statSync }), first);

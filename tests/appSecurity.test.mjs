@@ -66,6 +66,7 @@ test('CSP meta is inserted once and replaces an existing policy', () => {
 });
 
 test('CSP header installer only rewrites main-frame documents', () => {
+  /** @type {((details: any, callback: (response: { responseHeaders: Record<string, string[]> }) => void) => void) | null} */
   let listener = null;
   const session = {
     webRequest: {
@@ -76,7 +77,9 @@ test('CSP header installer only rewrites main-frame documents', () => {
   };
   const policy = installContentSecurityPolicy(session, { isDev: false });
   assert.equal(typeof listener, 'function');
+  assert.ok(listener);
 
+  /** @type {{ responseHeaders: Record<string, string[]> } | null} */
   let mainFrameResponse = null;
   listener(
     { resourceType: 'mainFrame', responseHeaders: { 'content-security-policy': ['default-src *'] } },
@@ -84,9 +87,11 @@ test('CSP header installer only rewrites main-frame documents', () => {
       mainFrameResponse = response;
     },
   );
+  assert.ok(mainFrameResponse);
   assert.deepEqual(mainFrameResponse.responseHeaders['Content-Security-Policy'], [policy]);
   assert.equal(mainFrameResponse.responseHeaders['content-security-policy'], undefined);
 
+  /** @type {{ responseHeaders: Record<string, string[]> } | null} */
   let subResourceResponse = null;
   const originalHeaders = { 'content-type': ['image/png'] };
   listener(
@@ -95,6 +100,7 @@ test('CSP header installer only rewrites main-frame documents', () => {
       subResourceResponse = response;
     },
   );
+  assert.ok(subResourceResponse);
   assert.equal(subResourceResponse.responseHeaders['Content-Security-Policy'], undefined);
   assert.deepEqual(subResourceResponse.responseHeaders['content-type'], ['image/png']);
 });

@@ -638,9 +638,7 @@ test('prepare_mineru_cache_dir skips migration when the previous directory listi
     },
     listMineruCacheEntries: async (root) => {
       if (path.resolve(root) === path.resolve(previousDir)) {
-        const error = new Error('EPERM: operation not permitted');
-        error.code = 'EPERM';
-        throw error;
+        throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
       }
       return [];
     },

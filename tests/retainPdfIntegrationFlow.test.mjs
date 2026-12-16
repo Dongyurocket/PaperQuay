@@ -49,6 +49,7 @@ test('RetainPDF translation flow uploads, polls, downloads, and attaches the tra
   }));
 
   let jobDetailCalls = 0;
+  /** @type {any} */
   let createdJobPayload = null;
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1');
@@ -111,8 +112,9 @@ test('RetainPDF translation flow uploads, polls, downloads, and attaches the tra
     response.end(JSON.stringify({ code: 404, message: 'not found' }));
   });
 
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)));
   const address = server.address();
+  assert.ok(address && typeof address === 'object');
   process.env.RETAINPDF_API_BASE = `http://127.0.0.1:${address.port}`;
   process.env.RETAINPDF_DESKTOP_CONFIG_FILE = configPath;
 
@@ -162,6 +164,7 @@ test('RetainPDF translation flow uploads, polls, downloads, and attaches the tra
     }
 
     assert.equal(job?.status, 'attached');
+    assert.ok(createdJobPayload);
     assert.equal(createdJobPayload.workflow, 'book');
     assert.equal(createdJobPayload.ocr.paddle_token, 'paddle-token');
     assert.equal(createdJobPayload.translation.api_key, 'model-key');
@@ -186,7 +189,8 @@ const { createAppSettingsStore } = require('../electron/backend/appSettings.cjs'
 const { detectRetainPdf } = require('../electron/backend/retainPdfIntegration.cjs');
 
 function deferred() {
-  let resolve;
+  /** @type {(value?: any) => void} */
+  let resolve = () => {};
   const promise = new Promise((done) => { resolve = done; });
   return { promise, resolve };
 }
@@ -251,8 +255,10 @@ async function fixture(t, options = {}) {
     response.writeHead(404);
     response.end('{}');
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  process.env.RETAINPDF_API_BASE = `http://127.0.0.1:${server.address().port}`;
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  process.env.RETAINPDF_API_BASE = `http://127.0.0.1:${address.port}`;
   process.env.RETAINPDF_DESKTOP_CONFIG_FILE = configPath;
   const commands = createRetainPdfIntegration({
     store: { getPaper: () => ({ id: 'p1', title: 'Paper', attachments: [{ kind: 'pdf', storedPath: sourcePath }] }) },

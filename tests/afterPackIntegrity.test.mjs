@@ -15,7 +15,7 @@ const {
   resolveElectronFuseConfig,
 } = require('../electron/afterPack.cjs');
 const { FuseState } = require('@electron/fuses/dist/constants');
-const { FuseV1Options } = require('@electron/fuses');
+const { FuseV1Options, FuseVersion } = require('@electron/fuses');
 
 const HARDENED_FUSES = {
   runAsNode: true,
@@ -27,7 +27,7 @@ const HARDENED_FUSES = {
 };
 
 const ENABLED_WIRE = {
-  version: '1',
+  version: FuseVersion.V1,
   [FuseV1Options.RunAsNode]: FuseState.ENABLE,
   [FuseV1Options.EnableCookieEncryption]: FuseState.ENABLE,
   [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: FuseState.DISABLE,

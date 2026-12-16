@@ -2702,5 +2702,6 @@ module.exports = {
   getPaperFromDb,
   findAttachmentsByStoredPathInDb,
   listCategoriesWithCountsFromDb,
+  loadLibraryFromDb,
   loadLibrarySettingsFromDb,
 };

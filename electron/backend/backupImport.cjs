@@ -10,6 +10,7 @@ const { canonicalPath, remapRendererStorage } = require('../../src/shared/render
 const { pathInside, safeRelativePath, safeSegment } = require('./backupSources.cjs');
 const { remapQaSessionPathsInDb } = require('./qaSessionStore.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
+const { safeRealpathSync } = require('../shared/pathUtils.cjs');
 const { AES_SECRET_PREFIX, SAFE_STORAGE_SECRET_PREFIX, encryptSecretValue } = require('./secretStorage.cjs');
 const PACKAGE_VERSION = require('../../package.json').version;
 const SUPPORTED_SCHEMA = { library: 1, notes: 1, rag: 1 };
@@ -2198,8 +2199,8 @@ function deleteOldData(context, { path: requestedPath } = {}) {
     if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
       throw codedError('UNSAFE_DESTINATION', 'Refusing to delete a symbolic link or non-directory path');
     }
-    const realParent = fs.realpathSync(path.dirname(target));
-    const realTarget = fs.realpathSync(target);
+    const realParent = safeRealpathSync(path.dirname(target));
+    const realTarget = safeRealpathSync(target);
     if (!pathInside(realParent, realTarget) || realTarget === realParent) {
       throw codedError('UNSAFE_DESTINATION', 'Delete path escaped its allowed parent');
     }
@@ -2215,7 +2216,7 @@ function deleteOldData(context, { path: requestedPath } = {}) {
 
   const freedBytes = targetStat ? directorySize(target) : 0;
   if (targetStat) {
-    fs.rmSync(target, { recursive: true, force: true });
+    fs.rmSync(target, { recursive: true, force: true, maxRetries: 6, retryDelay: 120 });
   }
 
   const remaining = allowlist.filter((entry) => comparableResolvedPath(entry.path) !== targetComparable);

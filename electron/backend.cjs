@@ -384,6 +384,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     },
     close: closeBackend,
     shutdown,
+    listRegisteredCommands: () => Object.keys(commands).sort(),
     invoke: createCommandInvoker(commands),
   };
 }

@@ -54,7 +54,7 @@
 
 ## 5. 与 Obsidian 的边界
 
-笔记工作区可手动触发 Markdown vault 双向同步（`electron/backend/noteVault.cjs`）：
+笔记工作区支持手动触发及可取消的后台自动 Markdown vault 双向同步（`electron/backend/noteVault.cjs`）：
 
 - 每篇笔记对应一个 `.md` 文件，frontmatter 携带 `id`、`type`、`pageKind`、`paperId`、`folder`、`tags`、`sources`、`createdAt`、`updatedAt`、`anchors`。
 - `id` 是同步锚，不要在 Obsidian 侧修改；没有 `id` 的新文件在导入时按新笔记处理。

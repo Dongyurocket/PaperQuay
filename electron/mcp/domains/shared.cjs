@@ -12,6 +12,7 @@ const {
   versionKindLabel,
 } = require('../../shared/recordVersion.cjs');
 const { normalizeCitationKey } = require('../../backend/metadataValidation.cjs');
+const { isWithinRoot, safeRealpathSync, samePath } = require('../../shared/pathUtils.cjs');
 
 /** @param {unknown} value */
 function cleanString(value) {
@@ -61,18 +62,17 @@ function readExpectedVersions(value, paperIds) {
  */
 function isRealManagedFilePathSync(filePath, settings = {}) {
   try {
-    const realFile = fs.realpathSync(filePath);
+    const realFile = safeRealpathSync(filePath);
     const roots = [settings.storageDir, settings.translatedPdfDir]
       .filter((value) => typeof value === 'string' && value.trim());
     for (const root of roots) {
       let realRoot;
       try {
-        realRoot = fs.realpathSync(/** @type {string} */ (root));
+        realRoot = safeRealpathSync(/** @type {string} */ (root));
       } catch {
         continue;
       }
-      const relative = path.relative(realRoot, realFile);
-      if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      if (isWithinRoot(realFile, realRoot) && !samePath(realFile, realRoot)) {
         return true;
       }
     }

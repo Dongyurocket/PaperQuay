@@ -131,7 +131,7 @@ test('loadRendererEntry turns synchronous load failures into rejected promises',
 test('renderer load failure is visible, cleans up and exits once in production and dev', () => {
   for (const isDev of [false, true]) {
     const recorder = createRecorder();
-    const controller = createRendererFailureController({
+    const options = {
       isDev,
       log: recorder.log,
       showErrorBox: recorder.showErrorBox,
@@ -139,7 +139,8 @@ test('renderer load failure is visible, cleans up and exits once in production a
       cleanup: recorder.cleanup,
       exit: recorder.exit,
       reload: recorder.reload,
-    });
+    };
+    const controller = createRendererFailureController(options);
 
     assert.equal(
       controller.handleDidFailLoad({}, -105, 'NAME_NOT_RESOLVED', 'file:///C:/app/dist/index.html', true),

@@ -63,7 +63,7 @@ test('labelled synthetic note retrieval benchmark reports reproducible metrics a
   try {
     for (const [id, pageKind, content] of documents) {
       const note = notes.createNote({ id, paperId: `paper-${id}`, type: 'standalone', pageKind, title: id, content });
-      await indexNote(rag, { note, embedding }, async (texts) => texts.map(mockEmbedding));
+      await indexNote(rag, { note, embedding }, async (texts) => (Array.isArray(texts) ? texts : [texts]).map(mockEmbedding));
     }
     const totals = { keyword: 0, hybrid: 0, positives: 0, keywordZero: 0, hybridZero: 0, negativeHybridNonempty: 0 };
     const firstRun = [];
@@ -139,7 +139,7 @@ test('labelled note retrieval benchmark with a local multilingual embedding mode
     assert.equal(vectors.length, texts.length);
     const byText = new Map(texts.map((text, index) => [text, vectors[index]]));
     for (const note of created) {
-      await indexNote(rag, { note, embedding }, async (batch) => batch.map((text) => byText.get(text)));
+      await indexNote(rag, { note, embedding }, async (batch) => (Array.isArray(batch) ? batch : [batch]).map((text) => byText.get(text)));
     }
     const totals = { keyword: 0, hybrid: 0, positives: 0, keywordZero: 0, hybridZero: 0, negativeHybridNonempty: 0 };
     const runs = [];

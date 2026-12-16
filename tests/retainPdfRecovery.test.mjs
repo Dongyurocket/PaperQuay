@@ -115,7 +115,7 @@ test('a stale active record no longer reports "already running" when translation
   try {
     await assert.rejects(
       integration.retainpdf_start_translation({ paperId: 'paper-1' }),
-      (error) => !/已有 RetainPDF 翻译任务/.test(String(error?.message ?? '')),
+      (error) => !/已有 RetainPDF 翻译任务/.test(error instanceof Error ? error.message : String(error ?? '')),
     );
   } finally {
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

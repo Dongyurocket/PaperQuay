@@ -280,6 +280,15 @@ test('E2 ratchet: every allowlisted high-risk write/delete/network/file/backup/z
     `High-risk IPC command(s) missing runtime schema in electron/ipcCommandRegistry.cjs: ${missing.join(', ')}`,
   );
   assert.ok(TYPED_IPC_COMMANDS.length >= 70, `expected >= 70 typed IPC commands, got ${TYPED_IPC_COMMANDS.length}`);
+
+  // Unidirectional ratchet: freeze the count of allowlisted IPC commands without
+  // runtime schemas so newly added commands cannot silently bypass validation.
+  const MAX_UNTYPED_IPC_COMMANDS = 114;
+  const untypedCommands = [...RENDERER_ALLOWED_COMMANDS].filter((command) => !COMMAND_SCHEMAS[command]);
+  assert.ok(
+    untypedCommands.length <= MAX_UNTYPED_IPC_COMMANDS,
+    `Untyped allowlisted IPC command count grew to ${untypedCommands.length} (ceiling ${MAX_UNTYPED_IPC_COMMANDS}). Declare an args schema in electron/ipcCommandRegistry.cjs for every newly added command.`,
+  );
 });
 
 test('schema documents reject unknown keywords with a clear error', () => {

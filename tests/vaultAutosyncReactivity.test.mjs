@@ -25,11 +25,11 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 // node:test fake timers control it.
 Object.defineProperty(dom.window, 'setInterval', {
   configurable: true,
-  value: (...args) => globalThis.setInterval(...args),
+  value: (...args) => Reflect.apply(globalThis.setInterval, globalThis, args),
 });
 Object.defineProperty(dom.window, 'clearInterval', {
   configurable: true,
-  value: (...args) => globalThis.clearInterval(...args),
+  value: (...args) => Reflect.apply(globalThis.clearInterval, globalThis, args),
 });
 
 const realRequire = createRequire(import.meta.url);
