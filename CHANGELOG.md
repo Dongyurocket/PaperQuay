@@ -4,6 +4,15 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.13] - 2026-12-16
+
+本版本正式发布 **v0.6.10 全面审查 6 批次 / 30 项整改**（`app-v0.6.12` 在 Windows CI 中捕获到 Electron 42 并行懒下载解压竞态与 `1024×768` 窄容器下工具栏全选按钮无障碍未决告警且未创建 Release，遵循发布规范修复后递增至 `0.6.13` 正式发布）。
+
+### 修复
+
+- **后端运行态 `require('electron')` 守卫与 CI 串行预装（`fileCommands.cjs`、`localPdfProtocol.cjs`、`pdfMetadataCommands.cjs`、`backupCommands.cjs`、`updateCommands.cjs`、`retainPdfIntegration.cjs`、`.github/workflows/build.yml`、`.github/workflows/release.yml`）**：在纯 Node / `ELECTRON_RUN_AS_NODE=1` 环境下跳过 `require('electron')`，避免触发 Electron 42 懒下载；CI 在 `npm test` 与打包前显式串行执行 `node node_modules/electron/install.js`，根除并行测试同时解压 `node_modules/electron/dist` 的 `os error 183` 竞态。
+- **窄视口工具栏全选按钮无障碍一致性（`src/features/literature/components/LiteratureToolbar.tsx`）**：将 Unicode 符号 `☑`/`◩`/`□` 替换为 `lucide-react` 的 `SquareCheck`/`SquareMinus`/`Square` SVG 图标，消除 `< 480px` 窄容器下的 axe `label-content-name-mismatch` 未决告警（在 `1024×768` 与默认视口 16 个明暗视图均 0 违规通过）。
+
 ## [0.6.12] - 2026-12-16
 
 本版本正式发布 v0.6.11 的 **v0.6.10 全面审查 6 批次 / 30 项整改**（`app-v0.6.11` 在 GitHub Actions `verify` 阶段拦截了 2 项仅在 Windows CI 触发的测试问题且未创建正式 Release，遵循发布规范递增至 `0.6.12` 重新发布）。
