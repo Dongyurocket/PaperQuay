@@ -4,6 +4,29 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.16] - 2026-12-17
+
+本版本围绕工程严谨度、机械门禁防回归、纯 Node/Windows 鲁棒性与可复跑桌面实机验收体系完成系统加固，并补齐领域词汇表与关键架构决策记录（ADR）。
+
+### 新增
+
+- **领域单一事实源与不可逆架构决策（`GLOSSARY.md`、`docs/adr/0001`–`0006`）**：
+  - 沉淀覆盖文库/PDF 资产、组织与图谱、解析检索定位、笔记摘录锚点与 Vault 同步、Agent 并发护栏及备份恢复的 32 项统一领域词汇；
+  - 沉淀 6 份高承重 ADR：SQLite `UPSERT` 禁 `INSERT OR REPLACE`、Tiptap JSON 事实源与锚点保真、`ragEnabled: false` 无损暂停、Electron `runAsNode` Fuse 权衡、受管目录原地原子改名、MCP 默认拒绝并行写与乐观锁。
+- **工程摩擦机械门禁与版本同步工具（`scripts/bump-version.cjs`、`scripts/mcp-doctor.cjs`、`tests/`）**：
+  - 新增幂等版本同步与校验脚本 `scripts/bump-version.cjs`（`npm run version:check`），并接入 `scripts/mcp-doctor.cjs --ci` 与 `.github/workflows/build.yml`，覆盖全部 11 份版本/活文档同步及 MCP 46 工具读写表（28 只读 / 18 写入）、Resources(4)/Prompts(7) 校验；
+  - 新增 `tests/ipcMcpRatchet.test.ts`（197 个 IPC 命令 `allowlist ↔ createBackend() + main.cjs` 双向一致、`GRAPH_INVALIDATING_COMMANDS` / `RAG_INDEX_WRITE_COMMANDS` 存在性、MCP 三表严格对齐）并在 `tests/ipcCommandRegistry.test.ts` 冻结无 Schema 存量上限；
+  - 新增 `electron/shared/electronRuntime.cjs`（`getElectronModule()`）统一 8 处 `require('electron')` 守卫，补齐 `updateCommands.cjs` 纯 Node `autoUpdater` 安全回退，并新增 `tests/pureNodeElectronGuard.test.ts`（静态 + 纯 Node/`ELECTRON_RUN_AS_NODE=1` 全量导入守卫）；
+  - 新增 `tests/windowsHygieneGuard.test.ts` 拦截裸 `fs.realpathSync(` 与未归一化 CRLF 的源码断言测试。
+- **可复跑 Electron 桌面实机验收套件（`docs/verification/verify-paperquay/`、`npm run verify:desktop`）**：
+  - 交付 `SKILL.md`、零外部依赖纯 Node 24 CDP 驱动脚本 `scripts/verify-paperquay.mjs` 与 Top 5 核心用户链路 Feature Map（严格隔离 `.tmp-work/verify-<runId>/user-data`，按 PID 树精准清理并保留证据截图与操作日志）。
+
+### 改进
+
+- **全仓 `tests/**/*.mjs` 达成 100% `checkJs` 零诊断清零**：清零剩余 22 个测试文件共 57 处诊断，全部 76/76 纳入 `tsconfig.tests.mjs.json` 并清空 `LEGACY_UNCHECKED_TESTS_MJS` 单向棘轮；同步校准 `docs/typecheck-backlog.md` 与 `docs/DEVELOPMENT.zh-CN.md`（`electron/bin` 138/138、`src/shared` 27/27、`scripts/*.cjs` 7/7、`tests/**/*.mjs` 76/76 全量 100% 覆盖）。
+- **Windows 路径与文件锁鲁棒性**：在 `electron/shared/pathUtils.cjs` 收口 `safeRealpathSync`（`.native` 优先）与 `isWithinRealRoot`，替换 `pdfAssetGovernance.cjs`、`mcp/domains/shared.cjs`、`backupImport.cjs` 裸 `fs.realpathSync` 调用，并为 `backupImport.cjs` 旧数据目录删除补齐 Windows `maxRetries`/`retryDelay`。
+- **只读 MCP 工具连接收口与活文档校准**：`preview_pdf_filename_normalization` 改为严格使用只读 SQLite 连接（`getLibraryDb()`），避免在空目录或只读预览时打开可写 store；同步修正 `docs/architecture/mcp-agent-flow.md`、`docs/MCP_AGENT_INTEGRATION.md`、`docs/notes-charter.md` 与 `electron/mcp/mcpTools.cjs` 计数/存储口径，并令 `tests/mcpClientLaunch.test.mjs` 复用共享 `createMcpBundleOptions`。
+
 ## [0.6.15] - 2026-12-17
 
 本版本围绕外部 Agent 发现率、上下文负载与契约一致性全面优化 **5 个配套 Agent Skills（`skills/paperquay-*`）与测试门禁**，并同步校准 MCP 架构文档中的工具计数。

@@ -1,7 +1,7 @@
 {
   "name": "paperquay",
   "private": true,
-  "version": "0.6.15",
+  "version": "0.6.16",
   "description": "AI-assisted desktop literature reader and library manager.",
   "author": {
     "name": "PaperQuay Developers",
@@ -27,6 +27,8 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "electron:build": "npm run build && node electron/build.cjs",
     "preload:bundle": "node scripts/bundle-preload.cjs",
+    "version:check": "node scripts/bump-version.cjs --check",
+    "verify:desktop": "node docs/verification/verify-paperquay/scripts/verify-paperquay.mjs e2e --journey smoke-all",
     "lint": "eslint . --max-warnings 0"
   },
   "bin": {

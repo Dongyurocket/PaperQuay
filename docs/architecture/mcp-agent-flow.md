@@ -1,6 +1,6 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.6.15`，2026-12-17。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.6.16`，2026-12-17。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
 > 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（46 工具注册、严格校验、Resources/Prompts 与 JSON-RPC 分发）→ `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`（各领域只读与写入实现）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
@@ -113,7 +113,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 
 ## 3. 工具、Resources 与 Prompts 目录
 
-### 3.1 只读工具（27 个）
+### 3.1 只读工具（28 个）
 
 | 工具 | 数据 / 能力 | 关键默认值与上限 | 覆盖 Skill |
 | :--- | :--- | :--- | :--- |
@@ -141,11 +141,12 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `list_note_tags` | 笔记标签与使用次数 | 可按 `paperId` 过滤 | knowledge-search、notes |
 | `list_note_folders` | 笔记文件夹树与 `updatedAt` | 无参数 | knowledge-search、notes |
 | `preview_delete_papers` | 删除预览（只读）：`updatedAt`、附件、将删文件、共享 / 非受管文件、`previewVersion` | `paperIds` 必填；`deleteFiles` 默认 false | library-manage |
+| `preview_pdf_filename_normalization` | 预览 PDF（含译版）文件名规范化方案：列出可改名项、冲突/跳过/外链原因与 `planHash` | 可按 `paperIds` / `attachmentIds` / `roles` / `overrideConfig` 筛选 | library-manage |
 | `zotero_list_collections` | 本地 Zotero 分类树与条目数 | `dataDir` 可覆盖自动探测 | zotero-sync |
 | `zotero_search_items` | 本地 Zotero 条目检索 | `limit` 默认 50，最大 200 | zotero-sync |
 | `zotero_preview_sync` | 同步预检：`ready` / `alreadyExists` / `missingPdf` | `itemKeys` 或 `collectionKey` | zotero-sync |
 
-### 3.2 写入工具（17 个）
+### 3.2 写入工具（18 个）
 
 | 工具 | 数据 / 能力 | 关键默认值与版本要求 | 覆盖 Skill |
 | :--- | :--- | :--- | :--- |
@@ -160,6 +161,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `delete_papers` | 批量删除文献；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions`/`qa_messages`/`qa_search_fts`），提交后清理 RAG 索引并可选删受管未共享文件 | 应用运行 / 状态未知时需 `previewVersion`；文件删除失败返回 `partialFailure` + `fileErrors` | library-manage |
 | `attach_translated_pdf` | 追加翻译版 PDF 附件（支持多语种/多版本共存，重复内容哈希返回 `duplicate: true`，`replaced: false`） | `paperId` + `sourcePath`；可选 BCP 47 `language`；页数不一致返回 `pageCountMismatch` 但不拒绝 | library-manage |
 | `remove_translated_pdf` | 移除指定或最新一条翻译版 PDF 附件 | 可选 `attachmentId`（缺省最新译版）；`deleteFile` 默认 true；先提交数据库再删受管未共享文件 | library-manage |
+| `normalize_pdf_filenames` | 执行或撤销受管目录 PDF（含译版）原地两阶段原子改名，记录路径别名并热同步阅读器 | 执行需 `planHash`，撤销需 `rollbackOperationId`；应用运行时需 `expectedPaperVersions` | library-manage |
 | `create_note` | 新建笔记，自动解析 `[[双链]]` 与 `#标签`，支持验真 `anchors[]`（≤50）与 `fromQaSessionId` 直转 | `title` / `content` 至少一个非空；MinerU `blockId` 强制验真（`INVALID_ANCHOR_BLOCK`）；`tags` 最多 30；`type` 默认 `standalone` | notes、research-workflow |
 | `update_note` | 局部更新标题、正文（`content` 或结构化 `contentJson`）、标签、`pageKind`、`folderId`、`paperId` | 需 `expectedUpdatedAt`；`content` 与 `contentJson` 互斥；含锚点笔记须保留全部 `paperquay://anchor/<id>` 或 `noteAnchorBlock`，否则 `NOTE_ANCHOR_MISSING` | notes、research-workflow |
 | `delete_note` | 软删除并移出全文索引 | 需 `expectedUpdatedAt` | notes |
@@ -296,7 +298,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | Skill | 触发 | 声明的工具 / 资源 | 规定顺序与附属参考包 |
 | :--- | :--- | :--- | :--- |
 | `paperquay-knowledge-search` | 从本地文献正文、书目、图表目录或侧边栏问答中查证 | 21 个只读工具：`search_knowledge_base`、`read_paper_content`、`list_paper_figures_and_tables`、`read_paper_figure`、`get_paper_brief`、`get_paper_outline`、`get_papers_brief`、`list_qa_sessions`、`get_qa_session`、`get_paper_graph_neighbors`、`list_paper_references`、`list_annotations`、`get_library_overview`、`search_papers`、`get_paper_details`、`list_categories`、`export_citations`、`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`；加 4 个 MCP Resources/模板 | 先查连接与 `tools/list` / `resources/list`；按概要/大纲 → 检索 → 按块/图表核验推进；定位与通道边界见 `references/evidence-and-locator.md` |
-| `paperquay-library-manage` | 导入 PDF、改元数据/分类、批量分档与 RAG 净度治理、管理译版附件、删文献 | 5 读 + 9 写：`search_papers`、`get_paper_details`、`list_categories`、`get_library_overview`、`preview_delete_papers`；`import_pdfs`、`manage_category`、`set_paper_categories`、`set_papers_rag_enabled`、`update_paper`、`batch_update_papers`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf` | 先读目标与版本 → 展示变更并确认 → 写入 → 回读；批量质量分档与 RAG 净度治理按需读取 `references/tiering-and-rag-hygiene.md`；删除文献必须先 `preview_delete_papers` 并带 `previewVersion` |
+| `paperquay-library-manage` | 导入 PDF、改元数据/分类、批量分档与 RAG 净度治理、管理译版附件、规范化/重命名 PDF 文件名、删文献 | 6 读 + 10 写：`search_papers`、`get_paper_details`、`list_categories`、`get_library_overview`、`preview_delete_papers`、`preview_pdf_filename_normalization`；`import_pdfs`、`manage_category`、`set_paper_categories`、`set_papers_rag_enabled`、`update_paper`、`batch_update_papers`、`delete_papers`、`attach_translated_pdf`、`remove_translated_pdf`、`normalize_pdf_filenames` | 先读目标与版本 → 展示变更并确认 → 写入 → 回读；批量质量分档与 RAG 净度治理按需读取 `references/tiering-and-rag-hygiene.md`；删除前先 `preview_delete_papers`（带 `previewVersion`）；改名前先 `preview_pdf_filename_normalization`（带 `planHash`） |
 | `paperquay-notes` | 搜索、创建、修改、整理笔记与文件夹或蒸馏侧边栏 QA | 6 读 + `list_annotations` + 6 写：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_qa_sessions`、`get_qa_session`、`list_annotations`；`create_note`、`update_note`、`delete_note`、`create_note_folder`、`rename_note_folder`、`delete_note_folder`；加 `paperquay://notes/charter` | 先读版本后局部更新；含锚点笔记优先改 `contentJson` 保留全部锚点；QA 定期蒸馏与总览保鲜按需读取 `references/qa-distill-and-overview-refresh.md`；摘要见 `references/notes-charter-summary.md` |
 | `paperquay-zotero-sync` | 从本机 Zotero 查找、预检并选择性导入 | 4 核心读 + 2 核对读 + 1 写：`zotero_list_collections`、`zotero_search_items`、`zotero_preview_sync`、`list_categories`（核对用 `search_papers` / `get_paper_details`）；`paperquay_sync_from_zotero` | 浏览/检索 → 每次写入前 `zotero_preview_sync` → 展示 `ready`/`alreadyExists`/`missingPdf` 并确认 → 同步 → 回读 |
 | `paperquay-research-workflow` | 多阶段科研工作流路由器 | 入口 `SKILL.md` 与 `manifest.yaml` 7 条路由按需引入只读/图谱/笔记工具及全部 7 个内置 MCP Prompt | 按阶段读取 `manifest.yaml` 对应参考包：`deep-reading`、`mece-synthesis`、`critical-audit`、`idea-stress-test`、`ref-verification`、`evidence-handoff`、`lineage-graph`（`lineage-graph-workflow.md`）；保留 `locatorState` 边界，不代写论文/不制图 |
@@ -351,7 +353,7 @@ afterPack（electron/afterPack.cjs）
 | `electron/mcp/prompts.cjs` | 7 个内置 MCP Prompts 定义与严格参数校验。 |
 | `electron/mcp/notesCharter.cjs` | 静态内嵌的笔记宪章 Markdown，供 `paperquay://notes/charter` 打包后离线读取。 |
 | `electron/mcp/knowledgeMcpService.cjs` | 服务入口门面：数据目录、只读/可写连接管理、写护栏 `assertWritable`、外部写入标记与后台队列排空。 |
-| `electron/mcp/domains/*.cjs` | 18 个领域模块：`papers.cjs`、`papersSearch.cjs`、`paperBriefs.cjs`、`papersWrite.cjs`、`papersBatchWrite.cjs`、`translatedPdfs.cjs`、`mineru.cjs`、`mineruBlockLookup.cjs`、`mineruTableHelpers.cjs`、`rag.cjs`、`graph.cjs`、`graphSummary.cjs`、`graphRelations.cjs`、`notes.cjs`、`noteAnchors.cjs`、`qaSessions.cjs`、`zotero.cjs`、`shared.cjs`。 |
+| `electron/mcp/domains/*.cjs` | 19 个领域模块：`papers.cjs`、`papersSearch.cjs`、`paperBriefs.cjs`、`papersWrite.cjs`、`papersBatchWrite.cjs`、`translatedPdfs.cjs`、`pdfNaming.cjs`、`mineru.cjs`、`mineruBlockLookup.cjs`、`mineruTableHelpers.cjs`、`rag.cjs`、`graph.cjs`、`graphSummary.cjs`、`graphRelations.cjs`、`notes.cjs`、`noteAnchors.cjs`、`qaSessions.cjs`、`zotero.cjs`、`shared.cjs`。 |
 | `electron/mcp/citationFormat.cjs` | BibTeX / RIS / CSL-JSON 格式化，与桌面端导出口径一致。 |
 | `electron/shared/ragSearch.cjs` | 桌面端与 MCP 共用的 FTS / KNN / RRF / exact / LIKE / 邻接片段。 |
 | `src/shared/locatorState.cjs` | 确定性定位强度计算（`page-grounded` / `structure-grounded` / `source-limited`）与聚合。 |

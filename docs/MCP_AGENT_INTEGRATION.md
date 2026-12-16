@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.6.15。更新日期：2026-12-17。
+> 适用版本：v0.6.16。更新日期：2026-12-17。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-06-18`、`2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。协商到 `2025-03-26` 或 `2025-06-18` 时，工具成功响应（普通 JSON 对象；`read_paper_figure` 附带图片时为其元数据对象）和失败响应（结构化错误信封）都会额外提供 `structuredContent`；旧客户端继续使用 `content[0].text` 中的 JSON 文本。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文、图表、侧边栏问答记录和笔记。写入操作受独立护栏与进程内写串行队列约束。
 
@@ -68,7 +68,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `set_papers_rag_enabled` | 批量无损切换文献 RAG 知识库参与状态 | `paperIds`（1–200，必填）、`ragEnabled`（布尔，必填）、`expectedUpdatedAt`（数字或 `{paperId: updatedAt}`） | 单事务原子更新 `papers.rag_enabled`（保留已有索引与 PDF/MinerU/笔记，无损暂停/恢复）；任一版本冲突整批回滚返回 `PAPER_CONFLICT` |
 | `update_paper` | 更新元数据（白名单） | `paperId`（必填）、`expectedUpdatedAt`、`addTags`/`removeTags`（增量标签，与 `tags` 互斥）＋可更新字段，见下文 | 更新后的文献摘要与 `updatedAt`；未知字段报错；版本冲突返回 `PAPER_CONFLICT` |
 | `batch_update_papers` | 批量原子增量更新多篇文献元数据与标签 | `items`（1–200 条，含 `paperId`、`expectedUpdatedAt`、`addTags`/`removeTags`、`patch`） | 单 SQLite 事务原子提交；`addTags`/`removeTags` 大小写不敏感去重且与 `patch.tags` 互斥；任一校验失败或 `PAPER_CONFLICT` 整批回滚 |
-| `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱边 | `action`（`create`/`batch_create`/`update`/`delete`，必填）、`source`/`target`/`label`/`description`/`weight`、`relations`（1–100）、`relationId`、`expectedUpdatedAt` | 校验两端 `paper:<id>`/`note:<id>` 真实存在（否则 `NODE_NOT_FOUND`）；`update`/`delete` 校验乐观锁（`GRAPH_RELATION_CONFLICT`）；原子写 JSON 并触发桌面端 `graph` 外部写热刷新 |
+| `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱边 | `action`（`create`/`batch_create`/`update`/`delete`，必填）、`source`/`target`/`label`/`description`/`weight`、`relations`（1–100）、`relationId`、`expectedUpdatedAt` | 校验两端 `paper:<id>`/`note:<id>` 真实存在（否则 `NODE_NOT_FOUND`）；`update`/`delete` 校验乐观锁（`GRAPH_RELATION_CONFLICT`）；原子写入 `paperquay-library.sqlite` 的 `graph_custom_relations` 表并触发桌面端 `graph` 外部写热刷新 |
 | `delete_papers` | 批量删除文献（需先调用只读 `preview_delete_papers`） | `paperIds`（必填）、`deleteFiles`（默认 `false`）、`deleteFilePaperIds`、`previewVersion`（应用运行时必填） | `deleted`、`deletedFileCount`、`fileErrors`、`partialFailure`；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions` / `qa_messages` / `qa_search_fts`），提交后清理 RAG 索引并删除受管且未被共用的文件 |
 | `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填）、`language`（可选 BCP 47 标签）、`expectedUpdatedAt`（应用运行时必填） | 复制到翻译版 PDF 目录并追加为一条 `translated-pdf` 附件（支持多语种/多版本共存，重复内容哈希返回 `duplicate: true`）；返回 `attachmentId`、`language`、`storedPath`、`relativePath`、`attached`、`duplicate`、`replaced: false`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
 | `remove_translated_pdf` | 移除翻译版 PDF | `paperId`（必填）、`attachmentId`（可选，默认最新译版）、`deleteFile`（默认 `true`）、`expectedUpdatedAt`（应用运行时必填） | 先提交数据库再删除库内受管且未被共用的副本，并如实返回 `deletedFile`；没有对应翻译版时报错 |
@@ -103,7 +103,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 - 正文中的 `[[笔记标题]]` 在目标笔记已存在时解析为双链；`#标签` 合并进标签。
 - 写入 `content` 时，共享 Markdown → Tiptap 解析器重建富文本 JSON，并清除 HTML 缓存。标题、列表、内联格式、代码块、引用块、表格、公式、双链和标签可以重建；只有已知锚点 ID 和唯一匹配本地文献的 `[n]` 引用恢复为专用节点，其余保留为普通文本。
 - 如需无损保留复杂富文本或摘录锚点块，优先基于 `get_note` 返回的 `contentJson` 精确修改并传给 `update_note` 的 `contentJson`（不要同时传 `content`）。
-- **不要用纯 Markdown `content` 覆盖含摘录卡锚点的笔记正文**：锚点块和原文快照无法从 Markdown 重建。覆盖后锚点引用会丢失，编辑器再次保存时还会清理对应锚点数据。含文献引用或表格的笔记，覆盖时须保留 `[n]` + 文末参考文献列表和表格语法。这类笔记建议改用 `contentJson`、在应用内编辑，或只用 MCP 改标题、标签、文件夹。
+- **谨慎用纯 Markdown `content` 覆盖含摘录卡锚点的笔记正文**：虽然已知的 `paperquay://anchor/<id>`（及 `> 📎 [label](paperquay://anchor/<id>)`）会结合既有 `anchors` 表还原为锚点节点，但纯 Markdown 无法凭空重建未登记的原文快照元数据或复杂富文本属性；若正文丢失任一已有锚点引用，写入会被 `NOTE_ANCHOR_MISSING` 拒绝。含摘录卡、文献引用或复杂表格的笔记，优先改用 `contentJson`、在应用内编辑，或只用 MCP 改标题、标签、文件夹。
 - 批量删除前先列出待删清单，由用户确认。
 
 ## 写入安全护栏
