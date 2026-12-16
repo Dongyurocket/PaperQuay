@@ -1252,6 +1252,20 @@ const COMMAND_SCHEMAS = {
     ),
     result: { type: 'boolean' },
   },
+  translate_blocks_microsoft_free: {
+    args: objectSchema(
+      {
+        options: objectSchema(
+          {
+            requestId: optionalString,
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'array', items: { type: 'object' } },
+  },
   translate_blocks_openai_compatible: {
     args: objectSchema(
       {
@@ -1265,6 +1279,20 @@ const COMMAND_SCHEMAS = {
       { required: ['options'] },
     ),
     result: { type: 'array', items: { type: 'object' } },
+  },
+  translate_text_microsoft_free: {
+    args: objectSchema(
+      {
+        options: objectSchema(
+          {
+            requestId: optionalString,
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'string' },
   },
   translate_text_openai_compatible: {
     args: objectSchema(

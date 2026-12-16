@@ -261,6 +261,58 @@ function isOfficialMineruCloudEndpoint(value) {
   return Boolean(officialHost && normalizeHostname(parsed.hostname) === officialHost);
 }
 
+function isMineruV4BatchApiEndpoint(value) {
+  const raw = normalizeEndpoint(value);
+  if (!raw) return true;
+  if (isOfficialMineruCloudEndpoint(raw)) return true;
+
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+
+  const hostname = normalizeHostname(parsed.hostname);
+  return (
+    hostname === 'mineru.net'
+    || hostname.endsWith('.mineru.net')
+    || /\/api\/v4\/?$/.test(parsed.pathname)
+  );
+}
+
+function parseLocalMineruBaseUrl(apiBaseUrl) {
+  let base;
+  try {
+    base = new URL(apiBaseUrl);
+  } catch {
+    throw new Error('Enter a valid MinerU HTTP(S) base URL');
+  }
+  if (
+    (base.protocol !== 'http:' && base.protocol !== 'https:')
+    || base.username
+    || base.password
+    || base.search
+    || base.hash
+  ) {
+    throw new Error('Enter a valid MinerU HTTP(S) base URL');
+  }
+  return base;
+}
+
+async function hasExternalReadableSourcePdf(pdfPath, extractDir) {
+  const sourceStat = await fsp.stat(pdfPath).catch(() => null);
+  const resolvedPdfPath = path.resolve(pdfPath);
+  const resolvedExtractDir = path.resolve(extractDir);
+  const relativePdfPath = path.relative(resolvedExtractDir, resolvedPdfPath);
+  return Boolean(
+    sourceStat?.isFile()
+    && (relativePdfPath === '..'
+      || relativePdfPath.startsWith(`..${path.sep}`)
+      || path.isAbsolute(relativePdfPath)),
+  );
+}
+
 /**
  * 仅官方云端触发 >200 页或 >200 MB 自动拆分；本地/局域网自建服务不强行拆分。
  * 文件体积超限时，按估算每页体积计算每卷安全页数。
@@ -1022,16 +1074,7 @@ async function runSingleMineruParse({
     throw new Error(`MinerU parse timed out or missed full_zip_url: ${batchId}`);
   }
 
-  const sourceStat = await fsp.stat(pdfPath).catch(() => null);
-  const resolvedPdfPath = path.resolve(pdfPath);
-  const resolvedExtractDir = path.resolve(extractDir);
-  const relativePdfPath = path.relative(resolvedExtractDir, resolvedPdfPath);
-  const hasExternalReadableSourcePdf = Boolean(
-    sourceStat?.isFile()
-    && (relativePdfPath === '..'
-      || relativePdfPath.startsWith(`..${path.sep}`)
-      || path.isAbsolute(relativePdfPath)),
-  );
+  const skipOriginPdf = await hasExternalReadableSourcePdf(pdfPath, extractDir);
 
   // 先经 httpIO.downloadUrlToFile 流式限额下载至临时文件再解包，避免无上限 arrayBuffer() 内存暴涨。
   const tempZipPath = path.join(os.tmpdir(), `paperquay-mineru-${process.pid}-${crypto.randomUUID()}.zip`);
@@ -1052,7 +1095,7 @@ async function runSingleMineruParse({
     extracted = await readZipWithAdm(
       zipBuffer,
       extractDir,
-      { skipOriginPdf: hasExternalReadableSourcePdf },
+      { skipOriginPdf },
     );
   } finally {
     await fsp.rm(tempZipPath, { force: true }).catch(() => {});
@@ -1069,20 +1112,116 @@ async function runSingleMineruParse({
   };
 }
 
+/**
+ * 自建本地/局域网 MinerU `/file_parse` 免 Token 解析（multipart 上传 PDF 并解包 ZIP）。
+ * @param {Record<string, any>} args
+ */
+async function runLocalMineruParse({
+  pdfPath,
+  fileName,
+  dataId,
+  apiBaseUrl,
+  options,
+  extractDir,
+  fetchImpl,
+  dnsLookup,
+  signal,
+}) {
+  const fetchFn = typeof fetchImpl === 'function' ? fetchImpl : globalThis.fetch;
+  const failClosedOnLookupError =
+    typeof fetchImpl === 'function' && dnsLookup === undefined ? false : undefined;
+  const abortSignal = signal ?? options.signal;
+  throwIfAborted(abortSignal);
+
+  const parsedBase = parseLocalMineruBaseUrl(apiBaseUrl);
+  const base = parsedBase.href.replace(/\/+$/, '').replace(/\/file_parse$/, '');
+  const targetUrl = `${base}/file_parse`;
+
+  await validateMineruTransferUrl(targetUrl, apiBaseUrl, {
+    label: 'Local MinerU /file_parse',
+    lookup: dnsLookup,
+    failClosedOnLookupError,
+  });
+
+  const timeoutSecs = Math.max(1, Number(options.timeoutSecs) || 900);
+  const requestSignal = combineAbortSignals(abortSignal, timeoutSecs * 1000);
+  const maxZipDownloadBytes =
+    typeof options.maxZipDownloadBytes === 'number' && options.maxZipDownloadBytes > 0
+      ? Math.floor(options.maxZipDownloadBytes)
+      : DEFAULT_DOWNLOAD_MAX_BYTES;
+
+  const pdfBytes = await fsp.readFile(pdfPath);
+  const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
+  const form = new FormData();
+  form.append('files', pdfBlob, fileName);
+  form.append('backend', 'pipeline');
+  form.append('parse_method', options.isOcr ? 'ocr' : 'auto');
+  form.append('lang_list', cleanString(options.language) || 'ch');
+  form.append('formula_enable', String(options.enableFormula !== false));
+  form.append('table_enable', String(options.enableTable !== false));
+  form.append('return_md', 'true');
+  form.append('return_middle_json', 'true');
+  form.append('return_content_list', 'true');
+  form.append('return_images', 'true');
+  form.append('response_format_zip', 'true');
+
+  const response = await fetchFn(targetUrl, {
+    method: 'POST',
+    body: form,
+    signal: requestSignal,
+    redirect: 'error',
+  });
+
+  if (!response.ok) {
+    const detail = (await response.text()).slice(0, 500);
+    throw new Error(`Local MinerU /file_parse HTTP ${response.status}: ${detail || response.statusText || ''}`);
+  }
+
+  const skipOriginPdf = await hasExternalReadableSourcePdf(pdfPath, extractDir);
+  const tempZipPath = path.join(os.tmpdir(), `paperquay-mineru-local-${process.pid}-${crypto.randomUUID()}.zip`);
+  let extracted;
+  try {
+    await writeResponseToTempFile(response, tempZipPath, {
+      maxBytes: maxZipDownloadBytes,
+      signal: abortSignal,
+    });
+    const zip = await fsp.readFile(tempZipPath);
+    if (zip.length < 2 || zip[0] !== 0x50 || zip[1] !== 0x4b) {
+      throw new Error('Local MinerU did not return the requested ZIP archive');
+    }
+    extracted = await readZipWithAdm(zip, extractDir, { skipOriginPdf });
+  } finally {
+    await fsp.rm(tempZipPath, { force: true }).catch(() => {});
+  }
+
+  return {
+    batchId: getResponseHeader(response, 'x-mineru-task-id') || dataId,
+    dataId,
+    fileName,
+    state: 'done',
+    fullZipUrl: '',
+    ...extracted,
+  };
+}
+
 function createMineruCommands(context) {
   const { appPaths, appSettings, pathPolicy, fetchImpl, downloadUrlToFileImpl, dnsLookup } = context;
 
   return {
     async run_mineru_cloud_parse({ options }) {
-      const rawTokens = options.apiTokens || options.apiToken;
-      const tokens = parseMineruTokens(rawTokens);
-      if (tokens.length === 0) throw new Error('MinerU API Token cannot be empty');
       const apiBaseUrl = normalizeEndpoint(options.apiBaseUrl) || MINERU_API_BASE;
 
       // 只允许官方云端或本机/局域网 MinerU；否则渲染层可以把任意本地
       // 文件上传到公网攻击者主机。
       if (!isAllowedMineruEndpoint(apiBaseUrl)) {
         throw new Error(`MinerU API endpoint is not allowed: ${apiBaseUrl}`);
+      }
+
+      const usesV4BatchApi = isMineruV4BatchApiEndpoint(apiBaseUrl);
+      const rawTokens = options.apiTokens || options.apiToken;
+      const tokens = parseMineruTokens(rawTokens);
+      if (usesV4BatchApi && tokens.length === 0) {
+        throw new Error('MinerU API Token cannot be empty');
       }
 
       const pdfPath = options.pdfPath;
@@ -1096,6 +1235,26 @@ function createMineruCommands(context) {
       const fileName = fileNameFromPath(pdfPath);
       const dataId = `paper_reader_${now()}`;
       const fallbackExtractName = `${safeFileName(path.basename(fileName, '.pdf'))}-${hashBytes(Buffer.from(dataId)).slice(0, 8)}`;
+
+      if (!usesV4BatchApi) {
+        const localExtractDir = resolveExtractDir(
+          appPaths,
+          options.extractDir,
+          fallbackExtractName,
+          pathPolicy,
+          appSettings,
+        );
+        return await runLocalMineruParse({
+          pdfPath,
+          fileName,
+          dataId,
+          apiBaseUrl,
+          options,
+          extractDir: localExtractDir,
+          fetchImpl,
+          dnsLookup,
+        });
+      }
 
       // 1. 读取页数与文件体积，仅官方云端判断是否触发 >200 页或 >200 MB 自动拆分
       let totalPageCount = 0;
@@ -1317,6 +1476,7 @@ module.exports = {
   createMineruCommands,
   downloadMineruZipToTempFile,
   isAllowedMineruEndpoint,
+  isMineruV4BatchApiEndpoint,
   isOfficialMineruCloudEndpoint,
   isPrivateIpv4,
   planMineruCloudSplits,

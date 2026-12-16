@@ -10,6 +10,7 @@ import {
   extractTextFromMineruBlock,
   extractTableHtmlFromMineruBlock,
   extractMineruAssetPathFromBlock,
+  mineruApiRequiresToken,
 } from '../../services/mineru';
 import { isPageDecorationBlockType } from '../../shared/typographyNormalize.cjs';
 import type { MineruModelVersion, MineruOcrMode } from '../../types/reader';
@@ -28,7 +29,13 @@ export interface MineruParseWithFallbackResult {
 export const PARSE_ENGINE_LABEL = 'MinerU';
 
 /** 缺少 MinerU 凭据时返回提示文案，否则返回 null。 */
-export function getMissingMineruCredentialMessage(mineruApiToken: string): string | null {
+export function getMissingMineruCredentialMessage(
+  mineruApiToken: string,
+  mineruApiBaseUrl?: string,
+): string | null {
+  if (!mineruApiRequiresToken(mineruApiBaseUrl)) {
+    return null;
+  }
   return mineruApiToken.trim() ? null : '缺少 MinerU API Token';
 }
 

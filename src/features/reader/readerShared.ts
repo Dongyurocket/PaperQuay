@@ -330,6 +330,8 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   summarySourceMode: 'mineru-markdown',
   summaryOutputLanguage: 'follow-ui',
   qaSourceMode: 'mineru-markdown',
+  translationProvider: 'openai',
+  selectionTranslationProvider: 'openai',
   translationSourceLanguage: 'English',
   translationTargetLanguage: 'Chinese',
   translationDisplayMode: 'translated',
@@ -1010,6 +1012,10 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       merged.summaryModelPresetId?.trim() ||
       DEFAULT_SETTINGS.reviewModelPresetId,
     summaryOutputLanguage: merged.summaryOutputLanguage?.trim() || 'follow-ui',
+    translationProvider:
+      merged.translationProvider === 'microsoft-free' ? 'microsoft-free' : 'openai',
+    selectionTranslationProvider:
+      merged.selectionTranslationProvider === 'microsoft-free' ? 'microsoft-free' : 'openai',
     translationDisplayMode:
       merged.translationDisplayMode === 'original' || merged.translationDisplayMode === 'bilingual'
         ? merged.translationDisplayMode

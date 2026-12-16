@@ -42,6 +42,7 @@
     "electron/backend/libraryStore.cjs",
     "electron/backend/mcpClientConfig.cjs",
     "electron/backend/metadataValidation.cjs",
+    "electron/backend/microsoftTranslate.cjs",
     "electron/backend/mineruAssetPaths.cjs",
     "electron/backend/mineruCacheCommands.cjs",
     "electron/backend/mineruCommands.cjs",

@@ -26,6 +26,22 @@ function assertCategoryParentAllowed(categories, categoryId, parentId) {
   }
 }
 
+function assertNoDuplicateSiblingCategory(categories, name, parentId, excludeCategoryId = null) {
+  const normalized = cleanString(name).toLocaleLowerCase();
+  if (!normalized) return;
+  const normalizedParentId = cleanString(parentId) || null;
+  const duplicate = categories.find(
+    (item) =>
+      !item.isSystem
+      && item.id !== excludeCategoryId
+      && (item.parentId || null) === normalizedParentId
+      && cleanString(item.name).toLocaleLowerCase() === normalized,
+  );
+  if (duplicate) {
+    throw new Error(`分类“${name}”已存在，请使用其他名称`);
+  }
+}
+
 function loadAllCategories(store) {
   if (typeof store.listCategoriesWithCounts === 'function') {
     return store.listCategoriesWithCounts();
@@ -63,6 +79,7 @@ function createLibraryCategoryCommands({ store }) {
       if (parentId) {
         assertCategoryParentAllowed(categories, categoryId, parentId);
       }
+      assertNoDuplicateSiblingCategory(categories, name, parentId);
       const parentCategory = parentId ? categories.find((item) => item.id === parentId) : null;
       const defaultRagEnabled = typeof request?.defaultRagEnabled === 'boolean'
         ? request.defaultRagEnabled
@@ -90,15 +107,17 @@ function createLibraryCategoryCommands({ store }) {
       if (!existing) throw new Error('Category does not exist');
       if (existing.isSystem) throw new Error('System categories cannot be modified');
 
+      const categories = loadAllCategories(store);
       const category = { ...existing };
       if (request.name != null && cleanString(request.name)) category.name = cleanString(request.name);
       if (request.parentId !== undefined) {
         const nextParentId = cleanString(request.parentId) || null;
         if (nextParentId !== (category.parentId ?? null)) {
-          assertCategoryParentAllowed(loadAllCategories(store), category.id, nextParentId);
+          assertCategoryParentAllowed(categories, category.id, nextParentId);
         }
         category.parentId = nextParentId;
       }
+      assertNoDuplicateSiblingCategory(categories, category.name, category.parentId, category.id);
       if (request.sortOrder != null) category.sortOrder = request.sortOrder;
       if (typeof request.defaultRagEnabled === 'boolean') {
         category.defaultRagEnabled = request.defaultRagEnabled;

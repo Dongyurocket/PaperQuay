@@ -18,7 +18,9 @@ import {
   testOpenAICompatibleChat,
 } from '../../services/llm';
 import {
+  translateBlocksMicrosoftFree,
   translateBlocksOpenAICompatible,
+  translateTextMicrosoftFree,
   translateTextOpenAICompatible,
 } from '../../services/translation';
 import type {
@@ -382,7 +384,10 @@ export function useReaderLibraryActions({
           return;
         }
 
-        const missingCredential = getMissingMineruCredentialMessage(mineruApiToken);
+        const missingCredential = getMissingMineruCredentialMessage(
+          mineruApiToken,
+          settings.mineruApiBaseUrl,
+        );
 
         if (missingCredential) {
           setPreferredPreferencesSection('mineru');
@@ -680,7 +685,9 @@ export function useReaderLibraryActions({
           return;
         }
 
-        if (!translationModelPreset?.apiKey.trim() || !translationModelPreset.baseUrl.trim()) {
+        const useMicrosoftFree = settings.translationProvider === 'microsoft-free';
+
+        if (!useMicrosoftFree && (!translationModelPreset?.apiKey.trim() || !translationModelPreset.baseUrl.trim())) {
           setPreferredPreferencesSection('models');
           setPreferencesOpen(true);
           const message = l('请先配置可用的翻译模型', 'Configure an available translation model first');
@@ -768,14 +775,14 @@ export function useReaderLibraryActions({
         }
 
         const result = await translateBlocksBestEffort({
-          apiKey: translationModelPreset.apiKey.trim(),
-          apiMode: translationModelPreset.apiMode,
-          baseUrl: translationModelPreset.baseUrl,
+          apiKey: translationModelPreset?.apiKey.trim() ?? '',
+          apiMode: translationModelPreset?.apiMode,
+          baseUrl: translationModelPreset?.baseUrl ?? '',
           batchSize,
           blocks: blocksToTranslate,
           concurrency,
           existingTranslations: resumedTranslations,
-          model: translationModelPreset.model,
+          model: translationModelPreset?.model ?? '',
           onProgress: async (progress) => {
             setLibraryTranslationSnapshots((current) => ({
               ...current,
@@ -824,7 +831,7 @@ export function useReaderLibraryActions({
               },
             );
           },
-          maxOutputTokens: translationModelPreset.maxOutputTokens,
+          maxOutputTokens: translationModelPreset?.maxOutputTokens,
           reasoningEffort: getModelRuntimeConfig(settings, 'translation').reasoningEffort,
           requestsPerMinute: settings.translationRequestsPerMinute,
           sourceLanguage: settings.translationSourceLanguage,
@@ -833,7 +840,15 @@ export function useReaderLibraryActions({
           paperTitle: item.title || undefined,
           glossary: settings.translationGlossary || undefined,
           styleRules: settings.translationStyleRules || undefined,
-          translateBatch: translateBlocksOpenAICompatible,
+          translateBatch: useMicrosoftFree
+            ? (options) =>
+                translateBlocksMicrosoftFree({
+                  sourceLanguage: options.sourceLanguage,
+                  targetLanguage: options.targetLanguage,
+                  blocks: options.blocks,
+                  signal: options.signal,
+                })
+            : translateBlocksOpenAICompatible,
         });
         const translations = result.translations;
 
@@ -1129,7 +1144,9 @@ export function useReaderLibraryActions({
         return sourceTitle;
       }
 
-      if (!translationModelPreset?.apiKey.trim() || !translationModelPreset.baseUrl.trim()) {
+      const useMicrosoftFree = settings.translationProvider === 'microsoft-free';
+
+      if (!useMicrosoftFree && (!translationModelPreset?.apiKey.trim() || !translationModelPreset.baseUrl.trim())) {
         setPreferredPreferencesSection('models');
         setPreferencesOpen(true);
         const message = l('请先配置可用的翻译模型', 'Configure an available translation model first');
@@ -1145,20 +1162,26 @@ export function useReaderLibraryActions({
 
       try {
         const translated = (
-          await translateTextOpenAICompatible({
-            baseUrl: translationModelPreset.baseUrl,
-            apiKey: translationModelPreset.apiKey.trim(),
-            model: translationModelPreset.model,
-            apiMode: translationModelPreset.apiMode,
-            maxOutputTokens: translationModelPreset.maxOutputTokens,
-            sourceLanguage: settings.translationSourceLanguage,
-            targetLanguage: 'Simplified Chinese',
-            text: sourceTitle,
-            requestsPerMinute: settings.translationRequestsPerMinute,
-            glossary: settings.translationGlossary || undefined,
-            styleRules: settings.translationStyleRules || undefined,
-            translationKind: 'title',
-          })
+          useMicrosoftFree
+            ? await translateTextMicrosoftFree({
+                sourceLanguage: 'auto',
+                targetLanguage: 'Simplified Chinese',
+                text: sourceTitle,
+              })
+            : await translateTextOpenAICompatible({
+                baseUrl: translationModelPreset!.baseUrl,
+                apiKey: translationModelPreset!.apiKey.trim(),
+                model: translationModelPreset!.model,
+                apiMode: translationModelPreset!.apiMode,
+                maxOutputTokens: translationModelPreset!.maxOutputTokens,
+                sourceLanguage: settings.translationSourceLanguage,
+                targetLanguage: 'Simplified Chinese',
+                text: sourceTitle,
+                requestsPerMinute: settings.translationRequestsPerMinute,
+                glossary: settings.translationGlossary || undefined,
+                styleRules: settings.translationStyleRules || undefined,
+                translationKind: 'title',
+              })
         ).trim();
 
         if (!translated) {
@@ -1188,6 +1211,7 @@ export function useReaderLibraryActions({
       setPreferredPreferencesSection,
       setStatusMessage,
       settings.translationGlossary,
+      settings.translationProvider,
       settings.translationRequestsPerMinute,
       settings.translationSourceLanguage,
       settings.translationStyleRules,
@@ -1222,7 +1246,10 @@ export function useReaderLibraryActions({
       const chineseCandidates = candidates.filter((paper) => isChineseText(paper.title));
       const foreignCandidates = candidates.filter((paper) => !isChineseText(paper.title));
 
+      const useMicrosoftFree = settings.translationProvider === 'microsoft-free';
+
       if (
+        !useMicrosoftFree &&
         foreignCandidates.length > 0 &&
         (!translationModelPreset?.apiKey.trim() || !translationModelPreset.baseUrl.trim())
       ) {
@@ -1235,7 +1262,7 @@ export function useReaderLibraryActions({
       }
 
       // 通过上面的检查后固定到局部常量，供 runWorker 闭包使用（TS 窄化不跨闭包传播）。
-      const activeTranslationPreset = foreignCandidates.length > 0 ? translationModelPreset : null;
+      const activeTranslationPreset = !useMicrosoftFree && foreignCandidates.length > 0 ? translationModelPreset : null;
 
       setBatchTitleTranslationRunning(true);
       setError('');
@@ -1280,20 +1307,26 @@ export function useReaderLibraryActions({
 
           try {
             const translated = (
-              await translateTextOpenAICompatible({
-                baseUrl: activeTranslationPreset!.baseUrl,
-                apiKey: activeTranslationPreset!.apiKey.trim(),
-                model: activeTranslationPreset!.model,
-                apiMode: activeTranslationPreset!.apiMode,
-                maxOutputTokens: activeTranslationPreset!.maxOutputTokens,
-                sourceLanguage: settings.translationSourceLanguage,
-                targetLanguage: 'Simplified Chinese',
-                text: paper.title.trim(),
-                requestsPerMinute: settings.translationRequestsPerMinute,
-                glossary: settings.translationGlossary || undefined,
-                styleRules: settings.translationStyleRules || undefined,
-                translationKind: 'title',
-              })
+              useMicrosoftFree
+                ? await translateTextMicrosoftFree({
+                    sourceLanguage: 'auto',
+                    targetLanguage: 'Simplified Chinese',
+                    text: paper.title.trim(),
+                  })
+                : await translateTextOpenAICompatible({
+                    baseUrl: activeTranslationPreset!.baseUrl,
+                    apiKey: activeTranslationPreset!.apiKey.trim(),
+                    model: activeTranslationPreset!.model,
+                    apiMode: activeTranslationPreset!.apiMode,
+                    maxOutputTokens: activeTranslationPreset!.maxOutputTokens,
+                    sourceLanguage: settings.translationSourceLanguage,
+                    targetLanguage: 'Simplified Chinese',
+                    text: paper.title.trim(),
+                    requestsPerMinute: settings.translationRequestsPerMinute,
+                    glossary: settings.translationGlossary || undefined,
+                    styleRules: settings.translationStyleRules || undefined,
+                    translationKind: 'title',
+                  })
             ).trim();
 
             if (!translated) {
@@ -1367,6 +1400,7 @@ export function useReaderLibraryActions({
       setStatusMessage,
       settings.libraryBatchConcurrency,
       settings.translationGlossary,
+      settings.translationProvider,
       settings.translationRequestsPerMinute,
       settings.translationSourceLanguage,
       settings.translationStyleRules,

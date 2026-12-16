@@ -35,7 +35,9 @@ import type {
   PathAuthorizationStatusEntry,
 } from '../../services/desktop';
 import { testRagEmbeddingEndpoint } from '../../services/rag';
+import { mineruApiRequiresToken } from '../../services/mineru';
 import { resolveSummaryOutputLanguage } from '../../services/summarySource';
+import { translateTextMicrosoftFree } from '../../services/translation';
 import type { LibraryImportMode, LibrarySettings } from '../../types/library';
 import type { ReaderSettings } from '../../types/reader';
 import {
@@ -541,12 +543,50 @@ export function ReaderPreferencesContent({
     status: 'idle' | 'testing' | 'ok' | 'fail';
     message: string;
   }>({ status: 'idle', message: '' });
+  const [msTranslateTestState, setMsTranslateTestState] = useState<{
+    status: 'idle' | 'testing' | 'ok' | 'fail';
+    message: string;
+  }>({ status: 'idle', message: '' });
   const [showMineruTokens, setShowMineruTokens] = useState(false);
   const [mineruCachePruneBusy, setMineruCachePruneBusy] = useState(false);
   const [customSkillsImportText, setCustomSkillsImportText] = useState('');
   const [customSkillsImportError, setCustomSkillsImportError] = useState('');
   const [customSkillsDrafts, setCustomSkillsDrafts] = useState<QaResearchSkill[]>(settings.qaCustomResearchSkills ?? []);
   const mineruTokens = parseMineruTokens(mineruApiToken);
+  const mineruNeedsToken = mineruApiRequiresToken(settings.mineruApiBaseUrl);
+
+  const handleTestMicrosoftTranslate = useCallback(async () => {
+    setMsTranslateTestState({
+      status: 'testing',
+      message: l('正在测试微软免费翻译连通性…', 'Testing Microsoft Free Translate connection...'),
+    });
+    const startedAt = Date.now();
+    try {
+      const translated = (
+        await translateTextMicrosoftFree({
+          sourceLanguage: 'English',
+          targetLanguage: 'Chinese',
+          text: 'PaperQuay translation check.',
+        })
+      ).trim();
+      const latencyMs = Date.now() - startedAt;
+      if (!translated) {
+        throw new Error(l('接口返回空结果', 'Returned empty translation'));
+      }
+      setMsTranslateTestState({
+        status: 'ok',
+        message: l(
+          `连通成功（${latencyMs} ms）：${translated}`,
+          `Connected (${latencyMs} ms): ${translated}`,
+        ),
+      });
+    } catch (error) {
+      setMsTranslateTestState({
+        status: 'fail',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }, [l]);
   useEffect(() => {
     setCustomSkillsDrafts(settings.qaCustomResearchSkills ?? []);
   }, [settings.qaCustomResearchSkills]);
@@ -1374,8 +1414,8 @@ export function ReaderPreferencesContent({
               description={
                 <span>
                   {l(
-                    '支持同时录入多个 Key（每行一个或逗号分隔），解析时自动轮换并在额度耗尽时故障切换。可前往 ',
-                    'Supports multiple keys (one per line or comma-separated) with round-robin rotation and automatic failover. Visit ',
+                    '连接官方云端时支持同时录入多个 Key（每行一个或逗号分隔），解析时自动轮换并在额度耗尽时故障切换；自建本地/局域网 MinerU 服务可留空 Token。可前往 ',
+                    'For MinerU Cloud, supports multiple keys (one per line or comma-separated) with round-robin rotation and failover. Leave empty for self-hosted local/LAN MinerU. Visit ',
                   )}
                   <button
                     type="button"
@@ -1417,7 +1457,7 @@ export function ReaderPreferencesContent({
                   <span
                     className={clsx(
                       'inline-flex items-center gap-1.5 rounded-[var(--pq-radius-sm)] px-2 py-0.5 font-medium',
-                      mineruTokens.length > 0
+                      mineruTokens.length > 0 || !mineruNeedsToken
                         ? 'bg-[var(--pq-success-bg)] text-[var(--pq-success)]'
                         : 'bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]',
                     )}
@@ -1425,15 +1465,22 @@ export function ReaderPreferencesContent({
                     <span
                       className={clsx(
                         'inline-block h-1.5 w-1.5 rounded-full',
-                        mineruTokens.length > 0 ? 'bg-[var(--pq-success)]' : 'bg-[var(--pq-warning)]',
+                        mineruTokens.length > 0 || !mineruNeedsToken
+                          ? 'bg-[var(--pq-success)]'
+                          : 'bg-[var(--pq-warning)]',
                       )}
                     />
-                    {mineruTokens.length > 0
+                    {!mineruNeedsToken
                       ? l(
-                          `已识别 ${mineruTokens.length} 个 Key（轮换使用）`,
-                          `${mineruTokens.length} Key(s) active (Round-robin)`,
+                          '自建 MinerU 免 Token 模式（/file_parse）',
+                          'Self-hosted MinerU (No Token Required, /file_parse)',
                         )
-                      : l('尚未配置 Key', 'No Keys Configured')}
+                      : mineruTokens.length > 0
+                        ? l(
+                            `已识别 ${mineruTokens.length} 个 Key（轮换使用）`,
+                            `${mineruTokens.length} Key(s) active (Round-robin)`,
+                          )
+                        : l('尚未配置 Key', 'No Keys Configured')}
                   </span>
                   {mineruTokens.length > 1 ? (
                     <span className="text-[11px] text-[var(--pq-text-faint)]">
@@ -1451,8 +1498,8 @@ export function ReaderPreferencesContent({
               htmlFor="pq-pref-mineru-base-url"
               label={l('MinerU API Base URL', 'MinerU API Base URL')}
               description={l(
-                '留空时使用官方地址 https://mineru.net/api/v4；本地部署 MinerU 时填写兼容的 API 根地址。',
-                'Leave empty to use the official https://mineru.net/api/v4 endpoint. For a local MinerU deployment, enter the compatible API root URL.',
+                '留空时使用官方地址 https://mineru.net/api/v4；本机或局域网自建 mineru-api 填写服务根地址（如 http://127.0.0.1:8000），PaperQuay 将直连 /file_parse 且无需 Token。',
+                'Leave empty to use official https://mineru.net/api/v4. For a self-hosted local/LAN mineru-api, enter its base URL (e.g. http://127.0.0.1:8000) to upload via /file_parse without a token.',
               )}
             >
               <SettingsInput
@@ -1875,6 +1922,116 @@ export function ReaderPreferencesContent({
 
       {activeSection === 'translation' ? (
         <>
+          <SettingsGroup
+            title={l('翻译引擎', 'Translation Engine')}
+            description={l(
+              '可分别为全文/标题翻译与划词翻译选择 AI 大模型（OpenAI 兼容，含 Qwen-MT）或免 API Key 的微软免费翻译。',
+              'Choose between AI LLM (OpenAI-compatible, including Qwen-MT) and built-in free Microsoft Translate (no API key) for document/title and selection translation.',
+            )}
+          >
+            <SettingsRow
+              label={l('全文与标题翻译引擎', 'Document & Title Translation Engine')}
+              description={l(
+                '微软免费翻译内置 LaTeX 公式与行内代码保护，无需配置 API Key；AI 大模型支持自定义术语表与领域风格规则。',
+                'Microsoft Free Translate protects LaTeX math & inline code with no API key required; AI LLM supports custom glossary and style rules.',
+              )}
+            >
+              <SettingsOptionGroup
+                ariaLabel={l('全文与标题翻译引擎', 'Document & Title Translation Engine')}
+                columns={2}
+                value={settings.translationProvider}
+                onChange={(value) => onSettingChange('translationProvider', value)}
+                options={[
+                  {
+                    value: 'openai' as const,
+                    label: l('AI 大模型（OpenAI 兼容）', 'AI LLM (OpenAI-Compatible)'),
+                    description: l(
+                      '使用模型配置中的翻译预设，支持术语表、风格规则与 Qwen-MT。',
+                      'Uses your configured translation model preset with glossary, style rules, and Qwen-MT support.',
+                    ),
+                  },
+                  {
+                    value: 'microsoft-free' as const,
+                    label: l('微软免费翻译（免 API Key）', 'Microsoft Free Translate (No API Key)'),
+                    description: l(
+                      '调用微软 Edge 批量翻译接口，自动保护 LaTeX 公式与代码，开箱即用。',
+                      'Uses Microsoft Edge batch translation with automatic LaTeX formula & code protection.',
+                    ),
+                  },
+                ]}
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              label={l('划词翻译引擎', 'Selection Translation Engine')}
+              description={l(
+                '可独立切换划词翻译引擎，例如全文用大模型精翻、划词用微软免费翻译实现极速低成本查阅。',
+                'Optionally pick a different engine for instant selection translation (e.g. Microsoft Free for fast lookup).',
+              )}
+            >
+              <SettingsOptionGroup
+                ariaLabel={l('划词翻译引擎', 'Selection Translation Engine')}
+                columns={2}
+                value={settings.selectionTranslationProvider}
+                onChange={(value) => onSettingChange('selectionTranslationProvider', value)}
+                options={[
+                  {
+                    value: 'openai' as const,
+                    label: l('AI 大模型（OpenAI 兼容）', 'AI LLM (OpenAI-Compatible)'),
+                    description: l(
+                      '使用模型配置中的划词翻译预设。',
+                      'Uses your configured selection-translation model preset.',
+                    ),
+                  },
+                  {
+                    value: 'microsoft-free' as const,
+                    label: l('微软免费翻译（免 API Key）', 'Microsoft Free Translate (No API Key)'),
+                    description: l(
+                      '免配置秒级划词翻译，不消耗大模型额度。',
+                      'Zero-config fast selection translation without using LLM quota.',
+                    ),
+                  },
+                ]}
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              label={l('微软免费翻译连通性测试', 'Microsoft Free Translate Connectivity Test')}
+              description={l(
+                '验证当前网络环境是否可以正常访问微软 Edge 免费翻译服务。',
+                'Verify that your current network can reach the Microsoft Edge translation endpoint.',
+              )}
+            >
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleTestMicrosoftTranslate()}
+                  disabled={msTranslateTestState.status === 'testing'}
+                  className="pq-button px-3.5 py-2 text-xs"
+                >
+                  {msTranslateTestState.status === 'testing' ? (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" strokeWidth={1.9} />
+                  ) : null}
+                  {l('测试微软免费翻译', 'Test Microsoft Translate')}
+                </button>
+                {msTranslateTestState.message ? (
+                  <div
+                    className={clsx(
+                      'min-w-0 flex-1 rounded-[var(--pq-radius-sm)] border px-3 py-2 text-xs leading-5',
+                      msTranslateTestState.status === 'ok'
+                        ? 'border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-success)]'
+                        : msTranslateTestState.status === 'fail'
+                          ? 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]'
+                          : 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)]',
+                    )}
+                  >
+                    {msTranslateTestState.message}
+                  </div>
+                ) : null}
+              </div>
+            </SettingsRow>
+          </SettingsGroup>
+
           <SettingsGroup
             title={l('语言方向与交互行为', 'Languages & Interaction')}
             description={l(

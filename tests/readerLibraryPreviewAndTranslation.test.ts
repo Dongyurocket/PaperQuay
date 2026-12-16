@@ -288,6 +288,10 @@ const u1HarnessBundle = build({
                   return promise;
                 }
                 export async function translateTextOpenAICompatible() { return '译文'; }
+                export async function translateBlocksMicrosoftFree(options) {
+                  return translateBlocksOpenAICompatible(options);
+                }
+                export async function translateTextMicrosoftFree() { return '译文'; }
               `,
             };
           }

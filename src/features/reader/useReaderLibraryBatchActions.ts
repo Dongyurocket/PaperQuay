@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { runDocumentParseWithFallback } from './mineruOcrFallback';
+import {
+  getMissingMineruCredentialMessage,
+  runDocumentParseWithFallback,
+} from './mineruOcrFallback';
 import { probePdfForMineruParse } from './pdfHealthProbe';
 import { assessMineruParseQuality } from './parseQuality';
 import { parseMineruPages } from '../../services/mineru';
@@ -96,7 +99,11 @@ export function useReaderLibraryBatchActions({
         return;
       }
 
-      if (!mineruApiToken.trim()) {
+      const missingCredential = getMissingMineruCredentialMessage(
+        mineruApiToken,
+        settings.mineruApiBaseUrl,
+      );
+      if (missingCredential) {
         if (!auto) {
           setPreferencesOpen(true);
           setError(l('缺少 MinerU API Token', 'MinerU API Token is missing'));

@@ -8,7 +8,9 @@ import {
 } from "react";
 
 import {
+  translateBlocksMicrosoftFree,
   translateBlocksOpenAICompatible,
+  translateTextMicrosoftFree,
   translateTextOpenAICompatible,
 } from "../../services/translation";
 import type { BlockReparseOverrideApi } from "../../services/blockReparseOverrides";
@@ -652,7 +654,9 @@ export function useDocumentTranslation({
       return;
     }
 
-    if (!translationModelPreset || !translationModelPreset.apiKey.trim()) {
+    const useMicrosoftFree = settings.translationProvider === "microsoft-free";
+
+    if (!useMicrosoftFree && (!translationModelPreset || !translationModelPreset.apiKey.trim())) {
       onOpenPreferences();
       const message = lRef.current(
         "请先在设置中填写 AI 接口 API Key",
@@ -806,14 +810,14 @@ export function useDocumentTranslation({
       publishTranslationProgress(resumedCount, blocksToTranslate.length, true, taskProgressOptions);
 
       const result = await translateBlocksBestEffort({
-        apiKey: translationModelPreset.apiKey.trim(),
-        apiMode: translationModelPreset.apiMode,
-        baseUrl: translationModelPreset.baseUrl,
+        apiKey: translationModelPreset?.apiKey.trim() ?? "",
+        apiMode: translationModelPreset?.apiMode,
+        baseUrl: translationModelPreset?.baseUrl ?? "",
         batchSize: Math.max(1, settings.translationBatchSize),
         blocks: blocksToTranslate,
         concurrency: Math.max(1, settings.translationConcurrency),
         existingTranslations: resumedTranslations,
-        model: translationModelPreset.model,
+        model: translationModelPreset?.model ?? "",
         onProgress: async (progress) => {
           if (
             documentTranslationRequestIdRef.current !== requestId ||
@@ -861,7 +865,7 @@ export function useDocumentTranslation({
             );
           }
         },
-        maxOutputTokens: translationModelPreset.maxOutputTokens,
+        maxOutputTokens: translationModelPreset?.maxOutputTokens,
         reasoningEffort: getModelRuntimeConfig(settings, "translation")
           .reasoningEffort,
         requestsPerMinute: settings.translationRequestsPerMinute,
@@ -872,7 +876,15 @@ export function useDocumentTranslation({
         paperTitle: currentDocument.title || undefined,
         glossary: settings.translationGlossary || undefined,
         styleRules: settings.translationStyleRules || undefined,
-        translateBatch: translateBlocksOpenAICompatible,
+        translateBatch: useMicrosoftFree
+          ? (options) =>
+              translateBlocksMicrosoftFree({
+                sourceLanguage: options.sourceLanguage,
+                targetLanguage: options.targetLanguage,
+                blocks: options.blocks,
+                signal: options.signal,
+              })
+          : translateBlocksOpenAICompatible,
       });
 
       if (documentTranslationRequestIdRef.current !== requestId) {
@@ -1102,7 +1114,9 @@ export function useDocumentTranslation({
         }
       }
 
-      if (!translationModelPreset || !translationModelPreset.apiKey.trim()) {
+      const useMicrosoftFree = settings.translationProvider === "microsoft-free";
+
+      if (!useMicrosoftFree && (!translationModelPreset || !translationModelPreset.apiKey.trim())) {
         onOpenPreferences();
         const message = lRef.current(
           "请先在设置中填写 AI 接口 API Key",
@@ -1179,14 +1193,14 @@ export function useDocumentTranslation({
 
       try {
         const result = await translateBlocksBestEffort({
-          apiKey: translationModelPreset.apiKey.trim(),
-          apiMode: translationModelPreset.apiMode,
-          baseUrl: translationModelPreset.baseUrl,
+          apiKey: translationModelPreset?.apiKey.trim() ?? "",
+          apiMode: translationModelPreset?.apiMode,
+          baseUrl: translationModelPreset?.baseUrl ?? "",
           batchSize: singleBlockMode ? 1 : Math.max(1, settings.translationBatchSize),
           blocks: blocksToTranslate,
           concurrency: singleBlockMode ? 1 : Math.max(1, settings.translationConcurrency),
           existingTranslations: {},
-          model: translationModelPreset.model,
+          model: translationModelPreset?.model ?? "",
           onProgress: async (progress) => {
             if (
               documentTranslationRequestIdRef.current !== requestId ||
@@ -1225,7 +1239,7 @@ export function useDocumentTranslation({
               }
             }
           },
-          maxOutputTokens: translationModelPreset.maxOutputTokens,
+          maxOutputTokens: translationModelPreset?.maxOutputTokens,
           reasoningEffort: getModelRuntimeConfig(settings, "translation").reasoningEffort,
           requestsPerMinute: settings.translationRequestsPerMinute,
           signal: abortController.signal,
@@ -1235,7 +1249,15 @@ export function useDocumentTranslation({
           paperTitle: currentDocument.title || undefined,
           glossary: settings.translationGlossary || undefined,
           styleRules: settings.translationStyleRules || undefined,
-          translateBatch: translateBlocksOpenAICompatible,
+          translateBatch: useMicrosoftFree
+            ? (options) =>
+                translateBlocksMicrosoftFree({
+                  sourceLanguage: options.sourceLanguage,
+                  targetLanguage: options.targetLanguage,
+                  blocks: options.blocks,
+                  signal: options.signal,
+                })
+            : translateBlocksOpenAICompatible,
         });
 
         if (documentTranslationRequestIdRef.current !== requestId) {
@@ -1508,9 +1530,12 @@ export function useDocumentTranslation({
         return;
       }
 
+      const useMicrosoftFree = settings.selectionTranslationProvider === "microsoft-free";
+
       if (
-        !selectionTranslationModelPreset ||
-        !selectionTranslationModelPreset.baseUrl.trim()
+        !useMicrosoftFree &&
+        (!selectionTranslationModelPreset ||
+          !selectionTranslationModelPreset.baseUrl.trim())
       ) {
         setSelectedExcerptTranslation("");
         setSelectedExcerptError(
@@ -1530,7 +1555,7 @@ export function useDocumentTranslation({
         return;
       }
 
-      if (!selectionTranslationModelPreset.apiKey.trim()) {
+      if (!useMicrosoftFree && !selectionTranslationModelPreset?.apiKey.trim()) {
         setSelectedExcerptTranslation("");
         setSelectedExcerptError(
           lRef.current(
@@ -1549,7 +1574,7 @@ export function useDocumentTranslation({
         return;
       }
 
-      if (!selectionTranslationModelPreset.model.trim()) {
+      if (!useMicrosoftFree && !selectionTranslationModelPreset?.model.trim()) {
         setSelectedExcerptTranslation("");
         setSelectedExcerptError(
           lRef.current(
@@ -1608,26 +1633,32 @@ export function useDocumentTranslation({
             );
           }
           const part = (
-            await translateTextOpenAICompatible({
-              baseUrl: selectionTranslationModelPreset.baseUrl,
-              apiKey: selectionTranslationModelPreset.apiKey.trim(),
-              model: selectionTranslationModelPreset.model,
-              apiMode: selectionTranslationModelPreset.apiMode,
-              maxOutputTokens: selectionTranslationModelPreset.maxOutputTokens,
-              temperature: getModelRuntimeConfig(settings, "selectionTranslation")
-                .temperature,
-              reasoningEffort: getModelRuntimeConfig(
-                settings,
-                "selectionTranslation",
-              ).reasoningEffort,
-              sourceLanguage: settings.translationSourceLanguage,
-              targetLanguage: settings.translationTargetLanguage,
-              text: chunks[index],
-              requestsPerMinute: settings.translationRequestsPerMinute,
-              paperTitle: currentDocument?.title || undefined,
-              glossary: settings.translationGlossary || undefined,
-              styleRules: settings.translationStyleRules || undefined,
-            })
+            useMicrosoftFree
+              ? await translateTextMicrosoftFree({
+                  sourceLanguage: settings.translationSourceLanguage,
+                  targetLanguage: settings.translationTargetLanguage,
+                  text: chunks[index],
+                })
+              : await translateTextOpenAICompatible({
+                  baseUrl: selectionTranslationModelPreset!.baseUrl,
+                  apiKey: selectionTranslationModelPreset!.apiKey.trim(),
+                  model: selectionTranslationModelPreset!.model,
+                  apiMode: selectionTranslationModelPreset!.apiMode,
+                  maxOutputTokens: selectionTranslationModelPreset!.maxOutputTokens,
+                  temperature: getModelRuntimeConfig(settings, "selectionTranslation")
+                    .temperature,
+                  reasoningEffort: getModelRuntimeConfig(
+                    settings,
+                    "selectionTranslation",
+                  ).reasoningEffort,
+                  sourceLanguage: settings.translationSourceLanguage,
+                  targetLanguage: settings.translationTargetLanguage,
+                  text: chunks[index],
+                  requestsPerMinute: settings.translationRequestsPerMinute,
+                  paperTitle: currentDocument?.title || undefined,
+                  glossary: settings.translationGlossary || undefined,
+                  styleRules: settings.translationStyleRules || undefined,
+                })
           ).trim();
           if (part) {
             translatedParts.push(part);

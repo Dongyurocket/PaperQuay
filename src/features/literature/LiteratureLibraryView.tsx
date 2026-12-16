@@ -1471,6 +1471,28 @@ function LiteratureLibraryView({
         confirmLabel={categoryActions.categoryNameDialog?.mode === 'rename' ? l('保存', 'Save') : l('创建', 'Create')}
         cancelLabel={l('取消', 'Cancel')}
         busy={dialogBusy}
+        validate={(trimmedValue) => {
+          const dialog = categoryActions.categoryNameDialog;
+          if (!dialog) return null;
+          const targetParentId = dialog.mode === 'create'
+            ? dialog.parentCategory?.id ?? null
+            : dialog.category.parentId ?? null;
+          const excludeId = dialog.mode === 'rename' ? dialog.category.id : null;
+          const normalized = trimmedValue.toLocaleLowerCase();
+          const duplicate = categories.some(
+            (item) =>
+              !item.isSystem
+              && item.id !== excludeId
+              && (item.parentId ?? null) === targetParentId
+              && item.name.trim().toLocaleLowerCase() === normalized,
+          );
+          return duplicate
+            ? l(
+                `同级分类“${trimmedValue}”已存在，请使用其他名称`,
+                `Category "${trimmedValue}" already exists at this level.`,
+              )
+            : null;
+        }}
         onClose={() => {
           if (!dialogBusy) {
             categoryActions.setCategoryNameDialog(null);

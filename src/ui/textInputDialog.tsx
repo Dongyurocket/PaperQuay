@@ -21,6 +21,7 @@ export interface TextInputDialogProps {
   confirmLabel: string;
   cancelLabel: string;
   busy?: boolean;
+  validate?: (trimmedValue: string) => string | null;
   onClose: () => void;
   onSubmit: (value: string) => void;
 }
@@ -37,6 +38,7 @@ export function TextInputDialog({
   confirmLabel,
   cancelLabel,
   busy = false,
+  validate,
   onClose,
   onSubmit,
 }: TextInputDialogProps) {
@@ -53,6 +55,8 @@ export function TextInputDialog({
   }, [initialValue, open]);
 
   const trimmedValue = value.trim();
+  const validationError = trimmedValue && validate ? validate(trimmedValue) : null;
+  const canSubmit = Boolean(trimmedValue) && !validationError && !busy;
 
   return (
     <Dialog
@@ -93,15 +97,24 @@ export function TextInputDialog({
             ref={inputRef}
             value={value}
             placeholder={placeholder}
+            aria-invalid={Boolean(validationError)}
             onChange={(event) => setValue(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' && !isImeComposing(event) && trimmedValue && !busy) {
+              if (event.key === 'Enter' && !isImeComposing(event) && canSubmit) {
                 event.preventDefault();
                 onSubmit(trimmedValue);
               }
             }}
-            className="pq-input h-11 w-full px-3 text-sm placeholder:text-[var(--pq-text-faint)]"
+            className={[
+              'pq-input h-11 w-full px-3 text-sm placeholder:text-[var(--pq-text-faint)]',
+              validationError ? '!border-[var(--pq-error)] focus:!border-[var(--pq-error)]' : '',
+            ].filter(Boolean).join(' ')}
           />
+          {validationError ? (
+            <p role="alert" className="mt-1.5 text-xs font-medium text-[var(--pq-error)]">
+              {validationError}
+            </p>
+          ) : null}
         </label>
 
         <div className="mt-5 flex justify-end gap-2">
@@ -115,8 +128,10 @@ export function TextInputDialog({
           </button>
           <button
             type="button"
-            onClick={() => onSubmit(trimmedValue)}
-            disabled={busy || !trimmedValue}
+            onClick={() => {
+              if (canSubmit) onSubmit(trimmedValue);
+            }}
+            disabled={!canSubmit}
             className="pq-button-primary px-4 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-60"
           >
             {confirmLabel}

@@ -42,6 +42,8 @@ GlobalWorkerOptions.workerSrc = new URL(
 ).toString();
 
 const PDF_VIEWER_MAX_CANVAS_PIXELS = 5_242_880;
+// Reuse the canvas during wheel zoom; redraw at full resolution after input pauses.
+const PDF_WHEEL_ZOOM_DRAWING_DELAY_MS = 60;
 
 // pdfjs-dist 的运行时句柄与官方 .d.ts 存在差异（自定义 saveDocument、
 // annotationEditorMode 对象写法等），只在边界处集中用别名标注。
@@ -347,7 +349,12 @@ export function usePdfDocumentLifecycle({
     let handlePagesInit: (() => void) | null = null;
     let handlePageChanging: ((event: { pageNumber?: number }) => void) | null = null;
     let handleScaleChanging: ((event: { scale?: number }) => void) | null = null;
-    let handlePageRendered: ((event: { error?: unknown }) => void) | null = null;
+    let handlePageRender:
+      | ((event: { source?: { canvas?: HTMLCanvasElement; zoomLayer?: HTMLElement } }) => void)
+      | null = null;
+    let handlePageRendered:
+      | ((event: { error?: unknown; source?: { canvas?: HTMLCanvasElement }; cssTransform?: boolean }) => void)
+      | null = null;
     let handleAnnotationEditorUiManager: ((event: { uiManager?: unknown }) => void) | null = null;
     let handleEditorStatesChanged:
       | ((event: { details?: { hasSelectedEditor?: boolean } }) => void)
@@ -444,8 +451,20 @@ export function usePdfDocumentLifecycle({
           );
         };
 
+        handlePageRender = (event) => {
+          const { canvas, zoomLayer } = event.source ?? {};
+          // PDF.js exposes a new canvas before its incremental drawing finishes.
+          // Keep its existing zoom layer visible until the replacement is ready.
+          if (canvas && zoomLayer && !zoomLayer.contains(canvas)) {
+            canvas.classList.add('pq-pdf-render-pending');
+          }
+        };
+
         handlePageRendered = (event) => {
           if (cancelled) return;
+          if (!event.cssTransform) {
+            event.source?.canvas?.classList.remove('pq-pdf-render-pending');
+          }
           if (event.error) {
             const error = event.error;
             console.error('PDF load failed', { pane: paneRef.current, generation, phase: 'page-render', type: error instanceof Error ? error.name : typeof error });
@@ -478,6 +497,7 @@ export function usePdfDocumentLifecycle({
         eventBus.on('pagesinit', handlePagesInit);
         eventBus.on('pagechanging', handlePageChanging);
         eventBus.on('scalechanging', handleScaleChanging);
+        eventBus.on('pagerender', handlePageRender);
         eventBus.on('pagerendered', handlePageRendered);
 
         const loadingTask = getDocument(documentInit as PdfJsLoose);
@@ -539,6 +559,9 @@ export function usePdfDocumentLifecycle({
       if (eventBus && handleScaleChanging) {
         eventBus.off('scalechanging', handleScaleChanging);
       }
+      if (eventBus && handlePageRender) {
+        eventBus.off('pagerender', handlePageRender);
+      }
       if (eventBus && handlePageRendered) {
         eventBus.off('pagerendered', handlePageRendered);
       }
@@ -591,12 +614,43 @@ export function usePdfDocumentLifecycle({
 
       event.preventDefault();
 
-      if (event.deltaY < 0) {
-        pdfViewerRef.current?.increaseScale?.();
+      if (event.deltaY === 0) {
         return;
       }
 
-      pdfViewerRef.current?.decreaseScale?.();
+      // Let PDF.js preserve the point under the pointer without a scroll animation.
+      const options = {
+        origin: [event.clientX, event.clientY],
+        drawingDelay: PDF_WHEEL_ZOOM_DRAWING_DELAY_MS,
+      };
+      const page = Array.from(
+        viewerRef.current?.querySelectorAll<HTMLDivElement>('.page') ?? [],
+      ).find((element) => {
+        const rect = element.getBoundingClientRect();
+        return event.clientY >= rect.top && event.clientY <= rect.bottom;
+      });
+      const before = page?.getBoundingClientRect();
+      const anchor = before && before.width > 0 && before.height > 0
+        ? {
+            x: (event.clientX - before.left) / before.width,
+            y: (event.clientY - before.top) / before.height,
+          }
+        : null;
+
+      if (event.deltaY < 0) {
+        pdfViewerRef.current?.increaseScale?.(options);
+      } else {
+        pdfViewerRef.current?.decreaseScale?.(options);
+      }
+
+      // Correct for container padding and page rounding using the actual page geometry.
+      // Apply in the same event so no intermediate position is painted or restored later.
+      if (page && anchor) {
+        const after = page.getBoundingClientRect();
+        container.scrollLeft += after.left + anchor.x * after.width - event.clientX;
+        container.scrollTop += after.top + anchor.y * after.height - event.clientY;
+        pdfViewerRef.current?.update?.();
+      }
     };
 
     container.addEventListener('wheel', handleWheel, { passive: false });
@@ -604,7 +658,7 @@ export function usePdfDocumentLifecycle({
     return () => {
       container.removeEventListener('wheel', handleWheel);
     };
-  }, [active, containerRef, documentInit]);
+  }, [active, containerRef, documentInit, viewerRef]);
 
   return {
     annotationEditorReadyRef,

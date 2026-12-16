@@ -23,7 +23,7 @@ import type { ReaderDocumentApi } from './useReaderDocument';
 import type { ReaderNotesApi } from './useReaderNotes';
 
 export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderDocumentApi, notesApi: ReaderNotesApi) {
-  const { annotations, assistantDetached, autoTranslatedSelectionKeyRef, bumpChatFocusSignal, flatBlocks, isActive, lRef, lastCapturedSelectionRef, notes, selectedExcerpt, setActivePdfHighlight, setAnnotations, setAssistantActivePanel, setPdfHighlightSignal, setQaInput, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, settings, translationConfigured } = state;
+  const { annotations, assistantDetached, autoTranslatedSelectionKeyRef, bumpChatFocusSignal, flatBlocks, isActive, lRef, lastCapturedSelectionRef, notes, selectedExcerpt, selectionTranslationConfigured, setActivePdfHighlight, setAnnotations, setAssistantActivePanel, setQaInput, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, settings } = state;
   const { activateBlock, activeBlock, blockById, clearSelection, createSelectionHighlightTarget, handleTranslateSelectedExcerpt, resetSelectedExcerptTranslationState, selectedExcerptTranslation } = documentApi;
   const { handleJumpToNote, handleJumpToNoteAnchor } = notesApi;
 
@@ -187,7 +187,6 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
 
       if (highlightTarget) {
         setActivePdfHighlight(highlightTarget);
-        setPdfHighlightSignal((current) => current + 1);
       }
 
       return;
@@ -198,7 +197,11 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
       : null;
 
     if (targetBlock) {
-      activateBlock(targetBlock, '', { syncPdfHighlight: true });
+      activateBlock(targetBlock, '', {
+        syncPdfHighlight: true,
+        scrollPdfHighlight: false,
+        syncBlockList: false,
+      });
     }
   }, [
     activateBlock,
@@ -207,7 +210,6 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
     selectedExcerpt,
     selectedExcerptTranslation,
     setActivePdfHighlight,
-    setPdfHighlightSignal,
     settings.highlightSelectionTranslation,
   ]);
   useEffect(() => {
@@ -343,7 +345,7 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
     if (
       !selectedExcerpt ||
       selectedExcerpt.origin === 'pdf-block' ||
-      !translationConfigured ||
+      !selectionTranslationConfigured ||
       !settings.enableSelectionTranslation ||
       !settings.autoTranslateSelection
     ) {
@@ -367,9 +369,9 @@ export function useReaderAnnotations(state: ReaderTabState, documentApi: ReaderD
     autoTranslatedSelectionKeyRef,
     handleTranslateSelectedExcerpt,
     selectedExcerpt,
+    selectionTranslationConfigured,
     settings.autoTranslateSelection,
     settings.enableSelectionTranslation,
-    translationConfigured,
   ]);
   useEffect(() => {
     if (!isActive) {

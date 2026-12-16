@@ -114,6 +114,10 @@ const harnessBundle = build({
                   }));
                 }
                 export async function translateTextOpenAICompatible() { return '划词译文'; }
+                export async function translateBlocksMicrosoftFree(options) {
+                  return translateBlocksOpenAICompatible(options);
+                }
+                export async function translateTextMicrosoftFree() { return '划词译文'; }
               `,
             };
           }

@@ -323,6 +323,17 @@ const harnessBundlePromise = build({
             return {
               loader: 'js',
               contents: `
+                export function getMissingMineruCredentialMessage(mineruApiToken, mineruApiBaseUrl) {
+                  const configuredUrl = String(mineruApiBaseUrl ?? '').trim();
+                  if (configuredUrl) {
+                    try {
+                      const { hostname, pathname } = new URL(configuredUrl);
+                      const isCloud = hostname === 'mineru.net' || hostname.endsWith('.mineru.net') || /\\/api\\/v4\\/?$/.test(pathname);
+                      if (!isCloud) return null;
+                    } catch {}
+                  }
+                  return String(mineruApiToken ?? '').trim() ? null : '缺少 MinerU API Token';
+                }
                 export async function runDocumentParseWithFallback(input) {
                   const ctrl = globalThis.__readerHooksTestControl;
                   ctrl.mineruFallbackCalls.push(input.documentKey);

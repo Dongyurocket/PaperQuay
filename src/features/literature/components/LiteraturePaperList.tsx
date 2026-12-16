@@ -9,6 +9,7 @@ import {
   type MouseEvent,
   type PointerEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { BookOpenText, SearchX } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { useWheelScrollDelegate } from '../../../hooks/useWheelScrollDelegate';
@@ -25,7 +26,7 @@ import {
   type VirtualWindow,
 } from '../../../utils/virtualWindow';
 import { resolvePaperListNavigation } from '../paperListKeyboard';
-import type { PaperTitleDisplayMode } from '../titleDisplay';
+import { resolvePaperTitleDisplay, type PaperTitleDisplayMode } from '../titleDisplay';
 import type { SelectionCheckState } from '../paperSelection';
 import { DEFAULT_LIBRARY_FILTERS, type LibraryFilterState } from '../libraryFilters';
 import type { LibraryTagCount } from '../../../types/library';
@@ -76,6 +77,54 @@ function useStableCallback<Args extends unknown[], Result>(
   const callbackRef = useRef(callback);
   callbackRef.current = callback;
   return useCallback((...args: Args) => callbackRef.current(...args), []);
+}
+
+function findPointerDropTarget(
+  clientX: number,
+  clientY: number,
+): { paperId: string; placement: 'before' | 'after' } | null {
+  const element = document.elementFromPoint(clientX, clientY);
+  const row = element?.closest<HTMLElement>('[data-paper-drop-id], [data-paper-row-id]');
+  const paperId = row?.dataset.paperDropId ?? row?.dataset.paperRowId;
+
+  if (!row || !paperId) {
+    return null;
+  }
+
+  const rect = row.getBoundingClientRect();
+  const placement: 'before' | 'after' =
+    clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+
+  return { paperId, placement };
+}
+
+function findCategoryDropTargetInfo(
+  clientX: number,
+  clientY: number,
+): { id: string; name: string | null } | null {
+  const element = document.elementFromPoint(clientX, clientY);
+  const target = element?.closest<HTMLElement>('[data-paperquay-category-drop-id]');
+  const categoryId = target?.dataset.paperquayCategoryDropId;
+
+  if (!target || !categoryId) {
+    return null;
+  }
+
+  const explicitName =
+    target.dataset.categoryDropName
+    ?? target.dataset.paperquayCategoryDropName
+    ?? target.querySelector<HTMLElement>('.truncate')?.textContent?.trim()
+    ?? target.textContent?.trim()
+    ?? null;
+
+  return {
+    id: categoryId,
+    name: explicitName || null,
+  };
+}
+
+function findCategoryDropTarget(clientX: number, clientY: number): string | null {
+  return findCategoryDropTargetInfo(clientX, clientY)?.id ?? null;
 }
 
 interface LiteraturePaperListProps {
@@ -238,12 +287,14 @@ export default function LiteraturePaperList({
   const draggingPaperIdRef = useRef<string | null>(null);
   const sortDragRef = useRef<{
     paperId: string;
+    paperTitle: string;
     startX: number;
     startY: number;
     active: boolean;
   } | null>(null);
   const categoryDragRef = useRef<{
     paperId: string;
+    paperTitle: string;
     pointerId: number;
     startX: number;
     startY: number;
@@ -251,6 +302,13 @@ export default function LiteraturePaperList({
   } | null>(null);
   const [sortDraggingPaperId, setSortDraggingPaperId] = useState<string | null>(null);
   const [categoryDraggingPaperId, setCategoryDraggingPaperId] = useState<string | null>(null);
+  const [dragGhost, setDragGhost] = useState<{
+    paperTitle: string;
+    x: number;
+    y: number;
+    mode: 'sort' | 'category';
+    targetCategoryName: string | null;
+  } | null>(null);
   const [suppressClickPaperId, setSuppressClickPaperId] = useState<string | null>(null);
   const [heatmapRevision, setHeatmapRevision] = useState(0);
   const [showReadingHeatmap, setShowReadingHeatmap] = useState(initialShowReadingHeatmap);
@@ -321,6 +379,8 @@ export default function LiteraturePaperList({
     if (measureFrameRef.current !== null) window.cancelAnimationFrame(measureFrameRef.current);
     if (scrollFrameRef.current !== null) window.cancelAnimationFrame(scrollFrameRef.current);
     if (focusFrameRef.current !== null) window.cancelAnimationFrame(focusFrameRef.current);
+    sortDragRef.current = null;
+    categoryDragRef.current = null;
   }, []);
 
   useEffect(() => {
@@ -484,32 +544,6 @@ export default function LiteraturePaperList({
     };
   }, [showReadingHeatmap]);
 
-  const findPointerDropTarget = (
-    clientX: number,
-    clientY: number,
-  ): { paperId: string; placement: 'before' | 'after' } | null => {
-    const element = document.elementFromPoint(clientX, clientY);
-    const row = element?.closest<HTMLElement>('[data-paper-drop-id], [data-paper-row-id]');
-    const paperId = row?.dataset.paperDropId ?? row?.dataset.paperRowId;
-
-    if (!row || !paperId) {
-      return null;
-    }
-
-    const rect = row.getBoundingClientRect();
-    const placement: 'before' | 'after' =
-      clientY < rect.top + rect.height / 2 ? 'before' : 'after';
-
-    return { paperId, placement };
-  };
-
-  const findCategoryDropTarget = (clientX: number, clientY: number): string | null => {
-    const element = document.elementFromPoint(clientX, clientY);
-    const target = element?.closest<HTMLElement>('[data-paperquay-category-drop-id]');
-
-    return target?.dataset.paperquayCategoryDropId ?? null;
-  };
-
   const updateDraggingPaperId = useCallback((paperId: string | null) => {
     draggingPaperIdRef.current = paperId;
   }, []);
@@ -564,14 +598,30 @@ export default function LiteraturePaperList({
     sortDragRef.current = null;
     setDropIndicator(null);
     setSortDraggingPaperId(null);
+    setDragGhost(null);
     stablePaperPointerDragOverCategory(null);
   }, [stablePaperPointerDragOverCategory]);
 
   const resetCategoryDrag = useCallback(() => {
     categoryDragRef.current = null;
     setCategoryDraggingPaperId(null);
+    setDragGhost(null);
     stablePaperPointerDragOverCategory(null);
   }, [stablePaperPointerDragOverCategory]);
+
+  useEffect(() => {
+    if (!dragGhost) return undefined;
+    const handleCancel = () => {
+      resetSortDrag();
+      resetCategoryDrag();
+    };
+    window.addEventListener('blur', handleCancel);
+    window.addEventListener('pointercancel', handleCancel);
+    return () => {
+      window.removeEventListener('blur', handleCancel);
+      window.removeEventListener('pointercancel', handleCancel);
+    };
+  }, [dragGhost, resetCategoryDrag, resetSortDrag]);
 
   const handleSortPointerDown = useCallback((event: PointerEvent<HTMLElement>, paper: LiteraturePaper) => {
     if (!manualSortingEnabled || event.button !== 0) {
@@ -583,11 +633,12 @@ export default function LiteraturePaperList({
     event.currentTarget.setPointerCapture(event.pointerId);
     sortDragRef.current = {
       paperId: paper.id,
+      paperTitle: resolvePaperTitleDisplay(paper, titleDisplayMode).primary || paper.title,
       startX: event.clientX,
       startY: event.clientY,
       active: false,
     };
-  }, [manualSortingEnabled]);
+  }, [manualSortingEnabled, titleDisplayMode]);
 
   const handleSortPointerMove = useCallback((event: PointerEvent<HTMLElement>) => {
     const dragState = sortDragRef.current;
@@ -608,11 +659,18 @@ export default function LiteraturePaperList({
     dragState.active = true;
     setSortDraggingPaperId(dragState.paperId);
 
-    const categoryId = findCategoryDropTarget(event.clientX, event.clientY);
+    const categoryTarget = findCategoryDropTargetInfo(event.clientX, event.clientY);
+    setDragGhost({
+      paperTitle: dragState.paperTitle,
+      x: event.clientX,
+      y: event.clientY,
+      mode: categoryTarget ? 'category' : 'sort',
+      targetCategoryName: categoryTarget?.name ?? null,
+    });
 
-    if (categoryId) {
+    if (categoryTarget) {
       setDropIndicator(null);
-      stablePaperPointerDragOverCategory(categoryId);
+      stablePaperPointerDragOverCategory(categoryTarget.id);
       return;
     }
 
@@ -665,12 +723,13 @@ export default function LiteraturePaperList({
     event.currentTarget.setPointerCapture(event.pointerId);
     categoryDragRef.current = {
       paperId: paper.id,
+      paperTitle: resolvePaperTitleDisplay(paper, titleDisplayMode).primary || paper.title,
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       active: false,
     };
-  }, []);
+  }, [titleDisplayMode]);
 
   const handleCategoryPointerMove = useCallback((event: PointerEvent<HTMLDivElement>) => {
     const dragState = categoryDragRef.current;
@@ -691,7 +750,15 @@ export default function LiteraturePaperList({
     event.preventDefault();
     dragState.active = true;
     setCategoryDraggingPaperId(dragState.paperId);
-    stablePaperPointerDragOverCategory(findCategoryDropTarget(event.clientX, event.clientY));
+    const categoryTarget = findCategoryDropTargetInfo(event.clientX, event.clientY);
+    stablePaperPointerDragOverCategory(categoryTarget?.id ?? null);
+    setDragGhost({
+      paperTitle: dragState.paperTitle,
+      x: event.clientX,
+      y: event.clientY,
+      mode: 'category',
+      targetCategoryName: categoryTarget?.name ?? null,
+    });
   }, [stablePaperPointerDragOverCategory]);
 
   const handleCategoryPointerUp = useCallback((event: PointerEvent<HTMLDivElement>) => {
@@ -969,6 +1036,32 @@ export default function LiteraturePaperList({
           </>
         )}
       </div>
+      {dragGhost && typeof document !== 'undefined'
+        ? createPortal(
+          <div
+            role="presentation"
+            aria-hidden="true"
+            data-paper-drag-ghost="true"
+            className="pointer-events-none fixed z-50 max-w-[280px] rounded-[var(--pq-radius-md)] border border-[var(--pq-accent)] bg-[var(--pq-surface-1)] px-3 py-2 text-[var(--pq-text)] shadow-[var(--pq-shadow-dialog)]"
+            style={{
+              left: Math.min(dragGhost.x + 14, Math.max(12, window.innerWidth - 292)),
+              top: Math.min(dragGhost.y + 14, Math.max(12, window.innerHeight - 72)),
+            }}
+          >
+            <div className="truncate text-xs font-semibold text-[var(--pq-text)]">
+              {dragGhost.paperTitle}
+            </div>
+            <div className="mt-0.5 truncate text-[11px] text-[var(--pq-text-muted)]">
+              {dragGhost.targetCategoryName
+                ? l(`添加到分类：${dragGhost.targetCategoryName}`, `Add to: ${dragGhost.targetCategoryName}`)
+                : dragGhost.mode === 'sort'
+                  ? l('调整排序', 'Reorder')
+                  : l('拖放到分类', 'Drop on category')}
+            </div>
+          </div>,
+          document.body,
+        )
+        : null}
     </section>
   );
 }

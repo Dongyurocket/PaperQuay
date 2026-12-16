@@ -954,6 +954,7 @@ export function useReaderDocument(state: ReaderTabState) {
         nextStatus: string,
         options?: {
           syncPdfHighlight?: boolean;
+          scrollPdfHighlight?: boolean;
           syncBlockList?: boolean;
         },
       ) => {
@@ -964,7 +965,7 @@ export function useReaderDocument(state: ReaderTabState) {
         setHoveredBlockId(block.blockId);
         setActivePdfHighlight(nextPdfHighlight);
 
-        if (nextPdfHighlight) {
+        if (nextPdfHighlight && options?.scrollPdfHighlight !== false) {
           setPdfHighlightSignal((current) => current + 1);
         }
 
@@ -1666,7 +1667,7 @@ export function useReaderDocument(state: ReaderTabState) {
       }
 
       const providerLabel = PARSE_ENGINE_LABEL;
-      const missingCredential = getMissingMineruCredentialMessage(mineruApiToken);
+      const missingCredential = getMissingMineruCredentialMessage(mineruApiToken, settings.mineruApiBaseUrl);
 
       if (missingCredential) {
         onOpenPreferences();

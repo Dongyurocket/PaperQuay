@@ -1,5 +1,7 @@
 import { invoke } from '../platform/electron/core';
 import type {
+  MicrosoftFreeTranslateOptions,
+  MicrosoftFreeTranslateTextOptions,
   OpenAICompatibleTranslateOptions,
   OpenAICompatibleTranslateTextOptions,
   TranslationBlockOutput,
@@ -62,5 +64,51 @@ export async function translateTextOpenAICompatible(
     });
   } catch (error) {
     throw new Error(toErrorMessage(error, "调用 OpenAI 兼容划词翻译接口失败"));
+  }
+}
+
+export async function translateBlocksMicrosoftFree(
+  options: MicrosoftFreeTranslateOptions & { signal?: AbortSignal },
+): Promise<TranslationBlockOutput[]> {
+  const { signal, ...forwardedOptions } = options;
+  const requestId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `ms-translate-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const cancelActiveRequest = () => {
+    void invoke('translate_cancel', { requestId }).catch(() => undefined);
+  };
+
+  if (signal?.aborted) {
+    throw new DOMException('Translation request was cancelled.', 'AbortError');
+  }
+  signal?.addEventListener('abort', cancelActiveRequest, { once: true });
+
+  try {
+    return await invoke<TranslationBlockOutput[]>(
+      'translate_blocks_microsoft_free',
+      {
+        options: { ...forwardedOptions, requestId },
+      },
+    );
+  } catch (error) {
+    if (signal?.aborted) {
+      throw new DOMException('Translation request was cancelled.', 'AbortError');
+    }
+    throw new Error(toErrorMessage(error, '调用微软免费翻译接口失败'));
+  } finally {
+    signal?.removeEventListener('abort', cancelActiveRequest);
+  }
+}
+
+export async function translateTextMicrosoftFree(
+  options: MicrosoftFreeTranslateTextOptions,
+): Promise<string> {
+  try {
+    return await invoke<string>('translate_text_microsoft_free', {
+      options,
+    });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '调用微软免费翻译接口失败'));
   }
 }

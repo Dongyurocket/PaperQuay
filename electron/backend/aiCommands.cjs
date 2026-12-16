@@ -1,5 +1,9 @@
 const { runAdaptiveQaLoop } = require('./qaAgenticLoop.cjs');
 const { stripUnclosedThinkTags } = require('../../src/shared/blockReparseSanitizer.cjs');
+const {
+  translateBlocksMicrosoftFree,
+  translateTextMicrosoftFree,
+} = require('./microsoftTranslate.cjs');
 const crypto = require('node:crypto');
 const {
   QA_STREAM_EVENT,
@@ -595,17 +599,53 @@ function createAiCommands(context) {
     return isExcludedRagChunk(request, excludedRagKeys()) ? empty : result;
   }
 
+function isQwenMtModel(model) {
+  return /^qwen-mt(?:-|$)/i.test(String(model ?? '').trim());
+}
+
+function normalizeQwenMtLanguage(language, fallback) {
+  const value = String(language ?? '').trim();
+  if (!value) return fallback;
+  if (/^simplified chinese$/i.test(value)) return 'Chinese';
+  return value;
+}
+
+function buildQwenMtRequest(options, text) {
+  return {
+    options: {
+      ...options,
+      apiMode: 'chat_completions',
+      temperature: undefined,
+      reasoningEffort: undefined,
+    },
+    messages: [{ role: 'user', content: text }],
+    translationOptions: {
+      source_lang: normalizeQwenMtLanguage(options.sourceLanguage, 'auto'),
+      target_lang: normalizeQwenMtLanguage(options.targetLanguage, 'Chinese'),
+    },
+  };
+}
+
   const commands = {
     async test_openai_compatible_chat({ options }) {
       const startedAt = Date.now();
+      const qwenMt = isQwenMtModel(options.model);
       let data;
 
       try {
-        data = await openAiChat(
-          options,
-          [{ role: 'user', content: 'Reply with OK.' }],
-          { timeoutMs: TEST_MODEL_TIMEOUT_MS },
-        );
+        if (qwenMt) {
+          const request = buildQwenMtRequest(options, 'Hello.');
+          data = await openAiChat(request.options, request.messages, {
+            timeoutMs: TEST_MODEL_TIMEOUT_MS,
+            translationOptions: request.translationOptions,
+          });
+        } else {
+          data = await openAiChat(
+            options,
+            [{ role: 'user', content: 'Reply with OK.' }],
+            { timeoutMs: TEST_MODEL_TIMEOUT_MS },
+          );
+        }
       } catch (error) {
         if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
           throw new Error('模型测试超时：20 秒内没有收到响应。');
@@ -616,7 +656,7 @@ function createAiCommands(context) {
 
       return {
         ok: true,
-        endpoint: completionEndpoint(options),
+        endpoint: completionEndpoint(qwenMt ? { ...options, apiMode: 'chat_completions' } : options),
         model: options.model,
         responseModel: data.model,
         latencyMs: Date.now() - startedAt,
@@ -647,17 +687,27 @@ function createAiCommands(context) {
       const rateLimitKey = `${cleanString(options.baseUrl)}::${cleanString(options.model)}`;
       try {
         await waitForTranslationRateLimit(rateLimitKey, options.requestsPerMinute, signal);
-        const systemPrompt = options.translationKind === 'title'
-          ? buildTitleTranslationPrompt(options)
-          : buildAcademicTranslationPrompt(options);
-        const data = await openAiChat(options, [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: options.text },
-        ], {
-          temperature: options.temperature,
-          timeoutMs: TRANSLATION_REQUEST_TIMEOUT_MS,
-          ...(signal ? { signal } : {}),
-        });
+        let data;
+        if (isQwenMtModel(options.model)) {
+          const request = buildQwenMtRequest(options, options.text);
+          data = await openAiChat(request.options, request.messages, {
+            timeoutMs: TRANSLATION_REQUEST_TIMEOUT_MS,
+            translationOptions: request.translationOptions,
+            ...(signal ? { signal } : {}),
+          });
+        } else {
+          const systemPrompt = options.translationKind === 'title'
+            ? buildTitleTranslationPrompt(options)
+            : buildAcademicTranslationPrompt(options);
+          data = await openAiChat(options, [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: options.text },
+          ], {
+            temperature: options.temperature,
+            timeoutMs: TRANSLATION_REQUEST_TIMEOUT_MS,
+            ...(signal ? { signal } : {}),
+          });
+        }
         return cleanTranslationText(pickChatText(data));
       } catch (error) {
         if (signal?.aborted || isTranslationCancelError(error)) {
@@ -699,6 +749,34 @@ function createAiCommands(context) {
       const results = new Map();
 
       try {
+        if (isQwenMtModel(options.model)) {
+          for (const block of blocks) {
+            if (controller.signal.aborted) break;
+            await waitForTranslationRateLimit(rateLimitKey, options.requestsPerMinute, controller.signal);
+            const request = buildQwenMtRequest(options, block.text);
+            const data = await chatWithTranslationDeadline({
+              options: request.options,
+              messages: request.messages,
+              extra: { translationOptions: request.translationOptions },
+              signal: controller.signal,
+              timeoutMs: requestTimeoutMs,
+            });
+            const translatedText = cleanTranslationText(pickChatText(data));
+            if (translatedText.trim()) {
+              results.set(block.blockId, translatedText);
+            }
+          }
+
+          if (controller.signal.aborted) {
+            throw createTranslationCancelledError();
+          }
+
+          return blocks.map((block) => ({
+            blockId: block.blockId,
+            translatedText: results.get(block.blockId) ?? '',
+          }));
+        }
+
         for (const chunk of chunkTranslationBlocks(blocks)) {
           if (controller.signal.aborted) break;
 
@@ -797,6 +875,85 @@ function createAiCommands(context) {
         }));
       } catch (error) {
         if (controller.signal.aborted || isTranslationCancelError(error)) {
+          throw createTranslationCancelledError();
+        }
+        throw error;
+      } finally {
+        if (typeof sender?.removeListener === 'function') {
+          sender.removeListener('destroyed', onSenderDestroyed);
+        }
+        if (activeTranslationControllers.get(requestId) === controller) {
+          activeTranslationControllers.delete(requestId);
+        }
+      }
+    },
+
+    async translate_text_microsoft_free({ options }, event) {
+      const requestId = cleanString(options?.requestId);
+      const sender = event?.sender;
+      const controller = new AbortController();
+      const onSenderDestroyed = () => controller.abort();
+      if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+        controller.abort();
+      } else if (typeof sender?.once === 'function') {
+        sender.once('destroyed', onSenderDestroyed);
+      }
+      if (requestId) {
+        activeTranslationControllers.set(requestId, controller);
+      }
+      const signal = options?.signal
+        ? AbortSignal.any([controller.signal, options.signal])
+        : controller.signal;
+
+      try {
+        return await translateTextMicrosoftFree({
+          text: options?.text ?? '',
+          sourceLanguage: options?.sourceLanguage ?? 'auto',
+          targetLanguage: options?.targetLanguage ?? 'Chinese',
+          signal,
+        });
+      } catch (error) {
+        if (signal?.aborted || isTranslationCancelError(error)) {
+          throw createTranslationCancelledError();
+        }
+        throw error;
+      } finally {
+        if (typeof sender?.removeListener === 'function') {
+          sender.removeListener('destroyed', onSenderDestroyed);
+        }
+        if (requestId && activeTranslationControllers.get(requestId) === controller) {
+          activeTranslationControllers.delete(requestId);
+        }
+      }
+    },
+
+    async translate_blocks_microsoft_free({ options }, event) {
+      const blocks = Array.isArray(options?.blocks) ? options.blocks : [];
+      if (blocks.length === 0) return [];
+
+      const requestId = cleanString(options?.requestId) || crypto.randomUUID();
+      const sender = event?.sender;
+      const controller = new AbortController();
+      const onSenderDestroyed = () => controller.abort();
+      if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+        controller.abort();
+      } else if (typeof sender?.once === 'function') {
+        sender.once('destroyed', onSenderDestroyed);
+      }
+      activeTranslationControllers.set(requestId, controller);
+      const signal = options?.signal
+        ? AbortSignal.any([controller.signal, options.signal])
+        : controller.signal;
+
+      try {
+        return await translateBlocksMicrosoftFree({
+          blocks,
+          sourceLanguage: options?.sourceLanguage ?? 'auto',
+          targetLanguage: options?.targetLanguage ?? 'Chinese',
+          signal,
+        });
+      } catch (error) {
+        if (signal?.aborted || isTranslationCancelError(error)) {
           throw createTranslationCancelledError();
         }
         throw error;

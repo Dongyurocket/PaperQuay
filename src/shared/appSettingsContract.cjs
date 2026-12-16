@@ -71,6 +71,8 @@ const SETTING_KEYS = Object.freeze([
   'summarySourceMode',
   'summaryOutputLanguage',
   'qaSourceMode',
+  'translationProvider',
+  'selectionTranslationProvider',
   'translationSourceLanguage',
   'translationTargetLanguage',
   'translationDisplayMode',

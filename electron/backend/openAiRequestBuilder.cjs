@@ -182,6 +182,7 @@ function buildChatRequestBody(options, messages, extra = {}) {
   const body = applyCommonGenerationOptions({
     model: options.model,
     messages: messagesToChatCompletionsMessages(messages),
+    ...(extra.translationOptions ? { translation_options: extra.translationOptions } : {}),
     stream: extra.stream,
     response_format: extra.responseFormat,
     tools: extra.tools,

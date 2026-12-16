@@ -1814,6 +1814,26 @@ export function buildRenderableBlocks(
   });
 }
 
+export function mineruApiRequiresToken(apiBaseUrl?: string | null): boolean {
+  const configuredUrl = (apiBaseUrl ?? '').trim();
+
+  if (!configuredUrl) {
+    return true;
+  }
+
+  try {
+    const { hostname, pathname } = new URL(configuredUrl);
+    const normalizedHost = hostname.toLowerCase();
+    return (
+      normalizedHost === 'mineru.net' ||
+      normalizedHost.endsWith('.mineru.net') ||
+      /\/api\/v4\/?$/.test(pathname)
+    );
+  } catch {
+    return true;
+  }
+}
+
 export function parseMineruTokens(raw: unknown): string[] {
   if (Array.isArray(raw)) {
     return raw

@@ -208,7 +208,7 @@ function libraryOrderClause(request = {}) {
     case 'updatedAt':
       return `ORDER BY p.updated_at ${direction}, p.id ASC`;
     case 'lastReadAt':
-      return `ORDER BY COALESCE(p.last_read_at, 0) ${direction}, p.id ASC`;
+      return `ORDER BY (p.last_read_at IS NULL) ASC, COALESCE(p.last_read_at, 0) ${direction}, p.id ASC`;
     case 'importedAt':
       return `ORDER BY p.imported_at ${direction}, p.id ASC`;
     default:
