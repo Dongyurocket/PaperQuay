@@ -4,6 +4,38 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.11] - 2026-12-16
+
+本版本完成 **v0.6.10 全面审查 6 批次 / 30 项整改（5 P0 / 21 P1 / 4 P2）**，系统性加固安全边界、备份恢复、MCP 打包与存储并发、笔记与 Vault 完整性、AI/RAG/KaTeX、前端生命周期与渲染性能、Electron Fuses、依赖漏洞与 CI/Release 供应链。
+
+### 安全与备份
+
+- **Zotero 与 `pathPolicy` 边界加固（`pathPolicy.cjs`、`zoteroCommands.cjs`、`zoteroLocal.cjs`、`fileCommands.cjs`）**：将 `PaperQuay-secrets.key` 纳入受保护文件；Zotero 改为仅授予单文件只读 PDF 权限并校验授权目录，拦截 UNC/ADS、渲染层可写目录伪造 `zotero.sqlite` 及裸绝对路径附件，限制关联文件笔记白名单扩展名与 2 MB 上限。
+- **主进程上下文与外部服务防注入/防 SSRF（`qaAgenticLoop.cjs`、`qaRetrievalToolbox.cjs`、`retainPdfIntegration.cjs`、`mineruCommands.cjs`）**：`qaAgenticLoop` 对渲染入参实施白名单过滤并隔离 `trustedContext`；RetainPDF 增加 `jobId` 强校验、哈希文件令牌、唯一 `.part` 与下载/JSON 上限；MinerU 移除 `169.254.0.0/16` 私网放行并对上传/下载跳转实施逐跳校验。
+- **备份密钥重加密与一致性回滚（`appSettingsContract.cjs`、`backupImport.cjs`、`backupCommands.cjs`、`main.cjs`、`libraryCommands.cjs`、`secretStorage.cjs`）**：恢复后立即将明文密钥重加密为 `enc:v2:` 并提供读取侧兜底迁移；重启前等待 `shutdownBackend` 与释放单实例锁，`moveDirectory` 仅在 `EXDEV` 使用原子拷贝并配合 `.paperquay-pre-import.json` 完整回滚；`library_delete_paper` 改为先删库后删文件；密钥文件使用 `wx` 互斥创建且损坏时 fail-closed。
+- **Electron Fuses 与高危 IPC Schema 棘轮（`package.json`、`afterPack.cjs`、`ipcCommandRegistry.cjs`、`tests/ipcCommandRegistry.test.ts`）**：启用 6 项受控 Electron Fuses（禁用 `NODE_OPTIONS` 与 `--inspect`、启用 Cookie 加密与 ASAR 完整性校验，保持 `runAsNode: true` 兼容安装版 MCP）并在 `afterPack` 异步/同步双兼容强制校验；为全部高危边界 IPC 补齐运行时 Schema 并建立覆盖率棘轮（≥70 条）。
+
+### 修复与可靠性
+
+- **安装版 MCP 零污染与开发态共享 CJS（`bundleMcpConfig.cjs`、`secretStorage.cjs`、`mcpBundleManifest.cjs`、`vite.sharedCjs.ts`）**：MCP bundle 外部化 `electron` 且 `getSafeStorage` 跳过 `ELECTRON_RUN_AS_NODE=1`，消除读取旧 `enc:v1:` 密文时的 `stdout` 污染与子进程拉起；`vite.sharedCjs.ts` 升级为 TypeScript AST 转换顶层 `require()` 并 fail-fast。
+- **笔记编辑器、Vault 同步与外部变更桥接（`draftRestore.ts`、`NoteEditor.tsx`、`noteVault.cjs`、`markdownToTiptap.cjs`、`noteStore.cjs`、`useExternalNoteSyncBridge.ts`、`NotesWorkspace.tsx`）**：修复草稿恢复后正文与摘录锚点静默丢失；Vault 缺失 manifest 基线时保护较新 DB 并于 `NOTE_CONFLICT` 转冲突副本；补齐 GFM 表格序列化、`noteAnchorBlock` 往返还原、Stage 1/MCP 结构化锚点守卫、单文件容错、非法 `pageKind` 降级与 Stage 1 `id:` 立即回写；正文变更重建链接与内联标签，新增顶层外部同步桥接并修复列表拖拽 MIME 判断。
+- **AI/RAG、块修复、SSE 与 KaTeX（`qaSynthesisMapReduce.cjs`、`useBlockReparseOverrides.ts`、`BlockViewer.tsx`、`pdfBlockCrop.ts`、`sseStreamParser.cjs`、`katexConfig.ts`、`retrieval.cjs`、`indexing.cjs`、`ragMembership.cjs`、`ragStagedRebuild.ts`、`aiCommands.cjs`）**：修复多篇 `/synthesize` Map-Reduce 引文 ID 归一化（`cite:N` → `SN`）、去重提示词与空记录熔断；AI 批量修复解耦 `storageScope`、按 `parsePath` 串行落盘并支持切文取消；SSE 增量/终态去重且思考流仅消费 `.delta`；`katexConfig` 改为线性括号映射消除 ReDoS；RAG 显式空 `documentKeys: []` 严格返回 0 命中，补齐窗关 `destroyed` 中止与移出重建清理。
+- **前端生命周期与竞态防护（`useReaderLibraryPreview.ts`、`documentTranslationManager.ts`、`useDocumentTranslation.ts`、`backgroundTasks.ts`、`taskCenter.tsx`、`useReaderDocument.ts`、`useQaStreaming.ts`、`useReaderQaStore.ts`）**：无概览模型切回文库不再误弹设置页；全文翻译托管至模块级管理器，支持在 `TaskCenter` 跨页取消及 `beforeunload` 全部中止；补齐文档打开代次守卫与 `updateExistingTabField` 防止已关流式 QA 标签复活僵尸分片。
+
+### 性能、并发与工程供应链
+
+- **图谱存储迁入 SQLite 与互近邻/Zotero 加速（`graphRelationStore.cjs`、`libraryDatabaseStore.cjs`、`retrieval.cjs`、`qaRetrievalToolbox.cjs`、`zoteroLocal.cjs`、`mcp/domains/*`）**：自定义图谱关系迁入 SQLite `graph_custom_relations`（`LIBRARY_SCHEMA_VERSION = 2` + `BEGIN IMMEDIATE` + 乐观锁）；互近邻新增跨连接缓存、上三角有界计算、桥接矩阵复用、`paper_references` SQL 预筛与桌面侧栏 QA Worker 卸载；Zotero 升级 500 条分批水合、SQL 搜索下推与多集合单快照。
+- **阅读器与图谱渲染热路径解耦（`useReaderQaBridgeStore.ts`、`useReaderQa.ts`、`DocumentReaderTab.tsx`、`blockViewerContent.tsx`、`usePdfBlockOverlay.tsx`、`GraphHoverTooltip.tsx`、`GraphSidebar.tsx`、`KnowledgeGraphWorkspace.tsx`）**：通过选择性 QA Bridge Store、memo 化列表项与 rAF 悬停层消除高频打字与 200+ 节点图谱悬停卡顿，并隔离非激活工作区 `Escape` 事件。
+- **依赖安全升级与 CI/Release 卫生（`package.json`、`package-lock.json`、`updateCommands.cjs`、`build.cjs`、`.github/workflows/*`、`tsconfig.scripts.json`、`installerSmoke.mjs`、`axeAudit.test.mjs`、`packagingDependencies.cjs`）**：升级 `electron@42.11.18`、`adm-zip@0.6.1`、`@tiptap/*@3.35.2`、`prosemirror-view@1.44.4`、`electron-updater@6.8.12`、`builder-util-runtime@9.7.0`、`vite@8.4.4`、`postcss@8.5.35`、`electron-builder@26.18.1` 并接入 `npm audit --omit=dev --audit-level=high` CI 门禁；修复 `updateCommands` 仅用 `isUpdateAvailable` 判可下载；`build.cjs` 在 CI 下跳过默认 `npmmirror`；`release.yml` 调整为 `verify → create-release → build-electron → publish-release` 并新增版本一致性与防静默覆盖检查；补齐 `tsconfig.scripts.json`、`js-yaml` 登记、动态 `TOOLS.length`、`.tmp-audit/` 默认审计输出及 3 个 Reader Action Hook 单测。
+
+### 验证
+
+- `npm run lint`（`--max-warnings 0`）：0 错误 / 0 警告。
+- `npm run build`（`preload:bundle` + 7 套 tsconfig 含 100% `checkJs` 与 `tsconfig.scripts.json` + `vite@8.4.4`）：通过。
+- `npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（8 pass / 0 warn / 0 fail；44 工具与 `v0.6.11` 文档一致）与 `npm audit --omit=dev --audit-level=high`（0 高危/严重漏洞）：通过。
+- `npm test`：2,466 项（2,454 通过、0 失败、12 项 opt-in 跳过）。
+- `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`（Electron `42.11.18`）：16 个明暗视图全部 0 违规通过；Windows `win-unpacked` 打包与隔离目录实测（6 项 Fuse、`NODE_OPTIONS` 阻断、MCP `enc:v1:` 兼容）通过。
+
 ## [0.6.10] - 2026-12-15
 
 本版本修复 **问答 Markdown 嵌套列表公式渲染报红（`remark-math` 节点 `data.hChildren` 未同步 + 列表内缩进 `$$...$$` 块级公式降级）**，并全面升级 **侧边栏科研模式易用性与提问引导（零输入一键直跑、动态占位符与示例骨架、检索友好的默认任务句及全宽度发现入口）**。
