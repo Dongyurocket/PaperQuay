@@ -35,11 +35,57 @@ export interface GraphEventHandlers {
 export interface AttachGraphEventsOptions {
   container: HTMLDivElement;
   handlersRef: { current: GraphEventHandlers };
+  workspaceActiveRef?: { current: boolean };
+}
+
+export function getGraphHoverElementId(payload: GraphHoverPayload | null): string | null {
+  if (!payload) return null;
+  if (payload.kind === 'node') return payload.node ? `node:${payload.node.id}` : null;
+  if (payload.kind === 'edge') return payload.edge ? `edge:${payload.edge.id}` : null;
+  return null;
+}
+
+/**
+ * Updates Cytoscape `.faded`/`.focused` hover classes only when the hovered
+ * element ID actually transitions (mouseover/mouseout), avoiding full-graph
+ * style thrashing on every mousemove pixel.
+ */
+export function syncGraphHoverHighlight(
+  cy: Core | null,
+  payload: GraphHoverPayload | null,
+  hoveredElementIdRef: { current: string | null },
+): boolean {
+  const nextHoverId = getGraphHoverElementId(payload);
+  if (hoveredElementIdRef.current === nextHoverId) {
+    return false;
+  }
+  hoveredElementIdRef.current = nextHoverId;
+
+  if (!cy || cy.$(':selected').length > 0) {
+    return false;
+  }
+
+  if (!payload) {
+    cy.elements().removeClass('faded focused');
+    return true;
+  }
+
+  if (payload.kind === 'node' && payload.node) {
+    const target = cy.$id(payload.node.id);
+    if (target.empty()) return false;
+    cy.elements().addClass('faded');
+    target.removeClass('faded').addClass('focused');
+    target.neighborhood().removeClass('faded').addClass('focused');
+    return true;
+  }
+
+  cy.elements().removeClass('faded focused');
+  return true;
 }
 
 export function attachGraphEvents(
   cy: Core,
-  { container, handlersRef }: AttachGraphEventsOptions,
+  { container, handlersRef, workspaceActiveRef }: AttachGraphEventsOptions,
 ): () => void {
   const setCursor = (value: string) => {
     container.style.setProperty('cursor', value);
@@ -128,6 +174,7 @@ export function attachGraphEvents(
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Escape') {
+      if (workspaceActiveRef && !workspaceActiveRef.current) return;
       handlersRef.current.onEscape();
     }
   };

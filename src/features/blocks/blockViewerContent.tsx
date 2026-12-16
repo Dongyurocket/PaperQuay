@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import {
   memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -1244,6 +1245,31 @@ function BlockItemComponent({
   } = renderable;
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const clickTimerRef = useRef<number | null>(null);
+  const onTogglePdfCropRef = useRef(onTogglePdfCrop);
+  onTogglePdfCropRef.current = onTogglePdfCrop;
+  const handleBlockElementRef = useCallback(
+    (element: HTMLDivElement | null) => {
+      registerRef(block.blockId, element);
+    },
+    [block.blockId, registerRef],
+  );
+  const handleTogglePdfCropStable = useCallback(() => {
+    onTogglePdfCropRef.current?.();
+  }, []);
+  const cropFigure = useMemo(
+    () => ({ paperId, workspaceId }),
+    [paperId, workspaceId],
+  );
+  const imageFigure = useMemo(
+    () => ({
+      paperId,
+      workspaceId,
+      pageIndex: block.pageIndex,
+      blockId: block.blockId,
+      bbox: block.bbox,
+    }),
+    [block.bbox, block.blockId, block.pageIndex, paperId, workspaceId],
+  );
   const hasTranslation = Boolean(translatedText?.trim());
   const showTranslatedOnly = hasTranslation && translationDisplayMode === 'translated';
   const showBilingual = hasTranslation && translationDisplayMode === 'bilingual';
@@ -1346,7 +1372,7 @@ function BlockItemComponent({
 
   return (
     <div
-      ref={(element) => registerRef(block.blockId, element)}
+      ref={handleBlockElementRef}
       data-block-id={block.blockId}
       data-continuation-of={block.continuationOfBlockId}
       onPointerDown={(event) => {
@@ -1568,11 +1594,11 @@ function BlockItemComponent({
 
       {showPdfCrop && pdfSource && isValidBBox(block.bbox) ? (
         <BlockPdfCropViewer
-          figure={{ paperId, workspaceId }}
+          figure={cropFigure}
           source={pdfSource}
           block={block}
           scale={scale}
-          onClose={onTogglePdfCrop}
+          onClose={onTogglePdfCrop ? handleTogglePdfCropStable : undefined}
         />
       ) : overrideMarkdown ? (
         <>
@@ -1615,7 +1641,7 @@ function BlockItemComponent({
 
           {block.type === 'image' ? (
             <ImageContent
-              figure={{ paperId, workspaceId, pageIndex: block.pageIndex, blockId: block.blockId, bbox: block.bbox }}
+              figure={imageFigure}
               assetPath={assetPath}
               assetCacheDir={assetCacheDir}
               assetReference={assetReference}
@@ -1652,7 +1678,7 @@ function BlockItemComponent({
                   scale={scale}
                   block={block}
                   pdfSource={pdfSource}
-                  onToggleCrop={onTogglePdfCrop}
+                  onToggleCrop={onTogglePdfCrop ? handleTogglePdfCropStable : undefined}
                   onOpenReparse={onOpenReparse}
                 />
               ) : block.type === 'algorithm' && algorithmData && !showTranslatedOnly ? (

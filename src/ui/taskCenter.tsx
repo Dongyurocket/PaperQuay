@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Loader2, TriangleAlert } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, TriangleAlert, X } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { useLocaleText } from '../i18n/uiLanguage';
 import {
@@ -9,6 +9,7 @@ import {
   type BackgroundTask,
 } from '../services/backgroundTasks';
 import { bindRetainPdfBackgroundTasks } from '../services/retainPdf';
+import { Button } from './button';
 import { toast } from './toast';
 import { buildTaskCenterEntries } from './taskCenterEntries';
 
@@ -161,6 +162,19 @@ export function TaskCenter() {
                     <span className="shrink-0 text-[11px] leading-4 text-[var(--pq-text-faint)]">
                       {l('索引中', 'Indexing')}
                     </span>
+                  ) : null}
+                  {task.status === 'running' && task.onCancel ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={task.onCancel}
+                      className="inline-flex shrink-0 items-center gap-1 px-1.5 text-[11px] font-medium text-[var(--pq-text-muted)] hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)]"
+                      aria-label={l(`取消${task.kindLabel}：${task.detail}`, `Cancel ${task.kindLabel}: ${task.detail}`)}
+                      title={l('取消任务', 'Cancel task')}
+                    >
+                      <X className="h-3 w-3 shrink-0" strokeWidth={1.9} />
+                      <span>{l('取消', 'Cancel')}</span>
+                    </Button>
                   ) : null}
                 </div>
                 {task.status === 'running' ? (

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import test from 'node:test';
+import { build } from 'esbuild';
+import { JSDOM } from 'jsdom';
 
 import {
   DEFAULT_AI_REPAIR_CONCURRENCY,
@@ -15,6 +18,8 @@ import {
   type AiRepairBatchTarget,
   type AiRepairSuccessEntry,
 } from '../src/features/blocks/aiRepairBatchRunner.ts';
+import type { BlockReparseOverrideApi } from '../src/services/blockReparseOverrides.ts';
+import type { PositionedMineruBlock } from '../src/types/reader.ts';
 
 interface TestBlock extends AiRepairBatchTarget {
   label?: string;
@@ -716,4 +721,612 @@ test('fatal error aborts in-flight peers cleanly without misreporting user cance
   );
   // b4 was never dispatched.
   assert.equal(started.includes('p0-b4'), false);
+});
+
+type StubGetDocument = (init: unknown) => {
+  promise: Promise<unknown>;
+  destroy?: () => Promise<void>;
+};
+
+let pdfCropBundleCounter = 0;
+
+async function loadPdfBlockCropForAbortTest() {
+  const bundle = await build({
+    bundle: true,
+    entryPoints: ['src/features/pdf/pdfBlockCrop.ts'],
+    format: 'esm',
+    platform: 'node',
+    sourcemap: false,
+    write: false,
+    logLevel: 'silent',
+    plugins: [
+      {
+        name: 'stub-pdf-crop-browser-deps',
+        setup(pluginBuild) {
+          pluginBuild.onResolve({ filter: /^pdfjs-dist(\/.*)?$/ }, (args) => ({
+            path: args.path,
+            namespace: 'stub',
+          }));
+          pluginBuild.onResolve({ filter: /^react$/ }, (args) => ({
+            path: args.path,
+            namespace: 'stub',
+          }));
+          pluginBuild.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+            if (args.path.includes('?url')) {
+              return { contents: 'export default "";', loader: 'js' };
+            }
+            if (args.path === 'react') {
+              return {
+                contents: 'export function useEffect() {} export function useState(v) { return [v, () => {}]; }',
+                loader: 'js',
+              };
+            }
+            return {
+              contents: `
+                export function getDocument(init) {
+                  if (typeof globalThis.__aiRepairCropGetDocument === 'function') {
+                    return globalThis.__aiRepairCropGetDocument(init);
+                  }
+                  throw new Error('stub getDocument not configured');
+                }
+                export const GlobalWorkerOptions = {};
+              `,
+              loader: 'js',
+            };
+          });
+        },
+      },
+    ],
+  });
+
+  pdfCropBundleCounter += 1;
+  const code = `${bundle.outputFiles[0].text}\n// abort-test-instance-${pdfCropBundleCounter}`;
+  const mod = await import(
+    `data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`
+  );
+  return mod as typeof import('../src/features/pdf/pdfBlockCrop.ts');
+}
+
+test('getPdfPageBlockCropDataUrls exits immediately when signal is pre-aborted or aborted mid-loop', async () => {
+  const { getPdfPageBlockCropDataUrls, clearPdfBlockCropCache } = await loadPdfBlockCropForAbortTest();
+  const globalScope = globalThis as typeof globalThis & {
+    __aiRepairCropGetDocument?: StubGetDocument;
+  };
+  const originalDocumentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const originalGetDocument = globalScope.__aiRepairCropGetDocument;
+
+  let getDocumentCalls = 0;
+  let getPageCalls = 0;
+  let cleanupCalls = 0;
+  let renderCalls = 0;
+  let cancelCalls = 0;
+  let abortControllerForLoop: AbortController | null = null;
+  const canvases: Array<{ width: number; height: number }> = [];
+
+  const makePositionedBlock = (blockId: string, top: number): PositionedMineruBlock => ({
+    blockId,
+    pageIndex: 0,
+    blockIndex: 0,
+    type: 'paragraph',
+    content: blockId,
+    bbox: [50, top, 450, top + 80],
+    bboxCoordinateSystem: 'normalized-1000',
+  });
+
+  try {
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      writable: true,
+      value: {
+        createElement() {
+          const record = { width: 0, height: 0 };
+          canvases.push(record);
+          return {
+            get width() {
+              return record.width;
+            },
+            set width(v: number) {
+              record.width = v;
+            },
+            get height() {
+              return record.height;
+            },
+            set height(v: number) {
+              record.height = v;
+            },
+            getContext() {
+              return { fillStyle: '', fillRect() {} };
+            },
+            toDataURL() {
+              return `data:image/webp;base64,crop-${renderCalls}`;
+            },
+          };
+        },
+      },
+    });
+
+    globalScope.__aiRepairCropGetDocument = () => {
+      getDocumentCalls += 1;
+      return {
+        promise: Promise.resolve({
+          numPages: 2,
+          async getPage() {
+            getPageCalls += 1;
+            return {
+              getViewport({ scale }: { scale: number }) {
+                return { width: 612 * scale, height: 792 * scale };
+              },
+              render() {
+                renderCalls += 1;
+                const callNum = renderCalls;
+                return {
+                  cancel() {
+                    cancelCalls += 1;
+                  },
+                  promise: Promise.resolve().then(() => {
+                    if (callNum === 1 && abortControllerForLoop) {
+                      abortControllerForLoop.abort();
+                    }
+                  }),
+                };
+              },
+              cleanup() {
+                cleanupCalls += 1;
+              },
+            };
+          },
+          cleanup() {},
+          destroy() {},
+        }),
+        destroy: async () => {},
+      };
+    };
+
+    const source = { kind: 'local-path' as const, path: 'C:/docs/abort-test.pdf' };
+    const blocks = [
+      makePositionedBlock('page-1-block-1', 50),
+      makePositionedBlock('page-1-block-2', 160),
+      makePositionedBlock('page-1-block-3', 270),
+      makePositionedBlock('page-1-block-4', 380),
+    ];
+
+    // 1) 预先中止的 signal 不应加载文档、借用页面或创建任何 canvas。
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preResult = await getPdfPageBlockCropDataUrls(source, 0, blocks, {
+      mode: 'ai',
+      format: 'webp',
+      signal: preAborted.signal,
+    });
+    assert.equal(preResult.size, 0);
+    assert.equal(getDocumentCalls, 0);
+    assert.equal(getPageCalls, 0);
+    assert.equal(renderCalls, 0);
+    assert.equal(canvases.length, 0);
+
+    // 2) 循环第 1 块渲染期间中止 signal：立即停止后续 3 块的 canvas 渲染并回收 page 与 canvas。
+    abortControllerForLoop = new AbortController();
+    const midLoopResult = await getPdfPageBlockCropDataUrls(source, 0, blocks, {
+      mode: 'ai',
+      format: 'webp',
+      signal: abortControllerForLoop.signal,
+    });
+    assert.equal(renderCalls, 1, 'remaining blocks must not be rendered after abort');
+    assert.equal(canvases.length, 1, 'must not allocate canvases for remaining blocks');
+    assert.equal(cleanupCalls, 1, 'borrowed page must still be cleaned up');
+    assert.equal(cancelCalls, 1, 'active renderTask should receive cancel on abort');
+    assert.equal(midLoopResult.size, 0, 'aborted block must not be encoded or cached');
+    for (const canvas of canvases) {
+      assert.equal(canvas.width, 0);
+      assert.equal(canvas.height, 0);
+    }
+  } finally {
+    clearPdfBlockCropCache();
+    globalScope.__aiRepairCropGetDocument = originalGetDocument;
+    if (originalDocumentDescriptor) {
+      Object.defineProperty(globalThis, 'document', originalDocumentDescriptor);
+    } else {
+      Reflect.deleteProperty(globalThis, 'document');
+    }
+  }
+});
+
+test('BlockViewer AI repair uses latest blockReparseRef across blocks updates and aborts on mineruPath/parsePath switch', async () => {
+  const require = createRequire(import.meta.url);
+  const React = require('react') as typeof import('react');
+  const { act } = React;
+  const { createRoot } = require('react-dom/client') as typeof import('react-dom/client');
+
+  interface CropInvocation {
+    pageIndex: number;
+    signal?: AbortSignal;
+  }
+
+  interface ReparseInvocation {
+    signal?: AbortSignal;
+    deferred: ReturnType<typeof createDeferred<{ reparsedText: string }>>;
+  }
+
+  const viewerHooks = {
+    cropCalls: [] as CropInvocation[],
+    reparseCalls: [] as ReparseInvocation[],
+  };
+  (globalThis as unknown as { __pqAiRepairViewerTest?: typeof viewerHooks }).__pqAiRepairViewerTest = viewerHooks;
+
+  const bundle = await build({
+    bundle: true,
+    entryPoints: ['src/features/blocks/BlockViewer.tsx'],
+    format: 'cjs',
+    platform: 'node',
+    write: false,
+    logLevel: 'silent',
+    external: ['react', 'react-dom', 'lucide-react', 'katex'],
+    plugins: [
+      {
+        name: 'stub-block-viewer-for-ai-repair',
+        setup(pluginBuild) {
+          pluginBuild.onResolve(
+            {
+              filter:
+                /blockViewerContent|uiLanguage|pdfBlockCrop|blockReparse$|confirmHost|toast|assets|MultiBlockSelectionBar|BlockReparseModal|ParseEditsDialog/,
+            },
+            (args) => ({ path: args.path, namespace: 'stub' }),
+          );
+          pluginBuild.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+            if (args.path.includes('blockViewerContent')) {
+              return {
+                contents: `
+                  import React from 'react';
+                  export const BlockItem = React.memo(function BlockItem({ renderable, registerRef }) {
+                    return React.createElement(
+                      'div',
+                      { ref: (el) => registerRef(renderable.block.blockId, el), 'data-block-id': renderable.block.blockId },
+                      renderable.plainText,
+                    );
+                  });
+                `,
+                loader: 'js',
+              };
+            }
+            if (args.path.includes('uiLanguage')) {
+              return { contents: 'const l = (zh) => zh; export const useLocaleText = () => l;', loader: 'js' };
+            }
+            if (args.path.includes('pdfBlockCrop')) {
+              return {
+                contents: `
+                  export const DEFAULT_AI_CROP_QUALITY = 0.9;
+                  export const getPdfBlockCropDataUrl = async () => 'data:image/webp;base64,fallback';
+                  export const getPdfPageBlockCropDataUrls = async (_source, pageIndex, blocks, options) => {
+                    globalThis.__pqAiRepairViewerTest.cropCalls.push({ pageIndex, signal: options?.signal });
+                    const map = new Map();
+                    for (const block of blocks) {
+                      map.set(block.blockId, 'data:image/webp;base64,' + block.blockId);
+                    }
+                    return map;
+                  };
+                `,
+                loader: 'js',
+              };
+            }
+            if (args.path.includes('blockReparse')) {
+              return {
+                contents: `
+                  export const getAvailableReparseModelPresets = async () => ([{
+                    id: 'vision-1',
+                    name: 'Vision Test',
+                    supportsVision: true,
+                    apiKey: 'test-key',
+                    baseUrl: 'https://vision.example.test',
+                    model: 'vision-model',
+                  }]);
+                  export const reparseBlockWithAi = ({ signal }) => {
+                    let resolve;
+                    let reject;
+                    const promise = new Promise((res, rej) => {
+                      resolve = res;
+                      reject = rej;
+                    });
+                    if (signal) {
+                      const onAbort = () => {
+                        const err = new Error('BLOCK_REPARSE_CANCELLED');
+                        err.name = 'AbortError';
+                        reject(err);
+                      };
+                      if (signal.aborted) onAbort();
+                      else signal.addEventListener('abort', onAbort, { once: true });
+                    }
+                    globalThis.__pqAiRepairViewerTest.reparseCalls.push({ signal, deferred: { promise, resolve, reject } });
+                    return promise;
+                  };
+                `,
+                loader: 'js',
+              };
+            }
+            if (args.path.includes('confirmHost')) {
+              return { contents: 'export const confirmAction = async () => true;', loader: 'js' };
+            }
+            if (args.path.includes('toast')) {
+              return { contents: 'export const toast = Object.assign(() => {}, { error() {} });', loader: 'js' };
+            }
+            if (args.path.includes('assets')) {
+              return { contents: 'export const loadMineruAssetDataUrl = async () => "";', loader: 'js' };
+            }
+            if (args.path.includes('MultiBlockSelectionBar')) {
+              return { contents: 'export const MultiBlockSelectionBar = () => null;', loader: 'js' };
+            }
+            if (args.path.includes('BlockReparseModal')) {
+              return { contents: 'export const BlockReparseModal = () => null;', loader: 'js' };
+            }
+            if (args.path.includes('ParseEditsDialog')) {
+              return { contents: 'export const ParseEditsDialog = () => null;', loader: 'js' };
+            }
+            return { contents: 'export default {};', loader: 'js' };
+          });
+        },
+      },
+    ],
+  });
+
+  const mod = { exports: {} as { default: React.ComponentType<Record<string, unknown>> } };
+  new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(require, mod, mod.exports);
+  const BlockViewer = mod.exports.default;
+
+  const dom = new JSDOM('<!doctype html><div id="root"></div>', {
+    url: 'http://localhost/',
+    pretendToBeVisual: true,
+  });
+
+  class StubResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  const savedGlobals: Record<string, PropertyDescriptor | undefined> = {};
+  const patchedGlobals: Record<string, unknown> = {
+    window: dom.window,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    HTMLElement: dom.window.HTMLElement,
+    HTMLDivElement: dom.window.HTMLDivElement,
+    HTMLDialogElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    Event: dom.window.Event,
+    MouseEvent: dom.window.MouseEvent,
+    KeyboardEvent: dom.window.KeyboardEvent,
+    localStorage: dom.window.localStorage,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    requestAnimationFrame: (cb: FrameRequestCallback) => setTimeout(() => cb(16), 0),
+    cancelAnimationFrame: (id: number) => clearTimeout(id),
+    ResizeObserver: StubResizeObserver,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  for (const [key, value] of Object.entries(patchedGlobals)) {
+    savedGlobals[key] = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+
+  const container = dom.window.document.getElementById('root')!;
+  const root = createRoot(container);
+
+  const waitForCondition = async (predicate: () => boolean, timeoutMs = 4000) => {
+    const start = Date.now();
+    while (!predicate()) {
+      if (Date.now() - start > timeoutMs) {
+        throw new Error('timed out waiting for BlockViewer AI repair condition');
+      }
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      });
+    }
+  };
+
+  const findButtonByText = (label: string): HTMLButtonElement | undefined =>
+    (Array.from(dom.window.document.querySelectorAll('button')) as HTMLButtonElement[]).find((btn) =>
+      btn.textContent?.includes(label),
+    );
+
+  const makeViewerBlocks = (prefix: string): PositionedMineruBlock[] => [
+    {
+      blockId: 'page-1-block-1',
+      pageIndex: 0,
+      blockIndex: 0,
+      type: 'paragraph',
+      content: { text: `${prefix} garbled \uFFFD one` },
+      bbox: [50, 80, 450, 150],
+      bboxCoordinateSystem: 'normalized-1000',
+    },
+    {
+      blockId: 'page-1-block-2',
+      pageIndex: 0,
+      blockIndex: 1,
+      type: 'paragraph',
+      content: { text: `${prefix} garbled \uFFFD two` },
+      bbox: [50, 180, 450, 250],
+      bboxCoordinateSystem: 'normalized-1000',
+    },
+  ];
+
+  const makeReparseStub = (
+    versionTag: string,
+    onSave: (version: string, entries: ReadonlyArray<{ blockId: string; markdown: string }>) => Promise<void>,
+  ): BlockReparseOverrideApi => ({
+    overrides: {},
+    hiddenBlockIds: new Set<string>(),
+    edits: {},
+    editCount: 0,
+    staleCount: 0,
+    effectiveBlocks: [],
+    storageReady: true,
+    storageError: '',
+    getOverrideMarkdown: () => undefined,
+    saveOverride: async (blockId, markdown) => {
+      await onSave(versionTag, [{ blockId, markdown }]);
+    },
+    saveOverridesBatch: async (entries) => {
+      await onSave(versionTag, entries);
+    },
+    deleteBlock: async () => undefined,
+    restoreBlock: async () => undefined,
+    restoreAll: async () => undefined,
+  });
+
+  const savedBatches: Array<{ version: string; ids: string[] }> = [];
+  const doc1Blocks = makeViewerBlocks('doc1');
+  const baseProps = {
+    pdfSource: { kind: 'local-path' as const, path: 'C:/docs/paper1.pdf' },
+    translations: {},
+    translationDisplayMode: 'original' as const,
+    translationLanguageLabel: '中文',
+    activeBlockId: null,
+    hoveredBlockId: null,
+    scrollSignal: 0,
+    compactMode: false,
+    showBlockMeta: false,
+    smoothScroll: false,
+    onBlockClick: () => undefined,
+  };
+
+  try {
+    dom.window.localStorage.setItem('paperquay:ai-repair:concurrency', '2');
+
+    // 场景 1：AI 修复进行期间 blockReparse 与 blocks 引用刷新，落盘必须走最新 blockReparseRef。
+    const reparseV1 = makeReparseStub('v1', async (version, entries) => {
+      savedBatches.push({ version, ids: entries.map((e) => e.blockId) });
+    });
+    const reparseV2 = makeReparseStub('v2', async (version, entries) => {
+      savedBatches.push({ version, ids: entries.map((e) => e.blockId) });
+    });
+
+    await act(async () => {
+      root.render(React.createElement(BlockViewer, {
+        ...baseProps,
+        blocks: doc1Blocks,
+        mineruPath: 'C:/cache/doc1/content_list.json',
+        parsePath: 'C:/cache/doc1',
+        blockReparse: reparseV1,
+      }));
+    });
+    await waitForCondition(() => Boolean(findButtonByText('逐块 AI 视觉重析')));
+
+    await act(async () => {
+      findButtonByText('逐块 AI 视觉重析')!.click();
+    });
+    await waitForCondition(() => {
+      const startBtn = findButtonByText('开始修复');
+      return Boolean(startBtn && !startBtn.disabled);
+    });
+
+    await act(async () => {
+      findButtonByText('开始修复')!.click();
+    });
+    await waitForCondition(() => viewerHooks.reparseCalls.length === 2);
+
+    assert.equal(viewerHooks.cropCalls.length, 1);
+    assert.ok(viewerHooks.cropCalls[0].signal instanceof AbortSignal, 'getPdfPageBlockCropDataUrls must receive AbortSignal');
+    assert.equal(viewerHooks.cropCalls[0].signal?.aborted, false);
+
+    // 运行中途以新的 blocks 和新的 blockReparse 实例重渲染，模拟后台刷新。
+    await act(async () => {
+      root.render(React.createElement(BlockViewer, {
+        ...baseProps,
+        blocks: doc1Blocks.map((b) => ({ ...b })),
+        mineruPath: 'C:/cache/doc1/content_list.json',
+        parsePath: 'C:/cache/doc1',
+        blockReparse: reparseV2,
+      }));
+    });
+    assert.equal(viewerHooks.cropCalls[0].signal?.aborted, false, 'same mineruPath/parsePath must not abort');
+
+    await act(async () => {
+      viewerHooks.reparseCalls[0].deferred.resolve({ reparsedText: 'Fixed 1' });
+      viewerHooks.reparseCalls[1].deferred.resolve({ reparsedText: 'Fixed 2' });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    await waitForCondition(() => savedBatches.length === 1);
+    assert.deepEqual(savedBatches, [{ version: 'v2', ids: ['page-1-block-1', 'page-1-block-2'] }]);
+
+    // 场景 2：再次启动批量修复后立即切换 mineruPath -> 必须立即中止在途 signal 且不得写入新文档。
+    viewerHooks.cropCalls = [];
+    viewerHooks.reparseCalls = [];
+    const doc2Saves: string[] = [];
+    const reparseDoc2 = makeReparseStub('doc2', async (_version, entries) => {
+      doc2Saves.push(...entries.map((e) => e.blockId));
+    });
+
+    await waitForCondition(() => {
+      const startBtn = findButtonByText('开始修复');
+      return Boolean(startBtn && !startBtn.disabled);
+    });
+    await act(async () => {
+      findButtonByText('开始修复')!.click();
+    });
+    await waitForCondition(() => viewerHooks.reparseCalls.length === 2);
+
+    const activeCropSignal = viewerHooks.cropCalls[0]?.signal;
+    const activeReparseSignal = viewerHooks.reparseCalls[0]?.signal;
+    assert.ok(activeCropSignal && activeReparseSignal);
+    assert.equal(activeCropSignal.aborted, false);
+    assert.equal(activeReparseSignal.aborted, false);
+
+    await act(async () => {
+      root.render(React.createElement(BlockViewer, {
+        ...baseProps,
+        blocks: makeViewerBlocks('doc2'),
+        mineruPath: 'C:/cache/doc2/content_list.json',
+        parsePath: 'C:/cache/doc2',
+        blockReparse: reparseDoc2,
+      }));
+    });
+
+    assert.equal(activeCropSignal.aborted, true, 'switching mineruPath must abort crop signal');
+    assert.equal(activeReparseSignal.aborted, true, 'switching mineruPath must abort in-flight AI repair');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    assert.deepEqual(doc2Saves, [], 'aborted repair from previous document must never write into new document');
+
+    // 场景 3：仅切换 parsePath（mineruPath 不变）也必须立即中止在途 AI 修复。
+    viewerHooks.cropCalls = [];
+    viewerHooks.reparseCalls = [];
+    await waitForCondition(() => {
+      const startBtn = findButtonByText('开始修复');
+      return Boolean(startBtn && !startBtn.disabled);
+    });
+    await act(async () => {
+      findButtonByText('开始修复')!.click();
+    });
+    await waitForCondition(() => viewerHooks.reparseCalls.length === 2);
+
+    const parsePathCropSignal = viewerHooks.cropCalls[0]?.signal;
+    const parsePathReparseSignal = viewerHooks.reparseCalls[0]?.signal;
+    assert.ok(parsePathCropSignal && parsePathReparseSignal);
+    assert.equal(parsePathCropSignal.aborted, false);
+    assert.equal(parsePathReparseSignal.aborted, false);
+
+    await act(async () => {
+      root.render(React.createElement(BlockViewer, {
+        ...baseProps,
+        blocks: makeViewerBlocks('doc2'),
+        mineruPath: 'C:/cache/doc2/content_list.json',
+        parsePath: 'C:/cache/doc2-reparse',
+        blockReparse: reparseDoc2,
+      }));
+    });
+    assert.equal(parsePathCropSignal.aborted, true, 'switching parsePath must abort crop signal');
+    assert.equal(parsePathReparseSignal.aborted, true, 'switching parsePath must abort in-flight AI repair');
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    delete (globalThis as unknown as { __pqAiRepairViewerTest?: unknown }).__pqAiRepairViewerTest;
+    for (const [key, desc] of Object.entries(savedGlobals)) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc);
+      } else {
+        Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  }
 });

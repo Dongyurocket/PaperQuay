@@ -34,7 +34,6 @@ import {
 } from './notesTiptap';
 import { NoteBlockControls } from './NoteBlockControls';
 import { NoteEditorToolbar } from './NoteEditorToolbar';
-import { UNTITLED_NOTE_TITLE } from './notesText';
 import type { PaperReferenceLocation } from './extensions/PaperReference';
 import {
   loadNoteCitationStyle,
@@ -64,13 +63,11 @@ import {
   fastSignature,
   fastSignatureFromContent,
   isNoteRecord,
-  legacyFastSignatureV2,
   mergeAnchors,
   NOTE_EDITOR_SNAPSHOT_THROTTLE_MS,
   paragraphNode,
   readEditorWordCount,
   readNoteEditorDraft,
-  signature,
   snapshotFromEditor,
   snapshotFromNote,
   type ContentSnapshot,
@@ -80,6 +77,16 @@ import {
 } from './noteEditorUtils';
 import { createNoteEditorExtensions } from './editor/extensions';
 import { useNoteEditorDraftPersistence } from './editor/draft';
+import {
+  applyDraftContentToEditor,
+  buildIncomingNoteHydrationState,
+  computeDraftFastSignature,
+  createPendingDraftSyncToken,
+  normalizeEditableNoteTitle,
+  resolvePendingDraftBackfill,
+  shouldKeepPendingDraftSync,
+  type PendingDraftSyncToken,
+} from './editor/draftRestore';
 import { Fragment } from '@tiptap/pm/model';
 import { PAPERQUAY_FIGURE_DRAG_MIME } from './editor/figureDrag';
 import { createImageEditorProps, handleImageTransfer, imageInsertionPoint } from './editor/images';
@@ -91,12 +98,6 @@ import 'katex/dist/katex.min.css';
 
 function createNoteEditorSourceId() {
   return `note-editor-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-}
-
-/** 旧版把中文「未命名笔记」或英文「Untitled Note」哨兵写进数据层；编辑器统一视为空标题。 */
-function normalizeEditableNoteTitle(value: string | null | undefined): string {
-  const title = value ?? '';
-  return title === UNTITLED_NOTE_TITLE || title.trim() === 'Untitled Note' ? '' : title;
 }
 
 interface NoteEditorProps {
@@ -197,7 +198,12 @@ export function NoteEditor({
   const [pendingAnchors, setPendingAnchors] = useState<NoteAnchor[]>([]);
   const restoringDraftRef = useRef(false);
   const draftContentSyncPendingRef = useRef(false);
+  const pendingDraftSyncTokenRef = useRef<PendingDraftSyncToken | null>(null);
   const pendingDraftRef = useRef<NoteEditorDraft | null>(null);
+  const clearPendingDraftSync = useCallback(() => {
+    draftContentSyncPendingRef.current = false;
+    pendingDraftSyncTokenRef.current = null;
+  }, []);
   const externalUpdateAvailableRef = useRef(false);
   const externalUpdateGenerationRef = useRef(0);
   const noteSessionRef = useRef({ noteId: note?.id ?? null, generation: 0 });
@@ -499,10 +505,11 @@ export function NoteEditor({
     dirtyRef.current = dirty;
   }, [dirty]);
 
-  // 切换笔记时编辑器实例重建，节流窗口的脏标记不能带到下一篇。
+  // 切换笔记时编辑器实例重建，节流窗口的脏标记与草稿回填状态不能带到下一篇。
   useEffect(() => {
     setLiveDirty(false);
-  }, [note?.id]);
+    clearPendingDraftSync();
+  }, [clearPendingDraftSync, note?.id]);
 
   useEffect(() => {
     externalUpdateAvailableRef.current = externalUpdateAvailable;
@@ -600,33 +607,14 @@ export function NoteEditor({
   }, [color, externalUpdateNote, flushContentSnapshot, note, setExternalUpdateState, tagText, title]);
 
   useEffect(() => {
-    const incomingSnapshot = snapshotFromNote(note);
-    const nextTitle = normalizeEditableNoteTitle(note?.title);
-    const nextTagText = note?.tags.join(', ') ?? '';
-    const nextColor = note?.color ?? '#fef3c7';
-    const incomingContentSignature = fastContentSignature(
-      incomingSnapshot.contentJson,
-      incomingSnapshot.contentText,
-    );
-    const incomingSignature = fastSignatureFromContent({
-      title: nextTitle,
-      tagText: nextTagText,
-      color: nextColor,
-    }, incomingContentSignature);
-    // 兼容旧版本写入的草稿（v2 快速签名 / v1 完整 JSON.stringify 签名），避免升级后误报冲突。
-    const incomingLegacyFastSignature = legacyFastSignatureV2({
-      title: nextTitle,
-      tagText: nextTagText,
-      color: nextColor,
-      contentJson: incomingSnapshot.contentJson,
-      contentText: incomingSnapshot.contentText,
-    });
-    const incomingLegacySignature = signature({
-      title: nextTitle,
-      tagText: nextTagText,
-      color: nextColor,
-      snapshot: incomingSnapshot,
-    });
+    const {
+      incomingSnapshot,
+      nextTitle,
+      nextTagText,
+      nextColor,
+      incomingSignature,
+      draftSignatureMatches,
+    } = buildIncomingNoteHydrationState(note);
     const noteId = note?.id ?? null;
     const sameNote = loadedNoteIdRef.current === noteId;
     const forceApplyIncoming = forceApplyIncomingRef.current;
@@ -644,30 +632,30 @@ export function NoteEditor({
     const draft = !forceApplyIncoming && noteId
       ? readNoteEditorDraft(editorSourceIdRef.current, noteId)
       : null;
-    const draftSignatureMatches = (stored: string) =>
-      stored === incomingSignature ||
-      stored === incomingLegacyFastSignature ||
-      stored === incomingLegacySignature;
+    const draftMatchesIncoming = Boolean(
+      draft &&
+      noteId &&
+      (draftSignatureMatches(draft.draftSignature) || draftSignatureMatches(computeDraftFastSignature(draft))),
+    );
     const canRestoreDraft =
       draft &&
-      !draftSignatureMatches(draft.draftSignature) &&
+      noteId &&
+      !draftMatchesIncoming &&
       (!sameNote || !dirtyRef.current || localSignature === incomingSignature);
 
     if (canRestoreDraft) {
       restoringDraftRef.current = true;
-      draftContentSyncPendingRef.current = true;
       setTitle(normalizeEditableNoteTitle(draft.title));
       setTagText(draft.tagText);
       setColor(draft.color);
-
       snapshotRef.current = draft.snapshot;
-      contentRef.current = {
-        contentJson: draft.snapshot.contentJson,
-        contentText: draft.snapshot.contentText,
-      };
-      // 编辑器已就绪时立即回填草稿正文；未就绪则由下方 sync effect 在编辑器创建后补上。
+      contentRef.current = { contentJson: draft.snapshot.contentJson, contentText: draft.snapshot.contentText };
+      // 编辑器已就绪时立即回填草稿正文并复位挂起标志；未就绪则记录内容令牌由下方 effect 延迟补上。
       if (editor && !editor.isDestroyed) {
-        editor.commands.setContent(draft.snapshot.contentJson, { emitUpdate: false });
+        applyDraftContentToEditor(editor, draft.snapshot.contentJson, clearPendingDraftSync, snapshotTrackerRef.current);
+      } else {
+        draftContentSyncPendingRef.current = true;
+        pendingDraftSyncTokenRef.current = createPendingDraftSyncToken(noteId, draft);
       }
       pendingAnchorsRef.current = new Map(draft.pendingAnchors.map((anchor) => [anchor.id, anchor]));
       setPendingAnchors(draft.pendingAnchors);
@@ -682,20 +670,21 @@ export function NoteEditor({
       return;
     }
 
-    if (draft && noteId && draftSignatureMatches(draft.draftSignature)) {
-      clearNoteEditorDraft(editorSourceIdRef.current, noteId);
-    }
+    if (draftMatchesIncoming && noteId) clearNoteEditorDraft(editorSourceIdRef.current, noteId);
+    const keepPendingDraftSync = shouldKeepPendingDraftSync({
+      token: pendingDraftSyncTokenRef.current,
+      noteId,
+      sameNote,
+      forceApplyIncoming,
+      hasStoredDraft: Boolean(draft),
+      draftMatchesIncoming,
+    });
+    if (!keepPendingDraftSync) clearPendingDraftSync();
 
     const incomingHasUnappliedChanges =
-      sameNote &&
-      !forceApplyIncoming &&
-      incomingUpdatedAt > appliedUpdatedAt &&
-      localSignature !== incomingSignature;
-
+      sameNote && !forceApplyIncoming && incomingUpdatedAt > appliedUpdatedAt && localSignature !== incomingSignature;
     if (incomingHasUnappliedChanges) {
-      if (isNoteRecord(note, noteId)) {
-        externalNoteRef.current = note;
-      }
+      if (isNoteRecord(note, noteId)) externalNoteRef.current = note;
       setExternalUpdateState(true, noteId ?? undefined);
       return;
     }
@@ -706,12 +695,12 @@ export function NoteEditor({
       }
       return;
     }
+    if (keepPendingDraftSync) return;
 
     if (!sameNote || forceApplyIncoming) {
       pendingAnchorsRef.current.clear();
       setPendingAnchors([]);
     }
-
     if (!sameNote || !dirtyRef.current || forceApplyIncoming) {
       setTitle(nextTitle);
       setTagText(nextTagText);
@@ -719,27 +708,18 @@ export function NoteEditor({
     }
 
     if (editor && !editor.isDestroyed) {
-      const editorContentChanged =
-        JSON.stringify(editor.getJSON()) !== JSON.stringify(incomingSnapshot.contentJson);
-      const shouldApplyContent =
-        !sameNote ||
-        forceApplyIncoming ||
-        (!editor.isFocused && !dirtyRef.current && editorContentChanged);
-
+      const editorContentChanged = JSON.stringify(editor.getJSON()) !== JSON.stringify(incomingSnapshot.contentJson);
+      const shouldApplyContent = !sameNote || forceApplyIncoming || (!editor.isFocused && !dirtyRef.current && editorContentChanged);
       if (shouldApplyContent) {
         editor.commands.setContent(incomingSnapshot.contentJson, { emitUpdate: false });
+        clearPendingDraftSync();
         snapshotRef.current = incomingSnapshot;
-        contentRef.current = {
-          contentJson: incomingSnapshot.contentJson,
-          contentText: incomingSnapshot.contentText,
-        };
+        contentRef.current = { contentJson: incomingSnapshot.contentJson, contentText: incomingSnapshot.contentText };
       }
-    } else {
+    } else if (!sameNote || !dirtyRef.current || forceApplyIncoming) {
+      clearPendingDraftSync();
       snapshotRef.current = incomingSnapshot;
-      contentRef.current = {
-        contentJson: incomingSnapshot.contentJson,
-        contentText: incomingSnapshot.contentText,
-      };
+      contentRef.current = { contentJson: incomingSnapshot.contentJson, contentText: incomingSnapshot.contentText };
     }
 
     loadedNoteIdRef.current = noteId;
@@ -753,38 +733,39 @@ export function NoteEditor({
     setRevision((value) => value + 1);
     // S5：标题/标签/颜色不列入依赖——它们只影响本地签名比较，按当前渲染的闭包取值即可；
     // 若列入依赖，每次元数据按键都会重跑本 effect 并推进 revision，导致内容签名缓存失效。
-  }, [editor, flushContentSnapshot, note, note?.id, note?.updatedAt, setExternalUpdateState]);
+  }, [clearPendingDraftSync, editor, flushContentSnapshot, note, note?.id, note?.updatedAt, setExternalUpdateState]);
 
   const activeNoteRecordId = note?.id ?? null;
 
   useEffect(() => {
-    // 只有恢复草稿后才需要把草稿正文补进编辑器；其余按键提交不走这里。
+    // 只有恢复草稿且编辑器延迟就绪时才需要补进草稿正文；其余按键提交不走这里。
     if (!draftContentSyncPendingRef.current) return;
     if (!editor || editor.isDestroyed || !activeNoteRecordId || loadedNoteIdRef.current !== activeNoteRecordId) return;
-    const draft = readNoteEditorDraft(editorSourceIdRef.current, activeNoteRecordId);
-    if (!draft) {
-      draftContentSyncPendingRef.current = false;
+    const token = pendingDraftSyncTokenRef.current;
+    const decision = resolvePendingDraftBackfill({
+      token,
+      activeNoteId: activeNoteRecordId,
+      loadedNoteId: loadedNoteIdRef.current,
+      currentContentJson: contentRef.current.contentJson,
+      storedDraft: readNoteEditorDraft(editorSourceIdRef.current, activeNoteRecordId),
+      editorContentJson: editor.getJSON(),
+    });
+    if (decision.action === 'clear') {
+      clearPendingDraftSync();
       return;
     }
-    const draftFastSignature = fastSignature({
-      title: draft.title,
-      tagText: draft.tagText,
-      color: draft.color,
-      contentJson: draft.snapshot.contentJson,
-      contentText: draft.snapshot.contentText,
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled || editor.isDestroyed || noteSessionRef.current.noteId !== activeNoteRecordId) return;
+      if (pendingDraftSyncTokenRef.current !== token) return;
+      if (!token || contentHash(contentRef.current.contentJson) !== token.contentHash) {
+        clearPendingDraftSync();
+        return;
+      }
+      applyDraftContentToEditor(editor, decision.contentJson, clearPendingDraftSync, snapshotTrackerRef.current);
     });
-    if (currentSignatureRef.current !== draftFastSignature) return;
-    if (contentHash(editor.getJSON()) !== contentHash(draft.snapshot.contentJson)) {
-      let cancelled = false;
-      queueMicrotask(() => {
-        if (cancelled || editor.isDestroyed || noteSessionRef.current.noteId !== activeNoteRecordId || currentSignatureRef.current !== draftFastSignature) return;
-        editor.commands.setContent(draft.snapshot.contentJson, { emitUpdate: false });
-        draftContentSyncPendingRef.current = false;
-      });
-      return () => { cancelled = true; };
-    }
-    draftContentSyncPendingRef.current = false;
-  }, [activeNoteRecordId, currentSignature, editor]);
+    return () => { cancelled = true; };
+  }, [activeNoteRecordId, clearPendingDraftSync, editor, revision]);
 
   const draftPersistence = useNoteEditorDraftPersistence({
     note,
@@ -820,6 +801,10 @@ export function NoteEditor({
     if (pendingAnchorInsert.noteId && pendingAnchorInsert.noteId !== note.id) return;
     if (handledAnchorInsertRequestRef.current === pendingAnchorInsert.requestId) return;
 
+    if (draftContentSyncPendingRef.current && pendingDraftSyncTokenRef.current?.noteId === note.id) {
+      applyDraftContentToEditor(editor, pendingDraftSyncTokenRef.current.contentJson, clearPendingDraftSync, snapshotTrackerRef.current);
+    }
+
     handledAnchorInsertRequestRef.current = pendingAnchorInsert.requestId;
     pendingAnchorsRef.current.set(pendingAnchorInsert.anchor.id, pendingAnchorInsert.anchor);
     setPendingAnchors(Array.from(pendingAnchorsRef.current.values()));
@@ -851,7 +836,7 @@ export function NoteEditor({
       setRevision((value) => value + 1);
       onPendingAnchorInsertHandled?.(pendingAnchorInsert.requestId);
     });
-  }, [editor, flushSnapshot, note, onPendingAnchorInsertHandled, pendingAnchorInsert]);
+  }, [clearPendingDraftSync, editor, flushSnapshot, note, onPendingAnchorInsertHandled, pendingAnchorInsert]);
 
   useEffect(() => {
     if (!editor || editor.isDestroyed || !pendingHeadingJump) return;
@@ -1006,6 +991,7 @@ export function NoteEditor({
     if (editor && !editor.isDestroyed) {
       editor.commands.setContent(incomingSnapshot.contentJson, { emitUpdate: false });
     }
+    clearPendingDraftSync();
     snapshotRef.current = incomingSnapshot;
     contentRef.current = {
       contentJson: incomingSnapshot.contentJson,
@@ -1029,7 +1015,7 @@ export function NoteEditor({
     onExternalUpdateApply?.(incomingNote);
     setLiveDirty(false);
     setRevision((value) => value + 1);
-  }, [dirty, editor, externalUpdateNote, l, note, onExternalUpdateApply, setExternalUpdateState]);
+  }, [clearPendingDraftSync, dirty, editor, externalUpdateNote, l, note, onExternalUpdateApply, setExternalUpdateState]);
 
   const handleEditorKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(event)) return;

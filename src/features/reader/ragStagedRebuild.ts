@@ -2,6 +2,7 @@ import {
   buildRagEmbeddingModelKey,
   embedRagChunks,
   ragCommitStagedRebuild,
+  ragDiscardStagedRebuild,
   ragFailStagedRebuild,
   ragPrepareStagedRebuild,
   ragStageEmbeddedChunks,
@@ -35,7 +36,12 @@ export interface StagedRebuildInput {
 
 export type StagedRebuildResult =
   | { outcome: 'ready' }
+  | { outcome: 'excluded' }
   | { outcome: 'failed'; errorMessage: string };
+
+function isRagIndexExcludedMessage(message: string): boolean {
+  return /rag_index_excluded|excluded from (?:the )?local knowledge base/i.test(message);
+}
 
 /** 复用旧向量的描述符批次上限：控制单次 IPC 的文本体积。 */
 const REUSE_BATCH_SIZE = 200;
@@ -155,6 +161,24 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
     }
 
     const message = error instanceof Error ? error.message : String(error);
+
+    if (isRagIndexExcludedMessage(message)) {
+      try {
+        await ragDiscardStagedRebuild({
+          documentKey: input.documentKey,
+          sourceType: input.sourceType,
+        });
+      } catch {
+        // 清理失败或已被后端排除逻辑丢弃时不阻断返回。
+      }
+      emitRagIndexStatusUpdated({
+        documentKey: input.documentKey,
+        status: 'excluded',
+        title: input.title,
+        sourceType: input.sourceType,
+      });
+      return { outcome: 'excluded' };
+    }
 
     if (input.recordFailure !== false) {
       emitRagIndexStatusUpdated({

@@ -14,6 +14,7 @@ export interface TaskCenterEntry {
   detail: string;
   status: 'running' | 'error';
   percent: number | null;
+  onCancel?: () => void;
   updatedAt: number;
 }
 
@@ -38,6 +39,7 @@ export function buildTaskCenterEntries(input: {
     }
 
     const errorDetail = task.error?.trim();
+    const isRunning = task.status === 'running';
     entries.push({
       id: task.id,
       kind: task.kind,
@@ -45,6 +47,7 @@ export function buildTaskCenterEntries(input: {
       detail: task.status === 'error' && errorDetail ? errorDetail : task.title,
       status: task.status === 'error' ? 'error' : 'running',
       percent: taskCenterPercent(task.completed, task.total),
+      ...(isRunning && typeof task.onCancel === 'function' ? { onCancel: task.onCancel } : {}),
       updatedAt: task.updatedAt,
     });
   }

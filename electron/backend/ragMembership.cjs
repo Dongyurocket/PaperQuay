@@ -104,7 +104,7 @@ function normalizeMembershipIds(paperIds) {
  * @param {{ store: any; ragStore?: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
  * @param {{ request?: { paperIds?: string[]; enabled?: boolean } }} [args]
  */
-async function setLibraryRagMembership({ store, withPaperRagLock }, args = {}) {
+async function setLibraryRagMembership({ store, ragStore, withPaperRagLock }, args = {}) {
   const request = args.request ?? {};
   if (typeof request.enabled !== 'boolean') {
     throw new Error('enabled must be a boolean');
@@ -128,6 +128,13 @@ async function setLibraryRagMembership({ store, withPaperRagLock }, args = {}) {
         }
 
         store.setPapersRagEnabled([paperId], enabled);
+        if (!enabled && ragStore?.available !== false && typeof ragStore?.discardStagedRebuild === 'function') {
+          try {
+            await Promise.resolve(ragStore.discardStagedRebuild({ documentKey: paperId }));
+          } catch (error) {
+            console.warn('[paperquay] Failed to discard staged RAG rebuild on exclusion.', error);
+          }
+        }
         return { paperId, enabled, removed: false };
       });
       papers.push(result);
@@ -141,10 +148,10 @@ async function setLibraryRagMembership({ store, withPaperRagLock }, args = {}) {
 
 /**
  * 按非系统分类（含全部后代分类）批量无损切换 RAG 成员资格；不删除已有索引。
- * @param {{ store: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
+ * @param {{ store: any; ragStore?: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
  * @param {{ request?: { categoryId?: string; enabled?: boolean } }} [args]
  */
-async function setCategoryRagMembership({ store, withPaperRagLock }, args = {}) {
+async function setCategoryRagMembership({ store, ragStore, withPaperRagLock }, args = {}) {
   const request = args.request ?? {};
   const categoryId = cleanId(request.categoryId);
   if (!categoryId) {
@@ -169,7 +176,7 @@ async function setCategoryRagMembership({ store, withPaperRagLock }, args = {}) 
   }
 
   const result = await setLibraryRagMembership(
-    { store, withPaperRagLock },
+    { store, ragStore, withPaperRagLock },
     { request: { paperIds: scope.paperIds, enabled: request.enabled } },
   );
   return {

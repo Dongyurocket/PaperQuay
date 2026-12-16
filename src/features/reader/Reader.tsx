@@ -1,9 +1,11 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type RefObject,
 } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { getCurrentWindow } from '../../platform/electron/window';
@@ -79,6 +81,7 @@ import {
   MIN_ASSISTANT_PANEL_WIDTH,
 } from './readerWorkspaceShared';
 import { useReaderLayoutStore } from '../../stores/useReaderLayoutStore';
+import { removeReaderQaBridge, useReaderQaBridgeStore } from '../../stores/useReaderQaBridgeStore';
 import { createReaderQaTabActions, removeReaderQaTab, useReaderQaStore } from '../../stores/useReaderQaStore';
 import {
   mergeLocalPdfPath,
@@ -122,7 +125,6 @@ function areReaderTabBridgeStatesEqual(
     left.translating === right.translating &&
     left.qaRunning === right.qaRunning &&
     left.translatedCount === right.translatedCount &&
-    left.assistantSidebarProps === right.assistantSidebarProps &&
     left.onDetachAssistant === right.onDetachAssistant &&
     left.onAttachAssistant === right.onAttachAssistant &&
     left.onTranslate === right.onTranslate &&
@@ -132,6 +134,111 @@ function areReaderTabBridgeStatesEqual(
     left.onGenerateSummary === right.onGenerateSummary
   );
 }
+
+interface ActiveAssistantSidebarProps {
+  tabId: string;
+  workspaceActive: boolean;
+  readerMainRef: RefObject<HTMLDivElement | null>;
+  l: (zh: string, en: string) => string;
+  onDetach?: () => void;
+  onAttachBack?: () => void;
+}
+
+const ActiveAssistantSidebar = memo(function ActiveAssistantSidebar({
+  tabId,
+  workspaceActive,
+  readerMainRef,
+  l,
+  onDetach,
+  onAttachBack,
+}: ActiveAssistantSidebarProps) {
+  const assistantSidebarProps = useReaderQaBridgeStore((state) =>
+    workspaceActive && tabId ? state.bridges[tabId] ?? null : null,
+  );
+  const readerAssistantDetached = useReaderLayoutStore((state) => state.assistantDetached);
+  const readerAssistantPanelWidth = useReaderLayoutStore((state) => state.assistantPanelWidth);
+  const setReaderAssistantPanelWidth = useReaderLayoutStore((state) => state.setAssistantPanelWidth);
+  const readerAssistantPanelResizing = useReaderLayoutStore((state) => state.assistantPanelResizing);
+  const setReaderAssistantPanelResizing = useReaderLayoutStore((state) => state.setAssistantPanelResizing);
+  const persistReaderAssistantPanelWidth = useReaderLayoutStore((state) => state.persistAssistantPanelWidth);
+  const latestAssistantPanelWidthRef = useRef(readerAssistantPanelWidth);
+  latestAssistantPanelWidthRef.current = readerAssistantPanelWidth;
+  const startAssistantPanelResize = usePointerDragResize();
+
+  const showSidebar = shouldRenderAssistantSidebar(Boolean(assistantSidebarProps));
+  const effectiveAssistantPanel = assistantSidebarProps
+    ? resolveSidebarEffectivePanel(assistantSidebarProps.activePanel, readerAssistantDetached)
+    : null;
+
+  const handleAssistantPanelResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    startAssistantPanelResize(event, {
+      onStart: () => setReaderAssistantPanelResizing(true),
+      onMove: (moveEvent) => {
+        const mainRect = readerMainRef.current?.getBoundingClientRect();
+
+        if (!mainRect) {
+          return;
+        }
+
+        const boundedMaxWidth = Math.min(
+          MAX_ASSISTANT_PANEL_WIDTH,
+          Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.width - 120),
+        );
+        const nextWidth = Math.round(
+          Math.min(
+            boundedMaxWidth,
+            Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.right - moveEvent.clientX),
+          ),
+        );
+
+        latestAssistantPanelWidthRef.current = nextWidth;
+        setReaderAssistantPanelWidth(nextWidth);
+      },
+      onEnd: () => {
+        setReaderAssistantPanelResizing(false);
+        // 只在拖拽结束时写一次，避免拖动过程中每帧同步写 localStorage。
+        persistReaderAssistantPanelWidth();
+      },
+    });
+  };
+
+  if (!showSidebar || !assistantSidebarProps) {
+    return null;
+  }
+
+  return (
+    <>
+      {effectiveAssistantPanel ? (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={l('调整问答侧栏宽度', 'Resize assistant sidebar')}
+          onPointerDown={handleAssistantPanelResizeStart}
+          className="group relative z-20 ml-auto w-2 shrink-0 cursor-col-resize bg-transparent transition-all duration-200"
+        >
+          <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-[var(--pq-border-strong)] transition-all duration-200 group-hover:w-[3px] group-hover:bg-[var(--pq-accent-bg)]" />
+          <div className="absolute left-1/2 top-1/2 h-14 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--pq-surface-3)] transition-all duration-200 group-hover:w-1.5 group-hover:bg-[var(--pq-accent)]" />
+        </div>
+      ) : null}
+
+      <aside
+        className={`flex min-h-0 shrink-0 self-stretch ${
+          readerAssistantPanelResizing ? 'transition-none' : 'transition-all duration-300'
+        }`}
+      >
+        <AssistantSidebar
+          {...assistantSidebarProps}
+          panelWidth={readerAssistantPanelWidth}
+          resizing={readerAssistantPanelResizing}
+          chatLayoutMode="compact"
+          chatDetached={readerAssistantDetached}
+          onDetach={onDetach}
+          onAttachBack={readerAssistantDetached ? onAttachBack : undefined}
+        />
+      </aside>
+    </>
+  );
+});
 
 function Reader({ workspaceActive = true }: ReaderProps) {
   const appWindow = getCurrentWindow();
@@ -177,14 +284,6 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [readerBridges, setReaderBridges] = useState<Record<string, ReaderTabBridgeState>>({});
   const [recentReaderTabIds, setRecentReaderTabIds] = useState<string[]>([]);
-  const readerAssistantDetached = useReaderLayoutStore((state) => state.assistantDetached);
-  const readerAssistantPanelWidth = useReaderLayoutStore((state) => state.assistantPanelWidth);
-  const setReaderAssistantPanelWidth = useReaderLayoutStore((state) => state.setAssistantPanelWidth);
-  const readerAssistantPanelResizing = useReaderLayoutStore((state) => state.assistantPanelResizing);
-  const setReaderAssistantPanelResizing = useReaderLayoutStore((state) => state.setAssistantPanelResizing);
-  const persistReaderAssistantPanelWidth = useReaderLayoutStore((state) => state.persistAssistantPanelWidth);
-  const latestAssistantPanelWidthRef = useRef(readerAssistantPanelWidth);
-  const startAssistantPanelResize = usePointerDragResize();
   const activeReaderTabId = useMemo(() => {
     const tab = tabs.find((item) => item.id === activeTabId);
     return tab?.type === 'reader' ? tab.id : '';
@@ -466,7 +565,10 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     const currentTabIds = readerTabs.map((tab) => tab.id);
     const currentTabIdSet = new Set(currentTabIds);
     for (const tabId of previousReaderTabIdsRef.current) {
-      if (!currentTabIdSet.has(tabId)) removeReaderQaTab(tabId);
+      if (!currentTabIdSet.has(tabId)) {
+        removeReaderQaTab(tabId);
+        removeReaderQaBridge(tabId);
+      }
     }
     previousReaderTabIdsRef.current = currentTabIds;
   }, [readerTabs]);
@@ -505,45 +607,11 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
   const activeReaderBridge =
     activeTab?.type === 'reader' ? readerBridges[activeTab.id] ?? null : null;
-  const activeAssistantSidebarProps =
-    workspaceActive && activeReaderBridge ? activeReaderBridge.assistantSidebarProps : null;
+  const hasActiveAssistantSidebar = useReaderQaBridgeStore((state) =>
+    Boolean(workspaceActive && activeReaderTabId && state.bridges[activeReaderTabId]),
+  );
   // 浮窗脱离时保持右侧栏挂载，避免卸载摘录/翻译/信息面板并阻断跨文献候选加载。
-  const showReaderAssistantSidebar = shouldRenderAssistantSidebar(Boolean(activeAssistantSidebarProps));
-  const effectiveAssistantPanel = activeAssistantSidebarProps
-    ? resolveSidebarEffectivePanel(activeAssistantSidebarProps.activePanel, readerAssistantDetached)
-    : null;
-
-  const handleAssistantPanelResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
-    startAssistantPanelResize(event, {
-      onStart: () => setReaderAssistantPanelResizing(true),
-      onMove: (moveEvent) => {
-        const mainRect = readerMainRef.current?.getBoundingClientRect();
-
-        if (!mainRect) {
-          return;
-        }
-
-        const boundedMaxWidth = Math.min(
-          MAX_ASSISTANT_PANEL_WIDTH,
-          Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.width - 120),
-        );
-        const nextWidth = Math.round(
-          Math.min(
-            boundedMaxWidth,
-            Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.right - moveEvent.clientX),
-          ),
-        );
-
-        latestAssistantPanelWidthRef.current = nextWidth;
-        setReaderAssistantPanelWidth(nextWidth);
-      },
-      onEnd: () => {
-        setReaderAssistantPanelResizing(false);
-        // 只在拖拽结束时写一次，避免拖动过程中每帧同步写 localStorage。
-        persistReaderAssistantPanelWidth();
-      },
-    });
-  };
+  const showReaderAssistantSidebar = shouldRenderAssistantSidebar(hasActiveAssistantSidebar);
 
   const {
     findExistingMineruJson,
@@ -1244,6 +1312,65 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [preferencesOpen, workspaceActive]);
 
+  const handleLibraryBatchTranslatePaperTitles = useCallback(
+    (papers: LiteraturePaper[]) => {
+      void handleBatchTranslatePaperTitles(papers);
+    },
+    [handleBatchTranslatePaperTitles],
+  );
+
+  const handleLibraryBatchExportBib = useCallback(
+    (papers: LiteraturePaper[], mode: 'merged' | 'separate') => {
+      void handleBatchExportBib(papers, mode);
+    },
+    [handleBatchExportBib],
+  );
+
+  const handleLibraryIndexPaperRag = useCallback(
+    (paperId: string) => {
+      void handleIndexPaperRag(paperId);
+    },
+    [handleIndexPaperRag],
+  );
+
+  const handleLibraryBatchRagIndex = useCallback(
+    (options: Parameters<typeof handleBatchRagIndex>[0]) => {
+      void handleBatchRagIndex(options);
+    },
+    [handleBatchRagIndex],
+  );
+
+  const readerCallbacks = useMemo(
+    () => ({
+      onZoteroUserIdChange: handleReaderZoteroUserIdChange,
+      onQaActivePresetChange: handleReaderQaActivePresetChange,
+      onDocumentResolved: handleWorkspaceItemResolved,
+      onLibraryPreviewSync: handleLibraryPreviewSync,
+      onOpenPreferences: handleOpenPreferences,
+      onOpenStandalonePdf: handleReaderOpenStandalonePdf,
+      onAttachTranslatedPdf: handleReaderAttachTranslatedPdf,
+      onBridgeStateChange: handleBridgeStateChange,
+      onTranslationDisplayModeChange: handleReaderTranslationDisplayModeChange,
+      onReaderFontFamilyChange: handleReaderFontFamilyChange,
+      onNotePaperClick: handleNotePaperClick,
+      onPendingNoteAnchorJumpHandled: handlePendingNoteAnchorJumpHandled,
+    }),
+    [
+      handleBridgeStateChange,
+      handleLibraryPreviewSync,
+      handleNotePaperClick,
+      handleOpenPreferences,
+      handlePendingNoteAnchorJumpHandled,
+      handleReaderAttachTranslatedPdf,
+      handleReaderFontFamilyChange,
+      handleReaderOpenStandalonePdf,
+      handleReaderQaActivePresetChange,
+      handleReaderTranslationDisplayModeChange,
+      handleReaderZoteroUserIdChange,
+      handleWorkspaceItemResolved,
+    ],
+  );
+
   return (
     <AppLocaleProvider value={settings.uiLanguage}>
       <div className="relative h-full min-h-0 overflow-hidden bg-[var(--pq-bg-secondary)] text-[var(--pq-text)]">
@@ -1263,18 +1390,18 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                   onTranslatePaper={handleNativeLibraryTranslate}
                   onTranslatePaperTitle={handleNativeLibraryTranslatePaperTitle}
                   onGenerateSummary={handleNativeLibraryGenerateSummary}
-                  onBatchTranslatePaperTitles={(papers) => void handleBatchTranslatePaperTitles(papers)}
+                  onBatchTranslatePaperTitles={handleLibraryBatchTranslatePaperTitles}
                   batchTitleTranslationRunning={batchTitleTranslationRunning}
-                  onBatchExportBib={(papers, mode) => void handleBatchExportBib(papers, mode)}
+                  onBatchExportBib={handleLibraryBatchExportBib}
                   paperActionStates={nativePaperActionStates}
                   metadataLlmPreset={summaryModelPreset ?? translationModelPreset}
                   ragIndexAvailable={ragIndexAvailable}
                   ragBadgeByDocumentKey={ragBadgeByDocumentKey}
                   ragStatusEntriesByDocumentKey={ragStatusByDocumentKey}
                   ragIndexingDocumentKey={ragIndexingDocumentKey}
-                  onIndexPaperRag={(paperId) => void handleIndexPaperRag(paperId)}
-                  onBatchRagIndex={(options) => void handleBatchRagIndex(options)}
-                  onPreviewBatchRagIndex={(options) => previewBatchRagIndex(options)}
+                  onIndexPaperRag={handleLibraryIndexPaperRag}
+                  onBatchRagIndex={handleLibraryBatchRagIndex}
+                  onPreviewBatchRagIndex={previewBatchRagIndex}
                   ragIndexRunning={ragIndexRunning}
                   ragIndexPaused={ragIndexPaused}
                   ragIndexProgress={ragIndexProgress}
@@ -1303,20 +1430,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                     settings={settings}
                     readerApiConfig={readerSecrets}
                     zoteroLocalDataDir={zoteroLocalDataDir}
-                    readerCallbacks={{
-                      onZoteroUserIdChange: handleReaderZoteroUserIdChange,
-                      onQaActivePresetChange: handleReaderQaActivePresetChange,
-                      onDocumentResolved: handleWorkspaceItemResolved,
-                      onLibraryPreviewSync: handleLibraryPreviewSync,
-                      onOpenPreferences: handleOpenPreferences,
-                      onOpenStandalonePdf: handleReaderOpenStandalonePdf,
-                      onAttachTranslatedPdf: handleReaderAttachTranslatedPdf,
-                      onBridgeStateChange: handleBridgeStateChange,
-                      onTranslationDisplayModeChange: handleReaderTranslationDisplayModeChange,
-                      onReaderFontFamilyChange: handleReaderFontFamilyChange,
-                      onNotePaperClick: handleNotePaperClick,
-                      onPendingNoteAnchorJumpHandled: handlePendingNoteAnchorJumpHandled,
-                    }}
+                    readerCallbacks={readerCallbacks}
                     pendingNoteAnchorJump={
                       isNoteAnchorJumpForWorkspace(pendingNoteAnchorJump, item.workspaceId)
                         ? pendingNoteAnchorJump
@@ -1338,38 +1452,14 @@ function Reader({ workspaceActive = true }: ReaderProps) {
               })}
             </div>
 
-            {showReaderAssistantSidebar && activeAssistantSidebarProps ? (
-              <>
-                {effectiveAssistantPanel ? (
-                  <div
-                    role="separator"
-                    aria-orientation="vertical"
-                    aria-label={l('调整问答侧栏宽度', 'Resize assistant sidebar')}
-                    onPointerDown={handleAssistantPanelResizeStart}
-                    className="group relative z-20 ml-auto w-2 shrink-0 cursor-col-resize bg-transparent transition-all duration-200"
-                  >
-                    <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-[var(--pq-border-strong)] transition-all duration-200 group-hover:w-[3px] group-hover:bg-[var(--pq-accent-bg)]" />
-                    <div className="absolute left-1/2 top-1/2 h-14 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--pq-surface-3)] transition-all duration-200 group-hover:w-1.5 group-hover:bg-[var(--pq-accent)]" />
-                  </div>
-                ) : null}
-
-                <aside
-                  className={`flex min-h-0 shrink-0 self-stretch ${
-                    readerAssistantPanelResizing ? 'transition-none' : 'transition-all duration-300'
-                  }`}
-                >
-                  <AssistantSidebar
-                    {...activeAssistantSidebarProps}
-                    panelWidth={readerAssistantPanelWidth}
-                    resizing={readerAssistantPanelResizing}
-                    chatLayoutMode="compact"
-                    chatDetached={readerAssistantDetached}
-                    onDetach={activeReaderBridge?.onDetachAssistant}
-                    onAttachBack={readerAssistantDetached ? activeReaderBridge?.onAttachAssistant : undefined}
-                  />
-                </aside>
-              </>
-            ) : null}
+            <ActiveAssistantSidebar
+              tabId={activeReaderTabId}
+              workspaceActive={workspaceActive}
+              readerMainRef={readerMainRef}
+              l={l}
+              onDetach={activeReaderBridge?.onDetachAssistant}
+              onAttachBack={activeReaderBridge?.onAttachAssistant}
+            />
           </main>
         </div>
 

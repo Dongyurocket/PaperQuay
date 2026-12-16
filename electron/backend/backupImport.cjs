@@ -10,6 +10,7 @@ const { canonicalPath, remapRendererStorage } = require('../../src/shared/render
 const { pathInside, safeRelativePath, safeSegment } = require('./backupSources.cjs');
 const { remapQaSessionPathsInDb } = require('./qaSessionStore.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
+const { AES_SECRET_PREFIX, SAFE_STORAGE_SECRET_PREFIX, encryptSecretValue } = require('./secretStorage.cjs');
 const PACKAGE_VERSION = require('../../package.json').version;
 const SUPPORTED_SCHEMA = { library: 1, notes: 1, rag: 1 };
 const RESTORE_ROOT_NAME = 'PaperQuay-restore';
@@ -127,7 +128,7 @@ async function renameWithWindowsRetry(sourcePath, destinationPath) {
 
 async function writeJsonAtomic(filePath, value) {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
-  const temporaryPath = `${filePath}.tmp`;
+  const temporaryPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   const handle = await fsp.open(temporaryPath, 'w', 0o600);
   try {
     await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`);
@@ -135,11 +136,106 @@ async function writeJsonAtomic(filePath, value) {
   } finally {
     await handle.close();
   }
-  await renameWithWindowsRetry(temporaryPath, filePath);
+  try {
+    await renameWithWindowsRetry(temporaryPath, filePath);
+  } catch (error) {
+    await fsp.rm(temporaryPath, { force: true }).catch(() => {});
+    throw error;
+  }
   const directory = await fsp.open(path.dirname(filePath), 'r').catch(() => null);
   if (directory) {
     try { await syncHandle(directory); } finally { await directory.close(); }
   }
+}
+
+async function reencryptRestoredConfigSecrets(dataDir) {
+  const configPath = path.join(dataDir, '.settings', 'paperquay.config.json');
+  if (!(await exists(configPath))) return { encrypted: false };
+  const config = readJsonSync(configPath, null);
+  if (!isRecord(config) || !Object.prototype.hasOwnProperty.call(config, 'secrets')) {
+    return { encrypted: false };
+  }
+  const hasPlaintextSecrets = isRecord(config.secrets) && Object.keys(config.secrets).length > 0;
+  if (hasPlaintextSecrets) {
+    const encrypted = encryptSecretValue(JSON.stringify(config.secrets), { dataDir });
+    if (
+      typeof encrypted !== 'string'
+      || (!encrypted.startsWith(AES_SECRET_PREFIX) && !encrypted.startsWith(SAFE_STORAGE_SECRET_PREFIX))
+    ) {
+      throw codedError('RESTORE_APPLY_FAILED', 'Failed to encrypt restored API secrets');
+    }
+    config.secretsEncrypted = encrypted;
+  }
+  delete config.secrets;
+  await writeJsonAtomic(configPath, config);
+  return { encrypted: hasPlaintextSecrets };
+}
+
+async function scrubPlaintextSecretsInDir(targetDir) {
+  if (!targetDir || !(await exists(targetDir))) return;
+  const configPath = path.join(targetDir, '.settings', 'paperquay.config.json');
+  if (await exists(configPath)) {
+    const config = readJsonSync(configPath, null);
+    if (isRecord(config) && Object.prototype.hasOwnProperty.call(config, 'secrets')) {
+      delete config.secrets;
+      await writeJsonAtomic(configPath, config).catch(() => {});
+    }
+  }
+  const rendererPath = path.join(targetDir, '.settings', 'renderer-local-storage.json');
+  if (await exists(rendererPath)) {
+    const rendererState = readJsonSync(rendererPath, null);
+    if (isRecord(rendererState) && Object.prototype.hasOwnProperty.call(rendererState, 'paper-reader-secrets-v1')) {
+      delete rendererState['paper-reader-secrets-v1'];
+      await writeJsonAtomic(rendererPath, rendererState).catch(() => {});
+    }
+  }
+}
+
+function uniquePreImportPathSync(basePath, stamp) {
+  let candidate = `${basePath}.pre-import-${stamp}`;
+  let counter = 1;
+  while (fs.existsSync(candidate)) {
+    candidate = `${basePath}.pre-import-${stamp}-${counter}`;
+    counter += 1;
+  }
+  return candidate;
+}
+
+async function ensureUniquePreImportPath(candidatePath) {
+  if (!(await exists(candidatePath))) return candidatePath;
+  const match = candidatePath.match(/^(.*\.pre-import-\d+)(?:-\d+)?$/);
+  const prefix = match ? match[1] : candidatePath;
+  let counter = 1;
+  while (await exists(`${prefix}-${counter}`)) counter += 1;
+  return `${prefix}-${counter}`;
+}
+
+function ensureCompletedSwaps(pending) {
+  if (!isRecord(pending.completedSwaps)) {
+    pending.completedSwaps = {
+      dataDir: false,
+      libraryStorageDir: false,
+      translatedPdfDir: false,
+    };
+  } else {
+    pending.completedSwaps = {
+      dataDir: pending.completedSwaps.dataDir === true,
+      libraryStorageDir: pending.completedSwaps.libraryStorageDir === true,
+      translatedPdfDir: pending.completedSwaps.translatedPdfDir === true,
+    };
+  }
+  return pending.completedSwaps;
+}
+
+function buildDataPreImportMetadata(pending) {
+  return {
+    oldLibraryDir: pending.oldLibraryDir || null,
+    libraryStorageTarget: pending.targets?.libraryStorageDir || '',
+    oldTranslatedPdfDir: pending.oldTranslatedPdfDir || null,
+    translatedPdfTarget: pending.targets?.translatedPdfDir || '',
+    previous: isRecord(pending.previous) ? { ...pending.previous } : {},
+    sizeEstimate: isRecord(pending.sizeEstimate) ? { ...pending.sizeEstimate } : null,
+  };
 }
 
 function readJsonSync(filePath, fallback = null) {
@@ -846,10 +942,10 @@ async function stageBackupImport(context, input, dependencies) {
   const previousLibraryRealDir = realpathOrSelf(previousLibraryStorageDir);
   const stamp = Date.now();
   const oldLibraryDir = isExistingDirectory(libraryStorageDir)
-    ? `${libraryStorageDir}.pre-import-${stamp}`
+    ? uniquePreImportPathSync(libraryStorageDir, stamp)
     : null;
   const oldTranslatedPdfDir = !pathInside(libraryStorageDir, translatedPdfDir) && isExistingDirectory(translatedPdfDir)
-    ? `${translatedPdfDir}.pre-import-${stamp}`
+    ? uniquePreImportPathSync(translatedPdfDir, stamp)
     : null;
   const previous = {
     libraryStorageDir: previousLibraryStorageDir,
@@ -975,9 +1071,14 @@ async function stageBackupImport(context, input, dependencies) {
       stagingDataDir,
       stagingAssetsDir,
       rendererSnapshotPath: snapshotPath,
-      oldDataDir: `${base.dataDir}.pre-import-${Date.now()}`,
+      oldDataDir: uniquePreImportPathSync(base.dataDir, stamp),
       oldLibraryDir,
       oldTranslatedPdfDir,
+      completedSwaps: {
+        dataDir: false,
+        libraryStorageDir: false,
+        translatedPdfDir: false,
+      },
       targets,
       previous,
       sourceRoots: manifest.sourceRoots || {},
@@ -994,6 +1095,7 @@ async function stageBackupImport(context, input, dependencies) {
     await writeJsonAtomic(base.pendingPath, pending);
     return { ok: true, restoreId, restartRequired: true };
   } catch (error) {
+    await scrubPlaintextSecretsInDir(stagingDataDir).catch(() => {});
     await Promise.all([
       fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {}),
       fsp.rm(stagingAssetsDir, { recursive: true, force: true }).catch(() => {}),
@@ -1013,14 +1115,101 @@ function readLibrarySettings(databasePath) {
   } catch { return {}; }
 }
 
-async function moveDirectory(source, destination) {
-  await fsp.mkdir(path.dirname(destination), { recursive: true });
-  try { await fsp.rename(source, destination); }
-  catch (error) {
-    if (!['EXDEV', 'EACCES', 'EPERM'].includes(error.code)) throw error;
-    await fsp.cp(source, destination, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: false });
-    await fsp.rm(source, { recursive: true, force: true });
+const MOVE_RETRY_DELAYS_MS = Object.freeze([100, 200, 400, 800]);
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function renameDirectoryWithBackoff(
+  source,
+  destination,
+  {
+    retryDelaysMs = MOVE_RETRY_DELAYS_MS,
+    renameSyncFn = fs.renameSync,
+    sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = {},
+) {
+  const totalAttempts = retryDelaysMs.length + 1;
+  for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+    try {
+      renameSyncFn(source, destination);
+      return;
+    } catch (error) {
+      if (!RETRYABLE_RENAME_CODES.has(error?.code) || attempt === totalAttempts - 1) {
+        throw error;
+      }
+      await sleepFn(retryDelaysMs[attempt]);
+    }
   }
+}
+
+async function verifyCopiedDirectory(sourceDir, copiedDir) {
+  const stack = [''];
+  while (stack.length > 0) {
+    const rel = stack.pop();
+    const srcCurrent = rel ? path.join(sourceDir, rel) : sourceDir;
+    const dstCurrent = rel ? path.join(copiedDir, rel) : copiedDir;
+    const srcEntries = await fsp.readdir(srcCurrent, { withFileTypes: true });
+    const dstEntries = await fsp.readdir(dstCurrent, { withFileTypes: true });
+    if (srcEntries.length !== dstEntries.length) {
+      throw codedError('RESTORE_APPLY_FAILED', `Cross-device copy entry count mismatch at ${rel || '.'}`);
+    }
+    for (const entry of srcEntries) {
+      const childRel = rel ? path.join(rel, entry.name) : entry.name;
+      const srcChild = path.join(srcCurrent, entry.name);
+      const dstChild = path.join(dstCurrent, entry.name);
+      const [srcStat, dstStat] = await Promise.all([fsp.lstat(srcChild), fsp.lstat(dstChild)]);
+      if (srcStat.isDirectory()) {
+        if (!dstStat.isDirectory()) {
+          throw codedError('RESTORE_APPLY_FAILED', `Cross-device copy type mismatch for ${childRel}`);
+        }
+        stack.push(childRel);
+      } else if (srcStat.isFile()) {
+        if (!dstStat.isFile() || srcStat.size !== dstStat.size) {
+          throw codedError('RESTORE_APPLY_FAILED', `Cross-device copy size mismatch for ${childRel}`);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * @param {string} source
+ * @param {string} destination
+ * @param {Record<string, any>} [options]
+ */
+async function moveDirectory(source, destination, options = {}) {
+  const {
+    retryDelaysMs = MOVE_RETRY_DELAYS_MS,
+    renameSyncFn = fs.renameSync,
+    sleepFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    cpFn = fsp.cp,
+    rmFn = fsp.rm,
+    verifyFn = verifyCopiedDirectory,
+  } = options;
+  await fsp.mkdir(path.dirname(destination), { recursive: true });
+  try {
+    await renameDirectoryWithBackoff(source, destination, { retryDelaysMs, renameSyncFn, sleepFn });
+    return;
+  } catch (error) {
+    if (error?.code !== 'EXDEV') throw error;
+  }
+  const tempDestination = path.join(
+    path.dirname(destination),
+    `.tmp-move-${path.basename(destination)}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`,
+  );
+  try {
+    await cpFn(source, tempDestination, {
+      recursive: true,
+      errorOnExist: true,
+      force: false,
+      verbatimSymlinks: false,
+    });
+    await verifyFn(source, tempDestination);
+    await renameDirectoryWithBackoff(tempDestination, destination, { retryDelaysMs, renameSyncFn, sleepFn });
+  } catch (copyError) {
+    await rmFn(tempDestination, { recursive: true, force: true }).catch(() => {});
+    throw copyError;
+  }
+  await rmFn(source, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 async function copyTreeNoOverwrite(source, destination, warnings, prefix = '') {
@@ -1046,21 +1235,41 @@ async function copyTreeNoOverwrite(source, destination, warnings, prefix = '') {
   }
 }
 
-async function installAssets(pending) {
+async function installAssets(base, pending, moveDir = moveDirectory) {
+  ensureCompletedSwaps(pending);
   const libraryStage = path.join(pending.stagingAssetsDir, 'library');
   const translatedStage = path.join(pending.stagingAssetsDir, 'translated');
   const mineruStage = path.join(pending.stagingAssetsDir, 'derived', 'mineru');
   const vaultStage = path.join(pending.stagingAssetsDir, 'notes-vault');
-  if (pending.oldLibraryDir && await exists(pending.targets.libraryStorageDir) && !(await exists(pending.oldLibraryDir))) {
-    await moveDirectory(pending.targets.libraryStorageDir, pending.oldLibraryDir);
-    await writePreImportMarker(pending.oldLibraryDir, 'library', pending.restoreId);
+
+  if (!pending.completedSwaps.libraryStorageDir) {
+    if (pending.oldLibraryDir && await exists(pending.targets.libraryStorageDir) && !(await exists(pending.oldLibraryDir))) {
+      await moveDir(pending.targets.libraryStorageDir, pending.oldLibraryDir);
+      pending.completedSwaps.libraryStorageDir = true;
+      await persistStep(base, pending, 'swapping');
+      await writePreImportMarker(pending.oldLibraryDir, 'library', pending.restoreId);
+    }
+    await copyTreeNoOverwrite(libraryStage, pending.targets.libraryStorageDir, pending.warnings);
+    if (!pending.completedSwaps.libraryStorageDir && await exists(libraryStage)) {
+      pending.completedSwaps.libraryStorageDir = true;
+      await persistStep(base, pending, 'swapping');
+    }
   }
-  if (pending.oldTranslatedPdfDir && await exists(pending.targets.translatedPdfDir) && !(await exists(pending.oldTranslatedPdfDir))) {
-    await moveDirectory(pending.targets.translatedPdfDir, pending.oldTranslatedPdfDir);
-    await writePreImportMarker(pending.oldTranslatedPdfDir, 'translated', pending.restoreId);
+
+  if (!pending.completedSwaps.translatedPdfDir) {
+    if (pending.oldTranslatedPdfDir && await exists(pending.targets.translatedPdfDir) && !(await exists(pending.oldTranslatedPdfDir))) {
+      await moveDir(pending.targets.translatedPdfDir, pending.oldTranslatedPdfDir);
+      pending.completedSwaps.translatedPdfDir = true;
+      await persistStep(base, pending, 'swapping');
+      await writePreImportMarker(pending.oldTranslatedPdfDir, 'translated', pending.restoreId);
+    }
+    await copyTreeNoOverwrite(translatedStage, pending.targets.translatedPdfDir, pending.warnings);
+    if (!pending.completedSwaps.translatedPdfDir && await exists(translatedStage)) {
+      pending.completedSwaps.translatedPdfDir = true;
+      await persistStep(base, pending, 'swapping');
+    }
   }
-  await copyTreeNoOverwrite(libraryStage, pending.targets.libraryStorageDir, pending.warnings);
-  await copyTreeNoOverwrite(translatedStage, pending.targets.translatedPdfDir, pending.warnings);
+
   if (await exists(mineruStage)) await installMineruCache(mineruStage, pending.targets.mineruCacheDir, pending.sourceRoots, pending.warnings);
   if (pending.targets.notesVaultDir && await exists(vaultStage)) await mergeVault(vaultStage, pending.targets.notesVaultDir, pending.warnings);
 }
@@ -1116,27 +1325,77 @@ async function copyTreeNoOverwriteFile(source, destination, warnings, relative) 
   }
 }
 
-async function installRollbackAssets(pending) {
-  const libraryDestination = pending.rollbackLibraryDestination || pending.targets.libraryStorageDir;
+async function installRollbackAssets(base, pending, moveDir = moveDirectory) {
+  ensureCompletedSwaps(pending);
+  const restoreLibraryDir = pending.targets?.libraryStorageDir || '';
+  const libraryDestination = pending.rollbackLibraryDestination || restoreLibraryDir;
   const currentLibrary = pending.rollbackCurrentLibraryDir || libraryDestination;
-  const displacedLibrary = currentLibrary ? `${currentLibrary}.rolledback-${pending.restoreId}` : '';
-  if (currentLibrary && await exists(currentLibrary) && !(await exists(displacedLibrary))) {
-    await moveDirectory(currentLibrary, displacedLibrary);
-  }
-  if (pending.rollbackLibraryDir && await exists(pending.rollbackLibraryDir) && !(await exists(libraryDestination))) {
-    await moveDirectory(pending.rollbackLibraryDir, libraryDestination);
-    await fsp.rm(path.join(libraryDestination, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+  const hasRollbackLibrary = Boolean(pending.rollbackLibraryDir && libraryDestination);
+  const libraryTargetToDisplace = hasRollbackLibrary
+    ? libraryDestination
+    : (currentLibrary && (!restoreLibraryDir || comparableResolvedPath(currentLibrary) !== comparableResolvedPath(restoreLibraryDir))
+      ? currentLibrary
+      : '');
+  const displacedLibrary = libraryTargetToDisplace
+    ? `${libraryTargetToDisplace}.rolledback-${pending.restoreId}`
+    : '';
+
+  if (!pending.completedSwaps.libraryStorageDir) {
+    let libraryTouched = false;
+    if (libraryTargetToDisplace && await exists(libraryTargetToDisplace) && !(await exists(displacedLibrary))) {
+      await moveDir(libraryTargetToDisplace, displacedLibrary);
+      pending.rollbackDisplacedLibraryTarget = libraryTargetToDisplace;
+      pending.rollbackDisplacedLibraryDir = displacedLibrary;
+      await persistStep(base, pending, 'swapping');
+      libraryTouched = true;
+    }
+    if (hasRollbackLibrary && await exists(pending.rollbackLibraryDir) && !(await exists(libraryDestination))) {
+      await moveDir(pending.rollbackLibraryDir, libraryDestination);
+      libraryTouched = true;
+    }
+    if (libraryTouched) {
+      pending.completedSwaps.libraryStorageDir = true;
+      await persistStep(base, pending, 'swapping');
+    }
   }
 
-  const translatedDestination = pending.rollbackTranslatedDestination || pending.targets.translatedPdfDir;
+  const restoreTranslatedDir = pending.targets?.translatedPdfDir || '';
+  const translatedDestination = pending.rollbackTranslatedDestination || restoreTranslatedDir;
   const currentTranslated = pending.rollbackCurrentTranslatedPdfDir || translatedDestination;
-  const displacedTranslated = currentTranslated ? `${currentTranslated}.rolledback-${pending.restoreId}` : '';
-  if (currentTranslated && await exists(currentTranslated) && !(await exists(displacedTranslated))) {
-    await moveDirectory(currentTranslated, displacedTranslated);
-  }
-  if (pending.rollbackTranslatedPdfDir && await exists(pending.rollbackTranslatedPdfDir) && !(await exists(translatedDestination))) {
-    await moveDirectory(pending.rollbackTranslatedPdfDir, translatedDestination);
-    await fsp.rm(path.join(translatedDestination, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+  const hasRollbackTranslated = Boolean(pending.rollbackTranslatedPdfDir && translatedDestination);
+  const translatedInsideLibrary = Boolean(
+    currentTranslated && (
+      (libraryDestination && pathInside(libraryDestination, currentTranslated))
+      || (currentLibrary && pathInside(currentLibrary, currentTranslated))
+    ),
+  );
+  const translatedTargetToDisplace = hasRollbackTranslated
+    ? translatedDestination
+    : (currentTranslated && !translatedInsideLibrary
+      && (!restoreTranslatedDir || comparableResolvedPath(currentTranslated) !== comparableResolvedPath(restoreTranslatedDir))
+      ? currentTranslated
+      : '');
+  const displacedTranslated = translatedTargetToDisplace
+    ? `${translatedTargetToDisplace}.rolledback-${pending.restoreId}`
+    : '';
+
+  if (!pending.completedSwaps.translatedPdfDir) {
+    let translatedTouched = false;
+    if (translatedTargetToDisplace && await exists(translatedTargetToDisplace) && !(await exists(displacedTranslated))) {
+      await moveDir(translatedTargetToDisplace, displacedTranslated);
+      pending.rollbackDisplacedTranslatedTarget = translatedTargetToDisplace;
+      pending.rollbackDisplacedTranslatedDir = displacedTranslated;
+      await persistStep(base, pending, 'swapping');
+      translatedTouched = true;
+    }
+    if (hasRollbackTranslated && await exists(pending.rollbackTranslatedPdfDir) && !(await exists(translatedDestination))) {
+      await moveDir(pending.rollbackTranslatedPdfDir, translatedDestination);
+      translatedTouched = true;
+    }
+    if (translatedTouched) {
+      pending.completedSwaps.translatedPdfDir = true;
+      await persistStep(base, pending, 'swapping');
+    }
   }
 }
 
@@ -1205,6 +1464,9 @@ async function cleanupOrphanBackupImports(appPaths, { maxAgeMs = 24 * 60 * 60 * 
       const stat = await fsp.stat(candidate).catch(() => null);
       const age = stat ? Date.now() - stat.mtimeMs : 0;
       if (alive === true || (alive === null && age < maxAgeMs)) continue;
+      if (isImportStage) {
+        await scrubPlaintextSecretsInDir(path.join(candidate, 'data')).catch(() => {});
+      }
       await fsp.rm(candidate, { recursive: true, force: true });
       removed.push(candidate);
     }
@@ -1216,8 +1478,13 @@ async function cleanupOrphanBackupImports(appPaths, { maxAgeMs = 24 * 60 * 60 * 
  * @param {any} appPaths
  * @param {Record<string, any>} [options]
  */
-async function applyPendingBackupRestore(appPaths, { dialog, marker, onError } = {}) {
+async function applyPendingBackupRestore(
+  appPaths,
+  { dialog, marker, onError, moveDirectory: customMoveDirectory, rollbackMoveDirectory } = {},
+) {
   const base = rootPaths(getAppPaths(appPaths));
+  const moveDir = typeof customMoveDirectory === 'function' ? customMoveDirectory : moveDirectory;
+  const rollbackMoveDir = typeof rollbackMoveDirectory === 'function' ? rollbackMoveDirectory : moveDirectory;
   let pending = readJsonSync(base.pendingPath, null);
   if (!pending) return { rendererRestorePayload: null, restored: false, dataDir: base.dataDir };
   if (!validPending(pending)) {
@@ -1228,23 +1495,33 @@ async function applyPendingBackupRestore(appPaths, { dialog, marker, onError } =
     ? pending.rendererSnapshotPath
     : path.join(pending.stagingDataDir, '.settings', 'renderer-restore.json');
   try {
+    ensureCompletedSwaps(pending);
     if (marker) await marker(base.dataDir);
     if (pending.step === 'prepared') {
       if (!(await exists(pending.stagingDataDir))) throw codedError('STAGING_MISSING', 'Restore staging data is missing');
-      if (await exists(pending.oldDataDir)) pending.oldDataDir = `${pending.oldDataDir}-${Date.now()}`;
+      if (await exists(pending.oldDataDir)) pending.oldDataDir = await ensureUniquePreImportPath(pending.oldDataDir);
       await persistStep(base, pending, 'swapping');
     }
     if (pending.step === 'swapping') {
-      if (await exists(base.dataDir) && !(await exists(pending.oldDataDir))) {
-        await moveDirectory(base.dataDir, pending.oldDataDir);
-        await writePreImportMarker(pending.oldDataDir, 'data', pending.restoreId);
+      if (!pending.completedSwaps.dataDir) {
+        if (await exists(base.dataDir) && !(await exists(pending.oldDataDir))) {
+          await moveDir(base.dataDir, pending.oldDataDir);
+          if (pending.mode !== 'rollback') {
+            await writePreImportMarker(pending.oldDataDir, 'data', pending.restoreId, buildDataPreImportMetadata(pending));
+          }
+        }
+        if (!(await exists(base.dataDir)) && await exists(pending.stagingDataDir)) {
+          await moveDir(pending.stagingDataDir, base.dataDir);
+        }
+        if (!(await exists(base.dataDir))) throw codedError('RESTORE_APPLY_FAILED', 'Neither the new nor old data directory is available');
+        pending.completedSwaps.dataDir = true;
+        await persistStep(base, pending, 'swapping');
       }
-      if (!(await exists(base.dataDir)) && await exists(pending.stagingDataDir)) await moveDirectory(pending.stagingDataDir, base.dataDir);
-      if (!(await exists(base.dataDir))) throw codedError('RESTORE_APPLY_FAILED', 'Neither the new nor old data directory is available');
-      if (pending.mode === 'rollback') await installRollbackAssets(pending);
+      await reencryptRestoredConfigSecrets(base.dataDir);
+      if (pending.mode === 'rollback') await installRollbackAssets(base, pending, moveDir);
       else {
         pending.warnings = Array.isArray(pending.warnings) ? pending.warnings : [];
-        await installAssets(pending);
+        await installAssets(base, pending, moveDir);
         const libraryDbPath = path.join(base.dataDir, 'paperquay-library.sqlite');
         if (await exists(libraryDbPath)) {
           const rebind = updateLibraryPaths(libraryDbPath, {
@@ -1315,6 +1592,19 @@ async function applyPendingBackupRestore(appPaths, { dialog, marker, onError } =
         });
         await writeJsonAtomic(historyPath, records.slice(0, 5));
       }
+      if (pending.mode === 'rollback') {
+        await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+        if (pending.rollbackLibraryDir) {
+          const libDest = pending.rollbackLibraryDestination || pending.targets?.libraryStorageDir;
+          if (libDest) await fsp.rm(path.join(libDest, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+        }
+        if (pending.rollbackTranslatedPdfDir) {
+          const transDest = pending.rollbackTranslatedDestination || pending.targets?.translatedPdfDir;
+          if (transDest) await fsp.rm(path.join(transDest, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+        }
+      } else {
+        await scrubPlaintextSecretsInDir(pending.stagingDataDir).catch(() => {});
+      }
       await fsp.rm(pending.stagingDir, { recursive: true, force: true }).catch(() => {});
       await fsp.rm(pending.stagingAssetsDir, { recursive: true, force: true }).catch(() => {});
       await fsp.rm(base.pendingPath, { force: true });
@@ -1323,7 +1613,7 @@ async function applyPendingBackupRestore(appPaths, { dialog, marker, onError } =
     }
     return { rendererRestorePayload: readJsonSync(rendererPath, null), restored: true, dataDir: base.dataDir, restoreId: pending.restoreId };
   } catch (error) {
-    await rollbackFailedRestore(base, pending, error, { dialog, onError });
+    await rollbackFailedRestore(base, pending, error, { dialog, onError, moveDir: rollbackMoveDir });
     throw error;
   }
 }
@@ -1402,35 +1692,140 @@ async function repairRestoredBackupPaths(appPaths) {
  * @param {any} error
  * @param {Record<string, any>} [options]
  */
-async function rollbackFailedRestore(base, pending, error, { dialog, onError } = {}) {
+async function rollbackFailedRestore(base, pending, error, { dialog, onError, moveDir = moveDirectory } = {}) {
+  const swaps = ensureCompletedSwaps(pending);
   const failedDir = `${base.dataDir}.failed-${pending.restoreId}`;
-  const swapped = await exists(pending.oldDataDir);
+  const dataPartiallyDisplaced = !(await exists(base.dataDir))
+    && Boolean(pending.oldDataDir && await exists(pending.oldDataDir));
+  const dataWasSwapped = swaps.dataDir || dataPartiallyDisplaced;
+  let firstRollbackError = null;
+  const runRollbackStep = async (fn) => {
+    try {
+      await fn();
+    } catch (stepError) {
+      if (!firstRollbackError) firstRollbackError = stepError;
+    }
+  };
+
   try {
-    if (swapped) {
-      if (await exists(base.dataDir) && !(await exists(failedDir))) await moveDirectory(base.dataDir, failedDir);
-      if (!(await exists(base.dataDir))) {
-        await moveDirectory(pending.oldDataDir, base.dataDir);
-        await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
-      }
-      if (pending.mode !== 'rollback') {
-        if (pending.oldLibraryDir && await exists(pending.oldLibraryDir)) {
-          if (await exists(pending.targets.libraryStorageDir)) {
-            await moveDirectory(pending.targets.libraryStorageDir, `${pending.targets.libraryStorageDir}.failed-${pending.restoreId}`);
+    if (pending.mode === 'rollback') {
+      // Strictly reverse order of completedSwaps: translatedPdfDir -> libraryStorageDir -> dataDir
+      const translatedDestination = pending.rollbackTranslatedDestination || pending.targets?.translatedPdfDir || '';
+      const displacedTranslatedTarget = pending.rollbackDisplacedTranslatedTarget
+        || (pending.rollbackTranslatedPdfDir ? translatedDestination : (pending.rollbackCurrentTranslatedPdfDir || translatedDestination));
+      const displacedTranslatedDir = pending.rollbackDisplacedTranslatedDir
+        || (displacedTranslatedTarget ? `${displacedTranslatedTarget}.rolledback-${pending.restoreId}` : '');
+      if (swaps.translatedPdfDir || (displacedTranslatedDir && await exists(displacedTranslatedDir))) {
+        await runRollbackStep(async () => {
+          if (
+            pending.rollbackTranslatedPdfDir
+            && translatedDestination
+            && await exists(translatedDestination)
+            && !(await exists(pending.rollbackTranslatedPdfDir))
+          ) {
+            await moveDir(translatedDestination, pending.rollbackTranslatedPdfDir);
           }
-          await moveDirectory(pending.oldLibraryDir, pending.targets.libraryStorageDir);
-          await fsp.rm(path.join(pending.targets.libraryStorageDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
-        }
-        if (pending.oldTranslatedPdfDir && await exists(pending.oldTranslatedPdfDir)) {
-          if (await exists(pending.targets.translatedPdfDir)) await moveDirectory(pending.targets.translatedPdfDir, `${pending.targets.translatedPdfDir}.failed-${pending.restoreId}`);
-          await moveDirectory(pending.oldTranslatedPdfDir, pending.targets.translatedPdfDir);
-          await fsp.rm(path.join(pending.targets.translatedPdfDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
-        }
+          if (
+            displacedTranslatedTarget
+            && displacedTranslatedDir
+            && await exists(displacedTranslatedDir)
+            && !(await exists(displacedTranslatedTarget))
+          ) {
+            await moveDir(displacedTranslatedDir, displacedTranslatedTarget);
+          }
+        });
+      }
+
+      const libraryDestination = pending.rollbackLibraryDestination || pending.targets?.libraryStorageDir || '';
+      const displacedLibraryTarget = pending.rollbackDisplacedLibraryTarget
+        || (pending.rollbackLibraryDir ? libraryDestination : (pending.rollbackCurrentLibraryDir || libraryDestination));
+      const displacedLibraryDir = pending.rollbackDisplacedLibraryDir
+        || (displacedLibraryTarget ? `${displacedLibraryTarget}.rolledback-${pending.restoreId}` : '');
+      if (swaps.libraryStorageDir || (displacedLibraryDir && await exists(displacedLibraryDir))) {
+        await runRollbackStep(async () => {
+          if (
+            pending.rollbackLibraryDir
+            && libraryDestination
+            && await exists(libraryDestination)
+            && !(await exists(pending.rollbackLibraryDir))
+          ) {
+            await moveDir(libraryDestination, pending.rollbackLibraryDir);
+          }
+          if (
+            displacedLibraryTarget
+            && displacedLibraryDir
+            && await exists(displacedLibraryDir)
+            && !(await exists(displacedLibraryTarget))
+          ) {
+            await moveDir(displacedLibraryDir, displacedLibraryTarget);
+          }
+        });
+      }
+
+      if (dataWasSwapped) {
+        const originalSelectedDir = pending.restoreDir || pending.stagingDataDir;
+        await runRollbackStep(async () => {
+          if (await exists(base.dataDir) && originalSelectedDir && !(await exists(originalSelectedDir))) {
+            await moveDir(base.dataDir, originalSelectedDir);
+          }
+          if (!(await exists(base.dataDir)) && pending.oldDataDir && await exists(pending.oldDataDir)) {
+            await moveDir(pending.oldDataDir, base.dataDir);
+            await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+          }
+        });
+      }
+    } else {
+      // Import mode: strictly reverse order of completedSwaps: translatedPdfDir -> libraryStorageDir -> dataDir
+      if (swaps.translatedPdfDir) {
+        await runRollbackStep(async () => {
+          if (pending.oldTranslatedPdfDir && await exists(pending.oldTranslatedPdfDir)) {
+            if (await exists(pending.targets.translatedPdfDir)) {
+              await moveDir(pending.targets.translatedPdfDir, `${pending.targets.translatedPdfDir}.failed-${pending.restoreId}`);
+            }
+            await moveDir(pending.oldTranslatedPdfDir, pending.targets.translatedPdfDir);
+            await fsp.rm(path.join(pending.targets.translatedPdfDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+          }
+        });
+      }
+
+      if (swaps.libraryStorageDir) {
+        await runRollbackStep(async () => {
+          if (pending.oldLibraryDir && await exists(pending.oldLibraryDir)) {
+            if (await exists(pending.targets.libraryStorageDir)) {
+              await moveDir(pending.targets.libraryStorageDir, `${pending.targets.libraryStorageDir}.failed-${pending.restoreId}`);
+            }
+            await moveDir(pending.oldLibraryDir, pending.targets.libraryStorageDir);
+            await fsp.rm(path.join(pending.targets.libraryStorageDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+          }
+        });
+      }
+
+      if (dataWasSwapped) {
+        await runRollbackStep(async () => {
+          if (await exists(base.dataDir)) {
+            await scrubPlaintextSecretsInDir(base.dataDir).catch(() => {});
+            if (!(await exists(failedDir))) {
+              await moveDir(base.dataDir, failedDir);
+            }
+            await scrubPlaintextSecretsInDir(failedDir).catch(() => {});
+          }
+          if (!(await exists(base.dataDir)) && pending.oldDataDir && await exists(pending.oldDataDir)) {
+            await moveDir(pending.oldDataDir, base.dataDir);
+            await fsp.rm(path.join(base.dataDir, PRE_IMPORT_MARKER_FILE), { force: true }).catch(() => {});
+          }
+        });
       }
     }
-    const restoreError = { code: error.code || 'RESTORE_APPLY_FAILED', message: error.message, restoreId: pending.restoreId, dataWasSwapped: swapped };
+
+    const restoreError = {
+      code: error.code || 'RESTORE_APPLY_FAILED',
+      message: error.message,
+      restoreId: pending.restoreId,
+      dataWasSwapped,
+    };
     await writeJsonAtomic(path.join(base.dataDir, '.settings', 'restore-error.json'), restoreError).catch(() => {});
     await fsp.rm(path.join(base.dataDir, '.settings', 'renderer-restore.json'), { force: true }).catch(() => {});
-    if (swapped && pending.rendererSnapshotPath && await exists(pending.rendererSnapshotPath)) {
+    if (pending.mode !== 'rollback' && dataWasSwapped && pending.rendererSnapshotPath && await exists(pending.rendererSnapshotPath)) {
       const snapshot = readJsonSync(pending.rendererSnapshotPath, {});
       const rollbackPayload = {
         restoreId: crypto.randomUUID(), mode: 'rollback', state: isRecord(snapshot) ? snapshot : {},
@@ -1438,9 +1833,13 @@ async function rollbackFailedRestore(base, pending, error, { dialog, onError } =
       };
       await writeJsonAtomic(path.join(base.dataDir, '.settings', 'renderer-restore.json'), rollbackPayload);
     }
+    if (firstRollbackError && onError) await onError(firstRollbackError);
   } catch (rollbackError) {
     if (onError) await onError(rollbackError);
   } finally {
+    if (pending.mode !== 'rollback') {
+      await scrubPlaintextSecretsInDir(pending.stagingDataDir).catch(() => {});
+    }
     await fsp.rm(pending.stagingDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(pending.stagingAssetsDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(base.pendingPath, { force: true }).catch(() => {});
@@ -1460,14 +1859,41 @@ async function prepareRollback(context, { oldDataDir, currentRendererState = {} 
     throw codedError('UNSAFE_DESTINATION', 'Rollback source must be a PaperQuay.pre-import-* directory under userData');
   }
   if (!(await exists(selected))) throw codedError('OLD_DATA_NOT_FOUND', 'Rollback directory does not exist');
-  const priorSummary = readJsonSync(path.join(base.dataDir, '.settings', 'restore-summary.json'), {});
+  const marker = readPreImportMarker(selected);
+  const hasMarkerMetadata = hasCompanionRollbackMetadata(marker);
+  const priorSummary = hasMarkerMetadata
+    ? {}
+    : readJsonSync(path.join(base.dataDir, '.settings', 'restore-summary.json'), {});
   const selectedLibrarySettings = readLibrarySettings(path.join(selected, 'paperquay-library.sqlite'));
-  const previous = priorSummary.previous || {};
+  const currentLibrarySettings = readLibrarySettings(base.libraryDatabasePath);
+  const previous = hasMarkerMetadata
+    ? (isRecord(marker.previous) ? marker.previous : {})
+    : (isRecord(priorSummary.previous) ? priorSummary.previous : {});
   const restoreLibraryDir = previous.libraryStorageDir || selectedLibrarySettings.storageDir || '';
-  const restoreTranslatedDir = previous.translatedPdfDir || (restoreLibraryDir ? path.join(restoreLibraryDir, 'translated-pdfs') : '');
-  const restoreVaultDir = previous.notesVaultDir || '';
+  const restoreTranslatedDir = previous.translatedPdfDir
+    || selectedLibrarySettings.translatedPdfDir
+    || (restoreLibraryDir ? path.join(restoreLibraryDir, 'translated-pdfs') : '');
+  const restoreVaultDir = previous.notesVaultDir || selectedLibrarySettings.notesVaultDir || '';
+  const rollbackLibraryDir = hasMarkerMetadata
+    ? (typeof marker.oldLibraryDir === 'string' && marker.oldLibraryDir ? marker.oldLibraryDir : null)
+    : (priorSummary.oldLibraryDir || null);
+  const rollbackLibraryDestination = hasMarkerMetadata
+    ? (marker.libraryStorageTarget || restoreLibraryDir)
+    : (priorSummary.targets?.libraryStorageDir || restoreLibraryDir);
+  const rollbackTranslatedPdfDir = hasMarkerMetadata
+    ? (typeof marker.oldTranslatedPdfDir === 'string' && marker.oldTranslatedPdfDir ? marker.oldTranslatedPdfDir : null)
+    : (priorSummary.oldTranslatedPdfDir || null);
+  const rollbackTranslatedDestination = hasMarkerMetadata
+    ? (marker.translatedPdfTarget || restoreTranslatedDir)
+    : (priorSummary.targets?.translatedPdfDir || restoreTranslatedDir);
+  const rollbackCurrentLibraryDir = currentLibrarySettings.storageDir
+    || (hasMarkerMetadata ? '' : priorSummary.targets?.libraryStorageDir)
+    || '';
+  const rollbackCurrentTranslatedPdfDir = currentLibrarySettings.translatedPdfDir
+    || (hasMarkerMetadata ? '' : priorSummary.targets?.translatedPdfDir)
+    || '';
   const restoreId = `rollback-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-  const currentDataDir = `${base.dataDir}.rolledback-${Date.now()}`;
+  const currentDataDir = `${base.dataDir}.rolledback-${restoreId}`;
   const rendererSnapshotPath = path.join(selected, '.settings', 'renderer-local-storage.pre-import.json');
   const stagingDir = path.join(base.restoreRoot, restoreId);
   await fsp.mkdir(stagingDir, { recursive: true, mode: 0o700 });
@@ -1478,6 +1904,11 @@ async function prepareRollback(context, { oldDataDir, currentRendererState = {} 
     createdAt: new Date().toISOString(),
     mode: 'rollback',
     step: 'prepared',
+    completedSwaps: {
+      dataDir: false,
+      libraryStorageDir: false,
+      translatedPdfDir: false,
+    },
     stagingDir,
     stagingDataDir: selected,
     stagingAssetsDir: path.join(path.dirname(selected), `.pq-rollback-${restoreId}`),
@@ -1492,12 +1923,12 @@ async function prepareRollback(context, { oldDataDir, currentRendererState = {} 
       remotePdfDownloadDir: base.remotePdfDownloadDir,
       notesVaultDir: restoreVaultDir,
     },
-    rollbackCurrentLibraryDir: priorSummary.targets?.libraryStorageDir || readLibrarySettings(base.libraryDatabasePath).storageDir,
-    rollbackLibraryDir: priorSummary.oldLibraryDir || null,
-    rollbackLibraryDestination: priorSummary.targets?.libraryStorageDir || restoreLibraryDir,
-    rollbackCurrentTranslatedPdfDir: priorSummary.targets?.translatedPdfDir || '',
-    rollbackTranslatedPdfDir: priorSummary.oldTranslatedPdfDir || null,
-    rollbackTranslatedDestination: priorSummary.targets?.translatedPdfDir || restoreTranslatedDir,
+    rollbackCurrentLibraryDir,
+    rollbackLibraryDir,
+    rollbackLibraryDestination,
+    rollbackCurrentTranslatedPdfDir,
+    rollbackTranslatedPdfDir,
+    rollbackTranslatedDestination,
     previous,
     warnings: [],
     restorePayload: { restoreId, mode: 'rollback', state: readJsonSync(rendererSnapshotPath, {}), pathMap: {}, rootMap: {}, warnings: [] },
@@ -1535,14 +1966,17 @@ function getBackupStatus(context) {
   const oldDataDirDetails = oldDataDirs.flatMap((target) => {
     let createdAt;
     try { createdAt = fs.statSync(target).birthtime.toISOString(); } catch {}
-    const bytes = path.resolve(currentSummary.oldDataDir || '') === path.resolve(target)
-      ? Number(currentSummary.sizeEstimate?.oldDataBytes) || undefined
-      : undefined;
+    const marker = readPreImportMarker(target);
+    const bytes = Number.isFinite(Number(marker?.sizeEstimate?.oldDataBytes))
+      ? Number(marker.sizeEstimate.oldDataBytes)
+      : (path.resolve(currentSummary.oldDataDir || '') === path.resolve(target)
+        ? Number(currentSummary.sizeEstimate?.oldDataBytes) || undefined
+        : undefined);
     const targetSummary = readJsonSync(path.join(target, '.settings', 'restore-summary.json'), null);
     const assetDetails = [];
     for (const [kind, directory, size] of [
-      ['library', targetSummary?.oldLibraryDir, targetSummary?.sizeEstimate?.oldLibraryBytes],
-      ['translated', targetSummary?.oldTranslatedPdfDir, targetSummary?.sizeEstimate?.oldTranslatedPdfBytes],
+      ['library', marker?.oldLibraryDir ?? targetSummary?.oldLibraryDir, marker?.sizeEstimate?.oldLibraryBytes ?? targetSummary?.sizeEstimate?.oldLibraryBytes],
+      ['translated', marker?.oldTranslatedPdfDir ?? targetSummary?.oldTranslatedPdfDir, marker?.sizeEstimate?.oldTranslatedPdfBytes ?? targetSummary?.sizeEstimate?.oldTranslatedPdfBytes],
     ]) {
       if (!directory || !fs.existsSync(directory)) continue;
       let assetCreatedAt;
@@ -1642,7 +2076,7 @@ function comparableResolvedPath(value) {
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
-async function writePreImportMarker(targetDir, role, restoreId) {
+async function writePreImportMarker(targetDir, role, restoreId, extra = {}) {
   const resolvedTarget = path.resolve(targetDir);
   await writeJsonAtomic(path.join(resolvedTarget, PRE_IMPORT_MARKER_FILE), {
     version: 1,
@@ -1652,7 +2086,23 @@ async function writePreImportMarker(targetDir, role, restoreId) {
     restoreId: String(restoreId || ''),
     targetPath: resolvedTarget,
     createdAt: new Date().toISOString(),
+    ...(isRecord(extra) ? extra : {}),
   });
+}
+
+function readPreImportMarker(target) {
+  return readJsonSync(path.join(target, PRE_IMPORT_MARKER_FILE), null);
+}
+
+function hasCompanionRollbackMetadata(marker) {
+  if (!isRecord(marker) || marker.product !== 'PaperQuay' || marker.kind !== 'pre-import-backup' || marker.role !== 'data') {
+    return false;
+  }
+  return Object.prototype.hasOwnProperty.call(marker, 'oldLibraryDir')
+    || Object.prototype.hasOwnProperty.call(marker, 'libraryStorageTarget')
+    || Object.prototype.hasOwnProperty.call(marker, 'oldTranslatedPdfDir')
+    || Object.prototype.hasOwnProperty.call(marker, 'translatedPdfTarget')
+    || isRecord(marker.previous);
 }
 
 function deletableAllowlistPath(base) {
@@ -1820,6 +2270,7 @@ async function handleRendererRestoreAck(appPaths, { restoreId, failedKeys = [] }
 }
 
 module.exports = {
+  PRE_IMPORT_MARKER_FILE,
   applyPendingBackupRestore,
   cleanupOrphanBackupImports,
   deleteOldData,
@@ -1829,8 +2280,10 @@ module.exports = {
   inspectBackupPackage,
   isWindowsAbsolutePath,
   mapByRoot,
+  moveDirectory,
   pendingChecksum,
   prepareRollback,
+  reencryptRestoredConfigSecrets,
   repairRestoredBackupPaths,
   stageBackupImport,
   stripRetiredParserSettings,

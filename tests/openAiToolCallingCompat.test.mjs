@@ -141,3 +141,58 @@ test('responses streaming overwrites placeholder item_id with real call_id and p
   assert.equal(calls[0].name, 'search_evidence');
   assert.deepEqual(calls[0].arguments, { query: 'tiltrotor' });
 });
+
+test('A3: Responses SSE delta + done + completed emits single JSON text and deduplicates reasoning summaries', async () => {
+  const { parseSseJsonResponse, pickStreamThinkingDelta } = require('../electron/backend/sseStreamParser.cjs');
+  const { pickChatText } = require('../electron/backend/utils.cjs');
+
+  const payloadJson = '{"blocks":[{"blockId":"b1","translatedText":"你好世界"}]}';
+  const sseChunks = [
+    { type: 'response.reasoning_summary_part.added', item_id: 'rs_1', output_index: 0, summary_index: 0, part: { type: 'summary_text', text: '' } },
+    { type: 'response.reasoning_summary_text.delta', item_id: 'rs_1', output_index: 0, summary_index: 0, delta: 'Step 1. ' },
+    { type: 'response.reasoning_summary_text.delta', item_id: 'rs_1', output_index: 0, summary_index: 0, delta: 'Step 2.' },
+    { type: 'response.reasoning_summary_text.done', item_id: 'rs_1', output_index: 0, summary_index: 0, text: 'Step 1. Step 2.' },
+    { type: 'response.reasoning_summary_part.done', item_id: 'rs_1', output_index: 0, summary_index: 0, part: { type: 'summary_text', text: 'Step 1. Step 2.' } },
+    { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 1, content_index: 0, delta: '{"blocks":[{"blockId":"b1",' },
+    { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 1, content_index: 0, delta: '"translatedText":"你好世界"}]}' },
+    { type: 'response.output_text.done', item_id: 'msg_1', output_index: 1, content_index: 0, text: payloadJson },
+    {
+      type: 'response.completed',
+      response: {
+        id: 'resp_1',
+        status: 'completed',
+        output: [
+          { type: 'message', id: 'msg_1', content: [{ type: 'output_text', text: payloadJson }] },
+        ],
+      },
+    },
+  ];
+
+  const sseBody = `${sseChunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join('')}data: [DONE]\n\n`;
+  const parsed = parseSseJsonResponse(sseBody, 'ResponsesTest');
+  const extracted = pickChatText(parsed);
+  assert.equal(extracted, payloadJson, 'output_text must not be doubled when both delta and done events arrive');
+  assert.deepEqual(JSON.parse(extracted), { blocks: [{ blockId: 'b1', translatedText: '你好世界' }] });
+
+  // Done-only fallback (no deltas received) still recovers the full text.
+  const doneOnlyBody = `data: ${JSON.stringify({ type: 'response.output_text.done', item_id: 'msg_2', output_index: 0, content_index: 0, text: 'DoneOnly' })}\n\ndata: [DONE]\n\n`;
+  assert.equal(pickChatText(parseSseJsonResponse(doneOnlyBody, 'DoneOnly')), 'DoneOnly');
+
+  // Stream thinking deltas must ignore *.done and *.added events so reasoning summary is never duplicated.
+  assert.equal(pickStreamThinkingDelta({ type: 'response.reasoning_summary_text.done', text: 'dup' }, 'responses'), '');
+  assert.equal(pickStreamThinkingDelta({ type: 'response.reasoning_summary_part.done', part: { text: 'dup' } }, 'responses'), '');
+  assert.equal(pickStreamThinkingDelta({ type: 'response.reasoning_summary_part.added', summary: { text: 'dup' } }, 'responses'), '');
+
+  let streamedText = '';
+  let streamedThinking = '';
+  await readOpenAiStreamResponse(
+    sse(sseChunks),
+    { apiMode: 'responses' },
+    {
+      onTextDelta(delta) { streamedText += delta; },
+      onThinkingDelta(delta) { streamedThinking += delta; },
+    },
+  );
+  assert.equal(streamedText, payloadJson);
+  assert.equal(streamedThinking, 'Step 1. Step 2.');
+});

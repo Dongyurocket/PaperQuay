@@ -4,32 +4,11 @@ const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const { boundedInt, cleanString, isVersionRequiredWrite } = require('./shared.cjs');
 
 /** @returns {any} */
-function loadKnowledgeGraphCommands() {
-  return require('../../backend/knowledgeGraphCommands.cjs');
+function loadGraphRelationStore() {
+  return require('../../backend/graphRelationStore.cjs');
 }
 
-/** @type {Map<string, Promise<unknown>>} */
-const graphRelationWriteQueues = new Map();
-
-/**
- * Serialize in-process custom relation JSON mutations per dataDir.
- * @template T
- * @param {string} dataDir
- * @param {() => T | Promise<T>} task
- * @returns {Promise<T>}
- */
-function withGraphRelationWriteQueue(dataDir, task) {
-  const key = cleanString(dataDir) || '__default__';
-  const previous = graphRelationWriteQueues.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(() => task());
-  const tracked = next.then(() => {}, () => {}).finally(() => {
-    if (graphRelationWriteQueues.get(key) === tracked) {
-      graphRelationWriteQueues.delete(key);
-    }
-  });
-  graphRelationWriteQueues.set(key, tracked);
-  return next;
-}
+const MAX_MCP_BATCH_CREATE = 100;
 
 /**
  * Normalize a graph node ID: accepts `paper:<id>`, `note:<id>`, `native-library:<id>`, or bare `<paperId>`.
@@ -94,6 +73,89 @@ function assertGraphNodeExists(service, node) {
 }
 
 /**
+ * Batch-verify node existence inside a transaction using at most one query per database.
+ * Falls back to `service.paperExists` if the connection has no `papers` table.
+ *
+ * @param {any} service
+ * @param {Array<{ nodeId: string; kind: 'paper' | 'note'; rawId: string }>} nodes
+ * @param {any} libraryDb
+ */
+function assertGraphNodesExist(service, nodes, libraryDb) {
+  /** @type {Array<{ nodeId: string; kind: 'paper'; rawId: string }>} */
+  const paperNodes = [];
+  /** @type {Array<{ nodeId: string; kind: 'note'; rawId: string }>} */
+  const noteNodes = [];
+  const seenPaperIds = new Set();
+  const seenNoteIds = new Set();
+
+  for (const node of nodes) {
+    if (node.kind === 'paper') {
+      if (!seenPaperIds.has(node.rawId)) {
+        seenPaperIds.add(node.rawId);
+        paperNodes.push(/** @type {{ nodeId: string; kind: 'paper'; rawId: string }} */ (node));
+      }
+    } else if (!seenNoteIds.has(node.rawId)) {
+      seenNoteIds.add(node.rawId);
+      noteNodes.push(/** @type {{ nodeId: string; kind: 'note'; rawId: string }} */ (node));
+    }
+  }
+
+  if (paperNodes.length > 0) {
+    const hasPapersTable = Boolean(
+      libraryDb
+      && libraryDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'papers' LIMIT 1").get(),
+    );
+    if (hasPapersTable) {
+      const ids = paperNodes.map((node) => node.rawId);
+      const placeholders = ids.map(() => '?').join(', ');
+      const foundRows = libraryDb.prepare(`SELECT id FROM papers WHERE id IN (${placeholders})`).all(...ids);
+      const foundIds = new Set(foundRows.map((/** @type {any} */ row) => String(row.id)));
+      for (const node of paperNodes) {
+        if (!foundIds.has(node.rawId)) {
+          throw Object.assign(new Error(`Graph paper node does not exist: ${node.nodeId}`), {
+            code: 'NODE_NOT_FOUND',
+            details: { nodeId: node.nodeId, kind: 'paper', paperId: node.rawId },
+          });
+        }
+      }
+    } else {
+      for (const node of paperNodes) {
+        assertGraphNodeExists(service, node);
+      }
+    }
+  }
+
+  if (noteNodes.length > 0) {
+    const notesDb = service.getNotesDb();
+    if (!notesDb) {
+      const first = noteNodes[0];
+      throw Object.assign(new Error(`Notes database unavailable; cannot verify node: ${first.nodeId}`), {
+        code: 'NODE_NOT_FOUND',
+        details: { nodeId: first.nodeId, kind: 'note', noteId: first.rawId },
+      });
+    }
+    try {
+      const ids = noteNodes.map((node) => node.rawId);
+      const placeholders = ids.map(() => '?').join(', ');
+      const foundRows = notesDb.prepare(
+        `SELECT id FROM notes WHERE id IN (${placeholders}) AND deleted_at IS NULL`,
+      ).all(...ids);
+      const foundIds = new Set(foundRows.map((/** @type {any} */ row) => String(row.id)));
+      for (const node of noteNodes) {
+        if (!foundIds.has(node.rawId)) {
+          throw Object.assign(new Error(`Graph note node does not exist: ${node.nodeId}`), {
+            code: 'NODE_NOT_FOUND',
+            details: { nodeId: node.nodeId, kind: 'note', noteId: node.rawId },
+          });
+        }
+      }
+    } finally {
+      notesDb.close();
+    }
+  }
+}
+
+/**
  * Read-only list of user custom knowledge-graph relations (with updatedAt version tokens).
  * @param {any} service
  * @param {{ nodeId?: string; label?: string; limit?: number; offset?: number }} [options]
@@ -101,13 +163,13 @@ function assertGraphNodeExists(service, node) {
 function listGraphRelations(service, { nodeId = '', label = '', limit = 50, offset = 0 } = {}) {
   const safeLimit = boundedInt(limit, 50, 1, 200);
   const safeOffset = boundedInt(offset, 0, 0, 100000);
-  const { listCustomRelations } = loadKnowledgeGraphCommands();
+  const { listRelations } = loadGraphRelationStore();
 
   const rawNode = cleanString(nodeId);
   const normalizedNode = rawNode ? normalizeGraphNodeId(rawNode) : null;
   const labelNeedle = cleanString(label).toLowerCase();
 
-  let relations = listCustomRelations(service.appPaths, { readOnly: true });
+  let relations = listRelations(service.appPaths, { readOnly: true });
   if (rawNode) {
     const matchTargets = new Set([rawNode]);
     if (normalizedNode) {
@@ -154,7 +216,8 @@ function listGraphRelations(service, { nodeId = '', label = '', limit = 50, offs
 
 /**
  * Create, batch-create, update, or delete custom knowledge-graph relations with
- * node existence validation, optimistic locking, atomic JSON writes, and desktop hot-refresh.
+ * node existence validation, optimistic locking, atomic SQLite BEGIN IMMEDIATE
+ * transactions, and desktop hot-refresh.
  * @param {any} service
  * @param {Record<string, any>} [options]
  */
@@ -175,188 +238,113 @@ async function manageGraphRelation(service, {
     throw new Error(`action must be one of: create, batch_create, update, delete (got: ${action})`);
   }
 
-  return withGraphRelationWriteQueue(service.appPaths.dataDir, () => {
-    const guard = service.assertWritable(allowWhileAppRunning);
-    const {
-      MAX_RELATION_DESCRIPTION_LENGTH,
-      MAX_RELATION_LABEL_LENGTH,
-      normalizeCustomRelation,
-      readRelationStore,
-      writeRelationStore,
-    } = loadKnowledgeGraphCommands();
+  const guard = service.assertWritable(allowWhileAppRunning);
+  const {
+    batchCreateRelations,
+    deleteRelation,
+    updateRelation,
+  } = loadGraphRelationStore();
 
-    const store = readRelationStore(service.appPaths);
-    const existingRelations = Array.isArray(store.relations) ? store.relations : [];
+  if (normalizedAction === 'create' || normalizedAction === 'batch_create') {
+    const items = normalizedAction === 'create'
+      ? [{ source, target, label, description, weight }]
+      : (Array.isArray(relations) ? relations : []);
+    if (items.length === 0) {
+      throw new Error(normalizedAction === 'batch_create'
+        ? `relations must be a non-empty array of 1 to ${MAX_MCP_BATCH_CREATE} relation objects`
+        : 'source and target are required');
+    }
+    if (items.length > MAX_MCP_BATCH_CREATE) {
+      throw new Error(`batch_create accepts at most ${MAX_MCP_BATCH_CREATE} relations per call`);
+    }
 
-    if (normalizedAction === 'create' || normalizedAction === 'batch_create') {
-      const items = normalizedAction === 'create'
-        ? [{ source, target, label, description, weight }]
-        : (Array.isArray(relations) ? relations : []);
-      if (items.length === 0) {
-        throw new Error(normalizedAction === 'batch_create'
-          ? 'relations must be a non-empty array of 1 to 100 relation objects'
-          : 'source and target are required');
+    /** @type {Array<{ nodeId: string; kind: 'paper' | 'note'; rawId: string }>} */
+    const parsedNodes = [];
+    /** @type {Array<Record<string, any>>} */
+    const preparedItems = [];
+    const batchPairKeys = new Set();
+
+    for (let index = 0; index < items.length; index += 1) {
+      const raw = items[index] || {};
+      const parsedSource = normalizeGraphNodeId(raw.source);
+      const parsedTarget = normalizeGraphNodeId(raw.target);
+      if (!parsedSource || !parsedTarget) {
+        throw new Error(`Item ${index}: source and target must be valid paper:<id>, note:<id>, or bare paperId`);
       }
-      if (items.length > 100) {
-        throw new Error('batch_create accepts at most 100 relations per call');
-      }
-
-      const existingPairKeys = new Set(
-        existingRelations.map((/** @type {any} */ rel) => `${cleanString(rel.source)}->${cleanString(rel.target)}`),
-      );
-      const batchPairKeys = new Set();
-      /** @type {Array<Record<string, any>>} */
-      const created = [];
-      let timestamp = Date.now();
-
-      for (let index = 0; index < items.length; index += 1) {
-        const raw = items[index] || {};
-        const parsedSource = normalizeGraphNodeId(raw.source);
-        const parsedTarget = normalizeGraphNodeId(raw.target);
-        if (!parsedSource || !parsedTarget) {
-          throw new Error(`Item ${index}: source and target must be valid paper:<id>, note:<id>, or bare paperId`);
-        }
-        if (parsedSource.nodeId === parsedTarget.nodeId) {
-          throw new Error(`Item ${index}: source and target must be different nodes (${parsedSource.nodeId})`);
-        }
-        assertGraphNodeExists(service, parsedSource);
-        assertGraphNodeExists(service, parsedTarget);
-
-        const pairKey = `${parsedSource.nodeId}->${parsedTarget.nodeId}`;
-        if (existingPairKeys.has(pairKey)) {
-          throw Object.assign(
-            new Error(`A custom relation already exists between ${parsedSource.nodeId} and ${parsedTarget.nodeId}.`),
-            { code: 'GRAPH_RELATION_CONFLICT', details: { source: parsedSource.nodeId, target: parsedTarget.nodeId } },
-          );
-        }
-        if (batchPairKeys.has(pairKey)) {
-          throw new Error(`Duplicate relation in batch_create: ${parsedSource.nodeId} -> ${parsedTarget.nodeId}`);
-        }
-        batchPairKeys.add(pairKey);
-
-        timestamp += 1;
-        const normalized = normalizeCustomRelation({
-          source: parsedSource.nodeId,
-          target: parsedTarget.nodeId,
-          label: raw.label,
-          description: raw.description,
-          weight: raw.weight,
-          createdAt: timestamp,
-          updatedAt: timestamp,
-        }, { strict: true });
-        if (!normalized) {
-          throw new Error(`Item ${index}: invalid graph relation`);
-        }
-        created.push(normalized);
+      if (parsedSource.nodeId === parsedTarget.nodeId) {
+        throw new Error(`Item ${index}: source and target must be different nodes (${parsedSource.nodeId})`);
       }
 
-      writeRelationStore(service.appPaths, {
-        version: 1,
-        relations: [...existingRelations, ...created],
+      const pairKey = `${parsedSource.nodeId}->${parsedTarget.nodeId}`;
+      if (batchPairKeys.has(pairKey)) {
+        throw new Error(`Duplicate relation in batch_create: ${parsedSource.nodeId} -> ${parsedTarget.nodeId}`);
+      }
+      batchPairKeys.add(pairKey);
+
+      parsedNodes.push(parsedSource, parsedTarget);
+      preparedItems.push({
+        source: parsedSource.nodeId,
+        target: parsedTarget.nodeId,
+        label: raw.label,
+        description: raw.description,
+        weight: raw.weight,
       });
-      service.markExternalWrite('graph');
+    }
 
-      if (normalizedAction === 'create') {
-        return {
-          action: 'create',
-          relation: created[0],
-          ...(guard.warning ? { warning: guard.warning } : {}),
-        };
-      }
+    const created = batchCreateRelations(service.appPaths, preparedItems, {
+      maxBatchSize: MAX_MCP_BATCH_CREATE,
+      beforeCommit: (/** @type {any} */ db) => {
+        assertGraphNodesExist(service, parsedNodes, db);
+      },
+    });
+    service.markExternalWrite('graph');
+
+    if (normalizedAction === 'create') {
       return {
-        action: 'batch_create',
-        created,
-        total: created.length,
+        action: 'create',
+        relation: created[0],
         ...(guard.warning ? { warning: guard.warning } : {}),
       };
     }
-
-    const targetId = cleanString(relationId);
-    if (!targetId) throw new Error('relationId is required');
-    const existing = existingRelations.find((/** @type {any} */ rel) => cleanString(rel.id) === targetId);
-    if (!existing) {
-      throw Object.assign(new Error(`Graph relation does not exist: ${targetId}`), {
-        code: 'NODE_NOT_FOUND',
-        details: { relationId: targetId },
-      });
-    }
-    if (cleanString(existing.type) === 'ai_suggested') {
-      throw new Error('Retired AI relations cannot be edited.');
-    }
-
-    const shouldCheckVersion = isVersionRequiredWrite(guard) || expectedUpdatedAt !== undefined;
-    if (shouldCheckVersion) {
-      if (expectedUpdatedAt === undefined || expectedUpdatedAt === null || !Number.isFinite(Number(expectedUpdatedAt))) {
-        throw Object.assign(
-          new Error(`expectedUpdatedAt is required to ${normalizedAction} relation ${targetId} while PaperQuay is running.`),
-          {
-            code: 'GRAPH_RELATION_CONFLICT',
-            details: { relationId: targetId, currentUpdatedAt: Number(existing.updatedAt) || 0 },
-          },
-        );
-      }
-      if (Number(expectedUpdatedAt) !== Number(existing.updatedAt)) {
-        throw Object.assign(
-          new Error(`Graph relation version conflict for ${targetId}: expected ${expectedUpdatedAt}, current is ${existing.updatedAt}.`),
-          {
-            code: 'GRAPH_RELATION_CONFLICT',
-            details: {
-              relationId: targetId,
-              expectedUpdatedAt: Number(expectedUpdatedAt),
-              currentUpdatedAt: Number(existing.updatedAt) || 0,
-            },
-          },
-        );
-      }
-    }
-
-    if (normalizedAction === 'delete') {
-      const nextRelations = existingRelations.filter((/** @type {any} */ rel) => cleanString(rel.id) !== targetId);
-      writeRelationStore(service.appPaths, { version: 1, relations: nextRelations });
-      service.markExternalWrite('graph');
-      return {
-        action: 'delete',
-        deleted: true,
-        relationId: targetId,
-        ...(guard.warning ? { warning: guard.warning } : {}),
-      };
-    }
-
-    const nextLabel = label === undefined ? cleanString(existing.label) : cleanString(label);
-    if (!nextLabel) throw new Error('Relation label cannot be empty.');
-    if (nextLabel.length > MAX_RELATION_LABEL_LENGTH) {
-      throw new Error(`Relation label must be at most ${MAX_RELATION_LABEL_LENGTH} characters.`);
-    }
-    const nextDescription = description === undefined ? cleanString(existing.description) : cleanString(description);
-    if (nextDescription.length > MAX_RELATION_DESCRIPTION_LENGTH) {
-      throw new Error(`Relation description must be at most ${MAX_RELATION_DESCRIPTION_LENGTH} characters.`);
-    }
-    const nextWeight = weight === undefined ? (Number(existing.weight) || 0.58) : Number(weight);
-    if (!Number.isFinite(nextWeight)) {
-      throw new Error('Relation weight must be a number between 0.1 and 1.');
-    }
-
-    const updatedRelation = {
-      ...existing,
-      type: 'custom_relation',
-      label: nextLabel,
-      description: nextDescription,
-      weight: Math.max(0.1, Math.min(1, nextWeight)),
-      updatedAt: Math.max(Date.now(), (Number(existing.updatedAt) || 0) + 1),
+    return {
+      action: 'batch_create',
+      created,
+      total: created.length,
+      ...(guard.warning ? { warning: guard.warning } : {}),
     };
-    writeRelationStore(service.appPaths, {
-      version: 1,
-      relations: existingRelations.map((/** @type {any} */ rel) => (
-        cleanString(rel.id) === targetId ? updatedRelation : rel
-      )),
+  }
+
+  const targetId = cleanString(relationId);
+  if (!targetId) throw new Error('relationId is required');
+  const requireVersion = isVersionRequiredWrite(guard);
+
+  if (normalizedAction === 'delete') {
+    deleteRelation(service.appPaths, targetId, {
+      expectedUpdatedAt,
+      requireVersion,
+      throwIfNotFound: true,
     });
     service.markExternalWrite('graph');
     return {
-      action: 'update',
-      relation: updatedRelation,
+      action: 'delete',
+      deleted: true,
+      relationId: targetId,
       ...(guard.warning ? { warning: guard.warning } : {}),
     };
-  });
+  }
+
+  const updatedRelation = updateRelation(
+    service.appPaths,
+    targetId,
+    { label, description, weight },
+    { expectedUpdatedAt, requireVersion },
+  );
+  service.markExternalWrite('graph');
+  return {
+    action: 'update',
+    relation: updatedRelation,
+    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
 }
 
 module.exports = {

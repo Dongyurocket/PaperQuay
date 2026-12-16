@@ -2,17 +2,115 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      allow_overwrite:
+        description: Allow overwriting an existing published non-draft release
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - "app-v*"
+
+permissions:
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Verify before packaging
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify release version consistency
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+
+            const packageJson = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const packageLock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+            const pkgVersion = String(packageJson.version ?? '').trim();
+            const lockVersion = String(packageLock.version ?? '').trim();
+            const lockRootVersion = String(packageLock.packages?.['']?.version ?? '').trim();
+
+            if (!pkgVersion) {
+              core.setFailed('package.json is missing a valid version.');
+              return;
+            }
+
+            if (lockVersion !== pkgVersion || lockRootVersion !== pkgVersion) {
+              core.setFailed(
+                `Version mismatch between package.json (${pkgVersion}) and package-lock.json (version=${lockVersion}, packages[""].version=${lockRootVersion}).`,
+              );
+              return;
+            }
+
+            if (context.ref.startsWith('refs/tags/')) {
+              const tagName = context.ref.slice('refs/tags/'.length);
+              if (!tagName.startsWith('app-v')) {
+                core.setFailed(`Unexpected release tag format "${tagName}"; expected "app-v<version>".`);
+                return;
+              }
+              const tagVersion = tagName.slice('app-v'.length);
+              if (tagVersion !== pkgVersion) {
+                core.setFailed(
+                  `Tag version mismatch: tag "${tagName}" (${tagVersion}) does not match package.json (${pkgVersion}) and package-lock.json (${lockVersion}).`,
+                );
+                return;
+              }
+            }
+
+            core.info(`Verified release version consistency: ${pkgVersion} (ref=${context.ref})`);
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production dependencies (high/critical)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Bundle preload
+        run: npm run preload:bundle
+
+      - name: Build frontend
+        run: npx vite build
+
+      - name: Bundle MCP runtime
+        run: npm run mcp:bundle
+
+      - name: Verify MCP runtime (CI doctor)
+        run: node scripts/mcp-doctor.cjs --ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Headless UI and axe accessibility smoke
+        run: node --test tests/axeAudit.test.mjs
+        env:
+          PAPERQUAY_AXE: "1"
+          PAPERQUAY_AUDIT_ROOT: ${{ runner.temp }}/paperquay-audit
+
   create-release:
     name: Create release
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -60,9 +158,23 @@ jobs:
             const matches = [...exactMatches, ...untaggedVersionMatches]
               .filter((release, index, list) => list.findIndex((item) => item.id === release.id) === index);
 
-            let release =
+            const publishedMatch =
               exactMatches.find((item) => !item.draft) ??
               untaggedVersionMatches.find((item) => !item.draft) ??
+              releases.find((item) => !item.draft && item.name === releaseName);
+            const allowOverwrite =
+              context.eventName === 'workflow_dispatch' &&
+              String(context.payload?.inputs?.allow_overwrite ?? 'false') === 'true';
+
+            if (publishedMatch && !allowOverwrite) {
+              core.setFailed(
+                `Published release "${publishedMatch.name || publishedMatch.tag_name}" (tag=${publishedMatch.tag_name}, id=${publishedMatch.id}) already exists. Refusing to overwrite without workflow_dispatch allow_overwrite=true.`,
+              );
+              return;
+            }
+
+            let release =
+              publishedMatch ??
               exactMatches[0] ??
               untaggedVersionMatches[0];
 
@@ -107,56 +219,11 @@ jobs:
             core.setOutput('tag_name', tagName);
             core.setOutput('version', version);
 
-  verify:
-    name: Verify before packaging
-    needs: create-release
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run ESLint
-        run: npm run lint
-
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Bundle preload
-        run: npm run preload:bundle
-
-      - name: Build frontend
-        run: npx vite build
-
-      - name: Bundle MCP runtime
-        run: npm run mcp:bundle
-
-      - name: Verify MCP runtime (CI doctor)
-        run: node scripts/mcp-doctor.cjs --ci
-
-      - name: Run tests
-        run: npm test
-
-      - name: Headless UI and axe accessibility smoke
-        run: node --test tests/axeAudit.test.mjs
-        env:
-          PAPERQUAY_AXE: "1"
-          PAPERQUAY_AUDIT_ROOT: ${{ runner.temp }}/paperquay-audit
-
   build-electron:
     name: Build ${{ matrix.name }}
     needs:
-      - create-release
       - verify
+      - create-release
     runs-on: ${{ matrix.platform }}
     permissions:
       contents: write
@@ -329,8 +396,8 @@ jobs:
   publish-release:
     name: Publish release
     needs:
-      - create-release
       - verify
+      - create-release
       - build-electron
     runs-on: ubuntu-latest
     permissions:

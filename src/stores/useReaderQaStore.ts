@@ -112,6 +112,12 @@ interface ReaderQaStoreState {
     field: K,
     value: ReaderQaTabState[K] | ((current: ReaderQaTabState[K]) => ReaderQaTabState[K]),
   ) => void;
+  /** Updates a field only when the tab slice still exists; never resurrects a closed tab. */
+  updateExistingTabField: <K extends keyof ReaderQaTabState>(
+    tabId: string,
+    field: K,
+    value: ReaderQaTabState[K] | ((current: ReaderQaTabState[K]) => ReaderQaTabState[K]),
+  ) => void;
   removeTab: (tabId: string) => void;
 }
 
@@ -121,6 +127,15 @@ export const useReaderQaStore = create<ReaderQaStoreState>()((set) => ({
     const current = state.tabs[tabId] ?? createDefaultTabState();
     const nextValue = resolveStateValue(value, current[field]);
     if (state.tabs[tabId] && Object.is(nextValue, current[field])) return state;
+    const nextTab = { ...current } as ReaderQaTabState;
+    (nextTab as Record<keyof ReaderQaTabState, ReaderQaTabState[keyof ReaderQaTabState]>)[field] = nextValue;
+    return { tabs: { ...state.tabs, [tabId]: nextTab } };
+  }),
+  updateExistingTabField: (tabId, field, value) => set((state) => {
+    if (!Object.prototype.hasOwnProperty.call(state.tabs, tabId)) return state;
+    const current = state.tabs[tabId];
+    const nextValue = resolveStateValue(value, current[field]);
+    if (Object.is(nextValue, current[field])) return state;
     const nextTab = { ...current } as ReaderQaTabState;
     (nextTab as Record<keyof ReaderQaTabState, ReaderQaTabState[keyof ReaderQaTabState]>)[field] = nextValue;
     return { tabs: { ...state.tabs, [tabId]: nextTab } };
@@ -163,6 +178,11 @@ export function createReaderQaTabActions(tabId: string): ReaderQaTabActions {
 /** Reads a tab slice without subscribing; used to survive tab remounts. */
 export function getReaderQaTabSnapshot(tabId: string): ReaderQaTabState | undefined {
   return useReaderQaStore.getState().tabs[tabId];
+}
+
+/** Returns whether a tab slice is still registered (false after removeReaderQaTab). */
+export function hasReaderQaTab(tabId: string): boolean {
+  return Object.prototype.hasOwnProperty.call(useReaderQaStore.getState().tabs, tabId);
 }
 
 /** Returns this tab's QA slice plus setters bound to the same tab. */

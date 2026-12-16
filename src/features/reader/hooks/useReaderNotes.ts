@@ -1078,6 +1078,11 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       const detail = (event as CustomEvent<NoteChangedEventDetail>).detail;
       if (!detail?.noteId) return;
 
+      // 顶层外部同步桥已逐条广播受影响的笔记变更；纯文件夹树刷新信号无需触发阅读器侧栏全量重载。
+      if (detail.noteId.startsWith('folder:') && detail.sourceId === 'external-write') {
+        return;
+      }
+
       if (detail.action === 'deleted') {
         setReaderNoteExternalUpdate((current) => (current?.id === detail.noteId ? null : current));
         setNotes((current) => {

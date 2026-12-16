@@ -161,6 +161,11 @@ export function useReaderDocument(state: ReaderTabState) {
   const { activeBlockId, annotations, autoSummarySourceKeyRef, autoTranslatedSelectionKeyRef, cachedSummaryAttemptKeyRef, cachedSummaryRequestIdRef, currentDocument, document, documentOpenGenerationRef, flatBlocks, forceSaveCurrentPaperHistoryRef, isActive, l, lRef, lastCapturedSelectionRef, latestPaneWidthRatioRef, layoutRef, libraryOperation, mineruApiToken, mineruOutlineIndex, mineruPath, onAttachTranslatedPdf, onDocumentResolved, onLibraryPreviewSync, onOpenPreferences, onZoteroUserIdChange, paperOpenedAtRef, paperSummary, paperSummarySourceKey, pdfData, pdfDocumentErrorSnapshot, pdfPageCountSnapshot, pdfPath, pdfReadingHeatmapsRef, pdfScrollPositionsRef, pdfSource, pdfTextCacheRef, pendingHistoryActiveBlockIdRef, projectPdfFiles, qaHistoryReadyWorkspaceRef, qaSessions, qaSessionsRef, readerLocaleText, readingViewMode, restoredHistoryRef, selectedExcerpt, selectedQaPresetId, selectedQaPresetIdRef, selectedQaSessionId, selectedQaSessionIdRef, selectionTranslationModelPreset, setActiveBlockId, setActivePdfHighlight, setAnnotations, setAttachTranslatedPdfBusy, setBlockScrollSignal, setCapturingScreenshot, setCurrentDocument, setError, setFlatBlocks, setHoveredBlockId, setIsDraggingSplitter, setLeftPaneWidthRatio, setLibraryOperation, setLoading, setMineruOutlineIndex, setMineruPages, setMineruPath, setPaperSummary, setPaperSummaryError, setPaperSummaryLoading, setPaperSummarySourceKey, setPdfData, setPdfHighlightSignal, setPdfOpenFailed, setPdfPath, setPdfSource, setProjectPdfFiles, setReadingViewMode, setRestoringDocumentBlocks, setSelectedAnnotationId, setSelectedExcerpt, setStatusMessage, setSummaryCacheLoading, setWorkspaceStage, setZoteroRelatedNotes, setZoteroRelatedNotesError, setZoteroRelatedNotesLoading, settings, startSplitResize, translationModelPreset, translationSnapshot, updateLibraryOperation, workspaceStage, zoteroApiKey, zoteroUserId } = state;
   const repairGenerationRef = useRef(0);
   const repairAbortRef = useRef<AbortController | null>(null);
+  const cancelDeferredStartupWorkRef = useRef<(() => void) | null>(null);
+  const cancelPendingDeferredStartupWork = useCallback(() => {
+    cancelDeferredStartupWorkRef.current?.();
+    cancelDeferredStartupWorkRef.current = null;
+  }, []);
   const triggerBackgroundPdfjsRepair = useCallback(async ({ pages, directory, pdfPath: primaryPdfPath, sourceSignature, isCurrent }: {
     pages: MineruPage[];
     directory: string;
@@ -176,11 +181,13 @@ export function useReaderDocument(state: ReaderTabState) {
     const controller = new AbortController();
     repairAbortRef.current = controller;
     const runId = ++repairGenerationRef.current;
+    const isCurrentRepair = () =>
+      isCurrent() && !controller.signal.aborted && runId === repairGenerationRef.current;
     let repairState = await readMineruRepairPatch(directory, primaryPdfPath).catch(() => null);
     if (!repairState?.pdfFingerprint && repairState?.fallbackOriginPdfPath) {
       repairState = await readMineruRepairPatch(directory, repairState.fallbackOriginPdfPath).catch(() => repairState);
     }
-    if (!isCurrent() || controller.signal.aborted || runId !== repairGenerationRef.current) return;
+    if (!isCurrentRepair()) return;
     const savedPatch = repairState?.patch as ({ schemaVersion?: number; sourceSignature?: string; pdfFingerprint?: string; blocks?: Record<string, unknown> }) | null;
     const currentSignature = sourceSignature || repairState?.sourceSignature || '';
     const patchMatches = Boolean(savedPatch && savedPatch.sourceSignature === currentSignature
@@ -192,7 +199,7 @@ export function useReaderDocument(state: ReaderTabState) {
       setMineruOutlineIndex(extractMineruOutlineIndex(patchedPages));
       return;
     }
-    if (repairAbortRef.current?.signal.aborted || runId !== repairGenerationRef.current) return;
+    if (!isCurrentRepair()) return;
     let pdfBytes: Uint8Array | null = null;
     if (primaryPdfPath) {
       try { pdfBytes = await loadPdfBinary({ kind: 'local-path', path: primaryPdfPath }); } catch { pdfBytes = null; }
@@ -200,7 +207,7 @@ export function useReaderDocument(state: ReaderTabState) {
     if (!pdfBytes && repairState?.fallbackOriginPdfPath) {
       try { pdfBytes = await loadPdfBinary({ kind: 'local-path', path: repairState.fallbackOriginPdfPath }); } catch { pdfBytes = null; }
     }
-    if (!pdfBytes || repairAbortRef.current?.signal.aborted) return;
+    if (!pdfBytes || !isCurrentRepair()) return;
     const generated = await repairMineruPagesWithPdfJs({
       pages,
       pdfBytes,
@@ -208,7 +215,7 @@ export function useReaderDocument(state: ReaderTabState) {
       pdfFingerprint: repairState?.pdfFingerprint ?? '',
       signal: controller.signal,
       onPatchUpdate: async (partial) => {
-        if (!isCurrent() || runId !== repairGenerationRef.current) return;
+        if (!isCurrentRepair()) return;
         const patched = applyPdfjsRepairPatchToPages(pages, partial);
         setMineruPages(patched);
         setFlatBlocks(flattenMineruPages(patched));
@@ -216,14 +223,18 @@ export function useReaderDocument(state: ReaderTabState) {
         await writeMineruRepairPatch(directory, partial).catch(() => undefined);
       },
     });
-    if (!generated || !isCurrent() || controller.signal.aborted || runId !== repairGenerationRef.current) return;
+    if (!generated || !isCurrentRepair()) return;
     const repairedPages = applyPdfjsRepairPatchToPages(pages, generated);
     setMineruPages(repairedPages);
     setFlatBlocks(flattenMineruPages(repairedPages));
     setMineruOutlineIndex(extractMineruOutlineIndex(repairedPages));
     await writeMineruRepairPatch(directory, generated).catch(() => undefined);
   }, [setFlatBlocks, setMineruOutlineIndex, setMineruPages]);
-  useEffect(() => () => repairAbortRef.current?.abort(), []);
+  useEffect(() => () => {
+    repairAbortRef.current?.abort();
+    cancelDeferredStartupWorkRef.current?.();
+    cancelDeferredStartupWorkRef.current = null;
+  }, []);
 
   useEffect(() => {
     setCurrentDocument((current) =>
@@ -955,6 +966,7 @@ export function useReaderDocument(state: ReaderTabState) {
         nextStage: WorkspaceStage,
         generationToken?: number,
       ): Promise<boolean> => {
+        cancelPendingDeferredStartupWork();
         repairAbortRef.current?.abort();
         repairGenerationRef.current += 1;
         const generation = documentOpenGenerationRef.current;
@@ -1037,8 +1049,10 @@ export function useReaderDocument(state: ReaderTabState) {
           onDocumentResolved(nextResolvedItem);
           perfMeasure('reader:open-source-resolved', 'reader:open-start');
 
+          cancelPendingDeferredStartupWork();
           setRestoringDocumentBlocks(true);
-          requestDeferredReaderStartupWork(() => {
+          cancelDeferredStartupWorkRef.current = requestDeferredReaderStartupWork(() => {
+            cancelDeferredStartupWorkRef.current = null;
             void (async () => {
               const isCurrentOpen = () => generation.isCurrent(token);
 
@@ -1059,6 +1073,9 @@ export function useReaderDocument(state: ReaderTabState) {
               if (cachedMineru) {
                 const repairDirectory = cachedMineru.path.replace(/[\\/][^\\/]*$/, '');
                 const sidecarState = await readMineruRepairPatch(repairDirectory, resolvedSource.kind === 'local-path' ? resolvedSource.path : undefined).catch(() => null);
+                if (!isCurrentOpen()) {
+                  return;
+                }
                 const cachedPatch = sidecarState?.patch as ({ schemaVersion?: number; sourceSignature?: string; pdfFingerprint?: string; blocks?: Record<string, unknown> }) | null;
                 const sidecarMatches = Boolean(cachedPatch && cachedPatch.sourceSignature === sidecarState?.sourceSignature
                   && (!cachedPatch.pdfFingerprint || cachedPatch.pdfFingerprint === sidecarState?.pdfFingerprint));
@@ -1090,7 +1107,10 @@ export function useReaderDocument(state: ReaderTabState) {
               for (const siblingJsonPath of guessSiblingJsonPaths(resolvedSource.path)) {
                 try {
                   const jsonText = await readLocalTextFileIfExists(siblingJsonPath);
-                  if (!jsonText || !isCurrentOpen()) {
+                  if (!isCurrentOpen()) {
+                    return;
+                  }
+                  if (!jsonText) {
                     continue;
                   }
 
@@ -1134,6 +1154,9 @@ export function useReaderDocument(state: ReaderTabState) {
                   }).catch(() => undefined);
                   return;
                 } catch {
+                  if (!isCurrentOpen()) {
+                    return;
+                  }
                   // Cache restore is opportunistic. Keep the PDF open even if parsing is unavailable.
                 }
               }
@@ -1195,6 +1218,7 @@ export function useReaderDocument(state: ReaderTabState) {
       },
       [
         applyMineruPages,
+        cancelPendingDeferredStartupWork,
         documentOpenGenerationRef,
         lRef,
         onDocumentResolved,
@@ -1382,11 +1406,21 @@ export function useReaderDocument(state: ReaderTabState) {
         return;
       }
 
+      cancelPendingDeferredStartupWork();
+      repairAbortRef.current?.abort();
+      repairGenerationRef.current += 1;
+      const generation = documentOpenGenerationRef.current;
+      const token = generation.begin();
+      const isCurrentOpen = () => generation.isCurrent(token);
+
       setLoading(true);
       setError('');
 
       try {
         const path = await selectLocalMineruJsonPath();
+        if (!isCurrentOpen()) {
+          return;
+        }
 
         if (!path) {
           setStatusMessage(lRef.current('已取消选择 MinerU JSON', 'Cancelled MinerU JSON selection'));
@@ -1394,17 +1428,28 @@ export function useReaderDocument(state: ReaderTabState) {
         }
 
         const jsonText = await readLocalTextFile(path);
+        if (!isCurrentOpen()) {
+          return;
+        }
+
         const pages = await parseMineruPagesOffThread(jsonText, {
           sourcePath: path,
-          onOutlineIndex: (outline) => setMineruOutlineIndex(outline),
+          onOutlineIndex: (outline) => {
+            if (isCurrentOpen()) {
+              setMineruOutlineIndex(outline);
+            }
+          },
           onSegment: (_, { allPagesSoFar, segmentIndex }) => {
-            if (segmentIndex === 0 && allPagesSoFar.length > 0) {
+            if (isCurrentOpen() && segmentIndex === 0 && allPagesSoFar.length > 0) {
               setMineruPages(allPagesSoFar);
               setFlatBlocks(flattenMineruPages(allPagesSoFar));
               setMineruPath(path);
             }
           },
         });
+        if (!isCurrentOpen()) {
+          return;
+        }
 
         applyMineruPages(pages, path, {
           item: currentDocument,
@@ -1419,18 +1464,25 @@ export function useReaderDocument(state: ReaderTabState) {
             sourceKind: 'manual-json',
             contentJsonText: jsonText,
           }).catch(() => undefined);
+          if (!isCurrentOpen()) {
+            return;
+          }
         }
 
         setStatusMessage(lRef.current('已加载结构化 JSON', 'Loaded the structured JSON'));
       } catch (nextError) {
-        setError(nextError instanceof Error ? nextError.message : lRef.current('打开 MinerU JSON 失败', 'Failed to open the MinerU JSON'));
-        setStatusMessage(lRef.current('打开 MinerU JSON 失败', 'Failed to open the MinerU JSON'));
+        generation.ifCurrent(token, () => {
+          setError(nextError instanceof Error ? nextError.message : lRef.current('打开 MinerU JSON 失败', 'Failed to open the MinerU JSON'));
+          setStatusMessage(lRef.current('打开 MinerU JSON 失败', 'Failed to open the MinerU JSON'));
+        });
       } finally {
-        setLoading(false);
+        generation.ifCurrent(token, () => setLoading(false));
       }
     }, [
       applyMineruPages,
+      cancelPendingDeferredStartupWork,
       currentDocument,
+      documentOpenGenerationRef,
       lRef,
       pdfPath,
       pdfSource,
@@ -1743,7 +1795,7 @@ export function useReaderDocument(state: ReaderTabState) {
               pages,
               directory: repairDirectory,
               pdfPath: pdfSource?.kind === 'local-path' ? pdfSource.path : undefined,
-              isCurrent: () => isCurrentGeneration() && !repairAbortRef.current?.signal.aborted,
+              isCurrent: isCurrentGeneration,
             }).catch(() => undefined);
           }
           setStatusMessage(nextStatusMessage);
@@ -1840,6 +1892,7 @@ export function useReaderDocument(state: ReaderTabState) {
     }, [lRef, setStatusMessage]);
   const switchCurrentPdfFile = useCallback(
       async (path: string, nextStatusMessage: string) => {
+        cancelPendingDeferredStartupWork();
         repairAbortRef.current?.abort();
         repairGenerationRef.current += 1;
         // 切换 PDF 与打开文献共享代次：让仍在恢复的旧文档/MinerU 缓存失效。
@@ -1879,6 +1932,7 @@ export function useReaderDocument(state: ReaderTabState) {
         }
       },
       [
+        cancelPendingDeferredStartupWork,
         documentOpenGenerationRef,
         lRef,
         setCurrentDocument,

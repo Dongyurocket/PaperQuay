@@ -164,6 +164,7 @@
     "src/shared/qaResearchSkills.cjs",
     "src/shared/qaSynthesisMapReduce.cjs",
     "src/shared/qaTokenEstimate.cjs",
-    "src/shared/qaToolDefinitions.cjs"
+    "src/shared/qaToolDefinitions.cjs",
+    "electron/backend/graphRelationStore.cjs"
   ]
 }

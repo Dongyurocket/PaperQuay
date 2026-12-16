@@ -69,6 +69,7 @@ class PaperQuayKnowledgeService {
     /** @type {any} */
     this.libraryStore = null;
     const zoteroLocal = loadZoteroLocalModule();
+    const customZotero = options.zotero && typeof options.zotero === 'object' ? options.zotero : null;
     this.zotero = {
       detectLocalZoteroDataDir: zoteroLocal.detectLocalZoteroDataDir,
       listLocalCollections: zoteroLocal.listLocalCollections,
@@ -76,7 +77,12 @@ class PaperQuayKnowledgeService {
       listLocalLibraryItems: zoteroLocal.listLocalLibraryItems,
       getLocalItemsByKeys: zoteroLocal.getLocalItemsByKeys,
       searchLocalLibraryItems: zoteroLocal.searchLocalLibraryItems,
-      ...(options.zotero && typeof options.zotero === 'object' ? options.zotero : {}),
+      ...(customZotero
+        ? customZotero
+        : {
+          listCollectionKeysByItemKeys: zoteroLocal.listCollectionKeysByItemKeys,
+          loadLocalSyncSnapshot: zoteroLocal.loadLocalSyncSnapshot,
+        }),
     };
   }
 

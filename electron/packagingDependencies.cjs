@@ -24,6 +24,7 @@ const RUNTIME_DEPENDENCIES = Object.freeze([
   'adm-zip',
   'electron-updater',
   'eventsource-parser',
+  'js-yaml',
   'pdf-lib',
   'sqlite-vec',
 ]);

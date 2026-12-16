@@ -121,7 +121,10 @@ registerLocalPdfProtocolScheme();
 
 function getBackend() {
   if (!backend) {
-    backend = createBackend({ app });
+    backend = createBackend({
+      app,
+      shutdownBackend: shutdownForRestart,
+    });
   }
 
   return backend;
@@ -593,6 +596,48 @@ app.on('window-all-closed', () => {
 
 let quitInProgress = false;
 let quitFinished = false;
+
+async function shutdownForRestart({ timeoutMs = 5000 } = {}) {
+  if (quitFinished) {
+    return { drained: true, alreadyClosed: true };
+  }
+  quitInProgress = true;
+  externalWriteWatcher?.close();
+  externalWriteWatcher = null;
+
+  let summary = {
+    drained: true,
+    timedOut: false,
+    pending: 0,
+    ragStoreClosed: true,
+    ragStoreCloseTimedOut: false,
+  };
+  try {
+    if (backend && typeof backend.shutdown === 'function') {
+      summary = await backend.shutdown({ timeoutMs });
+    } else if (backend && typeof backend.close === 'function') {
+      await backend.close();
+    }
+  } catch (error) {
+    console.warn('[paperquay] Graceful backend shutdown before restart failed.', error);
+  } finally {
+    try {
+      await backend?.close?.();
+    } catch {}
+  }
+
+  if (desktopMarkerDataDir) {
+    try {
+      removeDesktopRunMarker(desktopMarkerDataDir);
+    } catch (error) {
+      console.warn('[paperquay] Failed to remove the desktop run marker before restart.', error);
+    }
+    desktopMarkerDataDir = null;
+  }
+  releaseRestoreResumeLock();
+  quitFinished = true;
+  return summary;
+}
 
 app.on('before-quit', (event) => {
   if (quitFinished) return;

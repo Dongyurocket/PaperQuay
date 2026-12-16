@@ -87,3 +87,75 @@ test('plain legacy values pass through unchanged', () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('S7: corrupted key file is never overwritten and encryption fails closed without plaintext fallback', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'paperquay-secrets-s7-'));
+  const appPaths = createAppPaths(root);
+  mkdirSync(appPaths.dataDir, { recursive: true });
+
+  try {
+    const keyPath = secretsKeyPath(appPaths);
+    writeFileSync(keyPath, Buffer.from('corrupted-short-key'));
+
+    assert.equal(encryptionAvailable(appPaths), false);
+    assert.throws(
+      () => encryptSecretValue('sk-must-not-fall-back', appPaths),
+      /corrupted/i,
+    );
+    // Corrupted key file must NOT be silently overwritten!
+    assert.equal(readFileSync(keyPath, 'utf8'), 'corrupted-short-key');
+
+    // Missing appPaths/dataDir with no safeStorage must fail closed rather than returning plaintext
+    assert.throws(
+      () => encryptSecretValue('sk-no-storage', {}),
+      /refusing to store plaintext/i,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('S7: concurrent wx key creation handles EEXIST by reading the existing key instead of overwriting', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'paperquay-secrets-s7-race-'));
+  const appPaths = createAppPaths(root);
+  mkdirSync(appPaths.dataDir, { recursive: true });
+  const keyPath = secretsKeyPath(appPaths);
+  const existingKey = Buffer.alloc(32, 0x42);
+
+  // Intercept fs.readFileSync + fs.writeFileSync once to simulate another process creating the key between read and wx-create.
+  const fs = require('node:fs');
+  const originalRead = fs.readFileSync;
+  const originalWrite = fs.writeFileSync;
+  let simulatedRace = false;
+  fs.readFileSync = function patchedRead(target, ...rest) {
+    if (!simulatedRace && String(target) === keyPath) {
+      const err = /** @type {Error & { code?: string }} */ (new Error('ENOENT'));
+      err.code = 'ENOENT';
+      throw err;
+    }
+    return Reflect.apply(originalRead, fs, [target, ...rest]);
+  };
+  fs.writeFileSync = function patchedWrite(target, data, opts) {
+    if (!simulatedRace && String(target) === keyPath) {
+      simulatedRace = true;
+      assert.equal(/** @type {any} */ (opts)?.flag, 'wx', 'key creation must use exclusive flag wx');
+      // Peer process writes the real key before our wx create finishes
+      Reflect.apply(originalWrite, fs, [keyPath, existingKey, { mode: 0o600 }]);
+      const err = /** @type {Error & { code?: string }} */ (new Error('EEXIST'));
+      err.code = 'EEXIST';
+      throw err;
+    }
+    return Reflect.apply(originalWrite, fs, [target, data, opts]);
+  };
+
+  try {
+    const encrypted = encryptSecretValue('sk-race-safe', appPaths);
+    assert.match(encrypted, /^enc:v2:/);
+    assert.equal(Buffer.compare(originalRead(keyPath), existingKey), 0, 'existing key must not be overwritten');
+    assert.equal(decryptSecretValue(encrypted, appPaths), 'sk-race-safe');
+  } finally {
+    fs.readFileSync = originalRead;
+    fs.writeFileSync = originalWrite;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

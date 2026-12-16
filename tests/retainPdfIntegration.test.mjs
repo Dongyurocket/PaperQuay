@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -10,20 +11,30 @@ await isolateRetainPdf();
 
 const require = createRequire(import.meta.url);
 const {
+  RETAINPDF_MAX_DOWNLOAD_BYTES,
+  RETAINPDF_MAX_JSON_BYTES,
+  assertValidRetainPdfJobId,
   buildRetainPdfJobPayload,
+  cancelRetainPdfJob,
+  createRetainPdfIntegration,
   extractRetainPdfProgress,
+  getRetainPdfJob,
   normalizeApiBase,
   normalizeRetainPdfDesktopConfig,
   isEncryptedRetainPdfCredential,
+  isValidRetainPdfJobId,
   nonNegativeInteger,
   publicRetainPdfConfig,
   detectRetainPdf,
   probeRetainPdf,
   ensureRetainPdfRunning,
   requestJson,
+  resolveRetainPdfDownloadPath,
+  safeJobFileToken,
   createRetainPdfJob,
   getRetainPdfStageActions,
   retryRetainPdfStage,
+  downloadRetainPdf,
   downloadRetainPdfSideBySide,
 } = require('../electron/backend/retainPdfIntegration.cjs');
 
@@ -651,16 +662,388 @@ test('RetainPDF side-by-side download streams atomically and removes partial out
     headers: { 'Content-Type': 'application/pdf' },
   }));
   assert.equal(
-    await downloadRetainPdfSideBySide('http://127.0.0.1:41000', 'job/with unsafe chars', destination),
+    await downloadRetainPdfSideBySide('http://127.0.0.1:41000', 'job with spaces', destination),
     destination,
   );
   assert.deepEqual(await fs.readFile(destination), bytes);
-  assert.equal(await fs.access(`${destination}.part`).then(() => true, () => false), false);
+  assert.deepEqual(
+    (await fs.readdir(path.dirname(destination))).filter((name) => name.endsWith('.part')),
+    [],
+  );
+
+  await assert.rejects(
+    downloadRetainPdfSideBySide('http://127.0.0.1:41000', 'job/with unsafe chars', destination),
+    /job_id/,
+  );
 
   t.mock.method(globalThis, 'fetch', async () => new Response(Buffer.from('tiny'), {
     status: 200,
     headers: { 'Content-Type': 'application/pdf' },
   }));
   await assert.rejects(downloadRetainPdfSideBySide('http://127.0.0.1:41000', 'job-2', destination), /PDF/);
-  assert.equal(await fs.access(`${destination}.part`).then(() => true, () => false), false);
+  assert.deepEqual(
+    (await fs.readdir(path.dirname(destination))).filter((name) => name.endsWith('.part')),
+    [],
+  );
+});
+
+test('S5: safeJobFileToken and resolveRetainPdfDownloadPath confine traversal job_id inside downloadDir and reject unsafe external job IDs', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-s5-jobid-'));
+  const dataDir = path.join(root, 'data');
+  const downloadDir = path.join(dataDir, '.retainpdf-downloads');
+  await fs.mkdir(dataDir, { recursive: true });
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const traversalJobId = '../../evil';
+  const expectedToken = crypto.createHash('sha256').update(traversalJobId).digest('hex').slice(0, 24);
+  assert.equal(safeJobFileToken(traversalJobId), expectedToken);
+  assert.match(expectedToken, /^[0-9a-f]{24}$/);
+
+  for (const maliciousId of ['../../evil', '..\\..\\evil', 'nested/../../evil', '../outside']) {
+    const token = safeJobFileToken(maliciousId);
+    const pdfPath = resolveRetainPdfDownloadPath(downloadDir, maliciousId);
+    const sideBySidePath = resolveRetainPdfDownloadPath(downloadDir, maliciousId, 'side-by-side');
+
+    assert.equal(path.dirname(pdfPath), path.resolve(downloadDir));
+    assert.equal(path.basename(pdfPath), `retainpdf-${token}.pdf`);
+    assert.equal(path.dirname(sideBySidePath), path.resolve(downloadDir));
+    assert.equal(path.basename(sideBySidePath), `retainpdf-${token}-side-by-side.pdf`);
+    assert.equal(path.relative(path.resolve(downloadDir), pdfPath).startsWith('..'), false);
+    assert.equal(isValidRetainPdfJobId(maliciousId), false);
+    assert.throws(() => assertValidRetainPdfJobId(maliciousId), /job_id/);
+  }
+
+  for (const invalidId of ['', '   ', '.', '..', 'job/1', 'job\\1', 'job\n1', 'job\x00id', 'a'.repeat(257)]) {
+    assert.equal(isValidRetainPdfJobId(invalidId), false, `expected invalid: ${JSON.stringify(invalidId)}`);
+    await assert.rejects(getRetainPdfJob('http://127.0.0.1:41000', invalidId), /job_id/);
+    await assert.rejects(cancelRetainPdfJob('http://127.0.0.1:41000', invalidId), /job_id/);
+    await assert.rejects(getRetainPdfStageActions('http://127.0.0.1:41000', invalidId), /job_id/);
+    await assert.rejects(retryRetainPdfStage('http://127.0.0.1:41000', invalidId, { stage: 'render' }), /job_id/);
+    await assert.rejects(
+      downloadRetainPdf('http://127.0.0.1:41000', invalidId, path.join(downloadDir, 'out.pdf')),
+      /job_id/,
+    );
+  }
+
+  const sourcePath = path.join(root, 'source.pdf');
+  const configPath = path.join(root, 'desktop-config.json');
+  const pdfBytes = Buffer.from(`%PDF-1.4\n${'translated-content '.repeat(120)}\n%%EOF\n`, 'utf8');
+  await fs.writeFile(sourcePath, pdfBytes);
+  await fs.writeFile(configPath, JSON.stringify({
+    ocrProvider: 'paddle',
+    paddleToken: 'paddle-token',
+    modelApiKey: 'model-key',
+    model: 'deepseek-flash',
+    baseUrl: 'https://api.deepseek.com/v1',
+  }));
+  const previousConfigFile = process.env.RETAINPDF_DESKTOP_CONFIG_FILE;
+  process.env.RETAINPDF_DESKTOP_CONFIG_FILE = configPath;
+  t.after(() => {
+    if (previousConfigFile === undefined) delete process.env.RETAINPDF_DESKTOP_CONFIG_FILE;
+    else process.env.RETAINPDF_DESKTOP_CONFIG_FILE = previousConfigFile;
+  });
+
+  const makeStore = (paperId) => {
+    const paper = {
+      id: paperId,
+      title: 'Traversal Guard Paper',
+      authors: [{ name: 'Author' }],
+      year: '2026',
+      attachments: [{
+        id: 'a1',
+        kind: 'pdf',
+        storedPath: sourcePath,
+        fileName: 'source.pdf',
+        mimeType: 'application/pdf',
+        missing: false,
+      }],
+      updatedAt: 1,
+    };
+    const settings = {
+      storageDir: path.join(root, 'storage'),
+      translatedPdfDir: path.join(root, 'translated'),
+      fileNamingRule: '{author}_{year}_{title}',
+    };
+    return {
+      paper,
+      store: {
+        getPaper: (id) => (id === paper.id ? paper : null),
+        loadSettings: () => settings,
+        savePaper: () => {},
+        findAttachmentsByStoredPath: () => [],
+      },
+    };
+  };
+
+  // 1) Server returns traversal job_id '../../evil' -> rejected before download, no file escapes downloadDir.
+  const fetchedUrls = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const urlText = String(url);
+    fetchedUrls.push(urlText);
+    if (urlText.endsWith('/api/v1/uploads')) {
+      return new Response(JSON.stringify({ code: 0, data: { upload_id: 'upload-1' } }));
+    }
+    if (urlText.endsWith('/api/v1/jobs')) {
+      return new Response(JSON.stringify({ code: 0, data: { job_id: traversalJobId, status: 'queued' } }));
+    }
+    return new Response(pdfBytes, { status: 200, headers: { 'Content-Type': 'application/pdf' } });
+  });
+
+  const maliciousEnv = makeStore('p-evil');
+  const maliciousIntegration = createRetainPdfIntegration({
+    store: maliciousEnv.store,
+    appPaths: { dataDir },
+    detectFn: async () => ({ running: true, apiBase: 'http://127.0.0.1:41000', executablePath: 'mock.exe', capabilities: {} }),
+    ensureFn: async () => ({ running: true, apiBase: 'http://127.0.0.1:41000', executablePath: 'mock.exe', capabilities: {} }),
+    polling: { intervalMs: 1, delay: async () => {} },
+  });
+  await maliciousIntegration.retainpdf_start_translation({ paperId: 'p-evil' });
+  let evilRecord = null;
+  for (let i = 0; i < 100; i += 1) {
+    evilRecord = await maliciousIntegration.retainpdf_get_translation({ paperId: 'p-evil' });
+    if (evilRecord?.status === 'failed' || evilRecord?.status === 'attached') break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(evilRecord?.status, 'failed');
+  assert.match(evilRecord?.error ?? '', /job_id/);
+  assert.equal(fetchedUrls.some((item) => item.includes('/pdf')), false);
+  assert.equal(await fs.access(path.join(root, 'evil.pdf')).then(() => true, () => false), false);
+  assert.equal(await fs.access(path.join(dataDir, 'evil.pdf')).then(() => true, () => false), false);
+  t.mock.restoreAll();
+
+  // 2) Valid job_id downloads strictly inside downloadDir under retainpdf-<24-hex>.pdf (never raw job_id).
+  const validJobId = 'job-hashed-target-1';
+  const expectedHashedFile = path.join(downloadDir, `retainpdf-${safeJobFileToken(validJobId)}.pdf`);
+  const seenFilesDuringAttach = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const urlText = String(url);
+    if (urlText.endsWith('/api/v1/uploads')) {
+      return new Response(JSON.stringify({ code: 0, data: { upload_id: 'upload-2' } }));
+    }
+    if (urlText.endsWith('/api/v1/jobs')) {
+      return new Response(JSON.stringify({ code: 0, data: { job_id: validJobId, status: 'queued' } }));
+    }
+    if (urlText.endsWith(`/api/v1/jobs/${encodeURIComponent(validJobId)}`)) {
+      return new Response(JSON.stringify({ code: 0, data: { job_id: validJobId, status: 'succeeded' } }));
+    }
+    if (urlText.endsWith(`/api/v1/jobs/${encodeURIComponent(validJobId)}/pdf`)) {
+      return new Response(pdfBytes, { status: 200, headers: { 'Content-Type': 'application/pdf' } });
+    }
+    return new Response('{}', { status: 404 });
+  });
+  const validEnv = makeStore('p-valid');
+  const originalLoadSettings = validEnv.store.loadSettings;
+  validEnv.store.loadSettings = () => {
+    seenFilesDuringAttach.push(fs.readdir(downloadDir).catch(() => []));
+    return originalLoadSettings();
+  };
+  const validIntegration = createRetainPdfIntegration({
+    store: validEnv.store,
+    appPaths: { dataDir },
+    detectFn: async () => ({ running: true, apiBase: 'http://127.0.0.1:41000', executablePath: 'mock.exe', capabilities: {} }),
+    ensureFn: async () => ({ running: true, apiBase: 'http://127.0.0.1:41000', executablePath: 'mock.exe', capabilities: {} }),
+    polling: { intervalMs: 1, delay: async () => {} },
+  });
+  await validIntegration.retainpdf_start_translation({ paperId: 'p-valid' });
+  let validRecord = null;
+  for (let i = 0; i < 100; i += 1) {
+    validRecord = await validIntegration.retainpdf_get_translation({ paperId: 'p-valid' });
+    if (validRecord?.status === 'attached' || validRecord?.status === 'failed') break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(validRecord?.status, 'attached');
+  const observedDirEntries = (await Promise.all(seenFilesDuringAttach)).flat();
+  assert.ok(
+    observedDirEntries.includes(path.basename(expectedHashedFile)),
+    `expected hashed filename ${path.basename(expectedHashedFile)} in ${JSON.stringify(observedDirEntries)}`,
+  );
+  assert.equal(observedDirEntries.includes(`retainpdf-${validJobId}.pdf`), false);
+
+  // 3) Tampered persisted state with outside downloadedPath and traversal jobId cannot attach or delete outside files.
+  const outsideFile = path.join(root, 'outside-secret.pdf');
+  await fs.writeFile(outsideFile, pdfBytes);
+  const tamperedDataDir = path.join(root, 'tampered-data');
+  await fs.mkdir(tamperedDataDir, { recursive: true });
+  await fs.writeFile(
+    path.join(tamperedDataDir, '.retainpdf-jobs.json'),
+    JSON.stringify({
+      version: 1,
+      jobs: [{
+        paperId: 'p-tampered',
+        paperTitle: 'Tampered',
+        jobId: traversalJobId,
+        status: 'downloading',
+        downloadedPath: outsideFile,
+        stage: '',
+        stageDetail: '',
+        progress: null,
+        error: '',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        attachmentId: '',
+        pageCountMismatch: null,
+        cancelRequested: false,
+        attachAttempts: 0,
+      }],
+    }),
+  );
+  const tamperedEnv = makeStore('p-tampered');
+  const tamperedIntegration = createRetainPdfIntegration({
+    store: tamperedEnv.store,
+    appPaths: { dataDir: tamperedDataDir },
+    detectFn: async () => ({ running: true, apiBase: 'http://127.0.0.1:41000', executablePath: 'mock.exe', capabilities: {} }),
+    ensureFn: async () => ({ running: true, apiBase: 'http://127.0.0.1:41000', executablePath: 'mock.exe', capabilities: {} }),
+    polling: { intervalMs: 1, delay: async () => {} },
+  });
+  let tamperedRecord = null;
+  for (let i = 0; i < 100; i += 1) {
+    tamperedRecord = await tamperedIntegration.retainpdf_get_translation({ paperId: 'p-tampered' });
+    if (tamperedRecord?.status === 'failed' || tamperedRecord?.status === 'attached') break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(tamperedRecord?.status, 'failed');
+  assert.deepEqual(await fs.readFile(outsideFile), pdfBytes);
+});
+
+test('S5: downloadRetainPdfEndpoint uses unique .part temp files, aborts on oversized stream, and cleans up .part files', async (t) => {
+  assert.equal(RETAINPDF_MAX_DOWNLOAD_BYTES, 512 * 1024 * 1024);
+  assert.equal(RETAINPDF_MAX_JSON_BYTES, 4 * 1024 * 1024);
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-s5-download-limit-'));
+  const targetDir = path.join(root, 'downloads');
+  const destination = path.join(targetDir, 'bounded.pdf');
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  // 1) Chunked stream without Content-Length exceeding maxBytes aborts immediately and cleans up unique .part file.
+  let chunksProduced = 0;
+  let streamCanceled = false;
+  const seenTempFiles = [];
+  const oversizedStream = new ReadableStream({
+    async pull(controller) {
+      const entries = await fs.readdir(targetDir).catch(() => []);
+      for (const entry of entries) {
+        if (entry.endsWith('.part')) seenTempFiles.push(entry);
+      }
+      if (chunksProduced >= 10) {
+        controller.close();
+        return;
+      }
+      chunksProduced += 1;
+      controller.enqueue(new Uint8Array(1024).fill(65));
+    },
+    cancel() {
+      streamCanceled = true;
+    },
+  });
+
+  t.mock.method(globalThis, 'fetch', async () => new Response(oversizedStream, {
+    status: 200,
+    headers: { 'Content-Type': 'application/pdf' },
+  }));
+
+  await assert.rejects(
+    downloadRetainPdf('http://127.0.0.1:41000', 'job-oversized', destination, { maxBytes: 2048 }),
+    (error) => {
+      const detail = /** @type {any} */ (error);
+      return detail.code === 'HTTP_RESPONSE_TOO_LARGE' && /2048 byte limit/.test(String(detail.message));
+    },
+  );
+  assert.equal(streamCanceled, true);
+  assert.equal(chunksProduced < 10, true, `expected early abort, produced ${chunksProduced} chunks`);
+  assert.equal(
+    seenTempFiles.some((name) => new RegExp(`^bounded\\.pdf\\.${process.pid}\\.[0-9a-f-]{36}\\.part$`, 'i').test(name)),
+    true,
+    `expected unique pid+uuid .part file, saw: ${JSON.stringify(seenTempFiles)}`,
+  );
+  assert.equal(seenTempFiles.includes('bounded.pdf.part'), false);
+  assert.deepEqual(await fs.readdir(targetDir), []);
+
+  // 2) Declared Content-Length exceeding maxBytes rejects upfront without creating any files.
+  let declaredCanceled = false;
+  const declaredStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(16));
+    },
+    cancel() {
+      declaredCanceled = true;
+    },
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response(declaredStream, {
+    status: 200,
+    headers: { 'Content-Type': 'application/pdf', 'Content-Length': '99999999' },
+  }));
+  await assert.rejects(
+    downloadRetainPdf('http://127.0.0.1:41000', 'job-oversized-header', destination, { maxBytes: 2048 }),
+    (error) => /** @type {any} */ (error).code === 'HTTP_RESPONSE_TOO_LARGE',
+  );
+  assert.equal(declaredCanceled, true);
+  assert.deepEqual(await fs.readdir(targetDir), []);
+});
+
+test('S5: requestJson enforces bounded response size on chunked streams and declared Content-Length', async (t) => {
+  // 1) Streamed JSON without Content-Length exceeding maxResponseBytes aborts early without buffering full stream.
+  let chunksProduced = 0;
+  let streamCanceled = false;
+  const hugeJsonStream = new ReadableStream({
+    pull(controller) {
+      if (chunksProduced >= 20) {
+        controller.close();
+        return;
+      }
+      chunksProduced += 1;
+      controller.enqueue(new Uint8Array(512).fill(120));
+    },
+    cancel() {
+      streamCanceled = true;
+    },
+  });
+  let receivedInit = null;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    receivedInit = init;
+    return new Response(hugeJsonStream, {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  await assert.rejects(
+    requestJson('http://127.0.0.1:41000/api/v1/jobs', { maxResponseBytes: 1024 }),
+    (error) => {
+      const detail = /** @type {any} */ (error);
+      return detail.code === 'HTTP_RESPONSE_TOO_LARGE' && /1024 byte limit/.test(String(detail.message));
+    },
+  );
+  assert.equal(streamCanceled, true);
+  assert.equal(chunksProduced < 20, true, `expected early stream abort, produced ${chunksProduced} chunks`);
+  assert.equal('maxResponseBytes' in (receivedInit ?? {}), false);
+
+  // 2) Declared Content-Length exceeding maxResponseBytes rejects immediately and cancels body.
+  let headerCanceled = false;
+  const declaredJsonStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(32));
+    },
+    cancel() {
+      headerCanceled = true;
+    },
+  });
+  t.mock.method(globalThis, 'fetch', async () => new Response(declaredJsonStream, {
+    status: 200,
+    headers: { 'Content-Type': 'application/json', 'Content-Length': '10485760' },
+  }));
+  await assert.rejects(
+    requestJson('http://127.0.0.1:41000/api/v1/jobs', { maxResponseBytes: 1024 }),
+    (error) => /** @type {any} */ (error).code === 'HTTP_RESPONSE_TOO_LARGE',
+  );
+  assert.equal(headerCanceled, true);
+
+  // 3) Valid JSON within maxResponseBytes still succeeds cleanly.
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ code: 0, data: { ok: true } }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  }));
+  assert.deepEqual(
+    await requestJson('http://127.0.0.1:41000/api/v1/jobs', { maxResponseBytes: 1024 }),
+    { ok: true },
+  );
 });

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useCallback, useEffect } from 'react';
 import ReaderWorkspace from './ReaderWorkspace';
 import {
   type JumpToNoteAnchorEventDetail,
@@ -88,6 +88,19 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleSelectAnnotation, handleTextSelect } = annotationsApi;
   const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAttachAssistant, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRefreshQaSessions, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSearchQaSessions, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolvePaperTitleByWorkspaceId, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
 
+  const handleAskBlockInQa = useCallback(
+    (block: PositionedMineruBlock) => {
+      void handleAskAiAboutBlock(block);
+    },
+    [handleAskAiAboutBlock],
+  );
+  const handleRetranslateBlockClick = useCallback(
+    (block: PositionedMineruBlock) => {
+      void handleRetranslateBlock(block);
+    },
+    [handleRetranslateBlock],
+  );
+
   return (
       <div className="relative h-full min-h-0" hidden={!isActive}>
         <ReaderWorkspace
@@ -172,8 +185,8 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onPdfBlockSelect={handlePdfBlockSelect}
           onBlockClick={handleBlockClick}
           onAddBlockToNote={handleAddBlockToNote}
-          onAskBlockInQa={(block) => void handleAskAiAboutBlock(block)}
-          onRetranslateBlock={(block) => void handleRetranslateBlock(block)}
+          onAskBlockInQa={handleAskBlockInQa}
+          onRetranslateBlock={handleRetranslateBlockClick}
           onTranslationDisplayModeChange={onTranslationDisplayModeChange}
           onReaderFontFamilyChange={onReaderFontFamilyChange}
           onTextSelect={handleTextSelect}

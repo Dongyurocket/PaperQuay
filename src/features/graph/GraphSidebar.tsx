@@ -1,6 +1,6 @@
 // B7.3: graph control sidebar. Rendering-only; all state lives in the workspace.
 
-import { useId, type ReactNode } from 'react';
+import { memo, useId, type ReactNode } from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -293,7 +293,7 @@ const VIEW_MODES: Array<{ id: GraphViewMode; zh: string; en: string; hintZh: str
   { id: 'custom', zh: '自定义', en: 'Custom', hintZh: '保留当前节点/边组合。', hintEn: 'Keep the current node/edge selection.' },
 ];
 
-export function GraphSidebar(props: GraphSidebarProps) {
+function GraphSidebarComponent(props: GraphSidebarProps) {
   const { l, isEnglish } = props;
   const searchInputId = useId();
   const viewModeSelectId = useId();
@@ -1264,6 +1264,8 @@ export function GraphSidebar(props: GraphSidebarProps) {
     </aside>
   );
 }
+
+export const GraphSidebar = memo(GraphSidebarComponent);
 
 export const GRAPH_NODE_TYPE_OPTIONS: GraphNodeTypeOption[] = [
   { type: 'paper', zh: '文献', en: 'Papers', icon: FileText },

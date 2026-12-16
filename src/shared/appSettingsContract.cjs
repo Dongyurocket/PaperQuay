@@ -179,6 +179,7 @@ function migrateAppSettingsDocument(raw) {
   }
 
   const revision = Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 1;
+  const hasPlaintextSecrets = isPlainObject(raw.secrets) && Object.keys(raw.secrets).length > 0;
   const document = {
     version: APP_SETTINGS_VERSION,
     revision,
@@ -191,7 +192,7 @@ function migrateAppSettingsDocument(raw) {
     leftSidebarCollapsed: raw.leftSidebarCollapsed === true,
     updatedAt: Number(raw.updatedAt) || 0,
     migratedFromVersion: version < APP_SETTINGS_VERSION ? version : null,
-    changed: version !== APP_SETTINGS_VERSION,
+    changed: version !== APP_SETTINGS_VERSION || hasPlaintextSecrets,
   };
 
   return document;

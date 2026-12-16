@@ -3,8 +3,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
-const { Readable } = require('node:stream');
-const { pipeline } = require('node:stream/promises');
+const { isWithinRoot } = require('../shared/pathUtils.cjs');
+const { readTextLimited } = require('./httpIO.cjs');
 const { addTranslatedPdfAttachment } = require('./translatedPdfAttachments.cjs');
 const { cleanString } = require('./utils.cjs');
 const { isPlainObject } = require('../../src/shared/appSettingsContract.cjs');
@@ -22,6 +22,10 @@ const RETAINPDF_JOB_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 // 这些记录只能标记为可重试失败，不能永远占着「已有任务在运行」。
 const RETAINPDF_ORPHAN_START_TIMEOUT_MS = 10 * 60 * 1000;
 const RETAINPDF_MAX_ATTACH_ATTEMPTS = 3;
+const RETAINPDF_MAX_JSON_BYTES = 4 * 1024 * 1024;
+const RETAINPDF_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+const RETAINPDF_ERROR_BODY_MAX_BYTES = 64 * 1024;
+const RETAINPDF_MAX_JOB_ID_LENGTH = 256;
 
 const ACTIVE_STATUSES = new Set([
   'starting',
@@ -219,15 +223,117 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = RETAINPDF_REQUEST
   }
 }
 
+/** @param {string} value */
+function hasControlCharacters(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** @param {unknown} jobId */
+function isValidRetainPdfJobId(jobId) {
+  const cleaned = cleanString(jobId);
+  if (!cleaned || cleaned.length > RETAINPDF_MAX_JOB_ID_LENGTH) return false;
+  if (cleaned === '.' || cleaned.includes('..') || cleaned.includes('/') || cleaned.includes('\\')) {
+    return false;
+  }
+  return !hasControlCharacters(cleaned);
+}
+
+/** @param {unknown} jobId */
+function assertValidRetainPdfJobId(jobId) {
+  const cleaned = cleanString(jobId);
+  if (!cleaned) {
+    throw new Error('RetainPDF 任务缺少 job_id');
+  }
+  if (!isValidRetainPdfJobId(cleaned)) {
+    throw new Error('RetainPDF job_id 包含非法字符或路径片段');
+  }
+  return cleaned;
+}
+
+/**
+ * Derive a deterministic, filesystem-safe 24-hex token for a RetainPDF job ID.
+ * @param {unknown} jobId
+ * @returns {string}
+ */
+function safeJobFileToken(jobId) {
+  const cleaned = cleanString(jobId);
+  if (!cleaned) {
+    throw new Error('RetainPDF 任务缺少 job_id');
+  }
+  return crypto.createHash('sha256').update(cleaned).digest('hex').slice(0, 24);
+}
+
+/**
+ * Check that `candidatePath` resolves strictly inside `rootDir` (never equal to
+ * `rootDir` itself and never escaping via relative segments).
+ * @param {unknown} candidatePath
+ * @param {string} rootDir
+ * @returns {boolean}
+ */
+function isStrictlyWithinDir(candidatePath, rootDir) {
+  const cleaned = cleanString(candidatePath);
+  if (!cleaned || !cleanString(rootDir)) return false;
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(cleaned);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  return (
+    isWithinRoot(resolvedTarget, resolvedRoot)
+    && Boolean(relative)
+    && relative !== '.'
+    && !relative.startsWith('..')
+    && !path.isAbsolute(relative)
+  );
+}
+
+/**
+ * Build a RetainPDF download destination path inside `downloadDir` using a hashed
+ * token and assert strict directory containment.
+ * @param {string} downloadDir
+ * @param {unknown} jobId
+ * @param {string} [variant]
+ * @returns {string}
+ */
+function resolveRetainPdfDownloadPath(downloadDir, jobId, variant = '') {
+  const token = safeJobFileToken(jobId);
+  const safeVariant = cleanString(variant);
+  if (safeVariant && !/^[a-z0-9-]+$/i.test(safeVariant)) {
+    throw new Error(`Invalid RetainPDF download variant: ${safeVariant}`);
+  }
+  const fileName = safeVariant ? `retainpdf-${token}-${safeVariant}.pdf` : `retainpdf-${token}.pdf`;
+  const resolvedRoot = path.resolve(downloadDir);
+  const destinationPath = path.resolve(resolvedRoot, fileName);
+  if (!isStrictlyWithinDir(destinationPath, resolvedRoot)) {
+    throw new Error('RetainPDF 下载路径越界，已拒绝写入');
+  }
+  return destinationPath;
+}
+
+/**
+ * @param {string} url
+ * @param {{ method?: string; headers?: Record<string, string>; body?: any; maxResponseBytes?: number; maxBytes?: number; [key: string]: any }} [options]
+ * @param {number} [timeoutMs]
+ */
 async function requestJson(url, options = {}, timeoutMs = RETAINPDF_REQUEST_TIMEOUT_MS) {
+  const { maxResponseBytes, maxBytes, ...fetchOptions } = options ?? {};
+  const responseLimit = positiveInteger(maxResponseBytes ?? maxBytes, RETAINPDF_MAX_JSON_BYTES);
   const response = await fetchWithTimeout(url, {
-    ...options,
+    ...fetchOptions,
     headers: {
       'X-API-Key': RETAINPDF_API_KEY,
-      ...(options.headers ?? {}),
+      ...(fetchOptions.headers ?? {}),
     },
   }, timeoutMs);
-  const text = await response.text();
+  let text;
+  try {
+    text = await readTextLimited(response, 'RetainPDF JSON', responseLimit);
+  } catch (error) {
+    await response.body?.cancel?.().catch(() => {});
+    throw error;
+  }
   let payload = null;
   if (text) {
     try {
@@ -773,23 +879,27 @@ async function createRetainPdfJob(apiBase, payload, options = {}) {
 }
 
 async function getRetainPdfJob(apiBase, jobId) {
-  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(jobId)}`, {}, 60000);
+  const validJobId = assertValidRetainPdfJobId(jobId);
+  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}`, {}, 60000);
 }
 
 async function cancelRetainPdfJob(apiBase, jobId) {
-  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+  const validJobId = assertValidRetainPdfJobId(jobId);
+  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/cancel`, {
     method: 'POST',
   }, 60000);
 }
 
 async function getRetainPdfStageActions(apiBase, jobId) {
-  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(jobId)}/stage-actions`, {}, 60000);
+  const validJobId = assertValidRetainPdfJobId(jobId);
+  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/stage-actions`, {}, 60000);
 }
 
 /** @param {{idempotencyKey?: string}} [options] */
 async function retryRetainPdfStage(apiBase, jobId, request, options = {}) {
+  const validJobId = assertValidRetainPdfJobId(jobId);
   const { idempotencyKey } = options;
-  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(jobId)}/retry-stage`, {
+  return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/retry-stage`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -805,46 +915,102 @@ async function retryRetainPdfStage(apiBase, jobId, request, options = {}) {
   }, RETAINPDF_REQUEST_TIMEOUT_MS);
 }
 
-async function downloadRetainPdf(apiBase, jobId, destinationPath) {
-  return downloadRetainPdfEndpoint(apiBase, jobId, 'pdf', destinationPath);
+/** @param {string} apiBase @param {string} jobId @param {string} destinationPath @param {{ maxBytes?: number; timeoutMs?: number }} [options] */
+async function downloadRetainPdf(apiBase, jobId, destinationPath, options = {}) {
+  return downloadRetainPdfEndpoint(apiBase, jobId, 'pdf', destinationPath, options);
 }
 
-async function downloadRetainPdfSideBySide(apiBase, jobId, destinationPath) {
-  return downloadRetainPdfEndpoint(apiBase, jobId, 'pdf/side-by-side', destinationPath);
+/** @param {string} apiBase @param {string} jobId @param {string} destinationPath @param {{ maxBytes?: number; timeoutMs?: number }} [options] */
+async function downloadRetainPdfSideBySide(apiBase, jobId, destinationPath, options = {}) {
+  return downloadRetainPdfEndpoint(apiBase, jobId, 'pdf/side-by-side', destinationPath, options);
 }
 
-async function downloadRetainPdfEndpoint(apiBase, jobId, suffix, destinationPath) {
+/** @param {string} apiBase @param {string} jobId @param {string} suffix @param {string} destinationPath @param {{ maxBytes?: number; timeoutMs?: number }} [options] */
+async function downloadRetainPdfEndpoint(apiBase, jobId, suffix, destinationPath, options = {}) {
+  const validJobId = assertValidRetainPdfJobId(jobId);
+  const maxBytes = positiveInteger(options?.maxBytes, RETAINPDF_MAX_DOWNLOAD_BYTES);
+  const timeoutMs = positiveInteger(options?.timeoutMs, RETAINPDF_REQUEST_TIMEOUT_MS);
   const response = await fetchWithTimeout(
-    `${apiBase}/api/v1/jobs/${encodeURIComponent(jobId)}/${suffix}`,
+    `${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/${suffix}`,
     { headers: { 'X-API-Key': RETAINPDF_API_KEY } },
-    RETAINPDF_REQUEST_TIMEOUT_MS,
+    timeoutMs,
   );
   if (!response.ok) {
-    const text = await response.text();
+    const text = await readTextLimited(response, 'RetainPDF download', RETAINPDF_ERROR_BODY_MAX_BYTES)
+      .catch(async () => {
+        await response.body?.cancel?.().catch(() => {});
+        return '';
+      });
     let message = text;
     try {
       message = cleanString(JSON.parse(text)?.message) || message;
     } catch {}
     throw new Error(`RetainPDF download HTTP ${response.status}: ${message.slice(0, 300)}`);
   }
+  const declaredLength = Number(response.headers?.get?.('content-length'));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
+    throw Object.assign(
+      new Error(`RetainPDF download response exceeds the ${maxBytes} byte limit`),
+      { code: 'HTTP_RESPONSE_TOO_LARGE' },
+    );
+  }
   if (!response.body) {
     throw new Error('RetainPDF 返回的译版 PDF 为空');
   }
 
   await fsp.mkdir(path.dirname(destinationPath), { recursive: true });
-  const temporaryPath = `${destinationPath}.part`;
+  const temporaryPath = `${destinationPath}.${process.pid}.${crypto.randomUUID()}.part`;
+  /** @type {import('node:fs/promises').FileHandle | undefined} */
+  let handle;
   try {
-    await pipeline(Readable.fromWeb(/** @type {any} */ (response.body)), fs.createWriteStream(temporaryPath));
-    const stat = await fsp.stat(temporaryPath);
-    if (stat.size < 1024) {
+    handle = await fsp.open(temporaryPath, 'wx', 0o600);
+    const reader = response.body.getReader();
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        const chunk = value instanceof Uint8Array ? value : Buffer.from(value);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw Object.assign(
+            new Error(`RetainPDF download response exceeds the ${maxBytes} byte limit`),
+            { code: 'HTTP_RESPONSE_TOO_LARGE' },
+          );
+        }
+        let offset = 0;
+        while (offset < chunk.byteLength) {
+          const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+          offset += bytesWritten;
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+
+    if (totalBytes < 1024) {
       throw new Error('RetainPDF 返回的译版 PDF 不完整');
     }
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
     await fsp.rm(destinationPath, { force: true });
     await fsp.rename(temporaryPath, destinationPath);
   } catch (error) {
+    if (handle) {
+      await handle.close().catch(() => {});
+      handle = undefined;
+    }
     await fsp.rm(temporaryPath, { force: true }).catch(() => {});
     await fsp.rm(destinationPath, { force: true }).catch(() => {});
     throw error;
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
   }
   return destinationPath;
 }
@@ -948,6 +1114,9 @@ function createRetainPdfIntegration({
     if (!paper) {
       throw new Error('文献不存在或已被删除，无法附加译版 PDF');
     }
+    if (!isStrictlyWithinDir(record.downloadedPath, downloadDir)) {
+      throw new Error('RetainPDF 下载路径越界，已拒绝附加');
+    }
 
     const attachAttempts = positiveInteger(record.attachAttempts, 0);
     if (attachAttempts >= RETAINPDF_MAX_ATTACH_ATTEMPTS) {
@@ -999,14 +1168,12 @@ function createRetainPdfIntegration({
   }
 
   async function downloadAndAttach(record, apiBase) {
-    if (!record.jobId) {
-      throw new Error('RetainPDF 任务缺少 job_id');
-    }
+    const validJobId = assertValidRetainPdfJobId(record?.jobId);
     record.status = 'downloading';
     record.stageDetail = '正在下载译版 PDF';
     touch(record);
-    const destinationPath = path.join(downloadDir, `retainpdf-${record.jobId}.pdf`);
-    await downloadRetainPdf(apiBase, record.jobId, destinationPath);
+    const destinationPath = resolveRetainPdfDownloadPath(downloadDir, validJobId);
+    await downloadRetainPdf(apiBase, validJobId, destinationPath);
     record.downloadedPath = destinationPath;
     record.updatedAt = Date.now();
     void persistJobs();
@@ -1014,10 +1181,9 @@ function createRetainPdfIntegration({
   }
 
   async function downloadSideBySideForRecord(record, apiBase) {
-    if (!record?.jobId) throw new Error('RetainPDF 任务缺少 job_id');
-    const safeJobId = crypto.createHash('sha256').update(String(record.jobId)).digest('hex').slice(0, 24);
-    const destinationPath = path.join(downloadDir, `retainpdf-${safeJobId}-side-by-side.pdf`);
-    await downloadRetainPdfSideBySide(apiBase, record.jobId, destinationPath);
+    const validJobId = assertValidRetainPdfJobId(record?.jobId);
+    const destinationPath = resolveRetainPdfDownloadPath(downloadDir, validJobId, 'side-by-side');
+    await downloadRetainPdfSideBySide(apiBase, validJobId, destinationPath);
     try {
       const paper = store.getPaper(record.paperId);
       if (!paper) throw new Error('文献不存在或已被删除，无法附加双栏对照 PDF');
@@ -1034,7 +1200,6 @@ function createRetainPdfIntegration({
       return { ...publicJobRecord(record), sideBySideAttachmentId: result.attachment?.id ?? '' };
     } finally {
       await fsp.rm(destinationPath, { force: true }).catch(() => {});
-      await fsp.rm(`${destinationPath}.part`, { force: true }).catch(() => {});
     }
   }
 
@@ -1148,10 +1313,11 @@ function createRetainPdfIntegration({
         buildRetainPdfJobPayload(config, uploadId),
         { idempotencyKey: stableIdempotencyKey(record.paperId, record.submissionAttemptKey) },
       );
-      const jobId = cleanString(job?.job_id);
-      if (!jobId) {
+      const rawJobId = cleanString(job?.job_id);
+      if (!rawJobId) {
         throw new Error('RetainPDF 创建任务响应缺少 job_id');
       }
+      const jobId = assertValidRetainPdfJobId(rawJobId);
 
       record.jobId = jobId;
       if (record.cancelRequested) {
@@ -1178,7 +1344,10 @@ function createRetainPdfIntegration({
     try {
       const detected = await ensureFn();
       if (record.status === 'downloading' || record.status === 'attaching') {
-        if (record.downloadedPath && await fsp.stat(record.downloadedPath).then((stat) => stat.isFile()).catch(() => false)) {
+        if (
+          isStrictlyWithinDir(record.downloadedPath, downloadDir)
+          && await fsp.stat(record.downloadedPath).then((stat) => stat.isFile()).catch(() => false)
+        ) {
           await attachDownloadedPdf(record);
           return;
         }
@@ -1322,7 +1491,7 @@ function createRetainPdfIntegration({
     }
 
     record.cancelRequested = true;
-    if (record.jobId) {
+    if (record.jobId && isValidRetainPdfJobId(record.jobId)) {
       const detected = await detectFn();
       if (detected.running) {
         await cancelRetainPdfJob(detected.apiBase, record.jobId).catch(() => {});
@@ -1370,7 +1539,7 @@ function createRetainPdfIntegration({
     await ready;
     const record = jobs.get(cleanString(paperId));
     const fallback = { available: false, jobId: record?.jobId ?? '', stages: [] };
-    if (!record?.jobId) return fallback;
+    if (!record?.jobId || !isValidRetainPdfJobId(record.jobId)) return fallback;
     const detected = await detectFn();
     if (!detected.running || !detected.apiBase) return fallback;
     try {
@@ -1408,6 +1577,7 @@ function createRetainPdfIntegration({
       if (!existing?.jobId) {
         throw new Error('RetainPDF 任务缺少 job_id，无法重试阶段');
       }
+      assertValidRetainPdfJobId(existing.jobId);
       if (isActiveStatus(existing.status)) {
         if (!isStaleActiveRecord(existing)) {
           throw new Error('该文献已有 RetainPDF 翻译任务在进行');
@@ -1447,7 +1617,7 @@ function createRetainPdfIntegration({
           { idempotencyKey: stableIdempotencyKey(targetPaperId, record.submissionAttemptKey) },
         );
         const nextJobId = cleanString(response?.job_id ?? response?.jobId);
-        if (nextJobId) record.jobId = nextJobId;
+        if (nextJobId) record.jobId = assertValidRetainPdfJobId(nextJobId);
         if (record.cancelRequested) {
           await cancelRetainPdfJob(detected.apiBase, record.jobId).catch(() => {});
           cancelRecord(record);
@@ -1467,7 +1637,14 @@ function createRetainPdfIntegration({
           )
           : '';
         if (activeJobId) {
-          record.jobId = activeJobId;
+          let validatedActiveJobId;
+          try {
+            validatedActiveJobId = assertValidRetainPdfJobId(activeJobId);
+          } catch (validationError) {
+            failJob(record, validationError);
+            throw validationError;
+          }
+          record.jobId = validatedActiveJobId;
           record.stageDetail = '已接管活跃派生任务';
           if (record.cancelRequested) {
             await cancelRetainPdfJob(detected.apiBase, record.jobId).catch(() => {});
@@ -1503,6 +1680,7 @@ function createRetainPdfIntegration({
     await ready;
     const record = jobs.get(cleanString(paperId));
     if (!record?.jobId) throw new Error('RetainPDF 任务缺少 job_id，无法下载双栏对照 PDF');
+    assertValidRetainPdfJobId(record.jobId);
     const detected = await ensureFn();
     if (!detected.running || !detected.apiBase) throw new Error('RetainPDF 服务未运行');
     return downloadSideBySideForRecord(record, detected.apiBase);
@@ -1521,16 +1699,26 @@ function createRetainPdfIntegration({
 
 module.exports = {
   RETAINPDF_EVENT,
+  RETAINPDF_MAX_DOWNLOAD_BYTES,
+  RETAINPDF_MAX_JSON_BYTES,
+  assertValidRetainPdfJobId,
   buildRetainPdfJobPayload,
+  cancelRetainPdfJob,
   createRetainPdfIntegration,
   detectRetainPdf,
+  downloadRetainPdf,
+  downloadRetainPdfEndpoint,
   ensureRetainPdfRunning,
   extractRetainPdfProgress,
   findRetainPdfExecutable,
+  getRetainPdfJob,
   isEncryptedRetainPdfCredential,
+  isValidRetainPdfJobId,
   nonNegativeInteger,
   probeRetainPdf,
   requestJson,
+  resolveRetainPdfDownloadPath,
+  safeJobFileToken,
   createRetainPdfJob,
   getRetainPdfStageActions,
   retryRetainPdfStage,

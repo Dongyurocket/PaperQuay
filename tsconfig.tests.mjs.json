@@ -68,6 +68,9 @@
     "tests/windowMinWidth.test.mjs",
     "tests/workspaceRestore.test.mjs",
     "tests/skillsContract.test.mjs",
-    "tests/qaResearchPersistence.test.mjs"
+    "tests/qaResearchPersistence.test.mjs",
+    "tests/zoteroPathPolicySecurity.test.mjs",
+    "tests/mineruCommandsSecurity.test.mjs",
+    "tests/graphRelationsConcurrency.test.mjs"
   ]
 }

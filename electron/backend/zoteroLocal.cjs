@@ -6,6 +6,41 @@ const crypto = require('node:crypto');
 const { cleanString } = require('./utils.cjs');
 const { yearFromDate } = require('./zoteroApi.cjs');
 const { DatabaseSync, sqlStringLiteral } = require('./nodeSqlite.cjs');
+const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
+
+const PDF_ATTACHMENT_EXTENSIONS = new Set(['.pdf']);
+const RELATED_NOTE_EXTENSIONS = new Set(['.md', '.markdown', '.txt']);
+const MAX_RELATED_FILE_NOTE_BYTES = 2 * 1024 * 1024;
+const PROTECTED_ATTACHMENT_SQLITE_PATTERN = /\.sqlite(?:-(?:wal|shm|journal))?$/i;
+const PROTECTED_ATTACHMENT_EXACT_NAMES = new Set([
+  'paperquay.config.json',
+  'paperquay-secrets.key',
+  '.retainpdf-jobs.json',
+  'paperquay-library.json',
+  '.paperquay-approved-roots.json',
+]);
+
+function safeRealpathSync(filePath) {
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(filePath) : fs.realpathSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function isProtectedAttachmentName(filePath) {
+  const baseName = path.basename(String(filePath ?? '')).toLowerCase();
+  if (!baseName) return true;
+  return PROTECTED_ATTACHMENT_SQLITE_PATTERN.test(baseName) || PROTECTED_ATTACHMENT_EXACT_NAMES.has(baseName);
+}
+
+function isSafeAttachmentKey(key) {
+  const value = cleanString(key);
+  if (!value) return false;
+  if (value === '.' || value === '..') return false;
+  if (/[\\/\0:]/.test(value)) return false;
+  return true;
+}
 
 // 每次查询都会先做一份一致性快照。并发上限避免多个 300MB+ 的 Zotero 库
 // 同时 VACUUM/复制拖垮主进程或占满临时盘；内存由 SQLite 页缓存控制，
@@ -13,9 +48,34 @@ const { DatabaseSync, sqlStringLiteral } = require('./nodeSqlite.cjs');
 const MAX_CONCURRENT_SNAPSHOTS = 2;
 const SNAPSHOT_ATTEMPTS = 3;
 const SNAPSHOT_RETRY_DELAY_MS = 25;
+const HYDRATION_BATCH_SIZE = 500;
+const HYDRATED_FIELD_NAMES = [
+  'title',
+  'date',
+  'DOI',
+  'publicationTitle',
+  'abstractNote',
+  'url',
+  'language',
+  'extra',
+];
 
 let activeSnapshots = 0;
+let totalSnapshotsCreated = 0;
+let totalQueriesExecuted = 0;
 const snapshotWaiters = [];
+
+function getLocalZoteroTelemetry() {
+  return {
+    snapshotsCreated: totalSnapshotsCreated,
+    queriesExecuted: totalQueriesExecuted,
+  };
+}
+
+function resetLocalZoteroTelemetry() {
+  totalSnapshotsCreated = 0;
+  totalQueriesExecuted = 0;
+}
 
 function acquireSnapshotSlot() {
   if (activeSnapshots < MAX_CONCURRENT_SNAPSHOTS) {
@@ -84,6 +144,7 @@ async function copySnapshotFiles(sourcePath, targetPath) {
  * 并有限重试，避免把半写入的文件当成数据库。
  */
 async function createConsistentSnapshot(sourcePath, tempDir) {
+  totalSnapshotsCreated += 1;
   await fsp.mkdir(tempDir, { recursive: true });
   const sqlitePath = path.join(
     tempDir,
@@ -188,6 +249,9 @@ function candidateLocalZoteroProfileDirs() {
 function resolveLocalZoteroDataDir(input) {
   const requested = cleanString(input);
   if (requested) {
+    if (isUncPath(requested) || hasUnsafePathSyntax(requested)) {
+      throw new Error(`Unsafe Zotero data directory path: ${requested}`);
+    }
     const dataDir = path.resolve(requested);
     if (isReadableFile(path.join(dataDir, 'zotero.sqlite'))) return dataDir;
     throw new Error(`zotero.sqlite was not found in: ${dataDir}`);
@@ -326,6 +390,7 @@ function createQueryDatabase(database) {
 }
 
 function rows(db, sql, params = []) {
+  totalQueriesExecuted += 1;
   return db.prepare(sql).all(...params);
 }
 
@@ -348,70 +413,73 @@ function withOptionalLimit(sql, limit) {
     : { sql: `${sql}\n      limit ?`, params: [limit] };
 }
 
-function localFieldValue(db, itemId, fieldName) {
-  return one(db, `
-    select idv.value as value
-    from itemData id
-    join fields f on f.fieldID = id.fieldID
-    join itemDataValues idv on idv.valueID = id.valueID
-    where id.itemID = ? and f.fieldName = ?
-    limit 1
-  `, [itemId, fieldName])?.value ?? null;
-}
-
-function localCreatorSummary(db, itemId) {
-  const names = rows(db, `
-    select coalesce(c.firstName, '') as firstName, coalesce(c.lastName, '') as lastName
-    from itemCreators ic
-    join creators c on c.creatorID = ic.creatorID
-    where ic.itemID = ?
-    order by ic.orderIndex asc
-  `, [itemId])
-    .map((row) => [row.firstName, row.lastName].map(cleanString).filter(Boolean).join(' '))
-    .filter(Boolean);
-
-  if (names.length === 0) return '';
-  if (names.length <= 2) return names.join(', ');
-  return `${names[0]} et al.`;
-}
-
-function localCreators(db, itemId) {
-  return rows(db, `
-    select coalesce(c.firstName, '') as firstName, coalesce(c.lastName, '') as lastName
-    from itemCreators ic
-    join creators c on c.creatorID = ic.creatorID
-    where ic.itemID = ?
-    order by ic.orderIndex asc
-  `, [itemId])
-    .map((row) => {
-      const givenName = cleanString(row.firstName);
-      const familyName = cleanString(row.lastName);
-      const name = [givenName, familyName].filter(Boolean).join(' ');
-      return {
-        name,
-        givenName: givenName || undefined,
-        familyName: familyName || undefined,
-      };
-    })
-    .filter((creator) => creator.name);
-}
-
-function resolveLocalAttachmentPath(dataDir, attachmentKey, rawPath, baseAttachmentPath = '') {
+/**
+ * 解析 Zotero 附件路径并强制边界校验：
+ * - `storage:` 必须在 `dataDir/storage/<attachmentKey>` 内（含 realpath 校验，防符号链接逃逸）
+ * - `attachments:` 必须在 Zotero 配置的 `baseAttachmentPath` 内（含 realpath 校验）
+ * - 拒绝 UNC / 设备路径 / ADS / 受保护文件 / 裸绝对路径
+ * @param {string} dataDir
+ * @param {string} attachmentKey
+ * @param {string} rawPath
+ * @param {string} [baseAttachmentPath]
+ * @param {{ allowedExtensions?: Set<string> | null }} [options]
+ */
+function resolveLocalAttachmentPath(
+  dataDir,
+  attachmentKey,
+  rawPath,
+  baseAttachmentPath = '',
+  { allowedExtensions = null } = {},
+) {
   const raw = cleanString(rawPath);
-  if (!raw) return undefined;
+  if (!raw || raw.includes('\0') || isUncPath(raw)) return undefined;
 
-  let candidate;
+  let candidate = '';
+  let allowedRoot = '';
 
   if (raw.startsWith('storage:')) {
-    candidate = path.join(dataDir, 'storage', attachmentKey, raw.slice('storage:'.length));
+    if (!isSafeAttachmentKey(attachmentKey)) return undefined;
+    const relativePath = raw.slice('storage:'.length).replace(/^[/\\]+/, '');
+    if (!relativePath || isUncPath(relativePath) || hasUnsafePathSyntax(relativePath)) return undefined;
+    allowedRoot = path.join(dataDir, 'storage', attachmentKey);
+    candidate = path.join(allowedRoot, relativePath);
   } else if (raw.startsWith('attachments:')) {
+    const safeBase = cleanString(baseAttachmentPath);
+    if (!safeBase || isUncPath(safeBase) || hasUnsafePathSyntax(safeBase)) return undefined;
     const relativePath = raw.slice('attachments:'.length).replace(/^[/\\]+/, '');
-    candidate = baseAttachmentPath ? path.join(baseAttachmentPath, relativePath) : '';
+    if (!relativePath || isUncPath(relativePath) || hasUnsafePathSyntax(relativePath)) return undefined;
+    allowedRoot = safeBase;
+    candidate = path.join(allowedRoot, relativePath);
   } else {
-    candidate = path.isAbsolute(raw) ? raw : path.join(dataDir, raw);
+    // 裸绝对路径默认拒绝，防止伪造 zotero.sqlite 通过任意绝对路径越权读取文件。
+    if (hasUnsafePathSyntax(raw) || path.isAbsolute(raw)) return undefined;
+    allowedRoot = dataDir;
+    candidate = path.join(dataDir, raw);
   }
 
-  return candidate && isReadableFile(candidate) ? candidate : undefined;
+  if (!candidate || !allowedRoot || isUncPath(candidate) || hasUnsafePathSyntax(candidate)) {
+    return undefined;
+  }
+  if (!isReadableFile(candidate)) return undefined;
+
+  const realCandidate = safeRealpathSync(candidate);
+  const realRoot = safeRealpathSync(allowedRoot);
+  if (!realCandidate || !realRoot || !isWithinRoot(realCandidate, realRoot)) {
+    return undefined;
+  }
+  if (isProtectedAttachmentName(candidate) || isProtectedAttachmentName(realCandidate)) {
+    return undefined;
+  }
+
+  if (allowedExtensions && allowedExtensions.size > 0) {
+    const candidateExt = path.extname(candidate).toLowerCase();
+    const realExt = path.extname(realCandidate).toLowerCase();
+    if (!allowedExtensions.has(candidateExt) || !allowedExtensions.has(realExt)) {
+      return undefined;
+    }
+  }
+
+  return candidate;
 }
 
 function attachmentFilename(rawPath) {
@@ -423,43 +491,6 @@ function attachmentFilename(rawPath) {
       ? raw.slice('attachments:'.length)
       : raw;
   return path.basename(value) || undefined;
-}
-
-function buildLocalLibraryItem(db, dataDir, baseAttachmentPath, row) {
-  const attachmentItemId = Number(row.attachmentItemId);
-  const parentItemId = row.parentItemId == null ? null : Number(row.parentItemId);
-  const metadataItemId = parentItemId ?? attachmentItemId;
-  const attachmentKey = String(row.attachmentKey);
-  const rawPath = String(row.rawPath ?? '');
-  const title = cleanString(localFieldValue(db, metadataItemId, 'title'))
-    || cleanString(localFieldValue(db, attachmentItemId, 'title'))
-    || 'Untitled PDF';
-  const date = localFieldValue(db, metadataItemId, 'date');
-  const doi = cleanString(localFieldValue(db, metadataItemId, 'DOI'));
-  const publication = cleanString(localFieldValue(db, metadataItemId, 'publicationTitle'));
-  const abstractNote = cleanString(localFieldValue(db, metadataItemId, 'abstractNote'));
-  const url = cleanString(localFieldValue(db, metadataItemId, 'url'));
-  const language = cleanString(localFieldValue(db, metadataItemId, 'language'));
-  const extra = cleanString(localFieldValue(db, metadataItemId, 'extra'));
-
-  return {
-    itemKey: String(row.itemKey),
-    title,
-    creators: localCreatorSummary(db, metadataItemId),
-    authors: localCreators(db, metadataItemId),
-    year: yearFromDate(date),
-    doi: doi || undefined,
-    publication: publication || undefined,
-    abstractNote: abstractNote || undefined,
-    url: url || undefined,
-    language: language || undefined,
-    extra: extra || undefined,
-    itemType: cleanString(row.itemType) || 'attachment',
-    attachmentKey,
-    attachmentTitle: undefined,
-    attachmentFilename: attachmentFilename(rawPath),
-    localPdfPath: resolveLocalAttachmentPath(dataDir, attachmentKey, rawPath, baseAttachmentPath),
-  };
 }
 
 function stripHtmlTags(input) {
@@ -526,8 +557,17 @@ async function loadRelatedFileNotes(db, dataDir, baseAttachmentPath, parentItemI
   `, [parentItemId]);
 
   for (const row of fileRows) {
-    const filePath = resolveLocalAttachmentPath(dataDir, String(row.attachmentKey), String(row.rawPath), baseAttachmentPath);
+    const filePath = resolveLocalAttachmentPath(
+      dataDir,
+      String(row.attachmentKey),
+      String(row.rawPath),
+      baseAttachmentPath,
+      { allowedExtensions: RELATED_NOTE_EXTENSIONS },
+    );
     if (!filePath) continue;
+
+    const stat = await fsp.stat(filePath).catch(() => null);
+    if (!stat || !stat.isFile() || stat.size > MAX_RELATED_FILE_NOTE_BYTES) continue;
 
     const content = await fsp.readFile(filePath, 'utf8').catch(() => '');
     if (!cleanString(content)) continue;
@@ -566,41 +606,288 @@ async function detectLocalZoteroDataDir() {
   ) ?? null;
 }
 
-async function listLocalCollections(options = {}) {
-  return withLocalZoteroDatabase(options.dataDir, (db) =>
-    rows(db, `
+function formatCreatorSummary(authors) {
+  const names = (Array.isArray(authors) ? authors : []).map((creator) => creator.name).filter(Boolean);
+  if (names.length === 0) return '';
+  if (names.length <= 2) return names.join(', ');
+  return `${names[0]} et al.`;
+}
+
+/**
+ * 批量水合 Zotero 条目的字段（itemData）与作者（itemCreators）：
+ * 按 500 条分块执行 2 次 IN (...) 批量查询，并在内存中由 authors 派生 creators 摘要，
+ * 将 O(N * 12) 的 N+1 查询收敛为 O(ceil(N / 500) * 2)。
+ */
+function hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rawRows) {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) return [];
+
+  const fieldItemIdSet = new Set();
+  const creatorItemIdSet = new Set();
+  for (const row of rawRows) {
+    const attachmentItemId = Number(row.attachmentItemId);
+    const parentItemId = row.parentItemId == null ? null : Number(row.parentItemId);
+    const metadataItemId = parentItemId ?? attachmentItemId;
+    fieldItemIdSet.add(metadataItemId);
+    fieldItemIdSet.add(attachmentItemId);
+    creatorItemIdSet.add(metadataItemId);
+  }
+
+  /** @type {Map<number, Record<string, string>>} */
+  const fieldsByItemId = new Map();
+  const fieldItemIds = [...fieldItemIdSet];
+  const fieldNamePlaceholders = HYDRATED_FIELD_NAMES.map(() => '?').join(',');
+  for (let offset = 0; offset < fieldItemIds.length; offset += HYDRATION_BATCH_SIZE) {
+    const chunk = fieldItemIds.slice(offset, offset + HYDRATION_BATCH_SIZE);
+    const idPlaceholders = chunk.map(() => '?').join(',');
+    const fieldRows = rows(db, `
       select
+        id.itemID as itemId,
+        f.fieldName as fieldName,
+        idv.value as value
+      from itemData id
+      join fields f on f.fieldID = id.fieldID
+      join itemDataValues idv on idv.valueID = id.valueID
+      where id.itemID in (${idPlaceholders})
+        and f.fieldName in (${fieldNamePlaceholders})
+    `, [...chunk, ...HYDRATED_FIELD_NAMES]);
+    for (const row of fieldRows) {
+      const itemId = Number(row.itemId);
+      let entry = fieldsByItemId.get(itemId);
+      if (!entry) {
+        entry = {};
+        fieldsByItemId.set(itemId, entry);
+      }
+      if (entry[row.fieldName] === undefined && row.value != null) {
+        entry[row.fieldName] = String(row.value);
+      }
+    }
+  }
+
+  /** @type {Map<number, Array<{ name: string; givenName?: string; familyName?: string }>>} */
+  const authorsByItemId = new Map();
+  const creatorItemIds = [...creatorItemIdSet];
+  for (let offset = 0; offset < creatorItemIds.length; offset += HYDRATION_BATCH_SIZE) {
+    const chunk = creatorItemIds.slice(offset, offset + HYDRATION_BATCH_SIZE);
+    const idPlaceholders = chunk.map(() => '?').join(',');
+    const creatorRows = rows(db, `
+      select
+        ic.itemID as itemId,
+        coalesce(c.firstName, '') as firstName,
+        coalesce(c.lastName, '') as lastName
+      from itemCreators ic
+      join creators c on c.creatorID = ic.creatorID
+      where ic.itemID in (${idPlaceholders})
+      order by ic.itemID asc, ic.orderIndex asc
+    `, chunk);
+    for (const row of creatorRows) {
+      const givenName = cleanString(row.firstName);
+      const familyName = cleanString(row.lastName);
+      const name = [givenName, familyName].filter(Boolean).join(' ');
+      if (!name) continue;
+      const itemId = Number(row.itemId);
+      let list = authorsByItemId.get(itemId);
+      if (!list) {
+        list = [];
+        authorsByItemId.set(itemId, list);
+      }
+      list.push({
+        name,
+        givenName: givenName || undefined,
+        familyName: familyName || undefined,
+      });
+    }
+  }
+
+  return rawRows.map((row) => {
+    const attachmentItemId = Number(row.attachmentItemId);
+    const parentItemId = row.parentItemId == null ? null : Number(row.parentItemId);
+    const metadataItemId = parentItemId ?? attachmentItemId;
+    const attachmentKey = String(row.attachmentKey);
+    const rawPath = String(row.rawPath ?? '');
+    const metaFields = fieldsByItemId.get(metadataItemId) ?? {};
+    const attachmentFields = fieldsByItemId.get(attachmentItemId) ?? {};
+    const title = cleanString(metaFields.title)
+      || cleanString(attachmentFields.title)
+      || 'Untitled PDF';
+    const authors = authorsByItemId.get(metadataItemId) ?? [];
+    const doi = cleanString(metaFields.DOI);
+    const publication = cleanString(metaFields.publicationTitle);
+    const abstractNote = cleanString(metaFields.abstractNote);
+    const url = cleanString(metaFields.url);
+    const language = cleanString(metaFields.language);
+    const extra = cleanString(metaFields.extra);
+
+    return {
+      itemKey: String(row.itemKey),
+      title,
+      creators: formatCreatorSummary(authors),
+      authors,
+      year: yearFromDate(metaFields.date ?? null),
+      doi: doi || undefined,
+      publication: publication || undefined,
+      abstractNote: abstractNote || undefined,
+      url: url || undefined,
+      language: language || undefined,
+      extra: extra || undefined,
+      itemType: cleanString(row.itemType) || 'attachment',
+      attachmentKey,
+      attachmentTitle: undefined,
+      attachmentFilename: attachmentFilename(rawPath),
+      localPdfPath: resolveLocalAttachmentPath(dataDir, attachmentKey, rawPath, baseAttachmentPath, {
+        allowedExtensions: PDF_ATTACHMENT_EXTENSIONS,
+      }),
+    };
+  });
+}
+
+function queryLocalCollections(db) {
+  return rows(db, `
+    select
+      c.key as collectionKey,
+      c.collectionName as name,
+      parent.key as parentCollectionKey,
+      count(distinct pdfItems.itemID) as itemCount
+    from collections c
+    left join collections parent on parent.collectionID = c.parentCollectionID
+    left join collectionItems ci on ci.collectionID = c.collectionID
+    left join (
+      select distinct
+        ia.itemID as attachmentItemID,
+        coalesce(ia.parentItemID, ia.itemID) as itemID
+      from itemAttachments ia
+      join items attachment on attachment.itemID = ia.itemID
+      left join items parent on parent.itemID = ia.parentItemID
+      left join deletedItems deletedAttachment on deletedAttachment.itemID = attachment.itemID
+      left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
+      where ${PDF_ATTACHMENT_FILTER}
+        and deletedAttachment.itemID is null
+        and deletedParent.itemID is null
+    ) pdfItems on pdfItems.itemID = ci.itemID or pdfItems.attachmentItemID = ci.itemID
+    group by c.collectionID, c.key, c.collectionName, parent.key, c.parentCollectionID
+    order by
+      case when c.parentCollectionID is null then 0 else 1 end asc,
+      lower(c.collectionName) asc
+  `).map((row) => ({
+    collectionKey: String(row.collectionKey),
+    name: String(row.name),
+    parentCollectionKey: row.parentCollectionKey == null ? null : String(row.parentCollectionKey),
+    itemCount: Math.max(0, Number(row.itemCount) || 0),
+  }));
+}
+
+function queryLocalCollectionItems(db, dataDir, baseAttachmentPath, collectionKey, limit) {
+  const query = withOptionalLimit(`
+    select distinct
+      attachment.itemID as attachmentItemId,
+      attachment.key as attachmentKey,
+      ia.parentItemID as parentItemId,
+      ia.path as rawPath,
+      coalesce(parent.key, attachment.key) as itemKey,
+      coalesce(parentType.typeName, attachmentType.typeName, 'attachment') as itemType
+    from collections c
+    join collectionItems ci on ci.collectionID = c.collectionID
+    join itemAttachments ia
+      on (ia.parentItemID = ci.itemID or ia.itemID = ci.itemID)
+      and ${PDF_ATTACHMENT_FILTER}
+    join items attachment on attachment.itemID = ia.itemID
+    left join items parent on parent.itemID = ia.parentItemID
+    left join itemTypes parentType on parentType.itemTypeID = parent.itemTypeID
+    left join itemTypes attachmentType on attachmentType.itemTypeID = attachment.itemTypeID
+    left join deletedItems deletedAttachment on deletedAttachment.itemID = attachment.itemID
+    left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
+    where c.key = ?
+      and deletedAttachment.itemID is null
+      and deletedParent.itemID is null
+    order by attachment.dateModified desc
+  `, limit);
+
+  return hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rows(db, query.sql, [collectionKey, ...query.params]));
+}
+
+function queryLocalItemsByKeys(db, dataDir, baseAttachmentPath, itemKeys) {
+  if (!Array.isArray(itemKeys) || itemKeys.length === 0) return [];
+  const rawRows = [];
+  for (let offset = 0; offset < itemKeys.length; offset += HYDRATION_BATCH_SIZE) {
+    const chunk = itemKeys.slice(offset, offset + HYDRATION_BATCH_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    const query = `
+      select distinct
+        attachment.itemID as attachmentItemId,
+        attachment.key as attachmentKey,
+        ia.parentItemID as parentItemId,
+        ia.path as rawPath,
+        coalesce(parent.key, attachment.key) as itemKey,
+        coalesce(parentType.typeName, attachmentType.typeName, 'attachment') as itemType
+      from itemAttachments ia
+      join items attachment on attachment.itemID = ia.itemID
+      left join items parent on parent.itemID = ia.parentItemID
+      left join itemTypes parentType on parentType.itemTypeID = parent.itemTypeID
+      left join itemTypes attachmentType on attachmentType.itemTypeID = attachment.itemTypeID
+      left join deletedItems deletedAttachment on deletedAttachment.itemID = attachment.itemID
+      left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
+      where ${PDF_ATTACHMENT_FILTER}
+        and deletedAttachment.itemID is null
+        and deletedParent.itemID is null
+        and (
+          parent.key in (${placeholders})
+          or attachment.key in (${placeholders})
+        )
+      order by attachment.dateModified desc
+    `;
+    rawRows.push(...rows(db, query, [...chunk, ...chunk]));
+  }
+  return hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rawRows);
+}
+
+/**
+ * 在同一快照会话内反查目标条目（parent key 或 attachment key）的集合归属映射。
+ * @returns {Record<string, string[]>}
+ */
+function queryCollectionKeysByItemKeys(db, itemKeys) {
+  const uniqueKeys = [...new Set((Array.isArray(itemKeys) ? itemKeys : []).map(cleanString).filter(Boolean))];
+  /** @type {Record<string, string[]>} */
+  const mapping = {};
+  if (uniqueKeys.length === 0) return mapping;
+
+  for (let offset = 0; offset < uniqueKeys.length; offset += HYDRATION_BATCH_SIZE) {
+    const chunk = uniqueKeys.slice(offset, offset + HYDRATION_BATCH_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    const matchRows = rows(db, `
+      select distinct
         c.key as collectionKey,
-        c.collectionName as name,
-        parent.key as parentCollectionKey,
-        count(distinct pdfItems.itemID) as itemCount
+        item.key as directKey,
+        attachment.key as attachmentKey,
+        parent.key as parentKey
       from collections c
-      left join collections parent on parent.collectionID = c.parentCollectionID
-      left join collectionItems ci on ci.collectionID = c.collectionID
-      left join (
-        select distinct
-          ia.itemID as attachmentItemID,
-          coalesce(ia.parentItemID, ia.itemID) as itemID
-        from itemAttachments ia
-        join items attachment on attachment.itemID = ia.itemID
-        left join items parent on parent.itemID = ia.parentItemID
-        left join deletedItems deletedAttachment on deletedAttachment.itemID = attachment.itemID
-        left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
-        where ${PDF_ATTACHMENT_FILTER}
-          and deletedAttachment.itemID is null
-          and deletedParent.itemID is null
-      ) pdfItems on pdfItems.itemID = ci.itemID or pdfItems.attachmentItemID = ci.itemID
-      group by c.collectionID, c.key, c.collectionName, parent.key, c.parentCollectionID
-      order by
-        case when c.parentCollectionID is null then 0 else 1 end asc,
-        lower(c.collectionName) asc
-    `).map((row) => ({
-      collectionKey: String(row.collectionKey),
-      name: String(row.name),
-      parentCollectionKey: row.parentCollectionKey == null ? null : String(row.parentCollectionKey),
-      itemCount: Math.max(0, Number(row.itemCount) || 0),
-    })),
-  );
+      join collectionItems ci on ci.collectionID = c.collectionID
+      join items item on item.itemID = ci.itemID
+      left join itemAttachments ia on ia.parentItemID = item.itemID or ia.itemID = item.itemID
+      left join items attachment on attachment.itemID = ia.itemID
+      left join items parent on parent.itemID = ia.parentItemID
+      where item.key in (${placeholders})
+        or attachment.key in (${placeholders})
+        or parent.key in (${placeholders})
+      order by lower(c.collectionName) asc
+    `, [...chunk, ...chunk, ...chunk]);
+
+    const chunkSet = new Set(chunk);
+    for (const row of matchRows) {
+      const collectionKey = cleanString(row.collectionKey);
+      if (!collectionKey) continue;
+      for (const candidateKey of [row.directKey, row.attachmentKey, row.parentKey]) {
+        const key = cleanString(candidateKey);
+        if (!key || !chunkSet.has(key)) continue;
+        if (!mapping[key]) mapping[key] = [];
+        if (!mapping[key].includes(collectionKey)) mapping[key].push(collectionKey);
+      }
+    }
+  }
+
+  return mapping;
+}
+
+async function listLocalCollections(options = {}) {
+  return withLocalZoteroDatabase(options.dataDir, (db) => queryLocalCollections(db));
 }
 
 async function listLocalLibraryItems(options = {}) {
@@ -627,9 +914,7 @@ async function listLocalLibraryItems(options = {}) {
       order by attachment.dateModified desc
     `, limit);
 
-    return rows(db, query.sql, query.params).map((row) =>
-      buildLocalLibraryItem(db, dataDir, baseAttachmentPath, row),
-    );
+    return hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rows(db, query.sql, query.params));
   });
 }
 
@@ -639,34 +924,7 @@ async function listLocalCollectionItems(options = {}) {
 
   return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
     const limit = normalizeLimit(options.limit);
-    const query = withOptionalLimit(`
-      select distinct
-        attachment.itemID as attachmentItemId,
-        attachment.key as attachmentKey,
-        ia.parentItemID as parentItemId,
-        ia.path as rawPath,
-        coalesce(parent.key, attachment.key) as itemKey,
-        coalesce(parentType.typeName, attachmentType.typeName, 'attachment') as itemType
-      from collections c
-      join collectionItems ci on ci.collectionID = c.collectionID
-      join itemAttachments ia
-        on (ia.parentItemID = ci.itemID or ia.itemID = ci.itemID)
-        and ${PDF_ATTACHMENT_FILTER}
-      join items attachment on attachment.itemID = ia.itemID
-      left join items parent on parent.itemID = ia.parentItemID
-      left join itemTypes parentType on parentType.itemTypeID = parent.itemTypeID
-      left join itemTypes attachmentType on attachmentType.itemTypeID = attachment.itemTypeID
-      left join deletedItems deletedAttachment on deletedAttachment.itemID = attachment.itemID
-      left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
-      where c.key = ?
-        and deletedAttachment.itemID is null
-        and deletedParent.itemID is null
-      order by attachment.dateModified desc
-    `, limit);
-
-    return rows(db, query.sql, [collectionKey, ...query.params]).map((row) =>
-      buildLocalLibraryItem(db, dataDir, baseAttachmentPath, row),
-    );
+    return queryLocalCollectionItems(db, dataDir, baseAttachmentPath, collectionKey, limit);
   });
 }
 
@@ -690,36 +948,62 @@ async function getLocalItemsByKeys(options = {}) {
     : [];
   if (itemKeys.length === 0) return [];
 
+  return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) =>
+    queryLocalItemsByKeys(db, dataDir, baseAttachmentPath, itemKeys),
+  );
+}
+
+async function listCollectionKeysByItemKeys(options = {}, itemKeys = []) {
+  const keys = Array.isArray(itemKeys) ? itemKeys.map(cleanString).filter(Boolean) : [];
+  if (keys.length === 0) return {};
+  return withLocalZoteroDatabase(options.dataDir, (db) => queryCollectionKeysByItemKeys(db, keys));
+}
+
+/**
+ * 单次快照内完成同步所需的候选条目、集合树与条目集合归属反查，
+ * 将 O(Collections) 次全库 VACUUM INTO 快照降至 1 次。
+ */
+async function loadLocalSyncSnapshot(options = {}) {
+  const itemKeys = Array.isArray(options.itemKeys)
+    ? options.itemKeys.map(cleanString).filter(Boolean)
+    : [];
+  const collectionKey = cleanString(options.collectionKey);
+  const includeCollections = options.includeCollections !== false;
+
   return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
-    const placeholders = itemKeys.map(() => '?').join(',');
-    const query = `
-      select distinct
-        attachment.itemID as attachmentItemId,
-        attachment.key as attachmentKey,
-        ia.parentItemID as parentItemId,
-        ia.path as rawPath,
-        coalesce(parent.key, attachment.key) as itemKey,
-        coalesce(parentType.typeName, attachmentType.typeName, 'attachment') as itemType
-      from itemAttachments ia
-      join items attachment on attachment.itemID = ia.itemID
-      left join items parent on parent.itemID = ia.parentItemID
-      left join itemTypes parentType on parentType.itemTypeID = parent.itemTypeID
-      left join itemTypes attachmentType on attachmentType.itemTypeID = attachment.itemTypeID
-      left join deletedItems deletedAttachment on deletedAttachment.itemID = attachment.itemID
-      left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
-      where ${PDF_ATTACHMENT_FILTER}
-        and deletedAttachment.itemID is null
-        and deletedParent.itemID is null
-        and (
-          parent.key in (${placeholders})
-          or attachment.key in (${placeholders})
-        )
-      order by attachment.dateModified desc
-    `;
-    const params = [...itemKeys, ...itemKeys];
-    return rows(db, query, params).map((row) =>
-      buildLocalLibraryItem(db, dataDir, baseAttachmentPath, row),
-    );
+    let candidates = [];
+    if (itemKeys.length > 0) {
+      candidates = queryLocalItemsByKeys(db, dataDir, baseAttachmentPath, itemKeys);
+    } else if (collectionKey) {
+      candidates = queryLocalCollectionItems(db, dataDir, baseAttachmentPath, collectionKey, null);
+    }
+
+    if (!includeCollections || candidates.length === 0) {
+      return {
+        candidates,
+        collections: [],
+        collectionKeysByItemKey: {},
+      };
+    }
+
+    const collections = queryLocalCollections(db);
+    if (collectionKey) {
+      /** @type {Record<string, string[]>} */
+      const byKey = {};
+      for (const item of candidates) {
+        if (item.attachmentKey) byKey[item.attachmentKey] = [collectionKey];
+        if (item.itemKey) byKey[item.itemKey] = [collectionKey];
+      }
+      return { candidates, collections, collectionKeysByItemKey: byKey };
+    }
+
+    const lookupKeys = [];
+    for (const item of candidates) {
+      if (item.itemKey) lookupKeys.push(item.itemKey);
+      if (item.attachmentKey) lookupKeys.push(item.attachmentKey);
+    }
+    const collectionKeysByItemKey = queryCollectionKeysByItemKeys(db, lookupKeys);
+    return { candidates, collections, collectionKeysByItemKey };
   });
 }
 
@@ -729,6 +1013,34 @@ async function searchLocalLibraryItems(options = {}) {
   const limit = normalizeLimit(options.limit) ?? 50;
 
   return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
+    const canPushSqlFilter = Boolean(queryText) && !queryText.includes(',') && !queryText.includes('et al');
+    const likePattern = `%${queryText}%`;
+    const whereExtra = canPushSqlFilter
+      ? `
+        and (
+          lower(coalesce(parent.key, attachment.key)) like ?
+          or exists (
+            select 1
+            from itemData id
+            join fields f on f.fieldID = id.fieldID
+            join itemDataValues idv on idv.valueID = id.valueID
+            where id.itemID in (coalesce(ia.parentItemID, ia.itemID), ia.itemID)
+              and f.fieldName in ('title', 'date', 'DOI')
+              and lower(idv.value) like ?
+          )
+          or exists (
+            select 1
+            from itemCreators ic
+            join creators c on c.creatorID = ic.creatorID
+            where ic.itemID = coalesce(ia.parentItemID, ia.itemID)
+              and lower(trim(coalesce(c.firstName, '') || ' ' || coalesce(c.lastName, ''))) like ?
+          )
+        )`
+      : '';
+    const filterParams = canPushSqlFilter ? [likePattern, likePattern, likePattern] : [];
+    const limitClause = (!queryText || canPushSqlFilter) ? '\n        limit ?' : '';
+    const limitParams = (!queryText || canPushSqlFilter) ? [limit] : [];
+
     let sql;
     let params = [];
 
@@ -754,10 +1066,10 @@ async function searchLocalLibraryItems(options = {}) {
         left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
         where c.key = ?
           and deletedAttachment.itemID is null
-          and deletedParent.itemID is null
-        order by attachment.dateModified desc
+          and deletedParent.itemID is null${whereExtra}
+        order by attachment.dateModified desc${limitClause}
       `;
-      params = [collectionKey];
+      params = [collectionKey, ...filterParams, ...limitParams];
     } else {
       sql = `
         select distinct
@@ -776,17 +1088,15 @@ async function searchLocalLibraryItems(options = {}) {
         left join deletedItems deletedParent on deletedParent.itemID = parent.itemID
         where ${PDF_ATTACHMENT_FILTER}
           and deletedAttachment.itemID is null
-          and deletedParent.itemID is null
-        order by attachment.dateModified desc
+          and deletedParent.itemID is null${whereExtra}
+        order by attachment.dateModified desc${limitClause}
       `;
-      params = [];
+      params = [...filterParams, ...limitParams];
     }
 
-    let items = rows(db, sql, params).map((row) =>
-      buildLocalLibraryItem(db, dataDir, baseAttachmentPath, row),
-    );
+    let items = hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rows(db, sql, params));
 
-    if (queryText) {
+    if (queryText && !canPushSqlFilter) {
       items = items.filter((item) => {
         const titleMatch = item.title && item.title.toLowerCase().includes(queryText);
         const creatorMatch = item.creators && item.creators.toLowerCase().includes(queryText);
@@ -802,11 +1112,20 @@ async function searchLocalLibraryItems(options = {}) {
 }
 
 module.exports = {
+  MAX_RELATED_FILE_NOTE_BYTES,
+  candidateLocalZoteroDirs,
   detectLocalZoteroDataDir,
+  getLocalZoteroTelemetry,
+  hydrateLocalLibraryItems,
+  listCollectionKeysByItemKeys,
   listLocalCollections,
   listLocalLibraryItems,
   listLocalCollectionItems,
   listRelatedNotes,
+  loadLocalSyncSnapshot,
   getLocalItemsByKeys,
+  resetLocalZoteroTelemetry,
+  resolveLocalAttachmentPath,
+  resolveLocalZoteroDataDir,
   searchLocalLibraryItems,
 };

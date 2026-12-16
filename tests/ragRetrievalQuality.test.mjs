@@ -1200,3 +1200,109 @@ test('multi-letter scientific symbols generate bounded LaTeX variants', () => {
   assert.deepEqual(extractShortSymbolTokens('max_iterations'), []);
   assert.ok(extractShortSymbolTokens('C_L').includes('C_L'));
 });
+
+test('retrieveDocumentChunks enforces empty documentKeys allowlist, documentKey intersection, and all-excluded scope', () => {
+  const dir = makeTempDir('pq-rag-scope-');
+  const store = createRagStore({ ragDatabasePath: path.join(dir, 'rag.sqlite') });
+  try {
+    for (const [docKey, text, embedding] of [
+      ['doc-1', 'Alpha hover rotor blade aerodynamics discussion.', [1, 0, 0, 0]],
+      ['doc-2', 'Alpha hover rotor acoustic noise discussion.', [0.95, 0.05, 0, 0]],
+    ]) {
+      store.indexDocument({
+        documentKey: docKey,
+        title: docKey,
+        sourceType: 'mineru-markdown',
+        sourceSignature: `sig-${docKey}`,
+        embeddingModelKey: 'model-scope',
+        totalChunkCount: 1,
+        chunks: [{
+          chunkId: `${docKey}-c0`,
+          chunkIndex: 0,
+          pageIndex: 0,
+          text,
+          embedding,
+        }],
+      });
+    }
+
+    const baseQuery = {
+      sourceType: 'mineru-markdown',
+      embeddingModelKey: 'model-scope',
+      queryEmbedding: [1, 0, 0, 0],
+      queryText: 'Alpha hover rotor',
+      topK: 4,
+    };
+
+    // 基线：未指定作用域时可检索全部 2 篇文献。
+    const unscoped = /** @type {any[]} */ (store.retrieveDocumentChunks(baseQuery));
+    assert.equal(unscoped.length, 2);
+
+    // 1. 显式传入空数组白名单 documentKeys: [] 必须返回 0 条，绝不能退化为全库检索。
+    assert.deepEqual(store.retrieveDocumentChunks({ ...baseQuery, documentKeys: [] }), []);
+    const emptyDiag = /** @type {any} */ (store.retrieveDocumentChunks({
+      ...baseQuery,
+      documentKeys: [],
+      includeDiagnostics: true,
+      includeIndexCoverage: true,
+    }));
+    assert.deepEqual(emptyDiag, {
+      results: [],
+      ftsStatus: 'not-queried',
+      ftsHitCount: 0,
+      indexCoverage: { total: 0, excluded: 0, ready: 0, unavailable: 0 },
+    });
+
+    // 2. 同时传入冲突的 documentKey 与 documentKeys 必须求交集并返回 0 条。
+    assert.deepEqual(
+      store.retrieveDocumentChunks({ ...baseQuery, documentKey: 'doc-1', documentKeys: ['doc-2'] }),
+      [],
+    );
+    const conflictDiag = /** @type {any} */ (store.retrieveDocumentChunks({
+      ...baseQuery,
+      documentKey: 'doc-1',
+      documentKeys: ['doc-2'],
+      includeDiagnostics: true,
+    }));
+    assert.deepEqual(conflictDiag, {
+      results: [],
+      ftsStatus: 'not-queried',
+      ftsHitCount: 0,
+    });
+
+    // 同时传入相交的 documentKey 与 documentKeys 只命中交集 doc-1，不泄露 doc-2。
+    const intersected = /** @type {any[]} */ (store.retrieveDocumentChunks({
+      ...baseQuery,
+      documentKey: 'doc-1',
+      documentKeys: ['doc-1', 'doc-2'],
+    }));
+    assert.equal(intersected.length, 1);
+    assert.equal(intersected[0].documentKey, 'doc-1');
+
+    // 3. 白名单中全部条目均在 excludedDocumentKeys 中时返回 0 条，并给出准确 indexCoverage。
+    assert.deepEqual(
+      store.retrieveDocumentChunks({
+        ...baseQuery,
+        documentKeys: ['doc-1', 'doc-2'],
+        excludedDocumentKeys: ['doc-1', 'native-library:doc-2'],
+      }),
+      [],
+    );
+    const allExcludedDiag = /** @type {any} */ (store.retrieveDocumentChunks({
+      ...baseQuery,
+      documentKeys: ['doc-1', 'doc-2'],
+      excludedDocumentKeys: ['doc-1', 'native-library:doc-2'],
+      includeDiagnostics: true,
+      includeIndexCoverage: true,
+    }));
+    assert.deepEqual(allExcludedDiag, {
+      results: [],
+      ftsStatus: 'not-queried',
+      ftsHitCount: 0,
+      indexCoverage: { total: 2, excluded: 2, ready: 0, unavailable: 0 },
+    });
+  } finally {
+    store.close();
+    cleanupDir(dir);
+  }
+});

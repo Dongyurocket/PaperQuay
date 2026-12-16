@@ -141,6 +141,11 @@ function readMcpBundleManifest({ root, outDir } = {}) {
   return manifest;
 }
 
+const FORBIDDEN_MCP_BUNDLE_MARKERS = Object.freeze([
+  'node_modules/electron/index.js',
+  'Downloading Electron binary',
+]);
+
 /** @param {string} bundleDir @param {Record<string, unknown>} manifest
  * @returns {string[]}
  */
@@ -157,8 +162,16 @@ function auditRuntimeFiles(bundleDir, manifest) {
     // Only these fixed local filenames may be opened, regardless of manifest input.
     if (manifest[field] !== file) problems.push(`bundle manifest ${field} must be ${file}`);
     try {
-      if (sha256File(path.join(bundleDir, file)) !== manifest[hashField]) {
+      const filePath = path.join(bundleDir, file);
+      const rawBuffer = fs.readFileSync(filePath);
+      if (crypto.createHash('sha256').update(rawBuffer).digest('hex') !== manifest[hashField]) {
         problems.push(`${file} does not match the manifest (stale or modified bundle); run "npm run mcp:bundle"`);
+      }
+      const sourceText = rawBuffer.toString('utf8');
+      for (const marker of FORBIDDEN_MCP_BUNDLE_MARKERS) {
+        if (sourceText.includes(marker)) {
+          problems.push(`${file} embeds forbidden electron wrapper marker "${marker}"; run "npm run mcp:bundle"`);
+        }
       }
     } catch (error) {
       problems.push(`missing ${file} or unreadable runtime file: ${String(error)}`);

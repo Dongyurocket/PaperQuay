@@ -761,12 +761,22 @@ const COMMAND_SCHEMAS = {
       { required: ['importedCount', 'updatedCount', 'skippedCount', 'messageCount'] },
     ),
   },
-  zotero_list_local_library_items: {
+  zotero_lookup_key: {
+    args: objectSchema(
+      {
+        apiKey: { type: 'string' },
+      },
+      { required: ['apiKey'] },
+    ),
+    result: { type: 'object' },
+  },
+  zotero_list_library_items: {
     args: objectSchema(
       {
         options: objectSchema(
           {
-            dataDir: { type: 'string' },
+            apiKey: { type: 'string' },
+            userId: { type: 'string' },
             limit: { type: 'integer', minimum: 1 },
           },
           { additionalProperties: true },
@@ -775,6 +785,498 @@ const COMMAND_SCHEMAS = {
       { required: ['options'] },
     ),
     result: { type: 'array', items: { type: 'object' } },
+  },
+  zotero_download_attachment_pdf: {
+    args: objectSchema(
+      {
+        options: objectSchema(
+          {
+            apiKey: { type: 'string' },
+            userId: { type: 'string' },
+            attachmentKey: { type: 'string' },
+            filename: optionalString,
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'object' },
+  },
+  zotero_detect_local_data_dir: {
+    args: objectSchema(),
+    result: optionalString,
+  },
+  zotero_select_local_data_dir: {
+    args: objectSchema(),
+    result: optionalString,
+  },
+  zotero_list_local_collections: {
+    args: objectSchema({
+      options: objectSchema(
+        {
+          dataDir: optionalString,
+        },
+        { additionalProperties: true },
+      ),
+    }),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  zotero_list_local_library_items: {
+    args: objectSchema(
+      {
+        options: objectSchema(
+          {
+            dataDir: optionalString,
+            limit: { type: 'integer', minimum: 1 },
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  zotero_list_local_collection_items: {
+    args: objectSchema({
+      options: objectSchema(
+        {
+          dataDir: optionalString,
+          collectionKey: optionalString,
+          collectionId: optionalString,
+          limit: { type: 'integer', minimum: 1 },
+        },
+        { additionalProperties: true },
+      ),
+    }),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  zotero_list_related_notes: {
+    args: objectSchema({
+      options: objectSchema(
+        {
+          dataDir: optionalString,
+          itemKey: optionalString,
+        },
+        { additionalProperties: true },
+      ),
+    }),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  write_text_file: {
+    args: objectSchema(
+      {
+        path: { type: 'string' },
+        content: { type: 'string' },
+      },
+      { required: ['path', 'content'] },
+    ),
+  },
+  write_binary_file_base64: {
+    args: objectSchema(
+      {
+        path: { type: 'string' },
+        contentBase64: { type: 'string' },
+      },
+      { required: ['path', 'contentBase64'] },
+    ),
+  },
+  write_parse_edits: {
+    args: objectSchema(
+      {
+        parsePath: { type: 'string' },
+        blocks: { type: 'object' },
+      },
+      { required: ['parsePath', 'blocks'] },
+    ),
+    result: objectSchema(
+      {
+        saved: { type: 'boolean' },
+        count: { type: 'integer', minimum: 0 },
+      },
+      { required: ['saved', 'count'], additionalProperties: true },
+    ),
+  },
+  write_mineru_repair_patch: {
+    args: objectSchema(
+      {
+        directory: { type: 'string' },
+        patch: { type: 'object' },
+      },
+      { required: ['directory', 'patch'] },
+    ),
+    result: objectSchema(
+      {
+        saved: { type: 'boolean' },
+        path: { type: 'string' },
+      },
+      { required: ['saved', 'path'], additionalProperties: true },
+    ),
+  },
+  download_remote_file_to_path: {
+    args: objectSchema(
+      {
+        url: { type: 'string' },
+        path: { type: 'string' },
+        headers: { type: ['object', 'null'] },
+      },
+      { required: ['url', 'path'] },
+    ),
+  },
+  open_external_url: {
+    args: objectSchema(
+      {
+        url: { type: 'string' },
+      },
+      { required: ['url'] },
+    ),
+  },
+  reveal_path: {
+    args: objectSchema(
+      {
+        path: { type: 'string' },
+      },
+      { required: ['path'] },
+    ),
+    result: objectSchema(
+      {
+        ok: { type: 'boolean' },
+      },
+      { required: ['ok'], additionalProperties: true },
+    ),
+  },
+  backup_export_estimate: {
+    args: objectSchema({
+      options: { type: ['object', 'null'] },
+      rendererState: { type: ['object', 'null'] },
+    }),
+    result: { type: 'object' },
+  },
+  backup_export_start: {
+    args: objectSchema(
+      {
+        destinationPath: { type: 'string' },
+        password: { type: 'string' },
+        options: { type: ['object', 'null'] },
+        rendererState: { type: ['object', 'null'] },
+      },
+      { required: ['destinationPath', 'password'] },
+    ),
+    result: { type: 'object' },
+  },
+  backup_export_cancel: {
+    args: objectSchema(),
+    result: objectSchema({ cancelled: { type: 'boolean' } }, { required: ['cancelled'] }),
+  },
+  backup_rollback_prepare: {
+    args: objectSchema(
+      {
+        oldDataDir: { type: 'string' },
+        currentRendererState: { type: ['object', 'null'] },
+      },
+      { required: ['oldDataDir'] },
+    ),
+    result: { type: 'object' },
+  },
+  backup_delete_old_data: {
+    args: objectSchema(
+      {
+        path: { type: 'string' },
+      },
+      { required: ['path'] },
+    ),
+    result: { type: 'object' },
+  },
+  backup_open_path: {
+    args: objectSchema(
+      {
+        path: { type: 'string' },
+      },
+      { required: ['path'] },
+    ),
+    result: objectSchema({ ok: { type: 'boolean' } }, { required: ['ok'] }),
+  },
+  retainpdf_start_translation: {
+    args: objectSchema(
+      {
+        paperId: { type: 'string' },
+      },
+      { required: ['paperId'] },
+    ),
+    result: { type: 'object' },
+  },
+  retainpdf_cancel_translation: {
+    args: objectSchema(
+      {
+        paperId: { type: 'string' },
+      },
+      { required: ['paperId'] },
+    ),
+    result: { type: 'object' },
+  },
+  retainpdf_retry_stage: {
+    args: objectSchema(
+      {
+        paperId: { type: 'string' },
+        stage: { type: 'string', enum: ['ocr', 'translation', 'render'] },
+        createNewJob: { type: 'boolean' },
+        forceFullReprocess: { type: 'boolean' },
+        allowPartialExport: { type: 'boolean' },
+      },
+      { required: ['paperId'], additionalProperties: true },
+    ),
+    result: { type: 'object' },
+  },
+  retainpdf_download_side_by_side: {
+    args: objectSchema(
+      {
+        paperId: { type: 'string' },
+      },
+      { required: ['paperId'] },
+    ),
+    result: { type: 'object' },
+  },
+  run_mineru_cloud_parse: {
+    args: objectSchema(
+      {
+        options: objectSchema(
+          {
+            pdfPath: { type: 'string' },
+            apiToken: optionalString,
+            apiTokens: { type: ['array', 'null'], items: { type: 'string' } },
+            apiBaseUrl: optionalString,
+            extractDir: optionalString,
+            language: optionalString,
+            modelVersion: optionalString,
+            enableFormula: { type: 'boolean' },
+            enableTable: { type: 'boolean' },
+            isOcr: { type: 'boolean' },
+            timeoutSecs: { type: 'number', minimum: 1 },
+            pollIntervalSecs: { type: 'number', minimum: 0 },
+          },
+          { required: ['pdfPath'], additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'object' },
+  },
+  reparse_block_openai_compatible: {
+    args: objectSchema(
+      {
+        requestId: { type: 'string' },
+        options: objectSchema(
+          {
+            baseUrl: { type: 'string' },
+            apiKey: { type: 'string' },
+            model: { type: 'string' },
+            text: optionalString,
+            blockType: optionalString,
+            imageDataUrl: optionalString,
+            customPrompt: optionalString,
+            reasoningEffort: optionalString,
+            maxRetries: { type: 'integer', minimum: 0 },
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'string' },
+  },
+  ask_document_openai_compatible: {
+    args: objectSchema(
+      {
+        options: objectSchema({}, { additionalProperties: true }),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'string' },
+  },
+  ask_document_openai_compatible_stream: {
+    args: objectSchema(
+      {
+        requestId: { type: 'string' },
+        options: objectSchema(
+          {
+            question: { type: 'string' },
+            baseUrl: { type: 'string' },
+            apiKey: { type: 'string' },
+            model: { type: 'string' },
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['requestId', 'options'] },
+    ),
+  },
+  ask_document_openai_compatible_stream_cancel: {
+    args: objectSchema(
+      {
+        requestId: { type: 'string' },
+      },
+      { required: ['requestId'] },
+    ),
+    result: { type: 'boolean' },
+  },
+  translate_blocks_openai_compatible: {
+    args: objectSchema(
+      {
+        options: objectSchema(
+          {
+            requestId: optionalString,
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'array', items: { type: 'object' } },
+  },
+  translate_text_openai_compatible: {
+    args: objectSchema(
+      {
+        options: objectSchema({}, { additionalProperties: true }),
+      },
+      { required: ['options'] },
+    ),
+    result: { type: 'string' },
+  },
+  translate_cancel: {
+    args: objectSchema(
+      {
+        requestId: { type: 'string' },
+      },
+      { required: ['requestId'] },
+    ),
+    result: { type: 'boolean' },
+  },
+  library_delete_paper: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            paperId: { type: 'string' },
+            deleteFiles: { type: 'boolean' },
+            expectedUpdatedAt: { type: 'integer', minimum: 0 },
+          },
+          { required: ['paperId'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+  },
+  library_batch_delete_papers: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            paperIds: stringArraySchema(),
+            deleteFiles: { type: 'boolean' },
+          },
+          { required: ['paperIds'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        deleted: { type: 'integer', minimum: 0 },
+        ragFailures: { type: 'array' },
+        fileFailures: { type: 'array' },
+      },
+      { required: ['deleted'], additionalProperties: true },
+    ),
+  },
+  library_batch_update_papers: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            paperIds: stringArraySchema(),
+            isFavorite: { type: ['boolean', 'null'] },
+            addCategoryId: optionalString,
+            tier: optionalString,
+          },
+          { required: ['paperIds'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        papers: { type: 'array', items: { type: 'object' } },
+        updated: { type: 'integer', minimum: 0 },
+      },
+      { required: ['papers', 'updated'], additionalProperties: true },
+    ),
+  },
+  notes_create: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            paperId: optionalString,
+            type: optionalString,
+            pageKind: optionalString,
+            title: optionalString,
+            content: optionalString,
+            contentText: optionalString,
+          },
+          { additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: { type: 'object' },
+  },
+  notes_delete: {
+    args: objectSchema(
+      {
+        id: { type: 'string' },
+      },
+      { required: ['id'] },
+    ),
+  },
+  knowledge_graph_create_relation: {
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            source: { type: 'string' },
+            target: { type: 'string' },
+            type: optionalString,
+            label: optionalString,
+            description: optionalString,
+            confidence: { type: 'number', minimum: 0, maximum: 1 },
+            weight: { type: 'number', minimum: 0 },
+          },
+          { required: ['source', 'target'], additionalProperties: true },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: { type: 'object' },
+  },
+  knowledge_graph_update_relation: {
+    args: objectSchema(
+      {
+        relationId: { type: 'string' },
+        request: objectSchema({}, { additionalProperties: true }),
+      },
+      { required: ['relationId', 'request'] },
+    ),
+    result: { type: 'object' },
+  },
+  knowledge_graph_delete_relation: {
+    args: objectSchema(
+      {
+        relationId: { type: 'string' },
+        expectedUpdatedAt: { type: 'integer', minimum: 0 },
+      },
+      { required: ['relationId'] },
+    ),
+    result: objectSchema({ deleted: { type: 'boolean' } }, { required: ['deleted'] }),
   },
 };
 

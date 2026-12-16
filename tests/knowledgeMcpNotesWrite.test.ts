@@ -625,3 +625,53 @@ test('update_note 移除历史 noteAnchorBlock 污染标签后不再复活且 li
     cleanupDir(dir);
   }
 });
+
+test('N3: MCP update_note 拒绝在代码块、行内代码或裸文本中伪装 paperquay://anchor/<id> 绕过锚点守卫', () => {
+  const { dir, service } = setup();
+  try {
+    const seeded = service.withWritableNoteStore((store: any) => store.createNote({
+      paperId: 'global-notes',
+      type: 'standalone',
+      title: '锚点守卫测试',
+      contentJson: {
+        type: 'doc',
+        content: [
+          {
+            type: 'noteAnchorBlock',
+            attrs: { anchorId: 'anc-guard-1', label: 'P2', sourceTitle: 'Paper', excerpt: 'Original excerpt' },
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '旧正文' }] },
+        ],
+      },
+      anchors: [{ id: 'anc-guard-1', paperId: 'paper-1', label: 'P2', sourceTitle: 'Paper', excerpt: 'Original excerpt', pageIndex: 1, createdAt: 1 }],
+    }));
+
+    const bypassPayloads = [
+      '```\npaperquay://anchor/anc-guard-1\n```\n篡改正文',
+      '行内伪装 `paperquay://anchor/anc-guard-1` 正文',
+      '裸文本伪装 paperquay://anchor/anc-guard-1 正文',
+    ];
+    for (const content of bypassPayloads) {
+      assert.throws(
+        () => service.updateNote({
+          noteId: seeded.id,
+          content,
+          expectedUpdatedAt: seeded.updatedAt,
+        }),
+        (error: any) => error.code === 'NOTE_ANCHOR_MISSING',
+      );
+    }
+
+    // 合法的块级锚点写法应通过校验并保持 noteAnchorBlock 节点类型。
+    service.updateNote({
+      noteId: seeded.id,
+      content: '> 📎 [P2](paperquay://anchor/anc-guard-1)\n\n更新后的提炼正文',
+      expectedUpdatedAt: seeded.updatedAt,
+    });
+    const reloaded = service.getNote({ noteId: seeded.id, includeContentJson: true }).note;
+    assert.equal(reloaded.contentJson.content[0].type, 'noteAnchorBlock');
+    assert.equal(reloaded.contentJson.content[0].attrs.anchorId, 'anc-guard-1');
+  } finally {
+    cleanupDir(dir);
+  }
+});

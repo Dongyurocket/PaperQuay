@@ -8,10 +8,12 @@ import path from 'node:path';
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const {
+  getLocalZoteroTelemetry,
   listLocalCollections,
   listLocalCollectionItems,
   listLocalLibraryItems,
   getLocalItemsByKeys,
+  resetLocalZoteroTelemetry,
   searchLocalLibraryItems,
 } = require('../electron/backend/zoteroLocal.cjs');
 
@@ -264,5 +266,94 @@ test('local Zotero bounds concurrent snapshot creation', async () => {
     assert.deepEqual(results.map((items: any[]) => items.length), [11, 11, 11, 11, 11, 11]);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('M4: batch hydration keeps SQL query count constant-batch and 50-collection MCP sync uses 1 single snapshot', async () => {
+  const zoteroDir = mkdtempSync(path.join(tmpdir(), 'paperquay-m4-zotero-'));
+  const appDataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-m4-app-'));
+  const db = new DatabaseSync(path.join(zoteroDir, 'zotero.sqlite'));
+  db.exec(`
+    create table itemAttachments (itemID integer, parentItemID integer, contentType text, path text);
+    create table items (itemID integer primary key, key text, itemTypeID integer, dateModified text);
+    create table itemTypes (itemTypeID integer primary key, typeName text);
+    create table fields (fieldID integer primary key, fieldName text);
+    create table itemData (itemID integer, fieldID integer, valueID integer);
+    create table itemDataValues (valueID integer primary key, value text);
+    create table itemCreators (itemID integer, creatorID integer, orderIndex integer);
+    create table creators (creatorID integer primary key, firstName text, lastName text);
+    create table collections (collectionID integer primary key, key text, collectionName text, parentCollectionID integer);
+    create table collectionItems (collectionID integer, itemID integer);
+    create table deletedItems (itemID integer primary key, dateDeleted text);
+  `);
+  db.exec("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
+  db.exec("insert into fields values (1, 'title'), (2, 'date'), (3, 'DOI')");
+  db.exec("insert into creators values (1, 'Ada', 'Lovelace'), (2, 'Grace', 'Hopper'), (3, 'Alan', 'Turing')");
+
+  for (let c = 1; c <= 50; c += 1) {
+    db.prepare('insert into collections values (?, ?, ?, null)').run(c, `COL_${c}`, `Collection ${c}`);
+  }
+  for (let index = 1; index <= 40; index += 1) {
+    const parentId = index;
+    const attachmentId = 1000 + index;
+    const storageDir = path.join(zoteroDir, 'storage', `ATT_${index}`);
+    mkdirSync(storageDir, { recursive: true });
+    writeFileSync(path.join(storageDir, `paper-${index}.pdf`), `%PDF-1.7\n%paper-${index}\n`);
+    db.prepare('insert into items values (?, ?, 1, ?)').run(parentId, `ITEM_${index}`, '2026-01-01');
+    db.prepare('insert into items values (?, ?, 2, ?)').run(attachmentId, `ATT_${index}`, '2026-01-01');
+    db.prepare('insert into itemAttachments values (?, ?, ?, ?)').run(attachmentId, parentId, 'application/pdf', `storage:paper-${index}.pdf`);
+    db.prepare('insert into itemDataValues values (?, ?)').run(index, `Batch Hydrated Paper ${index}`);
+    db.prepare('insert into itemData values (?, 1, ?)').run(parentId, index);
+    db.prepare('insert into itemCreators values (?, 1, 0), (?, 2, 1), (?, 3, 2)').run(parentId, parentId, parentId);
+  }
+  // Put ITEM_7 in Collection 23
+  db.prepare('insert into collectionItems values (23, 7)').run();
+  db.close();
+
+  try {
+    // 1. Listing 40 items must run in constant batched queries (1 list + 1 fields + 1 creators = 3), not 40 * 12 = 480!
+    resetLocalZoteroTelemetry();
+    const listed = await listLocalLibraryItems({ dataDir: zoteroDir });
+    const listTelemetry = getLocalZoteroTelemetry();
+    assert.equal(listed.length, 40);
+    assert.equal(listed[0].authors.length, 3);
+    assert.equal(listed[0].creators, 'Ada Lovelace et al.');
+    assert.equal(listTelemetry.snapshotsCreated, 1);
+    assert.ok(listTelemetry.queriesExecuted <= 5, `expected batched hydration <= 5 queries, got ${listTelemetry.queriesExecuted}`);
+
+    // 2. SQL-pushed search executes <= 5 queries
+    resetLocalZoteroTelemetry();
+    const searched = await searchLocalLibraryItems({ dataDir: zoteroDir, query: 'Paper 7', limit: 5 });
+    const searchTelemetry = getLocalZoteroTelemetry();
+    assert.equal(searched.length, 1);
+    assert.equal(searched[0].itemKey, 'ITEM_7');
+    assert.equal(searchTelemetry.snapshotsCreated, 1);
+    assert.ok(searchTelemetry.queriesExecuted <= 5, `expected pushed search <= 5 queries, got ${searchTelemetry.queriesExecuted}`);
+
+    // 3. Syncing 1 item across 50 collections via MCP executes EXACTLY 1 snapshot!
+    const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
+    const service = new PaperQuayKnowledgeService({ dataDir: appDataDir, isAppRunning: () => false });
+    resetLocalZoteroTelemetry();
+    const syncResult = await service.paperquaySyncFromZotero({
+      dataDir: zoteroDir,
+      itemKeys: ['ITEM_7'],
+      createCollectionCategory: true,
+    });
+    const syncTelemetry = getLocalZoteroTelemetry();
+    service.close();
+
+    assert.equal(syncResult.summary.importedCount, 1);
+    assert.equal(
+      syncTelemetry.snapshotsCreated,
+      1,
+      `syncing 1 paper across 50 collections must take 1 snapshot (got ${syncTelemetry.snapshotsCreated})`,
+    );
+    assert.ok(
+      syncTelemetry.queriesExecuted <= 10,
+      `expected batched sync queries <= 10, got ${syncTelemetry.queriesExecuted}`,
+    );
+  } finally {
+    rmSync(zoteroDir, { recursive: true, force: true });
+    rmSync(appDataDir, { recursive: true, force: true });
   }
 });

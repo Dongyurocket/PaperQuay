@@ -199,8 +199,9 @@ function normalizeResponsesFinishStatus(data) {
 
 /** @param {Array<Record<string, any>>} chunks */
 function mergeResponsesChunks(chunks) {
-  /** @type {string[]} */
-  const outputParts = [];
+  /** @type {Map<string, { deltaParts: string[]; doneText: string }>} */
+  const textSegments = new Map();
+  let fallbackOutputText = '';
   /** @type {string[]} */
   const reasoningSummaryParts = [];
   /** @type {Map<string, Record<string, any>>} */
@@ -211,6 +212,20 @@ function mergeResponsesChunks(chunks) {
   const functionCallsByIndex = new Map();
   /** @type {Record<string, any> | null} */
   let base = null;
+
+  /** @param {Record<string, any>} chunk */
+  const getTextSegment = (chunk) => {
+    const itemId = cleanString(chunk.item_id) || cleanString(chunk.id);
+    const outIdx = Number.isFinite(chunk.output_index) ? String(chunk.output_index) : '0';
+    const contentIdx = Number.isFinite(chunk.content_index) ? String(chunk.content_index) : '0';
+    const key = itemId ? `${itemId}:${contentIdx}` : `idx:${outIdx}:${contentIdx}`;
+    let segment = textSegments.get(key);
+    if (!segment) {
+      segment = { deltaParts: [], doneText: '' };
+      textSegments.set(key, segment);
+    }
+    return segment;
+  };
 
   for (const chunk of chunks) {
     if (!base) {
@@ -236,16 +251,30 @@ function mergeResponsesChunks(chunks) {
       eventType === 'response.text.delta' ||
       (!eventType && typeof chunk.delta === 'string')
     ) {
-      outputParts.push(chunk.delta);
+      getTextSegment(chunk).deltaParts.push(chunk.delta);
+    } else if (
+      eventType === 'response.output_text.done' ||
+      eventType === 'response.text.done'
+    ) {
+      if (typeof chunk.text === 'string') {
+        getTextSegment(chunk).doneText = chunk.text;
+      }
     } else if (
       eventType === 'response.reasoning_summary_text.delta' ||
       eventType === 'response.reasoning_summary.delta'
     ) {
-      reasoningSummaryParts.push(chunk.delta);
-    } else if (typeof chunk.output_text === 'string') {
-      outputParts.push(chunk.output_text);
-    } else if (typeof chunk.text === 'string' && !eventType.includes('reason')) {
-      outputParts.push(chunk.text);
+      if (typeof chunk.delta === 'string') {
+        reasoningSummaryParts.push(chunk.delta);
+      }
+    } else if (typeof chunk.output_text === 'string' && !eventType.endsWith('.added')) {
+      fallbackOutputText = chunk.output_text;
+    } else if (
+      typeof chunk.text === 'string' &&
+      !eventType.includes('reason') &&
+      !eventType.endsWith('.done') &&
+      !eventType.endsWith('.added')
+    ) {
+      getTextSegment(chunk).doneText = chunk.text;
     }
 
     const outputIndex = Number.isFinite(chunk.output_index) ? chunk.output_index : null;
@@ -356,7 +385,10 @@ function mergeResponsesChunks(chunks) {
     }
   }
 
-  const outputText = outputParts.join('');
+  const outputTextFromSegments = Array.from(textSegments.values())
+    .map((segment) => (segment.deltaParts.length > 0 ? segment.deltaParts.join('') : segment.doneText))
+    .join('');
+  const outputText = outputTextFromSegments || fallbackOutputText;
   const reasoningSummaryText = reasoningSummaryParts.join('');
 
   const collectedToolCalls = Array.from(
@@ -486,10 +518,9 @@ function pickStreamThinkingDelta(data, apiMode) {
 
     if (
       eventType === 'response.reasoning_summary_text.delta' ||
-      eventType === 'response.reasoning_summary.delta' ||
-      eventType.includes('reasoning_summary')
+      eventType === 'response.reasoning_summary.delta'
     ) {
-      return rawText(data?.delta) || rawText(data?.text) || rawText(data?.summary?.text);
+      return rawText(data?.delta);
     }
 
     return '';

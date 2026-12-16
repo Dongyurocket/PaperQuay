@@ -36,6 +36,7 @@ import { CommandPalette } from '../ui/commandPalette';
 import { registerCommands, useGlobalShortcuts } from '../ui/commands';
 import { useWorkspaceRestore, type AppWorkspaceKey } from './useWorkspaceRestore';
 import { startExternalWriteBridge } from '../services/externalWrite';
+import { useExternalNoteSyncBridge } from '../features/notes/useExternalNoteSyncBridge';
 import { cleanupRetiredAgentLocalState } from '../services/retiredAgentCleanup';
 import { ensureQaSessionsMigratedToSqlite } from '../services/qaSessions';
 import { getAppSettingsSnapshot } from './settings/appSettingsCache';
@@ -228,6 +229,7 @@ function App() {
   }, []);
 
   useEffect(() => startExternalWriteBridge(), []);
+  useExternalNoteSyncBridge();
 
   // “在图中查看”：切换图谱工作区；图谱自身监听同一事件并设置局部中心。
   useEffect(() => {

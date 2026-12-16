@@ -539,3 +539,170 @@ test('tag extraction from contentJson skips noteAnchorBlock, reference nodes, an
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('body-only contentJson update removes deleted wikiLinks, paper links, and inline tags while keeping explicit metadata tags', () => {
+  const { dataDir, store } = createStore();
+  const dbPath = path.join(dataDir, 'paperquay-notes.sqlite');
+
+  try {
+    const otherNote = store.createNote({ id: 'note-target-n5', title: 'Target Note', content: 'target' });
+    const keptNote = store.createNote({ id: 'note-kept-n5', title: 'Kept Note', content: 'kept' });
+    const source = store.createNote({
+      paperId: 'paper-main',
+      linkedPaperId: 'paper-main',
+      title: 'Source Note',
+      tags: ['meta-tag'],
+      contentJson: {
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'wikiLink', attrs: { noteId: otherNote.id, id: otherNote.id, label: otherNote.title } },
+              { type: 'text', text: ' compare ' },
+              { type: 'paperReference', attrs: { paperId: 'paper-ref-1', label: 'Ref 1' } },
+              { type: 'text', text: ' and @paper-ref-2 with #inlineTag and ' },
+              { type: 'hashTag', attrs: { tag: 'inlineNodeTag' } },
+            ],
+          },
+        ],
+      },
+    });
+
+    assert.equal(source.paperId, 'paper-main');
+    assert.equal(source.linkedPaperId, 'paper-main');
+    assert.deepEqual(source.linkedNoteIds, [otherNote.id]);
+    assert.deepEqual([...source.linkedPaperIds].sort(), ['paper-ref-1', 'paper-ref-2']);
+    assert.deepEqual([...source.tags].sort(), ['inlineNodeTag', 'inlineTag', 'meta-tag']);
+    assert.equal(store.listBacklinks({ noteId: otherNote.id }).length, 1);
+    assert.equal(store.listBacklinks({ noteId: otherNote.id })[0].sourceNoteId, source.id);
+
+    // 纯元数据更新（未改正文）必须保留既有双链、论文关联与全部标签。
+    const metadataOnly = store.updateNote({
+      id: source.id,
+      patch: { title: 'Renamed Source Note' },
+    });
+    assert.equal(metadataOnly.title, 'Renamed Source Note');
+    assert.deepEqual(metadataOnly.linkedNoteIds, [otherNote.id]);
+    assert.deepEqual([...metadataOnly.linkedPaperIds].sort(), ['paper-ref-1', 'paper-ref-2']);
+    assert.deepEqual([...metadataOnly.tags].sort(), ['inlineNodeTag', 'inlineTag', 'meta-tag']);
+    assert.equal(store.listBacklinks({ noteId: otherNote.id }).length, 1);
+
+    // 仅更新正文（不传 linkedNoteIds / linkedPaperIds / tags），删除所有内联双链、论文引用与内联标签。
+    const cleaned = store.updateNote({
+      id: source.id,
+      patch: {
+        contentJson: {
+          type: 'doc',
+          content: [
+            {
+              type: 'paragraph',
+              content: [{ type: 'text', text: 'Clean body without links or inline tags' }],
+            },
+          ],
+        },
+      },
+    });
+
+    assert.equal(cleaned.paperId, 'paper-main');
+    assert.equal(cleaned.linkedPaperId, 'paper-main');
+    assert.deepEqual(cleaned.linkedNoteIds, []);
+    assert.deepEqual(cleaned.linkedPaperIds, []);
+    assert.deepEqual(cleaned.tags, ['meta-tag']);
+    assert.deepEqual(store.listBacklinks({ noteId: otherNote.id }), []);
+
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const linkRows = verifyDb.prepare('SELECT target_note_id FROM note_links WHERE source_note_id = ?').all(source.id);
+      const paperLinkRows = verifyDb.prepare('SELECT paper_id FROM note_paper_links WHERE note_id = ?').all(source.id);
+      const tagRows = verifyDb.prepare('SELECT tag FROM note_tags WHERE note_id = ? ORDER BY tag').all(source.id);
+      assert.deepEqual(linkRows, []);
+      assert.deepEqual(paperLinkRows, []);
+      assert.deepEqual(tagRows.map((row: any) => row.tag), ['meta-tag']);
+    } finally {
+      verifyDb.close();
+    }
+
+    // 再次仅更新正文为新的双链/论文引用/内联标签，确保只反映新正文且继续保留显式元数据标签。
+    const replaced = store.updateNote({
+      id: source.id,
+      patch: {
+        contentJson: {
+          type: 'doc',
+          content: [
+            {
+              type: 'paragraph',
+              content: [
+                { type: 'wikiLink', attrs: { noteId: keptNote.id, id: keptNote.id, label: keptNote.title } },
+                { type: 'text', text: ' ref ' },
+                { type: 'paperReference', attrs: { paperId: 'native-library:paper-ref-3', label: 'Ref 3' } },
+                { type: 'text', text: ' #freshTag' },
+              ],
+            },
+          ],
+        },
+        // 模拟 Vault 回导：contentText 用 [1] 而不是 @paperId，依赖 contentJson 提取 paperReference。
+        contentText: '[[Kept Note]] ref [1] #freshTag',
+      },
+    });
+
+    assert.deepEqual(replaced.linkedNoteIds, [keptNote.id]);
+    assert.deepEqual(replaced.linkedPaperIds, ['paper-ref-3']);
+    assert.deepEqual([...replaced.tags].sort(), ['freshTag', 'meta-tag']);
+    assert.deepEqual(store.listBacklinks({ noteId: otherNote.id }), []);
+    assert.equal(store.listBacklinks({ noteId: keptNote.id }).length, 1);
+    assert.equal(store.listBacklinks({ noteId: keptNote.id })[0].sourceNoteId, source.id);
+  } finally {
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('plain-text body update clears stale wikiLinks, @paper refs, and inline #tags while preserving explicit tags and overrides', () => {
+  const { dataDir, store } = createStore();
+
+  try {
+    const target = store.createNote({ id: 'note-plain-target', title: 'Plain Wiki Target', content: 'target' });
+    const source = store.createNote({
+      title: 'Plain Source',
+      content: 'See [[Plain Wiki Target]] and @paper-plain with #plainInline',
+      tags: ['explicit-plain'],
+    });
+
+    assert.deepEqual(source.linkedNoteIds, [target.id]);
+    assert.deepEqual(source.linkedPaperIds, ['paper-plain']);
+    assert.deepEqual([...source.tags].sort(), ['explicit-plain', 'plainInline']);
+    assert.equal(store.listBacklinks({ noteId: target.id }).length, 1);
+
+    // 仅更新置顶标志时保留既有纯文本解析出的关联与标签。
+    const pinned = store.updateNote({ id: source.id, patch: { isPinned: true } });
+    assert.deepEqual(pinned.linkedNoteIds, [target.id]);
+    assert.deepEqual(pinned.linkedPaperIds, ['paper-plain']);
+    assert.deepEqual([...pinned.tags].sort(), ['explicit-plain', 'plainInline']);
+
+    // 仅更新纯文本正文后，旧双链/论文引用/内联标签一并清除，手动元数据标签保留。
+    const bodyOnly = store.updateNote({
+      id: source.id,
+      patch: { content: 'Updated plain body without any references' },
+    });
+    assert.deepEqual(bodyOnly.linkedNoteIds, []);
+    assert.deepEqual(bodyOnly.linkedPaperIds, []);
+    assert.deepEqual(bodyOnly.tags, ['explicit-plain']);
+    assert.deepEqual(store.listBacklinks({ noteId: target.id }), []);
+
+    // 显式传入 tags 与 linkedPaperIds 时应遵循显式入参并与新正文内联项合并。
+    const explicitOverride = store.updateNote({
+      id: source.id,
+      patch: {
+        content: 'Body with @paper-inline and #bodyTag',
+        tags: ['override-meta'],
+        linkedPaperIds: ['paper-explicit'],
+      },
+    });
+    assert.deepEqual([...explicitOverride.tags].sort(), ['bodyTag', 'override-meta']);
+    assert.deepEqual([...explicitOverride.linkedPaperIds].sort(), ['paper-explicit', 'paper-inline']);
+  } finally {
+    store.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

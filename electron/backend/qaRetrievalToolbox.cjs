@@ -90,14 +90,26 @@ function createQaRetrievalToolbox(deps = {}) {
   }
   const embeddingCache = new Map();
   const embeddingModelKey = text(deps.embeddingModelKey) || (deps.embedding?.model ? buildEmbeddingModelKey(deps.embedding) : '');
-  const appPaths = deps.appPaths ?? {};
+  const trusted = deps.trustedContext && typeof deps.trustedContext === 'object' ? deps.trustedContext : deps;
+  const appPaths = trusted.appPaths ?? {};
+  const store = trusted.store;
+  const ragStore = trusted.ragStore;
+  const excludedRagKeysFn = typeof trusted.excludedRagKeys === 'function' ? trusted.excludedRagKeys : null;
+  const embedTextsFn = typeof trusted.embedTexts === 'function' ? trusted.embedTexts : defaultEmbedTexts;
+  const readPaperFigureFn = typeof trusted.readPaperFigure === 'function' ? trusted.readPaperFigure : null;
+  const searchNotesAndAnnotationsFn = typeof trusted.searchNotesAndAnnotations === 'function'
+    ? trusted.searchNotesAndAnnotations
+    : null;
+  const getPaperGraphNeighborsFn = typeof trusted.getPaperGraphNeighbors === 'function'
+    ? trusted.getPaperGraphNeighbors
+    : null;
   const includeNotesTool = deps.includeNotes !== false;
   const includeFigureTool = deps.includeFigure !== false;
   const includeGraphTool = deps.includeGraph !== false;
   const supportsVision = deps.supportsVision === true;
   let attachedFigureImages = 0;
   const pendingImages = [];
-  let knowledgeService = deps.knowledgeService;
+  let knowledgeService = trusted.knowledgeService;
   let ownsKnowledgeService = false;
   let closed = false;
   function service() {
@@ -141,10 +153,10 @@ function createQaRetrievalToolbox(deps = {}) {
       || (scopeMode === 'selected' && selected.has(canonical)));
   }
   async function exclusions(signal) {
-    const values = deps.excludedRagKeys
-      ? await withSignal(() => deps.excludedRagKeys(), signal)
-      : deps.store?.listRagDisabledPaperIds
-        ? await withSignal(() => deps.store.listRagDisabledPaperIds(), signal)
+    const values = excludedRagKeysFn
+      ? await withSignal(() => excludedRagKeysFn(), signal)
+      : store?.listRagDisabledPaperIds
+        ? await withSignal(() => store.listRagDisabledPaperIds(), signal)
         : readDb('library', (db) => {
           if (!hasTable(db, 'papers')) return [];
           const columns = db.prepare('PRAGMA table_info(papers)').all();
@@ -278,7 +290,7 @@ function createQaRetrievalToolbox(deps = {}) {
       let queryEmbedding;
       if (mode === 'hybrid') {
         if (!embeddingCache.has(query)) {
-          const promise = withSignal(() => (deps.embedTexts ?? defaultEmbedTexts)([query], { ...deps.embedding, signal }), signal)
+          const promise = withSignal(() => embedTextsFn([query], { ...deps.embedding, signal }), signal)
             .then((vectors) => vectors[0]);
           embeddingCache.set(query, promise);
           promise.catch(() => { if (embeddingCache.get(query) === promise) embeddingCache.delete(query); });
@@ -294,8 +306,8 @@ function createQaRetrievalToolbox(deps = {}) {
         ...(deps.sourceSignature ? { sourceSignature: deps.sourceSignature } : {}),
       };
       return mode === 'keyword'
-        ? deps.ragStore.retrieveKeywordChunks(request)
-        : deps.ragStore.retrieveDocumentChunks({ ...request, queryEmbedding });
+        ? ragStore.retrieveKeywordChunks(request)
+        : ragStore.retrieveDocumentChunks({ ...request, queryEmbedding });
     }, signal);
     if (response?.error) return response;
     const rows = Array.isArray(response) ? response : response?.results ?? [];
@@ -315,7 +327,7 @@ function createQaRetrievalToolbox(deps = {}) {
     const pageEnd = Math.min(requestedEnd, pageStart + 2);
     const slices = [];
     for (const documentKey of ragKeys(paper)) {
-      const result = await withSignal(() => deps.ragStore.readDocumentPages({
+      const result = await withSignal(() => ragStore.readDocumentPages({
         documentKey, pageStart, pageEnd, sourceType, excludedDocumentKeys: excludedKeys(blocked),
       }), signal);
       slices.push(...(result?.slices ?? []));
@@ -424,12 +436,12 @@ function createQaRetrievalToolbox(deps = {}) {
       papers = [...initialPapers];
       for (const id of selected) {
         if (blocked.has(id) || papers.some((paper) => canonicalDocumentKey(paper.documentKey || paper.paperId || paper.id) === id)) continue;
-        const details = deps.store?.getPaper ? await withSignal(() => deps.store.getPaper(id), signal)
+        const details = store?.getPaper ? await withSignal(() => store.getPaper(id), signal)
           : service()?.getPaperDetails ? await withSignal(() => service().getPaperDetails({ paperId: id }), signal) : null;
         if (details) papers.push(details);
       }
     }
-    if (!searched && !deps.store?.getPaper && !service()?.getPaperDetails) {
+    if (!searched && !store?.getPaper && !service()?.getPaperDetails) {
       const stored = readDb('library', (db) => {
         if (!hasTable(db, 'papers')) return [];
         const columns = db.prepare('PRAGMA table_info(papers)').all();
@@ -505,8 +517,8 @@ function createQaRetrievalToolbox(deps = {}) {
       }
     }
 
-    if (!raw && typeof deps.readPaperFigure === 'function') {
-      raw = await withSignal(() => deps.readPaperFigure({
+    if (!raw && readPaperFigureFn) {
+      raw = await withSignal(() => readPaperFigureFn({
         paperId: paper.paperId,
         documentKey: paper.documentKey,
         blockId,
@@ -630,9 +642,9 @@ function createQaRetrievalToolbox(deps = {}) {
             : []),
         ];
       rawRows = list;
-    } else if (typeof deps.searchNotesAndAnnotations === 'function') {
+    } else if (searchNotesAndAnnotationsFn) {
       available = true;
-      const res = await withSignal(() => deps.searchNotesAndAnnotations({
+      const res = await withSignal(() => searchNotesAndAnnotationsFn({
         query,
         kind,
         paperId: targetPaper?.paperId ?? null,
@@ -696,11 +708,11 @@ function createQaRetrievalToolbox(deps = {}) {
       if (dbResult) {
         available = dbResult.available;
         rawRows = dbResult.rows;
-      } else if (deps.knowledgeService && (typeof deps.knowledgeService.searchNotes === 'function' || typeof deps.knowledgeService.listAnnotations === 'function')) {
+      } else if (knowledgeService && (typeof knowledgeService.searchNotes === 'function' || typeof knowledgeService.listAnnotations === 'function')) {
         available = true;
         const rows = [];
-        if (kind !== 'annotations' && typeof deps.knowledgeService.searchNotes === 'function') {
-          const res = await withSignal(() => deps.knowledgeService.searchNotes({
+        if (kind !== 'annotations' && typeof knowledgeService.searchNotes === 'function') {
+          const res = await withSignal(() => knowledgeService.searchNotes({
             query,
             paperId: targetPaper?.paperId || (scopeMode === 'current' ? canonicalDocumentKey(currentDocumentKey) : undefined),
             mode: 'keyword',
@@ -708,7 +720,7 @@ function createQaRetrievalToolbox(deps = {}) {
           }), signal);
           rows.push(...(res?.notes ?? []));
         }
-        if (kind !== 'notes' && typeof deps.knowledgeService.listAnnotations === 'function') {
+        if (kind !== 'notes' && typeof knowledgeService.listAnnotations === 'function') {
           const annTargets = targetPaper
             ? [targetPaper.paperId]
             : scopeMode === 'current'
@@ -717,7 +729,7 @@ function createQaRetrievalToolbox(deps = {}) {
                 ? [...selected].filter((id) => !blocked.has(id)).slice(0, 10)
                 : [];
           for (const pid of annTargets) {
-            const res = await withSignal(() => deps.knowledgeService.listAnnotations({
+            const res = await withSignal(() => knowledgeService.listAnnotations({
               paperId: pid,
               limit: Math.min(50, limit * 2),
             }), signal);
@@ -745,7 +757,7 @@ function createQaRetrievalToolbox(deps = {}) {
     return { available: true, candidates, limit, query };
   }
 
-  function readGraphNeighborsDirect(paper, options, blocked) {
+  async function readGraphNeighborsDirect(paper, options, blocked, signal) {
     const limit = options.limit;
     const libraryData = readDb('library', (db) => {
       if (!hasTable(db, 'papers')) return null;
@@ -806,9 +818,26 @@ function createQaRetrievalToolbox(deps = {}) {
           cites.push({ ...hit.matched, matchedByDoi: hit.matchedByDoi });
           if (cites.length >= limit) break;
         }
-        const allOtherRefs = db.prepare('SELECT paper_id AS paperId, doi, title FROM paper_references WHERE paper_id != ? ORDER BY paper_id, seq').all(paper.paperId);
+        const citedByClauses = [];
+        const citedByParams = [paper.paperId];
+        if (target.doi) {
+          citedByClauses.push('LOWER(TRIM(doi)) = ?');
+          citedByParams.push(target.doi.toLowerCase());
+        }
+        if (target.title) {
+          citedByClauses.push('LOWER(TRIM(title)) = ?');
+          citedByParams.push(target.title.toLowerCase());
+        }
+        const candidateRefs = citedByClauses.length > 0
+          ? db.prepare(`
+            SELECT paper_id AS paperId, doi, title
+            FROM paper_references
+            WHERE paper_id != ? AND (${citedByClauses.join(' OR ')})
+            ORDER BY paper_id, seq
+          `).all(...citedByParams)
+          : [];
         const citedBySeen = new Set();
-        for (const ref of allOtherRefs) {
+        for (const ref of candidateRefs) {
           if (citedBySeen.has(ref.paperId)) continue;
           const hit = matchRef(ref);
           if (!hit || hit.matched.paperId !== paper.paperId) continue;
@@ -840,47 +869,59 @@ function createQaRetrievalToolbox(deps = {}) {
 
     const semanticNeighbors = [];
     if (options.includeSemantic) {
-      readDb('rag', (ragDb) => {
-        if (!hasTable(ragDb, 'rag_document_vectors')) return;
-        const { listDocumentSimilarities } = require('./rag/retrieval.cjs');
-        const activeKeys = [...new Set(
-          [...libraryData.paperById.values()]
-            .filter((item) => item.ragEnabled !== false && !blocked.has(item.paperId))
-            .flatMap((item) => aliases(item.paperId)),
-        )];
-        if (activeKeys.length < 2) return;
-        const modelRow = ragDb.prepare(`
-          SELECT embedding_model_key AS modelKey, COUNT(*) AS n
-          FROM rag_document_vectors
-          WHERE document_key IN (SELECT value FROM json_each(?))
-          GROUP BY embedding_model_key
-          ORDER BY n DESC
-          LIMIT 1
-        `).get(JSON.stringify(activeKeys));
-        const modelKey = text(modelRow?.modelKey);
-        if (!modelKey) return;
-        const edges = listDocumentSimilarities(ragDb, {
-          documentKeys: activeKeys,
-          embeddingModelKey: modelKey,
-          strategy: 'mutual-knn',
-          k: Math.min(20, Math.max(8, limit)),
-          minCenteredCosine: 0.15,
-          bridge: true,
-        });
-        const targetKeys = new Set(aliases(paper.paperId));
-        for (const edge of edges.sort((a, b) => (Number(b.similarity) || 0) - (Number(a.similarity) || 0))) {
-          if (!targetKeys.has(edge.sourceDocumentKey) && !targetKeys.has(edge.targetDocumentKey)) continue;
-          const otherKey = targetKeys.has(edge.sourceDocumentKey) ? edge.targetDocumentKey : edge.sourceDocumentKey;
-          const neighbor = libraryData.paperById.get(canonicalDocumentKey(otherKey));
-          if (!neighbor || neighbor.paperId === paper.paperId) continue;
-          semanticNeighbors.push({
-            ...neighbor,
-            similarity: Number(edge.similarity) || 0,
-            isBridge: Boolean(edge.isBridge),
-          });
-          if (semanticNeighbors.length >= limit) break;
+      const activeKeys = [...new Set(
+        [...libraryData.paperById.values()]
+          .filter((item) => item.ragEnabled !== false && !blocked.has(item.paperId))
+          .flatMap((item) => aliases(item.paperId)),
+      )];
+      if (activeKeys.length >= 2) {
+        const modelKey = readDb('rag', (ragDb) => {
+          if (!hasTable(ragDb, 'rag_document_vectors')) return '';
+          const modelRow = ragDb.prepare(`
+            SELECT embedding_model_key AS modelKey, COUNT(*) AS n
+            FROM rag_document_vectors
+            WHERE document_key IN (SELECT value FROM json_each(?))
+            GROUP BY embedding_model_key
+            ORDER BY n DESC
+            LIMIT 1
+          `).get(JSON.stringify(activeKeys));
+          return text(modelRow?.modelKey);
+        }, '');
+        if (modelKey) {
+          const similarityRequest = {
+            documentKeys: activeKeys,
+            embeddingModelKey: modelKey,
+            strategy: 'mutual-knn',
+            k: Math.min(20, Math.max(8, limit)),
+            minCenteredCosine: 0.15,
+            bridge: true,
+          };
+          let edges = [];
+          if (ragStore && ragStore.available !== false && typeof ragStore.listDocumentSimilarities === 'function') {
+            // 优先通过 ragWorkerHost 在 worker 线程异步计算互近邻，避免阻塞 Electron 主线程事件循环。
+            edges = (await withSignal(() => ragStore.listDocumentSimilarities(similarityRequest), signal)) ?? [];
+          } else {
+            edges = readDb('rag', (ragDb) => {
+              if (!hasTable(ragDb, 'rag_document_vectors')) return [];
+              const { listDocumentSimilarities } = require('./rag/retrieval.cjs');
+              return listDocumentSimilarities(ragDb, similarityRequest);
+            }, []);
+          }
+          const targetKeys = new Set(aliases(paper.paperId));
+          for (const edge of [...edges].sort((a, b) => (Number(b.similarity) || 0) - (Number(a.similarity) || 0))) {
+            if (!targetKeys.has(edge.sourceDocumentKey) && !targetKeys.has(edge.targetDocumentKey)) continue;
+            const otherKey = targetKeys.has(edge.sourceDocumentKey) ? edge.targetDocumentKey : edge.sourceDocumentKey;
+            const neighbor = libraryData.paperById.get(canonicalDocumentKey(otherKey));
+            if (!neighbor || neighbor.paperId === paper.paperId) continue;
+            semanticNeighbors.push({
+              ...neighbor,
+              similarity: Number(edge.similarity) || 0,
+              isBridge: Boolean(edge.isBridge),
+            });
+            if (semanticNeighbors.length >= limit) break;
+          }
         }
-      }, null);
+      }
     }
 
     const customRelations = [];
@@ -961,16 +1002,35 @@ function createQaRetrievalToolbox(deps = {}) {
 
     const snap = snapshotObject(deps.graphSnapshot, paper);
     if (snap) return { available: true, raw: snap, limit };
-    if (typeof deps.getPaperGraphNeighbors === 'function') {
-      const raw = await withSignal(() => deps.getPaperGraphNeighbors({ paperId: paper.paperId, ...options }), signal);
-      return raw ? { available: true, raw, limit } : { available: false, raw: null, limit };
-    }
-    if (paperExists(paper) && typeof service()?.getPaperGraphNeighbors === 'function') {
-      const raw = await withSignal(() => service().getPaperGraphNeighbors({ paperId: paper.paperId, ...options }), signal);
+    if (getPaperGraphNeighborsFn) {
+      const raw = await withSignal(() => getPaperGraphNeighborsFn({ paperId: paper.paperId, ...options }), signal);
       return raw ? { available: true, raw, limit } : { available: false, raw: null, limit };
     }
     if (paperExists(paper)) {
-      const direct = readGraphNeighborsDirect(paper, options, blocked);
+      const hasInjectedService = Boolean(
+        trusted.knowledgeService && typeof trusted.knowledgeService.getPaperGraphNeighbors === 'function',
+      );
+      const canOffloadSemanticToWorker = Boolean(
+        ragStore && ragStore.available !== false && typeof ragStore.listDocumentSimilarities === 'function',
+      );
+      if (hasInjectedService) {
+        const raw = await withSignal(
+          () => trusted.knowledgeService.getPaperGraphNeighbors({ paperId: paper.paperId, ...options }),
+          signal,
+        );
+        return raw ? { available: true, raw, limit } : { available: false, raw: null, limit };
+      }
+      if (canOffloadSemanticToWorker) {
+        // 桌面端主进程具备 ragWorkerHost 时，优先经 readGraphNeighborsDirect 走 worker 线程计算互近邻，
+        // 避免懒创建同步 PaperQuayKnowledgeService 阻塞 Electron 主线程事件循环。
+        const direct = await readGraphNeighborsDirect(paper, options, blocked, signal);
+        return direct ? { available: true, raw: direct, limit } : { available: false, raw: null, limit };
+      }
+      if (typeof service()?.getPaperGraphNeighbors === 'function') {
+        const raw = await withSignal(() => service().getPaperGraphNeighbors({ paperId: paper.paperId, ...options }), signal);
+        return raw ? { available: true, raw, limit } : { available: false, raw: null, limit };
+      }
+      const direct = await readGraphNeighborsDirect(paper, options, blocked, signal);
       return direct ? { available: true, raw: direct, limit } : { available: false, raw: null, limit };
     }
     return { available: false, raw: null, limit };
@@ -1105,8 +1165,8 @@ function createQaRetrievalToolbox(deps = {}) {
         const { response, excluded } = await guarded((blocked) => listPapers(args, blocked, signal), signal);
         const papers = response.filter((paper) => visible(paper.documentKey || paper.paperId || paper.id, excluded)
           && paper.ragEnabled !== false && paper.ragEnabled !== 0);
-        const statuses = deps.ragStore?.listIndexStatuses
-          ? await withSignal(() => deps.ragStore.listIndexStatuses(), signal) : [];
+        const statuses = ragStore?.listIndexStatuses
+          ? await withSignal(() => ragStore.listIndexStatuses(), signal) : [];
         // Status reads can yield too: recheck before publishing paper metadata.
         const finalExcluded = await exclusions(signal);
         for (const key of finalExcluded) excluded.add(key);
@@ -1133,7 +1193,7 @@ function createQaRetrievalToolbox(deps = {}) {
         if (name === 'read_paper_pages') return readPages(args, paper, blocked, signal);
         if (name === 'read_paper_figure') return readFigure(args, paper, signal);
         if (name === 'get_paper_graph_neighbors') return graphNeighbors(args, paper, blocked, signal);
-        return deps.ragStore.getChunkContext({
+        return ragStore.getChunkContext({
           documentKey: anchor.documentKey, sourceType: anchor.sourceType, chunkId: anchor.chunkId,
           before: integer(args.before, 2, 0, 4), after: integer(args.after, 2, 0, 4),
           excludedDocumentKeys: excludedKeys(blocked),

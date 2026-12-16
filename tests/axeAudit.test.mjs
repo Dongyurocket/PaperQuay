@@ -13,7 +13,9 @@ const ASSET_DIR = process.env.PAPERQUAY_AXE_OUT_DIR
   ? path.resolve(process.env.PAPERQUAY_AXE_OUT_DIR)
   : process.env.PAPERQUAY_AUDIT_ROOT
     ? path.join(path.resolve(process.env.PAPERQUAY_AUDIT_ROOT), 'axe-assets')
-    : path.resolve('docs/assets/audit-2026-11-24');
+    : process.env.PAPERQUAY_UPDATE_AUDIT_BASELINE === '1'
+      ? path.resolve('docs/assets/audit-2026-11-24')
+      : path.resolve('.tmp-audit', 'axe-assets');
 const REPORT_PATH = path.join(ASSET_DIR, 'axe-report.json');
 
 /**
@@ -21,8 +23,32 @@ const REPORT_PATH = path.join(ASSET_DIR, 'axe-report.json');
  *
  * 默认跳过（启动 Electron + 双主题扫描约 1 分钟），发布前用
  *   PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs
- * 运行；结果写入 docs/assets/audit-2026-11-24/。
+ * 运行；默认结果写入 .tmp-audit/axe-assets/（传 PAPERQUAY_AXE_OUT_DIR 或
+ * PAPERQUAY_AUDIT_ROOT 可自定义输出目录；显式传 PAPERQUAY_UPDATE_AUDIT_BASELINE=1
+ * 才更新 docs/assets/audit-2026-11-24/ 基线）。
  */
+
+async function resolveElectronVersion() {
+  const installedPkgPath = path.resolve('node_modules/electron/package.json');
+  try {
+    const installed = JSON.parse(await fs.readFile(installedPkgPath, 'utf8'));
+    if (typeof installed?.version === 'string' && installed.version.trim()) {
+      return installed.version.trim();
+    }
+  } catch {
+    // 回退到 package.json 的 devDependencies.electron
+  }
+  try {
+    const rootPkg = JSON.parse(await fs.readFile(path.resolve('package.json'), 'utf8'));
+    const raw = rootPkg?.devDependencies?.electron;
+    if (typeof raw === 'string' && raw.trim()) {
+      return raw.trim().replace(/^[~^]/, '');
+    }
+  } catch {
+    // ignore
+  }
+  return 'unknown';
+}
 
 async function clickAria(app, label) {
   const clicked = await app.evaluate(`(() => {
@@ -171,7 +197,8 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
     extraArgs: ['--no-sandbox'],
   });
 
-  const report = { generatedAt: new Date().toISOString(), electron: '42.2.0', views: {}, totals: {} };
+  const electronVersion = await resolveElectronVersion();
+  const report = { generatedAt: new Date().toISOString(), electron: electronVersion, views: {}, totals: {} };
 
   try {
     await app.waitFor(`document.readyState === 'complete' && Boolean(window.paperquay)`);

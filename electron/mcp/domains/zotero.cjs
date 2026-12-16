@@ -206,14 +206,50 @@ async function paperquaySyncFromZotero(service, {
   const targetKeys = Array.isArray(itemKeys) ? itemKeys.map(cleanString).filter(Boolean) : [];
   const targetCollection = cleanString(collectionKey);
 
+  const wantedCategoryId = cleanString(targetCategoryId);
+  const needCollections = !wantedCategoryId && createCollectionCategory !== false;
+
   /** @type {Array<Record<string, any>>} */
   let candidates = [];
-  if (targetKeys.length > 0) {
-    candidates = await service.zotero.getLocalItemsByKeys({ dataDir, itemKeys: targetKeys });
-  } else if (targetCollection) {
-    candidates = await service.zotero.listLocalCollectionItems({ dataDir, collectionKey: targetCollection });
-  } else {
+  /** @type {Array<Record<string, any>>} */
+  let collections = [];
+  /** @type {Map<string, string[]>} */
+  const collectionKeysByIdentity = new Map();
+  let usedSingleSnapshot = false;
+
+  if (targetKeys.length === 0 && !targetCollection) {
     throw new Error('Must provide either itemKeys or collectionKey to sync');
+  }
+
+  if (typeof service.zotero?.loadLocalSyncSnapshot === 'function') {
+    const syncBundle = await service.zotero.loadLocalSyncSnapshot({
+      dataDir,
+      itemKeys: targetKeys,
+      collectionKey: targetCollection,
+      includeCollections: needCollections,
+    });
+    candidates = Array.isArray(syncBundle?.candidates) ? syncBundle.candidates : [];
+    collections = Array.isArray(syncBundle?.collections) ? syncBundle.collections : [];
+    const byKey = syncBundle?.collectionKeysByItemKey && typeof syncBundle.collectionKeysByItemKey === 'object'
+      ? syncBundle.collectionKeysByItemKey
+      : {};
+    const { zoteroItemIdentity } = loadZoteroDomain();
+    for (const item of candidates) {
+      const identity = zoteroItemIdentity(item);
+      if (!identity) continue;
+      const merged = [
+        ...(Array.isArray(byKey[item.attachmentKey]) ? byKey[item.attachmentKey] : []),
+        ...(Array.isArray(byKey[item.itemKey]) ? byKey[item.itemKey] : []),
+      ];
+      if (merged.length > 0) {
+        collectionKeysByIdentity.set(identity, [...new Set(merged)]);
+      }
+    }
+    usedSingleSnapshot = true;
+  } else if (targetKeys.length > 0) {
+    candidates = await service.zotero.getLocalItemsByKeys({ dataDir, itemKeys: targetKeys });
+  } else {
+    candidates = await service.zotero.listLocalCollectionItems({ dataDir, collectionKey: targetCollection });
   }
 
   if (candidates.length === 0) {
@@ -251,22 +287,29 @@ async function paperquaySyncFromZotero(service, {
   const storageDir = settings.storageDir || path.join(service.appPaths.dataDir, 'paperquay-data');
   fs.mkdirSync(storageDir, { recursive: true });
 
-  const wantedCategoryId = cleanString(targetCategoryId);
   if (wantedCategoryId) {
     const target = snapshot.categories.find((/** @type {any} */ item) => item.id === wantedCategoryId);
     if (!target) throw new Error(`Category does not exist: ${wantedCategoryId}`);
     if (target.isSystem) throw new Error(`系统分类不能作为同步目标分类: ${target.name}`);
   }
 
-  /** @type {Array<Record<string, any>>} */
-  let collections = [];
-  /** @type {Map<string, string[]>} */
-  const collectionKeysByIdentity = new Map();
-  if (!wantedCategoryId && createCollectionCategory !== false) {
+  if (!usedSingleSnapshot && needCollections) {
     collections = await service.zotero.listLocalCollections({ dataDir });
     if (targetCollection) {
       for (const item of candidates) {
         collectionKeysByIdentity.set(zoteroItemIdentity(item), [targetCollection]);
+      }
+    } else if (typeof service.zotero?.listCollectionKeysByItemKeys === 'function') {
+      const lookupKeys = candidates.flatMap((item) => [item.itemKey, item.attachmentKey].filter(Boolean));
+      const byKey = await service.zotero.listCollectionKeysByItemKeys({ dataDir }, lookupKeys);
+      for (const item of candidates) {
+        const identity = zoteroItemIdentity(item);
+        if (!identity) continue;
+        const merged = [
+          ...(Array.isArray(byKey?.[item.attachmentKey]) ? byKey[item.attachmentKey] : []),
+          ...(Array.isArray(byKey?.[item.itemKey]) ? byKey[item.itemKey] : []),
+        ];
+        if (merged.length > 0) collectionKeysByIdentity.set(identity, [...new Set(merged)]);
       }
     } else {
       for (const collection of collections) {

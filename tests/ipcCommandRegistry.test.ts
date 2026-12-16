@@ -113,15 +113,56 @@ test('valid renderer payloads pass args validation for the typed surface', () =>
     ['qa_sessions_delete', { sessionId: 'sess-1' }],
     ['qa_sessions_search', { query: 'Transformer', scopeType: 'all', limit: 20 }],
     ['qa_sessions_import_batch', { sessions: [{ id: 'sess-1', title: 'Legacy' }], conflictStrategy: 'keep-newer' }],
+    ['zotero_lookup_key', { apiKey: 'z-key' }],
+    ['zotero_list_library_items', { options: { apiKey: 'z-key', userId: '123', limit: 20 } }],
+    ['zotero_download_attachment_pdf', { options: { apiKey: 'z-key', userId: '123', attachmentKey: 'ATT1' } }],
+    ['zotero_detect_local_data_dir', {}],
+    ['zotero_select_local_data_dir', {}],
+    ['zotero_list_local_collections', { options: { dataDir: 'C:\\Zotero' } }],
     ['zotero_list_local_library_items', { options: { collectionId: 'ABC' } }],
+    ['zotero_list_local_collection_items', { options: { collectionKey: 'COL1', limit: 50 } }],
+    ['zotero_list_related_notes', { options: { itemKey: 'ITEM1' } }],
+    ['write_text_file', { path: 'C:\\cache\\a.json', content: '{}' }],
+    ['write_binary_file_base64', { path: 'C:\\cache\\a.bin', contentBase64: 'AQID' }],
+    ['write_parse_edits', { parsePath: 'C:\\cache\\doc', blocks: {} }],
+    ['write_mineru_repair_patch', { directory: 'C:\\cache\\doc', patch: { version: 1 } }],
+    ['download_remote_file_to_path', { url: 'https://example.com/a.pdf', path: 'C:\\cache\\a.pdf', headers: null }],
+    ['open_external_url', { url: 'https://example.com' }],
+    ['reveal_path', { path: 'C:\\papers\\a.pdf' }],
+    ['backup_export_estimate', { options: {}, rendererState: {} }],
+    ['backup_export_start', { destinationPath: 'C:\\backups\\a.pqbackup', password: 'secret', options: {} }],
+    ['backup_export_cancel', {}],
+    ['backup_rollback_prepare', { oldDataDir: 'C:\\data\\PaperQuay.pre-import-1' }],
+    ['backup_delete_old_data', { path: 'C:\\data\\PaperQuay.pre-import-1' }],
+    ['backup_open_path', { path: 'C:\\backups\\a.pqbackup' }],
+    ['retainpdf_start_translation', { paperId: 'paper-1' }],
+    ['retainpdf_cancel_translation', { paperId: 'paper-1' }],
+    ['retainpdf_retry_stage', { paperId: 'paper-1', stage: 'ocr', createNewJob: false }],
+    ['retainpdf_download_side_by_side', { paperId: 'paper-1' }],
+    ['run_mineru_cloud_parse', { options: { pdfPath: 'C:\\papers\\a.pdf', isOcr: true, timeoutSecs: 60 } }],
+    ['reparse_block_openai_compatible', { requestId: 'r-1', options: { baseUrl: 'https://api.example.com/v1', apiKey: 'k', model: 'm', text: 'x' } }],
+    ['ask_document_openai_compatible', { options: { question: 'What?' } }],
+    ['ask_document_openai_compatible_stream', { requestId: 's-1', options: { question: 'What?' } }],
+    ['ask_document_openai_compatible_stream_cancel', { requestId: 's-1' }],
+    ['translate_blocks_openai_compatible', { options: { requestId: 't-1', blocks: [] } }],
+    ['translate_text_openai_compatible', { options: { text: 'hello' } }],
+    ['translate_cancel', { requestId: 't-1' }],
+    ['library_delete_paper', { request: { paperId: 'paper-1', deleteFiles: false } }],
+    ['library_batch_delete_papers', { request: { paperIds: ['p1', 'p2'], deleteFiles: true } }],
+    ['library_batch_update_papers', { request: { paperIds: ['p1'], isFavorite: true, tier: 'T1' } }],
+    ['notes_create', { request: { title: 'Note', content: 'Body' } }],
+    ['notes_delete', { id: 'note-1' }],
+    ['knowledge_graph_create_relation', { request: { source: 'paper:1', target: 'paper:2', label: 'extends' } }],
+    ['knowledge_graph_update_relation', { relationId: 'rel-1', request: { label: 'refines' } }],
+    ['knowledge_graph_delete_relation', { relationId: 'rel-1', expectedUpdatedAt: 10 }],
   ];
 
   for (const [command, args] of validCases) {
     assert.equal(validateIpcArgs(command, args), true, `${command} rejected a valid payload`);
   }
 
-  // Untyped commands stay on the string allowlist only.
-  assert.equal(validateIpcArgs('translate_cancel', { requestId: 'x' }), true);
+  // Untyped read-only commands stay on the string allowlist only.
+  assert.equal(validateIpcArgs('get_app_default_paths', {}), true);
   assert.equal(validateIpcArgs('not_a_command', { anything: true }), true);
 });
 
@@ -187,6 +228,58 @@ test('invalid payloads are rejected with command and path in the message', () =>
   assertInvalidArgs('qa_sessions_search', { query: 'hi', scopeType: 'invalid' }, /args\.scopeType: expected one of/);
   assertInvalidArgs('qa_sessions_import_batch', { sessions: 'not-array' }, /args\.sessions: expected array/);
   assertInvalidArgs('zotero_list_local_library_items', { options: [] }, /args\.options: expected object/);
+  assertInvalidArgs('zotero_lookup_key', {}, /args\.apiKey: required/);
+  assertInvalidArgs('zotero_download_attachment_pdf', { options: 'bad' }, /args\.options: expected object/);
+  assertInvalidArgs('write_text_file', { path: 'C:\\a.txt' }, /args\.content: required/);
+  assertInvalidArgs('write_text_file', { path: 123, content: 'x' }, /args\.path: expected string/);
+  assertInvalidArgs('write_binary_file_base64', { path: 'C:\\a.bin', contentBase64: 42 }, /args\.contentBase64: expected string/);
+  assertInvalidArgs('download_remote_file_to_path', { url: 'https://x', path: 'C:\\a', headers: 'bad' }, /args\.headers: expected object or null/);
+  assertInvalidArgs('open_external_url', { url: 42 }, /args\.url: expected string/);
+  assertInvalidArgs('reveal_path', {}, /args\.path: required/);
+  assertInvalidArgs('backup_export_start', { destinationPath: 'C:\\b.pqbackup' }, /args\.password: required/);
+  assertInvalidArgs('backup_rollback_prepare', { oldDataDir: 7 }, /args\.oldDataDir: expected string/);
+  assertInvalidArgs('backup_delete_old_data', {}, /args\.path: required/);
+  assertInvalidArgs('retainpdf_start_translation', {}, /args\.paperId: required/);
+  assertInvalidArgs('retainpdf_retry_stage', { paperId: 'p1', stage: 'invalid' }, /args\.stage: expected one of/);
+  assertInvalidArgs('run_mineru_cloud_parse', { options: {} }, /args\.options\.pdfPath: required/);
+  assertInvalidArgs('reparse_block_openai_compatible', { requestId: 'r1' }, /args\.options: required/);
+  assertInvalidArgs('ask_document_openai_compatible_stream', { options: {} }, /args\.requestId: required/);
+  assertInvalidArgs('library_batch_delete_papers', { request: { paperIds: 'p1' } }, /args\.request\.paperIds: expected array/);
+  assertInvalidArgs('library_batch_update_papers', { request: { paperIds: [123] } }, /args\.request\.paperIds\[0\]: expected string/);
+  assertInvalidArgs('knowledge_graph_create_relation', { request: { source: 'a' } }, /args\.request\.target: required/);
+});
+
+test('E2 ratchet: every allowlisted high-risk write/delete/network/file/backup/zotero IPC command must declare an args schema', () => {
+  const highRiskPatterns = [
+    /^write_/,
+    /^delete_/,
+    /^download_/,
+    /^open_external_/,
+    /^reveal_/,
+    /^backup_(?!get_status$|select_)/,
+    /^retainpdf_(?:start|cancel|retry|download)_/,
+    /^run_mineru_/,
+    /^reparse_block_/,
+    /^ask_document_/,
+    /^translate_/,
+    /^zotero_/,
+    /^library_(?:delete_paper|batch_)/,
+    /^notes_(?:create|update|delete)$/,
+    /^knowledge_graph_(?:create|update|delete)_/,
+  ];
+
+  const missing: string[] = [];
+  for (const command of RENDERER_ALLOWED_COMMANDS) {
+    if (highRiskPatterns.some((pattern) => pattern.test(command)) && !COMMAND_SCHEMAS[command]) {
+      missing.push(command);
+    }
+  }
+  assert.deepEqual(
+    missing,
+    [],
+    `High-risk IPC command(s) missing runtime schema in electron/ipcCommandRegistry.cjs: ${missing.join(', ')}`,
+  );
+  assert.ok(TYPED_IPC_COMMANDS.length >= 70, `expected >= 70 typed IPC commands, got ${TYPED_IPC_COMMANDS.length}`);
 });
 
 test('schema documents reject unknown keywords with a clear error', () => {

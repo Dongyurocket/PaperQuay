@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -126,7 +127,7 @@ interface PaperContextMenuState {
 
 const EMPTY_RAG_STATUS_ENTRIES: RagDocumentIndexStatus[] = [];
 
-export default function LiteratureLibraryView({
+function LiteratureLibraryView({
   onOpenPaper,
   mineruCacheDir = '',
   autoLoadSiblingJson = true,
@@ -1581,3 +1582,5 @@ export default function LiteratureLibraryView({
     </div>
   );
 }
+
+export default memo(LiteratureLibraryView);

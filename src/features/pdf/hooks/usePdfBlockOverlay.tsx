@@ -122,6 +122,8 @@ export function usePdfBlockOverlay({
   const observedPageElementsRef = useRef<Set<HTMLDivElement>>(new Set());
   const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
   const hoveredBlockIdRef = useRef<string | null>(hoveredBlockId);
+  const onAskBlockInQaRef = useRef(onAskBlockInQa);
+  onAskBlockInQaRef.current = onAskBlockInQa;
   const layoutViewportRef = useRef<{ viewer: unknown; width: number; height: number } | null>(null);
 
   useEffect(() => {
@@ -938,7 +940,7 @@ export function usePdfBlockOverlay({
     };
 
     const handleContextMenu = (event: MouseEvent) => {
-      if ((!onAddBlockToNote && !onAskBlockInQa) || editorToolRef.current !== 'none') {
+      if ((!onAddBlockToNote && !onAskBlockInQaRef.current) || editorToolRef.current !== 'none') {
         return;
       }
 
@@ -1007,7 +1009,6 @@ export function usePdfBlockOverlay({
     onBlockHover,
     onBlockSelect,
     onAddBlockToNote,
-    onAskBlockInQa,
     pageHosts,
     pendingBlockSelectTimerRef,
     buildBlockPdfLocation,

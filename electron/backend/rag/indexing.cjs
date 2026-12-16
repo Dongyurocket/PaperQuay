@@ -1515,7 +1515,24 @@ function failStagedRebuild(db, request) {
 
 function discardStagedRebuild(db, request) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
-  const sourceType = normalizeSourceType(request?.sourceType);
+  const rawSourceType = cleanString(request?.sourceType);
+  if (!rawSourceType) {
+    const keys = paperIdCandidates(documentKey);
+    if (keys.length === 0) return { ok: true };
+    return withTransaction(db, () => {
+      for (const key of keys) {
+        clearStaleTextIndexCache(db, key, 'mineru-markdown');
+        clearStaleTextIndexCache(db, key, 'pdf-text');
+        db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'")
+          .run(key);
+        db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'")
+          .run(key);
+      }
+      return { ok: true };
+    });
+  }
+
+  const sourceType = normalizeSourceType(rawSourceType);
   clearStaleTextIndexCache(db, documentKey, sourceType);
   return withTransaction(db, () => {
     db.prepare('DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = ?')
@@ -1527,8 +1544,10 @@ function discardStagedRebuild(db, request) {
 }
 
 /**
- * 启动清理：文献索引已被删除（或从未存在）且超过心跳时间窗（默认 1 小时）的暂存行无法再提交，
- * 按 (document_key, source_type) 联合匹配。近期活跃暂存受保护，避免跨进程误删桌面端正在进行的建库。
+ * 启动清理：按 (document_key, source_type) 联合匹配，清理两类超过心跳时间窗（默认 1 小时）的陈旧暂存：
+ * 1) 对应文献索引已不存在（孤儿暂存）；
+ * 2) 对应 `rag_indexes` 已处于 `ready` 状态但遗留的未提交暂存 BLOB（例如重建中途被排除/异常中断）。
+ * 近期活跃暂存受心跳时间窗保护，避免跨进程误删桌面端正在进行的建库。
  */
 function cleanupOrphanStaging(db, options = {}) {
   const force = options?.force === true;
@@ -1543,7 +1562,7 @@ function cleanupOrphanStaging(db, options = {}) {
 
   try {
     withTransaction(db, () => {
-      if (force || maxAgeMs === 0) {
+      if (force) {
         db.prepare(
           'DELETE FROM rag_index_staging ' +
           'WHERE NOT EXISTS (' +
@@ -1564,11 +1583,50 @@ function cleanupOrphanStaging(db, options = {}) {
       }
 
       db.prepare(
+        'DELETE FROM rag_index_staging_meta ' +
+        'WHERE started_at <= ? ' +
+        'AND (' +
+        '  NOT EXISTS (' +
+        '    SELECT 1 FROM rag_indexes ' +
+        '    WHERE rag_indexes.document_key = rag_index_staging_meta.document_key ' +
+        '      AND rag_indexes.source_type = rag_index_staging_meta.source_type' +
+        '  ) ' +
+        '  OR (' +
+        '    EXISTS (' +
+        '      SELECT 1 FROM rag_indexes ' +
+        '      WHERE rag_indexes.document_key = rag_index_staging_meta.document_key ' +
+        '        AND rag_indexes.source_type = rag_index_staging_meta.source_type ' +
+        "        AND rag_indexes.status = 'ready'" +
+        '    ) ' +
+        '    AND EXISTS (' +
+        '      SELECT 1 FROM rag_index_staging s ' +
+        '      WHERE s.document_key = rag_index_staging_meta.document_key ' +
+        '        AND s.source_type = rag_index_staging_meta.source_type' +
+        '    )' +
+        '  )' +
+        ') ' +
+        'AND NOT EXISTS (' +
+        '  SELECT 1 FROM rag_index_staging s ' +
+        '  WHERE s.document_key = rag_index_staging_meta.document_key ' +
+        '    AND s.source_type = rag_index_staging_meta.source_type ' +
+        '    AND s.updated_at > ?' +
+        ')',
+      ).run(cutoff, cutoff);
+
+      db.prepare(
         'DELETE FROM rag_index_staging ' +
-        'WHERE NOT EXISTS (' +
-        '  SELECT 1 FROM rag_indexes ' +
-        '  WHERE rag_indexes.document_key = rag_index_staging.document_key ' +
-        '    AND rag_indexes.source_type = rag_index_staging.source_type' +
+        'WHERE (' +
+        '  NOT EXISTS (' +
+        '    SELECT 1 FROM rag_indexes ' +
+        '    WHERE rag_indexes.document_key = rag_index_staging.document_key ' +
+        '      AND rag_indexes.source_type = rag_index_staging.source_type' +
+        '  ) ' +
+        '  OR EXISTS (' +
+        '    SELECT 1 FROM rag_indexes ' +
+        '    WHERE rag_indexes.document_key = rag_index_staging.document_key ' +
+        '      AND rag_indexes.source_type = rag_index_staging.source_type ' +
+        "      AND rag_indexes.status = 'ready'" +
+        '  )' +
         ') ' +
         'AND NOT EXISTS (' +
         '  SELECT 1 FROM rag_index_staging s2 ' +
@@ -1581,22 +1639,6 @@ function cleanupOrphanStaging(db, options = {}) {
         '  WHERE m.document_key = rag_index_staging.document_key ' +
         '    AND m.source_type = rag_index_staging.source_type ' +
         '    AND m.started_at > ?' +
-        ')',
-      ).run(cutoff, cutoff);
-
-      db.prepare(
-        'DELETE FROM rag_index_staging_meta ' +
-        'WHERE started_at <= ? ' +
-        'AND NOT EXISTS (' +
-        '  SELECT 1 FROM rag_indexes ' +
-        '  WHERE rag_indexes.document_key = rag_index_staging_meta.document_key ' +
-        '    AND rag_indexes.source_type = rag_index_staging_meta.source_type' +
-        ') ' +
-        'AND NOT EXISTS (' +
-        '  SELECT 1 FROM rag_index_staging s ' +
-        '  WHERE s.document_key = rag_index_staging_meta.document_key ' +
-        '    AND s.source_type = rag_index_staging_meta.source_type ' +
-        '    AND s.updated_at > ?' +
         ')',
       ).run(cutoff, cutoff);
     });

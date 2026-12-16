@@ -18,10 +18,14 @@ const {
   deleteSessionsForPaperInDb,
   ensureQaSessionSchema,
 } = require('./qaSessionStore.cjs');
+const { ensureGraphRelationSchema } = require('./graphRelationStore.cjs');
+
+const LIBRARY_SCHEMA_VERSION = 2;
 
 function openDatabase(databasePath) {
   fs.mkdirSync(path.dirname(databasePath), { recursive: true });
   const db = new DatabaseSync(databasePath, { timeout: 5000 });
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
   createSchema(db);
@@ -308,6 +312,28 @@ function createSchema(db) {
 
   db.exec(`DELETE FROM library_settings WHERE key = 'backupEnabled'`);
   ensureQaSessionSchema(db);
+  ensureGraphRelationSchema(db);
+  applyLibrarySchemaMigrations(db);
+}
+
+function applyLibrarySchemaMigrations(db) {
+  const currentVersion = Number(db.prepare('PRAGMA user_version').get()?.user_version) || 0;
+  if (currentVersion >= LIBRARY_SCHEMA_VERSION) {
+    return currentVersion;
+  }
+
+  withTransaction(db, () => {
+    const versionInTx = Number(db.prepare('PRAGMA user_version').get()?.user_version) || 0;
+    if (versionInTx >= LIBRARY_SCHEMA_VERSION) {
+      return;
+    }
+    if (versionInTx < 2) {
+      ensureGraphRelationSchema(db);
+    }
+    db.exec(`PRAGMA user_version = ${LIBRARY_SCHEMA_VERSION};`);
+  });
+
+  return LIBRARY_SCHEMA_VERSION;
 }
 
 function ensureColumn(db, tableName, columnName, columnDefinition) {
@@ -2449,6 +2475,7 @@ function createLibraryDatabaseStore(appPaths, helpers) {
 }
 
 module.exports = {
+  LIBRARY_SCHEMA_VERSION,
   createLibraryDatabaseStore,
   getPaperFromDb,
   findAttachmentsByStoredPathInDb,

@@ -106,21 +106,86 @@ function convertEqnarrayToAligned(latex: string): string {
   );
 }
 
-function normalizeLegacyTexFonts(latex: string): string {
-  const conversions: Array<[string, string]> = [
-    ['rm', '\\mathrm'], ['bf', '\\mathbf'], ['it', '\\mathit'],
-    ['cal', '\\mathcal'], ['sf', '\\mathsf'], ['tt', '\\mathtt'],
-  ];
-  for (const [legacy, command] of conversions) {
-    const body = '((?:\\\\[A-Za-z]+(?:\\{[^{}]*\\})?|[^{}])+?)';
-    const contextual = new RegExp(`(\\\\[A-Za-z]+|[_^])(\\s*)\\{\\\\${legacy}\\s+${body}\\}`, 'g');
-    latex = latex.replace(contextual, (_match, prefix: string, spacing: string, content: string) =>
-      `${prefix}${spacing}{{${command}{${content}}}}`,
-    );
-    const standalone = new RegExp(`\\{\\\\${legacy}\\s+${body}\\}`, 'g');
-    latex = latex.replace(standalone, `${command}{$1}`);
+const LEGACY_TEX_FONT_COMMANDS: Readonly<Record<string, string>> = Object.freeze({
+  rm: '\\mathrm',
+  bf: '\\mathbf',
+  it: '\\mathit',
+  cal: '\\mathcal',
+  sf: '\\mathsf',
+  tt: '\\mathtt',
+});
+
+function buildMatchingBraceMap(value: string): Map<number, number> {
+  const closeMap = new Map<number, number>();
+  const stack: number[] = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (ch === '{' && countPrecedingBackslashes(value, i) % 2 === 0) {
+      stack.push(i);
+    } else if (ch === '}' && countPrecedingBackslashes(value, i) % 2 === 0) {
+      const open = stack.pop();
+      if (open !== undefined) {
+        closeMap.set(open, i);
+      }
+    }
   }
-  return latex;
+  return closeMap;
+}
+
+function hasContextualLegacyFontPrefix(source: string, braceIndex: number): boolean {
+  let cursor = braceIndex - 1;
+  while (cursor >= 0 && /\s/.test(source[cursor])) {
+    cursor -= 1;
+  }
+  if (cursor < 0) return false;
+  const ch = source[cursor];
+  if (ch === '_' || ch === '^') {
+    return countPrecedingBackslashes(source, cursor) % 2 === 0;
+  }
+  if (/[A-Za-z]/.test(ch)) {
+    let start = cursor;
+    while (start > 0 && /[A-Za-z]/.test(source[start - 1])) {
+      start -= 1;
+    }
+    return start > 0 && source[start - 1] === '\\' && countPrecedingBackslashes(source, start - 1) % 2 === 0;
+  }
+  return false;
+}
+
+function normalizeLegacyTexFonts(latex: string): string {
+  if (!latex.includes('{\\')) return latex;
+  const closeMap = buildMatchingBraceMap(latex);
+
+  const transformRange = (start: number, end: number): string => {
+    let out = '';
+    let i = start;
+    while (i < end) {
+      if (latex[i] === '{' && countPrecedingBackslashes(latex, i) % 2 === 0) {
+        const closeIndex = closeMap.get(i);
+        if (closeIndex !== undefined && closeIndex < end) {
+          const innerRaw = latex.slice(i + 1, closeIndex);
+          const legacyMatch = innerRaw.match(/^\\(rm|bf|it|cal|sf|tt)\s+([\s\S]+)$/);
+          if (legacyMatch) {
+            const command = LEGACY_TEX_FONT_COMMANDS[legacyMatch[1]];
+            const bodyStart = i + 1 + (innerRaw.length - legacyMatch[2].length);
+            const normalizedBody = transformRange(bodyStart, closeIndex);
+            if (hasContextualLegacyFontPrefix(latex, i)) {
+              out += `{{${command}{${normalizedBody}}}}`;
+            } else {
+              out += `${command}{${normalizedBody}}`;
+            }
+            i = closeIndex + 1;
+            continue;
+          }
+        }
+      }
+      out += latex[i];
+      i += 1;
+    }
+    return out;
+  };
+
+  return transformRange(0, latex.length);
 }
 
 const LEFT_RIGHT_TOKEN_PATTERN =

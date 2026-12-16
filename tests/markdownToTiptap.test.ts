@@ -107,3 +107,30 @@ test('英文 References 小节同样映射正文引用', () => {
     ['p1'],
   );
 });
+
+test('N3: > 📎 [label](paperquay://anchor/id) 往返还原为 noteAnchorBlock 块级节点', () => {
+  const anchors = [
+    {
+      id: 'anchor-block-1',
+      paperId: 'paper-1',
+      label: 'P4',
+      sourceTitle: 'Tiltrotor Study',
+      excerpt: 'Hover figure of merit improved by 8%.',
+      source: 'blocks',
+      pageIndex: 3,
+    },
+  ];
+  const doc = parseMarkdownToTiptap(
+    '> 📎 [P4](paperquay://anchor/anchor-block-1)\n\n正文结论。',
+    { anchors },
+  );
+  assert.deepEqual(doc.content.map((node: any) => node.type), ['noteAnchorBlock', 'paragraph']);
+  assert.equal(doc.content[0].attrs.anchorId, 'anchor-block-1');
+  assert.equal(doc.content[0].attrs.label, 'P4');
+  assert.equal(doc.content[0].attrs.sourceTitle, 'Tiltrotor Study');
+  assert.equal(doc.content[0].attrs.excerpt, 'Hover figure of merit improved by 8%.');
+
+  // 未知锚点 ID 仍作为普通引用块保留，不伪造 noteAnchorBlock。
+  const unknown = parseMarkdownToTiptap('> 📎 [P4](paperquay://anchor/unknown-id)', { anchors });
+  assert.equal(unknown.content[0].type, 'blockquote');
+});

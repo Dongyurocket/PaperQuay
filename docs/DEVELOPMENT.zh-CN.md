@@ -54,7 +54,7 @@ git switch -c fix/简短问题名
 npm ci
 npm run dev                # 桌面开发模式
 npm run lint               # ESLint 检查（--max-warnings 0，0 error / 0 warning）
-npm run typecheck          # 六套 tsconfig 类型检查（含 electron/bin/src/shared 100% checkJs）
+npm run typecheck          # 七套 tsconfig 类型检查（含 electron/bin/src/shared 100% checkJs 与 scripts/*.cjs）
 npm run build              # preload 打包 + typecheck + vite build
 npm test                   # node --test "tests/*.test.ts" "tests/*.test.mjs"
 npm run check              # 依次运行 build 与 test
@@ -75,9 +75,9 @@ node --test --test-concurrency=1 "tests/*.test.ts" "tests/*.test.mjs"
 
 改动 `electron/backend/backupImport.cjs` 后至少运行 `npm test`。恢复路径回归测试在 `tests/backupRestorePaths.test.ts`。改动 `skills/` 后运行 `npm run skills:check`（需要更新本机目标时先 `npm run skills:sync`）与 `node --test tests/skillsContract.test.mjs`。
 
-`src/shared/*.cjs` 同时供 Electron 主进程（CommonJS）与渲染层（ESM）复用，末尾必须保持 `module.exports = { ... };` 扁平导出以便开发态由 `vite.sharedCjs.ts` 自动转为 `export { ... };`。供浏览器开发态直接加载的纯逻辑模块（如 `typographyNormalize.cjs`、`parseEditFingerprint.cjs`、`pdfjsBlockRepairCore.cjs`、`qaPromptSystem.cjs`、`qaToolDefinitions.cjs`、`locatorState.cjs`）必须保持零 `require`；若确需引用同目录共享模块或依赖包（当前仅 `ragQueryUtils.cjs`、`qaSynthesisMapReduce.cjs`、`qaResearchSkills.cjs` 含 `require()`），生产构建由 Rolldown 处理 CJS 互操作，新增模块原则上仍保持零 `require`。
+`src/shared/*.cjs` 同时供 Electron 主进程（CommonJS）与渲染层（ESM）复用，末尾必须保持 `module.exports = { ... };` 扁平导出；开发态由 `vite.sharedCjs.ts` 基于 TypeScript AST 自动把顶层静态 `require()`（含解构、重命名与默认值）转为标准 ESM `import`，并把末尾 `module.exports` 转为 `export { ... };`，若转译后仍残留非注释裸 `require(` 则在开发构建期直接报错（fail fast）。生产构建由 Rolldown 处理 CJS 互操作，新增模块原则上仍优先保持纯逻辑与最小依赖、避免动态/条件 `require()`。
 
-`electron/`、`bin/` 与 `src/shared/` 的全部 `.cjs` 模块（当前 127/127 + 25/25 = 152 个，不含生成产物 `electron/preload.bundle.cjs`）已 100% 纳入 `tsconfig.checkjs.json`，并由 `tests/checkjsAllowlist.test.mjs` 的单向棘轮锁定：新增 `.cjs` 或 `tests/**/*.mjs` 必须 0 诊断并登记到对应 tsconfig（现状与测试侧余量见 [typecheck-backlog.md](./typecheck-backlog.md)）。
+`electron/`、`bin/` 与 `src/shared/` 的全部 `.cjs` 模块（当前 134/134 + 27/27 = 161 个，不含生成产物 `electron/preload.bundle.cjs`）已 100% 纳入 `tsconfig.checkjs.json`，6 个受跟踪构建/运维脚本（`scripts/*.cjs`）纳入 `tsconfig.scripts.json`（0 诊断），`tests/**/*.mjs` 当前纳入 52/74 个（`tsconfig.tests.mjs.json`），并由 `tests/checkjsAllowlist.test.mjs` 的单向棘轮锁定：新增 `.cjs` 或 `tests/**/*.mjs` 必须 0 诊断并登记到对应 tsconfig（现状与测试侧余量见 [typecheck-backlog.md](./typecheck-backlog.md)）。
 
 ### Windows 构建报 `Access is denied`
 
@@ -107,7 +107,7 @@ git commit -m "fix: 简短描述问题"
 git push -u origin fix/简短问题名
 ```
 
-推送到 `main`、`master` 和 PR 会触发 `.github/workflows/build.yml`，在 `windows-latest`（Node.js 24）上依次运行 `npm ci`、`npm run lint`（`--max-warnings 0`）、`npm run typecheck`、`npm run preload:bundle`、`npx vite build`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm test`、无头 UI 与无障碍冒烟（`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`）以及目录打包冒烟（`node electron/build.cjs --win --x64 --publish never --dir`，执行 `afterPack` 断言）。
+推送到 `main`、`master` 和 PR 会触发 `.github/workflows/build.yml`，在 `windows-latest`（Node.js 24）上依次运行 `npm ci`、`npm audit --omit=dev --audit-level=high`、`npm run lint`（`--max-warnings 0`）、`npm run typecheck`、`npm run preload:bundle`、`npx vite build`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm test`、无头 UI 与无障碍冒烟（`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`）以及目录打包冒烟（`node electron/build.cjs --win --x64 --publish never --dir`，执行 `afterPack` 断言）。
 
 上游 PR 应聚焦一个问题，并附：
 
@@ -121,10 +121,9 @@ git push -u origin fix/简短问题名
 
 运行时数据位于 `<userData>/PaperQuay/`，由 `electron/backend/libraryStore.cjs` 的 `createAppPaths` 生成：
 
-- `paperquay-library.sqlite`：文库、文库设置与侧边问答会话（`qa_sessions` / `qa_messages` / `qa_search_fts`）。
+- `paperquay-library.sqlite`：文库、文库设置、知识图谱自定义关系（`graph_custom_relations`；旧版 `paperquay-knowledge-graph-relations.json` 首次迁移后自动重命名为 `.migrated.bak`）与侧边问答会话（`qa_sessions` / `qa_messages` / `qa_search_fts`）。
 - `paperquay-notes.sqlite`：笔记。
 - `paperquay-rag.sqlite`：RAG 索引。
-- `paperquay-knowledge-graph-relations.json`：知识图谱关系。
 - `.settings/paperquay.config.json`：应用设置。
 - `.mineru-cache/`、`parse-edits/`：MinerU 解析/翻译缓存与识别结果手动编辑层。
 

@@ -57,7 +57,6 @@ const codeSplittingGroups = [
   },
   { name: 'vendor-pdf', test: /node_modules[\\/](pdfjs-dist|react-pdf)[\\/]/, priority: 25 },
   { name: 'vendor-icons', test: /node_modules[\\/]lucide-react[\\/]/, priority: 25 },
-  { name: 'vendor-llamaindex', test: /node_modules[\\/](@?llamaindex)[\\/]/, priority: 25 },
   {
     // 必须高于 vendor-editor：@tiptap/extension-mathematics 依赖 katex，
     // 若编辑器组先递归捕获，katex 会被并进 vendor-editor，首屏的 KaTeX 就被迫带上整个编辑器包。

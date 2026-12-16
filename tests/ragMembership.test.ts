@@ -10,12 +10,15 @@ const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
 const { createLibraryCommands } = require('../electron/backend/libraryCommands.cjs');
 const { createRagStore } = require('../electron/backend/ragStore.cjs');
 const { createAiCommands } = require('../electron/backend/aiCommands.cjs');
+const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
+const { cleanupOrphanStaging, DEFAULT_ORPHAN_STAGING_MAX_AGE_MS } = require('../electron/backend/rag/indexing.cjs');
 const { GRAPH_INVALIDATING_COMMANDS } = require('../electron/backend/graphSnapshotCache.cjs');
 const { isRendererCommandAllowed } = require('../electron/ipcAllowlist.cjs');
 const {
   clearPaperRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,
+  setCategoryRagMembership,
   setLibraryRagMembership,
 } = require('../electron/backend/ragMembership.cjs');
 
@@ -521,4 +524,181 @@ test('retrieval retries when membership changes during worker execution', async 
   const context = await commands.rag_get_chunk_context({ request: { documentKey: 'excluded', sourceType: 'pdf-text' } });
   assert.equal(context.status, 'not-ready');
   assert.deepEqual(context.slices, []);
+});
+
+test('excluding a paper discards uncommitted staging rows while preserving ready indexes and note sources', async () => {
+  const appPaths = createAppPaths();
+  const store = createLibraryStore(appPaths);
+  const rag = createRagStore({ ragDatabasePath: appPaths.ragDatabasePath });
+  const lock = createPaperRagLock();
+
+  try {
+    seedPaper(store, 'paper-1');
+    seedPaper(store, 'paper-2');
+    const libraryCommands = createLibraryCommands({ appPaths, store });
+    const category = await libraryCommands.library_create_category({ request: { name: 'Aero' } });
+    await libraryCommands.library_set_paper_categories({
+      request: { paperId: 'paper-2', categoryIds: [category.id] },
+    });
+
+    for (const paperId of ['paper-1', 'paper-2']) {
+      rag.indexDocument({
+        documentKey: paperId,
+        title: paperId,
+        sourceType: 'mineru-markdown',
+        sourceSignature: 'sig-old',
+        embeddingModelKey: 'model-a',
+        totalChunkCount: 1,
+        chunks: [{ chunkId: 'c-old', chunkIndex: 0, pageIndex: 0, text: 'committed body', embedding: [1, 0, 0, 0] }],
+      });
+      rag.prepareStagedRebuild({
+        documentKey: `native-library:${paperId}`,
+        sourceType: 'mineru-markdown',
+        sourceSignature: 'sig-new',
+        embeddingModelKey: 'model-a',
+        totalChunkCount: 2,
+      });
+      rag.stageEmbeddedChunks({
+        documentKey: `native-library:${paperId}`,
+        sourceType: 'mineru-markdown',
+        chunks: [{ chunkId: 'c-staged-1', chunkIndex: 0, pageIndex: 0, text: 'staged body', embedding: [0, 1, 0, 0] }],
+      });
+      rag.prepareStagedRebuild({
+        documentKey: paperId,
+        sourceType: 'pdf-text',
+        sourceSignature: 'sig-pdf-new',
+        embeddingModelKey: 'model-a',
+        totalChunkCount: 1,
+      });
+      rag.stageEmbeddedChunks({
+        documentKey: paperId,
+        sourceType: 'pdf-text',
+        chunks: [{ chunkId: 'p-staged-1', chunkIndex: 0, pageIndex: 0, text: 'staged pdf', embedding: [0, 0, 1, 0] }],
+      });
+    }
+
+    // Also verify a note index sharing the paper key stays untouched.
+    rag.indexDocument({
+      documentKey: 'paper-1',
+      title: 'Note',
+      sourceType: 'note',
+      sourceSignature: 'sig-note',
+      embeddingModelKey: 'model-a',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'n-1', chunkIndex: 0, pageIndex: null, text: 'note body', embedding: [0, 0, 0, 1] }],
+    });
+
+    const excludedSingle = await setLibraryRagMembership(
+      { store, ragStore: rag, withPaperRagLock: lock.withPaperRagLock },
+      { request: { paperIds: ['paper-1'], enabled: false } },
+    );
+    assert.equal(excludedSingle.failures.length, 0);
+
+    const excludedCategory = await setCategoryRagMembership(
+      { store, ragStore: rag, withPaperRagLock: lock.withPaperRagLock },
+      { request: { categoryId: category.id, enabled: false } },
+    );
+    assert.equal(excludedCategory.failures.length, 0);
+    assert.equal(excludedCategory.updatedCount, 1);
+
+    const db = new DatabaseSync(appPaths.ragDatabasePath, { readOnly: true });
+    try {
+      const stagingCount = Number((db.prepare('SELECT COUNT(*) AS n FROM rag_index_staging').get() as any).n);
+      const stagingMetaCount = Number((db.prepare('SELECT COUNT(*) AS n FROM rag_index_staging_meta').get() as any).n);
+      assert.equal(stagingCount, 0, 'excluding papers must discard uncommitted staging rows');
+      assert.equal(stagingMetaCount, 0, 'excluding papers must discard uncommitted staging meta');
+    } finally {
+      db.close();
+    }
+
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-1', sourceType: 'mineru-markdown' })?.status, 'ready');
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-2', sourceType: 'mineru-markdown' })?.status, 'ready');
+    assert.equal(rag.getDocumentIndexStatus({ documentKey: 'paper-1', sourceType: 'note' })?.status, 'ready');
+
+    // Unavailable ragStore stub must not break membership toggle.
+    const unavailableExclude = await setLibraryRagMembership(
+      {
+        store,
+        ragStore: {
+          available: false,
+          discardStagedRebuild() {
+            throw new Error('Local RAG storage is unavailable');
+          },
+        },
+        withPaperRagLock: lock.withPaperRagLock,
+      },
+      { request: { paperIds: ['paper-1'], enabled: false } },
+    );
+    assert.equal(unavailableExclude.failures.length, 0);
+  } finally {
+    rag.close();
+    store.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('cleanupOrphanStaging cleans stale staging rows even when rag_indexes is ready while protecting active staging', () => {
+  const appPaths = createAppPaths();
+  const rag = createRagStore({ ragDatabasePath: appPaths.ragDatabasePath }, { skipOrphanStagingCleanup: true });
+
+  try {
+    rag.indexDocument({
+      documentKey: 'doc-ready',
+      title: 'Ready Paper',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-v1',
+      embeddingModelKey: 'model-a',
+      totalChunkCount: 1,
+      chunks: [{ chunkId: 'c1', chunkIndex: 0, pageIndex: 0, text: 'ready text', embedding: [1, 0, 0, 0] }],
+    });
+    rag.prepareStagedRebuild({
+      documentKey: 'doc-ready',
+      sourceType: 'mineru-markdown',
+      sourceSignature: 'sig-v2',
+      embeddingModelKey: 'model-a',
+      totalChunkCount: 2,
+    });
+    rag.stageEmbeddedChunks({
+      documentKey: 'doc-ready',
+      sourceType: 'mineru-markdown',
+      chunks: [{ chunkId: 'c1-new', chunkIndex: 0, pageIndex: 0, text: 'staged blob', embedding: [0, 1, 0, 0] }],
+    });
+
+    const db = new DatabaseSync(appPaths.ragDatabasePath);
+    try {
+      const countRows = (table: string) =>
+        Number((db.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE document_key = 'doc-ready'`).get() as any).n);
+      const baseNow = Date.now();
+
+      // Active rebuild within heartbeat window must be protected even though rag_indexes is ready.
+      cleanupOrphanStaging(db, { nowMs: baseNow });
+      assert.equal(countRows('rag_index_staging'), 1);
+      assert.equal(countRows('rag_index_staging_meta'), 1);
+
+      // Started > 1h ago, but chunk updated 10s ago -> still active, must be protected.
+      db.prepare("UPDATE rag_index_staging_meta SET started_at = ? WHERE document_key = 'doc-ready'")
+        .run(baseNow - DEFAULT_ORPHAN_STAGING_MAX_AGE_MS - 600_000);
+      db.prepare("UPDATE rag_index_staging SET updated_at = ? WHERE document_key = 'doc-ready'")
+        .run(baseNow - 10_000);
+      cleanupOrphanStaging(db, { nowMs: baseNow });
+      assert.equal(countRows('rag_index_staging'), 1);
+      assert.equal(countRows('rag_index_staging_meta'), 1);
+
+      // Both started_at and updated_at past heartbeat window -> stale staging BLOB & meta must be cleaned, ready index intact.
+      db.prepare("UPDATE rag_index_staging SET updated_at = ? WHERE document_key = 'doc-ready'")
+        .run(baseNow - DEFAULT_ORPHAN_STAGING_MAX_AGE_MS - 60_000);
+      cleanupOrphanStaging(db, { nowMs: baseNow });
+      assert.equal(countRows('rag_index_staging'), 0, 'stale staging rows for ready index must be cleaned');
+      assert.equal(countRows('rag_index_staging_meta'), 0, 'stale staging meta for ready index must be cleaned');
+    } finally {
+      db.close();
+    }
+
+    const status = rag.getDocumentIndexStatus({ documentKey: 'doc-ready', sourceType: 'mineru-markdown' });
+    assert.equal(status?.status, 'ready');
+    assert.equal(status?.sourceSignature, 'sig-v1');
+  } finally {
+    rag.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
 });

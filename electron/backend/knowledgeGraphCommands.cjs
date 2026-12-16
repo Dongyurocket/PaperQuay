@@ -1,10 +1,20 @@
 const fs = require('node:fs');
-const path = require('node:path');
 const {
   cleanString,
-  id,
-  writeJsonSync,
 } = require('./utils.cjs');
+const {
+  MAX_RELATION_DESCRIPTION_LENGTH,
+  MAX_RELATION_LABEL_LENGTH,
+  createRelation,
+  deleteRelation,
+  listRelations,
+  migrateRetiredAiRelations,
+  normalizeCustomRelation,
+  readRelationStore,
+  relationStorePath,
+  updateRelation,
+  writeRelationStore,
+} = require('./graphRelationStore.cjs');
 const { buildEmbeddingModelKey, resolveEmbeddingConfigFromDocument } = require('../../src/shared/embeddingConfig.cjs');
 const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
 const { DOCUMENT_GEOMETRY_VERSION } = require('./rag/retrieval.cjs');
@@ -22,7 +32,6 @@ const {
 
 const NATIVE_LIBRARY_PREFIX = 'native-library:';
 const PAPER_NODE_PREFIX = 'paper:';
-const RELATION_STORE_FILE = 'paperquay-knowledge-graph-relations.json';
 const MAX_CO_AUTHOR_EDGES_PER_PAPER = 5;
 const GLOBAL_NOTES_PAPER_ID = 'global-notes';
 const NOTE_STALE_THRESHOLD_MS = 30 * 24 * 60 * 60 * 1000;
@@ -187,184 +196,20 @@ function normalizeTitleKey(value) {
     .trim();
 }
 
-function relationStorePath(appPaths) {
-  return path.join(appPaths.dataDir, RELATION_STORE_FILE);
+function listCustomRelations(appPaths, options = {}) {
+  return listRelations(appPaths, options);
 }
 
-let retiredAiRelationMigrationInFlight = false;
-
-function readRelationStore(appPaths, { readOnly = false } = {}) {
-  if (!readOnly && !retiredAiRelationMigrationInFlight) {
-    retiredAiRelationMigrationInFlight = true;
-    try {
-      migrateRetiredAiRelations(appPaths);
-    } finally {
-      retiredAiRelationMigrationInFlight = false;
-    }
-  }
-  const filePath = relationStorePath(appPaths);
-  let rawText;
-  try {
-    rawText = fs.readFileSync(filePath, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT') {
-      return { version: 1, relations: [] };
-    }
-    throw Object.assign(
-      new Error(`Unable to read the knowledge graph relation store: ${filePath}.`),
-      { code: 'GRAPH_RELATION_STORE_UNREADABLE', cause: error },
-    );
-  }
-
-  let raw;
-  try {
-    raw = JSON.parse(rawText);
-  } catch {
-    if (readOnly) {
-      throw Object.assign(
-        new Error(`Knowledge graph relation store is corrupted: ${filePath}.`),
-        { code: 'GRAPH_RELATION_STORE_CORRUPT', backupPath: null },
-      );
-    }
-    throw corruptedRelationStoreError(filePath);
-  }
-
-  const relations = Array.isArray(raw?.relations) ? raw.relations : [];
-  return {
-    version: 1,
-    relations: readOnly
-      ? relations.filter((relation) => cleanString(relation?.type) !== 'ai_suggested')
-      : relations,
-  };
-}
-
-/**
- * Keep the damaged bytes for manual recovery and surface an error instead of
- * silently treating the store as empty (a later write would erase every relation).
- * The first backup is never overwritten, so repeated reads do not stack copies.
- */
-function corruptedRelationStoreError(filePath) {
-  const backupPath = `${filePath}.corrupt.json`;
-  let keptBackup = backupPath;
-  try {
-    if (!fs.existsSync(backupPath)) {
-      fs.copyFileSync(filePath, backupPath);
-    }
-  } catch (error) {
-    keptBackup = null;
-    console.warn('[paperquay] Failed to back up the corrupted knowledge graph relation store.', error);
-  }
-  const message = keptBackup
-    ? `Knowledge graph relation store is corrupted: ${filePath}. The damaged file was kept at ${keptBackup}.`
-    : `Knowledge graph relation store is corrupted: ${filePath}. A backup could not be created.`;
-  return Object.assign(new Error(message), {
-    code: 'GRAPH_RELATION_STORE_CORRUPT',
-    backupPath: keptBackup,
-  });
-}
-
-function writeRelationStore(appPaths, store) {
-  writeJsonSync(relationStorePath(appPaths), {
-    version: 1,
-    relations: Array.isArray(store?.relations) ? store.relations : [],
-  });
-}
-
-const MAX_RELATION_LABEL_LENGTH = 80;
-const MAX_RELATION_DESCRIPTION_LENGTH = 2000;
-
-function normalizeCustomRelation(input = {}, { strict = true } = {}) {
-  const source = cleanString(input.source || input.sourceId);
-  const target = cleanString(input.target || input.targetId);
-  let label = cleanString(input.label) || 'related';
-
-  if (!source || !target || source === target) {
+function getStoreDatabase(context) {
+  if (typeof context?.store?.getDatabase !== 'function') {
     return null;
   }
-
-  if (label.length > MAX_RELATION_LABEL_LENGTH) {
-    if (strict) {
-      throw new Error(`Relation label must be at most ${MAX_RELATION_LABEL_LENGTH} characters.`);
-    }
-    console.warn(`[paperquay] Truncating legacy graph relation label exceeding ${MAX_RELATION_LABEL_LENGTH} chars (id=${cleanString(input.id) || 'unknown'}).`);
-    label = label.slice(0, MAX_RELATION_LABEL_LENGTH);
-  }
-
-  let description = cleanString(input.description);
-  if (description.length > MAX_RELATION_DESCRIPTION_LENGTH) {
-    if (strict) {
-      throw new Error(`Relation description must be at most ${MAX_RELATION_DESCRIPTION_LENGTH} characters.`);
-    }
-    console.warn(`[paperquay] Truncating legacy graph relation description exceeding ${MAX_RELATION_DESCRIPTION_LENGTH} chars (id=${cleanString(input.id) || 'unknown'}).`);
-    description = description.slice(0, MAX_RELATION_DESCRIPTION_LENGTH);
-  }
-
-  const createdAt = Number(input.createdAt) || Date.now();
-  return {
-    id: cleanString(input.id) || id('kgrel'),
-    source,
-    target,
-    type: 'custom_relation',
-    label,
-    description,
-    weight: Number.isFinite(Number(input.weight))
-      ? Math.max(0.1, Math.min(1, Number(input.weight)))
-      : 0.58,
-    createdAt,
-    updatedAt: Number(input.updatedAt) || createdAt,
-  };
-}
-
-/**
- * 一次性清理已退役的 AI 关系（ai_suggested）。
- *
- * 先备份原 JSON，再过滤并写回；重复执行不会误删人工关系，也不会重复备份。
- * 仅处理 type === 'ai_suggested' 的条目，保留 custom_relation 与系统边。
- */
-function migrateRetiredAiRelations(appPaths) {
-  const filePath = relationStorePath(appPaths);
-  let rawText;
-
   try {
-    rawText = fs.readFileSync(filePath, 'utf8');
+    const db = context.store.getDatabase();
+    return db && db.isOpen ? db : null;
   } catch {
-    return { cleaned: 0, backupPath: null };
+    return null;
   }
-
-  let raw;
-  try {
-    raw = JSON.parse(rawText);
-  } catch {
-    return { cleaned: 0, backupPath: null };
-  }
-
-  const relations = Array.isArray(raw?.relations) ? raw.relations : [];
-  const retired = relations.filter((relation) => cleanString(relation?.type) === 'ai_suggested');
-  if (retired.length === 0) {
-    return { cleaned: 0, backupPath: null };
-  }
-
-  const backupPath = `${filePath}.ai-suggested-backup-${Date.now()}.json`;
-  try {
-    fs.copyFileSync(filePath, backupPath);
-  } catch (error) {
-    console.warn('[paperquay] Failed to back up the retired AI relations; cleanup skipped.', error);
-    return { cleaned: 0, backupPath: null };
-  }
-
-  // 人工关系原样保留（不重新规范化，避免旧标签/说明触发长度校验丢数据）。
-  const kept = relations.filter((relation) => cleanString(relation?.type) !== 'ai_suggested');
-
-  writeRelationStore(appPaths, { version: 1, relations: kept });
-  console.info(`[paperquay] Removed ${retired.length} retired AI relation(s). Backup: ${backupPath}`);
-  return { cleaned: retired.length, backupPath };
-}
-
-function listCustomRelations(appPaths, options = {}) {
-  return readRelationStore(appPaths, { readOnly: Boolean(options?.readOnly) })
-    .relations
-    .map((item) => normalizeCustomRelation(item, { strict: false }))
-    .filter(Boolean);
 }
 
 function textValuesFromUnknown(value, depth = 0) {
@@ -1954,7 +1799,7 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
   // 语义覆盖按「当前生效 embeddingModelKey 下有 ready 索引的文献数」统计，不依赖是否显示语义边。
 
   if (includeCustomRelations) {
-    for (const relation of listCustomRelations(appPaths)) {
+    for (const relation of listCustomRelations(appPaths, { db: getStoreDatabase(context) })) {
       if (!nodes.has(relation.source) || !nodes.has(relation.target)) continue;
       edges.set(relation.id, {
         id: relation.id,
@@ -2077,92 +1922,35 @@ function createKnowledgeGraphCommands(context) {
       return snapshotCache.stats();
     },
     knowledge_graph_list_relations() {
-      return listCustomRelations(context.appPaths);
+      return listCustomRelations(context.appPaths, { db: getStoreDatabase(context) });
     },
     /** @param {{ request?: Record<string, any> }} args */
     knowledge_graph_create_relation({ request = {} }) {
-      if (request.type && request.type !== 'custom_relation') {
-        throw new Error('Invalid graph relation type.');
-      }
-      const relation = normalizeCustomRelation(request);
-
-      if (!relation) {
-        throw new Error('Invalid graph relation.');
-      }
-
-      const store = readRelationStore(context.appPaths);
-      const duplicate = store.relations.find((item) =>
-        cleanString(item.id) !== relation.id
-        && cleanString(item.source) === relation.source
-        && cleanString(item.target) === relation.target);
-      if (duplicate) {
-        throw new Error('A custom relation already exists between these two nodes.');
-      }
-
-      const nextRelations = [
-        ...store.relations.filter((item) => cleanString(item.id) !== relation.id),
-        relation,
-      ];
-      writeRelationStore(context.appPaths, { version: 1, relations: nextRelations });
+      const relation = createRelation(context.appPaths, request, {
+        db: getStoreDatabase(context),
+        allowUpsertById: true,
+      });
       snapshotCache.invalidate();
       return relation;
     },
     /** @param {{ relationId?: string; request?: Record<string, any> }} args */
     knowledge_graph_update_relation({ relationId = '', request = {} }) {
-      const targetId = cleanString(relationId);
-      if (!targetId) throw new Error('relationId is required');
-
-      const store = readRelationStore(context.appPaths);
-      const existing = store.relations.find((item) => cleanString(item.id) === targetId);
-      if (!existing) throw new Error(`Relation does not exist: ${targetId}`);
-      if (cleanString(existing.type) === 'ai_suggested') {
-        throw new Error('AI relations are retired and cannot be edited.');
-      }
-
-      const label = request.label === undefined ? cleanString(existing.label) : cleanString(request.label);
-      if (!label) throw new Error('Relation label cannot be empty.');
-      if (label.length > MAX_RELATION_LABEL_LENGTH) {
-        throw new Error(`Relation label must be at most ${MAX_RELATION_LABEL_LENGTH} characters.`);
-      }
-      const description = request.description === undefined
-        ? cleanString(existing.description)
-        : cleanString(request.description);
-      if (description.length > MAX_RELATION_DESCRIPTION_LENGTH) {
-        throw new Error(`Relation description must be at most ${MAX_RELATION_DESCRIPTION_LENGTH} characters.`);
-      }
-      const weight = request.weight === undefined
-        ? Number(existing.weight) || 0.58
-        : Number(request.weight);
-      if (!Number.isFinite(weight)) throw new Error('Relation weight must be a number between 0.1 and 1.');
-
-      const updatedAt = Math.max(Date.now(), (Number(existing.updatedAt) || 0) + 1);
-      const nextRelation = {
-        ...existing,
-        // 端点固定：首版只允许改标签、说明与权重。
-        source: existing.source,
-        target: existing.target,
-        type: 'custom_relation',
-        label,
-        description,
-        weight: Math.max(0.1, Math.min(1, weight)),
-        updatedAt,
-      };
-
-      writeRelationStore(context.appPaths, {
-        version: 1,
-        relations: store.relations.map((item) =>
-          cleanString(item.id) === targetId ? nextRelation : item),
+      const nextRelation = updateRelation(context.appPaths, relationId, request, {
+        db: getStoreDatabase(context),
+        expectedUpdatedAt: request?.expectedUpdatedAt,
       });
       snapshotCache.invalidate();
       return nextRelation;
     },
-    knowledge_graph_delete_relation({ relationId }) {
-      const targetId = cleanString(relationId);
-      const store = readRelationStore(context.appPaths);
-      const nextRelations = store.relations.filter((item) => cleanString(item.id) !== targetId);
-      writeRelationStore(context.appPaths, { version: 1, relations: nextRelations });
+    /** @param {{ relationId?: string; expectedUpdatedAt?: number }} args */
+    knowledge_graph_delete_relation({ relationId = '', expectedUpdatedAt } = {}) {
+      const result = deleteRelation(context.appPaths, relationId, {
+        db: getStoreDatabase(context),
+        expectedUpdatedAt,
+        throwIfNotFound: false,
+      });
       snapshotCache.invalidate();
-      return { deleted: nextRelations.length !== store.relations.length };
+      return { deleted: result.deleted };
     },
   };
 }

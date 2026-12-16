@@ -194,13 +194,27 @@ function buildPaperQuayServerConfig({
   };
 }
 
+/**
+ * @param {{
+ *   workspaceDir?: string,
+ *   envFree?: boolean,
+ *   bundleDir?: string,
+ *   bundleDirProvided?: boolean,
+ *   dataDir?: string | null,
+ *   serverConfig?: Record<string, unknown>,
+ *   now?: Date | number | string,
+ *   repoRoot?: string,
+ *   platform?: NodeJS.Platform,
+ *   env?: NodeJS.ProcessEnv,
+ * }} [options]
+ */
 function initPromaWorkspaceMcpConfig({
-  workspaceDir,
+  workspaceDir = '',
   envFree = false,
   bundleDir = '',
   bundleDirProvided = false,
   dataDir = undefined,
-  serverConfig,
+  serverConfig = undefined,
   now = new Date(),
   repoRoot = REPO_ROOT,
   platform = process.platform,

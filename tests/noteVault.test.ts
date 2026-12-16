@@ -1189,3 +1189,195 @@ test('A2: 阶段 1 扫描与阶段 2 导出均拒绝通过 junction/符号链接
     cleanupDir(outsideDir);
   }
 });
+
+test('N2: 缺失 .paperquay-vault.json 时旧 .md 文件不会静默覆盖更新的 SQLite 笔记，并发冲突转冲突副本', async () => {
+  const { dir, vaultDir, noteStore, vault, library } = setup();
+  try {
+    const note = noteStore.createNote({ title: '清单缺失保护', content: '版本 1' });
+    await vault.syncNow();
+
+    const filePath = path.join(vaultDir, '清单缺失保护.md');
+    const oldMarkdown = readFileSync(filePath, 'utf8');
+    // 推进 SQLite 笔记到更新内容，然后删除 manifest 并把旧 .md 的 mtime 设得早于 DB。
+    const updatedInDb = noteStore.updateNote({
+      id: note.id,
+      patch: {
+        content: '数据库最新内容',
+        contentText: '数据库最新内容',
+        contentJson: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: '数据库最新内容' }] }] },
+      },
+    });
+    rmSync(path.join(vaultDir, '.paperquay-vault.json'), { force: true });
+    writeFileSync(filePath, oldMarkdown.replace('版本 1', '旧文件遗留内容'), 'utf8');
+    const olderTime = new Date(Number(updatedInDb.updatedAt) - 60_000);
+    utimesSync(filePath, olderTime, olderTime);
+
+    const stats = await vault.syncNow();
+    assert.equal(stats.conflicts, 1);
+    assert.equal(stats.updated, 0);
+    assert.equal(noteStore.getNote({ id: note.id }).contentText, '数据库最新内容');
+    const conflictFiles = readdirSync(vaultDir).filter((name) => name.includes('--conflict-') && name.endsWith('.md'));
+    assert.equal(conflictFiles.length, 1);
+
+    // 并发 NOTE_CONFLICT 保护：模拟 updateNote 期间另一进程抢先写入导致 expectedUpdatedAt 失配。
+    const freshRaw = readFileSync(filePath, 'utf8');
+    writeFileSync(filePath, freshRaw.replace('数据库最新内容', 'Obsidian 新修改'), 'utf8');
+    const future = new Date(Date.now() + 60_000);
+    utimesSync(filePath, future, future);
+
+    const originalUpdate = noteStore.updateNote.bind(noteStore);
+    const conflictNoteStore = Object.assign(Object.create(noteStore), {
+      updateNote(args: any) {
+        assert.ok(args.expectedUpdatedAt, 'Vault updateNote 必须携带 expectedUpdatedAt 乐观锁');
+        const err: any = new Error('NOTE_CONFLICT');
+        err.code = 'NOTE_CONFLICT';
+        throw err;
+      },
+    });
+    const conflictVault = createNoteVault({
+      noteStore: conflictNoteStore,
+      store: { load: () => library, save: async () => undefined },
+    } as any);
+    const conflictStats = await conflictVault.syncNow();
+    assert.equal(conflictStats.conflicts, 1);
+    assert.equal(conflictStats.updated, 0);
+    assert.equal(noteStore.getNote({ id: note.id }).contentText, '数据库最新内容');
+    assert.equal(typeof originalUpdate, 'function');
+  } finally {
+    noteStore.close();
+    cleanupDir(dir);
+  }
+});
+
+test('N3: GFM 表格与 noteAnchorBlock 双向同步保真；Obsidian 删除锚点时拒绝覆盖 DB 并产出冲突副本', async () => {
+  const { dir, vaultDir, noteStore, vault } = setup();
+  try {
+    const anchor = {
+      id: 'anc-vault-1',
+      paperId: 'paper-1',
+      label: 'P5',
+      sourceTitle: 'Rotor Aero',
+      excerpt: 'Measured hover FM = 0.78',
+      source: 'blocks',
+      pageIndex: 4,
+      createdAt: 1,
+    };
+    const note = noteStore.createNote({
+      paperId: 'global-notes',
+      type: 'standalone',
+      title: '表格与锚点',
+      anchors: [anchor],
+      contentJson: {
+        type: 'doc',
+        content: [
+          {
+            type: 'table',
+            content: [
+              {
+                type: 'tableRow',
+                content: [
+                  { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: '指标' }] }] },
+                  { type: 'tableHeader', content: [{ type: 'paragraph', content: [{ type: 'text', text: '数值 | 备注' }] }] },
+                ],
+              },
+              {
+                type: 'tableRow',
+                content: [
+                  { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'FM' }] }] },
+                  { type: 'tableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: '0.78' }] }] },
+                ],
+              },
+            ],
+          },
+          {
+            type: 'noteAnchorBlock',
+            attrs: { anchorId: anchor.id, label: 'P5', sourceTitle: 'Rotor Aero', excerpt: anchor.excerpt },
+          },
+          { type: 'paragraph', content: [{ type: 'text', text: '初始分析' }] },
+        ],
+      },
+    });
+
+    await vault.syncNow();
+    const filePath = path.join(vaultDir, '表格与锚点.md');
+    const exported = readFileSync(filePath, 'utf8');
+    assert.match(exported, /\| 指标 \| 数值 \\\| 备注 \|/);
+    assert.match(exported, /\| --- \| --- \|/);
+    assert.match(exported, /\| FM \| 0\.78 \|/);
+    assert.match(exported, /> 📎 \[P5\]\(paperquay:\/\/anchor\/anc-vault-1\)/);
+
+    // 1. 保留表格与锚点，仅在 Obsidian 补充正文 → 完整导回且保持 table 与 noteAnchorBlock 结构。
+    writeFileSync(filePath, exported.replace('初始分析', '补充分析'), 'utf8');
+    const t1 = new Date(Date.now() + 60_000);
+    utimesSync(filePath, t1, t1);
+    const synced1 = await vault.syncNow();
+    assert.equal(synced1.updated, 1);
+    assert.equal(synced1.conflicts, 0);
+    const reloaded1 = noteStore.getNote({ id: note.id });
+    assert.deepEqual(
+      reloaded1.contentJson.content.map((node: any) => node.type),
+      ['table', 'noteAnchorBlock', 'paragraph'],
+    );
+    assert.equal(reloaded1.contentJson.content[1].attrs.anchorId, 'anc-vault-1');
+
+    // 2. 在 Obsidian 删除锚点块 → 拒绝覆盖 DB，生成带 missingAnchorIds 的冲突副本。
+    const exported2 = readFileSync(filePath, 'utf8');
+    const withoutAnchor = exported2.replace(/^> 📎 \[P5\]\(paperquay:\/\/anchor\/anc-vault-1\)\r?\n?/m, '');
+    writeFileSync(filePath, `${withoutAnchor}\n试图删掉锚点\n`, 'utf8');
+    const t2 = new Date(Date.now() + 120_000);
+    utimesSync(filePath, t2, t2);
+    const synced2 = await vault.syncNow();
+    assert.equal(synced2.updated, 0);
+    assert.equal(synced2.conflicts, 1);
+    const reloaded2 = noteStore.getNote({ id: note.id });
+    assert.equal(reloaded2.contentJson.content.some((node: any) => node.type === 'noteAnchorBlock'), true);
+    const conflictFile = readdirSync(vaultDir).find((name) => name.includes('--conflict-') && name.endsWith('.md'));
+    assert.ok(conflictFile);
+    const parsedConflict = decodeFrontmatter(readFileSync(path.join(vaultDir, conflictFile!), 'utf8'));
+    assert.deepEqual(parsedConflict.fields.missingAnchorIds, ['anc-vault-1']);
+  } finally {
+    noteStore.close();
+    cleanupDir(dir);
+  }
+});
+
+test('N4: 非法 pageKind 与 Stage 1 中途 cancelAutoSync 连续同步 3 次绝不重复建笔记', async () => {
+  const { dir, vaultDir, noteStore, vault } = setup();
+  try {
+    await vault.syncNow();
+    // 场景 A：3 个无 id 文件，其中第 2 个含非 PaperQuay 枚举的 pageKind: custom-obsidian。
+    writeFileSync(path.join(vaultDir, '笔记-A.md'), '内容 A\n', 'utf8');
+    writeFileSync(path.join(vaultDir, '笔记-B.md'), '---\npageKind: custom-obsidian\n---\n\n内容 B\n', 'utf8');
+    writeFileSync(path.join(vaultDir, '笔记-C.md'), '内容 C\n', 'utf8');
+
+    const r1 = await vault.syncNow();
+    const r2 = await vault.syncNow();
+    const r3 = await vault.syncNow();
+    assert.equal(r1.created, 3);
+    assert.equal(r2.created, 0);
+    assert.equal(r3.created, 0);
+    const afterA = noteStore.listAllNotes({ includeDeleted: false });
+    assert.equal(afterA.length, 3);
+    const noteB = afterA.find((item: any) => item.title === '笔记-B');
+    assert.ok(noteB);
+    assert.equal(noteB.pageKind, null, '外部非枚举 pageKind 应安全降级为 null');
+
+    // 场景 B：再放入 30 个无 id 文件，后台同步中途调用 cancelAutoSync()，再连续同步 2 次仍严格为 33 条（零重复）。
+    for (let i = 0; i < 30; i += 1) {
+      writeFileSync(path.join(vaultDir, `中断恢复-${String(i).padStart(2, '0')}.md`), `正文 ${i}\n`, 'utf8');
+    }
+    const pending = vault.syncNow({ background: true });
+    for (let tick = 0; tick < 3; tick += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    vault.cancelAutoSync();
+    await pending;
+
+    await vault.syncNow();
+    await vault.syncNow();
+    assert.equal(noteStore.listAllNotes({ includeDeleted: false }).length, 33);
+  } finally {
+    noteStore.close();
+    cleanupDir(dir);
+  }
+});

@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { getQaResearchSkill, parseQaResearchSkillCommand } from '../../../shared/qaResearchSkills.cjs';
 import { auditQaAssistantResponse, normalizeQaResearchCard } from '../readerQaEvidenceAudit';
 import { readLocalBinaryFile } from '../../../services/desktop';
-import { trimDocumentTextToTokenBudget } from '../readerRag';
+import { buildSynthesisSources, trimDocumentTextToTokenBudget } from '../readerRag';
 import { expandQuickTemplateCommand, resolveQaDirectives } from '../readerQaCommands';
 import { askDocumentOpenAICompatibleStream } from '../../../services/qa';
 import { rewriteQaQueryIfNeeded } from '../../../services/qaQueryRewrite';
@@ -13,10 +13,12 @@ import {
 } from '../../../services/localRag';
 import { buildMineruMarkdownDocument, extractPdfTextByPdfJs } from '../../../services/summarySource';
 import { buildAdaptiveRetrievalOptions } from '../adaptiveQaPayload';
+import { hasReaderQaTab, useReaderQaStore } from '../../../stores/useReaderQaStore';
 import type {
   DocumentChatAttachment,
   DocumentChatMessage,
   QaRetrievalMode,
+  RagRetrievalResult,
   ReaderQaScopeMode,
 } from '../../../types/reader';
 import { createQaSession } from '../documentReaderShared';
@@ -65,9 +67,9 @@ export function useQaStreaming(
     qaReasoningEffort, qaRetrievalMode, qaRunningSessionIds, qaScopeDocumentsRef,
     qaScopeMode, qaScopePaperIds, selectedExcerpt, selectedQaSessionId,
     setQaAttachments, setQaDraftsBySessionId, setQaError, setQaInput,
-    setQaRunningSessionIds, setQaSessions, setRetrievalCitations, setRetrievalMaxRounds,
+    setQaRunningSessionIds, setRetrievalCitations, setRetrievalMaxRounds,
     setRetrievalRound, setRetrievalSteps, setRetrievalTrace, setSelectedQaSessionId,
-    setStatusMessage, settings,
+    setStatusMessage, settings, tabId,
   } = state;
   const { blockReparse, loadCachedPdfDocumentText, summaryBlockInputs } = documentApi;
   const { loadMineruMarkdownForSummary } = summaryApi;
@@ -221,6 +223,7 @@ export function useQaStreaming(
               rewrittenQuery,
             }),
             citations: scoped.resolution.citations,
+            retrievals: scoped.resolution.retrievals,
           };
         }
 
@@ -261,6 +264,7 @@ export function useQaStreaming(
               rewrittenQuery,
             }),
             citations: ragResolution.citations,
+            retrievals: ragResolution.retrievals,
           };
         }
       }
@@ -275,6 +279,7 @@ export function useQaStreaming(
             ...(pdfText.truncated ? { budgetSkippedCount: 1 } : {}),
           },
           citations: [],
+          retrievals: [] as RagRetrievalResult[],
         };
       }
 
@@ -287,6 +292,7 @@ export function useQaStreaming(
           ...(mineruText.truncated ? { budgetSkippedCount: 1 } : {}),
         },
         citations: [],
+        retrievals: [] as RagRetrievalResult[],
       };
     },
     [
@@ -406,8 +412,9 @@ export function useQaStreaming(
       const requestGeneration = qaHistoryGenerationRef.current;
       const controller = new AbortController();
       qaAbortControllersRef.current.set(currentSession.id, controller);
+      const isTabAlive = () => hasReaderQaTab(tabId);
       const isRequestCurrent = () =>
-        !controller.signal.aborted &&
+        !controller.signal.aborted && isTabAlive() &&
         qaHistoryGenerationRef.current === requestGeneration &&
         qaHistoryReadyWorkspaceRef.current === currentDocument.workspaceId;
       let streamedAnswer = '';
@@ -451,10 +458,10 @@ export function useQaStreaming(
             ? { thinking: streamedThinking, thinkingDurationMs: durationMs }
             : undefined,
         );
-        upsertSessionInLocalState(committedSession);
+        if (isTabAlive()) upsertSessionInLocalState(committedSession);
         // 无论当前 Tab 是否激活（含后台 Tab），流式完成 commit 后立即落盘 SQLite，并更新轻态 localStorage 选中状态。
         persistSessionToSqlite(committedSession, { pruneRemovedMessages: true });
-        forceSaveCurrentPaperHistoryRef.current();
+        if (isTabAlive()) forceSaveCurrentPaperHistoryRef.current();
       };
 
       try {
@@ -499,15 +506,12 @@ export function useQaStreaming(
           controller.signal,
         );
         if (!isRequestCurrent()) {
-          // 不能静默丢弃：移除空占位并明确告知用户重新发送。
-          removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
-          if (!controller.signal.aborted) {
-            setQaError(
-              lRef.current(
-                '会话状态已切换，本次回答被丢弃，请重新发送问题。',
-                'The chat state changed, so this answer was discarded. Send the question again.',
-              ),
-            );
+          // 不能静默丢弃：仅对仍存活的标签页移除空占位并告知用户；已关标签页绝不复活僵尸分片。
+          if (isTabAlive()) {
+            removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
+            if (!controller.signal.aborted) {
+              setQaError(lRef.current('会话状态已切换，本次回答被丢弃，请重新发送问题。', 'The chat state changed, so this answer was discarded. Send the question again.'));
+            }
           }
           return;
         }
@@ -587,15 +591,25 @@ export function useQaStreaming(
           qaRequest.qaContext.retrievalState === 'retrieved' &&
           embeddingConfigured;
 
+        const synthesisMapReduce =
+          turnSkill?.id === 'mece-synthesis' &&
+          effectiveScope !== 'current' &&
+          (qaRequest.documentText?.length ?? 0) > 24_000;
+        const synthesisSources = synthesisMapReduce
+          ? buildSynthesisSources({
+              citations: qaRequest.citations,
+              retrievals: qaRequest.retrievals,
+              documentText: qaRequest.documentText,
+            })
+          : undefined;
+
         const answer = await askDocumentOpenAICompatibleStream(
           {
             researchSkillId: turnSkill?.id,
             customResearchSkills,
             question,
-            synthesisMapReduce: turnSkill?.id === 'mece-synthesis' &&
-              effectiveScope !== 'current' &&
-              (qaRequest.documentText?.length ?? 0) > 24_000,
-            synthesisSources: qaRequest.citations,
+            synthesisMapReduce,
+            ...(synthesisSources ? { synthesisSources } : {}),
             baseUrl: activeQaPreset.baseUrl,
             apiKey: activeQaPreset.apiKey.trim(),
             model: activeQaPreset.model,
@@ -674,21 +688,22 @@ export function useQaStreaming(
           sameGeneration: qaHistoryGenerationRef.current === requestGeneration,
           streamedAnswer,
         });
+        const updateExistingTab = useReaderQaStore.getState().updateExistingTabField;
         if (abortCleanup === 'commit-partial') {
           // Aborting after some tokens keeps them; only an empty answer is dropped.
           commitStreamedAnswer(streamedAnswer);
-        } else if (abortCleanup === 'remove-placeholder') {
+        } else if (abortCleanup === 'remove-placeholder' && isTabAlive()) {
           if (pendingSession.scopeType === 'global' || (pendingSession.workspaceId && pendingSession.workspaceId !== currentDocument.workspaceId)) {
             removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
           } else {
-            setQaSessions((current) => removeFailedQaAssistantPlaceholder(current, currentSession.id, nextAssistantMessage.id));
+            updateExistingTab(tabId, 'qaSessions', (current) => removeFailedQaAssistantPlaceholder(current, currentSession.id, nextAssistantMessage.id));
           }
         }
         if (qaAbortControllersRef.current.get(currentSession.id) === controller) {
           qaAbortControllersRef.current.delete(currentSession.id);
         }
         if (qaHistoryGenerationRef.current === requestGeneration) {
-          setQaRunningSessionIds((current) => current.filter((sessionId) => sessionId !== currentSession.id));
+          updateExistingTab(tabId, 'qaRunningSessionIds', (current) => current.filter((sessionId) => sessionId !== currentSession.id));
         }
       }
     },
@@ -700,9 +715,9 @@ export function useQaStreaming(
       qaHistoryReadyWorkspaceRef, qaRagEnabled, qaReasoningEffort, qaRetrievalMode,
       qaRunningSessionIds, qaScopeMode, qaScopePaperIds, removePlaceholderInLocalState,
       resolveQaRequest, selectedExcerpt, setQaAttachments, setQaDraftsBySessionId,
-      setQaError, setQaInput, setQaRunningSessionIds, setQaSessions, setRetrievalCitations,
+      setQaError, setQaInput, setQaRunningSessionIds, setRetrievalCitations,
       setRetrievalMaxRounds, setRetrievalRound, setRetrievalSteps, setRetrievalTrace,
-      setSelectedQaSessionId, setStatusMessage, settings, upsertSessionInLocalState,
+      setSelectedQaSessionId, setStatusMessage, settings, tabId, upsertSessionInLocalState,
     ],
   );
 

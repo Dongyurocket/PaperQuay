@@ -65,6 +65,11 @@ import {
   upsertBackgroundTask,
   type ProgressPublishGate,
 } from "../../services/backgroundTasks.ts";
+import {
+  cancelActiveDocumentTranslation,
+  registerActiveDocumentTranslation,
+  unregisterActiveDocumentTranslation,
+} from "./documentTranslationManager.ts";
 
 type LocaleTextFn = (zh: string, en: string) => string;
 
@@ -146,6 +151,7 @@ export function useDocumentTranslation({
   const translationProgressTotalRef = useRef(0);
   const translationPublishGateRef = useRef<ProgressPublishGate | null>(null);
   const translationTaskIdRef = useRef("");
+  const mountedRef = useRef(true);
   /** 当前内存译文对应的源文本指纹；与 blockTranslationsRef 同步更新。 */
   const translationSourceHashesRef = useRef<Record<string, string>>({});
 
@@ -304,13 +310,34 @@ export function useDocumentTranslation({
   }, [applyTranslationState, flatBlocks.length, reconcileWithCurrentSources, setStatusMessage, translating, lRef]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     translationProgressTotalRef.current = translationProgressTotal;
   }, [translationProgressTotal]);
 
   translationTaskIdRef.current = translationBackgroundTaskId(currentDocument.itemKey);
 
   const publishTranslationProgress = useCallback(
-    (completed: number, total: number, force = false) => {
+    (
+      completed: number,
+      total: number,
+      force = false,
+      options?: {
+        taskId?: string;
+        title?: string;
+        onCancel?: () => void;
+        signal?: AbortSignal;
+      },
+    ) => {
+      if (options?.signal?.aborted) {
+        return;
+      }
+
       const now = Date.now();
 
       if (
@@ -327,23 +354,30 @@ export function useDocumentTranslation({
 
       translationPublishGateRef.current = nextProgressPublishGate(completed, total, now);
       upsertBackgroundTask({
-        id: translationBackgroundTaskId(currentDocument.itemKey),
+        id: options?.taskId ?? translationBackgroundTaskId(currentDocument.itemKey),
         kind: "translate",
-        title: currentDocument.title.trim() || currentDocument.itemKey,
+        title: options?.title ?? (currentDocument.title.trim() || currentDocument.itemKey),
         completed,
         total,
+        ...(options?.onCancel ? { onCancel: options.onCancel } : {}),
       });
     },
     [currentDocument.itemKey, currentDocument.title],
   );
 
   const settleTranslationTask = useCallback(
-    (requestId: number, outcome: "success" | "error" | "dismiss", error?: string) => {
+    (
+      requestId: number,
+      outcome: "success" | "error" | "dismiss",
+      error?: string,
+      target?: { taskId?: string; title?: string },
+    ) => {
       if (documentTranslationRequestIdRef.current !== requestId) {
         return;
       }
 
-      const taskId = translationBackgroundTaskId(currentDocument.itemKey);
+      const taskId = target?.taskId ?? translationBackgroundTaskId(currentDocument.itemKey);
+      const title = target?.title ?? (currentDocument.title.trim() || currentDocument.itemKey);
 
       if (outcome === "success") {
         finishBackgroundTask(taskId);
@@ -357,7 +391,7 @@ export function useDocumentTranslation({
 
       failBackgroundTask(taskId, error || "翻译失败", {
         kind: "translate",
-        title: currentDocument.title.trim() || currentDocument.itemKey,
+        title,
       });
     },
     [currentDocument.itemKey, currentDocument.title],
@@ -631,15 +665,51 @@ export function useDocumentTranslation({
 
     const requestId = documentTranslationRequestIdRef.current + 1;
     const abortController = new AbortController();
+    const taskId = translationBackgroundTaskId(currentDocument.itemKey);
+    const taskTitle = currentDocument.title.trim() || currentDocument.itemKey;
+    const cancelTask = () => {
+      cancelActiveDocumentTranslation(taskId);
+    };
+    const taskProgressOptions = {
+      taskId,
+      title: taskTitle,
+      onCancel: cancelTask,
+      signal: abortController.signal,
+    };
 
     documentTranslationRequestIdRef.current = requestId;
     documentTranslationAbortControllerRef.current = abortController;
+    registerActiveDocumentTranslation({
+      taskId,
+      documentKey: currentDocument.itemKey,
+      controller: abortController,
+      onCancel: () => {
+        if (!mountedRef.current || documentTranslationRequestIdRef.current !== requestId) {
+          return;
+        }
+        setTranslationCancelling(true);
+        const translatedBlockCount = countTranslatedBlocks(blockTranslationsRef.current);
+        const totalBlockCount = translationProgressTotalRef.current || blocksToTranslate.length;
+        const message = lRef.current(
+          "正在取消全文翻译，当前批次结束后会停止，并保留已完成译文。",
+          "Cancelling full-document translation. It will stop after the current batch and keep completed translations.",
+        );
+        setStatusMessage(message);
+        updateLibraryOperation(
+          "translation",
+          "running",
+          message,
+          translatedBlockCount,
+          totalBlockCount,
+        );
+      },
+    });
 
     setTranslating(true);
     setTranslationCancelling(false);
     setTranslationProgressTotal(blocksToTranslate.length);
     translationPublishGateRef.current = null;
-    publishTranslationProgress(0, blocksToTranslate.length, true);
+    publishTranslationProgress(0, blocksToTranslate.length, true, taskProgressOptions);
     setError("");
     const translationStartMessage = lRef.current(
       `正在翻译 ${blocksToTranslate.length} 个结构块`,
@@ -668,6 +738,29 @@ export function useDocumentTranslation({
             console.warn('Failed to read translation cache before translation resume', cacheError);
             return null;
           });
+      if (documentTranslationRequestIdRef.current !== requestId) {
+        return;
+      }
+      if (abortController.signal.aborted) {
+        const currentTranslatedCount = countTranslatedBlocks(blockTranslationsRef.current);
+        const remainingCount = Math.max(0, blocksToTranslate.length - currentTranslatedCount);
+        const cancelledMessage = lRef.current(
+          `已取消全文翻译，已保留 ${currentTranslatedCount} 段译文，剩余 ${remainingCount} 段可再次点击翻译全文继续`,
+          `Full-document translation cancelled. Kept ${currentTranslatedCount} translated blocks; click Translate Document again to continue the remaining ${remainingCount}`,
+        );
+        if (mountedRef.current) {
+          setStatusMessage(cancelledMessage);
+          updateLibraryOperation(
+            "translation",
+            "success",
+            cancelledMessage,
+            currentTranslatedCount,
+            blocksToTranslate.length,
+          );
+        }
+        settleTranslationTask(requestId, "dismiss", undefined, { taskId, title: taskTitle });
+        return;
+      }
       // 旧缓存要与当前源文本逐块校验：修复过的块、或 blockId 已漂移的块
       // 不再参与续译，避免“看起来已翻译”把旧译文带回来。
       const cachedResumed = cachedTranslationResult
@@ -700,15 +793,17 @@ export function useDocumentTranslation({
       );
       const resumedCount = countTranslatedBlocks(resumedTranslations);
 
-      if (resumedCount > 0) {
-        applyTranslationState(resumedTranslations, resumedSourceHashes);
-        setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
-        setTranslationProgressCompleted(resumedCount);
-      } else {
-        setTranslationProgressCompleted(0);
+      if (mountedRef.current) {
+        if (resumedCount > 0) {
+          applyTranslationState(resumedTranslations, resumedSourceHashes);
+          setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
+          setTranslationProgressCompleted(resumedCount);
+        } else {
+          setTranslationProgressCompleted(0);
+        }
       }
 
-      publishTranslationProgress(resumedCount, blocksToTranslate.length, true);
+      publishTranslationProgress(resumedCount, blocksToTranslate.length, true, taskProgressOptions);
 
       const result = await translateBlocksBestEffort({
         apiKey: translationModelPreset.apiKey.trim(),
@@ -727,13 +822,15 @@ export function useDocumentTranslation({
             return;
           }
 
-          applyTranslationState(
-            progress.translations,
-            withCurrentSourceHashes(progress.translations, blocksToTranslateHashes),
-          );
-          setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
-          setTranslationProgressCompleted(progress.translatedCount);
-          publishTranslationProgress(progress.translatedCount, progress.totalBlocks);
+          if (mountedRef.current) {
+            applyTranslationState(
+              progress.translations,
+              withCurrentSourceHashes(progress.translations, blocksToTranslateHashes),
+            );
+            setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
+            setTranslationProgressCompleted(progress.translatedCount);
+          }
+          publishTranslationProgress(progress.translatedCount, progress.totalBlocks, false, taskProgressOptions);
 
           if (progress.translatedCount > 0) {
             try {
@@ -749,18 +846,20 @@ export function useDocumentTranslation({
             }
           }
 
-          const progressMessage = lRef.current(
-            `正在翻译 ${progress.translatedCount}/${progress.totalBlocks} 个块`,
-            `Translating ${progress.translatedCount}/${progress.totalBlocks} blocks`,
-          );
-          setStatusMessage(progressMessage);
-          updateLibraryOperation(
-            "translation",
-            "running",
-            progressMessage,
-            progress.translatedCount,
-            progress.totalBlocks,
-          );
+          if (mountedRef.current) {
+            const progressMessage = lRef.current(
+              `正在翻译 ${progress.translatedCount}/${progress.totalBlocks} 个块`,
+              `Translating ${progress.translatedCount}/${progress.totalBlocks} blocks`,
+            );
+            setStatusMessage(progressMessage);
+            updateLibraryOperation(
+              "translation",
+              "running",
+              progressMessage,
+              progress.translatedCount,
+              progress.totalBlocks,
+            );
+          }
         },
         maxOutputTokens: translationModelPreset.maxOutputTokens,
         reasoningEffort: getModelRuntimeConfig(settings, "translation")
@@ -787,9 +886,11 @@ export function useDocumentTranslation({
         blocksToTranslateHashes,
       );
 
-      applyTranslationState(nextTranslations, nextSourceHashes);
-      setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
-      setTranslationProgressCompleted(nextTranslatedCount);
+      if (mountedRef.current) {
+        applyTranslationState(nextTranslations, nextSourceHashes);
+        setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
+        setTranslationProgressCompleted(nextTranslatedCount);
+      }
 
       try {
         await saveTranslationCache(currentDocument, nextTranslations, nextSourceHashes);
@@ -814,19 +915,23 @@ export function useDocumentTranslation({
         );
 
         const finalCancelledMessage = `${cancelledMessage}${cacheStatusSuffix}`;
-        setStatusMessage(finalCancelledMessage);
-        updateLibraryOperation(
-          "translation",
-          cacheWriteError ? "error" : "success",
-          finalCancelledMessage,
-          nextTranslatedCount,
-          blocksToTranslate.length,
-        );
+        if (mountedRef.current) {
+          setStatusMessage(finalCancelledMessage);
+          updateLibraryOperation(
+            "translation",
+            cacheWriteError ? "error" : "success",
+            finalCancelledMessage,
+            nextTranslatedCount,
+            blocksToTranslate.length,
+          );
+          if (cacheWriteError) {
+            setError(translationCacheFailureMessage(cacheWriteError));
+          }
+        }
         if (cacheWriteError) {
-          setError(translationCacheFailureMessage(cacheWriteError));
-          settleTranslationTask(requestId, "error", finalCancelledMessage);
+          settleTranslationTask(requestId, "error", finalCancelledMessage, { taskId, title: taskTitle });
         } else {
-          settleTranslationTask(requestId, "dismiss");
+          settleTranslationTask(requestId, "dismiss", undefined, { taskId, title: taskTitle });
         }
         return;
       }
@@ -843,31 +948,33 @@ export function useDocumentTranslation({
               `Translation complete. Generated ${nextTranslatedCount} translated blocks`,
             );
       const finalFinishedMessage = `${finishedMessage}${cacheStatusSuffix}`;
-      setStatusMessage(finalFinishedMessage);
-      updateLibraryOperation(
-        "translation",
-        failedCount > 0 || cacheWriteError ? "error" : "success",
-        finalFinishedMessage,
-        nextTranslatedCount,
-        blocksToTranslate.length,
-      );
-
-      if (cacheWriteError) {
-        setError(translationCacheFailureMessage(cacheWriteError));
-      } else if (failedCount > 0) {
-        setError(
-          sanitizeTranslationErrorMessage(
-            result.failureMessages[0],
-            lRef.current,
-            "document",
-          ),
+      if (mountedRef.current) {
+        setStatusMessage(finalFinishedMessage);
+        updateLibraryOperation(
+          "translation",
+          failedCount > 0 || cacheWriteError ? "error" : "success",
+          finalFinishedMessage,
+          nextTranslatedCount,
+          blocksToTranslate.length,
         );
+
+        if (cacheWriteError) {
+          setError(translationCacheFailureMessage(cacheWriteError));
+        } else if (failedCount > 0) {
+          setError(
+            sanitizeTranslationErrorMessage(
+              result.failureMessages[0],
+              lRef.current,
+              "document",
+            ),
+          );
+        }
       }
 
       if (failedCount > 0 || cacheWriteError) {
-        settleTranslationTask(requestId, "error", finalFinishedMessage);
+        settleTranslationTask(requestId, "error", finalFinishedMessage, { taskId, title: taskTitle });
       } else {
-        settleTranslationTask(requestId, "success");
+        settleTranslationTask(requestId, "success", undefined, { taskId, title: taskTitle });
       }
     } catch (error) {
       if (documentTranslationRequestIdRef.current !== requestId) {
@@ -879,15 +986,20 @@ export function useDocumentTranslation({
         lRef.current,
         "document",
       );
-      setError(message);
-      setStatusMessage(message);
-      updateLibraryOperation("translation", "error", message, 100, 100);
-      settleTranslationTask(requestId, "error", message);
+      if (mountedRef.current) {
+        setError(message);
+        setStatusMessage(message);
+        updateLibraryOperation("translation", "error", message, 100, 100);
+      }
+      settleTranslationTask(requestId, "error", message, { taskId, title: taskTitle });
     } finally {
+      unregisterActiveDocumentTranslation(taskId, abortController);
       if (documentTranslationRequestIdRef.current === requestId) {
-        setTranslating(false);
-        setTranslationCancelling(false);
-        setTranslationProgressTotal(0);
+        if (mountedRef.current) {
+          setTranslating(false);
+          setTranslationCancelling(false);
+          setTranslationProgressTotal(0);
+        }
         if (documentTranslationAbortControllerRef.current === abortController) {
           documentTranslationAbortControllerRef.current = null;
         }
@@ -919,6 +1031,12 @@ export function useDocumentTranslation({
   ]);
 
   const handleCancelDocumentTranslation = useCallback(() => {
+    const taskId = translationTaskIdRef.current;
+
+    if (taskId && cancelActiveDocumentTranslation(taskId)) {
+      return;
+    }
+
     const abortController = documentTranslationAbortControllerRef.current;
 
     if (!abortController || abortController.signal.aborted) {
@@ -998,16 +1116,52 @@ export function useDocumentTranslation({
       const totalTargets = blocksToTranslate.length;
       const requestId = documentTranslationRequestIdRef.current + 1;
       const abortController = new AbortController();
+      const taskId = translationBackgroundTaskId(currentDocument.itemKey);
+      const taskTitle = currentDocument.title.trim() || currentDocument.itemKey;
+      const cancelTask = () => {
+        cancelActiveDocumentTranslation(taskId);
+      };
+      const taskProgressOptions = {
+        taskId,
+        title: taskTitle,
+        onCancel: cancelTask,
+        signal: abortController.signal,
+      };
 
       documentTranslationRequestIdRef.current = requestId;
       documentTranslationAbortControllerRef.current = abortController;
+      registerActiveDocumentTranslation({
+        taskId,
+        documentKey: currentDocument.itemKey,
+        controller: abortController,
+        onCancel: () => {
+          if (!mountedRef.current || documentTranslationRequestIdRef.current !== requestId) {
+            return;
+          }
+          setTranslationCancelling(true);
+          const translatedBlockCount = countTranslatedBlocks(blockTranslationsRef.current);
+          const totalBlockCount = translationProgressTotalRef.current || totalTargets;
+          const message = lRef.current(
+            "正在取消全文翻译，当前批次结束后会停止，并保留已完成译文。",
+            "Cancelling full-document translation. It will stop after the current batch and keep completed translations.",
+          );
+          setStatusMessage(message);
+          updateLibraryOperation(
+            "translation",
+            "running",
+            message,
+            translatedBlockCount,
+            totalBlockCount,
+          );
+        },
+      });
 
       setTranslating(true);
       setTranslationCancelling(false);
       setTranslationProgressCompleted(0);
       setTranslationProgressTotal(totalTargets);
       translationPublishGateRef.current = null;
-      publishTranslationProgress(0, totalTargets, true);
+      publishTranslationProgress(0, totalTargets, true, taskProgressOptions);
       setError("");
 
       const startMessage = singleBlockMode
@@ -1050,10 +1204,12 @@ export function useDocumentTranslation({
               mergeSourceHashes(translationSourceHashesRef.current, blockSourceHashes),
             );
 
-            applyTranslationState(mergedTranslations, mergedSourceHashes);
-            setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
-            setTranslationProgressCompleted(progress.translatedCount);
-            publishTranslationProgress(progress.translatedCount, progress.totalBlocks);
+            if (mountedRef.current) {
+              applyTranslationState(mergedTranslations, mergedSourceHashes);
+              setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
+              setTranslationProgressCompleted(progress.translatedCount);
+            }
+            publishTranslationProgress(progress.translatedCount, progress.totalBlocks, false, taskProgressOptions);
 
             if (progress.translatedCount > 0) {
               try {
@@ -1098,9 +1254,11 @@ export function useDocumentTranslation({
           mergeSourceHashes(translationSourceHashesRef.current, blockSourceHashes),
         );
 
-        applyTranslationState(nextTranslations, nextSourceHashes);
-        setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
-        setTranslationProgressCompleted(retranslatedCount);
+        if (mountedRef.current) {
+          applyTranslationState(nextTranslations, nextSourceHashes);
+          setBlockTranslationTargetLanguage(settings.translationTargetLanguage);
+          setTranslationProgressCompleted(retranslatedCount);
+        }
         try {
           await saveTranslationCache(currentDocument, nextTranslations, nextSourceHashes);
           cacheWriteError = null;
@@ -1127,19 +1285,23 @@ export function useDocumentTranslation({
                 `Batch retranslation cancelled (${retranslatedCount}/${totalTargets} completed).`,
               );
           const finalMessage = `${message}${cacheStatusSuffix}`;
-          setStatusMessage(finalMessage);
-          updateLibraryOperation(
-            "translation",
-            cacheWriteError ? "error" : "success",
-            finalMessage,
-            retranslatedCount,
-            totalTargets,
-          );
+          if (mountedRef.current) {
+            setStatusMessage(finalMessage);
+            updateLibraryOperation(
+              "translation",
+              cacheWriteError ? "error" : "success",
+              finalMessage,
+              retranslatedCount,
+              totalTargets,
+            );
+            if (cacheWriteError) {
+              setError(translationCacheFailureMessage(cacheWriteError));
+            }
+          }
           if (cacheWriteError) {
-            setError(translationCacheFailureMessage(cacheWriteError));
-            settleTranslationTask(requestId, "error", finalMessage);
+            settleTranslationTask(requestId, "error", finalMessage, { taskId, title: taskTitle });
           } else {
-            settleTranslationTask(requestId, "dismiss");
+            settleTranslationTask(requestId, "dismiss", undefined, { taskId, title: taskTitle });
           }
           return;
         }
@@ -1154,16 +1316,18 @@ export function useDocumentTranslation({
                 `${totalTargets} 个已修复结构块重译失败，请稍后手动重译。`,
                 `Failed to retranslate ${totalTargets} repaired blocks. Please retry manually later.`,
               );
-          setStatusMessage(message);
-          updateLibraryOperation("translation", "error", message, totalTargets, totalTargets);
-          setError(
-            sanitizeTranslationErrorMessage(
-              result.failureMessages[0],
-              lRef.current,
-              "document",
-            ),
-          );
-          settleTranslationTask(requestId, "error", message);
+          if (mountedRef.current) {
+            setStatusMessage(message);
+            updateLibraryOperation("translation", "error", message, totalTargets, totalTargets);
+            setError(
+              sanitizeTranslationErrorMessage(
+                result.failureMessages[0],
+                lRef.current,
+                "document",
+              ),
+            );
+          }
+          settleTranslationTask(requestId, "error", message, { taskId, title: taskTitle });
           return;
         }
 
@@ -1182,19 +1346,23 @@ export function useDocumentTranslation({
                 `Retranslated ${retranslatedCount} repaired structured blocks`,
               );
         const finalMessage = `${message}${cacheStatusSuffix}`;
-        setStatusMessage(finalMessage);
-        updateLibraryOperation(
-          "translation",
-          cacheWriteError ? "error" : "success",
-          finalMessage,
-          retranslatedCount,
-          totalTargets,
-        );
+        if (mountedRef.current) {
+          setStatusMessage(finalMessage);
+          updateLibraryOperation(
+            "translation",
+            cacheWriteError ? "error" : "success",
+            finalMessage,
+            retranslatedCount,
+            totalTargets,
+          );
+          if (cacheWriteError) {
+            setError(translationCacheFailureMessage(cacheWriteError));
+          }
+        }
         if (cacheWriteError) {
-          setError(translationCacheFailureMessage(cacheWriteError));
-          settleTranslationTask(requestId, "error", finalMessage);
+          settleTranslationTask(requestId, "error", finalMessage, { taskId, title: taskTitle });
         } else {
-          settleTranslationTask(requestId, "success");
+          settleTranslationTask(requestId, "success", undefined, { taskId, title: taskTitle });
         }
       } catch (error) {
         if (documentTranslationRequestIdRef.current !== requestId) {
@@ -1206,15 +1374,20 @@ export function useDocumentTranslation({
           lRef.current,
           "document",
         );
-        setError(message);
-        setStatusMessage(message);
-        updateLibraryOperation("translation", "error", message, totalTargets, totalTargets);
-        settleTranslationTask(requestId, "error", message);
+        if (mountedRef.current) {
+          setError(message);
+          setStatusMessage(message);
+          updateLibraryOperation("translation", "error", message, totalTargets, totalTargets);
+        }
+        settleTranslationTask(requestId, "error", message, { taskId, title: taskTitle });
       } finally {
+        unregisterActiveDocumentTranslation(taskId, abortController);
         if (documentTranslationRequestIdRef.current === requestId) {
-          setTranslating(false);
-          setTranslationCancelling(false);
-          setTranslationProgressTotal(0);
+          if (mountedRef.current) {
+            setTranslating(false);
+            setTranslationCancelling(false);
+            setTranslationProgressTotal(0);
+          }
           if (documentTranslationAbortControllerRef.current === abortController) {
             documentTranslationAbortControllerRef.current = null;
           }
@@ -1524,11 +1697,17 @@ export function useDocumentTranslation({
   );
 
   const resetDocumentTranslationState = useCallback(() => {
+    const activeTaskId = translationTaskIdRef.current;
+    documentTranslationRequestIdRef.current += 1;
+    if (activeTaskId) {
+      cancelActiveDocumentTranslation(activeTaskId);
+    }
     documentTranslationAbortControllerRef.current?.abort();
     documentTranslationAbortControllerRef.current = null;
-    documentTranslationRequestIdRef.current += 1;
     translationPublishGateRef.current = null;
-    removeBackgroundTask(translationTaskIdRef.current);
+    if (activeTaskId) {
+      removeBackgroundTask(activeTaskId);
+    }
     selectionRequestKeyRef.current = "";
     applyTranslationState({}, {});
     setBlockTranslationTargetLanguage("");

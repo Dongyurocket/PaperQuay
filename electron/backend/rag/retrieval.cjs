@@ -1,4 +1,5 @@
 const { cleanString, toError } = require('../utils.cjs');
+const { comparablePath } = require('../../shared/pathUtils.cjs');
 const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const {
   buildFtsMatchQuery,
@@ -47,17 +48,39 @@ const BRIDGE_MIN_RANK_WEIGHT = 0.25;
 const DOCUMENT_GEOMETRY_VERSION = 'abtt-adaptive-mutual-knn-v2';
 const documentGeometryCache = new Map();
 const MAX_DOCUMENT_GEOMETRY_CACHE = 6;
+const mutualKnnEdgeCache = new Map();
+const MAX_MUTUAL_KNN_EDGE_CACHE = 6;
 const dbCacheIds = new WeakMap();
 let nextDbCacheId = 1;
+const geometryCacheStats = {
+  hits: 0,
+  misses: 0,
+  edgeHits: 0,
+  edgeMisses: 0,
+};
+
+function getDocumentGeometryCacheStats() {
+  return {
+    hits: geometryCacheStats.hits,
+    misses: geometryCacheStats.misses,
+    size: documentGeometryCache.size,
+    edgeHits: geometryCacheStats.edgeHits,
+    edgeMisses: geometryCacheStats.edgeMisses,
+    edgeCacheSize: mutualKnnEdgeCache.size,
+  };
+}
+
+function resetDocumentGeometryCache() {
+  documentGeometryCache.clear();
+  mutualKnnEdgeCache.clear();
+  geometryCacheStats.hits = 0;
+  geometryCacheStats.misses = 0;
+  geometryCacheStats.edgeHits = 0;
+  geometryCacheStats.edgeMisses = 0;
+}
 
 function resolveDbCacheId(db) {
   if (!db || typeof db !== 'object') return 'db:none';
-  let id = dbCacheIds.get(db);
-  if (!id) {
-    id = nextDbCacheId;
-    nextDbCacheId += 1;
-    dbCacheIds.set(db, id);
-  }
   let location = '';
   try {
     if (typeof db.location === 'function') {
@@ -66,7 +89,16 @@ function resolveDbCacheId(db) {
   } catch {
     location = '';
   }
-  return location ? `db:${id}:${location}` : `db:${id}`;
+  if (location && location !== ':memory:') {
+    return `file:${comparablePath(location)}`;
+  }
+  let id = dbCacheIds.get(db);
+  if (!id) {
+    id = nextDbCacheId;
+    nextDbCacheId += 1;
+    dbCacheIds.set(db, id);
+  }
+  return `mem:${id}`;
 }
 
 function computeDocumentSetFingerprint(documents) {
@@ -116,9 +148,32 @@ function normalizeVector(vector) {
   return normalized;
 }
 
+/** Exact left-to-right IEEE-754 dot product kept as a small monomorphic helper for V8 TurboFan. */
+function dotProductSequential(left, right) {
+  const length = left.length < right.length ? left.length : right.length;
+  let sum = 0;
+  for (let axis = 0; axis < length; axis += 1) {
+    sum += left[axis] * right[axis];
+  }
+  return sum;
+}
+
 function dotProduct(left, right) {
-  let dot = 0;
-  for (let index = 0; index < left.length; index += 1) {
+  const len = left.length;
+  let sum0 = 0;
+  let sum1 = 0;
+  let sum2 = 0;
+  let sum3 = 0;
+  let index = 0;
+  const limit = len - 3;
+  for (; index < limit; index += 4) {
+    sum0 += left[index] * right[index];
+    sum1 += left[index + 1] * right[index + 1];
+    sum2 += left[index + 2] * right[index + 2];
+    sum3 += left[index + 3] * right[index + 3];
+  }
+  let dot = sum0 + sum1 + sum2 + sum3;
+  for (; index < len; index += 1) {
     dot += left[index] * right[index];
   }
   return dot;
@@ -422,7 +477,11 @@ function buildDocumentGeometry(db, request = {}) {
   ].join('\u0000');
 
   const cached = documentGeometryCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    geometryCacheStats.hits += 1;
+    return cached;
+  }
+  geometryCacheStats.misses += 1;
 
   const normalized = source.documents.map((document) => normalizeVector(document.vector));
   const validCount = normalized.reduce((sum, vector) => sum + (vector ? 1 : 0), 0);
@@ -527,6 +586,7 @@ function buildDocumentGeometry(db, request = {}) {
     documents,
     effectiveComponents,
     geometryVersion: DOCUMENT_GEOMETRY_VERSION,
+    cacheKey,
   };
   documentGeometryCache.set(cacheKey, result);
   if (documentGeometryCache.size > MAX_DOCUMENT_GEOMETRY_CACHE) {
@@ -560,7 +620,13 @@ function unionFind(size) {
  * - 断开的连通分量通过最大跨越相似对（Prim 树桥接）连通，并赋予 isBridge: true 与保底权重。
  */
 function listMutualKnnEdges(geometry, request = {}) {
-  const documents = geometry.documents;
+  const candidateLimit = Math.min(
+    MAX_SIMILARITY_CANDIDATES,
+    Math.max(2, normalizeNonNegativeInteger(request.maxCandidates, DEFAULT_MAX_SIMILARITY_CANDIDATES)),
+  );
+  const documents = geometry.documents.length > candidateLimit
+    ? geometry.documents.slice(0, candidateLimit)
+    : geometry.documents;
   const size = documents.length;
   if (size < 2) return [];
 
@@ -572,25 +638,90 @@ function listMutualKnnEdges(geometry, request = {}) {
   const minSimilarity = Number.isFinite(Number(rawThreshold))
     ? Math.max(-1, Math.min(1, Number(rawThreshold)))
     : DEFAULT_MUTUAL_MIN_SIMILARITY;
+  const bridgeEnabled = request.bridge !== false;
+  const explicitLimit = Number.isFinite(Number(request.limit))
+    ? Math.max(0, Math.min(MAX_MUTUAL_EDGE_LIMIT, Math.trunc(Number(request.limit))))
+    : MAX_MUTUAL_EDGE_LIMIT;
 
-  const neighbors = Array.from({ length: size }, (_, index) => {
-    const scored = [];
-    for (let other = 0; other < size; other += 1) {
-      if (other === index) continue;
-      scored.push({
-        index: other,
-        similarity: dotProduct(documents[index].vector, documents[other].vector),
-      });
+  const edgeCacheKey = geometry.cacheKey
+    ? `${geometry.cacheKey}\u0000${candidateLimit}\u0000${k}\u0000${minSimilarity}\u0000${bridgeEnabled ? 1 : 0}`
+    : '';
+  if (edgeCacheKey) {
+    const cachedEdges = mutualKnnEdgeCache.get(edgeCacheKey);
+    if (cachedEdges) {
+      geometryCacheStats.edgeHits += 1;
+      return cachedEdges.slice(0, explicitLimit);
     }
-    scored.sort((left, right) => right.similarity - left.similarity || left.index - right.index);
-    return scored.slice(0, k).filter((entry) => entry.similarity >= minSimilarity);
-  });
+    geometryCacheStats.edgeMisses += 1;
+  }
 
-  const neighborRankByNode = neighbors.map((entries) => {
+  // 上三角对称点积 + 每节点定长 typed-array top-k 有序槽，避免 O(N^2) 临时对象分配与重复点积。
+  const topSims = new Float64Array(size * k);
+  const topIndices = new Int32Array(size * k);
+  const counts = new Int32Array(size);
+  const worstSims = new Float64Array(size);
+  const worstIndices = new Int32Array(size);
+  topSims.fill(-Infinity);
+  topIndices.fill(-1);
+  worstSims.fill(-Infinity);
+  worstIndices.fill(-1);
+
+  const insertNeighbor = (node, other, sim) => {
+    const count = counts[node];
+    if (count === k) {
+      const wSim = worstSims[node];
+      if (sim < wSim || (sim === wSim && other > worstIndices[node])) {
+        return;
+      }
+    }
+    const base = node * k;
+    let pos = count < k ? count : k - 1;
+    while (pos > 0) {
+      const prevSim = topSims[base + pos - 1];
+      const prevIdx = topIndices[base + pos - 1];
+      if (prevSim > sim || (prevSim === sim && prevIdx < other)) {
+        break;
+      }
+      topSims[base + pos] = prevSim;
+      topIndices[base + pos] = prevIdx;
+      pos -= 1;
+    }
+    topSims[base + pos] = sim;
+    topIndices[base + pos] = other;
+    const nextCount = count < k ? count + 1 : k;
+    counts[node] = nextCount;
+    if (nextCount === k) {
+      worstSims[node] = topSims[base + k - 1];
+      worstIndices[node] = topIndices[base + k - 1];
+    }
+  };
+
+  const vectors = documents.map((doc) => doc.vector);
+  // 桥接开启且规模适中（<=1500）时复用紧凑上三角矩阵（N=1000 约 4MB），
+  // 避免存在大量孤立分量时 Prim 桥接把全矩阵点积再算一遍。
+  const simMatrix = bridgeEnabled && size <= 1500
+    ? new Float64Array((size * (size - 1)) / 2)
+    : null;
+  const pairOffset = (left, right) => (left * (2 * size - left - 1)) / 2 + (right - left - 1);
+  for (let i = 0; i < size; i += 1) {
+    const leftVec = vectors[i];
+    const rowBase = simMatrix ? (i * (2 * size - i - 1)) / 2 - i - 1 : 0;
+    for (let j = i + 1; j < size; j += 1) {
+      const sim = dotProduct(leftVec, vectors[j]);
+      if (simMatrix) simMatrix[rowBase + j] = sim;
+      if (sim < minSimilarity) continue;
+      insertNeighbor(i, j, sim);
+      insertNeighbor(j, i, sim);
+    }
+  }
+
+  const neighborRankByNode = Array.from({ length: size }, (_, node) => {
     const rankMap = new Map();
-    entries.forEach((entry, rank) => {
-      rankMap.set(entry.index, { rank, similarity: entry.similarity });
-    });
+    const base = node * k;
+    const count = counts[node];
+    for (let rank = 0; rank < count; rank += 1) {
+      rankMap.set(topIndices[base + rank], { rank, similarity: topSims[base + rank] });
+    }
     return rankMap;
   });
 
@@ -652,10 +783,11 @@ function listMutualKnnEdges(geometry, request = {}) {
       const computeBestFromSet = (sourceNodes, targetComp) => {
         let best = bestByComponent.get(targetComp.id) ?? null;
         for (const u of sourceNodes) {
+          const uVec = simMatrix ? null : vectors[u];
           for (const v of targetComp.nodes) {
-            const sim = dotProduct(documents[u].vector, documents[v].vector);
-            const left = Math.min(u, v);
-            const right = Math.max(u, v);
+            const left = u < v ? u : v;
+            const right = u < v ? v : u;
+            const sim = simMatrix ? simMatrix[pairOffset(left, right)] : dotProduct(uVec, vectors[v]);
             if (
               !best
               || sim > best.similarity + 1e-12
@@ -721,9 +853,12 @@ function listMutualKnnEdges(geometry, request = {}) {
     .sort((left, right) => right.similarity - left.similarity
       || left.sourceDocumentKey.localeCompare(right.sourceDocumentKey)
       || left.targetDocumentKey.localeCompare(right.targetDocumentKey));
-  const explicitLimit = Number.isFinite(Number(request.limit))
-    ? Math.max(0, Math.min(MAX_MUTUAL_EDGE_LIMIT, Math.trunc(Number(request.limit))))
-    : MAX_MUTUAL_EDGE_LIMIT;
+  if (edgeCacheKey) {
+    mutualKnnEdgeCache.set(edgeCacheKey, values);
+    if (mutualKnnEdgeCache.size > MAX_MUTUAL_KNN_EDGE_CACHE) {
+      mutualKnnEdgeCache.delete(mutualKnnEdgeCache.keys().next().value);
+    }
+  }
   return values.slice(0, explicitLimit);
 }
 
@@ -744,24 +879,31 @@ function listGlobalTopEdges(geometry, request = {}) {
 
   const candidates = (geometry.documents.length > candidateLimit
     ? geometry.documents.slice(0, candidateLimit)
-    : geometry.documents)
-    .map((document) => ({ ...document, norm: vectorNorm(document.vector) }));
+    : geometry.documents);
+  const candidateCount = candidates.length;
+  const vectors = new Array(candidateCount);
+  const norms = new Float64Array(candidateCount);
+  for (let index = 0; index < candidateCount; index += 1) {
+    vectors[index] = candidates[index].vector;
+    norms[index] = vectorNorm(vectors[index]);
+  }
   const collector = createTopEdgeCollector(limit);
 
-  for (let leftIndex = 0; leftIndex < candidates.length; leftIndex += 1) {
-    const left = candidates[leftIndex];
-    const leftNorm = left.norm;
+  for (let leftIndex = 0; leftIndex < candidateCount; leftIndex += 1) {
+    const leftNorm = norms[leftIndex];
     if (leftNorm === 0 && minSimilarity > 0) continue;
+    const left = candidates[leftIndex];
+    const leftVector = vectors[leftIndex];
 
-    for (let rightIndex = leftIndex + 1; rightIndex < candidates.length; rightIndex += 1) {
-      const right = candidates[rightIndex];
-      const rightNorm = right.norm;
+    for (let rightIndex = leftIndex + 1; rightIndex < candidateCount; rightIndex += 1) {
+      const rightNorm = norms[rightIndex];
       let similarity = 0;
       if (leftNorm !== 0 && rightNorm !== 0) {
-        similarity = dotProduct(left.vector, right.vector) / (leftNorm * rightNorm);
+        similarity = dotProductSequential(leftVector, vectors[rightIndex]) / (leftNorm * rightNorm);
       }
       if (similarity < minSimilarity) continue;
 
+      const right = candidates[rightIndex];
       collector.push({
         sourceDocumentKey: left.documentKey,
         targetDocumentKey: right.documentKey,
@@ -938,19 +1080,95 @@ function expandExcludedDocumentKeys(values) {
   return out;
 }
 
+function isDocumentKeyExcluded(key, excludedDocumentKeys) {
+  if (!key || !excludedDocumentKeys || excludedDocumentKeys.size === 0) {
+    return false;
+  }
+  return (
+    excludedDocumentKeys.has(key) ||
+    paperIdCandidates(key).some((candidate) => excludedDocumentKeys.has(candidate))
+  );
+}
+
+/**
+ * 统一解析检索作用域：
+ * - 区分显式传入 `documentKeys` 数组（包括空数组 `[]`）与未传入（`null`）；
+ * - 同时提供 `documentKey` 与 `documentKeys` 时求交集 `documentKey ∩ suppliedKeys`；
+ * - 对非 note 来源剔除 `excludedDocumentKeys`，空交集直接短路返回，防止静默退化为全库检索。
+ */
+function resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType = null) {
+  const rawDocKey = cleanString(request?.documentKey) || null;
+  const hasDocumentKeysArray = Array.isArray(request?.documentKeys);
+  const suppliedKeys = hasDocumentKeysArray
+    ? [...new Set(request.documentKeys.map(cleanString).filter(Boolean))]
+    : null;
+  const hasExplicitScope = Boolean(rawDocKey) || hasDocumentKeysArray;
+
+  if (!hasExplicitScope) {
+    return {
+      hasExplicitScope: false,
+      isEmpty: false,
+      documentKey: null,
+      documentKeys: null,
+      coverageKeys: null,
+    };
+  }
+
+  /** @type {string[]} */
+  const scopedBeforeExclusion = rawDocKey && suppliedKeys
+    ? (suppliedKeys.includes(rawDocKey) ? [rawDocKey] : [])
+    : (suppliedKeys ?? (rawDocKey ? [rawDocKey] : []));
+  const applyExclusions = sourceType !== 'note';
+  const allowedKeys = applyExclusions
+    ? scopedBeforeExclusion.filter((key) => !isDocumentKeyExcluded(key, excludedDocumentKeys))
+    : scopedBeforeExclusion;
+
+  if (allowedKeys.length === 0) {
+    return {
+      hasExplicitScope: true,
+      isEmpty: true,
+      documentKey: null,
+      documentKeys: [],
+      coverageKeys: scopedBeforeExclusion,
+    };
+  }
+
+  return {
+    hasExplicitScope: true,
+    isEmpty: false,
+    documentKey: rawDocKey ? allowedKeys[0] : null,
+    documentKeys: allowedKeys,
+    coverageKeys: scopedBeforeExclusion,
+  };
+}
+
+function emptyScopedRetrievalResult(request, scope, sourceType) {
+  if (request?.includeDiagnostics !== true) {
+    return [];
+  }
+  const indexCoverage = request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note'
+    ? {
+      total: scope.coverageKeys.length,
+      excluded: scope.coverageKeys.length - scope.documentKeys.length,
+      ready: 0,
+      unavailable: 0,
+    }
+    : undefined;
+  return {
+    results: [],
+    ftsStatus: 'not-queried',
+    ftsHitCount: 0,
+    ...(indexCoverage ? { indexCoverage } : {}),
+  };
+}
+
 function retrieveKeywordChunks(db, request, ftsAvailable) {
-  const documentKey = cleanString(request?.documentKey) || null;
-  const suppliedKeys = Array.isArray(request?.documentKeys) ? request.documentKeys.map(cleanString).filter(Boolean) : null;
   const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
   const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
   const topK = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)));
-  const empty = () => request?.includeDiagnostics === true
-    ? { results: [], ftsStatus: 'not-queried', ftsHitCount: 0 } : [];
-  // The shared single-document FTS path returns before applying exclusions.
-  // Enforce the intersection here, including an explicitly empty whitelist.
-  if (documentKey && (excludedDocumentKeys.has(documentKey) || (suppliedKeys && !suppliedKeys.includes(documentKey)))) return empty();
-  const documentKeys = suppliedKeys?.filter((key) => !excludedDocumentKeys.has(key)) ?? (documentKey ? [documentKey] : null);
-  if (documentKeys && !documentKeys.length) return empty();
+  const scope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
+  if (scope.isEmpty) return emptyScopedRetrievalResult(request, scope, sourceType);
+  const { documentKey, documentKeys } = scope;
   const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
   const fts = searchFts(db, {
     documentKey, documentKeys, sourceType, queryText,
@@ -990,9 +1208,9 @@ function retrieveKeywordChunks(db, request, ftsAvailable) {
   }
   if (request?.includeDiagnostics === true) {
     let indexCoverage;
-    if (request?.includeIndexCoverage === true && documentKeys) {
-      const keys = [...new Set(suppliedKeys ?? documentKeys)];
-      const eligible = keys.filter((key) => !excludedDocumentKeys.has(key));
+    if (request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note') {
+      const keys = scope.coverageKeys;
+      const eligible = scope.documentKeys ?? [];
       const conditions = ["status = 'ready'", "source_type IN ('mineru-markdown', 'pdf-text')",
         'document_key IN (SELECT value FROM json_each(?))'];
       const args = [JSON.stringify(eligible)];
@@ -1050,16 +1268,13 @@ function readDocumentPages(db, request) {
 
 function retrieveDocumentChunks(db, request, ftsAvailable) {
   if (request?.mode === 'keyword') return retrieveKeywordChunks(db, request, ftsAvailable);
-  const rawDocKey = cleanString(request?.documentKey);
-  const rawDocKeys = Array.isArray(request?.documentKeys)
-    ? request.documentKeys.map(cleanString).filter(Boolean)
-    : [];
-  const documentKey = rawDocKey || null;
-  const documentKeys = rawDocKeys.length > 0 ? rawDocKeys : (documentKey ? [documentKey] : null);
   const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
   const modelKey = cleanString(request?.embeddingModelKey) || null;
   const sourceSignature = cleanString(request?.sourceSignature) || null;
   const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  const scope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
+  if (scope.isEmpty) return emptyScopedRetrievalResult(request, scope, sourceType);
+  const { documentKey, documentKeys } = scope;
   const topK = Math.min(
     MAX_RAG_RETRIEVAL_TOP_K,
     Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)),
@@ -1119,11 +1334,9 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
   });
   if (request?.includeDiagnostics === true) {
     let indexCoverage;
-    if (request?.includeIndexCoverage === true && documentKeys && sourceType !== 'note') {
-      const keys = [...new Set(documentKeys)];
-      const eligible = keys.filter(
-        (key) => !excludedDocumentKeys.has(key) && !paperIdCandidates(key).some((candidate) => excludedDocumentKeys.has(candidate)),
-      );
+    if (request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note') {
+      const keys = scope.coverageKeys;
+      const eligible = scope.documentKeys ?? [];
       const clauses = ["status = 'ready'", 'embedding_dimension = ?', "source_type IN ('mineru-markdown', 'pdf-text')", 'document_key IN (SELECT value FROM json_each(?))'];
       const args = [dimension, JSON.stringify(eligible)];
       if (sourceType) {
@@ -1322,12 +1535,19 @@ function listDocumentSimilarities(db, request = {}) {
     return source.documents.length < 2 ? [] : listGlobalTopEdges(source, request);
   }
 
-  const geometry = buildDocumentGeometry(db, request);
+  const candidateLimit = Math.min(
+    MAX_SIMILARITY_CANDIDATES,
+    Math.max(2, normalizeNonNegativeInteger(request.maxCandidates, DEFAULT_MAX_SIMILARITY_CANDIDATES)),
+  );
+  const geometry = buildDocumentGeometry(db, {
+    ...request,
+    maxCandidates: candidateLimit,
+  });
   if (geometry.documents.length < 2) {
     return [];
   }
 
-  return listMutualKnnEdges(geometry, request);
+  return listMutualKnnEdges(geometry, { ...request, maxCandidates: candidateLimit });
 }
 
 function retrieveNoteVectors(db, request) {
@@ -1345,10 +1565,14 @@ module.exports = {
   VECTOR_NORM_EPSILON,
   buildDocumentGeometry,
   getChunkContext,
+  getDocumentGeometryCacheStats,
   readDocumentPages,
   listDocumentSimilarities,
+  listMutualKnnEdges,
   normalizeVector,
+  resetDocumentGeometryCache,
   resolveAdaptiveGeometryComponents,
+  resolveScopedDocumentKeys,
   retrieveDocumentChunks,
   retrieveKeywordChunks,
   retrieveNoteVectors,

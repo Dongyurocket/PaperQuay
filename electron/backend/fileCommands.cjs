@@ -408,15 +408,17 @@ function createFileCommands(context) {
       await shell.openExternal(trimmed);
     },
 
-    async select_directory({ title }, event) {
+    /** @param {{ title?: string; approveRead?: boolean; approveWrite?: boolean } | undefined} args @param {any} event */
+    async select_directory(args, event) {
+      const { title = '', approveRead = true, approveWrite = true } = args ?? {};
       const win = BrowserWindow.fromWebContents(event.sender);
       const result = await dialog.showOpenDialog(win, { title, properties: ['openDirectory'] });
       if (result.canceled || !result.filePaths[0]) return null;
       const selected = result.filePaths[0];
       // 目录选择通常用于缓存、导出或备份目标：读写都由这次用户选择授权。
       // 只授权目录自身，不扩散到父目录；目录本身已覆盖全部子路径。
-      pathPolicy.approveReadDirectory(selected);
-      pathPolicy.approveWritePath(selected);
+      if (approveRead) pathPolicy.approveReadDirectory(selected);
+      if (approveWrite) pathPolicy.approveWritePath(selected);
       return selected;
     },
 

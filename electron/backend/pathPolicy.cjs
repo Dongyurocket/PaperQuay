@@ -96,6 +96,10 @@ function createPathPolicy({
   // 通过文件对话框打开过的目录：允许把批注版 `.pdf` 写回同目录。
   // 只放开 .pdf，不放开任意扩展名，避免变成通用写权限。
   const approvedSiblingPdfWriteDirs = new Set();
+  const approvedReadFiles = new Set();
+  const approvedReadFileComparable = new Set();
+  const approvedZoteroDirs = new Set();
+  const approvedZoteroDirComparable = new Set();
   // 对话框授权必须跨重启保留，否则自定义 MinerU/译版目录每次启动都要重选。
   // 它由主进程独占写入；渲染层即使能写 dataDir 也不能改写它（见 isWriteAllowed）。
   const approvalsFilePath = path.join(appPaths.dataDir, '.paperquay-approved-roots.json');
@@ -109,6 +113,20 @@ function createPathPolicy({
       }
       for (const entry of Array.isArray(raw?.writeRoots) ? raw.writeRoots : []) {
         if (typeof entry === 'string' && entry) approvedWritePaths.add(entry);
+      }
+      for (const entry of Array.isArray(raw?.readFiles) ? raw.readFiles : []) {
+        if (typeof entry === 'string' && entry && !isUncPath(entry) && !hasUnsafePathSyntax(entry)) {
+          const canonical = canonicalizeExistingAncestor(path.resolve(entry));
+          approvedReadFiles.add(canonical);
+          approvedReadFileComparable.add(comparablePath(canonical));
+        }
+      }
+      for (const entry of Array.isArray(raw?.zoteroDirs) ? raw.zoteroDirs : []) {
+        if (typeof entry === 'string' && entry && !isUncPath(entry) && !hasUnsafePathSyntax(entry)) {
+          const canonical = canonicalizeExistingAncestor(path.resolve(entry));
+          approvedZoteroDirs.add(canonical);
+          approvedZoteroDirComparable.add(comparablePath(canonical));
+        }
       }
     } catch {
       // 首次运行或文件损坏：从空授权开始。
@@ -125,6 +143,8 @@ function createPathPolicy({
           version: 1,
           readRoots: [...approvedReadPaths].slice(-200),
           writeRoots: [...approvedWritePaths].slice(-200),
+          readFiles: [...approvedReadFiles].slice(-500),
+          zoteroDirs: [...approvedZoteroDirs].slice(-50),
         }),
         'utf8',
       );
@@ -137,6 +157,7 @@ function createPathPolicy({
   const PROTECTED_SQLITE_PATTERN = /\.sqlite(?:-(?:wal|shm|journal))?$/i;
   const PROTECTED_EXACT_NAMES = new Set([
     'paperquay.config.json',
+    'paperquay-secrets.key',
     '.retainpdf-jobs.json',
     'paperquay-library.json',
   ]);
@@ -160,6 +181,10 @@ function createPathPolicy({
     const dataDir = cleanString(appPaths.dataDir);
     if (dataDir) {
       const canonicalDataDir = canonicalizeExistingAncestor(dataDir);
+      const secretsKeyFile = path.join(path.dirname(canonicalDataDir), 'PaperQuay-secrets.key');
+      if (comparable === comparablePath(canonicalizeExistingAncestor(secretsKeyFile))) {
+        return true;
+      }
       const settingsDir = path.join(canonicalDataDir, '.settings');
       if (isWithinRoot(canonical, settingsDir)) {
         return true;
@@ -275,6 +300,7 @@ function createPathPolicy({
   function isReadAllowed(filePath) {
     const absolute = resolveForCheck(filePath);
     if (!absolute || isProtectedMainFile(absolute)) return false;
+    if (approvedReadFileComparable.has(comparablePath(absolute))) return true;
     if (readRoots().some((root) => isWithinRoot(absolute, root))) return true;
     // 附件本身、以及附件所在目录下的派生文件（MinerU JSON、批注版 PDF）。
     if (isKnownAttachmentLocation(absolute)) return true;
@@ -455,6 +481,79 @@ function createPathPolicy({
     if (changed) persistApprovals();
   }
 
+  /**
+   * 仅登记已存在的常规单文件只读权限（如 Zotero 列表返回的 PDF），
+   * 不放行父目录，也不开放同目录 `.pdf` 写权限，防止同级目录泄露或覆写。
+   * @param {string[]} filePaths
+   * @param {{ allowedExtensions?: Iterable<string> }} [options]
+   */
+  function approveReadFilesOnly(filePaths, { allowedExtensions } = {}) {
+    const normalizedExtensions = allowedExtensions
+      ? new Set(
+        [...allowedExtensions]
+          .map((ext) => cleanString(ext).toLowerCase())
+          .filter(Boolean)
+          .map((ext) => (ext.startsWith('.') ? ext : `.${ext}`)),
+      )
+      : null;
+    let changed = false;
+
+    for (const filePath of Array.isArray(filePaths) ? filePaths : []) {
+      const raw = cleanString(filePath);
+      if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) continue;
+      const resolved = path.resolve(raw);
+      if (isProtectedMainFile(resolved)) continue;
+      const real = safeRealpathSync(resolved);
+      if (!real || isProtectedMainFile(real)) continue;
+
+      let stat;
+      try {
+        stat = fs.statSync(real);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile()) continue;
+
+      if (normalizedExtensions && normalizedExtensions.size > 0) {
+        const resolvedExt = path.extname(resolved).toLowerCase();
+        const realExt = path.extname(real).toLowerCase();
+        if (!normalizedExtensions.has(resolvedExt) || !normalizedExtensions.has(realExt)) {
+          continue;
+        }
+      }
+
+      const key = comparablePath(real);
+      if (!approvedReadFileComparable.has(key)) {
+        approvedReadFiles.add(real);
+        approvedReadFileComparable.add(key);
+        changed = true;
+      }
+    }
+
+    if (changed) persistApprovals();
+  }
+
+  /**
+   * 登记经主进程目录选择器确认的 Zotero 数据目录（仅用于 Zotero 专用 IPC，
+   * 不授予通用读/写根权限）。
+   */
+  function approveZoteroDirectory(directoryPath) {
+    const raw = cleanString(directoryPath);
+    if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) return;
+    const absolute = canonicalizeExistingAncestor(path.resolve(raw));
+    const key = comparablePath(absolute);
+    if (approvedZoteroDirComparable.has(key)) return;
+    approvedZoteroDirs.add(absolute);
+    approvedZoteroDirComparable.add(key);
+    persistApprovals();
+  }
+
+  function isApprovedZoteroDirectory(directoryPath) {
+    const absolute = resolveForCheck(directoryPath);
+    if (!absolute) return false;
+    return approvedZoteroDirComparable.has(comparablePath(absolute));
+  }
+
   function approveWritePath(filePath) {
     const raw = cleanString(filePath);
     if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) return;
@@ -466,14 +565,18 @@ function createPathPolicy({
 
   return {
     approveReadDirectory,
+    approveReadFilesOnly,
     approveReadPath,
     approveReadPaths,
     approveWritePath,
+    approveZoteroDirectory,
     assertReadAllowed,
     assertWriteAllowed,
     getAuthorizationStatus,
     isApprovedPath,
+    isApprovedZoteroDirectory,
     isPdfPathAllowed,
+    isProtectedMainFile,
     isReadAllowed,
     isWriteAllowed,
     readRoots,

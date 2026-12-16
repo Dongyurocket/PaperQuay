@@ -21,6 +21,9 @@ const SECRETS_KEY_FILE = 'PaperQuay-secrets.key';
  */
 
 function getSafeStorage() {
+  if (!process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === '1') {
+    return null;
+  }
   try {
     const electron = require('electron');
     return electron && electron.safeStorage ? electron.safeStorage : null;
@@ -49,11 +52,19 @@ function loadSecretsKey(appPaths, { create = false } = {}) {
   const keyPath = secretsKeyPath(appPaths);
   if (!keyPath) return null;
 
-  try {
+  const readValidatedExistingKey = () => {
     const existing = fs.readFileSync(keyPath);
     if (existing.length === 32) return existing;
+    throw new Error(
+      `The settings encryption key file is corrupted (expected 32 bytes, found ${existing.length} bytes): ${keyPath}`,
+    );
+  };
+
+  try {
+    return readValidatedExistingKey();
   } catch (error) {
     if (error?.code !== 'ENOENT') {
+      if (create) throw error;
       console.warn('[paperquay] Failed to read the secrets key file.', error);
       return null;
     }
@@ -61,14 +72,25 @@ function loadSecretsKey(appPaths, { create = false } = {}) {
 
   if (!create) return null;
 
+  const key = crypto.randomBytes(32);
+  fs.mkdirSync(path.dirname(keyPath), { recursive: true });
   try {
-    const key = crypto.randomBytes(32);
-    fs.mkdirSync(path.dirname(keyPath), { recursive: true });
-    fs.writeFileSync(keyPath, key, { mode: 0o600 });
+    // 独占创建（wx）：避免并发进程互相覆盖已生成的主密钥。
+    fs.writeFileSync(keyPath, key, { flag: 'wx', mode: 0o600 });
     return key;
   } catch (error) {
-    console.warn('[paperquay] Failed to create the secrets key file.', error);
-    return null;
+    if (error?.code === 'EEXIST') {
+      let lastError = error;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          return readValidatedExistingKey();
+        } catch (readError) {
+          lastError = readError;
+        }
+      }
+      throw lastError;
+    }
+    throw error;
   }
 }
 
@@ -99,12 +121,21 @@ function encryptSecretValue(value, appPaths) {
     return value;
   }
 
-  const key = loadSecretsKey(appPaths, { create: true });
-  if (key) {
+  let aesError = null;
+  const hasDataDir = Boolean(secretsKeyPath(appPaths));
+  if (hasDataDir) {
     try {
-      return encryptWithAes(value, key);
+      const key = loadSecretsKey(appPaths, { create: true });
+      if (key) {
+        return encryptWithAes(value, key);
+      }
     } catch (error) {
+      aesError = error;
       console.warn('[paperquay] Failed to encrypt a secret with AES-GCM.', error);
+      // 密钥文件本身已损坏时不静默降级或覆盖，直接 fail-closed 报错。
+      if (error instanceof Error && /corrupted/i.test(error.message)) {
+        throw error;
+      }
     }
   }
 
@@ -112,10 +143,14 @@ function encryptSecretValue(value, appPaths) {
     try {
       const encrypted = getSafeStorage().encryptString(value);
       return `${SAFE_STORAGE_SECRET_PREFIX}${Buffer.from(encrypted).toString('base64')}`;
-    } catch {}
+    } catch (error) {
+      aesError = aesError ?? error;
+    }
   }
 
-  return value;
+  throw new Error(
+    `Unable to encrypt secret value safely; refusing to store plaintext.${aesError instanceof Error ? ` (${aesError.message})` : ''}`,
+  );
 }
 
 function decryptSecretValue(value, appPaths) {
@@ -184,7 +219,12 @@ function resolveReaderConfigSecrets(rawConfig, appPaths) {
 }
 
 function encryptionAvailable(appPaths) {
-  return Boolean(loadSecretsKey(appPaths, { create: false })) || isSafeStorageAvailable();
+  try {
+    if (loadSecretsKey(appPaths, { create: false })) return true;
+  } catch {
+    return false;
+  }
+  return isSafeStorageAvailable();
 }
 
 function createConfigSecretCommands(context) {

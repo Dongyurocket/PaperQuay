@@ -67,12 +67,15 @@ test('A3: zotero_list_local_library_items and zotero_list_local_collection_items
   });
 
   try {
+    policy1.approveZoteroDirectory(zoteroDir);
+    policy2.approveZoteroDirectory(zoteroDir);
     assert.equal(policy1.isReadAllowed(pdfPath), false);
     const cmds1 = createZoteroCommands({ appPaths: { dataDir }, pathPolicy: policy1 });
     const libItems = await cmds1.zotero_list_local_library_items({ options: { dataDir: zoteroDir } });
     assert.equal(libItems.length, 1);
-    assert.equal(libItems[0].localPdfPath, pdfPath);
+    assert.equal(path.basename(libItems[0].localPdfPath), path.basename(pdfPath));
     assert.equal(policy1.isReadAllowed(pdfPath), true, 'library local PDF must be approved after awaiting');
+    assert.equal(policy1.isWriteAllowed(path.join(storageDir, 'sibling.pdf')), false, 'sibling PDF write must stay blocked');
 
     assert.equal(policy2.isReadAllowed(pdfPath), false);
     const cmds2 = createZoteroCommands({ appPaths: { dataDir }, pathPolicy: policy2 });

@@ -1,6 +1,7 @@
 // F2/§8 安装版冒烟：NSIS 安装 → 空 user-data-dir 启动 → 逐项验收。
 // 运行：node tests/support/installerSmoke.mjs --installer release/PaperQuay-0.4.37-win-x64.exe
-// 结果写入 docs/assets/audit-2026-11-24/installer-smoke/。
+// 默认写入 .tmp-audit/installer-smoke/（传 PAPERQUAY_AUDIT_ROOT 改写到自定义目录，
+// 或显式传 PAPERQUAY_UPDATE_AUDIT_BASELINE=1 更新 docs/assets/audit-2026-11-24/installer-smoke/）。
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -14,6 +15,9 @@ import { fillWindowsFileDialog } from './windowsDialog.mjs';
 
 const require = createRequire(import.meta.url);
 const { buildMineruCachePaths } = require('../../src/shared/mineruCachePaths.cjs');
+const { TOOLS } = require('../../electron/mcp/mcpTools.cjs');
+
+const EXPECTED_MCP_TOOL_COUNT = TOOLS.length;
 
 const projectRoot = process.cwd();
 const installerPath = process.argv.includes('--installer')
@@ -24,7 +28,11 @@ const installerPath = process.argv.includes('--installer')
 const appDirArg = process.argv.includes('--app-dir')
   ? path.resolve(process.argv[process.argv.indexOf('--app-dir') + 1])
   : null;
-const OUT_DIR = path.join(projectRoot, 'docs', 'assets', 'audit-2026-11-24', 'installer-smoke');
+const OUT_DIR = process.env.PAPERQUAY_AUDIT_ROOT
+  ? path.join(path.resolve(process.env.PAPERQUAY_AUDIT_ROOT), 'installer-smoke')
+  : process.env.PAPERQUAY_UPDATE_AUDIT_BASELINE === '1'
+    ? path.join(projectRoot, 'docs', 'assets', 'audit-2026-11-24', 'installer-smoke')
+    : path.join(projectRoot, '.tmp-audit', 'installer-smoke');
 const PASSWORD = 'PaperQuay-Smoke-12345';
 const results = [];
 let app = null;
@@ -379,7 +387,10 @@ async function main() {
         });
         mcp.notify('notifications/initialized');
         const tools = await mcp.request('tools/list');
-        assert(tools.tools?.length === 28, `expected 28 tools, got ${tools.tools?.length}`);
+        assert(
+          tools.tools?.length === EXPECTED_MCP_TOOL_COUNT,
+          `expected ${EXPECTED_MCP_TOOL_COUNT} tools, got ${tools.tools?.length}`,
+        );
         const figure = await mcp.request('tools/call', {
           name: 'read_paper_figure',
           arguments: { paperId: chineseImport.paperId, blockId: 'page-1-block-2' },

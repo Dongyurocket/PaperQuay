@@ -109,6 +109,7 @@ interface BlockViewerProps {
   workspaceId?: string;
   blocks: PositionedMineruBlock[];
   mineruPath: string;
+  parsePath?: string;
   pdfSource?: PdfSource;
   translations: TranslationMap;
   translationDisplayMode: TranslationDisplayMode;
@@ -316,6 +317,7 @@ function BlockViewer({
   paperId, workspaceId,
   blocks,
   mineruPath,
+  parsePath,
   pdfSource,
   translations,
   translationDisplayMode,
@@ -359,6 +361,10 @@ function BlockViewer({
     storageReady,
     storageError,
   } = blockReparse;
+  const blockReparseRef = useRef(blockReparse);
+  blockReparseRef.current = blockReparse;
+  const aiRepairScopeRef = useRef({ mineruPath, parsePath });
+  aiRepairScopeRef.current = { mineruPath, parsePath };
   const visibleBlocks = useMemo(
     () => {
       const pageContentBlocks = blocks.filter(
@@ -511,13 +517,13 @@ function BlockViewer({
       overscan: BLOCK_WINDOW_OVERSCAN,
     }),
   );
-  const windowedVisibleBlocks = useMemo(
-    () => visibleBlocks.slice(blockWindow.startIndex, blockWindow.endIndex),
-    [blockWindow.endIndex, blockWindow.startIndex, visibleBlocks],
+  const allRenderableBlocks = useMemo(
+    () => buildRenderableBlocks(visibleBlocks, mineruPath),
+    [mineruPath, visibleBlocks],
   );
   const renderableBlocks = useMemo(
-    () => buildRenderableBlocks(windowedVisibleBlocks, mineruPath),
-    [mineruPath, windowedVisibleBlocks],
+    () => allRenderableBlocks.slice(blockWindow.startIndex, blockWindow.endIndex),
+    [allRenderableBlocks, blockWindow.endIndex, blockWindow.startIndex],
   );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLElement | null>(null);
@@ -625,10 +631,13 @@ function BlockViewer({
     return refreshVisionPresets();
   }, [aiRepairDialogOpen, refreshVisionPresets]);
 
-  useEffect(() => () => {
-    aiRepairAbortControllerRef.current?.abort();
-    aiRepairAbortControllerRef.current = null;
-  }, []);
+  useEffect(() => {
+    setAiRepairRunning(false);
+    return () => {
+      aiRepairAbortControllerRef.current?.abort();
+      aiRepairAbortControllerRef.current = null;
+    };
+  }, [mineruPath, parsePath]);
 
   const resolveOriginalText = useCallback((block: PositionedMineruBlock) => {
     if (block.type === 'table') {
@@ -704,6 +713,8 @@ function BlockViewer({
     );
     const abortController = new AbortController();
     aiRepairAbortControllerRef.current = abortController;
+    const runScopeMineruPath = mineruPath;
+    const runScopeParsePath = parsePath;
 
     setAiRepairError('');
     setAiRepairSummary('');
@@ -721,16 +732,25 @@ function BlockViewer({
     });
 
     const persistBatch = async (entries: Array<{ block: PositionedMineruBlock; reparsedText: string }>) => {
+      if (
+        aiRepairScopeRef.current.mineruPath !== runScopeMineruPath ||
+        aiRepairScopeRef.current.parsePath !== runScopeParsePath
+      ) {
+        const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const payload = entries.map((entry) => ({
         blockId: entry.block.blockId,
         markdown: entry.reparsedText.trim(),
       }));
-      if (blockReparse.saveOverridesBatch) {
-        await blockReparse.saveOverridesBatch(payload);
+      const currentBlockReparse = blockReparseRef.current;
+      if (currentBlockReparse.saveOverridesBatch) {
+        await currentBlockReparse.saveOverridesBatch(payload);
         return;
       }
       for (const item of payload) {
-        await blockReparse.saveOverride(item.blockId, item.markdown);
+        await currentBlockReparse.saveOverride(item.blockId, item.markdown);
       }
     };
 
@@ -745,7 +765,15 @@ function BlockViewer({
       }
     }
     const pageCropPromises = new Map<number, Promise<Map<string, string>>>();
-    const resolveBatchCropDataUrl = async (block: PositionedMineruBlock): Promise<string | null> => {
+    const resolveBatchCropDataUrl = async (
+      block: PositionedMineruBlock,
+      signal: AbortSignal,
+    ): Promise<string | null> => {
+      if (abortController.signal.aborted || signal.aborted) {
+        const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       let pagePromise = pageCropPromises.get(block.pageIndex);
       if (!pagePromise) {
         const pageBlocks = blocksByPage.get(block.pageIndex) ?? [block];
@@ -754,10 +782,16 @@ function BlockViewer({
           format: 'webp',
           quality: DEFAULT_AI_CROP_QUALITY,
           scaleByBlockType: true,
+          signal: abortController.signal,
         });
         pageCropPromises.set(block.pageIndex, pagePromise);
       }
       const pageCrops = await pagePromise;
+      if (abortController.signal.aborted || signal.aborted) {
+        const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       const cached = pageCrops.get(block.blockId);
       if (cached) return cached;
       return await getPdfBlockCropDataUrl(pdfSource, block, {
@@ -766,6 +800,7 @@ function BlockViewer({
         quality: DEFAULT_AI_CROP_QUALITY,
         blockType: block.type,
         scaleByBlockType: true,
+        signal: abortController.signal,
       });
     };
 
@@ -780,7 +815,12 @@ function BlockViewer({
             abortErr.name = 'AbortError';
             throw abortErr;
           }
-          const imageDataUrl = await resolveBatchCropDataUrl(block);
+          const imageDataUrl = await resolveBatchCropDataUrl(block, signal);
+          if (abortController.signal.aborted || signal.aborted) {
+            const abortErr = new Error('BLOCK_REPARSE_CANCELLED');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
           if (!imageDataUrl) throw new Error(l('未能生成 PDF 切片', 'Could not create the PDF crop'));
           const response = await reparseBlockWithAi({
             text: resolveOriginalText(block),
@@ -798,9 +838,14 @@ function BlockViewer({
         },
         flushOverrides: persistBatch,
         onProgress: (progress) => {
+          if (aiRepairAbortControllerRef.current !== abortController) return;
           setAiRepairProgress(progress);
         },
       });
+
+      if (aiRepairAbortControllerRef.current !== abortController) {
+        return;
+      }
 
       const repairedPreviouslyTranslated = result.succeeded
         .map((entry) => entry.block)
@@ -851,18 +896,19 @@ function BlockViewer({
     } finally {
       if (aiRepairAbortControllerRef.current === abortController) {
         aiRepairAbortControllerRef.current = null;
+        setAiRepairRunning(false);
       }
-      setAiRepairRunning(false);
     }
   }, [
     aiRepairBatchTargets,
     aiRepairConcurrency,
     aiRepairLowReasoning,
     aiRepairRunning,
-    blockReparse,
     l,
+    mineruPath,
     onBlockReparseApplied,
     onBlocksReparseApplied,
+    parsePath,
     pdfSource,
     resolveOriginalText,
     translations,

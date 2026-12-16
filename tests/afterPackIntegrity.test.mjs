@@ -17,8 +17,21 @@ const {
 const { FuseState } = require('@electron/fuses/dist/constants');
 const { FuseV1Options } = require('@electron/fuses');
 
+const HARDENED_FUSES = {
+  runAsNode: true,
+  enableCookieEncryption: true,
+  enableNodeOptionsEnvironmentVariable: false,
+  enableNodeCliInspectArguments: false,
+  enableEmbeddedAsarIntegrityValidation: true,
+  onlyLoadAppFromAsar: true,
+};
+
 const ENABLED_WIRE = {
   version: '1',
+  [FuseV1Options.RunAsNode]: FuseState.ENABLE,
+  [FuseV1Options.EnableCookieEncryption]: FuseState.ENABLE,
+  [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: FuseState.DISABLE,
+  [FuseV1Options.EnableNodeCliInspectArguments]: FuseState.DISABLE,
   [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: FuseState.ENABLE,
   [FuseV1Options.OnlyLoadAppFromAsar]: FuseState.ENABLE,
 };
@@ -26,12 +39,21 @@ const ENABLED_WIRE = {
 function createContext({
   electronPlatformName = 'win32',
   appOutDir = 'C:\\out\\win-unpacked',
-  electronFuses = {
-    enableEmbeddedAsarIntegrityValidation: true,
-    onlyLoadAppFromAsar: true,
-  },
+  electronFuses = { ...HARDENED_FUSES },
+  asyncGenerate = false,
 } = {}) {
   const flipCalls = [];
+  const buildConfig = (config) => ({
+    version: '1',
+    [FuseV1Options.RunAsNode]: config.runAsNode,
+    [FuseV1Options.EnableCookieEncryption]: config.enableCookieEncryption,
+    [FuseV1Options.EnableNodeOptionsEnvironmentVariable]:
+      config.enableNodeOptionsEnvironmentVariable,
+    [FuseV1Options.EnableNodeCliInspectArguments]: config.enableNodeCliInspectArguments,
+    [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]:
+      config.enableEmbeddedAsarIntegrityValidation,
+    [FuseV1Options.OnlyLoadAppFromAsar]: config.onlyLoadAppFromAsar,
+  });
   return {
     flipCalls,
     appOutDir,
@@ -39,14 +61,9 @@ function createContext({
     packager: {
       appInfo: { productFilename: 'PaperQuay' },
       config: { electronFuses },
-      generateFuseConfig(config) {
-        return {
-          version: '1',
-          [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]:
-            config.enableEmbeddedAsarIntegrityValidation,
-          [FuseV1Options.OnlyLoadAppFromAsar]: config.onlyLoadAppFromAsar,
-        };
-      },
+      generateFuseConfig: asyncGenerate
+        ? async (config) => buildConfig(config)
+        : (config) => buildConfig(config),
       async addElectronFuses(context, fuseConfig) {
         flipCalls.push({ context, fuseConfig });
       },
@@ -54,79 +71,96 @@ function createContext({
   };
 }
 
-test('afterPack flips the configured fuses before reading the final wire', async () => {
-  const context = createContext();
-  const reads = [];
+test('afterPack flips the configured fuses before reading the final wire (sync and async generateFuseConfig)', async () => {
+  for (const asyncGenerate of [false, true]) {
+    const context = createContext({ asyncGenerate });
+    const reads = [];
 
-  await assertPackagedElectronFuses(context, {
-    async readFuseWire(executablePath) {
-      reads.push(executablePath);
-      return ENABLED_WIRE;
-    },
-  });
+    await assertPackagedElectronFuses(context, {
+      async readFuseWire(executablePath) {
+        reads.push(executablePath);
+        return ENABLED_WIRE;
+      },
+    });
 
-  assert.equal(context.flipCalls.length, 1, 'fuses must be applied inside afterPack');
-  assert.equal(
-    context.flipCalls[0].fuseConfig[FuseV1Options.EnableEmbeddedAsarIntegrityValidation],
-    true,
-  );
-  assert.equal(context.flipCalls[0].fuseConfig[FuseV1Options.OnlyLoadAppFromAsar], true);
-  assert.deepEqual(reads, [path.join('C:\\out\\win-unpacked', 'PaperQuay.exe')]);
+    assert.equal(context.flipCalls.length, 1, 'fuses must be applied inside afterPack');
+    assert.equal(
+      context.flipCalls[0].fuseConfig[FuseV1Options.EnableEmbeddedAsarIntegrityValidation],
+      true,
+    );
+    assert.equal(context.flipCalls[0].fuseConfig[FuseV1Options.OnlyLoadAppFromAsar], true);
+    assert.equal(
+      context.flipCalls[0].fuseConfig[FuseV1Options.EnableNodeOptionsEnvironmentVariable],
+      false,
+    );
+    assert.equal(
+      context.flipCalls[0].fuseConfig[FuseV1Options.EnableNodeCliInspectArguments],
+      false,
+    );
+    assert.equal(context.flipCalls[0].fuseConfig[FuseV1Options.EnableCookieEncryption], true);
+    assert.equal(context.flipCalls[0].fuseConfig[FuseV1Options.RunAsNode], true);
+    assert.deepEqual(reads, [path.join('C:\\out\\win-unpacked', 'PaperQuay.exe')]);
+  }
 });
 
-test('afterPack rejects a binary whose ASAR integrity fuses are not enabled', async () => {
+test('afterPack rejects a binary whose security or ASAR integrity fuses drift from policy', async () => {
   const context = createContext();
 
-  await assert.rejects(
-    assertPackagedElectronFuses(context, {
-      readFuseWire: async () => ({
-        ...ENABLED_WIRE,
-        [FuseV1Options.OnlyLoadAppFromAsar]: FuseState.DISABLE,
-      }),
-    }),
-    /ASAR integrity fuses/,
-  );
-  await assert.rejects(
-    assertPackagedElectronFuses(context, {
-      readFuseWire: async () => ({
-        ...ENABLED_WIRE,
-        [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: FuseState.DISABLE,
-      }),
-    }),
-    /ASAR integrity fuses/,
-  );
-  await assert.rejects(
-    assertPackagedElectronFuses(context, { readFuseWire: async () => null }),
-    /ASAR integrity fuses/,
-  );
+  const weakenedWires = [
+    { ...ENABLED_WIRE, [FuseV1Options.OnlyLoadAppFromAsar]: FuseState.DISABLE },
+    { ...ENABLED_WIRE, [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: FuseState.DISABLE },
+    { ...ENABLED_WIRE, [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: FuseState.ENABLE },
+    { ...ENABLED_WIRE, [FuseV1Options.EnableNodeCliInspectArguments]: FuseState.ENABLE },
+    { ...ENABLED_WIRE, [FuseV1Options.EnableCookieEncryption]: FuseState.DISABLE },
+    { ...ENABLED_WIRE, [FuseV1Options.RunAsNode]: FuseState.DISABLE },
+    null,
+  ];
+  for (const wire of weakenedWires) {
+    await assert.rejects(
+      assertPackagedElectronFuses(context, { readFuseWire: async () => wire }),
+      /ASAR integrity fuses/,
+    );
+  }
 });
 
 test('afterPack refuses to build when the fuse configuration was weakened', async () => {
-  const context = createContext({
-    electronFuses: { enableEmbeddedAsarIntegrityValidation: true, onlyLoadAppFromAsar: false },
-  });
-  await assert.rejects(
-    assertPackagedElectronFuses(context, { readFuseWire: async () => ENABLED_WIRE }),
-    /electronFuses must enable/,
-  );
-
-  const missing = createContext({ electronFuses: null });
-  await assert.rejects(
-    assertPackagedElectronFuses(missing, { readFuseWire: async () => ENABLED_WIRE }),
-    /electronFuses must enable/,
-  );
+  const weakenedConfigs = [
+    { ...HARDENED_FUSES, onlyLoadAppFromAsar: false },
+    { ...HARDENED_FUSES, enableEmbeddedAsarIntegrityValidation: false },
+    { ...HARDENED_FUSES, enableNodeOptionsEnvironmentVariable: true },
+    { ...HARDENED_FUSES, enableNodeCliInspectArguments: true },
+    { ...HARDENED_FUSES, enableCookieEncryption: false },
+    { ...HARDENED_FUSES, runAsNode: false },
+    null,
+  ];
+  for (const electronFuses of weakenedConfigs) {
+    const context = createContext({ electronFuses });
+    await assert.rejects(
+      assertPackagedElectronFuses(context, { readFuseWire: async () => ENABLED_WIRE }),
+      /electronFuses must enable/,
+    );
+  }
 });
 
-test('fuse config falls back to the explicit V1 wire when the packager helper is absent', () => {
+test('fuse config falls back to the explicit V1 wire when the packager helper is absent and package.json satisfies policy', async () => {
   const config = resolveElectronFuseConfig({
-    config: {
-      electronFuses: { enableEmbeddedAsarIntegrityValidation: true, onlyLoadAppFromAsar: true },
-    },
+    config: { electronFuses: { ...HARDENED_FUSES } },
   });
 
   assert.equal(config.version, '1');
+  assert.equal(config[FuseV1Options.RunAsNode], true);
+  assert.equal(config[FuseV1Options.EnableCookieEncryption], true);
+  assert.equal(config[FuseV1Options.EnableNodeOptionsEnvironmentVariable], false);
+  assert.equal(config[FuseV1Options.EnableNodeCliInspectArguments], false);
   assert.equal(config[FuseV1Options.EnableEmbeddedAsarIntegrityValidation], true);
   assert.equal(config[FuseV1Options.OnlyLoadAppFromAsar], true);
+
+  const packageJson = JSON.parse(await fs.readFile(path.resolve('package.json'), 'utf8'));
+  const repoConfig = resolveElectronFuseConfig({ config: packageJson.build });
+  assert.equal(repoConfig[FuseV1Options.EnableNodeOptionsEnvironmentVariable], false);
+  assert.equal(repoConfig[FuseV1Options.EnableNodeCliInspectArguments], false);
+  assert.equal(repoConfig[FuseV1Options.EnableCookieEncryption], true);
+  assert.equal(repoConfig[FuseV1Options.RunAsNode], true);
 });
 
 test('executable path follows the platform layout', () => {

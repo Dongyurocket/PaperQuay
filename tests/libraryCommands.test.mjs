@@ -533,3 +533,75 @@ test('library queries apply the RAG status filter to pages, ids and totals', asy
     rmSync(appPaths.dataDir, { recursive: true, force: true });
   }
 });
+
+test('S7: library_delete_paper preserves physical PDF when store.deletePaper fails (e.g. SQLITE_BUSY)', async () => {
+  const appPaths = createAppPaths();
+  let store = null;
+
+  try {
+    const storageDir = path.join(appPaths.dataDir, 'papers');
+    const pdfPath = path.join(storageDir, 'protected.pdf');
+    await mkdir(storageDir, { recursive: true });
+    writeFileSync(pdfPath, '%PDF-1.7\nkeep me safe\n');
+
+    store = createLibraryStore(appPaths);
+    const library = store.load();
+    library.settings.storageDir = storageDir;
+    library.papers.push({
+      id: 'paper-busy',
+      title: 'Busy Paper',
+      year: null,
+      publication: null,
+      doi: null,
+      url: null,
+      abstractText: null,
+      keywords: [],
+      importedAt: 1,
+      updatedAt: 1,
+      lastReadAt: null,
+      readingProgress: 0,
+      isFavorite: false,
+      userNote: null,
+      aiSummary: null,
+      citation: null,
+      source: 'local',
+      sortOrder: 0,
+      authors: [],
+      tags: [],
+      categoryIds: [],
+      attachments: [{
+        id: 'att-busy',
+        paperId: 'paper-busy',
+        kind: 'pdf',
+        originalPath: pdfPath,
+        storedPath: pdfPath,
+        relativePath: 'protected.pdf',
+        fileName: 'protected.pdf',
+        mimeType: 'application/pdf',
+        fileSize: 20,
+        contentHash: 'hash-busy',
+        createdAt: 1,
+        missing: false,
+      }],
+    });
+    await store.save(library);
+
+    const wrappedStore = Object.assign(Object.create(store), {
+      deletePaper() {
+        const err = /** @type {Error & { code?: string }} */ (new Error('database is locked'));
+        err.code = 'SQLITE_BUSY';
+        throw err;
+      },
+    });
+    const commands = createLibraryCommands({ appPaths, store: wrappedStore });
+    await assert.rejects(
+      () => commands.library_delete_paper({ request: { paperId: 'paper-busy', deleteFiles: true } }),
+      /database is locked/i,
+    );
+    assert.equal(existsSync(pdfPath), true, 'physical PDF must remain intact if SQLite delete throws');
+    assert.equal(readFileSync(pdfPath, 'utf8'), '%PDF-1.7\nkeep me safe\n');
+  } finally {
+    store?.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});

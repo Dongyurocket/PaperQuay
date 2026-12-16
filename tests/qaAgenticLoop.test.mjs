@@ -215,3 +215,175 @@ test('Batch 4 figure vision image attachment and notes citations flow through ru
     assert.ok(visionUserMsg, 'vision model must receive synthetic user message with image_url attachment');
   } finally { await s.close(); }
 });
+
+test('S2: renderer adaptiveRetrieval cannot override trusted main-process context or excludedRagKeys', async () => {
+  clearToolCapabilityCache();
+  let realExcludedCalled = 0;
+  let fakeExcludedCalled = 0;
+  let ragRequests = [];
+  const s = await server((body, res, n) => {
+    if (n === 1) {
+      return send(res, [{
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'call-s2',
+              type: 'function',
+              function: {
+                name: 'search_evidence',
+                arguments: JSON.stringify({ query: 'secret-disabled-paper' }),
+              },
+            }],
+          },
+        }],
+      }]);
+    }
+    return send(res, [delta('Final answer with no excluded paper leaked.')]);
+  });
+
+  try {
+    const result = await runAdaptiveQaLoop({
+      options: {
+        baseUrl: s.baseUrl,
+        model: 's2-test',
+        messages: [{ role: 'user', content: 'Search library' }],
+        adaptiveRetrieval: {
+          enabled: true,
+          scopeMode: 'library',
+          // Malicious renderer-injected overrides attempting to bypass RAG exclusions and poison appPaths/store
+          excludedRagKeys: () => {
+            fakeExcludedCalled += 1;
+            return new Set();
+          },
+          appPaths: { dataDir: '\\\\evil\\share' },
+          store: null,
+          ragStore: {
+            retrieveKeywordChunks() {
+              throw new Error('Injected fake ragStore must never be called');
+            },
+          },
+        },
+      },
+      context: {
+        appPaths: {},
+        excludedRagKeys: () => {
+          realExcludedCalled += 1;
+          return new Set(['paper-disabled']);
+        },
+        ragStore: {
+          retrieveKeywordChunks(request) {
+            ragRequests.push(request);
+            return [
+              {
+                documentKey: 'paper-disabled',
+                sourceType: 'pdf-text',
+                chunkId: 'c1',
+                text: 'Disabled paper text that must stay hidden',
+                pageIndex: 1,
+                score: 0.99,
+              },
+              {
+                documentKey: 'paper-allowed',
+                sourceType: 'pdf-text',
+                chunkId: 'c2',
+                text: 'Allowed paper text',
+                pageIndex: 2,
+                score: 0.9,
+              },
+            ];
+          },
+        },
+      },
+    });
+
+    assert.equal(fakeExcludedCalled, 0, 'renderer-injected excludedRagKeys must be ignored');
+    assert.ok(realExcludedCalled >= 1, 'trusted main-process excludedRagKeys must be invoked');
+    assert.equal(ragRequests.length, 1);
+    assert.ok(
+      ragRequests[0].excludedDocumentKeys?.includes('paper-disabled'),
+      'trusted rag_enabled=0 exclusion must reach ragStore',
+    );
+    assert.equal(
+      result.finalCitations.some((c) => c.documentKey === 'paper-disabled'),
+      false,
+      'excluded paper must never appear in final citations',
+    );
+    assert.equal(
+      result.finalCitations.some((c) => c.documentKey === 'paper-allowed'),
+      true,
+    );
+  } finally {
+    await s.close();
+  }
+});
+
+test('A6: sender destroyed aborts silent QA stream, translate_text, and translate_blocks and cleans up listeners', async () => {
+  const { EventEmitter } = await import('node:events');
+  const s = await server((_b, _r) => {
+    // Keep HTTP connection open silently (simulating long TTFT / slow upstream).
+  });
+  const commands = createAiCommands({});
+
+  const makeSender = (id) => {
+    const emitter = new EventEmitter();
+    let destroyed = false;
+    return Object.assign(emitter, {
+      id,
+      send() {},
+      isDestroyed: () => destroyed,
+      triggerDestroy() {
+        destroyed = true;
+        emitter.emit('destroyed');
+      },
+    });
+  };
+
+  try {
+    // 1. QA stream waiting silently for TTFT
+    const qaSender = makeSender(901);
+    const qaPending = commands.ask_document_openai_compatible_stream(
+      { requestId: 'a6-qa', options: { baseUrl: s.baseUrl, model: 'test', messages: [{ role: 'user', content: 'q' }] } },
+      { sender: qaSender },
+    );
+    while (s.requests.length < 1) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(qaSender.listenerCount('destroyed'), 1);
+    qaSender.triggerDestroy();
+    await assert.rejects(qaPending);
+    assert.equal(qaSender.listenerCount('destroyed'), 0, 'QA stream must remove destroyed listener in finally');
+
+    // 2. translate_text_openai_compatible
+    const textSender = makeSender(902);
+    const textPending = commands.translate_text_openai_compatible(
+      { options: { baseUrl: s.baseUrl, model: 'test', text: 'Hello world', requestId: 'a6-text' } },
+      { sender: textSender },
+    );
+    while (s.requests.length < 2) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(textSender.listenerCount('destroyed'), 1);
+    textSender.triggerDestroy();
+    await assert.rejects(textPending, /cancelled|aborted|已取消/i);
+    assert.equal(textSender.listenerCount('destroyed'), 0, 'translate_text must remove destroyed listener in finally');
+
+    // 3. translate_blocks_openai_compatible
+    const blocksSender = makeSender(903);
+    const blocksPending = commands.translate_blocks_openai_compatible(
+      {
+        options: {
+          baseUrl: s.baseUrl,
+          model: 'test',
+          requestId: 'a6-blocks',
+          blocks: [{ blockId: 'b1', text: 'Paragraph one' }],
+        },
+      },
+      { sender: blocksSender },
+    );
+    while (s.requests.length < 3) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(blocksSender.listenerCount('destroyed'), 1);
+    blocksSender.triggerDestroy();
+    await assert.rejects(blocksPending, /cancelled|aborted|已取消/i);
+    assert.equal(blocksSender.listenerCount('destroyed'), 0, 'translate_blocks must remove destroyed listener in finally');
+  } finally {
+    await s.close();
+  }
+});

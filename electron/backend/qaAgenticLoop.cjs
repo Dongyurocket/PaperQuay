@@ -6,6 +6,55 @@ const { buildQaMessages } = require('./prompts/qaPrompt.cjs');
 const utils = require('./utils.cjs');
 
 const TOOL_CAPABILITY_CACHE_TTL_MS = 30 * 60 * 1000;
+const ADAPTIVE_REQUEST_OPTION_KEYS = Object.freeze([
+  'enabled',
+  'maxRounds',
+  'maxToolCalls',
+  'totalTimeoutMs',
+  'scopeMode',
+  'currentDocumentKey',
+  'allowedPaperIds',
+  'papers',
+  'scopePapers',
+  'embedding',
+  'embeddingModelKey',
+  'supportsVision',
+  'includeNotes',
+  'includeFigure',
+  'includeGraph',
+  'outlineSnapshot',
+  'referencesSnapshot',
+  'figureSnapshot',
+  'notesSnapshot',
+  'graphSnapshot',
+  'mineruSnapshot',
+  'sourceSignature',
+  'sourceType',
+  'seedCitations',
+  'contextWindow',
+  'usedContextTokens',
+  'reservedOutputTokens',
+  'maxEvidenceTokens',
+  'fallbackMessages',
+]);
+
+/**
+ * 仅从渲染层 `adaptiveRetrieval` 透传纯数据白名单字段，阻断伪造主进程受信依赖
+ * （如 `appPaths`/`store`/`noteStore`/`ragStore`/`knowledgeService`/`excludedRagKeys`）。
+ * @param {any} adaptive
+ * @returns {Record<string, any>}
+ */
+function pickAdaptiveRequestOptions(adaptive) {
+  /** @type {Record<string, any>} */
+  const picked = {};
+  if (!adaptive || typeof adaptive !== 'object' || Array.isArray(adaptive)) return picked;
+  for (const key of ADAPTIVE_REQUEST_OPTION_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(adaptive, key) && adaptive[key] !== undefined) {
+      picked[key] = adaptive[key];
+    }
+  }
+  return picked;
+}
 const unsupportedEndpoints = new Map();
 /** @param {any} [options] */
 const endpointKey = (options = {}) => JSON.stringify([String(options.baseUrl ?? '').trim().replace(/\/+$/, ''), options.model ?? '', options.apiMode ?? 'chat_completions']);
@@ -46,7 +95,8 @@ function totalTimeoutError(timeoutMs) {
 async function runAdaptiveQaLoop({ options = {}, context = {}, streamEvent = () => {}, signal, deps = {} }) {
   const now = deps.now ?? Date.now;
   const startedAt = now();
-  const adaptive = options.adaptiveRetrieval ?? {};
+  const adaptive = pickAdaptiveRequestOptions(options.adaptiveRetrieval);
+  const trustedContext = context && typeof context === 'object' && !Array.isArray(context) ? context : {};
   const maxRounds = clamp(adaptive.maxRounds, 4, 2, 6);
   const maxToolCalls = clamp(adaptive.maxToolCalls, 10, 1, Math.min(16, maxRounds * 3));
   const timeout = Number.isFinite(deps.totalTimeoutMs) && deps.totalTimeoutMs > 0
@@ -58,8 +108,9 @@ async function runAdaptiveQaLoop({ options = {}, context = {}, streamEvent = () 
   const signalError = () => (isTotalTimedOut() ? totalTimeoutError(timeout) : aborted());
   const registry = deps.registry ?? createEvidenceRegistry({ ...options, ...adaptive, papers: adaptive.scopePapers ?? adaptive.papers ?? options.scopePapers ?? options.papers });
   const toolbox = deps.toolbox ?? createQaRetrievalToolbox({
-    ...context,
     ...adaptive,
+    ...trustedContext,
+    trustedContext,
     registry,
     signal: combinedSignal,
     scopeMode: adaptive.scopeMode ?? options.qaScopeMode ?? 'current',
@@ -253,4 +304,4 @@ async function runAdaptiveQaLoop({ options = {}, context = {}, streamEvent = () 
     try { await toolbox.close?.(); } catch {}
   }
 }
-module.exports = { runAdaptiveQaLoop, clearToolCapabilityCache, isToolCallingUnsupported, endpointKey, TOOL_CAPABILITY_CACHE_TTL_MS };
+module.exports = { runAdaptiveQaLoop, pickAdaptiveRequestOptions, clearToolCapabilityCache, isToolCallingUnsupported, endpointKey, TOOL_CAPABILITY_CACHE_TTL_MS };

@@ -494,6 +494,7 @@ async function runSynthesisMapReduce(options, signal, streamEvent) {
   const grouped = groupSynthesisSourcesByPaper(sources, {
     tokenBudget: options.synthesisTokenBudget,
   });
+  if (grouped.groups.length < 2 || grouped.batches.length === 0) return null;
   const mapRecords = [];
   for (const batch of grouped.batches) {
     if (signal?.aborted) throw Object.assign(new Error('QA request aborted'), { name: 'AbortError' });
@@ -502,34 +503,58 @@ async function runSynthesisMapReduce(options, signal, streamEvent) {
       paper.sources.map((source) => source.sourceId),
     ]));
     const response = await openAiChat(options, [
-      { role: 'system', content: buildSynthesisMapPrompt({ question: options.question, responseLanguage: options.responseLanguage, papers: batch.papers }) },
+      { role: 'system', content: buildSynthesisMapPrompt({ question: options.question, responseLanguage: options.responseLanguage }) },
       { role: 'user', content: JSON.stringify(batch.papers) },
     ], { responseFormat: { type: 'json_object' }, signal, timeoutMs: options.timeoutMs ?? QA_STREAM_TIMEOUT_MS, maxRetries: 0 });
     const parsed = parseAndValidateSynthesisMapOutput(pickChatText(response), allowedByPaper);
     mapRecords.push(...parsed.papers);
   }
   if (signal?.aborted) throw Object.assign(new Error('QA request aborted'), { name: 'AbortError' });
+  if (mapRecords.length === 0) return null;
+  const sourceRegistry = [];
+  const seenRegistryKeys = new Set();
+  for (const paper of mapRecords) {
+    for (const claim of Array.isArray(paper?.claims) ? paper.claims : []) {
+      for (const sourceId of Array.isArray(claim?.sourceIds) ? claim.sourceIds : []) {
+        const key = `${paper.paperId}/${sourceId}`;
+        if (seenRegistryKeys.has(key)) continue;
+        seenRegistryKeys.add(key);
+        sourceRegistry.push({
+          paperId: paper.paperId,
+          paperTitle: paper.paperTitle,
+          sourceId,
+        });
+      }
+    }
+  }
   const reduceResponse = await openAiChat(options, [
     { role: 'system', content: buildSynthesisReducePrompt({ question: options.question, mapRecords, responseLanguage: options.responseLanguage }) },
-    { role: 'user', content: JSON.stringify({ papers: mapRecords }) },
+    { role: 'user', content: JSON.stringify({ papers: mapRecords, sourceRegistry }) },
   ], { signal, timeoutMs: options.timeoutMs ?? QA_STREAM_TIMEOUT_MS, maxRetries: 0 });
   const checked = verifyAndBackfillSynthesisReduce(pickChatText(reduceResponse), mapRecords);
+  const finalCitations = sources.map((source) => {
+    if (!source || typeof source !== 'object' || !Object.prototype.hasOwnProperty.call(source, 'text')) {
+      return source;
+    }
+    const { text: _synthesisText, ...citation } = source;
+    return citation;
+  });
   const retrievalTrace = {
     mode: 'adaptive',
     roundsUsed: grouped.batches.length + 1,
     maxRounds: grouped.batches.length + 1,
     toolCallCount: 0,
-    totalEvidenceCount: sources.length,
+    totalEvidenceCount: grouped.groups.reduce((sum, group) => sum + group.sources.length, 0),
     totalDurationMs: 0,
     stopReason: 'synthesis-map-reduce',
     steps: [],
     roundNotes: [],
     provenanceSummary: checked.provenanceSummary,
   };
-  streamEvent({ kind: 'citations_snapshot', citations: sources });
+  streamEvent({ kind: 'citations_snapshot', citations: finalCitations });
   streamEvent({ kind: 'delta', text: checked.augmentedText });
-  streamEvent({ kind: 'done', finalCitations: sources, retrievalTrace, provenanceSummary: checked.provenanceSummary });
-  return { answer: checked.augmentedText, finalCitations: sources, retrievalTrace, provenanceSummary: checked.provenanceSummary };
+  streamEvent({ kind: 'done', finalCitations, retrievalTrace, provenanceSummary: checked.provenanceSummary });
+  return { answer: checked.augmentedText, finalCitations, retrievalTrace, provenanceSummary: checked.provenanceSummary };
 }
 
 function createAiCommands(context) {
@@ -603,15 +628,22 @@ function createAiCommands(context) {
       return listOpenAiModels(options);
     },
 
-    async translate_text_openai_compatible({ options }) {
+    async translate_text_openai_compatible({ options }, event) {
       const requestId = cleanString(options.requestId);
-      const controller = requestId ? new AbortController() : null;
-      if (controller) {
+      const sender = event?.sender;
+      const controller = new AbortController();
+      const onSenderDestroyed = () => controller.abort();
+      if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+        controller.abort();
+      } else if (typeof sender?.once === 'function') {
+        sender.once('destroyed', onSenderDestroyed);
+      }
+      if (requestId) {
         activeTranslationControllers.set(requestId, controller);
       }
-      const signal = controller && options.signal
+      const signal = options.signal
         ? AbortSignal.any([controller.signal, options.signal])
-        : (controller?.signal ?? options.signal);
+        : controller.signal;
       const rateLimitKey = `${cleanString(options.baseUrl)}::${cleanString(options.model)}`;
       try {
         await waitForTranslationRateLimit(rateLimitKey, options.requestsPerMinute, signal);
@@ -633,19 +665,29 @@ function createAiCommands(context) {
         }
         throw error;
       } finally {
-        if (controller && activeTranslationControllers.get(requestId) === controller) {
+        if (typeof sender?.removeListener === 'function') {
+          sender.removeListener('destroyed', onSenderDestroyed);
+        }
+        if (requestId && activeTranslationControllers.get(requestId) === controller) {
           activeTranslationControllers.delete(requestId);
         }
       }
     },
 
-    async translate_blocks_openai_compatible({ options }) {
+    async translate_blocks_openai_compatible({ options }, event) {
       const blocks = (Array.isArray(options.blocks) ? options.blocks : [])
         .filter((block) => block && cleanString(block.blockId) && String(block.text ?? '').trim());
       if (blocks.length === 0) return [];
 
       const requestId = cleanString(options.requestId) || crypto.randomUUID();
+      const sender = event?.sender;
       const controller = new AbortController();
+      const onSenderDestroyed = () => controller.abort();
+      if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+        controller.abort();
+      } else if (typeof sender?.once === 'function') {
+        sender.once('destroyed', onSenderDestroyed);
+      }
       activeTranslationControllers.set(requestId, controller);
 
       const rateLimitKey = `${cleanString(options.baseUrl)}::${cleanString(options.model)}`;
@@ -759,7 +801,12 @@ function createAiCommands(context) {
         }
         throw error;
       } finally {
-        activeTranslationControllers.delete(requestId);
+        if (typeof sender?.removeListener === 'function') {
+          sender.removeListener('destroyed', onSenderDestroyed);
+        }
+        if (activeTranslationControllers.get(requestId) === controller) {
+          activeTranslationControllers.delete(requestId);
+        }
       }
     },
 
@@ -1353,6 +1400,12 @@ function createAiCommands(context) {
       const sender = event.sender;
       const controller = new AbortController();
       const key = `${sender.id}:${requestId}`;
+      const onSenderDestroyed = () => controller.abort();
+      if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+        controller.abort();
+      } else if (typeof sender?.once === 'function') {
+        sender.once('destroyed', onSenderDestroyed);
+      }
       const streamTimeoutMs = Number.isFinite(options?.timeoutMs) && options.timeoutMs > 0
         ? Math.trunc(options.timeoutMs)
         : QA_STREAM_TIMEOUT_MS;
@@ -1437,6 +1490,9 @@ function createAiCommands(context) {
         }
         throw error;
       } finally {
+        if (typeof sender?.removeListener === 'function') {
+          sender.removeListener('destroyed', onSenderDestroyed);
+        }
         if (activeQaControllers.get(key) === controller) activeQaControllers.delete(key);
       }
     },

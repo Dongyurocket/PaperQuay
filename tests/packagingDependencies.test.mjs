@@ -25,8 +25,7 @@ test('packaging dependency classification has no drift', () => {
   // 运行时 require 的第三方包必须都在登记表里（否则安装版可能缺模块）。
   for (const name of requires) {
     const registered = RUNTIME_DEPENDENCIES.includes(name)
-      || BUILD_ONLY_DEPENDENCIES.has(name)
-      || closure.has(`node_modules/${name}`);
+      || BUILD_ONLY_DEPENDENCIES.has(name);
     assert.equal(registered, true, `unregistered main-process require: ${name}`);
   }
   // 闭包由实际 require 展开，必须包含传递依赖，而不只是顶层白名单。
@@ -131,7 +130,7 @@ test('renderer-only and removed packages stay out of production dependencies', a
     assert.equal(dependencies.includes(name), false, `${name} must be a devDependency`);
   }
   for (const name of REMOVED_DEPENDENCIES) {
-    assert.equal(name in dependencies, false, `${name} was removed and must not return`);
+    assert.equal(dependencies.includes(name), false, `${name} was removed and must not return`);
     assert.equal(name in (packageJson.devDependencies ?? {}), false, `${name} was removed and must not return`);
   }
   for (const name of RUNTIME_DEPENDENCIES) {

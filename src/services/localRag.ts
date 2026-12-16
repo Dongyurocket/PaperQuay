@@ -261,6 +261,16 @@ export async function ensurePreparedSourceIndexed(input: {
       recordFailure: true,
     });
 
+    if (rebuilt.outcome === 'excluded') {
+      emitRagIndexStatusUpdated({
+        documentKey: input.documentKey,
+        status: 'excluded',
+        title: input.title,
+        sourceType: input.sourceType,
+      });
+      return { outcome: 'excluded' };
+    }
+
     if (rebuilt.outcome === 'failed') {
       emitRagIndexStatusUpdated({
         documentKey: input.documentKey,

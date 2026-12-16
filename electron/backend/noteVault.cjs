@@ -4,6 +4,23 @@ const crypto = require('crypto');
 const { cleanString, now } = require('./utils.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 const { parseMarkdownToTiptap } = require('../../src/shared/markdownToTiptap.cjs');
+const { extractNoteAnchorIds } = require('./noteStore.cjs');
+
+const ALLOWED_VAULT_PAGE_KINDS = new Set([
+  'paper-card',
+  'concept',
+  'synthesis',
+  'qa',
+  'excerpt',
+  'index',
+  'log',
+  'overview',
+]);
+
+function sanitizeVaultPageKind(value) {
+  const cleaned = cleanString(value);
+  return cleaned && ALLOWED_VAULT_PAGE_KINDS.has(cleaned) ? cleaned : null;
+}
 
 // PaperQuay 笔记 Markdown vault 双向同步。
 //
@@ -113,6 +130,7 @@ function createSyncStats(vaultDir) {
     removed: 0,
     skipped: 0,
     conflicts: 0,
+    errors: [],
     total: 0,
     createdFolders: 0,
     cancelled: false,
@@ -274,11 +292,16 @@ function isConflictMarkdownFile(rel, fields) {
   return /--conflict-\d{8}-\d{6}(?:-\d+)?\.md$/i.test(path.basename(rel));
 }
 
-function buildConflictFileContent(fields, body, noteId, timestamp) {
+function buildConflictFileContent(fields, body, noteId, timestamp, extraFields = null) {
   const nextFields = { ...(fields && typeof fields === 'object' ? fields : {}) };
   delete nextFields.id;
   nextFields.conflictOf = noteId;
   nextFields.conflictAt = new Date(timestamp).toISOString();
+  if (extraFields && typeof extraFields === 'object') {
+    for (const [key, value] of Object.entries(extraFields)) {
+      if (value !== undefined) nextFields[key] = value;
+    }
+  }
   const normalizedBody = String(body || '').replace(/^\n+/, '');
   return `${encodeFrontmatter(nextFields)}\n\n${normalizedBody}${normalizedBody.endsWith('\n') ? '' : '\n'}`;
 }
@@ -678,6 +701,36 @@ function serializeBlock(node, ctx, indent = '') {
       const head = anchorId ? `> 📎 [${label}](paperquay://anchor/${anchorId})` : `> 📎 ${label}`;
       return inner ? `${head}\n${inner.split('\n').map((line) => `> ${line}`).join('\n')}` : head;
     }
+    case 'table': {
+      const tableRows = (node.content ?? []).filter((row) => row && row.type === 'tableRow');
+      if (tableRows.length === 0) return '';
+      const serializeCell = (cell) => {
+        const parts = (cell?.content ?? [])
+          .map((child) => {
+            if (!child || typeof child !== 'object') return '';
+            if (child.type === 'paragraph') return serializeChildrenInline(child, ctx);
+            return serializeBlock(child, ctx, '');
+          })
+          .filter((part) => part !== '');
+        return parts
+          .join('<br>')
+          .replace(/\r?\n/g, '<br>')
+          .replace(/(?<!\\)\|/g, '\\|')
+          .trim();
+      };
+      const serializedRows = tableRows.map((row) => (row.content ?? []).map(serializeCell));
+      const colCount = Math.max(1, ...serializedRows.map((cells) => cells.length));
+      const formatRow = (cells) => {
+        const padded = cells.length < colCount
+          ? [...cells, ...Array(colCount - cells.length).fill('')]
+          : cells;
+        return `${indent}| ${padded.join(' | ')} |`;
+      };
+      const headerLine = formatRow(serializedRows[0]);
+      const dividerLine = `${indent}| ${Array(colCount).fill('---').join(' | ')} |`;
+      const bodyLines = serializedRows.slice(1).map(formatRow);
+      return [headerLine, dividerLine, ...bodyLines].join('\n');
+    }
     case 'image': {
       const src = cleanString(node.attrs?.src);
       const alt = cleanString(node.attrs?.alt).replace(/[\\\]]/g, '\\$&');
@@ -1031,7 +1084,30 @@ function createNoteVault(context) {
   const REMOVAL_CONFIRM_MIN_COUNT = 20;
   const REMOVAL_CONFIRM_RATIO = 0.05;
 
-  function* syncVaultFlow(vaultDir, options, stats) {
+  function* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, extraFields = null) {
+    const conflictTimestamp = Date.now();
+    let conflictRel = conflictPath(rel, conflictTimestamp, 0);
+    let conflictAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, conflictRel, canonicalVaultRoot);
+    for (let seq = 1; conflictAbs && seq < 50; seq += 1) {
+      let existsAlready = false;
+      try {
+        yield { type: 'stat', abs: conflictAbs };
+        existsAlready = true;
+      } catch {
+        existsAlready = false;
+      }
+      if (!existsAlready) break;
+      conflictRel = conflictPath(rel, conflictTimestamp, seq);
+      conflictAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, conflictRel, canonicalVaultRoot);
+    }
+    if (conflictAbs) {
+      const conflictData = buildConflictFileContent(fields, body, noteId, conflictTimestamp, extraFields);
+      yield { type: 'mkdir', dir: path.dirname(conflictAbs), vaultRoot: canonicalVaultRoot };
+      yield { type: 'writeFile', abs: conflictAbs, data: conflictData, vaultRoot: canonicalVaultRoot };
+    }
+  }
+
+  function* syncVaultFlow(vaultDir, options, stats, syncGuard = { stage1CommitActive: false }) {
     yield { type: 'mkdir', dir: vaultDir };
     const canonicalVaultRoot = yield { type: 'realpath', abs: path.resolve(vaultDir) };
 
@@ -1046,6 +1122,7 @@ function createNoteVault(context) {
     const files = yield* listMarkdownFilesFlow(vaultDir, canonicalVaultRoot);
     yield YIELD_OPERATION;
     let folders = noteStore.listFolders();
+    const foldersByIdStage1 = new Map(folders.map((folder) => [folder.id, folder]));
     // 同步必须看到全量笔记：listNotes 默认只返回 500 条，用它做后续清理判断会误删文件。
     let notes = noteStore.listAllNotes({ includeDeleted: false });
     // 全量水合是同步大块，先让出事件循环再继续后续 CPU。
@@ -1064,132 +1141,207 @@ function createNoteVault(context) {
       notesById.set(note.id, note);
     };
     for (const rel of files) {
-      const abs = resolveVaultChildPath(vaultDir, rel, { canonicalVaultRoot, verifyRealpath: false });
-      if (!abs) {
-        stats.skipped += 1;
-        continue;
-      }
-      let raw;
-      let stat;
       try {
-        raw = yield { type: 'readFile', abs, encoding: 'utf8' };
-        stat = yield { type: 'stat', abs };
-      } catch {
-        stats.skipped += 1;
-        continue;
-      }
-      const { fields, body } = decodeFrontmatter(raw);
-      // 冲突副本只供用户人工审阅，绝不再次匹配原笔记 id 或当作新笔记导入。
-      if (isConflictMarkdownFile(rel, fields)) {
-        stats.skipped += 1;
-        continue;
-      }
-      const noteId = cleanString(fields.id);
-      const titleFromFile = cleanString(
-        path.basename(rel, path.extname(rel)).replace(/--[A-Za-z0-9_-]{4,}$/, ''),
-      );
-      const contentText = body.replace(/^\n+/, '').replace(/\s+$/u, '');
-      const dirSegments = path.posix
-        .dirname(rel)
-        .split('/')
-        .filter((seg) => seg && seg !== '.');
-      const tags = Array.isArray(fields.tags)
-        ? fields.tags.map((tag) => cleanString(String(tag)).replace(/^#/, '')).filter(Boolean)
-        : [];
-
-      if (noteId) {
-        const existing = noteStore.getNote({ id: noteId });
-        if (!existing) {
-          // 笔记已在应用内删除；不复活，文件留给用户自行处理。
+        const abs = resolveVaultChildPath(vaultDir, rel, { canonicalVaultRoot, verifyRealpath: false });
+        if (!abs) {
           stats.skipped += 1;
           continue;
         }
-        const contentChanged =
-          serializeNoteMarkdown(existing, papersById, notesById) !== contentText ||
-          cleanString(existing.title) !== titleFromFile;
-        const meta = manifest.metadata[noteId] || {};
-        const fileHash = contentHash(raw);
-        const fileChangedSinceExport = meta.contentHash
-          ? meta.contentHash !== fileHash
-          : contentChanged;
-        const fileUpdatedAt = Number(fields.updatedAt) || stat.mtimeMs;
-        const exportedUpdatedAt = Number(meta.exportedUpdatedAt) || Number(fields.updatedAt) || 0;
-        const dbChangedSinceExport = Boolean(meta.exportedUpdatedAt) &&
-          Number(existing.updatedAt) > exportedUpdatedAt;
-        const fileIsNewer = fileUpdatedAt > Number(existing.updatedAt) + 1000 ||
-          (!meta.exportedUpdatedAt && stat.mtimeMs > Number(existing.updatedAt) + 1000);
-
-        if (contentChanged && fileChangedSinceExport && dbChangedSinceExport) {
-          const conflictTimestamp = Date.now();
-          let conflictRel = conflictPath(rel, conflictTimestamp, 0);
-          let conflictAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, conflictRel, canonicalVaultRoot);
-          for (let seq = 1; conflictAbs && seq < 50; seq += 1) {
-            let existsAlready = false;
-            try {
-              yield { type: 'stat', abs: conflictAbs };
-              existsAlready = true;
-            } catch {
-              existsAlready = false;
-            }
-            if (!existsAlready) break;
-            conflictRel = conflictPath(rel, conflictTimestamp, seq);
-            conflictAbs = yield* resolveVerifiedVaultChildFlow(vaultDir, conflictRel, canonicalVaultRoot);
-          }
-          if (conflictAbs) {
-            const conflictData = buildConflictFileContent(fields, body, noteId, conflictTimestamp);
-            yield { type: 'mkdir', dir: path.dirname(conflictAbs) };
-            yield { type: 'writeFile', abs: conflictAbs, data: conflictData };
-          }
-          stats.conflicts += 1;
+        let raw;
+        let stat;
+        try {
+          raw = yield { type: 'readFile', abs, encoding: 'utf8' };
+          stat = yield { type: 'stat', abs };
+        } catch {
           stats.skipped += 1;
-        } else if (contentChanged && (fileIsNewer || fileChangedSinceExport)) {
-          const folderId = resolveFolderByPath(dirSegments, folders, createdFolders);
-          const saved = noteStore.updateNote({
-            id: noteId,
-            patch: {
-              title: titleFromFile || existing.title,
+          continue;
+        }
+        const { fields, body } = decodeFrontmatter(raw);
+        // 冲突副本只供用户人工审阅，绝不再次匹配原笔记 id 或当作新笔记导入。
+        if (isConflictMarkdownFile(rel, fields)) {
+          stats.skipped += 1;
+          continue;
+        }
+        const noteId = cleanString(fields.id);
+        const titleFromFile = cleanString(
+          path.basename(rel, path.extname(rel)).replace(/--[A-Za-z0-9_-]{4,}$/, ''),
+        );
+        const contentText = body.replace(/^\n+/, '').replace(/\s+$/u, '');
+        const dirSegments = path.posix
+          .dirname(rel)
+          .split('/')
+          .filter((seg) => seg && seg !== '.');
+        const tags = Array.isArray(fields.tags)
+          ? fields.tags.map((tag) => cleanString(String(tag)).replace(/^#/, '')).filter(Boolean)
+          : [];
+        const safePageKind = sanitizeVaultPageKind(fields.pageKind);
+
+        if (noteId) {
+          const existing = noteStore.getNote({ id: noteId });
+          if (!existing) {
+            // 笔记已在应用内删除；不复活，文件留给用户自行处理。
+            stats.skipped += 1;
+            continue;
+          }
+          const contentChanged =
+            serializeNoteMarkdown(existing, papersById, notesById) !== contentText ||
+            cleanString(existing.title) !== titleFromFile;
+          const meta = manifest.metadata[noteId] || {};
+          const hasBaseline = Boolean(cleanString(meta.contentHash) && Number(meta.exportedUpdatedAt) > 0);
+          const fileHash = contentHash(raw);
+          const fileChangedSinceExport = hasBaseline
+            ? meta.contentHash !== fileHash
+            : contentChanged;
+          const fieldUpdatedAt = Number(fields.updatedAt) || 0;
+          const fileUpdatedAt = Math.max(fieldUpdatedAt, Number(stat.mtimeMs) || 0);
+          const exportedUpdatedAt = Number(meta.exportedUpdatedAt) || 0;
+          const dbChangedSinceExport = hasBaseline && Number(existing.updatedAt) > exportedUpdatedAt;
+          const fileIsClearlyNewer = fileUpdatedAt > Number(existing.updatedAt) + 1000;
+          // 兼容旧版 v1 manifest（只有 manifest.files[id] 而无 metadata）：仅当 DB 未晚于文件 frontmatter updatedAt 且文件 mtime 不早于 DB 才按单向编辑导入。
+          const legacyV1FileOnlyEdit = !hasBaseline
+            && Boolean(manifest.files[noteId])
+            && fieldUpdatedAt > 0
+            && Number(existing.updatedAt) <= fieldUpdatedAt
+            && Number(stat.mtimeMs) >= Number(existing.updatedAt);
+
+          const shouldWriteConflict = contentChanged && (
+            (hasBaseline && fileChangedSinceExport && dbChangedSinceExport)
+            || (!hasBaseline && !fileIsClearlyNewer && !legacyV1FileOnlyEdit)
+          );
+          const shouldImport = contentChanged && !shouldWriteConflict && (
+            (hasBaseline && (fileChangedSinceExport || fileIsClearlyNewer))
+            || (!hasBaseline && (fileIsClearlyNewer || legacyV1FileOnlyEdit))
+          );
+
+          if (shouldWriteConflict) {
+            yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId);
+            stats.conflicts += 1;
+            stats.skipped += 1;
+          } else if (shouldImport) {
+            const effectiveAnchors = Array.isArray(existing.anchors) && existing.anchors.length > 0
+              ? existing.anchors
+              : (Array.isArray(fields.anchors) ? fields.anchors : []);
+            const nextContentJson = parseMarkdownToTiptap(contentText, {
+              anchors: effectiveAnchors,
+              papers: Array.isArray(libraryPapers) ? libraryPapers : [],
+              notes,
+            });
+            const existingAnchorIdSet = new Set(
+              (Array.isArray(existing.anchors) ? existing.anchors : [])
+                .map((anchor) => cleanString(anchor?.id))
+                .filter(Boolean),
+            );
+            const existingBodyAnchorIds = [...extractNoteAnchorIds(existing.contentJson)]
+              .filter((anchorId) => existingAnchorIdSet.has(anchorId));
+            if (existingBodyAnchorIds.length > 0) {
+              const nextAnchorIds = extractNoteAnchorIds(nextContentJson);
+              const missingAnchorIds = existingBodyAnchorIds.filter((anchorId) => !nextAnchorIds.has(anchorId));
+              if (missingAnchorIds.length > 0) {
+                yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
+                  conflictReason: 'NOTE_ANCHOR_MISSING',
+                  missingAnchorIds,
+                });
+                stats.conflicts += 1;
+                stats.skipped += 1;
+                continue;
+              }
+            }
+            const folderId = resolveFolderByPath(dirSegments, folders, createdFolders);
+            for (const folder of createdFolders) foldersByIdStage1.set(folder.id, folder);
+            let saved;
+            try {
+              saved = noteStore.updateNote({
+                id: noteId,
+                expectedUpdatedAt: existing.updatedAt,
+                patch: {
+                  title: titleFromFile || existing.title,
+                  content: contentText,
+                  contentText,
+                  contentJson: nextContentJson,
+                  contentHtml: null,
+                  tags: Array.isArray(fields.tags) ? tags : existing.tags,
+                  pageKind: safePageKind ?? existing.pageKind ?? null,
+                  folderId,
+                },
+              });
+            } catch (updateError) {
+              if (updateError?.code === 'NOTE_CONFLICT') {
+                yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
+                  conflictReason: 'NOTE_CONFLICT',
+                });
+                stats.conflicts += 1;
+                stats.skipped += 1;
+                continue;
+              }
+              throw updateError;
+            }
+            stats.imported += 1;
+            stats.updated += 1;
+            upsertLocalNote(saved);
+          } else {
+            stats.skipped += 1;
+          }
+        } else {
+          // 无 id 的新文件 → 新笔记：在不可取消提交窗口内完成建库并立即回写带 id 的 frontmatter，
+          // 避免中途异常或 cancelAutoSync() 导致下次同步反复新建重复笔记。
+          syncGuard.stage1CommitActive = true;
+          try {
+            const folderId = resolveFolderByPath(dirSegments, folders, createdFolders);
+            for (const folder of createdFolders) foldersByIdStage1.set(folder.id, folder);
+            const created = noteStore.createNote({
+              paperId: 'global-notes',
+              type: 'standalone',
+              pageKind: safePageKind,
+              title: titleFromFile,
               content: contentText,
               contentText,
               contentJson: parseMarkdownToTiptap(contentText, {
-                anchors: Array.isArray(fields.anchors) ? fields.anchors : existing.anchors,
+                anchors: Array.isArray(fields.anchors) ? fields.anchors : [],
                 papers: Array.isArray(libraryPapers) ? libraryPapers : [],
                 notes,
               }),
               contentHtml: null,
-              tags: Array.isArray(fields.tags) ? tags : existing.tags,
-              pageKind: fields.pageKind ?? existing.pageKind ?? null,
+              tags,
               folderId,
-            },
-          });
-          stats.imported += 1;
-          stats.updated += 1;
-          upsertLocalNote(saved);
-        } else {
-          stats.skipped += 1;
+            });
+            stats.imported += 1;
+            stats.created += 1;
+            manifest.files[created.id] = rel;
+            upsertLocalNote(created);
+
+            const folderPath = buildFolderPath(created.folderId, foldersByIdStage1);
+            const writtenContent = buildNoteFileContent(created, folderPath, papersById, notesById);
+            try {
+              yield { type: 'writeFile', abs, data: writtenContent, vaultRoot: canonicalVaultRoot };
+              const mtime = new Date(Number(created.updatedAt) || Date.now());
+              try {
+                yield { type: 'utimes', abs, mtime };
+              } catch {
+                // utimes 失败不影响 id 回写正确性。
+              }
+              manifest.metadata[created.id] = {
+                exportedUpdatedAt: Number(created.updatedAt) || now(),
+                contentHash: contentHash(writtenContent),
+              };
+              stats.exported += 1;
+            } catch (writeBackError) {
+              stats.errors.push({
+                file: rel,
+                stage: 'stage1-writeback',
+                message: writeBackError instanceof Error ? writeBackError.message : String(writeBackError),
+              });
+            }
+          } finally {
+            syncGuard.stage1CommitActive = false;
+          }
         }
-      } else {
-        // 无 id 的新文件 → 新笔记。
-        const folderId = resolveFolderByPath(dirSegments, folders, createdFolders);
-        const created = noteStore.createNote({
-          paperId: 'global-notes',
-          type: 'standalone',
-          pageKind: fields.pageKind ?? null,
-          title: titleFromFile,
-          content: contentText,
-          contentText,
-          contentJson: parseMarkdownToTiptap(contentText, {
-            anchors: Array.isArray(fields.anchors) ? fields.anchors : [],
-            papers: Array.isArray(libraryPapers) ? libraryPapers : [],
-            notes,
-          }),
-          contentHtml: null,
-          tags,
-          folderId,
+      } catch (fileError) {
+        stats.errors.push({
+          file: rel,
+          stage: 'stage1-import',
+          message: fileError instanceof Error ? fileError.message : String(fileError),
         });
-        stats.imported += 1;
-        stats.created += 1;
-        manifest.files[created.id] = rel;
-        upsertLocalNote(created);
+        stats.skipped += 1;
       }
     }
 
@@ -1360,14 +1512,16 @@ function createNoteVault(context) {
         handle.requested = true;
       },
     };
+    const syncGuard = { stage1CommitActive: false };
     const shouldCancel = () =>
-      handle.requested || Boolean(externalCancelled && externalCancelled());
+      !syncGuard.stage1CommitActive &&
+      (handle.requested || Boolean(externalCancelled && externalCancelled()));
     const driveOptions = {
       stats,
       shouldCancel,
       background: options.background === true,
     };
-    const run = () => driveFlow(syncVaultFlow(vaultDir, options, stats), driveOptions);
+    const run = () => driveFlow(syncVaultFlow(vaultDir, options, stats, syncGuard), driveOptions);
 
     if (options.background === true) {
       // 后台（调度器）同步：登记到 activeAutoSyncHandles 并排队等待前序同步结束；

@@ -24,7 +24,7 @@ const MCP_BUNDLE_OPTIONS = Object.freeze({
   format: 'cjs',
   target: 'node22',
   outfile: path.join(repoRoot, MCP_BUNDLE_OUT_DIR, MCP_BUNDLE_OUT_FILE),
-  external: ['sqlite-vec', 'sqlite-vec-*'],
+  external: ['electron', 'sqlite-vec', 'sqlite-vec-*'],
   legalComments: 'none',
   logLevel: 'warning',
 });

@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const {
@@ -16,7 +17,7 @@ const {
   readZipWithAdm,
   safeFileName,
 } = require('./utils.cjs');
-const { DEFAULT_DOWNLOAD_MAX_BYTES, downloadUrlToFile } = require('./httpIO.cjs');
+const { DEFAULT_DOWNLOAD_MAX_BYTES, assertSafeRemoteUrl, downloadUrlToFile } = require('./httpIO.cjs');
 const { getPdfPageCount, planPdfSplits, splitPdfFiles } = require('./pdfSplitter.cjs');
 const { mergeMineruParseResults } = require('./mineruMerge.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
@@ -27,26 +28,48 @@ function normalizeEndpoint(value) {
   return cleanString(value).replace(/\/+$/, '');
 }
 
+function normalizeHostname(hostname) {
+  return String(hostname ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+}
+
 function isPrivateIpv4(hostname) {
-  const parts = hostname.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+  if (typeof hostname !== 'string' || !net.isIPv4(hostname)) {
     return false;
   }
+  const parts = hostname.split('.').map(Number);
   return (
-    parts[0] === 10 ||
-    (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
-    (parts[0] === 192 && parts[1] === 168) ||
-    (parts[0] === 169 && parts[1] === 254) ||
-    parts[0] === 127
+    parts[0] === 10
+    || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31)
+    || (parts[0] === 192 && parts[1] === 168)
+    || parts[0] === 127
   );
 }
 
+function isLocalOrPrivateMineruHost(hostname) {
+  const normalized = normalizeHostname(hostname);
+  if (!normalized) return false;
+  if (normalized === 'localhost' || normalized === '::1') return true;
+  if (
+    normalized.length > '.local'.length
+    && !normalized.startsWith('.')
+    && !normalized.includes('..')
+    && normalized.endsWith('.local')
+  ) {
+    return true;
+  }
+  return isPrivateIpv4(normalized);
+}
+
 /**
- * MinerU 端点白名单：官方云端 + 本机/局域网自建服务。
+ * MinerU 端点白名单：官方云端（仅 HTTPS）+ 本机/局域网自建服务（不含 169.254.0.0/16 链路本地/云元数据段）。
  *
  * 不再与配置文件的 mineruApiBaseUrl 比对——配置文件是渲染层可写的，
  * 渲染层能同时改「配置端点」和「请求端点」，这个比对挡不住它。这里只允许
- * 云端官方主机与回环/私有地址，阻断把本地 PDF 上传到公网攻击者主机。
+ * 云端官方主机与回环/RFC1918/.local 地址，阻断把本地 PDF 上传到公网攻击者主机。
  */
 function isAllowedMineruEndpoint(value) {
   const raw = normalizeEndpoint(value);
@@ -62,16 +85,16 @@ function isAllowedMineruEndpoint(value) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
 
-  const hostname = parsed.hostname.toLowerCase();
+  const hostname = normalizeHostname(parsed.hostname);
   let officialHost = '';
   try {
-    officialHost = new URL(MINERU_API_BASE).hostname.toLowerCase();
+    officialHost = normalizeHostname(new URL(MINERU_API_BASE).hostname);
   } catch {}
 
-  if (officialHost && hostname === officialHost) return true;
-  if (hostname === 'localhost' || hostname === '::1' || hostname === '[::1]') return true;
-  if (hostname.endsWith('.local')) return true;
-  return isPrivateIpv4(hostname);
+  if (officialHost && hostname === officialHost) {
+    return parsed.protocol === 'https:';
+  }
+  return isLocalOrPrivateMineruHost(hostname);
 }
 
 function safeRealpathSync(filePath) {
@@ -215,6 +238,7 @@ const DEFAULT_MINERU_TRANSFER_TIMEOUT_MS = 180_000;
 const DEFAULT_MINERU_POLL_MAX_RETRIES = 5;
 const DEFAULT_MINERU_POLL_RETRY_BASE_MS = 1_500;
 const MAX_MINERU_POLL_RETRY_DELAY_MS = 30_000;
+const MAX_MINERU_REDIRECTS = 5;
 
 const MAX_CLOUD_PAGES_PER_BATCH = 200;
 const DEFAULT_SPLIT_CHUNK_PAGES = 150;
@@ -229,12 +253,12 @@ function isOfficialMineruCloudEndpoint(value) {
   let officialHost = '';
   try {
     parsed = new URL(raw);
-    officialHost = new URL(MINERU_API_BASE).hostname.toLowerCase();
+    officialHost = normalizeHostname(new URL(MINERU_API_BASE).hostname);
   } catch {
     return false;
   }
 
-  return Boolean(officialHost && parsed.hostname.toLowerCase() === officialHost);
+  return Boolean(officialHost && normalizeHostname(parsed.hostname) === officialHost);
 }
 
 /**
@@ -290,6 +314,13 @@ function createHttpStatusError(label, status, bodyText) {
 }
 
 function isRetryablePollError(error) {
+  if (
+    error?.code === 'SSRF_BLOCKED'
+    || error?.code === 'HTTP_TOO_MANY_REDIRECTS'
+    || error?.code === 'HTTP_REDIRECT_UNSUPPORTED'
+  ) {
+    return false;
+  }
   const status = typeof error?.httpStatus === 'number' ? error.httpStatus : null;
   if (status === 401 || status === 403) return false;
   if (status === 429 || (status !== null && status >= 500 && status < 600)) return true;
@@ -345,57 +376,278 @@ function sleepWithSignal(delayMs, signal) {
   });
 }
 
-async function downloadMineruZipToTempFile({
+/**
+ * @param {string} code
+ * @param {string} message
+ * @param {unknown} [cause]
+ */
+function createTransferSecurityError(code, message, cause) {
+  /** @type {Error & { code?: string; cause?: unknown; isNonRetryableApiError?: boolean }} */
+  const error = new Error(message);
+  error.code = code;
+  error.isNonRetryableApiError = true;
+  if (cause !== undefined) error.cause = cause;
+  return error;
+}
+
+function getResponseHeader(response, name) {
+  if (!response?.headers) return null;
+  if (typeof response.headers.get === 'function') {
+    return response.headers.get(name);
+  }
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(response.headers)) {
+    if (key.toLowerCase() === target && typeof value === 'string') {
+      return value;
+    }
+  }
+  return null;
+}
+
+/**
+ * 校验 MinerU 传输 URL（上传 uploadUrl、结果包 full_zip_url 及重定向跳转目标）。
+ * - 官方云端模式：强制 https、禁止内嵌凭据，经 httpIO.assertSafeRemoteUrl 校验 DNS 并阻断回环/私有/链路本地/保留地址。
+ * - 自建本地/局域网模式：严格限制在本地/RFC1918/.local 信任边界内且阻断 169.254.0.0/16 与公网外泄。
+ *
+ * @param {string} rawUrl
+ * @param {string} [apiBaseUrl]
+ * @param {{ label?: string; lookup?: Function; failClosedOnLookupError?: boolean }} [options]
+ * @returns {Promise<URL>}
+ */
+async function validateMineruTransferUrl(rawUrl, apiBaseUrl = MINERU_API_BASE, options = {}) {
+  const label = cleanString(options?.label) || 'MinerU transfer';
+  const trimmedUrl = cleanString(rawUrl);
+  if (!trimmedUrl) {
+    throw createTransferSecurityError('SSRF_BLOCKED', `${label} URL is empty`);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmedUrl);
+  } catch {
+    throw createTransferSecurityError('SSRF_BLOCKED', `${label} URL is invalid`);
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw createTransferSecurityError('SSRF_BLOCKED', `${label} URL must use http or https`);
+  }
+  if (parsed.username || parsed.password) {
+    throw createTransferSecurityError('SSRF_BLOCKED', `${label} URL with embedded credentials is not allowed`);
+  }
+
+  const normalizedBase = normalizeEndpoint(apiBaseUrl) || MINERU_API_BASE;
+  if (!isAllowedMineruEndpoint(normalizedBase)) {
+    throw createTransferSecurityError(
+      'SSRF_BLOCKED',
+      `MinerU API endpoint is not allowed: ${normalizedBase}`,
+    );
+  }
+
+  if (isOfficialMineruCloudEndpoint(normalizedBase)) {
+    if (parsed.protocol !== 'https:') {
+      throw createTransferSecurityError(
+        'SSRF_BLOCKED',
+        `${label} URL in official MinerU cloud mode must use https`,
+      );
+    }
+    return await assertSafeRemoteUrl(parsed.toString(), {
+      lookup: options?.lookup,
+      failClosedOnLookupError: options?.failClosedOnLookupError,
+    });
+  }
+
+  // 自建本地/局域网模式：严格限定本地/RFC1918/.local 边界，阻断公网外泄与 169.254.0.0/16。
+  const hostname = normalizeHostname(parsed.hostname);
+  if (!isLocalOrPrivateMineruHost(hostname) || !isAllowedMineruEndpoint(parsed.toString())) {
+    throw createTransferSecurityError(
+      'SSRF_BLOCKED',
+      `${label} URL is outside the allowed local/LAN MinerU boundary: ${parsed.origin}`,
+    );
+  }
+
+  if (typeof options?.lookup === 'function' && net.isIP(hostname) === 0) {
+    let resolved;
+    try {
+      resolved = await options.lookup(hostname, { all: true });
+    } catch (error) {
+      if (error?.code === 'SSRF_BLOCKED') throw error;
+      throw createTransferSecurityError(
+        'SSRF_BLOCKED',
+        `${label} host could not be resolved within local/LAN boundary: ${hostname}`,
+        error,
+      );
+    }
+    const records = (Array.isArray(resolved) ? resolved : (resolved ? [resolved] : []))
+      .filter((record) => record && typeof record.address === 'string' && record.address.trim());
+    if (records.length === 0) {
+      throw createTransferSecurityError(
+        'SSRF_BLOCKED',
+        `${label} host returned no DNS records: ${hostname}`,
+      );
+    }
+    for (const record of records) {
+      const addr = normalizeHostname(record.address);
+      if (addr !== '::1' && !isPrivateIpv4(addr)) {
+        throw createTransferSecurityError(
+          'SSRF_BLOCKED',
+          `${label} host resolved outside the allowed local/LAN MinerU boundary: ${hostname}`,
+        );
+      }
+    }
+  }
+
+  return parsed;
+}
+
+/**
+ * 禁用自动跨边界重定向，逐跳重验 validateMineruTransferUrl 并在跨源时剥离 Authorization。
+ *
+ * @param {{
+ *   url: string;
+ *   apiBaseUrl: string;
+ *   fetchFn: Function;
+ *   label: string;
+ *   timeoutMs: number;
+ *   signal?: AbortSignal;
+ *   method?: string;
+ *   headers?: Record<string, string>;
+ *   body?: any;
+ *   validateInitialUrl?: boolean;
+ *   lookup?: Function;
+ *   failClosedOnLookupError?: boolean;
+ * }} params
+ */
+async function fetchWithValidatedMineruRedirects({
   url,
-  tempZipPath,
+  apiBaseUrl,
+  fetchFn,
+  label,
   timeoutMs,
-  maxBytes,
   signal,
-  fetchImpl,
-  downloadUrlToFileImpl,
+  method = 'GET',
+  headers,
+  body,
+  validateInitialUrl = true,
+  lookup,
+  failClosedOnLookupError,
 }) {
-  if (typeof downloadUrlToFileImpl === 'function') {
-    await downloadUrlToFileImpl(url, tempZipPath, {
-      timeoutMs,
-      maxBytes,
-      signal,
-      label: 'MinerU zip download',
-    });
-    return;
+  const validationOpts = { label, lookup, failClosedOnLookupError };
+  let currentParsed = validateInitialUrl
+    ? await validateMineruTransferUrl(url, apiBaseUrl, validationOpts)
+    : new URL(url);
+  let currentUrl = currentParsed.toString();
+  let currentOrigin = currentParsed.origin;
+  let activeHeaders = headers ? { ...headers } : undefined;
+  let activeMethod = method;
+  let activeBody = body;
+
+  const hasBudget = typeof timeoutMs === 'number' && timeoutMs > 0;
+  const deadline = hasBudget ? Date.now() + timeoutMs : 0;
+
+  for (let hop = 0; hop <= MAX_MINERU_REDIRECTS; hop += 1) {
+    throwIfAborted(signal);
+    let remainingMs = timeoutMs;
+    if (hasBudget) {
+      remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        const timeoutErr = createTransferSecurityError(
+          'HTTP_TIMEOUT',
+          `${label} request timed out after ${timeoutMs} ms`,
+        );
+        timeoutErr.isNonRetryableApiError = false;
+        throw timeoutErr;
+      }
+    }
+
+    /** @type {RequestInit} */
+    const init = {
+      ...(activeMethod && activeMethod !== 'GET' ? { method: activeMethod } : {}),
+      ...(activeHeaders ? { headers: activeHeaders } : {}),
+      ...(activeBody !== undefined ? { body: activeBody } : {}),
+      redirect: 'manual',
+      signal: combineAbortSignals(signal, remainingMs),
+    };
+
+    const response = await fetchFn(currentUrl, init);
+    if (response.status >= 300 && response.status < 400) {
+      const location = getResponseHeader(response, 'location');
+      if (!location) {
+        return response;
+      }
+      await response.body?.cancel?.().catch(() => {});
+      if (hop === MAX_MINERU_REDIRECTS) {
+        throw createTransferSecurityError(
+          'HTTP_TOO_MANY_REDIRECTS',
+          `${label} exceeded maximum redirect hops`,
+        );
+      }
+      let nextUrlString;
+      try {
+        nextUrlString = new URL(location, currentUrl).toString();
+      } catch {
+        throw createTransferSecurityError(
+          'SSRF_BLOCKED',
+          `${label} returned malformed redirect location`,
+        );
+      }
+      const nextParsed = await validateMineruTransferUrl(nextUrlString, apiBaseUrl, validationOpts);
+      if (response.status === 303 && activeMethod !== 'GET' && activeMethod !== 'HEAD') {
+        if (activeMethod === 'PUT') {
+          throw createTransferSecurityError(
+            'HTTP_REDIRECT_UNSUPPORTED',
+            `${label} returned HTTP 303 redirect on PUT upload`,
+          );
+        }
+        activeMethod = 'GET';
+        activeBody = undefined;
+      }
+      if (nextParsed.origin !== currentOrigin && activeHeaders) {
+        const stripped = { ...activeHeaders };
+        for (const key of Object.keys(stripped)) {
+          if (key.toLowerCase() === 'authorization') {
+            delete stripped[key];
+          }
+        }
+        activeHeaders = Object.keys(stripped).length > 0 ? stripped : undefined;
+      }
+      currentParsed = nextParsed;
+      currentUrl = nextParsed.toString();
+      currentOrigin = nextParsed.origin;
+      continue;
+    }
+
+    return response;
   }
 
-  if (typeof fetchImpl !== 'function') {
-    await downloadUrlToFile(url, tempZipPath, {
-      timeoutMs,
-      maxBytes,
-      signal,
-      label: 'MinerU zip download',
-    });
-    return;
-  }
+  throw createTransferSecurityError(
+    'HTTP_TOO_MANY_REDIRECTS',
+    `${label} exceeded maximum redirect hops`,
+  );
+}
 
-  // 测试注入自定义 fetchImpl 时仍严格落盘到临时文件并执行同口径大小/超时/取消限制。
-  await fsp.mkdir(path.dirname(tempZipPath), { recursive: true });
-  const zipResponse = await fetchImpl(url, {
-    signal: combineAbortSignals(signal, timeoutMs),
-  });
+async function writeResponseToTempFile(zipResponse, tempZipPath, { maxBytes, signal }) {
   if (!zipResponse.ok) {
+    await zipResponse.body?.cancel?.().catch(() => {});
     throw new Error(`MinerU zip download failed: HTTP ${zipResponse.status}`);
   }
-  const declared = Number(zipResponse.headers?.get?.('content-length'));
+  const declared = Number(getResponseHeader(zipResponse, 'content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) {
+    await zipResponse.body?.cancel?.().catch(() => {});
     /** @type {Error & { code?: string }} */
     const err = new Error(`MinerU zip download response exceeds the ${maxBytes} byte limit`);
     err.code = 'HTTP_RESPONSE_TOO_LARGE';
     throw err;
   }
 
+  await fsp.mkdir(path.dirname(tempZipPath), { recursive: true });
+
   if (zipResponse.body && typeof zipResponse.body.getReader === 'function') {
+    const partialPath = `${tempZipPath}.${crypto.randomBytes(6).toString('hex')}.partial`;
     const reader = zipResponse.body.getReader();
     let handle;
     let total = 0;
     try {
-      handle = await fsp.open(tempZipPath, 'w', 0o600);
+      handle = await fsp.open(partialPath, 'wx', 0o600);
       for (;;) {
         throwIfAborted(signal);
         const { done, value } = await reader.read();
@@ -411,9 +663,14 @@ async function downloadMineruZipToTempFile({
         }
         await handle.write(value);
       }
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      await fsp.rename(partialPath, tempZipPath);
     } finally {
       try { reader.releaseLock(); } catch {}
       if (handle) await handle.close().catch(() => {});
+      await fsp.rm(partialPath, { force: true }).catch(() => {});
     }
     return;
   }
@@ -426,6 +683,85 @@ async function downloadMineruZipToTempFile({
     throw err;
   }
   await fsp.writeFile(tempZipPath, buffer);
+}
+
+/**
+ * @param {{
+ *   url: string;
+ *   apiBaseUrl?: string;
+ *   tempZipPath: string;
+ *   timeoutMs: number;
+ *   maxBytes: number;
+ *   signal?: AbortSignal;
+ *   fetchImpl?: Function;
+ *   downloadUrlToFileImpl?: Function;
+ *   dnsLookup?: Function;
+ * }} params
+ */
+async function downloadMineruZipToTempFile({
+  url,
+  apiBaseUrl = MINERU_API_BASE,
+  tempZipPath,
+  timeoutMs,
+  maxBytes,
+  signal,
+  fetchImpl,
+  downloadUrlToFileImpl,
+  dnsLookup,
+}) {
+  const isOfficialCloud = isOfficialMineruCloudEndpoint(apiBaseUrl);
+  const failClosedOnLookupError =
+    typeof fetchImpl === 'function' && dnsLookup === undefined ? false : undefined;
+
+  const validatedUrl = await validateMineruTransferUrl(url, apiBaseUrl, {
+    label: 'MinerU zip download',
+    lookup: dnsLookup,
+    failClosedOnLookupError,
+  });
+  const safeUrl = validatedUrl.toString();
+
+  if (typeof downloadUrlToFileImpl === 'function') {
+    await downloadUrlToFileImpl(safeUrl, tempZipPath, {
+      timeoutMs,
+      maxBytes,
+      signal,
+      label: 'MinerU zip download',
+      ssrfGuard: isOfficialCloud,
+      ...(dnsLookup !== undefined ? { lookup: dnsLookup } : {}),
+    });
+    return;
+  }
+
+  // 官方云端模式且未注入自定义 fetchImpl：走 httpIO.downloadUrlToFile(ssrfGuard: true)，
+  // 获得 DNS 钉扎防重绑定、逐跳重定向 SSRF 校验与流式原子落盘。
+  if (typeof fetchImpl !== 'function' && isOfficialCloud) {
+    await downloadUrlToFile(safeUrl, tempZipPath, {
+      timeoutMs,
+      maxBytes,
+      signal,
+      label: 'MinerU zip download',
+      ssrfGuard: true,
+      ...(dnsLookup !== undefined ? { lookup: dnsLookup } : {}),
+    });
+    return;
+  }
+
+  // 自建本地/局域网模式（或测试注入自定义 fetchImpl）：强制 redirect: 'manual' 逐跳校验
+  // validateMineruTransferUrl，阻断跨边界重定向外泄或访问 169.254.0.0/16，并流式限额落盘。
+  const fetchFn = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const zipResponse = await fetchWithValidatedMineruRedirects({
+    url: safeUrl,
+    apiBaseUrl,
+    fetchFn,
+    label: 'MinerU zip download',
+    timeoutMs,
+    signal,
+    method: 'GET',
+    validateInitialUrl: false,
+    lookup: dnsLookup,
+    failClosedOnLookupError,
+  });
+  await writeResponseToTempFile(zipResponse, tempZipPath, { maxBytes, signal });
 }
 
 async function readMineruJsonResponse(response, label) {
@@ -457,9 +793,12 @@ async function runSingleMineruParse({
   extractDir,
   fetchImpl,
   downloadUrlToFileImpl,
+  dnsLookup,
   signal,
 }) {
   const fetchFn = typeof fetchImpl === 'function' ? fetchImpl : fetch;
+  const failClosedOnLookupError =
+    typeof fetchImpl === 'function' && dnsLookup === undefined ? false : undefined;
   const abortSignal = signal ?? options.signal;
   const uploadUrlEndpoint = `${apiBaseUrl}/file-urls/batch`;
   const requestTimeoutMs =
@@ -506,13 +845,18 @@ async function runSingleMineruParse({
     throwIfAborted(abortSignal);
     const candidateToken = tokens[(startKeyIndex + attempt) % tokens.length];
     try {
-      const uploadResponse = await fetchFn(uploadUrlEndpoint, {
+      const uploadResponse = await fetchWithValidatedMineruRedirects({
+        url: uploadUrlEndpoint,
+        apiBaseUrl,
+        fetchFn,
+        label: 'MinerU upload URL',
+        timeoutMs: requestTimeoutMs,
+        signal: abortSignal,
         method: 'POST',
         headers: {
           Authorization: `Bearer ${candidateToken}`,
           'Content-Type': 'application/json',
         },
-        signal: combineAbortSignals(abortSignal, requestTimeoutMs),
         body: JSON.stringify({
           enable_formula: enableFormula,
           enable_table: enableTable,
@@ -520,6 +864,9 @@ async function runSingleMineruParse({
           model_version: modelVersion,
           files: [{ name: fileName, data_id: dataId, is_ocr: isOcr }],
         }),
+        validateInitialUrl: false,
+        lookup: dnsLookup,
+        failClosedOnLookupError,
       });
       const uploadEnvelope = await readRequestJson(uploadResponse, 'MinerU upload URL');
 
@@ -539,7 +886,11 @@ async function runSingleMineruParse({
       uploadUrl = curUploadUrl;
       break;
     } catch (error) {
-      if (abortSignal?.aborted) {
+      if (
+        abortSignal?.aborted
+        || error?.code === 'SSRF_BLOCKED'
+        || error?.code === 'HTTP_TOO_MANY_REDIRECTS'
+      ) {
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -559,10 +910,24 @@ async function runSingleMineruParse({
   }
 
   throwIfAborted(abortSignal);
-  const putResponse = await fetchFn(uploadUrl, {
+  const validatedUploadUrl = await validateMineruTransferUrl(uploadUrl, apiBaseUrl, {
+    label: 'MinerU PDF upload',
+    lookup: dnsLookup,
+    failClosedOnLookupError,
+  });
+  const pdfBuffer = await fsp.readFile(pdfPath);
+  const putResponse = await fetchWithValidatedMineruRedirects({
+    url: validatedUploadUrl.toString(),
+    apiBaseUrl,
+    fetchFn,
+    label: 'MinerU PDF upload',
+    timeoutMs: uploadTimeoutMs,
+    signal: abortSignal,
     method: 'PUT',
-    body: await fsp.readFile(pdfPath),
-    signal: combineAbortSignals(abortSignal, uploadTimeoutMs),
+    body: pdfBuffer,
+    validateInitialUrl: false,
+    lookup: dnsLookup,
+    failClosedOnLookupError,
   });
   if (!putResponse.ok) throw new Error(`MinerU PDF upload failed: HTTP ${putResponse.status}`);
 
@@ -584,9 +949,18 @@ async function runSingleMineruParse({
 
     let statusEnvelope;
     try {
-      const statusResponse = await fetchFn(`${apiBaseUrl}/extract-results/batch/${batchId}`, {
+      const statusResponse = await fetchWithValidatedMineruRedirects({
+        url: `${apiBaseUrl}/extract-results/batch/${batchId}`,
+        apiBaseUrl,
+        fetchFn,
+        label: 'MinerU status',
+        timeoutMs: requestTimeoutMs,
+        signal: abortSignal,
+        method: 'GET',
         headers: { Authorization: `Bearer ${activeToken}`, Accept: '*/*' },
-        signal: combineAbortSignals(abortSignal, requestTimeoutMs),
+        validateInitialUrl: false,
+        lookup: dnsLookup,
+        failClosedOnLookupError,
       });
       statusEnvelope = await readMineruJsonResponse(statusResponse, 'MinerU status');
       consecutivePollErrors = 0;
@@ -665,12 +1039,14 @@ async function runSingleMineruParse({
   try {
     await downloadMineruZipToTempFile({
       url: finalResult.full_zip_url,
+      apiBaseUrl,
       tempZipPath,
       timeoutMs: downloadTimeoutMs,
       maxBytes: maxZipDownloadBytes,
       signal: abortSignal,
       fetchImpl,
       downloadUrlToFileImpl,
+      dnsLookup,
     });
     const zipBuffer = await fsp.readFile(tempZipPath);
     extracted = await readZipWithAdm(
@@ -694,7 +1070,7 @@ async function runSingleMineruParse({
 }
 
 function createMineruCommands(context) {
-  const { appPaths, appSettings, pathPolicy, fetchImpl, downloadUrlToFileImpl } = context;
+  const { appPaths, appSettings, pathPolicy, fetchImpl, downloadUrlToFileImpl, dnsLookup } = context;
 
   return {
     async run_mineru_cloud_parse({ options }) {
@@ -783,6 +1159,7 @@ function createMineruCommands(context) {
           extractDir: singleExtractDir,
           fetchImpl,
           downloadUrlToFileImpl,
+          dnsLookup,
         });
       }
 
@@ -812,6 +1189,7 @@ function createMineruCommands(context) {
           extractDir: singleExtractDir,
           fetchImpl,
           downloadUrlToFileImpl,
+          dnsLookup,
         });
       }
 
@@ -861,6 +1239,7 @@ function createMineruCommands(context) {
                 extractDir: partExtractDir,
                 fetchImpl,
                 downloadUrlToFileImpl,
+                dnsLookup,
                 signal: splitAbortController.signal,
               });
 
@@ -936,8 +1315,11 @@ module.exports = {
   MAX_CLOUD_FILE_SIZE_BYTES,
   buildSplitWorkDir,
   createMineruCommands,
+  downloadMineruZipToTempFile,
   isAllowedMineruEndpoint,
   isOfficialMineruCloudEndpoint,
+  isPrivateIpv4,
   planMineruCloudSplits,
   resolveExtractDir,
+  validateMineruTransferUrl,
 };

@@ -262,9 +262,15 @@ function resolveElectronFuseConfig(packager) {
   if (
     configured?.enableEmbeddedAsarIntegrityValidation !== true
     || configured?.onlyLoadAppFromAsar !== true
+    || configured?.enableNodeOptionsEnvironmentVariable !== false
+    || configured?.enableNodeCliInspectArguments !== false
+    || configured?.enableCookieEncryption !== true
+    || configured?.runAsNode === false
   ) {
     throw new Error(
-      'electronFuses must enable enableEmbeddedAsarIntegrityValidation and onlyLoadAppFromAsar.',
+      'electronFuses must enable enableEmbeddedAsarIntegrityValidation, onlyLoadAppFromAsar, '
+        + 'enableCookieEncryption (with runAsNode kept enabled for MCP) and disable '
+        + 'enableNodeOptionsEnvironmentVariable and enableNodeCliInspectArguments.',
     );
   }
 
@@ -272,16 +278,21 @@ function resolveElectronFuseConfig(packager) {
     return packager.generateFuseConfig(configured);
   }
 
-  // 兜底：只显式写入必需的两项，其余 fuse 保持继承默认值。
+  // 兜底：显式写入全部受控 Fuse，保持 runAsNode 为 true 以兼容安装版 MCP。
   return {
     version: FuseVersion.V1,
+    [FuseV1Options.RunAsNode]: configured.runAsNode ?? true,
+    [FuseV1Options.EnableCookieEncryption]: true,
+    [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
+    [FuseV1Options.EnableNodeCliInspectArguments]: false,
     [FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true,
     [FuseV1Options.OnlyLoadAppFromAsar]: true,
   };
 }
 
 async function assertPackagedElectronFuses(context, { readFuseWire = getCurrentFuseWire } = {}) {
-  const fuseConfig = resolveElectronFuseConfig(context.packager);
+  // app-builder-lib >= 26.18 将 generateFuseConfig 改为 async；await 同时兼容同步与异步实现。
+  const fuseConfig = await resolveElectronFuseConfig(context.packager);
   if (typeof context.packager.addElectronFuses !== 'function') {
     throw new Error('The packager cannot apply Electron fuses; ASAR integrity cannot be verified.');
   }
@@ -294,17 +305,35 @@ async function assertPackagedElectronFuses(context, { readFuseWire = getCurrentF
 
   const executablePath = electronExecutablePath(context);
   const wire = await readFuseWire(executablePath);
-  if (
-    wire?.[FuseV1Options.EnableEmbeddedAsarIntegrityValidation] !== FuseState.ENABLE
-    || wire?.[FuseV1Options.OnlyLoadAppFromAsar] !== FuseState.ENABLE
-  ) {
+  const mismatched = [];
+  if (wire?.[FuseV1Options.EnableEmbeddedAsarIntegrityValidation] !== FuseState.ENABLE) {
+    mismatched.push('EnableEmbeddedAsarIntegrityValidation=ENABLE');
+  }
+  if (wire?.[FuseV1Options.OnlyLoadAppFromAsar] !== FuseState.ENABLE) {
+    mismatched.push('OnlyLoadAppFromAsar=ENABLE');
+  }
+  if (wire?.[FuseV1Options.EnableNodeOptionsEnvironmentVariable] !== FuseState.DISABLE) {
+    mismatched.push('EnableNodeOptionsEnvironmentVariable=DISABLE');
+  }
+  if (wire?.[FuseV1Options.EnableNodeCliInspectArguments] !== FuseState.DISABLE) {
+    mismatched.push('EnableNodeCliInspectArguments=DISABLE');
+  }
+  if (wire?.[FuseV1Options.EnableCookieEncryption] !== FuseState.ENABLE) {
+    mismatched.push('EnableCookieEncryption=ENABLE');
+  }
+  if (wire?.[FuseV1Options.RunAsNode] !== FuseState.ENABLE) {
+    mismatched.push('RunAsNode=ENABLE');
+  }
+  if (mismatched.length > 0) {
     throw new Error(
-      `Packaged Electron binary is missing the required ASAR integrity fuses: ${executablePath}`,
+      `Packaged Electron binary is missing required security/ASAR integrity fuses (${mismatched.join(', ')}): ${executablePath}`,
     );
   }
 
   console.log(
-    '[afterPack] verified Electron fuses: EnableEmbeddedAsarIntegrityValidation + OnlyLoadAppFromAsar',
+    '[afterPack] verified Electron fuses: RunAsNode=on, EnableCookieEncryption=on, '
+      + 'EnableNodeOptionsEnvironmentVariable=off, EnableNodeCliInspectArguments=off, '
+      + 'EnableEmbeddedAsarIntegrityValidation=on, OnlyLoadAppFromAsar=on',
   );
 }
 

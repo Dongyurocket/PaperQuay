@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { NoteMutationOptions } from '../../../services/notes';
 import type { UpdateNoteRequest } from '../../../types/notes';
+import { useReaderQaBridgeStore } from '../../../stores/useReaderQaBridgeStore';
 import { resolveReaderNoteAnchorTarget } from '../documentReaderNotes';
 import { noteDisplayTitle } from '../../notes/notesDisplay';
 import { createPdfTextCache } from '../pdfTextCache';
@@ -461,6 +462,17 @@ export function useReaderQa(
     void handleGeneratePaperSummary();
   }, [handleGeneratePaperSummary]);
 
+  const assistantSidebarPropsRef = useRef(assistantSidebarProps);
+  assistantSidebarPropsRef.current = assistantSidebarProps;
+
+  useEffect(() => {
+    useReaderQaBridgeStore.getState().setTabBridge(tabId, assistantSidebarProps);
+  }, [assistantSidebarProps, tabId]);
+
+  useEffect(() => () => {
+    useReaderQaBridgeStore.getState().removeTabBridge(tabId);
+  }, [tabId]);
+
   // 任一问答会话在跑都算该标签 busy：切换标签不会中止回答，标签不能被挂载预算卸载。
   const qaRunning = qaRunningSessionIds.length > 0;
   const bridgeState = useMemo<ReaderTabBridgeState>(
@@ -468,7 +480,7 @@ export function useReaderQa(
       translating,
       qaRunning,
       translatedCount,
-      assistantSidebarProps,
+      assistantSidebarProps: assistantSidebarPropsRef.current,
       onDetachAssistant: handleOpenFloatingAssistant,
       onAttachAssistant: handleAttachAssistant,
       onTranslate: handleBridgeTranslate,
@@ -478,7 +490,6 @@ export function useReaderQa(
       onGenerateSummary: handleBridgeGenerateSummary,
     }),
     [
-      assistantSidebarProps,
       handleAttachAssistant,
       handleBridgeCancelTranslate,
       handleBridgeCloudParse,
@@ -494,11 +505,11 @@ export function useReaderQa(
 
   useEffect(() => {
     onBridgeStateChange(tabId, bridgeState);
-
-    return () => {
-      onBridgeStateChange(tabId, null);
-    };
   }, [bridgeState, onBridgeStateChange, tabId]);
+
+  useEffect(() => () => {
+    onBridgeStateChange(tabId, null);
+  }, [onBridgeStateChange, tabId]);
 
   return {
     activeNoteTitle,

@@ -272,31 +272,28 @@ function getPaperGraphNeighbors(service, {
 
     if (includeCitations && getTableColumns(db, 'paper_references').size > 0) {
       const refCols = getTableColumns(db, 'paper_references');
-      const unstructuredSelect = refCols.has('unstructured') ? ', unstructured' : '';
-      const refRows = db.prepare(`
-        SELECT paper_id AS paperId, seq, doi, title, authors, year${unstructuredSelect}
-        FROM paper_references
-        ORDER BY paper_id, seq
-      `).all();
-      /** @type {Map<string, Array<Record<string, any>>>} */
-      const refsByPaper = new Map();
-      for (const row of refRows) {
-        const list = refsByPaper.get(row.paperId) ?? [];
-        list.push({
-          doi: row.doi || null,
-          title: row.title || null,
-          authors: row.authors || null,
-          year: row.year || null,
-          unstructured: row.unstructured || null,
-          seq: row.seq ?? null,
-        });
-        refsByPaper.set(row.paperId, list);
-      }
+      const hasUnstructured = refCols.has('unstructured');
+      const unstructuredSelect = hasUnstructured ? ', unstructured' : '';
+      const mapRefRow = (/** @type {any} */ row) => ({
+        doi: row.doi || null,
+        title: row.title || null,
+        authors: row.authors || null,
+        year: row.year || null,
+        unstructured: row.unstructured || null,
+        seq: row.seq ?? null,
+      });
 
       const refIndex = buildLocalPaperReferenceIndex(papersList);
       const citesSeen = new Set();
+      // 出边仅查 WHERE paper_id = ?，避免全表扫描 paper_references。
+      const targetRefRows = db.prepare(`
+        SELECT paper_id AS paperId, seq, doi, title, authors, year${unstructuredSelect}
+        FROM paper_references
+        WHERE paper_id = ?
+        ORDER BY seq
+      `).all(targetPaper.id);
       const targetCandidates = extractPaperReferenceCandidates({
-        references: refsByPaper.get(targetPaper.id) ?? [],
+        references: targetRefRows.map(mapRefRow),
       });
       for (const candidate of targetCandidates) {
         const matched = findReferencedPaper(candidate, targetPaper, refIndex);
@@ -310,24 +307,81 @@ function getPaperGraphNeighbors(service, {
         if (cites.length >= safeLimit) break;
       }
 
-      const citedBySeen = new Set();
-      for (const sourcePaper of papersList) {
-        if (sourcePaper.id === targetPaper.id) continue;
-        const candidates = extractPaperReferenceCandidates({
-          references: refsByPaper.get(sourcePaper.id) ?? [],
-        });
-        for (const candidate of candidates) {
-          const matched = findReferencedPaper(candidate, sourcePaper, refIndex);
-          if (!matched || matched.id !== targetPaper.id || citedBySeen.has(sourcePaper.id)) continue;
-          citedBySeen.add(sourcePaper.id);
-          const matchedByDoi = Boolean(candidate.doi && refIndex.paperByDoi.get(candidate.doi)?.id === matched.id);
-          citedBy.push({
-            ...summarizePaper(sourcePaper),
-            matchedByDoi,
-          });
-          break;
+      // 入边 citedBy：先在 SQL 中按 targetPaper 的规范化 DOI 或标题核心词初筛候选集，再走 JS 模糊匹配。
+      const prefilterClauses = [];
+      /** @type {Array<string | number>} */
+      const prefilterParams = [targetPaper.id];
+      const normalizedDoi = cleanString(targetPaper.doi)
+        .toLowerCase()
+        .replace(/^https?:\/\/(?:dx\.)?doi\.org\//, '')
+        .replace(/^doi:\s*/, '');
+      if (normalizedDoi) {
+        prefilterClauses.push('LOWER(doi) LIKE ?');
+        prefilterParams.push(`%${normalizedDoi}%`);
+        if (hasUnstructured) {
+          prefilterClauses.push('LOWER(unstructured) LIKE ?');
+          prefilterParams.push(`%${normalizedDoi}%`);
         }
-        if (citedBy.length >= safeLimit) break;
+      }
+      const titleTokens = cleanString(targetPaper.title)
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((token) => token.length >= 4)
+        .sort((left, right) => right.length - left.length);
+      const uniqueCoreTokens = [...new Set(titleTokens)].slice(0, 3);
+      for (const token of uniqueCoreTokens) {
+        prefilterClauses.push('LOWER(title) LIKE ?');
+        prefilterParams.push(`%${token}%`);
+        if (hasUnstructured) {
+          prefilterClauses.push('LOWER(unstructured) LIKE ?');
+          prefilterParams.push(`%${token}%`);
+        }
+      }
+      if (prefilterClauses.length === 0) {
+        const cleanTitle = cleanString(targetPaper.title).toLowerCase();
+        if (cleanTitle) {
+          prefilterClauses.push('LOWER(title) LIKE ?');
+          prefilterParams.push(`%${cleanTitle}%`);
+          if (hasUnstructured) {
+            prefilterClauses.push('LOWER(unstructured) LIKE ?');
+            prefilterParams.push(`%${cleanTitle}%`);
+          }
+        }
+      }
+
+      if (prefilterClauses.length > 0) {
+        const incomingRows = db.prepare(`
+          SELECT paper_id AS paperId, seq, doi, title, authors, year${unstructuredSelect}
+          FROM paper_references
+          WHERE paper_id != ? AND (${prefilterClauses.join(' OR ')})
+          ORDER BY paper_id, seq
+        `).all(...prefilterParams);
+        /** @type {Map<string, Array<Record<string, any>>>} */
+        const incomingByPaper = new Map();
+        for (const row of incomingRows) {
+          const list = incomingByPaper.get(row.paperId) ?? [];
+          list.push(mapRefRow(row));
+          incomingByPaper.set(row.paperId, list);
+        }
+
+        const citedBySeen = new Set();
+        for (const [sourcePaperId, sourceRefs] of incomingByPaper) {
+          const sourcePaper = paperById.get(sourcePaperId);
+          if (!sourcePaper || sourcePaper.id === targetPaper.id) continue;
+          const candidates = extractPaperReferenceCandidates({ references: sourceRefs });
+          for (const candidate of candidates) {
+            const matched = findReferencedPaper(candidate, sourcePaper, refIndex);
+            if (!matched || matched.id !== targetPaper.id || citedBySeen.has(sourcePaper.id)) continue;
+            citedBySeen.add(sourcePaper.id);
+            const matchedByDoi = Boolean(candidate.doi && refIndex.paperByDoi.get(candidate.doi)?.id === matched.id);
+            citedBy.push({
+              ...summarizePaper(sourcePaper),
+              matchedByDoi,
+            });
+            break;
+          }
+          if (citedBy.length >= safeLimit) break;
+        }
       }
     } else if (includeCitations) {
       warnings.push('Library has no paper_references table; local citations are empty.');

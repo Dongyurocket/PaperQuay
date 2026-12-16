@@ -20,6 +20,7 @@ export interface BackgroundTask {
   completed?: number | null;
   total?: number | null;
   error?: string;
+  onCancel?: () => void;
   startedAt: number;
   updatedAt: number;
 }
@@ -30,6 +31,8 @@ export interface BackgroundTaskUpsert {
   title: string;
   completed?: number | null;
   total?: number | null;
+  /** 省略时沿用已有运行中任务的 onCancel；传 null 可显式清除。 */
+  onCancel?: (() => void) | null;
 }
 
 export interface ProgressPublishGate {
@@ -146,12 +149,17 @@ export function upsertBackgroundTask(input: BackgroundTaskUpsert): BackgroundTas
   const now = Date.now();
   const completed = input.completed ?? null;
   const total = input.total ?? null;
+  const resolvedOnCancel =
+    input.onCancel === undefined
+      ? (current?.status === 'running' ? current.onCancel : undefined)
+      : (input.onCancel ?? undefined);
   const unchanged = current
     && current.kind === input.kind
     && current.title === input.title
     && current.status === 'running'
     && (current.completed ?? null) === completed
     && (current.total ?? null) === total
+    && current.onCancel === resolvedOnCancel
     && !current.error;
 
   if (unchanged && current) {
@@ -166,6 +174,7 @@ export function upsertBackgroundTask(input: BackgroundTaskUpsert): BackgroundTas
     status: 'running',
     completed,
     total,
+    ...(resolvedOnCancel ? { onCancel: resolvedOnCancel } : {}),
     startedAt: current?.startedAt ?? now,
     updatedAt: now,
   };
@@ -187,6 +196,7 @@ export function finishBackgroundTask(id: string): BackgroundTask | null {
     ...current,
     status: 'success',
     error: undefined,
+    onCancel: undefined,
     updatedAt: Date.now(),
   };
   tasks.set(id, next);

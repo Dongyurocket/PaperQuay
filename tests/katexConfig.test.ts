@@ -386,3 +386,25 @@ test('real ReactMarkdown pipeline keeps top-level and list-level indented code b
   assert.ok(listCodeEl, `expected <pre><code> inside <li> for 6-space indented block:\n${insideList.html}`);
   assert.equal(listCodeEl.textContent?.trim(), '$$x = 1$$');
 });
+
+test('A4: normalizeLegacyTexFonts handles unclosed and deeply nested legacy fonts in linear time without ReDoS', () => {
+  // Contextual & standalone equivalence
+  assert.equal(preprocessLatexForKatex(String.raw`x_{\rm max} + y^{\bf T}`), String.raw`x_{{\mathrm{max}}} + y^{{\mathbf{T}}}`);
+  assert.equal(preprocessLatexForKatex(String.raw`{\rm A + {\bf B}}`), String.raw`\mathrm{A + \mathbf{B}}`);
+
+  // Adversarial unclosed input with 250 control sequences (previously exponential O(2^n))
+  const unclosedControlWords = `{\\rm ${'\\a'.repeat(250)}`;
+  const t0 = performance.now();
+  const out1 = preprocessLatexForKatex(unclosedControlWords);
+  const elapsed1 = performance.now() - t0;
+  assert.ok(elapsed1 < 10, `unclosed legacy font took ${elapsed1.toFixed(2)}ms (expected < 10ms)`);
+  assert.equal(out1, unclosedControlWords);
+
+  // Adversarial nested unclosed braces
+  const nestedUnclosed = '{\\rm '.repeat(250) + 'x';
+  const t1 = performance.now();
+  const out2 = preprocessLatexForKatex(nestedUnclosed);
+  const elapsed2 = performance.now() - t1;
+  assert.ok(elapsed2 < 10, `nested unclosed legacy font took ${elapsed2.toFixed(2)}ms (expected < 10ms)`);
+  assert.equal(out2, nestedUnclosed);
+});

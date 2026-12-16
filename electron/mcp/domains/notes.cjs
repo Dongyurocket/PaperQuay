@@ -524,36 +524,6 @@ function updateNote(service, {
       .map((/** @type {any} */ anchor) => cleanString(anchor?.id))
       .filter(Boolean);
 
-    if (typeof content === 'string' && existingAnchorIds.length > 0) {
-      const missingAnchorIds = existingAnchorIds
-        .filter((/** @type {string} */ anchorId) => !content.includes(`paperquay://anchor/${anchorId}`));
-      if (missingAnchorIds.length > 0) {
-        /** @type {Error & { code?: string; details?: Record<string, unknown> }} */
-        const error = new Error(
-          `NOTE_ANCHOR_MISSING: content is missing anchors ${missingAnchorIds.join(', ')}. `
-          + 'Keep each anchor link (paperquay://anchor/<id>), or update only title/tags/folder/pageKind.',
-        );
-        error.code = 'NOTE_ANCHOR_MISSING';
-        error.details = { noteId: idValue, missingAnchorIds, retry: 'preserve-anchors' };
-        throw error;
-      }
-    }
-
-    if (contentJson !== undefined && existingAnchorIds.length > 0) {
-      const nextAnchorIds = extractNoteAnchorIds(contentJson);
-      const missingAnchorIds = existingAnchorIds.filter((/** @type {string} */ anchorId) => !nextAnchorIds.has(anchorId));
-      if (missingAnchorIds.length > 0) {
-        /** @type {Error & { code?: string; details?: Record<string, unknown> }} */
-        const error = new Error(
-          `NOTE_ANCHOR_MISSING: contentJson is missing anchors ${missingAnchorIds.join(', ')}. `
-          + 'Keep every noteAnchorBlock/noteAnchorLink, or update only title/tags/folder/pageKind.',
-        );
-        error.code = 'NOTE_ANCHOR_MISSING';
-        error.details = { noteId: idValue, missingAnchorIds, retry: 'preserve-anchors' };
-        throw error;
-      }
-    }
-
     if (typeof content === 'string') {
       const papers = service.listPaperStubsReadOnly();
       patch.contentJson = parseMarkdownToTiptap(content, {
@@ -561,6 +531,21 @@ function updateNote(service, {
         notes: store.listNotes({ includeDeleted: false }),
         anchors: existing.anchors ?? [],
       });
+    }
+
+    if ((typeof content === 'string' || contentJson !== undefined) && existingAnchorIds.length > 0) {
+      const nextAnchorIds = extractNoteAnchorIds(patch.contentJson);
+      const missingAnchorIds = existingAnchorIds.filter((/** @type {string} */ anchorId) => !nextAnchorIds.has(anchorId));
+      if (missingAnchorIds.length > 0) {
+        /** @type {Error & { code?: string; details?: Record<string, unknown> }} */
+        const error = new Error(
+          `NOTE_ANCHOR_MISSING: ${contentJson !== undefined ? 'contentJson' : 'content'} is missing anchors ${missingAnchorIds.join(', ')}. `
+          + 'Keep every noteAnchorBlock/noteAnchorLink (paperquay://anchor/<id>), or update only title/tags/folder/pageKind.',
+        );
+        error.code = 'NOTE_ANCHOR_MISSING';
+        error.details = { noteId: idValue, missingAnchorIds, retry: 'preserve-anchors' };
+        throw error;
+      }
     }
     const note = store.updateNote({
       id: idValue,

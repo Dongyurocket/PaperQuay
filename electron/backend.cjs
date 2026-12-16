@@ -22,6 +22,7 @@ const { createQaSessionStore } = require('./backend/qaSessionStore.cjs');
 const { createRetainPdfIntegration } = require('./backend/retainPdfIntegration.cjs');
 const { cleanupRetiredAgentData } = require('./backend/agentRetiredCleanup.cjs');
 const { createUpdateCommands } = require('./backend/updateCommands.cjs');
+const { removeDesktopRunMarker } = require('./backend/desktopRunMarker.cjs');
 const { externalWriteRevisions, readExternalWriteMarker } = require('./backend/externalWriteMarker.cjs');
 const { perfMark, perfMeasure } = require('./perfTrace.cjs');
 const { validateIpcArgs, validateIpcResult } = require('./ipcCommandRegistry.cjs');
@@ -179,7 +180,10 @@ function createRagStoreSafely(appPaths) {
   }
 }
 
-function createBackend({ app }) {
+/**
+ * @param {{ app: any; shutdownBackend?: (options?: { timeoutMs?: number }) => Promise<any> }} options
+ */
+function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
   perfMark('backend:init-start');
   const appPaths = createAppPaths(app);
   cleanupLegacyBackupSettings(appPaths.libraryDatabasePath);
@@ -283,6 +287,39 @@ function createBackend({ app }) {
     return closePromise;
   }
 
+  /**
+   * Quit path: stop accepting note work, wait (bounded) for the queue to drain,
+   * then tear down the stores. Returns the drain summary for logging.
+   */
+  async function shutdown({ timeoutMs = 2500 } = {}) {
+    const budget = Math.max(0, Number(timeoutMs) || 0);
+    const deadline = budget > 0 ? Date.now() + budget : Number.POSITIVE_INFINITY;
+    let drained = { drained: true, timedOut: false, pending: 0 };
+    try {
+      drained = await context.noteIndexer.closeWhenIdle({ timeoutMs: budget });
+    } catch (error) {
+      console.warn('[paperquay] Note index drain before shutdown failed.', error);
+    }
+    const remaining = Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : null;
+    const closeResult = await closeBackend({ ragCloseTimeoutMs: remaining });
+    return {
+      ...drained,
+      ragStoreClosed: !closeResult?.timedOut && !closeResult?.failed,
+      ragStoreCloseTimedOut: Boolean(closeResult?.timedOut),
+    };
+  }
+
+  context.shutdownBackend = async (options = {}) => {
+    if (typeof externalShutdownBackend === 'function') {
+      return externalShutdownBackend(options);
+    }
+    const summary = await shutdown(options);
+    try {
+      removeDesktopRunMarker(appPaths.dataDir);
+    } catch {}
+    return summary;
+  };
+
   /** @type {Record<string, any>} */
   const commands = {
     ...fileCommands,
@@ -311,10 +348,12 @@ function createBackend({ app }) {
   );
   commands.library_set_rag_membership = (args) => setLibraryRagMembership({
     store,
+    ragStore,
     withPaperRagLock: paperRagLock.withPaperRagLock,
   }, args);
   commands.library_set_category_rag_membership = (args) => setCategoryRagMembership({
     store,
+    ragStore,
     withPaperRagLock: paperRagLock.withPaperRagLock,
   }, args);
   commands.library_clear_paper_rag_index = (args) => clearPaperRagIndex({
@@ -342,27 +381,7 @@ function createBackend({ app }) {
       }
     },
     close: closeBackend,
-    /**
-     * Quit path: stop accepting note work, wait (bounded) for the queue to drain,
-     * then tear down the stores. Returns the drain summary for logging.
-     */
-    async shutdown({ timeoutMs = 2500 } = {}) {
-      const budget = Math.max(0, Number(timeoutMs) || 0);
-      const deadline = budget > 0 ? Date.now() + budget : Number.POSITIVE_INFINITY;
-      let drained = { drained: true, timedOut: false, pending: 0 };
-      try {
-        drained = await context.noteIndexer.closeWhenIdle({ timeoutMs: budget });
-      } catch (error) {
-        console.warn('[paperquay] Note index drain before shutdown failed.', error);
-      }
-      const remaining = Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : null;
-      const closeResult = await closeBackend({ ragCloseTimeoutMs: remaining });
-      return {
-        ...drained,
-        ragStoreClosed: !closeResult?.timedOut && !closeResult?.failed,
-        ragStoreCloseTimedOut: Boolean(closeResult?.timedOut),
-      };
-    },
+    shutdown,
     invoke: createCommandInvoker(commands),
   };
 }

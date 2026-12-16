@@ -1450,15 +1450,16 @@ function evidenceKindFor(
   return 'text';
 }
 
-function buildSafeCitationPreview(results: RagRetrievalResult[]): string {
-  const raw = results
-    .map((result) => normalizeChunkText(result.text))
-    .filter(Boolean)
-    .join('\n\n');
-  if (raw.length <= 480) {
+const MAX_CITATION_PREVIEW_CHARS = 480;
+export const MAX_SYNTHESIS_SOURCE_TEXT_CHARS = 1_800;
+
+export type SynthesisCitationSource = DocumentChatCitation & { text?: string };
+
+function clipSafeCitationText(raw: string, maxChars: number): string {
+  if (raw.length <= maxChars) {
     return raw;
   }
-  const clipped = raw.slice(0, 480);
+  const clipped = raw.slice(0, maxChars);
   const fenceCount = (clipped.match(/\$\$/g) ?? []).length;
   if (fenceCount % 2 === 1) {
     const lastOpen = clipped.lastIndexOf('$$');
@@ -1467,6 +1468,120 @@ function buildSafeCitationPreview(results: RagRetrievalResult[]): string {
     }
   }
   return clipped;
+}
+
+function buildSafeCitationPreview(results: RagRetrievalResult[]): string {
+  const raw = results
+    .map((result) => normalizeChunkText(result.text))
+    .filter(Boolean)
+    .join('\n\n');
+  return clipSafeCitationText(raw, MAX_CITATION_PREVIEW_CHARS);
+}
+
+function normalizeSynthesisDocumentKey(key: string | null | undefined): string {
+  return typeof key === 'string' ? key.trim().replace(/^native-library:/, '') : '';
+}
+
+function extractSynthesisCitationNumber(citation: DocumentChatCitation): string | null {
+  for (const candidate of [citation.label, citation.id]) {
+    const raw = typeof candidate === 'string' ? candidate.trim().replace(/^\[|\]$/g, '') : '';
+    const match = raw.match(/^(?:S|cite:)?([1-9]\d*)$/i);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+function parseSynthesisSectionsFromDocumentText(documentText: string | undefined): Map<string, string> {
+  const sections = new Map<string, string>();
+  if (!documentText?.trim()) return sections;
+  const headerPattern = /^# Source \[S([1-9]\d*)\][ \t]*\r?\n/gm;
+  const matches = [...documentText.matchAll(headerPattern)];
+  for (let i = 0; i < matches.length; i += 1) {
+    const current = matches[i];
+    const sourceNum = current[1];
+    const start = (current.index ?? 0) + current[0].length;
+    const end = i + 1 < matches.length ? (matches[i + 1].index ?? documentText.length) : documentText.length;
+    const rawSection = documentText.slice(start, end).trim();
+    if (!rawSection) continue;
+    const firstNewline = rawSection.indexOf('\n');
+    const body = firstNewline >= 0 ? rawSection.slice(firstNewline + 1).trim() : rawSection;
+    if (body && !sections.has(sourceNum)) {
+      sections.set(sourceNum, body);
+    }
+  }
+  return sections;
+}
+
+function resolveRetrievalTextForCitation(
+  citation: DocumentChatCitation,
+  retrievals: RagRetrievalResult[] | undefined,
+): string {
+  if (!retrievals?.length || !citation.chunkId) return '';
+  const citeDocKey = normalizeSynthesisDocumentKey(citation.documentKey ?? citation.paperId);
+  const exactMatches = citeDocKey
+    ? retrievals.filter(
+        (result) =>
+          result.sourceType === citation.sourceType &&
+          normalizeSynthesisDocumentKey(result.documentKey) === citeDocKey,
+      )
+    : [];
+  const sameSource = exactMatches.length > 0
+    ? exactMatches
+    : retrievals.filter(
+        (result) =>
+          result.sourceType === citation.sourceType &&
+          (!normalizeSynthesisDocumentKey(result.documentKey) || !citeDocKey),
+      );
+  const anchor = sameSource.find((result) => result.chunkId === citation.chunkId);
+  if (!anchor) return '';
+  const expanded = sameSource.filter(
+    (result) => result.retrievalRole === 'context' && result.expandedFrom === anchor.chunkId,
+  );
+  return [anchor, ...expanded]
+    .map((result) => normalizeChunkText(result.text))
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function buildSynthesisSources(input: {
+  citations: DocumentChatCitation[];
+  retrievals?: RagRetrievalResult[];
+  documentText?: string;
+  maxCharsPerSource?: number;
+}): SynthesisCitationSource[] {
+  const maxChars =
+    typeof input.maxCharsPerSource === 'number' &&
+    Number.isFinite(input.maxCharsPerSource) &&
+    input.maxCharsPerSource > 0
+      ? Math.floor(input.maxCharsPerSource)
+      : MAX_SYNTHESIS_SOURCE_TEXT_CHARS;
+  const sectionBodies = parseSynthesisSectionsFromDocumentText(input.documentText);
+
+  return input.citations.map((citation) => {
+    const existingText =
+      'text' in citation && typeof (citation as SynthesisCitationSource).text === 'string'
+        ? normalizeChunkText((citation as SynthesisCitationSource).text ?? '')
+        : '';
+    const sourceNum = extractSynthesisCitationNumber(citation);
+    const sectionText = sourceNum ? normalizeChunkText(sectionBodies.get(sourceNum) ?? '') : '';
+    const retrievalText = resolveRetrievalTextForCitation(citation, input.retrievals);
+    const fallbackPreview = normalizeChunkText(citation.previewText ?? '');
+
+    const rawText =
+      existingText ||
+      (sectionText && sectionText.length >= retrievalText.length ? sectionText : retrievalText) ||
+      sectionText ||
+      fallbackPreview;
+
+    if (!rawText) {
+      return { ...citation };
+    }
+
+    return {
+      ...citation,
+      text: clipSafeCitationText(rawText, maxChars),
+    };
+  });
 }
 
 function buildCitation(

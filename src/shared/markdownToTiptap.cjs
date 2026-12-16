@@ -1,4 +1,6 @@
 // Shared by Vite and Electron. Markdown is an interchange format, not the note store.
+const { noteAnchorBlockFromAnchor } = require('./noteAnchorBlocks.cjs');
+
 const MAX_TABLE_ROW_CONTINUATIONS = 12;
 
 function findClosingBackticks(text, start, tickCount) {
@@ -199,7 +201,13 @@ function isTableStopLine(line) {
 }
 
 function parseMarkdownToTiptap(markdown, options = {}) {
-  const anchors = new Set((options.anchors || []).map((anchor) => anchor.id));
+  const anchorsById = new Map();
+  for (const anchor of Array.isArray(options.anchors) ? options.anchors : []) {
+    if (anchor && typeof anchor.id === 'string' && anchor.id) {
+      anchorsById.set(anchor.id, anchor);
+    }
+  }
+  const anchors = new Set(anchorsById.keys());
   const papers = options.papers || [];
   const notes = options.notes || [];
   const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
@@ -470,6 +478,29 @@ function parseMarkdownToTiptap(markdown, options = {}) {
       if (/^>\s?/.test(line)) {
         const quoted = [];
         while (i < input.length && /^>\s?/.test(input[i])) quoted.push(input[i++].replace(/^>\s?/, ''));
+        const anchorBlockMatch = quoted[0]?.trim().match(/^📎\s*\[([^\]\n]+)\]\(paperquay:\/\/anchor\/([^)]+)\)\s*$/);
+        if (anchorBlockMatch && anchorsById.has(anchorBlockMatch[2])) {
+          const anchorLabel = anchorBlockMatch[1].trim();
+          const anchorRecord = anchorsById.get(anchorBlockMatch[2]);
+          const needsFallbackLabel =
+            !anchorRecord.label &&
+            !anchorRecord.pdfLocation?.pageNumber &&
+            typeof anchorRecord.pageIndex !== 'number' &&
+            anchorLabel;
+          result.push(
+            noteAnchorBlockFromAnchor(
+              needsFallbackLabel ? { ...anchorRecord, label: anchorLabel } : anchorRecord,
+            ),
+          );
+          const trailingQuoted = quoted.slice(1);
+          if (trailingQuoted.some((entry) => entry.trim())) {
+            const parsedTrailing = blocks(trailingQuoted);
+            if (parsedTrailing.length) {
+              result.push({ type: 'blockquote', content: parsedTrailing });
+            }
+          }
+          continue;
+        }
         const parsed = blocks(quoted);
         result.push({ type: 'blockquote', content: parsed.length ? parsed : [{ type: 'paragraph' }] });
         continue;

@@ -295,10 +295,16 @@ export function useReaderLibraryPreview({
         return;
       }
 
-      setItemParseStatusMap((current) => ({
-        ...current,
-        ...Object.fromEntries(nextEntries),
-      }));
+      setItemParseStatusMap((current) => {
+        let changed = false;
+        for (const [workspaceId, parsed] of nextEntries) {
+          if (current[workspaceId] !== parsed) {
+            changed = true;
+            break;
+          }
+        }
+        return changed ? { ...current, ...Object.fromEntries(nextEntries) } : current;
+      });
     })();
 
     return () => {
@@ -757,41 +763,6 @@ export function useReaderLibraryPreview({
           return 'loaded';
         }
 
-        if (!summaryModelPreset || !summaryModelPreset.apiKey.trim() || !summaryModelPreset.baseUrl.trim()) {
-          setLibraryPreviewStates((current) => ({
-            ...current,
-            [item.workspaceId]: {
-              summary: null,
-              loading: false,
-              error: '',
-              operation: allowGenerate
-                ? createPaperTaskState(
-                    'overview',
-                    'error',
-                    l(
-                      '概览模型尚未配置完成，请检查 Base URL、模型名称和 API Key。',
-                      'The overview model is not configured yet. Check the Base URL, model name, and API key.',
-                    ),
-                    100,
-                    100,
-                  )
-                : current[item.workspaceId]?.operation ?? null,
-              hasBlocks: Boolean(documentText.trim()) || previewContext.blocks.length > 0,
-              blockCount: previewContext.blocks.length,
-              currentPdfName: previewContext.currentPdfName,
-              currentJsonName: previewContext.currentJsonName,
-              statusMessage: l(
-                '概览模型尚未配置完成，请检查 Base URL、模型名称和 API Key。',
-                'The overview model is not configured yet. Check the Base URL, model name, and API key.',
-              ),
-              sourceKey,
-            },
-          }));
-          setPreferredPreferencesSection('models');
-          setPreferencesOpen(true);
-          return 'skipped';
-        }
-
         if (!force && cachedState?.summary && cachedState.sourceKey === sourceKey) {
           setLibraryPreviewStates((current) => ({
             ...current,
@@ -833,6 +804,39 @@ export function useReaderLibraryPreview({
               sourceKey,
             },
           }));
+          return 'skipped';
+        }
+
+        if (!summaryModelPreset || !summaryModelPreset.apiKey.trim() || !summaryModelPreset.baseUrl.trim()) {
+          setLibraryPreviewStates((current) => ({
+            ...current,
+            [item.workspaceId]: {
+              summary: null,
+              loading: false,
+              error: '',
+              operation: createPaperTaskState(
+                'overview',
+                'error',
+                l(
+                  '概览模型尚未配置完成，请检查 Base URL、模型名称和 API Key。',
+                  'The overview model is not configured yet. Check the Base URL, model name, and API key.',
+                ),
+                100,
+                100,
+              ),
+              hasBlocks: Boolean(documentText.trim()) || previewContext.blocks.length > 0,
+              blockCount: previewContext.blocks.length,
+              currentPdfName: previewContext.currentPdfName,
+              currentJsonName: previewContext.currentJsonName,
+              statusMessage: l(
+                '概览模型尚未配置完成，请检查 Base URL、模型名称和 API Key。',
+                'The overview model is not configured yet. Check the Base URL, model name, and API key.',
+              ),
+              sourceKey,
+            },
+          }));
+          setPreferredPreferencesSection('models');
+          setPreferencesOpen(true);
           return 'skipped';
         }
 

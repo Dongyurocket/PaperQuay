@@ -25,7 +25,6 @@ import {
 import {
   NOTE_CHANGED_EVENT,
   emitJumpToNoteAnchor,
-  emitNoteChanged,
   emitOpenLibraryPaper,
   type NoteChangedEventDetail,
 } from '../../app/appEvents';
@@ -33,7 +32,6 @@ import { listAllLibraryPapers } from '../../services/library';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { noteDisplayTitle } from './notesDisplay';
 import { useNotesStore } from '../../stores/useNotesStore';
-import { shouldNotifyExternalNoteChange } from '../../stores/notesSelection.ts';
 import { normalizeNotePaperTarget } from './notePaperTarget';
 import { useTabsStore, type NoteTab } from '../../stores/useTabsStore';
 import type { LiteraturePaper } from '../../types/library';
@@ -48,7 +46,6 @@ import {
   syncNotesVaultNow,
   updateNotesVaultSettings,
   rebuildNotesIndex,
-  getNote,
   getNotesIndexStatus,
   type NotesVaultSyncStats,
 } from '../../services/notes';
@@ -95,8 +92,18 @@ const NOTE_FOLDERS_MIGRATION_KEY = 'paperquay:note-folders-migrated:v1';
 const UNCATEGORIZED_FOLDER_ID = '__uncategorized__';
 const NOTE_DRAG_MIME = 'application/x-paperquay-note-id';
 const NOTES_WORKSPACE_EDITOR_SOURCE_ID = 'paperquay:notes-workspace-editor';
-const EXTERNAL_NOTES_WRITE = externalWrite.EXTERNAL_NOTES_WRITE_EVENT ?? 'paperquay:external-notes-write';
+const EXTERNAL_NOTE_WRITE_SOURCE_ID = 'external-write';
 const EXTERNAL_LIBRARY_WRITE = externalWrite.EXTERNAL_LIBRARY_WRITE_EVENT ?? 'paperquay:external-library-write';
+
+function hasNoteDragMime(dataTransfer: DataTransfer | null | undefined): boolean {
+  const types = dataTransfer?.types;
+  if (!types) return false;
+  const maybeDomList = types as unknown as { contains?: (value: string) => boolean };
+  if (typeof maybeDomList.contains === 'function') {
+    return maybeDomList.contains(NOTE_DRAG_MIME);
+  }
+  return Array.from(types).includes(NOTE_DRAG_MIME);
+}
 
 type FolderEditDraft =
   | { kind: 'create'; parentId: string | null; value: string }
@@ -1315,7 +1322,9 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
       if (detail.noteId.startsWith('folder:')) {
         window.setTimeout(() => {
           void refreshFolders();
-          void loadNotes();
+          if (detail.sourceId !== EXTERNAL_NOTE_WRITE_SOURCE_ID) {
+            void loadNotes();
+          }
         }, 0);
         return;
       }
@@ -1332,9 +1341,10 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         handleDeletedNote(detail.noteId);
       }
 
-      // 自身工作区或同一 store 发起的变更已原地更新列表与标签，忽略回声避免重复全量拉取。
+      // 自身工作区、同一 store 或顶层外部同步桥已刷新列表与标签，忽略回声避免重复全量拉取。
       if (
         detail.sourceId === NOTES_WORKSPACE_EDITOR_SOURCE_ID ||
+        detail.sourceId === EXTERNAL_NOTE_WRITE_SOURCE_ID ||
         useNotesStore.getState().isOwnNoteChange?.(detail)
       ) {
         return;
@@ -1349,48 +1359,6 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     window.addEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
     return () => window.removeEventListener(NOTE_CHANGED_EVENT, handleNoteChanged);
   }, [handleDeletedNote, l, loadNotes, refreshFolders, refreshTags, updateNoteTabTitle]);
-
-  // MCP/外部进程写入笔记：刷新列表，并按 noteId 逐个比较版本，只通知真正
-  // 变化的笔记。旧实现把所有打开的标签一律标记为「外部更新」，会产生假冲突。
-  useEffect(() => {
-    const handleExternalWrite = () => {
-      void (async () => {
-        await Promise.all([
-          loadNotes().catch(() => undefined),
-          refreshTags().catch(() => undefined),
-          refreshFolders().catch(() => undefined),
-        ]);
-        const loadedNotes = new Map(
-          useNotesStore.getState().notes.map((note) => [note.id, note]),
-        );
-        const openTabs = useTabsStore.getState().tabs.filter((tab) => tab.type === 'note');
-        for (const tab of openTabs) {
-          if (tab.type !== 'note') continue;
-          try {
-            const note = await getNote(tab.noteId);
-            if (!note) {
-              handleDeletedNote(tab.noteId);
-              continue;
-            }
-            const previous = loadedNotes.get(note.id);
-            // 版本未变化（或外部写的是别的论文/笔记）时保持原状。
-            if (!shouldNotifyExternalNoteChange(previous, note)) continue;
-            emitNoteChanged({
-              noteId: note.id,
-              action: 'updated',
-              note,
-              sourceId: 'external-write',
-            });
-          } catch {
-            // 笔记可能已被外部删除；列表刷新会移除对应条目。
-          }
-        }
-      })();
-    };
-
-    window.addEventListener(EXTERNAL_NOTES_WRITE, handleExternalWrite);
-    return () => window.removeEventListener(EXTERNAL_NOTES_WRITE, handleExternalWrite);
-  }, [handleDeletedNote, loadNotes, refreshFolders, refreshTags]);
 
   const handleCreateNote = useCallback((targetFolderId: string | null = activeFolderId) => {
     const folderId =
@@ -1421,9 +1389,12 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
   }, [notes, updateWorkspaceNote]);
 
   const handleNoteDragStart = useCallback((event: DragEvent<HTMLElement>, note: Note) => {
-    event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData(NOTE_DRAG_MIME, note.id);
-    event.dataTransfer.setData('text/plain', noteDisplayTitle(note.title, l));
+    setDraggingNoteId(note.id);
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData(NOTE_DRAG_MIME, note.id);
+      event.dataTransfer.setData('text/plain', noteDisplayTitle(note.title, l));
+    }
   }, [l]);
 
   const handleNoteDragEnd = useCallback(() => {
@@ -1432,9 +1403,11 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
   }, []);
 
   const handleFolderDragOver = useCallback((event: DragEvent<HTMLElement>, folder: NoteFolder) => {
-    if (!draggingNoteId) return;
+    if (!draggingNoteId && !hasNoteDragMime(event.dataTransfer)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = 'move';
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'move';
+    }
     setDragOverFolderId(folder.id);
     if ((childrenByParent.get(folder.id) ?? []).length > 0) {
       setExpandedFolderIds((current) => new Set(current).add(folder.id));
@@ -1449,17 +1422,19 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
   const handleFolderDrop = useCallback((event: DragEvent<HTMLElement>, folder: NoteFolder) => {
     event.preventDefault();
-    const noteId = event.dataTransfer.getData(NOTE_DRAG_MIME);
+    const noteId = event.dataTransfer?.getData(NOTE_DRAG_MIME) || draggingNoteId;
     setDraggingNoteId(null);
     setDragOverFolderId(null);
     if (!noteId) return;
     moveNoteToFolder(noteId, folder.id);
-  }, [moveNoteToFolder]);
+  }, [draggingNoteId, moveNoteToFolder]);
 
   const handleUncategorizedDragOver = useCallback((event: DragEvent<HTMLElement>) => {
-    if (!draggingNoteId) return;
+    if (!draggingNoteId && !hasNoteDragMime(event.dataTransfer)) return;
     event.preventDefault();
-    event.dataTransfer.dropEffect = 'move';
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'move';
+    }
     setDragOverFolderId(UNCATEGORIZED_FOLDER_ID);
   }, [draggingNoteId]);
 
@@ -1471,12 +1446,12 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
   const handleUncategorizedDrop = useCallback((event: DragEvent<HTMLElement>) => {
     event.preventDefault();
-    const noteId = event.dataTransfer.getData(NOTE_DRAG_MIME);
+    const noteId = event.dataTransfer?.getData(NOTE_DRAG_MIME) || draggingNoteId;
     setDraggingNoteId(null);
     setDragOverFolderId(null);
     if (!noteId) return;
     moveNoteToFolder(noteId, null);
-  }, [moveNoteToFolder]);
+  }, [draggingNoteId, moveNoteToFolder]);
 
   const handleOpenPaper = useCallback((paperId: string, location?: PaperReferenceLocation) => {
     const pageIndex = typeof location?.pageIndex === 'number' ? location.pageIndex : null;

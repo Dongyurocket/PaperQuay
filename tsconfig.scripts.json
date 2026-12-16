@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.electron.json",
+  "compilerOptions": {
+    "checkJs": true,
+    "noEmit": true
+  },
+  "include": [
+    "scripts/bundle-mcp.cjs",
+    "scripts/bundle-preload.cjs",
+    "scripts/bundleMcpConfig.cjs",
+    "scripts/mcp-doctor.cjs",
+    "scripts/sync-mcp-config.cjs",
+    "scripts/sync-skills.cjs"
+  ]
+}

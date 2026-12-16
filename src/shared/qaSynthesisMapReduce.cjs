@@ -4,26 +4,42 @@ const { estimateTextTokens } = require('./qaTokenEstimate.cjs');
 
 const DEFAULT_SYNTHESIS_BATCH_TOKEN_BUDGET = 3_200;
 const SOURCE_ID_PATTERN = /\[(S\d+)\]/g;
+const SOURCE_ID_VALUE_PATTERN = /^(?:S|cite:)?([1-9]\d*)$/i;
 
 function clean(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function normalizeSourceId(value) {
+  const raw = clean(value).replace(/^\[|\]$/g, '').trim();
+  const match = raw.match(SOURCE_ID_VALUE_PATTERN);
+  return match ? `S${match[1]}` : '';
+}
+
 function sourceIdOf(source) {
-  const raw = clean(source?.sourceId ?? source?.citationId ?? source?.label ?? source?.id);
-  const match = raw.match(/S\d+/i);
-  return match ? match[0].toUpperCase() : '';
+  if (source?.sourceType === 'note' || source?.sourceType === 'annotation') {
+    return '';
+  }
+  for (const candidate of [source?.sourceId, source?.citationId, source?.label, source?.id]) {
+    const normalized = normalizeSourceId(candidate);
+    if (normalized) return normalized;
+  }
+  return '';
 }
 
 function normalizeSource(source, fallbackPaperId = '') {
-  const paperId = clean(source?.paperId ?? fallbackPaperId);
+  const paperId = clean(source?.paperId) || clean(fallbackPaperId);
   const sourceId = sourceIdOf(source);
+  const text = clean(source?.text) || clean(source?.previewText) || clean(source?.content);
+  const pageIndex = typeof source?.pageIndex === 'number' && Number.isFinite(source.pageIndex)
+    ? source.pageIndex
+    : null;
   return {
-    ...source,
     paperId,
     sourceId,
-    paperTitle: clean(source?.paperTitle ?? source?.title),
-    text: clean(source?.text ?? source?.previewText ?? source?.content),
+    paperTitle: clean(source?.paperTitle) || clean(source?.title),
+    ...(pageIndex !== null ? { pageIndex } : {}),
+    text,
   };
 }
 
@@ -93,18 +109,18 @@ function groupSynthesisSourcesByPaper(sources, options = {}) {
   return { groups: normalizedGroups, batches, tokenBudget: budget };
 }
 
+/** @param {{question?: string; responseLanguage?: string; papers?: unknown; batch?: unknown}} [options] */
 function buildSynthesisMapPrompt(options = {}) {
-  const papers = Array.isArray(options.papers) ? options.papers : options.batch?.papers ?? [];
   const question = clean(options.question);
   const language = clean(options.responseLanguage) || 'Simplified Chinese';
   return [
     'You are the Map stage of a provenance-preserving multi-paper synthesis.',
     `Answer in ${language}.`,
     question ? `Question: ${question}` : '',
+    'The user message provides a JSON array of papers with shape [{"paperId":"...","paperTitle":"...","sources":[{"sourceId":"S1","pageIndex":0,"text":"..."}]}].',
     'Return JSON only with this exact shape: {"papers":[{"paperId":"...","paperTitle":"...","claims":[{"dimension":"problem|method|conditions|results|limitations|other","statement":"...","sourceIds":["S1"],"condition":"...","limit":"..."}]}]}.',
     'Every sourceIds entry must be copied exactly from the registered source IDs for the same paper. Never move an ID across papers, invent an ID, or cite bibliography numbers.',
     'Use one claim per evidence-backed statement. Use an empty array when the batch contains no support. Keep condition and limit explicit when evidence is conditional or incomplete.',
-    JSON.stringify(papers),
   ].filter(Boolean).join('\n');
 }
 
@@ -188,16 +204,15 @@ function flattenMapRecords(mapRecords) {
 
 /** @param {{question?: string; mapRecords?: unknown; responseLanguage?: string}} [options] */
 function buildSynthesisReducePrompt(options = {}) {
-  const { question, mapRecords, responseLanguage } = options;
-  const records = flattenMapRecords(mapRecords);
-  const mapValue = /** @type {any} */ (mapRecords);
+  const { question, responseLanguage } = options;
+  const cleanedQuestion = clean(question);
   return [
     'You are the Reduce stage of a provenance-preserving multi-paper synthesis.',
     `Answer in ${clean(responseLanguage) || 'Simplified Chinese'}.`,
-    `Question: ${clean(question)}`,
-    'Use only the validated Map records below. Preserve every [Sn] source mapping and name the owning paper in the same sentence or table row. Do not invent or renumber source IDs. Return a coherent synthesis followed by a concise coverage note.',
-    JSON.stringify({ papers: mapValue?.papers ?? mapRecords ?? [], sourceRegistry: records.map(({ paperId, paperTitle, sourceId }) => ({ paperId, paperTitle, sourceId })) }),
-  ].join('\n');
+    cleanedQuestion ? `Question: ${cleanedQuestion}` : '',
+    'The user message provides JSON with shape {"papers":[{"paperId":"...","paperTitle":"...","claims":[{"dimension":"...","statement":"...","sourceIds":["S1"],"condition":"...","limit":"..."}]}],"sourceRegistry":[{"paperId":"...","paperTitle":"...","sourceId":"S1"}]}.',
+    'Use only the validated Map records and sourceRegistry provided in the user message. Preserve every [Sn] source mapping and name the owning paper in the same sentence or table row. Do not invent or renumber source IDs. Return a coherent synthesis followed by a concise coverage note.',
+  ].filter(Boolean).join('\n');
 }
 
 function verifyAndBackfillSynthesisReduce(reduceText, mapRecords) {
@@ -206,10 +221,10 @@ function verifyAndBackfillSynthesisReduce(reduceText, mapRecords) {
   const knownIds = new Set(records.map((record) => record.sourceId));
   const referencedIds = new Set([...text.matchAll(SOURCE_ID_PATTERN)].map((match) => match[1].toUpperCase()));
   const fabricatedSourceIds = [...referencedIds].filter((id) => !knownIds.has(id));
-  const droppedSources = records
+  const uniqueRecords = [...new Map(records.map((record) => [`${record.paperId}/${record.sourceId}`, record])).values()];
+  const droppedSources = uniqueRecords
     .filter((record) => !referencedIds.has(record.sourceId))
     .map((record) => [record.paperId, record.sourceId]);
-  const uniqueRecords = [...new Map(records.map((record) => [`${record.paperId}/${record.sourceId}`, record])).values()];
   const appendixParts = [];
   if (droppedSources.length) {
     appendixParts.push(
@@ -236,7 +251,7 @@ function verifyAndBackfillSynthesisReduce(reduceText, mapRecords) {
     provenanceSummary: {
       totalMapSources: uniqueRecords.length,
       preservedCount,
-      fidelityRate: uniqueRecords.length ? 1 : 1,
+      fidelityRate: uniqueRecords.length ? preservedCount / uniqueRecords.length : 0,
       fabricatedSourceIds,
       droppedSources,
       backfilled: Boolean(appendix || fabricatedSourceIds.length),

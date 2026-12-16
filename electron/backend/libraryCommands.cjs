@@ -757,37 +757,36 @@ function createLibraryCommands(context) {
 
     async library_delete_paper({ request }) {
       const paper = store.getPaper(request.paperId);
-
+      const managedFilesToDelete = [];
       if (request.deleteFiles && paper) {
         const settings = readCurrentSettings();
-        const seenManagedPaths = new Set();
+        const seen = new Set();
         for (const attachment of paper.attachments) {
           if (!attachment?.storedPath) continue;
-          const pathKey = comparablePath(attachment.storedPath);
-          if (seenManagedPaths.has(pathKey)) continue;
-          const references = store.findAttachmentsByStoredPath(attachment.storedPath);
-          const shared = references.some((entry) => entry.paperId !== paper.id);
+          const key = comparablePath(attachment.storedPath);
+          if (seen.has(key)) continue;
+          const shared = store.findAttachmentsByStoredPath(attachment.storedPath).some((e) => e.paperId !== paper.id);
           if (!shared && await isRealManagedFilePath(attachment.storedPath, settings)) {
-            seenManagedPaths.add(pathKey);
-            await fsp.rm(attachment.storedPath, { force: true }).catch(() => {});
+            seen.add(key);
+            managedFilesToDelete.push(attachment.storedPath);
           }
         }
       }
-
+      // 先删 SQLite 记录再清理物理文件：若数据库删除抛错（如 SQLITE_BUSY），磁盘 PDF 仍完好保留。
       store.deletePaper(request.paperId);
       invalidateAttachmentAvailability();
+      const fileFailures = [];
+      for (const filePath of managedFilesToDelete) {
+        await fsp.rm(filePath, { force: true }).catch((error) => {
+          fileFailures.push({ path: filePath, error: error instanceof Error ? error.message : String(error) });
+        });
+      }
+      if (fileFailures.length > 0) console.warn(`[PaperQuay] Failed to clean managed files for ${request.paperId}.`, fileFailures);
       await cleanupPaperQaSessions(request.paperId);
-
-      // 同步清理 RAG 索引；否则已删除论文会继续出现在检索结果中。
       if (ragStore && typeof ragStore.removeDocumentIndex === 'function') {
-        try {
-          await ragStore.removeDocumentIndex({ documentKey: request.paperId });
-        } catch (error) {
-          console.warn(
-            `[PaperQuay] Failed to remove the RAG index for deleted paper ${request.paperId}.`,
-            error,
-          );
-        }
+        await Promise.resolve().then(() => ragStore.removeDocumentIndex({ documentKey: request.paperId })).catch((error) => {
+          console.warn(`[PaperQuay] Failed to remove the RAG index for deleted paper ${request.paperId}.`, error);
+        });
       }
     },
   };

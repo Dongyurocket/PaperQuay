@@ -58,6 +58,16 @@ function createBackupCommands(context) {
   const sourceEstimator = context.backupEstimate || estimateBackupSources;
   let activeTask = null;
   let estimateCache = null;
+  let restartScheduled = false;
+  const restartDelayMs = Number.isFinite(Number(context.restartDelayMs))
+    ? Math.max(0, Number(context.restartDelayMs))
+    : 500;
+  const restartHandleReleaseDelayMs = Number.isFinite(Number(context.restartHandleReleaseDelayMs))
+    ? Math.max(0, Number(context.restartHandleReleaseDelayMs))
+    : 75;
+  const restartShutdownTimeoutMs = Number.isFinite(Number(context.restartShutdownTimeoutMs))
+    ? Math.max(0, Number(context.restartShutdownTimeoutMs))
+    : 5000;
   // 恢复目标只认主进程文件对话框本次返回的目录。渲染层可以伪造任意绝对路径，
   // 不能因为它在同一台机器上存在就允许覆盖/重命名。
   const authorizedRestoreTargets = [];
@@ -164,17 +174,47 @@ function createBackupCommands(context) {
     }
   }
 
+  async function executeRestartAfterRestore() {
+    try {
+      if (typeof context.shutdownBackend === 'function') {
+        let timeoutHandle = null;
+        const hardCapMs = restartShutdownTimeoutMs + 500;
+        try {
+          await Promise.race([
+            Promise.resolve(context.shutdownBackend({ timeoutMs: restartShutdownTimeoutMs })),
+            new Promise((resolve) => {
+              timeoutHandle = setTimeout(resolve, hardCapMs);
+              timeoutHandle.unref?.();
+            }),
+          ]);
+        } catch {
+          // Continue relaunch so pending.json can still be applied on startup.
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
+      }
+      context.app.releaseSingleInstanceLock?.();
+      if (restartHandleReleaseDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, restartHandleReleaseDelayMs));
+      }
+      const args = process.argv
+        .slice(1)
+        .filter((arg) => arg !== '--paperquay-restore-resume');
+      args.push('--paperquay-restore-resume');
+      context.app.relaunch({ args });
+      context.app.exit(0);
+    } catch {
+      // pending.json remains for the next manual launch to resume.
+    }
+  }
+
   function restartAfterRestore() {
     if (!context.app || typeof context.app.relaunch !== 'function') return;
+    if (restartScheduled) return;
+    restartScheduled = true;
     setTimeout(() => {
-      try {
-        context.app.releaseSingleInstanceLock?.();
-        context.app.relaunch({ args: [...process.argv.slice(1), '--paperquay-restore-resume'] });
-        context.app.exit(0);
-      } catch {
-        // pending.json remains for the next manual launch to resume.
-      }
-    }, 500);
+      void executeRestartAfterRestore();
+    }, restartDelayMs);
   }
 
   async function choosePath(kind, event) {

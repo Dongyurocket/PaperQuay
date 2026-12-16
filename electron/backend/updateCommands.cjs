@@ -75,6 +75,10 @@ function compareVersions(leftValue, rightValue) {
   return leftPrerelease.localeCompare(rightPrerelease);
 }
 
+/**
+ * @param {{ isPackaged: boolean }} app
+ * @param {string} [platform]
+ */
 function getAutoUpdateSupport(app, platform = process.platform) {
   if (!app.isPackaged) {
     return {
@@ -152,10 +156,25 @@ async function fetchLatestRelease(options = {}) {
   return release;
 }
 
+/**
+ * @param {{
+ *   app: { isPackaged: boolean, getVersion: () => string },
+ *   shell?: { openExternal: (url: string) => Promise<void> | void },
+ *   autoUpdater?: any,
+ *   fetchLatestRelease?: (options?: { timeoutMs?: number, maxBytes?: number, signal?: AbortSignal }) => Promise<any>,
+ *   platform?: string,
+ * }} context
+ */
 function createUpdateCommands(context) {
   const { app } = context;
-  const { shell } = require('electron');
-  const { autoUpdater } = require('electron-updater');
+  const shell = context.shell ?? require('electron').shell;
+  const autoUpdater = context.autoUpdater ?? require('electron-updater').autoUpdater;
+  const resolveLatestRelease = typeof context.fetchLatestRelease === 'function'
+    ? context.fetchLatestRelease
+    : fetchLatestRelease;
+  const platform = typeof context.platform === 'string' && context.platform
+    ? context.platform
+    : process.platform;
   const state = {
     checking: false,
     downloading: false,
@@ -213,7 +232,7 @@ function createUpdateCommands(context) {
   });
 
   function buildStatus(extra = {}) {
-    const support = getAutoUpdateSupport(app);
+    const support = getAutoUpdateSupport(app, platform);
     const currentVersion = cleanVersion(app.getVersion());
     const latestVersion = state.latestRelease?.version ?? '';
     const hasUpdate = latestVersion ? compareVersions(latestVersion, currentVersion) > 0 : false;
@@ -226,7 +245,7 @@ function createUpdateCommands(context) {
     );
 
     return {
-      platform: process.platform,
+      platform,
       packaged: app.isPackaged,
       currentVersion,
       latestVersion,
@@ -255,18 +274,20 @@ function createUpdateCommands(context) {
     state.error = '';
 
     try {
-      state.latestRelease = await fetchLatestRelease();
+      state.latestRelease = await resolveLatestRelease();
       state.downloaded = false;
       state.downloadProgress = null;
       state.updateAvailableFromUpdater = false;
 
-      const support = getAutoUpdateSupport(app);
+      const support = getAutoUpdateSupport(app, platform);
       const currentVersion = cleanVersion(app.getVersion());
       const hasUpdate = compareVersions(state.latestRelease.version, currentVersion) > 0;
 
       if (support.supported && hasUpdate) {
         const result = await autoUpdater.checkForUpdates();
-        state.updateAvailableFromUpdater = Boolean(result?.updateInfo);
+        if (typeof result?.isUpdateAvailable === 'boolean') {
+          state.updateAvailableFromUpdater = result.isUpdateAvailable;
+        }
       }
     } catch (error) {
       state.error = error instanceof Error ? error.message : String(error ?? '');
@@ -298,7 +319,13 @@ function createUpdateCommands(context) {
       }
 
       if (!state.updateAvailableFromUpdater) {
-        await autoUpdater.checkForUpdates();
+        const checkResult = await autoUpdater.checkForUpdates();
+        if (typeof checkResult?.isUpdateAvailable === 'boolean') {
+          state.updateAvailableFromUpdater = checkResult.isUpdateAvailable;
+        }
+        if (!state.updateAvailableFromUpdater) {
+          throw new Error('No installable PaperQuay update is currently available from the auto-updater.');
+        }
       }
 
       state.downloading = true;

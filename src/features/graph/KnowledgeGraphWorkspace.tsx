@@ -93,7 +93,11 @@ import {
   collectClusterPaperNodes,
   collectNeighborhoodPaperNodes,
 } from './graphResearchActions.ts';
-import { attachGraphEvents, type GraphEventHandlers, type GraphHoverPayload } from './graphEvents.ts';
+import {
+  attachGraphEvents,
+  syncGraphHoverHighlight,
+  type GraphEventHandlers,
+} from './graphEvents.ts';
 import {
   DEFAULT_GRAPH_PREFERENCES,
   loadGraphPreferences,
@@ -114,7 +118,7 @@ import {
 } from './GraphSidebar.tsx';
 import { GraphInspector, type GraphEdgeEditState } from './GraphInspector.tsx';
 import { GraphToolbar } from './GraphToolbar.tsx';
-import { GraphTooltip } from './GraphTooltip.tsx';
+import { createGraphHoverChannel, GraphHoverTooltip } from './GraphHoverTooltip.tsx';
 
 type GraphContextMenuState = {
   x: number;
@@ -338,7 +342,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const [relationTargetNode, setRelationTargetNode] = useState<KnowledgeGraphNode | null>(null);
   const [quickRelationSourceNode, setQuickRelationSourceNode] = useState<KnowledgeGraphNode | null>(null);
   const [contextMenu, setContextMenu] = useState<GraphContextMenuState>(null);
-  const [hover, setHover] = useState<GraphHoverPayload | null>(null);
+  const [hoverChannel] = useState(() => createGraphHoverChannel());
+  const workspaceActiveRef = useRef(workspaceActive);
+  workspaceActiveRef.current = workspaceActive;
+  const hoveredElementIdRef = useRef<string | null>(null);
 
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -1736,7 +1743,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   useEffect(() => () => {
     if (interactionFrameRef.current !== null) window.cancelAnimationFrame(interactionFrameRef.current);
-  }, []);
+    hoverChannel.dispose();
+  }, [hoverChannel]);
 
   // 事件处理器走 ref，输入文字/切换面板不会重建 cytoscape。
   const handlersRef = useRef<GraphEventHandlers>({
@@ -1756,6 +1764,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     onNodeTap: selectGraphNode,
     onEdgeTap: selectGraphEdge,
     onBackgroundTap: () => {
+      hoveredElementIdRef.current = null;
       setSelectedNode(null);
       setSelectedEdge(null);
       setContextMenu(null);
@@ -1779,20 +1788,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       });
     },
     onHover: (payload) => {
-      setHover(payload);
-      const cy = cyRef.current;
-      if (!cy) return;
-      if (!payload) {
-        if (cy.$(':selected').length === 0) cy.elements().removeClass('faded focused');
-        return;
-      }
-      if (payload.kind === 'node' && payload.node) {
-        const target = cy.$id(payload.node.id);
-        if (target.empty() || cy.$(':selected').length > 0) return;
-        cy.elements().addClass('faded');
-        target.removeClass('faded').addClass('focused');
-        target.neighborhood().removeClass('faded').addClass('focused');
-      }
+      hoverChannel.publish(payload);
+      syncGraphHoverHighlight(cyRef.current, payload, hoveredElementIdRef);
     },
     onViewAdjusted: () => {
       userAdjustedViewRef.current = true;
@@ -1826,6 +1823,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       return true;
     },
     onEscape: () => {
+      if (!workspaceActiveRef.current) return;
+      hoveredElementIdRef.current = null;
+      hoverChannel.publish(null);
       setSelectedNode(null);
       setSelectedEdge(null);
       setContextMenu(null);
@@ -1909,10 +1909,16 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       disconnectResizeObserver = () => resizeObserver.disconnect();
     }
 
-    const detachEvents = attachGraphEvents(cy, { container: containerRef.current, handlersRef });
+    const detachEvents = attachGraphEvents(cy, {
+      container: containerRef.current,
+      handlersRef,
+      workspaceActiveRef,
+    });
 
     return () => {
       detachEvents();
+      hoveredElementIdRef.current = null;
+      hoverChannel.publish(null);
       disconnectResizeObserver?.();
       if (resizeTimerRef.current !== null) {
         window.clearTimeout(resizeTimerRef.current);
@@ -1926,16 +1932,20 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       renderedEdgeIdsRef.current = new Set();
       renderedScopeKeyRef.current = '';
     };
-  }, [rendererMode]);
+  }, [hoverChannel, rendererMode]);
 
   // 隐藏期间不监听变更；重新激活时主动刷新一次，避免看到旧快照。
   const wasWorkspaceActiveRef = useRef(workspaceActive);
   useEffect(() => {
+    if (!workspaceActive) {
+      hoveredElementIdRef.current = null;
+      hoverChannel.publish(null);
+    }
     if (shouldRefreshOnWorkspaceActivate(wasWorkspaceActiveRef.current, workspaceActive)) {
       refreshGraph();
     }
     wasWorkspaceActiveRef.current = workspaceActive;
-  }, [refreshGraph, workspaceActive]);
+  }, [hoverChannel, refreshGraph, workspaceActive]);
 
   // 文献/笔记/RAG 及外部 MCP 变更后失效客户端缓存并按活跃态防抖刷新；位置由增量渲染保留。
   useEffect(() => {
@@ -2026,18 +2036,29 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     return parts.join(' · ');
   }, [displaySnapshot, isEnglish, snapshotMetadata, typeFilteredSnapshot]);
 
-  const normalizedRelationTargetSearch = relationTargetSearch.trim().toLowerCase();
-  const relationTargetOptions = (displaySnapshot?.nodes ?? [])
-    .filter((node) => node.id !== relationSourceNode?.id && (node.type === 'paper' || node.type === 'note'))
-    .filter((node) => {
-      if (!normalizedRelationTargetSearch) return true;
-      return [displayNodeLabel(node), node.subtitle, node.id]
-        .filter(Boolean)
-        .join('\n')
-        .toLowerCase()
-        .includes(normalizedRelationTargetSearch);
-    })
-    .slice(0, 50);
+  const resolveEdgeTypeLabel = useCallback(
+    (type: KnowledgeGraphEdgeType) => edgeTypeLabel(type, isEnglish),
+    [isEnglish],
+  );
+  const resolveRagStatusLabel = useCallback(
+    (status: KnowledgeGraphNode['ragStatus']) => ragStatusLabel(status, isEnglish),
+    [isEnglish],
+  );
+
+  const relationTargetOptions = useMemo(() => {
+    const normalizedRelationTargetSearch = relationTargetSearch.trim().toLowerCase();
+    return (displaySnapshot?.nodes ?? [])
+      .filter((node) => node.id !== relationSourceNode?.id && (node.type === 'paper' || node.type === 'note'))
+      .filter((node) => {
+        if (!normalizedRelationTargetSearch) return true;
+        return [displayNodeLabel(node), node.subtitle, node.id]
+          .filter(Boolean)
+          .join('\n')
+          .toLowerCase()
+          .includes(normalizedRelationTargetSearch);
+      })
+      .slice(0, 50);
+  }, [displayNodeLabel, displaySnapshot?.nodes, relationSourceNode?.id, relationTargetSearch]);
 
   const contextMenuEntries = useMemo<MenuEntry[]>(() => {
     if (!contextMenu) return [];
@@ -2383,14 +2404,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           </div>
         ) : null}
 
-        <GraphTooltip
-          hover={hover}
+        <GraphHoverTooltip
+          channel={hoverChannel}
+          containerRef={containerRef}
           nodeById={nodeById}
           displayNodeLabel={displayNodeLabel}
-          edgeTypeLabel={(type) => edgeTypeLabel(type, isEnglish)}
-          ragStatusLabel={(status) => ragStatusLabel(status, isEnglish)}
+          edgeTypeLabel={resolveEdgeTypeLabel}
+          ragStatusLabel={resolveRagStatusLabel}
           l={l}
-          containerWidth={containerRef.current?.clientWidth ?? 800}
         />
 
         <GraphInspector
@@ -2402,10 +2423,11 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           edgeEdit={edgeEdit}
           graphQuality={snapshot?.metadata?.graphQuality ?? null}
           displayNodeLabel={displayNodeLabel}
-          edgeTypeLabel={(type) => edgeTypeLabel(type, isEnglish)}
-          ragStatusLabel={(status) => ragStatusLabel(status, isEnglish)}
+          edgeTypeLabel={resolveEdgeTypeLabel}
+          ragStatusLabel={resolveRagStatusLabel}
           l={l}
           onClose={() => {
+            hoveredElementIdRef.current = null;
             setSelectedNode(null);
             setSelectedEdge(null);
             cyRef.current?.elements().removeClass('faded focused').unselect();

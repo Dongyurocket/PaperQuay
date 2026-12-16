@@ -660,6 +660,21 @@ function extractTagsFromJsonContent(value) {
   return output;
 }
 
+/**
+ * 按正文载体提取内联标签：优先走结构化 contentJson，否则回退纯文本。
+ * @param {any} contentJson
+ * @param {string | null | undefined} contentText
+ * @param {string | null | undefined} [fallbackContent]
+ * @returns {string[]}
+ */
+function extractInlineTags(contentJson, contentText, fallbackContent = '') {
+  return normalizeTags(
+    contentJson
+      ? extractTagsFromJsonContent(contentJson)
+      : extractTagsFromPlainText(contentText || fallbackContent || ''),
+  );
+}
+
 function extractWikiTitlesFromText(text) {
   const output = [];
   const regex = /\[\[([^[\]\n]{1,160})\]\]/g;
@@ -708,6 +723,24 @@ function extractWikiLinkIds(value, output = []) {
   }
   for (const child of Array.isArray(value.content) ? value.content : []) {
     extractWikiLinkIds(child, output);
+  }
+  return output;
+}
+
+/**
+ * 提取结构化正文中的 paperReference 节点所引用的规范 paperId。
+ * @param {any} value
+ * @param {string[]} [output]
+ * @returns {string[]}
+ */
+function extractPaperReferenceIds(value, output = []) {
+  if (!value || typeof value !== 'object') return output;
+  if (value.type === 'paperReference') {
+    const paperId = normalizeNotePaperId(value.attrs?.paperId || value.attrs?.id);
+    if (paperId && !output.includes(paperId)) output.push(paperId);
+  }
+  for (const child of Array.isArray(value.content) ? value.content : []) {
+    extractPaperReferenceIds(child, output);
   }
   return output;
 }
@@ -851,17 +884,47 @@ function normalizeNoteInput(input, existing = null) {
   const anchors = input?.anchors === undefined
     ? existing?.anchors ?? []
     : normalizeAnchors(input.anchors);
-  const explicitTags = normalizeTags(input?.tags ?? existing?.tags);
-  const extractedTags = normalizeTags(
-    contentJson ? extractTagsFromJsonContent(contentJson) : extractTagsFromPlainText(contentText),
-  );
+  const hasExplicitTags = input?.tags !== undefined && input?.tags !== null;
+  const extractedTags = extractInlineTags(contentJson, contentText);
+  let explicitTags;
+  if (hasExplicitTags) {
+    explicitTags = normalizeTags(input.tags);
+  } else if (hasAnyBodyChange && existing) {
+    // 正文变化且未显式传 tags 时，剥离仅来自旧正文的内联 #tag，保留显式元数据标签。
+    const oldInlineTagSet = new Set(
+      extractInlineTags(existing.contentJson, existing.contentText, existing.content)
+        .map((tag) => tag.toLowerCase()),
+    );
+    explicitTags = normalizeTags(existing.tags).filter(
+      (tag) => !oldInlineTagSet.has(tag.toLowerCase()),
+    );
+  } else {
+    explicitTags = normalizeTags(existing?.tags);
+  }
   const linkedNoteTitles = normalizeStringList([
     ...normalizeStringList(input?.linkedNoteTitles),
     ...extractWikiTitlesFromText(contentText),
   ]);
+  const hasExplicitLinkedPaperIds = input?.linkedPaperIds !== undefined && input?.linkedPaperIds !== null;
+  const baseLinkedPaperIds = hasExplicitLinkedPaperIds
+    ? normalizeStringList(input.linkedPaperIds)
+    : hasAnyBodyChange
+      ? []
+      : normalizeStringList(existing?.linkedPaperIds);
   const linkedPaperIds = normalizeStringList([
-    ...normalizeStringList(input?.linkedPaperIds ?? existing?.linkedPaperIds).map(normalizeNotePaperId),
+    ...baseLinkedPaperIds.map(normalizeNotePaperId),
+    ...extractPaperReferenceIds(contentJson),
     ...extractPaperRefsFromText(contentText).map(normalizeNotePaperId),
+  ]);
+  const hasExplicitLinkedNoteIds = input?.linkedNoteIds !== undefined && input?.linkedNoteIds !== null;
+  const baseLinkedNoteIds = hasExplicitLinkedNoteIds
+    ? normalizeStringList(input.linkedNoteIds)
+    : hasAnyBodyChange
+      ? []
+      : normalizeStringList(existing?.linkedNoteIds);
+  const linkedNoteIds = normalizeStringList([
+    ...baseLinkedNoteIds,
+    ...extractWikiLinkIds(contentJson),
   ]);
   const hasExplicitExcerpt = hasDefinedOwn(input, 'excerpt');
   const excerpt = hasExplicitExcerpt
@@ -917,10 +980,7 @@ function normalizeNoteInput(input, existing = null) {
     wordCount,
     isFavorite: normalizeBoolean(input?.isFavorite, existing?.isFavorite),
     isPinned: normalizeBoolean(input?.isPinned, existing?.isPinned),
-    linkedNoteIds: normalizeStringList([
-      ...normalizeStringList(input?.linkedNoteIds ?? existing?.linkedNoteIds),
-      ...extractWikiLinkIds(contentJson),
-    ]),
+    linkedNoteIds,
     linkedNoteTitles,
     linkedPaperIds,
   };
