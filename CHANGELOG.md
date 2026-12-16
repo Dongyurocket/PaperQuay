@@ -4,6 +4,28 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.18] - 2026-12-17
+
+本版本完成全仓 UI 字体、字号与按钮原语一致性修复，根治未手写字号/内边距的 `<Button>` 继承 16px 粗体与挤压折行问题，补齐缺失的 `.pq-button-danger` 样式，统一中文字体回退栈与字重，并将全仓 47 处低于设计规范的 `text-[10px]` 升档至 `text-[11px]`，同时新增机械回归守卫测试。
+
+### 修复与改进
+
+- **按钮原语与全局按钮样式基线（`src/ui/button.tsx`、`src/app/index.css`、`src/ui/dialog.tsx`）**：
+  - 为 `Button` 补充默认基础类（`inline-flex shrink-0 items-center justify-center whitespace-nowrap font-semibold`）及 `sm`（`px-2.5 text-xs gap-1.5`）/ `md`（`px-3 text-xs gap-1.5`）标尺，修复 `ghost`/`danger` 变体图标纵向换行与裸调用继承 16px 粗体的问题；`IconButton` 默认补 `shrink-0`；
+  - 将 `.pq-icon-button`、`.pq-button`、`.pq-button-secondary`、`.pq-button-primary` 与新增的 `.pq-button-danger` 归入 `@layer components`，统一补 `white-space: nowrap`、`flex-shrink: 0` 与 `gap: 0.375rem`，修复备份迁移与进度面板 3 处高危按钮无样式问题；
+  - `ConfirmDialog` 危险确认按钮改为 `.pq-button-danger`，与取消按钮圆角（`--pq-radius-sm` 8px）对齐。
+- **字体栈与字重统一（`src/app/index.css`、`tailwind.config.ts`、`src/features/graph/graphStyles.ts`、`src/features/reader/chat/HtmlAnswerFrame.tsx`）**：
+  - 在无衬线字体栈补齐 Windows `'Microsoft YaHei UI'` 并同步到 `tailwind.config.ts`、知识图谱样式与 HTML 回答沙箱，移除未内置的 `Inter` 依赖；
+  - 将 `index.css`（3 处）与 `HtmlAnswerFrame.tsx`（1 处）中的非标准字重 `font-weight: 650` 归一化为 `600`。
+- **设置页、弹窗与同行排版修复**：
+  - 修复「文档解析」设置页 RetainPDF 凭证行输入框挤压按钮折行（补 `min-w-0 flex-1`），并将 MinerU 缓存目录同行 4 按钮统一收敛为 `<Button size="sm" variant="secondary">`；
+  - 修复备份恢复目录行「跳过」按钮与笔记工具栏浮层按钮的挤压风险；
+  - 为 3 个译版语言对话框内 6 处裸 `.pq-input` 控件补齐 `px-3 py-2 text-[13px]`，为 `LiteratureFilterPopover` 底部按钮补 `px-3 py-1.5`，并清理 7 个文件中与 `gap` 叠加的多余图标 `mr-*` / `ml-*`。
+- **全仓最小字号规范收口（`text-[10px]` → `text-[11px]`）**：
+  - 按 `docs/ui-design-system.md` §3 将 10 个文件共 47 处 `text-[10px]` 统一升级为 `text-[11px]`（覆盖图谱侧栏/悬浮提示/检查器、问答科研模式栏、文库分类栏/行徽标与块标牌）。
+- **新增自动化 UI 回归守卫（`tests/uiPrimitives.test.ts`、`tests/uiDesignTokens.test.ts`、`tests/uiA11yI18n.test.ts`）**：
+  - 锁死 `Button`/`IconButton` 默认排版与防挤压契约、全仓 `.pq-button-*` 定义完整性以及禁止小于 11px 字号回潮。
+
 ## [0.6.17] - 2026-12-17
 
 本版本完成对上游 `v0.1.26` 近期提交的定向评估与 8 项高价值改动借鉴，涵盖 PDF 缩放防闪烁、阅读器防跳动、Qwen-MT 与自建 MinerU 兼容、免 API Key 微软免费翻译引擎以及文库分类校验与排序拖拽体验优化，同时保持本项目既有 `--pq-*` UI 体系、安全边界与测试契约完整不变。

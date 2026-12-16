@@ -1,6 +1,6 @@
 # PaperQuay UI 设计系统
 
-> 适用版本：v0.6.17（2026-12-17）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
+> 适用版本：v0.6.18（2026-12-17）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
 
 ## 一、设计令牌
 
@@ -113,7 +113,7 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 | --- | --- |
 | `.pq-panel` / `.pq-panel-muted` / `.pq-acrylic` | 面板容器（实底 / 次级 / 玻璃拟态） |
 | `.pq-card` | 可悬停卡片 |
-| `.pq-button` / `.pq-button-primary` / `.pq-icon-button` | 次级按钮 / 主按钮 / 图标按钮 |
+| `.pq-button` / `.pq-button-primary` / `.pq-button-danger` / `.pq-icon-button` | 次级按钮 / 主按钮 / 危险实心按钮 / 图标按钮（归入 `@layer components`，自带 `white-space: nowrap` 与 `flex-shrink: 0`） |
 | `.pq-input` | 输入框（含焦点态） |
 | `.pq-chip` | 胶囊标签 |
 | `.pq-toolbar` / `.pq-workspace-surface` | 工具栏 / 工作区表面 |
@@ -171,7 +171,7 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 ### 2.6 顶栏、工具行与按钮尺寸
 
 - 阅读器顶栏高 **40px**；阅读器中每个 PDF、译版 PDF 或结构化阅读窗格各有一条 **36px** 工具行，对照模式下两个窗格各保留一条。
-- 工具行内的图标按钮和紧凑控件统一 **32px**，圆角 `--pq-radius-sm`（8px），文字不小于 11px。按钮高度只用 `src/ui/button.tsx` 的 `Button` / `IconButton`（`size='sm'|'md'` 对应 28px / 32px），不要再写 `h-7` / `h-8`。
+- 工具行内的图标按钮和紧凑控件统一 **32px**，圆角 `--pq-radius-sm`（8px），文字不小于 11px。按钮高度只用 `src/ui/button.tsx` 的 `Button` / `IconButton`（`size='sm'|'md'` 对应 28px / 32px），不要再写 `h-7` / `h-8`。`Button` 默认内置 `inline-flex shrink-0 items-center justify-center whitespace-nowrap` 与字号/内边距/间距（`sm` 为 `px-2.5 text-xs gap-1.5`，`md` 为 `px-3 text-xs gap-1.5`），避免裸调用继承 16px 字号或被同行输入框挤压折行。
 - 桌面窗口最小宽度为 **960px**（`electron/main.cjs` 的 `minWidth`），因此 `index.css` 的 `@media (max-width: 980px)` 在桌面可达；Web 预览不受该限制。
 - 工具栏**不换行**：按容器宽度分配可见项，放不下的低频操作进入 `⋯` 溢出菜单（`Menu`）。
 - 文档信息、统计和状态提示放进 `ⓘ` 的 `title` / `aria-label`，不额外占一行。
