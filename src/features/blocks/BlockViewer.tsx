@@ -9,6 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { flushSync } from 'react-dom';
+import { RESIZE_END_EVENT, RESIZING_BODY_CLASS } from '../reader/usePointerDragResize';
 import {
   AlertTriangle,
   ArrowDown,
@@ -1188,14 +1189,24 @@ function BlockViewer({
     const article = contentRef.current;
     if (!article) return;
     let previousWidth = article.clientWidth;
-    const observer = new ResizeObserver((entries) => {
+    let pendingResize = false;
+    let resizeFrame = 0;
+    const measure = (entries: ResizeObserverEntry[]) => {
+      if (document.body.classList.contains(RESIZING_BODY_CLASS)) {
+        pendingResize = true;
+        return;
+      }
+      // The final width can equal the starting width even when a block
+      // changed height during the drag. Reconcile all mounted blocks once.
+      const measureAll = pendingResize;
+      pendingResize = false;
       const { visibleBlocks: items, visibleBlockIndexById } = windowParamsRef.current;
       const width = article.clientWidth;
       if (!width) return;
       const resized = width !== previousWidth;
       previousWidth = width;
       const measurements: Record<string, number> = {};
-      const elements = resized
+      const elements = resized || measureAll
         ? Object.values(blockRefs.current)
         : entries.map((entry) => entry.target as HTMLElement);
       for (const element of elements) {
@@ -1240,7 +1251,16 @@ function BlockViewer({
       }
       if (Math.abs(target - scrollTop) >= 0.5) scroller.scrollTop = target;
       if (!resized) scheduleListWindowUpdate();
-    });
+    };
+    const observer = new ResizeObserver(measure);
+    const finishResize = () => {
+      if (!pendingResize || resizeFrame) return;
+      resizeFrame = window.requestAnimationFrame(() => {
+        resizeFrame = 0;
+        if (pendingResize) measure([]);
+      });
+    };
+    window.addEventListener(RESIZE_END_EVENT, finishResize);
 
     observer.observe(scroller);
     itemResizeObserverRef.current = observer;
@@ -1252,6 +1272,8 @@ function BlockViewer({
     }
 
     return () => {
+      window.removeEventListener(RESIZE_END_EVENT, finishResize);
+      if (resizeFrame) window.cancelAnimationFrame(resizeFrame);
       observer.disconnect();
       itemResizeObserverRef.current = null;
     };

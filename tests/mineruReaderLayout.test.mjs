@@ -23,7 +23,8 @@ test('MinerU reader reflows without colliding tags or losing the visible block',
       stdin: {
         contents: "import React from 'react'; import {createRoot} from 'react-dom/client';" +
           "import Viewer from './src/features/blocks/BlockViewer.tsx';" +
-          'window.run = () => (' + exerciseReader.toString() + ')(React, createRoot, Viewer);',
+          "import {startPointerDrag} from './src/features/reader/usePointerDragResize.ts';" +
+          'window.run = () => (' + exerciseReader.toString() + ')(React, createRoot, Viewer, startPointerDrag);',
         resolveDir: process.cwd(),
       },
       bundle: true, write: false, jsx: 'automatic', loader: { '.css': 'empty' },
@@ -72,7 +73,7 @@ function runElectron() {
   });
 }
 
-async function exerciseReader(React, createRoot, Viewer) {
+async function exerciseReader(React, createRoot, Viewer, startPointerDrag) {
   const root = document.getElementById('root');
   const tree = createRoot(root);
   const errors = [];
@@ -89,7 +90,7 @@ async function exerciseReader(React, createRoot, Viewer) {
   const samples = [
     ['paragraph', text],
     ['equation', formula],
-    ['paragraph', '(2.1)'],
+    ['paragraph', '即 $V_n$ 和 $x_i$ (2.1)'],
     ['equation', 'x=y\\tag{2.2}'],
     ['paragraph', '$$\n' + formula + '\n$$'],
     ['equation', '\\begin{aligned}x&=1\\\\y&=2\\end{aligned}'],
@@ -188,6 +189,9 @@ async function exerciseReader(React, createRoot, Viewer) {
   check(block(1).offsetWidth === 1200, 'crop return');
   await resize(570);
   checkFormula(1);
+  const shortMath = element('.katex', block(2));
+  check(shortMath.offsetWidth === shortMath.clientWidth && shortMath.offsetHeight === shortMath.clientHeight,
+    'short inline math has visible scrollbars');
 
   for (const mode of ['original', 'translated', 'bilingual']) {
     for (const font of ['sans', 'serif']) {
@@ -220,6 +224,29 @@ async function exerciseReader(React, createRoot, Viewer) {
     return [...article.querySelectorAll('[data-block-id]')].find(el => rect(el).bottom > rect(pane).top);
   }
   const anchor = first().getAttribute('data-block-id');
+  const tracked = first();
+  const originalRect = tracked.getBoundingClientRect.bind(tracked);
+  let reads = 0;
+  tracked.getBoundingClientRect = () => {
+    reads++;
+    return originalRect();
+  };
+  const startWidth = root.offsetWidth;
+  root.addEventListener('pointerdown', event => startPointerDrag(event, {
+    onMove: move => { root.style.width = startWidth + move.clientX + 'px'; },
+  }), { once: true });
+  root.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 7, buttons: 1 }));
+  for (let step = 1; step <= 12; step++) {
+    window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 7, buttons: 1, clientX: step * 15 }));
+    await new Promise(requestAnimationFrame);
+  }
+  await wait();
+  check(reads === 0, 'block measured during drag ' + reads);
+  window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 7 }));
+  await wait();
+  check(reads > 0 && reads < 4, 'unexpected block measurements after release ' + reads);
+  tracked.getBoundingClientRect = originalRect;
+  check(first()?.getAttribute('data-block-id') === anchor, 'anchor moved after drag');
   for (const width of [800, 1200, 1600, 480, 1200]) {
     await resize(width);
     check(first()?.getAttribute('data-block-id') === anchor, 'anchor moved from ' + anchor + ' to ' + first()?.getAttribute('data-block-id'));

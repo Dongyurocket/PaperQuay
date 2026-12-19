@@ -172,19 +172,15 @@ const ActiveAssistantSidebar = memo(function ActiveAssistantSidebar({
     : null;
 
   const handleAssistantPanelResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const mainRect = readerMainRef.current?.getBoundingClientRect();
+    if (!mainRect || mainRect.width <= 0) return;
+    const boundedMaxWidth = Math.min(
+      MAX_ASSISTANT_PANEL_WIDTH,
+      Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.width - 120),
+    );
     startAssistantPanelResize(event, {
       onStart: () => setReaderAssistantPanelResizing(true),
       onMove: (moveEvent) => {
-        const mainRect = readerMainRef.current?.getBoundingClientRect();
-
-        if (!mainRect) {
-          return;
-        }
-
-        const boundedMaxWidth = Math.min(
-          MAX_ASSISTANT_PANEL_WIDTH,
-          Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.width - 120),
-        );
         const nextWidth = Math.round(
           Math.min(
             boundedMaxWidth,

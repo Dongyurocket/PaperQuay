@@ -2143,15 +2143,11 @@ export function useReaderDocument(state: ReaderTabState) {
     };
   }, [currentDocument.workspaceId, forceSaveCurrentPaperHistoryRef]);
   const handleSplitResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+      const layoutRect = layoutRef.current?.getBoundingClientRect();
+      if (!layoutRect || layoutRect.width <= 0) return;
       startSplitResize(event, {
         onStart: () => setIsDraggingSplitter(true),
         onMove: (moveEvent) => {
-          const layoutRect = layoutRef.current?.getBoundingClientRect();
-
-          if (!layoutRect || layoutRect.width <= 0) {
-            return;
-          }
-
           const nextRatio = clampPaneRatio(
             (moveEvent.clientX - layoutRect.left) / layoutRect.width,
           );

@@ -5,7 +5,8 @@ import type { PointerEvent as ReactPointerEvent } from 'react';
  * 拖拽期加到 <body> 上的类名，全局样式据此屏蔽 iframe 的指针事件。
  * 见 src/app/index.css 中的 `body.pq-resizing iframe`。
  */
-const RESIZING_BODY_CLASS = 'pq-resizing';
+export const RESIZING_BODY_CLASS = 'pq-resizing';
+export const RESIZE_END_EVENT = 'pq-resize-end';
 
 export interface PointerDragResizeOptions {
   /** 真正开始拖拽时回调（左键按下且监听已就位） */
@@ -86,6 +87,7 @@ export function startPointerDrag(
     body.style.cursor = previousCursor;
     body.classList.remove(RESIZING_BODY_CLASS);
     onEnd?.();
+    window.dispatchEvent(new Event(RESIZE_END_EVENT));
   };
 
   try {

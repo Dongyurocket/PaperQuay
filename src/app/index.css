@@ -1015,6 +1015,7 @@ select:focus-visible,
   display: inline-block;
   max-width: 100%;
   overflow-x: auto;
+  scrollbar-width: none;
   white-space: nowrap;
   vertical-align: middle;
 }
