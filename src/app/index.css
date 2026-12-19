@@ -1001,6 +1001,37 @@ select:focus-visible,
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+[data-block-viewer-content] .prose {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+[data-block-viewer-content] :is(.katex, code, pre, table) {
+  overflow-wrap: normal;
+}
+
+/* Keep inline math together and confine exceptionally long runs to the line. */
+[data-block-viewer-content] .prose .katex:not(.katex-display > .katex) {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* The scroll port belongs to EquationContent or Markdown's .katex-display. */
+[data-block-viewer-content] [data-pq-math="display"] > .katex-display,
+[data-block-viewer-content] .katex-display > .katex > .katex-html {
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+}
+
+[data-block-viewer-content] .katex-display > .katex > .katex-html:has(> .tag) {
+  --pq-equation-tag-width: 0px;
+  padding-inline: calc(var(--pq-equation-tag-width) + 12px);
+}
+
 .pq-equation-overflow-fade {
   pointer-events: none;
   position: absolute;

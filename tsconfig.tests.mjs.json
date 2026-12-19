@@ -86,6 +86,7 @@
     "tests/retainPdfRecovery.test.mjs",
     "tests/retainPdfStageRetryFlow.test.mjs",
     "tests/secretStorage.test.mjs",
+    "tests/mineruReaderLayout.test.mjs",
     "tests/skillsContract.test.mjs",
     "tests/support/electronCdp.mjs",
     "tests/support/installerSmoke.mjs",

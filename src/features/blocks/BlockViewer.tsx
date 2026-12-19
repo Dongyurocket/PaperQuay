@@ -8,6 +8,7 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
+import { flushSync } from 'react-dom';
 import {
   AlertTriangle,
   ArrowDown,
@@ -1046,12 +1047,12 @@ function BlockViewer({
     return content + (index < params.visibleBlocks.length - 1 ? BLOCK_ITEM_GAP_PX : 0);
   }, []);
 
-  const updateListWindow = useCallback(() => {
+  const updateListWindow = useCallback((scrollOffset?: number) => {
     const scroller = listRef.current;
     const baseWindow = resolveVirtualWindow({
       itemCount: windowParamsRef.current.visibleBlocks.length,
       getItemSize,
-      scrollOffset: scroller?.scrollTop ?? 0,
+      scrollOffset: scrollOffset ?? scroller?.scrollTop ?? 0,
       viewportSize: scroller?.clientHeight || BLOCK_WINDOW_VIEWPORT_FALLBACK_PX,
       overscan: BLOCK_WINDOW_OVERSCAN,
     });
@@ -1182,80 +1183,66 @@ function BlockViewer({
   ]);
 
   useEffect(() => {
+    const scroller = listRef.current;
+    if (!scroller) return;
+    const article = contentRef.current;
+    if (!article) return;
+    let previousWidth = article.clientWidth;
     const observer = new ResizeObserver((entries) => {
-      let changed = false;
-      let scrollAdjust = 0;
-      const scroller = listRef.current;
-      const items = windowParamsRef.current.visibleBlocks;
-      const scrollTop = scroller?.scrollTop ?? 0;
-
-      for (const entry of entries) {
-        const element = entry.target as HTMLElement;
-        const blockId = element.dataset.blockId;
-
-        if (!blockId) {
-          continue;
+      const { visibleBlocks: items, visibleBlockIndexById } = windowParamsRef.current;
+      const width = article.clientWidth;
+      if (!width) return;
+      const resized = width !== previousWidth;
+      previousWidth = width;
+      const measurements: Record<string, number> = {};
+      const elements = resized
+        ? Object.values(blockRefs.current)
+        : entries.map((entry) => entry.target as HTMLElement);
+      for (const element of elements) {
+        const id = element?.dataset.blockId;
+        if (!element || !id || !visibleBlockIndexById.has(id)) continue;
+        const height = element.getBoundingClientRect().height;
+        const previous = heightMapRef.current[id];
+        if (height > 0 && (resized || previous == null || Math.abs(previous - height) >= 0.5)) {
+          measurements[id] = height;
         }
-
-        const nextHeight = element.getBoundingClientRect().height;
-
-        if (nextHeight <= 0) {
-          continue;
-        }
-
-        const index = windowParamsRef.current.visibleBlockIndexById.get(blockId) ?? -1;
-
-        if (index < 0) {
-          continue;
-        }
-
-        const measuredBlock = items[index];
-
-        if (!measuredBlock) {
-          continue;
-        }
-
-        const previous = heightMapRef.current[blockId];
-        const oldContent =
-          previous ??
-          estimateBlockHeight(
-            {
-              type: measuredBlock.type,
-              plainText: getEstimatedBlockPlainText(
-                measuredBlock,
-                windowParamsRef.current.blockOverrides[measuredBlock.blockId],
-              ),
-            },
-            {
-              scale: windowParamsRef.current.contentScale,
-              compactMode: windowParamsRef.current.compactMode,
-              bilingual: windowParamsRef.current.bilingual,
-            },
-          );
-
-        if (previous != null && Math.abs(previous - nextHeight) < 0.5) {
-          continue;
-        }
-
-        const offsetBefore = getVirtualOffset(index, getItemSize);
-        heightMapRef.current[blockId] = nextHeight;
-
-        if (offsetBefore < scrollTop) {
-          scrollAdjust += nextHeight - oldContent;
-        }
-
-        changed = true;
       }
 
-      if (scrollAdjust && scroller) {
-        scroller.scrollTop += scrollAdjust;
+      if (!resized && !Object.keys(measurements).length) {
+        if (entries.some((entry) => entry.target === scroller)) scheduleListWindowUpdate();
+        return;
       }
 
-      if (changed) {
-        scheduleListWindowUpdate();
+      // Find the first visible block before changing any heights in this batch.
+      const scrollTop = scroller.scrollTop;
+      const padding = parseFloat(getComputedStyle(scroller).paddingTop) || 0;
+      let index = 0;
+      let top = padding;
+      while (index < items.length - 1) {
+        const size = getItemSize(index);
+        if (top + size > scrollTop) break;
+        top += size;
+        index++;
       }
+
+      if (resized) {
+        // Offscreen measurements belong to the previous column width.
+        heightMapRef.current = measurements;
+      } else {
+        Object.assign(heightMapRef.current, measurements);
+      }
+      const lastPixel = Math.max(0, getItemSize(index) - BLOCK_ITEM_GAP_PX - 1);
+      const withinBlock = Math.min(scrollTop - top, lastPixel);
+      const target = padding + getVirtualOffset(index, getItemSize) + withinBlock;
+      if (resized) {
+        // Commit spacers first so the old scrollHeight cannot clamp the anchor.
+        flushSync(() => updateListWindow(target));
+      }
+      if (Math.abs(target - scrollTop) >= 0.5) scroller.scrollTop = target;
+      if (!resized) scheduleListWindowUpdate();
     });
 
+    observer.observe(scroller);
     itemResizeObserverRef.current = observer;
 
     for (const element of Object.values(blockRefs.current)) {
@@ -1268,23 +1255,7 @@ function BlockViewer({
       observer.disconnect();
       itemResizeObserverRef.current = null;
     };
-  }, [getItemSize, scheduleListWindowUpdate]);
-
-  useEffect(() => {
-    const scroller = listRef.current;
-
-    if (!scroller) {
-      return undefined;
-    }
-
-    const observer = new ResizeObserver(() => {
-      scheduleListWindowUpdate();
-    });
-
-    observer.observe(scroller);
-
-    return () => observer.disconnect();
-  }, [scheduleListWindowUpdate, visibleBlocks.length]);
+  }, [getItemSize, scheduleListWindowUpdate, updateListWindow, visibleBlocks.length]);
 
   useEffect(() => {
     return () => {
@@ -2180,7 +2151,7 @@ function BlockViewer({
       <div
         ref={listRef}
         data-block-viewer-scroll
-        className={cn('min-h-0 flex-1 overflow-y-auto', compactMode ? 'px-6 py-6' : 'px-8 py-8')}
+        className={cn('min-h-0 flex-1 overflow-y-auto [overflow-anchor:none]', compactMode ? 'px-6 py-6' : 'px-8 py-8')}
         onScroll={scheduleListWindowUpdate}
       >
         <article
@@ -2194,7 +2165,7 @@ function BlockViewer({
               event.preventDefault();
             }
           }}
-          className={cn('mx-auto max-w-[960px]', selectedBlockIds.size ? 'pb-60' : compactMode ? 'pb-12' : 'pb-16')}
+          className={cn('w-full', selectedBlockIds.size ? 'pb-60' : compactMode ? 'pb-12' : 'pb-16')}
         >
           <div
             style={{
