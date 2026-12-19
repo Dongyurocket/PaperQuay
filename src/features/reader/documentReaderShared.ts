@@ -26,9 +26,13 @@ export {
   sanitizeFilename,
 } from './documentReaderPdfPaths.ts';
 
-export const MIN_LEFT_PANE_RATIO = 0.28;
-export const MAX_LEFT_PANE_RATIO = 0.72;
-export const PANE_RATIO_STORAGE_KEY = 'paper-reader-pane-ratio-v2';
+export {
+  MAX_LEFT_PANE_RATIO,
+  MIN_LEFT_PANE_RATIO,
+  PANE_RATIO_STORAGE_KEY,
+  clampPaneRatio,
+  loadPaneRatio,
+} from './readerWorkspaceShared';
 /** Defensive anti-OOM ceiling for captured selections; normal selections stay complete. */
 export const DEFAULT_SELECTION_MAX_CHARS = 500_000;
 /** Long selections keep their full excerpt text but skip automatic translation. */
@@ -91,20 +95,6 @@ export interface ScreenshotSelectionState {
   startY: number | null;
   currentX: number | null;
   currentY: number | null;
-}
-
-export function clampPaneRatio(nextRatio: number): number {
-  return Math.min(MAX_LEFT_PANE_RATIO, Math.max(MIN_LEFT_PANE_RATIO, nextRatio));
-}
-
-export function loadPaneRatio(): number {
-  try {
-    const storedRatio = Number(localStorage.getItem(PANE_RATIO_STORAGE_KEY));
-
-    return Number.isFinite(storedRatio) ? clampPaneRatio(storedRatio) : 0.5;
-  } catch {
-    return 0.5;
-  }
 }
 
 export function loadStoredBoolean(key: string, fallback = false): boolean {

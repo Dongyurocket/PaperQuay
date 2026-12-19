@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { startPointerDrag } from '../src/features/reader/usePointerDragResize.ts';
+import {
+  PANE_RATIO_STORAGE_KEY,
+  loadPaneRatio,
+} from '../src/features/reader/readerWorkspaceShared.ts';
 
 class FakeClassList {
   private readonly classes = new Set<string>();
@@ -199,5 +203,29 @@ test('非左键不启动拖拽，其他 pointerId 的事件被忽略', () => {
     assert.deepEqual(moves, [810]);
   } finally {
     harness.restore();
+  }
+});
+
+test('空分栏存储使用 50% 默认值，数值仍按边界夹取', () => {
+  const previousStorage = (globalThis as any).localStorage;
+  const values = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem(key: string) {
+      return values.get(key) ?? null;
+    },
+  };
+
+  try {
+    assert.equal(loadPaneRatio(), 0.5);
+    values.set(PANE_RATIO_STORAGE_KEY, '   ');
+    assert.equal(loadPaneRatio(), 0.5);
+    values.set(PANE_RATIO_STORAGE_KEY, '0.63');
+    assert.equal(loadPaneRatio(), 0.63);
+    values.set(PANE_RATIO_STORAGE_KEY, '0.9');
+    assert.equal(loadPaneRatio(), 0.72);
+    values.set(PANE_RATIO_STORAGE_KEY, '0.1');
+    assert.equal(loadPaneRatio(), 0.28);
+  } finally {
+    (globalThis as any).localStorage = previousStorage;
   }
 });

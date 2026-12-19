@@ -9,6 +9,7 @@ import { bboxToRect, type PageSize } from '../../../utils/bbox';
 import { scrollInstantly } from '../instantScroll';
 import { isHighlightScrollReady } from '../highlightScroll';
 import { createScrollRestoreScheduler } from '../scrollRestoreScheduler';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 import {
   getPdfReadingProgressRatio,
   usePdfReadingHeatmap,
@@ -829,9 +830,14 @@ export function usePdfScrollRestore({
 
     let trailingTimer = 0;
     let scrollPositionFrame = 0;
+    let resizePending = false;
 
     const flushLocalScrollPosition = () => {
       scrollPositionFrame = 0;
+      if (isPaneResizeActive()) {
+        resizePending = true;
+        return;
+      }
       updateLocalScrollPosition();
     };
 
@@ -841,6 +847,10 @@ export function usePdfScrollRestore({
       }
 
       if (hasPendingExternalScrollRestore()) {
+        return;
+      }
+      if (isPaneResizeActive()) {
+        resizePending = true;
         return;
       }
 
@@ -856,8 +866,17 @@ export function usePdfScrollRestore({
 
       trailingTimer = window.setTimeout(() => {
         trailingTimer = 0;
+        if (isPaneResizeActive()) {
+          resizePending = true;
+          return;
+        }
         emitScrollPosition();
       }, SCROLL_EMIT_TRAILING_MS);
+    };
+    const finishPaneResize = () => {
+      if (!resizePending || isPaneResizeActive()) return;
+      resizePending = false;
+      handleScroll();
     };
 
     const cancelPendingExternalRestore = () => {
@@ -870,6 +889,7 @@ export function usePdfScrollRestore({
     container.addEventListener('pointerdown', cancelPendingExternalRestore, { passive: true });
     container.addEventListener('keydown', cancelPendingExternalRestore);
     container.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
 
     return () => {
       if (trailingTimer !== 0) {
@@ -884,6 +904,7 @@ export function usePdfScrollRestore({
       container.removeEventListener('wheel', cancelPendingExternalRestore);
       container.removeEventListener('pointerdown', cancelPendingExternalRestore);
       container.removeEventListener('keydown', cancelPendingExternalRestore);
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
 
       // Do not measure hidden tab DOM during cleanup. The PDF viewer remains mounted,
       // so tab switching preserves the live scroll position without restoring.

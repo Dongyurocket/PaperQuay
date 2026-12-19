@@ -161,6 +161,66 @@ test('reading updates can be handled incrementally without a full requery', asyn
   }
 });
 
+test('reading and query refresh events wait for an active pane resize to end', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  const windowStub = new EventTarget() as any;
+  let resizing = true;
+  const documentStub = {
+    body: {
+      classList: { contains: (name: string) => resizing && name === 'pq-resizing' },
+    },
+  };
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: windowStub });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: documentStub });
+  const harness = new HookHarness();
+  const handled: unknown[] = [];
+  let queries = 0;
+  try {
+    harness.render({
+      enabled: true,
+      ready: true,
+      refreshPapers: async () => { queries += 1; },
+      listCategories: async () => [],
+      setCategories: () => {},
+      handleReadingUpdated: (detail: unknown) => {
+        handled.push(detail);
+        return true;
+      },
+    });
+    windowStub.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', {
+      detail: { paperId: 'paper-1', readingProgress: 0.25, lastReadAt: 100 },
+    }));
+    windowStub.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', {
+      detail: { paperId: 'paper-2', readingProgress: 0.7, lastReadAt: 200 },
+    }));
+    windowStub.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', {
+      detail: { paperId: 'paper-1', readingProgress: 0.5, lastReadAt: 300 },
+    }));
+    windowStub.dispatchEvent(new Event('paperquay:native-paper-updated'));
+    t.mock.timers.tick(500);
+    await settle();
+    assert.deepEqual(handled, [], 'resize preview must not process hidden library updates');
+    assert.equal(queries, 0);
+
+    resizing = false;
+    windowStub.dispatchEvent(new Event('pq-resize-end'));
+    t.mock.timers.tick(200);
+    await settle();
+    assert.deepEqual(handled, [
+      { paperId: 'paper-1', readingProgress: 0.5, lastReadAt: 300 },
+      { paperId: 'paper-2', readingProgress: 0.7, lastReadAt: 200 },
+    ]);
+    assert.equal(queries, 1, 'deferred native update flushes once after release');
+  } finally {
+    harness.unmount();
+    await settle();
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: oldWindow });
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: oldDocument });
+  }
+});
+
 test('native events requery actual SQLite membership, totals and recent-reading order', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const root = mkdtempSync(path.join(tmpdir(), 'paperquay-query-refresh-'));

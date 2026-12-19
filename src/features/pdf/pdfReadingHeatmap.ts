@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PdfReadingHeatmap, PdfScrollPosition } from '../../types/reader';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../ui/paneResizeSession';
 
 export const PDF_READING_HEATMAP_BIN_COUNT = 120;
 export const READING_HEAT_MIDPOINT_MS = 5 * 60 * 1000;
@@ -209,6 +210,11 @@ export function usePdfReadingHeatmap({
 
     const sample = () => {
       const now = Date.now();
+      if (isPaneResizeActive()) {
+        lastSampleAtRef.current = now;
+        lastMovedAtRef.current = now;
+        return;
+      }
       const position = getCurrentScrollPosition();
       const binIndex = getReadingBinIndex(position, pageCount);
 
@@ -264,9 +270,16 @@ export function usePdfReadingHeatmap({
     };
 
     const intervalId = window.setInterval(sample, READING_SAMPLE_INTERVAL_MS);
+    const finishPaneResize = () => {
+      const now = Date.now();
+      lastSampleAtRef.current = now;
+      lastMovedAtRef.current = now;
+    };
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
 
     return () => {
       window.clearInterval(intervalId);
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
 
       const latest = heatmapRef.current;
       if (latest && latest.sourceKey === sourceKey && latest.updatedAt > lastEmittedAtRef.current) {

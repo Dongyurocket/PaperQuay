@@ -1,6 +1,6 @@
 // B7.3: graph control sidebar. Rendering-only; all state lives in the workspace.
 
-import { memo, useId, type ReactNode } from 'react';
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   BookOpen,
   ChevronDown,
@@ -254,6 +254,7 @@ function RangeField({
   step,
   onChange,
   suffix,
+  commitOnRelease = false,
 }: {
   label: string;
   value: number;
@@ -262,13 +263,53 @@ function RangeField({
   step: number;
   onChange: (value: number) => void;
   suffix?: string;
+  commitOnRelease?: boolean;
 }) {
   const inputId = useId();
+  const [draftValue, setDraftValue] = useState(value);
+  const draggingRef = useRef(false);
+  const pendingReleaseValueRef = useRef<number | null>(null);
+  const committedValueRef = useRef(value);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  useEffect(() => {
+    committedValueRef.current = value;
+    if (!draggingRef.current) {
+      pendingReleaseValueRef.current = null;
+      setDraftValue(value);
+    }
+  }, [value]);
+
+  useEffect(
+    () => () => {
+      if (!commitOnRelease) return;
+      const pending = pendingReleaseValueRef.current;
+      pendingReleaseValueRef.current = null;
+      if (pending !== null && pending !== committedValueRef.current) {
+        onChangeRef.current(pending);
+      }
+    },
+    [commitOnRelease],
+  );
+
+  const displayValue = commitOnRelease ? draftValue : value;
+  const commitPendingChange = () => {
+    if (!commitOnRelease) return;
+    draggingRef.current = false;
+    const pending = pendingReleaseValueRef.current;
+    pendingReleaseValueRef.current = null;
+    if (pending !== null && pending !== committedValueRef.current) {
+      committedValueRef.current = pending;
+      onChangeRef.current(pending);
+    }
+  };
+
   return (
     <div className="mb-2">
       <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-[var(--pq-text)]">
         <label htmlFor={inputId}>{label}</label>
-        <span className="tabular-nums text-[var(--pq-text-muted)]">{value}{suffix ?? ''}</span>
+        <span className="tabular-nums text-[var(--pq-text-muted)]">{displayValue}{suffix ?? ''}</span>
       </div>
       <input
         id={inputId}
@@ -276,10 +317,34 @@ function RangeField({
         min={min}
         max={max}
         step={step}
-        value={value}
+        value={displayValue}
         aria-label={label}
-        aria-valuetext={`${value}${suffix ?? ''}`}
-        onChange={(event) => onChange(Number(event.target.value))}
+        aria-valuetext={`${displayValue}${suffix ?? ''}`}
+        onPointerDown={() => {
+          if (!commitOnRelease) return;
+          draggingRef.current = true;
+          pendingReleaseValueRef.current = null;
+          committedValueRef.current = value;
+          setDraftValue(value);
+        }}
+        onPointerUp={commitPendingChange}
+        onPointerCancel={commitPendingChange}
+        onLostPointerCapture={commitPendingChange}
+        onBlur={commitPendingChange}
+        onChange={(event) => {
+          const next = Number(event.target.value);
+          if (!commitOnRelease) {
+            onChange(next);
+            return;
+          }
+          if (draggingRef.current) {
+            pendingReleaseValueRef.current = next;
+            setDraftValue(next);
+            return;
+          }
+          committedValueRef.current = next;
+          onChange(next);
+        }}
         className="w-full accent-[var(--pq-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
       />
     </div>
@@ -948,6 +1013,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             max={1}
             step={0.01}
             onChange={(value) => props.onForceChange('gravity', value)}
+            commitOnRelease
           />
           <RangeField
             label={l('斥力', 'Repulsion')}
@@ -956,6 +1022,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             max={20}
             step={1}
             onChange={(value) => props.onForceChange('repulsion', value)}
+            commitOnRelease
           />
           <RangeField
             label={l('连线长度', 'Edge length')}
@@ -964,6 +1031,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             max={500}
             step={10}
             onChange={(value) => props.onForceChange('edgeLength', value)}
+            commitOnRelease
           />
           <button type="button" onClick={props.onResetForces} className="pq-button h-7 w-full justify-center px-2 text-[11px]">
             {l('恢复默认', 'Reset defaults')}
@@ -1000,6 +1068,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
               max={200000}
               step={5000}
               onChange={props.onEdgeBudgetChange}
+              commitOnRelease
             />
             <label className="flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">
               {l('低缩放 LOD', 'Low-zoom LOD')}
@@ -1019,6 +1088,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                 step={5}
                 onChange={(value) => props.onLodRatioChange(value / 100)}
                 suffix="%"
+                commitOnRelease
               />
             ) : null}
             <label className="flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">

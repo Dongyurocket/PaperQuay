@@ -1,7 +1,15 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { RagAggregateStatus } from '../../../services/ragIndexStatus';
 import type { DocumentChatAttachment, ModelReasoningEffort } from '../../../types/reader';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 
 export interface QaScopePaperOption {
   id: string;
@@ -54,6 +62,47 @@ export function useDebouncedValue<T>(value: T, delayMs: number): T {
   }, [delayMs, value]);
 
   return debouncedValue;
+}
+
+export function observeComposerWidth(
+  composerElement: HTMLElement,
+  setComposerWidth: Dispatch<SetStateAction<number>>,
+): () => void {
+  let pendingWidth: number | null = null;
+  const applyWidth = (width: number) => {
+    setComposerWidth((current) => (current === width ? current : width));
+  };
+  const initialWidth = Math.round(composerElement.getBoundingClientRect().width);
+  if (isPaneResizeActive()) {
+    pendingWidth = initialWidth;
+  } else {
+    applyWidth(initialWidth);
+  }
+
+  const observer = typeof ResizeObserver === 'undefined'
+    ? null
+    : new ResizeObserver((entries) => {
+        const nextWidth = Math.round(entries[0]?.contentRect.width ?? 0);
+        if (isPaneResizeActive()) {
+          pendingWidth = nextWidth;
+          return;
+        }
+        pendingWidth = null;
+        applyWidth(nextWidth);
+      });
+  const finishPaneResize = () => {
+    if (pendingWidth === null || isPaneResizeActive()) return;
+    const nextWidth = pendingWidth;
+    pendingWidth = null;
+    applyWidth(nextWidth);
+  };
+
+  observer?.observe(composerElement);
+  window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
+  return () => {
+    observer?.disconnect();
+    window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+  };
 }
 
 const READER_CHAT_ZH_COPY: Record<string, string> = {

@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -57,7 +58,11 @@ import { chooseMountedReaderTabIds, collectBusyReaderTabIds } from './readerReso
 import { canSeedInitialQaSession } from './readerQaSessionLifecycle';
 import { AssistantSidebar } from './AssistantSidebar';
 import { resolveSidebarEffectivePanel, shouldRenderAssistantSidebar } from './readerDetachedSidebar';
-import { usePointerDragResize } from './usePointerDragResize';
+import {
+  isPaneResizeActive,
+  RESIZE_END_EVENT,
+  usePaneResizeSession,
+} from '../../ui/paneResizeSession';
 import LiteratureLibraryView from '../literature/LiteratureLibraryView';
 import { mineruOutputPathCandidatesForPaper } from '../literature/literatureLibraryUtils';
 import TranslatedPdfLanguageConfirmDialog from '../literature/components/TranslatedPdfLanguageConfirmDialog';
@@ -78,8 +83,8 @@ import {
   buildPaperTaskState as buildLocalizedPaperTaskState,
 } from './paperTaskState';
 import {
-  MAX_ASSISTANT_PANEL_WIDTH,
-  MIN_ASSISTANT_PANEL_WIDTH,
+  clampAssistantPanelWidthToMainWidth,
+  syncAssistantPanelWidthToHost,
 } from './readerWorkspaceShared';
 import { useReaderLayoutStore } from '../../stores/useReaderLayoutStore';
 import { removeReaderQaBridge, useReaderQaBridgeStore } from '../../stores/useReaderQaBridgeStore';
@@ -159,42 +164,170 @@ const ActiveAssistantSidebar = memo(function ActiveAssistantSidebar({
   const readerAssistantDetached = useReaderLayoutStore((state) => state.assistantDetached);
   const readerAssistantPanelWidth = useReaderLayoutStore((state) => state.assistantPanelWidth);
   const setReaderAssistantPanelWidth = useReaderLayoutStore((state) => state.setAssistantPanelWidth);
-  const readerAssistantPanelResizing = useReaderLayoutStore((state) => state.assistantPanelResizing);
-  const setReaderAssistantPanelResizing = useReaderLayoutStore((state) => state.setAssistantPanelResizing);
   const persistReaderAssistantPanelWidth = useReaderLayoutStore((state) => state.persistAssistantPanelWidth);
   const latestAssistantPanelWidthRef = useRef(readerAssistantPanelWidth);
+  const latestMainWidthRef = useRef(0);
   latestAssistantPanelWidthRef.current = readerAssistantPanelWidth;
-  const startAssistantPanelResize = usePointerDragResize();
+  const startAssistantPanelResize = usePaneResizeSession();
 
   const showSidebar = shouldRenderAssistantSidebar(Boolean(assistantSidebarProps));
   const effectiveAssistantPanel = assistantSidebarProps
     ? resolveSidebarEffectivePanel(assistantSidebarProps.activePanel, readerAssistantDetached)
     : null;
 
-  const handleAssistantPanelResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const mainRect = readerMainRef.current?.getBoundingClientRect();
-    if (!mainRect || mainRect.width <= 0) return;
-    const boundedMaxWidth = Math.min(
-      MAX_ASSISTANT_PANEL_WIDTH,
-      Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.width - 120),
+  useLayoutEffect(() => {
+    const main = readerMainRef.current;
+    if (!main) return;
+    const mainRect = main.getBoundingClientRect();
+    if (mainRect.width > 0) {
+      latestMainWidthRef.current = mainRect.width;
+    }
+    const committedWidth = mainRect.width > 0
+      ? clampAssistantPanelWidthToMainWidth(readerAssistantPanelWidth, mainRect.width)
+      : readerAssistantPanelWidth;
+    main.style.setProperty(
+      '--assistant-committed-width',
+      `${committedWidth}px`,
     );
-    startAssistantPanelResize(event, {
-      onStart: () => setReaderAssistantPanelResizing(true),
-      onMove: (moveEvent) => {
-        const nextWidth = Math.round(
-          Math.min(
-            boundedMaxWidth,
-            Math.max(MIN_ASSISTANT_PANEL_WIDTH, mainRect.right - moveEvent.clientX),
-          ),
-        );
+  }, [readerAssistantPanelWidth, readerMainRef]);
 
-        latestAssistantPanelWidthRef.current = nextWidth;
-        setReaderAssistantPanelWidth(nextWidth);
+  useEffect(() => {
+    const root = readerMainRef.current;
+    return () => {
+      root?.style.removeProperty('--assistant-committed-width');
+    };
+  }, [readerMainRef]);
+
+  useEffect(() => {
+    const main = readerMainRef.current;
+    if (!main) return undefined;
+    const syncToHostWidth = () => {
+      const mainRect = main.getBoundingClientRect();
+      if (mainRect.width > 0) {
+        latestMainWidthRef.current = mainRect.width;
+      }
+      syncAssistantPanelWidthToHost({
+        currentWidth: latestAssistantPanelWidthRef.current,
+        hostWidth: mainRect.width,
+        resizing: isPaneResizeActive(),
+        onClamp: (nextWidth) => {
+          main.style.setProperty('--assistant-committed-width', `${nextWidth}px`);
+          latestAssistantPanelWidthRef.current = nextWidth;
+          setReaderAssistantPanelWidth(nextWidth);
+          persistReaderAssistantPanelWidth();
+        },
+      });
+    };
+
+    syncToHostWidth();
+    window.addEventListener('resize', syncToHostWidth);
+    window.addEventListener(RESIZE_END_EVENT, syncToHostWidth);
+    return () => {
+      window.removeEventListener('resize', syncToHostWidth);
+      window.removeEventListener(RESIZE_END_EVENT, syncToHostWidth);
+    };
+  }, [
+    persistReaderAssistantPanelWidth,
+    readerMainRef,
+    setReaderAssistantPanelWidth,
+  ]);
+
+  const handleAssistantPanelResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const main = readerMainRef.current;
+    const mainRect = main?.getBoundingClientRect();
+    if (!main || !mainRect || mainRect.width <= 0) return;
+    latestMainWidthRef.current = mainRect.width;
+    const initialWidth = clampAssistantPanelWidthToMainWidth(
+      latestAssistantPanelWidthRef.current,
+      mainRect.width,
+    );
+    if (initialWidth !== latestAssistantPanelWidthRef.current) {
+      main.style.setProperty('--assistant-committed-width', `${initialWidth}px`);
+      latestAssistantPanelWidthRef.current = initialWidth;
+      setReaderAssistantPanelWidth(initialWidth);
+      persistReaderAssistantPanelWidth();
+    }
+    const refreshCurrentMainWidth = () => {
+      const currentRect = main.getBoundingClientRect();
+      if (currentRect.width > 0) {
+        latestMainWidthRef.current = currentRect.width;
+      }
+      return latestMainWidthRef.current > 0
+        ? latestMainWidthRef.current
+        : mainRect.width;
+    };
+    const separator = main.querySelector<HTMLElement>('[data-assistant-resize-separator]');
+    const resizeFill = main.querySelector<HTMLElement>('[data-assistant-resize-fill]');
+    const assistantContent = main.querySelector<HTMLElement>('[data-assistant-content-size]');
+    const frozenContentWidth = assistantContent?.getBoundingClientRect().width ?? 0;
+    let fillMode: 'expand' | 'shrink' | null = null;
+    const clearPreview = () => {
+      if (resizeFill) {
+        resizeFill.style.transform = 'scaleX(0)';
+        resizeFill.style.removeProperty('background');
+      }
+      separator?.style.removeProperty('transform');
+      fillMode = null;
+    };
+    startAssistantPanelResize.begin<number>(event, {
+      kind: 'assistant',
+      root: main,
+      initial: initialWidth,
+      onStart: () => {
+        if (separator) separator.style.transform = 'translate3d(0px, 0, 0)';
       },
-      onEnd: () => {
-        setReaderAssistantPanelResizing(false);
-        // 只在拖拽结束时写一次，避免拖动过程中每帧同步写 localStorage。
+      resolve: (moveEvent) =>
+        clampAssistantPanelWidthToMainWidth(
+          initialWidth + event.clientX - moveEvent.clientX,
+          latestMainWidthRef.current > 0
+            ? latestMainWidthRef.current
+            : mainRect.width,
+        ),
+      preview: (nextWidth) => {
+        const delta = nextWidth - frozenContentWidth;
+        const nextFillMode = delta > 0 ? 'expand' : delta < 0 ? 'shrink' : null;
+        if (resizeFill && nextFillMode !== fillMode) {
+          resizeFill.style.removeProperty('background');
+          fillMode = nextFillMode;
+        }
+        if (resizeFill && delta > 0) {
+          resizeFill.style.transform =
+            `translate3d(${8 - delta}px, 0, 0) scaleX(${delta})`;
+          resizeFill.style.background = 'var(--pq-surface-1)';
+        } else if (resizeFill && delta < 0) {
+          resizeFill.style.transform = `translate3d(0px, 0, 0) scaleX(${8 - delta})`;
+          resizeFill.style.background = 'var(--pq-bg-secondary)';
+        } else if (resizeFill) {
+          resizeFill.style.transform = 'scaleX(0)';
+        }
+        if (separator && frozenContentWidth > 0) {
+          separator.style.transform = `translate3d(${frozenContentWidth - nextWidth}px, 0, 0)`;
+        }
+      },
+      commit: (nextWidth) => {
+        const committedWidth = clampAssistantPanelWidthToMainWidth(
+          nextWidth,
+          refreshCurrentMainWidth(),
+        );
+        main.style.setProperty('--assistant-committed-width', `${committedWidth}px`);
+        clearPreview();
+        latestAssistantPanelWidthRef.current = committedWidth;
+        setReaderAssistantPanelWidth(committedWidth);
         persistReaderAssistantPanelWidth();
+      },
+      cancel: () => {
+        clearPreview();
+        const restoredWidth = clampAssistantPanelWidthToMainWidth(
+          initialWidth,
+          refreshCurrentMainWidth(),
+        );
+        main.style.setProperty('--assistant-committed-width', `${restoredWidth}px`);
+        if (restoredWidth !== latestAssistantPanelWidthRef.current) {
+          latestAssistantPanelWidthRef.current = restoredWidth;
+          setReaderAssistantPanelWidth(restoredWidth);
+          persistReaderAssistantPanelWidth();
+        }
       },
     });
   };
@@ -204,10 +337,15 @@ const ActiveAssistantSidebar = memo(function ActiveAssistantSidebar({
   }
 
   return (
-    <>
+    <div
+      data-assistant-resize-group
+      className="relative isolate flex min-h-0 shrink-0 self-stretch"
+    >
+      <div data-assistant-resize-fill aria-hidden="true" />
       {effectiveAssistantPanel ? (
         <div
           role="separator"
+          data-assistant-resize-separator
           aria-orientation="vertical"
           aria-label={l('调整问答侧栏宽度', 'Resize assistant sidebar')}
           onPointerDown={handleAssistantPanelResizeStart}
@@ -218,22 +356,17 @@ const ActiveAssistantSidebar = memo(function ActiveAssistantSidebar({
         </div>
       ) : null}
 
-      <aside
-        className={`flex min-h-0 shrink-0 self-stretch ${
-          readerAssistantPanelResizing ? 'transition-none' : 'transition-all duration-300'
-        }`}
-      >
+      <aside data-assistant-resize-host className="flex min-h-0 shrink-0 self-stretch">
         <AssistantSidebar
           {...assistantSidebarProps}
           panelWidth={readerAssistantPanelWidth}
-          resizing={readerAssistantPanelResizing}
           chatLayoutMode="compact"
           chatDetached={readerAssistantDetached}
           onDetach={onDetach}
           onAttachBack={readerAssistantDetached ? onAttachBack : undefined}
         />
       </aside>
-    </>
+    </div>
   );
 });
 
@@ -1377,12 +1510,13 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       <div className="relative h-full min-h-0 overflow-hidden bg-[var(--pq-bg-secondary)] text-[var(--pq-text)]">
         <div className="flex h-full min-h-0 flex-col bg-[var(--pq-bg-primary)]">
           <main ref={readerMainRef} className="relative flex min-h-0 flex-1 overflow-hidden">
-            <div className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">
+            <div data-reader-main-content className="relative h-full min-h-0 min-w-0 flex-1 overflow-hidden">
               <div
                 className="h-full min-h-0 overflow-hidden"
                 hidden={!workspaceActive || activeTabId !== HOME_TAB_ID}
               >
                 <LiteratureLibraryView
+                  active={workspaceActive && activeTabId === HOME_TAB_ID}
                   onOpenPaper={handleOpenLibraryPaperFromShelf}
                   mineruCacheDir={settings.mineruCacheDir}
                   autoLoadSiblingJson={settings.autoLoadSiblingJson}

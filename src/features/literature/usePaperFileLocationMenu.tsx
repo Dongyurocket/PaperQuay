@@ -5,6 +5,7 @@ import { localPathsExist, revealLocalPath } from '../../services/desktop';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import type { MenuEntry } from '../../ui/menu';
 import { toast } from '../../ui/toast';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../ui/paneResizeSession';
 import {
   resolvePaperFileLocationsOnDisk,
   type PaperFileLocationOptions,
@@ -14,6 +15,7 @@ import {
 type LocaleText = (zh: string, en: string) => string;
 
 interface UsePaperFileLocationMenuOptions extends PaperFileLocationOptions {
+  active?: boolean;
   /** 右键菜单当前针对的文献；菜单关闭时为 null。 */
   paper: LiteraturePaper | null;
   l: LocaleText;
@@ -32,6 +34,7 @@ export type PaperFileLocationMenuEntry = MenuEntry & { filePath?: string | null 
  * 菜单打开时一次性检查各候选路径是否存在：检查期间与不存在的项置灰。
  */
 export function usePaperFileLocationMenu({
+  active = true,
   paper,
   storageDir,
   mineruCacheDir,
@@ -43,13 +46,39 @@ export function usePaperFileLocationMenu({
   const [state, setState] = useState<LocationState | null>(null);
 
   useEffect(() => {
+    if (!active) {
+      return undefined;
+    }
+    let cancelled = false;
+    let pendingState: LocationState | null = null;
+    let hasPendingState = false;
+    const applyState = (nextState: LocationState | null) => {
+      if (cancelled) return;
+      if (isPaneResizeActive()) {
+        pendingState = nextState;
+        hasPendingState = true;
+        return;
+      }
+      setState(nextState);
+    };
+    const flushPendingState = () => {
+      if (cancelled || !hasPendingState || isPaneResizeActive()) return;
+      const nextState = pendingState;
+      hasPendingState = false;
+      pendingState = null;
+      setState(nextState);
+    };
+    window.addEventListener(RESIZE_END_EVENT, flushPendingState);
+
     if (!paper) {
-      setState(null);
-      return;
+      applyState(null);
+      return () => {
+        cancelled = true;
+        window.removeEventListener(RESIZE_END_EVENT, flushPendingState);
+      };
     }
 
-    let cancelled = false;
-    setState(null);
+    applyState(null);
 
     void resolvePaperFileLocationsOnDisk(
       paper,
@@ -58,22 +87,23 @@ export function usePaperFileLocationMenu({
     )
       .then((locations) => {
         if (!cancelled) {
-          setState({ paperId: paper.id, locations });
+          applyState({ paperId: paper.id, locations });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setState({ paperId: paper.id, locations: [] });
+          applyState({ paperId: paper.id, locations: [] });
         }
       });
 
     return () => {
       cancelled = true;
+      window.removeEventListener(RESIZE_END_EVENT, flushPendingState);
     };
-  }, [autoLoadSiblingJson, mineruCacheDir, paper, storageDir, workspaceItem, mineruPath]);
+  }, [active, autoLoadSiblingJson, mineruCacheDir, paper, storageDir, workspaceItem, mineruPath]);
 
   return useMemo(() => {
-    if (!paper) {
+    if (!active || !paper) {
       return [];
     }
 
@@ -171,5 +201,5 @@ export function usePaperFileLocationMenu({
     );
 
     return entries;
-  }, [l, paper, state]);
+  }, [active, l, paper, state]);
 }

@@ -44,13 +44,13 @@ import {
 } from './readerChatCopyFeedback';
 import { ChatHistoryPopover } from './chat/ChatHistoryPopover';
 import {
-  isNearScrollBottom,
   useReaderChatLocaleText,
   type QaScopePaperOption,
 } from './chat/chatHelpers';
 import { ChatMessageRow } from './chat/ChatMessageRow';
 import { QaComposerBar } from './chat/QaComposerBar';
 import { QaEmptyResearchModeGrid } from './chat/QaResearchModeBar';
+import { useReaderChatAutoScroll } from './chat/useReaderChatAutoScroll';
 import type { ReaderResearchModeControls } from './readerDetachedSidebar';
 import { QA_RESEARCH_SKILLS } from '../../shared/qaResearchSkills.cjs';
 
@@ -210,10 +210,9 @@ export function ChatWorkspacePanel({
   const historyButtonRef = useRef<HTMLButtonElement | null>(null);
   const chatRootRef = useRef<HTMLDivElement | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const messageEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const shouldStickToBottomRef = useRef(true);
-  const previousLastMessageIdRef = useRef<string | null>(null);
   const composerInput = useImeSafeTextareaValue(input, onInputChange);
   const handleChatWheelCapture = useWheelScrollDelegate({ rootRef: chatRootRef });
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -278,32 +277,13 @@ export function ChatWorkspacePanel({
     }
   }, []);
 
-  // The streaming bubble grows outside React state; keep the pre-refactor auto-scroll behavior.
-  const handleStreamingContentChange = useCallback(() => {
-    const scrollElement = chatScrollRef.current;
-
-    if (!scrollElement) {
-      return;
-    }
-
-    if (!shouldStickToBottomRef.current && !isNearScrollBottom(scrollElement)) {
-      return;
-    }
-
-    shouldStickToBottomRef.current = true;
-    window.requestAnimationFrame(() => {
-      const nextScrollElement = chatScrollRef.current;
-
-      if (
-        !nextScrollElement ||
-        (!shouldStickToBottomRef.current && !isNearScrollBottom(nextScrollElement))
-      ) {
-        return;
-      }
-
-      nextScrollElement.scrollTop = nextScrollElement.scrollHeight;
-    });
-  }, []);
+  const autoScroll = useReaderChatAutoScroll({
+    scrollRef: chatScrollRef,
+    contentRef: messagesContentRef,
+    messages,
+    loading,
+    selectedSessionId,
+  });
 
   const handleCreateSessionClick = useCallback(
     (scopeType?: QaSessionScopeType) => {
@@ -325,38 +305,6 @@ export function ChatWorkspacePanel({
     controller?.reset();
     return () => controller?.invalidate();
   }, [selectedSessionId]);
-
-  useEffect(() => {
-    const scrollElement = chatScrollRef.current;
-
-    if (!scrollElement) {
-      return;
-    }
-
-    const lastMessageId = messages[messages.length - 1]?.id ?? null;
-    const lastMessageChanged = previousLastMessageIdRef.current !== lastMessageId;
-
-    previousLastMessageIdRef.current = lastMessageId;
-
-    if (lastMessageChanged) {
-      shouldStickToBottomRef.current = true;
-    }
-
-    if (!shouldStickToBottomRef.current && !isNearScrollBottom(scrollElement)) {
-      return;
-    }
-
-    shouldStickToBottomRef.current = true;
-    window.requestAnimationFrame(() => {
-      const nextScrollElement = chatScrollRef.current;
-
-      if (!nextScrollElement || (!shouldStickToBottomRef.current && !isNearScrollBottom(nextScrollElement))) {
-        return;
-      }
-
-      nextScrollElement.scrollTop = nextScrollElement.scrollHeight;
-    });
-  }, [loading, messages]);
 
   useEffect(() => {
     if (!historyOpen) {
@@ -553,14 +501,8 @@ export function ChatWorkspacePanel({
         <div
           ref={chatScrollRef}
           data-wheel-scroll-target
-          onScroll={(event) => {
-            shouldStickToBottomRef.current = isNearScrollBottom(event.currentTarget);
-          }}
-          onWheelCapture={(event) => {
-            if (event.deltaY < 0) {
-              shouldStickToBottomRef.current = false;
-            }
-          }}
+          onScroll={(event) => autoScroll.markScroll(event.currentTarget)}
+          onWheelCapture={(event) => autoScroll.stickToBottomOnUserScroll(event.deltaY)}
           className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain bg-transparent px-4 py-6 sm:px-5"
         >
           {messages.length === 0 ? (
@@ -633,7 +575,7 @@ export function ChatWorkspacePanel({
               </div>
             </div>
           ) : (
-            <div className="mx-auto max-w-3xl space-y-6">
+            <div ref={messagesContentRef} className="mx-auto max-w-3xl space-y-6">
               {messages.map((message) => (
                 <ChatMessageRow
                   key={message.id}
@@ -653,7 +595,7 @@ export function ChatWorkspacePanel({
                   onRegenerateMessage={onRegenerateMessage}
                   onEditAndResendMessage={onEditAndResendMessage}
                   onDeleteMessage={onDeleteMessage}
-                  onStreamingContentChange={handleStreamingContentChange}
+                  onStreamingContentChange={autoScroll.handleStreamingContentChange}
                   retrievalMode={qaRetrievalMode}
                 />
               ))}

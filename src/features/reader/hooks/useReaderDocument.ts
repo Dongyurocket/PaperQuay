@@ -994,11 +994,22 @@ export function useReaderDocument(state: ReaderTabState) {
       setStatusMessage(lRef.current('已清除当前选中块', 'Cleared the current block selection'));
     }, [lRef, setActiveBlockId, setActivePdfHighlight, setHoveredBlockId, setStatusMessage]);
   const persistPaneWidthRatio = useCallback((ratio: number) => {
+      const layoutRoot = layoutRef.current;
+      layoutRoot?.style.setProperty(
+        '--reader-left-ratio',
+        `${(ratio * 100).toFixed(4)}%`,
+      );
+      layoutRoot?.style.removeProperty('--reader-left-preview');
+      layoutRoot?.querySelector<HTMLElement>('.reader-left-pane')
+        ?.style.removeProperty('--reader-left-preview');
       latestPaneWidthRatioRef.current = ratio;
       setLeftPaneWidthRatio(ratio);
       // 只在比例确定时写一次，避免拖动过程中每帧同步写 localStorage。
-      localStorage.setItem(PANE_RATIO_STORAGE_KEY, String(ratio));
-    }, [latestPaneWidthRatioRef, setLeftPaneWidthRatio]);
+      try {
+        localStorage.setItem(PANE_RATIO_STORAGE_KEY, String(ratio));
+      } catch {
+      }
+    }, [latestPaneWidthRatioRef, layoutRef, setLeftPaneWidthRatio]);
   const resetLayout = useCallback(() => {
       persistPaneWidthRatio(0.5);
       setStatusMessage(lRef.current('已重置为默认布局', 'Restored the default layout'));
@@ -2143,22 +2154,60 @@ export function useReaderDocument(state: ReaderTabState) {
     };
   }, [currentDocument.workspaceId, forceSaveCurrentPaperHistoryRef]);
   const handleSplitResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
-      const layoutRect = layoutRef.current?.getBoundingClientRect();
-      if (!layoutRect || layoutRect.width <= 0) return;
-      startSplitResize(event, {
-        onStart: () => setIsDraggingSplitter(true),
-        onMove: (moveEvent) => {
-          const nextRatio = clampPaneRatio(
-            (moveEvent.clientX - layoutRect.left) / layoutRect.width,
+      const layoutRoot = layoutRef.current;
+      const layoutRect = layoutRoot?.getBoundingClientRect();
+      if (!layoutRoot || !layoutRect || layoutRect.width <= 0) return;
+      const initialRatio = latestPaneWidthRatioRef.current;
+      const leftPane = layoutRoot.querySelector<HTMLElement>('.reader-left-pane');
+      const rightPane = layoutRoot.querySelector<HTMLElement>('.reader-right-pane');
+      const leftContent = leftPane?.firstElementChild instanceof HTMLElement
+        ? leftPane.firstElementChild
+        : null;
+      const rightContent = rightPane?.firstElementChild instanceof HTMLElement
+        ? rightPane.firstElementChild
+        : null;
+      const previewTarget = leftPane ?? layoutRoot;
+      const clearFrozenWidths = () => {
+        leftContent?.style.removeProperty('--reader-frozen-width');
+        rightContent?.style.removeProperty('--reader-frozen-width');
+      };
+      startSplitResize.begin<number>(event, {
+        kind: 'reading',
+        root: layoutRoot,
+        initial: initialRatio,
+        onStart: () => {
+          const leftRect = leftPane?.getBoundingClientRect();
+          const rightRect = rightPane?.getBoundingClientRect();
+          if (leftContent && leftRect && leftRect.width > 0) {
+            leftContent.style.setProperty('--reader-frozen-width', `${leftRect.width}px`);
+          }
+          if (rightContent && rightRect && rightRect.width > 0) {
+            rightContent.style.setProperty('--reader-frozen-width', `${rightRect.width}px`);
+          }
+          previewTarget.style.setProperty(
+            '--reader-left-preview',
+            `${(initialRatio * 100).toFixed(4)}%`,
           );
-
-          latestPaneWidthRatioRef.current = nextRatio;
-          setLeftPaneWidthRatio(nextRatio);
+        },
+        resolve: (moveEvent) =>
+          clampPaneRatio((moveEvent.clientX - layoutRect.left) / layoutRect.width),
+        preview: (nextRatio) => {
+          previewTarget.style.setProperty(
+            '--reader-left-preview',
+            `${(nextRatio * 100).toFixed(4)}%`,
+          );
+        },
+        commit: (nextRatio) => {
+          persistPaneWidthRatio(nextRatio);
+          clearFrozenWidths();
+        },
+        cancel: () => {
+          previewTarget.style.removeProperty('--reader-left-preview');
+          clearFrozenWidths();
         },
         onEnd: () => {
+          clearFrozenWidths();
           setIsDraggingSplitter(false);
-          // 拖拽结束才落盘，拖动过程中不再逐帧写 localStorage。
-          localStorage.setItem(PANE_RATIO_STORAGE_KEY, String(latestPaneWidthRatioRef.current));
         },
       });
     };

@@ -1,6 +1,6 @@
 # 侧边栏问答：检索与回答流程
 
-> 核对基线：`0.6.21`，2026-12-19。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9 工具自适应多轮检索、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
+> 核对基线：`0.6.22`，2026-12-19。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9 工具自适应多轮检索、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
 >
 > 主要入口：`src/features/reader/AssistantSidebar.tsx` → `src/features/reader/assistantSidebarChat.tsx`（拆分至 `src/features/reader/chat/*.tsx`）→ `src/features/reader/hooks/useReaderQa.ts`（拆分至 `useQaSessions.ts`、`useQaCitations.ts`、`useQaStreaming.ts`、`qaHookHelpers.ts`；会话持久化经 `src/services/qaSessions.ts` → `electron/backend/qaSessionStore.cjs`）。检索与上下文装配在 `src/services/localRag.ts`、`src/features/reader/readerRag.ts`、`src/services/qaQueryRewrite.ts`、`electron/backend/rag/retrieval.cjs`；回答、多轮循环与多篇 Map-Reduce 在主进程 `electron/backend/aiCommands.cjs`、`electron/backend/qaAgenticLoop.cjs`、`electron/backend/qaRetrievalToolbox.cjs`、`electron/backend/prompts/qaPrompt.cjs` 与 `electron/backend/openAiTransport.cjs` / `sseStreamParser.cjs`。
 
@@ -393,3 +393,10 @@ v0.6.3–v0.6.4 关键运行机制：
 - **字段与体积防线**：`id` 须匹配 `/^[a-z][a-z0-9-]{1,31}$/`，`command` 须匹配 `/^\/[a-z][a-z0-9-]{1,23}$/`，`label` 1–24 字符，`summary` / `summaryEn` ≤ 160 字符，`promptDelta` 非空且 `≤ 450 tokens`，`allowedScopes` 至少含一个合法范围；`noteExportPageKind` 限于 `paper-card` / `synthesis` / `concept` / `qa`；可选交互引导字段 `inputPolicy` 限于 `optional` / `required`、`inputPlaceholder` ≤ 240 字符、`defaultPrompt` ≤ 300 字符、`starterPrompts` 最多 4 条。
 - **命令与 ID 冲突防线**：禁止覆盖 6 个内置科研命令（`BUILTIN_RESEARCH_COMMANDS`），禁止与现有自定义技能 ID/命令或 `qaQuickTemplates` 快捷模板命令冲突。
 - **脚本与路径安全防线**：拒绝越权键名（`FORBIDDEN_CUSTOM_KEYS`：`system`、`systemPrompt`、`l1`、`l1Rules`、`evidencePolicy`、`citationPolicy`、`override`/`overrides`、`priority`、`role`、`tools`、`allowUncited`、`disableEvidence`/`disableCitations`、`bypassEvidence`/`bypassL1`、`rawJavascript`、`script`、`exec`、`executable` 等），拒绝含 `<script`、`javascript:`、`eval(`、`new Function`、`require(`、`import(`、`child_process`、`file://` 的文本，并拒绝 Windows 盘符绝对路径、Unix 系统绝对路径（`/etc`、`/Users`、`/home`、`/var`、`/tmp`、`//`）与 `..` 路径穿越。
+
+### 13. 侧栏拖动与流式渲染性能（v0.6.22）
+
+- **拖动预览与提交分层**：阅读分栏、问答侧栏、文库栏宽与浮动问答共用 `src/ui/paneResizeSession.ts`。拖动中仅按帧写 CSS 变量、裁剪或 `translate3d`，不更新聊天/文库 React 状态；问答侧栏释放时一次写入 `useReaderLayoutStore` 并持久化，`Esc` 取消。`QaComposerBar` 的宽度观察、消息列表贴底跟随、`HtmlAnswerFrame` 高度测量和文库后台刷新均通过 `active` 状态与 `RESIZE_END_EVENT` 延迟到释放后收口。
+- **流式 Markdown 分段**：`src/features/reader/chat/streamingMarkdownSplit.ts` 将已完成块与增长尾段分开，稳定块由 `MarkdownContent` 缓存解析结果，尾段关闭归一化缓存，避免流式前缀污染全局 LRU；引用块、列表和缩进内的链接引用定义保持在完整文档上下文。`ChatMessageRow` 使用 `useSyncExternalStore` 读取流式文本，历史行 memo 隔离。
+- **流式 HTML**：`HtmlAnswerPreview` 在 `streaming === true` 时只渲染有界源码预览，不创建 iframe；完成后一次性挂载沙盒 iframe。`HtmlAnswerFrame` 只观察外层容器与 iframe `body` 高度，并使用 `IntersectionObserver` 跳过不可见帧；拖动期间待处理测量延后，释放后一次收口。`content-visibility: auto` 仅用于已完成且未悬停/聚焦/展开的聊天行。
+- **性能验证**：`tests/readerPaneResizePerf.test.mjs` 使用隔离 Electron、30 页 PDF、480 个结构块、48 条消息与 20 个 HTML iframe。三轮中位数：阅读分栏拖动帧间隔 P95 `18.8ms`（轮内 `12.6–18.8ms`）、主线程任务 `228.2–332.3ms`（中位数 `301.2ms`）、布局 `20.1ms / 92` 次（轮内 `15.3–21.8ms / 55–92` 次）；问答侧栏拖动 P95 `25ms`、任务 `218.7–249.4ms`（中位数 `234.6ms`）、布局 `1.7ms / 6` 次（轮内 `1.5–2.0ms`）。拖动期 React commit、PDF canvas draw、iframe load、块高度测量与栏宽存储写入均为 0，无 `> 50ms` 长帧。该数据为 `--disable-gpu` 隔离环境并禁用后台/遮挡节流，真实 GPU 桌面体感仍待安装后人工复核。

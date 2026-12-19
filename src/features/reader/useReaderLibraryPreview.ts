@@ -48,6 +48,7 @@ import {
 import { countTranslatedBlocks } from './readerTranslation';
 import { readTranslationCache } from './readerTranslationCache';
 import { buildCachedTranslationTask } from '../literature/paperTaskProgress';
+import { waitForPaneResizeEnd } from '../../ui/paneResizeSession';
 import type {
   LibraryPreviewSyncPayload,
   ReaderDocumentTranslationSnapshot,
@@ -290,6 +291,7 @@ export function useReaderLibraryPreview({
           }),
         ] as const),
       );
+      await waitForPaneResizeEnd();
 
       if (cancelled) {
         return;
@@ -354,6 +356,7 @@ export function useReaderLibraryPreview({
         sourceHashes: NonNullable<ReaderDocumentTranslationSnapshot['sourceHashes']>;
       } => Boolean(entry));
 
+      await waitForPaneResizeEnd();
       if (cancelled || restoredEntries.length === 0) {
         return;
       }

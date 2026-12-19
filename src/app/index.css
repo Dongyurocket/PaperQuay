@@ -2,6 +2,30 @@
 @tailwind components;
 @tailwind utilities;
 
+@property --reader-left-preview {
+  syntax: '<length-percentage>';
+  inherits: false;
+  initial-value: 50%;
+}
+
+@property --reader-frozen-width {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --floating-preview-x {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --floating-preview-y {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
 [data-pq-selection-ignore="true"],
 [data-pq-selection-ignore="true"] * {
   user-select: none;
@@ -719,6 +743,39 @@ select:focus-visible,
   contain-intrinsic-size: auto 30px;
 }
 
+/* 已完成的问答消息离屏跳过布局；流式尾行、悬停提示和展开区域保持完整布局。
+   浏览器会在首次布局后通过 auto 记住真实高度，DOM 与查找/复制/导出保持完整。 */
+.pq-chat-workspace .pq-chat-message-row:not([data-chat-streaming="true"]):not(:hover):not(:focus-within):not([data-pq-tooltip-open="true"]):not(:has(details[open])):not(:has([aria-expanded="true"])) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
+}
+
+[data-pane-resizing="assistant"] .pq-chat-workspace iframe {
+  pointer-events: none;
+}
+
+[data-assistant-resize-fill] {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 15;
+  width: 1px;
+  transform: scaleX(0);
+  transform-origin: left center;
+  will-change: transform;
+  pointer-events: none;
+}
+
+[data-pane-resizing="assistant"] [data-assistant-resize-separator] {
+  transition: none !important;
+  will-change: transform;
+}
+
+[data-pane-resizing="assistant"] [data-assistant-resize-separator] * {
+  transition: none !important;
+}
+
 .pq-tab-surface {
   border: 1px solid var(--pq-border);
   border-radius: var(--pq-radius-sm);
@@ -817,6 +874,11 @@ select:focus-visible,
 .dark .pq-library-workspace .pq-library-pane,
 .dark .pq-reader-assistant .pq-reader-pane {
   background: var(--pq-surface-1);
+}
+
+.pq-reader-assistant .pq-reader-pane {
+  background: var(--pq-surface-1);
+  backdrop-filter: none;
 }
 
 *::-webkit-scrollbar {
@@ -1856,12 +1918,55 @@ select:focus-visible,
   }
 }
 
-/* 分隔条拖拽期间的全局兜底：防止 iframe 吞掉指针事件、避免误选中文本。
-   类名由 src/features/reader/usePointerDragResize.ts 增删。 */
-body.pq-resizing {
-  user-select: none;
+/* 分隔条拖拽状态由布局根与 Pointer Capture 驱动；body 类保持兼容，不写入继承样式。 */
+
+[data-reader-layout] .reader-left-pane {
+  width: 100%;
 }
 
-body.pq-resizing iframe {
-  pointer-events: none;
+[data-reader-layout][data-reader-layout-mode="dual"] .reader-left-pane {
+  flex: 0 0 auto;
+  width: calc(var(--reader-left-ratio, 50%) - 4px);
+}
+
+[data-reader-layout][data-reader-layout-mode="dual"] .reader-left-pane,
+[data-reader-layout][data-reader-layout-mode="dual"] .reader-right-pane {
+  overflow: clip;
+}
+
+[data-reader-layout][data-reader-layout-mode="dual"] .reader-left-pane > *,
+[data-reader-layout][data-reader-layout-mode="dual"] .reader-right-pane > * {
+  contain: layout paint;
+  transform: translateZ(0);
+  will-change: transform;
+}
+
+[data-reader-layout][data-reader-layout-mode="dual"][data-pane-resizing="reading"] .reader-left-pane {
+  width: calc(var(--reader-left-preview, var(--reader-left-ratio, 50%)) - 4px);
+  transition: none !important;
+}
+
+[data-reader-layout][data-pane-resizing="reading"] .reader-left-pane > *,
+[data-reader-layout][data-pane-resizing="reading"] .reader-right-pane > * {
+  flex: 0 0 var(--reader-frozen-width) !important;
+  width: var(--reader-frozen-width) !important;
+  min-width: var(--reader-frozen-width) !important;
+  max-width: none !important;
+}
+
+[data-pane-resize-root="library"][data-pane-resizing="library"] {
+  grid-template-columns:
+    var(--library-category-live, var(--library-category-width))
+    minmax(360px, 1fr)
+    var(--library-details-live, var(--library-details-width)) !important;
+}
+
+[data-pane-resize-root="library"][data-pane-resizing="library"]
+  [data-library-resize-handle="category"] {
+  left: var(--library-category-live, var(--library-category-width));
+}
+
+[data-pane-resize-root="library"][data-pane-resizing="library"]
+  [data-library-resize-handle="details"] {
+  right: calc(var(--library-details-live, var(--library-details-width)) - 1px);
 }

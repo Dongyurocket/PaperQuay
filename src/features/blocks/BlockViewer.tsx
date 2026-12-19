@@ -9,7 +9,10 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { flushSync } from 'react-dom';
-import { RESIZE_END_EVENT, RESIZING_BODY_CLASS } from '../reader/usePointerDragResize';
+import {
+  RESIZE_END_EVENT,
+  isPaneResizeActive,
+} from '../reader/usePointerDragResize';
 import {
   AlertTriangle,
   ArrowDown,
@@ -157,6 +160,69 @@ const AI_REPAIR_CONCURRENCY_STORAGE_KEY = 'paperquay:ai-repair:concurrency';
 const AI_REPAIR_LOW_REASONING_STORAGE_KEY = 'paperquay:ai-repair:low-reasoning';
 const AI_REPAIR_CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
 const BLOCK_ESTIMATE_TEXT_CACHE = new WeakMap<PositionedMineruBlock, string>();
+
+interface FrozenTextSelection {
+  startBlockId: string;
+  startOffset: number;
+  endBlockId: string;
+  endOffset: number;
+  activeRange: { minIndex: number; maxIndex: number } | null;
+}
+
+function resolveSelectionBlockElement(
+  content: HTMLElement,
+  node: Node,
+): HTMLElement | null {
+  const element = node.nodeType === Node.ELEMENT_NODE
+    ? node as Element
+    : node.parentElement;
+  const block = element?.closest('[data-block-id]');
+  return block instanceof HTMLElement && content.contains(block) ? block : null;
+}
+
+function resolveTextOffsetWithinElement(
+  element: HTMLElement,
+  node: Node,
+  offset: number,
+): number | null {
+  if (!element.contains(node)) {
+    return null;
+  }
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    range.setEnd(node, offset);
+    return range.toString().length;
+  } catch {
+    return null;
+  }
+}
+
+function resolveElementPointAtTextOffset(
+  element: HTMLElement,
+  textOffset: number,
+): { node: Node; offset: number } {
+  let remaining = Math.max(0, textOffset);
+  let lastTextNode: Text | null = null;
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  let current = walker.nextNode();
+
+  while (current) {
+    const textNode = current as Text;
+    const length = textNode.length;
+    lastTextNode = textNode;
+    if (remaining <= length) {
+      return { node: textNode, offset: remaining };
+    }
+    remaining -= length;
+    current = walker.nextNode();
+  }
+
+  if (lastTextNode) {
+    return { node: lastTextNode, offset: lastTextNode.length };
+  }
+  return { node: element, offset: element.childNodes.length };
+}
 
 function readLocalPreference(key: string): string {
   try {
@@ -543,6 +609,8 @@ function BlockViewer({
   const selectionAnchorBlockIndexRef = useRef<number | null>(null);
   const isPointerSelectingRef = useRef(false);
   const activeSelectionBlockRangeRef = useRef<{ minIndex: number; maxIndex: number } | null>(null);
+  const selectionCollapsedDuringResizeRef = useRef(false);
+  const pendingFrozenSelectionRef = useRef<FrozenTextSelection | null>(null);
   const spanCappedToastShownRef = useRef(false);
   const selectionCommitTimerRef = useRef<number | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -1022,6 +1090,109 @@ function BlockViewer({
     bilingual: bilingualReading,
   };
 
+  const captureTextSelectionForResize = useCallback((): boolean => {
+    if (pendingFrozenSelectionRef.current) {
+      return true;
+    }
+    const content = contentRef.current;
+    const selection = window.getSelection();
+    if (
+      !content ||
+      !selection ||
+      selection.isCollapsed ||
+      selection.rangeCount === 0 ||
+      !selection.toString().trim()
+    ) {
+      return false;
+    }
+
+    const range = selection.getRangeAt(0);
+    const startBlock = resolveSelectionBlockElement(content, range.startContainer);
+    const endBlock = resolveSelectionBlockElement(content, range.endContainer);
+    const startBlockId = startBlock?.dataset.blockId;
+    const endBlockId = endBlock?.dataset.blockId;
+    if (!startBlock || !endBlock || !startBlockId || !endBlockId) {
+      return false;
+    }
+
+    const startOffset = resolveTextOffsetWithinElement(
+      startBlock,
+      range.startContainer,
+      range.startOffset,
+    );
+    const endOffset = resolveTextOffsetWithinElement(
+      endBlock,
+      range.endContainer,
+      range.endOffset,
+    );
+    if (startOffset === null || endOffset === null) {
+      return false;
+    }
+
+    const indexById = windowParamsRef.current.visibleBlockIndexById;
+    const startIndex = indexById.get(startBlockId);
+    const endIndex = indexById.get(endBlockId);
+    const currentRange = activeSelectionBlockRangeRef.current;
+    const activeRange = currentRange
+      ? { ...currentRange }
+      : startIndex !== undefined && endIndex !== undefined
+        ? { minIndex: Math.min(startIndex, endIndex), maxIndex: Math.max(startIndex, endIndex) }
+        : null;
+
+    pendingFrozenSelectionRef.current = {
+      startBlockId,
+      startOffset,
+      endBlockId,
+      endOffset,
+      activeRange,
+    };
+    return true;
+  }, []);
+
+  const restoreTextSelectionAfterResize = useCallback(() => {
+    const frozen = pendingFrozenSelectionRef.current;
+    pendingFrozenSelectionRef.current = null;
+    if (!frozen) {
+      return;
+    }
+
+    const content = contentRef.current;
+    const selection = window.getSelection();
+    if (!content || !selection) {
+      return;
+    }
+
+    let startBlock: HTMLElement | null = null;
+    let endBlock: HTMLElement | null = null;
+    for (const element of content.querySelectorAll<HTMLElement>('[data-block-id]')) {
+      const blockId = element.dataset.blockId;
+      if (blockId === frozen.startBlockId) {
+        startBlock = element;
+      }
+      if (blockId === frozen.endBlockId) {
+        endBlock = element;
+      }
+    }
+    if (!startBlock || !endBlock) {
+      return;
+    }
+
+    const startPoint = resolveElementPointAtTextOffset(startBlock, frozen.startOffset);
+    const endPoint = resolveElementPointAtTextOffset(endBlock, frozen.endOffset);
+    try {
+      const range = document.createRange();
+      range.setStart(startPoint.node, startPoint.offset);
+      range.setEnd(endPoint.node, endPoint.offset);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      if (frozen.activeRange) {
+        activeSelectionBlockRangeRef.current = { ...frozen.activeRange };
+      }
+    } catch {
+      // DOM selection boundaries can disappear if a block is replaced concurrently.
+    }
+  }, []);
+
   const getItemSize = useCallback((index: number) => {
     const params = windowParamsRef.current;
     const block = params.visibleBlocks[index];
@@ -1068,7 +1239,16 @@ function BlockViewer({
       };
     }
 
-    const expanded = anchorRange
+    const resizing = isPaneResizeActive();
+    if (
+      resizing &&
+      !selectionCollapsedDuringResizeRef.current &&
+      captureTextSelectionForResize()
+    ) {
+      selectionCollapsedDuringResizeRef.current = true;
+    }
+
+    const expanded = anchorRange && !resizing
       ? expandVirtualWindowForSelection({
           window: baseWindow,
           itemCount: windowParamsRef.current.visibleBlocks.length,
@@ -1091,7 +1271,7 @@ function BlockViewer({
 
     setBlockWindow((current) =>
       areVirtualWindowsEqual(current, expanded.window) ? current : expanded.window);
-  }, [getItemSize, l]);
+  }, [captureTextSelectionForResize, getItemSize, l]);
   const handleNextResidualBlock = useCallback(() => {
     if (!residualBlockIds.length) return;
     const nextIndex = residualCursor % residualBlockIds.length;
@@ -1192,10 +1372,15 @@ function BlockViewer({
     let pendingResize = false;
     let resizeFrame = 0;
     const measure = (entries: ResizeObserverEntry[]) => {
-      if (document.body.classList.contains(RESIZING_BODY_CLASS)) {
+      if (isPaneResizeActive()) {
         pendingResize = true;
+        if (!selectionCollapsedDuringResizeRef.current && captureTextSelectionForResize()) {
+          selectionCollapsedDuringResizeRef.current = true;
+          scheduleListWindowUpdate();
+        }
         return;
       }
+      const restoreSelectionWindow = selectionCollapsedDuringResizeRef.current;
       // The final width can equal the starting width even when a block
       // changed height during the drag. Reconcile all mounted blocks once.
       const measureAll = pendingResize;
@@ -1220,7 +1405,13 @@ function BlockViewer({
       }
 
       if (!resized && !Object.keys(measurements).length) {
-        if (entries.some((entry) => entry.target === scroller)) scheduleListWindowUpdate();
+        if (restoreSelectionWindow) {
+          flushSync(() => updateListWindow());
+          restoreTextSelectionAfterResize();
+          selectionCollapsedDuringResizeRef.current = false;
+        } else if (entries.some((entry) => entry.target === scroller)) {
+          scheduleListWindowUpdate();
+        }
         return;
       }
 
@@ -1245,19 +1436,24 @@ function BlockViewer({
       const lastPixel = Math.max(0, getItemSize(index) - BLOCK_ITEM_GAP_PX - 1);
       const withinBlock = Math.min(scrollTop - top, lastPixel);
       const target = padding + getVirtualOffset(index, getItemSize) + withinBlock;
-      if (resized) {
+      if (resized || restoreSelectionWindow) {
         // Commit spacers first so the old scrollHeight cannot clamp the anchor.
         flushSync(() => updateListWindow(target));
       }
       if (Math.abs(target - scrollTop) >= 0.5) scroller.scrollTop = target;
-      if (!resized) scheduleListWindowUpdate();
+      if (restoreSelectionWindow) {
+        restoreTextSelectionAfterResize();
+        selectionCollapsedDuringResizeRef.current = false;
+      }
+      if (!resized && !restoreSelectionWindow) scheduleListWindowUpdate();
     };
     const observer = new ResizeObserver(measure);
     const finishResize = () => {
-      if (!pendingResize || resizeFrame) return;
+      const needsFinalize = pendingResize || selectionCollapsedDuringResizeRef.current;
+      if (!needsFinalize || resizeFrame) return;
       resizeFrame = window.requestAnimationFrame(() => {
         resizeFrame = 0;
-        if (pendingResize) measure([]);
+        if (pendingResize || selectionCollapsedDuringResizeRef.current) measure([]);
       });
     };
     window.addEventListener(RESIZE_END_EVENT, finishResize);
@@ -1276,8 +1472,17 @@ function BlockViewer({
       if (resizeFrame) window.cancelAnimationFrame(resizeFrame);
       observer.disconnect();
       itemResizeObserverRef.current = null;
+      selectionCollapsedDuringResizeRef.current = false;
+      pendingFrozenSelectionRef.current = null;
     };
-  }, [getItemSize, scheduleListWindowUpdate, updateListWindow, visibleBlocks.length]);
+  }, [
+    captureTextSelectionForResize,
+    getItemSize,
+    restoreTextSelectionAfterResize,
+    scheduleListWindowUpdate,
+    updateListWindow,
+    visibleBlocks.length,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1788,6 +1993,9 @@ function BlockViewer({
     };
 
     const clearPinnedSelectionIfCollapsed = () => {
+      if (selectionCollapsedDuringResizeRef.current) {
+        return;
+      }
       const selection = window.getSelection();
       const hasActiveSelectionInside = Boolean(
         selection
@@ -1845,6 +2053,9 @@ function BlockViewer({
     };
 
     const handleSelectionInterrupt = () => {
+      if (selectionCollapsedDuringResizeRef.current) {
+        return;
+      }
       if (!isPointerSelectingRef.current && !selectionStartedInsideRef.current) {
         return;
       }
@@ -1864,6 +2075,9 @@ function BlockViewer({
     };
 
     const processSelectionChange = () => {
+      if (selectionCollapsedDuringResizeRef.current) {
+        return;
+      }
       const container = contentRef.current;
       const selection = window.getSelection();
       const activeSelectionInside = Boolean(

@@ -47,6 +47,10 @@ import { cn } from '../../utils/cn';
 import { Dialog } from '../../ui/dialog';
 import { IconButton } from '../../ui/button';
 import {
+  RESIZE_END_EVENT,
+  isPaneResizeActive,
+} from '../../ui/paneResizeSession';
+import {
   createRehypeKatexOptions,
   remarkPreprocessKatex,
   renderAcademicKatex,
@@ -169,20 +173,70 @@ function EquationContentComponent({
       return undefined;
     }
 
+    let frame = 0;
+    let pending = false;
     const updateOverflow = () => {
-      setHasRightOverflow(element.scrollWidth - element.clientWidth - element.scrollLeft > 4);
+      frame = 0;
+      if (isPaneResizeActive()) {
+        pending = true;
+        return;
+      }
+      const nextOverflow = element.scrollWidth - element.clientWidth - element.scrollLeft > 4;
+      setHasRightOverflow((current) => (
+        current === nextOverflow ? current : nextOverflow
+      ));
+    };
+    const scheduleOverflowUpdate = () => {
+      if (frame) {
+        return;
+      }
+      frame = window.requestAnimationFrame(updateOverflow);
+    };
+    const handleResize = () => {
+      if (isPaneResizeActive()) {
+        pending = true;
+        return;
+      }
+      scheduleOverflowUpdate();
+    };
+    const handleScroll = () => {
+      if (isPaneResizeActive()) {
+        pending = true;
+        return;
+      }
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      updateOverflow();
+    };
+    const finishPaneResize = () => {
+      if (!pending || isPaneResizeActive()) {
+        return;
+      }
+      pending = false;
+      scheduleOverflowUpdate();
     };
 
-    updateOverflow();
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateOverflow) : null;
+    if (isPaneResizeActive()) {
+      pending = true;
+    } else {
+      updateOverflow();
+    }
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
     observer?.observe(element);
     const formula = element.querySelector('.katex-html');
     if (formula) observer?.observe(formula, { box: 'border-box' });
-    element.addEventListener('scroll', updateOverflow, { passive: true });
+    element.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
 
     return () => {
       observer?.disconnect();
-      element.removeEventListener('scroll', updateOverflow);
+      element.removeEventListener('scroll', handleScroll);
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+      }
     };
   }, [renderedEquation.html, scale]);
 
@@ -1308,8 +1362,13 @@ function BlockItemComponent({
     const tags = blockElementRef.current?.querySelectorAll('.katex-display > .katex > .katex-html > .tag');
     if (!tags?.length || typeof ResizeObserver === 'undefined') return;
     let frame = 0;
+    let pending = false;
     const update = () => {
       frame = 0;
+      if (isPaneResizeActive()) {
+        pending = true;
+        return;
+      }
       const widths = Array.from(tags, (tag) => tag.getBoundingClientRect().width);
       tags.forEach((tag, index) => {
         const style = tag.parentElement?.style;
@@ -1319,14 +1378,39 @@ function BlockItemComponent({
         }
       });
     };
-    update();
+    const scheduleUpdate = () => {
+      if (!frame) {
+        frame = window.requestAnimationFrame(update);
+      }
+    };
     const observer = new ResizeObserver(() => {
-      if (!frame) frame = requestAnimationFrame(update);
+      if (isPaneResizeActive()) {
+        pending = true;
+        return;
+      }
+      scheduleUpdate();
     });
+    const finishPaneResize = () => {
+      if (!pending || isPaneResizeActive()) {
+        return;
+      }
+      pending = false;
+      scheduleUpdate();
+    };
+
+    if (isPaneResizeActive()) {
+      pending = true;
+    } else {
+      update();
+    }
     tags.forEach((tag) => observer.observe(tag));
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
     return () => {
       observer.disconnect();
-      cancelAnimationFrame(frame);
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+      }
     };
   }, [displayMarkdown, displayTranslatedMarkdown, mathText, showBilingual, showPdfCrop, overrideMarkdown, scale, readerFontFamily]);
   const residualContentText = showTranslatedOnly

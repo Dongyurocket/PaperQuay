@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6.21-2563eb?style=flat-square" alt="Version v0.6.21">
+  <img src="https://img.shields.io/badge/version-v0.6.22-2563eb?style=flat-square" alt="Version v0.6.22">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -94,6 +94,7 @@ See the [User Manual (Chinese)](./docs/USER_MANUAL.zh-CN.md) for step-by-step gu
 
 ## Recent Updates
 
+- **v0.6.22**: Reader pane, library column, and floating Q&A drags now use frame-coalesced clip/transform previews with a single release commit; PDF/block fitting, streaming and offscreen chat rendering, and graph preference persistence were optimized alongside.
 - **v0.6.16**: Added the domain glossary (`GLOSSARY.md`), 6 architecture decision records (ADRs), version-sync & contract ratchet tests, 100% `checkJs` coverage across JS/MJS targets, and a repeatable desktop verification suite.
 - **v0.6.15**: Refined trigger routing and progressive-disclosure reference packs across all 5 companion Agent Skills and locked 100% contract-test coverage for all 46 MCP tools.
 - **v0.6.14**: Shipped PDF (including translated PDF) filename normalization and safe regex cleanup with live preview, atomic rename, one-click undo, reader dual-pane hot-sync, and companion MCP tools.

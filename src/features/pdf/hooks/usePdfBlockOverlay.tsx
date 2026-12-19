@@ -32,8 +32,114 @@ import {
   resolveOverlayOriginalPage,
   type BBoxPageSizeSource,
 } from './usePdfDocumentLifecycle';
+import {
+  RESIZING_BODY_CLASS,
+  RESIZE_END_EVENT,
+  isPaneResizeActive,
+} from '../../../ui/paneResizeSession';
 
 const OVERLAY_PAGE_RADIUS = 1;
+const PDF_FIT_SCALE_PRESETS = new Set(['page-width', 'page-fit', 'page-height', 'auto']);
+const PDF_MAX_AUTO_SCALE = 1.25;
+
+interface PdfLayoutViewport {
+  viewer: unknown;
+  width: number;
+  height: number;
+}
+
+interface PdfPreviewTransform {
+  viewer: HTMLDivElement;
+  previousTransform: string;
+  previousTransformOrigin: string;
+}
+
+function isPdfPaneResizeActive(): boolean {
+  if (isPaneResizeActive()) {
+    return true;
+  }
+
+  if (typeof document === 'undefined') {
+    return false;
+  }
+
+  return (
+    Boolean(document.body?.classList?.contains?.(RESIZING_BODY_CLASS)) ||
+    (typeof document.querySelector === 'function' &&
+      Boolean(document.querySelector('[data-pane-resizing]')))
+  );
+}
+
+function resolvePdfPreviewScaleFactor(
+  pdfViewer: PdfJsLoose,
+  container: HTMLDivElement,
+  previous: PdfLayoutViewport,
+  viewerElement: HTMLDivElement | null,
+): number | null {
+  const preset = String(pdfViewer.currentScaleValue ?? '');
+  if (!PDF_FIT_SCALE_PRESETS.has(preset)) {
+    return null;
+  }
+
+  const nextWidth = container.clientWidth;
+  const nextHeight = container.clientHeight;
+  if (previous.width <= 0 || previous.height <= 0 || nextWidth <= 0 || nextHeight <= 0) {
+    return null;
+  }
+
+  const currentScale = Number(pdfViewer.currentScale);
+  const currentPageNumber = Number(pdfViewer.currentPageNumber);
+  const currentPageSelector = Number.isFinite(currentPageNumber) && currentPageNumber > 0
+    ? `.page[data-page-number="${Math.round(currentPageNumber)}"]`
+    : '';
+  const page = viewerElement?.querySelector<HTMLElement>(
+    currentPageSelector || '.page',
+  ) ?? viewerElement?.querySelector<HTMLElement>('.page');
+  const renderedWidth = page
+    ? page.offsetWidth || page.getBoundingClientRect?.().width || 0
+    : 0;
+  const renderedHeight = page
+    ? page.offsetHeight || page.getBoundingClientRect?.().height || 0
+    : 0;
+
+  if (
+    Number.isFinite(currentScale) &&
+    currentScale > 0 &&
+    renderedWidth > 0 &&
+    renderedHeight > 0
+  ) {
+    const pageWidthScale = nextWidth / (renderedWidth / currentScale);
+    const pageHeightScale = nextHeight / (renderedHeight / currentScale);
+    let targetScale = 0;
+
+    if (preset === 'page-width') {
+      targetScale = pageWidthScale;
+    } else if (preset === 'page-height') {
+      targetScale = pageHeightScale;
+    } else if (preset === 'page-fit') {
+      targetScale = Math.min(pageWidthScale, pageHeightScale);
+    } else if (preset === 'auto') {
+      const horizontalScale = renderedWidth <= renderedHeight
+        ? pageWidthScale
+        : Math.min(pageHeightScale, pageWidthScale);
+      targetScale = Math.min(PDF_MAX_AUTO_SCALE, horizontalScale);
+    }
+
+    if (Number.isFinite(targetScale) && targetScale > 0) {
+      return targetScale / currentScale;
+    }
+  }
+
+  const widthFactor = nextWidth / previous.width;
+  const heightFactor = nextHeight / previous.height;
+  if (preset === 'page-width') {
+    return widthFactor;
+  }
+  if (preset === 'page-height') {
+    return heightFactor;
+  }
+  return Math.min(widthFactor, heightFactor);
+}
 
 type LocaleText = (zh: string, en: string) => string;
 // pdfjs-dist 的运行时句柄与官方 .d.ts 存在差异，只在边界处集中用别名标注。
@@ -124,7 +230,13 @@ export function usePdfBlockOverlay({
   const hoveredBlockIdRef = useRef<string | null>(hoveredBlockId);
   const onAskBlockInQaRef = useRef(onAskBlockInQa);
   onAskBlockInQaRef.current = onAskBlockInQa;
-  const layoutViewportRef = useRef<{ viewer: unknown; width: number; height: number } | null>(null);
+  const layoutViewportRef = useRef<PdfLayoutViewport | null>(null);
+  const previewTransformRef = useRef<PdfPreviewTransform | null>(null);
+  const layoutDirtyRef = useRef(false);
+  const layoutForceRef = useRef(false);
+  const hostsDirtyRef = useRef(false);
+  const layoutCommitFrameRef = useRef(0);
+  const mutationFrameRef = useRef(0);
 
   useEffect(() => {
     hoveredBlockIdRef.current = hoveredBlockId;
@@ -251,6 +363,11 @@ export function usePdfBlockOverlay({
       return false;
     }
 
+    if (isPdfPaneResizeActive()) {
+      hostsDirtyRef.current = true;
+      return false;
+    }
+
     const nextHosts: Record<number, PageHostState> = {};
     const nextObservedElements = new Set<HTMLDivElement>();
 
@@ -296,44 +413,314 @@ export function usePdfBlockOverlay({
     return changed;
   }, [viewerRef]);
 
-  const refreshPdfViewerLayout = useCallback(() => {
+  const clearPdfPreviewTransform = useCallback(() => {
+    const preview = previewTransformRef.current;
+    const viewer = preview?.viewer ?? viewerRef.current;
+
+    if (preview && viewer) {
+      viewer.style.transform = preview.previousTransform;
+      viewer.style.transformOrigin = preview.previousTransformOrigin;
+    }
+    if (viewer?.dataset) {
+      delete viewer.dataset.pdfResizePreview;
+    }
+    previewTransformRef.current = null;
+  }, [viewerRef]);
+
+  const applyPdfPreviewLayout = useCallback(() => {
     const pdfViewer = pdfViewerRef.current;
     const container = containerRef.current;
+    const viewer = viewerRef.current;
+    const previous = layoutViewportRef.current;
 
-    if (!activeRef.current || !pdfViewer || !container || container.clientWidth <= 0 || container.clientHeight <= 0) {
+    if (
+      !activeRef.current ||
+      !pdfViewer ||
+      !container ||
+      container.clientWidth <= 0 ||
+      container.clientHeight <= 0
+    ) {
       return;
     }
 
-    let viewerChanged = false;
-    try {
-      const previous = layoutViewportRef.current;
-      const width = container.clientWidth;
-      const height = container.clientHeight;
-      viewerChanged = !previous || previous.viewer !== pdfViewer;
-      if (!previous || viewerChanged || previous.width !== width || previous.height !== height) {
-        layoutViewportRef.current = { viewer: pdfViewer, width, height };
-        // PDF.js update() renders visible pages but does not recalculate fit scales.
-        // Reapply only fit presets; a user's numeric zoom must survive resizing.
-        const preset = pdfViewer.currentScaleValue;
-        if (['page-width', 'page-fit', 'page-height', 'auto'].includes(preset)) {
-          pdfViewer.currentScaleValue = preset;
-        }
+    layoutDirtyRef.current = true;
+    if (!viewer || !previous || previous.viewer !== pdfViewer) {
+      clearPdfPreviewTransform();
+      if (viewer?.dataset) {
+        viewer.dataset.pdfResizePreview = 'frozen';
       }
-      pdfViewer.update?.();
-    } catch {
-      // PDF.js can throw while a document is still being attached.
+      return;
+    }
+
+    const factor = resolvePdfPreviewScaleFactor(pdfViewer, container, previous, viewer);
+    if (factor === null) {
+      clearPdfPreviewTransform();
+      if (viewer.dataset) {
+        viewer.dataset.pdfResizePreview = 'frozen';
+      }
+      return;
+    }
+
+    let preview = previewTransformRef.current;
+    if (preview && preview.viewer !== viewer) {
+      clearPdfPreviewTransform();
+      preview = null;
+    }
+    if (!preview) {
+      preview = {
+        viewer,
+        previousTransform: viewer.style.transform || '',
+        previousTransformOrigin: viewer.style.transformOrigin || '',
+      };
+      previewTransformRef.current = preview;
+    }
+
+    if (Math.abs(factor - 1) < 0.0005) {
+      viewer.style.transform = preview.previousTransform;
+      viewer.style.transformOrigin = preview.previousTransformOrigin;
+    } else {
+      viewer.style.transformOrigin = '50% 0';
+      viewer.style.transform = `scale(${Math.max(0.1, Math.min(10, factor)).toFixed(4)})`;
+    }
+    if (viewer.dataset) {
+      viewer.dataset.pdfResizePreview = 'fit';
+    }
+  }, [
+    activeRef,
+    clearPdfPreviewTransform,
+    containerRef,
+    pdfViewerRef,
+    viewerRef,
+  ]);
+
+  const commitPdfViewerLayout = useCallback(() => {
+    const pdfViewer = pdfViewerRef.current;
+    const container = containerRef.current;
+
+    if (
+      !activeRef.current ||
+      !pdfViewer ||
+      !container ||
+      container.clientWidth <= 0 ||
+      container.clientHeight <= 0
+    ) {
+      return;
+    }
+
+    const width = container.clientWidth;
+    const height = container.clientHeight;
+    const previous = layoutViewportRef.current;
+    const viewerChanged = !previous || previous.viewer !== pdfViewer;
+    const viewportChanged =
+      viewerChanged || previous.width !== width || previous.height !== height;
+    const force = layoutForceRef.current;
+    const dirty = layoutDirtyRef.current;
+    const shouldUpdate = viewportChanged || force || dirty;
+
+    layoutForceRef.current = false;
+    layoutDirtyRef.current = false;
+    clearPdfPreviewTransform();
+
+    if (shouldUpdate) {
+      try {
+        layoutViewportRef.current = { viewer: pdfViewer, width, height };
+        if (viewportChanged) {
+          // PDF.js update() renders visible pages but does not recalculate fit scales.
+          // Reapply only fit presets; a user's numeric zoom must survive resizing.
+          const preset = String(pdfViewer.currentScaleValue ?? '');
+          if (PDF_FIT_SCALE_PRESETS.has(preset)) {
+            pdfViewer.currentScaleValue = preset;
+          }
+        }
+        pdfViewer.update?.();
+      } catch {
+        // PDF.js can throw while a document is still being attached.
+      }
     }
 
     const hostsChanged = syncPageHosts();
-    if (hostsChanged || viewerChanged) {
+    const hadHostsDirty = hostsDirtyRef.current;
+    hostsDirtyRef.current = false;
+    if (hostsChanged || viewerChanged || viewportChanged || hadHostsDirty) {
       retrySavedScrollRestoreRef.current();
     }
   }, [
     activeRef,
+    clearPdfPreviewTransform,
     containerRef,
     pdfViewerRef,
     retrySavedScrollRestoreRef,
     syncPageHosts,
+  ]);
+
+  const commitPdfPagesInitLayout = useCallback(() => {
+    const pdfViewer = pdfViewerRef.current;
+    const container = containerRef.current;
+
+    if (
+      !activeRef.current ||
+      !pdfViewer ||
+      !container ||
+      container.clientWidth <= 0 ||
+      container.clientHeight <= 0
+    ) {
+      return;
+    }
+
+    clearPdfPreviewTransform();
+    layoutViewportRef.current = {
+      viewer: pdfViewer,
+      width: container.clientWidth,
+      height: container.clientHeight,
+    };
+    layoutDirtyRef.current = false;
+    layoutForceRef.current = false;
+    hostsDirtyRef.current = false;
+
+    try {
+      pdfViewer.update?.();
+    } catch {
+      // PDF.js can throw while pages are still being attached.
+    }
+  }, [
+    activeRef,
+    clearPdfPreviewTransform,
+    containerRef,
+    hostsDirtyRef,
+    layoutDirtyRef,
+    layoutForceRef,
+    layoutViewportRef,
+    pdfViewerRef,
+  ]);
+
+  const finalizePdfZoomAction = useCallback(
+    (pdfViewer: PdfJsLoose, action: (viewer: PdfJsLoose) => void): boolean => {
+      const container = containerRef.current;
+      if (
+        !activeRef.current ||
+        !pdfViewer ||
+        !container ||
+        container.clientWidth <= 0 ||
+        container.clientHeight <= 0
+      ) {
+        return false;
+      }
+
+      const width = container.clientWidth;
+      const height = container.clientHeight;
+      const previous = layoutViewportRef.current;
+      const viewportChanged =
+        !previous ||
+        previous.viewer !== pdfViewer ||
+        previous.width !== width ||
+        previous.height !== height;
+
+      clearPdfPreviewTransform();
+      layoutViewportRef.current = { viewer: pdfViewer, width, height };
+      layoutDirtyRef.current = false;
+      layoutForceRef.current = false;
+      hostsDirtyRef.current = false;
+
+      try {
+        action(pdfViewer);
+      } catch {
+        return false;
+      }
+
+      const hostsChanged = syncPageHosts();
+      if (hostsChanged || viewportChanged) {
+        retrySavedScrollRestoreRef.current();
+      }
+      return true;
+    },
+    [
+      activeRef,
+      clearPdfPreviewTransform,
+      containerRef,
+      hostsDirtyRef,
+      layoutDirtyRef,
+      layoutForceRef,
+      layoutViewportRef,
+      retrySavedScrollRestoreRef,
+      syncPageHosts,
+    ],
+  );
+
+  const schedulePdfCommit = useCallback(() => {
+    if (layoutCommitFrameRef.current) {
+      return;
+    }
+
+    layoutCommitFrameRef.current = window.requestAnimationFrame(() => {
+      layoutCommitFrameRef.current = 0;
+      if (!activeRef.current) {
+        return;
+      }
+      if (isPdfPaneResizeActive()) {
+        layoutDirtyRef.current = true;
+        applyPdfPreviewLayout();
+        return;
+      }
+      commitPdfViewerLayout();
+    });
+  }, [activeRef, applyPdfPreviewLayout, commitPdfViewerLayout]);
+
+  const refreshPdfViewerLayout = useCallback(() => {
+    if (!activeRef.current) {
+      return;
+    }
+
+    layoutForceRef.current = true;
+    layoutDirtyRef.current = true;
+    if (isPdfPaneResizeActive()) {
+      applyPdfPreviewLayout();
+      return;
+    }
+    schedulePdfCommit();
+  }, [
+    activeRef,
+    applyPdfPreviewLayout,
+    schedulePdfCommit,
+  ]);
+
+  const markPdfLayoutDirty = useCallback((entries: ResizeObserverEntry[] = []) => {
+    if (!activeRef.current) {
+      return;
+    }
+
+    const container = containerRef.current;
+    const pdfViewer = pdfViewerRef.current;
+    const previous = layoutViewportRef.current;
+    const containerChanged = !container || !previous || previous.viewer !== pdfViewer ||
+      previous.width !== container.clientWidth ||
+      previous.height !== container.clientHeight;
+    const pageTargetChanged = entries.some((entry) => entry.target !== container);
+    if (pageTargetChanged) {
+      hostsDirtyRef.current = true;
+    }
+    if (
+      !containerChanged &&
+      !layoutForceRef.current &&
+      previewTransformRef.current === null
+    ) {
+      if (hostsDirtyRef.current && !isPdfPaneResizeActive()) {
+        schedulePdfCommit();
+      }
+      return;
+    }
+
+    layoutDirtyRef.current = true;
+    if (isPdfPaneResizeActive()) {
+      applyPdfPreviewLayout();
+      return;
+    }
+    schedulePdfCommit();
+  }, [
+    activeRef,
+    applyPdfPreviewLayout,
+    containerRef,
+    pdfViewerRef,
+    schedulePdfCommit,
   ]);
 
   const resetPageHosts = useCallback(() => {
@@ -378,31 +765,55 @@ export function usePdfBlockOverlay({
       return undefined;
     }
 
-    let resizeFrame = 0;
-    const observer = new ResizeObserver(() => {
-      if (resizeFrame) return;
-      resizeFrame = window.requestAnimationFrame(() => {
-        resizeFrame = 0;
-        refreshPdfViewerLayout();
-      });
+    const observer = new ResizeObserver((entries) => {
+      markPdfLayoutDirty(entries);
     });
     const mutationObserver = new MutationObserver(() => {
-      window.requestAnimationFrame(() => {
+      if (mutationFrameRef.current) {
+        return;
+      }
+      mutationFrameRef.current = window.requestAnimationFrame(() => {
+        mutationFrameRef.current = 0;
         if (!activeRef.current) {
           return;
         }
-
+        if (isPdfPaneResizeActive()) {
+          hostsDirtyRef.current = true;
+          return;
+        }
         if (syncPageHosts()) {
           retrySavedScrollRestoreRef.current();
         }
       });
     });
+    const finishPaneResize = () => {
+      if (!activeRef.current) {
+        return;
+      }
+      const container = containerRef.current;
+      const previous = layoutViewportRef.current;
+      const resized = container && previous
+        ? container.clientWidth !== previous.width ||
+          container.clientHeight !== previous.height
+        : false;
+      if (
+        layoutDirtyRef.current ||
+        layoutForceRef.current ||
+        hostsDirtyRef.current ||
+        previewTransformRef.current !== null ||
+        resized
+      ) {
+        layoutDirtyRef.current = true;
+        schedulePdfCommit();
+      }
+    };
 
     resizeObserverRef.current = observer;
     mutationObserverRef.current = mutationObserver;
     if (containerRef.current) observer.observe(containerRef.current);
     syncPageHosts();
     refreshPdfViewerLayout();
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
 
     const viewer = viewerRef.current;
 
@@ -413,19 +824,40 @@ export function usePdfBlockOverlay({
     }
 
     return () => {
-      if (resizeFrame) window.cancelAnimationFrame(resizeFrame);
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+      if (layoutCommitFrameRef.current) {
+        window.cancelAnimationFrame(layoutCommitFrameRef.current);
+        layoutCommitFrameRef.current = 0;
+      }
+      if (mutationFrameRef.current) {
+        window.cancelAnimationFrame(mutationFrameRef.current);
+        mutationFrameRef.current = 0;
+      }
+      clearPdfPreviewTransform();
       observer.disconnect();
       mutationObserver.disconnect();
       observedPageElementsRef.current = new Set();
       resizeObserverRef.current = null;
       mutationObserverRef.current = null;
+      layoutDirtyRef.current = false;
+      layoutForceRef.current = false;
+      hostsDirtyRef.current = false;
     };
   }, [
     active,
     activeRef,
+    clearPdfPreviewTransform,
     containerRef,
+    hostsDirtyRef,
+    layoutCommitFrameRef,
+    layoutDirtyRef,
+    layoutForceRef,
+    markPdfLayoutDirty,
+    mutationFrameRef,
+    previewTransformRef,
     refreshPdfViewerLayout,
     retrySavedScrollRestoreRef,
+    schedulePdfCommit,
     syncPageHosts,
     viewerRef,
   ]);
@@ -1027,6 +1459,8 @@ export function usePdfBlockOverlay({
     blockContextMenu,
     blockContextMenuEntries,
     blocksByPage,
+    commitPdfPagesInitLayout,
+    finalizePdfZoomAction,
     overlayPageIndexes,
     pageHosts,
     refreshPdfViewerLayout,

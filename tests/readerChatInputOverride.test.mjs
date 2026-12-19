@@ -91,3 +91,74 @@ test('chat renders an explicit retrieval warning alongside the answer', async ()
     container.remove();
   }
 });
+
+test('auto-scroll defers layout reads during pane resize and catches up once on release', async () => {
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const noop = () => {};
+  const message = (id, content) => ({
+    id,
+    role: 'assistant',
+    content,
+    createdAt: 1,
+  });
+  const renderChat = (messages) => React.createElement(ChatWorkspacePanel, {
+    sessions: [], selectedSessionId: '', messages, input: '', loading: false, error: '',
+    hasBlocks: true, selectedExcerpt: null, attachments: [], qaModelPresets: [],
+    selectedQaPresetId: '', qaRagEnabled: true, qaAnswerRenderMode: 'markdown',
+    qaReasoningEffort: 'auto', screenshotLoading: false, onInputChange: noop, onSubmit: noop,
+    onQaPresetChange: noop, onQaRagEnabledChange: noop, onQaAnswerRenderModeChange: noop,
+    onQaReasoningEffortChange: noop, onSessionCreate: noop, onSessionSelect: noop,
+    onSessionDelete: noop, onAppendSelectedExcerpt: noop, onSelectImageAttachments: noop,
+    onSelectFileAttachments: noop, onCaptureScreenshot: noop, onRemoveAttachment: noop,
+  });
+  try {
+    await act(async () => root.render(renderChat([message('first', 'Initial answer')])));
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    const scroller = container.querySelector('.pq-chat-workspace .overflow-y-auto');
+    assert.ok(scroller, 'chat scroll container should be mounted');
+
+    let scrollHeightReads = 0;
+    let scrollTop = 600;
+    Object.defineProperty(scroller, 'scrollHeight', {
+      configurable: true,
+      get() {
+        scrollHeightReads += 1;
+        return 1000;
+      },
+    });
+    Object.defineProperty(scroller, 'clientHeight', {
+      configurable: true,
+      get() { return 400; },
+    });
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get() { return scrollTop; },
+      set(value) { scrollTop = Number(value); },
+    });
+
+    document.body.classList.add('pq-resizing');
+    await act(async () => {
+      root.render(renderChat([
+        message('first', 'Initial answer'),
+        message('second', 'Growing answer during resize'),
+      ]));
+    });
+    await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    assert.equal(scrollHeightReads, 0, 'resize-time message growth must not read scroll geometry');
+    assert.equal(scrollTop, 600);
+
+    document.body.classList.remove('pq-resizing');
+    await act(async () => {
+      window.dispatchEvent(new Event('pq-resize-end'));
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    assert.ok(scrollHeightReads > 0, 'release should measure scroll height once');
+    assert.equal(scrollTop, 1000, 'release should catch up the bottom scroll position');
+  } finally {
+    document.body.classList.remove('pq-resizing');
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});

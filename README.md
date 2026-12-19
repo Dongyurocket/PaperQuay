@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.6.21-2563eb?style=flat-square" alt="Version v0.6.21">
+  <img src="https://img.shields.io/badge/version-v0.6.22-2563eb?style=flat-square" alt="Version v0.6.22">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -94,6 +94,7 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
+- **v0.6.22**：阅读器三栏、文库栏宽和浮动问答拖动改为按帧合并的裁剪/合成层预览，释放后单次提交；同步优化 PDF/结构块适配、聊天流式与离屏渲染、图谱偏好持久化。
 - **v0.6.16**：补齐领域词汇表（`GLOSSARY.md`）与 6 份架构决策记录（ADR），新增版本同步脚本、机械门禁测试、全仓 `checkJs` 100% 覆盖与可复跑桌面实机验收套件。
 - **v0.6.15**：优化 5 个配套 Agent Skills 的触发路由与渐进披露参考包，锁定全部 46 个 MCP 工具的契约测试覆盖。
 - **v0.6.14**：上线 PDF（含翻译版）文件名规范化与安全正则清洗，支持预览、原子改名、一键撤销、阅读器双栏热同步及配套 MCP 工具。

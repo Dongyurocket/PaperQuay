@@ -14,6 +14,7 @@ import type {
 import type { PageSize } from '../../../utils/bbox';
 import { perfMark, perfMeasure } from '../../../utils/perfTrace';
 import { emitToast } from '../../../ui/toastBridge';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 import {
   applyPdfAnnotationToolColors,
   buildPdfJsHighlightColorOptions,
@@ -65,7 +66,9 @@ export type BBoxPageSizeSource = Pick<
 export interface PdfViewerLayoutApi {
   clearPendingBlockSelect?: () => void;
   clearSelectionCommitTimer?: () => void;
+  commitPdfPagesInitLayout?: () => void;
   getSavedScrollPage?: (pagesCount?: number) => number;
+  hasPendingPdfZoomAction?: () => boolean;
   primeSavedScrollPage?: (pdfViewer: PdfJsLoose, pagesCount?: number) => number;
   refreshPdfViewerLayout?: () => void;
   resetPageHosts?: () => void;
@@ -347,6 +350,7 @@ export function usePdfDocumentLifecycle({
     let eventBus: PdfJsLoose = null;
     let linkService: PdfJsLoose = null;
     let handlePagesInit: (() => void) | null = null;
+    let finishPendingPagesInit: (() => void) | null = null;
     let handlePageChanging: ((event: { pageNumber?: number }) => void) | null = null;
     let handleScaleChanging: ((event: { scale?: number }) => void) | null = null;
     let handlePageRender:
@@ -416,11 +420,20 @@ export function usePdfDocumentLifecycle({
           );
         };
 
-        handlePagesInit = () => {
+        let pendingPagesInit: (() => void) | null = null;
+        const applyPagesInit = (deferredFromResize = false) => {
           viewerApiRef.current.primeSavedScrollPage?.(pdfViewer, pdfViewer.pagesCount);
+          const pendingZoomAfterResize =
+            deferredFromResize && viewerApiRef.current.hasPendingPdfZoomAction?.();
           if (activeRef.current) {
-            pdfViewer.currentScaleValue = 'page-width';
-            pdfViewer.update?.();
+            if (!pendingZoomAfterResize) {
+              pdfViewer.currentScaleValue = 'page-width';
+              if (deferredFromResize && viewerApiRef.current.commitPdfPagesInitLayout) {
+                viewerApiRef.current.commitPdfPagesInitLayout();
+              } else {
+                pdfViewer.update?.();
+              }
+            }
           } else {
             pdfViewer.currentScaleValue = 'page-width';
             viewerApiRef.current.primeSavedScrollPage?.(pdfViewer, pdfViewer.pagesCount);
@@ -429,7 +442,23 @@ export function usePdfDocumentLifecycle({
           viewerApiRef.current.syncPageHosts?.();
           viewerApiRef.current.restoreSavedScroll?.({ force: true });
           setInitializedDocument({ documentInit, revision: retryRevision });
-          window.requestAnimationFrame(() => viewerApiRef.current.refreshPdfViewerLayout?.());
+          if (!deferredFromResize) {
+            window.requestAnimationFrame(() => viewerApiRef.current.refreshPdfViewerLayout?.());
+          }
+        };
+        finishPendingPagesInit = () => {
+          if (!pendingPagesInit || isPaneResizeActive()) return;
+          const apply = pendingPagesInit;
+          pendingPagesInit = null;
+          apply();
+        };
+        handlePagesInit = () => {
+          if (isPaneResizeActive()) {
+            pendingPagesInit = () => applyPagesInit(true);
+            return;
+          }
+          pendingPagesInit = null;
+          applyPagesInit();
         };
 
         handlePageChanging = (event) => {
@@ -499,6 +528,7 @@ export function usePdfDocumentLifecycle({
         eventBus.on('scalechanging', handleScaleChanging);
         eventBus.on('pagerender', handlePageRender);
         eventBus.on('pagerendered', handlePageRendered);
+        window.addEventListener(RESIZE_END_EVENT, finishPendingPagesInit);
 
         const loadingTask = getDocument(documentInit as PdfJsLoose);
         loadingTaskRef.current = loadingTask;
@@ -552,6 +582,9 @@ export function usePdfDocumentLifecycle({
       }
       if (eventBus && handlePagesInit) {
         eventBus.off('pagesinit', handlePagesInit);
+      }
+      if (finishPendingPagesInit) {
+        window.removeEventListener(RESIZE_END_EVENT, finishPendingPagesInit);
       }
       if (eventBus && handlePageChanging) {
         eventBus.off('pagechanging', handlePageChanging);

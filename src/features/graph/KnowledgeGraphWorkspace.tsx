@@ -104,6 +104,7 @@ import {
   saveGraphPreferences,
   type GraphPreferences,
 } from './graphPreferences.ts';
+import { createGraphPreferencePersister } from './graphPreferencePersistence.ts';
 import { DEFAULT_GRAPH_FORCES } from './graphLayoutMessages.ts';
 import { formatGraphSamplingSummary, readSnapshotMetadata } from './knowledgeGraphMeta.ts';
 import {
@@ -365,6 +366,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const [debouncedEmbeddingNeighbors, setDebouncedEmbeddingNeighbors] = useState(10);
 
   const [preferences, setPreferences] = useState<GraphPreferences>(() => loadGraphPreferences());
+  const latestPreferencesRef = useRef(preferences);
+  const preferencePersisterRef = useRef<ReturnType<typeof createGraphPreferencePersister> | null>(null);
   const [expandedCategoryIds, setExpandedCategoryIds] = useState<Set<string>>(() => new Set());
   const [facets, setFacets] = useState<GraphFacetFilters>(() => ({ ...DEFAULT_GRAPH_FACETS }));
   const [activeNoteHealthCategory, setActiveNoteHealthCategory] = useState<GraphNoteHealthIssue | null>(null);
@@ -412,11 +415,29 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, []);
 
   const updatePreferences = useCallback((patch: Partial<GraphPreferences>) => {
-    setPreferences((current) => {
-      const next = { ...current, ...patch };
-      saveGraphPreferences(next);
-      return next;
-    });
+    const next = { ...latestPreferencesRef.current, ...patch };
+    latestPreferencesRef.current = next;
+    setPreferences((current) => ({ ...current, ...patch }));
+    preferencePersisterRef.current?.schedule(next);
+  }, []);
+
+  useEffect(() => {
+    const persister = createGraphPreferencePersister(saveGraphPreferences);
+    preferencePersisterRef.current = persister;
+    const flush = () => persister.flush();
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+      persister.flush();
+      queueMicrotask(() => {
+        persister.dispose();
+        if (preferencePersisterRef.current === persister) {
+          preferencePersisterRef.current = null;
+        }
+      });
+    };
   }, []);
 
   useEffect(() => {
@@ -1412,17 +1433,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       setLayoutMode('global');
     }
     if (nextPerspective !== 'paper') setExpandedCategoryIds(new Set());
-    if (!preferences.colorByOverridden) {
+    const latestPreferences = latestPreferencesRef.current;
+    if (!latestPreferences.colorByOverridden) {
       const colorBy = defaultColorByForPerspective(nextPerspective);
-      if (colorBy !== preferences.colorBy) {
-        setPreferences((current) => {
-          const next = { ...current, colorBy };
-          saveGraphPreferences(next);
-          return next;
-        });
+      if (colorBy !== latestPreferences.colorBy) {
+        updatePreferences({ colorBy });
       }
     }
-  }, [localNodeId, preferences.colorBy, preferences.colorByOverridden]);
+  }, [localNodeId, updatePreferences]);
 
   const handleViewModeChange = useCallback((mode: GraphViewMode) => {
     if (mode === 'overview') {
@@ -2162,7 +2180,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         onEmbeddingBridgeChange={(value) => updatePreferences({ embeddingBridge: value })}
         forces={preferences.forces}
         onForceChange={(key, value) => {
-          updatePreferences({ forces: { ...preferences.forces, [key]: value } });
+          updatePreferences({
+            forces: { ...latestPreferencesRef.current.forces, [key]: value },
+          });
         }}
         onResetForces={() => updatePreferences({ forces: { ...DEFAULT_GRAPH_FORCES } })}
         renderer={preferences.renderer}

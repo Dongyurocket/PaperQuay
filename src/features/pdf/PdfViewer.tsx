@@ -45,6 +45,7 @@ import { usePdfOutline } from './hooks/usePdfOutline';
 import { usePdfScrollRestore } from './hooks/usePdfScrollRestore';
 import { usePdfSelection } from './hooks/usePdfSelection';
 import { usePdfThumbnails } from './hooks/usePdfThumbnails';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../ui/paneResizeSession';
 
 let pdfViewerToastSequence = 0;
 
@@ -359,10 +360,15 @@ function PdfViewer({
   });
 
   retrySavedScrollRestoreRef.current = scroll.retrySavedScrollRestore;
+  const pendingPdfZoomActionsRef = useRef<Array<() => void>>([]);
+  const pendingPdfZoomFlushRef = useRef(false);
   viewerApiRef.current = {
     clearPendingBlockSelect: selection.clearPendingBlockSelect,
     clearSelectionCommitTimer: selection.clearSelectionCommitTimer,
+    commitPdfPagesInitLayout: overlay.commitPdfPagesInitLayout,
     getSavedScrollPage: scroll.getSavedScrollPage,
+    hasPendingPdfZoomAction: () =>
+      pendingPdfZoomActionsRef.current.length > 0 || pendingPdfZoomFlushRef.current,
     primeSavedScrollPage: scroll.primeSavedScrollPage,
     refreshPdfViewerLayout: overlay.refreshPdfViewerLayout,
     resetPageHosts: overlay.resetPageHosts,
@@ -370,6 +376,43 @@ function PdfViewer({
     restoreSavedScroll: scroll.restoreSavedScroll,
     retrySavedScrollRestore: scroll.retrySavedScrollRestore,
     syncPageHosts: overlay.syncPageHosts,
+  };
+  useEffect(() => {
+    let disposed = false;
+    const flushPendingPdfZoom = () => {
+      if (
+        disposed ||
+        isPaneResizeActive() ||
+        pendingPdfZoomActionsRef.current.length === 0 ||
+        pendingPdfZoomFlushRef.current
+      ) {
+        return;
+      }
+      pendingPdfZoomFlushRef.current = true;
+      queueMicrotask(() => {
+        pendingPdfZoomFlushRef.current = false;
+        if (disposed) return;
+        if (isPaneResizeActive()) {
+          return;
+        }
+        const pending = pendingPdfZoomActionsRef.current.splice(0);
+        for (const action of pending) action();
+      });
+    };
+    window.addEventListener(RESIZE_END_EVENT, flushPendingPdfZoom);
+    return () => {
+      disposed = true;
+      window.removeEventListener(RESIZE_END_EVENT, flushPendingPdfZoom);
+      pendingPdfZoomActionsRef.current = [];
+      pendingPdfZoomFlushRef.current = false;
+    };
+  }, []);
+  const runPdfZoomAction = (action: () => void) => {
+    if (isPaneResizeActive()) {
+      pendingPdfZoomActionsRef.current.push(action);
+      return;
+    }
+    action();
   };
 
   if (!source && !pdfData) {
@@ -431,24 +474,44 @@ function PdfViewer({
         onSave={annotationsState.handleSave}
         onScrollToPage={scroll.scrollToPage}
         onToggleReadingHeatmapBar={() => scroll.setReadingHeatmapBarVisible((current) => !current)}
-        onZoomIn={() => lifecycle.pdfViewerRef.current?.increaseScale?.()}
-        onZoomOut={() => lifecycle.pdfViewerRef.current?.decreaseScale?.()}
-        onZoomPresetChange={(preset: PdfZoomPreset) => {
+        onZoomIn={() => runPdfZoomAction(() => {
           const pdfViewer = lifecycle.pdfViewerRef.current;
-
-          if (!pdfViewer) {
-            return;
+          if (!pdfViewer) return;
+          if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => viewer.increaseScale?.())) {
+            pdfViewer.increaseScale?.();
           }
+        })}
+        onZoomOut={() => runPdfZoomAction(() => {
+          const pdfViewer = lifecycle.pdfViewerRef.current;
+          if (!pdfViewer) return;
+          if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => viewer.decreaseScale?.())) {
+            pdfViewer.decreaseScale?.();
+          }
+        })}
+        onZoomPresetChange={(preset: PdfZoomPreset) => {
+          runPdfZoomAction(() => {
+            const pdfViewer = lifecycle.pdfViewerRef.current;
 
-          pdfViewer.currentScaleValue = getPdfZoomPresetValue(preset);
-          pdfViewer.update?.();
-          lifecycle.setZoomLabel(
-            preset === 'page-width'
-              ? l('适合宽度', 'Fit width')
-              : preset === 'page-fit'
-                ? l('适合页面', 'Fit page')
-                : '100%',
-          );
+            if (!pdfViewer) {
+              return;
+            }
+
+            const scaleValue = getPdfZoomPresetValue(preset);
+            if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => {
+              viewer.currentScaleValue = scaleValue;
+              viewer.update?.();
+            })) {
+              pdfViewer.currentScaleValue = scaleValue;
+              pdfViewer.update?.();
+            }
+            lifecycle.setZoomLabel(
+              preset === 'page-width'
+                ? l('适合宽度', 'Fit width')
+                : preset === 'page-fit'
+                  ? l('适合页面', 'Fit page')
+                  : '100%',
+            );
+          });
         }}
         pageCount={lifecycle.pageCount}
         readingHeatmapToggleLabel={readingHeatmapToggleLabel}

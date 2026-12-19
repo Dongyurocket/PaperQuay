@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
@@ -61,6 +62,7 @@ import { usePaperFileLocationMenu } from './usePaperFileLocationMenu';
 import type { RagPaperAction } from './ragActions';
 import { Menu, type MenuEntry } from '../../ui/menu';
 import { toast } from '../../ui/toast';
+import { usePaneResizeSession } from '../../ui/paneResizeSession';
 import { useLibraryCatalog } from './hooks/useLibraryCatalog';
 import { usePaperSelection } from './hooks/usePaperSelection';
 import { useMetadataJobs } from './hooks/useMetadataJobs';
@@ -77,6 +79,7 @@ import PdfFilenameNormalizeDialog, {
 } from './dialogs/PdfFilenameNormalizeDialog';
 
 interface LiteratureLibraryViewProps {
+  active?: boolean;
   onOpenPaper: (paper: LiteraturePaper) => void;
   mineruCacheDir?: string;
   autoLoadSiblingJson?: boolean;
@@ -133,6 +136,7 @@ interface PaperContextMenuState {
 const EMPTY_RAG_STATUS_ENTRIES: RagDocumentIndexStatus[] = [];
 
 function LiteratureLibraryView({
+  active = true,
   onOpenPaper,
   mineruCacheDir = '',
   autoLoadSiblingJson = true,
@@ -187,17 +191,9 @@ function LiteratureLibraryView({
     () => loadPaperTitleDisplayMode(),
   );
   const [categorySidebarWidth, setCategorySidebarWidth] = useState(loadCategorySidebarWidth);
-  const [categorySidebarResizing, setCategorySidebarResizing] = useState(false);
   const [detailsPanelWidth, setDetailsPanelWidth] = useState(loadDetailsPanelWidth);
-  const [detailsPanelResizing, setDetailsPanelResizing] = useState(false);
-  const categorySidebarResizeStartRef = useRef({
-    clientX: 0,
-    width: CATEGORY_SIDEBAR_DEFAULT_WIDTH,
-  });
-  const detailsPanelResizeStartRef = useRef({
-    clientX: 0,
-    width: DETAILS_PANEL_DEFAULT_WIDTH,
-  });
+  const libraryRootRef = useRef<HTMLDivElement | null>(null);
+  const paneResizeSession = usePaneResizeSession();
 
   const catalog = useLibraryCatalog({
     demoLibrary,
@@ -334,6 +330,9 @@ function LiteratureLibraryView({
 
   // citationKey 查重只需 id + key；不再为详情表单保留整库 LiteraturePaper 快照。
   useEffect(() => {
+    if (!active) {
+      return undefined;
+    }
     if (demoLibrary) {
       setCitationKeys(demoLibrary.papers.map((paper) => ({
         id: paper.id,
@@ -347,7 +346,7 @@ function LiteratureLibraryView({
       .then((keys) => { if (!cancelled) setCitationKeys(keys); })
       .catch(() => { if (!cancelled) setCitationKeys([]); });
     return () => { cancelled = true; };
-  }, [demoLibrary, selectedPaper?.updatedAt]);
+  }, [active, demoLibrary, selectedPaper?.updatedAt]);
   const {
     multiSelectedPaperIds,
     selectedCount,
@@ -361,6 +360,9 @@ function LiteratureLibraryView({
   } = selection;
 
   useEffect(() => {
+    if (!active) {
+      return undefined;
+    }
     if (demoLibrary) {
       setSavedViews([]);
       return undefined;
@@ -370,7 +372,7 @@ function LiteratureLibraryView({
       .then((views) => { if (!cancelled) setSavedViews(views); })
       .catch(() => { if (!cancelled) setSavedViews([]); });
     return () => { cancelled = true; };
-  }, [demoLibrary]);
+  }, [active, demoLibrary]);
 
   const handleSelectSavedView = useCallback((view: SavedLibraryView) => {
     const parsed = parseLibraryFilters(view.filterJson);
@@ -483,107 +485,109 @@ function LiteratureLibraryView({
     }
   }, [selectedCount]);
 
-  useEffect(() => {
+  const persistCategorySidebarWidth = useCallback((width: number) => {
     try {
-      localStorage.setItem(CATEGORY_SIDEBAR_WIDTH_STORAGE_KEY, String(categorySidebarWidth));
+      localStorage.setItem(CATEGORY_SIDEBAR_WIDTH_STORAGE_KEY, String(width));
     } catch {
     }
-  }, [categorySidebarWidth]);
+  }, []);
 
-  useEffect(() => {
+  const persistDetailsPanelWidth = useCallback((width: number) => {
     try {
-      localStorage.setItem(DETAILS_PANEL_WIDTH_STORAGE_KEY, String(detailsPanelWidth));
+      localStorage.setItem(DETAILS_PANEL_WIDTH_STORAGE_KEY, String(width));
     } catch {
     }
-  }, [detailsPanelWidth]);
+  }, []);
 
-  useEffect(() => {
-    if (!detailsPanelResizing) {
-      return undefined;
-    }
+  const commitCategorySidebarWidth = useCallback((width: number) => {
+    const nextWidth = clampCategorySidebarWidth(width);
+    const root = libraryRootRef.current;
+    root?.style.setProperty('--library-category-width', `${nextWidth}px`);
+    root?.style.removeProperty('--library-category-live');
+    root?.querySelector<HTMLElement>('[data-library-resize-handle="category"]')
+      ?.style.removeProperty('--library-category-live');
+    root?.removeAttribute('data-pane-resizing-axis');
+    persistCategorySidebarWidth(nextWidth);
+    setCategorySidebarWidth(nextWidth);
+  }, [persistCategorySidebarWidth]);
 
-    const handlePointerMove = (event: PointerEvent) => {
-      const start = detailsPanelResizeStartRef.current;
+  const commitDetailsPanelWidth = useCallback((width: number) => {
+    const nextWidth = clampDetailsPanelWidth(width);
+    const root = libraryRootRef.current;
+    root?.style.setProperty('--library-details-width', `${nextWidth}px`);
+    root?.style.removeProperty('--library-details-live');
+    root?.querySelector<HTMLElement>('[data-library-resize-handle="details"]')
+      ?.style.removeProperty('--library-details-live');
+    root?.removeAttribute('data-pane-resizing-axis');
+    persistDetailsPanelWidth(nextWidth);
+    setDetailsPanelWidth(nextWidth);
+  }, [persistDetailsPanelWidth]);
 
-      setDetailsPanelWidth(clampDetailsPanelWidth(start.width + start.clientX - event.clientX));
-    };
+  const handleStartCategorySidebarResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const root = libraryRootRef.current;
+    if (!root) return;
+    const startClientX = event.clientX;
+    const startWidth = categorySidebarWidth;
+    const categoryHandle = root.querySelector<HTMLElement>(
+      '[data-library-resize-handle="category"]',
+    );
+    paneResizeSession.begin<number>(event, {
+      kind: 'library',
+      root,
+      initial: startWidth,
+      cursor: 'col-resize',
+      onStart: () => {
+        root.setAttribute('data-pane-resizing-axis', 'category');
+        root.style.setProperty('--library-category-live', `${startWidth}px`);
+        categoryHandle?.style.setProperty('--library-category-live', `${startWidth}px`);
+      },
+      resolve: (moveEvent) => startWidth + moveEvent.clientX - startClientX,
+      clamp: clampCategorySidebarWidth,
+      preview: (width) => {
+        root.style.setProperty('--library-category-live', `${width}px`);
+        categoryHandle?.style.setProperty('--library-category-live', `${width}px`);
+      },
+      commit: commitCategorySidebarWidth,
+      cancel: () => {
+        root.style.removeProperty('--library-category-live');
+        categoryHandle?.style.removeProperty('--library-category-live');
+        root.removeAttribute('data-pane-resizing-axis');
+      },
+    });
+  }, [categorySidebarWidth, commitCategorySidebarWidth, paneResizeSession]);
 
-    const handlePointerUp = () => {
-      setDetailsPanelResizing(false);
-    };
-
-    const previousUserSelect = document.body.style.userSelect;
-    const previousCursor = document.body.style.cursor;
-
-    document.body.style.userSelect = 'none';
-    document.body.style.cursor = 'col-resize';
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
-
-    return () => {
-      document.body.style.userSelect = previousUserSelect;
-      document.body.style.cursor = previousCursor;
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
-    };
-  }, [detailsPanelResizing]);
-
-  useEffect(() => {
-    if (!categorySidebarResizing) {
-      return undefined;
-    }
-
-    const handlePointerMove = (event: PointerEvent) => {
-      const start = categorySidebarResizeStartRef.current;
-
-      setCategorySidebarWidth(clampCategorySidebarWidth(start.width + event.clientX - start.clientX));
-    };
-
-    const handlePointerUp = () => {
-      setCategorySidebarResizing(false);
-    };
-
-    const previousUserSelect = document.body.style.userSelect;
-    const previousCursor = document.body.style.cursor;
-
-    document.body.style.userSelect = 'none';
-    document.body.style.cursor = 'col-resize';
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
-
-    return () => {
-      document.body.style.userSelect = previousUserSelect;
-      document.body.style.cursor = previousCursor;
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
-    };
-  }, [categorySidebarResizing]);
-
-  const handleStartCategorySidebarResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-    }
-    categorySidebarResizeStartRef.current = {
-      clientX: event.clientX,
-      width: categorySidebarWidth,
-    };
-    setCategorySidebarResizing(true);
-  };
-
-  const handleStartDetailsPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    try {
-      event.currentTarget.setPointerCapture(event.pointerId);
-    } catch {
-    }
-    detailsPanelResizeStartRef.current = {
-      clientX: event.clientX,
-      width: detailsPanelWidth,
-    };
-    setDetailsPanelResizing(true);
-  };
+  const handleStartDetailsPanelResize = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const root = libraryRootRef.current;
+    if (!root) return;
+    const startClientX = event.clientX;
+    const startWidth = detailsPanelWidth;
+    const detailsHandle = root.querySelector<HTMLElement>(
+      '[data-library-resize-handle="details"]',
+    );
+    paneResizeSession.begin<number>(event, {
+      kind: 'library',
+      root,
+      initial: startWidth,
+      cursor: 'col-resize',
+      onStart: () => {
+        root.setAttribute('data-pane-resizing-axis', 'details');
+        root.style.setProperty('--library-details-live', `${startWidth}px`);
+        detailsHandle?.style.setProperty('--library-details-live', `${startWidth}px`);
+      },
+      resolve: (moveEvent) => startWidth + startClientX - moveEvent.clientX,
+      clamp: clampDetailsPanelWidth,
+      preview: (width) => {
+        root.style.setProperty('--library-details-live', `${width}px`);
+        detailsHandle?.style.setProperty('--library-details-live', `${width}px`);
+      },
+      commit: commitDetailsPanelWidth,
+      cancel: () => {
+        root.style.removeProperty('--library-details-live');
+        detailsHandle?.style.removeProperty('--library-details-live');
+        root.removeAttribute('data-pane-resizing-axis');
+      },
+    });
+  }, [commitDetailsPanelWidth, detailsPanelWidth, paneResizeSession]);
 
   const handlePaperContextMenu = (
     event: MouseEvent<HTMLDivElement>,
@@ -901,11 +905,15 @@ function LiteratureLibraryView({
 
   return (
     <div
-      className="pq-library-workspace pq-workspace-surface relative grid h-full min-h-0 overflow-hidden text-[var(--pq-text)]"
+      ref={libraryRootRef}
+      data-pane-resize-root="library"
+      className="pq-library-workspace pq-workspace-surface group/library relative grid h-full min-h-0 overflow-hidden text-[var(--pq-text)]"
       style={{
-        gridTemplateColumns: `${categorySidebarWidth}px minmax(360px,1fr) ${detailsPanelWidth}px`,
+        '--library-category-width': `${categorySidebarWidth}px`,
+        '--library-details-width': `${detailsPanelWidth}px`,
+        gridTemplateColumns: 'var(--library-category-width) minmax(360px, 1fr) var(--library-details-width)',
         gridTemplateRows: 'minmax(0, 1fr)',
-      }}
+      } as CSSProperties}
     >
       <div className="h-full min-h-0 overflow-hidden">
         <LiteratureCategorySidebar
@@ -1127,6 +1135,7 @@ function LiteratureLibraryView({
         ) : null}
         <div className="min-h-0 flex-1 overflow-hidden">
           <LiteraturePaperList
+            active={active}
             loading={loading}
             working={working}
             refreshing={papersRefreshing}
@@ -1187,24 +1196,15 @@ function LiteratureLibraryView({
         aria-label={l('拖动调整本地文库导航宽度', 'Drag to resize the local library navigation')}
         title={l('拖动调整本地文库导航宽度', 'Drag to resize the local library navigation')}
         onPointerDown={handleStartCategorySidebarResize}
-        onDoubleClick={() => setCategorySidebarWidth(CATEGORY_SIDEBAR_DEFAULT_WIDTH)}
-        className={[
-          'absolute bottom-0 top-0 z-40 w-4 -translate-x-1/2 cursor-col-resize touch-none',
-          categorySidebarResizing ? 'bg-[color-mix(in_srgb,var(--pq-accent)_10%,transparent)]' : 'bg-transparent hover:bg-[color-mix(in_srgb,var(--pq-accent)_4%,transparent)]',
-        ].join(' ')}
+        onDoubleClick={() => commitCategorySidebarWidth(CATEGORY_SIDEBAR_DEFAULT_WIDTH)}
+        data-library-resize-handle="category"
+        className="absolute bottom-0 top-0 z-40 w-4 -translate-x-1/2 cursor-col-resize touch-none bg-transparent hover:bg-[color-mix(in_srgb,var(--pq-accent)_4%,transparent)] group-data-[pane-resizing-axis=category]/library:!bg-[color-mix(in_srgb,var(--pq-accent)_10%,transparent)]"
         style={{
-          left: categorySidebarWidth,
+          left: 'var(--library-category-width)',
           touchAction: 'none',
         }}
       >
-        <div
-          className={[
-            'mx-auto h-full w-px transition',
-            categorySidebarResizing
-              ? 'bg-[var(--pq-accent)] shadow-[0_0_0_3px_rgba(45,212,191,0.16)]'
-              : 'bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)]',
-          ].join(' ')}
-        />
+        <div className="mx-auto h-full w-px bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)] group-data-[pane-resizing-axis=category]/library:bg-[var(--pq-accent)] group-data-[pane-resizing-axis=category]/library:shadow-[0_0_0_3px_rgba(45,212,191,0.16)]" />
       </div>
 
       <div className="h-full min-h-0 overflow-hidden">
@@ -1239,6 +1239,7 @@ function LiteratureLibraryView({
           </div>
         ) : (
           <LiteraturePaperDetails
+            active={active}
             selectedPaper={selectedPaper}
             titleDisplayMode={titleDisplayMode}
             saving={paperSaving}
@@ -1291,24 +1292,15 @@ function LiteratureLibraryView({
         aria-label={l('拖动调整详情面板宽度', 'Drag to resize the details panel')}
         title={l('拖动调整详情面板宽度', 'Drag to resize the details panel')}
         onPointerDown={handleStartDetailsPanelResize}
-        onDoubleClick={() => setDetailsPanelWidth(DETAILS_PANEL_DEFAULT_WIDTH)}
-        className={[
-          'absolute bottom-0 top-0 z-40 w-4 -translate-x-1/2 cursor-col-resize touch-none',
-          detailsPanelResizing ? 'bg-[color-mix(in_srgb,var(--pq-accent)_10%,transparent)]' : 'bg-transparent hover:bg-[color-mix(in_srgb,var(--pq-accent)_4%,transparent)]',
-        ].join(' ')}
+        onDoubleClick={() => commitDetailsPanelWidth(DETAILS_PANEL_DEFAULT_WIDTH)}
+        data-library-resize-handle="details"
+        className="absolute bottom-0 top-0 z-40 w-4 -translate-x-1/2 cursor-col-resize touch-none bg-transparent hover:bg-[color-mix(in_srgb,var(--pq-accent)_4%,transparent)] group-data-[pane-resizing-axis=details]/library:!bg-[color-mix(in_srgb,var(--pq-accent)_10%,transparent)]"
         style={{
-          right: detailsPanelWidth - 1,
+          right: 'calc(var(--library-details-width) - 1px)',
           touchAction: 'none',
         }}
       >
-        <div
-          className={[
-            'mx-auto h-full w-px transition',
-            detailsPanelResizing
-              ? 'bg-[var(--pq-accent)] shadow-[0_0_0_3px_rgba(45,212,191,0.16)]'
-              : 'bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)]',
-          ].join(' ')}
-        />
+        <div className="mx-auto h-full w-px bg-[var(--pq-surface-3)] hover:bg-[var(--pq-accent-bg)] group-data-[pane-resizing-axis=details]/library:bg-[var(--pq-accent)] group-data-[pane-resizing-axis=details]/library:shadow-[0_0_0_3px_rgba(45,212,191,0.16)]" />
       </div>
 
       {importFlow.dropActive ? (

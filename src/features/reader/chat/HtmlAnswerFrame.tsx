@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import katex from 'katex';
 import type { DocumentChatCitation } from '../../../types/reader';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 import { createAcademicKatexOptions, preprocessLatexForKatex } from '../../../utils/katexConfig';
 import { sanitizeHtmlAnswerFragment } from '../../../utils/safeHtml';
 import { MarkdownPreview } from '../assistantSidebarPrimitives';
@@ -383,16 +384,26 @@ export function HtmlAnswerFrame({
   content,
   citations,
   onCitationClick,
+  onHeightChange,
 }: {
   content: string;
   citations?: DocumentChatCitation[];
   onCitationClick?: (citation: DocumentChatCitation) => void;
+  onHeightChange?: () => void;
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const frameContainerRef = useRef<HTMLDivElement | null>(null);
   const citationBridgeCleanupRef = useRef<(() => void) | null>(null);
+  const contentResizeObserverRef = useRef<ResizeObserver | null>(null);
+  const frameVisibleRef = useRef(typeof IntersectionObserver === 'undefined');
+  const measureFrameRef = useRef(0);
+  const pendingResizeRef = useRef(false);
+  const previousHeightRef = useRef(180);
+  const onHeightChangeRef = useRef(onHeightChange);
+  onHeightChangeRef.current = onHeightChange;
   const frameId = useId();
   const [height, setHeight] = useState(180);
-  const debouncedContent = useDebouncedValue(content, 80);
+  const debouncedContent = useDebouncedValue(content, 250);
   const srcDoc = useMemo(
     () => buildSandboxHtml(debouncedContent, citations),
     [citations, debouncedContent],
@@ -439,9 +450,12 @@ export function HtmlAnswerFrame({
       return;
     }
 
-    const nextHeight = Math.ceil(
-      Math.max(documentElement.scrollHeight, body.scrollHeight, documentElement.offsetHeight, body.offsetHeight) + 4,
+    const bodyHeight = Math.max(
+      typeof body.getBoundingClientRect === 'function' ? body.getBoundingClientRect().height : 0,
+      body.offsetHeight,
+      body.clientHeight > 0 ? 0 : body.scrollHeight,
     );
+    const nextHeight = Math.ceil(bodyHeight + 4);
 
     if (Number.isFinite(nextHeight)) {
       const clampedHeight = Math.max(120, nextHeight);
@@ -451,29 +465,98 @@ export function HtmlAnswerFrame({
     }
   }, []);
 
+  const scheduleHeightMeasure = useCallback(() => {
+    if (!frameVisibleRef.current) {
+      pendingResizeRef.current = true;
+      return;
+    }
+    if (isPaneResizeActive()) {
+      pendingResizeRef.current = true;
+      return;
+    }
+    if (measureFrameRef.current) return;
+    measureFrameRef.current = window.requestAnimationFrame(() => {
+      measureFrameRef.current = 0;
+      if (!frameVisibleRef.current || isPaneResizeActive()) {
+        pendingResizeRef.current = true;
+        return;
+      }
+      pendingResizeRef.current = false;
+      resizeFrame();
+    });
+  }, [resizeFrame]);
+
   useEffect(() => {
-    const firstFrame = window.requestAnimationFrame(resizeFrame);
-    const secondFrame = window.setTimeout(resizeFrame, 80);
+    scheduleHeightMeasure();
+    const fallback = window.setTimeout(scheduleHeightMeasure, 250);
 
     return () => {
-      window.cancelAnimationFrame(firstFrame);
-      window.clearTimeout(secondFrame);
+      window.clearTimeout(fallback);
     };
-  }, [debouncedContent, resizeFrame]);
+  }, [debouncedContent, scheduleHeightMeasure]);
+
+  useEffect(() => {
+    const finishPaneResize = () => {
+      if (!pendingResizeRef.current) return;
+      pendingResizeRef.current = false;
+      scheduleHeightMeasure();
+    };
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
+    return () => window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+  }, [scheduleHeightMeasure]);
+
+  useEffect(() => {
+    if (previousHeightRef.current === height) return;
+    previousHeightRef.current = height;
+    onHeightChangeRef.current?.();
+  }, [height]);
 
   useEffect(() => () => {
     citationBridgeCleanupRef.current?.();
     citationBridgeCleanupRef.current = null;
+    contentResizeObserverRef.current?.disconnect();
+    contentResizeObserverRef.current = null;
+    if (measureFrameRef.current) {
+      window.cancelAnimationFrame(measureFrameRef.current);
+      measureFrameRef.current = 0;
+    }
   }, []);
 
+  useEffect(() => {
+    const element = frameContainerRef.current;
+    if (!element || typeof IntersectionObserver === 'undefined') {
+      frameVisibleRef.current = true;
+      return undefined;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      const visible = entries.some((entry) => entry.isIntersecting);
+      frameVisibleRef.current = visible;
+      if (visible) scheduleHeightMeasure();
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      frameVisibleRef.current = true;
+    };
+  }, [scheduleHeightMeasure]);
+
   const handleLoad = useCallback(() => {
-    resizeFrame();
+    scheduleHeightMeasure();
     citationBridgeCleanupRef.current?.();
     citationBridgeCleanupRef.current = attachCitationBridge() ?? null;
-  }, [attachCitationBridge, resizeFrame]);
+    contentResizeObserverRef.current?.disconnect();
+    contentResizeObserverRef.current = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(() => scheduleHeightMeasure());
+      const iframeDocument = iframeRef.current?.contentDocument;
+      if (frameContainerRef.current) observer.observe(frameContainerRef.current);
+      if (iframeDocument?.body) observer.observe(iframeDocument.body);
+      contentResizeObserverRef.current = observer;
+    }
+  }, [attachCitationBridge, scheduleHeightMeasure]);
 
   return (
-    <div className="w-full overflow-x-auto overscroll-x-contain">
+    <div ref={frameContainerRef} className="w-full overflow-x-auto overscroll-x-contain">
       <iframe
         ref={iframeRef}
         title="HTML answer preview"
@@ -496,13 +579,49 @@ export function HtmlAnswerPreview({
   content,
   citations,
   onCitationClick,
+  streaming = false,
+  onHeightChange,
 }: {
   content: string;
   citations?: DocumentChatCitation[];
   onCitationClick?: (citation: DocumentChatCitation) => void;
+  streaming?: boolean;
+  onHeightChange?: () => void;
 }) {
   const l = useReaderChatLocaleText();
-  const segments = useMemo(() => parseHtmlAnswerSegments(content), [content]);
+  const segments = useMemo(
+    () => (streaming ? [] : parseHtmlAnswerSegments(content)),
+    [content, streaming],
+  );
+
+  if (streaming) {
+    const preview = content.length > 1200 ? `…\n${content.slice(-1200)}` : content;
+    return (
+      <div
+        data-html-answer-streaming="true"
+        data-html-answer-source-length={content.length}
+        className="w-full min-w-0 overflow-hidden rounded-2xl border border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)]"
+      >
+        <div className="flex items-center justify-between gap-3 px-3 py-2 text-xs leading-5 text-[var(--pq-accent)]">
+          <span>{l('正在生成可视化预览...', 'Generating visual preview...')}</span>
+          <span className="shrink-0 tabular-nums text-[var(--pq-text-faint)]">
+            {l(`${content.length} 字符`, `${content.length} chars`)}
+          </span>
+        </div>
+        {preview.trim() ? (
+          <pre
+            aria-label={l('HTML 源代码流式预览', 'Streaming HTML source preview')}
+            className="max-h-36 overflow-hidden whitespace-pre-wrap border-t border-[var(--pq-border-soft)] bg-[var(--pq-surface-2)] px-3 py-2 font-mono text-[11px] leading-5 text-[var(--pq-text-muted)]"
+          >
+            {preview}
+          </pre>
+        ) : null}
+        <div className="border-t border-[var(--pq-border-soft)] px-3 py-2 text-[11px] leading-5 text-[var(--pq-text-muted)]">
+          {l('回答接收完成后一次性渲染交互预览。', 'The interactive preview renders once the answer completes.')}
+        </div>
+      </div>
+    );
+  }
 
   if (segments.length === 0) {
     return (
@@ -521,6 +640,7 @@ export function HtmlAnswerPreview({
             content={segment.content}
             citations={citations}
             onCitationClick={onCitationClick}
+            onHeightChange={onHeightChange}
           />
         ) : (
           <MarkdownPreview

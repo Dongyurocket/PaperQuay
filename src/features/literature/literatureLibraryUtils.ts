@@ -93,7 +93,11 @@ export function clampDetailsPanelWidth(width: number): number {
 
 export function loadDetailsPanelWidth(): number {
   try {
-    const rawValue = Number(localStorage.getItem(DETAILS_PANEL_WIDTH_STORAGE_KEY));
+    const storedValue = localStorage.getItem(DETAILS_PANEL_WIDTH_STORAGE_KEY);
+    if (storedValue === null || storedValue.trim() === '') {
+      return DETAILS_PANEL_DEFAULT_WIDTH;
+    }
+    const rawValue = Number(storedValue);
 
     return Number.isFinite(rawValue)
       ? clampDetailsPanelWidth(rawValue)
@@ -112,7 +116,11 @@ export function clampCategorySidebarWidth(width: number): number {
 
 export function loadCategorySidebarWidth(): number {
   try {
-    const rawValue = Number(localStorage.getItem(CATEGORY_SIDEBAR_WIDTH_STORAGE_KEY));
+    const storedValue = localStorage.getItem(CATEGORY_SIDEBAR_WIDTH_STORAGE_KEY);
+    if (storedValue === null || storedValue.trim() === '') {
+      return CATEGORY_SIDEBAR_DEFAULT_WIDTH;
+    }
+    const rawValue = Number(storedValue);
 
     return Number.isFinite(rawValue)
       ? clampCategorySidebarWidth(rawValue)

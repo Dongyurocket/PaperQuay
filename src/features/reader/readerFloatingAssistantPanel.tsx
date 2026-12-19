@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { ChatWorkspacePanel, type ChatWorkspacePanelProps } from './assistantSidebarChat';
-import { usePointerDragResize } from './usePointerDragResize';
+import {
+  isPaneResizeActive,
+  RESIZE_END_EVENT,
+  usePaneResizeSession,
+} from '../../ui/paneResizeSession';
 
 const FLOATING_RECT_STORAGE_KEY = 'paperquay:floating-assistant-rect:v1';
 const DEFAULT_FLOATING_WIDTH = 760;
@@ -102,6 +106,15 @@ function persistFloatingAssistantRect(rect: FloatingAssistantRect) {
   }
 }
 
+function sameFloatingAssistantRect(left: FloatingAssistantRect, right: FloatingAssistantRect) {
+  return (
+    left.x === right.x &&
+    left.y === right.y &&
+    left.width === right.width &&
+    left.height === right.height
+  );
+}
+
 export type FloatingAssistantChatProps = ChatWorkspacePanelProps;
 
 export interface FloatingAssistantPanelProps {
@@ -117,18 +130,27 @@ export function FloatingAssistantPanel({
 }: FloatingAssistantPanelProps) {
   const l = useLocaleText();
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const startPanelDrag = usePointerDragResize();
+  const paneResizeSession = usePaneResizeSession();
   const [panelRectState, setPanelRectState] = useState<FloatingAssistantRect>(
     getInitialFloatingAssistantRect,
   );
   const latestRectRef = useRef(panelRectState);
-  latestRectRef.current = panelRectState;
+  const persistedRectRef = useRef(panelRectState);
+
+  useEffect(() => {
+    latestRectRef.current = panelRectState;
+  }, [panelRectState]);
 
   useEffect(() => {
     const handleWindowResize = () => {
+      if (isPaneResizeActive()) {
+        return;
+      }
       setPanelRectState((current) => {
         const next = clampRectToViewport(current);
+        latestRectRef.current = next;
         persistFloatingAssistantRect(next);
+        persistedRectRef.current = next;
         return next;
       });
     };
@@ -146,38 +168,91 @@ export function FloatingAssistantPanel({
     }
 
     let timer: number | null = null;
+    let pendingResize: { width: number; height: number } | null = null;
+    let waitingForPaneResizeEnd = false;
+    const applyPendingResize = () => {
+      if (!pendingResize || isPaneResizeActive()) {
+        if (pendingResize) waitingForPaneResizeEnd = true;
+        return;
+      }
+      waitingForPaneResizeEnd = false;
+      const { width, height } = pendingResize;
+      pendingResize = null;
+      const next = clampRectToViewport({
+        ...latestRectRef.current,
+        width,
+        height,
+      });
+      if (sameFloatingAssistantRect(next, persistedRectRef.current)) {
+        return;
+      }
+      element.style.left = `${next.x}px`;
+      element.style.top = `${next.y}px`;
+      element.style.width = `${next.width}px`;
+      element.style.height = `${next.height}px`;
+      latestRectRef.current = next;
+      setPanelRectState(next);
+      persistFloatingAssistantRect(next);
+      persistedRectRef.current = next;
+    };
+    const handlePaneResizeEnd = () => {
+      if (!waitingForPaneResizeEnd || isPaneResizeActive()) {
+        return;
+      }
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      applyPendingResize();
+    };
     const observer = new ResizeObserver(() => {
+      if (isPaneResizeActive()) {
+        return;
+      }
       const rect = element.getBoundingClientRect();
       if (rect.width < MIN_FLOATING_WIDTH || rect.height < MIN_FLOATING_HEIGHT) {
         return;
       }
       const nextWidth = Math.round(rect.width);
       const nextHeight = Math.round(rect.height);
+      const referenceWidth = pendingResize?.width ?? latestRectRef.current.width;
+      const referenceHeight = pendingResize?.height ?? latestRectRef.current.height;
       if (
-        Math.abs(nextWidth - latestRectRef.current.width) < 2 &&
-        Math.abs(nextHeight - latestRectRef.current.height) < 2
+        Math.abs(nextWidth - referenceWidth) < 2 &&
+        Math.abs(nextHeight - referenceHeight) < 2
       ) {
         return;
       }
-      const nextRect = clampRectToViewport({
-        ...latestRectRef.current,
-        width: nextWidth,
-        height: nextHeight,
-      });
-      latestRectRef.current = nextRect;
+      pendingResize = { width: nextWidth, height: nextHeight };
       if (timer !== null) {
         window.clearTimeout(timer);
       }
       timer = window.setTimeout(() => {
         timer = null;
-        persistFloatingAssistantRect(latestRectRef.current);
+        applyPendingResize();
       }, 150);
     });
 
     observer.observe(element);
+    window.addEventListener(RESIZE_END_EVENT, handlePaneResizeEnd);
     return () => {
+      window.removeEventListener(RESIZE_END_EVENT, handlePaneResizeEnd);
       if (timer !== null) {
         window.clearTimeout(timer);
+        timer = null;
+      }
+      if (pendingResize !== null || waitingForPaneResizeEnd) {
+        const next = pendingResize
+          ? clampRectToViewport({
+              ...latestRectRef.current,
+              width: pendingResize.width,
+              height: pendingResize.height,
+            })
+          : latestRectRef.current;
+        if (!sameFloatingAssistantRect(next, persistedRectRef.current)) {
+          persistFloatingAssistantRect(next);
+          persistedRectRef.current = next;
+        }
       }
       observer.disconnect();
     };
@@ -186,44 +261,94 @@ export function FloatingAssistantPanel({
   return (
     <div
       ref={panelRef}
+      data-pane-resize-root="floating"
       className="fixed z-40 flex min-h-[320px] min-w-[360px] max-h-[calc(100vh-24px)] max-w-[calc(100vw-24px)] resize flex-col overflow-hidden rounded-[var(--pq-radius-lg)] border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] shadow-[var(--pq-shadow-dialog)] backdrop-blur-xl"
       style={{
         left: panelRectState.x,
         top: panelRectState.y,
         width: panelRectState.width,
         height: panelRectState.height,
+        transform: 'translate3d(var(--floating-preview-x, 0px), var(--floating-preview-y, 0px), 0)',
       }}
     >
       <div
+        data-floating-assistant-drag-handle
         className="flex cursor-move items-center justify-between gap-3 border-b border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-4 py-3"
         onPointerDown={(event) => {
           if ((event.target as HTMLElement).closest('button')) {
             return;
           }
 
-          const domRect = panelRef.current?.getBoundingClientRect();
-          const startX = event.clientX;
-          const startY = event.clientY;
-          const startPanelX = domRect?.left ?? panelRectState.x;
-          const startPanelY = domRect?.top ?? panelRectState.y;
-
-          startPanelDrag(event, {
+          const panelElement = panelRef.current;
+          if (!panelElement) {
+            return;
+          }
+          const domRect = panelElement.getBoundingClientRect();
+          const hasLaidOutRect = domRect.width >= MIN_FLOATING_WIDTH && domRect.height >= MIN_FLOATING_HEIGHT;
+          const startRect = clampRectToViewport({
+            x: hasLaidOutRect ? domRect.left : panelRectState.x,
+            y: hasLaidOutRect ? domRect.top : panelRectState.y,
+            width: hasLaidOutRect ? domRect.width : panelRectState.width,
+            height: hasLaidOutRect ? domRect.height : panelRectState.height,
+          });
+          const startClientX = event.clientX;
+          const startClientY = event.clientY;
+          paneResizeSession.begin<FloatingAssistantRect>(event, {
+            kind: 'floating',
+            root: panelElement,
+            initial: startRect,
+            minDelta: 1,
             cursor: 'move',
-            onMove: (moveEvent) => {
-              const currentDomRect = panelRef.current?.getBoundingClientRect();
-              const currentWidth = currentDomRect?.width ?? latestRectRef.current.width;
-              const currentHeight = currentDomRect?.height ?? latestRectRef.current.height;
-              const next = clampRectToViewport({
-                x: startPanelX + moveEvent.clientX - startX,
-                y: startPanelY + moveEvent.clientY - startY,
-                width: currentWidth,
-                height: currentHeight,
-              });
-              latestRectRef.current = next;
-              setPanelRectState(next);
+            equals: (left, right) =>
+              left.x === right.x &&
+              left.y === right.y &&
+              left.width === right.width &&
+              left.height === right.height,
+            resolve: (moveEvent) => clampRectToViewport({
+              ...startRect,
+              x: startRect.x + moveEvent.clientX - startClientX,
+              y: startRect.y + moveEvent.clientY - startClientY,
+            }),
+            preview: (next) => {
+              panelElement.style.setProperty('--floating-preview-x', `${next.x - startRect.x}px`);
+              panelElement.style.setProperty('--floating-preview-y', `${next.y - startRect.y}px`);
             },
-            onEnd: () => {
-              persistFloatingAssistantRect(latestRectRef.current);
+            commit: (next) => {
+              const committed = clampRectToViewport(next);
+              panelElement.style.left = `${committed.x}px`;
+              panelElement.style.top = `${committed.y}px`;
+              panelElement.style.width = `${committed.width}px`;
+              panelElement.style.height = `${committed.height}px`;
+              panelElement.style.removeProperty('--floating-preview-x');
+              panelElement.style.removeProperty('--floating-preview-y');
+              if (
+                committed.x === startRect.x &&
+                committed.y === startRect.y &&
+                committed.width === startRect.width &&
+                committed.height === startRect.height
+              ) {
+                latestRectRef.current = startRect;
+                return;
+              }
+              latestRectRef.current = committed;
+              setPanelRectState(committed);
+              persistFloatingAssistantRect(committed);
+              persistedRectRef.current = committed;
+            },
+            cancel: () => {
+              panelElement.style.removeProperty('--floating-preview-x');
+              panelElement.style.removeProperty('--floating-preview-y');
+              const restored = clampRectToViewport(startRect);
+              panelElement.style.left = `${restored.x}px`;
+              panelElement.style.top = `${restored.y}px`;
+              panelElement.style.width = `${restored.width}px`;
+              panelElement.style.height = `${restored.height}px`;
+              latestRectRef.current = restored;
+              if (!sameFloatingAssistantRect(restored, persistedRectRef.current)) {
+                setPanelRectState(restored);
+                persistFloatingAssistantRect(restored);
+                persistedRectRef.current = restored;
+              }
             },
           });
         }}

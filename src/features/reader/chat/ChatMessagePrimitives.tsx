@@ -74,10 +74,18 @@ export function InlineCitationBadge({
 }) {
   const [open, setOpen] = useState(false);
   const closeTimerRef = useRef<number | null>(null);
+  const badgeRef = useRef<HTMLSpanElement | null>(null);
 
   useEffect(() => () => {
     if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
   }, []);
+  useEffect(() => {
+    if (!open) return undefined;
+    const row = badgeRef.current?.closest<HTMLElement>('.pq-chat-message-row');
+    if (!row) return undefined;
+    row.setAttribute('data-pq-tooltip-open', 'true');
+    return () => row.removeAttribute('data-pq-tooltip-open');
+  }, [open]);
 
   const handleEnter = () => {
     if (closeTimerRef.current !== null) {
@@ -97,6 +105,7 @@ export function InlineCitationBadge({
 
   return (
     <span
+      ref={badgeRef}
       className="relative inline-block align-baseline"
       onMouseEnter={handleEnter}
       onMouseLeave={handleLeave}

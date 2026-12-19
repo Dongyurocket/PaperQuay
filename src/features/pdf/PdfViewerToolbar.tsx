@@ -17,6 +17,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { Menu, type MenuEntry } from '../../ui/menu';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../ui/paneResizeSession';
 import { cn } from '../../utils/cn';
 import {
   getPdfAnnotationColorValue,
@@ -143,12 +144,32 @@ export function PdfViewerToolbar({
       return undefined;
     }
 
+    let pendingWidth: number | null = null;
+    const applyWidth = (width: number) => {
+      setContainerWidth((current) => (current === width ? current : width));
+    };
     const observer = new ResizeObserver(([entry]) => {
-      setContainerWidth(entry.contentRect.width);
+      const nextWidth = entry.contentRect.width;
+      if (isPaneResizeActive()) {
+        pendingWidth = nextWidth;
+        return;
+      }
+      pendingWidth = null;
+      applyWidth(nextWidth);
     });
+    const finishPaneResize = () => {
+      if (pendingWidth === null || isPaneResizeActive()) return;
+      const nextWidth = pendingWidth;
+      pendingWidth = null;
+      applyWidth(nextWidth);
+    };
     observer.observe(element);
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
 
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+    };
   }, []);
 
   // 颜色弹层渲染到 body（工具行 overflow-hidden 会裁掉内部弹层），这里负责点外部、Esc 和窗口缩放时关闭。

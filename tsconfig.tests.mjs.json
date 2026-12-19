@@ -78,6 +78,8 @@
     "tests/qwenMtCompatibility.test.mjs",
     "tests/ragRetrievalQuality.test.mjs",
     "tests/readerChatInputOverride.test.mjs",
+    "tests/readerChatStreamingRender.test.mjs",
+    "tests/readerPaneResizePerf.test.mjs",
     "tests/readerQaBridge.test.mjs",
     "tests/readerSettingsHydration.test.mjs",
     "tests/rendererDeadModules.test.mjs",

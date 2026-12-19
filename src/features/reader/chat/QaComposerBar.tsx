@@ -53,6 +53,7 @@ import {
   CHAT_COMPOSER_MAX_TEXTAREA_HEIGHT,
   CHAT_COMPOSER_ULTRA_COMPACT_WIDTH,
   filesToChatAttachments,
+  observeComposerWidth,
   REASONING_EFFORT_LABELS,
   type QaScopePaperOption,
   type ReaderChatLocaleText,
@@ -338,27 +339,10 @@ export function QaComposerBar({
     : [];
   useEffect(() => {
     const composerElement = composerRef.current;
-
     if (!composerElement) {
       return undefined;
     }
-
-    setComposerWidth(Math.round(composerElement.getBoundingClientRect().width));
-
-    if (typeof ResizeObserver === 'undefined') {
-      return undefined;
-    }
-
-    const observer = new ResizeObserver((entries) => {
-      const nextWidth = Math.round(entries[0]?.contentRect.width ?? 0);
-      setComposerWidth(nextWidth);
-    });
-
-    observer.observe(composerElement);
-
-    return () => {
-      observer.disconnect();
-    };
+    return observeComposerWidth(composerElement, setComposerWidth);
   }, []);
   useEffect(() => {
     if (!compactComposer) {

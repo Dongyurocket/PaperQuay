@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { Minimize2 } from 'lucide-react';
 import BlockViewer from '../blocks/BlockViewer';
@@ -135,7 +135,7 @@ interface ReaderWorkspaceProps {
   hidePageDecorationsInBlockView: boolean;
   leftPaneWidthRatio: number;
   layoutRef: RefObject<HTMLDivElement>;
-  /** 拖拽调整 PDF / 翻译分栏宽度中：关闭分栏过渡 */
+  /** 旧调用方兼容字段；实际拖动状态由布局根 data-pane-resizing 驱动。 */
   resizingSplit?: boolean;
   onStartResize: (event: ReactPointerEvent<HTMLDivElement>) => void;
   onResetLayout: () => void;
@@ -293,7 +293,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     hidePageDecorationsInBlockView,
     leftPaneWidthRatio,
     layoutRef,
-    resizingSplit = false,
+    resizingSplit: _resizingSplit,
     pdfSource,
     pdfData,
     pdfScrollPosition,
@@ -545,14 +545,17 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   return (
     <div className="relative flex min-h-0 flex-1 overflow-hidden">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <div ref={layoutRef} className="flex min-h-0 flex-1">
+        <div
+          ref={layoutRef}
+          data-reader-layout
+          data-reader-layout-mode={showDualPane ? 'dual' : 'single'}
+          className="reader-workspace-layout flex min-h-0 flex-1"
+          style={{
+            '--reader-left-ratio': `${(leftPaneWidthRatio * 100).toFixed(4)}%`,
+          } as CSSProperties}
+        >
           <section
-            className={`min-h-0 min-w-0 bg-[var(--pq-bg-secondary)] ${
-              resizingSplit ? 'transition-none' : 'transition-all duration-300'
-            }`}
-            style={{
-              width: showDualPane ? `calc(${(leftPaneWidthRatio * 100).toFixed(2)}% - 4px)` : '100%',
-            }}
+            className="reader-left-pane min-h-0 min-w-0 bg-[var(--pq-bg-secondary)]"
           >
             {originalUnavailable ? (
               <div className="flex h-full items-center justify-center p-8 text-center text-sm text-[var(--pq-text-muted)]" role="status">
@@ -617,9 +620,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               </div>
 
               <section
-                className={`min-h-0 min-w-0 flex-1 bg-[var(--pq-bg-secondary)] ${
-                  resizingSplit ? 'transition-none' : 'transition-all duration-300'
-                }`}
+                className="reader-right-pane min-h-0 min-w-0 flex-1 bg-[var(--pq-bg-secondary)]"
               >
                 {pdfCompareMode ? (
                   <TranslatedPdfPane
@@ -682,7 +683,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               </section>
             </>
           ) : (
-            <section className="w-0 overflow-hidden opacity-0 transition-all duration-300" />
+            <section className="w-0 overflow-hidden opacity-0" />
           )}
         </div>
       </div>

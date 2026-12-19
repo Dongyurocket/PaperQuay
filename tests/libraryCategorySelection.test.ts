@@ -38,11 +38,22 @@ const MOCKS: Record<string, string> = {
 export const initializeLiteratureLibrary = () => globalThis.__libraryCatalogTest.initialize();
 export const queryLibraryPapers = (request) => globalThis.__libraryCatalogTest.query(request);
 export const listLibraryCategories = () => globalThis.__libraryCatalogTest.listCategories();
-export const listAllLibraryPapers = async () => [];
+export const listAllLibraryPapers = async () =>
+  globalThis.__libraryCatalogTest.listAllPapers
+    ? globalThis.__libraryCatalogTest.listAllPapers()
+    : [];
 export const listLibraryTags = async () => [];
-export const getLibraryPaperSummary = async () => null;
+export const getLibraryPaperSummary = async (paperId) =>
+  globalThis.__libraryCatalogTest.getSummary
+    ? globalThis.__libraryCatalogTest.getSummary(paperId)
+    : null;
 `,
-  desktop: 'export const localPathsExist = async (paths) => paths.map(() => false);',
+  desktop: `
+export const localPathsExist = async (paths) =>
+  globalThis.__libraryCatalogTest.localPathsExist
+    ? globalThis.__libraryCatalogTest.localPathsExist(paths)
+    : paths.map(() => false);
+`,
   lucide: `
 export const Database = () => null;
 export const Folder = () => null;
@@ -109,6 +120,37 @@ const settings = {
   openAlexMailto: '',
 };
 
+function makePaper(id: string, overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    title: `Paper ${id}`,
+    titleZh: null,
+    year: '2026',
+    publication: 'Journal',
+    doi: null,
+    url: null,
+    abstractText: null,
+    itemType: 'journalArticle',
+    keywords: [],
+    importedAt: 1,
+    updatedAt: 1,
+    lastReadAt: null,
+    readingProgress: 0,
+    isFavorite: false,
+    userNote: null,
+    aiSummary: null,
+    citation: null,
+    source: 'local',
+    sortOrder: 0,
+    authors: [],
+    tags: [],
+    categoryIds: [],
+    attachments: [],
+    ragEnabled: true,
+    ...overrides,
+  };
+}
+
 interface ProbeHarness {
   queries: Array<Record<string, any>>;
   getCatalog: () => LibraryCatalogProbeHandle;
@@ -129,16 +171,42 @@ async function settle(ms: number): Promise<void> {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
 }
 
-async function mountProbe(): Promise<ProbeHarness> {
+async function mountProbe(
+  initialPapers: Array<Record<string, unknown>> = [],
+  options: {
+    localPathsExist?: (paths: string[]) => Promise<boolean[]>;
+    listAllPapers?: () => Promise<Array<Record<string, unknown>>>;
+    query?: (request: Record<string, any>) => Promise<Record<string, any>>;
+    initialFilters?: Record<string, unknown>;
+    waitForReady?: boolean;
+    assertSingleInitialQuery?: boolean;
+  } = {},
+): Promise<ProbeHarness> {
   dom.window.localStorage.clear();
+  if (options.initialFilters) {
+    dom.window.localStorage.setItem(
+      'paperquay-literature-filters-v1',
+      JSON.stringify(options.initialFilters),
+    );
+  }
   const queries: Array<Record<string, any>> = [];
   (globalThis as Record<string, any>).__libraryCatalogTest = {
     initialize: async () => ({ settings, categories: categories() }),
     query: async (request: Record<string, any>) => {
       queries.push(request);
-      return { papers: [], total: 0, offset: request.offset ?? 0, limit: request.limit ?? 0 };
+      if (options.query) {
+        return options.query(request);
+      }
+      return {
+        papers: request.offset ? [] : initialPapers,
+        total: initialPapers.length,
+        offset: request.offset ?? 0,
+        limit: request.limit ?? 0,
+      };
     },
     listCategories: async () => categories(),
+    listAllPapers: options.listAllPapers,
+    localPathsExist: options.localPathsExist,
   };
 
   const container = document.createElement('div');
@@ -151,13 +219,18 @@ async function mountProbe(): Promise<ProbeHarness> {
       onCatalog: (catalog: LibraryCatalogProbeHandle) => { latest = catalog; },
     }));
   });
+  if (options.waitForReady === false) {
+    return { queries, getCatalog: () => latest!, root, container };
+  }
   await waitFor(
     () => Boolean(latest) && !latest!.loading && latest!.selectedCategoryId === 'cat-all',
     'first-screen library load',
   );
   // 首屏只查一次，且 first-screen skip 已被防抖 effect 消费。
   await settle(220);
-  assert.equal(queries.length, 1, '首屏只发一次查询，first-screen skip 不应重复查询');
+  if (options.assertSingleInitialQuery !== false) {
+    assert.equal(queries.length, 1, '首屏只发一次查询，first-screen skip 不应重复查询');
+  }
   assert.equal(queries[0].categoryId, 'cat-all');
 
   return { queries, getCatalog: () => latest!, root, container };
@@ -187,6 +260,655 @@ test('点击当前已选分类不查询，且不会吞掉随后的筛选查询',
     await settle(250);
     assert.equal(probe.queries.length, afterClick + 1, '陈旧 skip 不得吞掉或复制后续查询');
     assert.equal(probe.queries[probe.queries.length - 1].favorite, true, '查询携带新的筛选条件');
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('文库后台摘要、MinerU 与文献更新在窗格拖动结束后合并提交', async () => {
+  const paper = {
+    id: 'paper-resize-events',
+    title: 'Drag-safe title',
+    titleZh: null,
+    year: '2026',
+    publication: 'Journal',
+    doi: null,
+    url: null,
+    abstractText: null,
+    itemType: 'journalArticle',
+    keywords: [],
+    importedAt: 1,
+    updatedAt: 1,
+    lastReadAt: null,
+    readingProgress: 0,
+    isFavorite: false,
+    userNote: null,
+    aiSummary: null,
+    citation: null,
+    source: 'local',
+    sortOrder: 0,
+    authors: [],
+    tags: [],
+    categoryIds: [],
+    attachments: [],
+    ragEnabled: true,
+  };
+  const probe = await mountProbe([paper]);
+  try {
+    assert.equal(probe.getCatalog().selectedPaper?.id, paper.id);
+    await settle(40);
+
+    document.body.classList.add('pq-resizing');
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: { paper: { ...paper, title: 'Updated while resizing' } },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'first summary' },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'latest summary' },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-mineru-status-updated', {
+        detail: { paperId: paper.id, mineruParsed: true },
+      }));
+    });
+
+    assert.equal(probe.getCatalog().selectedPaper?.title, paper.title);
+    assert.equal(probe.getCatalog().selectedPaper?.aiSummary, null);
+    assert.notEqual(probe.getCatalog().paperStatuses[paper.id]?.mineruParsed, true);
+
+    await act(async () => {
+      document.body.classList.remove('pq-resizing');
+      window.dispatchEvent(new Event('pq-resize-end'));
+    });
+
+    const catalog = probe.getCatalog();
+    assert.equal(catalog.selectedPaper?.title, 'Updated while resizing');
+    assert.equal(catalog.selectedPaper?.aiSummary, 'latest summary');
+    assert.equal(catalog.paperStatuses[paper.id]?.mineruParsed, true);
+    assert.equal(catalog.paperStatuses[paper.id]?.checkingMineru, false);
+  } finally {
+    document.body.classList.remove('pq-resizing');
+    await unmountProbe(probe);
+  }
+});
+
+test('拖动期间较晚到达的原生论文快照不会被较早摘要覆盖', async () => {
+  const paper = makePaper('paper-order-race', { aiSummary: 'initial summary' });
+  const probe = await mountProbe([paper]);
+  try {
+    document.body.classList.add('pq-resizing');
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'earlier summary event' },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: {
+          paper: {
+            ...paper,
+            title: 'Later full paper snapshot',
+            aiSummary: 'summary from later snapshot',
+          },
+        },
+      }));
+    });
+    assert.equal(probe.getCatalog().selectedPaper?.title, paper.title);
+    assert.equal(probe.getCatalog().selectedPaper?.aiSummary, 'initial summary');
+
+    await act(async () => {
+      document.body.classList.remove('pq-resizing');
+      window.dispatchEvent(new Event('pq-resize-end'));
+    });
+    assert.equal(probe.getCatalog().selectedPaper?.title, 'Later full paper snapshot');
+    assert.equal(probe.getCatalog().selectedPaper?.aiSummary, 'summary from later snapshot');
+  } finally {
+    document.body.classList.remove('pq-resizing');
+    await unmountProbe(probe);
+  }
+});
+
+test('后台 MinerU 检查不会覆盖拖动期间到达的原生状态', async () => {
+  let resolvePaths!: (value: boolean[]) => void;
+  const pendingPaths = new Promise<boolean[]>((resolve) => {
+    resolvePaths = resolve;
+  });
+  const paper = makePaper('paper-status-race');
+  const probe = await mountProbe([paper], {
+    localPathsExist: () => pendingPaths,
+  });
+  try {
+    document.body.classList.add('pq-resizing');
+    await act(async () => {
+      resolvePaths([false]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-mineru-status-updated', {
+        detail: { paperId: paper.id, mineruParsed: true },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'summary from while dragging' },
+      }));
+    });
+    await act(async () => {
+      document.body.classList.remove('pq-resizing');
+      window.dispatchEvent(new Event('pq-resize-end'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const status = probe.getCatalog().paperStatuses[paper.id];
+    assert.equal(status?.mineruParsed, true, 'stale path scan must not clear native MinerU status');
+    assert.equal(status?.overviewGenerated, true, 'stale path scan must preserve summary state');
+    assert.equal(status?.checkingMineru, false);
+  } finally {
+    document.body.classList.remove('pq-resizing');
+    await unmountProbe(probe);
+  }
+});
+
+test('刷新查询结果会合并查询期间到达的原生论文与摘要更新', async () => {
+  const paper = makePaper('paper-query-race');
+  const probe = await mountProbe([paper]);
+  try {
+    let resolveQuery!: (value: Record<string, unknown>) => void;
+    const pendingQuery = new Promise<Record<string, unknown>>((resolve) => {
+      resolveQuery = resolve;
+    });
+    let deferredRequest: Record<string, unknown> | null = null;
+    (globalThis as Record<string, any>).__libraryCatalogTest.query = async (
+      request: Record<string, unknown>,
+    ) => {
+      deferredRequest = request;
+      probe.queries.push(request);
+      return pendingQuery;
+    };
+
+    let refreshPromise!: Promise<unknown>;
+    await act(async () => {
+      refreshPromise = probe.getCatalog().refreshPapers();
+    });
+    assert.ok(deferredRequest, 'refresh should issue the deferred query');
+    await act(async () => {
+      document.body.classList.add('pq-resizing');
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: { paper: { ...paper, title: 'Fresh native title', aiSummary: 'older summary' } },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'Fresh native summary' },
+      }));
+      resolveQuery({
+        papers: [paper],
+        total: 1,
+        offset: 0,
+        limit: 500,
+        ragStatusAvailable: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      document.body.classList.remove('pq-resizing');
+      window.dispatchEvent(new Event('pq-resize-end'));
+      await refreshPromise;
+    });
+
+    const selected = probe.getCatalog().selectedPaper;
+    assert.equal(selected?.title, 'Fresh native title');
+    assert.equal(selected?.aiSummary, 'Fresh native summary');
+  } finally {
+    document.body.classList.remove('pq-resizing');
+    await unmountProbe(probe);
+  }
+});
+
+test('首屏首查结果会合并查询期间到达的原生论文与摘要更新', async () => {
+  const paper = makePaper('paper-initial-query-race');
+  let resolveInitialQuery!: (value: Record<string, any>) => void;
+  const initialQuery = new Promise<Record<string, any>>((resolve) => {
+    resolveInitialQuery = resolve;
+  });
+  let queryCount = 0;
+  const probe = await mountProbe([], {
+    waitForReady: false,
+    query: () => {
+      queryCount += 1;
+      return queryCount === 1 ? initialQuery : new Promise(() => {});
+    },
+  });
+  try {
+    await waitFor(() => queryCount === 1, 'initial query started');
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: {
+          paper: {
+            ...paper,
+            title: 'Fresh initial native title',
+            aiSummary: 'stale paper snapshot summary',
+          },
+        },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'Fresh initial native summary' },
+      }));
+    });
+    await act(async () => {
+      resolveInitialQuery({
+        papers: [paper],
+        total: 1,
+        offset: 0,
+        limit: 500,
+        ragStatusAvailable: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => Boolean(probe.getCatalog()?.selectedPaper) && !probe.getCatalog().loading,
+      'initial query completed',
+    );
+
+    const selected = probe.getCatalog().selectedPaper;
+    assert.equal(selected?.title, 'Fresh initial native title');
+    assert.equal(selected?.aiSummary, 'Fresh initial native summary');
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('首屏 MinerU 全量补齐会合并快照请求期间到达的原生更新', async () => {
+  const paper = makePaper('paper-initial-mineru-race', {
+    aiSummary: 'initial summary',
+  });
+  let resolveAllPapers!: (papers: Array<Record<string, unknown>>) => void;
+  const allPapers = new Promise<Array<Record<string, unknown>>>((resolve) => {
+    resolveAllPapers = resolve;
+  });
+  let listAllStarted = false;
+  let pathChecks = 0;
+  let queryCount = 0;
+  const probe = await mountProbe([], {
+    initialFilters: {
+      favorite: false,
+      recentlyRead: false,
+      tagIds: [],
+      tagMatchMode: 'any',
+      excludeTagIds: [],
+      tiers: [],
+      yearFrom: null,
+      yearTo: null,
+      itemTypes: [],
+      readStatus: null,
+      hasPdf: false,
+      hasTranslatedPdf: false,
+      missingFile: false,
+      hasSummary: false,
+      mineruParsed: true,
+      source: '',
+      ragMembership: 'all',
+      ragStatus: 'all',
+    },
+    assertSingleInitialQuery: false,
+    query: () => {
+      queryCount += 1;
+      if (queryCount > 1) {
+        return new Promise(() => {});
+      }
+      return Promise.resolve({
+        papers: [paper],
+        total: 1,
+        offset: 0,
+        limit: 500,
+        ragStatusAvailable: null,
+      });
+    },
+    listAllPapers: () => {
+      listAllStarted = true;
+      return allPapers;
+    },
+    localPathsExist: async () => {
+      pathChecks += 1;
+      return [];
+    },
+  });
+  try {
+    await waitFor(
+      () => listAllStarted && pathChecks >= 1,
+      'initial MinerU all-paper request and status scan',
+    );
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: null },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: {
+          paper: {
+            ...paper,
+            title: 'Fresh MinerU snapshot title',
+            aiSummary: null,
+          },
+        },
+      }));
+    });
+    await act(async () => {
+      resolveAllPapers([{
+        ...paper,
+        title: 'Stale MinerU snapshot title',
+        aiSummary: 'stale MinerU snapshot summary',
+      }]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => probe.getCatalog().allPapersSnapshotRef.current[0]?.title ===
+        'Fresh MinerU snapshot title',
+      'merged MinerU full snapshot',
+    );
+    await settle(20);
+
+    const snapshotPaper = probe.getCatalog().allPapersSnapshotRef.current[0];
+    assert.equal(snapshotPaper?.aiSummary, null);
+    assert.equal(
+      probe.getCatalog().paperStatuses[paper.id]?.overviewGenerated,
+      false,
+      'MinerU status scan must use the merged summary state',
+    );
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('全库刷新快照与 MinerU 优先队列都使用合并后的原生更新', async () => {
+  const visiblePaper = makePaper('paper-refresh-all-visible');
+  const hiddenPaper = makePaper('paper-refresh-all-hidden');
+  let pathChecks = 0;
+  const probe = await mountProbe([visiblePaper], {
+    localPathsExist: async () => {
+      pathChecks += 1;
+      return [];
+    },
+  });
+  try {
+    const pathChecksBeforeRefreshAll = pathChecks;
+    let resolveRefreshQuery!: (value: Record<string, any>) => void;
+    let resolveAllPapers!: (papers: Array<Record<string, unknown>>) => void;
+    let refreshQueryStarted = false;
+    let listAllStarted = false;
+    const refreshQuery = new Promise<Record<string, any>>((resolve) => {
+      resolveRefreshQuery = resolve;
+    });
+    const allPapers = new Promise<Array<Record<string, unknown>>>((resolve) => {
+      resolveAllPapers = resolve;
+    });
+    (globalThis as Record<string, any>).__libraryCatalogTest.query = async (
+      request: Record<string, any>,
+    ) => {
+      probe.queries.push(request);
+      refreshQueryStarted = true;
+      return refreshQuery;
+    };
+    (globalThis as Record<string, any>).__libraryCatalogTest.listAllPapers = async () => {
+      listAllStarted = true;
+      return allPapers;
+    };
+
+    await act(async () => {
+      window.dispatchEvent(new Event('paperquay:external-library-write'));
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => refreshQueryStarted && listAllStarted,
+      'refreshAll requests started',
+    );
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: hiddenPaper.id, aiSummary: null },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: {
+          paper: {
+            ...hiddenPaper,
+            title: 'Fresh refreshAll title',
+            aiSummary: null,
+          },
+        },
+      }));
+    });
+    await act(async () => {
+      resolveRefreshQuery({
+        papers: [visiblePaper],
+        total: 1,
+        offset: 0,
+        limit: 500,
+        ragStatusAvailable: null,
+      });
+      resolveAllPapers([
+        visiblePaper,
+        {
+          ...hiddenPaper,
+          title: 'Stale refreshAll title',
+          aiSummary: 'stale refreshAll summary',
+        },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(
+      () => probe.getCatalog().allPapersSnapshotRef.current
+        .find((paper) => paper.id === hiddenPaper.id)?.title === 'Fresh refreshAll title',
+      'merged refreshAll full snapshot',
+    );
+    await waitFor(
+      () => pathChecks > pathChecksBeforeRefreshAll,
+      'prioritized MinerU status scan',
+    );
+    await settle(10);
+
+    const hiddenSnapshot = probe.getCatalog().allPapersSnapshotRef.current
+      .find((paper) => paper.id === hiddenPaper.id);
+    assert.equal(hiddenSnapshot?.aiSummary, null);
+    assert.equal(
+      probe.getCatalog().paperStatuses[hiddenPaper.id]?.overviewGenerated,
+      false,
+      'prioritized queue must derive status from the merged snapshot',
+    );
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('元数据更新后的重查会合并查询期间到达的原生论文与摘要更新', async () => {
+  const paper = makePaper('paper-metadata-query-race');
+  const probe = await mountProbe([paper]);
+  try {
+    await settle(20);
+    let resolveQuery!: (value: Record<string, unknown>) => void;
+    const pendingQuery = new Promise<Record<string, unknown>>((resolve) => {
+      resolveQuery = resolve;
+    });
+    (globalThis as Record<string, any>).__libraryCatalogTest.query = async (
+      request: Record<string, unknown>,
+    ) => {
+      probe.queries.push(request);
+      return pendingQuery;
+    };
+
+    let reloadPromise!: Promise<void>;
+    await act(async () => {
+      reloadPromise = probe.getCatalog().reloadAfterPaperUpdate({
+        ...paper,
+        title: 'Metadata result',
+      });
+    });
+    await act(async () => {
+      document.body.classList.add('pq-resizing');
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: {
+          paper: {
+            ...paper,
+            title: 'Native title during metadata query',
+            aiSummary: 'Native snapshot summary',
+          },
+        },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'Latest native summary' },
+      }));
+      resolveQuery({
+        papers: [{ ...paper, title: 'Metadata result' }],
+        total: 1,
+        offset: 0,
+        limit: 500,
+        ragStatusAvailable: null,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      document.body.classList.remove('pq-resizing');
+      window.dispatchEvent(new Event('pq-resize-end'));
+      await reloadPromise;
+    });
+
+    const selected = probe.getCatalog().selectedPaper;
+    assert.equal(selected?.title, 'Native title during metadata query');
+    assert.equal(selected?.aiSummary, 'Latest native summary');
+  } finally {
+    document.body.classList.remove('pq-resizing');
+    await unmountProbe(probe);
+  }
+});
+
+test('较早发出的阅读摘要请求不会覆盖较新的阅读事件', async () => {
+  const paper = makePaper('paper-reading-race');
+  const probe = await mountProbe([paper]);
+  try {
+    let resolveFirst!: (value: Record<string, unknown>) => void;
+    let resolveSecond!: (value: Record<string, unknown>) => void;
+    const first = new Promise<Record<string, unknown>>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const second = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSecond = resolve;
+    });
+    let requestCount = 0;
+    (globalThis as Record<string, any>).__libraryCatalogTest.getSummary = () => {
+      requestCount += 1;
+      return requestCount === 1 ? first : second;
+    };
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', {
+        detail: { paperId: paper.id, readingProgress: 0.25, lastReadAt: 100 },
+      }));
+      window.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', {
+        detail: { paperId: paper.id, readingProgress: 0.8, lastReadAt: 200 },
+      }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveSecond({ id: paper.id, readingProgress: 0.8, lastReadAt: 200 });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(probe.getCatalog().selectedPaper?.readingProgress, 0.8);
+
+    await act(async () => {
+      resolveFirst({ id: paper.id, readingProgress: 0.25, lastReadAt: 100 });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(probe.getCatalog().selectedPaper?.readingProgress, 0.8);
+    assert.equal(probe.getCatalog().selectedPaper?.lastReadAt, 200);
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('较早发出的阅读摘要响应不会覆盖期间到达的原生摘要事件', async () => {
+  const paper = makePaper('paper-reading-native-race', { aiSummary: 'initial summary' });
+  const probe = await mountProbe([paper]);
+  try {
+    let resolveSummary!: (value: Record<string, unknown>) => void;
+    const pendingSummary = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSummary = resolve;
+    });
+    (globalThis as Record<string, any>).__libraryCatalogTest.getSummary = () =>
+      pendingSummary;
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', {
+        detail: { paperId: paper.id, readingProgress: 0.6, lastReadAt: 200 },
+      }));
+      await Promise.resolve();
+      window.dispatchEvent(new CustomEvent('paperquay:native-summary-updated', {
+        detail: { paperId: paper.id, aiSummary: 'native summary wins' },
+      }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveSummary({
+        id: paper.id,
+        aiSummary: 'stale reading summary',
+        readingProgress: 0.6,
+        lastReadAt: 200,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.equal(probe.getCatalog().selectedPaper?.aiSummary, 'native summary wins');
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('较早发出的阅读摘要响应不会覆盖期间到达的原生论文更新', async () => {
+  const paper = makePaper('paper-reading-native-paper-race', { aiSummary: 'initial summary' });
+  const probe = await mountProbe([paper]);
+  try {
+    let resolveSummary!: (value: Record<string, unknown>) => void;
+    const pendingSummary = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSummary = resolve;
+    });
+    (globalThis as Record<string, any>).__libraryCatalogTest.getSummary = () =>
+      pendingSummary;
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', {
+        detail: { paperId: paper.id, readingProgress: 0.6, lastReadAt: 200 },
+      }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', {
+        detail: {
+          paper: {
+            ...paper,
+            title: 'native paper title wins',
+            aiSummary: 'native paper summary wins',
+          },
+        },
+      }));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveSummary({
+        id: paper.id,
+        title: 'stale reading summary title',
+        aiSummary: 'stale reading summary',
+        readingProgress: 0.6,
+        lastReadAt: 200,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const selected = probe.getCatalog().selectedPaper;
+    assert.equal(selected?.title, 'native paper title wins');
+    assert.equal(selected?.aiSummary, 'native paper summary wins');
   } finally {
     await unmountProbe(probe);
   }

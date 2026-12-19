@@ -113,6 +113,8 @@ const REQUIRED_TESTS_MJS = [
   'tests/qaRetrievalToolbox.test.mjs',
   'tests/ragRetrievalQuality.test.mjs',
   'tests/readerChatInputOverride.test.mjs',
+  'tests/readerChatStreamingRender.test.mjs',
+  'tests/readerPaneResizePerf.test.mjs',
   'tests/readerSettingsHydration.test.mjs',
   'tests/rendererDeadModules.test.mjs',
   'tests/secretStorage.test.mjs',

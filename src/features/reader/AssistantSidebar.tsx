@@ -158,8 +158,6 @@ export interface AssistantSidebarCoreProps extends ReaderResearchModeControls {
 
 export interface AssistantSidebarChromeProps {
   panelWidth?: number;
-  /** 拖拽调整宽度中：关闭宽度过渡，避免宽度滞后于鼠标 */
-  resizing?: boolean;
   chatLayoutMode?: 'compact' | 'workspace';
   /** 文档问答是否已脱离为独立浮窗（为 true 时右侧栏保留摘录/翻译/信息面板不卸载） */
   chatDetached?: boolean;
@@ -173,7 +171,6 @@ function AssistantSidebar({
   activePanel,
   onActivePanelChange,
   panelWidth = 408,
-  resizing = false,
   documentTitle,
   documentMeta,
   documentSource,
@@ -281,6 +278,9 @@ function AssistantSidebar({
 }: AssistantSidebarProps) {
   const l = useLocaleText();
   const effectivePanel = resolveSidebarEffectivePanel(activePanel, chatDetached);
+  const paneWidth = effectivePanel
+    ? `var(--assistant-committed-width, ${panelWidth}px)`
+    : 0;
 
   // 摘录面板首次打开后常驻挂载：切回问答/翻译时不卸载编辑器，避免草稿与锚点插入丢失。
   const [notesPanelMounted, setNotesPanelMounted] = useState(effectivePanel === 'notes');
@@ -330,14 +330,19 @@ function AssistantSidebar({
   return (
     <div className="pq-reader-assistant paperquay-assistant flex h-full min-h-0 overflow-hidden">
       <div
+        data-assistant-pane-size
         className={cn(
           'pq-reader-pane overflow-hidden border-l',
-          resizing ? 'transition-none' : 'transition-[width] duration-300 ease-in-out',
           !effectivePanel && 'border-transparent',
         )}
-        style={{ width: effectivePanel ? panelWidth : 0 }}
+        style={{ width: paneWidth }}
       >
-        <div className="flex h-full flex-col" style={{ width: panelWidth, minWidth: panelWidth }}>
+        <div
+          data-assistant-pane-size
+          data-assistant-content-size
+          className="flex h-full flex-col"
+          style={{ width: paneWidth, minWidth: paneWidth }}
+        >
           <div className="min-h-0 flex-1">
             {effectivePanel === 'chat' ? (
               <ChatWorkspacePanel

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import type { Components } from 'react-markdown';
 import {
   Camera,
   Check,
@@ -165,6 +166,41 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   const qaContextBadgeTone = assistantMessage
     ? getQaContextBadgeTone(qaContext)
     : 'neutral';
+  const answerMarkdownComponents = useMemo<Components>(() => ({
+    pre: ({ children }) => <CopyableCodeBlock l={l}>{children}</CopyableCodeBlock>,
+    a: ({ href, children, ...props }) => {
+      const citation =
+        href && onCitationClick
+          ? findCitationByHref(href, citations)
+          : null;
+
+      if (citation && onCitationClick) {
+        return (
+          <InlineCitationBadge
+            citation={citation}
+            label={children}
+            l={l}
+            onClick={onCitationClick}
+            onOpenInNewTab={onCitationOpenInNewTab}
+            onContext={onCitationContext}
+          />
+        );
+      }
+
+      if (href && citations && findCitationByHref(href, citations)) {
+        return <span className="text-[var(--pq-text-faint)]">[{children}]</span>;
+      }
+
+      return (
+        <a href={href} target="_blank" rel="noreferrer" {...props}>
+          {children}
+        </a>
+      );
+    },
+  }), [citations, l, onCitationClick, onCitationOpenInNewTab, onCitationContext]);
+  const handleAnswerHeightChange = useCallback(() => {
+    onStreamingContentChange?.();
+  }, [onStreamingContentChange]);
   const rawMessageContent = parsed.raw;
   const isThinkingActive = Boolean(isStreaming && effectiveThinking && !rawMessageContent);
 
@@ -185,9 +221,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   return (
     <div
       className={cn(
-        'pq-msg-in group flex flex-col',
+        'pq-chat-message-row pq-msg-in group flex flex-col',
         assistantMessage ? 'items-stretch' : 'items-end',
       )}
+      data-chat-streaming={isStreaming ? 'true' : undefined}
     >
       {assistantMessage ? (
         <div className="w-full min-w-0">
@@ -254,6 +291,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 content={rawMessageContent}
                 citations={citations}
                 onCitationClick={onCitationClick}
+                streaming={isStreaming}
+                onHeightChange={handleAnswerHeightChange}
               />
             ) : (
               <div className="text-[15px] leading-7 text-[var(--pq-text-faint)]">
@@ -267,38 +306,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 (assistantMessage && loading && !effectiveThinking ? l('正在思考...', 'Thinking...') : '')
               }
               cacheNormalization={!isStreaming}
-              components={{
-                pre: ({ children }) => <CopyableCodeBlock l={l}>{children}</CopyableCodeBlock>,
-                a: ({ href, children, ...props }) => {
-                  const citation =
-                    href && onCitationClick
-                      ? findCitationByHref(href, citations)
-                      : null;
-
-                  if (citation && onCitationClick) {
-                    return (
-                      <InlineCitationBadge
-                        citation={citation}
-                        label={children}
-                        l={l}
-                        onClick={onCitationClick}
-                        onOpenInNewTab={onCitationOpenInNewTab}
-                        onContext={onCitationContext}
-                      />
-                    );
-                  }
-
-                  if (href && citations && findCitationByHref(href, citations)) {
-                    return <span className="text-[var(--pq-text-faint)]">[{children}]</span>;
-                  }
-
-                  return (
-                    <a href={href} target="_blank" rel="noreferrer" {...props}>
-                      {children}
-                    </a>
-                  );
-                },
-              }}
+              streaming={isStreaming}
+              components={answerMarkdownComponents}
               className={cn(
                 'text-[15px] leading-7',
                 !rawMessageContent && loading && 'text-[var(--pq-text-faint)]',

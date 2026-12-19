@@ -35,8 +35,10 @@ import TranslatedPdfLanguageDialog from './TranslatedPdfLanguageDialog';
 import { Dialog } from '../../../ui/dialog';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import { toast } from '../../../ui/toast';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 
 interface LiteraturePaperDetailsProps {
+  active?: boolean;
   selectedPaper: LiteraturePaper | null;
   titleDisplayMode: PaperTitleDisplayMode;
   saving: boolean;
@@ -185,6 +187,7 @@ function InlineEditor({
 }
 
 export default function LiteraturePaperDetails({
+  active = true,
   selectedPaper,
   titleDisplayMode,
   saving,
@@ -242,6 +245,7 @@ export default function LiteraturePaperDetails({
   const [inlineError, setInlineError] = useState('');
   const [sections, setSections] = useState<PaperDetailsSectionState>(loadPaperDetailsSections);
   const [readingHeatmap, setReadingHeatmap] = useState<PdfReadingHeatmap | null>(() => selectedPaper ? getLatestHeatmap(selectedPaper.id) : null);
+  const pendingHeatmapRefreshRef = useRef(false);
   const paperRef = useRef(paper);
   const draftRef = useRef(draft);
   const editingRef = useRef(editing);
@@ -288,14 +292,45 @@ export default function LiteraturePaperDetails({
   const currentPaperKeywords = paper?.keywords;
 
   useEffect(() => {
-    const handleHeatmap = () => { if (currentPaperId) setReadingHeatmap(getLatestHeatmap(currentPaperId)); };
+    const refreshHeatmap = () => {
+      if (currentPaperId) setReadingHeatmap(getLatestHeatmap(currentPaperId));
+    };
+    const handleHeatmap = () => {
+      if (!active || isPaneResizeActive()) {
+        pendingHeatmapRefreshRef.current = true;
+        return;
+      }
+      refreshHeatmap();
+    };
+    const finishPaneResize = () => {
+      if (!pendingHeatmapRefreshRef.current || !active || isPaneResizeActive()) return;
+      pendingHeatmapRefreshRef.current = false;
+      refreshHeatmap();
+    };
     window.addEventListener(PAPER_READING_HEATMAP_UPDATED_EVENT, handleHeatmap);
-    return () => window.removeEventListener(PAPER_READING_HEATMAP_UPDATED_EVENT, handleHeatmap);
-  }, [currentPaperId]);
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
+    return () => {
+      window.removeEventListener(PAPER_READING_HEATMAP_UPDATED_EVENT, handleHeatmap);
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+    };
+  }, [active, currentPaperId]);
+
+  useEffect(() => {
+    if (!active || !pendingHeatmapRefreshRef.current || isPaneResizeActive()) return;
+    pendingHeatmapRefreshRef.current = false;
+    if (currentPaperId) setReadingHeatmap(getLatestHeatmap(currentPaperId));
+  }, [active, currentPaperId]);
 
   const toggleSection = (key: PaperDetailsSectionKey) => setSections((current) => ({ ...current, [key]: !current[key] }));
   const translatedPdf = paper ? paperTranslatedPdfAttachment(paper, storageDir) : null;
-  const fileLocationEntries = usePaperFileLocationMenu({ paper, storageDir, mineruCacheDir, autoLoadSiblingJson, l });
+  const fileLocationEntries = usePaperFileLocationMenu({
+    active,
+    paper,
+    storageDir,
+    mineruCacheDir,
+    autoLoadSiblingJson,
+    l,
+  });
   const overviewSections = useMemo(
     () => (currentPaperId ? parsePaperOverviewForDisplay(currentPaperAiSummary, l, currentPaperKeywords ?? []) : []),
     [currentPaperAiSummary, currentPaperId, currentPaperKeywords, l],

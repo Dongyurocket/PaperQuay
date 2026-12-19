@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 
 import {
   DEFAULT_ASSISTANT_PANEL_WIDTH,
@@ -11,6 +13,9 @@ import {
   ASSISTANT_PANEL_WIDTH_STORAGE_KEY,
   MAX_ASSISTANT_PANEL_WIDTH,
   MIN_ASSISTANT_PANEL_WIDTH,
+  clampAssistantPanelWidthToMainWidth,
+  getAssistantPanelMaxWidth,
+  syncAssistantPanelWidthToHost,
 } from '../src/features/reader/readerWorkspaceShared.ts';
 
 function createStorage(initial: Record<string, string> = {}) {
@@ -62,6 +67,56 @@ test('reader assistant panel width clamps to the original boundaries', () => {
   assert.equal(useReaderLayoutStore.getState().assistantPanelWidth, MIN_ASSISTANT_PANEL_WIDTH);
   useReaderLayoutStore.getState().setAssistantPanelWidth(MAX_ASSISTANT_PANEL_WIDTH + 100);
   assert.equal(useReaderLayoutStore.getState().assistantPanelWidth, MAX_ASSISTANT_PANEL_WIDTH);
+});
+
+test('assistant panel host maximum follows main width and hard bounds', () => {
+  assert.equal(getAssistantPanelMaxWidth(1000), 880);
+  assert.equal(getAssistantPanelMaxWidth(360), 280);
+  assert.equal(getAssistantPanelMaxWidth(20_000), MAX_ASSISTANT_PANEL_WIDTH);
+  assert.equal(getAssistantPanelMaxWidth(Number.NaN), MAX_ASSISTANT_PANEL_WIDTH);
+});
+
+test('assistant panel width re-clamps against the current main width', () => {
+  assert.equal(clampAssistantPanelWidthToMainWidth(760, 900), 760);
+  assert.equal(clampAssistantPanelWidthToMainWidth(760, 700), 580);
+  assert.equal(clampAssistantPanelWidthToMainWidth(900, 1000.5), 880);
+  assert.equal(clampAssistantPanelWidthToMainWidth(100, 700), MIN_ASSISTANT_PANEL_WIDTH);
+});
+
+test('assistant panel resize sync clamps once and defers during an active drag', () => {
+  let width = 760;
+  let persistedWrites = 0;
+  const sync = (hostWidth: number, resizing = false) =>
+    syncAssistantPanelWidthToHost({
+      currentWidth: width,
+      hostWidth,
+      resizing,
+      onClamp: (nextWidth) => {
+        width = nextWidth;
+        persistedWrites += 1;
+      },
+    });
+
+  assert.equal(sync(900), 760);
+  assert.equal(persistedWrites, 0);
+  assert.equal(sync(700), 580);
+  assert.equal(persistedWrites, 1);
+  assert.equal(sync(700), 580);
+  assert.equal(persistedWrites, 1);
+  assert.equal(sync(360, true), 580);
+  assert.equal(persistedWrites, 1, 'active drag must defer host re-clamping until release');
+});
+
+test('reader assistant sidebar wiring re-clamps window resize and release against current host width', () => {
+  const source = readFileSync(path.resolve('src/features/reader/Reader.tsx'), 'utf8');
+
+  assert.doesNotMatch(source, /boundedMaxWidth/);
+  assert.match(source, /syncAssistantPanelWidthToHost\(\{/);
+  assert.match(source, /window\.addEventListener\('resize', syncToHostWidth\)/);
+  assert.match(source, /window\.addEventListener\(RESIZE_END_EVENT, syncToHostWidth\)/);
+  assert.match(source, /resolve: \(moveEvent\) =>[\s\S]{0,240}latestMainWidthRef\.current/);
+  assert.match(source, /commit: \(nextWidth\) =>[\s\S]{0,300}refreshCurrentMainWidth\(\)/);
+  assert.match(source, /cancel: \(\) =>[\s\S]{0,300}refreshCurrentMainWidth\(\)/);
 });
 
 test('reader assistant panel width reads and writes the original storage key', () => {

@@ -32,6 +32,7 @@ import { DEFAULT_LIBRARY_FILTERS, type LibraryFilterState } from '../libraryFilt
 import type { LibraryTagCount } from '../../../types/library';
 import LiteratureToolbar from './LiteratureToolbar';
 import LiteraturePaperRow from './LiteraturePaperRow';
+import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 
 export interface LiteraturePaperListStatus {
   mineruParsed: boolean;
@@ -128,6 +129,7 @@ function findCategoryDropTarget(clientX: number, clientY: number): string | null
 }
 
 interface LiteraturePaperListProps {
+  active?: boolean;
   loading: boolean;
   working: boolean;
   refreshing?: boolean;
@@ -195,6 +197,7 @@ interface LiteraturePaperListProps {
 }
 
 export default function LiteraturePaperList({
+  active = true,
   loading,
   working,
   refreshing = false,
@@ -330,6 +333,7 @@ export default function LiteraturePaperList({
   const scrollFrameRef = useRef<number | null>(null);
   const focusFrameRef = useRef<number | null>(null);
   const pendingScrollTopRef = useRef(0);
+  const pendingHeatmapRefreshRef = useRef(false);
   const virtualize = papers.length > PAPER_LIST_VIRTUALIZE_AFTER;
 
   const handleRowMeasure = useCallback((paperId: string, element: HTMLDivElement) => {
@@ -534,15 +538,32 @@ export default function LiteraturePaperList({
     }
 
     const handleHeatmapUpdated = () => {
+      if (!active || isPaneResizeActive()) {
+        pendingHeatmapRefreshRef.current = true;
+        return;
+      }
+      setHeatmapRevision((current) => current + 1);
+    };
+    const finishPaneResize = () => {
+      if (!pendingHeatmapRefreshRef.current || !active || isPaneResizeActive()) return;
+      pendingHeatmapRefreshRef.current = false;
       setHeatmapRevision((current) => current + 1);
     };
 
     window.addEventListener(PAPER_READING_HEATMAP_UPDATED_EVENT, handleHeatmapUpdated);
+    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
 
     return () => {
       window.removeEventListener(PAPER_READING_HEATMAP_UPDATED_EVENT, handleHeatmapUpdated);
+      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
     };
-  }, [showReadingHeatmap]);
+  }, [active, showReadingHeatmap]);
+
+  useEffect(() => {
+    if (!active || !pendingHeatmapRefreshRef.current || isPaneResizeActive()) return;
+    pendingHeatmapRefreshRef.current = false;
+    setHeatmapRevision((current) => current + 1);
+  }, [active]);
 
   const updateDraggingPaperId = useCallback((paperId: string | null) => {
     draggingPaperIdRef.current = paperId;

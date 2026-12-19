@@ -13,6 +13,7 @@ import { cn } from '../../utils/cn';
 import { normalizeMarkdownMath, remarkFixGluedLatex, remarkSuperscriptPlugin } from '../../utils/markdown';
 import { createRehypeKatexOptions, remarkPreprocessKatex } from '../../utils/katexConfig';
 import { readerMarkdownNormalizationCache } from './readerAssistantSidebarProps';
+import { splitStreamingMarkdownBlocks } from './chat/streamingMarkdownSplit';
 import { buildExcerptPreview } from './selectionGuards';
 import { handleMathAwareCopy } from '../blocks/blockSelectionSerializer';
 import { getSummarySectionLabel, parseSummarySections, resolveSummaryPanelState, type SummarySectionKey } from './overview/summarySections';
@@ -164,20 +165,23 @@ function MarkdownFallback({
   );
 }
 
-const MarkdownPreview = memo(function MarkdownPreview({
+interface MarkdownContentProps {
+  content: string;
+  className?: string;
+  normalizeMath?: boolean;
+  components?: Components;
+  cacheNormalization?: boolean;
+  attachCopyHandler?: boolean;
+}
+
+const MarkdownContent = memo(function MarkdownContent({
   content,
   className,
   normalizeMath = true,
   components,
   cacheNormalization = true,
-}: {
-  content: string;
-  className?: string;
-  normalizeMath?: boolean;
-  components?: Components;
-  /** Completed messages reuse the LRU; the actively streaming prefix must not pollute it. */
-  cacheNormalization?: boolean;
-}) {
+  attachCopyHandler = true,
+}: MarkdownContentProps) {
   const l = useLocaleText();
   const normalized = useMemo(() => {
     const cached = normalizeMath && cacheNormalization
@@ -214,7 +218,7 @@ const MarkdownPreview = memo(function MarkdownPreview({
   const fallback = <MarkdownFallback content={content} />;
 
   return (
-    <div onCopy={handleMathAwareCopy}>
+    <div onCopy={attachCopyHandler ? handleMathAwareCopy : undefined}>
     <MarkdownRenderBoundary resetKey={normalized.content} fallback={fallback}>
       <ReactMarkdown
         className={cn(
@@ -258,6 +262,67 @@ const MarkdownPreview = memo(function MarkdownPreview({
         {normalized.content}
       </ReactMarkdown>
     </MarkdownRenderBoundary>
+    </div>
+  );
+});
+
+const MarkdownPreview = memo(function MarkdownPreview({
+  content,
+  className,
+  normalizeMath = true,
+  components,
+  cacheNormalization = true,
+  streaming = false,
+}: MarkdownContentProps & {
+  /** Completed messages reuse the LRU; the actively streaming prefix must not pollute it. */
+  streaming?: boolean;
+}) {
+  const segments = useMemo(
+    () => (streaming ? splitStreamingMarkdownBlocks(content) : null),
+    [content, streaming],
+  );
+
+  if (!segments) {
+    return (
+      <MarkdownContent
+        content={content}
+        className={className}
+        normalizeMath={normalizeMath}
+        components={components}
+        cacheNormalization={cacheNormalization}
+      />
+    );
+  }
+
+  return (
+    <div
+      className="space-y-3"
+      data-streaming-markdown="true"
+      data-stable-block-count={segments.stable.length}
+      onCopy={handleMathAwareCopy}
+    >
+      {segments.stable.map((segment, index) => (
+        <MarkdownContent
+          key={`stable-${index}`}
+          content={segment}
+          className={className}
+          normalizeMath={normalizeMath}
+          components={components}
+          cacheNormalization={cacheNormalization}
+          attachCopyHandler={false}
+        />
+      ))}
+      {segments.tail ? (
+        <MarkdownContent
+          key="streaming-tail"
+          content={segments.tail}
+          className={className}
+          normalizeMath={normalizeMath}
+          components={components}
+          cacheNormalization={false}
+          attachCopyHandler={false}
+        />
+      ) : null}
     </div>
   );
 });

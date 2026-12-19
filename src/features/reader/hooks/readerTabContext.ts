@@ -60,7 +60,7 @@ import {
   pickLocaleText,
   resolveModelPreset,
 } from '../readerShared';
-import { usePointerDragResize } from '../usePointerDragResize';
+import { usePaneResizeSession } from '../../../ui/paneResizeSession';
 import { useReaderLayoutStore } from '../../../stores/useReaderLayoutStore';
 import {
   getReaderQaAbortControllers,
@@ -285,8 +285,9 @@ export function useReaderTabState(props: DocumentReaderTabProps) {
   const [blockScrollSignal, setBlockScrollSignal] = useState(0);
   const [leftPaneWidthRatio, setLeftPaneWidthRatio] = useState(loadPaneRatio);
   const latestPaneWidthRatioRef = useRef(leftPaneWidthRatio);
-  const [isDraggingSplitter, setIsDraggingSplitter] = useState(false);
-  const startSplitResize = usePointerDragResize();
+  const isDraggingSplitter = false;
+  const setIsDraggingSplitter = useCallback((_value: boolean) => undefined, []);
+  const startSplitResize = usePaneResizeSession();
   const [workspaceStage, setWorkspaceStage] = useState<WorkspaceStage>('reading');
   const [readingViewMode, setReadingViewMode] = useState<ReaderViewMode>('dual-pane');
   const [loading, setLoading] = useState(false);

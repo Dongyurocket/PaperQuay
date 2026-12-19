@@ -19,7 +19,8 @@ const sameDeps = (before?: unknown[], after?: unknown[]) =>
 
 class Host {
   nodeType = 1;
-  style = { position: '', scrollBehavior: '' };
+  style: Record<string, string> = { position: '', scrollBehavior: '' };
+  dataset: Record<string, string> = {};
   offsetTop = 0;
   pages = new Map<number, Host>();
   overlay: Host | null = null;
@@ -296,6 +297,7 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
     PDFViewer: class {
       pagesCount = 0;
       scaleValue = 'page-width';
+      updateCalls = 0;
       get currentScaleValue() { return this.scaleValue; }
       set currentScaleValue(value: string) { this.scaleValue = value; this.fitWidths.push(this.options.container.clientWidth); }
       fitWidths: number[] = [];
@@ -303,13 +305,28 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
       constructor(options: any) { this.options = options; viewers.push(this); }
       setDocument(document: any) { this.pagesCount = document?.numPages ?? 0; if (document) attached.push(document.numPages); }
       scrollPageIntoView({ pageNumber }: { pageNumber: number }) { navigation.push(pageNumber); }
-      cleanup() {} update() {}
+      cleanup() {} update() { this.updateCalls += 1; }
     },
   };
   const storage = { getItem: () => null, setItem() {} };
   let sequence = 0;
   const frames = new Map<number, () => void>();
-  const window = { localStorage: storage, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+  const listeners = new Map<string, Set<(event: any) => void>>();
+  const window = {
+    localStorage: storage,
+    addEventListener(type: string, callback: (event: any) => void) {
+      const current = listeners.get(type) ?? new Set();
+      current.add(callback);
+      listeners.set(type, current);
+    },
+    removeEventListener(type: string, callback: (event: any) => void) {
+      listeners.get(type)?.delete(callback);
+    },
+    dispatchEvent(event: { type: string }) {
+      for (const callback of [...(listeners.get(event.type) ?? [])]) callback(event);
+      return true;
+    },
+    getSelection: () => null,
     requestAnimationFrame(callback: () => void) { const id = ++sequence; frames.set(id, callback); return id; },
     cancelAnimationFrame(id: number) { frames.delete(id); }, setTimeout: () => ++sequence, clearTimeout() {} };
   const runFrames = () => {
@@ -320,7 +337,21 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
     }
     assert.fail('The viewer did not settle after 20 animation frames');
   };
-  const document = { addEventListener() {}, removeEventListener() {}, elementsFromPoint: () => [] };
+  const bodyClasses = new Set<string>();
+  const body = {
+    style: { userSelect: '', cursor: '' },
+    classList: {
+      add(value: string) { bodyClasses.add(value); },
+      remove(value: string) { bodyClasses.delete(value); },
+      contains(value: string) { return bodyClasses.has(value); },
+    },
+  };
+  const document = {
+    body,
+    addEventListener() {},
+    removeEventListener() {},
+    elementsFromPoint: () => [],
+  };
   class Observer {
     targets = new Set<Host>();
     callback: () => void;
@@ -342,7 +373,19 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
   lifecycle.flush();
   await lifecycle.settle();
   assert.equal(tasks.length, 1, 'The real load effect should create a PDF.js loading task');
-  return { lifecycle, tasks, attached, navigation, runFrames, buses, viewers, observers };
+  return {
+    body,
+    document,
+    lifecycle,
+    tasks,
+    attached,
+    navigation,
+    runFrames,
+    buses,
+    viewers,
+    observers,
+    window,
+  };
 }
 
 test('fit presets follow container resize while numeric zoom and loading tasks remain stable', async (t) => {
@@ -369,6 +412,204 @@ test('fit presets follow container resize while numeric zoom and loading tasks r
   assert.equal(viewer.fitWidths.at(-1), 700, 'reactivation recomputes the current fit preset');
   assert.equal(tasks.length, 1);
   assert.equal(lifecycle.pageCount, 47);
+});
+
+test('pane resize previews fit without PDF.js updates and commits once on release', async (t) => {
+  const harness = await createViewer(() => {});
+  const { lifecycle, tasks, buses, viewers, observers, runFrames } = harness;
+  t.after(() => lifecycle.unmount());
+  materializePages(lifecycle, 47);
+  tasks[0].resolve(pdfDocument(47));
+  await lifecycle.settle();
+  buses[0].dispatch('pagesinit', {});
+  await lifecycle.settle();
+  runFrames();
+
+  const pdfViewer = viewers[0];
+  const container = pdfViewer.options.container;
+  const resize = observers.find((observer) => observer.targets.has(container));
+  assert.ok(resize);
+  let viewerElement: Host | null = null;
+  visit(lifecycle.tree, (element) => {
+    if (element.props?.className === 'pdfViewer') viewerElement = element.ref?.current ?? null;
+  });
+  assert.ok(viewerElement, 'the PDF.js surface must be mounted');
+
+  const fitBefore = pdfViewer.fitWidths.length;
+  const updatesBefore = pdfViewer.updateCalls;
+  harness.body.classList.add('pq-resizing');
+  container.clientWidth = 400;
+  resize.callback();
+  assert.equal(pdfViewer.fitWidths.length, fitBefore, 'drag preview must not reapply PDF.js fit');
+  assert.equal(pdfViewer.updateCalls, updatesBefore, 'drag preview must not call PDF.js update');
+  assert.equal(viewerElement.dataset.pdfResizePreview, 'fit');
+  assert.equal(viewerElement.style.transform, 'scale(0.6667)');
+
+  container.clientWidth = 300;
+  resize.callback();
+  assert.equal(pdfViewer.fitWidths.length, fitBefore);
+  assert.equal(pdfViewer.updateCalls, updatesBefore);
+  assert.equal(viewerElement.style.transform, 'scale(0.5000)');
+
+  harness.body.classList.remove('pq-resizing');
+  harness.window.dispatchEvent({ type: 'pq-resize-end' });
+  runFrames();
+  assert.deepEqual(pdfViewer.fitWidths.slice(fitBefore), [300], 'release applies fit once at the final width');
+  assert.equal(pdfViewer.updateCalls, updatesBefore + 1, 'release calls PDF.js update exactly once');
+  assert.equal(viewerElement.style.transform, '');
+  assert.equal(viewerElement.dataset.pdfResizePreview, undefined);
+
+  pdfViewer.currentScaleValue = '1.25';
+  const numericFitBefore = pdfViewer.fitWidths.length;
+  const numericUpdatesBefore = pdfViewer.updateCalls;
+  harness.body.classList.add('pq-resizing');
+  container.clientWidth = 450;
+  resize.callback();
+  assert.equal(pdfViewer.fitWidths.length, numericFitBefore, 'numeric zoom survives resizing');
+  assert.equal(pdfViewer.updateCalls, numericUpdatesBefore);
+  assert.equal(viewerElement.style.transform, '', 'numeric zoom uses clipping rather than scaling preview');
+  assert.equal(viewerElement.dataset.pdfResizePreview, 'frozen');
+
+  harness.body.classList.remove('pq-resizing');
+  harness.window.dispatchEvent({ type: 'pq-resize-end' });
+  runFrames();
+  assert.equal(pdfViewer.fitWidths.length, numericFitBefore);
+  assert.equal(pdfViewer.updateCalls, numericUpdatesBefore + 1);
+  assert.equal(viewerElement.style.transform, '');
+  assert.equal(viewerElement.dataset.pdfResizePreview, undefined);
+});
+
+test('pagesinit during pane resize waits for release and applies PDF.js fit once', async (t) => {
+  const harness = await createViewer(() => {});
+  const { lifecycle, tasks, buses, viewers, runFrames } = harness;
+  t.after(() => lifecycle.unmount());
+  materializePages(lifecycle, 47);
+  tasks[0].resolve(pdfDocument(47));
+  await lifecycle.settle();
+  runFrames();
+
+  const pdfViewer = viewers[0];
+  const updatesBefore = pdfViewer.updateCalls;
+  const fitsBefore = pdfViewer.fitWidths.length;
+  harness.body.classList.add('pq-resizing');
+  buses[0].dispatch('pagesinit', {});
+  await lifecycle.settle();
+  runFrames();
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore, 'pagesinit fit waits for drag release');
+  assert.equal(pdfViewer.updateCalls, updatesBefore, 'pagesinit update waits for drag release');
+
+  harness.body.classList.remove('pq-resizing');
+  harness.window.dispatchEvent({ type: 'pq-resize-end' });
+  await lifecycle.settle();
+  runFrames();
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore + 1, 'release applies pagesinit fit once');
+  assert.equal(pdfViewer.updateCalls, updatesBefore + 1, 'release applies pagesinit update once');
+  assert.equal(pdfViewer.scaleValue, 'page-width');
+});
+
+test('toolbar zoom presets requested during pane resize apply once after release', async (t) => {
+  const harness = await createViewer(() => {});
+  const { lifecycle, tasks, buses, viewers, runFrames } = harness;
+  t.after(() => lifecycle.unmount());
+  materializePages(lifecycle, 47);
+  tasks[0].resolve(pdfDocument(47));
+  await lifecycle.settle();
+  buses[0].dispatch('pagesinit', {});
+  await lifecycle.settle();
+  runFrames();
+
+  const pdfViewer = viewers[0];
+  const fitsBefore = pdfViewer.fitWidths.length;
+  const updatesBefore = pdfViewer.updateCalls;
+  const toolbar = childProps(lifecycle, 'PdfViewerToolbar');
+  harness.body.classList.add('pq-resizing');
+  toolbar.onZoomPresetChange('page-fit');
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore, 'zoom preset must wait during drag');
+  assert.equal(pdfViewer.updateCalls, updatesBefore, 'zoom preset update must wait during drag');
+
+  harness.body.classList.remove('pq-resizing');
+  harness.window.dispatchEvent({ type: 'pq-resize-end' });
+  await Promise.resolve();
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore + 1, 'release applies zoom preset once');
+  assert.equal(pdfViewer.updateCalls, updatesBefore + 1, 'release updates the viewer once');
+  assert.equal(pdfViewer.scaleValue, 'page-fit');
+  runFrames();
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore + 1, 'overlay commit must not fit again');
+  assert.equal(pdfViewer.updateCalls, updatesBefore + 1, 'overlay commit must not update again');
+});
+
+test('queued zoom absorbs a pending pane resize commit into one final fit and update', async (t) => {
+  const harness = await createViewer(() => {});
+  const { lifecycle, tasks, buses, viewers, observers, runFrames } = harness;
+  t.after(() => lifecycle.unmount());
+  materializePages(lifecycle, 47);
+  tasks[0].resolve(pdfDocument(47));
+  await lifecycle.settle();
+  buses[0].dispatch('pagesinit', {});
+  await lifecycle.settle();
+  runFrames();
+
+  const pdfViewer = viewers[0];
+  const container = pdfViewer.options.container;
+  const resize = observers.find((observer) => observer.targets.has(container));
+  assert.ok(resize);
+  let viewerElement: Host | null = null;
+  visit(lifecycle.tree, (element) => {
+    if (element.props?.className === 'pdfViewer') viewerElement = element.ref?.current ?? null;
+  });
+  assert.ok(viewerElement, 'the PDF.js surface must be mounted');
+
+  const fitsBefore = pdfViewer.fitWidths.length;
+  const updatesBefore = pdfViewer.updateCalls;
+  const toolbar = childProps(lifecycle, 'PdfViewerToolbar');
+  harness.body.classList.add('pq-resizing');
+  container.clientWidth = 420;
+  resize.callback();
+  assert.equal(viewerElement.dataset.pdfResizePreview, 'fit');
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore);
+  assert.equal(pdfViewer.updateCalls, updatesBefore);
+  toolbar.onZoomPresetChange('page-fit');
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore);
+  assert.equal(pdfViewer.updateCalls, updatesBefore);
+
+  harness.body.classList.remove('pq-resizing');
+  harness.window.dispatchEvent({ type: 'pq-resize-end' });
+  await Promise.resolve();
+  runFrames();
+  assert.deepEqual(pdfViewer.fitWidths.slice(fitsBefore), [420], 'release applies the final fit exactly once');
+  assert.equal(pdfViewer.updateCalls, updatesBefore + 1, 'release updates the viewer exactly once');
+  assert.equal(pdfViewer.scaleValue, 'page-fit');
+  assert.equal(viewerElement.style.transform, '');
+  assert.equal(viewerElement.dataset.pdfResizePreview, undefined);
+});
+
+test('pagesinit and a zoom preset requested during the same drag preserve the user zoom', async (t) => {
+  const harness = await createViewer(() => {});
+  const { lifecycle, tasks, buses, viewers, runFrames } = harness;
+  t.after(() => lifecycle.unmount());
+  materializePages(lifecycle, 47);
+  tasks[0].resolve(pdfDocument(47));
+  await lifecycle.settle();
+  runFrames();
+
+  const pdfViewer = viewers[0];
+  const fitsBefore = pdfViewer.fitWidths.length;
+  const updatesBefore = pdfViewer.updateCalls;
+  const toolbar = childProps(lifecycle, 'PdfViewerToolbar');
+  harness.body.classList.add('pq-resizing');
+  buses[0].dispatch('pagesinit', {});
+  toolbar.onZoomPresetChange('page-fit');
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore);
+  assert.equal(pdfViewer.updateCalls, updatesBefore);
+
+  harness.body.classList.remove('pq-resizing');
+  harness.window.dispatchEvent({ type: 'pq-resize-end' });
+  await lifecycle.settle();
+  await Promise.resolve();
+  runFrames();
+  assert.equal(pdfViewer.scaleValue, 'page-fit', 'user zoom must win over deferred pagesinit');
+  assert.equal(pdfViewer.fitWidths.length, fitsBefore + 1, 'combined release applies only the winning user zoom');
+  assert.equal(pdfViewer.updateCalls, updatesBefore + 1, 'combined release updates the viewer exactly once');
 });
 
 test('initial comparison sync waits for pagesinit before consuming its token', async (t) => {
@@ -484,6 +725,67 @@ test('composed compare viewers retain 47/3 counts, original callback identity an
   assert.equal(right.lifecycle.tree?.props['data-pdf-phase'], 'error');
   assert.equal(left.lifecycle.tree?.props['data-pdf-phase'], 'page-rendered');
   assert.equal(reports.at(-1)[0], 47);
+});
+
+test('compare panes preview independently and each commits one final fit on release', async (t) => {
+  const comparison = await createCompareComposition();
+  t.after(() => comparison.unmount());
+  const { left, right, settle } = comparison;
+  materializePages(left.lifecycle, 47);
+  materializePages(right.lifecycle, 3);
+  left.tasks[0].resolve(pdfDocument(47));
+  right.tasks[0].resolve(pdfDocument(3));
+  await settle();
+  left.buses[0].dispatch('pagesinit', {});
+  right.buses[0].dispatch('pagesinit', {});
+  await settle();
+  left.runFrames();
+  right.runFrames();
+  await settle();
+
+  const leftViewer = left.viewers[0];
+  const rightViewer = right.viewers[0];
+  const leftResize = left.observers.find((observer) => observer.targets.has(leftViewer.options.container));
+  const rightResize = right.observers.find((observer) => observer.targets.has(rightViewer.options.container));
+  assert.ok(leftResize && rightResize);
+  let leftSurface: Host | null = null;
+  let rightSurface: Host | null = null;
+  visit(left.lifecycle.tree, (element) => {
+    if (element.props?.className === 'pdfViewer') leftSurface = element.ref?.current ?? null;
+  });
+  visit(right.lifecycle.tree, (element) => {
+    if (element.props?.className === 'pdfViewer') rightSurface = element.ref?.current ?? null;
+  });
+  assert.ok(leftSurface && rightSurface);
+
+  const leftBefore = { fit: leftViewer.fitWidths.length, update: leftViewer.updateCalls };
+  const rightBefore = { fit: rightViewer.fitWidths.length, update: rightViewer.updateCalls };
+  left.body.classList.add('pq-resizing');
+  right.body.classList.add('pq-resizing');
+  leftViewer.options.container.clientWidth = 420;
+  rightViewer.options.container.clientWidth = 380;
+  leftResize.callback();
+  rightResize.callback();
+  assert.equal(leftViewer.updateCalls, leftBefore.update);
+  assert.equal(rightViewer.updateCalls, rightBefore.update);
+  assert.equal(leftViewer.fitWidths.length, leftBefore.fit);
+  assert.equal(rightViewer.fitWidths.length, rightBefore.fit);
+  assert.equal(leftSurface.dataset.pdfResizePreview, 'fit');
+  assert.equal(rightSurface.dataset.pdfResizePreview, 'fit');
+
+  left.body.classList.remove('pq-resizing');
+  right.body.classList.remove('pq-resizing');
+  left.window.dispatchEvent({ type: 'pq-resize-end' });
+  right.window.dispatchEvent({ type: 'pq-resize-end' });
+  left.runFrames();
+  right.runFrames();
+
+  assert.deepEqual(leftViewer.fitWidths.slice(leftBefore.fit), [420]);
+  assert.deepEqual(rightViewer.fitWidths.slice(rightBefore.fit), [380]);
+  assert.equal(leftViewer.updateCalls, leftBefore.update + 1);
+  assert.equal(rightViewer.updateCalls, rightBefore.update + 1);
+  assert.equal(leftSurface.style.transform, '');
+  assert.equal(rightSurface.style.transform, '');
 });
 
 test('composed 47/3 viewers apply distant sync targets, clamp once and avoid feedback', async (t) => {
