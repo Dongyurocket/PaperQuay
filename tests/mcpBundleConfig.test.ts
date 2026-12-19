@@ -5,7 +5,9 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const {
@@ -205,14 +207,19 @@ test(
           child.kill();
           reject(new Error(`MCP server timed out. stdout=${stdout} stderr=${stderr}`));
         }, 10000);
+        child.once('close', code => {
+          clearTimeout(timer);
+          const lines = stdout.split(/\r?\n/).filter(line => line.trim());
+          if (lines.length >= 2) resolve(lines);
+          else reject(new Error(`MCP closed early (${code}): ${stderr}`));
+        });
+        child.stdin.on('error', reject);
         child.stdout.on('data', (chunk) => {
           stdout += chunk.toString('utf8');
           const lines = stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
           if (lines.length >= 2) {
-            clearTimeout(timer);
             child.stdin.end();
             child.kill();
-            resolve(lines);
           }
         });
         child.stderr.on('data', (chunk) => {

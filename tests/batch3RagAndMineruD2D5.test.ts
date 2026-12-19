@@ -7,8 +7,10 @@ import path from 'node:path';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import AdmZip from 'adm-zip';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { PDFDocument } from 'pdf-lib';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const { createRagStore } = require('../electron/backend/ragStore.cjs');

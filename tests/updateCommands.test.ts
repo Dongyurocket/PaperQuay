@@ -415,6 +415,16 @@ test('GitHub build and release workflows enforce permissions, npm audit, verify-
   assert.equal(allowOverwriteInput?.default, false);
 
   const jobs = releaseWorkflow?.jobs ?? {};
+  for (const job of [buildWorkflow.jobs.build, jobs.verify]) {
+    assert.equal(job['timeout-minutes'], 25);
+    const runTests = job.steps.find(step => step.run === 'npm test');
+    assert.equal(runTests['timeout-minutes'], 15);
+    assert.equal(runTests.env.PAPERQUAY_TEST_DIAGNOSTICS, '1');
+    const diagnostics = job.steps.find(step => step.with?.path === '.tmp-work/test-diagnostics');
+    assert.ok(job.steps.indexOf(diagnostics) > job.steps.indexOf(runTests));
+    assert.match(diagnostics.uses, /^actions\/upload-artifact@/);
+    assert.match(diagnostics.if, /failure\(\)/);
+  }
   const normalizeNeeds = (value: unknown): string[] =>
     Array.isArray(value) ? value.map(String) : value ? [String(value)] : [];
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import {
   QA_RESEARCH_SKILLS,
   getQaResearchSkill,
@@ -18,6 +18,8 @@ import { estimateTextTokens } from '../src/shared/qaTokenEstimate.cjs';
 import { buildMarkdownQaPrompt, buildHtmlVisualQaPrompt } from '../src/shared/qaPromptSystem.cjs';
 import { getToolDefinitions } from '../src/shared/qaToolDefinitions.cjs';
 import type { DocumentChatMessage, QaModelPreset } from '../src/types/reader.ts';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const { buildQaMessages } = require('../electron/backend/prompts/qaPrompt.cjs');

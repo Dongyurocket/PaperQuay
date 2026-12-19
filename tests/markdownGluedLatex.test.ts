@@ -168,6 +168,7 @@ test('真实 ReactMarkdown + remark-math + rehype-katex 管线下粘连命令 $\
     ),
   );
   const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`);
+  test.after(() => dom.window.close());
   assert.equal(dom.window.document.querySelectorAll('.katex-error').length, 0, html);
   assert.equal(html.includes('katex-error'), false, html);
   assert.equal(dom.window.document.querySelectorAll('.katex').length, 3, html);

@@ -3,16 +3,19 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import type { Note, NoteFolder } from '../src/types/notes.ts';
 import type { NoteChangedEventDetail } from '../src/app/appEvents.ts';
 
+test.after(stopEsbuild);
+
 const dom = new JSDOM('<!doctype html><html lang="zh-CN"><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 
 for (const name of [
   'window',
@@ -543,6 +546,7 @@ test('N5 external sync: updates reader sidebar notes via useReaderNotes even whe
   document.body.append(container);
   const root = createRoot(container);
 
+  let firstMounted = true;
   try {
     // Sub-case A: Reader mounts & loads noteReaderV1 into useReaderNotesStore; NotesWorkspace stays unmounted.
     await act(async () => {
@@ -572,6 +576,7 @@ test('N5 external sync: updates reader sidebar notes via useReaderNotes even whe
 
     // Sub-case B: True cold start where NEITHER useNotesStore NOR useReaderNotesStore has any notes yet,
     // then MCP creates the first note and triggers EXTERNAL_NOTES_WRITE_EVENT.
+    firstMounted = false;
     await act(async () => root.unmount());
     mod.useNotesStore.setState({ notes: [], search: '', tag: null, error: '', activeNoteId: null });
     mod.useReaderNotesStore.setState({ notes: [], activeNoteId: null });
@@ -616,6 +621,7 @@ test('N5 external sync: updates reader sidebar notes via useReaderNotes even whe
       await act(async () => root2.unmount());
     }
   } finally {
+    if (firstMounted) await act(async () => root.unmount());
     container.remove();
     delete testGlobals.__n5ListAllNotes;
     delete testGlobals.__n5ListNoteTags;

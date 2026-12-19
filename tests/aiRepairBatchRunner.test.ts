@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import {
@@ -20,6 +20,8 @@ import {
 } from '../src/features/blocks/aiRepairBatchRunner.ts';
 import type { BlockReparseOverrideApi } from '../src/services/blockReparseOverrides.ts';
 import type { PositionedMineruBlock } from '../src/types/reader.ts';
+
+test.after(stopEsbuild);
 
 interface TestBlock extends AiRepairBatchTarget {
   label?: string;
@@ -1075,6 +1077,7 @@ test('BlockViewer AI repair uses latest blockReparseRef across blocks updates an
     url: 'http://localhost/',
     pretendToBeVisual: true,
   });
+  test.after(() => dom.window.close());
 
   class StubResizeObserver {
     observe() {}

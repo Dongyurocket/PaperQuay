@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { createRequire } from 'node:module';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const components = (async () => {

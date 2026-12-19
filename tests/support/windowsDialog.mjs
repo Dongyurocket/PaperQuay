@@ -105,7 +105,7 @@ export async function fillWindowsFileDialog({ processId, filePath, timeoutSecond
         '-TargetProcessId', String(processId),
         '-FilePath', filePath,
         '-TimeoutSeconds', String(timeoutSeconds),
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      ], { stdio: ['ignore', 'pipe', 'pipe'], timeout: (timeoutSeconds + 10) * 1000 });
       let stdout = '';
       let stderr = '';
       child.stdout.on('data', (chunk) => { stdout += String(chunk); });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { createRequire } from 'node:module';
 import type { PaperSummary } from '../src/types/reader.ts';
 import {
@@ -10,6 +10,8 @@ import {
 } from '../src/features/reader/overview/summarySections.ts';
 import { parsePaperOverviewForDisplay } from '../src/features/literature/details/paperOverviewPresentation.ts';
 import { formatPaperSummaryForLibrary } from '../src/features/reader/readerShared.ts';
+
+test.after(stopEsbuild);
 
 function summary(overrides: Partial<PaperSummary> = {}): PaperSummary {
   return {

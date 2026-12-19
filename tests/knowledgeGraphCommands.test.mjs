@@ -417,6 +417,7 @@ test('concurrent relation writes stay atomic and readable', async () => {
     ].join('\n');
     const runWriter = (tag) => new Promise((resolve, reject) => {
       const child = spawn(process.execPath, ['-e', childScript, utilsPath, relationPath, tag], {
+        timeout: 60_000,
         stdio: ['ignore', 'ignore', 'pipe'],
       });
       let stderr = '';

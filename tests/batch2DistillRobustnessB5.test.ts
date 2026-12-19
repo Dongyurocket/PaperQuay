@@ -2,7 +2,7 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import React from 'react';
 import {
@@ -11,6 +11,8 @@ import {
   type DistillPreviewState,
 } from '../src/features/notes/noteDistillPreview.ts';
 import type { ReaderNotesApi } from '../src/features/reader/hooks/useReaderNotes.ts';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const { createAiCommands, mapWithConcurrency } = require('../electron/backend/aiCommands.cjs');

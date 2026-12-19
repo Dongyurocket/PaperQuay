@@ -291,6 +291,7 @@ function renderProductionMarkdown(markdown: string): { html: string; document: D
     ),
   );
   const dom = new JSDOM(`<!doctype html><html><body>${html}</body></html>`);
+  test.after(() => dom.window.close());
   return { html, document: dom.window.document };
 }
 

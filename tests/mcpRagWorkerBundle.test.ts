@@ -6,6 +6,9 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { stop as stopEsbuild } from 'esbuild';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const { bundleMcp } = require('../scripts/bundle-mcp.cjs');
@@ -44,21 +47,37 @@ function removeScratchRoot(dir) {
 
 function callWorker<T = unknown>(worker: Worker, message: { id: number; method: string; args: unknown[] }): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`worker response timeout: ${JSON.stringify(message)}`)), 10000);
-    const onMessage = (reply: { id?: number; ok?: boolean; result?: unknown; error?: string }) => {
-      if (reply?.id !== message.id) return;
+    const timer = setTimeout(() => fail(new Error(`worker response timeout: ${message.method}`)), 10000);
+    const onExit = (code: number) => fail(new Error(`worker exited with code ${code}`));
+    function cleanup() {
       clearTimeout(timer);
       worker.off('message', onMessage);
+      worker.off('error', fail);
+      worker.off('exit', onExit);
+    }
+    function fail(error: Error) {
+      cleanup();
+      reject(error);
+    }
+    const onMessage = (reply: { id?: number; ok?: boolean; result?: unknown; error?: string }) => {
+      if (reply?.id !== message.id) return;
+      cleanup();
       if (reply.ok) resolve(reply.result as T);
       else reject(new Error(reply.error));
     };
     worker.on('message', onMessage);
-    worker.postMessage(message);
+    worker.once('exit', onExit);
+    worker.once('error', fail);
+    try {
+      worker.postMessage(message);
+    } catch (error) {
+      fail(error);
+    }
   });
 }
 
 function startEmbeddingServer(): Promise<{ server: http.Server; port: number }> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const server = http.createServer((request, response) => {
       let body = '';
       request.on('data', (chunk) => { body += chunk; });
@@ -74,6 +93,7 @@ function startEmbeddingServer(): Promise<{ server: http.Server; port: number }> 
         }));
       });
     });
+    server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       const address = server.address();
       resolve({ server, port: typeof address === 'object' && address ? address.port : 0 });
@@ -150,7 +170,7 @@ test('the bundled MCP rag worker indexes a note through the installed layout', a
     }
   } finally {
     server.closeAllConnections?.();
-    server.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     removeScratchRoot(root);
     removeScratchRoot(isolatedRoot);
   }

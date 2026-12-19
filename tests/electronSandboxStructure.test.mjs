@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
+import { stop as stopEsbuild } from 'esbuild';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const mainSource = readFileSync(new URL('../electron/main.cjs', import.meta.url), 'utf8');

@@ -232,13 +232,22 @@ test('paperquay-mcp stdio server handles JSON-RPC 2.0 requests', async () => {
   const dataDir = setupTestEnvironment();
   const scriptPath = path.resolve('bin/paperquay-mcp.cjs');
 
+  const child = spawn(process.execPath, [scriptPath, `--data-dir=${dataDir}`], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    timeout: 60_000,
+  });
+  const closed = new Promise<number | null>(resolve => child.once('close', resolve));
   try {
-    const child = spawn(process.execPath, [scriptPath, `--data-dir=${dataDir}`], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
     let buffer = '';
     const pendingRequests = new Map();
+    child.stderr.resume();
+    const fail = (error: Error) => {
+      for (const request of pendingRequests.values()) request.reject(error);
+      pendingRequests.clear();
+    };
+    child.on('error', fail);
+    child.stdin.on('error', fail);
+    child.once('close', code => fail(new Error(`MCP closed with code ${code}`)));
 
     child.stdout.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
@@ -247,18 +256,25 @@ test('paperquay-mcp stdio server handles JSON-RPC 2.0 requests', async () => {
 
       for (const line of lines) {
         if (!line.trim()) continue;
-        const msg = JSON.parse(line.trim());
+        let msg;
+        try {
+          msg = JSON.parse(line.trim());
+        } catch (error) {
+          fail(error);
+          return;
+        }
         if (msg.id !== undefined && pendingRequests.has(msg.id)) {
           const resolver = pendingRequests.get(msg.id);
           pendingRequests.delete(msg.id);
-          resolver(msg);
+          resolver.resolve(msg);
         }
       }
     });
 
     function call(id, method, params = {}) {
-      return new Promise((resolve) => {
-        pendingRequests.set(id, resolve);
+      return new Promise((resolve, reject) => {
+        if (child.stdin.destroyed) return reject(new Error('MCP input closed'));
+        pendingRequests.set(id, { resolve, reject });
         child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
       });
     }
@@ -321,8 +337,10 @@ test('paperquay-mcp stdio server handles JSON-RPC 2.0 requests', async () => {
     assert.equal(parsedData.results[0].paperId, 'paper-1');
 
     child.stdin.end();
-    await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(await closed, 0);
   } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
     cleanupDir(dataDir);
   }
 });

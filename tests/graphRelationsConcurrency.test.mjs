@@ -85,6 +85,7 @@ function makePaper(paperId, title = `Paper ${paperId}`) {
 function runChildNode(script, args) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', script, ...args], {
+      timeout: 60_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';

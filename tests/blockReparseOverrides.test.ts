@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
+
+test.after(stopEsbuild);
 
 // 验证重解析覆盖层：BlockViewer 与翻译共享同一份状态，且保存后即使组件尚未
 // 重渲染，同步读取也能拿到新文本（自动重译依赖这一点）。
@@ -10,6 +12,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 
 for (const name of [
   'window',
@@ -131,13 +134,21 @@ function currentApi(): ReparseApi {
   return api;
 }
 
-test('parse edits persist per parse path and read synchronously right after save', async () => {
+test('parse edits persist per parse path and read synchronously right after save', async (t) => {
   window.localStorage.clear();
   parseEditFiles.clear();
   const { Harness } = await loadHarness();
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
+  let mounted = true;
+  t.after(async () => {
+    try {
+      if (mounted) await act(async () => root.unmount());
+    } finally {
+      container.remove();
+    }
+  });
 
   await act(async () => {
     root.render(React.createElement(Harness, { blocks, mineruPath: 'C:/papers/paper.json', parsePath: 'C:/papers', pdfSource }));
@@ -158,12 +169,20 @@ test('parse edits persist per parse path and read synchronously right after save
 
   await act(async () => {
     root.unmount();
+    mounted = false;
   });
 
   // 重新挂载（等价于重新打开阅读页）时从持久化文件恢复同一份编辑。
   const secondContainer = document.createElement('div');
   document.body.appendChild(secondContainer);
   const secondRoot = createRoot(secondContainer);
+  t.after(async () => {
+    try {
+      await act(async () => secondRoot.unmount());
+    } finally {
+      secondContainer.remove();
+    }
+  });
 
   await act(async () => {
     secondRoot.render(React.createElement(Harness, { blocks, mineruPath: 'C:/papers/paper.json', parsePath: 'C:/papers', pdfSource }));
@@ -187,9 +206,4 @@ test('parse edits persist per parse path and read synchronously right after save
   assert.deepEqual([...currentApi().hiddenBlockIds], []);
   assert.equal(parseEditFiles.has('C:/papers'), false);
 
-  await act(async () => {
-    secondRoot.unmount();
-  });
-  container.remove();
-  secondContainer.remove();
 });

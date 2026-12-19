@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import {
@@ -30,10 +30,13 @@ import {
   serializeTranslatedTableCellHtml,
 } from '../src/utils/tableTranslation.ts';
 
+test.after(stopEsbuild);
+
 const require = createRequire(import.meta.url);
 const translationPrompt = require('../electron/backend/prompts/translationPrompt.cjs');
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>');
+test.after(() => dom.window.close());
 Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
 Object.defineProperty(globalThis, 'document', { configurable: true, value: dom.window.document });
 Object.defineProperty(globalThis, 'DOMParser', { configurable: true, value: dom.window.DOMParser });

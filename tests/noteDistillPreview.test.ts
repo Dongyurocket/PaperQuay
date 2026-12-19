@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import {
   buildDistillPreviewCommit,
@@ -21,6 +21,8 @@ import type { SelectedExcerpt } from '../src/types/reader.ts';
 import type { NoteDistillMode } from '../src/services/noteDistill.ts';
 import type { DistillPreviewState } from '../src/features/notes/noteDistillPreview.ts';
 import type { ReaderNotesApi } from '../src/features/reader/hooks/useReaderNotes.ts';
+
+test.after(stopEsbuild);
 
 function excerpt(text = 'The gate improves retrieval.') {
   return {

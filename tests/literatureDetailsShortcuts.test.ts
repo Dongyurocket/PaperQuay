@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
+
+test.after(stopEsbuild);
 
 // D6-9：文献库面板在 Notes/Graph 下仍以 hidden 挂载，详情表单的
 // Ctrl/Cmd+S 与 Esc 只应作用于「可见且焦点在面板内」的草稿。
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/', pretendToBeVisual: true });
+test.after(() => dom.window.close());
 for (const name of ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'Event', 'KeyboardEvent', 'MouseEvent', 'getComputedStyle', 'localStorage']) {
   Object.defineProperty(globalThis, name, { value: (dom.window as any)[name], configurable: true, writable: true });
 }

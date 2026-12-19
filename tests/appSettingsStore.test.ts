@@ -4,7 +4,9 @@ import { createRequire } from 'node:module';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const contract = require('../src/shared/appSettingsContract.cjs');

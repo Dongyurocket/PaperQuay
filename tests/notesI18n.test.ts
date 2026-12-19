@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import {
@@ -22,6 +22,8 @@ import { titleFromNoteContent } from '../src/features/notes/notesTiptap.ts';
 import { NoteServiceError } from '../src/services/notes.ts';
 import { buildNoteHealthReport, noteHealthBadges } from '../src/features/notes/noteHealth.ts';
 
+test.after(stopEsbuild);
+
 /**
  * D4-9 / D7-9 / 第 6 项：笔记工作区的双语渲染与错误码映射。
  *
@@ -34,6 +36,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 for (const name of [
   'window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'HTMLInputElement',
   'Event', 'MouseEvent', 'CustomEvent', 'localStorage', 'getComputedStyle',

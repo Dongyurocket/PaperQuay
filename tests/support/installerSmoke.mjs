@@ -86,7 +86,7 @@ function sanitizeValue(value, replacements) {
 async function install(installer) {
   const workRoot = await makeAuditDir('pq-installer-smoke-');
   const installDir = path.join(workRoot, 'app');
-  const install = spawnSync(installer, ['/S', `/D=${installDir}`], { stdio: 'pipe', windowsHide: true });
+  const install = spawnSync(installer, ['/S', `/D=${installDir}`], { stdio: 'pipe', windowsHide: true, timeout: 180_000 });
   assert(install.status === 0, `installer exit ${install.status}: ${install.stderr}`);
   const exe = path.join(installDir, 'PaperQuay.exe');
   await fs.access(exe);
@@ -143,6 +143,17 @@ function createMcpClient(exe, serverEntry, dataDir) {
   let nextId = 1;
   let stderr = '';
   const rl = readline.createInterface({ input: child.stdout });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  function failPending(error) {
+    for (const request of pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(error);
+    }
+    pending.clear();
+  }
+  child.on('error', failPending);
+  child.stdin.on('error', failPending);
+  child.once('close', code => failPending(new Error(`MCP closed with code ${code}`)));
   rl.on('line', (line) => {
     let message;
     try {
@@ -151,7 +162,8 @@ function createMcpClient(exe, serverEntry, dataDir) {
       return;
     }
     if (message.id && pending.has(message.id)) {
-      const { resolve, reject } = pending.get(message.id);
+      const { resolve, reject, timer } = pending.get(message.id);
+      clearTimeout(timer);
       pending.delete(message.id);
       if (message.error) reject(new Error(message.error.message));
       else resolve(message.result);
@@ -166,22 +178,26 @@ function createMcpClient(exe, serverEntry, dataDir) {
       const id = nextId;
       nextId += 1;
       return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject });
-        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-        setTimeout(() => {
+        if (child.stdin.destroyed) return reject(new Error('MCP input closed'));
+        const timer = setTimeout(() => {
           if (pending.has(id)) {
             pending.delete(id);
             reject(new Error(`MCP timeout: ${method}`));
           }
         }, 60_000);
+        pending.set(id, { resolve, reject, timer });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
       });
     },
     notify(method, params = {}) {
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
     },
     stop() {
+      failPending(new Error('MCP stopped'));
+      rl.close();
       try { child.stdin.end(); } catch {}
       try { child.kill(); } catch {}
+      return closed;
     },
   };
 }
@@ -400,7 +416,7 @@ async function main() {
           `figure not returned: ${JSON.stringify(figure).slice(0, 500)}`);
         return { tools: tools.tools.length, cacheDir, figureType: figure?.content?.map((item) => item.type) };
       } finally {
-        mcp.stop();
+        await mcp.stop();
       }
     });
 

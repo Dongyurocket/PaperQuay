@@ -64,6 +64,7 @@ function loadExportedConstants<T>(url: URL, names: string[]): T {
 
 function fixture(html: string) {
   const dom = new JSDOM(`<!doctype html><article data-block-viewer-content>${html}</article>`);
+  test.after(() => dom.window.close());
   const document = dom.window.document;
   const container = document.querySelector<HTMLElement>('article')!;
   const range = document.createRange();

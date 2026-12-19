@@ -3,13 +3,15 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 
 import { selectRagBatchTargets } from '../src/services/ragIndexStatus.ts';
 import { MINERU_RAG_EXTRACTOR_VERSION } from '../src/shared/ragIndexVersions.ts';
 import { computeBlockFingerprintFromParts } from '../src/shared/parseEditFingerprint.cjs';
 import { computeRepairBlockOrigHash } from '../src/shared/pdfjsBlockRepairCore.cjs';
 import type { PositionedMineruBlock, RagDocumentIndexStatus, WorkspaceItem } from '../src/types/reader.ts';
+
+test.after(stopEsbuild);
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const nodeRequire = createRequire(import.meta.url);

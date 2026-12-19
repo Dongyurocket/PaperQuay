@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
+
+test.after(stopEsbuild);
 
 /**
  * B1 + Batch 5 授权守卫与真实组件行为回归：
@@ -16,6 +18,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 for (const name of [
   'window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'HTMLInputElement',
   'Event', 'MouseEvent', 'CustomEvent', 'localStorage', 'getComputedStyle',

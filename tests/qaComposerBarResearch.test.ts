@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { isCloudQaEndpoint } from '../src/features/reader/readerQaResearchUi.ts';
 import { getReaderQaTabSnapshot, useReaderQaStore } from '../src/stores/useReaderQaStore.ts';
 import type { DocumentChatMessage } from '../src/types/reader.ts';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const { JSDOM } = require('jsdom');
@@ -183,6 +185,9 @@ test('research mode state remains independent across reader tabs', () => {
 });
 
 test.after(async () => {
-  await act(async () => root.unmount());
-  dom.window.close();
+  try {
+    await act(async () => root.unmount());
+  } finally {
+    dom.window.close();
+  }
 });

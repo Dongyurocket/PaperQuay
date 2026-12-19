@@ -4,8 +4,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { electronBinary } from './support/electronCdp.mjs';
+
+test.after(stopEsbuild);
 
 // Run after npm run build to include production Tailwind and KaTeX styles.
 test('MinerU reader reflows without colliding tags or losing the visible block', {

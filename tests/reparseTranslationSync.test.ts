@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import test from 'node:test';
-import { build } from 'esbuild';
+import test, { after, type TestContext } from 'node:test';
+import { build, stop } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import { buildMineruTranslationCachePath } from '../src/utils/mineruCache.ts';
@@ -15,7 +15,24 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   pretendToBeVisual: true,
 });
 
-for (const name of ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'Event', 'CustomEvent']) {
+const browserGlobals = ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'Event', 'CustomEvent'];
+const originalGlobals = new Map(
+  [...browserGlobals, 'IS_REACT_ACT_ENVIRONMENT', '__cacheFiles', '__translationApi', '__applyOverride', '__applyOverrides']
+    .map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const),
+);
+after(async () => {
+  try {
+    dom.window.close();
+  } finally {
+    for (const [name, descriptor] of originalGlobals) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+    await stop();
+  }
+});
+
+for (const name of browserGlobals) {
   Object.defineProperty(globalThis, name, {
     value: (dom.window as unknown as Record<string, unknown>)[name],
     configurable: true,
@@ -140,6 +157,24 @@ const harnessBundle = build({
   ],
 });
 
+function mountRoot(t: TestContext) {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  t.after(async () => {
+    try {
+      await act(async () => root.unmount());
+    } finally {
+      container.remove();
+      cacheFiles.clear();
+      for (const key of ['__translationApi', '__applyOverride', '__applyOverrides']) {
+        Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  });
+  return root;
+}
+
 async function loadHarness() {
   const bundle = await harnessBundle;
   const source = bundle.outputFiles[0].text;
@@ -211,8 +246,7 @@ const settings = {
   modelRuntimeConfigs: {},
 };
 
-test('applying a reparse override invalidates the old translation and retranslates from the repaired text', async () => {
-  cacheFiles.clear();
+test('applying a reparse override invalidates the old translation and retranslates from the repaired text', async (t) => {
   const identity = createTranslationCacheIdentity(preset.baseUrl, preset.model, 'English');
   const cachePath = buildMineruTranslationCachePath('C:/cache', item, 'Chinese', identity)!;
   const originalHash = hashTranslationSourceText('Original OCR text');
@@ -227,9 +261,7 @@ test('applying a reparse override invalidates the old translation and retranslat
   }));
 
   const { Harness } = await loadHarness();
-  const container = document.createElement('div');
-  document.body.appendChild(container);
-  const root = createRoot(container);
+  const root = mountRoot(t);
 
   await act(async () => {
     root.render(React.createElement(Harness, { item, blocks, settings, preset }));
@@ -259,15 +291,9 @@ test('applying a reparse override invalidates the old translation and retranslat
     hashTranslationSourceText('Repaired OCR text'),
   );
   assert.notEqual(saved.sourceHashes['page-1-block-1'], originalHash);
-
-  await act(async () => {
-    root.unmount();
-  });
-  container.remove();
 });
 
-test('batch retranslation updates all repaired previously-translated blocks without dropping any', async () => {
-  cacheFiles.clear();
+test('batch retranslation updates all repaired previously-translated blocks without dropping any', async (t) => {
   const multiBlocks = [
     {
       blockId: 'page-1-block-1',
@@ -312,9 +338,7 @@ test('batch retranslation updates all repaired previously-translated blocks with
   }));
 
   const { Harness } = await loadHarness();
-  const container = document.createElement('div');
-  document.body.appendChild(container);
-  const root = createRoot(container);
+  const root = mountRoot(t);
 
   await act(async () => {
     root.render(React.createElement(Harness, {
@@ -349,9 +373,4 @@ test('batch retranslation updates all repaired previously-translated blocks with
   assert.equal(saved.sourceHashes['page-1-block-1'], hashTranslationSourceText('Repaired block 1'));
   assert.equal(saved.sourceHashes['page-1-block-2'], hashTranslationSourceText('Repaired block 2'));
   assert.equal(saved.sourceHashes['page-2-block-1'], hashTranslationSourceText('Repaired block 3'));
-
-  await act(async () => {
-    root.unmount();
-  });
-  container.remove();
 });

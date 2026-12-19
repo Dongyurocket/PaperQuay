@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 
 import type { PositionedMineruBlock } from '../src/types/reader';
+
+test.after(stopEsbuild);
 
 type StubGetDocument = (init: unknown) => {
   promise: Promise<unknown>;

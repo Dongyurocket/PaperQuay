@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
+
+test.after(stopEsbuild);
 
 // Renderer-level regression for S4/D4-5: Notes and Reader must write through the
 // same revisioned settings document, so a Reader write can never roll back a

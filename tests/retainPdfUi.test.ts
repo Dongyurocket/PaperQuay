@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import {
@@ -18,6 +18,8 @@ import type {
   RetainPdfTranslationEvent,
 } from '../src/services/retainPdf.ts';
 
+test.after(stopEsbuild);
+
 /**
  * A6：RetainPDF 状态/取消/重试接入文献详情。
  *
@@ -29,6 +31,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 for (const name of [
   'window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'HTMLInputElement',
   'Event', 'CustomEvent', 'MouseEvent', 'localStorage', 'getComputedStyle',
@@ -47,6 +50,39 @@ const { act } = React;
 const { createRoot } = require('react-dom/client');
 
 const RETAINPDF_EVENT = 'paperquay://retainpdf-translation';
+
+const MOCKS: Record<string, string> = {
+  retainPdf: `
+    export const RETAINPDF_TRANSLATION_EVENT = '${RETAINPDF_EVENT}';
+    export const getRetainPdfStatus = () => globalThis.__retainPdfUiTest.getStatus();
+    export const getRetainPdfTranslation = (paperId) => globalThis.__retainPdfUiTest.getTranslation(paperId);
+    export const startRetainPdfTranslationOnce = (paperId) => globalThis.__retainPdfUiTest.start(paperId);
+    export const cancelRetainPdfTranslation = (paperId) => globalThis.__retainPdfUiTest.cancel(paperId);
+    export const getRetainPdfStageActions = (paperId) => globalThis.__retainPdfUiTest.getStageActions?.(paperId) ?? Promise.resolve({ available: false, jobId: '', stages: [] });
+    export const retryRetainPdfStage = (paperId, request) => globalThis.__retainPdfUiTest.retryStage?.(paperId, request) ?? Promise.reject(new Error('stage retry unavailable'));
+    export const downloadRetainPdfSideBySide = (paperId) => globalThis.__retainPdfUiTest.sideBySide?.(paperId) ?? Promise.reject(new Error('side-by-side unavailable'));
+  `,
+  event: `
+    export async function listen(eventName, handler) {
+      globalThis.__retainPdfUiTest.listeners.add(handler);
+      return () => globalThis.__retainPdfUiTest.listeners.delete(handler);
+    }
+  `,
+  uiLanguage: `
+    export const useLocaleText = () => (zh, en) => ((globalThis.__retainPdfUiLocale ?? 'zh-CN') === 'en-US' ? en : zh);
+    export const useAppLocale = () => globalThis.__retainPdfUiLocale ?? 'zh-CN';
+  `,
+  'lucide-react': `
+    export const Languages = () => null;
+    export const Loader2 = () => null;
+    export const RefreshCw = () => null;
+    export const TriangleAlert = () => null;
+  `,
+};
+
+// Complete module-level builds before registering tests so file teardown
+// cannot stop esbuild while a subsequent top-level await is still pending.
+const [panelBundle, serviceBundle] = await Promise.all([buildPanel(), buildService()]);
 
 function job(overrides: Partial<RetainPdfJob> = {}): RetainPdfJob {
   return {
@@ -246,58 +282,31 @@ test('后端错误只映射为固定种类，不依赖原文展示', () => {
 
 // ── 组件 ──────────────────────────────────────────────────────
 
-const MOCKS: Record<string, string> = {
-  retainPdf: `
-    export const RETAINPDF_TRANSLATION_EVENT = '${RETAINPDF_EVENT}';
-    export const getRetainPdfStatus = () => globalThis.__retainPdfUiTest.getStatus();
-    export const getRetainPdfTranslation = (paperId) => globalThis.__retainPdfUiTest.getTranslation(paperId);
-    export const startRetainPdfTranslationOnce = (paperId) => globalThis.__retainPdfUiTest.start(paperId);
-    export const cancelRetainPdfTranslation = (paperId) => globalThis.__retainPdfUiTest.cancel(paperId);
-    export const getRetainPdfStageActions = (paperId) => globalThis.__retainPdfUiTest.getStageActions?.(paperId) ?? Promise.resolve({ available: false, jobId: '', stages: [] });
-    export const retryRetainPdfStage = (paperId, request) => globalThis.__retainPdfUiTest.retryStage?.(paperId, request) ?? Promise.reject(new Error('stage retry unavailable'));
-    export const downloadRetainPdfSideBySide = (paperId) => globalThis.__retainPdfUiTest.sideBySide?.(paperId) ?? Promise.reject(new Error('side-by-side unavailable'));
-  `,
-  event: `
-    export async function listen(eventName, handler) {
-      globalThis.__retainPdfUiTest.listeners.add(handler);
-      return () => globalThis.__retainPdfUiTest.listeners.delete(handler);
-    }
-  `,
-  uiLanguage: `
-    export const useLocaleText = () => (zh, en) => ((globalThis.__retainPdfUiLocale ?? 'zh-CN') === 'en-US' ? en : zh);
-    export const useAppLocale = () => globalThis.__retainPdfUiLocale ?? 'zh-CN';
-  `,
-  'lucide-react': `
-    export const Languages = () => null;
-    export const Loader2 = () => null;
-    export const RefreshCw = () => null;
-    export const TriangleAlert = () => null;
-  `,
-};
-
-const panelBundle = await build({
-  entryPoints: ['src/features/literature/components/RetainPdfTranslationPanel.tsx'],
-  bundle: true,
-  platform: 'node',
-  format: 'cjs',
-  jsx: 'automatic',
-  external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/*'],
-  write: false,
-  logLevel: 'silent',
-  plugins: [{
-    name: 'retainpdf-ui-mocks',
-    setup(builder) {
-      builder.onResolve({ filter: /.*/ }, (args) => {
-        const name = args.path.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
-        return MOCKS[name] ? { path: name, namespace: 'retainpdf-mock' } : undefined;
-      });
-      builder.onLoad({ filter: /.*/, namespace: 'retainpdf-mock' }, (args) => ({
-        contents: MOCKS[args.path],
-        loader: 'js',
-      }));
-    },
-  }],
-});
+function buildPanel() {
+  return build({
+    entryPoints: ['src/features/literature/components/RetainPdfTranslationPanel.tsx'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    jsx: 'automatic',
+    external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/*'],
+    write: false,
+    logLevel: 'silent',
+    plugins: [{
+      name: 'retainpdf-ui-mocks',
+      setup(builder) {
+        builder.onResolve({ filter: /.*/ }, (args) => {
+          const name = args.path.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
+          return MOCKS[name] ? { path: name, namespace: 'retainpdf-mock' } : undefined;
+        });
+        builder.onLoad({ filter: /.*/, namespace: 'retainpdf-mock' }, (args) => ({
+          contents: MOCKS[args.path],
+          loader: 'js',
+        }));
+      },
+    }],
+  });
+}
 
 const panelModule = { exports: {} as Record<string, unknown> };
 new Function('require', 'module', 'exports', panelBundle.outputFiles![0].text)(
@@ -711,31 +720,33 @@ test('英文界面使用英文文案', async () => {
 
 // ── 启动去重（与 useMetadataJobs 共用同一启动函数） ─────────────
 
-const serviceBundle = await build({
-  entryPoints: ['src/services/retainPdf.ts'],
-  bundle: true,
-  platform: 'node',
-  format: 'cjs',
-  write: false,
-  logLevel: 'silent',
-  plugins: [{
-    name: 'retainpdf-service-mocks',
-    setup(builder) {
-      builder.onResolve({ filter: /.*/ }, (args) => {
-        const name = args.path.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
-        if (name === 'core') return { path: 'core', namespace: 'retainpdf-service-mock' };
-        if (name === 'event') return { path: 'event', namespace: 'retainpdf-service-mock' };
-        return undefined;
-      });
-      builder.onLoad({ filter: /.*/, namespace: 'retainpdf-service-mock' }, (args) => ({
-        contents: args.path === 'core'
-          ? 'export const invoke = (command, args) => globalThis.__retainPdfInvoke(command, args);'
-          : 'export async function listen() { return () => {}; }',
-        loader: 'js',
-      }));
-    },
-  }],
-});
+function buildService() {
+  return build({
+    entryPoints: ['src/services/retainPdf.ts'],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    write: false,
+    logLevel: 'silent',
+    plugins: [{
+      name: 'retainpdf-service-mocks',
+      setup(builder) {
+        builder.onResolve({ filter: /.*/ }, (args) => {
+          const name = args.path.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
+          if (name === 'core') return { path: 'core', namespace: 'retainpdf-service-mock' };
+          if (name === 'event') return { path: 'event', namespace: 'retainpdf-service-mock' };
+          return undefined;
+        });
+        builder.onLoad({ filter: /.*/, namespace: 'retainpdf-service-mock' }, (args) => ({
+          contents: args.path === 'core'
+            ? 'export const invoke = (command, args) => globalThis.__retainPdfInvoke(command, args);'
+            : 'export async function listen() { return () => {}; }',
+          loader: 'js',
+        }));
+      },
+    }],
+  });
+}
 
 const serviceModule = { exports: {} as Record<string, unknown> };
 new Function('require', 'module', 'exports', serviceBundle.outputFiles![0].text)(

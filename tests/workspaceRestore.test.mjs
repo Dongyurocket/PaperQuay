@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
+test.after(stopEsbuild);
+
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost/' });
+test.after(() => dom.window.close());
 for (const name of ['window', 'document', 'navigator', 'HTMLElement', 'Node']) {
   Object.defineProperty(globalThis, name, { value: dom.window[name], configurable: true, writable: true });
 }

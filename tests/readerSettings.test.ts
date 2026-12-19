@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { build } from "esbuild";
+import { build, stop as stopEsbuild } from "esbuild";
+
+test.after(stopEsbuild);
 
 // F5：不在磁盘上落产物。esbuild 写 %TEMP% 会被本机安全软件锁住
 // （`Access is denied`），改为 `write: false` 后用 data: URL 直接 import。

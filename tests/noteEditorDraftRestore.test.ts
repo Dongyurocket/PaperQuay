@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import type { Editor, JSONContent } from '@tiptap/core';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import {
@@ -22,10 +22,13 @@ import {
 import { extractNoteAnchorIds } from '../src/features/notes/notesTiptap.ts';
 import type { Note, NoteAnchor, UpdateNoteRequest } from '../src/types/notes.ts';
 
+test.after(stopEsbuild);
+
 const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 for (const name of [
   'window',
   'document',

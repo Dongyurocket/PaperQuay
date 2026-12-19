@@ -1,8 +1,10 @@
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
+
+test.after(stopEsbuild);
 
 // Regression for the vault auto-sync effect reading loadSettings() once:
 // toggling notesVaultAutoSyncEnabled / changing the interval must clear the old
@@ -13,6 +15,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 for (const name of [
   'window', 'document', 'navigator', 'Event', 'CustomEvent', 'localStorage',
   'Node', 'Element', 'HTMLElement', 'MutationObserver',

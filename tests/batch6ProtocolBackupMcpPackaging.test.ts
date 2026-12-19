@@ -71,6 +71,7 @@ test('A7: localPdfProtocol returns 416 for out-of-bounds/empty Range and 400 for
 
 test('A7: sanitizeHtmlAnswerFragment strips dangerous tags/handlers/URLs and HtmlAnswerFrame cleans up bridge', () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>');
+  test.after(() => dom.window.close());
   const prevDOMParser = (globalThis as any).DOMParser;
   (globalThis as any).DOMParser = dom.window.DOMParser;
 

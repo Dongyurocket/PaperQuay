@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import type { PdfSource } from '../src/types/reader.ts';
 import { getPdfSourceSignature } from '../src/features/pdf/pdfDocumentSource.ts';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const React = require('react');

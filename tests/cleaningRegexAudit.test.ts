@@ -405,6 +405,7 @@ test('preprocessLatexForKatex handles \\\\\\left( and angle/arrow delimiters wit
 
 test('table HTML and sandbox HTML do not render multi-word currency ranges as KaTeX math', () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>');
+  test.after(() => dom.window.close());
   const prevWindow = (globalThis as Record<string, unknown>).window;
   const prevDOMParser = (globalThis as Record<string, unknown>).DOMParser;
   const prevNode = (globalThis as Record<string, unknown>).Node;

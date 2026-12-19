@@ -177,6 +177,7 @@ type BrowserGlobals = {
 
 function getSelectionPayloadForPages(html: string) {
   const dom = new JSDOM(`<!doctype html><div id="pdf-container">${html}</div>`);
+  test.after(() => dom.window.close());
   const previous: BrowserGlobals = {
     window: globalThis.window,
     document: globalThis.document,

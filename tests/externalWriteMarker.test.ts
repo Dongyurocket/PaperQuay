@@ -35,6 +35,7 @@ function runChildWrite(dir: string, scope: string, count: number): Promise<void>
   `;
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['-e', script, markerModulePath, dir, scope, String(count)], {
+      timeout: 60_000,
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     let stderr = '';

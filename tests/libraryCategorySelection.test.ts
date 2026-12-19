@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import * as React from 'react';
 import { createRoot } from 'react-dom/client';
 import type { LibraryCatalogProbeHandle } from './fixtures/libraryCatalogProbe';
+
+test.after(stopEsbuild);
 
 const { act } = React;
 
@@ -15,6 +17,7 @@ const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 for (const name of [
   'window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement',
   'HTMLInputElement', 'Event', 'CustomEvent', 'MouseEvent', 'localStorage',

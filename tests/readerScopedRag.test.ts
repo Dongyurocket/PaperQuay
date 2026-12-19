@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import type { PositionedMineruBlock, WorkspaceItem } from '../src/types/reader.ts';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const bundle = await build({

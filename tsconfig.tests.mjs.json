@@ -93,6 +93,7 @@
     "tests/support/pdfFixtures.mjs",
     "tests/support/perfAudit.mjs",
     "tests/support/retainPdfIsolation.mjs",
+    "tests/support/testDiagnostics.mjs",
     "tests/support/windowsDialog.mjs",
     "tests/testTempHygiene.test.mjs",
     "tests/translationBatch.test.mjs",

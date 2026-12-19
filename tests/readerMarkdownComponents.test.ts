@@ -261,6 +261,7 @@ test('rendered BlockItem floating headers enforce select-none and are stripped f
   });
 
   const dom = new JSDOM(`<!doctype html><article data-block-viewer-content>${firstHtml}${secondHtml}</article>`);
+  test.after(() => dom.window.close());
   const document = dom.window.document;
   const container = document.querySelector<HTMLElement>('article')!;
   const firstEl = container.querySelector<HTMLElement>('[data-block-id="page-17-block-3"]')!;

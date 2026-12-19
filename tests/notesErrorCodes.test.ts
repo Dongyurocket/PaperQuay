@@ -3,13 +3,15 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 
 import {
   noteErrorCode,
   noteErrorMessage,
   noteSearchWarningText,
 } from '../src/features/notes/notesText.ts';
+
+test.after(stopEsbuild);
 
 /**
  * D7-9 收口：真实 Electron IPC 拒绝前缀、阅读侧提炼稳定码、

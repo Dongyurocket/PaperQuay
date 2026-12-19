@@ -9,6 +9,7 @@ import {
 } from '../src/utils/safeHtml.ts';
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>');
+test.after(() => dom.window.close());
 describe('safe table HTML', () => {
   const keys = ['window', 'DOMParser', 'Node'] as const;
   const previous = keys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));

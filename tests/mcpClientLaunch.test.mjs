@@ -5,7 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const { buildMcpClientConfig } = require('../electron/backend/mcpClientConfig.cjs');
@@ -26,6 +28,7 @@ test('Windows MCP cmd launcher runs through cmd.exe without Electron environment
     delete minimalEnvWithoutElectronRunAsNode.ELECTRON_RUN_AS_NODE;
     const result = await new Promise((resolve, reject) => {
       const child = spawn('cmd.exe', ['/d', '/c', wrapperPath, '--data-dir', root], {
+        timeout: 60_000,
         shell: false,
         env: minimalEnvWithoutElectronRunAsNode,
         windowsHide: true,
@@ -89,11 +92,13 @@ function removeScratchRoot(dir) {
 
 async function exerciseClient(config, noteId) {
   const child = spawn(config.command, config.args, {
+    timeout: 60_000,
     env: { ...process.env, ...config.env },
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
   let output = '';
+  const closed = new Promise(resolve => child.once('close', resolve));
   let errors = '';
   child.stderr.on('data', (chunk) => { errors += chunk; });
   let nextId = 0;
@@ -121,6 +126,7 @@ async function exerciseClient(config, noteId) {
     pending.clear();
   };
   child.on('error', failPending);
+  child.stdin.on('error', failPending);
   child.on('exit', (code) => failPending(new Error(`MCP exited ${code}: ${errors}`)));
   const call = (method, params) => new Promise((resolve, reject) => {
     const id = ++nextId;
@@ -153,7 +159,7 @@ async function exerciseClient(config, noteId) {
   } finally {
     child.stdin.end();
     if (child.exitCode === null) child.kill();
-    await new Promise((resolve) => child.exitCode !== null ? resolve() : child.once('exit', resolve));
+    await closed;
   }
 }
 

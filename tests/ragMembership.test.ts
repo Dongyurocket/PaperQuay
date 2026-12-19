@@ -142,12 +142,14 @@ test('membership exclusion waits for an in-flight index write, preserves the ind
   const store = createLibraryStore(appPaths);
   const rag = createRagStore({ ragDatabasePath: appPaths.ragDatabasePath });
   const lock = createPaperRagLock();
-  let releaseWrite: (() => void) | null = null;
+  let markStarted: () => void;
+  let releaseWrite: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
   const commands: Record<string, (args: any) => Promise<unknown>> = {
     async rag_index_document({ request }) {
-      await new Promise<void>((resolve) => {
-        releaseWrite = resolve;
-      });
+      markStarted();
+      await gate;
       rag.indexDocument(request);
     },
     async rag_report_document_index_failure() {},
@@ -179,16 +181,9 @@ test('membership exclusion waits for an in-flight index write, preserves the ind
       withPaperRagLock: lock.withPaperRagLock,
     }, { request: { paperIds: ['paper-1'], enabled: false } });
 
-    await new Promise<void>((resolve) => {
-      const timer = setInterval(() => {
-        if (releaseWrite) {
-          clearInterval(timer);
-          resolve();
-        }
-      }, 5);
-    });
+    await Promise.race([started, writing]);
     assert.equal(store.getPaper('paper-1').ragEnabled, true);
-    releaseWrite?.();
+    releaseWrite();
     await writing;
     const result = await excluding;
     assert.equal(result.failures.length, 0);
@@ -243,12 +238,14 @@ test('clearPaperRagIndex removes paper RAG rows under lock while preserving ragE
   const store = createLibraryStore(appPaths);
   const rag = createRagStore({ ragDatabasePath: appPaths.ragDatabasePath });
   const lock = createPaperRagLock();
-  let releaseWrite: (() => void) | null = null;
+  let markStarted: () => void;
+  let releaseWrite: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const gate = new Promise<void>(resolve => { releaseWrite = resolve; });
   const commands: Record<string, (args: any) => Promise<unknown>> = {
     async rag_index_document({ request }) {
-      await new Promise<void>((resolve) => {
-        releaseWrite = resolve;
-      });
+      markStarted();
+      await gate;
       rag.indexDocument(request);
     },
     async rag_report_document_index_failure() {},
@@ -307,15 +304,8 @@ test('clearPaperRagIndex removes paper RAG rows under lock while preserving ragE
       withPaperRagLock: lock.withPaperRagLock,
     }, { request: { paperId: 'paper-1' } });
 
-    await new Promise<void>((resolve) => {
-      const timer = setInterval(() => {
-        if (releaseWrite) {
-          clearInterval(timer);
-          resolve();
-        }
-      }, 5);
-    });
-    releaseWrite?.();
+    await Promise.race([started, writing]);
+    releaseWrite();
     await writing;
     const cleared = await clearing;
     assert.deepEqual(cleared, { paperId: 'paper-1', removed: true });

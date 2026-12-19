@@ -4,8 +4,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 const { createNoteStore } = require('../electron/backend/noteStore.cjs');
@@ -196,6 +198,7 @@ test('E1: external appSettingsCache patch triggers zero echo IPC writebacks in u
     url: 'http://localhost/',
     pretendToBeVisual: true,
   });
+  test.after(() => dom.window.close());
   const previousGlobals = new Map<string, PropertyDescriptor | undefined>();
   const keys = ['window', 'document', 'navigator', 'HTMLElement', 'CustomEvent', 'Event', 'localStorage'];
   for (const key of keys) {

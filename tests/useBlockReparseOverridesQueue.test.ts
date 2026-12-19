@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
+
+test.after(stopEsbuild);
 
 const dom = new JSDOM('<!doctype html><html><body></body></html>', {
   url: 'http://localhost/',
   pretendToBeVisual: true,
 });
+test.after(() => dom.window.close());
 
 for (const name of ['window', 'document', 'navigator', 'Node', 'Element', 'HTMLElement', 'localStorage']) {
   Object.defineProperty(globalThis, name, {
@@ -139,7 +142,7 @@ const sampleBlocks = [
   { blockId: 'page-2-block-2', pageIndex: 1, blockIndex: 1, type: 'paragraph', content: { text: 'Block 4' } },
 ];
 
-test('saveOverridesBatch writes atomically once and serializes concurrent writes without losing edits', async () => {
+test('saveOverridesBatch writes atomically once and serializes concurrent writes without losing edits', async (t) => {
   mockStore.diskBlocks = {};
   mockStore.writes = [];
   mockStore.inFlightWrites = 0;
@@ -150,6 +153,13 @@ test('saveOverridesBatch writes atomically once and serializes concurrent writes
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
+  t.after(async () => {
+    try {
+      await act(async () => root.unmount());
+    } finally {
+      container.remove();
+    }
+  });
 
   await act(async () => {
     root.render(React.createElement(Harness, {
@@ -203,8 +213,4 @@ test('saveOverridesBatch writes atomically once and serializes concurrent writes
   });
   assert.equal(currentApi().overrides['page-1-block-1'], 'Recovered 1');
 
-  await act(async () => {
-    root.unmount();
-  });
-  container.remove();
 });

@@ -36,7 +36,7 @@ async function waitForDebugTarget(port, timeoutMs = 90_000) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) });
       const targets = await response.json();
       const page = targets.find((target) => target.type === 'page' && /index\.html/.test(target.url));
       if (page?.webSocketDebuggerUrl) return page;
@@ -54,11 +54,20 @@ class CdpConnection {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
+    ws.addEventListener('close', () => {
+      for (const request of this.pending.values()) {
+        clearTimeout(request.timer);
+        request.reject(new Error(`CDP disconnected: ${request.method}`));
+      }
+      this.pending.clear();
+      this.listeners.clear();
+    });
     ws.addEventListener('message', (event) => {
       const message = JSON.parse(event.data);
       if (message.id) {
         const pending = this.pending.get(message.id);
         if (!pending) return;
+        clearTimeout(pending.timer);
         this.pending.delete(message.id);
         if (message.error) pending.reject(new Error(`${message.error.message} (${pending.method})`));
         else pending.resolve(message.result);
@@ -80,8 +89,12 @@ class CdpConnection {
     const id = this.nextId;
     this.nextId += 1;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, method });
       this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, 90_000);
+      this.pending.set(id, { resolve, reject, method, timer });
     });
   }
 
@@ -145,13 +158,16 @@ export async function launchPaperQuay(options = {}) {
 
   let lastError = '';
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    let ws;
     try {
       const target = await waitForDebugTarget(port);
-      const ws = new WebSocket(target.webSocketDebuggerUrl);
+      ws = new WebSocket(target.webSocketDebuggerUrl);
+      let openTimer;
       await new Promise((resolve, reject) => {
+        openTimer = setTimeout(() => reject(new Error('CDP connection timeout')), 15_000);
         ws.addEventListener('open', resolve, { once: true });
         ws.addEventListener('error', () => reject(new Error('CDP websocket failed to open')), { once: true });
-      });
+      }).finally(() => clearTimeout(openTimer));
       const cdp = new CdpConnection(ws);
       await cdp.send('Runtime.enable');
       await cdp.send('Page.enable');
@@ -192,14 +208,19 @@ export async function launchPaperQuay(options = {}) {
           return result.result?.value;
         },
         async reload() {
-          const loaded = new Promise((resolve) => {
-            const off = cdp.on('Page.loadEventFired', () => {
-              off();
-              resolve();
-            });
+          /** @type {() => void} */
+          let off;
+          let timer;
+          const loaded = new Promise((resolve, reject) => {
+            off = cdp.on('Page.loadEventFired', resolve);
+            timer = setTimeout(() => reject(new Error('CDP page reload timeout')), 60_000);
           });
-          await cdp.send('Page.reload', { ignoreCache: true });
-          await loaded;
+          try {
+            await Promise.all([cdp.send('Page.reload', { ignoreCache: true }), loaded]);
+          } finally {
+            clearTimeout(timer);
+            off();
+          }
           await this.waitFor(`document.readyState === 'complete' && Boolean(window.paperquay)`, {
             timeoutMs: 60_000,
           });
@@ -281,7 +302,8 @@ export async function launchPaperQuay(options = {}) {
           if (exited) return exited;
           if (process.platform === 'win32') {
             await new Promise((resolve) => {
-              spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }).on('exit', resolve);
+              spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 15_000 })
+                .once('error', () => child.kill()).once('close', resolve);
             });
           } else {
             child.kill('SIGTERM');
@@ -295,6 +317,7 @@ export async function launchPaperQuay(options = {}) {
       };
       return controller;
     } catch (error) {
+      ws?.close();
       lastError = error instanceof Error ? error.message : String(error);
       await new Promise((resolve) => setTimeout(resolve, 500));
     }

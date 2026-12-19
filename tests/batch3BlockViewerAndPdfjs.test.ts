@@ -3,12 +3,14 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
-import { build } from 'esbuild';
+import { build, stop as stopEsbuild } from 'esbuild';
 import { JSDOM } from 'jsdom';
 
 import { buildRenderableBlocks } from '../src/services/mineru.ts';
 import { assessMineruParseQuality } from '../src/features/reader/parseQuality.ts';
 import type { MineruPage, PositionedMineruBlock } from '../src/types/reader.ts';
+
+test.after(stopEsbuild);
 
 const require = createRequire(import.meta.url);
 
@@ -104,6 +106,7 @@ test('sliding window render count with memoized BlockItem causes 0 re-renders on
   assert.equal(typeof areBlockItemPropsEqual, 'function');
 
   const dom = new JSDOM('<!doctype html><div id="root"></div>');
+  test.after(() => dom.window.close());
   const prevGlobals = {
     window: globalThis.window,
     document: globalThis.document,
@@ -117,6 +120,7 @@ test('sliding window render count with memoized BlockItem causes 0 re-renders on
     IS_REACT_ACT_ENVIRONMENT: true,
   });
 
+  let root: ReturnType<typeof createRoot>;
   try {
     const renderCounts = new Map<string, number>();
     const TrackedBlockItem = React.memo(function TrackedBlockItem(props: { renderable: { block: PositionedMineruBlock } }) {
@@ -159,7 +163,7 @@ test('sliding window render count with memoized BlockItem causes 0 re-renders on
     }
 
     const container = dom.window.document.getElementById('root')!;
-    const root = createRoot(container);
+    root = createRoot(container);
 
     await act(async () => {
       root.render(React.createElement(WindowHarness, { start: 0, end: 8 }));
@@ -180,12 +184,12 @@ test('sliding window render count with memoized BlockItem causes 0 re-renders on
       );
     }
     assert.equal(renderCounts.get(allBlocks[8].blockId), 1, 'newly entered block mounts exactly once');
-
-    await act(async () => {
-      root.unmount();
-    });
   } finally {
-    Object.assign(globalThis, prevGlobals);
+    try {
+      await act(async () => root?.unmount());
+    } finally {
+      Object.assign(globalThis, prevGlobals);
+    }
   }
 });
 
@@ -271,6 +275,7 @@ test('BlockViewer drag selection shrinks back, unlocks on pointercancel/blur, co
   const BlockViewer = mod.exports.default;
 
   const dom = new JSDOM('<!doctype html><div id="root"></div>', { pretendToBeVisual: true });
+  test.after(() => dom.window.close());
   const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
   let nextRafId = 1;
   dom.window.requestAnimationFrame = (cb: FrameRequestCallback) => {
@@ -327,6 +332,7 @@ test('BlockViewer drag selection shrinks back, unlocks on pointercancel/blur, co
     },
   });
 
+  let root: ReturnType<typeof createRoot>;
   try {
     // Create 80 blocks so virtual window only mounts a subset around scrollTop.
     const blocks = Array.from({ length: 80 }, (_, index) => makeBlock(index, {
@@ -349,7 +355,7 @@ test('BlockViewer drag selection shrinks back, unlocks on pointercancel/blur, co
     const stableOnTextSelect = () => {};
 
     const container = dom.window.document.getElementById('root')!;
-    const root = createRoot(container);
+    root = createRoot(container);
 
     const renderViewer = async (translations: Record<string, string> = {}) => {
       await act(async () => {
@@ -564,12 +570,12 @@ test('BlockViewer drag selection shrinks back, unlocks on pointercancel/blur, co
       false,
       'window blur must unlock isPointerSelectingRef and unpin collapsed anchor block',
     );
-
-    await act(async () => {
-      root.unmount();
-    });
   } finally {
-    Object.assign(globalThis, prevGlobals);
+    try {
+      await act(async () => root?.unmount());
+    } finally {
+      Object.assign(globalThis, prevGlobals);
+    }
   }
 });
 
@@ -954,6 +960,7 @@ test('ReaderWorkspace refreshes pdfjsRecoveredSlots in-session when background P
   new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(require, mod, mod.exports);
 
   const dom = new JSDOM('<!doctype html><div id="root"></div>');
+  test.after(() => dom.window.close());
   const prevGlobals = {
     window: globalThis.window,
     document: globalThis.document,
@@ -972,9 +979,10 @@ test('ReaderWorkspace refreshes pdfjsRecoveredSlots in-session when background P
     },
   });
 
+  let root: ReturnType<typeof createRoot>;
   try {
     const container = dom.window.document.getElementById('root')!;
-    const root = createRoot(container);
+    root = createRoot(container);
     const noop = () => {};
     const props = {
       active: true,
@@ -1196,11 +1204,11 @@ test('ReaderWorkspace refreshes pdfjsRecoveredSlots in-session when background P
       'ReaderWorkspace must immediately refresh pdfjsRecoveredSlots in-session when background repair completes',
     );
     assert.ok(observedRecoveredSlots.includes(2));
-
-    await act(async () => {
-      root.unmount();
-    });
   } finally {
-    Object.assign(globalThis, prevGlobals);
+    try {
+      await act(async () => root?.unmount());
+    } finally {
+      Object.assign(globalThis, prevGlobals);
+    }
   }
 });

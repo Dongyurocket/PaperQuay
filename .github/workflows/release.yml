@@ -23,6 +23,7 @@ jobs:
   verify:
     name: Verify before packaging
     runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -103,7 +104,20 @@ jobs:
         run: node scripts/mcp-doctor.cjs --ci
 
       - name: Run tests
+        timeout-minutes: 15
         run: npm test
+        env:
+          PAPERQUAY_TEST_DIAGNOSTICS: "1"
+
+      - name: Upload test process diagnostics
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-diagnostics-${{ github.run_attempt }}
+          path: .tmp-work/test-diagnostics
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Headless UI and axe accessibility smoke
         run: node --test tests/axeAudit.test.mjs
