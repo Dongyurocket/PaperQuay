@@ -1,27 +1,25 @@
 # PaperQuay v{{VERSION}}
 
-## 拖动与交互性能
+## RetainPDF v5.0.8–v5.2.0 对齐与修复
 
-- 阅读分栏、问答侧栏、文库分类/详情栏和浮动问答标题栏统一接入按帧合并的拖动会话；拖动中只更新裁剪或合成层预览，松手时一次提交并持久化。支持 `Esc` 取消，并补齐指针取消、窗口失焦与捕获丢失收尾。
-- 窗口缩小时助手栏与浮动面板会按当前可视范围重新夹取；拖动中窗口变化不提前写入存储，释放或取消后一次收口。
-- PDF 和结构块窗格在拖动期间不再逐帧执行最终适配、页面重绘或高度测量；释放后每个窗格只收口一次。阅读热力图采样同步暂停。
-- 移除阅读器与空分栏承载内容的重型宽度过渡，减轻开合侧栏和模式切换时的连续重排。
-- 文库后台刷新、摘要/MinerU 状态、阅读进度、原生更新和文件位置检查在拖动结束后合并提交。
-- 浮动问答拖动使用合成层位移，图谱滑杆改为释放提交且偏好尾随合并保存。
+- **探针与冷启动稳定性**：拆分 `/health`（`1500ms`）与 `/api/v1/capabilities`（`8000ms` + 30 秒缓存）超时，区分 404/405 简易服务与冷启动慢响应，消除误判未运行与重复拉起进程的问题。
+- **默认参数与严格校验对齐**：默认 `batch_size` 切换为 `1`；空或官方 `paddleApiUrl` 不再强填默认地址以保留本地自动分片与 `>100MB` 豁免；修复 `translationOptions` 与 `developerConfig.translationOptions` 双 schema 优先级；收紧 `reasoning_effort` 与 `rpr_font_weight`（`300|400`）白名单并清理已淘汰选项。
+- **阶段重试与长文档超时**：翻译阶段重试默认透传 `bypass_cache: true`，彻底重跑支持 `mode: "current_settings"`（旧版自动回退 `from_stage`）；支持 `credential_ref` 时默认 `runtime.timeout_seconds` 对齐 `1800s` 以启用 RetainPDF v5.0.9+ 长文档自适应放宽（最长 4 小时）。
+- **零配置兜底与元信息**：读取 `runtime-ports.json` 的 `app_version`/`mcp_compatible` 与 `capabilities.render_engines.rpr_fit`，缺 `desktop-config.json` 时可按 `capabilities.defaults` 与 `credential_ref` 兜底就绪。
 
-## 问答与流式渲染
+## 详情面板重渲染闭环
 
-- 流式 Markdown 按稳定块和增长尾段分段渲染，历史消息不随每个增量重渲染，已完成块复用解析结果且不污染流式前缀缓存。
-- HTML 回答在流式阶段显示有界源码预览，收流后一次性挂载沙盒 iframe；高度只在可见与收缩放时更新。
-- 已完成聊天消息启用离屏跳过布局，并排除流式行、悬停/焦点行和展开区域；问答拖动结束后自动校正贴底位置。
+- 修复 `RetainPdfTranslationPanel` 对真实 RetainPDF `stage-actions` 响应结构的判定缺陷，恢复「原地重渲染」按钮正常显示。
+- 译版完成（`ready`）态新增紧凑「原地重渲染」与「按当前设置重跑」入口，失败/取消态「彻底重跑」同步复用当前配置。
 
-## 自动化验证
+## MCP 与 Skills 双工具协同
 
-- `lint`、`typecheck`、生产构建、全量测试、版本同步、MCP bundle/doctor、UI 对比度/设计令牌/最小宽度检查与浅深主题 axe 扫描通过。
-- 隔离 Electron 性能基准连续三轮通过：30 页 PDF、480 个结构块、48 条消息与 20 个 iframe 夹具下，阅读分栏拖动帧间隔 P95 中位数为 `18.8ms`，问答侧栏拖动 P95 为 `25ms`；拖动期间 React 提交、PDF canvas 重绘、iframe 重载、块高度测量和栏宽存储写入均为 0，无 `> 50ms` 长帧。
+- PaperQuay MCP `attach_translated_pdf` 新增向后兼容可选参数 `variant`（`'default' | 'sbs'`），对齐双栏对照 PDF 命名变体。
+- 更新 `paperquay-library-manage` Skill、MCP 接入文档与用户手册，补齐与 RetainPDF v5.2.0 原生 MCP v2 的标准联动流程。
 
-## 安装与验证
+## 自动化验证与待复核项
 
-本次自动化性能与布局验证在隔离 `--disable-gpu` 环境中完成，并禁用后台/遮挡节流。真实 GPU 桌面上的 60/120/144Hz 体感、高 DPI 清晰度与安装版交互仍需安装后人工复核。
+- 已通过本机 RetainPDF v5.2.0 只读探针与 `retainpdf_get_status` 干跑验证，以及全套 `lint`、`typecheck`、`build`、`version:check`、`npm audit`、MCP bundle/doctor、Skills 契约同步、UI 对比度/令牌/最小宽度、浅深主题 axe 扫描与全量 `npm test`。
+- 完整 Windows 安装包端到端真实 PDF 翻译、原地重渲染与重跑交互留待安装新版本后人工复核。
 
 下载 `PaperQuay-{{VERSION}}-win-x64.exe` 覆盖安装。发布工作流会校验版本、构建 Windows x64 安装包、`.exe.blockmap` 与 `stable.yml`。

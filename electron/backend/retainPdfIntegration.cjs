@@ -15,7 +15,60 @@ const RETAINPDF_DEFAULT_API_BASE = 'http://127.0.0.1:41000';
 const RETAINPDF_DEFAULT_PADDLE_API_URL = 'https://paddleocr.aistudio-app.com';
 const RETAINPDF_POLL_INTERVAL_MS = positiveInteger(process.env.PAPERQUAY_RETAINPDF_POLL_MS, 2500);
 const RETAINPDF_HEALTH_TIMEOUT_MS = 1500;
+const RETAINPDF_CAPABILITIES_TIMEOUT_MS = 8000;
+const RETAINPDF_CAPABILITIES_CACHE_TTL_MS = 30000;
+const RETAINPDF_CAPABILITIES_CACHE_MAX_ENTRIES = 16;
 const RETAINPDF_LAUNCH_WAIT_MS = 60000;
+const VALID_REASONING_EFFORTS = new Set(['disabled', 'none', 'low', 'medium', 'high']);
+
+/** @type {Map<string, { capabilities: any; expiresAt: number }>} */
+const capabilitiesCache = new Map();
+
+/** @param {string} apiBase @param {number} [now] */
+function getCachedCapabilities(apiBase, now = Date.now()) {
+  const entry = capabilitiesCache.get(apiBase);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    capabilitiesCache.delete(apiBase);
+    return null;
+  }
+  return entry.capabilities;
+}
+
+/** @param {string} apiBase @param {any} capabilities @param {number} [now] */
+function setCachedCapabilities(apiBase, capabilities, now = Date.now()) {
+  if (!apiBase) return;
+  capabilitiesCache.delete(apiBase);
+  while (capabilitiesCache.size >= RETAINPDF_CAPABILITIES_CACHE_MAX_ENTRIES) {
+    const oldestKey = capabilitiesCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    capabilitiesCache.delete(oldestKey);
+  }
+  capabilitiesCache.set(apiBase, {
+    capabilities,
+    expiresAt: now + RETAINPDF_CAPABILITIES_CACHE_TTL_MS,
+  });
+}
+
+/** @param {string} [apiBase] */
+function clearCapabilitiesCache(apiBase = '') {
+  const key = cleanString(apiBase);
+  if (key) {
+    capabilitiesCache.delete(key);
+    return;
+  }
+  capabilitiesCache.clear();
+}
+
+/** @param {unknown} value */
+function normalizePaddleApiUrl(value) {
+  const cleaned = cleanString(value);
+  if (!cleaned) return '';
+  if (cleaned.replace(/\/+$/, '').toLowerCase() === RETAINPDF_DEFAULT_PADDLE_API_URL) {
+    return '';
+  }
+  return cleaned;
+}
 const RETAINPDF_REQUEST_TIMEOUT_MS = 10 * 60 * 1000;
 const RETAINPDF_JOB_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 // starting/uploading 阶段没有可恢复的远端任务；进程崩溃或强制退出后，
@@ -185,7 +238,9 @@ async function readJsonFile(filePath) {
   }
 }
 
-async function candidateApiBases() {
+async function readRuntimePortsMetadata() {
+  /** @type {Map<string, { appVersion: string; mcpCompatible: boolean }>} */
+  const metadataByBase = new Map();
   const bases = [];
   const envBase = normalizeApiBase(process.env.RETAINPDF_API_BASE);
   if (envBase) {
@@ -194,18 +249,30 @@ async function candidateApiBases() {
 
   for (const filePath of retainPdfRuntimePortsFiles()) {
     const payload = await readJsonFile(filePath);
-    const fileBase = normalizeApiBase(payload?.api_base);
+    if (!payload || typeof payload !== 'object') continue;
+    const appVersion = cleanString(payload.app_version ?? payload.appVersion);
+    const mcpCompatible = payload.mcp_compatible === true || payload.mcpCompatible === true;
+    const matchedBases = [];
+    const fileBase = normalizeApiBase(payload.api_base);
     if (fileBase) {
       bases.push(fileBase);
+      matchedBases.push(fileBase);
     }
-    const port = positiveInteger(payload?.api_port, 0);
+    const port = positiveInteger(payload.api_port, 0);
     if (port > 0 && port < 65536) {
-      bases.push(`http://127.0.0.1:${port}`);
+      const portBase = `http://127.0.0.1:${port}`;
+      bases.push(portBase);
+      matchedBases.push(portBase);
+    }
+    for (const base of matchedBases) {
+      if (!metadataByBase.has(base)) {
+        metadataByBase.set(base, { appVersion, mcpCompatible });
+      }
     }
   }
 
   bases.push(RETAINPDF_DEFAULT_API_BASE);
-  return [...new Set(bases)];
+  return { bases: [...new Set(bases)], metadataByBase };
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = RETAINPDF_REQUEST_TIMEOUT_MS) {
@@ -215,7 +282,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = RETAINPDF_REQUEST
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (error) {
     if (error?.name === 'AbortError') {
-      throw new Error('RetainPDF request timed out');
+      throw Object.assign(new Error('RetainPDF request timed out'), { code: 'RETAINPDF_TIMEOUT' });
     }
     throw error;
   } finally {
@@ -358,13 +425,23 @@ async function requestJson(url, options = {}, timeoutMs = RETAINPDF_REQUEST_TIME
   return payload?.data ?? payload;
 }
 
-async function probeRetainPdf(apiBase) {
+/**
+ * @param {string} apiBase
+ * @param {{ bypassCache?: boolean; healthTimeoutMs?: number; capabilitiesTimeoutMs?: number }} [options]
+ */
+async function probeRetainPdf(apiBase, options = {}) {
+  const {
+    bypassCache = false,
+    healthTimeoutMs = RETAINPDF_HEALTH_TIMEOUT_MS,
+    capabilitiesTimeoutMs = RETAINPDF_CAPABILITIES_TIMEOUT_MS,
+  } = options ?? {};
   const result = {
     reachable: false, healthy: false, degraded: false, status: '',
-    db: null, queueDepth: null, runningJobs: null, isFullApi: false, capabilities: null,
+    db: null, queueDepth: null, runningJobs: null, isFullApi: false,
+    capabilities: null, simpleService: false, capabilitiesTimedOut: false, capabilitiesError: '',
   };
   try {
-    const health = await requestJson(`${apiBase}/health`, {}, RETAINPDF_HEALTH_TIMEOUT_MS);
+    const health = await requestJson(`${apiBase}/health`, {}, healthTimeoutMs);
     result.status = cleanString(health?.status);
     result.reachable = ['up', 'degraded'].includes(result.status);
     result.healthy = result.status === 'up';
@@ -372,43 +449,121 @@ async function probeRetainPdf(apiBase) {
     result.db = health?.db ?? null;
     result.queueDepth = health?.queue_depth ?? null;
     result.runningJobs = health?.running_jobs ?? null;
-    if (result.reachable) {
-      result.capabilities = await requestJson(`${apiBase}/api/v1/capabilities`, {}, RETAINPDF_HEALTH_TIMEOUT_MS);
-      result.isFullApi = true;
-    }
   } catch {
-    // A healthy simple service (42000) is not the full jobs API.
+    clearCapabilitiesCache(apiBase);
+    return result;
+  }
+  if (!result.reachable) {
+    clearCapabilitiesCache(apiBase);
+    return result;
+  }
+  if (!bypassCache) {
+    const cached = getCachedCapabilities(apiBase);
+    if (cached) {
+      result.capabilities = cached;
+      result.isFullApi = true;
+      return result;
+    }
+  }
+  try {
+    const capabilities = await requestJson(`${apiBase}/api/v1/capabilities`, {}, capabilitiesTimeoutMs);
+    result.capabilities = capabilities;
+    result.isFullApi = true;
+    setCachedCapabilities(apiBase, capabilities);
+  } catch (error) {
+    clearCapabilitiesCache(apiBase);
+    const status = Number(error?.status);
+    result.capabilitiesError = error instanceof Error ? error.message : String(error);
+    if (status === 404 || status === 405) {
+      // A healthy simple service (42000) is not the full jobs API.
+      result.simpleService = true;
+    } else if (error?.code === 'RETAINPDF_TIMEOUT' || /timed out/i.test(result.capabilitiesError)) {
+      result.capabilitiesTimedOut = true;
+    }
   }
   return result;
 }
 
-async function detectRetainPdf() {
+/** @param {{ bypassCache?: boolean; healthTimeoutMs?: number; capabilitiesTimeoutMs?: number }} [options] */
+async function detectRetainPdf(options = {}) {
   const executablePath = findRetainPdfExecutable();
-  for (const apiBase of await candidateApiBases()) {
-    const probe = await probeRetainPdf(apiBase);
+  const { bases, metadataByBase } = await readRuntimePortsMetadata();
+  let timedOutCandidate = null;
+  for (const apiBase of bases) {
+    const probe = await probeRetainPdf(apiBase, options);
+    const runtimeMeta = metadataByBase.get(apiBase) ?? { appVersion: '', mcpCompatible: false };
+    const appVersion = runtimeMeta.appVersion || cleanString(probe.capabilities?.app_version ?? probe.capabilities?.version);
+    const mcpCompatible = runtimeMeta.mcpCompatible;
     if (probe.reachable && probe.isFullApi) {
-      return { ...probe, running: true, apiBase, executablePath };
+      return {
+        ...probe,
+        running: true,
+        apiBase,
+        executablePath,
+        appVersion,
+        mcpCompatible,
+      };
+    }
+    if (probe.reachable && probe.capabilitiesTimedOut && !timedOutCandidate) {
+      timedOutCandidate = {
+        ...probe,
+        running: false,
+        apiBase,
+        executablePath,
+        appVersion,
+        mcpCompatible,
+      };
     }
   }
-  return { running: false, apiBase: '', executablePath, degraded: false, status: '', capabilities: null };
+  if (timedOutCandidate) {
+    return timedOutCandidate;
+  }
+  return {
+    running: false,
+    apiBase: '',
+    executablePath,
+    degraded: false,
+    status: '',
+    capabilities: null,
+    simpleService: false,
+    capabilitiesTimedOut: false,
+    capabilitiesError: '',
+    appVersion: '',
+    mcpCompatible: false,
+  };
 }
 
 async function waitForRetainPdf(timeoutMs = RETAINPDF_LAUNCH_WAIT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const detected = await detectRetainPdf();
+    const detected = await detectRetainPdf({ bypassCache: true });
     if (detected.running) {
       return detected;
     }
     await delay(1000);
   }
-  return detectRetainPdf();
+  return detectRetainPdf({ bypassCache: true });
 }
 
+/**
+ * @param {{
+ *   spawnFn?: typeof spawn;
+ *   detectFn?: () => Promise<{ running: boolean; apiBase?: string; executablePath?: string; capabilitiesTimedOut?: boolean; [key: string]: any }>;
+ *   waitFn?: () => Promise<{ running: boolean; apiBase?: string; executablePath?: string; [key: string]: any }>;
+ * }} [options]
+ */
 async function ensureRetainPdfRunning({ spawnFn = spawn, detectFn = detectRetainPdf, waitFn = waitForRetainPdf } = {}) {
   const detected = await detectFn();
   if (detected.running) {
     return detected;
+  }
+  if (detected.capabilitiesTimedOut) {
+    // Service answered /health but /capabilities timed out during cold start: wait rather than spawning a duplicate instance.
+    const waited = await waitFn();
+    if (waited?.running) {
+      return waited;
+    }
+    throw new Error('RetainPDF 服务正在启动但能力探测超时，请稍后重试');
   }
   if (!detected.executablePath) {
     throw new Error('未找到本机安装的 RetainPDF，请先安装或设置 RETAINPDF_EXE');
@@ -460,6 +615,58 @@ async function readRetainPdfDesktopConfig() {
   throw new Error('未找到 RetainPDF 桌面配置，请先启动 RetainPDF 并完成 OCR 与翻译模型设置');
 }
 
+/** @param {any} capabilities */
+function syntheticDesktopConfigFromCapabilities(capabilities) {
+  if (capabilities?.supports_desktop_credential_ref !== true) {
+    return null;
+  }
+  const defaults = isPlainObject(capabilities?.defaults) ? capabilities.defaults : {};
+  const desktopCreds = isPlainObject(capabilities?.desktop_credentials) ? capabilities.desktop_credentials : {};
+  const rawProvider = cleanString(defaults.ocr_provider ?? defaults.ocrProvider).toLowerCase();
+  let ocrProvider = rawProvider === 'mineru' ? 'mineru' : rawProvider === 'paddle' ? 'paddle' : '';
+  if (!ocrProvider) {
+    ocrProvider = desktopCreds.has_mineru_token === true && desktopCreds.has_paddle_token !== true
+      ? 'mineru'
+      : 'paddle';
+  }
+  const model = cleanString(defaults.translation_model ?? defaults.translationModel);
+  const baseUrl = cleanString(defaults.translation_base_url ?? defaults.translationBaseUrl);
+  const renderEngine = cleanString(defaults.render_engine ?? defaults.renderEngine);
+  return {
+    ocrProvider,
+    ...(model ? { model } : {}),
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(renderEngine ? { renderConfig: { engine: renderEngine } } : {}),
+  };
+}
+
+/** @param {any} detected */
+async function loadRetainPdfDesktopConfig(detected) {
+  try {
+    return await readRetainPdfDesktopConfig();
+  } catch (error) {
+    if (detected?.running && detected?.capabilities?.supports_desktop_credential_ref === true) {
+      const syntheticRaw = syntheticDesktopConfigFromCapabilities(detected.capabilities);
+      if (syntheticRaw) {
+        return { configPath: '', raw: syntheticRaw, fromCapabilitiesDefaults: true };
+      }
+    }
+    throw error;
+  }
+}
+
+/** @param {unknown} obj @returns {Record<string, any>} */
+function stripNestedConfigContainers(obj) {
+  if (!isPlainObject(obj)) return {};
+  /** @type {Record<string, any>} */
+  const result = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (key === 'options' || key === 'translationOptions' || key === 'renderConfig') continue;
+    if (value !== undefined) result[key] = value;
+  }
+  return result;
+}
+
 /** @param {any} raw @param {{ capabilities?: any; secrets?: Record<string, any>; env?: NodeJS.ProcessEnv; pendingCredentialRefCheck?: boolean }} [options] */
 function normalizeRetainPdfDesktopConfig(raw, {
   capabilities = null, secrets = {}, env = process.env, pendingCredentialRefCheck = false,
@@ -472,13 +679,11 @@ function normalizeRetainPdfDesktopConfig(raw, {
   const providerOptions = ocrOptions[provider] && typeof ocrOptions[provider] === 'object'
     ? ocrOptions[provider]
     : {};
-  const developer = {
-    ...(isPlainObject(source.translationOptions)
-      ? source.translationOptions
-      : {}),
-    ...(isPlainObject(source.developerConfig)
-      ? source.developerConfig
-      : {}),
+  const developerConfig = isPlainObject(source.developerConfig) ? source.developerConfig : {};
+  const topLevelTranslationOptions = isPlainObject(source.translationOptions) ? source.translationOptions : {};
+  const taskOptions = {
+    ...stripNestedConfigContainers(developerConfig),
+    ...stripNestedConfigContainers(topLevelTranslationOptions),
   };
 
   const desktopToken = provider === 'paddle' ? source.paddleToken : source.mineruToken;
@@ -504,9 +709,9 @@ function normalizeRetainPdfDesktopConfig(raw, {
     'env:RETAIN_TRANSLATION_API_KEY', [secrets.retainPdfTranslationApiKey, env.RETAINPDF_TRANSLATION_API_KEY],
   );
   const token = ocrCredential.value;
-  const model = cleanString(developer.model) || cleanString(source.model) || 'deepseek-flash';
-  const baseUrl = cleanString(developer.baseUrl) || cleanString(source.baseUrl) || 'https://api.deepseek.com/v1';
-  const url = cleanString(developer.url) || cleanString(source.url);
+  const model = cleanString(taskOptions.model) || cleanString(source.model) || 'deepseek-flash';
+  const baseUrl = cleanString(taskOptions.baseUrl) || cleanString(source.baseUrl) || 'https://api.deepseek.com/v1';
+  const url = cleanString(taskOptions.url) || cleanString(source.url);
   const apiKey = translationCredential.value;
 
   const ocr = provider === 'paddle'
@@ -515,7 +720,7 @@ function normalizeRetainPdfDesktopConfig(raw, {
         paddle_token: token,
         model_version: 'vlm',
         language: 'ch',
-        paddle_api_url: cleanString(providerOptions.paddleApiUrl) || RETAINPDF_DEFAULT_PADDLE_API_URL,
+        paddle_api_url: normalizePaddleApiUrl(providerOptions.paddleApiUrl),
         paddle_model: cleanString(providerOptions.paddleModel) || 'PaddleOCR-VL-1.6',
       }
     : {
@@ -547,74 +752,95 @@ function normalizeRetainPdfDesktopConfig(raw, {
   if (provider === 'mineru') {
     for (const [camel, snake] of [
       ['isOcr', 'is_ocr'], ['noCache', 'no_cache'], ['cacheTolerance', 'cache_tolerance'],
-      ['extraFormats', 'extra_formats'], ['pollInterval', 'poll_interval'], ['pollTimeout', 'poll_timeout'],
+      ['pollInterval', 'poll_interval'], ['pollTimeout', 'poll_timeout'],
     ]) {
       const value = providerOptions[camel] ?? providerOptions[snake];
       if (value !== undefined && value !== null) ocr[snake] = value;
     }
   }
 
+  const rawTranslationMode = cleanString(taskOptions.translationMode);
+  const translationMode = !rawTranslationMode || rawTranslationMode.toLowerCase() === 'precise'
+    ? 'sci'
+    : rawTranslationMode;
   const translation = {
-    mode: cleanString(developer.translationMode) || 'sci',
-    math_mode: cleanString(developer.mathMode) || 'direct_typst',
+    mode: translationMode,
+    math_mode: cleanString(taskOptions.mathMode) || 'direct_typst',
     model,
     base_url: baseUrl,
     api_key: apiKey,
-    workers: nonNegativeInteger(developer.workers, 0),
-    batch_size: positiveInteger(developer.batchSize, 8),
-    classify_batch_size: positiveInteger(developer.classifyBatchSize, 12),
-    rule_profile_name: cleanString(developer.ruleProfileName ?? developer.rule_profile_name) || 'general_sci',
-    custom_rules_text: cleanString(developer.customRulesText),
-    glossary_id: cleanString(developer.glossaryId || developer.glossary_id),
+    workers: nonNegativeInteger(taskOptions.workers, 0),
+    batch_size: positiveInteger(taskOptions.batchSize, 1),
+    classify_batch_size: positiveInteger(taskOptions.classifyBatchSize, 12),
+    rule_profile_name: cleanString(taskOptions.ruleProfileName ?? taskOptions.rule_profile_name) || 'general_sci',
+    custom_rules_text: cleanString(taskOptions.customRulesText),
+    glossary_id: cleanString(taskOptions.glossaryId || taskOptions.glossary_id),
     glossary_entries: [],
-    skip_title_translation: developer.translateTitles === false,
+    skip_title_translation: taskOptions.translateTitles === false,
   };
   if (translationCredential.reference) translation.credential_ref = translationCredential.reference;
   for (const [camel, snake] of [['contextMode', 'context_mode'], ['glossaryMode', 'glossary_mode'], ['memoryMode', 'memory_mode']]) {
-    const value = cleanString(developer[camel] ?? developer[snake]).toLowerCase();
+    const value = cleanString(taskOptions[camel] ?? taskOptions[snake]).toLowerCase();
     if (value) translation[snake] = ({ none: 'off', full: 'all' })[value] ?? value;
   }
-  translation.options = { ...(isPlainObject(developer.options) ? developer.options : {}) };
-  for (const options of [source.translationOptions, developer.translationOptions, source.developerConfig]) {
-    if (!isPlainObject(options)) continue;
-    for (const key of [
-      'engine', 'agent_structure', 'read_first', 'review', 'tables', 'toc', 'toc_context',
-      'repair_profile', 'stream', 'allow_partial_export',
-    ]) {
+
+  const knownEngineKeys = [
+    'engine', 'agent_structure', 'read_first', 'review', 'tables', 'toc', 'toc_context',
+    'repair_profile', 'stream', 'allow_partial_export',
+  ];
+  const applyKnownEngineOptions = (target, optionsSource) => {
+    if (!isPlainObject(optionsSource)) return;
+    for (const key of knownEngineKeys) {
       const camel = key.replace(/_([a-z])/g, (_match, letter) => letter.toUpperCase());
-      const value = options[key] ?? options[camel];
-      if (value !== undefined && value !== null) translation.options[key] = value;
+      const value = optionsSource[key] ?? optionsSource[camel];
+      if (value !== undefined && value !== null) target[key] = value;
     }
+  };
+  translation.options = {};
+  if (isPlainObject(developerConfig.options)) {
+    Object.assign(translation.options, developerConfig.options);
   }
+  applyKnownEngineOptions(translation.options, developerConfig);
+  applyKnownEngineOptions(translation.options, topLevelTranslationOptions);
+  if (isPlainObject(topLevelTranslationOptions.options)) {
+    Object.assign(translation.options, topLevelTranslationOptions.options);
+    applyKnownEngineOptions(translation.options, topLevelTranslationOptions.options);
+  }
+  applyKnownEngineOptions(translation.options, developerConfig.translationOptions);
+  if (typeof translation.options.toc_context === 'string' && translation.options.toc_context.trim().toLowerCase() === 'rules') {
+    translation.options.toc_context = 'off';
+  }
+
   if (url) {
     translation.url = url;
   }
-  const temperature = finiteNumber(developer.temperature);
+  const temperature = finiteNumber(taskOptions.temperature);
   if (temperature !== null) {
     translation.temperature = temperature;
   }
-  const topP = finiteNumber(developer.topP);
+  const topP = finiteNumber(taskOptions.topP);
   if (topP !== null) {
     translation.top_p = topP;
   }
-  const legacyTimeout = finiteNumber(developer.timeoutSeconds);
-  const timeoutSeconds = finiteNumber(developer.translationTimeoutSeconds
+  const legacyTimeout = finiteNumber(taskOptions.timeoutSeconds);
+  const timeoutSeconds = finiteNumber(taskOptions.translationTimeoutSeconds
     ?? (legacyTimeout !== null && legacyTimeout <= 300 ? legacyTimeout : undefined));
   if (timeoutSeconds !== null && timeoutSeconds > 0) {
     translation.timeout_seconds = Math.floor(timeoutSeconds);
   }
-  const maxRetries = finiteNumber(developer.maxRetries);
+  const maxRetries = finiteNumber(taskOptions.maxRetries);
   if (maxRetries !== null && maxRetries >= 0) {
     translation.max_retries = Math.floor(maxRetries);
   }
-  const reasoningEffort = cleanString(developer.reasoningEffort);
-  if (reasoningEffort && reasoningEffort !== 'auto') {
+  const reasoningEffort = cleanString(taskOptions.reasoningEffort).toLowerCase();
+  if (VALID_REASONING_EFFORTS.has(reasoningEffort)) {
     translation.reasoning_effort = reasoningEffort;
   }
 
-  const processTimeoutSeconds = developer.processTimeoutSeconds
+  const processTimeoutSeconds = taskOptions.processTimeoutSeconds
     ?? (legacyTimeout !== null && legacyTimeout > 300 ? legacyTimeout : undefined);
-  const renderConfig = source.renderConfig ?? source.developerConfig?.renderConfig ?? source.renderOptions ?? {};
+  const defaultProcessTimeoutSeconds = capabilities?.supports_desktop_credential_ref === true ? 1800 : 7200;
+  const renderConfig = source.renderConfig ?? developerConfig.renderConfig ?? source.renderOptions ?? {};
   const renderNumber = (value) => (
     typeof value === 'number' || (typeof value === 'string' && value.trim())
       ? finiteNumber(value)
@@ -624,7 +850,7 @@ function normalizeRetainPdfDesktopConfig(raw, {
   const render = {
     engine: engine === 'rpr' ? 'rpr_fit' : ['typst', 'rpr_fit'].includes(engine) ? engine : 'typst',
     render_mode: cleanString(renderConfig.renderMode ?? renderConfig.render_mode) || 'auto',
-    compile_workers: nonNegativeInteger(renderNumber(renderConfig.compileWorkers ?? renderConfig.compile_workers ?? developer.compileWorkers), 0),
+    compile_workers: nonNegativeInteger(renderNumber(renderConfig.compileWorkers ?? renderConfig.compile_workers ?? taskOptions.compileWorkers), 0),
   };
   for (const key of [
     'typst_font_family', 'font_unify_mode', 'source_cleanup_strategy', 'translated_pdf_name',
@@ -644,7 +870,7 @@ function normalizeRetainPdfDesktopConfig(raw, {
       if (number === null) continue;
       if (key === 'rpr_font_weight') {
         const weight = Math.floor(number);
-        if (weight > 0 && weight <= 65535) render[key] = weight;
+        if (weight === 300 || weight === 400) render[key] = weight;
       } else if (key === 'pdf_compress_dpi') {
         const dpi = Math.floor(number);
         if (number >= 0 && Number.isSafeInteger(dpi)) render[key] = dpi;
@@ -673,7 +899,7 @@ function normalizeRetainPdfDesktopConfig(raw, {
     credentialEncryptedInRetainPdf: isEncryptedRetainPdfCredential(desktopToken) || isEncryptedRetainPdfCredential(desktopKey),
     pendingCredentialRefCheck: pendingCredentialRefCheck && missing.length > 0 && encryptedMissing.every(Boolean),
     ocr, translation, render,
-    runtime: { timeout_seconds: positiveInteger(processTimeoutSeconds, 7200) },
+    runtime: { timeout_seconds: positiveInteger(processTimeoutSeconds, defaultProcessTimeoutSeconds) },
   };
 }
 
@@ -900,10 +1126,36 @@ async function getRetainPdfStageActions(apiBase, jobId) {
   return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/stage-actions`, {}, 60000);
 }
 
-/** @param {{idempotencyKey?: string}} [options] */
+/** @param {any} error */
+function isUnsupportedRetryModeError(error) {
+  if (error?.status !== 400) return false;
+  const haystack = [
+    error?.errorCode,
+    error?.message,
+    error?.payload?.message,
+    error?.payload?.error?.message,
+    error?.payload?.error?.code,
+  ].map(cleanString).join(' ').toLowerCase();
+  return (
+    haystack.includes('unsupported retry mode')
+    || haystack.includes('unsupported_retry_mode')
+    || haystack.includes('invalid_retry_mode')
+    || haystack.includes('current_settings')
+    || (haystack.includes('retry mode') && (haystack.includes('invalid') || haystack.includes('unsupported') || haystack.includes('unknown')))
+    || (haystack.includes('mode') && haystack.includes('from_stage'))
+  );
+}
+
+/**
+ * @param {string} apiBase
+ * @param {string} jobId
+ * @param {{ stage?: string; mode?: string; create_new_job?: boolean; force_full_reprocess?: boolean; bypass_cache?: boolean; overrides?: Record<string, any> }} request
+ * @param {{ idempotencyKey?: string }} [options]
+ */
 async function retryRetainPdfStage(apiBase, jobId, request, options = {}) {
   const validJobId = assertValidRetainPdfJobId(jobId);
   const { idempotencyKey } = options;
+  const mode = request?.mode === 'current_settings' ? 'current_settings' : 'from_stage';
   return requestJson(`${apiBase}/api/v1/jobs/${encodeURIComponent(validJobId)}/retry-stage`, {
     method: 'POST',
     headers: {
@@ -912,9 +1164,10 @@ async function retryRetainPdfStage(apiBase, jobId, request, options = {}) {
     },
     body: JSON.stringify({
       stage: request?.stage,
-      mode: 'from_stage',
+      mode,
       create_new_job: request?.create_new_job === true,
       force_full_reprocess: request?.force_full_reprocess === true,
+      bypass_cache: Boolean(request?.bypass_cache),
       overrides: request?.overrides && typeof request.overrides === 'object' ? request.overrides : {},
     }),
   }, RETAINPDF_REQUEST_TIMEOUT_MS);
@@ -1289,7 +1542,7 @@ function createRetainPdfIntegration(context) {
         return;
       }
 
-      const { configPath, raw } = await readRetainPdfDesktopConfig();
+      const { configPath, raw } = await loadRetainPdfDesktopConfig(running);
       const config = await normalizedConfig(raw, running);
       if (!config.ready) {
         throw new Error(`RetainPDF 配置不完整：${config.missing.join('、')}`);
@@ -1440,7 +1693,7 @@ function createRetainPdfIntegration(context) {
       if (!detected.running && !detected.executablePath) {
         throw new Error('未找到本机安装的 RetainPDF，请先安装或设置 RETAINPDF_EXE');
       }
-      const { configPath, raw } = await readRetainPdfDesktopConfig();
+      const { configPath, raw } = await loadRetainPdfDesktopConfig(detected);
       const config = await normalizedConfig(raw, detected);
       if (!config.ready && !config.pendingCredentialRefCheck) {
         throw new Error(`RetainPDF 配置不完整：${config.missing.join('、')}。请先在 RetainPDF 设置中完成配置`);
@@ -1514,7 +1767,7 @@ function createRetainPdfIntegration(context) {
     let config = null;
     let configPath = '';
     try {
-      const loaded = await readRetainPdfDesktopConfig();
+      const loaded = await loadRetainPdfDesktopConfig(detected);
       configPath = loaded.configPath;
       config = await normalizedConfig(loaded.raw, detected);
     } catch {
@@ -1525,6 +1778,9 @@ function createRetainPdfIntegration(context) {
       degraded: detected.degraded === true,
       healthStatus: detected.status || '',
       supportsDesktopCredentialRef: detected.capabilities?.supports_desktop_credential_ref === true,
+      appVersion: cleanString(detected.appVersion || detected.capabilities?.app_version || detected.capabilities?.version),
+      mcpCompatible: detected.mcpCompatible === true,
+      rprFitAvailable: detected.capabilities?.render_engines?.rpr_fit?.available === true,
       installed: Boolean(detected.executablePath),
       running: detected.running,
       apiBase: detected.apiBase,
@@ -1563,6 +1819,15 @@ function createRetainPdfIntegration(context) {
   }
 
   /**
+   * @param {{
+   *   paperId: string;
+   *   stage: 'ocr' | 'translation' | 'render';
+   *   createNewJob?: boolean;
+   *   forceFullReprocess?: boolean;
+   *   allowPartialExport?: boolean;
+   *   bypassCache?: boolean;
+   *   useCurrentSettings?: boolean;
+   * }} params
    * @returns {Promise<ReturnType<typeof publicJobRecord> & {attachedToActiveDerivedJob?: boolean}>}
    */
   async function retryStage({
@@ -1571,6 +1836,8 @@ function createRetainPdfIntegration(context) {
     createNewJob = true,
     forceFullReprocess = false,
     allowPartialExport = false,
+    bypassCache,
+    useCurrentSettings = false,
   }) {
     await ready;
     const targetPaperId = cleanString(paperId);
@@ -1595,6 +1862,42 @@ function createRetainPdfIntegration(context) {
       const detected = await ensureFn();
       if (!detected.running || !detected.apiBase) throw new Error('RetainPDF 服务未运行');
 
+      const shouldUseCurrentSettings = stage === 'ocr'
+        && forceFullReprocess === true
+        && useCurrentSettings === true;
+      const resolvedBypassCache = typeof bypassCache === 'boolean'
+        ? bypassCache
+        : stage === 'translation';
+      const fallbackOverrides = allowPartialExport === true
+        ? { translation: { options: { allow_partial_export: true } } }
+        : {};
+      /** @type {Record<string, any>} */
+      let overrides = fallbackOverrides;
+      let mode = 'from_stage';
+      if (shouldUseCurrentSettings) {
+        const { raw } = await loadRetainPdfDesktopConfig(detected);
+        const config = await normalizedConfig(raw, detected);
+        if (containsEncryptedCredential([config.ocr, config.translation, config.render])) {
+          throw Object.assign(new Error('RetainPDF encrypted_credential_rejected：凭证已加密，请升级 RetainPDF 或在 PaperQuay 设置填写覆盖凭证'), {
+            errorCode: 'encrypted_credential_rejected',
+          });
+        }
+        if (!config.ready) {
+          throw new Error(`RetainPDF 配置不完整：${config.missing.join('、')}`);
+        }
+        mode = 'current_settings';
+        overrides = {
+          ocr: { ...config.ocr },
+          translation: allowPartialExport === true
+            ? {
+                ...config.translation,
+                options: { ...(config.translation.options ?? {}), allow_partial_export: true },
+              }
+            : { ...config.translation },
+          render: { ...config.render },
+        };
+      }
+
       record.cancelRequested = false;
       record.status = 'submitting';
       record.stage = stage;
@@ -1609,20 +1912,38 @@ function createRetainPdfIntegration(context) {
       touch(record);
       const request = {
         stage,
-        mode: 'from_stage',
+        mode,
         create_new_job: createNewJob === true,
         force_full_reprocess: forceFullReprocess === true,
-        overrides: allowPartialExport === true
-          ? { translation: { options: { allow_partial_export: true } } }
-          : {},
+        bypass_cache: resolvedBypassCache,
+        overrides,
       };
       try {
-        const response = await retryRetainPdfStage(
-          detected.apiBase,
-          record.jobId,
-          request,
-          { idempotencyKey: stableIdempotencyKey(targetPaperId, record.submissionAttemptKey) },
-        );
+        let response;
+        try {
+          response = await retryRetainPdfStage(
+            detected.apiBase,
+            record.jobId,
+            request,
+            { idempotencyKey: stableIdempotencyKey(targetPaperId, record.submissionAttemptKey) },
+          );
+        } catch (retryError) {
+          if (request.mode === 'current_settings' && isUnsupportedRetryModeError(retryError)) {
+            response = await retryRetainPdfStage(
+              detected.apiBase,
+              record.jobId,
+              {
+                ...request,
+                mode: 'from_stage',
+                force_full_reprocess: true,
+                overrides: fallbackOverrides,
+              },
+              { idempotencyKey: stableIdempotencyKey(targetPaperId, record.submissionAttemptKey, 'fallback-from-stage') },
+            );
+          } else {
+            throw retryError;
+          }
+        }
         const nextJobId = cleanString(response?.job_id ?? response?.jobId);
         if (nextJobId) record.jobId = assertValidRetainPdfJobId(nextJobId);
         if (record.cancelRequested) {
@@ -1712,11 +2033,15 @@ function createRetainPdfIntegration(context) {
 
 module.exports = {
   RETAINPDF_EVENT,
+  RETAINPDF_HEALTH_TIMEOUT_MS,
+  RETAINPDF_CAPABILITIES_TIMEOUT_MS,
+  RETAINPDF_CAPABILITIES_CACHE_TTL_MS,
   RETAINPDF_MAX_DOWNLOAD_BYTES,
   RETAINPDF_MAX_JSON_BYTES,
   assertValidRetainPdfJobId,
   buildRetainPdfJobPayload,
   cancelRetainPdfJob,
+  clearCapabilitiesCache,
   createRetainPdfIntegration,
   detectRetainPdf,
   downloadRetainPdf,
@@ -1741,4 +2066,5 @@ module.exports = {
   isStaleActiveRecord,
   normalizeApiBase,
   normalizeRetainPdfDesktopConfig,
+  syntheticDesktopConfigFromCapabilities,
 };

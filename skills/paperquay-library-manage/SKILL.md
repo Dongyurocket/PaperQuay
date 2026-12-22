@@ -14,7 +14,7 @@ description: PaperQuay 本地文库管理：导入 PDF、修改文献元数据�
 - **盘点与元数据**：`get_library_overview`、`list_categories`、`search_papers`、`get_paper_details`、`update_paper`、`batch_update_papers`。改标签优先用 `addTags`/`removeTags` 增量修改，避免整数组覆盖已有标签。
 - **导入与分类**：`import_pdfs`、`set_paper_categories`、`manage_category`（含 `defaultRagEnabled` 策略，仅影响后续新导入）。`manage_category` 仅 `delete` 具破坏性——只解除文献分类、不删文献；删除前展示级联影响并取得二次确认，应用运行时须带齐目标 `expectedUpdatedAt` 与所有后代 `expectedCategoryVersions`。
 - **RAG 净度治理**：`set_papers_rag_enabled` 与 `batch_update_papers` 中的 `ragEnabled` 均为**无损开关**（保留向量索引、PDF、MinerU 缓存与笔记），切勿误述为删除索引。批量分档与去噪先读 `references/tiering-and-rag-hygiene.md`。
-- **译版附件**：`attach_translated_pdf`、`remove_translated_pdf`。
+- **译版附件**：`attach_translated_pdf`、`remove_translated_pdf`。需要版面保留全文翻译时，先用 `get_paper_details` 获取原文 `storedPath`，再交由 `retainpdf` MCP 服务（RetainPDF v5.2.0+）执行翻译、页级预览、原地重渲染与下载（PaperQuay MCP 不重复封装 PDF 翻译工具）；完成后用 `attach_translated_pdf` 挂回文库（按需传 `language` 如 `zh-CN`、双栏对照版传 `variant: "sbs"`，应用运行时带齐 `expectedUpdatedAt`）。
 - **PDF 文件名规范化**：先只读调用 `preview_pdf_filename_normalization` 预览原/译版目标名与跳过/阻塞项并取得 `planHash`，经确认后再用 `normalize_pdf_filenames` 执行或按 `rollbackOperationId` 撤销。外部非受管路径与共享物理路径默认跳过。
 - **删除文献**：先 `preview_delete_papers` 呈现影响并取得确认，再用有效 `previewVersion` 调用 `delete_papers`。
 

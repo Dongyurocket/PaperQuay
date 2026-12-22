@@ -588,11 +588,142 @@ test('Batch 5 阶段操作按钮按 stage-actions 展示并发送准确请求', 
       },
       {
         paperId: 'paper-1',
-        request: { stage: 'ocr', createNewJob: true, forceFullReprocess: true },
+        request: { stage: 'ocr', createNewJob: true, forceFullReprocess: true, useCurrentSettings: true },
       },
     ]);
   } finally {
     await harness.unmount();
+  }
+});
+
+function realStageActions(overrides?: Partial<Record<'ocr' | 'translation' | 'render', boolean>>): RetainPdfStageActions {
+  const canRetry = {
+    ocr: overrides?.ocr ?? true,
+    translation: overrides?.translation ?? true,
+    render: overrides?.render ?? true,
+  };
+  return {
+    available: true,
+    jobId: 'job-1',
+    stages: [
+      {
+        stage: 'ocr',
+        label: '重新解析 OCR',
+        can_retry: canRetry.ocr,
+        reason: canRetry.ocr ? '可从 OCR 阶段重新执行' : '',
+        disabled_reason: canRetry.ocr ? '' : '当前不可重试',
+        action: canRetry.ocr ? { method: 'POST', url: '/api/v1/jobs/job-1/retry-stage', body: { stage: 'ocr' } } : null,
+        will_reuse: [],
+        will_rerun: ['ocr', 'translation', 'render'],
+        danger: true,
+      },
+      {
+        stage: 'translation',
+        label: '仅重试翻译',
+        can_retry: canRetry.translation,
+        reason: canRetry.translation ? '复用 OCR 结果' : '',
+        disabled_reason: canRetry.translation ? '' : '当前不可重试',
+        action: canRetry.translation ? { method: 'POST', url: '/api/v1/jobs/job-1/retry-stage', body: { stage: 'translation' } } : null,
+        will_reuse: ['ocr'],
+        will_rerun: ['translation', 'render'],
+        danger: false,
+      },
+      {
+        stage: 'render',
+        label: '重新渲染',
+        can_retry: canRetry.render,
+        reason: canRetry.render ? '复用 OCR 与译文' : '',
+        disabled_reason: canRetry.render ? '' : '当前不可重试',
+        action: canRetry.render ? { method: 'POST', url: '/api/v1/jobs/job-1/retry-stage', body: { stage: 'render' } } : null,
+        will_reuse: ['ocr', 'translation'],
+        will_rerun: ['render'],
+        danger: false,
+      },
+    ],
+  };
+}
+
+test('U2: 真实 StageRetryActionView（无 create_new_job/mode）下 failed/canceled 展示原地重渲染并透传 useCurrentSettings', async () => {
+  for (const status of ['failed', 'canceled'] as const) {
+    const harness = await mountPanel({
+      jobValue: job({ status, error: status === 'failed' ? 'render failed' : '' }),
+      stageActionsValue: realStageActions(),
+      retryResult: job({ status }),
+    });
+    try {
+      await waitFor(() => (
+        harness.hasButton('仅重试翻译')
+        && harness.hasButton('原地重渲染')
+        && harness.hasButton('彻底重跑')
+      ), `real stage-actions buttons in ${status}`);
+
+      await harness.click('原地重渲染');
+      await harness.click('彻底重跑');
+
+      assert.deepEqual(harness.retryStageCalls, [
+        {
+          paperId: 'paper-1',
+          request: { stage: 'render', createNewJob: false },
+        },
+        {
+          paperId: 'paper-1',
+          request: { stage: 'ocr', createNewJob: true, forceFullReprocess: true, useCurrentSettings: true },
+        },
+      ]);
+    } finally {
+      await harness.unmount();
+    }
+  }
+});
+
+test('U2/D2: ready 状态按真实 StageRetryActionView 展示原地重渲染与按当前设置重跑，并在 can_retry=false 时隐藏', async () => {
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const rerenderLabel = locale === 'zh-CN' ? '原地重渲染' : 'Re-render in place';
+    const rerunLabel = locale === 'zh-CN' ? '按当前设置重跑' : 'Rerun with current settings';
+    const sbsLabel = locale === 'zh-CN' ? '下载双栏对照 PDF' : 'Download side-by-side PDF';
+
+    const harness = await mountPanel({
+      locale,
+      jobValue: job({ status: 'attached' }),
+      stageActionsValue: realStageActions(),
+      retryResult: job({ status: 'attached' }),
+    });
+    try {
+      await waitFor(() => (
+        harness.hasButton(sbsLabel)
+        && harness.hasButton(rerenderLabel)
+        && harness.hasButton(rerunLabel)
+      ), `ready stage-actions buttons (${locale})`);
+
+      await harness.click(rerenderLabel);
+      await harness.click(rerunLabel);
+
+      assert.deepEqual(harness.retryStageCalls, [
+        {
+          paperId: 'paper-1',
+          request: { stage: 'render', createNewJob: false },
+        },
+        {
+          paperId: 'paper-1',
+          request: { stage: 'ocr', createNewJob: true, forceFullReprocess: true, useCurrentSettings: true },
+        },
+      ]);
+    } finally {
+      await harness.unmount();
+    }
+  }
+
+  const disabledHarness = await mountPanel({
+    jobValue: job({ status: 'attached' }),
+    stageActionsValue: realStageActions({ ocr: false, translation: false, render: false }),
+  });
+  try {
+    await waitFor(() => disabledHarness.stageActionsCalls.length === 1, 'ready stage-actions fetched');
+    assert.equal(disabledHarness.hasButton('下载双栏对照 PDF'), true);
+    assert.equal(disabledHarness.hasButton('原地重渲染'), false);
+    assert.equal(disabledHarness.hasButton('按当前设置重跑'), false);
+  } finally {
+    await disabledHarness.unmount();
   }
 });
 
@@ -754,9 +885,52 @@ new Function('require', 'module', 'exports', serviceBundle.outputFiles![0].text)
   serviceModule,
   serviceModule.exports,
 );
-const { startRetainPdfTranslationOnce } = serviceModule.exports as {
+const { startRetainPdfTranslationOnce, retryRetainPdfStage } = serviceModule.exports as {
   startRetainPdfTranslationOnce: (paperId: string) => Promise<RetainPdfJob>;
+  retryRetainPdfStage: (
+    paperId: string,
+    request: {
+      stage: 'ocr' | 'translation' | 'render';
+      createNewJob?: boolean;
+      forceFullReprocess?: boolean;
+      allowPartialExport?: boolean;
+      bypassCache?: boolean;
+      useCurrentSettings?: boolean;
+    },
+  ) => Promise<RetainPdfJob>;
 };
+
+test('retryRetainPdfStage 透传 bypassCache 与 useCurrentSettings 至 IPC', async () => {
+  const calls: Array<{ command: string; args: unknown }> = [];
+  (globalThis as any).__retainPdfInvoke = async (command: string, args: unknown) => {
+    calls.push({ command, args });
+    return job({ status: 'running' });
+  };
+  try {
+    await retryRetainPdfStage('paper-1', {
+      stage: 'ocr',
+      createNewJob: true,
+      forceFullReprocess: true,
+      bypassCache: true,
+      useCurrentSettings: true,
+    });
+    assert.deepEqual(calls, [
+      {
+        command: 'retainpdf_retry_stage',
+        args: {
+          paperId: 'paper-1',
+          stage: 'ocr',
+          createNewJob: true,
+          forceFullReprocess: true,
+          bypassCache: true,
+          useCurrentSettings: true,
+        },
+      },
+    ]);
+  } finally {
+    delete (globalThis as any).__retainPdfInvoke;
+  }
+});
 
 test('同一文献并发启动只发一次 IPC，结束后允许再次启动', async () => {
   let invocations = 0;

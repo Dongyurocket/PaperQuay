@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.6.22。更新日期：2026-12-19。
+> 适用版本：v0.6.23。更新日期：2026-12-19。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-06-18`、`2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。协商到 `2025-03-26` 或 `2025-06-18` 时，工具成功响应（普通 JSON 对象；`read_paper_figure` 附带图片时为其元数据对象）和失败响应（结构化错误信封）都会额外提供 `structuredContent`；旧客户端继续使用 `content[0].text` 中的 JSON 文本。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文、图表、侧边栏问答记录和笔记。写入操作受独立护栏与进程内写串行队列约束。
 
@@ -70,7 +70,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `batch_update_papers` | 批量原子增量更新多篇文献元数据与标签 | `items`（1–200 条，含 `paperId`、`expectedUpdatedAt`、`addTags`/`removeTags`、`patch`） | 单 SQLite 事务原子提交；`addTags`/`removeTags` 大小写不敏感去重且与 `patch.tags` 互斥；任一校验失败或 `PAPER_CONFLICT` 整批回滚 |
 | `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱边 | `action`（`create`/`batch_create`/`update`/`delete`，必填）、`source`/`target`/`label`/`description`/`weight`、`relations`（1–100）、`relationId`、`expectedUpdatedAt` | 校验两端 `paper:<id>`/`note:<id>` 真实存在（否则 `NODE_NOT_FOUND`）；`update`/`delete` 校验乐观锁（`GRAPH_RELATION_CONFLICT`）；原子写入 `paperquay-library.sqlite` 的 `graph_custom_relations` 表并触发桌面端 `graph` 外部写热刷新 |
 | `delete_papers` | 批量删除文献（需先调用只读 `preview_delete_papers`） | `paperIds`（必填）、`deleteFiles`（默认 `false`）、`deleteFilePaperIds`、`previewVersion`（应用运行时必填） | `deleted`、`deletedFileCount`、`fileErrors`、`partialFailure`；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions` / `qa_messages` / `qa_search_fts`），提交后清理 RAG 索引并删除受管且未被共用的文件 |
-| `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填）、`language`（可选 BCP 47 标签）、`expectedUpdatedAt`（应用运行时必填） | 复制到翻译版 PDF 目录并追加为一条 `translated-pdf` 附件（支持多语种/多版本共存，重复内容哈希返回 `duplicate: true`）；返回 `attachmentId`、`language`、`storedPath`、`relativePath`、`attached`、`duplicate`、`replaced: false`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
+| `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填）、`language`（可选 BCP 47 标签）、`variant`（可选 `default`/`sbs`，后者用于双栏对照版命名变体）、`expectedUpdatedAt`（应用运行时必填） | 复制到翻译版 PDF 目录并追加为一条 `translated-pdf` 附件（支持多语种/多版本共存，传 `variant: "sbs"` 时沿用桌面端 `_sbs` 命名变体；重复内容哈希返回 `duplicate: true`）；返回 `attachmentId`、`language`、`storedPath`、`relativePath`、`attached`、`duplicate`、`replaced: false`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
 | `remove_translated_pdf` | 移除翻译版 PDF | `paperId`（必填）、`attachmentId`（可选，默认最新译版）、`deleteFile`（默认 `true`）、`expectedUpdatedAt`（应用运行时必填） | 先提交数据库再删除库内受管且未被共用的副本，并如实返回 `deletedFile`；没有对应翻译版时报错 |
 | `normalize_pdf_filenames` | 执行或撤销 PDF（含译版）文件名规范化 | `planHash`（执行必填）或 `rollbackOperationId`（撤销必填）、`attachmentIds`、`paperIds`、`roles`、`overrideConfig`、`expectedPaperVersions`（应用运行时必填） | 仅改名受管路径文件，支持两阶段防环与 Windows 大小写改名、单条原子写库、记录路径别名并返回 `operationId`/`pathMap`/`items` |
 
@@ -144,6 +144,14 @@ Skills 只规定操作顺序和安全边界，参数以 `tools/list` 和本文�
 2. **工具与权限**：列出依赖的 MCP 工具，区分只读与写入；写入前先预检，并要求用户确认。
 3. **作业步骤**：按步骤写清每一步调用哪个工具、关键参数和继续或停止的判断条件。
 4. **输出约束**：引用须含标题、作者、年份和页码；检索为空、Embedding 降级或文件缺失时如何回答。
+
+## 与 RetainPDF v5.2.0 MCP v2 联动
+
+PaperQuay MCP 与 RetainPDF v5.2.0 原生 MCP v2（`retainpdf`）职责正交：**PaperQuay MCP 专注本地文献库路径、元数据、知识库/笔记/图谱与译版回挂，不重复封装 PDF 翻译工具**；版面保留翻译、术语表管理、页级预览、原地重渲染与译版导出由 `retainpdf` MCP 承接。外部 Agent 同时挂载两个服务时按以下闭环协作：
+
+1. **定位原 PDF**：调用 PaperQuay `get_paper_details` 获取原文附件 `storedPath`（应用运行时一并记录文献 `updatedAt`）。
+2. **执行翻译与重渲染**：调用 `retainpdf` MCP 完成术语表准备、全文翻译、页级预览、原地重渲染与 PDF / 双栏对照 PDF 下载。
+3. **挂回 PaperQuay 文库**：调用 PaperQuay `attach_translated_pdf` 将生成文件挂回对应文献，按需传入 `language`（如 `zh-CN`）；若为双栏对照 PDF，传入 `variant: "sbs"` 以沿用桌面端 `_sbs` 文件命名约定。桌面应用运行时遵循统一写入护栏（仅在用户明确授权时传 `allowWhileAppRunning: true` 并带齐 `expectedUpdatedAt`）。
 
 ## 客户端配置
 

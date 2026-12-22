@@ -9,6 +9,8 @@ import path from 'node:path';
 const require = createRequire(import.meta.url);
 const { createLibraryCommands } = require('../electron/backend/libraryCommands.cjs');
 const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
+const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
+const { TOOLS, handleToolCall } = require('../electron/mcp/mcpTools.cjs');
 
 type AttachmentResult = {
   id: string;
@@ -516,6 +518,172 @@ test('translated PDF directory can be configured to custom location and migrated
     assert.equal(existsSync(migratedAttachment.storedPath), true);
     assert.equal(readFileSync(migratedAttachment.storedPath, 'utf8'), '%PDF-1.7\ntranslated-content\n');
   } finally {
+    store?.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP attach_translated_pdf supports optional variant (default/sbs) and rejects invalid values', async () => {
+  const appPaths = createAppPaths();
+  let store: ReturnType<typeof createLibraryStore> | null = null;
+  let service: InstanceType<typeof PaperQuayKnowledgeService> | null = null;
+
+  try {
+    const tool = TOOLS.find((item: { name: string }) => item.name === 'attach_translated_pdf');
+    assert.ok(tool);
+    assert.deepEqual(tool.inputSchema.properties.variant.enum, ['default', 'sbs']);
+    assert.equal(tool.inputSchema.required.includes('variant'), false);
+
+    const storageDir = path.join(appPaths.dataDir, 'papers');
+    const sourceDir = path.join(appPaths.dataDir, 'retainpdf-mcp');
+    const primaryPdfPath = path.join(storageDir, 'primary.pdf');
+    const standardZhPath = path.join(sourceDir, 'standard-zh.pdf');
+    const sbsZhPath = path.join(sourceDir, 'sbs-zh.pdf');
+    const defaultEnPath = path.join(sourceDir, 'default-en.pdf');
+    const emptyVariantJaPath = path.join(sourceDir, 'empty-variant-ja.pdf');
+    const invalidVariantPath = path.join(sourceDir, 'invalid-variant.pdf');
+
+    await mkdir(storageDir, { recursive: true });
+    await mkdir(sourceDir, { recursive: true });
+    writeFileSync(primaryPdfPath, '%PDF-1.7\nprimary\n');
+    writeFileSync(standardZhPath, '%PDF-1.7\nstandard-zh\n');
+    writeFileSync(sbsZhPath, '%PDF-1.7\nsbs-zh\n');
+    writeFileSync(defaultEnPath, '%PDF-1.7\ndefault-en\n');
+    writeFileSync(emptyVariantJaPath, '%PDF-1.7\nempty-variant-ja\n');
+    writeFileSync(invalidVariantPath, '%PDF-1.7\ninvalid-variant\n');
+
+    store = createLibraryStore(appPaths);
+    const library = store.load();
+    library.settings.storageDir = storageDir;
+    library.papers.push({
+      id: 'paper-mcp-variant',
+      title: 'Variant Attachment Paper',
+      titleZh: null,
+      year: 2026,
+      publication: null,
+      doi: null,
+      url: null,
+      abstractText: null,
+      keywords: [],
+      importedAt: 1,
+      updatedAt: 1,
+      lastReadAt: null,
+      readingProgress: 0,
+      isFavorite: false,
+      userNote: null,
+      aiSummary: null,
+      citation: null,
+      source: 'local',
+      sortOrder: 0,
+      authors: [],
+      tags: [],
+      categoryIds: [],
+      attachments: [{
+        id: 'att-primary',
+        paperId: 'paper-mcp-variant',
+        kind: 'pdf',
+        originalPath: primaryPdfPath,
+        storedPath: primaryPdfPath,
+        relativePath: 'primary.pdf',
+        fileName: 'primary.pdf',
+        mimeType: 'application/pdf',
+        fileSize: readFileSync(primaryPdfPath).length,
+        contentHash: null,
+        createdAt: 1,
+        missing: false,
+      }],
+    });
+    await store.save(library);
+    store.close();
+    store = null;
+
+    service = new PaperQuayKnowledgeService({
+      dataDir: appPaths.dataDir,
+      isAppRunning: () => false,
+    });
+
+    // Omitted variant keeps standard backward-compatible naming.
+    const standard = await handleToolCall(service, 'attach_translated_pdf', {
+      paperId: 'paper-mcp-variant',
+      sourcePath: standardZhPath,
+      language: 'zh-CN',
+    });
+    assert.equal(standard.attached, true);
+    assert.equal(standard.duplicate, false);
+    assert.match(standard.fileName, /_zh-CN\.pdf$/);
+    assert.doesNotMatch(standard.fileName, /_sbs\.pdf$/);
+    assert.equal(existsSync(standard.storedPath), true);
+
+    // Side-by-side variant uses desktop-consistent _sbs naming alongside standard edition.
+    const sbs = await handleToolCall(service, 'attach_translated_pdf', {
+      paperId: 'paper-mcp-variant',
+      sourcePath: sbsZhPath,
+      language: 'zh-CN',
+      variant: 'sbs',
+    });
+    assert.equal(sbs.attached, true);
+    assert.equal(sbs.duplicate, false);
+    assert.match(sbs.fileName, /_zh-CN_sbs\.pdf$/);
+    assert.notEqual(sbs.storedPath, standard.storedPath);
+    assert.equal(existsSync(sbs.storedPath), true);
+
+    // Explicit variant: 'default' behaves identically to omitting variant.
+    const explicitDefault = await handleToolCall(service, 'attach_translated_pdf', {
+      paperId: 'paper-mcp-variant',
+      sourcePath: defaultEnPath,
+      language: 'en',
+      variant: 'default',
+    });
+    assert.equal(explicitDefault.attached, true);
+    assert.match(explicitDefault.fileName, /_en\.pdf$/);
+    assert.doesNotMatch(explicitDefault.fileName, /_sbs\.pdf$/);
+
+    // Direct service call treats empty string variant as omitted.
+    const emptyVariant = await service.attachTranslatedPdf({
+      paperId: 'paper-mcp-variant',
+      sourcePath: emptyVariantJaPath,
+      language: 'ja',
+      variant: '',
+    });
+    assert.equal(emptyVariant.attached, true);
+    assert.match(emptyVariant.fileName, /_ja\.pdf$/);
+
+    // Invalid variant is rejected by MCP schema validation and direct service validation.
+    await assert.rejects(
+      () => handleToolCall(service, 'attach_translated_pdf', {
+        paperId: 'paper-mcp-variant',
+        sourcePath: invalidVariantPath,
+        language: 'zh-CN',
+        variant: 'bilingual',
+      }),
+      (error: any) => error?.code === 'INVALID_ARGUMENTS'
+        && Array.isArray(error?.details?.issues)
+        && error.details.issues.some((issue: any) => issue.path === 'variant' && issue.keyword === 'enum'),
+    );
+    await assert.rejects(
+      () => service.attachTranslatedPdf({
+        paperId: 'paper-mcp-variant',
+        sourcePath: invalidVariantPath,
+        language: 'zh-CN',
+        variant: 'bilingual',
+      }),
+      /Invalid translated PDF variant/,
+    );
+    await assert.rejects(
+      () => service.attachTranslatedPdf({
+        paperId: 'paper-mcp-variant',
+        sourcePath: invalidVariantPath,
+        language: 'zh-CN',
+        variant: 123 as never,
+      }),
+      /Invalid translated PDF variant/,
+    );
+
+    const details = service.getPaperDetails({ paperId: 'paper-mcp-variant' });
+    const translated = details.attachments.filter((item: { kind: string }) => item.kind === 'translated-pdf');
+    assert.equal(translated.length, 4);
+  } finally {
+    service?.close();
     store?.close();
     rmSync(appPaths.dataDir, { recursive: true, force: true });
   }

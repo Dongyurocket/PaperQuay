@@ -4,6 +4,33 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.6.23] - 2026-12-22
+
+本版本完成与 RetainPDF `v5.0.8–v5.2.0` 的全面对接升级：修复探测超时误判与前端「原地重渲染」契约缺陷，对齐 `v5.1.0` 翻译默认参数与阶段重试语义，并打通 PaperQuay 与 RetainPDF `v5.2.0` 全权 MCP v2 的双 MCP 协同闭环。
+
+### RetainPDF 集成与可靠性
+
+- **探针超时拆分与缓存**：`GET /health` 维持 `1500ms` 快速探活，`GET /api/v1/capabilities` 独立放宽至 `8000ms` 并增加 30 秒内存缓存；明确区分简易服务（HTTP 404/405）与冷启动超时，避免误判服务未运行或重复拉起进程。
+- **对齐 v5.1.0 默认参数与严格校验**：默认 `translation.batch_size` 由 `8` 切换为 `1`；`paddleApiUrl` 为空或官方默认地址时不再硬填 `https://paddleocr.aistudio-app.com`（保持本地自动分片与 `>100MB` 豁免）；修复顶层 `translationOptions` 与 `developerConfig.translationOptions` 双 schema 优先级；补齐 `reasoning_effort`（`disabled|none|low|medium|high`）与 `rpr_font_weight`（`300|400`）严格白名单，并归一化已淘汰项（`precise → sci`、`toc_context="rules" → "off"`，不再透传 MinerU `extra_formats`）。
+- **阶段重试与长文档超时升级**：阶段重试支持 `bypass_cache`（翻译阶段默认绕过旧缓存）与 `mode: "current_settings"`（彻底重跑复用当前最新配置，旧版返回 400 自动回退 `from_stage`）；支持 `supports_desktop_credential_ref` 时默认 `runtime.timeout_seconds` 对齐 `1800s` 以启用 RetainPDF `v5.0.9+` 长文档自适应超时放宽（最高 4 小时），旧版保持 `7200s` 回退。
+- **v5.2.0 零配置兜底与元信息**：读取 `runtime-ports.json` 的 `app_version`/`mcp_compatible` 并在状态接口透出 `appVersion`、`mcpCompatible`、`rprFitAvailable`；缺少 `desktop-config.json` 但服务支持 `credential_ref` 时，自动按 `capabilities.defaults` 构造内存配置兜底。
+
+### 详情面板与重渲染体验
+
+- 修复 `RetainPdfTranslationPanel` 对真实 RetainPDF `StageRetryActionView`（无顶层 `create_new_job`/`mode` 字段）的匹配缺陷，恢复「原地重渲染」按钮真实可见。
+- 在翻译完成（`ready`）态补充紧凑「原地重渲染」与「按当前设置重跑」按钮，并在失败/取消态的「彻底重跑」透传 `useCurrentSettings: true`。
+
+### MCP 与 Skills 协同
+
+- PaperQuay MCP 的 `attach_translated_pdf` 新增向后兼容可选参数 `variant`（`'default' | 'sbs'`），支持外部 Agent 挂回 RetainPDF 双栏对照 PDF 时沿用桌面端一致的 `_sbs` 命名变体。
+- 更新 `paperquay-library-manage` Skill、`docs/MCP_AGENT_INTEGRATION.md` 与 `docs/USER_MANUAL.zh-CN.md`，明确 PaperQuay MCP 与 RetainPDF v5.2.0 原生 50 工具 MCP 的正交分工与双向协同流程。
+
+### 验证
+
+- 本机实机联动 RetainPDF `v5.2.0` 只读探针与 `retainpdf_get_status` 干跑通过（`running: true`、`appVersion: "5.2.0"`、`mcpCompatible: true`、`supports_desktop_credential_ref: true`、`rprFitAvailable: true`、`config.ready: true`）。
+- `npm run lint`、`npm run typecheck`、`npm run build`、`npm run version:check`、`npm audit --omit=dev --audit-level=high`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm run skills:check`、`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`、`npm test` 与 `git diff --check` 全部通过。
+- 真实 PDF 端到端翻译/原地重渲染提交与安装版交互回归留待 Windows 安装包发布后人工复核。
+
 ## [0.6.22] - 2026-12-19
 
 本版本完成阅读器三栏拖动与高频交互性能治理，把拖动预览与最终提交拆开，并同步收敛文库、浮动问答、图谱滑杆、PDF/结构块和聊天流式渲染路径。

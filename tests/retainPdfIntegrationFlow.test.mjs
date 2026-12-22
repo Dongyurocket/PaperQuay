@@ -303,7 +303,10 @@ test('R1/R5: live degraded capabilities resolve encrypted desktop credentials en
   assert.equal(f.created[0].ocr.credential_ref, 'env:RETAIN_PADDLE_API_TOKEN');
   assert.equal(f.created[0].translation.credential_ref, 'env:RETAIN_TRANSLATION_API_KEY');
   assert.equal(f.created[0].ocr.paddle_token, '');
+  assert.equal(f.created[0].ocr.paddle_api_url, '');
   assert.equal(f.created[0].translation.api_key, '');
+  assert.equal(f.created[0].translation.batch_size, 1);
+  assert.equal(f.created[0].runtime.timeout_seconds, 1800);
   assert.doesNotMatch(JSON.stringify(f.created), /safe:v1:/);
 });
 
@@ -472,4 +475,63 @@ test('R7: request timeouts enter transient backoff and recover on the next respo
   assert.equal((await f.terminal()).status, 'canceled');
   assert.deepEqual(f.retryDelays, [2500]);
   assert.equal(f.polls(), 1);
+});
+
+test('U8: zero-config fallback works without desktop-config.json using capabilities.defaults and runtime-ports metadata', async (t) => {
+  const f = await fixture(t, {
+    capabilities: {
+      supports_desktop_credential_ref: true,
+      desktop_credentials: {
+        has_paddle_token: true,
+        has_translation_api_key: true,
+        ocr_env_refs: { paddle: 'env:RETAIN_PADDLE_API_TOKEN' },
+        translation_env_ref: 'env:RETAIN_TRANSLATION_API_KEY',
+      },
+      defaults: {
+        ocr_provider: 'paddle',
+        translation_model: 'gpt-4.1-mini',
+        translation_base_url: 'https://api.openai.com/v1',
+        render_engine: 'rpr_fit',
+      },
+      render_engines: {
+        rpr_fit: { available: true },
+      },
+    },
+  });
+  // Remove desktop-config.json so the fallback must come from capabilities.defaults.
+  await fs.rm(path.join(f.root, 'desktop-config.json'), { force: true });
+  const portsFile = path.join(f.root, 'runtime-ports.json');
+  const previousPortsFile = process.env.RETAINPDF_RUNTIME_PORTS_FILE;
+  await fs.writeFile(portsFile, JSON.stringify({
+    api_base: process.env.RETAINPDF_API_BASE,
+    app_version: '5.2.0',
+    mcp_compatible: true,
+  }));
+  process.env.RETAINPDF_RUNTIME_PORTS_FILE = portsFile;
+  t.after(() => {
+    if (previousPortsFile === undefined) delete process.env.RETAINPDF_RUNTIME_PORTS_FILE;
+    else process.env.RETAINPDF_RUNTIME_PORTS_FILE = previousPortsFile;
+  });
+
+  const status = await f.commands.retainpdf_get_status();
+  assert.equal(status.running, true);
+  assert.equal(status.appVersion, '5.2.0');
+  assert.equal(status.mcpCompatible, true);
+  assert.equal(status.rprFitAvailable, true);
+  assert.equal(status.config?.ready, true);
+  assert.equal(status.config?.configPath, '');
+  assert.equal(status.config?.model, 'gpt-4.1-mini');
+  assert.equal(status.config?.baseUrl, 'https://api.openai.com/v1');
+
+  await f.commands.retainpdf_start_translation({ paperId: 'p1' });
+  await f.terminal();
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].ocr.credential_ref, 'env:RETAIN_PADDLE_API_TOKEN');
+  assert.equal(f.created[0].ocr.paddle_api_url, '');
+  assert.equal(f.created[0].translation.credential_ref, 'env:RETAIN_TRANSLATION_API_KEY');
+  assert.equal(f.created[0].translation.model, 'gpt-4.1-mini');
+  assert.equal(f.created[0].translation.base_url, 'https://api.openai.com/v1');
+  assert.equal(f.created[0].translation.batch_size, 1);
+  assert.equal(f.created[0].render.engine, 'rpr_fit');
+  assert.equal(f.created[0].runtime.timeout_seconds, 1800);
 });

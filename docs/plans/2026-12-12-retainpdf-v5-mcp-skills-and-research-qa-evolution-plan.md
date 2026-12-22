@@ -154,6 +154,8 @@
 | **新增 `list_qa_sessions` & `get_qa_session`** | 只读访问桌面端 `qaSessionStore.cjs`（按 `paperId` 或全局列出，读取消息正文、所选科研模式、引用列表 `[Sn]` 与检索轨迹） | 打通「桌面侧边栏精读讨论 → 外部 Agent 接力写论文/做深度综述」的上下文断点！ |
 | **可选 P2 `get_retainpdf_status` / `start_retainpdf_translation`** | 只读查看某篇译版翻译任务进度；写操作受 `PAPERQUAY_MCP_WRITE` 与用户确认护栏约束（待议题一稳定后再开放） | 允许外部 Agent 在缺中文译版或需批量处理时按授权触发/查询翻译。 |
 
+> **2026-12-22 收口注记**：上述可选 P2 设想（`get_retainpdf_status` / `start_retainpdf_translation`）已正式退役，不再在 PaperQuay MCP 内重复封装 PDF 翻译工具；相关场景统一由 RetainPDF v5.2.0 原生 MCP v2 承接，并与 PaperQuay `get_paper_details` / `attach_translated_pdf`（含可选 `variant: "sbs"`）双向协同（详见 [2026-12-22 RetainPDF v5.0.8–v5.2.0 对齐计划](2026-12-22-retainpdf-v5.2-alignment-plan.md) 决策 D3 / U9）。
+
 ### 2.3 Skills 卫生与自动化门禁方案
 
 1. **立即同步并清理漂移**：执行 `node scripts/sync-skills.cjs` 修复 `C:\Users\yusen\.agent-skills-canonical` 的 5 个过期技能，并审查 `sync-skills.cjs` 是否支持同步子目录 `references/`（确保自包含，不依赖外部相对路径）。

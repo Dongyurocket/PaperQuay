@@ -5,6 +5,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { isolateRetainPdf } from './support/retainPdfIsolation.mjs';
+
+await isolateRetainPdf();
 
 const require = createRequire(import.meta.url);
 const { createRetainPdfIntegration } = require('../electron/backend/retainPdfIntegration.cjs');
@@ -73,15 +76,16 @@ async function createRetryScenario(t, options = {}) {
       return;
     }
     if (url.pathname.endsWith('/stage-actions') && request.method === 'GET') {
+      const stages = options.stageActions ?? [
+        { stage: 'translation', can_retry: true, create_new_job: true },
+        { stage: 'render', can_retry: true, create_new_job: false },
+        { stage: 'ocr', can_retry: true, create_new_job: true, danger: true },
+      ];
       return sendJson(response, {
         code: 0,
         data: {
           job_id: options.initialJobId ?? 'source-job',
-          stages: [
-            { stage: 'translation', can_retry: true, create_new_job: true },
-            { stage: 'render', can_retry: true, create_new_job: false },
-            { stage: 'ocr', can_retry: true, create_new_job: true, danger: true },
-          ],
+          stages,
         },
       });
     }
@@ -93,6 +97,10 @@ async function createRetryScenario(t, options = {}) {
         await new Promise((resolve) => {
           releaseRetry = resolve;
         });
+      }
+      if (options.onRetry) {
+        const custom = await options.onRetry(body, retryRequests.length, response);
+        if (custom === true) return;
       }
       if (options.takeover && retryRequests.length === 1) {
         response.writeHead(409, { 'Content-Type': 'application/json' });
@@ -143,6 +151,8 @@ async function createRetryScenario(t, options = {}) {
     throw new Error('mock server did not expose an address');
   }
   const apiBase = `http://127.0.0.1:${address.port}`;
+  const previousApiBase = process.env.RETAINPDF_API_BASE;
+  process.env.RETAINPDF_API_BASE = apiBase;
   const settings = {
     storageDir: path.join(root, 'storage'),
     translatedPdfDir: path.join(root, 'translated'),
@@ -154,19 +164,23 @@ async function createRetryScenario(t, options = {}) {
     savePaper: () => {},
     findAttachmentsByStoredPath: () => [],
   };
+  const capabilities = options.capabilities ?? {};
   const commands = createRetainPdfIntegration({
     store,
     appPaths: { dataDir },
-    detectFn: async () => ({ running: true, apiBase, executablePath: 'retain-pdf.exe', capabilities: {} }),
-    ensureFn: async () => ({ running: true, apiBase, executablePath: 'retain-pdf.exe', capabilities: {} }),
+    detectFn: async () => ({ running: true, apiBase, executablePath: 'retain-pdf.exe', capabilities }),
+    ensureFn: async () => ({ running: true, apiBase, executablePath: 'retain-pdf.exe', capabilities }),
     polling: { intervalMs: 1, delay: async () => {} },
   });
   t.after(async () => {
+    if (previousApiBase === undefined) delete process.env.RETAINPDF_API_BASE;
+    else process.env.RETAINPDF_API_BASE = previousApiBase;
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return {
+    root,
     commands,
     paper,
     retryRequests,
@@ -215,9 +229,9 @@ test('RetainPDF IPC stage actions, in-place/new-job retry, force reprocess, part
   assert.equal((await waitForAttached(scenario.commands)).jobId, 'derived-job-3');
 
   assert.deepEqual(scenario.retryRequests.map((item) => item.body), [
-    { stage: 'render', mode: 'from_stage', create_new_job: false, force_full_reprocess: false, overrides: {} },
-    { stage: 'translation', mode: 'from_stage', create_new_job: true, force_full_reprocess: false, overrides: { translation: { options: { allow_partial_export: true } } } },
-    { stage: 'ocr', mode: 'from_stage', create_new_job: true, force_full_reprocess: true, overrides: {} },
+    { stage: 'render', mode: 'from_stage', create_new_job: false, force_full_reprocess: false, bypass_cache: false, overrides: {} },
+    { stage: 'translation', mode: 'from_stage', create_new_job: true, force_full_reprocess: false, bypass_cache: true, overrides: { translation: { options: { allow_partial_export: true } } } },
+    { stage: 'ocr', mode: 'from_stage', create_new_job: true, force_full_reprocess: true, bypass_cache: false, overrides: {} },
   ]);
   assert.ok(scenario.retryRequests.every((item) => item.idempotencyKey?.startsWith('paperquay-retainpdf-')));
 
@@ -253,5 +267,191 @@ test('RetainPDF stage retry honors cancellation while retry submission is in fli
   assert.equal(result.status, 'canceled');
   assert.ok(scenario.cancelRequests.includes('source-job'));
   assert.ok(scenario.cancelRequests.includes('derived-job-1'));
+});
+
+test('U2/U6: real RetainPDF StageRetryActionView shape and explicit bypassCache=false work cleanly', async (t) => {
+  const realStageActions = [
+    {
+      stage: 'translation',
+      label: '从翻译阶段重试',
+      can_retry: true,
+      reason: 'reuse OCR',
+      disabled_reason: null,
+      action: { method: 'POST', url: '/api/v1/jobs/source-job/retry-stage', body: { stage: 'translation' } },
+      will_reuse: ['ocr'],
+      will_rerun: ['translation', 'render'],
+      danger: false,
+    },
+    {
+      stage: 'render',
+      label: '重新渲染 PDF',
+      can_retry: true,
+      reason: 'reuse OCR and translation',
+      disabled_reason: null,
+      action: { method: 'POST', url: '/api/v1/jobs/source-job/retry-stage', body: { stage: 'render' } },
+      will_reuse: ['ocr', 'translation'],
+      will_rerun: ['render'],
+      danger: false,
+    },
+    {
+      stage: 'ocr',
+      label: '从 OCR 重新开始',
+      can_retry: true,
+      reason: 'rerun all stages',
+      disabled_reason: null,
+      action: { method: 'POST', url: '/api/v1/jobs/source-job/retry-stage', body: { stage: 'ocr' } },
+      will_reuse: [],
+      will_rerun: ['ocr', 'translation', 'render'],
+      danger: true,
+    },
+  ];
+  const scenario = await createRetryScenario(t, { stageActions: realStageActions });
+  const actions = await scenario.commands.retainpdf_get_stage_actions({ paperId: 'p1' });
+  assert.equal(actions.available, true);
+  assert.equal(actions.stages.length, 3);
+  for (const stage of actions.stages) {
+    assert.equal('create_new_job' in stage, false);
+    assert.equal('mode' in stage, false);
+    assert.equal(stage.can_retry, true);
+    assert.ok(stage.action?.body?.stage);
+  }
+
+  // In-place render retry works against real StageRetryActionView responses.
+  const rerender = await scenario.commands.retainpdf_retry_stage({
+    paperId: 'p1',
+    stage: 'render',
+    createNewJob: false,
+  });
+  assert.equal(rerender.jobId, 'source-job');
+  await waitForAttached(scenario.commands);
+
+  // Explicit bypassCache=false overrides translation stage default bypass_cache=true.
+  await scenario.commands.retainpdf_retry_stage({
+    paperId: 'p1',
+    stage: 'translation',
+    createNewJob: true,
+    bypassCache: false,
+  });
+  await waitForAttached(scenario.commands);
+  assert.equal(scenario.retryRequests[0].body.bypass_cache, false);
+  assert.equal(scenario.retryRequests[1].body.bypass_cache, false);
+});
+
+test('U6: ocr retry with forceFullReprocess + useCurrentSettings sends current_settings overrides via credential_ref and falls back on legacy HTTP 400', async (t) => {
+  const capabilities = {
+    supports_desktop_credential_ref: true,
+    desktop_credentials: {
+      has_paddle_token: true,
+      has_translation_api_key: true,
+      ocr_env_refs: { paddle: 'env:RETAIN_PADDLE_API_TOKEN' },
+      translation_env_ref: 'env:RETAIN_TRANSLATION_API_KEY',
+    },
+    defaults: {
+      ocr_provider: 'paddle',
+      translation_model: 'gpt-4.1-mini',
+      translation_base_url: 'https://api.openai.com/v1',
+      render_engine: 'rpr_fit',
+    },
+  };
+
+  // 1) Modern RetainPDF v5.0.11+ accepts mode: 'current_settings' with normalized desktop-config overrides.
+  const scenario = await createRetryScenario(t, { capabilities });
+  const configPath = path.join(scenario.root, 'desktop-config.json');
+  await fs.writeFile(configPath, JSON.stringify({
+    ocrProvider: 'paddle',
+    paddleToken: 'safe:v1:encrypted-ocr',
+    modelApiKey: 'safe:v1:encrypted-key',
+    model: 'deepseek-chat',
+    baseUrl: 'https://api.deepseek.com/v1',
+    translationOptions: { batchSize: 1, translationMode: 'precise', reasoningEffort: 'high' },
+    renderConfig: { engine: 'rpr', rprFontWeight: 400 },
+  }));
+  const previousConfigFile = process.env.RETAINPDF_DESKTOP_CONFIG_FILE;
+  process.env.RETAINPDF_DESKTOP_CONFIG_FILE = configPath;
+  t.after(() => {
+    if (previousConfigFile === undefined) delete process.env.RETAINPDF_DESKTOP_CONFIG_FILE;
+    else process.env.RETAINPDF_DESKTOP_CONFIG_FILE = previousConfigFile;
+  });
+
+  await scenario.commands.retainpdf_retry_stage({
+    paperId: 'p1',
+    stage: 'ocr',
+    createNewJob: true,
+    forceFullReprocess: true,
+    useCurrentSettings: true,
+  });
+  await waitForAttached(scenario.commands);
+  assert.equal(scenario.retryRequests.length, 1);
+  const currentReq = scenario.retryRequests[0].body;
+  assert.equal(currentReq.mode, 'current_settings');
+  assert.equal(currentReq.force_full_reprocess, true);
+  assert.equal(currentReq.overrides.ocr.credential_ref, 'env:RETAIN_PADDLE_API_TOKEN');
+  assert.equal(currentReq.overrides.ocr.paddle_api_url, '');
+  assert.equal(currentReq.overrides.translation.credential_ref, 'env:RETAIN_TRANSLATION_API_KEY');
+  assert.equal(currentReq.overrides.translation.model, 'deepseek-chat');
+  assert.equal(currentReq.overrides.translation.mode, 'sci');
+  assert.equal(currentReq.overrides.translation.batch_size, 1);
+  assert.equal(currentReq.overrides.translation.reasoning_effort, 'high');
+  assert.equal(currentReq.overrides.render.engine, 'rpr_fit');
+  assert.equal(currentReq.overrides.render.rpr_font_weight, 400);
+  assert.doesNotMatch(JSON.stringify(currentReq), /safe:v1:/);
+
+  // 2) Legacy RetainPDF (< v5.0.11) returns HTTP 400 unsupported retry mode -> automatic single fallback to from_stage.
+  const legacyScenario = await createRetryScenario(t, {
+    capabilities,
+    onRetry: async (body, attempt, response) => {
+      if (attempt === 1 && body.mode === 'current_settings') {
+        response.writeHead(400, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({
+          error: { code: 'invalid_request', message: 'unsupported retry mode: current_settings' },
+        }));
+        return true;
+      }
+      return false;
+    },
+  });
+  // Also test U8 fallback when desktop-config.json does not exist on disk!
+  await fs.rm(configPath, { force: true });
+  await legacyScenario.commands.retainpdf_retry_stage({
+    paperId: 'p1',
+    stage: 'ocr',
+    createNewJob: true,
+    forceFullReprocess: true,
+    useCurrentSettings: true,
+  });
+  await waitForAttached(legacyScenario.commands);
+  assert.equal(legacyScenario.retryRequests.length, 2);
+  assert.equal(legacyScenario.retryRequests[0].body.mode, 'current_settings');
+  assert.equal(legacyScenario.retryRequests[0].body.overrides.translation.model, 'gpt-4.1-mini');
+  assert.equal(legacyScenario.retryRequests[1].body.mode, 'from_stage');
+  assert.equal(legacyScenario.retryRequests[1].body.force_full_reprocess, true);
+  assert.deepEqual(legacyScenario.retryRequests[1].body.overrides, {});
+  assert.notEqual(
+    legacyScenario.retryRequests[0].idempotencyKey,
+    legacyScenario.retryRequests[1].idempotencyKey,
+  );
+
+  // 3) Unrelated HTTP 400 error (e.g. encrypted_credential_rejected) does NOT fall back.
+  const badErrorScenario = await createRetryScenario(t, {
+    capabilities,
+    onRetry: async (_body, _attempt, response) => {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({
+        error: { code: 'encrypted_credential_rejected', message: 'encrypted credential rejected' },
+      }));
+      return true;
+    },
+  });
+  await assert.rejects(
+    badErrorScenario.commands.retainpdf_retry_stage({
+      paperId: 'p1',
+      stage: 'ocr',
+      createNewJob: true,
+      forceFullReprocess: true,
+      useCurrentSettings: true,
+    }),
+    /encrypted_credential_rejected/,
+  );
+  assert.equal(badErrorScenario.retryRequests.length, 1);
 });
 

@@ -17,6 +17,7 @@ async function attachTranslatedPdf(service, {
   paperId = '',
   sourcePath = '',
   language,
+  variant,
   expectedUpdatedAt,
   allowWhileAppRunning = false,
 } = {}) {
@@ -25,6 +26,16 @@ async function attachTranslatedPdf(service, {
   if (!targetId) throw new Error('paperId is required');
   const cleanSource = cleanString(sourcePath);
   if (!cleanSource) throw new Error('sourcePath is required');
+  let normalizedVariant = '';
+  if (variant !== undefined && variant !== null) {
+    if (typeof variant !== 'string') {
+      throw new Error(`Invalid translated PDF variant: ${String(variant)} (expected 'default' or 'sbs')`);
+    }
+    normalizedVariant = cleanString(variant);
+    if (normalizedVariant && normalizedVariant !== 'default' && normalizedVariant !== 'sbs') {
+      throw new Error(`Invalid translated PDF variant: ${variant} (expected 'default' or 'sbs')`);
+    }
+  }
 
   const { addTranslatedPdfAttachment } = loadTranslatedPdfAttachments();
   const store = service.getLibraryStore();
@@ -44,6 +55,7 @@ async function attachTranslatedPdf(service, {
     paper,
     sourcePath: cleanSource,
     ...(language !== undefined ? { language } : {}),
+    ...(normalizedVariant === 'sbs' ? { variant: 'sbs' } : {}),
     settings: settings || {},
     appPaths: service.appPaths,
     persist: async () => {

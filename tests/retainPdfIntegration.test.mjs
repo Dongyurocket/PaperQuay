@@ -11,16 +11,20 @@ await isolateRetainPdf();
 
 const require = createRequire(import.meta.url);
 const {
+  RETAINPDF_HEALTH_TIMEOUT_MS,
+  RETAINPDF_CAPABILITIES_TIMEOUT_MS,
   RETAINPDF_MAX_DOWNLOAD_BYTES,
   RETAINPDF_MAX_JSON_BYTES,
   assertValidRetainPdfJobId,
   buildRetainPdfJobPayload,
   cancelRetainPdfJob,
+  clearCapabilitiesCache,
   createRetainPdfIntegration,
   extractRetainPdfProgress,
   getRetainPdfJob,
   normalizeApiBase,
   normalizeRetainPdfDesktopConfig,
+  syntheticDesktopConfigFromCapabilities,
   isEncryptedRetainPdfCredential,
   isValidRetainPdfJobId,
   nonNegativeInteger,
@@ -69,6 +73,7 @@ test('RetainPDF desktop config maps Paddle and translation settings into a job p
   assert.deepEqual(config.missing, []);
   assert.equal(config.provider, 'paddle');
   assert.equal(config.ocr.paddle_token, 'paddle-token');
+  assert.equal(config.ocr.paddle_api_url, '');
   assert.equal(config.ocr.paddle_model, 'PaddleOCR-VL-1.6');
   assert.equal(config.translation.mode, 'fast');
   assert.equal(config.translation.math_mode, 'placeholder');
@@ -314,7 +319,9 @@ test('R4: OCR extension options retain false, discard server-owned keys and encr
       assert.equal(config.ocr.is_ocr, false);
       assert.equal(config.ocr.no_cache, false);
       assert.equal(config.ocr.cache_tolerance, 0);
-      assert.equal(config.ocr.extra_formats, 'docx');
+      assert.equal('extra_formats' in config.ocr, false);
+      assert.equal('extraFormats' in config.ocr.options, false);
+      assert.equal('extra_formats' in config.ocr.options, false);
       assert.equal(config.ocr.poll_interval, 2);
       assert.equal(config.ocr.poll_timeout, 300);
     }
@@ -346,6 +353,8 @@ test('R4: translation options, profile, modes and independent timeouts survive n
 });
 
 test('R5: degraded full API is running and never spawns another desktop instance', async (t) => {
+  clearCapabilitiesCache();
+  t.after(() => clearCapabilitiesCache());
   t.mock.method(globalThis, 'fetch', async (url) => new Response(JSON.stringify({ code: 0, data:
     String(url).endsWith('/health')
       ? { status: 'degraded', db: 'down', queue_depth: 2, running_jobs: 1 }
@@ -372,12 +381,16 @@ test('R5: degraded full API is running and never spawns another desktop instance
 });
 
 test('R5: 42000 simple health service and unavailable services fail Full API detection', async (t) => {
+  clearCapabilitiesCache();
+  t.after(() => clearCapabilitiesCache());
   t.mock.method(globalThis, 'fetch', async (url) => String(url).endsWith('/health')
     ? new Response(JSON.stringify({ code: 0, data: { status: 'up' } }))
     : new Response('{}', { status: 404 }));
   const simple = await probeRetainPdf('http://127.0.0.1:42000');
   assert.equal(simple.reachable, true);
   assert.equal(simple.isFullApi, false);
+  assert.equal(simple.simpleService, true);
+  assert.equal(simple.capabilitiesTimedOut, false);
   assert.equal((await detectRetainPdf()).running, false);
   globalThis.fetch = async () => { throw new TypeError('offline'); };
   assert.equal((await probeRetainPdf('http://127.0.0.1:41000')).reachable, false);
@@ -431,7 +444,7 @@ test('translation options merge both desktop locations without leaking legacy fl
     },
   });
   assert.deepEqual(buildRetainPdfJobPayload(config, 'upload').translation.options, {
-    custom_flag: false, engine: 'agent', agent_structure: 'page', toc_context: 'rules',
+    custom_flag: false, engine: 'agent', agent_structure: 'page', toc_context: 'off',
     read_first: false, review: false, tables: 'agent', toc: 'agent', repair_profile: 'quality',
     stream: false, allow_partial_export: false,
   });
@@ -439,7 +452,7 @@ test('translation options merge both desktop locations without leaking legacy fl
   assert.equal(config.translation.timeout_seconds, 60);
 });
 
-test('translation options retain top-level, nested and legacy camel aliases with explicit flat overrides', () => {
+test('translation options retain top-level, nested and legacy camel aliases with developerConfig.translationOptions winning over legacy flat keys', () => {
   const options = { agentStructure: 'page', tocContext: 'model', readFirst: false };
   for (const source of [
     { translationOptions: options },
@@ -457,7 +470,7 @@ test('translation options retain top-level, nested and legacy camel aliases with
       engine: 'classic', readFirst: false,
     },
   });
-  assert.deepEqual(config.translation.options, { engine: 'classic', read_first: false });
+  assert.deepEqual(config.translation.options, { engine: 'agent', read_first: true });
 });
 
 test('translation options ignore non-object sources and preserve only explicitly provided extension options', () => {
@@ -535,10 +548,11 @@ test('render optional fields omit empty, invalid or incorrectly typed values', (
   for (const value of [false, true]) {
     assert.equal(normalizeRetainPdfDesktopConfig({ ...configuredDesktop, renderConfig: { symbolReplace: value } }).render.symbol_replace, value);
   }
-  for (const value of [0, '0', 65536, '65536', Number.MAX_SAFE_INTEGER]) {
+  for (const value of [0, '0', 200, 350, 500, 600, 700, 65535, '65535', 65536, '65536', Number.MAX_SAFE_INTEGER]) {
     assert.equal('rpr_font_weight' in normalizeRetainPdfDesktopConfig({ ...configuredDesktop, renderConfig: { rprFontWeight: value } }).render, false);
   }
-  assert.equal(normalizeRetainPdfDesktopConfig({ ...configuredDesktop, renderConfig: { rprFontWeight: '65535' } }).render.rpr_font_weight, 65535);
+  assert.equal(normalizeRetainPdfDesktopConfig({ ...configuredDesktop, renderConfig: { rprFontWeight: 300 } }).render.rpr_font_weight, 300);
+  assert.equal(normalizeRetainPdfDesktopConfig({ ...configuredDesktop, renderConfig: { rprFontWeight: '400' } }).render.rpr_font_weight, 400);
   assert.equal('pdf_compress_dpi' in normalizeRetainPdfDesktopConfig({ ...configuredDesktop, renderConfig: { pdfCompressDpi: 1e30 } }).render, false);
 });
 
@@ -634,6 +648,7 @@ test('RetainPDF stage endpoints preserve idempotency headers and strict retry pa
     mode: 'from_stage',
     create_new_job: false,
     force_full_reprocess: false,
+    bypass_cache: false,
     overrides: { translation: { options: { allow_partial_export: true } } },
   });
 });
@@ -1046,4 +1061,323 @@ test('S5: requestJson enforces bounded response size on chunked streams and decl
     await requestJson('http://127.0.0.1:41000/api/v1/jobs', { maxResponseBytes: 1024 }),
     { ok: true },
   );
+});
+
+test('U1: /capabilities uses 8s timeout, caches per apiBase for 30s, and distinguishes timeout from 404 simple service', async (t) => {
+  clearCapabilitiesCache();
+  t.after(() => clearCapabilitiesCache());
+  assert.equal(RETAINPDF_HEALTH_TIMEOUT_MS, 1500);
+  assert.equal(RETAINPDF_CAPABILITIES_TIMEOUT_MS, 8000);
+
+  // 1) Slow cold-start /capabilities (>1.5s) still succeeds and populates 30s cache.
+  let healthCalls = 0;
+  let capabilitiesCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const urlText = String(url);
+    if (urlText.endsWith('/health')) {
+      healthCalls += 1;
+      return new Response(JSON.stringify({ code: 0, data: { status: 'up' } }));
+    }
+    capabilitiesCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 1650));
+    return new Response(JSON.stringify({ code: 0, data: referenceCapabilities }));
+  });
+
+  const first = await probeRetainPdf('http://127.0.0.1:41001');
+  assert.equal(first.reachable, true);
+  assert.equal(first.isFullApi, true);
+  assert.equal(first.capabilitiesTimedOut, false);
+  assert.equal(first.simpleService, false);
+  assert.deepEqual(first.capabilities, referenceCapabilities);
+  assert.equal(healthCalls, 1);
+  assert.equal(capabilitiesCalls, 1);
+
+  // 2) Second probe within TTL reuses cached /capabilities without re-fetching it.
+  const cached = await probeRetainPdf('http://127.0.0.1:41001');
+  assert.equal(cached.isFullApi, true);
+  assert.deepEqual(cached.capabilities, referenceCapabilities);
+  assert.equal(healthCalls, 2);
+  assert.equal(capabilitiesCalls, 1);
+
+  // 3) bypassCache forces a fresh /capabilities fetch.
+  const refreshed = await probeRetainPdf('http://127.0.0.1:41001', { bypassCache: true });
+  assert.equal(refreshed.isFullApi, true);
+  assert.equal(capabilitiesCalls, 2);
+
+  // 4) Cold-start timeout on /capabilities sets capabilitiesTimedOut (not simpleService) and prevents duplicate spawn.
+  t.mock.restoreAll();
+  clearCapabilitiesCache();
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).endsWith('/health')) {
+      return new Response(JSON.stringify({ code: 0, data: { status: 'up' } }));
+    }
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted', 'AbortError'));
+      });
+    });
+  });
+
+  const timedOut = await probeRetainPdf('http://127.0.0.1:41002', { capabilitiesTimeoutMs: 30 });
+  assert.equal(timedOut.reachable, true);
+  assert.equal(timedOut.isFullApi, false);
+  assert.equal(timedOut.simpleService, false);
+  assert.equal(timedOut.capabilitiesTimedOut, true);
+
+  let spawns = 0;
+  let waited = 0;
+  const recovered = await ensureRetainPdfRunning({
+    detectFn: async () => ({
+      ...timedOut,
+      running: false,
+      apiBase: 'http://127.0.0.1:41002',
+      executablePath: 'C:/mock/RetainPDF.exe',
+    }),
+    waitFn: async () => {
+      waited += 1;
+      return { running: true, apiBase: 'http://127.0.0.1:41002', isFullApi: true, capabilities: referenceCapabilities };
+    },
+    spawnFn: () => {
+      spawns += 1;
+      throw new Error('must not spawn when /capabilities merely timed out');
+    },
+  });
+  assert.equal(recovered.running, true);
+  assert.equal(waited, 1);
+  assert.equal(spawns, 0);
+});
+
+test('U3 & U4: batch_size defaults to 1 and empty/official paddleApiUrl emits empty string while custom URLs survive', () => {
+  const defaultConfig = normalizeRetainPdfDesktopConfig(configuredDesktop);
+  assert.equal(defaultConfig.translation.batch_size, 1);
+  assert.equal(defaultConfig.ocr.paddle_api_url, '');
+
+  for (const invalidBatch of [0, -3, 'invalid', null, undefined]) {
+    const cfg = normalizeRetainPdfDesktopConfig({
+      ...configuredDesktop,
+      translationOptions: { batchSize: invalidBatch },
+    });
+    assert.equal(cfg.translation.batch_size, 1);
+  }
+  assert.equal(
+    normalizeRetainPdfDesktopConfig({ ...configuredDesktop, translationOptions: { batchSize: 6 } }).translation.batch_size,
+    6,
+  );
+
+  for (const officialUrl of [
+    '',
+    '   ',
+    'https://paddleocr.aistudio-app.com',
+    'https://paddleocr.aistudio-app.com/',
+    'HTTPS://PADDLEOCR.AISTUDIO-APP.COM///',
+  ]) {
+    const cfg = normalizeRetainPdfDesktopConfig({
+      ...configuredDesktop,
+      ocrOptions: { paddle: { paddleApiUrl: officialUrl } },
+    });
+    assert.equal(cfg.ocr.paddle_api_url, '', `expected empty for ${JSON.stringify(officialUrl)}`);
+  }
+
+  for (const customUrl of ['https://paddle.internal.local/v1', 'http://127.0.0.1:8080/ocr']) {
+    const cfg = normalizeRetainPdfDesktopConfig({
+      ...configuredDesktop,
+      ocrOptions: { paddle: { paddleApiUrl: customUrl } },
+    });
+    assert.equal(cfg.ocr.paddle_api_url, customUrl);
+  }
+});
+
+test('U5: dual-schema precedence, strict reasoning_effort/rpr_font_weight allowlists, and retired option normalization', () => {
+  // Top-level translationOptions beats legacy developerConfig for camelCase task params;
+  // developerConfig.translationOptions beats translationOptions.options and legacy keys for snake_case engine options.
+  const dual = normalizeRetainPdfDesktopConfig({
+    ...configuredDesktop,
+    translationOptions: {
+      batchSize: 1,
+      workers: 0,
+      translationMode: 'precise',
+      reasoningEffort: ' MEDIUM ',
+      model: 'gpt-5-mini',
+      options: { engine: 'classic', toc_context: 'rules', custom_opt: true },
+    },
+    developerConfig: {
+      batchSize: 8,
+      workers: 16,
+      translationMode: 'fast',
+      reasoningEffort: 'ultra',
+      model: 'stale-model',
+      translationOptions: { engine: 'agent', toc_context: 'rules', read_first: false },
+      options: { legacy_flag: 'keep', engine: 'legacy' },
+    },
+  });
+  assert.equal(dual.translation.batch_size, 1);
+  assert.equal(dual.translation.workers, 0);
+  assert.equal(dual.translation.mode, 'sci');
+  assert.equal(dual.translation.reasoning_effort, 'medium');
+  assert.equal(dual.translation.model, 'gpt-5-mini');
+  assert.deepEqual(dual.translation.options, {
+    legacy_flag: 'keep',
+    custom_opt: true,
+    engine: 'agent',
+    toc_context: 'off',
+    read_first: false,
+  });
+
+  // reasoning_effort allowlist: only disabled, none, low, medium, high
+  for (const allowed of ['disabled', 'none', 'low', 'medium', 'high', '  HIGH  ']) {
+    const cfg = normalizeRetainPdfDesktopConfig({
+      ...configuredDesktop,
+      translationOptions: { reasoningEffort: allowed },
+    });
+    assert.equal(cfg.translation.reasoning_effort, allowed.trim().toLowerCase());
+  }
+  for (const disallowed of ['', '   ', 'auto', 'AUTO', 'off', 'minimal', 'ultra']) {
+    const cfg = normalizeRetainPdfDesktopConfig({
+      ...configuredDesktop,
+      translationOptions: { reasoningEffort: disallowed },
+    });
+    assert.equal('reasoning_effort' in cfg.translation, false, `expected omitted for ${JSON.stringify(disallowed)}`);
+  }
+
+  // Retired translationMode: 'precise' -> 'sci'
+  assert.equal(
+    normalizeRetainPdfDesktopConfig({ ...configuredDesktop, translationOptions: { translationMode: 'PRECISE' } }).translation.mode,
+    'sci',
+  );
+  // Retired toc_context: 'rules' -> 'off' from top-level options too
+  assert.equal(
+    normalizeRetainPdfDesktopConfig({
+      ...configuredDesktop,
+      translationOptions: { options: { toc_context: 'RULES' } },
+    }).translation.options.toc_context,
+    'off',
+  );
+});
+
+test('U6: retryRetainPdfStage forwards current_settings mode and bypass_cache boolean', async (t) => {
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    sent.push(JSON.parse(String(init?.body ?? '{}')));
+    return new Response(JSON.stringify({ code: 0, data: { job_id: 'job-next' } }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+
+  await retryRetainPdfStage('http://127.0.0.1:41000', 'job-1', {
+    stage: 'ocr',
+    mode: 'current_settings',
+    create_new_job: true,
+    force_full_reprocess: true,
+    bypass_cache: true,
+    overrides: { ocr: { provider: 'paddle' } },
+  });
+  await retryRetainPdfStage('http://127.0.0.1:41000', 'job-1', {
+    stage: 'render',
+    mode: 'unknown_mode',
+  });
+
+  assert.deepEqual(sent, [
+    {
+      stage: 'ocr',
+      mode: 'current_settings',
+      create_new_job: true,
+      force_full_reprocess: true,
+      bypass_cache: true,
+      overrides: { ocr: { provider: 'paddle' } },
+    },
+    {
+      stage: 'render',
+      mode: 'from_stage',
+      create_new_job: false,
+      force_full_reprocess: false,
+      bypass_cache: false,
+      overrides: {},
+    },
+  ]);
+});
+
+test('U7: default runtime.timeout_seconds uses 1800 on credential-ref servers and 7200 on legacy servers while preserving explicit overrides', () => {
+  const modernDefault = normalizeRetainPdfDesktopConfig(configuredDesktop, { capabilities: referenceCapabilities });
+  assert.equal(modernDefault.runtime.timeout_seconds, 1800);
+
+  const legacyDefault = normalizeRetainPdfDesktopConfig(configuredDesktop, { capabilities: {} });
+  assert.equal(legacyDefault.runtime.timeout_seconds, 7200);
+
+  const explicitModern = normalizeRetainPdfDesktopConfig(
+    { ...configuredDesktop, translationOptions: { processTimeoutSeconds: 5400 } },
+    { capabilities: referenceCapabilities },
+  );
+  assert.equal(explicitModern.runtime.timeout_seconds, 5400);
+
+  const legacyTimeoutExplicit = normalizeRetainPdfDesktopConfig(
+    { ...configuredDesktop, translationOptions: { timeoutSeconds: 3600 } },
+    { capabilities: referenceCapabilities },
+  );
+  assert.equal(legacyTimeoutExplicit.runtime.timeout_seconds, 3600);
+});
+
+test('U8: detectRetainPdf reads runtime-ports metadata and syntheticDesktopConfigFromCapabilities maps defaults', async (t) => {
+  clearCapabilitiesCache();
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'paperquay-retainpdf-u8-ports-'));
+  const portsFile = path.join(root, 'runtime-ports.json');
+  const previousPortsFile = process.env.RETAINPDF_RUNTIME_PORTS_FILE;
+  await fs.writeFile(portsFile, JSON.stringify({
+    api_base: 'http://127.0.0.1:41088',
+    api_port: 41088,
+    app_version: '5.2.0',
+    mcp_compatible: true,
+  }));
+  process.env.RETAINPDF_RUNTIME_PORTS_FILE = portsFile;
+  t.after(async () => {
+    clearCapabilitiesCache();
+    if (previousPortsFile === undefined) delete process.env.RETAINPDF_RUNTIME_PORTS_FILE;
+    else process.env.RETAINPDF_RUNTIME_PORTS_FILE = previousPortsFile;
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const caps = {
+    ...referenceCapabilities,
+    defaults: {
+      ocr_provider: 'mineru',
+      translation_model: 'gpt-4.1-mini',
+      translation_base_url: 'https://api.openai.com/v1',
+      render_engine: 'rpr_fit',
+    },
+    render_engines: { rpr_fit: { available: true } },
+  };
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const urlText = String(url);
+    if (!urlText.startsWith('http://127.0.0.1:41088')) {
+      throw new TypeError('not running');
+    }
+    if (urlText.endsWith('/health')) {
+      return new Response(JSON.stringify({ code: 0, data: { status: 'up' } }));
+    }
+    return new Response(JSON.stringify({ code: 0, data: caps }));
+  });
+
+  const detected = await detectRetainPdf({ bypassCache: true });
+  assert.equal(detected.running, true);
+  assert.equal(detected.apiBase, 'http://127.0.0.1:41088');
+  assert.equal(detected.appVersion, '5.2.0');
+  assert.equal(detected.mcpCompatible, true);
+
+  assert.equal(syntheticDesktopConfigFromCapabilities({}), null);
+  const synthetic = syntheticDesktopConfigFromCapabilities(caps);
+  assert.deepEqual(synthetic, {
+    ocrProvider: 'mineru',
+    model: 'gpt-4.1-mini',
+    baseUrl: 'https://api.openai.com/v1',
+    renderConfig: { engine: 'rpr_fit' },
+  });
+  const normalized = normalizeRetainPdfDesktopConfig(synthetic, { capabilities: caps });
+  assert.equal(normalized.ready, true);
+  assert.equal(normalized.provider, 'mineru');
+  assert.equal(normalized.ocr.credential_ref, 'env:RETAIN_MINERU_API_TOKEN');
+  assert.equal(normalized.translation.credential_ref, 'env:RETAIN_TRANSLATION_API_KEY');
+  assert.equal(normalized.translation.model, 'gpt-4.1-mini');
+  assert.equal(normalized.translation.base_url, 'https://api.openai.com/v1');
+  assert.equal(normalized.render.engine, 'rpr_fit');
+  assert.equal(normalized.runtime.timeout_seconds, 1800);
 });

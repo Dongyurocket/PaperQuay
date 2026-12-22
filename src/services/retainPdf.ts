@@ -52,6 +52,8 @@ export interface RetainPdfStatus {
   degraded?: boolean;
   healthStatus?: string;
   supportsDesktopCredentialRef?: boolean;
+  appVersion?: string;
+  rprFitAvailable?: boolean;
   installed: boolean;
   running: boolean;
   apiBase: string;
@@ -150,6 +152,8 @@ export async function retryRetainPdfStage(
     createNewJob?: boolean;
     forceFullReprocess?: boolean;
     allowPartialExport?: boolean;
+    bypassCache?: boolean;
+    useCurrentSettings?: boolean;
   },
 ): Promise<RetainPdfJob & { attachedToActiveDerivedJob?: boolean }> {
   try {

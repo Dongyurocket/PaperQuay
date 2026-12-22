@@ -1417,6 +1417,11 @@ const RAW_TOOLS = [
           type: 'string',
           description: 'Optional BCP 47 language tag for the translated PDF (e.g. zh-CN, en, ja; defaults to und).',
         },
+        variant: {
+          type: 'string',
+          enum: ['default', 'sbs'],
+          description: "Optional translated PDF edition variant ('default' for standard translated PDF, 'sbs' for bilingual side-by-side PDF).",
+        },
         expectedUpdatedAt: {
           type: 'number',
           description: 'Paper updatedAt from get_paper_details. Required while PaperQuay is running.',

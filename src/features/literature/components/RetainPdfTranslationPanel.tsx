@@ -274,8 +274,12 @@ export default function RetainPdfTranslationPanel({
       if (typeof action.create_new_job === 'boolean') {
         return action.create_new_job === createNewJob;
       }
-      const mode = typeof action.mode === 'string' ? action.mode : '';
-      return createNewJob || /in[_ -]?place|render/i.test(mode);
+      const mode = typeof action.mode === 'string' ? action.mode.trim() : '';
+      if (createNewJob) return true;
+      if (stage === 'render') {
+        return !mode || /in[_ -]?place|render/i.test(mode);
+      }
+      return /in[_ -]?place|render/i.test(mode);
     });
   };
 
@@ -284,6 +288,8 @@ export default function RetainPdfTranslationPanel({
     createNewJob: boolean;
     forceFullReprocess?: boolean;
     allowPartialExport?: boolean;
+    bypassCache?: boolean;
+    useCurrentSettings?: boolean;
   }) => {
     if (busy || !job?.jobId) return;
     setBusy('retry');
@@ -418,9 +424,26 @@ export default function RetainPdfTranslationPanel({
             <>
               <p className="mt-1.5 text-[var(--pq-success)]">{l('译版 PDF 已附加。', 'Translated PDF attached.')}</p>
               {status?.running && job?.jobId ? (
-                <Button size="sm" variant="secondary" className="mt-2" disabled={busy !== null} onClick={() => void handleSideBySide()}>
-                  {busy === 'sideBySide' ? l('正在下载…', 'Downloading…') : l('下载双栏对照 PDF', 'Download side-by-side PDF')}
-                </Button>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleSideBySide()}>
+                    {busy === 'sideBySide' ? l('正在下载…', 'Downloading…') : l('下载双栏对照 PDF', 'Download side-by-side PDF')}
+                  </Button>
+                  {stageAvailable('render', false) ? (
+                    <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'render', createNewJob: false })}>
+                      {l('原地重渲染', 'Re-render in place')}
+                    </Button>
+                  ) : null}
+                  {stageAvailable('ocr', true) ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy !== null}
+                      onClick={() => void handleRetryStage({ stage: 'ocr', createNewJob: true, forceFullReprocess: true, useCurrentSettings: true })}
+                    >
+                      {l('按当前设置重跑', 'Rerun with current settings')}
+                    </Button>
+                  ) : null}
+                </div>
               ) : null}
             </>
           ) : null}
@@ -490,7 +513,7 @@ export default function RetainPdfTranslationPanel({
                 </Button>
               ) : null}
               {stageAvailable('ocr', true) ? (
-                <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'ocr', createNewJob: true, forceFullReprocess: true })}>
+                <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'ocr', createNewJob: true, forceFullReprocess: true, useCurrentSettings: true })}>
                   {l('彻底重跑', 'Full reprocess')}
                 </Button>
               ) : null}
