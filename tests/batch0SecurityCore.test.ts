@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -184,8 +185,12 @@ test('CORE-01: app_settings_patch & library_update_settings validate mineruCache
       pathPolicy: h.pathPolicy,
       store: h.store,
     });
+    const normalizedVaultDir = (realpathSync.native ? realpathSync.native(approvedVaultDir) : path.resolve(approvedVaultDir)).toLowerCase();
     assert.ok(
-      forbidden.some((root: string) => path.resolve(root).toLowerCase() === path.resolve(approvedVaultDir).toLowerCase()),
+      forbidden.some((root: string) => {
+        const resolved = existsSync(root) && realpathSync.native ? realpathSync.native(root) : path.resolve(root);
+        return resolved.toLowerCase() === normalizedVaultDir;
+      }),
       'forbiddenAppWritableRoots must include all pathPolicy.writeRoots()',
     );
     assert.throws(
@@ -469,12 +474,17 @@ test('CORE-04: persistent roots are isolated from bounded ephemeral file approva
     );
     assert.equal(persistedJson.version, 2);
     assert.equal(persistedJson.ephemeralReadFiles.length, MAX_EPHEMERAL_READ_FILES);
+    const normalizedPersistentDir = (realpathSync.native ? realpathSync.native(persistentDir) : path.resolve(persistentDir)).toLowerCase();
+    const matchesPersistentDir = (r: string) => {
+      const resolved = existsSync(r) && realpathSync.native ? realpathSync.native(r) : path.resolve(r);
+      return resolved.toLowerCase() === normalizedPersistentDir;
+    };
     assert.ok(
-      persistedJson.readRoots.some((r: string) => path.resolve(r).toLowerCase() === path.resolve(persistentDir).toLowerCase()),
+      persistedJson.readRoots.some(matchesPersistentDir),
       'persistent readRoots must never be evicted by ephemeral file approvals',
     );
     assert.ok(
-      persistedJson.writeRoots.some((r: string) => path.resolve(r).toLowerCase() === path.resolve(persistentDir).toLowerCase()),
+      persistedJson.writeRoots.some(matchesPersistentDir),
       'persistent writeRoots must never be evicted by ephemeral file approvals',
     );
 

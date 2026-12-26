@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -113,7 +113,11 @@ test('folder export handles descendants, duplicate paths, trash and failed write
   const { files } = await commands.notes_export_folder(args);
   assert.equal(new Set(files).size, 3);
   assert.equal(readdirSync(path.join(targetDir, 'Child')).length, 1);
-  for (const file of files) assert.ok(file.startsWith(targetDir + path.sep));
+  const realTargetDir = realpathSync.native ? realpathSync.native(targetDir) : path.resolve(targetDir);
+  for (const file of files) {
+    const realFile = realpathSync.native ? realpathSync.native(file) : path.resolve(file);
+    assert.ok(realFile.toLowerCase().startsWith(`${realTargetDir.toLowerCase()}${path.sep}`));
+  }
 });
 
 test('wiki titles resolve through text and imported nodes, preserving aliases and headings', (t) => {

@@ -500,11 +500,13 @@ function createPathPolicy({
 
   function revokeApprovedRoot(directory) {
     if (!directory || !path.isAbsolute(directory)) throw new Error('Absolute folder path required');
-    const key = comparablePath(directory);
+    const resolved = path.resolve(directory);
+    const canonical = canonicalizeExistingAncestor(resolved);
+    const keys = new Set([comparablePath(resolved), comparablePath(canonical)]);
     const removed = [];
     for (const entries of [approvedReadPaths, approvedWritePaths, approvedZoteroDirs]) {
       for (const value of entries) {
-        if (comparablePath(value) !== key) continue;
+        if (!keys.has(comparablePath(value))) continue;
         entries.delete(value);
         removed.push({ entries, value });
       }
@@ -512,7 +514,9 @@ function createPathPolicy({
     if (removed.length) {
       try {
         persistApprovals(true);
-        approvedZoteroDirComparable.delete(key);
+        for (const key of keys) {
+          approvedZoteroDirComparable.delete(key);
+        }
       } catch (error) {
         for (const { entries, value } of removed) entries.add(value);
         throw error;
