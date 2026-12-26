@@ -527,6 +527,9 @@ export interface ListPapersRequest {
   hasTranslatedPdf?: boolean | null;
   missingFile?: boolean | null;
   hasSummary?: boolean | null;
+  /** true 只看 MinerU 已解析文献，false 只看未解析，null/缺省不限。 */
+  mineruParsed?: boolean | null;
+  mineruStatus?: 'parsed' | 'missing' | 'unknown' | null;
   source?: string | null;
   /** 空数组表示不匹配任何文献；缺省表示不限制。 */
   paperIds?: string[];

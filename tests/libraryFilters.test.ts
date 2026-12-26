@@ -31,6 +31,8 @@ test('builds the same query for category, search, sort and all active filters', 
     hasPdf: true, hasTranslatedPdf: true, missingFile: true, hasSummary: true, source: 'zotero', ragEnabled: false, ragStatus: null, paperIds: ['p1'],
   });
   assert.deepEqual(buildPaperQuery({ ...value, mineruParsed: true }, {}, null, '', []).paperIds, []);
+  assert.equal(buildPaperQuery({ ...value, mineruParsed: true }, {}, null, '').mineruParsed, true);
+  assert.equal(buildPaperQuery({ ...value, mineruParsed: true }, {}, null, '').paperIds, undefined);
   assert.equal(buildPaperQuery(filters(), {}, null, '').paperIds, undefined);
 });
 

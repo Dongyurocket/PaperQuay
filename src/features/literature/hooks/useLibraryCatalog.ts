@@ -237,6 +237,7 @@ export interface LibraryCatalog {
   libraryTags: LibraryTagCount[];
   mineruIdKey: string;
   mineruPaperIds: string[];
+  mineruDiscoveryVersion: number;
   allPapersSnapshotRef: MutableRefObject<LiteraturePaper[]>;
   papersQueryGenerationRef: MutableRefObject<number>;
   refreshPapers: (nextCategoryId?: string | null) => Promise<LiteraturePaper[]>;
@@ -659,7 +660,6 @@ export function useLibraryCatalog({
             queryState.paperSort,
             categoryId,
             queryState.searchQuery,
-            queryState.mineruPaperIds,
           ),
           limit: PAPER_PAGE_SIZE,
           offset: 0,
@@ -757,7 +757,7 @@ export function useLibraryCatalog({
     try {
       const snapshot = papersRef.current;
       const result = await queryLibraryPapers({
-        ...buildPaperQuery(filters, paperSort, selectedCategoryId, searchQuery, mineruPaperIds),
+        ...buildPaperQuery(filters, paperSort, selectedCategoryId, searchQuery),
         limit: PAPER_PAGE_SIZE,
         offset: snapshot.length,
       });
@@ -795,7 +795,7 @@ export function useLibraryCatalog({
     demoLibrary,
     paperSort,
     papersLoadingMore,
-    filters, mineruPaperIds,
+    filters,
     refreshMineruStatusesForPapers,
     searchQuery,
     selectedCategoryId,
@@ -939,7 +939,6 @@ export function useLibraryCatalog({
             queryState.paperSort,
             categoryId,
             queryState.searchQuery,
-            queryState.mineruPaperIds,
           ),
           pageSize: PAPER_PAGE_SIZE,
         });
@@ -1398,6 +1397,7 @@ export function useLibraryCatalog({
     libraryTags,
     mineruIdKey,
     mineruPaperIds,
+    mineruDiscoveryVersion,
     allPapersSnapshotRef,
     papersQueryGenerationRef,
     refreshPapers,

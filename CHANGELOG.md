@@ -4,6 +4,15 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.8.1] - 2026-12-26
+
+本补丁版本修复实机升级后发现的「MinerU 已解析」智能视图默认计数误报为 `0` 的根因，并将文库 `mineruParsed` 筛选统一接入 SQLite 原生 `paper_processing_status` 查询。
+
+### 修复
+
+- **智能视图「MinerU 已解析」计数与列表筛选**：`ListPapersRequest` 补齐 `mineruParsed` / `mineruStatus` 字段声明，`buildPaperQuery` 在省略局部 `mineruPaperIds` 时直接输出 SQL 原生 `mineruParsed: true`（走 `paper_processing_status` 权威索引），`buildSavedViewCountQuery` 与 `useLibraryCatalog` / `usePaperSelection` 统一改用 SQL 筛选；同时在 `useSavedLibraryViews` 中订阅 `mineruDiscoveryVersion`，确保未开启「MinerU 已解析」筛选时侧边栏计数也能准确反映全库已解析数量，点击视图后直接覆盖分页全库。
+- **回归测试**：在 `tests/libraryFilters.test.ts`、`tests/batch3LibraryFeatures.test.ts` 与 `tests/libraryQueryPolicy.test.ts` 中补齐空 `mineruPaperIds` 场景与 SQL 原生 `mineruParsed` 过滤契约测试。
+
 ## [0.8.0] - 2026-12-26
 
 本版本完成 v0.6.23 全栈审阅整改与 v0.7–v0.8 演进路线图全部 8 个批次（Batch 0–7）：封堵核心安全与平台阻断缺陷，落地 5.0 GB 级本地库存储与 RAG 治理中心，全面优化阅读器拖拽性能、暗色对比度、960px 窄屏与无障碍（30 屏 0 违规），闭环 RetainPDF v5.2.0 / Zotero 单快照 / PDF 资产全生命周期，并上线笔记回收站与版本历史、图谱可读性重构与作者消歧工作台、阅读器生产力四件套、统一多格式引文引擎、非破坏性 PDF 批注书签、多文献对比矩阵与快速分拣看板。

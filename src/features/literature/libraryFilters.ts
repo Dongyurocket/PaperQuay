@@ -114,7 +114,7 @@ export function buildPaperQuery(
   sort: Pick<ListPapersRequest, 'sortBy' | 'sortDirection'>,
   category: string | null,
   search: string,
-  mineruPaperIds: string[] = [],
+  mineruPaperIds?: string[],
 ): ListPapersRequest {
   return {
     categoryId: category, search, ...sort,
@@ -130,7 +130,9 @@ export function buildPaperQuery(
     source: filters.source || null,
     ragEnabled: filters.ragMembership === 'all' ? null : filters.ragMembership === 'included',
     ragStatus: filters.ragStatus === 'all' ? null : filters.ragStatus,
-    ...(filters.mineruParsed ? { paperIds: mineruPaperIds } : {}),
+    ...(filters.mineruParsed
+      ? (mineruPaperIds !== undefined ? { paperIds: mineruPaperIds } : { mineruParsed: true })
+      : {}),
     ...(filters.recentlyRead ? { readAfter: Date.now() - 30 * 24 * 60 * 60 * 1000 } : {}),
   };
 }

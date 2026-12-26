@@ -252,11 +252,11 @@ test('catalog records the resolved first-screen category and wires both skip mod
   assert.match(catalog, /if \(refreshGateRef\.current\.end\(\)\) setPapersRefreshing\(false\)/);
   assert.equal(catalog.includes("options.source !== 'status'"), true);
 
-  // refreshPapers 的依赖不应包含会随状态发现变化的 mineruPaperIds/filters。
+  // refreshPapers 走 SQLite 原生 mineruParsed 筛选，不依赖会随状态发现变化的 mineruPaperIds/filters。
   const refreshStart = catalog.indexOf('const refreshPapers = useCallback(');
   const refreshEnd = catalog.indexOf('useLibraryQueryRefresh({', refreshStart);
   const refreshBlock = catalog.slice(refreshStart, refreshEnd);
-  assert.equal(refreshBlock.includes('mineruPaperIds'), true, 'query reads the latest ids from the ref');
+  assert.equal(refreshBlock.includes('queryState.filters'), true, 'query reads the latest filters from the ref');
   assert.equal(
     /\[demoLibrary[^\]]*mineruPaperIds/.test(refreshBlock.slice(-300)),
     false,

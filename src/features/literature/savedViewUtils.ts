@@ -139,10 +139,12 @@ export function createDefaultSmartViewPresets(l: LocaleText): BuiltInSmartView[]
 export function buildSavedViewCountQuery(
   view: Pick<SavedLibraryView, 'filterJson' | 'sortBy' | 'sortDirection'>,
   categories: readonly Pick<LiteratureCategory, 'id' | 'systemKey'>[],
-  mineruPaperIds: string[] = [],
+  _mineruPaperIds?: string[],
 ): ListPapersRequest {
   const state = parseSavedViewState(view);
   const categoryId = resolveSavedViewCategoryId(state.categoryId, categories);
+  // SQLite paper_processing_status 是全库权威真源；未启用 mineruParsed 筛选时
+  // 渲染层不会构造全量 mineruPaperIds，直接走 SQL mineruParsed: true 避免侧边栏误报 0。
   return buildPaperQuery(
     state.filters,
     {
@@ -151,7 +153,7 @@ export function buildSavedViewCountQuery(
     },
     categoryId,
     state.searchQuery,
-    mineruPaperIds,
+    undefined,
   );
 }
 

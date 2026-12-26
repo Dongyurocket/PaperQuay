@@ -1056,6 +1056,11 @@ test('LIB-07/1: savedViewUtils saves/restores categoryId & searchQuery cleanly a
   const presets = createDefaultSmartViewPresets((zh) => zh);
   assert.deepEqual(presets.map((p) => p.presetKey), ['unread', 'parsed', 'high-priority']);
 
+  const parsedPreset = presets.find((p) => p.presetKey === 'parsed')!;
+  const parsedCountQuery = buildSavedViewCountQuery(parsedPreset, categories, []);
+  assert.equal(parsedCountQuery.mineruParsed, true);
+  assert.equal(parsedCountQuery.paperIds, undefined);
+
   const demoCounts = computeDemoSmartViewCounts(
     presets,
     {

@@ -36,7 +36,7 @@ export interface PaperSelectionOptions {
   selectedCategoryId: string | null;
   searchQuery: string;
   filters: LibraryFilterState;
-  mineruPaperIds: string[];
+  mineruPaperIds?: string[];
   paperSort: PaperSortState;
   resolveDemoPapers: (nextCategoryId?: string | null) => LiteraturePaper[];
   l: LocaleText;
@@ -73,7 +73,6 @@ export function usePaperSelection({
   selectedCategoryId,
   searchQuery,
   filters,
-  mineruPaperIds,
   paperSort,
   resolveDemoPapers,
   l,
@@ -189,7 +188,7 @@ export function usePaperSelection({
 
       while (found.size < wanted.size) {
         const result = await queryLibraryPapers({
-          ...buildPaperQuery(filters, paperSort, selectedCategoryId, searchQuery, mineruPaperIds),
+          ...buildPaperQuery(filters, paperSort, selectedCategoryId, searchQuery),
           limit: pageSize,
           offset,
         });
@@ -211,7 +210,7 @@ export function usePaperSelection({
       const paper = found.get(id);
       return paper ? [paper] : [];
     });
-  }, [demoLibrary, paperSort, papersRef, filters, mineruPaperIds, searchQuery, selectedCategoryId]);
+  }, [demoLibrary, paperSort, papersRef, filters, searchQuery, selectedCategoryId]);
 
   const handleToggleSelectAll = useCallback(async () => {
     if (selectionCheckState(paperSelectionRef.current, papersTotal) === 'all') {
@@ -227,7 +226,7 @@ export function usePaperSelection({
       const ids = demoLibrary
         ? resolveDemoPapers().map((paper) => paper.id)
         : await listAllLibraryPaperIds({
-          ...buildPaperQuery(filters, paperSort, selectedCategoryId, searchQuery, mineruPaperIds),
+          ...buildPaperQuery(filters, paperSort, selectedCategoryId, searchQuery),
         });
 
       if (!selectionQueryGuard.isCurrent(selectionRequest)) return;
@@ -250,7 +249,7 @@ export function usePaperSelection({
     } finally {
       if (selectionQueryGuard.isLatest(selectionRequest)) setBatchWorking(false);
     }
-  }, [demoLibrary, l, papersTotal, filters, mineruPaperIds, paperSort, resolveDemoPapers, searchQuery, selectedCategoryId, selectionQueryGuard, setBatchWorking, setError, setStatusMessage]);
+  }, [demoLibrary, l, papersTotal, filters, paperSort, resolveDemoPapers, searchQuery, selectedCategoryId, selectionQueryGuard, setBatchWorking, setError, setStatusMessage]);
 
   return {
     paperSelection,
