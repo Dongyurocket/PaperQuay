@@ -2,8 +2,8 @@ import type {
   DocumentChatCitation,
   PositionedMineruBlock,
   RagChunkInput,
+  RagDocumentSourceType,
   RagRetrievalResult,
-  RagSourceMode,
   ReaderSettings,
   WorkspaceItem,
 } from '../../types/reader.ts';
@@ -24,7 +24,7 @@ import { compressExcerptForRagQuery, MAX_RAG_QUERY_TOTAL_CHARS } from './selecti
 import { isPageDecorationBlockType, joinHyphenatedBreak, normalizeDisplayTypography } from '../../shared/typographyNormalize.cjs';
 
 export interface ReaderRagPreparedSource {
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>;
+  sourceType: RagDocumentSourceType;
   sourceSignature: string;
   /** mineru-markdown 的抽取器版本；pdf-text 为 null。 */
   extractorVersion?: string | null;
@@ -505,6 +505,97 @@ function attachChunkMetadataHeader(chunk: RagChunkInput, paperTitle?: string | n
   };
 }
 
+function ragChunkBody(text: string): string {
+  return text.replace(/^\[(?:Paper|Section):[^\n]*\]\s*/u, '').trim();
+}
+
+function isMarkdownTableSeparatorLine(line: string): boolean {
+  return /^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/u.test(line);
+}
+
+function isDiscardableRagFragment(text: string): boolean {
+  const body = ragChunkBody(text);
+  if (
+    body.length >= 24
+    || isMarkdownTableSeparatorLine(body)
+    || /\\(?:\(|\[|begin\{)/u.test(body)
+    || /\$\$?|\\[A-Za-z]/u.test(body)
+  ) {
+    return false;
+  }
+  return /^[\d\s.,;:!?()[\]{}+\-*/=<>%°′″'"|]+$/u.test(body);
+}
+
+function stripDiscardableRagLines(text: string): string {
+  const header = text.match(/^\[(?:Paper|Section):[^\n]*\]/u)?.[0] ?? '';
+  const body = ragChunkBody(text);
+  const cleaned = body
+    .split(/\n+/u)
+    .filter((line) => !isDiscardableRagFragment(line))
+    .join('\n')
+    .trim();
+  return header && cleaned ? `${header}\n${cleaned}` : cleaned;
+}
+
+function mergeRagChunks(left: RagChunkInput, right: RagChunkInput): RagChunkInput | null {
+  if (left.sectionId !== right.sectionId || left.sectionPath?.join('\u001f') !== right.sectionPath?.join('\u001f')) {
+    return null;
+  }
+  const body = `${ragChunkBody(left.text)}\n\n${ragChunkBody(right.text)}`.trim();
+  if (!fitsChunkLimit(body)) return null;
+  const header = left.text.match(/^\[(?:Paper|Section):[^\n]*\]/u)?.[0];
+  return {
+    ...left,
+    text: header ? `${header}\n${body}` : body,
+    endOffset: right.endOffset,
+  };
+}
+
+function postProcessRagChunks(
+  chunks: RagChunkInput[],
+  titleBlockIds: ReadonlySet<string> = new Set(),
+): RagChunkInput[] {
+  const kept = chunks
+    .map((chunk) => ({ ...chunk, text: stripDiscardableRagLines(chunk.text) }))
+    .filter((chunk) => chunk.text.length > 0 && !isDiscardableRagFragment(chunk.text));
+  const folded: RagChunkInput[] = [];
+
+  for (let index = 0; index < kept.length; index += 1) {
+    const current = kept[index];
+    const isOrphanTitle = current.blockId !== undefined && current.blockId !== null && titleBlockIds.has(current.blockId);
+    const next = kept[index + 1];
+    if (isOrphanTitle && next) {
+      const merged = mergeRagChunks(current, next);
+      if (merged) {
+        folded.push({
+          ...merged,
+          chunkId: next.chunkId,
+          blockId: next.blockId,
+          startOffset: next.startOffset,
+        });
+        index += 1;
+        continue;
+      }
+    }
+    folded.push(current);
+  }
+
+  const merged: RagChunkInput[] = [];
+  for (const chunk of folded) {
+    const previous = merged[merged.length - 1];
+    if (previous && ragChunkBody(chunk.text).length < 120) {
+      const combined = mergeRagChunks(previous, chunk);
+      if (combined) {
+        merged[merged.length - 1] = combined;
+        continue;
+      }
+    }
+    merged.push(chunk);
+  }
+
+  return merged.map((chunk, index) => ({ ...chunk, chunkIndex: index }));
+}
+
 function buildBlockScopedChunk(
   prefix: string,
   text: string,
@@ -811,10 +902,8 @@ export function buildMineruRagChunks(
 
   flushBuffer();
 
-  return output.map((chunk, index) => ({
-    ...chunk,
-    chunkIndex: index,
-  }));
+  const titleBlockIds = new Set(entries.filter((entry) => entry.kind === 'title').map((entry) => entry.block.blockId));
+  return postProcessRagChunks(output, titleBlockIds);
 }
 
 export function buildPdfRagChunks(
@@ -834,7 +923,7 @@ export function buildPdfRagChunks(
     })
     .filter((section) => section.text.trim());
 
-  return sections
+  const chunks = sections
     .flatMap((section, index) => splitTextIntoChunks(`pdf:${index}`, section.text, section.pageIndex)
       .map((chunk) =>
         attachChunkMetadataHeader(
@@ -845,11 +934,8 @@ export function buildPdfRagChunks(
           },
           paperTitle,
         ),
-      ))
-    .map((chunk, index) => ({
-      ...chunk,
-      chunkIndex: index,
-    }));
+      ));
+  return postProcessRagChunks(chunks);
 }
 
 function uniqueChunks(chunks: RagChunkInput[]): RagChunkInput[] {
@@ -885,12 +971,10 @@ export function prepareReaderRagDocument(input: {
 }): ReaderRagPreparedDocument {
   const documentKey = buildReaderRagDocumentKey(input.item);
   const sources: ReaderRagPreparedSource[] = [];
-  const wantMineru =
-    input.settings.ragSourceMode === 'mineru-markdown' ||
-    input.settings.ragSourceMode === 'hybrid';
-  const wantPdf =
-    input.settings.ragSourceMode === 'pdf-text' ||
-    input.settings.ragSourceMode === 'hybrid';
+  const sourceMode = input.settings.ragSourceMode as string;
+  const wantMineru = sourceMode === 'mineru-markdown' || sourceMode === 'hybrid' || sourceMode === 'mineru-preferred';
+  const wantPdf = sourceMode === 'pdf-text' || sourceMode === 'hybrid' || sourceMode === 'mineru-preferred';
+  let mineruReady = false;
 
   if (wantMineru) {
     const mineruSourceText = normalizeChunkText(input.mineruDocumentText);
@@ -899,6 +983,7 @@ export function prepareReaderRagDocument(input: {
     );
 
     if (mineruSourceText && mineruChunks.length > 0) {
+      mineruReady = true;
       sources.push({
         sourceType: 'mineru-markdown',
         sourceSignature: textSignature(`${MINERU_RAG_EXTRACTOR_VERSION}\n${mineruSourceText}`),
@@ -908,7 +993,7 @@ export function prepareReaderRagDocument(input: {
     }
   }
 
-  if (wantPdf) {
+  if (wantPdf && (sourceMode !== 'mineru-preferred' || !mineruReady)) {
     const pdfSourceText = normalizeChunkText(input.pdfDocumentText);
     const pdfChunks = uniqueChunks(
       buildPdfRagChunks(input.pdfDocumentText, { paperTitle: input.item.title }),
@@ -1626,9 +1711,9 @@ function findHydratedFormulaChunk(
   blockById: Map<string, PositionedMineruBlock>,
   usedChunkIds: Set<string>,
   defaultDocumentKey: string,
-): { sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>; chunk: RagChunkInput } | null {
-  const sourceOrder: Array<Exclude<RagSourceMode, 'off' | 'hybrid'>> = ['mineru-markdown', 'pdf-text'];
-  let fallbackMatch: { sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>; chunk: RagChunkInput } | null = null;
+): { sourceType: RagDocumentSourceType; chunk: RagChunkInput } | null {
+  const sourceOrder: RagDocumentSourceType[] = ['mineru-markdown', 'pdf-text'];
+  let fallbackMatch: { sourceType: RagDocumentSourceType; chunk: RagChunkInput } | null = null;
 
   for (const sourceType of sourceOrder) {
     const chunks = orderedChunksBySource.get(sourceType) ?? [];
@@ -1653,8 +1738,8 @@ function findHydratedReferenceChunk(
   orderedChunksBySource: Map<string, RagChunkInput[]>,
   usedChunkIds: Set<string>,
   defaultDocumentKey: string,
-): { sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>; chunk: RagChunkInput } | null {
-  const sourceOrder: Array<Exclude<RagSourceMode, 'off' | 'hybrid'>> = ['mineru-markdown', 'pdf-text'];
+): { sourceType: RagDocumentSourceType; chunk: RagChunkInput } | null {
+  const sourceOrder: RagDocumentSourceType[] = ['mineru-markdown', 'pdf-text'];
 
   for (const sourceType of sourceOrder) {
     const chunks = orderedChunksBySource.get(sourceType) ?? [];

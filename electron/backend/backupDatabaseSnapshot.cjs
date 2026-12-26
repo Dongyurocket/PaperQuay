@@ -7,6 +7,14 @@ const { Worker } = require('node:worker_threads');
 // 超时后终止 worker，避免备份界面永远停在“正在校验”。
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 120_000;
 
+function snapshotTimeoutMs(sourcePath) {
+  const fs = require('node:fs');
+  const bytes = ['', '-wal'].reduce((total, suffix) =>
+    total + (fs.statSync(sourcePath + suffix, { throwIfNoEntry: false })?.size || 0), 0);
+  // Allow a conservative 5 MiB/s for VACUUM plus the integrity pass.
+  return Math.min(900_000, DEFAULT_SNAPSHOT_TIMEOUT_MS + Math.ceil(bytes / (5 * 1024 ** 2)) * 1000);
+}
+
 function codedError(code, message, cause) {
   /** @type {Error & { code?: string; cause?: unknown }} */
   const error = new Error(message);
@@ -21,7 +29,7 @@ function snapshotDatabaseInWorker({
   targetPath,
   kind = 'library',
   deep = true,
-  timeoutMs = DEFAULT_SNAPSHOT_TIMEOUT_MS,
+  timeoutMs,
   signal,
   createWorker,
 } = {}) {
@@ -32,6 +40,7 @@ function snapshotDatabaseInWorker({
     return Promise.reject(codedError('CANCELLED', 'Database snapshot was cancelled'));
   }
 
+  const budget = Number(timeoutMs ?? snapshotTimeoutMs(sourcePath));
   // 测试与嵌入式宿主可注入 Worker；默认仍是独立 worker_threads 线程。
   const worker = typeof createWorker === 'function'
     ? createWorker({ sourcePath, targetPath, kind, deep })
@@ -60,9 +69,8 @@ function snapshotDatabaseInWorker({
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    const budget = Number(timeoutMs);
     if (Number.isFinite(budget) && budget > 0) {
-      const delay = Math.trunc(budget);
+      const delay = Math.min(900_000, Math.trunc(budget));
       timer = setTimeout(() => {
         finalize(reject, codedError('DB_SNAPSHOT_TIMEOUT', `Database snapshot timed out after ${delay} ms`));
       }, delay);

@@ -5,11 +5,13 @@
  * 子命令：
  *   launch  --run-id <id> [--port <port>] [--evidence-dir <dir>]
  *   doctor  --run-id <id>
- *   drive   --run-id <id> --journey <library-naming|reader-compare|sidebar-qa|notes-vault|smoke-all> [--evidence-dir <dir>]
+ *   drive   --run-id <id> --journey <library-naming|reader-compare|sidebar-qa|notes-vault|knowledge-graph|block-viewer|retainpdf-stub|notes-anchor-mcp|smoke-all> [--evidence-dir <dir>]
  *   cleanup --run-id <id>
- *   e2e     --journey <library-naming|reader-compare|sidebar-qa|notes-vault|smoke-all> [--run-id <id>] [--port <port>] [--evidence-dir <dir>]
+ *   e2e     --journey <library-naming|reader-compare|sidebar-qa|notes-vault|knowledge-graph|block-viewer|retainpdf-stub|notes-anchor-mcp|smoke-all> [--run-id <id>] [--port <port>] [--evidence-dir <dir>]
  */
-import { spawn } from 'node:child_process';
+/* global WebSocket, fetch, console, process, Buffer, setTimeout */
+import { createServer } from 'node:http';
+import { execFileSync, spawn } from 'node:child_process';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -21,7 +23,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '../../../..');
 const TMP_WORK_ROOT = path.join(PROJECT_ROOT, '.tmp-work');
 const DEFAULT_PORT = 9333;
-const VALID_JOURNEYS = ['library-naming', 'reader-compare', 'sidebar-qa', 'notes-vault', 'smoke-all'];
+const VALID_JOURNEYS = ['library-naming', 'reader-compare', 'sidebar-qa', 'notes-vault', 'knowledge-graph', 'block-viewer', 'retainpdf-stub', 'notes-anchor-mcp', 'smoke-all'];
 const AUDIT_ARGS = [
   '--no-sandbox',
   '--disable-gpu',
@@ -440,6 +442,12 @@ async function cmdLaunch(options) {
 
   const env = {
     ...process.env,
+    APPDATA: paths.userDataDir,
+    LOCALAPPDATA: paths.userDataDir,
+    RETAINPDF_API_BASE: '',
+    RETAINPDF_USER_DATA_DIR: paths.userDataDir,
+    RETAINPDF_RUNTIME_PORTS_FILE: path.join(paths.userDataDir, 'stub-ports.json'),
+    RETAINPDF_DESKTOP_CONFIG_FILE: path.join(paths.userDataDir, 'stub-config.json'),
     PAPERQUAY_PERF: '1',
   };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -1178,6 +1186,93 @@ async function driveNotesVault(client, session, logger, evidenceDir) {
   return { journey, status: 'passed', noteId: persistedNote.id, notesVaultDirAuth: authStatus?.notesVaultDir ?? null };
 }
 
+async function driveKnowledgeGraph(client, session, logger, evidenceDir) {
+  const journey = 'knowledge-graph';
+  const paper = await ensureFixturePaperImported(client, session, logger, journey);
+  await switchWorkspace(client, '图谱');
+  await clickVisibleSelector(client, '[aria-label="放大"]');
+  const graph = await client.evaluate("window.paperquay.invoke('knowledge_graph_get', { request: {} })");
+  if (!JSON.stringify(graph).includes(paper.id)) throw new Error('Graph is missing the fixture paper');
+  const screenshot = path.join(evidenceDir, 'knowledge-graph.png');
+  await client.screenshot(screenshot);
+  return logger.record({ journey, status: 'passed', step: 'zoom-and-check-paper', screenshot, paperId: paper.id });
+}
+
+async function driveBlockViewer(client, session, logger) {
+  const journey = 'block-viewer';
+  const parsePath = path.join(session.actualDataDir, 'verify-fixtures', 'content_list_v2.json');
+  const block = 'page-1-block-1';
+  const blocks = { [block]: { hash: 'aabbccdd', text: 'Offline corrected paragraph' } };
+  await fs.writeFile(parsePath, JSON.stringify([[{ type: 'paragraph', content: { text: 'Offline paragraph' } }]]));
+  await client.evaluate(`window.paperquay.invoke('write_parse_edits', ${JSON.stringify({ parsePath, blocks })})`);
+  const edits = await client.evaluate(`window.paperquay.invoke('read_parse_edits', ${JSON.stringify({ parsePath })})`);
+  if (edits?.blocks?.[block]?.text !== blocks[block].text) throw new Error('Block correction was lost');
+  // Use the isolated real Electron viewer fixture for resize, crop, jump and selection.
+  const output = execFileSync(process.execPath, ['--test', 'tests/mineruReaderLayout.test.mjs'], {
+    cwd: PROJECT_ROOT, encoding: 'utf8', timeout: 90000,
+    env: { ...process.env, PAPERQUAY_READER_LAYOUT: '1' },
+  });
+  if (!output.includes('reader layout passed')) throw new Error('BlockViewer did not exercise the fixture');
+  return logger.record({ journey, status: 'passed', step: 'edit-reopen-and-reflow', block });
+}
+
+async function driveRetainPdfStub(client, session, logger) {
+  const journey = 'retainpdf-stub';
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    const payload = req.url === '/health' ? { status: 'up' } : { app_version: 'offline-stub', supports_desktop_credential_ref: true };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(payload));
+  });
+  const ports = path.join(session.userDataDir, 'stub-ports.json');
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const apiBase = 'http://127.0.0.1:' + server.address().port;
+    await fs.writeFile(ports, JSON.stringify({ api_base: apiBase }));
+    const status = await client.evaluate("window.paperquay.invoke('retainpdf_get_status')");
+    if (!status.running || status.apiBase !== apiBase || !status.supportsDesktopCredentialRef
+      || !requests.includes('/health') || !requests.includes('/api/v1/capabilities')) {
+      throw new Error('RetainPDF did not discover the offline capabilities fixture');
+    }
+    return logger.record({ journey, status: 'passed', step: 'discover-local-capabilities', requests });
+  } finally {
+    server.close();
+    await fs.rm(ports, { force: true });
+  }
+}
+
+async function driveNotesAnchorMcp(client, session, logger) {
+  const journey = 'notes-anchor-mcp';
+  const paper = await ensureFixturePaperImported(client, session, logger, journey);
+  const anchor = { id: 'verify-anchor', paperId: paper.id, label: 'P1', pageIndex: 0, excerpt: 'Offline excerpt', createdAt: Date.now() };
+  const request = {
+    title: 'Offline anchored note', paperId: paper.id, type: 'standalone', anchors: [anchor],
+    content: '[P1](paperquay://anchor/' + anchor.id + ')',
+    contentJson: { type: 'doc', content: [{ type: 'noteAnchorBlock', attrs: { anchorId: anchor.id } }] },
+  };
+  const note = await client.evaluate(`window.paperquay.invoke('notes_create', ${JSON.stringify({ request })})`);
+  const messages = [
+    { id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'verify', version: '1' } } },
+    { method: 'notifications/initialized' },
+    { id: 2, method: 'tools/call', params: { name: 'get_note', arguments: { noteId: note.id } } },
+  ];
+  const stdout = execFileSync(process.execPath, ['bin/paperquay-mcp.cjs', '--data-dir', session.actualDataDir], {
+    cwd: PROJECT_ROOT, timeout: 30000, encoding: 'utf8',
+    input: messages.map((message) => JSON.stringify({ jsonrpc: '2.0', ...message })).join('\n') + '\n',
+    env: { ...process.env, PAPERQUAY_MCP_WRITE: 'off', APPDATA: session.userDataDir, LOCALAPPDATA: session.userDataDir },
+  });
+  const response = stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line)).find(({ id }) => id === 2);
+  const result = JSON.parse(response.result.content[0].text);
+  if (!result.note?.anchors?.some((item) => item.id === anchor.id && item.paperId === paper.id)) {
+    throw new Error('MCP stdio did not return the saved anchor');
+  }
+  return logger.record({ journey, status: 'passed', step: 'read-anchor-through-stdio', noteId: note.id });
+}
+
 async function cmdDrive(options) {
   const runId = validateRunId(options['run-id']);
   const journey = String(options.journey ?? '').trim();
@@ -1199,7 +1294,7 @@ async function cmdDrive(options) {
 
   try {
     const selected = journey === 'smoke-all'
-      ? ['library-naming', 'reader-compare', 'sidebar-qa', 'notes-vault']
+      ? VALID_JOURNEYS.filter((name) => name !== 'smoke-all')
       : [journey];
 
     for (const item of selected) {
@@ -1211,6 +1306,14 @@ async function cmdDrive(options) {
         results.push(await driveSidebarQa(client, session, logger, evidenceDir));
       } else if (item === 'notes-vault') {
         results.push(await driveNotesVault(client, session, logger, evidenceDir));
+      } else if (item === 'knowledge-graph') {
+        results.push(await driveKnowledgeGraph(client, session, logger, evidenceDir));
+      } else if (item === 'block-viewer') {
+        results.push(await driveBlockViewer(client, session, logger));
+      } else if (item === 'retainpdf-stub') {
+        results.push(await driveRetainPdfStub(client, session, logger));
+      } else if (item === 'notes-anchor-mcp') {
+        results.push(await driveNotesAnchorMcp(client, session, logger));
       }
     }
 
@@ -1357,29 +1460,28 @@ async function cmdE2e(options) {
     drive = await cmdDrive({ 'run-id': runId, journey, ...(options['evidence-dir'] ? { 'evidence-dir': options['evidence-dir'] } : {}) });
   } catch (error) {
     driveError = error;
-  } finally {
-    const cleanup = await cmdCleanup({ 'run-id': runId }).catch((err) => ({
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    }));
-    if (driveError) {
-      console.error(JSON.stringify({ ok: false, runId, journey, error: driveError.message, cleanup }, null, 2));
-      process.exitCode = 1;
-      return null;
-    }
-    if (!cleanup.evidencePreserved || cleanup.evidenceFileCount === 0) {
-      throw new Error(`Evidence verification failed after cleanup: ${JSON.stringify(cleanup)}`);
-    }
-    return {
-      ok: true,
-      runId,
-      journey,
-      session: { pid: session.pid, port: session.port, actualDataDir: session.actualDataDir },
-      doctor: { version: doctor.version, checks: doctor.checks },
-      drive,
-      cleanup,
-    };
   }
+  const cleanup = await cmdCleanup({ 'run-id': runId }).catch((err) => ({
+    ok: false,
+    error: err instanceof Error ? err.message : String(err),
+  }));
+  if (driveError) {
+    console.error(JSON.stringify({ ok: false, runId, journey, error: driveError.message, cleanup }, null, 2));
+    process.exitCode = 1;
+    return null;
+  }
+  if (!cleanup.ok || !cleanup.evidencePreserved || cleanup.evidenceFileCount === 0) {
+    throw new Error(`Evidence verification failed after cleanup: ${JSON.stringify(cleanup)}`);
+  }
+  return {
+    ok: true,
+    runId,
+    journey,
+    session: { pid: session.pid, port: session.port, actualDataDir: session.actualDataDir },
+    doctor: { version: doctor.version, checks: doctor.checks },
+    drive,
+    cleanup,
+  };
 }
 
 async function main() {

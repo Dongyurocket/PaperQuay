@@ -13,6 +13,32 @@ export interface ResolvedPaperPdfAttachment {
 
 export interface ResolvePaperPdfAttachmentOptions {
   storageDir?: string | null;
+  /** 仅解析指定译版变体：standard（主译版）、sbs（双栏对照）或 any（优先 standard，无则回退 sbs）。 */
+  variant?: 'standard' | 'sbs' | 'any';
+}
+
+const SIDE_BY_SIDE_ATTACHMENT_PATTERN = /(?:^|[-_])(?:side-by-side|sbs)(?:[-_.]|$)/i;
+
+/**
+ * 判断翻译版 PDF 附件是否为双栏对照（sbs）变体。
+ * 同时兼容内存态 `attachment.variant` 与经 SQLite 往返后的文件名/路径标识。
+ */
+export function isSideBySideTranslatedAttachment(
+  attachment: Pick<LiteratureAttachment, 'kind' | 'variant' | 'fileName' | 'storedPath' | 'originalPath'>,
+): boolean {
+  if (attachment.kind !== ATTACHMENT_KIND_TRANSLATED_PDF) {
+    return false;
+  }
+  if (attachment.variant === 'sbs') {
+    return true;
+  }
+  if (attachment.variant === 'standard') {
+    return false;
+  }
+  const target = [attachment.fileName, attachment.storedPath, attachment.originalPath]
+    .filter((value): value is string => Boolean(value && value.trim()))
+    .join(' ');
+  return SIDE_BY_SIDE_ATTACHMENT_PATTERN.test(target);
 }
 
 function cleanPath(value: string | null | undefined): string {
@@ -81,25 +107,46 @@ export function paperPdfPath(
 
 /**
  * 解析文献的翻译版 PDF 附件（kind === 'translated-pdf'）。
- * 同一篇文献只保留一份翻译版 PDF；如出现多份，取最新创建且未缺失的一份。
+ * 默认（variant 未指定或 'any'）优先返回标准主译版，避免双栏对照版（sbs）
+ * 因创建时间更新而劫持主译版槽位；无标准译版时再回退到双栏对照版。
  */
 export function resolvePaperTranslatedPdfAttachment(
   paper: LiteraturePaper,
   options: ResolvePaperPdfAttachmentOptions = {},
 ): ResolvedPaperPdfAttachment | null {
-  const candidates = paper.attachments
+  const activeTranslated = paper.attachments
     .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && !attachment.missing)
     .sort((left, right) => right.createdAt - left.createdAt);
 
-  for (const attachment of candidates) {
-    const path = resolveAttachmentPdfPath(attachment, options);
-
-    if (path) {
-      return { attachment, path };
+  const pickFirstWithPath = (list: LiteratureAttachment[]): ResolvedPaperPdfAttachment | null => {
+    for (const attachment of list) {
+      const path = resolveAttachmentPdfPath(attachment, options);
+      if (path) {
+        return { attachment, path };
+      }
     }
+    return null;
+  };
+
+  if (options.variant === 'sbs') {
+    return pickFirstWithPath(activeTranslated.filter((attachment) => isSideBySideTranslatedAttachment(attachment)));
   }
 
-  return null;
+  const standardCandidates = activeTranslated.filter((attachment) => !isSideBySideTranslatedAttachment(attachment));
+  if (options.variant === 'standard') {
+    return pickFirstWithPath(standardCandidates);
+  }
+
+  return pickFirstWithPath(standardCandidates)
+    ?? pickFirstWithPath(activeTranslated.filter((attachment) => isSideBySideTranslatedAttachment(attachment)));
+}
+
+/** 解析文献的双栏对照翻译版 PDF 附件（variant === 'sbs'）。 */
+export function resolvePaperSideBySidePdfAttachment(
+  paper: LiteraturePaper,
+  options: Omit<ResolvePaperPdfAttachmentOptions, 'variant'> = {},
+): ResolvedPaperPdfAttachment | null {
+  return resolvePaperTranslatedPdfAttachment(paper, { ...options, variant: 'sbs' });
 }
 
 export function paperTranslatedPdfPath(

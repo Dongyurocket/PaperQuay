@@ -78,7 +78,7 @@ const fixtures: Record<string, string> = {
   toast: `export const toast = (input) => {
       globalThis.__detailsToasts = [...(globalThis.__detailsToasts ?? []), input];
     };`,
-  'lucide-react': ['AlertTriangle', 'BookOpenText', 'Check', 'ChevronDown', 'Copy', 'Database', 'ExternalLink', 'FileText', 'Languages',
+  'lucide-react': ['AlertTriangle', 'BookOpenText', 'Check', 'ChevronDown', 'Copy', 'Database', 'ExternalLink', 'FileText', 'FolderOpen', 'Languages', 'RefreshCw',
     'Loader2', 'MoreHorizontal', 'Pencil', 'Save', 'Star', 'Trash2', 'X']
     .map((name) => `export const ${name} = () => null;`).join('\n'),
 };

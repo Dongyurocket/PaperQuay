@@ -7,7 +7,7 @@ const path = require('node:path');
 const { openSqliteWithTimeout } = require('./nodeSqlite.cjs');
 const defaultContainer = require('./backupContainer.cjs');
 const { canonicalPath, remapRendererStorage } = require('../../src/shared/rendererStorageRemap.cjs');
-const { pathInside, safeRelativePath, safeSegment } = require('./backupSources.cjs');
+const { isMineruImage, pathInside, safeRelativePath, safeSegment } = require('./backupSources.cjs');
 const { remapQaSessionPathsInDb } = require('./qaSessionStore.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 const { safeRealpathSync } = require('../shared/pathUtils.cjs');
@@ -388,15 +388,24 @@ function pathsOverlap(left, right) {
 
 function entryOutput(entry, roots) {
   const pkg = String(entry.packagePath || '');
+  if (entry.kind === 'parse-edits' || entry.kind === 'screenshots') {
+    const folder = entry.kind === 'parse-edits' ? 'parse-edits' : '.screenshots';
+    const prefix = 'data/' + folder + '/';
+    if (!pkg.startsWith(prefix)) throw codedError('INVALID_PACKAGE', 'Invalid auxiliary file location');
+    return { root: roots.stagingDataDir, relativePath: pkg.slice(5) };
+  }
   if (entry.kind === 'database') return { root: roots.stagingDataDir, relativePath: pkg.replace(/^data\//, '') };
   if (entry.kind === 'config') return { root: roots.stagingDataDir, relativePath: '.settings/paperquay.config.json' };
   if (entry.kind === 'renderer-local-storage') return { root: roots.stagingDataDir, relativePath: '.settings/renderer-local-storage.json' };
   if (entry.kind === 'knowledge-graph') return { root: roots.stagingDataDir, relativePath: 'paperquay-knowledge-graph-relations.json' };
   if (entry.kind === 'agent-memory') return { root: roots.stagingDataDir, relativePath: pkg.replace(/^data\//, '') };
   if (entry.kind === 'library-pdf') return { root: roots.stagingAssetsDir, relativePath: pkg.replace(/^library\//, 'library/') };
-  if (entry.kind === 'translated-pdf') return { root: roots.stagingAssetsDir, relativePath: pkg.replace(/^translated\//, 'translated/') };
-  if (entry.kind === 'mineru') return { root: roots.stagingAssetsDir, relativePath: pkg.replace(/^derived\/mineru\//, 'derived/mineru/') };
-  if (entry.kind === 'notes-vault') return { root: roots.stagingAssetsDir, relativePath: pkg.replace(/^notes-vault\//, 'notes-vault/') };
+  if (entry.kind === 'translated-pdf') return { root: roots.translatedRoot, relativePath: pkg.replace(/^translated\//, 'translated/') };
+  if (entry.kind === 'mineru') {
+    if (!pkg.startsWith('derived/mineru/')) throw codedError('INVALID_PACKAGE', 'Invalid MinerU entry location');
+    return { root: roots.stagingDir, relativePath: pkg };
+  }
+  if (entry.kind === 'notes-vault') return { root: roots.vaultRoot, relativePath: pkg.replace(/^notes-vault\//, 'notes-vault/') };
   throw codedError('INVALID_PACKAGE', `Unsupported backup entry kind: ${entry.kind}`);
 }
 
@@ -765,7 +774,7 @@ function dbTransaction(db, callback) {
   try { callback(); db.exec('COMMIT'); } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
 }
 
-function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}, warnings }) {
+function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}, verifiedPdfs = {}, warnings }) {
   const db = openDatabase(databasePath);
   const lookup = createCanonicalLookup(pathMap);
   const rebound = {};
@@ -812,7 +821,10 @@ function updateLibraryPaths(databasePath, { targets, pathMap, attachmentMap = {}
           }
         }
         const originalPath = attachment.original_path && (lookup(attachment.original_path) || mapByRoot(attachment.original_path, targets.rootMap)) || attachment.original_path;
-        const mappedHash = stat ? hashFile(mappedPath) : null;
+        const verified = verifiedPdfs[String(attachment.id)];
+        const unchanged = stat && resolvedPath === fromEntry && verified?.sha256
+          && verified.size === stat.size && verified.mtimeMs === stat.mtimeMs && verified.ino === stat.ino;
+        const mappedHash = unchanged ? verified.sha256 : stat ? hashFile(mappedPath) : null;
         let contentHash = attachment.content_hash;
         if (!contentHash && mappedHash) contentHash = mappedHash;
         else if (contentHash && mappedHash && contentHash !== mappedHash) warnings.push({ code: 'CONTENT_HASH_MISMATCH', kind: 'attachment', detail: String(attachment.id) });
@@ -889,26 +901,59 @@ async function availableBytes(directory) {
   } catch { return null; }
 }
 
-async function assertImportDiskSpace(base, libraryStorageDir, manifest) {
-  const dataBytes = manifest.entries.reduce((sum, entry) => sum + (['database', 'config', 'renderer-local-storage', 'knowledge-graph', 'agent-memory'].includes(entry.kind) ? entry.size : 0), 0);
-  const assetBytes = manifest.entries.reduce((sum, entry) => sum + (['library-pdf', 'translated-pdf', 'mineru', 'notes-vault', 'other'].includes(entry.kind) ? entry.size : 0), 0);
+async function assertImportDiskSpace(base, targets, manifest) {
   const oldDataBytes = await directorySizeAsync(base.dataDir);
-  const dataRoot = await nearestExistingDirectory(base.dataDir);
-  const assetRoot = await nearestExistingDirectory(path.dirname(libraryStorageDir));
-  const [dataFree, assetFree, dataStat, assetStat] = await Promise.all([
-    availableBytes(dataRoot), availableBytes(assetRoot), fsp.stat(dataRoot), fsp.stat(assetRoot),
-  ]);
-  const sameVolume = dataStat.dev === assetStat.dev;
-  const requiredData = dataBytes + oldDataBytes + 1024 ** 3;
-  const requiredAssets = assetBytes + 1024 ** 3;
-  const requiredTotal = sameVolume ? requiredData + assetBytes : requiredData;
-  if (dataFree !== null && dataFree < requiredTotal) {
-    throw codedError('DISK_FULL', `Insufficient free space for restore staging: need ${requiredTotal} bytes`);
+  const totals = new Map([[base.dataDir, oldDataBytes]]);
+  const assetRoots = {
+    'library-pdf': targets.libraryStorageDir,
+    'translated-pdf': targets.translatedPdfDir,
+    'notes-vault': targets.notesVaultDir,
+  };
+  for (const entry of manifest.entries) {
+    if (entry.kind === 'notes-vault' && !targets.notesVaultDir) continue;
+    const destination = assetRoots[entry.kind] || base.dataDir;
+    totals.set(destination, (totals.get(destination) || 0) + entry.size);
   }
-  if (!sameVolume && assetFree !== null && assetFree < requiredAssets) {
-    throw codedError('DISK_FULL', `Insufficient free space for restore assets: need ${requiredAssets} bytes`);
+  const volumes = new Map();
+  for (const [destination, bytes] of totals) {
+    const root = await nearestExistingDirectory(destination);
+    const { dev } = await fsp.stat(root);
+    volumes.set(dev, { root, required: (volumes.get(dev)?.required ?? 1024 ** 3) + bytes });
   }
-  return { dataBytes, assetBytes, oldDataBytes, requiredData, requiredAssets };
+  for (const { root, required } of volumes.values()) {
+    const free = await availableBytes(root);
+    if (free !== null && free < required) {
+      throw codedError('DISK_FULL', `Insufficient space on ${root}: need ${required} bytes`);
+    }
+  }
+  return { oldDataBytes };
+}
+
+function remapAuxiliaryHashes(manifest, pathMap, dataDir) {
+  const auxiliary = manifest.entries.filter((entry) => ['parse-edits', 'screenshots'].includes(entry.kind));
+  if (!auxiliary.length) return new Map();
+  const hashes = new Map();
+  const wanted = new Set(auxiliary.flatMap((entry) => entry.packagePath.match(/[a-f0-9]{64}/g) || []));
+  const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
+  for (const [source, destination] of Object.entries(pathMap)) {
+    if (hashes.size === wanted.size) break;
+    const windows = isWindowsAbsolutePath(source);
+    const parent = windows ? path.win32.dirname(source) : path.posix.dirname(source);
+    for (const [before, after] of [[source, destination], [parent, path.dirname(destination)]]) {
+      const key = digest(windows ? before.toLowerCase() : before);
+      if (wanted.has(key)) hashes.set(key, digest(process.platform === 'win32' ? after.toLowerCase() : after));
+    }
+  }
+  const names = new Map();
+  for (const entry of auxiliary) {
+    const relative = entry.packagePath.slice(5);
+    const mapped = relative.replace(/[a-f0-9]{64}/g, (key) => hashes.get(key) || key);
+    names.set(entry.packagePath, mapped);
+    for (const original of pathsFromRoots(manifest.sourceRoots, manifest.resolvedRoots, entry.sourceRoot, entry.relativePath)) {
+      pathMap[original] = path.join(dataDir, mapped);
+    }
+  }
+  return names;
 }
 
 async function stageBackupImport(context, input, dependencies) {
@@ -924,7 +969,13 @@ async function stageBackupImport(context, input, dependencies) {
     onProgress = dependencies?.onProgress,
   } = input || {};
   if (typeof packagePath !== 'string' || !path.isAbsolute(packagePath)) throw codedError('INVALID_PACKAGE', 'Package path must be absolute');
-  const manifest = assertCompatibleManifest((await container.inspectBackupPackage({ packagePath, password })).manifest);
+  const inspected = assertCompatibleManifest((await container.inspectBackupPackage({ packagePath, password })).manifest);
+  const skipRag = input.skipRag ?? input.options?.skipRag ?? false;
+  const skipImages = input.skipMineruImages ?? input.options?.skipMineruImages ?? false;
+  const skipped = (entry) => entry.kind === 'agent-memory'
+    || (skipRag && entry.kind === 'database' && entry.databaseKind === 'rag')
+    || (skipImages && entry.kind === 'mineru' && isMineruImage(entry.packagePath));
+  const manifest = { ...inspected, entries: inspected.entries.filter((entry) => !skipped(entry)) };
   const roots = { sourceRoots: manifest.sourceRoots || {}, resolvedRoots: manifest.resolvedRoots || {} };
   const authorizedRoots = authorizedRestoreRoots(input?.authorizedTargets);
   const libraryStorageDir = resolveLinkedParents(validateAbsoluteTarget(requestedTargets.libraryStorageDir, 'libraryStorageDir'));
@@ -983,30 +1034,46 @@ async function stageBackupImport(context, input, dependencies) {
     throw codedError('UNSAFE_DESTINATION', 'Translated PDFs may be inside the library directory, not its parent');
   }
   for (const target of [libraryStorageDir, translatedPdfDir, notesVaultDir].filter(Boolean)) {
-    await fsp.mkdir(path.dirname(target), { recursive: true });
     await assertNoLinkPath(target);
+    if (target !== translatedPdfDir || !pathInside(libraryStorageDir, target)) {
+      await fsp.mkdir(path.dirname(target), { recursive: true });
+    }
   }
-  const spaceEstimate = await assertImportDiskSpace(base, libraryStorageDir, manifest);
+  const spaceEstimate = await assertImportDiskSpace(base, targets, manifest);
+  const stageFor = (target) => path.join(path.dirname(target), '.pq-import-' + restoreId);
+  const translatedRoot = pathInside(libraryStorageDir, translatedPdfDir) ? stagingAssetsDir : stageFor(translatedPdfDir);
+  const vaultRoot = targets.notesVaultDir ? stageFor(targets.notesVaultDir) : stagingAssetsDir;
+  const assetStages = [...new Set([stagingAssetsDir, translatedRoot, vaultRoot])];
+  const entryPaths = deriveEntryMaps(manifest, targets, warnings);
+  const auxiliary = remapAuxiliaryHashes(manifest, entryPaths, base.dataDir);
   const snapshotPath = path.join(stagingDir, 'renderer-local-storage.pre-import.json');
-  const createdTargets = [];
+  const verifiedPdfs = Object.create(null);
+  const createdStages = [];
   try {
     await fsp.mkdir(stagingDataDir, { recursive: true, mode: 0o700 });
-    await fsp.mkdir(stagingAssetsDir, { recursive: true, mode: 0o700 });
-    const owner = { pid: process.pid, startedAt: Date.now(), restoreId };
+    const owner = { pid: process.pid, startedAt: Date.now(), restoreId, assetStages };
     await writeJsonAtomic(path.join(stagingDir, 'owner.json'), owner);
-    await writeJsonAtomic(path.join(stagingAssetsDir, 'owner.json'), owner);
+    for (const stage of assetStages) {
+      await fsp.mkdir(stage, { mode: 0o700 });
+      createdStages.push(stage);
+      await writeJsonAtomic(path.join(stage, 'owner.json'), owner);
+    }
     await writeJsonAtomic(snapshotPath, isRecord(currentRendererState) ? currentRendererState : {});
     await container.extractBackupPackage({
       packagePath,
       password,
       resolveDestination: async (entry) => {
-        if (entry.kind === 'agent-memory') return { skip: true };
-        const destination = entryOutput(entry, { stagingDataDir, stagingAssetsDir });
+        if (skipped(entry) || (entry.kind === 'notes-vault' && !targets.notesVaultDir)) return { skip: true };
+        const destination = entryOutput(entry, { stagingDataDir, stagingAssetsDir, stagingDir, translatedRoot, vaultRoot });
+        if (auxiliary.has(entry.packagePath)) destination.relativePath = auxiliary.get(entry.packagePath);
         validateEntryRelative(destination.relativePath);
         return destination;
       },
       onEntry: async ({ entry, outputPath }) => {
-        if (outputPath) createdTargets.push(outputPath);
+        if (outputPath && ['library-pdf', 'translated-pdf'].includes(entry.kind) && entry.attachmentId) {
+          const stat = await fsp.stat(outputPath);
+          verifiedPdfs[entry.attachmentId] = { sha256: entry.sha256, size: stat.size, mtimeMs: stat.mtimeMs, ino: stat.ino };
+        }
         if (dependencies?.onEntry) await dependencies.onEntry({ entry, outputPath });
       },
       onProgress,
@@ -1027,7 +1094,7 @@ async function stageBackupImport(context, input, dependencies) {
     }
     const rootMap = makeRootMap(manifest, targets);
     const attachmentMap = deriveAttachmentMap(manifest, targets);
-    const pathMap = buildRendererExactPathMap(packageState, rootMap, deriveEntryMaps(manifest, targets, warnings));
+    const pathMap = buildRendererExactPathMap(packageState, rootMap, entryPaths);
     const remapped = remapRendererStorage(isRecord(packageState) ? packageState : {}, {
       pathMap,
       rootMap,
@@ -1071,6 +1138,10 @@ async function stageBackupImport(context, input, dependencies) {
       stagingDir,
       stagingDataDir,
       stagingAssetsDir,
+      assetStages,
+      translatedRoot,
+      vaultRoot,
+      mineruStage: path.join(stagingDir, 'derived', 'mineru'),
       rendererSnapshotPath: snapshotPath,
       oldDataDir: uniquePreImportPathSync(base.dataDir, stamp),
       oldLibraryDir,
@@ -1087,6 +1158,7 @@ async function stageBackupImport(context, input, dependencies) {
       pathMap,
       rootMap,
       attachmentMap,
+      verifiedPdfs,
       warnings,
       restorePayload,
       mode: 'import',
@@ -1099,7 +1171,7 @@ async function stageBackupImport(context, input, dependencies) {
     await scrubPlaintextSecretsInDir(stagingDataDir).catch(() => {});
     await Promise.all([
       fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {}),
-      fsp.rm(stagingAssetsDir, { recursive: true, force: true }).catch(() => {}),
+      ...createdStages.map((stage) => fsp.rm(stage, { recursive: true, force: true }).catch(() => {})),
     ]);
     throw error;
   }
@@ -1236,36 +1308,61 @@ async function copyTreeNoOverwrite(source, destination, warnings, prefix = '') {
   }
 }
 
+async function installTree(source, target, warnings) {
+  if (!(await exists(source))) return;
+  // Folder pickers normally return an existing empty directory. Windows rename
+  // requires a vacant destination. Never delete a populated picker target.
+  await assertNoLinkPath(target);
+  let removedEmpty = false;
+  try {
+    await fsp.rmdir(target);
+    removedEmpty = true;
+  } catch (error) {
+    if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') {
+      return copyTreeNoOverwrite(source, target, warnings);
+    }
+    if (error.code !== 'ENOENT') throw error;
+  }
+  try {
+    await moveDirectory(source, target);
+  } catch (error) {
+    if (removedEmpty) await fsp.mkdir(target, { recursive: true });
+    throw error;
+  }
+}
+
 async function installAssets(base, pending, moveDir = moveDirectory) {
   ensureCompletedSwaps(pending);
   const libraryStage = path.join(pending.stagingAssetsDir, 'library');
-  const translatedStage = path.join(pending.stagingAssetsDir, 'translated');
-  const mineruStage = path.join(pending.stagingAssetsDir, 'derived', 'mineru');
-  const vaultStage = path.join(pending.stagingAssetsDir, 'notes-vault');
+  const translatedStage = path.join(pending.translatedRoot || pending.stagingAssetsDir, 'translated');
+  const mineruStage = pending.mineruStage || path.join(pending.stagingAssetsDir, 'derived', 'mineru');
+  const vaultStage = path.join(pending.vaultRoot || pending.stagingAssetsDir, 'notes-vault');
 
-  if (!pending.completedSwaps.libraryStorageDir) {
+  if (!pending.completedSwaps.libraryStorageDir || await exists(libraryStage)) {
     if (pending.oldLibraryDir && await exists(pending.targets.libraryStorageDir) && !(await exists(pending.oldLibraryDir))) {
       await moveDir(pending.targets.libraryStorageDir, pending.oldLibraryDir);
       pending.completedSwaps.libraryStorageDir = true;
       await persistStep(base, pending, 'swapping');
       await writePreImportMarker(pending.oldLibraryDir, 'library', pending.restoreId);
     }
-    await copyTreeNoOverwrite(libraryStage, pending.targets.libraryStorageDir, pending.warnings);
-    if (!pending.completedSwaps.libraryStorageDir && await exists(libraryStage)) {
+    const staged = await exists(libraryStage);
+    await installTree(libraryStage, pending.targets.libraryStorageDir, pending.warnings);
+    if (!pending.completedSwaps.libraryStorageDir && staged) {
       pending.completedSwaps.libraryStorageDir = true;
       await persistStep(base, pending, 'swapping');
     }
   }
 
-  if (!pending.completedSwaps.translatedPdfDir) {
+  if (!pending.completedSwaps.translatedPdfDir || await exists(translatedStage)) {
     if (pending.oldTranslatedPdfDir && await exists(pending.targets.translatedPdfDir) && !(await exists(pending.oldTranslatedPdfDir))) {
       await moveDir(pending.targets.translatedPdfDir, pending.oldTranslatedPdfDir);
       pending.completedSwaps.translatedPdfDir = true;
       await persistStep(base, pending, 'swapping');
       await writePreImportMarker(pending.oldTranslatedPdfDir, 'translated', pending.restoreId);
     }
-    await copyTreeNoOverwrite(translatedStage, pending.targets.translatedPdfDir, pending.warnings);
-    if (!pending.completedSwaps.translatedPdfDir && await exists(translatedStage)) {
+    const staged = await exists(translatedStage);
+    await installTree(translatedStage, pending.targets.translatedPdfDir, pending.warnings);
+    if (!pending.completedSwaps.translatedPdfDir && staged) {
       pending.completedSwaps.translatedPdfDir = true;
       await persistStep(base, pending, 'swapping');
     }
@@ -1297,6 +1394,14 @@ async function installMineruCache(mineruStage, targetDir, sourceRoots, warnings)
   }
   const rank = (name) => (name === activeKey ? 0 : name === 'default' ? 1 : 2);
   rootNames.sort((left, right) => rank(left) - rank(right) || left.localeCompare(right));
+  if (rootNames.length && !(await exists(targetDir))) {
+    const first = path.join(mineruStage, rootNames[0]);
+    // Keep the historical hidden-file exclusion even on the directory fast path.
+    if (!(await fsp.readdir(first)).some((name) => name.startsWith('.'))) {
+      await moveDirectory(first, targetDir);
+      rootNames.shift();
+    }
+  }
   await fsp.mkdir(targetDir, { recursive: true });
   for (const rootName of rootNames) {
     const rootDir = path.join(mineruStage, rootName);
@@ -1309,7 +1414,7 @@ async function installMineruCache(mineruStage, targetDir, sourceRoots, warnings)
           warnings.push({ code: 'MINERU_CACHE_CONFLICT', kind: 'mineru', originalName: child.name });
           continue;
         }
-        await copyTreeNoOverwrite(source, destination, warnings, child.name);
+        await moveDirectory(source, destination);
       } else if (child.isFile()) {
         await copyTreeNoOverwriteFile(source, destination, warnings, child.name);
       }
@@ -1447,10 +1552,18 @@ function pidState(pid) {
   }
 }
 
+async function removeAssetStages(pending) {
+  for (const stage of pending.assetStages || [pending.stagingAssetsDir]) {
+    if (!stage) continue;
+    if (pending.assetStages && path.basename(stage) !== '.pq-import-' + pending.restoreId) continue;
+    await fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function cleanupOrphanBackupImports(appPaths, { maxAgeMs = 24 * 60 * 60 * 1000 } = {}) {
   const base = rootPaths(getAppPaths(appPaths));
   const pending = readJsonSync(base.pendingPath, null);
-  const retained = new Set([pending?.stagingDir, pending?.stagingAssetsDir].filter(Boolean).map((value) => path.resolve(value)));
+  const retained = new Set([pending?.stagingDir, pending?.stagingAssetsDir, ...(pending?.assetStages || [])].filter(Boolean).map((value) => path.resolve(value)));
   const removed = [];
   for (const root of [base.restoreRoot, path.dirname(base.dataDir)]) {
     let entries = [];
@@ -1466,6 +1579,14 @@ async function cleanupOrphanBackupImports(appPaths, { maxAgeMs = 24 * 60 * 60 * 
       const age = stat ? Date.now() - stat.mtimeMs : 0;
       if (alive === true || (alive === null && age < maxAgeMs)) continue;
       if (isImportStage) {
+        for (const stage of Array.isArray(owner?.assetStages) ? owner.assetStages : []) {
+          if (typeof stage !== 'string' || !path.isAbsolute(stage) || isUncPath(stage) || hasUnsafePathSyntax(stage) || retained.has(path.resolve(stage))
+            || path.basename(stage) !== '.pq-import-' + entry.name || owner.restoreId !== entry.name) continue;
+          const metadata = readJsonSync(path.join(stage, 'owner.json'), null);
+          if (metadata?.restoreId !== owner.restoreId || metadata.pid !== owner.pid) continue;
+          await fsp.rm(stage, { recursive: true, force: true });
+          removed.push(stage);
+        }
         await scrubPlaintextSecretsInDir(path.join(candidate, 'data')).catch(() => {});
       }
       await fsp.rm(candidate, { recursive: true, force: true });
@@ -1528,6 +1649,7 @@ async function applyPendingBackupRestore(
           const rebind = updateLibraryPaths(libraryDbPath, {
             targets: { ...pending.targets, rootMap: pending.rootMap || {} },
             pathMap: pending.pathMap || {},
+            verifiedPdfs: pending.verifiedPdfs || {},
             attachmentMap: isRecord(pending.attachmentMap) ? pending.attachmentMap : {},
             warnings: pending.warnings,
           });
@@ -1606,8 +1728,11 @@ async function applyPendingBackupRestore(
       } else {
         await scrubPlaintextSecretsInDir(pending.stagingDataDir).catch(() => {});
       }
+      if (!rendererRestorePayload) {
+        await fsp.rm(path.join(base.dataDir, '.settings', 'renderer-local-storage.json'), { force: true }).catch(() => {});
+      }
+      await removeAssetStages(pending);
       await fsp.rm(pending.stagingDir, { recursive: true, force: true }).catch(() => {});
-      await fsp.rm(pending.stagingAssetsDir, { recursive: true, force: true }).catch(() => {});
       await fsp.rm(base.pendingPath, { force: true });
       if (marker) await marker(base.dataDir);
       return { rendererRestorePayload, restored: true, dataDir: base.dataDir, restoreId: pending.restoreId };
@@ -1841,8 +1966,8 @@ async function rollbackFailedRestore(base, pending, error, { dialog, onError, mo
     if (pending.mode !== 'rollback') {
       await scrubPlaintextSecretsInDir(pending.stagingDataDir).catch(() => {});
     }
+    await removeAssetStages(pending);
     await fsp.rm(pending.stagingDir, { recursive: true, force: true }).catch(() => {});
-    await fsp.rm(pending.stagingAssetsDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(base.pendingPath, { force: true }).catch(() => {});
   }
   if (dialog?.showErrorBox) dialog.showErrorBox('PaperQuay restore failed', `The previous data was restored when possible. Details: ${error.message}`);
@@ -1947,6 +2072,7 @@ function getRendererRestorePayload(appPaths, { maxAgeMs = 7 * 24 * 60 * 60 * 100
     const stat = fs.statSync(restorePath);
     if (now - stat.mtimeMs > maxAgeMs) {
       fs.rmSync(restorePath, { force: true });
+      fs.rmSync(path.join(base.dataDir, '.settings', 'renderer-local-storage.json'), { force: true });
       return null;
     }
   } catch { return null; }
@@ -2267,6 +2393,9 @@ async function handleRendererRestoreAck(appPaths, { restoreId, failedKeys = [] }
     await writeJsonAtomic(historyPath, records.slice(0, 5));
   }
   await fsp.rm(restorePath, { force: true });
+  // RAG-10: 渲染层确认恢复水合完成后删除中转文件 .settings/renderer-local-storage.json，
+  // 若恢复失败或尚未确认则保持原样作为安全兜底。
+  await fsp.rm(path.join(base.dataDir, '.settings', 'renderer-local-storage.json'), { force: true }).catch(() => {});
   return { ok: true, ignored: false };
 }
 

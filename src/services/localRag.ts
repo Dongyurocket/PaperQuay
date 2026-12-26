@@ -1271,14 +1271,16 @@ export async function resolveScopedLocalRag(input: {
     topK: candidateTopK,
     includeNeighborSnippets: true,
   });
-  const relevant = filterRelevantRetrievals(
+  const dedupedCandidates = dedupeCrossSourceByPage(
     diagnostics.results.slice().sort((left, right) => left.score - right.score),
+  );
+  const relevant = filterRelevantRetrievals(
+    dedupedCandidates,
     candidateTopK,
     { isRrfScored: diagnostics.ftsHitCount > 0 },
   );
   // 统一跨源同页去重（mineru-markdown 优先）与单篇多样性配额。
-  const deduped = dedupeCrossSourceByPage(relevant);
-  const merged = applyPerPaperDiversityQuota(deduped, input.settings.localRagTopK);
+  const merged = applyPerPaperDiversityQuota(relevant, input.settings.localRagTopK);
 
   if (merged.length === 0) {
     return {

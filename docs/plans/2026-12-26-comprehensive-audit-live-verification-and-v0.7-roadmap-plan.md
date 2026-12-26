@@ -1,7 +1,7 @@
 # PaperQuay v0.6.23 全栈深度审阅、实机交互验证与 v0.6.24–v0.8.0 演进计划方案
 
 - **日期**：2026-12-26（Asia/Shanghai）
-- **状态**：✅ **方案与全部决策已拍板锁定（D1–D6 均按推荐方案 A 确认，并已合入 `skills:check` 前移至 Batch 0 与笔记 `label-content-name-mismatch` 补入 Batch 2 两处微调），待用户下达开工指令后启动 Batch 0（当前严格零业务源码改动）**
+- **状态**：✅ **全部 Batch 0–7 已于 2026-12-26 完工并通过全仓 12 项门禁、8 条 `verify:desktop` 离线 E2E 旅程及 5.0 GB 真实库隔离实测（发布基线 `v0.8.0`）**
 - **审计基线**：`PaperQuay` `main` @ `97f8e29`（`v0.6.23`，工作树干净；已核对 `GLOSSARY.md`、`docs/adr/0001..0006`、`docs/ui-design-system.md`、`docs/notes-charter.md` 及 `docs/plans/2026-12-17-hotspot-architecture-deepening-backlog.md`）
 - **审阅方法（双轨实证）**：
   1. **8 路并行全栈源码深度审计**：覆盖 Electron 主进程/IPC/安全/备份/更新器、RAG 存储膨胀/SQLite/MinerU 缓存/QA、阅读器/PDF.js/双对照/BlockViewer/AI 视觉重析、文献库/Zotero/RetainPDF v5.2.0/PDF 命名规范化、笔记/TipTap/Excerpt Anchor/Obsidian Vault、知识图谱/引文/作者别名、MCP 46 工具/5 套 Skills/设置 10 分区/UI 设计系统与无障碍、工程门禁/CI/E2E 与产品演进战略。
@@ -310,3 +310,14 @@ flowchart TD
   - 未向外部云 API（MinerU / OpenAlex / LLM / Embedding）发起真实扣费调用（隔离副本已清空全部 API 密钥）。
   - 未对用户真实 `paperquay_pdf2` 或 `paperquay_note2` 目录执行任何文件改名、删除或 Vault 写入（隔离副本已将 Vault 与译版写目录重定向至临时目录，并仅停留在预览/取消态）。
   - 未执行真实 Windows NSIS 安装覆盖重启（依赖打包构建与 `installer.nsh` 专项测试验证）。
+
+---
+
+## 5. 执行闭环与实机验证记录（2026-12-26，`v0.8.0`）
+
+- **全量实施**：Batch 0 → Batch 7（含决策 D1–D6 与热点深化 Backlog `#1/#2/#3/#5/#7`）全部落地并通过分批门禁。
+- **5.0 GB 真实库隔离实测（258 篇真实论文，零修改 `%APPDATA%\PaperQuay`，零 API 费用）**：
+  - **纯 float32 清理 + 压实（31.7s，0 错误）**：`paperquay-rag.sqlite` `2,149.75 MB → 970.92 MB`（-54.8%），`.mineru-cache` `2,846.38 MB → 1,566.12 MB`（-45.0%），合计释放 **2,459.10 MB（2.40 GiB / 49.2%）**。
+  - **叠加可选离线 `int8` 量化压实（零重嵌费用）**：`paperquay-rag.sqlite` 进一步压至 **407.94 MB**（-81.0%），合计释放 **3,022.07 MB（2.95 GiB / 60.5%）**。
+  - **红线与数据一致性核验**：29/29 篇 `rag_enabled=0` 暂停文献分块 0 漂移（ADR-0003）；`pdf_assets` 对账补齐至 `334 === 334`（CORE-08）；同步修复真实存量库旧版 `paper_processing_status` `CHECK` 约束与 4 个废弃触发器并完成 258 篇校准（`217 parsed + 41 missing`）；实机小写盘符 `c:\dev\PaperQuay` 启动 Electron 0 渲染异常，加载 258 篇论文、413 图谱节点 / 1,961 边、11 条可恢复回收站笔记、14 组作者变体簇与 Top-10 高频缺失引文。
+- **离线 E2E 与全仓门禁**：`npm run verify:desktop` 8/8 旅程通过；`npm run lint`、`npm run typecheck`（7 套 tsconfig）、`npm run build`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（48 工具）、`npm run skills:sync -- --all` + `npm run skills:check`、`npm run version:check`（`v0.8.0`）、`npm audit --omit=dev --audit-level=high`、实机 Electron `axe-core`（30/30 视图 0 违规）、`mineruReaderLayout` 及全量 `npm test` 全部通过。

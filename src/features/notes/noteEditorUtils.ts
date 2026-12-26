@@ -43,6 +43,7 @@ export interface NoteEditorDraft {
   title: string;
   tagText: string;
   color: string;
+  pageKind?: NotePageKind | null;
   snapshot: EditorSnapshot;
   pendingAnchors: NoteAnchor[];
   updatedAt: number;
@@ -66,7 +67,7 @@ export interface NoteEditorDraftStoreOptions {
 
 export interface NoteEditorDraftStore {
   read(editorSourceId: string, noteId: string): NoteEditorDraft | null;
-  write(editorSourceId: string, draft: NoteEditorDraft): void;
+  write(editorSourceId: string, draft: NoteEditorDraft): boolean | void;
   clear(editorSourceId: string, noteId: string): void;
 }
 
@@ -167,9 +168,10 @@ export function createNoteEditorDraftStore(
         if (!storageKey || !storageKey.startsWith(NOTE_EDITOR_DRAFT_STORAGE_PREFIX)) continue;
         const serialized = storage.getItem(storageKey);
         if (typeof serialized !== 'string') continue;
-        persisted.set(storageKey, { bytes: serialized.length, updatedAt: -1, sequence: nextSequence });
+        const bytes = new TextEncoder().encode(serialized).byteLength;
+        persisted.set(storageKey, { bytes, updatedAt: -1, sequence: nextSequence });
         nextSequence += 1;
-        persistedBytes += serialized.length;
+        persistedBytes += bytes;
       }
     } catch {
       // 隐私模式或存储被禁用：本次会话只用内存草稿。
@@ -222,11 +224,11 @@ export function createNoteEditorDraftStore(
     }
   }
 
-  function persist(draftKey: string, serialized: string, updatedAt: number): void {
+  function persist(draftKey: string, serialized: string, updatedAt: number, bytes: number): void {
     if (!storage) return;
     const storageKey = `${NOTE_EDITOR_DRAFT_STORAGE_PREFIX}${draftKey}`;
 
-    if (maxEntries <= 0 || maxBytes <= 0 || serialized.length > maxBytes) {
+    if (maxEntries <= 0 || maxBytes <= 0 || bytes > maxBytes) {
       removePersisted(storageKey);
       return;
     }
@@ -235,7 +237,7 @@ export function createNoteEditorDraftStore(
     while (persisted.size + (persisted.has(storageKey) ? 0 : 1) > maxEntries) {
       if (!evictPersisted(storageKey)) break;
     }
-    while (persistedBytes - previousBytes + serialized.length > maxBytes) {
+    while (persistedBytes - previousBytes + bytes > maxBytes) {
       if (!evictPersisted(storageKey)) break;
     }
 
@@ -260,7 +262,7 @@ export function createNoteEditorDraftStore(
       }
     }
 
-    persisted.set(storageKey, { bytes: serialized.length, updatedAt, sequence: nextSequence });
+    persisted.set(storageKey, { bytes, updatedAt, sequence: nextSequence });
     nextSequence += 1;
     persistedBytes = Math.max(0, persistedBytes - previousBytes) + serialized.length;
   }
@@ -301,7 +303,7 @@ export function createNoteEditorDraftStore(
       return cloneNoteEditorDraft(draft);
     },
 
-    write(editorSourceId: string, draft: NoteEditorDraft): void {
+    write(editorSourceId: string, draft: NoteEditorDraft): boolean | void {
       const draftKey = buildNoteEditorDraftKey(editorSourceId, draft.noteId);
       const cloned = cloneNoteEditorDraft(draft);
       memory.set(draftKey, cloned);
@@ -319,7 +321,9 @@ export function createNoteEditorDraftStore(
       } catch {
         return;
       }
-      persist(draftKey, serialized, cloned.updatedAt);
+      const bytes = new TextEncoder().encode(serialized).byteLength;
+      persist(draftKey, serialized, cloned.updatedAt, bytes);
+      return bytes > maxBytes;
     },
 
     clear(editorSourceId: string, noteId: string): void {
@@ -353,8 +357,8 @@ export function readNoteEditorDraft(
 export function writeNoteEditorDraft(
   editorSourceId: string,
   draft: NoteEditorDraft,
-): void {
-  getDefaultNoteEditorDraftStore().write(editorSourceId, draft);
+): boolean | void {
+  return getDefaultNoteEditorDraftStore().write(editorSourceId, draft);
 }
 
 export function clearNoteEditorDraft(
@@ -803,6 +807,7 @@ export const BASE_SLASH_COMMANDS: NoteSlashCommandItem[] = [
   { id: 'table', label: 'Table', labelZh: '表格', description: 'Insert a 3 x 3 table', descriptionZh: '插入 3×3 表格', aliases: ['grid'] },
   { id: 'component', label: 'Component block', labelZh: '组件块', description: 'Structured editable card block', descriptionZh: '结构化可编辑卡片块', aliases: ['card', 'block'] },
   { id: 'math', label: 'Math', labelZh: '公式', description: 'Inline LaTeX expression', descriptionZh: '行内 LaTeX 公式', aliases: ['formula', 'latex'] },
+  { id: 'blockMath', label: 'Block math', labelZh: '独立公式', description: 'Display LaTeX expression', descriptionZh: '独立 LaTeX 公式', aliases: ['equation', 'latex'] },
   { id: 'paper-reference', label: 'Paper reference', labelZh: '文献引用', description: 'Cite a library paper', descriptionZh: '引用文库中的文献', aliases: ['reference', 'cite', 'citation', 'paper', '文献', '引用'] },
   { id: 'reference-list', label: 'Reference list', labelZh: '参考文献列表', description: 'Insert or refresh the bibliography at the end', descriptionZh: '在文末插入或更新参考文献列表', aliases: ['references', 'bibliography', '参考文献'] },
   ...NOTE_TEMPLATES.map((template): NoteSlashCommandItem => ({
@@ -1003,7 +1008,7 @@ export function fastContentSignature(
  * （8 张 base64 截图会 >10ms）。
  */
 export function fastSignatureFromContent(
-  meta: { title: string; tagText: string; color: string },
+  meta: { title: string; tagText: string; color: string; pageKind?: NotePageKind | null },
   content: FastContentSignature,
 ): string {
   return JSON.stringify([
@@ -1015,6 +1020,7 @@ export function fastSignatureFromContent(
     meta.color,
     content.contentHash,
     content.textHash,
+    ...(meta.pageKind !== undefined ? [meta.pageKind] : []),
   ]);
 }
 
@@ -1022,6 +1028,7 @@ export function fastSignature(value: {
   title: string;
   tagText: string;
   color: string;
+  pageKind?: NotePageKind | null;
   contentJson: JSONContent;
   contentText: string;
 }): string {

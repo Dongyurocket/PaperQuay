@@ -4,6 +4,7 @@ import type {
   ZoteroDownloadResult,
   ZoteroKeyInfo,
   ZoteroLibraryItem,
+  ZoteroLocalSyncSnapshot,
   ZoteroRelatedNote,
 } from '../types/reader';
 
@@ -85,6 +86,20 @@ export async function listLocalZoteroCollectionItems(options: {
     return await invoke<ZoteroLibraryItem[]>('zotero_list_local_collection_items', { options });
   } catch (error) {
     throw new Error(toErrorMessage(error, '读取本地 Zotero 分类文献失败'));
+  }
+}
+
+export async function loadLocalZoteroSyncSnapshot(options: {
+  dataDir?: string;
+  collectionKey?: string | null;
+  itemKeys?: string[];
+  includeCollections?: boolean;
+  limit?: number;
+}): Promise<ZoteroLocalSyncSnapshot> {
+  try {
+    return await invoke<ZoteroLocalSyncSnapshot>('zotero_load_local_sync_snapshot', { options });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '读取本地 Zotero 同步快照失败'));
   }
 }
 

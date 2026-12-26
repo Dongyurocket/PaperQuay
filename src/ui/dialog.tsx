@@ -4,6 +4,7 @@ import { AlertTriangle, X } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { useLocaleText } from '../i18n/uiLanguage';
 import { IconButton } from './button';
+import { registerOpenDialogChecker } from './commands';
 
 /**
  * 统一浮层原语。
@@ -78,10 +79,28 @@ function getFocusableElements(panel: HTMLElement): HTMLElement[] {
  * capture 阶段的 keydown，若不区分层级，外层的 Esc 会先关掉整窗、外层的焦点陷阱
  * 也会和子对话框抢 Tab。只让栈顶响应 Esc 与 Tab，嵌套行为才符合预期。
  */
+export const DIALOG_OPEN_EVENT = 'paperquay:dialog-open';
+
 const dialogStack: symbol[] = [];
 
+export function hasOpenDialog(): boolean {
+  return dialogStack.length > 0;
+}
+
+registerOpenDialogChecker(hasOpenDialog);
+
 function pushDialog(id: symbol) {
+  const existingIndex = dialogStack.lastIndexOf(id);
+  if (existingIndex >= 0) {
+    dialogStack.splice(existingIndex, 1);
+  }
   dialogStack.push(id);
+  if (typeof window !== 'undefined') {
+    const EventCtor = window.CustomEvent ?? window.Event;
+    if (typeof EventCtor === 'function') {
+      window.dispatchEvent(new EventCtor(DIALOG_OPEN_EVENT));
+    }
+  }
 }
 
 function removeDialog(id: symbol) {
@@ -216,7 +235,7 @@ export function Dialog({
         aria-describedby={describedBy}
         tabIndex={-1}
         className={cn(
-          'relative w-full overflow-hidden rounded-[var(--pq-radius-lg)] border border-[var(--pq-border)] bg-[var(--pq-bg-primary)] shadow-[var(--pq-shadow-dialog)] outline-none',
+          'relative w-full overflow-hidden rounded-[var(--pq-radius-lg)] border border-[var(--pq-border)] bg-[var(--pq-bg-primary)] shadow-[var(--pq-shadow-dialog)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]',
           SIZE_CLASS[size],
           className,
         )}

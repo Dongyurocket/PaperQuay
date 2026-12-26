@@ -12,6 +12,7 @@ description: PaperQuay 本地文献只读证据检索：查找与核对本地论
 - **正文与图表**：`search_knowledge_base`（混合检索单/多篇，保留 `pageNumber`、`blockId`、`channels`、`retrievalMode`）、`read_paper_content`（按 `blockId`/`chunkId`/页码读取邻域）、`list_paper_figures_and_tables`、`read_paper_figure`。
 - **书目与结构**：`get_library_overview`、`list_categories`、`search_papers`、`get_paper_details`、`get_paper_brief`、`get_papers_brief`、`get_paper_outline`。
 - **引文、图谱与批注**：`list_paper_references`、`export_citations`、`get_paper_graph_neighbors`、`list_annotations`。
+- **全库图谱**：用 `get_library_graph_summary` 查看引文枢纽、孤立论文与标签共现，可用 `topN` 限制结果数。用 `list_graph_relations` 按 `nodeId` 或 `label` 查询人工建立的关系，保留来源节点、目标节点和关系标签，区分人工关系与论文引文。用 `list_author_aliases` 查看已确认的作者别名规则及疑似同名变体簇（含论文数、机构与 ORCID）。
 - **笔记与侧边栏问答（只读）**：`search_notes`、`get_note`、`list_note_tags`、`list_note_folders`、`list_qa_sessions`、`get_qa_session`。
 
 ## Resources

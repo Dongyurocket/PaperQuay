@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import katex from 'katex';
+import { useThemeStore } from '../../../stores/useThemeStore';
 import type { DocumentChatCitation } from '../../../types/reader';
 import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 import { createAcademicKatexOptions, preprocessLatexForKatex } from '../../../utils/katexConfig';
@@ -254,26 +255,119 @@ function renderSandboxKatex(latex: string, displayMode: boolean): string {
   }
 }
 
-function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]): string {
+export type HtmlAnswerTheme = 'light' | 'dark';
+
+export interface HtmlAnswerThemePalette {
+  colorScheme: HtmlAnswerTheme;
+  surface: string;
+  surfaceMuted: string;
+  text: string;
+  textMuted: string;
+  heading: string;
+  link: string;
+  border: string;
+  tableBorder: string;
+  tableHeadBg: string;
+  tableHeadText: string;
+  codeBg: string;
+  codeText: string;
+  preBg: string;
+  preText: string;
+  preBorder: string;
+  blockquoteBorder: string;
+  blockquoteBg: string;
+  blockquoteText: string;
+  citeBorder: string;
+  citeBg: string;
+  citeBgHover: string;
+  citeText: string;
+}
+
+export const HTML_ANSWER_THEME_TOKENS: Record<HtmlAnswerTheme, HtmlAnswerThemePalette> = {
+  light: {
+    colorScheme: 'light',
+    surface: '#ffffff',
+    surfaceMuted: '#f5f5f4',
+    text: '#1c1917',
+    textMuted: '#57534e',
+    heading: '#0f172a',
+    link: '#0d6860',
+    border: 'rgba(0, 0, 0, 0.08)',
+    tableBorder: '#e2e8f0',
+    tableHeadBg: '#f5f5f4',
+    tableHeadText: '#0f172a',
+    codeBg: '#f5f5f4',
+    codeText: '#0a544e',
+    preBg: '#0f172a',
+    preText: '#e2e8f0',
+    preBorder: '#1e293b',
+    blockquoteBorder: '#0d6860',
+    blockquoteBg: '#f0fdfa',
+    blockquoteText: '#1c1917',
+    citeBorder: 'rgba(13, 148, 136, 0.28)',
+    citeBg: '#f0fdfa',
+    citeBgHover: '#ccfbf1',
+    citeText: '#0a544e',
+  },
+  dark: {
+    colorScheme: 'dark',
+    surface: '#1a1a1a',
+    surfaceMuted: '#202020',
+    text: '#eaeaea',
+    textMuted: '#b3b3b3',
+    heading: '#f5f5f4',
+    link: '#2dd4bf',
+    border: 'rgba(255, 255, 255, 0.1)',
+    tableBorder: '#2c3440',
+    tableHeadBg: '#202020',
+    tableHeadText: '#f1f5f9',
+    codeBg: '#262626',
+    codeText: '#5eead4',
+    preBg: '#141414',
+    preText: '#e2e8f0',
+    preBorder: '#2c3440',
+    blockquoteBorder: '#2dd4bf',
+    blockquoteBg: '#162826',
+    blockquoteText: '#e2e8f0',
+    citeBorder: 'rgba(45, 212, 191, 0.34)',
+    citeBg: '#162826',
+    citeBgHover: '#1c3a36',
+    citeText: '#5eead4',
+  },
+};
+
+export function buildSandboxHtml(
+  fragment: string,
+  citations?: DocumentChatCitation[],
+  theme: HtmlAnswerTheme = 'light',
+): string {
   const normalized = normalizeHtmlFragment(fragment);
   const sanitized = sanitizeHtmlAnswerFragment(normalized);
   const html = enhanceHtmlFragmentForSandbox(sanitized, {
     citations,
     renderMath: renderSandboxKatex,
   });
+  const palette = HTML_ANSWER_THEME_TOKENS[theme];
 
   return `<!doctype html>
-<html>
+<html data-theme="${palette.colorScheme}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:;" />
     <style>
       :root {
-        color-scheme: light;
+        color-scheme: ${palette.colorScheme};
+        --pq-surface-1: ${palette.surface};
+        --pq-surface-2: ${palette.surfaceMuted};
+        --pq-text: ${palette.text};
+        --pq-text-muted: ${palette.textMuted};
+        --pq-border: ${palette.border};
+        --pq-accent: ${palette.link};
+        --pq-accent-bg: ${palette.blockquoteBg};
         font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
         line-height: 1.65;
-        color: #0f172a;
+        color: ${palette.text};
         background: transparent;
       }
       * { box-sizing: border-box; }
@@ -283,6 +377,7 @@ function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]):
         min-width: 0;
         overflow: hidden;
         background: transparent;
+        color: ${palette.text};
       }
       body {
         margin: 0;
@@ -293,6 +388,7 @@ function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]):
         overflow-wrap: break-word;
         word-break: normal;
         background: transparent;
+        color: ${palette.text};
       }
       body > * {
         width: 100% !important;
@@ -324,31 +420,32 @@ function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]):
         min-width: 0;
         grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)) !important;
       }
-      h1, h2, h3, h4 { margin: 1.1em 0 0.55em; line-height: 1.25; color: #0f172a; }
+      h1, h2, h3, h4 { margin: 1.1em 0 0.55em; line-height: 1.25; color: ${palette.heading}; }
       h1 { font-size: 1.35rem; }
       h2 { font-size: 1.15rem; }
       h3 { font-size: 1rem; }
       p, ul, ol, blockquote, table, pre { margin: 0.75em 0; }
       ul, ol { padding-left: 1.35rem; }
-      a { color: #0d9488; }
+      a { color: ${palette.link}; }
       table { width: 100%; border-collapse: collapse; overflow: hidden; }
-      th, td { border: 1px solid #e7e5e4; padding: 8px 10px; vertical-align: top; }
-      th { background: #f5f5f4; text-align: left; font-weight: 600; }
-      code { border-radius: 6px; background: #f5f5f4; padding: 0.1rem 0.35rem; color: #0f766e; }
+      th, td { border: 1px solid ${palette.tableBorder}; padding: 8px 10px; vertical-align: top; }
+      th { background: ${palette.tableHeadBg}; color: ${palette.tableHeadText}; text-align: left; font-weight: 600; }
+      code { border-radius: 6px; background: ${palette.codeBg}; padding: 0.1rem 0.35rem; color: ${palette.codeText}; }
       pre {
         max-width: 100%;
         overflow-x: auto;
+        border: 1px solid ${palette.preBorder};
         border-radius: 14px;
-        background: #0f172a;
+        background: ${palette.preBg};
         padding: 12px;
-        color: #e2e8f0;
+        color: ${palette.preText};
       }
       pre code { background: transparent; color: inherit; padding: 0; }
       blockquote {
-        border-left: 4px solid #99f6e4;
-        background: #f0fdfa;
+        border-left: 4px solid ${palette.blockquoteBorder};
+        background: ${palette.blockquoteBg};
         padding: 10px 12px;
-        color: #334155;
+        color: ${palette.blockquoteText};
       }
       img, svg, canvas, video { max-width: 100%; height: auto; }
       .katex-display { display: block; margin: 0.75em 0; overflow-x: auto; text-align: center; }
@@ -362,9 +459,9 @@ function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]):
         padding: 0 5px;
         margin: 0 2px;
         border-radius: 9999px;
-        border: 1px solid #99f6e4;
-        background: #f0fdfa;
-        color: #0f766e;
+        border: 1px solid ${palette.citeBorder};
+        background: ${palette.citeBg};
+        color: ${palette.citeText};
         font-size: 11px;
         font-weight: 600;
         line-height: 1;
@@ -372,7 +469,7 @@ function buildSandboxHtml(fragment: string, citations?: DocumentChatCitation[]):
         cursor: pointer;
       }
       .pq-cite-badge:hover {
-        background: #ccfbf1;
+        background: ${palette.citeBgHover};
       }
     </style>
   </head>
@@ -403,10 +500,11 @@ export function HtmlAnswerFrame({
   onHeightChangeRef.current = onHeightChange;
   const frameId = useId();
   const [height, setHeight] = useState(180);
+  const resolvedTheme = useThemeStore((state) => state.resolved);
   const debouncedContent = useDebouncedValue(content, 250);
   const srcDoc = useMemo(
-    () => buildSandboxHtml(debouncedContent, citations),
-    [citations, debouncedContent],
+    () => buildSandboxHtml(debouncedContent, citations, resolvedTheme),
+    [citations, debouncedContent, resolvedTheme],
   );
 
   const attachCitationBridge = useCallback(() => {
@@ -560,6 +658,7 @@ export function HtmlAnswerFrame({
       <iframe
         ref={iframeRef}
         title="HTML answer preview"
+        data-pq-html-theme={resolvedTheme}
         sandbox="allow-same-origin"
         scrolling="no"
         srcDoc={srcDoc}

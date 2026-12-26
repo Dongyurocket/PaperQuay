@@ -41,6 +41,7 @@ import {
 const OVERLAY_PAGE_RADIUS = 1;
 const PDF_FIT_SCALE_PRESETS = new Set(['page-width', 'page-fit', 'page-height', 'auto']);
 const PDF_MAX_AUTO_SCALE = 1.25;
+export const PDF_RESIZE_COMMIT_DEBOUNCE_MS = 120;
 
 interface PdfLayoutViewport {
   viewer: unknown;
@@ -237,6 +238,8 @@ export function usePdfBlockOverlay({
   const hostsDirtyRef = useRef(false);
   const layoutCommitFrameRef = useRef(0);
   const mutationFrameRef = useRef(0);
+  const resizeCommitTimerRef = useRef<number | null>(null);
+  const resizeCommitPendingRef = useRef(false);
 
   useEffect(() => {
     hoveredBlockIdRef.current = hoveredBlockId;
@@ -412,6 +415,14 @@ export function usePdfBlockOverlay({
 
     return changed;
   }, [viewerRef]);
+
+  const cancelPendingResizeCommit = useCallback(() => {
+    if (resizeCommitTimerRef.current !== null) {
+      window.clearTimeout(resizeCommitTimerRef.current);
+      resizeCommitTimerRef.current = null;
+    }
+    resizeCommitPendingRef.current = false;
+  }, []);
 
   const clearPdfPreviewTransform = useCallback(() => {
     const preview = previewTransformRef.current;
@@ -615,6 +626,7 @@ export function usePdfBlockOverlay({
         previous.width !== width ||
         previous.height !== height;
 
+      cancelPendingResizeCommit();
       clearPdfPreviewTransform();
       layoutViewportRef.current = { viewer: pdfViewer, width, height };
       layoutDirtyRef.current = false;
@@ -635,6 +647,7 @@ export function usePdfBlockOverlay({
     },
     [
       activeRef,
+      cancelPendingResizeCommit,
       clearPdfPreviewTransform,
       containerRef,
       hostsDirtyRef,
@@ -683,6 +696,74 @@ export function usePdfBlockOverlay({
     schedulePdfCommit,
   ]);
 
+  const scheduleDebouncedPdfResizeCommit = useCallback(() => {
+    if (!activeRef.current) {
+      return;
+    }
+
+    resizeCommitPendingRef.current = true;
+    if (resizeCommitTimerRef.current !== null) {
+      window.clearTimeout(resizeCommitTimerRef.current);
+      resizeCommitTimerRef.current = null;
+    }
+
+    // Frame 1: apply CSS scale preview for the newly committed split ratio.
+    // Full-resolution PDF.js redraw waits for the 120ms debounce timer.
+    if (layoutCommitFrameRef.current) {
+      window.cancelAnimationFrame(layoutCommitFrameRef.current);
+    }
+    layoutCommitFrameRef.current = window.requestAnimationFrame(() => {
+      layoutCommitFrameRef.current = 0;
+      if (!activeRef.current) {
+        cancelPendingResizeCommit();
+        return;
+      }
+      if (isPdfPaneResizeActive()) {
+        cancelPendingResizeCommit();
+        applyPdfPreviewLayout();
+        return;
+      }
+      const container = containerRef.current;
+      const previous = layoutViewportRef.current;
+      const resized = container && previous
+        ? container.clientWidth !== previous.width ||
+          container.clientHeight !== previous.height
+        : false;
+      const needsCommit =
+        layoutDirtyRef.current ||
+        layoutForceRef.current ||
+        hostsDirtyRef.current ||
+        previewTransformRef.current !== null ||
+        resized;
+
+      if (!needsCommit) {
+        cancelPendingResizeCommit();
+        return;
+      }
+
+      layoutDirtyRef.current = true;
+      applyPdfPreviewLayout();
+
+      if (resizeCommitTimerRef.current !== null) {
+        window.clearTimeout(resizeCommitTimerRef.current);
+      }
+      resizeCommitTimerRef.current = window.setTimeout(() => {
+        resizeCommitTimerRef.current = null;
+        resizeCommitPendingRef.current = false;
+        if (!activeRef.current || isPdfPaneResizeActive()) {
+          return;
+        }
+        schedulePdfCommit();
+      }, PDF_RESIZE_COMMIT_DEBOUNCE_MS);
+    });
+  }, [
+    activeRef,
+    applyPdfPreviewLayout,
+    cancelPendingResizeCommit,
+    containerRef,
+    schedulePdfCommit,
+  ]);
+
   const markPdfLayoutDirty = useCallback((entries: ResizeObserverEntry[] = []) => {
     if (!activeRef.current) {
       return;
@@ -703,7 +784,7 @@ export function usePdfBlockOverlay({
       !layoutForceRef.current &&
       previewTransformRef.current === null
     ) {
-      if (hostsDirtyRef.current && !isPdfPaneResizeActive()) {
+      if (hostsDirtyRef.current && !isPdfPaneResizeActive() && !resizeCommitPendingRef.current) {
         schedulePdfCommit();
       }
       return;
@@ -711,6 +792,11 @@ export function usePdfBlockOverlay({
 
     layoutDirtyRef.current = true;
     if (isPdfPaneResizeActive()) {
+      cancelPendingResizeCommit();
+      applyPdfPreviewLayout();
+      return;
+    }
+    if (resizeCommitPendingRef.current) {
       applyPdfPreviewLayout();
       return;
     }
@@ -718,6 +804,7 @@ export function usePdfBlockOverlay({
   }, [
     activeRef,
     applyPdfPreviewLayout,
+    cancelPendingResizeCommit,
     containerRef,
     pdfViewerRef,
     schedulePdfCommit,
@@ -790,22 +877,7 @@ export function usePdfBlockOverlay({
       if (!activeRef.current) {
         return;
       }
-      const container = containerRef.current;
-      const previous = layoutViewportRef.current;
-      const resized = container && previous
-        ? container.clientWidth !== previous.width ||
-          container.clientHeight !== previous.height
-        : false;
-      if (
-        layoutDirtyRef.current ||
-        layoutForceRef.current ||
-        hostsDirtyRef.current ||
-        previewTransformRef.current !== null ||
-        resized
-      ) {
-        layoutDirtyRef.current = true;
-        schedulePdfCommit();
-      }
+      scheduleDebouncedPdfResizeCommit();
     };
 
     resizeObserverRef.current = observer;
@@ -825,6 +897,7 @@ export function usePdfBlockOverlay({
 
     return () => {
       window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+      cancelPendingResizeCommit();
       if (layoutCommitFrameRef.current) {
         window.cancelAnimationFrame(layoutCommitFrameRef.current);
         layoutCommitFrameRef.current = 0;
@@ -846,6 +919,7 @@ export function usePdfBlockOverlay({
   }, [
     active,
     activeRef,
+    cancelPendingResizeCommit,
     clearPdfPreviewTransform,
     containerRef,
     hostsDirtyRef,
@@ -857,7 +931,7 @@ export function usePdfBlockOverlay({
     previewTransformRef,
     refreshPdfViewerLayout,
     retrySavedScrollRestoreRef,
-    schedulePdfCommit,
+    scheduleDebouncedPdfResizeCommit,
     syncPageHosts,
     viewerRef,
   ]);

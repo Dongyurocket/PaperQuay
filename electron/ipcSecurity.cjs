@@ -14,9 +14,31 @@ function resolveAppRendererUrl({ isDev, devServerUrl, appDir }) {
   return pathToFileURL(path.join(appDir, '..', 'dist', 'index.html')).href;
 }
 
+function isSameTrustedFileUrl(url, allowed, platform = process.platform) {
+  let candidate;
+  let target;
+  try {
+    candidate = new URL(url);
+    target = new URL(allowed);
+  } catch {
+    return false;
+  }
+
+  if (candidate.protocol !== 'file:' || target.protocol !== 'file:') return false;
+  if (candidate.username || candidate.password) return false;
+  if (candidate.host && candidate.host.toLowerCase() !== 'localhost') return false;
+
+  const normalize = (value) => (platform === 'win32' ? value.toLowerCase() : value);
+  return normalize(candidate.pathname) === normalize(target.pathname);
+}
+
 function isTrustedRendererUrl(url, options) {
   const allowed = resolveAppRendererUrl(options);
   if (!allowed || typeof url !== 'string') return false;
+
+  if (allowed.toLowerCase().startsWith('file:')) {
+    return isSameTrustedFileUrl(url, allowed, options?.platform ?? process.platform);
+  }
 
   const normalized = allowed.replace(/\/+$/, '');
   return (
@@ -50,11 +72,7 @@ function isTrustedRendererNavigation(url, options) {
 
   if (candidate.protocol !== 'file:') return true;
   if (allowed.protocol !== 'file:') return false;
-  if (candidate.username || candidate.password) return false;
-  if (candidate.host && candidate.host !== 'localhost') return false;
-
-  const normalize = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
-  return normalize(candidate.pathname) === normalize(allowed.pathname);
+  return isSameTrustedFileUrl(url, allowed.href, options?.platform ?? process.platform);
 }
 
 function createIpcSenderGuard(options) {

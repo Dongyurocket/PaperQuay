@@ -20,7 +20,7 @@ const {
 const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
-const EXPECTED_TOOL_COUNT = 46;
+const EXPECTED_TOOL_COUNT = 48;
 
 function createFakeService(overrides: Record<string, (...args: any[]) => any> = {}) {
   const calls: Array<{ method: string; args: any[] }> = [];
@@ -28,6 +28,8 @@ function createFakeService(overrides: Record<string, (...args: any[]) => any> = 
     get(_target, property) {
       if (typeof property !== 'string') return undefined;
       if (overrides[property]) return overrides[property];
+      if (property === 'markExternalWrite') return () => true;
+      if (property === 'assertWritable') return () => ({ requireVersion: false, warning: null });
       return (...args: any[]) => {
         calls.push({ method: property, args });
         return { ok: true, method: property };
@@ -167,8 +169,8 @@ test('every tool declares valid MCP annotations aligned with read/write guards',
   const readOnlyTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === true);
   const writeTools = TOOLS.filter((tool: any) => tool.annotations?.readOnlyHint === false);
 
-  assert.equal(readOnlyTools.length, 28, 'expected 28 read-only MCP tools');
-  assert.equal(writeTools.length, 18, 'expected 18 write MCP tools');
+  assert.equal(readOnlyTools.length, 29, 'expected 29 read-only MCP tools');
+  assert.equal(writeTools.length, 19, 'expected 19 write MCP tools');
   assert.equal(readOnlyTools.length + writeTools.length, TOOLS.length);
 
   for (const tool of TOOLS) {

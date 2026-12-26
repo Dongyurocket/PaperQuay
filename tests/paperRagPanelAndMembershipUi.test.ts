@@ -196,7 +196,8 @@ test('PaperRagPanel shows Clear index button for stored entries (included and ex
     mineruParsed: true,
     onAction: (action: string) => actions.push(action),
   });
-  assert.ok(view.container.querySelector('table'), 'preserved index entries table must stay visible when excluded');
+  assert.equal(view.container.querySelector('table'), null, 'wide 6-column table should be replaced by compact cards');
+  assert.ok(view.container.querySelector('[data-rag-source-card="mineru-markdown"]'), 'preserved index entry card must stay visible when excluded');
   const excludedClearBtn = view.container.querySelector('[data-rag-clear-index]') as HTMLButtonElement | null;
   assert.ok(excludedClearBtn, 'Clear index button must remain available when paper is excluded but has stored index entries');
   assert.equal(excludedClearBtn!.disabled, false);

@@ -1,5 +1,5 @@
 import type { Range } from '@tiptap/core';
-import { mergeAttributes, Node } from '@tiptap/core';
+import { mergeAttributes, Node, nodePasteRule } from '@tiptap/core';
 import type { DOMOutputSpec } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import type { SuggestionOptions, Trigger } from '@tiptap/suggestion';
@@ -8,8 +8,9 @@ import { createSuggestionMenu, type NoteSuggestionItem } from './suggestionMenu'
 
 export interface WikiLinkOptions {
   HTMLAttributes: Record<string, unknown>;
+  resolveTitleById: (id: string) => string | undefined;
   items: (query: string) => NoteSuggestionItem[];
-  onClick: (noteId: string, label: string) => void;
+  onClick: (noteId: string, label: string, heading?: string) => void;
 }
 
 function findWikiLinkSuggestionMatch(config: Trigger) {
@@ -49,6 +50,37 @@ function findExactWikiLinkItem(items: NoteSuggestionItem[], label: string) {
   );
 }
 
+function parseWikiLabel(raw: string) {
+  const [destination, ...parts] = raw.split('|');
+  const [target, ...sections] = destination.split('#');
+  return {
+    label: target.trim(),
+    heading: sections.join('#').trim() || null,
+    alias: parts.join('|').trim() || null,
+  };
+}
+
+function wikiAttributes(raw: string, options: WikiLinkOptions) {
+  const attrs = parseWikiLabel(raw);
+  const item = findExactWikiLinkItem(options.items(attrs.label), attrs.label);
+  return { ...attrs, label: item?.label || attrs.label, id: item?.id ?? null, noteId: item?.id ?? null };
+}
+
+function presentation(attrs: Record<string, string>, options: WikiLinkOptions) {
+  const id = attrs.noteId || attrs.id;
+  const parsed = parseWikiLabel(attrs.label || id || '');
+  const label = options.resolveTitleById(id) || parsed.label;
+  const heading = attrs.heading || parsed.heading || '';
+  const alias = attrs.alias || parsed.alias;
+  const destination = heading ? `${label}#${heading}` : label;
+  return {
+    label,
+    heading,
+    display: alias || (heading ? destination : `[[${label}]]`),
+    raw: alias ? `${destination}|${alias}` : destination,
+  };
+}
+
 export const WikiLink = Node.create<WikiLinkOptions>({
   name: 'wikiLink',
   priority: 101,
@@ -60,6 +92,7 @@ export const WikiLink = Node.create<WikiLinkOptions>({
   addOptions() {
     return {
       HTMLAttributes: {},
+      resolveTitleById: () => undefined,
       items: () => [],
       onClick: () => undefined,
     };
@@ -77,6 +110,16 @@ export const WikiLink = Node.create<WikiLinkOptions>({
         parseHTML: (element) => element.getAttribute('data-note-id'),
         renderHTML: (attributes) => attributes.noteId ? { 'data-note-id': attributes.noteId } : {},
       },
+      alias: {
+        default: null,
+        parseHTML: (element) => element.getAttribute('data-alias'),
+        renderHTML: ({ alias }) => alias ? { 'data-alias': alias } : {},
+      },
+      heading: {
+        default: null,
+        parseHTML: (element) => element.getAttribute('data-heading'),
+        renderHTML: ({ heading }) => heading ? { 'data-heading': heading } : {},
+      },
       label: {
         default: null,
         parseHTML: (element) => element.getAttribute('data-label'),
@@ -90,10 +133,7 @@ export const WikiLink = Node.create<WikiLinkOptions>({
   },
 
   renderHTML({ node, HTMLAttributes }): DOMOutputSpec {
-    const current = node.attrs.noteId
-      ? this.options.items('').find((item) => item.id === node.attrs.noteId)
-      : null;
-    const label = current?.label || node.attrs.label || node.attrs.id || '';
+    const { label, display } = presentation(node.attrs, this.options);
     return [
       'span',
       mergeAttributes(
@@ -101,15 +141,39 @@ export const WikiLink = Node.create<WikiLinkOptions>({
         this.options.HTMLAttributes,
         HTMLAttributes,
       ),
-      `[[${label}]]`,
+      display,
     ];
   },
 
   renderText({ node }) {
-    const current = node.attrs.noteId
-      ? this.options.items('').find((item) => item.id === node.attrs.noteId)
-      : null;
-    return `[[${current?.label || node.attrs.label || node.attrs.id || ''}]]`;
+    return `[[${presentation(node.attrs, this.options).raw}]]`;
+  },
+
+  addPasteRules() {
+    return [nodePasteRule({
+      type: this.type,
+      find: /\[\[([^[\]\n]{1,160})\]\]/g,
+      getAttributes: (match) => wikiAttributes(match[1], this.options),
+    })];
+  },
+
+  addNodeView() {
+    return ({ node, view }) => {
+      const dom = document.createElement('span');
+      const id = node.attrs.noteId || node.attrs.id;
+      dom.className = String(this.options.HTMLAttributes.class || '');
+      dom.dataset.type = this.name;
+      if (id) dom.dataset.noteId = id;
+      const refresh = () => {
+        const { label, heading, display } = presentation(node.attrs, this.options);
+        dom.dataset.noteLabel = label;
+        dom.dataset.heading = heading;
+        dom.textContent = display;
+      };
+      refresh();
+      view.dom.addEventListener('noteTitlesChanged', refresh);
+      return { dom, destroy: () => view.dom.removeEventListener('noteTitlesChanged', refresh) };
+    };
   },
 
   addProseMirrorPlugins() {
@@ -120,8 +184,10 @@ export const WikiLink = Node.create<WikiLinkOptions>({
       allowSpaces: true,
       allowedPrefixes: null,
       findSuggestionMatch: findWikiLinkSuggestionMatch,
-      items: ({ query }) => this.options.items(query),
+      items: ({ query }) => this.options.items(parseWikiLabel(query).label),
       command: ({ editor, range, props }) => {
+        const raw = editor.state.doc.textBetween(range.from + 2, range.to);
+        const { heading, alias } = parseWikiLabel(raw);
         editor
           .chain()
           .focus()
@@ -132,6 +198,8 @@ export const WikiLink = Node.create<WikiLinkOptions>({
                 id: props.id,
                 noteId: props.id,
                 label: props.label,
+                heading,
+                alias,
               },
             },
             { type: 'text', text: ' ' },
@@ -147,16 +215,17 @@ export const WikiLink = Node.create<WikiLinkOptions>({
         key: new PluginKey('wikiLinkInputAndClick'),
         props: {
           handleTextInput: (view, from, to, text) => {
-            if (text !== ']') return false;
+            if (!text.endsWith(']]') && text !== ']') return false;
 
             const $from = view.state.doc.resolve(from);
+            if ($from.parent.type.spec.code || $from.marks().some((mark) => mark.type.spec.code)) return false;
             const textBefore = $from.nodeBefore?.isText ? $from.nodeBefore.text : '';
             const match = `${textBefore}${text}`.match(/\[\[([^\]\n]{1,160})\]\]$/);
             const label = match?.[1]?.trim();
             if (!match || !label) return false;
 
-            const item = findExactWikiLinkItem(this.options.items(label), label);
-            if (!item) return false;
+            const attrs = wikiAttributes(label, this.options);
+            if (!attrs.label || match[0].length < text.length) return false;
 
             const replaceFrom = from - (match[0].length - text.length);
             this.editor
@@ -165,11 +234,7 @@ export const WikiLink = Node.create<WikiLinkOptions>({
               .insertContentAt({ from: replaceFrom, to }, [
                 {
                   type: this.name,
-                  attrs: {
-                    id: item.id,
-                    noteId: item.id,
-                    label: item.label,
-                  },
+                  attrs,
                 },
                 { type: 'text', text: ' ' },
               ])
@@ -183,8 +248,12 @@ export const WikiLink = Node.create<WikiLinkOptions>({
             const noteId = element?.getAttribute('data-note-id') || element?.getAttribute('data-id');
             const label = element?.getAttribute('data-note-label') || element?.getAttribute('data-label') || '';
 
-            if (!noteId) return false;
-            this.options.onClick(noteId, label);
+            if (!element || !label) return false;
+            const resolved = noteId && this.options.resolveTitleById(noteId)
+              ? noteId
+              : wikiAttributes(label, this.options).noteId || noteId;
+            if (!resolved) return false;
+            this.options.onClick(resolved, label, element.dataset.heading);
             return true;
           },
         },

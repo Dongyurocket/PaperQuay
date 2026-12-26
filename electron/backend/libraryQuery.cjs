@@ -15,7 +15,7 @@ const RECENT_CATEGORY_SIZE = 30;
 const MAX_QUERY_LIMIT = 5000;
 const DEFAULT_QUERY_LIMIT = 300;
 
-const SEARCH_COLUMNS = ['title', 'title_zh', 'year', 'publication', 'doi', 'abstract_text'];
+const SEARCH_COLUMNS = ['title', 'title_zh', 'year', 'publication', 'doi', 'abstract_text', 'citation_key', 'user_note'];
 
 function escapeLike(value) {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
@@ -161,6 +161,21 @@ function buildLibraryFilter(db, request = {}) {
     where.push(`${request.hasSummary ? '' : 'NOT '}(length(trim(COALESCE(p.ai_summary, ''), ?)) > 0)`);
     params.push('\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff');
   }
+  const mineruStatus = cleanString(request.mineruStatus).toLowerCase();
+  if (mineruStatus === 'parsed' || mineruStatus === 'available') {
+    where.push("EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status IN ('parsed', 'available'))");
+  } else if (mineruStatus === 'missing') {
+    where.push("EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status = 'missing')");
+  } else if (mineruStatus === 'unknown') {
+    where.push("NOT EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status IN ('parsed', 'available', 'missing'))");
+  }
+  if (typeof request.mineruParsed === 'boolean') {
+    where.push(
+      request.mineruParsed
+        ? "EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status IN ('parsed', 'available'))"
+        : "NOT EXISTS (SELECT 1 FROM paper_processing_status pps WHERE pps.paper_id = p.id AND pps.mineru_status IN ('parsed', 'available'))",
+    );
+  }
   const source = cleanString(request.source);
   if (source) { where.push('p.source = ?'); params.push(source); }
 
@@ -200,17 +215,21 @@ function libraryOrderClause(request = {}) {
 
   switch (sortBy) {
     case 'title':
-      return `ORDER BY lower(COALESCE(p.title, '')) ${direction}, p.id ASC`;
+      return `ORDER BY CASE WHEN p.title IS NULL OR TRIM(p.title) = '' THEN 1 ELSE 0 END ASC, lower(TRIM(COALESCE(p.title, ''))) ${direction}, p.id ASC`;
     case 'year':
-      return `ORDER BY COALESCE(p.year, '') ${direction}, p.id ASC`;
-    case 'author':
-      return `ORDER BY lower(COALESCE((SELECT a.name FROM authors a WHERE a.paper_id = p.id ORDER BY a.sort_order LIMIT 1), '')) ${direction}, p.id ASC`;
+      return `ORDER BY CASE WHEN p.year IS NULL OR TRIM(p.year) = '' THEN 1 ELSE 0 END ASC, TRIM(COALESCE(p.year, '')) ${direction}, p.id ASC`;
+    case 'author': {
+      const firstAuthor = '(SELECT a.name FROM authors a WHERE a.paper_id = p.id ORDER BY a.sort_order LIMIT 1)';
+      return `ORDER BY CASE WHEN ${firstAuthor} IS NULL OR TRIM(${firstAuthor}) = '' THEN 1 ELSE 0 END ASC, lower(TRIM(COALESCE(${firstAuthor}, ''))) ${direction}, p.id ASC`;
+    }
+    case 'tier':
+      return `ORDER BY CASE WHEN p.tier IS NULL OR TRIM(p.tier) = '' THEN 1 ELSE 0 END ASC, CASE p.tier WHEN 'T1' THEN 1 WHEN 'T2' THEN 2 WHEN 'T3' THEN 3 WHEN 'ref' THEN 4 WHEN 'archive' THEN 5 ELSE 6 END ${direction}, p.id ASC`;
     case 'updatedAt':
-      return `ORDER BY p.updated_at ${direction}, p.id ASC`;
+      return `ORDER BY CASE WHEN p.updated_at IS NULL THEN 1 ELSE 0 END ASC, p.updated_at ${direction}, p.id ASC`;
     case 'lastReadAt':
-      return `ORDER BY (p.last_read_at IS NULL) ASC, COALESCE(p.last_read_at, 0) ${direction}, p.id ASC`;
+      return `ORDER BY CASE WHEN p.last_read_at IS NULL THEN 1 ELSE 0 END ASC, COALESCE(p.last_read_at, 0) ${direction}, p.id ASC`;
     case 'importedAt':
-      return `ORDER BY p.imported_at ${direction}, p.id ASC`;
+      return `ORDER BY CASE WHEN p.imported_at IS NULL THEN 1 ELSE 0 END ASC, p.imported_at ${direction}, p.id ASC`;
     default:
       return 'ORDER BY p.sort_order ASC, p.id ASC';
   }

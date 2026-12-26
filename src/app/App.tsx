@@ -3,6 +3,7 @@ import {
   FilePlus2,
   GitBranch,
   Library,
+  Monitor,
   Minus,
   Moon,
   NotebookText,
@@ -472,6 +473,8 @@ function App() {
             >
               {themeMode === 'dark' ? (
                 <Moon className="h-4 w-4" strokeWidth={1.8} />
+              ) : themeMode === 'system' ? (
+                <Monitor className="h-4 w-4" strokeWidth={1.8} />
               ) : (
                 <Sun className="h-4 w-4" strokeWidth={1.8} />
               )}

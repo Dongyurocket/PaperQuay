@@ -271,7 +271,16 @@ export interface OpenAICompatibleModelListResult {
   models: OpenAICompatibleModelInfo[];
 }
 
-export type RagSourceMode = "off" | "mineru-markdown" | "pdf-text" | "hybrid";
+export type RagSourceMode =
+  | "off"
+  | "mineru-preferred"
+  | "mineru-markdown"
+  | "pdf-text"
+  | "hybrid";
+
+export type RagDocumentSourceType = "mineru-markdown" | "pdf-text";
+
+export type RagVectorQuantization = "float32" | "int8";
 
 export interface RagChunkInput {
   chunkId: string;
@@ -310,7 +319,7 @@ export type RagDocumentIndexState = "pending" | "ready" | "failed";
 
 export interface RagDocumentIndexStatus {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, "off" | "hybrid">;
+  sourceType: RagDocumentSourceType;
   sourceSignature: string;
   embeddingModelKey: string;
   embeddingDimension: number;
@@ -332,7 +341,7 @@ export interface RagDocumentIndexStatus {
 
 export interface RagStagedRebuildRequest {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, "off" | "hybrid" | "note">;
+  sourceType: RagDocumentSourceType;
   title?: string;
   sourceSignature: string;
   embeddingModelKey: string;
@@ -361,7 +370,7 @@ export interface RagCompactStorageResult {
 export interface RagRetrievalResult {
   documentKey?: string;
   chunkId: string;
-  sourceType: Exclude<RagSourceMode, "off" | "hybrid">;
+  sourceType: RagDocumentSourceType;
   pageIndex: number | null;
   blockId?: string | null;
   text: string;
@@ -420,7 +429,7 @@ export interface RagChunkContextResponse {
 export interface RagReportDocumentIndexFailureRequest {
   documentKey: string;
   title: string;
-  sourceType: Exclude<RagSourceMode, "off" | "hybrid">;
+  sourceType: RagDocumentSourceType;
   sourceSignature: string;
   embeddingModelKey: string;
   totalChunkCount: number;
@@ -432,7 +441,7 @@ export interface RagReportDocumentIndexFailureRequest {
 export interface RagFinalizeDocumentIndexRequest {
   documentKey: string;
   title: string;
-  sourceType: Exclude<RagSourceMode, "off" | "hybrid">;
+  sourceType: RagDocumentSourceType;
   sourceSignature: string;
   embeddingModelKey: string;
   totalChunkCount: number;
@@ -583,7 +592,7 @@ export type DocumentChatEvidenceKind = "text" | "image" | "table" | "equation";
 export interface DocumentChatCitation {
   id: string;
   label: string;
-  sourceType: Exclude<RagSourceMode, "off" | "hybrid"> | 'note' | 'annotation';
+  sourceType: RagDocumentSourceType | 'note' | 'annotation';
   pageIndex: number | null;
   blockId?: string | null;
   /** 锚点切片 ID，供「查看上下文」邻接查询使用。 */
@@ -898,8 +907,23 @@ export interface ZoteroLibraryItem {
   creators: string;
   year: string;
   itemType: string;
+  doi?: string;
+  publication?: string;
+  volume?: string;
+  issue?: string;
+  pages?: string;
+  issn?: string;
+  isbn?: string;
+  publisher?: string;
+  institution?: string;
+  reportNumber?: string;
+  abstractNote?: string;
+  abstractText?: string;
+  url?: string;
   language?: string;
   extra?: string;
+  tags?: string[];
+  itemTags?: string[];
   authors?: Array<{
     name: string;
     givenName?: string;
@@ -920,6 +944,16 @@ export interface ZoteroCollection {
   name: string;
   parentCollectionKey?: string | null;
   itemCount: number;
+}
+
+export interface ZoteroLocalSyncSnapshot {
+  candidates: ZoteroLibraryItem[];
+  allItems: ZoteroLibraryItem[];
+  collections: ZoteroCollection[];
+  collectionKeysByItemKey: Record<string, string[]>;
+  itemsByCollectionKey: Record<string, ZoteroLibraryItem[]>;
+  unfiledItems: ZoteroLibraryItem[];
+  snapshotsCreated: number;
 }
 
 export interface ZoteroKeyInfo {
@@ -949,6 +983,18 @@ export interface WorkspaceItem extends ZoteroLibraryItem {
 
 export type ReaderFontFamily = "sans" | "serif";
 
+export type PdfReadingAppearance = "original" | "dim" | "sepia" | "dark-invert";
+
+export interface PdfAreaCaptureResult {
+  pageIndex: number;
+  pageNumber: number;
+  bbox: BBox;
+  dataUrl: string;
+  mimeType: string;
+  byteSize: number;
+  fileName: string;
+}
+
 export type MineruModelVersion = "vlm" | "pipeline";
 
 export type MineruOcrMode = "auto" | "force";
@@ -973,6 +1019,7 @@ export interface ReaderSettings {
   /** 自适应检索最大轮数（2–6）。 */
   qaMaxRounds: number;
   ragSourceMode: RagSourceMode;
+  ragVectorQuantization?: RagVectorQuantization;
   /** MinerU 解析完成后自动把该文献纳入本地索引；默认开。 */
   ragAutoIndexAfterParse: boolean;
   /** 失败索引自动重试；默认关，避免隐式产生 embedding 费用。 */
@@ -990,6 +1037,8 @@ export interface ReaderSettings {
   compactReading: boolean;
   /** D5：阅读器正文字体（默认无衬线，可切换学术衬线）。 */
   readerFontFamily: ReaderFontFamily;
+  /** FEAT-04a：PDF 阅读外观滤镜（仅作用于 .canvasWrapper，不反色高亮/批注）。 */
+  pdfReadingAppearance: PdfReadingAppearance;
   showBlockMeta: boolean;
   hidePageDecorationsInBlockView: boolean;
   softPageShadow: boolean;
@@ -1043,6 +1092,10 @@ export interface ReaderSettings {
   /** 用户声明式科研模式；只允许通过 qaResearchSkills.cjs 校验后的对象。 */
   qaCustomResearchSkills: QaResearchSkill[];
   qaActivePresetId: string;
+  /** 批量/单块 AI 视觉修复偏好（迁移自旧 localStorage）。 */
+  aiRepairPresetId: string;
+  aiRepairConcurrency: number;
+  aiRepairLowReasoning: boolean;
   noteCitationStyle: "gbt7714" | "apa7" | "ieee";
   notesVaultAutoSyncEnabled: boolean;
   notesVaultAutoSyncIntervalMinutes: number;
@@ -1052,6 +1105,7 @@ export interface ReaderSecrets {
   retainPdfPaddleToken?: string;
   retainPdfMineruToken?: string;
   retainPdfTranslationApiKey?: string;
+  openAlexApiKey?: string;
   mineruApiToken: string;
   translationApiKey: string;
   summaryApiKey: string;

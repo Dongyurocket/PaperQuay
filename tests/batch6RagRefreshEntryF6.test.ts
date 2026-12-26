@@ -71,8 +71,8 @@ const baseSettings = {
   mineruCacheDir: '/tmp/mineru-cache',
 };
 
-test('F6 / Decision D7: MINERU_RAG_EXTRACTOR_VERSION stays at mineru-chunks-v6 (no silent global recompute)', () => {
-  assert.equal(MINERU_RAG_EXTRACTOR_VERSION, 'mineru-chunks-v6');
+test('F6 / Decision D7 / Batch 1 RAG-06: MINERU_RAG_EXTRACTOR_VERSION is mineru-chunks-v7', () => {
+  assert.equal(MINERU_RAG_EXTRACTOR_VERSION, 'mineru-chunks-v7');
 });
 
 test('F6 / Decision D7: selectRagBatchTargets parse-updated picks only ready/stale parsed papers', () => {

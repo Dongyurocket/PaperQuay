@@ -9,6 +9,7 @@ import {
   Heading2,
   Heading3,
   Highlighter,
+  History,
   Italic,
   List,
   ListChecks,
@@ -25,7 +26,9 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { RefObject } from 'react';
-import type { NoteTagSummary } from '../../../types/notes';
+import { useLocaleText } from '../../../i18n/uiLanguage';
+import { PageKindSelect } from '../PageKindSelect';
+import type { NotePageKind, NoteTagSummary } from '../../../types/notes';
 import { cn } from '../../../utils/cn';
 import { copyTextToClipboard, type NotesContextMenuEntry } from '../NotesContextMenu';
 import {
@@ -308,7 +311,11 @@ export function buildEditorContextMenuEntries(
 }
 
 export interface NoteEditorHeaderProps {
+  pageKind?: NotePageKind | null;
+  onKindChange?: (value: NotePageKind | null) => void;
+  onHistory?: () => void;
   compact: boolean;
+  l?: LocaleText;
   text: NoteEditorText;
   title: string;
   onTitleChange: (title: string) => void;
@@ -326,7 +333,11 @@ export interface NoteEditorHeaderProps {
 }
 
 export function NoteEditorHeader({
+  pageKind,
+  onKindChange,
+  onHistory,
   compact,
+  l: lProp,
   text,
   title,
   onTitleChange,
@@ -342,6 +353,12 @@ export function NoteEditorHeader({
   currentTags,
   tags,
 }: NoteEditorHeaderProps) {
+  const defaultL = useLocaleText();
+  const l = lProp ?? defaultL;
+  const tagButtonAriaLabel = currentTags.length > 0
+    ? l(`管理标签 ${currentTags.length} 个`, `Manage tags ${currentTags.length}`)
+    : l('管理标签', 'Manage tags');
+
   return (
     <>
       <div className={cn('border-b border-[var(--pq-border)]', compact ? 'px-3 py-2.5' : 'px-4 py-3')}>
@@ -350,13 +367,21 @@ export function NoteEditorHeader({
             value={title}
             onChange={(event) => onTitleChange(event.target.value)}
             placeholder={text.untitled}
+            aria-label={l('笔记标题', 'Note title')}
             className={cn(
-              'min-w-0 flex-1 bg-transparent font-semibold leading-tight text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]',
+              'min-w-0 flex-1 rounded-[var(--pq-radius-sm)] bg-transparent font-semibold leading-tight text-[var(--pq-text)] placeholder:text-[var(--pq-text-faint)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]',
               compact ? 'text-base' : 'text-xl',
             )}
           />
 
           <div className="flex shrink-0 items-center gap-2 pt-1 text-xs text-[var(--pq-text-faint)]">
+            {!compact && onKindChange && <PageKindSelect value={pageKind ?? null} change={onKindChange} />}
+            {onHistory && (
+              <button type="button" className="pq-icon-button" onClick={onHistory}
+                title={l('版本历史', 'Version history')} aria-label={l('版本历史', 'Version history')}>
+                <History className="h-4 w-4" />
+              </button>
+            )}
             {externalUpdateAvailable ? (
               <span className="inline-flex items-center gap-1.5 text-[var(--pq-accent)]">
                 <span className="h-1.5 w-1.5 rounded-full bg-current" />
@@ -376,16 +401,20 @@ export function NoteEditorHeader({
                     : 'border-[var(--pq-border)] bg-[var(--pq-bg-secondary)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:text-[var(--pq-text)]',
                 )}
                 aria-expanded={tagEditorOpen}
-                aria-label={text.tagsPlaceholder}
-                title={currentTags.length > 0 ? currentTags.map((item) => `#${item}`).join(' ') : text.tagsPlaceholder}
+                aria-label={tagButtonAriaLabel}
+                title={currentTags.length > 0 ? currentTags.map((item) => `#${item}`).join(' ') : tagButtonAriaLabel}
               >
-                <Tag className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
-                {currentTags.length > 0 ? (
-                  <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--pq-accent)] px-1 text-[11px] font-semibold leading-none text-[var(--pq-accent-button-text)]">
-                    {currentTags.length > 9 ? '9+' : currentTags.length}
-                  </span>
-                ) : null}
+                <Tag className="h-3.5 w-3.5 shrink-0" strokeWidth={1.8} aria-hidden="true" />
               </button>
+              {currentTags.length > 0 ? (
+                <span
+                  aria-hidden="true"
+                  data-testid="note-tag-count-badge"
+                  className="pointer-events-none absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--pq-accent-button-bg)] px-1 text-[11px] font-semibold leading-none text-[var(--pq-accent-button-text)]"
+                >
+                  {currentTags.length > 9 ? '9+' : currentTags.length}
+                </span>
+              ) : null}
 
               {tagEditorOpen ? (
                 <div className="pq-card absolute right-0 top-full z-40 mt-1.5 w-[min(320px,calc(100vw-48px))] p-3 shadow-[var(--pq-shadow-dialog)]">

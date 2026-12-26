@@ -305,16 +305,46 @@ export function packDisconnectedComponents(
   if (bounds.length <= 1) return [...positions];
 
   const gap = Math.max(0, Number(options.gap) || 60);
-  const totalArea = bounds.reduce(
+  const byId = new Map(positions.map((position) => [position.id, position]));
+
+  const connectedBounds = bounds.filter((item) => item.ids.length > 1);
+  const singletonBounds = bounds
+    .filter((item) => item.ids.length === 1)
+    .sort((left, right) => left.ids[0].localeCompare(right.ids[0]));
+
+  // 将大量孤立单节点排成紧凑二维网格簇，避免在主图上下拉成一条横贯画布的生硬直线。
+  const placeSingletonGrid = (
+    items: readonly ComponentBounds[],
+    originX: number,
+    originY: number,
+    spacing: number,
+  ): GraphLayoutPosition[] => {
+    if (items.length === 0) return [];
+    const cols = items.length <= 2
+      ? items.length
+      : Math.max(2, Math.ceil(Math.sqrt(items.length * 1.35)));
+    return items.map((item, index) => ({
+      id: item.ids[0],
+      x: originX + (index % cols) * spacing,
+      y: originY + Math.floor(index / cols) * spacing,
+    }));
+  };
+
+  if (connectedBounds.length === 0) {
+    const singletonSpacing = Math.max(gap, 80);
+    return placeSingletonGrid(singletonBounds, 0, 0, singletonSpacing);
+  }
+
+  const totalConnectedArea = connectedBounds.reduce(
     (sum, item) => sum + (item.maxX - item.minX + gap) * (item.maxY - item.minY + gap),
     0,
   );
   const maxRowWidth = Math.max(
     Number(options.maxRowWidth) || 0,
     1600,
-    Math.sqrt(Math.max(1, totalArea)) * 1.5,
+    Math.sqrt(Math.max(1, totalConnectedArea)) * 1.5,
   );
-  const ordered = bounds
+  const ordered = connectedBounds
     .slice()
     .sort((left, right) => (
       (right.maxX - right.minX) * (right.maxY - right.minY)
@@ -322,7 +352,6 @@ export function packDisconnectedComponents(
       || left.ids[0].localeCompare(right.ids[0])
     ));
 
-  const byId = new Map(positions.map((position) => [position.id, position]));
   const packWithRowWidth = (rowWidth: number): GraphLayoutPosition[] => {
     let cursorX = 0;
     let cursorY = 0;
@@ -351,29 +380,46 @@ export function packDisconnectedComponents(
     return result;
   };
 
-  const packed = packWithRowWidth(maxRowWidth);
-  // 若默认 1600px 行宽把多个小/孤立分量排进同一水平行导致一维退化（例如机构视角下多个独立机构），
-  // 按近似正方形目标行宽重新折行，保证二维铺开且保留不小于 gap 的分量间距。
+  let packedConnected = packWithRowWidth(maxRowWidth);
   if (
     !options.maxRowWidth
-    && bounds.length >= 3
-    && isDegenerateGraphLayout(packed)
+    && connectedBounds.length >= 3
+    && isDegenerateGraphLayout(packedConnected)
   ) {
-    const maxComponentWidth = bounds.reduce(
+    const maxComponentWidth = connectedBounds.reduce(
       (max, item) => Math.max(max, item.maxX - item.minX),
       0,
     );
     const compactRowWidth = Math.max(
       maxComponentWidth,
-      Math.sqrt(Math.max(1, totalArea)) - gap * 0.5,
+      Math.sqrt(Math.max(1, totalConnectedArea)) - gap * 0.5,
     );
     const repacked = packWithRowWidth(compactRowWidth);
     if (!isDegenerateGraphLayout(repacked)) {
-      return repacked;
+      packedConnected = repacked;
     }
   }
 
-  return packed;
+  if (singletonBounds.length === 0) {
+    return packedConnected;
+  }
+
+  const connectedMinX = Math.min(...packedConnected.map((position) => position.x));
+  const connectedMaxX = Math.max(...packedConnected.map((position) => position.x));
+  const connectedMinY = Math.min(...packedConnected.map((position) => position.y));
+  const connectedMaxY = Math.max(...packedConnected.map((position) => position.y));
+  const connectedWidth = connectedMaxX - connectedMinX;
+  const connectedHeight = connectedMaxY - connectedMinY;
+  const singletonSpacing = Math.max(gap, 72);
+  const blockGap = Math.max(gap, 72);
+
+  // 主图较宽时将孤立节点网格放在下方，较窄时放在右侧，保持外围聚类紧凑且与主图至少相隔 gap。
+  const placeBelow = connectedWidth >= connectedHeight;
+  const originX = placeBelow ? connectedMinX : connectedMaxX + blockGap;
+  const originY = placeBelow ? connectedMaxY + blockGap : connectedMinY;
+  const packedSingletons = placeSingletonGrid(singletonBounds, originX, originY, singletonSpacing);
+
+  return [...packedConnected, ...packedSingletons];
 }
 
 export type ParsedLayoutWorkerResponse =

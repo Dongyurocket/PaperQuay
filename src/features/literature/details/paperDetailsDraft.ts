@@ -5,6 +5,7 @@ import type {
   PaperTier,
   UpdatePaperRequest,
 } from '../../../types/library.ts';
+import { normalizeRorId } from '../../../shared/authorIdentity.cjs';
 import { canonicalizeBcp47Language, isValidBcp47Language, isValidCitationKey, isValidOrcid, normalizeOrcid } from '../metadataValidation.ts';
 
 export interface PaperDetailsDraft {
@@ -88,6 +89,7 @@ export function createPaperDetailsDraft(paper: LiteraturePaper): PaperDetailsDra
       givenName: author.givenName,
       familyName: author.familyName,
       affiliation: author.affiliation ?? null,
+      rorId: normalizeRorId(author.rorId) ?? null,
       orcid: author.orcid ?? null,
     })),
     year: paper.year ?? '',
@@ -162,14 +164,18 @@ export function buildPaperDraftUpdateRequest(
   draft: PaperDetailsDraft,
 ): UpdatePaperRequest {
   const authors: LiteratureAuthorInput[] = draft.authors
-    .map((author) => ({
-      ...(author.id ? { id: author.id } : {}),
-      name: author.name.trim(),
-      givenName: nullable(author.givenName ?? ''),
-      familyName: nullable(author.familyName ?? ''),
-      affiliation: nullable(author.affiliation ?? ''),
-      orcid: author.orcid?.trim() ? normalizeOrcid(author.orcid) : null,
-    }))
+    .map((author) => {
+      const rorId = normalizeRorId(author.rorId);
+      return {
+        ...(author.id ? { id: author.id } : {}),
+        name: author.name.trim(),
+        givenName: nullable(author.givenName ?? ''),
+        familyName: nullable(author.familyName ?? ''),
+        affiliation: nullable(author.affiliation ?? ''),
+        ...(rorId ? { rorId } : {}),
+        orcid: author.orcid?.trim() ? normalizeOrcid(author.orcid) : null,
+      };
+    })
     .filter((author) => author.name);
 
   return {
@@ -217,14 +223,18 @@ export function paperDraftChanged(paper: LiteraturePaper, draft: PaperDetailsDra
   const comparable = (value: unknown) => JSON.stringify(value);
   for (const field of fields) {
     if (field === 'authorDetails') {
-      if (comparable(request.authorDetails) !== comparable(paper.authors.map((author) => ({
-        id: author.id,
-        name: author.name,
-        givenName: author.givenName,
-        familyName: author.familyName,
-        affiliation: author.affiliation ?? null,
-        orcid: author.orcid ?? null,
-      })))) return true;
+      if (comparable(request.authorDetails) !== comparable(paper.authors.map((author) => {
+        const rorId = normalizeRorId(author.rorId);
+        return {
+          id: author.id,
+          name: author.name,
+          givenName: author.givenName,
+          familyName: author.familyName,
+          affiliation: author.affiliation ?? null,
+          ...(rorId ? { rorId } : {}),
+          orcid: author.orcid ?? null,
+        };
+      }))) return true;
     } else if (field === 'tags') {
       if (comparable(request.tags) !== comparable(paper.tags.map((tag) => tag.name))) return true;
     } else if (field === 'keywords') {

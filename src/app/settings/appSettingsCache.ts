@@ -11,10 +11,11 @@ import {
   NOTE_CITATION_STYLE_STORAGE_KEY,
   SECRETS_STORAGE_KEY,
   SETTINGS_STORAGE_KEY,
+  normalizePdfReadingAppearance,
   normalizeQaModelPresets,
   normalizeReaderSettings,
 } from '../../features/reader/readerShared.ts';
-import type { ReaderSecrets, ReaderSettings } from '../../types/reader';
+import type { PdfReadingAppearance, ReaderSecrets, ReaderSettings } from '../../types/reader';
 
 /**
  * 渲染层的只读设置缓存。
@@ -40,15 +41,28 @@ interface PendingSecretsPatch {
 }
 
 let canonical: NormalizedAppSettingsSnapshot | null = null;
+let canonicalSettingsKeys = new Set<string>();
 let canonicalSecrets: ReaderSecrets | null = null;
 let snapshot: NormalizedAppSettingsSnapshot | null = null;
 let secretsSnapshot: ReaderSecrets | null = null;
 let pendingSettings: PendingSettingsPatch[] = [];
 let pendingSecrets: PendingSecretsPatch[] = [];
-let pendingZoteroDir: string | null = null;
+const pendingZoteroDirs = new Map<number, string>();
 let nextPatchId = 1;
 let writeQueue: Promise<unknown> = Promise.resolve();
 const listeners = new Set<Listener>();
+const unhydratedAiRepairFallback: Partial<AiRepairPreferences> = {};
+let unhydratedPdfReadingAppearanceFallback: PdfReadingAppearance | null = null;
+
+export const LEGACY_AI_REPAIR_PRESET_STORAGE_KEY = 'paperquay:ai-repair:preset-id';
+export const LEGACY_AI_REPAIR_CONCURRENCY_STORAGE_KEY = 'paperquay:ai-repair:concurrency';
+export const LEGACY_AI_REPAIR_LOW_REASONING_STORAGE_KEY = 'paperquay:ai-repair:low-reasoning';
+
+export interface AiRepairPreferences {
+  aiRepairPresetId: string;
+  aiRepairConcurrency: number;
+  aiRepairLowReasoning: boolean;
+}
 
 function emit(): void {
   for (const listener of [...listeners]) {
@@ -75,6 +89,7 @@ function normalizeSecrets(value: Partial<ReaderSecrets> | null | undefined): Rea
     retainPdfPaddleToken: value?.retainPdfPaddleToken ?? '',
     retainPdfMineruToken: value?.retainPdfMineruToken ?? '',
     retainPdfTranslationApiKey: value?.retainPdfTranslationApiKey ?? '',
+    openAlexApiKey: value?.openAlexApiKey ?? '',
     qaModelPresets: normalizeQaModelPresets(value?.qaModelPresets),
   };
 }
@@ -103,7 +118,9 @@ function recompute(): void {
         ...canonical.settings,
         ...mergedPendingSettings(),
       }),
-      zoteroLocalDataDir: pendingZoteroDir ?? canonical.zoteroLocalDataDir,
+      zoteroLocalDataDir: pendingZoteroDirs.size > 0
+        ? [...pendingZoteroDirs.values()][pendingZoteroDirs.size - 1]
+        : canonical.zoteroLocalDataDir,
     };
   }
 
@@ -124,6 +141,7 @@ function enqueue<T>(task: () => Promise<T>): Promise<T> {
 }
 
 function applyCanonical(document: AppSettingsSnapshot): void {
+  canonicalSettingsKeys = new Set(Object.keys(document.settings ?? {}));
   canonical = normalizeSnapshot(document);
   recompute();
   emit();
@@ -146,12 +164,17 @@ export function subscribeAppSettings(listener: Listener): () => void {
 
 export function resetAppSettingsCache(): void {
   canonical = null;
+  canonicalSettingsKeys = new Set();
   canonicalSecrets = null;
   snapshot = null;
   secretsSnapshot = null;
   pendingSettings = [];
   pendingSecrets = [];
-  pendingZoteroDir = null;
+  pendingZoteroDirs.clear();
+  delete unhydratedAiRepairFallback.aiRepairPresetId;
+  delete unhydratedAiRepairFallback.aiRepairConcurrency;
+  delete unhydratedAiRepairFallback.aiRepairLowReasoning;
+  unhydratedPdfReadingAppearanceFallback = null;
   nextPatchId = 1;
   writeQueue = Promise.resolve();
   listeners.clear();
@@ -162,6 +185,7 @@ export function primeAppSettingsCache(
   document: AppSettingsSnapshot,
   secretDocument: Partial<ReaderSecrets> | null | undefined,
 ): NormalizedAppSettingsSnapshot {
+  canonicalSettingsKeys = new Set(Object.keys(document.settings ?? {}));
   canonical = normalizeSnapshot(document);
   canonicalSecrets = normalizeSecrets(secretDocument);
   recompute();
@@ -327,7 +351,8 @@ export function patchZoteroLocalDataDirAndSync(
   options: SettingsPatchOptions = {},
 ): Promise<SettingsPatchOutcome> {
   const normalized = value.trim();
-  pendingZoteroDir = normalized;
+  const entryId = nextPatchId++;
+  pendingZoteroDirs.set(entryId, normalized);
   recompute();
   emit();
 
@@ -365,11 +390,158 @@ export function patchZoteroLocalDataDirAndSync(
       console.warn('[paperquay] Failed to persist the Zotero data directory.', error);
       return { ok: false, code: 'SETTINGS_WRITE_FAILED', snapshot };
     } finally {
-      pendingZoteroDir = null;
+      pendingZoteroDirs.delete(entryId);
       recompute();
       emit();
     }
   });
+}
+
+function readLegacyLocalStorageItem(key: string): string | null {
+  try {
+    return typeof window !== 'undefined' && window.localStorage
+      ? window.localStorage.getItem(key)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function removeLegacyLocalStorageItem(key: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore restricted/quota storage cleanup errors.
+  }
+}
+
+function hasExplicitSettingKey(key: keyof AiRepairPreferences): boolean {
+  if (canonicalSettingsKeys.has(key)) {
+    return true;
+  }
+  return pendingSettings.some((entry) => Object.prototype.hasOwnProperty.call(entry.patch, key));
+}
+
+function clampAiRepairConcurrencyPref(value: number, fallback = 3): number {
+  if (!Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(4, Math.max(1, Math.trunc(value)));
+}
+
+/**
+ * 读取 AI 视觉修复偏好：优先走 appSettingsCache，未显式落盘时回落读取旧 localStorage。
+ */
+export function getAiRepairPreferences(): AiRepairPreferences {
+  const currentSettings = snapshot?.settings;
+  const legacyPreset = readLegacyLocalStorageItem(LEGACY_AI_REPAIR_PRESET_STORAGE_KEY);
+  const legacyConcurrency = readLegacyLocalStorageItem(LEGACY_AI_REPAIR_CONCURRENCY_STORAGE_KEY);
+  const legacyLowReasoning = readLegacyLocalStorageItem(LEGACY_AI_REPAIR_LOW_REASONING_STORAGE_KEY);
+
+  const aiRepairPresetId = hasExplicitSettingKey('aiRepairPresetId') && currentSettings
+    ? currentSettings.aiRepairPresetId
+    : unhydratedAiRepairFallback.aiRepairPresetId !== undefined
+      ? unhydratedAiRepairFallback.aiRepairPresetId
+      : (legacyPreset ?? currentSettings?.aiRepairPresetId ?? '').trim();
+
+  const aiRepairConcurrency = hasExplicitSettingKey('aiRepairConcurrency') && currentSettings
+    ? clampAiRepairConcurrencyPref(currentSettings.aiRepairConcurrency)
+    : unhydratedAiRepairFallback.aiRepairConcurrency !== undefined
+      ? clampAiRepairConcurrencyPref(unhydratedAiRepairFallback.aiRepairConcurrency)
+      : legacyConcurrency !== null && legacyConcurrency.trim() !== ''
+        ? clampAiRepairConcurrencyPref(Number(legacyConcurrency))
+        : clampAiRepairConcurrencyPref(currentSettings?.aiRepairConcurrency ?? 3);
+
+  const aiRepairLowReasoning = hasExplicitSettingKey('aiRepairLowReasoning') && currentSettings
+    ? currentSettings.aiRepairLowReasoning === true
+    : unhydratedAiRepairFallback.aiRepairLowReasoning !== undefined
+      ? unhydratedAiRepairFallback.aiRepairLowReasoning
+      : legacyLowReasoning !== null
+        ? legacyLowReasoning === '1'
+        : currentSettings?.aiRepairLowReasoning === true;
+
+  return {
+    aiRepairPresetId,
+    aiRepairConcurrency,
+    aiRepairLowReasoning,
+  };
+}
+
+/**
+ * 将 AI 视觉修复偏好写入单一 appSettings 存储，并清理对应的旧 localStorage 键。
+ */
+export function saveAiRepairPreferences(
+  patch: Partial<AiRepairPreferences>,
+): Promise<SettingsPatchOutcome> {
+  const normalizedPatch: Partial<ReaderSettings> = {};
+  if (patch.aiRepairPresetId !== undefined) {
+    const nextPresetId = patch.aiRepairPresetId.trim();
+    normalizedPatch.aiRepairPresetId = nextPresetId;
+    unhydratedAiRepairFallback.aiRepairPresetId = nextPresetId;
+    removeLegacyLocalStorageItem(LEGACY_AI_REPAIR_PRESET_STORAGE_KEY);
+  }
+  if (patch.aiRepairConcurrency !== undefined) {
+    const nextConcurrency = clampAiRepairConcurrencyPref(patch.aiRepairConcurrency);
+    normalizedPatch.aiRepairConcurrency = nextConcurrency;
+    unhydratedAiRepairFallback.aiRepairConcurrency = nextConcurrency;
+    removeLegacyLocalStorageItem(LEGACY_AI_REPAIR_CONCURRENCY_STORAGE_KEY);
+  }
+  if (patch.aiRepairLowReasoning !== undefined) {
+    const nextLowReasoning = patch.aiRepairLowReasoning === true;
+    normalizedPatch.aiRepairLowReasoning = nextLowReasoning;
+    unhydratedAiRepairFallback.aiRepairLowReasoning = nextLowReasoning;
+    removeLegacyLocalStorageItem(LEGACY_AI_REPAIR_LOW_REASONING_STORAGE_KEY);
+  }
+
+  if (Object.keys(normalizedPatch).length === 0) {
+    return Promise.resolve({ ok: true, snapshot });
+  }
+
+  const hasBridge =
+    canonical !== null ||
+    (typeof window !== 'undefined' &&
+      Boolean((window as unknown as { paperquay?: unknown }).paperquay));
+  if (!hasBridge) {
+    return Promise.resolve({ ok: true, snapshot });
+  }
+
+  return patchAppSettingsAndSync(normalizedPatch);
+}
+
+/**
+ * 读取 PDF 阅读外观滤镜偏好（original | dim | sepia | dark-invert）。
+ */
+export function getPdfReadingAppearancePreference(): PdfReadingAppearance {
+  if (snapshot) {
+    return normalizePdfReadingAppearance(snapshot.settings.pdfReadingAppearance);
+  }
+  if (unhydratedPdfReadingAppearanceFallback) {
+    return unhydratedPdfReadingAppearanceFallback;
+  }
+  return 'original';
+}
+
+/**
+ * 持久化 PDF 阅读外观滤镜偏好至单一 appSettings 存储。
+ */
+export function savePdfReadingAppearancePreference(
+  appearance: PdfReadingAppearance,
+): Promise<SettingsPatchOutcome> {
+  const normalized = normalizePdfReadingAppearance(appearance);
+  unhydratedPdfReadingAppearanceFallback = normalized;
+
+  const hasBridge =
+    canonical !== null ||
+    (typeof window !== 'undefined' &&
+      Boolean((window as unknown as { paperquay?: unknown }).paperquay));
+  if (!hasBridge) {
+    emit();
+    return Promise.resolve({ ok: true, snapshot });
+  }
+
+  return patchAppSettingsAndSync({ pdfReadingAppearance: normalized });
 }
 
 /** 读取旧 localStorage 快照；只在首次启动迁移时调用。 */

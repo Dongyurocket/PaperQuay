@@ -19,6 +19,11 @@ const {
 } = require('./papersBatchWrite.cjs');
 
 /** @returns {any} */
+function loadPdfNamingEngine() {
+  return require('../../shared/pdfNamingEngine.cjs');
+}
+
+/** @returns {any} */
 function loadLibraryDomain() {
   return require('../../shared/libraryDomain.cjs');
 }
@@ -45,7 +50,6 @@ function importPdfs(service, {
   categoryName = '',
   importMode = '',
   ragEnabled,
-  allowWhileAppRunning = false,
 } = {}) {
   const sourcePaths = (Array.isArray(paths) ? paths : []).map(cleanString).filter(Boolean);
   if (sourcePaths.length === 0) {
@@ -65,7 +69,6 @@ function importPdfs(service, {
     throw new Error(`importMode must be one of: copy, move, keep (got: ${importMode})`);
   }
 
-  const guard = service.assertWritable(allowWhileAppRunning);
   const store = service.getLibraryStore();
   const {
     buildImportedAttachmentFileName,
@@ -248,7 +251,7 @@ function importPdfs(service, {
     }
   }
 
-  if (imported.length > 0) service.markExternalWrite('library');
+  if (imported.length > 0) service.recordMutation();
 
   return {
     summary: {
@@ -264,7 +267,6 @@ function importPdfs(service, {
     categoryId: resolvedCategoryId,
     importMode: effectiveMode,
     ...(errors.some((error) => error.partial === true) ? { partialFailure: true } : {}),
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 
@@ -275,9 +277,10 @@ const SPECIAL_UPDATE_FIELDS = ['keywords', 'authors', 'tags', 'addTags', 'remove
  * @param {any} service
  * @param {Record<string, any>} [options]
  */
-function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning = false, ...patch } = {}) {
+function updatePaper(service, { paperId, expectedUpdatedAt, ...patch } = {}) {
   const targetId = canonicalPaperId(paperId);
   if (!targetId) throw new Error('paperId is required');
+  delete patch.allowWhileAppRunning;
   const unknown = Object.keys(patch).filter(
     (key) => !UPDATABLE_PAPER_FIELDS.includes(key) && !SPECIAL_UPDATE_FIELDS.includes(key),
   );
@@ -300,7 +303,7 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
   const hasMetadataPatch = Object.keys(metadataPatch).length > 0;
 
   const { applyPaperMetadataPatch } = loadLibraryDomain();
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const store = service.getLibraryStore();
   const updated = store.applyPaperChange({
     paperId: targetId,
@@ -313,7 +316,6 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
       }
       : null,
   });
-  service.markExternalWrite('library');
 
   return {
     paper: {
@@ -328,7 +330,6 @@ function updatePaper(service, { paperId, expectedUpdatedAt, allowWhileAppRunning
       ragEnabled: updated.ragEnabled !== false,
       updatedAt: updated.updatedAt,
     },
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 
@@ -346,7 +347,6 @@ function manageCategory(service, {
   defaultRagEnabled,
   expectedUpdatedAt,
   expectedCategoryVersions,
-  allowWhileAppRunning = false,
 } = {}) {
   const op = cleanString(action);
   if (!['create', 'rename', 'move', 'update', 'delete'].includes(op)) {
@@ -356,7 +356,7 @@ function manageCategory(service, {
     throw new Error('defaultRagEnabled must be a boolean when provided');
   }
 
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const requireVersion = isVersionRequiredWrite(guard);
   const store = service.getLibraryStore();
   const categories = store.listCategoriesWithCounts();
@@ -390,8 +390,7 @@ function manageCategory(service, {
       updatedAt: now(),
     };
     const saved = store.saveCategory(category);
-    service.markExternalWrite('library');
-    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+    return { category: saved };
   }
 
   const target = categories.find((/** @type {any} */ item) => item.id === cleanString(categoryId));
@@ -409,8 +408,7 @@ function manageCategory(service, {
       },
       { expectedUpdatedAt, requireVersion },
     );
-    service.markExternalWrite('library');
-    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+    return { category: saved };
   }
 
   if (op === 'update') {
@@ -427,8 +425,7 @@ function manageCategory(service, {
       },
       { expectedUpdatedAt, requireVersion },
     );
-    service.markExternalWrite('library');
-    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+    return { category: saved };
   }
 
   if (op === 'move') {
@@ -454,8 +451,7 @@ function manageCategory(service, {
       },
       { expectedUpdatedAt, requireVersion },
     );
-    service.markExternalWrite('library');
-    return { category: saved, ...(guard.warning ? { warning: guard.warning } : {}) };
+    return { category: saved };
   }
 
   /** @type {Record<string, number>} */
@@ -475,21 +471,21 @@ function manageCategory(service, {
     requireVersion,
     strictDescendantVersions: Boolean(requireVersion || Object.keys(versions).length > 0),
   });
-  service.markExternalWrite('library');
 
   return {
     deletedCategoryIds: result.deletedCategoryIds,
     affectedCategoryCount: result.deletedCategoryIds.length,
     affectedPaperCount: result.affectedPaperIds.length,
     affectedPaperIds: result.affectedPaperIds,
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 
 /**
- * @param {{ papers: Array<Record<string, any>>; settings: Record<string, any>; findAttachmentsByStoredPath: (storedPath: string) => Array<Record<string, any>>; deleteFiles: boolean; deleteFilePaperIds: string[] }} options
+ * @param {{ papers: Array<Record<string, any>>; settings: Record<string, any>; appPaths?: { dataDir?: string } | null; findAttachmentsByStoredPath: (storedPath: string) => Array<Record<string, any>>; deleteFiles: boolean; deleteFilePaperIds: string[] }} options
  */
-function describeDeletePreview({ papers: sourcePapers, settings, findAttachmentsByStoredPath, deleteFiles, deleteFilePaperIds }) {
+function describeDeletePreview({ papers: sourcePapers, settings, appPaths = null, findAttachmentsByStoredPath, deleteFiles, deleteFilePaperIds }) {
+  const { resolveManagedPdfRoots } = loadPdfNamingEngine();
+  const managedRoots = resolveManagedPdfRoots(settings || {}, appPaths);
   const explicitFileIds = new Set(deleteFilePaperIds);
   /** @type {Array<Record<string, any>>} */
   const papers = [];
@@ -504,7 +500,7 @@ function describeDeletePreview({ papers: sourcePapers, settings, findAttachments
     const attachments = (paper.attachments || []).map((/** @type {any} */ attachment) => {
       const references = findAttachmentsByStoredPath(attachment.storedPath || '');
       const shared = references.some((entry) => entry.id !== attachment.id);
-      const managed = attachment.storedPath ? isRealManagedFilePathSync(attachment.storedPath, settings) : false;
+      const managed = attachment.storedPath ? isRealManagedFilePathSync(attachment.storedPath, managedRoots) : false;
       const selectedForRemoval = deleteFiles === true || explicitFileIds.has(paper.id);
       const willDelete = selectedForRemoval && !shared && managed;
       if (shared && attachment.storedPath) {
@@ -616,6 +612,7 @@ function previewDeletePapers(service, { paperIds = [], deleteFiles = false, dele
     return service.describeDeletePreview({
       papers,
       settings,
+      appPaths: service.appPaths,
       findAttachmentsByStoredPath: (/** @type {string} */ storedPath) => findAttachmentsByStoredPathInDb(db, storedPath),
       deleteFiles: deleteFiles === true,
       deleteFilePaperIds: explicitFileIds,
@@ -666,7 +663,6 @@ function deletePapers(service, {
   deleteFiles = false,
   deleteFilePaperIds = [],
   previewVersion = '',
-  allowWhileAppRunning = false,
 } = {}) {
   const ids = (Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean);
   if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
@@ -677,7 +673,7 @@ function deletePapers(service, {
     throw new Error(`deleteFilePaperIds must be a subset of paperIds: ${missingFileIds.join(', ')}`);
   }
 
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const requireVersion = isVersionRequiredWrite(guard);
   const expectedPreview = cleanString(previewVersion);
   if (requireVersion && !expectedPreview) {
@@ -700,12 +696,13 @@ function deletePapers(service, {
     describe: ({ papers, settings, findAttachmentsByStoredPath }) => service.describeDeletePreview({
       papers,
       settings,
+      appPaths: service.appPaths,
       findAttachmentsByStoredPath,
       deleteFiles: deleteFiles === true,
       deleteFilePaperIds: explicitFileIds,
     }),
   });
-  service.markExternalWrite('library');
+  service.recordMutation();
   service.removeRagIndexes(ids);
 
   const filesToDelete = description.files;
@@ -726,7 +723,6 @@ function deletePapers(service, {
     fileErrors,
     filesToDelete: filesToDelete.map((/** @type {any} */ file) => file.path),
     ...(fileErrors.length > 0 ? { partialFailure: true } : {}),
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 

@@ -5,6 +5,7 @@
  */
 
 const RAG_INDEX_EXCLUDED_MESSAGE = 'rag_index_excluded';
+const RAG_INDEX_MISSING_PAPER_MESSAGE = 'rag_index_excluded: paper_missing';
 const RAG_INDEX_WRITE_COMMANDS = [
   'rag_index_document',
   'rag_finalize_document_index',
@@ -48,12 +49,29 @@ function ragIndexDocumentKey(request) {
   return cleanId(request.documentKey).replace(/^native-library:/, '');
 }
 
+/**
+ * Library papers carry either `native-library:<id>` or `paper_<id>` keys.
+ * Standalone / Zotero-local / test non-library keys are not tracked in the `papers` table.
+ */
+function isLibraryPaperDocumentKey(rawDocumentKey) {
+  const cleaned = cleanId(rawDocumentKey);
+  if (!cleaned) return false;
+  if (cleaned.startsWith('native-library:')) return true;
+  return cleaned.startsWith('paper_');
+}
+
 function assertPaperAllowsRagIndex(store, request) {
   const documentKey = ragIndexDocumentKey(request);
   if (!documentKey || typeof store?.getPaper !== 'function') return;
 
   const paper = store.getPaper(documentKey);
-  if (!paper || paper.ragEnabled !== false) return;
+  if (!paper) {
+    if (isLibraryPaperDocumentKey(request?.documentKey)) {
+      throw new Error(RAG_INDEX_MISSING_PAPER_MESSAGE);
+    }
+    return;
+  }
+  if (paper.ragEnabled !== false) return;
 
   throw new Error(RAG_INDEX_EXCLUDED_MESSAGE);
 }
@@ -218,14 +236,20 @@ async function clearPaperRagIndex({ store, ragStore, withPaperRagLock }, args = 
   });
 }
 
+const defaultPaperRagLock = createPaperRagLock();
+const { withPaperRagLock } = defaultPaperRagLock;
+
 module.exports = {
   RAG_INDEX_EXCLUDED_MESSAGE,
+  RAG_INDEX_MISSING_PAPER_MESSAGE,
   RAG_INDEX_WRITE_COMMANDS,
   assertPaperAllowsRagIndex,
   clearPaperRagIndex,
   createPaperRagLock,
   guardRagIndexCommands,
+  isLibraryPaperDocumentKey,
   ragIndexDocumentKey,
   setCategoryRagMembership,
   setLibraryRagMembership,
+  withPaperRagLock,
 };

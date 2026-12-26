@@ -51,7 +51,6 @@ import {
   clampBatchConcurrency,
   parseMineruTokens,
   resolveModelPreset,
-  type PreferencesSectionKey,
 } from './readerShared';
 import {
   BatchProgressCard,
@@ -65,14 +64,19 @@ import {
   ToggleRow,
 } from '../../app/settings/settingsPrimitives';
 import { BackupTransferSection } from '../../app/settings/BackupTransferSection';
+import { AuthorizedFoldersSection } from '../../app/settings/AuthorizedFoldersSection';
+import { StorageGovernanceSection } from '../../app/settings/StorageGovernanceSection';
 import { ReaderPreferencesModelsSection } from './readerPreferencesModelsSection';
 import PdfNamingSettingsSection from './PdfNamingSettingsSection';
 import { McpSettingsSection } from '../../app/settings/McpSettingsSection';
 import { UpdateSettingsSection } from '../../app/settings/UpdateSettingsSection';
+import { resolveEffectiveMineruCacheDir } from '../../services/storageGovernance';
+import { useThemeStore } from '../../stores/useThemeStore';
 import { Button } from '../../ui/button';
 import { confirmAction } from '../../ui/confirmHost';
 import { toast } from '../../ui/toast';
 import type {
+  PreferencesSectionKey,
   ReaderPreferencesLocalizer,
   ReaderPreferencesSectionDescriptor,
   ReaderPreferencesWindowProps,
@@ -84,73 +88,7 @@ import {
 } from '../../shared/qaResearchSkills.cjs';
 import type { QaResearchSkill } from '../../types/reader';
 
-interface ReaderPreferencesContentProps
-  extends Pick<
-    ReaderPreferencesWindowProps,
-    | 'settings'
-    | 'librarySettings'
-    | 'zoteroLocalDataDir'
-    | 'retainPdfCredentials'
-    | 'onRetainPdfCredentialChange'
-    | 'translationApiKey'
-    | 'mineruApiToken'
-    | 'embeddingApiKey'
-    | 'qaModelPresets'
-    | 'zoteroApiKey'
-    | 'zoteroUserId'
-    | 'libraryLoading'
-    | 'translating'
-    | 'onSettingChange'
-    | 'onNativeLibrarySettingsChange'
-    | 'onSelectLibraryStorageDir'
-    | 'onSelectTranslatedPdfStorageDir'
-    | 'onZoteroLocalDataDirChange'
-    | 'onMineruApiTokenChange'
-    | 'onRepairMineruCacheImages'
-    | 'onEmbeddingApiKeyChange'
-    | 'onZoteroApiKeyChange'
-    | 'onZoteroUserIdChange'
-    | 'onDetectLocalZotero'
-    | 'onSelectLocalZoteroDir'
-    | 'onReloadLocalZotero'
-    | 'onImportLocalZotero'
-    | 'onEnrichAllLibraryMetadata'
-    | 'onSelectMineruCacheDir'
-    | 'onSelectRemotePdfDownloadDir'
-    | 'onListLlmModels'
-    | 'onTestLlmConnection'
-    | 'onQaModelPresetAdd'
-    | 'onQaModelPresetRemove'
-    | 'onQaModelPresetChange'
-    | 'onTranslate'
-    | 'onCancelTranslate'
-    | 'onClearTranslations'
-    | 'onBatchMineruParse'
-    | 'onBatchGenerateSummaries'
-    | 'onToggleBatchMineruPause'
-    | 'onCancelBatchMineru'
-    | 'onToggleBatchSummaryPause'
-    | 'onCancelBatchSummary'
-    | 'batchMineruRunning'
-    | 'batchSummaryRunning'
-    | 'batchMineruPaused'
-    | 'batchSummaryPaused'
-    | 'batchMineruProgress'
-    | 'batchSummaryProgress'
-    | 'ragIndexAvailable'
-    | 'ragIndexOverview'
-    | 'ragIndexPaused'
-    | 'ragIndexProgress'
-    | 'ragIndexRunning'
-    | 'ragCheckingParseUpdated'
-    | 'ragStorageStats'
-    | 'ragCompacting'
-    | 'onBatchRagIndex'
-    | 'onCheckParseUpdatedRagIndexes'
-    | 'onToggleRagIndexPause'
-    | 'onCancelRagIndex'
-    | 'onCompactRagStorage'
-  > {
+interface ReaderPreferencesContentProps extends Omit<ReaderPreferencesWindowProps, 'open' | 'onClose' | 'preferredSection'> {
   activeSection: PreferencesSectionKey;
   l: ReaderPreferencesLocalizer;
 }
@@ -171,6 +109,57 @@ const DEFAULT_LIBRARY_SETTINGS: LibrarySettings = {
 
 type AuthorizationWarningStatus = PathAuthorizationStatusEntry | null | undefined;
 type AuthorizationField = 'storageDir' | 'translatedPdfDir' | 'mineruCacheDir' | 'notesVaultDir';
+
+interface CustomResearchSkillDraftEntry {
+  clientKey: string;
+  skill: QaResearchSkill;
+}
+
+let customSkillClientKeyCounter = 0;
+
+function createCustomSkillClientKey(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `custom-skill-${globalThis.crypto.randomUUID()}`;
+  }
+  customSkillClientKeyCounter += 1;
+  return `custom-skill-${Date.now()}-${customSkillClientKeyCounter}`;
+}
+
+function createCustomSkillDraftEntries(
+  skills: QaResearchSkill[],
+  previous: CustomResearchSkillDraftEntry[] = [],
+): CustomResearchSkillDraftEntry[] {
+  const usedKeys = new Set<string>();
+  const previousById = new Map<string, string[]>();
+
+  for (const entry of previous) {
+    const queue = previousById.get(entry.skill.id);
+    if (queue) {
+      queue.push(entry.clientKey);
+    } else {
+      previousById.set(entry.skill.id, [entry.clientKey]);
+    }
+  }
+
+  return skills.map((skill, index) => {
+    const matchingQueue = previousById.get(skill.id);
+    let clientKey = matchingQueue?.shift();
+    if (clientKey && usedKeys.has(clientKey)) {
+      clientKey = undefined;
+    }
+    if (!clientKey && previous.length === skills.length) {
+      const positionalKey = previous[index]?.clientKey;
+      if (positionalKey && !usedKeys.has(positionalKey)) {
+        clientKey = positionalKey;
+      }
+    }
+    if (!clientKey) {
+      clientKey = createCustomSkillClientKey();
+    }
+    usedKeys.add(clientKey);
+    return { clientKey, skill };
+  });
+}
 
 /** 默认目录由应用按需创建；只有显式配置的目录缺失时才提示重新选择。 */
 function shouldWarnAboutPath(status: AuthorizationWarningStatus): status is PathAuthorizationStatusEntry {
@@ -305,6 +294,16 @@ export function buildReaderPreferencesSections(
       icon: <MessageSquareText className="h-4 w-4" strokeWidth={1.8} />,
     },
     {
+      key: 'storage',
+      group: systemGroup,
+      title: l('存储治理', 'Storage Governance'),
+      description: l(
+        '审计 RAG 索引、MinerU 缓存、PDF 资产与本地缓存占用并安全回收空间',
+        'Audit RAG indexes, MinerU cache, PDF assets, and browser storage with safe reclaim',
+      ),
+      icon: <Database className="h-4 w-4" strokeWidth={1.8} />,
+    },
+    {
       key: 'backup',
       group: systemGroup,
       title: l('备份与迁移', 'Backup & Transfer'),
@@ -340,70 +339,87 @@ export function buildReaderPreferencesSections(
 export function ReaderPreferencesContent({
   activeSection,
   l,
-  settings,
-  librarySettings,
-  zoteroLocalDataDir,
-  mineruApiToken,
-  translationApiKey,
-  retainPdfCredentials,
-  onRetainPdfCredentialChange,
-  embeddingApiKey,
-  qaModelPresets,
-  zoteroApiKey,
-  zoteroUserId,
-  libraryLoading,
-  translating = false,
-  onSettingChange,
-  onNativeLibrarySettingsChange,
-  onSelectLibraryStorageDir,
-  onSelectTranslatedPdfStorageDir,
-  onZoteroLocalDataDirChange,
-  onMineruApiTokenChange,
-  onRepairMineruCacheImages,
-  onEmbeddingApiKeyChange,
-  onZoteroApiKeyChange,
-  onZoteroUserIdChange,
-  onDetectLocalZotero,
-  onSelectLocalZoteroDir,
-  onReloadLocalZotero,
-  onImportLocalZotero,
-  onEnrichAllLibraryMetadata,
-  onSelectMineruCacheDir,
-  onSelectRemotePdfDownloadDir,
-  onListLlmModels,
-  onTestLlmConnection,
-  onQaModelPresetAdd,
-  onQaModelPresetRemove,
-  onQaModelPresetChange,
-  onTranslate,
-  onCancelTranslate,
-  onClearTranslations,
-  onBatchMineruParse,
-  onBatchGenerateSummaries,
-  onToggleBatchMineruPause,
-  onCancelBatchMineru,
-  onToggleBatchSummaryPause,
-  onCancelBatchSummary,
-  batchMineruRunning = false,
-  batchSummaryRunning = false,
-  batchMineruPaused = false,
-  batchSummaryPaused = false,
-  batchMineruProgress,
-  batchSummaryProgress,
-  ragIndexAvailable = false,
-  ragIndexOverview,
-  ragIndexPaused = false,
-  ragIndexProgress,
-  ragIndexRunning = false,
-  ragCheckingParseUpdated = false,
-  ragStorageStats,
-  ragCompacting = false,
-  onBatchRagIndex,
-  onCheckParseUpdatedRagIndexes,
-  onToggleRagIndexPause,
-  onCancelRagIndex,
-  onCompactRagStorage,
+  settingsState: {
+    settings,
+    onSettingChange,
+    onRepairMineruCacheImages,
+    onSelectMineruCacheDir,
+    onSelectRemotePdfDownloadDir,
+  },
+  libraryContext: {
+    librarySettings,
+    zoteroLocalDataDir,
+    openAlexApiKey,
+    zoteroApiKey,
+    zoteroUserId,
+    libraryLoading,
+    onNativeLibrarySettingsChange,
+    onSelectLibraryStorageDir,
+    onSelectTranslatedPdfStorageDir,
+    onZoteroLocalDataDirChange,
+    onOpenAlexApiKeyChange,
+    onZoteroApiKeyChange,
+    onZoteroUserIdChange,
+    onDetectLocalZotero,
+    onSelectLocalZoteroDir,
+    onReloadLocalZotero,
+    onImportLocalZotero,
+    onEnrichAllLibraryMetadata,
+  },
+  modelSettings: {
+    mineruApiToken,
+    embeddingApiKey,
+    qaModelPresets,
+    onMineruApiTokenChange,
+    onEmbeddingApiKeyChange,
+    onListLlmModels,
+    onTestLlmConnection,
+    onQaModelPresetAdd,
+    onQaModelPresetRemove,
+    onQaModelPresetChange,
+  },
+  translationState: {
+    translationApiKey,
+    retainPdfCredentials,
+    onRetainPdfCredentialChange,
+    translating = false,
+    translatedCount = 0,
+    onTranslate,
+    onCancelTranslate,
+    onClearTranslations,
+  },
+  batchActions: {
+    onBatchMineruParse,
+    onBatchGenerateSummaries,
+    onToggleBatchMineruPause,
+    onCancelBatchMineru,
+    onToggleBatchSummaryPause,
+    onCancelBatchSummary,
+    batchMineruRunning = false,
+    batchSummaryRunning = false,
+    batchMineruPaused = false,
+    batchSummaryPaused = false,
+    batchMineruProgress,
+    batchSummaryProgress,
+  },
+  ragState: {
+    ragIndexAvailable = false,
+    ragIndexOverview,
+    ragIndexPaused = false,
+    ragIndexProgress,
+    ragIndexRunning = false,
+    ragCheckingParseUpdated = false,
+    ragStorageStats,
+    ragCompacting = false,
+    onBatchRagIndex,
+    onCheckParseUpdatedRagIndexes,
+    onToggleRagIndexPause,
+    onCancelRagIndex,
+    onCompactRagStorage,
+  },
 }: ReaderPreferencesContentProps) {
+  const themeMode = useThemeStore((state) => state.mode);
+  const setThemeMode = useThemeStore((state) => state.setMode);
   const languageOptions = buildLanguageOptions(settings.uiLanguage);
   const mineruLanguageOptions = buildMineruLanguageOptions(settings.uiLanguage);
   const summaryLanguageOptions = buildSummaryLanguageOptions(settings.uiLanguage);
@@ -542,16 +558,54 @@ export function ReaderPreferencesContent({
   const [embeddingTestState, setEmbeddingTestState] = useState<{
     status: 'idle' | 'testing' | 'ok' | 'fail';
     message: string;
-  }>({ status: 'idle', message: '' });
+    detectedDimensions: number | null;
+  }>({ status: 'idle', message: '', detectedDimensions: null });
   const [msTranslateTestState, setMsTranslateTestState] = useState<{
     status: 'idle' | 'testing' | 'ok' | 'fail';
     message: string;
   }>({ status: 'idle', message: '' });
   const [showMineruTokens, setShowMineruTokens] = useState(false);
   const [mineruCachePruneBusy, setMineruCachePruneBusy] = useState(false);
+  const [defaultMineruCacheDir, setDefaultMineruCacheDir] = useState('');
+
+  useEffect(() => {
+    if (activeSection !== 'mineru' || settings.mineruCacheDir.trim()) {
+      return undefined;
+    }
+    let cancelled = false;
+    void resolveEffectiveMineruCacheDir('').then((resolved) => {
+      if (!cancelled && resolved) {
+        setDefaultMineruCacheDir(resolved);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSection, settings.mineruCacheDir]);
+
+  const customMineruCacheDir = settings.mineruCacheDir.trim();
+  const resolvedDefaultMineruCacheDir =
+    authorizationStatus?.mineruCacheDir?.path?.trim() || defaultMineruCacheDir.trim();
+  const effectiveMineruCacheDir = customMineruCacheDir || resolvedDefaultMineruCacheDir;
+  const effectiveMineruCacheAvailable = customMineruCacheDir
+    ? (authorizationStatus?.mineruCacheDir?.path?.trim() === customMineruCacheDir
+        ? authorizationStatus.mineruCacheDir.exists
+        : true)
+    : authorizationStatus?.mineruCacheDir
+      ? Boolean(authorizationStatus.mineruCacheDir.path?.trim() && authorizationStatus.mineruCacheDir.exists)
+      : Boolean(defaultMineruCacheDir.trim());
   const [customSkillsImportText, setCustomSkillsImportText] = useState('');
   const [customSkillsImportError, setCustomSkillsImportError] = useState('');
-  const [customSkillsDrafts, setCustomSkillsDrafts] = useState<QaResearchSkill[]>(settings.qaCustomResearchSkills ?? []);
+  const [customSkillsDraftEntries, setCustomSkillsDraftEntries] = useState<CustomResearchSkillDraftEntry[]>(() =>
+    createCustomSkillDraftEntries(settings.qaCustomResearchSkills ?? []),
+  );
+  const customSkillsDirtyRef = useRef(false);
+  const lastSyncedCustomSkillsJsonRef = useRef(JSON.stringify(settings.qaCustomResearchSkills ?? []));
+  const lastCommittedCustomSkillsJsonRef = useRef<string | null>(null);
+  const customSkillsDrafts = useMemo(
+    () => customSkillsDraftEntries.map((entry) => entry.skill),
+    [customSkillsDraftEntries],
+  );
   const mineruTokens = parseMineruTokens(mineruApiToken);
   const mineruNeedsToken = mineruApiRequiresToken(settings.mineruApiBaseUrl);
 
@@ -588,24 +642,51 @@ export function ReaderPreferencesContent({
     }
   }, [l]);
   useEffect(() => {
-    setCustomSkillsDrafts(settings.qaCustomResearchSkills ?? []);
+    const incoming = settings.qaCustomResearchSkills ?? [];
+    const incomingJson = JSON.stringify(incoming);
+    if (customSkillsDirtyRef.current) {
+      return;
+    }
+    if (incomingJson === lastCommittedCustomSkillsJsonRef.current) {
+      lastCommittedCustomSkillsJsonRef.current = null;
+      lastSyncedCustomSkillsJsonRef.current = incomingJson;
+      return;
+    }
+    if (incomingJson === lastSyncedCustomSkillsJsonRef.current) {
+      return;
+    }
+    lastCommittedCustomSkillsJsonRef.current = null;
+    lastSyncedCustomSkillsJsonRef.current = incomingJson;
+    setCustomSkillsDraftEntries((current) => createCustomSkillDraftEntries(incoming, current));
   }, [settings.qaCustomResearchSkills]);
   const customSkillsValidation = useMemo(
     () => validateCustomResearchSkillsList(customSkillsDrafts, settings.qaQuickTemplates ?? []),
     [customSkillsDrafts, settings.qaQuickTemplates],
   );
-  const updateCustomSkills = (next: QaResearchSkill[]) => {
-    setCustomSkillsDrafts(next);
-    const result = validateCustomResearchSkillsList(next, settings.qaQuickTemplates ?? []);
+  const updateCustomSkills = (nextEntries: CustomResearchSkillDraftEntry[]) => {
+    setCustomSkillsDraftEntries(nextEntries);
+    const nextSkills = nextEntries.map((entry) => entry.skill);
+    const result = validateCustomResearchSkillsList(nextSkills, settings.qaQuickTemplates ?? []);
     if (result.ok) {
+      customSkillsDirtyRef.current = false;
+      lastCommittedCustomSkillsJsonRef.current = JSON.stringify(result.skills);
       setCustomSkillsImportError('');
       onSettingChange('qaCustomResearchSkills', result.skills as ReaderSettings['qaCustomResearchSkills']);
+    } else {
+      customSkillsDirtyRef.current = true;
     }
+  };
+  const updateCustomSkillEntry = (clientKey: string, patch: Partial<QaResearchSkill>) => {
+    updateCustomSkills(
+      customSkillsDraftEntries.map((entry) =>
+        entry.clientKey === clientKey ? { ...entry, skill: { ...entry.skill, ...patch } } : entry,
+      ),
+    );
   };
   const addCustomSkill = () => {
     const next: QaResearchSkill = {
       id: `custom-${Date.now()}`,
-      command: `/research-${(customSkillsDrafts.length + 1).toString(36)}`,
+      command: `/research-${(customSkillsDraftEntries.length + 1).toString(36)}`,
       label: l('新科研模式', 'New research mode'),
       labelEn: 'New research mode',
       summary: '',
@@ -618,7 +699,11 @@ export function ReaderPreferencesContent({
       promptDelta: '',
       custom: true,
     };
-    setCustomSkillsDrafts((current) => [...current, next]);
+    customSkillsDirtyRef.current = true;
+    setCustomSkillsDraftEntries((current) => [
+      ...current,
+      { clientKey: createCustomSkillClientKey(), skill: next },
+    ]);
   };
   const importCustomSkills = (text: string) => {
     const result = parseCustomResearchSkillsImport(text, settings.qaQuickTemplates ?? []);
@@ -626,10 +711,13 @@ export function ReaderPreferencesContent({
       setCustomSkillsImportError(result.errors.join('；'));
       return;
     }
+    const importedSkills = result.skills as QaResearchSkill[];
+    customSkillsDirtyRef.current = false;
+    lastCommittedCustomSkillsJsonRef.current = JSON.stringify(importedSkills);
     setCustomSkillsImportError('');
     setCustomSkillsImportText('');
-    setCustomSkillsDrafts(result.skills as QaResearchSkill[]);
-    onSettingChange('qaCustomResearchSkills', result.skills as ReaderSettings['qaCustomResearchSkills']);
+    setCustomSkillsDraftEntries(createCustomSkillDraftEntries(importedSkills));
+    onSettingChange('qaCustomResearchSkills', importedSkills as ReaderSettings['qaCustomResearchSkills']);
   };
   const exportCustomSkills = (format: 'json' | 'yaml') => {
     try {
@@ -652,6 +740,7 @@ export function ReaderPreferencesContent({
     setEmbeddingTestState({
       status: 'testing',
       message: l('正在测试 Embedding 接口连接…', 'Testing the embedding endpoint...'),
+      detectedDimensions: null,
     });
 
     try {
@@ -663,6 +752,11 @@ export function ReaderPreferencesContent({
         timeoutSeconds: settings.embeddingRequestTimeoutSeconds,
       });
 
+      const detectedDimensions =
+        result.ok && typeof result.dimensions === 'number' && Number.isFinite(result.dimensions)
+          ? result.dimensions
+          : null;
+
       setEmbeddingTestState({
         status: result.ok ? 'ok' : 'fail',
         message: result.ok
@@ -671,6 +765,7 @@ export function ReaderPreferencesContent({
             `Connected: ${result.model} returned a ${result.dimensions}-dim vector in ${result.latencyMs}ms.`,
           )
           : l('接口已响应，但未返回有效向量。', 'The endpoint responded without a valid vector.'),
+        detectedDimensions,
       });
     } catch (testError) {
       const rawMessage = testError instanceof Error ? testError.message : String(testError);
@@ -684,13 +779,16 @@ export function ReaderPreferencesContent({
             `Failed: ${rawMessage}. This provider has no /v1/embeddings endpoint — switch to a service that offers embeddings (e.g. OpenAI text-embedding-3-small or bge-m3) instead of a chat model endpoint.`,
           )
           : l(`连接失败：${rawMessage}`, `Failed: ${rawMessage}`),
+        detectedDimensions: null,
       });
     }
   };
 
   const handlePruneMineruCache = async () => {
-    const rootDir = settings.mineruCacheDir.trim();
-    if (!rootDir || mineruCachePruneBusy) return;
+    if (mineruCachePruneBusy) return;
+    const rootDir =
+      effectiveMineruCacheDir || (await resolveEffectiveMineruCacheDir(settings.mineruCacheDir));
+    if (!rootDir) return;
     setMineruCachePruneBusy(true);
     try {
       const preview = await pruneMineruCacheOrphans(rootDir, true);
@@ -760,6 +858,34 @@ export function ReaderPreferencesContent({
                 <option value="zh-CN">简体中文</option>
                 <option value="en-US">English</option>
               </SettingsSelect>
+            </SettingsRow>
+          </SettingsGroup>
+
+          <SettingsGroup
+            title={l('主题', 'Theme')}
+            description={l(
+              '选择浅色、深色或跟随操作系统的外观。',
+              'Choose a light, dark, or operating-system-synced appearance.',
+            )}
+          >
+            <SettingsRow
+              label={l('界面主题', 'Interface theme')}
+              description={l(
+                '跟随系统时会根据操作系统的浅色或深色设置自动切换。',
+                'Follow System switches automatically with your operating system preference.',
+              )}
+            >
+              <SettingsOptionGroup
+                ariaLabel={l('界面主题', 'Interface theme')}
+                columns={2}
+                value={themeMode}
+                onChange={setThemeMode}
+                options={[
+                  { value: 'light', label: l('浅色', 'Light') },
+                  { value: 'dark', label: l('深色', 'Dark') },
+                  { value: 'system', label: l('跟随系统', 'Follow System') },
+                ]}
+              />
             </SettingsRow>
           </SettingsGroup>
 
@@ -1036,20 +1162,6 @@ export function ReaderPreferencesContent({
             />
             <ToggleRow
               embedded
-              title={l('按分类创建文件夹', 'Create category folders')}
-              description={l('导入时按目标分类组织子文件夹。', 'Organize imported files into category folders.')}
-              checked={activeLibrarySettings.createCategoryFolders}
-              onChange={(checked) => updateLibrarySetting('createCategoryFolders', checked)}
-            />
-            <ToggleRow
-              embedded
-              title={l('监听文件夹', 'Folder watch')}
-              description={l('监听新 PDF 并送入导入队列。', 'Watch for new PDFs and send them to the import queue.')}
-              checked={activeLibrarySettings.folderWatchEnabled}
-              onChange={(checked) => updateLibrarySetting('folderWatchEnabled', checked)}
-            />
-            <ToggleRow
-              embedded
               title={l('文库显示阅读热力', 'Show Reading Heat in Library')}
               description={l(
                 '在“我的文库”条目右侧显示 PDF 阅读停留分布。',
@@ -1063,8 +1175,8 @@ export function ReaderPreferencesContent({
           <SettingsGroup
             title={l('元数据源（OpenAlex）', 'Metadata Source (OpenAlex)')}
             description={l(
-              '导入和批量解析会优先查询 OpenAlex，再使用 Crossref 兜底。API Key 可选；mailto 有助于进入 OpenAlex polite pool。',
-              'Import and batch parsing query OpenAlex first, with Crossref fallback. API key is optional; mailto helps OpenAlex place requests in the polite pool.',
+              '导入和批量解析会优先查询 OpenAlex，再使用 Crossref 兜底。API Key 可选，加密保存于应用密钥区；mailto 有助于进入 OpenAlex polite pool。',
+              'Import and batch parsing query OpenAlex first, with Crossref fallback. API key is optional and stored in encrypted app secrets; mailto helps OpenAlex place requests in the polite pool.',
             )}
           >
             <ToggleRow
@@ -1079,22 +1191,25 @@ export function ReaderPreferencesContent({
             />
             <SettingsRow>
               <div className="grid gap-3 md:grid-cols-2">
-                <label className="block space-y-1.5">
+                <label htmlFor="pq-pref-openalex-api-key" className="block space-y-1.5">
                   <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                     {l('OpenAlex API Key（可选）', 'OpenAlex API Key (optional)')}
                   </span>
                   <SettingsInput
-                    value={activeLibrarySettings.openAlexApiKey}
-                    onChange={(event) => updateLibrarySetting('openAlexApiKey', event.target.value)}
+                    id="pq-pref-openalex-api-key"
+                    value={openAlexApiKey ?? ''}
+                    onChange={(event) => onOpenAlexApiKeyChange?.(event.target.value)}
                     type="password"
+                    autoComplete="off"
                     placeholder={l('Premium key，可留空', 'Premium key, can be empty')}
                   />
                 </label>
-                <label className="block space-y-1.5">
+                <label htmlFor="pq-pref-openalex-mailto" className="block space-y-1.5">
                   <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                     {l('OpenAlex mailto（推荐）', 'OpenAlex mailto (recommended)')}
                   </span>
                   <SettingsInput
+                    id="pq-pref-openalex-mailto"
                     value={activeLibrarySettings.openAlexMailto}
                     onChange={(event) => updateLibrarySetting('openAlexMailto', event.target.value)}
                     placeholder="name@example.com"
@@ -1367,42 +1482,6 @@ export function ReaderPreferencesContent({
       {activeSection === 'mineru' ? (
         <>
           <SettingsGroup
-            title={l('RetainPDF 凭证覆盖', 'RetainPDF credential overrides')}
-            description={l(
-              '仅旧版 RetainPDF 加密凭证无法复用时填写；可留空或清空。凭证随 PaperQuay 密钥加密保存。',
-              'Optional: fill in only when encrypted credentials in older RetainPDF cannot be reused. Stored with PaperQuay encrypted secrets.',
-            )}
-          >
-            {([
-              ['retainPdfPaddleToken', 'PaddleOCR Token', ''],
-              ['retainPdfMineruToken', 'MinerU Token', parseMineruTokens(mineruApiToken)[0] ?? ''],
-              ['retainPdfTranslationApiKey', l('翻译 API Key', 'Translation API Key'), translationApiKey],
-            ] as const).map(([key, label, existing]) => (
-              <SettingsRow key={key} htmlFor={`pq-pref-${key}`} label={label}>
-                <div className="flex items-center gap-2">
-                  <SettingsInput
-                    id={`pq-pref-${key}`}
-                    type="password"
-                    autoComplete="off"
-                    value={retainPdfCredentials?.[key] ?? ''}
-                    onChange={(event) => onRetainPdfCredentialChange?.(key, event.target.value)}
-                    placeholder={l('可选覆盖凭证', 'Optional credential override')}
-                    className="min-w-0 flex-1"
-                  />
-                  {key !== 'retainPdfPaddleToken' ? (
-                    <Button size="sm" variant="secondary" disabled={!existing} onClick={() => onRetainPdfCredentialChange?.(key, existing)}>
-                      {l('复用现有', 'Reuse existing')}
-                    </Button>
-                  ) : null}
-                  <Button size="sm" variant="secondary" onClick={() => onRetainPdfCredentialChange?.(key, '')}>
-                    {l('清空', 'Clear')}
-                  </Button>
-                </div>
-              </SettingsRow>
-            ))}
-          </SettingsGroup>
-
-          <SettingsGroup
             title={l('接口凭证与服务地址', 'API Credentials & Endpoint')}
             description={l(
               '配置 MinerU API Token 与接口地址；支持多 Key 轮换调度和本地兼容部署。',
@@ -1591,21 +1670,35 @@ export function ReaderPreferencesContent({
                 id="pq-pref-mineru-cache-dir"
                 value={settings.mineruCacheDir}
                 onChange={(event) => onSettingChange('mineruCacheDir', event.target.value)}
-                placeholder={l(
-                  '选择一个本地目录保存 MinerU 结果',
-                  'Choose a local directory to store MinerU outputs',
-                )}
+                placeholder={
+                  resolvedDefaultMineruCacheDir
+                    ? l(
+                        `留空使用默认目录：${resolvedDefaultMineruCacheDir}`,
+                        `Leave empty to use default: ${resolvedDefaultMineruCacheDir}`,
+                      )
+                    : l(
+                        '留空使用默认 .mineru-cache 目录，或选择自定义目录',
+                        'Leave empty to use default .mineru-cache, or choose a custom directory',
+                      )
+                }
               />
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={!settings.mineruCacheDir.trim() || mineruCachePruneBusy}
+                  disabled={!effectiveMineruCacheAvailable || mineruCachePruneBusy}
                   onClick={() => void handlePruneMineruCache()}
-                  title={l(
-                    '先预览再确认；只删除同一文献目录中较旧的重复 UUID 历史文件。',
-                    'Preview first, then confirm. Only older duplicate UUID artifacts in the same paper folder are removed.',
-                  )}
+                  title={
+                    effectiveMineruCacheAvailable
+                      ? l(
+                          `先预览再确认；扫描目标目录：${effectiveMineruCacheDir}`,
+                          `Preview first, then confirm. Target cache directory: ${effectiveMineruCacheDir}`,
+                        )
+                      : l(
+                          '尚未检测到已存在的 MinerU 缓存目录。',
+                          'No existing MinerU cache directory detected yet.',
+                        )
+                  }
                 >
                   {mineruCachePruneBusy
                     ? <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
@@ -1733,6 +1826,48 @@ export function ReaderPreferencesContent({
               />
             </SettingsRow>
           </SettingsGroup>
+
+          <details className="rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]">
+            <summary className="cursor-pointer px-4 py-3 text-[13px] font-medium text-[var(--pq-text)]">
+              {l('旧版兼容：RetainPDF 凭证覆盖', 'Legacy compatibility: RetainPDF credential overrides')}
+            </summary>
+            <SettingsGroup
+              title={l('RetainPDF 凭证覆盖', 'RetainPDF credential overrides')}
+              description={l(
+                '仅旧版 RetainPDF 加密凭证无法复用时填写。凭证随 PaperQuay 密钥加密保存。',
+                'Use only when encrypted credentials from an older RetainPDF version cannot be reused. Stored with PaperQuay encrypted secrets.',
+              )}
+            >
+              {([
+                ['retainPdfPaddleToken', 'PaddleOCR Token', ''],
+                ['retainPdfMineruToken', 'MinerU Token', parseMineruTokens(mineruApiToken)[0] ?? ''],
+                ['retainPdfTranslationApiKey', l('翻译 API Key', 'Translation API Key'), translationApiKey],
+              ] as const).map(([key, label, existing]) => (
+                <SettingsRow key={key} htmlFor={`pq-pref-${key}`} label={label}>
+                  <div className="flex items-center gap-2">
+                    <SettingsInput
+                      id={`pq-pref-${key}`}
+                      type="password"
+                      autoComplete="off"
+                      aria-label={label}
+                      value={retainPdfCredentials?.[key] ?? ''}
+                      onChange={(event) => onRetainPdfCredentialChange?.(key, event.target.value)}
+                      placeholder={l('可选覆盖凭证', 'Optional credential override')}
+                      className="min-w-0 flex-1"
+                    />
+                    {key !== 'retainPdfPaddleToken' ? (
+                      <Button size="sm" variant="secondary" disabled={!existing} onClick={() => onRetainPdfCredentialChange?.(key, existing)}>
+                        {l('复用现有', 'Reuse existing')}
+                      </Button>
+                    ) : null}
+                    <Button size="sm" variant="secondary" onClick={() => onRetainPdfCredentialChange?.(key, '')}>
+                      {l('清空', 'Clear')}
+                    </Button>
+                  </div>
+                </SettingsRow>
+              ))}
+            </SettingsGroup>
+          </details>
         </>
       ) : null}
 
@@ -1748,6 +1883,12 @@ export function ReaderPreferencesContent({
         onQaModelPresetAdd={onQaModelPresetAdd}
         onQaModelPresetRemove={onQaModelPresetRemove}
         onQaModelPresetChange={onQaModelPresetChange}
+      />
+
+      <AuthorizedFoldersSection active={activeSection === 'storage'} l={l} />
+      <StorageGovernanceSection
+        active={activeSection === 'storage'}
+        l={l}
       />
 
       <BackupTransferSection
@@ -1919,6 +2060,21 @@ export function ReaderPreferencesContent({
               </div>
             ) : null}
           </div>
+
+          {embeddingTestState.status === 'ok'
+            && embeddingTestState.detectedDimensions !== null
+            && embeddingTestState.detectedDimensions >= 2048 ? (
+            <div
+              role="status"
+              data-testid="pq-embedding-dimension-recommendation"
+              className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-info)_28%,transparent)] bg-[var(--pq-info-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-info)]"
+            >
+              {l(
+                `维度优化建议：检测到当前模型返回 ${embeddingTestState.detectedDimensions} 维向量。若服务支持 dimensions 参数，为新建索引手动填写 1024 或 2048 维可显著减少磁盘与内存占用；当前配置未被自动修改。`,
+                `Dimension recommendation: detected ${embeddingTestState.detectedDimensions}-dimensional vectors. For new indexing, consider setting Dimensions above to 1024 or 2048 (if supported by your provider) to significantly reduce disk and memory usage. Your current setting has not been changed automatically.`,
+              )}
+            </div>
+          ) : null}
         </SettingsField>
       ) : null}
 
@@ -2030,6 +2186,23 @@ export function ReaderPreferencesContent({
                     {msTranslateTestState.message}
                   </div>
                 ) : null}
+              </div>
+            </SettingsRow>
+            <SettingsRow
+              label={l('翻译缓存', 'Translation cache')}
+              description={l(
+                '当前文档会话中已缓存的翻译块数量。',
+                'Number of translated blocks cached in the current document session.',
+              )}
+            >
+              <div
+                className="flex items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs text-[var(--pq-text-muted)]"
+                data-testid="translation-cache-count"
+              >
+                <span>{l('已缓存', 'Cached')}</span>
+                <span className="font-mono font-medium text-[var(--pq-text)]">
+                  {l(`${translatedCount ?? 0} 块`, `${translatedCount ?? 0} blocks`)}
+                </span>
               </div>
             </SettingsRow>
           </SettingsGroup>
@@ -2484,24 +2657,26 @@ export function ReaderPreferencesContent({
               description={l('范围 2–6，默认 4。', 'Range 2–6; default 4.')}
               controlClassName="sm:w-40"
             >
-              <input
-                id="pq-pref-qa-max-rounds"
-                type="range"
-                min={2}
-                max={6}
-                step={1}
-                value={settings.qaMaxRounds}
-                onChange={(event) => onSettingChange('qaMaxRounds', Number(event.target.value))}
-                className="w-full accent-[var(--pq-accent)]"
-              />
-              <span className="w-6 text-right text-sm font-medium text-[var(--pq-text)]">{settings.qaMaxRounds}</span>
+              <div className="flex items-center gap-2.5">
+                <input
+                  id="pq-pref-qa-max-rounds"
+                  type="range"
+                  min={2}
+                  max={6}
+                  step={1}
+                  value={settings.qaMaxRounds}
+                  onChange={(event) => onSettingChange('qaMaxRounds', Number(event.target.value))}
+                  className="min-w-0 flex-1 accent-[var(--pq-accent)]"
+                />
+                <span className="w-6 shrink-0 text-right text-sm font-medium tabular-nums text-[var(--pq-text)]">{settings.qaMaxRounds}</span>
+              </div>
             </SettingsRow>
 
             <SettingsRow
               label={l('检索来源模式', 'Retrieval Source Mode')}
               description={l(
-                '决定本地 RAG 建立与检索向量片段时优先使用的文档内容源。',
-                'Choose which document text source local RAG prefers when indexing and retrieving chunks.',
+                '决定本地 RAG 建立与检索向量片段时优先使用的文档内容源；推荐使用智能优先以避免双份存储膨胀。',
+                'Choose which document text source local RAG prefers when indexing and retrieving chunks; Smart Single Source is recommended to avoid duplicate index bloat.',
               )}
             >
               <SettingsOptionGroup
@@ -2765,20 +2940,45 @@ export function ReaderPreferencesContent({
             )}
           >
             <div className="space-y-2.5">
-              {customSkillsDrafts.map((skill, index) => (
-                <div key={`${skill.id}-${index}`} className="space-y-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3">
+              {customSkillsDraftEntries.map(({ clientKey, skill }, index) => (
+                <div key={clientKey} className="space-y-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3">
                   <div className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
-                    <SettingsInput value={skill.id} placeholder="id" onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, id: event.target.value } : item))} />
-                    <SettingsInput value={skill.command} placeholder="/command" className="font-mono" onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, command: event.target.value } : item))} />
-                    <SettingsInput value={skill.label} placeholder={l('名称', 'Label')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, label: event.target.value } : item))} />
+                    <SettingsInput
+                      aria-label={l(`自定义科研模式 ${index + 1} ID`, `Custom research mode ${index + 1} ID`)}
+                      value={skill.id}
+                      placeholder="id"
+                      onChange={(event) => updateCustomSkillEntry(clientKey, { id: event.target.value })}
+                    />
+                    <SettingsInput
+                      aria-label={l(`自定义科研模式 ${index + 1} 命令`, `Custom research mode ${index + 1} command`)}
+                      value={skill.command}
+                      placeholder="/command"
+                      className="font-mono"
+                      onChange={(event) => updateCustomSkillEntry(clientKey, { command: event.target.value })}
+                    />
+                    <SettingsInput
+                      aria-label={l(`自定义科研模式 ${index + 1} 名称`, `Custom research mode ${index + 1} label`)}
+                      value={skill.label}
+                      placeholder={l('名称', 'Label')}
+                      onChange={(event) => updateCustomSkillEntry(clientKey, { label: event.target.value })}
+                    />
                     <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => {
-                      const next = customSkillsDrafts.filter((_, i) => i !== index);
-                      setCustomSkillsDrafts(next);
-                      onSettingChange('qaCustomResearchSkills', next);
+                      updateCustomSkills(customSkillsDraftEntries.filter((entry) => entry.clientKey !== clientKey));
                     }}>{l('删除', 'Delete')}</button>
                   </div>
-                  <SettingsInput value={skill.summary ?? ''} placeholder={l('一句话用途说明（最多 160 字符）', 'One-line summary (max 160 chars)')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, summary: event.target.value } : item))} />
-                  <SettingsTextarea rows={3} value={skill.promptDelta} placeholder={l('声明式方法论提示词（最多 450 tokens）', 'Declarative method prompt (max 450 tokens)')} onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, promptDelta: event.target.value } : item))} />
+                  <SettingsInput
+                    aria-label={l(`自定义科研模式 ${index + 1} 简介`, `Custom research mode ${index + 1} summary`)}
+                    value={skill.summary ?? ''}
+                    placeholder={l('一句话用途说明（最多 160 字符）', 'One-line summary (max 160 chars)')}
+                    onChange={(event) => updateCustomSkillEntry(clientKey, { summary: event.target.value })}
+                  />
+                  <SettingsTextarea
+                    aria-label={l(`自定义科研模式 ${index + 1} 提示词`, `Custom research mode ${index + 1} prompt`)}
+                    rows={3}
+                    value={skill.promptDelta}
+                    placeholder={l('声明式方法论提示词（最多 450 tokens）', 'Declarative method prompt (max 450 tokens)')}
+                    onChange={(event) => updateCustomSkillEntry(clientKey, { promptDelta: event.target.value })}
+                  />
                   <details className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
                     <summary className="cursor-pointer text-xs font-medium text-[var(--pq-text-muted)]">
                       {l('交互与引导设置（可选）', 'Interaction & prompt guidance (optional)')}
@@ -2787,21 +2987,23 @@ export function ReaderPreferencesContent({
                       <SettingsSelect
                         aria-label={l('输入策略', 'Input policy')}
                         value={skill.inputPolicy ?? 'optional'}
-                        onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, inputPolicy: event.target.value === 'required' ? 'required' : 'optional' } : item))}
+                        onChange={(event) => updateCustomSkillEntry(clientKey, { inputPolicy: event.target.value === 'required' ? 'required' : 'optional' })}
                       >
                         <option value="optional">{l('可直接运行（输入可选）', 'Ready to run (input optional)')}</option>
                         <option value="required">{l('需用户输入素材', 'User input required')}</option>
                       </SettingsSelect>
                       <SettingsInput
+                        aria-label={l('输入框占位提示语', 'Input placeholder hint')}
                         value={skill.inputPlaceholder ?? ''}
                         placeholder={l('输入框占位提示语（最多 240 字符）', 'Input placeholder hint (max 240 chars)')}
-                        onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, inputPlaceholder: event.target.value } : item))}
+                        onChange={(event) => updateCustomSkillEntry(clientKey, { inputPlaceholder: event.target.value })}
                       />
                       <SettingsTextarea
+                        aria-label={l('空输入默认任务句', 'Default prompt when input is empty')}
                         rows={2}
                         value={skill.defaultPrompt ?? ''}
                         placeholder={l('留空直接运行时的默认任务句（最多 300 字符）', 'Default prompt when running with empty input (max 300 chars)')}
-                        onChange={(event) => updateCustomSkills(customSkillsDrafts.map((item, i) => i === index ? { ...item, defaultPrompt: event.target.value } : item))}
+                        onChange={(event) => updateCustomSkillEntry(clientKey, { defaultPrompt: event.target.value })}
                       />
                     </div>
                   </details>
@@ -2813,7 +3015,13 @@ export function ReaderPreferencesContent({
                 </div>
               ) : null}
               {customSkillsImportError ? <div role="alert" className="text-xs text-[var(--pq-danger)]">{customSkillsImportError}</div> : null}
-              <SettingsTextarea rows={3} value={customSkillsImportText} onChange={(event) => setCustomSkillsImportText(event.target.value)} placeholder={l('粘贴 JSON 或 YAML 后导入', 'Paste JSON or YAML to import')} />
+              <SettingsTextarea
+                aria-label={l('导入自定义科研模式（JSON 或 YAML）', 'Import custom research modes (JSON or YAML)')}
+                rows={3}
+                value={customSkillsImportText}
+                onChange={(event) => setCustomSkillsImportText(event.target.value)}
+                placeholder={l('粘贴 JSON 或 YAML 后导入', 'Paste JSON or YAML to import')}
+              />
               <div className="flex flex-wrap gap-2">
                 <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => importCustomSkills(customSkillsImportText)} disabled={!customSkillsImportText.trim()}>{l('导入文本', 'Import text')}</button>
                 <label className="pq-button cursor-pointer px-3 py-1.5 text-xs">
@@ -2828,7 +3036,13 @@ export function ReaderPreferencesContent({
                 <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={addCustomSkill}>{l('新增', 'Add')}</button>
                 <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => exportCustomSkills('json')} disabled={!customSkillsValidation.ok}>{l('导出 JSON', 'Export JSON')}</button>
                 <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => exportCustomSkills('yaml')} disabled={!customSkillsValidation.ok}>{l('导出 YAML', 'Export YAML')}</button>
-                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => { setCustomSkillsDrafts([]); onSettingChange('qaCustomResearchSkills', []); }}>{l('重置默认', 'Reset')}</button>
+                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => {
+                  customSkillsDirtyRef.current = false;
+                  lastCommittedCustomSkillsJsonRef.current = JSON.stringify([]);
+                  setCustomSkillsImportError('');
+                  setCustomSkillsDraftEntries([]);
+                  onSettingChange('qaCustomResearchSkills', []);
+                }}>{l('重置默认', 'Reset')}</button>
               </div>
             </div>
           </SettingsField>
@@ -2848,6 +3062,7 @@ export function ReaderPreferencesContent({
                 >
                   <div className="grid gap-2 sm:grid-cols-[140px_1fr_auto]">
                     <SettingsInput
+                      aria-label={l(`快捷模板 ${idx + 1} 指令`, `Quick template ${idx + 1} command`)}
                       value={tpl.command}
                       onChange={(event) => {
                         const raw = event.target.value.trim();
@@ -2861,6 +3076,7 @@ export function ReaderPreferencesContent({
                       className="font-mono"
                     />
                     <SettingsInput
+                      aria-label={l(`快捷模板 ${idx + 1} 名称`, `Quick template ${idx + 1} label`)}
                       value={tpl.label}
                       onChange={(event) => {
                         const next = settings.qaQuickTemplates.map((item, i) =>
@@ -2882,6 +3098,7 @@ export function ReaderPreferencesContent({
                     </button>
                   </div>
                   <SettingsTextarea
+                    aria-label={l(`快捷模板 ${idx + 1} 提示词`, `Quick template ${idx + 1} prompt`)}
                     rows={2}
                     value={tpl.prompt}
                     onChange={(event) => {

@@ -988,16 +988,15 @@ test('已移除译版附件时 attached 记录回到可重新开始', () => {
 });
 
 
-test('详情面板以 key 重挂载并传入译版附件 id，刷新依赖 TaskCenter 事件', () => {
+test('详情面板以 key 重挂载并传入译版附件 id、有效译版集合与 onChanged 刷新回调', () => {
   const details = readFileSync(
     path.resolve('src/features/literature/components/LiteraturePaperDetails.tsx'),
     'utf8',
   );
   assert.match(details, /<RetainPdfTranslationPanel[\s\S]*?key=\{paper\.id\}/);
   assert.match(details, /translatedAttachmentId=\{translatedPdf\?\.attachment\.id \?\? null\}/);
-  // 不传 onChanged：附加事件已由 TaskCenter 的 native-paper-updated 统一刷新，
-  // 再传 onChanged 会让一次附加触发两次文库刷新。
-  assert.equal(/onChanged=\{onLibraryChanged\}/.test(details), false);
+  assert.match(details, /translatedAttachmentIds=\{activeTranslatedAttachmentIds\}/);
+  assert.match(details, /onChanged=\{onRetainPdfChanged\}/);
 
   const service = readFileSync(path.resolve('src/services/retainPdf.ts'), 'utf8');
   assert.match(service, /emitNativePaperUpdated\(payload\.paper\)/);

@@ -6,7 +6,7 @@
  * use the same FTS5, KNN, RRF, LIKE fallback, and neighbor-snippet semantics.
  */
 
-const { paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
+const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const {
   computeQueryTermCoverage,
   extractFormulaNumbers,
@@ -133,6 +133,37 @@ function getVectorTableDistanceMetric(db, dimension) {
   } catch {
     return 'l2';
   }
+}
+
+function getVectorTableQuantization(db, dimension) {
+  try {
+    const row = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(`rag_vec_${dimension}`);
+    const sql = typeof row?.sql === 'string' ? row.sql.toLowerCase() : '';
+    return /\bint8\s*\[\s*\d+\s*\]/.test(sql) ? 'int8' : 'float32';
+  } catch {
+    return 'float32';
+  }
+}
+
+function quantizeFloat32ToInt8(vector) {
+  const length = vector.length;
+  const output = new Int8Array(length);
+  let maxAbs = 0;
+  for (let index = 0; index < length; index += 1) {
+    const abs = Math.abs(Number(vector[index]) || 0);
+    if (abs > maxAbs) maxAbs = abs;
+  }
+  if (!(maxAbs > 0)) {
+    return output;
+  }
+  const scale = 127 / maxAbs;
+  for (let index = 0; index < length; index += 1) {
+    const scaled = Math.round((Number(vector[index]) || 0) * scale);
+    output[index] = scaled > 127 ? 127 : scaled < -127 ? -127 : scaled;
+  }
+  return output;
 }
 
 function canonicalRow(row) {
@@ -279,13 +310,18 @@ function searchFtsChunks(db, {
   params.push(safeLimit);
 
   try {
+    const chunkColumns = getTableColumns(db, 'rag_chunks');
+    const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
+    const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
     const rows = db.prepare(`
       SELECT
         c.document_key AS documentKey,
         c.chunk_id AS chunkId,
         c.source_type AS sourceType,
+        ${selectChunkIndex}
         c.page_index AS pageIndex,
         c.block_id AS blockId,
+        ${selectSectionPath}
         c.text,
         bm25(rag_chunks_fts) AS rank
       FROM rag_chunks_fts
@@ -302,8 +338,10 @@ function searchFtsChunks(db, {
         documentKey: row.documentKey,
         chunkId: row.chunkId,
         sourceType: row.sourceType,
+        ...(row.chunkIndex !== undefined ? { chunkIndex: row.chunkIndex } : {}),
         pageIndex: row.pageIndex ?? null,
         blockId: row.blockId ?? null,
+        ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
         text: row.text,
         score: Number(row.rank) || 0,
       })),
@@ -418,6 +456,9 @@ function searchExactSignalChunks(db, {
   }
 
   try {
+    const chunkColumns = getTableColumns(db, 'rag_chunks');
+    const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
+    const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
     const candidateCap = useShortTermLike
       ? Math.min(MAX_EXACT_LIKE_CANDIDATES, Math.max(safeLimit * 10, 40))
       : null;
@@ -429,8 +470,10 @@ function searchExactSignalChunks(db, {
         c.document_key AS documentKey,
         c.chunk_id AS chunkId,
         c.source_type AS sourceType,
+        ${selectChunkIndex}
         c.page_index AS pageIndex,
         c.block_id AS blockId,
+        ${selectSectionPath}
         c.text
       FROM rag_chunks c
       ${join}
@@ -443,8 +486,10 @@ function searchExactSignalChunks(db, {
         documentKey: row.documentKey,
         chunkId: row.chunkId,
         sourceType: row.sourceType,
+        ...(row.chunkIndex !== undefined ? { chunkIndex: row.chunkIndex } : {}),
         pageIndex: row.pageIndex ?? null,
         blockId: row.blockId ?? null,
+        ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
         text: row.text,
         exactScore: scoreChunkByExactQuerySignals(row.text, queryText),
       }))
@@ -511,6 +556,7 @@ function searchVectorChunks(db, {
     return [];
   }
   const distanceMetric = getVectorTableDistanceMetric(db, dim);
+  const quantization = getVectorTableQuantization(db, dim);
 
   // 受控过采样：既为跨源/精确分区校验留出余量，又避免大库拉取 4096 行文本。
   const knnLimit = Math.min(MAX_VECTOR_KNN_LIMIT, Math.max(safeLimit * 8, MIN_VECTOR_KNN_LIMIT));
@@ -556,18 +602,44 @@ function searchVectorChunks(db, {
       if (sources.length === 0) {
         return [];
       }
-      eligiblePairs = new Set(sources.map((row) => `${row.documentKey}\0${row.sourceType}`));
-      eligibleDocumentKeys = [...new Set(sources.map((row) => row.documentKey))];
-      eligibleSourceTypes = [...new Set(sources.map((row) => row.sourceType))];
+      // RAG-02: Unless the caller explicitly pinned sourceType='pdf-text',
+      // exclude pdf-text for any paper whose mineru-markdown index is already ready.
+      const readyMineruCanonicalKeys = new Set();
+      if (!sourceType) {
+        for (const row of sources) {
+          if (row.sourceType === 'mineru-markdown') {
+            readyMineruCanonicalKeys.add(canonicalPaperId(row.documentKey) || row.documentKey);
+          }
+        }
+      }
+      const filteredSources = !sourceType && readyMineruCanonicalKeys.size > 0
+        ? sources.filter((row) =>
+          row.sourceType !== 'pdf-text' ||
+          !readyMineruCanonicalKeys.has(canonicalPaperId(row.documentKey) || row.documentKey),
+        )
+        : sources;
+      if (filteredSources.length === 0) {
+        return [];
+      }
+      eligiblePairs = new Set(filteredSources.map((row) => `${row.documentKey}\0${row.sourceType}`));
+      eligibleDocumentKeys = [...new Set(filteredSources.map((row) => row.documentKey))];
+      eligibleSourceTypes = [...new Set(filteredSources.map((row) => row.sourceType))];
     } catch (error) {
       console.warn('[paperquay] Vector eligible partition lookup failed:', error?.message || error);
       return [];
     }
   }
 
-  const vecConditions = ['v.embedding MATCH ?', 'k = ?'];
+  const queryFloat32 = toFloat32Array(queryVector);
+  const vecConditions = [
+    quantization === 'int8' ? 'v.embedding MATCH vec_int8(?)' : 'v.embedding MATCH ?',
+    'k = ?',
+  ];
   /** @type {any[]} */
-  const vecParams = [toFloat32Array(queryVector), knnLimit];
+  const vecParams = [
+    quantization === 'int8' ? quantizeFloat32ToInt8(queryFloat32) : queryFloat32,
+    knnLimit,
+  ];
 
   if (requireReady) {
     if (eligibleDocumentKeys.length === 0) return [];
@@ -980,7 +1052,9 @@ module.exports = {
   canonicalRow,
   getTableColumns,
   getVectorTableDistanceMetric,
+  getVectorTableQuantization,
   hasVectorTable,
+  quantizeFloat32ToInt8,
   toFloat32Array,
   hasExactQuerySignals,
   appendScopeFilter,

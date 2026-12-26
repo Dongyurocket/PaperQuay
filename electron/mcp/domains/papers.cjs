@@ -1,7 +1,7 @@
 'use strict';
 
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
-const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { boundedInt, cleanString, getTableColumns, measureSqliteFileBytes } = require('./shared.cjs');
 const { searchPapers } = require('./papersSearch.cjs');
 
 /** @returns {any} */
@@ -11,7 +11,7 @@ function loadLibraryDatabaseStore() {
 
 /** @returns {any} */
 function loadCitationFormat() {
-  return require('../citationFormat.cjs');
+  return require('../../../src/shared/citationFormat.cjs');
 }
 
 /**
@@ -47,11 +47,40 @@ function getLibraryOverview(service, { includeTags = false, recentLimit = 5, top
     let pdfCount = 0;
     let translatedPdfCount = 0;
     let missingAttachmentCount = 0;
+    let totalAttachmentsCount = 0;
     if (getTableColumns(db, 'attachments').size > 0) {
+      totalAttachmentsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM attachments').get()?.n) || 0;
       pdfCount = Number(db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE kind = 'pdf'").get()?.n) || 0;
       translatedPdfCount = Number(db.prepare("SELECT COUNT(*) AS n FROM attachments WHERE kind = 'translated-pdf'").get()?.n) || 0;
       missingAttachmentCount = Number(db.prepare('SELECT COUNT(*) AS n FROM attachments WHERE missing = 1').get()?.n) || 0;
     }
+
+    let boundPdfAssetsCount = 0;
+    if (getTableColumns(db, 'pdf_attachment_bindings').size > 0 && getTableColumns(db, 'attachments').size > 0) {
+      boundPdfAssetsCount = Number(db.prepare(`
+        SELECT COUNT(*) AS n
+        FROM pdf_attachment_bindings b
+        INNER JOIN attachments a ON a.id = b.attachment_id
+      `).get()?.n) || 0;
+    }
+
+    let mineruParsedCount = 0;
+    let mineruMissingCount = 0;
+    if (getTableColumns(db, 'paper_processing_status').size > 0) {
+      mineruParsedCount = Number(db.prepare(`
+        SELECT COUNT(*) AS n
+        FROM papers p
+        JOIN paper_processing_status pps ON pps.paper_id = p.id
+        WHERE pps.mineru_status IN ('parsed', 'available')
+      `).get()?.n) || 0;
+      mineruMissingCount = Number(db.prepare(`
+        SELECT COUNT(*) AS n
+        FROM papers p
+        JOIN paper_processing_status pps ON pps.paper_id = p.id
+        WHERE pps.mineru_status = 'missing'
+      `).get()?.n) || 0;
+    }
+    const mineruUnknownCount = Math.max(0, totalPapers - mineruParsedCount - mineruMissingCount);
 
     const uncategorized = Number(db.prepare(`
       SELECT COUNT(*) AS n FROM papers p
@@ -97,6 +126,13 @@ function getLibraryOverview(service, { includeTags = false, recentLimit = 5, top
         `).all().map((/** @type {any} */ row) => ({ name: row.name, count: Number(row.count) || 0 }))
       : undefined;
 
+    const knowledgeBaseStats = service.getKnowledgeBaseStats();
+    const notesStats = service.getNotesStats();
+    const libraryDatabaseBytes = measureSqliteFileBytes(service.appPaths?.libraryDatabasePath);
+    const ragDatabaseBytes = Number(knowledgeBaseStats?.knowledgeBase?.databaseBytes)
+      || measureSqliteFileBytes(service.appPaths?.ragDatabasePath);
+    const notesDatabaseBytes = measureSqliteFileBytes(service.appPaths?.notesDatabasePath);
+
     return {
       available: true,
       library: {
@@ -111,8 +147,24 @@ function getLibraryOverview(service, { includeTags = false, recentLimit = 5, top
       categories,
       recentPapers,
       ...(tags ? { tags } : {}),
-      ...service.getKnowledgeBaseStats(),
-      ...service.getNotesStats(),
+      ...knowledgeBaseStats,
+      ...notesStats,
+      storageHealth: {
+        libraryDatabaseBytes,
+        ragDatabaseBytes,
+        notesDatabaseBytes,
+        orphanRagIndexes: Number(knowledgeBaseStats?.knowledgeBase?.orphanIndexes) || 0,
+        dualSourceRagPapers: Number(knowledgeBaseStats?.knowledgeBase?.dualSourcePapers) || 0,
+        pausedRagPapers: ragDisabled,
+        attachmentsCount: totalAttachmentsCount,
+        boundPdfAssetsCount,
+        unboundAttachmentsCount: Math.max(0, totalAttachmentsCount - boundPdfAssetsCount),
+        mineruStatusSummary: {
+          parsed: mineruParsedCount,
+          missing: mineruMissingCount,
+          unknown: mineruUnknownCount,
+        },
+      },
     };
   } finally {
     db.close();
@@ -120,7 +172,8 @@ function getLibraryOverview(service, { includeTags = false, recentLimit = 5, top
 }
 
 /**
- * 按 paperIds 导出 BibTeX / RIS / CSL-JSON，字段映射与桌面端导出保持一致。
+ * 按 paperIds 导出多格式引文（BibTeX / RIS / CSL-JSON / GB/T 7714 / APA 7 / IEEE / LaTeX \cite{}），
+ * 直接调用 `src/shared/citationFormat.cjs`，与桌面端产出字节一致。
  * @param {any} service
  * @param {{ paperIds?: string[]; format?: string; includeAbstract?: boolean }} [options]
  */
@@ -128,9 +181,12 @@ function exportCitations(service, { paperIds = [], format = 'bibtex', includeAbs
   const ids = [...new Set((Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean))];
   if (ids.length === 0) throw new Error('paperIds is required');
   if (ids.length > 50) throw new Error('At most 50 papers can be exported per call');
+  const citationFormat = loadCitationFormat();
   const normalizedFormat = cleanString(format).toLowerCase() || 'bibtex';
-  if (!['bibtex', 'ris', 'csl-json'].includes(normalizedFormat)) {
-    throw new Error(`Unsupported citation format: ${format}. Use bibtex, ris, or csl-json.`);
+  if (!citationFormat.isSupportedCitationFormat(normalizedFormat)) {
+    throw new Error(
+      `Unsupported citation format: ${format}. Use ${citationFormat.CITATION_FORMATS.join(', ')}.`,
+    );
   }
 
   const db = service.getLibraryDb();
@@ -189,12 +245,10 @@ function exportCitations(service, { paperIds = [], format = 'bibtex', includeAbs
         keywords: keywordsByPaper.get(row.id) || [],
       }));
 
-    const { formatBibtex, formatRis, formatCslJson } = loadCitationFormat();
-    const text = normalizedFormat === 'ris'
-      ? formatRis(papers)
-      : normalizedFormat === 'csl-json'
-        ? formatCslJson(papers)
-        : formatBibtex(papers, { includeAbstract: includeAbstract !== false, includeKeywords: true });
+    const formatOptions = { includeAbstract: includeAbstract !== false, includeKeywords: true };
+    const text = normalizedFormat === 'csl-json'
+      ? citationFormat.formatCslJson(papers, formatOptions)
+      : citationFormat.formatCitations(papers, normalizedFormat, formatOptions).text;
     const missingIds = ids.filter((id) => !byId.has(id));
 
     return {

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
-import { ArrowDownUp, Check, FilePlus2, Filter, LayoutGrid, MoreHorizontal, Search, Square, SquareCheck, SquareMinus, X } from 'lucide-react';
+import { ArrowDownUp, Check, ChevronDown, FilePlus2, FileText, Filter, LayoutGrid, MoreHorizontal, Search, Square, SquareCheck, SquareMinus, X } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LibraryTagCount, ListPapersRequest } from '../../../types/library';
 import { registerCommands } from '../../../ui/commands';
@@ -9,6 +9,10 @@ import { DEFAULT_LIBRARY_FILTERS, describeActiveFilters, removeLibraryFilter, ty
 import type { SelectionCheckState } from '../paperSelection';
 import { persistPaperTitleDisplayMode, type PaperTitleDisplayMode } from '../titleDisplay';
 import LiteratureFilterPopover from './LiteratureFilterPopover';
+import { OPEN_CITATION_IMPORT_MODAL_EVENT } from '../../../shared/citationImport.cjs';
+
+export const OPEN_AUTHOR_ALIAS_WORKBENCH_EVENT = 'paperquay:open-author-alias-workbench';
+export { OPEN_CITATION_IMPORT_MODAL_EVENT };
 
 interface Props {
   working: boolean;
@@ -36,9 +40,11 @@ interface Props {
   compact: boolean;
   onCompact: (value: boolean) => void;
   onImport: () => void;
+  onImportCitations?: () => void;
   onAudit: () => void;
   onRefresh: () => void;
   onSaveAsView?: () => void;
+  onOpenAuthorAliases?: () => void;
   statusMessage: string;
   error: string;
 }
@@ -50,7 +56,7 @@ export default function LiteratureToolbar(props: Props) {
   const viewRef = useRef<HTMLButtonElement>(null);
   const filterId = useId();
   const [filterOpen, setFilterOpen] = useState(false);
-  const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntry[]; anchor: HTMLButtonElement; kind: 'sort' | 'view' | 'more' } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; entries: MenuEntry[]; anchor: HTMLButtonElement; kind: 'sort' | 'view' | 'import' | 'more' } | null>(null);
   const active = describeActiveFilters(props.filters, l, props.tags);
   useEffect(() => registerCommands([{
     id: 'library.focus-search', title: l('搜索文献', 'Search papers'), group: l('文库', 'Library'),
@@ -59,15 +65,39 @@ export default function LiteratureToolbar(props: Props) {
   }]), [l]);
   useEffect(() => { if (props.error) toast({ tone: 'error', message: props.error }); }, [props.error]);
   useEffect(() => { if (props.statusMessage && props.statusMessage !== props.error) toast({ tone: 'info', message: props.statusMessage }); }, [props.error, props.statusMessage]);
-  const showMenu = (event: MouseEvent<HTMLButtonElement>, entries: MenuEntry[], kind: 'sort' | 'view' | 'more') => {
+  const showMenu = (event: MouseEvent<HTMLButtonElement>, entries: MenuEntry[], kind: 'sort' | 'view' | 'import' | 'more') => {
     const rect = event.currentTarget.getBoundingClientRect();
     setFilterOpen(false);
     setMenu({ x: rect.left, y: rect.bottom + 4, entries, anchor: event.currentTarget, kind });
   };
+  const triggerImportCitations = () => {
+    if (props.onImportCitations) {
+      props.onImportCitations();
+    } else if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(OPEN_CITATION_IMPORT_MODAL_EVENT));
+    }
+  };
+  const importEntries: MenuEntry[] = [
+    {
+      id: 'import-pdfs',
+      label: l('导入 PDF 文件…', 'Import PDF Files…'),
+      icon: <FilePlus2 className="h-4 w-4" />,
+      disabled: props.working,
+      onSelect: props.onImport,
+    },
+    {
+      id: 'import-citations',
+      label: l('导入 BibTeX / RIS / DOI 列表…', 'Import BibTeX / RIS / DOI List…'),
+      icon: <FileText className="h-4 w-4 text-[var(--pq-accent)]" />,
+      disabled: props.working,
+      onSelect: triggerImportCitations,
+    },
+  ];
   const mark = (selected: boolean) => <span aria-hidden="true">{selected && <Check className="h-4 w-4" />}</span>;
   const sortOptions: Array<[NonNullable<ListPapersRequest['sortBy']>, string]> = [
     ['manual', l('手动排序', 'Manual order')], ['title', l('标题', 'Title')],
-    ['author', l('作者', 'Author')], ['year', l('出版时间', 'Publication year')],
+    ['author', l('作者', 'Author')], ['tier', l('分档优先级', 'Tier priority')],
+    ['year', l('出版时间', 'Publication year')],
     ['importedAt', l('添加时间', 'Date added')], ['updatedAt', l('更新时间', 'Date updated')],
     ['lastReadAt', l('最近阅读', 'Recently read')],
   ];
@@ -75,8 +105,14 @@ export default function LiteratureToolbar(props: Props) {
   const sortEntries: MenuEntry[] = [
     ...sortOptions.map(([field, label]) => ({
       id: field, label, icon: mark(field === props.sortBy), checked: field === props.sortBy,
-      onSelect: () => props.onSort(field, field === 'manual' ? 'asc'
-        : field === 'lastReadAt' && props.sortBy !== field ? 'desc' : props.sortDirection),
+      onSelect: () => props.onSort(
+        field,
+        field === 'manual' || (field === 'tier' && props.sortBy !== field)
+          ? 'asc'
+          : field === 'lastReadAt' && props.sortBy !== field
+            ? 'desc'
+            : props.sortDirection,
+      ),
     })),
     { type: 'separator', id: 'sort-direction-separator' },
     ...(['asc', 'desc'] as const).map((direction) => ({
@@ -97,7 +133,37 @@ export default function LiteratureToolbar(props: Props) {
     { id: 'comfortable', label: l('舒适密度', 'Comfortable density'), icon: mark(!props.compact), checked: !props.compact, onSelect: () => props.onCompact(false) },
     { id: 'compact', label: l('紧凑密度', 'Compact density'), icon: mark(props.compact), checked: props.compact, onSelect: () => props.onCompact(true) },
   ];
+  const research = (action: string) => window.dispatchEvent(new CustomEvent('paperquay:library-research', { detail: action }));
+  const [rapid, setRapid] = useState(false);
   const moreEntries: MenuEntry[] = [
+    ...[
+      ['missing', l('高频缺失文献', 'Missing cited papers')],
+      ['duplicates', l('合并重复文献', 'Merge duplicates')],
+      ['matrix', l('文献对比矩阵', 'Comparison matrix')],
+      ['analytics', l('阅读分析', 'Reading analytics')],
+    ].map(([id,label]) => ({ id, label, disabled: props.working || props.ragStatusDisabled, onSelect: () => { research(id); } })),
+    { id: 'rapid', label: l('快速分拣模式', 'Rapid triage mode'), checked: rapid, icon: mark(rapid),
+      disabled: props.working || props.ragStatusDisabled,
+      onSelect: () => { setRapid(!rapid); research(rapid ? 'stop' : 'rapid'); } },
+    { type: 'separator', id: 'research-end' },
+    {
+      id: 'import-citations-more',
+      label: l('导入 BibTeX / RIS / DOI 列表…', 'Import BibTeX / RIS / DOI List…'),
+      disabled: props.working,
+      onSelect: triggerImportCitations,
+    },
+    {
+      id: 'author-aliases',
+      label: l('作者变体与别名', 'Author variants & aliases'),
+      disabled: props.working,
+      onSelect: () => {
+        if (props.onOpenAuthorAliases) {
+          props.onOpenAuthorAliases();
+        } else if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent(OPEN_AUTHOR_ALIAS_WORKBENCH_EVENT));
+        }
+      },
+    },
     { id: 'audit', label: l('存储体检', 'Storage audit'), disabled: props.working, onSelect: props.onAudit },
     { id: 'refresh', label: l('刷新', 'Refresh'), disabled: props.working, onSelect: props.onRefresh },
   ];
@@ -128,7 +194,10 @@ export default function LiteratureToolbar(props: Props) {
       <button ref={filterRef} type="button" aria-label={active.length ? l(`筛选（已生效 ${active.length} 项）`, `Filter (${active.length} active)`) : l('筛选', 'Filter')} aria-haspopup="dialog" aria-controls={filterOpen ? filterId : undefined} aria-expanded={filterOpen} onClick={() => { setMenu(null); setFilterOpen(!filterOpen); }} className="pq-button relative !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2" title={l('筛选', 'Filter')}><Filter className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('筛选', 'Filter')}</span>{active.length > 0 && <span className="pointer-events-none absolute -right-1 -top-1 min-w-4 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-1)] px-1 text-center text-[11px] leading-4 text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-border)] [@container(min-width:480px)]:static [@container(min-width:480px)]:bg-[var(--pq-accent-soft)] [@container(min-width:480px)]:text-xs [@container(min-width:480px)]:ring-0">{active.length}</span>}</button>
       <button type="button" aria-label={l(`排序：${sortLabel}`, `Sort: ${sortLabel}`)} aria-haspopup="menu" aria-expanded={menu?.kind === 'sort'} onClick={(event) => showMenu(event, sortEntries, 'sort')} className="pq-button !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:800px)]:w-auto [@container(min-width:800px)]:px-2" title={l('排序', 'Sort')}><ArrowDownUp className="h-4 w-4" /><span className="hidden max-w-[120px] truncate [@container(min-width:800px)]:inline">{sortLabel}</span></button>
       <button ref={viewRef} type="button" aria-haspopup="menu" aria-expanded={menu?.kind === 'view'} onClick={(event) => showMenu(event, viewEntries, 'view')} className="pq-icon-button !hidden !h-8 !w-8 shrink-0 [@container(min-width:480px)]:!inline-flex" title={l('视图', 'View')} aria-label={l('视图', 'View')}><LayoutGrid className="h-4 w-4" /></button>
-      <button type="button" disabled={props.working} onClick={props.onImport} className="pq-button-primary !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:640px)]:w-auto [@container(min-width:640px)]:px-2" title={l('导入 PDF', 'Import PDF')}><FilePlus2 className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('导入 PDF', 'Import PDF')}</span></button>
+      <div className="inline-flex shrink-0 items-center gap-0.5">
+        <button type="button" disabled={props.working} onClick={props.onImport} className="pq-button-primary !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:640px)]:w-auto [@container(min-width:640px)]:px-2" title={l('导入 PDF', 'Import PDF')}><FilePlus2 className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('导入 PDF', 'Import PDF')}</span></button>
+        <button type="button" data-import-menu-trigger disabled={props.working} aria-haspopup="menu" aria-expanded={menu?.kind === 'import'} aria-label={l('更多导入方式', 'More import options')} title={l('更多导入方式', 'More import options')} onClick={(event) => showMenu(event, importEntries, 'import')} className="pq-button-primary !h-8 w-6 shrink-0 px-0 text-xs"><ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /></button>
+      </div>
       <button type="button" aria-haspopup="menu" aria-expanded={menu?.kind === 'more'} onClick={(event) => showMenu(event, viewRef.current?.getClientRects().length ? moreEntries : [...viewEntries, { type: 'separator', id: 'more-view-separator' }, ...moreEntries], 'more')} className="pq-icon-button !h-8 !w-8 shrink-0" title={l('更多', 'More')} aria-label={l('更多', 'More')}><MoreHorizontal className="h-4 w-4" /></button>
     </div>
     {active.length > 0 && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">

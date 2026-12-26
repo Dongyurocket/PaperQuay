@@ -23,7 +23,8 @@ const bundle = await build({
           export const createNote = (...args) => globalThis.__testCreateNote(...args);
           export const deleteNote = async () => {};
           export const listNotes = async () => [];
-          export const listAllNotes = async () => [];`,
+          export const listAllNotes = async () => [];
+          export const searchNotes = async () => ({ notes: [], total: 0, retrievalMode: 'keyword' });`,
         loader: 'js',
       }));
     },

@@ -1,22 +1,49 @@
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
-const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
+const { stripChunkMetadataHeader } = require('../../../src/shared/ragQueryUtils.cjs');
+const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { withTransaction } = require('../nodeSqlite.cjs');
 const { cleanString, toError } = require('../utils.cjs');
 const {
+  DEFAULT_COMPACT_SPARSE_THRESHOLD,
   VECTOR_BACKFILL_CURSOR_KEY,
   VECTOR_BACKFILL_META_KEY,
   VECTOR_BACKFILL_SYNC_LIMIT,
+  VECTOR_TABLE_CHUNK_SIZE,
+  dequantizeInt8ToFloat32,
   ensureVectorTable,
+  getFileSizeSafe,
+  getVectorTableSchemaInfo,
+  inspectVectorTableSparsity,
   knownVectorDimensions,
   normalizeVectorDimension,
+  quantizeFloat32ToInt8,
   readStoreMeta,
   vectorTableName,
   writeStoreMeta,
 } = require('./schema.cjs');
 
 const RAG_SOURCE_TYPES = new Set(['mineru-markdown', 'pdf-text', 'note']);
+const RAG_SOURCE_MODES = new Set(['mineru-preferred', 'hybrid', 'mineru-markdown', 'pdf-text']);
+const DEFAULT_RAG_SOURCE_MODE = 'mineru-preferred';
 const MAX_AGENT_LOG_STRING_LENGTH = 4096;
 const DEFAULT_ORPHAN_STAGING_MAX_AGE_MS = 3600_000;
+
+function normalizeRagSourceMode(value) {
+  const mode = cleanString(value);
+  if (!mode) return DEFAULT_RAG_SOURCE_MODE;
+  return RAG_SOURCE_MODES.has(mode) ? mode : DEFAULT_RAG_SOURCE_MODE;
+}
+
+function isHybridRagSourceMode(request) {
+  return normalizeRagSourceMode(request?.ragSourceMode) === 'hybrid';
+}
+
+function isNonLibraryDocumentKey(rawDocumentKey) {
+  const cleaned = cleanString(rawDocumentKey);
+  if (!cleaned) return true;
+  if (cleaned === 'global-notes') return true;
+  return /^(?:note|standalone|zotero-local):/i.test(cleaned);
+}
 
 function normalizeDocumentKey(value) {
   const documentKey = cleanString(value);
@@ -87,7 +114,7 @@ function toFloat32Array(vector) {
   return output;
 }
 
-// sqlite-vec 的 embedding 列在 node:sqlite 下返回 float32 原始字节（Uint8Array/Buffer），
+// sqlite-vec 的 embedding 列在 node:sqlite 下返回 float32 或 int8 原始字节（Uint8Array/Buffer），
 // 必须按字节视图解码；Array.from 会得到字节值数组，长度不等于维度，直接导致相似边静默为空。
 function decodeEmbeddingValue(value, dimension) {
   if (!Number.isSafeInteger(dimension) || dimension <= 0) {
@@ -98,12 +125,21 @@ function decodeEmbeddingValue(value, dimension) {
     return value.length === dimension ? value : null;
   }
 
-  if (value instanceof Uint8Array) {
-    if (value.byteLength !== dimension * 4 || value.byteOffset % 4 !== 0) {
-      return null;
-    }
+  if (value instanceof Int8Array) {
+    return dequantizeInt8ToFloat32(value, dimension);
+  }
 
-    return new Float32Array(value.buffer, value.byteOffset, dimension);
+  if (value instanceof Uint8Array) {
+    if (value.byteLength === dimension * 4) {
+      if (value.byteOffset % 4 === 0) {
+        return new Float32Array(value.buffer, value.byteOffset, dimension);
+      }
+      return new Float32Array(value.slice().buffer, 0, dimension);
+    }
+    if (value.byteLength === dimension) {
+      return dequantizeInt8ToFloat32(value, dimension);
+    }
+    return null;
   }
 
   if (Array.isArray(value)) {
@@ -736,6 +772,36 @@ function deleteDocumentSourceData(db, documentKey, sourceType) {
   db.prepare('DELETE FROM rag_indexes WHERE document_key = ? AND source_type = ?').run(documentKey, sourceType);
 }
 
+/**
+ * RAG-01: When `mineru-markdown` commits `ready` under non-hybrid mode (default
+ * `mineru-preferred`), transactionally evict all superseded `pdf-text` rows
+ * (chunks, FTS5 via delete trigger, vec0 vectors, rag_indexes, and pdf-text staging)
+ * across both bare and `native-library:` aliases.
+ */
+function evictSupersededPdfTextOnMineruReady(db, documentKey, request) {
+  if (isHybridRagSourceMode(request)) {
+    db.prepare(`
+      DELETE FROM rag_indexes
+      WHERE document_key = ?
+        AND source_type != 'mineru-markdown'
+        AND status = 'failed'
+        AND chunk_count = 0
+    `).run(documentKey);
+    return 0;
+  }
+
+  const candidates = paperIdCandidates(documentKey);
+  const keys = candidates.length > 0 ? candidates : [documentKey];
+  let evictedChunks = 0;
+  for (const key of keys) {
+    evictedChunks += countChunks(db, key, 'pdf-text');
+    deleteDocumentSourceData(db, key, 'pdf-text');
+    db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = 'pdf-text'").run(key);
+    db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type = 'pdf-text'").run(key);
+  }
+  return evictedChunks;
+}
+
 function indexDocument(db, request) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
@@ -791,7 +857,8 @@ function indexDocument(db, request) {
       return;
     }
 
-    const vectorTable = ensureVectorTable(db, dimension);
+    const vectorTable = ensureVectorTable(db, dimension, { quantization: request?.quantization });
+    const vectorQuantization = getVectorTableSchemaInfo(db, dimension).quantization;
     const selectChunk = db.prepare(
       'SELECT id FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
     );
@@ -824,10 +891,15 @@ function indexDocument(db, request) {
     const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
     const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
     const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
-    const insertVector = db.prepare(`
-      INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
-      VALUES (?, ?, ?, ?)
-    `);
+    const insertVector = vectorQuantization === 'int8'
+      ? db.prepare(`
+          INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+          VALUES (?, ?, ?, vec_int8(?))
+        `)
+      : db.prepare(`
+          INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+          VALUES (?, ?, ?, ?)
+        `);
 
     for (const rawChunk of chunks) {
       const chunk = normalizeChunk(rawChunk, dimension, {
@@ -873,14 +945,15 @@ function indexDocument(db, request) {
 
       if (insertFts) {
         deleteFts.run(chunkRowId);
-        insertFts.run(chunkRowId, normalizeTextForSearch(chunk.text));
+        insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(chunk.text)));
       }
 
+      const f32 = toFloat32Array(chunk.embedding);
       insertVector.run(
         BigInt(chunkRowId),
         documentKey,
         sourceType,
-        toFloat32Array(chunk.embedding),
+        vectorQuantization === 'int8' ? quantizeFloat32ToInt8(f32) : f32,
       );
     }
 
@@ -908,13 +981,7 @@ function indexDocument(db, request) {
     });
 
     if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
-      db.prepare(`
-        DELETE FROM rag_indexes
-        WHERE document_key = ?
-          AND source_type != ?
-          AND status = 'failed'
-          AND chunk_count = 0
-      `).run(documentKey, sourceType);
+      evictSupersededPdfTextOnMineruReady(db, documentKey, request);
     }
 
     // 分批写入期间（pending）或调用方明确交由 finalizeDocumentIndex 收敛时跳过重复重建，
@@ -1048,13 +1115,7 @@ function finalizeDocumentIndex(db, request) {
     });
 
     if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
-      db.prepare(`
-        DELETE FROM rag_indexes
-        WHERE document_key = ?
-          AND source_type != ?
-          AND status = 'failed'
-          AND chunk_count = 0
-      `).run(documentKey, sourceType);
+      evictSupersededPdfTextOnMineruReady(db, documentKey, request);
     }
 
     rebuildDocumentVectors(db, documentKey);
@@ -1431,7 +1492,8 @@ function commitStagedRebuild(db, request) {
     deleteDocumentSourceData(db, documentKey, sourceType);
 
     if (dimension > 0) {
-      const vectorTable = ensureVectorTable(db, dimension);
+      const vectorTable = ensureVectorTable(db, dimension, { quantization: request?.quantization });
+      const vectorQuantization = getVectorTableSchemaInfo(db, dimension).quantization;
       const insertChunk = db.prepare(
         'INSERT INTO rag_chunks (' +
         'document_key, source_type, chunk_id, chunk_index, page_index, block_id, text, ' +
@@ -1441,9 +1503,13 @@ function commitStagedRebuild(db, request) {
       const lastInsertedId = db.prepare('SELECT last_insert_rowid() AS id');
       const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
       const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
-      const insertVector = db.prepare(
-        'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, ?)',
-      );
+      const insertVector = vectorQuantization === 'int8'
+        ? db.prepare(
+            'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, vec_int8(?))',
+          )
+        : db.prepare(
+            'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, ?)',
+          );
 
       for (const row of rows) {
         insertChunk.run(
@@ -1462,8 +1528,13 @@ function commitStagedRebuild(db, request) {
           row.text_version ?? null,
         );
         const chunkRowId = Number(lastInsertedId.get().id);
-        if (insertFts) insertFts.run(chunkRowId, normalizeTextForSearch(row.text));
-        insertVector.run(BigInt(chunkRowId), documentKey, sourceType, row.embedding);
+        if (insertFts) insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(row.text)));
+        if (vectorQuantization === 'int8') {
+          const decoded = decodeEmbeddingValue(row.embedding, dimension);
+          insertVector.run(BigInt(chunkRowId), documentKey, sourceType, quantizeFloat32ToInt8(decoded));
+        } else {
+          insertVector.run(BigInt(chunkRowId), documentKey, sourceType, row.embedding);
+        }
       }
     }
 
@@ -1489,6 +1560,10 @@ function commitStagedRebuild(db, request) {
       rebuildError: null,
       rebuildAttemptedAt: null,
     });
+
+    if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
+      evictSupersededPdfTextOnMineruReady(db, documentKey, request);
+    }
 
     db.prepare('DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = ?')
       .run(documentKey, sourceType);
@@ -1710,21 +1785,495 @@ function removeDocumentIndex(db, { documentKey }) {
   });
 }
 
+function vectorBytesPerRow(db, dimension, quantizationByDimCache = null) {
+  const dim = Number(dimension) || 0;
+  if (dim <= 0) return 0;
+  let quantization = quantizationByDimCache?.get(dim);
+  if (!quantization) {
+    quantization = getVectorTableSchemaInfo(db, dim).quantization;
+    quantizationByDimCache?.set(dim, quantization);
+  }
+  return quantization === 'int8' ? dim : dim * 4;
+}
+
+function estimateSourcePayloadBytes(textBytes, chunkCount, bytesPerVector) {
+  return Math.round((Number(textBytes) || 0) * 1.5) + (Number(chunkCount) || 0) * (Number(bytesPerVector) || 0);
+}
+
+/**
+ * RAG-01: Reclaim legacy dual-source `pdf-text` index rows for papers that already
+ * have a `ready` `mineru-markdown` index.
+ * Strictly skips any paper listed in `pausedPaperIds` (rag_enabled=0) per ADR-0003.
+ */
+function reclaimSupersededPdfText(db, options = {}) {
+  const dryRun = options?.dryRun === true;
+  const pausedSet = new Set(
+    (Array.isArray(options?.pausedPaperIds) ? options.pausedPaperIds : [])
+      .map(canonicalPaperId)
+      .filter(Boolean),
+  );
+  const scopeSet = Array.isArray(options?.documentKeys)
+    ? new Set(options.documentKeys.map(canonicalPaperId).filter(Boolean))
+    : null;
+
+  const readyMineruPapers = new Set(
+    db.prepare(`
+      SELECT DISTINCT document_key AS documentKey
+      FROM rag_indexes
+      WHERE source_type = 'mineru-markdown' AND status = 'ready'
+    `).all()
+      .map((row) => canonicalPaperId(row.documentKey))
+      .filter(Boolean),
+  );
+
+  const pdfRows = db.prepare(`
+    SELECT
+      i.document_key AS documentKey,
+      i.embedding_dimension AS dimension,
+      COALESCE(c.chunkCount, 0) AS chunkCount,
+      COALESCE(c.textBytes, 0) AS textBytes
+    FROM rag_indexes i
+    LEFT JOIN (
+      SELECT
+        document_key,
+        COUNT(*) AS chunkCount,
+        COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) AS textBytes
+      FROM rag_chunks
+      WHERE source_type = 'pdf-text'
+      GROUP BY document_key
+    ) c ON c.document_key = i.document_key
+    WHERE i.source_type = 'pdf-text'
+    ORDER BY i.document_key
+  `).all();
+
+  // Also detect any orphan pdf-text chunk groups lacking a rag_indexes row for ready MinerU papers.
+  const seenPdfDocKeys = new Set(pdfRows.map((row) => row.documentKey));
+  const extraChunkRows = db.prepare(`
+    SELECT
+      document_key AS documentKey,
+      COUNT(*) AS chunkCount,
+      COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) AS textBytes
+    FROM rag_chunks
+    WHERE source_type = 'pdf-text'
+    GROUP BY document_key
+  `).all();
+  for (const row of extraChunkRows) {
+    if (!seenPdfDocKeys.has(row.documentKey)) {
+      pdfRows.push({ ...row, dimension: 0 });
+    }
+  }
+
+  const quantCache = new Map();
+  const reclaimedPaperSet = new Set();
+  const skippedPausedSet = new Set();
+  const targetDocKeys = [];
+  let reclaimedChunks = 0;
+  let estimatedReclaimableBytes = 0;
+
+  for (const row of pdfRows) {
+    const docKey = cleanString(row.documentKey);
+    const paperId = canonicalPaperId(docKey);
+    if (!docKey || !paperId) continue;
+    if (!readyMineruPapers.has(paperId)) continue;
+    if (scopeSet && !scopeSet.has(paperId)) continue;
+
+    if (pausedSet.has(paperId)) {
+      skippedPausedSet.add(paperId);
+      continue;
+    }
+
+    reclaimedPaperSet.add(paperId);
+    targetDocKeys.push(docKey);
+    const chunkCount = Number(row.chunkCount) || 0;
+    const bytesPerVec = vectorBytesPerRow(db, row.dimension, quantCache);
+    reclaimedChunks += chunkCount;
+    estimatedReclaimableBytes += estimateSourcePayloadBytes(row.textBytes, chunkCount, bytesPerVec);
+  }
+
+  if (!dryRun && targetDocKeys.length > 0) {
+    withTransaction(db, () => {
+      for (const docKey of targetDocKeys) {
+        deleteDocumentSourceData(db, docKey, 'pdf-text');
+        db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = 'pdf-text'").run(docKey);
+        db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type = 'pdf-text'").run(docKey);
+        rebuildDocumentVectors(db, docKey);
+      }
+    });
+  }
+
+  const reclaimedPapers = [...reclaimedPaperSet].sort();
+  const skippedPausedPapers = [...skippedPausedSet].sort();
+  return {
+    dryRun,
+    reclaimedPapers,
+    reclaimedCount: reclaimedPapers.length,
+    reclaimedChunks,
+    estimatedReclaimableBytes,
+    freedBytes: dryRun ? 0 : estimatedReclaimableBytes,
+    skippedPausedPapers,
+    skippedPausedCount: skippedPausedPapers.length,
+  };
+}
+
+/**
+ * RAG-04: Prune orphan RAG index/chunk/vector/staging rows whose library paper ID
+ * no longer exists in `activePaperIds`. Preserves notes, standalone, and zotero-local entries.
+ */
+function pruneOrphanRagIndexes(db, options = {}) {
+  if (!Array.isArray(options?.activePaperIds)) {
+    throw new Error('pruneOrphanRagIndexes requires an activePaperIds array');
+  }
+  const dryRun = options?.dryRun === true;
+  const activeSet = new Set(options.activePaperIds.map(canonicalPaperId).filter(Boolean));
+
+  const indexRows = db.prepare(`
+    SELECT
+      i.document_key AS documentKey,
+      i.source_type AS sourceType,
+      i.embedding_dimension AS dimension,
+      COALESCE(c.chunkCount, 0) AS chunkCount,
+      COALESCE(c.textBytes, 0) AS textBytes
+    FROM rag_indexes i
+    LEFT JOIN (
+      SELECT
+        document_key,
+        source_type,
+        COUNT(*) AS chunkCount,
+        COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) AS textBytes
+      FROM rag_chunks
+      GROUP BY document_key, source_type
+    ) c ON c.document_key = i.document_key AND c.source_type = i.source_type
+    WHERE i.source_type != 'note'
+  `).all();
+
+  const quantCache = new Map();
+  const orphanPaperIdSet = new Set();
+  const orphanDocKeySet = new Set();
+  let prunedIndexCount = 0;
+  let prunedChunkCount = 0;
+  let estimatedReclaimableBytes = 0;
+
+  for (const row of indexRows) {
+    const docKey = cleanString(row.documentKey);
+    if (!docKey || isNonLibraryDocumentKey(docKey)) continue;
+    const paperId = canonicalPaperId(docKey);
+    if (!paperId || activeSet.has(paperId)) continue;
+
+    orphanPaperIdSet.add(paperId);
+    orphanDocKeySet.add(docKey);
+    prunedIndexCount += 1;
+    const chunkCount = Number(row.chunkCount) || 0;
+    const bytesPerVec = vectorBytesPerRow(db, row.dimension, quantCache);
+    prunedChunkCount += chunkCount;
+    estimatedReclaimableBytes += estimateSourcePayloadBytes(row.textBytes, chunkCount, bytesPerVec);
+  }
+
+  // Also check rag_chunks / rag_document_vectors / staging for dangling keys without rag_indexes rows.
+  const danglingTables = [
+    "SELECT DISTINCT document_key AS documentKey FROM rag_chunks WHERE source_type != 'note'",
+    'SELECT DISTINCT document_key AS documentKey FROM rag_document_vectors',
+    "SELECT DISTINCT document_key AS documentKey FROM rag_index_staging WHERE source_type != 'note'",
+    "SELECT DISTINCT document_key AS documentKey FROM rag_index_staging_meta WHERE source_type != 'note'",
+  ];
+  for (const sql of danglingTables) {
+    for (const row of db.prepare(sql).all()) {
+      const docKey = cleanString(row.documentKey);
+      if (!docKey || isNonLibraryDocumentKey(docKey) || orphanDocKeySet.has(docKey)) continue;
+      const paperId = canonicalPaperId(docKey);
+      if (!paperId || activeSet.has(paperId)) continue;
+      orphanPaperIdSet.add(paperId);
+      orphanDocKeySet.add(docKey);
+      const chunkStats = db.prepare(`
+        SELECT COUNT(*) AS chunkCount, COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) AS textBytes
+        FROM rag_chunks WHERE document_key = ? AND source_type != 'note'
+      `).get(docKey);
+      const extraChunks = Number(chunkStats?.chunkCount) || 0;
+      prunedChunkCount += extraChunks;
+      estimatedReclaimableBytes += estimateSourcePayloadBytes(chunkStats?.textBytes, extraChunks, 0);
+    }
+  }
+
+  const orphanDocumentKeys = [...orphanDocKeySet].sort();
+  const orphanPaperIds = [...orphanPaperIdSet].sort();
+
+  if (!dryRun && orphanDocumentKeys.length > 0) {
+    withTransaction(db, () => {
+      for (const docKey of orphanDocumentKeys) {
+        deleteDocumentSourceData(db, docKey, 'mineru-markdown');
+        deleteDocumentSourceData(db, docKey, 'pdf-text');
+        db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(docKey);
+        db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(docKey);
+        db.prepare('DELETE FROM rag_document_vectors WHERE document_key = ?').run(docKey);
+      }
+    });
+  }
+
+  return {
+    dryRun,
+    orphanPaperIds,
+    orphanDocumentKeys,
+    prunedIndexCount,
+    prunedChunkCount,
+    estimatedReclaimableBytes,
+    freedBytes: dryRun ? 0 : estimatedReclaimableBytes,
+  };
+}
+
+/**
+ * RAG-05 + FEAT-01: Detailed storage audit breakdown across active, paused (ADR-0003),
+ * dual-source, orphan, sparse vec0 holes, WAL, freelist, vector quantization metadata,
+ * and per-paper top sizes.
+ */
+function computeDetailedStorageStats(db, databasePath, options = {}) {
+  const fileBytes = getFileSizeSafe(databasePath);
+  const walBytes = getFileSizeSafe(`${databasePath}-wal`) + getFileSizeSafe(`${databasePath}-shm`);
+  const totalBytes = fileBytes + walBytes;
+  const pageSize = Number(db.prepare('PRAGMA page_size').get()?.page_size) || 0;
+  const freelistCount = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count) || 0;
+  const freelistBytes = pageSize * freelistCount;
+
+  const dimensions = knownVectorDimensions(db);
+  const tableInfos = [];
+  const quantByDim = new Map();
+  let sparseHoleBytes = 0;
+  let totalAllocatedSlots = 0;
+  let totalEmptySlots = 0;
+  let estimatedInt8SavingsBytes = 0;
+  let hasFloat32 = false;
+  let hasInt8 = false;
+  let primaryDimension = null;
+  let primarySlots = -1;
+  let tableNeedsCompaction = false;
+
+  for (const dimension of dimensions) {
+    const info = inspectVectorTableSparsity(db, dimension);
+    quantByDim.set(dimension, info.quantization);
+    tableInfos.push({
+      dimension: info.dimension,
+      tableName: info.tableName,
+      quantization: info.quantization,
+      chunkSize: info.chunkSize,
+      legacyPartitionSchema: info.legacyPartitionSchema,
+      liveSlots: info.liveSlots,
+      allocatedSlots: info.allocatedSlots,
+      sparseHoleRatio: info.sparseHoleRatio,
+      sparseHoleBytes: info.sparseHoleBytes,
+    });
+    sparseHoleBytes += info.sparseHoleBytes;
+    totalAllocatedSlots += info.allocatedSlots;
+    totalEmptySlots += info.emptySlots;
+    if (info.quantization === 'int8') {
+      hasInt8 = true;
+    } else {
+      hasFloat32 = true;
+      estimatedInt8SavingsBytes += info.liveSlots * info.dimension * 3;
+    }
+    if (info.liveSlots > primarySlots || (info.liveSlots === primarySlots && dimension > (primaryDimension ?? 0))) {
+      primarySlots = info.liveSlots;
+      primaryDimension = dimension;
+    }
+    if (
+      info.legacyPartitionSchema ||
+      info.chunkSize !== VECTOR_TABLE_CHUNK_SIZE ||
+      (info.liveSlots === 0 && info.allocatedSlots > 0) ||
+      (info.sparseHoleRatio > DEFAULT_COMPACT_SPARSE_THRESHOLD && info.canShrinkChunks)
+    ) {
+      tableNeedsCompaction = true;
+    }
+  }
+
+  const sparseHoleRatio = totalAllocatedSlots > 0 ? totalEmptySlots / totalAllocatedSlots : 0;
+  const quantization = !hasFloat32 && !hasInt8
+    ? 'none'
+    : hasFloat32 && hasInt8
+      ? 'mixed'
+      : hasInt8
+        ? 'int8'
+        : 'float32';
+
+  const hasActiveList = Array.isArray(options?.activePaperIds);
+  const activeSet = hasActiveList
+    ? new Set(options.activePaperIds.map(canonicalPaperId).filter(Boolean))
+    : null;
+  const pausedSet = Array.isArray(options?.pausedPaperIds)
+    ? new Set(options.pausedPaperIds.map(canonicalPaperId).filter(Boolean))
+    : new Set();
+  const topN = Math.max(1, Math.min(100, Math.trunc(Number(options?.topN) || 10)));
+
+  const rows = db.prepare(`
+    SELECT
+      i.document_key AS documentKey,
+      i.source_type AS sourceType,
+      i.title AS title,
+      i.status AS status,
+      i.embedding_dimension AS dimension,
+      COALESCE(c.chunkCount, 0) AS chunkCount,
+      COALESCE(c.textBytes, 0) AS textBytes
+    FROM rag_indexes i
+    LEFT JOIN (
+      SELECT
+        document_key,
+        source_type,
+        COUNT(*) AS chunkCount,
+        COALESCE(SUM(LENGTH(CAST(text AS BLOB))), 0) AS textBytes
+      FROM rag_chunks
+      GROUP BY document_key, source_type
+    ) c ON c.document_key = i.document_key AND c.source_type = i.source_type
+  `).all();
+
+  let activeBytes = 0;
+  let pausedBytes = 0;
+  let pausedPaperCount = 0;
+  let dualSourceBytes = 0;
+  let dualSourceCount = 0;
+  let orphanBytes = 0;
+  let orphanCount = 0;
+  let orphanPaperCount = 0;
+
+  /** @type {Map<string, any>} */
+  const papers = new Map();
+
+  for (const row of rows) {
+    const docKey = cleanString(row.documentKey);
+    const sourceType = cleanString(row.sourceType);
+    const chunkCount = Number(row.chunkCount) || 0;
+    const bytesPerVec = vectorBytesPerRow(db, row.dimension, quantByDim);
+    const bytes = estimateSourcePayloadBytes(row.textBytes, chunkCount, bytesPerVec);
+
+    if (sourceType === 'note') {
+      activeBytes += bytes;
+      continue;
+    }
+
+    const paperId = canonicalPaperId(docKey) || docKey;
+    let entry = papers.get(paperId);
+    if (!entry) {
+      entry = {
+        paperId,
+        documentKey: docKey,
+        title: cleanString(row.title) || paperId,
+        bytes: 0,
+        mineruReady: false,
+        pdfTextBytes: 0,
+        hasPdfText: false,
+        chunkCount: 0,
+        indexRowCount: 0,
+        sourceTypes: new Set(),
+        isNonLibrary: isNonLibraryDocumentKey(docKey),
+      };
+      papers.set(paperId, entry);
+    }
+
+    if (cleanString(row.title) && (!entry.title || entry.title === entry.paperId)) {
+      entry.title = cleanString(row.title);
+    }
+    entry.bytes += bytes;
+    entry.chunkCount += chunkCount;
+    entry.indexRowCount += 1;
+    entry.sourceTypes.add(sourceType);
+    if (sourceType === 'mineru-markdown' && row.status === 'ready') {
+      entry.mineruReady = true;
+    }
+    if (sourceType === 'pdf-text') {
+      entry.hasPdfText = true;
+      entry.pdfTextBytes += bytes;
+    }
+  }
+
+  const topPaperCandidates = [];
+  for (const entry of papers.values()) {
+    const isOrphan = Boolean(activeSet && !entry.isNonLibrary && !activeSet.has(entry.paperId));
+    const isPaused = !isOrphan && pausedSet.has(entry.paperId);
+    const hasDualSource = entry.mineruReady && entry.hasPdfText;
+
+    if (isOrphan) {
+      orphanBytes += entry.bytes;
+      orphanCount += entry.indexRowCount;
+      orphanPaperCount += 1;
+    } else if (isPaused) {
+      pausedBytes += entry.bytes;
+      pausedPaperCount += 1;
+    } else if (hasDualSource) {
+      dualSourceCount += 1;
+      dualSourceBytes += entry.pdfTextBytes;
+      activeBytes += Math.max(0, entry.bytes - entry.pdfTextBytes);
+    } else {
+      activeBytes += entry.bytes;
+    }
+
+    topPaperCandidates.push({
+      paperId: entry.paperId,
+      documentKey: entry.documentKey,
+      title: entry.title,
+      bytes: entry.bytes,
+      ragBytes: entry.bytes,
+      chunkCount: entry.chunkCount,
+      sourceTypes: [...entry.sourceTypes].sort(),
+      hasDualSource,
+      paused: isPaused,
+      orphan: isOrphan,
+    });
+  }
+
+  topPaperCandidates.sort((left, right) =>
+    right.bytes - left.bytes || left.paperId.localeCompare(right.paperId),
+  );
+  const topPapers = topPaperCandidates.slice(0, topN);
+
+  const rawReclaimable = freelistBytes + orphanBytes + dualSourceBytes + sparseHoleBytes;
+  const reclaimableBytes = totalBytes > 0 ? Math.min(totalBytes, rawReclaimable) : rawReclaimable;
+  const needsCompaction = tableNeedsCompaction || freelistBytes >= Math.max(1024 * 1024, Math.floor(fileBytes * 0.15));
+
+  return {
+    fileBytes,
+    walBytes,
+    totalBytes,
+    freelistBytes,
+    reclaimableBytes,
+    activeBytes,
+    pausedBytes,
+    pausedPaperCount,
+    dualSourceBytes,
+    dualSourceCount,
+    orphanBytes,
+    orphanCount,
+    orphanPaperCount,
+    sparseHoleBytes,
+    sparseHoleRatio,
+    needsCompaction,
+    vectorInfo: {
+      dimensions,
+      primaryDimension,
+      quantization,
+      int8Supported: true,
+      estimatedInt8SavingsBytes,
+      tables: tableInfos,
+    },
+    topPapers,
+  };
+}
+
 module.exports = {
   DEFAULT_ORPHAN_STAGING_MAX_AGE_MS,
+  DEFAULT_RAG_SOURCE_MODE,
   MAX_AGENT_LOG_STRING_LENGTH,
   MAX_STALE_TEXT_INDEX_CACHE_ENTRIES,
+  RAG_SOURCE_MODES,
   backfillDocumentVectors,
+  computeDetailedStorageStats,
   countChunks,
   decodeEmbeddingValue,
   deleteDocumentSourceData,
   deleteVectorRowsByIds,
   documentVectorBackfillStatus,
+  evictSupersededPdfTextOnMineruReady,
   finalizeDocumentIndex,
   getDocumentIndexStatus,
   getStatus,
   indexDocument,
   indexedSourceRows,
+  isHybridRagSourceMode,
+  isNonLibraryDocumentKey,
   listIndexStatuses,
   listIndexedChunkIds,
   migrateFromLibraryRagIndexes,
@@ -1733,6 +2282,7 @@ module.exports = {
   normalizeDocumentKey,
   normalizeNonNegativeInteger,
   normalizeNullableInteger,
+  normalizeRagSourceMode,
   normalizeRequiredString,
   normalizeSourceType,
   cleanupOrphanStaging,
@@ -1743,8 +2293,10 @@ module.exports = {
   getStagingMeta,
   parseStoredSectionPath,
   prepareStagedRebuild,
+  pruneOrphanRagIndexes,
   rebuildAllDocumentVectors,
   rebuildDocumentVectors,
+  reclaimSupersededPdfText,
   removeDocumentIndex,
   removeNoteIndex,
   reportFailure,

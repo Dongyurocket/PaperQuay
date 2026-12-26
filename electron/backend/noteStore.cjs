@@ -4,6 +4,11 @@ const path = require('node:path');
 const { DatabaseSync, sqlStringLiteral, withTransaction } = require('./nodeSqlite.cjs');
 const { cleanString, id, now } = require('./utils.cjs');
 const { canonicalPaperId, isSamePaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
+const { appendNoteAnchorBlocks } = require('../../src/shared/noteAnchorBlocks.cjs');
+
+const MAX_REVISIONS_PER_NOTE = 20;
+const CHECKPOINT_MIN_INTERVAL_MS = 30_000;
+const CHECKPOINT_MIN_CHAR_DELTA = 40;
 
 const NOTE_TYPES = new Set(['highlight', 'area', 'standalone', 'ai-chat']);
 const NOTE_PAGE_KINDS = new Set([
@@ -143,6 +148,17 @@ function createSchema(db) {
       created_at INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE TABLE IF NOT EXISTS note_revisions (
+      id TEXT PRIMARY KEY,
+      note_id TEXT NOT NULL,
+      title TEXT NOT NULL,
+      content_json TEXT,
+      content_text TEXT,
+      reason TEXT NOT NULL DEFAULT 'checkpoint',
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE
+    );
   `);
 
   db.exec(`
@@ -157,6 +173,7 @@ function createSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_note_links_target ON note_links(target_note_id);
     CREATE INDEX IF NOT EXISTS idx_note_paper_links_paper_id ON note_paper_links(paper_id);
     CREATE INDEX IF NOT EXISTS idx_note_folders_parent ON note_folders(parent_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_note_revisions_note_created ON note_revisions(note_id, created_at DESC, id DESC);
   `);
 
   try {
@@ -519,7 +536,9 @@ function textFromJsonContent(value) {
 
     if (node.type === 'wikiLink') {
       const label = cleanString(node.attrs?.label || node.attrs?.noteTitle || node.attrs?.id);
-      if (label) chunks.push(`[[${label}]]`);
+      const heading = node.attrs?.heading ? `#${node.attrs.heading}` : '';
+      const alias = node.attrs?.alias ? `|${node.attrs.alias}` : '';
+      if (label) chunks.push(`[[${label}${heading}${alias}]]`);
     } else if (node.type === 'hashTag') {
       const tag = cleanString(node.attrs?.tag || node.attrs?.label);
       if (tag) chunks.push(`#${tag}`);
@@ -536,6 +555,9 @@ function textFromJsonContent(value) {
       const excerpt = cleanString(node.attrs?.excerpt);
       chunks.push(`引用 ${sourceTitle || sourceLabel} ${label}`);
       if (excerpt) chunks.push(excerpt);
+    } else if (node.type === 'inlineMath' || node.type === 'blockMath') {
+      const latex = cleanString(node.attrs?.latex);
+      if (latex) chunks.push(latex);
     } else if (node.type === 'noteComponentBlock') {
       const title = cleanString(node.attrs?.title);
       if (title) chunks.push(title);
@@ -584,19 +606,29 @@ function extractTagsFromText(text) {
 }
 
 /**
+ * 纯文本回退场景（无 contentJson）：剔除围栏代码、行内代码与 Markdown 锚点引用行。
+ * @param {string} text
+ * @returns {string}
+ */
+function stripPlainTextNonProse(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\n]+`/g, '\uFFFC')
+    .split(/\r?\n/)
+    .filter((line) => !/paperquay:\/\/anchor\//i.test(line))
+    .join('\n');
+}
+
+/**
  * 纯文本回退场景（无 contentJson）：跳过围栏代码、行内代码与 Markdown 锚点引用行后再提取标签。
  * @param {string} text
  * @returns {string[]}
  */
 function extractTagsFromPlainText(text) {
   if (!text) return [];
-  const cleaned = String(text)
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\n]+`/g, '\uFFFC')
-    .split(/\r?\n/)
-    .filter((line) => !/paperquay:\/\/anchor\//i.test(line))
-    .join('\n');
-  return extractTagsFromText(cleaned);
+  return extractTagsFromText(stripPlainTextNonProse(text));
 }
 
 /**
@@ -675,6 +707,34 @@ function extractInlineTags(contentJson, contentText, fallbackContent = '') {
   );
 }
 
+function wikiTarget(label) {
+  return label.split(/[|#]/, 1)[0].trim();
+}
+
+// Vault imports and older snapshots may still carry the full expression in label.
+function resolveWikiNodes(db, node) {
+  if (!node || TAG_SKIP_BLOCK_NODE_TYPES.has(node.type)) return;
+  if (node.type === 'wikiLink' && node.attrs) {
+    const attrs = node.attrs;
+    const raw = cleanString(attrs.label || attrs.noteTitle || attrs.title);
+    const label = wikiTarget(raw);
+    if (!label) return;
+    if (raw !== label) {
+      const [destination, ...alias] = raw.split('|');
+      attrs.label = label;
+      if (destination.includes('#')) attrs.heading = destination.slice(destination.indexOf('#') + 1).trim();
+      if (alias.length) attrs.alias = alias.join('|').trim();
+    }
+    if (!attrs.noteId && (!attrs.id || attrs.id === raw || attrs.id === label)) {
+      const id = findNoteIdByTitle(db, label);
+      if (id) Object.assign(attrs, { id, noteId: id });
+    }
+  }
+  if (Array.isArray(node.content)) {
+    for (const child of node.content) resolveWikiNodes(db, child);
+  }
+}
+
 function extractWikiTitlesFromText(text) {
   const output = [];
   const regex = /\[\[([^[\]\n]{1,160})\]\]/g;
@@ -701,6 +761,141 @@ function extractPaperRefsFromText(text) {
   return output;
 }
 
+function extractWikiTitlesFromPlainText(text) {
+  if (!text) return [];
+  return extractWikiTitlesFromText(stripPlainTextNonProse(text));
+}
+
+function extractPaperRefsFromPlainText(text) {
+  if (!text) return [];
+  return extractPaperRefsFromText(stripPlainTextNonProse(text));
+}
+
+/**
+ * 遍历 Tiptap AST 提取正文 [[双链]] 标题，整块跳过 codeBlock / noteAnchorBlock /
+ * noteAnchorLink / paperReference 以及带 code mark 的文本节点，避免代码与摘录污染 note_links。
+ * @param {any} value
+ * @returns {string[]}
+ */
+function extractWikiTitlesFromJsonContent(value) {
+  if (!value || typeof value !== 'object') return [];
+  /** @type {string[]} */
+  const output = [];
+  let buffer = '';
+
+  const flushBuffer = () => {
+    if (!buffer) return;
+    output.push(...extractWikiTitlesFromText(buffer));
+    buffer = '';
+  };
+
+  /** @param {any} node */
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (TAG_SKIP_BLOCK_NODE_TYPES.has(node.type)) {
+      flushBuffer();
+      return;
+    }
+    if (TAG_SKIP_INLINE_NODE_TYPES.has(node.type)) {
+      buffer += '\uFFFC';
+      return;
+    }
+    if (node.type === 'wikiLink') {
+      const noteId = cleanString(node.attrs?.noteId);
+      if (!noteId) {
+        const label = cleanString(node.attrs?.label || node.attrs?.noteTitle || node.attrs?.title);
+        if (label) output.push(label);
+      }
+      buffer += '\uFFFC';
+      return;
+    }
+    if (node.type === 'hardBreak') {
+      buffer += '\n';
+      return;
+    }
+    if (typeof node.text === 'string') {
+      const hasCodeMark = Array.isArray(node.marks)
+        && node.marks.some((/** @type {any} */ mark) => mark && mark.type === 'code');
+      buffer += hasCodeMark ? '\uFFFC' : node.text;
+      return;
+    }
+
+    const isBlock = TAG_BLOCK_NODE_TYPES.has(node.type);
+    if (isBlock) flushBuffer();
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) visit(child);
+    } else if (!isBlock) {
+      buffer += '\uFFFC';
+    }
+    if (isBlock) flushBuffer();
+  };
+
+  visit(value);
+  flushBuffer();
+  return output;
+}
+
+/**
+ * 遍历 Tiptap AST 提取正文 @paperId 引用，整块跳过 codeBlock / noteAnchorBlock /
+ * noteAnchorLink 以及带 code mark 的文本节点，避免代码中 `@param` 污染 note_paper_links。
+ * @param {any} value
+ * @returns {string[]}
+ */
+function extractPaperRefsFromJsonContent(value) {
+  if (!value || typeof value !== 'object') return [];
+  /** @type {string[]} */
+  const output = [];
+  let buffer = '';
+
+  const flushBuffer = () => {
+    if (!buffer) return;
+    output.push(...extractPaperRefsFromText(buffer));
+    buffer = '';
+  };
+
+  /** @param {any} node */
+  const visit = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (TAG_SKIP_BLOCK_NODE_TYPES.has(node.type)) {
+      flushBuffer();
+      return;
+    }
+    if (node.type === 'noteAnchorLink') {
+      buffer += '\uFFFC';
+      return;
+    }
+    if (node.type === 'paperReference') {
+      const paperId = normalizeNotePaperId(node.attrs?.paperId || node.attrs?.id);
+      if (paperId) output.push(paperId);
+      buffer += '\uFFFC';
+      return;
+    }
+    if (node.type === 'hardBreak') {
+      buffer += '\n';
+      return;
+    }
+    if (typeof node.text === 'string') {
+      const hasCodeMark = Array.isArray(node.marks)
+        && node.marks.some((/** @type {any} */ mark) => mark && mark.type === 'code');
+      buffer += hasCodeMark ? '\uFFFC' : node.text;
+      return;
+    }
+
+    const isBlock = TAG_BLOCK_NODE_TYPES.has(node.type);
+    if (isBlock) flushBuffer();
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) visit(child);
+    } else if (!isBlock) {
+      buffer += '\uFFFC';
+    }
+    if (isBlock) flushBuffer();
+  };
+
+  visit(value);
+  flushBuffer();
+  return output;
+}
+
 function countWords(text) {
   const normalized = cleanString(text);
   if (!normalized) return 0;
@@ -717,6 +912,7 @@ function normalizeContentJson(value, fallback) {
 
 function extractWikiLinkIds(value, output = []) {
   if (!value || typeof value !== 'object') return output;
+  if (TAG_SKIP_BLOCK_NODE_TYPES.has(value.type)) return output;
   if (value.type === 'wikiLink') {
     const noteId = cleanString(value.attrs?.noteId || value.attrs?.id);
     if (noteId && !output.includes(noteId)) output.push(noteId);
@@ -735,6 +931,7 @@ function extractWikiLinkIds(value, output = []) {
  */
 function extractPaperReferenceIds(value, output = []) {
   if (!value || typeof value !== 'object') return output;
+  if (TAG_SKIP_BLOCK_NODE_TYPES.has(value.type)) return output;
   if (value.type === 'paperReference') {
     const paperId = normalizeNotePaperId(value.attrs?.paperId || value.attrs?.id);
     if (paperId && !output.includes(paperId)) output.push(paperId);
@@ -743,6 +940,64 @@ function extractPaperReferenceIds(value, output = []) {
     extractPaperReferenceIds(child, output);
   }
   return output;
+}
+
+/**
+ * ADR-0002 摘录锚点不可变守卫：强制把 contentJson 内 noteAnchorBlock 的原文快照、
+ * 来源标题等受保护字段归一为权威 anchors[] 中的规范值，防止 MCP 或版本回滚篡改原文证据。
+ * @param {any} contentJson
+ * @param {Array<Record<string, any>>} anchors
+ * @returns {any}
+ */
+function enforceCanonicalAnchorNodes(contentJson, anchors) {
+  if (!contentJson || typeof contentJson !== 'object') return contentJson;
+  const anchorsById = new Map();
+  for (const anchor of Array.isArray(anchors) ? anchors : []) {
+    const anchorId = cleanString(anchor?.id);
+    if (anchorId) anchorsById.set(anchorId, anchor);
+  }
+  if (anchorsById.size === 0) return contentJson;
+
+  /** @param {any} node */
+  const cloneAndNormalize = (node) => {
+    if (!node || typeof node !== 'object') return node;
+    if (node.type === 'noteAnchorBlock') {
+      const anchorId = cleanString(node.attrs?.anchorId);
+      const canonical = anchorId ? anchorsById.get(anchorId) : null;
+      if (!canonical) return node;
+      const canonicalExcerpt = typeof canonical.excerpt === 'string' ? canonical.excerpt : '';
+      const nextAttrs = {
+        ...(node.attrs && typeof node.attrs === 'object' ? node.attrs : {}),
+        anchorId: canonical.id,
+        excerpt: canonicalExcerpt,
+        ...(cleanString(canonical.sourceTitle) ? { sourceTitle: cleanString(canonical.sourceTitle) } : {}),
+        ...(cleanString(canonical.label) ? { label: cleanString(canonical.label) } : {}),
+      };
+      /** @type {Record<string, any>} */
+      const nextNode = { ...node, attrs: nextAttrs };
+      if (Array.isArray(node.content)) {
+        const nestedText = textFromJsonContent({ type: 'doc', content: node.content });
+        if (nestedText !== cleanString(canonicalExcerpt)) {
+          nextNode.content = [
+            {
+              type: 'paragraph',
+              content: canonicalExcerpt ? [{ type: 'text', text: canonicalExcerpt }] : [],
+            },
+          ];
+        }
+      }
+      return nextNode;
+    }
+    if (Array.isArray(node.content)) {
+      return {
+        ...node,
+        content: node.content.map(cloneAndNormalize),
+      };
+    }
+    return node;
+  };
+
+  return cloneAndNormalize(contentJson);
 }
 
 /** 结构化正文中的锚点 id：锚点块与锚点行内链接都算，供写入时校验不丢锚点。 */
@@ -819,7 +1074,7 @@ function normalizeNoteInput(input, existing = null) {
   const hasAnyBodyChange = !existing || hasContentPatch || hasContentTextPatch;
 
   const contentJson = hasJsonPatch
-    ? normalizeContentJson(input.contentJson, null)
+    ? structuredClone(normalizeContentJson(input.contentJson, null))
     : hasContentPatch || (Boolean(existing) && hasContentTextPatch)
       ? null
       : normalizeContentJson(undefined, existing?.contentJson);
@@ -901,20 +1156,26 @@ function normalizeNoteInput(input, existing = null) {
   } else {
     explicitTags = normalizeTags(existing?.tags);
   }
+  const extractedWikiTitles = contentJson
+    ? extractWikiTitlesFromJsonContent(contentJson)
+    : extractWikiTitlesFromPlainText(contentText);
   const linkedNoteTitles = normalizeStringList([
     ...normalizeStringList(input?.linkedNoteTitles),
-    ...extractWikiTitlesFromText(contentText),
-  ]);
+    ...extractedWikiTitles,
+  ].map(wikiTarget));
   const hasExplicitLinkedPaperIds = input?.linkedPaperIds !== undefined && input?.linkedPaperIds !== null;
   const baseLinkedPaperIds = hasExplicitLinkedPaperIds
     ? normalizeStringList(input.linkedPaperIds)
     : hasAnyBodyChange
       ? []
       : normalizeStringList(existing?.linkedPaperIds);
+  const extractedPaperRefs = contentJson
+    ? extractPaperRefsFromJsonContent(contentJson)
+    : extractPaperRefsFromPlainText(contentText);
   const linkedPaperIds = normalizeStringList([
     ...baseLinkedPaperIds.map(normalizeNotePaperId),
     ...extractPaperReferenceIds(contentJson),
-    ...extractPaperRefsFromText(contentText).map(normalizeNotePaperId),
+    ...extractedPaperRefs.map(normalizeNotePaperId),
   ]);
   const hasExplicitLinkedNoteIds = input?.linkedNoteIds !== undefined && input?.linkedNoteIds !== null;
   const baseLinkedNoteIds = hasExplicitLinkedNoteIds
@@ -1056,10 +1317,12 @@ function linkRowsBySourceId(db, noteIds) {
 
   const placeholders = noteIds.map(() => '?').join(',');
   const rows = db.prepare(`
-    SELECT source_note_id, target_note_id
-    FROM note_links
-    WHERE source_note_id IN (${placeholders})
-    ORDER BY target_note_id
+    SELECT link.source_note_id, link.target_note_id
+    FROM note_links AS link
+    INNER JOIN notes AS target ON target.id = link.target_note_id
+    WHERE link.source_note_id IN (${placeholders})
+      AND target.deleted_at IS NULL
+    ORDER BY link.target_note_id
   `).all(...noteIds);
 
   for (const row of rows) {
@@ -1085,8 +1348,10 @@ function backlinkRowsByTargetId(db, noteIds) {
       source.updated_at AS source_updated_at
     FROM note_links AS link
     INNER JOIN notes AS source ON source.id = link.source_note_id
+    INNER JOIN notes AS target ON target.id = link.target_note_id
     WHERE link.target_note_id IN (${placeholders})
       AND source.deleted_at IS NULL
+      AND target.deleted_at IS NULL
     ORDER BY source.updated_at DESC
   `).all(...noteIds);
 
@@ -1222,6 +1487,7 @@ function saveRelations(db, note) {
 }
 
 function upsertNote(db, note) {
+  resolveWikiNodes(db, note.contentJson);
   db.prepare(`
     INSERT INTO notes (
       id,
@@ -1348,6 +1614,91 @@ function rowToFolder(row) {
   };
 }
 
+function rowToRevision(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    noteId: row.note_id,
+    title: row.title ?? '',
+    contentJson: parseJson(row.content_json, null),
+    contentText: row.content_text ?? '',
+    reason: row.reason || 'checkpoint',
+    createdAt: Number(row.created_at) || 0,
+  };
+}
+
+function insertNoteRevision(db, note, reason = 'checkpoint') {
+  if (!note || !note.id) return null;
+  const latest = db.prepare(`
+    SELECT created_at
+    FROM note_revisions
+    WHERE note_id = ?
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+  `).get(note.id);
+  const createdAt = Math.max(now(), (Number(latest?.created_at) || 0) + 1);
+  const revisionId = id('note-rev');
+  const title = cleanString(note.title);
+  const contentJsonStr = toJson(note.contentJson);
+  const contentText = String(note.contentText ?? note.content ?? '');
+  const cleanReason = cleanString(reason) || 'checkpoint';
+
+  db.prepare(`
+    INSERT INTO note_revisions (id, note_id, title, content_json, content_text, reason, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(revisionId, note.id, title, contentJsonStr, contentText, cleanReason, createdAt);
+
+  db.prepare(`
+    DELETE FROM note_revisions
+    WHERE note_id = ?
+      AND id NOT IN (
+        SELECT id
+        FROM note_revisions
+        WHERE note_id = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?
+      )
+  `).run(note.id, note.id, MAX_REVISIONS_PER_NOTE);
+
+  return rowToRevision(db.prepare('SELECT * FROM note_revisions WHERE id = ?').get(revisionId));
+}
+
+function shouldAutoCheckpoint(db, existing, next) {
+  if (!existing || !next) return false;
+  const prevTitle = cleanString(existing.title);
+  const nextTitle = cleanString(next.title);
+  const prevText = String(existing.contentText ?? existing.content ?? '');
+  const nextText = String(next.contentText ?? next.content ?? '');
+  const prevJson = toJson(existing.contentJson);
+  const nextJson = toJson(next.contentJson);
+  if (prevTitle === nextTitle && prevText === nextText && prevJson === nextJson) {
+    return false;
+  }
+
+  const latest = db.prepare(`
+    SELECT title, content_json, content_text, created_at
+    FROM note_revisions
+    WHERE note_id = ?
+    ORDER BY created_at DESC, id DESC
+    LIMIT 1
+  `).get(existing.id);
+
+  if (!latest) return true;
+  if (
+    cleanString(latest.title) === prevTitle
+    && String(latest.content_text ?? '') === prevText
+    && (latest.content_json ?? null) === prevJson
+  ) {
+    return false;
+  }
+
+  const elapsed = now() - (Number(latest.created_at) || 0);
+  const charDelta = Math.abs(nextText.length - prevText.length);
+  return prevTitle !== nextTitle
+    || charDelta >= CHECKPOINT_MIN_CHAR_DELTA
+    || elapsed >= CHECKPOINT_MIN_INTERVAL_MS;
+}
+
 // MCP 只读路径复用这两个查询：它们不建库、不迁移，表缺失时按空结果处理。
 function queryNoteTags(db, request = {}) {
   if (getTableColumns(db, 'note_tags').size === 0) return [];
@@ -1400,6 +1751,71 @@ function getFolderDescendantIds(db, folderId) {
     }
   }
   return ids;
+}
+
+/** @param {string} title */
+function mentionPattern(title) {
+  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const word = '[\\p{L}\\p{M}\\p{N}_]';
+  const cjk = '[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]';
+  const boundary = new RegExp(`^(?!${cjk})${word}$`, 'u');
+  const chars = Array.from(title);
+  const left = boundary.test(chars[0]) ? `(?<!${word})|(?<=${cjk})` : '';
+  const right = boundary.test(chars[chars.length - 1]) ? `(?!${word})|(?=${cjk})` : '';
+  return new RegExp(`(?:${left})${escaped}(?:${right})`, 'iu');
+}
+
+function findMention(node, pattern, indices = []) {
+  if (!node || TAG_SKIP_BLOCK_NODE_TYPES.has(node.type) ||
+      ['wikiLink', 'noteAnchorLink', 'paperReference'].includes(node.type)) return null;
+  if (node.type === 'text' && !node.marks?.some((mark) => ['code', 'link'].includes(mark.type))) {
+    // Mask syntax without changing UTF-16 offsets used for the subsequent edit.
+    const text = node.text || '';
+    const prose = text.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`|\[\[[^\]\n]*\]\]|!?\[[^\]\n]*\]\([^)\n]*\)|https?:\/\/\S+|@[\w:-]+/g,
+      (token) => '\uFFFC'.repeat(token.length));
+    const match = pattern.exec(prose);
+    if (match) {
+      const offset = match.index;
+      return {
+        indices, offset, matched: match[0], nodeCount: 1,
+        snippet: text.slice(Math.max(0, offset - 36), offset + match[0].length + 48),
+      };
+    }
+  }
+  if (Array.isArray(node.content)) {
+    // Adjacent marks can split a word across several text nodes. Match the entire run
+    // before mapping the exact affected span back to its first and last node.
+    const isProse = (child) => child?.type === 'text' &&
+      !child.marks?.some((mark) => mark.type === 'code' || mark.type === 'link');
+    for (let index = 0; index < node.content.length;) {
+      if (!isProse(node.content[index])) {
+        const hit = findMention(node.content[index], pattern, [...indices, index]);
+        if (hit) return hit;
+        index++;
+        continue;
+      }
+      const start = index;
+      let text = '';
+      while (isProse(node.content[index])) {
+        text += node.content[index].text;
+        index++;
+      }
+      const hit = findMention({ type: 'text', text }, pattern);
+      if (!hit) continue;
+      let first = start;
+      while (first < index - 1 && hit.offset >= node.content[first].text.length) {
+        hit.offset -= node.content[first].text.length;
+        first++;
+      }
+      let length = node.content[first].text.length;
+      while (first + hit.nodeCount < index && length < hit.offset + hit.matched.length) {
+        length += node.content[first + hit.nodeCount].text.length;
+        hit.nodeCount++;
+      }
+      return { ...hit, indices: [...indices, first] };
+    }
+  }
+  return null;
 }
 
 function createNoteStore(appPaths) {
@@ -1530,6 +1946,9 @@ function createNoteStore(appPaths) {
         (existing.deletedAt || existing.updatedAt !== request.expectedUpdatedAt)) {
         throw noteConflictError('笔记已被其他操作修改，请刷新或确认后重试。');
       }
+      if (existing.deletedAt) {
+        throw noteTargetError('NOTE_DELETED', `Note is in trash and cannot be updated: ${noteId}`, { noteId });
+      }
 
       // 只在显式移动文件夹时校验：历史笔记可能已绑定被删除的 folder，不应阻塞其他字段更新。
       if (request?.patch && Object.prototype.hasOwnProperty.call(request.patch, 'folderId')) {
@@ -1551,8 +1970,202 @@ function createNoteStore(appPaths) {
         });
       }
 
+      const explicitReason = cleanString(request?.revisionReason);
+      if (explicitReason) {
+        insertNoteRevision(db, existing, explicitReason);
+      } else if (shouldAutoCheckpoint(db, existing, note)) {
+        insertNoteRevision(db, existing, 'checkpoint');
+      }
+
       upsertNote(db, note);
       return getNoteById(db, note.id, { includeDeleted: true });
+    });
+    notifyMutation(saved);
+    return saved;
+  }
+
+  function listTrashedNotes(request = {}) {
+    const limit = Math.max(1, Math.min(5000, Math.trunc(Number(request?.limit)) || 500));
+    const rows = db.prepare(`
+      SELECT *
+      FROM notes
+      WHERE deleted_at IS NOT NULL
+      ORDER BY deleted_at DESC, updated_at DESC, id ASC
+      LIMIT ?
+    `).all(limit);
+    return hydrateNotes(db, rows);
+  }
+
+  function restoreNote(request) {
+    const noteId = cleanString(request?.id);
+    if (!noteId) throw new Error('note id is required');
+
+    const restored = withTransaction(db, () => {
+      const existing = getNoteById(db, noteId, { includeDeleted: true });
+      if (!existing) throw new Error(`Note does not exist: ${noteId}`);
+      if (!existing.deletedAt) return existing;
+
+      let folderId = existing.folderId ?? null;
+      if (folderId) {
+        const folderExists = db.prepare('SELECT id FROM note_folders WHERE id = ?').get(folderId);
+        if (!folderExists) folderId = null;
+      }
+
+      const nextNote = normalizeNoteInput({
+        id: noteId,
+        deletedAt: null,
+        folderId,
+      }, { ...existing, deletedAt: null, folderId });
+      nextNote.deletedAt = null;
+      upsertNote(db, nextNote);
+      return getNoteById(db, noteId);
+    });
+    notifyMutation(restored);
+    return restored;
+  }
+
+  function purgeNote(request) {
+    const noteId = cleanString(request?.id);
+    if (!noteId) throw new Error('note id is required');
+
+    const purged = withTransaction(db, () => {
+      const row = db.prepare('SELECT id, deleted_at FROM notes WHERE id = ?').get(noteId);
+      if (!row) return false;
+      if (row.deleted_at === null || row.deleted_at === undefined) {
+        throw noteTargetError('NOTE_NOT_DELETED', `Note must be in trash before purging: ${noteId}`, { noteId });
+      }
+      deleteFtsRow(db, noteId);
+      db.prepare('DELETE FROM note_revisions WHERE note_id = ?').run(noteId);
+      db.prepare('DELETE FROM note_tags WHERE note_id = ?').run(noteId);
+      db.prepare('DELETE FROM note_links WHERE source_note_id = ? OR target_note_id = ?').run(noteId, noteId);
+      db.prepare('DELETE FROM note_paper_links WHERE note_id = ?').run(noteId);
+      db.prepare('DELETE FROM notes WHERE id = ?').run(noteId);
+      return true;
+    });
+    if (purged) {
+      notifyMutation({ id: noteId, deletedAt: now(), purged: true });
+    }
+    return { purged };
+  }
+
+  function emptyTrash(request = {}) {
+    const hasRetention = request?.olderThanDays !== undefined && request?.olderThanDays !== null;
+    let cutoff = null;
+    if (hasRetention) {
+      const days = Number(request.olderThanDays);
+      if (!Number.isFinite(days) || days < 0) {
+        throw new Error('olderThanDays must be a non-negative number');
+      }
+      cutoff = now() - Math.floor(days * 24 * 60 * 60 * 1000);
+    }
+
+    const purgedIds = withTransaction(db, () => {
+      const rows = cutoff === null
+        ? db.prepare('SELECT id FROM notes WHERE deleted_at IS NOT NULL').all()
+        : db.prepare('SELECT id FROM notes WHERE deleted_at IS NOT NULL AND deleted_at <= ?').all(cutoff);
+      const ids = rows.map((row) => row.id);
+      if (ids.length === 0) return [];
+      for (const noteId of ids) {
+        deleteFtsRow(db, noteId);
+        db.prepare('DELETE FROM note_revisions WHERE note_id = ?').run(noteId);
+        db.prepare('DELETE FROM note_tags WHERE note_id = ?').run(noteId);
+        db.prepare('DELETE FROM note_links WHERE source_note_id = ? OR target_note_id = ?').run(noteId, noteId);
+        db.prepare('DELETE FROM note_paper_links WHERE note_id = ?').run(noteId);
+        db.prepare('DELETE FROM notes WHERE id = ?').run(noteId);
+      }
+      return ids;
+    });
+    const timestamp = now();
+    for (const noteId of purgedIds) {
+      notifyMutation({ id: noteId, deletedAt: timestamp, purged: true });
+    }
+    return { purgedCount: purgedIds.length };
+  }
+
+  function saveRevision(request) {
+    const noteId = cleanString(request?.noteId ?? request?.id);
+    if (!noteId) throw new Error('noteId is required');
+    const reason = cleanString(request?.reason) || 'manual';
+
+    return withTransaction(db, () => {
+      const existing = getNoteById(db, noteId, { includeDeleted: false });
+      if (!existing) throw new Error(`Note does not exist: ${noteId}`);
+      return insertNoteRevision(db, existing, reason);
+    });
+  }
+
+  function listRevisions(request) {
+    const noteId = cleanString(request?.noteId ?? request?.id);
+    if (!noteId) throw new Error('noteId is required');
+    const limit = Math.max(1, Math.min(100, Math.trunc(Number(request?.limit)) || MAX_REVISIONS_PER_NOTE));
+    const rows = db.prepare(`
+      SELECT *
+      FROM note_revisions
+      WHERE note_id = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    `).all(noteId, limit);
+    return rows.map(rowToRevision);
+  }
+
+  function restoreRevision(request) {
+    const noteId = cleanString(request?.noteId);
+    const revisionId = cleanString(request?.revisionId);
+    if (!noteId) throw new Error('noteId is required');
+    if (!revisionId) throw new Error('revisionId is required');
+
+    const saved = withTransaction(db, () => {
+      const existing = getNoteById(db, noteId, { includeDeleted: true });
+      if (!existing) throw new Error(`Note does not exist: ${noteId}`);
+      if (request?.expectedUpdatedAt !== undefined && request?.expectedUpdatedAt !== null &&
+        (existing.deletedAt || existing.updatedAt !== Number(request.expectedUpdatedAt))) {
+        throw noteConflictError('笔记已被其他操作修改，请刷新或确认后重试。');
+      }
+      if (existing.deletedAt) {
+        throw noteTargetError('NOTE_DELETED', `Note is in trash and cannot restore revision: ${noteId}`, { noteId });
+      }
+
+      const revRow = db.prepare('SELECT * FROM note_revisions WHERE id = ? AND note_id = ?').get(revisionId, noteId);
+      if (!revRow) {
+        throw noteTargetError('REVISION_NOT_FOUND', `Revision does not exist: ${revisionId}`, { noteId, revisionId });
+      }
+
+      insertNoteRevision(db, existing, 'pre_restore');
+
+      const canonicalAnchors = Array.isArray(existing.anchors) ? existing.anchors : [];
+      let restoredJson = parseJson(revRow.content_json, null);
+      if (restoredJson && typeof restoredJson === 'object' && canonicalAnchors.length > 0) {
+        restoredJson = enforceCanonicalAnchorNodes(restoredJson, canonicalAnchors);
+        const presentAnchorIds = extractNoteAnchorIds(restoredJson);
+        const missingAnchors = canonicalAnchors.filter(
+          (anchor) => anchor?.id && !presentAnchorIds.has(anchor.id),
+        );
+        if (missingAnchors.length > 0) {
+          restoredJson = appendNoteAnchorBlocks(restoredJson, missingAnchors);
+        }
+      }
+
+      const patch = restoredJson
+        ? {
+            title: revRow.title ?? '',
+            contentJson: restoredJson,
+            content: '',
+            contentText: null,
+            contentHtml: null,
+            anchors: canonicalAnchors,
+          }
+        : {
+            title: revRow.title ?? '',
+            contentJson: null,
+            content: revRow.content_text ?? '',
+            contentText: revRow.content_text ?? '',
+            contentHtml: null,
+            anchors: canonicalAnchors,
+          };
+
+      const nextNote = normalizeNoteInput({ ...patch, id: noteId }, existing);
+      upsertNote(db, nextNote);
+      return getNoteById(db, noteId);
     });
     notifyMutation(saved);
     return saved;
@@ -1668,10 +2281,10 @@ function createNoteStore(appPaths) {
       }
 
       const affectedNoteIds = db.prepare(
-        `SELECT id FROM notes WHERE folder_id IN (${placeholders})`,
+        `SELECT id FROM notes WHERE folder_id IN (${placeholders}) AND deleted_at IS NULL`,
       ).all(...removedIds).map((row) => row.id);
       const timestamp = now();
-      db.prepare(`UPDATE notes SET folder_id = NULL, updated_at = MAX(?, updated_at + 1) WHERE folder_id IN (${placeholders})`)
+      db.prepare(`UPDATE notes SET folder_id = NULL, updated_at = MAX(?, updated_at + 1) WHERE folder_id IN (${placeholders}) AND deleted_at IS NULL`)
         .run(timestamp, ...removedIds);
       db.prepare(`DELETE FROM note_folders WHERE id IN (${placeholders})`).run(...removedIds);
       const notes = affectedNoteIds.map((noteId) => {
@@ -1713,8 +2326,39 @@ function createNoteStore(appPaths) {
       if (!noteId) return [];
       return backlinkRowsByTargetId(db, [noteId]).get(noteId) ?? [];
     },
+    listUnlinkedMentions({ noteId }) {
+      const target = getNoteById(db, noteId);
+      if (!target || Array.from(target.title).length < 2) return [];
+      const pattern = mentionPattern(target.title);
+      // Avoid loading large embedded image payloads for unrelated documents.
+      // Stored plain text may add spaces between differently marked runs.
+      const compactTitle = target.title.replace(/\s/g, '').toLowerCase();
+      const readBody = db.prepare('SELECT content_json FROM notes WHERE id = ?');
+      const rows = db.prepare(`
+        SELECT id, title, updated_at, coalesce(nullif(content_text, ''), content, '') AS prose
+        FROM notes n WHERE deleted_at IS NULL AND id <> ?
+          AND NOT EXISTS (SELECT 1 FROM note_links WHERE source_note_id = n.id AND target_note_id = ?)
+        ORDER BY updated_at DESC
+      `).iterate(noteId, noteId);
+      const matches = [];
+      for (const row of rows) {
+        const text = String(row.prose);
+        if (text && !pattern.test(text) && !text.replace(/\s/g, '').toLowerCase().includes(compactTitle)) continue;
+        const root = parseJson(readBody.get(row.id)?.content_json, null) || { type: 'text', text };
+        const match = findMention(root, pattern);
+        if (match) matches.push({ id: row.id, title: row.title, updatedAt: row.updated_at, ...match });
+      }
+      return matches;
+    },
     listNotes,
     listAllNotes,
+    listTrashedNotes,
+    restoreNote,
+    purgeNote,
+    emptyTrash,
+    saveRevision,
+    listRevisions,
+    restoreRevision,
     listTags,
     updateNote,
     snapshotTo(targetPath) {
@@ -1749,4 +2393,6 @@ module.exports = {
   queryNoteFolders,
   extractNoteAnchorIds,
   extractTagsFromJsonContent,
+  extractPaperRefsFromJsonContent,
+  enforceCanonicalAnchorNodes,
 };

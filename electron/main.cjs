@@ -5,6 +5,8 @@ const { createBackend } = require('./backend.cjs');
 const { createAppPaths } = require('./backend/libraryStore.cjs');
 const {
   MAX_CLIPBOARD_TEXT_LENGTH,
+  MAIN_PROCESS_RENDERER_COMMANDS,
+  validateIpcArgs,
   SYNCHRONOUS_RENDERER_COMMANDS,
   isRendererCommandAllowed,
 } = require('./ipcAllowlist.cjs');
@@ -34,6 +36,26 @@ let backend = null;
 let desktopMarkerDataDir = null;
 let externalWriteWatcher = null;
 let rendererRestorePayload = null;
+let restoringAtStartup = false;
+
+async function applyStartupRestore(backupImport, appPaths) {
+  const root = appPaths.userDataDir || path.dirname(appPaths.dataDir);
+  let progress;
+  try {
+    if (fs.existsSync(path.join(root, 'PaperQuay-restore', 'pending.json'))) {
+      restoringAtStartup = true;
+      progress = new BrowserWindow({
+        width: 410, height: 150, resizable: false, autoHideMenuBar: true, closable: false,
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+      });
+      const html = '<meta charset="utf-8"><title>PaperQuay</title><body style="font:16px system-ui;text-align:center;padding:18px">正在恢复备份，请稍候…<p><progress></progress>';
+      void progress.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)).catch(console.warn);
+    }
+    return await backupImport.applyPendingBackupRestore(appPaths, { app, dialog });
+  } finally {
+    if (progress && !progress.isDestroyed()) progress.destroy();
+  }
+}
 let restoreResumeLockFile = null;
 let singleInstanceLockAcquired = false;
 let mainWindowContentsId = null;
@@ -313,11 +335,6 @@ function createWindow() {
  * sandbox:true 的 preload 无法 require clipboard；剪贴板读写统一由主进程执行。
  * 文本只接受字符串并限制长度，避免渲染层把超大字符串塞进主进程或系统剪贴板。
  */
-const MAIN_PROCESS_RENDERER_COMMANDS = new Set([
-  'clipboard_read_text',
-  'clipboard_write_text',
-]);
-
 function readClipboardText() {
   try {
     const text = clipboard.readText();
@@ -332,12 +349,16 @@ function writeClipboardText(args) {
   if (typeof text !== 'string') {
     throw new Error('IPC_INVALID_ARGS: clipboard_write_text: args.text: expected string');
   }
+  validateIpcArgs('clipboard_write_text', args);
   clipboard.writeText(text.slice(0, MAX_CLIPBOARD_TEXT_LENGTH));
   return { ok: true };
 }
 
 function runMainProcessRendererCommand(command, args) {
-  if (command === 'clipboard_read_text') return readClipboardText();
+  if (command === 'clipboard_read_text') {
+    validateIpcArgs(command, args);
+    return readClipboardText();
+  }
   if (command === 'clipboard_write_text') return writeClipboardText(args);
   throw new Error(`Unsupported main-process command: ${String(command)}`);
 }
@@ -518,7 +539,7 @@ app.whenReady().then(async () => {
     desktopMarkerDataDir = appPaths.dataDir;
 
     const backupImport = require('./backend/backupImport.cjs');
-    const restoreResult = await backupImport.applyPendingBackupRestore(appPaths, { app, dialog });
+    const restoreResult = await applyStartupRestore(backupImport, appPaths);
     if (restoreResult?.error) {
       throw Object.assign(new Error('A pending backup restore record is invalid. Local data was not opened; inspect PaperQuay-restore/pending.error.json.'), { code: 'PENDING_CHECKSUM_INVALID' });
     }
@@ -574,6 +595,7 @@ app.whenReady().then(async () => {
   }
 
   createWindow();
+  restoringAtStartup = false;
   perfMark('window:created');
   perfMeasure('startup:window-created', 'app:ready');
 
@@ -589,6 +611,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
+  if (restoringAtStartup) return;
   if (process.platform !== 'darwin') {
     app.quit();
   }
@@ -596,47 +619,56 @@ app.on('window-all-closed', () => {
 
 let quitInProgress = false;
 let quitFinished = false;
+/** @type {Promise<any> | null} */
+let shutdownForRestartPromise = null;
 
 async function shutdownForRestart({ timeoutMs = 5000 } = {}) {
   if (quitFinished) {
     return { drained: true, alreadyClosed: true };
   }
+  if (shutdownForRestartPromise) {
+    return shutdownForRestartPromise;
+  }
   quitInProgress = true;
   externalWriteWatcher?.close();
   externalWriteWatcher = null;
 
-  let summary = {
-    drained: true,
-    timedOut: false,
-    pending: 0,
-    ragStoreClosed: true,
-    ragStoreCloseTimedOut: false,
-  };
-  try {
-    if (backend && typeof backend.shutdown === 'function') {
-      summary = await backend.shutdown({ timeoutMs });
-    } else if (backend && typeof backend.close === 'function') {
-      await backend.close();
-    }
-  } catch (error) {
-    console.warn('[paperquay] Graceful backend shutdown before restart failed.', error);
-  } finally {
+  shutdownForRestartPromise = (async () => {
+    let summary = {
+      drained: true,
+      timedOut: false,
+      pending: 0,
+      ragStoreClosed: true,
+      ragStoreCloseTimedOut: false,
+    };
     try {
-      await backend?.close?.();
-    } catch {}
-  }
-
-  if (desktopMarkerDataDir) {
-    try {
-      removeDesktopRunMarker(desktopMarkerDataDir);
+      if (backend && typeof backend.shutdown === 'function') {
+        summary = await backend.shutdown({ timeoutMs });
+      } else if (backend && typeof backend.close === 'function') {
+        await backend.close();
+      }
     } catch (error) {
-      console.warn('[paperquay] Failed to remove the desktop run marker before restart.', error);
+      console.warn('[paperquay] Graceful backend shutdown before restart failed.', error);
+    } finally {
+      try {
+        await backend?.close?.();
+      } catch {}
     }
-    desktopMarkerDataDir = null;
-  }
-  releaseRestoreResumeLock();
-  quitFinished = true;
-  return summary;
+
+    if (desktopMarkerDataDir) {
+      try {
+        removeDesktopRunMarker(desktopMarkerDataDir);
+      } catch (error) {
+        console.warn('[paperquay] Failed to remove the desktop run marker before restart.', error);
+      }
+      desktopMarkerDataDir = null;
+    }
+    releaseRestoreResumeLock();
+    quitFinished = true;
+    return summary;
+  })();
+
+  return shutdownForRestartPromise;
 }
 
 app.on('before-quit', (event) => {

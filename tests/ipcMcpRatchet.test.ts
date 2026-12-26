@@ -55,6 +55,9 @@ test('IPC bidirectional ratchet: RENDERER_ALLOWED_COMMANDS matches createBackend
     ]);
     const allowlisted = new Set<string>(RENDERER_ALLOWED_COMMANDS);
 
+    const { COMMAND_SCHEMAS } = require('../electron/ipcCommandManifest.cjs');
+    const MAX_UNTYPED_IPC_COMMANDS = 0;
+    assert.equal([...registered].filter((name) => !COMMAND_SCHEMAS[name]?.args).length, MAX_UNTYPED_IPC_COMMANDS);
     const allowlistedButUnregistered = [...allowlisted].filter((cmd) => !registered.has(cmd)).sort();
     const registeredButNotAllowlisted = [...registered].filter((cmd) => !allowlisted.has(cmd)).sort();
 
@@ -76,6 +79,8 @@ test('IPC bidirectional ratchet: RENDERER_ALLOWED_COMMANDS matches createBackend
       `GRAPH_INVALIDATING_COMMANDS contains unknown command name(s): ${staleGraphInvalidators.join(', ')}`,
     );
 
+    const locked = [...registered].filter((name) => COMMAND_SCHEMAS[name]?.ragLock === 'index');
+    assert.deepEqual(locked.sort(), [...RAG_INDEX_WRITE_COMMANDS].sort());
     const staleRagWriteGuards = [...RAG_INDEX_WRITE_COMMANDS].filter((cmd) => !registered.has(cmd)).sort();
     assert.deepEqual(
       staleRagWriteGuards,

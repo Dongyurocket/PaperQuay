@@ -14,6 +14,29 @@ export interface PdfToolbarOverflowAllocation {
 }
 
 /**
+ * PDF 工具栏分组优先级（RDR-10 + FEAT-04）：
+ * page (160) + zoom (124) + reserved (88) = 372px <= 380px，保证 380px 窄栏下
+ * 页码与缩放控件始终直出可见，低频/批注项优雅折叠进带角标的「⋯」菜单。
+ */
+export const PDF_TOOLBAR_OVERFLOW_ITEMS: readonly PdfToolbarOverflowItem[] = [
+  { id: 'tools', width: 148, priority: 80 },
+  { id: 'page', width: 160, priority: 100 },
+  { id: 'zoom', width: 124, priority: 95 },
+  { id: 'appearance', width: 40, priority: 70 },
+  { id: 'find', width: 40, priority: 65 },
+  { id: 'area-crop', width: 40, priority: 60 },
+];
+
+export const PDF_TOOLBAR_DELETE_ITEM: PdfToolbarOverflowItem = {
+  id: 'delete',
+  width: 40,
+  priority: 30,
+};
+
+/** 始终可见的「当前颜色」按钮与「⋯」按钮（含间距）所占宽度。 */
+export const PDF_TOOLBAR_RESERVED_WIDTH = 88;
+
+/**
  * Keep the highest-priority toolbar items visible and move the least important
  * items into the overflow menu when the toolbar's own container is narrow.
  */

@@ -48,6 +48,7 @@ import type {
   GraphRendererMode,
   GraphSearchMode,
 } from './graphPreferences.ts';
+import { MissingCitedPapersButton } from '../literature/components/MissingCitedPapersModal';
 import { cn } from '../../utils/cn';
 
 export type GraphPerspective = 'mixed' | 'paper' | 'note' | 'reference' | 'semantic' | 'institution' | 'custom';
@@ -209,6 +210,10 @@ export interface GraphSidebarProps {
   showNoteHealthStrip?: boolean;
   activeNoteHealthCategory?: GraphNoteHealthIssue | null;
   onToggleNoteHealthCategory?: (issue: GraphNoteHealthIssue) => void;
+  isolatedPaperCount?: number;
+  collapseIsolatedPapers?: boolean;
+  onToggleCollapseIsolatedPapers?: () => void;
+  onOpenAuthorAliases?: () => void;
 }
 
 function CollapsiblePanel({
@@ -403,6 +408,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
           </button>
         </div>
 
+        <MissingCitedPapersButton />
         <label htmlFor={searchInputId} className="mt-3 flex h-9 items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 focus-within:ring-2 focus-within:ring-[var(--pq-accent)]">
           <span className="sr-only">{l('搜索文献、笔记、标签', 'Search papers, notes, tags')}</span>
           <Search className="h-4 w-4 shrink-0 text-[var(--pq-text-muted)]" strokeWidth={1.8} />
@@ -498,6 +504,45 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
         <div className="mt-1.5 text-[11px] leading-5 text-[var(--pq-text-faint)]">
           {isEnglish ? props.activePerspective.descriptionEn : props.activePerspective.descriptionZh}
         </div>
+        {props.onOpenAuthorAliases || (props.isolatedPaperCount ?? 0) > 0 ? (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {props.onOpenAuthorAliases ? (
+              <button
+                type="button"
+                data-open-author-aliases
+                onClick={props.onOpenAuthorAliases}
+                className="pq-button inline-flex min-h-[var(--pq-control-sm)] flex-1 items-center justify-center gap-1.5 px-2 text-[11px]"
+              >
+                <GitBranch className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">{l('作者变体与别名', 'Author Variants & Aliases')}</span>
+              </button>
+            ) : null}
+            {(props.isolatedPaperCount ?? 0) > 0 && props.onToggleCollapseIsolatedPapers ? (
+              <button
+                type="button"
+                data-toggle-isolated-papers
+                aria-pressed={Boolean(props.collapseIsolatedPapers)}
+                onClick={props.onToggleCollapseIsolatedPapers}
+                className={cn(
+                  'pq-button inline-flex min-h-[var(--pq-control-sm)] items-center justify-center gap-1 px-2 text-[11px]',
+                  props.collapseIsolatedPapers
+                    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]'
+                    : '',
+                )}
+                title={props.collapseIsolatedPapers
+                  ? l('展开未关联文献节点', 'Expand unlinked paper nodes')
+                  : l('折叠未关联文献为聚合节点', 'Collapse unlinked papers into one cluster')}
+              >
+                <span className="truncate">
+                  {l(
+                    `未关联文献 (${props.isolatedPaperCount})`,
+                    `Unlinked papers (${props.isolatedPaperCount})`,
+                  )}
+                </span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       <div className="min-h-0 flex-1 overflow-auto p-3">
@@ -608,6 +653,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
               max={4}
               step={1}
               onChange={props.onLocalDepthChange}
+              commitOnRelease
             />
             <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--pq-text-muted)]">
               {l('局部布局', 'Local layout')}
@@ -866,6 +912,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                   ...props.facets as GraphFacetFilters,
                   minSimilarity: value,
                 })}
+                commitOnRelease
               />
               {props.hasActiveFacets && props.onResetFacets ? (
                 <button

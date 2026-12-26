@@ -34,6 +34,24 @@ export interface AppCommand {
 
 const commands = new Map<string, AppCommand>();
 const listeners = new Set<() => void>();
+let openDialogChecker: () => boolean = () => false;
+
+/** 由 dialog.tsx 注册模态栈检测器，避免 commands.ts 直接导入 JSX/TSX 破坏纯 Node 单测。 */
+export function registerOpenDialogChecker(checker: () => boolean): void {
+  openDialogChecker = checker;
+}
+
+function hasActiveModalDialog(): boolean {
+  if (openDialogChecker()) {
+    return true;
+  }
+
+  if (typeof document !== 'undefined') {
+    return Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+  }
+
+  return false;
+}
 
 export function registerCommands(next: AppCommand[]): () => void {
   for (const command of next) {
@@ -154,13 +172,18 @@ export interface GlobalShortcutEventLike {
 
 /**
  * 动态分派已注册命令的全局组合快捷键。
- * 输入法合成期间不拦截；单键输入不拦截（必须携带 mod 或 alt 修饰键）。
+ * 输入法合成期间或模态对话框打开时不拦截/不穿透；单键输入不拦截（必须携带 mod 或 alt 修饰键）。
  */
 export function dispatchGlobalShortcutEvent(
   event: GlobalShortcutEventLike,
-  options: GlobalShortcutOptions & { mac?: boolean },
+  options: GlobalShortcutOptions & { mac?: boolean; hasOpenDialog?: () => boolean },
 ): boolean {
   if (isImeComposing(event)) {
+    return false;
+  }
+
+  const dialogOpen = options.hasOpenDialog ? options.hasOpenDialog() : hasActiveModalDialog();
+  if (dialogOpen) {
     return false;
   }
 

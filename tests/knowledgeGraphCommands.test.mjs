@@ -717,13 +717,27 @@ test('citation matching: 150+ refs past 48, complex DOI/URL handling, survey/yea
   }, papers[2], refIndex);
   assert.equal(matchedSurvey?.id, 'survey-paper');
 
-  // Target paper year mismatch (>1y off) by title must not false-link
-  const wrongYear = findReferencedPaper({
+  // Short title or missing/mismatched author with year mismatch (>1y off) must not false-link
+  const wrongYearNoAuthor = findReferencedPaper({
+    title: 'Attention Mechanisms in Neural Graph Systems',
+    year: '2018',
+  }, papers[2], refIndex);
+  assert.equal(wrongYearNoAuthor, null);
+
+  const wrongYearDifferentAuthor = findReferencedPaper({
+    title: 'Attention Mechanisms in Neural Graph Systems',
+    year: '2018',
+    authors: 'Different Person',
+  }, papers[2], refIndex);
+  assert.equal(wrongYearDifferentAuthor, null);
+
+  // KG-04: long exact normalized title (>= 28 chars) + matching first-author surname relaxes edition year gap
+  const editionMatch = findReferencedPaper({
     title: 'Attention Mechanisms in Neural Graph Systems',
     year: '2018',
     authors: 'Jordan Lee',
   }, papers[2], refIndex);
-  assert.equal(wrongYear, null);
+  assert.equal(editionMatch?.id, 'target-paper');
 
   // Snapshot connects ref #120 (no 48-ref truncation)
   const snapshot = await createKnowledgeGraphSnapshot({

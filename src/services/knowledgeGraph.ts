@@ -72,9 +72,15 @@ export async function updateKnowledgeGraphRelation(
   }
 }
 
-export async function deleteKnowledgeGraphRelation(relationId: string): Promise<{ deleted: boolean }> {
+export async function deleteKnowledgeGraphRelation(
+  relationId: string,
+  expectedUpdatedAt?: number,
+): Promise<{ deleted: boolean }> {
   try {
-    return await invoke<{ deleted: boolean }>('knowledge_graph_delete_relation', { relationId });
+    const payload = expectedUpdatedAt !== undefined
+      ? { relationId, expectedUpdatedAt }
+      : { relationId };
+    return await invoke<{ deleted: boolean }>('knowledge_graph_delete_relation', payload);
   } catch (error) {
     throw new Error(toErrorMessage(error, '删除知识图谱关系失败'));
   }

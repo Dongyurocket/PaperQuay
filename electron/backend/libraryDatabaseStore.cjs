@@ -16,11 +16,15 @@ const {
   libraryOrderClause,
   normalizePage,
 } = require('./libraryQuery.cjs');
+const { isManagedPath } = require('./pdfAssetGovernance.cjs');
 const {
   deleteSessionsForPaperInDb,
   ensureQaSessionSchema,
 } = require('./qaSessionStore.cjs');
-const { ensureGraphRelationSchema } = require('./graphRelationStore.cjs');
+const {
+  deleteRelationsForNodesInDb,
+  ensureGraphRelationSchema,
+} = require('./graphRelationStore.cjs');
 
 const LIBRARY_SCHEMA_VERSION = 2;
 
@@ -29,6 +33,9 @@ function openDatabase(databasePath) {
   const db = new DatabaseSync(databasePath, { timeout: 5000 });
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA temp_store = MEMORY;');
+  db.exec('PRAGMA cache_size = -32768;');
   db.exec('PRAGMA foreign_keys = ON;');
   createSchema(db);
   return db;
@@ -88,7 +95,10 @@ function createSchema(db) {
       ai_summary TEXT,
       citation TEXT,
       source TEXT NOT NULL,
-      sort_order INTEGER NOT NULL
+      sort_order INTEGER NOT NULL,
+      references_fetched_at INTEGER,
+      cited_by_count INTEGER,
+      arxiv_id TEXT
     );
 
     CREATE TABLE IF NOT EXISTS paper_keywords (
@@ -155,6 +165,8 @@ function createSchema(db) {
       FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
     );
 
+    -- Note: legacy paper_citations table (from retired Office plugin) is deprecated;
+    -- do not write to it. Keep any existing rows untouched for read-safe backward compatibility.
     CREATE TABLE IF NOT EXISTS paper_references (
       id TEXT PRIMARY KEY,
       paper_id TEXT NOT NULL,
@@ -168,6 +180,7 @@ function createSchema(db) {
       issue TEXT,
       pages TEXT,
       unstructured TEXT,
+      arxiv_id TEXT,
       fetched_at INTEGER NOT NULL,
       FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
     );
@@ -242,6 +255,14 @@ function createSchema(db) {
       updated_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS paper_processing_status (
+      paper_id TEXT PRIMARY KEY,
+      mineru_status TEXT NOT NULL DEFAULT 'unknown',
+      mineru_cache_dir TEXT,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_papers_sort_order ON papers(sort_order);
     CREATE INDEX IF NOT EXISTS idx_papers_imported_at ON papers(imported_at);
     CREATE INDEX IF NOT EXISTS idx_papers_is_favorite ON papers(is_favorite);
@@ -310,9 +331,22 @@ function createSchema(db) {
   ensureColumn(db, 'authors', 'ror_id', 'TEXT');
   ensureColumn(db, 'categories', 'default_rag_enabled', 'INTEGER NOT NULL DEFAULT 1');
   ensureColumn(db, 'papers', 'rag_enabled', 'INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'papers', 'references_fetched_at', 'INTEGER');
+  ensureColumn(db, 'papers', 'cited_by_count', 'INTEGER');
+  ensureColumn(db, 'papers', 'arxiv_id', 'TEXT');
   ensureColumn(db, 'attachments', 'language', 'TEXT');
+  migrateLegacyPaperProcessingStatusTable(db);
+  ensureColumn(db, 'paper_processing_status', 'mineru_status', "TEXT NOT NULL DEFAULT 'unknown'");
+  ensureColumn(db, 'paper_processing_status', 'mineru_cache_dir', 'TEXT');
+  ensureColumn(db, 'paper_processing_status', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_paper_processing_status_mineru ON paper_processing_status(mineru_status)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_papers_arxiv_id ON papers(arxiv_id)');
+  db.exec("UPDATE paper_processing_status SET mineru_status = 'parsed' WHERE mineru_status = 'available'");
 
   db.exec(`DELETE FROM library_settings WHERE key = 'backupEnabled'`);
+  ensureColumn(db, 'paper_references', 'arxiv_id', 'TEXT');
+  require('./pdfBookmarkStore.cjs').ensurePdfBookmarkSchema(db);
+  require('./comparisonMatrixStore.cjs').ensureComparisonMatrixSchema(db);
   ensureQaSessionSchema(db);
   ensureGraphRelationSchema(db);
   applyLibrarySchemaMigrations(db);
@@ -380,6 +414,60 @@ function migrateRepeatedIdListTable(db, tableName, createSql, columns) {
   }
 }
 
+function migrateLegacyPaperProcessingStatusTable(db) {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'paper_processing_status'")
+    .get();
+  const tableSql = typeof row?.sql === 'string' ? row.sql : '';
+  const hasLegacyCheck = Boolean(tableSql && /\bCHECK\s*\(/i.test(tableSql) && !/'parsed'/i.test(tableSql));
+  const legacyTriggers = db
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'invalidate_mineru_status_after_%'")
+    .all()
+    .map((entry) => cleanString(entry?.name))
+    .filter(Boolean);
+
+  if (!hasLegacyCheck && legacyTriggers.length === 0) {
+    return;
+  }
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    withTransaction(db, () => {
+      for (const triggerName of legacyTriggers) {
+        db.exec(`DROP TRIGGER IF EXISTS "${triggerName.replace(/"/g, '""')}"`);
+      }
+      if (!hasLegacyCheck) return;
+      const nextTableName = `paper_processing_status_new_${Date.now()}`;
+      db.exec(`
+        CREATE TABLE ${nextTableName} (
+          paper_id TEXT PRIMARY KEY,
+          mineru_status TEXT NOT NULL DEFAULT 'unknown',
+          mineru_cache_dir TEXT,
+          updated_at INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
+        )
+      `);
+      const sourceColumns = new Set(
+        db.prepare('PRAGMA table_info(paper_processing_status)').all().map((column) => column.name),
+      );
+      const statusExpr = sourceColumns.has('mineru_status')
+        ? "CASE WHEN mineru_status = 'available' THEN 'parsed' ELSE COALESCE(mineru_status, 'unknown') END"
+        : "'unknown'";
+      const cacheDirExpr = sourceColumns.has('mineru_cache_dir') ? 'mineru_cache_dir' : 'NULL';
+      const updatedAtExpr = sourceColumns.has('updated_at') ? 'COALESCE(updated_at, 0)' : '0';
+      db.exec(`
+        INSERT INTO ${nextTableName} (paper_id, mineru_status, mineru_cache_dir, updated_at)
+        SELECT paper_id, ${statusExpr}, ${cacheDirExpr}, ${updatedAtExpr}
+        FROM paper_processing_status
+      `);
+      db.exec('DROP TABLE paper_processing_status');
+      db.exec(`ALTER TABLE ${nextTableName} RENAME TO paper_processing_status`);
+    });
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
 function boolToInteger(value) {
   return value ? 1 : 0;
 }
@@ -434,6 +522,14 @@ function rowsByPaperId(rows) {
   }
 
   return grouped;
+}
+
+// MCP read-only previews can open pre-migration databases before the desktop app.
+function paperSelectColumns(db) {
+  if (db.isReadOnly && !db.prepare("SELECT 1 FROM pragma_table_info('papers') WHERE name='cited_by_count'").get()) {
+    return PAPER_SELECT_COLUMNS;
+  }
+  return PAPER_SELECT_COLUMNS + ', cited_by_count AS citedByCount, arxiv_id AS arxivId';
 }
 
 const PAPER_SELECT_COLUMNS = `
@@ -493,12 +589,20 @@ const PAPER_SUMMARY_SELECT_COLUMNS = `
   rag_enabled AS ragEnabled
 `;
 
-function mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRows, attachmentRows }) {
+function normalizeMineruStatus(value) {
+  const normalized = cleanString(value).toLowerCase();
+  if (normalized === 'parsed' || normalized === 'available') return 'parsed';
+  if (normalized === 'missing') return 'missing';
+  return 'unknown';
+}
+
+function mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRows, attachmentRows, processingStatusRows }) {
   return paperRows.map((paper) => ({
     ...paper,
     tier: paper.tier ?? null,
     isFavorite: Boolean(paper.isFavorite),
     ragEnabled: paper.ragEnabled !== 0 && paper.ragEnabled !== false,
+    mineruStatus: processingStatusRows?.get(paper.id) ?? 'unknown',
     keywords: (keywordRows.get(paper.id) ?? []).map((row) => row.keyword),
     authors: (authorRows.get(paper.id) ?? []).map(({ paper_id: _paperId, rorId, ...author }) => (
       rorId ? { ...author, rorId } : author
@@ -580,7 +684,22 @@ function hydratePaperRows(db, paperRows) {
     ORDER BY paper_id, created_at, id
   `).all(...ids));
 
-  return mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRows, attachmentRows });
+  const processingStatusRows = new Map(
+    db.prepare(`
+      SELECT paper_id, mineru_status AS mineruStatus
+      FROM paper_processing_status
+      WHERE paper_id IN (${placeholders})
+    `).all(...ids).map((row) => [row.paper_id, normalizeMineruStatus(row.mineruStatus)]),
+  );
+
+  return mapPaperRows(paperRows, {
+    keywordRows,
+    authorRows,
+    tagRows,
+    categoryRows,
+    attachmentRows,
+    processingStatusRows,
+  });
 }
 
 /** SQL 分页查询（P2-1）：筛选/搜索/排序/分页全部下推，返回 { papers, total, offset, limit }。 */
@@ -592,7 +711,7 @@ function queryPapersFromDb(db, request = {}) {
     .get(...filter.params).n;
   const rows = db
     .prepare(
-      `${filter.cteSql} SELECT ${PAPER_SELECT_COLUMNS} FROM papers p ${filter.whereSql} ${libraryOrderClause(request)} LIMIT ? OFFSET ?`,
+      `${filter.cteSql} SELECT ${paperSelectColumns(db)} FROM papers p ${filter.whereSql} ${libraryOrderClause(request)} LIMIT ? OFFSET ?`,
     )
     .all(...filter.params, limit, offset);
 
@@ -687,7 +806,7 @@ function listCategoriesWithCountsFromDb(db) {
 function getPaperFromDb(db, paperId) {
   const id = cleanString(paperId);
   if (!id) return null;
-  const row = db.prepare(`SELECT ${PAPER_SELECT_COLUMNS} FROM papers WHERE id = ?`).get(id);
+  const row = db.prepare(`SELECT ${paperSelectColumns(db)} FROM papers WHERE id = ?`).get(id);
   if (!row) return null;
   return hydratePaperRows(db, [row])[0];
 }
@@ -711,14 +830,28 @@ function listCitationKeysFromDb(db) {
   `).all();
 }
 
+function expandPaperRelationNodeIds(paperIds = []) {
+  const expanded = [];
+  for (const rawId of paperIds) {
+    const paperId = cleanString(rawId);
+    if (!paperId) continue;
+    expanded.push(paperId, `paper:${paperId}`, `native-library:${paperId}`);
+  }
+  return expanded;
+}
+
 /** 批量删除：单事务删除全部 id；返回实际删除数量（不存在的 id 忽略）。 */
 function deletePapersFromDb(db, paperIds = []) {  const ids = [...new Set((Array.isArray(paperIds) ? paperIds : []).map(cleanString).filter(Boolean))];
   if (ids.length === 0) return 0;
 
   return withTransaction(db, () => {
+    cleanupPdfAssetsForDeletedPapersInDb(db, ids);
+    deleteRelationsForNodesInDb(db, expandPaperRelationNodeIds(ids));
+    const deleteStatusStatement = db.prepare('DELETE FROM paper_processing_status WHERE paper_id = ?');
     const statement = db.prepare('DELETE FROM papers WHERE id = ?');
     let deleted = 0;
     for (const paperId of ids) {
+      deleteStatusStatement.run(paperId);
       deleted += Number(statement.run(paperId).changes) || 0;
     }
     deleteSessionsForPaperInDb(db, ids);
@@ -770,6 +903,546 @@ function getPaperIdByAttachmentId(db, attachmentId) {
     .prepare('SELECT paper_id AS paperId FROM attachments WHERE id = ?')
     .get(cleanString(attachmentId));
   return row?.paperId ?? null;
+}
+
+/**
+ * 读取判定受管 PDF 根目录所需的最小设置（仅 2 个主键查询）。
+ * @param {any} db
+ */
+function readManagedRootSettings(db) {
+  try {
+    const rows = db.prepare(
+      "SELECT key, value_json FROM library_settings WHERE key IN ('storageDir', 'translatedPdfDir')",
+    ).all();
+    /** @type {Record<string, any>} */
+    const settings = {};
+    for (const row of rows) {
+      settings[row.key] = parseJsonValue(row.value_json);
+    }
+    return settings;
+  } catch {
+    return {};
+  }
+}
+
+/** @param {unknown} storedPath */
+function normalizeStoredPathForAsset(storedPath) {
+  const raw = cleanString(storedPath);
+  if (!raw) return '';
+  return path.isAbsolute(raw) ? path.resolve(raw) : raw;
+}
+
+/**
+ * @param {string} storedPath
+ * @param {Record<string, any> | null} settings
+ * @param {{ dataDir?: string } | null} appPaths
+ */
+function computeAttachmentOwnership(storedPath, settings, appPaths) {
+  if (!storedPath || !path.isAbsolute(storedPath)) return 'external';
+  return isManagedPath(storedPath, settings || {}, appPaths) ? 'managed' : 'external';
+}
+
+/**
+ * 清理不再被任何 `pdf_attachment_bindings` 引用的孤儿 `pdf_assets` 及其关联位置和别名。
+ * 严格先删 `pdf_path_aliases` 再删 `pdf_asset_locations` 与 `pdf_assets`，保证外键约束恒成立。
+ * @param {any} db
+ * @param {string[] | null} [candidateAssetIds]
+ */
+function cleanupUnreferencedPdfAssetsInDb(db, candidateAssetIds = null) {
+  /** @type {string[]} */
+  let orphanAssetIds;
+  if (Array.isArray(candidateAssetIds)) {
+    const unique = [...new Set(candidateAssetIds.map(cleanString).filter(Boolean))];
+    if (unique.length === 0) return 0;
+    const placeholders = unique.map(() => '?').join(', ');
+    orphanAssetIds = db.prepare(`
+      SELECT a.asset_id AS assetId
+      FROM pdf_assets a
+      WHERE a.asset_id IN (${placeholders})
+        AND NOT EXISTS (
+          SELECT 1 FROM pdf_attachment_bindings b WHERE b.asset_id = a.asset_id
+        )
+    `).all(...unique).map((row) => row.assetId);
+  } else {
+    orphanAssetIds = db.prepare(`
+      SELECT a.asset_id AS assetId
+      FROM pdf_assets a
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pdf_attachment_bindings b WHERE b.asset_id = a.asset_id
+      )
+    `).all().map((row) => row.assetId);
+  }
+  if (orphanAssetIds.length === 0) return 0;
+
+  const deleteAliasesByAsset = db.prepare('DELETE FROM pdf_path_aliases WHERE asset_id = ?');
+  const deleteAliasesByLocations = db.prepare(`
+    DELETE FROM pdf_path_aliases
+    WHERE location_id IN (SELECT location_id FROM pdf_asset_locations WHERE asset_id = ?)
+  `);
+  const deleteLocations = db.prepare('DELETE FROM pdf_asset_locations WHERE asset_id = ?');
+  const deleteAsset = db.prepare('DELETE FROM pdf_assets WHERE asset_id = ?');
+  for (const assetId of orphanAssetIds) {
+    deleteAliasesByAsset.run(assetId);
+    deleteAliasesByLocations.run(assetId);
+    deleteLocations.run(assetId);
+    deleteAsset.run(assetId);
+  }
+  return orphanAssetIds.length;
+}
+
+/**
+ * 将单条附件同步至 `pdf_assets` / `pdf_asset_locations` / `pdf_attachment_bindings`
+ * （严格遵守 ADR-0001 使用 ON CONFLICT DO UPDATE，禁用 INSERT OR REPLACE）。
+ * 保留既有 `asset_id`、`location_id`、`original_filename`、`derived_from_asset_id` 与 `created_at`。
+ *
+ * @param {any} db
+ * @param {Record<string, any>} attachment
+ * @param {{
+ *   paperId?: string;
+ *   settings?: Record<string, any> | null;
+ *   appPaths?: { dataDir?: string } | null;
+ *   derivedFromAssetId?: string | null;
+ *   timestamp?: number;
+ * }} [options]
+ */
+function syncAttachmentPdfAssetInDb(db, attachment, options = {}) {
+  const attachmentKey = cleanString(attachment?.id);
+  const paperKey = cleanString(options.paperId || attachment?.paperId);
+  if (!attachmentKey || !paperKey) return null;
+
+  const timestamp = Number.isFinite(Number(options.timestamp)) ? Math.trunc(Number(options.timestamp)) : Date.now();
+  const storedPath = normalizeStoredPathForAsset(attachment.storedPath);
+  const relativePath = cleanString(attachment.relativePath) || null;
+  const fileName = cleanString(attachment.fileName) || (storedPath ? path.basename(storedPath) : '');
+  const originalPath = cleanString(attachment.originalPath);
+  const availability = attachment.missing ? 'missing' : 'verified';
+  const format = cleanString(attachment.mimeType) || 'application/pdf';
+  const kind = cleanString(attachment.kind) || 'pdf';
+  const defaultRole = kind === 'translated-pdf' ? 'translated' : 'original';
+
+  const existingBinding = db.prepare(`
+    SELECT
+      attachment_id AS attachmentId,
+      paper_id AS paperId,
+      asset_id AS assetId,
+      role,
+      language,
+      derived_from_asset_id AS derivedFromAssetId,
+      display_name AS displayName,
+      original_filename AS originalFilename
+    FROM pdf_attachment_bindings
+    WHERE attachment_id = ?
+  `).get(attachmentKey);
+  const existingAsset = existingBinding?.assetId
+    ? db.prepare(`
+        SELECT asset_id AS assetId, sha256, byte_length AS byteLength, format, created_at AS createdAt, availability
+        FROM pdf_assets
+        WHERE asset_id = ?
+      `).get(existingBinding.assetId)
+    : null;
+
+  const assetId = existingAsset?.assetId || `pdf_asset_${attachmentKey}`;
+  const sha256 = cleanString(attachment.contentHash) || cleanString(existingAsset?.sha256) || '';
+  const parsedSize = Number(attachment.fileSize);
+  const byteLength = Number.isFinite(parsedSize) && parsedSize >= 0
+    ? Math.trunc(parsedSize)
+    : (Number(existingAsset?.byteLength) || 0);
+  const createdAt = Number(existingAsset?.createdAt) || Number(attachment.createdAt) || timestamp;
+
+  db.prepare(`
+    INSERT INTO pdf_assets (asset_id, sha256, byte_length, format, created_at, availability)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(asset_id) DO UPDATE SET
+      sha256 = excluded.sha256,
+      byte_length = excluded.byte_length,
+      format = excluded.format,
+      availability = excluded.availability
+  `).run(assetId, sha256, byteLength, format, createdAt, availability);
+
+  const existingLocation = db.prepare(`
+    SELECT
+      location_id AS locationId,
+      root_id AS rootId,
+      replica_role AS replicaRole
+    FROM pdf_asset_locations
+    WHERE asset_id = ?
+    ORDER BY (replica_role = 'primary') DESC, verified_at DESC, location_id ASC
+    LIMIT 1
+  `).get(assetId);
+  const locationId = existingLocation?.locationId || `pdf_location_${attachmentKey}`;
+  const ownership = computeAttachmentOwnership(storedPath, options.settings ?? null, options.appPaths ?? null);
+
+  db.prepare(`
+    INSERT INTO pdf_asset_locations (
+      location_id, asset_id, root_id, relative_path, absolute_path, ownership, replica_role, verified_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(location_id) DO UPDATE SET
+      asset_id = excluded.asset_id,
+      relative_path = excluded.relative_path,
+      absolute_path = excluded.absolute_path,
+      ownership = excluded.ownership,
+      replica_role = excluded.replica_role,
+      verified_at = excluded.verified_at
+  `).run(
+    locationId,
+    assetId,
+    existingLocation?.rootId ?? null,
+    relativePath,
+    storedPath,
+    ownership,
+    existingLocation?.replicaRole || 'primary',
+    timestamp,
+  );
+
+  const role = cleanString(existingBinding?.role) || defaultRole;
+  const originalFilename = cleanString(existingBinding?.originalFilename)
+    || (originalPath ? path.basename(originalPath) : '')
+    || fileName;
+  const effectiveDerivedFrom = kind === 'translated-pdf'
+    ? (existingBinding?.derivedFromAssetId ?? options.derivedFromAssetId ?? null)
+    : (existingBinding?.derivedFromAssetId ?? null);
+
+  db.prepare(`
+    INSERT INTO pdf_attachment_bindings (
+      attachment_id, paper_id, asset_id, role, language, derived_from_asset_id, display_name, original_filename
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(attachment_id) DO UPDATE SET
+      paper_id = excluded.paper_id,
+      asset_id = excluded.asset_id,
+      role = excluded.role,
+      language = excluded.language,
+      derived_from_asset_id = excluded.derived_from_asset_id,
+      display_name = excluded.display_name,
+      original_filename = excluded.original_filename
+  `).run(
+    attachmentKey,
+    paperKey,
+    assetId,
+    role,
+    attachment.language ?? null,
+    effectiveDerivedFrom,
+    fileName || null,
+    originalFilename || null,
+  );
+
+  return { assetId, locationId, attachmentId: attachmentKey };
+}
+
+/**
+ * 同步单篇文献全部附件至 PDF 资产治理表，并可选回收该文献已移除附件的绑定与孤儿资产。
+ * @param {any} db
+ * @param {Record<string, any>} paper
+ * @param {{ settings?: Record<string, any> | null; appPaths?: { dataDir?: string } | null; pruneRemoved?: boolean }} [options]
+ */
+function syncPaperPdfAssetsInDb(db, paper, options = {}) {
+  const paperKey = cleanString(paper?.id);
+  if (!paperKey) return;
+  const effectiveSettings = options.settings ?? readManagedRootSettings(db);
+  const appPaths = options.appPaths ?? null;
+  const pruneRemoved = options.pruneRemoved !== false;
+  const attachments = Array.isArray(paper.attachments) ? paper.attachments : [];
+  const timestamp = Date.now();
+
+  const ordered = [...attachments].sort((left, right) => (
+    (left?.kind === 'translated-pdf' ? 1 : 0) - (right?.kind === 'translated-pdf' ? 1 : 0)
+  ));
+
+  /** @type {Set<string>} */
+  const activeAttachmentIds = new Set();
+  /** @type {string | null} */
+  let primaryOriginalAssetId = null;
+
+  for (const attachment of ordered) {
+    const synced = syncAttachmentPdfAssetInDb(db, attachment, {
+      paperId: paperKey,
+      settings: effectiveSettings,
+      appPaths,
+      derivedFromAssetId: attachment?.kind === 'translated-pdf' ? primaryOriginalAssetId : null,
+      timestamp,
+    });
+    if (!synced) continue;
+    activeAttachmentIds.add(synced.attachmentId);
+    if (attachment?.kind !== 'translated-pdf' && !primaryOriginalAssetId) {
+      primaryOriginalAssetId = synced.assetId;
+    }
+  }
+
+  if (!pruneRemoved) return;
+
+  const existingBindings = db.prepare(
+    'SELECT attachment_id AS attachmentId, asset_id AS assetId FROM pdf_attachment_bindings WHERE paper_id = ?',
+  ).all(paperKey);
+  /** @type {string[]} */
+  const removedAssetIds = [];
+  const deleteBinding = db.prepare('DELETE FROM pdf_attachment_bindings WHERE attachment_id = ?');
+  for (const row of existingBindings) {
+    if (!activeAttachmentIds.has(row.attachmentId)) {
+      deleteBinding.run(row.attachmentId);
+      removedAssetIds.push(row.assetId);
+    }
+  }
+  if (removedAssetIds.length > 0) {
+    cleanupUnreferencedPdfAssetsInDb(db, removedAssetIds);
+  }
+}
+
+/**
+ * 删除文献前同步清理其 `pdf_attachment_bindings` 与无引用的孤儿 `pdf_assets` / `pdf_asset_locations`。
+ * @param {any} db
+ * @param {string[] | string} paperIds
+ */
+function cleanupPdfAssetsForDeletedPapersInDb(db, paperIds) {
+  const ids = [...new Set((Array.isArray(paperIds) ? paperIds : [paperIds]).map(cleanString).filter(Boolean))];
+  if (ids.length === 0) return 0;
+  const placeholders = ids.map(() => '?').join(', ');
+  const boundAssetIds = db.prepare(
+    `SELECT DISTINCT asset_id AS assetId FROM pdf_attachment_bindings WHERE paper_id IN (${placeholders})`,
+  ).all(...ids).map((row) => row.assetId);
+  const removedBindings = Number(
+    db.prepare(`DELETE FROM pdf_attachment_bindings WHERE paper_id IN (${placeholders})`).run(...ids).changes,
+  ) || 0;
+  if (boundAssetIds.length > 0) {
+    cleanupUnreferencedPdfAssetsInDb(db, boundAssetIds);
+  }
+  return removedBindings;
+}
+
+/**
+ * 幂等对账回填 `pdf_assets` / `pdf_asset_locations` / `pdf_attachment_bindings`，
+ * 确保全生命周期 `COUNT(attachments) === COUNT(pdf_attachment_bindings)` 且无孤儿记录。
+ * 已完全一致时不开启写事务（零写入快路径）。
+ *
+ * @param {any} db
+ * @param {{ dataDir?: string } | null} [appPaths]
+ */
+function reconcilePdfAssetsInDb(db, appPaths = null) {
+  const attachments = db.prepare(`
+    SELECT
+      id,
+      paper_id AS paperId,
+      kind,
+      original_path AS originalPath,
+      stored_path AS storedPath,
+      relative_path AS relativePath,
+      language,
+      file_name AS fileName,
+      mime_type AS mimeType,
+      file_size AS fileSize,
+      content_hash AS contentHash,
+      created_at AS createdAt,
+      missing
+    FROM attachments
+    ORDER BY paper_id ASC, (kind = 'translated-pdf') ASC, created_at ASC, id ASC
+  `).all();
+  const bindings = db.prepare(`
+    SELECT
+      attachment_id AS attachmentId,
+      paper_id AS paperId,
+      asset_id AS assetId,
+      role,
+      language,
+      derived_from_asset_id AS derivedFromAssetId,
+      display_name AS displayName,
+      original_filename AS originalFilename
+    FROM pdf_attachment_bindings
+  `).all();
+  const assets = db.prepare(`
+    SELECT asset_id AS assetId, sha256, byte_length AS byteLength, format, created_at AS createdAt, availability
+    FROM pdf_assets
+  `).all();
+  const locations = db.prepare(`
+    SELECT location_id AS locationId, asset_id AS assetId, relative_path AS relativePath,
+      absolute_path AS absolutePath, ownership, replica_role AS replicaRole, verified_at AS verifiedAt
+    FROM pdf_asset_locations
+    ORDER BY (replica_role = 'primary') DESC, verified_at DESC, location_id ASC
+  `).all();
+
+  const attachmentIds = new Set(attachments.map((row) => row.id));
+  const bindingByAttachmentId = new Map(bindings.map((row) => [row.attachmentId, row]));
+  const assetById = new Map(assets.map((row) => [row.assetId, row]));
+  /** @type {Map<string, any>} */
+  const primaryLocationByAssetId = new Map();
+  for (const loc of locations) {
+    if (!primaryLocationByAssetId.has(loc.assetId)) {
+      primaryLocationByAssetId.set(loc.assetId, loc);
+    }
+  }
+
+  const settings = readManagedRootSettings(db);
+  const orphanBindingIds = bindings
+    .filter((binding) => !attachmentIds.has(binding.attachmentId))
+    .map((binding) => binding.attachmentId);
+
+  /** @type {Array<{ attachment: any; kind: 'backfill' | 'update' }>} */
+  const dirtyAttachments = [];
+  for (const attachment of attachments) {
+    const binding = bindingByAttachmentId.get(attachment.id);
+    const asset = binding ? assetById.get(binding.assetId) : null;
+    const location = asset ? primaryLocationByAssetId.get(asset.assetId) : null;
+    if (!binding || !asset) {
+      dirtyAttachments.push({ attachment, kind: 'backfill' });
+      continue;
+    }
+    const expectedPath = normalizeStoredPathForAsset(attachment.storedPath);
+    const expectedRel = cleanString(attachment.relativePath) || null;
+    const expectedOwnership = computeAttachmentOwnership(expectedPath, settings, appPaths);
+    const expectedFileName = cleanString(attachment.fileName) || (expectedPath ? path.basename(expectedPath) : '') || null;
+    const expectedAvailability = attachment.missing ? 'missing' : 'verified';
+    const expectedHash = cleanString(attachment.contentHash);
+    const parsedSize = Number(attachment.fileSize);
+    const expectedSize = Number.isFinite(parsedSize) && parsedSize >= 0 ? Math.trunc(parsedSize) : 0;
+
+    const drifted = !location
+      || binding.paperId !== attachment.paperId
+      || (binding.language ?? null) !== (attachment.language ?? null)
+      || (binding.displayName ?? null) !== expectedFileName
+      || location.absolutePath !== expectedPath
+      || (location.relativePath ?? null) !== expectedRel
+      || location.ownership !== expectedOwnership
+      || asset.availability !== expectedAvailability
+      || Number(asset.byteLength) !== expectedSize
+      || (Boolean(expectedHash) && asset.sha256 !== expectedHash);
+
+    if (drifted) {
+      dirtyAttachments.push({ attachment, kind: 'update' });
+    }
+  }
+
+  const survivingBoundAssetIds = new Set(
+    bindings
+      .filter((binding) => attachmentIds.has(binding.attachmentId))
+      .map((binding) => binding.assetId),
+  );
+  const hasOrphanAssets = assets.some((asset) => !survivingBoundAssetIds.has(asset.assetId));
+
+  if (orphanBindingIds.length === 0 && dirtyAttachments.length === 0 && !hasOrphanAssets) {
+    return {
+      attachmentsCount: attachments.length,
+      bindingsCount: bindings.length,
+      backfilledCount: 0,
+      updatedCount: 0,
+      removedBindingsCount: 0,
+      removedOrphanAssetsCount: 0,
+    };
+  }
+
+  return withTransaction(db, () => {
+    let removedBindingsCount = 0;
+    if (orphanBindingIds.length > 0) {
+      const deleteBinding = db.prepare('DELETE FROM pdf_attachment_bindings WHERE attachment_id = ?');
+      for (const attachmentId of orphanBindingIds) {
+        removedBindingsCount += Number(deleteBinding.run(attachmentId).changes) || 0;
+      }
+    }
+
+    const timestamp = Date.now();
+    /** @type {Map<string, string>} */
+    const primaryOriginalAssetByPaper = new Map();
+    for (const attachment of attachments) {
+      if (attachment.kind !== 'translated-pdf') {
+        const existingBinding = bindingByAttachmentId.get(attachment.id);
+        if (existingBinding?.assetId && !primaryOriginalAssetByPaper.has(attachment.paperId)) {
+          primaryOriginalAssetByPaper.set(attachment.paperId, existingBinding.assetId);
+        }
+      }
+    }
+
+    let backfilledCount = 0;
+    let updatedCount = 0;
+    for (const item of dirtyAttachments) {
+      const attachment = item.attachment;
+      const synced = syncAttachmentPdfAssetInDb(db, attachment, {
+        paperId: attachment.paperId,
+        settings,
+        appPaths,
+        derivedFromAssetId: attachment.kind === 'translated-pdf'
+          ? (primaryOriginalAssetByPaper.get(attachment.paperId) ?? null)
+          : null,
+        timestamp,
+      });
+      if (synced && attachment.kind !== 'translated-pdf' && !primaryOriginalAssetByPaper.has(attachment.paperId)) {
+        primaryOriginalAssetByPaper.set(attachment.paperId, synced.assetId);
+      }
+      if (item.kind === 'backfill') backfilledCount += 1;
+      else updatedCount += 1;
+    }
+
+    const removedOrphanAssetsCount = cleanupUnreferencedPdfAssetsInDb(db);
+    const bindingsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM pdf_attachment_bindings').get()?.n) || 0;
+
+    return {
+      attachmentsCount: attachments.length,
+      bindingsCount,
+      backfilledCount,
+      updatedCount,
+      removedBindingsCount,
+      removedOrphanAssetsCount,
+    };
+  });
+}
+
+/**
+ * 子集手动排序（LIB-08）：复用待排文献原有 `sort_order` 槽位集合，避免重写全局 `0..N-1`
+ * 破坏其他分类的相对顺序；仅在子集内部本身存在重复 `sort_order` 并列时回落到保留其余文献
+ * 相对位置的全局重排，确保请求顺序严格生效。
+ *
+ * @param {any} db
+ * @param {string[]} paperIds
+ */
+function reorderPapersInDb(db, paperIds = []) {
+  const orderedIds = [...new Set(
+    (Array.isArray(paperIds) ? paperIds : []).map(cleanString).filter(Boolean),
+  )];
+  if (orderedIds.length === 0) return 0;
+
+  return withTransaction(db, () => {
+    const placeholders = orderedIds.map(() => '?').join(', ');
+    const rows = db.prepare(
+      `SELECT id, sort_order AS sortOrder FROM papers WHERE id IN (${placeholders})`,
+    ).all(...orderedIds);
+    const sortById = new Map(rows.map((row) => [row.id, Number(row.sortOrder) || 0]));
+    const existingIds = orderedIds.filter((paperId) => sortById.has(paperId));
+    if (existingIds.length === 0) return 0;
+
+    const slots = existingIds
+      .map((paperId) => /** @type {number} */ (sortById.get(paperId)))
+      .sort((left, right) => left - right);
+
+    let hasDuplicateSlots = false;
+    for (let index = 1; index < slots.length; index += 1) {
+      if (slots[index] === slots[index - 1]) {
+        hasDuplicateSlots = true;
+        break;
+      }
+    }
+
+    const updateStatement = db.prepare('UPDATE papers SET sort_order = ? WHERE id = ?');
+    if (!hasDuplicateSlots) {
+      let updated = 0;
+      for (let index = 0; index < existingIds.length; index += 1) {
+        updated += Number(updateStatement.run(slots[index], existingIds[index]).changes) || 0;
+      }
+      return updated;
+    }
+
+    // 子集存在重复 sort_order 并列：按现有全局顺序定位子集占用的槽位索引并原位替换为新序。
+    const allRows = db.prepare('SELECT id FROM papers ORDER BY sort_order ASC, id ASC').all();
+    const subsetSet = new Set(existingIds);
+    /** @type {number[]} */
+    const subsetPositions = [];
+    for (let index = 0; index < allRows.length; index += 1) {
+      if (subsetSet.has(allRows[index].id)) subsetPositions.push(index);
+    }
+    const nextOrder = allRows.map((row) => row.id);
+    for (let index = 0; index < existingIds.length && index < subsetPositions.length; index += 1) {
+      nextOrder[subsetPositions[index]] = existingIds[index];
+    }
+    let updated = 0;
+    for (let index = 0; index < nextOrder.length; index += 1) {
+      updated += Number(updateStatement.run(index, nextOrder[index]).changes) || 0;
+    }
+    return updated;
+  });
 }
 
 /**
@@ -1067,9 +1740,13 @@ function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
     FROM attachments
     ORDER BY paper_id, created_at, id
   `).all());
+  const processingStatusRows = new Map(
+    db.prepare('SELECT paper_id, mineru_status AS mineruStatus FROM paper_processing_status').all()
+      .map((row) => [row.paper_id, normalizeMineruStatus(row.mineruStatus)]),
+  );
   const papers = mapPaperRows(
-    db.prepare(`SELECT ${PAPER_SELECT_COLUMNS} FROM papers ORDER BY sort_order, title`).all(),
-    { keywordRows, authorRows, tagRows, categoryRows, attachmentRows },
+    db.prepare(`SELECT ${paperSelectColumns(db)} FROM papers ORDER BY sort_order, title`).all(),
+    { keywordRows, authorRows, tagRows, categoryRows, attachmentRows, processingStatusRows },
   );
 
   return normalizeLibrary({
@@ -1080,14 +1757,104 @@ function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
   }, appPaths);
 }
 
-function clearData(db) {
+/**
+ * Lightweight projection for Knowledge Graph snapshot construction (KG-07).
+ * Loads only graph-relevant columns (skipping abstract_text, attachments,
+ * user_note, ai_summary, keywords, citation, and processing statuses).
+ */
+function loadGraphProjectionFromDb(db) {
+  const categoryCountRows = db.prepare(`
+    SELECT category_id AS categoryId, COUNT(*) AS cnt
+    FROM paper_categories
+    GROUP BY category_id
+  `).all();
+  const directCountByCategory = new Map(
+    categoryCountRows.map((row) => [row.categoryId, Number(row.cnt) || 0]),
+  );
+
+  const categories = db.prepare(`
+    SELECT
+      id,
+      name,
+      parent_id AS parentId,
+      sort_order AS sortOrder,
+      is_system AS isSystem,
+      system_key AS systemKey
+    FROM categories
+    ORDER BY is_system DESC, sort_order, name
+  `).all().map((category) => ({
+    id: category.id,
+    name: category.name,
+    parentId: category.parentId ?? null,
+    sortOrder: Number(category.sortOrder) || 0,
+    isSystem: Boolean(category.isSystem),
+    systemKey: category.systemKey ?? null,
+    paperCount: directCountByCategory.get(category.id) ?? 0,
+  }));
+
+  const authorRows = rowsByPaperId(db.prepare(`
+    SELECT
+      paper_id,
+      name,
+      given_name AS givenName,
+      family_name AS familyName,
+      affiliation,
+      orcid,
+      ror_id AS rorId
+    FROM authors
+    ORDER BY paper_id, sort_order
+  `).all());
+
+  const tagRows = rowsByPaperId(db.prepare(`
+    SELECT paper_id, name
+    FROM tags
+    ORDER BY paper_id, sort_order
+  `).all());
+
+  const categoryRows = rowsByPaperId(db.prepare(`
+    SELECT paper_id, category_id
+    FROM paper_categories
+    ORDER BY paper_id, sort_order
+  `).all());
+
+  const paperRows = db.prepare(`
+    SELECT
+      id,
+      title,
+      year,
+      publication,
+      doi,
+      institution,
+      reading_progress AS readingProgress,
+      rag_enabled AS ragEnabled
+    FROM papers
+    ORDER BY sort_order, title
+  `).all();
+
+  const papers = paperRows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    year: row.year ?? null,
+    publication: row.publication ?? null,
+    doi: row.doi ?? null,
+    institution: row.institution ?? null,
+    readingProgress: Number(row.readingProgress) || 0,
+    ragEnabled: row.ragEnabled === undefined || row.ragEnabled === null ? true : Boolean(row.ragEnabled),
+    authors: (authorRows.get(row.id) ?? []).map(({ paper_id: _paperId, ...author }) => author),
+    tags: (tagRows.get(row.id) ?? []).map((tag) => ({ name: tag.name })),
+    categoryIds: (categoryRows.get(row.id) ?? []).map((entry) => entry.category_id),
+  }));
+
+  return { categories, papers };
+}
+
+function clearLibraryRelationsAndSettings(db) {
   for (const table of [
     'attachments',
     'paper_categories',
     'tags',
     'authors',
     'paper_keywords',
-    'papers',
     'categories',
     'library_settings',
   ]) {
@@ -1100,6 +1867,7 @@ function normalizeReferenceRow(row) {
     id: cleanString(row?.id),
     paperId: cleanString(row?.paperId || row?.paper_id),
     seq: Number(row?.seq) || 0,
+    ...(row?.arxivId ? { arxivId: row.arxivId } : {}),
     doi: cleanString(row?.doi),
     title: cleanString(row?.title),
     authors: cleanString(row?.authors),
@@ -1128,6 +1896,7 @@ function loadReferenceRows(db, paperId = '') {
       issue,
       pages,
       unstructured,
+      arxiv_id AS arxivId,
       fetched_at AS fetchedAt
     FROM paper_references
     ${paperId ? 'WHERE paper_id = ?' : ''}
@@ -1152,8 +1921,9 @@ function saveReferenceRows(db, paperId, refs) {
       seq: Number.isFinite(Number(ref?.seq)) ? Number(ref.seq) : index + 1,
       doi: cleanString(ref?.doi).toLowerCase(),
       title: cleanString(ref?.title),
-      authors: cleanString(ref?.authors),
-      year: cleanString(ref?.year),
+      ...(ref?.arxivId ? { arxivId: ref.arxivId } : {}),
+      authors: Array.isArray(ref?.authors) ? ref.authors.join('; ') : cleanString(ref?.authors),
+      year: String(ref?.year ?? '').trim(),
       journal: cleanString(ref?.journal),
       volume: cleanString(ref?.volume),
       issue: cleanString(ref?.issue),
@@ -1178,9 +1948,10 @@ function saveReferenceRows(db, paperId, refs) {
       issue,
       pages,
       unstructured,
+      arxiv_id,
       fetched_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   deleteStatement.run(normalizedPaperId);
@@ -1198,27 +1969,238 @@ function saveReferenceRows(db, paperId, refs) {
       ref.issue || null,
       ref.pages || null,
       ref.unstructured || null,
+      ref.arxivId || null,
       ref.fetchedAt,
     );
   }
 
+  // Persist fetch timestamp even when refs is empty so Crossref negative-cache avoids repeated requests (KG-04).
+  db.prepare('UPDATE papers SET references_fetched_at = ? WHERE id = ?').run(fetchedAt, normalizedPaperId);
+
   return normalizedRefs;
 }
 
-function loadRagEnabledCache(db) {
-  return db.prepare('SELECT id, rag_enabled AS ragEnabled FROM papers').all();
+function getReferencesFetchedAtFromDb(db, paperId) {
+  const normalizedPaperId = cleanString(paperId);
+  if (!normalizedPaperId) return 0;
+  const row = db.prepare('SELECT references_fetched_at AS fetchedAt FROM papers WHERE id = ?').get(normalizedPaperId);
+  return Number(row?.fetchedAt) || 0;
 }
 
-function restoreRagEnabledRows(db, rows, paperIds) {
-  if (!Array.isArray(rows) || rows.length === 0) return;
+function listReferencesFetchedAtFromDb(db) {
+  const rows = db.prepare(
+    'SELECT id, references_fetched_at AS fetchedAt FROM papers WHERE references_fetched_at IS NOT NULL AND references_fetched_at > 0',
+  ).all();
+  return new Map(rows.map((row) => [String(row.id), Number(row.fetchedAt) || 0]));
+}
 
-  const update = db.prepare('UPDATE papers SET rag_enabled = ? WHERE id = ?');
-  for (const row of rows) {
-    const paperId = cleanString(row.id);
-    if (!paperId || !paperIds.has(paperId)) continue;
-    const enabled = row.ragEnabled !== 0 && row.ragEnabled !== false;
-    update.run(enabled ? 1 : 0, paperId);
+/**
+ * D3: 写入单篇文献的 MinerU 解析状态（严格遵守 ADR-0001 使用 UPSERT，禁用 INSERT OR REPLACE）。
+ * @param {any} db
+ * @param {{ paperId?: string; mineruStatus?: string; mineruCacheDir?: string | null; updatedAt?: number }} [entry]
+ */
+function upsertPaperProcessingStatusInDb(db, entry = {}) {
+  const idValue = cleanString(entry.paperId);
+  if (!idValue) return null;
+  if (!db.prepare('SELECT 1 FROM papers WHERE id = ?').get(idValue)) return null;
+  const status = normalizeMineruStatus(entry.mineruStatus);
+  const ts = Number.isFinite(Number(entry.updatedAt)) ? Math.trunc(Number(entry.updatedAt)) : Date.now();
+  const hasCacheDir = Object.prototype.hasOwnProperty.call(entry, 'mineruCacheDir') && entry.mineruCacheDir !== undefined;
+
+  if (hasCacheDir) {
+    const cacheDirValue = entry.mineruCacheDir ? cleanString(entry.mineruCacheDir) || null : null;
+    db.prepare(`
+      INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT (paper_id) DO UPDATE SET
+        mineru_status = excluded.mineru_status,
+        mineru_cache_dir = excluded.mineru_cache_dir,
+        updated_at = excluded.updated_at
+    `).run(idValue, status, cacheDirValue, ts);
+    return { paperId: idValue, mineruStatus: status, mineruCacheDir: cacheDirValue, updatedAt: ts };
   }
+
+  db.prepare(`
+    INSERT INTO paper_processing_status (paper_id, mineru_status, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT (paper_id) DO UPDATE SET
+      mineru_status = excluded.mineru_status,
+      updated_at = excluded.updated_at
+  `).run(idValue, status, ts);
+  const row = db.prepare(
+    'SELECT mineru_cache_dir AS mineruCacheDir FROM paper_processing_status WHERE paper_id = ?',
+  ).get(idValue);
+  return { paperId: idValue, mineruStatus: status, mineruCacheDir: row?.mineruCacheDir ?? null, updatedAt: ts };
+}
+
+/**
+ * D3: 批量校准写入 paper_processing_status（单事务 UPSERT）。
+ * @param {any} db
+ * @param {Array<{ paperId: string; mineruStatus: string; mineruCacheDir?: string | null; updatedAt?: number }>} entries
+ */
+function batchUpsertPaperProcessingStatusesInDb(db, entries = []) {
+  if (!Array.isArray(entries) || entries.length === 0) return 0;
+  return withTransaction(db, () => {
+    const existingStmt = db.prepare('SELECT 1 FROM papers WHERE id = ?');
+    const upsertWithDir = db.prepare(`
+      INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT (paper_id) DO UPDATE SET
+        mineru_status = excluded.mineru_status,
+        mineru_cache_dir = excluded.mineru_cache_dir,
+        updated_at = excluded.updated_at
+    `);
+    const upsertWithoutDir = db.prepare(`
+      INSERT INTO paper_processing_status (paper_id, mineru_status, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT (paper_id) DO UPDATE SET
+        mineru_status = excluded.mineru_status,
+        updated_at = excluded.updated_at
+    `);
+    let updated = 0;
+    const defaultTs = Date.now();
+    for (const entry of entries) {
+      const idValue = cleanString(entry?.paperId);
+      if (!idValue || !existingStmt.get(idValue)) continue;
+      const status = normalizeMineruStatus(entry.mineruStatus);
+      const ts = Number.isFinite(Number(entry.updatedAt)) ? Math.trunc(Number(entry.updatedAt)) : defaultTs;
+      const hasCacheDir = Object.prototype.hasOwnProperty.call(entry, 'mineruCacheDir') && entry.mineruCacheDir !== undefined;
+      if (hasCacheDir) {
+        upsertWithDir.run(idValue, status, entry.mineruCacheDir ? cleanString(entry.mineruCacheDir) || null : null, ts);
+      } else {
+        upsertWithoutDir.run(idValue, status, ts);
+      }
+      updated += 1;
+    }
+    return updated;
+  });
+}
+
+function deletePaperProcessingStatusInDb(db, paperId) {
+  const idValue = cleanString(paperId);
+  if (!idValue) return false;
+  return (Number(db.prepare('DELETE FROM paper_processing_status WHERE paper_id = ?').run(idValue).changes) || 0) > 0;
+}
+
+function getPaperProcessingStatusFromDb(db, paperId) {
+  const idValue = cleanString(paperId);
+  if (!idValue) return null;
+  const row = db.prepare(`
+    SELECT paper_id AS paperId, mineru_status AS mineruStatus, mineru_cache_dir AS mineruCacheDir, updated_at AS updatedAt
+    FROM paper_processing_status
+    WHERE paper_id = ?
+  `).get(idValue);
+  if (!row) return { paperId: idValue, mineruStatus: 'unknown', mineruCacheDir: null, updatedAt: 0 };
+  return {
+    paperId: row.paperId,
+    mineruStatus: normalizeMineruStatus(row.mineruStatus),
+    mineruCacheDir: row.mineruCacheDir ?? null,
+    updatedAt: Number(row.updatedAt) || 0,
+  };
+}
+
+function listPaperProcessingStatusSnapshotFromDb(db, { onlyUnknown = false, paperIds = null, limit = 5000 } = {}) {
+  const safeLimit = Math.max(1, Math.min(50000, Math.trunc(Number(limit) || 5000)));
+  const where = [];
+  const params = [];
+
+  if (Array.isArray(paperIds) && paperIds.length > 0) {
+    const cleanIds = [...new Set(paperIds.map(cleanString).filter(Boolean))];
+    if (cleanIds.length === 0) return [];
+    where.push('p.id IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(cleanIds));
+  }
+  if (onlyUnknown) {
+    where.push("(pps.mineru_status IS NULL OR pps.mineru_status NOT IN ('parsed', 'available', 'missing'))");
+  }
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const paperRows = db.prepare(`
+    SELECT
+      p.id,
+      p.title,
+      COALESCE(p.rag_enabled, 1) AS ragEnabled,
+      pps.mineru_status AS mineruStatus,
+      pps.mineru_cache_dir AS mineruCacheDir,
+      COALESCE(pps.updated_at, 0) AS statusUpdatedAt
+    FROM papers p
+    LEFT JOIN paper_processing_status pps ON pps.paper_id = p.id
+    ${whereSql}
+    ORDER BY p.sort_order ASC, p.id ASC
+    LIMIT ?
+  `).all(...params, safeLimit);
+
+  if (paperRows.length === 0) return [];
+
+  const ids = paperRows.map((row) => row.id);
+  const placeholders = ids.map(() => '?').join(', ');
+  const attachmentsByPaper = new Map();
+  for (const att of db.prepare(`
+    SELECT paper_id AS paperId, stored_path AS storedPath, original_path AS originalPath, file_name AS fileName, kind, missing
+    FROM attachments
+    WHERE paper_id IN (${placeholders}) AND kind = 'pdf'
+    ORDER BY paper_id, created_at, id
+  `).all(...ids)) {
+    const list = attachmentsByPaper.get(att.paperId) ?? [];
+    list.push({
+      storedPath: att.storedPath,
+      originalPath: att.originalPath ?? null,
+      fileName: att.fileName,
+      kind: att.kind,
+      missing: Boolean(att.missing),
+    });
+    attachmentsByPaper.set(att.paperId, list);
+  }
+
+  return paperRows.map((row) => ({
+    id: row.id,
+    title: row.title,
+    ragEnabled: row.ragEnabled !== 0 && row.ragEnabled !== false,
+    mineruStatus: normalizeMineruStatus(row.mineruStatus),
+    mineruCacheDir: row.mineruCacheDir ?? null,
+    statusUpdatedAt: Number(row.statusUpdatedAt) || 0,
+    attachments: attachmentsByPaper.get(row.id) ?? [],
+  }));
+}
+
+function countPaperProcessingStatusesFromDb(db) {
+  const total = Number(db.prepare('SELECT COUNT(*) AS n FROM papers').get()?.n) || 0;
+  const parsed = Number(db.prepare(`
+    SELECT COUNT(*) AS n
+    FROM papers p
+    JOIN paper_processing_status pps ON pps.paper_id = p.id
+    WHERE pps.mineru_status IN ('parsed', 'available')
+  `).get()?.n) || 0;
+  const missing = Number(db.prepare(`
+    SELECT COUNT(*) AS n
+    FROM papers p
+    JOIN paper_processing_status pps ON pps.paper_id = p.id
+    WHERE pps.mineru_status = 'missing'
+  `).get()?.n) || 0;
+  return {
+    total,
+    parsed,
+    missing,
+    unknown: Math.max(0, total - parsed - missing),
+  };
+}
+
+function getPdfAssetsAuditSummaryFromDb(db) {
+  const attachmentsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM attachments').get()?.n) || 0;
+  const missingAttachmentsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM attachments WHERE missing != 0').get()?.n) || 0;
+  const assetsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM pdf_assets').get()?.n) || 0;
+  const boundAssetsCount = Number(db.prepare(`
+    SELECT COUNT(*) AS n
+    FROM pdf_attachment_bindings b
+    INNER JOIN attachments a ON a.id = b.attachment_id
+  `).get()?.n) || 0;
+  return {
+    attachmentsCount,
+    boundAssetsCount,
+    unboundAttachmentsCount: Math.max(0, attachmentsCount - boundAssetsCount),
+    assetsCount,
+    missingAttachmentsCount,
+  };
 }
 
 function setPapersRagEnabled(db, paperIds, enabled) {
@@ -1254,23 +2236,6 @@ function listRagDisabledPaperIds(db) {
     .map((row) => row.id);
 }
 
-function restoreReferenceRows(db, refs, paperIds) {
-  if (!Array.isArray(refs) || refs.length === 0) {
-    return;
-  }
-
-  const grouped = new Map();
-  for (const ref of refs) {
-    const paperId = cleanString(ref.paperId);
-    if (!paperId || !paperIds.has(paperId)) continue;
-    if (!grouped.has(paperId)) grouped.set(paperId, []);
-    grouped.get(paperId).push(ref);
-  }
-
-  for (const [paperId, paperRefs] of grouped) {
-    saveReferenceRows(db, paperId, paperRefs);
-  }
-}
 
 const PAPER_TABLE_COLUMNS = [
   'id',
@@ -1301,12 +2266,17 @@ const PAPER_TABLE_COLUMNS = [
   'user_note',
   'ai_summary',
   'citation',
+  'cited_by_count',
+  'arxiv_id',
   'source',
   'sort_order',
 ];
 
 const PAPER_UPSERT_ASSIGNMENTS = PAPER_TABLE_COLUMNS.filter((column) => column !== 'id')
   .map((column) => {
+    if (column === 'arxiv_id' || column === 'cited_by_count') {
+      return `${column} = COALESCE(excluded.${column}, papers.${column})`;
+    }
     if (column === 'last_read_at') {
       return `last_read_at = CASE WHEN papers.last_read_at IS NULL THEN excluded.last_read_at
         WHEN excluded.last_read_at IS NULL THEN papers.last_read_at
@@ -1349,6 +2319,8 @@ function paperRowValues(paper) {
     paper.userNote ?? null,
     paper.aiSummary ?? null,
     paper.citation ?? null,
+    paper.citedByCount ?? paper.cited_by_count ?? null,
+    paper.arxivId ?? paper.arxiv_id ?? null,
     paper.source || 'local',
     Number(paper.sortOrder) || 0,
   ];
@@ -1359,11 +2331,8 @@ function paperRowValues(paper) {
  * 关联表（keywords/authors/tags/paper_categories/attachments）按 paper_id
  * 删除后重插；paper_references 不在此触碰，由引用命令单独维护。
  */
-function createPaperWriters(db) {
+function createPaperWriters(db, appPaths = null, managedSettings = null) {
   const placeholders = PAPER_TABLE_COLUMNS.map(() => '?').join(', ');
-  const insertPaper = db.prepare(
-    `INSERT INTO papers (${PAPER_TABLE_COLUMNS.join(', ')}) VALUES (${placeholders})`,
-  );
   const upsertPaper = db.prepare(
     `INSERT INTO papers (${PAPER_TABLE_COLUMNS.join(', ')}) VALUES (${placeholders})
      ON CONFLICT (id) DO UPDATE SET ${PAPER_UPSERT_ASSIGNMENTS}`,
@@ -1406,74 +2375,85 @@ function createPaperWriters(db) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
+  const insertRelationRows = (paper) => {
+    (paper.keywords ?? []).forEach((keyword, index) => {
+      insertKeyword.run(paper.id, String(keyword), index);
+    });
+    (paper.authors ?? []).forEach((author, index) => {
+      insertAuthor.run(
+        author.id,
+        paper.id,
+        author.name,
+        author.givenName ?? null,
+        author.familyName ?? null,
+        author.affiliation ?? null,
+        author.orcid ?? null,
+        normalizeRorId(author.rorId ?? author.ror_id),
+        Number(author.sortOrder ?? index) || 0,
+      );
+    });
+    (paper.tags ?? []).forEach((tag, index) => {
+      insertTag.run(tag.id, paper.id, tag.name, tag.color ?? null, index);
+    });
+    (paper.categoryIds ?? []).forEach((categoryId, index) => {
+      insertPaperCategory.run(paper.id, categoryId, index);
+    });
+    (paper.attachments ?? []).forEach((attachment) => {
+      insertAttachment.run(
+        attachment.id,
+        paper.id,
+        attachment.kind || 'pdf',
+        attachment.originalPath ?? null,
+        attachment.storedPath,
+        attachment.relativePath ?? null,
+        attachment.language ?? null,
+        attachment.fileName,
+        attachment.mimeType,
+        Number(attachment.fileSize) || 0,
+        attachment.contentHash ?? null,
+        Number(attachment.createdAt) || 0,
+        boolToInteger(attachment.missing),
+      );
+    });
+  };
+
   const writers = {
-    insertRow(paper) {
-      insertPaper.run(...paperRowValues(paper));
-    },
     upsertRow(paper) {
       upsertPaper.run(...paperRowValues(paper));
     },
     insertRelations(paper) {
-      (paper.keywords ?? []).forEach((keyword, index) => {
-        insertKeyword.run(paper.id, String(keyword), index);
-      });
-      (paper.authors ?? []).forEach((author, index) => {
-        insertAuthor.run(
-          author.id,
-          paper.id,
-          author.name,
-          author.givenName ?? null,
-          author.familyName ?? null,
-          author.affiliation ?? null,
-          author.orcid ?? null,
-          normalizeRorId(author.rorId ?? author.ror_id),
-          Number(author.sortOrder ?? index) || 0,
-        );
-      });
-      (paper.tags ?? []).forEach((tag, index) => {
-        insertTag.run(tag.id, paper.id, tag.name, tag.color ?? null, index);
-      });
-      (paper.categoryIds ?? []).forEach((categoryId, index) => {
-        insertPaperCategory.run(paper.id, categoryId, index);
-      });
-      (paper.attachments ?? []).forEach((attachment) => {
-        insertAttachment.run(
-          attachment.id,
-          paper.id,
-          attachment.kind || 'pdf',
-          attachment.originalPath ?? null,
-          attachment.storedPath,
-          attachment.relativePath ?? null,
-          attachment.language ?? null,
-          attachment.fileName,
-          attachment.mimeType,
-          Number(attachment.fileSize) || 0,
-          attachment.contentHash ?? null,
-          Number(attachment.createdAt) || 0,
-          boolToInteger(attachment.missing),
-        );
+      insertRelationRows(paper);
+      syncPaperPdfAssetsInDb(db, paper, {
+        settings: managedSettings,
+        appPaths,
+        pruneRemoved: false,
       });
     },
     replaceRelations(paper) {
       for (const statement of deleteRelations) statement.run(paper.id);
-      writers.insertRelations(paper);
+      insertRelationRows(paper);
+      syncPaperPdfAssetsInDb(db, paper, {
+        settings: managedSettings,
+        appPaths,
+        pruneRemoved: true,
+      });
     },
   };
 
   return writers;
 }
 
-function writePaperRowAndRelations(db, paper) {
-  const writers = createPaperWriters(db);
+function writePaperRowAndRelations(db, paper, appPaths = null) {
+  const writers = createPaperWriters(db, appPaths);
   writers.upsertRow(paper);
   writers.replaceRelations(paper);
   return paper;
 }
 
 /** 单项增量事务（P2-1）：UPSERT 一篇文献并重建其关联表，不重写全库。 */
-function savePaperToDb(db, paper) {
+function savePaperToDb(db, paper, appPaths = null) {
   withTransaction(db, () => {
-    writePaperRowAndRelations(db, paper);
+    writePaperRowAndRelations(db, paper, appPaths);
   });
   return paper;
 }
@@ -1483,12 +2463,12 @@ function savePaperToDb(db, paper) {
  * 不破坏 `savePaper` / `PAPER_UPSERT_ASSIGNMENTS` 永不覆写已有 `rag_enabled` 的不变式。
  * @param {any} db
  * @param {any} paper
- * @param {{ ragEnabled?: boolean }} [options]
+ * @param {{ ragEnabled?: boolean; appPaths?: { dataDir?: string } | null }} [options]
  */
-function saveImportedPaperToDb(db, paper, { ragEnabled = true } = {}) {
+function saveImportedPaperToDb(db, paper, { ragEnabled = true, appPaths = null } = {}) {
   const effectiveRagEnabled = ragEnabled !== false;
   withTransaction(db, () => {
-    writePaperRowAndRelations(db, paper);
+    writePaperRowAndRelations(db, paper, appPaths);
     if (!effectiveRagEnabled) {
       db.prepare('UPDATE papers SET rag_enabled = 0 WHERE id = ?').run(paper.id);
     }
@@ -1514,9 +2494,9 @@ const {
  * 显式传入布尔 `ragEnabled` 时，在同一事务内更新 `papers.rag_enabled`，
  * 保持 `savePaper`/`store.save` 不覆盖 `rag_enabled` 的防误覆盖不变式。
  * @param {any} db
- * @param {{ paperId: string; expectedUpdatedAt?: number | null; requireVersion?: boolean; ragEnabled?: boolean; change?: ((paper: any) => unknown) | null }} input
+ * @param {{ paperId: string; expectedUpdatedAt?: number | null; requireVersion?: boolean; ragEnabled?: boolean; change?: ((paper: any) => unknown) | null; appPaths?: { dataDir?: string } | null }} input
  */
-function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, ragEnabled, change }) {
+function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, ragEnabled, change, appPaths = null }) {
   const idValue = cleanString(paperId);
   const current = getPaperFromDb(db, idValue);
   if (!current) throw new Error(`Paper does not exist: ${idValue}`);
@@ -1532,7 +2512,7 @@ function applyPaperChangeToDb(db, { paperId, expectedUpdatedAt, requireVersion, 
     return current;
   }
   current.updatedAt = nextUpdatedAt(current.updatedAt);
-  writePaperRowAndRelations(db, current);
+  writePaperRowAndRelations(db, current, appPaths);
   if (hasRagEnabled) {
     db.prepare('UPDATE papers SET rag_enabled = ? WHERE id = ?').run(ragEnabled ? 1 : 0, idValue);
   }
@@ -1543,7 +2523,7 @@ function applyPaperChange(db, input) {
   return withTransaction(db, () => applyPaperChangeToDb(db, input));
 }
 
-function applyPaperChanges(db, { changes = [], requireVersion = false } = {}) {
+function applyPaperChanges(db, { changes = [], requireVersion = false, appPaths = null } = {}) {
   return withTransaction(db, () => {
     const results = [];
     for (const change of changes) {
@@ -1554,7 +2534,7 @@ function applyPaperChanges(db, { changes = [], requireVersion = false } = {}) {
       ) {
         throw new Error('Each paper change requires paperId and change');
       }
-      results.push(applyPaperChangeToDb(db, { ...change, requireVersion }));
+      results.push(applyPaperChangeToDb(db, { ...change, requireVersion, appPaths }));
     }
     return results;
   });
@@ -1933,8 +2913,14 @@ function deletePapersWithPreviewFromDb(db, {
       throw error;
     }
 
+    cleanupPdfAssetsForDeletedPapersInDb(db, papers.map((paper) => paper.id));
+    deleteRelationsForNodesInDb(db, expandPaperRelationNodeIds(papers.map((paper) => paper.id)));
+    const deleteStatusStatement = db.prepare('DELETE FROM paper_processing_status WHERE paper_id = ?');
     const deleteStatement = db.prepare('DELETE FROM papers WHERE id = ?');
-    for (const paper of papers) deleteStatement.run(paper.id);
+    for (const paper of papers) {
+      deleteStatusStatement.run(paper.id);
+      deleteStatement.run(paper.id);
+    }
     deleteSessionsForPaperInDb(db, papers.map((paper) => paper.id));
 
     return { ...description, papers: papers.map((paper) => ({ id: paper.id, title: paper.title })) };
@@ -2005,12 +2991,15 @@ function deleteCategoriesFromDb(db, {
   });
 }
 
-/** 单篇删除：papers 行删除后关联表（含 paper_references 与单篇 QA 会话）同事务级联清理。 */
+/** 单篇删除：papers 行删除后关联表（含 paper_references、PDF 资产绑定与单篇 QA 会话）同事务级联清理。 */
 function deletePaperFromDb(db, paperId) {
   const id = cleanString(paperId);
   if (!id) return;
 
   withTransaction(db, () => {
+    cleanupPdfAssetsForDeletedPapersInDb(db, [id]);
+    deleteRelationsForNodesInDb(db, expandPaperRelationNodeIds([id]));
+    db.prepare('DELETE FROM paper_processing_status WHERE paper_id = ?').run(id);
     db.prepare('DELETE FROM papers WHERE id = ?').run(id);
     deleteSessionsForPaperInDb(db, id);
   });
@@ -2020,12 +3009,9 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
   const normalized = normalizeLibrary(library, appPaths);
 
   withTransaction(db, () => {
-    const referenceCache = loadReferenceRows(db);
-    const ragEnabledCache = loadRagEnabledCache(db);
-    const readingCache = new Map(db.prepare(
-      'SELECT id, last_read_at AS lastReadAt, reading_progress AS readingProgress FROM papers',
-    ).all().map((row) => [row.id, row]));
-    clearData(db);
+    // Keep parent rows alive for references, bookmarks, reading state and processing status.
+    const previousIds = db.prepare('SELECT id FROM papers').all();
+    clearLibraryRelationsAndSettings(db);
     saveKeyValueTable(db, 'library_settings', normalized.settings);
     db.prepare(`
       INSERT INTO library_meta (key, value)
@@ -2047,7 +3033,7 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
       )
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const writers = createPaperWriters(db);
+    const writers = createPaperWriters(db, appPaths, normalized.settings);
 
     for (const category of normalized.categories) {
       const isSystem = Boolean(category.isSystem);
@@ -2066,20 +3052,18 @@ function saveLibraryToDb(db, appPaths, normalizeLibrary, library) {
     }
 
     for (const paper of normalized.papers) {
-      const previous = readingCache.get(paper.id);
-      const lastReadAt = previous?.lastReadAt == null ? paper.lastReadAt
-        : paper.lastReadAt == null ? previous.lastReadAt : Math.max(previous.lastReadAt, paper.lastReadAt);
-      writers.insertRow({
-        ...paper,
-        lastReadAt,
-        readingProgress: Math.max(Number(previous?.readingProgress) || 0, Number(paper.readingProgress) || 0),
-      });
+      writers.upsertRow(paper);
       writers.insertRelations(paper);
     }
 
+    db.prepare('DELETE FROM pdf_attachment_bindings WHERE attachment_id NOT IN (SELECT id FROM attachments)').run();
+    cleanupUnreferencedPdfAssetsInDb(db);
+
     const survivingPaperIds = new Set(normalized.papers.map((paper) => paper.id));
-    restoreReferenceRows(db, referenceCache, survivingPaperIds);
-    restoreRagEnabledRows(db, ragEnabledCache, survivingPaperIds);
+    const remove = db.prepare('DELETE FROM papers WHERE id=?');
+    for (const { id } of previousIds) {
+      if (!survivingPaperIds.has(id)) remove.run(id);
+    }
   });
 
   return normalized;
@@ -2277,6 +3261,8 @@ function createLibraryDatabaseStore(appPaths, helpers) {
     );
   }
 
+  reconcilePdfAssetsInDb(db, appPaths);
+
   return {
     getDatabase() {
       return db;
@@ -2378,11 +3364,11 @@ function createLibraryDatabaseStore(appPaths, helpers) {
     },
 
     applyPaperChange(input) {
-      return applyPaperChange(db, input);
+      return applyPaperChange(db, { ...input, appPaths });
     },
 
     applyPaperChanges(input = {}) {
-      return applyPaperChanges(db, input);
+      return applyPaperChanges(db, { ...input, appPaths });
     },
 
     getPaperIdByAttachment(attachmentId) {
@@ -2451,11 +3437,11 @@ function createLibraryDatabaseStore(appPaths, helpers) {
     },
 
     savePaper(paper) {
-      return savePaperToDb(db, paper);
+      return savePaperToDb(db, paper, appPaths);
     },
 
     saveImportedPaper(paper, options = {}) {
-      return saveImportedPaperToDb(db, paper, options);
+      return saveImportedPaperToDb(db, paper, { ...options, appPaths });
     },
 
     recordPaperReading(paperId, lastReadAt, readingProgress) {
@@ -2480,7 +3466,7 @@ function createLibraryDatabaseStore(appPaths, helpers) {
         const updateBinding = db.prepare(`
           UPDATE pdf_attachment_bindings SET language = ? WHERE attachment_id = ?
         `);
-        const updatePaper = db.prepare('UPDATE papers SET updated_at = ? WHERE id = ?');
+        const updatePaper = db.prepare('UPDATE papers SET updated_at = MAX(updated_at + 1, ?) WHERE id = ?');
         const changedPaperIds = new Set();
         const now = Date.now();
 
@@ -2518,6 +3504,38 @@ function createLibraryDatabaseStore(appPaths, helpers) {
       return listRagDisabledPaperIds(db);
     },
 
+    upsertPaperProcessingStatus(entry) {
+      return withTransaction(db, () => upsertPaperProcessingStatusInDb(db, entry));
+    },
+
+    batchUpsertPaperProcessingStatuses(entries) {
+      return batchUpsertPaperProcessingStatusesInDb(db, entries);
+    },
+
+    deletePaperProcessingStatus(paperId) {
+      return withTransaction(db, () => deletePaperProcessingStatusInDb(db, paperId));
+    },
+
+    getPaperProcessingStatus(paperId) {
+      return getPaperProcessingStatusFromDb(db, paperId);
+    },
+
+    listPaperProcessingStatusSnapshot(options = {}) {
+      return listPaperProcessingStatusSnapshotFromDb(db, options);
+    },
+
+    countPaperProcessingStatuses() {
+      return countPaperProcessingStatusesFromDb(db);
+    },
+
+    getPdfAssetsAuditSummary() {
+      return getPdfAssetsAuditSummaryFromDb(db);
+    },
+
+    reconcilePdfAssets() {
+      return reconcilePdfAssetsInDb(db, appPaths);
+    },
+
     deletePaper(paperId) {
       deletePaperFromDb(db, paperId);
     },
@@ -2532,6 +3550,14 @@ function createLibraryDatabaseStore(appPaths, helpers) {
 
     loadSettings() {
       return loadKeyValueTable(db, 'library_settings');
+    },
+
+    /** 迁移完成后清除 SQLite 中遗留的明文 openAlexApiKey。 */
+    clearPlaintextOpenAlexApiKey() {
+      return withTransaction(db, () => {
+        const result = db.prepare("DELETE FROM library_settings WHERE key = 'openAlexApiKey'").run();
+        return Number(result.changes) > 0;
+      });
     },
 
     /** 只写设置，不触碰 papers/categories；替代整库 DELETE+重插。 */
@@ -2558,6 +3584,11 @@ function createLibraryDatabaseStore(appPaths, helpers) {
         }
         return updated;
       });
+    },
+
+    /** 子集重排：复用待排文献既有 sort_order 槽位，保护其他分类排序。 */
+    reorderPapers(paperIds = []) {
+      return reorderPapersInDb(db, paperIds);
     },
 
     savePdfAssetOperation(operation) {
@@ -2606,6 +3637,9 @@ function createLibraryDatabaseStore(appPaths, helpers) {
 
     upsertPdfAsset({ asset, location, binding }) {
       withTransaction(db, () => {
+        const previousBinding = binding?.attachmentId
+          ? db.prepare('SELECT asset_id AS assetId FROM pdf_attachment_bindings WHERE attachment_id = ?').get(binding.attachmentId)
+          : null;
         db.prepare(`INSERT INTO pdf_assets (asset_id, sha256, byte_length, format, created_at, availability)
           VALUES (?, ?, ?, ?, ?, ?)
           ON CONFLICT(asset_id) DO UPDATE SET sha256=excluded.sha256, byte_length=excluded.byte_length,
@@ -2633,7 +3667,15 @@ function createLibraryDatabaseStore(appPaths, helpers) {
           binding.language || null, binding.derivedFromAssetId || null,
           binding.displayName || null, binding.originalFilename || null,
         );
+        if (previousBinding?.assetId && previousBinding.assetId !== asset.assetId) {
+          cleanupUnreferencedPdfAssetsInDb(db, [String(previousBinding.assetId)]);
+        }
       });
+    },
+
+    saveCitationCount(paperId, count) {
+      if (!Number.isSafeInteger(count) || count < 0) return;
+      db.prepare('UPDATE papers SET cited_by_count=? WHERE id=?').run(count, paperId);
     },
 
     saveReferences(paperId, refs) {
@@ -2646,6 +3688,18 @@ function createLibraryDatabaseStore(appPaths, helpers) {
 
     loadAllReferences() {
       return loadReferenceRows(db);
+    },
+
+    getReferencesFetchedAt(paperId) {
+      return getReferencesFetchedAtFromDb(db, paperId);
+    },
+
+    listReferencesFetchedAt() {
+      return listReferencesFetchedAtFromDb(db);
+    },
+
+    loadGraphProjection() {
+      return loadGraphProjectionFromDb(db);
     },
 
     loadFromSnapshot(snapshotPath) {
@@ -2691,6 +3745,7 @@ function createLibraryDatabaseStore(appPaths, helpers) {
       } finally {
         await fsp.rm(replacementPath, { force: true }).catch(() => {});
         db = openDatabase(appPaths.libraryDatabasePath);
+        reconcilePdfAssetsInDb(db, appPaths);
       }
     },
   };
@@ -2698,10 +3753,20 @@ function createLibraryDatabaseStore(appPaths, helpers) {
 
 module.exports = {
   LIBRARY_SCHEMA_VERSION,
+  batchUpsertPaperProcessingStatusesInDb,
+  countPaperProcessingStatusesFromDb,
   createLibraryDatabaseStore,
-  getPaperFromDb,
+  deletePaperProcessingStatusInDb,
   findAttachmentsByStoredPathInDb,
+  getPaperFromDb,
+  getPaperProcessingStatusFromDb,
+  getPdfAssetsAuditSummaryFromDb,
   listCategoriesWithCountsFromDb,
+  listPaperProcessingStatusSnapshotFromDb,
   loadLibraryFromDb,
   loadLibrarySettingsFromDb,
+  normalizeMineruStatus,
+  reconcilePdfAssetsInDb,
+  reorderPapersInDb,
+  upsertPaperProcessingStatusInDb,
 };

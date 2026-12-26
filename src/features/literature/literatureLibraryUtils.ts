@@ -20,6 +20,7 @@ import { canAutoReplaceTitle, titleFromPdfPath } from './importMetadata.ts';
 import type { ImportDraftItem } from './importTypes';
 import type { LiteraturePaperListStatus } from './components/LiteraturePaperList';
 import { canonicalizeBcp47Language, normalizeOrcid } from './metadataValidation.ts';
+import { normalizeAuthorKey, normalizeRorId, safeNormalizeOrcid } from '../../shared/authorIdentity.cjs';
 import { buildZoteroItemMetadata } from '../../shared/zoteroItemMetadata.cjs';
 
 export interface LiteratureLibraryDemoState {
@@ -40,6 +41,81 @@ export const CATEGORY_SIDEBAR_WIDTH_STORAGE_KEY = 'paperquay-literature-category
 export const CATEGORY_SIDEBAR_DEFAULT_WIDTH = 248;
 const CATEGORY_SIDEBAR_MIN_WIDTH = 200;
 const CATEGORY_SIDEBAR_MAX_WIDTH = 420;
+
+export const LIBRARY_DETAILS_DRAWER_BREAKPOINT = 1040;
+const LIBRARY_CENTER_MIN_WIDTH = 360;
+const LIBRARY_CATEGORY_NARROW_MIN_WIDTH = 180;
+
+export interface LibraryResponsiveLayout {
+  detailsAsDrawer: boolean;
+  categoryWidth: number;
+  detailsWidth: number;
+  drawerWidth: number;
+  maxCategoryWidth: number;
+  maxDetailsWidth: number;
+}
+
+/**
+ * 按容器实测宽度计算三栏/抽屉布局：
+ * - `containerWidth <= 0`（如 JSDOM 未布局态）保持桌面默认宽；
+ * - `< 1040px` 隐藏第三栏并改为右侧滑出抽屉，避免 960–1091px 窄屏裁切详情按钮；
+ * - `>= 1040px` 动态钳制左右栏宽度，保证三栏总宽永不超过容器宽度。
+ */
+export function resolveLibraryResponsiveLayout(
+  containerWidth: number,
+  preferredCategoryWidth: number,
+  preferredDetailsWidth: number,
+): LibraryResponsiveLayout {
+  const safeCategory = clampCategorySidebarWidth(preferredCategoryWidth);
+  const safeDetails = clampDetailsPanelWidth(preferredDetailsWidth);
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return {
+      detailsAsDrawer: false,
+      categoryWidth: safeCategory,
+      detailsWidth: safeDetails,
+      drawerWidth: safeDetails,
+      maxCategoryWidth: CATEGORY_SIDEBAR_MAX_WIDTH,
+      maxDetailsWidth: DETAILS_PANEL_MAX_WIDTH,
+    };
+  }
+  if (containerWidth < LIBRARY_DETAILS_DRAWER_BREAKPOINT) {
+    const maxCategoryWidth = Math.max(
+      LIBRARY_CATEGORY_NARROW_MIN_WIDTH,
+      Math.min(CATEGORY_SIDEBAR_MAX_WIDTH, Math.floor(containerWidth - LIBRARY_CENTER_MIN_WIDTH)),
+    );
+    const categoryWidth = Math.max(LIBRARY_CATEGORY_NARROW_MIN_WIDTH, Math.min(safeCategory, maxCategoryWidth));
+    const drawerWidth = Math.max(
+      DETAILS_PANEL_MIN_WIDTH,
+      Math.min(safeDetails, Math.max(DETAILS_PANEL_MIN_WIDTH, Math.floor(containerWidth - 48))),
+    );
+    return {
+      detailsAsDrawer: true,
+      categoryWidth,
+      detailsWidth: drawerWidth,
+      drawerWidth,
+      maxCategoryWidth,
+      maxDetailsWidth: drawerWidth,
+    };
+  }
+  const maxDetailsWidth = Math.max(
+    DETAILS_PANEL_MIN_WIDTH,
+    Math.min(DETAILS_PANEL_MAX_WIDTH, Math.floor(containerWidth - LIBRARY_CENTER_MIN_WIDTH - LIBRARY_CATEGORY_NARROW_MIN_WIDTH)),
+  );
+  const detailsWidth = Math.max(DETAILS_PANEL_MIN_WIDTH, Math.min(safeDetails, maxDetailsWidth));
+  const maxCategoryWidth = Math.max(
+    LIBRARY_CATEGORY_NARROW_MIN_WIDTH,
+    Math.min(CATEGORY_SIDEBAR_MAX_WIDTH, Math.floor(containerWidth - LIBRARY_CENTER_MIN_WIDTH - detailsWidth)),
+  );
+  const categoryWidth = Math.max(LIBRARY_CATEGORY_NARROW_MIN_WIDTH, Math.min(safeCategory, maxCategoryWidth));
+  return {
+    detailsAsDrawer: false,
+    categoryWidth,
+    detailsWidth,
+    drawerWidth: detailsWidth,
+    maxCategoryWidth,
+    maxDetailsWidth,
+  };
+}
 
 export function filterDemoPapers(
   demoLibrary: LiteratureLibraryDemoState,
@@ -413,37 +489,106 @@ export function metadataUpdateForPaper(
   }
 
   if (metadata.authorDetails?.length) {
+    const incomingDetails = metadata.authorDetails;
     const currentAuthors = paper.authors;
-    const nextAuthors = currentAuthors.length === 0
-      ? metadata.authorDetails.map((author) => ({
-        name: author.name.trim(),
-        givenName: author.givenName?.trim() || null,
-        familyName: author.familyName?.trim() || null,
-        affiliation: author.affiliation?.trim() || null,
-        orcid: normalizeOrcid(author.orcid) ?? null,
-      }))
-      : currentAuthors.map((currentAuthor, index) => {
-        const candidate = metadata.authorDetails?.find(
-          (author) => author.name.trim().toLocaleLowerCase() === currentAuthor.name.trim().toLocaleLowerCase(),
-        ) ?? metadata.authorDetails?.[index];
-        if (!candidate) return {
-          id: currentAuthor.id,
-          name: currentAuthor.name,
-          givenName: currentAuthor.givenName,
-          familyName: currentAuthor.familyName,
-          affiliation: currentAuthor.affiliation ?? null,
-          orcid: currentAuthor.orcid ?? null,
-        };
+    const authorSurnameToken = (author: { name?: string | null; familyName?: string | null } | null | undefined) => {
+      const familyKey = normalizeAuthorKey(author?.familyName);
+      if (familyKey) {
+        const parts = familyKey.split(' ').filter(Boolean);
+        return parts[parts.length - 1] ?? '';
+      }
+      const key = normalizeAuthorKey(author?.name);
+      const parts = key.split(' ').filter(Boolean);
+      return parts.length >= 2 ? parts[parts.length - 1] ?? '' : (parts[0] ?? '');
+    };
 
+    const nextAuthors = currentAuthors.length === 0
+      ? incomingDetails.map((author) => {
+        const rorId = normalizeRorId(author.rorId);
         return {
-          id: currentAuthor.id,
-          name: currentAuthor.name,
-          givenName: currentAuthor.givenName || candidate.givenName?.trim() || null,
-          familyName: currentAuthor.familyName || candidate.familyName?.trim() || null,
-          affiliation: currentAuthor.affiliation || candidate.affiliation?.trim() || null,
-          orcid: currentAuthor.orcid || normalizeOrcid(candidate.orcid) || null,
+          name: author.name.trim(),
+          givenName: author.givenName?.trim() || null,
+          familyName: author.familyName?.trim() || null,
+          affiliation: author.affiliation?.trim() || null,
+          ...(rorId ? { rorId } : {}),
+          orcid: normalizeOrcid(author.orcid) ?? null,
         };
-      });
+      })
+      : (() => {
+        // 与 libraryMetadata.cjs:337-363 对齐：优先 ORCID -> 归一化全名 -> 等长同下标姓氏一致；
+        // 绝不盲按下标串位合并不同作者的 ORCID / 机构 / ROR。
+        const matchedIncomingIndices = new Set<number>();
+        const matchedCandidateByCurrent = new Array<typeof incomingDetails[number] | undefined>(currentAuthors.length);
+
+        // Pass 1: strong ORCID match
+        for (let i = 0; i < currentAuthors.length; i += 1) {
+          const currentOrcid = safeNormalizeOrcid(currentAuthors[i].orcid);
+          if (!currentOrcid) continue;
+          const idx = incomingDetails.findIndex(
+            (candidate, candidateIdx) =>
+              !matchedIncomingIndices.has(candidateIdx) && safeNormalizeOrcid(candidate.orcid) === currentOrcid,
+          );
+          if (idx >= 0) {
+            matchedIncomingIndices.add(idx);
+            matchedCandidateByCurrent[i] = incomingDetails[idx];
+          }
+        }
+
+        // Pass 2: deterministic normalized name key match
+        for (let i = 0; i < currentAuthors.length; i += 1) {
+          if (matchedCandidateByCurrent[i]) continue;
+          const currentKey = normalizeAuthorKey(currentAuthors[i]);
+          if (!currentKey) continue;
+          const idx = incomingDetails.findIndex(
+            (candidate, candidateIdx) =>
+              !matchedIncomingIndices.has(candidateIdx) && normalizeAuthorKey(candidate) === currentKey,
+          );
+          if (idx >= 0) {
+            matchedIncomingIndices.add(idx);
+            matchedCandidateByCurrent[i] = incomingDetails[idx];
+          }
+        }
+
+        // Pass 3: same-length & same-index normalized surname token fallback
+        if (currentAuthors.length === incomingDetails.length) {
+          for (let i = 0; i < currentAuthors.length; i += 1) {
+            if (matchedCandidateByCurrent[i] || matchedIncomingIndices.has(i)) continue;
+            const currentSurname = authorSurnameToken(currentAuthors[i]);
+            const incomingSurname = authorSurnameToken(incomingDetails[i]);
+            if (currentSurname && incomingSurname && currentSurname.length >= 2 && currentSurname === incomingSurname) {
+              matchedIncomingIndices.add(i);
+              matchedCandidateByCurrent[i] = incomingDetails[i];
+            }
+          }
+        }
+
+        return currentAuthors.map((currentAuthor, index) => {
+          const candidate = matchedCandidateByCurrent[index];
+          const currentRorId = normalizeRorId(currentAuthor.rorId);
+          if (!candidate) {
+            return {
+              id: currentAuthor.id,
+              name: currentAuthor.name,
+              givenName: currentAuthor.givenName,
+              familyName: currentAuthor.familyName,
+              affiliation: currentAuthor.affiliation ?? null,
+              ...(currentRorId ? { rorId: currentRorId } : {}),
+              orcid: currentAuthor.orcid ?? null,
+            };
+          }
+
+          const mergedRorId = currentRorId || normalizeRorId(candidate.rorId);
+          return {
+            id: currentAuthor.id,
+            name: currentAuthor.name,
+            givenName: currentAuthor.givenName || candidate.givenName?.trim() || null,
+            familyName: currentAuthor.familyName || candidate.familyName?.trim() || null,
+            affiliation: currentAuthor.affiliation || candidate.affiliation?.trim() || null,
+            ...(mergedRorId ? { rorId: mergedRorId } : {}),
+            orcid: currentAuthor.orcid || normalizeOrcid(candidate.orcid) || null,
+          };
+        });
+      })();
     const hasNewAuthorValues = nextAuthors.some((author, index) => {
       const current = currentAuthors[index];
       return !current ||
@@ -451,6 +596,7 @@ export function metadataUpdateForPaper(
         (current.givenName ?? null) !== (author.givenName ?? null) ||
         (current.familyName ?? null) !== (author.familyName ?? null) ||
         (current.affiliation ?? null) !== (author.affiliation ?? null) ||
+        (normalizeRorId(current.rorId) ?? null) !== (normalizeRorId(author.rorId) ?? null) ||
         (current.orcid ?? null) !== (author.orcid ?? null);
     });
     if (hasNewAuthorValues) {

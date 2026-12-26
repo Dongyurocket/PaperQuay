@@ -536,7 +536,7 @@ test('write-mode authorization status does not treat a readable-only ancestor as
   writeFileSync(selectedFile, '%PDF-1.7\n');
 
   try {
-    policy.approveReadPath(selectedFile);
+    policy.approveReadDirectory(parentDir);
     assert.equal(policy.getAuthorizationStatus(childDir, { mode: 'read' }).authorized, true);
     const writeStatus = policy.getAuthorizationStatus(childDir, { mode: 'write' });
     assert.equal(writeStatus.authorized, false, 'readable-only ancestor must not report writable');

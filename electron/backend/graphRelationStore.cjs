@@ -1218,6 +1218,34 @@ function deleteRelation(appPaths, relationId, options = {}) {
 }
 
 /**
+ * Delete all custom relations whose source or target matches any of the given node IDs.
+ * Intended for transactional cleanup when papers or notes are deleted (KG-05).
+ *
+ * @param {any} db
+ * @param {string[]} [nodeIds]
+ * @returns {number}
+ */
+function deleteRelationsForNodesInDb(db, nodeIds = []) {
+  if (!db || !db.isOpen || !tableExists(db, 'graph_custom_relations')) {
+    return 0;
+  }
+  const normalized = [...new Set((Array.isArray(nodeIds) ? nodeIds : []).map(cleanString).filter(Boolean))];
+  if (normalized.length === 0) return 0;
+
+  let deleted = 0;
+  const CHUNK_SIZE = 200;
+  for (let offset = 0; offset < normalized.length; offset += CHUNK_SIZE) {
+    const chunk = normalized.slice(offset, offset + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const result = db.prepare(
+      `DELETE FROM graph_custom_relations WHERE source IN (${placeholders}) OR target IN (${placeholders})`,
+    ).run(...chunk, ...chunk);
+    deleted += Number(result?.changes) || 0;
+  }
+  return deleted;
+}
+
+/**
  * Compatibility wrapper matching the former JSON relation store reader shape.
  *
  * @param {any} appPaths
@@ -1314,6 +1342,7 @@ module.exports = {
   corruptedRelationStoreError,
   createRelation,
   deleteRelation,
+  deleteRelationsForNodesInDb,
   ensureGraphRelationSchema,
   extractExtraMetadata,
   hasConfiguredOrExistingSqliteDb,

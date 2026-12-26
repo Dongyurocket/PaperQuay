@@ -84,12 +84,12 @@ function makeNotesState() {
 
 const LUCIDE_ICONS = [
   'Check', 'ChevronDown', 'ChevronRight', 'Copy', 'FileText', 'Folder', 'FolderOpen',
-  'FolderPlus', 'FolderSync', 'Network', 'NotebookText', 'PanelRightClose', 'PanelRightOpen',
+  'FolderPlus', 'FolderSync', 'History', 'Network', 'NotebookText', 'PanelRightClose', 'PanelRightOpen',
   'Pencil', 'Pin', 'Plus', 'Search', 'RefreshCw', 'Star', 'Trash2', 'X',
   // NoteEditorToolbar
   'Bold', 'BookMarked', 'Code2', 'Heading1', 'Heading2', 'Highlighter', 'ImageIcon',
   'Italic', 'Link2', 'List', 'ListChecks', 'ListOrdered', 'Pilcrow', 'Quote', 'Redo2',
-  'Sigma', 'Strikethrough', 'Table2', 'Undo2',
+  'Sigma', 'SquareSigma', 'Strikethrough', 'Table2', 'Undo2',
   // ui/toast（NoteEditorToolbar 的「任务列表」不可用提示）
   'AlertTriangle', 'CheckCircle2', 'Loader2',
   // editor/toolbar context menu
@@ -100,13 +100,17 @@ const LUCIDE_ICONS = [
 
 const CJK_PATTERN = /[一-鿿]/;
 
-const localeMock = `export const useLocaleText = () => (zh, en) => ((globalThis.__notesLocale ?? 'zh-CN') === 'en-US' ? en : zh);
+const localeMock = `const localize = (zh, en) => ((globalThis.__notesLocale ?? 'zh-CN') === 'en-US' ? en : zh);
+  export const useLocaleText = () => localize;
   export const useAppLocale = () => globalThis.__notesLocale ?? 'zh-CN';
-  export const pickDocumentLocaleText = (zh, en) => ((globalThis.__notesLocale ?? 'zh-CN') === 'en-US' ? en : zh);`;
+  export const pickDocumentLocaleText = localize;`;
 
 const workspaceMocks: Record<string, string> = {
   '../../i18n/uiLanguage': localeMock,
   '../../services/notes': `export const cancelNotesVaultAutoSync = async () => {};
+    export const exportNotes = async () => ({ files: [] });
+    export const listUnlinkedMentions = async () => [];
+    export const linkMention = async () => { throw new Error('Unexpected mention edit'); };
     export const createNoteFolder = async (request) => ({ id: 'folder-new', name: request.name, parentId: request.parentId ?? null });
     export const deleteNoteFolder = async () => ({ deletedFolderIds: [] });
     export const listNoteFolders = async () => [];
@@ -129,7 +133,14 @@ const workspaceMocks: Record<string, string> = {
     };
     export const rebuildNotesIndex = async () => ({ queued: 0 });
     export const getNote = async () => null;
-    export const getNotesIndexStatus = async () => ({ pending: 0, running: false, completed: 0, failed: 0, lastError: null });`,
+    export const getNotesIndexStatus = async () => ({ pending: 0, running: false, completed: 0, failed: 0, lastError: null });
+    export const searchNotes = async () => ({ notes: [], total: 0, retrievalMode: 'keyword' });
+    export const listNoteTrash = async () => [];
+    export const restoreNote = async (id) => ({ id, title: '', updatedAt: 0 });
+    export const purgeNote = async () => ({ purged: true });
+    export const emptyNoteTrash = async () => ({ purgedCount: 0 });
+    export const listNoteRevisions = async () => [];
+    export const restoreNoteRevision = async (noteId) => ({ id: noteId, title: '', updatedAt: 0 });`,
   './NoteEditor': 'export function NoteEditor() { return null; }',
   './NotesGraphView': 'export function NotesGraphView() { return null; }',
   '../../services/library': 'export const listAllLibraryPapers = async () => [];',
@@ -248,7 +259,8 @@ const contextMenuMocks: Record<string, string> = {
   '../NotesContextMenu': 'export const copyTextToClipboard = async () => true;',
   '@tiptap/extension-table': 'export const Table = { extend: (options) => options };',
   '@tiptap/pm/state': 'export const TextSelection = { near: () => null };',
-  '@tiptap/pm/tables': `export const cellAround = () => null;
+  '@tiptap/pm/tables': `export class CellSelection {}
+    export const cellAround = () => null;
     export const cellNear = () => null;
     export const tableEditingKey = {};`,
 };
@@ -523,7 +535,8 @@ test('useNotesStore stores stable error codes and rethrows Error instances', asy
             export const deleteNote = (...args) => globalThis.__storeDelete(...args);
             export const listNoteTags = async () => [];
             export const listAllNotes = async () => [];
-            export const listNotes = async () => [];`,
+            export const listNotes = async () => [];
+            export const searchNotes = async () => ({ notes: [], total: 0, retrievalMode: 'keyword' });`,
           loader: 'js',
         }));
       },

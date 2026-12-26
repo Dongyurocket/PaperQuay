@@ -70,14 +70,20 @@ async function createZoteroFixture(count: number) {
 async function createLinkedAttachmentFixture() {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-zotero-test-'));
   const linkedBaseDir = mkdtempSync(path.join(tmpdir(), 'paperquay-zotero-linked-'));
+  const fakeAppData = mkdtempSync(path.join(tmpdir(), 'paperquay-zotero-appdata-'));
+  const profileDir = path.join(fakeAppData, 'Zotero', 'Zotero', 'Profiles', 'test.default');
   const linkedPdfPath = path.join(linkedBaseDir, 'nested', 'linked.pdf');
   const db = new DatabaseSync(path.join(dataDir, 'zotero.sqlite'));
 
   mkdirSync(path.dirname(linkedPdfPath), { recursive: true });
+  mkdirSync(profileDir, { recursive: true });
   writeFileSync(linkedPdfPath, '%PDF-1.7\n');
   writeFileSync(
-    path.join(dataDir, 'prefs.js'),
-    `user_pref("extensions.zotero.baseAttachmentPath", "${prefsString(linkedBaseDir)}");\n`,
+    path.join(profileDir, 'prefs.js'),
+    [
+      `user_pref("extensions.zotero.dataDir", "${prefsString(dataDir)}");`,
+      `user_pref("extensions.zotero.baseAttachmentPath", "${prefsString(linkedBaseDir)}");`,
+    ].join('\n') + '\n',
   );
 
   db.exec(`
@@ -108,7 +114,7 @@ async function createLinkedAttachmentFixture() {
 
   db.close();
 
-  return { dataDir, linkedBaseDir, linkedPdfPath };
+  return { dataDir, fakeAppData, linkedBaseDir, linkedPdfPath };
 }
 
 test('local Zotero queries return all PDFs by default and still support explicit limits', async () => {
@@ -130,7 +136,9 @@ test('local Zotero queries return all PDFs by default and still support explicit
 });
 
 test('local Zotero queries resolve linked attachment base paths and pdf extensions', async () => {
-  const { dataDir, linkedBaseDir, linkedPdfPath } = await createLinkedAttachmentFixture();
+  const { dataDir, fakeAppData, linkedBaseDir, linkedPdfPath } = await createLinkedAttachmentFixture();
+  const previousAppData = process.env.APPDATA;
+  process.env.APPDATA = fakeAppData;
 
   try {
     const collectionItems = await listLocalCollectionItems({ dataDir, collectionKey: 'COLL' });
@@ -142,8 +150,11 @@ test('local Zotero queries resolve linked attachment base paths and pdf extensio
     assert.equal(libraryItems.length, 1);
     assert.equal(libraryItems[0].localPdfPath, linkedPdfPath);
   } finally {
+    if (previousAppData === undefined) delete process.env.APPDATA;
+    else process.env.APPDATA = previousAppData;
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(linkedBaseDir, { recursive: true, force: true });
+    rmSync(fakeAppData, { recursive: true, force: true });
   }
 });
 

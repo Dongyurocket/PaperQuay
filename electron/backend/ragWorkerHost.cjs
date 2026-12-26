@@ -17,7 +17,10 @@ const RAG_WORKER_METHODS = [
   'listDocumentSimilarities',
   'listIndexedChunkIds',
   'listIndexStatuses',
+  'migrateVectorQuantization',
   'prepareStagedRebuild',
+  'pruneOrphanRagIndexes',
+  'reclaimSupersededPdfText',
   'stageReusedChunks',
   'stageEmbeddedChunks',
   'commitStagedRebuild',
@@ -52,9 +55,38 @@ const LONG_RUNNING_METHODS = new Set([
   'indexDocument',
   'indexNote',
   'migrateFromLibraryRagIndexes',
+  'migrateVectorQuantization',
+  'pruneOrphanRagIndexes',
+  'reclaimSupersededPdfText',
   'replaceWithSnapshot',
   'snapshotTo',
   'stepVectorBackfill',
+]);
+
+const READ_ONLY_METHODS = new Set([
+  'getAgentRun',
+  'getAgentRunEvents',
+  'getChunkContext',
+  'getDocumentIndexStatus',
+  'listAgentRunUsageBySession',
+  'listDocumentSimilarities',
+  'listIndexedChunkIds',
+  'listIndexStatuses',
+  'listInterruptedAgentRuns',
+  'readDocumentPages',
+  'retrieveDocumentChunks',
+  'retrieveKeywordChunks',
+  'retrieveNoteVectors',
+  'storageStats',
+  'vectorBackfillStatus',
+]);
+
+// Barrier methods close/reopen or drop/recreate DB tables or files and must drain
+// any dedicated WAL read-only worker before running so Windows never hits EBUSY.
+const BARRIER_METHODS = new Set([
+  'compactStorage',
+  'migrateVectorQuantization',
+  'replaceWithSnapshot',
 ]);
 
 const DEFAULT_MAX_RESTARTS = 3;
@@ -68,11 +100,28 @@ function makeWorkerError(message, code) {
 }
 
 function createRagWorkerStore(appPaths, options = {}) {
+  const customWorkerInjected = typeof options.createWorker === 'function';
+  const customReadWorkerInjected = typeof options.createReadWorker === 'function';
+  const hasRealDbFile = Boolean(
+    typeof appPaths?.ragDatabasePath === 'string' &&
+    appPaths.ragDatabasePath.trim() &&
+    appPaths.ragDatabasePath.trim() !== ':memory:',
+  );
+  const enableReadLane = options.readLane !== false && (
+    customReadWorkerInjected || (!customWorkerInjected && hasRealDbFile)
+  );
+
   // 测试与嵌入式宿主可注入 Worker；默认仍是独立 worker_threads 线程。
-  const spawnWorker = typeof options.createWorker === 'function'
+  const spawnWorker = customWorkerInjected
     ? options.createWorker
     : () => new Worker(path.join(__dirname, 'ragWorker.cjs'), {
-      workerData: { appPaths, options },
+      workerData: { appPaths, options, role: 'writer' },
+    });
+
+  const spawnReadWorker = customReadWorkerInjected
+    ? options.createReadWorker
+    : () => new Worker(path.join(__dirname, 'ragWorker.cjs'), {
+      workerData: { appPaths, options, role: 'reader' },
     });
 
   const defaultCallTimeoutMs = Number.isFinite(Number(options.callTimeoutMs))
@@ -91,9 +140,15 @@ function createRagWorkerStore(appPaths, options = {}) {
   let nextId = 1;
   const pending = new Map();
   let worker = null;
+  let writerReady = customWorkerInjected;
+  let readWorker = null;
+  let readWorkerClosing = false;
+  let readRestartTimestamps = [];
   let closed = false;
   let needsRestart = false;
   let restartTimestamps = [];
+  let activeBarriers = 0;
+  let barrierTail = Promise.resolve();
 
   function resolveCallTimeout(method) {
     if (defaultCallTimeoutMs !== null) return defaultCallTimeoutMs;
@@ -109,23 +164,40 @@ function createRagWorkerStore(appPaths, options = {}) {
     }
   }
 
-  function rejectAllPending(error) {
-    for (const entry of pending.values()) {
+  function rejectPendingForLane(lane, error) {
+    for (const [id, entry] of pending.entries()) {
+      if (lane !== 'all' && entry.lane !== lane) continue;
+      pending.delete(id);
       clearEntryTimer(entry);
       entry.reject(error);
     }
-    pending.clear();
   }
 
   function handleCrash(source, error) {
     if (closed) return;
-    if (worker !== source) return;
-    worker = null;
-    needsRestart = true;
-    rejectAllPending(error);
+    if (worker === source) {
+      worker = null;
+      writerReady = false;
+      needsRestart = true;
+      rejectPendingForLane('writer', error);
+      return;
+    }
+    if (readWorker === source) {
+      readWorker = null;
+      if (!readWorkerClosing) {
+        rejectPendingForLane('reader', error);
+      }
+    }
   }
 
   function handleMessage(message) {
+    if (message?.type === 'ready') {
+      if (message.role !== 'reader') {
+        writerReady = true;
+      }
+      return;
+    }
+
     const entry = pending.get(message?.id);
     if (!entry) {
       return;
@@ -138,16 +210,19 @@ function createRagWorkerStore(appPaths, options = {}) {
       return;
     }
 
-    entry.reject(makeWorkerError(message.error || 'RAG worker call failed', 'RAG_WORKER_CALL_FAILED'));
+    entry.reject(makeWorkerError(
+      message.error || 'RAG worker call failed',
+      message.code || 'RAG_WORKER_CALL_FAILED',
+    ));
   }
 
-  function attachWorker(nextWorker) {
+  function attachWorker(nextWorker, lane) {
     nextWorker.on('message', handleMessage);
     nextWorker.on('error', (error) => {
       handleCrash(nextWorker, error instanceof Error ? error : makeWorkerError(String(error), 'RAG_WORKER_CRASHED'));
     });
     nextWorker.on('exit', (code) => {
-      if (closed) return;
+      if (closed || (lane === 'reader' && readWorkerClosing)) return;
       handleCrash(
         nextWorker,
         makeWorkerError(`RAG worker exited with code ${code}`, 'RAG_WORKER_EXITED'),
@@ -155,8 +230,8 @@ function createRagWorkerStore(appPaths, options = {}) {
     });
   }
 
-  function pruneRestarts(now) {
-    restartTimestamps = restartTimestamps.filter((timestamp) => now - timestamp < restartWindowMs);
+  function pruneTimestamps(list, now) {
+    return list.filter((timestamp) => now - timestamp < restartWindowMs);
   }
 
   function ensureWorker() {
@@ -167,7 +242,7 @@ function createRagWorkerStore(appPaths, options = {}) {
 
     if (needsRestart) {
       const now = Date.now();
-      pruneRestarts(now);
+      restartTimestamps = pruneTimestamps(restartTimestamps, now);
       if (restartTimestamps.length >= maxRestarts) {
         throw makeWorkerError(
           `RAG worker restart budget exhausted (${maxRestarts} restarts within ${restartWindowMs}ms)`,
@@ -178,82 +253,43 @@ function createRagWorkerStore(appPaths, options = {}) {
     }
 
     const nextWorker = spawnWorker();
-    attachWorker(nextWorker);
+    writerReady = customWorkerInjected;
+    attachWorker(nextWorker, 'writer');
     worker = nextWorker;
     needsRestart = false;
     return nextWorker;
   }
 
-  function call(method, args) {
-    let current;
+  function ensureReadWorker() {
+    if (closed || !enableReadLane || !writerReady || activeBarriers > 0 || readWorkerClosing) {
+      return null;
+    }
+    if (readWorker) return readWorker;
+
+    const now = Date.now();
+    readRestartTimestamps = pruneTimestamps(readRestartTimestamps, now);
+    if (readRestartTimestamps.length >= Math.max(1, maxRestarts)) {
+      return null;
+    }
+    readRestartTimestamps.push(now);
+
     try {
-      current = ensureWorker();
-    } catch (error) {
-      return Promise.reject(error);
+      const nextReader = spawnReadWorker();
+      attachWorker(nextReader, 'reader');
+      readWorker = nextReader;
+      return nextReader;
+    } catch {
+      return null;
     }
-
-    const id = nextId;
-    nextId += 1;
-    const timeoutMs = resolveCallTimeout(method);
-
-    return new Promise((resolve, reject) => {
-      const entry = { resolve, reject, method, timer: null };
-      if (timeoutMs > 0) {
-        entry.timer = setTimeout(() => {
-          if (!pending.has(id)) return;
-          pending.delete(id);
-          reject(makeWorkerError(
-            `RAG worker call "${method}" timed out after ${timeoutMs}ms`,
-            'RAG_WORKER_TIMEOUT',
-          ));
-        }, timeoutMs);
-        entry.timer.unref?.();
-      }
-      pending.set(id, entry);
-
-      try {
-        current.postMessage({ id, method, args });
-      } catch (error) {
-        pending.delete(id);
-        clearEntryTimer(entry);
-        reject(error);
-        // 发送失败通常意味着 worker 已退出：让其他等待中的调用一起失败并在下次调用重建。
-        handleCrash(current, error instanceof Error ? error : makeWorkerError(String(error), 'RAG_WORKER_CRASHED'));
-      }
-    });
   }
 
-  const api = {
-    available: true,
-    execution: 'worker',
-  };
-
-  for (const method of RAG_WORKER_METHODS) {
-    api[method] = (...args) => call(method, args);
-  }
-
-  api.close = async (closeOptions = {}) => {
-    if (closed) {
-      return { timedOut: false };
-    }
-    closed = true;
-
+  async function closeSingleWorker(targetWorker, lane, closeOptions = {}) {
+    if (!targetWorker) return { timedOut: false };
     const hasBudget = Boolean(closeOptions) && typeof closeOptions === 'object' && 'timeoutMs' in closeOptions;
     const timeoutMs = Math.max(0, Number(closeOptions?.timeoutMs) || 0);
-    const current = worker;
-    worker = null;
-
-    // Pending calls can no longer complete once the store is closing.
-    rejectAllPending(makeWorkerError('RAG worker store is closed', 'RAG_WORKER_CLOSED'));
-
-    if (!current) {
-      return { timedOut: false };
-    }
-
     let timedOut = false;
 
     if (hasBudget && timeoutMs === 0) {
-      // 预算已经耗尽：不再等待 worker 响应，直接请求终止。
       timedOut = true;
     } else {
       const closeId = nextId;
@@ -267,13 +303,13 @@ function createRagWorkerStore(appPaths, options = {}) {
         resolve: () => settleReply(true),
         reject: () => settleReply(false),
         method: 'close',
+        lane,
         timer: null,
       });
 
       try {
-        current.postMessage({ id: closeId, method: 'close', args: [] });
+        targetWorker.postMessage({ id: closeId, method: 'close', args: [] });
       } catch {
-        // worker 已经不可写：按失败回复处理，继续 terminate。
         pending.delete(closeId);
         settleReply(false);
       }
@@ -298,26 +334,156 @@ function createRagWorkerStore(appPaths, options = {}) {
       pending.delete(closeId);
     }
 
+    try {
+      await targetWorker.terminate();
+    } catch {
+      // Worker may have already exited.
+    }
+    return { timedOut };
+  }
+
+  async function suspendReadWorkerForBarrier() {
+    const currentReader = readWorker;
+    if (!currentReader) return;
+    readWorkerClosing = true;
+    readWorker = null;
+    try {
+      await closeSingleWorker(currentReader, 'reader', { timeoutMs: 2000 });
+    } finally {
+      readWorkerClosing = false;
+    }
+  }
+
+  function postCallToWorker(targetWorker, lane, method, args) {
+    const id = nextId;
+    nextId += 1;
+    const timeoutMs = resolveCallTimeout(method);
+
+    return new Promise((resolve, reject) => {
+      const entry = { resolve, reject, method, lane, timer: null };
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (!pending.has(id)) return;
+          pending.delete(id);
+          reject(makeWorkerError(
+            `RAG worker call "${method}" timed out after ${timeoutMs}ms`,
+            'RAG_WORKER_TIMEOUT',
+          ));
+        }, timeoutMs);
+        entry.timer.unref?.();
+      }
+      pending.set(id, entry);
+
+      try {
+        targetWorker.postMessage({ id, method, args });
+      } catch (error) {
+        pending.delete(id);
+        clearEntryTimer(entry);
+        reject(error);
+        handleCrash(targetWorker, error instanceof Error ? error : makeWorkerError(String(error), 'RAG_WORKER_CRASHED'));
+      }
+    });
+  }
+
+  function call(method, args) {
+    if (closed) {
+      return Promise.reject(makeWorkerError('RAG worker store is closed', 'RAG_WORKER_CLOSED'));
+    }
+
+    if (BARRIER_METHODS.has(method)) {
+      activeBarriers += 1;
+      const runBarrier = async () => {
+        try {
+          const writer = ensureWorker();
+          await suspendReadWorkerForBarrier();
+          return await postCallToWorker(writer, 'writer', method, args);
+        } finally {
+          activeBarriers = Math.max(0, activeBarriers - 1);
+        }
+      };
+      const execution = barrierTail.then(runBarrier, runBarrier);
+      barrierTail = execution.then(() => undefined, () => undefined);
+      return execution;
+    }
+
+    const isRead = READ_ONLY_METHODS.has(method);
+    if (activeBarriers > 0) {
+      // Wait for in-flight snapshot/compaction/quantization barriers so reads and writes
+      // issued after a barrier observe the new database state cleanly.
+      return barrierTail.then(() => call(method, args));
+    }
+
+    if (isRead && enableReadLane) {
+      let writer;
+      try {
+        writer = ensureWorker();
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      const reader = ensureReadWorker();
+      if (reader) {
+        return postCallToWorker(reader, 'reader', method, args);
+      }
+      return postCallToWorker(writer, 'writer', method, args);
+    }
+
+    let current;
+    try {
+      current = ensureWorker();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return postCallToWorker(current, 'writer', method, args);
+  }
+
+  const api = {
+    available: true,
+    execution: 'worker',
+  };
+
+  for (const method of RAG_WORKER_METHODS) {
+    api[method] = (...args) => call(method, args);
+  }
+
+  api.close = async (closeOptions = {}) => {
+    if (closed) {
+      return { timedOut: false };
+    }
+    closed = true;
+
+    const currentWriter = worker;
+    const currentReader = readWorker;
+    worker = null;
+    readWorker = null;
+    readWorkerClosing = true;
+
+    // Pending calls can no longer complete once the store is closing.
+    rejectPendingForLane('all', makeWorkerError('RAG worker store is closed', 'RAG_WORKER_CLOSED'));
+
+    if (!currentWriter && !currentReader) {
+      return { timedOut: false };
+    }
+
+    const [writerRes, readerRes] = await Promise.all([
+      closeSingleWorker(currentWriter, 'writer', closeOptions),
+      closeSingleWorker(currentReader, 'reader', closeOptions),
+    ]);
+    const timedOut = Boolean(writerRes?.timedOut || readerRes?.timedOut);
+
     if (timedOut) {
-      // 让仍在等待 close 的其他调用尽快失败，而不是永远挂起。
-      rejectAllPending(makeWorkerError(
+      rejectPendingForLane('all', makeWorkerError(
         'RAG worker did not close within the shutdown budget',
         'RAG_WORKER_CLOSE_TIMEOUT',
       ));
     }
 
-    try {
-      await current.terminate();
-    } catch {
-      // 已退出的 worker 再 terminate 可能抛错；关闭流程仍视为完成。
-    }
     return { timedOut };
   };
 
-  // Spawn eagerly so `close()` can flush an idle worker, matching the previous
-  // host behavior. Rebuilds after a crash stay lazy (see ensureWorker).
+  // Spawn writer eagerly so `close()` can flush an idle worker, matching the previous
+  // host behavior. Dedicated read-only worker spawns lazily once writer signals ready.
   const initialWorker = spawnWorker();
-  attachWorker(initialWorker);
+  attachWorker(initialWorker, 'writer');
   worker = initialWorker;
 
   return api;
@@ -326,6 +492,8 @@ function createRagWorkerStore(appPaths, options = {}) {
 module.exports = {
   createRagWorkerStore,
   RAG_WORKER_METHODS,
+  READ_ONLY_METHODS,
+  BARRIER_METHODS,
   DEFAULT_READ_TIMEOUT_MS,
   DEFAULT_LONG_TIMEOUT_MS,
   LONG_RUNNING_METHODS,

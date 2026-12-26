@@ -108,7 +108,14 @@ function getNote(service, request = {}) {
         excerpt: String(anchor.excerpt ?? '').slice(0, 1000),
       }));
     const tags = db.prepare('SELECT tag FROM note_tags WHERE note_id = ? ORDER BY tag').all(id).map((/** @type {any} */ item) => item.tag);
-    const rawLinks = db.prepare('SELECT target_note_id AS noteId, link_text AS label FROM note_links WHERE source_note_id = ? ORDER BY target_note_id LIMIT 101').all(id);
+    const rawLinks = db.prepare(`
+      SELECT l.target_note_id AS noteId, l.link_text AS label
+      FROM note_links AS l
+      INNER JOIN notes AS target ON target.id = l.target_note_id
+      WHERE l.source_note_id = ? AND target.deleted_at IS NULL
+      ORDER BY l.target_note_id
+      LIMIT 101
+    `).all(id);
     const links = rawLinks.slice(0, 100);
     let contentJson = null;
     let contentJsonTruncated = false;
@@ -259,7 +266,7 @@ function searchNotes(service, request = {}) {
  */
 function withWritableNoteStore(service, mutator, { allowWhileAppRunning = false } = {}) {
   const { createNoteStore } = loadNoteStoreModule();
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard ?? service.assertWritable(allowWhileAppRunning);
   const store = createNoteStore(service.appPaths);
   store.setMutationListener((/** @type {any} */ note) => {
     loadNoteEmbedding().enqueueExternalNote(service.appPaths, note);
@@ -400,7 +407,7 @@ function createNote(service, {
   return service.withWritableNoteStore((/** @type {any} */ store) => {
     const papers = service.listPaperStubsReadOnly();
     const paperById = new Map(papers.map((/** @type {any} */ p) => [p.id, p]));
-    const notes = store.listNotes({ includeDeleted: false });
+    const notes = store.listAllNotes({ includeDeleted: false });
     const createdAt = Date.now();
 
     /** @type {Array<{ id: string; [key: string]: any }>} */
@@ -435,7 +442,6 @@ function createNote(service, {
       aiChatMessageIds,
       assertPaperExists: (/** @type {string} */ targetPaperId) => service.paperExists(targetPaperId),
     });
-    service.markExternalWrite('notes');
     return { note: slimNote(note), noteId: note.id, updatedAt: note.updatedAt };
   }, { allowWhileAppRunning });
 }
@@ -456,7 +462,7 @@ function updateNote(service, {
   expectedUpdatedAt,
   allowWhileAppRunning = false,
 } = {}) {
-  const { extractNoteAnchorIds } = loadNoteStoreModule();
+  const { enforceCanonicalAnchorNodes, extractNoteAnchorIds } = loadNoteStoreModule();
   const idValue = cleanString(noteId);
   if (!idValue) throw new Error('update_note requires noteId');
   if (typeof content === 'string' && contentJson !== undefined) {
@@ -528,9 +534,11 @@ function updateNote(service, {
       const papers = service.listPaperStubsReadOnly();
       patch.contentJson = parseMarkdownToTiptap(content, {
         papers,
-        notes: store.listNotes({ includeDeleted: false }),
+        notes: store.listAllNotes({ includeDeleted: false }),
         anchors: existing.anchors ?? [],
       });
+    } else if (contentJson !== undefined && existingAnchorIds.length > 0) {
+      patch.contentJson = enforceCanonicalAnchorNodes(contentJson, existing.anchors ?? []);
     }
 
     if ((typeof content === 'string' || contentJson !== undefined) && existingAnchorIds.length > 0) {
@@ -550,12 +558,12 @@ function updateNote(service, {
     const note = store.updateNote({
       id: idValue,
       patch,
+      revisionReason: 'mcp_update',
       ...(expectedUpdatedAt !== undefined && expectedUpdatedAt !== null
         ? { expectedUpdatedAt: Number(expectedUpdatedAt) }
         : {}),
       assertPaperExists: (/** @type {string} */ targetPaperId) => service.paperExists(targetPaperId),
     });
-    service.markExternalWrite('notes');
     return { note: slimNote(note), noteId: note.id, updatedAt: note.updatedAt };
   }, { allowWhileAppRunning });
 }
@@ -577,7 +585,6 @@ function deleteNote(service, { noteId = '', expectedUpdatedAt, allowWhileAppRunn
         ? { expectedUpdatedAt: Number(expectedUpdatedAt) }
         : {}),
     });
-    service.markExternalWrite('notes');
     return {
       deleted: true,
       noteId: idValue,
@@ -625,7 +632,6 @@ function createNoteFolder(service, { name = '', parentId = '', allowWhileAppRunn
   if (!cleanName) throw new Error('create_note_folder requires a non-empty name');
   return service.withWritableNoteStore((/** @type {any} */ store) => {
     const folder = store.createFolder({ name: cleanName, parentId: cleanString(parentId) || null });
-    service.markExternalWrite('notes');
     return { folder, folderId: folder.id, updatedAt: folder.updatedAt };
   }, { allowWhileAppRunning });
 }
@@ -655,7 +661,6 @@ function renameNoteFolder(service, {
         ? { expectedUpdatedAt: Number(expectedUpdatedAt) }
         : {}),
     });
-    service.markExternalWrite('notes');
     return { folder, folderId: folder.id, updatedAt: folder.updatedAt };
   }, { allowWhileAppRunning });
 }
@@ -696,7 +701,6 @@ function deleteNoteFolder(service, {
         ? { expectedFolderVersions }
         : {}),
     });
-    service.markExternalWrite('notes');
     return {
       deleted: true,
       deletedFolderIds: result.deletedFolderIds,

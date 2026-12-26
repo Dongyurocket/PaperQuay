@@ -65,7 +65,11 @@ export function usePdfThumbnails({
   }, [sidebarTab]);
 
   useEffect(() => {
-    localStorage.setItem(PDF_THUMBNAILS_COLLAPSED_STORAGE_KEY, String(thumbnailsCollapsed));
+    try {
+      window.localStorage.setItem(PDF_THUMBNAILS_COLLAPSED_STORAGE_KEY, String(thumbnailsCollapsed));
+    } catch {
+      // 存储失败仅影响缩略图折叠状态记忆
+    }
   }, [thumbnailsCollapsed]);
 
   useEffect(() => {

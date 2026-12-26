@@ -1,18 +1,24 @@
 const { createAiCommands } = require('./backend/aiCommands.cjs');
 const { createAppSettingsCommands } = require('./backend/appSettingsCommands.cjs');
-const { createAppSettingsStore } = require('./backend/appSettings.cjs');
+const { createAppSettingsStore, migrateLegacyOpenAlexApiKey } = require('./backend/appSettings.cjs');
 const { createBackupCommands } = require('./backend/backupCommands.cjs');
 const { cleanupLegacyBackupSettings } = require('./backend/legacyBackupCleanup.cjs');
 const { createAppPaths, createLibraryStore } = require('./backend/libraryStore.cjs');
 const { createFileCommands } = require('./backend/fileCommands.cjs');
 const { createIntegrationCommands } = require('./backend/integrationCommands.cjs');
 const { createKnowledgeGraphCommands } = require('./backend/knowledgeGraphCommands.cjs');
-const { createGraphSnapshotCache, wrapGraphInvalidatingCommands } = require('./backend/graphSnapshotCache.cjs');
+const { createGraphSnapshotCache, GRAPH_INVALIDATING_COMMANDS } = require('./backend/graphSnapshotCache.cjs');
 const { invalidateAttachmentAvailability } = require('./backend/libraryAttachmentAvailability.cjs');
 const { createLibraryCommands } = require('./backend/libraryCommands.cjs');
 const { createMcpClientConfigCommands } = require('./backend/mcpClientConfig.cjs');
-const { createMineruCacheCommands } = require('./backend/mineruCacheCommands.cjs');
+const {
+  calibrateMineruProcessingStatuses,
+  createMineruCacheCommands,
+  syncPaperProcessingStatusForCacheDir,
+} = require('./backend/mineruCacheCommands.cjs');
 const { createParseEditCommands } = require('./backend/parseEditCommands.cjs');
+const { createStorageGovernanceCommands } = require('./backend/storageGovernanceCommands.cjs');
+const { createNoteExportCommands } = require('./backend/noteExportCommands.cjs');
 const { createNoteCommands } = require('./backend/noteCommands.cjs');
 const { createNoteStore } = require('./backend/noteStore.cjs');
 const { createNoteVault } = require('./backend/noteVault.cjs');
@@ -22,14 +28,19 @@ const { createQaSessionStore } = require('./backend/qaSessionStore.cjs');
 const { createRetainPdfIntegration } = require('./backend/retainPdfIntegration.cjs');
 const { cleanupRetiredAgentData } = require('./backend/agentRetiredCleanup.cjs');
 const { createUpdateCommands } = require('./backend/updateCommands.cjs');
+const { createPdfBookmarkStore } = require('./backend/pdfBookmarkStore.cjs');
+const { createMineruReferenceExtractor } = require('./backend/mineruReferenceExtractor.cjs');
+const { createLibraryMergeAndMissingRefs } = require('./backend/libraryMergeAndMissingRefs.cjs');
+const { createComparisonMatrixStore } = require('./backend/comparisonMatrixStore.cjs');
 const { removeDesktopRunMarker } = require('./backend/desktopRunMarker.cjs');
 const { externalWriteRevisions, readExternalWriteMarker } = require('./backend/externalWriteMarker.cjs');
 const { perfMark, perfMeasure } = require('./perfTrace.cjs');
-const { validateIpcArgs, validateIpcResult } = require('./ipcCommandRegistry.cjs');
+const { COMMAND_SCHEMAS, validateIpcArgs, validateIpcResult } = require('./ipcCommandRegistry.cjs');
 const {
   clearPaperRagIndex,
   createPaperRagLock,
-  guardRagIndexCommands,
+  assertPaperAllowsRagIndex,
+  ragIndexDocumentKey,
   setCategoryRagMembership,
   setLibraryRagMembership,
 } = require('./backend/ragMembership.cjs');
@@ -43,18 +54,34 @@ function toErrorMessage(error) {
  * 校验 args，最后才执行。result 校验默认关闭，只在 PAPERQUAY_VALIDATE_IPC_RESULTS=1
  * 时启用，避免历史命令的宽松返回形状把线上调用变成硬失败。
  */
-function createCommandInvoker(commands) {
+function createCommandInvoker(commands, context = null) {
+  const plane = new Map(Object.entries(commands).map(([name, handler]) => {
+    const schema = COMMAND_SCHEMAS[name];
+    const invalidateGraph = GRAPH_INVALIDATING_COMMANDS.has(name)
+      && (!name.startsWith('notes_') || name.startsWith('notes_folder_') || name === 'notes_vault_sync_now');
+    return [name, { handler, ragLock: schema?.ragLock, invalidateGraph }];
+  }));
   return async function invoke(command, args, event) {
-    const handler = commands[command];
-
-    if (!handler) {
+    const entry = plane.get(command);
+    if (!entry || typeof entry.handler !== 'function' || !Object.hasOwn(COMMAND_SCHEMAS, command)) {
       throw new Error(`Unsupported Electron command: ${command}`);
     }
 
     const normalizedArgs = args ?? {};
     validateIpcArgs(command, normalizedArgs);
 
-    const result = await handler(normalizedArgs, event);
+    const execute = () => entry.handler(normalizedArgs, event);
+    const key = context && entry.ragLock && ragIndexDocumentKey(normalizedArgs.request);
+    const result = key
+      ? await context.withPaperRagLock(key, () => {
+        if (entry.ragLock === 'index') assertPaperAllowsRagIndex(context.store, normalizedArgs.request);
+        return execute();
+      })
+      : await execute();
+    // Note mutations notify the cache through the store listener, including external writes.
+    if (context && entry.invalidateGraph) {
+      context.graphSnapshotCache.invalidate();
+    }
 
     if (process.env.PAPERQUAY_VALIDATE_IPC_RESULTS === '1') {
       validateIpcResult(command, result);
@@ -108,6 +135,9 @@ function createUnavailableRagStore(error) {
       };
     },
     prepareStagedRebuild: fail,
+    pruneOrphanRagIndexes: fail,
+    reclaimSupersededPdfText: fail,
+    migrateVectorQuantization: fail,
     readDocumentPages(request) {
       const pageStart = Number.isInteger(request?.pageStart) ? request.pageStart : 1;
       const pageEnd = Number.isInteger(request?.pageEnd) ? request.pageEnd : pageStart;
@@ -193,6 +223,11 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     appPaths,
     legacyZoteroDir: () => store.loadSettings().zoteroLocalDataDir,
   });
+  try {
+    migrateLegacyOpenAlexApiKey({ appSettings, store });
+  } catch (error) {
+    console.warn('[paperquay] Legacy OpenAlex API key migration failed on startup.', error);
+  }
   perfMeasure('backend:init library-store', 'backend:init-start');
   const { createPathPolicy } = require('./backend/pathPolicy.cjs');
   const approvedReadPaths = new Set();
@@ -257,6 +292,9 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ragStore.indexNote = (request) => require('./backend/noteEmbedding.cjs').indexNote(ragStore, request);
   }
   context.noteIndexer = createNoteIndexer(context);
+  const pdfBookmarkStore = createPdfBookmarkStore(context);
+  const mineruReferenceExtractor = createMineruReferenceExtractor(context);
+  const comparisonMatrixStore = createComparisonMatrixStore(context);
   noteStore.setMutationListener((event) => {
     graphSnapshotCache.invalidate();
     context.noteIndexer.enqueue(event);
@@ -265,15 +303,55 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
   context.fileCommands = fileCommands;
 
   const paperRagLock = createPaperRagLock();
+  context.withPaperRagLock = paperRagLock.withPaperRagLock;
+  const libraryResearch = createLibraryMergeAndMissingRefs(context);
   let closePromise = null;
+  let calibrationClosed = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let calibrationTimer = null;
+
+  function scheduleMineruStatusCalibration(delayMs = 1500) {
+    if (calibrationClosed || process.env.PAPERQUAY_DISABLE_MINERU_CALIBRATION === '1') return;
+    calibrationTimer = setTimeout(async () => {
+      calibrationTimer = null;
+      if (calibrationClosed) return;
+      try {
+        const result = await calibrateMineruProcessingStatuses({
+          store,
+          appPaths,
+          appSettings,
+          force: false,
+          limit: 25,
+        });
+        if (!calibrationClosed && result.checked > 0 && result.remainingUnknown > 0) {
+          scheduleMineruStatusCalibration(30);
+        }
+      } catch (error) {
+        console.warn('[paperquay] Background MinerU status calibration paused.', toErrorMessage(error));
+      }
+    }, delayMs);
+    if (typeof calibrationTimer.unref === 'function') {
+      calibrationTimer.unref();
+    }
+  }
+
   function closeBackend({ ragCloseTimeoutMs = null } = {}) {
     if (closePromise) return closePromise;
+    calibrationClosed = true;
+    if (calibrationTimer) {
+      clearTimeout(calibrationTimer);
+      calibrationTimer = null;
+    }
     context.noteIndexer.close();
-    noteStore.close();
-    store.close();
+    const draining = comparisonMatrixStore.close();
+    const closeDatabases = () => {
+      noteStore.close();
+      store.close();
+    };
+    if (!draining) closeDatabases();
     // RAG 执行单元可能是 worker 线程：在剩余退出预算内等待它关闭，
     // 超时由 ragWorkerHost 直接终止线程，避免只靠外层 3 秒强制退出。
-    closePromise = Promise.resolve()
+    closePromise = (draining ? draining.then(closeDatabases) : Promise.resolve())
       .then(() => (
         ragCloseTimeoutMs === null
           ? ragStore.close()
@@ -330,6 +408,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ...createParseEditCommands(context),
     ...createLibraryCommands(context),
     ...createNoteCommands(context),
+    ...createNoteExportCommands(context),
     ...createPdfMetadataCommands(context),
     ...createQaSessionCommands(context),
     ...createAiCommands(context),
@@ -338,13 +417,43 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ...createIntegrationCommands(context),
     ...createUpdateCommands(context),
     ...createMcpClientConfigCommands(context),
+    ...createStorageGovernanceCommands(context),
     ...retainPdfCommands,
-    ...require('./backend/secretStorage.cjs').createConfigSecretCommands(context),
+    pdf_bookmarks_list: (args) => ({ bookmarks: pdfBookmarkStore.list(args) }),
+    pdf_bookmarks_upsert: (args) => ({ bookmark: pdfBookmarkStore.upsert(args) }),
+    pdf_bookmarks_delete: (args) => ({ deleted: pdfBookmarkStore.delete(args) }),
+    library_extract_mineru_references: (args) => mineruReferenceExtractor.extract(args),
+    library_list_missing_cited_papers: (args) => ({ items: libraryResearch.listMissingCitedPapers(args) }),
+    library_find_duplicate_papers: (args) => ({ clusters: libraryResearch.findDuplicatePapers(args) }),
+    library_merge_duplicate_papers: (args) => libraryResearch.mergeDuplicatePapers(args),
+    matrix_list: () => ({ matrices: comparisonMatrixStore.list() }),
+    matrix_get: ({ id }) => comparisonMatrixStore.get(id),
+    matrix_create: (args) => ({ matrix: comparisonMatrixStore.create(args) }),
+    matrix_delete: (args) => ({ deleted: comparisonMatrixStore.delete(args) }),
+    matrix_update_cell: (args) => ({ cell: comparisonMatrixStore.updateCell(args) }),
+    matrix_extract_cells: (args) => comparisonMatrixStore.extract(args),
+    matrix_cancel_extraction: (args) => comparisonMatrixStore.cancel(args),
+    matrix_export: (args) => comparisonMatrixStore.export(args),
   };
-  guardRagIndexCommands(commands, {
-    store,
-    withPaperRagLock: paperRagLock.withPaperRagLock,
-  });
+  if (typeof commands.run_mineru_cloud_parse === 'function') {
+    const originalRunMineruCloudParse = commands.run_mineru_cloud_parse;
+    commands.run_mineru_cloud_parse = async function runMineruCloudParseWithStatusSync(args, event) {
+      const result = await originalRunMineruCloudParse(args, event);
+      const targetDir = result?.assetRootDir || args?.options?.extractDir;
+      if (targetDir) {
+        await syncPaperProcessingStatusForCacheDir({
+          store,
+          appPaths,
+          appSettings,
+          directory: targetDir,
+          pdfPath: args?.options?.pdfPath ?? null,
+          status: 'parsed',
+        }).catch(() => {});
+      }
+      return result;
+    };
+  }
+  scheduleMineruStatusCalibration();
   commands.external_write_state = () => externalWriteRevisions(
     readExternalWriteMarker(appPaths.dataDir).state,
   );
@@ -363,17 +472,16 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     ragStore,
     withPaperRagLock: paperRagLock.withPaperRagLock,
   }, args);
-  wrapGraphInvalidatingCommands(commands, graphSnapshotCache);
 
   return {
     appPaths,
     pathPolicy,
-    // 供 preload 在真实文件拖放后登记读权限（渲染层拿不到这个入口）。
+    // 供 preload 在真实文件拖放后登记单文件只读权限（渲染层拿不到这个入口，不放大到父目录）。
     approveReadPath(filePath) {
-      pathPolicy.approveReadPath(filePath);
+      pathPolicy.approveReadFilesOnly([filePath]);
     },
     approveReadPaths(filePaths) {
-      pathPolicy.approveReadPaths(filePaths);
+      pathPolicy.approveReadFilesOnly(filePaths);
     },
     handleExternalWrite(payload) {
       const scope = payload?.scope;
@@ -385,7 +493,7 @@ function createBackend({ app, shutdownBackend: externalShutdownBackend }) {
     close: closeBackend,
     shutdown,
     listRegisteredCommands: () => Object.keys(commands).sort(),
-    invoke: createCommandInvoker(commands),
+    invoke: createCommandInvoker(commands, context),
   };
 }
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import cytoscape, { type Core, type ElementDefinition } from 'cytoscape';
+import cytoscape from 'cytoscape';
+import { GraphCanvasController } from './GraphCanvasController.ts';
 import {
   CircleAlert,
   Crosshair,
@@ -59,19 +60,18 @@ import type {
 import type { LibraryAffiliationProgress, LibraryReferenceProgress } from '../../types/library';
 import { perfMark, perfMeasure } from '../../utils/perfTrace.ts';
 import {
-  aggregateGraphByCategory,
-  buildGraphElements,
+  collapseIsolatedPaperNodes,
   computeDegreeByNode,
   computeGraphSignature,
+  countIsolatedPaperNodes,
   DEFAULT_GRAPH_FACETS,
   filterGraphSnapshotByFacets,
   hasActivePaperFacets,
+  isLocalNodeCompatibleWithNodeTypes,
   matchGraphNodeIds,
   resolveAggregatedClusterKey,
-  resolveLodRatio,
-  selectLodVisibleEdgeIds,
-  shouldHideEdgesOnViewport,
   shouldRefreshOnWorkspaceActivate,
+  UNLINKED_PAPERS_CLUSTER_KEY,
   type GraphColorMode,
   type GraphFacetFilters,
 } from './graphPresentation.ts';
@@ -81,9 +81,7 @@ import {
   cleanupLegacyGraphPositions,
   disposeGraphLayoutClient,
   graphContainerHasSize,
-  isDegenerateGraphTopologyLayout,
   persistGraphPositions,
-  resolveGraphUpdateLayoutStrategy,
   runGraphLayout,
   type LayoutMode,
 } from './graphLayout.ts';
@@ -120,6 +118,7 @@ import {
 import { GraphInspector, type GraphEdgeEditState } from './GraphInspector.tsx';
 import { GraphToolbar } from './GraphToolbar.tsx';
 import { createGraphHoverChannel, GraphHoverTooltip } from './GraphHoverTooltip.tsx';
+import { AuthorAliasWorkbenchModal } from './AuthorAliasWorkbenchModal.tsx';
 
 type GraphContextMenuState = {
   x: number;
@@ -225,13 +224,13 @@ function perspectiveEdgeTypes(perspective: GraphPerspective): Record<KnowledgeGr
     co_author: false,
     co_author_institution: false,
     cites_institution: false,
-    custom_relation: false,
+    custom_relation: true,
   };
   if (perspective === 'paper') {
-    return { ...all, note_paper: false, note_link: false, note_tag: false, paper_reference: false, paper_tag: false, paper_category: false, co_author: false };
+    return { ...all, note_paper: false, note_link: false, note_tag: false, paper_reference: false, paper_tag: false, paper_category: false, co_author: false, custom_relation: true };
   }
   if (perspective === 'note') {
-    return { ...all, related_by_embedding: false, paper_tag: false, paper_category: false, paper_cites_paper: false, paper_reference: false, co_author: false };
+    return { ...all, related_by_embedding: false, paper_tag: false, paper_category: false, paper_cites_paper: false, paper_reference: false, co_author: false, custom_relation: true };
   }
   if (perspective === 'reference') {
     return { ...all, related_by_embedding: false, note_paper: false, note_link: false, paper_tag: false, note_tag: false, paper_category: false, co_author: false, custom_relation: false };
@@ -298,12 +297,6 @@ function detectWebglSupport(): boolean {
   }
 }
 
-function setsEqual(left: Set<string>, right: Set<string>) {
-  if (left.size !== right.size) return false;
-  for (const value of left) if (!right.has(value)) return false;
-  return true;
-}
-
 export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { workspaceActive?: boolean }) {
   const locale = useAppLocale();
   const l = useLocaleText();
@@ -315,20 +308,12 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   );
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const cyRef = useRef<Core | null>(null);
+  const canvasRef = useRef<GraphCanvasController | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
-  const userAdjustedViewRef = useRef(false);
-  const labelsExpandedRef = useRef(false);
-  const lodActiveRef = useRef(false);
-  // 记录已经套用的 LOD 档位与边数，避免每个 zoom 帧都遍历所有边。
-  const lodAppliedRef = useRef({ ratio: -1, edgeCount: -1 });
   const quickRelationSourceRef = useRef<KnowledgeGraphNode | null>(null);
-  const renderedNodeIdsRef = useRef<Set<string>>(new Set());
-  const renderedEdgeIdsRef = useRef<Set<string>>(new Set());
-  const renderedLayoutModeRef = useRef<LayoutMode>('global');
-  const renderedScopeKeyRef = useRef('');
-  const pendingLayoutRef = useRef(false);
   const refreshTimerRef = useRef<number | null>(null);
+  const dirtyWhileHiddenRef = useRef(false);
+  const lastFetchedSignatureRef = useRef<string | null>(null);
   const openNoteTab = useTabsStore((state) => state.openNoteTab);
 
   const [snapshotState, setSnapshotState] = useState<{
@@ -369,6 +354,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const latestPreferencesRef = useRef(preferences);
   const preferencePersisterRef = useRef<ReturnType<typeof createGraphPreferencePersister> | null>(null);
   const [expandedCategoryIds, setExpandedCategoryIds] = useState<Set<string>>(() => new Set());
+  const [collapseIsolatedPapers, setCollapseIsolatedPapers] = useState(false);
+  const [authorAliasesOpen, setAuthorAliasesOpen] = useState(false);
   const [facets, setFacets] = useState<GraphFacetFilters>(() => ({ ...DEFAULT_GRAPH_FACETS }));
   const [activeNoteHealthCategory, setActiveNoteHealthCategory] = useState<GraphNoteHealthIssue | null>(null);
   const [actionNotice, setActionNotice] = useState('');
@@ -505,50 +492,37 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   const typeFilteredSnapshot = useMemo<KnowledgeGraphSnapshot | null>(() => {
     if (!facetedSnapshot) return null;
-    const visiblePaperCount = facetedSnapshot.nodes.filter(
-      (node) => node.type === 'paper' && enabledNodeTypes.paper,
-    ).length;
-    const shouldAggregate = preferences.aggregateEnabled
-      && visiblePaperCount > preferences.aggregateThreshold;
-
-    // 聚合需要分类节点作为簇标签/成员边；即使“分类”未勾选也临时纳入，
-    // 聚合结果只输出超节点 + 展开后的论文节点。
-    const allowedNodeIds = new Set(
-      facetedSnapshot.nodes
-        .filter((node) => enabledNodeTypes[node.type] || (shouldAggregate && node.type === 'category'))
-        .map((node) => node.id),
+    return GraphCanvasController.filterSnapshot(
+      facetedSnapshot, enabledNodeTypes, enabledEdgeTypes,
+      { aggregateEnabled: preferences.aggregateEnabled, aggregateThreshold: preferences.aggregateThreshold },
+      expandedCategoryIds, l('未分类', 'Uncategorized'),
     );
-    const filtered: KnowledgeGraphSnapshot = {
-      ...facetedSnapshot,
-      nodes: facetedSnapshot.nodes.filter((node) => allowedNodeIds.has(node.id)),
-      edges: facetedSnapshot.edges.filter((edge) =>
-        enabledEdgeTypes[edge.type]
-        && allowedNodeIds.has(edge.source)
-        && allowedNodeIds.has(edge.target)),
-    };
+  }, [enabledEdgeTypes, enabledNodeTypes, facetedSnapshot, preferences.aggregateEnabled,
+    preferences.aggregateThreshold, expandedCategoryIds, l]);
 
-    if (!shouldAggregate) return filtered;
-    return aggregateGraphByCategory(filtered, {
-      expandedCategoryIds,
-      uncategorizedLabel: l('未分类', 'Uncategorized'),
-    });
-  }, [
-    enabledEdgeTypes,
-    enabledNodeTypes,
-    facetedSnapshot,
-    preferences.aggregateEnabled,
-    preferences.aggregateThreshold,
-    expandedCategoryIds,
-    l,
-  ]);
+  const isolatedPaperCount = useMemo(
+    () => (isInstitutionPerspective ? 0 : countIsolatedPaperNodes(typeFilteredSnapshot)),
+    [isInstitutionPerspective, typeFilteredSnapshot],
+  );
 
-  const displaySnapshot = useMemo<KnowledgeGraphSnapshot | null>(() => {
+  const isolatedHandledSnapshot = useMemo<KnowledgeGraphSnapshot | null>(() => {
     if (!typeFilteredSnapshot) return null;
-    if (!preferences.edgeBudget || typeFilteredSnapshot.edges.length <= preferences.edgeBudget) {
+    if (!collapseIsolatedPapers || isInstitutionPerspective || isolatedPaperCount === 0) {
       return typeFilteredSnapshot;
     }
+    return collapseIsolatedPaperNodes(typeFilteredSnapshot, {
+      label: l(`未关联文献 (${isolatedPaperCount})`, `Unlinked papers (${isolatedPaperCount})`),
+      subtitle: l('双击展开孤立文献节点', 'Double-click to expand unlinked papers'),
+    }).snapshot;
+  }, [collapseIsolatedPapers, isInstitutionPerspective, isolatedPaperCount, l, typeFilteredSnapshot]);
+
+  const displaySnapshot = useMemo<KnowledgeGraphSnapshot | null>(() => {
+    if (!isolatedHandledSnapshot) return null;
+    if (!preferences.edgeBudget || isolatedHandledSnapshot.edges.length <= preferences.edgeBudget) {
+      return isolatedHandledSnapshot;
+    }
     // 边预算：优先保留桥接边，再保留权重最高的边，避免 5 万条以外把渲染拖死。
-    const sorted = typeFilteredSnapshot.edges
+    const sorted = isolatedHandledSnapshot.edges
       .slice()
       .sort((left, right) => {
         const bridgeDiff = (right.isBridge ? 1 : 0) - (left.isBridge ? 1 : 0);
@@ -556,8 +530,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         return (Number(right.weight) || 0) - (Number(left.weight) || 0);
       });
     const kept = new Set(sorted.slice(0, preferences.edgeBudget).map((edge) => edge.id));
-    return { ...typeFilteredSnapshot, edges: typeFilteredSnapshot.edges.filter((edge) => kept.has(edge.id)) };
-  }, [typeFilteredSnapshot, preferences.edgeBudget]);
+    return { ...isolatedHandledSnapshot, edges: isolatedHandledSnapshot.edges.filter((edge) => kept.has(edge.id)) };
+  }, [isolatedHandledSnapshot, preferences.edgeBudget]);
 
   const nodeById = useMemo(() => {
     const nodes = snapshot?.nodes ?? [];
@@ -735,8 +709,15 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   ]);
 
   // 载入快照。聚光搜索不请求后端过滤，保留全图；仅“显示匹配”走服务端过滤。
+  // 切换标签页回图谱时若隐藏期间无变更且请求签名一致，直接复用已有快照避免双倍请求和缓存穿透。
   useEffect(() => {
     if (!workspaceActive) return undefined;
+    const fetchSignature = `${loadRequestKey}::${refreshToken}`;
+    if (lastFetchedSignatureRef.current === fetchSignature && !dirtyWhileHiddenRef.current) {
+      return undefined;
+    }
+    dirtyWhileHiddenRef.current = false;
+    lastFetchedSignatureRef.current = fetchSignature;
     let cancelled = false;
 
     async function loadGraph() {
@@ -786,6 +767,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         setPerf((current) => ({ ...current, snapshotMs: Math.round(performance.now() - startedAt) }));
       } catch (loadError) {
         if (!cancelled) {
+          lastFetchedSignatureRef.current = null;
           setError(loadError instanceof Error ? loadError.message : String(loadError));
         }
       } finally {
@@ -821,8 +803,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   ]);
 
   const graphSignature = useMemo(
-    () => (displaySnapshot ? computeGraphSignature(displaySnapshot) : ''),
-    [displaySnapshot],
+    () => (displaySnapshot
+      ? computeGraphSignature(displaySnapshot, 1, {
+          layoutMode,
+          localLayout: preferences.localLayout,
+          localNodeId: layoutMode === 'local' ? localNodeId : '',
+        })
+      : ''),
+    [displaySnapshot, layoutMode, localNodeId, preferences.localLayout],
   );
 
   const graphScopeKey = useMemo(() => {
@@ -837,10 +825,12 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     const expandedCategories = Array.from(expandedCategoryIds).sort().join(',');
     return JSON.stringify([
       layoutMode,
+      preferences.localLayout,
       localNodeId,
       localDepth,
       viewMode,
       perspective,
+      collapseIsolatedPapers,
       facets.communityId ?? '',
       facets.categoryId ?? '',
       facets.yearMin ?? null,
@@ -857,6 +847,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       expandedCategories,
     ]);
   }, [
+    collapseIsolatedPapers,
     debouncedEmbeddingNeighbors,
     enabledEdgeTypes,
     enabledNodeTypes,
@@ -874,77 +865,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     localNodeId,
     perspective,
     preferences.embeddingBridge,
+    preferences.localLayout,
     serverSearchQuery,
     viewMode,
   ]);
-
-  const syncLod = useCallback((cy: Core) => {
-    if (!displaySnapshot) return;
-    if (!preferences.lodEnabled) {
-      lodActiveRef.current = false;
-      lodAppliedRef.current = { ratio: -1, edgeCount: -1 };
-      cy.edges().removeClass('lod-hidden');
-      return;
-    }
-    const zoom = cy.zoom();
-    // 迟滞区间 0.9 / 1.05，避免阈值附近抖动。
-    if (!lodActiveRef.current && zoom < 0.9) lodActiveRef.current = true;
-    else if (lodActiveRef.current && zoom > 1.05) lodActiveRef.current = false;
-
-    if (!lodActiveRef.current) {
-      lodAppliedRef.current = { ratio: -1, edgeCount: -1 };
-      cy.edges().removeClass('lod-hidden');
-      return;
-    }
-    // 三档 LOD：远看只留 10–20%，中距离约一半，近看恢复全部。
-    const ratio = resolveLodRatio(zoom, preferences.lodRatio);
-    if (
-      lodAppliedRef.current.ratio === ratio
-      && lodAppliedRef.current.edgeCount === displaySnapshot.edges.length
-    ) {
-      return;
-    }
-    lodAppliedRef.current = { ratio, edgeCount: displaySnapshot.edges.length };
-    const visible = selectLodVisibleEdgeIds(displaySnapshot.edges, ratio);
-    cy.edges().forEach((edge) => {
-      edge.toggleClass('lod-hidden', !visible.has(edge.id()));
-    });
-  }, [displaySnapshot, preferences.lodEnabled, preferences.lodRatio]);
-
-  const applySearchHighlight = useCallback((cy: Core) => {
-    if (!debouncedSearch || searchMatchIds.size === 0) {
-      cy.nodes().removeClass('search-match search-dim');
-      return;
-    }
-    cy.nodes().forEach((element) => {
-      const matched = searchMatchIds.has(element.id());
-      element.toggleClass('search-match', matched);
-      element.toggleClass('search-dim', !matched && preferences.searchMode === 'spotlight');
-    });
-  }, [debouncedSearch, preferences.searchMode, searchMatchIds]);
-
-  const applyNoteHealthHighlight = useCallback((cy: Core) => {
-    if (!activeNoteHealthCategory) {
-      cy.nodes().removeClass('health-alert health-dim');
-      return;
-    }
-    cy.nodes().forEach((element) => {
-      const nodeType = String(element.data('type') ?? '');
-      const issues = element.data('healthIssues') as GraphNoteHealthIssue[] | undefined;
-      const isAlert = nodeType === 'note' && Array.isArray(issues) && issues.includes(activeNoteHealthCategory);
-      element.toggleClass('health-alert', isAlert);
-      element.toggleClass('health-dim', !isAlert);
-    });
-  }, [activeNoteHealthCategory]);
-
-  const syncLodRef = useRef(syncLod);
-  syncLodRef.current = syncLod;
-  const applySearchHighlightRef = useRef(applySearchHighlight);
-  applySearchHighlightRef.current = applySearchHighlight;
-  const applyNoteHealthHighlightRef = useRef(applyNoteHealthHighlight);
-  applyNoteHealthHighlightRef.current = applyNoteHealthHighlight;
-  const localNodeIdRef = useRef(localNodeId);
-  localNodeIdRef.current = localNodeId;
 
   const layoutSignatureRef = useRef('');
   layoutSignatureRef.current = graphSignature;
@@ -954,214 +878,12 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   // 元素构建/增量更新。
   useEffect(() => {
-    const cy = cyRef.current;
-    if (!cy || !displaySnapshot || !snapshotState || snapshotState.requestKey !== loadRequestKey) return;
-
-    const renderer = (cy as unknown as { renderer?: () => { hideEdgesOnViewport?: boolean } }).renderer?.();
-    if (renderer) {
-      renderer.hideEdgesOnViewport = shouldHideEdgesOnViewport(displaySnapshot.nodes.length);
-    }
-
+    const canvas = canvasRef.current;
+    if (!canvas || !displaySnapshot || !snapshotState || snapshotState.requestKey !== loadRequestKey) return;
     const elementsStartedAt = performance.now();
-    // 快照变化后强制重算 LOD 类，避免同边数但拓扑变化时新边漏加/漏减。
-    lodAppliedRef.current = { ratio: -1, edgeCount: -1 };
-    const elements = buildGraphElements(displaySnapshot, {
-      localizeNodeLabel: displayNodeLabel,
-      colorMode: preferences.colorBy,
-      degreeByNode,
-    });
-    const displayNodeIds = new Set(displaySnapshot.nodes.map((node) => node.id));
-    const elementDataById = new Map(
-      elements
-        .filter((element) => displayNodeIds.has(String(element.data.id)))
-        .map((element) => [String(element.data.id), element.data]),
-    );
-    const edgeDataById = new Map(
-      elements
-        .filter((element) => 'source' in element.data && 'target' in element.data)
-        .map((element) => [String(element.data.id), element.data]),
-    );
-
-    const nextNodeIds = new Set(displaySnapshot.nodes.map((node) => node.id));
-    const nextEdgeIds = new Set(displaySnapshot.edges.map((edge) => edge.id));
-    const nodesChanged = !setsEqual(renderedNodeIdsRef.current, nextNodeIds);
-    const layoutModeChanged = renderedLayoutModeRef.current !== layoutMode;
-    const scopeChanged = renderedScopeKeyRef.current !== graphScopeKey;
-    let incrementalLayoutTimer: number | null = null;
-
-    cy.batch(() => {
-      if (nodesChanged || layoutModeChanged || scopeChanged) {
-        const previousPositions = new Map(
-          cy.nodes().map((node) => [node.id(), { ...node.position() }]),
-        );
-        const previousNodeIds = new Set(previousPositions.keys());
-        const previousEdges = cy.edges().map((edge) => ({
-          source: edge.source().id(),
-          target: edge.target().id(),
-        }));
-        const previousPositionList = Array.from(previousPositions.entries(), ([id, position]) => ({
-          id,
-          x: position.x,
-          y: position.y,
-        }));
-        const previousPositionsDegenerate = previousPositionList.length > 0 && (
-          previousPositionList.every((point) => point.x === 0 && point.y === 0)
-          || isDegenerateGraphTopologyLayout(previousPositionList, previousEdges)
-        );
-        const layoutDecision = resolveGraphUpdateLayoutStrategy({
-          previousNodeIds,
-          nextNodeIds,
-          scopeChanged,
-          layoutModeChanged,
-          previousPositionsDegenerate,
-        });
-        cy.elements().remove();
-        cy.add(elements as ElementDefinition[]);
-        renderedNodeIdsRef.current = nextNodeIds;
-        renderedEdgeIdsRef.current = nextEdgeIds;
-        renderedLayoutModeRef.current = layoutMode;
-        renderedScopeKeyRef.current = graphScopeKey;
-
-        if (nextNodeIds.size === 0) {
-          pendingLayoutRef.current = false;
-          return;
-        }
-
-        for (const node of cy.nodes()) {
-          const previous = previousPositions.get(node.id());
-          if (previous) node.position(previous);
-        }
-
-        if (layoutDecision.strategy === 'full') {
-          if (layoutDecision.useCache && graphSignature) {
-            const restored = applyStoredPositions(cy, graphSignature);
-            if (restored === nextNodeIds.size) {
-              userAdjustedViewRef.current = false;
-              pendingLayoutRef.current = false;
-              if (graphContainerHasSize(containerRef.current)) cy.fit(undefined, 36);
-              return;
-            }
-          }
-
-          userAdjustedViewRef.current = false;
-          if (graphContainerHasSize(containerRef.current)) {
-            pendingLayoutRef.current = false;
-            void runGraphLayout(cy, {
-              mode: layoutMode,
-              localLayout: layoutPrefsRef.current.localLayout,
-              localNodeId,
-              forces: layoutPrefsRef.current.forces,
-              signature: graphSignature,
-              incremental: false,
-              fit: true,
-            }).then((result) => {
-              if (result) setPerf((current) => ({ ...current, layoutMs: Math.round(result.durationMs), layoutStrategy: result.strategy }));
-            });
-          } else {
-            pendingLayoutRef.current = true;
-          }
-          return;
-        }
-
-        const occupiedBuckets = new Map<string, number>();
-        const toBucketKey = (x: number, y: number) => `${Math.round(x * 1000)}:${Math.round(y * 1000)}`;
-        for (const position of previousPositions.values()) {
-          const key = toBucketKey(position.x, position.y);
-          occupiedBuckets.set(key, (occupiedBuckets.get(key) ?? 0) + 1);
-        }
-        const reserveDistinctPosition = (x: number, y: number) => {
-          const baseKey = toBucketKey(x, y);
-          const count = occupiedBuckets.get(baseKey) ?? 0;
-          occupiedBuckets.set(baseKey, count + 1);
-          if (count === 0) return { x, y };
-          const angle = count * 2.399963229728653;
-          const radius = 14 * Math.sqrt(count);
-          const nextX = x + Math.cos(angle) * radius;
-          const nextY = y + Math.sin(angle) * radius;
-          const nextKey = toBucketKey(nextX, nextY);
-          occupiedBuckets.set(nextKey, (occupiedBuckets.get(nextKey) ?? 0) + 1);
-          return { x: nextX, y: nextY };
-        };
-
-        const neighbors = new Map<string, Array<{ x: number; y: number }>>();
-        for (const edge of displaySnapshot.edges) {
-          const sourcePosition = previousPositions.get(edge.source);
-          const targetPosition = previousPositions.get(edge.target);
-          if (sourcePosition) {
-            const list = neighbors.get(edge.target) ?? [];
-            list.push(sourcePosition);
-            neighbors.set(edge.target, list);
-          }
-          if (targetPosition) {
-            const list = neighbors.get(edge.source) ?? [];
-            list.push(targetPosition);
-            neighbors.set(edge.source, list);
-          }
-        }
-        for (const node of cy.nodes()) {
-          if (previousPositions.has(node.id())) continue;
-          const list = neighbors.get(node.id());
-          if (list?.length) {
-            const avgX = list.reduce((sum, item) => sum + item.x, 0) / list.length;
-            const avgY = list.reduce((sum, item) => sum + item.y, 0) / list.length;
-            node.position(reserveDistinctPosition(avgX, avgY));
-          }
-        }
-        let orphanIndex = 0;
-        for (const node of cy.nodes()) {
-          if (previousPositions.has(node.id()) || neighbors.get(node.id())?.length) continue;
-          const angle = orphanIndex * 2.399963229728653;
-          const radius = 120 + 24 * Math.sqrt(orphanIndex + 1);
-          node.position(reserveDistinctPosition(Math.cos(angle) * radius, Math.sin(angle) * radius));
-          orphanIndex += 1;
-        }
-        // 新增节点先就近落位，再做一次 bounded 的 randomize:false 布局，
-        // 让局部拥挤化开；不 fit，保留用户当前视口。
-        incrementalLayoutTimer = window.setTimeout(() => {
-          incrementalLayoutTimer = null;
-          const current = cyRef.current;
-          if (!current || current.destroyed()) return;
-          if (!graphContainerHasSize(containerRef.current)) {
-            pendingLayoutRef.current = true;
-            return;
-          }
-          void runGraphLayout(current, {
-            mode: layoutMode,
-            localLayout: layoutPrefsRef.current.localLayout,
-            localNodeId,
-            forces: layoutPrefsRef.current.forces,
-            signature: graphSignature,
-            incremental: true,
-            fit: false,
-          }).then((result) => {
-            if (result) setPerf((currentPerf) => ({ ...currentPerf, layoutMs: Math.round(result.durationMs), layoutStrategy: result.strategy }));
-          });
-        }, 0);
-        return;
-      }
-
-      for (const edgeId of renderedEdgeIdsRef.current) {
-        if (!nextEdgeIds.has(edgeId)) cy.$id(edgeId).remove();
-      }
-      for (const edge of displaySnapshot.edges) {
-        const edgeData = edgeDataById.get(edge.id) ?? edge;
-        if (!renderedEdgeIdsRef.current.has(edge.id)) {
-          cy.add({ data: edgeData } as ElementDefinition);
-        } else {
-          cy.$id(edge.id).data(edgeData);
-        }
-      }
-      for (const node of displaySnapshot.nodes) {
-        const element = cy.$id(node.id);
-        const data = elementDataById.get(node.id);
-        if (element.nonempty() && data) element.data(data);
-      }
-      renderedEdgeIdsRef.current = nextEdgeIds;
-    });
-
-    applySearchHighlightRef.current(cy);
-    applyNoteHealthHighlightRef.current(cy);
-    syncLodRef.current(cy);
+    canvas.syncSnapshot(displaySnapshot, graphScopeKey, {
+      mode: layoutMode, localNodeId, signature: graphSignature, ...layoutPrefsRef.current,
+    }, { localizeNodeLabel: displayNodeLabel, colorMode: preferences.colorBy, degreeByNode });
     setPerf((current) => ({
       ...current,
       elementsMs: Math.round(performance.now() - elementsStartedAt),
@@ -1172,13 +894,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         firstFrameMs: Math.round(performance.now() - elementsStartedAt),
       }));
     });
-    return () => {
-      if (incrementalLayoutTimer !== null) {
-        window.clearTimeout(incrementalLayoutTimer);
-        incrementalLayoutTimer = null;
-      }
-      window.cancelAnimationFrame(frameHandle);
-    };
+    return () => window.cancelAnimationFrame(frameHandle);
   }, [
     cyEpoch,
     degreeByNode,
@@ -1205,18 +921,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     if (previousForceSignatureRef.current === forceSignature) return undefined;
     previousForceSignatureRef.current = forceSignature;
     const handle = window.setTimeout(() => {
-      const cy = cyRef.current;
-      if (!cy || cy.nodes().length === 0) return;
-      userAdjustedViewRef.current = false;
-      void runGraphLayout(cy, {
+      const radial = layoutMode === 'local' && preferences.localLayout === 'radial';
+      canvasRef.current?.rerunLayout({
         mode: layoutMode,
         localLayout: preferences.localLayout,
         localNodeId,
         forces: preferences.forces,
         signature: layoutSignatureRef.current,
-        fit: false,
-      }).then((result) => {
-        if (result) setPerf((current) => ({ ...current, layoutMs: Math.round(result.durationMs), layoutStrategy: result.strategy }));
+        fit: radial,
       });
     }, 250);
     return () => window.clearTimeout(handle);
@@ -1229,106 +941,42 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   ]);
 
   useEffect(() => {
-    const cy = cyRef.current;
-    if (!cy) return;
-    applySearchHighlight(cy);
-    applyNoteHealthHighlight(cy);
-    syncLod(cy);
-  }, [applyNoteHealthHighlight, applySearchHighlight, syncLod]);
+    const canvas = canvasRef.current;
+    if (!canvas || !displaySnapshot) return;
+    canvas.setHighlight(debouncedSearch ? searchMatchIds : new Set(), preferences.searchMode === 'spotlight');
+    canvas.setHealthHighlight(activeNoteHealthCategory);
+    canvas.syncLod(displaySnapshot, { lodEnabled: preferences.lodEnabled, lodRatio: preferences.lodRatio });
+  }, [cyEpoch, displaySnapshot, graphScopeKey, layoutMode, debouncedSearch, searchMatchIds,
+    preferences.searchMode, preferences.lodEnabled, preferences.lodRatio, activeNoteHealthCategory]);
 
   useEffect(() => {
-    if (!workspaceActive) return;
-    const cy = cyRef.current;
-    if (!cy) return;
-    cy.resize();
-    if (pendingLayoutRef.current) {
-      pendingLayoutRef.current = false;
-      void runGraphLayout(cy, {
-        mode: renderedLayoutModeRef.current,
-        localLayout: layoutPrefsRef.current.localLayout,
-        localNodeId: localNodeIdRef.current,
-        forces: layoutPrefsRef.current.forces,
-        signature: layoutSignatureRef.current,
-        incremental: false,
-        fit: true,
-      });
-    } else if (!userAdjustedViewRef.current && cy.nodes().length > 0) {
-      cy.fit(undefined, 36);
-    }
+    if (workspaceActive) canvasRef.current?.resize();
   }, [workspaceActive]);
 
   useEffect(() => {
-    const cy = cyRef.current;
-    if (!cy || !selectedEdge) return;
-    const edge = cy.$id(selectedEdge.id);
-    if (edge.empty()) return;
-    cy.elements().removeClass('faded focused');
-    cy.elements().unselect();
-    edge.select();
-    cy.elements().addClass('faded');
-    edge.removeClass('faded').addClass('focused');
-    edge.connectedNodes().removeClass('faded').addClass('focused');
-  }, [selectedEdge]);
+    const selected = selectedEdge ?? selectedNode;
+    if (selected) canvasRef.current?.select(selected.id);
+    else canvasRef.current?.clearSelection();
+  }, [selectedEdge, selectedNode, cyEpoch, displaySnapshot, graphScopeKey, layoutMode]);
 
-  const selectGraphNode = useCallback((node: KnowledgeGraphNode, target?: cytoscape.NodeSingular) => {
-    const cy = cyRef.current;
+  const selectGraphNode = useCallback((node: KnowledgeGraphNode) => {
     setSelectedNode(node);
     setSelectedEdge(null);
     setContextMenu(null);
-    if (!cy) return;
-    cy.elements().removeClass('faded focused');
-    cy.elements().unselect();
-    const element = target ?? cy.$id(node.id);
-    if (element.empty()) return;
-    element.select();
-    cy.elements().addClass('faded');
-    element.removeClass('faded').addClass('focused');
-    element.neighborhood().removeClass('faded').addClass('focused');
   }, []);
 
-  const selectGraphEdge = useCallback((edge: KnowledgeGraphEdge, target?: cytoscape.EdgeSingular) => {
-    const cy = cyRef.current;
+  const selectGraphEdge = useCallback((edge: KnowledgeGraphEdge) => {
     setSelectedEdge(edge);
     setSelectedNode(null);
     setContextMenu(null);
-    if (!cy) return;
-    cy.elements().removeClass('faded focused');
-    cy.elements().unselect();
-    const element = target ?? cy.$id(edge.id);
-    if (element.empty()) return;
-    element.select();
-    cy.elements().addClass('faded');
-    element.removeClass('faded').addClass('focused');
-    element.connectedNodes().removeClass('faded').addClass('focused');
   }, []);
 
-  const fitGraph = useCallback(() => {
-    userAdjustedViewRef.current = false;
-    cyRef.current?.fit(undefined, 36);
-  }, []);
-
-  const zoomGraphBy = useCallback((factor: number) => {
-    const cy = cyRef.current;
-    if (!cy) return;
-    userAdjustedViewRef.current = true;
-    cy.zoom({
-      level: cy.zoom() * factor,
-      renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 },
-    });
-  }, []);
-
+  const fitGraph = useCallback(() => canvasRef.current?.fit(), []);
+  const zoomGraphBy = useCallback((factor: number) => canvasRef.current?.zoomBy(factor), []);
   const rerunLayout = useCallback(() => {
-    const cy = cyRef.current;
-    if (!cy) return;
-    userAdjustedViewRef.current = false;
-    void runGraphLayout(cy, {
-      mode: layoutMode,
-      localLayout: preferences.localLayout,
-      localNodeId,
-      forces: preferences.forces,
-      signature: graphSignature,
-    }).then((result) => {
-      if (result) setPerf((current) => ({ ...current, layoutMs: Math.round(result.durationMs), layoutStrategy: result.strategy }));
+    canvasRef.current?.rerunLayout({
+      mode: layoutMode, localLayout: preferences.localLayout, localNodeId,
+      forces: preferences.forces, signature: graphSignature,
     });
   }, [graphSignature, layoutMode, localNodeId, preferences.forces, preferences.localLayout]);
 
@@ -1339,14 +987,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, [selectedNode]);
 
   const focusGraphNode = useCallback((node: KnowledgeGraphNode) => {
-    const cy = cyRef.current;
-    if (!cy) return;
-    const target = cy.$id(node.id);
-    if (target.empty()) return;
-    cy.elements().unselect();
-    target.select();
+    if (!canvasRef.current?.focusNode(node.id)) return;
+    setSelectedEdge(null);
     setSelectedNode(node);
-    cy.animate({ center: { eles: target }, zoom: Math.max(cy.zoom(), 1.05), duration: 260 });
   }, []);
 
   const focusLocalNode = useCallback((node: KnowledgeGraphNode) => {
@@ -1355,9 +998,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, []);
 
   const exportGraphPng = useCallback(() => {
-    const cy = cyRef.current;
-    if (!cy) return;
-    const blob = cy.png({ output: 'blob', full: true, scale: 2 }) as Blob;
+    const blob = canvasRef.current?.exportPng();
+    if (!blob) return;
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
@@ -1420,19 +1062,22 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   }, [l, refreshGraph]);
 
   const applyPerspective = useCallback((nextPerspective: GraphPerspective) => {
+    const nextNodes = perspectiveNodeTypes(nextPerspective);
     setPerspective(nextPerspective);
-    setEnabledNodeTypes(perspectiveNodeTypes(nextPerspective));
+    setEnabledNodeTypes(nextNodes);
     setEnabledEdgeTypes(perspectiveEdgeTypes(nextPerspective));
     if (nextPerspective === 'semantic' || nextPerspective === 'institution') {
       setLayoutMode('global');
     }
-    if (nextPerspective === 'institution' && !localNodeId.startsWith('institution:')) {
-      setLocalNodeId('');
-    } else if (nextPerspective !== 'institution' && localNodeId.startsWith('institution:')) {
+    if (localNodeId && !isLocalNodeCompatibleWithNodeTypes(localNodeId, nextNodes)) {
       setLocalNodeId('');
       setLayoutMode('global');
     }
+    setSelectedNode((current) => (
+      current && !nextNodes[current.type] ? null : current
+    ));
     if (nextPerspective !== 'paper') setExpandedCategoryIds(new Set());
+    if (nextPerspective === 'institution') setCollapseIsolatedPapers(false);
     const latestPreferences = latestPreferencesRef.current;
     if (!latestPreferences.colorByOverridden) {
       const colorBy = defaultColorByForPerspective(nextPerspective);
@@ -1463,21 +1108,18 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       setLayoutMode('local');
       return;
     }
+    // 切回自定义视图模式时必须退出局部聚焦模式，否则 viewMode 会锁死在 Focus。
+    setLayoutMode('global');
     setPerspective('custom');
   }, [applyPerspective, l, localNodeId, selectedNode]);
 
+  // 图例/侧栏中的临时节点与边显隐切换与 perspective 解耦，避免视角下拉框意外跳到「自定义关系」。
   const toggleNodeType = useCallback((type: KnowledgeGraphNodeType) => {
     setEnabledNodeTypes((current) => ({ ...current, [type]: !current[type] }));
-    setPerspective((current) => (current === 'institution' && type === 'institution' ? current : 'custom'));
   }, []);
 
   const toggleEdgeType = useCallback((type: KnowledgeGraphEdgeType) => {
     setEnabledEdgeTypes((current) => ({ ...current, [type]: !current[type] }));
-    setPerspective((current) => (
-      current === 'institution' && (type === 'co_author_institution' || type === 'cites_institution')
-        ? current
-        : 'custom'
-    ));
   }, []);
 
   const togglePanel = useCallback((panel: string) => {
@@ -1521,12 +1163,16 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
             },
           }
         : current);
-      setEnabledEdgeTypes((current) => (current.custom_relation ? current : { ...current, custom_relation: true }));
+      setEnabledEdgeTypes((current) => {
+        if (current.custom_relation) return current;
+        // 增量添加自定义边：开启边可见性但不触发全量布局重排或缩放重置。
+        canvasRef.current?.preserveNextRelationView();
+        return { ...current, custom_relation: true };
+      });
       setSelectedEdge(edge);
       setSelectedNode(null);
       setRelationDescription('');
       setRelationLabel('related');
-      void invalidateKnowledgeGraphCache();
     } catch (createError) {
       setError(createError instanceof Error ? createError.message : String(createError));
     } finally {
@@ -1627,22 +1273,24 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const handleStartLocalQa = useCallback(() => {
     const centerNode = localNodeId ? nodeById.get(localNodeId) : null;
     const topicTitle = centerNode ? displayNodeLabel(centerNode) : l('局部邻域', 'Local neighborhood');
-    const paperNodes = collectNeighborhoodPaperNodes(displaySnapshot ?? snapshot, localNodeId);
+    const paperNodes = collectNeighborhoodPaperNodes(displaySnapshot ?? snapshot, localNodeId, undefined, localDepth);
     void startCrossPaperQaForNodes(topicTitle, paperNodes);
-  }, [displayNodeLabel, displaySnapshot, l, localNodeId, nodeById, snapshot, startCrossPaperQaForNodes]);
+  }, [displayNodeLabel, displaySnapshot, l, localDepth, localNodeId, nodeById, snapshot, startCrossPaperQaForNodes]);
 
   const handleCreateLocalReadingList = useCallback(() => {
     const centerNode = localNodeId ? nodeById.get(localNodeId) : null;
     const topicTitle = centerNode ? displayNodeLabel(centerNode) : l('局部邻域', 'Local neighborhood');
-    const paperNodes = collectNeighborhoodPaperNodes(displaySnapshot ?? snapshot, localNodeId);
+    const paperNodes = collectNeighborhoodPaperNodes(displaySnapshot ?? snapshot, localNodeId, undefined, localDepth);
     void createReadingListForNodes(topicTitle, paperNodes);
-  }, [createReadingListForNodes, displayNodeLabel, displaySnapshot, l, localNodeId, nodeById, snapshot]);
+  }, [createReadingListForNodes, displayNodeLabel, displaySnapshot, l, localDepth, localNodeId, nodeById, snapshot]);
 
-  const deleteRelation = useCallback(async (relationId: string) => {
+  const deleteRelation = useCallback(async (relationId: string, expectedUpdatedAt?: number) => {
     setRelationWorking(true);
     setError('');
     try {
-      await deleteKnowledgeGraphRelation(relationId);
+      const resolvedExpectedUpdatedAt = expectedUpdatedAt
+        ?? snapshot?.edges.find((edge) => edge.id === relationId)?.updatedAt;
+      await deleteKnowledgeGraphRelation(relationId, resolvedExpectedUpdatedAt);
       setSnapshotState((current) => current
         ? {
             ...current,
@@ -1653,13 +1301,12 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           }
         : current);
       setSelectedEdge((current) => (current?.id === relationId ? null : current));
-      void invalidateKnowledgeGraphCache();
     } catch (deleteError) {
       setError(deleteError instanceof Error ? deleteError.message : String(deleteError));
     } finally {
       setRelationWorking(false);
     }
-  }, []);
+  }, [snapshot?.edges]);
 
   useEffect(() => {
     if (selectedEdge?.type !== 'custom_relation') {
@@ -1697,6 +1344,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         label: edgeEdit.label,
         description: edgeEdit.description,
         weight: edgeEdit.weight,
+        expectedUpdatedAt: selectedEdge.updatedAt,
       });
       const nextEdge: KnowledgeGraphEdge = { ...selectedEdge, ...updated };
       setSnapshotState((current) => current
@@ -1709,7 +1357,6 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           }
         : current);
       setSelectedEdge(nextEdge);
-      void invalidateKnowledgeGraphCache();
     } catch (updateError) {
       setError(updateError instanceof Error ? updateError.message : String(updateError));
     } finally {
@@ -1786,10 +1433,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       setSelectedNode(null);
       setSelectedEdge(null);
       setContextMenu(null);
-      cyRef.current?.elements().removeClass('faded focused');
+      canvasRef.current?.clearSelection();
     },
     onNodeDoubleTap: (node) => {
       const clusterKey = resolveAggregatedClusterKey(node);
+      if (clusterKey === UNLINKED_PAPERS_CLUSTER_KEY) {
+        setCollapseIsolatedPapers(false);
+        return;
+      }
       if (clusterKey) {
         setExpandedCategoryIds((current) => new Set(current).add(clusterKey));
         return;
@@ -1807,30 +1458,21 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     },
     onHover: (payload) => {
       hoverChannel.publish(payload);
-      syncGraphHoverHighlight(cyRef.current, payload, hoveredElementIdRef);
+      syncGraphHoverHighlight(canvasRef.current?.cy ?? null, payload, hoveredElementIdRef);
     },
     onViewAdjusted: () => {
-      userAdjustedViewRef.current = true;
+      canvasRef.current?.markAdjusted();
       startInteractionSampling();
+      canvasRef.current?.scheduleLabels(120);
     },
     onZoom: () => {
-      const cy = cyRef.current;
-      if (!cy) return;
-      const zoom = cy.zoom();
-      // 1.15 / 0.95 迟滞：避免在阈值附近来回抖动导致标签闪烁。
-      if (!labelsExpandedRef.current && zoom > 1.15) {
-        labelsExpandedRef.current = true;
-        cy.nodes().addClass('label-all');
-      } else if (labelsExpandedRef.current && zoom < 0.95) {
-        labelsExpandedRef.current = false;
-        cy.nodes().removeClass('label-all');
-      }
-      syncLod(cy);
+      if (displaySnapshot) canvasRef.current?.syncLod(displaySnapshot, preferences);
+      canvasRef.current?.scheduleLabels(80);
       startInteractionSampling();
     },
     onDragFree: () => {
-      userAdjustedViewRef.current = true;
-      const cy = cyRef.current;
+      canvasRef.current?.markAdjusted();
+      const cy = canvasRef.current?.cy ?? null;
       if (cy && layoutSignatureRef.current) persistGraphPositions(cy, layoutSignatureRef.current);
     },
     onQuickRelationTarget: (node) => {
@@ -1848,7 +1490,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       setSelectedEdge(null);
       setContextMenu(null);
       setQuickRelationSourceNode(null);
-      cyRef.current?.elements().removeClass('faded focused').unselect();
+      canvasRef.current?.clearSelection();
     },
   };
 
@@ -1876,7 +1518,16 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
       ...(rendererMode === 'webgl' ? { webgl: true } : {}),
     });
-    cyRef.current = cy;
+    const canvas = new GraphCanvasController(cy, {
+      hasSize: () => workspaceActiveRef.current && graphContainerHasSize(containerRef.current),
+      cancelLayout: disposeGraphLayoutClient,
+      restore: applyStoredPositions,
+      layout: runGraphLayout,
+      onLayout: (result) => setPerf((current) => ({
+        ...current, layoutMs: Math.round(result.durationMs), layoutStrategy: result.strategy,
+      })),
+    });
+    canvasRef.current = canvas;
     setCyEpoch((value) => value + 1);
 
     const themeObserver = new MutationObserver(() => {
@@ -1896,31 +1547,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = window.setTimeout(() => {
           resizeTimerRef.current = null;
-          const current = cyRef.current;
-          if (!current || current.destroyed()) return;
-          current.resize();
-          if (pendingLayoutRef.current && graphContainerHasSize(containerRef.current) && current.nodes().length > 0) {
-            pendingLayoutRef.current = false;
-            void runGraphLayout(current, {
-              mode: renderedLayoutModeRef.current,
-              localLayout: layoutPrefsRef.current.localLayout,
-              localNodeId: localNodeIdRef.current,
-              forces: layoutPrefsRef.current.forces,
-              signature: layoutSignatureRef.current,
-              incremental: false,
-              fit: true,
-            }).then((result) => {
-              if (result) {
-                setPerf((currentPerf) => ({
-                  ...currentPerf,
-                  layoutMs: Math.round(result.durationMs),
-                  layoutStrategy: result.strategy,
-                }));
-              }
-            });
-          } else if (!userAdjustedViewRef.current && current.nodes().length > 0) {
-            current.fit(undefined, 36);
-          }
+          canvas.resize();
         }, 180);
       });
       resizeObserver.observe(containerRef.current);
@@ -1943,29 +1570,26 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         resizeTimerRef.current = null;
       }
       themeObserver.disconnect();
-      disposeGraphLayoutClient();
-      cy.destroy();
-      cyRef.current = null;
-      renderedNodeIdsRef.current = new Set();
-      renderedEdgeIdsRef.current = new Set();
-      renderedScopeKeyRef.current = '';
+      canvas.dispose();
+      canvasRef.current = null;
     };
   }, [hoverChannel, rendererMode]);
 
-  // 隐藏期间不监听变更；重新激活时主动刷新一次，避免看到旧快照。
+  // 隐藏期间仅记录变更脏标记；重新激活时仅当脏才刷新，且不无条件清空后端快照缓存。
   const wasWorkspaceActiveRef = useRef(workspaceActive);
   useEffect(() => {
     if (!workspaceActive) {
       hoveredElementIdRef.current = null;
       hoverChannel.publish(null);
     }
-    if (shouldRefreshOnWorkspaceActivate(wasWorkspaceActiveRef.current, workspaceActive)) {
-      refreshGraph();
+    if (shouldRefreshOnWorkspaceActivate(wasWorkspaceActiveRef.current, workspaceActive, dirtyWhileHiddenRef.current)) {
+      dirtyWhileHiddenRef.current = false;
+      setRefreshToken((value) => value + 1);
     }
     wasWorkspaceActiveRef.current = workspaceActive;
-  }, [hoverChannel, refreshGraph, workspaceActive]);
+  }, [hoverChannel, workspaceActive]);
 
-  // 文献/笔记/RAG 及外部 MCP 变更后失效客户端缓存并按活跃态防抖刷新；位置由增量渲染保留。
+  // 文献/笔记/RAG 及外部 MCP 变更：隐藏时仅记脏标记，活跃时防抖刷新且保留位置。
   useEffect(() => {
     const events = [
       NOTE_CHANGED_EVENT,
@@ -1979,12 +1603,14 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       'paperquay:native-mineru-status-updated',
     ];
     const schedule = () => {
-      invalidateKnowledgeGraphCache();
-      if (!workspaceActive) return;
+      if (!workspaceActiveRef.current) {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
       if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = window.setTimeout(() => {
         refreshTimerRef.current = null;
-        refreshGraph();
+        setRefreshToken((value) => value + 1);
       }, AUTO_REFRESH_DEBOUNCE_MS);
     };
     for (const event of events) window.addEventListener(event, schedule);
@@ -1995,7 +1621,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         refreshTimerRef.current = null;
       }
     };
-  }, [refreshGraph, workspaceActive]);
+  }, []);
 
   // 文献库/阅读器/笔记“在图中查看”：切换视角并聚焦到指定节点，同时清除可能遮挡目标节点的筛选与搜索。
   useEffect(() => {
@@ -2270,6 +1896,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           }
           setActiveNoteHealthCategory((current) => (current === issue ? null : issue));
         }}
+        isolatedPaperCount={isolatedPaperCount}
+        collapseIsolatedPapers={collapseIsolatedPapers}
+        onToggleCollapseIsolatedPapers={() => setCollapseIsolatedPapers((current) => !current)}
+        onOpenAuthorAliases={() => setAuthorAliasesOpen(true)}
       />
 
       <section className="pq-graph-canvas relative min-w-0 flex-1 bg-[radial-gradient(circle_at_1px_1px,var(--pq-border)_1px,transparent_0)] [background-size:22px_22px]">
@@ -2450,16 +2080,19 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
             hoveredElementIdRef.current = null;
             setSelectedNode(null);
             setSelectedEdge(null);
-            cyRef.current?.elements().removeClass('faded focused').unselect();
+            canvasRef.current?.clearSelection();
           }}
           onOpenNode={(node) => void openGraphNode(node).catch(console.error)}
           onFocusLocal={focusLocalNode}
           onStartQuickRelation={startQuickRelation}
-          onSelectEdge={(edge) => selectGraphEdge(edge, cyRef.current?.$id(edge.id) as cytoscape.EdgeSingular | undefined)}
-          onSelectNode={(node) => selectGraphNode(node, cyRef.current?.$id(node.id) as cytoscape.NodeSingular | undefined)}
+          onSelectEdge={selectGraphEdge}
+          onSelectNode={selectGraphNode}
           onDeleteRelation={(relationId) => {
+            const expectedUpdatedAt = selectedEdge?.id === relationId
+              ? selectedEdge.updatedAt
+              : selectedCustomEdges.find((item) => item.id === relationId)?.updatedAt;
             setSelectedEdge(null);
-            void deleteRelation(relationId);
+            void deleteRelation(relationId, expectedUpdatedAt);
           }}
           onEdgeEditChange={setEdgeEdit}
           onSaveEdgeEdit={() => void saveEdgeEdit()}
@@ -2468,6 +2101,12 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
           onCreateClusterReadingList={handleCreateClusterReadingList}
         />
       </section>
+
+      <AuthorAliasWorkbenchModal
+        open={authorAliasesOpen}
+        onClose={() => setAuthorAliasesOpen(false)}
+        onChanged={refreshGraph}
+      />
     </div>
   );
 }

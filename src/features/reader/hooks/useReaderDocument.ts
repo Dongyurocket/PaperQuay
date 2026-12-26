@@ -163,10 +163,15 @@ export function useReaderDocument(state: ReaderTabState) {
   const repairGenerationRef = useRef(0);
   const repairAbortRef = useRef<AbortController | null>(null);
   const cancelDeferredStartupWorkRef = useRef<(() => void) | null>(null);
+  const mineruRestoreGenerationRef = useRef(0);
+  const activeWorkspaceIdRef = useRef(currentDocument.workspaceId);
+  activeWorkspaceIdRef.current = currentDocument.workspaceId;
   const cancelPendingDeferredStartupWork = useCallback(() => {
     cancelDeferredStartupWorkRef.current?.();
     cancelDeferredStartupWorkRef.current = null;
-  }, []);
+    mineruRestoreGenerationRef.current += 1;
+    setRestoringDocumentBlocks(false);
+  }, [setRestoringDocumentBlocks]);
   const triggerBackgroundPdfjsRepair = useCallback(async ({ pages, directory, pdfPath: primaryPdfPath, sourceSignature, isCurrent }: {
     pages: MineruPage[];
     directory: string;
@@ -235,6 +240,7 @@ export function useReaderDocument(state: ReaderTabState) {
     repairAbortRef.current?.abort();
     cancelDeferredStartupWorkRef.current?.();
     cancelDeferredStartupWorkRef.current = null;
+    mineruRestoreGenerationRef.current += 1;
   }, []);
 
   const hotSyncStateRef = useRef({
@@ -1112,16 +1118,36 @@ export function useReaderDocument(state: ReaderTabState) {
           setPdfData(null);
           setPdfPath(resolvedPdfPath);
           setCurrentDocument(nextResolvedItem);
+          activeWorkspaceIdRef.current = nextResolvedItem.workspaceId;
           setWorkspaceStage(nextStage);
           onDocumentResolved(nextResolvedItem);
           perfMeasure('reader:open-source-resolved', 'reader:open-start');
 
           cancelPendingDeferredStartupWork();
+          const mineruRestoreToken = ++mineruRestoreGenerationRef.current;
+          const restoreWorkspaceId = nextResolvedItem.workspaceId;
           setRestoringDocumentBlocks(true);
           cancelDeferredStartupWorkRef.current = requestDeferredReaderStartupWork(() => {
             cancelDeferredStartupWorkRef.current = null;
             void (async () => {
-              const isCurrentOpen = () => generation.isCurrent(token);
+              const isCurrentOpen = () =>
+                mineruRestoreGenerationRef.current === mineruRestoreToken &&
+                activeWorkspaceIdRef.current === restoreWorkspaceId;
+              const resolvePreviewContext = () => {
+                const live = hotSyncStateRef.current;
+                if (live.currentDocument.workspaceId === restoreWorkspaceId) {
+                  return {
+                    item: live.currentDocument,
+                    pdfPath: live.pdfPath || resolvedPdfPath,
+                    pdfSource: live.pdfSource ?? resolvedSource,
+                  };
+                }
+                return {
+                  item: nextResolvedItem,
+                  pdfPath: resolvedPdfPath,
+                  pdfSource: resolvedSource,
+                };
+              };
 
               if (!isCurrentOpen()) {
                 return;
@@ -1149,10 +1175,9 @@ export function useReaderDocument(state: ReaderTabState) {
                 const initialPages = sidecarMatches && cachedPatch
                   ? applyPdfjsRepairPatchToPages(cachedMineru.pages, cachedPatch)
                   : cachedMineru.pages;
+                const previewContext = resolvePreviewContext();
                 applyMineruPages(initialPages, cachedMineru.path, {
-                  item: nextResolvedItem,
-                  pdfPath: resolvedPdfPath,
-                  pdfSource: resolvedSource,
+                  ...previewContext,
                   statusMessage: cachedMineru.message,
                 });
                 setStatusMessage(cachedMineru.message);
@@ -1204,10 +1229,9 @@ export function useReaderDocument(state: ReaderTabState) {
                     `Automatically loaded the MinerU JSON next to "${item.title}"`,
                   );
 
+                  const previewContext = resolvePreviewContext();
                   applyMineruPages(pages, siblingJsonPath, {
-                    item: nextResolvedItem,
-                    pdfPath: resolvedSource.path,
-                    pdfSource: resolvedSource,
+                    ...previewContext,
                     statusMessage: siblingStatusMessage,
                   });
                   setStatusMessage(siblingStatusMessage);
@@ -1248,10 +1272,9 @@ export function useReaderDocument(state: ReaderTabState) {
                   `Automatically loaded the MinerU Markdown next to "${item.title}"`,
                 );
 
+                const previewContext = resolvePreviewContext();
                 applyMineruPages(pages, siblingMarkdownPath, {
-                  item: nextResolvedItem,
-                  pdfPath: resolvedSource.path,
-                  pdfSource: resolvedSource,
+                  ...previewContext,
                   statusMessage: markdownStatusMessage,
                 });
                 setStatusMessage(markdownStatusMessage);
@@ -1266,7 +1289,9 @@ export function useReaderDocument(state: ReaderTabState) {
                 // Markdown fallback is best-effort. Keep the PDF open even if parsing is unavailable.
               }
             })().catch(() => undefined).finally(() => {
-              generation.ifCurrent(token, () => setRestoringDocumentBlocks(false));
+              if (mineruRestoreGenerationRef.current === mineruRestoreToken) {
+                setRestoringDocumentBlocks(false);
+              }
             });
           });
 
@@ -1959,10 +1984,17 @@ export function useReaderDocument(state: ReaderTabState) {
     }, [lRef, setStatusMessage]);
   const switchCurrentPdfFile = useCallback(
       async (path: string, nextStatusMessage: string) => {
-        cancelPendingDeferredStartupWork();
+        const targetWorkspaceId = currentDocument.workspaceId;
+        const sameWorkspace = Boolean(
+          targetWorkspaceId && activeWorkspaceIdRef.current === targetWorkspaceId,
+        );
+        // 同一 workspace 内切换 PDF 变体（如原版/批注版/译版）不得取消尚未触发的延迟 MinerU 块恢复。
+        if (!sameWorkspace) {
+          cancelPendingDeferredStartupWork();
+        }
         repairAbortRef.current?.abort();
         repairGenerationRef.current += 1;
-        // 切换 PDF 与打开文献共享代次：让仍在恢复的旧文档/MinerU 缓存失效。
+        // 切换 PDF 与打开文献共享 PDF 打开代次，防止旧的异步切换乱序回写 pdfSource。
         const generation = documentOpenGenerationRef.current;
         const token = generation.begin();
         setLoading(true);
@@ -1984,6 +2016,13 @@ export function useReaderDocument(state: ReaderTabState) {
             return;
           }
 
+          if (targetWorkspaceId) {
+            restorePdfScrollPositionsForSource(
+              targetWorkspaceId,
+              nextSource,
+              path || targetWorkspaceId,
+            );
+          }
           setPdfSource(nextSource);
           setPdfData(null);
           setPdfPath(path);
@@ -2000,8 +2039,10 @@ export function useReaderDocument(state: ReaderTabState) {
       },
       [
         cancelPendingDeferredStartupWork,
+        currentDocument.workspaceId,
         documentOpenGenerationRef,
         lRef,
+        restorePdfScrollPositionsForSource,
         setCurrentDocument,
         setError,
         setLoading,
@@ -2153,64 +2194,66 @@ export function useReaderDocument(state: ReaderTabState) {
       forceSaveCurrentPaperHistoryRef.current();
     };
   }, [currentDocument.workspaceId, forceSaveCurrentPaperHistoryRef]);
-  const handleSplitResizeStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+  const handleSplitResizeStart = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
       const layoutRoot = layoutRef.current;
       const layoutRect = layoutRoot?.getBoundingClientRect();
       if (!layoutRoot || !layoutRect || layoutRect.width <= 0) return;
       const initialRatio = latestPaneWidthRatioRef.current;
-      const leftPane = layoutRoot.querySelector<HTMLElement>('.reader-left-pane');
-      const rightPane = layoutRoot.querySelector<HTMLElement>('.reader-right-pane');
-      const leftContent = leftPane?.firstElementChild instanceof HTMLElement
-        ? leftPane.firstElementChild
-        : null;
-      const rightContent = rightPane?.firstElementChild instanceof HTMLElement
-        ? rightPane.firstElementChild
-        : null;
-      const previewTarget = leftPane ?? layoutRoot;
-      const clearFrozenWidths = () => {
-        leftContent?.style.removeProperty('--reader-frozen-width');
-        rightContent?.style.removeProperty('--reader-frozen-width');
+      let guideElement: HTMLDivElement | null = null;
+      const positionGuide = (ratio: number) => {
+        if (!guideElement) return;
+        const x = Math.round(ratio * layoutRect.width);
+        guideElement.style.transform = `translate3d(${x}px, 0, 0)`;
+        guideElement.dataset.previewRatio = ratio.toFixed(4);
+      };
+      const removeGuide = () => {
+        if (guideElement) {
+          guideElement.remove();
+          guideElement = null;
+        }
       };
       startSplitResize.begin<number>(event, {
         kind: 'reading',
         root: layoutRoot,
         initial: initialRatio,
         onStart: () => {
-          const leftRect = leftPane?.getBoundingClientRect();
-          const rightRect = rightPane?.getBoundingClientRect();
-          if (leftContent && leftRect && leftRect.width > 0) {
-            leftContent.style.setProperty('--reader-frozen-width', `${leftRect.width}px`);
+          // 拖动期间仅通过纯 GPU translate3d 分隔参考线预览目标位置，
+          // 不修改双栏宽度也不冻结子容器宽度，避免布局抖动与右侧文本硬裁切。
+          if (typeof globalThis.document?.createElement === 'function') {
+            const guide = globalThis.document.createElement('div');
+            guide.setAttribute('data-reader-split-guide', 'true');
+            guide.setAttribute('aria-hidden', 'true');
+            guide.style.position = 'absolute';
+            guide.style.top = '0';
+            guide.style.bottom = '0';
+            guide.style.left = '0';
+            guide.style.pointerEvents = 'none';
+            layoutRoot.appendChild(guide);
+            guideElement = guide;
+            positionGuide(initialRatio);
           }
-          if (rightContent && rightRect && rightRect.width > 0) {
-            rightContent.style.setProperty('--reader-frozen-width', `${rightRect.width}px`);
-          }
-          previewTarget.style.setProperty(
-            '--reader-left-preview',
-            `${(initialRatio * 100).toFixed(4)}%`,
-          );
         },
         resolve: (moveEvent) =>
           clampPaneRatio((moveEvent.clientX - layoutRect.left) / layoutRect.width),
         preview: (nextRatio) => {
-          previewTarget.style.setProperty(
-            '--reader-left-preview',
-            `${(nextRatio * 100).toFixed(4)}%`,
-          );
+          positionGuide(nextRatio);
         },
         commit: (nextRatio) => {
+          removeGuide();
           persistPaneWidthRatio(nextRatio);
-          clearFrozenWidths();
         },
         cancel: () => {
-          previewTarget.style.removeProperty('--reader-left-preview');
-          clearFrozenWidths();
+          removeGuide();
         },
         onEnd: () => {
-          clearFrozenWidths();
+          removeGuide();
           setIsDraggingSplitter(false);
         },
       });
-    };
+    },
+    [latestPaneWidthRatioRef, layoutRef, persistPaneWidthRatio, setIsDraggingSplitter, startSplitResize],
+  );
 
   return { activateBlock, activeBlock, activeBlockSummary, annotationSaveDirectory, applyMineruPages, applySelectedExcerptTranslation, availablePdfOptions, blockById, blockReparse, blockTranslations, canOpenOriginalPdf, clearSelection, compareOriginalPath, createHighlightTarget, createSelectionHighlightTarget, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, documentSource, effectivePdfData, effectiveSourceKey, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleClearTranslations, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, hasDocument, legacyHandlePdfAnnotationSaveSuccess, loadCachedPdfDocumentText, mineruContentSignature, mineruOutlineIndex: editedMineruOutlineIndex, openDocumentItem, openWorkspaceDocument, originalPdfPath, pdfDocumentError, pdfPageCount, pdfReadingHeatmap, pdfScrollPosition, pdfScrollSourceKey, pdfTextSourceKey, persistPaneWidthRatio, recordLibraryReadingPosition, resetDocumentState, resetDocumentTranslationState, resetLayout, resetSelectedExcerptTranslationState, resolveBlockContentSource, restorePdfScrollPositionsForSource, runDocumentParse, saveCurrentPaperHistory, saveMineruParseCache, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, selectedSectionTitle, summaryBlockInputs, switchCurrentPdfFile, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal, tryLoadSavedMineruPages, tryResolveSavedPdfPath };
 }

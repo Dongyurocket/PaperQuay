@@ -63,58 +63,6 @@ const ANNOTATIONS_WRITE_DESTRUCTIVE = Object.freeze({
   openWorldHint: false,
 });
 
-/** @type {Record<string, Readonly<{ readOnlyHint: boolean, destructiveHint: boolean, idempotentHint: boolean, openWorldHint: boolean }>>} */
-const TOOL_ANNOTATIONS = Object.freeze({
-  // Read-only (28): library, graph, RAG, notes, QA, PDF naming preview, and Zotero inspection tools.
-  search_papers: ANNOTATIONS_READ_LOCAL,
-  get_paper_details: ANNOTATIONS_READ_LOCAL,
-  get_paper_graph_neighbors: ANNOTATIONS_READ_LOCAL,
-  get_library_graph_summary: ANNOTATIONS_READ_LOCAL,
-  list_graph_relations: ANNOTATIONS_READ_LOCAL,
-  search_knowledge_base: ANNOTATIONS_READ_EMBEDDING,
-  read_paper_content: ANNOTATIONS_READ_LOCAL,
-  search_notes: ANNOTATIONS_READ_EMBEDDING,
-  get_note: ANNOTATIONS_READ_LOCAL,
-  list_note_tags: ANNOTATIONS_READ_LOCAL,
-  list_note_folders: ANNOTATIONS_READ_LOCAL,
-  zotero_list_collections: ANNOTATIONS_READ_LOCAL,
-  zotero_search_items: ANNOTATIONS_READ_LOCAL,
-  zotero_preview_sync: ANNOTATIONS_READ_LOCAL,
-  read_paper_figure: ANNOTATIONS_READ_LOCAL,
-  get_library_overview: ANNOTATIONS_READ_LOCAL,
-  get_paper_brief: ANNOTATIONS_READ_LOCAL,
-  get_paper_outline: ANNOTATIONS_READ_LOCAL,
-  list_paper_references: ANNOTATIONS_READ_LOCAL,
-  export_citations: ANNOTATIONS_READ_LOCAL,
-  list_annotations: ANNOTATIONS_READ_LOCAL,
-  list_categories: ANNOTATIONS_READ_LOCAL,
-  preview_delete_papers: ANNOTATIONS_READ_LOCAL,
-  list_paper_figures_and_tables: ANNOTATIONS_READ_LOCAL,
-  get_papers_brief: ANNOTATIONS_READ_LOCAL,
-  list_qa_sessions: ANNOTATIONS_READ_LOCAL,
-  get_qa_session: ANNOTATIONS_READ_LOCAL,
-  preview_pdf_filename_normalization: ANNOTATIONS_READ_LOCAL,
-  // Write (18): guarded by assertWritable() + allowWhileAppRunning
-  create_note: ANNOTATIONS_WRITE_CREATE,
-  update_note: ANNOTATIONS_WRITE_UPDATE,
-  delete_note: ANNOTATIONS_WRITE_DESTRUCTIVE,
-  create_note_folder: ANNOTATIONS_WRITE_CREATE,
-  rename_note_folder: ANNOTATIONS_WRITE_UPDATE,
-  delete_note_folder: ANNOTATIONS_WRITE_DESTRUCTIVE,
-  paperquay_sync_from_zotero: ANNOTATIONS_WRITE_CREATE,
-  import_pdfs: ANNOTATIONS_WRITE_CREATE,
-  manage_category: ANNOTATIONS_WRITE_DESTRUCTIVE,
-  manage_graph_relation: ANNOTATIONS_WRITE_CREATE,
-  set_paper_categories: ANNOTATIONS_WRITE_UPDATE,
-  set_papers_rag_enabled: ANNOTATIONS_WRITE_UPDATE,
-  update_paper: ANNOTATIONS_WRITE_UPDATE,
-  batch_update_papers: ANNOTATIONS_WRITE_CREATE,
-  delete_papers: ANNOTATIONS_WRITE_DESTRUCTIVE,
-  attach_translated_pdf: ANNOTATIONS_WRITE_CREATE,
-  remove_translated_pdf: ANNOTATIONS_WRITE_DESTRUCTIVE,
-  normalize_pdf_filenames: ANNOTATIONS_WRITE_UPDATE,
-});
-
 const ALLOW_WHILE_APP_RUNNING_SCHEMA = {
   type: 'boolean',
   description:
@@ -128,9 +76,12 @@ const EXPECTED_UPDATED_AT_SCHEMA = {
     'The updatedAt value read from get_paper_details/list_categories. Required while PaperQuay is running. A single number applies to one record; an object maps paperId to updatedAt for batch tools. A mismatch is rejected with PAPER_CONFLICT and the current updatedAt.',
 };
 
-const RAW_TOOLS = [
+const definitions = [
   {
     name: 'search_papers',
+    domain: 'papers',
+    method: 'searchPapers',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Search papers in the PaperQuay literature library by title, Chinese title, authors, publication, DOI, itemType, tags (AND/OR/exclude), missingFields, or keywords. Returns categoryIds, affiliations, referenceCount, hasTranslatedPdf, ragEnabled, matchedTotal, hasMore, and nextOffset.',
     inputSchema: {
@@ -232,6 +183,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_paper_details',
+    domain: 'papers',
+    method: 'getPaperDetails',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Get complete bibliographic metadata, abstract, notes, citations, and attachments for a specific paper by its paperId. Includes ragEnabled (false means excluded from the local RAG index). attachments include id, kind, language (BCP 47 tag or null), storedPath, relativePath, fileName, fileSize, and missing. kind "translated-pdf" entries are translated PDFs attached for side-by-side reading (multiple languages/editions supported); kind "pdf" is the original file.',
     inputSchema: {
@@ -247,6 +201,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_paper_graph_neighbors',
+    domain: 'graph',
+    method: 'getPaperGraphNeighbors',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Inspect a paper\'s local knowledge-graph neighborhood (read-only): local library citations (both outgoing cites and incoming cited-by matched via inverted index), ABTT-centered semantic similarity neighbors (mutual-kNN), user custom relations, shared co-authors, and linked notes. Gracefully degrades with warnings if the RAG vector database or notes database is unavailable.',
     inputSchema: {
@@ -313,6 +270,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_library_graph_summary',
+    domain: 'graph',
+    method: 'getLibraryGraphSummary',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Analyze the whole PaperQuay knowledge graph (read-only): Top-N local citation hubs (cited-by / citing), suspected author name variants (guarded against common-surname false merges), tag co-occurrence pairs, institution/research-group coverage and cross-institution co-authorships, isolated papers, custom relation breakdown, optional Louvain communities, and RAG-enabled semantic coverage.',
     inputSchema: {
@@ -360,6 +320,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_graph_relations',
+    domain: 'graph',
+    method: 'listGraphRelations',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List manually authored custom knowledge-graph relations (read-only) with their id, source, target, label, description, weight, and updatedAt version token. Supports filtering by nodeId or label.',
     inputSchema: {
@@ -391,6 +354,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'manage_graph_relation',
+    domain: 'graph',
+    method: 'manageGraphRelation',
+    annotations: ANNOTATIONS_WRITE_CREATE,
     description:
       'Create, batch-create (up to 100), update, or delete custom knowledge-graph relations between verified local paper or note nodes. Accepts paper:<id>, note:<id>, or bare paperId. Enforces write guards, node existence checks, optimistic locking (expectedUpdatedAt -> GRAPH_RELATION_CONFLICT), atomic JSON writes, and desktop graph hot-refresh.',
     inputSchema: {
@@ -442,7 +408,76 @@ const RAW_TOOLS = [
     },
   },
   {
+    name: 'list_author_aliases',
+    domain: 'graph',
+    method: 'listAuthorAliases',
+    annotations: ANNOTATIONS_READ_LOCAL,
+    description:
+      'List persisted author alias merge rules (author_aliases) and optionally detect suspected author name variant clusters (including middle-name, initial, and East Asian hyphenated/concatenated variants with paper counts, affiliations, and ORCID) for human confirmation. Read-only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeVariantCandidates: {
+          type: 'boolean',
+          default: true,
+          description: 'Include detected suspected author variant clusters alongside persisted alias rules. Default true.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          default: 30,
+          description: 'Maximum variant candidate clusters to return (1-100, default 30).',
+        },
+      },
+    },
+  },
+  {
+    name: 'manage_author_alias',
+    conditional: true,
+    domain: 'graph',
+    method: 'manageAuthorAlias',
+    annotations: ANNOTATIONS_WRITE_UPDATE,
+    description:
+      'Create/update (upsert) or remove (delete) a persisted author alias merge rule in author_aliases so knowledge-graph co-author and institution perspectives unify confirmed author name variants. Guarded by ADR-0006 write protection (allowWhileAppRunning + expectedUpdatedAt optimistic locking when updating/deleting existing rules) and triggers desktop library/graph hot-refresh.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['upsert', 'delete'],
+          description: 'Mutation action: upsert (confirm/update merge rule) or delete (remove alias rule).',
+        },
+        aliasKey: {
+          type: 'string',
+          description: 'Variant author name, normalized name key, or orcid:<id> to map or remove.',
+        },
+        canonicalKey: {
+          type: 'string',
+          description: 'For upsert: optional canonical identity key (defaults to orcid:<canonicalOrcid> or normalized canonicalName).',
+        },
+        canonicalName: {
+          type: 'string',
+          description: 'For upsert: preferred canonical author display name.',
+        },
+        canonicalOrcid: {
+          type: 'string',
+          description: 'For upsert: optional validated ORCID (0000-0000-0000-000X).',
+        },
+        expectedUpdatedAt: {
+          type: 'number',
+          description: 'updatedAt from list_author_aliases; required while PaperQuay is running when updating or deleting an existing alias rule.',
+        },
+        allowWhileAppRunning: ALLOW_WHILE_APP_RUNNING_SCHEMA,
+      },
+      required: ['action', 'aliasKey'],
+    },
+  },
+  {
     name: 'search_knowledge_base',
+    domain: 'rag',
+    method: 'searchKnowledgeBase',
+    annotations: ANNOTATIONS_READ_EMBEDDING,
     description:
       'Hybrid semantic + full-text + exact short-term/equation search across the PaperQuay RAG knowledge base. Papers excluded from the local RAG index (ragEnabled: false) do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword and exact short-term/formula signals via reciprocal rank fusion (with per-paper diversity quota); otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, relevance score, and the retrieval channels (vector/fts/exact/like) that matched each snippet.',
     inputSchema: {
@@ -485,6 +520,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'read_paper_content',
+    domain: 'rag',
+    method: 'readPaperContent',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read structured content chunks from a paper in the knowledge base, optionally filtered by page index. Papers excluded from the local RAG index return no chunks.',
     inputSchema: {
@@ -524,6 +562,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'search_notes',
+    domain: 'notes',
+    method: 'searchNotes',
+    annotations: ANNOTATIONS_READ_EMBEDDING,
     description:
       'Search PaperQuay notes using batched vector KNN + FTS5 BM25 + RRF when the reader Embedding API is configured; otherwise use keyword retrieval. Supports filtering by paperId, linkedPaperId, pageKind, tag, type, and noteIds. Returns retrievalMode, channels, and degradation warning.',
     inputSchema: {
@@ -574,6 +615,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_note',
+    domain: 'notes',
+    method: 'getNote',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read a note and its source metadata. Returns the structured Tiptap contentJson (contentFormat "tiptap-json") for lossless update_note round trips, plus paginated contentText; use nextOffset until null. Very large documents omit contentJson and set contentJsonTruncated.',
     inputSchema: {
@@ -588,6 +632,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'create_note',
+    domain: 'notes',
+    method: 'createNote',
+    annotations: ANNOTATIONS_WRITE_CREATE,
     description:
       'Create a new PaperQuay note. Tags and [[wiki-links]] inside the content are extracted automatically, the full-text index is updated, and the note is linked to a paper when paperId is given (otherwise it becomes a global note). Supports optional verified source anchors[] (up to 50; MinerU blockId is validated against parsed blocks/chunks and fake blockIds are rejected with INVALID_ANCHOR_BLOCK; non-MinerU papers support pageNumber/pageIndex + excerpt fallback) and fromQaSessionId (+ optional qaMessageIds) to distill a sidebar QA session with aiChatId provenance and clickable noteAnchorBlock cards. Refused while the PaperQuay desktop app is running unless allowWhileAppRunning is true.',
     inputSchema: {
@@ -644,6 +691,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'update_note',
+    domain: 'notes',
+    method: 'updateNote',
+    annotations: ANNOTATIONS_WRITE_UPDATE,
     description:
       'Update an existing note by noteId. Only the provided fields change: title, content (Markdown/plain text; the shared Markdown parser rebuilds the stored rich-text JSON and clears the HTML cache), contentJson (structured Tiptap doc; written as-is and takes precedence over content — do not pass both), tags (full replacement, leading # stripped), pageKind (pass an empty string to clear it), folderId (pass an empty string to move the note to uncategorized), and/or paperId (move the note to another paper; unknown papers return PAPER_NOT_FOUND). If the note already has anchors, a content/contentJson update MUST keep every paperquay://anchor/<id> link or noteAnchorBlock; otherwise the write is rejected with NOTE_ANCHOR_MISSING and only metadata fields may change. Pass expectedUpdatedAt from get_note while PaperQuay is running; a mismatch returns NOTE_CONFLICT. At least one field is required.',
     inputSchema: {
@@ -675,6 +725,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'delete_note',
+    domain: 'notes',
+    method: 'deleteNote',
+    annotations: ANNOTATIONS_WRITE_DESTRUCTIVE,
     description:
       'Soft-delete a note by noteId (the note is marked deleted and removed from the full-text index). Refused while the PaperQuay desktop app is running unless allowWhileAppRunning is true.',
     inputSchema: {
@@ -692,6 +745,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_note_tags',
+    domain: 'notes',
+    method: 'listNoteTags',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List all note tags with usage counts, optionally filtered to notes of one paper. Read-only. Use it to discover existing tags before create_note/update_note.',
     inputSchema: {
@@ -706,6 +762,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_note_folders',
+    domain: 'notes',
+    method: 'listNoteFolders',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List the note folder tree (id, name, parentId, sortOrder, updatedAt). Read-only. Use it to discover folderId values and version snapshots before create_note/update_note/create_note_folder/rename_note_folder/delete_note_folder.',
     inputSchema: {
@@ -715,6 +774,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'create_note_folder',
+    domain: 'notes',
+    method: 'createNoteFolder',
+    annotations: ANNOTATIONS_WRITE_CREATE,
     description:
       'Create a note folder, optionally nested under parentId. Refused while the PaperQuay desktop app is running unless allowWhileAppRunning is true.',
     inputSchema: {
@@ -729,6 +791,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'rename_note_folder',
+    domain: 'notes',
+    method: 'renameNoteFolder',
+    annotations: ANNOTATIONS_WRITE_UPDATE,
     description:
       'Rename a note folder by folderId. Pass expectedUpdatedAt from list_note_folders; required while PaperQuay is running and a mismatch returns NOTE_CONFLICT.',
     inputSchema: {
@@ -747,6 +812,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'delete_note_folder',
+    domain: 'notes',
+    method: 'deleteNoteFolder',
+    annotations: ANNOTATIONS_WRITE_DESTRUCTIVE,
     description:
       'Delete a note folder and all its subfolders; notes inside are moved to uncategorized (not deleted). Returns deleted folder IDs, affected note IDs and their new updatedAt. While PaperQuay is running, pass expectedUpdatedAt and expectedFolderVersions; any changed version rejects the whole delete.',
     inputSchema: {
@@ -768,6 +836,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'zotero_list_collections',
+    domain: 'zotero',
+    method: 'zoteroListCollections',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List collections/folders from the local Zotero library, including item counts and hierarchical keys.',
     inputSchema: {
@@ -782,6 +853,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'zotero_search_items',
+    domain: 'zotero',
+    method: 'zoteroSearchItems',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Search items in the local Zotero library by title, author, year, DOI, or within a specific collection.',
     inputSchema: {
@@ -809,6 +883,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'zotero_preview_sync',
+    domain: 'zotero',
+    method: 'zoteroPreviewSync',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Preview diff before syncing items or a collection from Zotero to PaperQuay. Checks which items are ready, already exist, or lack local PDFs.',
     inputSchema: {
@@ -832,6 +909,10 @@ const RAW_TOOLS = [
   },
   {
     name: 'paperquay_sync_from_zotero',
+    conditional: true,
+    domain: 'zotero',
+    method: 'paperquaySyncFromZotero',
+    annotations: ANNOTATIONS_WRITE_CREATE,
     description:
       'Import selected items or a collection from the local Zotero library into PaperQuay, copying local PDFs and preserving metadata and collections. Refused while the PaperQuay desktop app is running unless allowWhileAppRunning is explicitly set.',
     inputSchema: {
@@ -869,6 +950,10 @@ const RAW_TOOLS = [
   },
   {
     name: 'import_pdfs',
+    conditional: true,
+    domain: 'papersWrite',
+    method: 'importPdfs',
+    annotations: ANNOTATIONS_WRITE_CREATE,
     description:
       'Import local PDF files into the PaperQuay library. Copies each file into the library storage directory (per importMode), deduplicates by content hash and by metadata DOI/title when provided, and optionally assigns papers to a category (existing targetCategoryId, or categoryName which is created when missing). Refused while the PaperQuay desktop app is running unless allowWhileAppRunning is true. Does not fetch Crossref references (unlike the desktop import).',
     inputSchema: {
@@ -909,6 +994,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'read_paper_figure',
+    domain: 'mineru',
+    method: 'readPaperFigure',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read one MinerU figure or table block by paperId + blockId (blockId like page-3-block-2 from read_paper_content / search_knowledge_base; pageIndex is a fallback). Returns caption, page, blockId, block type and, for image blocks within the size limit, one MCP image content block with base64 data. Tables return structured table text; oversized or missing images return metadata plus a limitation note.',
     inputSchema: {
@@ -928,6 +1016,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_paper_figures_and_tables',
+    domain: 'mineru',
+    method: 'listPaperFiguresAndTables',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List normalized MinerU image, chart, table, and equation blocks for one paper after PDF.js repair patches and parse edits are applied. image includes ordinary image blocks; chart is a separate kind and is included only when requested explicitly.',
     inputSchema: {
@@ -949,6 +1040,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_library_overview',
+    domain: 'papers',
+    method: 'getLibraryOverview',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Summarize the whole PaperQuay library in one call: paper counts, favorites, uncategorized records, attachments, top categories, recent imports, RAG index health, and note counts. Use it before broad searches to see what exists.',
     inputSchema: {
@@ -974,6 +1068,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_paper_brief',
+    domain: 'papers',
+    method: 'getPaperBrief',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'One-call deep-reading context for one paper: metadata, attachments and translated PDF state, RAG index state, outline (first 30 sections), recent annotations, note counts, and references. Use it instead of separate get_paper_details / get_paper_outline / list_annotations calls before reading or writing.',
     inputSchema: {
@@ -1009,6 +1106,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_papers_brief',
+    domain: 'paperBriefs',
+    method: 'getPapersBrief',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Get lightweight deep-reading briefs for 1-20 papers in one call, preserving input order and returning missingPaperIds. Includes metadata, attachment/index state, a bounded outline, note/annotation counts, and reference counts.',
     inputSchema: {
@@ -1028,6 +1128,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_qa_sessions',
+    domain: 'qaSessions',
+    method: 'listQaSessions',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read-only list of saved PaperQuay QA sessions with distillation tracking (distilledNoteIds and paperHasCardNote). Supports filtering by minMessageCount and undistilledOnly to locate high-value sessions ready for note distillation. Gracefully returns an empty page when optional QA tables do not exist.',
     inputSchema: {
@@ -1045,6 +1148,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_qa_session',
+    domain: 'qaSessions',
+    method: 'getQaSession',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read one saved QA session with messages ordered by seq, parsed citations/retrievalTrace/qaContext/attachments metadata, and a bounded character budget.',
     inputSchema: {
@@ -1060,6 +1166,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'get_paper_outline',
+    domain: 'mineru',
+    method: 'getPaperOutline',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read a paper section outline with heading level, page index and MinerU blockId. Prefer MinerU heading blocks; when none exist, aggregate indexed chunk section paths. Use it to choose sections before read_paper_content instead of paging through the whole document.',
     inputSchema: {
@@ -1077,6 +1186,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_paper_references',
+    domain: 'graph',
+    method: 'listPaperReferences',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List the references of one paper from PaperQuay paper_references, ordered by sequence, and mark which entries already exist in the local library by DOI or title. Read-only.',
     inputSchema: {
@@ -1104,8 +1216,11 @@ const RAW_TOOLS = [
   },
   {
     name: 'export_citations',
+    domain: 'papers',
+    method: 'exportCitations',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
-      'Export citations for up to 50 papers as BibTeX, RIS, or CSL-JSON. Field mapping matches the desktop export (citation keys, entry types, author and page formatting). Read-only; returns the formatted text plus missing paper IDs.',
+      'Export citations for up to 50 papers as BibTeX, RIS, CSL-JSON, GB/T 7714, APA 7, IEEE, or LaTeX \\cite{}. Powered by the unified citation engine shared with Desktop for byte-identical output. Read-only; returns the formatted text plus missing paper IDs.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1116,13 +1231,13 @@ const RAW_TOOLS = [
         },
         format: {
           type: 'string',
-          enum: ['bibtex', 'ris', 'csl-json'],
+          enum: ['bibtex', 'ris', 'csl-json', 'gbt7714', 'apa7', 'ieee', 'latex-cite'],
           description: 'Output format (default bibtex).',
           default: 'bibtex',
         },
         includeAbstract: {
           type: 'boolean',
-          description: 'Include abstracts in BibTeX output.',
+          description: 'Include abstracts in BibTeX, RIS, or CSL-JSON output.',
           default: true,
         },
       },
@@ -1131,6 +1246,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_annotations',
+    domain: 'papers',
+    method: 'listAnnotations',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List PDF highlights and area annotations of one paper, ordered by page, with excerpt, comment, color, bbox, page number and note ID. Read-only; use it when the answer depends on what the user marked while reading.',
     inputSchema: {
@@ -1163,6 +1281,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'list_categories',
+    domain: 'papers',
+    method: 'listCategories',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'List all PaperQuay library categories (system and user) with parent/child structure and paper counts. Read-only. Use it to discover categoryId values for import_pdfs, manage_category, set_paper_categories, and the search_papers categoryId filter.',
     inputSchema: {
@@ -1172,6 +1293,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'manage_category',
+    domain: 'papersWrite',
+    method: 'manageCategory',
+    annotations: ANNOTATIONS_WRITE_DESTRUCTIVE,
     description:
       'Create, rename, move, update (e.g. defaultRagEnabled policy), or delete a PaperQuay library category. delete cascades to all descendant categories, unlinks papers (never deletes papers), and returns affected category/paper counts. System categories (all/recent/uncategorized/favorites) cannot be modified, moved, deleted, or used as a parent. rename/move/update/delete require expectedUpdatedAt while the app is running; cascading delete also accepts expectedCategoryVersions for every affected descendant.',
     inputSchema: {
@@ -1217,6 +1341,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'set_paper_categories',
+    domain: 'papersWrite',
+    method: 'setPaperCategories',
+    annotations: ANNOTATIONS_WRITE_UPDATE,
     description:
       'Assign or remove non-system categories on one or more papers. Use replace to set the exact category list, or add/remove to adjust it (replace cannot be combined with add/remove). Every paper is version-checked; any stale expectedUpdatedAt rejects the whole batch (all-or-nothing). System categories are computed by the app and cannot be assigned; use update_paper isFavorite for favorites.',
     inputSchema: {
@@ -1250,6 +1377,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'set_papers_rag_enabled',
+    domain: 'papersWrite',
+    method: 'setPapersRagEnabled',
+    annotations: ANNOTATIONS_WRITE_UPDATE,
     description:
       'Batch toggle local RAG knowledge-base membership for 1-200 papers in one atomic transaction. Strictly preserves existing RAG indexes, PDFs, MinerU cache, and notes (setting ragEnabled=false pauses participation and excludes the papers from RAG search and semantic similarity; setting ragEnabled=true immediately restores preserved indexes). Any stale expectedUpdatedAt rejects the whole batch with PAPER_CONFLICT.',
     inputSchema: {
@@ -1272,6 +1402,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'update_paper',
+    domain: 'papersWrite',
+    method: 'updatePaper',
+    annotations: ANNOTATIONS_WRITE_UPDATE,
     description:
       'Update bibliographic metadata, incremental tags (addTags/removeTags), or RAG membership of an existing paper. Only whitelisted fields are accepted: title, titleZh, authors (string[]), authorDetails (object[]), year, publication, doi, url, abstractText, itemType, publisher, institution, reportNumber, volume, issue, pages, isbn, issn, language (BCP 47), citationKey, tier (T1|T2|T3|ref|archive|null), keywords (string[]), tags (string[]), addTags (string[]), removeTags (string[]), userNote, aiSummary, citation, isFavorite, ragEnabled (boolean). tags cannot be combined with addTags/removeTags. authorDetails takes precedence over authors when both are provided. Setting ragEnabled=false excludes the paper from RAG search and semantic similarity while preserving its existing RAG index (as well as PDFs, MinerU cache, and notes); setting ragEnabled=true re-enables membership and immediately restores any preserved index without rebuilding. Unknown fields are rejected. Pass expectedUpdatedAt for checked parallel writes; stale versions return PAPER_CONFLICT.',
     inputSchema: {
@@ -1330,6 +1463,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'batch_update_papers',
+    domain: 'papersWrite',
+    method: 'batchUpdatePapers',
+    annotations: ANNOTATIONS_WRITE_CREATE,
     description:
       'Atomically update metadata, incremental tags (addTags/removeTags), and lossless ragEnabled flags for 1-200 papers in a single SQLite transaction. Each item targets a unique paperId and may provide addTags, removeTags, and/or patch (using the same whitelisted fields as update_paper). patch.tags is mutually exclusive with addTags/removeTags. Any validation error, unknown paperId, or stale expectedUpdatedAt rolls back the entire batch.',
     inputSchema: {
@@ -1349,6 +1485,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'preview_delete_papers',
+    domain: 'papersWrite',
+    method: 'previewDeletePapers',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read-only delete preview. Lists each target paper with updatedAt, every attachment and its status, files that will be deleted, shared files referenced by other papers/attachments, and files outside the managed library paths. Pass the returned previewVersion to delete_papers. Always preview and confirm with the user before deleting.',
     inputSchema: {
@@ -1375,6 +1514,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'delete_papers',
+    domain: 'papersWrite',
+    method: 'deletePapers',
+    annotations: ANNOTATIONS_WRITE_DESTRUCTIVE,
     description:
       'Delete one or more papers from the PaperQuay library. By default only database records are removed; deleteFiles: true removes every managed attachment file, deleteFilePaperIds removes files only for the listed papers. Only managed files not shared with another record are deleted; shared/unmanaged files are kept and reported. The database commits before files are touched, and file failures return partialFailure with fileErrors. While PaperQuay is running you must pass the previewVersion from preview_delete_papers; a stale preview rejects the whole delete.',
     inputSchema: {
@@ -1406,6 +1548,10 @@ const RAW_TOOLS = [
   },
   {
     name: 'attach_translated_pdf',
+    conditional: true,
+    domain: 'translatedPdfs',
+    method: 'attachTranslatedPdf',
+    annotations: ANNOTATIONS_WRITE_CREATE,
     description:
       'Attach a local translated PDF to a paper. Copies the file into the library translated-pdf directory and appends a translated-pdf attachment (multiple languages/versions are kept; duplicate content hashes return duplicate: true without copying again). Returns attachmentId, language, storedPath, relativePath, attached, duplicate, replaced (false), and pageCountMismatch when the translated page count differs from the original. Does not reject on a page-count mismatch. Refused while the desktop app is running unless allowWhileAppRunning is true.',
     inputSchema: {
@@ -1433,6 +1579,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'remove_translated_pdf',
+    domain: 'translatedPdfs',
+    method: 'removeTranslatedPdf',
+    annotations: ANNOTATIONS_WRITE_DESTRUCTIVE,
     description:
       'Remove a translated-pdf attachment from a paper. Specify attachmentId to remove a specific edition when multiple translated PDFs exist; if omitted, removes the most recently attached translated PDF. By default also deletes the stored managed copy after the database commit and reports truthful deletedFile.',
     inputSchema: {
@@ -1459,6 +1608,9 @@ const RAW_TOOLS = [
   },
   {
     name: 'preview_pdf_filename_normalization',
+    domain: 'pdfNaming',
+    method: 'previewPdfFilenameNormalization',
+    annotations: ANNOTATIONS_READ_LOCAL,
     description:
       'Read-only preview of PDF filename normalization for original and translated PDFs using the library naming/regex config (or an optional overrideConfig). Classifies each attachment (rename, unchanged, skipped-external, skipped-missing, skipped-shared, etc.) and returns planHash required by normalize_pdf_filenames.',
     inputSchema: {
@@ -1500,6 +1652,10 @@ const RAW_TOOLS = [
   },
   {
     name: 'normalize_pdf_filenames',
+    conditional: true,
+    domain: 'pdfNaming',
+    method: 'normalizePdfFilenames',
+    annotations: ANNOTATIONS_WRITE_UPDATE,
     description:
       'Apply a previewed PDF filename normalization plan (using planHash from preview_pdf_filename_normalization) or roll back a previous operation (using rollbackOperationId). Operates strictly on managed original and translated PDFs with two-stage cycle/case-only safety, per-item SQLite transactions, path aliases, and lock isolation. Refused while PaperQuay desktop is running unless allowWhileAppRunning is true with expectedPaperVersions.',
     inputSchema: {
@@ -1542,82 +1698,76 @@ const RAW_TOOLS = [
   },
 ];
 
-const TOOLS = RAW_TOOLS.map((tool) => {
-  const annotations = TOOL_ANNOTATIONS[tool.name];
-  if (!annotations) {
-    throw new Error(`Missing MCP tool annotations for ${tool.name}`);
-  }
-  return {
-    ...tool,
-    annotations: { ...annotations },
-  };
-});
+const implementations = new WeakMap();
 
-/**
- * Build the tool name -> handler map for one service instance. The map is the
- * single source of truth for dispatch; tests assert it matches TOOLS exactly.
- */
-function createToolHandlers(service) {
-  return {
-    search_papers: (args) => service.searchPapers(args),
-    get_library_overview: (args) => service.getLibraryOverview(args),
-    get_paper_brief: (args) => service.getPaperBrief(args),
-    get_papers_brief: (args) => service.getPapersBrief(args),
-    get_paper_outline: (args) => service.getPaperOutline(args),
-    list_paper_references: (args) => service.listPaperReferences(args),
-    export_citations: (args) => service.exportCitations(args),
-    list_annotations: (args) => service.listAnnotations(args),
-    get_paper_details: (args) => service.getPaperDetails(args),
-    get_paper_graph_neighbors: (args) => service.getPaperGraphNeighbors(args),
-    get_library_graph_summary: (args) => service.getLibraryGraphSummary(args),
-    list_graph_relations: (args) => service.listGraphRelations(args),
-    manage_graph_relation: (args) => service.manageGraphRelation(args),
-    search_knowledge_base: (args) => service.searchKnowledgeBase(args),
-    read_paper_content: (args) => service.readPaperContent(args),
-    read_paper_figure: (args) => service.readPaperFigure(args),
-    list_paper_figures_and_tables: (args) => service.listPaperFiguresAndTables(args),
-    list_qa_sessions: (args) => service.listQaSessions(args),
-    get_qa_session: (args) => service.getQaSession(args),
-    search_notes: (args) => service.searchNotes(args),
-    get_note: (args) => service.getNote(args),
-    create_note: (args) => service.createNote(args),
-    update_note: (args) => service.updateNote(args),
-    delete_note: (args) => service.deleteNote(args),
-    list_note_tags: (args) => service.listNoteTags(args),
-    list_note_folders: () => service.listNoteFolders(),
-    create_note_folder: (args) => service.createNoteFolder(args),
-    rename_note_folder: (args) => service.renameNoteFolder(args),
-    delete_note_folder: (args) => service.deleteNoteFolder(args),
-    zotero_list_collections: (args) => service.zoteroListCollections(args),
-    zotero_search_items: (args) => service.zoteroSearchItems(args),
-    zotero_preview_sync: (args) => service.zoteroPreviewSync(args),
-    paperquay_sync_from_zotero: (args) => service.paperquaySyncFromZotero(args),
-    import_pdfs: (args) => service.importPdfs(args),
-    list_categories: () => service.listCategories(),
-    manage_category: (args) => service.manageCategory(args),
-    set_paper_categories: (args) => service.setPaperCategories(args),
-    set_papers_rag_enabled: (args) => service.setPapersRagEnabled(args),
-    update_paper: (args) => service.updatePaper(args),
-    batch_update_papers: (args) => service.batchUpdatePapers(args),
-    preview_delete_papers: (args) => service.previewDeletePapers(args),
-    delete_papers: (args) => service.deletePapers(args),
-    attach_translated_pdf: (args) => service.attachTranslatedPdf(args),
-    remove_translated_pdf: (args) => service.removeTranslatedPdf(args),
-    preview_pdf_filename_normalization: (args) => service.previewPdfFilenameNormalization(args),
-    normalize_pdf_filenames: (args) => service.normalizePdfFilenames(args),
-  };
+// Keep legacy service methods callable without creating a second unguarded entry point.
+function bindToolImplementation(descriptor, execute) {
+  function invoke(args = {}) {
+    return descriptor.handler(this, args);
+  }
+  implementations.set(invoke, execute);
+  return invoke;
 }
 
-/**
- * Fill in the schema-documented defaults for omitted arguments so the handler
- * contract (including defaults) is enforced at the MCP boundary and can be
- * asserted with a fake service.
- */
+function guardWriteOperation(service, args, scope, conditional, execute) {
+  const guard = service.assertWritable(args.allowWhileAppRunning === true);
+  let recorded = false;
+  function recordMutation() {
+    if (recorded) return;
+    recorded = true;
+    service.markExternalWrite(scope);
+  }
+  // Scope the decision to this invocation while keeping the lazy DB on its owner.
+  const runtime = Object.create(service, {
+    writeGuard: { value: guard },
+    recordMutation: { value: recordMutation },
+    getLibraryStore: { value: () => service.getLibraryStore() },
+  });
+  function complete(result) {
+    if (!conditional) recordMutation();
+    return guard.warning && result && typeof result === 'object' && !Array.isArray(result)
+      ? { ...result, warning: guard.warning } : result;
+  }
+  const result = execute(runtime, args);
+  return result && typeof result.then === 'function' ? result.then(complete) : complete(result);
+}
+
+const TOOL_DESCRIPTORS = Object.freeze(definitions.map(({ name, domain, method, annotations, inputSchema, description, conditional = false }) => {
+  const mutating = !annotations.readOnlyHint;
+  const scope = domain === 'notes' ? 'notes' : method === 'manageGraphRelation' ? 'graph' : 'library';
+  if (mutating !== Object.hasOwn(inputSchema.properties, 'allowWhileAppRunning')) {
+    throw new Error('Inconsistent MCP write policy for ' + name);
+  }
+  return Object.freeze({
+    name, domain, method, annotations, mutating, description, schema: inputSchema,
+    handler(service, args = {}) {
+      const implementation = implementations.get(service[method]);
+      const execute = implementation || ((runtime, options) => runtime[method](options));
+      if (!mutating) return execute(service, args);
+      const runGuarded = () => guardWriteOperation(service, args, scope, conditional, execute);
+      return execute.constructor?.name === 'AsyncFunction'
+        ? Promise.resolve().then(runGuarded)
+        : runGuarded();
+    },
+  });
+}));
+
+const descriptors = new Map(TOOL_DESCRIPTORS.map((tool) => [tool.name, tool]));
+const TOOL_ANNOTATIONS = Object.freeze(Object.fromEntries(TOOL_DESCRIPTORS.map((tool) => [tool.name, tool.annotations])));
+const TOOLS = TOOL_DESCRIPTORS.map(({ name, description, schema, annotations }) => ({
+  name, description, inputSchema: schema, annotations,
+}));
+
+function createToolHandlers(service) {
+  return Object.fromEntries(TOOL_DESCRIPTORS.map((tool) => [tool.name, (args) => handleToolCall(service, tool.name, args)]));
+}
+
 function applySchemaDefaults(name, args) {
   const tool = TOOLS.find((item) => item.name === name);
   const source = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
   if (!tool) return source;
 
+  /** @type {Record<string, any>} */
   const properties = tool.inputSchema && tool.inputSchema.properties
     ? tool.inputSchema.properties
     : {};
@@ -1803,12 +1953,11 @@ function validateToolArguments(name, args) {
 
 async function handleToolCall(service, name, args) {
   const validatedArgs = validateToolArguments(name, args);
-  const handlers = createToolHandlers(service);
-  const handler = handlers[name];
-  if (typeof handler !== 'function') {
+  const descriptor = descriptors.get(name);
+  if (!descriptor) {
     throw Object.assign(new Error(`Unknown tool: ${name}`), { code: 'UNKNOWN_TOOL' });
   }
-  return handler(applySchemaDefaults(name, validatedArgs));
+  return descriptor.handler(service, applySchemaDefaults(name, validatedArgs));
 }
 
 const RESOURCE_LIST = Object.freeze([
@@ -2230,6 +2379,8 @@ module.exports = {
   DEFAULT_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
   resolveProtocolVersion,
+  bindToolImplementation,
+  TOOL_DESCRIPTORS,
   TOOL_ANNOTATIONS,
   TOOLS,
   PROMPTS,

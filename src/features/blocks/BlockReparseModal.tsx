@@ -1,5 +1,6 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
-import { Sparkles, RefreshCw, Check, RotateCcw, X, Bot, AlertCircle, Pencil, Trash2 } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import { BlockVisualRepairSession } from './BlockVisualRepairSession';
+import { Sparkles, RefreshCw, Check, RotateCcw, X, Bot, AlertCircle, Pencil, Trash2, Square } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -13,7 +14,7 @@ import type { PdfSource, PositionedMineruBlock, QaModelPreset } from '../../type
 import { createRehypeKatexOptions, remarkPreprocessKatex } from '../../utils/katexConfig';
 import { normalizeMarkdownMath, remarkFixGluedLatex, remarkSuperscriptPlugin } from '../../utils/markdown';
 import { isValidBBox } from '../../utils/bbox';
-import { getPdfBlockCropDataUrl } from '../pdf/pdfBlockCrop';
+import { DEFAULT_AI_CROP_QUALITY, getPdfBlockCropDataUrl } from '../pdf/pdfBlockCrop';
 
 type BlockEditorTab = 'manual' | 'ai';
 
@@ -34,25 +35,43 @@ interface BlockReparseModalProps {
   onClose: () => void;
 }
 
+function useRepairSessionSnapshot(session: BlockVisualRepairSession) {
+  const [snapshot, setSnapshot] = useState(() => session.getSnapshot());
+
+  useEffect(() => session.subscribe(() => {
+    setSnapshot(session.getSnapshot());
+  }), [session]);
+
+  return snapshot;
+}
+
 export function BlockReparseModal({
   block, pdfSource, initialText, currentText = initialText, initialTab = 'manual',
   hasCustomOverride = false, storageReady, storageError, onApply, onReset, onDelete, onClose,
 }: BlockReparseModalProps) {
   const l = useLocaleText();
   const [tab, setTab] = useState<BlockEditorTab>(initialTab);
-  const [draft, setDraft] = useState(currentText);
+  const [session] = useState(() => new BlockVisualRepairSession(initialText, currentText));
+  const { draft, phase, crop, preview, failure } = useRepairSessionSnapshot(session);
+  const loading = phase === 'recognizing';
+  const saving = phase === 'saving';
+  const reparsedResult = preview?.after;
+  const resultSource = preview?.source;
   const [draftTab, setDraftTab] = useState<'edit' | 'preview'>('edit');
   const [availablePresets, setAvailablePresets] = useState<QaModelPreset[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState('');
   const [customPrompt, setCustomPrompt] = useState('');
-  const [reparsedResult, setReparsedResult] = useState('');
-  const [resultSource, setResultSource] = useState<'image' | 'text' | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [presetError, setPresetError] = useState('');
+  const guidance = {
+    save: l('保存编辑失败：', 'Could not save the edit: '),
+    restore: l('恢复原始识别失败：', 'Could not restore the original result: '),
+    delete: l('删除识别块失败：', 'Could not delete the block: '),
+    image: l('图片识别失败。请检查视觉配置，或选择文本模型手动重试。', 'Image recognition failed. Check vision settings or select a text model and retry manually. '),
+    text: l('文本修复失败：', 'Text repair failed: '),
+    empty: l('模型返回了空内容，请检查模型后重试。', 'The model returned empty text. Check the model and retry.'),
+  };
+  const error = failure ? guidance[failure.action] + failure.message : presetError;
   const [viewTab, setViewTab] = useState<'preview' | 'source'>('preview');
-  const [crop, setCrop] = useState<{ status: 'loading' | 'ready' | 'unavailable'; dataUrl?: string }>({ status: 'loading' });
-  const inFlight = useRef(false);
   const selectedPreset = availablePresets.find((preset) => preset.id === selectedPresetId);
   const visionEnabled = selectedPreset?.supportsVision === true;
   const hasGeometry = Boolean(pdfSource && isValidBBox(block.bbox));
@@ -60,7 +79,7 @@ export function BlockReparseModal({
   const preparingImage = visionEnabled && hasGeometry && crop.status === 'loading';
   const busy = loading || saving;
   const rehypeKatexOptions = useMemo(() => createRehypeKatexOptions(), []);
-  const dirty = draft.trim() !== currentText.trim();
+  const dirty = session.dirty;
 
   useEffect(() => {
     let disposed = false;
@@ -69,84 +88,42 @@ export function BlockReparseModal({
       setAvailablePresets(presets);
       setSelectedPresetId((presets.find((preset) => preset.supportsVision === true) || presets[0])?.id || '');
     }).catch((reason) => {
-      if (!disposed) setError(reason instanceof Error ? reason.message : String(reason));
+      if (!disposed) setPresetError(reason instanceof Error ? reason.message : String(reason));
     });
     return () => { disposed = true; };
   }, []);
 
+  useEffect(() => () => session.dispose(), [session]);
+
   useEffect(() => {
-    let disposed = false;
-    if (!visionEnabled || !pdfSource || !isValidBBox(block.bbox)) {
-      setCrop({ status: 'unavailable' });
-      return;
-    }
-    setCrop({ status: 'loading' });
-    void getPdfBlockCropDataUrl(pdfSource, block, { mode: 'ai' }).then((dataUrl) => {
-      if (!disposed) setCrop(dataUrl ? { status: 'ready', dataUrl } : { status: 'unavailable' });
-    }).catch(() => {
-      if (!disposed) setCrop({ status: 'unavailable' });
-    });
-    return () => { disposed = true; };
-  }, [pdfSource, block, visionEnabled]);
+    void session.prepareCrop(visionEnabled && pdfSource && isValidBBox(block.bbox)
+      ? (signal) => getPdfBlockCropDataUrl(pdfSource, block, {
+        mode: 'ai',
+        format: 'webp',
+        quality: DEFAULT_AI_CROP_QUALITY,
+        blockType: block.type,
+        scaleByBlockType: true,
+        signal,
+      })
+      : undefined);
+  }, [session, pdfSource, block, visionEnabled]);
+
+  const handleStopReparse = () => session.stop();
 
   const handleStartReparse = async () => {
-    if (inFlight.current || preparingImage || !selectedPreset || (!initialText.trim() && !imageDataUrl)) return;
-    inFlight.current = true;
-    setLoading(true);
-    setError('');
-    setReparsedResult('');
-    setResultSource(null);
-    try {
-      const res = await reparseBlockWithAi({
-        text: initialText,
-        blockType: block.type,
-        imageDataUrl,
-        customPrompt: customPrompt.trim() || undefined,
-        preferredPresetId: selectedPresetId,
-      });
-      setReparsedResult(res.reparsedText);
-      setResultSource(imageDataUrl ? 'image' : 'text');
-      // AI 结果同样进入编辑区，允许用户删除多余内容或修正措辞后再保存；
-      // 保持当前标签页，结果预览与「手动编辑」入口同时可见。
-      setDraft(res.reparsedText);
-      setDraftTab('edit');
-    } catch (reason) {
-      const message = reason instanceof Error ? reason.message : String(reason);
-      setError(imageDataUrl
-        ? `${message}\n${l('图片识别失败，未自动重试或追加文本调用。请检查模型视觉能力配置，或选择文本模型后手动开始文本修复。', 'Image recognition failed. No automatic retry or extra text request was sent. Check vision settings or select a text model and start text repair manually.')}`
-        : message);
-    } finally {
-      inFlight.current = false;
-      setLoading(false);
-    }
+    if (!selectedPreset) return;
+    const completed = await session.recognize({
+      presetId: selectedPreset.id, vision: visionEnabled, prompt: customPrompt, blockType: block.type,
+    }, reparseBlockWithAi);
+    if (completed) setDraftTab('edit');
   };
 
   const handleSave = async () => {
-    if (busy || !storageReady || !draft.trim()) return;
-    setSaving(true);
-    setError('');
-    try {
-      await onApply(draft.trim());
-      onClose();
-    } catch (reason) {
-      setError(l('保存编辑失败：', 'Could not save the edit: ') + (reason instanceof Error ? reason.message : String(reason)));
-    } finally {
-      setSaving(false);
-    }
+    if (await session.persist('save', storageReady, onApply)) onClose();
   };
 
   const handleRestore = async () => {
-    if (busy || !storageReady || !onReset) return;
-    setSaving(true);
-    setError('');
-    try {
-      await onReset();
-      onClose();
-    } catch (reason) {
-      setError(l('恢复原始识别失败：', 'Could not restore the original result: ') + (reason instanceof Error ? reason.message : String(reason)));
-    } finally {
-      setSaving(false);
-    }
+    if (await session.persist('restore', storageReady, onReset)) onClose();
   };
 
   const handleDelete = async () => {
@@ -162,18 +139,7 @@ export function BlockReparseModal({
       danger: true,
     });
 
-    if (!confirmed) return;
-
-    setSaving(true);
-    setError('');
-    try {
-      await onDelete();
-      onClose();
-    } catch (reason) {
-      setError(l('删除识别块失败：', 'Could not delete the block: ') + (reason instanceof Error ? reason.message : String(reason)));
-    } finally {
-      setSaving(false);
-    }
+    if (confirmed && await session.persist('delete', storageReady, onDelete)) onClose();
   };
 
   const normalizedPreview = useMemo(() => normalizeMarkdownMath(draft, { skipOcrHeuristics: true }), [draft]);
@@ -188,7 +154,11 @@ export function BlockReparseModal({
           : l('仅文本修复：PDF 切片生成失败。尚未发送模型请求，可修复 PDF 来源后重新打开，或手动开始文本修复。', 'Text repair only: the PDF crop could not be created. No model request has been sent. Fix the PDF source and reopen, or start text repair manually.');
 
   const requestClose = () => {
-    if (!busy) onClose();
+    if (saving) return;
+    if (loading) {
+      handleStopReparse();
+    }
+    onClose();
   };
 
   return (
@@ -199,9 +169,9 @@ export function BlockReparseModal({
       dismissOnBackdrop={false}
       size="lg"
       labelledBy="pq-block-reparse-title"
-      className="flex max-h-[90vh] flex-col bg-white dark:bg-[var(--pq-surface-1)]"
+      className="flex max-h-[90vh] flex-col bg-[var(--pq-surface-1)]"
     >
-      <div className="flex items-center justify-between border-b border-[var(--pq-border)] px-5 py-4 dark:border-white/10">
+      <div className="flex items-center justify-between border-b border-[var(--pq-border)] px-5 py-4">
         <div>
           <h3 id="pq-block-reparse-title" className="flex items-center gap-2 text-sm font-semibold text-[var(--pq-text)] dark:text-[var(--pq-text)]">
             <Pencil className="h-4 w-4" />
@@ -214,10 +184,10 @@ export function BlockReparseModal({
           </h3>
           <p className="text-xs text-[var(--pq-text-faint)]">{l(`第 ${block.pageIndex + 1} 页 · 块 ${block.blockIndex + 1}`, `Page ${block.pageIndex + 1} · Block ${block.blockIndex + 1}`)}</p>
         </div>
-        <button type="button" onClick={onClose} disabled={busy} aria-label={l('关闭', 'Close')} className="rounded-lg p-1 text-[var(--pq-text-faint)] disabled:opacity-40"><X className="h-4 w-4" /></button>
+        <button type="button" onClick={requestClose} disabled={saving} aria-label={l('关闭', 'Close')} className="rounded-lg p-1 text-[var(--pq-text-faint)] disabled:opacity-40"><X className="h-4 w-4" /></button>
       </div>
 
-      <div className="flex items-center gap-1 border-b border-[var(--pq-border)] px-5 py-2 text-xs dark:border-white/10">
+      <div className="flex items-center gap-1 border-b border-[var(--pq-border)] px-5 py-2 text-xs">
         <button
           type="button"
           onClick={() => setTab('manual')}
@@ -257,15 +227,15 @@ export function BlockReparseModal({
             {draftTab === 'edit' ? (
               <textarea
                 value={draft}
-                onChange={(event) => setDraft(event.target.value)}
+                onChange={(event) => session.edit(event.target.value)}
                 disabled={busy}
                 spellCheck={false}
                 rows={16}
                 aria-label={l('识别结果 Markdown', 'Recognized Markdown')}
-                className="min-h-[18rem] w-full resize-y rounded-xl border border-[var(--pq-border)] bg-white px-3 py-2 font-mono text-[12px] leading-5 text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60 dark:border-white/10 dark:bg-[var(--pq-surface-2)]"
+                className="min-h-[18rem] w-full resize-y rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 font-mono text-[12px] leading-5 text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60 dark:bg-[var(--pq-surface-2)]"
               />
             ) : (
-              <div className="max-h-[26rem] min-h-[18rem] overflow-auto rounded-xl border border-[var(--pq-border)] p-3 dark:border-white/10">
+              <div className="max-h-[26rem] min-h-[18rem] overflow-auto rounded-xl border border-[var(--pq-border)] p-3">
                 <div className="prose prose-slate max-w-none text-xs dark:prose-invert [&_table]:w-full [&_th]:border [&_th]:p-1.5 [&_td]:border [&_td]:p-1.5">
                   <ReactMarkdown
                     remarkPlugins={[
@@ -293,7 +263,7 @@ export function BlockReparseModal({
           <>
             <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
               <span className="flex items-center gap-1.5"><Bot className="h-3.5 w-3.5" />{l('选择 AI 大模型', 'Select AI Model')}</span>
-              <select value={selectedPresetId} disabled={busy} onChange={(event) => setSelectedPresetId(event.target.value)} className="w-full rounded-xl border border-[var(--pq-border)] bg-white px-3 py-2 dark:border-white/10 dark:bg-[var(--pq-surface-2)]">
+              <select value={selectedPresetId} disabled={busy} onChange={(event) => setSelectedPresetId(event.target.value)} className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 dark:bg-[var(--pq-surface-2)]">
                 {!availablePresets.length && <option value="">{l('请先在设置中配置 AI 模型', 'Configure an AI model in settings')}</option>}
                 {availablePresets.map((preset) => <option key={preset.id} value={preset.id}>{preset.label || preset.model} · {preset.supportsVision ? l('视觉', 'Vision') : l('文本', 'Text')}</option>)}
               </select>
@@ -302,9 +272,9 @@ export function BlockReparseModal({
             {imageDataUrl && <img src={imageDataUrl} alt={l('将发送给模型的原 PDF 区块切片', 'Original PDF crop to send to the model')} className="max-h-52 w-full rounded-lg border border-[var(--pq-border)] bg-white object-contain" />}
             <label className="block space-y-1.5 text-xs text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
               <span>{l('补充要求（可选）', 'Additional instructions (optional)')}</span>
-              <input value={customPrompt} disabled={busy} onChange={(event) => setCustomPrompt(event.target.value)} placeholder={l('例如：删除页眉页脚，保留公式编号与单位', 'e.g. Remove running headers, keep equation numbers and units')} className="w-full rounded-xl border border-[var(--pq-border)] bg-white px-3 py-2 dark:border-white/10 dark:bg-[var(--pq-surface-2)]" />
+              <input value={customPrompt} disabled={busy} onChange={(event) => setCustomPrompt(event.target.value)} placeholder={l('例如：删除页眉页脚，保留公式编号与单位', 'e.g. Remove running headers, keep equation numbers and units')} className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 dark:bg-[var(--pq-surface-2)]" />
             </label>
-            <details className="rounded-xl border border-[var(--pq-border)] p-2.5 text-xs dark:border-white/10">
+            <details className="rounded-xl border border-[var(--pq-border)] p-2.5 text-xs">
               <summary className="cursor-pointer text-[var(--pq-text-muted)]">{l('参考 OCR 文本', 'Reference OCR text')} ({initialText.length})</summary>
               <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap text-[11px] text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">{initialText || l('无参考文字，将依据图片识别。', 'No reference text; recognition will use the image.')}</pre>
             </details>
@@ -317,6 +287,23 @@ export function BlockReparseModal({
                     <button type="button" onClick={() => setViewTab('source')} className={viewTab === 'source' ? 'font-bold' : ''}>{l('Markdown 原文', 'Markdown source')}</button>
                   </div>
                 </div>
+                <details className="text-xs text-[var(--pq-text-muted)]">
+                  <summary className="cursor-pointer">{l('对比修改前后', 'Compare changes')}</summary>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <div>
+                      <strong>{l('修改前', 'Before')}</strong>
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap">
+                        {preview.diff.prefix}<del className="text-[var(--pq-danger)]">{preview.diff.removed}</del>{preview.diff.suffix}
+                      </pre>
+                    </div>
+                    <div>
+                      <strong>{l('修改后', 'After')}</strong>
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap">
+                        {preview.diff.prefix}<ins className="text-[var(--pq-success)]">{preview.diff.added}</ins>{preview.diff.suffix}
+                      </pre>
+                    </div>
+                  </div>
+                </details>
                 <div className="max-h-60 overflow-auto rounded-xl border border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] p-3 ">
                   {viewTab === 'preview' ? <div className="prose prose-slate max-w-none text-xs dark:prose-invert [&_table]:w-full [&_th]:border [&_th]:p-1.5 [&_td]:border [&_td]:p-1.5">
                     <ReactMarkdown
@@ -336,17 +323,29 @@ export function BlockReparseModal({
                 <p className="text-[11px] text-[var(--pq-text-faint)]">{l('结果已填入编辑区，可继续手动调整后保存。', 'The result is in the editor; adjust it manually before saving.')}</p>
               </div>
             )}
-            <button type="button" disabled={busy || preparingImage || !selectedPreset || (!initialText.trim() && !imageDataUrl)} onClick={handleStartReparse} className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-3 py-2 text-xs font-medium text-[var(--pq-accent)] disabled:opacity-40 ">
-              {loading ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-              {loading ? l('大模型正在处理…', 'Processing…') : imageDataUrl ? l('开始重新识别', 'Start re-parse') : l('开始文本修复', 'Start text repair')}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" disabled={busy || preparingImage || !selectedPreset || (!initialText.trim() && !imageDataUrl)} onClick={handleStartReparse} className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-3 py-2 text-xs font-medium text-[var(--pq-accent)] disabled:opacity-40 ">
+                {loading ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                {loading ? l('大模型正在处理…', 'Processing…') : imageDataUrl ? l('开始重新识别', 'Start re-parse') : l('开始文本修复', 'Start text repair')}
+              </button>
+              {loading ? (
+                <button
+                  type="button"
+                  onClick={handleStopReparse}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_35%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs font-medium text-[var(--pq-danger)]"
+                >
+                  <Square className="h-3 w-3" />
+                  {l('停止识别', 'Stop recognition')}
+                </button>
+              ) : null}
+            </div>
           </>
         )}
 
         {(error || storageError) && <div role="alert" className="flex gap-2 whitespace-pre-wrap rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] p-3 text-xs text-[var(--pq-danger)] "><AlertCircle className="h-4 w-4 shrink-0" /><span>{error || storageError}</span></div>}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--pq-border)] px-5 py-3.5 text-xs dark:border-white/10">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--pq-border)] px-5 py-3.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           {hasCustomOverride && onReset && (
             <button type="button" disabled={busy || !storageReady} onClick={handleRestore} className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 disabled:opacity-40">
@@ -360,7 +359,7 @@ export function BlockReparseModal({
           )}
         </div>
         <div className="flex items-center gap-2">
-          <button type="button" onClick={onClose} disabled={busy} className="px-3 py-1.5 disabled:opacity-40">{l('取消', 'Cancel')}</button>
+          <button type="button" onClick={requestClose} disabled={saving} className="px-3 py-1.5 disabled:opacity-40">{l('取消', 'Cancel')}</button>
           <button type="button" disabled={busy || !storageReady || !draft.trim() || !dirty} onClick={handleSave} className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--pq-accent-button-bg)] px-3 py-1.5 text-[var(--pq-accent-button-text)] disabled:opacity-40">
             {saving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
             {saving ? l('保存中…', 'Saving…') : l('保存并应用', 'Save and apply')}

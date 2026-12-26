@@ -16,7 +16,11 @@ const {
   mergeRankedRows,
   searchVectorChunks,
 } = require('../../shared/ragSearch.cjs');
-const { hasVectorTable } = require('./schema.cjs');
+const {
+  getVectorTableSchemaInfo,
+  hasVectorTable,
+  quantizeFloat32ToInt8,
+} = require('./schema.cjs');
 const {
   decodeEmbeddingValue,
   getStatus,
@@ -57,6 +61,7 @@ const geometryCacheStats = {
   misses: 0,
   edgeHits: 0,
   edgeMisses: 0,
+  blobDecodes: 0,
 };
 
 function getDocumentGeometryCacheStats() {
@@ -67,6 +72,7 @@ function getDocumentGeometryCacheStats() {
     edgeHits: geometryCacheStats.edgeHits,
     edgeMisses: geometryCacheStats.edgeMisses,
     edgeCacheSize: mutualKnnEdgeCache.size,
+    blobDecodes: geometryCacheStats.blobDecodes,
   };
 }
 
@@ -77,6 +83,7 @@ function resetDocumentGeometryCache() {
   geometryCacheStats.misses = 0;
   geometryCacheStats.edgeHits = 0;
   geometryCacheStats.edgeMisses = 0;
+  geometryCacheStats.blobDecodes = 0;
 }
 
 function resolveDbCacheId(db) {
@@ -198,12 +205,10 @@ function shouldPreferDocumentEntry(candidate, existing) {
 }
 
 /**
- * 读取同一 embedding 模型、同一维度的文档向量。
- *
- * 旧缓存可能同时存在多个模型；选“文档数最多”的一组，避免把不同模型的
- * 平均向量混在一起做几何。没有模型键的旧数据按 unknown 处理。
+ * KG-07: Read only lightweight vector metadata (no 4096-d BLOBs) so
+ * buildDocumentGeometry can check documentGeometryCache BEFORE decoding BLOBs.
  */
-function readDocumentVectors(db, request = {}) {
+function readDocumentVectorMetadata(db, request = {}) {
   const allowedDocumentKeys = Array.isArray(request.documentKeys)
     ? new Set(request.documentKeys.map((key) => cleanString(key)).filter(Boolean))
     : null;
@@ -230,7 +235,6 @@ function readDocumentVectors(db, request = {}) {
       document_key AS documentKey,
       dimension,
       embedding_model_key AS embeddingModelKey,
-      embedding,
       source_types_json AS sourceTypesJson,
       updated_at AS updatedAt
     FROM rag_document_vectors
@@ -247,19 +251,22 @@ function readDocumentVectors(db, request = {}) {
     if (!documentKey || !Number.isFinite(dimension) || dimension <= 0) continue;
     if (allowedDocumentKeys && !allowedDocumentKeys.has(documentKey)) continue;
 
-    const vector = decodeEmbeddingValue(row.embedding, dimension);
-    if (!vector) continue;
-
     const groupKey = `${modelKey}\u0000${dimension}`;
     let group = groups.get(groupKey);
     if (!group) {
-      group = { modelKey, dimension, documents: [], byCanonical: new Map(), maxUpdatedAt: 0 };
+      group = {
+        modelKey,
+        rawModelKey: cleanString(row.embeddingModelKey),
+        dimension,
+        documents: [],
+        byCanonical: new Map(),
+        maxUpdatedAt: 0,
+      };
       groups.set(groupKey, group);
     }
 
     const entry = {
       documentKey,
-      vector,
       sourceTypes: parseSourceTypesJson(row.sourceTypesJson),
       updatedAt: Number(row.updatedAt) || 0,
     };
@@ -294,16 +301,80 @@ function readDocumentVectors(db, request = {}) {
   }
 
   if (!selected) {
-    return { documents: [], modelKey: requestedModelKey || null, dimension: 0, maxUpdatedAt: 0 };
+    return {
+      documents: [],
+      modelKey: requestedModelKey || null,
+      rawModelKey: requestedModelKey || '',
+      dimension: 0,
+      maxUpdatedAt: 0,
+    };
   }
 
   selected.documents.sort((left, right) => left.documentKey.localeCompare(right.documentKey));
   return {
     documents: selected.documents,
     modelKey: selected.modelKey,
+    rawModelKey: selected.rawModelKey,
     dimension: selected.dimension,
     maxUpdatedAt: selected.maxUpdatedAt,
   };
+}
+
+function hydrateDocumentVectorsFromMetadata(db, metadata) {
+  if (!metadata || metadata.documents.length === 0) {
+    return { ...metadata, documents: [] };
+  }
+  const keys = metadata.documents.map((doc) => doc.documentKey);
+  const metaByKey = new Map(metadata.documents.map((doc) => [doc.documentKey, doc]));
+  // Keep JSON document_key array as parameter #1 so lightweight mock DBs that inspect params[0]
+  // stay compatible alongside real SQLite queries.
+  const rows = db.prepare(`
+    SELECT
+      document_key AS documentKey,
+      dimension,
+      embedding_model_key AS embeddingModelKey,
+      embedding
+    FROM rag_document_vectors
+    WHERE document_key IN (SELECT value FROM json_each(?))
+      AND dimension = ?
+      AND COALESCE(NULLIF(TRIM(embedding_model_key), ''), 'unknown') = ?
+  `).all(JSON.stringify(keys), metadata.dimension, metadata.modelKey);
+
+  const decodedByKey = new Map();
+  for (const row of rows) {
+    const documentKey = cleanString(row.documentKey);
+    if (!documentKey || !metaByKey.has(documentKey)) continue;
+    if (row.dimension !== undefined && Number(row.dimension) !== metadata.dimension) continue;
+    if (row.embeddingModelKey !== undefined) {
+      const rowModelKey = cleanString(row.embeddingModelKey) || 'unknown';
+      if (rowModelKey !== metadata.modelKey) continue;
+    }
+    const vector = decodeEmbeddingValue(row.embedding, metadata.dimension);
+    geometryCacheStats.blobDecodes += 1;
+    if (vector) decodedByKey.set(documentKey, vector);
+  }
+
+  const documents = [];
+  for (const meta of metadata.documents) {
+    const vector = decodedByKey.get(meta.documentKey);
+    if (!vector) continue;
+    documents.push({ ...meta, vector });
+  }
+  return {
+    ...metadata,
+    documents,
+  };
+}
+
+/**
+ * 读取同一 embedding 模型、同一维度的文档向量。
+ *
+ * 旧缓存可能同时存在多个模型；选“文档数最多”的一组，避免把不同模型的
+ * 平均向量混在一起做几何。没有模型键的旧数据按 unknown 处理。
+ */
+function readDocumentVectors(db, request = {}) {
+  const metadata = readDocumentVectorMetadata(db, request);
+  return hydrateDocumentVectorsFromMetadata(db, metadata);
 }
 
 /**
@@ -445,12 +516,13 @@ function topPrincipalComponentsMatrixFree(centered, dimension, count) {
 
 /**
  * 文档几何：单位化 → 去均值（N>=3）→ 自适应 ABTT 去主成分 → 再单位化（含 1e-9 epsilon 保护）。
+ * KG-07：先查轻量元数据指纹命中缓存，未命中再读取并解码 4096 维 BLOB。
  */
 function buildDocumentGeometry(db, request = {}) {
-  const source = readDocumentVectors(db, request);
-  if (source.documents.length === 0) {
+  const metadata = readDocumentVectorMetadata(db, request);
+  if (metadata.documents.length === 0) {
     return {
-      ...source,
+      ...metadata,
       geometryVersion: DOCUMENT_GEOMETRY_VERSION,
       documents: [],
     };
@@ -459,19 +531,19 @@ function buildDocumentGeometry(db, request = {}) {
   const explicitMaxCandidates = Number.isFinite(Number(request.maxCandidates))
     ? Math.min(MAX_SIMILARITY_CANDIDATES, Math.max(2, Math.trunc(Number(request.maxCandidates))))
     : null;
-  if (explicitMaxCandidates !== null && source.documents.length > explicitMaxCandidates) {
-    source.documents = source.documents.slice(0, explicitMaxCandidates);
+  if (explicitMaxCandidates !== null && metadata.documents.length > explicitMaxCandidates) {
+    metadata.documents = metadata.documents.slice(0, explicitMaxCandidates);
   }
 
-  const effectiveComponents = resolveAdaptiveGeometryComponents(source.documents.length, request.components);
-  const docFingerprint = computeDocumentSetFingerprint(source.documents);
+  const effectiveComponents = resolveAdaptiveGeometryComponents(metadata.documents.length, request.components);
+  const docFingerprint = computeDocumentSetFingerprint(metadata.documents);
   const dbId = resolveDbCacheId(db);
   const cacheKey = [
     dbId,
-    source.modelKey,
-    source.dimension,
-    source.documents.length,
-    source.maxUpdatedAt,
+    metadata.modelKey,
+    metadata.dimension,
+    metadata.documents.length,
+    metadata.maxUpdatedAt,
     docFingerprint,
     effectiveComponents,
   ].join('\u0000');
@@ -482,6 +554,15 @@ function buildDocumentGeometry(db, request = {}) {
     return cached;
   }
   geometryCacheStats.misses += 1;
+
+  const source = hydrateDocumentVectorsFromMetadata(db, metadata);
+  if (source.documents.length === 0) {
+    return {
+      ...source,
+      geometryVersion: DOCUMENT_GEOMETRY_VERSION,
+      documents: [],
+    };
+  }
 
   const normalized = source.documents.map((document) => normalizeVector(document.vector));
   const validCount = normalized.reduce((sum, vector) => sum + (vector ? 1 : 0), 0);
@@ -1180,23 +1261,22 @@ function retrieveKeywordChunks(db, request, ftsAvailable) {
   }, ftsAvailable);
   const ftsKeys = new Set(fts.ftsRows.map(ragResultKey));
   const exactKeys = new Set(fts.exactRows.map(ragResultKey));
-  const metadata = db.prepare(`SELECT chunk_index AS chunkIndex, section_path AS sectionPath
-    FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?`);
+  // RAG-09: `searchFtsChunks` and `searchExactSignalChunks` now project chunk_index
+  // and section_path in a single query, eliminating per-row N+1 metadata lookups.
   const candidates = fts.rows
     .filter((row) => row.sourceType !== 'note' && !excludedDocumentKeys.has(row.documentKey))
-    .map((row) => {
-      const details = metadata.get(row.documentKey, row.sourceType, row.chunkId);
-      return {
-        ...row,
-        chunkIndex: details?.chunkIndex,
-        sectionPath: parseStoredSectionPath(details?.sectionPath),
-        channels: [
-          ...(ftsKeys.has(ragResultKey(row)) ? ['fts'] : []),
-          ...(exactKeys.has(ragResultKey(row)) || row.exactMatched ? ['exact'] : []),
-        ],
-        termCoverage: computeQueryTermCoverage(row.text, queryText),
-      };
-    });
+    .map((row) => ({
+      ...row,
+      chunkIndex: row.chunkIndex,
+      sectionPath: Array.isArray(row.sectionPath)
+        ? row.sectionPath
+        : parseStoredSectionPath(row.sectionPath),
+      channels: [
+        ...(ftsKeys.has(ragResultKey(row)) ? ['fts'] : []),
+        ...(exactKeys.has(ragResultKey(row)) || row.exactMatched ? ['exact'] : []),
+      ],
+      termCoverage: computeQueryTermCoverage(row.text, queryText),
+    }));
   /** @type {Array<Record<string, any>>} */
   const results = applyPerPaperDiversityQuota(dedupeCrossSourceByPage(candidates), topK);
   if (request?.includeNeighborSnippets === true) {
@@ -1308,12 +1388,24 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
   const vectorKeys = new Set(vectorRows.map(ragResultKey));
   const ftsOnlyKeys = new Set((fts.ftsRows ?? []).map(ragResultKey));
   const exactKeys = new Set((fts.exactRows ?? []).map(ragResultKey));
-  const rawResults = fts.rows.length === 0
-    ? vectorRows.slice(0, topK).map((row) => {
+  const attachChannels = (row) => {
+    const key = ragResultKey(row);
+    const channels = [];
+    if (vectorKeys.has(key)) channels.push('vector');
+    if (ftsOnlyKeys.has(key)) channels.push('fts');
+    if (exactKeys.has(key) || row.exactMatched) channels.push('exact');
+    return channels.length > 0 ? { ...row, channels } : row;
+  };
+  const mergedCandidates = (fts.rows.length === 0
+    ? vectorRows.map((row) => {
       const termCoverage = queryText ? computeQueryTermCoverage(row.text, queryText) : null;
-      return termCoverage !== null ? { ...row, termCoverage } : row;
+      return attachChannels(termCoverage !== null ? { ...row, termCoverage } : row);
     })
-    : rrfFuse(vectorRows, fts.rows, { queryText }).slice(0, topK);
+    : rrfFuse(vectorRows, fts.rows, { queryText }).map(attachChannels));
+
+  // RAG-02: Deduplicate same-page cross-source twins BEFORE truncating to topK
+  // so legacy pdf-text chunks never crowd out distinct pages or papers.
+  const rawResults = dedupeCrossSourceByPage(mergedCandidates, topK);
 
   const snippets = request?.includeNeighborSnippets === true && rawResults.length > 0
     ? assembleNeighborSnippets(db, rawResults)
@@ -1321,14 +1413,9 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
 
   const results = rawResults.map((row) => {
     const key = ragResultKey(row);
-    const channels = [];
-    if (vectorKeys.has(key)) channels.push('vector');
-    if (ftsOnlyKeys.has(key)) channels.push('fts');
-    if (exactKeys.has(key) || row.exactMatched) channels.push('exact');
     const snippet = snippets ? snippets.get(key) : undefined;
     return {
       ...row,
-      ...(channels.length > 0 ? { channels } : {}),
       ...(snippet && snippet !== row.text ? { snippet } : {}),
     };
   });
@@ -1550,7 +1637,98 @@ function listDocumentSimilarities(db, request = {}) {
   return listMutualKnnEdges(geometry, { ...request, maxCandidates: candidateLimit });
 }
 
+function retrieveNoteVectorsInt8(db, { queryEmbedding, modelKey, documents, limit = 100 }) {
+  const dimension = queryEmbedding.length;
+  const table = `rag_vec_${dimension}`;
+  const safeLimit = Math.max(1, Math.min(500, Math.round(Number(limit)) || 100));
+  const expectedByDocKey = new Map();
+  for (const document of documents) {
+    if (!document || !document.id) continue;
+    expectedByDocKey.set(`note:${document.id}`, {
+      id: document.id,
+      signature: document.signature,
+    });
+  }
+  if (expectedByDocKey.size === 0) return [];
+
+  const indexRows = db.prepare(`
+    SELECT document_key AS documentKey, source_signature AS sourceSignature
+    FROM rag_indexes
+    WHERE source_type = 'note'
+      AND status = 'ready'
+      AND embedding_model_key = ?
+      AND embedding_dimension = ?
+      AND document_key IN (SELECT value FROM json_each(?))
+  `).all(modelKey, dimension, JSON.stringify([...expectedByDocKey.keys()]));
+
+  const readyDocKeys = [];
+  for (const row of indexRows) {
+    const expected = expectedByDocKey.get(row.documentKey);
+    if (expected && row.sourceSignature === expected.signature) {
+      readyDocKeys.push(row.documentKey);
+    }
+  }
+  if (readyDocKeys.length === 0) return [];
+
+  const knnLimit = Math.min(512, Math.max(safeLimit * 4, 64));
+  const queryInt8 = quantizeFloat32ToInt8(toFloat32Array(queryEmbedding));
+  const vecRows = db.prepare(`
+    SELECT v.rowid AS rowId, v.document_key AS documentKey, v.distance
+    FROM ${table} v
+    WHERE v.embedding MATCH vec_int8(?)
+      AND k = ?
+      AND v.source_type = 'note'
+      AND v.document_key IN (SELECT value FROM json_each(?))
+    ORDER BY v.distance
+  `).all(queryInt8, knnLimit, JSON.stringify(readyDocKeys));
+
+  if (vecRows.length === 0) return [];
+
+  const bestByDocKey = new Map();
+  for (const row of vecRows) {
+    const docKey = row.documentKey;
+    const distance = Number(row.distance);
+    const existing = bestByDocKey.get(docKey);
+    if (!existing || distance < existing.score) {
+      bestByDocKey.set(docKey, { rowId: Number(row.rowId), documentKey: docKey, score: distance });
+    }
+  }
+
+  const bestEntries = [...bestByDocKey.values()]
+    .map((entry) => ({ ...entry, id: expectedByDocKey.get(entry.documentKey)?.id ?? '' }))
+    .filter((entry) => entry.id)
+    .sort((left, right) => left.score - right.score || left.id.localeCompare(right.id))
+    .slice(0, safeLimit);
+
+  if (bestEntries.length === 0) return [];
+
+  const chunkRows = db.prepare(`
+    SELECT id AS rowId, chunk_id AS chunkId
+    FROM rag_chunks
+    WHERE id IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(bestEntries.map((entry) => entry.rowId)));
+  const chunkIdByRowId = new Map(chunkRows.map((row) => [Number(row.rowId), row.chunkId]));
+
+  return bestEntries
+    .filter((entry) => chunkIdByRowId.has(entry.rowId))
+    .map((entry) => ({
+      id: entry.id,
+      score: entry.score,
+      chunkId: chunkIdByRowId.get(entry.rowId),
+    }));
+}
+
 function retrieveNoteVectors(db, request) {
+  const dimension = Array.isArray(request?.queryEmbedding) || ArrayBuffer.isView(request?.queryEmbedding)
+    ? request.queryEmbedding.length
+    : 0;
+  if (Number.isSafeInteger(dimension) && dimension >= 1 && dimension <= 32768) {
+    const info = getVectorTableSchemaInfo(db, dimension);
+    if (info.exists && info.quantization === 'int8') {
+      if (!Array.isArray(request?.documents) || request.documents.length === 0) return [];
+      return retrieveNoteVectorsInt8(db, request);
+    }
+  }
   return require('../noteVectors.cjs').retrieveNoteVectors(db, request);
 }
 

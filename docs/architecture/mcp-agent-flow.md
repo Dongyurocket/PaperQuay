@@ -1,8 +1,8 @@
 # MCP、Skills 与外部 Agent 调用流程
 
-> 核对基线：`0.6.23`，2026-12-22。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
+> 核对基线：`0.8.0`，2026-12-26。对象是 PaperQuay 随安装包发布的 `paperquay-knowledge-mcp` 服务、仓库 `skills/` 下的五个作业规范（含科研路由器与参考包），以及 Antigravity / Claude Code / Codex / Cursor / Proma / Pi 等外部 Agent 的接入方式。
 >
-> 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（46 工具注册、严格校验、Resources/Prompts 与 JSON-RPC 分发）→ `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`（各领域只读与写入实现）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
+> 主要入口：`bin/paperquay-mcp.cjs`（stdio 传输、写串行调度与优雅停机）→ `electron/mcp/mcpTools.cjs`（48 工具注册、严格校验、Resources/Prompts 与 JSON-RPC 分发）→ `electron/mcp/knowledgeMcpService.cjs` + `electron/mcp/domains/*.cjs`（各领域只读与写入实现）。客户端配置由 `electron/backend/mcpClientConfig.cjs` 生成，设置页在 `src/app/settings/McpSettingsSection.tsx`。
 
 ## 图 2：MCP 服务、Skills 与外部 Agent
 
@@ -23,7 +23,7 @@ flowchart TD
   A2 --> B1["服务入口<br/>Node ≥ 22.13 检查<br/>process.title = paperquay-mcp<br/>解析 --data-dir"]
   B1 --> B2["stdio 逐行 JSON-RPC（支持 Batch 数组）<br/>initialize / ping / tools/* / resources/* / prompts/*"]
   B2 --> B3["initialize 协商 2025-06-18 / 2025-03-26 / 2024-11-05<br/>2025-03-26+ 附 structuredContent<br/>serverInfo paperquay-knowledge-mcp"]
-  B2 --> B4["tools/list：46 工具（28 只读 + 18 写入，含 annotations）<br/>resources/list + templates（4 项）· prompts/list（7 项）"]
+  B2 --> B4["tools/list：48 工具（29 只读 + 19 写入，含 annotations）<br/>resources/list + templates（4 项）· prompts/list（7 项）"]
   B2 --> B5["tools/call<br/>validateToolArguments 严格校验 + 补默认值<br/>只读并发 · 写工具进程内 writeChain 串行"]
   A1 --> SK{"按任务选择 Skill"}
   SK --> K1["paperquay-knowledge-search<br/>21 只读工具 + 4 Resources"]
@@ -36,8 +36,8 @@ flowchart TD
   K3 --> B5
   K4 --> B5
   K5 --> B5
-  B5 --> R1["只读工具（28 个）<br/>每次调用打开只读 SQLite"]
-  B5 --> W1["写入工具（18 个）<br/>进程级可写 libraryStore / 独立 noteStore / 图谱边存储"]
+  B5 --> R1["只读工具（29 个）<br/>每次调用打开只读 SQLite"]
+  B5 --> W1["写入工具（19 个）<br/>进程级可写 libraryStore / 独立 noteStore / 图谱边存储"]
   R1 --> R2["search_knowledge_base<br/>paperId / paperIds（≤30）<br/>FTS5 + exact + 向量 KNN + RRF · 空结果再 LIKE"]
   R1 --> R3["search_notes<br/>BM25 + exact/LIKE + 单次批量笔记向量 KNN RRF"]
   R1 --> R4["papers / briefs / outline / graph / annotations<br/>read_paper_content（页或 blockId/chunkId 邻域）<br/>list_paper_figures_and_tables / read_paper_figure<br/>list_qa_sessions / get_qa_session / list_categories"]
@@ -106,14 +106,14 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | 并发与优雅停机 | `createMessageDispatcher` 追踪所有在途请求：只读请求并发执行，写入请求（`readOnlyHint === false`）进入进程级 `writeChain` 串行执行避免互相踩踏。stdin 关闭（30s 超时）或 `SIGINT`/`SIGTERM`（5s 超时，二次信号强退）时先排空在途请求与后台笔记向量队列（`service.drainBackgroundWork`，5s），关闭 `libraryStore` 并 flush stdout 后退出。 | `bin/paperquay-mcp.cjs` (`createMessageDispatcher` / `shutdown`)；`electron/mcp/knowledgeMcpService.cjs` (`drainBackgroundWork` / `close`) |
 | 协议方法 | 实现 `initialize`、`ping`、`tools/list`、`tools/call`、`resources/list`、`resources/templates/list`、`resources/read`、`prompts/list`、`prompts/get`；通知处理 `notifications/initialized`。 | `electron/mcp/mcpTools.cjs` (`handleSingleMessage`) |
 | `initialize` | 支持 `2025-06-18`、`2025-03-26`、`2024-11-05` 协商（其余回退 `2024-11-05`）；返回 `capabilities.tools.listChanged = false`、`capabilities.resources = { subscribe: false, listChanged: false }`、`capabilities.prompts.listChanged = false`；`serverInfo.name = 'paperquay-knowledge-mcp'`，版本取 `package.json`。 | `electron/mcp/mcpTools.cjs` (`resolveProtocolVersion` / `handleSingleMessage`) |
-| `tools/list` | 返回完整 46 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；不含 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` (`TOOLS`) |
-| `tools/call` 严格校验 | 调用前先经 `validateToolArguments` 校验全部 46 个工具：拒绝非对象参数、未声明参数、缺失必填项，以及类型、`enum`、`minimum`/`maximum`、数组元素校验错误。失败抛 `INVALID_ARGUMENTS`，`details` 含 `unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离，每键最多 3 条拼写建议）与 `issues`。校验通过后再由 `applySchemaDefaults` 补顶层默认值并派发 handler。 | `electron/mcp/mcpTools.cjs` (`validateToolArguments` / `applySchemaDefaults` / `handleToolCall`) |
+| `tools/list` | 返回完整 48 个工具描述，包含 `name` / `description` / `inputSchema` 与标准 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）；不含 `outputSchema` 和分页。 | `electron/mcp/mcpTools.cjs` (`TOOLS`) |
+| `tools/call` 严格校验 | 调用前先经 `validateToolArguments` 校验全部 48 个工具：拒绝非对象参数、未声明参数、缺失必填项，以及类型、`enum`、`minimum`/`maximum`、数组元素校验错误。失败抛 `INVALID_ARGUMENTS`，`details` 含 `unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离，每键最多 3 条拼写建议）与 `issues`。校验通过后再由 `applySchemaDefaults` 补顶层默认值并派发 handler。 | `electron/mcp/mcpTools.cjs` (`validateToolArguments` / `applySchemaDefaults` / `handleToolCall`) |
 | 成功结果 | `content: [{ type: 'text', text: JSON.stringify(data, null, 2) }]`，`isError: false`；`read_paper_figure` 在 8 MiB 内额外附加 `image` content block。协商到 `2025-03-26` 或 `2025-06-18` 且返回值为普通对象时，额外返回 `structuredContent`（`read_paper_figure` 为不含 `base64`/`mimeType` 的元数据对象）。 | `electron/mcp/mcpTools.cjs` (`supportsStructuredContent` / `handleSingleMessage`) |
 | 错误结果与信封 | `isError: true`，由 `createErrorEnvelope` 生成 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`：`NOTE_CONFLICT` / `PAPER_CONFLICT` / `BACKUP_RESTORE_PENDING` / `APP_RUNNING_WRITE_BLOCKED` 标为 `retryable: true`。文本为 `Error executing <tool>: [CODE: ]<message>[\n<details>]\n<信封 JSON>`；协商到 `2025-03-26` / `2025-06-18` 时同时作为 `structuredContent` 返回。 | `electron/mcp/mcpTools.cjs` (`createErrorEnvelope` / `errorCodeFor` / `errorRetryable` / `errorRecoveryHint`) |
 
 ## 3. 工具、Resources 与 Prompts 目录
 
-### 3.1 只读工具（28 个）
+### 3.1 只读工具（29 个）
 
 | 工具 | 数据 / 能力 | 关键默认值与上限 | 覆盖 Skill |
 | :--- | :--- | :--- | :--- |
@@ -129,6 +129,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `get_paper_graph_neighbors` | 单篇知识图谱邻域：本地互引、ABTT mutual-kNN 语义近邻与桥接、自定义关系、共同作者、关联笔记 | `paperId` 必填；`semanticNeighbors` 默认 8、`minCenteredCosine` 默认 0.15、`bridge` 默认 true、`limit` 默认 20 | knowledge-search、research-workflow |
 | `get_library_graph_summary` | 全局知识图谱分析：引文枢纽、作者变体（常见姓氏守卫）、标签共现、机构与跨校合著、孤立节点与可选社区 | `topN` 默认 15（1–50）；`includeCommunities` 默认 false | research-workflow |
 | `list_graph_relations` | 列出自定义图谱关系边，支持按节点或标签筛选分页 | `limit` 默认 50（1–200） | research-workflow |
+| `list_author_aliases` | 列出已存作者别名规则与疑似作者变体簇（含东亚连写/连字符变体、论文数、机构、ORCID） | `includeVariantCandidates` 默认 true；`limit` 默认 30（1–100） | knowledge-search、library-manage、research-workflow |
 | `list_categories` | 文库分类树、父级、排序、文献数与 `updatedAt`（通过 `openReadOnlyDb` 只读连接查询） | 无参数 | knowledge-search、library-manage、zotero-sync、research-workflow |
 | `search_knowledge_base` | RAG 证据：支持单篇 `paperId` 或多篇 `paperIds`（1–30 互斥）、`maxChunksPerPaper`、页码、块 ID、片段、分数、通道与 `locatorState` | `limit` 默认 8，最大 30；`mode` = `auto`/`hybrid`/`keyword` | knowledge-search、research-workflow |
 | `read_paper_content` | 文献正文分块：支持按页/页范围（≤ 20 页）或 `blockId`/`chunkId` + `around`（0–10）邻域读取，带 `maxChars` 字符预算与 `locatorState` | `sourceType` 默认 `auto`；`limit` 默认 20（最大 100）；`around` 默认 2；`maxChars` 默认 24000（500–80000） | knowledge-search、research-workflow |
@@ -146,7 +147,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `zotero_search_items` | 本地 Zotero 条目检索 | `limit` 默认 50，最大 200 | zotero-sync |
 | `zotero_preview_sync` | 同步预检：`ready` / `alreadyExists` / `missingPdf` | `itemKeys` 或 `collectionKey` | zotero-sync |
 
-### 3.2 写入工具（18 个）
+### 3.2 写入工具（19 个）
 
 | 工具 | 数据 / 能力 | 关键默认值与版本要求 | 覆盖 Skill |
 | :--- | :--- | :--- | :--- |
@@ -158,6 +159,7 @@ AppImage 特例：`mcp_get_client_config` 会把 `resources/paperquay-mcp` 复�
 | `update_paper` | 白名单元数据更新（含 `tier`、`ragEnabled` 与增量 `addTags`/`removeTags`） | `expectedUpdatedAt`；未知字段由边界校验与领域层双重拒绝；冲突返回 `PAPER_CONFLICT` | library-manage、research-workflow |
 | `batch_update_papers` | 批量原子增量更新 1–200 篇文献元数据与标签 | 单事务全成功或全回滚；`addTags`/`removeTags` 大小写不敏感去重且与 `patch.tags` 互斥 | library-manage、research-workflow |
 | `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱关系边并触发桌面图谱热刷新 | 校验两端节点存在（`NODE_NOT_FOUND`）；`update`/`delete` 校验 `expectedUpdatedAt`（`GRAPH_RELATION_CONFLICT`） | research-workflow |
+| `manage_author_alias` | 创建/更新（`upsert`）或删除（`delete`）作者别名归并规则并触发桌面库/图谱热刷新 | 受 ADR-0006 写护栏约束；更新/删除已有规则在并行写时校验 `expectedUpdatedAt`（`PAPER_CONFLICT`） | library-manage、research-workflow |
 | `delete_papers` | 批量删除文献；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions`/`qa_messages`/`qa_search_fts`），提交后清理 RAG 索引并可选删受管未共享文件 | 应用运行 / 状态未知时需 `previewVersion`；文件删除失败返回 `partialFailure` + `fileErrors` | library-manage |
 | `attach_translated_pdf` | 追加翻译版 PDF 附件（支持多语种/多版本共存，重复内容哈希返回 `duplicate: true`，`replaced: false`） | `paperId` + `sourcePath`；可选 BCP 47 `language`；页数不一致返回 `pageCountMismatch` 但不拒绝 | library-manage |
 | `remove_translated_pdf` | 移除指定或最新一条翻译版 PDF 附件 | 可选 `attachmentId`（缺省最新译版）；`deleteFile` 默认 true；先提交数据库再删受管未共享文件 | library-manage |

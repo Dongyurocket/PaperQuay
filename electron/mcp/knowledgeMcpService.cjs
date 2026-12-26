@@ -14,11 +14,8 @@ const {
   resolveDefaultDataDir,
 } = require('./domains/shared.cjs');
 const {
-  getPaperOutline,
-  listPaperFiguresAndTables,
   locateMineruFigureBlock,
   readMatchingPdfjsRepairPatch,
-  readPaperFigure,
   resolveMineruCacheDir,
 } = require('./domains/mineru.cjs');
 const papersDomain = require('./domains/papers.cjs');
@@ -232,31 +229,8 @@ class PaperQuayKnowledgeService {
     return true;
   }
 
-  // ---- Papers & Library Read Domain ----
-  /** @param {Record<string, any>} [options] */
-  searchPapers(options = {}) { return papersDomain.searchPapers(this, options); }
-  /** @param {Record<string, any>} [options] */
-  getLibraryOverview(options = {}) { return papersDomain.getLibraryOverview(this, options); }
-  /** @param {Record<string, any>} [options] */
-  exportCitations(options = {}) { return papersDomain.exportCitations(this, options); }
-  /** @param {Record<string, any>} [options] */
-  listAnnotations(options = {}) { return papersDomain.listAnnotations(this, options); }
-  /** @param {Record<string, any>} [options] */
-  getPaperBrief(options = {}) { return papersDomain.getPaperBrief(this, options); }
-  getPapersBrief(options = {}) { return paperBriefsDomain.getPapersBrief(this, options); }
-  /** @param {Record<string, any>} [options] */
-  getPaperDetails(options = {}) { return papersDomain.getPaperDetails(this, options); }
-  listCategories() { return papersDomain.listCategories(this); }
-
-  // ---- MinerU Domain ----
   resolveMineruCacheDir() { return resolveMineruCacheDir(this); }
-  /** @param {Record<string, any>} [options] */
-  getPaperOutline(options = {}) { return getPaperOutline(this, options); }
-  /** @param {Record<string, any>} [options] */
-  readPaperFigure(options = {}) { return readPaperFigure(this, options); }
-  listPaperFiguresAndTables(options = {}) { return listPaperFiguresAndTables(this, options); }
 
-  // ---- RAG Domain ----
   getKnowledgeBaseStats() { return ragDomain.getKnowledgeBaseStats(this); }
   resolveEmbeddingConfig() { return ragDomain.resolveEmbeddingConfig(this); }
   /** @param {any} ragDb @param {string} modelKey @param {Set<string> | string[] | null} [excludedPaperIds] */
@@ -267,92 +241,79 @@ class PaperQuayKnowledgeService {
   retrieveVectorChunks(ragDb, options) { return ragDomain.retrieveVectorChunks(ragDb, options); }
   /** @param {string} queryText @param {Record<string, any>} config */
   embedQuery(queryText, config) { return ragDomain.embedQuery(this, queryText, config); }
-  /** @param {Record<string, any>} [options] */
-  searchKnowledgeBase(options = {}) { return ragDomain.searchKnowledgeBase(this, options); }
-  /** @param {Record<string, any>} [options] */
-  readPaperContent(options = {}) { return ragDomain.readPaperContent(this, options); }
 
-  // ---- QA Sessions Read Domain ----
-  listQaSessions(options = {}) { return qaSessionsDomain.listQaSessions(this, options); }
-  getQaSession(options = {}) { return qaSessionsDomain.getQaSession(this, options); }
-
-  // ---- Graph & References Domain ----
-  /** @param {Record<string, any>} [options] */
-  listPaperReferences(options = {}) { return graphDomain.listPaperReferences(this, options); }
-  /** @param {Record<string, any>} [options] */
-  getPaperGraphNeighbors(options = {}) { return graphDomain.getPaperGraphNeighbors(this, options); }
-  /** @param {Record<string, any>} [options] */
-  getLibraryGraphSummary(options = {}) { return graphDomain.getLibraryGraphSummary(this, options); }
-  /** @param {Record<string, any>} [options] */
-  listGraphRelations(options = {}) { return graphDomain.listGraphRelations(this, options); }
-  /** @param {Record<string, any>} [options] */
-  manageGraphRelation(options = {}) { return graphDomain.manageGraphRelation(this, options); }
-
-  // ---- Notes Domain ----
   /** @param {Record<string, any>} [options] */
   getNotesStats(options = {}) { return notesDomain.getNotesStats(this, options); }
-  /** @param {Record<string, any>} [request] */
-  getNote(request = {}) { return notesDomain.getNote(this, request); }
-  /** @param {Record<string, any>} [request] */
-  searchNotes(request = {}) { return notesDomain.searchNotes(this, request); }
   /** @param {(store: any, guard: any) => any} mutator @param {{ allowWhileAppRunning?: boolean }} [options] */
   withWritableNoteStore(mutator, options = {}) { return notesDomain.withWritableNoteStore(this, mutator, options); }
   listPaperStubsReadOnly() { return notesDomain.listPaperStubsReadOnly(this); }
-  /** @param {Record<string, any>} [options] */
-  createNote(options = {}) { return notesDomain.createNote(this, options); }
-  /** @param {Record<string, any>} [options] */
-  updateNote(options = {}) { return notesDomain.updateNote(this, options); }
-  /** @param {Record<string, any>} [options] */
-  deleteNote(options = {}) { return notesDomain.deleteNote(this, options); }
-  /** @param {Record<string, any>} [options] */
-  listNoteTags(options = {}) { return notesDomain.listNoteTags(this, options); }
-  listNoteFolders() { return notesDomain.listNoteFolders(this); }
-  /** @param {Record<string, any>} [options] */
-  createNoteFolder(options = {}) { return notesDomain.createNoteFolder(this, options); }
-  /** @param {Record<string, any>} [options] */
-  renameNoteFolder(options = {}) { return notesDomain.renameNoteFolder(this, options); }
-  /** @param {Record<string, any>} [options] */
-  deleteNoteFolder(options = {}) { return notesDomain.deleteNoteFolder(this, options); }
 
-  // ---- Zotero Domain ----
-  /** @param {Record<string, any>} [options] */
-  zoteroListCollections(options = {}) { return zoteroDomain.zoteroListCollections(this, options); }
-  /** @param {Record<string, any>} [options] */
-  zoteroSearchItems(options = {}) { return zoteroDomain.zoteroSearchItems(this, options); }
-  /** @param {Record<string, any>} [options] */
-  zoteroPreviewSync(options = {}) { return zoteroDomain.zoteroPreviewSync(this, options); }
-  /** @param {Record<string, any>} [options] */
-  paperquaySyncFromZotero(options = {}) { return zoteroDomain.paperquaySyncFromZotero(this, options); }
-
-  // ---- Papers Write & Translated PDFs Domain ----
-  /** @param {Record<string, any>} [options] */
-  importPdfs(options = {}) { return papersWriteDomain.importPdfs(this, options); }
-  /** @param {Record<string, any>} [options] */
-  updatePaper(options = {}) { return papersWriteDomain.updatePaper(this, options); }
-  /** @param {Record<string, any>} [options] */
-  setPapersRagEnabled(options = {}) { return papersWriteDomain.setPapersRagEnabled(this, options); }
-  /** @param {Record<string, any>} [options] */
-  batchUpdatePapers(options = {}) { return papersWriteDomain.batchUpdatePapers(this, options); }
-  /** @param {Record<string, any>} [options] */
-  setPaperCategories(options = {}) { return papersWriteDomain.setPaperCategories(this, options); }
-  /** @param {Record<string, any>} [options] */
-  manageCategory(options = {}) { return papersWriteDomain.manageCategory(this, options); }
-  /** @param {Record<string, any>} [options] */
-  previewDeletePapers(options = {}) { return papersWriteDomain.previewDeletePapers(this, options); }
   /** @param {any} options */
   describeDeletePreview(options) { return papersWriteDomain.describeDeletePreview(options); }
   /** @param {string[]} paperIds */
   removeRagIndexes(paperIds) { return papersWriteDomain.removeRagIndexes(this, paperIds); }
-  /** @param {Record<string, any>} [options] */
-  deletePapers(options = {}) { return papersWriteDomain.deletePapers(this, options); }
-  /** @param {Record<string, any>} [options] */
-  attachTranslatedPdf(options = {}) { return translatedPdfsDomain.attachTranslatedPdf(this, options); }
-  /** @param {Record<string, any>} [options] */
-  removeTranslatedPdf(options = {}) { return translatedPdfsDomain.removeTranslatedPdf(this, options); }
-  /** @param {Record<string, any>} [options] */
-  previewPdfFilenameNormalization(options = {}) { return pdfNamingDomain.previewPdfFilenameNormalization(this, options); }
-  /** @param {Record<string, any>} [options] */
-  normalizePdfFilenames(options = {}) { return pdfNamingDomain.normalizePdfFilenames(this, options); }
+
+  /**
+   * Static declarations for the descriptor-backed MCP surface.
+   *
+   * The descriptor registration below replaces these prototype methods at
+   * runtime with the guarded implementations from `mcpTools.cjs`. Keeping the
+   * declarations on the class gives checkJs and direct JavaScript consumers a
+   * stable service interface without creating a second dispatch path.
+   * @param {{ nodeId?: string; label?: string; limit?: number; offset?: number }} [options]
+   * @returns {any}
+   */
+  listGraphRelations(options = {}) { return graphDomain.listGraphRelations(this, options); }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @returns {any}
+   */
+  manageGraphRelation(options = {}) { return graphDomain.manageGraphRelation(this, options); }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @returns {any}
+   */
+  createNote(options = {}) { return notesDomain.createNote(this, options); }
+
+  /**
+   * @param {{ paperId?: string }} [options]
+   * @returns {any}
+   */
+  getPaperDetails(options = {}) { return papersDomain.getPaperDetails(this, options); }
+
+  /**
+   * @param {Record<string, any>} [options]
+   * @returns {any}
+   */
+  searchKnowledgeBase(options = {}) { return ragDomain.searchKnowledgeBase(this, options); }
+}
+
+// Compatibility for direct service callers and inter-domain reads.
+const domains = {
+  mineru: require('./domains/mineru.cjs'),
+  papers: papersDomain,
+  paperBriefs: paperBriefsDomain,
+  graph: graphDomain,
+  rag: ragDomain,
+  qaSessions: qaSessionsDomain,
+  notes: notesDomain,
+  zotero: zoteroDomain,
+  papersWrite: papersWriteDomain,
+  translatedPdfs: translatedPdfsDomain,
+  pdfNaming: pdfNamingDomain,
+};
+const { TOOL_DESCRIPTORS, bindToolImplementation } = require('./mcpTools.cjs');
+for (const descriptor of TOOL_DESCRIPTORS) {
+  const { method, domain } = descriptor;
+  const execute = domains[domain][method];
+  if (typeof execute !== 'function') throw new Error('Missing MCP implementation: ' + method);
+  Object.defineProperty(PaperQuayKnowledgeService.prototype, method, {
+    configurable: true,
+    writable: true,
+    value: bindToolImplementation(descriptor, execute),
+  });
 }
 
 module.exports = {

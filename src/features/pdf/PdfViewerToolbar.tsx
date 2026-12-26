@@ -5,17 +5,21 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Crop,
   Download,
   Highlighter,
   Loader2,
   MoreHorizontal,
   MousePointer2,
   PenTool,
+  Search,
+  SunMoon,
   Trash2,
   Type,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import type { PdfReadingAppearance } from '../../types/reader';
 import { Menu, type MenuEntry } from '../../ui/menu';
 import { isPaneResizeActive, RESIZE_END_EVENT } from '../../ui/paneResizeSession';
 import { cn } from '../../utils/cn';
@@ -32,6 +36,9 @@ import {
 import {
   allocatePdfToolbarOverflow,
   parseAndClampPdfPageInput,
+  PDF_TOOLBAR_DELETE_ITEM,
+  PDF_TOOLBAR_OVERFLOW_ITEMS,
+  PDF_TOOLBAR_RESERVED_WIDTH,
   type PdfZoomPreset,
 } from './toolbar/pdfToolbarLogic';
 
@@ -50,10 +57,12 @@ interface ToolbarTool {
 interface PdfViewerToolbarProps {
   activeColorTool: PdfAnnotationColorTool;
   annotationColors: PdfAnnotationToolColors;
+  areaCropActive?: boolean;
   canShowReadingHeatmapBar: boolean;
   currentPage: number;
   editorTool: AnnotationEditorTool;
   enableReadingHeatmap: boolean;
+  findOpen?: boolean;
   hasLiveTextSelection: boolean;
   hasSelectedEditor: boolean;
   hideToolbar: boolean;
@@ -64,13 +73,17 @@ interface PdfViewerToolbarProps {
   onCreateHighlight: () => void | Promise<void>;
   onDeleteSelected: () => void;
   onEditorToolChange: Dispatch<SetStateAction<AnnotationEditorTool>>;
+  onReadingAppearanceChange?: (appearance: PdfReadingAppearance) => void;
   onSave: () => void | Promise<void>;
   onScrollToPage: (pageIndex: number) => void;
+  onToggleAreaCrop?: () => void;
+  onToggleFind?: () => void;
   onToggleReadingHeatmapBar: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onZoomPresetChange: (preset: PdfZoomPreset) => void;
   pageCount: number;
+  readingAppearance?: PdfReadingAppearance;
   readingHeatmapToggleLabel: string;
   saving: boolean;
   showReadingHeatmapBar: boolean;
@@ -80,24 +93,41 @@ interface PdfViewerToolbarProps {
   zoomLabel: string;
 }
 
-const TOOLBAR_OVERFLOW_ITEMS = [
-  { id: 'tools', width: 148, priority: 100 },
-  { id: 'page', width: 168, priority: 90 },
-  { id: 'zoom', width: 126, priority: 80 },
-] as const;
-const TOOLBAR_DELETE_ITEM = { id: 'delete', width: 40, priority: 30 } as const;
-/** 始终可见的「当前颜色」按钮与「⋯」按钮（含间距）所占宽度。 */
-const TOOLBAR_RESERVED_WIDTH = 88;
 const ZOOM_PRESETS = ['page-width', 'page-fit', '100%'] as const;
+const READING_APPEARANCES: readonly PdfReadingAppearance[] = [
+  'original',
+  'dim',
+  'sepia',
+  'dark-invert',
+];
 const COLOR_PANEL_WIDTH = 176;
+
+export function getPdfReadingAppearanceLabel(
+  appearance: PdfReadingAppearance,
+  l: Localize,
+): string {
+  switch (appearance) {
+    case 'dim':
+      return l('柔和暗淡', 'Dim');
+    case 'sepia':
+      return l('护眼暖黄', 'Sepia');
+    case 'dark-invert':
+      return l('暗色反色', 'Dark Invert');
+    case 'original':
+    default:
+      return l('原色', 'Original');
+  }
+}
 
 export function PdfViewerToolbar({
   activeColorTool,
   annotationColors,
+  areaCropActive = false,
   canShowReadingHeatmapBar,
   currentPage,
   editorTool,
   enableReadingHeatmap,
+  findOpen = false,
   hasLiveTextSelection,
   hasSelectedEditor,
   hideToolbar,
@@ -108,13 +138,17 @@ export function PdfViewerToolbar({
   onCreateHighlight,
   onDeleteSelected,
   onEditorToolChange,
+  onReadingAppearanceChange,
   onSave,
   onScrollToPage,
+  onToggleAreaCrop,
+  onToggleFind,
   onToggleReadingHeatmapBar,
   onZoomIn,
   onZoomOut,
   onZoomPresetChange,
   pageCount,
+  readingAppearance = 'original',
   readingHeatmapToggleLabel,
   saving,
   showReadingHeatmapBar,
@@ -128,6 +162,7 @@ export function PdfViewerToolbar({
   const [pageInput, setPageInput] = useState(String(currentPage));
   const [colorPanel, setColorPanel] = useState<{ x: number; y: number } | null>(null);
   const [zoomMenu, setZoomMenu] = useState<{ x: number; y: number; anchor: HTMLButtonElement } | null>(null);
+  const [appearanceMenu, setAppearanceMenu] = useState<{ x: number; y: number; anchor: HTMLButtonElement } | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; anchor: HTMLButtonElement } | null>(null);
   const colorPanelRef = useRef<HTMLDivElement | null>(null);
   const colorButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -213,15 +248,21 @@ export function PdfViewerToolbar({
     translationProgressCompleted,
     translationProgressTotal,
   );
-  const allocation = useMemo(
-    () => allocatePdfToolbarOverflow(
-      hasSelectedEditor ? [...TOOLBAR_OVERFLOW_ITEMS, TOOLBAR_DELETE_ITEM] : TOOLBAR_OVERFLOW_ITEMS,
+  const allocation = useMemo(() => {
+    const items = PDF_TOOLBAR_OVERFLOW_ITEMS.filter((item) => {
+      if (item.id === 'appearance') return Boolean(onReadingAppearanceChange);
+      if (item.id === 'find') return Boolean(onToggleFind);
+      if (item.id === 'area-crop') return Boolean(onToggleAreaCrop);
+      return true;
+    });
+    return allocatePdfToolbarOverflow(
+      hasSelectedEditor ? [...items, PDF_TOOLBAR_DELETE_ITEM] : items,
       containerWidth,
-      TOOLBAR_RESERVED_WIDTH,
-    ),
-    [containerWidth, hasSelectedEditor],
-  );
+      PDF_TOOLBAR_RESERVED_WIDTH,
+    );
+  }, [containerWidth, hasSelectedEditor, onReadingAppearanceChange, onToggleAreaCrop, onToggleFind]);
   const overflowIds = new Set(allocation.overflow);
+  const hasCollapsedOverflow = overflowIds.size > 0;
 
   const toolbarTools: ToolbarTool[] = [
     {
@@ -346,6 +387,37 @@ export function PdfViewerToolbar({
           })),
         ]
       : []),
+    ...(overflowIds.has('appearance') && onReadingAppearanceChange
+      ? READING_APPEARANCES.map((mode) => ({
+          id: `overflow-appearance-${mode}`,
+          label: `${l('阅读外观', 'Appearance')} · ${getPdfReadingAppearanceLabel(mode, l)}`,
+          icon: <SunMoon className="h-4 w-4" strokeWidth={1.8} />,
+          checked: readingAppearance === mode,
+          onSelect: () => onReadingAppearanceChange(mode),
+        }))
+      : []),
+    ...(overflowIds.has('find') && onToggleFind
+      ? [{
+          id: 'overflow-find',
+          label: l('页内查找 (Ctrl+F)', 'Find in PDF (Ctrl+F)'),
+          icon: <Search className="h-4 w-4" strokeWidth={1.8} />,
+          checked: findOpen,
+          disabled: loading,
+          onSelect: onToggleFind,
+        }]
+      : []),
+    ...(overflowIds.has('area-crop') && onToggleAreaCrop
+      ? [{
+          id: 'overflow-area-crop',
+          label: areaCropActive
+            ? l('退出区域截图', 'Exit Area Capture')
+            : l('框选区域截图', 'Area Capture'),
+          icon: <Crop className="h-4 w-4" strokeWidth={1.8} />,
+          checked: areaCropActive,
+          disabled: loading || saving,
+          onSelect: onToggleAreaCrop,
+        }]
+      : []),
     ...(overflowIds.has('delete') && hasSelectedEditor
       ? [{
           id: 'overflow-delete',
@@ -372,7 +444,7 @@ export function PdfViewerToolbar({
       : []),
     {
       id: 'export-annotated-pdf',
-      label: saving ? l('正在导出…', 'Exporting…') : l('导出批注 PDF', 'Export Annotated PDF'),
+      label: saving ? l('正在导出…', 'Exporting…') : l('导出压平标注 PDF（图像版）', 'Export flattened annotated PDF (image only)'),
       icon: saving
         ? <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.8} />
         : <Download className="h-4 w-4" strokeWidth={1.8} />,
@@ -535,6 +607,69 @@ export function PdfViewerToolbar({
           </div>
         )}
 
+        {overflowIds.has('appearance') || !onReadingAppearanceChange ? null : (
+          <button
+            type="button"
+            onClick={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              setAppearanceMenu({ x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget });
+            }}
+            data-testid="pdf-appearance-trigger"
+            className={cn(
+              'pq-icon-button !h-8 !w-8 shrink-0 border border-transparent',
+              readingAppearance !== 'original'
+                ? '!bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] !shadow-[inset_0_0_0_1px_var(--pq-accent-border)]'
+                : '',
+            )}
+            title={`${l('阅读外观', 'Reading appearance')}: ${getPdfReadingAppearanceLabel(readingAppearance, l)}`}
+            aria-label={`${l('阅读外观', 'Reading appearance')}: ${getPdfReadingAppearanceLabel(readingAppearance, l)}`}
+            aria-haspopup="menu"
+            aria-expanded={Boolean(appearanceMenu)}
+          >
+            <SunMoon className="h-4 w-4" strokeWidth={1.8} />
+          </button>
+        )}
+
+        {overflowIds.has('find') || !onToggleFind ? null : (
+          <button
+            type="button"
+            onClick={onToggleFind}
+            disabled={loading}
+            data-testid="pdf-find-trigger"
+            className={cn(
+              'pq-icon-button !h-8 !w-8 shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
+              findOpen
+                ? '!bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] !shadow-[inset_0_0_0_1px_var(--pq-accent-border)]'
+                : '',
+            )}
+            title={l('在 PDF 中查找 (Ctrl+F)', 'Find in PDF (Ctrl+F)')}
+            aria-label={l('在 PDF 中查找', 'Find in PDF')}
+            aria-pressed={findOpen}
+          >
+            <Search className="h-4 w-4" strokeWidth={1.8} />
+          </button>
+        )}
+
+        {overflowIds.has('area-crop') || !onToggleAreaCrop ? null : (
+          <button
+            type="button"
+            onClick={onToggleAreaCrop}
+            disabled={loading || saving}
+            data-testid="pdf-area-crop-trigger"
+            className={cn(
+              'pq-icon-button !h-8 !w-8 shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
+              areaCropActive
+                ? '!bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] !shadow-[inset_0_0_0_1px_var(--pq-accent-border)]'
+                : '',
+            )}
+            title={areaCropActive ? l('退出区域截图', 'Exit area capture') : l('框选区域截图', 'Capture PDF region')}
+            aria-label={areaCropActive ? l('退出区域截图', 'Exit area capture') : l('框选区域截图', 'Capture PDF region')}
+            aria-pressed={areaCropActive}
+          >
+            <Crop className="h-4 w-4" strokeWidth={1.8} />
+          </button>
+        )}
+
         {overflowIds.has('delete') || !hasSelectedEditor ? null : (
           <button
             type="button"
@@ -555,13 +690,29 @@ export function PdfViewerToolbar({
           const rect = event.currentTarget.getBoundingClientRect();
           setMenu({ x: rect.right - 224, y: rect.bottom + 4, anchor: event.currentTarget });
         }}
-        className="pq-icon-button !h-8 !w-8 shrink-0"
-        title={l('更多工具', 'More tools')}
-        aria-label={l('更多工具', 'More tools')}
+        data-has-overflow={hasCollapsedOverflow ? 'true' : 'false'}
+        className="pq-icon-button relative !h-8 !w-8 shrink-0"
+        title={
+          hasCollapsedOverflow
+            ? l('更多工具（含已折叠项）', 'More tools (has collapsed items)')
+            : l('更多工具', 'More tools')
+        }
+        aria-label={
+          hasCollapsedOverflow
+            ? l('更多工具（含已折叠项）', 'More tools (has collapsed items)')
+            : l('更多工具', 'More tools')
+        }
         aria-haspopup="menu"
         aria-expanded={Boolean(menu)}
       >
         <MoreHorizontal className="h-4 w-4" strokeWidth={1.8} />
+        {hasCollapsedOverflow ? (
+          <span
+            aria-hidden="true"
+            data-testid="pdf-toolbar-overflow-dot"
+            className="pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--pq-accent)]"
+          />
+        ) : null}
       </button>
 
       {colorPanel && typeof document !== 'undefined' ? createPortal(
@@ -614,6 +765,22 @@ export function PdfViewerToolbar({
         document.body,
       ) : null}
 
+      {appearanceMenu && onReadingAppearanceChange ? (
+        <Menu
+          x={appearanceMenu.x}
+          y={appearanceMenu.y}
+          width={180}
+          entries={READING_APPEARANCES.map((mode) => ({
+            id: `appearance-${mode}`,
+            label: getPdfReadingAppearanceLabel(mode, l),
+            checked: readingAppearance === mode,
+            onSelect: () => onReadingAppearanceChange(mode),
+          }))}
+          keyboardAnchor={appearanceMenu.anchor}
+          onClose={() => setAppearanceMenu(null)}
+        />
+      ) : null}
+
       {zoomMenu ? (
         <Menu
           x={zoomMenu.x}
@@ -633,6 +800,7 @@ export function PdfViewerToolbar({
         <Menu
           x={menu.x}
           y={menu.y}
+          width={320}
           entries={menuEntries}
           keyboardAnchor={menu.anchor}
           onClose={() => setMenu(null)}

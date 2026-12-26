@@ -103,6 +103,9 @@ jobs:
       - name: Verify MCP runtime (CI doctor)
         run: node scripts/mcp-doctor.cjs --ci
 
+      - name: Verify living doc versions
+        run: npm run version:check
+
       - name: Run tests
         timeout-minutes: 15
         run: npm test
@@ -124,6 +127,14 @@ jobs:
         env:
           PAPERQUAY_AXE: "1"
           PAPERQUAY_AUDIT_ROOT: ${{ runner.temp }}/paperquay-audit
+
+      - name: MinerU reader layout
+        env:
+          PAPERQUAY_READER_LAYOUT: '1'
+        run: node --test tests/mineruReaderLayout.test.mjs
+
+      - name: Offline desktop journeys
+        run: npm run verify:desktop
 
   create-release:
     name: Create release
@@ -237,6 +248,7 @@ jobs:
             core.setOutput('version', version);
 
   build-electron:
+    timeout-minutes: 30
     name: Build ${{ matrix.name }}
     needs:
       - verify

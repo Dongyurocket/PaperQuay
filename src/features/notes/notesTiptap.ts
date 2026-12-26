@@ -1,3 +1,4 @@
+import { noteAnchorBlockFromAnchor } from '../../shared/noteAnchorBlocks.cjs';
 import type { JSONContent } from '@tiptap/core';
 import type { Note } from '../../types/notes';
 import { parseMarkdownToTiptap } from '../../shared/markdownToTiptap.cjs';
@@ -11,38 +12,28 @@ function cloneContent(value: JSONContent): JSONContent {
   return JSON.parse(JSON.stringify(value)) as JSONContent;
 }
 
-function upgradeLegacyMarkdownBlocks(contentJson: JSONContent): JSONContent {
-  const next = cloneContent(contentJson);
-  const upgradeNodes = (nodes: JSONContent[]): JSONContent[] => {
-    const upgraded: JSONContent[] = [];
-    for (const node of nodes) {
-      const nested = Array.isArray(node.content)
-        ? { ...node, content: upgradeNodes(node.content) }
-        : node;
-      const candidate = nested;
-      const isPlainParagraph =
-        candidate.type === 'paragraph' &&
-        (candidate.content ?? []).every((child) => child.type === 'text');
-      const text = isPlainParagraph ? (candidate.content ?? []).map((child) => child.text ?? '').join('') : '';
-      const looksLikeMarkdownTable = /^\s*\|.*\|\s*\n\s*\|?\s*:?-{3,}/m.test(text);
-      const looksLikeMath = /\$\$|\$[^$\n]+\$/.test(text);
+export function hydrateAnchorCards(doc: JSONContent, anchors: Note['anchors']): JSONContent {
+  const byId = new Map(anchors.map((anchor) => [anchor.id, anchor]));
+  function visit(node: JSONContent): JSONContent {
+    const anchor = node.type === 'noteAnchorBlock' && byId.get(node.attrs?.anchorId);
+    if (anchor) return noteAnchorBlockFromAnchor(anchor);
+    return node.content ? { ...node, content: node.content.map(visit) } : node;
+  }
+  return visit(doc);
+}
 
-      if (isPlainParagraph && text && (looksLikeMarkdownTable || looksLikeMath)) {
-        const parsed = parseMarkdownToTiptap(text);
-        if (parsed.content?.some((item) => item.type !== 'paragraph' || item.content?.some((child) =>
-          child.type === 'inlineMath' || child.type === 'blockMath'))) {
-          upgraded.push(...(parsed.content ?? []));
-          continue;
-        }
-      }
-      upgraded.push(candidate);
-    }
-    return upgraded;
-  };
+export function excerptDisplayText(value: string) {
+  return value.replace(/^\s*["“]?#{1,6}[ \t]+/u, '');
+}
 
-  if (!Array.isArray(next.content)) return next;
-
-  return { ...next, content: upgradeNodes(next.content) };
+export function safeNoteUrl(value: string, image: boolean) {
+  if (image && /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[a-z0-9+/]+=*$/i.test(value)) return true;
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'https:' || protocol === 'http:' || (!image && protocol === 'mailto:');
+  } catch {
+    return false;
+  }
 }
 
 function plainTextFromContent(node: JSONContent | null | undefined): string {
@@ -180,15 +171,19 @@ function upgradeLegacyNoteAnchors(contentJson: JSONContent, note: Note): JSONCon
 
 export function noteContentToTiptap(note: Note | null): JSONContent {
   if (note?.contentJson && typeof note.contentJson === 'object') {
-    return upgradeLegacyMarkdownBlocks(upgradeLegacyNoteAnchors(note.contentJson, note));
+    return hydrateAnchorCards(upgradeLegacyNoteAnchors(note.contentJson, note), note.anchors);
   }
 
   const text = note?.contentText || note?.content || '';
   if (!text.trim()) return EMPTY_TIPTAP_DOCUMENT;
 
-  return parseMarkdownToTiptap(text, {
-    anchors: note?.anchors ?? [],
-  });
+  // Guard currency ranges before the legacy Markdown parser sees paired dollars.
+  let marker = '\uE000';
+  while (text.includes(marker)) marker += '\uE001';
+  const guarded = text.replace(/(?<!\$)\$(?=\d[\d,.]*(?:\s+(?![+\-*/=^])|$|[–—]))/g, marker);
+  const parsed = parseMarkdownToTiptap(guarded, { anchors: note?.anchors ?? [] });
+  const restored = guarded === text ? parsed : JSON.parse(JSON.stringify(parsed).split(marker).join('$'));
+  return hydrateAnchorCards(restored, note?.anchors ?? []);
 }
 
 // 无正文时不再生成中文标题：数据层保持空标题，由展示层按语言显示「未命名笔记」。
@@ -210,7 +205,9 @@ export function collectText(node: JSONContent | null | undefined): string {
 
     if (item.type === 'wikiLink') {
       const label = String(item.attrs?.label || item.attrs?.id || '').trim();
-      if (label) parts.push(`[[${label}]]`);
+      const heading = item.attrs?.heading ? `#${item.attrs.heading}` : '';
+      const alias = item.attrs?.alias ? `|${item.attrs.alias}` : '';
+      if (label) parts.push(`[[${label}${heading}${alias}]]`);
     }
     if (item.type === 'hashTag') {
       const tag = String(item.attrs?.tag || '').trim();
@@ -292,7 +289,7 @@ export function extractWikiTitles(text: string): string[] {
   let match = regex.exec(text);
 
   while (match) {
-    const value = match[1].trim();
+    const value = match[1].split(/[|#]/, 1)[0].trim();
     const key = value.toLocaleLowerCase();
     if (value && !seen.has(key)) {
       seen.add(key);

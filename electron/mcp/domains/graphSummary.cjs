@@ -8,7 +8,7 @@ const {
 } = require('../../../src/shared/authorIdentity.cjs');
 const { detectGraphCommunities } = require('../../../src/shared/graphCommunities.cjs');
 const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
-const { normalizeGraphNodeId } = require('./graphRelations.cjs');
+const { filterLiveMcpRelations, normalizeGraphNodeId } = require('./graphRelations.cjs');
 
 /** @returns {any} */
 function loadKnowledgeGraphCommands() {
@@ -164,7 +164,11 @@ function getLibraryGraphSummary(service, {
   /** @type {Array<Record<string, any>>} */
   let customRelations = [];
   try {
-    customRelations = listCustomRelations(service.appPaths, { readOnly: true });
+    customRelations = filterLiveMcpRelations(
+      service,
+      listCustomRelations(service.appPaths, { readOnly: true }),
+      { livePaperIds: new Set(paperById.keys()) },
+    );
   } catch (error) {
     warnings.push(`Custom relations unavailable: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -367,7 +371,7 @@ function getLibraryGraphSummary(service, {
     let papersCovered = 0;
 
     for (const paper of papersList) {
-      const extracted = extractPaperInstitutions(paper, { includeGroupTags: true });
+      const extracted = extractPaperInstitutions(paper, { includeGroupTags: true, aliasMap });
       if (extracted.hasAffiliation) papersWithAffiliation += 1;
       if (extracted.hasRor) papersWithRor += 1;
       if (extracted.hasGroupTag) papersWithGroupTag += 1;
@@ -499,7 +503,99 @@ function getLibraryGraphSummary(service, {
   return result;
 }
 
+/**
+ * Read-only listing of persisted author alias rules plus detected suspected author variant clusters
+ * (with paper counts, affiliations, ORCID, and East Asian concatenated/hyphenated variant detection).
+ * @param {any} service
+ * @param {{ includeVariantCandidates?: boolean; limit?: number }} [options]
+ */
+function listAuthorAliases(service, { includeVariantCandidates = true, limit = 30 } = {}) {
+  const safeLimit = boundedInt(limit, 30, 1, 100);
+  const db = service.getLibraryDb();
+  if (!db) throw new Error(`Library database not found at: ${service.appPaths.libraryDatabasePath}`);
+
+  try {
+    /** @type {Array<Record<string, any>>} */
+    let aliases = [];
+    if (getTableColumns(db, 'author_aliases').size > 0) {
+      const rows = db.prepare(`
+        SELECT
+          alias_key AS aliasKey,
+          canonical_key AS canonicalKey,
+          canonical_name AS canonicalName,
+          canonical_orcid AS canonicalOrcid,
+          created_at AS createdAt,
+          updated_at AS updatedAt
+        FROM author_aliases
+        ORDER BY canonical_name ASC, alias_key ASC
+      `).all();
+      aliases = rows.map((/** @type {any} */ row) => ({
+        aliasKey: String(row.aliasKey),
+        canonicalKey: String(row.canonicalKey),
+        canonicalName: String(row.canonicalName),
+        canonicalOrcid: row.canonicalOrcid || null,
+        createdAt: Number(row.createdAt) || 0,
+        updatedAt: Number(row.updatedAt) || 0,
+      }));
+    }
+
+    if (!includeVariantCandidates) {
+      return {
+        aliases,
+        totalAliases: aliases.length,
+      };
+    }
+
+    /** @type {Map<string, Array<Record<string, any>>>} */
+    const authorsByPaper = new Map();
+    const authorCols = getTableColumns(db, 'authors');
+    if (authorCols.size > 0) {
+      const orcidSelect = authorCols.has('orcid') ? ', orcid' : '';
+      const rorSelect = authorCols.has('ror_id') ? ', ror_id AS rorId' : '';
+      const affSelect = authorCols.has('affiliation') ? ', affiliation' : '';
+      const authorRows = db.prepare(`
+        SELECT paper_id AS paperId, name${orcidSelect}${rorSelect}${affSelect}
+        FROM authors
+        ORDER BY paper_id, sort_order
+      `).all();
+      for (const row of authorRows) {
+        const name = cleanString(row.name);
+        if (!name) continue;
+        const list = authorsByPaper.get(row.paperId) ?? [];
+        list.push({
+          name,
+          orcid: row.orcid || null,
+          rorId: row.rorId || null,
+          affiliation: row.affiliation || null,
+        });
+        authorsByPaper.set(row.paperId, list);
+      }
+    }
+
+    const paperRows = getTableColumns(db, 'papers').size > 0
+      ? db.prepare('SELECT id FROM papers ORDER BY id ASC').all()
+      : [];
+    const papers = paperRows.map((/** @type {any} */ row) => ({
+      id: String(row.id),
+      authors: authorsByPaper.get(row.id) ?? [],
+    }));
+
+    const aliasMap = buildAuthorAliasMap(aliases);
+    const variantCandidates = findAuthorVariantCandidates(papers, aliasMap, { limit: safeLimit });
+
+    return {
+      aliases,
+      totalAliases: aliases.length,
+      variantCandidates,
+      totalVariantCandidates: variantCandidates.length,
+    };
+  } finally {
+    db.close();
+  }
+}
+
 module.exports = {
   getLibraryGraphSummary,
+  listAuthorAliases,
   loadAuthorAliasMap,
 };

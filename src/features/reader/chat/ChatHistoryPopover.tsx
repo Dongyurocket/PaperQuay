@@ -200,7 +200,7 @@ export function ChatHistoryPopover({
   return (
     <div
       ref={popoverRef}
-      className="pq-card pq-model-menu absolute right-3 top-[58px] z-40 flex max-h-[min(78%,540px)] w-[360px] max-w-[calc(100%-24px)] flex-col overflow-hidden p-0 shadow-[0_18px_48px_rgba(15,23,42,0.18)]"
+      className="pq-card pq-model-menu absolute right-3 top-[58px] z-50 flex max-h-[min(78%,540px)] w-[360px] max-w-[calc(100%-24px)] flex-col overflow-hidden p-0 shadow-[0_18px_48px_rgba(15,23,42,0.18)]"
     >
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--pq-border-subtle)] px-3.5 py-2.5">
         <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--pq-text)]">

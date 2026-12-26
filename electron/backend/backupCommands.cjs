@@ -5,6 +5,19 @@ const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.c
 const { runBackupExport, estimateBackupSources, readBackupHistory } = require('./backupExport.cjs');
 
 const PROGRESS_EVENT = 'paperquay://backup-progress';
+const DIAGNOSTIC_MESSAGES = {
+  SOURCE_CHANGED: '备份期间源文件发生变化，请关闭写入程序后重试。 Close other writers and retry.',
+  SELF_VERIFY_FAILED: '导出后校验失败，请重新导出。 Export verification failed. Create a fresh backup.',
+  FRAME_LIMIT_EXCEEDED: '备份数据超过格式限制，请缩小范围。 Reduce the backup scope.',
+  EACCES: '无法访问文件，请检查读写权限。 Check file permissions.',
+  EPERM: '文件访问被阻止，请关闭占用程序并检查权限。 Close other writers and check permissions.',
+  EFBIG: '文件过大，请选择 NTFS 或 exFAT。 Select NTFS or exFAT for large files.',
+  DB_SNAPSHOT_TIMEOUT: '数据库快照超时，请关闭占用数据库的程序后重试。 Database snapshot timed out. Close other writers and retry.',
+  DB_SNAPSHOT_FAILED: '数据库快照失败，请检查数据库及可用空间。 Check database integrity and free space.',
+  FAT32_LIMIT: '备份超过 FAT32 单文件限制，请选择 NTFS 或 exFAT。 Use NTFS or exFAT for large backups.',
+  ENOSPC: '磁盘已满，请释放空间。 Free disk space and retry.',
+  COMPRESSION_RATIO_LIMIT: '压缩倍率过高，请关闭压缩后重试。 Retry without compression.',
+};
 const ERROR_MESSAGES = {
   BACKUP_BUSY: '另一个备份或恢复任务正在进行，请稍候。',
   APP_RUNNING: '请关闭其他 PaperQuay 实例和使用文库的外部 Agent 后重试。',
@@ -30,7 +43,7 @@ const ERROR_MESSAGES = {
 
 function publicError(error) {
   const code = typeof error?.code === 'string' ? error.code : 'BACKUP_OPERATION_FAILED';
-  const message = ERROR_MESSAGES[code] || '备份操作失败，请检查磁盘空间和目标目录后重试。';
+  const message = ERROR_MESSAGES[code] || `[${code}] ${DIAGNOSTIC_MESSAGES[code] || '备份操作失败 / Backup failed'}`;
   return Object.assign(new Error(message), { code });
 }
 
@@ -386,6 +399,8 @@ function createBackupCommands(context) {
           return await importer.stageBackupImport(context, {
             packagePath: authorizedPackagePath(args?.packagePath),
             password: args?.password,
+            skipRag: args?.skipRag ?? args?.options?.skipRag ?? false,
+            skipMineruImages: args?.skipMineruImages ?? args?.options?.skipMineruImages ?? false,
             targets: sanitizeRestoreTargets(args?.targets),
             authorizedTargets: authorizedRestoreTargets.slice(),
             currentRendererState: args?.currentRendererState || {},

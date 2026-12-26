@@ -206,11 +206,149 @@ export function computeDegreeByNode(
   return degree;
 }
 
-// 标签抽稀：节点较少时全部标注；节点多时只标 hub。
-// 不用「随缩放阈值显隐」的原因：隐藏标签会让节点包围盒变小，fit 随即放大视图，
-// 标签又重新满足显示条件，形成反馈振荡，总览仍然糊成一片。
+// 标签抽稀：节点较少时全部标注；节点多时仅标 Top-K 高中心度枢纽并截断至 28 字，
+// 悬浮/选中时自动展开完整标题，配合 2D 屏幕空间碰撞避让避免总览文字糊成一团。
 export const LABEL_ALL_BELOW = 40;
-export const HUB_LABEL_RATIO = 0.2;
+export const HUB_LABEL_RATIO = 0.12;
+export const MAX_OVERVIEW_HUB_LABELS = 24;
+export const MAX_OVERVIEW_LABEL_CHARS = 28;
+export const UNLINKED_PAPERS_CLUSTER_KEY = '__unlinked_papers__';
+export const UNLINKED_PAPERS_CLUSTER_ID = `cluster:${UNLINKED_PAPERS_CLUSTER_KEY}`;
+
+export function clampGraphLabel(
+  rawLabel: string,
+  maxChars = MAX_OVERVIEW_LABEL_CHARS,
+): string {
+  const normalized = String(rawLabel ?? '').replace(/\s+/g, ' ').trim();
+  const limit = Math.max(4, Math.trunc(Number(maxChars) || MAX_OVERVIEW_LABEL_CHARS));
+  if (normalized.length <= limit) return normalized;
+  const slice = normalized.slice(0, limit - 1);
+  // 英文长标题尽量在词边界截断，避免把最后一个单词切半。
+  const lastSpace = slice.lastIndexOf(' ');
+  const clipped = lastSpace >= Math.floor(limit * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${clipped.trimEnd()}…`;
+}
+
+export interface ScreenSpaceLabelCandidate {
+  id: string;
+  x: number;
+  y: number;
+  priority: number;
+  label: string;
+  nodeRadiusPx?: number;
+  pinned?: boolean;
+}
+
+export interface ScreenSpaceLabelCollisionOptions {
+  maxLabels?: number;
+  paddingX?: number;
+  paddingY?: number;
+  maxWidthPx?: number;
+  lineHeightPx?: number;
+}
+
+function estimateLabelBox(
+  candidate: ScreenSpaceLabelCandidate,
+  options: Required<Omit<ScreenSpaceLabelCollisionOptions, 'maxLabels'>>,
+): { left: number; right: number; top: number; bottom: number } {
+  const text = String(candidate.label ?? '');
+  let rawWidth = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    rawWidth += code > 0x2e7f ? 11.5 : 6.6;
+  }
+  const width = Math.max(28, Math.min(options.maxWidthPx, rawWidth));
+  const lines = rawWidth > options.maxWidthPx ? 2 : 1;
+  const height = lines * options.lineHeightPx;
+  const radius = Math.max(4, Number(candidate.nodeRadiusPx) || 12);
+  const top = candidate.y + radius + 4;
+  return {
+    left: candidate.x - width / 2 - options.paddingX,
+    right: candidate.x + width / 2 + options.paddingX,
+    top: top - options.paddingY,
+    bottom: top + height + options.paddingY,
+  };
+}
+
+function boxesOverlap(
+  a: { left: number; right: number; top: number; bottom: number },
+  b: { left: number; right: number; top: number; bottom: number },
+): boolean {
+  return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+/**
+ * 2D 屏幕空间标签碰撞避让：优先保留 pinned（选中/悬浮/搜索命中）和高中心度枢纽节点，
+ * 丢弃与已接受标签矩形相交的候选，确保 258+ 篇密集图谱总览零重叠文字团。
+ */
+export function selectNonOverlappingLabelIds(
+  candidates: readonly ScreenSpaceLabelCandidate[],
+  options: ScreenSpaceLabelCollisionOptions = {},
+): Set<string> {
+  const maxLabels = Math.max(1, Math.trunc(Number(options.maxLabels) || MAX_OVERVIEW_HUB_LABELS));
+  const boxOptions = {
+    paddingX: Number.isFinite(Number(options.paddingX)) ? Number(options.paddingX) : 8,
+    paddingY: Number.isFinite(Number(options.paddingY)) ? Number(options.paddingY) : 5,
+    maxWidthPx: Number.isFinite(Number(options.maxWidthPx)) ? Number(options.maxWidthPx) : 124,
+    lineHeightPx: Number.isFinite(Number(options.lineHeightPx)) ? Number(options.lineHeightPx) : 15,
+  };
+
+  const ordered = candidates.slice().sort((left, right) => {
+    const pinnedDiff = (right.pinned ? 1 : 0) - (left.pinned ? 1 : 0);
+    if (pinnedDiff !== 0) return pinnedDiff;
+    const priorityDiff = (Number(right.priority) || 0) - (Number(left.priority) || 0);
+    if (priorityDiff !== 0) return priorityDiff;
+    return left.id.localeCompare(right.id);
+  });
+
+  const acceptedIds = new Set<string>();
+  const acceptedBoxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
+  let unpinnedCount = 0;
+
+  for (const candidate of ordered) {
+    if (!candidate.id || !candidate.label || !Number.isFinite(candidate.x) || !Number.isFinite(candidate.y)) {
+      continue;
+    }
+    const box = estimateLabelBox(candidate, boxOptions);
+    if (candidate.pinned) {
+      acceptedIds.add(candidate.id);
+      acceptedBoxes.push(box);
+      continue;
+    }
+    if (unpinnedCount >= maxLabels) continue;
+    let collides = false;
+    for (const existing of acceptedBoxes) {
+      if (boxesOverlap(box, existing)) {
+        collides = true;
+        break;
+      }
+    }
+    if (!collides) {
+      acceptedIds.add(candidate.id);
+      acceptedBoxes.push(box);
+      unpinnedCount += 1;
+    }
+  }
+
+  return acceptedIds;
+}
+
+export function resolveZoomLabelBudget(
+  zoom: number,
+  nodeCount: number,
+): { maxLabels: number; maxChars: number } {
+  const level = Number.isFinite(zoom) ? zoom : 0.6;
+  if (nodeCount <= LABEL_ALL_BELOW) {
+    return { maxLabels: nodeCount, maxChars: level >= 1.25 ? 48 : MAX_OVERVIEW_LABEL_CHARS };
+  }
+  if (level < 0.75) {
+    return { maxLabels: Math.min(18, MAX_OVERVIEW_HUB_LABELS), maxChars: MAX_OVERVIEW_LABEL_CHARS };
+  }
+  if (level < 1.25) {
+    return { maxLabels: 36, maxChars: MAX_OVERVIEW_LABEL_CHARS };
+  }
+  return { maxLabels: 90, maxChars: 42 };
+}
 
 export interface GraphElementOptions {
   localizeNodeLabel: (node: KnowledgeGraphNode) => string;
@@ -226,15 +364,38 @@ export function buildGraphElements(
   const colorMode = options.colorMode ?? 'category';
   const degreeByNode = options.degreeByNode
     ?? computeDegreeByNode(snapshot.nodes, snapshot.edges, { excludeAnnotations: true });
-  const sizes = snapshot.nodes.map((node) => node.size ?? 28).sort((left, right) => right - left);
   const labelAll = snapshot.nodes.length <= LABEL_ALL_BELOW;
-  const hubCount = Math.max(1, Math.round(sizes.length * HUB_LABEL_RATIO));
-  const hubCutoff = sizes[Math.min(sizes.length - 1, hubCount - 1)] ?? 0;
+  const hubBudget = Math.min(
+    MAX_OVERVIEW_HUB_LABELS,
+    Math.max(8, Math.round(snapshot.nodes.length * HUB_LABEL_RATIO)),
+  );
+  const initialHubIds = new Set<string>();
+  if (labelAll) {
+    for (const node of snapshot.nodes) initialHubIds.add(node.id);
+  } else {
+    const ranked = snapshot.nodes
+      .map((node) => ({
+        id: node.id,
+        degree: degreeByNode.get(node.id) ?? node.degree ?? 0,
+        size: node.size ?? 28,
+        isCluster: Boolean(node.isAggregatedCluster),
+      }))
+      .sort((left, right) => {
+        if (left.isCluster !== right.isCluster) return left.isCluster ? -1 : 1;
+        if (right.degree !== left.degree) return right.degree - left.degree;
+        if (right.size !== left.size) return right.size - left.size;
+        return left.id.localeCompare(right.id);
+      });
+    for (const item of ranked.slice(0, hubBudget)) {
+      initialHubIds.add(item.id);
+    }
+  }
   const pairCounts = computeEdgePairCounts(snapshot.edges);
 
   return [
     ...snapshot.nodes.map((node) => {
       const label = options.localizeNodeLabel(node);
+      const compactLabel = clampGraphLabel(label, MAX_OVERVIEW_LABEL_CHARS);
       const size = node.size ?? 28;
       const degree = degreeByNode.get(node.id) ?? node.degree ?? 0;
       const progress = node.type === 'paper' ? Number(node.readingProgress) || 0 : 0;
@@ -248,13 +409,14 @@ export function buildGraphElements(
           ...node,
           // 画布使用本地化标题；rawLabel 保留数据原文，供 locale 切换时就地更新。
           label,
+          compactLabel,
           rawLabel: node.label,
           size,
           degree,
           shape: resolveNodeShape(node.type),
           color: resolveNodeColor(node, colorMode),
-          // displayLabel 为画布实际绘制的文本；data(label) 保留给选中态与放大态使用。
-          displayLabel: labelAll || size >= hubCutoff ? label : '',
+          // displayLabel 为画布默认绘制的精简文本；data(label) 保留给选中/悬浮态展开完整标题。
+          displayLabel: initialHubIds.has(node.id) ? compactLabel : '',
           progressImage,
           hasProgress: progressImage ? 1 : 0,
         },
@@ -531,8 +693,18 @@ export function aggregateGraphByCategory(
   };
 }
 
-/** 位置持久化签名：节点/边 id 与布局版本共同决定一份坐标是否可复用。 */
-export function computeGraphSignature(snapshot: KnowledgeGraphSnapshot, layoutVersion = 1): string {
+export interface GraphSignatureContext {
+  layoutMode?: 'global' | 'local';
+  localLayout?: 'force' | 'radial';
+  localNodeId?: string;
+}
+
+/** 位置持久化签名：节点/边 id、布局版本以及局部模式/径向/中心共同决定一份坐标是否可复用。 */
+export function computeGraphSignature(
+  snapshot: KnowledgeGraphSnapshot,
+  layoutVersion = 1,
+  context?: GraphSignatureContext,
+): string {
   const nodeIds = snapshot.nodes.map((node) => node.id).sort();
   const edgeIds = snapshot.edges.map((edge) => edge.id).sort();
   let hash = 2166136261;
@@ -543,10 +715,91 @@ export function computeGraphSignature(snapshot: KnowledgeGraphSnapshot, layoutVe
     }
   };
   feed(`v${layoutVersion}|${snapshot.metadata?.graphQuality?.geometryVersion ?? ''}|`);
+  if (context) {
+    feed(`mode:${context.layoutMode ?? ''}|local:${context.localLayout ?? ''}|center:${context.localNodeId ?? ''}|`);
+  }
   for (const id of nodeIds) feed(`${id}\u0001`);
   feed('\u0002');
   for (const id of edgeIds) feed(`${id}\u0001`);
   return `${nodeIds.length}-${edgeIds.length}-${(hash >>> 0).toString(36)}`;
+}
+
+export function countIsolatedPaperNodes(snapshot: KnowledgeGraphSnapshot | null | undefined): number {
+  if (!snapshot) return 0;
+  const connected = new Set<string>();
+  for (const edge of snapshot.edges) {
+    connected.add(edge.source);
+    connected.add(edge.target);
+  }
+  let count = 0;
+  for (const node of snapshot.nodes) {
+    if (node.type === 'paper' && !node.isAggregatedCluster && !connected.has(node.id)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function collapseIsolatedPaperNodes(
+  snapshot: KnowledgeGraphSnapshot,
+  options: { label: string; subtitle?: string },
+): { snapshot: KnowledgeGraphSnapshot; isolatedCount: number; isolatedPaperIds: string[] } {
+  const connected = new Set<string>();
+  for (const edge of snapshot.edges) {
+    connected.add(edge.source);
+    connected.add(edge.target);
+  }
+  const isolatedNodes: KnowledgeGraphNode[] = [];
+  const keptNodes: KnowledgeGraphNode[] = [];
+  for (const node of snapshot.nodes) {
+    if (node.type === 'paper' && !node.isAggregatedCluster && !connected.has(node.id)) {
+      isolatedNodes.push(node);
+    } else {
+      keptNodes.push(node);
+    }
+  }
+  if (isolatedNodes.length === 0) {
+    return { snapshot, isolatedCount: 0, isolatedPaperIds: [] };
+  }
+  const isolatedPaperIds = isolatedNodes
+    .map((node) => node.paperId || (node.id.startsWith('paper:') ? node.id.slice('paper:'.length) : node.id))
+    .filter(Boolean);
+  const clusterNode: KnowledgeGraphNode = {
+    id: UNLINKED_PAPERS_CLUSTER_ID,
+    type: 'category',
+    label: options.label,
+    subtitle: options.subtitle,
+    size: Math.min(54, 26 + Math.sqrt(isolatedNodes.length) * 4),
+    degree: 0,
+    paperCount: isolatedNodes.length,
+    paperIds: isolatedPaperIds,
+    isAggregatedCluster: true,
+    clusterKey: UNLINKED_PAPERS_CLUSTER_KEY,
+    color: UNCATEGORIZED_COLOR,
+  };
+  return {
+    snapshot: {
+      ...snapshot,
+      nodes: [...keptNodes, clusterNode],
+    },
+    isolatedCount: isolatedNodes.length,
+    isolatedPaperIds,
+  };
+}
+
+export function isLocalNodeCompatibleWithNodeTypes(
+  localNodeId: string,
+  enabledNodeTypes: Readonly<Record<KnowledgeGraphNodeType, boolean>>,
+): boolean {
+  const normalized = String(localNodeId || '').trim();
+  if (!normalized) return true;
+  if (normalized.startsWith('paper:')) return Boolean(enabledNodeTypes.paper);
+  if (normalized.startsWith('note:')) return Boolean(enabledNodeTypes.note);
+  if (normalized.startsWith('tag:')) return Boolean(enabledNodeTypes.tag);
+  if (normalized.startsWith('category:')) return Boolean(enabledNodeTypes.category);
+  if (normalized.startsWith('reference:')) return Boolean(enabledNodeTypes.reference);
+  if (normalized.startsWith('institution:')) return Boolean(enabledNodeTypes.institution);
+  return true;
 }
 
 export function resolveAggregatedClusterKey(
@@ -565,8 +818,12 @@ export function isLegendTypeButtonDisabled(enabled: boolean, baseCount: number):
   return enabled && baseCount === 0;
 }
 
-export function shouldRefreshOnWorkspaceActivate(wasActive: boolean, isActive: boolean): boolean {
-  return !wasActive && isActive;
+export function shouldRefreshOnWorkspaceActivate(
+  wasActive: boolean,
+  isActive: boolean,
+  dirtyWhileHidden = true,
+): boolean {
+  return !wasActive && isActive && dirtyWhileHidden;
 }
 
 export function shouldHideEdgesOnViewport(nodeCount: number): boolean {

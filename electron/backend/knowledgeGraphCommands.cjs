@@ -16,7 +16,6 @@ const {
   writeRelationStore,
 } = require('./graphRelationStore.cjs');
 const { buildEmbeddingModelKey, resolveEmbeddingConfigFromDocument } = require('../../src/shared/embeddingConfig.cjs');
-const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
 const { DOCUMENT_GEOMETRY_VERSION } = require('./rag/retrieval.cjs');
 const { aggregateRagIndexStatus, groupRagIndexStatuses } = require('../../src/shared/ragIndexStatus.cjs');
 const { MINERU_RAG_EXTRACTOR_VERSION } = require('../../src/shared/ragIndexVersions.cjs');
@@ -76,12 +75,21 @@ function normalizeLimit(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.trunc(number)));
 }
 
-function resolveRagEmbeddingModelKey(appPaths) {
+function resolveRagEmbeddingModelKey(appPaths, appSettings = null) {
   try {
-    const raw = JSON.parse(fs.readFileSync(appPaths.configPath, 'utf8'));
+    // KG-07: embedding model key only depends on non-secret settings (baseUrl, model, dimensions).
+    // Read from in-memory appSettings when available and NEVER invoke safeStorage decrypt on unrelated secrets.
+    let settings = null;
+    if (appSettings && typeof appSettings.getPublic === 'function') {
+      settings = appSettings.getPublic()?.settings || null;
+    }
+    if (!settings && appPaths?.configPath) {
+      const raw = JSON.parse(fs.readFileSync(appPaths.configPath, 'utf8'));
+      settings = raw?.settings || {};
+    }
     const config = resolveEmbeddingConfigFromDocument({
-      settings: raw.settings || {},
-      secrets: resolveReaderConfigSecrets(raw, appPaths) || {},
+      settings: settings || {},
+      secrets: {},
     }, { requireApiKey: false });
     return config ? buildEmbeddingModelKey(config) : null;
   } catch {
@@ -263,9 +271,33 @@ function tokenizeTitleForIndex(titleKey) {
   return tokens;
 }
 
+function extractYearNumbers(value) {
+  const matches = String(value ?? '').match(/\b(1[89]\d{2}|20\d{2})\b/g) ?? [];
+  const unique = [];
+  const seen = new Set();
+  for (const match of matches) {
+    const year = Number(match);
+    if (!Number.isFinite(year) || seen.has(year)) continue;
+    seen.add(year);
+    unique.push(year);
+  }
+  return unique;
+}
+
 function extractYearNumber(value) {
-  const match = String(value ?? '').match(/\b(1[89]\d{2}|20\d{2})\b/);
-  return match ? Number(match[1]) : null;
+  const years = extractYearNumbers(value);
+  return years.length > 0 ? years[0] : null;
+}
+
+function extractFirstAuthorSurname(authorsValue) {
+  const firstAuthor = Array.isArray(authorsValue) && authorsValue.length > 0
+    ? [authorsValue[0]]
+    : (typeof authorsValue === 'string' && authorsValue.trim()
+      ? authorsValue.split(/\s*(?:;| and |&)\s*/i)[0]
+      : null);
+  if (!firstAuthor) return '';
+  const surnames = extractAuthorSurnames(firstAuthor);
+  return surnames.size > 0 ? [...surnames][0] : '';
 }
 
 function extractAuthorSurnames(authorsValue) {
@@ -340,9 +372,10 @@ function normalizeReferenceCandidate(value) {
     return null;
   }
 
-  const year = typeof value === 'object'
-    ? extractYearNumber(value.year) ?? extractYearNumber(rawText)
-    : extractYearNumber(rawText);
+  const explicitYears = typeof value === 'object' ? extractYearNumbers(value.year) : [];
+  const rawYears = extractYearNumbers(rawText);
+  const years = [...new Set([...explicitYears, ...rawYears])];
+  const year = years.length > 0 ? years[0] : null;
   const authors = typeof value === 'object' ? cleanString(value.authors) : '';
 
   return {
@@ -350,6 +383,7 @@ function normalizeReferenceCandidate(value) {
     title: title.slice(0, 260),
     hasStructuredTitle: Boolean(objectTitle),
     year: year ? String(year) : '',
+    years,
     authors,
     raw: rawText.slice(0, 600),
   };
@@ -466,6 +500,7 @@ function buildLocalPaperReferenceIndex(papers) {
       key: titleKey,
       year: extractYearNumber(paper.year),
       authorSurnames: extractAuthorSurnames(paper.authors),
+      firstAuthorSurname: extractFirstAuthorSurname(paper.authors),
       tokens,
       isDerivativeTitle: DERIVATIVE_TITLE_RE.test(titleKey),
       paper,
@@ -499,6 +534,24 @@ function hasSetIntersection(left, right) {
   return false;
 }
 
+function yearsCompatible(candidateYears, targetYear, { allowEditionGap = false } = {}) {
+  if (!targetYear || !Array.isArray(candidateYears) || candidateYears.length === 0) {
+    return true;
+  }
+  if (candidateYears.some((year) => Math.abs(year - targetYear) <= 1)) {
+    return true;
+  }
+  return Boolean(allowEditionGap);
+}
+
+function candidateMatchesFirstAuthor(candidateSurnames, rawTokenSet, entry) {
+  if (!entry?.firstAuthorSurname) return false;
+  if (candidateSurnames.size > 0) {
+    return candidateSurnames.has(entry.firstAuthorSurname);
+  }
+  return rawTokenSet.has(entry.firstAuthorSurname);
+}
+
 function findReferencedPaper(candidate, paper, refIndex) {
   if (!candidate || !refIndex) return null;
 
@@ -510,16 +563,27 @@ function findReferencedPaper(candidate, paper, refIndex) {
   const titleKey = normalizeTitleKey(candidate.title);
   if (!titleKey) return null;
 
-  const candidateYear = extractYearNumber(candidate.year);
+  // KG-04: extract ALL 4-digit years from year + raw reference text (fixes web access-date year mismatch).
+  const candidateYears = [
+    ...new Set([
+      ...(Array.isArray(candidate.years) ? candidate.years : []),
+      ...extractYearNumbers(candidate.year),
+      ...extractYearNumbers(candidate.raw),
+    ]),
+  ];
   const candidateSurnames = extractAuthorSurnames(candidate.authors);
+  const rawTokenSet = new Set(
+    normalizeTitleKey(candidate.raw || candidate.title).split(/\s+/).filter((token) => token.length >= 2),
+  );
 
   const exactList = refIndex.entriesByExactTitle?.get(titleKey) ?? [];
   for (const exact of exactList) {
     if (exact.id === paper.id) continue;
-    if (candidateYear && exact.year && Math.abs(candidateYear - exact.year) > 1) continue;
     if (candidateSurnames.size > 0 && exact.authorSurnames.size > 0 && !hasSetIntersection(candidateSurnames, exact.authorSurnames)) {
       continue;
     }
+    const allowEditionGap = titleKey.length >= 28 && candidateMatchesFirstAuthor(candidateSurnames, rawTokenSet, exact);
+    if (!yearsCompatible(candidateYears, exact.year, { allowEditionGap })) continue;
     return exact.paper;
   }
 
@@ -552,10 +616,15 @@ function findReferencedPaper(candidate, paper, refIndex) {
     const entry = refIndex.entries[entryIdx];
     if (!entry || entry.id === paper.id || entry.key.length < 18) continue;
     if (candidateIsDerivative !== entry.isDerivativeTitle) continue;
-    if (candidateYear && entry.year && Math.abs(candidateYear - entry.year) > 1) continue;
     if (candidateSurnames.size > 0 && entry.authorSurnames.size > 0 && !hasSetIntersection(candidateSurnames, entry.authorSurnames)) {
       continue;
     }
+
+    const containsLongExactTitle = !candidate.hasStructuredTitle
+      && entry.key.length >= 28
+      && titleKey.includes(entry.key);
+    const allowEditionGap = containsLongExactTitle && candidateMatchesFirstAuthor(candidateSurnames, rawTokenSet, entry);
+    if (!yearsCompatible(candidateYears, entry.year, { allowEditionGap })) continue;
 
     let overlap = 0;
     for (const token of qTokens) {
@@ -666,7 +735,7 @@ const GROUP_TAG_PREFIX_RE = /^(?:组|课题组|团队|group)\s*[:：]\s*(.+)$/i;
  * Extract normalized institution / research-group entries for one paper.
  * Priority: author ROR ID -> author affiliation segments -> paper.institution -> `组:<name>` tags.
  */
-function extractPaperInstitutions(paper, { includeGroupTags = true } = {}) {
+function extractPaperInstitutions(paper, { includeGroupTags = true, aliasMap = null } = {}) {
   const results = new Map();
   let hasAffiliation = false;
   let hasRor = false;
@@ -693,7 +762,8 @@ function extractPaperInstitutions(paper, { includeGroupTags = true } = {}) {
   for (const author of Array.isArray(paper?.authors) ? paper.authors : []) {
     const rawAff = cleanString(author?.affiliation);
     const rorId = normalizeRorId(author?.rorId ?? author?.ror_id);
-    const authorKey = normalizeAuthorKey(author);
+    const resolvedIdentity = resolveAuthorIdentity(author, aliasMap);
+    const authorKey = resolvedIdentity.key || normalizeAuthorKey(author);
     if (rawAff) hasAffiliation = true;
     if (rorId) hasRor = true;
 
@@ -751,6 +821,101 @@ function extractPaperInstitutions(paper, { includeGroupTags = true } = {}) {
   };
 }
 
+// KG-07: cache computed local citation edges across snapshot builds keyed by
+// papers + paper_references fingerprint so filter/perspective/search changes
+// do not re-run O(R) reference matching over thousands of rows.
+const computedCitationEdgesCache = new Map();
+const MAX_CITATION_EDGE_CACHE_ENTRIES = 4;
+
+function computePapersCitationFingerprint(papers) {
+  let h1 = 2166136261;
+  let h2 = 33554467;
+  const feed = (str) => {
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 16777619);
+      h2 ^= (code + i) & 0xffff;
+      h2 = Math.imul(h2, 2654435761);
+    }
+  };
+  feed(`p:${papers.length}\u0001`);
+  for (const paper of papers) {
+    const firstAuthor = Array.isArray(paper.authors) && paper.authors.length > 0
+      ? cleanString(typeof paper.authors[0] === 'string' ? paper.authors[0] : paper.authors[0]?.name)
+      : '';
+    feed(`${paper.id}|${cleanString(paper.doi)}|${cleanString(paper.year)}|${cleanString(paper.title)}|${firstAuthor}\u0001`);
+  }
+  return `${(h1 >>> 0).toString(36)}-${(h2 >>> 0).toString(36)}`;
+}
+
+function resolveCitationEdgesCached(store, papers, referenceIndex) {
+  const db = typeof store?.getDatabase === 'function' ? (() => {
+    try {
+      const candidate = store.getDatabase();
+      return candidate && candidate.isOpen ? candidate : null;
+    } catch {
+      return null;
+    }
+  })() : null;
+
+  let cacheKey = '';
+  if (db) {
+    try {
+      const refStat = db.prepare(
+        'SELECT COUNT(*) AS cnt, COALESCE(MAX(fetched_at), 0) AS maxFetched FROM paper_references',
+      ).get();
+      let dbId = '';
+      try {
+        dbId = typeof db.location === 'function' ? cleanString(db.location()) : '';
+      } catch {}
+      cacheKey = `${dbId || 'mem'}\u0000${computePapersCitationFingerprint(papers)}\u0000${Number(refStat?.cnt) || 0}:${Number(refStat?.maxFetched) || 0}`;
+      const cached = computedCitationEdgesCache.get(cacheKey);
+      if (cached) {
+        return cached;
+      }
+    } catch {
+      cacheKey = '';
+    }
+  }
+
+  const index = referenceIndex || buildLocalPaperReferenceIndex(papers);
+  const referencesByPaperId = referenceCandidatesFromCache(store, papers);
+  const resolved = [];
+  const seenEdges = new Set();
+
+  for (const paper of papers) {
+    const references = referencesByPaperId.get(paper.id) ?? extractPaperReferenceCandidates(paper);
+    for (const reference of references) {
+      const targetPaper = findReferencedPaper(reference, paper, index);
+      if (!targetPaper || targetPaper.id === paper.id) continue;
+      const pairKey = `${paper.id}->${targetPaper.id}`;
+      if (seenEdges.has(pairKey)) continue;
+      seenEdges.add(pairKey);
+      resolved.push({
+        sourcePaperId: paper.id,
+        targetPaperId: targetPaper.id,
+        description: reference.raw || reference.title || reference.doi || '',
+      });
+    }
+  }
+
+  if (cacheKey) {
+    computedCitationEdgesCache.set(cacheKey, resolved);
+    while (computedCitationEdgesCache.size > MAX_CITATION_EDGE_CACHE_ENTRIES) {
+      const oldest = computedCitationEdgesCache.keys().next().value;
+      if (oldest === undefined) break;
+      computedCitationEdgesCache.delete(oldest);
+    }
+  }
+
+  return resolved;
+}
+
+function clearComputedCitationEdgesCache() {
+  computedCitationEdgesCache.clear();
+}
+
 function buildInstitutionPerspectiveSnapshot({
   library,
   store,
@@ -765,6 +930,9 @@ function buildInstitutionPerspectiveSnapshot({
   const edges = new Map();
   const instStats = new Map();
   const paperInstitutionIds = new Map();
+  const aliasMap = typeof store?.listAuthorAliases === 'function'
+    ? buildAuthorAliasMap(store.listAuthorAliases())
+    : null;
 
   let papersWithAffiliation = 0;
   let papersWithRor = 0;
@@ -772,7 +940,7 @@ function buildInstitutionPerspectiveSnapshot({
   let papersCovered = 0;
 
   for (const paper of library.papers) {
-    const extracted = extractPaperInstitutions(paper, { includeGroupTags: true });
+    const extracted = extractPaperInstitutions(paper, { includeGroupTags: true, aliasMap });
     if (extracted.hasAffiliation) papersWithAffiliation += 1;
     if (extracted.hasRor) papersWithRor += 1;
     if (extracted.hasGroupTag) papersWithGroupTag += 1;
@@ -862,30 +1030,27 @@ function buildInstitutionPerspectiveSnapshot({
     });
   }
 
-  // Cross-institution internal citation edges
-  const referenceIndex = buildLocalPaperReferenceIndex(library.papers);
-  const referencesByPaperId = referenceCandidatesFromCache(store, library.papers);
+  // Cross-institution internal citation edges (reusing cached citation resolution)
+  const paperTitleById = new Map(library.papers.map((paper) => [paper.id, paper.title]));
   const citePairs = new Map();
-  for (const paper of library.papers) {
-    const sourceInsts = paperInstitutionIds.get(paper.id) ?? [];
+  const localCitations = resolveCitationEdgesCached(store, library.papers, null);
+  for (const citation of localCitations) {
+    const sourceInsts = paperInstitutionIds.get(citation.sourcePaperId) ?? [];
     if (sourceInsts.length === 0) continue;
-    const references = referencesByPaperId.get(paper.id) ?? extractPaperReferenceCandidates(paper);
-    for (const reference of references) {
-      const targetPaper = findReferencedPaper(reference, paper, referenceIndex);
-      if (!targetPaper) continue;
-      const targetInsts = paperInstitutionIds.get(targetPaper.id) ?? [];
-      if (targetInsts.length === 0) continue;
-      for (const sourceInst of sourceInsts) {
-        for (const targetInst of targetInsts) {
-          if (sourceInst === targetInst) continue;
-          const pairKey = `${sourceInst}->${targetInst}`;
-          let entry = citePairs.get(pairKey);
-          if (!entry) {
-            entry = { source: sourceInst, target: targetInst, pairs: new Set() };
-            citePairs.set(pairKey, entry);
-          }
-          entry.pairs.add(`${paper.title} -> ${targetPaper.title}`);
+    const targetInsts = paperInstitutionIds.get(citation.targetPaperId) ?? [];
+    if (targetInsts.length === 0) continue;
+    const sourceTitle = paperTitleById.get(citation.sourcePaperId) || citation.sourcePaperId;
+    const targetTitle = paperTitleById.get(citation.targetPaperId) || citation.targetPaperId;
+    for (const sourceInst of sourceInsts) {
+      for (const targetInst of targetInsts) {
+        if (sourceInst === targetInst) continue;
+        const pairKey = `${sourceInst}->${targetInst}`;
+        let entry = citePairs.get(pairKey);
+        if (!entry) {
+          entry = { source: sourceInst, target: targetInst, pairs: new Set() };
+          citePairs.set(pairKey, entry);
         }
+        entry.pairs.add(`${sourceTitle} -> ${targetTitle}`);
       }
     }
   }
@@ -1332,7 +1497,7 @@ function buildSemanticEdgeExplanation(sourcePaper, targetPaper, { citedTargetsBy
 }
 
 async function createKnowledgeGraphSnapshot(context, request = {}) {
-  const { appPaths, noteStore, ragStore, store } = context;
+  const { appPaths, appSettings, noteStore, ragStore, store } = context;
   const includePapers = normalizeBoolean(request.includePapers, true);
   const includeNotes = normalizeBoolean(request.includeNotes, true);
   const includeTags = normalizeBoolean(request.includeTags, true);
@@ -1352,7 +1517,7 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
   const embeddingMinCenteredCosine = Number.isFinite(Number(request.embeddingMinCenteredCosine))
     ? Math.max(-1, Math.min(1, Number(request.embeddingMinCenteredCosine)))
     : undefined;
-  const embeddingModelKey = resolveRagEmbeddingModelKey(appPaths);
+  const embeddingModelKey = resolveRagEmbeddingModelKey(appPaths, appSettings);
   const search = cleanString(request.search).toLowerCase();
   const localNodeId = cleanString(request.localNodeId);
   const localDepth = normalizeLimit(request.localDepth, 1, 0, 4);
@@ -1368,7 +1533,10 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
     1,
     MAX_GRAPH_EDGE_LIMIT_PER_NODE,
   );
-  const library = store.load();
+  // KG-07: use lightweight loadGraphProjection() when available so abstracts/attachments are never hydrated.
+  const library = typeof store?.loadGraphProjection === 'function'
+    ? store.loadGraphProjection()
+    : store.load();
   const perspective = cleanString(request.perspective);
   if (perspective === 'institution') {
     let semanticIndexed = 0;
@@ -1460,7 +1628,6 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
   const categoryNameById = new Map(
     library.categories.map((category) => [category.id, category.name]),
   );
-  const referenceIndex = buildLocalPaperReferenceIndex(library.papers);
   const paperIdByReference = new Map();
 
   for (const paper of library.papers) {
@@ -1677,39 +1844,25 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
   const citedTargetsByPaper = new Map();
   const citersByPaper = new Map();
   if (includeReferences) {
-    const referencesByPaperId = referenceCandidatesFromCache(store, library.papers);
-
-    for (const paper of library.papers) {
-      const source = paperNodeId(paper.id);
-      if (!nodes.has(source)) continue;
-
-      const references = referencesByPaperId.get(paper.id) ?? extractPaperReferenceCandidates(paper);
-      for (const reference of references) {
-        const targetPaper = findReferencedPaper(reference, paper, referenceIndex);
-
-        if (targetPaper) {
-          const target = paperNodeId(targetPaper.id);
-          if (!nodes.has(target)) continue;
-          const edgeId = uniqueEdgeId('paper_cites_paper', source, target);
-          edges.set(edgeId, {
-            id: edgeId,
-            source,
-            target,
-            type: 'paper_cites_paper',
-            label: 'cites',
-            description: reference.raw || reference.title || reference.doi,
-            weight: 0.78,
-          });
-          if (!citedTargetsByPaper.has(paper.id)) citedTargetsByPaper.set(paper.id, new Set());
-          citedTargetsByPaper.get(paper.id).add(targetPaper.id);
-          if (!citersByPaper.has(targetPaper.id)) citersByPaper.set(targetPaper.id, new Set());
-          citersByPaper.get(targetPaper.id).add(paper.id);
-          continue;
-        }
-
-        // Crossref may return many references that are outside the local library.
-        // Keep them in the cache, but only surface references that resolve to local papers.
-      }
+    const localCitations = resolveCitationEdgesCached(store, library.papers, null);
+    for (const citation of localCitations) {
+      const source = paperNodeId(citation.sourcePaperId);
+      const target = paperNodeId(citation.targetPaperId);
+      if (!nodes.has(source) || !nodes.has(target)) continue;
+      const edgeId = uniqueEdgeId('paper_cites_paper', source, target);
+      edges.set(edgeId, {
+        id: edgeId,
+        source,
+        target,
+        type: 'paper_cites_paper',
+        label: 'cites',
+        description: citation.description,
+        weight: 0.78,
+      });
+      if (!citedTargetsByPaper.has(citation.sourcePaperId)) citedTargetsByPaper.set(citation.sourcePaperId, new Set());
+      citedTargetsByPaper.get(citation.sourcePaperId).add(citation.targetPaperId);
+      if (!citersByPaper.has(citation.targetPaperId)) citersByPaper.set(citation.targetPaperId, new Set());
+      citersByPaper.get(citation.targetPaperId).add(citation.sourcePaperId);
     }
   }
 
@@ -1898,6 +2051,91 @@ async function createKnowledgeGraphSnapshot(context, request = {}) {
   };
 }
 
+function assertDesktopGraphEndpointExists(context, nodeId) {
+  const raw = cleanString(nodeId);
+  if (!raw) return;
+  if (raw.startsWith('paper:') || raw.startsWith('native-library:')) {
+    const paperId = normalizePaperReferenceId(raw);
+    const store = context?.store;
+    if (!store) return;
+    let exists = true;
+    if (typeof store.getPaper === 'function') {
+      exists = Boolean(store.getPaper(paperId));
+    } else if (typeof store.loadGraphProjection === 'function') {
+      exists = store.loadGraphProjection().papers.some((p) => p.id === paperId);
+    } else if (typeof store.load === 'function') {
+      exists = store.load().papers.some((p) => p.id === paperId);
+    }
+    if (!exists) {
+      throw Object.assign(new Error(`Graph paper node does not exist: ${raw}`), {
+        code: 'NODE_NOT_FOUND',
+        details: { nodeId: raw, kind: 'paper', paperId },
+      });
+    }
+    return;
+  }
+  if (raw.startsWith('note:')) {
+    const noteId = cleanString(raw.slice('note:'.length));
+    const noteStore = context?.noteStore;
+    if (!noteStore) return;
+    let exists = true;
+    if (typeof noteStore.getNote === 'function') {
+      const note = noteStore.getNote({ id: noteId });
+      exists = Boolean(note && !note.deletedAt);
+    } else if (typeof noteStore.listAllNotes === 'function') {
+      exists = noteStore.listAllNotes().some((n) => n.id === noteId && !n.deletedAt);
+    } else if (typeof noteStore.listNotes === 'function') {
+      exists = noteStore.listNotes({ limit: 5000 }).some((n) => n.id === noteId && !n.deletedAt);
+    }
+    if (!exists) {
+      throw Object.assign(new Error(`Graph note node does not exist: ${raw}`), {
+        code: 'NODE_NOT_FOUND',
+        details: { nodeId: raw, kind: 'note', noteId },
+      });
+    }
+  }
+}
+
+function filterLiveDesktopRelations(context, relations) {
+  if (!Array.isArray(relations) || relations.length === 0) return [];
+  const store = context?.store;
+  const noteStore = context?.noteStore;
+  let livePaperIds = null;
+  let liveNoteIds = null;
+
+  if (store) {
+    if (typeof store.loadGraphProjection === 'function') {
+      livePaperIds = new Set(store.loadGraphProjection().papers.map((p) => p.id));
+    } else if (typeof store.load === 'function') {
+      livePaperIds = new Set(store.load().papers.map((p) => p.id));
+    }
+  }
+  if (noteStore) {
+    const list = typeof noteStore.listAllNotes === 'function'
+      ? noteStore.listAllNotes()
+      : (typeof noteStore.listNotes === 'function' ? noteStore.listNotes({ limit: 5000 }) : null);
+    if (Array.isArray(list)) {
+      liveNoteIds = new Set(list.filter((n) => !n.deletedAt).map((n) => n.id));
+    }
+  }
+
+  const endpointAlive = (nodeId) => {
+    const raw = cleanString(nodeId);
+    if (!raw) return false;
+    if (raw.startsWith('paper:') || raw.startsWith('native-library:')) {
+      if (!livePaperIds) return true;
+      return livePaperIds.has(normalizePaperReferenceId(raw));
+    }
+    if (raw.startsWith('note:')) {
+      if (!liveNoteIds) return true;
+      return liveNoteIds.has(cleanString(raw.slice('note:'.length)));
+    }
+    return true;
+  };
+
+  return relations.filter((rel) => endpointAlive(rel.source) && endpointAlive(rel.target));
+}
+
 function createKnowledgeGraphCommands(context) {
   const snapshotCache = context?.graphSnapshotCache ?? createGraphSnapshotCache();
 
@@ -1916,28 +2154,46 @@ function createKnowledgeGraphCommands(context) {
     },
     knowledge_graph_invalidate_cache() {
       snapshotCache.invalidate();
+      clearComputedCitationEdgesCache();
       return { invalidated: true, ...snapshotCache.stats() };
     },
     knowledge_graph_cache_stats() {
       return snapshotCache.stats();
     },
     knowledge_graph_list_relations() {
-      return listCustomRelations(context.appPaths, { db: getStoreDatabase(context) });
+      const relations = listCustomRelations(context.appPaths, { db: getStoreDatabase(context) });
+      return filterLiveDesktopRelations(context, relations);
     },
     /** @param {{ request?: Record<string, any> }} args */
     knowledge_graph_create_relation({ request = {} }) {
+      const source = cleanString(request.source || request.sourceId);
+      const target = cleanString(request.target || request.targetId);
       const relation = createRelation(context.appPaths, request, {
         db: getStoreDatabase(context),
         allowUpsertById: true,
+        beforeCommit: () => {
+          assertDesktopGraphEndpointExists(context, source);
+          assertDesktopGraphEndpointExists(context, target);
+        },
       });
       snapshotCache.invalidate();
       return relation;
     },
-    /** @param {{ relationId?: string; request?: Record<string, any> }} args */
-    knowledge_graph_update_relation({ relationId = '', request = {} }) {
+    /** @param {{ relationId?: string; request?: Record<string, any>; expectedUpdatedAt?: number }} args */
+    knowledge_graph_update_relation({ relationId = '', request = {}, expectedUpdatedAt } = {}) {
+      const targetId = cleanString(relationId);
+      const existing = listCustomRelations(context.appPaths, { db: getStoreDatabase(context) })
+        .find((rel) => rel.id === targetId);
+      if (existing) {
+        assertDesktopGraphEndpointExists(context, existing.source);
+        assertDesktopGraphEndpointExists(context, existing.target);
+      }
+      const resolvedExpectedUpdatedAt = expectedUpdatedAt !== undefined
+        ? expectedUpdatedAt
+        : request?.expectedUpdatedAt;
       const nextRelation = updateRelation(context.appPaths, relationId, request, {
         db: getStoreDatabase(context),
-        expectedUpdatedAt: request?.expectedUpdatedAt,
+        expectedUpdatedAt: resolvedExpectedUpdatedAt,
       });
       snapshotCache.invalidate();
       return nextRelation;
@@ -1964,11 +2220,13 @@ module.exports = {
   MAX_RELATION_LABEL_LENGTH,
   applyGraphBounds,
   buildLocalPaperReferenceIndex,
+  clearComputedCitationEdgesCache,
   createKnowledgeGraphCommands,
   createKnowledgeGraphSnapshot,
   extractDoiFromText,
   extractPaperInstitutions,
   extractPaperReferenceCandidates,
+  extractYearNumbers,
   findReferencedPaper,
   listCustomRelations,
   migrateRetiredAiRelations,
@@ -1978,5 +2236,7 @@ module.exports = {
   readRelationStore,
   referenceCandidatesFromCache,
   relationStorePath,
+  resolveCitationEdgesCached,
+  resolveRagEmbeddingModelKey,
   writeRelationStore,
 };

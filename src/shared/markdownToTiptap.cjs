@@ -492,17 +492,36 @@ function parseMarkdownToTiptap(markdown, options = {}) {
               needsFallbackLabel ? { ...anchorRecord, label: anchorLabel } : anchorRecord,
             ),
           );
-          const trailingQuoted = quoted.slice(1);
-          if (trailingQuoted.some((entry) => entry.trim())) {
-            const parsedTrailing = blocks(trailingQuoted);
-            if (parsedTrailing.length) {
-              result.push({ type: 'blockquote', content: parsedTrailing });
-            }
-          }
+          // 紧随 paperquay://anchor/<id> 的同引用块续行是 Vault 导出的只读原文摘录预览；
+          // 回导时始终以 canonical anchors[] 为唯一事实源（ADR-0002），不额外生成重复 blockquote。
           continue;
         }
         const parsed = blocks(quoted);
         result.push({ type: 'blockquote', content: parsed.length ? parsed : [{ type: 'paragraph' }] });
+        continue;
+      }
+      const taskItemMatch = line.match(/^(\s*)[-*+]\s+\[([ xX])\](?:\s+(.*)|\s*)$/);
+      if (taskItemMatch) {
+        const items = [];
+        const indent = taskItemMatch[1].length;
+        while (i < input.length) {
+          const item = input[i].match(/^(\s*)[-*+]\s+\[([ xX])\](?:\s+(.*)|\s*)$/);
+          if (!item || item[1].length !== indent) break;
+          const checked = item[2].toLowerCase() === 'x';
+          const firstLine = item[3] ?? '';
+          i += 1;
+          const body = firstLine ? [firstLine] : [];
+          while (i < input.length && input[i].startsWith(' '.repeat(indent + 2)) && input[i].trim()) {
+            body.push(input[i++].slice(indent + 2));
+          }
+          const parsedBody = blocks(body);
+          items.push({
+            type: 'taskItem',
+            attrs: { checked },
+            content: parsedBody.length ? parsedBody : [{ type: 'paragraph' }],
+          });
+        }
+        result.push({ type: 'taskList', content: items });
         continue;
       }
       const list = line.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
@@ -511,6 +530,7 @@ function parseMarkdownToTiptap(markdown, options = {}) {
         const items = [];
         const indent = list[1].length;
         while (i < input.length) {
+          if (!ordered && /^(\s*)[-*+]\s+\[([ xX])\](?:\s|$)/.test(input[i])) break;
           const item = input[i].match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
           if (!item || item[1].length !== indent || /^\d/.test(item[2]) !== ordered) break;
           i += 1;

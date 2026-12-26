@@ -84,8 +84,12 @@ async function loadLibraryView() {
           uiLanguage: 'export const useLocaleText = () => (zh) => zh;',
           library: `
             export const clearLibraryPaperRagIndex = async () => {};
+            export const countLibraryPapers = async () => 0;
             export const createSavedLibraryView = async () => ({ id: 'v', name: 'v' });
             export const deleteSavedLibraryView = async () => {};
+            export const listAllLibraryPaperIds = async () => [];
+            export const listAllLibraryPapers = async () => [];
+            export const updateLibraryPaper = async (paper) => paper;
             export const listLibraryCitationKeys = async () => [];
             export const listSavedLibraryViews = async () => [];
             export const updateSavedLibraryView = async () => ({ id: 'v', name: 'v' });
@@ -109,6 +113,10 @@ async function loadLibraryView() {
             export default function PdfFilenameNormalizeDialog() { return null; }
             export function PdfNamingSyncPromptBanner() { return null; }
             export function usePdfNamingSync() { return { prompt: null, dismissPrompt() {}, runSync() {} }; }
+          `,
+          AuthorAliasWorkbenchModal: `
+            export function AuthorAliasWorkbenchModal() { return null; }
+            export const OPEN_AUTHOR_ALIAS_WORKBENCH_EVENT = 'paperquay:open-author-alias-workbench';
           `,
           usePaperFileLocationMenu: 'export const usePaperFileLocationMenu = () => [];',
           useLibraryCatalog: `

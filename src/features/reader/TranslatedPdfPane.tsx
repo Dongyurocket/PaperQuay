@@ -1,6 +1,6 @@
-import { useCallback, useMemo, useState } from 'react';
-import { BookCopy, FilePlus2, Link2, Sparkles, Unlink2 } from 'lucide-react';
-import PdfViewer from '../pdf/PdfViewer';
+import { useCallback, useMemo, useRef, useState } from 'react';
+import { BookCopy, FilePlus2, Link2, Maximize2, Minus, Plus, Sparkles, Unlink2 } from 'lucide-react';
+import PdfViewer, { type PdfViewerZoomController } from '../pdf/PdfViewer';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { resolveTranslatedPanePageState } from './readerPdfPathSync.ts';
 import type {
@@ -15,6 +15,8 @@ interface TranslatedPdfPaneProps {
   /** 翻译版 PDF 本地路径；为空时渲染附加引导空状态 */
   translatedPdfPath: string;
   fileName?: string;
+  translatedPdfVariants?: Array<{ path: string; label: string }>;
+  onTranslatedPdfVariantChange?: (path: string) => void;
   /** 来自原版 PDF 栏的页码同步信号 */
   pageSyncSignal?: { context: string; page: number; token: number } | null;
   syncEnabled: boolean;
@@ -44,6 +46,8 @@ export default function TranslatedPdfPane({
   workspaceKey = '',
   translatedPdfPath,
   fileName = '',
+  translatedPdfVariants = [],
+  onTranslatedPdfVariantChange,
   pageSyncSignal = null,
   syncEnabled,
   onSyncEnabledChange,
@@ -64,6 +68,8 @@ export default function TranslatedPdfPane({
   );
   const [pageCountSnapshot, setPageCountSnapshot] = useState({ workspaceKey: '', path: '', count: 0 });
   const [pageSnapshot, setPageSnapshot] = useState({ workspaceKey: '', path: '', page: 1 });
+  const [zoomLabel, setZoomLabel] = useState(() => l('适合宽度', 'Fit width'));
+  const zoomControllerRef = useRef<PdfViewerZoomController | null>(null);
   const pageCount = resolveTranslatedPanePageState({
     workspaceKey,
     translatedPdfPath,
@@ -87,6 +93,15 @@ export default function TranslatedPdfPane({
     setPageSnapshot({ workspaceKey, path: translatedPdfPath, page });
     onPageChange?.(page);
   }, [onPageChange, translatedPdfPath, workspaceKey]);
+  const handleZoomOut = useCallback(() => {
+    zoomControllerRef.current?.zoomOut();
+  }, []);
+  const handleZoomIn = useCallback(() => {
+    zoomControllerRef.current?.zoomIn();
+  }, []);
+  const handleFitPage = useCallback(() => {
+    zoomControllerRef.current?.setZoomPreset('page-fit');
+  }, []);
 
   if (!translatedPdfPath) {
     return (
@@ -134,33 +149,76 @@ export default function TranslatedPdfPane({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {!hideToolbar ? <div className="pq-toolbar flex h-9 shrink-0 items-center justify-between gap-2 px-3">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <BookCopy className="h-3.5 w-3.5 shrink-0 text-[var(--pq-success)] " strokeWidth={1.9} />
-          <span className="shrink-0 text-[11px] font-semibold text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
-            {l('翻译版 PDF', 'Translated PDF')}
-          </span>
-          {fileName ? (
-            <span
-              className="truncate text-[11px] text-[var(--pq-text-faint)] dark:text-[var(--pq-text-faint)]"
-              title={fileName}
-            >
-              {fileName}
+      {!hideToolbar ? <div className="pq-toolbar pq-translated-pane-header flex h-9 shrink-0 items-center justify-between gap-2 overflow-hidden px-3">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <BookCopy className="h-3.5 w-3.5 shrink-0 text-[var(--pq-success)]" strokeWidth={1.9} />
+          <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+            <span className="pq-translated-pane-title min-w-0 truncate text-[11px] font-semibold text-[var(--pq-text-muted)]">
+              {l('翻译版 PDF', 'Translated PDF')}
             </span>
-          ) : null}
+            {fileName ? (
+              <span
+                className="pq-translated-pane-filename min-w-0 truncate text-[11px] text-[var(--pq-text-faint)]"
+                title={fileName}
+              >
+                {fileName}
+              </span>
+            ) : null}
+          </div>
           {pageCount > 0 ? (
-            <span className="shrink-0 text-[11px] text-[var(--pq-text-muted)]">
+            <span
+              data-testid="translated-pdf-page-indicator"
+              className="shrink-0 whitespace-nowrap text-[11px] text-[var(--pq-text-muted)]"
+            >
               {l(`第 ${Math.min(currentPage, pageCount)}/${pageCount} 页`, `Page ${Math.min(currentPage, pageCount)}/${pageCount}`)}
             </span>
           ) : null}
         </div>
-        <button
+        <div className="flex shrink-0 items-center gap-1">
+          {translatedPdfVariants.length > 1 ? (
+            <select
+              value={translatedPdfPath}
+              onChange={(event) => onTranslatedPdfVariantChange?.(event.target.value)}
+              aria-label={l('选择翻译版 PDF', 'Select translated PDF')}
+              className="h-6 max-w-28 min-w-0 rounded-md border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1.5 text-[11px] text-[var(--pq-text-muted)] focus-visible:border-[var(--pq-accent-border)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] focus-visible:ring-offset-1"
+            >
+              {translatedPdfVariants.map((variant) => <option key={variant.path} value={variant.path}>{variant.label}</option>)}
+            </select>
+          ) : null}
+          <div className="inline-flex h-6 items-center rounded-md border border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[11px] text-[var(--pq-text-muted)]" aria-label={l('翻译版 PDF 缩放', 'Translated PDF zoom')}>
+            <button
+              type="button"
+              onClick={handleZoomOut}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-l-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
+              aria-label={l('缩小', 'Zoom out')}
+            >
+              <Minus className="h-3 w-3" />
+            </button>
+            <span data-testid="translated-pdf-zoom-label" className="min-w-9 px-1 text-center whitespace-nowrap">{zoomLabel}</span>
+            <button
+              type="button"
+              onClick={handleZoomIn}
+              className="inline-flex h-6 w-6 items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
+              aria-label={l('放大', 'Zoom in')}
+            >
+              <Plus className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={handleFitPage}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-r-md border-l border-[var(--pq-border)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
+              aria-label={l('适合页面', 'Fit page')}
+            >
+              <Maximize2 className="h-3 w-3" />
+            </button>
+          </div>
+          <button
           type="button"
           onClick={() => onSyncEnabledChange(!syncEnabled)}
           className={
             syncEnabled
-              ? 'inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--pq-success)_40%,transparent)] bg-[var(--pq-success-bg)] px-2 text-[11px] font-medium text-[var(--pq-success)] transition '
-              : 'inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2 text-[11px] font-medium text-[var(--pq-text-muted)] transition'
+              ? 'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[color-mix(in_srgb,var(--pq-success)_40%,transparent)] bg-[var(--pq-success-bg)] px-2 text-[11px] font-medium text-[var(--pq-success)] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] focus-visible:ring-offset-1'
+              : 'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2 text-[11px] font-medium text-[var(--pq-text-muted)] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] focus-visible:ring-offset-1'
           }
           title={
             syncEnabled
@@ -174,13 +232,16 @@ export default function TranslatedPdfPane({
             <Unlink2 className="h-3 w-3" strokeWidth={2} />
           )}
           {l('滚动同步', 'Sync scroll')}
-        </button>
+          </button>
+        </div>
       </div> : null}
 
       <div className="min-h-0 flex-1">
         <PdfViewer
           pane="compare-translated"
           onPageCountChange={handlePageCountChange}
+          zoomControllerRef={zoomControllerRef}
+          onZoomLabelChange={setZoomLabel}
           source={source}
           pdfData={null}
           pageSyncSignal={syncEnabled ? pageSyncSignal : null}

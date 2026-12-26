@@ -45,6 +45,7 @@ export interface RetainPdfJob {
   createdAt: number;
   updatedAt: number;
   attachmentId: string;
+  sideBySideAttachmentId?: string;
   pageCountMismatch: { original: number; translated: number } | null;
 }
 
@@ -71,6 +72,8 @@ export interface RetainPdfStageActions {
 
 export interface RetainPdfTranslationEvent {
   phase: 'progress' | 'attached' | 'failed' | 'canceled';
+  variant?: 'standard' | 'sbs';
+  sideBySideAttachmentId?: string;
   job: RetainPdfJob;
   paper?: LiteraturePaper;
   pageCountMismatch?: { original: number; translated: number } | null;
@@ -189,7 +192,9 @@ export function bindRetainPdfBackgroundTasks(): () => void {
     const title = job.paperTitle?.trim() || paperId;
 
     if (payload.phase === 'attached') {
-      finishBackgroundTask(taskId);
+      if (payload.variant !== 'sbs') {
+        finishBackgroundTask(taskId);
+      }
       if (payload.paper) {
         emitNativePaperUpdated(payload.paper);
       }

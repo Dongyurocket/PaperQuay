@@ -6,7 +6,7 @@
  * 渲染层不再把整份 PDF 以 base64 经 IPC 送过来再用 pdf.js 解析——那会在大文件上
  * 产生数倍内存的字符串搬运，且把 PDF 字节暴露在渲染进程。这里在**主进程**读文件、
  * 用 pdf.js 的 legacy 构建解析第 1 页，只回传很小的 JSON（元数据 + 首页文本行 +
- * 页数）。标题/作者/DOI 的选择启发式仍留在渲染层，行为保持不变。
+ * 页数）。从完整首页提取 DOI，渲染层从候选行选择标题。
  *
  * 路径校验复用 fileCommands 的 pathPolicy：只允许已授权根目录/附件位置下的
  * 真实 `.pdf`，拒绝 UNC、设备路径、非 PDF、缺失文件与超大文件。
@@ -184,7 +184,7 @@ function isLowSignalLine(value) {
     /www\./i,
     /中国知网/i,
     /\bcnki\b/i,
-    /^doi[:：]/i,
+    /^doi\s*[:：]/i,
     /^摘要[:：]?$/i,
     /^abstract[:：]?$/i,
     /^关键词[:：]?$/i,
@@ -238,7 +238,6 @@ function collectPageLines(textContent) {
   return visualRows
     .flatMap(splitVisualRowByColumns)
     .map(lineFromItems)
-    .filter((line) => !isLowSignalLine(line.text))
     .sort((left, right) => {
       if (Math.abs(right.y - left.y) > 2.4) {
         return right.y - left.y;
@@ -341,6 +340,8 @@ function createPdfMetadataCommands(context = {}) {
         firstPage.cleanup?.();
       }
 
+      const firstPageText = normalizeWhitespace(lines.map((line) => line.text).join(' '));
+      const detectedDoi = firstPageText.match(/\b10\.\d{4,9}\/[-._;()/:A-Z0-9]+\b/i)?.[0] ?? null;
       return {
         numPages: pdfDocument.numPages,
         info: {
@@ -351,8 +352,9 @@ function createPdfMetadataCommands(context = {}) {
           creationDate: metadataString(info.CreationDate),
           modDate: metadataString(info.ModDate),
         },
-        firstPageText: normalizeWhitespace(lines.map((line) => line.text).join(' ')),
-        lines,
+        firstPageText,
+        detectedDoi,
+        lines: lines.filter((line) => !isLowSignalLine(line.text)),
       };
     } finally {
       try {

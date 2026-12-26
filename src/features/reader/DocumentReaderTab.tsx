@@ -3,13 +3,20 @@ import ReaderWorkspace from './ReaderWorkspace';
 import {
   type JumpToNoteAnchorEventDetail,
 } from '../../app/appEvents';
+import { savePdfReadingAppearancePreference } from '../../app/settings/appSettingsCache';
 import type { LiteratureCategory, LiteraturePaper } from '../../types/library';
 import type { RagAggregateStatus } from '../../services/ragIndexStatus';
 import type {
+  DocumentChatAttachment,
+  DocumentChatMessage,
+  MineruParseOverrides,
   PaperSummary,
+  PdfAreaCaptureResult,
+  PdfReadingAppearance,
   PositionedMineruBlock,
   ReaderSecrets,
   ReaderSettings,
+  SelectedExcerpt,
   TranslationDisplayMode,
   WorkspaceItem,
 } from '../../types/reader';
@@ -68,6 +75,8 @@ interface DocumentReaderTabProps {
 
 
 
+const NOOP_TOGGLE_LEFT_SIDEBAR = () => undefined;
+
 function DocumentReaderTab(props: DocumentReaderTabProps) {
   const state = useReaderTabState(props);
   const { activeBlockId, activePdfHighlight, activeQaSession, aiConfigured, annotations, assistantDetached, attachTranslatedPdfBusy, blockScrollSignal, currentDocument, distillPreview, distillPreviewAppendTarget, distillVisionAvailable, distillVisionBusy, error, flatBlocks, handlePdfDocumentErrorChange, handlePdfPageCountChange, hoveredBlockId, isActive, isDraggingSplitter, l, lRef, layoutRef, leftPaneWidthRatio, libraryOperation, libraryStorageDir, loading, locale, localeRef, mineruPath, notes, onAttachTranslatedPdf, onOpenPreferences, onOpenStandalonePdf, onReaderFontFamilyChange, onTranslationDisplayModeChange, overviewPaper, paperSummary, paperSummaryError, paperSummaryLoading, pdfData, pdfHighlightSignal, pdfSource, qaAnswerRenderMode, qaAttachments, qaError, qaGlobalSessions, qaInput, qaMessages, qaModelPresets, qaRagEnabled, qaReasoningEffort, qaRetrievalMode, retrievalCitations, retrievalMaxRounds, retrievalRound, retrievalSteps, retrievalTrace, qaRunningSessionIds, qaScopeMode, qaScopePaperIds, qaSessions, readingViewMode, screenshotBusy, selectedAnnotationId, selectedExcerpt, selectedQaPresetId, selectedQaSessionId, selectionDistilling, setQaAnswerRenderMode, setQaInput, setQaRagEnabled, setQaReasoningEffort, setQaRetrievalMode, setReadingViewMode, setWorkspaceStage, settings, statusMessage, summaryCacheLoading, summaryConfigured, translationTargetLanguageLabel, workspaceStage } = state;
@@ -82,11 +91,13 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
   const notesApi = useReaderNotes(state, documentApi);
   const annotationsApi = useReaderAnnotations(state, documentApi, notesApi);
   const qaApi = useReaderQa(state, documentApi, summaryApi, notesApi, annotationsApi);
-  const { activeBlockSummary, annotationSaveDirectory, availablePdfOptions, blockReparse, blockTranslations, canOpenOriginalPdf, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, handleTranslateSelectedExcerpt, mineruOutlineIndex, originalPdfPath, pdfReadingHeatmap, pdfScrollPosition, resetLayout, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal } = documentApi;
+  const { activeBlockSummary, annotationSaveDirectory, availablePdfOptions, blockReparse, blockTranslations, canOpenOriginalPdf, currentJsonName, currentLocalPdfPath, currentPdfName, currentPdfVariantLabel, handleAttachTranslatedPdf, handleBlockClick, handleBlockReparseApplied, handleBlocksReparseApplied, handleCancelDocumentTranslation, handleCloudParse, handleForceReparse, handleGenerateTranslatedPdf, handleOpenMineruJson, handleOpenOriginalPdf, handlePdfAnnotationSaveSuccess, handlePdfBlockHover, handlePdfBlockSelect, handlePdfReadingHeatmapChange, handlePdfScrollPositionChange, handleRetranslateBlock, handleSelectProjectPdf, handleSplitResizeStart, handleTranslateDocument, mineruOutlineIndex, originalPdfPath, pdfReadingHeatmap, pdfScrollPosition, resetLayout, selectedExcerptError, selectedExcerptTranslating, selectedExcerptTranslation, translatedCount, translating, translationCancelling, translationProgressCompleted, translationProgressTotal } = documentApi;
   const { handleGeneratePaperSummary } = summaryApi;
   const { activeExcerptCard, canReidentifyDistillPreview, reidentifiableDistillBlockIds, commitDistillPreview, distillCommitting, handleAddBlockToNote, handleAddSelectionToNote, handleAppendAssistantMessageToNote, handleCancelDistillPreview, handleDistillSelectionToNote, handleGenerateDistillPreview, handlePatchDistillPreview, handleReidentifyDistillPreview, handleSaveAssistantMessageAsNote, handleSaveSessionAsNote } = notesApi;
   const { handleAppendSelectedExcerptToQa, handleClearSelectedExcerpt, handleSelectAnnotation, handleTextSelect } = annotationsApi;
-  const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAttachAssistant, handleCaptureSystemScreenshotNative, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRefreshQaSessions, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSearchQaSessions, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolvePaperTitleByWorkspaceId, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
+  const { activeNoteTitle, chatFocusSignal, handleAddQaAttachments, handleAskAiAboutBlock, handleAssistantAddSelectionToNote, handleAssistantCancelCaptureScreenshot, handleAssistantCaptureScreenshot, handleAssistantSelectFileAttachments, handleAssistantSelectImageAttachments, handleAssistantTranslateSelectedExcerpt, handleAttachAssistant, handleCreateQaSession, handleDeleteQaMessage, handleDeleteQaSession, handleEditAndResendQaMessage, handleExportQaSessionMarkdown, handleLocateRagContextSlice, handleOpenCitationInNewTab, handlePreviewQaCitationContext, handleQaPresetChange, handleRefreshQaSessions, handleRegenerateQaMessage, handleRemoveAttachment, handleRenameQaSession, handleSearchQaSessions, handleSelectQaAttachments, handleSelectQaCitation, handleSelectQaSession, handleStopQa, handleSubmitQa, qaScopePaperOptions, ragContextCitation, resolvePaperTitleByWorkspaceId, selectedQaSessionLoading, setRagContextCitation, updateQaScope } = qaApi;
+
+  void handleSelectQaAttachments;
 
   const handleAskBlockInQa = useCallback(
     (block: PositionedMineruBlock) => {
@@ -99,6 +110,129 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
       void handleRetranslateBlock(block);
     },
     [handleRetranslateBlock],
+  );
+  const handleGenerateTranslatedPdfClick = useCallback(() => {
+    void handleGenerateTranslatedPdf();
+  }, [handleGenerateTranslatedPdf]);
+  const handleAttachTranslatedPdfClick = useCallback(() => {
+    void handleAttachTranslatedPdf();
+  }, [handleAttachTranslatedPdf]);
+  const handleOpenMineruJsonClick = useCallback(() => {
+    void handleOpenMineruJson();
+  }, [handleOpenMineruJson]);
+  const handleCloudParseClick = useCallback(() => {
+    void handleCloudParse();
+  }, [handleCloudParse]);
+  const handleForceReparseClick = useCallback(
+    (overrides?: MineruParseOverrides) => {
+      void handleForceReparse(overrides);
+    },
+    [handleForceReparse],
+  );
+  const handleTranslateDocumentClick = useCallback(() => {
+    void handleTranslateDocument();
+  }, [handleTranslateDocument]);
+  const handleDistillSelectionClick = useCallback(() => {
+    void handleDistillSelectionToNote();
+  }, [handleDistillSelectionToNote]);
+  const handleDistillSelectionAppendClick = useCallback(() => {
+    void handleDistillSelectionToNote({ appendToActiveCard: true });
+  }, [handleDistillSelectionToNote]);
+  const handleGenerateSummaryClick = useCallback(
+    (options?: { force?: boolean }) => {
+      void handleGeneratePaperSummary(true, options?.force);
+    },
+    [handleGeneratePaperSummary],
+  );
+  const handleSaveSessionAsNoteClick = useCallback(
+    (sessionId?: string) => {
+      void handleSaveSessionAsNote(sessionId);
+    },
+    [handleSaveSessionAsNote],
+  );
+  const handleRegenerateQaMessageClick = useCallback(
+    (messageId: string) => {
+      void handleRegenerateQaMessage(messageId);
+    },
+    [handleRegenerateQaMessage],
+  );
+  const handleEditAndResendQaMessageClick = useCallback(
+    (messageId: string, nextContent: string) => {
+      void handleEditAndResendQaMessage(messageId, nextContent);
+    },
+    [handleEditAndResendQaMessage],
+  );
+  const handleAppendAssistantMessageToNoteClick = useCallback(
+    (message: DocumentChatMessage) => {
+      void handleAppendAssistantMessageToNote(message);
+    },
+    [handleAppendAssistantMessageToNote],
+  );
+  const handleAppendSelectedExcerptToQaClick = useCallback(() => {
+    handleAppendSelectedExcerptToQa();
+  }, [handleAppendSelectedExcerptToQa]);
+  const handleGenerateDistillPreviewClick = useCallback(() => {
+    void handleGenerateDistillPreview();
+  }, [handleGenerateDistillPreview]);
+  const handleReidentifyDistillPreviewClick = useCallback(
+    (blockId?: string) => {
+      void handleReidentifyDistillPreview(blockId);
+    },
+    [handleReidentifyDistillPreview],
+  );
+  const handleCloseRagContextCitation = useCallback(() => {
+    setRagContextCitation(null);
+  }, [setRagContextCitation]);
+  const handlePdfReadingAppearanceChange = useCallback((appearance: PdfReadingAppearance) => {
+    void savePdfReadingAppearancePreference(appearance);
+  }, []);
+  const handleCaptureAreaToQa = useCallback(
+    (capture: PdfAreaCaptureResult) => {
+      const attachment: DocumentChatAttachment = {
+        id: `pdf-area-crop-p${capture.pageNumber}-${Date.now()}`,
+        kind: 'screenshot',
+        name: capture.fileName,
+        mimeType: capture.mimeType,
+        size: capture.byteSize,
+        dataUrl: capture.dataUrl,
+      };
+      handleAddQaAttachments([attachment]);
+      if (!assistantDetached) {
+        state.setAssistantActivePanel('chat');
+      }
+      state.bumpChatFocusSignal();
+    },
+    [assistantDetached, handleAddQaAttachments, state],
+  );
+  const handleCaptureAreaToNote = useCallback(
+    (capture: PdfAreaCaptureResult) => {
+      const caption = l(
+        `第 ${capture.pageNumber} 页区域截图`,
+        `Page ${capture.pageNumber} region capture`,
+      );
+      const excerpt: SelectedExcerpt = {
+        text: caption,
+        source: 'pdf',
+        origin: 'pdf-block',
+        createdAt: Date.now(),
+        image: {
+          src: capture.dataUrl,
+          alt: caption,
+          caption,
+          paperId: currentDocument.itemKey,
+          workspaceId: currentDocument.workspaceId,
+          pageIndex: capture.pageIndex,
+          bbox: capture.bbox,
+        },
+        pdfLocation: {
+          pageNumber: capture.pageNumber,
+          bbox: capture.bbox,
+          bboxCoordinateSystem: 'normalized-1000',
+        },
+      };
+      void handleAddSelectionToNote(excerpt);
+    },
+    [currentDocument.itemKey, currentDocument.workspaceId, handleAddSelectionToNote, l],
   );
 
   return (
@@ -168,6 +302,10 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           smoothScroll={settings.smoothScroll}
           enablePdfReadingHeatmap={settings.enablePdfReadingHeatmap}
           softPageShadow={settings.softPageShadow}
+          pdfReadingAppearance={settings.pdfReadingAppearance}
+          onPdfReadingAppearanceChange={handlePdfReadingAppearanceChange}
+          onCaptureAreaToQa={handleCaptureAreaToQa}
+          onCaptureAreaToNote={handleCaptureAreaToNote}
           compactReading={settings.compactReading}
           readerFontFamily={settings.readerFontFamily}
           uiLanguage={settings.uiLanguage}
@@ -191,19 +329,19 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onReaderFontFamilyChange={onReaderFontFamilyChange}
           onTextSelect={handleTextSelect}
           onOpenStandalonePdf={onOpenStandalonePdf}
-          onGenerateTranslatedPdf={currentDocument.source === 'native-library' ? () => void handleGenerateTranslatedPdf() : undefined}
-          onAttachTranslatedPdf={onAttachTranslatedPdf ? () => void handleAttachTranslatedPdf() : undefined}
+          onGenerateTranslatedPdf={currentDocument.source === 'native-library' ? handleGenerateTranslatedPdfClick : undefined}
+          onAttachTranslatedPdf={onAttachTranslatedPdf ? handleAttachTranslatedPdfClick : undefined}
           attachTranslatedPdfBusy={attachTranslatedPdfBusy}
-          onOpenMineruJson={() => void handleOpenMineruJson()}
-          onCloudParse={() => void handleCloudParse()}
-          onForceReparse={(overrides) => void handleForceReparse(overrides)}
-          onTranslateDocument={() => void handleTranslateDocument()}
+          onOpenMineruJson={handleOpenMineruJsonClick}
+          onCloudParse={handleCloudParseClick}
+          onForceReparse={handleForceReparseClick}
+          onTranslateDocument={handleTranslateDocumentClick}
           onCancelTranslateDocument={handleCancelDocumentTranslation}
           onOpenPreferences={onOpenPreferences}
           notes={notes}
-          onAddSelectionToNote={() => void handleAddSelectionToNote()}
-          onDistillSelectionToNote={() => void handleDistillSelectionToNote()}
-          onDistillSelectionAppendToCard={() => void handleDistillSelectionToNote({ appendToActiveCard: true })}
+          onAddSelectionToNote={handleAssistantAddSelectionToNote}
+          onDistillSelectionToNote={handleDistillSelectionClick}
+          onDistillSelectionAppendToCard={handleDistillSelectionAppendClick}
           activeExcerptCardTitle={activeExcerptCard?.title ?? null}
           onDistillBlocks={handleDistillSelectionToNote}
           onAddBlocksToNote={handleAddSelectionToNote}
@@ -217,7 +355,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           summaryCacheLoading={summaryCacheLoading}
           summarySourceReady={settings.summarySourceMode === 'pdf-text' ? Boolean(pdfSource) : flatBlocks.length > 0}
           paperSummaryError={paperSummaryError}
-          onGenerateSummary={(options) => void handleGeneratePaperSummary(true, options?.force)}
+          onGenerateSummary={handleGenerateSummaryClick}
           qaSessions={qaSessions}
           qaGlobalSessions={qaGlobalSessions}
           activeQaSession={activeQaSession}
@@ -253,7 +391,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onQaStop={handleStopQa}
           onQaPresetChange={handleQaPresetChange}
           onQaRagEnabledChange={setQaRagEnabled}
-          onQaRetrievalModeChange={(mode) => setQaRetrievalMode(mode)}
+          onQaRetrievalModeChange={setQaRetrievalMode}
           onQaScopeChange={updateQaScope}
           onQaAnswerRenderModeChange={setQaAnswerRenderMode}
           onQaReasoningEffortChange={setQaReasoningEffort}
@@ -265,20 +403,21 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           onQaRefreshSessions={handleRefreshQaSessions}
           resolvePaperTitleByWorkspaceId={resolvePaperTitleByWorkspaceId}
           onQaExportSessionMarkdown={handleExportQaSessionMarkdown}
-          onQaSaveSessionAsNote={(sessionId) => void handleSaveSessionAsNote(sessionId)}
-          onQaRegenerateMessage={(messageId) => void handleRegenerateQaMessage(messageId)}
-          onQaEditAndResendMessage={(messageId, nextContent) => void handleEditAndResendQaMessage(messageId, nextContent)}
+          onQaSaveSessionAsNote={handleSaveSessionAsNoteClick}
+          onQaRegenerateMessage={handleRegenerateQaMessageClick}
+          onQaEditAndResendMessage={handleEditAndResendQaMessageClick}
           onQaDeleteMessage={handleDeleteQaMessage}
-          onSelectImageAttachments={() => void handleSelectQaAttachments('image')}
-          onSelectFileAttachments={() => void handleSelectQaAttachments('file')}
+          onSelectImageAttachments={handleAssistantSelectImageAttachments}
+          onSelectFileAttachments={handleAssistantSelectFileAttachments}
           onAddAttachments={handleAddQaAttachments}
-          onCaptureScreenshot={() => void handleCaptureSystemScreenshotNative()}
+          onCaptureScreenshot={handleAssistantCaptureScreenshot}
+          onCancelCaptureScreenshot={handleAssistantCancelCaptureScreenshot}
           onRemoveAttachment={handleRemoveAttachment}
           onCitationClick={handleSelectQaCitation}
           onCitationOpenInNewTab={handleOpenCitationInNewTab}
           onCitationContext={handlePreviewQaCitationContext}
           onSaveAssistantMessageAsNote={handleSaveAssistantMessageAsNote}
-          onAppendAssistantMessageToNote={(message) => void handleAppendAssistantMessageToNote(message)}
+          onAppendAssistantMessageToNote={handleAppendAssistantMessageToNoteClick}
           qaLoading={selectedQaSessionLoading}
           qaRunningSessionIds={qaRunningSessionIds}
           qaError={qaError}
@@ -287,15 +426,15 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           selectedExcerptTranslating={selectedExcerptTranslating}
           selectedExcerptError={selectedExcerptError}
           autoTranslateSelection={settings.enableSelectionTranslation && settings.autoTranslateSelection}
-          onAppendSelectedExcerptToQa={() => handleAppendSelectedExcerptToQa()}
-          onTranslateSelectedExcerpt={() => void handleTranslateSelectedExcerpt()}
+          onAppendSelectedExcerptToQa={handleAppendSelectedExcerptToQaClick}
+          onTranslateSelectedExcerpt={handleAssistantTranslateSelectedExcerpt}
           onClearSelectedExcerpt={handleClearSelectedExcerpt}
           onPdfAnnotationSaveSuccess={handlePdfAnnotationSaveSuccess}
           aiConfigured={aiConfigured}
           overviewConfigured={summaryConfigured}
           assistantDetached={assistantDetached}
           leftSidebarCollapsed={false}
-          onToggleLeftSidebar={() => undefined}
+          onToggleLeftSidebar={NOOP_TOGGLE_LEFT_SIDEBAR}
           onAttachAssistant={handleAttachAssistant}
           showLibraryToggle={false}
         />
@@ -309,8 +448,8 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
             reidentifying={distillVisionBusy}
             committing={distillCommitting}
             onStateChange={handlePatchDistillPreview}
-            onGenerate={() => void handleGenerateDistillPreview()}
-            onReidentify={(blockId) => void handleReidentifyDistillPreview(blockId)}
+            onGenerate={handleGenerateDistillPreviewClick}
+            onReidentify={handleReidentifyDistillPreviewClick}
             onConfirm={commitDistillPreview}
             onCancel={handleCancelDistillPreview}
           />
@@ -319,7 +458,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
           <RagChunkContextPreview
             documentKey={buildReaderRagDocumentKey(currentDocument)}
             citation={ragContextCitation}
-            onClose={() => setRagContextCitation(null)}
+            onClose={handleCloseRagContextCitation}
             onLocate={handleLocateRagContextSlice}
           />
         ) : null}

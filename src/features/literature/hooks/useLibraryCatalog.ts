@@ -52,6 +52,7 @@ import {
   RESIZE_END_EVENT,
   waitForPaneResizeEnd,
 } from '../../../ui/paneResizeSession';
+import { removePaperHistory } from '../../../utils/paperHistory';
 import {
   createRefreshingGate,
   paperQueryConditionsKey,
@@ -79,6 +80,32 @@ interface NativeSummaryUpdatedEventDetail {
 interface NativeMineruStatusUpdatedEventDetail {
   paperId: string;
   mineruParsed: boolean;
+}
+
+export type SqlMineruStatus = 'parsed' | 'missing' | 'unknown';
+
+type PaperWithSqlMineruStatus = LiteraturePaper & {
+  mineruStatus?: SqlMineruStatus | null;
+};
+
+export function resolveSqlMineruStatus(paper: PaperWithSqlMineruStatus): SqlMineruStatus | null {
+  const status = paper.mineruStatus;
+  if (status === 'parsed' || status === 'missing' || status === 'unknown') {
+    return status;
+  }
+  return null;
+}
+
+function patchPaperSqlMineruStatus(
+  paper: LiteraturePaper,
+  mineruParsed: boolean,
+): LiteraturePaper {
+  const withStatus = paper as PaperWithSqlMineruStatus;
+  const nextStatus: SqlMineruStatus = mineruParsed ? 'parsed' : 'missing';
+  if (withStatus.mineruStatus === nextStatus) {
+    return paper;
+  }
+  return { ...withStatus, mineruStatus: nextStatus } as LiteraturePaper;
 }
 
 interface NativePaperMutation {
@@ -143,6 +170,7 @@ const PAPER_SORT_FIELDS: LiteraturePaperSortBy[] = [
   'title',
   'year',
   'author',
+  'tier',
   'importedAt',
   'updatedAt',
   'lastReadAt',
@@ -360,7 +388,6 @@ export function useLibraryCatalog({
       const uncheckedPapers = uniquePapers.filter(
         (paper) => !checkedMineruPaperIdsRef.current.has(paper.id),
       );
-      const uncheckedPaperIds = new Set(uncheckedPapers.map((paper) => paper.id));
       const nativeRevisionsAtStart = new Map(
         uncheckedPapers.map((paper) => [
           paper.id,
@@ -368,20 +395,74 @@ export function useLibraryCatalog({
         ]),
       );
 
-      setPaperStatuses((current) =>
-        markPaperStatusesCheckingMineru(current, uniquePapers, uncheckedPaperIds),
-      );
+      const sqlKnownEntries: Array<[string, LiteraturePaperListStatus, boolean]> = [];
+      const probePapers: LiteraturePaper[] = [];
 
-      if (uncheckedPapers.length === 0) {
+      for (const paper of uncheckedPapers) {
+        const sqlStatus = resolveSqlMineruStatus(paper as PaperWithSqlMineruStatus);
+        if (sqlStatus === 'parsed' || sqlStatus === 'missing') {
+          checkedMineruPaperIdsRef.current.add(paper.id);
+          const stale =
+            (nativePaperRevisionsRef.current.get(paper.id) ?? 0) !==
+            nativeRevisionsAtStart.get(paper.id);
+          sqlKnownEntries.push([
+            paper.id,
+            {
+              mineruParsed: sqlStatus === 'parsed',
+              overviewGenerated: Boolean(paper.aiSummary?.trim()),
+              checkingMineru: false,
+            },
+            stale,
+          ]);
+        } else {
+          probePapers.push(paper);
+        }
+      }
+
+      const probePaperIds = new Set(probePapers.map((paper) => paper.id));
+
+      setPaperStatuses((current) => {
+        let next = markPaperStatusesCheckingMineru(current, uniquePapers, probePaperIds);
+        if (sqlKnownEntries.length > 0) {
+          let changed = false;
+          const updated = { ...next };
+          for (const [paperId, status, stale] of sqlKnownEntries) {
+            const existing = updated[paperId];
+            const resolved = stale
+              ? existing
+                ? { ...existing, checkingMineru: false }
+                : status
+              : status;
+            if (
+              !existing
+              || existing.mineruParsed !== resolved.mineruParsed
+              || existing.overviewGenerated !== resolved.overviewGenerated
+              || existing.checkingMineru !== resolved.checkingMineru
+            ) {
+              updated[paperId] = resolved;
+              changed = true;
+            }
+          }
+          if (changed) {
+            next = updated;
+          }
+        }
+        return next;
+      });
+
+      if (probePapers.length === 0) {
+        if (sqlKnownEntries.length > 0 && mineruDiscoveryInFlightRef.current === 0) {
+          setMineruDiscoveryVersion((value) => value + 1);
+        }
         return;
       }
 
-      if (uncheckedPapers.length > 0) {
+      if (probePapers.length > 0) {
         mineruDiscoveryInFlightRef.current += 1;
-        let discovered = false;
+        let discovered = sqlKnownEntries.length > 0;
         try {
         // 提前标记，避免并发重入时重复检查同一批文献。
-        for (const paper of uncheckedPapers) {
+        for (const paper of probePapers) {
           checkedMineruPaperIdsRef.current.add(paper.id);
         }
 
@@ -397,13 +478,13 @@ export function useLibraryCatalog({
           }
         };
 
-        for (let start = 0; start < uncheckedPapers.length; start += MINERU_STATUS_BATCH_SIZE) {
+        for (let start = 0; start < probePapers.length; start += MINERU_STATUS_BATCH_SIZE) {
           if (shouldCancel()) {
             // 取消时回滚未处理批次的标记，让下一次运行重新检查；同时清除已写入的
             // checking 状态，避免没有后续运行时界面永久停在“检测中”。
-            rollbackUncheckedMarks(uncheckedPapers.slice(processedCount));
+            rollbackUncheckedMarks(probePapers.slice(processedCount));
             const remainingPaperIds = new Set(
-              uncheckedPapers.slice(processedCount).map((paper) => paper.id),
+              probePapers.slice(processedCount).map((paper) => paper.id),
             );
             await waitForPaneResizeEnd();
             setPaperStatuses((current) =>
@@ -420,7 +501,7 @@ export function useLibraryCatalog({
           }
 
           // 汇总本批候选路径，单次 IPC 批量检查，避免每篇文献多次 IPC 往返。
-          const batch = uncheckedPapers.slice(start, start + MINERU_STATUS_BATCH_SIZE);
+          const batch = probePapers.slice(start, start + MINERU_STATUS_BATCH_SIZE);
 
           try {
             const candidatesByPaper = batch.map((paper) => ({
@@ -439,9 +520,9 @@ export function useLibraryCatalog({
             await waitForPaneResizeEnd();
 
             if (shouldCancel()) {
-              rollbackUncheckedMarks(uncheckedPapers.slice(processedCount));
+              rollbackUncheckedMarks(probePapers.slice(processedCount));
               const remainingPaperIds = new Set(
-                uncheckedPapers.slice(processedCount).map((paper) => paper.id),
+                probePapers.slice(processedCount).map((paper) => paper.id),
               );
               setPaperStatuses((current) =>
                 Object.fromEntries(
@@ -506,7 +587,7 @@ export function useLibraryCatalog({
           }
 
           // 批次间让出事件循环，避免大库状态检查挤占交互。
-          if (start + MINERU_STATUS_BATCH_SIZE < uncheckedPapers.length) {
+          if (start + MINERU_STATUS_BATCH_SIZE < probePapers.length) {
             await new Promise((resolve) => setTimeout(resolve, 0));
           }
         }
@@ -733,6 +814,10 @@ export function useLibraryCatalog({
       return;
     }
 
+    const prevKnownPaperIds = new Set<string>([
+      ...allPapersSnapshotRef.current.map((paper) => paper.id),
+      ...papersRef.current.map((paper) => paper.id),
+    ]);
     const nativeRevisionAtStart = nativePaperRevisionSequenceRef.current;
     const [nextCategories, visiblePapers, allPapers] = await Promise.all([
       listLibraryCategories(),
@@ -748,6 +833,30 @@ export function useLibraryCatalog({
         nativePaperMutationsRef.current,
       ),
     );
+    const activePaperIds = new Set(mergedAllPapers.map((paper) => paper.id));
+    const deletedPaperIds: string[] = [];
+    for (const previousId of prevKnownPaperIds) {
+      if (!activePaperIds.has(previousId)) {
+        deletedPaperIds.push(previousId);
+        checkedMineruPaperIdsRef.current.delete(previousId);
+        removePaperHistory(`native-library:${previousId}`);
+      }
+    }
+    if (deletedPaperIds.length > 0) {
+      const deletedSet = new Set(deletedPaperIds);
+      setPaperStatuses((current) => {
+        let changed = false;
+        const next: Record<string, LiteraturePaperListStatus> = {};
+        for (const [paperId, status] of Object.entries(current)) {
+          if (deletedSet.has(paperId)) {
+            changed = true;
+            continue;
+          }
+          next[paperId] = status;
+        }
+        return changed ? next : current;
+      });
+    }
     allPapersSnapshotRef.current = mergedAllPapers;
     setCategories(nextCategories);
 
@@ -765,6 +874,7 @@ export function useLibraryCatalog({
   useEffect(() => {
     const handleExternalWrite = () => {
       if (demoMode) return;
+      checkedMineruPaperIdsRef.current.clear();
       void refreshAll().catch((error) => console.error('Failed to refresh library after external write', error));
     };
     window.addEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, handleExternalWrite);
@@ -949,6 +1059,20 @@ export function useLibraryCatalog({
     };
     const applyMineruUpdates = (updates: Map<string, boolean>) => {
       if (updates.size === 0) return;
+      setPapers((current) =>
+        current.some((paper) => updates.has(paper.id))
+          ? current.map((paper) => {
+              const parsed = updates.get(paper.id);
+              return parsed === undefined ? paper : patchPaperSqlMineruStatus(paper, parsed);
+            })
+          : current,
+      );
+      if (allPapersSnapshotRef.current.length > 0) {
+        allPapersSnapshotRef.current = allPapersSnapshotRef.current.map((paper) => {
+          const parsed = updates.get(paper.id);
+          return parsed === undefined ? paper : patchPaperSqlMineruStatus(paper, parsed);
+        });
+      }
       setPaperStatuses((current) => {
         let next = current;
         for (const [paperId, mineruParsed] of updates) {

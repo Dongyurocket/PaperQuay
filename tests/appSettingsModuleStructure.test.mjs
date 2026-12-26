@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import ts from 'typescript';
 
 const root = process.cwd();
 const read = (relativePath) => readFileSync(path.join(root, relativePath), 'utf8');
@@ -11,6 +12,8 @@ test('app-level settings sections live under src/app/settings and converge into 
     'src/app/settings/BackupTransferSection.tsx',
     'src/app/settings/BackupPasswordDialog.tsx',
     'src/app/settings/BackupProgressPanel.tsx',
+    'src/app/settings/AuthorizedFoldersSection.tsx',
+    'src/app/settings/StorageGovernanceSection.tsx',
     'src/app/settings/McpSettingsSection.tsx',
     'src/app/settings/UpdateSettingsSection.tsx',
     'src/app/settings/settingsPrimitives.tsx',
@@ -38,9 +41,22 @@ test('app-level settings sections live under src/app/settings and converge into 
   assert.match(app, /emitOpenPreferences\(\)/);
 });
 
+test('the single preferences window exposes fewer than ten top-level props', () => {
+  const file = 'src/features/reader/readerPreferencesTypes.ts';
+  const source = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true);
+  const props = source.statements.find((node) =>
+    ts.isInterfaceDeclaration(node) && node.name.text === 'ReaderPreferencesWindowProps');
+  assert.ok(props && ts.isInterfaceDeclaration(props));
+  const keys = props.members.map((member) => member.name?.getText(source));
+  assert.ok(keys.includes('open') && keys.includes('onClose'));
+  assert.ok(keys.length < 10, keys.join(', '));
+});
+
 test('Reader preferences reuse the app-level sections instead of owning them', () => {
   const content = read('src/features/reader/readerPreferencesContent.tsx');
+  assert.match(content, /<AuthorizedFoldersSection active=\{activeSection === 'storage'\} l=\{l\}/);
   assert.match(content, /from '\.\.\/\.\.\/app\/settings\/BackupTransferSection'/);
+  assert.match(content, /from '\.\.\/\.\.\/app\/settings\/StorageGovernanceSection'/);
   assert.match(content, /from '\.\.\/\.\.\/app\/settings\/McpSettingsSection'/);
   assert.match(content, /from '\.\.\/\.\.\/app\/settings\/UpdateSettingsSection'/);
   assert.match(content, /from '\.\.\/\.\.\/app\/settings\/settingsPrimitives'/);

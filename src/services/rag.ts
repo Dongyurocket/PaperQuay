@@ -8,6 +8,7 @@ import type {
   RagChunkContextResponse,
   RagChunkInput,
   RagDocumentIndexStatus,
+  RagDocumentSourceType,
   RagFinalizeDocumentIndexRequest,
   RagIndexDocumentRequest,
   RagIndexedChunkInput,
@@ -18,7 +19,6 @@ import type {
   RagReportDocumentIndexFailureRequest,
   RagRetrievalResult,
   RagRetrievalDiagnostics,
-  RagSourceMode,
 } from '../types/reader';
 
 interface RagEmbeddingOptions {
@@ -34,7 +34,7 @@ interface RagRetrieveRequest {
   embeddingModelKey?: string;
   sourceSignature?: string;
   documentKeys?: string[];
-  sourceType?: Exclude<RagSourceMode, 'off' | 'hybrid'> | null;
+  sourceType?: RagDocumentSourceType | null;
   queryEmbedding: number[];
   /** The original retrieval text used by the FTS5 keyword channel. */
   queryText?: string;
@@ -124,7 +124,7 @@ export async function ragReportDocumentIndexFailure(
 
 export async function ragGetDocumentIndexStatus(
   documentKey: string,
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>,
+  sourceType: RagDocumentSourceType,
 ): Promise<RagDocumentIndexStatus | null> {
   try {
     return await invoke<RagDocumentIndexStatus | null>('rag_get_document_index_status', {
@@ -140,7 +140,7 @@ export async function ragGetDocumentIndexStatus(
 
 export async function ragListIndexedChunkIds(
   documentKey: string,
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>,
+  sourceType: RagDocumentSourceType,
 ): Promise<string[]> {
   try {
     const result = await invoke<string[]>('rag_list_indexed_chunk_ids', {
@@ -185,7 +185,7 @@ export async function ragPrepareStagedRebuild(
 
 export async function ragStageReusedChunks(request: {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid' | 'note'>;
+  sourceType: RagDocumentSourceType;
   embeddingModelKey: string;
   chunks: RagChunkInput[];
 }): Promise<RagStageReusedChunksResult> {
@@ -198,7 +198,7 @@ export async function ragStageReusedChunks(request: {
 
 export async function ragStageEmbeddedChunks(request: {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid' | 'note'>;
+  sourceType: RagDocumentSourceType;
   chunks: RagIndexedChunkInput[];
 }): Promise<{ stagedChunkIds: string[] }> {
   try {
@@ -220,7 +220,7 @@ export async function ragCommitStagedRebuild(
 
 export async function ragFailStagedRebuild(request: {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid' | 'note'>;
+  sourceType: RagDocumentSourceType;
   errorMessage: string;
 }): Promise<void> {
   try {
@@ -232,7 +232,7 @@ export async function ragFailStagedRebuild(request: {
 
 export async function ragDiscardStagedRebuild(request: {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid' | 'note'>;
+  sourceType: RagDocumentSourceType;
 }): Promise<void> {
   try {
     await invoke('rag_discard_staged_rebuild', { request });
@@ -243,7 +243,7 @@ export async function ragDiscardStagedRebuild(request: {
 
 export async function ragStampExtractorVersion(request: {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid' | 'note'>;
+  sourceType: RagDocumentSourceType;
   extractorVersion: string | null;
 }): Promise<RagDocumentIndexStatus | null> {
   try {
@@ -293,7 +293,7 @@ export async function ragRetrieveDocumentChunksWithDiagnostics(
 
 export interface RagChunkContextRequest {
   documentKey: string;
-  sourceType: Exclude<RagSourceMode, 'off' | 'hybrid'>;
+  sourceType: RagDocumentSourceType;
   chunkId: string;
   before?: number;
   after?: number;

@@ -380,7 +380,7 @@ test('MinerU source signature carries the extractor version', async () => {
     pdfDocumentText: '',
   });
   assert.equal(prepared.sources.length, 1);
-  assert.ok(MINERU_RAG_EXTRACTOR_VERSION.includes('v6'));
+  assert.ok(MINERU_RAG_EXTRACTOR_VERSION.includes('v7'));
 });
 
 test('token budget drops the least relevant sections and reports the count', () => {
@@ -490,15 +490,15 @@ test('buildMineruRagChunks merges equation groups with section context and defin
   ] as any;
 
   const chunks = buildMineruRagChunks(blocks);
-  // Title stays separate; captions merge into 1 chunk; eq-5 + eq-6 + where-p merge into 1 chunk; subsequent unrelated prose stays separate.
-  assert.equal(chunks.length, 4);
-  assert.equal(chunks[0]?.blockId, 'h1');
-  assert.match(chunks[1]?.text ?? '', /\(a\) twin-tiltrotor[\s\S]*\(b\) quad-tiltrotor/);
-  assert.equal(chunks[2]?.blockId, 'eq-5');
-  assert.match(chunks[2]?.text ?? '', /C_\{m\} = - 0\.5/);
-  assert.match(chunks[2]?.text ?? '', /1\.175/);
-  assert.match(chunks[2]?.text ?? '', /where alpha is the angle of attack/);
-  assert.equal(chunks[3]?.blockId, 'next-topic');
+  // The orphan title folds into the first same-section body chunk, and short adjacent prose merges into the equation chunk.
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[0]?.blockId, 'fig-a');
+  assert.match(chunks[0]?.text ?? '', /2\.2 Rotor Design[\s\S]*\(a\) twin-tiltrotor[\s\S]*\(b\) quad-tiltrotor/);
+  assert.equal(chunks[1]?.blockId, 'eq-5');
+  assert.match(chunks[1]?.text ?? '', /C_\{m\} = - 0\.5/);
+  assert.match(chunks[1]?.text ?? '', /1\.175/);
+  assert.match(chunks[1]?.text ?? '', /where alpha is the angle of attack/);
+  assert.match(chunks[1]?.text ?? '', /Next we discuss blade structural constraints/);
 });
 
 test('mergeHybridSourceRetrievals prevents RRF vs L2 distance scale mismatch from dropping FTS formula hits', async () => {

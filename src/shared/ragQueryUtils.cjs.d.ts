@@ -8,6 +8,7 @@ export const EN_STOPWORDS: Set<string>;
 export const ZH_STOPWORDS: Set<string>;
 
 export function stripRagQueryTemplateNoise(rawQuery: string): StrippedRagQuery;
+export function stripChunkMetadataHeader(value: unknown): string;
 export function extractFormulaNumbers(
   text: string,
   options?: { includeStandaloneParens?: boolean },

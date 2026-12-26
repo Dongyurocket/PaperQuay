@@ -5,45 +5,31 @@ const { buildEmbeddingModelKey, resolveEmbeddingConfigFromDocument } = require('
 const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
 const { applyRagStatusFilter } = require('./libraryRagStatusFilter.cjs');
 const { resolveAttachmentFilters, invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
-const {
-  paperMatches,
-  sortPapers,
-} = require('./libraryStore.cjs');
-const {
-  cleanString,
-  ensureFile,
-  fileNameFromPath,
-  hashFile,
-  id,
-  isPdf,
-  now,
-  safeFileName,
-} = require('./utils.cjs');
-const {
-  DEFAULT_JSON_MAX_BYTES,
-  DEFAULT_JSON_TIMEOUT_MS,
-  resolveLimit,
-} = require('./httpIO.cjs');
-const {
-  resolveTranslatedPdfStorageDir,
-} = require('./translatedPdfAttachments.cjs');
+const { paperMatches, sortPapers } = require('./libraryStore.cjs');
+const { cleanString, ensureFile, fileNameFromPath, hashFile, id, isPdf, now, safeFileName } = require('./utils.cjs');
+const { DEFAULT_JSON_MAX_BYTES, DEFAULT_JSON_TIMEOUT_MS, resolveLimit } = require('./httpIO.cjs');
+const { resolveTranslatedPdfStorageDir } = require('./translatedPdfAttachments.cjs');
 const { isRealManagedFilePath } = require('./pdfAssetGovernance.cjs');
 const { mergeAndValidateLibraryNamingSettings } = require('../shared/pdfNamingEngine.cjs');
-const {
-  findDuplicatePaper,
-  buildImportedAttachmentFileName,
-  applyPaperMetadataPatch,
-  buildImportedPaperRecord,
-} = require('../shared/libraryDomain.cjs');
+const { findDuplicatePaper, buildImportedAttachmentFileName, applyPaperMetadataPatch, buildImportedPaperRecord } = require('../shared/libraryDomain.cjs');
 const { normalizePaperTier } = require('./metadataValidation.cjs');
 const {
   CROSSREF_CONCURRENCY,
   createConcurrencyLimiter,
   createLibraryMetadataCommands,
+  emitLibraryReferenceProgress,
   fetchCrossrefReferences,
 } = require('./libraryMetadata.cjs');
 const { createLibraryAttachmentCommands } = require('./libraryAttachments.cjs');
 const { createLibraryCategoryCommands } = require('./libraryCategories.cjs');
+const { sanitizeAndValidateLibrarySettingsInput } = require('./appSettingsCommands.cjs');
+const { createMetadataStoreWithOpenAlexSecret, migrateLegacyOpenAlexApiKey } = require('./appSettings.cjs');
+const { createPaperRagLock } = require('./ragMembership.cjs');
+const {
+  cleanupPaperMineruCaches,
+  paperMatchesMineruStatusFilter,
+  withPaperRagLocks,
+} = require('./mineruCacheCommands.cjs');
 
 const { comparablePath } = require('../shared/pathUtils.cjs');
 
@@ -188,6 +174,9 @@ async function migrateTranslatedPdfDirectory(library, previousDir, nextDir, stor
 
 function createLibraryCommands(context) {
   const { appPaths, appSettings, graphSnapshotCache, getActiveRetainPdfPaperIds, pathPolicy, qaSessionStore, ragStore, store } = context;
+  const withPaperRagLock = typeof context.withPaperRagLock === 'function'
+    ? context.withPaperRagLock
+    : createPaperRagLock().withPaperRagLock;
   const httpLimits = {
     timeoutMs: resolveLimit(context.httpLimits?.metadataTimeoutMs, DEFAULT_JSON_TIMEOUT_MS),
     maxBytes: resolveLimit(context.httpLimits?.metadataMaxBytes, DEFAULT_JSON_MAX_BYTES),
@@ -195,6 +184,8 @@ function createLibraryCommands(context) {
   const maxImportBytes = resolveLimit(context.importLimits?.maxPdfBytes, DEFAULT_PDF_IMPORT_MAX_BYTES);
   const scheduleCrossrefFetch = createConcurrencyLimiter(CROSSREF_CONCURRENCY);
   const readCurrentSettings = () => (typeof store.loadSettings === 'function' ? store.loadSettings() : store.load().settings);
+  const metadataStore = createMetadataStoreWithOpenAlexSecret({ appSettings, store });
+
   const cleanupPaperQaSessions = async (paperId) => {
     if (typeof qaSessionStore?.deleteSessionsForPaper !== 'function') return;
     try { await qaSessionStore.deleteSessionsForPaper(paperId); }
@@ -279,13 +270,12 @@ function createLibraryCommands(context) {
    */
   const withCanonicalZoteroDir = (settings) => {
     if (!appSettings || !settings) return settings;
+    let next = settings;
     try {
       const canonical = appSettings.getPublic().zoteroLocalDataDir;
-      if (!canonical) return settings;
-      return { ...settings, zoteroLocalDataDir: canonical };
-    } catch {
-      return settings;
-    }
+      if (canonical) next = { ...next, zoteroLocalDataDir: canonical };
+    } catch {}
+    return { ...next, openAlexApiKey: '' };
   };
 
   const resolvePaperRequest = async (request, library) => {
@@ -314,11 +304,12 @@ function createLibraryCommands(context) {
   };
 
   const commands = {
-    ...createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }),
+    ...createLibraryMetadataCommands({ store: metadataStore, httpLimits, graphSnapshotCache }),
     ...createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiveRetainPdfPaperIds }),
     ...createLibraryCategoryCommands({ store }),
 
     async library_init() {
+      migrateLegacyOpenAlexApiKey({ appSettings, store });
       // 首屏只返回设置与分类计数；文献列表由 library_query_papers 分页拉取，
       // 避免启动时把整库（含作者/标签/附件/摘要）水合进渲染进程。
       return {
@@ -328,6 +319,7 @@ function createLibraryCommands(context) {
     },
 
     async library_get_settings() {
+      migrateLegacyOpenAlexApiKey({ appSettings, store });
       return withCanonicalZoteroDir(readCurrentSettings());
     },
 
@@ -338,19 +330,20 @@ function createLibraryCommands(context) {
 
       assertSettingsPathAllowed(settings.storageDir, previousStorageDir, 'write');
       assertSettingsPathAllowed(settings.translatedPdfDir, currentSettings.translatedPdfDir, 'write');
-
+      settings = sanitizeAndValidateLibrarySettingsInput(settings, currentSettings, {
+        appPaths,
+        appSettings,
+        pathPolicy,
+        store,
+      });
       if (appSettings && Object.prototype.hasOwnProperty.call(settings, 'zoteroLocalDataDir')) {
         try {
-          const currentRevision = appSettings.getPublic().revision;
           const zoteroResult = appSettings.patchZoteroDir(settings.zoteroLocalDataDir, {
-            expectedRevision: currentRevision,
+            expectedRevision: appSettings.getPublic().revision,
           });
-          if (!zoteroResult.ok) {
-            throw new Error(zoteroResult.message || 'Failed to update the Zotero data directory');
-          }
+          if (!zoteroResult.ok) throw new Error(zoteroResult.message || 'Failed to update the Zotero data directory');
           settings = { ...settings, zoteroLocalDataDir: zoteroResult.zoteroLocalDataDir };
         } catch (error) {
-          // 设置文档损坏时不阻断文库设置保存；下次启动会继续提示修复。
           console.warn('[paperquay] Failed to persist the Zotero data directory in app settings.', error);
         }
       }
@@ -359,6 +352,7 @@ function createLibraryCommands(context) {
       const nextSettings = {
         ...mergeAndValidateLibraryNamingSettings(currentSettings, settings),
         importMode: settings.importMode || currentSettings.importMode,
+        ...(appSettings ? { openAlexApiKey: '' } : {}),
       };
       const nextStorageDir = nextSettings.storageDir;
       const nextTranslatedDir = resolveTranslatedPdfStorageDir(nextSettings, appPaths);
@@ -395,12 +389,17 @@ function createLibraryCommands(context) {
       }
 
       // 只写 library_settings 与被迁移改写过附件路径的文献；不再整库 DELETE + 重插。
-      await store.saveSettings(nextSettings);
+      const persistedSettings = { ...nextSettings };
+      if (appSettings) {
+        delete persistedSettings.openAlexApiKey;
+      }
+      await store.saveSettings(persistedSettings);
       if (libraryForMigration) {
         for (const paperId of changedPaperIds) {
           const paper = libraryForMigration.papers.find((item) => item.id === paperId);
           if (paper) store.savePaper(paper);
         }
+        if (typeof store.reconcilePdfAssets === 'function') store.reconcilePdfAssets();
       }
       if (changedPaperIds.size > 0) invalidateAttachmentAvailability();
       return nextSettings;
@@ -411,7 +410,15 @@ function createLibraryCommands(context) {
       const filtered = await withRagStatusFilter(request);
       const resolved = await resolvePaperRequest(filtered.request, library);
       const limit = Math.max(1, Math.min(5000, resolved.request.limit ?? 300));
-      return resolved.applyToPapers(sortPapers(library.papers.filter((paper) => paperMatches(paper, resolved.request, library)), resolved.request).slice(0, limit));
+      return resolved.applyToPapers(
+        sortPapers(
+          library.papers.filter((paper) => (
+            paperMatches(paper, resolved.request, library)
+            && paperMatchesMineruStatusFilter(paper, resolved.request)
+          )),
+          resolved.request,
+        ).slice(0, limit),
+      );
     },
 
     /**
@@ -492,66 +499,53 @@ function createLibraryCommands(context) {
      * @param {{ request?: Record<string, any> }} args
      */
     async library_batch_delete_papers({ request = {} }) {
-      const paperIds = [...new Set((Array.isArray(request.paperIds) ? request.paperIds : [])
-        .map(cleanString)
-        .filter(Boolean))];
+      const paperIds = [...new Set((Array.isArray(request.paperIds) ? request.paperIds : []).map(cleanString).filter(Boolean))];
       if (paperIds.length === 0) return { deleted: 0, ragFailures: [], fileFailures: [] };
 
-      const papers = paperIds.map((paperId) => store.getPaper(paperId)).filter(Boolean);
+      let papers = [];
       const managedFiles = [];
-
-      // 共享附件判断必须在删除前完成，且需排除本批次全部待删文献，避免仅在同批共享的托管 PDF 残留为孤儿。
-      if (request.deleteFiles && papers.length > 0) {
-        const settings = readCurrentSettings();
-        const batchPaperIdSet = new Set(paperIds);
-        const seenManagedPaths = new Set();
-        for (const paper of papers) {
-          for (const attachment of paper.attachments) {
-            if (!attachment?.storedPath) continue;
-            const pathKey = comparablePath(attachment.storedPath);
-            if (seenManagedPaths.has(pathKey)) continue;
-            const references = store.findAttachmentsByStoredPath(attachment.storedPath);
-            const sharedWithSurviving = references.some((entry) => !batchPaperIdSet.has(entry.paperId));
-            if (!sharedWithSurviving && await isRealManagedFilePath(attachment.storedPath, settings)) {
-              seenManagedPaths.add(pathKey);
-              managedFiles.push(attachment.storedPath);
+      let deleted = 0;
+      const ragFailures = [];
+      await withPaperRagLocks(withPaperRagLock, paperIds, async () => {
+        papers = paperIds.map((paperId) => store.getPaper(paperId)).filter(Boolean);
+        if (request.deleteFiles && papers.length > 0) {
+          const settings = readCurrentSettings();
+          const batchPaperIdSet = new Set(paperIds);
+          const seenManagedPaths = new Set();
+          for (const paper of papers) {
+            for (const attachment of paper.attachments) {
+              if (!attachment?.storedPath) continue;
+              const pathKey = comparablePath(attachment.storedPath);
+              if (seenManagedPaths.has(pathKey)) continue;
+              const sharedWithSurviving = store.findAttachmentsByStoredPath(attachment.storedPath).some((entry) => !batchPaperIdSet.has(entry.paperId));
+              if (!sharedWithSurviving && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
+                seenManagedPaths.add(pathKey);
+                managedFiles.push(attachment.storedPath);
+              }
             }
           }
         }
-      }
-
-      const deleted = store.deletePapers(paperIds);
-      invalidateAttachmentAvailability();
-      for (const paperId of paperIds) {
-        await cleanupPaperQaSessions(paperId);
-      }
-
-      const fileFailures = [];
-      for (const filePath of managedFiles) {
-        try {
-          await fsp.rm(filePath, { force: true });
-        } catch (error) {
-          fileFailures.push({
-            path: filePath,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-
-      const ragFailures = [];
-      if (ragStore && typeof ragStore.removeDocumentIndex === 'function') {
-        for (const paper of papers) {
-          try {
-            await ragStore.removeDocumentIndex({ documentKey: paper.id });
-          } catch (error) {
-            ragFailures.push({
-              paperId: paper.id,
-              error: error instanceof Error ? error.message : String(error),
-            });
+        deleted = store.deletePapers(paperIds);
+        invalidateAttachmentAvailability();
+        if (ragStore && ragStore.available !== false && typeof ragStore.removeDocumentIndex === 'function') {
+          for (const paper of papers) {
+            try { await ragStore.removeDocumentIndex({ documentKey: paper.id }); }
+            catch (error) { ragFailures.push({ paperId: paper.id, error: error instanceof Error ? error.message : String(error) }); }
           }
         }
-      }
+      });
 
+      for (const paperId of paperIds) await cleanupPaperQaSessions(paperId);
+      const fileFailures = [];
+      for (const filePath of managedFiles) {
+        try { await fsp.rm(filePath, { force: true }); }
+        catch (error) { fileFailures.push({ path: filePath, error: error instanceof Error ? error.message : String(error) }); }
+      }
+      if (papers.length > 0) {
+        await cleanupPaperMineruCaches({ appPaths, appSettings, pathPolicy, store, deletedPapers: papers }).catch((error) => {
+          console.warn('[PaperQuay] Failed to clean MinerU caches for batch deleted papers.', error);
+        });
+      }
       return { deleted, ragFailures, fileFailures };
     },
 
@@ -570,26 +564,27 @@ function createLibraryCommands(context) {
     },
 
     async library_reorder_papers({ request }) {
-      const order = new Map();
-      for (const [index, rawId] of (Array.isArray(request?.paperIds) ? request.paperIds : []).entries()) {
-        const paperId = cleanString(rawId);
-        if (paperId) order.set(paperId, index);
-      }
-      store.savePaperSortOrders([...order.entries()].map(([paperId, sortOrder]) => ({ paperId, sortOrder })));
+      const paperIds = [...new Set((Array.isArray(request?.paperIds) ? request.paperIds : []).map(cleanString).filter(Boolean))];
+      if (paperIds.length === 0) return;
+      if (typeof store.reorderPapers === 'function') { store.reorderPapers(paperIds); return; }
+      store.savePaperSortOrders(paperIds.map((paperId, sortOrder) => ({ paperId, sortOrder })));
     },
 
-    async library_import_pdfs({ request }) {
+    async library_import_pdfs({ request }, event) {
       if (request.source != null && request.source !== 'local' && request.source !== 'zotero') {
         throw new Error('Invalid import source');
       }
       const library = store.load();
       const results = [];
       const moveSourcesAfterCommit = [];
+      /** @type {Map<string, { moveSourcePath: string | null; copiedStoredPath: string | null }>} */
+      const pendingFilesByPaperId = new Map();
       const storageDir = library.settings.storageDir || path.join(appPaths.dataDir, 'paperquay-data');
       await fsp.mkdir(storageDir, { recursive: true });
 
       for (const sourcePath of request.paths ?? []) {
         const normalizedSourcePath = path.resolve(cleanString(sourcePath));
+        let copiedStoredPath = null;
         try {
           if (!isPdf(normalizedSourcePath)) throw new Error('Only PDF files can be imported');
           // 只允许导入文库/缓存/Zotero 目录或用户通过对话框、拖放显式选择的 PDF。
@@ -599,71 +594,53 @@ function createLibraryCommands(context) {
           await ensureFile(normalizedSourcePath);
           const sourceStat = await fsp.stat(normalizedSourcePath);
           if (sourceStat.size > maxImportBytes) {
-            throw new Error(
-              `PDF exceeds the import size limit (${maxImportBytes} bytes): ${normalizedSourcePath}`,
-            );
+            throw new Error(`PDF exceeds the import size limit (${maxImportBytes} bytes): ${normalizedSourcePath}`);
           }
           const contentHash = await hashFile(normalizedSourcePath);
           const metadata = request.metadata?.[sourcePath] ?? {};
-          const duplicateMatch = findDuplicatePaper({
-            papers: library.papers,
-            contentHash,
-            doi: metadata.doi,
-            title: metadata.title,
-          });
-
+          const duplicateMatch = findDuplicatePaper({ papers: library.papers, contentHash, doi: metadata.doi, title: metadata.title });
           if (duplicateMatch) {
-            results.push({
-              sourcePath,
-              paper: duplicateMatch.paper,
-              duplicated: true,
-              existingPaperId: duplicateMatch.paper.id,
-              status: 'duplicate',
-              message: 'Duplicate PDF',
-            });
+            results.push({ sourcePath, paper: duplicateMatch.paper, duplicated: true, existingPaperId: duplicateMatch.paper.id, status: 'duplicate', message: 'Duplicate PDF' });
             continue;
           }
 
           const paperId = id('paper');
           const originalFileName = safeFileName(fileNameFromPath(normalizedSourcePath));
           const attachmentId = id('att');
-          const fileName = originalFileName;
           let storedPath = normalizedSourcePath;
           let relativePath = null;
           const importMode = request.importMode || library.settings.importMode;
 
           if (importMode !== 'keep') {
             const storedName = buildImportedAttachmentFileName({
-              settings: library.settings, paperId, attachmentId, fileName, metadata, storageDir,
+              settings: library.settings, paperId, attachmentId, fileName: originalFileName, metadata, storageDir,
             });
             storedPath = path.join(storageDir, storedName);
             if (await pathExists(storedPath)) throw new Error(`PDF destination already exists: ${storedPath}`);
             await fsp.copyFile(normalizedSourcePath, storedPath, require('node:fs').constants.COPYFILE_EXCL);
-            if (importMode === 'move') moveSourcesAfterCommit.push(normalizedSourcePath);
+            copiedStoredPath = storedPath;
             relativePath = path.relative(storageDir, storedPath);
           }
 
           const stat = await fsp.stat(storedPath);
           const paper = buildImportedPaperRecord({
-            paperId,
-            attachmentId,
-            metadata,
+            paperId, attachmentId, metadata,
             source: request.source === 'zotero' ? 'zotero' : 'local',
             sortOrder: Math.min(0, ...library.papers.map((item) => item.sortOrder ?? 0)) - 1,
             categoryIds: request.targetCategoryId ? [request.targetCategoryId] : [],
             attachment: {
-              originalPath: normalizedSourcePath,
-              originalFileName,
-              storedPath,
-              relativePath,
-              fileName: importMode !== 'keep' ? path.basename(storedPath) : fileName,
-              fileSize: stat.size,
-              contentHash,
+              originalPath: normalizedSourcePath, originalFileName, storedPath, relativePath,
+              fileName: importMode !== 'keep' ? path.basename(storedPath) : originalFileName,
+              fileSize: stat.size, contentHash,
             },
           });
           library.papers.push(paper);
+          if (copiedStoredPath) {
+            pendingFilesByPaperId.set(paperId, { moveSourcePath: importMode === 'move' ? normalizedSourcePath : null, copiedStoredPath });
+          }
           results.push({ sourcePath, paper, duplicated: false, existingPaperId: null, status: 'imported', message: 'Imported' });
         } catch (error) {
+          if (copiedStoredPath) await fsp.rm(copiedStoredPath, { force: true }).catch(() => {});
           results.push({ sourcePath, paper: null, duplicated: false, existingPaperId: null, status: 'failed', message: error instanceof Error ? error.message : String(error) });
         }
       }
@@ -676,9 +653,11 @@ function createLibraryCommands(context) {
         ? request.ragEnabled
         : (targetCategory && !targetCategory.isSystem && targetCategory.defaultRagEnabled === false ? false : true);
 
-      // 只插入本次新增的文献；已有记录与设置保持不动。
+      // 只插入本次新增的文献；move 模式下仅在 DB 持久化成功后才将源文件加入待删队列。
       for (const result of results) {
-        if (result.status === 'imported' && result.paper) {
+        if (result.status !== 'imported' || !result.paper) continue;
+        const pending = pendingFilesByPaperId.get(result.paper.id);
+        try {
           if (typeof store.saveImportedPaper === 'function') {
             store.saveImportedPaper(result.paper, { ragEnabled: initialRagEnabled });
           } else {
@@ -688,6 +667,12 @@ function createLibraryCommands(context) {
             }
             result.paper.ragEnabled = initialRagEnabled;
           }
+          if (pending?.moveSourcePath) moveSourcesAfterCommit.push(pending.moveSourcePath);
+        } catch (error) {
+          if (pending?.copiedStoredPath) await fsp.rm(pending.copiedStoredPath, { force: true }).catch(() => {});
+          result.paper = null;
+          result.status = 'failed';
+          result.message = error instanceof Error ? error.message : String(error);
         }
       }
       for (const sourcePath of moveSourcesAfterCommit) {
@@ -704,9 +689,20 @@ function createLibraryCommands(context) {
 
         scheduleCrossrefFetch(async () => {
           const refs = await fetchCrossrefReferences(paper.doi, paper.id, httpLimits);
+          // Persist even empty results so papers.references_fetched_at records the negative cache (KG-04).
+          store.saveReferences(paper.id, refs);
+          graphSnapshotCache?.invalidate?.();
           if (refs.length > 0) {
-            store.saveReferences(paper.id, refs);
-            graphSnapshotCache?.invalidate?.();
+            emitLibraryReferenceProgress(event?.sender, {
+              status: 'done',
+              current: 1,
+              total: 1,
+              paperId: paper.id,
+              title: paper.title,
+              fetched: refs.length,
+              skipped: 0,
+              failed: 0,
+            });
           }
         }).catch((error) => {
           console.warn(`[PaperQuay] Failed to fetch Crossref references for imported paper ${paper.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -754,36 +750,44 @@ function createLibraryCommands(context) {
     },
 
     async library_delete_paper({ request }) {
-      const paper = store.getPaper(request.paperId);
+      const targetPaperId = cleanString(request.paperId);
+      let paper = null;
       const managedFilesToDelete = [];
-      if (request.deleteFiles && paper) {
-        const settings = readCurrentSettings();
-        const seen = new Set();
-        for (const attachment of paper.attachments) {
-          if (!attachment?.storedPath) continue;
-          const key = comparablePath(attachment.storedPath);
-          if (seen.has(key)) continue;
-          const shared = store.findAttachmentsByStoredPath(attachment.storedPath).some((e) => e.paperId !== paper.id);
-          if (!shared && await isRealManagedFilePath(attachment.storedPath, settings)) {
-            seen.add(key);
-            managedFilesToDelete.push(attachment.storedPath);
+      await withPaperRagLock(targetPaperId, async () => {
+        paper = store.getPaper(targetPaperId);
+        if (request.deleteFiles && paper) {
+          const settings = readCurrentSettings();
+          const seen = new Set();
+          for (const attachment of paper.attachments) {
+            if (!attachment?.storedPath) continue;
+            const key = comparablePath(attachment.storedPath);
+            if (seen.has(key)) continue;
+            const shared = store.findAttachmentsByStoredPath(attachment.storedPath).some((e) => e.paperId !== paper.id);
+            if (!shared && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
+              seen.add(key);
+              managedFilesToDelete.push(attachment.storedPath);
+            }
           }
         }
-      }
-      // 先删 SQLite 记录再清理物理文件：若数据库删除抛错（如 SQLITE_BUSY），磁盘 PDF 仍完好保留。
-      store.deletePaper(request.paperId);
-      invalidateAttachmentAvailability();
+        store.deletePaper(targetPaperId);
+        invalidateAttachmentAvailability();
+        if (ragStore && ragStore.available !== false && typeof ragStore.removeDocumentIndex === 'function') {
+          await Promise.resolve().then(() => ragStore.removeDocumentIndex({ documentKey: targetPaperId })).catch((error) => {
+            console.warn(`[PaperQuay] Failed to remove the RAG index for deleted paper ${targetPaperId}.`, error);
+          });
+        }
+      });
       const fileFailures = [];
       for (const filePath of managedFilesToDelete) {
         await fsp.rm(filePath, { force: true }).catch((error) => {
           fileFailures.push({ path: filePath, error: error instanceof Error ? error.message : String(error) });
         });
       }
-      if (fileFailures.length > 0) console.warn(`[PaperQuay] Failed to clean managed files for ${request.paperId}.`, fileFailures);
-      await cleanupPaperQaSessions(request.paperId);
-      if (ragStore && typeof ragStore.removeDocumentIndex === 'function') {
-        await Promise.resolve().then(() => ragStore.removeDocumentIndex({ documentKey: request.paperId })).catch((error) => {
-          console.warn(`[PaperQuay] Failed to remove the RAG index for deleted paper ${request.paperId}.`, error);
+      if (fileFailures.length > 0) console.warn(`[PaperQuay] Failed to clean managed files for ${targetPaperId}.`, fileFailures);
+      await cleanupPaperQaSessions(targetPaperId);
+      if (paper) {
+        await cleanupPaperMineruCaches({ appPaths, appSettings, pathPolicy, store, deletedPapers: [paper] }).catch((error) => {
+          console.warn(`[PaperQuay] Failed to clean MinerU cache for deleted paper ${targetPaperId}.`, error);
         });
       }
     },

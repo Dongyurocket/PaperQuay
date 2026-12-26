@@ -5,8 +5,41 @@ const UPDATE_REPOSITORY = {
   repo: 'PaperQuay',
 };
 const UPDATE_CHANNEL = 'stable';
+const DEFAULT_RELEASES_URL = `https://github.com/${UPDATE_REPOSITORY.owner}/${UPDATE_REPOSITORY.repo}/releases`;
 const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${UPDATE_REPOSITORY.owner}/${UPDATE_REPOSITORY.repo}/releases/latest`;
 const RELEASE_CHECK_MAX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_INSTALL_SHUTDOWN_TIMEOUT_MS = 5000;
+const HTTP_URL_PREFIX_PATTERN = /^https?:\/\//i;
+
+/**
+ * Validate an external release/download URL strictly against `^https?://`.
+ * Rejects `file:`, `javascript:`, `data:`, `smb:`, custom URI handlers, and malformed URLs.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function sanitizeHttpUrl(value) {
+  const raw = String(value ?? '').trim();
+  if (!HTTP_URL_PREFIX_PATTERN.test(raw)) {
+    return '';
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function isSafeExternalHttpUrl(value) {
+  return Boolean(sanitizeHttpUrl(value));
+}
 
 /**
  * @returns {{
@@ -115,13 +148,40 @@ function normalizeRelease(release) {
     version,
     tagName: String(release.tag_name ?? ''),
     name: String(release.name ?? ''),
-    url: String(release.html_url ?? ''),
+    url: sanitizeHttpUrl(release.html_url),
     publishedAt: String(release.published_at ?? ''),
     notes: typeof release.body === 'string' ? release.body : '',
     assets: Array.isArray(release.assets)
       ? release.assets.map((asset) => ({
         name: String(asset?.name ?? ''),
-        url: String(asset?.browser_download_url ?? ''),
+        url: sanitizeHttpUrl(asset?.browser_download_url),
+        size: Number(asset?.size ?? 0),
+      })).filter((asset) => asset.name && asset.url)
+      : [],
+  };
+}
+
+function sanitizeResolvedRelease(release) {
+  if (!release || typeof release !== 'object') {
+    return null;
+  }
+  const version = cleanVersion(release.version || release.tagName || release.tag_name || release.name);
+  if (!version) {
+    return null;
+  }
+  return {
+    version,
+    tagName: String(release.tagName ?? release.tag_name ?? ''),
+    name: String(release.name ?? ''),
+    url: sanitizeHttpUrl(release.url ?? release.html_url),
+    publishedAt: String(release.publishedAt ?? release.published_at ?? ''),
+    notes: typeof release.notes === 'string'
+      ? release.notes
+      : (typeof release.body === 'string' ? release.body : ''),
+    assets: Array.isArray(release.assets)
+      ? release.assets.map((asset) => ({
+        name: String(asset?.name ?? ''),
+        url: sanitizeHttpUrl(asset?.url ?? asset?.browser_download_url),
         size: Number(asset?.size ?? 0),
       })).filter((asset) => asset.name && asset.url)
       : [],
@@ -156,15 +216,6 @@ async function fetchLatestRelease(options = {}) {
   return release;
 }
 
-/**
- * @param {{
- *   app: { isPackaged: boolean, getVersion: () => string },
- *   shell?: { openExternal: (url: string) => Promise<void> | void },
- *   autoUpdater?: any,
- *   fetchLatestRelease?: (options?: { timeoutMs?: number, maxBytes?: number, signal?: AbortSignal }) => Promise<any>,
- *   platform?: string,
- * }} context
- */
 const { getElectronModule } = require('../shared/electronRuntime.cjs');
 
 function createNoopAutoUpdater() {
@@ -182,6 +233,17 @@ function createNoopAutoUpdater() {
   };
 }
 
+/**
+ * @param {{
+ *   app: { isPackaged: boolean, getVersion: () => string },
+ *   shell?: { openExternal: (url: string) => Promise<void> | void },
+ *   autoUpdater?: any,
+ *   fetchLatestRelease?: (options?: { timeoutMs?: number, maxBytes?: number, signal?: AbortSignal }) => Promise<any>,
+ *   shutdownBackend?: (options?: { timeoutMs?: number }) => Promise<any>,
+ *   installShutdownTimeoutMs?: number,
+ *   platform?: string,
+ * }} context
+ */
 function createUpdateCommands(context) {
   const { app } = context;
   const electron = getElectronModule();
@@ -192,6 +254,12 @@ function createUpdateCommands(context) {
   const resolveLatestRelease = typeof context.fetchLatestRelease === 'function'
     ? context.fetchLatestRelease
     : fetchLatestRelease;
+  const shutdownBackend = typeof context.shutdownBackend === 'function'
+    ? context.shutdownBackend
+    : null;
+  const installShutdownTimeoutMs = Number.isFinite(Number(context.installShutdownTimeoutMs))
+    ? Math.max(0, Number(context.installShutdownTimeoutMs))
+    : DEFAULT_INSTALL_SHUTDOWN_TIMEOUT_MS;
   const platform = typeof context.platform === 'string' && context.platform
     ? context.platform
     : process.platform;
@@ -199,11 +267,20 @@ function createUpdateCommands(context) {
     checking: false,
     downloading: false,
     downloaded: false,
+    downloadedVersion: '',
+    installing: false,
     downloadProgress: null,
     error: '',
     latestRelease: null,
     updateAvailableFromUpdater: false,
   };
+
+  /** @type {Promise<any> | null} */
+  let checkPromise = null;
+  /** @type {Promise<any> | null} */
+  let downloadPromise = null;
+  /** @type {Promise<any> | null} */
+  let installPromise = null;
 
   autoUpdater.channel = UPDATE_CHANNEL;
   autoUpdater.autoDownload = false;
@@ -240,8 +317,9 @@ function createUpdateCommands(context) {
     };
   });
 
-  autoUpdater.on('update-downloaded', () => {
+  autoUpdater.on('update-downloaded', (info) => {
     state.downloaded = true;
+    state.downloadedVersion = cleanVersion(info?.version) || state.latestRelease?.version || state.downloadedVersion;
     state.downloading = false;
     state.downloadProgress = {
       percent: 100,
@@ -261,7 +339,8 @@ function createUpdateCommands(context) {
       support.supported &&
       state.updateAvailableFromUpdater &&
       !state.downloading &&
-      !state.downloaded,
+      !state.downloaded &&
+      !state.installing,
     );
 
     return {
@@ -278,56 +357,98 @@ function createUpdateCommands(context) {
       autoUpdateChannel: support.channel ?? '',
       autoUpdateUnsupportedReason: support.reason,
       canDownload,
-      canInstall: Boolean(support.supported && state.downloaded),
+      canInstall: Boolean(support.supported && state.downloaded && !state.installing),
       error: state.error,
       releaseName: state.latestRelease?.name ?? '',
       releaseNotes: state.latestRelease?.notes ?? '',
       releaseDate: state.latestRelease?.publishedAt ?? '',
-      releaseUrl: state.latestRelease?.url ?? `https://github.com/${UPDATE_REPOSITORY.owner}/${UPDATE_REPOSITORY.repo}/releases`,
+      releaseUrl: sanitizeHttpUrl(state.latestRelease?.url) || DEFAULT_RELEASES_URL,
       assets: state.latestRelease?.assets ?? [],
       ...extra,
     };
   }
 
   async function checkForLatestRelease() {
-    state.checking = true;
-    state.error = '';
-
-    try {
-      state.latestRelease = await resolveLatestRelease();
-      state.downloaded = false;
-      state.downloadProgress = null;
-      state.updateAvailableFromUpdater = false;
-
-      const support = getAutoUpdateSupport(app, platform);
-      const currentVersion = cleanVersion(app.getVersion());
-      const hasUpdate = compareVersions(state.latestRelease.version, currentVersion) > 0;
-
-      if (support.supported && hasUpdate) {
-        const result = await autoUpdater.checkForUpdates();
-        if (typeof result?.isUpdateAvailable === 'boolean') {
-          state.updateAvailableFromUpdater = result.isUpdateAvailable;
-        }
-      }
-    } catch (error) {
-      state.error = error instanceof Error ? error.message : String(error ?? '');
-    } finally {
-      state.checking = false;
+    if (checkPromise) {
+      return checkPromise;
+    }
+    // Never clobber an active download or installation with a concurrent re-check.
+    if (downloadPromise || state.downloading || installPromise || state.installing) {
+      return buildStatus();
     }
 
-    return buildStatus();
+    const run = (async () => {
+      state.checking = true;
+      state.error = '';
+
+      try {
+        const rawRelease = await resolveLatestRelease();
+        const nextRelease = sanitizeResolvedRelease(rawRelease);
+        if (!nextRelease) {
+          throw new Error('GitHub latest release did not include a valid PaperQuay version.');
+        }
+
+        const support = getAutoUpdateSupport(app, platform);
+        const currentVersion = cleanVersion(app.getVersion());
+        const hasUpdate = compareVersions(nextRelease.version, currentVersion) > 0;
+        const preserveDownloaded = Boolean(
+          hasUpdate
+          && state.downloaded
+          && state.downloadedVersion
+          && compareVersions(nextRelease.version, state.downloadedVersion) === 0,
+        );
+
+        state.latestRelease = nextRelease;
+
+        if (preserveDownloaded) {
+          // Keep downloaded state, progress, and install readiness intact on same-version re-check.
+          state.downloaded = true;
+          state.updateAvailableFromUpdater = true;
+        } else {
+          state.downloaded = false;
+          state.downloadedVersion = '';
+          state.downloadProgress = null;
+          state.updateAvailableFromUpdater = false;
+
+          if (support.supported && hasUpdate) {
+            const result = await autoUpdater.checkForUpdates();
+            if (typeof result?.isUpdateAvailable === 'boolean') {
+              state.updateAvailableFromUpdater = result.isUpdateAvailable;
+            }
+          }
+        }
+      } catch (error) {
+        state.error = error instanceof Error ? error.message : String(error ?? '');
+      } finally {
+        state.checking = false;
+      }
+
+      return buildStatus();
+    })();
+
+    checkPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (checkPromise === run) {
+        checkPromise = null;
+      }
+    }
   }
 
-  return {
-    app_update_get_status() {
-      return buildStatus();
-    },
+  async function downloadLatestUpdate() {
+    if (downloadPromise) {
+      return downloadPromise;
+    }
+    if (installPromise || state.installing) {
+      throw new Error('PaperQuay update installation is already in progress.');
+    }
 
-    async app_update_check() {
-      return checkForLatestRelease();
-    },
+    const run = (async () => {
+      if (checkPromise) {
+        await checkPromise;
+      }
 
-    async app_update_download() {
       const status = buildStatus();
 
       if (!status.autoUpdateSupported) {
@@ -336,6 +457,10 @@ function createUpdateCommands(context) {
 
       if (!status.hasUpdate) {
         throw new Error('No newer PaperQuay release is available.');
+      }
+
+      if (state.downloaded && state.downloadedVersion && compareVersions(status.latestVersion, state.downloadedVersion) === 0) {
+        return buildStatus();
       }
 
       if (!state.updateAvailableFromUpdater) {
@@ -361,21 +486,97 @@ function createUpdateCommands(context) {
       }
 
       return buildStatus();
-    },
+    })();
 
-    app_update_install() {
-      const status = buildStatus();
-
-      if (!status.canInstall) {
-        throw new Error('No downloaded PaperQuay update is ready to install.');
+    downloadPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (downloadPromise === run) {
+        downloadPromise = null;
       }
+    }
+  }
 
-      autoUpdater.quitAndInstall(false, true);
-      return buildStatus({ installing: true });
+  async function installDownloadedUpdate() {
+    if (installPromise) {
+      return installPromise;
+    }
+
+    const status = buildStatus();
+    if (!status.canInstall) {
+      throw new Error('No downloaded PaperQuay update is ready to install.');
+    }
+
+    const run = (async () => {
+      state.installing = true;
+      try {
+        // Flush SQLite WAL, drain note indexers, and stop RAG workers BEFORE NSIS launches.
+        if (shutdownBackend) {
+          let timeoutHandle = null;
+          const hardCapMs = installShutdownTimeoutMs + 500;
+          try {
+            await Promise.race([
+              Promise.resolve(shutdownBackend({ timeoutMs: installShutdownTimeoutMs })),
+              new Promise((resolve) => {
+                timeoutHandle = setTimeout(resolve, hardCapMs);
+                if (typeof timeoutHandle.unref === 'function') {
+                  timeoutHandle.unref();
+                }
+              }),
+            ]);
+          } catch (error) {
+            console.warn('[autoUpdater] Backend shutdown before quitAndInstall failed.', error);
+          } finally {
+            if (timeoutHandle) clearTimeout(timeoutHandle);
+          }
+        }
+
+        autoUpdater.quitAndInstall(false, true);
+        return buildStatus({ installing: true });
+      } catch (error) {
+        state.installing = false;
+        throw error;
+      }
+    })();
+
+    installPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (!state.installing && installPromise === run) {
+        installPromise = null;
+      }
+    }
+  }
+
+  return {
+    app_update_get_status() {
+      return buildStatus();
     },
 
-    async app_update_open_release_page() {
-      await shell.openExternal(buildStatus().releaseUrl);
+    async app_update_check() {
+      return checkForLatestRelease();
+    },
+
+    async app_update_download() {
+      return downloadLatestUpdate();
+    },
+
+    async app_update_install() {
+      return installDownloadedUpdate();
+    },
+
+    /** @param {{ url?: string }} [args] */
+    async app_update_open_release_page(args) {
+      const explicitUrl = args && typeof args === 'object' && args.url !== undefined ? args.url : undefined;
+      const targetUrl = explicitUrl !== undefined
+        ? sanitizeHttpUrl(explicitUrl)
+        : sanitizeHttpUrl(buildStatus().releaseUrl);
+      if (!targetUrl) {
+        throw new Error('Blocked unsafe external update URL: only http:// and https:// URLs are allowed.');
+      }
+      await shell.openExternal(targetUrl);
       return buildStatus();
     },
   };
@@ -387,4 +588,7 @@ module.exports = {
   createUpdateCommands,
   fetchLatestRelease,
   getAutoUpdateSupport,
+  isSafeExternalHttpUrl,
+  normalizeRelease,
+  sanitizeHttpUrl,
 };

@@ -159,6 +159,14 @@ export async function captureSystemScreenshot(): Promise<CapturedScreenshot | nu
   }
 }
 
+export async function cancelSystemScreenshot(): Promise<boolean> {
+  try {
+    return Boolean(await invoke<boolean>('capture_system_screenshot_cancel'));
+  } catch {
+    return false;
+  }
+}
+
 export async function selectDirectory(title?: string): Promise<string | null> {
   try {
     return await invoke<string | null>('select_directory', { title });
@@ -225,21 +233,6 @@ export async function selectSaveFilePath(options?: {
   } catch (error) {
     throw new Error(toErrorMessage(error, '选择保存路径失败'));
   }
-}
-
-/** 用主进程 safeStorage（Windows DPAPI / macOS Keychain）加密一段配置 JSON。 */
-export async function encryptReaderSecretPayload(payload: string): Promise<string> {
-  try {
-    const result = await invoke<{ value: string }>('reader_secret_encrypt', { value: payload });
-    return result?.value ?? payload;
-  } catch {
-    return payload;
-  }
-}
-
-export async function decryptReaderSecretPayload(payload: string): Promise<string> {
-  const result = await invoke<{ value: string }>('reader_secret_decrypt', { value: payload });
-  return result?.value ?? payload;
 }
 
 export type RevealLocalPathResult =
@@ -592,4 +585,19 @@ export async function finishMineruCacheReparse(
   } catch (error) {
     throw new Error(toErrorMessage(error, '清理重新识别备份失败'));
   }
+}
+
+export interface ApprovedRoot {
+  path: string;
+  access: 'read' | 'write' | 'readwrite';
+  source?: string;
+  addedAt?: number;
+}
+
+export function listApprovedRoots() {
+  return invoke<{ roots: ApprovedRoot[] }>('path_list_approved_roots', {});
+}
+
+export function revokeApprovedRoot(path: string) {
+  return invoke<{ revoked: boolean; roots: ApprovedRoot[] }>('path_revoke_approved_root', { path });
 }

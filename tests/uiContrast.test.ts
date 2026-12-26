@@ -306,3 +306,145 @@ test('E6: all semantic and subtle text tokens reach >=4.5:1 WCAG AA on every sur
     }
   }
 });
+
+function extractHtmlAnswerPalette(source: string, theme: 'light' | 'dark'): Record<string, string> {
+  const tokensBlockMatch = source.match(
+    /export const HTML_ANSWER_THEME_TOKENS[\s\S]*?=\s*\{([\s\S]*?)\n\};/,
+  );
+  assert.ok(tokensBlockMatch, 'HTML_ANSWER_THEME_TOKENS must be exported from HtmlAnswerFrame.tsx');
+  const themeMatch = tokensBlockMatch[1].match(
+    new RegExp(`\\b${theme}:\\s*\\{([\\s\\S]*?)\\n\\s*\\},`),
+  );
+  assert.ok(themeMatch, `missing ${theme} palette in HTML_ANSWER_THEME_TOKENS`);
+  const entries: Record<string, string> = {};
+  for (const match of themeMatch[1].matchAll(/([a-zA-Z0-9_]+):\s*'([^']+)'/g)) {
+    entries[match[1]] = match[2];
+  }
+  return entries;
+}
+
+test('RDR-06: HtmlAnswerFrame light and dark palettes reach >=4.5:1 WCAG AA contrast on all surfaces', () => {
+  const source = readFileSync(path.resolve('src/features/reader/chat/HtmlAnswerFrame.tsx'), 'utf8');
+  assert.match(source, /useThemeStore/, 'HtmlAnswerFrame must subscribe to useThemeStore');
+  assert.match(source, /color-scheme:\s*\$\{palette\.colorScheme\}/, 'sandbox must inject color-scheme per theme');
+
+  const surfaces = ['--pq-bg-primary', '--pq-surface-1', '--pq-surface-2', '--pq-surface-3'] as const;
+
+  for (const [theme, tokens, resolve] of [
+    ['light', lightTokens, resolveLight],
+    ['dark', darkTokens, resolveDark],
+  ] as const) {
+    const palette = extractHtmlAnswerPalette(source, theme);
+    assert.equal(palette.colorScheme, theme);
+    if (theme === 'dark') {
+      assert.notEqual(palette.text.toLowerCase(), '#0f172a', 'dark HtmlAnswerFrame must not render dark ink on dark surface');
+    }
+
+    for (const surface of surfaces) {
+      const bg = tokenColor(tokens, resolve, surface);
+      for (const field of ['text', 'heading', 'link'] as const) {
+        const fg = composite(parseColor(palette[field]), bg);
+        const ratio = contrastRatio(fg, bg);
+        assert.ok(
+          ratio >= 4.5,
+          `HtmlAnswerFrame ${theme} ${field} (${palette[field]}) on ${surface} must reach >=4.5:1, got ${ratio.toFixed(2)}:1`,
+        );
+      }
+    }
+
+    for (const surface of ['--pq-surface-1', '--pq-surface-2'] as const) {
+      const bg = tokenColor(tokens, resolve, surface);
+      const mutedRatio = contrastRatio(composite(parseColor(palette.textMuted), bg), bg);
+      assert.ok(
+        mutedRatio >= 4.5,
+        `HtmlAnswerFrame ${theme} textMuted on ${surface} must reach >=4.5:1, got ${mutedRatio.toFixed(2)}:1`,
+      );
+    }
+
+    const pairChecks: Array<[string, string, string]> = [
+      ['tableHeadText on tableHeadBg', palette.tableHeadText, palette.tableHeadBg],
+      ['codeText on codeBg', palette.codeText, palette.codeBg],
+      ['preText on preBg', palette.preText, palette.preBg],
+      ['blockquoteText on blockquoteBg', palette.blockquoteText, palette.blockquoteBg],
+      ['citeText on citeBg', palette.citeText, palette.citeBg],
+      ['citeText on citeBgHover', palette.citeText, palette.citeBgHover],
+    ];
+    for (const [label, fgHex, bgHex] of pairChecks) {
+      const bg = parseColor(bgHex);
+      const fg = composite(parseColor(fgHex), bg);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `HtmlAnswerFrame ${theme} ${label} must reach >=4.5:1, got ${ratio.toFixed(2)}:1`,
+      );
+    }
+  }
+});
+
+test('RDR-06: TipTap <mark> highlights achieve >=4.5:1 WCAG AA contrast in both light and dark themes', () => {
+  const markBaseRule = ruleBody('.ProseMirror mark');
+  assert.match(markBaseRule, /color:\s*var\(--pq-mark-ink\)\s*!important;/, 'base mark rule must override TipTap inline color:inherit');
+
+  const markTokens = [
+    ['yellow', '--pq-mark-yellow-bg', '#fef3c7'],
+    ['green', '--pq-mark-green-bg', '#d1fae5'],
+    ['blue', '--pq-mark-blue-bg', '#dbeafe'],
+    ['pink', '--pq-mark-pink-bg', '#fce7f3'],
+    ['purple', '--pq-mark-purple-bg', '#e9d5ff'],
+    ['gray', '--pq-mark-gray-bg', '#f3f4f6'],
+  ] as const;
+
+  for (const [theme, tokens, resolve] of [
+    ['light', lightTokens, resolveLight],
+    ['dark', darkTokens, resolveDark],
+  ] as const) {
+    const markText = tokenColor(tokens, resolve, '--pq-mark-text');
+    const markInk = tokenColor(tokens, resolve, '--pq-mark-ink');
+
+    for (const [name, bgToken, pastelHex] of markTokens) {
+      const bg = tokenColor(tokens, resolve, bgToken);
+      const fg = composite(markText, bg);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(
+        ratio >= 4.5,
+        `${theme} mark ${name} (${bgToken}) must reach >=4.5:1 AA against --pq-mark-text, got ${ratio.toFixed(2)}:1`,
+      );
+
+      // Arbitrary/unmapped pastel inline highlights rely on --pq-mark-ink !important.
+      const pastelBg = parseColor(pastelHex);
+      const inkRatio = contrastRatio(composite(markInk, pastelBg), pastelBg);
+      assert.ok(
+        inkRatio >= 4.5,
+        `${theme} fallback --pq-mark-ink on pastel ${pastelHex} must reach >=4.5:1 AA, got ${inkRatio.toFixed(2)}:1`,
+      );
+    }
+  }
+
+  // Keep noteUtils.ts NOTE_COLORS in lockstep with index.css mark tokens.
+  const noteUtilsSource = readFileSync(path.resolve('src/features/notes/noteUtils.ts'), 'utf8');
+  for (const [, bgToken, pastelHex] of markTokens) {
+    assert.ok(noteUtilsSource.includes(pastelHex), `noteUtils.ts must retain pastel value ${pastelHex}`);
+    assert.ok(noteUtilsSource.includes(bgToken), `noteUtils.ts must reference token ${bgToken}`);
+    const darkBg = resolveDark(`var(${bgToken})`);
+    assert.ok(
+      noteUtilsSource.toLowerCase().includes(darkBg.toLowerCase()),
+      `noteUtils.ts darkBackground must match .dark ${bgToken} (${darkBg})`,
+    );
+  }
+});
+
+test('UI-01: active TabItem highlight shadow is tokenized without a harsh dark white edge', () => {
+  const lightShadow = resolveLight('var(--pq-tab-active-highlight)');
+  const darkShadow = resolveDark('var(--pq-tab-active-highlight)');
+  assert.match(lightShadow, /rgba\(/);
+  const darkAlphaMatch = darkShadow.match(/rgba\(\s*255\s*,\s*255\s*,\s*255\s*,\s*([0-9.]+)\s*\)/);
+  assert.ok(darkAlphaMatch, `dark --pq-tab-active-highlight must use subtle translucent highlight: ${darkShadow}`);
+  assert.ok(
+    Number.parseFloat(darkAlphaMatch[1]) <= 0.15,
+    `dark --pq-tab-active-highlight alpha must be <= 0.15 to avoid a harsh white top edge, got ${darkAlphaMatch[1]}`,
+  );
+
+  const tabItem = readFileSync(path.resolve('src/components/tabs/TabItem.tsx'), 'utf8');
+  assert.match(tabItem, /shadow-\[var\(--pq-tab-active-highlight\)\]/);
+  assert.equal(tabItem.includes('rgba(255,255,255,0.64)'), false);
+});

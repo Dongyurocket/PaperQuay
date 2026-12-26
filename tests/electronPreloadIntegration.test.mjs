@@ -243,7 +243,7 @@ test('a repeated restoreId is skipped without clearing the storage again', () =>
   assert.equal(ack[1].restoreId, 'restore-1');
 });
 
-test('file drop approves only real local paths and emits them to the renderer', () => {
+test('file drop approves only trusted real local paths and emits them to the renderer', () => {
   const { api, calls, listeners } = loadPreload();
   const emitted = [];
   api.onFileDrop((payload) => emitted.push(payload));
@@ -251,7 +251,27 @@ test('file drop approves only real local paths and emits them to the renderer', 
   const realFile = { path: 'C:\\papers\\a.pdf' };
   const syntheticFile = {}; // synthetic DataTransfer files have no local path
   let prevented = 0;
+
+  // CORE-04: untrusted / synthetic drop events must be ignored completely even if files have paths.
   listeners.get('drop')({
+    isTrusted: false,
+    preventDefault() {
+      prevented += 1;
+    },
+    dataTransfer: { types: ['Files'], files: [realFile] },
+  });
+  listeners.get('drop')({
+    preventDefault() {
+      prevented += 1;
+    },
+    dataTransfer: { types: ['Files'], files: [realFile] },
+  });
+  assert.equal(prevented, 0);
+  assert.deepEqual(plain(emitted), []);
+  assert.deepEqual(calls.send, []);
+
+  listeners.get('drop')({
+    isTrusted: true,
     preventDefault() {
       prevented += 1;
     },
@@ -262,10 +282,11 @@ test('file drop approves only real local paths and emits them to the renderer', 
   assert.deepEqual(plain(emitted), [{ type: 'drop', paths: ['C:\\papers\\a.pdf'] }]);
   assert.deepEqual(plain(calls.send), [['paperquay:approve-read-paths', ['C:\\papers\\a.pdf']]]);
 
-  // Synthetic-only drops must not approve any read path.
+  // Synthetic-only files inside a trusted drop must not approve any read path.
   calls.send.length = 0;
   emitted.length = 0;
   listeners.get('drop')({
+    isTrusted: true,
     preventDefault() {},
     dataTransfer: { types: ['Files'], files: [syntheticFile] },
   });
@@ -279,6 +300,7 @@ test('bundled preload keeps drag/drop path approval behaviour', async () => {
   api.onFileDrop((payload) => emitted.push(payload));
 
   listeners.get('drop')({
+    isTrusted: true,
     preventDefault() {},
     dataTransfer: { types: ['Files'], files: [{ path: 'D:\\papers\\b.pdf' }, {}] },
   });
@@ -343,6 +365,7 @@ test('exposes the platform and webUtils-based file path resolution under sandbox
   api.onFileDrop((payload) => emitted.push(payload));
   // webUtils.getPathForFile 是沙箱 preload 可用的文件路径来源。
   listeners.get('drop')({
+    isTrusted: true,
     preventDefault() {},
     dataTransfer: { types: ['Files'], files: [{ path: '/Users/me/paper.pdf' }, {}] },
   });

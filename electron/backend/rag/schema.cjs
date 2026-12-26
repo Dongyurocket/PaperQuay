@@ -3,9 +3,87 @@ const path = require('node:path');
 const { DatabaseSync, sqlStringLiteral } = require('../nodeSqlite.cjs');
 const { toError } = require('../utils.cjs');
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
+const { stripChunkMetadataHeader } = require('../../../src/shared/ragQueryUtils.cjs');
 const { loadSqliteVec } = require('../../shared/sqliteVec.cjs');
 
 const MAX_VECTOR_DIMENSION = 32768;
+const DEFAULT_VECTOR_QUANTIZATION = 'float32';
+const SUPPORTED_VECTOR_QUANTIZATIONS = new Set(['float32', 'int8']);
+const DEFAULT_COMPACT_SPARSE_THRESHOLD = 0.20;
+const DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER = 1.5;
+const VECTOR_QUANTIZATION_META_PREFIX = 'rag_vec_quantization_';
+const DEFAULT_QUANTIZATION_META_KEY = 'rag_default_quantization';
+const FTS_NORM_VERSION = 'v2';
+
+function normalizeVectorQuantization(value, fallback = DEFAULT_VECTOR_QUANTIZATION) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  const normalized = String(value).trim().toLowerCase();
+  if (!SUPPORTED_VECTOR_QUANTIZATIONS.has(normalized)) {
+    throw new Error(`Unsupported RAG vector quantization: ${value}`);
+  }
+  return /** @type {'float32' | 'int8'} */ (normalized);
+}
+
+/**
+ * Per-vector symmetric absmax scalar quantization to int8 (`[-127, 127]`).
+ * Cosine distance is invariant to positive scalar scaling, so scaling each vector
+ * by `127 / max(|v_i|)` preserves full 8-bit precision even at 4096 dimensions
+ * without storing per-row scale metadata.
+ *
+ * @param {ArrayLike<number>} vector
+ * @returns {Int8Array}
+ */
+function quantizeFloat32ToInt8(vector) {
+  const length = vector.length;
+  const output = new Int8Array(length);
+  let maxAbs = 0;
+  for (let index = 0; index < length; index += 1) {
+    const abs = Math.abs(Number(vector[index]) || 0);
+    if (abs > maxAbs) maxAbs = abs;
+  }
+  if (!(maxAbs > 0)) {
+    return output;
+  }
+  const scale = 127 / maxAbs;
+  for (let index = 0; index < length; index += 1) {
+    const scaled = Math.round((Number(vector[index]) || 0) * scale);
+    output[index] = scaled > 127 ? 127 : scaled < -127 ? -127 : scaled;
+  }
+  return output;
+}
+
+/**
+ * Convert stored int8 vector bytes back into a unit-normalized Float32Array
+ * (used for document-level pooling, staged chunk reuse, or migrating back to float32).
+ *
+ * @param {Int8Array | Uint8Array | Buffer} bytes
+ * @param {number} dimension
+ * @returns {Float32Array | null}
+ */
+function dequantizeInt8ToFloat32(bytes, dimension) {
+  if (!bytes || bytes.byteLength !== dimension) {
+    return null;
+  }
+  const signed = bytes instanceof Int8Array
+    ? bytes
+    : new Int8Array(bytes.buffer, bytes.byteOffset, dimension);
+  const output = new Float32Array(dimension);
+  let normSq = 0;
+  for (let index = 0; index < dimension; index += 1) {
+    const value = signed[index] / 127;
+    output[index] = value;
+    normSq += value * value;
+  }
+  if (normSq > 1e-18) {
+    const invNorm = 1 / Math.sqrt(normSq);
+    for (let index = 0; index < dimension; index += 1) {
+      output[index] *= invNorm;
+    }
+  }
+  return output;
+}
 
 function normalizeVectorDimension(value) {
   const dimension = Number(value);
@@ -23,6 +101,9 @@ function createSchema(db) {
   db.exec(`
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -32768;
 
     CREATE TABLE IF NOT EXISTS rag_indexes (
       document_key TEXT NOT NULL,
@@ -290,14 +371,14 @@ function rebuildFtsIndex(db, metaKey) {
   db.exec(`DELETE FROM ${FTS_TABLE_NAME}`);
   const insert = db.prepare(`INSERT INTO ${FTS_TABLE_NAME}(rowid, text) VALUES (?, ?)`);
   for (const row of db.prepare('SELECT id, text FROM rag_chunks').iterate()) {
-    insert.run(row.id, normalizeTextForSearch(row.text));
+    insert.run(row.id, normalizeTextForSearch(stripChunkMetadataHeader(row.text)));
   }
   const writeMeta = db.prepare(`
     INSERT INTO rag_store_meta (key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
   `);
   writeMeta.run(metaKey, String(Date.now()));
-  writeMeta.run('fts_norm_version', 'v1');
+  writeMeta.run('fts_norm_version', FTS_NORM_VERSION);
 }
 
 function initializeFtsSchema(db, { disabled = false } = {}) {
@@ -306,7 +387,7 @@ function initializeFtsSchema(db, { disabled = false } = {}) {
   try {
     const tokenizer = existingFtsTokenizer(db);
     const version = db.prepare('SELECT value FROM rag_store_meta WHERE key = ?').get('fts_norm_version');
-    if (tokenizer === 'trigram' && version?.value === 'v1') return true;
+    if (tokenizer === 'trigram' && version?.value === FTS_NORM_VERSION) return true;
 
     const rebuild = (nextTokenizer) => {
       db.exec('SAVEPOINT rag_fts_migration');
@@ -325,7 +406,7 @@ function initializeFtsSchema(db, { disabled = false } = {}) {
       rebuild('trigram');
     } catch (error) {
       console.warn('[paperquay] FTS5 trigram tokenizer unavailable; falling back to unicode61.', toError(error));
-      if (tokenizer !== 'unicode61' || version?.value !== 'v1') rebuild('unicode61');
+      if (tokenizer !== 'unicode61' || version?.value !== FTS_NORM_VERSION) rebuild('unicode61');
     }
     return true;
   } catch (error) {
@@ -370,7 +451,12 @@ function openDatabase(databasePath, options = {}, { backfillDocumentVectors } = 
     db.enableLoadExtension(false);
   }
 
-  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -32768;
+  `);
   createSchema(db);
   cleanupOrphanFailedStatuses(db);
   if (options.deferVectorBackfill !== true && typeof backfillDocumentVectors === 'function') {
@@ -379,23 +465,127 @@ function openDatabase(databasePath, options = {}, { backfillDocumentVectors } = 
   return db;
 }
 
-// 向量表按固定槽位分块分配内存：默认 1024 槽对小文献浪费最多。
-// 新表统一用 128 槽；旧表由「整理索引存储」重建迁移。
-const VECTOR_TABLE_CHUNK_SIZE = 128;
+/**
+ * Open a dedicated WAL read-only connection (for the interactive QA read lane).
+ * Never mutates schema or writes metadata.
+ * @param {string} databasePath
+ */
+function openReadOnlyDatabase(databasePath) {
+  const db = new DatabaseSync(databasePath, {
+    readOnly: true,
+    allowExtension: true,
+    timeout: 5000,
+  });
 
-function ensureVectorTable(db, dimension) {
-  const normalizedDimension = normalizeVectorDimension(dimension);
-  const table = vectorTableName(normalizedDimension);
+  db.enableLoadExtension(true);
+  try {
+    loadSqliteVec(db);
+  } finally {
+    db.enableLoadExtension(false);
+  }
 
   db.exec(`
-    CREATE VIRTUAL TABLE IF NOT EXISTS ${table}
+    PRAGMA busy_timeout = 5000;
+    PRAGMA temp_store = MEMORY;
+    PRAGMA cache_size = -32768;
+  `);
+  return db;
+}
+
+// 向量表按固定槽位分块分配内存：32 槽并按 source_type 分区（document_key 作为元数据列），
+// 消除每篇文献/笔记独占 2 MB Slab 的存储膨胀；旧表由「整理索引存储」自动重建迁移。
+const VECTOR_TABLE_CHUNK_SIZE = 32;
+
+function vectorColumnDefinition(dimension, quantization = DEFAULT_VECTOR_QUANTIZATION) {
+  const normalizedDimension = normalizeVectorDimension(dimension);
+  const normalizedQuantization = normalizeVectorQuantization(quantization);
+  return normalizedQuantization === 'int8'
+    ? `embedding int8[${normalizedDimension}] distance_metric=cosine`
+    : `embedding float[${normalizedDimension}] distance_metric=cosine`;
+}
+
+function buildCreateVectorTableSql(table, dimension, quantization = DEFAULT_VECTOR_QUANTIZATION, { schemaPrefix = '' } = {}) {
+  const qualified = schemaPrefix ? `${schemaPrefix}.${table}` : table;
+  const colDef = vectorColumnDefinition(dimension, quantization);
+  return `
+    CREATE VIRTUAL TABLE IF NOT EXISTS ${qualified}
     USING vec0(
-      document_key TEXT partition key,
       source_type TEXT partition key,
-      embedding float[${normalizedDimension}] distance_metric=cosine,
+      document_key TEXT,
+      ${colDef},
       chunk_size=${VECTOR_TABLE_CHUNK_SIZE}
     );
-  `);
+  `;
+}
+
+function getVectorTableSchemaInfo(db, dimension) {
+  const normalizedDimension = normalizeVectorDimension(dimension);
+  const tableName = vectorTableName(normalizedDimension);
+  let sql = '';
+  try {
+    const row = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName);
+    sql = typeof row?.sql === 'string' ? row.sql : '';
+  } catch {
+    sql = '';
+  }
+
+  if (!sql) {
+    return {
+      exists: false,
+      dimension: normalizedDimension,
+      tableName,
+      quantization: /** @type {'float32' | 'int8'} */ (DEFAULT_VECTOR_QUANTIZATION),
+      chunkSize: VECTOR_TABLE_CHUNK_SIZE,
+      distanceMetric: 'cosine',
+      legacyPartitionSchema: false,
+    };
+  }
+
+  const lower = sql.toLowerCase();
+  const quantization = /** @type {'float32' | 'int8'} */ (
+    /\bint8\s*\[\s*\d+\s*\]/.test(lower) ? 'int8' : 'float32'
+  );
+  const chunkMatch = lower.match(/\bchunk_size\s*=\s*(\d+)/);
+  const chunkSize = chunkMatch ? Number(chunkMatch[1]) || 1024 : 1024;
+  const distanceMetric = lower.includes('distance_metric=cosine') || lower.includes("distance_metric='cosine'")
+    ? 'cosine'
+    : 'l2';
+  const legacyPartitionSchema = /\bdocument_key\s+text\s+partition\s+key\b/.test(lower);
+
+  return {
+    exists: true,
+    dimension: normalizedDimension,
+    tableName,
+    quantization,
+    chunkSize,
+    distanceMetric,
+    legacyPartitionSchema,
+  };
+}
+
+function getDefaultVectorQuantization(db) {
+  try {
+    const stored = readStoreMeta(db, DEFAULT_QUANTIZATION_META_KEY);
+    return stored === 'int8' ? 'int8' : 'float32';
+  } catch {
+    return 'float32';
+  }
+}
+
+function ensureVectorTable(db, dimension, options = {}) {
+  const normalizedDimension = normalizeVectorDimension(dimension);
+  const table = vectorTableName(normalizedDimension);
+  const existing = getVectorTableSchemaInfo(db, normalizedDimension);
+
+  if (!existing.exists) {
+    const quantization = options?.quantization
+      ? normalizeVectorQuantization(options.quantization)
+      : getDefaultVectorQuantization(db);
+    db.exec(buildCreateVectorTableSql(table, normalizedDimension, quantization));
+    writeStoreMeta(db, `${VECTOR_QUANTIZATION_META_PREFIX}${normalizedDimension}`, quantization);
+  }
   db.prepare('INSERT OR IGNORE INTO rag_vec_dimensions (dimension) VALUES (?)').run(normalizedDimension);
   return table;
 }
@@ -407,129 +597,430 @@ function hasVectorTable(db, dimension) {
   return Boolean(row);
 }
 
-const VECTOR_CHUNK_SIZE_META_PREFIX = 'rag_vec_chunk_size_';
+/**
+ * Inspect live `vec0` chunk slab allocation vs occupied rowids to compute exact
+ * sparse-hole waste and whether repacking will reclaim chunks.
+ */
+function inspectVectorTableSparsity(db, dimension) {
+  const info = getVectorTableSchemaInfo(db, dimension);
+  const bytesPerVector = info.quantization === 'int8' ? info.dimension : info.dimension * 4;
+  if (!info.exists) {
+    return {
+      dimension: info.dimension,
+      tableName: info.tableName,
+      quantization: info.quantization,
+      chunkSize: info.chunkSize,
+      legacyPartitionSchema: false,
+      liveSlots: 0,
+      allocatedSlots: 0,
+      allocatedChunks: 0,
+      minChunksNeeded: 0,
+      canShrinkChunks: false,
+      emptySlots: 0,
+      sparseHoleRatio: 0,
+      bytesPerVector,
+      liveVectorBytes: 0,
+      allocatedVectorBytes: 0,
+      sparseHoleBytes: 0,
+    };
+  }
+
+  let allocatedSlots = 0;
+  let allocatedChunks = 0;
+  let liveSlots = 0;
+  let minChunksNeeded = 0;
+
+  try {
+    const chunkAgg = db.prepare(
+      `SELECT COUNT(*) AS chunkCount, COALESCE(SUM(size), 0) AS totalSlots FROM ${info.tableName}_chunks`,
+    ).get();
+    allocatedChunks = Number(chunkAgg?.chunkCount) || 0;
+    allocatedSlots = Number(chunkAgg?.totalSlots) || 0;
+  } catch {
+    allocatedChunks = 0;
+    allocatedSlots = 0;
+  }
+
+  try {
+    const rowidAgg = db.prepare(`SELECT COUNT(*) AS liveCount FROM ${info.tableName}_rowids`).get();
+    liveSlots = Number(rowidAgg?.liveCount) || 0;
+  } catch {
+    try {
+      liveSlots = Number(db.prepare(`SELECT COUNT(*) AS liveCount FROM ${info.tableName}`).get()?.liveCount) || 0;
+    } catch {
+      liveSlots = 0;
+    }
+  }
+
+  if (liveSlots > 0) {
+    try {
+      const partitionCounts = db
+        .prepare(`SELECT source_type, COUNT(*) AS n FROM ${info.tableName} GROUP BY source_type`)
+        .all();
+      for (const row of partitionCounts) {
+        const count = Number(row?.n) || 0;
+        if (count > 0) {
+          minChunksNeeded += Math.ceil(count / VECTOR_TABLE_CHUNK_SIZE);
+        }
+      }
+    } catch {
+      minChunksNeeded = Math.ceil(liveSlots / VECTOR_TABLE_CHUNK_SIZE);
+    }
+  }
+
+  const emptySlots = Math.max(0, allocatedSlots - liveSlots);
+  const sparseHoleRatio = allocatedSlots > 0 ? emptySlots / allocatedSlots : 0;
+  const canShrinkChunks = allocatedChunks > minChunksNeeded;
+  const liveVectorBytes = liveSlots * bytesPerVector;
+  const allocatedVectorBytes = allocatedSlots * bytesPerVector;
+  const sparseHoleBytes = emptySlots * bytesPerVector;
+
+  return {
+    dimension: info.dimension,
+    tableName: info.tableName,
+    quantization: info.quantization,
+    chunkSize: info.chunkSize,
+    legacyPartitionSchema: info.legacyPartitionSchema,
+    liveSlots,
+    allocatedSlots,
+    allocatedChunks,
+    minChunksNeeded,
+    canShrinkChunks,
+    emptySlots,
+    sparseHoleRatio,
+    bytesPerVector,
+    liveVectorBytes,
+    allocatedVectorBytes,
+    sparseHoleBytes,
+  };
+}
+
+function resolveDatabaseFilePath(db) {
+  try {
+    if (typeof db?.location === 'function') {
+      const loc = db.location();
+      if (typeof loc === 'string' && loc && loc !== ':memory:') {
+        return loc;
+      }
+    }
+  } catch {}
+  return '';
+}
+
+function getFileSizeSafe(filePath) {
+  if (!filePath) return 0;
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return 0;
+  }
+}
+
+function getAvailableDiskBytes(targetPath) {
+  if (!targetPath || typeof fs.statfsSync !== 'function') return null;
+  try {
+    const stat = fs.statfsSync(path.dirname(targetPath));
+    const bavail = Number(stat?.bavail);
+    const bsize = Number(stat?.bsize);
+    if (Number.isFinite(bavail) && Number.isFinite(bsize) && bavail >= 0 && bsize > 0) {
+      return bavail * bsize;
+    }
+  } catch {}
+  return null;
+}
 
 /**
- * 把某一维度的向量表重建为 chunk_size=128 的新表。
- * vec0 虚拟表不支持可靠地 RENAME（影子表不会跟着改），所以先把行复制到普通表，
- * 删旧表、按原名重建，再分批导回。普通表是崩溃后的续跑来源：
- * 已复制的 rowid 不会重复复制。
+ * Disk space safety guard before vec0 compaction / quantization / VACUUM.
+ * Throws an error with `code = 'ENOSPC_COMPACT'` when free disk headroom is below requirement.
  */
-function compactVectorTable(db, dimension) {
-  const normalizedDimension = normalizeVectorDimension(dimension);
-  const table = vectorTableName(normalizedDimension);
-  const markerKey = `${VECTOR_CHUNK_SIZE_META_PREFIX}${normalizedDimension}`;
+function assertSufficientDiskSpaceForCompaction(dbPath, requiredBytes, options = {}) {
+  const required = Math.max(0, Math.ceil(Number(requiredBytes) || 0));
+  if (required <= 0) return { availableBytes: null, requiredBytes: 0 };
 
-  if (readStoreMeta(db, markerKey)) {
-    return { dimension: normalizedDimension, skipped: true, rows: 0 };
+  const injected = options?.availableDiskBytes;
+  const availableBytes = Number.isFinite(Number(injected))
+    ? Math.max(0, Number(injected))
+    : getAvailableDiskBytes(dbPath);
+  if (availableBytes === null) {
+    return { availableBytes: null, requiredBytes: required };
   }
-
-  const copyTable = `${table}_compact`;
-  let copied = 0;
-
-  // D6：整段压缩（复制 + DROP + 重建 + 回填 + 清表 + 写标记）全部包裹在
-  // BEGIN IMMEDIATE 事务中，防止复制与切表之间有并发写入静默丢失，并在异常时安全回滚。
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    if (readStoreMeta(db, markerKey)) {
-      db.exec('COMMIT');
-      return { dimension: normalizedDimension, skipped: true, rows: 0 };
-    }
-
-    db.exec(`DROP TABLE IF EXISTS ${copyTable}`);
-    db.exec(`
-      CREATE TABLE ${copyTable} (
-        rowid INTEGER PRIMARY KEY,
-        document_key TEXT NOT NULL,
-        source_type TEXT NOT NULL,
-        embedding BLOB NOT NULL
-      );
-    `);
-
-    // 批量 SQL 复制：逐行绑定 20 万 × 16 KB 向量会慢到不可接受。
-    const batchSize = 500;
-    const selectSourceBoundary = db.prepare(`
-      SELECT rowid FROM ${table} WHERE rowid > ? ORDER BY rowid LIMIT 1 OFFSET ?
-    `);
-    const insertCopyRange = db.prepare(`
-      INSERT OR IGNORE INTO ${copyTable} (rowid, document_key, source_type, embedding)
-      SELECT rowid, document_key, source_type, embedding FROM ${table}
-      WHERE rowid > ? AND rowid <= ?
-    `);
-    const copyMaxRowid = db.prepare(`SELECT MAX(rowid) AS rowid FROM ${table} WHERE rowid > ?`);
-    let cursor = 0;
-
-    for (;;) {
-      const boundary = selectSourceBoundary.get(BigInt(cursor), batchSize - 1);
-
-      if (!boundary) {
-        const maxRow = copyMaxRowid.get(BigInt(cursor))?.rowid;
-        if (maxRow === null || maxRow === undefined) {
-          break;
-        }
-        copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(maxRow))?.changes) || 0;
-        cursor = Number(maxRow);
-        break;
-      }
-
-      const upper = Number(boundary.rowid);
-      copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(upper))?.changes) || 0;
-      cursor = upper;
-    }
-
-    db.exec(`DROP TABLE ${table}`);
-    db.exec(`
-      CREATE VIRTUAL TABLE ${table}
-      USING vec0(
-        document_key TEXT partition key,
-        source_type TEXT partition key,
-        embedding float[${normalizedDimension}] distance_metric=cosine,
-        chunk_size=${VECTOR_TABLE_CHUNK_SIZE}
-      );
-    `);
-
-    const selectCopyBoundary = db.prepare(`
-      SELECT rowid FROM ${copyTable} WHERE rowid > ? ORDER BY rowid LIMIT 1 OFFSET ?
-    `);
-    const insertVectorRange = db.prepare(`
-      INSERT INTO ${table} (rowid, document_key, source_type, embedding)
-      SELECT rowid, document_key, source_type, embedding FROM ${copyTable}
-      WHERE rowid > ? AND rowid <= ?
-    `);
-    cursor = 0;
-
-    for (;;) {
-      const boundary = selectCopyBoundary.get(BigInt(cursor), batchSize - 1);
-
-      if (!boundary) {
-        const maxRow = db
-          .prepare(`SELECT MAX(rowid) AS rowid FROM ${copyTable} WHERE rowid > ?`)
-          .get(BigInt(cursor))?.rowid;
-        if (maxRow === null || maxRow === undefined) {
-          break;
-        }
-        insertVectorRange.run(BigInt(cursor), BigInt(maxRow));
-        cursor = Number(maxRow);
-        break;
-      }
-
-      const upper = Number(boundary.rowid);
-      insertVectorRange.run(BigInt(cursor), BigInt(upper));
-      cursor = upper;
-    }
-
-    db.exec(`DROP TABLE ${copyTable}`);
-    writeStoreMeta(db, markerKey, String(Date.now()));
-    db.prepare('INSERT OR IGNORE INTO rag_vec_dimensions (dimension) VALUES (?)').run(normalizedDimension);
-    db.exec('COMMIT');
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {}
+  if (availableBytes < required) {
+    const availMb = (availableBytes / (1024 * 1024)).toFixed(1);
+    const reqMb = (required / (1024 * 1024)).toFixed(1);
+    /** @type {Error & { code?: string; availableBytes?: number; requiredBytes?: number }} */
+    const error = new Error(
+      `Insufficient disk space for RAG storage compaction: ${availMb} MB available, ${reqMb} MB required`,
+    );
+    error.code = 'ENOSPC_COMPACT';
+    error.availableBytes = availableBytes;
+    error.requiredBytes = required;
     throw error;
   }
+  return { availableBytes, requiredBytes: required };
+}
 
-  return { dimension: normalizedDimension, skipped: false, rows: copied };
+function removeSideDbFiles(sidePath) {
+  if (!sidePath) return;
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    try {
+      fs.rmSync(`${sidePath}${suffix}`, { force: true });
+    } catch {}
+  }
+}
+
+/**
+ * Rebuild a `vec0` table into compact `chunk_size=32`, `source_type`-partitioned form,
+ * optionally converting vector quantization (`float32` <-> `int8`) offline.
+ *
+ * Replaces the legacy permanent one-time skip flag with live sparsity inspection:
+ * repacks whenever `force: true`, `targetQuantization !== currentQuantization`,
+ * schema is legacy (`chunk_size !== 32` or per-document partition), or
+ * `sparseHoleRatio > sparseThreshold` (default 20%) with reclaimable slabs.
+ *
+ * Uses a disposable attached side-DB when file-backed so large tables do not bloat
+ * the main DB file by 2–3× before `VACUUM`.
+ */
+function compactVectorTable(db, dimension, options = {}) {
+  const normalizedDimension = normalizeVectorDimension(dimension);
+  const table = vectorTableName(normalizedDimension);
+  const sparsityBefore = inspectVectorTableSparsity(db, normalizedDimension);
+  const force = options?.force === true;
+  const dryRun = options?.dryRun === true;
+  const sparseThreshold = Number.isFinite(Number(options?.sparseThreshold))
+    ? Math.max(0, Math.min(1, Number(options.sparseThreshold)))
+    : DEFAULT_COMPACT_SPARSE_THRESHOLD;
+  const currentQuantization = sparsityBefore.quantization;
+  const targetQuantization = options?.targetQuantization
+    ? normalizeVectorQuantization(options.targetQuantization)
+    : currentQuantization;
+  const quantizationChanged = targetQuantization !== currentQuantization;
+  const schemaOutdated =
+    sparsityBefore.legacyPartitionSchema ||
+    sparsityBefore.chunkSize !== VECTOR_TABLE_CHUNK_SIZE;
+  const sparseTriggered =
+    (sparsityBefore.liveSlots === 0 && sparsityBefore.allocatedSlots > 0) ||
+    (sparsityBefore.sparseHoleRatio > sparseThreshold && sparsityBefore.canShrinkChunks);
+
+  const shouldRepack = force || quantizationChanged || schemaOutdated || sparseTriggered;
+  if (!shouldRepack) {
+    return {
+      dimension: normalizedDimension,
+      quantization: currentQuantization,
+      fromQuantization: currentQuantization,
+      toQuantization: targetQuantization,
+      skipped: true,
+      reason: 'below-sparse-threshold',
+      rows: 0,
+      sparseHoleRatioBefore: sparsityBefore.sparseHoleRatio,
+      sparseHoleRatioAfter: sparsityBefore.sparseHoleRatio,
+    };
+  }
+
+  if (dryRun) {
+    return {
+      dimension: normalizedDimension,
+      quantization: targetQuantization,
+      fromQuantization: currentQuantization,
+      toQuantization: targetQuantization,
+      skipped: false,
+      reason: quantizationChanged
+        ? 'quantization-migration'
+        : force
+          ? 'forced'
+          : schemaOutdated
+            ? 'legacy-schema'
+            : 'sparse-holes',
+      rows: sparsityBefore.liveSlots,
+      sparseHoleRatioBefore: sparsityBefore.sparseHoleRatio,
+    };
+  }
+
+  const dbPath = resolveDatabaseFilePath(db);
+  const useSideDb = options?.useSideDb !== undefined
+    ? Boolean(options.useSideDb) && Boolean(dbPath)
+    : Boolean(dbPath);
+  const batchSize = Math.max(50, Math.min(2000, Math.trunc(Number(options?.batchSize) || 500)));
+
+  if (options?.skipDiskSpaceCheck !== true && dbPath) {
+    const multiplier = Number.isFinite(Number(options?.minFreeBytesMultiplier))
+      ? Math.max(0.5, Number(options.minFreeBytesMultiplier))
+      : DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER;
+    const estimatedTargetBytes = sparsityBefore.liveSlots *
+      (targetQuantization === 'int8' ? normalizedDimension : normalizedDimension * 4);
+    const requiredBytes = Math.ceil(
+      Math.max(sparsityBefore.liveVectorBytes, estimatedTargetBytes) * multiplier,
+    );
+    assertSufficientDiskSpaceForCompaction(dbPath, requiredBytes, options);
+  }
+
+  const sideAlias = 'compact_stage';
+  const sidePath = useSideDb
+    ? `${dbPath}.compact-${normalizedDimension}-${process.pid}-${Date.now()}.sqlite`
+    : '';
+  const stageTable = useSideDb ? `${sideAlias}.vec_stage` : `main.${table}_compact`;
+  let copied = 0;
+
+  if (useSideDb) {
+    removeSideDbFiles(sidePath);
+    db.exec(`ATTACH DATABASE ${sqlStringLiteral(sidePath)} AS ${sideAlias}`);
+    db.exec(`PRAGMA ${sideAlias}.journal_mode = OFF; PRAGMA ${sideAlias}.synchronous = OFF;`);
+  }
+
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`DROP TABLE IF EXISTS ${stageTable}`);
+      db.exec(`
+        CREATE TABLE ${stageTable} (
+          rowid INTEGER PRIMARY KEY,
+          document_key TEXT NOT NULL,
+          source_type TEXT NOT NULL,
+          embedding BLOB NOT NULL
+        );
+      `);
+
+      const selectSourceBoundary = db.prepare(`
+        SELECT rowid FROM main.${table} WHERE rowid > ? ORDER BY rowid LIMIT 1 OFFSET ?
+      `);
+      const insertCopyRange = db.prepare(`
+        INSERT OR IGNORE INTO ${stageTable} (rowid, document_key, source_type, embedding)
+        SELECT rowid, document_key, source_type, embedding FROM main.${table}
+        WHERE rowid > ? AND rowid <= ?
+      `);
+      const copyMaxRowid = db.prepare(`SELECT MAX(rowid) AS rowid FROM main.${table} WHERE rowid > ?`);
+      let cursor = 0;
+
+      for (;;) {
+        const boundary = selectSourceBoundary.get(BigInt(cursor), batchSize - 1);
+        if (!boundary) {
+          const maxRow = copyMaxRowid.get(BigInt(cursor))?.rowid;
+          if (maxRow === null || maxRow === undefined) {
+            break;
+          }
+          copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(maxRow))?.changes) || 0;
+          break;
+        }
+        const upper = Number(boundary.rowid);
+        copied += Number(insertCopyRange.run(BigInt(cursor), BigInt(upper))?.changes) || 0;
+        cursor = upper;
+      }
+
+      db.exec(`DROP TABLE main.${table}`);
+      db.exec(buildCreateVectorTableSql(table, normalizedDimension, targetQuantization, { schemaPrefix: 'main' }));
+
+      const selectCopyBoundary = db.prepare(`
+        SELECT rowid FROM ${stageTable} WHERE rowid > ? ORDER BY rowid LIMIT 1 OFFSET ?
+      `);
+      const copyStageMaxRowid = db.prepare(`SELECT MAX(rowid) AS rowid FROM ${stageTable} WHERE rowid > ?`);
+      cursor = 0;
+
+      if (!quantizationChanged) {
+        const embeddingExpr = targetQuantization === 'int8' ? 'vec_int8(embedding)' : 'embedding';
+        const insertVectorRange = db.prepare(`
+          INSERT INTO main.${table} (rowid, document_key, source_type, embedding)
+          SELECT rowid, document_key, source_type, ${embeddingExpr} FROM ${stageTable}
+          WHERE rowid > ? AND rowid <= ?
+        `);
+
+        for (;;) {
+          const boundary = selectCopyBoundary.get(BigInt(cursor), batchSize - 1);
+          if (!boundary) {
+            const maxRow = copyStageMaxRowid.get(BigInt(cursor))?.rowid;
+            if (maxRow === null || maxRow === undefined) break;
+            insertVectorRange.run(BigInt(cursor), BigInt(maxRow));
+            break;
+          }
+          const upper = Number(boundary.rowid);
+          insertVectorRange.run(BigInt(cursor), BigInt(upper));
+          cursor = upper;
+        }
+      } else {
+        const selectStageRange = db.prepare(`
+          SELECT rowid, document_key, source_type, embedding FROM ${stageTable}
+          WHERE rowid > ? AND rowid <= ?
+          ORDER BY rowid
+        `);
+        const insertConverted = targetQuantization === 'int8'
+          ? db.prepare(`
+              INSERT INTO main.${table} (rowid, document_key, source_type, embedding)
+              VALUES (?, ?, ?, vec_int8(?))
+            `)
+          : db.prepare(`
+              INSERT INTO main.${table} (rowid, document_key, source_type, embedding)
+              VALUES (?, ?, ?, ?)
+            `);
+
+        const writeRange = (lower, upper) => {
+          const rows = selectStageRange.all(BigInt(lower), BigInt(upper));
+          for (const row of rows) {
+            const raw = row.embedding;
+            if (!(raw instanceof Uint8Array)) continue;
+            if (targetQuantization === 'int8') {
+              if (raw.byteLength !== normalizedDimension * 4) continue;
+              const f32 = raw.byteOffset % 4 === 0
+                ? new Float32Array(raw.buffer, raw.byteOffset, normalizedDimension)
+                : new Float32Array(raw.slice().buffer, 0, normalizedDimension);
+              insertConverted.run(BigInt(row.rowid), row.document_key, row.source_type, quantizeFloat32ToInt8(f32));
+            } else {
+              const f32 = dequantizeInt8ToFloat32(raw, normalizedDimension);
+              if (!f32) continue;
+              insertConverted.run(BigInt(row.rowid), row.document_key, row.source_type, f32);
+            }
+          }
+        };
+
+        for (;;) {
+          const boundary = selectCopyBoundary.get(BigInt(cursor), batchSize - 1);
+          if (!boundary) {
+            const maxRow = copyStageMaxRowid.get(BigInt(cursor))?.rowid;
+            if (maxRow === null || maxRow === undefined) break;
+            writeRange(cursor, Number(maxRow));
+            break;
+          }
+          const upper = Number(boundary.rowid);
+          writeRange(cursor, upper);
+          cursor = upper;
+        }
+      }
+
+      db.exec(`DROP TABLE ${stageTable}`);
+      writeStoreMeta(db, `${VECTOR_QUANTIZATION_META_PREFIX}${normalizedDimension}`, targetQuantization);
+      writeStoreMeta(db, `rag_vec_compacted_at_${normalizedDimension}`, String(Date.now()));
+      db.prepare('INSERT OR IGNORE INTO rag_vec_dimensions (dimension) VALUES (?)').run(normalizedDimension);
+      db.exec('COMMIT');
+    } catch (error) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {}
+      throw error;
+    }
+  } finally {
+    if (useSideDb) {
+      try {
+        db.exec(`DETACH DATABASE ${sideAlias}`);
+      } catch {}
+      removeSideDbFiles(sidePath);
+    }
+  }
+
+  const sparsityAfter = inspectVectorTableSparsity(db, normalizedDimension);
+  return {
+    dimension: normalizedDimension,
+    quantization: targetQuantization,
+    fromQuantization: currentQuantization,
+    toQuantization: targetQuantization,
+    skipped: false,
+    reason: quantizationChanged
+      ? 'quantization-migration'
+      : force
+        ? 'forced'
+        : schemaOutdated
+          ? 'legacy-schema'
+          : 'sparse-holes',
+    rows: copied,
+    sparseHoleRatioBefore: sparsityBefore.sparseHoleRatio,
+    sparseHoleRatioAfter: sparsityAfter.sparseHoleRatio,
+  };
 }
 
 /** 落实删除与重建后的空间回收；需要与其它写入串行执行。 */
@@ -554,28 +1045,45 @@ function snapshotTo(db, targetPath) {
 }
 
 module.exports = {
+  DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER,
+  DEFAULT_COMPACT_SPARSE_THRESHOLD,
+  DEFAULT_QUANTIZATION_META_KEY,
+  DEFAULT_VECTOR_QUANTIZATION,
+  FTS_NORM_VERSION,
   FTS_TABLE_NAME,
   FTS_TRIGGER_NAMES,
   FTS_TRIGRAM_META_KEY,
   FTS_UNICODE61_META_KEY,
   MAX_VECTOR_DIMENSION,
+  SUPPORTED_VECTOR_QUANTIZATIONS,
   VECTOR_BACKFILL_CURSOR_KEY,
   VECTOR_BACKFILL_META_KEY,
   VECTOR_BACKFILL_SYNC_LIMIT,
+  VECTOR_QUANTIZATION_META_PREFIX,
   VECTOR_TABLE_CHUNK_SIZE,
+  assertSufficientDiskSpaceForCompaction,
   cleanupOrphanFailedStatuses,
   compactDatabase,
   compactVectorTable,
   createSchema,
+  dequantizeInt8ToFloat32,
   ensureChunkMappingColumns,
   ensureIndexMetadataColumns,
   ensureVectorTable,
+  getDefaultVectorQuantization,
+  getFileSizeSafe,
+  getVectorTableSchemaInfo,
   hasVectorTable,
   initializeFtsSchema,
+  inspectVectorTableSparsity,
   knownVectorDimensions,
   normalizeVectorDimension,
+  normalizeVectorQuantization,
   openDatabase,
+  openReadOnlyDatabase,
+  quantizeFloat32ToInt8,
   readStoreMeta,
+  resolveDatabaseFilePath,
   snapshotTo,
   vectorTableName,
   writeStoreMeta,

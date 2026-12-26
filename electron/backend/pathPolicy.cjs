@@ -87,23 +87,52 @@ function canonicalizeExistingAncestor(filePath) {
   }
 }
 
+const MAX_EPHEMERAL_READ_FILES = 500;
+const MAX_EPHEMERAL_WRITE_FILES = 500;
+const MAX_APPROVED_ZOTERO_DIRS = 50;
+
 function createPathPolicy({
   appPaths,
   store,
   approvedReadPaths = new Set(),
   approvedWritePaths = new Set(),
 }) {
-  // 通过文件对话框打开过的目录：允许把批注版 `.pdf` 写回同目录。
-  // 只放开 .pdf，不放开任意扩展名，避免变成通用写权限。
-  const approvedSiblingPdfWriteDirs = new Set();
+  // 临时单文件读写授权与持久化目录根严格隔离：打开/拖放/导出数百个单文件时
+  // 只在有界 FIFO 槽位内淘汰最旧单文件，绝不驱逐自定义 MinerU/译版/Vault 等目录根。
   const approvedReadFiles = new Set();
   const approvedReadFileComparable = new Set();
+  const approvedWriteFiles = new Set();
+  const approvedWriteFileComparable = new Set();
   const approvedZoteroDirs = new Set();
   const approvedZoteroDirComparable = new Set();
   // 对话框授权必须跨重启保留，否则自定义 MinerU/译版目录每次启动都要重选。
   // 它由主进程独占写入；渲染层即使能写 dataDir 也不能改写它（见 isWriteAllowed）。
   const approvalsFilePath = path.join(appPaths.dataDir, '.paperquay-approved-roots.json');
   loadPersistedApprovals();
+
+  function addBoundedFileEntry(fileSet, comparableSet, canonicalPath, maxEntries) {
+    const key = comparablePath(canonicalPath);
+    if (comparableSet.has(key)) {
+      // 刷新至队尾（MRU），避免高频打开的同一文件被 FIFO 误驱逐。
+      for (const existing of fileSet) {
+        if (comparablePath(existing) === key) {
+          fileSet.delete(existing);
+          fileSet.add(existing);
+          break;
+        }
+      }
+      return false;
+    }
+    fileSet.add(canonicalPath);
+    comparableSet.add(key);
+    while (fileSet.size > maxEntries) {
+      const oldest = fileSet.values().next().value;
+      if (oldest === undefined) break;
+      fileSet.delete(oldest);
+      comparableSet.delete(comparablePath(oldest));
+    }
+    return true;
+  }
 
   function loadPersistedApprovals() {
     try {
@@ -114,18 +143,31 @@ function createPathPolicy({
       for (const entry of Array.isArray(raw?.writeRoots) ? raw.writeRoots : []) {
         if (typeof entry === 'string' && entry) approvedWritePaths.add(entry);
       }
-      for (const entry of Array.isArray(raw?.readFiles) ? raw.readFiles : []) {
+      // 兼容 v1（readFiles）与 v2（ephemeralReadFiles / ephemeralWriteFiles）。
+      const rawReadFiles = [
+        ...(Array.isArray(raw?.readFiles) ? raw.readFiles : []),
+        ...(Array.isArray(raw?.ephemeralReadFiles) ? raw.ephemeralReadFiles : []),
+      ];
+      for (const entry of rawReadFiles) {
         if (typeof entry === 'string' && entry && !isUncPath(entry) && !hasUnsafePathSyntax(entry)) {
           const canonical = canonicalizeExistingAncestor(path.resolve(entry));
-          approvedReadFiles.add(canonical);
-          approvedReadFileComparable.add(comparablePath(canonical));
+          addBoundedFileEntry(approvedReadFiles, approvedReadFileComparable, canonical, MAX_EPHEMERAL_READ_FILES);
+        }
+      }
+      const rawWriteFiles = [
+        ...(Array.isArray(raw?.writeFiles) ? raw.writeFiles : []),
+        ...(Array.isArray(raw?.ephemeralWriteFiles) ? raw.ephemeralWriteFiles : []),
+      ];
+      for (const entry of rawWriteFiles) {
+        if (typeof entry === 'string' && entry && !isUncPath(entry) && !hasUnsafePathSyntax(entry)) {
+          const canonical = canonicalizeExistingAncestor(path.resolve(entry));
+          addBoundedFileEntry(approvedWriteFiles, approvedWriteFileComparable, canonical, MAX_EPHEMERAL_WRITE_FILES);
         }
       }
       for (const entry of Array.isArray(raw?.zoteroDirs) ? raw.zoteroDirs : []) {
         if (typeof entry === 'string' && entry && !isUncPath(entry) && !hasUnsafePathSyntax(entry)) {
           const canonical = canonicalizeExistingAncestor(path.resolve(entry));
-          approvedZoteroDirs.add(canonical);
-          approvedZoteroDirComparable.add(comparablePath(canonical));
+          addBoundedFileEntry(approvedZoteroDirs, approvedZoteroDirComparable, canonical, MAX_APPROVED_ZOTERO_DIRS);
         }
       }
     } catch {
@@ -133,23 +175,25 @@ function createPathPolicy({
     }
   }
 
-  function persistApprovals() {
+  function persistApprovals(strict = false) {
     try {
       fs.mkdirSync(path.dirname(approvalsFilePath), { recursive: true });
       const temporaryPath = `${approvalsFilePath}.${process.pid}.tmp`;
       fs.writeFileSync(
         temporaryPath,
         JSON.stringify({
-          version: 1,
-          readRoots: [...approvedReadPaths].slice(-200),
-          writeRoots: [...approvedWritePaths].slice(-200),
-          readFiles: [...approvedReadFiles].slice(-500),
-          zoteroDirs: [...approvedZoteroDirs].slice(-50),
+          version: 2,
+          readRoots: [...approvedReadPaths],
+          writeRoots: [...approvedWritePaths],
+          ephemeralReadFiles: [...approvedReadFiles].slice(-MAX_EPHEMERAL_READ_FILES),
+          ephemeralWriteFiles: [...approvedWriteFiles].slice(-MAX_EPHEMERAL_WRITE_FILES),
+          zoteroDirs: [...approvedZoteroDirs].slice(-MAX_APPROVED_ZOTERO_DIRS),
         }),
         'utf8',
       );
       fs.renameSync(temporaryPath, approvalsFilePath);
     } catch (error) {
+      if (strict) throw error;
       console.warn('[paperquay] Failed to persist approved paths.', error);
     }
   }
@@ -311,14 +355,12 @@ function createPathPolicy({
   function isWriteAllowed(filePath) {
     const absolute = resolveForCheck(filePath);
     if (!absolute || isProtectedMainFile(absolute)) return false;
+    if (approvedWriteFileComparable.has(comparablePath(absolute))) return true;
     if (writeRoots().some((root) => isWithinRoot(absolute, root))) return true;
     const extension = path.extname(absolute).toLowerCase();
     if (
       WRITABLE_EXTENSIONS_IN_ATTACHMENT_DIRS.has(extension) &&
-      (
-        isKnownAttachmentDirectory(path.dirname(absolute)) ||
-        approvedSiblingPdfWriteDirs.has(comparablePath(path.dirname(absolute)))
-      )
+      isKnownAttachmentDirectory(path.dirname(absolute))
     ) {
       return true;
     }
@@ -439,9 +481,48 @@ function createPathPolicy({
     return isReadAllowed(raw);
   }
 
-  /** 文件对话框返回的选择：文件本身与所在目录都登记为可读。 */
+  /** 单文件对话框或拖放返回的选择：仅登记单文件只读权限，不放大到父目录。 */
+  function listApprovedRoots() {
+    const roots = new Map();
+    for (const [entries, access] of [[approvedReadPaths, 'read'], [approvedWritePaths, 'write'], [approvedZoteroDirs, 'read']]) {
+      for (const directory of entries) {
+        const key = comparablePath(directory);
+        const prior = roots.get(key);
+        roots.set(key, {
+          path: directory,
+          access: prior && prior.access !== access ? 'readwrite' : access,
+          source: entries === approvedZoteroDirs ? 'zotero' : 'dialog',
+        });
+      }
+    }
+    return [...roots.values()];
+  }
+
+  function revokeApprovedRoot(directory) {
+    if (!directory || !path.isAbsolute(directory)) throw new Error('Absolute folder path required');
+    const key = comparablePath(directory);
+    const removed = [];
+    for (const entries of [approvedReadPaths, approvedWritePaths, approvedZoteroDirs]) {
+      for (const value of entries) {
+        if (comparablePath(value) !== key) continue;
+        entries.delete(value);
+        removed.push({ entries, value });
+      }
+    }
+    if (removed.length) {
+      try {
+        persistApprovals(true);
+        approvedZoteroDirComparable.delete(key);
+      } catch (error) {
+        for (const { entries, value } of removed) entries.add(value);
+        throw error;
+      }
+    }
+    return { revoked: removed.length > 0, roots: listApprovedRoots() };
+  }
+
   function approveReadPath(filePath) {
-    approveReadPaths([filePath]);
+    approveReadFilesOnly([filePath]);
   }
 
   /**
@@ -458,36 +539,19 @@ function createPathPolicy({
     persistApprovals();
   }
 
-  /** 批量登记，避免 Zotero 列表等场景逐条落盘。 */
+  /** 批量单文件读权限登记：始终走单文件授权，不把父目录加入持久化读根。 */
   function approveReadPaths(filePaths) {
-    let changed = false;
-
-    for (const filePath of Array.isArray(filePaths) ? filePaths : []) {
-      const raw = cleanString(filePath);
-      if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) continue;
-      const absolute = safeRealpathSync(path.resolve(raw)) ?? path.resolve(raw);
-      const directory = safeRealpathSync(path.dirname(absolute)) ?? path.dirname(absolute);
-      if (!approvedReadPaths.has(absolute)) {
-        approvedReadPaths.add(absolute);
-        changed = true;
-      }
-      if (!approvedReadPaths.has(directory)) {
-        approvedReadPaths.add(directory);
-        changed = true;
-      }
-      approvedSiblingPdfWriteDirs.add(comparablePath(directory));
-    }
-
-    if (changed) persistApprovals();
+    approveReadFilesOnly(filePaths);
   }
 
   /**
-   * 仅登记已存在的常规单文件只读权限（如 Zotero 列表返回的 PDF），
+   * 仅登记单文件只读权限（文件对话框、拖放或 Zotero 列表返回的 PDF），
    * 不放行父目录，也不开放同目录 `.pdf` 写权限，防止同级目录泄露或覆写。
+   * 单文件授权写入独立有界 FIFO 槽位，不挤占持久化目录根。
    * @param {string[]} filePaths
-   * @param {{ allowedExtensions?: Iterable<string> }} [options]
+   * @param {{ allowedExtensions?: Iterable<string>; allowNonExistent?: boolean }} [options]
    */
-  function approveReadFilesOnly(filePaths, { allowedExtensions } = {}) {
+  function approveReadFilesOnly(filePaths, { allowedExtensions, allowNonExistent = false } = {}) {
     const normalizedExtensions = allowedExtensions
       ? new Set(
         [...allowedExtensions]
@@ -504,33 +568,57 @@ function createPathPolicy({
       const resolved = path.resolve(raw);
       if (isProtectedMainFile(resolved)) continue;
       const real = safeRealpathSync(resolved);
-      if (!real || isProtectedMainFile(real)) continue;
+      const target = real ?? (allowNonExistent ? canonicalizeExistingAncestor(resolved) : null);
+      if (!target || isProtectedMainFile(target)) continue;
 
-      let stat;
-      try {
-        stat = fs.statSync(real);
-      } catch {
-        continue;
+      if (real) {
+        let stat;
+        try {
+          stat = fs.statSync(real);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile()) continue;
       }
-      if (!stat.isFile()) continue;
 
       if (normalizedExtensions && normalizedExtensions.size > 0) {
         const resolvedExt = path.extname(resolved).toLowerCase();
-        const realExt = path.extname(real).toLowerCase();
-        if (!normalizedExtensions.has(resolvedExt) || !normalizedExtensions.has(realExt)) {
+        const targetExt = path.extname(target).toLowerCase();
+        if (!normalizedExtensions.has(resolvedExt) || !normalizedExtensions.has(targetExt)) {
           continue;
         }
       }
 
-      const key = comparablePath(real);
-      if (!approvedReadFileComparable.has(key)) {
-        approvedReadFiles.add(real);
-        approvedReadFileComparable.add(key);
+      if (addBoundedFileEntry(approvedReadFiles, approvedReadFileComparable, target, MAX_EPHEMERAL_READ_FILES)) {
         changed = true;
       }
     }
 
     if (changed) persistApprovals();
+  }
+
+  /**
+   * 仅登记单个保存目标文件的临时写权限（如 `showSaveDialog` 返回路径），
+   * 不放大到目录，也不挤占持久化写入目录根。
+   */
+  function approveWriteFile(filePath) {
+    const raw = cleanString(filePath);
+    if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) return;
+    const resolved = path.resolve(raw);
+    if (isProtectedMainFile(resolved)) return;
+    const canonical = canonicalizeExistingAncestor(resolved);
+    if (isProtectedMainFile(canonical)) return;
+    const real = safeRealpathSync(resolved);
+    if (real) {
+      try {
+        if (fs.statSync(real).isDirectory()) return;
+      } catch {
+        return;
+      }
+    }
+    if (addBoundedFileEntry(approvedWriteFiles, approvedWriteFileComparable, canonical, MAX_EPHEMERAL_WRITE_FILES)) {
+      persistApprovals();
+    }
   }
 
   /**
@@ -541,11 +629,9 @@ function createPathPolicy({
     const raw = cleanString(directoryPath);
     if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) return;
     const absolute = canonicalizeExistingAncestor(path.resolve(raw));
-    const key = comparablePath(absolute);
-    if (approvedZoteroDirComparable.has(key)) return;
-    approvedZoteroDirs.add(absolute);
-    approvedZoteroDirComparable.add(key);
-    persistApprovals();
+    if (addBoundedFileEntry(approvedZoteroDirs, approvedZoteroDirComparable, absolute, MAX_APPROVED_ZOTERO_DIRS)) {
+      persistApprovals();
+    }
   }
 
   function isApprovedZoteroDirectory(directoryPath) {
@@ -558,16 +644,20 @@ function createPathPolicy({
     const raw = cleanString(filePath);
     if (!raw || isUncPath(raw) || hasUnsafePathSyntax(raw)) return;
     const resolved = canonicalizeExistingAncestor(path.resolve(raw));
+    if (isProtectedMainFile(resolved)) return;
     if (approvedWritePaths.has(resolved)) return;
     approvedWritePaths.add(resolved);
     persistApprovals();
   }
 
   return {
+    listApprovedRoots,
+    revokeApprovedRoot,
     approveReadDirectory,
     approveReadFilesOnly,
     approveReadPath,
     approveReadPaths,
+    approveWriteFile,
     approveWritePath,
     approveZoteroDirectory,
     assertReadAllowed,
@@ -586,6 +676,9 @@ function createPathPolicy({
 
 module.exports = {
   AUTHORIZATION_REASONS,
+  MAX_EPHEMERAL_READ_FILES,
+  MAX_EPHEMERAL_WRITE_FILES,
+  canonicalizeExistingAncestor,
   createPathPolicy,
   hasAlternateDataStream,
   hasUnsafePathSyntax,

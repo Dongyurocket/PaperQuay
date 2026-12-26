@@ -1,6 +1,7 @@
 import clsx from 'clsx';
 import { X } from 'lucide-react';
-import { useAppLocale } from '../../i18n/uiLanguage';
+import { useRef } from 'react';
+import { useAppLocale, useLocaleText } from '../../i18n/uiLanguage';
 import { Button } from '../../ui/button';
 import {
   pickLocaleText,
@@ -9,6 +10,7 @@ import {
 import type { SettingsSectionDescriptor } from './settingsTypes';
 import type {
   InputHTMLAttributes,
+  KeyboardEvent,
   ReactNode,
   SelectHTMLAttributes,
   TextareaHTMLAttributes,
@@ -25,6 +27,7 @@ export function SettingsSidebarNav({
   onSelect: (key: string) => void;
   className?: string;
 }) {
+  const l = useLocaleText();
   const groups: Array<{ label: string | null; items: SettingsSectionDescriptor[] }> = [];
 
   for (const section of sections) {
@@ -39,6 +42,7 @@ export function SettingsSidebarNav({
 
   return (
     <nav
+      aria-label={l('设置分区', 'Settings sections')}
       data-wheel-scroll-target
       className={clsx(
         'pq-preferences-section-list min-h-0 flex-1 overflow-y-auto overscroll-y-contain pb-2 pr-1',
@@ -242,6 +246,7 @@ export interface SettingsOptionItem<Value extends string> {
   value: Value;
   label: string;
   description?: string;
+  disabled?: boolean;
 }
 
 export function SettingsOptionGroup<Value extends string>({
@@ -257,23 +262,78 @@ export function SettingsOptionGroup<Value extends string>({
   onChange: (value: Value) => void;
   columns?: 1 | 2;
 }) {
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const enabledIndices = options.reduce<number[]>((indices, option, index) => {
+    if (!option.disabled) {
+      indices.push(index);
+    }
+    return indices;
+  }, []);
+  const selectedIndex = options.findIndex((option) => option.value === value && !option.disabled);
+  const rovingIndex = selectedIndex >= 0 ? selectedIndex : (enabledIndices[0] ?? -1);
+
+  const handleOptionKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    if (enabledIndices.length === 0) return;
+
+    const currentEnabledPosition = enabledIndices.indexOf(currentIndex);
+    let nextEnabledPosition: number | null = null;
+
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextEnabledPosition = currentEnabledPosition < 0
+        ? 0
+        : (currentEnabledPosition + 1) % enabledIndices.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextEnabledPosition = currentEnabledPosition < 0
+        ? enabledIndices.length - 1
+        : (currentEnabledPosition - 1 + enabledIndices.length) % enabledIndices.length;
+    } else if (event.key === 'Home') {
+      nextEnabledPosition = 0;
+    } else if (event.key === 'End') {
+      nextEnabledPosition = enabledIndices.length - 1;
+    }
+
+    if (nextEnabledPosition === null) return;
+
+    event.preventDefault();
+    const targetIndex = enabledIndices[nextEnabledPosition];
+    const targetOption = options[targetIndex];
+    if (!targetOption || targetOption.disabled) return;
+
+    buttonRefs.current[targetIndex]?.focus();
+    if (targetOption.value !== value) {
+      onChange(targetOption.value);
+    }
+  };
+
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
       className={clsx('grid gap-2', columns === 2 && 'sm:grid-cols-2')}
     >
-      {options.map((option) => {
+      {options.map((option, index) => {
         const selected = value === option.value;
+        const disabled = Boolean(option.disabled);
         return (
           <button
             key={option.value}
+            ref={(node) => {
+              buttonRefs.current[index] = node;
+            }}
             type="button"
             role="radio"
             aria-checked={selected}
-            onClick={() => onChange(option.value)}
+            aria-disabled={disabled ? 'true' : undefined}
+            disabled={disabled}
+            tabIndex={disabled ? -1 : index === rovingIndex ? 0 : -1}
+            onClick={() => {
+              if (!disabled) {
+                onChange(option.value);
+              }
+            }}
+            onKeyDown={(event) => handleOptionKeyDown(event, index)}
             className={clsx(
-              'flex w-full items-start gap-3 rounded-[var(--pq-radius-sm)] border px-3.5 py-2.5 text-left transition-colors duration-150',
+              'flex w-full items-start gap-3 rounded-[var(--pq-radius-sm)] border px-3.5 py-2.5 text-left transition-colors duration-150 disabled:opacity-55',
               selected
                 ? 'border-[var(--pq-accent-border-strong)] bg-[var(--pq-accent-soft)]'
                 : 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)]',

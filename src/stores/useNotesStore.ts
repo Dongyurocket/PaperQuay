@@ -4,6 +4,7 @@ import {
   createNote,
   deleteNote,
   listAllNotes,
+  searchNotes,
   listNoteTags,
   type NoteMutationOptions,
   updateNote,
@@ -60,6 +61,9 @@ interface NotesState {
   tags: NoteTagSummary[];
   activeNoteId: string | null;
   search: string;
+  pageKind: Note['pageKind'];
+  setPageKind: (kind: Note['pageKind']) => void;
+  channels: Record<string, string[]>;
   tag: string | null;
   loading: boolean;
   savingCount: number;
@@ -97,6 +101,9 @@ export const useNotesStore = create<NotesState>()((set, get) => {
     tags: [],
     activeNoteId: null,
     search: '',
+    pageKind: null,
+    setPageKind: (pageKind) => set({ pageKind }),
+    channels: {},
     tag: null,
     loading: false,
     savingCount: 0,
@@ -115,20 +122,25 @@ export const useNotesStore = create<NotesState>()((set, get) => {
     setTag: (tag) => set({ tag }),
 
     async loadNotes(request = {}) {
-      const { search, tag, notes: previousNotes, activeNoteId: previousActiveNoteId } = get();
+      const { search, tag, pageKind, notes: previousNotes, activeNoteId: previousActiveNoteId } = get();
       const generation = notesLoadGeneration + 1;
       notesLoadGeneration = generation;
       let receivedPartialPage = false;
       set({ loading: true, error: '' });
 
       try {
-        // 不再静默截断到 1000 条：按 notes_list 的分页一直取到短页。
+        const { search: query, ...scope } = { search, tag: tag || undefined, pageKind: pageKind || undefined, ...request };
+        if (query?.trim()) {
+          const result = await searchNotes({ ...scope, query: query.trim(), mode: 'hybrid', limit: 100 });
+          if (notesLoadGeneration !== generation) return;
+          set({
+            notes: result.notes,
+            channels: Object.fromEntries(result.notes.map((item) => [item.id, item.channels])),
+          });
+          return;
+        }
         const notes = await listAllNotes(
-          {
-            search: search || undefined,
-            tag: tag || undefined,
-            ...request,
-          },
+          scope,
           {
             onPage: (_page, accumulated) => {
               if (notesLoadGeneration !== generation) return;
@@ -141,6 +153,7 @@ export const useNotesStore = create<NotesState>()((set, get) => {
         if (notesLoadGeneration !== generation) return;
         set((state) => ({
           notes,
+          channels: {},
           activeNoteId: resolveNextActiveNoteId(state.activeNoteId, notes),
         }));
       } catch (error) {
@@ -199,10 +212,13 @@ export const useNotesStore = create<NotesState>()((set, get) => {
         );
 
         set((state) => ({
-          notes: [note, ...state.notes.filter((item) => item.id !== note.id)].sort(compareWorkspaceNotes),
+          notes: state.search.trim() ? state.notes
+            : [note, ...state.notes.filter((item) => item.id !== note.id)].sort(compareWorkspaceNotes),
           activeNoteId: note.id,
         }));
-        void get().refreshTags();
+        const { search, tag, pageKind, loadNotes, refreshTags } = get();
+        if (search.trim() || tag || pageKind) void loadNotes();
+        void refreshTags();
         return note;
       } catch (error) {
         const code = resolveErrorCode(error, 'NOTE_CREATE_FAILED');
@@ -223,12 +239,13 @@ export const useNotesStore = create<NotesState>()((set, get) => {
       try {
         const note = await updateNote(noteId, patch, effectiveOptions);
 
-        set((state) => ({
-          notes: state.notes
-            .map((item) => (item.id === note.id ? note : item))
-            .sort(compareWorkspaceNotes),
-        }));
-        void get().refreshTags();
+        set((state) => {
+          const notes = state.notes.map((item) => (item.id === note.id ? note : item));
+          return { notes: state.search.trim() ? notes : notes.sort(compareWorkspaceNotes) };
+        });
+        const { search, tag, pageKind, loadNotes, refreshTags } = get();
+        if (search.trim() || tag || pageKind) void loadNotes();
+        void refreshTags();
         return note;
       } catch (error) {
         const code = resolveErrorCode(error, 'NOTE_UPDATE_FAILED');

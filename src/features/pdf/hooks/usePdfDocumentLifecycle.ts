@@ -209,6 +209,7 @@ export function usePdfDocumentLifecycle({
   const pdfDocumentRef = useRef<PdfJsLoose>(null);
   const eventBusRef = useRef<PdfJsLoose>(null);
   const linkServiceRef = useRef<PdfJsLoose>(null);
+  const findControllerRef = useRef<PdfJsLoose>(null);
   const loadingTaskRef = useRef<PdfJsLoose>(null);
   const annotationEditorUiManagerRef = useRef<PdfJsLoose>(null);
   const annotationEditorReadyRef = useRef(false);
@@ -349,6 +350,7 @@ export function usePdfDocumentLifecycle({
     let handleEditorModeChanged: ((event: { mode: number }) => void) | undefined;
     let eventBus: PdfJsLoose = null;
     let linkService: PdfJsLoose = null;
+    let findController: PdfJsLoose = null;
     let handlePagesInit: (() => void) | null = null;
     let finishPendingPagesInit: (() => void) | null = null;
     let handlePageChanging: ((event: { pageNumber?: number }) => void) | null = null;
@@ -365,7 +367,13 @@ export function usePdfDocumentLifecycle({
       | null = null;
 
     void import('pdfjs-dist/web/pdf_viewer.mjs')
-      .then(async ({ EventBus, PDFLinkService, PDFViewer: PdfJsViewer }) => {
+      .then(async (pdfViewerModule) => {
+        const {
+          EventBus,
+          PDFLinkService,
+          PDFFindController,
+          PDFViewer: PdfJsViewer,
+        } = pdfViewerModule as PdfJsLoose;
         if (cancelled) {
           return;
         }
@@ -374,6 +382,10 @@ export function usePdfDocumentLifecycle({
         eventBusRef.current = eventBus;
         linkService = new PDFLinkService({ eventBus });
         linkServiceRef.current = linkService;
+        findController = typeof PDFFindController === 'function'
+          ? new PDFFindController({ eventBus, linkService })
+          : null;
+        findControllerRef.current = findController;
         viewer.textContent = '';
 
         const pdfViewer = new PdfJsViewer({
@@ -381,6 +393,7 @@ export function usePdfDocumentLifecycle({
           viewer,
           eventBus,
           linkService,
+          ...(findController ? { findController } : {}),
           removePageBorders: true,
           annotationMode: AnnotationMode.ENABLE_FORMS,
           annotationEditorMode: AnnotationEditorType.NONE,
@@ -572,6 +585,7 @@ export function usePdfDocumentLifecycle({
       annotationEditorUiManagerRef.current = null;
       eventBusRef.current = null;
       linkServiceRef.current = null;
+      findControllerRef.current = null;
       setBooleanStateIfChanged(setHasSelectedEditor, false);
 
       if (eventBus && handleAnnotationEditorUiManager) {
@@ -601,6 +615,11 @@ export function usePdfDocumentLifecycle({
 
       const pdfDocumentToDestroy = pdfDocumentRef.current;
       const pdfViewerToDetach = pdfViewerRef.current;
+      try {
+        findController?.setDocument?.(null);
+      } catch {
+        // Best-effort find controller teardown.
+      }
       detachPdfViewerDocument(pdfViewerToDetach, linkService);
       pdfDocumentRef.current = null;
       pdfViewerRef.current = null;
@@ -698,6 +717,7 @@ export function usePdfDocumentLifecycle({
     annotationEditorUiManagerRef,
     documentError,
     eventBusRef,
+    findControllerRef,
     firstPageRendered,
     linkServiceRef,
     loading,

@@ -147,7 +147,19 @@ export function usePaperSelection({
       }
 
       if (modifiers.ctrlKey || modifiers.metaKey) {
-        setPaperSelection((current) => togglePaperSelection(current, paperId));
+        setPaperSelection((current) => {
+          if (current.ids.length === 0) {
+            const focusedId = selectedPaperId && orderedIds.includes(selectedPaperId)
+              ? selectedPaperId
+              : selectionAnchorId && orderedIds.includes(selectionAnchorId)
+                ? selectionAnchorId
+                : null;
+            if (focusedId && focusedId !== paperId) {
+              return replacePaperSelection([focusedId, paperId]);
+            }
+          }
+          return togglePaperSelection(current, paperId);
+        });
         setSelectionAnchorId(paperId);
         setSelectedPaperId(paperId);
         return;

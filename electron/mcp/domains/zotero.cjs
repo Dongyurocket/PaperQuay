@@ -3,7 +3,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { id, now, safeFileName, fileNameFromPath, hashBytes, isPdf } = require('../../backend/utils.cjs');
-const { citationKeyFromZoteroExtra, cleanString } = require('./shared.cjs');
+const {
+  citationKeyFromZoteroExtra,
+  cleanString,
+  isVersionRequiredWrite,
+  readExpectedVersions,
+} = require('./shared.cjs');
+
+/** @type {Set<string>} */
+const activeMcpZoteroSyncDirs = new Set();
 
 /** @returns {any} */
 function loadLibraryDomain() {
@@ -48,6 +56,11 @@ async function zoteroSearchItems(service, { dataDir = '', query = '', collection
       year: item.year,
       doi: item.doi || null,
       publication: item.publication || null,
+      volume: item.volume || null,
+      issue: item.issue || null,
+      pages: item.pages || null,
+      issn: item.issn || null,
+      tags: Array.isArray(item.tags) ? item.tags : [],
       abstractNote: item.abstractNote || null,
       itemType: item.itemType,
       language: item.language || null,
@@ -197,390 +210,469 @@ async function paperquaySyncFromZotero(service, {
   targetCategoryId = '',
   createCollectionCategory = true,
   ragEnabled,
-  allowWhileAppRunning = false,
+  expectedUpdatedAt,
 } = {}) {
   if (ragEnabled !== undefined && typeof ragEnabled !== 'boolean') {
     throw new Error('ragEnabled must be a boolean when provided');
   }
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
+  const requireVersion = isVersionRequiredWrite(guard);
   const targetKeys = Array.isArray(itemKeys) ? itemKeys.map(cleanString).filter(Boolean) : [];
   const targetCollection = cleanString(collectionKey);
 
   const wantedCategoryId = cleanString(targetCategoryId);
   const needCollections = !wantedCategoryId && createCollectionCategory !== false;
 
-  /** @type {Array<Record<string, any>>} */
-  let candidates = [];
-  /** @type {Array<Record<string, any>>} */
-  let collections = [];
-  /** @type {Map<string, string[]>} */
-  const collectionKeysByIdentity = new Map();
-  let usedSingleSnapshot = false;
-
   if (targetKeys.length === 0 && !targetCollection) {
     throw new Error('Must provide either itemKeys or collectionKey to sync');
   }
 
-  if (typeof service.zotero?.loadLocalSyncSnapshot === 'function') {
-    const syncBundle = await service.zotero.loadLocalSyncSnapshot({
-      dataDir,
-      itemKeys: targetKeys,
-      collectionKey: targetCollection,
-      includeCollections: needCollections,
-    });
-    candidates = Array.isArray(syncBundle?.candidates) ? syncBundle.candidates : [];
-    collections = Array.isArray(syncBundle?.collections) ? syncBundle.collections : [];
-    const byKey = syncBundle?.collectionKeysByItemKey && typeof syncBundle.collectionKeysByItemKey === 'object'
-      ? syncBundle.collectionKeysByItemKey
-      : {};
-    const { zoteroItemIdentity } = loadZoteroDomain();
-    for (const item of candidates) {
-      const identity = zoteroItemIdentity(item);
-      if (!identity) continue;
-      const merged = [
-        ...(Array.isArray(byKey[item.attachmentKey]) ? byKey[item.attachmentKey] : []),
-        ...(Array.isArray(byKey[item.itemKey]) ? byKey[item.itemKey] : []),
-      ];
-      if (merged.length > 0) {
-        collectionKeysByIdentity.set(identity, [...new Set(merged)]);
-      }
-    }
-    usedSingleSnapshot = true;
-  } else if (targetKeys.length > 0) {
-    candidates = await service.zotero.getLocalItemsByKeys({ dataDir, itemKeys: targetKeys });
-  } else {
-    candidates = await service.zotero.listLocalCollectionItems({ dataDir, collectionKey: targetCollection });
+  const syncLockKey = path.resolve(cleanString(service.appPaths?.dataDir) || '.');
+  const normalizedSyncLockKey = process.platform === 'win32' ? syncLockKey.toLowerCase() : syncLockKey;
+  if (activeMcpZoteroSyncDirs.has(normalizedSyncLockKey)) {
+    throw Object.assign(
+      new Error('Zotero sync is already in progress'),
+      { code: 'ZOTERO_SYNC_IN_PROGRESS' },
+    );
   }
+  activeMcpZoteroSyncDirs.add(normalizedSyncLockKey);
 
-  if (candidates.length === 0) {
-    return {
-      summary: {
-        totalRequested: 0,
-        importedCount: 0,
-        duplicateCount: 0,
-        missingPdfCount: 0,
-        failedCount: 0,
-      },
-      importedPapers: [],
-      duplicates: [],
-      missingPdfs: [],
-      errors: [],
-      ...(guard.warning ? { warning: guard.warning } : {}),
-    };
-  }
+  try {
+    /** @type {Array<Record<string, any>>} */
+    let candidates = [];
+    /** @type {Array<Record<string, any>>} */
+    let collections = [];
+    /** @type {Map<string, string[]>} */
+    const collectionKeysByIdentity = new Map();
+    let usedSingleSnapshot = false;
 
-  const {
-    buildImportedAttachmentFileName,
-    buildImportedPaperRecord,
-    findDuplicatePaper,
-  } = loadLibraryDomain();
-  const {
-    buildZoteroItemMetadata,
-    zoteroItemIdentity,
-    buildZoteroImportPlan,
-    zoteroCategoryPathKey,
-  } = loadZoteroDomain();
-
-  const store = service.getLibraryStore();
-  const snapshot = store.load();
-  const settings = snapshot.settings || {};
-  const storageDir = settings.storageDir || path.join(service.appPaths.dataDir, 'paperquay-data');
-  fs.mkdirSync(storageDir, { recursive: true });
-
-  if (wantedCategoryId) {
-    const target = snapshot.categories.find((/** @type {any} */ item) => item.id === wantedCategoryId);
-    if (!target) throw new Error(`Category does not exist: ${wantedCategoryId}`);
-    if (target.isSystem) throw new Error(`系统分类不能作为同步目标分类: ${target.name}`);
-  }
-
-  if (!usedSingleSnapshot && needCollections) {
-    collections = await service.zotero.listLocalCollections({ dataDir });
-    if (targetCollection) {
-      for (const item of candidates) {
-        collectionKeysByIdentity.set(zoteroItemIdentity(item), [targetCollection]);
-      }
-    } else if (typeof service.zotero?.listCollectionKeysByItemKeys === 'function') {
-      const lookupKeys = candidates.flatMap((item) => [item.itemKey, item.attachmentKey].filter(Boolean));
-      const byKey = await service.zotero.listCollectionKeysByItemKeys({ dataDir }, lookupKeys);
+    if (typeof service.zotero?.loadLocalSyncSnapshot === 'function') {
+      const syncBundle = await service.zotero.loadLocalSyncSnapshot({
+        dataDir,
+        itemKeys: targetKeys,
+        collectionKey: targetCollection,
+        includeCollections: needCollections,
+      });
+      candidates = Array.isArray(syncBundle?.candidates) ? syncBundle.candidates : [];
+      collections = Array.isArray(syncBundle?.collections) ? syncBundle.collections : [];
+      const byKey = syncBundle?.collectionKeysByItemKey && typeof syncBundle.collectionKeysByItemKey === 'object'
+        ? syncBundle.collectionKeysByItemKey
+        : {};
+      const { zoteroItemIdentity } = loadZoteroDomain();
       for (const item of candidates) {
         const identity = zoteroItemIdentity(item);
         if (!identity) continue;
         const merged = [
-          ...(Array.isArray(byKey?.[item.attachmentKey]) ? byKey[item.attachmentKey] : []),
-          ...(Array.isArray(byKey?.[item.itemKey]) ? byKey[item.itemKey] : []),
+          ...(Array.isArray(byKey[item.attachmentKey]) ? byKey[item.attachmentKey] : []),
+          ...(Array.isArray(byKey[item.itemKey]) ? byKey[item.itemKey] : []),
         ];
-        if (merged.length > 0) collectionKeysByIdentity.set(identity, [...new Set(merged)]);
+        if (merged.length > 0) {
+          collectionKeysByIdentity.set(identity, [...new Set(merged)]);
+        }
       }
+      usedSingleSnapshot = true;
+    } else if (targetKeys.length > 0) {
+      candidates = await service.zotero.getLocalItemsByKeys({ dataDir, itemKeys: targetKeys });
     } else {
-      for (const collection of collections) {
-        const items = await service.zotero.listLocalCollectionItems({
-          dataDir,
-          collectionKey: collection.collectionKey,
-        });
-        for (const item of items) {
+      candidates = await service.zotero.listLocalCollectionItems({ dataDir, collectionKey: targetCollection });
+    }
+
+    if (candidates.length === 0) {
+      return {
+        summary: {
+          totalRequested: 0,
+          importedCount: 0,
+          duplicateCount: 0,
+          missingPdfCount: 0,
+          failedCount: 0,
+          categoriesCreated: 0,
+        },
+        importedPapers: [],
+        duplicates: [],
+        missingPdfs: [],
+        errors: [],
+      };
+    }
+
+    const {
+      buildImportedAttachmentFileName,
+      buildImportedPaperRecord,
+      findDuplicatePaper,
+    } = loadLibraryDomain();
+    const {
+      buildZoteroItemMetadata,
+      zoteroItemIdentity,
+      buildZoteroImportPlan,
+      zoteroCategoryPathKey,
+    } = loadZoteroDomain();
+
+    const store = service.getLibraryStore();
+    const snapshot = store.load();
+    const settings = snapshot.settings || {};
+    const storageDir = settings.storageDir || path.join(service.appPaths.dataDir, 'paperquay-data');
+    fs.mkdirSync(storageDir, { recursive: true });
+
+    if (wantedCategoryId) {
+      const target = snapshot.categories.find((/** @type {any} */ item) => item.id === wantedCategoryId);
+      if (!target) throw new Error(`Category does not exist: ${wantedCategoryId}`);
+      if (target.isSystem) throw new Error(`系统分类不能作为同步目标分类: ${target.name}`);
+    }
+
+    if (!usedSingleSnapshot && needCollections) {
+      collections = await service.zotero.listLocalCollections({ dataDir });
+      if (targetCollection) {
+        for (const item of candidates) {
+          collectionKeysByIdentity.set(zoteroItemIdentity(item), [targetCollection]);
+        }
+      } else if (typeof service.zotero?.listCollectionKeysByItemKeys === 'function') {
+        const lookupKeys = candidates.flatMap((item) => [item.itemKey, item.attachmentKey].filter(Boolean));
+        const byKey = await service.zotero.listCollectionKeysByItemKeys({ dataDir }, lookupKeys);
+        for (const item of candidates) {
           const identity = zoteroItemIdentity(item);
           if (!identity) continue;
-          const keys = collectionKeysByIdentity.get(identity) ?? [];
-          if (!keys.includes(collection.collectionKey)) keys.push(collection.collectionKey);
-          collectionKeysByIdentity.set(identity, keys);
+          const merged = [
+            ...(Array.isArray(byKey?.[item.attachmentKey]) ? byKey[item.attachmentKey] : []),
+            ...(Array.isArray(byKey?.[item.itemKey]) ? byKey[item.itemKey] : []),
+          ];
+          if (merged.length > 0) collectionKeysByIdentity.set(identity, [...new Set(merged)]);
         }
-      }
-    }
-  }
-
-  /** @type {Array<Record<string, any>>} */
-  const candidatesWithMembership = candidates.map((item) => ({
-    ...item,
-    collectionKeys: collectionKeysByIdentity.get(zoteroItemIdentity(item)) ?? [],
-  }));
-
-  /** @type {Map<string, string>} */
-  const categoryIdByCollectionKey = new Map();
-  /** @type {Map<string, string>} */
-  const categoryIdByPath = new Map();
-  /** @type {string | null} */
-  let unfiledCategoryId = null;
-
-  if (!wantedCategoryId && createCollectionCategory !== false) {
-    const plan = buildZoteroImportPlan({
-      collections,
-      items: candidatesWithMembership,
-      existingCategories: snapshot.categories,
-    });
-    for (const [colKey, catId] of Object.entries(plan.categoryIdByCollectionKey)) {
-      if (catId) categoryIdByCollectionKey.set(colKey, /** @type {string} */ (catId));
-    }
-    for (const [pathKey, catId] of Object.entries(plan.existingCategoryIdByPath)) {
-      categoryIdByPath.set(pathKey, /** @type {string} */ (catId));
-    }
-
-    for (const entry of plan.categoriesToCreate) {
-      const parentPathKey = zoteroCategoryPathKey(entry.parentPath);
-      const parentId = entry.parentPath.length > 0 ? categoryIdByPath.get(parentPathKey) : null;
-      if (entry.parentPath.length > 0 && !parentId) {
-        throw new Error(`Zotero category parent does not exist: ${entry.parentPath.join(' / ')}`);
-      }
-      const existing = snapshot.categories.find((/** @type {any} */ category) => (
-        !category.isSystem
-        && (category.parentId ?? null) === (parentId ?? null)
-        && category.name.trim().toLowerCase() === entry.name.trim().toLowerCase()
-      ));
-      const parentCategory = parentId
-        ? snapshot.categories.find((/** @type {any} */ item) => item.id === parentId) ?? null
-        : null;
-      const category = existing ?? store.saveCategory({
-        id: id('cat'),
-        name: entry.name,
-        parentId,
-        sortOrder: snapshot.categories.filter((/** @type {any} */ item) => (item.parentId ?? null) === (parentId ?? null)).length,
-        isSystem: false,
-        systemKey: null,
-        defaultRagEnabled: parentCategory ? parentCategory.defaultRagEnabled !== false : true,
-        createdAt: now(),
-        updatedAt: now(),
-      });
-      if (!existing) snapshot.categories.push(category);
-      const pathKey = zoteroCategoryPathKey([...entry.parentPath, entry.name]);
-      categoryIdByPath.set(pathKey, category.id);
-      if (entry.collectionKey) categoryIdByCollectionKey.set(entry.collectionKey, category.id);
-    }
-
-    if (plan.unfiledCategory) {
-      unfiledCategoryId = plan.unfiledCategory.existingCategoryId
-        ?? categoryIdByPath.get(zoteroCategoryPathKey([plan.unfiledCategory.name]))
-        ?? null;
-    }
-
-    for (const collection of collections) {
-      if (categoryIdByCollectionKey.has(collection.collectionKey)) continue;
-      const colPath = plan.categoryPathByCollectionKey[collection.collectionKey];
-      const catId = colPath ? categoryIdByPath.get(zoteroCategoryPathKey(colPath)) : null;
-      if (catId) categoryIdByCollectionKey.set(collection.collectionKey, catId);
-    }
-  }
-
-  const resolvedCategoryId = wantedCategoryId
-    || (targetCollection ? categoryIdByCollectionKey.get(targetCollection) ?? null : null);
-
-  /** @param {Record<string, any>} item */
-  const categoryIdsForItem = (item) => {
-    if (wantedCategoryId) return [wantedCategoryId];
-    const keys = Array.isArray(item.collectionKeys) ? item.collectionKeys : [];
-    const ids = keys
-      .map((/** @type {string} */ colKey) => categoryIdByCollectionKey.get(colKey))
-      .filter(Boolean);
-    if (ids.length > 0) return [...new Set(ids)];
-    return unfiledCategoryId ? [unfiledCategoryId] : [];
-  };
-
-  const papers = [...snapshot.papers];
-  /** @type {Array<Record<string, any>>} */
-  const importedPapers = [];
-  /** @type {Array<Record<string, any>>} */
-  const duplicates = [];
-  /** @type {Array<Record<string, any>>} */
-  const missingPdfs = [];
-  /** @type {Array<Record<string, any>>} */
-  const errors = [];
-  let assignmentsChanged = false;
-
-  for (const item of candidatesWithMembership) {
-    if (!item.localPdfPath || !fs.existsSync(item.localPdfPath)) {
-      missingPdfs.push({
-        itemKey: item.itemKey,
-        title: item.title,
-        reason: '本地无 PDF 附件',
-      });
-      continue;
-    }
-
-    /** @type {string | null} */
-    let storedPath = null;
-    try {
-      const sourcePath = item.localPdfPath;
-      if (!isPdf(sourcePath)) {
-        missingPdfs.push({ itemKey: item.itemKey, title: item.title, reason: '附件非 PDF 文件' });
-        continue;
-      }
-
-      const bytes = fs.readFileSync(sourcePath);
-      const contentHash = hashBytes(bytes);
-      const metadata = buildZoteroItemMetadata(item);
-      const categoryIds = categoryIdsForItem(item);
-      const duplicate = findDuplicatePaper({
-        papers,
-        contentHash,
-        doi: metadata.doi,
-        title: metadata.title,
-      });
-
-      if (duplicate) {
-        /** @type {string[]} */
-        let addedCategoryIds = [];
-        if (categoryIds.length > 0) {
-          const updatedPaper = store.applyPaperChange({
-            paperId: duplicate.paper.id,
-            requireVersion: false,
-            /** @param {any} current */
-            change(current) {
-              const existingIds = Array.isArray(current.categoryIds) ? current.categoryIds : [];
-              addedCategoryIds = categoryIds.filter((catId) => !existingIds.includes(catId));
-              if (addedCategoryIds.length === 0) return false;
-              current.categoryIds = [...existingIds, ...addedCategoryIds];
-            },
+      } else {
+        for (const collection of collections) {
+          const items = await service.zotero.listLocalCollectionItems({
+            dataDir,
+            collectionKey: collection.collectionKey,
           });
-          duplicate.paper.categoryIds = updatedPaper.categoryIds;
-          duplicate.paper.updatedAt = updatedPaper.updatedAt;
-          if (addedCategoryIds.length > 0) {
-            assignmentsChanged = true;
+          for (const item of items) {
+            const identity = zoteroItemIdentity(item);
+            if (!identity) continue;
+            const keys = collectionKeysByIdentity.get(identity) ?? [];
+            if (!keys.includes(collection.collectionKey)) keys.push(collection.collectionKey);
+            collectionKeysByIdentity.set(identity, keys);
           }
         }
-        duplicates.push({
-          itemKey: item.itemKey,
-          title: item.title,
-          existingPaperId: duplicate.paper.id,
-          reason: '文献已在文库中存在',
-          ...(addedCategoryIds.length > 0 ? { assignedCategoryIds: addedCategoryIds } : {}),
-        });
-        continue;
       }
-
-      const paperId = id('paper');
-      const attachmentId = id('att');
-      const originalFileName = safeFileName(item.attachmentFilename || fileNameFromPath(sourcePath));
-      const storedName = buildImportedAttachmentFileName({
-        settings,
-        paperId,
-        attachmentId,
-        fileName: originalFileName,
-        metadata,
-        storageDir,
-      });
-      storedPath = path.join(storageDir, storedName);
-      fs.copyFileSync(sourcePath, storedPath);
-
-      const relativePath = path.relative(storageDir, storedPath);
-      const stat = fs.statSync(storedPath);
-
-      const paper = buildImportedPaperRecord({
-        paperId,
-        attachmentId,
-        metadata,
-        source: 'zotero',
-        sortOrder: Math.min(0, ...papers.map((entry) => entry.sortOrder ?? 0)) - 1,
-        categoryIds,
-        attachment: {
-          originalPath: sourcePath,
-          originalFileName,
-          storedPath,
-          relativePath,
-          fileName: storedName,
-          fileSize: stat.size,
-          contentHash,
-        },
-      });
-
-      const categoriesById = new Map(snapshot.categories.map((/** @type {any} */ item) => [item.id, item]));
-      const assignedCategories = categoryIds
-        .map((catId) => categoriesById.get(catId))
-        .filter((/** @type {any} */ cat) => Boolean(cat) && !cat.isSystem);
-      const initialRagEnabled = typeof ragEnabled === 'boolean'
-        ? ragEnabled
-        : assignedCategories.length > 0 && assignedCategories.every((/** @type {any} */ cat) => cat.defaultRagEnabled === false)
-          ? false
-          : true;
-
-      if (typeof store.saveImportedPaper === 'function') {
-        store.saveImportedPaper(paper, { ragEnabled: initialRagEnabled });
-      } else {
-        store.savePaper(paper);
-        if (!initialRagEnabled && typeof store.setPapersRagEnabled === 'function') {
-          store.setPapersRagEnabled([paper.id], false);
-        }
-        paper.ragEnabled = initialRagEnabled;
-      }
-      papers.push(paper);
-      importedPapers.push({
-        id: paper.id,
-        title: paper.title,
-        year: paper.year,
-        doi: paper.doi,
-        zoteroItemKey: item.itemKey,
-        categoryId: categoryIds[0] ?? null,
-        ragEnabled: initialRagEnabled,
-        updatedAt: paper.updatedAt,
-      });
-    } catch (err) {
-      if (storedPath) {
-        try {
-          fs.rmSync(storedPath, { force: true });
-        } catch {}
-      }
-      errors.push({
-        itemKey: item.itemKey,
-        title: item.title,
-        error: err instanceof Error ? err.message : String(err),
-      });
     }
+
+    /** @type {Array<Record<string, any>>} */
+    const candidatesWithMembership = candidates.map((item) => ({
+      ...item,
+      collectionKeys: collectionKeysByIdentity.get(zoteroItemIdentity(item)) ?? [],
+    }));
+
+    /** @type {Map<string, string>} */
+    const categoryIdByCollectionKey = new Map();
+    /** @type {Map<string, string>} */
+    const categoryIdByPath = new Map();
+    /** @type {Record<string, string[]>} */
+    let categoryPathByCollectionKey = {};
+    /** @type {{ name: string; existingCategoryId: string | null } | null} */
+    let plannedUnfiledCategory = null;
+    /** @type {string | null} */
+    let unfiledCategoryId = null;
+    let categoriesCreated = 0;
+
+    if (!wantedCategoryId && createCollectionCategory !== false) {
+      const plan = buildZoteroImportPlan({
+        collections,
+        items: candidatesWithMembership,
+        existingCategories: snapshot.categories,
+      });
+      categoryPathByCollectionKey = plan.categoryPathByCollectionKey || {};
+      plannedUnfiledCategory = plan.unfiledCategory || null;
+      for (const [colKey, catId] of Object.entries(plan.categoryIdByCollectionKey)) {
+        if (catId) categoryIdByCollectionKey.set(colKey, /** @type {string} */ (catId));
+      }
+      for (const [pathKey, catId] of Object.entries(plan.existingCategoryIdByPath)) {
+        categoryIdByPath.set(pathKey, /** @type {string} */ (catId));
+      }
+      if (plannedUnfiledCategory?.existingCategoryId) {
+        unfiledCategoryId = plannedUnfiledCategory.existingCategoryId;
+      }
+    }
+
+    /**
+     * 按需延迟创建分类链：只有在存在实际要导入或更新分类的条目时才落库，
+     * 避免全缺失 PDF / 全跳过重复的同步产生孤立空分类。
+     * @param {string[]} pathSegments
+     * @returns {string | null}
+     */
+    const ensureCategoryPath = (pathSegments) => {
+      if (!Array.isArray(pathSegments) || pathSegments.length === 0) return null;
+      /** @type {string | null} */
+      let parentId = null;
+      /** @type {string[]} */
+      const prefix = [];
+      for (const segment of pathSegments) {
+        const name = cleanString(segment);
+        if (!name) continue;
+        prefix.push(name);
+        const pathKey = zoteroCategoryPathKey(prefix);
+        const cachedId = categoryIdByPath.get(pathKey);
+        if (cachedId) {
+          parentId = cachedId;
+          continue;
+        }
+        const existing = snapshot.categories.find((/** @type {any} */ category) => (
+          !category.isSystem
+          && (category.parentId ?? null) === (parentId ?? null)
+          && category.name.trim().toLowerCase() === name.toLowerCase()
+        ));
+        if (existing) {
+          categoryIdByPath.set(pathKey, existing.id);
+          parentId = existing.id;
+          continue;
+        }
+        const parentCategory = parentId
+          ? snapshot.categories.find((/** @type {any} */ item) => item.id === parentId) ?? null
+          : null;
+        const created = store.saveCategory({
+          id: id('cat'),
+          name,
+          parentId,
+          sortOrder: snapshot.categories.filter((/** @type {any} */ item) => (item.parentId ?? null) === (parentId ?? null)).length,
+          isSystem: false,
+          systemKey: null,
+          defaultRagEnabled: parentCategory ? parentCategory.defaultRagEnabled !== false : true,
+          createdAt: now(),
+          updatedAt: now(),
+        });
+        snapshot.categories.push(created);
+        categoriesCreated += 1;
+        categoryIdByPath.set(pathKey, created.id);
+        parentId = created.id;
+      }
+      return parentId;
+    };
+
+    /** @param {Record<string, any>} item */
+    const ensureCategoryIdsForItem = (item) => {
+      if (wantedCategoryId) return [wantedCategoryId];
+      if (createCollectionCategory === false) return [];
+      const keys = Array.isArray(item.collectionKeys) ? item.collectionKeys : [];
+      /** @type {string[]} */
+      const ids = [];
+      for (const colKey of keys) {
+        let catId = categoryIdByCollectionKey.get(colKey) ?? null;
+        if (!catId) {
+          const colPath = categoryPathByCollectionKey[colKey];
+          if (colPath) {
+            catId = ensureCategoryPath(colPath);
+            if (catId) categoryIdByCollectionKey.set(colKey, catId);
+          }
+        }
+        if (catId && !ids.includes(catId)) ids.push(catId);
+      }
+      if (ids.length > 0) return ids;
+      if (plannedUnfiledCategory) {
+        if (!unfiledCategoryId) {
+          unfiledCategoryId = ensureCategoryPath([plannedUnfiledCategory.name]);
+        }
+        return unfiledCategoryId ? [unfiledCategoryId] : [];
+      }
+      return [];
+    };
+
+    const papers = [...snapshot.papers];
+    /** @type {Array<Record<string, any>>} */
+    const importedPapers = [];
+    /** @type {Array<Record<string, any>>} */
+    const duplicates = [];
+    /** @type {Array<Record<string, any>>} */
+    const missingPdfs = [];
+    /** @type {Array<Record<string, any>>} */
+    const errors = [];
+    let assignmentsChanged = false;
+
+    try {
+      for (const item of candidatesWithMembership) {
+        if (!item.localPdfPath || !fs.existsSync(item.localPdfPath)) {
+          missingPdfs.push({
+            itemKey: item.itemKey,
+            title: item.title,
+            reason: '本地无 PDF 附件',
+          });
+          continue;
+        }
+
+        /** @type {string | null} */
+        let storedPath = null;
+        try {
+          const sourcePath = item.localPdfPath;
+          if (!isPdf(sourcePath)) {
+            missingPdfs.push({ itemKey: item.itemKey, title: item.title, reason: '附件非 PDF 文件' });
+            continue;
+          }
+
+          const bytes = fs.readFileSync(sourcePath);
+          const contentHash = hashBytes(bytes);
+          const metadata = buildZoteroItemMetadata(item);
+          const duplicate = findDuplicatePaper({
+            papers,
+            contentHash,
+            doi: metadata.doi,
+            title: metadata.title,
+          });
+
+          if (duplicate) {
+            const expectedMap = expectedUpdatedAt !== undefined && expectedUpdatedAt !== null
+              ? readExpectedVersions(expectedUpdatedAt, [duplicate.paper.id])
+              : null;
+            const duplicateExpectedVersion = expectedMap?.get(duplicate.paper.id);
+
+            // ADR-0006：应用运行中且未提供乐观锁版本时，不绕过版本检查覆盖已有文献分类。
+            if (requireVersion && duplicateExpectedVersion === undefined) {
+              duplicates.push({
+                itemKey: item.itemKey,
+                title: item.title,
+                existingPaperId: duplicate.paper.id,
+                existingUpdatedAt: duplicate.paper.updatedAt,
+                categoryAssignmentSkipped: true,
+                reason: '文献已在文库中存在（桌面应用运行中且未提供 expectedUpdatedAt，已跳过分类覆盖）',
+              });
+              continue;
+            }
+
+            const categoryIds = ensureCategoryIdsForItem(item);
+            /** @type {string[]} */
+            let addedCategoryIds = [];
+            if (categoryIds.length > 0) {
+              const updatedPaper = store.applyPaperChange({
+                paperId: duplicate.paper.id,
+                expectedUpdatedAt: duplicateExpectedVersion,
+                requireVersion,
+                /** @param {any} current */
+                change(current) {
+                  const existingIds = Array.isArray(current.categoryIds) ? current.categoryIds : [];
+                  addedCategoryIds = categoryIds.filter((catId) => !existingIds.includes(catId));
+                  if (addedCategoryIds.length === 0) return false;
+                  current.categoryIds = [...existingIds, ...addedCategoryIds];
+                },
+              });
+              duplicate.paper.categoryIds = updatedPaper.categoryIds;
+              duplicate.paper.updatedAt = updatedPaper.updatedAt;
+              if (addedCategoryIds.length > 0) {
+                assignmentsChanged = true;
+              }
+            }
+            duplicates.push({
+              itemKey: item.itemKey,
+              title: item.title,
+              existingPaperId: duplicate.paper.id,
+              reason: '文献已在文库中存在',
+              ...(addedCategoryIds.length > 0 ? { assignedCategoryIds: addedCategoryIds } : {}),
+            });
+            continue;
+          }
+
+          const categoryIds = ensureCategoryIdsForItem(item);
+          const paperId = id('paper');
+          const attachmentId = id('att');
+          const originalFileName = safeFileName(item.attachmentFilename || fileNameFromPath(sourcePath));
+          const storedName = buildImportedAttachmentFileName({
+            settings,
+            paperId,
+            attachmentId,
+            fileName: originalFileName,
+            metadata,
+            storageDir,
+          });
+          storedPath = path.join(storageDir, storedName);
+          fs.copyFileSync(sourcePath, storedPath);
+
+          const relativePath = path.relative(storageDir, storedPath);
+          const stat = fs.statSync(storedPath);
+
+          const paper = buildImportedPaperRecord({
+            paperId,
+            attachmentId,
+            metadata,
+            source: 'zotero',
+            sortOrder: Math.min(0, ...papers.map((entry) => entry.sortOrder ?? 0)) - 1,
+            categoryIds,
+            attachment: {
+              originalPath: sourcePath,
+              originalFileName,
+              storedPath,
+              relativePath,
+              fileName: storedName,
+              fileSize: stat.size,
+              contentHash,
+            },
+          });
+
+          const categoriesById = new Map(snapshot.categories.map((/** @type {any} */ entry) => [entry.id, entry]));
+          const assignedCategories = categoryIds
+            .map((catId) => categoriesById.get(catId))
+            .filter((/** @type {any} */ cat) => Boolean(cat) && !cat.isSystem);
+          const initialRagEnabled = typeof ragEnabled === 'boolean'
+            ? ragEnabled
+            : assignedCategories.length > 0 && assignedCategories.every((/** @type {any} */ cat) => cat.defaultRagEnabled === false)
+              ? false
+              : true;
+
+          if (typeof store.saveImportedPaper === 'function') {
+            store.saveImportedPaper(paper, { ragEnabled: initialRagEnabled });
+          } else {
+            store.savePaper(paper);
+            if (!initialRagEnabled && typeof store.setPapersRagEnabled === 'function') {
+              store.setPapersRagEnabled([paper.id], false);
+            }
+            paper.ragEnabled = initialRagEnabled;
+          }
+          papers.push(paper);
+          importedPapers.push({
+            id: paper.id,
+            title: paper.title,
+            year: paper.year,
+            doi: paper.doi,
+            zoteroItemKey: item.itemKey,
+            categoryId: categoryIds[0] ?? null,
+            ragEnabled: initialRagEnabled,
+            updatedAt: paper.updatedAt,
+          });
+        } catch (err) {
+          if (storedPath) {
+            try {
+              fs.rmSync(storedPath, { force: true });
+            } catch {}
+          }
+          if (err && typeof err === 'object' && /** @type {any} */ (err).code === 'PAPER_CONFLICT') {
+            throw err;
+          }
+          errors.push({
+            itemKey: item.itemKey,
+            title: item.title,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    } finally {
+      if (importedPapers.length > 0 || assignmentsChanged || categoriesCreated > 0) {
+        service.recordMutation();
+      }
+    }
+
+    const resolvedCategoryId = wantedCategoryId
+      || (targetCollection ? categoryIdByCollectionKey.get(targetCollection) ?? null : null);
+
+    return {
+      summary: {
+        totalRequested: candidates.length,
+        importedCount: importedPapers.length,
+        duplicateCount: duplicates.length,
+        missingPdfCount: missingPdfs.length,
+        failedCount: errors.length,
+        categoriesCreated,
+      },
+      importedPapers,
+      duplicates,
+      missingPdfs,
+      errors,
+      categoryId: resolvedCategoryId,
+    };
+  } finally {
+    activeMcpZoteroSyncDirs.delete(normalizedSyncLockKey);
   }
-
-  if (importedPapers.length > 0 || assignmentsChanged) service.markExternalWrite('library');
-
-  return {
-    summary: {
-      totalRequested: candidates.length,
-      importedCount: importedPapers.length,
-      duplicateCount: duplicates.length,
-      missingPdfCount: missingPdfs.length,
-      failedCount: errors.length,
-    },
-    importedPapers,
-    duplicates,
-    missingPdfs,
-    errors,
-    categoryId: resolvedCategoryId,
-    ...(guard.warning ? { warning: guard.warning } : {}),
-  };
 }
 
 module.exports = {

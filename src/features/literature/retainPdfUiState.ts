@@ -69,6 +69,7 @@ export interface RetainPdfUiState {
   job: RetainPdfJob | null;
   degraded: boolean;
   failureAdvice: RetainPdfFailureAdvice | null;
+  hasSideBySide: boolean;
 }
 
 export interface RetainPdfUiInput {
@@ -77,8 +78,10 @@ export interface RetainPdfUiInput {
   hasPdf: boolean;
   /** 状态接口失败：不据此断言「未安装」，但无任务时仍按未知处理。 */
   statusFailed?: boolean;
-  /** 当前文献实际挂载的译版附件 id；传入后，已移除/不匹配的 attached 记录回到可重新开始。 */
+  /** 当前文献实际挂载的标准主译版附件 id；传入后，已移除/不匹配的 attached 记录回到可重新开始。 */
   translatedAttachmentId?: string | null;
+  /** 当前文献所有有效译版附件 id（含主译版与双栏 sbs），避免下载 sbs 后误将已附加主任务打回 idle。 */
+  translatedAttachmentIds?: readonly string[];
 }
 
 const RUNNING_STATUSES: readonly string[] = [
@@ -187,6 +190,13 @@ function unavailableReasonOf(
 
 export function deriveRetainPdfUiState(input: RetainPdfUiInput): RetainPdfUiState {
   const job = input.job;
+  const activeTranslatedIds = Array.isArray(input.translatedAttachmentIds)
+    ? input.translatedAttachmentIds.filter(Boolean)
+    : null;
+  const sideBySideId = job?.sideBySideAttachmentId?.trim() || '';
+  const hasSideBySide = Boolean(
+    sideBySideId && (!activeTranslatedIds || activeTranslatedIds.includes(sideBySideId)),
+  );
   const base: RetainPdfUiState = {
     phase: 'idle',
     canStart: false,
@@ -201,6 +211,7 @@ export function deriveRetainPdfUiState(input: RetainPdfUiInput): RetainPdfUiStat
     job,
     degraded: input.status?.degraded === true,
     failureAdvice: retainPdfFailureAdvice(job),
+    hasSideBySide,
   };
 
   const runningStage = runningStageOf(job?.status);
@@ -215,9 +226,19 @@ export function deriveRetainPdfUiState(input: RetainPdfUiInput): RetainPdfUiStat
   }
 
   if (job && READY_STATUSES.includes(job.status)) {
-    // 译版附件已被移除（或 id 不匹配）时，旧 attached 记录不再代表当前文献状态。
-    const attachmentStale = input.translatedAttachmentId !== undefined
-      && (!input.translatedAttachmentId || job.attachmentId !== input.translatedAttachmentId);
+    // 译版附件已被移除（或标准主译版 id 不匹配且不在有效译版列表中）时，旧 attached 记录回到可重新开始。
+    const matchesPrimary =
+      input.translatedAttachmentId !== undefined
+        ? Boolean(input.translatedAttachmentId) && job.attachmentId === input.translatedAttachmentId
+        : true;
+    const matchesAnyActive =
+      activeTranslatedIds !== null && Boolean(job.attachmentId)
+        ? activeTranslatedIds.includes(job.attachmentId)
+        : false;
+    const attachmentStale =
+      input.translatedAttachmentId !== undefined
+      && !matchesPrimary
+      && !matchesAnyActive;
     if (attachmentStale) {
       return { ...base, phase: 'idle', canStart: true };
     }

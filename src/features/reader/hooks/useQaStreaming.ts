@@ -388,7 +388,7 @@ export function useQaStreaming(
 
       upsertSessionInLocalState(pendingSession);
       // 立即将已提交的用户问题持久化到 SQLite（自动过滤空 assistant 占位）。
-      persistSessionToSqlite(pendingSession, { pruneRemovedMessages: true });
+      persistSessionToSqlite(pendingSession, { pruneRemovedMessages: false });
       setSelectedQaSessionId(currentSession.id);
       if (params.clearComposer) {
         params.onAccepted?.();

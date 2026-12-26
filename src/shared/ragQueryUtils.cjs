@@ -382,9 +382,22 @@ function textMatchesTerm(text, lowerText, term) {
   return lowerText.includes(term.toLowerCase());
 }
 
+/**
+ * Strip the leading `[Paper: ...]` / `[Paper: ... | Section: ...]` metadata header
+ * prepended to indexed chunks so paper titles do not pollute FTS5 body terms or
+ * inflate `computeQueryTermCoverage` for unrelated body chunks.
+ *
+ * @param {unknown} value
+ * @returns {string}
+ */
+function stripChunkMetadataHeader(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/^[ \t]*\[Paper:[^\r\n]*\][ \t]*(?:\r?\n|$)/, '');
+}
+
 /** 计算片段对查询实词的词法覆盖率（0..1）；无实词时返回 null。 */
 function computeQueryTermCoverage(chunkText, rawQuery) {
-  const text = cleanText(chunkText);
+  const text = cleanText(stripChunkMetadataHeader(chunkText));
   if (!text) return 0;
   const contentTerms = extractQueryContentTerms(rawQuery);
   if (contentTerms.length === 0) return null;
@@ -716,6 +729,7 @@ module.exports = {
   hasSourceOriginIntent,
   isStopwordToken,
   scoreChunkByExactQuerySignals,
+  stripChunkMetadataHeader,
   stripRagQueryTemplateNoise,
   tokenizeMixedLanguageText,
 };

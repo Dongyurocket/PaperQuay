@@ -49,7 +49,10 @@ import {
 } from './chat/chatHelpers';
 import { ChatMessageRow } from './chat/ChatMessageRow';
 import { QaComposerBar } from './chat/QaComposerBar';
-import { QaEmptyResearchModeGrid } from './chat/QaResearchModeBar';
+import {
+  formatQuickTemplateInsertion,
+  QaEmptyResearchModeGrid,
+} from './chat/QaResearchModeBar';
 import { useReaderChatAutoScroll } from './chat/useReaderChatAutoScroll';
 import type { ReaderResearchModeControls } from './readerDetachedSidebar';
 import { QA_RESEARCH_SKILLS } from '../../shared/qaResearchSkills.cjs';
@@ -118,6 +121,7 @@ export interface ChatWorkspacePanelProps extends ReaderResearchModeControls {
   onSelectFileAttachments: () => void;
   onAddAttachments?: (attachments: DocumentChatAttachment[]) => void;
   onCaptureScreenshot: () => void;
+  onCancelCaptureScreenshot?: () => void;
   onRemoveAttachment: (attachmentId: string) => void;
   onDetachAssistant?: () => void;
   onAttachAssistant?: () => void;
@@ -193,6 +197,7 @@ export function ChatWorkspacePanel({
   onSelectFileAttachments,
   onAddAttachments,
   onCaptureScreenshot,
+  onCancelCaptureScreenshot,
   onRemoveAttachment,
   onDetachAssistant,
   onAttachAssistant,
@@ -293,6 +298,9 @@ export function ChatWorkspacePanel({
     },
     [onSessionCreate],
   );
+  const handleDismissHistory = useCallback(() => {
+    setHistoryOpen(false);
+  }, []);
 
   const suggestionPrompts = [
     l('用三点总结这篇论文的核心贡献。', 'Summarize the core contributions of this paper in three points.'),
@@ -504,10 +512,11 @@ export function ChatWorkspacePanel({
           onScroll={(event) => autoScroll.markScroll(event.currentTarget)}
           onWheelCapture={(event) => autoScroll.stickToBottomOnUserScroll(event.deltaY)}
           className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain bg-transparent px-4 py-6 sm:px-5"
+          style={{ containerType: 'inline-size' }}
         >
           {messages.length === 0 ? (
-            <div className="flex min-h-full items-center justify-center">
-              <div className="pq-msg-in mx-auto w-full max-w-md text-center">
+            <div className="flex min-h-full flex-col">
+              <div className="pq-msg-in mx-auto my-auto w-full max-w-md text-center">
                 <span className="mx-auto inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]">
                   <MessageSquareText className="h-6 w-6" strokeWidth={1.8} />
                 </span>
@@ -542,7 +551,7 @@ export function ChatWorkspacePanel({
                           key={tpl.id}
                           type="button"
                           onClick={() => {
-                            composerInput.setValue(tpl.command);
+                            composerInput.setValue(formatQuickTemplateInsertion(tpl.command));
                             window.requestAnimationFrame(() => textareaRef.current?.focus());
                           }}
                           title={tpl.prompt}
@@ -644,6 +653,8 @@ export function ChatWorkspacePanel({
           qaReasoningEffort={qaReasoningEffort}
           screenshotLoading={screenshotLoading}
           selectedSessionRunning={selectedSessionRunning}
+          historyOpen={historyOpen}
+          onDismissHistory={handleDismissHistory}
           onSubmit={onSubmit}
           onStop={onStop}
           onQaRagEnabledChange={onQaRagEnabledChange}
@@ -656,6 +667,7 @@ export function ChatWorkspacePanel({
           onSelectFileAttachments={onSelectFileAttachments}
           onAddAttachments={onAddAttachments}
           onCaptureScreenshot={onCaptureScreenshot}
+          onCancelCaptureScreenshot={onCancelCaptureScreenshot}
           onRemoveAttachment={onRemoveAttachment}
         />
       </div>

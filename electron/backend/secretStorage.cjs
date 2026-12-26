@@ -222,27 +222,10 @@ function encryptionAvailable(appPaths) {
   return isSafeStorageAvailable();
 }
 
-function createConfigSecretCommands(context) {
-  const appPaths = context?.appPaths;
-
-  return {
-    reader_secret_encryption_available() {
-      return { available: encryptionAvailable(appPaths) };
-    },
-    reader_secret_encrypt({ value }) {
-      return { value: encryptSecretValue(String(value ?? ''), appPaths) };
-    },
-    reader_secret_decrypt({ value }) {
-      return { value: decryptSecretValue(String(value ?? ''), appPaths) };
-    },
-  };
-}
-
 module.exports = {
   AES_SECRET_PREFIX,
   SAFE_STORAGE_SECRET_PREFIX,
   SECRETS_KEY_FILE,
-  createConfigSecretCommands,
   decryptSecretValue,
   encryptSecretValue,
   encryptionAvailable,

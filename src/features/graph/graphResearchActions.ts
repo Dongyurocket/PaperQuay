@@ -25,31 +25,71 @@ export function collectNeighborhoodPaperNodes(
   snapshot: KnowledgeGraphSnapshot | null | undefined,
   centerNodeId: string,
   edges?: KnowledgeGraphEdge[],
+  maxDepth = 1,
 ): KnowledgeGraphNode[] {
   if (!snapshot || !centerNodeId) return [];
+  const depthLimit = Math.max(1, Math.trunc(Number(maxDepth) || 1));
   const edgePool = edges ?? snapshot.edges;
   const nodeById = new Map(snapshot.nodes.map((node) => [node.id, node]));
-  const collectedIds = new Set<string>();
-  const centerNode = nodeById.get(centerNodeId);
-  if (centerNode?.type === 'paper' && !centerNode.isAggregatedCluster) {
-    collectedIds.add(centerNode.id);
-  }
+  if (!nodeById.has(centerNodeId)) return [];
+
+  const adjacency = new Map<string, string[]>();
   for (const edge of edgePool) {
-    if (edge.source === centerNodeId) {
-      const target = nodeById.get(edge.target);
-      if (target?.type === 'paper' && !target.isAggregatedCluster) {
-        collectedIds.add(target.id);
+    if (!edge.source || !edge.target || edge.source === edge.target) continue;
+    const fromSource = adjacency.get(edge.source) ?? [];
+    fromSource.push(edge.target);
+    adjacency.set(edge.source, fromSource);
+    const fromTarget = adjacency.get(edge.target) ?? [];
+    fromTarget.push(edge.source);
+    adjacency.set(edge.target, fromTarget);
+  }
+
+  const visited = new Set<string>([centerNodeId]);
+  const queue: Array<{ id: string; depth: number }> = [{ id: centerNodeId, depth: 0 }];
+  const paperNodesByPaperId = new Map<string, KnowledgeGraphNode>();
+
+  const recordNodePapers = (node: KnowledgeGraphNode | undefined) => {
+    if (!node) return;
+    if (node.type === 'paper' && !node.isAggregatedCluster) {
+      const rawPaperId = extractPaperIdFromNodeId(node.paperId || node.id);
+      if (rawPaperId && !paperNodesByPaperId.has(rawPaperId)) {
+        paperNodesByPaperId.set(rawPaperId, node);
       }
-    } else if (edge.target === centerNodeId) {
-      const source = nodeById.get(edge.source);
-      if (source?.type === 'paper' && !source.isAggregatedCluster) {
-        collectedIds.add(source.id);
+      return;
+    }
+    if (node.type === 'institution' && Array.isArray(node.paperIds)) {
+      for (const candidateId of node.paperIds) {
+        const rawPaperId = extractPaperIdFromNodeId(candidateId);
+        if (!rawPaperId || paperNodesByPaperId.has(rawPaperId)) continue;
+        const existingPaperNode = nodeById.get(`paper:${rawPaperId}`) ?? nodeById.get(rawPaperId);
+        if (existingPaperNode && existingPaperNode.type === 'paper' && !existingPaperNode.isAggregatedCluster) {
+          paperNodesByPaperId.set(rawPaperId, existingPaperNode);
+        } else {
+          paperNodesByPaperId.set(rawPaperId, {
+            id: `paper:${rawPaperId}`,
+            type: 'paper',
+            paperId: rawPaperId,
+            label: `${node.label} · ${rawPaperId}`,
+            subtitle: node.label,
+            degree: node.degree,
+          });
+        }
       }
     }
+  };
+
+  while (queue.length > 0) {
+    const current = queue.shift() as { id: string; depth: number };
+    recordNodePapers(nodeById.get(current.id));
+    if (current.depth >= depthLimit) continue;
+    for (const neighborId of adjacency.get(current.id) ?? []) {
+      if (visited.has(neighborId)) continue;
+      visited.add(neighborId);
+      queue.push({ id: neighborId, depth: current.depth + 1 });
+    }
   }
-  return Array.from(collectedIds)
-    .map((id) => nodeById.get(id))
-    .filter((node): node is KnowledgeGraphNode => Boolean(node));
+
+  return Array.from(paperNodesByPaperId.values());
 }
 
 export function buildGraphGlobalQaSession(params: {

@@ -23,6 +23,8 @@ const PAPER_HISTORY_QUOTA_WARNING_INTERVAL_MS = 30_000;
 export const PAPER_QA_SQLITE_MIGRATION_KEY = 'paperquay:qa-sessions-sqlite-migrated:v1';
 export const PAPER_READING_HEATMAP_UPDATED_EVENT = 'paperquay:reading-heatmap-updated';
 export const PAPER_HISTORY_STORAGE_WARNING_EVENT = 'paperquay:paper-history-storage-warning';
+export const PAPER_HISTORY_PAPER_DELETED_EVENT = 'paperquay:paper-deleted';
+export const PAPER_HISTORY_PAPERS_DELETED_EVENT = 'paperquay:papers-deleted';
 
 const DEFAULT_BLANK_SESSION_TITLES = new Set([
   '',
@@ -716,6 +718,75 @@ export function removePaperHistory(workspaceId: string): void {
   if (cachedHistoryMap) {
     delete cachedHistoryMap[workspaceId];
   }
+}
+
+export interface LegacyPaperHistoryCleanupOptions {
+  existingWorkspaceIds?: Iterable<string>;
+}
+
+export interface LegacyPaperHistoryCleanupResult {
+  strippedQaSessions: number;
+  prunedShards: number;
+}
+
+export function cleanupLegacyPaperHistoryQaStorage(
+  options: LegacyPaperHistoryCleanupOptions = {},
+): LegacyPaperHistoryCleanupResult {
+  if (typeof localStorage === 'undefined') return { strippedQaSessions: 0, prunedShards: 0 };
+  const existing = options.existingWorkspaceIds ? new Set(options.existingWorkspaceIds) : null;
+  const keptIndex = readIndex();
+  let strippedQaSessions = 0;
+  let prunedShards = 0;
+  const keys: string[] = [];
+  try {
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith(PAPER_HISTORY_RECORD_PREFIX)) keys.push(key);
+    }
+  } catch {}
+
+  for (const key of keys) {
+    const workspaceId = key.slice(PAPER_HISTORY_RECORD_PREFIX.length);
+    if (existing && !existing.has(workspaceId)) {
+      try { localStorage.removeItem(key); } catch {}
+      prunedShards += 1;
+      continue;
+    }
+    const record = readJsonStorage<Record<string, unknown>>(key);
+    if (!record) continue;
+    const hasLegacyQaSessions = Array.isArray(record.qaSessions) && record.qaSessions.length > 0;
+    const hasLegacyQaMessages = record.qaMessages !== undefined;
+    if (!hasLegacyQaSessions && !hasLegacyQaMessages) continue;
+    try {
+      const next: Record<string, unknown> = { ...record, qaSessions: [] };
+      delete next.qaMessages;
+      localStorage.setItem(key, JSON.stringify(next));
+      strippedQaSessions += 1;
+    } catch {}
+  }
+
+  if (existing) {
+    writeIndex(keptIndex.filter((entry) => existing.has(entry.workspaceId)));
+  }
+  invalidatePaperHistoryCache();
+  return { strippedQaSessions, prunedShards };
+}
+
+function handlePaperHistoryDeletedEvent(event: Event): void {
+  const detail = (event as CustomEvent<{ workspaceId?: unknown; workspaceIds?: unknown }>).detail;
+  const workspaceIds = Array.isArray(detail?.workspaceIds)
+    ? detail.workspaceIds
+        .filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+        .map((value) => value.trim())
+    : typeof detail?.workspaceId === 'string' && detail.workspaceId.trim()
+      ? [detail.workspaceId.trim()]
+      : [];
+  for (const workspaceId of workspaceIds) removePaperHistory(workspaceId);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(PAPER_HISTORY_PAPER_DELETED_EVENT, handlePaperHistoryDeletedEvent);
+  window.addEventListener(PAPER_HISTORY_PAPERS_DELETED_EVENT, handlePaperHistoryDeletedEvent);
 }
 
 /**

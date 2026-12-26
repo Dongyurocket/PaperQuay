@@ -1,104 +1,28 @@
 'use strict';
 
-const fs = require('node:fs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const {
   applyPerPaperDiversityQuota,
   buildFtsMatchQuery,
   dedupeCrossSourceByPage,
 } = require('../../../src/shared/ragQueryUtils.cjs');
-const {
-  buildEmbeddingModelKey,
-  resolveEmbeddingConfigFromDocument,
-} = require('../../../src/shared/embeddingConfig.cjs');
+const { buildEmbeddingModelKey } = require('../../../src/shared/embeddingConfig.cjs');
 const { aggregateLocatorState, computeLocatorState } = require('../../../src/shared/locatorState.cjs');
-const { boundedInt, cleanString, getTableColumns, normalizeRetrievalMode } = require('./shared.cjs');
+const {
+  boundedInt,
+  cleanString,
+  collectOrphanDocumentKeys,
+  expandExcludedDocumentKeys,
+  getKnowledgeBaseStats,
+  getTableColumns,
+  loadActivePaperKeys,
+  normalizeRetrievalMode,
+  resolveEmbeddingConfig,
+} = require('./shared.cjs');
 
 /** @returns {any} */
 function loadRagSearch() {
   return require('../../shared/ragSearch.cjs');
-}
-
-/** @returns {any} */
-function loadSecretStorage() {
-  return require('../../backend/secretStorage.cjs');
-}
-
-/**
- * 将排除的文献 ID 规范展开为裸 ID 与 native-library: 前缀集合，供 SQL NOT IN 过滤使用。
- * @param {Set<string> | string[] | null | undefined} excludedPaperIds
- * @returns {string[]}
- */
-function expandExcludedDocumentKeys(excludedPaperIds) {
-  /** @type {Set<string>} */
-  const out = new Set();
-  const source = excludedPaperIds instanceof Set
-    ? [...excludedPaperIds]
-    : (Array.isArray(excludedPaperIds) ? excludedPaperIds : []);
-  for (const item of source) {
-    const cleaned = cleanString(item);
-    if (!cleaned) continue;
-    out.add(cleaned);
-    for (const candidate of paperIdCandidates(cleaned)) {
-      out.add(candidate);
-    }
-  }
-  return [...out];
-}
-
-/** @param {any} service */
-function getKnowledgeBaseStats(service) {
-  const ragDb = service.getRagDb();
-  if (!ragDb) return { knowledgeBase: { available: false } };
-  try {
-    const indexCols = getTableColumns(ragDb, 'rag_indexes');
-    if (indexCols.size === 0) return { knowledgeBase: { available: false } };
-    const excludedList = expandExcludedDocumentKeys(
-      typeof service.getExcludedPaperIds === 'function' ? service.getExcludedPaperIds() : null,
-    );
-    const excludeClause = excludedList.length > 0
-      ? ' AND document_key NOT IN (SELECT value FROM json_each(?))'
-      : '';
-    const excludeParams = excludedList.length > 0 ? [JSON.stringify(excludedList)] : [];
-    const statusSelect = indexCols.has('status') ? 'status' : "'ready'";
-    const canonicalDocKeyExpr = "CASE WHEN document_key LIKE 'native-library:%' THEN substr(document_key, 16) ELSE document_key END";
-    const ready = Number(ragDb.prepare(`
-      SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE ${statusSelect} = 'ready' AND source_type != 'note'${excludeClause}
-    `).get(...excludeParams)?.n) || 0;
-    const failed = indexCols.has('status')
-      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'failed' AND source_type != 'note'${excludeClause}`).get(...excludeParams)?.n) || 0
-      : 0;
-    const pending = indexCols.has('status')
-      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'pending' AND source_type != 'note'${excludeClause}`).get(...excludeParams)?.n) || 0
-      : 0;
-    const chunks = getTableColumns(ragDb, 'rag_chunks').size > 0
-      ? Number(ragDb.prepare(`SELECT COUNT(*) AS n FROM rag_chunks WHERE source_type != 'note'${excludeClause}`).get(...excludeParams)?.n) || 0
-      : 0;
-    return { knowledgeBase: { available: true, readyIndexes: ready, failedIndexes: failed, pendingIndexes: pending, chunks } };
-  } finally {
-    ragDb.close();
-  }
-}
-
-/** @param {any} service */
-function resolveEmbeddingConfig(service) {
-  try {
-    if (!fs.existsSync(service.appPaths.configPath)) {
-      return null;
-    }
-
-    const raw = JSON.parse(fs.readFileSync(service.appPaths.configPath, 'utf8'));
-    const settings = raw?.settings ?? {};
-    const { resolveReaderConfigSecrets } = loadSecretStorage();
-    const secrets = resolveReaderConfigSecrets(raw, service.appPaths) ?? {};
-
-    return resolveEmbeddingConfigFromDocument({ settings, secrets }, {
-      requireApiKey: false,
-      defaultTimeoutSeconds: 60,
-    });
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -236,12 +160,20 @@ async function searchKnowledgeBase(service, {
   const libraryDb = service.getLibraryDb();
   /** @type {Map<string, string>} */
   const paperTitles = new Map();
+  /** @type {Set<string> | null} */
+  let activeDocumentKeys = null;
   if (libraryDb) {
     try {
-      const rows = libraryDb.prepare('SELECT id, title FROM papers').all();
-      for (const r of rows) {
-        paperTitles.set(r.id, r.title);
-        paperTitles.set(`native-library:${r.id}`, r.title);
+      if (getTableColumns(libraryDb, 'papers').size > 0) {
+        activeDocumentKeys = new Set();
+        const rows = libraryDb.prepare('SELECT id, title FROM papers').all();
+        for (const r of rows) {
+          paperTitles.set(r.id, r.title);
+          paperTitles.set(`native-library:${r.id}`, r.title);
+          for (const candidate of paperIdCandidates(r.id)) {
+            activeDocumentKeys.add(candidate);
+          }
+        }
       }
     } finally {
       libraryDb.close();
@@ -283,11 +215,50 @@ async function searchKnowledgeBase(service, {
         total: 0,
       };
     }
+    if (activeDocumentKeys !== null) {
+      if (targetPaperId && !activeDocumentKeys.has(targetPaperId)) {
+        return {
+          query: cleanQuery,
+          retrievalMode: 'keyword',
+          results: [],
+          total: 0,
+        };
+      }
+      if (targetPaperIds.length > 0) {
+        targetPaperIds = targetPaperIds.filter((id) => activeDocumentKeys && activeDocumentKeys.has(id));
+        if (targetPaperIds.length === 0) {
+          return {
+            query: cleanQuery,
+            retrievalMode: 'keyword',
+            results: [],
+            total: 0,
+          };
+        }
+      }
+    }
     const targetPaperCandidates = targetPaperId
       ? paperIdCandidates(targetPaperId)
       : targetPaperIds.flatMap((id) => paperIdCandidates(id));
     const scopedPaperIds = targetPaperId ? [targetPaperId] : targetPaperIds;
-    let excludedPaperIds = service.getExcludedPaperIds();
+
+    const refreshEffectiveExclusions = (recheckActive = false) => {
+      if (recheckActive && activeDocumentKeys !== null) {
+        const refreshed = loadActivePaperKeys(service);
+        if (refreshed) activeDocumentKeys = refreshed.allowedDocKeys;
+      }
+      const next = new Set(service.getExcludedPaperIds());
+      for (const orphanKey of collectOrphanDocumentKeys(ragDb, activeDocumentKeys)) {
+        next.add(orphanKey);
+      }
+      return next;
+    };
+
+    const isAllowedActiveDocument = (docKey) => (
+      !excludedPaperIds.has(docKey)
+      && (activeDocumentKeys === null || activeDocumentKeys.has(docKey))
+    );
+
+    let excludedPaperIds = refreshEffectiveExclusions(false);
     const matchQuery = buildFtsMatchQuery(cleanQuery);
     const channelLimit = candidateLimit;
     /** @type {string | undefined} */
@@ -349,8 +320,8 @@ async function searchKnowledgeBase(service, {
           } else {
             const queryVector = await service.embedQuery(cleanQuery, config);
 
-            excludedPaperIds = service.getExcludedPaperIds();
-            ftsRows = ftsRows.filter((row) => !excludedPaperIds.has(row.documentKey));
+            excludedPaperIds = refreshEffectiveExclusions(true);
+            ftsRows = ftsRows.filter((row) => isAllowedActiveDocument(row.documentKey));
 
             if (queryVector.length !== pick.dimension) {
               warning = `查询向量维度 (${queryVector.length}) 与索引维度 (${pick.dimension}) 不一致，已降级为关键词检索。`;
@@ -366,7 +337,7 @@ async function searchKnowledgeBase(service, {
               });
               vectorRows = (vectorResult?.rows ?? [])
                 .map((/** @type {any} */ row) => ({ ...row, documentKey: row.documentKey || row.paperId }))
-                .filter((/** @type {any} */ row) => !excludedPaperIds.has(row.documentKey))
+                .filter((/** @type {any} */ row) => isAllowedActiveDocument(row.documentKey))
                 .slice(0, candidateLimit);
               vectorExecuted = true;
             }
@@ -378,9 +349,9 @@ async function searchKnowledgeBase(service, {
       }
     }
 
-    excludedPaperIds = service.getExcludedPaperIds();
-    ftsRows = ftsRows.filter((row) => !excludedPaperIds.has(row.documentKey));
-    vectorRows = vectorRows.filter((row) => !excludedPaperIds.has(row.documentKey));
+    excludedPaperIds = refreshEffectiveExclusions(vectorExecuted);
+    ftsRows = ftsRows.filter((row) => isAllowedActiveDocument(row.documentKey));
+    vectorRows = vectorRows.filter((row) => isAllowedActiveDocument(row.documentKey));
 
     if (ftsRows.length > 0) {
       /** @type {string[]} */
@@ -475,7 +446,9 @@ async function searchKnowledgeBase(service, {
         excludedDocumentKeys: excludedPaperIds,
         readyMode,
       });
-      results = likeRows.map((/** @type {any} */ row) => ({ ...row, channels: ['like'] }));
+      results = likeRows
+        .filter((/** @type {any} */ row) => isAllowedActiveDocument(row.documentKey))
+        .map((/** @type {any} */ row) => ({ ...row, channels: ['like'] }));
     }
 
     const snippets = assembleNeighborSnippets(ragDb, results);
@@ -576,6 +549,10 @@ function readPaperContent(service, {
 
   const excludedIds = service.getExcludedPaperIds();
   if (docCandidates.some((key) => excludedIds.has(key))) {
+    return { paperId: id, chunks: [], total: 0, ...emptyPaging };
+  }
+  const activeKeys = loadActivePaperKeys(service);
+  if (activeKeys !== null && !docCandidates.some((key) => activeKeys.allowedDocKeys.has(key))) {
     return { paperId: id, chunks: [], total: 0, ...emptyPaging };
   }
 

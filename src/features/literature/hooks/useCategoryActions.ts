@@ -46,7 +46,7 @@ export interface CategoryActionsState {
   assignPaperToCategory: (paperId: string, category: LiteratureCategory) => Promise<void>;
   handlePaperDropOnCategory: (paperId: string, categoryId: string) => void;
   handleCategoryDrop: (
-    event: DragEvent<HTMLButtonElement>,
+    event: DragEvent<HTMLElement>,
     category: LiteratureCategory,
   ) => Promise<void>;
   handlePaperDragStart: (
@@ -370,7 +370,7 @@ export function useCategoryActions({
   };
 
   const handleCategoryDrop = async (
-    event: DragEvent<HTMLButtonElement>,
+    event: DragEvent<HTMLElement>,
     category: LiteratureCategory,
   ) => {
     event.preventDefault();

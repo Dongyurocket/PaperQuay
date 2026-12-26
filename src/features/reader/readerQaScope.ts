@@ -109,10 +109,12 @@ async function loadDocument(
 
   let pdfDocumentText = '';
 
-  if (
-    (ragSourceMode === 'pdf-text' || ragSourceMode === 'hybrid') &&
-    item.localPdfPath
-  ) {
+  const needsPdfText =
+    ragSourceMode === 'pdf-text'
+    || ragSourceMode === 'hybrid'
+    || (ragSourceMode === 'mineru-preferred' && !mineruDocumentText.trim());
+
+  if (needsPdfText && item.localPdfPath) {
     try {
       const bytes = await deps.readLocalBinaryFile(item.localPdfPath);
       pdfDocumentText = await deps.extractPdfTextByPdfJs(bytes);

@@ -25,7 +25,6 @@ function setPapersRagEnabled(service, {
   paperIds = [],
   ragEnabled,
   expectedUpdatedAt,
-  allowWhileAppRunning = false,
 } = {}) {
   if (typeof ragEnabled !== 'boolean') {
     throw new Error('ragEnabled must be a boolean');
@@ -36,7 +35,7 @@ function setPapersRagEnabled(service, {
     throw new Error(`At most ${MAX_BATCH_PAPER_MUTATIONS} papers can be updated per call`);
   }
 
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const expectedVersions = readExpectedVersions(expectedUpdatedAt, ids);
   const store = service.getLibraryStore();
 
@@ -54,12 +53,10 @@ function setPapersRagEnabled(service, {
     ragEnabled: paper.ragEnabled !== false,
     updatedAt: paper.updatedAt,
   }));
-  service.markExternalWrite('library');
 
   return {
     updated,
     total: updated.length,
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 
@@ -71,7 +68,6 @@ function setPapersRagEnabled(service, {
  */
 function batchUpdatePapers(service, {
   items = [],
-  allowWhileAppRunning = false,
 } = {}) {
   if (!Array.isArray(items) || items.length === 0) {
     throw new Error('items must be a non-empty array');
@@ -150,7 +146,7 @@ function batchUpdatePapers(service, {
   }
 
   const { applyPaperMetadataPatch } = loadLibraryDomain();
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const store = service.getLibraryStore();
 
   const updated = store.applyPaperChanges({
@@ -177,12 +173,10 @@ function batchUpdatePapers(service, {
     ragEnabled: paper.ragEnabled !== false,
     updatedAt: paper.updatedAt,
   }));
-  service.markExternalWrite('library');
 
   return {
     updated,
     total: updated.length,
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 
@@ -197,12 +191,14 @@ function setPaperCategories(service, {
   remove = [],
   replace,
   expectedUpdatedAt,
-  allowWhileAppRunning = false,
 } = {}) {
-  const ids = (Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean);
+  const ids = [...new Set((Array.isArray(paperIds) ? paperIds : []).map(canonicalPaperId).filter(Boolean))];
   if (ids.length === 0) throw new Error('paperIds must be a non-empty array');
+  if (ids.length > MAX_BATCH_PAPER_MUTATIONS) {
+    throw new Error(`At most ${MAX_BATCH_PAPER_MUTATIONS} papers can be updated per call`);
+  }
   /** @param {unknown} value */
-  const cleanIdList = (value) => (Array.isArray(value) ? value.map(cleanString).filter(Boolean) : []);
+  const cleanIdList = (value) => [...new Set((Array.isArray(value) ? value : []).map(cleanString).filter(Boolean))];
   const addIds = cleanIdList(add);
   const removeIds = cleanIdList(remove);
   const replaceIds = replace === undefined ? null : cleanIdList(replace);
@@ -213,7 +209,7 @@ function setPaperCategories(service, {
     throw new Error('Provide add, remove, or replace with at least one category ID');
   }
 
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const expectedVersions = readExpectedVersions(expectedUpdatedAt, ids);
   const store = service.getLibraryStore();
   const categories = store.listCategoriesWithCounts();
@@ -247,9 +243,8 @@ function setPaperCategories(service, {
     categoryIds: paper.categoryIds ?? [],
     updatedAt: paper.updatedAt,
   }));
-  service.markExternalWrite('library');
 
-  return { updated, total: updated.length, ...(guard.warning ? { warning: guard.warning } : {}) };
+  return { updated, total: updated.length };
 }
 
 module.exports = {

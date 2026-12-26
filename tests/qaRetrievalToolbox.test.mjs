@@ -254,7 +254,7 @@ test('the third checkpoint catches a final exclusion change even without a retri
 test('read pages truncate to three, prefer MinerU per page, and fall back to ready PDF pages', async (t) => {
   const { store, index } = sqliteFixture(t);
   index('a', 'pdf-text', [0, 1, 2, 3].map((pageIndex) => chunk('a', { chunkId: `pdf-${pageIndex}`, chunkIndex: pageIndex, pageIndex, text: `PDF page ${pageIndex + 1}` })));
-  index('a', 'mineru-markdown', [0, 2].map((pageIndex) => chunk('a', { chunkId: `mineru-${pageIndex}`, chunkIndex: pageIndex, pageIndex, text: `Repaired MinerU page ${pageIndex + 1}` })));
+  index('a', 'mineru-markdown', [0, 2].map((pageIndex) => chunk('a', { chunkId: `mineru-${pageIndex}`, chunkIndex: pageIndex, pageIndex, text: `Repaired MinerU page ${pageIndex + 1}` })), { ragSourceMode: 'hybrid' });
   const result = store.readDocumentPages({ documentKey: 'a', pageStart: 1, pageEnd: 20, sourceType: 'auto' });
   assert.equal(result.truncated, true);
   assert.equal(result.pageEnd, 3);
@@ -573,7 +573,7 @@ for (const name of ['search_evidence', 'read_paper_pages', 'expand_chunk_context
 test('keyword SQLite retrieval has no embedding validation and enforces every filter', (t) => {
   const { store, index } = sqliteFixture(t);
   index('a'); index('b'); index('c', 'pdf-text', null, { totalChunkCount: 10 });
-  index('a', 'mineru-markdown', [chunk('a', { chunkId: 'mineru', text: 'rotor methods' })]);
+  index('a', 'mineru-markdown', [chunk('a', { chunkId: 'mineru', text: 'rotor methods' })], { ragSourceMode: 'hybrid' });
   const query = { queryText: 'rotor', topK: 10 };
   const results = store.retrieveKeywordChunks({ ...query, documentKey: 'a', sourceType: 'pdf-text', embeddingModelKey: 'model-a', sourceSignature: 'sig-a' });
   assert.equal(results.length, 1);

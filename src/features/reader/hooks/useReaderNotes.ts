@@ -1,3 +1,4 @@
+import { confirmAction } from '../../../ui/confirmHost';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   createNote as createStoredNote,
@@ -777,6 +778,11 @@ export function useReaderNotes(state: ReaderTabState, documentApi: ReaderDocumen
       );
     }, [setPendingNoteAnchorInsert]);
   const handleDeleteNote = useCallback(async (noteId: string) => {
+      if (!await confirmAction({
+        title: lRef.current('移至回收站？', 'Move note to Trash?'),
+        description: lRef.current('可在 30 天内从回收站恢复。', 'You can restore this note within 30 days.'),
+        danger: true,
+      })) return;
       setNotesSaving(true);
       setNotesError('');
 

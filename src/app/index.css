@@ -2,18 +2,6 @@
 @tailwind components;
 @tailwind utilities;
 
-@property --reader-left-preview {
-  syntax: '<length-percentage>';
-  inherits: false;
-  initial-value: 50%;
-}
-
-@property --reader-frozen-width {
-  syntax: '<length>';
-  inherits: false;
-  initial-value: 0px;
-}
-
 @property --floating-preview-x {
   syntax: '<length>';
   inherits: false;
@@ -133,6 +121,16 @@
   --pq-graph-text-muted: #64748b;
   --pq-graph-node-border: #ffffff;
   --pq-graph-selection: #0f172a;
+  --pq-tab-active-highlight: 0 1px 0 rgba(255, 255, 255, 0.64) inset;
+  /* 笔记内联高亮（<mark>）：浅/深主题语义色与高对比前景色，均 ≥4.5:1 WCAG AA。 */
+  --pq-mark-ink: #1c1917;
+  --pq-mark-text: #1c1917;
+  --pq-mark-yellow-bg: #fef3c7;
+  --pq-mark-green-bg: #d1fae5;
+  --pq-mark-blue-bg: #dbeafe;
+  --pq-mark-pink-bg: #fce7f3;
+  --pq-mark-purple-bg: #e9d5ff;
+  --pq-mark-gray-bg: #f3f4f6;
   font-family:
     ui-sans-serif,
     system-ui,
@@ -230,6 +228,15 @@
   --pq-graph-text-muted: #94a3b8;
   --pq-graph-node-border: #111827;
   --pq-graph-selection: #f8fafc;
+  --pq-tab-active-highlight: 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+  --pq-mark-ink: #1c1917;
+  --pq-mark-text: #f5f5f4;
+  --pq-mark-yellow-bg: #5c3d0e;
+  --pq-mark-green-bg: #14452f;
+  --pq-mark-blue-bg: #17375e;
+  --pq-mark-pink-bg: #5e1d3d;
+  --pq-mark-purple-bg: #402163;
+  --pq-mark-gray-bg: #3f3f46;
   background: var(--pq-bg-primary);
 }
 
@@ -470,8 +477,10 @@ select:focus-visible,
 
 .pq-nav-item {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
+  white-space: nowrap;
   border-radius: var(--pq-radius-sm);
   color: var(--pq-text-secondary);
   transition: background-color var(--pq-motion-fast), border-color var(--pq-motion-fast), color var(--pq-motion-fast), box-shadow var(--pq-motion-fast);
@@ -844,6 +853,60 @@ select:focus-visible,
   background: color-mix(in srgb, var(--pq-surface-1) 88%, transparent);
 }
 
+.pq-block-toolbar-host {
+  container-type: inline-size;
+  container-name: blocktoolbar;
+}
+
+.pq-block-toolbar-label-compact {
+  display: none;
+}
+
+@container blocktoolbar (max-width: 680px) {
+  .pq-block-toolbar-label-full {
+    display: none;
+  }
+
+  .pq-block-toolbar-label-compact {
+    display: inline;
+  }
+}
+
+.pq-qa-empty-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+@container (min-width: 440px) {
+  .pq-qa-empty-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.pq-translated-pane-header {
+  container-type: inline-size;
+  container-name: translatedheader;
+}
+
+.pq-translated-pane-title,
+.pq-translated-pane-filename {
+  display: none;
+}
+
+@container translatedheader (min-width: 440px) {
+  .pq-translated-pane-title {
+    display: inline;
+  }
+}
+
+@container translatedheader (min-width: 560px) {
+  .pq-translated-pane-filename {
+    display: inline;
+  }
+}
+
 .pq-chip {
   display: inline-flex;
   align-items: center;
@@ -956,6 +1019,40 @@ select:focus-visible,
 .paperquay-pdf-linked .pdfViewer .annotationEditorLayer,
 .paperquay-pdf-linked .paperquay-page-overlay {
   border-radius: var(--pq-radius-md);
+}
+
+/* FEAT-04a: PDF reading appearance filters apply strictly to .canvasWrapper so highlights and overlays stay uninverted. */
+.paperquay-pdf-linked[data-pdf-appearance='dim'] .pdfViewer .page .canvasWrapper {
+  filter: brightness(0.86) contrast(0.95);
+}
+
+.paperquay-pdf-linked[data-pdf-appearance='sepia'] .pdfViewer .page .canvasWrapper {
+  filter: sepia(0.32) brightness(0.95) contrast(0.96);
+}
+
+.paperquay-pdf-linked[data-pdf-appearance='dark-invert'] .pdfViewer .page .canvasWrapper {
+  filter: invert(0.9) hue-rotate(180deg) brightness(0.96) contrast(0.94);
+}
+
+/* FEAT-04b: In-PDF find highlights on .textLayer use design tokens for both light and dark themes. */
+.paperquay-pdf-linked .pdfViewer .textLayer .highlight {
+  --highlight-bg-color: color-mix(in srgb, var(--pq-warning) 34%, transparent);
+  --highlight-selected-bg-color: color-mix(in srgb, var(--pq-accent) 42%, transparent);
+  border-radius: 3px;
+}
+
+.paperquay-pdf-linked .pdfViewer .textLayer .highlight.selected {
+  box-shadow: 0 0 0 1px var(--pq-accent);
+}
+
+/* FEAT-04c: Free-region area capture mode cursor and selection guard. */
+.paperquay-pdf-linked[data-pdf-area-crop='true'] .pdfViewer .page {
+  cursor: crosshair;
+  user-select: none;
+}
+
+.paperquay-pdf-linked[data-pdf-area-crop='true'] .pdfViewer .textLayer {
+  pointer-events: none;
 }
 
 .paperquay-pdf-annotation .pdf-annotation-scroll,
@@ -1342,9 +1439,60 @@ select:focus-visible,
   padding: 0;
 }
 
+.ProseMirror mark,
 .pq-tiptap-editor .ProseMirror mark {
   border-radius: 4px;
   padding: 0.05rem 0.18rem;
+  background-color: var(--pq-mark-yellow-bg);
+  color: var(--pq-mark-ink) !important;
+}
+
+.ProseMirror mark:not([style*='background-color']):not([data-color]),
+.pq-tiptap-editor .ProseMirror mark:not([style*='background-color']):not([data-color]) {
+  background-color: var(--pq-mark-yellow-bg);
+  color: var(--pq-mark-text) !important;
+}
+
+.ProseMirror mark[data-color='#fef3c7' i],
+.ProseMirror mark[style*='#fef3c7' i],
+.ProseMirror mark[style*='rgb(254, 243, 199)'] {
+  background-color: var(--pq-mark-yellow-bg) !important;
+  color: var(--pq-mark-text) !important;
+}
+
+.ProseMirror mark[data-color='#d1fae5' i],
+.ProseMirror mark[style*='#d1fae5' i],
+.ProseMirror mark[style*='rgb(209, 250, 229)'] {
+  background-color: var(--pq-mark-green-bg) !important;
+  color: var(--pq-mark-text) !important;
+}
+
+.ProseMirror mark[data-color='#dbeafe' i],
+.ProseMirror mark[style*='#dbeafe' i],
+.ProseMirror mark[style*='rgb(219, 234, 254)'] {
+  background-color: var(--pq-mark-blue-bg) !important;
+  color: var(--pq-mark-text) !important;
+}
+
+.ProseMirror mark[data-color='#fce7f3' i],
+.ProseMirror mark[style*='#fce7f3' i],
+.ProseMirror mark[style*='rgb(252, 231, 243)'] {
+  background-color: var(--pq-mark-pink-bg) !important;
+  color: var(--pq-mark-text) !important;
+}
+
+.ProseMirror mark[data-color='#e9d5ff' i],
+.ProseMirror mark[style*='#e9d5ff' i],
+.ProseMirror mark[style*='rgb(233, 213, 255)'] {
+  background-color: var(--pq-mark-purple-bg) !important;
+  color: var(--pq-mark-text) !important;
+}
+
+.ProseMirror mark[data-color='#f3f4f6' i],
+.ProseMirror mark[style*='#f3f4f6' i],
+.ProseMirror mark[style*='rgb(243, 244, 246)'] {
+  background-color: var(--pq-mark-gray-bg) !important;
+  color: var(--pq-mark-text) !important;
 }
 
 .pq-tiptap-editor .ProseMirror a {
@@ -1544,6 +1692,11 @@ select:focus-visible,
   outline: none;
 }
 
+.pq-note-component-title-input:focus-visible {
+  outline: 2px solid var(--pq-accent);
+  outline-offset: 2px;
+}
+
 .pq-note-component-content {
   padding: 0.75rem 0.85rem;
 }
@@ -1695,6 +1848,12 @@ select:focus-visible,
   padding: 0.58rem 0.65rem;
 }
 
+@media (max-width: 980px) {
+  .pq-note-editor-header {
+    padding-inline: 0.75rem;
+  }
+}
+
 .pq-tiptap-token {
   display: inline-flex;
   align-items: center;
@@ -1801,7 +1960,7 @@ select:focus-visible,
 
 .pq-tiptap-suggestion-menu {
   position: fixed;
-  z-index: 10000;
+  z-index: 90;
   overflow: hidden;
   border: 1px solid var(--pq-border);
   border-radius: var(--pq-radius-md);
@@ -1851,15 +2010,22 @@ select:focus-visible,
   font-size: 12px;
 }
 
-@media (max-width: 980px) {
-  .pq-notes-workspace {
-    grid-template-columns: 236px minmax(320px, 1fr) !important;
-  }
+.pq-note-excerpt-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--pq-border-subtle);
+}
 
-  .pq-notes-workspace > aside:last-child {
-    display: none;
-  }
+.pq-notes-workspace[data-narrow="true"] > aside:last-child {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: min(320px, 100%);
+  z-index: 30;
+  box-shadow: var(--pq-shadow-float);
+}
 
+@media (max-width: 1120px) {
   .pq-tiptap-editor .ProseMirror {
     padding: 22px 20px 34px 58px;
   }
@@ -1920,6 +2086,10 @@ select:focus-visible,
 
 /* 分隔条拖拽状态由布局根与 Pointer Capture 驱动；body 类保持兼容，不写入继承样式。 */
 
+[data-reader-layout] {
+  position: relative;
+}
+
 [data-reader-layout] .reader-left-pane {
   width: 100%;
 }
@@ -1941,17 +2111,28 @@ select:focus-visible,
   will-change: transform;
 }
 
-[data-reader-layout][data-reader-layout-mode="dual"][data-pane-resizing="reading"] .reader-left-pane {
-  width: calc(var(--reader-left-preview, var(--reader-left-ratio, 50%)) - 4px);
+[data-reader-split-guide] {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
+  z-index: 40;
+  pointer-events: none;
+  will-change: transform;
+  background: var(--pq-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--pq-accent) 22%, transparent);
+}
+
+[data-reader-layout][data-pane-resizing="reading"] > [role="separator"] {
+  opacity: 0.35;
   transition: none !important;
 }
 
-[data-reader-layout][data-pane-resizing="reading"] .reader-left-pane > *,
-[data-reader-layout][data-pane-resizing="reading"] .reader-right-pane > * {
-  flex: 0 0 var(--reader-frozen-width) !important;
-  width: var(--reader-frozen-width) !important;
-  min-width: var(--reader-frozen-width) !important;
-  max-width: none !important;
+[data-reader-layout][data-pane-resizing="reading"] .reader-left-pane,
+[data-reader-layout][data-pane-resizing="reading"] .reader-right-pane {
+  pointer-events: none;
+  user-select: none;
 }
 
 [data-pane-resize-root="library"][data-pane-resizing="library"] {

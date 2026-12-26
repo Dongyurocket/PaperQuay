@@ -6,6 +6,7 @@ import type {
   MineruModelVersion,
   OpenAICompatibleApiMode,
   PaperSummary,
+  PdfReadingAppearance,
   PositionedMineruBlock,
   QaModelPreset,
   QaQuickPromptTemplate,
@@ -154,12 +155,12 @@ export function buildRagSourceOptions(locale: UiLanguage): Array<{
 }> {
   return [
     {
-      value: 'off',
-      label: pickLocaleText(locale, '关闭', 'Off'),
+      value: 'mineru-preferred',
+      label: pickLocaleText(locale, '智能优先（推荐）', 'Smart Single Source (Recommended)'),
       description: pickLocaleText(
         locale,
-        '关闭本地检索增强，继续沿用现有整篇上下文回退逻辑。',
-        'Disable local retrieval augmentation and keep the existing full-context fallback behavior.',
+        '默认推荐：已解析论文仅索引 MinerU Markdown 并在就绪后回收被替代的 PDF 文本索引，未解析论文自动回落 PDF 文本。',
+        'Recommended default: indexes MinerU Markdown for parsed papers and reclaims superseded PDF text, falling back to PDF text for unparsed papers.',
       ),
     },
     {
@@ -182,11 +183,20 @@ export function buildRagSourceOptions(locale: UiLanguage): Array<{
     },
     {
       value: 'hybrid',
-      label: pickLocaleText(locale, '混合模式', 'Hybrid'),
+      label: pickLocaleText(locale, '混合双源（高级可选）', 'Hybrid Dual-Source (Advanced Opt-in)'),
       description: pickLocaleText(
         locale,
-        '优先使用 MinerU Markdown，并在可用时同时补充 PDF 全文切块。',
-        'Prefer MinerU Markdown and supplement it with PDF text chunks when both are available.',
+        '高级选项：同时保留 MinerU Markdown 与 PDF 文本两份索引，会占用约双倍存储空间与 Embedding 额度。',
+        'Advanced opt-in: keeps both MinerU Markdown and PDF text indexes simultaneously, using roughly double storage and embedding cost.',
+      ),
+    },
+    {
+      value: 'off',
+      label: pickLocaleText(locale, '关闭', 'Off'),
+      description: pickLocaleText(
+        locale,
+        '关闭本地检索增强，继续沿用现有整篇上下文回退逻辑。',
+        'Disable local retrieval augmentation and keep the existing full-context fallback behavior.',
       ),
     },
   ];
@@ -285,7 +295,8 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   qaQueryRewriteEnabled: true,
   qaRetrievalMode: 'single',
   qaMaxRounds: 4,
-  ragSourceMode: 'hybrid',
+  ragSourceMode: 'mineru-preferred',
+  ragVectorQuantization: 'float32',
   ragAutoIndexAfterParse: true,
   ragAutoRetryFailed: false,
   ragAutoRetryMaxAttempts: 2,
@@ -300,6 +311,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   smoothScroll: true,
   compactReading: false,
   readerFontFamily: 'sans',
+  pdfReadingAppearance: 'original',
   showBlockMeta: true,
   hidePageDecorationsInBlockView: false,
   softPageShadow: true,
@@ -343,6 +355,9 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   qaQuickTemplates: DEFAULT_QA_QUICK_TEMPLATES.map((item) => ({ ...item })),
   qaCustomResearchSkills: [],
   qaActivePresetId: 'default',
+  aiRepairPresetId: '',
+  aiRepairConcurrency: 3,
+  aiRepairLowReasoning: false,
   noteCitationStyle: 'gbt7714',
   notesVaultAutoSyncEnabled: false,
   notesVaultAutoSyncIntervalMinutes: 30,
@@ -364,6 +379,7 @@ export const DEFAULT_SECRETS: ReaderSecrets = {
   retainPdfPaddleToken: '',
   retainPdfMineruToken: '',
   retainPdfTranslationApiKey: '',
+  openAlexApiKey: '',
   mineruApiToken: '',
   translationApiKey: '',
   summaryApiKey: '',
@@ -922,11 +938,18 @@ function clampEmbeddingBatchSize(value: number): number {
 
 function normalizeRagSourceMode(value: unknown): RagSourceMode {
   return value === 'off' ||
+    value === 'mineru-preferred' ||
     value === 'mineru-markdown' ||
     value === 'pdf-text' ||
     value === 'hybrid'
     ? value
     : DEFAULT_SETTINGS.ragSourceMode;
+}
+
+export function normalizePdfReadingAppearance(value: unknown): PdfReadingAppearance {
+  return value === 'dim' || value === 'sepia' || value === 'dark-invert'
+    ? value
+    : 'original';
 }
 
 /**
@@ -976,6 +999,7 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       ? Math.min(6, Math.max(2, Math.trunc(merged.qaMaxRounds)))
       : DEFAULT_SETTINGS.qaMaxRounds,
     ragSourceMode: normalizeRagSourceMode(merged.ragSourceMode),
+    ragVectorQuantization: merged.ragVectorQuantization === 'int8' ? 'int8' : 'float32',
     ragAutoIndexAfterParse: merged.ragAutoIndexAfterParse !== false,
     ragAutoRetryFailed: merged.ragAutoRetryFailed === true,
     ragAutoRetryMaxAttempts: clampRagAutoRetryMaxAttempts(merged.ragAutoRetryMaxAttempts),
@@ -987,6 +1011,7 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
     highlightSelectionTranslation: merged.highlightSelectionTranslation !== false,
     enablePdfParagraphTranslationPopover: merged.enablePdfParagraphTranslationPopover !== false,
     readerFontFamily: merged.readerFontFamily === 'serif' ? 'serif' : 'sans',
+    pdfReadingAppearance: normalizePdfReadingAppearance(merged.pdfReadingAppearance),
     mineruApiBaseUrl: merged.mineruApiBaseUrl?.trim() ?? '',
     mineruModelVersion: merged.mineruModelVersion === 'pipeline' ? 'pipeline' : 'vlm',
     mineruLanguage:
@@ -1032,6 +1057,12 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       merged.qaCustomResearchSkills,
       normalizeQaQuickTemplates(merged.qaQuickTemplates),
     ).skills as ReaderSettings['qaCustomResearchSkills'],
+    aiRepairPresetId: typeof merged.aiRepairPresetId === 'string' ? merged.aiRepairPresetId.trim() : '',
+    aiRepairConcurrency: Math.min(
+      4,
+      Math.max(1, Math.trunc(Number(merged.aiRepairConcurrency)) || DEFAULT_SETTINGS.aiRepairConcurrency),
+    ),
+    aiRepairLowReasoning: merged.aiRepairLowReasoning === true,
     noteCitationStyle:
       merged.noteCitationStyle === 'apa7' || merged.noteCitationStyle === 'ieee'
         ? merged.noteCitationStyle
@@ -1072,6 +1103,7 @@ export function loadSecrets(): ReaderSecrets {
     const nextSecrets = {
       ...DEFAULT_SECRETS,
       ...parsed,
+      openAlexApiKey: typeof parsed.openAlexApiKey === 'string' ? parsed.openAlexApiKey.trim() : '',
       embeddingApiKey: parsed.embeddingApiKey?.trim() ?? '',
       qaModelPresets: normalizeQaModelPresets(parsed.qaModelPresets),
     } as ReaderSecrets;
@@ -1099,6 +1131,7 @@ export function mergeReaderConfigWithDefaults(
     ...DEFAULT_SECRETS,
     ...fallbackSecrets,
     ...(value?.secrets ?? {}),
+    openAlexApiKey: value?.secrets?.openAlexApiKey ?? fallbackSecrets.openAlexApiKey ?? '',
     embeddingApiKey: value?.secrets?.embeddingApiKey ?? fallbackSecrets.embeddingApiKey ?? '',
     qaModelPresets: normalizeQaModelPresets(
       value?.secrets?.qaModelPresets ?? fallbackSecrets.qaModelPresets,

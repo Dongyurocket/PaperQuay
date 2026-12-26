@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useState, type MouseEvent } from 'react';
+import { excerptDisplayText } from './notesTiptap';
+import { getNote } from '../../services/notes';
+import { useTabsStore } from '../../stores/useTabsStore';
+import { toast } from '../../ui/toast';
+import { confirmAnchorRemoval } from './editor/anchorDeletionGuard';
+import { resolveNoteAnchorLocation } from './noteAnchorLocation';
+import { PAGE_KIND_FILTERS } from './PageKindSelect';
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   Copy,
   FilePlus2,
@@ -29,7 +36,7 @@ import {
 import { NotesList } from './NotesList';
 import { buildQuoteMarkdown, noteMatchesFilter } from './noteUtils';
 import { noteAnchorDisplayText, noteDisplayTitle } from './notesDisplay';
-import { noteErrorMessage, noteSearchWarningText } from './notesText';
+import { noteErrorMessage, noteRecallLabel, noteSearchWarningText } from './notesText';
 
 type NotesFilterKey = 'all' | 'highlight' | 'ai-chat' | 'standalone' | NotePageKind;
 type DrawerTab = 'anchors' | 'notes';
@@ -71,12 +78,6 @@ const FILTERS: Array<{ key: NotesFilterKey; zh: string; en: string }> = [
   { key: 'ai-chat', zh: 'AI', en: 'AI' },
   { key: 'standalone', zh: '笔记', en: 'Notes' },
 ];
-const PAGE_KIND_FILTERS: Array<{ key: NotePageKind; zh: string; en: string }> = [
-  { key: 'paper-card', zh: '论文卡', en: 'Paper card' }, { key: 'concept', zh: '概念', en: 'Concept' },
-  { key: 'synthesis', zh: '综述', en: 'Review' }, { key: 'qa', zh: '问答', en: 'Q&A' },
-  { key: 'excerpt', zh: '摘录', en: 'Excerpt' }, { key: 'index', zh: '索引', en: 'Index' },
-  { key: 'log', zh: '日志', en: 'Log' }, { key: 'overview', zh: '总览', en: 'Overview' },
-];
 
 function anchorPageLabel(anchor: NoteAnchor, l: Localizer) {
   if (anchor.pdfLocation?.pageNumber) return `P${anchor.pdfLocation.pageNumber}`;
@@ -111,11 +112,8 @@ function notePlainText(note: Note) {
 }
 
 function anchorHasLocation(anchor: NoteAnchor) {
-  return Boolean(
-    anchor.blockId ||
-      typeof anchor.pageIndex === 'number' ||
-      (anchor.pdfLocation?.bbox && anchor.pdfLocation.pageNumber),
-  );
+  const location = resolveNoteAnchorLocation(anchor);
+  return Boolean(location.blockId) || location.pageIndex !== null;
 }
 
 export function NotesSidebar({
@@ -143,6 +141,8 @@ export function NotesSidebar({
 }: NotesSidebarProps) {
   const l = useLocaleText();
   const [filter, setFilter] = useState<NotesFilterKey>('all');
+  const removeLocation = useRef<((id: string) => void) | null>(null);
+  const [selectedTag, setSelectedTag] = useState('');
   const [search, setSearch] = useState('');
   const [folderId, setFolderId] = useState('');
   const [folders, setFolders] = useState<NoteFolder[]>([]);
@@ -159,14 +159,16 @@ export function NotesSidebar({
   const canAddSelection = Boolean(selectedExcerpt?.text.trim());
 
   const scopedNotes = useMemo(() => notes.filter((note) => noteMatchesFilter(note, filter)
-    && (!folderId || (folderId === '__uncategorized__' ? !note.folderId : note.folderId === folderId))), [filter, folderId, notes]);
+    && (!selectedTag || note.tags.includes(selectedTag))
+    && (!folderId || (folderId === '__uncategorized__' ? !note.folderId : note.folderId === folderId))), [filter, folderId, notes, selectedTag]);
   const scopeIds = JSON.stringify(scopedNotes.map((note) => note.id).sort());
   const query = search.trim();
   const searchKey = JSON.stringify([query, scopeIds, scopedNotes.map((note) => [note.id, note.updatedAt])]);
   const currentSearch = searchResult?.key === searchKey ? searchResult : null;
   const channelsById = useMemo(() => Object.fromEntries((currentSearch?.result?.notes ?? [])
-    .map((note) => [note.id, note.channels])), [currentSearch]);
-  const filteredNotes = query ? scopedNotes.filter((note) => channelsById[note.id]) : scopedNotes;
+    .map((note) => [note.id, [noteRecallLabel(note.channels, l)]])), [currentSearch, l]);
+  const scopedById = new Map(scopedNotes.map((note) => [note.id, note]));
+  const filteredNotes = query ? (currentSearch?.result?.notes ?? []).flatMap(({ id }) => scopedById.get(id) ?? []) : scopedNotes;
   // 后端 warning 是中文原文，只拼接映射后的固定双语提示。
   const searchWarningText = noteSearchWarningText(currentSearch?.result?.warning, l);
 
@@ -247,10 +249,9 @@ export function NotesSidebar({
           label: l('从定位列表移除', 'Remove from locations'),
           tone: 'danger',
           icon: <Trash2 className="h-4 w-4" strokeWidth={1.8} />,
-          onSelect: () => {
-            onUpdateNote(note.id, {
-              anchors: note.anchors.filter((item) => item.id !== anchor.id),
-            });
+          onSelect: async () => {
+            const remove = removeLocation.current;
+            if (remove && await confirmAnchorRemoval() && remove === removeLocation.current) remove(anchor.id);
           },
         },
       ];
@@ -325,7 +326,6 @@ export function NotesSidebar({
     onDeleteNote,
     onJumpToNoteAnchor,
     onSelectNote,
-    onUpdateNote,
   ]);
 
   return (
@@ -441,7 +441,7 @@ export function NotesSidebar({
                       >
                         <span className="block border-l-2 border-[var(--pq-border-strong)] pl-2 text-xs leading-5 text-[var(--pq-text-secondary)]">
                           <span className="line-clamp-3 break-words">
-                            “{excerptPreview(anchor.excerpt) || l('无摘录文本', 'No excerpt text')}”
+                            “{excerptPreview(excerptDisplayText(anchor.excerpt)) || l('无摘录文本', 'No excerpt text')}”
                           </span>
                         </span>
                         <span className="mt-1.5 flex min-w-0 items-center gap-1.5 pl-2">
@@ -526,6 +526,8 @@ export function NotesSidebar({
               )}
               </div> : null}
               <div className="mt-1 flex shrink-0 items-center gap-1 overflow-x-auto">
+                {selectedTag && <button className="pq-chip" type="button" onClick={() => setSelectedTag('')}
+                  aria-label={l(`清除标签 #${selectedTag}`, `Clear tag #${selectedTag}`)}>#{selectedTag} ×</button>}
                 {PAGE_KIND_FILTERS.map((item) => (
                   <button key={item.key} type="button" onClick={() => setFilter(item.key)}
                     className={cn('shrink-0 rounded-md px-2 py-1 text-[11px] font-medium transition',
@@ -578,8 +580,24 @@ export function NotesSidebar({
           externalUpdateNote={externalUpdateNote}
           onExternalUpdateApply={onExternalUpdateApply}
           onJumpToNoteAnchor={onJumpToNoteAnchor}
-          onPageKindChange={(nextPageKind) => {
-            if (activeNote) void onUpdateNote(activeNote.id, { pageKind: nextPageKind });
+          removeLocationRef={removeLocation}
+          onOpenNote={async (id) => {
+            const target = notes.find((item) => item.id === id);
+            if (target) return onSelectNote(target);
+            try {
+              const linked = await getNote(id);
+              if (linked) useTabsStore.getState().openNoteTab(id, noteDisplayTitle(linked.title, l));
+            } catch (error) {
+              toast.error(noteErrorMessage(error, l));
+            }
+          }}
+          onTagClick={(tag) => {
+            setFilter('all');
+            setFolderId('');
+            setSearch('');
+            setSelectedTag(tag);
+            setDrawerTab('notes');
+            setDrawerOpen(true);
           }}
           onPaperClick={onPaperClick}
           compact

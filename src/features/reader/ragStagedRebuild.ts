@@ -9,7 +9,7 @@ import {
   ragStageReusedChunks,
   type RagEmbeddingOptions,
 } from '../../services/rag';
-import type { RagChunkInput, RagSourceMode } from '../../types/reader';
+import type { RagChunkInput, RagDocumentSourceType } from '../../types/reader';
 import { emitRagIndexStatusUpdated } from '../../services/ragIndexStatus';
 
 /**
@@ -18,7 +18,7 @@ import { emitRagIndexStatusUpdated } from '../../services/ragIndexStatus';
  * 中途失败也不会丢掉整篇文献的索引；文本未变化的分块直接复用旧向量。
  */
 
-export type StagedRebuildSourceType = Exclude<RagSourceMode, 'off' | 'hybrid' | 'note'>;
+export type StagedRebuildSourceType = RagDocumentSourceType;
 
 export interface StagedRebuildInput {
   documentKey: string;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -103,5 +104,50 @@ test('sync recursively copies references and detects a one-character reference c
     assert.deepEqual(compareSkills({ sourceDir: source, targetDir: target, version: 'test' }).changed, ['paperquay-fixture']);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('skills check leaves missing and outdated metadata alone and rejects installed content drift', () => {
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'pq-skill-check-'));
+  try {
+    for (const name of fs.readdirSync(root).filter((entry) => entry.startsWith('paperquay-'))) {
+      copySkill(name, { sourceDir: root, targetDir: target, dryRun: false, version: '0.0.1' });
+    }
+    const dir = path.join(target, 'paperquay-knowledge-search');
+    const meta = path.join(dir, 'paperquay-skill.json');
+    fs.rmSync(meta);
+    const check = () => spawnSync(process.execPath, ['scripts/sync-skills.cjs', '--check', '--target', target], {
+      encoding: 'utf8',
+    });
+    const result = check();
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Missing metadata/);
+    assert.match(result.stdout, /Version only/);
+    assert.equal(fs.existsSync(meta), false);
+    fs.appendFileSync(path.join(dir, 'SKILL.md'), 'x');
+    const drift = check();
+    assert.equal(drift.status, 1);
+    assert.match(drift.stderr, /stale content: paperquay-knowledge-search/);
+  } finally {
+    fs.rmSync(target, { recursive: true, force: true });
+  }
+});
+
+test('direct sync-skills CLI with --target syncs by default unless --check is passed', () => {
+  const target = fs.mkdtempSync(path.join(os.tmpdir(), 'pq-skill-cli-sync-'));
+  try {
+    const sync = spawnSync(process.execPath, ['scripts/sync-skills.cjs', '--target', target], {
+      encoding: 'utf8',
+    });
+    assert.equal(sync.status, 0, sync.stderr);
+    assert.match(sync.stdout, /Synced \d+ PaperQuay skills/);
+    const metaPath = path.join(target, 'paperquay-knowledge-search', 'paperquay-skill.json');
+    assert.equal(fs.existsSync(metaPath), true);
+    const check = spawnSync(process.execPath, ['scripts/sync-skills.cjs', '--check', '--target', target], {
+      encoding: 'utf8',
+    });
+    assert.equal(check.status, 0, check.stderr);
+  } finally {
+    fs.rmSync(target, { recursive: true, force: true });
   }
 });

@@ -22,6 +22,9 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'search_papers',
     'get_paper_details',
     'get_paper_graph_neighbors',
+    'get_library_graph_summary',
+    'list_graph_relations',
+    'list_author_aliases',
     'get_paper_brief',
     'get_papers_brief',
     'get_paper_outline',
@@ -91,6 +94,8 @@ const SKILL_TOOLS: Record<string, string[]> = {
     'remove_translated_pdf',
     'preview_pdf_filename_normalization',
     'normalize_pdf_filenames',
+    'list_author_aliases',
+    'manage_author_alias',
   ],
   'paperquay-notes': [
     'search_notes',
@@ -187,6 +192,14 @@ test('sync-skills detects stale target metadata version and missing metadata', (
     assert.equal(stale.missing.length, 0);
     assert.equal(stale.changed.length, 0);
     assert.deepEqual(stale.staleMeta, Object.keys(SKILL_TOOLS).sort());
+
+    const skillName = 'paperquay-knowledge-search';
+    const meta = path.join(tmpRoot, skillName, 'paperquay-skill.json');
+    rmSync(meta);
+    const missing = compareSkills({ sourceDir, targetDir: tmpRoot, version: '0.5.1' });
+    assert.deepEqual(missing.missingMeta, [skillName]);
+    assert.deepEqual(missing.staleMeta, stale.staleMeta.filter((name: string) => name !== skillName));
+    assert.deepEqual(missing.changed, []);
 
     for (const skillName of Object.keys(SKILL_TOOLS)) {
       copySkill(skillName, { sourceDir, targetDir: tmpRoot, dryRun: false, version: '0.5.1' });

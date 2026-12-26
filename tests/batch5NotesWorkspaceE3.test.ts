@@ -146,10 +146,10 @@ async function bundleModule<T = Record<string, unknown>>(
 
 const LUCIDE_STUBS = [
   'Bold', 'BookMarked', 'Check', 'ChevronDown', 'ChevronRight', 'Code2', 'Copy', 'FileText',
-  'Folder', 'FolderOpen', 'FolderPlus', 'FolderSync', 'Heading1', 'Heading2', 'Highlighter',
+  'Folder', 'FolderOpen', 'FolderPlus', 'FolderSync', 'Heading1', 'Heading2', 'Highlighter', 'History',
   'ImageIcon', 'Italic', 'Link2', 'List', 'ListChecks', 'ListOrdered', 'Network', 'NotebookText',
   'PanelRightClose', 'PanelRightOpen', 'Pencil', 'Pilcrow', 'Pin', 'Plus', 'Quote', 'Redo2',
-  'RefreshCw', 'Search', 'Sigma', 'Star', 'Strikethrough', 'Table2', 'Trash2', 'Undo2', 'X',
+  'RefreshCw', 'Search', 'Sigma', 'SquareSigma', 'Star', 'Strikethrough', 'Table2', 'Trash2', 'Undo2', 'X',
   'AlertTriangle', 'CheckCircle2', 'Info', 'Loader2',
 ].map((icon) => `export const ${icon} = () => null;`).join('\n');
 
@@ -249,6 +249,7 @@ test('E3 + E8: NoteEditorToolbar forwards note.anchors to extractNoteReferences,
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
+  Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true, writable: true });
 
   const renderToolbar = async () => {
     await act(async () => {
@@ -379,6 +380,7 @@ test('E3: useNotesStore preserves notes on loadNotes failure, sorts pinned above
       export const updateNote = (...args) => globalThis.__b5UpdateNote(...args);
       export const deleteNote = (...args) => globalThis.__b5DeleteNote(...args);
       export const listNoteTags = () => (globalThis.__b5ListNoteTags ? globalThis.__b5ListNoteTags() : Promise.resolve([]));
+      export const searchNotes = async () => ({ notes: [], total: 0, retrievalMode: 'keyword' });
     `,
   });
 
@@ -578,6 +580,7 @@ test('E3: NoteEditor preserves liveDirty when body edits happen during in-flight
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
+  Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true, writable: true });
 
   let resolveSave: ((note: Note) => void) | null = null;
   const savedPatches: Array<Record<string, unknown>> = [];
@@ -714,6 +717,9 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
     `,
     '../../services/notes': `
       export const cancelNotesVaultAutoSync = async () => {};
+      export const exportNotes = async () => ({ files: [] });
+      export const listUnlinkedMentions = async () => [];
+      export const linkMention = async () => { throw new Error('Unexpected mention edit'); };
       export const createNoteFolder = async (req) => ({ id: 'folder-created', name: req.name, parentId: req.parentId ?? null });
       export const deleteNoteFolder = async () => ({ deletedFolderIds: [] });
       export const listNoteFolders = async () => globalThis.__b5Folders ?? [];
@@ -724,6 +730,13 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
       export const rebuildNotesIndex = async () => ({ queued: 0 });
       export const getNote = async () => null;
       export const getNotesIndexStatus = async () => ({ pending: 0, running: false, completed: 0, failed: 0, lastError: null });
+      export const searchNotes = async () => ({ notes: [], total: 0, retrievalMode: 'keyword' });
+      export const listNoteTrash = async () => [];
+      export const restoreNote = async (id) => ({ id, title: '', updatedAt: 0 });
+      export const purgeNote = async () => ({ purged: true });
+      export const emptyNoteTrash = async () => ({ purgedCount: 0 });
+      export const listNoteRevisions = async () => [];
+      export const restoreNoteRevision = async (noteId) => ({ id: noteId, title: '', updatedAt: 0 });
     `,
     '../../stores/useNotesStore': `
       const getState = () => globalThis.__b5NotesState;
@@ -799,6 +812,7 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
+  Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true, writable: true });
 
   const renderWorkspace = async (stateOverrides: Record<string, unknown> = {}, workspaceActive = true) => {
     testGlobals.__b5NotesState = makeState(stateOverrides);
@@ -961,6 +975,7 @@ test('E8: NotesGraphView SVG nodes are keyboard-focusable with role="button", ar
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
+  Object.defineProperty(window, 'innerWidth', { value: 1440, configurable: true, writable: true });
 
   try {
     await act(async () => {

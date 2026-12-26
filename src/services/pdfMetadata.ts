@@ -33,6 +33,7 @@ export interface PdfMetadataPreviewPayload {
   numPages: number;
   info: PdfMetadataPreviewInfo;
   firstPageText: string;
+  detectedDoi?: string | null;
   lines: TextLine[];
 }
 
@@ -120,6 +121,7 @@ function cleanTitleCandidate(value: string, path: string): string | null {
     /^(doi|摘要|abstract|关键词|key words?)[:：]?$/i.test(normalized) ||
     /^(references|acknowledg(?:e)?ments|introduction|conclusion)$/i.test(normalized) ||
     /^(vol\.?|volume|issue|issn|isbn)\b/i.test(normalized) ||
+    /^doi\s*[:：]/i.test(normalized) ||
     /^https?:\/\//i.test(normalized) ||
     isArticleTypeLine(normalized) ||
     isPublisherOrHeaderLine(normalized) ||
@@ -531,17 +533,6 @@ function pickPdfTitleFromLines(lines: TextLine[], path: string): string | null {
   return candidates[0].title;
 }
 
-function pickDoiFromLines(lines: TextLine[]): string | null {
-  for (const line of lines.slice(0, 32)) {
-    const doi = extractDoiCandidate(line.text);
-    if (doi) {
-      return doi;
-    }
-  }
-
-  return null;
-}
-
 export async function extractLocalPdfMetadataPreview(
   path: string,
 ): Promise<LocalPdfMetadataPreview> {
@@ -566,7 +557,9 @@ export async function extractLocalPdfMetadataPreview(
     extractDoiCandidate(rawTitle) ??
     extractDoiCandidate(rawSubject) ??
     extractDoiCandidate(rawKeywords) ??
-    pickDoiFromLines(lines);
+    extractDoiCandidate(preview?.detectedDoi ?? '') ??
+    extractDoiCandidate(firstPageText) ??
+    extractDoiCandidate(lines.map((line) => line.text).join(' '));
   const authors = cleanAuthorsCandidate(rawAuthor);
   const publication =
     rawSubject && !/^(摘要|abstract|keywords?)$/i.test(rawSubject) ? rawSubject : null;

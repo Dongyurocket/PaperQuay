@@ -5,7 +5,10 @@ const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const { isWithinRoot } = require('../shared/pathUtils.cjs');
 const { readTextLimited } = require('./httpIO.cjs');
-const { addTranslatedPdfAttachment } = require('./translatedPdfAttachments.cjs');
+const {
+  addTranslatedPdfAttachment,
+  inferTranslatedPdfVariant,
+} = require('./translatedPdfAttachments.cjs');
 const { cleanString } = require('./utils.cjs');
 const { isPlainObject } = require('../../src/shared/appSettingsContract.cjs');
 
@@ -1051,15 +1054,16 @@ function publicJobRecord(record) {
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     attachmentId: record.attachmentId,
+    sideBySideAttachmentId: cleanString(record.sideBySideAttachmentId),
     pageCountMismatch: record.pageCountMismatch,
     ...failureDiagnostics(record),
   };
 }
 
-const { getElectronModule } = require('../shared/electronRuntime.cjs');
+const electronRuntime = require('../shared/electronRuntime.cjs');
 
 function broadcastRetainPdfEvent(payload) {
-  const electron = getElectronModule();
+  const electron = electronRuntime.getElectronModule();
   if (!electron?.BrowserWindow) {
     return;
   }
@@ -1388,11 +1392,20 @@ function createRetainPdfIntegration(context) {
     touch(record);
 
     const settings = store.loadSettings();
+    const existingPrimary = cleanString(record.attachmentId)
+      ? (paper.attachments || []).find((item) => (
+        item.id === record.attachmentId
+        && item.kind === 'translated-pdf'
+        && inferTranslatedPdfVariant(item) !== 'sbs'
+      ))
+      : null;
     const result = await addTranslatedPdfAttachment({
       paper,
       sourcePath: record.downloadedPath,
       kind: 'translated-pdf',
       language: 'zh-CN',
+      variant: 'standard',
+      ...(existingPrimary ? { replaceAttachmentId: existingPrimary.id } : {}),
       settings,
       appPaths,
       persist: async () => {
@@ -1405,11 +1418,13 @@ function createRetainPdfIntegration(context) {
     record.stage = 'finished';
     record.stageDetail = '译版 PDF 已附加';
     record.attachmentId = result.attachment?.id ?? '';
+    record.attachAttempts = 0;
     record.pageCountMismatch = result.pageCountMismatch ?? null;
     record.updatedAt = Date.now();
     const updatedPaper = store.getPaper(record.paperId) ?? paper;
     broadcastRetainPdfEvent({
       phase: 'attached',
+      variant: 'standard',
       job: publicJobRecord(record),
       paper: updatedPaper,
       pageCountMismatch: record.pageCountMismatch,
@@ -1446,18 +1461,36 @@ function createRetainPdfIntegration(context) {
     try {
       const paper = store.getPaper(record.paperId);
       if (!paper) throw new Error('文献不存在或已被删除，无法附加双栏对照 PDF');
+      const existingSbs = cleanString(record.sideBySideAttachmentId)
+        ? (paper.attachments || []).find((item) => (
+          item.id === record.sideBySideAttachmentId && item.kind === 'translated-pdf'
+        ))
+        : null;
       const result = await addTranslatedPdfAttachment({
         paper,
         sourcePath: destinationPath,
         kind: 'translated-pdf',
         language: 'zh-CN',
         variant: 'sbs',
+        ...(existingSbs ? { replaceAttachmentId: existingSbs.id } : {}),
         settings: store.loadSettings(),
         appPaths,
         persist: async () => store.savePaper(paper),
         listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
       });
-      return { ...publicJobRecord(record), sideBySideAttachmentId: result.attachment?.id ?? '' };
+      // 保留主译版 attachmentId 与任务状态（ready/attached），仅独立记录双栏对照附件 ID 并广播文献刷新。
+      record.sideBySideAttachmentId = result.attachment?.id ?? '';
+      record.updatedAt = Date.now();
+      await persistJobs();
+      const updatedPaper = store.getPaper(record.paperId) ?? paper;
+      broadcastRetainPdfEvent({
+        phase: 'attached',
+        variant: 'sbs',
+        job: publicJobRecord(record),
+        paper: updatedPaper,
+        sideBySideAttachmentId: record.sideBySideAttachmentId,
+      });
+      return publicJobRecord(record);
     } finally {
       await fsp.rm(destinationPath, { force: true }).catch(() => {});
     }
@@ -1638,6 +1671,7 @@ function createRetainPdfIntegration(context) {
           stage: cleanString(job.stage),
           stageDetail: cleanString(job.stageDetail),
           error: cleanString(job.error),
+          sideBySideAttachmentId: cleanString(job.sideBySideAttachmentId),
         });
       }
       for (const record of jobs.values()) {
@@ -1712,6 +1746,7 @@ function createRetainPdfIntegration(context) {
         createdAt: now,
         updatedAt: now,
         attachmentId: '',
+        sideBySideAttachmentId: '',
         pageCountMismatch: null,
         configPath,
         cancelRequested: false,
@@ -1899,6 +1934,7 @@ function createRetainPdfIntegration(context) {
       }
 
       record.cancelRequested = false;
+      record.attachAttempts = 0;
       record.status = 'submitting';
       record.stage = stage;
       record.stageDetail = '正在提交阶段重试';

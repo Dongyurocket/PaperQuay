@@ -92,10 +92,9 @@ async function normalizePdfFilenames(service, options = {}) {
     overrideConfig = null,
     rollbackOperationId = '',
     expectedPaperVersions = null,
-    allowWhileAppRunning = false,
   } = options || {};
 
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const store = service.getLibraryStore();
   const cleanRollbackId = cleanString(rollbackOperationId);
 
@@ -127,7 +126,7 @@ async function normalizePdfFilenames(service, options = {}) {
       operationId: cleanRollbackId,
     });
     if (rollbackResult.rolledBackCount > 0) {
-      service.markExternalWrite('library');
+      service.recordMutation();
     }
 
     return {
@@ -144,7 +143,6 @@ async function normalizePdfFilenames(service, options = {}) {
         updatedAt: paper.updatedAt,
       })),
       items: rollbackResult.items,
-      ...(guard.warning ? { warning: guard.warning } : {}),
     };
   }
 
@@ -193,7 +191,7 @@ async function normalizePdfFilenames(service, options = {}) {
   });
 
   if (applyResult.renamedCount > 0) {
-    service.markExternalWrite('library');
+    service.recordMutation();
   }
 
   return {
@@ -210,7 +208,6 @@ async function normalizePdfFilenames(service, options = {}) {
       updatedAt: paper.updatedAt,
     })),
     items: applyResult.items,
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 

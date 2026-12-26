@@ -91,6 +91,10 @@ export function runSlashCommand(
     return;
   }
 
+  if (item.id === 'blockMath') {
+    chain.insertBlockMath({ latex: 'E = mc^2' }).run();
+    return;
+  }
   if (item.id === 'math') {
     chain.insertInlineMath({ latex: 'E = mc^2' }).insertContent(' ').run();
     return;

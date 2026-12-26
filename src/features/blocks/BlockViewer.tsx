@@ -8,19 +8,25 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
-import { flushSync } from 'react-dom';
 import {
   RESIZE_END_EVENT,
   isPaneResizeActive,
 } from '../reader/usePointerDragResize';
+import {
+  getAiRepairPreferences,
+  saveAiRepairPreferences,
+} from '../../app/settings/appSettingsCache';
 import {
   AlertTriangle,
   ArrowDown,
   Bot,
   CheckSquare,
   FilePlus2,
+  FileSearch,
   Info,
+  Loader2,
   MessageSquare,
+  MoreHorizontal,
   Pencil,
   RefreshCw,
   Scan,
@@ -40,6 +46,11 @@ import { toast } from '../../ui/toast';
 import { IconButton } from '../../ui/button';
 import { Button } from '../../ui/button';
 import { Dialog } from '../../ui/dialog';
+import { Menu, type MenuEntry } from '../../ui/menu';
+import {
+  allocatePdfToolbarOverflow,
+  type PdfToolbarOverflowItem,
+} from '../pdf/toolbar/pdfToolbarLogic';
 import { loadMineruAssetDataUrl } from '../../services/assets';
 import { hasActiveTextSelection } from '../../utils/domSelection';
 import {
@@ -109,6 +120,113 @@ import {
   resolveSectionBlockIds,
 } from './blockViewerWindow';
 
+export const BLOCK_TOOLBAR_COMPACT_MAX_WIDTH = 680;
+const BLOCK_TOOLBAR_PADDING_AND_GAP_PX = 20;
+const BLOCK_TOOLBAR_OVERFLOW_BUTTON_WIDTH = 38;
+
+function estimateToolbarTextPx(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    width += ch.charCodeAt(0) > 0x7f ? 11.5 : 6.6;
+  }
+  return Math.ceil(width);
+}
+
+export function estimateBlockToolbarDisplayModeWidth(labels: readonly string[]): number {
+  return labels.reduce((sum, label) => sum + estimateToolbarTextPx(label) + 20, 0) + 12;
+}
+
+export interface BlockToolbarOverflowInput {
+  containerWidth: number;
+  displayModeLabels: readonly string[];
+  displayModeCompactLabels: readonly string[];
+  hasEdits: boolean;
+  hasFontToggle: boolean;
+  multiSelectLabel: string;
+  editsLabel: string;
+  fontLabel: string;
+}
+
+export function allocateBlockToolbarOverflow(
+  input: BlockToolbarOverflowInput,
+): {
+  compactLabels: boolean;
+  visible: string[];
+  overflow: string[];
+} {
+  const { containerWidth } = input;
+  const compactLabels =
+    Number.isFinite(containerWidth) &&
+    containerWidth > 0 &&
+    containerWidth <= BLOCK_TOOLBAR_COMPACT_MAX_WIDTH;
+  const displayModeWidth = estimateBlockToolbarDisplayModeWidth(
+    compactLabels ? input.displayModeCompactLabels : input.displayModeLabels,
+  );
+
+  const items: PdfToolbarOverflowItem[] = [
+    { id: 'info', width: 34, priority: 30 },
+    {
+      id: 'multiSelect',
+      width: estimateToolbarTextPx(input.multiSelectLabel) + 38,
+      priority: 70,
+    },
+    ...(input.hasEdits
+      ? [
+          {
+            id: 'edits',
+            width: estimateToolbarTextPx(input.editsLabel) + 40,
+            priority: 60,
+          },
+        ]
+      : []),
+    { id: 'displayMode', width: displayModeWidth, priority: 100 },
+    ...(input.hasFontToggle
+      ? [
+          {
+            id: 'font',
+            width: estimateToolbarTextPx(input.fontLabel) + 38,
+            priority: 50,
+          },
+        ]
+      : []),
+    { id: 'zoom', width: 112, priority: 90 },
+  ];
+
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return {
+      compactLabels: false,
+      visible: items.map((item) => item.id),
+      overflow: [],
+    };
+  }
+
+  const usableWidth = Math.max(0, containerWidth - BLOCK_TOOLBAR_PADDING_AND_GAP_PX);
+  const gapTotal = Math.max(0, items.length - 1) * 6;
+  const totalWidth = items.reduce((sum, item) => sum + item.width, 0) + gapTotal;
+  if (totalWidth <= usableWidth) {
+    return {
+      compactLabels,
+      visible: items.map((item) => item.id),
+      overflow: [],
+    };
+  }
+
+  const itemsWithGap: PdfToolbarOverflowItem[] = items.map((item) => ({
+    ...item,
+    width: item.width + 6,
+  }));
+  const allocated = allocatePdfToolbarOverflow(
+    itemsWithGap,
+    usableWidth,
+    BLOCK_TOOLBAR_OVERFLOW_BUTTON_WIDTH,
+  );
+  return {
+    compactLabels,
+    visible: allocated.visible,
+    overflow: allocated.overflow,
+  };
+}
+
 interface BlockViewerProps {
   paperId?: string;
   workspaceId?: string;
@@ -150,14 +268,14 @@ interface BlockViewerProps {
   pdfjsRecoveredSlots?: number;
   onResidualQualitySummaryChange?: (summary: MineruParseQualitySummary) => void;
   onForceOcrReparse?: () => void;
+  onCloudParse?: () => void;
+  onOpenMineruJson?: () => void;
+  parseLoading?: boolean;
 }
 
 const CONTENT_MIN_SCALE = 0.85;
 const CONTENT_MAX_SCALE = 1.45;
 const CONTENT_SCALE_STEP = 0.05;
-const AI_REPAIR_PRESET_STORAGE_KEY = 'paperquay:ai-repair:preset-id';
-const AI_REPAIR_CONCURRENCY_STORAGE_KEY = 'paperquay:ai-repair:concurrency';
-const AI_REPAIR_LOW_REASONING_STORAGE_KEY = 'paperquay:ai-repair:low-reasoning';
 const AI_REPAIR_CONCURRENCY_OPTIONS = [1, 2, 3, 4] as const;
 const BLOCK_ESTIMATE_TEXT_CACHE = new WeakMap<PositionedMineruBlock, string>();
 
@@ -222,24 +340,6 @@ function resolveElementPointAtTextOffset(
     return { node: lastTextNode, offset: lastTextNode.length };
   }
   return { node: element, offset: element.childNodes.length };
-}
-
-function readLocalPreference(key: string): string {
-  try {
-    return typeof window !== 'undefined' ? window.localStorage.getItem(key) ?? '' : '';
-  } catch {
-    return '';
-  }
-}
-
-function writeLocalPreference(key: string, value: string): void {
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(key, value);
-    }
-  } catch {
-    // Ignore storage write errors in restricted environments.
-  }
 }
 
 function getEstimatedBlockPlainText(
@@ -418,6 +518,9 @@ function BlockViewer({
   pdfjsRecoveredSlots = 0,
   onResidualQualitySummaryChange,
   onForceOcrReparse,
+  onCloudParse,
+  onOpenMineruJson,
+  parseLoading = false,
 }: BlockViewerProps) {
   const l = useLocaleText();
   const {
@@ -453,6 +556,13 @@ function BlockViewer({
   const [selectedBlockIds, setSelectedBlockIds] = useState<Set<string>>(() => new Set());
   const [lastSelectedAnchorId, setLastSelectedAnchorId] = useState<string | null>(null);
   const [multiSelectSource, setMultiSelectSource] = useState<'original' | 'translated'>('original');
+  const toolbarHostRef = useRef<HTMLDivElement | null>(null);
+  const [toolbarWidth, setToolbarWidth] = useState(0);
+  const [toolbarOverflowMenu, setToolbarOverflowMenu] = useState<{
+    x: number;
+    y: number;
+    anchor: HTMLButtonElement;
+  } | null>(null);
   const selectionStateRef = useRef({ multiSelectMode, lastSelectedAnchorId, visibleBlocks });
   selectionStateRef.current = { multiSelectMode, lastSelectedAnchorId, visibleBlocks };
   const exitMultiSelect = useCallback(() => {
@@ -632,10 +742,10 @@ function BlockViewer({
   const [visionPresets, setVisionPresets] = useState<QaModelPreset[]>([]);
   const [visionPresetId, setVisionPresetId] = useState('');
   const [aiRepairConcurrency, setAiRepairConcurrency] = useState<number>(() =>
-    clampAiRepairConcurrency(Number(readLocalPreference(AI_REPAIR_CONCURRENCY_STORAGE_KEY)), DEFAULT_AI_REPAIR_CONCURRENCY),
+    clampAiRepairConcurrency(getAiRepairPreferences().aiRepairConcurrency, DEFAULT_AI_REPAIR_CONCURRENCY),
   );
   const [aiRepairLowReasoning, setAiRepairLowReasoning] = useState<boolean>(() =>
-    readLocalPreference(AI_REPAIR_LOW_REASONING_STORAGE_KEY) === '1',
+    getAiRepairPreferences().aiRepairLowReasoning,
   );
   const [aiRepairDialogOpen, setAiRepairDialogOpen] = useState(false);
   const [aiRepairRunning, setAiRepairRunning] = useState(false);
@@ -679,7 +789,7 @@ function BlockViewer({
         if (current && availableVisionPresets.some((preset) => preset.id === current)) {
           return current;
         }
-        const savedPresetId = readLocalPreference(AI_REPAIR_PRESET_STORAGE_KEY);
+        const savedPresetId = getAiRepairPreferences().aiRepairPresetId;
         if (savedPresetId && availableVisionPresets.some((preset) => preset.id === savedPresetId)) {
           return savedPresetId;
         }
@@ -755,18 +865,18 @@ function BlockViewer({
 
   const handleSelectVisionPreset = useCallback((nextPresetId: string) => {
     setVisionPresetId(nextPresetId);
-    writeLocalPreference(AI_REPAIR_PRESET_STORAGE_KEY, nextPresetId);
+    void saveAiRepairPreferences({ aiRepairPresetId: nextPresetId });
   }, []);
 
   const handleSelectAiRepairConcurrency = useCallback((nextConcurrency: number) => {
     const clamped = clampAiRepairConcurrency(nextConcurrency, DEFAULT_AI_REPAIR_CONCURRENCY);
     setAiRepairConcurrency(clamped);
-    writeLocalPreference(AI_REPAIR_CONCURRENCY_STORAGE_KEY, String(clamped));
+    void saveAiRepairPreferences({ aiRepairConcurrency: clamped });
   }, []);
 
   const handleToggleAiRepairLowReasoning = useCallback((enabled: boolean) => {
     setAiRepairLowReasoning(enabled);
-    writeLocalPreference(AI_REPAIR_LOW_REASONING_STORAGE_KEY, enabled ? '1' : '0');
+    void saveAiRepairPreferences({ aiRepairLowReasoning: enabled });
   }, []);
 
   const handleStartAiRepairBatch = useCallback(async (overrideTargets?: PositionedMineruBlock[]) => {
@@ -1004,34 +1114,6 @@ function BlockViewer({
       mode,
     });
   }, [blockOverrides, resolveOriginalText]);
-
-  const persistReparse = useCallback(async (markdown: string) => {
-    if (!reparseTarget) {
-      return;
-    }
-
-    await blockReparse.saveOverride(reparseTarget.block.blockId, markdown);
-    onBlockReparseApplied?.(reparseTarget.block);
-  }, [blockReparse, onBlockReparseApplied, reparseTarget]);
-  const handleApplyReparse = useCallback(
-    (markdown: string) => persistReparse(markdown),
-    [persistReparse],
-  );
-  const handleResetReparse = useCallback(async () => {
-    if (!reparseTarget) {
-      return;
-    }
-
-    await blockReparse.restoreBlock(reparseTarget.block.blockId);
-    onBlockReparseApplied?.(reparseTarget.block);
-  }, [blockReparse, onBlockReparseApplied, reparseTarget]);
-  const handleDeleteReparse = useCallback(async () => {
-    if (!reparseTarget) {
-      return;
-    }
-
-    await blockReparse.deleteBlock(reparseTarget.block.blockId);
-  }, [blockReparse, reparseTarget]);
 
   const handleDeleteBlock = useCallback(async (block: PositionedMineruBlock) => {
     const confirmed = await confirmAction({
@@ -1363,6 +1445,76 @@ function BlockViewer({
     visibleBlocks,
   ]);
 
+  const pendingPostWindowCommitRef = useRef<{
+    scrollTop: number | null;
+    restoreSelection: boolean;
+  } | null>(null);
+  const postCommitFallbackRafRef = useRef(0);
+  const deferringPostResizeRef = useRef(false);
+  const resizeCoordinatorCallbacksRef = useRef<Set<() => void>>(new Set());
+
+  const flushPendingPostWindowCommit = useCallback(() => {
+    if (postCommitFallbackRafRef.current) {
+      window.cancelAnimationFrame(postCommitFallbackRafRef.current);
+      postCommitFallbackRafRef.current = 0;
+    }
+    const pending = pendingPostWindowCommitRef.current;
+    if (!pending) {
+      return;
+    }
+    pendingPostWindowCommitRef.current = null;
+    const scroller = listRef.current;
+    if (scroller && pending.scrollTop !== null && Math.abs(pending.scrollTop - scroller.scrollTop) >= 0.5) {
+      scroller.scrollTop = pending.scrollTop;
+    }
+    if (pending.restoreSelection) {
+      restoreTextSelectionAfterResize();
+      selectionCollapsedDuringResizeRef.current = false;
+    }
+  }, [restoreTextSelectionAfterResize]);
+
+  useLayoutEffect(() => {
+    flushPendingPostWindowCommit();
+  }, [blockWindow, flushPendingPostWindowCommit]);
+
+  useEffect(() => {
+    let frame1 = 0;
+    let frame2 = 0;
+    const handleResizeEnd = () => {
+      if (frame1) {
+        window.cancelAnimationFrame(frame1);
+        frame1 = 0;
+      }
+      if (frame2) {
+        window.cancelAnimationFrame(frame2);
+        frame2 = 0;
+      }
+      // Frame 1 lets split ratio CSS commit; Frame 2 runs virtualized block
+      // measurements and toolbar layout asynchronously without flushSync.
+      deferringPostResizeRef.current = true;
+      frame1 = window.requestAnimationFrame(() => {
+        frame1 = 0;
+        frame2 = window.requestAnimationFrame(() => {
+          frame2 = 0;
+          deferringPostResizeRef.current = false;
+          if (isPaneResizeActive()) {
+            return;
+          }
+          for (const callback of [...resizeCoordinatorCallbacksRef.current]) {
+            callback();
+          }
+        });
+      });
+    };
+    window.addEventListener(RESIZE_END_EVENT, handleResizeEnd);
+    return () => {
+      window.removeEventListener(RESIZE_END_EVENT, handleResizeEnd);
+      if (frame1) window.cancelAnimationFrame(frame1);
+      if (frame2) window.cancelAnimationFrame(frame2);
+      deferringPostResizeRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     const scroller = listRef.current;
     if (!scroller) return;
@@ -1370,11 +1522,31 @@ function BlockViewer({
     if (!article) return;
     let previousWidth = article.clientWidth;
     let pendingResize = false;
-    let resizeFrame = 0;
+    const scheduleAsyncWindowCommit = (
+      scrollTopTarget: number | null,
+      restoreSelection: boolean,
+    ) => {
+      pendingPostWindowCommitRef.current = {
+        scrollTop: scrollTopTarget,
+        restoreSelection,
+      };
+      updateListWindow(scrollTopTarget ?? undefined);
+      if (postCommitFallbackRafRef.current) {
+        window.cancelAnimationFrame(postCommitFallbackRafRef.current);
+      }
+      postCommitFallbackRafRef.current = window.requestAnimationFrame(() => {
+        postCommitFallbackRafRef.current = 0;
+        flushPendingPostWindowCommit();
+      });
+    };
     const measure = (entries: ResizeObserverEntry[]) => {
-      if (isPaneResizeActive()) {
+      if (isPaneResizeActive() || deferringPostResizeRef.current) {
         pendingResize = true;
-        if (!selectionCollapsedDuringResizeRef.current && captureTextSelectionForResize()) {
+        if (
+          isPaneResizeActive() &&
+          !selectionCollapsedDuringResizeRef.current &&
+          captureTextSelectionForResize()
+        ) {
           selectionCollapsedDuringResizeRef.current = true;
           scheduleListWindowUpdate();
         }
@@ -1406,9 +1578,7 @@ function BlockViewer({
 
       if (!resized && !Object.keys(measurements).length) {
         if (restoreSelectionWindow) {
-          flushSync(() => updateListWindow());
-          restoreTextSelectionAfterResize();
-          selectionCollapsedDuringResizeRef.current = false;
+          scheduleAsyncWindowCommit(null, true);
         } else if (entries.some((entry) => entry.target === scroller)) {
           scheduleListWindowUpdate();
         }
@@ -1437,26 +1607,26 @@ function BlockViewer({
       const withinBlock = Math.min(scrollTop - top, lastPixel);
       const target = padding + getVirtualOffset(index, getItemSize) + withinBlock;
       if (resized || restoreSelectionWindow) {
-        // Commit spacers first so the old scrollHeight cannot clamp the anchor.
-        flushSync(() => updateListWindow(target));
+        // Commit spacers asynchronously in React + flush scroll/selection in useLayoutEffect
+        // (zero flushSync synchronous reflow on drag release).
+        scheduleAsyncWindowCommit(
+          Math.abs(target - scrollTop) >= 0.5 ? target : null,
+          restoreSelectionWindow,
+        );
+      } else {
+        if (Math.abs(target - scrollTop) >= 0.5) scroller.scrollTop = target;
+        scheduleListWindowUpdate();
       }
-      if (Math.abs(target - scrollTop) >= 0.5) scroller.scrollTop = target;
-      if (restoreSelectionWindow) {
-        restoreTextSelectionAfterResize();
-        selectionCollapsedDuringResizeRef.current = false;
-      }
-      if (!resized && !restoreSelectionWindow) scheduleListWindowUpdate();
     };
     const observer = new ResizeObserver(measure);
     const finishResize = () => {
-      const needsFinalize = pendingResize || selectionCollapsedDuringResizeRef.current;
-      if (!needsFinalize || resizeFrame) return;
-      resizeFrame = window.requestAnimationFrame(() => {
-        resizeFrame = 0;
-        if (pendingResize || selectionCollapsedDuringResizeRef.current) measure([]);
-      });
+      const widthChanged = article.clientWidth > 0 && article.clientWidth !== previousWidth;
+      if (pendingResize || selectionCollapsedDuringResizeRef.current || widthChanged) {
+        measure([]);
+      }
     };
-    window.addEventListener(RESIZE_END_EVENT, finishResize);
+    const callbacks = resizeCoordinatorCallbacksRef.current;
+    callbacks.add(finishResize);
 
     observer.observe(scroller);
     itemResizeObserverRef.current = observer;
@@ -1468,8 +1638,12 @@ function BlockViewer({
     }
 
     return () => {
-      window.removeEventListener(RESIZE_END_EVENT, finishResize);
-      if (resizeFrame) window.cancelAnimationFrame(resizeFrame);
+      callbacks.delete(finishResize);
+      if (postCommitFallbackRafRef.current) {
+        window.cancelAnimationFrame(postCommitFallbackRafRef.current);
+        postCommitFallbackRafRef.current = 0;
+      }
+      pendingPostWindowCommitRef.current = null;
       observer.disconnect();
       itemResizeObserverRef.current = null;
       selectionCollapsedDuringResizeRef.current = false;
@@ -1477,8 +1651,8 @@ function BlockViewer({
     };
   }, [
     captureTextSelectionForResize,
+    flushPendingPostWindowCommit,
     getItemSize,
-    restoreTextSelectionAfterResize,
     scheduleListWindowUpdate,
     updateListWindow,
     visibleBlocks.length,
@@ -1502,11 +1676,13 @@ function BlockViewer({
   const displayModeOptions: Array<{
     mode: TranslationDisplayMode;
     label: string;
+    compactLabel: string;
     disabled?: boolean;
   }> = [
     {
       mode: 'original',
       label: l('原文 MinerU', 'Original MinerU'),
+      compactLabel: l('原文', 'Original'),
     },
     {
       mode: 'translated',
@@ -1514,11 +1690,13 @@ function BlockViewer({
         `译文 · ${translationLanguageLabel}`,
         `Translation · ${translationLanguageLabel}`,
       ),
+      compactLabel: l('译文', 'Translated'),
       disabled: !hasAnyTranslations,
     },
     {
       mode: 'bilingual',
       label: l('原文 + 译文', 'Original + Translation'),
+      compactLabel: l('双语', 'Bilingual'),
       disabled: !hasAnyTranslations,
     },
   ];
@@ -1526,6 +1704,156 @@ function BlockViewer({
   const updateContentScale = useCallback((delta: number) => {
     setContentScale((current) => clampContentScale(current + delta));
   }, []);
+
+  useEffect(() => {
+    const element = toolbarHostRef.current;
+    if (hideToolbar || !element) {
+      return undefined;
+    }
+
+    let pendingWidth: number | null = null;
+    const applyWidth = (width: number) => {
+      const normalized = Math.round(width);
+      setToolbarWidth((current) => (current === normalized ? current : normalized));
+    };
+
+    if (element.clientWidth > 0) {
+      applyWidth(element.clientWidth - 24);
+    }
+
+    if (typeof ResizeObserver === 'undefined') {
+      return undefined;
+    }
+
+    const observer = new ResizeObserver(([entry]) => {
+      const nextWidth = entry.contentRect.width;
+      if (isPaneResizeActive() || deferringPostResizeRef.current) {
+        pendingWidth = nextWidth;
+        return;
+      }
+      pendingWidth = null;
+      applyWidth(nextWidth);
+    });
+    const finishPaneResize = () => {
+      if (isPaneResizeActive()) return;
+      const nextWidth = pendingWidth ?? (element.clientWidth > 0 ? element.clientWidth - 24 : null);
+      pendingWidth = null;
+      if (nextWidth !== null) {
+        applyWidth(nextWidth);
+      }
+    };
+    const callbacks = resizeCoordinatorCallbacksRef.current;
+    observer.observe(element);
+    callbacks.add(finishPaneResize);
+
+    return () => {
+      observer.disconnect();
+      callbacks.delete(finishPaneResize);
+    };
+  }, [hideToolbar, visibleBlocks.length]);
+
+  const multiSelectLabel = l('多选块', 'Select blocks');
+  const fontLabel = readerFontFamily === 'serif' ? l('衬线', 'Serif') : l('无衬线', 'Sans');
+  const editsBadgeLabel = `${l(`识别结果 ${editCount}`, `Edits ${editCount}`)}${
+    staleCount > 0 ? ` ${l(`· ${staleCount} 失效`, `· ${staleCount} stale`)}` : ''
+  }`;
+  const toolbarAllocation = allocateBlockToolbarOverflow({
+    containerWidth: toolbarWidth,
+    displayModeLabels: displayModeOptions.map((option) => option.label),
+    displayModeCompactLabels: displayModeOptions.map((option) => option.compactLabel),
+    hasEdits: editCount > 0,
+    hasFontToggle: Boolean(onReaderFontFamilyChange),
+    multiSelectLabel,
+    editsLabel: editsBadgeLabel,
+    fontLabel,
+  });
+  const toolbarOverflowIds = new Set(toolbarAllocation.overflow);
+  const blockInfoSummary = l(
+    `${visibleBlocks.length} 个块，${translatedCount} 个译文块。点击块可反向定位到 PDF 几何区域。`,
+    `${visibleBlocks.length} blocks, ${translatedCount} translated blocks. Click a block to jump back to the PDF geometry region.`,
+  );
+  const toolbarOverflowEntries: MenuEntry[] = [
+    ...(toolbarOverflowIds.has('multiSelect')
+      ? [
+          {
+            id: 'overflow-multi-select',
+            label: multiSelectLabel,
+            icon: <CheckSquare className="h-4 w-4" strokeWidth={1.8} />,
+            checked: multiSelectMode,
+            onSelect: () => (multiSelectMode ? exitMultiSelect() : setMultiSelectMode(true)),
+          },
+        ]
+      : []),
+    ...(toolbarOverflowIds.has('edits') && editCount > 0
+      ? [
+          {
+            id: 'overflow-edits',
+            label: editsBadgeLabel,
+            icon: <Pencil className="h-4 w-4" strokeWidth={1.8} />,
+            tone: 'accent' as const,
+            onSelect: () => setEditsDialogOpen(true),
+          },
+        ]
+      : []),
+    ...(toolbarOverflowIds.has('font') && onReaderFontFamilyChange
+      ? [
+          {
+            id: 'overflow-font',
+            label:
+              readerFontFamily === 'serif'
+                ? l('阅读字体：衬线（切换无衬线）', 'Font: Serif (switch to Sans)')
+                : l('阅读字体：无衬线（切换衬线）', 'Font: Sans (switch to Serif)'),
+            icon: <Type className="h-4 w-4" strokeWidth={1.8} />,
+            onSelect: () =>
+              onReaderFontFamilyChange(readerFontFamily === 'serif' ? 'sans' : 'serif'),
+          },
+        ]
+      : []),
+    ...(toolbarOverflowIds.has('zoom')
+      ? [
+          {
+            id: 'overflow-zoom-out',
+            label: l('缩小正文', 'Zoom out content'),
+            icon: <ZoomOut className="h-4 w-4" strokeWidth={1.8} />,
+            onSelect: () => updateContentScale(-CONTENT_SCALE_STEP),
+          },
+          {
+            id: 'overflow-zoom-in',
+            label: `${l('放大正文', 'Zoom in content')} (${Math.round(contentScale * 100)}%)`,
+            icon: <ZoomIn className="h-4 w-4" strokeWidth={1.8} />,
+            onSelect: () => updateContentScale(CONTENT_SCALE_STEP),
+          },
+        ]
+      : []),
+    ...(toolbarOverflowIds.has('info')
+      ? [
+          ...(toolbarOverflowIds.size > 1
+            ? [{ type: 'separator' as const, id: 'overflow-info-separator' }]
+            : []),
+          {
+            id: 'overflow-info',
+            label: l(
+              `${visibleBlocks.length} 个块 · ${translatedCount} 个译文块`,
+              `${visibleBlocks.length} blocks · ${translatedCount} translated`,
+            ),
+            hint: l(
+              '点击块可反向定位到 PDF 几何区域',
+              'Click a block to jump back to the PDF region',
+            ),
+            icon: <Info className="h-4 w-4" strokeWidth={1.8} />,
+            onSelect: () => {
+              toast({ tone: 'info', key: 'block-viewer-info', message: blockInfoSummary });
+            },
+          },
+        ]
+      : []),
+  ];
+
+  useEffect(() => {
+    if (toolbarOverflowEntries.length === 0 && toolbarOverflowMenu) {
+      setToolbarOverflowMenu(null);
+    }
+  }, [toolbarOverflowEntries.length, toolbarOverflowMenu]);
 
   const registerBlockRef = useCallback((blockId: string, element: HTMLDivElement | null) => {
     const observer = itemResizeObserverRef.current;
@@ -2181,10 +2509,72 @@ function BlockViewer({
   }, [active, clearSelectionCommitTimer, onTextSelect, scheduleListWindowUpdate, scheduleSelectionCommit]);
 
   if (visibleBlocks.length === 0) {
+    const showQuickParseActions = blocks.length === 0 && Boolean(onCloudParse || onOpenMineruJson);
+    if (showQuickParseActions) {
+      return (
+        <div
+          className="flex h-full min-h-0 items-center justify-center px-6 py-8"
+          data-testid="block-viewer-unparsed-empty"
+        >
+          <div className="pq-card max-w-md px-8 py-10 text-center">
+            <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-[var(--pq-radius-md)] bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]">
+              <FileSearch className="h-5 w-5" strokeWidth={1.9} />
+            </div>
+            <h3 className="text-lg font-semibold text-[var(--pq-text)]">
+              {l('等待结构化内容', 'Waiting for structured content')}
+            </h3>
+            <p className="mt-3 text-sm leading-7 text-[var(--pq-text-muted)]">
+              {l(
+                '打开或加载 MinerU JSON 文件后，这里会按块显示论文内容，并与左侧 PDF 保持几何联动。',
+                'After opening or loading a MinerU JSON file, this panel will show the paper block by block and stay geometrically linked to the PDF on the left.',
+              )}
+            </p>
+            <div
+              className="mt-6 flex flex-wrap items-center justify-center gap-2.5"
+              data-testid="block-viewer-empty-actions"
+            >
+              {onCloudParse ? (
+                <Button
+                  variant="primary"
+                  size="md"
+                  disabled={parseLoading}
+                  onClick={onCloudParse}
+                  data-testid="block-viewer-run-mineru-parse"
+                >
+                  {parseLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.9} />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" strokeWidth={1.9} />
+                  )}
+                  {parseLoading
+                    ? l('正在解析…', 'Parsing…')
+                    : l('运行 MinerU 解析', 'Run MinerU Parse')}
+                </Button>
+              ) : null}
+              {onOpenMineruJson ? (
+                <Button
+                  variant="secondary"
+                  size="md"
+                  disabled={parseLoading}
+                  onClick={onOpenMineruJson}
+                  data-testid="block-viewer-load-local-json"
+                >
+                  <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.9} />
+                  {l('加载本地 JSON', 'Load Local JSON')}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <EmptyState
         title={l('等待结构化内容', 'Waiting for structured content')}
-        description={l('打开或加载 MinerU JSON 文件后，这里会按块显示论文内容，并与左侧 PDF 保持几何联动。', 'After opening or loading a MinerU JSON file, this panel will show the paper block by block and stay geometrically linked to the PDF on the left.',
+        description={l(
+          '打开或加载 MinerU JSON 文件后，这里会按块显示论文内容，并与左侧 PDF 保持几何联动。',
+          'After opening or loading a MinerU JSON file, this panel will show the paper block by block and stay geometrically linked to the PDF on the left.',
         )}
       />
     );
@@ -2266,33 +2656,38 @@ function BlockViewer({
         </div>
       ) : null}
       {!hideToolbar ? (
-        <div data-pq-selection-ignore="true" className="select-none sticky top-0 z-40 px-3 pt-1">
-          <div className="pq-toolbar mx-auto flex h-9 w-fit max-w-full items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] px-2">
-            <IconButton
-              className="shrink-0"
-              title={l(
-                `${visibleBlocks.length} 个块，${translatedCount} 个译文块。点击块可反向定位到 PDF 几何区域。`,
-                `${visibleBlocks.length} blocks, ${translatedCount} translated blocks. Click a block to jump back to the PDF geometry region.`,
-              )}
-              aria-label={l('结构化阅读信息', 'Structured reading information')}
-            >
-              <Info className="h-4 w-4" strokeWidth={1.8} />
-            </IconButton>
+        <div
+          ref={toolbarHostRef}
+          data-pq-selection-ignore="true"
+          className="pq-block-toolbar-host select-none sticky top-0 z-40 shrink-0 px-3 pt-1"
+        >
+          <div className="pq-toolbar mx-auto flex h-9 w-fit max-w-full flex-nowrap items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] px-2">
+            {!toolbarOverflowIds.has('info') ? (
+              <IconButton
+                className="shrink-0"
+                title={blockInfoSummary}
+                aria-label={l('结构化阅读信息', 'Structured reading information')}
+              >
+                <Info className="h-4 w-4" strokeWidth={1.8} />
+              </IconButton>
+            ) : null}
 
-            <Button
-              data-pq-selection-ignore="true"
-              size="sm"
-              variant="ghost"
-              aria-pressed={multiSelectMode}
-              title={l('多选块（Ctrl/Cmd 单击，Shift 连选）', 'Select blocks (Ctrl/Cmd click, Shift range)')}
-              className={cn('select-none shrink-0 px-2 text-[11px]', multiSelectMode && 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]')}
-              onClick={() => multiSelectMode ? exitMultiSelect() : setMultiSelectMode(true)}
-            >
-              <CheckSquare className="h-3.5 w-3.5" />
-              {l('多选块', 'Select blocks')}
-            </Button>
+            {!toolbarOverflowIds.has('multiSelect') ? (
+              <Button
+                data-pq-selection-ignore="true"
+                size="sm"
+                variant="ghost"
+                aria-pressed={multiSelectMode}
+                title={l('多选块（Ctrl/Cmd 单击，Shift 连选）', 'Select blocks (Ctrl/Cmd click, Shift range)')}
+                className={cn('select-none shrink-0 whitespace-nowrap px-2 text-[11px]', multiSelectMode && 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]')}
+                onClick={() => multiSelectMode ? exitMultiSelect() : setMultiSelectMode(true)}
+              >
+                <CheckSquare className="h-3.5 w-3.5 shrink-0" />
+                {multiSelectLabel}
+              </Button>
+            ) : null}
 
-            {editCount > 0 ? (
+            {editCount > 0 && !toolbarOverflowIds.has('edits') ? (
               <button
                 type="button"
                 onClick={() => setEditsDialogOpen(true)}
@@ -2300,9 +2695,9 @@ function BlockViewer({
                   '查看并恢复手动调整过的识别结果',
                   'Review and restore manually adjusted recognized content',
                 )}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-2 py-1 text-[11px] font-medium text-[var(--pq-accent)]"
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-2 py-1 text-[11px] font-medium text-[var(--pq-accent)]"
               >
-                <Pencil className="h-3.5 w-3.5" strokeWidth={1.9} />
+                <Pencil className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
                 {l(`识别结果 ${editCount}`, `Edits ${editCount}`)}
                 {staleCount > 0 ? (
                   <span className="text-[var(--pq-text-faint)]">
@@ -2312,7 +2707,11 @@ function BlockViewer({
               </button>
             ) : null}
 
-            <div className="flex min-w-0 items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-0.5 text-[11px] text-[var(--pq-text-muted)]">
+            <div
+              role="group"
+              aria-label={l('阅读视图模式', 'Reading view mode')}
+              className="flex shrink-0 flex-nowrap items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-0.5 text-[11px] text-[var(--pq-text-muted)]"
+            >
               {displayModeOptions.map((option) => {
                 const selected = option.mode === activeDisplayMode;
 
@@ -2321,20 +2720,23 @@ function BlockViewer({
                     key={option.mode}
                     type="button"
                     disabled={option.disabled}
+                    title={option.label}
+                    aria-pressed={selected}
                     onClick={() => onTranslationDisplayModeChange?.(option.mode)}
                     className={cn(
-                      'pq-nav-item !h-7 px-2 text-[11px] font-medium',
+                      'pq-nav-item !h-7 shrink-0 whitespace-nowrap px-2 text-[11px] font-medium',
                       selected && 'active !text-[var(--pq-accent)]',
                       option.disabled && 'cursor-not-allowed opacity-45',
                     )}
                   >
-                    {option.label}
+                    <span className="pq-block-toolbar-label-full">{option.label}</span>
+                    <span className="pq-block-toolbar-label-compact">{option.compactLabel}</span>
                   </button>
                 );
               })}
             </div>
 
-            {onReaderFontFamilyChange ? (
+            {onReaderFontFamilyChange && !toolbarOverflowIds.has('font') ? (
               <button
                 type="button"
                 onClick={() =>
@@ -2346,41 +2748,68 @@ function BlockViewer({
                 )}
                 aria-label={l('切换阅读字体', 'Switch reading font')}
                 className={cn(
-                  'inline-flex h-7 shrink-0 items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 text-[11px] font-medium transition-colors',
+                  'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 text-[11px] font-medium transition-colors',
                   readerFontFamily === 'serif'
                     ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]'
                     : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
                 )}
               >
-                <Type className="h-3.5 w-3.5" strokeWidth={1.9} />
-                <span>
-                  {readerFontFamily === 'serif'
-                    ? l('衬线', 'Serif')
-                    : l('无衬线', 'Sans')}
-                </span>
+                <Type className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                <span>{fontLabel}</span>
               </button>
             ) : null}
 
-            <div className="flex shrink-0 items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1 text-[11px] text-[var(--pq-text-muted)]">
+            {!toolbarOverflowIds.has('zoom') ? (
+              <div className="flex shrink-0 flex-nowrap items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1 text-[11px] text-[var(--pq-text-muted)]">
+                <IconButton
+                  size="sm"
+                  onClick={() => updateContentScale(-CONTENT_SCALE_STEP)}
+                  aria-label={l('缩小正文', 'Zoom out content')}
+                >
+                  <ZoomOut className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </IconButton>
+                <span className="min-w-10 text-center font-medium text-[var(--pq-text-muted)]">
+                  {Math.round(contentScale * 100)}%
+                </span>
+                <IconButton
+                  size="sm"
+                  onClick={() => updateContentScale(CONTENT_SCALE_STEP)}
+                  aria-label={l('放大正文', 'Zoom in content')}
+                >
+                  <ZoomIn className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </IconButton>
+              </div>
+            ) : null}
+
+            {toolbarOverflowEntries.length > 0 ? (
               <IconButton
                 size="sm"
-                onClick={() => updateContentScale(-CONTENT_SCALE_STEP)}
-                aria-label={l('缩小正文', 'Zoom out content')}
+                className="shrink-0"
+                title={l('更多工具', 'More toolbar actions')}
+                aria-label={l('更多工具', 'More toolbar actions')}
+                aria-haspopup="menu"
+                aria-expanded={Boolean(toolbarOverflowMenu)}
+                onClick={(event) => {
+                  const anchor = event.currentTarget;
+                  const rect = anchor.getBoundingClientRect();
+                  setToolbarOverflowMenu((current) =>
+                    current ? null : { x: rect.right - 224, y: rect.bottom + 4, anchor },
+                  );
+                }}
               >
-                <ZoomOut className="h-3.5 w-3.5" strokeWidth={1.9} />
+                <MoreHorizontal className="h-4 w-4" strokeWidth={1.9} />
               </IconButton>
-              <span className="min-w-10 text-center font-medium text-[var(--pq-text-muted)]">
-                {Math.round(contentScale * 100)}%
-              </span>
-              <IconButton
-                size="sm"
-                onClick={() => updateContentScale(CONTENT_SCALE_STEP)}
-                aria-label={l('放大正文', 'Zoom in content')}
-              >
-                <ZoomIn className="h-3.5 w-3.5" strokeWidth={1.9} />
-              </IconButton>
-            </div>
+            ) : null}
           </div>
+          {toolbarOverflowMenu && toolbarOverflowEntries.length > 0 ? (
+            <Menu
+              x={toolbarOverflowMenu.x}
+              y={toolbarOverflowMenu.y}
+              entries={toolbarOverflowEntries}
+              keyboardAnchor={toolbarOverflowMenu.anchor}
+              onClose={() => setToolbarOverflowMenu(null)}
+            />
+          ) : null}
         </div>
       ) : null}
 
@@ -2493,9 +2922,15 @@ function BlockViewer({
           currentText={reparseTarget.currentText}
           initialTab={reparseTarget.mode}
           hasCustomOverride={Boolean(blockOverrides[reparseTarget.block.blockId])}
-          onApply={handleApplyReparse}
-          onReset={handleResetReparse}
-          onDelete={handleDeleteReparse}
+          onApply={async (markdown) => {
+            await blockReparse.saveOverride(reparseTarget.block.blockId, markdown);
+            onBlockReparseApplied?.(reparseTarget.block);
+          }}
+          onReset={async () => {
+            await blockReparse.restoreBlock(reparseTarget.block.blockId);
+            onBlockReparseApplied?.(reparseTarget.block);
+          }}
+          onDelete={() => blockReparse.deleteBlock(reparseTarget.block.blockId)}
           onClose={() => setReparseTarget(null)}
         />
       ) : null}

@@ -176,6 +176,7 @@ export interface LiteratureAttachment {
   storedPath: string;
   relativePath: string | null;
   language?: string | null;
+  variant?: 'standard' | 'sbs' | string | null;
   fileName: string;
   mimeType: string;
   fileSize: number;
@@ -501,7 +502,7 @@ export interface ListPapersRequest {
   categoryId?: string | null;
   tagId?: string | null;
   search?: string | null;
-  sortBy?: 'manual' | 'title' | 'year' | 'author' | 'importedAt' | 'updatedAt' | 'lastReadAt';
+  sortBy?: 'manual' | 'title' | 'year' | 'author' | 'tier' | 'importedAt' | 'updatedAt' | 'lastReadAt';
   sortDirection?: 'asc' | 'desc';
   limit?: number;
   offset?: number;
@@ -585,6 +586,7 @@ export interface ImportPdfMetadata {
   isbn?: string | null;
   issn?: string | null;
   keywords?: string[] | null;
+  tags?: string[] | null;
   authors?: string[] | null;
   authorDetails?: LiteratureAuthorInput[] | null;
   language?: string | null;
@@ -620,6 +622,10 @@ export interface AddAttachmentRequest {
   sourcePath: string;
   kind: 'translated-pdf';
   language?: string | null;
+  variant?: 'standard' | 'default' | 'sbs' | '';
+  replaceExisting?: boolean;
+  replaceAttachmentId?: string | null;
+  deleteReplacedFile?: boolean;
 }
 
 export interface TranslatedPdfLanguageChange {

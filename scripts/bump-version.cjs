@@ -282,6 +282,7 @@ function main() {
   const mode = args.dryRun ? 'DRY RUN' : 'UPDATED';
   console.log(`[${mode}] target v${outcome.version}${outcome.date ? ` (${outcome.date})` : ''}: ${changed.length}/${outcome.results.length} file(s) changed.`);
   for (const file of changed) console.log(`  - ${file}`);
+  console.log('Reminder: run "npm run skills:check". Use "npm run skills:sync" to refresh installed skills and version metadata when requested.');
   console.log('Reminder: add the matching "## [' + outcome.version + ']" section to CHANGELOG.md and run "npm run mcp:bundle && node scripts/mcp-doctor.cjs --ci".');
 }
 

@@ -228,6 +228,7 @@ export interface KnowledgeGraphRelationUpdateRequest {
   label?: string;
   description?: string;
   weight?: number;
+  expectedUpdatedAt?: number;
 }
 
 export interface KnowledgeGraphRelationCreateRequest {

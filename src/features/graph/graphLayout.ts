@@ -112,13 +112,21 @@ export function readStoredGraphPositions(
   return new Map();
 }
 
+export function quantizeGraphCoordinate(value: number): number {
+  return Math.round(value);
+}
+
 export function persistGraphPositions(cy: Core, signature: string) {
   if (cy.destroyed() || cy.nodes().length > MAX_PERSISTED_NODES) return;
   cleanupLegacyGraphPositions();
   const points: GraphLayoutPosition[] = [];
   cy.nodes().forEach((node) => {
     const position = node.position();
-    points.push({ id: node.id(), x: position.x, y: position.y });
+    points.push({
+      id: node.id(),
+      x: quantizeGraphCoordinate(position.x),
+      y: quantizeGraphCoordinate(position.y),
+    });
   });
   const edges = cy.edges().map((edge) => ({
     source: edge.source().id(),
@@ -253,6 +261,12 @@ function runLocalRadialLayout(cy: Core, localNodeId?: string) {
   const levels = computeBfsRadialLevels(nodeIds, edges, localNodeId);
   const hasCenterLevels = levels.size > 0;
 
+  const centerTarget = () => {
+    if (cy.destroyed() || !localNodeId) return;
+    const center = cy.$id(localNodeId);
+    if (center.nonempty()) cy.center(center);
+  };
+
   const layout = cy.layout(({
     name: 'concentric',
     animate: true,
@@ -264,9 +278,11 @@ function runLocalRadialLayout(cy: Core, localNodeId?: string) {
       : (node: NodeSingular) => node.degree(),
     levelWidth: hasCenterLevels ? () => 1 : () => 2,
     minNodeSpacing: 40,
+    stop: centerTarget,
   } as LayoutOptions));
 
   layout.run();
+  centerTarget();
 }
 
 /**

@@ -339,3 +339,105 @@ export async function deleteNoteFolder(id: string): Promise<{ deletedFolderIds: 
     throw toNoteServiceError(error, 'NOTE_FOLDER_DELETE_FAILED');
   }
 }
+
+export type NoteSummary = Pick<Note, 'id' | 'title' | 'contentText' | 'excerpt' | 'deletedAt' | 'updatedAt'>;
+
+export interface NoteRevision {
+  id: string;
+  noteId: string;
+  title: string;
+  contentJson: string;
+  contentText: string;
+  reason: string;
+  createdAt: number;
+}
+
+export function listNoteTrash() {
+  return invoke<NoteSummary[]>('notes_list_trash', {});
+}
+
+export function purgeNote(id: string) {
+  return invoke<{ purged: boolean }>('notes_purge', { id });
+}
+
+export function emptyNoteTrash(olderThanDays?: number) {
+  return invoke<{ purgedCount: number }>('notes_empty_trash', olderThanDays === undefined ? {} : { olderThanDays });
+}
+
+export function listNoteRevisions(noteId: string, limit = 20) {
+  return invoke<NoteRevision[]>('notes_list_revisions', { noteId, limit }).then((items) =>
+    items.map((item) => ({
+      ...item,
+      contentJson: typeof item.contentJson === 'string' ? item.contentJson : JSON.stringify(item.contentJson ?? {}),
+    })),
+  );
+}
+
+export async function restoreNote(id: string) {
+  const note = await invoke<Note>('notes_restore', { id });
+  emitNoteChanged({ action: 'created', noteId: id, note, updatedAt: note.updatedAt });
+  return note;
+}
+
+export async function restoreNoteRevision(noteId: string, revisionId: string, expectedUpdatedAt: number, sourceId?: string) {
+  const note = await invoke<Note>('notes_restore_revision', { noteId, revisionId, expectedUpdatedAt });
+  emitNoteChanged({ action: 'updated', noteId, note, updatedAt: note.updatedAt, sourceId });
+  return note;
+}
+
+export interface NoteExportOptions {
+  format: 'markdown' | 'html' | 'pdf';
+  citationStyle: 'none' | 'gbt7714' | 'apa7' | 'ieee';
+  extractImages: boolean;
+  targetDir: string;
+}
+
+export function exportNotes(scope: { noteId: string } | { folderId: string }, options: NoteExportOptions) {
+  const command = 'noteId' in scope ? 'notes_export_note' : 'notes_export_folder';
+  return invoke<{ files: string[] }>(command, { ...scope, ...options });
+}
+
+export interface UnlinkedMention {
+  id: string;
+  title: string;
+  updatedAt: number;
+  snippet: string;
+  indices: number[];
+  nodeCount: number;
+  offset: number;
+  matched: string;
+}
+
+export function listUnlinkedMentions(noteId: string) {
+  return invoke<UnlinkedMention[]>('notes_list_unlinked_mentions', { noteId });
+}
+
+export async function linkMention(hit: UnlinkedMention, target: Note) {
+  const source = await getNote(hit.id);
+  if (!source || source.updatedAt !== hit.updatedAt) throw new NoteServiceError('NOTE_CONFLICT');
+  const patch: UpdateNoteRequest = {
+    linkedPaperIds: source.linkedPaperIds,
+    linkedNoteIds: [...source.linkedNoteIds, target.id],
+  };
+  const doc = source.contentJson;
+  const index = hit.indices[hit.indices.length - 1];
+  let parent = doc;
+  for (const step of hit.indices.slice(0, -1)) parent = parent?.content?.[step];
+  const span = parent?.content?.slice(index, index + hit.nodeCount) ?? [];
+  const text = doc ? span.map((item) => item.text).join('') : source.contentText || source.content;
+  const end = hit.offset + hit.matched.length;
+  if (!text || text.slice(hit.offset, end) !== hit.matched) throw new NoteServiceError('NOTE_CONFLICT');
+  const before = text.slice(0, hit.offset);
+  const after = text.slice(end);
+  if (doc && parent?.content) {
+    parent.content.splice(index, span.length,
+      ...(before ? [{ ...span[0], text: before }] : []),
+      { type: 'wikiLink', marks: span[0].marks, attrs: { id: target.id, noteId: target.id, label: target.title } },
+      ...(after ? [{ ...span[span.length - 1], text: after }] : []),
+    );
+    patch.contentJson = doc;
+  } else {
+    patch.content = `${before}[[${target.title}]]${after}`;
+  }
+  return updateNote(source.id, patch, { expectedUpdatedAt: hit.updatedAt });
+}

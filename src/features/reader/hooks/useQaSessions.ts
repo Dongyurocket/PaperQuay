@@ -37,6 +37,7 @@ import type { ReaderTabState } from './readerTabContext';
 import {
   applyQaSessionMutationEvent,
   buildQaScopePaperOptions,
+  enqueueQaSessionPersistence,
   hydrateWorkspaceQaSessionsFromSqlite,
   loadOrCreateExternalGlobalQaSession,
   mergeRefreshedQaSessions,
@@ -96,8 +97,8 @@ export function useQaSessions(state: ReaderTabState) {
         workspaceId: scopeType === 'global' ? null : (cleaned.workspaceId || currentDocument.workspaceId),
         presetId: cleaned.presetId ?? (selectedQaPresetIdRef.current || null),
       };
-      void upsertQaSession(payload, options).catch((persistError) => {
-        console.warn('[qa-sessions] Failed to persist QA session to SQLite.', persistError);
+      enqueueQaSessionPersistence(payload.id, async () => {
+        await upsertQaSession(payload, options);
       });
     },
     [currentDocument.workspaceId, selectedQaPresetIdRef],

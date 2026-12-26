@@ -107,8 +107,40 @@ function createNoteCommands(context) {
       noteStore.deleteNote({ id });
     },
 
+    /** @param {{ limit?: number }} [args] */
+    notes_list_trash(args = {}) {
+      return noteStore.listTrashedNotes(args ?? {});
+    },
+
+    notes_restore({ id }) {
+      return noteStore.restoreNote({ id });
+    },
+
+    notes_purge({ id }) {
+      return noteStore.purgeNote({ id });
+    },
+
+    /** @param {{ olderThanDays?: number | null }} [args] */
+    notes_empty_trash(args = {}) {
+      return noteStore.emptyTrash(args ?? {});
+    },
+
+    /** @param {{ noteId: string; limit?: number }} args */
+    notes_list_revisions({ noteId, limit }) {
+      return noteStore.listRevisions({ noteId, limit });
+    },
+
+    /** @param {{ noteId: string; revisionId: string; expectedUpdatedAt?: number | null }} args */
+    notes_restore_revision({ noteId, revisionId, expectedUpdatedAt }) {
+      return noteStore.restoreRevision({ noteId, revisionId, expectedUpdatedAt });
+    },
+
     notes_tags({ request = {} }) {
       return noteStore.listTags(request);
+    },
+
+    notes_list_unlinked_mentions({ noteId }) {
+      return noteStore.listUnlinkedMentions({ noteId });
     },
 
     notes_backlinks({ noteId }) {

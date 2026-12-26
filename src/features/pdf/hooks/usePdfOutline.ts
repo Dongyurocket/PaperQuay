@@ -10,7 +10,133 @@ import {
   type ReaderOutlineItem,
 } from '../pdfOutline.ts';
 
-const PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX = 'paperquay-pdf-outline-collapsed-v1:';
+const LEGACY_PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX = 'paperquay-pdf-outline-collapsed-v1:';
+export const PDF_OUTLINE_COLLAPSED_LRU_STORAGE_KEY = 'paperquay-pdf-outline-collapsed-lru-v2';
+export const MAX_PDF_OUTLINE_COLLAPSED_LRU_ENTRIES = 100;
+
+type OutlineCollapsedLruEntry = [signature: string, ids: string[]];
+
+function readOutlineCollapsedLruEntries(): OutlineCollapsedLruEntry[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return [];
+    }
+    const raw = window.localStorage.getItem(PDF_OUTLINE_COLLAPSED_LRU_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const normalized: OutlineCollapsedLruEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of parsed) {
+      if (!Array.isArray(item) || typeof item[0] !== 'string' || !item[0] || !Array.isArray(item[1])) {
+        continue;
+      }
+      if (seen.has(item[0])) {
+        continue;
+      }
+      const ids = item[1].filter((value): value is string => typeof value === 'string');
+      seen.add(item[0]);
+      normalized.push([item[0], ids]);
+    }
+    return normalized.slice(-MAX_PDF_OUTLINE_COLLAPSED_LRU_ENTRIES);
+  } catch {
+    return [];
+  }
+}
+
+function writeOutlineCollapsedLruEntries(entries: OutlineCollapsedLruEntry[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return;
+    }
+    const bounded = entries.slice(-MAX_PDF_OUTLINE_COLLAPSED_LRU_ENTRIES);
+    window.localStorage.setItem(
+      PDF_OUTLINE_COLLAPSED_LRU_STORAGE_KEY,
+      JSON.stringify(bounded),
+    );
+  } catch {
+    // 存储失败仅影响展开状态记忆
+  }
+}
+
+function removeLegacyOutlineCollapsedKey(signature: string): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return;
+    }
+    window.localStorage.removeItem(`${LEGACY_PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX}${signature}`);
+  } catch {
+    // 忽略受限存储下的清理失败
+  }
+}
+
+function migrateLegacyOutlineCollapsedKeys(
+  existing: OutlineCollapsedLruEntry[],
+  targetSignature?: string,
+): { entries: OutlineCollapsedLruEntry[]; changed: boolean } {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return { entries: existing, changed: false };
+    }
+    const storage = window.localStorage;
+    const map = new Map<string, string[]>(existing);
+    let changed = false;
+
+    const importLegacyKey = (key: string) => {
+      if (!key.startsWith(LEGACY_PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX)) {
+        return;
+      }
+      const sig = key.slice(LEGACY_PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX.length);
+      try {
+        const raw = storage.getItem(key);
+        if (sig && !map.has(sig) && raw) {
+          const parsed: unknown = JSON.parse(raw);
+          if (Array.isArray(parsed)) {
+            const ids = parsed.filter((value): value is string => typeof value === 'string');
+            if (ids.length > 0) {
+              map.set(sig, ids);
+              changed = true;
+            }
+          }
+        }
+      } catch {
+        // 损坏的旧键直接跳过并清理
+      }
+      try {
+        storage.removeItem(key);
+      } catch {
+        // 忽略受限存储下的清理失败
+      }
+    };
+
+    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+      const legacyKeys: string[] = [];
+      for (let i = 0; i < storage.length; i += 1) {
+        const key = storage.key(i);
+        if (key && key.startsWith(LEGACY_PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX)) {
+          legacyKeys.push(key);
+        }
+      }
+      for (const key of legacyKeys) {
+        importLegacyKey(key);
+      }
+    } else if (targetSignature) {
+      importLegacyKey(`${LEGACY_PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX}${targetSignature}`);
+    }
+
+    if (!changed) {
+      return { entries: existing, changed: false };
+    }
+    const entries = [...map.entries()].slice(-MAX_PDF_OUTLINE_COLLAPSED_LRU_ENTRIES);
+    return { entries, changed: true };
+  } catch {
+    return { entries: existing, changed: false };
+  }
+}
 
 type LocaleText = (zh: string, en: string) => string;
 // pdfjs-dist 的运行时句柄与官方 .d.ts 存在差异，只在边界处集中用别名标注。
@@ -42,16 +168,24 @@ interface UsePdfOutlineOptions {
 }
 
 export function loadOutlineCollapsedIds(signature: string): Set<string> {
+  if (!signature) {
+    return new Set();
+  }
   try {
-    const raw = window.localStorage.getItem(`${PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX}${signature}`);
-    if (!raw) {
+    let entries = readOutlineCollapsedLruEntries();
+    const migrated = migrateLegacyOutlineCollapsedKeys(entries, signature);
+    if (migrated.changed) {
+      entries = migrated.entries;
+      writeOutlineCollapsedLruEntries(entries);
+    }
+    const index = entries.findIndex(([key]) => key === signature);
+    if (index < 0) {
       return new Set();
     }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return new Set();
-    }
-    return new Set(parsed.filter((value): value is string => typeof value === 'string'));
+    const [found] = entries.splice(index, 1);
+    entries.push(found);
+    writeOutlineCollapsedLruEntries(entries);
+    return new Set(found[1]);
   } catch {
     return new Set();
   }
@@ -62,10 +196,12 @@ export function persistOutlineCollapsedIds(signature: string, ids: ReadonlySet<s
     return;
   }
   try {
-    window.localStorage.setItem(
-      `${PDF_OUTLINE_COLLAPSED_STORAGE_PREFIX}${signature}`,
-      JSON.stringify([...ids]),
-    );
+    const entries = readOutlineCollapsedLruEntries().filter(([key]) => key !== signature);
+    if (ids.size > 0) {
+      entries.push([signature, [...ids]]);
+    }
+    writeOutlineCollapsedLruEntries(entries);
+    removeLegacyOutlineCollapsedKey(signature);
   } catch {
     // 存储失败仅影响展开状态记忆
   }

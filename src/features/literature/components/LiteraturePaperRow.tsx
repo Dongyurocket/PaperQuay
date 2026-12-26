@@ -608,16 +608,16 @@ function LiteraturePaperRowImpl({
                   key={tag.id}
                   data-paper-tag
                   title={tag.name}
-                  className="inline-flex h-5 max-w-[180px] items-center rounded border border-[var(--pq-border-subtle)] bg-[var(--pq-hover)] px-1.5 text-[11px] font-normal leading-none text-[var(--pq-text-muted)]"
+                  className="inline-flex min-h-[22px] max-w-[180px] items-center rounded border border-[var(--pq-border-subtle)] bg-[var(--pq-hover)] px-1.5 py-0.5 text-[11px] font-normal leading-normal text-[var(--pq-text-muted)]"
                 >
-                  <span className="truncate">{tag.name}</span>
+                  <span className="truncate leading-normal">{tag.name}</span>
                 </span>
               ))}
               {overflowTags.length > 0 ? (
                 <span
                   data-paper-tag-overflow
                   title={overflowTags.map((tag) => tag.name).join(' · ')}
-                  className="inline-flex h-5 items-center px-1 text-[11px] font-medium leading-none tabular-nums text-[var(--pq-text-faint)]"
+                  className="inline-flex min-h-[22px] items-center px-1 py-0.5 text-[11px] font-medium leading-normal tabular-nums text-[var(--pq-text-faint)]"
                 >
                   +{overflowTags.length}
                 </span>

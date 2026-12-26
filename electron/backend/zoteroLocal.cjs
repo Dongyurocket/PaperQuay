@@ -54,6 +54,17 @@ const HYDRATED_FIELD_NAMES = [
   'date',
   'DOI',
   'publicationTitle',
+  'proceedingsTitle',
+  'bookTitle',
+  'volume',
+  'issue',
+  'pages',
+  'ISSN',
+  'ISBN',
+  'publisher',
+  'institution',
+  'university',
+  'reportNumber',
   'abstractNote',
   'url',
   'language',
@@ -64,6 +75,17 @@ let activeSnapshots = 0;
 let totalSnapshotsCreated = 0;
 let totalQueriesExecuted = 0;
 const snapshotWaiters = [];
+/** @type {Set<string>} */
+const activeSyncDataDirs = new Set();
+
+function escapeSqlLike(value) {
+  return String(value ?? '').replace(/[\\%_]/g, '\\$&');
+}
+
+function syncLockKeyForDir(dataDir) {
+  const resolved = path.resolve(dataDir);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
 
 function getLocalZoteroTelemetry() {
   return {
@@ -232,9 +254,12 @@ function candidateLocalZoteroProfileDirs() {
   const macProfiles = home
     ? path.join(home, 'Library', 'Application Support', 'Zotero', 'Profiles')
     : '';
+  const linuxProfiles = home
+    ? path.join(home, '.zotero', 'zotero')
+    : '';
   const candidates = [];
 
-  for (const profilesDir of [appDataProfiles, macProfiles]) {
+  for (const profilesDir of [appDataProfiles, macProfiles, linuxProfiles]) {
     if (!profilesDir) continue;
     try {
       for (const entry of fs.readdirSync(profilesDir, { withFileTypes: true })) {
@@ -316,10 +341,46 @@ function defaultZoteroDataDirs() {
   ].filter(Boolean);
 }
 
-function zoteroPreferenceFiles(dataDir) {
-  const files = [path.join(dataDir, 'prefs.js')];
+function isInsideAnyRoot(targetPath, roots) {
+  if (!targetPath || !Array.isArray(roots) || roots.length === 0) return false;
+  const resolved = path.resolve(targetPath);
+  const real = safeRealpathSync(resolved) ?? resolved;
+  return roots.some((root) => {
+    const cleaned = cleanString(root);
+    if (!cleaned) return false;
+    const resolvedRoot = path.resolve(cleaned);
+    const realRoot = safeRealpathSync(resolvedRoot) ?? resolvedRoot;
+    return (
+      isWithinRoot(resolved, resolvedRoot) ||
+      isWithinRoot(real, resolvedRoot) ||
+      isWithinRoot(real, realRoot)
+    );
+  });
+}
+
+/**
+ * 仅从官方 Zotero Profiles 目录读取 `prefs.js`，绝不信任任意非官方 `dataDir`
+ * 或应用可写目录内伪造的 `prefs.js`（防止借 `baseAttachmentPath` 逃逸读取任意文件）。
+ *
+ * @param {string} _dataDir
+ * @param {{ forbiddenWritableRoots?: string[] }} [options]
+ */
+function zoteroPreferenceFiles(_dataDir, options = {}) {
+  const { forbiddenWritableRoots = [] } = options;
+  const files = [];
   for (const profileDir of candidateLocalZoteroProfileDirs()) {
-    files.push(path.join(profileDir, 'prefs.js'));
+    if (!profileDir || isUncPath(profileDir) || hasUnsafePathSyntax(profileDir)) continue;
+    const realProfileDir = safeRealpathSync(profileDir);
+    if (!realProfileDir) continue;
+    if (isInsideAnyRoot(profileDir, forbiddenWritableRoots) || isInsideAnyRoot(realProfileDir, forbiddenWritableRoots)) {
+      continue;
+    }
+    const prefsPath = path.join(profileDir, 'prefs.js');
+    if (!isReadableFile(prefsPath)) continue;
+    const realPrefs = safeRealpathSync(prefsPath);
+    if (!realPrefs || !isWithinRoot(realPrefs, realProfileDir)) continue;
+    if (isInsideAnyRoot(realPrefs, forbiddenWritableRoots)) continue;
+    files.push(prefsPath);
   }
 
   const seen = new Set();
@@ -331,27 +392,40 @@ function zoteroPreferenceFiles(dataDir) {
   });
 }
 
-function readBaseAttachmentPath(dataDir) {
+/**
+ * @param {string} dataDir
+ * @param {{ forbiddenWritableRoots?: string[] }} [options]
+ */
+function readBaseAttachmentPath(dataDir, options = {}) {
+  const { forbiddenWritableRoots = [] } = options;
   const candidates = [];
   const defaultDataDir = defaultZoteroDataDirs().some((candidate) => samePath(candidate, dataDir));
 
-  for (const prefsFile of zoteroPreferenceFiles(dataDir)) {
+  for (const prefsFile of zoteroPreferenceFiles(dataDir, { forbiddenWritableRoots })) {
     const basePath = expandHomePath(readZoteroPreference(prefsFile, 'extensions.zotero.baseAttachmentPath'));
-    if (!basePath) continue;
+    if (!basePath || isUncPath(basePath) || hasUnsafePathSyntax(basePath)) continue;
+    if (isInsideAnyRoot(basePath, forbiddenWritableRoots)) continue;
 
     const configuredDataDir = expandHomePath(readZoteroPreference(prefsFile, 'extensions.zotero.dataDir'));
+    const hasConfiguredDataDir = Boolean(configuredDataDir);
     const matchesDataDir = configuredDataDir
       ? samePath(configuredDataDir, dataDir)
       : defaultDataDir || samePath(path.dirname(prefsFile), dataDir);
-    candidates.push({ basePath, matchesDataDir });
+    candidates.push({ basePath, matchesDataDir, hasConfiguredDataDir });
   }
 
   return candidates.find((candidate) => candidate.matchesDataDir)?.basePath
-    ?? candidates[0]?.basePath
+    ?? candidates.find((candidate) => !candidate.hasConfiguredDataDir)?.basePath
     ?? '';
 }
 
-async function withLocalZoteroDatabase(dataDirInput, callback) {
+/**
+ * @param {string} dataDirInput
+ * @param {(db: any, dataDir: string, baseAttachmentPath: string) => any} callback
+ * @param {{ forbiddenWritableRoots?: string[] }} [options]
+ */
+async function withLocalZoteroDatabase(dataDirInput, callback, options = {}) {
+  const { forbiddenWritableRoots = [] } = options;
   const dataDir = resolveLocalZoteroDataDir(dataDirInput);
   const source = path.join(dataDir, 'zotero.sqlite');
   const tempDir = path.join(os.tmpdir(), 'paperquay-zotero');
@@ -363,7 +437,7 @@ async function withLocalZoteroDatabase(dataDirInput, callback) {
   try {
     sqlitePath = await createConsistentSnapshot(source, tempDir);
     db = openReadOnlyDatabase(sqlitePath);
-    const baseAttachmentPath = readBaseAttachmentPath(dataDir);
+    const baseAttachmentPath = readBaseAttachmentPath(dataDir, { forbiddenWritableRoots });
     return await callback(createQueryDatabase(db), dataDir, baseAttachmentPath);
   } finally {
     if (db) db.close();
@@ -698,6 +772,43 @@ function hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rawRows) {
     }
   }
 
+  /** @type {Map<number, string[]>} */
+  const tagsByItemId = new Map();
+  for (let offset = 0; offset < creatorItemIds.length; offset += HYDRATION_BATCH_SIZE) {
+    const chunk = creatorItemIds.slice(offset, offset + HYDRATION_BATCH_SIZE);
+    const idPlaceholders = chunk.map(() => '?').join(',');
+    let tagRows = [];
+    try {
+      tagRows = rows(db, `
+        select
+          it.itemID as itemId,
+          coalesce(t.name, '') as name
+        from itemTags it
+        join tags t on t.tagID = it.tagID
+        where it.itemID in (${idPlaceholders})
+        order by it.itemID asc, lower(t.name) asc
+      `, chunk);
+    } catch (error) {
+      if (/no such table/i.test(String(error?.message ?? error))) {
+        break;
+      }
+      throw error;
+    }
+    for (const row of tagRows) {
+      const tagName = cleanString(row.name);
+      if (!tagName) continue;
+      const itemId = Number(row.itemId);
+      let list = tagsByItemId.get(itemId);
+      if (!list) {
+        list = [];
+        tagsByItemId.set(itemId, list);
+      }
+      if (!list.some((existing) => existing.toLowerCase() === tagName.toLowerCase())) {
+        list.push(tagName);
+      }
+    }
+  }
+
   return rawRows.map((row) => {
     const attachmentItemId = Number(row.attachmentItemId);
     const parentItemId = row.parentItemId == null ? null : Number(row.parentItemId);
@@ -711,11 +822,22 @@ function hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rawRows) {
       || 'Untitled PDF';
     const authors = authorsByItemId.get(metadataItemId) ?? [];
     const doi = cleanString(metaFields.DOI);
-    const publication = cleanString(metaFields.publicationTitle);
+    const publication = cleanString(metaFields.publicationTitle)
+      || cleanString(metaFields.proceedingsTitle)
+      || cleanString(metaFields.bookTitle);
+    const volume = cleanString(metaFields.volume);
+    const issue = cleanString(metaFields.issue);
+    const pages = cleanString(metaFields.pages);
+    const issn = cleanString(metaFields.ISSN);
+    const isbn = cleanString(metaFields.ISBN);
+    const publisher = cleanString(metaFields.publisher);
+    const institution = cleanString(metaFields.institution) || cleanString(metaFields.university);
+    const reportNumber = cleanString(metaFields.reportNumber);
     const abstractNote = cleanString(metaFields.abstractNote);
     const url = cleanString(metaFields.url);
     const language = cleanString(metaFields.language);
     const extra = cleanString(metaFields.extra);
+    const tags = tagsByItemId.get(metadataItemId) ?? [];
 
     return {
       itemKey: String(row.itemKey),
@@ -725,10 +847,19 @@ function hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rawRows) {
       year: yearFromDate(metaFields.date ?? null),
       doi: doi || undefined,
       publication: publication || undefined,
+      volume: volume || undefined,
+      issue: issue || undefined,
+      pages: pages || undefined,
+      issn: issn || undefined,
+      isbn: isbn || undefined,
+      publisher: publisher || undefined,
+      institution: institution || undefined,
+      reportNumber: reportNumber || undefined,
       abstractNote: abstractNote || undefined,
       url: url || undefined,
       language: language || undefined,
       extra: extra || undefined,
+      tags,
       itemType: cleanString(row.itemType) || 'attachment',
       attachmentKey,
       attachmentTitle: undefined,
@@ -886,14 +1017,20 @@ function queryCollectionKeysByItemKeys(db, itemKeys) {
   return mapping;
 }
 
-async function listLocalCollections(options = {}) {
-  return withLocalZoteroDatabase(options.dataDir, (db) => queryLocalCollections(db));
+function localDbOptions(options) {
+  return {
+    forbiddenWritableRoots: Array.isArray(options?.forbiddenWritableRoots)
+      ? options.forbiddenWritableRoots
+      : [],
+  };
 }
 
-async function listLocalLibraryItems(options = {}) {
-  return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
-    const limit = normalizeLimit(options.limit);
-    const query = withOptionalLimit(`
+async function listLocalCollections(options = {}) {
+  return withLocalZoteroDatabase(options.dataDir, (db) => queryLocalCollections(db), localDbOptions(options));
+}
+
+function queryLocalLibraryItems(db, dataDir, baseAttachmentPath, limit) {
+  const query = withOptionalLimit(`
       select distinct
         attachment.itemID as attachmentItemId,
         attachment.key as attachmentKey,
@@ -914,8 +1051,14 @@ async function listLocalLibraryItems(options = {}) {
       order by attachment.dateModified desc
     `, limit);
 
-    return hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rows(db, query.sql, query.params));
-  });
+  return hydrateLocalLibraryItems(db, dataDir, baseAttachmentPath, rows(db, query.sql, query.params));
+}
+
+async function listLocalLibraryItems(options = {}) {
+  return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
+    const limit = normalizeLimit(options.limit);
+    return queryLocalLibraryItems(db, dataDir, baseAttachmentPath, limit);
+  }, localDbOptions(options));
 }
 
 async function listLocalCollectionItems(options = {}) {
@@ -925,7 +1068,7 @@ async function listLocalCollectionItems(options = {}) {
   return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
     const limit = normalizeLimit(options.limit);
     return queryLocalCollectionItems(db, dataDir, baseAttachmentPath, collectionKey, limit);
-  });
+  }, localDbOptions(options));
 }
 
 async function listRelatedNotes(options = {}) {
@@ -939,7 +1082,7 @@ async function listRelatedNotes(options = {}) {
     const noteItems = loadRelatedNoteItems(db, Number(parent.itemId), itemKey);
     const fileNotes = await loadRelatedFileNotes(db, dataDir, baseAttachmentPath, Number(parent.itemId), itemKey);
     return [...noteItems, ...fileNotes];
-  });
+  }, localDbOptions(options));
 }
 
 async function getLocalItemsByKeys(options = {}) {
@@ -950,18 +1093,59 @@ async function getLocalItemsByKeys(options = {}) {
 
   return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) =>
     queryLocalItemsByKeys(db, dataDir, baseAttachmentPath, itemKeys),
-  );
+  localDbOptions(options));
 }
 
 async function listCollectionKeysByItemKeys(options = {}, itemKeys = []) {
   const keys = Array.isArray(itemKeys) ? itemKeys.map(cleanString).filter(Boolean) : [];
   if (keys.length === 0) return {};
-  return withLocalZoteroDatabase(options.dataDir, (db) => queryCollectionKeysByItemKeys(db, keys));
+  return withLocalZoteroDatabase(options.dataDir, (db) => queryCollectionKeysByItemKeys(db, keys), localDbOptions(options));
+}
+
+function buildSyncCollectionBuckets(candidates, collections, collectionKeysByItemKey) {
+  /** @type {Record<string, any[]>} */
+  const itemsByCollectionKey = {};
+  for (const collection of collections) {
+    itemsByCollectionKey[collection.collectionKey] = [];
+  }
+  /** @type {any[]} */
+  const unfiledItems = [];
+  /** @type {Map<string, Set<string>>} */
+  const seenByCollection = new Map();
+
+  for (const item of candidates) {
+    const identity = cleanString(item.attachmentKey) || cleanString(item.localPdfPath) || cleanString(item.itemKey);
+    const matchedKeys = [...new Set([
+      ...(Array.isArray(collectionKeysByItemKey[item.attachmentKey]) ? collectionKeysByItemKey[item.attachmentKey] : []),
+      ...(Array.isArray(collectionKeysByItemKey[item.itemKey]) ? collectionKeysByItemKey[item.itemKey] : []),
+    ])];
+
+    if (matchedKeys.length === 0) {
+      unfiledItems.push(item);
+      continue;
+    }
+
+    for (const colKey of matchedKeys) {
+      if (!itemsByCollectionKey[colKey]) {
+        itemsByCollectionKey[colKey] = [];
+      }
+      let seen = seenByCollection.get(colKey);
+      if (!seen) {
+        seen = new Set();
+        seenByCollection.set(colKey, seen);
+      }
+      if (identity && seen.has(identity)) continue;
+      if (identity) seen.add(identity);
+      itemsByCollectionKey[colKey].push(item);
+    }
+  }
+
+  return { itemsByCollectionKey, unfiledItems };
 }
 
 /**
- * 单次快照内完成同步所需的候选条目、集合树与条目集合归属反查，
- * 将 O(Collections) 次全库 VACUUM INTO 快照降至 1 次。
+ * 单次快照内完成同步所需的候选条目、集合树、条目集合归属反查与未归档拆分，
+ * 将 O(Collections + 2) 次全库 VACUUM INTO 快照降至 1 次，并带同目录防重入锁。
  */
 async function loadLocalSyncSnapshot(options = {}) {
   const itemKeys = Array.isArray(options.itemKeys)
@@ -969,42 +1153,91 @@ async function loadLocalSyncSnapshot(options = {}) {
     : [];
   const collectionKey = cleanString(options.collectionKey);
   const includeCollections = options.includeCollections !== false;
+  const limit = normalizeLimit(options.limit);
 
-  return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
-    let candidates = [];
-    if (itemKeys.length > 0) {
-      candidates = queryLocalItemsByKeys(db, dataDir, baseAttachmentPath, itemKeys);
-    } else if (collectionKey) {
-      candidates = queryLocalCollectionItems(db, dataDir, baseAttachmentPath, collectionKey, null);
-    }
+  const resolvedDataDir = resolveLocalZoteroDataDir(options.dataDir);
+  const lockKey = syncLockKeyForDir(resolvedDataDir);
+  if (activeSyncDataDirs.has(lockKey)) {
+    throw Object.assign(
+      new Error('Zotero sync is already in progress for this data directory'),
+      { code: 'ZOTERO_SYNC_IN_PROGRESS' },
+    );
+  }
+  activeSyncDataDirs.add(lockKey);
 
-    if (!includeCollections || candidates.length === 0) {
+  const snapshotsBefore = totalSnapshotsCreated;
+  try {
+    return await withLocalZoteroDatabase(resolvedDataDir, (db, dataDir, baseAttachmentPath) => {
+      let candidates = [];
+      if (itemKeys.length > 0) {
+        candidates = queryLocalItemsByKeys(db, dataDir, baseAttachmentPath, itemKeys);
+      } else if (collectionKey) {
+        candidates = queryLocalCollectionItems(db, dataDir, baseAttachmentPath, collectionKey, limit);
+      } else {
+        candidates = queryLocalLibraryItems(db, dataDir, baseAttachmentPath, limit);
+      }
+
+      const snapshotsCreated = totalSnapshotsCreated - snapshotsBefore;
+      if (!includeCollections) {
+        return {
+          candidates,
+          allItems: candidates,
+          collections: [],
+          collectionKeysByItemKey: {},
+          itemsByCollectionKey: {},
+          unfiledItems: [],
+          snapshotsCreated,
+        };
+      }
+
+      const collections = queryLocalCollections(db);
+      if (candidates.length === 0) {
+        const { itemsByCollectionKey, unfiledItems } = buildSyncCollectionBuckets([], collections, {});
+        return {
+          candidates,
+          allItems: candidates,
+          collections,
+          collectionKeysByItemKey: {},
+          itemsByCollectionKey,
+          unfiledItems,
+          snapshotsCreated,
+        };
+      }
+
+      /** @type {Record<string, string[]>} */
+      let collectionKeysByItemKey = {};
+      if (collectionKey) {
+        for (const item of candidates) {
+          if (item.attachmentKey) collectionKeysByItemKey[item.attachmentKey] = [collectionKey];
+          if (item.itemKey) collectionKeysByItemKey[item.itemKey] = [collectionKey];
+        }
+      } else {
+        const lookupKeys = [];
+        for (const item of candidates) {
+          if (item.itemKey) lookupKeys.push(item.itemKey);
+          if (item.attachmentKey) lookupKeys.push(item.attachmentKey);
+        }
+        collectionKeysByItemKey = queryCollectionKeysByItemKeys(db, lookupKeys);
+      }
+
+      const { itemsByCollectionKey, unfiledItems } = buildSyncCollectionBuckets(
+        candidates,
+        collections,
+        collectionKeysByItemKey,
+      );
       return {
         candidates,
-        collections: [],
-        collectionKeysByItemKey: {},
+        allItems: candidates,
+        collections,
+        collectionKeysByItemKey,
+        itemsByCollectionKey,
+        unfiledItems,
+        snapshotsCreated,
       };
-    }
-
-    const collections = queryLocalCollections(db);
-    if (collectionKey) {
-      /** @type {Record<string, string[]>} */
-      const byKey = {};
-      for (const item of candidates) {
-        if (item.attachmentKey) byKey[item.attachmentKey] = [collectionKey];
-        if (item.itemKey) byKey[item.itemKey] = [collectionKey];
-      }
-      return { candidates, collections, collectionKeysByItemKey: byKey };
-    }
-
-    const lookupKeys = [];
-    for (const item of candidates) {
-      if (item.itemKey) lookupKeys.push(item.itemKey);
-      if (item.attachmentKey) lookupKeys.push(item.attachmentKey);
-    }
-    const collectionKeysByItemKey = queryCollectionKeysByItemKeys(db, lookupKeys);
-    return { candidates, collections, collectionKeysByItemKey };
-  });
+    }, localDbOptions(options));
+  } finally {
+    activeSyncDataDirs.delete(lockKey);
+  }
 }
 
 async function searchLocalLibraryItems(options = {}) {
@@ -1014,11 +1247,11 @@ async function searchLocalLibraryItems(options = {}) {
 
   return withLocalZoteroDatabase(options.dataDir, (db, dataDir, baseAttachmentPath) => {
     const canPushSqlFilter = Boolean(queryText) && !queryText.includes(',') && !queryText.includes('et al');
-    const likePattern = `%${queryText}%`;
+    const likePattern = `%${escapeSqlLike(queryText)}%`;
     const whereExtra = canPushSqlFilter
       ? `
         and (
-          lower(coalesce(parent.key, attachment.key)) like ?
+          lower(coalesce(parent.key, attachment.key)) like ? escape '\\'
           or exists (
             select 1
             from itemData id
@@ -1026,14 +1259,14 @@ async function searchLocalLibraryItems(options = {}) {
             join itemDataValues idv on idv.valueID = id.valueID
             where id.itemID in (coalesce(ia.parentItemID, ia.itemID), ia.itemID)
               and f.fieldName in ('title', 'date', 'DOI')
-              and lower(idv.value) like ?
+              and lower(idv.value) like ? escape '\\'
           )
           or exists (
             select 1
             from itemCreators ic
             join creators c on c.creatorID = ic.creatorID
             where ic.itemID = coalesce(ia.parentItemID, ia.itemID)
-              and lower(trim(coalesce(c.firstName, '') || ' ' || coalesce(c.lastName, ''))) like ?
+              and lower(trim(coalesce(c.firstName, '') || ' ' || coalesce(c.lastName, ''))) like ? escape '\\'
           )
         )`
       : '';
@@ -1108,13 +1341,15 @@ async function searchLocalLibraryItems(options = {}) {
     }
 
     return items.slice(0, limit);
-  });
+  }, localDbOptions(options));
 }
 
 module.exports = {
   MAX_RELATED_FILE_NOTE_BYTES,
   candidateLocalZoteroDirs,
+  candidateLocalZoteroProfileDirs,
   detectLocalZoteroDataDir,
+  escapeSqlLike,
   getLocalZoteroTelemetry,
   hydrateLocalLibraryItems,
   listCollectionKeysByItemKeys,
@@ -1124,8 +1359,10 @@ module.exports = {
   listRelatedNotes,
   loadLocalSyncSnapshot,
   getLocalItemsByKeys,
+  readBaseAttachmentPath,
   resetLocalZoteroTelemetry,
   resolveLocalAttachmentPath,
   resolveLocalZoteroDataDir,
   searchLocalLibraryItems,
+  zoteroPreferenceFiles,
 };

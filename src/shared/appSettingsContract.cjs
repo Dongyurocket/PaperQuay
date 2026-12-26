@@ -27,6 +27,7 @@ const SETTING_KEYS = Object.freeze([
   'qaRetrievalMode',
   'qaMaxRounds',
   'ragSourceMode',
+  'ragVectorQuantization',
   'ragAutoIndexAfterParse',
   'ragAutoRetryFailed',
   'ragAutoRetryMaxAttempts',
@@ -41,6 +42,7 @@ const SETTING_KEYS = Object.freeze([
   'smoothScroll',
   'compactReading',
   'readerFontFamily',
+  'pdfReadingAppearance',
   'showBlockMeta',
   'hidePageDecorationsInBlockView',
   'softPageShadow',
@@ -84,6 +86,9 @@ const SETTING_KEYS = Object.freeze([
   'qaQuickTemplates',
   'qaCustomResearchSkills',
   'qaActivePresetId',
+  'aiRepairPresetId',
+  'aiRepairConcurrency',
+  'aiRepairLowReasoning',
   'noteCitationStyle',
   'notesVaultAutoSyncEnabled',
   'notesVaultAutoSyncIntervalMinutes',
@@ -93,6 +98,7 @@ const SECRET_KEYS = Object.freeze([
   'retainPdfPaddleToken',
   'retainPdfMineruToken',
   'retainPdfTranslationApiKey',
+  'openAlexApiKey',
   'mineruApiToken',
   'translationApiKey',
   'summaryApiKey',
@@ -103,6 +109,7 @@ const SECRET_KEYS = Object.freeze([
 ]);
 
 const NOTE_CITATION_STYLES = Object.freeze(['gbt7714', 'apa7', 'ieee']);
+const PDF_READING_APPEARANCES = Object.freeze(['original', 'dim', 'sepia', 'dark-invert']);
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -284,6 +291,7 @@ function mergeLegacyAppSettings(document, legacy = {}, { legacyZoteroDir = '' } 
 module.exports = {
   APP_SETTINGS_VERSION,
   NOTE_CITATION_STYLES,
+  PDF_READING_APPEARANCES,
   SECRET_KEYS,
   SETTING_KEYS,
   assertSettingsRevision,

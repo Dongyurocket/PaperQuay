@@ -1,3 +1,7 @@
+import { findTextMathSpans } from '../../../utils/safeHtml';
+import { excerptDisplayText } from '../notesTiptap';
+import { anchorDeletionGuard } from './anchorDeletionGuard';
+import type { MathTarget } from './MathEditor';
 import { mergeAttributes, Node as TiptapNode } from '@tiptap/core';
 import CharacterCount from '@tiptap/extension-character-count';
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
@@ -122,6 +126,16 @@ interface NoteAnchorBlockOptions {
   onClick: ((anchorId: string) => void) | null;
 }
 
+function compactExcerpt(text: string) {
+  const lines = text.split('\n', 6).join('\n');
+  let end = Math.min(lines.length, 360);
+  if (end >= text.length) return text;
+  for (const span of findTextMathSpans(text)) {
+    if (span.start < end && end < span.end) end = span.end;
+  }
+  return end < text.length ? text.slice(0, end).trimEnd() + '…' : text;
+}
+
 function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
   const l = useLocaleText();
   const anchorId = String(node.attrs.anchorId || '');
@@ -132,7 +146,7 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
     normalizeAnchorSourceTitle(String(node.attrs.sourceTitle || ''), sourceLabel),
     l,
   );
-  const excerpt = String(node.attrs.excerpt || '');
+  const excerpt = excerptDisplayText(String(node.attrs.excerpt || ''));
   const blockIds = (Array.isArray(node.attrs.blockIds) ? node.attrs.blockIds : [])
     .filter((value: unknown): value is string => typeof value === 'string' && value.trim().length > 0);
   const compactCharCount = excerpt.length >= 1_000
@@ -141,13 +155,14 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
   const expandLabel = blockIds.length > 1
     ? l(
         `展开原文（${blockIds.length} 块 · ${compactCharCount} 字符）`,
-        `Expand source (${blockIds.length} blocks · ${compactCharCount} chars)`,
+        `Expand original (${blockIds.length} blocks · ${compactCharCount} chars)`,
       )
     : l(
         `展开原文（${compactCharCount} 字符）`,
-        `Expand source (${compactCharCount} chars)`,
+        `Expand original (${compactCharCount} chars)`,
       );
-  const collapsible = excerpt.length > 360 || excerpt.split(/\r?\n/).length > 6;
+  const preview = compactExcerpt(excerpt);
+  const collapsible = preview !== excerpt;
   const [expanded, setExpanded] = useState(false);
   const aiEnhanced = isAiEnhancedAnchor({ aiEnhanced: node.attrs.aiEnhanced === true });
   const provenanceLabel = noteAnchorProvenanceLabel({ aiEnhanced }, l);
@@ -162,34 +177,32 @@ function NoteAnchorBlockView({ node, selected, extension }: NodeViewProps) {
       spellCheck={false}
     >
       <blockquote
-        className={cn(
-          'pq-note-anchor-card-quote',
-          collapsible && !expanded && 'max-h-36 overflow-hidden',
-          collapsible && expanded && 'max-h-[480px] overflow-y-auto',
-        )}
+        className="pq-note-anchor-card-quote"
         contentEditable={false}
       >
         <span aria-hidden="true">“</span>
-        {excerpt ? <NoteMathText value={excerpt} /> : l('无摘录文本', 'No excerpt text')}
+        {excerpt ? <NoteMathText value={expanded ? excerpt : preview} /> : l('无摘录文本', 'No excerpt text')}
         <span aria-hidden="true">”</span>
       </blockquote>
       {collapsible ? (
-        <Button
-          data-pq-selection-ignore="true"
-          className="select-none px-2 text-xs"
-          size="sm"
-          variant="ghost"
-          contentEditable={false}
-          aria-expanded={expanded}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            setExpanded((value) => !value);
-          }}
-        >
-          {expanded ? l('收起原文', 'Collapse source') : expandLabel}
-        </Button>
+        <div className="pq-note-excerpt-footer" contentEditable={false}>
+          <Button
+            data-pq-selection-ignore="true"
+            className="select-none px-2 text-xs"
+            size="sm"
+            variant="ghost"
+            contentEditable={false}
+            aria-expanded={expanded}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              setExpanded((value) => !value);
+            }}
+          >
+            {expanded ? l('收起原文', 'Collapse source') : expandLabel}
+          </Button>
+        </div>
       ) : null}
       <figcaption
         data-pq-selection-ignore="true"
@@ -402,8 +415,10 @@ export interface NoteEditorExtensionOptions {
   latestCandidatesRef: MutableRefObject<NoteEditorCandidateSources>;
   latestAnchorsRef: MutableRefObject<NoteAnchor[]>;
   latestCitationStyleRef: MutableRefObject<NoteCitationStyle>;
+  editMath?: (target: MathTarget) => void;
+  resolveTitleById?: (id: string) => string | undefined;
   jumpToAnchorId: (anchorId: string) => void;
-  onOpenNote?: (noteId: string) => void;
+  onOpenNote?: (noteId: string, heading?: string) => void;
   onTagClick?: (tag: string) => void;
   onPaperClick?: (paperId: string, location?: PaperReferenceLocation) => void;
   setReferencePickerOpen: (open: boolean) => void;
@@ -420,6 +435,8 @@ export function createNoteEditorExtensions({
   latestCandidatesRef,
   latestAnchorsRef,
   latestCitationStyleRef,
+  editMath,
+  resolveTitleById,
   jumpToAnchorId,
   onOpenNote,
   onTagClick,
@@ -429,6 +446,7 @@ export function createNoteEditorExtensions({
   onPageKindChange,
 }: NoteEditorExtensionOptions) {
   return [
+    anchorDeletionGuard,
     StarterKit.configure({
       codeBlock: false,
       link: false,
@@ -467,6 +485,7 @@ export function createNoteEditorExtensions({
     // Block formulas need display mode for constructs such as `\tag{4.24}`.
     // Keep inline formulas in the default inline mode so their layout is not changed.
     BlockMath.configure({
+      onClick: (node, pos) => editMath?.({ node, pos }),
       katexOptions: {
         displayMode: true,
         throwOnError: false,
@@ -476,6 +495,7 @@ export function createNoteEditorExtensions({
       },
     }),
     InlineMath.configure({
+      onClick: (node, pos) => editMath?.({ node, pos }),
       katexOptions: {
         displayMode: false,
         throwOnError: false,
@@ -522,6 +542,7 @@ export function createNoteEditorExtensions({
       onClick: jumpToAnchorId,
     }),
     WikiLink.configure({
+      resolveTitleById: (id) => resolveTitleById?.(id) ?? latestCandidatesRef.current.notes.find((item) => item.id === id)?.title,
       HTMLAttributes: { class: 'pq-tiptap-token pq-tiptap-wiki-link' },
       items: (query) => {
         const normalized = normalizeSuggestionQuery(query, ['[[']);
@@ -530,10 +551,13 @@ export function createNoteEditorExtensions({
           .filter((item) => item.id !== noteId)
           .filter((item) => !normalized || item.title.toLocaleLowerCase().includes(normalized));
         const total = matches.length;
+        const exact = matches.findIndex((item) => item.title.toLocaleLowerCase() === normalized);
+        if (exact > 0) matches.unshift(...matches.splice(exact, 1));
         const visible = matches.slice(0, WIKI_LINK_SUGGESTION_LIMIT);
         const remaining = total - visible.length;
         return visible.map((item, index): NoteSuggestionItem => {
-          const excerpt = item.contentText || item.excerpt || item.content || '';
+          const excerpt = (item.contentText || item.excerpt || item.content || '')
+            .replace(/@paper_[\w-]+/gi, '').trim();
           const overflowHint = remaining > 0 && index === visible.length - 1
             ? pickDocumentLocaleText(
                 `共 ${total} 条（还有 ${remaining} 条，继续输入筛选）`,
@@ -549,7 +573,7 @@ export function createNoteEditorExtensions({
           };
         });
       },
-      onClick: (noteId) => onOpenNote?.(noteId),
+      onClick: (noteId, _label, heading) => onOpenNote?.(noteId, heading),
     }),
     HashTag.configure({
       HTMLAttributes: { class: 'pq-tiptap-token pq-tiptap-hash-tag' },
@@ -590,7 +614,7 @@ export function createNoteEditorExtensions({
           .map((paper) => ({
             id: paper.id,
             label: paper.title || paper.id,
-            description: paper.authors.map((author) => author.name).join(', ') || paper.year || paper.id,
+            description: paper.authors.map((author) => author.name).join(', ') || paper.year || '',
           }));
       },
       onClick: (paperId, location) => onPaperClick?.(paperId, location),

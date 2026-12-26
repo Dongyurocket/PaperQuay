@@ -1602,73 +1602,87 @@ function Reader({ workspaceActive = true }: ReaderProps) {
           open={preferencesOpen}
           onClose={() => setPreferencesOpen(false)}
           preferredSection={preferredPreferencesSection}
-          settings={settings}
-          librarySettings={librarySettings}
-          zoteroLocalDataDir={zoteroLocalDataDir}
-          retainPdfCredentials={readerSecrets}
-          onRetainPdfCredentialChange={updateReaderSecret}
-          mineruApiToken={mineruApiToken}
-          translationApiKey={translationApiKey}
-          summaryApiKey={summaryApiKey}
-          embeddingApiKey={embeddingApiKey}
-          qaModelPresets={qaModelPresets}
-          zoteroApiKey={zoteroApiKey}
-          zoteroUserId={zoteroUserId}
-          libraryLoading={libraryLoading}
-          translating={activeReaderBridge?.translating ?? false}
-          translatedCount={activeReaderBridge?.translatedCount ?? 0}
-          onSettingChange={updateSetting}
-          onNativeLibrarySettingsChange={(patch) => void updateNativeLibrarySettings(patch)}
-          onSelectLibraryStorageDir={() => handleSelectLibraryStorageDir()}
-          onSelectTranslatedPdfStorageDir={() => handleSelectTranslatedPdfStorageDir()}
-          onZoteroLocalDataDirChange={setZoteroLocalDataDir}
-          onMineruApiTokenChange={(value) => updateReaderSecret('mineruApiToken', value)}
-          onRepairMineruCacheImages={() => void handleRepairMineruCacheImages()}
-          onTranslationApiKeyChange={(value) => updateReaderSecret('translationApiKey', value)}
-          onSummaryApiKeyChange={(value) => updateReaderSecret('summaryApiKey', value)}
-          onEmbeddingApiKeyChange={(value) => updateReaderSecret('embeddingApiKey', value)}
-          onZoteroApiKeyChange={(value) => updateReaderSecret('zoteroApiKey', value)}
-          onZoteroUserIdChange={(value) => updateReaderSecret('zoteroUserId', value)}
-          onDetectLocalZotero={() => void handleDetectLocalZotero()}
-          onSelectLocalZoteroDir={() => void handleSelectLocalZoteroDir()}
-          onReloadLocalZotero={() => void handleReloadLocalZotero()}
-          onImportLocalZotero={() => void handleImportLocalZoteroToNativeLibrary()}
-          onEnrichAllLibraryMetadata={emitLibraryMetadataEnrichRequest}
-          onSelectMineruCacheDir={() => handleSelectMineruCacheDir()}
-          onSelectRemotePdfDownloadDir={() => void handleSelectRemotePdfDownloadDir()}
-          onListLlmModels={handleListLlmModels}
-          onTestLlmConnection={handleTestLlmConnection}
-          onQaModelPresetAdd={addQaModelPreset}
-          onQaModelPresetRemove={removeQaModelPreset}
-          onQaModelPresetChange={updateQaModelPreset}
-          onTranslate={activeReaderBridge?.onTranslate}
-          onCancelTranslate={activeReaderBridge?.onCancelTranslate}
-          onClearTranslations={activeReaderBridge?.onClearTranslations}
-          onBatchMineruParse={() => void handleBatchMineruParse()}
-          onBatchGenerateSummaries={() => void handleBatchGenerateSummaries()}
-          onToggleBatchMineruPause={handleToggleBatchMineruPause}
-          onCancelBatchMineru={handleCancelBatchMineru}
-          onToggleBatchSummaryPause={handleToggleBatchSummaryPause}
-          onCancelBatchSummary={handleCancelBatchSummary}
-          batchMineruRunning={batchMineruRunning}
-          batchSummaryRunning={batchSummaryRunning}
-          batchMineruPaused={batchMineruPaused}
-          batchSummaryPaused={batchSummaryPaused}
-          batchMineruProgress={batchMineruProgress}
-          batchSummaryProgress={batchSummaryProgress}
-          ragIndexAvailable={ragIndexAvailable}
-          ragIndexOverview={ragIndexOverview}
-          ragIndexPaused={ragIndexPaused}
-          ragIndexProgress={ragIndexProgress}
-          ragIndexRunning={ragIndexRunning}
-          ragCheckingParseUpdated={ragCheckingParseUpdated}
-          ragStorageStats={ragStorageInfo}
-          ragCompacting={ragCompacting}
-          onBatchRagIndex={(options) => void handleBatchRagIndex(options)}
-          onCheckParseUpdatedRagIndexes={() => void handleCheckParseUpdatedRagIndexes()}
-          onCompactRagStorage={() => void handleCompactRagStorage()}
-          onToggleRagIndexPause={handleToggleRagIndexPause}
-          onCancelRagIndex={handleCancelRagIndex}
+          settingsState={{
+            settings,
+            onSettingChange: updateSetting,
+            onRepairMineruCacheImages: () => void handleRepairMineruCacheImages(),
+            onSelectMineruCacheDir: () => handleSelectMineruCacheDir(),
+            onSelectRemotePdfDownloadDir: () => void handleSelectRemotePdfDownloadDir(),
+          }}
+          libraryContext={{
+            librarySettings,
+            zoteroLocalDataDir,
+            openAlexApiKey: readerSecrets.openAlexApiKey ?? '',
+            onOpenAlexApiKeyChange: (value) => updateReaderSecret('openAlexApiKey', value),
+            zoteroApiKey,
+            zoteroUserId,
+            libraryLoading,
+            onNativeLibrarySettingsChange: (patch) => void updateNativeLibrarySettings(patch),
+            onSelectLibraryStorageDir: () => handleSelectLibraryStorageDir(),
+            onSelectTranslatedPdfStorageDir: () => handleSelectTranslatedPdfStorageDir(),
+            onZoteroLocalDataDirChange: setZoteroLocalDataDir,
+            onZoteroApiKeyChange: (value) => updateReaderSecret('zoteroApiKey', value),
+            onZoteroUserIdChange: (value) => updateReaderSecret('zoteroUserId', value),
+            onDetectLocalZotero: () => void handleDetectLocalZotero(),
+            onSelectLocalZoteroDir: () => void handleSelectLocalZoteroDir(),
+            onReloadLocalZotero: () => void handleReloadLocalZotero(),
+            onImportLocalZotero: () => void handleImportLocalZoteroToNativeLibrary(),
+            onEnrichAllLibraryMetadata: emitLibraryMetadataEnrichRequest,
+          }}
+          modelSettings={{
+            mineruApiToken,
+            summaryApiKey,
+            embeddingApiKey,
+            qaModelPresets,
+            onMineruApiTokenChange: (value) => updateReaderSecret('mineruApiToken', value),
+            onSummaryApiKeyChange: (value) => updateReaderSecret('summaryApiKey', value),
+            onEmbeddingApiKeyChange: (value) => updateReaderSecret('embeddingApiKey', value),
+            onListLlmModels: handleListLlmModels,
+            onTestLlmConnection: handleTestLlmConnection,
+            onQaModelPresetAdd: addQaModelPreset,
+            onQaModelPresetRemove: removeQaModelPreset,
+            onQaModelPresetChange: updateQaModelPreset,
+          }}
+          translationState={{
+            retainPdfCredentials: readerSecrets,
+            onRetainPdfCredentialChange: updateReaderSecret,
+            translationApiKey,
+            translating: activeReaderBridge?.translating ?? false,
+            translatedCount: activeReaderBridge?.translatedCount ?? 0,
+            onTranslationApiKeyChange: (value) => updateReaderSecret('translationApiKey', value),
+            onTranslate: activeReaderBridge?.onTranslate,
+            onCancelTranslate: activeReaderBridge?.onCancelTranslate,
+            onClearTranslations: activeReaderBridge?.onClearTranslations,
+          }}
+          batchActions={{
+            onBatchMineruParse: () => void handleBatchMineruParse(),
+            onBatchGenerateSummaries: () => void handleBatchGenerateSummaries(),
+            onToggleBatchMineruPause: handleToggleBatchMineruPause,
+            onCancelBatchMineru: handleCancelBatchMineru,
+            onToggleBatchSummaryPause: handleToggleBatchSummaryPause,
+            onCancelBatchSummary: handleCancelBatchSummary,
+            batchMineruRunning,
+            batchSummaryRunning,
+            batchMineruPaused,
+            batchSummaryPaused,
+            batchMineruProgress,
+            batchSummaryProgress,
+          }}
+          ragState={{
+            ragIndexAvailable,
+            ragIndexOverview,
+            ragIndexPaused,
+            ragIndexProgress,
+            ragIndexRunning,
+            ragCheckingParseUpdated,
+            ragStorageStats: ragStorageInfo,
+            ragCompacting,
+            onBatchRagIndex: (options) => void handleBatchRagIndex(options),
+            onCheckParseUpdatedRagIndexes: () => void handleCheckParseUpdatedRagIndexes(),
+            onCompactRagStorage: () => void handleCompactRagStorage(),
+            onToggleRagIndexPause: handleToggleRagIndexPause,
+            onCancelRagIndex: handleCancelRagIndex,
+          }}
         />
         {translatedPdfAttachDraft ? <TranslatedPdfLanguageConfirmDialog
           paperTitle={translatedPdfAttachDraft.item.title}

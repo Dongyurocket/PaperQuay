@@ -17,12 +17,18 @@
   Var /GLOBAL pqRetry
   StrCpy $pqRetry 0
 
+  ; 通过环境变量传递 $INSTDIR，避免路径含单引号（如 C:\Users\O'Brien\...）时破坏 PowerShell 单引号字符串或引发注入。
+  Push $0
+  StrCpy $0 "$INSTDIR"
+  System::Call 'kernel32::SetEnvironmentVariable(t "PAPERQUAY_INSTDIR", t r0)'
+  Pop $0
+
   pq_check_running:
     ; 只按可执行文件路径匹配本安装目录，不能按进程名兜底：
     ; 同一台机器可能同时装有正式版或 MCP server（进程名同样是 PaperQuay.exe），
     ; 按名 Kill 会误杀其它安装目录的进程，也会让临时目录安装被无关进程阻断。
-    ; 用父目录 -ieq $INSTDIR 做边界匹配：StartsWith 会把 PaperQuay Beta 当成 PaperQuay。
-    nsExec::Exec `"$PowerShellPath" -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and [IO.Path]::GetDirectoryName($$_.Path) -ieq '$INSTDIR'}).Count -gt 0) { exit 0 } else { exit 1 }"`
+    ; 用父目录 -ieq $$env:PAPERQUAY_INSTDIR 做边界匹配：StartsWith 会把 PaperQuay Beta 当成 PaperQuay。
+    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "if ((Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and [IO.Path]::GetDirectoryName($$_.Path) -ieq $$env:PAPERQUAY_INSTDIR}).Count -gt 0) { exit 0 } else { exit 1 }"`
     Pop $R0
     ${if} $R0 == 0
       Goto pq_found
@@ -34,6 +40,7 @@
     IntOp $pqRetry $pqRetry + 1
     ${if} $pqRetry > 4
       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "PaperQuay 的残留进程无法自动关闭。$\n请打开任务管理器，结束安装目录 $INSTDIR 下的 PaperQuay.exe 后点击“重试”。" IDRETRY pq_retry_reset
+      System::Call 'kernel32::SetEnvironmentVariable(t "PAPERQUAY_INSTDIR", i 0)'
       Quit
       pq_retry_reset:
         StrCpy $pqRetry 0
@@ -42,7 +49,7 @@
 
     DetailPrint "正在关闭残留的 PaperQuay 进程..."
     ; 按路径精确结束，避免误杀其他目录下的同名进程
-    nsExec::Exec `"$PowerShellPath" -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and [IO.Path]::GetDirectoryName($$_.Path) -ieq '$INSTDIR'} | % { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+    nsExec::Exec `"$PowerShellPath" -NoProfile -NonInteractive -C "Get-CimInstance -ClassName Win32_Process | ? {$$_.Path -and [IO.Path]::GetDirectoryName($$_.Path) -ieq $$env:PAPERQUAY_INSTDIR} | % { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
     Pop $R0
     ; 不再按进程名兜底 Kill：那会误杀其它安装目录的 PaperQuay/MCP 进程。
     ; 给进程退出和文件句柄释放留出时间
@@ -50,4 +57,5 @@
     Goto pq_check_running
 
   pq_not_running:
+    System::Call 'kernel32::SetEnvironmentVariable(t "PAPERQUAY_INSTDIR", i 0)'
 !macroend

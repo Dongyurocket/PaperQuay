@@ -247,3 +247,8 @@ export function buildNotesIndexDoneMessage(
     `Note index complete: ${status.completed} notes, ${status.failed} failed${suffix}`,
   );
 }
+
+export function noteRecallLabel(channels: readonly string[], l: LocaleText) {
+  if (channels.includes('vector')) return channels.length > 1 ? l('混合', 'Hybrid') : l('语义', 'Semantic');
+  return channels.includes('fts') ? 'FTS' : l('关键词', 'Keyword');
+}

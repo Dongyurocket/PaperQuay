@@ -25,13 +25,19 @@ function readStoredMode(): ThemeMode {
 
 function resolveTheme(mode: ThemeMode): ResolvedTheme {
   if (mode === 'system') {
-    return window.matchMedia(DARK_MEDIA_QUERY).matches ? 'dark' : 'light';
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia(DARK_MEDIA_QUERY).matches ? 'dark' : 'light';
+    }
+    return 'light';
   }
 
   return mode;
 }
 
 function applyHtmlClass(resolved: ResolvedTheme) {
+  if (typeof document === 'undefined' || !document.documentElement) {
+    return;
+  }
   document.documentElement.classList.toggle('dark', resolved === 'dark');
 }
 
@@ -57,7 +63,11 @@ export const useThemeStore = create<ThemeState>()((set, get) => {
 
   applyHtmlClass(initialResolved);
 
-  if (typeof window !== 'undefined' && !mediaQueryListenerBound) {
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    !mediaQueryListenerBound
+  ) {
     mediaQueryList = window.matchMedia(DARK_MEDIA_QUERY);
     mediaQueryChangeHandler = () => {
       const current = get();

@@ -1,8 +1,7 @@
-const fs = require('node:fs');
 const path = require('node:path');
 const { cleanString } = require('./utils.cjs');
 const { comparablePath, isWithinRoot } = require('../shared/pathUtils.cjs');
-const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
+const { canonicalizeExistingAncestor, hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
 const {
   downloadZoteroAttachmentPdf,
   listZoteroLibraryItems,
@@ -15,72 +14,114 @@ const {
   listLocalLibraryItems,
   listLocalCollectionItems,
   listRelatedNotes,
+  loadLocalSyncSnapshot,
 } = require('./zoteroLocal.cjs');
 
 function canonicalizePath(targetPath) {
-  const absolute = path.resolve(targetPath);
-  try {
-    return fs.realpathSync.native ? fs.realpathSync.native(absolute) : fs.realpathSync(absolute);
-  } catch {
-    return absolute;
-  }
+  return canonicalizeExistingAncestor(path.resolve(targetPath));
 }
 
-function createZoteroCommands(context) {
-  const { appPaths, appSettings, fileCommands, pathPolicy, store } = context;
-
-  function forbiddenAppWritableRoots() {
-    const roots = [];
-    const dataDir = cleanString(appPaths?.dataDir);
-    const settings = typeof store?.loadSettings === 'function' ? (store.loadSettings() ?? {}) : {};
-    const candidates = [
-      dataDir,
-      appPaths?.mineruCacheDir,
-      appPaths?.remotePdfDownloadDir,
-      appPaths?.parseEditsDir,
-      settings.storageDir,
-      dataDir ? path.join(dataDir, 'paperquay-data') : '',
-    ];
-    for (const candidate of candidates) {
-      const cleaned = cleanString(candidate);
-      if (!cleaned) continue;
-      roots.push(path.resolve(cleaned));
-      const canonical = canonicalizePath(cleaned);
-      if (!roots.includes(canonical)) roots.push(canonical);
+/**
+ * 收集所有禁止作为 Zotero 数据目录或 prefs.js 来源的可写根：
+ * 包括应用数据/缓存目录、文库/译版/笔记 Vault 目录，以及 `pathPolicy.writeRoots()` 的全部项。
+ *
+ * @param {{
+ *   appPaths?: Record<string, any>;
+ *   pathPolicy?: Record<string, any>;
+ *   store?: Record<string, any>;
+ * }} [options]
+ */
+function collectForbiddenZoteroWritableRoots(options = {}) {
+  const { appPaths, pathPolicy, store } = options;
+  const roots = [];
+  const seen = new Set();
+  const addRoot = (candidate) => {
+    const cleaned = cleanString(candidate);
+    if (!cleaned || isUncPath(cleaned) || hasUnsafePathSyntax(cleaned)) return;
+    for (const variant of [path.resolve(cleaned), canonicalizePath(cleaned)]) {
+      const key = comparablePath(variant);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      roots.push(variant);
     }
-    return roots;
+  };
+
+  const dataDir = cleanString(appPaths?.dataDir);
+  let settings = {};
+  try {
+    settings = typeof store?.loadSettings === 'function' ? (store.loadSettings() ?? {}) : {};
+  } catch {
+    settings = {};
   }
 
-  /**
-   * 校验渲染层传入的 Zotero 本地数据目录：
-   * - 拒绝 UNC / 设备路径 / ADS（在任何 fs 访问之前拦截）
-   * - 拒绝落入渲染层可写的应用数据/缓存/文库目录内
-   * - 仅允许未指定（走默认探测）、默认候选目录、已持久化的主进程 `appSettings.zoteroLocalDataDir`、
-   *   或经 `zotero_select_local_data_dir` 对话框确认的 `approvedZoteroDirs`
-   */
-  function assertAuthorizedZoteroDataDir(requestedDir) {
-    const raw = cleanString(requestedDir);
-    if (!raw) return '';
-    if (isUncPath(raw) || hasUnsafePathSyntax(raw)) {
-      throw new Error(`Unsafe Zotero data directory path: ${raw}`);
+  for (const candidate of [
+    dataDir,
+    appPaths?.mineruCacheDir,
+    appPaths?.remotePdfDownloadDir,
+    appPaths?.parseEditsDir,
+    settings.storageDir,
+    settings.translatedPdfDir,
+    settings.notesVaultDir,
+    dataDir ? path.join(dataDir, 'paperquay-data') : '',
+  ]) {
+    addRoot(candidate);
+  }
+
+  if (typeof pathPolicy?.writeRoots === 'function') {
+    for (const writeRoot of pathPolicy.writeRoots()) {
+      addRoot(writeRoot);
     }
+  }
 
-    const canonical = canonicalizePath(raw);
-    const writableRoots = forbiddenAppWritableRoots();
-    if (writableRoots.some((root) => isWithinRoot(canonical, root))) {
-      throw new Error(`Zotero data directory is not allowed inside application storage: ${raw}`);
-    }
+  return roots;
+}
 
-    const canonicalComparable = comparablePath(canonical);
-    const isDefaultCandidate = candidateLocalZoteroDirs().some(
-      (candidate) => comparablePath(canonicalizePath(candidate)) === canonicalComparable,
-    );
-    if (isDefaultCandidate) return canonical;
+/**
+ * 校验 Zotero 本地数据目录：
+ * - 拒绝 UNC / 设备路径 / ADS（在任何 fs 访问之前拦截）
+ * - 拒绝落入任何应用可写根（含全部 `pathPolicy.writeRoots()`、`notesVaultDir`、`translatedPdfDir`）
+ * - 仅允许空路径（走默认探测/清空）、默认候选目录、经 `zotero_select_local_data_dir` 批准的目录，
+ *   或在允许复用存量配置时匹配已持久化的主进程 `appSettings.zoteroLocalDataDir`
+ *
+ * @param {string} requestedDir
+ * @param {{
+ *   appPaths?: Record<string, any>;
+ *   appSettings?: Record<string, any>;
+ *   pathPolicy?: Record<string, any>;
+ *   store?: Record<string, any>;
+ *   allowCurrentConfigured?: boolean;
+ * }} [options]
+ */
+function assertAuthorizedZoteroDataDir(requestedDir, {
+  appPaths,
+  appSettings,
+  pathPolicy,
+  store,
+  allowCurrentConfigured = true,
+} = {}) {
+  const raw = cleanString(requestedDir);
+  if (!raw) return '';
+  if (isUncPath(raw) || hasUnsafePathSyntax(raw)) {
+    throw new Error(`Unsafe Zotero data directory path: ${raw}`);
+  }
 
-    if (typeof pathPolicy?.isApprovedZoteroDirectory === 'function' && pathPolicy.isApprovedZoteroDirectory(canonical)) {
-      return canonical;
-    }
+  const canonical = canonicalizePath(raw);
+  const writableRoots = collectForbiddenZoteroWritableRoots({ appPaths, pathPolicy, store });
+  if (writableRoots.some((root) => isWithinRoot(canonical, root))) {
+    throw new Error(`Zotero data directory is not allowed inside application storage: ${raw}`);
+  }
 
+  const canonicalComparable = comparablePath(canonical);
+  const isDefaultCandidate = candidateLocalZoteroDirs().some(
+    (candidate) => comparablePath(canonicalizePath(candidate)) === canonicalComparable,
+  );
+  if (isDefaultCandidate) return canonical;
+
+  if (typeof pathPolicy?.isApprovedZoteroDirectory === 'function' && pathPolicy.isApprovedZoteroDirectory(canonical)) {
+    return canonical;
+  }
+
+  if (allowCurrentConfigured) {
     let configuredDir = '';
     try {
       configuredDir = cleanString(appSettings?.getPublic?.()?.zoteroLocalDataDir);
@@ -95,14 +136,30 @@ function createZoteroCommands(context) {
     ) {
       return canonical;
     }
+  }
 
-    throw new Error(`Zotero data directory is not authorized: ${raw}`);
+  throw new Error(`Zotero data directory is not authorized: ${raw}`);
+}
+
+function createZoteroCommands(context) {
+  const { appPaths, appSettings, fileCommands, pathPolicy, store } = context;
+
+  function forbiddenAppWritableRoots() {
+    return collectForbiddenZoteroWritableRoots({ appPaths, pathPolicy, store });
   }
 
   function sanitizeLocalOptions(options) {
     const safeOptions = options && typeof options === 'object' ? { ...options } : {};
-    const authorizedDataDir = assertAuthorizedZoteroDataDir(safeOptions.dataDir);
+    const authorizedDataDir = assertAuthorizedZoteroDataDir(safeOptions.dataDir, {
+      appPaths,
+      appSettings,
+      pathPolicy,
+      store,
+      allowCurrentConfigured: true,
+    });
     safeOptions.dataDir = authorizedDataDir;
+    // 主进程强制注入禁用可写根，渲染层不能覆盖或清空。
+    safeOptions.forbiddenWritableRoots = forbiddenAppWritableRoots();
     return safeOptions;
   }
 
@@ -175,7 +232,18 @@ function createZoteroCommands(context) {
     async zotero_list_related_notes({ options } = {}) {
       return listRelatedNotes(sanitizeLocalOptions(options));
     },
+
+    /** @param {{ options?: Record<string, any> }} [args] */
+    async zotero_load_local_sync_snapshot({ options } = {}) {
+      const snapshot = await loadLocalSyncSnapshot(sanitizeLocalOptions(options));
+      approveLocalPdfs(snapshot.candidates);
+      return snapshot;
+    },
   };
 }
 
-module.exports = { createZoteroCommands };
+module.exports = {
+  assertAuthorizedZoteroDataDir,
+  collectForbiddenZoteroWritableRoots,
+  createZoteroCommands,
+};

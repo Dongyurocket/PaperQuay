@@ -57,6 +57,7 @@ const { act } = React;
 const { createRoot } = require('react-dom/client');
 
 const LUCIDE_ICON_NAMES = [
+  'CheckCircle2',
   'AlertTriangle', 'ArrowDown', 'BookOpen', 'Bot', 'Check', 'CheckSquare',
   'ChevronDown', 'ChevronRight', 'Columns2', 'Copy', 'Crosshair', 'Download',
   'Expand', 'FileJson2', 'FilePlus2', 'FileText', 'Filter', 'GitBranch',

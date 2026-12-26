@@ -125,6 +125,7 @@ const { createRoot } = require('react-dom/client');
 (globalThis as Record<string, unknown>).__graphTestReact = React;
 
 const ICONS = [
+  'AlertTriangle', 'CheckCircle2', 'Info',
   'BookOpen', 'ChevronDown', 'ChevronRight', 'CircleAlert', 'Crosshair', 'Download', 'FileJson2',
   'FileText', 'Filter', 'GitBranch', 'HeartPulse', 'Layers', 'Link2', 'Loader2',
   'Maximize2', 'MessageSquare', 'Network', 'RefreshCw', 'Search', 'SlidersHorizontal',
@@ -264,16 +265,23 @@ async function loadKnowledgeGraphWorkspace() {
         ragStatus: '',
         minSimilarity: 0,
       };
+      export const UNLINKED_PAPERS_CLUSTER_KEY = '__unlinked_papers__';
       export const aggregateGraphByCategory = (snapshot) => snapshot;
       export const buildGraphElements = () => [];
+      export const clampGraphLabel = (label) => label;
+      export const collapseIsolatedPaperNodes = (snapshot) => ({ snapshot, isolatedCount: 0, isolatedPaperIds: [] });
       export const computeDegreeByNode = () => new Map();
       export const computeGraphSignature = () => '';
+      export const countIsolatedPaperNodes = () => 0;
       export const filterGraphSnapshotByFacets = (snapshot) => snapshot;
       export const hasActivePaperFacets = () => false;
+      export const isLocalNodeCompatibleWithNodeTypes = () => true;
       export const matchGraphNodeIds = () => new Set();
       export const resolveAggregatedClusterKey = () => null;
       export const resolveLodRatio = () => 0.2;
+      export const resolveZoomLabelBudget = () => ({ maxLabels: 18, maxChars: 28 });
       export const selectLodVisibleEdgeIds = () => new Set();
+      export const selectNonOverlappingLabelIds = () => new Set();
       export const shouldHideEdgesOnViewport = () => false;
       export const shouldRefreshOnWorkspaceActivate = () => false;
     `,
@@ -340,6 +348,9 @@ async function loadKnowledgeGraphWorkspace() {
       export const createGraphHoverChannel = () => ({ publish() {}, dispose() {} });
       export const GraphHoverTooltip = () => null;
     `,
+    AuthorAliasWorkbenchModal: `
+      export const AuthorAliasWorkbenchModal = () => null;
+    `,
   };
 
   const result = await build({
@@ -383,6 +394,7 @@ async function loadKnowledgeGraphWorkspace() {
           [/^\.\/GraphInspector(?:\.tsx)?$/, 'GraphInspector'],
           [/^\.\/GraphToolbar(?:\.tsx)?$/, 'GraphToolbar'],
           [/^\.\/GraphHoverTooltip(?:\.tsx)?$/, 'GraphHoverTooltip'],
+          [/^\.\/AuthorAliasWorkbenchModal(?:\.tsx)?$/, 'AuthorAliasWorkbenchModal'],
         ];
         builder.onResolve({ filter: /.*/ }, (args) => {
           if (!args.importer) return undefined;

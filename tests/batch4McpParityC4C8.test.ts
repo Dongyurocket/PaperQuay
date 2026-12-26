@@ -267,6 +267,18 @@ test('C5: list_categories and get_paper_graph_neighbors perform zero disk writes
       importedAt: 1,
       updatedAt: 1,
     });
+    store.savePaper({
+      id: 'p-other',
+      title: 'Target Paper',
+      year: '2025',
+      authors: [],
+      tags: [],
+      keywords: [],
+      categoryIds: [],
+      attachments: [],
+      importedAt: 1,
+      updatedAt: 1,
+    });
     store.close();
 
     const relFile = path.join(dir, 'paperquay-knowledge-graph-relations.json');

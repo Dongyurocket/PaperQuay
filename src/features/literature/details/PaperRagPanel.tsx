@@ -54,6 +54,16 @@ function shortenModelKey(value: string | null | undefined): string {
   return value.length > 30 ? `${value.slice(0, 16)}…${value.slice(-10)}` : value;
 }
 
+function entryStatusBadgeClass(status: string): string {
+  if (status === 'failed') {
+    return 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]';
+  }
+  if (status === 'ready') {
+    return 'border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-success)]';
+  }
+  return 'border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] text-[var(--pq-warning)]';
+}
+
 function statusBadgeClass(status: LiteraturePaperRagStatus): string {
   if (status === 'failed') {
     return 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]';
@@ -103,13 +113,13 @@ export default function PaperRagPanel({
   return (
     <details className="group rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]" open>
       <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 p-2.5 text-sm font-semibold">
-        <Database className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />
-        <span>{l('本地知识库', 'Local knowledge base')}</span>
-        <span className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(status)}`}>
+        <Database className="h-4 w-4 shrink-0 text-[var(--pq-accent)]" strokeWidth={1.9} />
+        <span className="shrink-0 whitespace-nowrap">{l('本地知识库', 'Local knowledge base')}</span>
+        <span className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(status)}`}>
           {ragStatusLabel(status, l)}
         </span>
-        {indexing ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--pq-accent)]" /> : null}
-        <span className="ml-auto text-xs font-normal text-[var(--pq-text-muted)]">
+        {indexing ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--pq-accent)]" /> : null}
+        <span className="ml-auto shrink-0 whitespace-nowrap text-xs font-normal text-[var(--pq-text-muted)]">
           {included ? l('参与检索', 'Included') : l('不参与检索', 'Excluded')}
         </span>
       </summary>
@@ -142,35 +152,65 @@ export default function PaperRagPanel({
         </div>
 
         {entries.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[520px] border-collapse text-left text-xs">
-              <thead className="text-[var(--pq-text-muted)]">
-                <tr className="border-b border-[var(--pq-border-subtle)]">
-                  <th className="py-1 pr-2 font-medium">{l('来源', 'Source')}</th>
-                  <th className="py-1 pr-2 font-medium">{l('状态', 'Status')}</th>
-                  <th className="py-1 pr-2 font-medium">{l('分块', 'Chunks')}</th>
-                  <th className="py-1 pr-2 font-medium">{l('模型', 'Model')}</th>
-                  <th className="py-1 pr-2 font-medium">{l('抽取器', 'Extractor')}</th>
-                  <th className="py-1 pr-2 font-medium">{l('索引时间', 'Indexed at')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {entries.map((entry) => (
-                  <tr key={`${entry.documentKey}:${entry.sourceType}`} className="border-b border-[var(--pq-border-subtle)] last:border-b-0">
-                    <td className="py-1.5 pr-2">{sourceLabel(entry.sourceType, l)}</td>
-                    <td className={`py-1.5 pr-2 font-medium ${entry.status === 'failed' ? 'text-[var(--pq-danger)]' : entry.status === 'ready' ? 'text-[var(--pq-success)]' : 'text-[var(--pq-warning)]'}`}>
-                      {sourceStatusLabel(entry.status, l)}
-                    </td>
-                    <td className="py-1.5 pr-2 tabular-nums">{entry.indexedChunkCount}/{entry.totalChunkCount}</td>
-                    <td className="py-1.5 pr-2" title={entry.embeddingModelKey || undefined}>{shortenModelKey(entry.embeddingModelKey)}</td>
-                    <td className="py-1.5 pr-2" title={entry.extractorVersion || undefined}>
-                      {entry.extractorVersion ? entry.extractorVersion.slice(0, 18) : '—'}
-                    </td>
-                    <td className="py-1.5 pr-2">{formatTimestamp(entry.indexedAt)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div data-rag-source-list className="space-y-2">
+            {entries.map((entry) => (
+              <div
+                key={`${entry.documentKey}:${entry.sourceType}`}
+                data-rag-source-card={entry.sourceType}
+                className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border-subtle)] bg-[var(--pq-surface-2)] p-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate font-medium text-[var(--pq-text)]">
+                    {sourceLabel(entry.sourceType, l)}
+                  </span>
+                  <span
+                    data-rag-entry-status={entry.status}
+                    className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium leading-tight ${entryStatusBadgeClass(entry.status)}`}
+                  >
+                    {sourceStatusLabel(entry.status, l)}
+                  </span>
+                </div>
+                <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
+                  <div className="min-w-0">
+                    <dt className="text-[var(--pq-text-faint)]">{l('分块', 'Chunks')}</dt>
+                    <dd className="mt-0.5 font-medium tabular-nums text-[var(--pq-text)]">
+                      {entry.indexedChunkCount}/{entry.totalChunkCount}
+                    </dd>
+                  </div>
+                  <div className="min-w-0">
+                    <dt className="text-[var(--pq-text-faint)]">{l('索引时间', 'Indexed at')}</dt>
+                    <dd
+                      className="mt-0.5 truncate tabular-nums text-[var(--pq-text-muted)]"
+                      title={formatTimestamp(entry.indexedAt)}
+                    >
+                      {formatTimestamp(entry.indexedAt)}
+                    </dd>
+                  </div>
+                  {entry.embeddingModelKey ? (
+                    <div className="min-w-0">
+                      <dt className="text-[var(--pq-text-faint)]">{l('模型', 'Model')}</dt>
+                      <dd
+                        className="mt-0.5 truncate text-[var(--pq-text-muted)]"
+                        title={entry.embeddingModelKey}
+                      >
+                        {shortenModelKey(entry.embeddingModelKey)}
+                      </dd>
+                    </div>
+                  ) : null}
+                  {entry.extractorVersion ? (
+                    <div className="min-w-0">
+                      <dt className="text-[var(--pq-text-faint)]">{l('抽取器', 'Extractor')}</dt>
+                      <dd
+                        className="mt-0.5 truncate font-mono text-[var(--pq-text-muted)]"
+                        title={entry.extractorVersion}
+                      >
+                        {entry.extractorVersion}
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
+              </div>
+            ))}
           </div>
         ) : (
           <p className="text-xs text-[var(--pq-text-muted)]">

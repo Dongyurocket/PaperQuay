@@ -1,6 +1,6 @@
 # PaperQuay 知识库 MCP 接入指南
 
-> 适用版本：v0.6.23。更新日期：2026-12-19。
+> 适用版本：v0.8.0。更新日期：2026-12-19。
 
 PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`paperquay-knowledge-mcp`），支持 `2025-06-18`、`2025-03-26` 与 `2024-11-05` 协议协商及标准工具 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`）。协商到 `2025-03-26` 或 `2025-06-18` 时，工具成功响应（普通 JSON 对象；`read_paper_figure` 附带图片时为其元数据对象）和失败响应（结构化错误信封）都会额外提供 `structuredContent`；旧客户端继续使用 `content[0].text` 中的 JSON 文本。Antigravity、Claude Code、Codex、Cursor、Proma、Pi 等外部 Agent 可以检索文献库、知识库正文、图表、侧边栏问答记录和笔记。写入操作受独立护栏与进程内写串行队列约束。
 
@@ -15,7 +15,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 
 ## 工具一览
 
-共 46 个工具：28 个只读，18 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。服务同时提供 4 个 MCP Resources/模板（见[MCP Resources](#mcp-resources)）与 7 个内置 MCP Prompts（见[MCP Prompts](#mcp-prompts)）。图表目录中的 `kind: "chart"` 与普通 `kind: "image"` 分开统计；传 `kinds: ["image"]` 时不会把图表混入普通图片结果。
+共 48 个工具：29 个只读，19 个写入。所有写入工具都接受 `allowWhileAppRunning`，默认 `false`。服务同时提供 4 个 MCP Resources/模板（见[MCP Resources](#mcp-resources)）与 7 个内置 MCP Prompts（见[MCP Prompts](#mcp-prompts)）。图表目录中的 `kind: "chart"` 与普通 `kind: "image"` 分开统计；传 `kinds: ["image"]` 时不会把图表混入普通图片结果。
 
 ### 只读：文献、知识库与笔记检索
 
@@ -32,6 +32,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `get_paper_graph_neighbors` | 单篇知识图谱邻域（引用、语义、关系、合作者、笔记） | `paperId`（必填）、`includeCitations`/`includeSemantic`/`includeCustomRelations`/`includeCoAuthors`/`includeNotes`、`semanticNeighbors`（默认 8）、`minCenteredCosine`（默认 0.15）、`bridge`（默认 `true`）、`limit`（默认 20） | `citations.cites`/`citedBy`、`semanticNeighbors`（含 `similarity`/`isBridge`）、`customRelations`、`coAuthors`（遵循确定性归一与已确认 `author_aliases`）、`linkedNotes`、`meta`；缺 RAG/笔记库时降级附带 `warnings` |
 | `get_library_graph_summary` | 全局知识图谱分析（引文枢纽、作者变体、机构与社区） | `topN`（1–50，默认 15）、`includeCitationHubs`、`includeAuthorVariants`、`includeTagCooccurrence`、`includeInstitutions`、`includeCommunities`（默认 false）、`includeIsolated` | `overview`（含仅统计 `rag_enabled != 0` 的语义覆盖率）、`citationHubs`（`topCited`/`topCiting`）、`authorVariants`（带常见姓氏防误合并守卫）、`tagCooccurrence`、`institutions`（覆盖率/热门机构/跨校合著对）、`isolatedPapers`、可选 `communities` |
 | `list_graph_relations` | 列出自定义知识图谱关系边 | `nodeId`（`paper:<id>`、`note:<id>` 或裸 `paperId`）、`label`、`limit`（1–200，默认 50）、`offset` | 自定义边列表（含 `id`、`source`、`target`、`label`、`description`、`weight`、`updatedAt`）及分页信息 |
+| `list_author_aliases` | 列出已确认的作者别名规则与疑似作者变体簇（含东亚连写/连字符变体） | `includeVariantCandidates`（默认 `true`）、`limit`（1–100，默认 30） | `aliases`（已存规则及 `updatedAt`）、`totalAliases`、`variantCandidates`（含论文数、机构、ORCID 与置信度）、`totalVariantCandidates` |
 | `list_categories` | 读取文库分类树（只读 SQLite 连接） | 无 | 系统与用户分类、`parentId`、`sortOrder`、`defaultRagEnabled`、`paperCount`（含后代）、`updatedAt` |
 | `search_knowledge_base` | 检索知识库证据 | `query`（必填）、`paperId` 或 `paperIds`（二选一，最多 30 篇）、`limit`（默认 8，上限 30）、`mode`、`maxChunksPerPaper` | 证据切片：`paperId`、`paperTitle`、`pageNumber`、`blockId`、`snippet`、`score`、`channels`、`locatorState`；多篇检索另含 `scopePaperIds`、`retrievalMode`、`warning` |
 | `read_paper_content` | 读取文献正文分块 | `paperId`、`sourceType`（默认 `auto`）、`pageIndex`、`pageNumber`、`pageStart`/`pageEnd`、`limit`、`offset`，或 `blockId`/`chunkId` + `around`（默认 2）锚定邻域；`maxChars`（500–80000，默认 24000） | 正文、来源及回退信息、每块和顶层 `locatorState`、`matchedTotal`、`hasMore`、`nextOffset`、`truncated`、`returnedChars`、`maxChars` |
@@ -69,6 +70,7 @@ PaperQuay 提供基于 **Model Context Protocol (MCP)** 的 stdio 服务（`pape
 | `update_paper` | 更新元数据（白名单） | `paperId`（必填）、`expectedUpdatedAt`、`addTags`/`removeTags`（增量标签，与 `tags` 互斥）＋可更新字段，见下文 | 更新后的文献摘要与 `updatedAt`；未知字段报错；版本冲突返回 `PAPER_CONFLICT` |
 | `batch_update_papers` | 批量原子增量更新多篇文献元数据与标签 | `items`（1–200 条，含 `paperId`、`expectedUpdatedAt`、`addTags`/`removeTags`、`patch`） | 单 SQLite 事务原子提交；`addTags`/`removeTags` 大小写不敏感去重且与 `patch.tags` 互斥；任一校验失败或 `PAPER_CONFLICT` 整批回滚 |
 | `manage_graph_relation` | 创建、批量创建、更新或删除自定义图谱边 | `action`（`create`/`batch_create`/`update`/`delete`，必填）、`source`/`target`/`label`/`description`/`weight`、`relations`（1–100）、`relationId`、`expectedUpdatedAt` | 校验两端 `paper:<id>`/`note:<id>` 真实存在（否则 `NODE_NOT_FOUND`）；`update`/`delete` 校验乐观锁（`GRAPH_RELATION_CONFLICT`）；原子写入 `paperquay-library.sqlite` 的 `graph_custom_relations` 表并触发桌面端 `graph` 外部写热刷新 |
+| `manage_author_alias` | 创建/更新（`upsert`）或删除（`delete`）作者别名归并规则 | `action`（`upsert`/`delete`，必填）、`aliasKey`（必填）、`canonicalKey`、`canonicalName`、`canonicalOrcid`、`expectedUpdatedAt` | 受 ADR-0006 写护栏约束，更新/删除已有规则时在并行写场景校验 `expectedUpdatedAt`（冲突返回 `PAPER_CONFLICT`）；写入 `author_aliases` 并触发桌面端 `library` 外部写热刷新，同时统一合著与机构视角 |
 | `delete_papers` | 批量删除文献（需先调用只读 `preview_delete_papers`） | `paperIds`（必填）、`deleteFiles`（默认 `false`）、`deleteFilePaperIds`、`previewVersion`（应用运行时必填） | `deleted`、`deletedFileCount`、`fileErrors`、`partialFailure`；同事务级联清理目标文献的单篇 QA 会话（`qa_sessions` / `qa_messages` / `qa_search_fts`），提交后清理 RAG 索引并删除受管且未被共用的文件 |
 | `attach_translated_pdf` | 附加翻译版 PDF | `paperId`、`sourcePath`（均必填）、`language`（可选 BCP 47 标签）、`variant`（可选 `default`/`sbs`，后者用于双栏对照版命名变体）、`expectedUpdatedAt`（应用运行时必填） | 复制到翻译版 PDF 目录并追加为一条 `translated-pdf` 附件（支持多语种/多版本共存，传 `variant: "sbs"` 时沿用桌面端 `_sbs` 命名变体；重复内容哈希返回 `duplicate: true`）；返回 `attachmentId`、`language`、`storedPath`、`relativePath`、`attached`、`duplicate`、`replaced: false`。页数与原版不同时返回 `pageCountMismatch`，不拒绝附加 |
 | `remove_translated_pdf` | 移除翻译版 PDF | `paperId`（必填）、`attachmentId`（可选，默认最新译版）、`deleteFile`（默认 `true`）、`expectedUpdatedAt`（应用运行时必填） | 先提交数据库再删除库内受管且未被共用的副本，并如实返回 `deletedFile`；没有对应翻译版时报错 |
@@ -240,7 +242,7 @@ Agent 调用 `search_knowledge_base({ query: "multi-head attention" })`，根据
 
 ## 检索、参数校验与错误边界
 
-- **严格参数校验**：全部 46 个工具在进入 handler 前都经 `validateToolArguments` 严格校验：拒绝非对象参数、未声明参数、缺失必填字段，以及类型、`enum`、`minimum`/`maximum` 和数组元素校验失败。调用失败返回 `INVALID_ARGUMENTS`，`details` 包含 `tool`、`unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离为每个未知参数提供最多 3 个拼写建议）与 `issues`。服务不再静默忽略未声明参数。
+- **严格参数校验**：全部 48 个工具在进入 handler 前都经 `validateToolArguments` 严格校验：拒绝非对象参数、未声明参数、缺失必填字段，以及类型、`enum`、`minimum`/`maximum` 和数组元素校验失败。调用失败返回 `INVALID_ARGUMENTS`，`details` 包含 `tool`、`unknownKeys`、`allowedKeys`、`suggestions`（基于大小写/子串/字母重排/编辑距离为每个未知参数提供最多 3 个拼写建议）与 `issues`。服务不再静默忽略未声明参数。
 - **结构化错误信封与 `structuredContent`**：所有工具执行错误（含 `INVALID_ARGUMENTS`、`UNKNOWN_TOOL`、`PAPER_CONFLICT`、`NOTE_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`NODE_NOT_FOUND`、`INVALID_ANCHOR_BLOCK`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED`、`MCP_WRITE_DISABLED`、`NOTE_ANCHOR_MISSING`、`TOOL_EXECUTION_ERROR`）均返回统一结构化信封 `{ ok: false, errorCode, tool, message, retryable, details, recoveryHint }`；其中 `NOTE_CONFLICT`、`PAPER_CONFLICT`、`GRAPH_RELATION_CONFLICT`、`BACKUP_RESTORE_PENDING`、`APP_RUNNING_WRITE_BLOCKED` 的 `retryable` 为 `true`。该信封同时附于 `content[0].text` 末尾，并在协商协议为 `2025-03-26` 或 `2025-06-18` 时作为 `structuredContent` 返回。
 - **`locatorState` 定位强度语义**：由共享模块 `src/shared/locatorState.cjs` 确定性计算，共三级——`page-grounded`（具备合法 `paperId` 与页码且非回退文本）、`structure-grounded`（缺少可靠页码，但具备 `blockId`/`chunkId`/`sectionTitle` 结构锚点）、`source-limited`（来源或解析信息不足以定位原文）。`locatorState` 仅描述位置锚定强度，不代表原文在语义上证实某项主张，引用时须逐条保留、不得升级。
 - **`search_knowledge_base(paperIds)` 边界**：`paperId` 与 `paperIds` 互斥；`paperIds` 接受 1–30 篇有效文献 ID，内部规范化去重并保序，多篇检索响应附带 `scopePaperIds`，并支持 `maxChunksPerPaper`（1–20）控制单篇多样性上限。

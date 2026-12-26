@@ -17,6 +17,54 @@ const {
 } = require('../shared/pdfNamingEngine.cjs');
 const { comparablePath } = require('../shared/pathUtils.cjs');
 
+const SIDE_BY_SIDE_FILE_PATTERN = /(?:^|[-_])(?:side-by-side|sbs)(?:[-_.]|$)/i;
+
+function normalizeTranslatedPdfVariant(variant) {
+  if (variant === undefined || variant === null) return 'standard';
+  if (typeof variant !== 'string') {
+    throw new Error(`Invalid translated PDF variant: ${String(variant)}`);
+  }
+  const cleaned = cleanString(variant).toLowerCase();
+  if (!cleaned || cleaned === 'default' || cleaned === 'standard') return 'standard';
+  if (cleaned === 'sbs' || cleaned === 'side-by-side') return 'sbs';
+  throw new Error(`Invalid translated PDF variant: ${variant}`);
+}
+
+function inferTranslatedPdfVariant(attachment) {
+  if (attachment?.kind !== 'translated-pdf') return '';
+  const explicit = cleanString(attachment.variant).toLowerCase();
+  if (explicit === 'sbs' || explicit === 'side-by-side') return 'sbs';
+  if (explicit === 'standard' || explicit === 'default') return 'standard';
+  for (const candidate of [attachment.fileName, attachment.storedPath, attachment.originalPath]) {
+    const text = cleanString(candidate);
+    if (text && SIDE_BY_SIDE_FILE_PATTERN.test(path.basename(text))) {
+      return 'sbs';
+    }
+  }
+  return 'standard';
+}
+
+function ensureSideBySideFileName(fileName, occupiedNames) {
+  const baseName = cleanString(fileName) || 'translated.pdf';
+  if (SIDE_BY_SIDE_FILE_PATTERN.test(baseName)) {
+    return baseName;
+  }
+  const ext = path.extname(baseName) || '.pdf';
+  const stem = baseName.slice(0, baseName.length - ext.length) || 'translated';
+  const occupied = occupiedNames instanceof Set ? occupiedNames : new Set();
+  const primaryCandidate = `${stem}_sbs${ext}`;
+  if (!occupied.has(primaryCandidate.toLowerCase())) {
+    return primaryCandidate;
+  }
+  for (let counter = 2; counter <= 999; counter += 1) {
+    const numbered = `${stem}_sbs_${counter}${ext}`;
+    if (!occupied.has(numbered.toLowerCase())) {
+      return numbered;
+    }
+  }
+  return `${stem}_sbs_${Date.now().toString(36)}${ext}`;
+}
+
 function isSamePath(left, right) {
   return comparablePath(left) === comparablePath(right);
 }
@@ -113,15 +161,22 @@ async function addTranslatedPdfAttachment({
   kind = 'translated-pdf',
   language = 'und',
   variant = '',
+  replaceExisting = false,
+  replaceAttachmentId = '',
+  deleteReplacedFile = true,
   settings,
   appPaths,
   pathPolicy,
   persist,
+  listAttachmentsByStoredPath,
 }) {
   if (!paper) throw new Error('Paper does not exist');
 
   const cleanSource = cleanString(sourcePath);
   const attachmentKind = cleanString(kind) || 'translated-pdf';
+  const normalizedVariant = normalizeTranslatedPdfVariant(variant);
+  const explicitReplaceId = cleanString(replaceAttachmentId);
+  const isReplaceMode = Boolean(replaceExisting) || Boolean(explicitReplaceId);
   let attachmentLanguage = language === undefined ? 'und' : null;
   if (language !== undefined && language !== null && cleanString(language)) {
     try {
@@ -135,6 +190,21 @@ async function addTranslatedPdfAttachment({
   if (!isPdf(cleanSource)) throw new Error('Only PDF files can be attached');
   await ensureFile(cleanSource);
 
+  let targetsToReplace = [];
+  if (explicitReplaceId) {
+    const target = (paper.attachments || []).find((item) => item.id === explicitReplaceId);
+    if (!target) throw new Error('Attachment does not exist');
+    if (target.kind !== attachmentKind) {
+      throw new Error('Only translated-pdf attachments can be replaced');
+    }
+    targetsToReplace = [target];
+  } else if (replaceExisting) {
+    targetsToReplace = (paper.attachments || []).filter(
+      (item) => item.kind === attachmentKind && inferTranslatedPdfVariant(item) === normalizedVariant,
+    );
+  }
+  const replaceTargetIds = new Set(targetsToReplace.map((item) => item.id));
+
   const storageDir = storageDirFor(settings, appPaths);
   const targetDir = resolveTranslatedPdfStorageDir(settings, appPaths);
   // 渲染层可调的附件写入也必须经过统一路径策略：自定义译版目录若未在
@@ -147,11 +217,76 @@ async function addTranslatedPdfAttachment({
   const bytes = await fsp.readFile(cleanSource);
   const contentHash = hashBytes(bytes);
   const existingTranslated = (paper.attachments || []).find((attachment) =>
-    attachment.kind === attachmentKind && attachment.contentHash === contentHash &&
-    attachment.missing !== true,
+    attachment.kind === attachmentKind &&
+    attachment.contentHash === contentHash &&
+    attachment.missing !== true &&
+    inferTranslatedPdfVariant(attachment) === normalizedVariant,
   );
   if (existingTranslated) {
-    return { attachment: existingTranslated, replaced: false, duplicate: true, pageCountMismatch: null };
+    if (!isReplaceMode) {
+      return {
+        attachment: existingTranslated,
+        attached: false,
+        replaced: false,
+        duplicate: true,
+        replacedAttachmentIds: [],
+        pageCountMismatch: null,
+      };
+    }
+
+    const removedTargets = targetsToReplace.filter((item) => item.id !== existingTranslated.id);
+    const shouldUpdateLanguage = language !== undefined && existingTranslated.language !== attachmentLanguage;
+    if (removedTargets.length === 0 && !shouldUpdateLanguage) {
+      return {
+        attachment: existingTranslated,
+        attached: false,
+        replaced: false,
+        duplicate: true,
+        replacedAttachmentIds: [],
+        pageCountMismatch: null,
+      };
+    }
+
+    const previousAttachments = paper.attachments;
+    const previousUpdatedAt = paper.updatedAt;
+    const removedIds = new Set(removedTargets.map((item) => item.id));
+    const updatedExisting = {
+      ...existingTranslated,
+      ...(shouldUpdateLanguage ? { language: attachmentLanguage } : {}),
+      variant: normalizedVariant,
+    };
+    paper.attachments = (paper.attachments || [])
+      .filter((item) => !removedIds.has(item.id))
+      .map((item) => (item.id === existingTranslated.id ? updatedExisting : item));
+    paper.updatedAt = now();
+
+    try {
+      await persist();
+    } catch (error) {
+      paper.attachments = previousAttachments;
+      paper.updatedAt = previousUpdatedAt;
+      throw error;
+    }
+
+    if (deleteReplacedFile !== false && removedTargets.length > 0) {
+      for (const removed of removedTargets) {
+        if (
+          !isSamePath(removed.storedPath, updatedExisting.storedPath) &&
+          await canDeleteOwnedFile(listAttachmentsByStoredPath, removed, [storageDir, targetDir])
+        ) {
+          await fsp.unlink(removed.storedPath).catch(() => {});
+        }
+      }
+    }
+
+    return {
+      attachment: updatedExisting,
+      attached: false,
+      duplicate: false,
+      replaced: true,
+      replacedAttachmentIds: removedTargets.map((item) => item.id),
+      pageCountMismatch: null,
+    };
   }
   const sourceFileName = safeFileName(fileNameFromPath(cleanSource));
   const attachmentId = id('att');
@@ -178,7 +313,7 @@ async function addTranslatedPdfAttachment({
       fallbackFileName: sourceFileName,
       role: 'translated',
       language: attachmentLanguage,
-      variant: cleanString(variant),
+      variant: normalizedVariant === 'sbs' ? 'sbs' : '',
       originalStem,
       stableId: attachmentId,
       pdfNamingConfig: namingConfig,
@@ -186,10 +321,13 @@ async function addTranslatedPdfAttachment({
       occupiedNames,
     }).fileName;
   }
+  if (normalizedVariant === 'sbs') {
+    storedName = ensureSideBySideFileName(storedName, occupiedNames);
+  }
   const fileName = storedName;
   const storedPath = path.join(targetDir, storedName);
-  const replaced = (paper.attachments || []).filter((attachment) => attachment.kind === attachmentKind);
-  const createdAt = Math.max(now(), ...replaced.map((attachment) => (Number(attachment.createdAt) || 0) + 1));
+  const sameKind = (paper.attachments || []).filter((attachment) => attachment.kind === attachmentKind);
+  const createdAt = Math.max(now(), ...sameKind.map((attachment) => (Number(attachment.createdAt) || 0) + 1));
   const copiedToLibrary = !isSamePath(cleanSource, storedPath);
   const pageCountMismatch = await compareTranslatedPdfPageCounts(paper, cleanSource);
   const previousAttachments = paper.attachments;
@@ -210,6 +348,7 @@ async function addTranslatedPdfAttachment({
         ? path.relative(storageDir, storedPath).replace(/\\/g, '/')
         : null,
       language: attachmentLanguage,
+      variant: normalizedVariant,
       fileName,
       mimeType: 'application/pdf',
       fileSize: stat.size,
@@ -218,15 +357,30 @@ async function addTranslatedPdfAttachment({
       missing: false,
     };
 
-    paper.attachments = [...(paper.attachments || []), attachment];
+    const retainedAttachments = isReplaceMode
+      ? (paper.attachments || []).filter((item) => !replaceTargetIds.has(item.id))
+      : (paper.attachments || []);
+    paper.attachments = [...retainedAttachments, attachment];
     paper.updatedAt = now();
     await persist();
+
+    if (isReplaceMode && deleteReplacedFile !== false && targetsToReplace.length > 0) {
+      for (const removed of targetsToReplace) {
+        if (
+          !isSamePath(removed.storedPath, storedPath) &&
+          await canDeleteOwnedFile(listAttachmentsByStoredPath, removed, [storageDir, targetDir])
+        ) {
+          await fsp.unlink(removed.storedPath).catch(() => {});
+        }
+      }
+    }
 
     return {
       attachment,
       attached: true,
       duplicate: false,
-      replaced: false,
+      replaced: targetsToReplace.length > 0,
+      replacedAttachmentIds: targetsToReplace.map((item) => item.id),
       pageCountMismatch,
     };
   } catch (error) {
@@ -290,6 +444,8 @@ async function removeTranslatedPdfAttachment({
 module.exports = {
   addTranslatedPdfAttachment,
   compareTranslatedPdfPageCounts,
+  inferTranslatedPdfVariant,
+  normalizeTranslatedPdfVariant,
   readPdfPageCount,
   removeTranslatedPdfAttachment,
   resolveTranslatedPdfStorageDir,

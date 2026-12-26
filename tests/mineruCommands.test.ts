@@ -52,18 +52,26 @@ test('readZipWithAdm skips binary decoding, extracts layout metadata, falls back
   try {
     const skipped = await readZipWithAdm(zipBytes, skippedDir, { skipOriginPdf: true });
     assert.equal(skipped.middleJsonText, layout);
-    assert.equal(skipped.middleJsonPath, skipped.layoutJsonPath);
-    assert.match(skipped.layoutJsonPath, /layout\.json$/);
+    assert.equal(skipped.layoutJsonPath, null, 'D2: layout.json is never written to disk');
+    assert.equal(await fsp.stat(path.join(skippedDir, 'layout.json')).catch(() => null), null);
+    assert.match(skipped.middleJsonPath, /middle\.json$/);
+    assert.ok(await fsp.stat(path.join(skippedDir, 'middle.json')), 'fallback middle.json persisted when content_list is corrupt');
     assert.equal(skipped.mineruBackend, 'hybrid');
     assert.equal(skipped.mineruOcrEnable, true);
     assert.equal(skipped.mineruVersion, '3.4.4');
+    assert.equal(skipped.layoutPageCount, 1);
     assert.ok(skipped.zipEntries.includes('paper_origin.pdf'));
     assert.equal(await fsp.stat(path.join(skippedDir, 'paper_origin.pdf')).catch(() => null), null);
     assert.ok(await fsp.stat(path.join(skippedDir, 'images', 'page.jpg')));
     assert.equal(decodedBinaryEntries.length, 0, 'PDF and image entries are never converted to UTF-8');
 
+    // D2: default skips *_origin.pdf; explicit { skipOriginPdf: false } retains it when needed.
     await readZipWithAdm(zipBytes, defaultDir);
-    assert.ok(await fsp.stat(path.join(defaultDir, 'paper_origin.pdf')), 'origin PDF extraction remains the default');
+    assert.equal(await fsp.stat(path.join(defaultDir, 'paper_origin.pdf')).catch(() => null), null, 'D2 skips origin PDF by default');
+
+    const keepOriginDir = path.join(root, 'keep-origin-explicit');
+    await readZipWithAdm(zipBytes, keepOriginDir, { skipOriginPdf: false });
+    assert.ok(await fsp.stat(path.join(keepOriginDir, 'paper_origin.pdf')), 'explicit skipOriginPdf:false keeps origin PDF');
   } finally {
     Buffer.prototype.toString = originalToString;
     await fsp.rm(root, { recursive: true, force: true });

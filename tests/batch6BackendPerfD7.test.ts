@@ -564,15 +564,43 @@ test('D7-4: Crossref batch enrichment bounds concurrency to <= 3 and invalidates
   }
 });
 
-test('D7-5: capture_system_screenshot enforces single-instance lock and clean cancellation', async () => {
+test('D7-5: capture_system_screenshot enforces single-instance lock, pre-mkdir baseline, and deterministic cancellation', async () => {
   const appPaths = createIsolatedAppPaths('paperquay-d7-screenshot-');
   try {
     let clipboardState = Buffer.from('initial-image');
     let spawnCount = 0;
+    let readCount = 0;
     let pngEncodes = 0;
+    const spawnWaiters: Array<{ target: number; resolve: () => void }> = [];
+    const readWaiters: Array<{ target: number; resolve: () => void }> = [];
+
+    const waitForSpawn = (target: number) =>
+      spawnCount >= target
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            spawnWaiters.push({ target, resolve });
+          });
+
+    const waitForReads = (target: number) =>
+      readCount >= target
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => {
+            readWaiters.push({ target, resolve });
+          });
+
+    const notifyWaiters = (waiters: Array<{ target: number; resolve: () => void }>, current: number) => {
+      for (let i = waiters.length - 1; i >= 0; i -= 1) {
+        if (current >= waiters[i].target) {
+          const waiter = waiters.splice(i, 1)[0];
+          waiter.resolve();
+        }
+      }
+    };
 
     const fakeClipboard = {
       readImage() {
+        readCount += 1;
+        notifyWaiters(readWaiters, readCount);
         const snapshot = clipboardState;
         return {
           isEmpty: () => snapshot.length === 0,
@@ -587,6 +615,7 @@ test('D7-5: capture_system_screenshot enforces single-instance lock and clean ca
     };
     const fakeSpawn = () => {
       spawnCount += 1;
+      notifyWaiters(spawnWaiters, spawnCount);
       const child = new EventEmitter() as EventEmitter & { unref?: () => void };
       child.unref = () => {};
       return child;
@@ -598,20 +627,22 @@ test('D7-5: capture_system_screenshot enforces single-instance lock and clean ca
       clipboard: fakeClipboard,
       spawn: fakeSpawn,
       platform: 'win32',
-      screenshotPollIntervalMs: 15,
-      screenshotTimeoutMs: 2000,
+      screenshotPollIntervalMs: 10,
+      screenshotTimeoutMs: 5000,
     });
 
     // Start first capture; a concurrent second call must reject immediately without spawning again.
     const firstPromise = commands.capture_system_screenshot();
+    assert.equal(readCount, 1, 'baseline clipboard fingerprint must be sampled synchronously before async mkdir/spawn');
     await assert.rejects(
       () => commands.capture_system_screenshot(),
       (error: any) => error?.code === 'SCREENSHOT_CAPTURE_IN_PROGRESS',
       'overlapping capture_system_screenshot must be rejected by single-instance lock',
     );
 
-    // Wait a couple poll ticks while clipboard is unchanged; toPNG should not be called repeatedly.
-    await new Promise((resolve) => setTimeout(resolve, 45));
+    // Deterministically wait for spawn and >= 3 clipboard polls while clipboard is unchanged.
+    await waitForSpawn(1);
+    await waitForReads(4);
     assert.equal(spawnCount, 1, 'spawn must only run once while capture is active');
     assert.equal(pngEncodes, 0, 'bitmap comparison should avoid PNG re-encoding while clipboard is unchanged');
 
@@ -625,7 +656,8 @@ test('D7-5: capture_system_screenshot enforces single-instance lock and clean ca
     // Cancellation via AbortSignal aborts immediately and releases the lock.
     const abortController = new AbortController();
     const cancelledPromise = commands.capture_system_screenshot({ signal: abortController.signal });
-    setTimeout(() => abortController.abort(), 20);
+    await waitForSpawn(2);
+    abortController.abort();
     const cancelledResult = await cancelledPromise;
     assert.equal(cancelledResult, null);
 
@@ -634,17 +666,22 @@ test('D7-5: capture_system_screenshot enforces single-instance lock and clean ca
     let destroyed = false;
     fakeSender.isDestroyed = () => destroyed;
     const senderCancelPromise = commands.capture_system_screenshot({}, { sender: fakeSender });
-    setTimeout(() => {
-      destroyed = true;
-      fakeSender.emit('destroyed');
-    }, 20);
+    await waitForSpawn(3);
+    destroyed = true;
+    fakeSender.emit('destroyed');
     assert.equal(await senderCancelPromise, null);
 
-    // Lock is released: a subsequent capture succeeds normally.
+    // Cancellation via explicit capture_system_screenshot_cancel IPC releases the lock immediately.
+    const ipcCancelPromise = commands.capture_system_screenshot();
+    await waitForSpawn(4);
+    assert.equal(await commands.capture_system_screenshot_cancel(), true);
+    assert.equal(await commands.capture_system_screenshot_cancel(), false);
+    assert.equal(await ipcCancelPromise, null);
+
+    // Synchronous baseline capture: even if clipboard updates immediately before mkdir/spawn completes,
+    // the new image is still detected reliably without any sleep.
     const nextPromise = commands.capture_system_screenshot();
-    setTimeout(() => {
-      clipboardState = Buffer.from('captured-frame-2');
-    }, 20);
+    clipboardState = Buffer.from('captured-frame-2');
     const secondCapture = await nextPromise;
     assert.ok(secondCapture?.path);
     assert.equal(existsSync(secondCapture.path), true);

@@ -433,7 +433,33 @@ export async function loadQaDocumentTexts(params: {
   let pdfDocumentText = '';
   let mineruDocumentText = '';
 
-  if (settings.ragSourceMode === 'pdf-text' || settings.ragSourceMode === 'hybrid' || settings.qaSourceMode === 'pdf-text') {
+  const wantsMineruText =
+    settings.ragSourceMode === 'mineru-preferred'
+    || settings.ragSourceMode === 'mineru-markdown'
+    || settings.ragSourceMode === 'hybrid'
+    || settings.qaSourceMode === 'mineru-markdown';
+
+  if (wantsMineruText) {
+    // 有手动编辑时必须以结构块重建，缓存 full.md 不包含编辑结果。
+    mineruDocumentText = blockReparseEditCount > 0
+      ? buildMineruMarkdownDocument(effectiveBlocks)
+      : await loadMineruMarkdownForSummary().catch(() => '');
+  }
+
+  if (!mineruDocumentText.trim() && effectiveBlocks.length > 0) {
+    // Markdown 缓存缺失时用结构块重建，避免已有 MinerU JSON 却无法参与 RAG。
+    mineruDocumentText = buildMineruMarkdownDocument(effectiveBlocks);
+  }
+
+  const wantsPdfFallback =
+    settings.ragSourceMode === 'mineru-preferred' && !mineruDocumentText.trim();
+  const wantsPdfText =
+    settings.ragSourceMode === 'pdf-text'
+    || settings.ragSourceMode === 'hybrid'
+    || settings.qaSourceMode === 'pdf-text'
+    || wantsPdfFallback;
+
+  if (wantsPdfText) {
     if (!pdfSource) {
       if (!scopedQa && settings.qaSourceMode === 'pdf-text') {
         throw new Error(l('请先加载 PDF，或切换到 MinerU 内容问答。', 'Load a PDF first, or switch back to MinerU-based QA.'));
@@ -449,19 +475,22 @@ export async function loadQaDocumentTexts(params: {
     }
   }
 
-  if (settings.ragSourceMode === 'mineru-markdown' || settings.ragSourceMode === 'hybrid' || settings.qaSourceMode === 'mineru-markdown') {
-    // 有手动编辑时必须以结构块重建，缓存 full.md 不包含编辑结果。
-    mineruDocumentText = blockReparseEditCount > 0
-      ? buildMineruMarkdownDocument(effectiveBlocks)
-      : await loadMineruMarkdownForSummary().catch(() => '');
-  }
+  const canFallBackToPdfRag =
+    settings.localRagEnabled
+    && (
+      settings.ragSourceMode === 'mineru-preferred'
+      || settings.ragSourceMode === 'hybrid'
+      || settings.ragSourceMode === 'pdf-text'
+    )
+    && Boolean(pdfDocumentText.trim());
 
-  if (!mineruDocumentText.trim() && effectiveBlocks.length > 0) {
-    // Markdown 缓存缺失时用结构块重建，避免已有 MinerU JSON 却无法参与 RAG。
-    mineruDocumentText = buildMineruMarkdownDocument(effectiveBlocks);
-  }
-
-  if (!scopedQa && settings.qaSourceMode === 'mineru-markdown' && !mineruDocumentText.trim() && summaryBlockInputs.length === 0) {
+  if (
+    !scopedQa
+    && settings.qaSourceMode === 'mineru-markdown'
+    && !mineruDocumentText.trim()
+    && summaryBlockInputs.length === 0
+    && !canFallBackToPdfRag
+  ) {
     throw new Error(l('请先加载 MinerU JSON，再进行基于 MinerU 内容的文档问答。', 'Load a MinerU JSON file before starting MinerU-based document QA.'));
   }
 
@@ -713,4 +742,26 @@ export function createQaAdaptiveStreamTracker(params: {
       }
     },
   };
+}
+
+const qaSessionPersistenceQueues = new Map<string, Promise<void>>();
+
+export function enqueueQaSessionPersistence(
+  sessionId: string,
+  persist: () => Promise<unknown>,
+): void {
+  const previous = qaSessionPersistenceQueues.get(sessionId) ?? Promise.resolve();
+  const next = previous
+    .catch(() => undefined)
+    .then(() => persist())
+    .catch((persistError) => {
+      console.warn('Failed to persist QA session to SQLite', persistError);
+    })
+    .then(() => undefined);
+  qaSessionPersistenceQueues.set(sessionId, next);
+  void next.finally(() => {
+    if (qaSessionPersistenceQueues.get(sessionId) === next) {
+      qaSessionPersistenceQueues.delete(sessionId);
+    }
+  });
 }

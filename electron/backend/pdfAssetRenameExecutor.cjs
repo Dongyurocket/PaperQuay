@@ -12,6 +12,50 @@ const { cleanString } = require('./utils.cjs');
 const LOCK_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 const DEFAULT_LIBRARY_ID = 'native-library';
 
+/** @type {WeakSet<object>} */
+const activeRenameStores = new WeakSet();
+/** @type {Set<string>} */
+const activeRenameDbKeys = new Set();
+
+/**
+ * Single-flight mutex lock guarding rename & rollback operations per library store/database.
+ * Prevents concurrent `applyPdfAssetNamePlan` and/or `rollbackPdfAssetOperation` races.
+ * @template T
+ * @param {any} store
+ * @param {any} appPaths
+ * @param {() => Promise<T>} task
+ * @returns {Promise<T>}
+ */
+async function withPdfAssetRenameLock(store, appPaths, task) {
+  const hasStoreObj = Boolean(store && typeof store === 'object');
+  const dbPathRaw = cleanString(appPaths?.libraryDatabasePath);
+  const dbKey = dbPathRaw ? comparablePath(path.resolve(dbPathRaw)) : '';
+  if ((hasStoreObj && activeRenameStores.has(store)) || (dbKey && activeRenameDbKeys.has(dbKey))) {
+    throw Object.assign(
+      new Error('RENAME_BUSY: 另一个 PDF 文件名整理或回滚操作正在进行，请稍候重试'),
+      { code: 'RENAME_BUSY' },
+    );
+  }
+  if (hasStoreObj) activeRenameStores.add(store);
+  if (dbKey) activeRenameDbKeys.add(dbKey);
+  try {
+    return await task();
+  } finally {
+    if (hasStoreObj) activeRenameStores.delete(store);
+    if (dbKey) activeRenameDbKeys.delete(dbKey);
+  }
+}
+
+/** @param {unknown} value */
+function extractStagedTempPath(value) {
+  if (typeof value === 'string') return cleanString(value);
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const obj = /** @type {Record<string, any>} */ (value);
+    return cleanString(obj.tempPath) || cleanString(obj.path);
+  }
+  return '';
+}
+
 /** @param {unknown} error */
 function toErrorMessage(error) {
   if (error instanceof Error && error.message) return error.message;
@@ -286,6 +330,7 @@ async function applyPdfAssetNamePlan(options) {
     renameFn,
   } = options || {};
   if (!store || typeof store.load !== 'function') throw new Error('Library store is required');
+  return withPdfAssetRenameLock(store, appPaths, async () => {
   const runRename = resolveRenameFn(renameFn);
   const activeIds = new Set(
     typeof activeRetainPdfPaperIds === 'function'
@@ -464,14 +509,39 @@ async function applyPdfAssetNamePlan(options) {
     }
   }
 
+  let forwardUnwindSeq = 0;
+
   async function compensateStagedComponentFailure(failedItem) {
     const componentItems = itemsByComponent.get(failedItem.componentId) ?? [failedItem];
     const landed = componentItems
       .filter((entry) => entry.result.state === 'renamed')
       .reverse();
+    /** @type {Array<{ item: Record<string, any>; unwindTempPath: string }>} */
+    const unwound = [];
     for (const landedItem of landed) {
+      const unwindTemp = await buildTempPath(
+        path.dirname(landedItem.proposedPath),
+        opShort,
+        forwardUnwindSeq++,
+        'uw',
+      );
       try {
-        await runRename(landedItem.proposedPath, landedItem.currentPath);
+        await runRename(landedItem.proposedPath, unwindTemp);
+        progress.stagedTempPaths[landedItem.attachmentId] = unwindTemp;
+        unwound.push({ item: landedItem, unwindTempPath: unwindTemp });
+      } catch (error) {
+        setResult(landedItem, {
+          state: 'failed',
+          reason: '同一依赖链中的文件被占用，回退失败',
+          error: toErrorMessage(error),
+        });
+      }
+    }
+
+    for (const { item: landedItem, unwindTempPath } of unwound) {
+      try {
+        await runRename(unwindTempPath, landedItem.currentPath);
+        delete progress.stagedTempPaths[landedItem.attachmentId];
         try {
           store.commitAttachmentRename({
             paperId: landedItem.paperId,
@@ -601,6 +671,7 @@ async function applyPdfAssetNamePlan(options) {
   for (const item of runnable) {
     if (item.result.state) continue;
     const effectiveSrc = item.stagedTempPath || item.currentPath;
+    const hasComponentPeers = (itemsByComponent.get(item.componentId)?.length ?? 0) > 1;
     let destinationExists = false;
     try {
       const destination = await lstatIfExists(item.proposedPath);
@@ -611,7 +682,7 @@ async function applyPdfAssetNamePlan(options) {
         reason: '无法检查目标路径，已跳过改名',
         error: toErrorMessage(error),
       });
-      if (item.stagedTempPath) await compensateStagedComponentFailure(item);
+      if (item.stagedTempPath || hasComponentPeers) await compensateStagedComponentFailure(item);
       persistOperation();
       continue;
     }
@@ -621,7 +692,7 @@ async function applyPdfAssetNamePlan(options) {
         reason: '目标文件已存在，未覆盖',
         error: '',
       });
-      if (item.stagedTempPath) await compensateStagedComponentFailure(item);
+      if (item.stagedTempPath || hasComponentPeers) await compensateStagedComponentFailure(item);
       persistOperation();
       continue;
     }
@@ -635,7 +706,7 @@ async function applyPdfAssetNamePlan(options) {
         reason: locked ? '文件正被其他程序占用，已跳过改名' : '文件改名失败',
         error: toErrorMessage(error),
       });
-      if (item.stagedTempPath) await compensateStagedComponentFailure(item);
+      if (item.stagedTempPath || hasComponentPeers) await compensateStagedComponentFailure(item);
       persistOperation();
       continue;
     }
@@ -682,7 +753,7 @@ async function applyPdfAssetNamePlan(options) {
           ? `${toErrorMessage(error)}；补偿失败：${compensationError}`
           : toErrorMessage(error),
       });
-      if (originalStagedTemp && !compensationError) {
+      if ((originalStagedTemp || hasComponentPeers) && !compensationError) {
         await compensateStagedComponentFailure(item);
       }
       persistOperation();
@@ -714,7 +785,7 @@ async function applyPdfAssetNamePlan(options) {
   for (const item of items) {
     affectedPaths.add(item.currentPath);
     affectedPaths.add(item.proposedPath);
-    const pendingTemp = progress.stagedTempPaths[item.attachmentId];
+    const pendingTemp = extractStagedTempPath(progress.stagedTempPaths[item.attachmentId]);
     if (pendingTemp) affectedPaths.add(pendingTemp);
   }
   invalidateAttachmentAvailability([...affectedPaths].filter(Boolean));
@@ -734,6 +805,7 @@ async function applyPdfAssetNamePlan(options) {
     updatedPapers,
     items: results,
   };
+  });
 }
 
 /**
@@ -811,6 +883,7 @@ async function rollbackPdfAssetOperation(options) {
     renameFn,
   } = options || {};
   if (!store || typeof store !== 'object') throw new Error('Library store is required');
+  return withPdfAssetRenameLock(store, appPaths, async () => {
   const cleanOperationId = cleanString(operationId);
   if (!cleanOperationId) throw new Error('缺少需要回滚的改名操作 ID');
   const operation = typeof store.getPdfAssetOperation === 'function'
@@ -874,7 +947,7 @@ async function rollbackPdfAssetOperation(options) {
     return '';
   };
 
-  /** @type {Array<{ storageKey: string | null; attachmentId: string; tempPath: string; oldPath: string }>} */
+  /** @type {Array<{ storageKey: string | null; attachmentId: string; tempPath: string; oldPath: string; newPath: string; phase: string }>} */
   const lingeringEntries = [];
   const stagedRaw = progress.stagedTempPaths;
   if (Array.isArray(stagedRaw)) {
@@ -882,6 +955,7 @@ async function rollbackPdfAssetOperation(options) {
       if (raw && typeof raw === 'object') {
         const tempPath = cleanString(raw.tempPath) || cleanString(raw.path);
         const oldCandidate = cleanString(raw.oldPath) || cleanString(raw.originalPath);
+        const newCandidate = cleanString(raw.newPath) || cleanString(raw.proposedPath);
         const attachmentId = cleanString(raw.attachmentId)
           || (oldCandidate ? findAttachmentByOldPath(oldCandidate) : '');
         if (tempPath) {
@@ -890,6 +964,8 @@ async function rollbackPdfAssetOperation(options) {
             attachmentId,
             tempPath,
             oldPath: oldCandidate ? path.resolve(oldCandidate) : '',
+            newPath: newCandidate ? path.resolve(newCandidate) : '',
+            phase: cleanString(raw.phase),
           });
         }
       }
@@ -901,6 +977,7 @@ async function rollbackPdfAssetOperation(options) {
       if (valueRaw && typeof valueRaw === 'object' && !Array.isArray(valueRaw)) {
         const tempPath = cleanString(valueRaw.tempPath) || cleanString(valueRaw.path);
         const oldCandidate = cleanString(valueRaw.oldPath) || cleanString(valueRaw.originalPath);
+        const newCandidate = cleanString(valueRaw.newPath) || cleanString(valueRaw.proposedPath);
         const attachmentId = cleanString(valueRaw.attachmentId)
           || (oldCandidate ? findAttachmentByOldPath(oldCandidate) : key);
         if (tempPath) {
@@ -909,6 +986,8 @@ async function rollbackPdfAssetOperation(options) {
             attachmentId,
             tempPath,
             oldPath: oldCandidate ? path.resolve(oldCandidate) : '',
+            newPath: newCandidate ? path.resolve(newCandidate) : '',
+            phase: cleanString(valueRaw.phase),
           });
         }
         continue;
@@ -924,6 +1003,8 @@ async function rollbackPdfAssetOperation(options) {
           attachmentId: findAttachmentByOldPath(oldPath),
           tempPath: key,
           oldPath,
+          newPath: '',
+          phase: '',
         });
       } else {
         let attachmentId = key;
@@ -945,6 +1026,8 @@ async function rollbackPdfAssetOperation(options) {
           attachmentId,
           tempPath: value,
           oldPath,
+          newPath: '',
+          phase: '',
         });
       }
     }
@@ -952,6 +1035,8 @@ async function rollbackPdfAssetOperation(options) {
 
   /** @type {Array<Record<string, any>>} */
   const lingeringTempResults = [];
+  /** @type {Set<string>} */
+  const recoveredAttachmentIds = new Set();
   for (const lingering of lingeringEntries) {
     const attachmentId = lingering.attachmentId;
     const tempPath = lingering.tempPath;
@@ -964,7 +1049,8 @@ async function rollbackPdfAssetOperation(options) {
       || cleanString(planItem?.oldPath);
     if (!oldRaw) continue;
     const oldPath = path.resolve(oldRaw);
-    const newRaw = cleanString(progressItem?.newPath)
+    const newRaw = lingering.newPath
+      || cleanString(progressItem?.newPath)
       || cleanString(progressItem?.proposedPath)
       || cleanString(planItem?.proposedPath)
       || cleanString(planItem?.newPath);
@@ -1015,6 +1101,75 @@ async function rollbackPdfAssetOperation(options) {
       continue;
     }
     const oldExists = await lstatIfExists(oldPath).catch(() => null);
+    if (lingering.phase === 'rollback') {
+      if (!oldExists) {
+        try {
+          await runRename(tempPath, oldPath);
+          if (newPath && baseResult.paperId && attachmentId && typeof store.commitAttachmentRename === 'function') {
+            try {
+              store.commitAttachmentRename({
+                paperId: baseResult.paperId,
+                attachmentId,
+                oldPath: newPath,
+                newPath: oldPath,
+                relativePath: baseResult.oldRelativePath,
+                newFileName: baseResult.oldFileName,
+                operationId: cleanOperationId,
+                libraryId: DEFAULT_LIBRARY_ID,
+              });
+            } catch (commitError) {
+              const currentPaper = typeof store.getPaper === 'function' ? store.getPaper(baseResult.paperId) : null;
+              const currentAtt = currentPaper?.attachments?.find((att) => att?.id === attachmentId);
+              if (!currentAtt || comparablePath(currentAtt.storedPath) !== comparablePath(oldPath)) {
+                await runRename(oldPath, tempPath).catch(() => {});
+                throw commitError;
+              }
+            }
+          }
+          if (lingering.storageKey !== null) delete stagedTempPaths[lingering.storageKey];
+          if (attachmentId) recoveredAttachmentIds.add(attachmentId);
+          lingeringTempResults.push({
+            ...baseResult,
+            state: 'rolled-back',
+            reason: '已从回滚临时文件恢复原名',
+          });
+        } catch (error) {
+          const locked = isLockError(error);
+          lingeringTempResults.push({
+            ...baseResult,
+            state: locked ? 'failed-locked' : 'failed',
+            reason: locked ? '临时文件正被其他程序占用，恢复失败' : '回滚临时文件恢复失败',
+            error: toErrorMessage(error),
+          });
+        }
+        continue;
+      }
+      const newExists = newPath ? await lstatIfExists(newPath).catch(() => null) : null;
+      if (newPath && !newExists) {
+        try {
+          await runRename(tempPath, newPath);
+          if (lingering.storageKey !== null) delete stagedTempPaths[lingering.storageKey];
+          // 还原到 newPath 后交由下方 committedEntries 按连通块完整回滚。
+          continue;
+        } catch (error) {
+          const locked = isLockError(error);
+          lingeringTempResults.push({
+            ...baseResult,
+            state: locked ? 'failed-locked' : 'failed',
+            reason: locked ? '临时文件正被其他程序占用，恢复失败' : '回滚临时文件恢复失败',
+            error: toErrorMessage(error),
+          });
+          continue;
+        }
+      }
+      lingeringTempResults.push({
+        ...baseResult,
+        state: 'rollback-conflict',
+        reason: '原路径已被占用，未覆盖临时文件',
+      });
+      continue;
+    }
+
     if (oldExists) {
       lingeringTempResults.push({
         ...baseResult,
@@ -1047,7 +1202,7 @@ async function rollbackPdfAssetOperation(options) {
   for (const progressItem of progressItems) {
     if (!progressItem || progressItem.state !== 'renamed') continue;
     const attachmentId = cleanString(progressItem.attachmentId);
-    if (!attachmentId) continue;
+    if (!attachmentId || recoveredAttachmentIds.has(attachmentId)) continue;
     const planItem = planByAttachment.get(attachmentId) ?? null;
     const entry = normalizeRollbackEntry(progressItem, planItem);
     if (!entry.oldPath || !entry.newPath) continue;
@@ -1058,6 +1213,26 @@ async function rollbackPdfAssetOperation(options) {
     }
     committedEntries.push(entry);
   }
+
+  const persistRollbackOperation = () => {
+    if (typeof store.savePdfAssetOperation !== 'function') return;
+    const nextItems = progressItems.map((entry) => ({ ...entry }));
+    for (const result of [
+      ...lingeringTempResults,
+      ...committedEntries.filter((entry) => entry.result.state).map((entry) => ({ ...entry.result })),
+    ]) {
+      const index = nextItems.findIndex((entry) => entry?.attachmentId === result.attachmentId);
+      if (index >= 0) nextItems[index] = { ...nextItems[index], ...result };
+      else nextItems.push({ ...result });
+    }
+    operation.progress = {
+      ...progress,
+      items: nextItems,
+      stagedTempPaths: { ...stagedTempPaths },
+    };
+    operation.updatedAt = Date.now();
+    store.savePdfAssetOperation(operation);
+  };
 
   const setEntryResult = (entry, patch) => {
     entry.result.state = patch.state;
@@ -1128,6 +1303,13 @@ async function rollbackPdfAssetOperation(options) {
   if (runnableEntries.length > 0) {
     assignRollbackComponents(runnableEntries);
   }
+  /** @type {Map<number, Array<Record<string, any>>>} */
+  const entriesByComponent = new Map();
+  for (const entry of runnableEntries) {
+    if (!entriesByComponent.has(entry.componentId)) entriesByComponent.set(entry.componentId, []);
+    entriesByComponent.get(entry.componentId).push(entry);
+  }
+
   const oldPathKeys = new Set(runnableEntries.map((entry) => comparablePath(entry.oldPath)));
   for (const entry of runnableEntries) {
     const isCaseVariant = path.basename(entry.oldPath) !== path.basename(entry.newPath)
@@ -1140,6 +1322,133 @@ async function rollbackPdfAssetOperation(options) {
   }
 
   const opShort = crypto.createHash('sha256').update(cleanOperationId).digest('hex').slice(0, 8);
+  const committedPaperIds = new Set();
+  let rollbackUnwindSeq = 0;
+
+  async function restoreRollbackStagedToNewPath(entry) {
+    if (!entry.stagedTempPath) return '';
+    const tempPath = entry.stagedTempPath;
+    try {
+      const newExists = await lstatIfExists(entry.newPath);
+      if (newExists) {
+        return `改名后路径仍被占用，临时文件保留：${tempPath}`;
+      }
+      await runRename(tempPath, entry.newPath);
+      delete stagedTempPaths[entry.attachmentId];
+      entry.stagedTempPath = null;
+      return '';
+    } catch (error) {
+      return toErrorMessage(error);
+    }
+  }
+
+  async function compensateRollbackComponentFailure(failedEntry) {
+    const componentEntries = entriesByComponent.get(failedEntry.componentId) ?? [failedEntry];
+    const landed = componentEntries
+      .filter((entry) => entry !== failedEntry && entry.result.state === 'rolled-back')
+      .reverse();
+
+    /** @type {Array<{ entry: Record<string, any>; unwindTempPath: string }>} */
+    const unwound = [];
+    for (const landedEntry of landed) {
+      const unwindTempPath = await buildTempPath(
+        path.dirname(landedEntry.oldPath),
+        opShort,
+        rollbackUnwindSeq++,
+        'rbuw',
+      );
+      try {
+        await runRename(landedEntry.oldPath, unwindTempPath);
+        stagedTempPaths[landedEntry.attachmentId] = {
+          tempPath: unwindTempPath,
+          oldPath: landedEntry.oldPath,
+          newPath: landedEntry.newPath,
+          attachmentId: landedEntry.attachmentId,
+          paperId: landedEntry.paperId,
+          phase: 'rollback',
+        };
+        unwound.push({ entry: landedEntry, unwindTempPath });
+      } catch (error) {
+        setEntryResult(landedEntry, {
+          state: 'failed',
+          reason: '同一依赖链中的文件回滚失败，补偿恢复失败',
+          error: toErrorMessage(error),
+        });
+      }
+    }
+
+    for (const { entry: landedEntry, unwindTempPath } of unwound) {
+      try {
+        await runRename(unwindTempPath, landedEntry.newPath);
+        delete stagedTempPaths[landedEntry.attachmentId];
+        try {
+          store.commitAttachmentRename({
+            paperId: landedEntry.paperId,
+            attachmentId: landedEntry.attachmentId,
+            oldPath: landedEntry.oldPath,
+            newPath: landedEntry.newPath,
+            relativePath: landedEntry.newRelativePath,
+            newFileName: landedEntry.newFileName,
+            operationId: cleanOperationId,
+            libraryId: DEFAULT_LIBRARY_ID,
+          });
+        } catch {}
+        committedPaperIds.delete(landedEntry.paperId);
+        setEntryResult(landedEntry, {
+          state: 'failed',
+          reason: '同一依赖链中的文件回滚失败，已恢复改名后状态',
+          error: '',
+        });
+      } catch (error) {
+        setEntryResult(landedEntry, {
+          state: 'failed',
+          reason: '同一依赖链中的文件回滚失败，补偿恢复失败',
+          error: toErrorMessage(error),
+        });
+      }
+    }
+
+    for (const componentEntry of componentEntries) {
+      if (componentEntry === failedEntry) continue;
+      if (componentEntry.result.state) continue;
+      if (!componentEntry.stagedTempPath) continue;
+      const restoreError = await restoreRollbackStagedToNewPath(componentEntry);
+      if (restoreError) {
+        setEntryResult(componentEntry, {
+          state: 'failed',
+          reason: '同一依赖链中的文件回滚失败，临时文件恢复失败',
+          error: restoreError,
+        });
+      } else {
+        setEntryResult(componentEntry, {
+          state: 'failed',
+          reason: '同一依赖链中的文件回滚失败，已恢复改名后状态',
+          error: '',
+        });
+      }
+    }
+
+    if (failedEntry.stagedTempPath) {
+      const restoreError = await restoreRollbackStagedToNewPath(failedEntry);
+      if (restoreError) {
+        failedEntry.result.error = failedEntry.result.error
+          ? `${failedEntry.result.error}；${restoreError}`
+          : restoreError;
+      }
+    }
+
+    for (const componentEntry of componentEntries) {
+      if (!componentEntry.result.state) {
+        setEntryResult(componentEntry, {
+          state: 'failed',
+          reason: '同一依赖链中的文件回滚失败，已跳过',
+          error: '',
+        });
+      }
+    }
+  }
+
+  // Stage A: stage swap-cycle / chain / case-only rollback files to temp paths and persist the ledger.
   const failedComponents = new Set();
   const stagedEntries = [];
   let stagedIndex = 0;
@@ -1163,26 +1472,35 @@ async function rollbackPdfAssetOperation(options) {
       failedComponents.add(entry.componentId);
       for (const staged of stagedEntries) {
         if (staged.componentId !== entry.componentId || !staged.stagedTempPath) continue;
-        try {
-          await runRename(staged.stagedTempPath, staged.newPath);
-          staged.stagedTempPath = null;
+        const restoreError = await restoreRollbackStagedToNewPath(staged);
+        if (restoreError) {
+          setEntryResult(staged, {
+            state: 'failed',
+            reason: '同一依赖链中的文件被占用，临时文件恢复失败',
+            error: restoreError,
+          });
+        } else {
           setEntryResult(staged, {
             state: 'failed',
             reason: '同一依赖链中的文件被占用，已恢复原名',
             error: '',
           });
-        } catch (restoreError) {
-          setEntryResult(staged, {
-            state: 'failed',
-            reason: '同一依赖链中的文件被占用，临时文件恢复失败',
-            error: toErrorMessage(restoreError),
-          });
         }
       }
+      persistRollbackOperation();
       continue;
     }
     entry.stagedTempPath = tempPath;
+    stagedTempPaths[entry.attachmentId] = {
+      tempPath,
+      oldPath: entry.oldPath,
+      newPath: entry.newPath,
+      attachmentId: entry.attachmentId,
+      paperId: entry.paperId,
+      phase: 'rollback',
+    };
     stagedEntries.push(entry);
+    persistRollbackOperation();
   }
 
   for (const entry of runnableEntries) {
@@ -1191,11 +1509,14 @@ async function rollbackPdfAssetOperation(options) {
       setEntryResult(entry, { state: 'failed', reason: '同一依赖链中的文件被占用，已跳过', error: '' });
     }
   }
+  if (stagedEntries.length > 0 || failedComponents.size > 0) {
+    persistRollbackOperation();
+  }
 
-  const committedPaperIds = new Set();
   for (const entry of runnableEntries) {
     if (entry.result.state) continue;
     const effectiveSrc = entry.stagedTempPath || entry.newPath;
+    const hasComponentPeers = (entriesByComponent.get(entry.componentId)?.length ?? 0) > 1;
     let destinationExists = false;
     try {
       destinationExists = Boolean(await lstatIfExists(entry.oldPath));
@@ -1205,10 +1526,8 @@ async function rollbackPdfAssetOperation(options) {
         reason: '无法检查原路径状态',
         error: toErrorMessage(error),
       });
-      if (entry.stagedTempPath) {
-        await runRename(entry.stagedTempPath, entry.newPath).catch(() => {});
-        entry.stagedTempPath = null;
-      }
+      if (entry.stagedTempPath || hasComponentPeers) await compensateRollbackComponentFailure(entry);
+      persistRollbackOperation();
       continue;
     }
     if (destinationExists) {
@@ -1217,14 +1536,8 @@ async function rollbackPdfAssetOperation(options) {
         reason: '原路径已被其他文件占用，未覆盖',
         error: '',
       });
-      if (entry.stagedTempPath) {
-        try {
-          await runRename(entry.stagedTempPath, entry.newPath);
-          entry.stagedTempPath = null;
-        } catch (restoreError) {
-          entry.result.error = toErrorMessage(restoreError);
-        }
-      }
+      if (entry.stagedTempPath || hasComponentPeers) await compensateRollbackComponentFailure(entry);
+      persistRollbackOperation();
       continue;
     }
 
@@ -1237,16 +1550,8 @@ async function rollbackPdfAssetOperation(options) {
         reason: locked ? '文件正被其他程序占用，回滚已跳过' : '回滚文件改名失败',
         error: toErrorMessage(error),
       });
-      if (entry.stagedTempPath) {
-        try {
-          await runRename(entry.stagedTempPath, entry.newPath);
-          entry.stagedTempPath = null;
-        } catch (restoreError) {
-          entry.result.error = entry.result.error
-            ? `${entry.result.error}；${toErrorMessage(restoreError)}`
-            : toErrorMessage(restoreError);
-        }
-      }
+      if (entry.stagedTempPath || hasComponentPeers) await compensateRollbackComponentFailure(entry);
+      persistRollbackOperation();
       continue;
     }
 
@@ -1261,22 +1566,25 @@ async function rollbackPdfAssetOperation(options) {
         operationId: cleanOperationId,
         libraryId: DEFAULT_LIBRARY_ID,
       });
-      entry.stagedTempPath = null;
+      if (entry.stagedTempPath) {
+        delete stagedTempPaths[entry.attachmentId];
+        entry.stagedTempPath = null;
+      }
       setEntryResult(entry, { state: 'rolled-back', reason: '', error: '' });
       committedPaperIds.add(entry.paperId);
+      persistRollbackOperation();
     } catch (error) {
+      const originalStagedTemp = entry.stagedTempPath;
       let compensationError = '';
       try {
-        if (entry.stagedTempPath) {
-          await runRename(entry.oldPath, entry.stagedTempPath);
-          await runRename(entry.stagedTempPath, entry.newPath);
+        if (originalStagedTemp) {
+          await runRename(entry.oldPath, originalStagedTemp);
         } else {
           await runRename(entry.oldPath, entry.newPath);
         }
       } catch (moveBackError) {
         compensationError = toErrorMessage(moveBackError);
       }
-      entry.stagedTempPath = null;
       setEntryResult(entry, {
         state: 'failed',
         reason: '恢复数据库记录失败，已撤销磁盘回滚',
@@ -1284,6 +1592,12 @@ async function rollbackPdfAssetOperation(options) {
           ? `${toErrorMessage(error)}；补偿失败：${compensationError}`
           : toErrorMessage(error),
       });
+      if ((originalStagedTemp || hasComponentPeers) && !compensationError) {
+        await compensateRollbackComponentFailure(entry);
+      } else {
+        entry.stagedTempPath = null;
+      }
+      persistRollbackOperation();
     }
   }
 
@@ -1307,6 +1621,9 @@ async function rollbackPdfAssetOperation(options) {
   for (const result of lingeringTempResults) {
     if (result.state === 'rolled-back' && result.paperId) {
       committedPaperIds.add(result.paperId);
+      if (result.newPath && result.oldPath) {
+        pathMap[result.newPath] = result.oldPath;
+      }
     }
   }
 
@@ -1333,8 +1650,9 @@ async function rollbackPdfAssetOperation(options) {
     if (result.oldPath) affectedPaths.add(result.oldPath);
     if (result.newPath) affectedPaths.add(result.newPath);
   }
-  for (const tempPath of Object.values(stagedTempPaths)) {
-    if (typeof tempPath === 'string' && tempPath) affectedPaths.add(tempPath);
+  for (const rawTemp of Object.values(stagedTempPaths)) {
+    const tempPath = extractStagedTempPath(rawTemp);
+    if (tempPath) affectedPaths.add(tempPath);
   }
   invalidateAttachmentAvailability([...affectedPaths]);
 
@@ -1348,6 +1666,7 @@ async function rollbackPdfAssetOperation(options) {
     updatedPapers: collectUpdatedPapers(store, committedPaperIds),
     items: allResults,
   };
+  });
 }
 
 /**
@@ -1381,7 +1700,7 @@ function listPdfAssetOperationSummaries(store, options = {}) {
       failedCount: progressItems.filter((item) => (
         item?.state === 'failed' || item?.state === 'failed-locked'
       )).length,
-      hasPendingTempFiles: Object.values(stagedTempPaths).some((value) => Boolean(cleanString(value))),
+      hasPendingTempFiles: Object.values(stagedTempPaths).some((value) => Boolean(extractStagedTempPath(value))),
     };
   });
 }

@@ -86,7 +86,7 @@ function TabItem({
         isHomeTab ? 'w-[164px] flex-none' : 'min-w-[128px] max-w-[220px] flex-1 basis-0',
         dragging ? 'opacity-45' : '',
         active
-          ? 'border-[var(--pq-border)] border-b-[var(--pq-surface-1)] bg-[var(--pq-surface-1)] text-[var(--pq-text)] shadow-[0_1px_0_rgba(255,255,255,0.64)_inset]'
+          ? 'border-[var(--pq-border)] border-b-[var(--pq-surface-1)] bg-[var(--pq-surface-1)] text-[var(--pq-text)] shadow-[var(--pq-tab-active-highlight)]'
           : 'border-transparent bg-transparent text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
       )}
     >

@@ -15,6 +15,7 @@ import { FloatingAssistantPanel, SelectionQuickActions } from './readerWorkspace
 import TranslatedPdfPane from './TranslatedPdfPane';
 import { registerCommands } from '../../ui/commands';
 import { getFileNameFromPath } from '../../utils/text';
+import { ATTACHMENT_KIND_TRANSLATED_PDF, resolveAttachmentPdfPath } from '../../utils/libraryPaper';
 import { getPdfSourceSignature } from '../pdf/pdfDocumentSource';
 import { isSameLocalPath } from './documentReaderPdfPaths';
 import {
@@ -42,8 +43,10 @@ import type {
   ModelReasoningEffort,
   PaperAnnotation,
   PaperSummary,
+  PdfAreaCaptureResult,
   PdfHighlightTarget,
   PdfBlockSelectContext,
+  PdfReadingAppearance,
   PdfReadingHeatmap,
   PdfScrollPosition,
   PdfSource,
@@ -125,6 +128,10 @@ interface ReaderWorkspaceProps {
   smoothScroll: boolean;
   enablePdfReadingHeatmap: boolean;
   softPageShadow: boolean;
+  pdfReadingAppearance?: PdfReadingAppearance;
+  onPdfReadingAppearanceChange?: (appearance: PdfReadingAppearance) => void;
+  onCaptureAreaToQa?: (capture: PdfAreaCaptureResult) => void;
+  onCaptureAreaToNote?: (capture: PdfAreaCaptureResult) => void;
   compactReading: boolean;
   readerFontFamily?: ReaderFontFamily;
   uiLanguage?: UiLanguage;
@@ -229,6 +236,7 @@ interface ReaderWorkspaceProps {
   onSelectFileAttachments: () => void;
   onAddAttachments?: (attachments: DocumentChatAttachment[]) => void;
   onCaptureScreenshot: () => void;
+  onCancelCaptureScreenshot?: () => void;
   onRemoveAttachment: (attachmentId: string) => void;
   onCitationClick: (citation: DocumentChatCitation) => void;
   onCitationOpenInNewTab?: (citation: DocumentChatCitation) => void;
@@ -342,7 +350,25 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   const immersiveVisibility = getReaderImmersiveVisibility(immersiveReading);
   const pdfCompareMode = readingViewMode === 'pdf-compare';
   const showDualPane = readingViewMode === 'dual-pane' || pdfCompareMode;
-  const translatedPdfPath = currentDocument.translatedPdfPath ?? '';
+  const [selectedTranslatedPdfPath, setSelectedTranslatedPdfPath] = useState(currentDocument.translatedPdfPath ?? '');
+  useEffect(() => {
+    setSelectedTranslatedPdfPath(currentDocument.translatedPdfPath ?? '');
+  }, [currentDocument.translatedPdfPath, currentDocument.workspaceId]);
+  const translatedPdfVariants = useMemo(() => {
+    const variants = (props.overviewPaper?.attachments ?? [])
+      .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && !attachment.missing)
+      .map((attachment) => ({
+        path: resolveAttachmentPdfPath(attachment, { storageDir: props.libraryStorageDir }),
+        label: attachment.fileName || attachment.language || l('译版 PDF', 'Translated PDF'),
+      }))
+      .filter((variant) => variant.path);
+    const currentPath = currentDocument.translatedPdfPath?.trim() ?? '';
+    if (currentPath && !variants.some((variant) => isSameLocalPath(variant.path, currentPath))) {
+      variants.unshift({ path: currentPath, label: getFileNameFromPath(currentPath) || l('译版 PDF', 'Translated PDF') });
+    }
+    return variants;
+  }, [currentDocument.translatedPdfPath, l, props.libraryStorageDir, props.overviewPaper]);
+  const translatedPdfPath = selectedTranslatedPdfPath;
   const compareOriginalSource = useMemo<PdfSource>(
     () => originalPdfPath.trim() ? { kind: 'local-path', path: originalPdfPath } : null,
     [originalPdfPath],
@@ -588,6 +614,10 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               active={active}
               enableReadingHeatmap={enablePdfReadingHeatmap}
               softPageShadow={softPageShadow}
+              readingAppearance={props.pdfReadingAppearance}
+              onReadingAppearanceChange={props.onPdfReadingAppearanceChange}
+              onCaptureAreaToQa={props.onCaptureAreaToQa}
+              onCaptureAreaToNote={props.onCaptureAreaToNote}
               annotations={pdfAnnotations}
               selectedAnnotationId={activeNoteAnnotationId ?? selectedAnnotationId}
               onBlockHover={onPdfBlockHover}
@@ -627,6 +657,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                     workspaceKey={currentDocument.workspaceId}
                     translatedPdfPath={translatedPdfPath}
                     fileName={translatedPdfPath ? getFileNameFromPath(translatedPdfPath) : ''}
+                    translatedPdfVariants={translatedPdfVariants}
+                    onTranslatedPdfVariantChange={setSelectedTranslatedPdfPath}
                     pageSyncSignal={rightPageSyncSignal}
                     syncEnabled={pdfCompareSyncEnabled}
                     onSyncEnabledChange={setPdfCompareSyncEnabled}
@@ -676,6 +708,9 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
                   pdfjsRecoveredSlots={props.pdfjsRecoveredSlots ?? 0}
                   onResidualQualitySummaryChange={props.onResidualQualitySummaryChange}
                   onForceOcrReparse={props.onForceOcrReparse}
+                  onCloudParse={props.onCloudParse}
+                  onOpenMineruJson={props.onOpenMineruJson}
+                  parseLoading={props.loading}
                   onTranslationDisplayModeChange={props.onTranslationDisplayModeChange}
                   onTextSelect={handleBlockTextSelect}
                   />
@@ -913,6 +948,7 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     onSelectFileAttachments: props.onSelectFileAttachments,
     onAddAttachments: props.onAddAttachments,
     onCaptureScreenshot: props.onCaptureScreenshot,
+    onCancelCaptureScreenshot: props.onCancelCaptureScreenshot,
     onRemoveAttachment: props.onRemoveAttachment,
     onCitationClick: props.onCitationClick,
     onCitationOpenInNewTab: props.onCitationOpenInNewTab,

@@ -4,8 +4,13 @@ const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/pap
 const { buildEmbeddingModelKey } = require('../../../src/shared/embeddingConfig.cjs');
 const { resolveAuthorIdentity } = require('../../../src/shared/authorIdentity.cjs');
 const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
-const { listGraphRelations, manageGraphRelation } = require('./graphRelations.cjs');
-const { getLibraryGraphSummary, loadAuthorAliasMap } = require('./graphSummary.cjs');
+const {
+  filterLiveMcpRelations,
+  listGraphRelations,
+  manageAuthorAlias,
+  manageGraphRelation,
+} = require('./graphRelations.cjs');
+const { getLibraryGraphSummary, listAuthorAliases, loadAuthorAliasMap } = require('./graphSummary.cjs');
 
 /** @returns {any} */
 function loadKnowledgeGraphCommands() {
@@ -510,7 +515,11 @@ function getPaperGraphNeighbors(service, {
 
   if (includeCustomRelations) {
     try {
-      const relations = listCustomRelations(service.appPaths, { readOnly: true });
+      const relations = filterLiveMcpRelations(
+        service,
+        listCustomRelations(service.appPaths, { readOnly: true }),
+        { livePaperIds: new Set(paperById.keys()) },
+      );
       const targetNodeId = `paper:${id}`;
       for (const rel of relations) {
         const isSource = rel.source === targetNodeId || rel.source === id;
@@ -609,7 +618,9 @@ function getPaperGraphNeighbors(service, {
 module.exports = {
   getLibraryGraphSummary,
   getPaperGraphNeighbors,
+  listAuthorAliases,
   listGraphRelations,
   listPaperReferences,
+  manageAuthorAlias,
   manageGraphRelation,
 };

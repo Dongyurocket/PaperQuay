@@ -242,7 +242,7 @@ test('HTML table converts to structured Markdown, repeats caption+header on spli
   const mineruSource = prepared.sources.find((s) => s.sourceType === 'mineru-markdown');
   assert.ok(mineruSource);
   assert.equal(mineruSource.extractorVersion, MINERU_RAG_EXTRACTOR_VERSION);
-  assert.equal(MINERU_RAG_EXTRACTOR_VERSION, 'mineru-chunks-v6');
+  assert.equal(MINERU_RAG_EXTRACTOR_VERSION, 'mineru-chunks-v7');
   assert.deepEqual(
     mineruSource.chunks.map((c) => c.chunkIndex),
     mineruSource.chunks.map((_, idx) => idx),

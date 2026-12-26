@@ -15,6 +15,29 @@ function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function normalizeDoi(value) {
+  const cleaned = cleanString(value)
+    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
+    .replace(/^doi:\s*/i, '')
+    .trim();
+  return cleaned || null;
+}
+
+function normalizeTags(rawTags) {
+  if (!Array.isArray(rawTags)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const entry of rawTags) {
+    const name = cleanString(typeof entry === 'string' ? entry : entry?.name);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(name);
+  }
+  return result;
+}
+
 function splitAuthors(value) {
   return String(value ?? '')
     .split(/[;,，；]/)
@@ -78,9 +101,9 @@ function zoteroItemIdentity(item) {
 }
 
 /**
- * Mirrors the desktop `metadataFromZoteroItem` mapping. Zotero metadata is
- * intentionally not authoritative for publication/DOI in the desktop import;
- * the MCP sync keeps the same behavior so both paths converge.
+ * Maps a Zotero library item (desktop local sync or MCP sync) to PaperQuay
+ * import metadata, hydrating bibliographic fields and item tags consistently
+ * across both paths.
  */
 function normalizePaperYear(value) {
   if (value === null || value === undefined) return null;
@@ -118,13 +141,49 @@ function buildZoteroItemMetadata(item) {
     ? detailedAuthors.map((author) => author.name)
     : splitAuthors(source.creators).filter((author) => author !== 'Unknown Authors');
 
+  const publication = cleanString(source.publication ?? source.publicationTitle) || null;
+  const doi = normalizeDoi(source.doi ?? source.DOI);
+
   const metadata = {
     title: cleanString(source.title) || cleanString(source.attachmentFilename) || cleanString(source.itemKey),
     authors,
     year,
-    publication: null,
-    doi: null,
+    publication,
+    doi,
   };
+
+  const volume = cleanString(source.volume);
+  if (volume) metadata.volume = volume;
+
+  const issue = cleanString(source.issue);
+  if (issue) metadata.issue = issue;
+
+  const pages = cleanString(source.pages);
+  if (pages) metadata.pages = pages;
+
+  const issn = cleanString(source.issn ?? source.ISSN);
+  if (issn) metadata.issn = issn;
+
+  const isbn = cleanString(source.isbn ?? source.ISBN);
+  if (isbn) metadata.isbn = isbn;
+
+  const publisher = cleanString(source.publisher);
+  if (publisher) metadata.publisher = publisher;
+
+  const institution = cleanString(source.institution ?? source.university);
+  if (institution) metadata.institution = institution;
+
+  const reportNumber = cleanString(source.reportNumber);
+  if (reportNumber) metadata.reportNumber = reportNumber;
+
+  const url = cleanString(source.url);
+  if (url) metadata.url = url;
+
+  const abstractText = cleanString(source.abstractText ?? source.abstractNote ?? source.abstract);
+  if (abstractText) metadata.abstractText = abstractText;
+
+  const tags = normalizeTags(source.tags ?? source.itemTags);
+  if (tags.length > 0) metadata.tags = tags;
 
   if (source.itemType && source.itemType !== 'journalArticle') {
     metadata.itemType = normalizeItemType(source.itemType);
@@ -154,7 +213,9 @@ module.exports = {
   buildZoteroItemMetadata,
   zoteroItemIdentity,
   splitAuthors,
+  normalizeDoi,
   normalizeItemType,
+  normalizeTags,
   canonicalizeBcp47Language,
   isValidCitationKey,
   normalizeOrcid,

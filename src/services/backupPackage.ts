@@ -3,7 +3,7 @@ import { listen } from '../platform/electron/event';
 import type {
   BackupDeleteOldDataResult,
   BackupExportEstimate,
-  BackupExportOptions,
+  BackupExportOptions as BaseExportOptions,
   BackupExportResult,
   BackupImportInspectResult,
   BackupImportStageResult,
@@ -14,8 +14,71 @@ import type {
   BackupStatus,
 } from '../types/backupPackage';
 
+export interface BackupExportOptions extends BaseExportOptions {
+  includeMineruText?: boolean;
+  includeMineruImages?: boolean;
+}
+
+export interface BackupImportOptions {
+  skipRag?: boolean;
+  skipMineruImages?: boolean;
+}
+
 export const BACKUP_PROGRESS_EVENT = 'paperquay://backup-progress';
 export const MAX_RENDERER_STATE_CODE_UNITS = 4_000_000;
+export const GRAPH_POSITIONS_KEY_PREFIX = 'paperquay-graph-positions-';
+export const LEGACY_GRAPH_POSITION_KEYS = [
+  'paperquay-graph-positions-v1',
+  'paperquay-graph-positions-v2',
+] as const;
+
+export function isTransientGraphPositionKey(key: string): boolean {
+  return key.startsWith(GRAPH_POSITIONS_KEY_PREFIX);
+}
+
+export function filterBackupRendererState(state: BackupRendererState): BackupRendererState {
+  return Object.fromEntries(
+    Object.entries(state).filter(([key]) => !isTransientGraphPositionKey(key)),
+  );
+}
+
+export function cleanupLegacyGraphPositionKeys(
+  storage?: Pick<Storage, 'removeItem'> | null,
+): void {
+  const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+  if (!target) return;
+  try {
+    for (const key of LEGACY_GRAPH_POSITION_KEYS) {
+      target.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+}
+
+export function purgeStaleGraphPositionKeys(
+  storage?: Pick<Storage, 'length' | 'key' | 'removeItem'> | null,
+): string[] {
+  const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : null);
+  if (!target) return [];
+  const removed: string[] = [];
+  try {
+    const keys: string[] = [];
+    for (let index = 0; index < target.length; index += 1) {
+      const key = target.key(index);
+      if (key !== null) keys.push(key);
+    }
+    for (const key of keys) {
+      if (isTransientGraphPositionKey(key)) {
+        target.removeItem(key);
+        removed.push(key);
+      }
+    }
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+  return removed;
+}
 
 function toErrorMessage(error: unknown, fallback: string, secret?: string): string {
   const message = error instanceof Error
@@ -28,7 +91,10 @@ function toErrorMessage(error: unknown, fallback: string, secret?: string): stri
 }
 
 function throwSafe(error: unknown, fallback: string, secret?: string): never {
-  throw new Error(toErrorMessage(error, fallback, secret));
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+  const safeError = new Error(toErrorMessage(error, fallback, secret));
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]+$/.test(code)) Object.assign(safeError, { code });
+  throw safeError;
 }
 
 export function captureRendererState(): BackupRendererState {
@@ -36,10 +102,12 @@ export function captureRendererState(): BackupRendererState {
     throw new Error('Browser storage is not available');
   }
 
+  cleanupLegacyGraphPositionKeys(window.localStorage);
+
   const keys: string[] = [];
   for (let index = 0; index < window.localStorage.length; index += 1) {
     const key = window.localStorage.key(index);
-    if (key !== null) keys.push(key);
+    if (key !== null && !isTransientGraphPositionKey(key)) keys.push(key);
   }
 
   return Object.fromEntries(
@@ -100,7 +168,8 @@ export async function estimateBackup(
   rendererState: BackupRendererState,
 ): Promise<BackupExportEstimate> {
   try {
-    return await invoke<BackupExportEstimate>('backup_export_estimate', { options, rendererState });
+    const filteredState = filterBackupRendererState(rendererState);
+    return await invoke<BackupExportEstimate>('backup_export_estimate', { options, rendererState: filteredState });
   } catch (error) {
     throwSafe(error, 'Failed to estimate the backup size');
   }
@@ -113,7 +182,10 @@ export async function startBackupExport(input: {
   rendererState: BackupRendererState;
 }): Promise<BackupExportResult> {
   try {
-    return await invoke<BackupExportResult>('backup_export_start', input);
+    return await invoke<BackupExportResult>('backup_export_start', {
+      ...input,
+      rendererState: filterBackupRendererState(input.rendererState),
+    });
   } catch (error) {
     throwSafe(error, 'Backup export failed', input.password);
   }
@@ -142,10 +214,16 @@ export async function stageBackupImport(input: {
   packagePath: string;
   password: string;
   targets: BackupImportTargets;
+  options?: BackupImportOptions;
   currentRendererState: BackupRendererState;
 }): Promise<BackupImportStageResult> {
   try {
-    return await invoke<BackupImportStageResult>('backup_import_stage', input);
+    const result = await invoke<BackupImportStageResult>('backup_import_stage', {
+      ...input,
+      currentRendererState: filterBackupRendererState(input.currentRendererState),
+    });
+    purgeStaleGraphPositionKeys();
+    return result;
   } catch (error) {
     throwSafe(error, 'Failed to stage the backup import', input.password);
   }
@@ -153,7 +231,12 @@ export async function stageBackupImport(input: {
 
 export async function getBackupStatus(): Promise<BackupStatus> {
   try {
-    return await invoke<BackupStatus>('backup_get_status');
+    cleanupLegacyGraphPositionKeys();
+    const status = await invoke<BackupStatus>('backup_get_status');
+    if (status?.lastRestore && status.lastRestore.result === 'success') {
+      purgeStaleGraphPositionKeys();
+    }
+    return status;
   } catch (error) {
     throwSafe(error, 'Failed to read backup status');
   }

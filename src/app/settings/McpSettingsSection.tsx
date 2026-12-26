@@ -161,6 +161,7 @@ export function McpSettingsSection({
               value: 'env-free',
               label: l('免环境变量兼容模式', 'Env-free compatible'),
               description: l('适用于不允许 env 配置的客户端', 'For clients that disallow env configuration'),
+              disabled: !envFreeSupported,
             },
           ]}
         />
@@ -185,7 +186,11 @@ export function McpSettingsSection({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <label htmlFor="pq-mcp-client-select" className="sr-only">
+            {l('MCP 客户端', 'MCP client')}
+          </label>
           <SettingsSelect
+            id="pq-mcp-client-select"
             aria-label={l('MCP 客户端', 'MCP client')}
             value={client}
             onChange={(event) => {
@@ -209,7 +214,11 @@ export function McpSettingsSection({
           </button>
         </div>
         {copyError ? <div role="alert" className="text-xs text-[var(--pq-danger)]">{copyError}</div> : null}
+        <label htmlFor="pq-mcp-client-snippet" className="sr-only">
+          {l('MCP 客户端配置', 'MCP client configuration')}
+        </label>
         <textarea
+          id="pq-mcp-client-snippet"
           readOnly
           value={snippet}
           aria-label={l('MCP 客户端配置', 'MCP client configuration')}

@@ -8,8 +8,6 @@ import {
 } from 'react';
 import {
   addLibraryAttachment,
-  listLibraryCategories,
-  queryLibraryPapers,
   removeLibraryAttachment,
   selectLibraryPdfFiles,
   setLibraryPaperCategories,
@@ -24,10 +22,10 @@ import { extractLocalPdfMetadataPreview } from '../../../services/pdfMetadata';
 import { startRetainPdfTranslationOnce } from '../../../services/retainPdf';
 import { isChineseDominant, isChineseText } from '../../../utils/languageDetect';
 import { ATTACHMENT_KIND_TRANSLATED_PDF } from '../../../utils/libraryPaper';
-import type { LiteraturePaper, UpdatePaperRequest } from '../../../types/library';
+import type { LiteraturePaper, PaperTier, UpdatePaperRequest } from '../../../types/library';
 import type { MetadataLookupResult } from '../../../types/metadata';
 import type { QaModelPreset } from '../../../types/reader';
-import { buildPaperQuery } from '../libraryFilters';
+import { paperTierLabel } from '../libraryFilters';
 import { paperPdfPath, paperTranslatedPdfAttachment } from '../literatureUi';
 import { metadataUpdateForPaper } from '../literatureLibraryUtils';
 import { emitNativePaperUpdated, LIBRARY_METADATA_ENRICH_REQUEST_EVENT } from '../libraryEvents';
@@ -35,7 +33,7 @@ import { readPdfPageCount } from '../pdfPageCount';
 import { confirmAction } from '../../../ui/confirmHost';
 import { toast } from '../../../ui/toast';
 import type { LibraryCatalog } from './useLibraryCatalog';
-import { fetchAllLibraryPapers, PAPER_PAGE_SIZE } from './useLibraryCatalog';
+import { fetchAllLibraryPapers } from './useLibraryCatalog';
 import type { MetadataParseDialogState } from '../dialogs/MetadataParseDialog';
 import type { LibraryConfirmDialogState } from './useBatchOperations';
 import { buildManualMetadataUpdateRequest } from '../manualMetadataPatch';
@@ -82,6 +80,7 @@ export interface MetadataJobsState {
   handleSubmitMetadataDialog: () => Promise<void>;
   handleSavePaper: (request: UpdatePaperRequest, categoryIds?: string[]) => Promise<LiteraturePaper | void>;
   handleToggleFavorite: (paper: LiteraturePaper) => Promise<void>;
+  handleSetPaperTier: (paper: LiteraturePaper, tier: PaperTier | null) => Promise<void>;
   handleSubmitPaperTag: (tagName: string) => Promise<void>;
   handleAttachTranslatedPdf: (paper: LiteraturePaper) => Promise<void>;
   handleGenerateTranslatedPdf: (paper: LiteraturePaper) => Promise<void>;
@@ -110,17 +109,7 @@ export function useMetadataJobs({
 }: MetadataJobsOptions): MetadataJobsState {
   const {
     libraryStorageDir,
-    papersQueryGenerationRef,
     allPapersSnapshotRef,
-    filters,
-    paperSort,
-    selectedCategoryId,
-    searchQuery,
-    mineruPaperIds,
-    setCategories,
-    setPapers,
-    setPapersTotal,
-    setSelectedPaperId,
     refreshAll,
     reloadAfterPaperUpdate,
     showDemoLockedMessage,
@@ -171,6 +160,22 @@ export function useMetadataJobs({
     [metadataLlmPreset],
   );
 
+  async function lookupPaperMetadata(paper: LiteraturePaper, title: string, doi?: string | null) {
+    const path = paperPdfPath(paper, libraryStorageDir);
+    const readPreview = () => path ? extractLocalPdfMetadataPreview(path).catch(() => null) : null;
+    const suppliedDoi = doi?.trim();
+    const preview = suppliedDoi ? null : await readPreview();
+    const metadata = await lookupLiteratureMetadata({
+      doi: suppliedDoi || preview?.doi || null,
+      title,
+      path,
+    });
+    if (metadata) return metadata;
+
+    const page = suppliedDoi ? await readPreview() : preview;
+    return resolveLlmMetadataFallback({ title, excerptText: page?.firstPageText });
+  }
+
   const handleEnrichAllMetadata = async () => {
     if (demoMode) {
       showDemoLockedMessage();
@@ -207,26 +212,7 @@ export function useMetadataJobs({
         );
 
         try {
-          let metadata = await lookupLiteratureMetadata({
-            doi: paper.doi,
-            title: paper.title,
-            path: paperPdfPath(paper, libraryStorageDir),
-          });
-
-          // 中文文献在远程数据库中通常检索不到：读取首页文本后用 LLM 提取兑底。
-          // 是否为中文文献由 resolveLlmMetadataFallback 内部根据标题与正文判定，
-          // 以覆盖标题为英文但正文为中文的文献；英文文献不会产生模型调用。
-          if (!metadata) {
-            const pdfPath = paperPdfPath(paper, libraryStorageDir);
-            const firstPageText = pdfPath
-              ? (await extractLocalPdfMetadataPreview(pdfPath).catch(() => null))?.firstPageText
-              : null;
-
-            metadata = await resolveLlmMetadataFallback({
-              title: paper.title,
-              excerptText: firstPageText,
-            });
-          }
+          const metadata = await lookupPaperMetadata(paper, paper.title, paper.doi);
 
           if (!metadata) {
             missedCount += 1;
@@ -313,25 +299,11 @@ export function useMetadataJobs({
     setError('');
 
     try {
-      let metadata = await lookupLiteratureMetadata({
-        doi: doi || null,
-        title: title || metadataDialog.paper.title,
-        path: paperPdfPath(metadataDialog.paper, libraryStorageDir),
-      });
-
-      // 中文文献远程检索通常未命中，用 LLM 从首页文本提取兑底；
-      // 是否为中文文献由 resolveLlmMetadataFallback 内部判定，英文文献不会产生模型调用。
-      if (!metadata) {
-        const pdfPath = paperPdfPath(metadataDialog.paper, libraryStorageDir);
-        const firstPageText = pdfPath
-          ? (await extractLocalPdfMetadataPreview(pdfPath).catch(() => null))?.firstPageText
-          : null;
-
-        metadata = await resolveLlmMetadataFallback({
-          title: title || metadataDialog.paper.title,
-          excerptText: firstPageText,
-        });
-      }
+      const metadata = await lookupPaperMetadata(
+        metadataDialog.paper,
+        title || metadataDialog.paper.title,
+        doi,
+      );
 
       const updateRequest = buildManualMetadataUpdateRequest(
         metadataDialog.paper,
@@ -404,6 +376,7 @@ export function useMetadataJobs({
       allPapersSnapshotRef.current = nextSnapshot;
 
       await reloadAfterPaperUpdate(updatedPaper);
+      emitNativePaperUpdated(updatedPaper);
       setStatusMessage(l('文献信息已保存', 'Paper metadata saved'));
       if (shouldTriggerPdfNamingSyncForMetadataRequest(request)) {
         void onPdfNamingSync?.([updatedPaper.id], 'metadata');
@@ -429,10 +402,12 @@ export function useMetadataJobs({
     try {
       const updatedPaper = await updateLibraryPaper({
         paperId: paper.id,
+        expectedUpdatedAt: paper.updatedAt,
         isFavorite: nextFavorite,
       });
 
       await reloadAfterPaperUpdate(updatedPaper);
+      emitNativePaperUpdated(updatedPaper);
       setStatusMessage(
         nextFavorite
           ? l('已加入收藏', 'Added to favorites')
@@ -441,6 +416,39 @@ export function useMetadataJobs({
     } catch (nextError) {
       const message =
         nextError instanceof Error ? nextError.message : l('更新收藏状态失败', 'Failed to update favorite status');
+      setError(message);
+      setStatusMessage(message);
+    } finally {
+      setPaperSaving(false);
+    }
+  };
+
+  const handleSetPaperTier = async (paper: LiteraturePaper, tier: PaperTier | null) => {
+    if (demoMode) {
+      showDemoLockedMessage();
+      return;
+    }
+
+    setPaperSaving(true);
+    setError('');
+
+    try {
+      const updatedPaper = await updateLibraryPaper({
+        paperId: paper.id,
+        expectedUpdatedAt: paper.updatedAt,
+        tier,
+      });
+
+      await reloadAfterPaperUpdate(updatedPaper);
+      emitNativePaperUpdated(updatedPaper);
+      const message = tier
+        ? l(`已将分档设为 ${paperTierLabel(tier, l)}`, `Set tier to ${paperTierLabel(tier, l)}`)
+        : l('已清除文献分档', 'Cleared paper tier');
+      setStatusMessage(message);
+      toast.success(message);
+    } catch (nextError) {
+      const message =
+        nextError instanceof Error ? nextError.message : l('更新文献分档失败', 'Failed to update paper tier');
       setError(message);
       setStatusMessage(message);
     } finally {
@@ -482,37 +490,18 @@ export function useMetadataJobs({
     try {
       const updatedPaper = await updateLibraryPaper({
         paperId: tagDialogPaper.id,
+        expectedUpdatedAt: tagDialogPaper.updatedAt,
         tags: [...existingTags, normalizedTag],
       });
-      const generation = papersQueryGenerationRef.current + 1;
-      papersQueryGenerationRef.current = generation;
-      const [nextCategories, queryResult] = await Promise.all([
-        listLibraryCategories(),
-        queryLibraryPapers({
-          ...buildPaperQuery(filters, paperSort, selectedCategoryId, searchQuery, mineruPaperIds),
-          limit: PAPER_PAGE_SIZE,
-          offset: 0,
-        }),
-      ]);
-
-      if (generation !== papersQueryGenerationRef.current) {
-        return;
-      }
-
-      const nextPapers = queryResult.papers;
-      setCategories(nextCategories);
-      setPapers(nextPapers);
-      setPapersTotal(queryResult.total);
-      setSelectedPaperId(
-        nextPapers.some((paper) => paper.id === updatedPaper.id)
-          ? updatedPaper.id
-          : nextPapers[0]?.id ?? null,
-      );
+      await reloadAfterPaperUpdate(updatedPaper);
+      emitNativePaperUpdated(updatedPaper);
       setTagDialogPaper(null);
       setStatusMessage(l(`已添加标签：${normalizedTag}`, `Added tag: ${normalizedTag}`));
     } catch (nextError) {
-      const message =
-        nextError instanceof Error ? nextError.message : l('添加标签失败', 'Failed to add tag');
+      const rawMessage = nextError instanceof Error ? nextError.message : '';
+      const message = rawMessage.includes('PAPER_CONFLICT')
+        ? l('文献已被外部更新，请刷新后重新添加标签。', 'This paper was modified externally. Refresh before adding the tag.')
+        : (rawMessage || l('添加标签失败', 'Failed to add tag'));
       setError(message);
       setStatusMessage(message);
     } finally {
@@ -594,10 +583,33 @@ export function useMetadataJobs({
         });
         if (!proceed) { setStatusMessage(l('已取消附加翻译版 PDF', 'Translated PDF attachment cancelled')); setTranslatedPdfAttachDraft(null); return; }
       }
+      const currentPrimary = paperTranslatedPdfAttachment(paper, libraryStorageDir)?.attachment ?? null;
       const existingTranslatedIds = new Set(paper.attachments.filter((item) => item.kind === ATTACHMENT_KIND_TRANSLATED_PDF).map((item) => item.id));
-      const updatedPaper = await addLibraryAttachment({ paperId: paper.id, sourcePath, kind: ATTACHMENT_KIND_TRANSLATED_PDF, language });
-      if (updatedPaper.attachments.some((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && existingTranslatedIds.has(attachment.id))) {
+      const replacing = Boolean(currentPrimary);
+      const updatedPaper = await addLibraryAttachment({
+        paperId: paper.id,
+        sourcePath,
+        kind: ATTACHMENT_KIND_TRANSLATED_PDF,
+        language,
+        variant: 'standard',
+        ...(replacing && currentPrimary
+          ? {
+            replaceExisting: true,
+            replaceAttachmentId: currentPrimary.id,
+            deleteReplacedFile: true,
+          }
+          : {}),
+      });
+      const nextPrimary = paperTranslatedPdfAttachment(updatedPaper, libraryStorageDir)?.attachment ?? null;
+      const unchangedSameAttachment = Boolean(
+        nextPrimary
+        && existingTranslatedIds.has(nextPrimary.id)
+        && (!replacing || (nextPrimary.id === currentPrimary?.id && (nextPrimary.language ?? null) === (language ?? null))),
+      );
+      if (unchangedSameAttachment) {
         setStatusMessage(l('该译版已存在，可通过设置语言修改', 'This translated PDF already exists. Use Set language to update its metadata.'));
+      } else if (replacing) {
+        setStatusMessage(l('已替换翻译版 PDF', 'Translated PDF replaced'));
       } else {
         setStatusMessage(l('已附加翻译版 PDF', 'Translated PDF attached'));
       }
@@ -697,6 +709,7 @@ export function useMetadataJobs({
     handleSubmitMetadataDialog,
     handleSavePaper,
     handleToggleFavorite,
+    handleSetPaperTier,
     handleSubmitPaperTag,
     handleAttachTranslatedPdf,
     handleGenerateTranslatedPdf,

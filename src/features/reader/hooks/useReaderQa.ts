@@ -140,6 +140,7 @@ export function useReaderQa(
   const {
     handleAddQaAttachments,
     handleAskAiAboutBlock,
+    handleCancelSystemScreenshotNative,
     handleCaptureSystemScreenshotNative,
     handleLocateRagContextSlice,
     handleOpenCitationInNewTab,
@@ -201,6 +202,9 @@ export function useReaderQa(
   const handleAssistantCaptureScreenshot = useCallback(() => {
     void handleCaptureSystemScreenshotNative();
   }, [handleCaptureSystemScreenshotNative]);
+  const handleAssistantCancelCaptureScreenshot = useCallback(() => {
+    void handleCancelSystemScreenshotNative?.();
+  }, [handleCancelSystemScreenshotNative]);
   const handleAssistantUpdateNote = useCallback(
     (noteId: string, patch: UpdateNoteRequest, options?: NoteMutationOptions) =>
       handleUpdateNote(noteId, patch, options),
@@ -218,6 +222,12 @@ export function useReaderQa(
   const handleAssistantTranslateSelectedExcerpt = useCallback(() => {
     void handleTranslateSelectedExcerpt();
   }, [handleTranslateSelectedExcerpt]);
+  const handleAssistantExportQaSessionMarkdown = useCallback(
+    (sessionId?: string) => {
+      void handleExportQaSessionMarkdown(sessionId);
+    },
+    [handleExportQaSessionMarkdown],
+  );
 
   const assistantSidebarProps = useMemo(
     () =>
@@ -267,6 +277,7 @@ export function useReaderQa(
         qaScopePaperOptions,
         qaScopeCategories: libraryCategories,
         qaQuickTemplates: settings.qaQuickTemplates ?? [],
+        qaCustomResearchSkills: settings.qaCustomResearchSkills ?? [],
         activeResearchSkillId,
         onSelectResearchSkill: setActiveResearchSkillId,
         qaAnswerRenderMode,
@@ -293,7 +304,7 @@ export function useReaderQa(
         onQaSearchSessions: handleSearchQaSessions,
         onQaRefreshSessions: handleRefreshQaSessions,
         resolvePaperTitleByWorkspaceId,
-        onQaExportSessionMarkdown: (sessionId?: string) => void handleExportQaSessionMarkdown(sessionId),
+        onQaExportSessionMarkdown: handleAssistantExportQaSessionMarkdown,
         onQaSaveSessionAsNote: handleSaveSessionAsNote,
         onQaRegenerateMessage: handleRegenerateQaMessage,
         onQaEditAndResendMessage: handleEditAndResendQaMessage,
@@ -302,6 +313,7 @@ export function useReaderQa(
         onSelectFileAttachments: handleAssistantSelectFileAttachments,
         onAddAttachments: handleAddQaAttachments,
         onCaptureScreenshot: handleAssistantCaptureScreenshot,
+        onCancelCaptureScreenshot: handleAssistantCancelCaptureScreenshot,
         onRemoveAttachment: handleRemoveAttachment,
         onCitationClick: handleSelectQaCitation,
         onCitationOpenInNewTab: handleOpenCitationInNewTab,
@@ -342,8 +354,10 @@ export function useReaderQa(
       handleAppendAssistantMessageToNote,
       handleAppendSelectedExcerptToQa,
       handleAssistantAddSelectionToNote,
+      handleAssistantCancelCaptureScreenshot,
       handleAssistantCaptureScreenshot,
       handleAssistantDeleteNote,
+      handleAssistantExportQaSessionMarkdown,
       handleAssistantQaSubmit,
       handleAssistantSelectFileAttachments,
       handleAssistantSelectImageAttachments,
@@ -355,7 +369,6 @@ export function useReaderQa(
       handleDeleteQaMessage,
       handleDeleteQaSession,
       handleEditAndResendQaMessage,
-      handleExportQaSessionMarkdown,
       handleJumpToNoteAnchor,
       handleOpenCitationInNewTab,
       handlePendingNoteAnchorInsertHandled,
@@ -420,6 +433,7 @@ export function useReaderQa(
       setQaRagEnabled,
       setQaReasoningEffort,
       setQaRetrievalMode,
+      settings.qaCustomResearchSkills,
       settings.qaQuickTemplates,
       settings.qaRetrievalMode,
       statusMessage,
@@ -519,6 +533,7 @@ export function useReaderQa(
     handleAddQaAttachments,
     handleAskAiAboutBlock,
     handleAssistantAddSelectionToNote,
+    handleAssistantCancelCaptureScreenshot,
     handleAssistantCaptureScreenshot,
     handleAssistantDeleteNote,
     handleAssistantQaSubmit,
@@ -531,6 +546,7 @@ export function useReaderQa(
     handleBridgeCloudParse,
     handleBridgeGenerateSummary,
     handleBridgeTranslate,
+    handleCancelSystemScreenshotNative,
     handleCaptureSystemScreenshotNative,
     handleCreateQaSession,
     handleDeleteQaMessage,

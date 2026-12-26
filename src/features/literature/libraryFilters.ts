@@ -78,15 +78,25 @@ export function parseLibraryFilters(value: string | null): LibraryFilterState {
       || !['all', 'included', 'excluded'].includes(item.ragMembership as string)
       || !['all', 'ready', 'stale', 'pending', 'failed', 'none'].includes(ragStatus as string)) return fallback();
     return {
-      ...DEFAULT_LIBRARY_FILTERS,
-      ...item,
-      ragStatus: ragStatus as LibraryRagStatusFilter,
-      tagMatchMode: tagMatchMode as LibraryTagMatchMode,
+      favorite: item.favorite as boolean,
+      recentlyRead: item.recentlyRead as boolean,
       tagIds: [...new Set(item.tagIds as string[])],
+      tagMatchMode: tagMatchMode as LibraryTagMatchMode,
       excludeTagIds: [...new Set(excludeTagIds as string[])],
       tiers: [...new Set(tiers as PaperTierFilterValue[])],
+      yearFrom: item.yearFrom as number | null,
+      yearTo: item.yearTo as number | null,
       itemTypes: [...new Set(item.itemTypes as string[])],
-    } as LibraryFilterState;
+      readStatus: item.readStatus as LibraryReadStatus | null,
+      hasPdf: item.hasPdf as boolean,
+      hasTranslatedPdf: item.hasTranslatedPdf as boolean,
+      missingFile: item.missingFile as boolean,
+      hasSummary: item.hasSummary as boolean,
+      mineruParsed: item.mineruParsed as boolean,
+      source: item.source as '' | 'local' | 'zotero',
+      ragMembership: item.ragMembership as LibraryMembership,
+      ragStatus: ragStatus as LibraryRagStatusFilter,
+    };
   } catch { return fallback(); }
 }
 
@@ -169,7 +179,7 @@ export const LIBRARY_ITEM_TYPES = ['journalArticle', 'conferencePaper', 'thesis'
 export function itemTypeLabel(value: string, l: LocaleText): string {
   const labels: Record<string, [string, string]> = {
     journalArticle: ['期刊', 'Journal'], conferencePaper: ['会议', 'Conference'], thesis: ['学位论文', 'Thesis'],
-    report: ['报告', 'Report'], book: ['图书', 'Book'], preprint: ['预印本', 'Preprint'], misc: ['其他', 'Other'],
+    report: ['报告', 'Report'], book: ['图书', 'Book'], bookSection: ['书籍章节', 'Book Section'], preprint: ['预印本', 'Preprint'], misc: ['其他', 'Other'],
   };
   const label = labels[value];
   return label ? l(...label) : value;

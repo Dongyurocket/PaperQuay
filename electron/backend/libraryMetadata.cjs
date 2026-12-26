@@ -1,5 +1,5 @@
 const { cleanString } = require('./utils.cjs');
-const { fetchJsonLimited } = require('./httpIO.cjs');
+const { fetchJsonLimited, fetchWithTimeout, readTextLimited, DEFAULT_JSON_MAX_BYTES, DEFAULT_JSON_TIMEOUT_MS } = require('./httpIO.cjs');
 const {
   canonicalizeBcp47Language,
   normalizeOrcid,
@@ -17,10 +17,12 @@ const {
 const { normalizeAuthor } = require('./libraryStore.cjs');
 
 const OPENALEX_API_BASE = 'https://api.openalex.org';
+const ARXIV_API_BASE = 'https://export.arxiv.org/api/query';
 const LIBRARY_REFERENCE_PROGRESS_EVENT = 'paperquay://library-reference-progress';
 const LIBRARY_AFFILIATION_PROGRESS_EVENT = 'paperquay://library-affiliation-progress';
 const MAX_CROSSREF_REFERENCES_PER_PAPER = 200;
 const CROSSREF_CONCURRENCY = 3;
+const NEGATIVE_REFERENCE_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 async function runWithConcurrency(items, concurrency, worker) {
   const list = Array.isArray(items) ? items : [];
@@ -154,13 +156,22 @@ function titleSimilarity(left, right) {
   return Math.max(diceCoefficient(normalizedLeft, normalizedRight), containmentScore);
 }
 
-function bestOpenAlexTitleMatch(results, requestedTitle) {
+const TITLE_MATCH_THRESHOLD = 0.78;
+
+function plainMetadataText(...values) {
+  const text = firstString(...values);
+  return text?.replace(/<\/?(?:[\w-]+:)?(?:p|br|div|title|sec)\b[^>]*>/gi, ' ')
+    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/\s+/g, ' ').trim() || null;
+}
+
+function bestTitleMatch(results, requestedTitle) {
   const candidates = (Array.isArray(results) ? results : [])
     .map((item) => ({
       item,
-      score: titleSimilarity(requestedTitle, firstString(item?.title, item?.display_name)),
+      score: titleSimilarity(requestedTitle, plainMetadataText(item?.title, item?.display_name)),
     }))
-    .filter((candidate) => candidate.score >= 0.78)
+    .filter((candidate) => candidate.score >= TITLE_MATCH_THRESHOLD)
     .sort((left, right) => right.score - left.score);
 
   return candidates[0]?.item ?? null;
@@ -179,6 +190,91 @@ function buildUrl(base, params) {
   return url.toString();
 }
 
+function normalizeMetadataItemType(rawType) {
+  const normalized = cleanString(rawType).toLowerCase();
+  if (!normalized) return null;
+  if (
+    normalized === 'proceedings-article' ||
+    normalized === 'paper-conference' ||
+    normalized === 'conference-paper' ||
+    normalized === 'conferencepaper' ||
+    normalized === 'inproceedings' ||
+    normalized.includes('proceedings') ||
+    normalized.includes('conference')
+  ) {
+    return 'conferencePaper';
+  }
+  if (
+    normalized === 'book-chapter' ||
+    normalized === 'book-section' ||
+    normalized === 'book-part' ||
+    normalized === 'booksection' ||
+    normalized === 'reference-entry' ||
+    normalized.includes('chapter')
+  ) {
+    return 'bookSection';
+  }
+  if (
+    normalized === 'book' ||
+    normalized === 'monograph' ||
+    normalized === 'edited-book' ||
+    normalized === 'reference-book'
+  ) {
+    return 'book';
+  }
+  if (normalized === 'dissertation' || normalized === 'thesis' || normalized.includes('thesis')) {
+    return 'thesis';
+  }
+  if (
+    normalized === 'report' ||
+    normalized === 'report-component' ||
+    normalized === 'whitepaper' ||
+    normalized === 'working-paper' ||
+    normalized === 'standard' ||
+    normalized.includes('report')
+  ) {
+    return 'report';
+  }
+  if (normalized === 'preprint' || normalized === 'posted-content' || normalized.includes('preprint') || normalized.includes('arxiv')) {
+    return 'preprint';
+  }
+  if (
+    normalized === 'journal-article' ||
+    normalized === 'journalarticle' ||
+    normalized === 'article' ||
+    normalized === 'review' ||
+    normalized === 'letter' ||
+    normalized === 'editorial' ||
+    normalized === 'erratum' ||
+    normalized.includes('journal')
+  ) {
+    return 'journalArticle';
+  }
+  return 'misc';
+}
+
+function formatOpenAlexPages(biblio) {
+  const first = cleanString(biblio?.first_page);
+  const last = cleanString(biblio?.last_page);
+  if (first && last) {
+    return first === last ? first : `${first}-${last}`;
+  }
+  return first || last || null;
+}
+
+function openAlexIssn(item) {
+  const locationIssns = Array.isArray(item?.locations)
+    ? item.locations.flatMap((location) => [location?.source?.issn_l, location?.source?.issn])
+    : [];
+  return firstString(
+    item?.primary_location?.source?.issn_l,
+    item?.primary_location?.source?.issn,
+    item?.host_venue?.issn_l,
+    item?.host_venue?.issn,
+    ...locationIssns,
+  );
+}
+
 function hasMetadataValue(metadata) {
   return Boolean(
     metadata &&
@@ -187,6 +283,11 @@ function hasMetadataValue(metadata) {
       cleanString(metadata.title) ||
       cleanString(metadata.year) ||
       cleanString(metadata.publication) ||
+      cleanString(metadata.volume) ||
+      cleanString(metadata.issue) ||
+      cleanString(metadata.pages) ||
+      cleanString(metadata.issn) ||
+      cleanString(metadata.itemType) ||
       cleanString(metadata.url) ||
       cleanString(metadata.abstractText) ||
       cleanString(metadata.language) ||
@@ -267,15 +368,77 @@ function mapOpenAlexWork(item) {
   return {
     source: 'openalex',
     doi: doi || null,
-    title: firstString(item.title, item.display_name),
+    title: plainMetadataText(item.title, item.display_name),
     authors: authorDetails.map((author) => author.name),
     ...(authorDetails.length > 0 ? { authorDetails } : {}),
     ...(language ? { language } : {}),
     year: normalizeYear(item.publication_year ?? item.publication_date),
     publication: cleanString(publication) || null,
+    volume: cleanString(item.biblio?.volume) || null,
+    issue: cleanString(item.biblio?.issue) || null,
+    pages: formatOpenAlexPages(item.biblio),
+    issn: openAlexIssn(item),
+    itemType: normalizeMetadataItemType(item.type_crossref) || normalizeMetadataItemType(item.type),
     url: firstString(item.primary_location?.landing_page_url, item.doi, item.id),
-    abstractText: abstractFromOpenAlexInvertedIndex(item.abstract_inverted_index),
+    abstractText: plainMetadataText(abstractFromOpenAlexInvertedIndex(item.abstract_inverted_index)),
+    ...(Number.isSafeInteger(item.cited_by_count) ? { citedByCount: item.cited_by_count } : {}),
+    referencedWorks: Array.isArray(item.referenced_works) ? item.referenced_works.filter((value) => typeof value === 'string') : [],
+    arxivId: extractArxivId(item.ids?.arxiv || item.primary_location?.landing_page_url),
   };
+}
+
+function extractArxivId(value) {
+  const match = cleanString(value).match(/(?:^|arxiv(?:\.org\/(?:abs|pdf)|:|\.|\/)[\s/]*)((?:\d{4}\.\d{4,5}|[a-z][\w.-]*\/\d{7}))(?:v\d+)?(?:\.pdf)?(?=$|[\s,;:.)?#\]])/i);
+  return match?.[1].toLowerCase() || null;
+}
+
+function parseArxivAtom(xml) {
+  const entries = [];
+  const parser = require('sax').parser(true, { xmlns: true });
+  let entry;
+  const stack = [];
+  parser.onopentag = ({ local }) => {
+    if (local === 'entry') entry = { source: 'arxiv', authors: [], itemType: 'preprint', publication: 'arXiv' };
+    stack.push({ local, text: '' });
+  };
+  parser.ontext = parser.oncdata = (text) => {
+    if (stack.length) stack.at(-1).text += text;
+  };
+  parser.onclosetag = () => {
+    const { local, text } = stack.pop();
+    if (!entry) return;
+    const value = text.replace(/\s+/g, ' ').trim();
+    if (local === 'name' && stack.at(-1)?.local === 'author') entry.authors.push(value);
+    if (local === 'id') {
+      entry.url = value;
+      entry.arxivId = extractArxivId(value);
+    }
+    if (local === 'title') entry.title = value;
+    if (local === 'published') entry.year = normalizeYear(value);
+    if (local === 'summary') entry.abstractText = value;
+    if (local === 'doi') entry.doi = normalizeDoi(value);
+    if (local === 'entry') {
+      if (entry.arxivId && entry.title) entries.push(entry);
+      entry = null;
+    }
+  };
+  parser.write(xml).close();
+  return entries;
+}
+
+async function fetchAtom(url, limits) {
+  const response = await fetchWithTimeout(url, {
+    timeoutMs: limits?.timeoutMs ?? DEFAULT_JSON_TIMEOUT_MS, label: 'arXiv', signal: limits?.signal,
+  });
+  if (!response.ok) throw new Error(`arXiv HTTP ${response.status}`);
+  return readTextLimited(response, 'arXiv', limits?.maxBytes ?? DEFAULT_JSON_MAX_BYTES);
+}
+
+async function lookupArxivMetadata({ arxivId, title = '', fetchText = fetchAtom, limits }) {
+  const id = extractArxivId(arxivId || title);
+  if (!id) return null;
+  const endpoint = `${ARXIV_API_BASE}?id_list=${encodeURIComponent(id)}`;
+  return parseArxivAtom(await fetchText(endpoint, limits)).find(item => item.arxivId === id) ?? null;
 }
 
 function mapCrossrefWork(item) {
@@ -286,7 +449,7 @@ function mapCrossrefWork(item) {
   return {
     source: 'crossref',
     doi: normalizeDoi(item.DOI) || null,
-    title: firstString(item.title),
+    title: plainMetadataText(item.title),
     authors: (item.author ?? [])
       .map((author) => [author.given, author.family].filter(Boolean).join(' ') || author.name)
       .map(cleanString)
@@ -311,8 +474,13 @@ function mapCrossrefWork(item) {
     language: canonicalizeBcp47Language(item.language),
     year: normalizeYear(item.issued?.['date-parts']?.[0]?.[0] ?? item.published?.['date-parts']?.[0]?.[0]),
     publication: firstString(item['container-title']),
+    volume: cleanString(item.volume) || null,
+    issue: cleanString(item.issue) || null,
+    pages: firstString(item.page, item.pages),
+    issn: firstString(item.ISSN, item.issn),
+    itemType: normalizeMetadataItemType(item.type),
     url: firstString(item.URL, doiUrl(item.DOI)),
-    abstractText: firstString(item.abstract),
+    abstractText: plainMetadataText(item.abstract),
   };
 }
 
@@ -488,6 +656,11 @@ function mergeMetadataResults(...results) {
     language: null,
     year: null,
     publication: null,
+    volume: null,
+    issue: null,
+    pages: null,
+    issn: null,
+    itemType: null,
     url: null,
     abstractText: null,
   };
@@ -497,6 +670,11 @@ function mergeMetadataResults(...results) {
     merged.title ||= cleanString(result.title) || null;
     merged.year ||= cleanString(result.year) || null;
     merged.publication ||= cleanString(result.publication) || null;
+    merged.volume ||= cleanString(result.volume) || null;
+    merged.issue ||= cleanString(result.issue) || null;
+    merged.pages ||= cleanString(result.pages) || null;
+    merged.issn ||= cleanString(result.issn) || null;
+    merged.itemType ||= cleanString(result.itemType) || null;
     merged.url ||= cleanString(result.url) || null;
     merged.abstractText ||= cleanString(result.abstractText) || null;
     merged.language ||= canonicalizeBcp47Language(result.language) || null;
@@ -515,10 +693,14 @@ function mergeMetadataResults(...results) {
   if (merged.authorDetails.length === 0) delete merged.authorDetails;
   if (!merged.language) delete merged.language;
 
+  const alex = usefulResults.find(result => result.source === 'openalex');
+  if (alex) Object.assign(merged, {
+    citedByCount: alex.citedByCount, referencedWorks: alex.referencedWorks, arxivId: alex.arxivId,
+  });
   return merged;
 }
 
-async function lookupOpenAlexMetadata({ doi, title, settings, limits }) {
+async function lookupOpenAlexMetadata({ doi, title, settings, limits, fetchJson = fetchJsonLimited }) {
   if (settings?.openAlexEnabled === false) {
     return null;
   }
@@ -543,8 +725,8 @@ async function lookupOpenAlexMetadata({ doi, title, settings, limits }) {
     return null;
   }
 
-  const data = await fetchJsonLimited(endpoint, 'OpenAlex metadata', limits);
-  const item = doi ? data : bestOpenAlexTitleMatch(data?.results, title);
+  const data = await fetchJson(endpoint, 'OpenAlex metadata', limits);
+  const item = doi ? data : bestTitleMatch(data?.results, title);
   return mapOpenAlexWork(item);
 }
 
@@ -552,7 +734,7 @@ async function lookupCrossrefMetadata({ doi, title, limits }) {
   const endpoint = doi
     ? `https://api.crossref.org/works/${encodeURIComponent(doi)}`
     : title
-      ? `https://api.crossref.org/works?rows=1&query.title=${encodeURIComponent(title)}`
+      ? `https://api.crossref.org/works?rows=5&query.title=${encodeURIComponent(title)}`
       : '';
 
   if (!endpoint) {
@@ -560,7 +742,7 @@ async function lookupCrossrefMetadata({ doi, title, limits }) {
   }
 
   const data = await fetchJsonLimited(endpoint, 'Crossref metadata', limits);
-  const item = doi ? data.message : data.message?.items?.[0];
+  const item = doi ? data.message : bestTitleMatch(data.message?.items, title);
   return mapCrossrefWork(item);
 }
 
@@ -645,7 +827,61 @@ async function fetchCrossrefReferences(doi, paperId = '', limits) {
     .filter((reference) => reference.doi || reference.title || reference.unstructured);
 }
 
-function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }) {
+function createLibraryMetadataCommands({
+  store,
+  httpLimits,
+  graphSnapshotCache,
+  negativeReferenceCacheTtlMs = NEGATIVE_REFERENCE_CACHE_TTL_MS,
+  fetchReferencesFn = fetchCrossrefReferences,
+  fetchJson = fetchJsonLimited,
+  fetchText = fetchAtom,
+}) {
+  // Bound requests across both providers, including fallback work lookups.
+  const scheduleReference = createConcurrencyLimiter(CROSSREF_CONCURRENCY);
+  async function fetchAndSave(paper) {
+    const settings = store.loadSettings?.() ?? store.load?.().settings;
+    const useAlex = settings?.openAlexEnabled !== false
+      && (fetchReferencesFn === fetchCrossrefReferences || fetchJson !== fetchJsonLimited);
+    const [crossref, alex] = await Promise.allSettled([
+      paper.doi ? scheduleReference(() => fetchReferencesFn(paper.doi, paper.id, httpLimits)) : [],
+      useAlex ? scheduleReference(() => lookupOpenAlexMetadata({ ...paper, settings, limits: httpLimits, fetchJson })) : null,
+    ]);
+    const work = alex.status === 'fulfilled' ? alex.value : null;
+    const refs = crossref.status === 'fulfilled' ? [...crossref.value] : [];
+    if (work && work.citedByCount != null) {
+      store.saveCitationCount?.(paper.id, work.citedByCount);
+    }
+    if (!refs.length && work?.referencedWorks.length) {
+      const ids = [...new Set(work.referencedWorks.map(url => url.split('/').pop()).filter(id => /^W\d+$/.test(id)))];
+      for (let offset = 0; offset < ids.length; offset += 50) {
+        const endpoint = buildUrl(`${OPENALEX_API_BASE}/works`, {
+          filter: 'openalex:' + ids.slice(offset, offset + 50).join('|'), 'per-page': '50',
+          api_key: settings?.openAlexApiKey, mailto: settings?.openAlexMailto,
+        });
+        const data = await scheduleReference(() => fetchJson(endpoint, 'OpenAlex references', httpLimits));
+        for (const item of data.results ?? []) {
+          const ref = mapOpenAlexWork(item);
+          if (ref?.title || ref?.doi) refs.push({ ...ref, authors: ref.authors.join('; '), journal: ref.publication });
+        }
+      }
+    }
+    if (!refs.length && crossref.status === 'rejected') throw crossref.reason;
+    if (!refs.length && alex.status === 'rejected') throw alex.reason;
+    const cached = store.loadReferences(paper.id);
+    if (!refs.length && cached.length) return cached;
+    const local = cached.filter(ref => ref.id?.startsWith('mineru:') && !refs.some(other =>
+      (ref.doi && normalizeDoi(other.doi) === normalizeDoi(ref.doi)) ||
+      (ref.arxivId && ref.arxivId === other.arxivId) ||
+      (ref.title && normalizeTitleForDuplicate(other.title) === normalizeTitleForDuplicate(ref.title))));
+    return store.saveReferences(paper.id, [...refs, ...local]);
+  }
+
+  const isNegativeCached = (fetchedAt) => (
+    Number.isFinite(Number(fetchedAt))
+    && Number(fetchedAt) > 0
+    && (Date.now() - Number(fetchedAt)) < negativeReferenceCacheTtlMs
+  );
+
   return {
     async library_list_tags() {
       return store.listTags();
@@ -660,7 +896,7 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
       return store.loadReferences(cleanString(paperId));
     },
 
-    async library_fetch_paper_references({ paperId, force = false }) {
+    async library_fetch_paper_references({ paperId, force = false }, event) {
       const targetPaperId = cleanString(paperId);
       if (!targetPaperId) {
         throw new Error('Paper id is required');
@@ -673,7 +909,7 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
         throw new Error('Paper does not exist');
       }
 
-      if (!paper.doi) {
+      if (!paper.doi && (!paper.title || store.loadSettings?.().openAlexEnabled === false)) {
         return { paperId: targetPaperId, fetched: 0, skipped: true, references: [] };
       }
 
@@ -682,14 +918,40 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
         return { paperId: targetPaperId, fetched: cached.length, skipped: true, references: cached };
       }
 
-      const refs = await fetchCrossrefReferences(paper.doi, targetPaperId, httpLimits);
-      const saved = store.saveReferences(targetPaperId, refs);
+      const lastFetchedAt = typeof store.getReferencesFetchedAt === 'function'
+        ? store.getReferencesFetchedAt(targetPaperId)
+        : 0;
+      if (!force && cached.length === 0 && isNegativeCached(lastFetchedAt)) {
+        return {
+          paperId: targetPaperId,
+          fetched: 0,
+          skipped: true,
+          negativeCached: true,
+          references: [],
+        };
+      }
+
+      const saved = await fetchAndSave(paper);
       graphSnapshotCache?.invalidate?.();
+      emitLibraryReferenceProgress(event?.sender, {
+        status: 'done',
+        current: 1,
+        total: 1,
+        paperId: targetPaperId,
+        title: paper.title,
+        fetched: saved.length,
+        skipped: 0,
+        failed: 0,
+      });
       return { paperId: targetPaperId, fetched: saved.length, skipped: false, references: saved };
     },
 
     async library_fetch_all_references({ force = false } = {}, event) {
-      const papers = store.load().papers.filter((paper) => normalizeDoi(paper.doi));
+      const allowTitle = store.loadSettings?.().openAlexEnabled !== false;
+      const papers = store.load().papers.filter(paper => normalizeDoi(paper.doi) || (allowTitle && paper.title));
+      const fetchedAtByPaperId = typeof store.listReferencesFetchedAt === 'function'
+        ? store.listReferencesFetchedAt()
+        : new Map();
       let completed = 0;
       let fetched = 0;
       let skipped = 0;
@@ -706,7 +968,8 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
 
       await runWithConcurrency(papers, CROSSREF_CONCURRENCY, async (paper) => {
         const cached = store.loadReferences(paper.id);
-        if (!force && cached.length > 0) {
+        const lastFetchedAt = fetchedAtByPaperId.get(paper.id) ?? 0;
+        if (!force && (cached.length > 0 || isNegativeCached(lastFetchedAt))) {
           skipped += 1;
           completed += 1;
           emitLibraryReferenceProgress(event?.sender, {
@@ -723,8 +986,7 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
         }
 
         try {
-          const refs = await fetchCrossrefReferences(paper.doi, paper.id, httpLimits);
-          store.saveReferences(paper.id, refs);
+          await fetchAndSave(paper);
           graphSnapshotCache?.invalidate?.();
           fetched += 1;
         } catch (error) {
@@ -762,13 +1024,28 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
         : store.load().settings;
       const doi = normalizeDoi(request?.doi);
       const title = cleanString(request?.title);
+      const arxivId = [request?.arxivId, request?.url, request?.doi, title].map(extractArxivId).find(Boolean);
+      if (arxivId) return lookupArxivMetadata({ arxivId, fetchText, limits: httpLimits });
       if (!doi && !title) return null;
 
       const [openAlexResult, crossrefResult] = await Promise.all([
-        lookupOpenAlexMetadata({ doi, title, settings, limits: httpLimits }).catch(() => null),
+        lookupOpenAlexMetadata({ doi, title, settings, limits: httpLimits, fetchJson }).catch(() => null),
         lookupCrossrefMetadata({ doi, title, limits: httpLimits }).catch(() => null),
       ]);
 
+      if (request?.paperId && openAlexResult?.citedByCount != null) {
+        const paper = store.getPaper?.(request.paperId);
+        if (paper && (doi ? normalizeDoi(paper.doi) === doi : titleSimilarity(title, paper.title) >= TITLE_MATCH_THRESHOLD)) {
+          store.saveCitationCount?.(paper.id, openAlexResult.citedByCount);
+        }
+      }
+      if (!doi && openAlexResult && crossrefResult) {
+        const sameDoi = openAlexResult.doi && openAlexResult.doi === crossrefResult.doi;
+        const similarity = titleSimilarity(openAlexResult.title, crossrefResult.title);
+        if (!sameDoi && similarity < TITLE_MATCH_THRESHOLD) {
+          return mergeMetadataResults(openAlexResult);
+        }
+      }
       return mergeMetadataResults(openAlexResult, crossrefResult);
     },
 
@@ -823,7 +1100,11 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
         try {
           const doi = normalizeDoi(paper.doi);
           const title = cleanString(paper.title);
-          const lookedUp = await lookupOpenAlexMetadata({ doi, title, settings, limits: httpLimits });
+          const lookedUp = await lookupOpenAlexMetadata({ doi, title, settings, limits: httpLimits, fetchJson });
+          if (lookedUp?.citedByCount != null) {
+            paper.citedByCount = lookedUp.citedByCount;
+            store.saveCitationCount?.(paper.id, lookedUp.citedByCount);
+          }
           const authorDetails = lookedUp?.authorDetails ?? [];
           if (authorDetails.length === 0) {
             skipped += 1;
@@ -926,15 +1207,24 @@ function createLibraryMetadataCommands({ store, httpLimits, graphSnapshotCache }
 
 module.exports = {
   CROSSREF_CONCURRENCY,
+  ARXIV_API_BASE,
   LIBRARY_AFFILIATION_PROGRESS_EVENT,
+  LIBRARY_REFERENCE_PROGRESS_EVENT,
+  NEGATIVE_REFERENCE_CACHE_TTL_MS,
   createConcurrencyLimiter,
   createLibraryMetadataCommands,
+  emitLibraryReferenceProgress,
   fetchCrossrefReferences,
   lookupOpenAlexMetadata,
+  lookupArxivMetadata,
+  parseArxivAtom,
+  extractArxivId,
+  titleSimilarity,
   mapCrossrefWork,
   mapOpenAlexWork,
   mergeAuthorDetailsLists,
   mergeMetadataResults,
   mergePaperAuthorAffiliations,
+  normalizeMetadataItemType,
   runWithConcurrency,
 };

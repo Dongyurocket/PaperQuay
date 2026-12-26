@@ -19,9 +19,8 @@ async function attachTranslatedPdf(service, {
   language,
   variant,
   expectedUpdatedAt,
-  allowWhileAppRunning = false,
 } = {}) {
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const targetId = canonicalPaperId(paperId);
   if (!targetId) throw new Error('paperId is required');
   const cleanSource = cleanString(sourcePath);
@@ -107,10 +106,9 @@ async function attachTranslatedPdf(service, {
       replaced: false,
       pageCountMismatch: null,
       updatedAt: persisted?.updatedAt ?? paper.updatedAt,
-      ...(guard.warning ? { warning: guard.warning } : {}),
     };
   }
-  if (persisted) service.markExternalWrite('library');
+  if (persisted) service.recordMutation();
 
   return {
     paperId: paper.id,
@@ -124,7 +122,6 @@ async function attachTranslatedPdf(service, {
     replaced: false,
     pageCountMismatch: result.pageCountMismatch,
     updatedAt: persisted?.updatedAt ?? paper.updatedAt,
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 
@@ -137,9 +134,8 @@ async function removeTranslatedPdf(service, {
   attachmentId = '',
   deleteFile = true,
   expectedUpdatedAt,
-  allowWhileAppRunning = false,
 } = {}) {
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const targetId = canonicalPaperId(paperId);
   if (!targetId) throw new Error('paperId is required');
   const wantedAttachmentId = cleanString(attachmentId);
@@ -188,14 +184,12 @@ async function removeTranslatedPdf(service, {
     },
     listAttachmentsByStoredPath: (/** @type {string} */ storedPath) => store.findAttachmentsByStoredPath(storedPath),
   });
-  service.markExternalWrite('library');
 
   return {
     paperId: paper.id,
     attachmentId: result.attachment.id,
     deletedFile: Boolean(result.deletedFile),
     updatedAt: persisted?.updatedAt ?? paper.updatedAt,
-    ...(guard.warning ? { warning: guard.warning } : {}),
   };
 }
 

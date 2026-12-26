@@ -46,7 +46,12 @@ test('MinerU reader reflows without colliding tags or losing the visible block',
     writeFileSync(path.join(dir, 'index.html'), '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'self\'; font-src \'self\' data:; style-src \'self\' \'unsafe-inline\'">' + styles.join('') +
       '<div id="root" style="height:960px"></div><script src="reader.js"></script>');
     writeFileSync(path.join(dir, 'main.cjs'), '(' + runElectron.toString() + ')()');
-    const result = execFileSync(electronBinary(process.cwd()), ['--user-data-dir=' + path.join(dir, 'profile'), path.join(dir, 'main.cjs')], {
+    const args = [
+      ...(process.platform === 'win32' ? ['--no-sandbox', '--disable-gpu', '--disable-breakpad', '--disable-crash-reporter'] : []),
+      '--user-data-dir=' + path.join(dir, 'profile'),
+      path.join(dir, 'main.cjs'),
+    ];
+    const result = execFileSync(electronBinary(process.cwd()), args, {
       timeout: 45000, encoding: 'utf8',
       env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined, APPDATA: dir, LOCALAPPDATA: dir, TEMP: dir, TMP: dir },
     });

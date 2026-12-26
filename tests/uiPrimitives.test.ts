@@ -159,7 +159,7 @@ test('D7-14: dialog, block viewer toolbar and reasoning picker use the shared pr
     /import \{[^}]*IconButton[^}]*\} from '\.\.\/\.\.\/ui\/button'/,
     'BlockViewer must import IconButton',
   );
-  assert.equal(blockViewer.match(/<IconButton\b/g)?.length, 3, 'all three 28/32px toolbar icon buttons migrate');
+  assert.equal(blockViewer.match(/<IconButton\b/g)?.length, 4, 'all four 28/32px toolbar icon buttons (info, zoom out/in, overflow) migrate');
   assert.equal(/!h-8 !w-8/.test(blockViewer), false, '32px info button must use the md token');
   assert.equal(/!h-7 !w-7/.test(blockViewer), false, '28px zoom buttons must use the sm token');
   // 导航 pill 是分段切换组的选项，不是 28/32px 图标按钮：保留并在此登记例外。

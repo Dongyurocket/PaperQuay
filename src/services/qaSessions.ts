@@ -9,6 +9,7 @@ import {
   collectLegacyLocalStorageQaSessions,
   isQaSessionsMigratedToSqlite,
   markQaSessionsMigratedToSqlite,
+  cleanupLegacyPaperHistoryQaStorage,
   type LegacyMigratedQaSession,
 } from '../utils/paperHistory.ts';
 
@@ -169,8 +170,30 @@ export interface QaSessionsMigrationDeps {
   batchSize?: number;
 }
 
+export const PAPER_QA_LEGACY_CLEANUP_V2_KEY = 'paperquay:qa-sessions-legacy-cleanup:v2';
+
 const DEFAULT_MIGRATION_BATCH_SIZE = 50;
 let inflightMigrationPromise: Promise<QaSessionsMigrationStatus> | null = null;
+
+function hasCompletedLegacyQaStorageCleanupV2(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(PAPER_QA_LEGACY_CLEANUP_V2_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function runOneTimeLegacyQaStorageCleanupV2(): void {
+  if (hasCompletedLegacyQaStorageCleanupV2()) return;
+  cleanupLegacyPaperHistoryQaStorage();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PAPER_QA_LEGACY_CLEANUP_V2_KEY, '1');
+    }
+  } catch {
+    // 配额紧张时不阻断应用运行。
+  }
+}
 
 /** 仅用于测试重置单飞迁移状态。 */
 export function resetQaSessionsMigrationStateForTest(): void {
@@ -201,6 +224,7 @@ export async function ensureQaSessionsMigratedToSqlite(
   }
 
   if (isQaSessionsMigratedToSqlite()) {
+    if (!deps) runOneTimeLegacyQaStorageCleanupV2();
     return {
       available: true,
       migrated: true,
@@ -236,6 +260,7 @@ export async function ensureQaSessionsMigratedToSqlite(
       updatedCount,
       skippedCount,
     });
+    if (!deps) runOneTimeLegacyQaStorageCleanupV2();
 
     return {
       available: true,

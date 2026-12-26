@@ -440,8 +440,10 @@ export async function indexLibraryPaperMineruSource(input: {
     l: input.l,
   });
   const results: LibraryRagIndexResult[] = [];
-  const includePdfText = wantsForcedPdfTextIndex(input.settings.ragSourceMode, input.force);
   const mineruSource = prepared.mineruSource;
+  const includePdfText =
+    wantsForcedPdfTextIndex(input.settings.ragSourceMode, input.force)
+    || (input.settings.ragSourceMode === 'mineru-preferred' && !mineruSource);
 
   if (!mineruSource && !includePdfText) {
     return { outcome: 'skipped' };

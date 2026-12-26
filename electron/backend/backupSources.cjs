@@ -1,11 +1,11 @@
 const fs = require('node:fs');
 const { resolveReaderConfigSecrets } = require('./secretStorage.cjs');
+const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { openSqliteWithTimeout } = require('./nodeSqlite.cjs');
 const {
-  DEFAULT_SNAPSHOT_TIMEOUT_MS,
   snapshotDatabaseInWorker,
 } = require('./backupDatabaseSnapshot.cjs');
 
@@ -73,6 +73,10 @@ function parseJsonString(value) {
   }
 }
 
+function isMineruImage(relative) {
+  return /(?:^|\/)images\/|\.(?:pdf|png|jpe?g|webp|gif|bmp|tiff?)$/i.test(relative);
+}
+
 function normalizeOptions(options = {}) {
   const preset = ['migration', 'daily', 'custom'].includes(options.preset) ? options.preset : 'migration';
   const compressionLevel = ['fast', 'standard', 'none'].includes(options.compressionLevel)
@@ -81,6 +85,8 @@ function normalizeOptions(options = {}) {
   return {
     preset,
     includeRag: options.includeRag ?? preset === 'migration',
+    includeMineruText: options.includeMineruText ?? options.includeMineruCache ?? options.includeDerived ?? true,
+    includeMineruImages: options.includeMineruImages ?? options.includeMineruCache ?? options.includeDerived ?? false,
     includeDerived: options.includeDerived ?? preset === 'migration',
     includeVault: options.includeVault !== false,
     includePdfs: options.includePdfs !== false,
@@ -252,7 +258,7 @@ function makeEntry({ kind, sourcePath, data, sourceRoot, relativePath, packagePa
     originalName: name || path.basename(relativePath),
     size,
     mtimeMs: stat?.mtimeMs ?? Date.now(),
-    compression,
+    compression: /\.(json|md|txt|sqlite)$/i.test(packagePath) ? 'deflate-raw' : compression,
     ...(sourcePath ? { sourcePath } : {}),
     ...(data !== undefined ? { data: Buffer.isBuffer(data) ? data : Buffer.from(data) } : {}),
     ...metadata,
@@ -269,7 +275,7 @@ function workerSnapshotOptions(context, signal) {
     signal,
     timeoutMs: Number.isFinite(configured) && configured > 0
       ? Math.trunc(configured)
-      : DEFAULT_SNAPSHOT_TIMEOUT_MS,
+      : undefined,
     createWorker: typeof context.createBackupSnapshotWorker === 'function'
       ? context.createBackupSnapshotWorker
       : undefined,
@@ -304,15 +310,14 @@ async function collectBackupSources(context, {
     localStorageKeys: options.includeRendererState ? Object.keys(rendererState || {}).length : 0,
   };
 
-  function addPathEntry(kind, filePath, packagePath, metadata = {}, compression = 'none') {
-    return statRegularFile(filePath, warnings, kind, startedAt).then((stat) => {
-      if (!stat) return null;
-      const source = identifySourceRoot(filePath, sourceRoots, resolvedRoots);
-      if (entries.length >= MAX_ENTRIES) throw new Error('Backup package exceeds the entry limit');
-      const entry = makeEntry({ kind, sourcePath: filePath, sourceRoot: source.sourceRoot, relativePath: source.relativePath, packagePath, name: path.basename(filePath), stat, metadata, compression });
-      entries.push(entry);
-      return entry;
-    });
+  async function addPathEntry(kind, filePath, packagePath, metadata = {}, compression = 'none', scannedStat = null) {
+    const stat = scannedStat ?? await statRegularFile(filePath, warnings, kind, startedAt);
+    if (!stat) return null;
+    const source = identifySourceRoot(filePath, sourceRoots, resolvedRoots);
+    if (entries.length >= MAX_ENTRIES) throw new Error('Backup package exceeds the entry limit');
+    const entry = makeEntry({ kind, sourcePath: filePath, sourceRoot: source.sourceRoot, relativePath: source.relativePath, packagePath, name: path.basename(filePath), stat, metadata, compression });
+    entries.push(entry);
+    return entry;
   }
 
   async function addMemoryEntry(kind, sourceRoot, relativePath, packagePath, data, metadata = {}, compression = 'deflate-raw') {
@@ -474,7 +479,22 @@ async function collectBackupSources(context, {
     }
   }
 
-  if (options.includeDerived) {
+  for (const [kind, directory, extension] of [['parse-edits', 'parse-edits', '.json'], ['screenshots', '.screenshots', '.png']]) {
+    if (kind === 'parse-edits' && !options.includeMineruText) continue;
+    const root = path.join(context.appPaths.dataDir, directory);
+    const info = await fsp.lstat(root).catch((error) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!info || !info.isDirectory()) continue;
+    for (const file of await walkFiles(root, { warnings, kind, startedAt, signal })) {
+      const relative = path.relative(root, file.path).split(path.sep).join('/');
+      if (safeRelativePath(relative) && relative.toLowerCase().endsWith(extension)) {
+        await addPathEntry(kind, file.path, `data/${directory}/${relative}`, {}, 'none', file.stat);
+      }
+    }
+  }
+
+  if (options.includeMineruText || options.includeMineruImages) {
     const roots = [
       { key: 'default', value: context.appPaths.mineruCacheDir },
       { key: `custom-${crypto.createHash('sha256').update(String(sourceRoots.mineruCacheDir || '')).digest('hex').slice(0, 8)}`, value: sourceRoots.mineruCacheDir },
@@ -483,14 +503,31 @@ async function collectBackupSources(context, {
     for (const root of roots) {
       if (!root.value || scanned.has(path.resolve(root.value).toLowerCase())) continue;
       scanned.add(path.resolve(root.value).toLowerCase());
+      if (isUncPath(root.value) || hasUnsafePathSyntax(root.value)) {
+        pushWarning(warnings, { code: 'MINERU_CACHE_NOT_AUTHORIZED', kind: 'mineru', originalName: safeSegment(path.basename(root.value)) });
+        continue;
+      }
+      if (
+        root.key !== 'default' &&
+        context.pathPolicy &&
+        typeof context.pathPolicy.isReadAllowed === 'function' &&
+        !context.pathPolicy.isReadAllowed(root.value)
+      ) {
+        pushWarning(warnings, { code: 'MINERU_CACHE_NOT_AUTHORIZED', kind: 'mineru', originalName: safeSegment(path.basename(root.value)) });
+        continue;
+      }
       const files = await walkFiles(root.value, { warnings, kind: 'mineru', startedAt, signal });
       for (const file of files) {
+        if (context.pathPolicy?.isProtectedMainFile?.(file.path)) {
+          continue;
+        }
         const relative = path.relative(root.value, file.path).split(path.sep).join('/');
         if (!safeRelativePath(relative)) {
           pushWarning(warnings, { code: 'UNSAFE_SOURCE_PATH', kind: 'mineru', originalName: safeSegment(path.basename(file.path)) });
           continue;
         }
-        await addPathEntry('mineru', file.path, `derived/mineru/${root.key}/${relative}`);
+        if (isMineruImage(relative) ? !options.includeMineruImages : !options.includeMineruText) continue;
+        await addPathEntry('mineru', file.path, `derived/mineru/${root.key}/${relative}`, {}, 'none', file.stat);
       }
     }
   }
@@ -555,7 +592,7 @@ async function estimateBackupSources(context, { rendererState = {}, options, sig
     const group = entry.kind === 'database'
       ? entry.databaseKind === 'rag' ? 'rag' : 'databases'
       : ['library-pdf', 'translated-pdf'].includes(entry.kind) ? 'pdfs'
-        : entry.kind === 'mineru' ? 'derived'
+        : ['mineru', 'parse-edits', 'screenshots'].includes(entry.kind) ? 'derived'
           : entry.kind === 'notes-vault' ? 'vault' : 'rendererState';
     breakdown[group].entries += 1;
     breakdown[group].totalBytes += entry.size;
@@ -572,6 +609,7 @@ async function estimateBackupSources(context, { rendererState = {}, options, sig
 }
 
 module.exports = {
+  isMineruImage,
   MAX_ENTRIES,
   MAX_WARNINGS,
   collectBackupSources,

@@ -316,16 +316,15 @@ test('D6: compactVectorTable wraps copy and swap inside BEGIN IMMEDIATE transact
         'mineru-markdown',
         Buffer.from(vec.buffer),
       );
-      // 删掉 marker 让 compactVectorTable 执行真实事务压缩
-      db.prepare('DELETE FROM rag_store_meta WHERE key = ?').run(`vector_chunk_compacted:${table}`);
-      const res = compactVectorTable(db, 4);
+      // RAG-05：强制执行一次真实事务压缩（新建 32 槽表默认无稀疏空洞，非强制调用会直接跳过）
+      const res = compactVectorTable(db, 4, { force: true });
       assert.equal(res.skipped, false);
       assert.equal(res.rows, 1);
 
       const remaining = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get();
       assert.equal(Number(remaining.n), 1);
 
-      // 幂等二次调用应跳过
+      // 无稀疏空洞时非强制二次调用应跳过
       const second = compactVectorTable(db, 4);
       assert.equal(second.skipped, true);
     } finally {

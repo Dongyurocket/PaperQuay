@@ -26,6 +26,7 @@ const RUNTIME_DEPENDENCIES = Object.freeze([
   'eventsource-parser',
   'js-yaml',
   'pdf-lib',
+  'sax',
   'sqlite-vec',
 ]);
 

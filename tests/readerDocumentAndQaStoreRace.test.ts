@@ -604,11 +604,13 @@ const u3HarnessBundle = build({
                 loader: 'js',
                 contents: `
                   export const PAPER_READING_HEATMAP_UPDATED_EVENT = 'paper-heatmap-updated';
+                  export function cleanupLegacyPaperHistoryQaStorage() { return { strippedQaSessions: 0, prunedShards: 0 }; }
                   export function collectLegacyLocalStorageQaSessions() { return []; }
                   export function isQaSessionsMigratedToSqlite() { return true; }
                   export function markQaSessionsMigratedToSqlite() {}
                   export function loadPaperHistory() { return null; }
                   export function savePaperHistory() {}
+                  export function removePaperHistory() {}
                 `,
               };
           }

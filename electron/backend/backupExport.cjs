@@ -72,7 +72,9 @@ function emitProgress(onProgress, payload) {
 }
 
 function collectForbiddenRoots(context) {
-  const library = context.store.load();
+  const library = typeof context.store.loadSettings === 'function'
+    ? { settings: context.store.loadSettings() }
+    : context.store.load();
   const config = readJson(context.appPaths.configPath, {});
   const roots = [
     context.appPaths.dataDir,
@@ -135,16 +137,16 @@ function detectFat32(directory) {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return /File System Name\s*:\s*FAT32/i.test(output);
+    return /\bFAT32\b/i.test(output);
   } catch {
     return false;
   }
 }
 
-async function databaseSnapshotEstimate(context) {
+async function databaseSnapshotEstimate(context, includeRag) {
   const paths = [context.appPaths.libraryDatabasePath, context.appPaths.notesDatabasePath];
-  if (context.ragStore?.available && typeof context.ragStore.snapshotTo === 'function') paths.push(context.appPaths.ragDatabasePath);
-  let maximum = 0;
+  if (includeRag && context.ragStore?.available && typeof context.ragStore.snapshotTo === 'function') paths.push(context.appPaths.ragDatabasePath);
+  let snapshotTotal = 0;
   for (const databasePath of paths) {
     let total = 0;
     for (const suffix of ['', '-wal']) {
@@ -152,9 +154,9 @@ async function databaseSnapshotEstimate(context) {
         total += (await fsp.stat(`${databasePath}${suffix}`)).size;
       } catch {}
     }
-    maximum = Math.max(maximum, total);
+    snapshotTotal += total;
   }
-  return maximum;
+  return snapshotTotal;
 }
 
 async function preflightExport(context, outputPath, estimate) {
@@ -163,10 +165,10 @@ async function preflightExport(context, outputPath, estimate) {
   await fsp.access(outputDir, fs.constants.W_OK).catch((error) => {
     throw Object.assign(new Error('Backup destination is not writable'), { code: 'TARGET_NOT_WRITABLE', cause: error });
   });
-  if (detectFat32(outputDir) && estimate.totalBytes > 4 * 1024 * 1024 * 1024) {
+  if (detectFat32(outputDir) && estimate.totalBytes >= 4 * 1024 * 1024 * 1024) {
     throw Object.assign(new Error('FAT32 cannot store this backup file; choose NTFS or exFAT'), { code: 'FAT32_LIMIT' });
   }
-  const snapshotBytes = await databaseSnapshotEstimate(context);
+  const snapshotBytes = estimate.snapshotsAllocated ? 0 : await databaseSnapshotEstimate(context, estimate.flags?.includesRag ?? true);
   const outputFree = await availableBytes(outputDir);
   const dataFree = await availableBytes(context.appPaths.dataDir);
   const outputStat = await fsp.stat(outputDir);
@@ -249,8 +251,7 @@ async function runBackupExport(context, {
   if (typeof password !== 'string') throw Object.assign(new Error('Backup password is required'), { code: 'INVALID_PASSWORD' });
   const options = normalizeOptions(rawOptions);
   const outputPath = assertOutputPath(context, destinationPath);
-  const estimate = await estimateBackupSources(context, { rendererState, options, signal });
-  const preflight = await preflightExport(context, outputPath, estimate);
+  let estimate = { totalBytes: 0, entries: 0 };
   const taskId = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
   const stagingDir = path.join(context.appPaths.dataDir, '.backup-staging', taskId);
   const owner = {
@@ -270,6 +271,10 @@ async function runBackupExport(context, {
     if (fs.existsSync(partialPath) || fs.existsSync(partialOwnerPath)) {
       throw Object.assign(new Error('A previous interrupted backup is using this destination'), { code: 'BACKUP_BUSY' });
     }
+    const free = await availableBytes(context.appPaths.dataDir);
+    if (free !== null && free < SAFETY_MARGIN + await databaseSnapshotEstimate(context, options.includeRag)) {
+      throw Object.assign(new Error('Insufficient space for database snapshots'), { code: 'DISK_FULL' });
+    }
     await fsp.mkdir(stagingDir, { recursive: true, mode: 0o700 });
     await writeJsonAtomic(ownerPath, owner);
     const partialOwner = await fsp.open(partialOwnerPath, 'wx', 0o600);
@@ -280,8 +285,10 @@ async function runBackupExport(context, {
     } finally {
       await partialOwner.close();
     }
-    emitProgress(onProgress, { phase: 'collecting', totalBytes: estimate.totalBytes, totalEntries: estimate.entries, currentLabel: 'Scanning backup sources' });
+    emitProgress(onProgress, { phase: 'collecting', totalBytes: 0, totalEntries: 0, currentLabel: 'Scanning backup sources' });
     const sources = await collectBackupSources(context, { stagingDir, rendererState, options, signal, startedAt });
+    estimate = { totalBytes: sources.totalBytes, entries: sources.entries.length };
+    const preflight = await preflightExport(context, outputPath, { ...sources, snapshotsAllocated: true });
     const manifest = createManifest(context, sources);
     const progress = toProgressAdapter(onProgress, sources.totalBytes, sources.entries.length);
     const result = await writer.writeBackupPackage({

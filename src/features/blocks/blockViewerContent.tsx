@@ -68,6 +68,109 @@ import {
   parseTranslatedTablePayload,
 } from '../../utils/tableTranslation';
 
+interface BlockContentResizeTask {
+  isPending: () => boolean;
+  clearPending: () => void;
+  read: () => unknown;
+  write: (measured: unknown) => void;
+}
+
+class BlockContentResizeCoordinator {
+  private readonly tasks = new Set<BlockContentResizeTask>();
+  private attachedWindow: Window | null = null;
+  private frame1 = 0;
+  private frame2 = 0;
+  private deferringPostResize = false;
+
+  private readonly handleResizeEnd = () => {
+    const win = this.attachedWindow ?? (typeof window !== 'undefined' ? window : null);
+    if (!win) return;
+    this.cancelFrames(win);
+    this.deferringPostResize = true;
+    // Frame 1 lets the committed split CSS ratio settle; Frame 2 runs batched read-then-write
+    // across all equations and KaTeX tags without N× listeners or interleaved layout thrash.
+    this.frame1 = win.requestAnimationFrame(() => {
+      this.frame1 = 0;
+      this.frame2 = win.requestAnimationFrame(() => {
+        this.frame2 = 0;
+        this.deferringPostResize = false;
+        if (isPaneResizeActive()) {
+          return;
+        }
+        const ready: Array<{ task: BlockContentResizeTask; measured: unknown }> = [];
+        for (const task of [...this.tasks]) {
+          if (!task.isPending()) continue;
+          task.clearPending();
+          ready.push({ task, measured: task.read() });
+        }
+        for (const { task, measured } of ready) {
+          task.write(measured);
+        }
+      });
+    });
+  };
+
+  private cancelFrames(win: Window | null) {
+    if (!win) return;
+    if (this.frame1) {
+      win.cancelAnimationFrame(this.frame1);
+      this.frame1 = 0;
+    }
+    if (this.frame2) {
+      win.cancelAnimationFrame(this.frame2);
+      this.frame2 = 0;
+    }
+  }
+
+  private ensureAttached() {
+    if (typeof window === 'undefined') return;
+    if (this.attachedWindow === window) return;
+    if (this.attachedWindow) {
+      this.attachedWindow.removeEventListener(RESIZE_END_EVENT, this.handleResizeEnd);
+      this.cancelFrames(this.attachedWindow);
+    }
+    this.attachedWindow = window;
+    window.addEventListener(RESIZE_END_EVENT, this.handleResizeEnd);
+  }
+
+  private detachIfEmpty() {
+    if (this.tasks.size > 0 || !this.attachedWindow) return;
+    this.attachedWindow.removeEventListener(RESIZE_END_EVENT, this.handleResizeEnd);
+    this.cancelFrames(this.attachedWindow);
+    this.attachedWindow = null;
+    this.deferringPostResize = false;
+  }
+
+  subscribe(task: BlockContentResizeTask): () => void {
+    this.tasks.add(task);
+    this.ensureAttached();
+    return () => {
+      this.tasks.delete(task);
+      this.detachIfEmpty();
+    };
+  }
+
+  isDeferring(): boolean {
+    return this.deferringPostResize || isPaneResizeActive();
+  }
+
+  getStats(): { listenerCount: number; taskCount: number } {
+    return {
+      listenerCount: this.attachedWindow ? 1 : 0,
+      taskCount: this.tasks.size,
+    };
+  }
+}
+
+const blockContentResizeCoordinator = new BlockContentResizeCoordinator();
+
+export function getBlockContentResizeCoordinatorStats(): {
+  listenerCount: number;
+  taskCount: number;
+} {
+  return blockContentResizeCoordinator.getStats();
+}
+
 function useMineruAssetDataUrl(
   assetPath?: string,
   assetCacheDir?: string,
@@ -175,16 +278,20 @@ function EquationContentComponent({
 
     let frame = 0;
     let pending = false;
-    const updateOverflow = () => {
-      frame = 0;
-      if (isPaneResizeActive()) {
-        pending = true;
-        return;
-      }
-      const nextOverflow = element.scrollWidth - element.clientWidth - element.scrollLeft > 4;
+    const readOverflow = () =>
+      element.scrollWidth - element.clientWidth - element.scrollLeft > 4;
+    const writeOverflow = (nextOverflow: boolean) => {
       setHasRightOverflow((current) => (
         current === nextOverflow ? current : nextOverflow
       ));
+    };
+    const updateOverflow = () => {
+      frame = 0;
+      if (blockContentResizeCoordinator.isDeferring()) {
+        pending = true;
+        return;
+      }
+      writeOverflow(readOverflow());
     };
     const scheduleOverflowUpdate = () => {
       if (frame) {
@@ -193,14 +300,14 @@ function EquationContentComponent({
       frame = window.requestAnimationFrame(updateOverflow);
     };
     const handleResize = () => {
-      if (isPaneResizeActive()) {
+      if (blockContentResizeCoordinator.isDeferring()) {
         pending = true;
         return;
       }
       scheduleOverflowUpdate();
     };
     const handleScroll = () => {
-      if (isPaneResizeActive()) {
+      if (blockContentResizeCoordinator.isDeferring()) {
         pending = true;
         return;
       }
@@ -210,15 +317,8 @@ function EquationContentComponent({
       }
       updateOverflow();
     };
-    const finishPaneResize = () => {
-      if (!pending || isPaneResizeActive()) {
-        return;
-      }
-      pending = false;
-      scheduleOverflowUpdate();
-    };
 
-    if (isPaneResizeActive()) {
+    if (blockContentResizeCoordinator.isDeferring()) {
       pending = true;
     } else {
       updateOverflow();
@@ -228,12 +328,19 @@ function EquationContentComponent({
     const formula = element.querySelector('.katex-html');
     if (formula) observer?.observe(formula, { box: 'border-box' });
     element.addEventListener('scroll', handleScroll, { passive: true });
-    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
+    const unsubscribeResizeEnd = blockContentResizeCoordinator.subscribe({
+      isPending: () => pending,
+      clearPending: () => {
+        pending = false;
+      },
+      read: readOverflow,
+      write: (measured) => writeOverflow(Boolean(measured)),
+    });
 
     return () => {
       observer?.disconnect();
       element.removeEventListener('scroll', handleScroll);
-      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+      unsubscribeResizeEnd();
       if (frame) {
         window.cancelAnimationFrame(frame);
       }
@@ -1363,13 +1470,8 @@ function BlockItemComponent({
     if (!tags?.length || typeof ResizeObserver === 'undefined') return;
     let frame = 0;
     let pending = false;
-    const update = () => {
-      frame = 0;
-      if (isPaneResizeActive()) {
-        pending = true;
-        return;
-      }
-      const widths = Array.from(tags, (tag) => tag.getBoundingClientRect().width);
+    const readWidths = () => Array.from(tags, (tag) => tag.getBoundingClientRect().width);
+    const writeWidths = (widths: number[]) => {
       tags.forEach((tag, index) => {
         const style = tag.parentElement?.style;
         const width = `${widths[index]}px`;
@@ -1378,36 +1480,44 @@ function BlockItemComponent({
         }
       });
     };
+    const update = () => {
+      frame = 0;
+      if (blockContentResizeCoordinator.isDeferring()) {
+        pending = true;
+        return;
+      }
+      writeWidths(readWidths());
+    };
     const scheduleUpdate = () => {
       if (!frame) {
         frame = window.requestAnimationFrame(update);
       }
     };
     const observer = new ResizeObserver(() => {
-      if (isPaneResizeActive()) {
+      if (blockContentResizeCoordinator.isDeferring()) {
         pending = true;
         return;
       }
       scheduleUpdate();
     });
-    const finishPaneResize = () => {
-      if (!pending || isPaneResizeActive()) {
-        return;
-      }
-      pending = false;
-      scheduleUpdate();
-    };
 
-    if (isPaneResizeActive()) {
+    if (blockContentResizeCoordinator.isDeferring()) {
       pending = true;
     } else {
       update();
     }
     tags.forEach((tag) => observer.observe(tag));
-    window.addEventListener(RESIZE_END_EVENT, finishPaneResize);
+    const unsubscribeResizeEnd = blockContentResizeCoordinator.subscribe({
+      isPending: () => pending,
+      clearPending: () => {
+        pending = false;
+      },
+      read: readWidths,
+      write: (measured) => writeWidths(measured as number[]),
+    });
     return () => {
       observer.disconnect();
-      window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
+      unsubscribeResizeEnd();
       if (frame) {
         window.cancelAnimationFrame(frame);
       }

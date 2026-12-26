@@ -50,7 +50,10 @@ function createAppPaths(dataDir) {
 test('renderer IPC allowlist covers every command used in src and drops approve_write_path', () => {
   assert.equal(isRendererCommandAllowed('approve_write_path'), false);
   assert.equal(isRendererCommandAllowed('translate_cancel'), true);
-  assert.equal(isRendererCommandAllowed('reader_secret_encrypt'), true);
+  assert.equal(isRendererCommandAllowed('capture_system_screenshot_cancel'), true);
+  assert.equal(isRendererCommandAllowed('reader_secret_encrypt'), false);
+  assert.equal(isRendererCommandAllowed('reader_secret_decrypt'), false);
+  assert.equal(isRendererCommandAllowed('reader_secret_encryption_available'), false);
   assert.equal(isRendererCommandAllowed('__proto__'), false);
   assert.equal(isRendererCommandAllowed(42), false);
 
@@ -95,6 +98,37 @@ test('IPC sender guard only trusts the application document main frame', () => {
   assert.equal(isTrustedRendererUrl('http://127.0.0.1:1420/', devOptions), true);
   assert.equal(isTrustedRendererUrl('http://127.0.0.1:9999/', devOptions), false);
   assert.equal(isTrustedRendererUrl(entryUrl, devOptions), false);
+});
+
+test('CORE-02: isTrustedRendererUrl compares win32 file:// URLs case-insensitively like navigation', () => {
+  const lowerDriveOptions = { isDev: false, devServerUrl: '', appDir: 'c:\\app\\electron', platform: 'win32' };
+  const upperDriveOptions = { isDev: false, devServerUrl: '', appDir: 'C:\\App\\electron', platform: 'win32' };
+
+  assert.equal(isTrustedRendererUrl('file:///C:/app/dist/index.html', lowerDriveOptions), true);
+  assert.equal(isTrustedRendererUrl('file:///C:/app/dist/index.html#/reader', lowerDriveOptions), true);
+  assert.equal(isTrustedRendererUrl('file:///C:/app/dist/index.html?tab=notes', lowerDriveOptions), true);
+  assert.equal(isTrustedRendererUrl('file:///c:/app/dist/index.html', upperDriveOptions), true);
+  assert.equal(isTrustedRendererUrl('file:///C:/APP/DIST/INDEX.HTML#/library', upperDriveOptions), true);
+
+  assert.equal(isTrustedRendererUrl('file:///C:/app/dist/../evil.html', lowerDriveOptions), false);
+  assert.equal(isTrustedRendererUrl('file:///C:/app/dist/%2e%2e/evil.html', lowerDriveOptions), false);
+  assert.equal(isTrustedRendererUrl('file://evil.example/C:/app/dist/index.html', lowerDriveOptions), false);
+
+  const lowerGuard = createIpcSenderGuard(lowerDriveOptions);
+  assert.doesNotThrow(() => lowerGuard({ senderFrame: { url: 'file:///C:/app/dist/index.html#/reader', parent: null } }));
+  assert.equal(isTrustedRendererNavigation('file:///C:/app/dist/index.html#/reader', lowerDriveOptions), true);
+
+  // Non-win32 platforms remain case-sensitive for file:// URLs.
+  const posixOptions = { isDev: false, devServerUrl: '', appDir: '/app/electron', platform: 'linux' };
+  if (process.platform !== 'win32') {
+    assert.equal(isTrustedRendererUrl('file:///app/dist/index.html', posixOptions), true);
+    assert.equal(isTrustedRendererUrl('file:///APP/dist/index.html', posixOptions), false);
+  } else {
+    assert.equal(
+      isTrustedRendererUrl('file:///c:/app/dist/index.html', { ...upperDriveOptions, platform: 'linux' }),
+      false,
+    );
+  }
 });
 
 test('will-navigate only allows the application document, not arbitrary file:// pages', () => {
@@ -172,19 +206,22 @@ test('path policy allows only known roots, attachments and dialog approvals', ()
     }
     assert.equal(policy.isReadAllowed(''), false);
 
-    // 对话框返回的路径与所在目录被登记为可读。
-    policy.approveReadPath(path.join(outsideDir, 'paper.pdf'));
-    assert.equal(policy.isReadAllowed(path.join(outsideDir, 'paper.pdf')), true);
-    assert.equal(policy.isReadAllowed(path.join(outsideDir, 'content_list_v2.json')), true);
+    // CORE-04：单文件授权只放行该文件本身，绝不放大至父目录、同级文件或同级 .pdf 写权限。
+    const outsidePaper = path.join(outsideDir, 'paper.pdf');
+    writeFileSync(outsidePaper, '%PDF-1.7\n');
+    policy.approveReadPath(outsidePaper);
+    assert.equal(policy.isReadAllowed(outsidePaper), true);
+    assert.equal(policy.isReadAllowed(path.join(outsideDir, 'content_list_v2.json')), false);
+    assert.equal(policy.isReadAllowed(outsideDir), false);
     assert.equal(
       policy.isWriteAllowed(path.join(outsideDir, 'annotated.pdf')),
-      true,
-      'the annotated PDF may be written next to a dialog-selected PDF',
+      false,
+      'single-file read approval must not grant sibling PDF write access',
     );
     assert.equal(
       policy.isWriteAllowed(path.join(outsideDir, 'annotated.exe')),
       false,
-      'the sibling exception only covers PDF files',
+      'the sibling exception only covers known library attachment directories',
     );
 
     const unapprovedDir = createTempRoot('paperquay-path-policy-unapproved-');

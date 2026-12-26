@@ -219,11 +219,11 @@ function normalizeInstitutionIdentity(affiliation, rorId = null) {
 }
 
 /**
- * Check whether two multi-token Latin author keys are compatible spelling/middle-name/initial variants.
- * Returns null if incompatible, or `'middle-name' | 'initial'`.
+ * Check whether two multi-token Latin author keys are compatible spelling/middle-name/initial/concatenated variants.
+ * Returns null if incompatible, or `'joined-given' | 'middle-name' | 'initial'`.
  * @param {string[]} tokensA
  * @param {string[]} tokensB
- * @returns {'middle-name' | 'initial' | null}
+ * @returns {'joined-given' | 'middle-name' | 'initial' | null}
  */
 function classifyVariantTokens(tokensA, tokensB) {
   if (tokensA.length < 2 || tokensB.length < 2) return null;
@@ -236,6 +236,18 @@ function classifyVariantTokens(tokensA, tokensB) {
   const firstA = givenA[0];
   const firstB = givenB[0];
   if (!firstA || !firstB) return null;
+
+  // East Asian & hyphenated/spaced given-name variants (e.g. "Chi-Hyun Ahn" <-> "Chihyun Ahn",
+  // "Sang Joon Shin" <-> "SangJoon Shin"): same surname and identical space/hyphen-stripped given name.
+  const joinedGivenA = givenA.join('');
+  const joinedGivenB = givenB.join('');
+  if (
+    joinedGivenA.length >= 3
+    && joinedGivenA === joinedGivenB
+    && givenA.join(' ') !== givenB.join(' ')
+  ) {
+    return 'joined-given';
+  }
 
   // Same full first name (length >= 2), differing only by middle name presence or middle initial.
   if (firstA === firstB && firstA.length >= 2) {
@@ -424,13 +436,15 @@ function findAuthorVariantCandidates(papers = [], aliasMap = null, { limit = 30 
       let maxSharedCoAuthors = 0;
       let maxSharedInstitutions = 0;
       let hasInitialOnly = true;
+      let hasJoinedGiven = false;
       for (let ci = 0; ci < component.length; ci += 1) {
         for (let cj = ci + 1; cj < component.length; cj += 1) {
           const aIdx = Math.min(component[ci], component[cj]);
           const bIdx = Math.max(component[ci], component[cj]);
           const meta = pairMeta.get(`${aIdx}:${bIdx}`);
           if (!meta) continue;
-          if (meta.matchKind === 'middle-name') hasInitialOnly = false;
+          if (meta.matchKind === 'middle-name' || meta.matchKind === 'joined-given') hasInitialOnly = false;
+          if (meta.matchKind === 'joined-given') hasJoinedGiven = true;
           if (meta.sharedCoAuthors > maxSharedCoAuthors) maxSharedCoAuthors = meta.sharedCoAuthors;
           if (meta.sharedInstitutions > maxSharedInstitutions) maxSharedInstitutions = meta.sharedInstitutions;
         }
@@ -446,9 +460,9 @@ function findAuthorVariantCandidates(papers = [], aliasMap = null, { limit = 30 
         ));
       const canonical = members[0];
       const corroborated = maxSharedCoAuthors > 0 || maxSharedInstitutions > 0;
-      const confidence = corroborated || !hasInitialOnly
-        ? (corroborated ? 'high' : 'medium')
-        : 'low';
+      const confidence = corroborated || (hasJoinedGiven && !isCommonSurname)
+        ? 'high'
+        : (!hasInitialOnly ? 'medium' : 'low');
       const totalPaperCount = new Set(members.flatMap((m) => [...m.paperIds])).size;
 
       groups.push({

@@ -431,10 +431,13 @@ test('scope-switch readMineruParseEdits serializes behind in-flight writes so sa
       writeStarted.resolve();
     };
 
-    const pendingWrite = currentApi().saveOverridesBatch!([
-      { blockId: blocks[0].blockId, markdown: 'Saved before scope switch' },
-    ]);
-    await writeStarted.promise;
+    let pendingWrite: Promise<void>;
+    await runAct(async () => {
+      pendingWrite = currentApi().saveOverridesBatch!([
+        { blockId: blocks[0].blockId, markdown: 'Saved before scope switch' },
+      ]);
+      await writeStarted.promise;
+    });
 
     await runAct(() => {
       root.render(React.createElement(Harness, { blocks, mineruPath: mineruPathV2, parsePath }));
@@ -476,10 +479,12 @@ test('scope-switch readMineruParseEdits serializes behind in-flight writes so sa
         parsePath: 'C:/cache/paper-other',
       }));
     });
-    await assert.rejects(
-      () => staleScopeSave([{ blockId: blocks[1].blockId, markdown: 'Should be rejected' }]),
-      /解析版本已变化或存储尚未就绪/,
-    );
+    await runAct(async () => {
+      await assert.rejects(
+        () => staleScopeSave([{ blockId: blocks[1].blockId, markdown: 'Should be rejected' }]),
+        /解析版本已变化或存储尚未就绪/,
+      );
+    });
     await waitFor(() => currentApi().storageReady);
     assert.equal(currentApi().overrides[blocks[1].blockId], undefined);
   } finally {

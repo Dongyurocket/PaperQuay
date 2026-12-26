@@ -61,20 +61,10 @@ async function clickAria(app, label) {
   assert.equal(clicked, true, `missing control with aria-label ${label}`);
 }
 
-async function clickText(app, text) {
-  const clicked = await app.evaluate(`(() => {
-    const el = [...document.querySelectorAll('button,[role="button"]')]
-      .find((node) => (node.textContent || '').includes(${JSON.stringify(text)}));
-    if (!el) return false;
-    el.click();
-    return true;
-  })()`);
-  assert.equal(clicked, true, `missing control with text ${text}`);
-}
-
 async function openLibrary(app) {
   await clickAria(app, '文库');
   await app.waitFor(`Boolean(document.querySelector('[data-paper-row-id]')) || document.body.innerText.includes('导入')`);
+  await app.waitFor(`document.body.innerText.includes('Audited Root Category')`, { timeoutMs: 30_000 });
 }
 
 async function openReader(app) {
@@ -91,12 +81,38 @@ async function openReader(app) {
   });
 }
 
-async function openNotes(app) {
+async function openNotes(app, seededNoteTitle) {
   await clickAria(app, '笔记');
   await app.waitFor(`Boolean(document.querySelector('[aria-label="新建笔记"]'))`, { timeoutMs: 30_000 });
-  // 扫描列表 + 已打开的编辑器，而不是只扫空态。
-  await clickAria(app, '新建笔记');
+  if (seededNoteTitle) {
+    // Expand "未分类" tree node if it starts collapsed so seeded uncategorized notes appear in the tree.
+    await app.waitFor(
+      `document.body.innerText.includes(${JSON.stringify(seededNoteTitle)}) || Boolean(document.querySelector('button[aria-label="展开未分类"]:not([disabled])'))`,
+      { timeoutMs: 30_000 },
+    );
+    await app.evaluate(`(() => {
+      if (document.body.innerText.includes(${JSON.stringify(seededNoteTitle)})) return true;
+      const expandBtn = document.querySelector('button[aria-label="展开未分类"]:not([disabled])');
+      if (expandBtn) expandBtn.click();
+      return Boolean(expandBtn);
+    })()`);
+    await app.waitFor(`document.body.innerText.includes(${JSON.stringify(seededNoteTitle)})`, { timeoutMs: 30_000 });
+    const clicked = await app.evaluate(`(() => {
+      const target = [...document.querySelectorAll('button,[role="button"]')]
+        .find((node) => (node.textContent || '').includes(${JSON.stringify(seededNoteTitle)}));
+      if (!target) return false;
+      target.click();
+      return true;
+    })()`);
+    assert.equal(clicked, true, `missing seeded note ${seededNoteTitle}`);
+  } else {
+    // 扫描列表 + 已打开的编辑器，而不是只扫空态。
+    await clickAria(app, '新建笔记');
+  }
   await app.waitFor(`Boolean(document.querySelector('.ProseMirror,[contenteditable="true"]'))`, { timeoutMs: 30_000 });
+  if (seededNoteTitle) {
+    await app.waitFor(`document.querySelectorAll('.ProseMirror mark').length >= 6`, { timeoutMs: 30_000 });
+  }
 }
 
 async function openGraph(app) {
@@ -110,11 +126,152 @@ async function openSettings(app) {
 }
 
 async function openSettingsSection(app, label, readyText) {
-  await clickText(app, label);
+  const clicked = await app.evaluate(`(() => {
+    const nav = document.querySelector('nav[aria-label="设置分区"]') ?? document;
+    const buttons = [...nav.querySelectorAll('button')];
+    const exact = buttons.find((node) => (node.textContent || '').trim() === ${JSON.stringify(label)});
+    const fallback = buttons.find((node) => (node.textContent || '').includes(${JSON.stringify(label)}));
+    const el = exact ?? fallback;
+    if (!el) return false;
+    el.click();
+    return true;
+  })()`);
+  assert.equal(clicked, true, `missing settings nav item ${label}`);
   await app.waitFor(
     `document.body.innerText.includes(${JSON.stringify(readyText)})`,
     { timeoutMs: 30_000 },
   );
+}
+
+async function openModelsSettingsWithParams(app) {
+  await openSettingsSection(app, 'AI 模型', '模型预设');
+  await app.evaluate(`(() => {
+    const dialog = document.querySelector('[role="dialog"]') ?? document;
+    const paramsBtn = [...dialog.querySelectorAll('button')]
+      .find((node) => (node.textContent || '').trim() === '参数' && node.getAttribute('aria-expanded') === 'false');
+    if (paramsBtn) paramsBtn.click();
+    return Boolean(paramsBtn);
+  })()`);
+}
+
+async function verifyDarkContrastInDom(app, theme) {
+  const contrastReport = await app.evaluate(`(() => {
+    const parseRgb = (cssColor) => {
+      const m = String(cssColor || '').match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)(?:\\s*,\\s*(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+      if (!m) return null;
+      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+    };
+    const composite = (fg, bg) => ({
+      r: fg.r * fg.a + bg.r * (1 - fg.a),
+      g: fg.g * fg.a + bg.g * (1 - fg.a),
+      b: fg.b * fg.a + bg.b * (1 - fg.a),
+      a: 1,
+    });
+    const lum = (c) => {
+      const ch = (v) => {
+        const n = v / 255;
+        return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+    };
+    const ratio = (a, b) => {
+      const l1 = Math.max(lum(a), lum(b));
+      const l2 = Math.min(lum(a), lum(b));
+      return (l1 + 0.05) / (l2 + 0.05);
+    };
+
+    const hostSurface = ${JSON.stringify(theme)} === 'dark'
+      ? { r: 26, g: 26, b: 26, a: 1 }
+      : { r: 255, g: 255, b: 255, a: 1 };
+    const marks = [...document.querySelectorAll('.ProseMirror mark')];
+    const markResults = marks.map((mark) => {
+      const style = getComputedStyle(mark);
+      const fg = parseRgb(style.color);
+      const bg = parseRgb(style.backgroundColor);
+      if (!fg || !bg) return { text: mark.textContent, ratio: 0 };
+      const effectiveBg = bg.a < 1 ? composite(bg, hostSurface) : bg;
+      const effectiveFg = fg.a < 1 ? composite(fg, effectiveBg) : fg;
+      return {
+        text: mark.textContent,
+        color: style.color,
+        backgroundColor: style.backgroundColor,
+        ratio: Number(ratio(effectiveFg, effectiveBg).toFixed(2)),
+      };
+    });
+    return { markResults };
+  })()`);
+
+  assert.ok(contrastReport.markResults.length >= 6, `expected >=6 TipTap <mark> highlights in ${theme}/notes`);
+  for (const item of contrastReport.markResults) {
+    assert.ok(
+      item.ratio >= 4.5,
+      `${theme} TipTap <mark> "${item.text}" contrast must reach >=4.5:1, got ${item.ratio}:1 (${item.color} on ${item.backgroundColor})`,
+    );
+  }
+}
+
+async function verifyHtmlAnswerFrameContrast(app, theme) {
+  const result = await app.evaluate(`(() => {
+    const iframe = document.querySelector('iframe[title="HTML answer preview"]');
+    if (!iframe) return { found: false };
+    const doc = iframe.contentDocument;
+    if (!doc || !doc.body) return { found: true, ready: false };
+    const parseRgb = (cssColor) => {
+      const m = String(cssColor || '').match(/rgba?\\(\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)\\s*,\\s*(\\d+(?:\\.\\d+)?)(?:\\s*,\\s*(\\d+(?:\\.\\d+)?))?\\s*\\)/i);
+      if (!m) return null;
+      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+    };
+    const composite = (fg, bg) => ({
+      r: fg.r * fg.a + bg.r * (1 - fg.a),
+      g: fg.g * fg.a + bg.g * (1 - fg.a),
+      b: fg.b * fg.a + bg.b * (1 - fg.a),
+      a: 1,
+    });
+    const lum = (c) => {
+      const ch = (v) => {
+        const n = v / 255;
+        return n <= 0.03928 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+    };
+    const ratio = (a, b) => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
+    const hostSurface = ${JSON.stringify(theme)} === 'dark' ? { r: 26, g: 26, b: 26, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+    const win = doc.defaultView || window;
+    const checks = ['p', 'h2', 'a', 'code', 'blockquote'].map((sel) => {
+      const el = doc.querySelector(sel);
+      if (!el) return null;
+      const st = win.getComputedStyle(el);
+      const fg = parseRgb(st.color);
+      const rawBg = parseRgb(st.backgroundColor);
+      const bg = rawBg && rawBg.a > 0 ? composite(rawBg, hostSurface) : hostSurface;
+      const effectiveFg = fg ? composite(fg, bg) : null;
+      return {
+        selector: sel,
+        color: st.color,
+        backgroundColor: st.backgroundColor,
+        ratio: effectiveFg ? Number(ratio(effectiveFg, bg).toFixed(2)) : 0,
+      };
+    }).filter(Boolean);
+    return {
+      found: true,
+      ready: true,
+      frameAttrTheme: iframe.getAttribute('data-pq-html-theme'),
+      docAttrTheme: doc.documentElement.getAttribute('data-theme'),
+      checks,
+    };
+  })()`);
+
+  assert.equal(result.found, true, `expected HtmlAnswerFrame iframe in ${theme}/reader`);
+  assert.equal(result.ready, true, `HtmlAnswerFrame contentDocument must be ready in ${theme}/reader`);
+  assert.equal(result.frameAttrTheme, theme, `iframe data-pq-html-theme must match ${theme}`);
+  assert.equal(result.docAttrTheme, theme, `iframe html[data-theme] must match ${theme}`);
+  assert.ok(result.checks.length >= 4, 'expected HtmlAnswerFrame elements to be checked');
+  for (const item of result.checks) {
+    assert.ok(
+      item.ratio >= 4.5,
+      `${theme} HtmlAnswerFrame <${item.selector}> contrast must reach >=4.5:1, got ${item.ratio}:1 (${item.color} on ${item.backgroundColor})`,
+    );
+  }
 }
 
 async function closeSettings(app) {
@@ -206,6 +363,74 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
       request: { paths: [${JSON.stringify(simplePath)}], importMode: 'copy' },
     })`);
     assert.ok(Array.isArray(imported) && imported.some((item) => item.status === 'imported'), 'fixture import failed');
+    const importedPaperId = imported.find((item) => item.status === 'imported')?.paper?.id ?? 'paper-axe-fixture';
+
+    // Seed nested categories so LiteratureCategorySidebar renders real parent/child treeitems.
+    const rootCategory = await app.evaluate(`window.paperquay.invoke('library_create_category', {
+      request: { name: 'Audited Root Category' },
+    })`);
+    assert.ok(rootCategory?.id, 'failed to seed root category');
+    const childCategory = await app.evaluate(`window.paperquay.invoke('library_create_category', {
+      request: { name: 'Audited Child Category', parentId: ${JSON.stringify(rootCategory.id)} },
+    })`);
+    assert.ok(childCategory?.id, 'failed to seed child category');
+
+    // Seed a tagged note with all 6 TipTap highlight marks so axe verifies both
+    // label-content-name-mismatch on the tag badge button and light/dark <mark> contrast.
+    const seededNoteTitle = 'Axe Contrast & Tag Audit Note';
+    const seededNote = await app.evaluate(`window.paperquay.invoke('notes_create', {
+      request: {
+        paperId: ${JSON.stringify(importedPaperId)},
+        type: 'standalone',
+        title: ${JSON.stringify(seededNoteTitle)},
+        tags: ['contrast', 'a11y'],
+        contentJson: {
+          type: 'doc',
+          content: [
+            {
+              type: 'paragraph',
+              content: [
+                { type: 'text', text: 'Yellow ', marks: [{ type: 'highlight', attrs: { color: '#fef3c7' } }] },
+                { type: 'text', text: 'Green ', marks: [{ type: 'highlight', attrs: { color: '#d1fae5' } }] },
+                { type: 'text', text: 'Blue ', marks: [{ type: 'highlight', attrs: { color: '#dbeafe' } }] },
+                { type: 'text', text: 'Pink ', marks: [{ type: 'highlight', attrs: { color: '#fce7f3' } }] },
+                { type: 'text', text: 'Purple ', marks: [{ type: 'highlight', attrs: { color: '#e9d5ff' } }] },
+                { type: 'text', text: 'Gray', marks: [{ type: 'highlight', attrs: { color: '#f3f4f6' } }] },
+              ],
+            },
+          ],
+        },
+      },
+    })`);
+    assert.ok(seededNote?.id, 'failed to seed tagged highlight note');
+
+    // Seed a global QA session with an HTML answer so HtmlAnswerFrame contrast is audited in both themes.
+    const seededQaSessionId = 'qa-axe-html-contrast-session';
+    await app.evaluate(`window.paperquay.invoke('qa_sessions_upsert', {
+      session: {
+        id: ${JSON.stringify(seededQaSessionId)},
+        title: 'HTML Contrast Audit',
+        scopeType: 'global',
+        workspaceId: null,
+        createdAt: ${Date.now()},
+        updatedAt: ${Date.now()},
+        messages: [
+          {
+            id: 'msg-user-1',
+            role: 'user',
+            content: 'Summarize findings as HTML',
+            createdAt: ${Date.now() - 1000},
+          },
+          {
+            id: 'msg-assistant-1',
+            role: 'assistant',
+            renderMode: 'html',
+            content: ${JSON.stringify('```html\n<section><h2>Dark Mode Contrast Audit</h2><p>Readable body text with <a href="https://example.org">reference link</a> and <code>inlineCode()</code>.</p><blockquote>Quoted key finding</blockquote></section>\n```')},
+            createdAt: ${Date.now()},
+          },
+        ],
+      },
+    })`);
 
     for (const theme of ['light', 'dark']) {
       await app.setTheme(theme);
@@ -213,7 +438,7 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
       await app.injectAxe();
       report.views[theme] = {};
 
-      const scan = async (view, fileSuffix, open) => {
+      const scan = async (view, fileSuffix, open, afterScan) => {
         await open(app);
         // 等入场动画（如 pq-msg-in）结束：动画中间态的 opacity 会压低对比度，
         // axe 会把过渡帧误报为 serious color-contrast。
@@ -233,6 +458,9 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
           for (const detail of item.details ?? []) {
             console.log(`      ${detail.target} :: ${(detail.html ?? '').slice(0, 160)}`);
           }
+        }
+        if (afterScan) {
+          await afterScan(app);
         }
         await redactPersonalPaths(app);
         const screenshot = path.join(ASSET_DIR, `${view}-${theme}${fileSuffix}.png`);
@@ -256,14 +484,78 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
       };
 
       await scan('library', '', openLibrary);
-      await scan('notes', '', openNotes);
+      await scan(
+        'notes',
+        '',
+        (instance) => openNotes(instance, seededNoteTitle),
+        (instance) => verifyDarkContrastInDom(instance, theme),
+      );
       await scan('graph', '', openGraph);
       await scan('settings', '', openSettings);
-      await scan('settings-backup', '', (app) => openSettingsSection(app, '备份与迁移', '加密备份包'));
-      await scan('settings-mcp', '', (app) => openSettingsSection(app, 'MCP 服务', '复制配置'));
-      await scan('settings-updates', '', (app) => openSettingsSection(app, '软件更新', '检查更新'));
+      await scan('settings-library', '', (instance) => openSettingsSection(instance, '文库与 Zotero', '默认文献存储文件夹'));
+      await scan('settings-reading', '', (instance) => openSettingsSection(instance, '阅读显示', '阅读正文字体'));
+      await scan('settings-models', '', openModelsSettingsWithParams);
+      await scan('settings-mineru', '', (instance) => openSettingsSection(instance, '文档解析', 'MinerU API Token'));
+      await scan('settings-translation', '', (instance) => openSettingsSection(instance, '翻译', '全文与标题翻译引擎'));
+      await scan('settings-summary-qa', '', (instance) => openSettingsSection(instance, '概览与问答', '侧边会话快捷模板'));
+      await scan('settings-storage', '', (instance) => openSettingsSection(instance, '存储治理', '存储总览与健康状态'));
+      await scan('settings-backup', '', (instance) => openSettingsSection(instance, '备份与迁移', '加密备份包'));
+      await scan('settings-mcp', '', (instance) => openSettingsSection(instance, 'MCP 服务', '复制配置'));
+      await scan('settings-updates', '', (instance) => openSettingsSection(instance, '软件更新', '检查更新'));
       await closeSettings(app);
-      await scan('reader', '', openReader);
+      await scan(
+        'reader',
+        '',
+        async (instance) => {
+          await openReader(instance);
+          // Ensure QA chat panel is open, then switch to our seeded HTML answer session.
+          const hasFrame = await instance.evaluate(`Boolean(document.querySelector('iframe[title="HTML answer preview"]'))`);
+          if (!hasFrame) {
+            const hasHistoryBtn = await instance.evaluate(`Boolean(document.querySelector('button[aria-label="历史记录"]'))`);
+            if (!hasHistoryBtn) {
+              await instance.evaluate(`(() => {
+                const chatTab = [...document.querySelectorAll('button')]
+                  .find((node) => node.getAttribute('aria-label') === '问答' || node.getAttribute('title') === '问答');
+                if (chatTab) chatTab.click();
+                return Boolean(chatTab);
+              })()`);
+              await instance.waitFor(`Boolean(document.querySelector('button[aria-label="历史记录"]'))`, { timeoutMs: 15_000 });
+            }
+            await instance.evaluate(`(() => {
+              const historyBtn = document.querySelector('button[aria-label="历史记录"]');
+              if (historyBtn) historyBtn.click();
+              return Boolean(historyBtn);
+            })()`);
+            await instance.waitFor(
+              `[...document.querySelectorAll('button')].some((node) => (node.textContent || '').includes('跨文献全局'))`,
+              { timeoutMs: 15_000 },
+            );
+            await instance.evaluate(`(() => {
+              const globalTab = [...document.querySelectorAll('button')]
+                .find((node) => (node.textContent || '').includes('跨文献全局'));
+              if (globalTab) globalTab.click();
+              return Boolean(globalTab);
+            })()`);
+            await instance.waitFor(
+              `[...document.querySelectorAll('button,[role="button"]')].some((node) => (node.textContent || '').includes('HTML Contrast Audit'))`,
+              { timeoutMs: 15_000 },
+            );
+            await instance.evaluate(`(() => {
+              const item = [...document.querySelectorAll('button,[role="button"]')]
+                .find((node) => (node.textContent || '').includes('HTML Contrast Audit'));
+              if (item) item.click();
+              return Boolean(item);
+            })()`);
+            await instance.waitFor(
+              `Boolean(document.querySelector('iframe[title="HTML answer preview"]')?.contentDocument?.querySelector('blockquote'))`,
+              { timeoutMs: 20_000 },
+            );
+          }
+        },
+        async (instance) => {
+          await verifyHtmlAnswerFrameContrast(instance, theme);
+        },
+      );
     }
 
     const all = Object.values(report.views).flatMap((views) => Object.values(views));

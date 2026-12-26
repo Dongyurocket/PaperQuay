@@ -133,6 +133,7 @@ export interface AssistantSidebarCoreProps extends ReaderResearchModeControls {
   onSelectFileAttachments: () => void;
   onAddAttachments?: (attachments: DocumentChatAttachment[]) => void;
   onCaptureScreenshot: () => void;
+  onCancelCaptureScreenshot?: () => void;
   onRemoveAttachment: (attachmentId: string) => void;
   onCitationClick: (citation: DocumentChatCitation) => void;
   onCitationOpenInNewTab?: (citation: DocumentChatCitation) => void;
@@ -252,6 +253,7 @@ function AssistantSidebar({
   onSelectFileAttachments,
   onAddAttachments,
   onCaptureScreenshot,
+  onCancelCaptureScreenshot,
   onRemoveAttachment,
   onCitationClick,
   onCitationOpenInNewTab,
@@ -408,6 +410,7 @@ function AssistantSidebar({
                 onSelectFileAttachments={onSelectFileAttachments}
                 onAddAttachments={onAddAttachments}
                 onCaptureScreenshot={onCaptureScreenshot}
+                onCancelCaptureScreenshot={onCancelCaptureScreenshot}
                 onRemoveAttachment={onRemoveAttachment}
                 onCitationClick={onCitationClick}
                 onCitationOpenInNewTab={onCitationOpenInNewTab}

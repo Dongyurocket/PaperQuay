@@ -300,7 +300,18 @@ function noteProse(note) {
   const visit = (node) => {
     if (!node || ['noteAnchorBlock', 'noteAnchorLink', 'paperReference'].includes(node.type)) return '';
     if (node.type === 'text') return node.text || '';
-    const blockContainer = ['doc', 'bulletList', 'orderedList', 'listItem', 'blockquote', 'table', 'tableRow', 'tableCell'].includes(node.type);
+    if (node.type === 'wikiLink') {
+      return String(node.attrs?.label || node.attrs?.noteTitle || node.attrs?.title || node.attrs?.id || '').trim();
+    }
+    if (node.type === 'hashTag') {
+      const tag = String(node.attrs?.tag || node.attrs?.label || '').trim().replace(/^#+/, '');
+      return tag ? `#${tag}` : '';
+    }
+    if (node.type === 'inlineMath' || node.type === 'blockMath') {
+      return String(node.attrs?.latex ?? '').trim();
+    }
+    if (node.type === 'hardBreak') return '\n';
+    const blockContainer = ['doc', 'bulletList', 'orderedList', 'listItem', 'taskList', 'taskItem', 'blockquote', 'table', 'tableRow', 'tableCell', 'tableHeader'].includes(node.type);
     return (node.content || []).map(visit).join(blockContainer ? '\n\n' : '');
   };
   if (note.contentJson?.content) {

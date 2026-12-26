@@ -4,6 +4,42 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.8.0] - 2026-12-26
+
+本版本完成 v0.6.23 全栈审阅整改与 v0.7–v0.8 演进路线图全部 8 个批次（Batch 0–7）：封堵核心安全与平台阻断缺陷，落地 5.0 GB 级本地库存储与 RAG 治理中心，全面优化阅读器拖拽性能、暗色对比度、960px 窄屏与无障碍（30 屏 0 违规），闭环 RetainPDF v5.2.0 / Zotero 单快照 / PDF 资产全生命周期，并上线笔记回收站与版本历史、图谱可读性重构与作者消歧工作台、阅读器生产力四件套、统一多格式引文引擎、非破坏性 PDF 批注书签、多文献对比矩阵与快速分拣看板。
+
+### 安全、IPC 与核心底座（Batch 0 / 3 / 6）
+
+- **安全与 Windows 兼容性**：为 `zoteroLocalDataDir` / `mineruCacheDir` / `remotePdfDownloadDir` 补齐 `pathPolicy` 准入校验并阻断落入可写根；修复 Windows 小写盘符导致 `isTrustedRendererUrl` 误拦整站 IPC 的问题；将 `openAlexApiKey` 迁入 `enc:v2:` 密文区并自动迁移清空 SQLite 明文；单文件选择与拖拽改用 `approveReadFilesOnly`（补 `event.isTrusted`）并隔离持久化根与临时文件队列，移除废弃 `reader_secret_*` IPC；修复系统截图异步 `mkdir` 竞态并新增可取消 IPC `capture_system_screenshot_cancel`。
+- **声明式 IPC 与 MCP 护栏**：落地声明式 `electron/ipcCommandManifest.cjs`（228 个已放行命令实现 **0 未校验**）；重构 MCP 工具描述符平面与自动写护栏中间件（48 工具：29 只读 / 19 写）。
+- **PDF 资产与更新器安全**：`pdf_assets` / `pdf_attachment_bindings` 全生命周期事务同步与存量对账（`COUNT(attachments) === COUNT(pdf_attachment_bindings)`），补齐改名互斥锁、交换环回滚补偿与符号链接防护；`app_update_install` 先等待 `shutdownBackend` 再执行 `quitAndInstall`，`installer.nsh` 通过环境变量传递 `$INSTDIR` 兼容含单引号安装路径。
+- **多 GB 备份与已授权目录**：修正跨卷磁盘空间核算，补打包 `parse-edits/` 与 `.screenshots/`，启用 `.json`/`.md`/`.txt`/`.sqlite` `deflate-raw` 压缩采样（合成压测降容 87%–96%）、目录级原子恢复与启动恢复进度窗；拆细 MinerU 文本（默认开）与页面图片（默认关）备份范围，支持选择性恢复及「已授权文件夹」查看与单条撤销。
+
+### 存储治理与 RAG 检索提纯（Batch 1）
+
+- **智能单源与检索去重**：默认 `ragSourceMode` 升级为 `mineru-preferred`（MinerU 就绪后自动淘汰冗余 `pdf-text`，保留 `hybrid` 为高级选项）；向量召回与自适应检索在 Top-K 截断前执行跨页去重；切片治理过滤纯数字噪声并合并过短片段，剥离 `[Paper:...]` 头部避免污染 FTS5。
+- **向量压实与离线量化**：`vec0` `chunk_size` 降至 32 并优化分区，移除一次性压缩跳过标记改为按实时空洞率触发，提供零 API 费用可选离线 `int8` 标量量化与高维 Embedding 维度建议。
+- **`.mineru-cache` 与 `paper_processing_status`**：新解压跳过 `*_origin.pdf` / `*_layout.pdf` / `*_spans.pdf` / `*_model.json` 及冗余中间 JSON；激活 `paper_processing_status` SQL 状态表（含旧版 `CHECK` 约束与废弃触发器自动迁移），省去冷启动数千次磁盘探测；新增「存储治理中心」设置页并严格保护 ADR-0003 暂停文献（`rag_enabled=0`）；MCP 过滤已删论文孤儿索引。
+
+### 阅读器、对比度、窄屏与无障碍（Batch 2 / 5）
+
+- **阅读器交互与性能**：修复 `BlockViewer` 工具栏折行压正文与侧栏 QA `/xray` 斜杠菜单回弹叠压；分栏拖拽改用 GPU `translate3d` 细线预览与分帧松手，移除 `flushSync` 并收敛单协调器；双 PDF 对照补齐独立缩放、多译版选择器与窄屏防重叠；单块视觉重析支持 `AbortController` 取消并抽离 `BlockVisualRepairSession`。
+- **阅读器生产力四件套**：新增 PDF 四档护眼滤镜（原色 / 柔和暗淡 / 护眼暖黄 / 暗色反色，不反色高亮层）、PDF.js `PDFFindController` 页内搜索（`Ctrl+F`）、自由拖框区域截图进问答/笔记，以及未解析中栏一键解析按钮。
+- **暗色对比度、960px 窄屏与全端 `axe-core` 0 违规**：修复暗色 `HtmlAnswerFrame` 与 TipTap `<mark>` 对比度、模态框拦截全局快捷键、文献库 `PaperRagPanel` 紧凑卡片化、英文批量栏 `Include/Exclude in KB` 与单行收口、`960px` 抽屉详情、分类树 `nested-interactive`、笔记标签角标 `label-content-name-mismatch` 与废弃 `aria-grabbed` 属性，并将 `ReaderPreferencesWindow` 收敛至 9 个顶层 Props；移除 `createCategoryFolders` / `folderWatchEnabled` 两个未接线假开关并优化设置层级。
+
+### 文献库、笔记与知识图谱升级（Batch 3 / 4 / 5 / 7）
+
+- **文献库、RetainPDF 与 Zotero**：修复 Crossref 盲取 `rows=1` 污染与 PDF 首页 DOI 提取；修复 RetainPDF v5.2.0 连续重渲染 `attachAttempts` 上限、`sbs` 双栏槽位分离与状态刷新；全链路保留 `author.rorId`；桌面 Zotero 本地同步收敛为单次 `VACUUM INTO` 快照并完整水合书目与标签；新增一键 Tier 分档、前置 Smart Views、键盘 `1–5/0` 快速分拣与全局阅读分析看板；抽离 Desktop/MCP 字节一致的 7 格式引文引擎（GB/T 7714 / APA 7 / IEEE / BibTeX / RIS / CSL-JSON / `\cite{}`）及 `.bib`/`.ris`/DOI 列表导入。
+- **笔记全生命周期**：新增回收站（预览 / 还原 / 彻底删除 / 30 天策略）与 `note_revisions` 20 版本历史抽屉；支持 1.5s 空闲防抖自动保存与 `>4 MiB` 超限提示；修复 TipTap 公式点击实时编辑、`$50 to $100` 非货币误转、Obsidian 多行 YAML / `taskList` / 只读锚点摘录往返与工作区混合向量搜索；新增单篇/文件夹导出（MD / HTML / PDF 含参考文献与图片抽离）、`[[Note|Alias]]`/`[[Note#Heading]]` 跳转与右栏「未链接提及」。
+- **知识图谱与作者消歧**：优化 258 篇图谱 LOD 标签防重叠与孤立节点聚类，消除切回缓存穿透并抽离 headless `GraphCanvasController`；引文匹配支持多年度与教材改版放宽及 Crossref 空引文负缓存；新增东亚连写变体检测、「作者变体与别名」工作台弹窗及 MCP `list_author_aliases` / `manage_author_alias`。
+- **深度研究能力（v0.8.0）**：新增非破坏性 SQLite PDF 多色高亮/便签/书签侧栏（不修改原 PDF SHA-256，与 MCP `list_annotations` 互通，显式 `pdf-lib` 压平导出）；新增 arXiv 元数据解析、OpenAlex 前向引用、离线 MinerU 参考文献提取、「高频缺失核心文献」发现与事务级重复文献安全合并；新增多文献结构化对比矩阵（记入 `agent_runs` 的有界并发抽取/取消/单格重试、手工修订、单元格直跳 PDF/Block 及 CSV / Markdown / LaTeX `booktabs` / ADR-0002 锚点综合笔记导出）。
+
+### 验证
+
+- **5.0 GB 真实库隔离实测（258 篇论文，零修改 `%APPDATA%\PaperQuay`）**：纯 float32 瘦身 31.7s 释放 **2.40 GiB（49.2%）**，叠加可选离线 `int8` 量化共释放 **2.95 GiB（60.5%，RAG 2,149.75 MB → 407.94 MB）**；29 篇暂停文献分块 0 漂移；`pdf_assets` 334/334 守恒；实机小写盘符启动 0 渲染异常。
+- **全量自动化与离线 E2E**：`npm run verify:desktop`（8/8 旅程）、`npm run lint`、`npm run typecheck`（7 套 tsconfig）、`npm run build`、`npm audit --omit=dev --audit-level=high`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（48 工具）、`npm run skills:sync -- --all` + `npm run skills:check`、`npm run version:check`、实机 Electron `axe-core`（30/30 视图 0 违规）、`mineruReaderLayout`、全量 `npm test` 与 `git diff --check` 全部通过。
+- 完整 Windows NSIS 安装包覆盖升级与线上云端 API 实扣费场景留待安装发布包后复核。
+
 ## [0.6.23] - 2026-12-22
 
 本版本完成与 RetainPDF `v5.0.8–v5.2.0` 的全面对接升级：修复探测超时误判与前端「原地重渲染」契约缺陷，对齐 `v5.1.0` 翻译默认参数与阶段重试语义，并打通 PaperQuay 与 RetainPDF `v5.2.0` 全权 MCP v2 的双 MCP 协同闭环。

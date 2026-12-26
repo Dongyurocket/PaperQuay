@@ -18,7 +18,6 @@ import {
   ImagePlus,
   Loader2,
   Paperclip,
-  Plus,
   Quote,
   Square,
 } from 'lucide-react';
@@ -39,10 +38,12 @@ import { cn } from '../../../utils/cn';
 import { filterQaResearchSkills, filterQuickTemplates } from '../readerQaCommands';
 import { QA_RESEARCH_SKILLS, getQaResearchSkill } from '../../../shared/qaResearchSkills.cjs';
 import {
+  formatQuickTemplateInsertion,
   QaAtDirectiveMenu,
-  QaCompactResearchModeDetails,
+  QaCompactActionsOverflowMenu,
   QaComposerAttachmentsStrip,
   QaResearchModeBar,
+  QaScreenshotCaptureBanner,
   QaSlashCommandMenu,
   QaWideResearchModeButton,
   resolveQaComposerPlaceholder,
@@ -81,6 +82,8 @@ export interface QaComposerBarProps extends ReaderResearchModeControls {
   qaReasoningEffort: ModelReasoningEffort;
   screenshotLoading: boolean;
   selectedSessionRunning: boolean;
+  historyOpen?: boolean;
+  onDismissHistory?: () => void;
   onSubmit: (inputOverride?: string, onAccepted?: () => void) => void;
   onStop?: () => void;
   onQaRagEnabledChange: (value: boolean) => void;
@@ -93,6 +96,7 @@ export interface QaComposerBarProps extends ReaderResearchModeControls {
   onSelectFileAttachments: () => void;
   onAddAttachments?: (attachments: DocumentChatAttachment[]) => void;
   onCaptureScreenshot: () => void;
+  onCancelCaptureScreenshot?: () => void;
   onRemoveAttachment: (attachmentId: string) => void;
 }
 
@@ -118,6 +122,8 @@ export function QaComposerBar({
   qaReasoningEffort,
   screenshotLoading,
   selectedSessionRunning,
+  historyOpen = false,
+  onDismissHistory,
   onSubmit,
   onStop,
   onQaRagEnabledChange,
@@ -130,9 +136,11 @@ export function QaComposerBar({
   onSelectFileAttachments,
   onAddAttachments,
   onCaptureScreenshot,
+  onCancelCaptureScreenshot,
   onRemoveAttachment,
 }: QaComposerBarProps) {
   const composerRef = useRef<HTMLDivElement | null>(null);
+  const slashMenuRef = useRef<HTMLDivElement | null>(null);
   const compactActionsMenuRef = useRef<HTMLDivElement | null>(null);
   const wideResearchMenuRef = useRef<HTMLDivElement | null>(null);
   const [composerWidth, setComposerWidth] = useState(0);
@@ -140,6 +148,7 @@ export function QaComposerBar({
   const [wideResearchMenuOpen, setWideResearchMenuOpen] = useState(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
   const allResearchSkills = useMemo(
     () => [...QA_RESEARCH_SKILLS, ...qaCustomResearchSkills] as QaResearchSkill[],
     [qaCustomResearchSkills],
@@ -161,17 +170,19 @@ export function QaComposerBar({
     ...matchingSkills.map((skill) => ({ ...skill, kind: 'skill' as const })),
     ...matchingQuickTemplates.map((template) => ({ ...template, kind: 'template' as const })),
   ];
+  const slashMenuOpen = slashItems.length > 0 && !slashMenuDismissed && !historyOpen;
   const selectedSlashIndex = Math.min(slashIndex, Math.max(0, slashItems.length - 1));
   const selectSlashItem = (index: number) => {
     const item = slashItems[index];
     if (!item) return;
+    setSlashMenuDismissed(true);
+    setSlashIndex(0);
     if (item.kind === 'skill') {
       onSelectResearchSkill?.(item.id);
       composerInput.setValue('');
     } else {
-      composerInput.setValue(`${item.command} `);
+      composerInput.setValue(formatQuickTemplateInsertion(item.command));
     }
-    setSlashIndex(0);
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
@@ -278,9 +289,16 @@ export function QaComposerBar({
     {
       key: 'screenshot',
       icon: Camera,
-      label: screenshotLoading ? l('截图中...', 'Capturing...') : l('截图', 'Screenshot'),
-      onClick: onCaptureScreenshot,
-      disabled: screenshotLoading,
+      label: screenshotLoading
+        ? (onCancelCaptureScreenshot
+            ? l('取消截图', 'Cancel screenshot')
+            : l('截图中...', 'Capturing...'))
+        : l('截图', 'Screenshot'),
+      onClick:
+        screenshotLoading && onCancelCaptureScreenshot
+          ? onCancelCaptureScreenshot
+          : onCaptureScreenshot,
+      disabled: screenshotLoading && !onCancelCaptureScreenshot,
     },
     {
       key: 'quote',
@@ -352,6 +370,44 @@ export function QaComposerBar({
     }
   }, [compactComposer]);
   useEffect(() => {
+    if (historyOpen) {
+      setSlashMenuDismissed(true);
+      setCompactActionsOpen(false);
+      setWideResearchMenuOpen(false);
+    }
+  }, [historyOpen]);
+  useEffect(() => {
+    if (!slashMenuOpen) {
+      return undefined;
+    }
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (slashMenuRef.current?.contains(target) ||
+          textareaRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setSlashMenuDismissed(true);
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setSlashMenuDismissed(true);
+      }
+    };
+
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [slashMenuOpen, textareaRef]);
+  useEffect(() => {
     if (!compactActionsOpen && !wideResearchMenuOpen) {
       return undefined;
     }
@@ -413,15 +469,16 @@ export function QaComposerBar({
             dragOverComposer && 'ring-2 ring-[var(--pq-accent)] bg-[var(--pq-accent-soft)]/30',
           )}
         >
-          {slashItems.length > 0 ? (
+          {slashMenuOpen ? (
             <QaSlashCommandMenu
               l={l}
+              menuRef={slashMenuRef}
               matchingSkills={matchingSkills}
               matchingQuickTemplates={matchingQuickTemplates}
               selectedSlashIndex={selectedSlashIndex}
               onSelectIndex={selectSlashItem}
             />
-          ) : matchingAtDirectives.length > 0 ? (
+          ) : matchingAtDirectives.length > 0 && !historyOpen ? (
             <QaAtDirectiveMenu
               l={l}
               items={matchingAtDirectives}
@@ -431,6 +488,10 @@ export function QaComposerBar({
                 window.requestAnimationFrame(() => textareaRef.current?.focus());
               }}
             />
+          ) : null}
+
+          {screenshotLoading && onCancelCaptureScreenshot ? (
+            <QaScreenshotCaptureBanner l={l} onCancel={onCancelCaptureScreenshot} />
           ) : null}
 
           {activeSkill ? (
@@ -453,19 +514,32 @@ export function QaComposerBar({
           <textarea
             ref={textareaRef}
             value={composerInput.value}
-            onChange={(event) => { setSlashIndex(0); composerInput.onChange(event); }}
+            onChange={(event) => {
+              setSlashIndex(0);
+              setSlashMenuDismissed(false);
+              if (historyOpen && event.target.value.trimStart().startsWith('/')) {
+                onDismissHistory?.();
+              }
+              composerInput.onChange(event);
+            }}
             onCompositionStart={composerInput.onCompositionStart}
             onCompositionEnd={composerInput.onCompositionEnd}
             onBlur={composerInput.onBlur}
             onPaste={(event) => void handlePaste(event)}
             onKeyDown={(event) => {
               if (isImeComposing(event) || composerInput.isComposingRef.current) return;
-              if (slashItems.length && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+              if (slashMenuOpen && event.key === 'Escape') {
+                event.preventDefault();
+                event.stopPropagation();
+                setSlashMenuDismissed(true);
+                return;
+              }
+              if (slashMenuOpen && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
                 event.preventDefault();
                 setSlashIndex((selectedSlashIndex + (event.key === 'ArrowDown' ? 1 : -1) + slashItems.length) % slashItems.length);
                 return;
               }
-              if (slashItems.length && (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey))) {
+              if (slashMenuOpen && (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey))) {
                 event.preventDefault();
                 selectSlashItem(selectedSlashIndex);
                 return;
@@ -480,8 +554,8 @@ export function QaComposerBar({
                 }
               }
             }}
-            aria-controls={slashItems.length ? 'qa-slash-menu' : undefined}
-            aria-activedescendant={slashItems.length ? `qa-slash-${selectedSlashIndex}` : undefined}
+            aria-controls={slashMenuOpen ? 'qa-slash-menu' : undefined}
+            aria-activedescendant={slashMenuOpen ? `qa-slash-${selectedSlashIndex}` : undefined}
             placeholder={textareaPlaceholder}
             className="min-h-[52px] w-full resize-none overflow-y-auto rounded-2xl border-0 bg-transparent px-1 py-1 text-[15px] leading-7 text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]"
           />
@@ -511,79 +585,31 @@ export function QaComposerBar({
               })}
 
               {secondaryComposerActions.length > 0 ? (
-                <div ref={compactActionsMenuRef} className="relative shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setCompactActionsOpen((open) => !open)}
-                    title={l('更多操作', 'More actions')}
-                    className="pq-icon-button h-10 w-10"
-                    aria-label={l('更多操作', 'More actions')}
-                    aria-expanded={compactActionsOpen}
-                  >
-                    <Plus className="h-4 w-4" strokeWidth={1.8} />
-                  </button>
-
-                  {compactActionsOpen ? (
-                    <div className="pq-card absolute bottom-full left-0 z-50 mb-2 max-h-[50vh] w-64 max-w-[calc(100vw-4rem)] overflow-y-auto p-2" onKeyDown={(event) => {
-                      if (event.key === 'Escape') { setCompactActionsOpen(false); return; }
-                      if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
-                      event.preventDefault();
-                      const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('summary, button:not(:disabled)'))
-                        .filter((element) => element.tagName === 'SUMMARY' || !element.closest('details') || element.closest('details')?.open);
-                      const index = buttons.indexOf(event.target as HTMLElement);
-                      buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
-                    }}>
-                      <QaCompactResearchModeDetails
-                        l={l}
-                        skills={allResearchSkills}
-                        activeResearchSkillId={activeResearchSkillId}
-                        onSelectSkill={(skillId) => {
-                          onSelectResearchSkill?.(skillId);
-                          setCompactActionsOpen(false);
-                          window.requestAnimationFrame(() => textareaRef.current?.focus());
-                        }}
-                      />
-                      {[
-                        ...secondaryComposerActions,
-                        ...(compactComposer
-                          ? [
-                              ...qaModeActions,
-                              // Only put reasoningAction in overflow menu when ReasoningEffortPicker is hidden (ultraCompact).
-                              ...(ultraCompactComposer ? [reasoningAction] : []),
-                            ]
-                          : []),
-                      ].map((action) => {
-                        const Icon = action.icon;
-                        const active = 'active' in action ? action.active : false;
-
-                        return (
-                          <button
-                            key={action.key}
-                            type="button"
-                            onClick={() => {
-                              setCompactActionsOpen(false);
-                              action.onClick();
-                            }}
-                            disabled={'disabled' in action ? action.disabled : false}
-                            className={cn(
-                              'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition disabled:cursor-not-allowed disabled:opacity-50',
-                              active
-                                ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
-                                : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                            )}
-                          >
-                            {'key' in action && action.key === 'screenshot' && screenshotLoading ? (
-                              <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.8} />
-                            ) : (
-                              <Icon className="h-4 w-4" strokeWidth={1.8} />
-                            )}
-                            <span>{action.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-                </div>
+                <QaCompactActionsOverflowMenu
+                  l={l}
+                  menuRef={compactActionsMenuRef}
+                  open={compactActionsOpen}
+                  skills={allResearchSkills}
+                  activeResearchSkillId={activeResearchSkillId}
+                  actions={[
+                    ...secondaryComposerActions,
+                    ...(compactComposer
+                      ? [
+                          ...qaModeActions,
+                          // Only put reasoningAction in overflow menu when ReasoningEffortPicker is hidden (ultraCompact).
+                          ...(ultraCompactComposer ? [reasoningAction] : []),
+                        ]
+                      : []),
+                  ]}
+                  screenshotLoading={screenshotLoading}
+                  onToggleOpen={() => setCompactActionsOpen((open) => !open)}
+                  onClose={() => setCompactActionsOpen(false)}
+                  onSelectSkill={(skillId) => {
+                    onSelectResearchSkill?.(skillId);
+                    setCompactActionsOpen(false);
+                    window.requestAnimationFrame(() => textareaRef.current?.focus());
+                  }}
+                />
               ) : null}
 
               {!compactComposer ? (

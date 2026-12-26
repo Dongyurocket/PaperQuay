@@ -1,7 +1,14 @@
 'use strict';
 
 const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
-const { boundedInt, cleanString, isVersionRequiredWrite } = require('./shared.cjs');
+const { normalizeAuthorKey, safeNormalizeOrcid } = require('../../../src/shared/authorIdentity.cjs');
+const {
+  assertRecordVersion,
+  boundedInt,
+  cleanString,
+  getTableColumns,
+  isVersionRequiredWrite,
+} = require('./shared.cjs');
 
 /** @returns {any} */
 function loadGraphRelationStore() {
@@ -156,6 +163,73 @@ function assertGraphNodesExist(service, nodes, libraryDb) {
 }
 
 /**
+ * Filter out custom relations whose endpoints reference deleted papers or soft-deleted/deleted notes (KG-05).
+ * Only filters a node kind when its backing SQLite database/table is available.
+ *
+ * @param {any} service
+ * @param {Array<Record<string, any>>} relations
+ * @param {{ livePaperIds?: Set<string> | null; liveNoteIds?: Set<string> | null }} [cache]
+ */
+function filterLiveMcpRelations(service, relations, cache = {}) {
+  if (!Array.isArray(relations) || relations.length === 0) return [];
+
+  let livePaperIds = cache.livePaperIds ?? null;
+  let liveNoteIds = cache.liveNoteIds ?? null;
+
+  const needsPaperCheck = !livePaperIds && relations.some((rel) => {
+    const s = normalizeGraphNodeId(rel.source);
+    const t = normalizeGraphNodeId(rel.target);
+    return s?.kind === 'paper' || t?.kind === 'paper';
+  });
+  if (needsPaperCheck && typeof service.getLibraryDb === 'function') {
+    const db = service.getLibraryDb();
+    if (db) {
+      try {
+        if (getTableColumns(db, 'papers').size > 0) {
+          livePaperIds = new Set(
+            db.prepare('SELECT id FROM papers').all().map((/** @type {any} */ row) => String(row.id)),
+          );
+        }
+      } finally {
+        db.close();
+      }
+    }
+  }
+
+  const needsNoteCheck = !liveNoteIds && relations.some((rel) => {
+    const s = normalizeGraphNodeId(rel.source);
+    const t = normalizeGraphNodeId(rel.target);
+    return s?.kind === 'note' || t?.kind === 'note';
+  });
+  if (needsNoteCheck && typeof service.getNotesDb === 'function') {
+    const notesDb = service.getNotesDb();
+    if (notesDb) {
+      try {
+        const cols = getTableColumns(notesDb, 'notes');
+        if (cols.size > 0) {
+          const where = cols.has('deleted_at') ? 'WHERE deleted_at IS NULL' : '';
+          liveNoteIds = new Set(
+            notesDb.prepare(`SELECT id FROM notes ${where}`).all().map((/** @type {any} */ row) => String(row.id)),
+          );
+        }
+      } finally {
+        notesDb.close();
+      }
+    }
+  }
+
+  return relations.filter((rel) => {
+    const s = normalizeGraphNodeId(rel.source);
+    const t = normalizeGraphNodeId(rel.target);
+    if (s?.kind === 'paper' && livePaperIds && !livePaperIds.has(s.rawId)) return false;
+    if (t?.kind === 'paper' && livePaperIds && !livePaperIds.has(t.rawId)) return false;
+    if (s?.kind === 'note' && liveNoteIds && !liveNoteIds.has(s.rawId)) return false;
+    if (t?.kind === 'note' && liveNoteIds && !liveNoteIds.has(t.rawId)) return false;
+    return true;
+  });
+}
+
+/**
  * Read-only list of user custom knowledge-graph relations (with updatedAt version tokens).
  * @param {any} service
  * @param {{ nodeId?: string; label?: string; limit?: number; offset?: number }} [options]
@@ -169,7 +243,7 @@ function listGraphRelations(service, { nodeId = '', label = '', limit = 50, offs
   const normalizedNode = rawNode ? normalizeGraphNodeId(rawNode) : null;
   const labelNeedle = cleanString(label).toLowerCase();
 
-  let relations = listRelations(service.appPaths, { readOnly: true });
+  let relations = filterLiveMcpRelations(service, listRelations(service.appPaths, { readOnly: true }));
   if (rawNode) {
     const matchTargets = new Set([rawNode]);
     if (normalizedNode) {
@@ -231,14 +305,13 @@ async function manageGraphRelation(service, {
   relations = [],
   relationId = '',
   expectedUpdatedAt,
-  allowWhileAppRunning = false,
 } = {}) {
   const normalizedAction = cleanString(action).toLowerCase();
   if (!['create', 'batch_create', 'update', 'delete'].includes(normalizedAction)) {
     throw new Error(`action must be one of: create, batch_create, update, delete (got: ${action})`);
   }
 
-  const guard = service.assertWritable(allowWhileAppRunning);
+  const guard = service.writeGuard;
   const {
     batchCreateRelations,
     deleteRelation,
@@ -297,20 +370,17 @@ async function manageGraphRelation(service, {
         assertGraphNodesExist(service, parsedNodes, db);
       },
     });
-    service.markExternalWrite('graph');
 
     if (normalizedAction === 'create') {
       return {
         action: 'create',
         relation: created[0],
-        ...(guard.warning ? { warning: guard.warning } : {}),
       };
     }
     return {
       action: 'batch_create',
       created,
       total: created.length,
-      ...(guard.warning ? { warning: guard.warning } : {}),
     };
   }
 
@@ -324,12 +394,10 @@ async function manageGraphRelation(service, {
       requireVersion,
       throwIfNotFound: true,
     });
-    service.markExternalWrite('graph');
     return {
       action: 'delete',
       deleted: true,
       relationId: targetId,
-      ...(guard.warning ? { warning: guard.warning } : {}),
     };
   }
 
@@ -339,17 +407,130 @@ async function manageGraphRelation(service, {
     { label, description, weight },
     { expectedUpdatedAt, requireVersion },
   );
-  service.markExternalWrite('graph');
   return {
     action: 'update',
     relation: updatedRelation,
-    ...(guard.warning ? { warning: guard.warning } : {}),
+  };
+}
+
+/**
+ * Normalize an author alias key input identically to libraryDatabaseStore.cjs.
+ * Accepts `orcid:<valid-orcid>` or a human author name / normalized key.
+ * @param {unknown} rawValue
+ * @returns {string}
+ */
+function normalizeAliasKeyParam(rawValue) {
+  const raw = cleanString(rawValue);
+  if (!raw) return '';
+  if (/^orcid:/i.test(raw)) {
+    const normalizedOrcid = safeNormalizeOrcid(raw.slice('orcid:'.length));
+    if (!normalizedOrcid) throw new Error(`Invalid ORCID alias key: ${raw}`);
+    return `orcid:${normalizedOrcid}`;
+  }
+  return normalizeAuthorKey(raw);
+}
+
+/**
+ * Create/update (`upsert`) or remove (`delete`) a persisted author alias merge rule.
+ * Guarded by ADR-0006 dispatcher + optimistic version check
+ * + `service.recordMutation()`.
+ *
+ * @param {any} service
+ * @param {Record<string, any>} [options]
+ */
+function manageAuthorAlias(service, {
+  action = '',
+  aliasKey = '',
+  canonicalKey = '',
+  canonicalName = '',
+  canonicalOrcid = '',
+  expectedUpdatedAt,
+} = {}) {
+  const normalizedAction = cleanString(action).toLowerCase();
+  if (!['upsert', 'delete'].includes(normalizedAction)) {
+    throw new Error(`action must be one of: upsert, delete (got: ${action})`);
+  }
+
+  const guard = service.writeGuard;
+  const requireVersion = isVersionRequiredWrite(guard);
+  const normalizedAliasKey = normalizeAliasKeyParam(aliasKey);
+  if (!normalizedAliasKey) {
+    throw new Error('aliasKey is required');
+  }
+
+  const store = service.getLibraryStore();
+  if (typeof store.listAuthorAliases !== 'function') {
+    throw new Error('Author aliases store is unavailable');
+  }
+
+  const existing = store.listAuthorAliases().find(
+    (/** @type {any} */ row) => row.aliasKey === normalizedAliasKey,
+  ) || null;
+
+  if (normalizedAction === 'delete') {
+    if (!existing) {
+      throw Object.assign(new Error(`Author alias does not exist: ${normalizedAliasKey}`), {
+        code: 'NODE_NOT_FOUND',
+        details: { aliasKey: normalizedAliasKey },
+      });
+    }
+    if (requireVersion || expectedUpdatedAt !== undefined) {
+      assertRecordVersion('paper', normalizedAliasKey, expectedUpdatedAt, existing.updatedAt, requireVersion);
+    }
+    const deleted = store.deleteAuthorAlias(normalizedAliasKey);
+    if (deleted) {
+      service.recordMutation();
+    }
+    return {
+      action: 'delete',
+      deleted: Boolean(deleted),
+      aliasKey: normalizedAliasKey,
+    };
+  }
+
+  const cleanCanonicalName = cleanString(canonicalName);
+  if (!cleanCanonicalName) {
+    throw new Error('canonicalName is required for upsert');
+  }
+  const cleanOrcidInput = cleanString(canonicalOrcid);
+  const normalizedOrcid = cleanOrcidInput ? safeNormalizeOrcid(cleanOrcidInput) : null;
+  if (cleanOrcidInput && !normalizedOrcid) {
+    throw new Error(`Invalid canonicalOrcid: ${cleanOrcidInput}`);
+  }
+  const resolvedCanonicalKey = normalizeAliasKeyParam(
+    canonicalKey || (normalizedOrcid ? `orcid:${normalizedOrcid}` : cleanCanonicalName),
+  );
+  if (!resolvedCanonicalKey) {
+    throw new Error('canonicalKey could not be derived from canonicalName or canonicalOrcid');
+  }
+  if (normalizedAliasKey === resolvedCanonicalKey) {
+    throw new Error('aliasKey and canonicalKey must differ');
+  }
+
+  if (existing && (requireVersion || expectedUpdatedAt !== undefined)) {
+    assertRecordVersion('paper', normalizedAliasKey, expectedUpdatedAt, existing.updatedAt, requireVersion);
+  }
+
+  const saved = store.upsertAuthorAlias({
+    aliasKey: normalizedAliasKey,
+    canonicalKey: resolvedCanonicalKey,
+    canonicalName: cleanCanonicalName,
+    canonicalOrcid: normalizedOrcid,
+  });
+  service.recordMutation();
+
+  return {
+    action: 'upsert',
+    created: !existing,
+    alias: saved,
   };
 }
 
 module.exports = {
   assertGraphNodeExists,
+  filterLiveMcpRelations,
   listGraphRelations,
+  manageAuthorAlias,
   manageGraphRelation,
   normalizeGraphNodeId,
 };

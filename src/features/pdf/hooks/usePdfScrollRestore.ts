@@ -920,10 +920,14 @@ export function usePdfScrollRestore({
   ]);
 
   useEffect(() => {
-    localStorage.setItem(
-      PDF_READING_HEATMAP_BAR_VISIBLE_STORAGE_KEY,
-      String(readingHeatmapBarVisible),
-    );
+    try {
+      window.localStorage.setItem(
+        PDF_READING_HEATMAP_BAR_VISIBLE_STORAGE_KEY,
+        String(readingHeatmapBarVisible),
+      );
+    } catch {
+      // 存储失败仅影响热力条显示状态记忆
+    }
   }, [readingHeatmapBarVisible]);
 
   useEffect(() => {

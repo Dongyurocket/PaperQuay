@@ -1,3 +1,8 @@
+import { toast } from '../../ui/toast';
+import { PageKindSelect } from './PageKindSelect';
+import { NoteExportDialog } from './NoteExportDialog';
+import { UnlinkedMentionsPanel } from './UnlinkedMentionsPanel';
+import { TrashDrawer, VaultConflictDrawer } from './NoteDrawers';
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react';
 import {
   Check,
@@ -42,6 +47,7 @@ import {
   deleteNoteFolder,
   listNoteFolders,
   renameNoteFolder,
+  getNote,
   getNotesVaultSettings,
   syncNotesVaultNow,
   updateNotesVaultSettings,
@@ -83,6 +89,7 @@ import {
   buildVaultRemovalConfirm,
   buildVaultSyncDeferredMessage,
   buildVaultSyncMessage,
+  noteRecallLabel,
   noteErrorCode,
   noteErrorMessage,
 } from './notesText';
@@ -364,7 +371,7 @@ function FolderNoteTreeItem({
   return (
     <article
       draggable
-      aria-grabbed={dragging}
+      data-dragging={dragging ? 'true' : 'false'}
       className={cn('group relative py-0.5 transition-opacity', dragging ? 'opacity-45' : '')}
       style={{ paddingLeft: `${Math.min(depth * 12 + 25, 72)}px` }}
       onDragStart={(event) => onDragStart(event, note)}
@@ -762,6 +769,7 @@ function NotesRightPanel({
             </div>
           )}
         </div>
+        {note && <UnlinkedMentionsPanel key={note.id} note={note} onOpenNote={onOpenNote} />}
       </section>
     </aside>
   );
@@ -781,11 +789,14 @@ export function useVaultAutoSyncSchedule({
   loadNotes,
   refreshFolders,
   lastRunAtRef,
+  onConflict,
 }: {
   loadNotes: () => Promise<void> | void;
   refreshFolders: () => Promise<void> | void;
   lastRunAtRef: { current: number | null };
+  onConflict?: (stats: NotesVaultSyncStats) => void;
 }) {
+  const l = useLocaleText();
   const appSettings = useAppSettingsSnapshot();
   const legacySettings = useMemo(() => (appSettings ? null : loadSettings()), [appSettings]);
   const enabled = appSettings
@@ -818,7 +829,14 @@ export function useVaultAutoSyncSchedule({
           intervalMinutes,
         })) return;
         lastRunAtRef.current = Date.now();
-        await syncNotesVaultNow({ background: true });
+        const stats = await syncNotesVaultNow({ background: true });
+        if (!cancelled && stats?.conflicts) {
+          toast.error(buildVaultSyncMessage(stats, l));
+          onConflict?.(stats);
+        }
+        if (!cancelled && stats?.removalConfirmationRequired) {
+          toast(buildVaultSyncDeferredMessage(stats, stats.pendingRemovals ?? 0, l));
+        }
         pausedForUnauthorizedKey = null;
         if (!cancelled) {
           await loadNotes();
@@ -828,7 +846,7 @@ export function useVaultAutoSyncSchedule({
         if (noteErrorCode(error) === 'NOTE_VAULT_UNAUTHORIZED' && currentVaultKey) {
           pausedForUnauthorizedKey = currentVaultKey;
         }
-        // Automatic synchronization is intentionally silent.
+        if (!cancelled) toast.error(noteErrorMessage(error, l));
       }
     };
 
@@ -840,7 +858,7 @@ export function useVaultAutoSyncSchedule({
       // 只发起取消请求，主进程按 background 标记终止本轮并保留 manifest。
       void cancelNotesVaultAutoSync();
     };
-  }, [enabled, intervalMinutes, lastRunAtRef, loadNotes, refreshFolders]);
+  }, [enabled, intervalMinutes, l, lastRunAtRef, loadNotes, onConflict, refreshFolders]);
 }
 
 /**
@@ -880,6 +898,9 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     tags,
     activeNoteId,
     search,
+    pageKind,
+    setPageKind,
+    channels,
     tag,
     loading,
     saving,
@@ -894,7 +915,30 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     deleteWorkspaceNote,
   } = useNotesStore();
   const [papers, setPapers] = useState<LiteraturePaper[]>([]);
-  const [rightPanelOpen, setRightPanelOpen] = useState(true);
+  const [narrow, setNarrow] = useState(() => window.innerWidth <= 1120);
+  const [rightPanelOpen, setRightPanelOpen] = useState(!narrow);
+  const [flat, setFlat] = useState(false);
+  const [trashGeneration, setTrashGeneration] = useState(0);
+  const [conflicts, setConflicts] = useState<NotesVaultSyncStats | null>(null);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = workspaceRef.current;
+    const resize = () => {
+      const next = (element?.clientWidth || window.innerWidth) <= 1120;
+      if (next !== narrow) {
+        setNarrow(next);
+        setRightPanelOpen(!next);
+      }
+    };
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(resize);
+    if (element) observer?.observe(element);
+    window.addEventListener('resize', resize);
+    resize();
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', resize);
+    };
+  }, [narrow]);
   const [mainView, setMainView] = useState<'editor' | 'graph'>('editor');
   const [contextMenu, setContextMenu] = useState<WorkspaceContextMenu | null>(null);
   const [folders, setFolders] = useState<NoteFolder[]>([]);
@@ -954,6 +998,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const [folderEditDraft, setFolderEditDraft] = useState<FolderEditDraft | null>(null);
   const [pendingHeadingJump, setPendingHeadingJump] = useState<{
+    noteId: string;
     requestId: string;
     index: number;
     level: number;
@@ -980,20 +1025,29 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
   const activeNote = useMemo(() => {
     const matched = notes.find((note) => note.id === activeNoteTargetId) ?? null;
 
-    if (matched) {
-      return matched;
-    }
-
-    return pinnedActiveNote?.id === activeNoteTargetId ? pinnedActiveNote : null;
+    if (pinnedActiveNote && pinnedActiveNote.id === activeNoteTargetId &&
+        (!matched || pinnedActiveNote.updatedAt > matched.updatedAt)) return pinnedActiveNote;
+    return matched;
   }, [activeNoteTargetId, notes, pinnedActiveNote]);
 
   useEffect(() => {
     const matched = notes.find((note) => note.id === activeNoteTargetId) ?? null;
 
     if (matched) {
-      setPinnedActiveNote(matched);
+      setPinnedActiveNote((current) => current?.id === matched.id && current.updatedAt > matched.updatedAt ? current : matched);
     }
   }, [activeNoteTargetId, notes]);
+
+  useEffect(() => {
+    if (!activeNoteTab || activeNote || loading) return;
+    let cancelled = false;
+    void getNote(activeNoteTab.noteId).then((item) => {
+      if (item && !cancelled) setPinnedActiveNote(item);
+    }).catch((error) => {
+      if (!cancelled) toast.error(noteErrorMessage(error, l));
+    });
+    return () => { cancelled = true; };
+  }, [activeNote, activeNoteTab, l, loading]);
 
   /**
    * 笔记被外部删除后必须解除绑定：清掉 pin、活动 id 与标签页，
@@ -1052,6 +1106,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     loadNotes,
     refreshFolders,
     lastRunAtRef: vaultAutoSyncLastRunRef,
+    onConflict: setConflicts,
   });
 
   useEffect(() => {
@@ -1061,17 +1116,22 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     }
   }, [activeFolderId, folders]);
 
-  const openNote = useCallback(
-    (noteId: string) => {
-      const note = notes.find((item) => item.id === noteId);
-
+  const openRequest = useRef(0);
+  const openNote = useCallback(async (noteId: string, heading?: string) => {
+    const token = ++openRequest.current;
+    try {
+      const note = notes.find((item) => item.id === noteId) ?? await getNote(noteId);
+      if (token !== openRequest.current || !note) return;
+      setPendingHeadingJump(heading ? {
+        noteId, text: heading, index: -1, level: 0, requestId: `wiki-${token}`,
+      } : null);
+      setPinnedActiveNote(note);
       setActiveNoteId(noteId);
-      if (note) {
-        openNoteTab(note.id, noteDisplayTitle(note.title, l));
-      }
-    },
-    [l, notes, openNoteTab, setActiveNoteId],
-  );
+      openNoteTab(note.id, noteDisplayTitle(note.title, l));
+    } catch (error) {
+      toast.error(noteErrorMessage(error, l));
+    }
+  }, [l, notes, openNoteTab, setActiveNoteId]);
 
   const handleVaultSync = useCallback(async () => {
     if (vaultSyncing) return;
@@ -1119,6 +1179,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         }
         stats = await syncNotesVaultNow({ confirmRemoval: true });
       }
+      if (stats.conflicts) setConflicts(stats);
       setVaultMessage(buildVaultSyncMessage(stats, l));
       void loadNotes();
       void refreshFolders();
@@ -1311,7 +1372,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     }, 220);
 
     return () => window.clearTimeout(timer);
-  }, [loadNotes, search, tag]);
+  }, [loadNotes, pageKind, search, tag]);
 
   useEffect(() => {
     const handleNoteChanged = (event: Event) => {
@@ -1338,6 +1399,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
       }
 
       if (detail.action === 'deleted') {
+        setTrashGeneration((value) => value + 1);
         handleDeletedNote(detail.noteId);
       }
 
@@ -1371,11 +1433,13 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
       title: '',
       contentText: '',
       tags: tag ? [tag] : [],
+      pageKind,
       folderId,
     }).then((note) => {
+      setPinnedActiveNote(note);
       openNoteTab(note.id, noteDisplayTitle(note.title, l));
     });
-  }, [activeFolderId, createWorkspaceNote, l, openNoteTab, tag]);
+  }, [activeFolderId, createWorkspaceNote, l, openNoteTab, pageKind, tag]);
 
   const handleCreateNoteInCurrentFolder = useCallback(() => {
     handleCreateNote(activeFolderId);
@@ -1524,10 +1588,10 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     const confirmed = await confirmAction({
       title: l(`删除笔记「${title}」`, `Delete note "${title}"`),
       description: l(
-        '删除后该笔记将无法恢复，确定继续？',
-        'This note will be permanently deleted. Continue?',
+        '笔记将移至回收站，可在 30 天内恢复。',
+        'The note will move to Trash. You can restore it within 30 days.',
       ),
-      confirmLabel: l('删除笔记', 'Delete note'),
+      confirmLabel: l('移至回收站', 'Move to Trash'),
       danger: true,
     });
     if (!confirmed) return;
@@ -1536,17 +1600,19 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
   const handleSelectOutlineHeading = useCallback((heading: { index: number; level: number; text: string }) => {
     setMainView('editor');
+    if (!activeNote) return;
     setPendingHeadingJump({
+      noteId: activeNote.id,
       requestId: `outline-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
       ...heading,
     });
-  }, []);
+  }, [activeNote]);
 
   const folderPathById = useMemo(
     () => new Map(folders.map((folder) => [folder.id, getFolderPath(folder, folders)])),
     [folders],
   );
-  const filterActive = Boolean(search.trim() || tag);
+  const filterActive = Boolean(search.trim() || tag || pageKind);
 
   const contextMenuEntries = useMemo<NotesContextMenuEntry[]>(() => {
     if (!contextMenu) return [];
@@ -1680,10 +1746,11 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
       {
         id: 'clear-filter',
         label: l('清除筛选', 'Clear filters'),
-        disabled: !search && !tag && !activeFolderId,
+        disabled: !search && !tag && !pageKind && !activeFolderId,
         icon: <Search className="h-4 w-4" strokeWidth={1.8} />,
         onSelect: () => {
           setSearch('');
+          setPageKind(null);
           setTag(null);
           setActiveFolderId(null);
         },
@@ -1699,6 +1766,8 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     handleCreateNote,
     handleCreateNoteInCurrentFolder,
     openNote,
+    pageKind,
+    setPageKind,
     search,
     setSearch,
     setTag,
@@ -1710,9 +1779,11 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
   return (
     <div
-      className="pq-notes-workspace pq-workspace-surface grid h-full min-h-0 overflow-hidden text-[var(--pq-text)]"
+      ref={workspaceRef}
+      data-narrow={narrow}
+      className="relative pq-notes-workspace pq-workspace-surface grid h-full min-h-0 overflow-hidden text-[var(--pq-text)]"
       style={{
-        gridTemplateColumns: rightPanelOpen
+        gridTemplateColumns: narrow ? '236px minmax(0, 1fr)' : rightPanelOpen
           ? '300px minmax(420px, 1fr) 320px'
           : '300px minmax(420px, 1fr)',
       }}
@@ -1789,6 +1860,20 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
             ) : null}
           </label>
 
+          <div className="mt-2 flex items-center gap-2">
+            <PageKindSelect filter value={pageKind} change={setPageKind} />
+            <button type="button" aria-pressed={flat} className="pq-button text-xs" onClick={() => setFlat(!flat)}>
+              {flat ? l('目录', 'Folders') : l('平铺', 'Flat list')}
+            </button>
+          </div>
+          {tags.length > 0 && <div className="mt-2 flex max-h-20 flex-wrap gap-1 overflow-auto">
+            {tags.map((item) => (
+              <button key={item.tag} type="button" className="pq-chip max-w-full truncate text-xs"
+                aria-pressed={tag === item.tag} onClick={() => setTag(tag === item.tag ? null : item.tag)}>
+                #{item.tag} · {item.count}
+              </button>
+            ))}
+          </div>}
           {tag ? (
             <div className="mt-2 flex items-center gap-1.5" data-testid="active-tag-filter">
               <button
@@ -1832,22 +1917,23 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
               <div className="h-7 animate-pulse rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)]" />
               <div className="h-7 animate-pulse rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)]" />
             </div>
-          ) : filterActive ? (
+          ) : filterActive || flat ? (
             <div className="space-y-2" data-testid="filtered-notes-list">
               <div className="flex items-center justify-between gap-2 px-2">
                 <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-[var(--pq-text-faint)]">
-                  {l(`匹配结果 (${notes.length})`, `Matches (${notes.length})`)}
+                  {filterActive ? l(`匹配结果 (${notes.length})`, `Matches (${notes.length})`) : l('全部笔记', 'All notes')}
                 </span>
-                <button
+                {filterActive && <button
                   type="button"
                   onClick={() => {
                     setSearch('');
+                    setPageKind(null);
                     setTag(null);
                   }}
                   className="text-[11px] text-[var(--pq-accent)] transition hover:underline"
                 >
                   {l('清除筛选', 'Clear filters')}
-                </button>
+                </button>}
               </div>
               {notes.length > 0 ? (
                 <div className="space-y-0.5">
@@ -1859,7 +1945,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
                       <article
                         key={note.id}
                         draggable
-                        aria-grabbed={dragging}
+                        data-dragging={dragging ? 'true' : 'false'}
                         className={cn('group relative py-0.5 transition-opacity', dragging ? 'opacity-45' : '')}
                         onDragStart={(event) => handleNoteDragStart(event, note)}
                         onDragEnd={handleNoteDragEnd}
@@ -1881,6 +1967,11 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
                             <span className="truncate font-medium">
                               {noteDisplayTitle(note.title, l)}
                             </span>
+                            {search.trim() && channels?.[note.id] && (
+                              <span className="pq-chip shrink-0 text-[11px]">
+                                {noteRecallLabel(channels[note.id], l)}
+                              </span>
+                            )}
                           </span>
                           {folderLabel ? (
                             <span className="truncate pl-5 text-[11px] text-[var(--pq-text-faint)]">
@@ -2066,7 +2157,15 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
             </div>
           )}
         </div>
+        <TrashDrawer generation={trashGeneration} restored={(item) => {
+          setPinnedActiveNote(item);
+          setActiveNoteId(item.id);
+          openNoteTab(item.id, noteDisplayTitle(item.title, l));
+          setMainView('editor');
+        }} />
       </aside>
+      {conflicts && <VaultConflictDrawer stats={conflicts} close={() => setConflicts(null)}
+        retry={() => { setConflicts(null); void handleVaultSync(); }} />}
 
       <div className="relative flex h-full min-w-0 flex-col overflow-hidden bg-[var(--pq-bg-primary)] p-3">
         {/* 入口放进文档流而非浮层：原先 absolute 定位会直接盖住笔记标题首行。 */}
@@ -2081,6 +2180,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
             <Network className="h-3.5 w-3.5" strokeWidth={1.8} />
             {mainView === 'editor' ? l('图谱', 'Graph') : l('编辑', 'Edit')}
           </button>
+          <NoteExportDialog paths={folderPathById} note={activeNote} folders={folders} folderId={activeFolderId} />
         </div>
         {mainView === 'graph' ? (
           <div className="min-h-0 flex-1">
@@ -2114,6 +2214,12 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
               workspaceActive={workspaceActive}
               saving={saving}
               notes={notes}
+              filtered={Boolean(search.trim() || tag || pageKind)}
+              onExternalUpdateApply={(item) => {
+                setPinnedActiveNote(item);
+                updateNoteTabTitle(item.id, noteDisplayTitle(item.title, l));
+                void loadNotes();
+              }}
               tags={tags}
               papers={papers}
               onUpdate={async (noteId, patch, options) => {
@@ -2121,12 +2227,13 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
                   ...options,
                   sourceId: options?.sourceId ?? NOTES_WORKSPACE_EDITOR_SOURCE_ID,
                 });
+                setPinnedActiveNote((current) => current?.id === updated.id ? updated : current);
                 updateNoteTabTitle(updated.id, noteDisplayTitle(updated.title, l));
                 setNoteTabExternalUpdate(updated.id, false);
                 return updated;
               }}
               editorSourceId={NOTES_WORKSPACE_EDITOR_SOURCE_ID}
-              pendingHeadingJump={pendingHeadingJump}
+              pendingHeadingJump={pendingHeadingJump?.noteId === activeNote.id ? pendingHeadingJump : null}
               onExternalUpdateChange={setNoteTabExternalUpdate}
               onOpenNote={openNote}
               onTagClick={setTag}

@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { emitJumpToNoteAnchor } from '../../../app/appEvents';
 import {
+  cancelSystemScreenshot,
   captureSystemScreenshot,
   selectChatAttachmentPaths,
 } from '../../../services/desktop';
@@ -44,11 +45,19 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
   const { activateBlock } = documentApi;
 
   const [ragContextCitation, setRagContextCitation] = useState<DocumentChatCitation | null>(null);
+  const capturingLocallyRef = useRef(false);
 
   useEffect(() => {
     void currentDocument.workspaceId;
     setRagContextCitation(null);
   }, [currentDocument.workspaceId]);
+
+  useEffect(() => () => {
+    if (capturingLocallyRef.current) {
+      capturingLocallyRef.current = false;
+      void cancelSystemScreenshot();
+    }
+  }, []);
 
   const handleRemoveAttachment = useCallback(
     (attachmentId: string) => {
@@ -359,12 +368,28 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     ],
   );
 
+  const handleCancelSystemScreenshotNative = useCallback(async (): Promise<boolean> => {
+    capturingLocallyRef.current = false;
+    try {
+      const cancelled = await cancelSystemScreenshot();
+      setCapturingScreenshot(false);
+      if (cancelled) {
+        setStatusMessage(lRef.current('已取消系统截图', 'System screenshot cancelled'));
+      }
+      return cancelled;
+    } catch {
+      setCapturingScreenshot(false);
+      return false;
+    }
+  }, [lRef, setCapturingScreenshot, setStatusMessage]);
+
   const handleCaptureSystemScreenshotNative = useCallback(async () => {
     if (capturingScreenshot) {
       return;
     }
 
     try {
+      capturingLocallyRef.current = true;
       setCapturingScreenshot(true);
       setQaError('');
       setStatusMessage(lRef.current('正在启动系统截图...', 'Starting system screenshot...'));
@@ -399,6 +424,7 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         nextError instanceof Error ? nextError.message : lRef.current('系统截图失败', 'System screenshot failed'),
       );
     } finally {
+      capturingLocallyRef.current = false;
       setCapturingScreenshot(false);
     }
   }, [capturingScreenshot, lRef, localeRef, setCapturingScreenshot, setQaAttachments, setQaError, setStatusMessage]);
@@ -406,6 +432,7 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
   return {
     handleAddQaAttachments,
     handleAskAiAboutBlock,
+    handleCancelSystemScreenshotNative,
     handleCaptureSystemScreenshotNative,
     handleLocateRagContextSlice,
     handleOpenCitationInNewTab,

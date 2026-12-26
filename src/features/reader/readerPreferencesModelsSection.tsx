@@ -38,6 +38,8 @@ import type {
 } from './readerPreferencesTypes';
 
 function PresetNumberField({
+  id,
+  ariaLabel,
   value,
   resetKey,
   min,
@@ -49,6 +51,8 @@ function PresetNumberField({
   normalize,
   onCommit,
 }: {
+  id?: string;
+  ariaLabel?: string;
   value: number | undefined;
   resetKey: string;
   min?: number;
@@ -96,6 +100,8 @@ function PresetNumberField({
   return (
     <>
       <SettingsInput
+        id={id}
+        aria-label={ariaLabel}
         type="number"
         min={min}
         max={max}
@@ -419,9 +425,12 @@ export function ReaderPreferencesModelsSection({
                       />
                     </label>
                     <div className="space-y-1.5">
-                      <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                      <label
+                        htmlFor={`pq-model-preset-model-${preset.id}`}
+                        className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                      >
                         {l('模型名称', 'Model Name')}
-                      </div>
+                      </label>
                       {loadedModels.length > 0 ? (
                         <SettingsSelect
                           aria-label={l('选择已读取的模型', 'Select a loaded model')}
@@ -445,6 +454,7 @@ export function ReaderPreferencesModelsSection({
                         </SettingsSelect>
                       ) : null}
                       <SettingsInput
+                        id={`pq-model-preset-model-${preset.id}`}
                         value={preset.model}
                         onChange={(event) =>
                           onQaModelPresetChange(preset.id, { model: event.target.value })
@@ -512,10 +522,14 @@ export function ReaderPreferencesModelsSection({
                     </div>
                     <div className="grid gap-3 md:grid-cols-3">
                       <div className="space-y-1.5">
-                        <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                        <label
+                          htmlFor={`pq-model-preset-context-${preset.id}`}
+                          className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                        >
                           {l('上下文窗口', 'Context Window')}
-                        </div>
+                        </label>
                         <PresetNumberField
+                          id={`pq-model-preset-context-${preset.id}`}
                           value={preset.contextWindow}
                           resetKey={`${preset.id}:contextWindow`}
                           min={4096}
@@ -529,10 +543,15 @@ export function ReaderPreferencesModelsSection({
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                        <div
+                          id={`pq-model-preset-tools-label-${preset.id}`}
+                          className="text-xs font-medium text-[var(--pq-text-muted)]"
+                        >
                           {l('工具调用能力', 'Tool Calling')}
                         </div>
                         <SettingsSelect
+                          id={`pq-model-preset-tools-${preset.id}`}
+                          aria-labelledby={`pq-model-preset-tools-label-${preset.id}`}
                           value={preset.supportsTools ?? 'auto'}
                           onChange={(event) =>
                             onQaModelPresetChange(preset.id, {
@@ -546,10 +565,14 @@ export function ReaderPreferencesModelsSection({
                         </SettingsSelect>
                       </div>
                       <div className="space-y-1.5">
-                        <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                        <label
+                          htmlFor={`pq-model-preset-max-output-${preset.id}`}
+                          className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                        >
                           {l('最大输出', 'Max Output Tokens')}
-                        </div>
+                        </label>
                         <PresetNumberField
+                          id={`pq-model-preset-max-output-${preset.id}`}
                           value={preset.maxOutputTokens}
                           resetKey={`${preset.id}:maxOutputTokens`}
                           min={256}
@@ -561,21 +584,6 @@ export function ReaderPreferencesModelsSection({
                           normalize={(next) => createQaPreset({ maxOutputTokens: next }).maxOutputTokens}
                           onCommit={(next) => onQaModelPresetChange(preset.id, { maxOutputTokens: next })}
                         />
-                      </div>
-                      <div className="space-y-1.5">
-                        <div className="text-xs font-medium text-[var(--pq-text-muted)]">
-                          {l('工具调用能力', 'Tool Calling')}
-                        </div>
-                        <SettingsSelect
-                          value={preset.supportsTools ?? 'auto'}
-                          onChange={(event) => onQaModelPresetChange(preset.id, {
-                            supportsTools: event.target.value as QaModelPreset['supportsTools'],
-                          })}
-                        >
-                          <option value="auto">{l('自动', 'Auto')}</option>
-                          <option value="on">{l('开启', 'On')}</option>
-                          <option value="off">{l('关闭', 'Off')}</option>
-                        </SettingsSelect>
                       </div>
                       <div className="space-y-1.5">
                         <div className="text-xs font-medium text-[var(--pq-text-muted)]">
@@ -728,10 +736,14 @@ export function ReaderPreferencesModelsSection({
               {expanded && selectedPreset ? (
                 <div className="mt-3 grid gap-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3.5 md:grid-cols-2">
                   <div className="space-y-1.5">
-                    <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                    <label
+                      htmlFor={`pq-model-role-temp-${binding.key}`}
+                      className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                    >
                       {l('温度', 'Temperature')}
-                    </div>
+                    </label>
                     <PresetNumberField
+                      id={`pq-model-role-temp-${binding.key}`}
                       value={runtimeConfig.temperature}
                       resetKey={`${binding.key}:temperature`}
                       min={0}
@@ -750,10 +762,14 @@ export function ReaderPreferencesModelsSection({
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <div className="text-xs font-medium text-[var(--pq-text-muted)]">
+                    <label
+                      htmlFor={`pq-model-role-reasoning-${binding.key}`}
+                      className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                    >
                       {l('思考强度（Reasoning Effort）', 'Reasoning Effort')}
-                    </div>
+                    </label>
                     <SettingsSelect
+                      id={`pq-model-role-reasoning-${binding.key}`}
                       value={runtimeConfig.reasoningEffort ?? 'auto'}
                       onChange={(event) =>
                         handleModelRuntimeConfigChange(binding.runtimeRole, {

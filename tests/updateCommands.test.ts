@@ -26,7 +26,7 @@ const {
     app_update_get_status: () => any;
     app_update_check: () => Promise<any>;
     app_update_download: () => Promise<any>;
-    app_update_install: () => any;
+    app_update_install: () => Promise<any>;
     app_update_open_release_page: () => Promise<any>;
   };
   getAutoUpdateSupport: (app: { isPackaged: boolean }, platform?: string) => {
@@ -247,7 +247,7 @@ test('createUpdateCommands tracks download progress, update-downloaded, and app_
   commandsRef = commands;
 
   await commands.app_update_check();
-  assert.throws(
+  await assert.rejects(
     () => commands.app_update_install(),
     /No downloaded PaperQuay update is ready to install/,
   );
@@ -273,7 +273,7 @@ test('createUpdateCommands tracks download progress, update-downloaded, and app_
     bytesPerSecond: 0,
   });
 
-  const installStatus = commands.app_update_install();
+  const installStatus = await commands.app_update_install();
   assert.equal(installStatus.installing, true);
   assert.deepEqual(autoUpdater.quitAndInstallCalls, [[false, true]]);
 });

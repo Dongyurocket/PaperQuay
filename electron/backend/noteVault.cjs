@@ -48,8 +48,58 @@ function sanitizePathSegment(value) {
   return sanitizeFileName(value, 'folder');
 }
 
-// ---- 极简 frontmatter 编解码：只负责我们自己生成的字段 ----
-// 值为单行；数组/对象用 JSON flow 形式（[...] / {...}），字符串原样。
+function normalizeLineEndings(value) {
+  return String(value ?? '').replace(/\r\n?/g, '\n');
+}
+
+function escapeRegExp(value) {
+  return String(value ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeTagKey(tags) {
+  if (!Array.isArray(tags)) return '';
+  return [...new Set(
+    tags
+      .map((tag) => cleanString(String(tag)).replace(/^#/, '').toLowerCase())
+      .filter(Boolean),
+  )].sort().join('\u0000');
+}
+
+function parseYamlScalar(rawValue) {
+  const value = String(rawValue ?? '').trim();
+  if (value === 'null' || value === '~' || value === '') return null;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if (value.length >= 2 && value.startsWith("'") && value.endsWith("'")) {
+    return value.slice(1, -1).replace(/''/g, "'");
+  }
+  if (/^[[{"]/.test(value) || /^-?\d+(\.\d+)?$/.test(value)) {
+    try {
+      return JSON.parse(value);
+    } catch {
+      if (value.startsWith('[') && value.endsWith(']')) {
+        const inner = value.slice(1, -1).trim();
+        if (!inner) return [];
+        return inner
+          .split(',')
+          .map((item) => parseYamlScalar(item))
+          .filter((item) => item !== null && item !== '');
+      }
+      return value;
+    }
+  }
+  return value;
+}
+
+function shouldQuoteYamlString(text) {
+  if (text === '') return true;
+  if (/^\s|\s$/.test(text)) return true;
+  if (/^(?:null|~|true|false|-?\d+(?:\.\d+)?)$/i.test(text)) return true;
+  if (/^['\-?>|@&*!%]/.test(text)) return true;
+  return /[[\]:#{}"\n\r]/.test(text);
+}
+
+// ---- 极简 frontmatter 编解码：兼容 Obsidian Properties 多行 YAML 列表与单引号 ----
 function encodeFrontmatter(fields) {
   const lines = ['---'];
   for (const [key, value] of Object.entries(fields)) {
@@ -58,11 +108,11 @@ function encodeFrontmatter(fields) {
       lines.push(`${key}: null`);
     } else if (Array.isArray(value) || typeof value === 'object') {
       lines.push(`${key}: ${JSON.stringify(value)}`);
-    } else if (typeof value === 'number') {
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
       lines.push(`${key}: ${value}`);
     } else {
       const text = String(value);
-      lines.push(`${key}: ${/[[\]:#{}"\n]/.test(text) ? JSON.stringify(text) : text}`);
+      lines.push(`${key}: ${shouldQuoteYamlString(text) ? JSON.stringify(text) : text}`);
     }
   }
   lines.push('---');
@@ -70,29 +120,49 @@ function encodeFrontmatter(fields) {
 }
 
 function decodeFrontmatter(text) {
-  if (!text.startsWith('---\n') && !text.startsWith('---\r\n')) return { fields: {}, body: text };
-  const end = text.indexOf('\n---', 3);
-  if (end < 0) return { fields: {}, body: text };
+  const normalized = normalizeLineEndings(text);
+  if (!normalized.startsWith('---\n')) return { fields: {}, body: normalized };
+  const end = normalized.indexOf('\n---', 3);
+  if (end < 0) return { fields: {}, body: normalized };
+  const afterClose = normalized.slice(end + 4);
+  if (afterClose !== '' && !afterClose.startsWith('\n')) {
+    return { fields: {}, body: normalized };
+  }
 
-  const raw = text.slice(3, end).replace(/\r/g, '');
-  const body = text.slice(text.indexOf('\n', end + 1) + 1);
+  const raw = normalized.slice(4, end);
+  const body = afterClose.startsWith('\n') ? afterClose.slice(1) : '';
   const fields = {};
-  for (const line of raw.split('\n')) {
+  const lines = raw.split('\n');
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const match = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
     if (!match) continue;
     const [, key, rawValue] = match;
     const value = rawValue.trim();
-    if (value === 'null' || value === '') {
-      fields[key] = null;
-    } else if (/^[[{"]/.test(value) || /^-?\d+(\.\d+)?$/.test(value)) {
-      try {
-        fields[key] = JSON.parse(value);
-      } catch {
-        fields[key] = value;
+    if (value === '') {
+      const items = [];
+      let cursor = i + 1;
+      while (cursor < lines.length) {
+        const nextLine = lines[cursor];
+        if (!nextLine.trim()) {
+          cursor += 1;
+          continue;
+        }
+        const listMatch = nextLine.match(/^\s*-\s+(.*)$/);
+        if (!listMatch) break;
+        const parsedItem = parseYamlScalar(listMatch[1]);
+        if (parsedItem !== null && parsedItem !== '') items.push(parsedItem);
+        cursor += 1;
       }
-    } else {
-      fields[key] = value;
+      if (items.length > 0) {
+        fields[key] = items;
+        i = cursor - 1;
+      } else {
+        fields[key] = null;
+      }
+      continue;
     }
+    fields[key] = parseYamlScalar(value);
   }
   return { fields, body };
 }
@@ -190,7 +260,7 @@ function* saveManifestFlow(vaultDir, manifest) {
 }
 
 function contentHash(value) {
-  return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
+  return crypto.createHash('sha256').update(normalizeLineEndings(value), 'utf8').digest('hex');
 }
 
 function safeRealpathSync(filePath) {
@@ -634,7 +704,10 @@ function serializeInline(node, ctx) {
     const noteId = cleanString(node.attrs?.noteId);
     const currentTitle = noteId ? ctx.notesById?.get(noteId)?.title : '';
     const label = cleanString(currentTitle) || cleanString(node.attrs?.label) || cleanString(node.attrs?.title) || cleanString(node.attrs?.id) || '';
-    return label ? `[[${label}]]` : '';
+    const heading = cleanString(node.attrs?.heading);
+    const alias = cleanString(node.attrs?.alias);
+    const destination = heading ? `${label}#${heading}` : label;
+    return label ? `[[${destination}${alias ? `|${alias}` : ''}]]` : '';
   }
   if (node.type === 'hashTag') {
     const tag = cleanString(node.attrs?.tag) || cleanString(node.attrs?.label) || '';
@@ -693,13 +766,36 @@ function serializeBlock(node, ctx, indent = '') {
         .filter(Boolean)
         .join('\n');
     }
+    case 'taskList': {
+      const indentPrefix = new RegExp(`^${escapeRegExp(indent)}  `);
+      return (node.content ?? [])
+        .map((item) => {
+          const checked = item?.attrs?.checked === true;
+          const marker = checked ? '- [x] ' : '- [ ] ';
+          const inner = serializeBlocks(item?.content, ctx, `${indent}  `);
+          const lines = inner.split('\n');
+          const first = lines[0]?.replace(indentPrefix, '') ?? '';
+          const rest = lines.slice(1).filter((line) => line !== '');
+          return [`${indent}${marker}${first}`, ...rest].join('\n');
+        })
+        .filter(Boolean)
+        .join('\n');
+    }
     case 'noteAnchorBlock': {
-      // 锚点块：保留 anchorId 于 URI，label 可见；导入侧不解析，锚点数据以 frontmatter 为准。
+      // 锚点块：保留 anchorId 于 URI，并在下方附只读原文摘录供 Obsidian 阅读；
+      // 回导时始终以 frontmatter anchors[] 为权威（ADR-0002），不改写原文快照。
       const anchorId = cleanString(node.attrs?.anchorId);
-      const label = cleanString(node.attrs?.label) || cleanString(node.attrs?.sourceTitle) || '锚点';
+      const canonicalAnchor = anchorId ? ctx.anchorsById?.get(anchorId) : null;
+      const label = cleanString(node.attrs?.label) || cleanString(canonicalAnchor?.label) || cleanString(node.attrs?.sourceTitle) || '锚点';
       const inner = serializeBlocks(node.content, ctx, '');
+      const excerpt = cleanString(canonicalAnchor?.excerpt) || cleanString(node.attrs?.excerpt);
       const head = anchorId ? `> 📎 [${label}](paperquay://anchor/${anchorId})` : `> 📎 ${label}`;
-      return inner ? `${head}\n${inner.split('\n').map((line) => `> ${line}`).join('\n')}` : head;
+      const bodyText = inner || excerpt;
+      if (!bodyText) return head;
+      const quotedLines = normalizeLineEndings(bodyText)
+        .split('\n')
+        .map((line) => (line ? `> ${line}` : '>'));
+      return `${head}\n${quotedLines.join('\n')}`;
     }
     case 'table': {
       const tableRows = (node.content ?? []).filter((row) => row && row.type === 'tableRow');
@@ -973,7 +1069,12 @@ function serializeNoteMarkdown(note, papersById, notesById = new Map()) {
   if (!json || typeof json !== 'object' || !Array.isArray(json.content)) {
     return noteBody(note);
   }
-  const ctx = { refNumberByPaperId: new Map(), refs: [], notesById };
+  const anchorsById = new Map();
+  for (const anchor of Array.isArray(note.anchors) ? note.anchors : []) {
+    const anchorId = cleanString(anchor?.id);
+    if (anchorId) anchorsById.set(anchorId, anchor);
+  }
+  const ctx = { refNumberByPaperId: new Map(), refs: [], notesById, anchorsById };
   const body = serializeBlocks(json.content, ctx);
   // ctx.refs 为空时保留用户手写的参考文献列表，不做任何剔除。
   if (ctx.refs.length === 0) return body;
@@ -991,6 +1092,7 @@ function serializeNoteMarkdown(note, papersById, notesById = new Map()) {
 function buildNoteFileContent(note, folderPath, papersById, notesById = new Map()) {
   const frontmatter = encodeFrontmatter({
     id: note.id,
+    title: note.title ?? '',
     type: note.type,
     pageKind: note.pageKind ?? null,
     paperId: note.paperId,
@@ -1166,7 +1268,10 @@ function createNoteVault(context) {
         const titleFromFile = cleanString(
           path.basename(rel, path.extname(rel)).replace(/--[A-Za-z0-9_-]{4,}$/, ''),
         );
-        const contentText = body.replace(/^\n+/, '').replace(/\s+$/u, '');
+        const hasFrontmatterTitle = Object.prototype.hasOwnProperty.call(fields, 'title')
+          && typeof fields.title === 'string';
+        const importedTitle = hasFrontmatterTitle ? cleanString(fields.title) : titleFromFile;
+        const contentText = normalizeLineEndings(body).replace(/^\n+/, '').replace(/\s+$/u, '');
         const dirSegments = path.posix
           .dirname(rel)
           .split('/')
@@ -1174,6 +1279,7 @@ function createNoteVault(context) {
         const tags = Array.isArray(fields.tags)
           ? fields.tags.map((tag) => cleanString(String(tag)).replace(/^#/, '')).filter(Boolean)
           : [];
+        const hasFrontmatterPageKind = Object.prototype.hasOwnProperty.call(fields, 'pageKind');
         const safePageKind = sanitizeVaultPageKind(fields.pageKind);
 
         if (noteId) {
@@ -1183,15 +1289,29 @@ function createNoteVault(context) {
             stats.skipped += 1;
             continue;
           }
-          const contentChanged =
-            serializeNoteMarkdown(existing, papersById, notesById) !== contentText ||
-            cleanString(existing.title) !== titleFromFile;
+          const existingFolderPath = buildFolderPath(existing.folderId, foldersByIdStage1);
+          const fileFolderPath = dirSegments.map((seg) => sanitizePathSegment(seg)).join('/');
+          const bodyChanged = serializeNoteMarkdown(existing, papersById, notesById) !== contentText;
+          const titleChanged = cleanString(existing.title) !== importedTitle;
+          const folderChanged = fileFolderPath.toLowerCase() !== existingFolderPath.toLowerCase();
+          const tagsChanged = Array.isArray(fields.tags)
+            && normalizeTagKey(tags) !== normalizeTagKey(existing.tags);
+          const incomingPageKind = fields.pageKind === null || fields.pageKind === ''
+            ? null
+            : safePageKind;
+          const pageKindChanged = hasFrontmatterPageKind
+            && (fields.pageKind === null || fields.pageKind === '' || safePageKind !== null)
+            && incomingPageKind !== (existing.pageKind ?? null);
+          const contentChanged = bodyChanged || titleChanged || folderChanged || tagsChanged || pageKindChanged;
+
           const meta = manifest.metadata[noteId] || {};
           const hasBaseline = Boolean(cleanString(meta.contentHash) && Number(meta.exportedUpdatedAt) > 0);
           const fileHash = contentHash(raw);
           const fileChangedSinceExport = hasBaseline
             ? meta.contentHash !== fileHash
             : contentChanged;
+          const pathMoved = Boolean(manifest.files[noteId] && manifest.files[noteId] !== rel);
+          const vaultModified = fileChangedSinceExport || pathMoved;
           const fieldUpdatedAt = Number(fields.updatedAt) || 0;
           const fileUpdatedAt = Math.max(fieldUpdatedAt, Number(stat.mtimeMs) || 0);
           const exportedUpdatedAt = Number(meta.exportedUpdatedAt) || 0;
@@ -1204,16 +1324,27 @@ function createNoteVault(context) {
             && Number(existing.updatedAt) <= fieldUpdatedAt
             && Number(stat.mtimeMs) >= Number(existing.updatedAt);
 
+          // 若存在基线且文件哈希未变、路径也未移动，则绝不因 mtimeMs 漂移触发回导覆盖。
+          if (hasBaseline && !vaultModified) {
+            stats.skipped += 1;
+            continue;
+          }
+
           const shouldWriteConflict = contentChanged && (
-            (hasBaseline && fileChangedSinceExport && dbChangedSinceExport)
+            (hasBaseline && vaultModified && dbChangedSinceExport)
             || (!hasBaseline && !fileIsClearlyNewer && !legacyV1FileOnlyEdit)
           );
           const shouldImport = contentChanged && !shouldWriteConflict && (
-            (hasBaseline && (fileChangedSinceExport || fileIsClearlyNewer))
+            (hasBaseline && vaultModified)
             || (!hasBaseline && (fileIsClearlyNewer || legacyV1FileOnlyEdit))
           );
 
           if (shouldWriteConflict) {
+            try {
+              noteStore.saveRevision?.({ noteId, reason: 'vault_conflict' });
+            } catch {
+              // 冲突副本优先，历史快照失败不阻断同步。
+            }
             yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId);
             stats.conflicts += 1;
             stats.skipped += 1;
@@ -1237,6 +1368,9 @@ function createNoteVault(context) {
               const nextAnchorIds = extractNoteAnchorIds(nextContentJson);
               const missingAnchorIds = existingBodyAnchorIds.filter((anchorId) => !nextAnchorIds.has(anchorId));
               if (missingAnchorIds.length > 0) {
+                try {
+                  noteStore.saveRevision?.({ noteId, reason: 'vault_conflict' });
+                } catch {}
                 yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
                   conflictReason: 'NOTE_ANCHOR_MISSING',
                   missingAnchorIds,
@@ -1253,19 +1387,25 @@ function createNoteVault(context) {
               saved = noteStore.updateNote({
                 id: noteId,
                 expectedUpdatedAt: existing.updatedAt,
+                revisionReason: 'vault_overwrite',
                 patch: {
-                  title: titleFromFile || existing.title,
+                  title: hasFrontmatterTitle ? importedTitle : (titleFromFile || existing.title),
                   content: contentText,
                   contentText,
                   contentJson: nextContentJson,
                   contentHtml: null,
                   tags: Array.isArray(fields.tags) ? tags : existing.tags,
-                  pageKind: safePageKind ?? existing.pageKind ?? null,
+                  pageKind: hasFrontmatterPageKind
+                    ? (fields.pageKind === null || fields.pageKind === '' ? null : (safePageKind ?? existing.pageKind ?? null))
+                    : (existing.pageKind ?? null),
                   folderId,
                 },
               });
             } catch (updateError) {
               if (updateError?.code === 'NOTE_CONFLICT') {
+                try {
+                  noteStore.saveRevision?.({ noteId, reason: 'vault_conflict' });
+                } catch {}
                 yield* writeConflictCopyFlow(vaultDir, canonicalVaultRoot, rel, fields, body, noteId, {
                   conflictReason: 'NOTE_CONFLICT',
                 });
@@ -1292,7 +1432,7 @@ function createNoteVault(context) {
               paperId: 'global-notes',
               type: 'standalone',
               pageKind: safePageKind,
-              title: titleFromFile,
+              title: importedTitle,
               content: contentText,
               contentText,
               contentJson: parseMarkdownToTiptap(contentText, {
@@ -1390,36 +1530,54 @@ function createNoteVault(context) {
         continue;
       }
 
-      if (existingContent !== content) {
+      const normalizedContent = normalizeLineEndings(content);
+      const normalizedExisting = existingContent === null ? null : normalizeLineEndings(existingContent);
+      if (normalizedExisting !== normalizedContent) {
         // 同名冲突判定：文件已存在、且不属于本笔记（manifest 未登记、内容里也没有本笔记的
-        // frontmatter id）时才追加短 id 后缀；刚导入的、还没来得及写 frontmatter 的文件
-        // 是本笔记自己的文件，直接原地写入。
+        // frontmatter id）时才追加短 id 后缀；兼容 CRLF 行尾避免每次同步反复改写。
+        const ownIdPattern = new RegExp(`^id:\\s*${escapeRegExp(note.id)}\\s*$`, 'm');
         const isOwnFile =
           manifest.files[note.id] === rel ||
-          (existingContent !== null && existingContent.includes(`id: ${note.id}\n`));
-        if (existingContent !== null && !isOwnFile) {
+          (normalizedExisting !== null && ownIdPattern.test(normalizedExisting));
+        let needsWrite = true;
+        if (normalizedExisting !== null && !isOwnFile) {
           rel = `${expectedPrefix}${baseName}--${note.id.slice(-6)}.md`;
           targetAbs = resolveVaultChildPath(vaultDir, rel, { canonicalVaultRoot, verifyRealpath: false });
           if (!targetAbs) continue;
-        }
-        try {
-          yield { type: 'mkdir', dir: path.dirname(targetAbs), vaultRoot: canonicalVaultRoot };
-          yield { type: 'writeFile', abs: targetAbs, data: content, vaultRoot: canonicalVaultRoot };
-        } catch (error) {
-          if (error?.code === 'EPERM') {
-            stats.skipped += 1;
-            continue;
+          let suffixedExisting = null;
+          try {
+            suffixedExisting = yield { type: 'readFile', abs: targetAbs, encoding: 'utf8' };
+          } catch (error) {
+            if (error?.code === 'EPERM') {
+              stats.skipped += 1;
+              continue;
+            }
+            suffixedExisting = null;
           }
-          throw error;
+          if (suffixedExisting !== null && normalizeLineEndings(suffixedExisting) === normalizedContent) {
+            needsWrite = false;
+          }
         }
-        // mtime 对齐 updatedAt，让阶段 1 的新旧比较在下次同步时稳定。
-        const mtime = new Date(Number(note.updatedAt) || Date.now());
-        try {
-          yield { type: 'utimes', abs: targetAbs, mtime };
-        } catch {
-          // utimes 失败不影响正确性，只是下次同步可能多一次导入判断。
+        if (needsWrite) {
+          try {
+            yield { type: 'mkdir', dir: path.dirname(targetAbs), vaultRoot: canonicalVaultRoot };
+            yield { type: 'writeFile', abs: targetAbs, data: content, vaultRoot: canonicalVaultRoot };
+          } catch (error) {
+            if (error?.code === 'EPERM') {
+              stats.skipped += 1;
+              continue;
+            }
+            throw error;
+          }
+          // mtime 对齐 updatedAt，让阶段 1 的新旧比较在下次同步时稳定。
+          const mtime = new Date(Number(note.updatedAt) || Date.now());
+          try {
+            yield { type: 'utimes', abs: targetAbs, mtime };
+          } catch {
+            // utimes 失败不影响正确性，只是下次同步可能多一次导入判断。
+          }
+          stats.exported += 1;
         }
-        stats.exported += 1;
       }
 
       // 旧路径（重命名/移动后）清理。

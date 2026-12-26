@@ -1,5 +1,9 @@
 import type { SuggestionKeyDownProps, SuggestionProps } from '@tiptap/suggestion';
 import { pickDocumentLocaleText } from '../../../i18n/uiLanguage';
+import { DIALOG_OPEN_EVENT } from '../../../ui/dialog';
+
+/** Strictly below shared Dialog overlay (`z-[120]`) so popups never float over modals. */
+export const SUGGESTION_MENU_Z_INDEX = 90;
 
 export interface NoteSuggestionItem {
   id: string;
@@ -11,6 +15,71 @@ export interface NoteSuggestionItem {
   /** slash 基础命令以英文为 label，中文展示走 labelZh/descriptionZh。 */
   labelZh?: string;
   descriptionZh?: string;
+}
+
+function getEditorDom(props: SuggestionProps<NoteSuggestionItem> | null): HTMLElement | null {
+  try {
+    const dom = props?.editor?.view?.dom;
+    return dom instanceof HTMLElement ? dom : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasBlockingModalDialog(editorDom: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false;
+  const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+  for (const dialog of dialogs) {
+    if (!editorDom || !dialog.contains(editorDom)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isEditorHiddenOrDetached(editorDom: HTMLElement | null): boolean {
+  if (!editorDom) return false;
+  if (!editorDom.isConnected) return true;
+  if (editorDom.closest('[hidden], [aria-hidden="true"]')) return true;
+  let current: HTMLElement | null = editorDom;
+  while (current && current !== document.body && current !== document.documentElement) {
+    if (
+      current.style.display === 'none' ||
+      current.style.visibility === 'hidden' ||
+      current.classList.contains('hidden')
+    ) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  return false;
+}
+
+function exitActiveSuggestionPlugins(props: SuggestionProps<NoteSuggestionItem> | null): void {
+  const editor = props?.editor;
+  if (!editor || editor.isDestroyed) return;
+  try {
+    const view = editor.view;
+    if (!view || !view.state) return;
+    const activeKeys: unknown[] = [];
+    for (const plugin of view.state.plugins) {
+      const pluginState = plugin.getState(view.state) as
+        | { active?: boolean; range?: unknown; decorationId?: unknown }
+        | undefined;
+      if (pluginState?.active && pluginState.range && 'decorationId' in pluginState) {
+        const key = (plugin as { spec?: { key?: unknown } }).spec?.key;
+        if (key) activeKeys.push(key);
+      }
+    }
+    if (activeKeys.length === 0) return;
+    let tr = view.state.tr;
+    for (const key of activeKeys) {
+      tr = tr.setMeta(key as Parameters<typeof tr.setMeta>[0], { exit: true });
+    }
+    view.dispatch(tr);
+  } catch {
+    // Ignore view teardown or minimal mock editors in unit tests.
+  }
 }
 
 function placePopup(popup: HTMLDivElement, props: SuggestionProps<NoteSuggestionItem>) {
@@ -130,9 +199,184 @@ export function createSuggestionMenu() {
   let popup: HTMLDivElement | null = null;
   let latestProps: SuggestionProps<NoteSuggestionItem> | null = null;
   let selectedIndex = 0;
+  let cleanupListeners: (() => void) | null = null;
+  let dismissing = false;
+
+  const cleanupPopup = () => {
+    cleanupListeners?.();
+    cleanupListeners = null;
+    popup?.remove();
+    popup = null;
+    latestProps = null;
+    selectedIndex = 0;
+  };
+
+  const dismiss = () => {
+    if (dismissing) return;
+    dismissing = true;
+    const propsToExit = latestProps;
+    try {
+      cleanupPopup();
+      exitActiveSuggestionPlugins(propsToExit);
+    } finally {
+      dismissing = false;
+    }
+  };
+
+  const attachDismissListeners = (props: SuggestionProps<NoteSuggestionItem>) => {
+    cleanupListeners?.();
+    cleanupListeners = null;
+
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+
+    const editor = props.editor;
+    const editorDom = getEditorDom(props);
+
+    const handleEditorBlur = (event: FocusEvent) => {
+      const nextTarget = event.relatedTarget;
+      if (
+        nextTarget instanceof Node &&
+        (popup?.contains(nextTarget) || editorDom?.contains(nextTarget))
+      ) {
+        return;
+      }
+      dismiss();
+    };
+
+    const handleTiptapBlur = ({ event }: { event?: FocusEvent } = {}) => {
+      const nextTarget = event?.relatedTarget;
+      if (
+        nextTarget instanceof Node &&
+        (popup?.contains(nextTarget) || editorDom?.contains(nextTarget))
+      ) {
+        return;
+      }
+      dismiss();
+    };
+
+    const handleWindowBlur = () => {
+      dismiss();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        dismiss();
+      }
+    };
+
+    const handleDocumentPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (popup?.contains(target) || editorDom?.contains(target))
+      ) {
+        return;
+      }
+      dismiss();
+    };
+
+    const handleDocumentFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Node &&
+        (popup?.contains(target) || editorDom?.contains(target))
+      ) {
+        return;
+      }
+      dismiss();
+    };
+
+    const handleDialogOpen = () => {
+      dismiss();
+    };
+
+    window.addEventListener(DIALOG_OPEN_EVENT, handleDialogOpen);
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('pointerdown', handleDocumentPointerDown, true);
+    document.addEventListener('focusin', handleDocumentFocusIn, true);
+    editorDom?.addEventListener('blur', handleEditorBlur);
+    editorDom?.addEventListener('focusout', handleEditorBlur);
+    editor?.on?.('blur', handleTiptapBlur);
+    editor?.on?.('destroy', dismiss);
+
+    // Watch ancestor workspace / tab panels (e.g. App.tsx sets `hidden` or changes
+    // `aria-labelledby` on `#pq-workspace-panel-notes` during workspace/tab switches)
+    // and modal dialogs mounted into `document.body`.
+    let ancestorObserver: MutationObserver | null = null;
+    let bodyDialogObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      if (editorDom) {
+        ancestorObserver = new MutationObserver((records) => {
+          if (isEditorHiddenOrDetached(editorDom)) {
+            dismiss();
+            return;
+          }
+          for (const record of records) {
+            if (
+              record.attributeName === 'aria-labelledby' &&
+              record.target instanceof Element &&
+              record.target.getAttribute('role') === 'tabpanel'
+            ) {
+              dismiss();
+              return;
+            }
+          }
+        });
+
+        let current: HTMLElement | null = editorDom;
+        while (current && current !== document.body && current !== document.documentElement) {
+          ancestorObserver.observe(current, {
+            attributes: true,
+            attributeFilter: ['hidden', 'aria-hidden', 'aria-labelledby', 'style', 'class'],
+          });
+          current = current.parentElement;
+        }
+      }
+
+      if (document.body) {
+        bodyDialogObserver = new MutationObserver((records) => {
+          for (const record of records) {
+            for (const node of record.addedNodes) {
+              if (!(node instanceof Element)) continue;
+              const modal = node.matches('[role="dialog"][aria-modal="true"]')
+                ? node
+                : node.querySelector('[role="dialog"][aria-modal="true"]');
+              if (modal && (!editorDom || !modal.contains(editorDom))) {
+                dismiss();
+                return;
+              }
+            }
+          }
+        });
+        bodyDialogObserver.observe(document.body, { childList: true });
+      }
+    }
+
+    cleanupListeners = () => {
+      window.removeEventListener(DIALOG_OPEN_EVENT, handleDialogOpen);
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('pointerdown', handleDocumentPointerDown, true);
+      document.removeEventListener('focusin', handleDocumentFocusIn, true);
+      editorDom?.removeEventListener('blur', handleEditorBlur);
+      editorDom?.removeEventListener('focusout', handleEditorBlur);
+      editor?.off?.('blur', handleTiptapBlur);
+      editor?.off?.('destroy', dismiss);
+      ancestorObserver?.disconnect();
+      bodyDialogObserver?.disconnect();
+    };
+  };
 
   const update = (props: SuggestionProps<NoteSuggestionItem>) => {
     if (!popup) return;
+    const editorDom = getEditorDom(props);
+    if (hasBlockingModalDialog(editorDom) || isEditorHiddenOrDetached(editorDom)) {
+      dismiss();
+      return;
+    }
     latestProps = props;
     selectedIndex = Math.min(selectedIndex, Math.max(0, props.items.length - 1));
     renderItems(popup, props, selectedIndex);
@@ -146,13 +390,18 @@ export function createSuggestionMenu() {
     return true;
   };
 
-  const ensurePopup = () => {
+  const ensurePopup = (props: SuggestionProps<NoteSuggestionItem>) => {
+    const editorDom = getEditorDom(props);
+    if (hasBlockingModalDialog(editorDom) || isEditorHiddenOrDetached(editorDom)) {
+      cleanupPopup();
+      return null;
+    }
     if (popup) return popup;
 
     popup = document.createElement('div');
     popup.className = 'pq-tiptap-suggestion-menu';
     popup.style.position = 'fixed';
-    popup.style.zIndex = '2147483647';
+    popup.style.zIndex = String(SUGGESTION_MENU_Z_INDEX);
     popup.style.display = 'block';
     popup.style.visibility = 'visible';
     popup.style.opacity = '1';
@@ -176,6 +425,7 @@ export function createSuggestionMenu() {
       event.stopPropagation();
     });
     document.body.appendChild(popup);
+    attachDismissListeners(props);
 
     return popup;
   };
@@ -189,12 +439,16 @@ export function createSuggestionMenu() {
 
   return {
     onBeforeStart(props: SuggestionProps<NoteSuggestionItem>) {
-      const nextPopup = ensurePopup();
+      latestProps = props;
+      const nextPopup = ensurePopup(props);
+      if (!nextPopup) return;
       selectedIndex = 0;
       placePopup(nextPopup, props);
     },
     onStart(props: SuggestionProps<NoteSuggestionItem>) {
-      ensurePopup();
+      latestProps = props;
+      const nextPopup = ensurePopup(props);
+      if (!nextPopup) return;
       selectedIndex = 0;
       update(props);
     },
@@ -206,6 +460,12 @@ export function createSuggestionMenu() {
       update(props);
     },
     onKeyDown({ event }: SuggestionKeyDownProps) {
+      if (!popup) return false;
+      if (event.key === 'Escape' || event.key === 'Esc') {
+        event.preventDefault();
+        cleanupPopup();
+        return true;
+      }
       if (event.key === 'ArrowDown') {
         event.preventDefault();
         return move(1);
@@ -221,10 +481,7 @@ export function createSuggestionMenu() {
       return false;
     },
     onExit() {
-      popup?.remove();
-      popup = null;
-      latestProps = null;
-      selectedIndex = 0;
+      cleanupPopup();
     },
   };
 }

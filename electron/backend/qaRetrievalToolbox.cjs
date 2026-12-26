@@ -1,11 +1,41 @@
 const fs = require('node:fs');
+const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { embedTexts: defaultEmbedTexts } = require('./utils.cjs');
 const { buildEmbeddingModelKey } = require('../../src/shared/embeddingConfig.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
+const { dedupeCrossSourceByPage } = require('../../src/shared/ragQueryUtils.cjs');
+const {
+  buildMineruCachePathCandidates,
+  getMineruJsonPathCandidates,
+} = require('../../src/shared/mineruCachePaths.cjs');
+const {
+  flattenNormalizedMineruPages,
+  normalizeMineruJsonPages,
+} = require('../../src/shared/mineruBlockAdapter.cjs');
+const {
+  applyPdfjsRepairPatchToBlocks,
+  getUnpatchedMineruBlockContent,
+  PDFJS_REPAIR_PATCH_FILENAME,
+  PDFJS_REPAIR_PATCH_SCHEMA_VERSION,
+} = require('../../src/shared/pdfjsBlockRepairCore.cjs');
+const { computeBlockFingerprintFromParts } = require('../../src/shared/parseEditFingerprint.cjs');
+const { sanitizeHeadingTextLite } = require('../../src/shared/typographyNormalize.cjs');
+const { resolveMineruAssetPath } = require('./mineruAssetPaths.cjs');
+const {
+  blockCaptionText,
+  blockHeadingLevel,
+  blockHeadingText,
+  extractBlockTableHtml,
+  resolveMatchingFigureParseEdit,
+  stripHtmlText,
+} = require('../mcp/domains/mineruTableHelpers.cjs');
 const {
   createEvidenceRegistry, canonicalDocumentKey, cleanQuery, estimateTokens, trimToTokens,
 } = require('./qaEvidenceRegistry.cjs');
+
+const MAX_ASYNC_MINERU_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_ASYNC_REPAIR_PATCH_BYTES = 10 * 1024 * 1024;
 
 const scopeDenied = () => ({ error: 'SCOPE_DENIED', message: '该文献不在本次问答允许的范围内，或已移出知识库。' });
 const invalid = (message) => ({ error: 'INVALID_ARGUMENT', message });
@@ -93,6 +123,7 @@ function createQaRetrievalToolbox(deps = {}) {
   const trusted = deps.trustedContext && typeof deps.trustedContext === 'object' ? deps.trustedContext : deps;
   const appPaths = trusted.appPaths ?? {};
   const store = trusted.store;
+  const noteStore = trusted.noteStore;
   const ragStore = trusted.ragStore;
   const excludedRagKeysFn = typeof trusted.excludedRagKeys === 'function' ? trusted.excludedRagKeys : null;
   const embedTextsFn = typeof trusted.embedTexts === 'function' ? trusted.embedTexts : defaultEmbedTexts;
@@ -110,8 +141,17 @@ function createQaRetrievalToolbox(deps = {}) {
   let attachedFigureImages = 0;
   const pendingImages = [];
   let knowledgeService = trusted.knowledgeService;
+  const hasInjectedKnowledgeService = Boolean(trusted.knowledgeService);
   let ownsKnowledgeService = false;
   let closed = false;
+  // RAG-09: Per-turn caches (cleared on close) for exclusion set & async MinerU JSON payloads.
+  /** @type {{ stamp: string | null; set: Set<string> | null }} */
+  const exclusionCache = { stamp: null, set: null };
+  /** @type {Map<string, Promise<any>>} */
+  const mineruDocCache = new Map();
+  /** @type {Promise<string> | null} */
+  let resolvedMineruCacheRootPromise = null;
+
   function service() {
     if (closed) return undefined;
     if (!knowledgeService && appPaths.dataDir) {
@@ -125,6 +165,10 @@ function createQaRetrievalToolbox(deps = {}) {
     if (closed) return;
     closed = true;
     embeddingCache.clear();
+    mineruDocCache.clear();
+    exclusionCache.stamp = null;
+    exclusionCache.set = null;
+    resolvedMineruCacheRootPromise = null;
     pendingImages.length = 0;
     if (ownsKnowledgeService) {
       ownsKnowledgeService = false;
@@ -135,7 +179,30 @@ function createQaRetrievalToolbox(deps = {}) {
     if (!pendingImages.length) return [];
     return pendingImages.splice(0, pendingImages.length);
   }
+
+  function sharedStoreDb(kind) {
+    if (kind === 'library' && typeof store?.getDatabase === 'function') {
+      try {
+        const shared = store.getDatabase();
+        if (shared && shared.isOpen !== false) return shared;
+      } catch {}
+    }
+    if (kind === 'notes' && typeof noteStore?.getDatabase === 'function') {
+      try {
+        const shared = noteStore.getDatabase();
+        if (shared && shared.isOpen !== false) return shared;
+      } catch {}
+    }
+    return null;
+  }
+
   function readDb(kind, callback, fallback) {
+    // RAG-09: Reuse the shared in-process Store SQLite handle when available
+    // instead of opening and closing a fresh DatabaseSync on every tool call.
+    const shared = sharedStoreDb(kind);
+    if (shared) {
+      return callback(shared);
+    }
     const filename = appPaths[`${kind}DatabasePath`] || (appPaths.dataDir
       ? path.join(appPaths.dataDir, `paperquay-${kind}.sqlite`) : '');
     if (!filename || !fs.existsSync(filename)) return fallback;
@@ -146,6 +213,17 @@ function createQaRetrievalToolbox(deps = {}) {
   function hasTable(db, table) {
     return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table));
   }
+  function libraryVersionStamp() {
+    const shared = sharedStoreDb('library');
+    if (!shared) return null;
+    try {
+      const dv = shared.prepare('PRAGMA data_version').get()?.data_version ?? '';
+      const tc = shared.prepare('SELECT total_changes() AS c').get()?.c ?? '';
+      return `${dv}:${tc}`;
+    } catch {
+      return null;
+    }
+  }
   function allowedKey(key) {
     const canonical = canonicalDocumentKey(key);
     return Boolean(canonical) && (scopeMode === 'library'
@@ -153,6 +231,17 @@ function createQaRetrievalToolbox(deps = {}) {
       || (scopeMode === 'selected' && selected.has(canonical)));
   }
   async function exclusions(signal) {
+    // RAG-09: Cache the exclusion set per turn when backed by the shared library store,
+    // keyed on SQLite (data_version, total_changes) so any mid-turn toggle of rag_enabled
+    // immediately invalidates the cache (preserving ADR-0003 permission freshness).
+    const stamp = libraryVersionStamp();
+    if (stamp !== null && exclusionCache.stamp === stamp && exclusionCache.set) {
+      const merged = new Set(exclusionCache.set);
+      for (const [key, paper] of knownPapers) {
+        if (paper.ragEnabled === false || paper.ragEnabled === 0) merged.add(key);
+      }
+      return merged;
+    }
     const values = excludedRagKeysFn
       ? await withSignal(() => excludedRagKeysFn(), signal)
       : store?.listRagDisabledPaperIds
@@ -164,6 +253,10 @@ function createQaRetrievalToolbox(deps = {}) {
             ? db.prepare('SELECT id FROM papers WHERE rag_enabled = 0').all().map((row) => row.id) : [];
         }, []);
     const result = new Set(Array.from(values ?? [], canonicalDocumentKey));
+    if (stamp !== null) {
+      exclusionCache.stamp = stamp;
+      exclusionCache.set = new Set(result);
+    }
     for (const [key, paper] of knownPapers) {
       if (paper.ragEnabled === false || paper.ragEnabled === 0) result.add(key);
     }
@@ -197,8 +290,327 @@ function createQaRetrievalToolbox(deps = {}) {
   }
   function paperExists(paper) {
     if (/^(standalone|zotero-local):/.test(paper.documentKey) || ['standalone', 'zotero-local'].includes(paper.source)) return false;
+    if (typeof store?.getPaper === 'function') {
+      return Boolean(store.getPaper(paper.paperId));
+    }
     return readDb('library', (db) => hasTable(db, 'papers')
       && Boolean(db.prepare('SELECT id FROM papers WHERE id = ?').get(paper.paperId)), Boolean(knownPapers.get(canonicalDocumentKey(paper.documentKey))));
+  }
+
+  async function resolveMineruCacheRootAsync() {
+    if (!resolvedMineruCacheRootPromise) {
+      resolvedMineruCacheRootPromise = (async () => {
+        if (appPaths.configPath) {
+          try {
+            const raw = JSON.parse(await fsp.readFile(appPaths.configPath, 'utf8'));
+            const configured = text(raw?.settings?.mineruCacheDir);
+            if (configured) return configured;
+          } catch {}
+        }
+        if (text(appPaths.mineruCacheDir)) return text(appPaths.mineruCacheDir);
+        if (text(appPaths.dataDir)) return path.join(appPaths.dataDir, '.mineru-cache');
+        return '';
+      })();
+    }
+    return resolvedMineruCacheRootPromise;
+  }
+
+  async function readMatchingPdfjsRepairPatchAsync(jsonPath) {
+    try {
+      const stat = await fsp.stat(jsonPath);
+      if (!stat.isFile()) return null;
+      const sourceSignature = `${path.basename(jsonPath)}:${stat.mtimeMs}:${stat.size}`;
+      const patchPath = path.join(path.dirname(jsonPath), PDFJS_REPAIR_PATCH_FILENAME);
+      const patchStat = await fsp.stat(patchPath);
+      if (!patchStat.isFile() || patchStat.size > MAX_ASYNC_REPAIR_PATCH_BYTES) return null;
+      const patch = JSON.parse(await fsp.readFile(patchPath, 'utf8'));
+      return patch?.schemaVersion === PDFJS_REPAIR_PATCH_SCHEMA_VERSION
+        && patch.sourceSignature === sourceSignature
+        ? patch
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function loadMineruParseEditsAsync(dataDir, jsonPath) {
+    if (!dataDir || !jsonPath) return {};
+    const { parseEditFilePath, sanitizeParseEdits } = require('./parseEditCommands.cjs');
+    const cacheDir = path.dirname(jsonPath);
+    const parseKeys = cacheDir && cacheDir !== jsonPath ? [cacheDir, jsonPath] : [jsonPath];
+    for (const parseKey of parseKeys) {
+      let editPath;
+      try {
+        editPath = parseEditFilePath({ dataDir }, parseKey);
+      } catch {
+        continue;
+      }
+      try {
+        const editFile = JSON.parse(await fsp.readFile(editPath, 'utf8'));
+        return sanitizeParseEdits(editFile?.blocks).blocks;
+      } catch {
+        continue;
+      }
+    }
+    return {};
+  }
+
+  function resolvePaperTitle(paper) {
+    const known = knownPapers.get(canonicalDocumentKey(paper.documentKey));
+    const fromKnown = text(known?.title || paper.title);
+    if (fromKnown) return fromKnown;
+    if (typeof store?.getPaper === 'function') {
+      const record = store.getPaper(paper.paperId);
+      if (record?.title) return text(record.title);
+    }
+    return readDb('library', (db) => {
+      if (!hasTable(db, 'papers')) return '';
+      const row = db.prepare('SELECT title FROM papers WHERE id = ?').get(paper.paperId);
+      return text(row?.title);
+    }, '');
+  }
+
+  /**
+   * RAG-09: Load normalized MinerU blocks + repair patch + parse edits asynchronously
+   * via `fsp.readFile`, memoized per paper for the duration of the QA turn.
+   */
+  async function loadMineruDocumentAsync(paper) {
+    const canonicalId = canonicalPaperId(paper.paperId || paper.documentKey);
+    if (!canonicalId) return null;
+    const cached = mineruDocCache.get(canonicalId);
+    if (cached) return cached;
+
+    const task = (async () => {
+      const cacheRoot = await resolveMineruCacheRootAsync();
+      if (!cacheRoot) return null;
+      const paperTitle = resolvePaperTitle(paper);
+      const candidateCaches = [];
+      const seenDirectories = new Set();
+      for (const item of [
+        { workspaceId: `native-library:${canonicalId}`, itemKey: canonicalId, title: paperTitle },
+        { workspaceId: canonicalId, itemKey: canonicalId, title: paperTitle },
+      ]) {
+        for (const cachePaths of buildMineruCachePathCandidates(cacheRoot, item)) {
+          if (seenDirectories.has(cachePaths.directory)) continue;
+          seenDirectories.add(cachePaths.directory);
+          candidateCaches.push(cachePaths);
+        }
+      }
+
+      for (const cachePaths of candidateCaches) {
+        for (const jsonPath of getMineruJsonPathCandidates(cachePaths)) {
+          let rawJson;
+          try {
+            rawJson = await fsp.readFile(jsonPath, 'utf8');
+          } catch {
+            continue;
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(rawJson);
+          } catch {
+            continue;
+          }
+          const blocks = flattenNormalizedMineruPages(normalizeMineruJsonPages(parsed));
+          const patch = await readMatchingPdfjsRepairPatchAsync(jsonPath);
+          if (patch) {
+            for (const entry of blocks) {
+              /** @type {any} */
+              const candidate = {
+                ...entry.block,
+                blockId: entry.blockId,
+                pageIndex: entry.pageIndex,
+                blockIndex: entry.blockIndex,
+              };
+              const patched = applyPdfjsRepairPatchToBlocks([candidate], patch, { pageIndex: entry.pageIndex })[0];
+              if (patched !== candidate) {
+                entry.block.content = /** @type {Record<string, unknown>} */ (patched.content);
+              }
+            }
+          }
+          const edits = await loadMineruParseEditsAsync(appPaths.dataDir || '', jsonPath);
+          return {
+            cacheDir: cachePaths.directory,
+            jsonPath,
+            paperTitle,
+            blocks,
+            edits,
+          };
+        }
+      }
+      return null;
+    })();
+
+    mineruDocCache.set(canonicalId, task);
+    task.catch(() => {
+      if (mineruDocCache.get(canonicalId) === task) mineruDocCache.delete(canonicalId);
+    });
+    return task;
+  }
+
+  function extractBlockAssetPath(block) {
+    const content = block?.content && typeof block.content === 'object' ? block.content : {};
+    for (const candidate of [
+      content.image_source?.path,
+      content.img_path,
+      content.image_path,
+      content.path,
+      block?.image_source?.path,
+      block?.img_path,
+      block?.image_path,
+      block?.path,
+    ]) {
+      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+    }
+    return '';
+  }
+
+  function figureMimeType(filePath) {
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext === '.png') return 'image/png';
+    if (ext === '.webp') return 'image/webp';
+    if (ext === '.gif') return 'image/gif';
+    if (ext === '.bmp') return 'image/bmp';
+    if (ext === '.tif' || ext === '.tiff') return 'image/tiff';
+    return 'image/jpeg';
+  }
+
+  async function readMineruOutlineAsync(paper, maxDepth) {
+    const doc = await loadMineruDocumentAsync(paper);
+    if (!doc) return [];
+    const sections = [];
+    for (const entry of doc.blocks) {
+      const { block, pageIndex, blockId } = entry;
+      if (!block || typeof block !== 'object') continue;
+      const level = blockHeadingLevel(block);
+      const isHeading = block.type === 'title' || (block.type === 'text' && level !== null);
+      if (!isHeading) continue;
+      const repairedHeadingText = blockHeadingText(block);
+      const originalBlock = { ...block, content: getUnpatchedMineruBlockContent(block) };
+      const originalHeadingText = blockHeadingText(originalBlock);
+      const rawEdit = doc.edits[blockId];
+      let matchedEdit = null;
+      if (rawEdit) {
+        const repairedHash = computeBlockFingerprintFromParts(block.type || 'title', repairedHeadingText);
+        const originalHash = computeBlockFingerprintFromParts(block.type || 'title', originalHeadingText);
+        if (!rawEdit.hash || rawEdit.hash === repairedHash || rawEdit.hash === originalHash) {
+          matchedEdit = rawEdit;
+        }
+      }
+      if (matchedEdit?.deleted) continue;
+      const rawTitle = matchedEdit && typeof matchedEdit.text === 'string' && matchedEdit.text.trim()
+        ? matchedEdit.text.trim().replace(/^#+\s*/, '')
+        : repairedHeadingText;
+      const title = sanitizeHeadingTextLite(rawTitle);
+      if (!title) continue;
+      const effectiveLevel = level ?? 1;
+      if (effectiveLevel <= maxDepth) {
+        sections.push({
+          title,
+          level: effectiveLevel,
+          pageNumber: Number.isInteger(pageIndex) ? pageIndex + 1 : null,
+        });
+      }
+    }
+    return sections;
+  }
+
+  async function readMineruFigureAsync(paper, { blockId, pageNumber }) {
+    const doc = await loadMineruDocumentAsync(paper);
+    if (!doc) return null;
+    const wantedPage = pageNumber != null ? pageNumber - 1 : null;
+    let deletedCandidateCount = 0;
+    /** @type {any} */
+    let matchedEdit = null;
+    const located = doc.blocks.find((entry) => {
+      const isCandidate = blockId
+        ? entry.blockId === blockId
+        : (entry.pageIndex === wantedPage
+          && (entry.block.type === 'image' || entry.block.type === 'chart' || entry.block.type === 'table'));
+      if (!isCandidate) return false;
+      const edit = resolveMatchingFigureParseEdit(entry.block, doc.edits[entry.blockId]);
+      if (edit?.deleted) {
+        deletedCandidateCount += 1;
+        return false;
+      }
+      matchedEdit = edit;
+      return true;
+    });
+
+    if (!located) {
+      return {
+        found: false,
+        paperId: paper.paperId,
+        blockId: blockId || null,
+        pageIndex: wantedPage,
+        pageNumber,
+        reason: deletedCandidateCount > 0
+          ? 'This MinerU block was deleted by user parse edits.'
+          : 'No matching MinerU block was found in the cached content list.',
+      };
+    }
+
+    const type = text(located.block.type) || 'text';
+    const evidenceKind = type === 'table' ? 'table' : type === 'image' || type === 'chart' ? 'image' : 'text';
+    const computedBlockId = `page-${located.pageIndex + 1}-block-${located.blockIndex + 1}`;
+    const editedText = typeof matchedEdit?.text === 'string' ? matchedEdit.text.trim() : '';
+    let caption = blockCaptionText(located.block);
+    if (editedText) {
+      if (type === 'table') {
+        const firstLine = editedText.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '';
+        if (firstLine && !firstLine.startsWith('|')) caption = firstLine;
+      } else {
+        caption = editedText;
+      }
+    }
+    const base = {
+      paperId: paper.paperId,
+      paperTitle: doc.paperTitle,
+      blockId: computedBlockId,
+      pageIndex: located.pageIndex,
+      pageNumber: located.pageIndex == null ? null : located.pageIndex + 1,
+      type,
+      evidenceKind,
+      caption,
+      found: true,
+    };
+
+    if (type === 'table') {
+      const content = located.block.content && typeof located.block.content === 'object' ? located.block.content : {};
+      const tableHtml = extractBlockTableHtml(located.block) || text(content.html) || text(content.table_body) || '';
+      const tableText = editedText || stripHtmlText(tableHtml);
+      return {
+        ...base,
+        imageAvailable: false,
+        tableText: tableText.slice(0, 20_000),
+        note: 'Table evidence is returned as structured text; no image binary is attached.',
+      };
+    }
+
+    const assetPath = extractBlockAssetPath(located.block);
+    if (!assetPath) {
+      return { ...base, imageAvailable: false };
+    }
+    const resolvedAsset = resolveMineruAssetPath(doc.cacheDir, assetPath);
+    if (!resolvedAsset.path) {
+      return { ...base, imageAvailable: false };
+    }
+    try {
+      const stat = await fsp.stat(resolvedAsset.path);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_ASYNC_MINERU_IMAGE_BYTES) {
+        return { ...base, imageAvailable: false, imageBytes: stat.size };
+      }
+      const bytes = await fsp.readFile(resolvedAsset.path);
+      return {
+        ...base,
+        imageAvailable: true,
+        mimeType: figureMimeType(resolvedAsset.path),
+        imageBytes: stat.size,
+        base64: bytes.toString('base64'),
+      };
+    } catch {
+      return { ...base, imageAvailable: false };
+    }
   }
   function ragKeys(paper) {
     // Preserve the real key for inverse lookup. Try both native-library aliases
@@ -312,8 +724,24 @@ function createQaRetrievalToolbox(deps = {}) {
     if (response?.error) return response;
     const rows = Array.isArray(response) ? response : response?.results ?? [];
     const targetKeys = targets && new Set(targets.map((paper) => canonicalDocumentKey(paper.documentKey)));
-    return evidenceResponse(rows.filter((row) => !targetKeys || targetKeys.has(canonicalDocumentKey(row.documentKey))).slice(0, limit),
-      2400, excluded, { retrievalMode: mode });
+    const scopedRows = rows.filter((row) => !targetKeys || targetKeys.has(canonicalDocumentKey(row.documentKey)));
+    // RAG-02: Run cross-source page deduplication BEFORE slicing to limit and drop
+    // twin pdf-text rows when mineru-markdown already covers the same (paper, page)
+    // so adaptive QA never allocates duplicate [S1]/[S2] handles for identical pages.
+    const mineruPages = new Set();
+    for (const row of scopedRows) {
+      if (row?.sourceType === 'mineru-markdown' && Number.isInteger(row?.pageIndex)) {
+        mineruPages.add(`${canonicalDocumentKey(row.documentKey)}::${row.pageIndex}`);
+      }
+    }
+    const withoutTwins = scopedRows.filter((row) => {
+      if (row?.sourceType !== 'pdf-text' || !Number.isInteger(row?.pageIndex)) return true;
+      const hasExact = Array.isArray(row?.channels) && row.channels.includes('exact');
+      if (hasExact) return true;
+      return !mineruPages.has(`${canonicalDocumentKey(row.documentKey)}::${row.pageIndex}`);
+    });
+    const dedupedRows = dedupeCrossSourceByPage(withoutTwins, limit);
+    return evidenceResponse(dedupedRows, 2400, excluded, { retrievalMode: mode });
   }
 
   async function readPages(args, paper, blocked, signal) {
@@ -350,9 +778,17 @@ function createQaRetrievalToolbox(deps = {}) {
   async function outline(args, paper, blocked, signal) {
     const maxDepth = integer(args.maxDepth, 3, 1, 4);
     let sections = [];
-    if (paperExists(paper) && service()?.getPaperOutline) {
-      const result = await withSignal(() => service().getPaperOutline({ paperId: paper.paperId, maxDepth }), signal);
-      sections = result?.sections ?? [];
+    if (paperExists(paper)) {
+      if (hasInjectedKnowledgeService && typeof trusted.knowledgeService.getPaperOutline === 'function') {
+        const result = await withSignal(() => trusted.knowledgeService.getPaperOutline({ paperId: paper.paperId, maxDepth }), signal);
+        sections = result?.sections ?? [];
+      } else if (appPaths.dataDir || appPaths.mineruCacheDir) {
+        // RAG-09: Read MinerU JSON asynchronously via fsp.readFile instead of sync MCP readFileSync.
+        sections = await withSignal(() => readMineruOutlineAsync(paper, maxDepth), signal);
+      } else if (service()?.getPaperOutline) {
+        const result = await withSignal(() => service().getPaperOutline({ paperId: paper.paperId, maxDepth }), signal);
+        sections = result?.sections ?? [];
+      }
     }
     if (!sections.length) sections = snapshot(deps.outlineSnapshot, paper, 'sections');
     if (!sections.length && !blocked?.has(canonicalDocumentKey(paper.documentKey))) {
@@ -524,6 +960,15 @@ function createQaRetrievalToolbox(deps = {}) {
         blockId,
         pageNumber,
       }), signal);
+    } else if (!raw && paperExists(paper) && hasInjectedKnowledgeService && typeof trusted.knowledgeService.readPaperFigure === 'function') {
+      raw = await withSignal(() => trusted.knowledgeService.readPaperFigure({
+        paperId: paper.paperId,
+        blockId,
+        pageNumber,
+      }), signal);
+    } else if (!raw && paperExists(paper) && (appPaths.dataDir || appPaths.mineruCacheDir)) {
+      // RAG-09: Async fsp.readFile MinerU JSON & figure reader avoids sync main-thread I/O.
+      raw = await withSignal(() => readMineruFigureAsync(paper, { blockId, pageNumber }), signal);
     } else if (!raw && paperExists(paper) && typeof service()?.readPaperFigure === 'function') {
       raw = await withSignal(() => service().readPaperFigure({
         paperId: paper.paperId,
@@ -657,6 +1102,38 @@ function createQaRetrievalToolbox(deps = {}) {
           ...(Array.isArray(res?.notes) ? res.notes : []),
           ...(Array.isArray(res?.annotations) ? res.annotations.map((ann) => ({ ...ann, kind: 'annotation' })) : []),
         ];
+    } else if (noteStore && typeof noteStore.searchNotes === 'function') {
+      available = true;
+      const scopedPaperIds = targetPaper
+        ? [targetPaper.paperId]
+        : scopeMode === 'current'
+          ? [canonicalDocumentKey(currentDocumentKey)].filter(Boolean)
+          : scopeMode === 'selected'
+            ? [...selected].filter((id) => !blocked.has(id))
+            : [];
+      const rows = [];
+      const seenIds = new Set();
+      const pushRows = (items) => {
+        for (const row of items) {
+          if (!row?.id || seenIds.has(row.id)) continue;
+          seenIds.add(row.id);
+          rows.push(row);
+        }
+      };
+      if (scopedPaperIds.length > 0 && scopedPaperIds.length <= 15) {
+        for (const pid of scopedPaperIds) {
+          const kw = await withSignal(() => noteStore.searchNotes({ query, paperId: pid, limit: Math.min(50, limit * 3) }), signal);
+          pushRows(kw?.rows ?? []);
+        }
+      } else {
+        const kw = await withSignal(() => noteStore.searchNotes({
+          query,
+          paperId: targetPaper?.paperId || undefined,
+          limit: Math.min(80, Math.max(limit * 4, 24)),
+        }), signal);
+        pushRows(kw?.rows ?? []);
+      }
+      rawRows = rows;
     } else {
       const dbResult = readDb('notes', (db) => {
         if (!hasTable(db, 'notes')) return { available: false, rows: [] };

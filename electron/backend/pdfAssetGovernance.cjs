@@ -71,8 +71,7 @@ async function isRealManagedFilePath(filePath, settings = {}, appPaths = null) {
       } catch {
         continue;
       }
-      const relative = path.relative(realRoot, realFile);
-      if (relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      if (isWithinRoot(realFile, realRoot) && !samePath(realFile, realRoot)) {
         return true;
       }
     }
@@ -122,7 +121,7 @@ async function inspectPdfAssets(library, options = {}) {
         attachmentId: attachment.id,
         role: attachment.kind === 'translated-pdf' ? 'translated' : attachment.kind,
         path: attachment.storedPath,
-        ownership: isManagedPath(attachment.storedPath, library.settings, appPaths),
+        ownership: await isRealManagedFilePath(attachment.storedPath, library.settings, appPaths),
         expectedHash: attachment.contentHash ?? null,
         status: 'unknown',
         byteLength: null,

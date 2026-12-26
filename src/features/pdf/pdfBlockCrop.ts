@@ -3,7 +3,7 @@ import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { useEffect, useState } from 'react';
 
-import type { PdfSource, PositionedMineruBlock } from '../../types/reader';
+import type { BBox, PdfSource, PositionedMineruBlock } from '../../types/reader';
 import { bboxToRect, isValidBBox } from '../../utils/bbox';
 import {
   ByteBudgetLruCache,
@@ -615,6 +615,114 @@ export async function getPdfPageBlockCropDataUrls(
   }
 
   return results;
+}
+
+export interface PdfNormalizedCropRegion {
+  pageIndex: number;
+  /** Normalized [0..1] coordinates relative to rendered page dimensions. */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export function normalizedRegionToBBox(region: PdfNormalizedCropRegion): BBox {
+  const clamp = (value: number) => Math.min(1000, Math.max(0, Math.round(value * 1000)));
+  const x1 = clamp(region.left);
+  const y1 = clamp(region.top);
+  const x2 = clamp(region.left + region.width);
+  const y2 = clamp(region.top + region.height);
+  return [
+    Math.min(x1, x2),
+    Math.min(y1, y2),
+    Math.max(x1, x2),
+    Math.max(y1, y2),
+  ];
+}
+
+export async function getPdfRegionCropDataUrl(
+  source: PdfSource,
+  region: PdfNormalizedCropRegion,
+  scaleOrOptions: number | PdfBlockCropOptions = DEFAULT_AI_CROP_SCALE,
+): Promise<string | null> {
+  if (
+    !source ||
+    !Number.isInteger(region.pageIndex) ||
+    region.pageIndex < 0 ||
+    region.width <= 0 ||
+    region.height <= 0 ||
+    typeof document === 'undefined'
+  ) {
+    return null;
+  }
+
+  const bbox = normalizedRegionToBBox(region);
+  if (!isValidBBox(bbox)) {
+    return null;
+  }
+
+  const baseOptions = normalizeCropOptionsInput(scaleOrOptions);
+  const cropOptions: PdfBlockCropOptions = {
+    ...baseOptions,
+    padding: baseOptions.padding ?? 0,
+  };
+  const syntheticBlock: PositionedMineruBlock = {
+    blockId: `area-crop-p${region.pageIndex}-${bbox.join('-')}`,
+    type: 'image',
+    content: '',
+    pageIndex: region.pageIndex,
+    blockIndex: 0,
+    bbox,
+    bboxCoordinateSystem: 'normalized-1000',
+  };
+
+  return getPdfBlockCropDataUrl(source, syntheticBlock, cropOptions);
+}
+
+/**
+ * Fallback region cropper for in-memory PDFs (when `source` is null and only `pdfData` was rendered).
+ * Crops directly from the page's rendered `.canvasWrapper canvas` without CSS filter distortion.
+ */
+export function cropRenderedPageCanvasDataUrl(
+  pageElement: HTMLElement | null,
+  region: PdfNormalizedCropRegion,
+  format: PdfBlockCropFormat = 'png',
+  quality = DEFAULT_AI_CROP_QUALITY,
+): string | null {
+  if (!pageElement || typeof document === 'undefined' || region.width <= 0 || region.height <= 0) {
+    return null;
+  }
+
+  const sourceCanvas = pageElement.querySelector<HTMLCanvasElement>('.canvasWrapper canvas');
+  if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) {
+    return null;
+  }
+
+  const sx = Math.max(0, Math.floor(region.left * sourceCanvas.width));
+  const sy = Math.max(0, Math.floor(region.top * sourceCanvas.height));
+  const sw = Math.min(sourceCanvas.width - sx, Math.max(1, Math.round(region.width * sourceCanvas.width)));
+  const sh = Math.min(sourceCanvas.height - sy, Math.max(1, Math.round(region.height * sourceCanvas.height)));
+
+  if (sw <= 0 || sh <= 0) {
+    return null;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = sw;
+  canvas.height = sh;
+  try {
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      return null;
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, sw, sh);
+    ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    return encodeCropCanvasDataUrl(canvas, format, quality);
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 export function usePdfBlockCrop(

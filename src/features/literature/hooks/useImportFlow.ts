@@ -18,15 +18,33 @@ import {
 } from '../../../services/library';
 import {
   detectLocalZoteroDataDir,
-  listLocalZoteroCollectionItems,
-  listLocalZoteroCollections,
-  listLocalZoteroLibraryItems,
+  loadLocalZoteroSyncSnapshot,
 } from '../../../services/zotero';
 import { lookupLiteratureMetadata } from '../../../services/metadata';
 import { extractLocalPdfMetadataPreview } from '../../../services/pdfMetadata';
 import { getFileNameFromPath } from '../../../utils/text';
+import type {
+  ImportedPdfResult,
+  ImportPdfRequest,
+  LibraryImportMode,
+  LiteratureCategory,
+} from '../../../types/library';
 import type { MetadataLookupResult } from '../../../types/metadata';
-import type { ZoteroCollection, ZoteroLibraryItem } from '../../../types/reader';
+export {
+  PENDING_CITATION_IMPORTS_STORAGE_KEY,
+  applyCitationImportBatch,
+  importMetadataFromCitationEntry,
+  loadPendingCitationImports,
+  mergeResolvedMetadataIntoCitationEntry,
+  savePendingCitationImports,
+  type CitationImportBatchDeps,
+  type CitationImportBatchSummary,
+} from '../../../shared/citationImport.cjs';
+import type {
+  ZoteroCollection,
+  ZoteroLibraryItem,
+  ZoteroLocalSyncSnapshot,
+} from '../../../types/reader';
 import {
   mergeLocalPdfMetadataIntoDraft,
   mergeRemoteMetadataIntoDraft,
@@ -87,6 +105,228 @@ export interface ImportFlowState {
   handleConfirmImportDrafts: () => Promise<void>;
 }
 
+export interface DesktopZoteroSyncDeps {
+  dataDir: string;
+  importMode?: LibraryImportMode | null;
+  l: LocaleText;
+  onStatus?: (message: string) => void;
+  loadSyncSnapshot: (options: { dataDir: string }) => Promise<ZoteroLocalSyncSnapshot>;
+  listCategories: () => Promise<LiteratureCategory[]>;
+  createCategory: (request: { name: string; parentId: string | null }) => Promise<LiteratureCategory>;
+  importPdfs: (request: ImportPdfRequest) => Promise<ImportedPdfResult[]>;
+  assignPaperToCategory: (request: { paperId: string; categoryId: string }) => Promise<unknown>;
+}
+
+export interface DesktopZoteroSyncSummary {
+  empty: boolean;
+  collectionsCount: number;
+  unfiledCount: number;
+  importedCount: number;
+  duplicateCount: number;
+  failedCount: number;
+  missingPdfCount: number;
+  snapshotsCreated: number;
+  effectiveImportMode: 'keep' | 'copy';
+}
+
+/**
+ * 桌面端单快照 Zotero 本地同步（LIB-05）：
+ * 无论分类数量多少，仅调用一次 `zotero_load_local_sync_snapshot`（1 次 VACUUM INTO），
+ * 完整水合 DOI/刊名/卷期页码/摘要与标签，并遵循 `importMode: 'keep'`（不移动 Zotero 源文件）。
+ */
+export async function runDesktopZoteroLocalSync(
+  deps: DesktopZoteroSyncDeps,
+): Promise<DesktopZoteroSyncSummary> {
+  const {
+    dataDir,
+    importMode,
+    l,
+    onStatus,
+    loadSyncSnapshot,
+    listCategories,
+    createCategory,
+    importPdfs,
+    assignPaperToCategory,
+  } = deps;
+  const effectiveImportMode: 'keep' | 'copy' = importMode === 'keep' ? 'keep' : 'copy';
+
+  onStatus?.(l('正在读取 Zotero 本地库快照...', 'Reading local Zotero library snapshot...'));
+  const snapshot = await loadSyncSnapshot({ dataDir });
+  const zoteroCollections = Array.isArray(snapshot.collections) ? snapshot.collections : [];
+  const allZoteroItems = uniqueZoteroItems(
+    Array.isArray(snapshot.allItems) ? snapshot.allItems : (snapshot.candidates ?? []),
+  );
+  const snapshotsCreated = typeof snapshot.snapshotsCreated === 'number' ? snapshot.snapshotsCreated : 1;
+
+  if (zoteroCollections.length === 0 && allZoteroItems.length === 0) {
+    return {
+      empty: true,
+      collectionsCount: 0,
+      unfiledCount: 0,
+      importedCount: 0,
+      duplicateCount: 0,
+      failedCount: 0,
+      missingPdfCount: 0,
+      snapshotsCreated,
+      effectiveImportMode,
+    };
+  }
+
+  let currentCategories = await listCategories();
+  const categoryIdByZoteroKey = new Map<string, string>();
+  const collectionByKey = new Map(
+    zoteroCollections.map((collection) => [collection.collectionKey, collection]),
+  );
+
+  const ensureCategoryForCollection = async (
+    collection: ZoteroCollection,
+    visiting = new Set<string>(),
+  ): Promise<string> => {
+    const existingId = categoryIdByZoteroKey.get(collection.collectionKey);
+
+    if (existingId) {
+      return existingId;
+    }
+
+    if (visiting.has(collection.collectionKey)) {
+      throw new Error(
+        l(
+          'Zotero 分类树存在循环引用，无法导入。',
+          'The Zotero collection tree has a cycle and cannot be imported.',
+        ),
+      );
+    }
+
+    visiting.add(collection.collectionKey);
+
+    const parentCollection = collection.parentCollectionKey
+      ? collectionByKey.get(collection.parentCollectionKey)
+      : null;
+    const parentId = parentCollection
+      ? await ensureCategoryForCollection(parentCollection, visiting)
+      : null;
+    const normalizedName = collection.name.trim() || l('未命名 Zotero 分类', 'Untitled Zotero Collection');
+    const existingCategory = currentCategories.find(
+      (category) =>
+        !category.isSystem &&
+        category.parentId === parentId &&
+        categorySignature(category.name, category.parentId) === categorySignature(normalizedName, parentId),
+    );
+    const category = existingCategory ?? await createCategory({
+      name: normalizedName,
+      parentId,
+    });
+
+    if (!existingCategory) {
+      currentCategories = [...currentCategories, category];
+    }
+
+    categoryIdByZoteroKey.set(collection.collectionKey, category.id);
+    return category.id;
+  };
+
+  const ensureTopLevelCategory = async (name: string): Promise<string> => {
+    const normalizedName = name.trim();
+    const existingCategory = currentCategories.find(
+      (category) =>
+        !category.isSystem &&
+        category.parentId === null &&
+        categorySignature(category.name, category.parentId) === categorySignature(normalizedName, null),
+    );
+    const category = existingCategory ?? await createCategory({
+      name: normalizedName,
+      parentId: null,
+    });
+
+    if (!existingCategory) {
+      currentCategories = [...currentCategories, category];
+    }
+
+    return category.id;
+  };
+
+  for (const collection of zoteroCollections) {
+    await ensureCategoryForCollection(collection);
+  }
+
+  let importedCount = 0;
+  let duplicateCount = 0;
+  let failedCount = 0;
+  let missingPdfCount = 0;
+  const collectionItems: ZoteroLibraryItem[] = [];
+  const itemsByCollectionKey = snapshot.itemsByCollectionKey ?? {};
+
+  const importBucket = async (items: ZoteroLibraryItem[], categoryId: string) => {
+    const importableItems = items.filter((item) => Boolean(item.localPdfPath));
+    missingPdfCount += items.length - importableItems.length;
+
+    if (importableItems.length === 0) {
+      return;
+    }
+
+    const metadata = Object.fromEntries(
+      importableItems.map((item) => [item.localPdfPath as string, metadataFromZoteroItem(item)]),
+    );
+    const results = await importPdfs({
+      paths: importableItems.map((item) => item.localPdfPath as string),
+      targetCategoryId: categoryId,
+      importMode: effectiveImportMode,
+      source: 'zotero',
+      metadata,
+    });
+
+    for (const result of results) {
+      if (result.status === 'imported') {
+        importedCount += 1;
+      } else if (result.status === 'duplicate') {
+        duplicateCount += 1;
+
+        if (result.existingPaperId) {
+          await assignPaperToCategory({
+            paperId: result.existingPaperId,
+            categoryId,
+          });
+        }
+      } else {
+        failedCount += 1;
+      }
+    }
+  };
+
+  for (const collection of zoteroCollections) {
+    const categoryId = categoryIdByZoteroKey.get(collection.collectionKey);
+
+    if (!categoryId) {
+      continue;
+    }
+
+    const items = uniqueZoteroItems(itemsByCollectionKey[collection.collectionKey] ?? []);
+    collectionItems.push(...items);
+    await importBucket(items, categoryId);
+  }
+
+  const unfiledItems = Array.isArray(snapshot.unfiledItems)
+    ? uniqueZoteroItems(snapshot.unfiledItems)
+    : filterZoteroItemsOutsideCollections(allZoteroItems, collectionItems);
+
+  if (unfiledItems.length > 0) {
+    const unfiledCategoryId = await ensureTopLevelCategory(l('Zotero 未归档', 'Zotero Unfiled'));
+    await importBucket(unfiledItems, unfiledCategoryId);
+  }
+
+  return {
+    empty: false,
+    collectionsCount: zoteroCollections.length,
+    unfiledCount: unfiledItems.length,
+    importedCount,
+    duplicateCount,
+    failedCount,
+    missingPdfCount,
+    snapshotsCreated,
+    effectiveImportMode,
+  };
+}
+
 /** 导入流程：文件选择、桌面拖放、元数据确认、自动补全与导入进度。 */
 export function useImportFlow({
   catalog,
@@ -103,6 +343,7 @@ export function useImportFlow({
   const { categories, selectedCategoryId, refreshAll, settings, setSettings, showDemoLockedMessage } = catalog;
   // 导入对话框中文献首页文本缓存（path -> firstPageText），供中文文献 LLM 元数据兜底使用。
   const importFirstPageTextRef = useRef(new Map<string, string>());
+  const zoteroSyncInFlightRef = useRef(false);
   const [importDrafts, setImportDrafts] = useState<ImportDraftItem[]>([]);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
@@ -203,6 +444,12 @@ export function useImportFlow({
       return;
     }
 
+    if (zoteroSyncInFlightRef.current) {
+      setStatusMessage(l('Zotero 同步正在进行中，请稍候。', 'Zotero sync is already in progress.'));
+      return;
+    }
+
+    zoteroSyncInFlightRef.current = true;
     setWorking(true);
     setError('');
 
@@ -231,193 +478,28 @@ export function useImportFlow({
       setSettings(nextSettings);
       emitLibrarySettingsUpdated(nextSettings, 'literature-zotero-import');
 
-      setStatusMessage(l('正在读取 Zotero 分类树...', 'Reading Zotero collection tree...'));
-      const zoteroCollections = await listLocalZoteroCollections({ dataDir });
-      setStatusMessage(l('正在读取 Zotero PDF 条目...', 'Reading Zotero PDF items...'));
-      const allZoteroItems = uniqueZoteroItems(await listLocalZoteroLibraryItems({ dataDir }));
+      const summary = await runDesktopZoteroLocalSync({
+        dataDir,
+        importMode: nextSettings.importMode,
+        l,
+        onStatus: setStatusMessage,
+        loadSyncSnapshot: loadLocalZoteroSyncSnapshot,
+        listCategories: listLibraryCategories,
+        createCategory: createLibraryCategory,
+        importPdfs: importPdfsToLibrary,
+        assignPaperToCategory: assignPaperToLibraryCategory,
+      });
 
-      if (zoteroCollections.length === 0 && allZoteroItems.length === 0) {
+      if (summary.empty) {
         setStatusMessage(l('没有可导入的 Zotero PDF。', 'No Zotero PDFs are available to import.'));
         return;
-      }
-
-      let currentCategories = await listLibraryCategories();
-      const categoryIdByZoteroKey = new Map<string, string>();
-      const collectionByKey = new Map(
-        zoteroCollections.map((collection) => [collection.collectionKey, collection]),
-      );
-
-      const ensureCategoryForCollection = async (
-        collection: ZoteroCollection,
-        visiting = new Set<string>(),
-      ): Promise<string> => {
-        const existingId = categoryIdByZoteroKey.get(collection.collectionKey);
-
-        if (existingId) {
-          return existingId;
-        }
-
-        if (visiting.has(collection.collectionKey)) {
-          throw new Error(
-            l(
-              'Zotero 分类树存在循环引用，无法导入。',
-              'The Zotero collection tree has a cycle and cannot be imported.',
-            ),
-          );
-        }
-
-        visiting.add(collection.collectionKey);
-
-        const parentCollection = collection.parentCollectionKey
-          ? collectionByKey.get(collection.parentCollectionKey)
-          : null;
-        const parentId = parentCollection
-          ? await ensureCategoryForCollection(parentCollection, visiting)
-          : null;
-        const normalizedName = collection.name.trim() || l('未命名 Zotero 分类', 'Untitled Zotero Collection');
-        const existingCategory = currentCategories.find(
-          (category) =>
-            !category.isSystem &&
-            category.parentId === parentId &&
-            categorySignature(category.name, category.parentId) === categorySignature(normalizedName, parentId),
-        );
-        const category = existingCategory ?? await createLibraryCategory({
-          name: normalizedName,
-          parentId,
-        });
-
-        if (!existingCategory) {
-          currentCategories = [...currentCategories, category];
-        }
-
-        categoryIdByZoteroKey.set(collection.collectionKey, category.id);
-        return category.id;
-      };
-
-      const ensureTopLevelCategory = async (name: string): Promise<string> => {
-        const normalizedName = name.trim();
-        const existingCategory = currentCategories.find(
-          (category) =>
-            !category.isSystem &&
-            category.parentId === null &&
-            categorySignature(category.name, category.parentId) === categorySignature(normalizedName, null),
-        );
-        const category = existingCategory ?? await createLibraryCategory({
-          name: normalizedName,
-          parentId: null,
-        });
-
-        if (!existingCategory) {
-          currentCategories = [...currentCategories, category];
-        }
-
-        return category.id;
-      };
-
-      for (const collection of zoteroCollections) {
-        await ensureCategoryForCollection(collection);
-      }
-
-      let importedCount = 0;
-      let duplicateCount = 0;
-      let failedCount = 0;
-      let missingPdfCount = 0;
-      let unfiledCount = 0;
-      const collectionItems: ZoteroLibraryItem[] = [];
-
-      for (const collection of zoteroCollections) {
-        const categoryId = categoryIdByZoteroKey.get(collection.collectionKey);
-
-        if (!categoryId) {
-          continue;
-        }
-
-        const items = await listLocalZoteroCollectionItems({
-          dataDir,
-          collectionKey: collection.collectionKey,
-        });
-        collectionItems.push(...items);
-
-        const importableItems = items.filter((item) => item.localPdfPath);
-        missingPdfCount += items.length - importableItems.length;
-
-        if (importableItems.length === 0) {
-          continue;
-        }
-
-        const metadata = Object.fromEntries(
-          importableItems.map((item) => [item.localPdfPath as string, metadataFromZoteroItem(item)]),
-        );
-        const results = await importPdfsToLibrary({
-          paths: importableItems.map((item) => item.localPdfPath as string),
-          targetCategoryId: categoryId,
-          importMode: 'copy',
-          source: 'zotero',
-          metadata,
-        });
-
-        for (const result of results) {
-          if (result.status === 'imported') {
-            importedCount += 1;
-          } else if (result.status === 'duplicate') {
-            duplicateCount += 1;
-
-            if (result.existingPaperId) {
-              await assignPaperToLibraryCategory({
-                paperId: result.existingPaperId,
-                categoryId,
-              });
-            }
-          } else {
-            failedCount += 1;
-          }
-        }
-      }
-
-      const unfiledItems = filterZoteroItemsOutsideCollections(allZoteroItems, collectionItems);
-      unfiledCount = unfiledItems.length;
-
-      if (unfiledItems.length > 0) {
-        const unfiledCategoryId = await ensureTopLevelCategory(l('Zotero 未归档', 'Zotero Unfiled'));
-        const importableItems = unfiledItems.filter((item) => item.localPdfPath);
-        missingPdfCount += unfiledItems.length - importableItems.length;
-
-        if (importableItems.length > 0) {
-          const metadata = Object.fromEntries(
-            importableItems.map((item) => [item.localPdfPath as string, metadataFromZoteroItem(item)]),
-          );
-          const results = await importPdfsToLibrary({
-            paths: importableItems.map((item) => item.localPdfPath as string),
-            targetCategoryId: unfiledCategoryId,
-            importMode: 'copy',
-            source: 'zotero',
-            metadata,
-          });
-
-          for (const result of results) {
-            if (result.status === 'imported') {
-              importedCount += 1;
-            } else if (result.status === 'duplicate') {
-              duplicateCount += 1;
-
-              if (result.existingPaperId) {
-                await assignPaperToLibraryCategory({
-                  paperId: result.existingPaperId,
-                  categoryId: unfiledCategoryId,
-                });
-              }
-            } else {
-              failedCount += 1;
-            }
-          }
-        }
       }
 
       await refreshAll();
       setStatusMessage(
         l(
-          `Zotero 导入完成：${zoteroCollections.length} 个分类，${unfiledCount} 个未归档条目，导入 ${importedCount}，重复 ${duplicateCount}，失败 ${failedCount}，缺少本地 PDF ${missingPdfCount}。`,
-          `Zotero import finished: ${zoteroCollections.length} collections, ${unfiledCount} unfiled items, ${importedCount} imported, ${duplicateCount} duplicated, ${failedCount} failed, ${missingPdfCount} missing local PDFs.`,
+          `Zotero 导入完成：${summary.collectionsCount} 个分类，${summary.unfiledCount} 个未归档条目，导入 ${summary.importedCount}，重复 ${summary.duplicateCount}，失败 ${summary.failedCount}，缺少本地 PDF ${summary.missingPdfCount}。`,
+          `Zotero import finished: ${summary.collectionsCount} collections, ${summary.unfiledCount} unfiled items, ${summary.importedCount} imported, ${summary.duplicateCount} duplicated, ${summary.failedCount} failed, ${summary.missingPdfCount} missing local PDFs.`,
         ),
       );
     } catch (nextError) {
@@ -426,6 +508,7 @@ export function useImportFlow({
       setError(message);
       setStatusMessage(message);
     } finally {
+      zoteroSyncInFlightRef.current = false;
       setWorking(false);
     }
   };
@@ -518,16 +601,17 @@ export function useImportFlow({
 
       try {
         for (const draft of draftsToLookup) {
+          const title = draft.title.trim() || titleFromPdfPath(draft.path);
           let metadata = await lookupLiteratureMetadata({
-            doi: draft.doi || null,
-            title: draft.title || titleFromPdfPath(draft.path),
+            doi: draft.doi.trim() || null,
+            title,
             path: draft.path,
           });
 
           // 中文文献在 Crossref/OpenAlex 中通常检索不到，用 LLM 从首页文本提取作为兑底。
           if (!metadata && allowLlm) {
             metadata = await resolveLlmMetadataFallback({
-              title: draft.title || titleFromPdfPath(draft.path),
+              title,
               excerptText: importFirstPageTextRef.current.get(draft.path),
             });
 

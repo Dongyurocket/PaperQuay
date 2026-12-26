@@ -219,7 +219,10 @@ export function useBatchOperations({
 
     try {
       // 单事务批量写入，不再逐篇 IPC。
-      await batchUpdateLibraryPapers({ paperIds, isFavorite: favorite });
+      const result = await batchUpdateLibraryPapers({ paperIds, isFavorite: favorite });
+      for (const updatedPaper of result.papers ?? []) {
+        emitNativePaperUpdated(updatedPaper);
+      }
       await refreshAll();
       setStatusMessage(
         favorite
@@ -249,7 +252,10 @@ export function useBatchOperations({
     setBatchWorking(true);
     setError('');
     try {
-      await batchUpdateLibraryPapers({ paperIds, tier });
+      const result = await batchUpdateLibraryPapers({ paperIds, tier });
+      for (const updatedPaper of result.papers ?? []) {
+        emitNativePaperUpdated(updatedPaper);
+      }
       await refreshAll();
       setStatusMessage(
         tier

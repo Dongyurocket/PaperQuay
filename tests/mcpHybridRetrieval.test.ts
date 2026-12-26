@@ -30,8 +30,20 @@ function setupFixture({ extraDocuments = 0, chunksPerDocument = 0 } = {}) {
     ragDatabasePath: path.join(dataDir, 'paperquay-rag.sqlite'),
     notesDatabasePath: path.join(dataDir, 'paperquay-notes.sqlite'),
   };
-  // Library schema is only needed for rag_enabled lookups.
-  createLibraryStore(appPaths).close();
+  // Seed active papers in library DB so MCP active-paper allowlist recognizes fixture documents.
+  const libraryStore = createLibraryStore(appPaths);
+  const libDb = libraryStore.getDatabase();
+  const insertPaper = libDb.prepare(`
+    INSERT INTO papers (
+      id, title, imported_at, updated_at, reading_progress, is_favorite, source, sort_order, rag_enabled
+    ) VALUES (?, ?, 1, 1, 0, 0, 'local', ?, 1)
+  `);
+  insertPaper.run('doc-a', 'Transformer Paper', 0);
+  insertPaper.run('doc-b', 'Residual Paper', 1);
+  for (let documentIndex = 0; documentIndex < extraDocuments; documentIndex += 1) {
+    insertPaper.run(`bulk-${documentIndex}`, `Bulk Paper ${documentIndex}`, documentIndex + 2);
+  }
+  libraryStore.close();
 
   const ragDb = new DatabaseSync(appPaths.ragDatabasePath, { allowExtension: true });
   ragDb.enableLoadExtension(true);

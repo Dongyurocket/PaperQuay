@@ -1,5 +1,5 @@
 import { useState, type RefObject } from 'react';
-import { Camera, ImagePlus, Paperclip, Sparkles, X } from 'lucide-react';
+import { Camera, ImagePlus, Loader2, Paperclip, Plus, Sparkles, X, type LucideIcon } from 'lucide-react';
 import type {
   DocumentChatAttachment,
   QaQuickPromptTemplate,
@@ -13,6 +13,16 @@ import { isCloudQaEndpoint } from '../readerQaResearchUi';
 import type { AT_DIRECTIVE_HINTS, ReaderChatLocaleText } from './chatHelpers';
 
 const dismissedPrivacyModes = new Set<string>();
+
+/**
+ * Ensures quick template pill / slash command injections include a trailing space
+ * so slash-command autocomplete (`filterQuickTemplates` / `filterQaResearchSkills`)
+ * does not falsely reopen immediately after insertion.
+ */
+export function formatQuickTemplateInsertion(command: string): string {
+  const trimmed = command.trim();
+  return trimmed ? `${trimmed} ` : '';
+}
 
 export function formatResearchSkillBadge(
   skill: QaResearchSkill,
@@ -149,7 +159,10 @@ export function QaResearchModeBar({
         <div data-testid="qa-research-starters" className="flex w-full flex-wrap items-center gap-1.5 pt-0.5">
           {starterPrompts.slice(0, 2).map((item, idx) => {
             const label = l(item.label, item.labelEn ?? item.label);
-            const prompt = l(item.prompt, item.promptEn ?? item.prompt);
+            const rawPrompt = l(item.prompt, item.promptEn ?? item.prompt);
+            const prompt = /^\/\S+$/.test(rawPrompt.trim())
+              ? formatQuickTemplateInsertion(rawPrompt)
+              : rawPrompt;
             return (
               <button
                 key={`${skill.id}-starter-${idx}`}
@@ -181,19 +194,21 @@ export function QaResearchModeBar({
 
 export function QaSlashCommandMenu({
   l,
+  menuRef,
   matchingSkills,
   matchingQuickTemplates,
   selectedSlashIndex,
   onSelectIndex,
 }: {
   l: ReaderChatLocaleText;
+  menuRef?: RefObject<HTMLDivElement>;
   matchingSkills: QaResearchSkill[];
   matchingQuickTemplates: QaQuickPromptTemplate[];
   selectedSlashIndex: number;
   onSelectIndex: (index: number) => void;
 }) {
   return (
-    <div role="listbox" id="qa-slash-menu" aria-label={l('问答命令', 'QA commands')} className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-56 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
+    <div ref={menuRef} role="listbox" id="qa-slash-menu" aria-label={l('问答命令', 'QA commands')} className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-56 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
       {matchingSkills.length ? (
         <div className="px-2 py-1 text-[11px] font-semibold text-[var(--pq-text-faint)]">{l('科研模式', 'Research modes')}（{matchingSkills.length}）</div>
       ) : null}
@@ -356,7 +371,7 @@ export function QaEmptyResearchModeGrid({
         <span>{l('科研模式', 'Research modes')}</span>
         <span>{l('点选即启用', 'Click to activate')}</span>
       </div>
-      <div data-testid="qa-empty-research-modes" className="grid gap-2 sm:grid-cols-2">
+      <div data-testid="qa-empty-research-modes" className="pq-qa-empty-grid">
         {skills.map((skill) => {
           const active = activeResearchSkillId === skill.id;
           const summaryText = l(skill.summary ?? '', skill.summaryEn ?? skill.summary ?? '').trim();
@@ -367,15 +382,15 @@ export function QaEmptyResearchModeGrid({
               aria-pressed={active}
               onClick={() => onSelectSkill(skill.id)}
               className={cn(
-                'flex flex-col items-start rounded-xl border px-3 py-2.5 text-left transition',
+                'flex min-w-0 flex-col items-start break-words rounded-xl border px-3 py-2.5 text-left transition',
                 active
                   ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)]'
                   : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-accent-soft)]/60',
               )}
             >
-              <div className="flex w-full items-center gap-1.5">
+              <div className="flex min-w-0 w-full items-center gap-1.5">
                 <span className="shrink-0 font-mono text-xs font-semibold text-[var(--pq-accent)]">{skill.command}</span>
-                <span className="min-w-0 truncate text-xs font-semibold text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
+                <span className="min-w-0 break-words text-xs font-semibold text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
                 <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
                   {formatResearchSkillBadge(skill, l, { showMultiPaper: true })}
                 </span>
@@ -476,6 +491,146 @@ export function QaAtDirectiveMenu({
           <span className="min-w-0 flex-1 truncate text-[var(--pq-text-muted)]">{l(item.zh, item.en)}</span>
         </button>
       ))}
+    </div>
+  );
+}
+
+export function QaScreenshotCaptureBanner({
+  l,
+  onCancel,
+}: {
+  l: ReaderChatLocaleText;
+  onCancel: () => void;
+}) {
+  return (
+    <div
+      role="status"
+      data-testid="qa-screenshot-capturing"
+      className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2.5 py-1.5 text-xs text-[var(--pq-accent)]"
+    >
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" strokeWidth={1.9} />
+        <span className="truncate">
+          {l('正在等待系统截图…', 'Waiting for system screenshot…')}
+        </span>
+      </span>
+      <button
+        type="button"
+        onClick={onCancel}
+        aria-label={l('取消截图', 'Cancel screenshot')}
+        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--pq-accent-border)] bg-[var(--pq-surface-1)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-text)] transition hover:bg-[var(--pq-hover)]"
+      >
+        <X className="h-3 w-3" strokeWidth={2} />
+        <span>{l('取消', 'Cancel')}</span>
+      </button>
+    </div>
+  );
+}
+
+export interface QaOverflowActionItem {
+  key: string;
+  icon: LucideIcon;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  active?: boolean;
+}
+
+export function QaCompactActionsOverflowMenu({
+  l,
+  menuRef,
+  open,
+  skills,
+  activeResearchSkillId,
+  actions,
+  screenshotLoading,
+  onToggleOpen,
+  onClose,
+  onSelectSkill,
+}: {
+  l: ReaderChatLocaleText;
+  menuRef: RefObject<HTMLDivElement>;
+  open: boolean;
+  skills: QaResearchSkill[];
+  activeResearchSkillId?: string | null;
+  actions: readonly QaOverflowActionItem[];
+  screenshotLoading: boolean;
+  onToggleOpen: () => void;
+  onClose: () => void;
+  onSelectSkill: (skillId: string) => void;
+}) {
+  return (
+    <div ref={menuRef} className="relative shrink-0">
+      <button
+        type="button"
+        onClick={onToggleOpen}
+        title={l('更多操作', 'More actions')}
+        className="pq-icon-button h-10 w-10"
+        aria-label={l('更多操作', 'More actions')}
+        aria-expanded={open}
+      >
+        <Plus className="h-4 w-4" strokeWidth={1.8} />
+      </button>
+
+      {open ? (
+        <div
+          className="pq-card absolute bottom-full left-0 z-50 mb-2 max-h-[50vh] w-64 max-w-[calc(100vw-4rem)] overflow-y-auto p-2"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              onClose();
+              return;
+            }
+            if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+            event.preventDefault();
+            const buttons = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>('summary, button:not(:disabled)'),
+            ).filter(
+              (element) =>
+                element.tagName === 'SUMMARY' ||
+                !element.closest('details') ||
+                element.closest('details')?.open,
+            );
+            const index = buttons.indexOf(event.target as HTMLElement);
+            buttons[(index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+          }}
+        >
+          <QaCompactResearchModeDetails
+            l={l}
+            skills={skills}
+            activeResearchSkillId={activeResearchSkillId}
+            onSelectSkill={onSelectSkill}
+          />
+          {actions.map((action) => {
+            const Icon = action.icon;
+            const active = Boolean(action.active);
+
+            return (
+              <button
+                key={action.key}
+                type="button"
+                onClick={() => {
+                  onClose();
+                  action.onClick();
+                }}
+                disabled={Boolean(action.disabled)}
+                className={cn(
+                  'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition disabled:cursor-not-allowed disabled:opacity-50',
+                  active
+                    ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
+                    : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                )}
+              >
+                {action.key === 'screenshot' && screenshotLoading ? (
+                  <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.8} />
+                ) : (
+                  <Icon className="h-4 w-4" strokeWidth={1.8} />
+                )}
+                <span>{action.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }

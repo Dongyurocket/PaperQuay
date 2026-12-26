@@ -37,6 +37,8 @@ const ALLOWED_ENTRY_KINDS = new Set([
   'library-pdf',
   'translated-pdf',
   'mineru',
+  'parse-edits',
+  'screenshots',
   'notes-vault',
   'renderer-local-storage',
   'other',
@@ -344,7 +346,7 @@ function makeManifestEntry(descriptor, index, size, offset) {
   entry.index = index;
   entry.size = size;
   entry.sha256 = '';
-  entry.compression = entry.compression || 'none';
+  entry.compression ??= /\.(?:json|md|txt|sqlite)$/i.test(entry.packagePath) ? 'deflate-raw' : 'none';
   entry.dataOffset = offset;
   entry.dataLength = 0;
   entry.frameCount = 0;
@@ -941,7 +943,8 @@ async function processEntries(opened, { destinationDir, resolveDestination, onEn
           throw codedError('CHECKSUM_MISMATCH', `Plaintext SHA-256 mismatch for entry ${entry.index}`);
         }
         if (outputHandle) {
-          await outputHandle.sync();
+          // Private cache stages publish by directory rename after the complete package verifies.
+          if (entry.kind !== 'mineru' || !resolveDestination) await outputHandle.sync();
           await outputHandle.close();
           outputHandle = undefined;
           await publishExtractedFile(temporaryPath, outputPath);

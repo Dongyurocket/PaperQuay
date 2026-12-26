@@ -12,6 +12,7 @@ import {
 } from '../noteEditorUtils.ts';
 
 export interface NoteEditorDraftPersistenceOptions {
+  onOversize?: () => void;
   note: Note | null;
   loadedStateNoteId: string | null;
   currentSignature: string;
@@ -20,6 +21,7 @@ export interface NoteEditorDraftPersistenceOptions {
   title: string;
   tagText: string;
   color: string;
+  pageKind?: Note['pageKind'];
   editorSourceIdRef: MutableRefObject<string>;
   loadedNoteIdRef: MutableRefObject<string | null>;
   snapshotRef: MutableRefObject<EditorSnapshot>;
@@ -52,6 +54,7 @@ export interface NoteEditorDraftFlushState {
   title: string;
   tagText: string;
   color: string;
+  pageKind?: Note['pageKind'];
   dirty: boolean;
   currentSignature: string;
   appliedUpdatedAt: number | null;
@@ -97,6 +100,7 @@ export function resolveNoteEditorDraftFlush(
         title: state.title,
         tagText: state.tagText,
         color: state.color,
+        pageKind: state.pageKind,
         contentJson: liveSnapshot.contentJson,
         contentText: liveSnapshot.contentText,
       })
@@ -104,6 +108,7 @@ export function resolveNoteEditorDraftFlush(
     title: state.title,
     tagText: state.tagText,
     color: state.color,
+    pageKind: state.pageKind,
     snapshot: liveSnapshot,
     pendingAnchors,
     updatedAt: Date.now(),
@@ -115,6 +120,7 @@ export function resolveNoteEditorDraftFlush(
  * 只移动自 NoteEditor 的 effect，执行顺序与依赖保持不变。
  */
 export function useNoteEditorDraftPersistence({
+  onOversize,
   note,
   loadedStateNoteId,
   currentSignature,
@@ -123,6 +129,7 @@ export function useNoteEditorDraftPersistence({
   title,
   tagText,
   color,
+  pageKind,
   editorSourceIdRef,
   loadedNoteIdRef,
   snapshotRef,
@@ -144,9 +151,9 @@ export function useNoteEditorDraftPersistence({
   const previousAnchorsRef = useRef<NoteAnchor[]>([]);
   // 渲染值只能在 effect 里更新：切换笔记时 cleanup 先于新 effect 执行，
   // 那时这里必须仍是旧笔记的标题/标签，才能把草稿写回正确的笔记。
-  const latestRef = useRef({ note, title, tagText, color, dirty, currentSignature });
+  const latestRef = useRef({ note, title, tagText, color, pageKind, dirty, currentSignature });
   useEffect(() => {
-    latestRef.current = { note, title, tagText, color, dirty, currentSignature };
+    latestRef.current = { note, title, tagText, color, pageKind, dirty, currentSignature };
   });
 
   useEffect(() => {
@@ -156,6 +163,7 @@ export function useNoteEditorDraftPersistence({
       : [];
   }, [editorSourceIdRef, note?.id]);
 
+  const warned = useRef(false);
   const writePendingDraft = useCallback((payload: NoteEditorDraft, snapshotOverride?: EditorSnapshot) => {
     // 只补全 HTML/字数；锚点已在 effect 中按当前笔记计算并捕获。
     // 仅在 payload 属于当前编辑器所持有的笔记时才冲刷，避免切换笔记时
@@ -166,11 +174,13 @@ export function useNoteEditorDraftPersistence({
         ? provider()
         : payload.snapshot);
     previousAnchorsRef.current = payload.pendingAnchors;
-    writeNoteEditorDraft(editorSourceIdRef.current, {
+    const oversized = writeNoteEditorDraft(editorSourceIdRef.current, {
       ...payload,
       snapshot,
     });
-  }, [editorNoteIdRef, editorSourceIdRef]);
+    if (oversized && !warned.current) onOversize?.();
+    warned.current = Boolean(oversized);
+  }, [editorNoteIdRef, editorSourceIdRef, onOversize]);
 
   const flushDraft = useCallback((
     liveSnapshot?: EditorSnapshot,
@@ -191,6 +201,7 @@ export function useNoteEditorDraftPersistence({
       title: state.title,
       tagText: state.tagText,
       color: state.color,
+      pageKind: state.pageKind,
       dirty: state.dirty,
       currentSignature: state.currentSignature,
       appliedUpdatedAt: appliedUpdatedAtRef.current,
@@ -239,6 +250,7 @@ export function useNoteEditorDraftPersistence({
       title,
       tagText,
       color,
+      pageKind,
       dirty,
       currentSignature,
       appliedUpdatedAt: appliedUpdatedAtRef.current,
@@ -260,7 +272,7 @@ export function useNoteEditorDraftPersistence({
     }, 300);
 
     return () => window.clearTimeout(timer);
-  }, [appliedUpdatedAtRef, color, currentSignature, dirty, editorSourceIdRef, lastSavedSignatureRef, loadedNoteIdRef, loadedStateNoteId, note, note?.id, note?.updatedAt, pendingAnchorsRef, pendingDraftRef, restoringDraftRef, revision, snapshotRef, tagText, title, writePendingDraft]);
+  }, [appliedUpdatedAtRef, color, pageKind, currentSignature, dirty, editorSourceIdRef, lastSavedSignatureRef, loadedNoteIdRef, loadedStateNoteId, note, note?.id, note?.updatedAt, pendingAnchorsRef, pendingDraftRef, restoringDraftRef, revision, snapshotRef, tagText, title, writePendingDraft]);
 
   // 卸载或切换笔记时立即冲刷未落盘的草稿，避免防抖窗口内丢失编辑。
   useEffect(() => () => {

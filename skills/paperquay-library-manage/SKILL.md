@@ -16,6 +16,7 @@ description: PaperQuay 本地文库管理：导入 PDF、修改文献元数据�
 - **RAG 净度治理**：`set_papers_rag_enabled` 与 `batch_update_papers` 中的 `ragEnabled` 均为**无损开关**（保留向量索引、PDF、MinerU 缓存与笔记），切勿误述为删除索引。批量分档与去噪先读 `references/tiering-and-rag-hygiene.md`。
 - **译版附件**：`attach_translated_pdf`、`remove_translated_pdf`。需要版面保留全文翻译时，先用 `get_paper_details` 获取原文 `storedPath`，再交由 `retainpdf` MCP 服务（RetainPDF v5.2.0+）执行翻译、页级预览、原地重渲染与下载（PaperQuay MCP 不重复封装 PDF 翻译工具）；完成后用 `attach_translated_pdf` 挂回文库（按需传 `language` 如 `zh-CN`、双栏对照版传 `variant: "sbs"`，应用运行时带齐 `expectedUpdatedAt`）。
 - **PDF 文件名规范化**：先只读调用 `preview_pdf_filename_normalization` 预览原/译版目标名与跳过/阻塞项并取得 `planHash`，经确认后再用 `normalize_pdf_filenames` 执行或按 `rollbackOperationId` 撤销。外部非受管路径与共享物理路径默认跳过。
+- **作者别名消歧**：先用 `list_author_aliases` 审查已存规则与疑似同名变体簇（含东亚连写/连字符变体、论文数、机构与 ORCID），经人工确认后再用 `manage_author_alias`（`upsert`/`delete`）持久化或移除归并规则。
 - **删除文献**：先 `preview_delete_papers` 呈现影响并取得确认，再用有效 `previewVersion` 调用 `delete_papers`。
 
 ## 写入红线与完成判据

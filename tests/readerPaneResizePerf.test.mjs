@@ -131,6 +131,7 @@ const PERF_HOOK_SCRIPT = String.raw`
       const resizingRoot = document.querySelector('[data-pane-resizing]');
       const readerLayout = document.querySelector('[data-reader-layout]');
       const readerPane = readerLayout?.querySelector('.reader-left-pane');
+      const readerGuide = readerLayout?.querySelector('[data-reader-split-guide]');
       const page = readerPane?.querySelector('.page');
       const pdfViewer = readerPane?.querySelector('.pdfViewer');
       const assistantPane = document.querySelector(
@@ -161,6 +162,8 @@ const PERF_HOOK_SCRIPT = String.raw`
         resizeKind: resizingRoot?.getAttribute('data-pane-resizing') ?? null,
         layoutWidth: document.querySelector('[data-reader-layout]')?.getBoundingClientRect().width ?? 0,
         readingPaneWidth: readerPane?.getBoundingClientRect().width ?? 0,
+        readingGuideTransform: readerGuide?.style.transform ?? '',
+        readingGuideRatio: readerGuide?.getAttribute('data-preview-ratio') ?? '',
         assistantPaneWidth,
         assistantContentWidth: assistantContent?.getBoundingClientRect().width ?? 0,
         assistantFillTransform: assistantFill?.style.transform ?? '',
@@ -766,16 +769,34 @@ test('reader three-column drag: coalesced preview, zero content churn, bounded l
         const expectedPaneDelta = scenario.name === 'reading'
           ? (direction > 0 ? -DRAG_AMPLITUDE : DRAG_AMPLITUDE)
           : (direction > 0 ? DRAG_AMPLITUDE : -DRAG_AMPLITUDE);
-        const previewPaneDelta = scenario.name === 'reading'
-          ? drag.beforeUp.readingPaneWidth - drag.before.readingPaneWidth
-          : drag.beforeUp.assistantPaneWidth - drag.before.assistantPaneWidth;
-        assert.ok(
-          Math.sign(previewPaneDelta) === Math.sign(expectedPaneDelta) &&
-            Math.abs(previewPaneDelta) >= 80,
-          `${scenario.name}: live preview did not follow the pointer: ` +
-            `${drag.before.readingPaneWidth}/${drag.before.assistantPaneWidth} -> ` +
-            `${drag.beforeUp.readingPaneWidth}/${drag.beforeUp.assistantPaneWidth}`,
-        );
+        if (scenario.name === 'reading') {
+          assert.ok(
+            Math.abs(drag.beforeUp.readingPaneWidth - drag.before.readingPaneWidth) < 1,
+            `reading: panes must stay unclipped without layout width mutation during drag (${drag.before.readingPaneWidth} -> ${drag.beforeUp.readingPaneWidth})`,
+          );
+          assert.match(
+            drag.beforeUp.readingGuideTransform,
+            /translate3d\(\d+px,\s*0px,\s*0px\)/,
+            `reading: GPU translate3d divider guide must track pointer during drag (got "${drag.beforeUp.readingGuideTransform}")`,
+          );
+          const guideXMatch = drag.beforeUp.readingGuideTransform.match(/translate3d\((\d+)px/);
+          const guideX = guideXMatch ? Number(guideXMatch[1]) : 0;
+          const previewGuideDelta = guideX - drag.before.readingPaneWidth;
+          assert.ok(
+            Math.sign(previewGuideDelta) === Math.sign(expectedPaneDelta) &&
+              Math.abs(previewGuideDelta) >= 80,
+            `reading: divider guide did not follow pointer: initialWidth=${drag.before.readingPaneWidth} guideX=${guideX}`,
+          );
+        } else {
+          const previewPaneDelta = drag.beforeUp.assistantPaneWidth - drag.before.assistantPaneWidth;
+          assert.ok(
+            Math.sign(previewPaneDelta) === Math.sign(expectedPaneDelta) &&
+              Math.abs(previewPaneDelta) >= 80,
+            `${scenario.name}: live preview did not follow the pointer: ` +
+              `${drag.before.readingPaneWidth}/${drag.before.assistantPaneWidth} -> ` +
+              `${drag.beforeUp.readingPaneWidth}/${drag.beforeUp.assistantPaneWidth}`,
+          );
+        }
         assert.ok(
           Math.abs(drag.beforeUp.pageWidth - drag.before.pageWidth) < 1,
           `${scenario.name}: PDF page size updated during drag (${drag.before.pageWidth} -> ${drag.beforeUp.pageWidth})`,

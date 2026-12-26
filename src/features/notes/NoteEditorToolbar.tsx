@@ -1,3 +1,4 @@
+import { safeNoteUrl } from './notesTiptap';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Editor } from '@tiptap/core';
@@ -21,6 +22,7 @@ import {
   Quote,
   Redo2,
   Sigma,
+  SquareSigma,
   Strikethrough,
   Table2,
   Undo2,
@@ -161,7 +163,7 @@ export function NoteEditorToolbar({
   const [referenceQuery, setReferenceQuery] = useState('');
   const [referenceListHint, setReferenceListHint] = useState('');
   const [inputMenu, setInputMenu] = useState<null | {
-    kind: 'link' | 'image' | 'math';
+    kind: 'link' | 'image' | 'math' | 'blockMath';
     value: string;
   }>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -350,7 +352,7 @@ export function NoteEditorToolbar({
       setTableMenuPosition(getFloatingMenuPosition(tableButtonRef.current, TABLE_MENU_WIDTH, TABLE_MENU_HEIGHT));
     }
   };
-  const openInputMenu = (kind: 'link' | 'image' | 'math') => {
+  const openInputMenu = (kind: 'link' | 'image' | 'math' | 'blockMath') => {
     const previousUrl = kind === 'link'
       ? String(editor.getAttributes('link').href ?? '')
       : '';
@@ -358,7 +360,7 @@ export function NoteEditorToolbar({
     setTableOpen(false);
     setTemplateOpen(false);
     if (referencePickerOpen) closeReferencePicker();
-    setInputMenu({ kind, value: kind === 'math' ? 'E = mc^2' : previousUrl });
+    setInputMenu({ kind, value: kind === 'math' || kind === 'blockMath' ? 'E = mc^2' : previousUrl });
   };
   const insertTemplate = (template: NoteTemplate) => {
     chain().insertContent([...templateContentForLocale(template, locale), paragraphNode()]).run();
@@ -401,6 +403,11 @@ export function NoteEditorToolbar({
     if (!inputMenu) return;
 
     const value = inputMenu.value.trim();
+    if (value && (inputMenu.kind === 'image' || inputMenu.kind === 'link') &&
+        !safeNoteUrl(value, inputMenu.kind === 'image')) {
+      toast.error(l('请输入安全的链接或图片地址。', 'Enter a safe link or image URL.'));
+      return;
+    }
     if (inputMenu.kind === 'link') {
       if (!value) {
         chain().unsetLink().run();
@@ -410,7 +417,8 @@ export function NoteEditorToolbar({
     } else if (inputMenu.kind === 'image') {
       if (value) chain().setImage({ src: value }).run();
     } else if (value) {
-      chain().insertInlineMath({ latex: value }).run();
+      if (inputMenu.kind === 'blockMath') chain().insertBlockMath({ latex: value }).run();
+      else chain().insertInlineMath({ latex: value }).run();
     }
 
     setInputMenu(null);
@@ -651,6 +659,9 @@ export function NoteEditorToolbar({
       </div>
       <ToolbarButton buttonRef={mathButtonRef} title={l('公式', 'Math')} onClick={() => openInputMenu('math')}>
         <Sigma className="h-3.5 w-3.5" strokeWidth={1.8} />
+      </ToolbarButton>
+      <ToolbarButton title={l('独立公式', 'Block math')} onClick={() => openInputMenu('blockMath')}>
+        <SquareSigma className="h-3.5 w-3.5" strokeWidth={1.8} />
       </ToolbarButton>
       <ToolbarButton buttonRef={linkButtonRef} title={l('链接', 'Link')} active={editorState.isLink} onClick={() => openInputMenu('link')}>
         <Link2 className="h-3.5 w-3.5" strokeWidth={1.8} />

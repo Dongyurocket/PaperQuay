@@ -2,7 +2,7 @@ import type { Editor } from '@tiptap/core';
 import { Table } from '@tiptap/extension-table';
 import type { ResolvedPos } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
-import { cellAround, cellNear, tableEditingKey } from '@tiptap/pm/tables';
+import { CellSelection, cellAround, cellNear, tableEditingKey } from '@tiptap/pm/tables';
 import type { EditorView } from '@tiptap/pm/view';
 import { Plus, Table2, Trash2 } from 'lucide-react';
 import type { ReactNode } from 'react';
@@ -129,7 +129,7 @@ function createTableCellTextSelection(view: EditorView, pointer: TableCellPointe
 
 export function setTableCellTextSelection(view: EditorView, pointer: TableCellPointer) {
   window.requestAnimationFrame(() => {
-    if (!view.dom.isConnected) return;
+    if (!view.dom.isConnected || view.state.selection instanceof CellSelection || !view.state.selection.empty) return;
 
     const selection = createTableCellTextSelection(view, pointer);
     if (!selection) return;
@@ -146,24 +146,9 @@ export function setTableCellTextSelection(view: EditorView, pointer: TableCellPo
 
 export function createTableCellEditorProps() {
   return {
-    handleDOMEvents: {
-      mousedown: (view: EditorView, event: Event) => {
-        if (!(event instanceof MouseEvent) || !isTableCellEditClick(event)) return false;
-
-        const cell = getClickedTableCell(event);
-        if (!cell) return false;
-
-        setTableCellTextSelection(view, {
-          cell,
-          clientX: event.clientX,
-          clientY: event.clientY,
-        });
-
-        return true;
-      },
-    },
+    // Let tableEditing own mousedown and drag. Only repair a completed single click.
     handleClick: (view: EditorView, _position: number, event: MouseEvent) => {
-      if (!isTableCellEditClick(event)) return false;
+      if (event.shiftKey || !isTableCellEditClick(event)) return false;
 
       const cell = getClickedTableCell(event);
       if (!cell) return false;

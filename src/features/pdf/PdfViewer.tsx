@@ -1,20 +1,29 @@
 import {
   memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Images, ListTree } from 'lucide-react';
+import { Bookmark, Images, ListTree } from 'lucide-react';
 import 'pdfjs-dist/web/pdf_viewer.css';
 import EmptyState from '../../components/EmptyState';
 import { ContextMenu } from '../../components/ContextMenu';
+import {
+  getPdfReadingAppearancePreference,
+  savePdfReadingAppearancePreference,
+  subscribeAppSettings,
+} from '../../app/settings/appSettingsCache';
+import { registerCommands } from '../../ui/commands';
 import type { MineruOutlineIndexItem } from '../reader/mineruSegments.ts';
 import type {
   PaperAnnotation,
+  PdfAreaCaptureResult,
   PdfBlockSelectContext,
   PdfHighlightTarget,
+  PdfReadingAppearance,
   PdfReadingHeatmap,
   PdfScrollPosition,
   PdfSource,
@@ -24,8 +33,20 @@ import type {
 import { cn } from '../../utils/cn';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { emitToast, emitToastDismiss } from '../../ui/toastBridge';
-import { loadPdfAnnotationToolColors } from './annotationColors';
+import { PdfAnnotationsBookmarksSidebar } from './PdfAnnotationsBookmarksSidebar';
+import { PdfAnnotationLayer, PdfSelectionActions, usePdfNotes, exportFlattenedPdf } from './PdfAnnotationLayer';
+import { loadPdfAnnotationToolColors, PDF_ANNOTATION_COLOR_PRESETS } from './annotationColors';
 import { buildPdfJsDocumentInit, getPdfSourceSignature } from './pdfDocumentSource';
+import { PdfAreaCropOverlay } from './PdfAreaCropOverlay';
+import {
+  dispatchPdfFindClose,
+  dispatchPdfFindQuery,
+  INITIAL_PDF_FIND_MATCH_STATE,
+  normalizePdfFindMatchesCount,
+  PdfFindBar,
+  reducePdfFindControlState,
+  type PdfFindMatchState,
+} from './PdfFindBar';
 import { PdfPageOverlay } from './PdfPageOverlay';
 import { PdfReadingHeatmapBar } from './PdfReadingHeatmapBar';
 import { PdfThumbnailSidebar } from './PdfThumbnailSidebar';
@@ -49,10 +70,20 @@ import { isPaneResizeActive, RESIZE_END_EVENT } from '../../ui/paneResizeSession
 
 let pdfViewerToastSequence = 0;
 
+export interface PdfViewerZoomController {
+  zoomIn: () => void;
+  zoomOut: () => void;
+  setZoomPreset: (preset: PdfZoomPreset) => void;
+}
+
 interface PdfViewerProps {
   pane?: 'reader' | 'compare-original' | 'compare-translated';
   onPageCountChange?: (pageCount: number) => void;
   onDocumentErrorChange?: (error: string) => void;
+  /** 外部紧凑工具栏（如双 PDF 对照译文栏）使用的缩放控制句柄 */
+  zoomControllerRef?: { current: PdfViewerZoomController | null };
+  /** 实时回传 PDF.js 缩放文案，供外部紧凑工具栏显示 */
+  onZoomLabelChange?: (zoomLabel: string) => void;
   source: PdfSource;
   pdfData: Uint8Array | null;
   scrollPosition?: PdfScrollPosition | null;
@@ -80,6 +111,10 @@ interface PdfViewerProps {
   active?: boolean;
   enableReadingHeatmap?: boolean;
   softPageShadow: boolean;
+  readingAppearance?: PdfReadingAppearance;
+  onReadingAppearanceChange?: (appearance: PdfReadingAppearance) => void;
+  onCaptureAreaToQa?: (capture: PdfAreaCaptureResult) => void;
+  onCaptureAreaToNote?: (capture: PdfAreaCaptureResult) => void;
   onBlockHover: (block: PositionedMineruBlock | null) => void;
   onBlockSelect: (block: PositionedMineruBlock, context?: PdfBlockSelectContext) => void;
   /** 目录点击 MinerU 标题块时的跳转（父级复用结构块点击的激活+双侧同步逻辑） */
@@ -100,6 +135,8 @@ function PdfViewer({
   pane = 'reader',
   onPageCountChange,
   onDocumentErrorChange,
+  zoomControllerRef,
+  onZoomLabelChange,
   source,
   pdfData,
   scrollPosition = null,
@@ -125,6 +162,10 @@ function PdfViewer({
   active = true,
   enableReadingHeatmap = true,
   softPageShadow,
+  readingAppearance,
+  onReadingAppearanceChange,
+  onCaptureAreaToQa,
+  onCaptureAreaToNote,
   onBlockHover,
   onBlockSelect,
   onOutlineNavigateBlock,
@@ -168,6 +209,35 @@ function PdfViewer({
   const [hasSelectedEditor, setHasSelectedEditor] = useState(false);
   const [annotationColors, setAnnotationColors] = useState(() => loadPdfAnnotationToolColors());
   const [outlineCollapsedIds, setOutlineCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findMatchState, setFindMatchState] = useState<PdfFindMatchState>(INITIAL_PDF_FIND_MATCH_STATE);
+  const [findFocusSignal, setFindFocusSignal] = useState(0);
+  const [areaCropActive, setAreaCropActive] = useState(false);
+  const findSourceTokenRef = useRef({});
+  const findQueryRef = useRef('');
+  findQueryRef.current = findQuery;
+  const [cachedReadingAppearance, setCachedReadingAppearance] = useState<PdfReadingAppearance>(
+    () => getPdfReadingAppearancePreference(),
+  );
+  useEffect(() => {
+    setCachedReadingAppearance(getPdfReadingAppearancePreference());
+    return subscribeAppSettings(() => {
+      setCachedReadingAppearance(getPdfReadingAppearancePreference());
+    });
+  }, []);
+  const resolvedReadingAppearance: PdfReadingAppearance = readingAppearance ?? cachedReadingAppearance;
+  const handleReadingAppearanceChange = useCallback(
+    (nextAppearance: PdfReadingAppearance) => {
+      if (onReadingAppearanceChange) {
+        onReadingAppearanceChange(nextAppearance);
+      } else {
+        void savePdfReadingAppearancePreference(nextAppearance);
+      }
+    },
+    [onReadingAppearanceChange],
+  );
 
   // 每个 PdfViewer 实例独立的 toast key：多个标签页或对照窗格同时翻译时互不覆盖。
   const translationToastKeyRef = useRef('');
@@ -230,12 +300,22 @@ function PdfViewer({
     viewerRef,
   });
 
+  const { paperId, notes } = usePdfNotes(active && pane !== 'compare-translated');
+  const [marksOpen, setMarksOpen] = useState(false);
+  const [excerpt, setExcerpt] = useState<TextSelectionPayload | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const highlightRef = useRef<(() => void) | null>(null);
+  const capture = useCallback((payload:TextSelectionPayload) => {
+    setExcerpt(paperId && payload.pdfLocation?.bbox ? payload : null);
+    onTextSelect?.(payload);
+  }, [paperId, onTextSelect]);
+  useEffect(() => { setExcerpt(null); }, [paperId, sourceSignature]);
   const selection = usePdfSelection({
     active,
     activeRef,
     containerRef,
     editorToolRef,
-    onTextSelect,
+    onTextSelect: paperId ? capture : onTextSelect,
   });
 
   const overlay = usePdfBlockOverlay({
@@ -332,6 +412,22 @@ function PdfViewer({
     source,
   });
 
+  async function sharePdf() {
+    const pdf = lifecycle.pdfDocumentRef.current;
+    if (!pdf || exporting) return;
+    setExporting(true);
+    try {
+      lifecycle.annotationEditorUiManagerRef.current?.commitOrRemove?.();
+      const path = await exportFlattenedPdf(pdf, paperId, currentPdfName, defaultSaveDirectory,
+        [originalPdfPath, source?.kind === 'local-path' ? source.path : ''], l);
+      if (path) emitToast({tone:'success', message:l('已导出压平标注 PDF','Flattened PDF exported')});
+    } catch (error) {
+      emitToast({tone:'error', message:l('导出失败','Export failed') + ' · ' + String(error)});
+    } finally {
+      setExporting(false);
+    }
+  }
+
   const thumbnails = usePdfThumbnails({
     active,
     currentPage,
@@ -407,13 +503,228 @@ function PdfViewer({
       pendingPdfZoomFlushRef.current = false;
     };
   }, []);
-  const runPdfZoomAction = (action: () => void) => {
+  const runPdfZoomAction = useCallback((action: () => void) => {
     if (isPaneResizeActive()) {
       pendingPdfZoomActionsRef.current.push(action);
       return;
     }
     action();
-  };
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    runPdfZoomAction(() => {
+      const pdfViewer = lifecycle.pdfViewerRef.current;
+      if (!pdfViewer) return;
+      if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => viewer.increaseScale?.())) {
+        pdfViewer.increaseScale?.();
+      }
+    });
+  }, [lifecycle.pdfViewerRef, overlay, runPdfZoomAction]);
+
+  const handleZoomOut = useCallback(() => {
+    runPdfZoomAction(() => {
+      const pdfViewer = lifecycle.pdfViewerRef.current;
+      if (!pdfViewer) return;
+      if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => viewer.decreaseScale?.())) {
+        pdfViewer.decreaseScale?.();
+      }
+    });
+  }, [lifecycle.pdfViewerRef, overlay, runPdfZoomAction]);
+
+  const handleZoomPresetChange = useCallback((preset: PdfZoomPreset) => {
+    runPdfZoomAction(() => {
+      const pdfViewer = lifecycle.pdfViewerRef.current;
+
+      if (!pdfViewer) {
+        return;
+      }
+
+      const scaleValue = getPdfZoomPresetValue(preset);
+      if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => {
+        viewer.currentScaleValue = scaleValue;
+        viewer.update?.();
+      })) {
+        pdfViewer.currentScaleValue = scaleValue;
+        pdfViewer.update?.();
+      }
+      lifecycle.setZoomLabel(
+        preset === 'page-width'
+          ? l('适合宽度', 'Fit width')
+          : preset === 'page-fit'
+            ? l('适合页面', 'Fit page')
+            : '100%',
+      );
+    });
+  }, [l, lifecycle, overlay, runPdfZoomAction]);
+
+  useEffect(() => {
+    if (!zoomControllerRef) return undefined;
+    zoomControllerRef.current = {
+      zoomIn: handleZoomIn,
+      zoomOut: handleZoomOut,
+      setZoomPreset: handleZoomPresetChange,
+    };
+    return () => {
+      zoomControllerRef.current = null;
+    };
+  }, [handleZoomIn, handleZoomOut, handleZoomPresetChange, zoomControllerRef]);
+
+  useEffect(() => {
+    onZoomLabelChange?.(lifecycle.zoomLabel);
+  }, [lifecycle.zoomLabel, onZoomLabelChange]);
+
+  const openFindBar = useCallback(() => {
+    setFindOpen(true);
+    setFindFocusSignal((current) => current + 1);
+  }, []);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    setFindMatchState(INITIAL_PDF_FIND_MATCH_STATE);
+    dispatchPdfFindClose(lifecycle.eventBusRef.current, findSourceTokenRef.current);
+  }, [lifecycle.eventBusRef]);
+
+  const handleToggleFind = useCallback(() => {
+    if (findOpen) {
+      closeFindBar();
+    } else {
+      openFindBar();
+    }
+  }, [closeFindBar, findOpen, openFindBar]);
+
+  const handleFindQueryChange = useCallback(
+    (nextQuery: string) => {
+      setFindQuery(nextQuery);
+      if (!nextQuery.trim()) {
+        setFindMatchState(INITIAL_PDF_FIND_MATCH_STATE);
+        dispatchPdfFindClose(lifecycle.eventBusRef.current, findSourceTokenRef.current);
+        return;
+      }
+      setFindMatchState((current) => ({ ...current, pending: true, notFound: false }));
+      dispatchPdfFindQuery(lifecycle.eventBusRef.current, {
+        source: findSourceTokenRef.current,
+        type: '',
+        query: nextQuery,
+        caseSensitive: findCaseSensitive,
+      });
+    },
+    [findCaseSensitive, lifecycle.eventBusRef],
+  );
+
+  const handleToggleFindCaseSensitive = useCallback(() => {
+    const nextCaseSensitive = !findCaseSensitive;
+    setFindCaseSensitive(nextCaseSensitive);
+    if (!findQuery.trim()) {
+      return;
+    }
+    setFindMatchState((current) => ({ ...current, pending: true, notFound: false }));
+    dispatchPdfFindQuery(lifecycle.eventBusRef.current, {
+      source: findSourceTokenRef.current,
+      type: 'casesensitivitychange',
+      query: findQuery,
+      caseSensitive: nextCaseSensitive,
+    });
+  }, [findCaseSensitive, findQuery, lifecycle.eventBusRef]);
+
+  const handleFindStep = useCallback(
+    (findPrevious: boolean) => {
+      if (!findQuery.trim()) {
+        return;
+      }
+      dispatchPdfFindQuery(lifecycle.eventBusRef.current, {
+        source: findSourceTokenRef.current,
+        type: 'again',
+        query: findQuery,
+        caseSensitive: findCaseSensitive,
+        findPrevious,
+      });
+    },
+    [findCaseSensitive, findQuery, lifecycle.eventBusRef],
+  );
+
+  const handleFindNext = useCallback(() => {
+    handleFindStep(false);
+  }, [handleFindStep]);
+
+  const handleFindPrevious = useCallback(() => {
+    handleFindStep(true);
+  }, [handleFindStep]);
+
+  useEffect(() => {
+    setFindOpen(false);
+    setFindQuery('');
+    setFindMatchState(INITIAL_PDF_FIND_MATCH_STATE);
+    setAreaCropActive(false);
+  }, [sourceSignature]);
+
+  useEffect(() => {
+    const eventBus = lifecycle.eventBusRef.current;
+    if (!eventBus || typeof eventBus.on !== 'function') {
+      return undefined;
+    }
+
+    const handleMatchesCount = (event: { matchesCount?: { current?: number; total?: number } }) => {
+      if (!findQueryRef.current.trim()) {
+        setFindMatchState(INITIAL_PDF_FIND_MATCH_STATE);
+        return;
+      }
+      const { current, total } = normalizePdfFindMatchesCount(event.matchesCount);
+      setFindMatchState((previous) => ({
+        ...previous,
+        current,
+        total,
+        notFound: total === 0 && !previous.pending,
+      }));
+    };
+
+    const handleControlState = (event: {
+      state?: number;
+      matchesCount?: { current?: number; total?: number };
+    }) => {
+      setFindMatchState((previous) =>
+        reducePdfFindControlState(previous, event, findQueryRef.current.trim().length > 0),
+      );
+    };
+
+    eventBus.on('updatefindmatchescount', handleMatchesCount);
+    eventBus.on('updatefindcontrolstate', handleControlState);
+    return () => {
+      eventBus.off?.('updatefindmatchescount', handleMatchesCount);
+      eventBus.off?.('updatefindcontrolstate', handleControlState);
+    };
+  }, [lifecycle.eventBusRef, lifecycle.pageCount, sourceSignature]);
+
+  useEffect(() => {
+    if (!active || hideToolbar || !documentInit) {
+      return undefined;
+    }
+
+    return registerCommands([{
+      id: 'pdf.find-in-document',
+      title: l('在 PDF 中查找', 'Find in PDF'),
+      group: l('阅读器', 'Reader'),
+      shortcut: 'mod+f',
+      allowInEditable: true,
+      isAvailable: () => activeRef.current && !hideToolbar && Boolean(documentInit),
+      run: () => openFindBar(),
+    }]);
+  }, [active, documentInit, hideToolbar, l, openFindBar]);
+
+  const handleToggleAreaCrop = useCallback(() => {
+    setAreaCropActive((current) => {
+      const next = !current;
+      if (next) {
+        annotationsState.setEditorTool('none');
+      }
+      return next;
+    });
+  }, [annotationsState]);
+
+  useEffect(() => {
+    if (annotationsState.editorTool !== 'none' && areaCropActive) {
+      setAreaCropActive(false);
+    }
+  }, [annotationsState.editorTool, areaCropActive]);
 
   if (!source && !pdfData) {
     return (
@@ -445,77 +756,50 @@ function PdfViewer({
   const readingHeatmapToggleLabel = showReadingHeatmapBar
     ? l('隐藏阅读热力进度', 'Hide reading heat progress')
     : l('显示阅读热力进度', 'Show reading heat progress');
+  const preset = PDF_ANNOTATION_COLOR_PRESETS.find(item => item.highlightHex === annotationColors.highlight);
   const allowLinkedInteractions =
-    annotationsState.editorTool === 'none' && !selection.hasLiveTextSelection;
+    !areaCropActive && annotationsState.editorTool === 'none' && !selection.hasLiveTextSelection;
 
   return (
     <div
       className="paperquay-pdf-linked flex h-full min-h-0 flex-col bg-[var(--pq-bg)]"
       data-soft-shadow={softPageShadow ? 'true' : 'false'}
+      data-pdf-appearance={resolvedReadingAppearance}
+      data-pdf-area-crop={areaCropActive ? 'true' : 'false'}
       data-pdf-phase={lifecycle.documentError ? 'error' : lifecycle.firstPageRendered ? 'page-rendered' : lifecycle.pageCount ? 'document-ready' : 'loading-document'}
     >
       <PdfViewerToolbar
         activeColorTool={annotationsState.activeColorTool}
         annotationColors={annotationColors}
+        areaCropActive={areaCropActive}
         canShowReadingHeatmapBar={canShowReadingHeatmapBar}
         currentPage={currentPage}
         editorTool={annotationsState.editorTool}
         enableReadingHeatmap={enableReadingHeatmap}
-        hasLiveTextSelection={selection.hasLiveTextSelection}
+        findOpen={findOpen}
+        hasLiveTextSelection={paperId ? !!excerpt : selection.hasLiveTextSelection}
         hasSelectedEditor={hasSelectedEditor}
         hideToolbar={hideToolbar}
         l={l}
         loading={lifecycle.loading}
         onActiveColorToolChange={annotationsState.setActiveColorTool}
         onAnnotationToolColorChange={annotationsState.updateAnnotationToolColor}
-        onCreateHighlight={annotationsState.handleCreatePdfHighlight}
+        onCreateHighlight={paperId ? () => highlightRef.current?.() : annotationsState.handleCreatePdfHighlight}
         onDeleteSelected={annotationsState.handleDeleteSelected}
         onEditorToolChange={annotationsState.setEditorTool}
-        onSave={annotationsState.handleSave}
+        onReadingAppearanceChange={handleReadingAppearanceChange}
+        onSave={sharePdf}
         onScrollToPage={scroll.scrollToPage}
+        onToggleAreaCrop={handleToggleAreaCrop}
+        onToggleFind={handleToggleFind}
         onToggleReadingHeatmapBar={() => scroll.setReadingHeatmapBarVisible((current) => !current)}
-        onZoomIn={() => runPdfZoomAction(() => {
-          const pdfViewer = lifecycle.pdfViewerRef.current;
-          if (!pdfViewer) return;
-          if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => viewer.increaseScale?.())) {
-            pdfViewer.increaseScale?.();
-          }
-        })}
-        onZoomOut={() => runPdfZoomAction(() => {
-          const pdfViewer = lifecycle.pdfViewerRef.current;
-          if (!pdfViewer) return;
-          if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => viewer.decreaseScale?.())) {
-            pdfViewer.decreaseScale?.();
-          }
-        })}
-        onZoomPresetChange={(preset: PdfZoomPreset) => {
-          runPdfZoomAction(() => {
-            const pdfViewer = lifecycle.pdfViewerRef.current;
-
-            if (!pdfViewer) {
-              return;
-            }
-
-            const scaleValue = getPdfZoomPresetValue(preset);
-            if (!overlay.finalizePdfZoomAction(pdfViewer, (viewer) => {
-              viewer.currentScaleValue = scaleValue;
-              viewer.update?.();
-            })) {
-              pdfViewer.currentScaleValue = scaleValue;
-              pdfViewer.update?.();
-            }
-            lifecycle.setZoomLabel(
-              preset === 'page-width'
-                ? l('适合宽度', 'Fit width')
-                : preset === 'page-fit'
-                  ? l('适合页面', 'Fit page')
-                  : '100%',
-            );
-          });
-        }}
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
+        onZoomPresetChange={handleZoomPresetChange}
         pageCount={lifecycle.pageCount}
+        readingAppearance={resolvedReadingAppearance}
         readingHeatmapToggleLabel={readingHeatmapToggleLabel}
-        saving={annotationsState.saving}
+        saving={exporting}
         showReadingHeatmapBar={showReadingHeatmapBar}
         translating={translating}
         translationProgressCompleted={translationProgressCompleted}
@@ -538,15 +822,16 @@ function PdfViewer({
               <button
                 type="button"
                 onClick={() => {
+                  setMarksOpen(false);
                   thumbnails.setSidebarTab('thumbnails');
                   thumbnails.setThumbnailsCollapsed(false);
                 }}
                 title={l('页面缩略图', 'Page thumbnails')}
                 aria-label={l('页面缩略图', 'Page thumbnails')}
-                aria-pressed={thumbnails.sidebarTab === 'thumbnails'}
+                aria-pressed={!marksOpen && thumbnails.sidebarTab === 'thumbnails'}
                 className={cn(
                   'inline-flex h-8 w-8 items-center justify-center rounded-[var(--pq-radius-sm)] border transition',
-                  thumbnails.sidebarTab === 'thumbnails' && !thumbnails.thumbnailsCollapsed
+                  !marksOpen && thumbnails.sidebarTab === 'thumbnails' && !thumbnails.thumbnailsCollapsed
                     ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
                     : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
                 )}
@@ -556,25 +841,34 @@ function PdfViewer({
               <button
                 type="button"
                 onClick={() => {
+                  setMarksOpen(false);
                   thumbnails.setSidebarTab('outline');
                   thumbnails.setThumbnailsCollapsed(false);
                 }}
                 title={l('文档目录', 'Document outline')}
                 aria-label={l('文档目录', 'Document outline')}
-                aria-pressed={thumbnails.sidebarTab === 'outline'}
+                aria-pressed={!marksOpen && thumbnails.sidebarTab === 'outline'}
                 className={cn(
                   'inline-flex h-8 w-8 items-center justify-center rounded-[var(--pq-radius-sm)] border transition',
-                  thumbnails.sidebarTab === 'outline' && !thumbnails.thumbnailsCollapsed
+                  !marksOpen && thumbnails.sidebarTab === 'outline' && !thumbnails.thumbnailsCollapsed
                     ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
                     : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
                 )}
               >
                 <ListTree className="h-4 w-4" strokeWidth={1.8} />
               </button>
+              {paperId && <button type="button" className="pq-icon-button aria-pressed:text-[var(--pq-accent)]"
+                aria-pressed={marksOpen && !thumbnails.thumbnailsCollapsed}
+                aria-label={l('批注与书签','Annotations and bookmarks')} title={l('批注与书签','Annotations and bookmarks')}
+                onClick={() => { setMarksOpen(true); thumbnails.setThumbnailsCollapsed(false); }}
+              >
+                <Bookmark aria-hidden="true" className="h-4 w-4" strokeWidth={1.8} />
+              </button>}
             </>
           }
           contentOverride={
-            thumbnails.sidebarTab === 'outline' ? (
+            marksOpen && paperId ? <PdfAnnotationsBookmarksSidebar key={paperId} paperId={paperId}
+              notes={notes} page={currentPage} jump={scroll.scrollToPage} /> : thumbnails.sidebarTab === 'outline' ? (
               <PdfOutlinePanel
                 items={outline.outlineItems ?? []}
                 loading={outline.outlineLoading}
@@ -589,7 +883,7 @@ function PdfViewer({
               />
             ) : undefined
           }
-          contentTitle={l('文档目录', 'Document Outline')}
+          contentTitle={marksOpen && paperId ? l('批注与书签','Annotations and bookmarks') : l('文档目录', 'Document Outline')}
           l={l}
         />
 
@@ -612,15 +906,15 @@ function PdfViewer({
             </div>
           ) : null}
 
-        <div
-          ref={containerRef}
-          className={cn(
-            'pdf-annotation-scroll absolute inset-0 overflow-auto px-5 pt-5',
-            showReadingHeatmapBar ? 'pb-24' : 'pb-5',
-          )}
-          onMouseUp={active ? () => selection.scheduleSelectionCommit() : undefined}
-          onKeyUp={active ? () => selection.scheduleSelectionCommit() : undefined}
-        >
+          <div
+            ref={containerRef}
+            className={cn(
+              'pdf-annotation-scroll absolute inset-0 overflow-auto px-5 pt-5',
+              showReadingHeatmapBar ? 'pb-24' : 'pb-5',
+            )}
+            onMouseUp={active && !areaCropActive ? () => selection.scheduleSelectionCommit() : undefined}
+            onKeyUp={active && !areaCropActive ? () => selection.scheduleSelectionCommit() : undefined}
+          >
           <div ref={viewerRef} className="pdfViewer" />
 
           {overlay.overlayPageIndexes.map((pageIndex) => {
@@ -649,6 +943,9 @@ function PdfViewer({
             }
 
             return createPortal(
+              <>
+              <PdfAnnotationLayer original={originalPage} rendered={renderedPage}
+                notes={notes.filter(note => note.pdfLocation?.pageNumber === pageIndex + 1)} />
               <PdfPageOverlay
                 pageIndex={pageIndex}
                 originalPage={originalPage}
@@ -663,13 +960,42 @@ function PdfViewer({
                 allowLinkedInteractions={allowLinkedInteractions}
                 onAnnotationSelect={onAnnotationSelect}
                 l={l}
-              />,
+              />
+              </>,
               host.overlayElement,
               `pdf-linked-overlay-${pageIndex}`,
             );
           })}
 
         </div>
+        {paperId && excerpt && !areaCropActive && annotationsState.editorTool === 'none' && <PdfSelectionActions
+          paperId={paperId} name={currentPdfName} selection={excerpt} container={containerRef}
+          highlightRef={highlightRef} dismiss={() => setExcerpt(null)}
+          toolbarColor={preset && preset.id !== 'red' ? preset.id : annotationColors.highlight} />}
+        <PdfFindBar
+          open={findOpen}
+          query={findQuery}
+          caseSensitive={findCaseSensitive}
+          matchState={findMatchState}
+          focusSignal={findFocusSignal}
+          l={l}
+          onQueryChange={handleFindQueryChange}
+          onToggleCaseSensitive={handleToggleFindCaseSensitive}
+          onFindNext={handleFindNext}
+          onFindPrevious={handleFindPrevious}
+          onClose={closeFindBar}
+        />
+        <PdfAreaCropOverlay
+          active={areaCropActive}
+          containerRef={containerRef}
+          viewerRef={viewerRef}
+          source={source}
+          currentPdfName={currentPdfName}
+          l={l}
+          onCaptureAreaToQa={onCaptureAreaToQa}
+          onCaptureAreaToNote={onCaptureAreaToNote}
+          onExit={() => setAreaCropActive(false)}
+        />
         {showReadingHeatmapBar ? (
           <PdfReadingHeatmapBar
             heatmap={scroll.localReadingHeatmap}

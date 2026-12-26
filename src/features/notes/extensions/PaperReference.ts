@@ -177,7 +177,7 @@ export const PaperReference = Node.create<PaperReferenceOptions>({
         state: {
           init: (_config, state) => buildCitationDecorations(state.doc, this.options),
           apply: (tr, old) =>
-            tr.docChanged || tr.getMeta('noteCitationStyleChanged')
+            tr.docChanged || tr.getMeta('noteCitationStyleChanged') || tr.getMeta('notePapersChanged')
               ? buildCitationDecorations(tr.doc, this.options)
               : old,
         },

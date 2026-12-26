@@ -30,7 +30,7 @@ export function NotesList({
   const [folders, setFolders] = useState<NoteFolder[]>([]);
   const [tagDialogOpen, setTagDialogOpen] = useState(false);
   const l = useLocaleText();
-  const sortedNotes = useMemo(() => sortNotes(notes, sort), [notes, sort]);
+  const sortedNotes = useMemo(() => channelsById ? notes : sortNotes(notes, sort), [channelsById, notes, sort]);
   const canBatchUpdate = Boolean(onBatchUpdate);
 
   useEffect(() => {
@@ -59,7 +59,7 @@ export function NotesList({
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2 px-1">
-        <select
+        {channelsById ? <span className="text-xs">{l('按相关性', 'Relevance')}</span> : <select
           value={sort}
           onChange={(event) => setSort(event.target.value as NoteListSort)}
           className="pq-input h-7 min-w-0 flex-1 px-2 text-[11px]"
@@ -68,7 +68,7 @@ export function NotesList({
           <option value="updatedAt">{l('按更新时间', 'Recently updated')}</option>
           <option value="createdAt">{l('按创建时间', 'Recently created')}</option>
           <option value="title">{l('按标题', 'Title')}</option>
-        </select>
+        </select>}
         {selectedIds.size > 0 && onBatchUpdate ? (
           <>
             <button

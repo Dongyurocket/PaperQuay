@@ -675,3 +675,5 @@ export async function findAuthorVariantCandidates(
     throw new Error(toErrorMessage(error, '扫描作者名称变体失败'));
   }
 }
+
+export const suggestAuthorAliases = findAuthorVariantCandidates;

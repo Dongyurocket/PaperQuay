@@ -3,12 +3,15 @@ import { useEffect, useRef, useState } from 'react';
 import { useWheelScrollDelegate } from '../../hooks/useWheelScrollDelegate';
 import { Dialog } from '../../ui/dialog';
 import { SettingsSectionHeader, SettingsSidebarNav } from '../../app/settings/settingsPrimitives';
-import { pickLocaleText, type PreferencesSectionKey } from './readerShared';
+import { pickLocaleText } from './readerShared';
 import {
   buildReaderPreferencesSections,
   ReaderPreferencesContent,
 } from './readerPreferencesContent';
-import type { ReaderPreferencesWindowProps } from './readerPreferencesTypes';
+import type {
+  PreferencesSectionKey,
+  ReaderPreferencesWindowProps,
+} from './readerPreferencesTypes';
 
 export type { ReaderPreferencesWindowProps } from './readerPreferencesTypes';
 
@@ -20,11 +23,9 @@ export default function ReaderPreferencesWindow({
   open,
   onClose,
   preferredSection,
-  settings,
-  translatedCount = 0,
-  ...contentProps
+  ...domains
 }: ReaderPreferencesWindowProps) {
-  const l = <T,>(zh: T, en: T) => pickLocaleText(settings.uiLanguage, zh, en);
+  const l = <T,>(zh: T, en: T) => pickLocaleText(domains.settingsState.settings.uiLanguage, zh, en);
   const sections = buildReaderPreferencesSections(l);
   const [activeSection, setActiveSection] = useState<PreferencesSectionKey>('general');
   const sidebarRef = useRef<HTMLElement | null>(null);
@@ -82,13 +83,6 @@ export default function ReaderPreferencesWindow({
             activeKey={activeSection}
             onSelect={(key) => setActiveSection(key as PreferencesSectionKey)}
           />
-
-          <div className="mt-3 flex shrink-0 items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2.5 py-2 text-xs text-[var(--pq-text-muted)]">
-            <span>{l('翻译缓存', 'Translation cache')}</span>
-            <span className="font-mono font-medium text-[var(--pq-text)]">
-              {l(`${translatedCount} 块`, `${translatedCount} blocks`)}
-            </span>
-          </div>
         </aside>
 
         <section
@@ -110,8 +104,7 @@ export default function ReaderPreferencesWindow({
             <ReaderPreferencesContent
               activeSection={activeSection}
               l={l}
-              settings={settings}
-              {...contentProps}
+              {...domains}
             />
           </div>
         </section>

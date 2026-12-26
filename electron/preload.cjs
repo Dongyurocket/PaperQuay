@@ -58,7 +58,7 @@ function createDropSubscription(callback) {
   };
 
   const handleDragEnter = (event) => {
-    if (event.defaultPrevented || !hasFileDrag(event)) {
+    if (!event?.isTrusted || event.defaultPrevented || !hasFileDrag(event)) {
       return;
     }
 
@@ -68,7 +68,7 @@ function createDropSubscription(callback) {
   };
 
   const handleDragOver = (event) => {
-    if (event.defaultPrevented || !hasFileDrag(event)) {
+    if (!event?.isTrusted || event.defaultPrevented || !hasFileDrag(event)) {
       return;
     }
 
@@ -77,6 +77,9 @@ function createDropSubscription(callback) {
   };
 
   const handleDragLeave = (event) => {
+    if (!event?.isTrusted) {
+      return;
+    }
     if (!hasFileDrag(event) && dragDepth === 0) {
       return;
     }
@@ -90,6 +93,9 @@ function createDropSubscription(callback) {
   };
 
   const handleDrop = (event) => {
+    if (!event?.isTrusted) {
+      return;
+    }
     if (event.defaultPrevented && dragDepth > 0) {
       dragDepth = 0;
       emit({ type: 'leave', paths: [] });
@@ -105,8 +111,8 @@ function createDropSubscription(callback) {
       .map(toFilePath)
       .filter(Boolean);
 
-    // 真实文件拖放由 preload 直接登记读权限；这个入口不暴露给页面脚本，
-    // 合成 drop 事件里的 File 没有本地路径，无法借此读取任意文件。
+    // 真实用户文件拖放（isTrusted === true）由 preload 直接登记单文件读权限；
+    // 这个入口不暴露给页面脚本，合成 drop 事件会被 isTrusted 守卫直接拦截。
     if (paths.length > 0) {
       ipcRenderer.send('paperquay:approve-read-paths', paths.slice(0, 100));
     }

@@ -26,6 +26,7 @@ export function computeDraftFastSignature(draft: NoteEditorDraft): string {
     title: normalizeEditableNoteTitle(draft.title),
     tagText: draft.tagText,
     color: draft.color,
+    pageKind: draft.pageKind,
     contentJson: draft.snapshot.contentJson,
     contentText: draft.snapshot.contentText,
   });
@@ -51,7 +52,7 @@ export function buildIncomingNoteHydrationState(note: Note | null): IncomingNote
     incomingSnapshot.contentText,
   );
   const incomingSignature = fastSignatureFromContent(
-    { title: nextTitle, tagText: nextTagText, color: nextColor },
+    { title: nextTitle, tagText: nextTagText, color: nextColor, pageKind: note?.pageKind },
     incomingContentSignature,
   );
   // 兼容旧版本写入的草稿（v2 快速签名 / v1 完整 JSON.stringify 签名），避免升级后误报冲突。
@@ -77,6 +78,7 @@ export function buildIncomingNoteHydrationState(note: Note | null): IncomingNote
     incomingSignature,
     draftSignatureMatches: (stored: string) =>
       stored === incomingSignature ||
+      stored === fastSignatureFromContent({ title: nextTitle, tagText: nextTagText, color: nextColor }, incomingContentSignature) ||
       stored === incomingLegacyFastSignature ||
       stored === incomingLegacySignature,
   };

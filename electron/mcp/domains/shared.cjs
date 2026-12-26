@@ -13,6 +13,8 @@ const {
 } = require('../../shared/recordVersion.cjs');
 const { normalizeCitationKey } = require('../../backend/metadataValidation.cjs');
 const { isWithinRoot, safeRealpathSync, samePath } = require('../../shared/pathUtils.cjs');
+const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
+const { resolveEmbeddingConfigFromDocument } = require('../../../src/shared/embeddingConfig.cjs');
 
 /** @param {unknown} value */
 function cleanString(value) {
@@ -302,20 +304,243 @@ function detectDesktopAppRunning(deps = {}) {
   }
 }
 
+/**
+ * 将排除的文献 ID 规范展开为裸 ID 与 native-library: 前缀集合，供 SQL NOT IN 过滤使用。
+ * @param {Set<string> | string[] | null | undefined} excludedPaperIds
+ * @returns {string[]}
+ */
+function expandExcludedDocumentKeys(excludedPaperIds) {
+  /** @type {Set<string>} */
+  const out = new Set();
+  const source = excludedPaperIds instanceof Set
+    ? [...excludedPaperIds]
+    : (Array.isArray(excludedPaperIds) ? excludedPaperIds : []);
+  for (const item of source) {
+    const cleaned = cleanString(item);
+    if (!cleaned) continue;
+    out.add(cleaned);
+    for (const candidate of paperIdCandidates(cleaned)) {
+      out.add(candidate);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * 读取现存 papers.id 白名单（含 native-library: 前缀形态），用于过滤已删论文残留的孤儿 RAG 索引。
+ * 若文库数据库不存在则返回 null（不误拦截无文库夹具）。
+ * @param {any} service
+ * @returns {{ canonicalIds: Set<string>; allowedDocKeys: Set<string> } | null}
+ */
+function loadActivePaperKeys(service) {
+  const libraryDb = typeof service.getLibraryDb === 'function' ? service.getLibraryDb() : null;
+  if (!libraryDb) return null;
+  try {
+    if (getTableColumns(libraryDb, 'papers').size === 0) return null;
+    const rows = libraryDb.prepare('SELECT id FROM papers').all();
+    /** @type {Set<string>} */
+    const canonicalIds = new Set();
+    /** @type {Set<string>} */
+    const allowedDocKeys = new Set();
+    for (const row of rows) {
+      const id = canonicalPaperId(row.id);
+      if (!id) continue;
+      canonicalIds.add(id);
+      for (const candidate of paperIdCandidates(id)) {
+        allowedDocKeys.add(candidate);
+      }
+    }
+    return { canonicalIds, allowedDocKeys };
+  } finally {
+    libraryDb.close();
+  }
+}
+
+/**
+ * 收集 RAG 库中不在活跃文献白名单内的孤儿 document_key，提前并入排除集合，
+ * 避免 FTS / 向量 / 精确信号 / LIKE 候选名额被已删论文占用。
+ * @param {any} ragDb
+ * @param {Set<string> | null} activeDocKeys
+ * @returns {Set<string>}
+ */
+function collectOrphanDocumentKeys(ragDb, activeDocKeys) {
+  /** @type {Set<string>} */
+  const orphans = new Set();
+  if (!ragDb || !activeDocKeys) return orphans;
+
+  const inspectTable = (tableName) => {
+    if (getTableColumns(ragDb, tableName).size === 0) return;
+    const rows = ragDb.prepare(
+      `SELECT DISTINCT document_key AS documentKey FROM ${tableName} WHERE source_type != 'note'`,
+    ).all();
+    for (const row of rows) {
+      const key = cleanString(row?.documentKey);
+      if (!key) continue;
+      if (!activeDocKeys.has(key)) {
+        orphans.add(key);
+      }
+    }
+  };
+
+  inspectTable('rag_indexes');
+  inspectTable('rag_chunks');
+  return orphans;
+}
+
+/**
+ * 轻量读取 SQLite 文件本体 + WAL + SHM 总字节数。
+ * @param {string | null | undefined} dbPath
+ */
+function measureSqliteFileBytes(dbPath) {
+  const cleanPath = cleanString(dbPath);
+  if (!cleanPath) return 0;
+  let total = 0;
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      const stat = fs.statSync(`${cleanPath}${suffix}`);
+      if (stat.isFile()) total += stat.size;
+    } catch {
+      // missing sidecar is normal
+    }
+  }
+  return total;
+}
+
+/**
+ * RAG 知识库统计（过滤暂停与孤儿索引，并上报 orphanIndexes / dualSourcePapers / databaseBytes）。
+ * @param {any} service
+ */
+function getKnowledgeBaseStats(service) {
+  const ragDb = service.getRagDb();
+  if (!ragDb) return { knowledgeBase: { available: false } };
+  try {
+    const indexCols = getTableColumns(ragDb, 'rag_indexes');
+    if (indexCols.size === 0) return { knowledgeBase: { available: false } };
+    const excludedList = expandExcludedDocumentKeys(
+      typeof service.getExcludedPaperIds === 'function' ? service.getExcludedPaperIds() : null,
+    );
+    const activeKeys = loadActivePaperKeys(service);
+    const allowedList = activeKeys ? [...activeKeys.allowedDocKeys] : null;
+    const excludeClause = excludedList.length > 0
+      ? ' AND document_key NOT IN (SELECT value FROM json_each(?))'
+      : '';
+    const excludeParams = excludedList.length > 0 ? [JSON.stringify(excludedList)] : [];
+    const allowClause = allowedList !== null
+      ? ' AND document_key IN (SELECT value FROM json_each(?))'
+      : '';
+    const allowParams = allowedList !== null ? [JSON.stringify(allowedList)] : [];
+    const filterClause = `${excludeClause}${allowClause}`;
+    const filterParams = [...excludeParams, ...allowParams];
+    const statusSelect = indexCols.has('status') ? 'status' : "'ready'";
+    const canonicalDocKeyExpr = "CASE WHEN document_key LIKE 'native-library:%' THEN substr(document_key, 16) ELSE document_key END";
+
+    const hasActiveUniverse = allowedList === null || allowedList.length > 0;
+    const ready = hasActiveUniverse
+      ? Number(ragDb.prepare(`
+          SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE ${statusSelect} = 'ready' AND source_type != 'note'${filterClause}
+        `).get(...filterParams)?.n) || 0
+      : 0;
+    const failed = hasActiveUniverse && indexCols.has('status')
+      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'failed' AND source_type != 'note'${filterClause}`).get(...filterParams)?.n) || 0
+      : 0;
+    const pending = hasActiveUniverse && indexCols.has('status')
+      ? Number(ragDb.prepare(`SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n FROM rag_indexes WHERE status = 'pending' AND source_type != 'note'${filterClause}`).get(...filterParams)?.n) || 0
+      : 0;
+    const chunks = hasActiveUniverse && getTableColumns(ragDb, 'rag_chunks').size > 0
+      ? Number(ragDb.prepare(`SELECT COUNT(*) AS n FROM rag_chunks WHERE source_type != 'note'${filterClause}`).get(...filterParams)?.n) || 0
+      : 0;
+
+    let orphanIndexes = 0;
+    if (allowedList !== null) {
+      const nonLibraryFilter = "AND document_key NOT LIKE 'standalone:%' AND document_key NOT LIKE 'zotero-local:%' AND document_key != 'global-notes'";
+      orphanIndexes = allowedList.length > 0
+        ? Number(ragDb.prepare(`
+            SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n
+            FROM rag_indexes
+            WHERE source_type != 'note'
+              ${nonLibraryFilter}
+              AND document_key NOT IN (SELECT value FROM json_each(?))
+          `).get(JSON.stringify(allowedList))?.n) || 0
+        : Number(ragDb.prepare(`
+            SELECT COUNT(DISTINCT ${canonicalDocKeyExpr}) AS n
+            FROM rag_indexes
+            WHERE source_type != 'note'
+              ${nonLibraryFilter}
+          `).get()?.n) || 0;
+    }
+
+    const dualSourcePapers = hasActiveUniverse
+      ? Number(ragDb.prepare(`
+          SELECT COUNT(*) AS n FROM (
+            SELECT ${canonicalDocKeyExpr} AS cid
+            FROM rag_indexes
+            WHERE ${statusSelect} = 'ready' AND source_type IN ('mineru-markdown', 'pdf-text')${filterClause}
+            GROUP BY cid
+            HAVING COUNT(DISTINCT source_type) >= 2
+          )
+        `).get(...filterParams)?.n) || 0
+      : 0;
+
+    const databaseBytes = measureSqliteFileBytes(service.appPaths?.ragDatabasePath);
+
+    return {
+      knowledgeBase: {
+        available: true,
+        readyIndexes: ready,
+        failedIndexes: failed,
+        pendingIndexes: pending,
+        chunks,
+        orphanIndexes,
+        dualSourcePapers,
+        databaseBytes,
+      },
+    };
+  } finally {
+    ragDb.close();
+  }
+}
+
+/** @param {any} service */
+function resolveEmbeddingConfig(service) {
+  try {
+    if (!fs.existsSync(service.appPaths.configPath)) {
+      return null;
+    }
+
+    const raw = JSON.parse(fs.readFileSync(service.appPaths.configPath, 'utf8'));
+    const settings = raw?.settings ?? {};
+    const { resolveReaderConfigSecrets } = require('../../backend/secretStorage.cjs');
+    const secrets = resolveReaderConfigSecrets(raw, service.appPaths) ?? {};
+
+    return resolveEmbeddingConfigFromDocument({ settings, secrets }, {
+      requireApiKey: false,
+      defaultTimeoutSeconds: 60,
+    });
+  } catch {
+    return null;
+  }
+}
+
 module.exports = {
   assertRecordVersion,
   boundedInt,
   citationKeyFromZoteroExtra,
   cleanString,
+  collectOrphanDocumentKeys,
   detectDesktopAppRunning,
+  expandExcludedDocumentKeys,
+  getKnowledgeBaseStats,
   getTableColumns,
   isRealManagedFilePathSync,
   isVersionRequiredWrite,
+  loadActivePaperKeys,
+  measureSqliteFileBytes,
   normalizeRetrievalMode,
   openReadOnlyDb,
   readExpectedVersions,
   resolveAppPaths,
   resolveDefaultDataDir,
+  resolveEmbeddingConfig,
   slimNote,
   versionConflictCode,
   versionKindLabel,

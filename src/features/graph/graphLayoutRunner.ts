@@ -238,23 +238,22 @@ export function createGraphLayoutClient(options: GraphLayoutClientOptions): Grap
           handleWorkerFailure(current, new Error(`Graph layout worker timed out after ${timeoutMs}ms`));
         }, timeoutMs);
         pending.set(id, { resolve, reject, request, timer });
-        let posted = false;
         try {
           current.postMessage({
             id,
             protocol: GRAPH_LAYOUT_WORKER_PROTOCOL,
             request,
           });
-          posted = true;
         } catch (error) {
-          options.onFallback?.(error);
-          settleWithFallback({ resolve, reject, request, timer });
-          // 发送失败通常意味着 worker 已退出：让其他等待中的调用一起失败并在下次调用重建。
-          handleWorkerFailure(current, error);
-        } finally {
-          if (!posted) {
+          if (worker === current) {
+            // 此时 id 已在 pending 末尾：交由 handleWorkerFailure 统一终止 worker、
+            // 取消更早等待并仅触发一次 fallback，避免对同一失败执行双回退。
+            handleWorkerFailure(current, error);
+          } else {
             pending.delete(id);
             clearTimeout(timer);
+            options.onFallback?.(error);
+            settleWithFallback({ resolve, reject, request, timer });
           }
         }
       });

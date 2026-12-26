@@ -112,14 +112,94 @@ export async function collectPagedNotes(
   }
 }
 
-export const NOTE_COLORS = [
-  { id: 'yellow', label: 'Important', value: '#fef3c7' },
-  { id: 'green', label: 'Method', value: '#d1fae5' },
-  { id: 'blue', label: 'Concept', value: '#dbeafe' },
-  { id: 'pink', label: 'Question', value: '#fce7f3' },
-  { id: 'purple', label: 'Idea', value: '#e9d5ff' },
-  { id: 'gray', label: 'Todo', value: '#f3f4f6' },
+export interface NoteColorOption {
+  id: 'yellow' | 'green' | 'blue' | 'pink' | 'purple' | 'gray';
+  label: string;
+  value: string;
+  lightText: string;
+  darkBackground: string;
+  darkText: string;
+  cssVar: string;
+}
+
+export const NOTE_HIGHLIGHT_FALLBACK_INK = '#1c1917';
+
+export const NOTE_COLORS: readonly NoteColorOption[] = [
+  {
+    id: 'yellow',
+    label: 'Important',
+    value: '#fef3c7',
+    lightText: '#1c1917',
+    darkBackground: '#5c3d0e',
+    darkText: '#f5f5f4',
+    cssVar: '--pq-mark-yellow-bg',
+  },
+  {
+    id: 'green',
+    label: 'Method',
+    value: '#d1fae5',
+    lightText: '#1c1917',
+    darkBackground: '#14452f',
+    darkText: '#f5f5f4',
+    cssVar: '--pq-mark-green-bg',
+  },
+  {
+    id: 'blue',
+    label: 'Concept',
+    value: '#dbeafe',
+    lightText: '#1c1917',
+    darkBackground: '#17375e',
+    darkText: '#f5f5f4',
+    cssVar: '--pq-mark-blue-bg',
+  },
+  {
+    id: 'pink',
+    label: 'Question',
+    value: '#fce7f3',
+    lightText: '#1c1917',
+    darkBackground: '#5e1d3d',
+    darkText: '#f5f5f4',
+    cssVar: '--pq-mark-pink-bg',
+  },
+  {
+    id: 'purple',
+    label: 'Idea',
+    value: '#e9d5ff',
+    lightText: '#1c1917',
+    darkBackground: '#402163',
+    darkText: '#f5f5f4',
+    cssVar: '--pq-mark-purple-bg',
+  },
+  {
+    id: 'gray',
+    label: 'Todo',
+    value: '#f3f4f6',
+    lightText: '#1c1917',
+    darkBackground: '#3f3f46',
+    darkText: '#f5f5f4',
+    cssVar: '--pq-mark-gray-bg',
+  },
 ];
+
+export function resolveNoteHighlightColors(
+  color: string | null | undefined,
+  theme: 'light' | 'dark',
+): { background: string; text: string } {
+  const normalized = color?.trim().toLowerCase() ?? '';
+  const match = NOTE_COLORS.find((item) => item.value.toLowerCase() === normalized);
+  if (match) {
+    return theme === 'dark'
+      ? { background: match.darkBackground, text: match.darkText }
+      : { background: match.value, text: match.lightText };
+  }
+  if (!normalized) {
+    const fallback = NOTE_COLORS[0];
+    return theme === 'dark'
+      ? { background: fallback.darkBackground, text: fallback.darkText }
+      : { background: fallback.value, text: fallback.lightText };
+  }
+  return { background: color!.trim(), text: NOTE_HIGHLIGHT_FALLBACK_INK };
+}
 
 export function formatNoteTime(timestamp: number, locale: 'zh-CN' | 'en-US') {
   if (!timestamp) return '';

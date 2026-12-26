@@ -148,6 +148,7 @@ async function bundleEntry<T = Record<string, unknown>>(
 }
 
 const LUCIDE_STUBS = [
+  'AlertTriangle', 'CheckCircle2', 'Info', 'Loader2',
   'Check', 'ChevronDown', 'ChevronRight', 'Copy', 'FileText', 'Folder', 'FolderOpen',
   'FolderPlus', 'FolderSync', 'Network', 'NotebookText', 'PanelRightClose', 'PanelRightOpen',
   'Pencil', 'Pin', 'Plus', 'RefreshCw', 'Search', 'Star', 'Trash2', 'X',
@@ -262,6 +263,7 @@ test('N5 external sync: snapshots BEFORE loadNotes(), diffs updated/created/dele
     },
     {
       '../services/notes': `
+        export const searchNotes = async ({ query }) => ({ notes: await globalThis.__n5ListAllNotes({ search: query }) });
         export const listAllNotes = (req) => globalThis.__n5ListAllNotes(req);
         export const listNoteTags = () => globalThis.__n5ListNoteTags();
         export const listNoteFolders = () => globalThis.__n5ListNoteFolders();
@@ -434,6 +436,7 @@ test('N5 external sync: updates reader sidebar notes via useReaderNotes even whe
     },
     {
       '../services/notes': `
+        export const searchNotes = async ({ query }) => ({ notes: await globalThis.__n5ListAllNotes({ search: query }) });
         export const listAllNotes = (req) => globalThis.__n5ListAllNotes(req);
         export const listNoteTags = () => globalThis.__n5ListNoteTags();
         export const listNoteFolders = () => globalThis.__n5ListNoteFolders();
@@ -645,7 +648,17 @@ test('N5 drag-and-drop: dragging a note to a folder and back to Uncategorized up
       `,
       '../../services/library': 'export const listAllLibraryPapers = async () => [];',
       '../../services/notes': `
+        export const listNoteTrash = async () => [];
+        export const restoreNote = async () => {};
+        export const emptyNoteTrash = async () => {};
+        export const purgeNote = async () => {};
+        export const listNoteRevisions = async () => [];
+        export const restoreNoteRevision = async () => {};
+        export const getNote = async () => null;
         export const cancelNotesVaultAutoSync = async () => {};
+        export const exportNotes = async () => ({ files: [] });
+        export const listUnlinkedMentions = async () => [];
+        export const linkMention = async () => { throw new Error('Unexpected mention edit'); };
         export const createNoteFolder = async (req) => ({ id: 'folder-created', name: req.name, parentId: req.parentId ?? null, sortOrder: 0, createdAt: 1, updatedAt: 1 });
         export const deleteNoteFolder = async () => ({ deletedFolderIds: [] });
         export const listNoteFolders = async () => globalThis.__n5WorkspaceFolders ?? [];
@@ -746,9 +759,9 @@ test('N5 drag-and-drop: dragging a note to a folder and back to Uncategorized up
       dispatchDragEvent(looseArticle, 'dragstart', dt1);
     });
     assert.equal(
-      looseArticle.getAttribute('aria-grabbed'),
+      looseArticle.getAttribute('data-dragging'),
       'true',
-      'handleNoteDragStart must set draggingNoteId so aria-grabbed becomes true',
+      'handleNoteDragStart must set draggingNoteId so data-dragging becomes true',
     );
     assert.equal(dt1.getData('application/x-paperquay-note-id'), 'note-uncat');
 
@@ -762,7 +775,7 @@ test('N5 drag-and-drop: dragging a note to a folder and back to Uncategorized up
     await act(async () => {
       dispatchDragEvent(targetFolderButton, 'drop', dt1);
     });
-    assert.equal(looseArticle.getAttribute('aria-grabbed'), 'false', 'drop must reset draggingNoteId');
+    assert.equal(looseArticle.getAttribute('data-dragging'), 'false', 'drop must reset draggingNoteId');
     assert.deepEqual(moveCalls, [{ noteId: 'note-uncat', patch: { folderId: 'folder-target' } }]);
 
     // 2. Drag Filed Note -> Uncategorized (DOMStringList types + draggingNoteId fallback when getData is empty).
@@ -771,7 +784,7 @@ test('N5 drag-and-drop: dragging a note to a folder and back to Uncategorized up
     await act(async () => {
       dispatchDragEvent(filedArticle, 'dragstart', dt2);
     });
-    assert.equal(filedArticle.getAttribute('aria-grabbed'), 'true');
+    assert.equal(filedArticle.getAttribute('data-dragging'), 'true');
 
     let uncatDragOver!: Event;
     await act(async () => {
@@ -785,7 +798,7 @@ test('N5 drag-and-drop: dragging a note to a folder and back to Uncategorized up
     await act(async () => {
       dispatchDragEvent(uncategorizedButton, 'drop', emptyDt);
     });
-    assert.equal(filedArticle.getAttribute('aria-grabbed'), 'false');
+    assert.equal(filedArticle.getAttribute('data-dragging'), 'false');
     assert.deepEqual(moveCalls, [{ noteId: 'note-in-folder', patch: { folderId: null } }]);
 
     // 3. DragOver accepted via MIME type alone even if draggingNoteId state is null (e.g. DOMStringList.contains).

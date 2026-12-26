@@ -15,7 +15,6 @@ import {
 import { ConfirmDialog } from '../../ui/dialog';
 import type {
   BackupExportEstimate,
-  BackupExportOptions,
   BackupExportPreset,
   BackupExportResult,
   BackupHistoryRecord,
@@ -26,6 +25,7 @@ import type {
   BackupWarning,
 } from '../../types/backupPackage';
 import {
+  type BackupExportOptions,
   assertRendererStateWithinLimit,
   cancelBackupTask,
   captureRendererState,
@@ -72,6 +72,8 @@ const INITIAL_OPTIONS: BackupExportOptions = {
   preset: 'migration',
   includeRag: true,
   includeDerived: true,
+  includeMineruText: true,
+  includeMineruImages: false,
   includeVault: true,
   includePdfs: true,
   includeRendererState: true,
@@ -82,14 +84,10 @@ const INITIAL_OPTIONS: BackupExportOptions = {
 const PRESET_OPTIONS: Record<Exclude<BackupExportPreset, 'custom'>, BackupExportOptions> = {
   migration: INITIAL_OPTIONS,
   daily: {
+    ...INITIAL_OPTIONS,
     preset: 'daily',
     includeRag: false,
-    includeDerived: false,
-    includeVault: true,
-    includePdfs: true,
-    includeRendererState: true,
     compressionLevel: 'fast',
-    selfVerify: true,
   },
 };
 
@@ -163,6 +161,17 @@ function getErrorMessage(error: unknown, fallback: string, l: ReaderPreferencesL
     : typeof error === 'string'
       ? error
       : fallback;
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
+  const details = [code, message].join(' ');
+  if (/DB_SNAPSHOT_TIMEOUT|snapshot timed out|快照超时/i.test(details)) {
+    return l('数据库快照超时。请暂停索引任务后重试，或在高级选项中关闭 RAG 数据库备份。', 'Database snapshot timed out. Pause indexing and retry, or turn off RAG database backup in Advanced Options.');
+  }
+  if (/FAT32_LIMIT|FAT32/i.test(details)) {
+    return l('备份包超过 FAT32 单文件大小限制。请选择 NTFS 或 exFAT 目标盘。', 'The backup exceeds the FAT32 file size limit. Choose an NTFS or exFAT drive.');
+  }
+  if (/DISK_FULL|ENOSPC|INSUFFICIENT_(DISK_)?SPACE|NO_SPACE|DISK_SPACE|空间不足|磁盘已满|insufficient .*space/i.test(details)) {
+    return l('磁盘空间不足。请在应用数据盘和目标盘释放空间，或选择空间更大的目标盘后重试。', 'Free space on the application data drive and destination drive, or select a larger destination and retry.');
+  }
   if (/WRONG_PASSWORD_OR_CORRUPT|wrong password|incorrect password/i.test(message)) {
     return l('密码错误或备份包已损坏。', 'Password is incorrect or the backup package is damaged.');
   }
@@ -225,6 +234,8 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
   const [pendingConfirmation, setPendingConfirmation] = useState<Confirmation>(null);
   const [destinationPath, setDestinationPath] = useState('');
   const [selectedPackagePath, setSelectedPackagePath] = useState('');
+  const [skipRag, setSkipRag] = useState(false);
+  const [skipMineruImages, setSkipMineruImages] = useState(false);
   const [inspection, setInspection] = useState<BackupImportInspectResult | null>(null);
   const [libraryDirectory, setLibraryDirectory] = useState('');
   const [vaultDirectory, setVaultDirectory] = useState('');
@@ -315,7 +326,11 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
   if (!active) return null;
 
   const updateOption = <Key extends keyof BackupExportOptions>(key: Key, value: BackupExportOptions[Key]) => {
-    setOptions((current) => ({ ...current, preset: 'custom', [key]: value }));
+    setOptions((current) => {
+      const next: BackupExportOptions = { ...current, preset: 'custom', [key]: value };
+      next.includeDerived = Boolean(next.includeMineruText || next.includeMineruImages);
+      return next;
+    });
   };
 
   const handlePreset = (preset: BackupExportPreset) => {
@@ -385,8 +400,8 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
           const codeUnits = rendererStateCodeUnits(rendererState);
           if (codeUnits > MAX_RENDERER_STATE_CODE_UNITS) {
             setStatusMessage(l(
-              `浏览器状态共 ${codeUnits.toLocaleString()} 个 UTF-16 code unit，超过 4,000,000 限值；请清理历史记录或关闭“包含阅读器状态”。`,
-              `Browser state contains ${codeUnits.toLocaleString()} UTF-16 code units, above the 4,000,000 limit. Clear history or turn off “Include reader state”.`,
+              `浏览器状态共 ${codeUnits.toLocaleString()} 个字符，超过 4,000,000 限值；请清理历史记录或关闭“包含阅读器状态”。`,
+              `Browser state contains ${codeUnits.toLocaleString()} characters, above the 4,000,000 limit. Clear history or turn off “Include reader state”.`,
             ));
             return true;
           }
@@ -433,6 +448,8 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
           setPasswordDialogError(l('密码错误或备份包已损坏。', 'Password is incorrect or the backup package is damaged.'));
           return false;
         }
+        setSkipRag(false);
+        setSkipMineruImages(false);
         setInspection(result);
         setStatusMessage('');
         return true;
@@ -464,6 +481,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
         const result = await stageBackupImport({
           packagePath: selectedPackagePath,
           password,
+          options: { skipRag, skipMineruImages },
           targets: {
             libraryStorageDir: libraryDirectory,
             notesVaultDir: inspectionHasVault(inspection) ? (vaultDirectory || null) : null,
@@ -598,7 +616,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
       ) : null}
       {options.includeRendererState ? (
         <div>
-          {l('浏览器状态按 UTF-16 code unit 检查上限 4,000,000。', 'Browser state is limited to 4,000,000 UTF-16 code units.')}
+          {l('浏览器状态按字符数检查上限 4,000,000。', 'Browser state is limited to 4,000,000 characters.')}
         </div>
       ) : null}
     </div>
@@ -693,7 +711,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
             {options.preset === 'migration'
               ? l('完整迁移包含 RAG 数据库、解析缓存与 Vault，适合换机或重装系统。', 'Includes the RAG database, parse caches, and vault for moving to a new computer or reinstalling.')
               : options.preset === 'daily'
-                ? l('日常备份保留数据库、PDF、阅读状态与 Vault；不含 RAG 数据库和解析缓存。', 'Keeps databases, PDFs, reader state, and vault; excludes the RAG database and parse caches.')
+                ? l('日常备份保留数据库、PDF、阅读状态、MinerU 文本与 Vault，跳过 RAG 和页面图片。', 'Keeps databases, PDFs, reader state, MinerU text and vault. Skips RAG and page images.')
                 : l('自定义范围可单独选择大型数据项、浏览器状态和压缩方式。', 'Choose large data components, browser state, and compression individually.')}
           </div>
         </div>
@@ -712,10 +730,16 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
                 onChange={(checked) => updateOption('includeRag', checked)}
               />
               <ToggleRow
-                title={l('包含解析 / 翻译缓存', 'Include Parse / Translation Caches')}
-                description={l('包含 MinerU、翻译和摘要缓存。', 'Includes MinerU, translation, and summary caches.')}
-                checked={options.includeDerived}
-                onChange={(checked) => updateOption('includeDerived', checked)}
+                title={l('MinerU 文本、译文、概览与手工编辑（默认压缩）', 'MinerU text, translations, summaries & manual edits (compressed)')}
+                description={l('保留结构化阅读内容。', 'Preserve structured reading content.')}
+                checked={options.includeMineruText ?? true}
+                onChange={(checked) => updateOption('includeMineruText', checked)}
+              />
+              <ToggleRow
+                title={l('MinerU 页面图片与原版副本', 'MinerU page images & origin copies')}
+                description={l('可能显著增加备份体积。', 'May substantially increase the backup size.')}
+                checked={options.includeMineruImages ?? false}
+                onChange={(checked) => updateOption('includeMineruImages', checked)}
               />
               <ToggleRow
                 title={l('包含笔记 Vault', 'Include Notes Vault')}
@@ -810,18 +834,31 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
                   })}
                 </dd>
               </div>
-              <div className="sm:col-span-2 flex flex-wrap gap-2">
-                {[
-                  [inspection.manifestSummary.hasRag, l('含 RAG', 'Includes RAG')],
-                  [inspection.manifestSummary.hasDerived, l('含解析缓存', 'Includes parse caches')],
-                  [inspection.manifestSummary.hasVault, l('含 Vault', 'Includes vault')],
-                ].map(([included, label]) => (
-                  <span key={String(label)} className={`rounded-md px-2 py-1 ${included ? 'bg-[var(--pq-success-bg)] text-[var(--pq-success)]' : 'bg-[var(--pq-surface-3)] text-[var(--pq-text-faint)]'}`}>
-                    {included ? <Check className="mr-1 inline h-3 w-3" /> : null}{label}
-                  </span>
-                ))}
+              <div className="sm:col-span-2">
+                <dt className="sr-only">{l('备份范围', 'Backup contents')}</dt>
+                <dd className="flex flex-wrap gap-2">
+                  {[
+                    [inspection.manifestSummary.hasRag, l('含 RAG', 'Includes RAG')],
+                    [inspection.manifestSummary.hasDerived, l('含解析缓存', 'Includes parse caches')],
+                    [inspection.manifestSummary.hasVault, l('含 Vault', 'Includes vault')],
+                  ].map(([included, label]) => (
+                    <span key={String(label)} className={`rounded-md px-2 py-1 ${included ? 'bg-[var(--pq-success-bg)] text-[var(--pq-success)]' : 'bg-[var(--pq-surface-3)] text-[var(--pq-text-faint)]'}`}>
+                      {included ? <Check className="mr-1 inline h-3 w-3" /> : null}{label}
+                    </span>
+                  ))}
+                </dd>
               </div>
             </dl>
+            <div className="flex flex-wrap gap-4 text-sm text-[var(--pq-text)]">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={skipRag} onChange={(event) => setSkipRag(event.target.checked)} />
+                {l('跳过 RAG 向量索引', 'Skip RAG vector index')}
+              </label>
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={skipMineruImages} onChange={(event) => setSkipMineruImages(event.target.checked)} />
+                {l('跳过 MinerU 页面图片', 'Skip MinerU page images')}
+              </label>
+            </div>
             {inspection.warnings.length > 0 ? (
               <ul className="space-y-1 rounded-lg border border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] p-3 text-xs text-[var(--pq-warning)]">
                 {sortWarningsForDisplay(inspection.warnings).slice(0, 8).map((warning, index) => <li key={index} className="break-words">{safeWarningLabel(warning, l)}</li>)}
@@ -890,7 +927,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
                       {recordDate(record)}{record.bytes !== undefined ? ` · ${formatBytes(record.bytes)}` : ''}{record.entries !== undefined ? ` · ${l(`${record.entries} 个条目`, `${record.entries} entries`)}` : ''}
                     </div>
                     {path ? <div className="mt-1 break-all font-mono text-[11px] text-[var(--pq-text-muted)]">{path}</div> : null}
-                    {record.message ? <div className="mt-1 text-xs text-[var(--pq-danger)]">{record.message}</div> : null}
+                    {record.message ? <div className="mt-1 text-xs text-[var(--pq-danger)]">{getErrorMessage(record.message, record.message, l)}</div> : null}
                   </div>
                   {path && isExport ? (
                     <button type="button" onClick={() => void openBackupDestinationFolder(path).catch((error) => setStatusMessage(getErrorMessage(error, l('打开备份所在文件夹失败。', 'Failed to open the backup folder.'), l)))} className="pq-icon-button h-8 w-8 shrink-0" aria-label={l('打开备份所在文件夹', 'Open backup folder')} title={l('打开所在文件夹', 'Open Containing Folder')}>

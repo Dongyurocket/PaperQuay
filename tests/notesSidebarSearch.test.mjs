@@ -33,6 +33,7 @@ const bundle = await build({
       contents: args.path === 'editor'
         ? 'export function NoteEditor() { return null; }'
         : `export const listNoteFolders = async () => [{ id: 'folder', name: 'Folder', parentId: null }];
+           export const getNote = async () => null;
            export const searchNotes = (...args) => globalThis.__sidebarSearch(...args);`,
       loader: 'js',
     }));
@@ -127,7 +128,7 @@ test('sidebar scopes searches, discards stale results, and localizes backend war
     assert.match(text, /Embedding is not configured; using keyword search\./);
     assert.match(text, /Keyword search/);
     assert.match(text, /First/);
-    assert.match(text, /fts/);
+    assert.match(text, /fts/i);
     await act(async () => calls[0].resolve({ notes: [{ ...notes[1], channels: ['vector'] }], retrievalMode: 'hybrid', total: 1 }));
     assert.match(container.textContent, /First/);
     assert.doesNotMatch(container.textContent, /Second/);

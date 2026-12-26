@@ -32,6 +32,9 @@ function isSubPath(root, candidate) {
 function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiveRetainPdfPaperIds }) {
   return {
     async library_inspect_pdf_assets() {
+      if (typeof store.reconcilePdfAssets === 'function') {
+        store.reconcilePdfAssets();
+      }
       return inspectPdfAssets(store.load(), { appPaths });
     },
 
@@ -116,6 +119,7 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
       await ensureFile(newPath);
 
       const attachment = paper.attachments.find((item) => item.id === request.attachmentId);
+      if (!attachment) throw new Error('Attachment does not exist');
       const stat = await fsp.stat(newPath);
       attachment.storedPath = newPath;
       const storageDir = cleanString(store.loadSettings().storageDir);
@@ -149,6 +153,10 @@ function createLibraryAttachmentCommands({ appPaths, pathPolicy, store, getActiv
         sourcePath,
         kind: request.kind,
         language: request.language,
+        variant: request.variant,
+        replaceExisting: request.replaceExisting,
+        replaceAttachmentId: request.replaceAttachmentId,
+        deleteReplacedFile: request.deleteReplacedFile,
         settings,
         appPaths,
         pathPolicy,

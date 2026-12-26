@@ -60,8 +60,9 @@ let currentLocale: 'zh-CN' | 'en-US' = 'zh-CN';
 (globalThis as Record<string, unknown>).__pqTestGetLocale = () => currentLocale;
 
 const LUCIDE_ICON_NAMES = [
+  'CheckCircle2',
   'AlertTriangle', 'BookOpen', 'BookOpenText', 'Check', 'ChevronDown', 'ChevronRight',
-  'CircleAlert', 'Copy', 'Crosshair', 'Database', 'Download', 'ExternalLink',
+  'CircleAlert', 'Copy', 'Crosshair', 'Database', 'Download', 'ExternalLink', 'FolderOpen',
   'FileJson2', 'FilePlus2', 'FileText', 'Filter', 'GitBranch', 'GripVertical',
   'HeartPulse', 'Info', 'Languages', 'Layers', 'Link2', 'Loader2', 'Maximize2',
   'MessageSquare', 'MoreHorizontal', 'Network', 'Pencil', 'RefreshCw', 'Save',
@@ -1006,21 +1007,15 @@ test('Batch4/GraphLayout: shared headless builder preserves preset positions and
   assert.match(workerSource, /runHeadlessGraphLayout/);
   assert.match(fallbackSource, /runHeadlessGraphLayout/);
 
-  // Layer 2: workspace tracks graphScopeKey, uses resolveGraphUpdateLayoutStrategy, checks container size, and cleans up incremental timer.
+  // Layer 2: workspace forwards current snapshots and resize events to the headless controller.
   assert.match(workspaceSource, /const graphScopeKey = useMemo\(/);
   assert.match(workspaceSource, /facets\.communityId/);
-  assert.match(workspaceSource, /resolveGraphUpdateLayoutStrategy\(/);
-  assert.match(workspaceSource, /if \(incrementalLayoutTimer !== null\)\s*\{\s*window\.clearTimeout\(incrementalLayoutTimer\);/);
-  assert.match(workspaceSource, /if \(!graphContainerHasSize\(containerRef\.current\)\)\s*\{\s*pendingLayoutRef\.current = true;\s*return;\s*\}/);
-
-  // Layer 3: stale-snapshot requestKey guard, edge-only scope switches, degenerate-prev detection, and ResizeObserver pending layout drain.
+  assert.match(workspaceSource, /canvas\.syncSnapshot\(/);
+  assert.match(workspaceSource, /canvas\.resize\(/);
   assert.match(workspaceSource, /const loadRequestKey = useMemo\(/);
   assert.match(workspaceSource, /snapshotState\.requestKey !== loadRequestKey/);
   assert.match(workspaceSource, /const activeEdgeTypes =/);
   assert.match(workspaceSource, /Number\(facets\.minSimilarity\) \|\| 0/);
-  assert.match(workspaceSource, /if \(nodesChanged \|\| layoutModeChanged \|\| scopeChanged\)/);
-  assert.match(workspaceSource, /previousPositionsDegenerate/);
-  assert.match(workspaceSource, /pendingLayoutRef\.current && graphContainerHasSize\(containerRef\.current\) && current\.nodes\(\)\.length > 0/);
 });
 
 // ============================================================================

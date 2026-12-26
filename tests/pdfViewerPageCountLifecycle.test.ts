@@ -177,7 +177,7 @@ const bundlePromise = build({
         export const PDFViewer = __pdf.PDFViewer;`,
       pdfBlockCrop: `export const getPdfBlockCropDataUrl = async () => null;
         export const usePdfBlockCrop = () => ({dataUrl: null, loading: false, error: null});`,
-      'lucide-react': `export function FilePlus2() {} export function Images() {} export function ListTree() {} export function MessageSquare() {}`,
+      'lucide-react': `export function Bookmark() {} export function FilePlus2() {} export function Images() {} export function ListTree() {} export function MessageSquare() {}`,
       uiLanguage: `export const useLocaleText = () => __locale;`,
       useWheelScrollDelegate: `export const useWheelScrollDelegate = () => undefined;`,
       pdfReadingHeatmap: `export const usePdfReadingHeatmap = () => ({heatmap: null, maxBinMs: 0});
@@ -190,7 +190,24 @@ const bundlePromise = build({
         export const resolveMineruBlockContentSource = () => null;`,
       EmptyState: `export default function EmptyState() {}`,
       ContextMenu: `export function ContextMenu() {}`,
+      PdfAnnotationLayer: `
+        export const usePdfNotes = () => ({ paperId: null, notes: [] });
+        export const PdfAnnotationLayer = () => null;
+        export const PdfSelectionActions = () => null;
+        export const exportFlattenedPdf = async () => {};
+      `,
+      PdfAnnotationsBookmarksSidebar: 'export const PdfAnnotationsBookmarksSidebar = () => null;',
       PdfPageOverlay: `export function PdfPageOverlay() {}`,
+      PdfFindBar: `export const INITIAL_PDF_FIND_MATCH_STATE = { current: 0, total: 0, pending: false, notFound: false, wrapped: false };
+        export const dispatchPdfFindClose = () => false;
+        export const dispatchPdfFindQuery = () => false;
+        export const normalizePdfFindMatchesCount = (c) => ({ current: c?.current ?? 0, total: c?.total ?? 0 });
+        export const reducePdfFindControlState = (s) => s;
+        export function PdfFindBar() { return null; }`,
+      PdfAreaCropOverlay: `export function PdfAreaCropOverlay() { return null; }`,
+      appSettingsCache: `export const getPdfReadingAppearancePreference = () => 'original';
+        export const savePdfReadingAppearancePreference = async () => ({ ok: true, snapshot: null });
+        export const subscribeAppSettings = () => () => {};`,
       PdfReadingHeatmapBar: `export function PdfReadingHeatmapBar() {}`,
       PdfThumbnailSidebar: `export function PdfThumbnailSidebar() {}`,
       PdfOutlinePanel: `export function PdfOutlinePanel() {}`,
@@ -237,7 +254,7 @@ const translatedPaneBundlePromise = build({
     const fixtures: Record<string, string> = {
       PdfViewer: 'export default function PdfViewer() {}',
       uiLanguage: 'export const useLocaleText = () => (zh) => zh;',
-      'lucide-react': 'export function BookCopy() {} export function FilePlus2() {} export function Link2() {} export function Sparkles() {} export function Unlink2() {}',
+      'lucide-react': 'export function BookCopy() {} export function FilePlus2() {} export function Link2() {} export function Maximize2() {} export function Minus() {} export function Plus() {} export function Sparkles() {} export function Unlink2() {}',
     };
     builder.onResolve({ filter: /.*/ }, (args) => {
       const name = args.path.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
@@ -311,6 +328,7 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
   const storage = { getItem: () => null, setItem() {} };
   let sequence = 0;
   const frames = new Map<number, () => void>();
+  const timers = new Map<number, { callback: () => void; delay: number }>();
   const listeners = new Map<string, Set<(event: any) => void>>();
   const window = {
     localStorage: storage,
@@ -328,7 +346,14 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
     },
     getSelection: () => null,
     requestAnimationFrame(callback: () => void) { const id = ++sequence; frames.set(id, callback); return id; },
-    cancelAnimationFrame(id: number) { frames.delete(id); }, setTimeout: () => ++sequence, clearTimeout() {} };
+    cancelAnimationFrame(id: number) { frames.delete(id); },
+    setTimeout(callback: () => void, delay = 0) {
+      const id = ++sequence;
+      timers.set(id, { callback, delay: Number(delay) || 0 });
+      return id;
+    },
+    clearTimeout(id: number) { timers.delete(id); },
+  };
   const runFrames = () => {
     for (let pass = 0; pass < 20; pass++) {
       if (frames.size === 0) return;
@@ -336,6 +361,11 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
       for (const callback of callbacks) callback();
     }
     assert.fail('The viewer did not settle after 20 animation frames');
+  };
+  const runTimers = (maxDelayMs = Infinity) => {
+    const due = [...timers.entries()].filter(([, entry]) => entry.delay <= maxDelayMs);
+    for (const [id] of due) timers.delete(id);
+    for (const [, entry] of due) entry.callback();
   };
   const bodyClasses = new Set<string>();
   const body = {
@@ -381,6 +411,7 @@ async function createViewer(onPageCountChange: (count: number) => void, initialP
     attached,
     navigation,
     runFrames,
+    runTimers,
     buses,
     viewers,
     observers,
@@ -416,7 +447,7 @@ test('fit presets follow container resize while numeric zoom and loading tasks r
 
 test('pane resize previews fit without PDF.js updates and commits once on release', async (t) => {
   const harness = await createViewer(() => {});
-  const { lifecycle, tasks, buses, viewers, observers, runFrames } = harness;
+  const { lifecycle, tasks, buses, viewers, observers, runFrames, runTimers } = harness;
   t.after(() => lifecycle.unmount());
   materializePages(lifecycle, 47);
   tasks[0].resolve(pdfDocument(47));
@@ -454,7 +485,15 @@ test('pane resize previews fit without PDF.js updates and commits once on releas
   harness.body.classList.remove('pq-resizing');
   harness.window.dispatchEvent({ type: 'pq-resize-end' });
   runFrames();
-  assert.deepEqual(pdfViewer.fitWidths.slice(fitBefore), [300], 'release applies fit once at the final width');
+  // Frame 1 keeps CSS scale preview active before the 120ms debounced PDF.js redraw.
+  assert.equal(pdfViewer.fitWidths.length, fitBefore, 'pre-debounce Frame 1 must keep CSS preview without PDF.js fit');
+  assert.equal(pdfViewer.updateCalls, updatesBefore, 'pre-debounce Frame 1 must not redraw PDF.js yet');
+  assert.equal(viewerElement.dataset.pdfResizePreview, 'fit');
+  assert.equal(viewerElement.style.transform, 'scale(0.5000)');
+
+  runTimers(120);
+  runFrames();
+  assert.deepEqual(pdfViewer.fitWidths.slice(fitBefore), [300], 'release applies fit once at the final width after 120ms debounce');
   assert.equal(pdfViewer.updateCalls, updatesBefore + 1, 'release calls PDF.js update exactly once');
   assert.equal(viewerElement.style.transform, '');
   assert.equal(viewerElement.dataset.pdfResizePreview, undefined);
@@ -472,6 +511,9 @@ test('pane resize previews fit without PDF.js updates and commits once on releas
 
   harness.body.classList.remove('pq-resizing');
   harness.window.dispatchEvent({ type: 'pq-resize-end' });
+  runFrames();
+  assert.equal(pdfViewer.updateCalls, numericUpdatesBefore, 'numeric zoom defers redraw until 120ms debounce');
+  runTimers(120);
   runFrames();
   assert.equal(pdfViewer.fitWidths.length, numericFitBefore);
   assert.equal(pdfViewer.updateCalls, numericUpdatesBefore + 1);
@@ -777,6 +819,16 @@ test('compare panes preview independently and each commits one final fit on rele
   right.body.classList.remove('pq-resizing');
   left.window.dispatchEvent({ type: 'pq-resize-end' });
   right.window.dispatchEvent({ type: 'pq-resize-end' });
+  left.runFrames();
+  right.runFrames();
+  // Frame 1 keeps independent CSS previews active until the 120ms debounce fires.
+  assert.equal(leftViewer.updateCalls, leftBefore.update);
+  assert.equal(rightViewer.updateCalls, rightBefore.update);
+  assert.equal(leftSurface.dataset.pdfResizePreview, 'fit');
+  assert.equal(rightSurface.dataset.pdfResizePreview, 'fit');
+
+  left.runTimers(120);
+  right.runTimers(120);
   left.runFrames();
   right.runFrames();
 

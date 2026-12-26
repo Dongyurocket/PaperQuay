@@ -92,6 +92,7 @@ export interface BuildReaderAssistantSidebarInput extends ReaderResearchModeCont
   onSelectFileAttachments: AssistantSidebarCoreProps['onSelectFileAttachments'];
   onAddAttachments?: AssistantSidebarCoreProps['onAddAttachments'];
   onCaptureScreenshot: AssistantSidebarCoreProps['onCaptureScreenshot'];
+  onCancelCaptureScreenshot?: AssistantSidebarCoreProps['onCancelCaptureScreenshot'];
   onRemoveAttachment: AssistantSidebarCoreProps['onRemoveAttachment'];
   onCitationClick: AssistantSidebarCoreProps['onCitationClick'];
   onCitationOpenInNewTab?: AssistantSidebarCoreProps['onCitationOpenInNewTab'];
@@ -200,6 +201,7 @@ export function buildReaderAssistantSidebarProps(
     onSelectFileAttachments: input.onSelectFileAttachments,
     onAddAttachments: input.onAddAttachments,
     onCaptureScreenshot: input.onCaptureScreenshot,
+    onCancelCaptureScreenshot: input.onCancelCaptureScreenshot,
     onRemoveAttachment: input.onRemoveAttachment,
     onCitationClick: input.onCitationClick,
     onCitationOpenInNewTab: input.onCitationOpenInNewTab,

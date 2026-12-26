@@ -311,7 +311,7 @@ test('compactStorage keeps all vectors reachable', () => {
       .prepare("SELECT sql FROM sqlite_master WHERE name = 'rag_vec_4'")
       .get()?.sql ?? '';
     readOnly.close();
-    assert.match(vectorSql, /chunk_size=128/);
+    assert.match(vectorSql, /chunk_size=32/);
 
     const results = store.retrieveDocumentChunks({
       documentKey: 'doc-1',

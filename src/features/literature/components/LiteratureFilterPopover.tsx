@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LibraryTagCount } from '../../../types/library';
 import {
+  DEFAULT_LIBRARY_FILTERS,
+  describeActiveFilters,
   itemTypeLabel,
   LIBRARY_ITEM_TYPES,
   PAPER_TIER_FILTER_VALUES,
@@ -63,6 +65,11 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
   const below = Math.max(0, window.innerHeight - rect.bottom - 14);
   const above = Math.max(0, rect.top - 14);
   const openAbove = below < 320 && above > below;
+  const availableHeight = openAbove ? above : below;
+  const viewportHeightCap = Math.min(Math.floor(window.innerHeight * 0.75), 520);
+  const effectiveMaxHeight = availableHeight > 0
+    ? Math.min(availableHeight, viewportHeightCap)
+    : viewportHeightCap;
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'Tab') return;
     const controls = Array.from(root.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)') ?? []);
@@ -106,11 +113,33 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
     else { setYearFrom(filters.yearFrom?.toString() ?? ''); setYearTo(filters.yearTo?.toString() ?? ''); }
   };
   const visibleTags = tags.filter((tag) => tag.name.toLocaleLowerCase().includes(tagSearch.toLocaleLowerCase()));
+  const hasActiveFilters =
+    describeActiveFilters(filters, l, tags).length > 0
+    || yearFrom.trim().length > 0
+    || yearTo.trim().length > 0;
+  const handleReset = () => {
+    setTagSearch('');
+    setYearFrom('');
+    setYearTo('');
+    onChange({
+      ...DEFAULT_LIBRARY_FILTERS,
+      tagIds: [],
+      excludeTagIds: [],
+      tiers: [],
+      itemTypes: [],
+    });
+  };
+  const handleApply = () => {
+    commitYears();
+    onClose();
+    anchor.focus();
+  };
   return createPortal(
     <div id={id} ref={root} role="dialog" onKeyDown={handleKeyDown} aria-label={l('筛选文献', 'Filter papers')}
-      className="fixed z-[10001] overflow-y-auto rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-4"
-      style={{ left, width, top: openAbove ? undefined : rect.bottom + 6, bottom: openAbove ? window.innerHeight - rect.top + 6 : undefined, maxHeight: openAbove ? above : below, boxShadow: 'var(--pq-shadow-dialog)' }}>
-      <div className="space-y-4 [&_fieldset]:min-w-0">
+      className="fixed z-[10001] flex max-h-[min(75vh,520px)] flex-col overflow-hidden rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
+      style={{ left, width, top: openAbove ? undefined : rect.bottom + 6, bottom: openAbove ? window.innerHeight - rect.top + 6 : undefined, maxHeight: `${effectiveMaxHeight}px`, boxShadow: 'var(--pq-shadow-dialog)' }}>
+      <div data-filter-popover-body className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">
+        <div className="space-y-4 [&_fieldset]:min-w-0">
         <fieldset><legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('常用', 'Common')}</legend>
           {checkbox(l('仅收藏', 'Favorites only'), filters.favorite, (v) => set({ favorite: v }))}
           {checkbox(l('最近 30 天阅读', 'Read in the last 30 days'), filters.recentlyRead, (v) => set({ recentlyRead: v }))}
@@ -232,17 +261,40 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
             <option value="">{l('全部', 'All')}</option><option value="local">{l('本地', 'Local')}</option><option value="zotero">{l('Zotero', 'Zotero')}</option>
           </select>
         </label>
+        </div>
+      </div>
+      <div
+        data-filter-popover-footer
+        className="sticky bottom-0 shrink-0 space-y-2 border-t border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-4 py-2.5"
+      >
         {onSaveAsView ? (
-          <div className="border-t border-[var(--pq-border)] pt-3">
-            <button
-              type="button"
-              onClick={() => { onClose(); onSaveAsView(); }}
-              className="pq-button w-full justify-center px-3 py-1.5 text-xs"
-            >
-              {l('将当前筛选保存为智能视图…', 'Save current filters as Smart View…')}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => { onClose(); onSaveAsView(); }}
+            className="pq-button w-full justify-center px-3 py-1.5 text-xs"
+          >
+            {l('将当前筛选保存为智能视图…', 'Save current filters as Smart View…')}
+          </button>
         ) : null}
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            data-filter-reset
+            disabled={!hasActiveFilters}
+            onClick={handleReset}
+            className="pq-button !h-8 px-3 text-xs disabled:opacity-50"
+          >
+            {l('重置', 'Reset')}
+          </button>
+          <button
+            type="button"
+            data-filter-apply
+            onClick={handleApply}
+            className="pq-button-primary !h-8 px-3 text-xs"
+          >
+            {l('应用', 'Apply')}
+          </button>
+        </div>
       </div>
     </div>, document.body,
   );

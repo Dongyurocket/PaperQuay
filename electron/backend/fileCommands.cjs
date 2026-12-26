@@ -193,9 +193,34 @@ function createFileCommands(context) {
   // 自定义 MinerU 缓存目录由目录对话框授权并持久化；不再直接信任
   // 渲染层可写的配置文件（否则一次 write_text_file 就能把它改成 C:\）。
 
-  async function writeTextFileAtomically(filePath, content) {
+  const binaryLimit = 64 * 1024 * 1024;
+
+  async function checkCacheSpace(entries, target) {
+    let required = 0;
+    const directories = [];
+    for (const entry of entries) {
+      const source = path.resolve(entry.path);
+      if (!pathPolicy.isReadAllowed(source) || isSamePath(source, target) || isPathInside(target, source)) continue;
+      if (!(await directoryExists(path.join(target, entry.name)))) directories.push(source);
+    }
+    while (directories.length) {
+      const directory = directories.pop();
+      for (const child of await fsp.readdir(directory, { withFileTypes: true })) {
+        const source = path.join(directory, child.name);
+        if (child.isDirectory()) directories.push(source);
+        if (child.isFile()) required += (await fsp.stat(source)).size;
+      }
+    }
+    if (!required) return;
+    const { bavail, bsize } = await fsp.statfs(target);
+    if (required > bavail * bsize) {
+      throw Object.assign(new Error('Insufficient space for MinerU cache migration'), { code: 'DISK_FULL' });
+    }
+  }
+
+  async function writeFileAtomically(filePath, content) {
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
-    const text = String(content ?? '');
+    const text = Buffer.isBuffer(content) ? content : String(content ?? '');
     let lastError = null;
 
     // Windows 上杀软、云同步或另一个进程短暂持有目标文件时，rename 会抛
@@ -204,11 +229,12 @@ function createFileCommands(context) {
       const temporaryPath = `${filePath}.tmp-${process.pid}-${now()}-${attempt}-${Math.random().toString(16).slice(2)}`;
 
       try {
-        await fsp.writeFile(temporaryPath, text, 'utf8');
+        await fsp.writeFile(temporaryPath, text, { flag: 'wx', mode: 0o600 });
         await fsp.rename(temporaryPath, filePath);
         return;
       } catch (error) {
         lastError = error;
+        if (error.code === 'EEXIST') continue;
         await fsp.rm(temporaryPath, { force: true }).catch(() => undefined);
 
         if (!isRetriableWriteError(error)) {
@@ -223,7 +249,7 @@ function createFileCommands(context) {
 
     // 原子替换失败但文件本身可写时，退化为直接覆盖；缓存文件不是事务性数据，
     // 保留可用译文比坚持原子性更重要。
-    if (isRetriableWriteError(lastError)) {
+    if (!Buffer.isBuffer(content) && isRetriableWriteError(lastError)) {
       try {
         await fsp.writeFile(filePath, text, 'utf8');
         return;
@@ -235,7 +261,7 @@ function createFileCommands(context) {
     const code = lastError?.code ? `${lastError.code}: ` : '';
     const message = lastError instanceof Error ? lastError.message : String(lastError ?? 'unknown error');
     /** @type {Error & { code?: string; cause?: unknown }} */
-    const wrapped = new Error(`写入文本文件失败: ${filePath}: ${code}${message}`);
+    const wrapped = new Error(`写入文件失败: ${filePath}: ${code}${message}`);
     wrapped.code = lastError?.code;
     wrapped.cause = lastError;
     throw wrapped;
@@ -293,9 +319,13 @@ function createFileCommands(context) {
     const result = await dialog.showOpenDialog(win, { properties, filters });
     if (result.canceled) return null;
 
-    // 主进程对话框是用户授权读写的唯一入口：返回的路径与所在目录在这里
-    // 登记，渲染层不再持有自行批准任意路径的能力。
-    pathPolicy.approveReadPaths(result.filePaths);
+    // 主进程对话框是用户授权读写的唯一入口：单文件选择仅登记所选文件本身，
+    // 不扩大至父目录，避免选一个 PDF 就暴露整个 Downloads/Desktop。
+    if (typeof pathPolicy.approveReadFilesOnly === 'function') {
+      pathPolicy.approveReadFilesOnly(result.filePaths);
+    } else {
+      pathPolicy.approveReadPaths(result.filePaths);
+    }
     return result.filePaths;
   }
 
@@ -347,6 +377,9 @@ function createFileCommands(context) {
         return null;
       }
 
+      // 在任何异步 I/O（mkdir）和拉起截图工具之前同步采样基线剪贴板指纹，
+      // 防止异步等待期间剪贴板变化导致漏检或竞态超时。
+      const previousFingerprint = imageFingerprint(clipboardApi.readImage());
       const controller = new AbortController();
       activeScreenshotCapture = controller;
       const onAbort = () => controller.abort();
@@ -356,12 +389,11 @@ function createFileCommands(context) {
 
       try {
         await fsp.mkdir(appPaths.screenshotDir, { recursive: true });
-        if (controller.signal.aborted) {
+        if (controller.signal.aborted || sender?.isDestroyed?.()) {
           return null;
         }
 
         const outputPath = path.join(appPaths.screenshotDir, `system-screenshot-${now()}.png`);
-        const previousFingerprint = imageFingerprint(clipboardApi.readImage());
         const child = spawnApi('cmd', ['/C', 'start', '', 'ms-screenclip:'], {
           windowsHide: true,
           detached: true,
@@ -371,14 +403,12 @@ function createFileCommands(context) {
 
         const deadline = Date.now() + screenshotTimeoutMs;
         while (Date.now() < deadline && !controller.signal.aborted) {
-          const continued = await delayWithSignal(screenshotPollIntervalMs, controller.signal);
-          if (!continued || controller.signal.aborted || sender?.isDestroyed?.()) {
-            return null;
-          }
-
           const image = clipboardApi.readImage();
           const currentFingerprint = imageFingerprint(image);
           if (currentFingerprint && !isSameImageFingerprint(previousFingerprint, currentFingerprint)) {
+            if (controller.signal.aborted || sender?.isDestroyed?.()) {
+              return null;
+            }
             const bytes = currentFingerprint.kind === 'png'
               ? currentFingerprint.data
               : Buffer.from(image.toPNG());
@@ -391,6 +421,11 @@ function createFileCommands(context) {
               size: stat.size,
             };
           }
+
+          const continued = await delayWithSignal(screenshotPollIntervalMs, controller.signal);
+          if (!continued || controller.signal.aborted || sender?.isDestroyed?.()) {
+            return null;
+          }
         }
 
         return null;
@@ -401,6 +436,16 @@ function createFileCommands(context) {
           activeScreenshotCapture = null;
         }
       }
+    },
+
+    async capture_system_screenshot_cancel() {
+      if (!activeScreenshotCapture) {
+        return false;
+      }
+      const controller = activeScreenshotCapture;
+      activeScreenshotCapture = null;
+      controller.abort();
+      return true;
     },
 
     async open_external_url({ url }) {
@@ -425,7 +470,15 @@ function createFileCommands(context) {
       return selected;
     },
 
-    async prepare_mineru_cache_dir({ directory, previousDirectory }) {
+    path_list_approved_roots() {
+      return { roots: pathPolicy.listApprovedRoots() };
+    },
+
+    path_revoke_approved_root({ path }) {
+      return pathPolicy.revokeApprovedRoot(path);
+    },
+
+    async prepare_mineru_cache_dir({ directory, previousDirectory }, event) {
       const targetDir = cleanString(directory);
       if (!targetDir) throw new Error('MinerU cache directory cannot be empty');
 
@@ -469,7 +522,15 @@ function createFileCommands(context) {
               }
             }
 
-            for (const entry of previousEntries) {
+            const report = (completed) => {
+              if (event?.sender && !event.sender.isDestroyed?.()) {
+                event.sender.send('paperquay:event', 'paperquay://mineru-cache-progress', { completed, total: previousEntries.length });
+              }
+            };
+            report(0);
+            await checkCacheSpace(previousEntries, resolvedTargetDir);
+            for (const [index, entry] of previousEntries.entries()) {
+              if (index) report(index);
               const resolvedSource = path.resolve(entry.path);
               if (!pathPolicy.isReadAllowed(resolvedSource)) {
                 // 符号链接/junction 可能把单个条目指向读根之外：跳过该条，不中断整次选择。
@@ -494,12 +555,17 @@ function createFileCommands(context) {
                   continue;
                 }
 
-                await fsp.cp(entry.path, destination, {
-                  recursive: true,
-                  force: false,
-                  errorOnExist: false,
-                });
-                migratedCount += 1;
+                const staging = await fsp.mkdtemp(path.join(resolvedTargetDir, '.pq-migrate-'));
+                try {
+                  await fsp.cp(entry.path, staging, {
+                    recursive: true, force: false, errorOnExist: true,
+                    filter: async (source) => !(await fsp.lstat(source)).isSymbolicLink(),
+                  });
+                  await fsp.rename(staging, destination);
+                  migratedCount += 1;
+                } finally {
+                  await fsp.rm(staging, { recursive: true, force: true }).catch(() => {});
+                }
               } catch (error) {
                 errors.push({
                   name: entry.name,
@@ -507,6 +573,7 @@ function createFileCommands(context) {
                 });
               }
             }
+            report(previousEntries.length);
           }
         }
       }
@@ -566,8 +633,16 @@ function createFileCommands(context) {
 
       if (result.canceled || !result.filePath) return null;
 
-      pathPolicy.approveWritePath(result.filePath);
-      pathPolicy.approveReadPath(result.filePath);
+      if (typeof pathPolicy.approveWriteFile === 'function') {
+        pathPolicy.approveWriteFile(result.filePath);
+      } else {
+        pathPolicy.approveWritePath(result.filePath);
+      }
+      if (typeof pathPolicy.approveReadFilesOnly === 'function') {
+        pathPolicy.approveReadFilesOnly([result.filePath], { allowNonExistent: true });
+      } else {
+        pathPolicy.approveReadPath(result.filePath);
+      }
       return result.filePath;
     },
 
@@ -585,8 +660,16 @@ function createFileCommands(context) {
 
       if (result.canceled || !result.filePath) return null;
 
-      pathPolicy.approveWritePath(result.filePath);
-      pathPolicy.approveReadPath(result.filePath);
+      if (typeof pathPolicy.approveWriteFile === 'function') {
+        pathPolicy.approveWriteFile(result.filePath);
+      } else {
+        pathPolicy.approveWritePath(result.filePath);
+      }
+      if (typeof pathPolicy.approveReadFilesOnly === 'function') {
+        pathPolicy.approveReadFilesOnly([result.filePath], { allowNonExistent: true });
+      } else {
+        pathPolicy.approveReadPath(result.filePath);
+      }
       return result.filePath;
     },
 
@@ -666,7 +749,7 @@ function createFileCommands(context) {
 
     async write_text_file({ path: filePath, content }) {
       assertWriteAllowed(filePath);
-      await writeTextFileAtomically(filePath, content);
+      await writeFileAtomically(filePath, content);
     },
 
     /**
@@ -705,13 +788,16 @@ function createFileCommands(context) {
     async read_binary_file_base64({ path: filePath }) {
       pathPolicy.assertReadAllowed(filePath);
       await ensureFile(filePath);
+      if ((await fsp.stat(filePath)).size > binaryLimit) throw new Error('Binary file exceeds 64 MiB');
       return (await fsp.readFile(filePath)).toString('base64');
     },
 
     async write_binary_file_base64({ path: filePath, contentBase64 }) {
       assertWriteAllowed(filePath);
-      await fsp.mkdir(path.dirname(filePath), { recursive: true });
-      await fsp.writeFile(filePath, Buffer.from(contentBase64, 'base64'));
+      if (contentBase64.length > 4 * Math.ceil(binaryLimit / 3)) throw new Error('Binary file exceeds 64 MiB');
+      const data = Buffer.from(contentBase64, 'base64');
+      if (data.length > binaryLimit) throw new Error('Binary file exceeds 64 MiB');
+      await writeFileAtomically(filePath, data);
     },
 
     async download_remote_file_to_path({ url, path: filePath, headers }) {

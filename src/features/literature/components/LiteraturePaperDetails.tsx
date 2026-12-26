@@ -7,15 +7,22 @@ import { useLocaleText } from '../../../i18n/uiLanguage';
 import { useWheelScrollDelegate } from '../../../hooks/useWheelScrollDelegate';
 import type {
   LibraryTagCount, LiteratureCategory, LiteraturePaper, LiteraturePaperTaskState,
-  UpdatePaperRequest,
+  PaperTier, UpdatePaperRequest,
 } from '../../../types/library';
 import type { PdfReadingHeatmap } from '../../../types/reader';
 import { loadPaperHistory, PAPER_READING_HEATMAP_UPDATED_EVENT } from '../../../utils/paperHistory';
 import { copyTextToClipboard } from '../../../utils/clipboard';
 import { isImeComposing } from '../../../utils/ime';
 import { paperToBibtexEntry } from '../../../utils/bibtex';
-import { formatBibliographyEntry } from '../../notes/bibliography';
+import {
+  formatApa7Entry,
+  formatGbt7714Entry,
+  formatIeeeEntry,
+} from '../../../shared/citationFormat.cjs';
+import { ATTACHMENT_KIND_TRANSLATED_PDF } from '../../../utils/libraryPaper';
+import CitationExportModal from './CitationExportModal';
 import { normalizeOrcid } from '../metadataValidation';
+import { itemTypeLabel, PAPER_TIERS, paperTierLabel } from '../libraryFilters';
 import { paperPdfPath, paperTranslatedPdfAttachment } from '../literatureUi';
 import { resolvePaperTitleDisplay, type PaperTitleDisplayMode } from '../titleDisplay';
 import type { LiteraturePaperListStatus, LiteraturePaperRagStatus } from './LiteraturePaperList';
@@ -60,6 +67,7 @@ interface LiteraturePaperDetailsProps {
   onAttachTranslatedPdf?: (paper: LiteraturePaper) => void;
   onRemoveTranslatedPdf?: (paper: LiteraturePaper) => void;
   onUpdateTranslatedPdfLanguage?: (paper: LiteraturePaper, attachmentId: string, language: string | null) => Promise<void>;
+  onRetainPdfChanged?: () => void;
   onGenerateSummary?: (paper: LiteraturePaper) => void;
   ragStatus?: LiteraturePaperRagStatus;
   ragStatusEntries?: RagDocumentIndexStatus[];
@@ -209,6 +217,7 @@ export default function LiteraturePaperDetails({
   onAttachTranslatedPdf,
   onRemoveTranslatedPdf,
   onUpdateTranslatedPdfLanguage,
+  onRetainPdfChanged,
   onGenerateSummary,
   ragStatus = 'none',
   ragStatusEntries = [],
@@ -225,6 +234,7 @@ export default function LiteraturePaperDetails({
 }: LiteraturePaperDetailsProps) {
   const l = useLocaleText();
   const rootRef = useRef<HTMLElement | null>(null);
+  const editFormContainerRef = useRef<HTMLDivElement | null>(null);
   const handleWheelCapture = useWheelScrollDelegate({ rootRef });
   const [paper, setPaper] = useState(selectedPaper);
   const [draft, setDraft] = useState<PaperDetailsDraft | null>(() => selectedPaper ? createPaperDetailsDraft(selectedPaper) : null);
@@ -233,6 +243,7 @@ export default function LiteraturePaperDetails({
   const [pendingPaper, setPendingPaper] = useState<LiteraturePaper | null>(null);
   const [switchDialogOpen, setSwitchDialogOpen] = useState(false);
   const [recognitionOpen, setRecognitionOpen] = useState(false);
+  const [citationExportOpen, setCitationExportOpen] = useState(false);
   const [languageDialogOpen, setLanguageDialogOpen] = useState(false);
   const [openMenu, setOpenMenu] = useState<MenuPosition | null>(null);
   const [inlineField, setInlineField] = useState<InlineFieldKey | null>(null);
@@ -323,6 +334,12 @@ export default function LiteraturePaperDetails({
 
   const toggleSection = (key: PaperDetailsSectionKey) => setSections((current) => ({ ...current, [key]: !current[key] }));
   const translatedPdf = paper ? paperTranslatedPdfAttachment(paper, storageDir) : null;
+  const activeTranslatedAttachmentIds = useMemo(
+    () => (paper?.attachments ?? [])
+      .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && !attachment.missing)
+      .map((attachment) => attachment.id),
+    [paper?.attachments],
+  );
   const fileLocationEntries = usePaperFileLocationMenu({
     active,
     paper,
@@ -459,6 +476,22 @@ export default function LiteraturePaperDetails({
   saveRequestRef.current = saveRequest;
 
   useEffect(() => {
+    if (!editing) return undefined;
+    const scrollToForm = () => {
+      editFormContainerRef.current?.scrollIntoView?.({
+        behavior: 'smooth',
+        block: 'nearest',
+      });
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      const frame = window.requestAnimationFrame(scrollToForm);
+      return () => window.cancelAnimationFrame(frame);
+    }
+    scrollToForm();
+    return undefined;
+  }, [editing]);
+
+  useEffect(() => {
     if (!editing || !paper || !draft) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
       // 库工作区在 Notes/Graph 下以 hidden 保持挂载：快捷键只作用于可见且
@@ -486,7 +519,10 @@ export default function LiteraturePaperDetails({
   const toggleFavorite = async () => {
     if (!paper || saving) return;
     try {
-      const updated = await onSavePaper({ paperId: paper.id, isFavorite: !paper.isFavorite }, paper.categoryIds);
+      const updated = await onSavePaper(
+        { paperId: paper.id, expectedUpdatedAt: paper.updatedAt, isFavorite: !paper.isFavorite },
+        paper.categoryIds,
+      );
       if (!updated) return;
       setPaper(updated);
       toast({
@@ -494,6 +530,28 @@ export default function LiteraturePaperDetails({
         message: updated.isFavorite
           ? l('已加入收藏', 'Added to favorites')
           : l('已取消收藏', 'Removed from favorites'),
+      });
+    } catch {
+      // Parent reports the failure in its shared error channel.
+    }
+  };
+
+  const selectTier = async (tier: PaperTier) => {
+    if (!paper || saving) return;
+    const nextTier: PaperTier | null = paper.tier === tier ? null : tier;
+    try {
+      const updated = await onSavePaper(
+        { paperId: paper.id, expectedUpdatedAt: paper.updatedAt, tier: nextTier },
+        paper.categoryIds,
+      );
+      if (!updated) return;
+      setPaper(updated);
+      setDraft((current) => (current ? { ...current, tier: updated.tier ?? '' } : current));
+      toast({
+        tone: 'success',
+        message: nextTier
+          ? l(`已将分档设为 ${paperTierLabel(nextTier, l)}`, `Set tier to ${paperTierLabel(nextTier, l)}`)
+          : l('已清除文献分档', 'Cleared paper tier'),
       });
     } catch {
       // Parent reports the failure in its shared error channel.
@@ -508,9 +566,11 @@ export default function LiteraturePaperDetails({
       toast(ok ? { tone: 'success', message: l(`已复制${label}`, `${label} copied`) } : { tone: 'error', message: l('复制失败', 'Copy failed') });
     };
     const entries: MenuEntry[] = [
+      { id: 'export-citations', label: l('导出 / 复制引文…', 'Export / Copy Citation…'), icon: <FileText className="h-4 w-4 text-[var(--pq-accent)]" />, onSelect: () => setCitationExportOpen(true) },
       { id: 'copy-doi', label: l('复制 DOI', 'Copy DOI'), icon: <Copy className="h-4 w-4" />, disabled: !paper.doi, onSelect: () => paper.doi ? copy(paper.doi, 'DOI') : undefined },
-      { id: 'copy-gbt', label: l('复制引用（GB/T 7714）', 'Copy Citation (GB/T 7714)'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(formatBibliographyEntry(paper, paper.title, 'gbt7714'), l('引用', 'Citation')) },
-      { id: 'copy-apa', label: l('复制引用（APA）', 'Copy Citation (APA)'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(formatBibliographyEntry(paper, paper.title, 'apa7'), l('引用', 'Citation')) },
+      { id: 'copy-gbt', label: l('复制引用（GB/T 7714）', 'Copy Citation (GB/T 7714)'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(formatGbt7714Entry(paper, paper.title), l('引用', 'Citation')) },
+      { id: 'copy-apa', label: l('复制引用（APA 7）', 'Copy Citation (APA 7)'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(formatApa7Entry(paper, paper.title), l('引用', 'Citation')) },
+      { id: 'copy-ieee', label: l('复制引用（IEEE）', 'Copy Citation (IEEE)'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(formatIeeeEntry(paper, paper.title), l('引用', 'Citation')) },
       { id: 'copy-bibtex', label: l('复制 BibTeX', 'Copy BibTeX'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(paperToBibtexEntry(paper), 'BibTeX') },
       { id: 'reidentify', label: l('按 DOI 重新识别…', 'Re-identify by DOI…'), icon: <Languages className="h-4 w-4" />, disabled: saving || editing || inlineField !== null, onSelect: () => setRecognitionOpen(true) },
       { type: 'separator', id: 'paper-menu-rag-separator' },
@@ -568,9 +628,41 @@ export default function LiteraturePaperDetails({
             <button type="button" disabled={saving} onClick={(event) => showMoreMenu(event.currentTarget)} aria-label={l('更多文献操作', 'More paper actions')} title={l('更多', 'More')} className="pq-icon-button h-8 w-8 shrink-0"><MoreHorizontal className="h-4 w-4" /></button>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button type="button" disabled={!paperPdfPath(paper, storageDir)} onClick={() => onOpenPaper(paper)} className="pq-button-primary px-3 py-1.5 text-xs"><BookOpenText className="mr-1.5 inline h-3.5 w-3.5" />{l('打开阅读', 'Open Reader')}</button>
             <button type="button" disabled={saving} onClick={() => { setDraft(createPaperDetailsDraft(paper)); setEditing(true); }} className="pq-button px-3 py-1.5 text-xs"><Pencil className="mr-1.5 inline h-3.5 w-3.5" />{l('编辑', 'Edit')}</button>
+            <button type="button" data-paper-cite-button onClick={() => setCitationExportOpen(true)} className="pq-button px-3 py-1.5 text-xs"><Copy className="mr-1.5 inline h-3.5 w-3.5" />{l('引用', 'Cite')}</button>
+            <div
+              role="group"
+              aria-label={l('文献分档', 'Paper tier')}
+              data-paper-tier-selector
+              className="flex flex-wrap items-center gap-1"
+            >
+              {PAPER_TIERS.map((tier) => {
+                const activeTier = paper.tier === tier;
+                const label = paperTierLabel(tier, l);
+                return (
+                  <button
+                    key={tier}
+                    type="button"
+                    disabled={saving}
+                    data-paper-tier-option={tier}
+                    aria-pressed={activeTier}
+                    aria-label={label}
+                    title={activeTier ? l(`${label}（点击清除）`, `${label} (click to clear)`) : label}
+                    onClick={() => void selectTier(tier)}
+                    className={[
+                      'inline-flex items-center rounded-[var(--pq-radius-sm)] border px-2 py-0.5 text-xs leading-normal transition disabled:opacity-50',
+                      activeTier
+                        ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] font-semibold text-[var(--pq-accent)]'
+                        : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                    ].join(' ')}
+                  >
+                    {tier}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {externalNotice ? (
@@ -634,28 +726,32 @@ export default function LiteraturePaperDetails({
             paperId={paper.id}
             hasPdf={Boolean(paperPdfPath(paper, storageDir))}
             translatedAttachmentId={translatedPdf?.attachment.id ?? null}
+            translatedAttachmentIds={activeTranslatedAttachmentIds}
+            onChanged={onRetainPdfChanged}
           />
 
           {editing ? (
-            <PaperEditForm
-              paper={paper}
-              draft={draft}
-              categories={categories}
-              libraryTags={libraryTags}
-              saving={saving}
-              duplicateCitationKey={duplicateCitationKey}
-              errors={draftErrors}
-              onValidationErrors={setDraftErrors}
-              onDraftChange={(nextDraft) => { setDraft(nextDraft); setDraftErrors(validatePaperDraft(nextDraft)); }}
-              onSave={saveRequest}
-              onCancel={closeEdit}
-              onTranslateTitle={onTranslatePaperTitle}
-            />
+            <div ref={editFormContainerRef} data-paper-edit-form>
+              <PaperEditForm
+                paper={paper}
+                draft={draft}
+                categories={categories}
+                libraryTags={libraryTags}
+                saving={saving}
+                duplicateCitationKey={duplicateCitationKey}
+                errors={draftErrors}
+                onValidationErrors={setDraftErrors}
+                onDraftChange={(nextDraft) => { setDraft(nextDraft); setDraftErrors(validatePaperDraft(nextDraft)); }}
+                onSave={saveRequest}
+                onCancel={closeEdit}
+                onTranslateTitle={onTranslatePaperTitle}
+              />
+            </div>
           ) : (
             <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3">
               <DetailsSection title={l('信息', 'Information')} collapsed={sections.information} onToggle={() => toggleSection('information')}>
                 <dl className="grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
-                  <div><dt className="text-[var(--pq-text-faint)]">{l('类型', 'Type')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{paper.itemType || l('期刊论文', 'Journal Article')}</dd></div>
+                  <div><dt className="text-[var(--pq-text-faint)]">{l('类型', 'Type')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{itemTypeLabel(paper.itemType || 'journalArticle', l)}</dd></div>
                   <div><dt className="text-[var(--pq-text-faint)]">{l('出版物 / 机构', 'Publication / Institution')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{paper.institution || paper.publisher || paper.publication || l('未设置', 'Not set')}</dd></div>
                   {paper.volume || paper.issue || paper.pages ? <div className="sm:col-span-2"><dt className="text-[var(--pq-text-faint)]">{l('卷期页', 'Volume, Issue, Pages')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{[paper.volume && `${l('卷', 'Vol.')} ${paper.volume}`, paper.issue && `${l('期', 'Issue')} ${paper.issue}`, paper.pages && `${l('页', 'pp.')} ${paper.pages}`].filter(Boolean).join(' · ')}</dd></div> : null}
                   {paper.issn || paper.isbn ? <div className="sm:col-span-2 text-[var(--pq-text-muted)]">{paper.issn ? `ISSN ${paper.issn}` : ''}{paper.issn && paper.isbn ? ' · ' : ''}{paper.isbn ? `ISBN ${paper.isbn}` : ''}</div> : null}
@@ -673,7 +769,18 @@ export default function LiteraturePaperDetails({
               </DetailsSection>
 
               {paper.keywords.length || paper.tags.length ? <DetailsSection title={l('关键词与标签', 'Keywords & Tags')} collapsed={sections.keywords} onToggle={() => toggleSection('keywords')}>
-                <div className="flex flex-wrap gap-1.5">{paper.keywords.map((keyword) => <span key={keyword} className="pq-chip px-2 py-1 text-xs">{keyword}</span>)}{paper.tags.map((tag) => <span key={tag.id} className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2 py-1 text-xs text-[var(--pq-accent)]">{tag.name}</span>)}</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {paper.keywords.map((keyword) => (
+                    <span key={keyword} data-paper-detail-keyword className="pq-chip inline-flex items-center px-2 py-0.5 text-xs leading-normal">
+                      {keyword}
+                    </span>
+                  ))}
+                  {paper.tags.map((tag) => (
+                    <span key={tag.id} data-paper-detail-tag className="inline-flex items-center rounded-[var(--pq-radius-sm)] border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2 py-0.5 text-xs leading-normal text-[var(--pq-accent)]">
+                      {tag.name}
+                    </span>
+                  ))}
+                </div>
               </DetailsSection> : null}
 
               {paper.userNote || paper.citation ? <DetailsSection title={l('笔记与引用', 'Notes & Citation')} collapsed={sections.notes} onToggle={() => toggleSection('notes')}>
@@ -690,6 +797,7 @@ export default function LiteraturePaperDetails({
       </div>
 
       {openMenu ? <Menu x={openMenu.x} y={openMenu.y} entries={openMenu.entries} onClose={() => { setOpenMenu(null); openMenu.anchor.focus(); }} keyboardAnchor={openMenu.anchor} width={260} /> : null}
+      <CitationExportModal open={citationExportOpen} papers={[paper]} onClose={() => setCitationExportOpen(false)} />
       {recognitionOpen ? <MetadataRecognitionDialog open paper={paper} pdfPath={paperPdfPath(paper, storageDir)} onClose={() => setRecognitionOpen(false)} onApply={(request) => saveRequest(request, paper.categoryIds).then(() => {})} /> : null}
       {languageDialogOpen && translatedPdf && onUpdateTranslatedPdfLanguage ? <TranslatedPdfLanguageDialog paperTitle={paper.title} fileName={translatedPdf.attachment.fileName} language={translatedPdf.attachment.language ?? null} saving={saving} onClose={() => setLanguageDialogOpen(false)} onSave={(language) => onUpdateTranslatedPdfLanguage(paper, translatedPdf.attachment.id, language).then(() => setLanguageDialogOpen(false))} onClear={() => onUpdateTranslatedPdfLanguage(paper, translatedPdf.attachment.id, null).then(() => setLanguageDialogOpen(false))} /> : null}
       <Dialog

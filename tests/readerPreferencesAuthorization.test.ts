@@ -57,9 +57,10 @@ const PREFS_LUCIDE_ICONS = [
 ];
 
 const NOTES_LUCIDE_ICONS = [
-  'Check', 'ChevronDown', 'ChevronRight', 'Copy', 'FileText', 'Folder', 'FolderOpen',
-  'FolderPlus', 'FolderSync', 'Network', 'NotebookText', 'PanelRightClose', 'PanelRightOpen',
-  'Pencil', 'Pin', 'Plus', 'Search', 'RefreshCw', 'Star', 'Trash2', 'X',
+  'AlertTriangle', 'Check', 'CheckCircle2', 'ChevronDown', 'ChevronRight', 'Copy', 'FileText',
+  'Folder', 'FolderOpen', 'FolderPlus', 'FolderSync', 'History', 'Info', 'Loader2', 'Network',
+  'NotebookText', 'PanelRightClose', 'PanelRightOpen', 'Pencil', 'Pin', 'Plus', 'Search',
+  'RefreshCw', 'Star', 'Trash2', 'X',
 ];
 
 async function loadFixtureBundle(entryPoint: string, mocks: Record<string, string>) {
@@ -96,7 +97,9 @@ const preferencesModulePromise = loadFixtureBundle(
   'src/features/reader/readerPreferencesContent.tsx',
   {
     'lucide-react': PREFS_LUCIDE_ICONS.map((icon) => `export const ${icon} = () => null;`).join('\n'),
-    '../../services/desktop': `export const getPathAuthorizationStatus = async () => globalThis.__prefsAuthStatus();
+    '../../services/desktop': `export const listApprovedRoots = async () => ({ roots: [] });
+      export const revokeApprovedRoot = async () => ({ revoked: true, roots: [] });
+      export const getPathAuthorizationStatus = async () => globalThis.__prefsAuthStatus();
       export const openExternalUrl = async () => {};
       export const pruneMineruCacheOrphans = async () => ({ orphanCount: 0 });
       export const selectDirectory = async (title) => globalThis.__prefsSelectDir(title);`,
@@ -119,9 +122,13 @@ const workspaceModulePromise = loadFixtureBundle(
   'src/features/notes/NotesWorkspace.tsx',
   {
     'lucide-react': NOTES_LUCIDE_ICONS.map((icon) => `export const ${icon} = () => null;`).join('\n'),
-    '../../i18n/uiLanguage': `export const useLocaleText = () => (zh, en) => ((globalThis.__wsLocale ?? 'zh-CN') === 'en-US' ? en : zh);
+    '../../i18n/uiLanguage': `const localize = (zh, en) => ((globalThis.__wsLocale ?? 'zh-CN') === 'en-US' ? en : zh);
+      export const useLocaleText = () => localize;
       export const useAppLocale = () => globalThis.__wsLocale ?? 'zh-CN';`,
     '../../services/notes': `export const cancelNotesVaultAutoSync = async () => {};
+      export const exportNotes = async () => ({ files: [] });
+      export const listUnlinkedMentions = async () => [];
+      export const linkMention = async () => { throw new Error('Unexpected mention edit'); };
       export const createNoteFolder = async (request) => ({ id: 'f1', name: request.name, parentId: request.parentId ?? null });
       export const deleteNoteFolder = async () => ({ deletedFolderIds: [] });
       export const listNoteFolders = async () => [];
@@ -131,7 +138,14 @@ const workspaceModulePromise = loadFixtureBundle(
       export const updateNotesVaultSettings = async (settings) => globalThis.__wsUpdateVault(settings);
       export const rebuildNotesIndex = async () => ({ queued: 0 });
       export const getNote = async () => null;
-      export const getNotesIndexStatus = async () => ({ pending: 0, running: false, completed: 0, failed: 0, lastError: null });`,
+      export const getNotesIndexStatus = async () => ({ pending: 0, running: false, completed: 0, failed: 0, lastError: null });
+      export const searchNotes = async () => ({ notes: [], total: 0, retrievalMode: 'keyword' });
+      export const listNoteTrash = async () => [];
+      export const restoreNote = async (id) => ({ id, title: '', updatedAt: 0 });
+      export const purgeNote = async () => ({ purged: true });
+      export const emptyNoteTrash = async () => ({ purgedCount: 0 });
+      export const listNoteRevisions = async () => [];
+      export const restoreNoteRevision = async (noteId) => ({ id: noteId, title: '', updatedAt: 0 });`,
     '../../services/desktop': 'export const selectDirectory = async (title) => globalThis.__wsSelectDir(title);',
     './NoteEditor': 'export const NoteEditor = () => null;',
     './NotesGraphView': 'export const NotesGraphView = () => null;',
@@ -170,79 +184,90 @@ const workspaceModulePromise = loadFixtureBundle(
 function makePreferencesProps(overrides: Record<string, unknown> = {}) {
   const noop = () => {};
   return {
-    activeSection: 'general',
+    activeSection: overrides.activeSection ?? 'general',
     l: <T,>(zh: T) => zh,
-    settings: {
-      uiLanguage: 'zh-CN',
-      notesVaultAutoSyncEnabled: false,
-      notesVaultAutoSyncIntervalMinutes: 30,
-      noteCitationStyle: 'gbt7714',
-      mineruCacheDir: '',
-      remotePdfDownloadDir: '',
-      embeddingBaseUrl: '',
-      embeddingModel: '',
-      embeddingDimensions: 1536,
-      embeddingRequestTimeoutSeconds: 30,
-      summaryModelPresetId: '',
-      qaQuickTemplates: [],
-      qaCustomResearchSkills: [],
-      readerFontFamily: 'sans',
-      compactReading: false,
-      softPageShadow: false,
-      autoLoadSiblingJson: false,
-      smoothScroll: false,
-      enablePdfReadingHeatmap: false,
-      showBlockMeta: false,
-      hidePageDecorationsInBlockView: false,
-      showLibraryReadingHeatmap: false,
-      autoMineruParse: false,
-      libraryBatchConcurrency: 2,
-      mineruOcrMode: 'auto',
+    settingsState: {
+      settings: overrides.settings ?? {
+        uiLanguage: 'zh-CN',
+        notesVaultAutoSyncEnabled: false,
+        notesVaultAutoSyncIntervalMinutes: 30,
+        noteCitationStyle: 'gbt7714',
+        mineruCacheDir: '',
+        remotePdfDownloadDir: '',
+        embeddingBaseUrl: '',
+        embeddingModel: '',
+        embeddingDimensions: 1536,
+        embeddingRequestTimeoutSeconds: 30,
+        summaryModelPresetId: '',
+        qaQuickTemplates: [],
+        qaCustomResearchSkills: [],
+        readerFontFamily: 'sans',
+        compactReading: false,
+        softPageShadow: false,
+        autoLoadSiblingJson: false,
+        smoothScroll: false,
+        enablePdfReadingHeatmap: false,
+        showBlockMeta: false,
+        hidePageDecorationsInBlockView: false,
+        showLibraryReadingHeatmap: false,
+        autoMineruParse: false,
+        libraryBatchConcurrency: 2,
+        mineruOcrMode: 'auto',
+      },
+      onSettingChange: overrides.onSettingChange ?? noop,
+      onSelectMineruCacheDir: noop,
+      onSelectRemotePdfDownloadDir: noop,
     },
-    librarySettings: {
-      storageDir: '',
-      translatedPdfDir: '',
+    libraryContext: {
+      librarySettings: overrides.librarySettings ?? {
+        storageDir: '',
+        translatedPdfDir: '',
+        zoteroLocalDataDir: '',
+        importMode: 'copy',
+        autoRenameFiles: true,
+        fileNamingRule: '{author}_{year}_{title}',
+        createCategoryFolders: false,
+        folderWatchEnabled: false,
+        preserveOriginalPath: true,
+        openAlexEnabled: true,
+        openAlexApiKey: '',
+        openAlexMailto: '',
+      },
       zoteroLocalDataDir: '',
-      importMode: 'copy',
-      autoRenameFiles: true,
-      fileNamingRule: '{author}_{year}_{title}',
-      createCategoryFolders: false,
-      folderWatchEnabled: false,
-      preserveOriginalPath: true,
-      openAlexEnabled: true,
-      openAlexApiKey: '',
-      openAlexMailto: '',
+      zoteroApiKey: '',
+      zoteroUserId: '',
+      libraryLoading: false,
+      onNativeLibrarySettingsChange: overrides.onNativeLibrarySettingsChange ?? noop,
+      onSelectLibraryStorageDir: noop,
+      onSelectTranslatedPdfStorageDir: noop,
+      onZoteroLocalDataDirChange: noop,
+      onZoteroApiKeyChange: noop,
+      onZoteroUserIdChange: noop,
+      onDetectLocalZotero: noop,
+      onSelectLocalZoteroDir: noop,
+      onReloadLocalZotero: noop,
+      onImportLocalZotero: noop,
+      onEnrichAllLibraryMetadata: noop,
     },
-    zoteroLocalDataDir: '',
-    translationApiKey: '',
-    mineruApiToken: '',
-    embeddingApiKey: '',
-    qaModelPresets: [],
-    zoteroApiKey: '',
-    zoteroUserId: '',
-    libraryLoading: false,
-    onSettingChange: noop,
-    onNativeLibrarySettingsChange: noop,
-    onSelectLibraryStorageDir: noop,
-    onSelectTranslatedPdfStorageDir: noop,
-    onZoteroLocalDataDirChange: noop,
-    onMineruApiTokenChange: noop,
-    onEmbeddingApiKeyChange: noop,
-    onZoteroApiKeyChange: noop,
-    onZoteroUserIdChange: noop,
-    onDetectLocalZotero: noop,
-    onSelectLocalZoteroDir: noop,
-    onReloadLocalZotero: noop,
-    onImportLocalZotero: noop,
-    onEnrichAllLibraryMetadata: noop,
-    onSelectMineruCacheDir: noop,
-    onSelectRemotePdfDownloadDir: noop,
-    onListLlmModels: async () => [],
-    onTestLlmConnection: async () => ({ ok: true }),
-    onQaModelPresetAdd: noop,
-    onQaModelPresetRemove: noop,
-    onQaModelPresetChange: noop,
-    ...overrides,
+    modelSettings: {
+      mineruApiToken: '',
+      embeddingApiKey: '',
+      qaModelPresets: [],
+      onMineruApiTokenChange: noop,
+      onEmbeddingApiKeyChange: noop,
+      onListLlmModels: async () => [],
+      onTestLlmConnection: async () => ({ ok: true }),
+      onQaModelPresetAdd: noop,
+      onQaModelPresetRemove: noop,
+      onQaModelPresetChange: noop,
+    },
+    translationState: {
+      translationApiKey: '',
+    },
+    batchActions: {
+    },
+    ragState: {
+    },
   };
 }
 

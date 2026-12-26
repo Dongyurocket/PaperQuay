@@ -161,7 +161,6 @@ test('valid renderer payloads pass args validation for the typed surface', () =>
     assert.equal(validateIpcArgs(command, args), true, `${command} rejected a valid payload`);
   }
 
-  // Untyped read-only commands stay on the string allowlist only.
   assert.equal(validateIpcArgs('get_app_default_paths', {}), true);
   assert.equal(validateIpcArgs('not_a_command', { anything: true }), true);
 });
@@ -281,9 +280,7 @@ test('E2 ratchet: every allowlisted high-risk write/delete/network/file/backup/z
   );
   assert.ok(TYPED_IPC_COMMANDS.length >= 70, `expected >= 70 typed IPC commands, got ${TYPED_IPC_COMMANDS.length}`);
 
-  // Unidirectional ratchet: freeze the count of allowlisted IPC commands without
-  // runtime schemas so newly added commands cannot silently bypass validation.
-  const MAX_UNTYPED_IPC_COMMANDS = 114;
+  const MAX_UNTYPED_IPC_COMMANDS = 0;
   const untypedCommands = [...RENDERER_ALLOWED_COMMANDS].filter((command) => !COMMAND_SCHEMAS[command]);
   assert.ok(
     untypedCommands.length <= MAX_UNTYPED_IPC_COMMANDS,

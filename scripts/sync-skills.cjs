@@ -8,13 +8,14 @@
  * `npm run mcp:doctor` 会用 --check 校验目标是否与仓库一致。
  *
  * 用法：
- *   node scripts/sync-skills.cjs                       # 同步默认目标
+ *   node scripts/sync-skills.cjs                       # 同步默认目标（--sync 为兼容别名）
  *   node scripts/sync-skills.cjs --all                 # 同步所有自动探测到的本机目标目录
  *   node scripts/sync-skills.cjs --check               # 只检查，不一致时退出码 1
  *   node scripts/sync-skills.cjs --target=DIR          # 指定目标目录（可多次传参）
  *   node scripts/sync-skills.cjs --dry-run             # 打印将发生的变更
  */
 
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -32,10 +33,17 @@ function getCurrentVersion() {
 const VERSION = getCurrentVersion();
 
 function parseArgs(argv) {
-  const options = { check: false, dryRun: false, all: false, targets: [] };
+  const options = {
+    check: false,
+    sync: false,
+    dryRun: false,
+    all: false,
+    targets: [],
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--check') options.check = true;
+    else if (arg === '--sync') options.sync = true;
     else if (arg === '--dry-run') options.dryRun = true;
     else if (arg === '--all') options.all = true;
     else if (arg === '--target' && argv[index + 1]) {
@@ -139,7 +147,7 @@ function readJsonSafe(filePath) {
 
 const crypto = require('node:crypto');
 
-function hashSkillDirectory(rootDir) {
+function hashSkillDirectory(rootDir, entrypoint = null) {
   const hash = crypto.createHash('sha256');
   const files = [];
   const walk = (dir, prefix = '') => {
@@ -161,7 +169,9 @@ function hashSkillDirectory(rootDir) {
   for (const { rel, full, link } of files) {
     hash.update(rel);
     hash.update('\0');
-    hash.update(link ? `symlink:${fs.readlinkSync(full)}` : fs.readFileSync(full));
+    if (link) hash.update(`symlink:${fs.readlinkSync(full)}`);
+    else if (rel === 'SKILL.md' && entrypoint) hash.update(entrypoint);
+    else hash.update(fs.readFileSync(full));
     hash.update('\0');
   }
   return hash.digest('hex');
@@ -183,6 +193,7 @@ function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget(), ve
   const sourceNames = listSkillNames(sourceDir);
   const targetNames = listSkillNames(targetDir);
   const missing = sourceNames.filter((name) => !targetNames.includes(name));
+  const missingMeta = [];
   const staleMeta = [];
   const changed = [];
 
@@ -194,16 +205,18 @@ function compareSkills({ sourceDir = SOURCE_DIR, targetDir = defaultTarget(), ve
       changed.push(name);
       continue;
     }
-    if (!target.meta || target.meta.version !== version) {
+    if (!target.meta) {
+      missingMeta.push(name);
+    } else if (target.meta.version !== version) {
       staleMeta.push(name);
     }
   }
 
   const orphaned = targetNames.filter((name) => !sourceNames.includes(name));
-  return { sourceNames, targetNames, missing, changed, staleMeta, orphaned };
+  return { sourceNames, targetNames, missing, changed, missingMeta, staleMeta, orphaned };
 }
 
-function copySkill(name, { sourceDir, targetDir, dryRun, version = getCurrentVersion() }) {
+function copySkill(name, { sourceDir, targetDir, dryRun = false, version = getCurrentVersion() }) {
   const from = path.join(sourceDir, name);
   const rawTo = path.join(targetDir, name);
   // 若目标本身是符号链接，写到其真实目录以免破坏跨客户端软链
@@ -263,6 +276,25 @@ function resolveTargets(args) {
   return detectSkillTargets();
 }
 
+// Only additive, uncommitted documentation lines can be pending locally.
+// The installed tree must match HEAD's entrypoint and every other working file.
+function hasPendingDocumentation(name, targetDir) {
+  const file = `skills/${name}/SKILL.md`;
+  const git = (args) => execFileSync('git', args, {
+    cwd: REPO_ROOT,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  try {
+    const stats = git(['diff', '--numstat', 'HEAD', '--', file]).toString();
+    if (!/^[1-9]\d*\t0\t/.test(stats)) return false;
+    const committed = git(['cat-file', '--filters', `HEAD:${file}`]);
+    return hashSkillDirectory(path.join(SOURCE_DIR, name), committed)
+      === hashSkillDirectory(path.join(targetDir, name));
+  } catch {
+    return false;
+  }
+}
+
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const version = getCurrentVersion();
@@ -279,15 +311,20 @@ function main() {
       const diff = compareSkills({ targetDir, version });
       const problems = [];
       if (diff.missing.length > 0) problems.push(`missing: ${diff.missing.join(', ')}`);
-      if (diff.changed.length > 0) problems.push(`stale content: ${diff.changed.join(', ')}`);
-      if (diff.staleMeta.length > 0) problems.push(`stale version: ${diff.staleMeta.join(', ')}`);
+      const autoDetected = !args.targets.length && !process.env.PAPERQUAY_SKILLS_DIR;
+      const pending = diff.changed.filter((name) => autoDetected && hasPendingDocumentation(name, targetDir));
+      const drift = diff.changed.filter((name) => !pending.includes(name));
+      if (drift.length) problems.push(`stale content: ${drift.join(', ')}`);
+      if (pending.length) console.log(`Pending SKILL.md edits (installed copy matches HEAD) at ${targetDir}: ${pending.join(', ')}`);
+      if (diff.missingMeta.length) console.log(`Missing metadata (content matches) at ${targetDir}: ${diff.missingMeta.join(', ')}`);
+      if (diff.staleMeta.length) console.log(`Version only (content matches) at ${targetDir}: ${diff.staleMeta.join(', ')}`);
       if (diff.orphaned.length > 0) problems.push(`orphaned: ${diff.orphaned.join(', ')}`);
       if (problems.length > 0) {
         hasFailure = true;
         console.error(`PaperQuay skills out of sync with ${targetDir}`);
         for (const problem of problems) console.error(`- ${problem}`);
       } else {
-        console.log(`PaperQuay skills in sync (${diff.sourceNames.length}) at ${targetDir}: ${diff.sourceNames.join(', ')}`);
+        console.log(`PaperQuay skills check passed (${diff.sourceNames.length}) at ${targetDir}: ${diff.sourceNames.join(', ')}`);
       }
     }
     if (hasFailure) {

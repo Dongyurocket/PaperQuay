@@ -175,6 +175,35 @@ test('PDF text is extracted only when the RAG source mode includes pdf-text', as
   });
   assert.equal(hybrid.documents[0].pdfDocumentText, 'pdf body');
   assert.equal(pdfReads, 1);
+
+  // mineru-preferred skips PDF extraction when MinerU blocks exist...
+  const preferredParsed = await loadScopedRagDocuments({
+    papers: [paper('a')],
+    paperIds: ['a'],
+    ragSourceMode: 'mineru-preferred',
+    deps: loader,
+  });
+  assert.equal(preferredParsed.documents[0].mineruDocumentText, 'a-block');
+  assert.equal(preferredParsed.documents[0].pdfDocumentText, '');
+  assert.equal(pdfReads, 1);
+
+  // ...and falls back to PDF text when MinerU blocks are absent.
+  const preferredUnparsed = await loadScopedRagDocuments({
+    papers: [paper('b')],
+    paperIds: ['b'],
+    ragSourceMode: 'mineru-preferred',
+    deps: deps({
+      loadLibraryPreviewBlocks: async () => ({ blocks: [] }),
+      readLocalBinaryFile: async () => {
+        pdfReads += 1;
+        return new Uint8Array([1, 2, 3]);
+      },
+      extractPdfTextByPdfJs: async () => 'pdf fallback body',
+    }),
+  });
+  assert.equal(preferredUnparsed.documents[0].mineruDocumentText, '');
+  assert.equal(preferredUnparsed.documents[0].pdfDocumentText, 'pdf fallback body');
+  assert.equal(pdfReads, 2);
 });
 
 test('an aborted load rejects with AbortError before reading more papers', async () => {
