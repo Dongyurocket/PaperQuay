@@ -854,7 +854,12 @@ async function driveReaderCompare(client, session, logger, evidenceDir) {
   await client.waitFor(`(() => {
     ${VISIBILITY_HELPER_JS}
     const renderedPanes = [...document.querySelectorAll('.paperquay-pdf-linked[data-pdf-phase="page-rendered"]')].filter(__pqIsVisible);
-    return renderedPanes.length >= 2 && document.body.innerText.includes('翻译版 PDF');
+    const translatedHeader = [...document.querySelectorAll('.pq-translated-pane-header')].find(__pqIsVisible);
+    const hasTranslatedMarker = Boolean(
+      translatedHeader?.querySelector('.pq-translated-pane-title')?.textContent?.includes('翻译版 PDF')
+      || translatedHeader?.querySelector('[aria-label="翻译版 PDF 缩放"]'),
+    );
+    return renderedPanes.length >= 2 && Boolean(translatedHeader) && hasTranslatedMarker;
   })()`, { timeoutMs: 60_000, label: 'dual PDF compare both panes rendered' });
 
   const shotCompare = path.join(evidenceDir, 'reader-compare-02-compare-rendered.png');
