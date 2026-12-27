@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { flattenMineruPages, parseMineruPages } from '../../services/mineru';
-import { buildRagEmbeddingModelKey, ragListIndexStatuses } from '../../services/rag';
+import {
+  buildRagEmbeddingModelKey,
+  cancelActiveRagIndexing,
+  ragListIndexStatuses,
+} from '../../services/rag';
 import { isRagAuthOrBillingError } from '../../services/ragIndexError';
 import {
   resolveRagBatchForce,
@@ -100,6 +104,8 @@ export function useReaderRagIndexActions({
   const paperIndexRunningRef = useRef(false);
   const pausedRef = useRef(false);
   const cancelRequestedRef = useRef(false);
+  const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const activeDocumentKeyRef = useRef('');
   // 自动重试的本会话计数与上次自动批次时间；不写入数据库，重启后重新计数。
   const autoRetryAttemptsRef = useRef(new Map<string, number>());
   const lastAutoRetryAtRef = useRef(0);
@@ -231,22 +237,24 @@ export function useReaderRagIndexActions({
   );
 
   const indexOneItem = useCallback(
-    async (entry: (typeof indexableItems)[number], { force = true }: { force?: boolean } = {}) => {
+    async (
+      entry: (typeof indexableItems)[number],
+      { force = true, signal }: { force?: boolean; signal?: AbortSignal } = {},
+    ) => {
       const existingParse = await findExistingMineruJson(entry.item);
 
       if (!existingParse) {
         return { outcome: 'skipped' as const };
       }
 
-      const blocks = flattenMineruPages(parseMineruPages(existingParse.jsonText));
-
       return indexLibraryPaperMineruSource({
         item: entry.item,
         settings,
         embeddingApiKey,
-        blocks,
+        contentJsonText: existingParse.jsonText,
         mineruPath: existingParse.path,
         force,
+        signal,
         l,
       });
     },
@@ -490,10 +498,16 @@ export function useReaderRagIndexActions({
           progress.paused = false;
           progress.currentLabel = entry.title;
           syncProgress();
+          activeDocumentKeyRef.current = entry.documentKey;
           setRagIndexingDocumentKey(entry.documentKey);
+          const itemController = new AbortController();
+          activeAbortControllerRef.current = itemController;
 
           try {
-            const result = await indexOneItem(entry, { force });
+            const result = await indexOneItem(entry, {
+              force,
+              signal: itemController.signal,
+            });
 
             if (result.outcome === 'failed') {
               progress.failed += 1;
@@ -511,6 +525,14 @@ export function useReaderRagIndexActions({
               progress.succeeded += 1;
             }
           } catch (error) {
+            if (
+              cancelRequestedRef.current ||
+              itemController.signal.aborted ||
+              (error instanceof Error && error.name === 'AbortError')
+            ) {
+              cancelRequestedRef.current = true;
+              break;
+            }
             progress.failed += 1;
             const message = error instanceof Error ? error.message : String(error ?? '');
             firstFailureMessage ||= message;
@@ -520,6 +542,10 @@ export function useReaderRagIndexActions({
               cancelRequestedRef.current = true;
               break;
             }
+          } finally {
+            if (activeAbortControllerRef.current === itemController) {
+              activeAbortControllerRef.current = null;
+            }
           }
 
           progress.completed += 1;
@@ -527,6 +553,8 @@ export function useReaderRagIndexActions({
           await refreshRagIndexStatuses();
         }
       } finally {
+        activeAbortControllerRef.current = null;
+        activeDocumentKeyRef.current = '';
         setRagIndexingDocumentKey('');
         runningRef.current = false;
         pausedRef.current = false;
@@ -699,12 +727,16 @@ export function useReaderRagIndexActions({
       }
 
       paperIndexRunningRef.current = true;
+      cancelRequestedRef.current = false;
+      activeDocumentKeyRef.current = documentKey;
+      const singleController = new AbortController();
+      activeAbortControllerRef.current = singleController;
       setRagIndexingDocumentKey(documentKey);
       setStatusMessage(l(`正在为《${entry.title}》建立 RAG 索引…`, `Indexing "${entry.title}"…`));
       autoRetryAttemptsRef.current.delete(documentKey);
 
       try {
-        const result = await indexOneItem(entry);
+        const result = await indexOneItem(entry, { signal: singleController.signal });
 
         if (result.outcome === 'failed') {
           setStatusMessage(
@@ -728,6 +760,16 @@ export function useReaderRagIndexActions({
           setStatusMessage(l(`《${entry.title}》索引完成。`, `Finished indexing "${entry.title}".`));
         }
       } catch (error) {
+        if (
+          cancelRequestedRef.current ||
+          singleController.signal.aborted ||
+          (error instanceof Error && error.name === 'AbortError')
+        ) {
+          setStatusMessage(
+            l(`已取消《${entry.title}》的 RAG 索引。`, `Cancelled RAG indexing for "${entry.title}".`),
+          );
+          return;
+        }
         // indexOneItem 上层（状态查询/缓存读取等 IPC）可能直接抛错，
         // 必须在状态栏给出反馈，否则按钮看起来“点了没反应”。
         const message = error instanceof Error ? error.message : String(error);
@@ -738,6 +780,10 @@ export function useReaderRagIndexActions({
           ),
         );
       } finally {
+        if (activeAbortControllerRef.current === singleController) {
+          activeAbortControllerRef.current = null;
+        }
+        activeDocumentKeyRef.current = '';
         paperIndexRunningRef.current = false;
         setRagIndexingDocumentKey('');
         await refreshRagIndexStatuses();
@@ -765,13 +811,19 @@ export function useReaderRagIndexActions({
   }, []);
 
   const handleCancelRagIndex = useCallback(() => {
-    if (!runningRef.current) {
+    const activeDocKey = activeDocumentKeyRef.current || undefined;
+    if (!runningRef.current && !paperIndexRunningRef.current) {
+      cancelActiveRagIndexing(activeDocKey);
       return;
     }
 
     cancelRequestedRef.current = true;
     pausedRef.current = false;
-    setRagIndexProgress((current) => ({ ...current, cancelRequested: true, paused: false }));
+    activeAbortControllerRef.current?.abort();
+    cancelActiveRagIndexing(activeDocKey);
+    if (runningRef.current) {
+      setRagIndexProgress((current) => ({ ...current, cancelRequested: true, paused: false }));
+    }
   }, []);
 
   // 自动重试只读最新状态，不把状态变化写进 effect 依赖，否则每次刷新都会重置计数。

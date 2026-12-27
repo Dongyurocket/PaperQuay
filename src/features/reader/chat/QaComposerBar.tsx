@@ -60,6 +60,7 @@ import {
   type ReaderChatLocaleText,
 } from './chatHelpers';
 import { SelectedPapersScopePopover } from './SelectedPapersScopePopover';
+import { RagIndexProgressBanner } from './RagIndexProgressBanner';
 import type { ReaderResearchModeControls } from '../readerDetachedSidebar';
 
 export interface QaComposerBarProps extends ReaderResearchModeControls {
@@ -458,6 +459,8 @@ export function QaComposerBar({
           attachments={attachments}
           onRemoveAttachment={onRemoveAttachment}
         />
+
+        <RagIndexProgressBanner l={l} />
 
         <div
           ref={composerRef}

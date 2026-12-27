@@ -8,6 +8,8 @@ const RAG_INDEX_EXCLUDED_MESSAGE = 'rag_index_excluded';
 const RAG_INDEX_MISSING_PAPER_MESSAGE = 'rag_index_excluded: paper_missing';
 const RAG_INDEX_WRITE_COMMANDS = [
   'rag_index_document',
+  'rag_index_document_lexical',
+  'rag_attach_chunk_vectors',
   'rag_finalize_document_index',
   'rag_report_document_index_failure',
   'rag_prepare_staged_rebuild',
@@ -236,6 +238,44 @@ async function clearPaperRagIndex({ store, ragStore, withPaperRagLock }, args = 
   });
 }
 
+/**
+ * Phase 1 词法索引 IPC 处理器：在按 paperId 串行的写锁下执行 ADR-0003 排除校验，
+ * 并写入 lexical chunks + FTS5（无需等待向量即可检索）。
+ *
+ * @param {{ store: any; ragStore: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
+ * @param {{ request?: Record<string, any> }} [args]
+ */
+async function ragIndexDocumentLexical({ store, ragStore, withPaperRagLock }, args = {}) {
+  const request = args?.request;
+  const documentKey = ragIndexDocumentKey(request);
+  const execute = () => Promise.resolve(ragStore.indexDocumentLexical(request));
+  if (!documentKey) return execute();
+
+  return withPaperRagLock(documentKey, async () => {
+    assertPaperAllowsRagIndex(store, request);
+    return execute();
+  });
+}
+
+/**
+ * Phase 2 向量回填 IPC 处理器：在按 paperId 串行的写锁下执行 ADR-0003 排除校验，
+ * 并向既有词法分块批量附着 float32 向量。
+ *
+ * @param {{ store: any; ragStore: any; withPaperRagLock: (paperId: string, task: () => any) => Promise<any> }} deps
+ * @param {{ request?: Record<string, any> }} [args]
+ */
+async function ragAttachChunkVectors({ store, ragStore, withPaperRagLock }, args = {}) {
+  const request = args?.request;
+  const documentKey = ragIndexDocumentKey(request);
+  const execute = () => Promise.resolve(ragStore.attachChunkVectors(request));
+  if (!documentKey) return execute();
+
+  return withPaperRagLock(documentKey, async () => {
+    assertPaperAllowsRagIndex(store, request);
+    return execute();
+  });
+}
+
 const defaultPaperRagLock = createPaperRagLock();
 const { withPaperRagLock } = defaultPaperRagLock;
 
@@ -248,7 +288,9 @@ module.exports = {
   createPaperRagLock,
   guardRagIndexCommands,
   isLibraryPaperDocumentKey,
+  ragAttachChunkVectors,
   ragIndexDocumentKey,
+  ragIndexDocumentLexical,
   setCategoryRagMembership,
   setLibraryRagMembership,
   withPaperRagLock,

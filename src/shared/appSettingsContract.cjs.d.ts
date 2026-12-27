@@ -1,9 +1,13 @@
 import type { ReaderSecrets, ReaderSettings } from '../types/reader';
 
+export type AppSettingsValues = Partial<ReaderSettings> & {
+  ragEmbeddingConcurrency?: number;
+};
+
 export interface AppSettingsDocument {
   version: number;
   revision: number;
-  settings: Partial<ReaderSettings>;
+  settings: AppSettingsValues;
   secrets: Partial<ReaderSecrets> | null;
   secretsEncrypted: string | null;
   zoteroLocalDataDir: string;
@@ -16,22 +20,26 @@ export interface AppSettingsDocument {
 export interface AppSettingsPublicDocument {
   version: number;
   revision: number;
-  settings: Partial<ReaderSettings>;
+  settings: AppSettingsValues & { ragEmbeddingConcurrency: number };
   zoteroLocalDataDir: string;
   leftSidebarCollapsed: boolean;
   updatedAt: number;
 }
 
 export interface LegacyAppSettingsSnapshot {
-  settings?: Partial<ReaderSettings> | null;
+  settings?: AppSettingsValues | null;
   secrets?: Partial<ReaderSecrets> | null;
   noteCitationStyle?: string | null;
   zoteroLocalDataDir?: string | null;
 }
 
 export const APP_SETTINGS_VERSION: number;
+export const DEFAULT_RAG_EMBEDDING_CONCURRENCY: number;
+export const MIN_RAG_EMBEDDING_CONCURRENCY: number;
+export const MAX_RAG_EMBEDDING_CONCURRENCY: number;
 export const NOTE_CITATION_STYLES: readonly string[];
-export const SETTING_KEYS: readonly (keyof ReaderSettings)[];
+export const PDF_READING_APPEARANCES: readonly string[];
+export const SETTING_KEYS: readonly (keyof ReaderSettings | 'ragEmbeddingConcurrency')[];
 /** Includes optional RetainPDF credential overrides, encrypted with all other secrets. */
 export const SECRET_KEYS: readonly (keyof ReaderSecrets)[];
 
@@ -50,5 +58,6 @@ export function mergeLegacyAppSettings(
 ): AppSettingsDocument;
 export function migrateAppSettingsDocument(raw: unknown): AppSettingsDocument;
 export function normalizeNoteCitationStyle(value: unknown): string | null;
+export function normalizeRagEmbeddingConcurrency(value: unknown): number;
 export function normalizeSecretsPatch(patch: unknown): Partial<ReaderSecrets>;
-export function normalizeSettingsPatch(patch: unknown): Partial<ReaderSettings>;
+export function normalizeSettingsPatch(patch: unknown): AppSettingsValues;

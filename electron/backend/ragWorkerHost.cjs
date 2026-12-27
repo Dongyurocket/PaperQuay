@@ -3,6 +3,7 @@ const { Worker } = require('node:worker_threads');
 
 const RAG_WORKER_METHODS = [
   'appendAgentRunEvent',
+  'attachChunkVectors',
   'clearAgentHistory',
   'createAgentRun',
   'finalizeDocumentIndex',
@@ -12,6 +13,7 @@ const RAG_WORKER_METHODS = [
   'getChunkContext',
   'getDocumentIndexStatus',
   'indexDocument',
+  'indexDocumentLexical',
   'indexNote',
   'listAgentRunUsageBySession',
   'listDocumentSimilarities',
@@ -49,10 +51,12 @@ const RAG_WORKER_METHODS = [
 const DEFAULT_READ_TIMEOUT_MS = 30_000;
 const DEFAULT_LONG_TIMEOUT_MS = 10 * 60_000;
 const LONG_RUNNING_METHODS = new Set([
+  'attachChunkVectors',
   'commitStagedRebuild',
   'compactStorage',
   'finalizeDocumentIndex',
   'indexDocument',
+  'indexDocumentLexical',
   'indexNote',
   'migrateFromLibraryRagIndexes',
   'migrateVectorQuantization',

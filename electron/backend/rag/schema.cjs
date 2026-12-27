@@ -121,6 +121,7 @@ function createSchema(db) {
       failed_at INTEGER,
       retry_after_ms INTEGER,
       cooldown_until INTEGER,
+      lexical_ready_at INTEGER,
       PRIMARY KEY (document_key, source_type)
     );
 
@@ -149,10 +150,14 @@ function createSchema(db) {
       start_offset INTEGER,
       end_offset INTEGER,
       text_version TEXT,
+      content_hash TEXT,
       embedding BLOB,
       updated_at INTEGER NOT NULL,
       PRIMARY KEY (document_key, source_type, chunk_id)
     );
+
+    CREATE INDEX IF NOT EXISTS idx_rag_index_staging_order
+      ON rag_index_staging (document_key, source_type, chunk_index, chunk_id);
 
     CREATE TABLE IF NOT EXISTS rag_chunks (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,6 +174,7 @@ function createSchema(db) {
       start_offset INTEGER,
       end_offset INTEGER,
       text_version TEXT,
+      content_hash TEXT,
       UNIQUE (document_key, source_type, chunk_id)
     );
 
@@ -227,8 +233,29 @@ function createSchema(db) {
       ON agent_run_events (run_id, id);
   `);
   ensureChunkMappingColumns(db);
+  ensureStagingColumns(db);
   ensureIndexMetadataColumns(db);
   ensureDocumentVectorModelKey(db);
+}
+
+function getTableColumns(db, tableName) {
+  try {
+    return new Set(db.prepare(`PRAGMA table_info(${tableName})`).all().map((row) => row.name));
+  } catch {
+    return new Set();
+  }
+}
+
+function ensureStagingColumns(db) {
+  const names = getTableColumns(db, 'rag_index_staging');
+  if (names.size === 0) return;
+  if (!names.has('content_hash')) {
+    db.exec('ALTER TABLE rag_index_staging ADD COLUMN content_hash TEXT');
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_rag_index_staging_order
+      ON rag_index_staging (document_key, source_type, chunk_index, chunk_id);
+  `);
 }
 
 /**
@@ -268,13 +295,12 @@ function ensureDocumentVectorModelKey(db) {
 // 索引元数据：抽取器版本决定「待更新」判定；rebuild_error 记录一次失败的暂存重建，
 // 保留旧索引可用，等待下次重试。
 function ensureIndexMetadataColumns(db) {
-  const names = new Set(
-    db.prepare('PRAGMA table_info(rag_indexes)').all().map((row) => row.name),
-  );
+  const names = getTableColumns(db, 'rag_indexes');
   const columns = [
     ['extractor_version', 'extractor_version TEXT'],
     ['rebuild_error', 'rebuild_error TEXT'],
     ['rebuild_attempted_at', 'rebuild_attempted_at INTEGER'],
+    ['lexical_ready_at', 'lexical_ready_at INTEGER'],
   ];
 
   for (const [name, definition] of columns) {
@@ -300,9 +326,7 @@ function writeStoreMeta(db, key, value) {
 }
 
 function ensureChunkMappingColumns(db) {
-  const names = new Set(
-    db.prepare('PRAGMA table_info(rag_chunks)').all().map((row) => row.name),
-  );
+  const names = getTableColumns(db, 'rag_chunks');
   const columns = [
     ['generation_id', "generation_id TEXT NOT NULL DEFAULT ''"],
     ['section_id', 'section_id TEXT'],
@@ -310,6 +334,7 @@ function ensureChunkMappingColumns(db) {
     ['start_offset', 'start_offset INTEGER'],
     ['end_offset', 'end_offset INTEGER'],
     ['text_version', 'text_version TEXT'],
+    ['content_hash', 'content_hash TEXT'],
   ];
 
   for (const [name, definition] of columns) {
@@ -325,6 +350,8 @@ function ensureChunkMappingColumns(db) {
       ON rag_chunks (document_key, source_type, page_index, chunk_index);
     CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_section
       ON rag_chunks (document_key, source_type, section_id, chunk_index);
+    CREATE INDEX IF NOT EXISTS idx_rag_chunks_content_hash
+      ON rag_chunks (document_key, source_type, content_hash);
   `);
 }
 
@@ -1073,9 +1100,11 @@ module.exports = {
   dequantizeInt8ToFloat32,
   ensureChunkMappingColumns,
   ensureIndexMetadataColumns,
+  ensureStagingColumns,
   ensureVectorTable,
   getDefaultVectorQuantization,
   getFileSizeSafe,
+  getTableColumns,
   getVectorTableSchemaInfo,
   hasVectorTable,
   initializeFtsSchema,

@@ -114,9 +114,11 @@ function createUnavailableRagStore(error) {
     finishAgentRun: fail,
     getAgentRun: fail,
     getAgentRunEvents: fail,
+    attachChunkVectors: fail,
     getChunkContext: fail,
     getDocumentIndexStatus: fail,
     indexDocument: fail,
+    indexDocumentLexical: fail,
     isFtsAvailable() {
       return false;
     },

@@ -15,6 +15,9 @@
  */
 
 const APP_SETTINGS_VERSION = 2;
+const DEFAULT_RAG_EMBEDDING_CONCURRENCY = 3;
+const MIN_RAG_EMBEDDING_CONCURRENCY = 1;
+const MAX_RAG_EMBEDDING_CONCURRENCY = 6;
 
 const SETTING_KEYS = Object.freeze([
   'uiLanguage',
@@ -68,6 +71,7 @@ const SETTING_KEYS = Object.freeze([
   'embeddingDimensions',
   'embeddingRequestTimeoutSeconds',
   'embeddingBatchSize',
+  'ragEmbeddingConcurrency',
   'modelRuntimeConfigs',
   'ragEmbeddingModelPresetId',
   'summarySourceMode',
@@ -138,8 +142,28 @@ function normalizePatch(patch, allowedKeys, label) {
   return normalized;
 }
 
+function normalizeRagEmbeddingConcurrency(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return DEFAULT_RAG_EMBEDDING_CONCURRENCY;
+  }
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    return DEFAULT_RAG_EMBEDDING_CONCURRENCY;
+  }
+  return Math.max(
+    MIN_RAG_EMBEDDING_CONCURRENCY,
+    Math.min(MAX_RAG_EMBEDDING_CONCURRENCY, Math.round(numeric)),
+  );
+}
+
 function normalizeSettingsPatch(patch) {
-  return normalizePatch(patch, SETTING_KEYS, 'settings');
+  const normalized = normalizePatch(patch, SETTING_KEYS, 'settings');
+  if (Object.prototype.hasOwnProperty.call(normalized, 'ragEmbeddingConcurrency')) {
+    normalized.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
+      normalized.ragEmbeddingConcurrency,
+    );
+  }
+  return normalized;
 }
 
 function normalizeSecretsPatch(patch) {
@@ -189,10 +213,16 @@ function migrateAppSettingsDocument(raw) {
 
   const revision = Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 1;
   const hasPlaintextSecrets = isPlainObject(raw.secrets) && Object.keys(raw.secrets).length > 0;
+  const rawSettings = isPlainObject(raw.settings) ? { ...raw.settings } : {};
+  if (Object.prototype.hasOwnProperty.call(rawSettings, 'ragEmbeddingConcurrency')) {
+    rawSettings.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
+      rawSettings.ragEmbeddingConcurrency,
+    );
+  }
   const document = {
     version: APP_SETTINGS_VERSION,
     revision,
-    settings: isPlainObject(raw.settings) ? { ...raw.settings } : {},
+    settings: rawSettings,
     secrets: isPlainObject(raw.secrets) ? { ...raw.secrets } : null,
     secretsEncrypted:
       typeof raw.secretsEncrypted === 'string' && raw.secretsEncrypted ? raw.secretsEncrypted : null,
@@ -235,10 +265,16 @@ function assertSettingsRevision(document, expectedRevision, { required = false }
 }
 
 function buildPublicAppSettings(document) {
+  const baseSettings = isPlainObject(document.settings) ? document.settings : {};
   return {
     version: document.version,
     revision: document.revision,
-    settings: { ...document.settings },
+    settings: {
+      ...baseSettings,
+      ragEmbeddingConcurrency: normalizeRagEmbeddingConcurrency(
+        baseSettings.ragEmbeddingConcurrency,
+      ),
+    },
     zoteroLocalDataDir: document.zoteroLocalDataDir,
     leftSidebarCollapsed: document.leftSidebarCollapsed,
     updatedAt: document.updatedAt,
@@ -262,6 +298,11 @@ function mergeLegacyAppSettings(document, legacy = {}, { legacyZoteroDir = '' } 
 
   if (dedicatedStyle) {
     nextSettings.noteCitationStyle = dedicatedStyle;
+  }
+  if (Object.prototype.hasOwnProperty.call(nextSettings, 'ragEmbeddingConcurrency')) {
+    nextSettings.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
+      nextSettings.ragEmbeddingConcurrency,
+    );
   }
 
   let nextSecrets = document.secrets ? { ...document.secrets } : null;
@@ -290,6 +331,9 @@ function mergeLegacyAppSettings(document, legacy = {}, { legacyZoteroDir = '' } 
 
 module.exports = {
   APP_SETTINGS_VERSION,
+  DEFAULT_RAG_EMBEDDING_CONCURRENCY,
+  MAX_RAG_EMBEDDING_CONCURRENCY,
+  MIN_RAG_EMBEDDING_CONCURRENCY,
   NOTE_CITATION_STYLES,
   PDF_READING_APPEARANCES,
   SECRET_KEYS,
@@ -301,6 +345,7 @@ module.exports = {
   mergeLegacyAppSettings,
   migrateAppSettingsDocument,
   normalizeNoteCitationStyle,
+  normalizeRagEmbeddingConcurrency,
   normalizeSecretsPatch,
   normalizeSettingsPatch,
 };

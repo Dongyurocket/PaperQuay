@@ -27,20 +27,51 @@ import type { LocalRagResolution, LocalRagResolutionSuccess } from '../features/
 import { summarizeRagIndexStatuses } from '../features/reader/readerQaContext';
 import {
   buildRagEmbeddingModelKey,
+  cancelActiveRagIndexing,
+  cancelEmbeddingRequest,
   embedRagChunks,
   embedRagText,
+  getActiveReadingPriorityHint,
+  prioritizeChunksForEmbedding,
+  ragAttachChunkVectors,
   ragFinalizeDocumentIndex,
   ragGetDocumentIndexStatus,
-  ragIndexDocument,
+  ragIndexDocumentLexical,
   ragListIndexStatuses,
   ragListIndexedChunkIds,
   ragReportDocumentIndexFailure,
   ragRetrieveDocumentChunksWithDiagnostics,
   ragStampExtractorVersion,
+  registerActiveRagIndexingController,
+  setActiveReadingPriorityHint,
+  type EmbeddingPriorityHint,
   type RagEmbeddingOptions,
 } from './rag';
-import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
+import {
+  extractPdfTextPages,
+  isDesktopBridgeAvailable,
+  type PdfExtractTextPagesOptions,
+  type PdfExtractTextPagesResult,
+} from './desktop';
+import {
+  createEmbeddingAimdController,
+  packEmbeddingBatches,
+  resolveEmbeddingProviderProfile,
+  runConcurrentEmbeddingBatches,
+} from '../shared/embeddingConfig.cjs';
+import {
+  emitRagIndexStatusUpdated,
+  type RagIndexStatusUpdatedDetail,
+} from './ragIndexStatus.ts';
 import { rebuildSourceStaged } from '../features/reader/ragStagedRebuild.ts';
+
+export {
+  cancelActiveRagIndexing,
+  getActiveReadingPriorityHint,
+  prioritizeChunksForEmbedding,
+  setActiveReadingPriorityHint,
+  type EmbeddingPriorityHint,
+};
 
 const RAG_INDEX_FAILURE_COOLDOWN_MS = 60_000;
 const MAX_PREPARED_RAG_DOCUMENT_CACHE_ENTRIES = 24;
@@ -268,15 +299,84 @@ function clearCachedRagIndexFailure(
   );
 }
 
-function chunkItems<T>(items: T[], size: number): T[][] {
-  const normalizedSize = Math.max(1, size);
-  const chunks: T[][] = [];
+const DEFAULT_STREAMING_PDF_BATCH_PAGES = 50;
+let localRagEmbedRequestCounter = 0;
 
-  for (let index = 0; index < items.length; index += normalizedSize) {
-    chunks.push(items.slice(index, index + normalizedSize));
+function nextLocalRagEmbedRequestId(
+  documentKey: string,
+  batchIndex: number,
+  attempt: number,
+): string {
+  localRagEmbedRequestCounter += 1;
+  return `rag-embed:${documentKey}:${batchIndex}:${attempt}:${Date.now()}:${localRagEmbedRequestCounter}`;
+}
+
+/**
+ * Stream local PDF text from the main process in bounded page windows so
+ * >64 MiB textbooks can be indexed without hitting the base64 IPC binary cap.
+ */
+export async function extractLocalPdfDocumentText(
+  pdfPath: string,
+  options?: {
+    batchPages?: number;
+    signal?: AbortSignal;
+    extractPagesFn?: (
+      path: string,
+      opts?: PdfExtractTextPagesOptions,
+    ) => Promise<PdfExtractTextPagesResult>;
+    isDesktopBridgeAvailableFn?: () => boolean;
+    fallbackExtractFn?: (path: string) => Promise<string>;
+  },
+): Promise<string> {
+  const trimmedPath = pdfPath.trim();
+  if (!trimmedPath) {
+    return '';
   }
 
-  return chunks;
+  const bridgeAvailable = options?.isDesktopBridgeAvailableFn
+    ? options.isDesktopBridgeAvailableFn()
+    : isDesktopBridgeAvailable();
+
+  if (!bridgeAvailable) {
+    if (options?.fallbackExtractFn) {
+      return options.fallbackExtractFn(trimmedPath);
+    }
+    return '';
+  }
+
+  const extractFn = options?.extractPagesFn ?? extractPdfTextPages;
+  const batchPages = Math.max(
+    1,
+    Math.min(200, Math.floor(options?.batchPages ?? DEFAULT_STREAMING_PDF_BATCH_PAGES)),
+  );
+  const formattedPages: string[] = [];
+  let startPage = 1;
+
+  while (true) {
+    if (options?.signal?.aborted) {
+      throw createRagAbortError();
+    }
+    const batch = await raceWithAbortSignal(
+      extractFn(trimmedPath, { startPage, maxPages: batchPages }),
+      options?.signal,
+    );
+    for (const page of batch.pages) {
+      const cleaned = page.text.trim();
+      if (cleaned) {
+        formattedPages.push(`# Page ${page.pageNumber}\n${cleaned}`);
+      }
+    }
+    if (!batch.hasMore || batch.endPage >= batch.pageCount || batch.pages.length === 0) {
+      break;
+    }
+    const nextStart = Math.max(startPage + 1, batch.endPage + 1);
+    if (nextStart > batch.pageCount) {
+      break;
+    }
+    startPage = nextStart;
+  }
+
+  return formattedPages.join('\n\n');
 }
 
 function shouldSkipFailedStatus(cooldownUntil?: number | null) {
@@ -376,6 +476,16 @@ export async function ensurePreparedSourceIndexed(input: {
   }>;
   embedding: RagEmbeddingOptions;
   batchSize: number;
+  /** 并发嵌入窗口（1..6，缺省 3；遇 429 由 AIMD 自动降至 1）。 */
+  concurrency?: number;
+  /** 单批最大估算 token 上限（缺省按 Provider 画像决定）。 */
+  maxTokensPerBatch?: number;
+  /** 当前阅读页（0-based）优先提示。 */
+  priorityPageIndex?: number | null;
+  /** 当前阅读章节 ID 优先提示。 */
+  prioritySectionId?: string | null;
+  /** 可选逐批进度回调。 */
+  onProgress?: (detail: RagIndexStatusUpdatedDetail) => void;
   /** 手动触发时传 true：绕过失败冷却与内存失败缓存，立即重试。 */
   force?: boolean;
   /**
@@ -385,321 +495,538 @@ export async function ensurePreparedSourceIndexed(input: {
   skipIfSignatureMismatch?: boolean;
   signal?: AbortSignal;
 }): Promise<RagIndexEnsureResult> {
-  if (input.signal?.aborted) {
-    throw createRagAbortError();
+  const internalController = new AbortController();
+  const effectiveSignal = internalController.signal;
+  const externalSignal = input.signal;
+  const forwardExternalAbort = () => {
+    if (!internalController.signal.aborted) {
+      internalController.abort();
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      throw createRagAbortError();
+    }
+    externalSignal.addEventListener('abort', forwardExternalAbort, { once: true });
   }
-  const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
-  const extractorVersion = input.extractorVersion ?? null;
-  const currentStatus = await raceWithAbortSignal(
-    ragGetDocumentIndexStatus(input.documentKey, input.sourceType),
-    input.signal,
-  );
-  const cachedFailure = getCachedRagIndexFailure(
+  const unregisterController = registerActiveRagIndexingController(
     input.documentKey,
-    input.sourceType,
-    input.sourceSignature,
-    embeddingModelKey,
+    internalController,
   );
-
-  const statusVersionMismatch =
-    input.sourceType === 'mineru-markdown' &&
-    currentStatus?.status === 'ready' &&
-    (currentStatus.extractorVersion ?? null) !== extractorVersion;
-
-  if (
-    currentStatus?.status === 'ready' &&
-    (currentStatus.sourceSignature !== input.sourceSignature ||
-      currentStatus.embeddingModelKey !== embeddingModelKey)
-    // 仅版本号缺失且签名一致时不重建：走下面的快速路径补写版本。
-  ) {
-    if (input.skipIfSignatureMismatch === true) {
-      // 旧索引仍完整，只是签名/模型/抽取器版本变化；不在自动批处理中重建。
-      return { outcome: 'skipped' };
+  const activeRequestIds = new Set<string>();
+  const cancelledRequestIds = new Set<string>();
+  const cancelAllActiveRequests = () => {
+    for (const requestId of activeRequestIds) {
+      if (cancelledRequestIds.has(requestId)) continue;
+      cancelledRequestIds.add(requestId);
+      void cancelEmbeddingRequest(requestId).catch(() => undefined);
     }
+  };
+  effectiveSignal.addEventListener('abort', cancelAllActiveRequests, { once: true });
 
-    // 已有可用旧索引：走暂存重建，重建期间旧索引继续可检索，失败也不丢索引。
-    const rebuilt = await rebuildSourceStaged({
-      documentKey: input.documentKey,
-      title: input.title,
-      sourceType: input.sourceType,
-      sourceSignature: input.sourceSignature,
-      extractorVersion,
-      chunks: input.chunks,
-      embedding: input.embedding,
-      batchSize: input.batchSize,
-      signal: input.signal,
-      recordFailure: true,
-    });
+  const emitProgress = (detail: RagIndexStatusUpdatedDetail) => {
+    emitRagIndexStatusUpdated(detail);
+    input.onProgress?.(detail);
+  };
 
-    if (rebuilt.outcome === 'excluded') {
-      emitRagIndexStatusUpdated({
-        documentKey: input.documentKey,
-        status: 'excluded',
-        title: input.title,
-        sourceType: input.sourceType,
-      });
-      return { outcome: 'excluded' };
+  try {
+    if (effectiveSignal.aborted) {
+      throw createRagAbortError();
     }
-
-    if (rebuilt.outcome === 'failed') {
-      emitRagIndexStatusUpdated({
-        documentKey: input.documentKey,
-        title: input.title,
-        sourceType: input.sourceType,
-      });
-      return { outcome: 'failed', errorMessage: rebuilt.errorMessage };
-    }
-
-    clearCachedRagIndexFailure(
+    const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
+    const extractorVersion = input.extractorVersion ?? null;
+    const currentStatus = await raceWithAbortSignal(
+      ragGetDocumentIndexStatus(input.documentKey, input.sourceType),
+      effectiveSignal,
+    );
+    const cachedFailure = getCachedRagIndexFailure(
       input.documentKey,
       input.sourceType,
       input.sourceSignature,
       embeddingModelKey,
     );
-    emitRagIndexStatusUpdated({
-      documentKey: input.documentKey,
-      status: 'ready',
-      title: input.title,
-      sourceType: input.sourceType,
-    });
-    return { outcome: 'ready' };
-  }
 
-  if (
-    currentStatus?.sourceSignature === input.sourceSignature &&
-    currentStatus.embeddingModelKey === embeddingModelKey &&
-    currentStatus.indexedChunkCount >= input.chunks.length &&
-    currentStatus.status === 'ready'
-  ) {
-    if (statusVersionMismatch || (input.sourceType === 'mineru-markdown' && !currentStatus.extractorVersion)) {
-      // 内容签名一致，只是旧数据没有版本号：补写即可，不重新嵌入。
-      try {
-        await ragStampExtractorVersion({
-          documentKey: input.documentKey,
-          sourceType: input.sourceType,
-          extractorVersion,
-        });
-      } catch {
-        // 版本号补写失败只影响角标提示，不阻塞索引使用。
+    const statusVersionMismatch =
+      input.sourceType === 'mineru-markdown' &&
+      currentStatus?.status === 'ready' &&
+      (currentStatus.extractorVersion ?? null) !== extractorVersion;
+
+    if (
+      currentStatus?.status === 'ready' &&
+      (currentStatus.sourceSignature !== input.sourceSignature ||
+        currentStatus.embeddingModelKey !== embeddingModelKey)
+      // 仅版本号缺失且签名一致时不重建：走下面的快速路径补写版本。
+    ) {
+      if (input.skipIfSignatureMismatch === true) {
+        // 旧索引仍完整，只是签名/模型/抽取器版本变化；不在自动批处理中重建。
+        return { outcome: 'skipped' };
       }
-    }
-    clearCachedRagIndexFailure(
-      input.documentKey,
-      input.sourceType,
-      input.sourceSignature,
-      embeddingModelKey,
-    );
-    return { outcome: 'ready' };
-  }
 
-  if (
-    !input.force &&
-    currentStatus?.sourceSignature === input.sourceSignature &&
-    currentStatus.embeddingModelKey === embeddingModelKey &&
-    currentStatus.status === 'failed' &&
-    shouldSkipFailedStatus(currentStatus.cooldownUntil)
-  ) {
-    return { outcome: 'skipped' };
-  }
-
-  if (!input.force && cachedFailure) {
-    return { outcome: 'skipped' };
-  }
-
-  // 断续索引按 chunkId 差集计算真实缺口：历史上的中断、失败保留或缺陷可能导致
-  // indexed_chunk_count 与实际入库的 chunk 行错位；只按位置 slice 会反复
-  // 重发已存在的 chunk、永远补不上缺失的低位 chunk，状态停在 pending 形成不动点。
-  const hasMatchingProgress =
-    currentStatus?.sourceSignature === input.sourceSignature &&
-    currentStatus.embeddingModelKey === embeddingModelKey &&
-    (currentStatus.status === 'pending' ||
-      currentStatus.status === 'ready' ||
-      currentStatus.status === 'failed') &&
-    currentStatus.embeddingDimension > 0 &&
-    currentStatus.indexedChunkCount > 0;
-  const existingChunkIds = hasMatchingProgress
-    ? new Set(
-        await raceWithAbortSignal(
-          ragListIndexedChunkIds(input.documentKey, input.sourceType),
-          input.signal,
-        ),
-      )
-    : null;
-  const remainingChunks = existingChunkIds
-    ? input.chunks.filter((chunk) => !existingChunkIds.has(chunk.chunkId))
-    : input.chunks;
-
-  if (remainingChunks.length === 0) {
-    // 缺口为空但状态尚未收敛为 ready（历史缺陷状态），通过 finalize 修正计数与状态。
-    if (currentStatus && currentStatus.status !== 'ready') {
-      await ragFinalizeDocumentIndex({
+      // 已有可用旧索引：走暂存重建，重建期间旧索引继续可检索，失败也不丢索引。
+      const rebuilt = await rebuildSourceStaged({
         documentKey: input.documentKey,
         title: input.title,
         sourceType: input.sourceType,
         sourceSignature: input.sourceSignature,
-        embeddingModelKey,
-        totalChunkCount: input.chunks.length,
-        expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
+        extractorVersion,
+        chunks: input.chunks,
+        embedding: input.embedding,
+        batchSize: input.batchSize,
+        concurrency: input.concurrency,
+        maxTokensPerBatch: input.maxTokensPerBatch,
+        priorityPageIndex: input.priorityPageIndex,
+        prioritySectionId: input.prioritySectionId,
+        signal: effectiveSignal,
+        recordFailure: true,
       });
-      emitRagIndexStatusUpdated({
+
+      if (rebuilt.outcome === 'excluded') {
+        emitProgress({
+          documentKey: input.documentKey,
+          status: 'excluded',
+          title: input.title,
+          sourceType: input.sourceType,
+        });
+        return { outcome: 'excluded' };
+      }
+
+      if (rebuilt.outcome === 'failed') {
+        emitProgress({
+          documentKey: input.documentKey,
+          title: input.title,
+          sourceType: input.sourceType,
+        });
+        return { outcome: 'failed', errorMessage: rebuilt.errorMessage };
+      }
+
+      clearCachedRagIndexFailure(
+        input.documentKey,
+        input.sourceType,
+        input.sourceSignature,
+        embeddingModelKey,
+      );
+      emitProgress({
         documentKey: input.documentKey,
         status: 'ready',
         title: input.title,
         sourceType: input.sourceType,
+        phase: 'ready',
+        indexedChunkCount: input.chunks.length,
+        totalChunkCount: input.chunks.length,
       });
+      return { outcome: 'ready' };
     }
-    return { outcome: 'ready' };
-  }
 
-  if (input.signal?.aborted) {
-    throw createRagAbortError();
-  }
-
-  emitRagIndexStatusUpdated({
-    documentKey: input.documentKey,
-    status: 'pending',
-    title: input.title,
-    sourceType: input.sourceType,
-  });
-
-  try {
-    for (const batch of chunkItems(remainingChunks, input.batchSize)) {
-      if (input.signal?.aborted) {
-        throw createRagAbortError();
+    if (
+      currentStatus?.sourceSignature === input.sourceSignature &&
+      currentStatus.embeddingModelKey === embeddingModelKey &&
+      currentStatus.indexedChunkCount >= input.chunks.length &&
+      currentStatus.status === 'ready'
+    ) {
+      if (statusVersionMismatch || (input.sourceType === 'mineru-markdown' && !currentStatus.extractorVersion)) {
+        // 内容签名一致，只是旧数据没有版本号：补写即可，不重新嵌入。
+        try {
+          await ragStampExtractorVersion({
+            documentKey: input.documentKey,
+            sourceType: input.sourceType,
+            extractorVersion,
+          });
+        } catch {
+          // 版本号补写失败只影响角标提示，不阻塞索引使用。
+        }
       }
-      // Electron IPC cannot structured-clone AbortSignal across process boundaries,
-      // so race the embedding IPC call against input.signal to abort promptly without
-      // persisting partial batches or entering the failure cooldown cache.
-      const indexedChunks = await raceWithAbortSignal(
-        embedRagChunks(batch, input.embedding),
-        input.signal,
+      clearCachedRagIndexFailure(
+        input.documentKey,
+        input.sourceType,
+        input.sourceSignature,
+        embeddingModelKey,
       );
-      if (input.signal?.aborted) {
-        throw createRagAbortError();
-      }
-      const indexedChunkById = new Map(indexedChunks.map((chunk) => [chunk.chunkId, chunk]));
-      const contiguousReadyChunks = [];
+      return { outcome: 'ready' };
+    }
 
-      for (const chunk of batch) {
-        const indexedChunk = indexedChunkById.get(chunk.chunkId);
+    if (
+      !input.force &&
+      currentStatus?.sourceSignature === input.sourceSignature &&
+      currentStatus.embeddingModelKey === embeddingModelKey &&
+      currentStatus.status === 'failed' &&
+      shouldSkipFailedStatus(currentStatus.cooldownUntil)
+    ) {
+      return { outcome: 'skipped' };
+    }
 
-        if (!indexedChunk) {
-          break;
-        }
+    if (!input.force && cachedFailure) {
+      return { outcome: 'skipped' };
+    }
 
-        contiguousReadyChunks.push(indexedChunk);
-      }
+    if (effectiveSignal.aborted) {
+      throw createRagAbortError();
+    }
 
-      if (contiguousReadyChunks.length > 0) {
-        if (input.signal?.aborted) {
-          throw createRagAbortError();
-        }
-        await raceWithAbortSignal(
-          ragIndexDocument({
+    try {
+      const hasMatchingLexicalReady =
+        currentStatus?.sourceSignature === input.sourceSignature &&
+        currentStatus.embeddingModelKey === embeddingModelKey &&
+        (currentStatus.status === 'pending' || currentStatus.status === 'failed') &&
+        typeof currentStatus.lexicalReadyAt === 'number' &&
+        currentStatus.lexicalReadyAt > 0;
+
+      let lexicalReadyAt: number;
+      let reusedCount = 0;
+      let attachedChunkCount = 0;
+      let pendingChunks: typeof input.chunks;
+
+      if (hasMatchingLexicalReady) {
+        // Phase 1 词法索引已落盘：直接查已挂向量分块集合，补齐剩余分块即可。
+        const existingChunkIds = new Set(
+          await raceWithAbortSignal(
+            ragListIndexedChunkIds(input.documentKey, input.sourceType),
+            effectiveSignal,
+          ),
+        );
+        lexicalReadyAt = currentStatus.lexicalReadyAt ?? Date.now();
+        reusedCount = existingChunkIds.size;
+        attachedChunkCount = existingChunkIds.size;
+        pendingChunks = input.chunks.filter((chunk) => !existingChunkIds.has(chunk.chunkId));
+        emitProgress({
+          documentKey: input.documentKey,
+          status: 'pending',
+          title: input.title,
+          sourceType: input.sourceType,
+          phase: 'lexical-ready',
+          lexicalReadyAt,
+          indexedChunkCount: attachedChunkCount,
+          totalChunkCount: input.chunks.length,
+          reusedChunkCount: reusedCount,
+        });
+      } else {
+        // Phase 1：先写入 rag_chunks + FTS5 + lexical_ready_at（1-3 秒内立即可执行关键词检索），
+        // 同时按 content_hash 复用已有向量，只把真正待嵌入的 pendingChunkIds 送入 Phase 2。
+        const lexicalResult = await raceWithAbortSignal(
+          ragIndexDocumentLexical({
             documentKey: input.documentKey,
             title: input.title,
             sourceType: input.sourceType,
             sourceSignature: input.sourceSignature,
             embeddingModelKey,
-            generationId: input.sourceSignature,
-            deferDocumentVectorRebuild: true,
             totalChunkCount: input.chunks.length,
-            chunks: contiguousReadyChunks.map((chunk) => ({
+            extractorVersion,
+            generationId: input.sourceSignature,
+            chunks: input.chunks.map((chunk) => ({
               ...chunk,
-              textVersion: chunk.textVersion ?? input.sourceSignature,
+              textVersion: input.sourceSignature,
             })),
           }),
-          input.signal,
+          effectiveSignal,
         );
+
+        lexicalReadyAt = lexicalResult.lexicalReadyAt || Date.now();
+        reusedCount = lexicalResult.reusedChunkIds.length;
+        attachedChunkCount = Math.max(reusedCount, lexicalResult.indexedChunkCount);
+        const pendingIdSet = new Set(lexicalResult.pendingChunkIds);
+        pendingChunks = input.chunks.filter((chunk) => pendingIdSet.has(chunk.chunkId));
+
+        emitProgress({
+          documentKey: input.documentKey,
+          status: 'pending',
+          title: input.title,
+          sourceType: input.sourceType,
+          phase: 'lexical-ready',
+          lexicalReadyAt,
+          indexedChunkCount: attachedChunkCount,
+          totalChunkCount: input.chunks.length,
+          reusedChunkCount: reusedCount,
+        });
+
+        if (pendingChunks.length === 0) {
+          if (lexicalResult.status !== 'ready') {
+            await raceWithAbortSignal(
+              ragFinalizeDocumentIndex({
+                documentKey: input.documentKey,
+                title: input.title,
+                sourceType: input.sourceType,
+                sourceSignature: input.sourceSignature,
+                embeddingModelKey,
+                totalChunkCount: input.chunks.length,
+                extractorVersion,
+                expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
+              }),
+              effectiveSignal,
+            );
+          }
+          clearCachedRagIndexFailure(
+            input.documentKey,
+            input.sourceType,
+            input.sourceSignature,
+            embeddingModelKey,
+          );
+          emitProgress({
+            documentKey: input.documentKey,
+            status: 'ready',
+            title: input.title,
+            sourceType: input.sourceType,
+            phase: 'ready',
+            lexicalReadyAt,
+            indexedChunkCount: input.chunks.length,
+            totalChunkCount: input.chunks.length,
+            reusedChunkCount: reusedCount,
+          });
+          return { outcome: 'ready' };
+        }
       }
 
-      if (contiguousReadyChunks.length !== batch.length) {
-        throw new Error(`Embedding service returned incomplete vectors for ${input.sourceType}`);
+      if (pendingChunks.length === 0) {
+        await raceWithAbortSignal(
+          ragFinalizeDocumentIndex({
+            documentKey: input.documentKey,
+            title: input.title,
+            sourceType: input.sourceType,
+            sourceSignature: input.sourceSignature,
+            embeddingModelKey,
+            totalChunkCount: input.chunks.length,
+            extractorVersion,
+            expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
+          }),
+          effectiveSignal,
+        );
+        clearCachedRagIndexFailure(
+          input.documentKey,
+          input.sourceType,
+          input.sourceSignature,
+          embeddingModelKey,
+        );
+        emitProgress({
+          documentKey: input.documentKey,
+          status: 'ready',
+          title: input.title,
+          sourceType: input.sourceType,
+          phase: 'ready',
+          lexicalReadyAt,
+          indexedChunkCount: input.chunks.length,
+          totalChunkCount: input.chunks.length,
+          reusedChunkCount: reusedCount,
+        });
+        return { outcome: 'ready' };
       }
-    }
 
-    if (input.signal?.aborted) {
-      throw createRagAbortError();
-    }
+      if (effectiveSignal.aborted) {
+        throw createRagAbortError();
+      }
 
-    // 循环成功后按期望 chunkId 集收敛状态并清理可能的陈旧行，
-    // 避免计数错位或历史残留导致状态停在 pending。
-    await raceWithAbortSignal(
-      ragFinalizeDocumentIndex({
-        documentKey: input.documentKey,
-        title: input.title,
-        sourceType: input.sourceType,
-        sourceSignature: input.sourceSignature,
-        embeddingModelKey,
-        totalChunkCount: input.chunks.length,
-        extractorVersion,
-        expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
-      }),
-      input.signal,
-    );
+      // Phase 2：当前阅读页/章节优先排序 + Provider 感知动态批打包 + AIMD 并发嵌入 + 逐批挂载向量。
+      const activeHint = getActiveReadingPriorityHint(input.documentKey);
+      const priorityHint: EmbeddingPriorityHint = {
+        priorityPageIndex:
+          input.priorityPageIndex !== undefined
+            ? input.priorityPageIndex
+            : activeHint?.priorityPageIndex,
+        prioritySectionId:
+          input.prioritySectionId !== undefined
+            ? input.prioritySectionId
+            : activeHint?.prioritySectionId,
+      };
+      const prioritizedPendingChunks = prioritizeChunksForEmbedding(pendingChunks, priorityHint);
 
-    clearCachedRagIndexFailure(
-      input.documentKey,
-      input.sourceType,
-      input.sourceSignature,
-      embeddingModelKey,
-    );
-    emitRagIndexStatusUpdated({
-      documentKey: input.documentKey,
-      status: 'ready',
-      title: input.title,
-      sourceType: input.sourceType,
-    });
-    return { outcome: 'ready' };
-  } catch (error) {
-    if (isRagAbortError(error, input.signal)) {
-      rethrowRagAbortError(error);
-    }
-
-    const message = error instanceof Error ? error.message : String(error);
-
-    if (isRagIndexExcludedMessage(message)) {
-      emitRagIndexStatusUpdated({
-        documentKey: input.documentKey,
-        status: 'excluded',
-        title: input.title,
-        sourceType: input.sourceType,
+      const providerProfile = resolveEmbeddingProviderProfile({
+        baseUrl: input.embedding.baseUrl,
+        model: input.embedding.model,
+        batchSizeOverride: input.batchSize,
+        concurrencyOverride: input.concurrency,
+        maxTokensPerBatchOverride: input.maxTokensPerBatch,
       });
-      return { outcome: 'excluded', errorMessage: message };
-    }
+      const batches = packEmbeddingBatches(prioritizedPendingChunks, {
+        maxItems: providerProfile.batchSize,
+        maxTokensPerBatch: providerProfile.maxTokensPerBatch,
+        getText: (chunk) => chunk.text,
+      });
+      const aimdController = createEmbeddingAimdController({
+        initialConcurrency: providerProfile.concurrency,
+        maxConcurrency: providerProfile.maxConcurrency,
+      });
 
-    setCachedRagIndexFailure(
-      input.documentKey,
-      input.sourceType,
-      input.sourceSignature,
-      embeddingModelKey,
-      message,
-    );
+      await runConcurrentEmbeddingBatches({
+        batches,
+        aimdController,
+        signal: effectiveSignal,
+        runBatch: async (batch, batchIndex, { signal, attempt }) => {
+          if (signal?.aborted) {
+            throw createRagAbortError();
+          }
+          const requestId = nextLocalRagEmbedRequestId(input.documentKey, batchIndex, attempt);
+          activeRequestIds.add(requestId);
+          let indexedChunks;
+          try {
+            indexedChunks = await embedRagChunks(batch, input.embedding, {
+              requestId,
+              signal,
+            });
+          } finally {
+            activeRequestIds.delete(requestId);
+          }
 
-    try {
-      await ragReportDocumentIndexFailure({
+          if (effectiveSignal.aborted) {
+            throw createRagAbortError();
+          }
+
+          const indexedChunkById = new Map(indexedChunks.map((chunk) => [chunk.chunkId, chunk]));
+          const contiguousReadyChunks = [];
+
+          for (const chunk of batch) {
+            const indexedChunk = indexedChunkById.get(chunk.chunkId);
+            if (!indexedChunk) {
+              break;
+            }
+            contiguousReadyChunks.push(indexedChunk);
+          }
+
+          let nextAttachedCount: number | null = null;
+          if (contiguousReadyChunks.length > 0) {
+            if (effectiveSignal.aborted) {
+              throw createRagAbortError();
+            }
+            const attachResult = await raceWithAbortSignal(
+              ragAttachChunkVectors({
+                documentKey: input.documentKey,
+                sourceType: input.sourceType,
+                sourceSignature: input.sourceSignature,
+                embeddingModelKey,
+                totalChunkCount: input.chunks.length,
+                deferDocumentVectorRebuild: true,
+                chunks: contiguousReadyChunks.map((chunk) => ({
+                  chunkId: chunk.chunkId,
+                  embedding: chunk.embedding,
+                })),
+              }),
+              effectiveSignal,
+            );
+            nextAttachedCount =
+              typeof attachResult?.indexedChunkCount === 'number'
+                ? attachResult.indexedChunkCount
+                : null;
+          }
+
+          if (contiguousReadyChunks.length !== batch.length) {
+            throw new Error(`Embedding service returned incomplete vectors for ${input.sourceType}`);
+          }
+
+          return {
+            attachedLength: contiguousReadyChunks.length,
+            reportedIndexedCount: nextAttachedCount,
+          };
+        },
+        onBatchComplete: (batchSummary) => {
+          attachedChunkCount =
+            batchSummary.reportedIndexedCount !== null
+              ? Math.max(attachedChunkCount, batchSummary.reportedIndexedCount)
+              : Math.min(input.chunks.length, attachedChunkCount + batchSummary.attachedLength);
+
+          emitProgress({
+            documentKey: input.documentKey,
+            status: 'pending',
+            title: input.title,
+            sourceType: input.sourceType,
+            phase: 'embedding',
+            lexicalReadyAt,
+            indexedChunkCount: attachedChunkCount,
+            totalChunkCount: input.chunks.length,
+            reusedChunkCount: reusedCount,
+          });
+        },
+      });
+
+      if (effectiveSignal.aborted) {
+        throw createRagAbortError();
+      }
+
+      // 循环成功后按期望 chunkId 集收敛状态并清理可能的陈旧行，
+      // 避免计数错位或历史残留导致状态停在 pending。
+      await raceWithAbortSignal(
+        ragFinalizeDocumentIndex({
+          documentKey: input.documentKey,
+          title: input.title,
+          sourceType: input.sourceType,
+          sourceSignature: input.sourceSignature,
+          embeddingModelKey,
+          totalChunkCount: input.chunks.length,
+          extractorVersion,
+          expectedChunkIds: input.chunks.map((chunk) => chunk.chunkId),
+        }),
+        effectiveSignal,
+      );
+
+      clearCachedRagIndexFailure(
+        input.documentKey,
+        input.sourceType,
+        input.sourceSignature,
+        embeddingModelKey,
+      );
+      emitProgress({
         documentKey: input.documentKey,
+        status: 'ready',
         title: input.title,
         sourceType: input.sourceType,
-        sourceSignature: input.sourceSignature,
-        embeddingModelKey,
+        phase: 'ready',
+        lexicalReadyAt,
+        indexedChunkCount: input.chunks.length,
         totalChunkCount: input.chunks.length,
-        extractorVersion,
-        errorMessage: message,
-        retryAfterMs: RAG_INDEX_FAILURE_COOLDOWN_MS,
+        reusedChunkCount: reusedCount,
       });
-    } catch {
-      // 失败状态写回失败属于次要故障，保留原始错误信息向上传递。
-    }
+      return { outcome: 'ready' };
+    } catch (error) {
+      if (isRagAbortError(error, effectiveSignal) || isRagAbortError(error, externalSignal)) {
+        cancelAllActiveRequests();
+        rethrowRagAbortError(error);
+      }
 
-    emitRagIndexStatusUpdated({
-      documentKey: input.documentKey,
-      status: 'failed',
-      title: input.title,
-      error: message,
-      sourceType: input.sourceType,
-    });
-    return { outcome: 'failed', errorMessage: message };
+      const message = error instanceof Error ? error.message : String(error);
+
+      if (isRagIndexExcludedMessage(message)) {
+        emitProgress({
+          documentKey: input.documentKey,
+          status: 'excluded',
+          title: input.title,
+          sourceType: input.sourceType,
+        });
+        return { outcome: 'excluded', errorMessage: message };
+      }
+
+      setCachedRagIndexFailure(
+        input.documentKey,
+        input.sourceType,
+        input.sourceSignature,
+        embeddingModelKey,
+        message,
+      );
+
+      try {
+        await ragReportDocumentIndexFailure({
+          documentKey: input.documentKey,
+          title: input.title,
+          sourceType: input.sourceType,
+          sourceSignature: input.sourceSignature,
+          embeddingModelKey,
+          totalChunkCount: input.chunks.length,
+          extractorVersion,
+          errorMessage: message,
+          retryAfterMs: RAG_INDEX_FAILURE_COOLDOWN_MS,
+        });
+      } catch {
+        // 失败状态写回失败属于次要故障，保留原始错误信息向上传递。
+      }
+
+      emitProgress({
+        documentKey: input.documentKey,
+        status: 'failed',
+        title: input.title,
+        error: message,
+        sourceType: input.sourceType,
+        phase: 'failed',
+      });
+      return { outcome: 'failed', errorMessage: message };
+    }
+  } finally {
+    unregisterController();
+    effectiveSignal.removeEventListener('abort', cancelAllActiveRequests);
+    externalSignal?.removeEventListener('abort', forwardExternalAbort);
   }
 }
 
@@ -708,13 +1035,15 @@ export async function resolveLocalRagContext(input: {
   settings: Pick<
     ReaderSettings,
     'localRagEnabled' | 'localRagTopK' | 'ragSourceMode' | 'embeddingBatchSize'
-  >;
+  > & { ragEmbeddingConcurrency?: number };
   embedding: RagEmbeddingOptions;
   question: string;
   excerptText?: string | null;
   mineruBlocks: PositionedMineruBlock[];
   mineruDocumentText: string;
   pdfDocumentText: string;
+  priorityPageIndex?: number | null;
+  prioritySectionId?: string | null;
 }): Promise<string> {
   const result = await resolveLocalRag(input);
   return result.kind === 'retrieved' ? result.documentText : '';
@@ -725,7 +1054,7 @@ export async function resolveLocalRag(input: {
   settings: Pick<
     ReaderSettings,
     'localRagEnabled' | 'localRagTopK' | 'ragSourceMode' | 'embeddingBatchSize'
-  >;
+  > & { ragEmbeddingConcurrency?: number };
   embedding: RagEmbeddingOptions;
   question: string;
   excerptText?: string | null;
@@ -735,6 +1064,10 @@ export async function resolveLocalRag(input: {
   signal?: AbortSignal;
   /** 为 false 时不阻塞当前检索调用，未就绪的来源在后台异步调度索引。缺省为 true。 */
   syncIndexing?: boolean;
+  /** 当前阅读页（0-based）优先提示，用于 Phase 2 优先向量化当前章节。 */
+  priorityPageIndex?: number | null;
+  /** 当前阅读章节 ID 优先提示。 */
+  prioritySectionId?: string | null;
   /** 当前文献证据的 token 预算；未提供时不主动截取。 */
   tokenBudget?: number;
   /** 多文献合并时把引用编号整体后移，避免 [n] 冲突。 */
@@ -761,12 +1094,37 @@ export async function resolveLocalRag(input: {
     };
   }
 
+  let effectivePdfDocumentText = input.pdfDocumentText;
+  const wantsStreamingPdfText =
+    !effectivePdfDocumentText.trim() &&
+    Boolean(input.item.localPdfPath?.trim()) &&
+    isDesktopBridgeAvailable() &&
+    (input.settings.ragSourceMode === 'pdf-text' ||
+      input.settings.ragSourceMode === 'hybrid' ||
+      (input.settings.ragSourceMode === 'mineru-preferred' &&
+        !input.mineruDocumentText.trim() &&
+        input.mineruBlocks.length === 0));
+
+  if (wantsStreamingPdfText && input.item.localPdfPath) {
+    try {
+      effectivePdfDocumentText = await extractLocalPdfDocumentText(input.item.localPdfPath, {
+        signal: input.signal,
+      });
+    } catch (error) {
+      if (isRagAbortError(error, input.signal)) {
+        throw error;
+      }
+      // Best-effort fallback: if main-process streaming extraction is unavailable,
+      // proceed with whatever text was already provided.
+    }
+  }
+
   const preparedDocument = getCachedPreparedRagDocument({
     item: input.item,
     settings: input.settings,
     mineruBlocks: input.mineruBlocks,
     mineruDocumentText: input.mineruDocumentText,
-    pdfDocumentText: input.pdfDocumentText,
+    pdfDocumentText: effectivePdfDocumentText,
   });
 
   if (preparedDocument.sources.length === 0) {
@@ -775,8 +1133,23 @@ export async function resolveLocalRag(input: {
     };
   }
 
+  const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
+  const concurrency = input.settings.ragEmbeddingConcurrency;
+
+  const isLexicalReadyPending = (
+    status: Awaited<ReturnType<typeof ragGetDocumentIndexStatus>>,
+    sourceSignature: string,
+  ) =>
+    Boolean(
+      status &&
+        status.status === 'pending' &&
+        typeof status.lexicalReadyAt === 'number' &&
+        status.lexicalReadyAt > 0 &&
+        status.sourceSignature === sourceSignature &&
+        status.embeddingModelKey === embeddingModelKey,
+    );
+
   try {
-    const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
     const batchSize = Math.max(1, input.settings.embeddingBatchSize || 24);
     const initialStatuses = await Promise.all(
       preparedDocument.sources.map((source) =>
@@ -797,12 +1170,16 @@ export async function resolveLocalRag(input: {
       return status.sourceSignature !== source.sourceSignature;
     };
     const hasUsableIndex = (index: number) => {
+      const source = preparedDocument.sources[index];
       const status = initialStatuses[index];
-      return Boolean(
-        status &&
-          status.status === 'ready' &&
-          status.embeddingModelKey === embeddingModelKey,
-      );
+      if (!status || status.embeddingModelKey !== embeddingModelKey) {
+        return false;
+      }
+      if (status.status === 'ready') {
+        return true;
+      }
+      // Phase 1 词法索引已就绪：不阻塞等待 Phase 2 向量回填，立即可走 FTS/精确检索。
+      return isLexicalReadyPending(status, source.sourceSignature);
     };
 
     for (let index = 0; index < preparedDocument.sources.length; index += 1) {
@@ -810,6 +1187,7 @@ export async function resolveLocalRag(input: {
 
       if (hasUsableIndex(index)) {
         if (
+          initialStatuses[index]?.status === 'ready' &&
           source.sourceType === 'mineru-markdown' &&
           initialStatuses[index]?.sourceSignature === source.sourceSignature &&
           (initialStatuses[index]?.extractorVersion ?? null) !== source.extractorVersion
@@ -834,6 +1212,9 @@ export async function resolveLocalRag(input: {
             chunks: source.chunks,
             embedding: input.embedding,
             batchSize,
+            concurrency,
+            priorityPageIndex: input.priorityPageIndex,
+            prioritySectionId: input.prioritySectionId,
             recordFailure: true,
           }).catch((err) => {
             console.warn('[paperquay] Background RAG rebuild failed:', err);
@@ -852,6 +1233,9 @@ export async function resolveLocalRag(input: {
           chunks: source.chunks,
           embedding: input.embedding,
           batchSize,
+          concurrency,
+          priorityPageIndex: input.priorityPageIndex,
+          prioritySectionId: input.prioritySectionId,
         }).catch((err) => {
           console.warn('[paperquay] Background RAG indexing failed:', err);
         });
@@ -872,6 +1256,9 @@ export async function resolveLocalRag(input: {
         chunks: source.chunks,
         embedding: input.embedding,
         batchSize,
+        concurrency,
+        priorityPageIndex: input.priorityPageIndex,
+        prioritySectionId: input.prioritySectionId,
         signal: input.signal,
       });
       if (ensured.outcome === 'excluded') {
@@ -900,21 +1287,30 @@ export async function resolveLocalRag(input: {
     ),
   );
   const statusSummary = summarizeRagIndexStatuses(statuses);
-  const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
   let usingPreviousIndex = false;
-  const readySources = preparedDocument.sources.filter((source, index) => {
+  const readySources: typeof preparedDocument.sources = [];
+  const lexicalOnlySourceTypes = new Set<string>();
+
+  preparedDocument.sources.forEach((source, index) => {
     const status = statuses[index];
 
-    if (!status || status.status !== 'ready' || status.embeddingModelKey !== embeddingModelKey) {
-      return false;
+    if (!status || status.embeddingModelKey !== embeddingModelKey) {
+      return;
     }
 
-    // 签名不一致说明后台重建尚未完成：旧索引仍完整可检索，本轮先用它回答。
-    if (status.sourceSignature !== source.sourceSignature) {
-      usingPreviousIndex = true;
+    if (status.status === 'ready') {
+      // 签名不一致说明后台重建尚未完成：旧索引仍完整可检索，本轮先用它回答。
+      if (status.sourceSignature !== source.sourceSignature) {
+        usingPreviousIndex = true;
+      }
+      readySources.push(source);
+      return;
     }
 
-    return true;
+    if (isLexicalReadyPending(status, source.sourceSignature)) {
+      lexicalOnlySourceTypes.add(source.sourceType);
+      readySources.push(source);
+    }
   });
   const hasFailedSource = statuses.some((status, index) => {
     const source = preparedDocument.sources[index];
@@ -942,30 +1338,40 @@ export async function resolveLocalRag(input: {
     };
   }
 
-  let queryEmbedding: number[];
+  const hasVectorReadySource = readySources.some(
+    (source) => !lexicalOnlySourceTypes.has(source.sourceType),
+  );
+  const hasLexicalOnlySource = lexicalOnlySourceTypes.size > 0;
+
+  let queryEmbedding: number[] = [];
   const queryText = buildRagRetrievalQuery(input.question, input.excerptText);
 
-  if (Array.isArray(input.precomputedQueryEmbedding) && input.precomputedQueryEmbedding.length > 0) {
-    queryEmbedding = input.precomputedQueryEmbedding;
-  } else {
-    try {
-      queryEmbedding = input.resolveQueryEmbedding
-        ? await input.resolveQueryEmbedding(queryText)
-        : await embedRagText(queryText, input.embedding);
-    } catch (error) {
+  if (hasVectorReadySource) {
+    if (Array.isArray(input.precomputedQueryEmbedding) && input.precomputedQueryEmbedding.length > 0) {
+      queryEmbedding = input.precomputedQueryEmbedding;
+    } else {
+      try {
+        queryEmbedding = input.resolveQueryEmbedding
+          ? await input.resolveQueryEmbedding(queryText)
+          : await embedRagText(queryText, input.embedding, { signal: input.signal });
+      } catch (error) {
+        if (isRagAbortError(error, input.signal)) {
+          throw error;
+        }
+        return {
+          kind: 'failed',
+          errorMessage: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+
+    if (queryEmbedding.length === 0 && !hasLexicalOnlySource) {
       return {
-        kind: 'failed',
-        errorMessage: error instanceof Error ? error.message : String(error),
+        kind: 'empty',
+        indexedChunkCount: statusSummary.indexedChunkCount,
+        totalChunkCount: statusSummary.totalChunkCount,
       };
     }
-  }
-
-  if (queryEmbedding.length === 0) {
-    return {
-      kind: 'empty',
-      indexedChunkCount: statusSummary.indexedChunkCount,
-      totalChunkCount: statusSummary.totalChunkCount,
-    };
   }
 
   let retrievals: RagRetrievalDiagnostics[];
@@ -977,13 +1383,14 @@ export async function resolveLocalRag(input: {
         const storedSignature =
           statuses[preparedDocument.sources.indexOf(source)]?.sourceSignature ??
           source.sourceSignature;
+        const isLexicalOnly = lexicalOnlySourceTypes.has(source.sourceType);
 
         return ragRetrieveDocumentChunksWithDiagnostics({
           documentKey: preparedDocument.documentKey,
           sourceType: source.sourceType,
           embeddingModelKey,
           sourceSignature: storedSignature,
-          queryEmbedding,
+          queryEmbedding: isLexicalOnly ? [] : queryEmbedding,
           queryText,
           topK: input.settings.localRagTopK,
         });

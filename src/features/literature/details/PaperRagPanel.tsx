@@ -1,7 +1,18 @@
-import { AlertTriangle, Database, Loader2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Database, Loader2, X } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LiteraturePaper } from '../../../types/library';
 import type { RagDocumentIndexStatus } from '../../../types/reader';
+import { cancelActiveRagIndexing } from '../../../services/rag';
+import {
+  RAG_INDEX_STATUS_UPDATED_EVENT,
+  type RagIndexStatusUpdatedDetail,
+} from '../../../services/ragIndexStatus';
+import {
+  applyRagIndexProgressEvent,
+  formatRagIndexProgressPercent,
+  type LiveRagIndexProgressState,
+} from '../../reader/chat/RagIndexProgressBanner';
 import {
   classifyRagIndexError,
   ragIndexErrorHint,
@@ -24,6 +35,7 @@ interface Props {
   busy: boolean;
   mineruParsed: boolean;
   onAction: (action: RagPaperAction) => void;
+  onCancelIndex?: () => void;
 }
 
 function sourceLabel(sourceType: string, l: (zh: string, en: string) => string): string {
@@ -87,9 +99,46 @@ export default function PaperRagPanel({
   busy,
   mineruParsed,
   onAction,
+  onCancelIndex,
 }: Props) {
   const l = useLocaleText();
+  const [liveProgress, setLiveProgress] = useState<LiveRagIndexProgressState | null>(null);
+
+  useEffect(() => {
+    setLiveProgress(null);
+    const handleUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<RagIndexStatusUpdatedDetail>).detail;
+      setLiveProgress((current) => applyRagIndexProgressEvent(current, detail, paper.id));
+    };
+
+    window.addEventListener(RAG_INDEX_STATUS_UPDATED_EVENT, handleUpdated);
+    return () => {
+      window.removeEventListener(RAG_INDEX_STATUS_UPDATED_EVENT, handleUpdated);
+    };
+  }, [paper.id]);
+
   const included = paper.ragEnabled !== false;
+  const lexicalReadyEntry = entries.find(
+    (entry) =>
+      entry.status === 'pending' &&
+      typeof entry.lexicalReadyAt === 'number' &&
+      entry.lexicalReadyAt > 0,
+  );
+  const showLiveProgress = Boolean(liveProgress || indexing || lexicalReadyEntry);
+  const progressIndexed = liveProgress?.indexedChunkCount ?? lexicalReadyEntry?.indexedChunkCount ?? 0;
+  const progressTotal = liveProgress?.totalChunkCount ?? lexicalReadyEntry?.totalChunkCount ?? 0;
+  const progressPercent = formatRagIndexProgressPercent(progressIndexed, progressTotal);
+  const isLexicalReady = Boolean(
+    liveProgress?.lexicalReadyAt ||
+      liveProgress?.phase === 'lexical-ready' ||
+      liveProgress?.phase === 'embedding' ||
+      lexicalReadyEntry,
+  );
+  const handleCancelIndexing = () => {
+    cancelActiveRagIndexing(paper.id);
+    onCancelIndex?.();
+    setLiveProgress(null);
+  };
   const actionItems = buildRagActionItems({
     status,
     ragIndexAvailable,
@@ -150,6 +199,66 @@ export default function PaperRagPanel({
             />
           </button>
         </div>
+
+        {showLiveProgress ? (
+          <div
+            role="status"
+            aria-live="polite"
+            data-rag-library-progress
+            className="space-y-1.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border-subtle)] bg-[var(--pq-surface-2)] p-2.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Loader2
+                className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--pq-accent)]"
+                strokeWidth={1.9}
+                aria-hidden="true"
+              />
+              <span className="min-w-0 flex-1 truncate font-medium text-[var(--pq-text)] tabular-nums">
+                {progressTotal > 0
+                  ? l(
+                      `向量索引中 ${progressIndexed}/${progressTotal} 段`,
+                      `Indexing vectors ${progressIndexed}/${progressTotal} chunks`,
+                    )
+                  : l('正在建立本地 RAG 索引…', 'Building local RAG index…')}
+              </span>
+              {isLexicalReady ? (
+                <span
+                  data-rag-lexical-ready-badge
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-success)]"
+                >
+                  <CheckCircle2 className="h-3 w-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+                  <span>{l('关键词已就绪', 'Keyword search ready')}</span>
+                </span>
+              ) : null}
+              {indexing || liveProgress ? (
+                <button
+                  type="button"
+                  onClick={handleCancelIndexing}
+                  aria-label={l('取消 RAG 索引', 'Cancel RAG indexing')}
+                  className="pq-button !h-7 inline-flex shrink-0 items-center gap-1 px-2 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)]"
+                >
+                  <X className="h-3 w-3 shrink-0" strokeWidth={2} aria-hidden="true" />
+                  <span>{l('取消', 'Cancel')}</span>
+                </button>
+              ) : null}
+            </div>
+            {progressTotal > 0 ? (
+              <div
+                className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--pq-surface-3)]"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={progressTotal}
+                aria-valuenow={Math.min(progressTotal, progressIndexed)}
+                aria-label={l('本地 RAG 索引进度', 'Local RAG indexing progress')}
+              >
+                <div
+                  className="h-full rounded-full bg-[var(--pq-accent)] transition-all duration-150"
+                  style={{ width: `${progressPercent ?? 0}%` }}
+                />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {entries.length > 0 ? (
           <div data-rag-source-list className="space-y-2">

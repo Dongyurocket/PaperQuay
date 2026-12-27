@@ -275,6 +275,9 @@ const harnessBundlePromise = build({
                   if (ctrl.ragListError) throw ctrl.ragListError;
                   return ctrl.ragStatuses;
                 }
+                export function cancelActiveRagIndexing() {
+                  return false;
+                }
               `,
             };
           }

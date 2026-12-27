@@ -279,25 +279,36 @@ function shouldDowngradeJsonObjectFormat(status, errorText) {
   return true;
 }
 
+/** @returns {Error & { code: string }} */
+function createEmbeddingCancelledError() {
+  /** @type {Error & { code: string }} */
+  const aborted = /** @type {any} */ (new Error('EMBEDDING_CANCELLED: Embedding request was cancelled.'));
+  aborted.name = 'AbortError';
+  aborted.code = 'EMBEDDING_CANCELLED';
+  return aborted;
+}
+
 /**
  * @param {number} ms
  * @param {AbortSignal | undefined} signal
+ * @param {() => Error} [createAbortError]
  * @returns {Promise<void>}
  */
-function waitWithSignal(ms, signal) {
+function waitWithSignal(ms, signal, createAbortError) {
+  const buildAbortError = () => {
+    if (typeof createAbortError === 'function') return createAbortError();
+    const err = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
+    err.name = 'AbortError';
+    return err;
+  };
+  if (signal?.aborted) {
+    return Promise.reject(buildAbortError());
+  }
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      const err = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
-      err.name = 'AbortError';
-      reject(err);
-      return;
-    }
     const onAbort = () => {
       clearTimeout(timer);
-      const err = new Error('AGENT_MODEL_ABORTED: Model request was cancelled.');
-      err.name = 'AbortError';
-      reject(err);
+      reject(buildAbortError());
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
@@ -461,8 +472,9 @@ async function listOpenAiModels(options) {
 /**
  * @param {string | string[]} texts
  * @param {Record<string, any>} embedding
+ * @param {{ signal?: AbortSignal }} [extra]
  */
-async function embedTexts(texts, embedding) {
+async function embedTexts(texts, embedding, extra = {}) {
   /** @type {Record<string, any>} */
   const body = {
     model: embedding.model,
@@ -486,6 +498,7 @@ async function embedTexts(texts, embedding) {
 
   const endpoint = embeddingsEndpoint(embedding.baseUrl);
   const serializedBody = JSON.stringify(body);
+  const externalSignal = extra?.signal ?? embedding?.signal;
   const timeoutMs = Math.max(5, (embedding.timeoutSeconds ?? 30)) * 1000;
   const maxRetries = Number.isInteger(embedding?.maxRetries) && embedding.maxRetries >= 0
     ? embedding.maxRetries
@@ -501,16 +514,14 @@ async function embedTexts(texts, embedding) {
     : MAX_EMBEDDING_RETRY_AFTER_MS;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
-    if (embedding?.signal?.aborted) {
-      const aborted = new Error('Embedding request was cancelled.');
-      aborted.name = 'AbortError';
-      throw aborted;
+    if (externalSignal?.aborted) {
+      throw createEmbeddingCancelledError();
     }
 
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const signal = embedding?.signal && typeof AbortSignal.any === 'function'
-      ? AbortSignal.any([embedding.signal, timeoutSignal])
-      : timeoutSignal;
+    const signal = externalSignal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([externalSignal, timeoutSignal])
+      : (externalSignal ?? timeoutSignal);
 
     /** @type {Response} */
     let response;
@@ -522,9 +533,12 @@ async function embedTexts(texts, embedding) {
         signal,
       });
     } catch (error) {
-      if (attempt < maxRetries && isRetryableNetworkError(error, embedding?.signal)) {
+      if (externalSignal?.aborted) {
+        throw createEmbeddingCancelledError();
+      }
+      if (attempt < maxRetries && isRetryableNetworkError(error, externalSignal)) {
         const delayMs = computeEmbeddingRetryDelayMs(attempt, retryBaseDelayMs, retryMaxDelayMs);
-        await waitWithSignal(delayMs, embedding?.signal);
+        await waitWithSignal(delayMs, externalSignal, createEmbeddingCancelledError);
         continue;
       }
       throw error;
@@ -536,11 +550,42 @@ async function embedTexts(texts, embedding) {
         ? retryAfterMs
         : computeEmbeddingRetryDelayMs(attempt, retryBaseDelayMs, retryMaxDelayMs);
       await response.text().catch(() => '');
-      await waitWithSignal(delayMs, embedding?.signal);
+      if (externalSignal?.aborted) {
+        throw createEmbeddingCancelledError();
+      }
+      await waitWithSignal(delayMs, externalSignal, createEmbeddingCancelledError);
       continue;
     }
 
-    const data = await readRequestJson(response, 'Embedding');
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      if (externalSignal?.aborted) {
+        throw createEmbeddingCancelledError();
+      }
+      const retryAfterMs = response.status === 429
+        ? parseRetryAfterMs(response, maxRetryAfterMs)
+        : 0;
+      /** @type {Error & { status?: number; retryAfterMs?: number; code?: string }} */
+      const httpError = new Error(`Embedding HTTP ${response.status}: ${errorText}`);
+      httpError.status = response.status;
+      if (response.status === 429) {
+        httpError.code = 'EMBEDDING_RATE_LIMITED';
+        if (retryAfterMs > 0) {
+          httpError.retryAfterMs = retryAfterMs;
+        }
+      }
+      throw httpError;
+    }
+
+    let data;
+    try {
+      data = await readRequestJson(response, 'Embedding');
+    } catch (error) {
+      if (externalSignal?.aborted) {
+        throw createEmbeddingCancelledError();
+      }
+      throw error;
+    }
     return (data.data ?? [])
       .sort((/** @type {any} */ left, /** @type {any} */ right) => (left.index ?? 0) - (right.index ?? 0))
       .map((/** @type {any} */ item) => item.embedding);
@@ -560,6 +605,7 @@ module.exports = {
   chatEndpoint,
   completionEndpoint,
   computeEmbeddingRetryDelayMs,
+  createEmbeddingCancelledError,
   embedTexts,
   embeddingsEndpoint,
   isOpenAiReasoningModel,

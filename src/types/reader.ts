@@ -328,6 +328,7 @@ export interface RagDocumentIndexStatus {
   indexedChunkCount: number;
   indexedAt: number;
   status: RagDocumentIndexState;
+  lexicalReadyAt?: number | null;
   lastError?: string | null;
   failedAt?: number | null;
   retryAfterMs?: number | null;
@@ -1071,6 +1072,7 @@ export interface ReaderSettings {
   embeddingDimensions: number | null;
   embeddingRequestTimeoutSeconds: number;
   embeddingBatchSize: number;
+  ragEmbeddingConcurrency: number;
   modelRuntimeConfigs: Partial<Record<ModelRuntimeRole, ModelRuntimeConfig>>;
   ragEmbeddingModelPresetId: string;
   summarySourceMode: SummarySourceMode;

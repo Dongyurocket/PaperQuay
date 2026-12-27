@@ -763,6 +763,7 @@ test('ensurePreparedSourceIndexed queries ragListIndexedChunkIds and skips prese
       chunkCount: 2,
       indexedChunkCount: 2,
       indexedAt: 100,
+      lexicalReadyAt: 90,
       status: 'failed',
       lastError: '429 Too Many Requests',
       failedAt: 100,
@@ -776,7 +777,14 @@ test('ensurePreparedSourceIndexed queries ragListIndexedChunkIds and skips prese
       }
       return args.request.chunks.map((chunk: any) => ({ ...chunk, embedding: [0.1, 0.2, 0.3] }));
     },
-    rag_index_document: () => ({ indexed: 1 }),
+    rag_attach_chunk_vectors: ({ request }) => ({
+      status: 'pending',
+      lexicalReadyAt: 90,
+      totalChunkCount: request.totalChunkCount ?? 3,
+      indexedChunkCount: 2 + request.chunks.length,
+      attachedChunkIds: request.chunks.map((chunk: any) => chunk.chunkId),
+      missingChunkIds: [],
+    }),
     rag_finalize_document_index: () => null,
   });
 

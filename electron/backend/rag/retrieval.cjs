@@ -9,6 +9,7 @@ const {
 } = require('../../../src/shared/ragQueryUtils.cjs');
 const {
   assembleNeighborSnippets,
+  getTableColumns,
   ragResultKey,
   rrfFuse,
   searchFtsChunks,
@@ -1291,7 +1292,11 @@ function retrieveKeywordChunks(db, request, ftsAvailable) {
     if (request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note') {
       const keys = scope.coverageKeys;
       const eligible = scope.documentKeys ?? [];
-      const conditions = ["status = 'ready'", "source_type IN ('mineru-markdown', 'pdf-text')",
+      const hasLexicalReadyCol = getTableColumns(db, 'rag_indexes').has('lexical_ready_at');
+      const readyClause = hasLexicalReadyCol
+        ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
+        : "status = 'ready'";
+      const conditions = [readyClause, "source_type IN ('mineru-markdown', 'pdf-text')",
         'document_key IN (SELECT value FROM json_each(?))'];
       const args = [JSON.stringify(eligible)];
       for (const [column, value] of [
@@ -1327,13 +1332,17 @@ function readDocumentPages(db, request) {
   };
   const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
   if (paperIdCandidates(documentKey).some((key) => excludedDocumentKeys.has(key))) return result;
+  const hasLexicalReadyCol = getTableColumns(db, 'rag_indexes').has('lexical_ready_at');
+  const readyClause = hasLexicalReadyCol
+    ? "(i.status = 'ready' OR i.lexical_ready_at IS NOT NULL)"
+    : "i.status = 'ready'";
   const rows = db.prepare(`
     SELECT c.document_key AS documentKey, c.source_type AS sourceType,
       c.chunk_id AS chunkId, c.chunk_index AS chunkIndex, c.page_index AS pageIndex,
       c.block_id AS blockId, c.text, c.section_path AS sectionPath
     FROM rag_chunks c JOIN rag_indexes i
       ON i.document_key = c.document_key AND i.source_type = c.source_type
-    WHERE c.document_key = ? AND i.status = 'ready'
+    WHERE c.document_key = ? AND ${readyClause}
       AND c.source_type IN ('mineru-markdown', 'pdf-text')
       AND c.page_index BETWEEN ? AND ?
       ${sourceType === 'auto' ? '' : 'AND c.source_type = ?'}
@@ -1359,20 +1368,27 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
     MAX_RAG_RETRIEVAL_TOP_K,
     Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)),
   );
-  const dimension = validateEmbedding(request?.queryEmbedding);
-  const candidateLimit = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(topK, topK * 2));
   const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
-  const vectorRows = retrieveVectorChunks(db, {
-    documentKey,
-    documentKeys,
-    sourceType,
-    queryEmbedding: toFloat32Array(request.queryEmbedding),
-    dimension,
-    limit: candidateLimit,
-    modelKey,
-    sourceSignature,
-    excludedDocumentKeys,
-  });
+  const rawQueryEmbedding = request?.queryEmbedding;
+  const hasQueryEmbedding = Array.isArray(rawQueryEmbedding) && rawQueryEmbedding.length > 0;
+  if (!hasQueryEmbedding && rawQueryEmbedding !== undefined && rawQueryEmbedding !== null && !Array.isArray(rawQueryEmbedding)) {
+    validateEmbedding(rawQueryEmbedding);
+  }
+  const dimension = hasQueryEmbedding ? validateEmbedding(rawQueryEmbedding) : null;
+  const candidateLimit = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(topK, topK * 2));
+  const vectorRows = hasQueryEmbedding && dimension !== null
+    ? retrieveVectorChunks(db, {
+      documentKey,
+      documentKeys,
+      sourceType,
+      queryEmbedding: toFloat32Array(rawQueryEmbedding),
+      dimension,
+      limit: candidateLimit,
+      modelKey,
+      sourceSignature,
+      excludedDocumentKeys,
+    })
+    : [];
   const fts = searchFts(db, {
     documentKey,
     documentKeys,
@@ -1424,8 +1440,21 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
     if (request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note') {
       const keys = scope.coverageKeys;
       const eligible = scope.documentKeys ?? [];
-      const clauses = ["status = 'ready'", 'embedding_dimension = ?', "source_type IN ('mineru-markdown', 'pdf-text')", 'document_key IN (SELECT value FROM json_each(?))'];
-      const args = [dimension, JSON.stringify(eligible)];
+      const hasLexicalReadyCol = getTableColumns(db, 'rag_indexes').has('lexical_ready_at');
+      const readyClause = hasLexicalReadyCol
+        ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
+        : "status = 'ready'";
+      const clauses = [readyClause, "source_type IN ('mineru-markdown', 'pdf-text')", 'document_key IN (SELECT value FROM json_each(?))'];
+      /** @type {any[]} */
+      const args = [JSON.stringify(eligible)];
+      if (dimension !== null) {
+        clauses.push(
+          hasLexicalReadyCol
+            ? '(embedding_dimension = ? OR (lexical_ready_at IS NOT NULL AND embedding_dimension = 0))'
+            : 'embedding_dimension = ?',
+        );
+        args.push(dimension);
+      }
       if (sourceType) {
         clauses.push('source_type = ?');
         args.push(sourceType);
@@ -1470,7 +1499,10 @@ function getChunkContext(db, request) {
   }
 
   const statusRow = getStatus(db, documentKey, sourceType);
-  if (!statusRow || statusRow.status !== 'ready') {
+  const isLexicalReady = Boolean(
+    statusRow && (statusRow.status === 'ready' || statusRow.lexicalReadyAt !== null),
+  );
+  if (!isLexicalReady) {
     return emptyResult('not-ready');
   }
 

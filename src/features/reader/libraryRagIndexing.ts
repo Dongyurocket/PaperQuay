@@ -12,9 +12,14 @@ import {
   readMineruRepairPatch,
 } from '../../services/desktop';
 import { applyMineruBlockEdits, sanitizeMineruBlockEdits } from '../../services/parseEdits';
-import { ensurePreparedSourceIndexed } from '../../services/localRag';
+import {
+  ensurePreparedSourceIndexed,
+  extractLocalPdfDocumentText,
+} from '../../services/localRag';
+import { flattenMineruPages } from '../../services/mineru';
 import { buildMineruMarkdownDocument, extractPdfTextByPdfJs } from '../../services/summarySource';
 import { loadMineruMarkdownDocument } from './documentReaderSummarySource';
+import { parseMineruPagesOffThread } from './mineruParseWorker';
 import { prepareReaderRagDocument } from './readerRag';
 import { buildMineruCachePaths } from '../../utils/mineruCache';
 import { applyPdfjsRepairPatchToBlocks } from '../../shared/pdfjsBlockRepairCore.cjs';
@@ -98,9 +103,12 @@ export function resolveLibraryRagEmbeddingOptions(
 
 async function indexLibraryPaperPdfTextSource(input: {
   item: WorkspaceItem;
-  settings: Pick<ReaderSettings, 'ragSourceMode' | 'embeddingBatchSize'>;
+  settings: Pick<ReaderSettings, 'ragSourceMode' | 'embeddingBatchSize'> & {
+    ragEmbeddingConcurrency?: number;
+  };
   embedding: RagEmbeddingOptions;
   force?: boolean;
+  signal?: AbortSignal;
   l: <T>(zh: T, en: T) => T;
 }): Promise<LibraryRagIndexResult> {
   const pdfPath = input.item.localPdfPath?.trim() ?? '';
@@ -118,8 +126,16 @@ async function indexLibraryPaperPdfTextSource(input: {
   let pdfDocumentText = '';
 
   try {
-    pdfDocumentText = await extractPdfTextByPdfJs(await readLocalBinaryFile(pdfPath));
+    // 优先经主进程流式分页提取（突破 64 MiB base64 IPC 上限）；非桌面/单测环境自动回退旧路径。
+    pdfDocumentText = await extractLocalPdfDocumentText(pdfPath, {
+      signal: input.signal,
+      fallbackExtractFn: async (targetPath) =>
+        extractPdfTextByPdfJs(await readLocalBinaryFile(targetPath)),
+    });
   } catch (error) {
+    if (input.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+      throw error;
+    }
     const message = error instanceof Error ? error.message : String(error);
 
     return {
@@ -159,7 +175,9 @@ async function indexLibraryPaperPdfTextSource(input: {
     chunks: pdfSource.chunks,
     embedding: input.embedding,
     batchSize: Math.max(1, input.settings.embeddingBatchSize || 24),
+    concurrency: input.settings.ragEmbeddingConcurrency,
     force: input.force,
+    signal: input.signal,
   });
 
   if (result.outcome === 'failed' || result.outcome === 'excluded') {
@@ -191,6 +209,25 @@ function resolveParseEditPath(
   return '';
 }
 
+export interface ParseMineruBlocksForIndexingOptions {
+  sourcePath?: string;
+  parseMineruPages?: typeof parseMineruPagesOffThread;
+}
+
+/**
+ * 复用 mineruParseWorker 异步在 Web Worker 中解析 MinerU JSON 并展平为块列表，
+ * 避免 15–30 MB 的长文档 content_list_v2.json 在索引阶段阻塞渲染主线程；
+ * 当 Worker 不可用（例如 Node 单测环境）时由 parseMineruPagesOffThread 自动回退至同步解析。
+ */
+export async function parseMineruBlocksForIndexing(
+  payload: string | unknown,
+  options?: ParseMineruBlocksForIndexingOptions,
+): Promise<PositionedMineruBlock[]> {
+  const parseFn = options?.parseMineruPages ?? parseMineruPagesOffThread;
+  const pages = await parseFn(payload, { sourcePath: options?.sourcePath });
+  return flattenMineruPages(pages);
+}
+
 export interface PreparedLibraryMineruSource {
   documentKey: string;
   title: string;
@@ -203,11 +240,90 @@ export interface PrepareLibraryMineruDeps {
   readRepairPatch?: typeof readMineruRepairPatch;
   readParseEdits?: typeof readMineruParseEdits;
   readTextFile?: typeof readLocalTextFileIfExists;
+  parseMineruPages?: typeof parseMineruPagesOffThread;
+}
+
+function collectCandidateMineruDiskPaths(input: {
+  contentJsonPath?: string | null;
+  mineruPath?: string;
+  middleJsonPath?: string | null;
+}): string[] {
+  const candidates = [
+    input.contentJsonPath,
+    input.mineruPath,
+    input.middleJsonPath,
+  ];
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const raw of candidates) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed || trimmed.startsWith('cloud:') || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    resolved.push(trimmed);
+  }
+  return resolved;
+}
+
+async function resolveBlocksForLibraryIndexing(input: {
+  blocks?: PositionedMineruBlock[];
+  contentJsonText?: string | null;
+  contentJsonPath?: string | null;
+  mineruPath?: string;
+  middleJsonPath?: string | null;
+  readTextFile: typeof readLocalTextFileIfExists;
+  parseMineruPages: typeof parseMineruPagesOffThread;
+}): Promise<{ blocks: PositionedMineruBlock[]; resolvedMineruPath: string }> {
+  const fallbackPath =
+    input.mineruPath?.trim()
+    || input.contentJsonPath?.trim()
+    || input.middleJsonPath?.trim()
+    || '';
+
+  if (Array.isArray(input.blocks) && input.blocks.length > 0) {
+    return { blocks: input.blocks, resolvedMineruPath: fallbackPath };
+  }
+
+  if (typeof input.contentJsonText === 'string' && input.contentJsonText.trim()) {
+    const parsedBlocks = await parseMineruBlocksForIndexing(input.contentJsonText, {
+      sourcePath: fallbackPath || undefined,
+      parseMineruPages: input.parseMineruPages,
+    });
+    return { blocks: parsedBlocks, resolvedMineruPath: fallbackPath };
+  }
+
+  const diskPaths = collectCandidateMineruDiskPaths(input);
+  for (const diskPath of diskPaths) {
+    let rawJsonText: string | null = null;
+    try {
+      rawJsonText = await input.readTextFile(diskPath);
+    } catch {
+      rawJsonText = null;
+    }
+    if (!rawJsonText?.trim()) {
+      continue;
+    }
+    try {
+      const parsedBlocks = await parseMineruBlocksForIndexing(rawJsonText, {
+        sourcePath: diskPath,
+        parseMineruPages: input.parseMineruPages,
+      });
+      if (parsedBlocks.length > 0) {
+        return { blocks: parsedBlocks, resolvedMineruPath: diskPath };
+      }
+    } catch {
+      // 当前候选 JSON 解析失败时继续尝试后续候选路径（例如回退到 middle.json）。
+    }
+  }
+
+  return { blocks: input.blocks ?? [], resolvedMineruPath: fallbackPath };
 }
 
 /**
  * 纯本地计算当前文献的 MinerU RAG 分块与内容签名（不触发任何远程 Embedding 请求），
  * 同时叠加 PDF.js 修复补丁与手工 parse-edits，供索引写入与「检查受解析更新影响的索引」复用。
+ * 支持直接传入已展平 blocks，或传入 raw JSON / 磁盘路径交付产物（deliveredByPath）并经 Worker 异步解析。
  */
 export async function prepareLibraryPaperMineruSource(input: {
   item: WorkspaceItem;
@@ -216,25 +332,40 @@ export async function prepareLibraryPaperMineruSource(input: {
     | 'ragSourceMode'
     | 'mineruCacheDir'
   >;
-  blocks: PositionedMineruBlock[];
-  mineruPath: string;
+  blocks?: PositionedMineruBlock[];
+  mineruPath?: string;
+  contentJsonText?: string | null;
+  contentJsonPath?: string | null;
+  middleJsonPath?: string | null;
   markdownText?: string | null;
+  markdownPath?: string | null;
   l: <T>(zh: T, en: T) => T;
   deps?: PrepareLibraryMineruDeps;
 }): Promise<PreparedLibraryMineruSource> {
   const readRepairPatch = input.deps?.readRepairPatch ?? readMineruRepairPatch;
   const readParseEdits = input.deps?.readParseEdits ?? readMineruParseEdits;
   const readTextFile = input.deps?.readTextFile ?? readLocalTextFileIfExists;
+  const parseMineruPages = input.deps?.parseMineruPages ?? parseMineruPagesOffThread;
+
+  const { blocks: rawBlocks, resolvedMineruPath } = await resolveBlocksForLibraryIndexing({
+    blocks: input.blocks,
+    contentJsonText: input.contentJsonText,
+    contentJsonPath: input.contentJsonPath,
+    mineruPath: input.mineruPath,
+    middleJsonPath: input.middleJsonPath,
+    readTextFile,
+    parseMineruPages,
+  });
 
   // PDF.js 派生补丁位于 raw MinerU JSON 与手工 parse-edits 之间。
-  let effectiveBlocks = input.blocks;
+  let effectiveBlocks = rawBlocks;
   let hasPdfjsRepairPatch = false;
   let hasParseEdits = false;
-  const parseEditPath = resolveParseEditPath(input.mineruPath, input.item, input.settings.mineruCacheDir);
+  const parseEditPath = resolveParseEditPath(resolvedMineruPath, input.item, input.settings.mineruCacheDir);
 
   if (parseEditPath) {
     try {
-      const rawPath = input.mineruPath.trim();
+      const rawPath = resolvedMineruPath.trim();
       const pathFileName = rawPath.split(/[\\/]/).pop()?.toLowerCase() ?? '';
       const contentFileName = pathFileName === 'content_list.json'
         ? 'content_list.json'
@@ -249,9 +380,9 @@ export async function prepareLibraryPaperMineruSource(input: {
         && patch.sourceSignature === sidecar.sourceSignature
         && sidecar.sourceSignature.startsWith(`${contentFileName}:`)
       ) {
-        effectiveBlocks = input.blocks.map((block) =>
+        effectiveBlocks = rawBlocks.map((block) =>
           applyPdfjsRepairPatchToBlocks([block], patch, { pageIndex: block.pageIndex })[0]);
-        hasPdfjsRepairPatch = effectiveBlocks.some((block, index) => block !== input.blocks[index]);
+        hasPdfjsRepairPatch = effectiveBlocks.some((block, index) => block !== rawBlocks[index]);
       }
     } catch {
       // Sidecar errors must never block indexing; use the raw parsed blocks.
@@ -276,21 +407,33 @@ export async function prepareLibraryPaperMineruSource(input: {
     }
   }
 
+  let resolvedDiskMarkdown = '';
+  if (
+    !hasParseEdits
+    && !hasPdfjsRepairPatch
+    && !input.markdownText?.trim()
+    && input.markdownPath?.trim()
+  ) {
+    resolvedDiskMarkdown = (await readTextFile(input.markdownPath.trim()).catch(() => null)) ?? '';
+  }
+
   const mineruDocumentText = hasParseEdits
-    ? buildMineruMarkdownDocument(effectiveBlocks, input.mineruPath)
+    ? buildMineruMarkdownDocument(effectiveBlocks, resolvedMineruPath)
     : hasPdfjsRepairPatch
-      ? buildMineruMarkdownDocument(effectiveBlocks, input.mineruPath)
+      ? buildMineruMarkdownDocument(effectiveBlocks, resolvedMineruPath)
       : input.markdownText?.trim()
         ? input.markdownText
-        : await loadMineruMarkdownDocument({
-            item: input.item,
-            flatBlocks: effectiveBlocks,
-            mineruPath: input.mineruPath,
-            mineruCacheDir: input.settings.mineruCacheDir,
-            readText: readTextFile,
-            buildFallbackMarkdown: buildMineruMarkdownDocument,
-            l: input.l,
-          }).catch(() => '');
+        : resolvedDiskMarkdown.trim()
+          ? resolvedDiskMarkdown
+          : await loadMineruMarkdownDocument({
+              item: input.item,
+              flatBlocks: effectiveBlocks,
+              mineruPath: resolvedMineruPath,
+              mineruCacheDir: input.settings.mineruCacheDir,
+              readText: readTextFile,
+              buildFallbackMarkdown: buildMineruMarkdownDocument,
+              l: input.l,
+            }).catch(() => '');
 
   const preparedDocument = prepareReaderRagDocument({
     item: input.item,
@@ -328,9 +471,13 @@ export interface MineruRagRefreshCheckResult {
 export async function inspectLibraryPaperMineruRagRefresh(input: {
   item: WorkspaceItem;
   settings: Pick<ReaderSettings, 'ragSourceMode' | 'mineruCacheDir'>;
-  blocks: PositionedMineruBlock[];
-  mineruPath: string;
+  blocks?: PositionedMineruBlock[];
+  mineruPath?: string;
+  contentJsonText?: string | null;
+  contentJsonPath?: string | null;
+  middleJsonPath?: string | null;
   markdownText?: string | null;
+  markdownPath?: string | null;
   existingStatuses: readonly RagDocumentIndexStatus[] | undefined;
   l: <T>(zh: T, en: T) => T;
   deps?: PrepareLibraryMineruDeps;
@@ -352,7 +499,11 @@ export async function inspectLibraryPaperMineruRagRefresh(input: {
     settings: input.settings,
     blocks: input.blocks,
     mineruPath: input.mineruPath,
+    contentJsonText: input.contentJsonText,
+    contentJsonPath: input.contentJsonPath,
+    middleJsonPath: input.middleJsonPath,
     markdownText: input.markdownText,
+    markdownPath: input.markdownPath,
     l: input.l,
     deps: input.deps,
   });
@@ -409,17 +560,24 @@ export async function indexLibraryPaperMineruSource(input: {
     | 'embeddingRequestTimeoutSeconds'
     | 'embeddingBatchSize'
     | 'mineruCacheDir'
-  >;
+  > & { ragEmbeddingConcurrency?: number };
   embeddingApiKey: string;
-  blocks: PositionedMineruBlock[];
-  mineruPath: string;
+  blocks?: PositionedMineruBlock[];
+  mineruPath?: string;
+  contentJsonText?: string | null;
+  contentJsonPath?: string | null;
+  middleJsonPath?: string | null;
   /** 新鲜解析结果中已有的 markdown 文本；缺省时回退读取缓存的 full.md。 */
   markdownText?: string | null;
+  /** 路径交付模式下落盘的 full.md 路径。 */
+  markdownPath?: string | null;
   /** 手动触发时传 true：绕过失败冷却与内存失败缓存，立即重试。 */
   force?: boolean;
   /** 自动批处理使用：旧签名索引保持不动，避免整库重嵌入。 */
   skipIfSignatureMismatch?: boolean;
+  signal?: AbortSignal;
   l: <T>(zh: T, en: T) => T;
+  deps?: PrepareLibraryMineruDeps;
 }): Promise<LibraryRagIndexResult> {
   if (input.item.ragEnabled === false) {
     return { outcome: 'excluded' };
@@ -436,8 +594,13 @@ export async function indexLibraryPaperMineruSource(input: {
     settings: input.settings,
     blocks: input.blocks,
     mineruPath: input.mineruPath,
+    contentJsonText: input.contentJsonText,
+    contentJsonPath: input.contentJsonPath,
+    middleJsonPath: input.middleJsonPath,
     markdownText: input.markdownText,
+    markdownPath: input.markdownPath,
     l: input.l,
+    deps: input.deps,
   });
   const results: LibraryRagIndexResult[] = [];
   const mineruSource = prepared.mineruSource;
@@ -461,8 +624,10 @@ export async function indexLibraryPaperMineruSource(input: {
       chunks: mineruSource.chunks,
       embedding,
       batchSize: Math.max(1, input.settings.embeddingBatchSize || 24),
+      concurrency: input.settings.ragEmbeddingConcurrency,
       force: input.force,
       skipIfSignatureMismatch: input.skipIfSignatureMismatch,
+      signal: input.signal,
     });
 
     if (result.outcome === 'failed' || result.outcome === 'excluded') {
@@ -478,6 +643,7 @@ export async function indexLibraryPaperMineruSource(input: {
       settings: input.settings,
       embedding,
       force: input.force,
+      signal: input.signal,
       l: input.l,
     }));
   }

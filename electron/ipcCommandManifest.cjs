@@ -202,14 +202,94 @@ const COMMAND_SCHEMAS = {
   path_revoke_approved_root: { args: fields({ path: string }), result: fields({ revoked: bool, roots: approvedRoots }) },
   paths_exist: { args: fields({ paths: stringArraySchema() }) },
   pdf_read_metadata_preview: { args: fields({ path: string }) },
+  pdf_extract_text_pages: {
+    args: objectSchema(
+      {
+        path: string,
+        startPage: pageNumber,
+        endPage: pageNumber,
+        maxPages: pageNumber,
+      },
+      { required: ['path'] },
+    ),
+    result: fields({
+      pageCount: count,
+      startPage: pageNumber,
+      endPage: count,
+      hasMore: bool,
+      pages: {
+        type: 'array',
+        items: fields({
+          pageNumber,
+          text: string,
+          charCount: count,
+        }),
+      },
+    }),
+  },
+  pdf_extract_outline: {
+    args: fields({ path: string }),
+    result: fields({
+      pageCount: count,
+      outline: { type: 'array', items: record },
+    }),
+  },
+  pdf_health_probe: {
+    args: objectSchema(
+      {
+        path: string,
+        samplePages: { type: 'integer', minimum: 1, maximum: 20 },
+      },
+      { required: ['path'] },
+    ),
+    result: fields({
+      pageCount: count,
+      sampledPages: count,
+      totalSampledChars: count,
+      avgCharsPerPage: { type: 'number', minimum: 0 },
+      emptySampledPages: count,
+      fileSizeBytes: count,
+      pages: {
+        type: 'array',
+        items: fields(
+          {
+            pageNumber,
+            charCount: count,
+            textPreview: string,
+          },
+          ['pageNumber', 'charCount'],
+        ),
+      },
+    }),
+  },
   prepare_mineru_cache_dir: { args: fields({ directory: string, previousDirectory: optionalString }, ['directory']) },
   prepare_mineru_reparse: { args: fields({ directory: string }) },
   prune_mineru_cache_orphans: { args: objectSchema({ rootDir: optionalString, dryRun: bool }) },
   qa_rewrite_query_openai_compatible: { args: fields({ options: record }) },
+  ai_cancel_embedding: {
+    args: objectSchema({ requestId: string }, { required: ['requestId'] }),
+    result: objectSchema({ cancelled: bool }, { required: ['cancelled'] }),
+  },
+  ai_embed_texts: {
+    args: objectSchema({
+      requestId: optionalString,
+      texts: { type: ['array', 'string'], items: { type: 'string' } },
+      embedding: record,
+      request: objectSchema(
+        {
+          requestId: optionalString,
+          texts: { type: ['array', 'string'], items: { type: 'string' } },
+          embedding: record,
+        },
+        { additionalProperties: true },
+      ),
+    }),
+    result: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+  },
   rag_commit_staged_rebuild: { ragLock: 'index', args: requestSchema(ragSnapshot) },
   rag_compact_storage: { args: objectSchema() },
   rag_discard_staged_rebuild: { ragLock: 'cleanup', args: requestSchema(ragDocument, ['documentKey']) },
-  rag_embed_chunks: { args: requestSchema({ chunks, embedding: record }) },
+  rag_embed_chunks: { args: objectSchema({ request: objectSchema({ chunks, embedding: record, requestId: optionalString }, { additionalProperties: true }), requestId: optionalString }, { required: ['request'] }) },
   rag_fail_staged_rebuild: { ragLock: 'index', args: requestSchema(ragDocument, ['documentKey']) },
   rag_finalize_document_index: { ragLock: 'index', args: requestSchema(ragSnapshot) },
   rag_get_chunk_context: { args: requestSchema({ ...ragDocument, chunkId: string }) },
@@ -819,6 +899,109 @@ const COMMAND_SCHEMAS = {
       { required: ['request'] },
     ),
   },
+  rag_index_document_lexical: {
+    ragLock: 'index',
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            documentKey: { type: 'string' },
+            title: { type: 'string' },
+            sourceType: {
+              type: 'string',
+              enum: ['mineru-markdown', 'pdf-text', 'note'],
+            },
+            sourceSignature: { type: 'string' },
+            embeddingModelKey: { type: 'string' },
+            totalChunkCount: { type: 'integer', minimum: 0 },
+            generationId: { type: 'string' },
+            chunks: {
+              type: 'array',
+              items: objectSchema(
+                {
+                  chunkId: { type: 'string' },
+                  chunkIndex: { type: 'integer', minimum: 0 },
+                  pageIndex: { type: ['integer', 'null'] },
+                  text: { type: 'string' },
+                  embeddingText: { type: 'string' },
+                  contentHash: optionalString,
+                },
+                { required: ['chunkId', 'text'], additionalProperties: true },
+              ),
+            },
+          },
+          {
+            required: ['documentKey', 'sourceType', 'sourceSignature', 'embeddingModelKey', 'chunks'],
+            additionalProperties: true,
+          },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        status: { type: 'string', enum: ['pending', 'ready', 'failed'] },
+        lexicalReadyAt: { type: 'integer', minimum: 0 },
+        totalChunkCount: count,
+        indexedChunkCount: count,
+        reusedChunkIds: stringArraySchema(),
+        pendingChunkIds: stringArraySchema(),
+      },
+      {
+        required: ['status', 'lexicalReadyAt', 'totalChunkCount', 'indexedChunkCount', 'reusedChunkIds', 'pendingChunkIds'],
+        additionalProperties: true,
+      },
+    ),
+  },
+  rag_attach_chunk_vectors: {
+    ragLock: 'index',
+    args: objectSchema(
+      {
+        request: objectSchema(
+          {
+            documentKey: { type: 'string' },
+            sourceType: {
+              type: 'string',
+              enum: ['mineru-markdown', 'pdf-text', 'note'],
+            },
+            sourceSignature: { type: 'string' },
+            embeddingModelKey: { type: 'string' },
+            totalChunkCount: { type: 'integer', minimum: 0 },
+            deferDocumentVectorRebuild: { type: 'boolean' },
+            chunks: {
+              type: 'array',
+              items: objectSchema(
+                {
+                  chunkId: { type: 'string' },
+                  embedding: { type: 'array', items: { type: 'number' } },
+                  contentHash: optionalString,
+                },
+                { required: ['chunkId', 'embedding'], additionalProperties: true },
+              ),
+            },
+          },
+          {
+            required: ['documentKey', 'sourceType', 'chunks'],
+            additionalProperties: true,
+          },
+        ),
+      },
+      { required: ['request'] },
+    ),
+    result: objectSchema(
+      {
+        status: { type: 'string', enum: ['pending', 'ready', 'failed'] },
+        lexicalReadyAt: { type: ['integer', 'null'] },
+        totalChunkCount: count,
+        chunkCount: count,
+        indexedChunkCount: count,
+        embeddingDimension: count,
+        attachedChunkIds: stringArraySchema(),
+        missingChunkIds: stringArraySchema(),
+      },
+      { required: ['status', 'attachedChunkIds', 'missingChunkIds'], additionalProperties: true },
+    ),
+  },
   rag_embed_text: {
     args: objectSchema(
       {
@@ -826,9 +1009,11 @@ const COMMAND_SCHEMAS = {
           {
             text: { type: 'string' },
             embedding: { type: 'object' },
+            requestId: optionalString,
           },
           { required: ['text', 'embedding'], additionalProperties: true },
         ),
+        requestId: optionalString,
       },
       { required: ['request'] },
     ),

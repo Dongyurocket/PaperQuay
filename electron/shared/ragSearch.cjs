@@ -210,13 +210,22 @@ function toFloat32Array(vector) {
   return output;
 }
 
-function appendReadyFilter(conditions, params, readyMode, { dimension, modelKey, sourceSignature }) {
+function appendReadyFilter(db, conditions, params, readyMode, { dimension, modelKey, sourceSignature }) {
   let join = '';
+  const hasLexicalReadyCol = getTableColumns(db, 'rag_indexes').has('lexical_ready_at');
+  const readyExpr = hasLexicalReadyCol
+    ? "(i.status = 'ready' OR i.lexical_ready_at IS NOT NULL)"
+    : "i.status = 'ready'";
+
   if (readyMode === 'index') {
     join = 'JOIN rag_indexes i ON i.document_key = c.document_key AND i.source_type = c.source_type';
-    conditions.push("i.status = 'ready'");
+    conditions.push(readyExpr);
     if (dimension !== null && dimension !== undefined) {
-      conditions.push('i.embedding_dimension = ?');
+      if (hasLexicalReadyCol) {
+        conditions.push('(i.embedding_dimension = ? OR (i.lexical_ready_at IS NOT NULL AND i.embedding_dimension = 0))');
+      } else {
+        conditions.push('i.embedding_dimension = ?');
+      }
       params.push(Number(dimension));
     }
     if (modelKey) {
@@ -228,7 +237,7 @@ function appendReadyFilter(conditions, params, readyMode, { dimension, modelKey,
       params.push(sourceSignature);
     }
   } else if (readyMode === 'exists') {
-    conditions.push("EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND i.status = 'ready')");
+    conditions.push(`EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND ${readyExpr})`);
   }
   return join;
 }
@@ -299,7 +308,7 @@ function searchFtsChunks(db, {
   const conditions = ['rag_chunks_fts MATCH ?'];
   /** @type {any[]} */
   const params = [query];
-  const join = appendReadyFilter(conditions, params, readyMode, { dimension, modelKey, sourceSignature });
+  const join = appendReadyFilter(db, conditions, params, readyMode, { dimension, modelKey, sourceSignature });
   appendScopeFilter(conditions, params, {
     documentKey,
     documentKeys,
@@ -420,7 +429,7 @@ function searchExactSignalChunks(db, {
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
   const conditions = [];
   const params = [];
-  const join = appendReadyFilter(conditions, params, readyMode, { dimension, modelKey, sourceSignature });
+  const join = appendReadyFilter(db, conditions, params, readyMode, { dimension, modelKey, sourceSignature });
 
   if (useBoundedScan) {
     conditions.push('c.document_key IN (SELECT value FROM json_each(?))');
@@ -839,7 +848,7 @@ function searchLikeChunks(db, {
   const conditions = ['lower(c.text) LIKE ?'];
   /** @type {any[]} */
   const params = [`%${text.toLowerCase()}%`];
-  const join = appendReadyFilter(conditions, params, readyMode, { dimension, modelKey, sourceSignature });
+  const join = appendReadyFilter(db, conditions, params, readyMode, { dimension, modelKey, sourceSignature });
   appendScopeFilter(conditions, params, {
     documentKey,
     documentKeys,

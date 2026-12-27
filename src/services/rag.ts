@@ -29,6 +29,192 @@ interface RagEmbeddingOptions {
   timeoutSeconds?: number;
 }
 
+export interface RagEmbeddingCallOptions {
+  requestId?: string;
+  signal?: AbortSignal;
+}
+
+export interface RagIndexDocumentLexicalChunkInput extends RagChunkInput {
+  embeddingText?: string;
+  contentHash?: string | null;
+}
+
+export interface RagIndexDocumentLexicalRequest {
+  documentKey: string;
+  title?: string;
+  sourceType: RagDocumentSourceType | 'note';
+  sourceSignature: string;
+  embeddingModelKey: string;
+  totalChunkCount?: number;
+  extractorVersion?: string | null;
+  generationId?: string;
+  chunks: RagIndexDocumentLexicalChunkInput[];
+}
+
+export interface RagIndexDocumentLexicalResult {
+  status: 'pending' | 'ready' | 'failed';
+  lexicalReadyAt: number;
+  totalChunkCount: number;
+  indexedChunkCount: number;
+  reusedChunkIds: string[];
+  pendingChunkIds: string[];
+}
+
+export interface RagAttachChunkVectorInput {
+  chunkId: string;
+  embedding: number[];
+  contentHash?: string | null;
+}
+
+export interface RagAttachChunkVectorsRequest {
+  documentKey: string;
+  sourceType: RagDocumentSourceType | 'note';
+  sourceSignature?: string;
+  embeddingModelKey?: string;
+  totalChunkCount?: number;
+  deferDocumentVectorRebuild?: boolean;
+  chunks: RagAttachChunkVectorInput[];
+}
+
+export interface RagAttachChunkVectorsResult {
+  status: 'pending' | 'ready' | 'failed';
+  lexicalReadyAt?: number | null;
+  totalChunkCount?: number;
+  chunkCount?: number;
+  indexedChunkCount?: number;
+  embeddingDimension?: number;
+  attachedChunkIds: string[];
+  missingChunkIds: string[];
+}
+
+let embeddingRequestSequence = 0;
+const cancelledEmbeddingRequestIds = new Set<string>();
+const MAX_CANCELLED_REQUEST_ID_CACHE = 512;
+
+function nextEmbeddingRequestId(prefix = 'rag-embed'): string {
+  embeddingRequestSequence += 1;
+  return `${prefix}-${Date.now()}-${embeddingRequestSequence}`;
+}
+
+function createEmbeddingAbortError(): Error {
+  const error = new Error('Embedding request aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const candidate = error as { name?: unknown; code?: unknown; message?: unknown };
+  return (
+    candidate.name === 'AbortError' ||
+    candidate.code === 'EMBEDDING_CANCELLED' ||
+    (typeof candidate.message === 'string' && candidate.message.includes('EMBEDDING_CANCELLED'))
+  );
+}
+
+async function invokeWithEmbeddingAbort<T>(
+  command: string,
+  payload: Record<string, unknown>,
+  callOptions?: RagEmbeddingCallOptions,
+): Promise<T> {
+  const signal = callOptions?.signal;
+  if (signal?.aborted) {
+    throw createEmbeddingAbortError();
+  }
+
+  const requestId =
+    callOptions?.requestId?.trim() || (signal ? nextEmbeddingRequestId(command) : undefined);
+
+  const invokePayload = requestId
+    ? {
+        ...payload,
+        requestId,
+        request:
+          payload.request && typeof payload.request === 'object'
+            ? { ...(payload.request as Record<string, unknown>), requestId }
+            : payload.request,
+      }
+    : payload;
+
+  if (!signal) {
+    return invoke<T>(command, invokePayload);
+  }
+
+  const sendCancelOnce = () => {
+    if (!requestId) return;
+    void cancelEmbeddingRequest(requestId).catch(() => undefined);
+  };
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      sendCancelOnce();
+      reject(createEmbeddingAbortError());
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    invoke<T>(command, invokePayload).then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (signal.aborted) {
+          sendCancelOnce();
+          reject(createEmbeddingAbortError());
+          return;
+        }
+        resolve(result);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (signal.aborted || isAbortLikeError(error)) {
+          reject(createEmbeddingAbortError());
+          return;
+        }
+        reject(error);
+      },
+    );
+  });
+}
+
+export async function cancelEmbeddingRequest(
+  requestId: string,
+): Promise<{ cancelled: boolean }> {
+  const normalized = requestId.trim();
+  if (!normalized) {
+    return { cancelled: false };
+  }
+  if (cancelledEmbeddingRequestIds.has(normalized)) {
+    return { cancelled: true };
+  }
+  if (cancelledEmbeddingRequestIds.size >= MAX_CANCELLED_REQUEST_ID_CACHE) {
+    const oldest = cancelledEmbeddingRequestIds.values().next().value;
+    if (oldest !== undefined) {
+      cancelledEmbeddingRequestIds.delete(oldest);
+    }
+  }
+  cancelledEmbeddingRequestIds.add(normalized);
+  try {
+    const result = await invoke<{ cancelled?: boolean }>('ai_cancel_embedding', {
+      requestId: normalized,
+    });
+    return { cancelled: Boolean(result?.cancelled) };
+  } catch {
+    return { cancelled: false };
+  }
+}
+
 interface RagRetrieveRequest {
   documentKey?: string;
   embeddingModelKey?: string;
@@ -55,6 +241,216 @@ function toErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function toEmbeddingError(error: unknown, fallback: string): Error {
+  const wrapped = new Error(toErrorMessage(error, fallback)) as Error & {
+    status?: number;
+    statusCode?: number;
+    code?: string;
+    retryAfterMs?: number;
+  };
+  if (error && typeof error === 'object') {
+    const source = error as {
+      status?: unknown;
+      statusCode?: unknown;
+      code?: unknown;
+      retryAfterMs?: unknown;
+    };
+    if (typeof source.status === 'number') wrapped.status = source.status;
+    if (typeof source.statusCode === 'number') wrapped.statusCode = source.statusCode;
+    if (typeof source.code === 'string') wrapped.code = source.code;
+    if (typeof source.retryAfterMs === 'number') wrapped.retryAfterMs = source.retryAfterMs;
+  }
+  return wrapped;
+}
+
+export interface EmbeddingPriorityHint {
+  priorityPageIndex?: number | null;
+  prioritySectionId?: string | null;
+}
+
+const EMBEDDING_PRIORITY_PAGE_WINDOW = 2;
+
+/**
+ * Prioritize pending chunks for Phase 2 vector embedding so the user's current
+ * reading chapter/section and nearby pages become semantically searchable first,
+ * while keeping remaining chunks in deterministic document order.
+ */
+export function prioritizeChunksForEmbedding<
+  T extends { chunkIndex?: number; pageIndex: number | null; sectionId?: string | null },
+>(chunks: readonly T[], hint?: EmbeddingPriorityHint | null): T[] {
+  if (!Array.isArray(chunks) || chunks.length <= 1 || !hint) {
+    return Array.isArray(chunks) ? [...chunks] : [];
+  }
+
+  const rawPage = hint.priorityPageIndex;
+  const hasPage =
+    typeof rawPage === 'number' && Number.isFinite(rawPage) && rawPage >= 0;
+  const targetPage = hasPage ? Math.floor(rawPage) : null;
+  const explicitSection =
+    typeof hint.prioritySectionId === 'string' && hint.prioritySectionId.trim()
+      ? hint.prioritySectionId.trim()
+      : null;
+
+  if (!explicitSection && targetPage === null) {
+    return [...chunks];
+  }
+
+  // If only a page index is supplied, also infer its enclosing sectionId when present.
+  let inferredSection: string | null = null;
+  if (!explicitSection && targetPage !== null) {
+    for (const chunk of chunks) {
+      if (
+        chunk.pageIndex === targetPage &&
+        typeof chunk.sectionId === 'string' &&
+        chunk.sectionId.trim()
+      ) {
+        inferredSection = chunk.sectionId.trim();
+        break;
+      }
+    }
+  }
+  const targetSection = explicitSection ?? inferredSection;
+
+  const indexed = chunks.map((chunk, order) => ({
+    chunk,
+    order,
+    inSection: Boolean(targetSection && chunk.sectionId?.trim() === targetSection),
+    pageDistance:
+      targetPage !== null &&
+      typeof chunk.pageIndex === 'number' &&
+      Number.isFinite(chunk.pageIndex)
+        ? Math.abs(chunk.pageIndex - targetPage)
+        : Number.POSITIVE_INFINITY,
+  }));
+
+  const hasSectionMatch = indexed.some((entry) => entry.inSection);
+  let minNonSectionDistance = Number.POSITIVE_INFINITY;
+  for (const entry of indexed) {
+    if (!entry.inSection && entry.pageDistance < minNonSectionDistance) {
+      minNonSectionDistance = entry.pageDistance;
+    }
+  }
+
+  const sectionGroup: typeof indexed = [];
+  const nearPageGroup: typeof indexed = [];
+  const remainderGroup: typeof indexed = [];
+
+  for (const entry of indexed) {
+    if (entry.inSection) {
+      sectionGroup.push(entry);
+    } else if (
+      targetPage !== null &&
+      Number.isFinite(entry.pageDistance) &&
+      (entry.pageDistance <= EMBEDDING_PRIORITY_PAGE_WINDOW ||
+        (!hasSectionMatch &&
+          minNonSectionDistance > EMBEDDING_PRIORITY_PAGE_WINDOW &&
+          entry.pageDistance === minNonSectionDistance))
+    ) {
+      nearPageGroup.push(entry);
+    } else {
+      remainderGroup.push(entry);
+    }
+  }
+
+  const compareNearTarget = (
+    left: (typeof indexed)[number],
+    right: (typeof indexed)[number],
+  ) => {
+    if (left.pageDistance !== right.pageDistance) {
+      return left.pageDistance - right.pageDistance;
+    }
+    return left.order - right.order;
+  };
+
+  if (targetPage !== null) {
+    sectionGroup.sort(compareNearTarget);
+    nearPageGroup.sort(compareNearTarget);
+  }
+
+  return [...sectionGroup, ...nearPageGroup, ...remainderGroup].map((entry) => entry.chunk);
+}
+
+const activeIndexingControllers = new Map<string, Set<AbortController>>();
+const activeReadingPriorityHints = new Map<string, EmbeddingPriorityHint>();
+
+function normalizeRegistryDocumentKey(documentKey: string): string {
+  return documentKey.trim().replace(/^native-library:/, '');
+}
+
+export function registerActiveRagIndexingController(
+  documentKey: string,
+  controller: AbortController,
+): () => void {
+  const key = normalizeRegistryDocumentKey(documentKey);
+  if (!key) {
+    return () => undefined;
+  }
+  let bucket = activeIndexingControllers.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    activeIndexingControllers.set(key, bucket);
+  }
+  bucket.add(controller);
+  return () => {
+    const existing = activeIndexingControllers.get(key);
+    if (!existing) return;
+    existing.delete(controller);
+    if (existing.size === 0) {
+      activeIndexingControllers.delete(key);
+    }
+  };
+}
+
+export function cancelActiveRagIndexing(documentKey?: string): boolean {
+  let cancelledAny = false;
+  if (documentKey && documentKey.trim()) {
+    const key = normalizeRegistryDocumentKey(documentKey);
+    const bucket = activeIndexingControllers.get(key);
+    if (bucket) {
+      for (const controller of [...bucket]) {
+        if (!controller.signal.aborted) {
+          controller.abort();
+          cancelledAny = true;
+        }
+      }
+    }
+    return cancelledAny;
+  }
+
+  for (const bucket of [...activeIndexingControllers.values()]) {
+    for (const controller of [...bucket]) {
+      if (!controller.signal.aborted) {
+        controller.abort();
+        cancelledAny = true;
+      }
+    }
+  }
+  return cancelledAny;
+}
+
+export function setActiveReadingPriorityHint(
+  documentKey: string,
+  hint: EmbeddingPriorityHint | null,
+): void {
+  const key = normalizeRegistryDocumentKey(documentKey);
+  if (!key) return;
+  if (!hint || (hint.priorityPageIndex == null && !hint.prioritySectionId?.trim())) {
+    activeReadingPriorityHints.delete(key);
+    return;
+  }
+  activeReadingPriorityHints.set(key, {
+    priorityPageIndex: hint.priorityPageIndex ?? null,
+    prioritySectionId: hint.prioritySectionId ?? null,
+  });
+}
+
+export function getActiveReadingPriorityHint(
+  documentKey: string,
+): EmbeddingPriorityHint | undefined {
+  const key = normalizeRegistryDocumentKey(documentKey);
+  return key ? activeReadingPriorityHints.get(key) : undefined;
+}
+
 function normalizeBaseUrl(baseUrl: string): string | undefined {
   const normalized = normalizeEmbeddingBaseUrl(baseUrl);
   return normalized || undefined;
@@ -67,38 +463,74 @@ export function buildRagEmbeddingModelKey(options: RagEmbeddingOptions): string 
 export async function embedRagText(
   text: string,
   options: RagEmbeddingOptions,
+  callOptions?: RagEmbeddingCallOptions,
 ): Promise<number[]> {
   try {
-    return await invoke<number[]>('rag_embed_text', {
-      request: {
-        text,
-        embedding: {
-          ...options,
-          baseUrl: normalizeBaseUrl(options.baseUrl) ?? options.baseUrl.trim(),
+    return await invokeWithEmbeddingAbort<number[]>(
+      'rag_embed_text',
+      {
+        request: {
+          text,
+          embedding: {
+            ...options,
+            baseUrl: normalizeBaseUrl(options.baseUrl) ?? options.baseUrl.trim(),
+          },
         },
       },
-    });
+      callOptions,
+    );
   } catch (error) {
-    throw new Error(toErrorMessage(error, '本地 RAG 文本向量生成失败'));
+    if (isAbortLikeError(error)) {
+      throw error;
+    }
+    throw toEmbeddingError(error, '本地 RAG 文本向量生成失败');
   }
 }
 
 export async function embedRagChunks(
   chunks: RagChunkInput[],
   options: RagEmbeddingOptions,
+  callOptions?: RagEmbeddingCallOptions,
 ): Promise<RagIndexedChunkInput[]> {
   try {
-    return await invoke<RagIndexedChunkInput[]>('rag_embed_chunks', {
-      request: {
-        chunks,
-        embedding: {
-          ...options,
-          baseUrl: normalizeBaseUrl(options.baseUrl) ?? options.baseUrl.trim(),
+    return await invokeWithEmbeddingAbort<RagIndexedChunkInput[]>(
+      'rag_embed_chunks',
+      {
+        request: {
+          chunks,
+          embedding: {
+            ...options,
+            baseUrl: normalizeBaseUrl(options.baseUrl) ?? options.baseUrl.trim(),
+          },
         },
       },
-    });
+      callOptions,
+    );
   } catch (error) {
-    throw new Error(toErrorMessage(error, '本地 RAG 分块向量生成失败'));
+    if (isAbortLikeError(error)) {
+      throw error;
+    }
+    throw toEmbeddingError(error, '本地 RAG 分块向量生成失败');
+  }
+}
+
+export async function ragIndexDocumentLexical(
+  request: RagIndexDocumentLexicalRequest,
+): Promise<RagIndexDocumentLexicalResult> {
+  try {
+    return await invoke<RagIndexDocumentLexicalResult>('rag_index_document_lexical', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '本地 RAG 词法索引写入失败'));
+  }
+}
+
+export async function ragAttachChunkVectors(
+  request: RagAttachChunkVectorsRequest,
+): Promise<RagAttachChunkVectorsResult> {
+  try {
+    return await invoke<RagAttachChunkVectorsResult>('rag_attach_chunk_vectors', { request });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '本地 RAG 分块向量挂载失败'));
   }
 }
 

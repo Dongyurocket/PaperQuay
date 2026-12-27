@@ -62,7 +62,87 @@ const activeQaControllers = new Map();
 const activeDistillControllers = new Map();
 const activeTranslationControllers = new Map();
 const activeReparseControllers = new Map();
+const activeEmbeddingControllers = new Map();
 const translationRateLimitState = new Map();
+
+/** @param {string} requestId @param {any} event */
+function embeddingControllerKey(requestId, event) {
+  const senderId = event?.sender?.id ?? 0;
+  return `${senderId}:${requestId}`;
+}
+
+/** @returns {Error & { code: string }} */
+function createEmbeddingCancelledError() {
+  /** @type {Error & { code: string }} */
+  const cancelled = /** @type {any} */ (new Error('EMBEDDING_CANCELLED: Embedding request was cancelled.'));
+  cancelled.name = 'AbortError';
+  cancelled.code = 'EMBEDDING_CANCELLED';
+  return cancelled;
+}
+
+/** @param {any} error */
+function isEmbeddingCancelError(error) {
+  return error?.code === 'EMBEDDING_CANCELLED'
+    || (error?.name === 'AbortError' && /EMBEDDING_CANCELLED/.test(String(error?.message ?? '')));
+}
+
+/**
+ * Attach an AbortController (keyed by `${senderId}:${requestId}` when `requestId`
+ * is provided) plus sender-destroy cancellation to an in-flight embedding call.
+ *
+ * @template T
+ * @param {{
+ *   requestId?: string;
+ *   embedding?: Record<string, any>;
+ *   event?: any;
+ *   run: (embeddingWithSignal: Record<string, any>) => Promise<T>;
+ * }} params
+ * @returns {Promise<T>}
+ */
+async function runCancellableEmbedding({ requestId, embedding, event, run }) {
+  const resolvedRequestId = cleanString(requestId);
+  const controller = new AbortController();
+  const controllerKey = resolvedRequestId ? embeddingControllerKey(resolvedRequestId, event) : '';
+  const sender = event?.sender;
+  const onSenderDestroyed = () => controller.abort();
+
+  if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+    controller.abort();
+  } else if (typeof sender?.once === 'function') {
+    sender.once('destroyed', onSenderDestroyed);
+  }
+
+  if (controllerKey) {
+    activeEmbeddingControllers.get(controllerKey)?.abort();
+    activeEmbeddingControllers.set(controllerKey, controller);
+  }
+
+  const baseEmbedding = embedding && typeof embedding === 'object' ? embedding : {};
+  const signal = baseEmbedding.signal && typeof AbortSignal.any === 'function'
+    ? AbortSignal.any([controller.signal, baseEmbedding.signal])
+    : controller.signal;
+
+  try {
+    if (signal.aborted) {
+      throw createEmbeddingCancelledError();
+    }
+    return await run({ ...baseEmbedding, signal });
+  } catch (error) {
+    if (controller.signal.aborted || isEmbeddingCancelError(error)) {
+      throw createEmbeddingCancelledError();
+    }
+    throw error;
+  } finally {
+    if (typeof sender?.removeListener === 'function') {
+      sender.removeListener('destroyed', onSenderDestroyed);
+    } else if (typeof sender?.off === 'function') {
+      sender.off('destroyed', onSenderDestroyed);
+    }
+    if (controllerKey && activeEmbeddingControllers.get(controllerKey) === controller) {
+      activeEmbeddingControllers.delete(controllerKey);
+    }
+  }
+}
 
 function createBlockReparseCancelledError() {
   /** @type {Error & { code?: string }} */
@@ -1662,13 +1742,61 @@ function buildQwenMtRequest(options, text) {
       return true;
     },
 
-    async rag_embed_text({ request }) {
-      const [embedding] = await embedTexts([request.text], request.embedding);
+    /** @param {Record<string, any>} [payload] @param {any} [event] */
+    async ai_embed_texts(payload, event) {
+      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
+      const texts = Array.isArray(req?.texts)
+        ? req.texts
+        : (typeof req?.texts === 'string' ? [req.texts] : []);
+      const embedding = req?.embedding ?? {};
+      const requestId = cleanString(payload?.requestId)
+        || cleanString(req?.requestId)
+        || cleanString(embedding?.requestId);
+      return runCancellableEmbedding({
+        requestId,
+        embedding,
+        event,
+        run: (embeddingWithSignal) => embedTexts(texts, embeddingWithSignal),
+      });
+    },
+
+    /** @param {{ requestId?: string }} [payload] @param {any} [event] */
+    async ai_cancel_embedding(payload, event) {
+      const normalizedId = cleanString(payload?.requestId);
+      if (!normalizedId) return { cancelled: false };
+      const key = embeddingControllerKey(normalizedId, event);
+      const controller = activeEmbeddingControllers.get(key);
+      if (!controller) return { cancelled: false };
+      controller.abort();
+      return { cancelled: true };
+    },
+
+    async rag_embed_text({ request, requestId }, event) {
+      const resolvedRequestId = cleanString(requestId)
+        || cleanString(request?.requestId)
+        || cleanString(request?.embedding?.requestId);
+      const [embedding] = await runCancellableEmbedding({
+        requestId: resolvedRequestId,
+        embedding: request?.embedding,
+        event,
+        run: (embeddingWithSignal) => embedTexts([request.text], embeddingWithSignal),
+      });
       return embedding ?? [];
     },
 
-    async rag_embed_chunks({ request }) {
-      const vectors = await embedTexts((request.chunks ?? []).map((chunk) => chunk.text), request.embedding);
+    async rag_embed_chunks({ request, requestId }, event) {
+      const resolvedRequestId = cleanString(requestId)
+        || cleanString(request?.requestId)
+        || cleanString(request?.embedding?.requestId);
+      const vectors = await runCancellableEmbedding({
+        requestId: resolvedRequestId,
+        embedding: request?.embedding,
+        event,
+        run: (embeddingWithSignal) => embedTexts(
+          (request.chunks ?? []).map((chunk) => chunk.text),
+          embeddingWithSignal,
+        ),
+      });
       return (request.chunks ?? []).map((chunk, index) => ({ ...chunk, embedding: vectors[index] ?? [] }));
     },
 
@@ -1691,6 +1819,14 @@ function buildQwenMtRequest(options, text) {
 
     async rag_index_document({ request }) {
       await Promise.resolve(ragStore.indexDocument(request));
+    },
+
+    async rag_index_document_lexical({ request }) {
+      return Promise.resolve(ragStore.indexDocumentLexical(request));
+    },
+
+    async rag_attach_chunk_vectors({ request }) {
+      return Promise.resolve(ragStore.attachChunkVectors(request));
     },
 
     async rag_report_document_index_failure({ request }) {

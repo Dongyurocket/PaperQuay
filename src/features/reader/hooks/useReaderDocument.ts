@@ -89,6 +89,8 @@ import {
 import { useDocumentTranslation } from '../useDocumentTranslation';
 import { useBlockReparseOverrides } from '../../blocks/useBlockReparseOverrides';
 import { applyMineruOutlineEdits } from '../../../services/parseEdits';
+import { setActiveReadingPriorityHint } from '../../../services/rag';
+import { buildReaderRagDocumentKey } from '../readerRag';
 import {
   buildReaderLocalPdfPathCandidates,
   restorePdfSourceHistory,
@@ -481,6 +483,22 @@ export function useReaderDocument(state: ReaderTabState) {
   const pdfScrollPosition = pdfScrollSourceKey
       ? effectiveScrollPositions[pdfScrollSourceKey] ?? null
       : null;
+  useEffect(() => {
+    const documentKey = buildReaderRagDocumentKey(currentDocument);
+    const currentActiveBlock = activeBlockId
+      ? flatBlocks.find((block) => block.blockId === activeBlockId) ?? null
+      : null;
+    const priorityPageIndex =
+      currentActiveBlock && typeof currentActiveBlock.pageIndex === 'number'
+        ? currentActiveBlock.pageIndex
+        : typeof pdfScrollPosition?.page === 'number' && pdfScrollPosition.page >= 1
+          ? Math.floor(pdfScrollPosition.page) - 1
+          : null;
+    setActiveReadingPriorityHint(documentKey, { priorityPageIndex });
+    return () => {
+      setActiveReadingPriorityHint(documentKey, null);
+    };
+  }, [activeBlockId, currentDocument, flatBlocks, pdfScrollPosition?.page]);
   const recordLibraryReadingPosition = useLibraryReadingTracking({
       document: currentDocument,
       expectedWorkspaceId: document.workspaceId,

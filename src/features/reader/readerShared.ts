@@ -337,6 +337,7 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   embeddingDimensions: null,
   embeddingRequestTimeoutSeconds: 180,
   embeddingBatchSize: 24,
+  ragEmbeddingConcurrency: 3,
   ragEmbeddingModelPresetId: 'default',
   modelRuntimeConfigs: {},
   summarySourceMode: 'mineru-markdown',
@@ -936,6 +937,14 @@ function clampEmbeddingBatchSize(value: number): number {
   return Math.min(128, Math.max(1, Math.trunc(value)));
 }
 
+function clampRagEmbeddingConcurrency(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_SETTINGS.ragEmbeddingConcurrency;
+  }
+
+  return Math.min(6, Math.max(1, Math.trunc(value)));
+}
+
 function normalizeRagSourceMode(value: unknown): RagSourceMode {
   return value === 'off' ||
     value === 'mineru-preferred' ||
@@ -1031,6 +1040,7 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
       merged.embeddingRequestTimeoutSeconds,
     ),
     embeddingBatchSize: clampEmbeddingBatchSize(merged.embeddingBatchSize),
+    ragEmbeddingConcurrency: clampRagEmbeddingConcurrency(merged.ragEmbeddingConcurrency),
     modelRuntimeConfigs: normalizeModelRuntimeConfigs(merged.modelRuntimeConfigs),
     reviewModelPresetId:
       merged.reviewModelPresetId?.trim() ||

@@ -37,8 +37,8 @@ let currentLocale: 'zh-CN' | 'en-US' = 'zh-CN';
 (globalThis as Record<string, unknown>).__pqRagPanelTestLocale = () => currentLocale;
 
 const LUCIDE_EXPORTS = [
-  'AlertTriangle', 'BookOpenText', 'Check', 'ChevronDown', 'Database',
-  'FilePlus2', 'FileText', 'Languages', 'Loader2', 'RefreshCw', 'Sparkles',
+  'AlertTriangle', 'BookOpenText', 'Check', 'CheckCircle2', 'ChevronDown', 'Database',
+  'FilePlus2', 'FileText', 'Languages', 'Loader2', 'RefreshCw', 'Sparkles', 'X',
 ].map((name) => `export const ${name} = () => null;`).join('\n');
 
 async function loadBundledModule(

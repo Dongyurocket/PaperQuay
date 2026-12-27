@@ -4,6 +4,36 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.9.0] - 2026-12-27
+
+本版本落地长文档 RAG 优化方案 Phase 1（索引提速、大文件解限与两阶段渐进就绪），让 300–500 页教材与学位论文在导入后秒级进入关键词可检索状态，后台按当前阅读章节优先并发补齐全精度 `float32` 向量，彻底突破 64 MiB PDF 提取上限，并补齐 MinerU 长文档分片断点续传与全端实时进度/取消闭环。
+
+### 两阶段渐进索引与 SQLite 引擎
+
+- **增量 Schema 与零破坏迁移**：`electron/backend/rag/schema.cjs` 幂等新增 `rag_indexes.lexical_ready_at` 与 `rag_chunks.content_hash`（含复合索引 `idx_rag_chunks_content_hash` 与暂存表对齐索引），不改动既有 `status` 枚举，并对旧库与 MCP 只读连接全面施加 `getTableColumns()` 兼容守卫。
+- **Phase 1 秒级词法就绪 + Phase 2 增量挂向量**：`electron/backend/rag/indexing.cjs` 拆出 `indexDocumentLexical` 与 `attachChunkVectors` 并打通 `ragStore` / `ragWorkerHost` / `ragMembership`（`rag_index_document_lexical`、`rag_attach_chunk_vectors`，受文献成员锁保护并失效图谱快照缓存）；Phase 1 落盘 `rag_chunks` + `rag_chunks_fts` 并置 `lexical_ready_at` 后，`electron/shared/ragSearch.cjs` 与 `electron/backend/rag/retrieval.cjs` 立即开放 FTS/精确/读页/上下文检索（同时严格维持 ADR-0003 `rag_enabled = 0` 拦截与未就绪失败态隐藏）；按 `content_hash` 自动复用同模型既有 `float32` 向量跳过重复嵌入。
+- **分批暂存重建提交**：`commitStagedRebuild` 改为键集分页分批提交（每批 200 块），显著降低长书 4096 维切换时的单事务 WAL 锁阻塞与内存尖峰。
+
+### Provider 感知并发嵌入、AIMD 限速与跨 IPC 真取消
+
+- **动态批打包与有限并发**：`src/shared/embeddingConfig.cjs`（零 `require()` + `.cjs.d.ts`）新增 Provider 画像（OpenAI 64 条/32K tok、SiliconFlow 32 条/16K tok、DashScope 10 条/8K tok、通用回退 24 条/16K tok，支持用户覆盖）、Token 感知动态分批 `packEmbeddingBatches`、默认并发 `3`（可配上限 `6`，同步接入 `appSettingsContract` 与 `ReaderSettings.ragEmbeddingConcurrency`）、AIMD 429 自适应降速退避（遇 429 自动减半降至 `1` 并连续成功渐进恢复）与滑动窗口并发执行器 `runConcurrentEmbeddingBatches`（异常安全无未捕获拒绝）。
+- **跨 IPC 即时中止**：`electron/backend/openAiTransport.cjs` 与 `electron/backend/aiCommands.cjs` 落地 `ai_embed_texts` / `ai_cancel_embedding` 及 `rag_embed_chunks` / `rag_embed_text` 的 `requestId` → `AbortController` 绑定，点击取消后立即中止主进程在途 HTTP 请求与重试等待定时器。
+
+### 大 PDF 主进程流式解析与 MinerU 分片续传
+
+- **突破 64 MiB base64 IPC 上限**：`electron/backend/pdfMetadataCommands.cjs` 复用随包打包的 `loadPdfJs()` 与 `fs.promises.open` + `PDFDataRangeTransport`（64 KiB 分片按需读），新增 `pdf_extract_text_pages`、`pdf_extract_outline` 与 `pdf_health_probe`（受 `pathPolicy` 与 `safeRealpathSync` 保护、支持至 512 MiB，全部注册进声明式 `ipcCommandManifest.cjs` 实现 0 未校验命令）；阅读器健康探测（`pdfHealthProbe.ts`）与单篇/文库 `pdf-text` 索引均优先走主进程流式提取。
+- **MinerU 分片级断点续传与离线程解析**：`electron/backend/mineruCommands.cjs` 与 `electron/backend/mineruMerge.cjs` 将拆片状态持久化至受控目录 `.split-checkpoints/` 的 `split_manifest.json`，单片失败保留已完成分片、重跑自动跳过已验证分片并在最终合并成功后清理（超 7 天孤儿自动回收）；超过 2 MiB 的合并结果改按落盘路径与轻量摘要交付，避免巨型 JSON 跨 IPC 拷贝；`libraryRagIndexing.ts` 与 `useReaderRagIndexActions.ts` 复用 `mineruParseWorker.ts` 离线程解析 MinerU JSON。
+
+### 前端状态机、章节优先回填与实时进度 UI
+
+- **当前阅读章优先与逐批进度**：`src/services/localRag.ts`、`src/features/reader/ragStagedRebuild.ts` 与 `src/features/reader/useReaderRagIndexActions.ts` 贯通两阶段状态机：Phase 1 落盘即推送 `RAG_INDEX_STATUS_UPDATED_EVENT` 并立即开放词法检索；Phase 2 通过 `prioritizeChunksForEmbedding` 优先嵌入当前阅读页/章节，逐批挂载向量并刷新实时进度，完整透传取消信号与并发设置。
+- **聊天区与文库进度/取消体验**：新增 `src/features/reader/chat/RagIndexProgressBanner.tsx` 并接入 `QaComposerBar` 与 `PaperRagPanel`，以 `--pq-*` 设计令牌与 `l()` 双语展示逐批进度条、Phase 1「关键词已就绪」徽章、后台索引文献标题及可立即中止后端嵌入的取消按钮。
+
+### 验证
+
+- 新增 5 套端到端与负向回归测试：`tests/r2TwoPhaseDb.test.ts`、`tests/r2EmbedEngine.test.ts`、`tests/r2PdfStream.test.ts`、`tests/r2MineruResume.test.ts`、`tests/r2ClientUi.test.ts`。
+- 独立只读 `r2-verifier` 复核全量 diff、ADR-0001..0006 与负向用例（429 降速、断网续传零重复嵌入、>64 MiB 流式解析、Phase 1 词法可搜且 `rag_enabled=0` 仍严格拦截）通过；全量 `npm run lint`（0 warning）、`npm run typecheck`（7 套 tsconfig 0 诊断）、`npm run build`、`npm test`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm run version:check`、UI 对比度/令牌/窄屏测试、`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`（30/30 视图 0 违规）与 `git diff --check` 全部通过。
+
 ## [0.8.2] - 2026-12-27
 
 本补丁版本落地长文档 RAG 优化方案 Phase 0（止血修复与零成本提质），在不改动外部配置与既有核心数据结构的前提下，消除长文档索引遇错清零、多篇检索单书挤占、纯 `pdf-text` 引用跳页失败及高频重复分块等关键缺陷。

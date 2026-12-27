@@ -19,7 +19,10 @@ const {
 } = require('./utils.cjs');
 const { DEFAULT_DOWNLOAD_MAX_BYTES, assertSafeRemoteUrl, downloadUrlToFile } = require('./httpIO.cjs');
 const { getPdfPageCount, planPdfSplits, splitPdfFiles } = require('./pdfSplitter.cjs');
-const { mergeMineruParseResults } = require('./mineruMerge.cjs');
+const {
+  INLINE_IPC_JSON_MAX_BYTES,
+  mergeMineruParseResults,
+} = require('./mineruMerge.cjs');
 const { hasUnsafePathSyntax, isUncPath, isWithinRoot } = require('./pathPolicy.cjs');
 
 let globalMineruKeyIndex = 0;
@@ -225,12 +228,260 @@ function resolveExtractDir(appPaths, requestedExtractDir, fallbackName, pathPoli
   return path.join(appPaths.mineruCacheDir, fallbackName);
 }
 
+const SPLIT_CHECKPOINT_ROOT_DIR_NAME = '.split-checkpoints';
+const SPLIT_MANIFEST_FILE_NAME = 'split_manifest.json';
+const DEFAULT_SPLIT_CHECKPOINT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 天
+
 function buildSplitWorkDir(mineruCacheDir, fileName) {
   return path.join(
     mineruCacheDir,
     '.split-tmp',
     `${safeFileName(path.basename(fileName, '.pdf'))}-${now()}-${crypto.randomUUID()}`,
   );
+}
+
+/**
+ * 基于源 PDF 规范路径、文件体积、修改时间、总页数与拆分/解析参数生成确定性指纹，
+ * 供 MinerU 云端分片断点续传目录定位使用。
+ *
+ * @param {{
+ *   pdfPath: string;
+ *   fileSizeBytes: number;
+ *   mtimeMs: number;
+ *   totalPageCount?: number;
+ *   splitPlans?: Array<{ partIndex: number; startPage: number; endPage: number }>;
+ *   parseOptions?: {
+ *     enableFormula?: boolean;
+ *     enableTable?: boolean;
+ *     language?: string;
+ *     modelVersion?: string;
+ *     isOcr?: boolean;
+ *   };
+ * }} input
+ * @returns {string}
+ */
+function computeSplitPdfFingerprint({
+  pdfPath,
+  fileSizeBytes,
+  mtimeMs,
+  totalPageCount = 0,
+  splitPlans = [],
+  parseOptions = {},
+}) {
+  const canonicalPdfPath = comparablePath(canonicalizeExistingAncestor(pdfPath));
+  const payload = JSON.stringify({
+    pdfPath: canonicalPdfPath,
+    fileSizeBytes: Math.max(0, Number(fileSizeBytes) || 0),
+    mtimeMs: Math.floor(Number(mtimeMs) || 0),
+    totalPageCount: Math.max(0, Math.floor(Number(totalPageCount) || 0)),
+    splitPlans: splitPlans.map((plan) => [plan.partIndex, plan.startPage, plan.endPage]),
+    parseOptions: {
+      enableFormula: parseOptions.enableFormula !== false,
+      enableTable: parseOptions.enableTable !== false,
+      language: cleanString(parseOptions.language) || 'ch',
+      modelVersion: cleanString(parseOptions.modelVersion) || 'vlm',
+      isOcr: parseOptions.isOcr === true,
+    },
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 24);
+}
+
+/**
+ * 构造受控 MinerU 分片断点续传工作目录（固定落在 mineruCacheDir/.split-checkpoints/ 内）。
+ *
+ * @param {string} mineruCacheDir
+ * @param {string} fileName
+ * @param {string} fingerprint
+ * @returns {string}
+ */
+function buildSplitCheckpointDir(mineruCacheDir, fileName, fingerprint) {
+  const checkpointRoot = path.join(mineruCacheDir, SPLIT_CHECKPOINT_ROOT_DIR_NAME);
+  const safeStem = safeFileName(path.basename(fileName, '.pdf')).slice(0, 48) || 'pdf';
+  const safeHash = cleanString(fingerprint).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'unknown';
+  const candidate = path.join(checkpointRoot, `${safeStem}-${safeHash}`);
+  const canonicalRoot = canonicalizeExistingAncestor(checkpointRoot);
+  const canonicalCandidate = canonicalizeExistingAncestor(candidate);
+  if (!isWithinRoot(canonicalCandidate, canonicalRoot)) {
+    throw new Error('Resolved MinerU split checkpoint directory escapes cache root');
+  }
+  return candidate;
+}
+
+/**
+ * 机会式清理超过保留期的废弃分片工作目录（默认 7 天）。
+ *
+ * @param {string} mineruCacheDir
+ * @param {{ maxAgeMs?: number; nowMs?: number; excludeDir?: string }} [options]
+ * @returns {Promise<{ prunedCount: number; prunedDirs: string[] }>}
+ */
+async function pruneExpiredSplitCheckpoints(mineruCacheDir, options = {}) {
+  const checkpointRoot = path.join(mineruCacheDir, SPLIT_CHECKPOINT_ROOT_DIR_NAME);
+  const maxAgeMs =
+    typeof options.maxAgeMs === 'number' && Number.isFinite(options.maxAgeMs) && options.maxAgeMs >= 0
+      ? options.maxAgeMs
+      : DEFAULT_SPLIT_CHECKPOINT_MAX_AGE_MS;
+  const currentNowMs =
+    typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
+  const excludeComparable = options.excludeDir
+    ? comparablePath(canonicalizeExistingAncestor(options.excludeDir))
+    : '';
+  const canonicalRoot = canonicalizeExistingAncestor(checkpointRoot);
+
+  /** @type {import('node:fs').Dirent[]} */
+  let entries;
+  try {
+    entries = await fsp.readdir(checkpointRoot, { withFileTypes: true });
+  } catch {
+    return { prunedCount: 0, prunedDirs: [] };
+  }
+
+  /** @type {string[]} */
+  const prunedDirs = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const entryPath = path.join(checkpointRoot, entry.name);
+    const canonicalEntry = canonicalizeExistingAncestor(entryPath);
+    if (!isWithinRoot(canonicalEntry, canonicalRoot)) continue;
+    if (excludeComparable && comparablePath(canonicalEntry) === excludeComparable) continue;
+
+    let lastActivityMs = 0;
+    const manifestPath = path.join(entryPath, SPLIT_MANIFEST_FILE_NAME);
+    try {
+      const raw = await fsp.readFile(manifestPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const parsedUpdated = parsed?.updatedAt ? Date.parse(String(parsed.updatedAt)) : Number.NaN;
+      if (Number.isFinite(parsedUpdated) && parsedUpdated > 0) {
+        lastActivityMs = parsedUpdated;
+      }
+    } catch {}
+
+    if (lastActivityMs <= 0) {
+      const stat = await fsp.stat(entryPath).catch(() => null);
+      if (stat) {
+        lastActivityMs = stat.mtimeMs;
+      }
+    }
+
+    if (lastActivityMs > 0 && currentNowMs - lastActivityMs > maxAgeMs) {
+      await fsp.rm(entryPath, { recursive: true, force: true }).catch(() => {});
+      prunedDirs.push(entryPath);
+    }
+  }
+
+  return { prunedCount: prunedDirs.length, prunedDirs };
+}
+
+/**
+ * 校验目标文件存在于指定根目录内且为非空常规文件。
+ * @param {unknown} filePath
+ * @param {string} rootDir
+ * @returns {Promise<boolean>}
+ */
+async function isNonEmptyRegularFileWithin(filePath, rootDir) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return false;
+  const canonicalRoot = canonicalizeExistingAncestor(rootDir);
+  const canonicalFile = canonicalizeExistingAncestor(filePath);
+  if (!isWithinRoot(canonicalFile, canonicalRoot)) return false;
+  const stat = await fsp.stat(filePath).catch(() => null);
+  return Boolean(stat?.isFile() && stat.size > 0);
+}
+
+/**
+ * 校验 split_manifest.json 中标记为 done 的分片产物在磁盘上依然完整可用。
+ * @param {Record<string, any>} partEntry
+ * @param {string} splitWorkDir
+ * @returns {Promise<boolean>}
+ */
+async function verifyCompletedSplitPartOnDisk(partEntry, splitWorkDir) {
+  if (!partEntry || partEntry.status !== 'done') return false;
+  if (typeof partEntry.outputDir !== 'string' || !partEntry.outputDir.trim()) return false;
+
+  const canonicalRoot = canonicalizeExistingAncestor(splitWorkDir);
+  const canonicalOutputDir = canonicalizeExistingAncestor(partEntry.outputDir);
+  if (!isWithinRoot(canonicalOutputDir, canonicalRoot)) return false;
+
+  const dirStat = await fsp.stat(partEntry.outputDir).catch(() => null);
+  if (!dirStat?.isDirectory()) return false;
+
+  const artifactPaths = [
+    partEntry.contentJsonPath,
+    partEntry.middleJsonPath,
+    partEntry.markdownPath,
+  ].filter((candidate) => typeof candidate === 'string' && candidate.trim().length > 0);
+
+  if (artifactPaths.length === 0) {
+    return false;
+  }
+
+  for (const artifactPath of artifactPaths) {
+    const valid = await isNonEmptyRegularFileWithin(artifactPath, splitWorkDir);
+    if (!valid) return false;
+  }
+
+  return true;
+}
+
+/**
+ * 读取并校验已有 split_manifest.json；若指纹或分片边界不匹配则返回 null。
+ * @param {string} manifestPath
+ * @param {string} expectedFingerprint
+ * @param {Array<{ partIndex: number; startPage: number; endPage: number; pageCount: number; pageOffset: number }>} splitPlans
+ * @returns {Promise<Record<string, any> | null>}
+ */
+async function loadSplitManifest(manifestPath, expectedFingerprint, splitPlans) {
+  try {
+    const raw = await fsp.readFile(manifestPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed
+      || typeof parsed !== 'object'
+      || parsed.version !== 1
+      || parsed.fingerprint !== expectedFingerprint
+      || !Array.isArray(parsed.parts)
+      || parsed.parts.length !== splitPlans.length
+    ) {
+      return null;
+    }
+
+    for (let i = 0; i < splitPlans.length; i += 1) {
+      const plan = splitPlans[i];
+      const entry = parsed.parts[i];
+      if (
+        !entry
+        || typeof entry !== 'object'
+        || entry.partIndex !== plan.partIndex
+        || entry.pageStart !== plan.startPage
+        || entry.pageEnd !== plan.endPage
+      ) {
+        return null;
+      }
+    }
+
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 原子写入 split_manifest.json，防止并发或中断导致半写入损坏。
+ * @param {string} manifestPath
+ * @param {Record<string, any>} manifest
+ */
+async function writeSplitManifestAtomic(manifestPath, manifest) {
+  await fsp.mkdir(path.dirname(manifestPath), { recursive: true });
+  const serialized = JSON.stringify(manifest, null, 2);
+  const tempPath = `${manifestPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await fsp.writeFile(tempPath, serialized, 'utf8');
+    await fsp.rename(tempPath, manifestPath);
+  } catch {
+    await fsp.rm(tempPath, { force: true }).catch(() => {});
+    await fsp.writeFile(manifestPath, serialized, 'utf8');
+  }
 }
 
 const DEFAULT_MINERU_REQUEST_TIMEOUT_MS = 30_000;
@@ -1265,9 +1516,11 @@ function createMineruCommands(context) {
       }
 
       let fileSizeBytes = 0;
+      let fileMtimeMs = 0;
       try {
         const stat = await fsp.stat(pdfPath);
         fileSizeBytes = stat.size;
+        fileMtimeMs = stat.mtimeMs;
       } catch {}
 
       const isOfficialCloud = isOfficialMineruCloudEndpoint(apiBaseUrl);
@@ -1322,47 +1575,198 @@ function createMineruCommands(context) {
         });
       }
 
-      // 2. 官方云端超限（>200 页或 >200 MB）：按安全页数切片拆分（UUID 防同毫秒碰撞）
-      const splitWorkDir = buildSplitWorkDir(appPaths.mineruCacheDir, fileName);
+      // 2. 官方云端超限（>200 页或 >200 MB）：持久化分片断点目录与 split_manifest.json，
+      //    单分片失败保留已完成分片，重跑时校验落盘产物并仅续传未完成/失败分片；
+      //    最终合并成功后再清理分片目录，同时机会式清理超期（默认 7 天）废弃目录。
+      const splitFingerprint = computeSplitPdfFingerprint({
+        pdfPath,
+        fileSizeBytes,
+        mtimeMs: fileMtimeMs,
+        totalPageCount,
+        splitPlans,
+        parseOptions: {
+          enableFormula: options.enableFormula,
+          enableTable: options.enableTable,
+          language: options.language,
+          modelVersion: options.modelVersion,
+          isOcr: options.isOcr,
+        },
+      });
+      const splitWorkDir = buildSplitCheckpointDir(
+        appPaths.mineruCacheDir,
+        fileName,
+        splitFingerprint,
+      );
+      const manifestPath = path.join(splitWorkDir, SPLIT_MANIFEST_FILE_NAME);
 
+      await pruneExpiredSplitCheckpoints(appPaths.mineruCacheDir, {
+        maxAgeMs: options.splitCheckpointMaxAgeMs,
+        excludeDir: splitWorkDir,
+      }).catch(() => {});
+
+      const existingManifest = await loadSplitManifest(manifestPath, splitFingerprint, splitPlans);
       let splitPdfResults = [];
-      try {
-        splitPdfResults = await splitPdfFiles(pdfPath, splitPlans, splitWorkDir);
-      } catch (splitErr) {
-        await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
-        console.warn(`[MinerU] Failed to split PDF for ${fileName}, falling back to direct parse:`, splitErr);
-        const singleExtractDir = resolveExtractDir(
-          appPaths,
-          options.extractDir,
-          fallbackExtractName,
-          pathPolicy,
-          appSettings,
-        );
-        return await runSingleMineruParse({
-          pdfPath,
-          fileName,
-          dataId,
-          tokens,
-          apiBaseUrl,
-          options,
-          extractDir: singleExtractDir,
-          fetchImpl,
-          downloadUrlToFileImpl,
-          dnsLookup,
-        });
+      let allSplitPdfsPresent = false;
+      if (existingManifest) {
+        allSplitPdfsPresent = true;
+        for (const entry of existingManifest.parts) {
+          const validPdf = await isNonEmptyRegularFileWithin(entry.pdfPath, splitWorkDir);
+          if (!validPdf) {
+            allSplitPdfsPresent = false;
+            break;
+          }
+        }
+        if (allSplitPdfsPresent) {
+          splitPdfResults = splitPlans.map((plan, idx) => ({
+            ...plan,
+            path: existingManifest.parts[idx].pdfPath,
+          }));
+        }
       }
 
-      // 3. 受控并发执行分卷解析（多 Key 时并发度 min(tokens.length, 2)，单卷仍保留全 Key 故障切换），
-      // 共享 AbortController 确保任一分卷失败即刻中止其余分卷轮询与上传；finally 完整清理 splitWorkDir。
+      if (!allSplitPdfsPresent) {
+        try {
+          splitPdfResults = await splitPdfFiles(pdfPath, splitPlans, splitWorkDir);
+        } catch (splitErr) {
+          if (!existingManifest) {
+            await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
+          }
+          console.warn(`[MinerU] Failed to split PDF for ${fileName}, falling back to direct parse:`, splitErr);
+          const singleExtractDir = resolveExtractDir(
+            appPaths,
+            options.extractDir,
+            fallbackExtractName,
+            pathPolicy,
+            appSettings,
+          );
+          return await runSingleMineruParse({
+            pdfPath,
+            fileName,
+            dataId,
+            tokens,
+            apiBaseUrl,
+            options,
+            extractDir: singleExtractDir,
+            fetchImpl,
+            downloadUrlToFileImpl,
+            dnsLookup,
+          });
+        }
+      }
+
+      const initTimestamp = new Date().toISOString();
+      const canonicalSourcePdfPath = canonicalizeExistingAncestor(pdfPath);
+      const manifest = {
+        version: 1,
+        fingerprint: splitFingerprint,
+        sourcePdfPath: canonicalSourcePdfPath,
+        fileName,
+        fileSizeBytes,
+        mtimeMs: Math.floor(fileMtimeMs),
+        totalPageCount,
+        createdAt: existingManifest?.createdAt || initTimestamp,
+        updatedAt: initTimestamp,
+        parts: splitPdfResults.map((part, idx) => {
+          const prev = existingManifest?.parts?.[idx];
+          const defaultOutputDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
+          return {
+            partIndex: part.partIndex,
+            pageStart: part.startPage,
+            pageEnd: part.endPage,
+            pageOffset: part.pageOffset,
+            pageCount: part.pageCount,
+            pdfPath: part.path,
+            status: prev?.status === 'done' || prev?.status === 'failed' ? prev.status : 'pending',
+            outputDir: prev?.outputDir || defaultOutputDir,
+            contentJsonPath: prev?.contentJsonPath ?? null,
+            middleJsonPath: prev?.middleJsonPath ?? null,
+            markdownPath: prev?.markdownPath ?? null,
+            batchId: prev?.batchId ?? null,
+            fullZipUrl: prev?.fullZipUrl ?? null,
+            usedToken: prev?.usedToken ?? null,
+            mineruBackend: prev?.mineruBackend,
+            mineruOcrEnable: prev?.mineruOcrEnable,
+            mineruVersion: prev?.mineruVersion,
+            ...(prev?.error ? { error: prev.error } : {}),
+            updatedAt: prev?.updatedAt || initTimestamp,
+          };
+        }),
+      };
+
+      const partResults = new Array(splitPdfResults.length);
+      let resumedPartCount = 0;
+
+      // 校验历史已完成分片的落盘文件是否仍完好；完好则直接跳过，缺失则退回 pending 重跑。
+      for (let i = 0; i < manifest.parts.length; i += 1) {
+        const entry = manifest.parts[i];
+        if (entry.status === 'done') {
+          const validOnDisk = await verifyCompletedSplitPartOnDisk(entry, splitWorkDir);
+          if (validOnDisk) {
+            resumedPartCount += 1;
+            partResults[entry.partIndex] = {
+              partIndex: entry.partIndex,
+              startPage: entry.pageStart,
+              endPage: entry.pageEnd,
+              pageOffset: entry.pageOffset,
+              pageCount: entry.pageCount,
+              extracted: {
+                batchId: entry.batchId || `resumed_part_${entry.partIndex + 1}`,
+                fullZipUrl: entry.fullZipUrl || '',
+                usedToken: entry.usedToken || '',
+                mineruBackend: entry.mineruBackend,
+                mineruOcrEnable: entry.mineruOcrEnable,
+                mineruVersion: entry.mineruVersion,
+                assetRootDir: entry.outputDir,
+                contentJsonPath: entry.contentJsonPath,
+                middleJsonPath: entry.middleJsonPath,
+                markdownPath: entry.markdownPath,
+                contentJsonText: null,
+                middleJsonText: null,
+                markdownText: null,
+              },
+            };
+          } else {
+            entry.status = 'pending';
+            entry.contentJsonPath = null;
+            entry.middleJsonPath = null;
+            entry.markdownPath = null;
+            delete entry.error;
+            entry.updatedAt = new Date().toISOString();
+          }
+        }
+      }
+
+      manifest.updatedAt = new Date().toISOString();
+      await writeSplitManifestAtomic(manifestPath, manifest);
+
+      let manifestWriteChain = Promise.resolve();
+      const persistManifestUpdate = (mutator) => {
+        manifestWriteChain = manifestWriteChain
+          .then(async () => {
+            mutator();
+            manifest.updatedAt = new Date().toISOString();
+            await writeSplitManifestAtomic(manifestPath, manifest);
+          })
+          .catch((writeErr) => {
+            console.warn(`[MinerU] Failed to persist split_manifest.json for ${fileName}:`, writeErr);
+          });
+        return manifestWriteChain;
+      };
+
+      const pendingPartIndices = manifest.parts
+        .map((entry, idx) => (entry.status === 'done' ? -1 : idx))
+        .filter((idx) => idx >= 0);
+
+      // 3. 受控并发执行未完成分卷解析（多 Key 时并发度 min(tokens.length, 2)，单卷仍保留全 Key 故障切换），
+      // 共享 AbortController 确保任一分卷失败即刻中止其余分卷轮询与上传；
+      // 失败时不删除 splitWorkDir（保留已完成分片与 split_manifest.json），仅在最终合并成功后清理。
       const configuredConcurrency =
         typeof options.maxSplitConcurrency === 'number' && options.maxSplitConcurrency > 0
           ? Math.floor(options.maxSplitConcurrency)
           : 2;
-      const splitConcurrency = Math.max(
-        1,
-        Math.min(tokens.length, configuredConcurrency, splitPdfResults.length),
-      );
-      const partResults = new Array(splitPdfResults.length);
+      const splitConcurrency = pendingPartIndices.length > 0
+        ? Math.max(1, Math.min(tokens.length, configuredConcurrency, pendingPartIndices.length))
+        : 0;
       const splitAbortController = new AbortController();
       const externalSignal = options.signal;
       const onExternalAbort = () => {
@@ -1375,19 +1779,23 @@ function createMineruCommands(context) {
           externalSignal.addEventListener('abort', onExternalAbort, { once: true });
         }
       }
+      let mergeSucceeded = false;
       try {
         let nextCursor = 0;
         let firstError = null;
         const worker = async () => {
           while (!firstError && !splitAbortController.signal.aborted) {
-            const idx = nextCursor;
+            const cursorIdx = nextCursor;
             nextCursor += 1;
-            if (idx >= splitPdfResults.length) {
+            if (cursorIdx >= pendingPartIndices.length) {
               break;
             }
-            const part = splitPdfResults[idx];
+            const partArrayIndex = pendingPartIndices[cursorIdx];
+            const part = splitPdfResults[partArrayIndex];
+            const partExtractDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
             try {
-              const partExtractDir = path.join(splitWorkDir, `extracted_part_${part.partIndex + 1}`);
+              // 清理该未完成分片历史残留目录（绝不动已完成分片目录）
+              await fsp.rm(partExtractDir, { recursive: true, force: true }).catch(() => {});
               const partParsed = await runSingleMineruParse({
                 pdfPath: part.path,
                 fileName: path.basename(part.path),
@@ -1410,24 +1818,55 @@ function createMineruCommands(context) {
                 pageCount: part.pageCount,
                 extracted: partParsed,
               };
+
+              await persistManifestUpdate(() => {
+                const entry = manifest.parts[partArrayIndex];
+                entry.status = 'done';
+                entry.outputDir = partExtractDir;
+                entry.contentJsonPath = partParsed.contentJsonPath ?? null;
+                entry.middleJsonPath = partParsed.middleJsonPath ?? null;
+                entry.markdownPath = partParsed.markdownPath ?? null;
+                entry.batchId = partParsed.batchId ?? null;
+                entry.fullZipUrl = partParsed.fullZipUrl ?? null;
+                entry.usedToken = partParsed.usedToken ?? null;
+                entry.mineruBackend = partParsed.mineruBackend;
+                entry.mineruOcrEnable = partParsed.mineruOcrEnable;
+                entry.mineruVersion = partParsed.mineruVersion;
+                delete entry.error;
+                entry.updatedAt = new Date().toISOString();
+              });
             } catch (err) {
+              const isSiblingAbort = Boolean(firstError) && splitAbortController.signal.aborted;
               if (!firstError) {
                 firstError = err;
                 splitAbortController.abort(err);
+              }
+              if (!isSiblingAbort) {
+                const errMessage = err instanceof Error ? err.message : String(err);
+                await persistManifestUpdate(() => {
+                  const entry = manifest.parts[partArrayIndex];
+                  entry.status = 'failed';
+                  entry.error = errMessage;
+                  entry.updatedAt = new Date().toISOString();
+                });
               }
               break;
             }
           }
         };
 
-        await Promise.all(Array.from({ length: splitConcurrency }, () => worker()));
+        if (splitConcurrency > 0) {
+          await Promise.all(Array.from({ length: splitConcurrency }, () => worker()));
+        }
+        await manifestWriteChain;
         if (firstError) {
           throw firstError;
         }
 
         const orderedPartResults = partResults.filter(Boolean);
 
-        // 4. 产物合并（统一 content_list.json、middle.json、full.md 与 images）
+        // 4. 产物合并（统一 content_list.json、middle.json、full.md 与 images），
+        //    按路径 + 轻量摘要交付，超过 IPC 阈值时省略巨型内联 JSON 字符串。
         const finalExtractDir = resolveExtractDir(
           appPaths,
           options.extractDir,
@@ -1436,7 +1875,10 @@ function createMineruCommands(context) {
           appSettings,
         );
 
-        const merged = await mergeMineruParseResults(orderedPartResults, finalExtractDir);
+        const merged = await mergeMineruParseResults(orderedPartResults, finalExtractDir, {
+          inlineMaxBytes: options.inlineIpcMaxBytes,
+        });
+        mergeSucceeded = true;
 
         const usedTokens = Array.from(
           new Set(orderedPartResults.map((p) => p.extracted.usedToken).filter(Boolean)),
@@ -1456,6 +1898,8 @@ function createMineruCommands(context) {
           usedToken: usedTokens,
           isSplitMerged: true,
           splitPartCount: orderedPartResults.length,
+          resumedPartCount,
+          checkpointResumed: resumedPartCount > 0,
           totalPageCount,
           mineruBackend: layoutMetadata?.mineruBackend,
           mineruOcrEnable: layoutMetadata?.mineruOcrEnable,
@@ -1464,15 +1908,23 @@ function createMineruCommands(context) {
         };
       } finally {
         externalSignal?.removeEventListener('abort', onExternalAbort);
-        await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
+        if (mergeSucceeded) {
+          await fsp.rm(splitWorkDir, { recursive: true, force: true }).catch(() => {});
+        }
       }
     },
   };
 }
 
 module.exports = {
+  DEFAULT_SPLIT_CHECKPOINT_MAX_AGE_MS,
+  INLINE_IPC_JSON_MAX_BYTES,
   MAX_CLOUD_FILE_SIZE_BYTES,
+  SPLIT_CHECKPOINT_ROOT_DIR_NAME,
+  SPLIT_MANIFEST_FILE_NAME,
+  buildSplitCheckpointDir,
   buildSplitWorkDir,
+  computeSplitPdfFingerprint,
   createMineruCommands,
   downloadMineruZipToTempFile,
   isAllowedMineruEndpoint,
@@ -1480,6 +1932,7 @@ module.exports = {
   isOfficialMineruCloudEndpoint,
   isPrivateIpv4,
   planMineruCloudSplits,
+  pruneExpiredSplitCheckpoints,
   resolveExtractDir,
   validateMineruTransferUrl,
 };

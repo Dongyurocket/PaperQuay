@@ -1,14 +1,24 @@
 import {
   buildRagEmbeddingModelKey,
+  cancelEmbeddingRequest,
   embedRagChunks,
+  getActiveReadingPriorityHint,
+  prioritizeChunksForEmbedding,
   ragCommitStagedRebuild,
   ragDiscardStagedRebuild,
   ragFailStagedRebuild,
   ragPrepareStagedRebuild,
   ragStageEmbeddedChunks,
   ragStageReusedChunks,
+  registerActiveRagIndexingController,
   type RagEmbeddingOptions,
 } from '../../services/rag';
+import {
+  createEmbeddingAimdController,
+  packEmbeddingBatches,
+  resolveEmbeddingProviderProfile,
+  runConcurrentEmbeddingBatches,
+} from '../../shared/embeddingConfig.cjs';
 import type { RagChunkInput, RagDocumentSourceType } from '../../types/reader';
 import { emitRagIndexStatusUpdated } from '../../services/ragIndexStatus';
 
@@ -29,6 +39,10 @@ export interface StagedRebuildInput {
   chunks: RagChunkInput[];
   embedding: RagEmbeddingOptions;
   batchSize: number;
+  concurrency?: number;
+  maxTokensPerBatch?: number;
+  priorityPageIndex?: number | null;
+  prioritySectionId?: string | null;
   signal?: AbortSignal;
   /** 失败时把错误写入索引元数据（后台懒重建使用）。 */
   recordFailure?: boolean;
@@ -47,6 +61,12 @@ function isRagIndexExcludedMessage(message: string): boolean {
 const REUSE_BATCH_SIZE = 200;
 
 const inFlightRebuilds = new Map<string, Promise<StagedRebuildResult>>();
+let stagedEmbedRequestCounter = 0;
+
+function nextStagedEmbedRequestId(documentKey: string, batchIndex: number, attempt: number): string {
+  stagedEmbedRequestCounter += 1;
+  return `staged-embed:${documentKey}:${batchIndex}:${attempt}:${Date.now()}:${stagedEmbedRequestCounter}`;
+}
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -59,9 +79,39 @@ function throwIfAborted(signal?: AbortSignal): void {
 async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuildResult> {
   const embeddingModelKey = buildRagEmbeddingModelKey(input.embedding);
   const totalChunkCount = input.chunks.length;
+  const internalController = new AbortController();
+  const effectiveSignal = internalController.signal;
+  const externalSignal = input.signal;
+  const forwardExternalAbort = () => {
+    if (!internalController.signal.aborted) {
+      internalController.abort();
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      internalController.abort();
+    } else {
+      externalSignal.addEventListener('abort', forwardExternalAbort, { once: true });
+    }
+  }
+  const unregisterController = registerActiveRagIndexingController(
+    input.documentKey,
+    internalController,
+  );
+
+  const activeRequestIds = new Set<string>();
+  const cancelledRequestIds = new Set<string>();
+  const cancelAllActiveRequests = () => {
+    for (const requestId of activeRequestIds) {
+      if (cancelledRequestIds.has(requestId)) continue;
+      cancelledRequestIds.add(requestId);
+      void cancelEmbeddingRequest(requestId).catch(() => undefined);
+    }
+  };
+  effectiveSignal.addEventListener('abort', cancelAllActiveRequests, { once: true });
 
   try {
-    throwIfAborted(input.signal);
+    throwIfAborted(effectiveSignal);
 
     const prepared = await ragPrepareStagedRebuild({
       documentKey: input.documentKey,
@@ -74,12 +124,13 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
     });
     const staged = new Set(prepared.stagedChunkIds);
     let remaining = input.chunks.filter((chunk) => !staged.has(chunk.chunkId));
+    let reusedCount = staged.size;
 
     // 文本完全一致的分块直接复用旧向量，省掉 embedding 调用。
     const stillNeeded: RagChunkInput[] = [];
 
     for (let index = 0; index < remaining.length; index += REUSE_BATCH_SIZE) {
-      throwIfAborted(input.signal);
+      throwIfAborted(effectiveSignal);
       const batch = remaining.slice(index, index + REUSE_BATCH_SIZE);
       const reused = await ragStageReusedChunks({
         documentKey: input.documentKey,
@@ -88,6 +139,7 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
         chunks: batch,
       });
       const reusedSet = new Set(reused.stagedChunkIds);
+      reusedCount += reusedSet.size;
 
       for (const chunk of batch) {
         if (!reusedSet.has(chunk.chunkId)) {
@@ -96,47 +148,92 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
       }
     }
 
-    remaining = stillNeeded;
+    const activeHint = getActiveReadingPriorityHint(input.documentKey);
+    const priorityHint = {
+      priorityPageIndex:
+        input.priorityPageIndex !== undefined
+          ? input.priorityPageIndex
+          : activeHint?.priorityPageIndex,
+      prioritySectionId:
+        input.prioritySectionId !== undefined
+          ? input.prioritySectionId
+          : activeHint?.prioritySectionId,
+    };
+    remaining = prioritizeChunksForEmbedding(stillNeeded, priorityHint);
 
-    const batchSize = Math.max(1, input.batchSize || 24);
+    let stagedCount = Math.min(totalChunkCount, reusedCount);
 
-    for (let index = 0; index < remaining.length; index += batchSize) {
-      throwIfAborted(input.signal);
-      const batch = remaining.slice(index, index + batchSize);
-      const embedPromise = embedRagChunks(batch, input.embedding);
-      const embedded = input.signal
-        ? await new Promise<Awaited<typeof embedPromise>>((resolve, reject) => {
-            if (input.signal?.aborted) {
-              embedPromise.catch(() => {});
-              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-              return;
-            }
-            const onAbort = () => {
-              embedPromise.catch(() => {});
-              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
-            };
-            input.signal?.addEventListener('abort', onAbort, { once: true });
-            embedPromise.then(
-              (result) => {
-                input.signal?.removeEventListener('abort', onAbort);
-                resolve(result);
-              },
-              (err) => {
-                input.signal?.removeEventListener('abort', onAbort);
-                reject(err);
-              },
-            );
-          })
-        : await embedPromise;
-      throwIfAborted(input.signal);
-      await ragStageEmbeddedChunks({
+    if (remaining.length > 0) {
+      const providerProfile = resolveEmbeddingProviderProfile({
+        baseUrl: input.embedding.baseUrl,
+        model: input.embedding.model,
+        batchSizeOverride: input.batchSize,
+        concurrencyOverride: input.concurrency,
+        maxTokensPerBatchOverride: input.maxTokensPerBatch,
+      });
+      const batches = packEmbeddingBatches(remaining, {
+        maxItems: providerProfile.batchSize,
+        maxTokensPerBatch: providerProfile.maxTokensPerBatch,
+        getText: (chunk) => chunk.text,
+      });
+      const aimdController = createEmbeddingAimdController({
+        initialConcurrency: providerProfile.concurrency,
+        maxConcurrency: providerProfile.maxConcurrency,
+      });
+
+      emitRagIndexStatusUpdated({
         documentKey: input.documentKey,
+        status: 'pending',
+        title: input.title,
         sourceType: input.sourceType,
-        chunks: embedded,
+        phase: 'embedding',
+        indexedChunkCount: stagedCount,
+        totalChunkCount,
+        reusedChunkCount: reusedCount,
+      });
+
+      await runConcurrentEmbeddingBatches({
+        batches,
+        aimdController,
+        signal: effectiveSignal,
+        runBatch: async (batch, batchIndex, { signal, attempt }) => {
+          throwIfAborted(signal);
+          const requestId = nextStagedEmbedRequestId(input.documentKey, batchIndex, attempt);
+          activeRequestIds.add(requestId);
+          let embedded;
+          try {
+            embedded = await embedRagChunks(batch, input.embedding, {
+              requestId,
+              signal,
+            });
+          } finally {
+            activeRequestIds.delete(requestId);
+          }
+          throwIfAborted(effectiveSignal);
+          await ragStageEmbeddedChunks({
+            documentKey: input.documentKey,
+            sourceType: input.sourceType,
+            chunks: embedded,
+          });
+          return embedded.length;
+        },
+        onBatchComplete: (embeddedCount) => {
+          stagedCount = Math.min(totalChunkCount, stagedCount + embeddedCount);
+          emitRagIndexStatusUpdated({
+            documentKey: input.documentKey,
+            status: 'pending',
+            title: input.title,
+            sourceType: input.sourceType,
+            phase: 'embedding',
+            indexedChunkCount: stagedCount,
+            totalChunkCount,
+            reusedChunkCount: reusedCount,
+          });
+        },
       });
     }
 
-    throwIfAborted(input.signal);
+    throwIfAborted(effectiveSignal);
     await ragCommitStagedRebuild({
       documentKey: input.documentKey,
       sourceType: input.sourceType,
@@ -153,10 +250,19 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
       status: 'ready',
       title: input.title,
       sourceType: input.sourceType,
+      phase: 'ready',
+      indexedChunkCount: totalChunkCount,
+      totalChunkCount,
+      reusedChunkCount: reusedCount,
     });
     return { outcome: 'ready' };
   } catch (error) {
-    if (input.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
+    if (
+      effectiveSignal.aborted ||
+      externalSignal?.aborted ||
+      (error instanceof Error && error.name === 'AbortError')
+    ) {
+      cancelAllActiveRequests();
       throw error;
     }
 
@@ -198,6 +304,10 @@ async function runStagedRebuild(input: StagedRebuildInput): Promise<StagedRebuil
     }
 
     return { outcome: 'failed', errorMessage: message };
+  } finally {
+    unregisterController();
+    effectiveSignal.removeEventListener('abort', cancelAllActiveRequests);
+    externalSignal?.removeEventListener('abort', forwardExternalAbort);
   }
 }
 

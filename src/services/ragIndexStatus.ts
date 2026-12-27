@@ -42,6 +42,8 @@ export type { RagAggregateOptions, RagAggregateStatus };
 /** 索引状态发生变化（批量/单篇/自动索引完成，或一次索引开始）后派发的事件，供各工作区刷新角标。 */
 export const RAG_INDEX_STATUS_UPDATED_EVENT = 'paperquay:rag-index-status-updated';
 
+export type RagIndexProgressPhase = 'lexical-ready' | 'embedding' | 'ready' | 'failed';
+
 export interface RagIndexStatusUpdatedDetail {
   documentKey: string;
   /** 缺省表示只刷新角标，不进入全局任务条。成员变更走这条。 */
@@ -50,6 +52,16 @@ export interface RagIndexStatusUpdatedDetail {
   error?: string;
   /** 同一文献的 mineru-markdown / pdf-text 分开计数，避免提前报完成。 */
   sourceType?: string;
+  /** 两阶段渐进索引阶段标记。 */
+  phase?: RagIndexProgressPhase;
+  /** 阶段 1 词法索引就绪时间戳（毫秒）。 */
+  lexicalReadyAt?: number | null;
+  /** 当前已完成向量化的分块数（逐批更新）。 */
+  indexedChunkCount?: number;
+  /** 当前来源总分块数。 */
+  totalChunkCount?: number;
+  /** 经 content_hash 复用跳过嵌入的分块数。 */
+  reusedChunkCount?: number;
 }
 
 export function emitRagIndexStatusUpdated(detail: RagIndexStatusUpdatedDetail): void {

@@ -1,4 +1,4 @@
-import { invoke } from '../platform/electron/core';
+import { invoke } from '../platform/electron/core.ts';
 import type { PdfSource } from '../types/reader';
 
 export interface AppDefaultPaths {
@@ -387,6 +387,107 @@ export async function downloadRemoteFileToPath(
     });
   } catch (error) {
     throw new Error(toErrorMessage(error, `下载远程文件失败: ${path}`));
+  }
+}
+
+export interface PdfTextPageEntry {
+  pageNumber: number;
+  text: string;
+  charCount: number;
+}
+
+export interface PdfExtractTextPagesOptions {
+  startPage?: number;
+  endPage?: number;
+  maxPages?: number;
+}
+
+export interface PdfExtractTextPagesResult {
+  pageCount: number;
+  startPage: number;
+  endPage: number;
+  hasMore: boolean;
+  pages: PdfTextPageEntry[];
+}
+
+export interface PdfOutlineNodeEntry {
+  title: string;
+  pageNumber: number | null;
+  items: PdfOutlineNodeEntry[];
+}
+
+export interface PdfExtractOutlineResult {
+  pageCount: number;
+  outline: PdfOutlineNodeEntry[];
+}
+
+export interface PdfHealthProbePageEntry {
+  pageNumber: number;
+  charCount: number;
+  textPreview?: string;
+}
+
+export interface PdfHealthProbeMainResult {
+  pageCount: number;
+  sampledPages: number;
+  totalSampledChars: number;
+  avgCharsPerPage: number;
+  emptySampledPages: number;
+  fileSizeBytes: number;
+  pages: PdfHealthProbePageEntry[];
+}
+
+export function isDesktopBridgeAvailable(): boolean {
+  return typeof window !== 'undefined' && typeof window.paperquay?.invoke === 'function';
+}
+
+export async function extractPdfTextPages(
+  path: string,
+  options?: PdfExtractTextPagesOptions,
+): Promise<PdfExtractTextPagesResult> {
+  if (!isDesktopBridgeAvailable()) {
+    throw new Error('PaperQuay Electron bridge is not available');
+  }
+
+  try {
+    const payload: Record<string, unknown> = { path };
+    if (options?.startPage !== undefined) payload.startPage = options.startPage;
+    if (options?.endPage !== undefined) payload.endPage = options.endPage;
+    if (options?.maxPages !== undefined) payload.maxPages = options.maxPages;
+
+    return await invoke<PdfExtractTextPagesResult>('pdf_extract_text_pages', payload);
+  } catch (error) {
+    throw new Error(toErrorMessage(error, `主进程提取 PDF 文本失败: ${path}`));
+  }
+}
+
+export async function extractPdfOutline(path: string): Promise<PdfExtractOutlineResult> {
+  if (!isDesktopBridgeAvailable()) {
+    throw new Error('PaperQuay Electron bridge is not available');
+  }
+
+  try {
+    return await invoke<PdfExtractOutlineResult>('pdf_extract_outline', { path });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, `主进程提取 PDF 目录失败: ${path}`));
+  }
+}
+
+export async function probePdfHealthMain(
+  path: string,
+  samplePages?: number,
+): Promise<PdfHealthProbeMainResult> {
+  if (!isDesktopBridgeAvailable()) {
+    throw new Error('PaperQuay Electron bridge is not available');
+  }
+
+  try {
+    const payload: Record<string, unknown> = { path };
+    if (samplePages !== undefined) payload.samplePages = samplePages;
+
+    return await invoke<PdfHealthProbeMainResult>('pdf_health_probe', payload);
+  } catch (error) {
+    throw new Error(toErrorMessage(error, `主进程 PDF 文本健康探测失败: ${path}`));
   }
 }
 

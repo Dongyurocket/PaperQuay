@@ -1,4 +1,5 @@
 import type { PdfSource } from '../../types/reader';
+import type { PdfHealthProbeMainResult } from '../../services/desktop.ts';
 import { buildPdfJsDataDocumentInit } from '../../utils/pdfJsCompatibility.ts';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 
@@ -77,14 +78,62 @@ export function evaluatePdfTextHealth(pageTexts: string[]): PdfTextHealthReport 
   };
 }
 
+export function evaluateMainHealthProbe(
+  probe: PdfHealthProbeMainResult,
+): PdfTextHealthReport {
+  const pages = Array.isArray(probe?.pages) ? probe.pages : [];
+  const pageTexts = pages.map((page) => (typeof page?.textPreview === 'string' ? page.textPreview : ''));
+  const report = evaluatePdfTextHealth(pageTexts);
+  const avgCharsPerPage = pages.length > 0 && Number.isFinite(probe.avgCharsPerPage)
+    ? Math.max(report.avgCharsPerPage, probe.avgCharsPerPage)
+    : report.avgCharsPerPage;
+  const reasons = avgCharsPerPage >= 40
+    ? report.reasons.filter((reason) => reason !== 'low-text-density')
+    : report.reasons;
+
+  return {
+    ...report,
+    sampledPages: Number.isFinite(probe.sampledPages) ? probe.sampledPages : report.sampledPages,
+    avgCharsPerPage,
+    recommendedOcr: reasons.length > 0,
+    reasons,
+  };
+}
+
 export async function probePdfForMineruParse(
   pdfPathOrSource: string | PdfSource | Uint8Array | null | undefined,
 ): Promise<PdfTextHealthReport | null> {
+  if (!pdfPathOrSource) return null;
+
   let pdfDocument: PDFDocumentProxy | null = null;
   try {
+    const localPath = typeof pdfPathOrSource === 'string'
+      ? pdfPathOrSource
+      : !(pdfPathOrSource instanceof Uint8Array) && pdfPathOrSource?.kind === 'local-path'
+        ? pdfPathOrSource.path
+        : '';
+
+    // 桌面端本地 PDF 直接走主进程流式采样（最高 512 MiB），绕开 64 MiB base64 IPC 上限。
+    if (localPath) {
+      const { isDesktopBridgeAvailable, probePdfHealthMain } = await import('../../services/desktop.ts');
+      if (isDesktopBridgeAvailable()) {
+        try {
+          const mainProbe = await probePdfHealthMain(localPath, 5);
+          return evaluateMainHealthProbe(mainProbe);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error ?? '');
+          if (!/Unsupported Electron command/i.test(message)) {
+            return null;
+          }
+          // 仅当旧测试桩未注册 pdf_health_probe 时回退到二进制路径。
+        }
+      }
+    }
+
     const source = typeof pdfPathOrSource === 'string'
       ? { kind: 'local-path' as const, path: pdfPathOrSource }
       : pdfPathOrSource;
+
     let bytes: Uint8Array | null;
     if (pdfPathOrSource instanceof Uint8Array) {
       bytes = new Uint8Array(pdfPathOrSource);

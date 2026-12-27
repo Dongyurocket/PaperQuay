@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
 const { stripChunkMetadataHeader } = require('../../../src/shared/ragQueryUtils.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
@@ -12,7 +13,9 @@ const {
   dequantizeInt8ToFloat32,
   ensureVectorTable,
   getFileSizeSafe,
+  getTableColumns,
   getVectorTableSchemaInfo,
+  hasVectorTable,
   inspectVectorTableSparsity,
   knownVectorDimensions,
   normalizeVectorDimension,
@@ -28,6 +31,22 @@ const DEFAULT_RAG_SOURCE_MODE = 'mineru-preferred';
 const MAX_AGENT_LOG_STRING_LENGTH = 4096;
 const DEFAULT_ORPHAN_STAGING_MAX_AGE_MS = 24 * 3600_000;
 const DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS = 7 * 24 * 3600_000;
+const STAGED_COMMIT_BATCH_SIZE = 200;
+
+function computeChunkContentHash(embeddingText, embeddingModelKey) {
+  const text = typeof embeddingText === 'string' ? embeddingText : String(embeddingText ?? '');
+  const modelKey = cleanString(embeddingModelKey);
+  return crypto.createHash('sha256').update(`${text}\0${modelKey}`, 'utf8').digest('hex');
+}
+
+function resolveChunkContentHash(chunk, embeddingModelKey) {
+  const explicit = cleanString(chunk?.contentHash);
+  if (explicit) return explicit;
+  const embeddingText = typeof chunk?.embeddingText === 'string'
+    ? chunk.embeddingText
+    : (typeof chunk?.text === 'string' ? chunk.text : String(chunk?.text ?? ''));
+  return computeChunkContentHash(embeddingText, embeddingModelKey);
+}
 
 function normalizeRagSourceMode(value) {
   const mode = cleanString(value);
@@ -180,7 +199,7 @@ function normalizeOptionalOffset(value) {
   return offset;
 }
 
-function normalizeChunk(chunk, dimension, defaults = {}) {
+function normalizeLexicalChunk(chunk, embeddingModelKey, defaults = {}) {
   const chunkId = cleanString(chunk?.chunkId) || `chunk-${normalizeNonNegativeInteger(chunk?.chunkIndex)}`;
   const chunkIndex = normalizeNonNegativeInteger(chunk?.chunkIndex);
   const pageIndex = chunk?.pageIndex === null || chunk?.pageIndex === undefined
@@ -192,21 +211,28 @@ function normalizeChunk(chunk, dimension, defaults = {}) {
     ? chunk.sectionPath.filter((part) => typeof part === 'string' && part.trim()).map((part) => part.trim())
     : parseStoredSectionPath(chunk?.sectionPath);
 
-  validateEmbedding(chunk?.embedding, dimension);
-
   return {
     chunkId,
     chunkIndex,
     pageIndex,
     blockId,
     text,
-    embedding: chunk.embedding,
+    contentHash: resolveChunkContentHash(chunk, embeddingModelKey),
     generationId: cleanString(chunk?.generationId) || cleanString(defaults.generationId) || '',
     sectionId: cleanString(chunk?.sectionId) || null,
     sectionPath: sectionPath && sectionPath.length > 0 ? JSON.stringify(sectionPath) : null,
     startOffset: normalizeOptionalOffset(chunk?.startOffset),
     endOffset: normalizeOptionalOffset(chunk?.endOffset),
     textVersion: cleanString(chunk?.textVersion) || null,
+  };
+}
+
+function normalizeChunk(chunk, dimension, defaults = {}) {
+  validateEmbedding(chunk?.embedding, dimension);
+  const lexical = normalizeLexicalChunk(chunk, cleanString(defaults.embeddingModelKey), defaults);
+  return {
+    ...lexical,
+    embedding: chunk.embedding,
   };
 }
 
@@ -223,6 +249,9 @@ function rowToStatus(row) {
     chunkCount: Number(row.chunk_count) || 0,
     indexedChunkCount: Number(row.indexed_chunk_count) || 0,
     indexedAt: Number(row.indexed_at) || 0,
+    lexicalReadyAt: row.lexical_ready_at === null || row.lexical_ready_at === undefined
+      ? null
+      : Number(row.lexical_ready_at),
     status: row.status,
     lastError: row.last_error ?? null,
     failedAt: row.failed_at ?? null,
@@ -604,10 +633,32 @@ function getStatus(db, documentKey, sourceType) {
   );
 }
 
+function getStoredIndexTitle(db, documentKey, sourceType) {
+  const row = db
+    .prepare('SELECT title FROM rag_indexes WHERE document_key = ? AND source_type = ?')
+    .get(documentKey, sourceType);
+  return cleanString(row?.title);
+}
+
 function countChunks(db, documentKey, sourceType) {
   const row = db
     .prepare('SELECT COUNT(*) AS count FROM rag_chunks WHERE document_key = ? AND source_type = ?')
     .get(documentKey, sourceType);
+  return Number(row?.count) || 0;
+}
+
+function countVectorizedChunks(db, documentKey, sourceType, dimension) {
+  const dim = Number(dimension);
+  if (!Number.isSafeInteger(dim) || dim <= 0 || !hasVectorTable(db, dim)) {
+    return 0;
+  }
+  const table = vectorTableName(dim);
+  const row = db.prepare(`
+    SELECT COUNT(*) AS count
+    FROM rag_chunks c
+    JOIN ${table} v ON v.rowid = c.id
+    WHERE c.document_key = ? AND c.source_type = ?
+  `).get(documentKey, sourceType);
   return Number(row?.count) || 0;
 }
 
@@ -624,6 +675,7 @@ function upsertStatus(db, status) {
       chunk_count,
       indexed_chunk_count,
       indexed_at,
+      lexical_ready_at,
       status,
       last_error,
       failed_at,
@@ -633,7 +685,7 @@ function upsertStatus(db, status) {
       rebuild_error,
       rebuild_attempted_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (document_key, source_type) DO UPDATE SET
       title = excluded.title,
       source_signature = excluded.source_signature,
@@ -643,6 +695,7 @@ function upsertStatus(db, status) {
       chunk_count = excluded.chunk_count,
       indexed_chunk_count = excluded.indexed_chunk_count,
       indexed_at = excluded.indexed_at,
+      lexical_ready_at = excluded.lexical_ready_at,
       status = excluded.status,
       last_error = excluded.last_error,
       failed_at = excluded.failed_at,
@@ -662,6 +715,9 @@ function upsertStatus(db, status) {
     status.chunkCount,
     status.indexedChunkCount,
     status.indexedAt,
+    status.lexicalReadyAt === null || status.lexicalReadyAt === undefined
+      ? null
+      : Number(status.lexicalReadyAt),
     status.status,
     status.lastError,
     status.failedAt,
@@ -821,20 +877,24 @@ function indexDocument(db, request) {
   }
 
   return withTransaction(db, () => {
+    const now = Date.now();
     const existing = getStatus(db, documentKey, sourceType);
     // Preserve partially indexed chunks/FTS/vectors across retries after `failed`
-    // when sourceSignature, embeddingModelKey, and embeddingDimension still match.
+    // or Phase 1 lexical chunks when sourceSignature, embeddingModelKey, and dimension still match.
     const shouldReset =
       !existing ||
       existing.sourceSignature !== sourceSignature ||
       existing.embeddingModelKey !== embeddingModelKey ||
-      existing.embeddingDimension !== dimension;
+      (dimension === 0
+        ? existing.embeddingDimension !== 0
+        : (existing.embeddingDimension > 0 && existing.embeddingDimension !== dimension));
 
     if (shouldReset) {
       deleteDocumentSourceData(db, documentKey, sourceType);
     }
 
     if (dimension === 0) {
+      const nextStatus = totalChunkCount === 0 ? 'ready' : 'pending';
       upsertStatus(db, {
         documentKey,
         sourceType,
@@ -845,8 +905,9 @@ function indexDocument(db, request) {
         totalChunkCount,
         chunkCount: 0,
         indexedChunkCount: 0,
-        indexedAt: Date.now(),
-        status: totalChunkCount === 0 ? 'ready' : 'pending',
+        indexedAt: now,
+        lexicalReadyAt: nextStatus === 'ready' ? now : null,
+        status: nextStatus,
         lastError: null,
         failedAt: null,
         retryAfterMs: null,
@@ -864,7 +925,7 @@ function indexDocument(db, request) {
     const selectChunk = db.prepare(
       'SELECT id FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
     );
-    const insertChunk = db.prepare(`
+    const upsertChunk = db.prepare(`
       INSERT INTO rag_chunks (
         document_key,
         source_type,
@@ -878,18 +939,23 @@ function indexDocument(db, request) {
         section_path,
         start_offset,
         end_offset,
-        text_version
+        text_version,
+        content_hash
       )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (document_key, source_type, chunk_id) DO UPDATE SET
+        chunk_index = excluded.chunk_index,
+        page_index = excluded.page_index,
+        block_id = excluded.block_id,
+        text = excluded.text,
+        generation_id = excluded.generation_id,
+        section_id = excluded.section_id,
+        section_path = excluded.section_path,
+        start_offset = excluded.start_offset,
+        end_offset = excluded.end_offset,
+        text_version = excluded.text_version,
+        content_hash = excluded.content_hash
     `);
-    const updateChunk = db.prepare(`
-      UPDATE rag_chunks
-      SET chunk_index = ?, page_index = ?, block_id = ?, text = ?,
-          generation_id = ?, section_id = ?, section_path = ?,
-          start_offset = ?, end_offset = ?, text_version = ?
-      WHERE id = ?
-    `);
-    const lastInsertedId = db.prepare('SELECT last_insert_rowid() AS id');
     const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
     const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
     const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
@@ -906,44 +972,30 @@ function indexDocument(db, request) {
     for (const rawChunk of chunks) {
       const chunk = normalizeChunk(rawChunk, dimension, {
         generationId: request?.generationId,
+        embeddingModelKey,
       });
       const existingChunk = selectChunk.get(documentKey, sourceType, chunk.chunkId);
-      let chunkRowId;
-
       if (existingChunk) {
-        chunkRowId = Number(existingChunk.id);
-        deleteVectorRowsByIds(db, [chunkRowId]);
-        updateChunk.run(
-          chunk.chunkIndex,
-          chunk.pageIndex,
-          chunk.blockId,
-          chunk.text,
-          chunk.generationId,
-          chunk.sectionId,
-          chunk.sectionPath,
-          chunk.startOffset,
-          chunk.endOffset,
-          chunk.textVersion,
-          chunkRowId,
-        );
-      } else {
-        insertChunk.run(
-          documentKey,
-          sourceType,
-          chunk.chunkId,
-          chunk.chunkIndex,
-          chunk.pageIndex,
-          chunk.blockId,
-          chunk.text,
-          chunk.generationId,
-          chunk.sectionId,
-          chunk.sectionPath,
-          chunk.startOffset,
-          chunk.endOffset,
-          chunk.textVersion,
-        );
-        chunkRowId = Number(lastInsertedId.get().id);
+        deleteVectorRowsByIds(db, [Number(existingChunk.id)]);
       }
+
+      upsertChunk.run(
+        documentKey,
+        sourceType,
+        chunk.chunkId,
+        chunk.chunkIndex,
+        chunk.pageIndex,
+        chunk.blockId,
+        chunk.text,
+        chunk.generationId,
+        chunk.sectionId,
+        chunk.sectionPath,
+        chunk.startOffset,
+        chunk.endOffset,
+        chunk.textVersion,
+        chunk.contentHash,
+      );
+      const chunkRowId = Number(selectChunk.get(documentKey, sourceType, chunk.chunkId).id);
 
       if (insertFts) {
         deleteFts.run(chunkRowId);
@@ -959,8 +1011,15 @@ function indexDocument(db, request) {
       );
     }
 
-    const indexedChunkCount = countChunks(db, documentKey, sourceType);
-    const nextStatus = indexedChunkCount >= totalChunkCount ? 'ready' : 'pending';
+    const chunkCount = countChunks(db, documentKey, sourceType);
+    const indexedChunkCount = countVectorizedChunks(db, documentKey, sourceType, dimension);
+    const nextStatus = indexedChunkCount >= totalChunkCount && chunkCount >= totalChunkCount
+      ? 'ready'
+      : 'pending';
+    const lexicalReadyAt = shouldReset
+      ? (nextStatus === 'ready' ? now : null)
+      : (existing?.lexicalReadyAt ?? (nextStatus === 'ready' ? now : null));
+
     upsertStatus(db, {
       documentKey,
       sourceType,
@@ -969,9 +1028,10 @@ function indexDocument(db, request) {
       embeddingModelKey,
       embeddingDimension: dimension,
       totalChunkCount,
-      chunkCount: indexedChunkCount,
+      chunkCount,
       indexedChunkCount,
-      indexedAt: Date.now(),
+      indexedAt: now,
+      lexicalReadyAt,
       status: nextStatus,
       lastError: null,
       failedAt: null,
@@ -994,6 +1054,414 @@ function indexDocument(db, request) {
   });
 }
 
+/**
+ * Phase 1 two-phase progressive indexing:
+ * - Persists lexical chunks (with deterministic `content_hash`) and FTS5 rows immediately without
+ *   requiring remote embedding vectors.
+ * - Reuses existing vectors in `rag_vec_<dim>` whenever `content_hash` matches an already-embedded
+ *   chunk for the same `(documentKey, sourceType, embeddingModelKey, embeddingDimension)`.
+ * - Marks `rag_indexes.lexical_ready_at = now` so FTS / exact retrieval and `getChunkContext` work
+ *   immediately while keeping `status = 'pending'` until all vectors exist (or `'ready'` if 100% reused).
+ */
+function indexDocumentLexical(db, request) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const sourceType = normalizeSourceType(request?.sourceType);
+  const title = cleanString(request?.title);
+  const sourceSignature = normalizeRequiredString(request?.sourceSignature, 'sourceSignature');
+  const embeddingModelKey = normalizeRequiredString(request?.embeddingModelKey, 'embeddingModelKey');
+  const rawChunks = Array.isArray(request?.chunks) ? request.chunks : [];
+  const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount, rawChunks.length);
+  const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
+  const requestedDimension = request?.embeddingDimension !== undefined && request?.embeddingDimension !== null && Number(request.embeddingDimension) > 0
+    ? normalizeVectorDimension(request.embeddingDimension)
+    : 0;
+  const normalizedChunks = rawChunks.map((rawChunk) =>
+    normalizeLexicalChunk(rawChunk, embeddingModelKey, { generationId: request?.generationId }),
+  );
+
+  return withTransaction(db, () => {
+    const now = Date.now();
+    const existing = getStatus(db, documentKey, sourceType);
+    const existingDim = Number(existing?.embeddingDimension) || 0;
+    const canReuseFromExisting = Boolean(
+      existing &&
+      existing.embeddingModelKey === embeddingModelKey &&
+      existingDim > 0 &&
+      (requestedDimension === 0 || existingDim === requestedDimension) &&
+      hasVectorTable(db, existingDim),
+    );
+    const reuseDimension = canReuseFromExisting ? existingDim : 0;
+
+    /** @type {Map<string, Float32Array>} */
+    const reusableVectorByHash = new Map();
+    /** @type {Map<string, { rowId: number; hash: string }>} */
+    const existingVectorizedByChunkId = new Map();
+
+    if (canReuseFromExisting && reuseDimension > 0) {
+      const reuseTable = vectorTableName(reuseDimension);
+      const chunkColumns = getTableColumns(db, 'rag_chunks');
+      const selectHashExpr = chunkColumns.has('content_hash') ? 'c.content_hash' : 'NULL';
+      const existingVecRows = db.prepare(`
+        SELECT
+          c.id AS rowId,
+          c.chunk_id AS chunkId,
+          ${selectHashExpr} AS contentHash,
+          c.text AS text,
+          v.embedding AS embedding
+        FROM rag_chunks c
+        JOIN ${reuseTable} v ON v.rowid = c.id
+        WHERE c.document_key = ? AND c.source_type = ?
+      `).all(documentKey, sourceType);
+
+      for (const row of existingVecRows) {
+        const hash = cleanString(row.contentHash) || computeChunkContentHash(row.text, embeddingModelKey);
+        const decoded = decodeEmbeddingValue(row.embedding, reuseDimension);
+        if (!decoded) continue;
+        if (!reusableVectorByHash.has(hash)) {
+          reusableVectorByHash.set(hash, decoded);
+        }
+        existingVectorizedByChunkId.set(row.chunkId, {
+          rowId: Number(row.rowId),
+          hash,
+        });
+      }
+    }
+
+    const sameSnapshot = Boolean(
+      existing &&
+      existing.sourceSignature === sourceSignature &&
+      existing.embeddingModelKey === embeddingModelKey &&
+      (requestedDimension === 0 || existingDim === 0 || existingDim === requestedDimension),
+    );
+
+    if (!sameSnapshot) {
+      deleteDocumentSourceData(db, documentKey, sourceType);
+      existingVectorizedByChunkId.clear();
+    } else if (normalizedChunks.length >= totalChunkCount) {
+      const incomingIds = new Set(normalizedChunks.map((chunk) => chunk.chunkId));
+      const staleRowIds = db
+        .prepare('SELECT id, chunk_id FROM rag_chunks WHERE document_key = ? AND source_type = ?')
+        .all(documentKey, sourceType)
+        .filter((row) => !incomingIds.has(row.chunk_id))
+        .map((row) => Number(row.id))
+        .filter((id) => Number.isSafeInteger(id) && id > 0);
+      if (staleRowIds.length > 0) {
+        deleteVectorRowsByIds(db, staleRowIds);
+        const deleteChunk = db.prepare('DELETE FROM rag_chunks WHERE id = ?');
+        for (const rowId of staleRowIds) {
+          deleteChunk.run(BigInt(rowId));
+        }
+      }
+    }
+
+    const selectChunk = db.prepare(
+      'SELECT id FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
+    );
+    const upsertChunk = db.prepare(`
+      INSERT INTO rag_chunks (
+        document_key,
+        source_type,
+        chunk_id,
+        chunk_index,
+        page_index,
+        block_id,
+        text,
+        generation_id,
+        section_id,
+        section_path,
+        start_offset,
+        end_offset,
+        text_version,
+        content_hash
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (document_key, source_type, chunk_id) DO UPDATE SET
+        chunk_index = excluded.chunk_index,
+        page_index = excluded.page_index,
+        block_id = excluded.block_id,
+        text = excluded.text,
+        generation_id = excluded.generation_id,
+        section_id = excluded.section_id,
+        section_path = excluded.section_path,
+        start_offset = excluded.start_offset,
+        end_offset = excluded.end_offset,
+        text_version = excluded.text_version,
+        content_hash = excluded.content_hash
+    `);
+    const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
+    const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
+    const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
+
+    let reuseVectorQuantization = 'float32';
+    let insertReusedVector = null;
+    if (reuseDimension > 0 && reusableVectorByHash.size > 0) {
+      const vectorTable = ensureVectorTable(db, reuseDimension, { quantization: request?.quantization });
+      reuseVectorQuantization = getVectorTableSchemaInfo(db, reuseDimension).quantization;
+      insertReusedVector = reuseVectorQuantization === 'int8'
+        ? db.prepare(`
+            INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+            VALUES (?, ?, ?, vec_int8(?))
+          `)
+        : db.prepare(`
+            INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+            VALUES (?, ?, ?, ?)
+          `);
+    }
+
+    /** @type {string[]} */
+    const reusedChunkIds = [];
+    /** @type {string[]} */
+    const pendingChunkIds = [];
+
+    for (const chunk of normalizedChunks) {
+      upsertChunk.run(
+        documentKey,
+        sourceType,
+        chunk.chunkId,
+        chunk.chunkIndex,
+        chunk.pageIndex,
+        chunk.blockId,
+        chunk.text,
+        chunk.generationId,
+        chunk.sectionId,
+        chunk.sectionPath,
+        chunk.startOffset,
+        chunk.endOffset,
+        chunk.textVersion,
+        chunk.contentHash,
+      );
+      const chunkRowId = Number(selectChunk.get(documentKey, sourceType, chunk.chunkId).id);
+
+      if (insertFts) {
+        deleteFts.run(chunkRowId);
+        insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(chunk.text)));
+      }
+
+      const existingVecEntry = existingVectorizedByChunkId.get(chunk.chunkId);
+      if (existingVecEntry && existingVecEntry.rowId === chunkRowId && existingVecEntry.hash === chunk.contentHash) {
+        reusedChunkIds.push(chunk.chunkId);
+        continue;
+      }
+
+      const reusableVector = reuseDimension > 0 ? reusableVectorByHash.get(chunk.contentHash) : null;
+      if (reusableVector && insertReusedVector) {
+        deleteVectorRowsByIds(db, [chunkRowId]);
+        insertReusedVector.run(
+          BigInt(chunkRowId),
+          documentKey,
+          sourceType,
+          reuseVectorQuantization === 'int8' ? quantizeFloat32ToInt8(reusableVector) : reusableVector,
+        );
+        reusedChunkIds.push(chunk.chunkId);
+      } else {
+        if (existingVecEntry) {
+          deleteVectorRowsByIds(db, [chunkRowId]);
+        }
+        pendingChunkIds.push(chunk.chunkId);
+      }
+    }
+
+    const chunkCount = countChunks(db, documentKey, sourceType);
+    const vectorizedCount = reuseDimension > 0
+      ? countVectorizedChunks(db, documentKey, sourceType, reuseDimension)
+      : 0;
+    const activeDimension = vectorizedCount > 0 ? reuseDimension : 0;
+    const nextStatus = totalChunkCount === 0 || (vectorizedCount >= totalChunkCount && chunkCount >= totalChunkCount)
+      ? 'ready'
+      : 'pending';
+
+    upsertStatus(db, {
+      documentKey,
+      sourceType,
+      title: title || (sameSnapshot ? getStoredIndexTitle(db, documentKey, sourceType) : ''),
+      sourceSignature,
+      embeddingModelKey,
+      embeddingDimension: activeDimension,
+      totalChunkCount,
+      chunkCount,
+      indexedChunkCount: vectorizedCount,
+      indexedAt: now,
+      lexicalReadyAt: now,
+      status: nextStatus,
+      lastError: null,
+      failedAt: null,
+      retryAfterMs: null,
+      cooldownUntil: null,
+      extractorVersion: extractorVersion ?? (sameSnapshot ? existing?.extractorVersion ?? null : null),
+      rebuildError: null,
+      rebuildAttemptedAt: null,
+    });
+
+    if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
+      evictSupersededPdfTextOnMineruReady(db, documentKey, request);
+    }
+
+    if (nextStatus === 'ready' && request?.deferDocumentVectorRebuild !== true) {
+      rebuildDocumentVectors(db, documentKey);
+    }
+
+    return {
+      status: nextStatus,
+      lexicalReadyAt: now,
+      totalChunkCount,
+      indexedChunkCount: vectorizedCount,
+      reusedChunkIds,
+      pendingChunkIds,
+    };
+  });
+}
+
+/**
+ * Phase 2 two-phase progressive indexing:
+ * - Attaches a batch of `float32` vectors to existing lexical chunks in `rag_chunks` + `rag_vec_<dim>`.
+ * - Preserves `lexical_ready_at`, `content_hash`, chunk text, and FTS5 rows untouched.
+ * - Updates `indexed_chunk_count` and `embedding_dimension`, flipping `status = 'ready'` once all
+ *   chunks have vectors (with optional `deferDocumentVectorRebuild` for batch loops).
+ */
+function attachChunkVectors(db, request) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const sourceType = normalizeSourceType(request?.sourceType);
+  const requestedSignature = cleanString(request?.sourceSignature) || null;
+  const requestedModelKey = cleanString(request?.embeddingModelKey) || null;
+  const rawChunks = Array.isArray(request?.chunks)
+    ? request.chunks
+    : (Array.isArray(request?.vectors) ? request.vectors : []);
+
+  return withTransaction(db, () => {
+    const existing = getStatus(db, documentKey, sourceType);
+    if (!existing) {
+      throw new Error(`RAG lexical index not found for ${documentKey} (${sourceType})`);
+    }
+    if (requestedSignature && existing.sourceSignature !== requestedSignature) {
+      throw new Error('RAG attachChunkVectors sourceSignature mismatch');
+    }
+    if (requestedModelKey && existing.embeddingModelKey !== requestedModelKey) {
+      throw new Error('RAG attachChunkVectors embeddingModelKey mismatch');
+    }
+
+    if (rawChunks.length === 0) {
+      return {
+        ...existing,
+        attachedChunkIds: [],
+        missingChunkIds: [],
+      };
+    }
+
+    const dimension = validateEmbedding(rawChunks[0]?.embedding);
+    if (existing.embeddingDimension > 0 && existing.embeddingDimension !== dimension) {
+      throw new Error(
+        `RAG chunk embedding dimension mismatch: expected ${existing.embeddingDimension}, got ${dimension}`,
+      );
+    }
+    for (const chunk of rawChunks) {
+      validateEmbedding(chunk?.embedding, dimension);
+    }
+
+    const vectorTable = ensureVectorTable(db, dimension, { quantization: request?.quantization });
+    const vectorQuantization = getVectorTableSchemaInfo(db, dimension).quantization;
+    const chunkColumns = getTableColumns(db, 'rag_chunks');
+    const selectChunk = chunkColumns.has('content_hash')
+      ? db.prepare(
+          'SELECT id, content_hash AS contentHash FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
+        )
+      : db.prepare(
+          'SELECT id, NULL AS contentHash FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
+        );
+    const insertVector = vectorQuantization === 'int8'
+      ? db.prepare(`
+          INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+          VALUES (?, ?, ?, vec_int8(?))
+        `)
+      : db.prepare(`
+          INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
+          VALUES (?, ?, ?, ?)
+        `);
+
+    /** @type {string[]} */
+    const attachedChunkIds = [];
+    /** @type {string[]} */
+    const missingChunkIds = [];
+
+    for (const item of rawChunks) {
+      const chunkId = normalizeRequiredString(item?.chunkId, 'chunkId');
+      const existingChunk = selectChunk.get(documentKey, sourceType, chunkId);
+      if (!existingChunk) {
+        missingChunkIds.push(chunkId);
+        continue;
+      }
+
+      const expectedHash = cleanString(item?.contentHash);
+      if (expectedHash && cleanString(existingChunk.contentHash) && expectedHash !== cleanString(existingChunk.contentHash)) {
+        missingChunkIds.push(chunkId);
+        continue;
+      }
+
+      const chunkRowId = Number(existingChunk.id);
+      deleteVectorRowsByIds(db, [chunkRowId]);
+      const f32 = toFloat32Array(item.embedding);
+      insertVector.run(
+        BigInt(chunkRowId),
+        documentKey,
+        sourceType,
+        vectorQuantization === 'int8' ? quantizeFloat32ToInt8(f32) : f32,
+      );
+      attachedChunkIds.push(chunkId);
+    }
+
+    const now = Date.now();
+    const chunkCount = countChunks(db, documentKey, sourceType);
+    const totalChunkCount = normalizeNonNegativeInteger(
+      request?.totalChunkCount,
+      existing.totalChunkCount || chunkCount,
+    );
+    const indexedChunkCount = countVectorizedChunks(db, documentKey, sourceType, dimension);
+    const nextStatus = totalChunkCount === 0 || (indexedChunkCount >= totalChunkCount && chunkCount >= totalChunkCount)
+      ? 'ready'
+      : 'pending';
+    const lexicalReadyAt = existing.lexicalReadyAt ?? (nextStatus === 'ready' ? now : null);
+    const storedTitle = cleanString(request?.title) || getStoredIndexTitle(db, documentKey, sourceType);
+    const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion')
+      || existing.extractorVersion
+      || null;
+
+    upsertStatus(db, {
+      documentKey,
+      sourceType,
+      title: storedTitle,
+      sourceSignature: existing.sourceSignature,
+      embeddingModelKey: existing.embeddingModelKey,
+      embeddingDimension: dimension,
+      totalChunkCount,
+      chunkCount,
+      indexedChunkCount,
+      indexedAt: now,
+      lexicalReadyAt,
+      status: nextStatus,
+      lastError: null,
+      failedAt: null,
+      retryAfterMs: null,
+      cooldownUntil: null,
+      extractorVersion,
+      rebuildError: null,
+      rebuildAttemptedAt: null,
+    });
+
+    if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
+      evictSupersededPdfTextOnMineruReady(db, documentKey, request);
+    }
+
+    if (nextStatus === 'ready' && request?.deferDocumentVectorRebuild !== true) {
+      rebuildDocumentVectors(db, documentKey);
+    }
+
+    return {
+      ...getStatus(db, documentKey, sourceType),
+      attachedChunkIds,
+      missingChunkIds,
+    };
+  });
+}
+
 function reportFailure(db, request) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
@@ -1010,18 +1478,30 @@ function reportFailure(db, request) {
       existing.sourceSignature === sourceSignature &&
       existing.embeddingModelKey === embeddingModelKey,
     );
-    const canPreserveProgress = Boolean(
+    const canPreserveVectorProgress = Boolean(
       sameSourceConfig &&
       Number(existing.embeddingDimension) > 0 &&
       Number(existing.indexedChunkCount) > 0,
     );
-    const preservedChunkCount = canPreserveProgress ? countChunks(db, documentKey, sourceType) : 0;
-    const preservedDimension = canPreserveProgress && preservedChunkCount > 0
+    const canPreserveLexical = Boolean(
+      sameSourceConfig &&
+      existing.lexicalReadyAt !== null,
+    );
+    const preservedChunkCount = (canPreserveVectorProgress || canPreserveLexical)
+      ? countChunks(db, documentKey, sourceType)
+      : 0;
+    const preservedDimension = canPreserveVectorProgress && preservedChunkCount > 0
       ? Number(existing.embeddingDimension) || 0
       : 0;
-    const preservedIndexedAt = canPreserveProgress && preservedChunkCount > 0
+    const preservedIndexedChunkCount = preservedDimension > 0
+      ? countVectorizedChunks(db, documentKey, sourceType, preservedDimension)
+      : 0;
+    const preservedIndexedAt = (canPreserveVectorProgress || canPreserveLexical) && preservedChunkCount > 0
       ? Number(existing.indexedAt) || 0
       : 0;
+    const preservedLexicalReadyAt = canPreserveLexical && preservedChunkCount > 0
+      ? existing.lexicalReadyAt
+      : null;
     const totalChunkCount = normalizeNonNegativeInteger(
       request?.totalChunkCount,
       sameSourceConfig ? existing.totalChunkCount : preservedChunkCount,
@@ -1033,14 +1513,15 @@ function reportFailure(db, request) {
     upsertStatus(db, {
       documentKey,
       sourceType,
-      title,
+      title: title || (sameSourceConfig ? getStoredIndexTitle(db, documentKey, sourceType) : ''),
       sourceSignature,
       embeddingModelKey,
       embeddingDimension: preservedDimension,
       totalChunkCount,
       chunkCount: preservedChunkCount,
-      indexedChunkCount: preservedChunkCount,
+      indexedChunkCount: preservedIndexedChunkCount,
       indexedAt: preservedIndexedAt,
+      lexicalReadyAt: preservedLexicalReadyAt,
       status: 'failed',
       lastError: cleanString(request?.errorMessage) || 'RAG index failed',
       failedAt,
@@ -1063,9 +1544,31 @@ function getDocumentIndexStatus(db, request) {
 // 续跑索引时用于按 chunkId 差集计算真实缺口：位置计数（indexed_chunk_count）
 // 在历史上的中断/缺陷状态下可能与实际入库的 chunk 行错位，只按位置切片
 // 会反复重发已存在的 chunk，缺失的低位 chunk 永远补不上，状态停在 pending。
+// 两阶段模式下只返回已真正附着向量的 chunkId，避免 Phase 1 词法块被误判为已嵌入。
 function listIndexedChunkIds(db, request) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
   const sourceType = normalizeSourceType(request?.sourceType);
+  const status = getStatus(db, documentKey, sourceType);
+
+  if (status) {
+    if (status.embeddingDimension > 0 && hasVectorTable(db, status.embeddingDimension)) {
+      const table = vectorTableName(status.embeddingDimension);
+      return db
+        .prepare(`
+          SELECT c.chunk_id
+          FROM rag_chunks c
+          JOIN ${table} v ON v.rowid = c.id
+          WHERE c.document_key = ? AND c.source_type = ?
+        `)
+        .all(documentKey, sourceType)
+        .map((row) => row.chunk_id)
+        .filter((chunkId) => typeof chunkId === 'string' && chunkId.length > 0);
+    }
+    if (status.embeddingDimension === 0 && status.lexicalReadyAt !== null) {
+      return [];
+    }
+  }
+
   return db
     .prepare('SELECT chunk_id FROM rag_chunks WHERE document_key = ? AND source_type = ?')
     .all(documentKey, sourceType)
@@ -1118,19 +1621,29 @@ function finalizeDocumentIndex(db, request) {
       }
     }
 
-    const indexedChunkCount = countChunks(db, documentKey, sourceType);
-    const nextStatus = indexedChunkCount >= totalChunkCount ? 'ready' : 'pending';
+    const now = Date.now();
+    const chunkCount = countChunks(db, documentKey, sourceType);
+    const existingDim = Number(existing?.embeddingDimension) || 0;
+    const indexedChunkCount = existingDim > 0
+      ? countVectorizedChunks(db, documentKey, sourceType, existingDim)
+      : (totalChunkCount === 0 ? 0 : 0);
+    const nextStatus = totalChunkCount === 0 || (indexedChunkCount >= totalChunkCount && chunkCount >= totalChunkCount)
+      ? 'ready'
+      : 'pending';
+    const lexicalReadyAt = existing?.lexicalReadyAt ?? (nextStatus === 'ready' ? now : null);
+
     upsertStatus(db, {
       documentKey,
       sourceType,
-      title: title || existing?.title || '',
+      title: title || getStoredIndexTitle(db, documentKey, sourceType),
       sourceSignature,
       embeddingModelKey,
-      embeddingDimension: existing?.embeddingDimension ?? 0,
+      embeddingDimension: existingDim,
       totalChunkCount,
-      chunkCount: indexedChunkCount,
+      chunkCount,
       indexedChunkCount,
-      indexedAt: Date.now(),
+      indexedAt: now,
+      lexicalReadyAt,
       status: nextStatus,
       lastError: null,
       failedAt: null,
@@ -1295,6 +1808,12 @@ function stageReusedChunks(db, request) {
   const dimension = status.embeddingDimension;
   const vectorTable = vectorTableName(dimension);
   const oldIdByText = oldChunkIdByText(db, documentKey, sourceType);
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const selectOldIdByHash = chunkColumns.has('content_hash')
+    ? db.prepare(
+        'SELECT id FROM rag_chunks WHERE document_key = ? AND source_type = ? AND content_hash = ? LIMIT 1',
+      )
+    : null;
 
   const stagingGenerationId = getStagingMeta(db, documentKey, sourceType)?.source_signature ?? '';
   const stagedSet = new Set(
@@ -1307,15 +1826,15 @@ function stageReusedChunks(db, request) {
     'INSERT INTO rag_index_staging (' +
     'document_key, source_type, chunk_id, chunk_index, page_index, block_id, text, ' +
     'generation_id, section_id, section_path, start_offset, end_offset, text_version, ' +
-    'embedding, updated_at' +
-    ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+    'content_hash, embedding, updated_at' +
+    ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
     'ON CONFLICT (document_key, source_type, chunk_id) DO UPDATE SET ' +
     'chunk_index = excluded.chunk_index, page_index = excluded.page_index, ' +
     'block_id = excluded.block_id, text = excluded.text, ' +
     'generation_id = excluded.generation_id, section_id = excluded.section_id, ' +
     'section_path = excluded.section_path, start_offset = excluded.start_offset, ' +
     'end_offset = excluded.end_offset, text_version = excluded.text_version, ' +
-    'embedding = excluded.embedding, updated_at = excluded.updated_at',
+    'content_hash = excluded.content_hash, embedding = excluded.embedding, updated_at = excluded.updated_at',
   );
 
   const stagedChunkIds = [];
@@ -1333,7 +1852,11 @@ function stageReusedChunks(db, request) {
       }
 
       const text = typeof descriptor?.text === 'string' ? descriptor.text : '';
-      const oldId = oldIdByText.get(text);
+      const contentHash = resolveChunkContentHash(descriptor, embeddingModelKey);
+      const hashMatchRow = selectOldIdByHash
+        ? selectOldIdByHash.get(documentKey, sourceType, contentHash)
+        : null;
+      const oldId = hashMatchRow ? Number(hashMatchRow.id) : oldIdByText.get(text);
       const vectorRow = oldId ? selectVector.get(BigInt(oldId)) : null;
       const decoded = vectorRow ? decodeEmbeddingValue(vectorRow.embedding, dimension) : null;
 
@@ -1360,6 +1883,7 @@ function stageReusedChunks(db, request) {
         normalizeOptionalOffset(descriptor?.startOffset),
         normalizeOptionalOffset(descriptor?.endOffset),
         cleanString(descriptor?.textVersion) || null,
+        contentHash,
         Buffer.from(decoded.buffer, decoded.byteOffset, decoded.byteLength),
         now,
       );
@@ -1399,18 +1923,20 @@ function stageEmbeddedChunks(db, request) {
     'INSERT INTO rag_index_staging (' +
     'document_key, source_type, chunk_id, chunk_index, page_index, block_id, text, ' +
     'generation_id, section_id, section_path, start_offset, end_offset, text_version, ' +
-    'embedding, updated_at' +
-    ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+    'content_hash, embedding, updated_at' +
+    ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
     'ON CONFLICT (document_key, source_type, chunk_id) DO UPDATE SET ' +
     'chunk_index = excluded.chunk_index, page_index = excluded.page_index, ' +
     'block_id = excluded.block_id, text = excluded.text, ' +
     'generation_id = excluded.generation_id, section_id = excluded.section_id, ' +
     'section_path = excluded.section_path, start_offset = excluded.start_offset, ' +
     'end_offset = excluded.end_offset, text_version = excluded.text_version, ' +
-    'embedding = excluded.embedding, updated_at = excluded.updated_at',
+    'content_hash = excluded.content_hash, embedding = excluded.embedding, updated_at = excluded.updated_at',
   );
 
-  const stagingGenerationId = getStagingMeta(db, documentKey, sourceType)?.source_signature ?? '';
+  const stagingMeta = getStagingMeta(db, documentKey, sourceType);
+  const stagingGenerationId = stagingMeta?.source_signature ?? '';
+  const stagingModelKey = cleanString(request?.embeddingModelKey) || cleanString(stagingMeta?.embedding_model_key);
   const now = Date.now();
   const stagedChunkIds = [];
 
@@ -1422,6 +1948,9 @@ function stageEmbeddedChunks(db, request) {
       const sectionPath = Array.isArray(chunk?.sectionPath)
         ? chunk.sectionPath.filter((part) => typeof part === 'string' && part.trim())
         : null;
+      const contentHash = stagingModelKey
+        ? resolveChunkContentHash(chunk, stagingModelKey)
+        : (cleanString(chunk?.contentHash) || null);
 
       insertStaging.run(
         documentKey,
@@ -1439,6 +1968,7 @@ function stageEmbeddedChunks(db, request) {
         normalizeOptionalOffset(chunk?.startOffset),
         normalizeOptionalOffset(chunk?.endOffset),
         cleanString(chunk?.textVersion) || null,
+        contentHash,
         Buffer.from(toFloat32Array(chunk.embedding).buffer),
         now,
       );
@@ -1450,8 +1980,11 @@ function stageEmbeddedChunks(db, request) {
 }
 
 /**
- * 原子切换：删旧数据 → 写入暂存数据 → 更新状态 → 清空暂存。
- * 调用前必须保证暂存覆盖全部期望分块，否则整体失败、旧索引保持不变。
+ * 分批提交暂存重建：
+ * 1) 预检阶段仅读轻量元数据与 `LENGTH(embedding)`，零 BLOB 载入，任何校验失败均不触碰旧索引；
+ * 2) 切换阶段先将 `rag_indexes` 置为 `pending`（保持 `rag_index_staging` 完整可重试），
+ *    再按 `STAGED_COMMIT_BATCH_SIZE`（默认 200 块/批）短事务分批删旧插新，大幅降低长书 WAL 锁竞争；
+ * 3) 最终单事务原子校验计数、翻转 `status = 'ready'` + `lexical_ready_at`、清理暂存并重建文档平均向量。
  */
 function commitStagedRebuild(db, request) {
   const documentKey = normalizeDocumentKey(request?.documentKey);
@@ -1461,123 +1994,247 @@ function commitStagedRebuild(db, request) {
   const embeddingModelKey = normalizeRequiredString(request?.embeddingModelKey, 'embeddingModelKey');
   const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null;
   const totalChunkCount = normalizeNonNegativeInteger(request?.totalChunkCount);
+  const batchSize = Math.max(
+    1,
+    Math.min(1000, normalizeNonNegativeInteger(request?.batchSize, STAGED_COMMIT_BATCH_SIZE) || STAGED_COMMIT_BATCH_SIZE),
+  );
 
-  return withTransaction(db, () => {
-    const meta = getStagingMeta(db, documentKey, sourceType);
+  // Stage 1: pre-flight validation without loading embedding BLOBs.
+  const meta = getStagingMeta(db, documentKey, sourceType);
+  if (
+    !meta ||
+    meta.source_signature !== sourceSignature ||
+    meta.embedding_model_key !== embeddingModelKey ||
+    (meta.extractor_version ?? null) !== extractorVersion ||
+    Number(meta.total_chunk_count) !== totalChunkCount
+  ) {
+    throw new Error('RAG staged rebuild config does not match the prepared staging rows');
+  }
 
-    if (
-      !meta ||
-      meta.source_signature !== sourceSignature ||
-      meta.embedding_model_key !== embeddingModelKey ||
-      (meta.extractor_version ?? null) !== extractorVersion ||
-      Number(meta.total_chunk_count) !== totalChunkCount
-    ) {
-      throw new Error('RAG staged rebuild config does not match the prepared staging rows');
-    }
+  const metaRows = db
+    .prepare(
+      'SELECT chunk_id AS chunkId, LENGTH(embedding) AS embeddingBytes ' +
+      'FROM rag_index_staging ' +
+      'WHERE document_key = ? AND source_type = ? ' +
+      'ORDER BY chunk_index ASC, chunk_id ASC',
+    )
+    .all(documentKey, sourceType);
 
-    const rows = db
-      .prepare(
-        'SELECT * FROM rag_index_staging ' +
-        'WHERE document_key = ? AND source_type = ? ORDER BY chunk_index',
-      )
-      .all(documentKey, sourceType);
+  if (metaRows.length !== totalChunkCount) {
+    throw new Error(
+      'RAG staged rebuild count mismatch: staged ' + metaRows.length + ' of ' + totalChunkCount + ' chunks',
+    );
+  }
 
-    if (rows.length !== totalChunkCount) {
+  const expectedRaw = Array.isArray(request?.expectedChunkIds)
+    ? request.expectedChunkIds
+    : Array.isArray(request?.chunkIds)
+      ? request.chunkIds
+      : null;
+  if (expectedRaw !== null) {
+    const expectedSet = new Set(expectedRaw.map((id) => cleanString(id)).filter(Boolean));
+    const stagedSet = new Set(metaRows.map((row) => cleanString(row.chunkId)).filter(Boolean));
+    const missing = [...expectedSet].filter((id) => !stagedSet.has(id));
+    const unexpected = [...stagedSet].filter((id) => !expectedSet.has(id));
+    if (expectedSet.size !== totalChunkCount || missing.length > 0 || unexpected.length > 0) {
       throw new Error(
-        'RAG staged rebuild count mismatch: staged ' + rows.length + ' of ' + totalChunkCount + ' chunks',
+        'RAG staged rebuild chunk mismatch: missing=' + missing.length + ', unexpected=' + unexpected.length,
       );
     }
+  }
 
-    const expectedRaw = Array.isArray(request?.expectedChunkIds)
-      ? request.expectedChunkIds
-      : Array.isArray(request?.chunkIds)
-        ? request.chunkIds
-        : null;
-    if (expectedRaw !== null) {
-      const expectedSet = new Set(expectedRaw.map((id) => cleanString(id)).filter(Boolean));
-      const stagedSet = new Set(rows.map((row) => cleanString(row.chunk_id)).filter(Boolean));
-      const missing = [...expectedSet].filter((id) => !stagedSet.has(id));
-      const unexpected = [...stagedSet].filter((id) => !expectedSet.has(id));
-      if (expectedSet.size !== totalChunkCount || missing.length > 0 || unexpected.length > 0) {
-        throw new Error(
-          'RAG staged rebuild chunk mismatch: missing=' + missing.length + ', unexpected=' + unexpected.length,
-        );
+  const firstEmbeddingBytes = Number(
+    metaRows.find((row) => Number(row.embeddingBytes) > 0)?.embeddingBytes,
+  ) || 0;
+  let dimension = 0;
+  if (firstEmbeddingBytes > 0) {
+    if (firstEmbeddingBytes % 4 !== 0) {
+      throw new Error('RAG staged embedding byte length is not aligned to float32');
+    }
+    dimension = normalizeVectorDimension(firstEmbeddingBytes / 4);
+    for (const row of metaRows) {
+      if (Number(row.embeddingBytes) !== dimension * 4) {
+        throw new Error('RAG staged chunk ' + row.chunkId + ' is missing a valid embedding');
       }
     }
+  }
 
-    const firstEmbedding = rows.find((row) => row.embedding)?.embedding ?? null;
-    const dimension = firstEmbedding ? Math.floor(firstEmbedding.byteLength / 4) : 0;
-
-    if (dimension > 0) {
-      for (const row of rows) {
-        if (!row.embedding || row.embedding.byteLength !== dimension * 4) {
-          throw new Error('RAG staged chunk ' + row.chunk_id + ' is missing a valid embedding');
-        }
-      }
-    }
-
-    deleteDocumentSourceData(db, documentKey, sourceType);
-
-    if (dimension > 0) {
-      const vectorTable = ensureVectorTable(db, dimension, { quantization: request?.quantization });
-      const vectorQuantization = getVectorTableSchemaInfo(db, dimension).quantization;
-      const insertChunk = db.prepare(
-        'INSERT INTO rag_chunks (' +
-        'document_key, source_type, chunk_id, chunk_index, page_index, block_id, text, ' +
-        'generation_id, section_id, section_path, start_offset, end_offset, text_version' +
-        ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      );
-      const lastInsertedId = db.prepare('SELECT last_insert_rowid() AS id');
-      const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
-      const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
-      const insertVector = vectorQuantization === 'int8'
-        ? db.prepare(
-            'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, vec_int8(?))',
-          )
-        : db.prepare(
-            'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, ?)',
-          );
-
-      for (const row of rows) {
-        insertChunk.run(
-          documentKey,
-          sourceType,
-          row.chunk_id,
-          Number(row.chunk_index) || 0,
-          row.page_index === null ? null : Number(row.page_index),
-          row.block_id ?? null,
-          row.text ?? '',
-          row.generation_id ?? '',
-          row.section_id ?? null,
-          row.section_path ?? null,
-          row.start_offset === null ? null : Number(row.start_offset),
-          row.end_offset === null ? null : Number(row.end_offset),
-          row.text_version ?? null,
-        );
-        const chunkRowId = Number(lastInsertedId.get().id);
-        if (insertFts) insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(row.text)));
-        if (vectorQuantization === 'int8') {
-          const decoded = decodeEmbeddingValue(row.embedding, dimension);
-          insertVector.run(BigInt(chunkRowId), documentKey, sourceType, quantizeFloat32ToInt8(decoded));
-        } else {
-          insertVector.run(BigInt(chunkRowId), documentKey, sourceType, row.embedding);
-        }
-      }
-    }
-
-    const indexedChunkCount = countChunks(db, documentKey, sourceType);
-    const nextStatus = indexedChunkCount >= totalChunkCount ? 'ready' : 'pending';
+  // Stage 2: mark status pending in a tiny transaction so readers never observe partial state if interrupted.
+  const startNow = Date.now();
+  const preservedTitle = title || getStoredIndexTitle(db, documentKey, sourceType);
+  withTransaction(db, () => {
+    clearStaleTextIndexCache(db, documentKey, sourceType);
     upsertStatus(db, {
       documentKey,
       sourceType,
-      title,
+      title: preservedTitle,
       sourceSignature,
       embeddingModelKey,
       embeddingDimension: dimension,
       totalChunkCount,
-      chunkCount: indexedChunkCount,
+      chunkCount: 0,
+      indexedChunkCount: 0,
+      indexedAt: startNow,
+      lexicalReadyAt: null,
+      status: 'pending',
+      lastError: null,
+      failedAt: null,
+      retryAfterMs: null,
+      cooldownUntil: null,
+      extractorVersion,
+      rebuildError: null,
+      rebuildAttemptedAt: null,
+    });
+  });
+
+  // Stage 3: delete old chunks/vectors in bounded batches.
+  const selectOldBatch = db.prepare(
+    'SELECT id FROM rag_chunks WHERE document_key = ? AND source_type = ? LIMIT ?',
+  );
+  const deleteChunkById = db.prepare('DELETE FROM rag_chunks WHERE id = ?');
+  for (;;) {
+    const oldIds = selectOldBatch
+      .all(documentKey, sourceType, batchSize)
+      .map((row) => Number(row.id))
+      .filter((id) => Number.isSafeInteger(id) && id > 0);
+    if (oldIds.length === 0) break;
+    withTransaction(db, () => {
+      deleteVectorRowsByIds(db, oldIds);
+      for (const id of oldIds) {
+        deleteChunkById.run(BigInt(id));
+      }
+    });
+  }
+
+  // Stage 4: insert staged chunks, FTS, and vectors in bounded batches using keyset pagination.
+  if (dimension > 0 && totalChunkCount > 0) {
+    const vectorTable = ensureVectorTable(db, dimension, { quantization: request?.quantization });
+    const vectorQuantization = getVectorTableSchemaInfo(db, dimension).quantization;
+    const stagingColumns = getTableColumns(db, 'rag_index_staging');
+    const selectHashCol = stagingColumns.has('content_hash') ? 'content_hash' : 'NULL AS content_hash';
+    const selectFirstBatch = db.prepare(
+      'SELECT chunk_id, chunk_index, page_index, block_id, text, generation_id, ' +
+      'section_id, section_path, start_offset, end_offset, text_version, ' + selectHashCol + ', embedding ' +
+      'FROM rag_index_staging ' +
+      'WHERE document_key = ? AND source_type = ? ' +
+      'ORDER BY chunk_index ASC, chunk_id ASC ' +
+      'LIMIT ?',
+    );
+    const selectNextBatch = db.prepare(
+      'SELECT chunk_id, chunk_index, page_index, block_id, text, generation_id, ' +
+      'section_id, section_path, start_offset, end_offset, text_version, ' + selectHashCol + ', embedding ' +
+      'FROM rag_index_staging ' +
+      'WHERE document_key = ? AND source_type = ? ' +
+      '  AND (chunk_index > ? OR (chunk_index = ? AND chunk_id > ?)) ' +
+      'ORDER BY chunk_index ASC, chunk_id ASC ' +
+      'LIMIT ?',
+    );
+    const selectChunkId = db.prepare(
+      'SELECT id FROM rag_chunks WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
+    );
+    const upsertChunk = db.prepare(
+      'INSERT INTO rag_chunks (' +
+      'document_key, source_type, chunk_id, chunk_index, page_index, block_id, text, ' +
+      'generation_id, section_id, section_path, start_offset, end_offset, text_version, content_hash' +
+      ') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+      'ON CONFLICT (document_key, source_type, chunk_id) DO UPDATE SET ' +
+      'chunk_index = excluded.chunk_index, page_index = excluded.page_index, ' +
+      'block_id = excluded.block_id, text = excluded.text, ' +
+      'generation_id = excluded.generation_id, section_id = excluded.section_id, ' +
+      'section_path = excluded.section_path, start_offset = excluded.start_offset, ' +
+      'end_offset = excluded.end_offset, text_version = excluded.text_version, ' +
+      'content_hash = excluded.content_hash',
+    );
+    const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
+    const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
+    const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
+    const insertVector = vectorQuantization === 'int8'
+      ? db.prepare(
+          'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, vec_int8(?))',
+        )
+      : db.prepare(
+          'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, ?)',
+        );
+
+    let lastChunkIndex = null;
+    let lastChunkId = null;
+
+    for (;;) {
+      const batchRows = lastChunkIndex === null
+        ? selectFirstBatch.all(documentKey, sourceType, batchSize)
+        : selectNextBatch.all(documentKey, sourceType, lastChunkIndex, lastChunkIndex, lastChunkId, batchSize);
+      if (batchRows.length === 0) break;
+
+      withTransaction(db, () => {
+        for (const row of batchRows) {
+          const text = row.text ?? '';
+          const contentHash = cleanString(row.content_hash) || computeChunkContentHash(text, embeddingModelKey);
+          upsertChunk.run(
+            documentKey,
+            sourceType,
+            row.chunk_id,
+            Number(row.chunk_index) || 0,
+            row.page_index === null ? null : Number(row.page_index),
+            row.block_id ?? null,
+            text,
+            row.generation_id ?? '',
+            row.section_id ?? null,
+            row.section_path ?? null,
+            row.start_offset === null ? null : Number(row.start_offset),
+            row.end_offset === null ? null : Number(row.end_offset),
+            row.text_version ?? null,
+            contentHash,
+          );
+          const chunkRowId = Number(selectChunkId.get(documentKey, sourceType, row.chunk_id).id);
+          if (insertFts) {
+            deleteFts.run(chunkRowId);
+            insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(text)));
+          }
+          deleteVectorRowsByIds(db, [chunkRowId]);
+          if (vectorQuantization === 'int8') {
+            const decoded = decodeEmbeddingValue(row.embedding, dimension);
+            insertVector.run(BigInt(chunkRowId), documentKey, sourceType, quantizeFloat32ToInt8(decoded));
+          } else {
+            insertVector.run(BigInt(chunkRowId), documentKey, sourceType, row.embedding);
+          }
+        }
+      });
+
+      const lastRow = batchRows[batchRows.length - 1];
+      lastChunkIndex = Number(lastRow.chunk_index) || 0;
+      lastChunkId = lastRow.chunk_id;
+      if (batchRows.length < batchSize) break;
+    }
+  }
+
+  // Stage 5: final atomic flip to ready + staging cleanup + document vector rebuild.
+  return withTransaction(db, () => {
+    const finishNow = Date.now();
+    const chunkCount = countChunks(db, documentKey, sourceType);
+    const indexedChunkCount = dimension > 0
+      ? countVectorizedChunks(db, documentKey, sourceType, dimension)
+      : 0;
+    if (chunkCount !== totalChunkCount || (dimension > 0 && indexedChunkCount !== totalChunkCount)) {
+      throw new Error(
+        `RAG staged rebuild commit verification failed: chunks=${chunkCount}, vectors=${indexedChunkCount}, expected=${totalChunkCount}`,
+      );
+    }
+
+    const nextStatus = indexedChunkCount >= totalChunkCount && chunkCount >= totalChunkCount
+      ? 'ready'
+      : 'pending';
+    upsertStatus(db, {
+      documentKey,
+      sourceType,
+      title: preservedTitle,
+      sourceSignature,
+      embeddingModelKey,
+      embeddingDimension: dimension,
+      totalChunkCount,
+      chunkCount,
       indexedChunkCount,
-      indexedAt: Date.now(),
+      indexedAt: finishNow,
+      lexicalReadyAt: finishNow,
       status: nextStatus,
       lastError: null,
       failedAt: null,
@@ -2334,9 +2991,13 @@ module.exports = {
   MAX_AGENT_LOG_STRING_LENGTH,
   MAX_STALE_TEXT_INDEX_CACHE_ENTRIES,
   RAG_SOURCE_MODES,
+  STAGED_COMMIT_BATCH_SIZE,
+  attachChunkVectors,
   backfillDocumentVectors,
+  computeChunkContentHash,
   computeDetailedStorageStats,
   countChunks,
+  countVectorizedChunks,
   decodeEmbeddingValue,
   deleteDocumentSourceData,
   deleteVectorRowsByIds,
@@ -2346,6 +3007,7 @@ module.exports = {
   getDocumentIndexStatus,
   getStatus,
   indexDocument,
+  indexDocumentLexical,
   indexedSourceRows,
   isHybridRagSourceMode,
   isNonLibraryDocumentKey,
@@ -2354,6 +3016,7 @@ module.exports = {
   migrateFromLibraryRagIndexes,
   normalizeBoundedString,
   normalizeChunk,
+  normalizeLexicalChunk,
   normalizeDocumentKey,
   normalizeNonNegativeInteger,
   normalizeNullableInteger,
@@ -2375,6 +3038,7 @@ module.exports = {
   removeDocumentIndex,
   removeNoteIndex,
   reportFailure,
+  resolveChunkContentHash,
   rowToStatus,
   stageEmbeddedChunks,
   stageReusedChunks,

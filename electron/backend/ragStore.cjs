@@ -100,6 +100,12 @@ function createRagStore(appPaths, options = {}) {
     indexDocument(request) {
       return indexing.indexDocument(db, request);
     },
+    indexDocumentLexical(request) {
+      return indexing.indexDocumentLexical(db, request);
+    },
+    attachChunkVectors(request) {
+      return indexing.attachChunkVectors(db, request);
+    },
     isFtsAvailable() {
       return ftsAvailable;
     },

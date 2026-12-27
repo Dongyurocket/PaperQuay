@@ -142,6 +142,14 @@ test('D2: ensurePreparedSourceIndexed rethrows AbortError without writing failed
   const bridge = installMockElectronBridge({
     rag_get_document_index_status: () => null,
     rag_list_indexed_chunk_ids: () => [],
+    rag_index_document_lexical: ({ request }) => ({
+      status: 'pending',
+      lexicalReadyAt: Date.now(),
+      totalChunkCount: request.chunks.length,
+      indexedChunkCount: 0,
+      reusedChunkIds: [],
+      pendingChunkIds: request.chunks.map((chunk: any) => chunk.chunkId),
+    }),
     rag_embed_chunks: (args) => {
       embedCalls += 1;
       if (embedCalls === 1) {
@@ -153,7 +161,15 @@ test('D2: ensurePreparedSourceIndexed rethrows AbortError without writing failed
       }
       return args.request.chunks.map((chunk: any) => ({ ...chunk, embedding: [0.2, 0.4, 0.6] }));
     },
-    rag_index_document: () => ({ indexed: 1 }),
+    ai_cancel_embedding: () => ({ cancelled: true }),
+    rag_attach_chunk_vectors: ({ request }) => ({
+      status: 'pending',
+      lexicalReadyAt: Date.now(),
+      totalChunkCount: request.totalChunkCount ?? request.chunks.length,
+      indexedChunkCount: request.chunks.length,
+      attachedChunkIds: request.chunks.map((chunk: any) => chunk.chunkId),
+      missingChunkIds: [],
+    }),
     rag_finalize_document_index: () => ({ status: 'ready' }),
     rag_report_document_index_failure: () => {
       throw new Error('rag_report_document_index_failure must NOT be called on AbortError');
@@ -175,6 +191,7 @@ test('D2: ensurePreparedSourceIndexed rethrows AbortError without writing failed
         chunks,
         embedding,
         batchSize: 1,
+        concurrency: 1,
         signal: controller.signal,
       }),
       (err: any) => err?.name === 'AbortError',
@@ -191,9 +208,9 @@ test('D2: ensurePreparedSourceIndexed rethrows AbortError without writing failed
       'abort must not persist failed status or cooldown to SQLite',
     );
     assert.equal(
-      bridge.calls.some((call) => call.command === 'rag_index_document'),
+      bridge.calls.some((call) => call.command === 'rag_attach_chunk_vectors'),
       false,
-      'abort during embed must not persist chunks',
+      'abort during embed must not attach vectors',
     );
     assert.equal(
       bridge.calls.some((call) => call.command === 'rag_finalize_document_index'),

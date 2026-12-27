@@ -169,9 +169,24 @@ test('selected scope lazy-indexes missing papers and reports failures as skipped
   const bridge = installBridge({
     rag_get_document_index_status: (args) => statuses.get(args.request.documentKey) ?? null,
     rag_list_indexed_chunk_ids: () => [],
-    rag_index_document: (args) => {
+    rag_index_document_lexical: ({ request }) => ({
+      status: 'pending',
+      lexicalReadyAt: Date.now(),
+      totalChunkCount: request.chunks.length,
+      indexedChunkCount: 0,
+      reusedChunkIds: [],
+      pendingChunkIds: request.chunks.map((chunk: any) => chunk.chunkId),
+    }),
+    rag_attach_chunk_vectors: (args) => {
       if (args.request.documentKey === 'b') throw new Error('embedding failed');
-      return { indexed: 1 };
+      return {
+        status: 'pending',
+        lexicalReadyAt: Date.now(),
+        totalChunkCount: args.request.totalChunkCount ?? args.request.chunks.length,
+        indexedChunkCount: args.request.chunks.length,
+        attachedChunkIds: args.request.chunks.map((chunk: any) => chunk.chunkId),
+        missingChunkIds: [],
+      };
     },
     rag_finalize_document_index: () => null,
     rag_report_document_index_failure: () => null,
@@ -199,7 +214,13 @@ test('selected scope lazy-indexes missing papers and reports failures as skipped
     if (scoped.resolution.kind === 'retrieved') {
       assert.equal(scoped.resolution.partialSources, true);
     }
-    assert.equal(bridge.calls.some((call) => call.command === 'rag_index_document' && call.args.request.documentKey === 'b'), true);
+    assert.equal(
+      bridge.calls.some(
+        (call) =>
+          call.command === 'rag_attach_chunk_vectors' && call.args.request.documentKey === 'b',
+      ),
+      true,
+    );
     if (scoped.resolution.kind === 'retrieved') {
       assert.equal(scoped.resolution.citations[0]?.paperId, 'a');
     }
@@ -213,7 +234,22 @@ test('selected scope stops with a clear state when every paper is excluded or in
   const bridge = installBridge({
     rag_get_document_index_status: () => null,
     rag_list_indexed_chunk_ids: () => [],
-    rag_index_document: () => ({ indexed: 1 }),
+    rag_index_document_lexical: ({ request }) => ({
+      status: 'pending',
+      lexicalReadyAt: Date.now(),
+      totalChunkCount: request.chunks.length,
+      indexedChunkCount: 0,
+      reusedChunkIds: [],
+      pendingChunkIds: request.chunks.map((chunk: any) => chunk.chunkId),
+    }),
+    rag_attach_chunk_vectors: ({ request }) => ({
+      status: 'pending',
+      lexicalReadyAt: Date.now(),
+      totalChunkCount: request.totalChunkCount ?? request.chunks.length,
+      indexedChunkCount: request.chunks.length,
+      attachedChunkIds: request.chunks.map((chunk: any) => chunk.chunkId),
+      missingChunkIds: [],
+    }),
     rag_finalize_document_index: () => null,
     rag_report_document_index_failure: () => null,
     rag_embed_chunks: (args) => args.request.chunks.map((chunk: any) => ({ ...chunk, embedding: [0.1, 0.2, 0.3] })),
