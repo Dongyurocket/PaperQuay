@@ -156,7 +156,7 @@ test('cross-document model filtering cannot lose eligible vectors to closer fore
   }
 });
 
-test('RAG failure status clears partial vectors for that source', () => {
+test('RAG failure status preserves partial vectors for differential resume while hiding them from retrieval', () => {
   const { dataDir, store } = createStore();
 
   try {
@@ -192,8 +192,17 @@ test('RAG failure status clears partial vectors for that source', () => {
       sourceType: 'mineru-markdown',
     });
     assert.equal(status.status, 'failed');
-    assert.equal(status.indexedChunkCount, 0);
+    assert.equal(status.indexedChunkCount, 1);
+    assert.equal(status.chunkCount, 1);
+    assert.equal(status.embeddingDimension, 4);
     assert.equal(status.lastError, 'embedding unavailable');
+    assert.deepEqual(
+      store.listIndexedChunkIds({
+        documentKey: 'doc-failed',
+        sourceType: 'mineru-markdown',
+      }),
+      ['partial'],
+    );
 
     assert.deepEqual(
       store.retrieveDocumentChunks({

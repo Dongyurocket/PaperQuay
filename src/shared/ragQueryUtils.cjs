@@ -84,6 +84,9 @@ function pushUnique(target, seen, value, maxItems = 32) {
   target.push(normalized);
 }
 
+const FORMULA_ID_PATTERN = '(?:[A-Z](?:[.-]\\d{1,3}){1,2}|\\d{1,3}(?:\\.\\d{1,3}){0,2})';
+const FORMULA_TOKEN_MATCH_RE = /(?<![A-Za-z0-9.])(?:[A-Z](?:[.-]\d{1,3}){1,2}|\d{1,3}(?:\.\d{1,3}){0,2})(?![.\dA-Za-z])/g;
+
 function expandNumericSequence(rawSegment) {
   const cleaned = cleanText(rawSegment);
   if (!cleaned) return [];
@@ -97,7 +100,7 @@ function expandNumericSequence(rawSegment) {
     }
   }
 
-  const matches = cleaned.match(/\d{1,3}(?:\.\d{1,2})?/g) ?? [];
+  const matches = cleaned.match(FORMULA_TOKEN_MATCH_RE) ?? [];
   return matches;
 }
 
@@ -108,8 +111,11 @@ function extractFormulaNumbers(text, { includeStandaloneParens = true } = {}) {
   const numbers = [];
   const seen = new Set();
 
-  const explicitPattern =
-    /(?:公式|方程|等式|式|Equations?|Eqs?\.?)\s*([（(]?\s*\d{1,3}(?:\.\d{1,2})?\s*[)）]?(?:\s*(?:[-–—~～至到,，、]|and)\s*[（(]?\s*\d{1,3}(?:\.\d{1,2})?\s*[)）]?){0,5})/gi;
+  const formulaItemPattern = `(?:[（(]\\s*${FORMULA_ID_PATTERN}\\s*[)）]|${FORMULA_ID_PATTERN}(?![.\\dA-Za-z]))`;
+  const explicitPattern = new RegExp(
+    `(?:公式|方程|等式|式|\\b(?:[Ee][Qq][Uu][Aa][Tt][Ii][Oo][Nn][Ss]?|[Ee][Qq][Ss]?\\.?))\\s*(${formulaItemPattern}(?:\\s*(?:[-–—~～至到,，、]|[Aa][Nn][Dd])\\s*${formulaItemPattern}){0,5})`,
+    'g',
+  );
   for (const match of source.matchAll(explicitPattern)) {
     const body = match[1] ?? '';
     for (const part of body.split(/[,，、]|\band\b/i)) {
@@ -120,7 +126,8 @@ function extractFormulaNumbers(text, { includeStandaloneParens = true } = {}) {
   }
 
   if (includeStandaloneParens) {
-    const parenPattern = /(?:^|[\s,，。：:;；])[(（](\d{1,2}(?:\.\d{1,2})?)[)）](?=$|[\s,，。：:;；的里中])/g;
+    const parenPattern =
+      /(?:^|[\s,，。：:;；、\u4e00-\u9fff])[(（]([A-Z](?:[.-]\d{1,3}){1,2}|\d{1,3}(?:\.\d{1,3}){1,2}|\d{1,2})[)）](?=$|[\s,，。.:;；：?!！？、\u4e00-\u9fff])/g;
     for (const match of source.matchAll(parenPattern)) {
       pushUnique(numbers, seen, match[1], 12);
     }
@@ -500,7 +507,7 @@ function chunkMatchesFormulaNumber(text, rawNum) {
   for (const match of source.matchAll(parenRegex)) {
     const matchIndex = match.index ?? 0;
     const beforeShort = source.slice(Math.max(0, matchIndex - 32), matchIndex + 1);
-    if (/(?:Eqs?|Equations?|Formula|Formulas|式|公式|方程|等式)\.?(?:\s|\(\d+(?:\.\d+)?\)|[,，、\-–—]|and|or|与|和)*$/i.test(beforeShort)) {
+    if (/(?:Eqs?|Equations?|Formula|Formulas|式|公式|方程|等式)\.?(?:\s|\((?:[A-Z](?:[.-]\d{1,3}){1,2}|\d+(?:\.\d+){0,2})\)|[,，、\-–—]|and|or|与|和)*$/i.test(beforeShort)) {
       continue;
     }
 

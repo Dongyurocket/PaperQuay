@@ -4,6 +4,21 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.8.2] - 2026-12-27
+
+本补丁版本落地长文档 RAG 优化方案 Phase 0（止血修复与零成本提质），在不改动外部配置与既有核心数据结构的前提下，消除长文档索引遇错清零、多篇检索单书挤占、纯 `pdf-text` 引用跳页失败及高频重复分块等关键缺陷。
+
+### 修复与优化
+
+- **索引失败断点保留与重试增强**：改造 `electron/backend/rag/indexing.cjs` 中 `reportFailure` 不再调用 `deleteDocumentSourceData()`，失败时保留已入库分块、FTS 与向量并记录错误与冷却期，配合 `src/services/localRag.ts` 在 `status === 'failed'` 且 `embeddingDimension > 0` 时按 `listIndexedChunkIds` 差集续传（切模型/切签名连续预批失败仍严格防误计旧进度）；暂存表孤儿清理窗口放宽至 24 小时并保护记录了 `rebuild_error` 的任务（7 天）；`electron/backend/openAiTransport.cjs` 提升 Embedding 重试至 `maxRetries = 5`、指数退避 `1s → 2s → 4s → 8s → 16s` 与 `Retry-After` 上限 `30s`；`rag_chunks` 补建 `idx_rag_chunks_doc_page` 与 `idx_rag_chunks_doc_section` 复合索引。
+- **向量检索结构元数据、多篇配额与公式/MCP 修复**：`electron/shared/ragSearch.cjs` 的 `searchVectorChunks` 回表补选 `section_id` / `section_path`（带 `getTableColumns()` 旧库兼容守卫），并在多篇/全库检索 `prunedVecRows` 阶段加入单篇向量配额预保护（支持空位回填、不限制单篇/别名查询，严守 ADR-0003 `excludedDocumentKeys`）；修复 `src/shared/ragQueryUtils.cjs` `extractFormulaNumbers` 正则，支持三级公式号 `(3.2.1)`、三位数 `(12.104)` 及附录字母公式 `(A.12)` / `式(B-4)` 并拒绝年份误匹配；修复 `electron/mcp/domains/mineru.cjs` 的 `get_paper_outline` RAG 回退对 JSON 数组 `section_path` 先 `JSON.parse()` 再回退 `split('>')`。
+- **阅读器引用跳页、分块缓存与摘要模型隔离**：修复 `src/features/reader/hooks/useQaCitations.ts` 中 `handleSelectQaCitation`（及上下文定位），当 `flatBlocks` 无匹配块但 `citation.pageIndex` 有效时自动切回阅读视图并跳转 `PdfViewer` 至目标页（对齐 `page-grounded`）；`src/services/localRag.ts` 新增按 `(documentKey, sourceSignature, extractorVersion)` 键控的 24 条 LRU `PreparedRagDocument` 缓存，消除每次问答重复同步分块；`buildPaperSummarySourceKey` 及 3 处调用方补齐 `modelKey` 避免切换模型命中旧摘要缓存；`RagRetrievalResult` 补齐可选 `sectionId` / `sectionPath`。
+- **回归测试**：新增 `tests/r1RagBackendPhase0.test.ts`、`tests/r1SearchMcpPhase0.test.mjs` 与 `tests/r1ReaderFePhase0.test.ts`，并同步更新 `tests/ragStore.test.ts` 与 `tsconfig.tests.mjs.json`。
+
+### 验证
+
+- 独立只读 `r1-verifier` 复核全量 diff 与 ADR-0001..0006 合规性，定向回归 71/71 通过；全量 `npm run lint`、`npm run typecheck`（7 套 tsconfig）、`npm run build`、`npm test`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm run version:check` 与 `git diff --check` 全部通过。
+
 ## [0.8.1] - 2026-12-26
 
 本补丁版本修复实机升级后发现的「MinerU 已解析」智能视图默认计数误报为 `0` 的根因，并将文库 `mineruParsed` 筛选统一接入 SQLite 原生 `paper_processing_status` 查询。

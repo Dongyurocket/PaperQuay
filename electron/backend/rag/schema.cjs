@@ -321,6 +321,10 @@ function ensureChunkMappingColumns(db) {
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_rag_chunks_generation
       ON rag_chunks (document_key, source_type, generation_id, chunk_index);
+    CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_page
+      ON rag_chunks (document_key, source_type, page_index, chunk_index);
+    CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_section
+      ON rag_chunks (document_key, source_type, section_id, chunk_index);
   `);
 }
 

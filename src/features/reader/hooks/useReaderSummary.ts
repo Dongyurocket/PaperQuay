@@ -32,6 +32,7 @@ import {
 import {
   buildLegacyPaperSummarySourceKeys,
   buildPaperSummarySourceKey,
+  buildSummaryModelKey,
   loadMineruMarkdownDocument,
   resolveMineruMarkdownCandidatePaths,
 } from '../documentReaderSummarySource';
@@ -62,6 +63,7 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
         summarySourceMode: settings.summarySourceMode,
         pdfSignature: pdfSource ? getPdfSourceSignature(pdfSource, pdfPath || currentPdfName) : '',
         mineruContentSignature,
+        modelKey: buildSummaryModelKey(summaryModelPreset),
       });
     }, [
       currentDocument,
@@ -72,6 +74,7 @@ export function useReaderSummary(state: ReaderTabState, documentApi: ReaderDocum
       settings.summaryOutputLanguage,
       settings.summarySourceMode,
       settings.uiLanguage,
+      summaryModelPreset,
     ]);
   const paperSummaryLegacySourceKeys = useMemo(() => {
       return buildLegacyPaperSummarySourceKeys({

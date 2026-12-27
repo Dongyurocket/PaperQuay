@@ -11,6 +11,7 @@ import { isValidBBox } from '../../../utils/bbox';
 import type {
   DocumentChatAttachment,
   DocumentChatCitation,
+  PdfHighlightTarget,
   PositionedMineruBlock,
   RagChunkContextSlice,
 } from '../../../types/reader';
@@ -23,6 +24,20 @@ import type { ReaderTabState } from './readerTabContext';
 import type { ReaderDocumentApi } from './useReaderDocument';
 import { MAX_QA_IMAGE_BYTES } from './qaHookHelpers';
 
+function buildQaPageHighlightTarget(blockId: string, pageIndex: number): PdfHighlightTarget {
+  return {
+    blockId,
+    pageIndex,
+    bbox: [0, 0, 1000, 1000],
+    bboxCoordinateSystem: 'normalized-1000',
+    bboxPageSize: [1000, 1000],
+  };
+}
+
+function isValidPageIndex(pageIndex: number | null | undefined): pageIndex is number {
+  return typeof pageIndex === 'number' && Number.isInteger(pageIndex) && pageIndex >= 0;
+}
+
 export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumentApi) {
   const {
     activeQaPreset,
@@ -34,15 +49,19 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
     lRef,
     localeRef,
     pdfSource,
+    setActiveBlockId,
+    setActivePdfHighlight,
     setAssistantActivePanel,
     setCapturingScreenshot,
+    setHoveredBlockId,
+    setPdfHighlightSignal,
     setQaAttachments,
     setQaError,
     setQaInput,
     setStatusMessage,
     setWorkspaceStage,
   } = state;
-  const { activateBlock } = documentApi;
+  const { activateBlock, pdfPageCount } = documentApi;
 
   const [ragContextCitation, setRagContextCitation] = useState<DocumentChatCitation | null>(null);
   const capturingLocallyRef = useRef(false);
@@ -88,6 +107,37 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         null;
 
       if (!targetBlock) {
+        if (isValidPageIndex(slice.pageIndex)) {
+          if (pdfPageCount > 0 && slice.pageIndex >= pdfPageCount) {
+            setStatusMessage(
+              lRef.current(
+                `上下文切片页码（P${slice.pageIndex + 1}）超出当前 PDF 范围`,
+                `Context chunk page (P${slice.pageIndex + 1}) is outside this PDF`,
+              ),
+            );
+            return;
+          }
+
+          setRagContextCitation(null);
+          setWorkspaceStage('reading');
+          setActiveBlockId(null);
+          setHoveredBlockId(null);
+          setActivePdfHighlight(
+            buildQaPageHighlightTarget(
+              `rag-context-page:${slice.chunkId || slice.pageIndex}`,
+              slice.pageIndex,
+            ),
+          );
+          setPdfHighlightSignal((current) => current + 1);
+          setStatusMessage(
+            lRef.current(
+              `已定位到上下文切片 · 第 ${slice.pageIndex + 1} 页`,
+              `Focused context chunk · Page ${slice.pageIndex + 1}`,
+            ),
+          );
+          return;
+        }
+
         setStatusMessage(
           lRef.current(
             '未找到上下文切片对应的结构块',
@@ -107,7 +157,18 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         ),
       );
     },
-    [activateBlock, flatBlocks, lRef, setStatusMessage, setWorkspaceStage],
+    [
+      activateBlock,
+      flatBlocks,
+      lRef,
+      pdfPageCount,
+      setActiveBlockId,
+      setActivePdfHighlight,
+      setHoveredBlockId,
+      setPdfHighlightSignal,
+      setStatusMessage,
+      setWorkspaceStage,
+    ],
   );
 
   const handleOpenCitationInNewTab = useCallback(
@@ -162,6 +223,39 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
         samePageBodyBlock;
 
       if (!targetBlock) {
+        if (isValidPageIndex(citation.pageIndex)) {
+          if (pdfPageCount > 0 && citation.pageIndex >= pdfPageCount) {
+            setStatusMessage(
+              lRef.current(
+                `引用 [S${citation.label}] 的页码（P${citation.pageIndex + 1}）超出当前 PDF 范围`,
+                `Citation [S${citation.label}] page (P${citation.pageIndex + 1}) is outside this PDF`,
+              ),
+            );
+            return;
+          }
+
+          setWorkspaceStage('reading');
+          if (!assistantDetached) {
+            setAssistantActivePanel('chat');
+          }
+          setActiveBlockId(null);
+          setHoveredBlockId(null);
+          setActivePdfHighlight(
+            buildQaPageHighlightTarget(
+              `qa-citation-page:${citation.id || citation.label}:${citation.pageIndex}`,
+              citation.pageIndex,
+            ),
+          );
+          setPdfHighlightSignal((current) => current + 1);
+          setStatusMessage(
+            lRef.current(
+              `已定位到引用 [S${citation.label}] · 第 ${citation.pageIndex + 1} 页`,
+              `Focused citation [S${citation.label}] · Page ${citation.pageIndex + 1}`,
+            ),
+          );
+          return;
+        }
+
         setStatusMessage(
           lRef.current(
             `未找到引用 ${citation.label} 对应的结构块`,
@@ -190,7 +284,12 @@ export function useQaCitations(state: ReaderTabState, documentApi: ReaderDocumen
       flatBlocks,
       handleOpenCitationInNewTab,
       lRef,
+      pdfPageCount,
+      setActiveBlockId,
+      setActivePdfHighlight,
       setAssistantActivePanel,
+      setHoveredBlockId,
+      setPdfHighlightSignal,
       setStatusMessage,
       setWorkspaceStage,
     ],

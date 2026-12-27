@@ -16,6 +16,10 @@ const DEFAULT_CHAT_TIMEOUT_MS = 120_000;
 const DEFAULT_OPENAI_MAX_RETRIES = 2;
 const DEFAULT_OPENAI_RETRY_DELAY_MS = 400;
 const MAX_RETRY_AFTER_MS = 5_000;
+const DEFAULT_EMBEDDING_MAX_RETRIES = 5;
+const DEFAULT_EMBEDDING_RETRY_BASE_DELAY_MS = 1_000;
+const DEFAULT_EMBEDDING_RETRY_MAX_DELAY_MS = 16_000;
+const MAX_EMBEDDING_RETRY_AFTER_MS = 30_000;
 
 /** @param {unknown} value */
 function cleanString(value) {
@@ -219,19 +223,48 @@ function isRetryableNetworkError(error, externalSignal) {
   return msg.includes('fetch failed') || msg.includes('network') || msg.includes('socket');
 }
 
-/** @param {Response} response */
-function parseRetryAfterMs(response) {
+/**
+ * @param {Response} response
+ * @param {number} [maxRetryAfterMs]
+ */
+function parseRetryAfterMs(response, maxRetryAfterMs = MAX_RETRY_AFTER_MS) {
+  const capMs = Number.isFinite(maxRetryAfterMs) && maxRetryAfterMs >= 0
+    ? Math.trunc(maxRetryAfterMs)
+    : MAX_RETRY_AFTER_MS;
   const raw = cleanString(response?.headers?.get?.('retry-after'));
   if (!raw) return 0;
   const seconds = Number(raw);
   if (Number.isFinite(seconds) && seconds > 0) {
-    return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(seconds * 1000));
+    return Math.min(capMs, Math.ceil(seconds * 1000));
   }
   const dateMs = Date.parse(raw);
   if (Number.isFinite(dateMs) && dateMs > Date.now()) {
-    return Math.min(MAX_RETRY_AFTER_MS, dateMs - Date.now());
+    return Math.min(capMs, dateMs - Date.now());
   }
   return 0;
+}
+
+/**
+ * Compute exponential backoff delay for embedding retries (default: 1s -> 2s -> 4s -> 8s -> 16s).
+ *
+ * @param {number} attempt Zero-based failed attempt index.
+ * @param {number} [baseDelayMs]
+ * @param {number} [maxDelayMs]
+ * @returns {number}
+ */
+function computeEmbeddingRetryDelayMs(
+  attempt,
+  baseDelayMs = DEFAULT_EMBEDDING_RETRY_BASE_DELAY_MS,
+  maxDelayMs = DEFAULT_EMBEDDING_RETRY_MAX_DELAY_MS,
+) {
+  const safeAttempt = Math.max(0, Math.trunc(Number(attempt) || 0));
+  const safeBase = Number.isFinite(baseDelayMs) && baseDelayMs >= 0
+    ? Math.trunc(baseDelayMs)
+    : DEFAULT_EMBEDDING_RETRY_BASE_DELAY_MS;
+  const safeMax = Number.isFinite(maxDelayMs) && maxDelayMs >= 0
+    ? Math.trunc(maxDelayMs)
+    : DEFAULT_EMBEDDING_RETRY_MAX_DELAY_MS;
+  return Math.min(safeMax, safeBase * (2 ** safeAttempt));
 }
 
 /**
@@ -456,7 +489,16 @@ async function embedTexts(texts, embedding) {
   const timeoutMs = Math.max(5, (embedding.timeoutSeconds ?? 30)) * 1000;
   const maxRetries = Number.isInteger(embedding?.maxRetries) && embedding.maxRetries >= 0
     ? embedding.maxRetries
-    : 2;
+    : DEFAULT_EMBEDDING_MAX_RETRIES;
+  const retryBaseDelayMs = Number.isFinite(embedding?.retryDelayMs) && embedding.retryDelayMs >= 0
+    ? Math.trunc(embedding.retryDelayMs)
+    : DEFAULT_EMBEDDING_RETRY_BASE_DELAY_MS;
+  const retryMaxDelayMs = Number.isFinite(embedding?.maxRetryDelayMs) && embedding.maxRetryDelayMs >= 0
+    ? Math.trunc(embedding.maxRetryDelayMs)
+    : DEFAULT_EMBEDDING_RETRY_MAX_DELAY_MS;
+  const maxRetryAfterMs = Number.isFinite(embedding?.maxRetryAfterMs) && embedding.maxRetryAfterMs >= 0
+    ? Math.trunc(embedding.maxRetryAfterMs)
+    : MAX_EMBEDDING_RETRY_AFTER_MS;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     if (embedding?.signal?.aborted) {
@@ -481,7 +523,7 @@ async function embedTexts(texts, embedding) {
       });
     } catch (error) {
       if (attempt < maxRetries && isRetryableNetworkError(error, embedding?.signal)) {
-        const delayMs = Math.min(4000, 400 * (2 ** attempt));
+        const delayMs = computeEmbeddingRetryDelayMs(attempt, retryBaseDelayMs, retryMaxDelayMs);
         await waitWithSignal(delayMs, embedding?.signal);
         continue;
       }
@@ -489,8 +531,10 @@ async function embedTexts(texts, embedding) {
     }
 
     if (!response.ok && attempt < maxRetries && isRetryableHttpStatus(response.status)) {
-      const retryAfterMs = parseRetryAfterMs(response);
-      const delayMs = retryAfterMs > 0 ? retryAfterMs : Math.min(4000, 400 * (2 ** attempt));
+      const retryAfterMs = parseRetryAfterMs(response, maxRetryAfterMs);
+      const delayMs = retryAfterMs > 0
+        ? retryAfterMs
+        : computeEmbeddingRetryDelayMs(attempt, retryBaseDelayMs, retryMaxDelayMs);
       await response.text().catch(() => '');
       await waitWithSignal(delayMs, embedding?.signal);
       continue;
@@ -506,10 +550,16 @@ async function embedTexts(texts, embedding) {
 }
 
 module.exports = {
+  DEFAULT_EMBEDDING_MAX_RETRIES,
+  DEFAULT_EMBEDDING_RETRY_BASE_DELAY_MS,
+  DEFAULT_EMBEDDING_RETRY_MAX_DELAY_MS,
+  MAX_EMBEDDING_RETRY_AFTER_MS,
+  MAX_RETRY_AFTER_MS,
   buildChatRequestBody,
   buildResponsesRequestBody,
   chatEndpoint,
   completionEndpoint,
+  computeEmbeddingRetryDelayMs,
   embedTexts,
   embeddingsEndpoint,
   isOpenAiReasoningModel,
@@ -520,6 +570,7 @@ module.exports = {
   modelsEndpoint,
   normalizeBaseUrl,
   openAiChat,
+  parseRetryAfterMs,
   readRequestJson,
   responsesEndpoint,
   toWellFormedText,

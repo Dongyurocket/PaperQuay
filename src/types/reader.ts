@@ -373,6 +373,10 @@ export interface RagRetrievalResult {
   sourceType: RagDocumentSourceType;
   pageIndex: number | null;
   blockId?: string | null;
+  /** 所属章节 ID（由后端 rag_chunks.section_id 透出）。 */
+  sectionId?: string | null;
+  /** 所属章节路径（后端可返回字符串数组或原始 JSON 字符串）。 */
+  sectionPath?: string[] | string | null;
   text: string;
   /** 由 SQLite 邻接组装返回的扩展片段（library 范围使用）。 */
   snippet?: string;

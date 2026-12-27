@@ -47,8 +47,31 @@ export function computeMineruBlocksContentSignature(blocks: PositionedMineruBloc
 }
 
 /**
+ * 由概览模型预设生成稳定的模型标识，供概览缓存 sourceKey 区分不同 LLM 模型。
+ */
+export function buildSummaryModelKey(
+  preset: { baseUrl?: string; model?: string; apiMode?: string } | null | undefined,
+): string {
+  if (!preset) {
+    return '';
+  }
+
+  const model = preset.model?.trim() || '';
+
+  if (!model) {
+    return '';
+  }
+
+  const baseUrl = preset.baseUrl?.trim().replace(/\/+$/, '').toLowerCase() || '';
+  const apiMode = preset.apiMode?.trim() || '';
+  return [baseUrl, model, apiMode].filter(Boolean).join('|');
+}
+
+/**
  * 统一的概览缓存 sourceKey 算法（阅读器与文库预览共用）。
- * 结构：`${itemKey}::${promptVersion}::${language}::${sourceMode}::${contentSignature}`。
+ * 结构：
+ * - 未提供 modelKey：`${itemKey}::${promptVersion}::${language}::${sourceMode}::${contentSignature}`
+ * - 提供 modelKey：`${itemKey}::${promptVersion}::${language}::${sourceMode}::${contentSignature}::model:${modelKey}`
  * 历史版本曾使用 workspaceId 前缀或 mineruPath/文件名字段，见 buildLegacyPaperSummarySourceKeys。
  */
 export function buildPaperSummarySourceKey({
@@ -58,6 +81,7 @@ export function buildPaperSummarySourceKey({
   summarySourceMode,
   pdfSignature,
   mineruContentSignature,
+  modelKey,
 }: {
   item: WorkspaceItem | null | undefined;
   promptVersion: string;
@@ -65,6 +89,8 @@ export function buildPaperSummarySourceKey({
   summarySourceMode: ReaderSettings['summarySourceMode'];
   pdfSignature?: string;
   mineruContentSignature?: string;
+  /** 可选模型标识（如 model ID 或 `${baseUrl}|${model}`）；传入后纳入缓存键防止换模型命中旧概览。 */
+  modelKey?: string | null;
 }): string {
   if (!item) {
     return '';
@@ -76,16 +102,19 @@ export function buildPaperSummarySourceKey({
     return '';
   }
 
+  const normalizedModelKey = modelKey?.trim() || '';
+  const modelSuffix = normalizedModelKey ? `::model:${normalizedModelKey}` : '';
+
   if (summarySourceMode === 'pdf-text') {
     const signature = pdfSignature?.trim();
     return signature
-      ? `${prefix}::${promptVersion}::${summaryLanguage}::pdf-text::${signature}`
+      ? `${prefix}::${promptVersion}::${summaryLanguage}::pdf-text::${signature}${modelSuffix}`
       : '';
   }
 
   const signature = mineruContentSignature?.trim();
   return signature
-    ? `${prefix}::${promptVersion}::${summaryLanguage}::mineru-markdown::${signature}`
+    ? `${prefix}::${promptVersion}::${summaryLanguage}::mineru-markdown::${signature}${modelSuffix}`
     : '';
 }
 

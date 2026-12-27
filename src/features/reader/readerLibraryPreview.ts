@@ -381,6 +381,7 @@ export async function buildLibraryPreviewSummaryRequest({
   blocks,
   settings,
   l,
+  modelKey,
 }: {
   item: WorkspaceItem;
   blocks: PositionedMineruBlock[];
@@ -389,6 +390,7 @@ export async function buildLibraryPreviewSummaryRequest({
     'autoLoadSiblingJson' | 'mineruCacheDir' | 'summaryOutputLanguage' | 'summarySourceMode' | 'uiLanguage'
   >;
   l: LocaleTextFn;
+  modelKey?: string | null;
 }): Promise<PreviewSummaryRequest> {
   const summaryInputs = buildSummaryBlockInputs(blocks);
   const summaryLanguage = resolveSummaryOutputLanguage(settings);
@@ -402,6 +404,7 @@ export async function buildLibraryPreviewSummaryRequest({
         summaryLanguage,
         summarySourceMode: 'pdf-text',
         pdfSignature: `local:${pdfPath}`,
+        modelKey,
       })
       : '';
 
@@ -471,6 +474,7 @@ export async function buildLibraryPreviewSummaryRequest({
     summaryLanguage,
     summarySourceMode: 'mineru-markdown',
     mineruContentSignature,
+    modelKey,
   });
   const legacySourceKeys = buildLegacyPaperSummarySourceKeys({
     item,

@@ -13,8 +13,11 @@ import {
   buildReaderRagDocumentKey,
   filterRelevantRetrievals,
   mergeHybridSourceRetrievals,
+  MINERU_RAG_EXTRACTOR_VERSION,
   prepareReaderRagDocument,
+  type ReaderRagPreparedDocument,
 } from '../features/reader/readerRag';
+import { textSignature } from '../features/reader/readerShared';
 import {
   applyPerPaperDiversityQuota,
   dedupeCrossSourceByPage,
@@ -40,8 +43,173 @@ import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
 import { rebuildSourceStaged } from '../features/reader/ragStagedRebuild.ts';
 
 const RAG_INDEX_FAILURE_COOLDOWN_MS = 60_000;
+const MAX_PREPARED_RAG_DOCUMENT_CACHE_ENTRIES = 24;
 
 const ragIndexFailureCache = new Map<string, { failedAt: number; message: string }>();
+const preparedRagDocumentCache = new Map<string, ReaderRagPreparedDocument>();
+const mineruBlocksFingerprintCache = new WeakMap<PositionedMineruBlock[], string>();
+
+function mixHash(hash: number, value: number): number {
+  return (Math.imul(31, hash) + value) | 0;
+}
+
+function hashStringInto(hash: number, value: string): number {
+  let next = mixHash(hash, value.length);
+  for (let index = 0; index < value.length; index += 1) {
+    next = mixHash(next, value.charCodeAt(index));
+  }
+  return next;
+}
+
+function hashUnknownInto(hash: number, value: unknown, depth = 0): number {
+  if (depth > 8 || value === null || value === undefined) {
+    return mixHash(hash, 0);
+  }
+  if (typeof value === 'string') {
+    return hashStringInto(mixHash(hash, 1), value);
+  }
+  if (typeof value === 'number') {
+    return mixHash(mixHash(hash, 2), Number.isFinite(value) ? Math.trunc(value * 1000) : 0);
+  }
+  if (typeof value === 'boolean') {
+    return mixHash(hash, value ? 3 : 4);
+  }
+  if (Array.isArray(value)) {
+    let next = mixHash(mixHash(hash, 5), value.length);
+    for (let index = 0; index < value.length; index += 1) {
+      next = hashUnknownInto(next, value[index], depth + 1);
+    }
+    return next;
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    let next = mixHash(mixHash(hash, 6), entries.length);
+    for (const [key, entryValue] of entries) {
+      next = hashStringInto(next, key);
+      next = hashUnknownInto(next, entryValue, depth + 1);
+    }
+    return next;
+  }
+  return mixHash(hash, 7);
+}
+
+function computeMineruBlocksFingerprint(blocks: PositionedMineruBlock[]): string {
+  if (blocks.length === 0) {
+    return '0:0';
+  }
+  const cached = mineruBlocksFingerprintCache.get(blocks);
+  if (cached) {
+    return cached;
+  }
+
+  let hash = blocks.length;
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index];
+    hash = hashStringInto(hash, block.blockId ?? '');
+    hash = hashStringInto(hash, block.type ?? '');
+    hash = mixHash(hash, block.pageIndex ?? -1);
+    hash = mixHash(hash, block.blockIndex ?? -1);
+    hash = hashStringInto(hash, block.textOverride ?? '');
+    hash = hashStringInto(hash, block.continuationOfBlockId ?? '');
+    hash = hashUnknownInto(hash, block.content);
+  }
+
+  const fingerprint = `${blocks.length}:${(hash >>> 0).toString(36)}`;
+  mineruBlocksFingerprintCache.set(blocks, fingerprint);
+  return fingerprint;
+}
+
+export function buildPreparedRagDocumentCacheKey(input: {
+  documentKey: string;
+  sourceSignature: string;
+  extractorVersion: string | null;
+}): string {
+  return `${input.documentKey}::${input.sourceSignature}::${input.extractorVersion ?? ''}`;
+}
+
+function computePreparedRagDocumentSourceSignature(input: {
+  item: WorkspaceItem;
+  settings: Pick<ReaderSettings, 'ragSourceMode'>;
+  mineruBlocks: PositionedMineruBlock[];
+  mineruDocumentText: string;
+  pdfDocumentText: string;
+}): string {
+  const mode = String(input.settings.ragSourceMode ?? '');
+  const titleSig = textSignature(input.item.title ?? '');
+  const mineruTextSig = textSignature(input.mineruDocumentText ?? '');
+  const pdfTextSig = textSignature(input.pdfDocumentText ?? '');
+  const blocksSig = computeMineruBlocksFingerprint(input.mineruBlocks);
+  return `${mode}|${titleSig}|m:${mineruTextSig}|b:${blocksSig}|p:${pdfTextSig}`;
+}
+
+export function clearPreparedRagDocumentCache(): void {
+  preparedRagDocumentCache.clear();
+}
+
+export function getPreparedRagDocumentCacheSize(): number {
+  return preparedRagDocumentCache.size;
+}
+
+export function getCachedPreparedRagDocument(input: {
+  item: WorkspaceItem;
+  settings: Pick<ReaderSettings, 'ragSourceMode'>;
+  mineruBlocks: PositionedMineruBlock[];
+  mineruDocumentText: string;
+  pdfDocumentText: string;
+  sourceSignature?: string;
+  extractorVersion?: string | null;
+  prepareFn?: typeof prepareReaderRagDocument;
+}): ReaderRagPreparedDocument {
+  const documentKey = buildReaderRagDocumentKey(input.item);
+  const extractorVersion =
+    input.extractorVersion !== undefined ? input.extractorVersion : MINERU_RAG_EXTRACTOR_VERSION;
+  const sourceSignature =
+    input.sourceSignature !== undefined
+      ? input.sourceSignature
+      : computePreparedRagDocumentSourceSignature(input);
+  const cacheKey = buildPreparedRagDocumentCacheKey({
+    documentKey,
+    sourceSignature,
+    extractorVersion,
+  });
+
+  const cached = preparedRagDocumentCache.get(cacheKey);
+  if (cached) {
+    // Refresh LRU recency on hit.
+    preparedRagDocumentCache.delete(cacheKey);
+    preparedRagDocumentCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  const prepared = (input.prepareFn ?? prepareReaderRagDocument)({
+    item: input.item,
+    settings: input.settings,
+    mineruBlocks: input.mineruBlocks,
+    mineruDocumentText: input.mineruDocumentText,
+    pdfDocumentText: input.pdfDocumentText,
+  });
+
+  if (preparedRagDocumentCache.size >= MAX_PREPARED_RAG_DOCUMENT_CACHE_ENTRIES) {
+    const oldestKey = preparedRagDocumentCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      preparedRagDocumentCache.delete(oldestKey);
+    }
+  }
+  preparedRagDocumentCache.set(cacheKey, prepared);
+  return prepared;
+}
+
+function preserveRetrievalSectionMetadata(result: RagRetrievalResult): RagRetrievalResult {
+  const { sectionId, sectionPath } = result;
+  if (sectionId === undefined && sectionPath === undefined) {
+    return result;
+  }
+  return {
+    ...result,
+    ...(sectionId !== undefined ? { sectionId } : {}),
+    ...(sectionPath !== undefined ? { sectionPath } : {}),
+  };
+}
 
 function ragFailureCacheKey(
   documentKey: string,
@@ -202,6 +370,8 @@ export async function ensurePreparedSourceIndexed(input: {
     chunkIndex: number;
     pageIndex: number | null;
     blockId?: string | null;
+    sectionId?: string | null;
+    sectionPath?: string[] | null;
     text: string;
   }>;
   embedding: RagEmbeddingOptions;
@@ -336,13 +506,16 @@ export async function ensurePreparedSourceIndexed(input: {
     return { outcome: 'skipped' };
   }
 
-  // 断续索引按 chunkId 差集计算真实缺口：历史上的中断或缺陷可能导致
+  // 断续索引按 chunkId 差集计算真实缺口：历史上的中断、失败保留或缺陷可能导致
   // indexed_chunk_count 与实际入库的 chunk 行错位；只按位置 slice 会反复
   // 重发已存在的 chunk、永远补不上缺失的低位 chunk，状态停在 pending 形成不动点。
   const hasMatchingProgress =
     currentStatus?.sourceSignature === input.sourceSignature &&
     currentStatus.embeddingModelKey === embeddingModelKey &&
-    (currentStatus.status === 'pending' || currentStatus.status === 'ready') &&
+    (currentStatus.status === 'pending' ||
+      currentStatus.status === 'ready' ||
+      currentStatus.status === 'failed') &&
+    currentStatus.embeddingDimension > 0 &&
     currentStatus.indexedChunkCount > 0;
   const existingChunkIds = hasMatchingProgress
     ? new Set(
@@ -588,7 +761,7 @@ export async function resolveLocalRag(input: {
     };
   }
 
-  const preparedDocument = prepareReaderRagDocument({
+  const preparedDocument = getCachedPreparedRagDocument({
     item: input.item,
     settings: input.settings,
     mineruBlocks: input.mineruBlocks,
@@ -832,7 +1005,7 @@ export async function resolveLocalRag(input: {
     retrievals.map((retrieval, index) => ({
       sourceType: readySources[index]?.sourceType ?? 'mineru-markdown',
       ftsHitCount: retrieval.ftsHitCount,
-      results: retrieval.results,
+      results: retrieval.results.map(preserveRetrievalSectionMetadata),
     })),
     input.settings.localRagTopK,
   );
@@ -1272,7 +1445,9 @@ export async function resolveScopedLocalRag(input: {
     includeNeighborSnippets: true,
   });
   const dedupedCandidates = dedupeCrossSourceByPage(
-    diagnostics.results.slice().sort((left, right) => left.score - right.score),
+    diagnostics.results
+      .map(preserveRetrievalSectionMetadata)
+      .sort((left, right) => left.score - right.score),
   );
   const relevant = filterRelevantRetrievals(
     dedupedCandidates,

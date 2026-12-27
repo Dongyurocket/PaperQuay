@@ -682,25 +682,74 @@ function searchVectorChunks(db, {
       return [];
     }
 
+    const canonicalDocId = (key) => canonicalPaperId(key) || key;
+    const distinctDocCount = scopedKey
+      ? 1
+      : requireReady
+        ? new Set(eligibleDocumentKeys.map(canonicalDocId)).size
+        : targetKeys.length > 0
+          ? new Set(targetKeys.map(canonicalDocId)).size
+          : new Set(vecRows.map((row) => canonicalDocId(cleanString(row.documentKey))).filter(Boolean)).size;
+    const isMultiDocScope = !scopedKey && distinctDocCount > 1;
+    // 多篇/全库检索时限制单本长书在进入 RRF/多样性剪枝前独占全部向量槽位；
+    // 若其他文献命中不足，仍允许从溢出池按距离顺序补齐至 targetPoolSize。
+    const maxPerPaperInVecPool = isMultiDocScope
+      ? Math.max(
+        1,
+        Math.min(
+          Math.max(4, Math.ceil(safeLimit / Math.min(distinctDocCount, 6))),
+          Math.ceil(safeLimit / 2),
+        ),
+      )
+      : Infinity;
+
+    const targetPoolSize = safeLimit + 4;
+    /** @type {Array<{ rowId: number; documentKey: string; sourceType: string; distance: number }>} */
     const prunedVecRows = [];
+    /** @type {Array<{ rowId: number; documentKey: string; sourceType: string; distance: number }>} */
+    const overflowVecRows = [];
+    /** @type {Map<string, number> | null} */
+    const perDocCounts = isMultiDocScope ? new Map() : null;
+
     for (const row of vecRows) {
       const docKey = cleanString(row.documentKey);
       const srcType = cleanString(row.sourceType);
-      if (srcType !== 'note' && excluded.has(docKey)) {
+      if (srcType !== 'note' && isKeyExcluded(docKey, excluded)) {
         continue;
       }
       if (eligiblePairs && !eligiblePairs.has(`${docKey}\0${srcType}`)) {
         continue;
       }
-      prunedVecRows.push({
+      const entry = {
         rowId: Number(row.rowId),
         documentKey: docKey,
         sourceType: srcType,
         distance: Number(row.distance) || 0,
-      });
+      };
+      if (perDocCounts) {
+        const canonicalKey = canonicalDocId(docKey);
+        const currentCount = perDocCounts.get(canonicalKey) ?? 0;
+        if (currentCount >= maxPerPaperInVecPool) {
+          if (overflowVecRows.length < targetPoolSize) {
+            overflowVecRows.push(entry);
+          }
+          continue;
+        }
+        perDocCounts.set(canonicalKey, currentCount + 1);
+      }
+      prunedVecRows.push(entry);
       // 保留少量冗余以防极少数悬空 rowid，严格受 safeLimit 上界约束。
-      if (prunedVecRows.length >= safeLimit + 4) {
+      if (prunedVecRows.length >= targetPoolSize) {
         break;
+      }
+    }
+
+    if (prunedVecRows.length < targetPoolSize && overflowVecRows.length > 0) {
+      for (const entry of overflowVecRows) {
+        prunedVecRows.push(entry);
+        if (prunedVecRows.length >= targetPoolSize) {
+          break;
+        }
       }
     }
 
@@ -710,14 +759,21 @@ function searchVectorChunks(db, {
 
     // 第二阶段：仅对裁剪后的少量 rowid 回表读取 chunk 正文与位置元数据。
     const rowIds = prunedVecRows.map((row) => row.rowId);
+    const chunkColumns = getTableColumns(db, 'rag_chunks');
+    const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
+    const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
+    const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
     const chunkRows = db.prepare(`
       SELECT
         c.id AS rowId,
         c.document_key AS documentKey,
         c.chunk_id AS chunkId,
         c.source_type AS sourceType,
+        ${selectChunkIndex}
         c.page_index AS pageIndex,
         c.block_id AS blockId,
+        ${selectSectionId}
+        ${selectSectionPath}
         c.text
       FROM rag_chunks c
       WHERE c.id IN (SELECT value FROM json_each(?))
@@ -736,8 +792,11 @@ function searchVectorChunks(db, {
         documentKey: chunk.documentKey,
         chunkId: chunk.chunkId,
         sourceType: chunk.sourceType,
+        ...(chunk.chunkIndex !== undefined ? { chunkIndex: chunk.chunkIndex } : {}),
         pageIndex: chunk.pageIndex ?? null,
         blockId: chunk.blockId ?? null,
+        ...(chunk.sectionId !== undefined ? { sectionId: chunk.sectionId } : {}),
+        ...(chunk.sectionPath !== undefined ? { sectionPath: chunk.sectionPath } : {}),
         text: chunk.text,
         score: vecRow.distance,
         vectorDistance: vecRow.distance,

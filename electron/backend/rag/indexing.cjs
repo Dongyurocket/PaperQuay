@@ -26,7 +26,8 @@ const RAG_SOURCE_TYPES = new Set(['mineru-markdown', 'pdf-text', 'note']);
 const RAG_SOURCE_MODES = new Set(['mineru-preferred', 'hybrid', 'mineru-markdown', 'pdf-text']);
 const DEFAULT_RAG_SOURCE_MODE = 'mineru-preferred';
 const MAX_AGENT_LOG_STRING_LENGTH = 4096;
-const DEFAULT_ORPHAN_STAGING_MAX_AGE_MS = 3600_000;
+const DEFAULT_ORPHAN_STAGING_MAX_AGE_MS = 24 * 3600_000;
+const DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS = 7 * 24 * 3600_000;
 
 function normalizeRagSourceMode(value) {
   const mode = cleanString(value);
@@ -821,9 +822,10 @@ function indexDocument(db, request) {
 
   return withTransaction(db, () => {
     const existing = getStatus(db, documentKey, sourceType);
+    // Preserve partially indexed chunks/FTS/vectors across retries after `failed`
+    // when sourceSignature, embeddingModelKey, and embeddingDimension still match.
     const shouldReset =
       !existing ||
-      existing.status === 'failed' ||
       existing.sourceSignature !== sourceSignature ||
       existing.embeddingModelKey !== embeddingModelKey ||
       existing.embeddingDimension !== dimension;
@@ -1002,28 +1004,53 @@ function reportFailure(db, request) {
   const failedAt = Date.now();
 
   return withTransaction(db, () => {
-    deleteDocumentSourceData(db, documentKey, sourceType);
-    rebuildDocumentVectors(db, documentKey);
+    const existing = getStatus(db, documentKey, sourceType);
+    const sameSourceConfig = Boolean(
+      existing &&
+      existing.sourceSignature === sourceSignature &&
+      existing.embeddingModelKey === embeddingModelKey,
+    );
+    const canPreserveProgress = Boolean(
+      sameSourceConfig &&
+      Number(existing.embeddingDimension) > 0 &&
+      Number(existing.indexedChunkCount) > 0,
+    );
+    const preservedChunkCount = canPreserveProgress ? countChunks(db, documentKey, sourceType) : 0;
+    const preservedDimension = canPreserveProgress && preservedChunkCount > 0
+      ? Number(existing.embeddingDimension) || 0
+      : 0;
+    const preservedIndexedAt = canPreserveProgress && preservedChunkCount > 0
+      ? Number(existing.indexedAt) || 0
+      : 0;
+    const totalChunkCount = normalizeNonNegativeInteger(
+      request?.totalChunkCount,
+      sameSourceConfig ? existing.totalChunkCount : preservedChunkCount,
+    );
+    const extractorVersion = normalizeBoundedString(request?.extractorVersion, 'extractorVersion')
+      || (sameSourceConfig ? existing.extractorVersion : null)
+      || null;
+
     upsertStatus(db, {
       documentKey,
       sourceType,
       title,
       sourceSignature,
       embeddingModelKey,
-      embeddingDimension: 0,
-      totalChunkCount: normalizeNonNegativeInteger(request?.totalChunkCount),
-      chunkCount: 0,
-      indexedChunkCount: 0,
-      indexedAt: 0,
+      embeddingDimension: preservedDimension,
+      totalChunkCount,
+      chunkCount: preservedChunkCount,
+      indexedChunkCount: preservedChunkCount,
+      indexedAt: preservedIndexedAt,
       status: 'failed',
       lastError: cleanString(request?.errorMessage) || 'RAG index failed',
       failedAt,
       retryAfterMs,
-      cooldownUntil: retryAfterMs ? failedAt + retryAfterMs : null,
-      extractorVersion: normalizeBoundedString(request?.extractorVersion, 'extractorVersion') || null,
-      rebuildError: null,
-      rebuildAttemptedAt: null,
+      cooldownUntil: retryAfterMs && retryAfterMs > 0 ? failedAt + retryAfterMs : null,
+      extractorVersion,
+      rebuildError: sameSourceConfig ? (existing.rebuildError ?? null) : null,
+      rebuildAttemptedAt: sameSourceConfig ? (existing.rebuildAttemptedAt ?? null) : null,
     });
+    rebuildDocumentVectors(db, documentKey);
   });
 }
 
@@ -1619,10 +1646,11 @@ function discardStagedRebuild(db, request) {
 }
 
 /**
- * 启动清理：按 (document_key, source_type) 联合匹配，清理两类超过心跳时间窗（默认 1 小时）的陈旧暂存：
+ * 启动清理：按 (document_key, source_type) 联合匹配，清理两类超过心跳时间窗（默认 24 小时）的陈旧暂存：
  * 1) 对应文献索引已不存在（孤儿暂存）；
  * 2) 对应 `rag_indexes` 已处于 `ready` 状态但遗留的未提交暂存 BLOB（例如重建中途被排除/异常中断）。
- * 近期活跃暂存受心跳时间窗保护，避免跨进程误删桌面端正在进行的建库。
+ * 近期活跃暂存受 24 小时时间窗保护；记录了 `rebuild_error` 的失败暂存任务受更长保护窗（默认 7 天）保护，
+ * 避免长文档重建失败后断点暂存被过早清空。
  */
 function cleanupOrphanStaging(db, options = {}) {
   const force = options?.force === true;
@@ -1630,10 +1658,19 @@ function cleanupOrphanStaging(db, options = {}) {
   const maxAgeMs = rawMaxAge !== undefined && rawMaxAge !== null && Number.isFinite(Number(rawMaxAge)) && Number(rawMaxAge) >= 0
     ? Number(rawMaxAge)
     : DEFAULT_ORPHAN_STAGING_MAX_AGE_MS;
+  const rawFailedRebuildMaxAge = options?.failedRebuildMaxAgeMs;
+  const failedRebuildMaxAgeMs =
+    rawFailedRebuildMaxAge !== undefined &&
+    rawFailedRebuildMaxAge !== null &&
+    Number.isFinite(Number(rawFailedRebuildMaxAge)) &&
+    Number(rawFailedRebuildMaxAge) >= 0
+      ? Number(rawFailedRebuildMaxAge)
+      : Math.max(maxAgeMs, DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS);
   const nowMs = options?.nowMs !== undefined && options?.nowMs !== null && Number.isFinite(Number(options.nowMs))
     ? Number(options.nowMs)
     : Date.now();
   const cutoff = nowMs - maxAgeMs;
+  const failedRebuildCutoff = nowMs - failedRebuildMaxAgeMs;
 
   try {
     withTransaction(db, () => {
@@ -1685,8 +1722,24 @@ function cleanupOrphanStaging(db, options = {}) {
         '  WHERE s.document_key = rag_index_staging_meta.document_key ' +
         '    AND s.source_type = rag_index_staging_meta.source_type ' +
         '    AND s.updated_at > ?' +
+        ') ' +
+        'AND NOT EXISTS (' +
+        '  SELECT 1 FROM rag_indexes r ' +
+        '  WHERE r.document_key = rag_index_staging_meta.document_key ' +
+        '    AND r.source_type = rag_index_staging_meta.source_type ' +
+        "    AND r.rebuild_error IS NOT NULL AND TRIM(r.rebuild_error) != '' " +
+        '    AND (' +
+        '      COALESCE(r.rebuild_attempted_at, 0) > ? ' +
+        '      OR rag_index_staging_meta.started_at > ? ' +
+        '      OR EXISTS (' +
+        '        SELECT 1 FROM rag_index_staging s ' +
+        '        WHERE s.document_key = rag_index_staging_meta.document_key ' +
+        '          AND s.source_type = rag_index_staging_meta.source_type ' +
+        '          AND s.updated_at > ?' +
+        '      )' +
+        '    )' +
         ')',
-      ).run(cutoff, cutoff);
+      ).run(cutoff, cutoff, failedRebuildCutoff, failedRebuildCutoff, failedRebuildCutoff);
 
       db.prepare(
         'DELETE FROM rag_index_staging ' +
@@ -1714,8 +1767,29 @@ function cleanupOrphanStaging(db, options = {}) {
         '  WHERE m.document_key = rag_index_staging.document_key ' +
         '    AND m.source_type = rag_index_staging.source_type ' +
         '    AND m.started_at > ?' +
+        ') ' +
+        'AND NOT EXISTS (' +
+        '  SELECT 1 FROM rag_indexes r ' +
+        '  WHERE r.document_key = rag_index_staging.document_key ' +
+        '    AND r.source_type = rag_index_staging.source_type ' +
+        "    AND r.rebuild_error IS NOT NULL AND TRIM(r.rebuild_error) != '' " +
+        '    AND (' +
+        '      COALESCE(r.rebuild_attempted_at, 0) > ? ' +
+        '      OR EXISTS (' +
+        '        SELECT 1 FROM rag_index_staging s2 ' +
+        '        WHERE s2.document_key = rag_index_staging.document_key ' +
+        '          AND s2.source_type = rag_index_staging.source_type ' +
+        '          AND s2.updated_at > ?' +
+        '      ) ' +
+        '      OR EXISTS (' +
+        '        SELECT 1 FROM rag_index_staging_meta m ' +
+        '        WHERE m.document_key = rag_index_staging.document_key ' +
+        '          AND m.source_type = rag_index_staging.source_type ' +
+        '          AND m.started_at > ?' +
+        '      )' +
+        '    )' +
         ')',
-      ).run(cutoff, cutoff);
+      ).run(cutoff, cutoff, failedRebuildCutoff, failedRebuildCutoff, failedRebuildCutoff);
     });
   } catch (error) {
     console.warn('[paperquay] Failed to clean orphan RAG staging rows.', toError(error));
@@ -2254,6 +2328,7 @@ function computeDetailedStorageStats(db, databasePath, options = {}) {
 }
 
 module.exports = {
+  DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS,
   DEFAULT_ORPHAN_STAGING_MAX_AGE_MS,
   DEFAULT_RAG_SOURCE_MODE,
   MAX_AGENT_LOG_STRING_LENGTH,

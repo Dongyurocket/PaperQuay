@@ -37,6 +37,9 @@ import {
   resolveSummaryOutputLanguage,
 } from '../../services/summarySource';
 import {
+  buildSummaryModelKey,
+} from './documentReaderSummarySource';
+import {
   buildLibraryPreviewSummaryRequest,
   hasExistingMineruOutput,
   loadReaderLibraryPreviewBlocks,
@@ -559,8 +562,9 @@ export function useReaderLibraryPreview({
         blocks,
         settings,
         l,
+        modelKey: buildSummaryModelKey(summaryModelPreset),
       }),
-    [l, settings],
+    [l, settings, summaryModelPreset],
   );
 
   const tryLoadSavedPreviewSummary = useCallback(
