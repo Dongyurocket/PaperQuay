@@ -42,7 +42,20 @@ import {
 } from '../documentReaderShared';
 import { formatQaContextStatus } from '../readerQaContext';
 import { readerQaStreamStore } from '../readerAssistantSidebarProps';
+import {
+  mergeRetrievalMetaIntoTrace,
+  type RagRetrievalTraceMetadata,
+} from '../readerRag';
 import type { ReaderTabState } from './readerTabContext';
+
+export {
+  attachRetrievalMetadataToQaContext, buildQaRerankConfig, buildRangeFilterFromQaDirectives,
+  evaluateQueryRewriteShortCircuit, extractRetrievalTraceMetadata, hasExplicitStructuralSignal,
+  isAmbiguousBarePronounQuestion, mergeRetrievalMetaIntoTrace, resolveQaQueryWithShortCircuit,
+  shouldShortCircuitQueryRewrite, type QaRerankPresetSlice, type QaRerankSettingsSlice,
+  type QueryRewriteShortCircuitDecision, type QueryRewriteShortCircuitOptions,
+  type RagRetrievalTraceMetadata,
+} from '../readerRag';
 
 export const MAX_QA_IMAGE_BYTES = 8 * 1024 * 1024;
 export const EMPTY_RETRIEVAL_STEPS: QaRetrievalStep[] = [];
@@ -636,13 +649,14 @@ export function createQaAdaptiveStreamTracker(params: {
   messageId: string;
   fallbackQaContext: DocumentChatQaContext;
   defaultMaxRounds: number;
+  initialRetrievalMeta?: Partial<RagRetrievalTraceMetadata>;
   isRequestCurrent: () => boolean;
   getAssistantMessage: () => DocumentChatMessage;
   setAssistantMessage: (next: DocumentChatMessage) => void;
   resetStreamedAnswer: () => void;
 }) {
   const {
-    sessionId, messageId, fallbackQaContext, defaultMaxRounds,
+    sessionId, messageId, fallbackQaContext, defaultMaxRounds, initialRetrievalMeta,
     isRequestCurrent, getAssistantMessage, setAssistantMessage, resetStreamedAnswer,
   } = params;
 
@@ -693,7 +707,7 @@ export function createQaAdaptiveStreamTracker(params: {
     onDraftTextToStep: (round: number, text: string) => {
       if (!isRequestCurrent()) return;
       currentRetrievalDraftNotes = [...currentRetrievalDraftNotes, { round, text: text.slice(0, 400) }];
-      const draftTrace: QaRetrievalTrace = {
+      const draftTrace: QaRetrievalTrace = mergeRetrievalMetaIntoTrace({
         ...(finalRetrievalTrace ?? {
           mode: 'adaptive',
           roundsUsed: currentRetrievalRound || round,
@@ -706,7 +720,7 @@ export function createQaAdaptiveStreamTracker(params: {
         }),
         steps: currentRetrievalSteps,
         roundNotes: currentRetrievalDraftNotes,
-      };
+      }, initialRetrievalMeta);
       resetStreamedAnswer();
       readerQaStreamStore.update(sessionId, messageId, '', {
         retrievalDraftNotes: currentRetrievalDraftNotes,
@@ -727,11 +741,11 @@ export function createQaAdaptiveStreamTracker(params: {
       if (!isRequestCurrent()) return;
       if (finalCitations) updateStreamingCitations(finalCitations);
       if (retrievalTrace) {
-        finalRetrievalTrace = {
+        finalRetrievalTrace = mergeRetrievalMetaIntoTrace({
           ...retrievalTrace,
           ...(fallbackReason ? { fallbackReason } : {}),
           ...(provenanceSummary ? { provenanceSummary } : {}),
-        };
+        }, initialRetrievalMeta);
         setAssistantMessage({ ...getAssistantMessage(), retrievalTrace: finalRetrievalTrace });
         readerQaStreamStore.updateMeta(sessionId, messageId, {
           retrievalTrace: finalRetrievalTrace,

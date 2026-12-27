@@ -1,15 +1,24 @@
+const fs = require('node:fs');
 const { cleanString, toError } = require('../utils.cjs');
+const { createAppSettingsStore, resolveRerankSettings } = require('../appSettings.cjs');
 const { comparablePath } = require('../../shared/pathUtils.cjs');
 const { paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
+const { estimateTextTokens } = require('../../../src/shared/qaTokenEstimate.cjs');
 const {
   buildFtsMatchQuery,
+  buildLayeredFtsMatchQueries,
   computeQueryTermCoverage,
   dedupeCrossSourceByPage,
   applyPerPaperDiversityQuota,
+  extractShortCoreTerms,
+  scoreChunkByExactQuerySignals,
+  stripChunkMetadataHeader,
 } = require('../../../src/shared/ragQueryUtils.cjs');
 const {
   assembleNeighborSnippets,
+  detectStrongLexicalSignal,
   getTableColumns,
+  normalizeRangeFilter,
   ragResultKey,
   rrfFuse,
   searchFtsChunks,
@@ -19,9 +28,14 @@ const {
 } = require('../../shared/ragSearch.cjs');
 const {
   getVectorTableSchemaInfo,
+  hasChunkXrefsTable,
   hasVectorTable,
   quantizeFloat32ToInt8,
 } = require('./schema.cjs');
+const {
+  rerankCandidates,
+  rerankWithLlmListwise,
+} = require('./rerank.cjs');
 const {
   decodeEmbeddingValue,
   getStatus,
@@ -37,6 +51,12 @@ const {
 
 const MAX_RAG_RETRIEVAL_TOP_K = 100;
 const MAX_CONTEXT_NEIGHBORS = 8;
+const DEFAULT_RRF_POOL_MIN = 35;
+const DEFAULT_RRF_POOL_MAX = 40;
+const DEFAULT_MAX_XREF_ITEMS = 4;
+const DEFAULT_MAX_XREF_TOKENS = 1200;
+const DEFAULT_MAX_AUTO_MERGE_TOKENS = 1200;
+const MAX_SECTION_XREF_TOKENS = 350;
 // S5-GRAPH-2：文档相似度是 O(n^2) 热点。候选向量集与输出边数都有上限，
 // 超过上限时按 document_key 升序确定性地截断，再做 top-K 保留。
 const DEFAULT_MAX_SIMILARITY_CANDIDATES = 2000;
@@ -1070,7 +1090,74 @@ function parseSourceTypesJson(value) {
   }
 }
 
-function retrieveVectorChunks(db, { documentKey, documentKeys, sourceType, queryEmbedding, dimension, limit, modelKey, sourceSignature, excludedDocumentKeys }) {
+function createRerankConfigResolver(appPaths, options = {}) {
+  if (typeof options?.resolveRerankConfig === 'function') {
+    return options.resolveRerankConfig;
+  }
+  const configPath = typeof appPaths?.configPath === 'string' ? appPaths.configPath.trim() : '';
+  if (!configPath) {
+    return null;
+  }
+  let settingsStore = null;
+  return (overrides = {}) => {
+    try {
+      if (!fs.existsSync(configPath)) {
+        return overrides;
+      }
+      if (!settingsStore) {
+        settingsStore = createAppSettingsStore({ appPaths });
+      }
+      return resolveRerankSettings(settingsStore, overrides);
+    } catch {
+      return overrides;
+    }
+  };
+}
+
+function extractRangeOptions(request) {
+  return {
+    pageStart: request?.pageStart ?? null,
+    pageEnd: request?.pageEnd ?? null,
+    sectionIds: Array.isArray(request?.sectionIds) ? request.sectionIds : null,
+    sectionPathPrefix: request?.sectionPathPrefix ?? null,
+  };
+}
+
+function normalizeSectionPathArray(value) {
+  if (Array.isArray(value)) {
+    const cleaned = value.filter((part) => typeof part === 'string' && part.trim()).map((part) => part.trim());
+    return cleaned.length > 0 ? cleaned : null;
+  }
+  return parseStoredSectionPath(value);
+}
+
+function computeRrfCandidatePoolLimit(topK, { expanded = false } = {}) {
+  const safeTopK = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(1, normalizeNonNegativeInteger(topK, 6)));
+  if (!expanded) {
+    return Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(safeTopK, safeTopK * 2));
+  }
+  const targetPool = Math.max(
+    DEFAULT_RRF_POOL_MIN,
+    Math.min(DEFAULT_RRF_POOL_MAX, Math.max(safeTopK * 4, DEFAULT_RRF_POOL_MIN)),
+  );
+  return Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(safeTopK * 2, targetPool));
+}
+
+function retrieveVectorChunks(db, {
+  documentKey,
+  documentKeys,
+  sourceType,
+  queryEmbedding,
+  dimension,
+  limit,
+  modelKey,
+  sourceSignature,
+  excludedDocumentKeys,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = null,
+}) {
   if (!hasVectorTable(db, dimension)) {
     return [];
   }
@@ -1087,10 +1174,28 @@ function retrieveVectorChunks(db, { documentKey, documentKeys, sourceType, query
     sourceSignature,
     excludedDocumentKeys,
     requireReady: true,
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
   });
 }
 
-function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimension, limit, modelKey, sourceSignature, excludedDocumentKeys }, ftsAvailable) {
+function searchFts(db, {
+  documentKey,
+  documentKeys,
+  sourceType,
+  queryText,
+  dimension,
+  limit,
+  modelKey,
+  sourceSignature,
+  excludedDocumentKeys,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = null,
+}, ftsAvailable) {
   const exactRows = searchExactSignalChunks(db, {
     queryText,
     documentKey,
@@ -1102,6 +1207,10 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
     dimension,
     modelKey,
     sourceSignature,
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
   });
 
   if (!ftsAvailable) {
@@ -1110,7 +1219,8 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
       : { rows: [], ftsRows: [], exactRows: [], status: 'unavailable' };
   }
 
-  const matchQuery = buildFtsMatchQuery(queryText);
+  const matchQueries = buildLayeredFtsMatchQueries(queryText);
+  const matchQuery = matchQueries[matchQueries.length - 1] || buildFtsMatchQuery(queryText);
 
   if (!matchQuery) {
     return exactRows.length > 0
@@ -1120,6 +1230,8 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
 
   const result = searchFtsChunks(db, {
     matchQuery,
+    queryText,
+    matchQueries,
     documentKey,
     documentKeys,
     sourceType,
@@ -1129,6 +1241,10 @@ function searchFts(db, { documentKey, documentKeys, sourceType, queryText, dimen
     dimension,
     modelKey,
     sourceSignature,
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
   });
 
   if (result.status === 'failed') {
@@ -1224,10 +1340,11 @@ function resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType = n
   };
 }
 
-function emptyScopedRetrievalResult(request, scope, sourceType) {
+function emptyScopedRetrievalResult(request, scope, sourceType, extraDiagnostics = null) {
   if (request?.includeDiagnostics !== true) {
     return [];
   }
+  const rangeFilter = normalizeRangeFilter(extractRangeOptions(request));
   const indexCoverage = request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note'
     ? {
       total: scope.coverageKeys.length,
@@ -1240,77 +1357,657 @@ function emptyScopedRetrievalResult(request, scope, sourceType) {
     results: [],
     ftsStatus: 'not-queried',
     ftsHitCount: 0,
+    ...(extraDiagnostics
+      ? {
+        strongLexicalSignal: false,
+        strongLexicalReason: null,
+        rangeFiltered: rangeFilter.active,
+        ...extraDiagnostics,
+      }
+      : (rangeFilter.active
+        ? {
+          strongLexicalSignal: false,
+          strongLexicalReason: null,
+          rangeFiltered: true,
+        }
+        : {})),
     ...(indexCoverage ? { indexCoverage } : {}),
   };
+}
+
+function buildMergedPassageText(rows) {
+  /** @type {string[]} */
+  const parts = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const raw = typeof rows[index]?.text === 'string' ? rows[index].text.trim() : '';
+    if (!raw) continue;
+    if (index === 0) {
+      parts.push(raw);
+    } else {
+      const stripped = stripChunkMetadataHeader(raw).trim();
+      if (stripped) parts.push(stripped);
+    }
+  }
+  return parts.join('\n\n');
+}
+
+function mergeChannelsUnion(chunks) {
+  const order = ['vector', 'fts', 'exact'];
+  const present = new Set();
+  for (const item of chunks) {
+    if (!Array.isArray(item?.channels)) continue;
+    for (const ch of item.channels) {
+      present.add(ch);
+    }
+  }
+  const merged = order.filter((ch) => present.has(ch));
+  for (const ch of present) {
+    if (!merged.includes(ch)) merged.push(ch);
+  }
+  return merged;
+}
+
+/**
+ * Post-rerank / post-ranking context expansion (MUST run strictly AFTER reranking
+ * or final ranking — NEVER before):
+ *
+ * 1) Same-subsection bounded Auto-Merge: groups ranked non-xref chunks by
+ *    `(documentKey, sourceType, sectionId)`; when a subsection has >=2 hits AND
+ *    (hitCount / totalSubsectionChunks > 0.5 OR totalSubsectionTokens <= maxAutoMergeTokens),
+ *    fetches ordered subsection chunks (capped at `maxAutoMergeTokens = 1200`), merges
+ *    them in section order preserving `blockId`/`pageIndex`/`sectionId`/`sectionPath`,
+ *    tags `autoMerged: true` and `mergedChunkIds`, and replaces the constituent hits in place.
+ * 2) 1-hop `rag_chunk_xrefs` expansion: queries `rag_chunk_xrefs` (table-existence guarded)
+ *    for `equation`/`table`/`figure` (and small `section`) targets, skipping already-present
+ *    chunks and any `excludedDocumentKeys`, appending up to `maxXrefItems = 4` items and
+ *    `maxXrefTokens = 1200` estimated tokens tagged with `xrefExpanded: true`,
+ *    `xrefSourceChunkId`, `xrefTargetKind`, `xrefTargetLabel`.
+ *
+ * @param {any} db
+ * @param {Record<string, any>} [options]
+ */
+function expandPostRerankContext(db, {
+  chunks = [],
+  documentKey = null,
+  sourceType = null,
+  excludedDocumentKeys = new Set(),
+  maxXrefItems = DEFAULT_MAX_XREF_ITEMS,
+  maxXrefTokens = DEFAULT_MAX_XREF_TOKENS,
+  maxAutoMergeTokens = DEFAULT_MAX_AUTO_MERGE_TOKENS,
+  enableXrefExpansion = true,
+  enableAutoMerge = true,
+} = {}) {
+  const inputChunks = Array.isArray(chunks) ? chunks : [];
+  if (inputChunks.length === 0) {
+    return { results: [], xrefAddedCount: 0, autoMergedCount: 0, xrefTokensUsed: 0 };
+  }
+
+  const excluded = expandExcludedDocumentKeys(excludedDocumentKeys);
+  const scopedDocKey = cleanString(documentKey) || null;
+  const scopedSourceType = sourceType ? normalizeSourceType(sourceType) : null;
+  const safeMaxXrefItems = Math.max(0, Math.min(20, normalizeNonNegativeInteger(maxXrefItems, DEFAULT_MAX_XREF_ITEMS)));
+  const safeMaxXrefTokens = Math.max(0, Math.min(8000, normalizeNonNegativeInteger(maxXrefTokens, DEFAULT_MAX_XREF_TOKENS)));
+  const safeMaxAutoMergeTokens = Math.max(0, Math.min(8000, normalizeNonNegativeInteger(maxAutoMergeTokens, DEFAULT_MAX_AUTO_MERGE_TOKENS)));
+
+  // ADR-0003 defense-in-depth: never process or leak excluded documents.
+  const allowedChunks = inputChunks.filter((chunk) => {
+    const docKey = cleanString(chunk?.documentKey || chunk?.paperId);
+    const srcType = cleanString(chunk?.sourceType);
+    if (!docKey || !srcType) return true;
+    if (srcType !== 'note' && isDocumentKeyExcluded(docKey, excluded)) return false;
+    return true;
+  });
+
+  if (allowedChunks.length === 0) {
+    return { results: [], xrefAddedCount: 0, autoMergedCount: 0, xrefTokensUsed: 0 };
+  }
+
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const hasGeneration = chunkColumns.has('generation_id');
+  const hasSectionId = chunkColumns.has('section_id');
+  const hasSectionPath = chunkColumns.has('section_path');
+  const hasChunkIndex = chunkColumns.has('chunk_index');
+
+  // Batch-lookup DB rowids and section metadata for all ranked input chunks.
+  /** @type {Map<string, any>} */
+  const dbMetaByKey = new Map();
+  const lookupConditions = [];
+  /** @type {any[]} */
+  const lookupParams = [];
+  const lookupKeys = new Set();
+
+  for (const chunk of allowedChunks) {
+    const docKey = cleanString(chunk?.documentKey || chunk?.paperId);
+    const srcType = cleanString(chunk?.sourceType);
+    const chunkId = cleanString(chunk?.chunkId);
+    if (!docKey || !srcType || !chunkId) continue;
+    const key = ragResultKey({ documentKey: docKey, sourceType: srcType, chunkId });
+    if (lookupKeys.has(key)) continue;
+    lookupKeys.add(key);
+    lookupConditions.push('(document_key = ? AND source_type = ? AND chunk_id = ?)');
+    lookupParams.push(docKey, srcType, chunkId);
+  }
+
+  if (lookupConditions.length > 0) {
+    try {
+      const metaRows = db.prepare(`
+        SELECT
+          id AS rowId,
+          document_key AS documentKey,
+          source_type AS sourceType,
+          chunk_id AS chunkId,
+          ${hasChunkIndex ? 'chunk_index' : 'NULL'} AS chunkIndex,
+          page_index AS pageIndex,
+          block_id AS blockId,
+          ${hasGeneration ? 'generation_id' : "''"} AS generationId,
+          ${hasSectionId ? 'section_id' : 'NULL'} AS sectionId,
+          ${hasSectionPath ? 'section_path' : 'NULL'} AS sectionPath
+        FROM rag_chunks
+        WHERE ${lookupConditions.join(' OR ')}
+      `).all(...lookupParams);
+
+      for (const row of metaRows) {
+        dbMetaByKey.set(ragResultKey(row), row);
+      }
+    } catch (error) {
+      console.warn('[paperquay] Post-rerank metadata lookup failed:', toError(error));
+    }
+  }
+
+  /** @type {Set<string>} */
+  const presentKeys = new Set();
+  for (const chunk of allowedChunks) {
+    presentKeys.add(ragResultKey(chunk));
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 1 (Auto-Merge): Same-subsection bounded merging of fragmented hits
+  // -------------------------------------------------------------------------
+  let autoMergedCount = 0;
+  /** @type {Array<Record<string, any>>} */
+  let mergedList = allowedChunks.slice();
+
+  if (enableAutoMerge !== false && safeMaxAutoMergeTokens > 0 && hasSectionId) {
+    /** @type {Map<string, Array<{ listIndex: number; chunk: Record<string, any>; meta: any }>>} */
+    const sectionGroups = new Map();
+
+    for (let i = 0; i < allowedChunks.length; i += 1) {
+      const chunk = allowedChunks[i];
+      if (chunk?.xrefExpanded === true || chunk?.autoMerged === true) continue;
+      const key = ragResultKey(chunk);
+      const meta = dbMetaByKey.get(key);
+      const docKey = cleanString(chunk?.documentKey || chunk?.paperId);
+      const srcType = cleanString(chunk?.sourceType);
+      const sectionId = cleanString(meta?.sectionId ?? chunk?.sectionId);
+      if (!docKey || !srcType || !sectionId) continue;
+      if (srcType === 'pdf-text' && /^page:\d+$/.test(sectionId)) continue;
+      if (srcType !== 'note' && isDocumentKeyExcluded(docKey, excluded)) continue;
+      const generationId = hasGeneration ? (meta?.generationId ?? '') : '';
+      const groupKey = JSON.stringify([docKey, srcType, generationId, sectionId]);
+      const bucket = sectionGroups.get(groupKey) ?? [];
+      bucket.push({ listIndex: i, chunk, meta });
+      sectionGroups.set(groupKey, bucket);
+    }
+
+    /** @type {Map<number, Record<string, any>>} */
+    const replacementsByIndex = new Map();
+    /** @type {Set<number>} */
+    const removedIndices = new Set();
+
+    const sectionSql = `
+      SELECT
+        id AS rowId,
+        document_key AS documentKey,
+        source_type AS sourceType,
+        chunk_id AS chunkId,
+        ${hasChunkIndex ? 'chunk_index' : 'id'} AS chunkIndex,
+        page_index AS pageIndex,
+        block_id AS blockId,
+        ${hasSectionId ? 'section_id' : 'NULL'} AS sectionId,
+        ${hasSectionPath ? 'section_path' : 'NULL'} AS sectionPath,
+        text
+      FROM rag_chunks
+      WHERE document_key = ?
+        AND source_type = ?
+        ${hasGeneration ? 'AND generation_id = ?' : ''}
+        AND section_id = ?
+      ORDER BY ${hasChunkIndex ? 'chunk_index ASC,' : ''} id ASC
+    `;
+    const selectSectionStmt = db.prepare(sectionSql);
+
+    for (const group of sectionGroups.values()) {
+      if (group.length < 2) continue;
+      const anchor = group[0];
+      const docKey = cleanString(anchor.chunk?.documentKey || anchor.chunk?.paperId);
+      const srcType = cleanString(anchor.chunk?.sourceType);
+      const sectionId = cleanString(anchor.meta?.sectionId ?? anchor.chunk?.sectionId);
+      const generationId = hasGeneration ? (anchor.meta?.generationId ?? '') : '';
+
+      /** @type {Array<Record<string, any>>} */
+      let sectionRows = [];
+      try {
+        sectionRows = hasGeneration
+          ? selectSectionStmt.all(docKey, srcType, generationId, sectionId)
+          : selectSectionStmt.all(docKey, srcType, sectionId);
+      } catch (error) {
+        console.warn('[paperquay] Auto-merge subsection lookup failed:', toError(error));
+        continue;
+      }
+
+      if (sectionRows.length < 2) continue;
+      const hitRatio = group.length / sectionRows.length;
+      const fullSectionText = buildMergedPassageText(sectionRows);
+      const fullSectionTokens = estimateTextTokens(fullSectionText);
+      const shouldMerge = hitRatio > 0.5 || fullSectionTokens <= safeMaxAutoMergeTokens;
+      if (!shouldMerge) continue;
+
+      /** @type {Array<Record<string, any>>} */
+      let selectedRows = [];
+      if (fullSectionTokens <= safeMaxAutoMergeTokens) {
+        selectedRows = sectionRows;
+      } else {
+        // Section exceeds token cap but hitRatio > 0.5: grow a contiguous section-ordered
+        // window around the highest-ranked hit covering as many constituent hits as fit.
+        const hitChunkIds = new Set(group.map((entry) => cleanString(entry.chunk?.chunkId)));
+        const anchorPos = sectionRows.findIndex((row) => row.chunkId === cleanString(anchor.chunk?.chunkId));
+        if (anchorPos < 0) continue;
+        if (estimateTextTokens(buildMergedPassageText([sectionRows[anchorPos]])) > safeMaxAutoMergeTokens) {
+          continue;
+        }
+        let left = anchorPos;
+        let right = anchorPos;
+        const hitPositions = sectionRows
+          .map((row, idx) => (hitChunkIds.has(row.chunkId) ? idx : -1))
+          .filter((idx) => idx >= 0);
+
+        for (;;) {
+          const canLeft = left > 0;
+          const canRight = right < sectionRows.length - 1;
+          if (!canLeft && !canRight) break;
+
+          const leftHasUncoveredHit = hitPositions.some((pos) => pos < left);
+          const rightHasUncoveredHit = hitPositions.some((pos) => pos > right);
+          const tryOrder = [];
+          if (canLeft && leftHasUncoveredHit && !(canRight && rightHasUncoveredHit)) {
+            tryOrder.push('left', 'right');
+          } else if (canRight && rightHasUncoveredHit && !(canLeft && leftHasUncoveredHit)) {
+            tryOrder.push('right', 'left');
+          } else if (canRight && !canLeft) {
+            tryOrder.push('right');
+          } else if (canLeft && !canRight) {
+            tryOrder.push('left');
+          } else {
+            // Both sides available: prefer direct hit neighbor, otherwise expand symmetrically.
+            const nextLeftIsHit = hitChunkIds.has(sectionRows[left - 1].chunkId);
+            const nextRightIsHit = hitChunkIds.has(sectionRows[right + 1].chunkId);
+            if (nextLeftIsHit && !nextRightIsHit) {
+              tryOrder.push('left', 'right');
+            } else {
+              tryOrder.push('right', 'left');
+            }
+          }
+
+          let expanded = false;
+          for (const dir of tryOrder) {
+            const nextLeft = dir === 'left' ? left - 1 : left;
+            const nextRight = dir === 'right' ? right + 1 : right;
+            if (nextLeft < 0 || nextRight >= sectionRows.length) continue;
+            const candidateTokens = estimateTextTokens(
+              buildMergedPassageText(sectionRows.slice(nextLeft, nextRight + 1)),
+            );
+            if (candidateTokens <= safeMaxAutoMergeTokens) {
+              left = nextLeft;
+              right = nextRight;
+              expanded = true;
+              break;
+            }
+          }
+          if (!expanded) break;
+        }
+        selectedRows = sectionRows.slice(left, right + 1);
+      }
+
+      if (selectedRows.length < 2) continue;
+      const selectedChunkIdSet = new Set(selectedRows.map((row) => row.chunkId));
+      const coveredGroup = group.filter((entry) => selectedChunkIdSet.has(cleanString(entry.chunk?.chunkId)));
+      if (coveredGroup.length < 2) continue;
+
+      const mergedText = buildMergedPassageText(selectedRows);
+      if (!mergedText || estimateTextTokens(mergedText) > safeMaxAutoMergeTokens) continue;
+
+      const primaryEntry = coveredGroup[0];
+      const primaryChunk = primaryEntry.chunk;
+      const mergedChunkIds = selectedRows.map((row) => row.chunkId);
+      const mergedChannels = mergeChannelsUnion(coveredGroup.map((entry) => entry.chunk));
+      const rerankScores = coveredGroup
+        .map((entry) => entry.chunk?.rerankScore)
+        .filter((val) => typeof val === 'number' && Number.isFinite(val));
+      const bestRerankScore = rerankScores.length > 0 ? Math.max(...rerankScores) : primaryChunk.rerankScore;
+      const sectionPath = normalizeSectionPathArray(primaryChunk.sectionPath)
+        ?? normalizeSectionPathArray(selectedRows[0]?.sectionPath);
+
+      const { snippet: _droppedSnippet, ...basePrimaryChunk } = primaryChunk;
+      /** @type {Record<string, any>} */
+      const mergedItem = {
+        ...basePrimaryChunk,
+        text: mergedText,
+        pageIndex: primaryChunk.pageIndex ?? selectedRows[0]?.pageIndex ?? null,
+        blockId: primaryChunk.blockId ?? selectedRows[0]?.blockId ?? null,
+        sectionId,
+        ...(sectionPath ? { sectionPath } : {}),
+        ...(mergedChannels.length > 0 ? { channels: mergedChannels } : {}),
+        ...(bestRerankScore !== undefined ? { rerankScore: bestRerankScore } : {}),
+        autoMerged: true,
+        mergedChunkIds,
+      };
+
+      replacementsByIndex.set(primaryEntry.listIndex, mergedItem);
+      for (let idx = 1; idx < coveredGroup.length; idx += 1) {
+        removedIndices.add(coveredGroup[idx].listIndex);
+      }
+      for (const row of selectedRows) {
+        presentKeys.add(ragResultKey({ documentKey: docKey, sourceType: srcType, chunkId: row.chunkId }));
+      }
+      autoMergedCount += 1;
+    }
+
+    if (autoMergedCount > 0) {
+      mergedList = [];
+      for (let i = 0; i < allowedChunks.length; i += 1) {
+        if (removedIndices.has(i)) continue;
+        mergedList.push(replacementsByIndex.get(i) ?? allowedChunks[i]);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Step 2 (1-hop Xref Expansion): rag_chunk_xrefs equation/table/figure/(small section)
+  // -------------------------------------------------------------------------
+  /** @type {Array<Record<string, any>>} */
+  const xrefAdded = [];
+  let xrefTokensUsed = 0;
+
+  if (
+    enableXrefExpansion !== false &&
+    safeMaxXrefItems > 0 &&
+    safeMaxXrefTokens > 0 &&
+    hasChunkXrefsTable(db)
+  ) {
+    /** @type {Array<{ rowId: number; documentKey: string; sourceType: string; chunk: Record<string, any> }>} */
+    const orderedSources = [];
+    const seenSrcRowIds = new Set();
+
+    for (const chunk of allowedChunks) {
+      if (chunk?.xrefExpanded === true) continue;
+      const meta = dbMetaByKey.get(ragResultKey(chunk));
+      const rowId = Number(meta?.rowId);
+      if (!Number.isSafeInteger(rowId) || rowId <= 0 || seenSrcRowIds.has(rowId)) continue;
+      const docKey = cleanString(meta?.documentKey || chunk?.documentKey || chunk?.paperId);
+      const srcType = cleanString(meta?.sourceType || chunk?.sourceType);
+      if (!docKey || !srcType) continue;
+      if (scopedDocKey && docKey !== scopedDocKey) continue;
+      if (scopedSourceType && srcType !== scopedSourceType) continue;
+      if (srcType !== 'note' && isDocumentKeyExcluded(docKey, excluded)) continue;
+      seenSrcRowIds.add(rowId);
+      orderedSources.push({ rowId, documentKey: docKey, sourceType: srcType, chunk });
+    }
+
+    if (orderedSources.length > 0) {
+      try {
+        const selectChunkIndex = hasChunkIndex ? 't.chunk_index AS chunkIndex,' : '';
+        const selectSectionId = hasSectionId ? 't.section_id AS sectionId,' : '';
+        const selectSectionPath = hasSectionPath ? 't.section_path AS sectionPath,' : '';
+        const edgeRows = db.prepare(`
+          SELECT
+            x.document_key AS documentKey,
+            x.source_type AS sourceType,
+            x.src_chunk_id AS srcRowId,
+            x.target_kind AS targetKind,
+            x.target_label AS targetLabel,
+            t.chunk_id AS chunkId,
+            ${selectChunkIndex}
+            t.page_index AS pageIndex,
+            t.block_id AS blockId,
+            ${selectSectionId}
+            ${selectSectionPath}
+            t.text AS text
+          FROM rag_chunk_xrefs x
+          JOIN rag_chunks t ON t.id = x.target_chunk_id
+          WHERE x.src_chunk_id IN (SELECT value FROM json_each(?))
+            AND x.target_kind IN ('equation', 'table', 'figure', 'section')
+          ORDER BY
+            CASE x.target_kind
+              WHEN 'equation' THEN 0
+              WHEN 'table' THEN 1
+              WHEN 'figure' THEN 2
+              ELSE 3
+            END ASC,
+            x.id ASC
+        `).all(JSON.stringify(orderedSources.map((s) => s.rowId)));
+
+        /** @type {Map<number, Array<Record<string, any>>>} */
+        const edgesBySrcRowId = new Map();
+        for (const edge of edgeRows) {
+          const srcRowId = Number(edge.srcRowId);
+          const list = edgesBySrcRowId.get(srcRowId) ?? [];
+          list.push(edge);
+          edgesBySrcRowId.set(srcRowId, list);
+        }
+
+        for (const source of orderedSources) {
+          if (xrefAdded.length >= safeMaxXrefItems) break;
+          const edges = edgesBySrcRowId.get(source.rowId);
+          if (!edges || edges.length === 0) continue;
+
+          for (const edge of edges) {
+            if (xrefAdded.length >= safeMaxXrefItems) break;
+            const docKey = cleanString(edge.documentKey);
+            const srcType = cleanString(edge.sourceType);
+            if (docKey !== source.documentKey || srcType !== source.sourceType) continue;
+            if (scopedDocKey && docKey !== scopedDocKey) continue;
+            if (scopedSourceType && srcType !== scopedSourceType) continue;
+            if (srcType !== 'note' && isDocumentKeyExcluded(docKey, excluded)) continue;
+
+            const targetKey = ragResultKey({ documentKey: docKey, sourceType: srcType, chunkId: edge.chunkId });
+            if (presentKeys.has(targetKey)) continue;
+
+            const text = typeof edge.text === 'string' ? edge.text : '';
+            const tokens = estimateTextTokens(text);
+            if (edge.targetKind === 'section' && tokens > MAX_SECTION_XREF_TOKENS) continue;
+            if (xrefTokensUsed + tokens > safeMaxXrefTokens) continue;
+
+            const parsedSectionPath = normalizeSectionPathArray(edge.sectionPath);
+            xrefAdded.push({
+              documentKey: docKey,
+              chunkId: edge.chunkId,
+              sourceType: srcType,
+              ...(edge.chunkIndex !== undefined ? { chunkIndex: edge.chunkIndex } : {}),
+              pageIndex: edge.pageIndex ?? null,
+              blockId: edge.blockId ?? null,
+              ...(edge.sectionId !== undefined ? { sectionId: edge.sectionId } : {}),
+              ...(parsedSectionPath ? { sectionPath: parsedSectionPath } : {}),
+              text,
+              score: Number(source.chunk?.score) || 1,
+              xrefExpanded: true,
+              xrefSourceChunkId: source.chunk?.chunkId ?? null,
+              xrefTargetKind: edge.targetKind,
+              xrefTargetLabel: edge.targetLabel,
+            });
+            presentKeys.add(targetKey);
+            xrefTokensUsed += tokens;
+          }
+        }
+      } catch (error) {
+        console.warn('[paperquay] 1-hop xref expansion failed:', toError(error));
+      }
+    }
+  }
+
+  return {
+    results: [...mergedList, ...xrefAdded],
+    xrefAddedCount: xrefAdded.length,
+    autoMergedCount,
+    xrefTokensUsed,
+  };
+}
+
+function computeIndexCoverage(db, request, scope, { sourceType, dimension, modelKey, sourceSignature }) {
+  if (request?.includeIndexCoverage !== true || !scope.coverageKeys || sourceType === 'note') {
+    return undefined;
+  }
+  const keys = scope.coverageKeys;
+  const eligible = scope.documentKeys ?? [];
+  const hasLexicalReadyCol = getTableColumns(db, 'rag_indexes').has('lexical_ready_at');
+  const readyClause = hasLexicalReadyCol
+    ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
+    : "status = 'ready'";
+  const clauses = [readyClause, "source_type IN ('mineru-markdown', 'pdf-text')", 'document_key IN (SELECT value FROM json_each(?))'];
+  /** @type {any[]} */
+  const args = [JSON.stringify(eligible)];
+  if (dimension !== null && dimension !== undefined) {
+    clauses.push(
+      hasLexicalReadyCol
+        ? '(embedding_dimension = ? OR (lexical_ready_at IS NOT NULL AND embedding_dimension = 0))'
+        : 'embedding_dimension = ?',
+    );
+    args.push(dimension);
+  }
+  if (sourceType) {
+    clauses.push('source_type = ?');
+    args.push(sourceType);
+  }
+  if (modelKey) {
+    clauses.push('embedding_model_key = ?');
+    args.push(modelKey);
+  }
+  if (sourceSignature) {
+    clauses.push('source_signature = ?');
+    args.push(sourceSignature);
+  }
+  const ready = Number(
+    db.prepare(`SELECT COUNT(DISTINCT document_key) AS count FROM rag_indexes WHERE ${clauses.join(' AND ')}`).get(...args).count,
+  );
+  return {
+    total: keys.length,
+    excluded: keys.length - eligible.length,
+    ready,
+    unavailable: eligible.length - ready,
+  };
+}
+
+function attachOptionalNeighborSnippets(db, results, includeNeighborSnippets) {
+  if (includeNeighborSnippets !== true || results.length === 0) {
+    return results;
+  }
+  const snippetTargets = results.filter((row) => row?.autoMerged !== true);
+  if (snippetTargets.length === 0) return results;
+  const snippets = assembleNeighborSnippets(db, snippetTargets);
+  return results.map((row) => {
+    if (row?.autoMerged === true) return row;
+    const snippet = snippets.get(ragResultKey(row));
+    return snippet && snippet !== row.text ? { ...row, snippet } : row;
+  });
 }
 
 function retrieveKeywordChunks(db, request, ftsAvailable) {
   const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
   const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
   const topK = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)));
+  const rangeOpts = extractRangeOptions(request);
+  const rangeFilter = normalizeRangeFilter(rangeOpts);
   const scope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
   if (scope.isEmpty) return emptyScopedRetrievalResult(request, scope, sourceType);
   const { documentKey, documentKeys } = scope;
   const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
+  const modelKey = cleanString(request?.embeddingModelKey || request?.modelKey) || null;
+  const sourceSignature = cleanString(request?.sourceSignature) || null;
   const fts = searchFts(db, {
-    documentKey, documentKeys, sourceType, queryText,
+    documentKey,
+    documentKeys,
+    sourceType,
+    queryText,
     dimension: null,
-    modelKey: cleanString(request?.embeddingModelKey || request?.modelKey) || null,
-    sourceSignature: cleanString(request?.sourceSignature) || null,
+    modelKey,
+    sourceSignature,
     excludedDocumentKeys,
     limit: Math.min(MAX_RAG_RETRIEVAL_TOP_K, topK * 4),
+    ...rangeOpts,
   }, ftsAvailable);
+
+  const lexicalSignal = detectStrongLexicalSignal({
+    ftsRows: fts.ftsRows,
+    exactRows: fts.exactRows,
+    queryText,
+  });
+  const shortCoreTerms = extractShortCoreTerms(queryText);
   const ftsKeys = new Set(fts.ftsRows.map(ragResultKey));
   const exactKeys = new Set(fts.exactRows.map(ragResultKey));
-  // RAG-09: `searchFtsChunks` and `searchExactSignalChunks` now project chunk_index
-  // and section_path in a single query, eliminating per-row N+1 metadata lookups.
+  // RAG-09: `searchFtsChunks` and `searchExactSignalChunks` project chunk_index,
+  // section_id, and section_path in a single query, eliminating per-row N+1 metadata lookups.
   const candidates = fts.rows
-    .filter((row) => row.sourceType !== 'note' && !excludedDocumentKeys.has(row.documentKey))
-    .map((row) => ({
-      ...row,
-      chunkIndex: row.chunkIndex,
-      sectionPath: Array.isArray(row.sectionPath)
-        ? row.sectionPath
-        : parseStoredSectionPath(row.sectionPath),
-      channels: [
-        ...(ftsKeys.has(ragResultKey(row)) ? ['fts'] : []),
-        ...(exactKeys.has(ragResultKey(row)) || row.exactMatched ? ['exact'] : []),
-      ],
-      termCoverage: computeQueryTermCoverage(row.text, queryText),
-    }));
+    .filter((row) => row.sourceType !== 'note' && !isDocumentKeyExcluded(row.documentKey, excludedDocumentKeys))
+    .map((row) => {
+      const key = ragResultKey(row);
+      const isFtsHit = ftsKeys.has(key);
+      const isExactHit =
+        exactKeys.has(key) ||
+        Boolean(row.exactMatched) ||
+        (isFtsHit && shortCoreTerms.length > 0 && scoreChunkByExactQuerySignals(row.text, queryText) > 0);
+      return {
+        ...row,
+        chunkIndex: row.chunkIndex,
+        sectionPath: normalizeSectionPathArray(row.sectionPath),
+        channels: [
+          ...(isFtsHit ? ['fts'] : []),
+          ...(isExactHit ? ['exact'] : []),
+        ],
+        termCoverage: computeQueryTermCoverage(row.text, queryText),
+      };
+    });
+
   /** @type {Array<Record<string, any>>} */
-  const results = applyPerPaperDiversityQuota(dedupeCrossSourceByPage(candidates), topK);
-  if (request?.includeNeighborSnippets === true) {
-    const snippets = assembleNeighborSnippets(db, results);
-    for (const row of results) {
-      const snippet = snippets.get(ragResultKey(row));
-      if (snippet && snippet !== row.text) row.snippet = snippet;
-    }
+  let results = applyPerPaperDiversityQuota(dedupeCrossSourceByPage(candidates), topK);
+  let xrefAddedCount = 0;
+  let autoMergedCount = 0;
+
+  if (request?.enableXrefExpansion === true || request?.enableAutoMerge === true) {
+    const expanded = expandPostRerankContext(db, {
+      chunks: results,
+      documentKey,
+      sourceType,
+      excludedDocumentKeys,
+      maxXrefItems: request?.maxXrefItems,
+      maxXrefTokens: request?.maxXrefTokens,
+      maxAutoMergeTokens: request?.maxAutoMergeTokens,
+      enableXrefExpansion: request?.enableXrefExpansion === true,
+      enableAutoMerge: request?.enableAutoMerge === true,
+    });
+    results = expanded.results;
+    xrefAddedCount = expanded.xrefAddedCount;
+    autoMergedCount = expanded.autoMergedCount;
   }
+
+  results = attachOptionalNeighborSnippets(db, results, request?.includeNeighborSnippets === true);
+
   if (request?.includeDiagnostics === true) {
-    let indexCoverage;
-    if (request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note') {
-      const keys = scope.coverageKeys;
-      const eligible = scope.documentKeys ?? [];
-      const hasLexicalReadyCol = getTableColumns(db, 'rag_indexes').has('lexical_ready_at');
-      const readyClause = hasLexicalReadyCol
-        ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
-        : "status = 'ready'";
-      const conditions = [readyClause, "source_type IN ('mineru-markdown', 'pdf-text')",
-        'document_key IN (SELECT value FROM json_each(?))'];
-      const args = [JSON.stringify(eligible)];
-      for (const [column, value] of [
-        ['source_type', sourceType],
-        ['embedding_model_key', cleanString(request?.embeddingModelKey || request?.modelKey)],
-        ['source_signature', cleanString(request?.sourceSignature)],
-      ]) {
-        if (value) { conditions.push(`${column} = ?`); args.push(value); }
-      }
-      const ready = Number(db.prepare(`SELECT COUNT(DISTINCT document_key) AS count
-        FROM rag_indexes WHERE ${conditions.join(' AND ')}`).get(...args).count);
-      indexCoverage = { total: keys.length, excluded: keys.length - eligible.length, ready, unavailable: eligible.length - ready };
-    }
-    return { results, ftsStatus: fts.status, ftsHitCount: fts.rows.length, ...(indexCoverage ? { indexCoverage } : {}) };
+    const indexCoverage = computeIndexCoverage(db, request, scope, {
+      sourceType,
+      dimension: null,
+      modelKey,
+      sourceSignature,
+    });
+    return {
+      results,
+      ftsStatus: fts.status,
+      ftsHitCount: fts.rows.length,
+      strongLexicalSignal: lexicalSignal.strong,
+      strongLexicalReason: lexicalSignal.reason,
+      rangeFiltered: rangeFilter.active,
+      ...(request?.enableXrefExpansion === true || request?.enableAutoMerge === true
+        ? { xrefAddedCount, autoMergedCount }
+        : {}),
+      ...(indexCoverage ? { indexCoverage } : {}),
+    };
   }
   return results;
 }
@@ -1355,27 +2052,23 @@ function readDocumentPages(db, request) {
   return result;
 }
 
-function retrieveDocumentChunks(db, request, ftsAvailable) {
-  if (request?.mode === 'keyword') return retrieveKeywordChunks(db, request, ftsAvailable);
-  const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
-  const modelKey = cleanString(request?.embeddingModelKey) || null;
-  const sourceSignature = cleanString(request?.sourceSignature) || null;
-  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
-  const scope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
-  if (scope.isEmpty) return emptyScopedRetrievalResult(request, scope, sourceType);
-  const { documentKey, documentKeys } = scope;
-  const topK = Math.min(
-    MAX_RAG_RETRIEVAL_TOP_K,
-    Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)),
-  );
-  const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
-  const rawQueryEmbedding = request?.queryEmbedding;
+function buildHybridCandidatePool(db, {
+  documentKey,
+  documentKeys,
+  sourceType,
+  queryText,
+  rawQueryEmbedding,
+  modelKey,
+  sourceSignature,
+  excludedDocumentKeys,
+  candidateLimit,
+  rangeOpts,
+}, ftsAvailable) {
   const hasQueryEmbedding = Array.isArray(rawQueryEmbedding) && rawQueryEmbedding.length > 0;
   if (!hasQueryEmbedding && rawQueryEmbedding !== undefined && rawQueryEmbedding !== null && !Array.isArray(rawQueryEmbedding)) {
     validateEmbedding(rawQueryEmbedding);
   }
   const dimension = hasQueryEmbedding ? validateEmbedding(rawQueryEmbedding) : null;
-  const candidateLimit = Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.max(topK, topK * 2));
   const vectorRows = hasQueryEmbedding && dimension !== null
     ? retrieveVectorChunks(db, {
       documentKey,
@@ -1387,6 +2080,7 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
       modelKey,
       sourceSignature,
       excludedDocumentKeys,
+      ...rangeOpts,
     })
     : [];
   const fts = searchFts(db, {
@@ -1399,78 +2093,364 @@ function retrieveDocumentChunks(db, request, ftsAvailable) {
     modelKey,
     sourceSignature,
     excludedDocumentKeys,
+    ...rangeOpts,
   }, ftsAvailable);
 
+  const lexicalSignal = detectStrongLexicalSignal({
+    ftsRows: fts.ftsRows,
+    exactRows: fts.exactRows,
+    queryText,
+  });
+  const shortCoreTerms = extractShortCoreTerms(queryText);
   const vectorKeys = new Set(vectorRows.map(ragResultKey));
   const ftsOnlyKeys = new Set((fts.ftsRows ?? []).map(ragResultKey));
   const exactKeys = new Set((fts.exactRows ?? []).map(ragResultKey));
+
   const attachChannels = (row) => {
     const key = ragResultKey(row);
     const channels = [];
+    const isFtsHit = ftsOnlyKeys.has(key);
+    const isExactHit =
+      exactKeys.has(key) ||
+      Boolean(row.exactMatched) ||
+      (isFtsHit && shortCoreTerms.length > 0 && scoreChunkByExactQuerySignals(row.text, queryText) > 0);
     if (vectorKeys.has(key)) channels.push('vector');
-    if (ftsOnlyKeys.has(key)) channels.push('fts');
-    if (exactKeys.has(key) || row.exactMatched) channels.push('exact');
-    return channels.length > 0 ? { ...row, channels } : row;
+    if (isFtsHit) channels.push('fts');
+    if (isExactHit) channels.push('exact');
+    const sectionPath = normalizeSectionPathArray(row.sectionPath);
+    return {
+      ...row,
+      ...(sectionPath ? { sectionPath } : {}),
+      ...(channels.length > 0 ? { channels } : {}),
+    };
   };
+
   const mergedCandidates = (fts.rows.length === 0
     ? vectorRows.map((row) => {
       const termCoverage = queryText ? computeQueryTermCoverage(row.text, queryText) : null;
       return attachChannels(termCoverage !== null ? { ...row, termCoverage } : row);
     })
-    : rrfFuse(vectorRows, fts.rows, { queryText }).map(attachChannels));
+    : rrfFuse(vectorRows, fts.rows, { queryText }).map(attachChannels))
+    .filter((row) => row.sourceType === 'note' || !isDocumentKeyExcluded(row.documentKey, excludedDocumentKeys));
+
+  return {
+    dimension,
+    fts,
+    lexicalSignal,
+    mergedCandidates,
+  };
+}
+
+function retrieveDocumentChunks(db, request, ftsAvailable) {
+  if (request?.mode === 'keyword') return retrieveKeywordChunks(db, request, ftsAvailable);
+  const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
+  const modelKey = cleanString(request?.embeddingModelKey) || null;
+  const sourceSignature = cleanString(request?.sourceSignature) || null;
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  const rangeOpts = extractRangeOptions(request);
+  const rangeFilter = normalizeRangeFilter(rangeOpts);
+  const scope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
+  if (scope.isEmpty) return emptyScopedRetrievalResult(request, scope, sourceType);
+  const { documentKey, documentKeys } = scope;
+  const topK = Math.min(
+    MAX_RAG_RETRIEVAL_TOP_K,
+    Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)),
+  );
+  const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
+  const candidateLimit = computeRrfCandidatePoolLimit(topK, {
+    expanded: Boolean(documentKey),
+  });
+
+  const { dimension, fts, lexicalSignal, mergedCandidates } = buildHybridCandidatePool(db, {
+    documentKey,
+    documentKeys,
+    sourceType,
+    queryText,
+    rawQueryEmbedding: request?.queryEmbedding,
+    modelKey,
+    sourceSignature,
+    excludedDocumentKeys,
+    candidateLimit,
+    rangeOpts,
+  }, ftsAvailable);
 
   // RAG-02: Deduplicate same-page cross-source twins BEFORE truncating to topK
   // so legacy pdf-text chunks never crowd out distinct pages or papers.
-  const rawResults = dedupeCrossSourceByPage(mergedCandidates, topK);
+  /** @type {Array<Record<string, any>>} */
+  let results = dedupeCrossSourceByPage(mergedCandidates, topK);
+  let xrefAddedCount = 0;
+  let autoMergedCount = 0;
 
-  const snippets = request?.includeNeighborSnippets === true && rawResults.length > 0
-    ? assembleNeighborSnippets(db, rawResults)
-    : null;
+  if (request?.enableXrefExpansion === true || request?.enableAutoMerge === true) {
+    const expanded = expandPostRerankContext(db, {
+      chunks: results,
+      documentKey,
+      sourceType,
+      excludedDocumentKeys,
+      maxXrefItems: request?.maxXrefItems,
+      maxXrefTokens: request?.maxXrefTokens,
+      maxAutoMergeTokens: request?.maxAutoMergeTokens,
+      enableXrefExpansion: request?.enableXrefExpansion === true,
+      enableAutoMerge: request?.enableAutoMerge === true,
+    });
+    results = expanded.results;
+    xrefAddedCount = expanded.xrefAddedCount;
+    autoMergedCount = expanded.autoMergedCount;
+  }
 
-  const results = rawResults.map((row) => {
-    const key = ragResultKey(row);
-    const snippet = snippets ? snippets.get(key) : undefined;
-    return {
-      ...row,
-      ...(snippet && snippet !== row.text ? { snippet } : {}),
-    };
-  });
+  results = attachOptionalNeighborSnippets(db, results, request?.includeNeighborSnippets === true);
+
   if (request?.includeDiagnostics === true) {
-    let indexCoverage;
-    if (request?.includeIndexCoverage === true && scope.coverageKeys && sourceType !== 'note') {
-      const keys = scope.coverageKeys;
-      const eligible = scope.documentKeys ?? [];
-      const hasLexicalReadyCol = getTableColumns(db, 'rag_indexes').has('lexical_ready_at');
-      const readyClause = hasLexicalReadyCol
-        ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
-        : "status = 'ready'";
-      const clauses = [readyClause, "source_type IN ('mineru-markdown', 'pdf-text')", 'document_key IN (SELECT value FROM json_each(?))'];
-      /** @type {any[]} */
-      const args = [JSON.stringify(eligible)];
-      if (dimension !== null) {
-        clauses.push(
-          hasLexicalReadyCol
-            ? '(embedding_dimension = ? OR (lexical_ready_at IS NOT NULL AND embedding_dimension = 0))'
-            : 'embedding_dimension = ?',
-        );
-        args.push(dimension);
+    const indexCoverage = computeIndexCoverage(db, request, scope, {
+      sourceType,
+      dimension,
+      modelKey,
+      sourceSignature,
+    });
+    return {
+      results,
+      ftsStatus: fts.status,
+      ftsHitCount: fts.rows.length,
+      strongLexicalSignal: lexicalSignal.strong,
+      strongLexicalReason: lexicalSignal.reason,
+      rangeFiltered: rangeFilter.active,
+      ...(request?.enableXrefExpansion === true || request?.enableAutoMerge === true
+        ? { xrefAddedCount, autoMergedCount }
+        : {}),
+      ...(indexCoverage ? { indexCoverage } : {}),
+    };
+  }
+  return results;
+}
+
+/**
+ * Full Release 3 async retrieval pipeline:
+ * Hybrid Vector + Dual-Column Layered FTS + Structural Exact -> RRF Top-35..40 pool ->
+ * Layered Reranker (HTTP API -> LLM listwise fallback -> RRF fallback) ->
+ * Slice to topN/topK -> Post-rerank 1-hop Xref & Bounded Same-Subsection Auto-Merge.
+ *
+ * @param {any} db
+ * @param {Record<string, any>} request
+ * @param {boolean} ftsAvailable
+ * @param {{
+ *   resolveRerankConfig?: (overrides: Record<string, any>) => Record<string, any> | null;
+ *   fetchImpl?: typeof fetch;
+ *   chatRequestImpl?: (options: Record<string, any>, messages: Array<Record<string, any>>, extra?: Record<string, any>) => Promise<any>;
+ *   signal?: AbortSignal;
+ * }} [options]
+ */
+async function retrieveDocumentChunksWithRerank(db, request, ftsAvailable, options = {}) {
+  const sourceType = request?.sourceType ? normalizeSourceType(request.sourceType) : null;
+  const modelKey = cleanString(request?.embeddingModelKey || request?.modelKey) || null;
+  const sourceSignature = cleanString(request?.sourceSignature) || null;
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  const rangeOpts = extractRangeOptions(request);
+  const rangeFilter = normalizeRangeFilter(rangeOpts);
+  const scope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
+
+  const emptyRerankDiagnostics = {
+    rerankMode: /** @type {'http-api' | 'llm-listwise' | 'rrf-fallback' | 'disabled'} */ ('disabled'),
+    rerankProvider: null,
+    rerankModel: null,
+    rerankFallbackReason: null,
+    rerankLatencyMs: null,
+    rerankCandidateCount: 0,
+    xrefAddedCount: 0,
+    autoMergedCount: 0,
+  };
+
+  if (scope.isEmpty || rangeFilter.isEmptyRange) {
+    return emptyScopedRetrievalResult(request, scope, sourceType, emptyRerankDiagnostics);
+  }
+
+  const { documentKey, documentKeys } = scope;
+  const hasExplicitTopK = request?.topK !== undefined && request?.topK !== null;
+  const topK = Math.min(
+    MAX_RAG_RETRIEVAL_TOP_K,
+    Math.max(1, normalizeNonNegativeInteger(request?.topK, 6)),
+  );
+  const queryText = normalizeBoundedString(request?.queryText, 'RAG queryText', { maxLength: 2000 });
+  const rrfPoolSize = computeRrfCandidatePoolLimit(topK, { expanded: true });
+
+  const isKeywordMode = request?.mode === 'keyword';
+  const { dimension, fts, lexicalSignal, mergedCandidates } = buildHybridCandidatePool(db, {
+    documentKey,
+    documentKeys,
+    sourceType,
+    queryText,
+    rawQueryEmbedding: isKeywordMode ? null : request?.queryEmbedding,
+    modelKey,
+    sourceSignature,
+    excludedDocumentKeys,
+    candidateLimit: rrfPoolSize,
+    rangeOpts,
+  }, ftsAvailable);
+
+  const dedupedPool = dedupeCrossSourceByPage(mergedCandidates, rrfPoolSize);
+  const rerankPool = isKeywordMode && !documentKey
+    ? applyPerPaperDiversityQuota(dedupedPool, rrfPoolSize)
+    : dedupedPool;
+
+  // Resolve effective rerank configuration (merging stored encrypted rerankApiKey if resolver provided).
+  const rawRerank = request?.rerank && typeof request.rerank === 'object' ? request.rerank : null;
+  let effectiveRerank = rawRerank ? { ...rawRerank } : null;
+  if (rawRerank && typeof options?.resolveRerankConfig === 'function') {
+    try {
+      const resolved = options.resolveRerankConfig(rawRerank);
+      if (resolved && typeof resolved === 'object') {
+        effectiveRerank = {
+          ...resolved,
+          ...rawRerank,
+          // Preserve resolved stored secret when caller omitted or passed empty apiKey.
+          apiKey: cleanString(rawRerank.apiKey) || cleanString(resolved.apiKey),
+          baseUrl: rawRerank.baseUrl !== undefined && cleanString(rawRerank.baseUrl)
+            ? cleanString(rawRerank.baseUrl)
+            : cleanString(resolved.baseUrl),
+          model: rawRerank.model !== undefined && cleanString(rawRerank.model)
+            ? cleanString(rawRerank.model)
+            : cleanString(resolved.model),
+          provider: cleanString(rawRerank.provider) || cleanString(resolved.provider),
+          enabled: typeof rawRerank.enabled === 'boolean' ? rawRerank.enabled : Boolean(resolved.enabled),
+          llmFallbackEnabled: typeof rawRerank.llmFallbackEnabled === 'boolean'
+            ? rawRerank.llmFallbackEnabled
+            : Boolean(resolved.llmFallbackEnabled),
+          topN: rawRerank.topN ?? resolved.topN,
+          llmFallbackConfig: rawRerank.llmFallbackConfig ?? resolved.llmFallbackConfig ?? null,
+        };
       }
-      if (sourceType) {
-        clauses.push('source_type = ?');
-        args.push(sourceType);
-      }
-      if (modelKey) {
-        clauses.push('embedding_model_key = ?');
-        args.push(modelKey);
-      }
-      if (sourceSignature) {
-        clauses.push('source_signature = ?');
-        args.push(sourceSignature);
-      }
-      const ready = db.prepare(`SELECT COUNT(DISTINCT document_key) AS count FROM rag_indexes WHERE ${clauses.join(' AND ')}`).get(...args).count;
-      indexCoverage = { total: keys.length, excluded: keys.length - eligible.length, ready: Number(ready), unavailable: eligible.length - Number(ready) };
+    } catch (error) {
+      console.warn('[paperquay] Failed to resolve stored rerank config:', toError(error));
     }
-    return { results, ftsStatus: fts.status, ftsHitCount: fts.rows.length, ...(indexCoverage ? { indexCoverage } : {}) };
+  }
+
+  const httpRerankRequested = Boolean(effectiveRerank?.enabled === true);
+  const llmFallbackRequested = Boolean(effectiveRerank?.llmFallbackEnabled === true);
+  const rerankRequested = httpRerankRequested || llmFallbackRequested;
+  const rawTopN = Number(effectiveRerank?.topN);
+  const configuredTopN = Number.isFinite(rawTopN) && rawTopN >= 1
+    ? Math.min(MAX_RAG_RETRIEVAL_TOP_K, Math.trunc(rawTopN))
+    : null;
+  const finalLimit = hasExplicitTopK
+    ? (rerankRequested && configuredTopN !== null ? Math.min(topK, configuredTopN) : topK)
+    : (rerankRequested && configuredTopN !== null ? configuredTopN : topK);
+
+  /** @type {'http-api' | 'llm-listwise' | 'rrf-fallback' | 'disabled'} */
+  let rerankMode = 'disabled';
+  /** @type {string | null} */
+  let rerankProvider = null;
+  /** @type {string | null} */
+  let rerankModel = null;
+  /** @type {string | null} */
+  let rerankFallbackReason = null;
+  /** @type {number | null} */
+  let rerankLatencyMs = null;
+  const rerankCandidateCount = rerankPool.length;
+  /** @type {Array<Record<string, any>>} */
+  let rankedChunks = rerankPool.slice(0, finalLimit);
+
+  if (rerankRequested && rerankPool.length > 0) {
+    const llmFallbackConfig = effectiveRerank?.llmFallbackConfig ?? request?.llmFallbackConfig ?? null;
+    const timeoutMs = effectiveRerank?.timeoutMs ?? request?.timeoutMs;
+    const signal = options?.signal ?? request?.signal;
+    const fetchImpl = options?.fetchImpl ?? request?.fetchImpl;
+    const chatRequestImpl = options?.chatRequestImpl ?? request?.chatRequestImpl;
+    // Ensure the full Top-35..40 RRF candidate pool is evaluated by the reranker
+    // (computeDynamicRerankCandidateLimit uses topN * 3), then slice strictly to finalLimit below.
+    const rerankPoolTopN = Math.min(30, Math.max(finalLimit, Math.ceil(rerankPool.length / 3)));
+
+    let rerankResult;
+    if (httpRerankRequested) {
+      rerankResult = await rerankCandidates({
+        query: queryText,
+        candidates: rerankPool,
+        topN: rerankPoolTopN,
+        rerankConfig: effectiveRerank,
+        llmFallbackConfig,
+        timeoutMs,
+        signal,
+        fetchImpl,
+        chatRequestImpl,
+      });
+    } else {
+      // HTTP API disabled, LLM listwise fallback explicitly enabled.
+      rerankResult = await rerankWithLlmListwise({
+        query: queryText,
+        candidates: rerankPool,
+        topN: rerankPoolTopN,
+        llmConfig: llmFallbackConfig,
+        timeoutMs,
+        signal,
+        chatRequestImpl,
+      });
+    }
+
+    rerankMode = /** @type {'http-api' | 'llm-listwise' | 'rrf-fallback'} */ (
+      rerankResult?.mode || 'rrf-fallback'
+    );
+    rerankProvider = cleanString(rerankResult?.provider) || null;
+    rerankModel = cleanString(rerankResult?.model) || null;
+    rerankFallbackReason = cleanString(rerankResult?.fallbackReason) || null;
+    rerankLatencyMs = Number.isFinite(Number(rerankResult?.latencyMs))
+      ? Number(rerankResult.latencyMs)
+      : null;
+
+    const rerankedItems = Array.isArray(rerankResult?.items) ? rerankResult.items : rerankPool;
+    const scoredByReranker = rerankMode === 'http-api' || rerankMode === 'llm-listwise';
+    rankedChunks = rerankedItems
+      .filter((row) => row?.sourceType === 'note' || !isDocumentKeyExcluded(row?.documentKey, excludedDocumentKeys))
+      .slice(0, finalLimit)
+      .map((item, idx) => ({
+        ...item,
+        rerankScore: scoredByReranker && typeof item?.rerankScore === 'number' && Number.isFinite(item.rerankScore)
+          ? item.rerankScore
+          : null,
+        rerankRank: scoredByReranker ? idx + 1 : null,
+      }));
+  }
+
+  // Strictly AFTER reranking & slicing: run 1-hop xref expansion + bounded same-section auto-merge.
+  const expanded = expandPostRerankContext(db, {
+    chunks: rankedChunks,
+    documentKey,
+    sourceType,
+    excludedDocumentKeys,
+    maxXrefItems: request?.maxXrefItems,
+    maxXrefTokens: request?.maxXrefTokens,
+    maxAutoMergeTokens: request?.maxAutoMergeTokens,
+    enableXrefExpansion: request?.enableXrefExpansion !== false,
+    enableAutoMerge: request?.enableAutoMerge !== false,
+  });
+
+  const results = attachOptionalNeighborSnippets(
+    db,
+    expanded.results,
+    request?.includeNeighborSnippets === true,
+  );
+
+  if (request?.includeDiagnostics === true) {
+    const indexCoverage = computeIndexCoverage(db, request, scope, {
+      sourceType,
+      dimension: isKeywordMode ? null : dimension,
+      modelKey,
+      sourceSignature,
+    });
+    return {
+      results,
+      ftsStatus: fts.status,
+      ftsHitCount: fts.rows.length,
+      strongLexicalSignal: lexicalSignal.strong,
+      strongLexicalReason: lexicalSignal.reason,
+      rerankMode,
+      rerankProvider,
+      rerankModel,
+      rerankFallbackReason,
+      rerankLatencyMs,
+      rerankCandidateCount,
+      xrefAddedCount: expanded.xrefAddedCount,
+      autoMergedCount: expanded.autoMergedCount,
+      rangeFiltered: rangeFilter.active,
+      ...(indexCoverage ? { indexCoverage } : {}),
+    };
   }
   return results;
 }
@@ -1766,14 +2746,22 @@ function retrieveNoteVectors(db, request) {
 
 module.exports = {
   BRIDGE_MIN_RANK_WEIGHT,
+  DEFAULT_MAX_AUTO_MERGE_TOKENS,
   DEFAULT_MAX_SIMILARITY_CANDIDATES,
+  DEFAULT_MAX_XREF_ITEMS,
+  DEFAULT_MAX_XREF_TOKENS,
   DEFAULT_MUTUAL_MIN_SIMILARITY,
   DEFAULT_MUTUAL_NEIGHBORS,
+  DEFAULT_RRF_POOL_MAX,
+  DEFAULT_RRF_POOL_MIN,
   DOCUMENT_GEOMETRY_VERSION,
   MAX_SIMILARITY_CANDIDATES,
   MAX_SIMILARITY_EDGE_LIMIT,
   VECTOR_NORM_EPSILON,
   buildDocumentGeometry,
+  computeRrfCandidatePoolLimit,
+  createRerankConfigResolver,
+  expandPostRerankContext,
   getChunkContext,
   getDocumentGeometryCacheStats,
   readDocumentPages,
@@ -1784,6 +2772,7 @@ module.exports = {
   resolveAdaptiveGeometryComponents,
   resolveScopedDocumentKeys,
   retrieveDocumentChunks,
+  retrieveDocumentChunksWithRerank,
   retrieveKeywordChunks,
   retrieveNoteVectors,
   retrieveVectorChunks,

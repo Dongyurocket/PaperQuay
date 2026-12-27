@@ -24,8 +24,17 @@ function createRagStore(appPaths, options = {}) {
       options.disableFts !== true &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(schema.FTS_TABLE_NAME),
     )
-    : schema.initializeFtsSchema(db, { disabled: options.disableFts === true });
+    : schema.initializeFtsSchema(db, {
+      disabled: options.disableFts === true,
+      autoSchedule: options.deferFtsRebuild !== true,
+    });
   let vectorBackfillClosed = readOnly;
+  const resolveRerankConfig = retrieval.createRerankConfigResolver(appPaths, options);
+  const rerankCallOptions = {
+    ...(resolveRerankConfig ? { resolveRerankConfig } : {}),
+    ...(typeof options.rerankFetchImpl === 'function' ? { fetchImpl: options.rerankFetchImpl } : {}),
+    ...(typeof options.rerankChatRequestImpl === 'function' ? { chatRequestImpl: options.rerankChatRequestImpl } : {}),
+  };
 
   if (!readOnly && options.skipOrphanStagingCleanup !== true) {
     indexing.cleanupOrphanStaging(db);
@@ -66,6 +75,7 @@ function createRagStore(appPaths, options = {}) {
     },
     close() {
       vectorBackfillClosed = true;
+      schema.cancelBackgroundFtsRebuild(db);
       if (db.isOpen) {
         db.close();
       }
@@ -152,178 +162,10 @@ function createRagStore(appPaths, options = {}) {
       return indexing.pruneOrphanRagIndexes(db, pruneOptions);
     },
     compactStorage(compactOptions = {}) {
-      const dryRun = compactOptions?.dryRun === true;
-      const force = compactOptions?.force === true;
-      const skipVacuum = compactOptions?.skipVacuum === true;
-      const beforeMain = schema.getFileSizeSafe(appPaths.ragDatabasePath);
-      const beforeWal = schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-wal`) +
-        schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-shm`);
-      const before = beforeMain + beforeWal;
-      const pageSize = Number(db.prepare('PRAGMA page_size').get()?.page_size) || 0;
-      const freelistBytes = pageSize * (Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count) || 0);
-      const dimensions = schema.knownVectorDimensions(db);
-
-      if (!dryRun && compactOptions?.skipDiskSpaceCheck !== true) {
-        const multiplier = Number.isFinite(Number(compactOptions?.minFreeBytesMultiplier))
-          ? Math.max(0.5, Number(compactOptions.minFreeBytesMultiplier))
-          : schema.DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER;
-        const requiredBytes = Math.ceil(beforeMain * multiplier);
-        schema.assertSufficientDiskSpaceForCompaction(appPaths.ragDatabasePath, requiredBytes, compactOptions);
-      }
-
-      const tables = [];
-      let anyRepacked = false;
-      for (const dimension of dimensions) {
-        const tableResult = schema.compactVectorTable(db, dimension, {
-          ...compactOptions,
-          // Disk headroom already checked once for the full compaction + VACUUM above.
-          skipDiskSpaceCheck: true,
-        });
-        tables.push(tableResult);
-        if (!tableResult.skipped) anyRepacked = true;
-      }
-
-      const shouldVacuum = !dryRun && !skipVacuum && (force || anyRepacked || freelistBytes > 0 || beforeWal > 0);
-      if (shouldVacuum) {
-        schema.compactDatabase(db);
-      }
-
-      const afterMain = schema.getFileSizeSafe(appPaths.ragDatabasePath);
-      const afterWal = schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-wal`) +
-        schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-shm`);
-      const after = dryRun ? before : (afterMain + afterWal);
-      const skipped = !anyRepacked && !shouldVacuum;
-
-      return {
-        dryRun,
-        beforeBytes: before,
-        afterBytes: after,
-        freedBytes: Math.max(0, before - after),
-        skipped,
-        tables,
-      };
+      return indexing.compactStorage(db, appPaths.ragDatabasePath, compactOptions);
     },
     migrateVectorQuantization(migrateOptions = {}) {
-      const targetQuantization = schema.normalizeVectorQuantization(
-        migrateOptions?.targetQuantization,
-        'int8',
-      );
-      const dryRun = migrateOptions?.dryRun === true;
-      const vacuum = migrateOptions?.vacuum !== false;
-      const beforeMain = schema.getFileSizeSafe(appPaths.ragDatabasePath);
-      const beforeWal = schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-wal`) +
-        schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-shm`);
-      const before = beforeMain + beforeWal;
-      const knownDims = schema.knownVectorDimensions(db);
-      const requestedDims = Array.isArray(migrateOptions?.dimensions) && migrateOptions.dimensions.length > 0
-        ? migrateOptions.dimensions.map(schema.normalizeVectorDimension).filter((dim) => knownDims.includes(dim))
-        : knownDims;
-
-      let estimatedSavingsBytes = 0;
-      let needsWork = false;
-      const planTables = [];
-      for (const dim of requestedDims) {
-        const sparsity = schema.inspectVectorTableSparsity(db, dim);
-        const alreadyTarget = sparsity.quantization === targetQuantization;
-        if (!alreadyTarget) {
-          needsWork = true;
-          if (sparsity.quantization === 'float32' && targetQuantization === 'int8') {
-            estimatedSavingsBytes += sparsity.liveSlots * dim * 3;
-          }
-        }
-        planTables.push({ dim, sparsity, alreadyTarget });
-      }
-
-      if (dryRun) {
-        return {
-          dryRun: true,
-          targetQuantization,
-          migratedDimensions: planTables.filter((item) => !item.alreadyTarget).map((item) => item.dim),
-          skippedDimensions: planTables.filter((item) => item.alreadyTarget).map((item) => item.dim),
-          migratedRows: planTables.reduce((sum, item) => sum + (item.alreadyTarget ? 0 : item.sparsity.liveSlots), 0),
-          beforeBytes: before,
-          afterBytes: before,
-          estimatedSavingsBytes,
-          freedBytes: 0,
-          tables: planTables.map((item) => ({
-            dimension: item.dim,
-            fromQuantization: item.sparsity.quantization,
-            toQuantization: targetQuantization,
-            skipped: item.alreadyTarget,
-            rows: item.alreadyTarget ? 0 : item.sparsity.liveSlots,
-          })),
-        };
-      }
-
-      if (needsWork && migrateOptions?.skipDiskSpaceCheck !== true) {
-        const multiplier = Number.isFinite(Number(migrateOptions?.minFreeBytesMultiplier))
-          ? Math.max(0.5, Number(migrateOptions.minFreeBytesMultiplier))
-          : schema.DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER;
-        schema.assertSufficientDiskSpaceForCompaction(
-          appPaths.ragDatabasePath,
-          Math.ceil(beforeMain * multiplier),
-          migrateOptions,
-        );
-      }
-
-      const migratedDimensions = [];
-      const skippedDimensions = [];
-      const tables = [];
-      let migratedRows = 0;
-
-      for (const item of planTables) {
-        if (item.alreadyTarget) {
-          skippedDimensions.push(item.dim);
-          tables.push({
-            dimension: item.dim,
-            fromQuantization: item.sparsity.quantization,
-            toQuantization: targetQuantization,
-            skipped: true,
-            rows: 0,
-          });
-          continue;
-        }
-        const result = schema.compactVectorTable(db, item.dim, {
-          ...migrateOptions,
-          targetQuantization,
-          force: true,
-          skipDiskSpaceCheck: true,
-        });
-        migratedDimensions.push(item.dim);
-        migratedRows += result.rows;
-        tables.push({
-          dimension: item.dim,
-          fromQuantization: item.sparsity.quantization,
-          toQuantization: targetQuantization,
-          skipped: false,
-          rows: result.rows,
-        });
-      }
-
-      if (!Array.isArray(migrateOptions?.dimensions) || migrateOptions.dimensions.length === 0) {
-        schema.writeStoreMeta(db, schema.DEFAULT_QUANTIZATION_META_KEY, targetQuantization);
-      }
-
-      if (vacuum && migratedDimensions.length > 0) {
-        schema.compactDatabase(db);
-      }
-
-      const after = schema.getFileSizeSafe(appPaths.ragDatabasePath) +
-        schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-wal`) +
-        schema.getFileSizeSafe(`${appPaths.ragDatabasePath}-shm`);
-
-      return {
-        dryRun: false,
-        targetQuantization,
-        migratedDimensions,
-        skippedDimensions,
-        migratedRows,
-        beforeBytes: before,
-        afterBytes: after,
-        estimatedSavingsBytes,
-        freedBytes: Math.max(0, before - after),
-        tables,
-      };
+      return indexing.migrateVectorQuantization(db, appPaths.ragDatabasePath, migrateOptions);
     },
     listInterruptedAgentRuns(request) {
       return runs.listInterruptedAgentRuns(db, request);
@@ -335,10 +177,46 @@ function createRagStore(appPaths, options = {}) {
       return indexing.reportFailure(db, request);
     },
     retrieveDocumentChunks(request) {
+      if (request?.rerank && (request.rerank.enabled === true || request.rerank.llmFallbackEnabled === true)) {
+        return retrieval.retrieveDocumentChunksWithRerank(db, request, ftsAvailable, rerankCallOptions);
+      }
       return retrieval.retrieveDocumentChunks(db, request, ftsAvailable);
+    },
+    retrieveDocumentChunksWithRerank(request, callOptions = {}) {
+      return retrieval.retrieveDocumentChunksWithRerank(db, request, ftsAvailable, {
+        ...rerankCallOptions,
+        ...(callOptions && typeof callOptions === 'object' ? callOptions : {}),
+      });
+    },
+    expandPostRerankContext(request) {
+      return retrieval.expandPostRerankContext(db, request);
     },
     retrieveKeywordChunks(request) {
       return retrieval.retrieveKeywordChunks(db, request, ftsAvailable);
+    },
+    drainBackgroundFtsRebuild(rebuildOptions = {}) {
+      if (readOnly) {
+        const status = schema.getFtsRebuildStatus(db);
+        return { done: !status.pending, batches: 0, totalProcessed: 0, status };
+      }
+      return schema.drainBackgroundFtsRebuild(db, rebuildOptions);
+    },
+    stepBackgroundFtsRebuild(rebuildOptions = {}) {
+      if (readOnly) {
+        const status = schema.getFtsRebuildStatus(db);
+        return {
+          done: !status.pending,
+          processed: 0,
+          totalProcessed: status.processed,
+          total: status.total,
+          cursor: status.cursor,
+          pending: status.pending,
+        };
+      }
+      return schema.stepBackgroundFtsRebuild(db, rebuildOptions);
+    },
+    getFtsRebuildStatus() {
+      return schema.getFtsRebuildStatus(db);
     },
     readDocumentPages(request) {
       return retrieval.readDocumentPages(db, request);
@@ -360,6 +238,7 @@ function createRagStore(appPaths, options = {}) {
       await fsp.mkdir(path.dirname(appPaths.ragDatabasePath), { recursive: true });
       await fsp.copyFile(snapshotPath, replacementPath);
 
+      schema.cancelBackgroundFtsRebuild(db);
       if (db.isOpen) db.close();
 
       try {
@@ -372,7 +251,10 @@ function createRagStore(appPaths, options = {}) {
         db = schema.openDatabase(appPaths.ragDatabasePath, {
           deferVectorBackfill: options.deferVectorBackfill === true,
         }, { backfillDocumentVectors: indexing.backfillDocumentVectors });
-        ftsAvailable = schema.initializeFtsSchema(db, { disabled: options.disableFts === true });
+        ftsAvailable = schema.initializeFtsSchema(db, {
+          disabled: options.disableFts === true,
+          autoSchedule: options.deferFtsRebuild !== true,
+        });
         if (options.skipOrphanStagingCleanup !== true) {
           indexing.cleanupOrphanStaging(db);
         }

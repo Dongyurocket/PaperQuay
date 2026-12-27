@@ -33,8 +33,13 @@ const ZH_STOPWORDS = new Set([
   '介绍', '说明', '解释', '总结', '概括', '一下吗', '是什么', '有哪些', '怎么样',
 ]);
 
-const CJK_CHAR_CLASS = '\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af';
+const CJK_CHAR_CLASS = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\u3040-\\u30ff\\uac00-\\ud7af';
+const CJK_IDEOGRAPH_CLASS = '\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufaff\\u{20000}-\\u{2fa1f}';
 const CJK_ONLY_RE = new RegExp(`^[${CJK_CHAR_CLASS}]+$`, 'u');
+const CJK_ONLY_IDEOGRAPH_RE = new RegExp(`^[${CJK_IDEOGRAPH_CLASS}]+$`, 'u');
+const CJK_IDEOGRAPH_RUN_RE = new RegExp(`[${CJK_IDEOGRAPH_CLASS}]+`, 'gu');
+const CJK_CHAPTER_DESIGNATOR_RE = /第\s*(?:[一二三四五六七八九十百零两]+|\d{1,3}(?:\.\d{1,3}){0,2}|[A-Z](?:[.-]\d{1,3})?)\s*[章节篇卷部分]/gu;
+const STRUCTURAL_POINTER_STOPWORDS = new Set(['公式', '方程', '等式', '图表', '表格', '图像', '章节']);
 const CJK_STOP_BOUNDARY_RE = /(?:这篇论文|这篇文章|哪里来的|哪儿来的|是什么|有哪些|怎么样|为什么|在哪里|哪里来|哪儿来|哪来的|什么|怎么|如何|哪些|哪个|请问|帮我|帮忙|一下|一点|能否|可以|这个|那个|这些|那些|本文|这篇|关于|以及|或者|并且|而且|但是|因此|所以|如果|如何|的|了|吗|呢|吧|啊|呀|是|在|和|与|及|或|从|由|到|为|中|里|有|把|被|将|让|给|对|于|以|都|也|还|就)+/g;
 const {
   LIGATURES,
@@ -268,7 +273,8 @@ function expandCjkSegment(segment, { includeBigrams = false } = {}) {
       }
     }
   } else if (segment.length > 6) {
-    for (let i = 0; i <= segment.length - 3; i += 2) {
+    const maxWindows = Math.min(segment.length - 2, 16);
+    for (let i = 0; i < maxWindows; i += 1) {
       push(segment.slice(i, i + 3));
     }
   }
@@ -419,6 +425,140 @@ function computeQueryTermCoverage(chunkText, rawQuery) {
   return matched / contentTerms.length;
 }
 
+/**
+ * Convert a single query term into its `app_bigram_edge` FTS5 phrase body:
+ * - Pure CJK 1-char: `"熵"` -> `"熵"`
+ * - Pure CJK 2-char: `"湍流"` -> `"湍流"`
+ * - Pure CJK 3+ char: `"边界层"` -> `"边界 界层"` (adjacent bigrams only, matching substrings)
+ * - Mixed CJK + ASCII/digits: `"第3章"` -> `"第 3 章"`
+ * - Pure ASCII/Latin: `"MTOW"` -> `"MTOW"`
+ *
+ * @param {string} term
+ * @returns {string}
+ */
+function formatTermForBigramEdgeFts(term) {
+  const cleaned = cleanText(term);
+  if (!cleaned) return '';
+
+  if (CJK_ONLY_IDEOGRAPH_RE.test(cleaned)) {
+    const chars = Array.from(cleaned);
+    if (chars.length <= 1) return chars[0] ?? '';
+    const bigrams = [];
+    for (let i = 0; i < chars.length - 1; i += 1) {
+      bigrams.push(chars[i] + chars[i + 1]);
+    }
+    return bigrams.join(' ');
+  }
+
+  CJK_IDEOGRAPH_RUN_RE.lastIndex = 0;
+  if (!CJK_IDEOGRAPH_RUN_RE.test(cleaned)) {
+    return cleaned;
+  }
+  CJK_IDEOGRAPH_RUN_RE.lastIndex = 0;
+
+  const tokens = [];
+  let cursor = 0;
+  for (const match of cleaned.matchAll(CJK_IDEOGRAPH_RUN_RE)) {
+    const start = match.index ?? 0;
+    if (start > cursor) {
+      const between = cleaned.slice(cursor, start).trim();
+      if (between) {
+        for (const piece of between.split(/\s+/)) {
+          if (piece) tokens.push(piece);
+        }
+      }
+    }
+    const chars = Array.from(match[0]);
+    if (chars.length === 1) {
+      tokens.push(chars[0]);
+    } else {
+      for (let i = 0; i < chars.length - 1; i += 1) {
+        tokens.push(chars[i] + chars[i + 1]);
+      }
+    }
+    cursor = start + match[0].length;
+  }
+  if (cursor < cleaned.length) {
+    const tail = cleaned.slice(cursor).trim();
+    if (tail) {
+      for (const piece of tail.split(/\s+/)) {
+        if (piece) tokens.push(piece);
+      }
+    }
+  }
+  return tokens.join(' ');
+}
+
+function quoteFtsTerm(term) {
+  return `"${String(term).replace(/"/g, '""')}"`;
+}
+
+/**
+ * Extract chapter/section CJK+number designators like `第3章`, `第3.2节`, `第三章`
+ * that ordinary CJK/ASCII splitting would otherwise fragment into 1-char tokens.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function extractChapterDesignators(text) {
+  const source = cleanText(text);
+  if (!source) return [];
+  const results = [];
+  const seen = new Set();
+  for (const match of source.matchAll(CJK_CHAPTER_DESIGNATOR_RE)) {
+    const raw = cleanText(match[0]);
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    results.push(raw);
+    if (results.length >= 6) break;
+  }
+  return results;
+}
+
+/**
+ * Extract base content tokens (without overlapping sub-window expansions) so
+ * layered query generation counts distinct query concepts accurately.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function extractBaseContentTokens(text) {
+  const source = cleanText(text);
+  if (!source) return [];
+  const tokens = [];
+  const seen = new Set();
+  const segmentRegex = new RegExp(`([A-Za-z0-9_]+|[${CJK_CHAR_CLASS}]+|[\\p{L}\\p{N}_]+)`, 'gu');
+
+  for (const match of source.matchAll(segmentRegex)) {
+    const segment = match[1];
+    if (!segment) continue;
+
+    if (CJK_ONLY_RE.test(segment)) {
+      const parts = segment
+        .split(CJK_STOP_BOUNDARY_RE)
+        .map((part) => part.trim())
+        .filter((part) => part.length >= 2 && !ZH_STOPWORDS.has(part));
+      const candidates = parts.length > 0
+        ? parts
+        : (segment.length >= 2 && !ZH_STOPWORDS.has(segment) ? [segment] : []);
+      for (const part of candidates) {
+        pushUnique(tokens, seen, part, 24);
+      }
+      continue;
+    }
+
+    if (segment.length >= 3 && !isStopwordToken(segment)) {
+      pushUnique(tokens, seen, segment, 24);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Build FTS5 MATCH query compatible with dual-column `app_bigram_edge`
+ * (`unicode61 remove_diacritics 2`) while preserving existing ASCII, formula,
+ * scientific symbol, and legacy trigram compatibility.
+ */
 function buildFtsMatchQuery(value) {
   const { question, excerpt, combined } = stripRagQueryTemplateNoise(value);
   const effectiveText = question || combined;
@@ -428,12 +568,16 @@ function buildFtsMatchQuery(value) {
 
   const terms = [];
   const seen = new Set();
+  const legacyCjkTerms = [];
+  const seenLegacy = new Set();
+
   const formulaNumbers = extractFormulaNumbers(combined);
   const referenceNumbers = extractReferenceNumbers(combined);
   const shortSymbols = extractShortSymbolTokens(question || combined);
+  const chapterDesignators = extractChapterDesignators(effectiveText);
 
-  // Add formula, reference, and math-subscript expansions first so query boilerplate
-  // never crowds out high-signal formula identifiers within the 32-term FTS limit.
+  // Add formula, reference, math-subscript, and chapter designators first so query
+  // boilerplate never crowds out high-signal identifiers within the 32-term FTS limit.
   for (const num of formulaNumbers) {
     pushUnique(terms, seen, `tag{${num}}`, 32);
     pushUnique(terms, seen, `(${num})`, 32);
@@ -455,26 +599,145 @@ function buildFtsMatchQuery(value) {
     }
   }
 
-  // FTS5 trigram 需要至少 3 字符才能产生有效 trigram；`< 3` 核心词由 exact/LIKE 通道负责兜底。
-  for (const token of tokenizeMixedLanguageText(effectiveText, { includeCjkBigrams: false })) {
-    if (token.length >= 3) {
-      pushUnique(terms, seen, token, 32);
+  for (const designator of chapterDesignators) {
+    const phrase = formatTermForBigramEdgeFts(designator);
+    if (phrase) {
+      pushUnique(terms, seen, phrase, 32);
+    }
+    if (designator.length >= 3) {
+      pushUnique(legacyCjkTerms, seenLegacy, designator, 16);
     }
   }
 
-  // If excerpt was present and question alone produced very few terms, include excerpt tokens.
-  if (excerpt && terms.length < 6) {
-    for (const token of tokenizeMixedLanguageText(excerpt.slice(0, 400), { includeCjkBigrams: false })) {
+  const addTokensFromSource = (sourceText) => {
+    for (const token of tokenizeMixedLanguageText(sourceText, { includeCjkBigrams: false })) {
+      if (CJK_ONLY_IDEOGRAPH_RE.test(token)) {
+        if (token.length >= 2) {
+          const phrase = formatTermForBigramEdgeFts(token);
+          if (phrase) {
+            pushUnique(terms, seen, phrase, 32);
+          }
+          // Preserve raw 3+ char CJK strings / trigrams after primary bigram-edge
+          // phrases so legacy trigram tables (notes_fts, qa_search_fts) keep matching.
+          if (token.length >= 3) {
+            pushUnique(legacyCjkTerms, seenLegacy, token, 16);
+          }
+        }
+        continue;
+      }
       if (token.length >= 3) {
         pushUnique(terms, seen, token, 32);
       }
     }
+  };
+
+  addTokensFromSource(effectiveText);
+
+  // If excerpt was present and question alone produced very few terms, include excerpt tokens.
+  if (excerpt && terms.length < 6) {
+    addTokensFromSource(excerpt.slice(0, 400));
+  }
+
+  // Single-character CJK concept fallback (e.g. "熵") when no multi-char terms exist.
+  if (terms.length === 0) {
+    for (const match of effectiveText.matchAll(CJK_IDEOGRAPH_RUN_RE)) {
+      const chars = Array.from(match[0]);
+      if (chars.length === 1 && !ZH_STOPWORDS.has(chars[0])) {
+        pushUnique(terms, seen, chars[0], 8);
+      }
+    }
+  }
+
+  // Append legacy trigram CJK terms only in remaining budget slots so primary
+  // bigram-edge terms are never crowded out.
+  for (const legacy of legacyCjkTerms) {
+    if (terms.length >= 32) break;
+    pushUnique(terms, seen, legacy, 32);
   }
 
   return terms
     .slice(0, 32)
-    .map((term) => `"${term.replace(/"/g, '""')}"`)
+    .map(quoteFtsTerm)
     .join(' OR ');
+}
+
+/**
+ * Build layered FTS5 MATCH queries for long-document retrieval:
+ * - When the query has `> 4` distinct core terms, returns `[strictQuery, broadQuery]`
+ *   where `strictQuery` requires core terms with `AND` and `broadQuery` is the `OR` fallback.
+ * - When the query has `<= 4` core terms, returns `[broadQuery]` (or `[]` if empty).
+ *
+ * @param {string} value
+ * @returns {string[]}
+ */
+function buildLayeredFtsMatchQueries(value) {
+  const broadQuery = buildFtsMatchQuery(value);
+  if (!broadQuery) {
+    return [];
+  }
+
+  const { question, combined } = stripRagQueryTemplateNoise(value);
+  const effectiveText = question || combined;
+  if (!effectiveText) {
+    return [broadQuery];
+  }
+
+  const coreTerms = [];
+  const seenCore = new Set();
+  const pushCore = (phrase) => {
+    const cleaned = cleanText(phrase);
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (seenCore.has(key)) return;
+    seenCore.add(key);
+    coreTerms.push(cleaned);
+  };
+
+  const formulaNumbers = extractFormulaNumbers(effectiveText);
+  const referenceNumbers = extractReferenceNumbers(effectiveText);
+  const shortSymbols = extractShortSymbolTokens(effectiveText);
+  const chapterDesignators = extractChapterDesignators(effectiveText);
+
+  for (const num of formulaNumbers) {
+    pushCore(`(${num})`);
+  }
+  for (const refNum of referenceNumbers) {
+    pushCore(`[${refNum}]`);
+  }
+  for (const symbol of shortSymbols) {
+    pushCore(symbol);
+  }
+  for (const designator of chapterDesignators) {
+    pushCore(formatTermForBigramEdgeFts(designator));
+  }
+
+  // Strip already-captured chapter designators so their raw CJK parts do not double-count.
+  const textWithoutChapters = chapterDesignators.length > 0
+    ? effectiveText.replace(CJK_CHAPTER_DESIGNATOR_RE, ' ')
+    : effectiveText;
+
+  const baseTokens = extractBaseContentTokens(textWithoutChapters);
+  for (const token of baseTokens) {
+    const phrase = CJK_ONLY_IDEOGRAPH_RE.test(token) ? formatTermForBigramEdgeFts(token) : token;
+    if (!phrase) continue;
+    if (STRUCTURAL_POINTER_STOPWORDS.has(token) && (formulaNumbers.length > 0 || chapterDesignators.length > 0)) {
+      continue;
+    }
+    pushCore(phrase);
+  }
+
+  if (coreTerms.length <= 4) {
+    return [broadQuery];
+  }
+
+  // Cap strict AND clause at 6 highest-signal core terms so very long questions
+  // still yield a usable strict tier before falling back to broad OR.
+  const strictTerms = coreTerms.slice(0, 6);
+  const strictQuery = strictTerms.map(quoteFtsTerm).join(' AND ');
+  if (!strictQuery || strictQuery === broadQuery) {
+    return [broadQuery];
+  }
+  return [strictQuery, broadQuery];
 }
 
 function escapeRegExp(value) {
@@ -723,6 +986,7 @@ module.exports = {
   ZH_STOPWORDS,
   applyPerPaperDiversityQuota,
   buildFtsMatchQuery,
+  buildLayeredFtsMatchQueries,
   chunkMatchesFormulaNumber,
   chunkMatchesReferenceEntry,
   compactMathSpaces,

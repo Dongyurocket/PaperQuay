@@ -549,12 +549,12 @@ test('RAG store retrieves Chinese chunks via trigram FTS keyword match', () => {
   }
 });
 
-test('RAG store migrates a legacy unicode61 FTS table to trigram', () => {
+test('RAG store migrates a legacy unicode61 FTS table to dual-column bigram-edge FTS', () => {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-rag-migration-'));
   const databasePath = path.join(dataDir, 'paperquay-rag.sqlite');
   const { DatabaseSync } = require('node:sqlite');
 
-  // 模拟旧版库结构：unicode61 分词的 FTS 表 + v1 初始化标记。
+  // 模拟旧版库结构：单列 unicode61 分词的 FTS 表 + v1 初始化标记。
   const legacyDb = new DatabaseSync(databasePath);
   legacyDb.exec(`
     CREATE TABLE rag_chunks (
@@ -590,13 +590,21 @@ test('RAG store migrates a legacy unicode61 FTS table to trigram', () => {
   `);
   legacyDb.close();
 
-  const store = createRagStore({ ragDatabasePath: databasePath });
+  const store = createRagStore({ ragDatabasePath: databasePath }, { deferFtsRebuild: true });
 
   try {
     assert.equal(store.isFtsAvailable(), true);
+    assert.equal(store.getFtsRebuildStatus().pending, true);
+    const drain = store.drainBackgroundFtsRebuild();
+    assert.equal(drain.done, true);
+    assert.equal(drain.totalProcessed, 1);
+    assert.equal(store.getFtsRebuildStatus().pending, false);
+
     const migratedDb = new DatabaseSync(databasePath);
     try {
-      assert.equal(migratedDb.prepare("SELECT text FROM rag_chunks_fts WHERE rag_chunks_fts MATCH 'find'").get().text, 'find Coefficient');
+      const ftsRow = migratedDb.prepare("SELECT body, section_path FROM rag_chunks_fts WHERE rag_chunks_fts MATCH 'find'").get();
+      assert.equal(ftsRow.body, 'find Coefficient');
+      assert.equal(ftsRow.section_path, '');
       assert.equal(migratedDb.prepare("SELECT text FROM rag_chunks WHERE document_key = 'legacy'").get().text, 'ﬁnd 𝐂oefficient');
       migratedDb.prepare("DELETE FROM rag_chunks WHERE document_key = 'legacy'").run();
       assert.equal(migratedDb.prepare('SELECT count(*) AS n FROM rag_chunks_fts').get().n, 0);

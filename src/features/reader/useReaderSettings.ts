@@ -20,6 +20,7 @@ import {
 } from '../../services/appSettings';
 import {
   clearLegacyAppSettingsStorage,
+  getAppSettingsSecretsSnapshot,
   getAppSettingsSnapshot,
   patchAppSettingsAndSync,
   patchAppSettingsSecretsAndSync,
@@ -542,39 +543,63 @@ export function useReaderSettings({
     };
   }, []);
 
-  // Notes 与 Reader 共享同一份文档：任一入口改引用样式/界面语言后同步到本 hook。
+  // Notes 与 Reader 共享同一份文档：任一入口改引用样式/界面语言/重排密钥后同步到本 hook。
   useEffect(() => subscribeAppSettings(() => {
     const next = getAppSettingsSnapshot();
-    if (!next) return;
+    if (next) {
+      if (persistedSettingsRef.current) {
+        const previousPersisted = persistedSettingsRef.current;
+        if (
+          !valuesEqual(previousPersisted.noteCitationStyle, next.settings.noteCitationStyle) ||
+          !valuesEqual(previousPersisted.uiLanguage, next.settings.uiLanguage)
+        ) {
+          persistedSettingsRef.current = {
+            ...previousPersisted,
+            noteCitationStyle: next.settings.noteCitationStyle,
+            uiLanguage: next.settings.uiLanguage,
+          };
+        }
+      }
 
-    if (persistedSettingsRef.current) {
-      const previousPersisted = persistedSettingsRef.current;
-      if (
-        !valuesEqual(previousPersisted.noteCitationStyle, next.settings.noteCitationStyle) ||
-        !valuesEqual(previousPersisted.uiLanguage, next.settings.uiLanguage)
-      ) {
-        persistedSettingsRef.current = {
-          ...previousPersisted,
+      setSettings((current) => {
+        if (
+          valuesEqual(current.noteCitationStyle, next.settings.noteCitationStyle) &&
+          valuesEqual(current.uiLanguage, next.settings.uiLanguage)
+        ) {
+          return current;
+        }
+
+        return {
+          ...current,
           noteCitationStyle: next.settings.noteCitationStyle,
           uiLanguage: next.settings.uiLanguage,
         };
-      }
+      });
     }
 
-    setSettings((current) => {
+    const nextSecrets = getAppSettingsSecretsSnapshot();
+    if (nextSecrets) {
       if (
-        valuesEqual(current.noteCitationStyle, next.settings.noteCitationStyle) &&
-        valuesEqual(current.uiLanguage, next.settings.uiLanguage)
+        persistedSecretsRef.current &&
+        !valuesEqual(persistedSecretsRef.current.rerankApiKey, nextSecrets.rerankApiKey)
       ) {
-        return current;
+        persistedSecretsRef.current = {
+          ...persistedSecretsRef.current,
+          rerankApiKey: nextSecrets.rerankApiKey,
+        };
       }
 
-      return {
-        ...current,
-        noteCitationStyle: next.settings.noteCitationStyle,
-        uiLanguage: next.settings.uiLanguage,
-      };
-    });
+      setReaderSecrets((current) => {
+        if (valuesEqual(current.rerankApiKey, nextSecrets.rerankApiKey)) {
+          return current;
+        }
+
+        return {
+          ...current,
+          rerankApiKey: nextSecrets.rerankApiKey,
+        };
+      });
+    }
   }), []);
 
   useEffect(() => {
@@ -798,6 +823,7 @@ export function useReaderSettings({
     l,
     qaModelPresets,
     readerSecrets,
+    rerankApiKey: readerSecrets.rerankApiKey,
     selectionTranslationModelPreset,
     setReaderSecrets,
     setSettings,

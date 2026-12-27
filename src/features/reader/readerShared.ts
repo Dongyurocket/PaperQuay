@@ -14,6 +14,7 @@ import type {
   ReaderConfigFile,
   ReaderSecrets,
   ReaderSettings,
+  RerankProvider,
   SummarySourceMode,
   TranslationMap,
   TranslationSourceHashes,
@@ -46,6 +47,103 @@ export type PreferencesSectionKey =
 
 export const DEFAULT_QA_PRESET_ID = 'default';
 export const READER_CONFIG_VERSION = 1;
+
+export const RERANK_PROVIDERS: readonly RerankProvider[] = [
+  'siliconflow',
+  'dashscope',
+  'cohere',
+  'jina',
+  'custom',
+] as const;
+
+export const DEFAULT_RERANK_TOP_N = 8;
+export const MIN_RERANK_TOP_N = 1;
+export const MAX_RERANK_TOP_N = 30;
+
+export interface RerankProviderPreset {
+  value: RerankProvider;
+  labelZh: string;
+  labelEn: string;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  baseUrlPlaceholder: string;
+  modelPlaceholder: string;
+  descriptionZh: string;
+  descriptionEn: string;
+}
+
+export const RERANK_PROVIDER_PRESETS: Record<RerankProvider, RerankProviderPreset> = {
+  siliconflow: {
+    value: 'siliconflow',
+    labelZh: 'SiliconFlow (Qwen3-Reranker)',
+    labelEn: 'SiliconFlow (Qwen3-Reranker)',
+    defaultBaseUrl: 'https://api.siliconflow.cn/v1/rerank',
+    defaultModel: 'Qwen/Qwen3-Reranker-4B',
+    baseUrlPlaceholder: 'https://api.siliconflow.cn/v1/rerank',
+    modelPlaceholder: 'Qwen/Qwen3-Reranker-4B',
+    descriptionZh: '硅基流动 /v1/rerank，推荐 Qwen/Qwen3-Reranker-4B 或 Qwen/Qwen3-Reranker-8B。',
+    descriptionEn: 'SiliconFlow /v1/rerank; Qwen/Qwen3-Reranker-4B or Qwen/Qwen3-Reranker-8B recommended.',
+  },
+  dashscope: {
+    value: 'dashscope',
+    labelZh: 'DashScope (qwen3-rerank)',
+    labelEn: 'DashScope (qwen3-rerank)',
+    defaultBaseUrl: 'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank',
+    defaultModel: 'qwen3-rerank',
+    baseUrlPlaceholder: 'https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank',
+    modelPlaceholder: 'qwen3-rerank',
+    descriptionZh: '阿里云百炼文本重排接口，兼容原生 text-rerank 与 /compatible-api/v1/reranks。',
+    descriptionEn: 'Alibaba DashScope text rerank endpoint (supports native text-rerank and /compatible-api/v1/reranks).',
+  },
+  cohere: {
+    value: 'cohere',
+    labelZh: 'Cohere v2',
+    labelEn: 'Cohere v2',
+    defaultBaseUrl: 'https://api.cohere.com/v2/rerank',
+    defaultModel: 'rerank-v3.5',
+    baseUrlPlaceholder: 'https://api.cohere.com/v2/rerank',
+    modelPlaceholder: 'rerank-v3.5',
+    descriptionZh: 'Cohere Rerank v2 标准接口（如 rerank-v3.5 / rerank-multilingual-v3.0）。',
+    descriptionEn: 'Cohere Rerank v2 API (e.g. rerank-v3.5 / rerank-multilingual-v3.0).',
+  },
+  jina: {
+    value: 'jina',
+    labelZh: 'Jina',
+    labelEn: 'Jina',
+    defaultBaseUrl: 'https://api.jina.ai/v1/rerank',
+    defaultModel: 'jina-reranker-v2-base-multilingual',
+    baseUrlPlaceholder: 'https://api.jina.ai/v1/rerank',
+    modelPlaceholder: 'jina-reranker-v2-base-multilingual',
+    descriptionZh: 'Jina Reranker v1 接口，支持多语言学术检索重排。',
+    descriptionEn: 'Jina Reranker v1 API with multilingual academic retrieval support.',
+  },
+  custom: {
+    value: 'custom',
+    labelZh: '自定义 / 本地兼容',
+    labelEn: 'Custom / Local Compatible',
+    defaultBaseUrl: '',
+    defaultModel: '',
+    baseUrlPlaceholder: 'http://127.0.0.1:8000/v1/rerank',
+    modelPlaceholder: 'Qwen/Qwen3-Reranker-4B',
+    descriptionZh: '兼容 OpenAI / Cohere /rerank 协议的自建或本地代理端点（如 vLLM、Xinference、Ollama 代理）。',
+    descriptionEn: 'Self-hosted or local OpenAI/Cohere-compatible /rerank endpoint (e.g. vLLM, Xinference, or Ollama proxy).',
+  },
+};
+
+export function buildRerankProviderOptions(locale: UiLanguage): Array<{
+  value: RerankProvider;
+  label: string;
+  description: string;
+}> {
+  return RERANK_PROVIDERS.map((provider) => {
+    const preset = RERANK_PROVIDER_PRESETS[provider];
+    return {
+      value: preset.value,
+      label: pickLocaleText(locale, preset.labelZh, preset.labelEn),
+      description: pickLocaleText(locale, preset.descriptionZh, preset.descriptionEn),
+    };
+  });
+}
 
 export function pickLocaleText<T>(locale: UiLanguage, zh: T, en: T): T {
   return locale === 'en-US' ? en : zh;
@@ -338,6 +436,12 @@ export const DEFAULT_SETTINGS: ReaderSettings = {
   embeddingRequestTimeoutSeconds: 180,
   embeddingBatchSize: 24,
   ragEmbeddingConcurrency: 3,
+  rerankEnabled: false,
+  rerankProvider: 'siliconflow',
+  rerankBaseUrl: '',
+  rerankModel: '',
+  rerankLlmFallbackEnabled: false,
+  rerankTopN: DEFAULT_RERANK_TOP_N,
   ragEmbeddingModelPresetId: 'default',
   modelRuntimeConfigs: {},
   summarySourceMode: 'mineru-markdown',
@@ -385,6 +489,7 @@ export const DEFAULT_SECRETS: ReaderSecrets = {
   translationApiKey: '',
   summaryApiKey: '',
   embeddingApiKey: '',
+  rerankApiKey: '',
   zoteroApiKey: '',
   zoteroUserId: '',
   qaModelPresets: [DEFAULT_QA_PRESET],
@@ -945,6 +1050,34 @@ function clampRagEmbeddingConcurrency(value: number): number {
   return Math.min(6, Math.max(1, Math.trunc(value)));
 }
 
+export function normalizeRerankProvider(value: unknown): RerankProvider {
+  if (typeof value !== 'string') {
+    return DEFAULT_SETTINGS.rerankProvider;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'openai-compatible') {
+    return 'custom';
+  }
+
+  return (RERANK_PROVIDERS as readonly string[]).includes(normalized)
+    ? (normalized as RerankProvider)
+    : DEFAULT_SETTINGS.rerankProvider;
+}
+
+export function normalizeRerankTopN(value: unknown): number {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return DEFAULT_RERANK_TOP_N;
+  }
+
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed)) {
+    return DEFAULT_RERANK_TOP_N;
+  }
+
+  return Math.min(MAX_RERANK_TOP_N, Math.max(MIN_RERANK_TOP_N, Math.round(parsed)));
+}
+
 function normalizeRagSourceMode(value: unknown): RagSourceMode {
   return value === 'off' ||
     value === 'mineru-preferred' ||
@@ -1041,6 +1174,12 @@ export function normalizeReaderSettings(value?: Partial<ReaderSettings> | null):
     ),
     embeddingBatchSize: clampEmbeddingBatchSize(merged.embeddingBatchSize),
     ragEmbeddingConcurrency: clampRagEmbeddingConcurrency(merged.ragEmbeddingConcurrency),
+    rerankEnabled: merged.rerankEnabled === true,
+    rerankProvider: normalizeRerankProvider(merged.rerankProvider),
+    rerankBaseUrl: typeof merged.rerankBaseUrl === 'string' ? merged.rerankBaseUrl.trim() : '',
+    rerankModel: typeof merged.rerankModel === 'string' ? merged.rerankModel.trim() : '',
+    rerankLlmFallbackEnabled: merged.rerankLlmFallbackEnabled === true,
+    rerankTopN: normalizeRerankTopN(merged.rerankTopN),
     modelRuntimeConfigs: normalizeModelRuntimeConfigs(merged.modelRuntimeConfigs),
     reviewModelPresetId:
       merged.reviewModelPresetId?.trim() ||
@@ -1115,6 +1254,7 @@ export function loadSecrets(): ReaderSecrets {
       ...parsed,
       openAlexApiKey: typeof parsed.openAlexApiKey === 'string' ? parsed.openAlexApiKey.trim() : '',
       embeddingApiKey: parsed.embeddingApiKey?.trim() ?? '',
+      rerankApiKey: typeof parsed.rerankApiKey === 'string' ? parsed.rerankApiKey.trim() : '',
       qaModelPresets: normalizeQaModelPresets(parsed.qaModelPresets),
     } as ReaderSecrets;
     stripRetiredReaderFields({}, nextSecrets);
@@ -1143,6 +1283,7 @@ export function mergeReaderConfigWithDefaults(
     ...(value?.secrets ?? {}),
     openAlexApiKey: value?.secrets?.openAlexApiKey ?? fallbackSecrets.openAlexApiKey ?? '',
     embeddingApiKey: value?.secrets?.embeddingApiKey ?? fallbackSecrets.embeddingApiKey ?? '',
+    rerankApiKey: value?.secrets?.rerankApiKey ?? fallbackSecrets.rerankApiKey ?? '',
     qaModelPresets: normalizeQaModelPresets(
       value?.secrets?.qaModelPresets ?? fallbackSecrets.qaModelPresets,
     ),

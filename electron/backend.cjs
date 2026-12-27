@@ -109,6 +109,15 @@ function createUnavailableRagStore(error) {
     compactStorage: fail,
     createAgentRun: fail,
     discardStagedRebuild: fail,
+    drainBackgroundFtsRebuild() {
+      return {
+        done: true,
+        batches: 0,
+        totalProcessed: 0,
+        status: { pending: false, cursor: 0, processed: 0, total: 0, version: '', targetVersion: '' },
+      };
+    },
+    expandPostRerankContext: fail,
     failStagedRebuild: fail,
     finalizeDocumentIndex: fail,
     finishAgentRun: fail,
@@ -117,6 +126,9 @@ function createUnavailableRagStore(error) {
     attachChunkVectors: fail,
     getChunkContext: fail,
     getDocumentIndexStatus: fail,
+    getFtsRebuildStatus() {
+      return { pending: false, cursor: 0, processed: 0, total: 0, version: '', targetVersion: '' };
+    },
     indexDocument: fail,
     indexDocumentLexical: fail,
     isFtsAvailable() {
@@ -157,6 +169,7 @@ function createUnavailableRagStore(error) {
     replaceWithSnapshot: fail,
     reportFailure: fail,
     retrieveDocumentChunks: fail,
+    retrieveDocumentChunksWithRerank: fail,
     retrieveKeywordChunks(request) {
       return request?.includeDiagnostics === true
         ? { results: [], ftsStatus: 'unavailable', ftsHitCount: 0 }
@@ -169,6 +182,9 @@ function createUnavailableRagStore(error) {
     stageEmbeddedChunks: fail,
     stageReusedChunks: fail,
     stampIndexExtractorVersion: fail,
+    stepBackgroundFtsRebuild() {
+      return { done: true, processed: 0, totalProcessed: 0, total: 0, cursor: 0, pending: false };
+    },
     stepVectorBackfill() {
       return { done: true, processed: 0 };
     },

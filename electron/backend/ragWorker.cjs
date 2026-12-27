@@ -7,15 +7,23 @@ if (!parentPort) {
 
 const role = workerData?.role === 'reader' ? 'reader' : 'writer';
 const storeOptions = role === 'reader'
-  ? { ...(workerData?.options ?? {}), readOnly: true, deferVectorBackfill: true, skipOrphanStagingCleanup: true }
+  ? {
+    ...(workerData?.options ?? {}),
+    readOnly: true,
+    deferVectorBackfill: true,
+    deferFtsRebuild: true,
+    skipOrphanStagingCleanup: true,
+  }
   : (workerData?.options ?? {});
 const store = createRagStore(workerData.appPaths, storeOptions);
 
 const READ_PRIORITY_METHODS = new Set([
+  'expandPostRerankContext',
   'getAgentRun',
   'getAgentRunEvents',
   'getChunkContext',
   'getDocumentIndexStatus',
+  'getFtsRebuildStatus',
   'listAgentRunUsageBySession',
   'listDocumentSimilarities',
   'listIndexedChunkIds',
@@ -23,6 +31,7 @@ const READ_PRIORITY_METHODS = new Set([
   'listInterruptedAgentRuns',
   'readDocumentPages',
   'retrieveDocumentChunks',
+  'retrieveDocumentChunksWithRerank',
   'retrieveKeywordChunks',
   'retrieveNoteVectors',
   'storageStats',

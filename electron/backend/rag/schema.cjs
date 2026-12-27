@@ -3,7 +3,12 @@ const path = require('node:path');
 const { DatabaseSync, sqlStringLiteral } = require('../nodeSqlite.cjs');
 const { toError } = require('../utils.cjs');
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
-const { stripChunkMetadataHeader } = require('../../../src/shared/ragQueryUtils.cjs');
+const {
+  CJK_FTS_NORM_VERSION,
+  extractSectionFromMetadataHeader,
+  normalizeBodyForFts,
+  normalizeSectionPathForFts,
+} = require('../../../src/shared/cjkFtsTokenizer.cjs');
 const { loadSqliteVec } = require('../../shared/sqliteVec.cjs');
 
 const MAX_VECTOR_DIMENSION = 32768;
@@ -13,7 +18,8 @@ const DEFAULT_COMPACT_SPARSE_THRESHOLD = 0.20;
 const DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER = 1.5;
 const VECTOR_QUANTIZATION_META_PREFIX = 'rag_vec_quantization_';
 const DEFAULT_QUANTIZATION_META_KEY = 'rag_default_quantization';
-const FTS_NORM_VERSION = 'v2';
+const FTS_NORM_VERSION = CJK_FTS_NORM_VERSION;
+const XREF_TABLE_NAME = 'rag_chunk_xrefs';
 
 function normalizeVectorQuantization(value, fallback = DEFAULT_VECTOR_QUANTIZATION) {
   if (value === undefined || value === null || value === '') {
@@ -181,6 +187,23 @@ function createSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_rag_chunks_document_source
       ON rag_chunks (document_key, source_type, chunk_index);
 
+    CREATE TABLE IF NOT EXISTS rag_chunk_xrefs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      document_key TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      src_chunk_id INTEGER NOT NULL,
+      target_kind TEXT NOT NULL,
+      target_label TEXT NOT NULL,
+      target_chunk_id INTEGER NOT NULL,
+      UNIQUE(document_key, source_type, src_chunk_id, target_kind, target_label, target_chunk_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_rag_chunk_xrefs_src
+      ON rag_chunk_xrefs (document_key, source_type, src_chunk_id);
+
+    CREATE INDEX IF NOT EXISTS idx_rag_chunk_xrefs_target
+      ON rag_chunk_xrefs (document_key, source_type, target_chunk_id);
+
     CREATE TABLE IF NOT EXISTS rag_vec_dimensions (
       dimension INTEGER PRIMARY KEY
     );
@@ -233,9 +256,39 @@ function createSchema(db) {
       ON agent_run_events (run_id, id);
   `);
   ensureChunkMappingColumns(db);
+  ensureChunkXrefsSchema(db);
   ensureStagingColumns(db);
   ensureIndexMetadataColumns(db);
   ensureDocumentVectorModelKey(db);
+}
+
+function hasChunkXrefsTable(db) {
+  try {
+    return Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(XREF_TABLE_NAME),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function ensureChunkXrefsSchema(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${XREF_TABLE_NAME} (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      document_key TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      src_chunk_id INTEGER NOT NULL,
+      target_kind TEXT NOT NULL,
+      target_label TEXT NOT NULL,
+      target_chunk_id INTEGER NOT NULL,
+      UNIQUE(document_key, source_type, src_chunk_id, target_kind, target_label, target_chunk_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_rag_chunk_xrefs_src
+      ON ${XREF_TABLE_NAME} (document_key, source_type, src_chunk_id);
+    CREATE INDEX IF NOT EXISTS idx_rag_chunk_xrefs_target
+      ON ${XREF_TABLE_NAME} (document_key, source_type, target_chunk_id);
+  `);
 }
 
 function getTableColumns(db, tableName) {
@@ -357,28 +410,84 @@ function ensureChunkMappingColumns(db) {
 
 const FTS_TABLE_NAME = 'rag_chunks_fts';
 const FTS_TRIGGER_NAMES = ['rag_chunks_ai', 'rag_chunks_ad', 'rag_chunks_au'];
+const FTS_DUAL_BIGRAM_META_KEY = 'rag_chunks_fts_v3_dual_bigram_edge';
 const FTS_TRIGRAM_META_KEY = 'rag_chunks_fts_v2_trigram';
 const FTS_UNICODE61_META_KEY = 'rag_chunks_fts_v1';
+const FTS_REBUILD_PENDING_META_KEY = 'fts_rebuild_pending';
+const FTS_REBUILD_CURSOR_META_KEY = 'fts_rebuild_cursor';
+const FTS_REBUILD_TOTAL_META_KEY = 'fts_rebuild_total';
+const FTS_REBUILD_PROCESSED_META_KEY = 'fts_rebuild_processed';
+const FTS_REBUILD_DEFAULT_BATCH_SIZE = 500;
+const FTS_REBUILD_DEFAULT_YIELD_MS = 5;
 
-function existingFtsTokenizer(db) {
+/** @type {WeakMap<object, { cancel: () => void; promise: Promise<any>; done: boolean }>} */
+const activeFtsRebuildRunners = new WeakMap();
+
+/**
+ * Inspect existing `rag_chunks_fts` virtual table schema to distinguish
+ * dual-column `unicode61 remove_diacritics 2` (`body, section_path`) from
+ * legacy single-column `trigram` / `unicode61` schemas.
+ *
+ * @param {any} db
+ */
+function existingFtsSchema(db) {
   try {
     const row = db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get(FTS_TABLE_NAME);
-    const sql = typeof row?.sql === 'string' ? row.sql.toLowerCase() : '';
-
+    const sql = typeof row?.sql === 'string' ? row.sql : '';
     if (!sql) {
-      return null;
+      return {
+        exists: false,
+        tokenizer: null,
+        columns: [],
+        isDualColumn: false,
+        isCurrentDualBigram: false,
+        sql: '',
+      };
     }
 
-    if (sql.includes('trigram')) {
-      return 'trigram';
+    const lower = sql.toLowerCase();
+    const tokenizer = lower.includes('trigram') ? 'trigram' : 'unicode61';
+    /** @type {string[]} */
+    let columns = [];
+    try {
+      columns = db
+        .prepare(`PRAGMA table_info(${FTS_TABLE_NAME})`)
+        .all()
+        .map((col) => String(col?.name ?? '').toLowerCase())
+        .filter(Boolean);
+    } catch {
+      columns = [];
     }
 
-    return 'unicode61';
+    const isDualColumn = columns.includes('body') && columns.includes('section_path');
+    const hasRemoveDiacritics =
+      lower.includes('remove_diacritics 2') || lower.includes('remove_diacritics=2');
+    const isCurrentDualBigram = isDualColumn && tokenizer === 'unicode61' && hasRemoveDiacritics;
+
+    return {
+      exists: true,
+      tokenizer,
+      columns,
+      isDualColumn,
+      isCurrentDualBigram,
+      sql,
+    };
   } catch {
-    return null;
+    return {
+      exists: false,
+      tokenizer: null,
+      columns: [],
+      isDualColumn: false,
+      isCurrentDualBigram: false,
+      sql: '',
+    };
   }
+}
+
+function existingFtsTokenizer(db) {
+  return existingFtsSchema(db).tokenizer;
 }
 
 function dropFtsObjects(db) {
@@ -389,56 +498,404 @@ function dropFtsObjects(db) {
   db.exec(`DROP TABLE IF EXISTS ${FTS_TABLE_NAME}`);
 }
 
-function createFtsObjects(db, tokenizer) {
+function createFtsObjects(db) {
   db.exec(`
-    CREATE VIRTUAL TABLE ${FTS_TABLE_NAME} USING fts5(text, tokenize='${tokenizer}');
+    CREATE VIRTUAL TABLE ${FTS_TABLE_NAME} USING fts5(body, section_path, tokenize='unicode61 remove_diacritics 2');
     CREATE TRIGGER rag_chunks_ad AFTER DELETE ON rag_chunks BEGIN
       DELETE FROM rag_chunks_fts WHERE rowid = old.id;
     END;
   `);
 }
 
-function rebuildFtsIndex(db, metaKey) {
-  db.exec(`DELETE FROM ${FTS_TABLE_NAME}`);
-  const insert = db.prepare(`INSERT INTO ${FTS_TABLE_NAME}(rowid, text) VALUES (?, ?)`);
-  for (const row of db.prepare('SELECT id, text FROM rag_chunks').iterate()) {
-    insert.run(row.id, normalizeTextForSearch(stripChunkMetadataHeader(row.text)));
+function getFtsRebuildStatus(db) {
+  try {
+    const pending = readStoreMeta(db, FTS_REBUILD_PENDING_META_KEY) === '1';
+    const cursor = Math.max(0, Math.trunc(Number(readStoreMeta(db, FTS_REBUILD_CURSOR_META_KEY)) || 0));
+    const processed = Math.max(0, Math.trunc(Number(readStoreMeta(db, FTS_REBUILD_PROCESSED_META_KEY)) || 0));
+    const total = Math.max(0, Math.trunc(Number(readStoreMeta(db, FTS_REBUILD_TOTAL_META_KEY)) || 0));
+    const version = readStoreMeta(db, 'fts_norm_version');
+    return {
+      pending,
+      cursor,
+      processed,
+      total,
+      version,
+      targetVersion: FTS_NORM_VERSION,
+    };
+  } catch {
+    return {
+      pending: false,
+      cursor: 0,
+      processed: 0,
+      total: 0,
+      version: '',
+      targetVersion: FTS_NORM_VERSION,
+    };
   }
-  const writeMeta = db.prepare(`
-    INSERT INTO rag_store_meta (key, value) VALUES (?, ?)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `);
-  writeMeta.run(metaKey, String(Date.now()));
-  writeMeta.run('fts_norm_version', FTS_NORM_VERSION);
 }
 
-function initializeFtsSchema(db, { disabled = false } = {}) {
+function cancelBackgroundFtsRebuild(db) {
+  if (!db || typeof db !== 'object') return false;
+  const runner = activeFtsRebuildRunners.get(db);
+  if (!runner) return false;
+  runner.cancel();
+  activeFtsRebuildRunners.delete(db);
+  return true;
+}
+
+/**
+ * Rebuild up to `batchSize` chunks (default 500) into dual-column `rag_chunks_fts`
+ * using `app_bigram_edge` without touching embeddings or vector tables.
+ *
+ * @param {any} db
+ * @param {{ batchSize?: number }} [options]
+ */
+function stepBackgroundFtsRebuild(db, { batchSize = FTS_REBUILD_DEFAULT_BATCH_SIZE } = {}) {
+  if (!db || db.isOpen === false) {
+    return { done: true, processed: 0, totalProcessed: 0, total: 0, cursor: 0, pending: false };
+  }
+
+  const currentStatus = getFtsRebuildStatus(db);
+  if (!currentStatus.pending) {
+    return {
+      done: true,
+      processed: 0,
+      totalProcessed: currentStatus.processed,
+      total: currentStatus.total,
+      cursor: currentStatus.cursor,
+      pending: false,
+    };
+  }
+
+  const schemaInfo = existingFtsSchema(db);
+  if (!schemaInfo.isCurrentDualBigram) {
+    return {
+      done: true,
+      processed: 0,
+      totalProcessed: currentStatus.processed,
+      total: currentStatus.total,
+      cursor: currentStatus.cursor,
+      pending: currentStatus.pending,
+    };
+  }
+
+  const safeBatchSize = Math.max(1, Math.min(5000, Math.trunc(Number(batchSize) || FTS_REBUILD_DEFAULT_BATCH_SIZE)));
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const selectSectionExpr = chunkColumns.has('section_path') ? 'section_path' : 'NULL AS section_path';
+  const rows = db.prepare(`
+    SELECT id, text, ${selectSectionExpr}
+    FROM rag_chunks
+    WHERE id > ?
+    ORDER BY id ASC
+    LIMIT ?
+  `).all(currentStatus.cursor, safeBatchSize);
+
+  const deleteFts = db.prepare(`DELETE FROM ${FTS_TABLE_NAME} WHERE rowid = ?`);
+  const insertFts = db.prepare(`INSERT INTO ${FTS_TABLE_NAME}(rowid, body, section_path) VALUES (?, ?, ?)`);
+
+  let lastId = currentStatus.cursor;
+  const nextProcessed = currentStatus.processed + rows.length;
+  let hasMore = false;
+
+  db.exec('SAVEPOINT rag_fts_rebuild_batch');
+  try {
+    for (const row of rows) {
+      const rowId = Number(row.id);
+      if (!Number.isSafeInteger(rowId) || rowId <= 0) continue;
+      const body = normalizeBodyForFts(row.text, { normalizeText: normalizeTextForSearch });
+      const rawSectionPath = row.section_path || extractSectionFromMetadataHeader(row.text);
+      const sectionPath = normalizeSectionPathForFts(rawSectionPath, { normalizeText: normalizeTextForSearch });
+      deleteFts.run(rowId);
+      insertFts.run(rowId, body, sectionPath);
+      lastId = rowId;
+    }
+
+    hasMore = rows.length === safeBatchSize && Boolean(
+      db.prepare('SELECT 1 FROM rag_chunks WHERE id > ? LIMIT 1').get(lastId),
+    );
+
+    if (!hasMore) {
+      const finalTotal = Math.max(currentStatus.total, nextProcessed);
+      writeStoreMeta(db, FTS_DUAL_BIGRAM_META_KEY, String(Date.now()));
+      writeStoreMeta(db, 'fts_norm_version', FTS_NORM_VERSION);
+      writeStoreMeta(db, FTS_REBUILD_PENDING_META_KEY, '0');
+      writeStoreMeta(db, FTS_REBUILD_CURSOR_META_KEY, '0');
+      writeStoreMeta(db, FTS_REBUILD_PROCESSED_META_KEY, String(nextProcessed));
+      writeStoreMeta(db, FTS_REBUILD_TOTAL_META_KEY, String(finalTotal));
+    } else {
+      writeStoreMeta(db, FTS_REBUILD_CURSOR_META_KEY, String(lastId));
+      writeStoreMeta(db, FTS_REBUILD_PROCESSED_META_KEY, String(nextProcessed));
+    }
+    db.exec('RELEASE rag_fts_rebuild_batch');
+  } catch (error) {
+    db.exec('ROLLBACK TO rag_fts_rebuild_batch');
+    db.exec('RELEASE rag_fts_rebuild_batch');
+    throw error;
+  }
+
+  const finalTotal = Math.max(currentStatus.total, nextProcessed);
+  return {
+    done: !hasMore,
+    processed: rows.length,
+    totalProcessed: nextProcessed,
+    total: finalTotal,
+    cursor: hasMore ? lastId : 0,
+    pending: hasMore,
+  };
+}
+
+/**
+ * Schedule non-blocking background lossless FTS rebuild yielding to the event loop
+ * between batches (default 500 chunks, 5ms yield). Safe to call repeatedly on the
+ * same DB handle (deduplicated per `db` via WeakMap) and unref'd so it never blocks shutdown.
+ *
+ * @param {any} db
+ * @param {{ batchSize?: number; yieldMs?: number; onBatch?: ((step: any) => void) | null }} [options]
+ */
+function scheduleBackgroundFtsRebuild(
+  db,
+  {
+    batchSize = FTS_REBUILD_DEFAULT_BATCH_SIZE,
+    yieldMs = FTS_REBUILD_DEFAULT_YIELD_MS,
+    onBatch = null,
+  } = {},
+) {
+  if (!db || typeof db !== 'object' || db.isOpen === false) {
+    return {
+      scheduled: false,
+      cancel: () => {},
+      promise: Promise.resolve({ done: true, batches: 0, totalProcessed: 0, cancelled: false }),
+    };
+  }
+
+  const existingRunner = activeFtsRebuildRunners.get(db);
+  if (existingRunner && !existingRunner.done) {
+    return {
+      scheduled: true,
+      cancel: existingRunner.cancel,
+      promise: existingRunner.promise,
+    };
+  }
+
+  if (!getFtsRebuildStatus(db).pending) {
+    return {
+      scheduled: false,
+      cancel: () => {},
+      promise: Promise.resolve({ done: true, batches: 0, totalProcessed: 0, cancelled: false }),
+    };
+  }
+
+  const safeYieldMs = Math.max(0, Math.trunc(Number(yieldMs) || 0));
+  let cancelled = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let timer = null;
+  /** @type {(value: any) => void} */
+  let resolvePromise = () => {};
+
+  const runner = {
+    done: false,
+    cancel() {
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (!runner.done) {
+        runner.done = true;
+        activeFtsRebuildRunners.delete(db);
+        resolvePromise({ done: false, batches, totalProcessed, cancelled: true });
+      }
+    },
+    promise: /** @type {Promise<any>} */ (Promise.resolve()),
+  };
+
+  let batches = 0;
+  let totalProcessed = 0;
+
+  runner.promise = new Promise((resolve) => {
+    resolvePromise = resolve;
+    const enqueueNext = () => {
+      timer = setTimeout(() => {
+        timer = null;
+        if (cancelled || !db || db.isOpen === false) {
+          runner.done = true;
+          activeFtsRebuildRunners.delete(db);
+          resolve({ done: false, batches, totalProcessed, cancelled: true });
+          return;
+        }
+        try {
+          const step = stepBackgroundFtsRebuild(db, { batchSize });
+          if (step.processed > 0 || !step.done) {
+            batches += 1;
+            totalProcessed += step.processed;
+          }
+          if (typeof onBatch === 'function') {
+            onBatch(step);
+          }
+          if (step.done) {
+            runner.done = true;
+            activeFtsRebuildRunners.delete(db);
+            resolve({ done: true, batches, totalProcessed, cancelled: false });
+          } else {
+            enqueueNext();
+          }
+        } catch (error) {
+          console.warn('[paperquay] Background FTS5 rebuild paused.', toError(error));
+          runner.done = true;
+          activeFtsRebuildRunners.delete(db);
+          resolve({ done: false, batches, totalProcessed, cancelled: false, error: toError(error) });
+        }
+      }, safeYieldMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+    };
+    enqueueNext();
+  });
+
+  activeFtsRebuildRunners.set(db, runner);
+  return {
+    scheduled: true,
+    cancel: runner.cancel,
+    promise: runner.promise,
+  };
+}
+
+/**
+ * Synchronously drain any pending background FTS rebuild in bounded batches.
+ *
+ * @param {any} db
+ * @param {{ batchSize?: number }} [options]
+ */
+function drainBackgroundFtsRebuild(db, { batchSize = FTS_REBUILD_DEFAULT_BATCH_SIZE } = {}) {
+  cancelBackgroundFtsRebuild(db);
+  let batches = 0;
+  let totalProcessed = 0;
+  for (;;) {
+    const step = stepBackgroundFtsRebuild(db, { batchSize });
+    if (step.processed > 0 || !step.done) {
+      batches += 1;
+      totalProcessed += step.processed;
+    }
+    if (step.done) {
+      break;
+    }
+  }
+  return {
+    done: true,
+    batches,
+    totalProcessed,
+    status: getFtsRebuildStatus(db),
+  };
+}
+
+function rebuildFtsIndex(db, options = {}) {
+  const count = Number(db.prepare('SELECT COUNT(*) AS count FROM rag_chunks').get()?.count) || 0;
+  db.exec(`DELETE FROM ${FTS_TABLE_NAME}`);
+  if (count === 0) {
+    writeStoreMeta(db, FTS_DUAL_BIGRAM_META_KEY, String(Date.now()));
+    writeStoreMeta(db, 'fts_norm_version', FTS_NORM_VERSION);
+    writeStoreMeta(db, FTS_REBUILD_PENDING_META_KEY, '0');
+    writeStoreMeta(db, FTS_REBUILD_CURSOR_META_KEY, '0');
+    writeStoreMeta(db, FTS_REBUILD_PROCESSED_META_KEY, '0');
+    writeStoreMeta(db, FTS_REBUILD_TOTAL_META_KEY, '0');
+    return { done: true, batches: 0, totalProcessed: 0, status: getFtsRebuildStatus(db) };
+  }
+  writeStoreMeta(db, FTS_REBUILD_PENDING_META_KEY, '1');
+  writeStoreMeta(db, FTS_REBUILD_CURSOR_META_KEY, '0');
+  writeStoreMeta(db, FTS_REBUILD_PROCESSED_META_KEY, '0');
+  writeStoreMeta(db, FTS_REBUILD_TOTAL_META_KEY, String(count));
+  return drainBackgroundFtsRebuild(db, options);
+}
+
+/**
+ * Initialize or migrate `rag_chunks_fts` to dual-column `unicode61 remove_diacritics 2`
+ * (`body, section_path`) with `app_bigram_edge` normalization.
+ *
+ * When upgrading a non-empty legacy DB, recreates the empty dual-column virtual table
+ * immediately (fast O(1) DDL, zero Embedding API calls) and records a pending rebuild
+ * cursor in `rag_store_meta` (`fts_rebuild_pending = '1'`, `fts_rebuild_cursor = '0'`)
+ * so background batches rebuild without blocking cold start.
+ *
+ * @param {any} db
+ * @param {{ disabled?: boolean; autoSchedule?: boolean; syncRebuild?: boolean; batchSize?: number; yieldMs?: number }} [options]
+ */
+function initializeFtsSchema(
+  db,
+  {
+    disabled = false,
+    autoSchedule = true,
+    syncRebuild = false,
+    batchSize = FTS_REBUILD_DEFAULT_BATCH_SIZE,
+    yieldMs = FTS_REBUILD_DEFAULT_YIELD_MS,
+  } = {},
+) {
   if (disabled) return false;
 
   try {
-    const tokenizer = existingFtsTokenizer(db);
-    const version = db.prepare('SELECT value FROM rag_store_meta WHERE key = ?').get('fts_norm_version');
-    if (tokenizer === 'trigram' && version?.value === FTS_NORM_VERSION) return true;
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS rag_store_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
 
-    const rebuild = (nextTokenizer) => {
-      db.exec('SAVEPOINT rag_fts_migration');
-      try {
-        dropFtsObjects(db);
-        createFtsObjects(db, nextTokenizer);
-        rebuildFtsIndex(db, nextTokenizer === 'trigram' ? FTS_TRIGRAM_META_KEY : FTS_UNICODE61_META_KEY);
-        db.exec('RELEASE rag_fts_migration');
-      } catch (error) {
-        db.exec('ROLLBACK TO rag_fts_migration');
-        db.exec('RELEASE rag_fts_migration');
-        throw error;
-      }
-    };
-    try {
-      rebuild('trigram');
-    } catch (error) {
-      console.warn('[paperquay] FTS5 trigram tokenizer unavailable; falling back to unicode61.', toError(error));
-      if (tokenizer !== 'unicode61' || version?.value !== FTS_NORM_VERSION) rebuild('unicode61');
+    const schemaInfo = existingFtsSchema(db);
+    const version = readStoreMeta(db, 'fts_norm_version');
+    const pending = readStoreMeta(db, FTS_REBUILD_PENDING_META_KEY) === '1';
+
+    if (schemaInfo.isCurrentDualBigram && version === FTS_NORM_VERSION && !pending) {
+      return true;
     }
+
+    if (schemaInfo.isCurrentDualBigram && pending) {
+      if (syncRebuild) {
+        drainBackgroundFtsRebuild(db, { batchSize });
+      } else if (autoSchedule !== false) {
+        scheduleBackgroundFtsRebuild(db, { batchSize, yieldMs });
+      }
+      return true;
+    }
+
+    cancelBackgroundFtsRebuild(db);
+    let chunkCount = 0;
+
+    db.exec('SAVEPOINT rag_fts_migration');
+    try {
+      dropFtsObjects(db);
+      createFtsObjects(db);
+      chunkCount = Number(db.prepare('SELECT COUNT(*) AS count FROM rag_chunks').get()?.count) || 0;
+      if (chunkCount === 0) {
+        writeStoreMeta(db, FTS_DUAL_BIGRAM_META_KEY, String(Date.now()));
+        writeStoreMeta(db, 'fts_norm_version', FTS_NORM_VERSION);
+        writeStoreMeta(db, FTS_REBUILD_PENDING_META_KEY, '0');
+        writeStoreMeta(db, FTS_REBUILD_CURSOR_META_KEY, '0');
+        writeStoreMeta(db, FTS_REBUILD_PROCESSED_META_KEY, '0');
+        writeStoreMeta(db, FTS_REBUILD_TOTAL_META_KEY, '0');
+      } else {
+        writeStoreMeta(db, FTS_REBUILD_PENDING_META_KEY, '1');
+        writeStoreMeta(db, FTS_REBUILD_CURSOR_META_KEY, '0');
+        writeStoreMeta(db, FTS_REBUILD_PROCESSED_META_KEY, '0');
+        writeStoreMeta(db, FTS_REBUILD_TOTAL_META_KEY, String(chunkCount));
+        if (version === FTS_NORM_VERSION) {
+          writeStoreMeta(db, 'fts_norm_version', 'pending-rebuild');
+        }
+      }
+      db.exec('RELEASE rag_fts_migration');
+    } catch (error) {
+      db.exec('ROLLBACK TO rag_fts_migration');
+      db.exec('RELEASE rag_fts_migration');
+      throw error;
+    }
+
+    if (chunkCount > 0) {
+      if (syncRebuild) {
+        drainBackgroundFtsRebuild(db, { batchSize });
+      } else if (autoSchedule !== false) {
+        scheduleBackgroundFtsRebuild(db, { batchSize, yieldMs });
+      }
+    }
+
     return true;
   } catch (error) {
     console.warn('[paperquay] SQLite FTS5 is unavailable; local RAG will use vector retrieval only.', toError(error));
@@ -1080,7 +1537,14 @@ module.exports = {
   DEFAULT_COMPACT_SPARSE_THRESHOLD,
   DEFAULT_QUANTIZATION_META_KEY,
   DEFAULT_VECTOR_QUANTIZATION,
+  FTS_DUAL_BIGRAM_META_KEY,
   FTS_NORM_VERSION,
+  FTS_REBUILD_CURSOR_META_KEY,
+  FTS_REBUILD_DEFAULT_BATCH_SIZE,
+  FTS_REBUILD_DEFAULT_YIELD_MS,
+  FTS_REBUILD_PENDING_META_KEY,
+  FTS_REBUILD_PROCESSED_META_KEY,
+  FTS_REBUILD_TOTAL_META_KEY,
   FTS_TABLE_NAME,
   FTS_TRIGGER_NAMES,
   FTS_TRIGRAM_META_KEY,
@@ -1092,20 +1556,28 @@ module.exports = {
   VECTOR_BACKFILL_SYNC_LIMIT,
   VECTOR_QUANTIZATION_META_PREFIX,
   VECTOR_TABLE_CHUNK_SIZE,
+  XREF_TABLE_NAME,
   assertSufficientDiskSpaceForCompaction,
+  cancelBackgroundFtsRebuild,
   cleanupOrphanFailedStatuses,
   compactDatabase,
   compactVectorTable,
   createSchema,
   dequantizeInt8ToFloat32,
+  drainBackgroundFtsRebuild,
   ensureChunkMappingColumns,
+  ensureChunkXrefsSchema,
   ensureIndexMetadataColumns,
   ensureStagingColumns,
   ensureVectorTable,
+  existingFtsSchema,
+  existingFtsTokenizer,
   getDefaultVectorQuantization,
   getFileSizeSafe,
+  getFtsRebuildStatus,
   getTableColumns,
   getVectorTableSchemaInfo,
+  hasChunkXrefsTable,
   hasVectorTable,
   initializeFtsSchema,
   inspectVectorTableSparsity,
@@ -1116,8 +1588,11 @@ module.exports = {
   openReadOnlyDatabase,
   quantizeFloat32ToInt8,
   readStoreMeta,
+  rebuildFtsIndex,
   resolveDatabaseFilePath,
+  scheduleBackgroundFtsRebuild,
   snapshotTo,
+  stepBackgroundFtsRebuild,
   vectorTableName,
   writeStoreMeta,
 };

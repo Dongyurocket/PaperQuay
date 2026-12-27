@@ -1,8 +1,15 @@
 import type {
   DocumentChatCitation,
+  DocumentChatQaContext,
   PositionedMineruBlock,
+  QaModelPreset,
+  QaRetrievalTrace,
+  RagChunkContextBoundary,
   RagChunkInput,
   RagDocumentSourceType,
+  RagRerankRequestConfig,
+  RagRetrievalDiagnostics,
+  RagRetrievalRangeFilter,
   RagRetrievalResult,
   ReaderSettings,
   WorkspaceItem,
@@ -19,7 +26,15 @@ import {
   extractReferenceNumbers,
   hasSourceOriginIntent,
 } from '../../shared/ragQueryUtils.cjs';
-import { textSignature } from './readerShared.ts';
+import {
+  extractXrefMentions,
+  parseSectionPathSegments,
+} from '../../shared/cjkFtsTokenizer.cjs';
+import {
+  normalizeRerankProvider,
+  normalizeRerankTopN,
+  textSignature,
+} from './readerShared.ts';
 import { compressExcerptForRagQuery, MAX_RAG_QUERY_TOTAL_CHARS } from './selectionGuards.ts';
 import { isPageDecorationBlockType, joinHyphenatedBreak, normalizeDisplayTypography } from '../../shared/typographyNormalize.cjs';
 
@@ -44,6 +59,10 @@ export interface ReaderRagContextDocument {
   retrievals: RagRetrievalResult[];
   /** 超出预算被截去的证据段数量（按相关性从低到高丢弃）。 */
   budgetSkippedCount?: number;
+  /** 1-hop 交叉引用补充进入最终上下文的数量。 */
+  xrefAddedCount?: number;
+  /** 同子节 Auto-Merge 合并结果的数量。 */
+  autoMergedCount?: number;
 }
 
 const DEFAULT_CHUNK_SIZE = 900;
@@ -1256,6 +1275,7 @@ function buildNeighborContext(input: {
   usedChunkIds: Set<string>;
   defaultDocumentKey: string;
   tokenBudget: number;
+  contextBoundary?: RagChunkContextBoundary;
 }): { additions: RagRetrievalResult[]; before: RagRetrievalResult[]; usedTokens: number } {
   let position = input.positionByChunkId.get(input.seed.chunkId);
   if (typeof position !== 'number' && input.seed.blockId) {
@@ -1275,6 +1295,7 @@ function buildNeighborContext(input: {
 
   const seedChunk = input.orderedChunks[position];
   const seedIsEquation = isEquationLikeChunk(input.seed, input.blockById);
+  const restrictToSection = (input.contextBoundary ?? 'section') !== 'document';
   const parsePageSection = (sectionId?: string | null): number | null => {
     if (!sectionId) return null;
     const match = sectionId.match(/^page:(\d+)$/);
@@ -1284,7 +1305,12 @@ function buildNeighborContext(input: {
   const canExtendPast = (candidate: RagChunkInput | undefined): candidate is RagChunkInput => {
     if (!candidate) return false;
     if (isHeadingChunk(candidate, input.blockById)) return false;
-    if (seedChunk?.sectionId && candidate.sectionId && candidate.sectionId !== seedChunk.sectionId) {
+    if (
+      restrictToSection &&
+      seedChunk?.sectionId &&
+      candidate.sectionId &&
+      candidate.sectionId !== seedChunk.sectionId
+    ) {
       // pdf-text 的 sectionId 仅为页号标记（page:N），放宽为允许跨 1 页边界扩展以衔接跨页段落。
       if (input.seed.sourceType === 'pdf-text' && seedPageSection !== null) {
         const candidatePageSection = parsePageSection(candidate.sectionId);
@@ -1458,15 +1484,30 @@ function buildContextSection(
     .join('\n\n')
     .trim();
 
-  const sectionPath = chunkSectionMap.get(`${anchor.sourceType}::${anchor.chunkId}`);
-  const sectionHint = sectionPath && sectionPath.length > 0 ? sectionPath[sectionPath.length - 1] : '';
+  const mappedSectionPath = chunkSectionMap.get(`${anchor.sourceType}::${anchor.chunkId}`);
+  const sectionPath = mappedSectionPath && mappedSectionPath.length > 0
+    ? mappedSectionPath
+    : parseSectionPathSegments(anchor.sectionPath);
+  const sectionHint = sectionPath.length > 0 ? sectionPath[sectionPath.length - 1] : '';
   const baseHint =
     anchor?.pageIndex !== null && anchor?.pageIndex !== undefined
       ? `Page ${anchor.pageIndex + 1}`
       : anchor?.sourceType ?? 'Context';
-  const anchorHint = sectionHint && !body.startsWith(sectionHint)
-    ? `${baseHint} · ${sectionHint}`
-    : baseHint;
+  const xrefHint = anchor.xrefExpanded
+    ? [
+        'Xref',
+        anchor.xrefTargetKind ?? '',
+        anchor.xrefTargetLabel ?? '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+    : '';
+  const anchorHintParts = [
+    baseHint,
+    sectionHint && !body.startsWith(sectionHint) ? sectionHint : '',
+    xrefHint,
+  ].filter(Boolean);
+  const anchorHint = anchorHintParts.join(' · ');
 
   let headerLine = anchorHint;
   const trimmedTitle = options.paperTitle?.trim() ?? '';
@@ -1696,6 +1737,16 @@ function buildCitation(
     ...(meta.paperTitle ? { paperTitle: meta.paperTitle } : {}),
     evidenceKind: evidenceKindFor(anchor.blockId, blockById),
     score: anchor.score,
+    ...(anchor.rerankScore !== undefined ? { rerankScore: anchor.rerankScore } : {}),
+    ...(anchor.rerankRank !== undefined ? { rerankRank: anchor.rerankRank } : {}),
+    ...(anchor.xrefExpanded !== undefined ? { xrefExpanded: anchor.xrefExpanded } : {}),
+    ...(anchor.xrefSourceChunkId !== undefined ? { xrefSourceChunkId: anchor.xrefSourceChunkId } : {}),
+    ...(anchor.xrefTargetKind !== undefined ? { xrefTargetKind: anchor.xrefTargetKind } : {}),
+    ...(anchor.xrefTargetLabel !== undefined ? { xrefTargetLabel: anchor.xrefTargetLabel } : {}),
+    ...(anchor.autoMerged !== undefined ? { autoMerged: anchor.autoMerged } : {}),
+    ...(Array.isArray(anchor.mergedChunkIds) && anchor.mergedChunkIds.length > 0
+      ? { mergedChunkIds: [...anchor.mergedChunkIds] }
+      : {}),
   };
 }
 
@@ -1798,9 +1849,44 @@ export function buildRagContextText(input: {
   } | null;
   /** 当前文献可用的证据 token 预算；未提供时不主动截取。 */
   tokenBudget?: number;
+  /** 邻接上下文扩展边界策略（默认按章节 section 隔离）。 */
+  contextBoundary?: RagChunkContextBoundary;
 }): ReaderRagContextDocument {
+  const defaultDocumentKey = input.documentKey ?? input.paperId ?? '';
   const pdfChunks = input.preparedSources.find((source) => source.sourceType === 'pdf-text')?.chunks ?? [];
-  const results = input.results.slice(0, input.topK).map((result) => {
+  const primaryPool = input.results.filter((result) => !result.xrefExpanded).slice(0, input.topK);
+  const autoMergedChildKeys = new Set<string>();
+  const primaryCoveredKeys = new Set<string>();
+  for (const item of primaryPool) {
+    const docKey = item.documentKey ?? defaultDocumentKey;
+    const ownKey = buildUsedChunkKey(docKey, item.sourceType, item.chunkId);
+    primaryCoveredKeys.add(ownKey);
+    if (item.autoMerged && Array.isArray(item.mergedChunkIds)) {
+      for (const mergedId of item.mergedChunkIds) {
+        const mergedKey = buildUsedChunkKey(docKey, item.sourceType, mergedId);
+        primaryCoveredKeys.add(mergedKey);
+        if (mergedKey !== ownKey) {
+          autoMergedChildKeys.add(mergedKey);
+        }
+      }
+    }
+  }
+  const deduplicatedPrimary = primaryPool.filter((item) => {
+    if (item.autoMerged) return true;
+    const docKey = item.documentKey ?? defaultDocumentKey;
+    return !autoMergedChildKeys.has(buildUsedChunkKey(docKey, item.sourceType, item.chunkId));
+  });
+  const xrefPool: RagRetrievalResult[] = [];
+  for (const item of input.results) {
+    if (!item.xrefExpanded) continue;
+    const docKey = item.documentKey ?? defaultDocumentKey;
+    const key = buildUsedChunkKey(docKey, item.sourceType, item.chunkId);
+    if (primaryCoveredKeys.has(key)) continue;
+    primaryCoveredKeys.add(key);
+    xrefPool.push(item);
+    if (xrefPool.length >= 4) break;
+  }
+  const results = [...deduplicatedPrimary, ...xrefPool].map((result) => {
     if (result.sourceType !== 'pdf-text' || result.pageIndex !== null || result.chunkId !== 'pdf:0:0') {
       return result;
     }
@@ -1861,7 +1947,6 @@ export function buildRagContextText(input: {
     positionMapsBySource.set(sourceType, map);
     return map;
   };
-  const defaultDocumentKey = input.documentKey ?? input.paperId ?? '';
   const includePaperHeader = Boolean(input.includePaperHeader || input.paperLookup);
   const usedChunkIds = new Set<string>();
   const sectionEntries: BuiltContextSectionEntry[] = [];
@@ -1877,10 +1962,17 @@ export function buildRagContextText(input: {
     }
 
     usedChunkIds.add(seedKey);
+    if (seed.autoMerged && Array.isArray(seed.mergedChunkIds)) {
+      for (const mergedId of seed.mergedChunkIds) {
+        usedChunkIds.add(buildUsedChunkKey(seedDocKey, seed.sourceType, mergedId));
+      }
+    }
     const beforeAdditions: RagRetrievalResult[] = [];
     const afterAdditions: RagRetrievalResult[] = [];
 
-    if (isHeadingResult(seed, blockById)) {
+    if (seed.autoMerged || seed.xrefExpanded) {
+      // 后端已完成同子节 Auto-Merge 或 1-hop 交叉引用扩展，不再做重复邻接/标题扩展。
+    } else if (isHeadingResult(seed, blockById)) {
       buildExpandedHeadingSection(
         seed,
         orderedBlocks,
@@ -1917,6 +2009,7 @@ export function buildRagContextText(input: {
         usedChunkIds,
         defaultDocumentKey,
         tokenBudget: targetBudget,
+        contextBoundary: input.contextBoundary ?? 'section',
       });
 
       questionContextTokenBudget -= neighbor.usedTokens;
@@ -1938,7 +2031,11 @@ export function buildRagContextText(input: {
       return;
     }
 
-    sectionEntries.push({ sectionResults, anchor });
+    sectionEntries.push({
+      sectionResults,
+      anchor,
+      ...(seed.xrefExpanded ? { hydrated: true } : {}),
+    });
   });
 
   // 交叉引用确定性补全：若问句或高相关正文引用了公式编号（如 Eqs. 5-7 / 公式(6)）或文献条目（如 [18]），
@@ -1989,6 +2086,7 @@ export function buildRagContextText(input: {
         usedChunkIds,
         defaultDocumentKey,
         tokenBudget: Math.min(800, Math.max(250, questionContextTokenBudget)),
+        contextBoundary: input.contextBoundary ?? 'section',
       });
       questionContextTokenBudget = Math.max(0, questionContextTokenBudget - neighbor.usedTokens);
 
@@ -2120,12 +2218,17 @@ export function buildRagContextText(input: {
     })
     .filter((citation): citation is DocumentChatCitation => Boolean(citation));
 
+  const keptXrefCount = keptEntries.filter((entry) => entry.anchor.xrefExpanded === true).length;
+  const keptAutoMergedCount = keptEntries.filter((entry) => entry.anchor.autoMerged === true).length;
+
   return {
     documentText,
     sectionCount: keptSections.length,
     citations: keptCitations,
     retrievals: [...results, ...contextSupplements],
     ...(budgetSkippedCount > 0 ? { budgetSkippedCount } : {}),
+    ...(keptXrefCount > 0 ? { xrefAddedCount: keptXrefCount } : {}),
+    ...(keptAutoMergedCount > 0 ? { autoMergedCount: keptAutoMergedCount } : {}),
   };
 }
 
@@ -2146,16 +2249,76 @@ function resolveVectorDistance(result: RagRetrievalResult, isRrfScored: boolean)
   return null;
 }
 
+function compareRetrievalOrder(left: RagRetrievalResult, right: RagRetrievalResult): number {
+  const leftHasRank = typeof left.rerankRank === 'number' && Number.isFinite(left.rerankRank);
+  const rightHasRank = typeof right.rerankRank === 'number' && Number.isFinite(right.rerankRank);
+  if (leftHasRank || rightHasRank) {
+    if (leftHasRank && rightHasRank && left.rerankRank !== right.rerankRank) {
+      return left.rerankRank! - right.rerankRank!;
+    }
+    if (leftHasRank !== rightHasRank) return leftHasRank ? -1 : 1;
+  }
+
+  const leftHasScore = typeof left.rerankScore === 'number' && Number.isFinite(left.rerankScore);
+  const rightHasScore = typeof right.rerankScore === 'number' && Number.isFinite(right.rerankScore);
+  if (leftHasScore || rightHasScore) {
+    if (leftHasScore && rightHasScore && left.rerankScore !== right.rerankScore) {
+      return right.rerankScore! - left.rerankScore!;
+    }
+    if (leftHasScore !== rightHasScore) return leftHasScore ? -1 : 1;
+  }
+
+  return left.score - right.score;
+}
+
+function appendUniqueXrefResults(
+  primary: RagRetrievalResult[],
+  xrefCandidates: RagRetrievalResult[],
+  maxXrefs = 4,
+): RagRetrievalResult[] {
+  if (xrefCandidates.length === 0) {
+    return primary;
+  }
+  const seen = new Set<string>();
+  for (const item of primary) {
+    seen.add(buildUsedChunkKey(item.documentKey, item.sourceType, item.chunkId));
+    if (Array.isArray(item.mergedChunkIds)) {
+      for (const mergedId of item.mergedChunkIds) {
+        seen.add(buildUsedChunkKey(item.documentKey, item.sourceType, mergedId));
+      }
+    }
+  }
+  const keptXrefs: RagRetrievalResult[] = [];
+  for (const item of xrefCandidates) {
+    const key = buildUsedChunkKey(item.documentKey, item.sourceType, item.chunkId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    keptXrefs.push(item);
+    if (keptXrefs.length >= maxXrefs) break;
+  }
+  return keptXrefs.length > 0 ? [...primary, ...keptXrefs] : primary;
+}
+
 export function filterRelevantRetrievals(
   results: RagRetrievalResult[],
   topK: number,
   options?: { isRrfScored?: boolean },
 ): RagRetrievalResult[] {
-  if (results.length <= 1) {
-    return results.slice(0, topK);
+  const primary = results.filter((result) => !result.xrefExpanded);
+  const xrefs = results.filter((result) => result.xrefExpanded === true);
+
+  if (primary.length <= 1) {
+    return appendUniqueXrefResults(primary.slice(0, topK), xrefs);
   }
 
-  const sorted = [...results].sort((left, right) => left.score - right.score);
+  const hasRerankOrder = primary.some(
+    (result) =>
+      (typeof result.rerankRank === 'number' && Number.isFinite(result.rerankRank)) ||
+      (typeof result.rerankScore === 'number' && Number.isFinite(result.rerankScore)),
+  );
+  const sorted = [...primary].sort(
+    hasRerankOrder ? compareRetrievalOrder : (left, right) => left.score - right.score,
+  );
   const isRrfScored = Boolean(options?.isRrfScored);
   const vectorDistances = sorted
     .map((result) => resolveVectorDistance(result, isRrfScored))
@@ -2175,6 +2338,18 @@ export function filterRelevantRetrievals(
 
   const filtered = sorted.filter((result, index) => {
     if (index === 0) {
+      return true;
+    }
+
+    if (result.autoMerged === true) {
+      return true;
+    }
+
+    if (
+      hasRerankOrder &&
+      ((typeof result.rerankRank === 'number' && Number.isFinite(result.rerankRank)) ||
+        (typeof result.rerankScore === 'number' && Number.isFinite(result.rerankScore)))
+    ) {
       return true;
     }
 
@@ -2228,14 +2403,15 @@ export function filterRelevantRetrievals(
     return dist !== null && vectorThreshold !== null && dist <= vectorThreshold;
   });
 
-  return (filtered.length > 0 ? filtered : sorted).slice(0, topK);
+  const primaryKept = (filtered.length > 0 ? filtered : sorted).slice(0, topK);
+  return appendUniqueXrefResults(primaryKept, xrefs);
 }
 
 /**
  * 多来源（mineru-markdown + pdf-text）混合合并：
  * - 先在各来源内完成阈值过滤，避免一个来源的 `1 - RRF` 分数与另一来源的 L2 distance 跨尺度比较；
- * - 再按来源内排名转为统一打分，保留精确关键词/公式命中（fts/exact），优先使用结构更干净的 MinerU 块，
- *   并对同页冗余的纯向量 pdf-text 分块去重以留出更多证据名额。
+ * - 再按来源内排名转为统一打分，保留精确关键词/公式命中（fts/exact）与重排顺序，优先使用结构更干净的 MinerU 块，
+ *   并对同页冗余的纯向量 pdf-text 分块去重以留出更多证据名额；同时无损保留 1-hop `xrefExpanded` 证据。
  */
 export function mergeHybridSourceRetrievals(
   perSourceLists: Array<{
@@ -2253,24 +2429,36 @@ export function mergeHybridSourceRetrievals(
   }));
 
   if (filteredLists.length <= 1) {
-    return (filteredLists[0]?.results ?? []).slice(0, topK);
+    const single = filteredLists[0]?.results ?? [];
+    const primary = single.filter((item) => !item.xrefExpanded).slice(0, topK);
+    const xrefs = single.filter((item) => item.xrefExpanded === true);
+    return appendUniqueXrefResults(primary, xrefs);
   }
 
+  const allXrefs = filteredLists.flatMap((entry) =>
+    entry.results.filter((result) => result.xrefExpanded === true),
+  );
   const ranked = filteredLists
     .flatMap((entry) =>
-      entry.results.map((result, rankIndex) => {
-        const hasKeywordHit = Boolean(
-          result.channels?.includes('fts') || result.channels?.includes('exact'),
-        );
-        const sourceBonus = result.sourceType === 'mineru-markdown' ? 0.002 : 0;
-        const keywordBonus = hasKeywordHit ? 0.025 : 0;
-        const unifiedPriority = 1 / (60 + rankIndex + 1) + sourceBonus + keywordBonus;
-        return {
-          result,
-          hasKeywordHit,
-          unifiedPriority,
-        };
-      }),
+      entry.results
+        .filter((result) => !result.xrefExpanded)
+        .map((result, rankIndex) => {
+          const hasKeywordHit = Boolean(
+            result.channels?.includes('fts') || result.channels?.includes('exact'),
+          );
+          const sourceBonus = result.sourceType === 'mineru-markdown' ? 0.002 : 0;
+          const keywordBonus = hasKeywordHit ? 0.025 : 0;
+          const rerankBonus =
+            typeof result.rerankScore === 'number' && Number.isFinite(result.rerankScore)
+              ? Math.max(0, Math.min(1, result.rerankScore)) * 0.04
+              : 0;
+          const unifiedPriority = 1 / (60 + rankIndex + 1) + sourceBonus + keywordBonus + rerankBonus;
+          return {
+            result,
+            hasKeywordHit,
+            unifiedPriority,
+          };
+        }),
     )
     .sort((left, right) => right.unifiedPriority - left.unifiedPriority);
 
@@ -2291,6 +2479,7 @@ export function mergeHybridSourceRetrievals(
     if (
       item.result.sourceType === 'pdf-text' &&
       !item.hasKeywordHit &&
+      !item.result.autoMerged &&
       typeof item.result.pageIndex === 'number' &&
       mineruPages.has(item.result.pageIndex)
     ) {
@@ -2299,7 +2488,7 @@ export function mergeHybridSourceRetrievals(
     }
     picked.push(item.result);
     if (picked.length >= topK) {
-      return picked;
+      return appendUniqueXrefResults(picked, allXrefs);
     }
   }
 
@@ -2310,5 +2499,343 @@ export function mergeHybridSourceRetrievals(
     }
   }
 
-  return picked;
+  return appendUniqueXrefResults(picked, allXrefs);
+}
+
+// ---------------------------------------------------------------------------
+// Release 3 Frontend Retrieval Wiring Helpers
+// ---------------------------------------------------------------------------
+
+export type QaRerankSettingsSlice = Partial<
+  Pick<
+    ReaderSettings,
+    | 'rerankEnabled'
+    | 'rerankProvider'
+    | 'rerankBaseUrl'
+    | 'rerankModel'
+    | 'rerankLlmFallbackEnabled'
+    | 'rerankTopN'
+  >
+>;
+
+export type QaRerankPresetSlice = Pick<
+  QaModelPreset,
+  'id' | 'baseUrl' | 'apiKey' | 'model' | 'apiMode'
+>;
+
+export function buildQaRerankConfig(
+  settings: QaRerankSettingsSlice | null | undefined,
+  rerankApiKey?: string | null,
+  activeQaPreset?: QaRerankPresetSlice | null,
+  options?: { timeoutMs?: number },
+): RagRerankRequestConfig | null {
+  if (!settings || settings.rerankEnabled !== true) {
+    return null;
+  }
+
+  const provider = normalizeRerankProvider(settings.rerankProvider);
+  const baseUrl = typeof settings.rerankBaseUrl === 'string' ? settings.rerankBaseUrl.trim() : '';
+  const model = typeof settings.rerankModel === 'string' ? settings.rerankModel.trim() : '';
+  const apiKey = typeof rerankApiKey === 'string' ? rerankApiKey.trim() : '';
+  const llmFallbackEnabled = settings.rerankLlmFallbackEnabled === true;
+  const topN = normalizeRerankTopN(settings.rerankTopN);
+
+  const llmFallbackConfig =
+    llmFallbackEnabled &&
+    activeQaPreset &&
+    activeQaPreset.baseUrl?.trim() &&
+    activeQaPreset.model?.trim()
+      ? {
+          baseUrl: activeQaPreset.baseUrl.trim(),
+          apiKey: (activeQaPreset.apiKey ?? '').trim(),
+          model: activeQaPreset.model.trim(),
+          ...(activeQaPreset.apiMode ? { apiMode: activeQaPreset.apiMode } : {}),
+          ...(activeQaPreset.id?.trim() ? { presetId: activeQaPreset.id.trim() } : {}),
+        }
+      : null;
+
+  const timeoutMs =
+    typeof options?.timeoutMs === 'number' &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? Math.trunc(options.timeoutMs)
+      : undefined;
+
+  return {
+    enabled: true,
+    provider,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    ...(model ? { model } : {}),
+    llmFallbackEnabled,
+    topN,
+    llmFallbackConfig,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+}
+
+const EXPLICIT_CHAPTER_LOCATOR_RE =
+  /(?:第\s*(?:[一二三四五六七八九十百零两]+|\d{1,3})\s*[章节篇卷]|\b(?:Chapter|Chap\.?|Appendix|App\.?)\s+(?:\d{1,3}|[A-Z])\b)/i;
+
+const DEICTIC_PRONOUN_RE =
+  /(?:它[们]?|这[个些种项段句条块篇]|那[个些种项段句条块篇]|其[中他余]|上面|上述|前面|前述|刚才|前者|后者|两者|二者|\b(?:it|its|they|them|their|this|that|these|those|above|previous|former|latter|both)\b)/i;
+
+const BARE_ELLIPSIS_FOLLOWUP_RE =
+  /^(?:为什么|为啥|怎么[算做推导实现理解解释]?|如何[算做推导实现理解解释]?|具体[呢是指]?|展开[说讲]?[说讲]?|详细[说讲]?[说讲]?|举例[说明]?|进一步[说明解释]?|再说说|还有吗|区别[是什么]?|差异[是什么]?|优缺点[是什么]?|局限[性]?[是什么]?|why|how|elaborate|more\s+details?|tell\s+me\s+more|go\s+on|continue)[?？!！。.\s]*$/i;
+
+const AMBIGUOUS_META_STRIP_RE =
+  /(?:请[问帮]?|帮我|帮忙|能否|可以|一下|一点|什么意思|是什么意思|意思|含义|表示什么|指什么|怎么理解|怎么解释|怎么算|怎么做|怎么推导|如何理解|如何解释|如何推导|为什么会|为什么是|为什么|为啥|是什么|有哪些|怎么样|具体|详细|展开|再说说|说说|解释|说明|介绍|概括|总结|分析|推导|对比|比较|区别|差异|优缺点|局限|关系|它[们]?|这[个些种项段句条块篇里]|那[个些种项段句条块篇里]|其[中他余]|上面|上述|前面|前述|刚才|前者|后者|两者|二者|的|了|吗|呢|吧|啊|呀|是|在|和|与|及|或|把|被|将|对|于|中|里|\b(?:please|can|could|would|you|tell|me|what|why|how|does|do|did|is|are|was|were|be|it|its|they|them|their|this|that|these|those|above|previous|former|latter|both|mean|means|meaning|explain|describe|elaborate|more|details?|in|detail|of|about|for|to|the|a|an|stand|refer|here|there|compare|difference|differences|between)\b|[\s\p{P}\p{S}]+)/giu;
+
+const SHORT_FOLLOWUP_REWRITE_MAX_CHARS = 24;
+const SELF_CONTAINED_REWRITE_LONG_CHARS = 120;
+const ZH_REWRITE_TRIGGER_RE =
+  /(?:这[个些种篇段表图公式方法模型结果项类]|那[个些种篇段表图公式方法模型结果项类]|它[们]?|其[中他余]|上面|上述|前面|前述|刚才|后者|前者|两者|二者|相比|对比|区别|差异|优缺点|局限|缺点|优势|为什么[会是呢]?|怎么[做实现算推导]?|还有吗|具体[呢是指]?|展开|举例|进一步|再说说|呢\??$|吗\??$)/;
+const EN_REWRITE_TRIGGER_RE =
+  /\b(?:it|its|they|them|their|this|that|these|those|above|previous|former|latter|both|same|such|compare\s+them|elaborate|more\s+details?|what\s+about|how\s+about|why\s+so|why\s+does\s+it|how\s+does\s+it)\b/i;
+
+export function hasExplicitStructuralSignal(question: string): boolean {
+  const trimmed = String(question ?? '').trim();
+  if (!trimmed) return false;
+
+  // Explicit prefixed formula citations like `Eq. 4.12`, `式(A.12)`, `公式(6)`.
+  if (extractFormulaNumbers(trimmed, { includeStandaloneParens: false }).length > 0) {
+    return true;
+  }
+
+  // Standalone parenthesized multi-part formula numbers like `(3.2.1)`, `(4.12)`, `(A.12)`, `(B-4)`.
+  const standaloneFormulas = extractFormulaNumbers(trimmed, { includeStandaloneParens: true });
+  if (standaloneFormulas.some((num) => /[A-Za-z.-]/.test(num))) {
+    return true;
+  }
+
+  // Explicit Table / Figure / Section / Equation mentions (`Table 7.4`, `图 12.2`, `Sec. 3.2`, etc.).
+  if (extractXrefMentions(trimmed).length > 0) {
+    return true;
+  }
+
+  return EXPLICIT_CHAPTER_LOCATOR_RE.test(trimmed);
+}
+
+export function isAmbiguousBarePronounQuestion(question: string): boolean {
+  const trimmed = String(question ?? '').trim();
+  if (!trimmed) return true;
+  if (hasExplicitStructuralSignal(trimmed)) return false;
+  if (BARE_ELLIPSIS_FOLLOWUP_RE.test(trimmed)) return true;
+  if (!DEICTIC_PRONOUN_RE.test(trimmed)) return false;
+
+  const residual = trimmed.replace(AMBIGUOUS_META_STRIP_RE, '').trim();
+  return residual.length < 2;
+}
+
+export interface QueryRewriteShortCircuitOptions {
+  strongLexicalProbe?: { strong: boolean; reason?: string | null } | null;
+}
+
+export interface QueryRewriteShortCircuitDecision {
+  shortCircuit: boolean;
+  reason: 'explicit-structural-signal' | 'strong-lexical-probe' | null;
+}
+
+export function evaluateQueryRewriteShortCircuit(
+  question: string,
+  options?: QueryRewriteShortCircuitOptions,
+): QueryRewriteShortCircuitDecision {
+  const trimmed = String(question ?? '').trim();
+  if (!trimmed) {
+    return { shortCircuit: false, reason: null };
+  }
+
+  if (hasExplicitStructuralSignal(trimmed)) {
+    return { shortCircuit: true, reason: 'explicit-structural-signal' };
+  }
+
+  if (isAmbiguousBarePronounQuestion(trimmed)) {
+    return { shortCircuit: false, reason: null };
+  }
+
+  if (options?.strongLexicalProbe?.strong === true) {
+    return { shortCircuit: true, reason: 'strong-lexical-probe' };
+  }
+
+  return { shortCircuit: false, reason: null };
+}
+
+export function shouldShortCircuitQueryRewrite(
+  question: string,
+  options?: QueryRewriteShortCircuitOptions,
+): boolean {
+  return evaluateQueryRewriteShortCircuit(question, options).shortCircuit;
+}
+
+export function shouldTriggerQaQueryRewrite(
+  question: string,
+  history: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>,
+): boolean {
+  const trimmed = String(question ?? '').replace(/\s+/g, ' ').trim();
+  if (!trimmed) return false;
+  const usable = (Array.isArray(history) ? history : []).filter(
+    (msg) => (msg.role === 'user' || msg.role === 'assistant') && msg.content.trim().length > 0,
+  );
+  if (usable.length < 2) return false;
+  if (trimmed.length < SHORT_FOLLOWUP_REWRITE_MAX_CHARS) return true;
+  if (trimmed.length > SELF_CONTAINED_REWRITE_LONG_CHARS) return false;
+  return ZH_REWRITE_TRIGGER_RE.test(trimmed) || EN_REWRITE_TRIGGER_RE.test(trimmed);
+}
+
+export async function resolveQaQueryWithShortCircuit(input: {
+  question: string;
+  history: ReadonlyArray<{ role: 'user' | 'assistant'; content: string }>;
+  enabled?: boolean;
+  canProbeLexical?: boolean;
+  probeLexical?: () => Promise<{ strong: boolean; reason?: string | null } | null>;
+  rewrite: () => Promise<{ query: string; rewritten: boolean }>;
+}): Promise<{
+  retrievalQuestion: string;
+  rewrittenQuery?: string;
+  shortCircuited: boolean;
+  shortCircuitReason?: string;
+  strongLexicalProbe?: { strong: boolean; reason?: string | null } | null;
+}> {
+  if (input.enabled === false || !shouldTriggerQaQueryRewrite(input.question, input.history)) {
+    return { retrievalQuestion: input.question, shortCircuited: false };
+  }
+
+  const staticDecision = evaluateQueryRewriteShortCircuit(input.question);
+  if (staticDecision.shortCircuit) {
+    return {
+      retrievalQuestion: input.question,
+      shortCircuited: true,
+      shortCircuitReason: staticDecision.reason ?? 'explicit-structural-signal',
+    };
+  }
+
+  let probeResult: { strong: boolean; reason?: string | null } | null = null;
+  if (
+    input.canProbeLexical &&
+    input.probeLexical &&
+    !isAmbiguousBarePronounQuestion(input.question)
+  ) {
+    try {
+      probeResult = await input.probeLexical();
+    } catch {
+      probeResult = null;
+    }
+    const probeDecision = evaluateQueryRewriteShortCircuit(input.question, {
+      strongLexicalProbe: probeResult,
+    });
+    if (probeDecision.shortCircuit) {
+      return {
+        retrievalQuestion: input.question,
+        shortCircuited: true,
+        shortCircuitReason: probeResult?.reason || probeDecision.reason || 'strong-lexical-probe',
+        strongLexicalProbe: probeResult,
+      };
+    }
+  }
+
+  const rewrite = await input.rewrite();
+  if (rewrite.rewritten && rewrite.query) {
+    return {
+      retrievalQuestion: rewrite.query,
+      rewrittenQuery: rewrite.query,
+      shortCircuited: false,
+      ...(probeResult ? { strongLexicalProbe: probeResult } : {}),
+    };
+  }
+
+  return {
+    retrievalQuestion: input.question,
+    shortCircuited: false,
+    ...(probeResult ? { strongLexicalProbe: probeResult } : {}),
+  };
+}
+
+export function buildRangeFilterFromQaDirectives(
+  directives?: ReadonlyArray<{ kind: string; pageNumbers?: number[] }> | null,
+): RagRetrievalRangeFilter | undefined {
+  if (!Array.isArray(directives) || directives.length === 0) {
+    return undefined;
+  }
+  const pages: number[] = [];
+  for (const directive of directives) {
+    if (directive.kind === 'page' && Array.isArray(directive.pageNumbers)) {
+      for (const page of directive.pageNumbers) {
+        if (Number.isInteger(page) && page >= 1) {
+          pages.push(page - 1);
+        }
+      }
+    }
+  }
+  if (pages.length === 0) {
+    return undefined;
+  }
+  return {
+    pageStart: Math.min(...pages),
+    pageEnd: Math.max(...pages),
+  };
+}
+
+export type RagRetrievalTraceMetadata = Pick<
+  RagRetrievalDiagnostics,
+  | 'strongLexicalSignal'
+  | 'strongLexicalReason'
+  | 'rerankMode'
+  | 'rerankProvider'
+  | 'rerankModel'
+  | 'rerankFallbackReason'
+  | 'rerankLatencyMs'
+  | 'rerankCandidateCount'
+  | 'xrefAddedCount'
+  | 'autoMergedCount'
+  | 'rangeFiltered'
+>;
+
+export function extractRetrievalTraceMetadata(
+  source?: Partial<RagRetrievalTraceMetadata> | null,
+): Partial<RagRetrievalTraceMetadata> {
+  if (!source || typeof source !== 'object') return {};
+  const meta: Partial<RagRetrievalTraceMetadata> = {};
+  if (source.strongLexicalSignal !== undefined) meta.strongLexicalSignal = source.strongLexicalSignal;
+  if (source.strongLexicalReason !== undefined) meta.strongLexicalReason = source.strongLexicalReason;
+  if (source.rerankMode !== undefined) meta.rerankMode = source.rerankMode;
+  if (source.rerankProvider !== undefined) meta.rerankProvider = source.rerankProvider;
+  if (source.rerankModel !== undefined) meta.rerankModel = source.rerankModel;
+  if (source.rerankFallbackReason !== undefined) meta.rerankFallbackReason = source.rerankFallbackReason;
+  if (source.rerankLatencyMs !== undefined) meta.rerankLatencyMs = source.rerankLatencyMs;
+  if (source.rerankCandidateCount !== undefined) meta.rerankCandidateCount = source.rerankCandidateCount;
+  if (source.xrefAddedCount !== undefined) meta.xrefAddedCount = source.xrefAddedCount;
+  if (source.autoMergedCount !== undefined) meta.autoMergedCount = source.autoMergedCount;
+  if (source.rangeFiltered !== undefined) meta.rangeFiltered = source.rangeFiltered;
+  return meta;
+}
+
+export function attachRetrievalMetadataToQaContext(
+  qaContext: DocumentChatQaContext,
+  source?: Partial<RagRetrievalTraceMetadata> | null,
+  extras?: { queryRewriteSkippedReason?: string },
+): DocumentChatQaContext {
+  const meta = extractRetrievalTraceMetadata(source);
+  const skippedReason = extras?.queryRewriteSkippedReason?.trim();
+  if (Object.keys(meta).length === 0 && !skippedReason) {
+    return qaContext;
+  }
+  return {
+    ...qaContext,
+    ...meta,
+    ...(skippedReason ? { queryRewriteSkippedReason: skippedReason } : {}),
+  };
+}
+
+export function mergeRetrievalMetaIntoTrace(
+  trace: QaRetrievalTrace,
+  meta?: Partial<RagRetrievalTraceMetadata> | null,
+): QaRetrievalTrace {
+  const extracted = extractRetrievalTraceMetadata(meta);
+  if (Object.keys(extracted).length === 0) {
+    return trace;
+  }
+  return {
+    ...extracted,
+    ...trace,
+  };
 }

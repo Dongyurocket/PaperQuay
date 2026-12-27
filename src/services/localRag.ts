@@ -1,13 +1,20 @@
 import type {
   DocumentChatCitation,
   PositionedMineruBlock,
+  RagChunkContextBoundary,
+  RagChunkContextResponse,
+  RagRerankMode,
+  RagRerankRequestConfig,
   RagRetrievalDiagnostics,
+  RagRetrievalRangeFilter,
   RagRetrievalResult,
+  RagStrongLexicalReason,
   ReaderQaScopeMode,
   ReaderSettings,
   WorkspaceItem,
 } from '../types/reader';
 import {
+  buildQaRerankConfig,
   buildRagContextText,
   buildRagRetrievalQuery,
   buildReaderRagDocumentKey,
@@ -15,6 +22,9 @@ import {
   mergeHybridSourceRetrievals,
   MINERU_RAG_EXTRACTOR_VERSION,
   prepareReaderRagDocument,
+  type QaRerankPresetSlice,
+  type QaRerankSettingsSlice,
+  type RagRetrievalTraceMetadata,
   type ReaderRagPreparedDocument,
 } from '../features/reader/readerRag';
 import { textSignature } from '../features/reader/readerShared';
@@ -22,8 +32,13 @@ import {
   applyPerPaperDiversityQuota,
   dedupeCrossSourceByPage,
 } from '../shared/ragQueryUtils.cjs';
-export { filterRelevantRetrievals, mergeHybridSourceRetrievals };
-import type { LocalRagResolution, LocalRagResolutionSuccess } from '../features/reader/readerQaContext';
+export { buildQaRerankConfig, filterRelevantRetrievals, mergeHybridSourceRetrievals };
+import type {
+  LocalRagResolution,
+  LocalRagResolutionFailed,
+  LocalRagResolutionSkipped,
+  LocalRagResolutionSuccess,
+} from '../features/reader/readerQaContext';
 import { summarizeRagIndexStatuses } from '../features/reader/readerQaContext';
 import {
   buildRagEmbeddingModelKey,
@@ -35,6 +50,7 @@ import {
   prioritizeChunksForEmbedding,
   ragAttachChunkVectors,
   ragFinalizeDocumentIndex,
+  ragGetChunkContext,
   ragGetDocumentIndexStatus,
   ragIndexDocumentLexical,
   ragListIndexStatuses,
@@ -45,6 +61,7 @@ import {
   registerActiveRagIndexingController,
   setActiveReadingPriorityHint,
   type EmbeddingPriorityHint,
+  type RagChunkContextRequest,
   type RagEmbeddingOptions,
 } from './rag';
 import {
@@ -228,6 +245,220 @@ export function getCachedPreparedRagDocument(input: {
   }
   preparedRagDocumentCache.set(cacheKey, prepared);
   return prepared;
+}
+
+export type LocalRagRetrievalMetadata = Partial<RagRetrievalTraceMetadata>;
+
+export type LocalRagResolutionSuccessWithMeta = LocalRagResolutionSuccess & LocalRagRetrievalMetadata;
+
+export type LocalRagResolutionSkippedWithMeta = LocalRagResolutionSkipped & LocalRagRetrievalMetadata;
+
+export type LocalRagResolutionWithMeta =
+  | LocalRagResolutionSuccessWithMeta
+  | LocalRagResolutionSkippedWithMeta
+  | LocalRagResolutionFailed;
+
+const RERANK_MODE_PRIORITY: Record<RagRerankMode, number> = {
+  'http-api': 4,
+  'llm-listwise': 3,
+  'rrf-fallback': 2,
+  disabled: 1,
+};
+
+function extractRangeFilterParams(
+  rangeFilter?: RagRetrievalRangeFilter | null,
+): RagRetrievalRangeFilter {
+  if (!rangeFilter) return {};
+  const params: RagRetrievalRangeFilter = {};
+  if (typeof rangeFilter.pageStart === 'number' && Number.isFinite(rangeFilter.pageStart) && rangeFilter.pageStart >= 0) {
+    params.pageStart = Math.floor(rangeFilter.pageStart);
+  }
+  if (typeof rangeFilter.pageEnd === 'number' && Number.isFinite(rangeFilter.pageEnd) && rangeFilter.pageEnd >= 0) {
+    params.pageEnd = Math.floor(rangeFilter.pageEnd);
+  }
+  if (Array.isArray(rangeFilter.sectionIds)) {
+    const cleaned = rangeFilter.sectionIds.map((id) => id.trim()).filter(Boolean);
+    if (cleaned.length > 0) params.sectionIds = [...new Set(cleaned)];
+  }
+  if (typeof rangeFilter.sectionPathPrefix === 'string' && rangeFilter.sectionPathPrefix.trim()) {
+    params.sectionPathPrefix = rangeFilter.sectionPathPrefix.trim();
+  }
+  return params;
+}
+
+function aggregateRetrievalDiagnosticsMeta(
+  diagnosticsList: ReadonlyArray<RagRetrievalDiagnostics>,
+  results: ReadonlyArray<RagRetrievalResult>,
+  contextCounts?: { xrefAddedCount?: number; autoMergedCount?: number },
+): LocalRagRetrievalMetadata {
+  const meta: LocalRagRetrievalMetadata = {};
+
+  let sawStrongTrue = false;
+  let sawStrongFalse = false;
+  let strongReason: RagStrongLexicalReason | null | undefined;
+  let bestRerankMode: RagRerankMode | null | undefined;
+  let bestRerankPriority = -1;
+  let rerankProvider: string | null | undefined;
+  let rerankModel: string | null | undefined;
+  let rerankFallbackReason: string | null | undefined;
+  let rerankLatencyTotal = 0;
+  let sawRerankLatency = false;
+  let rerankCandidateTotal = 0;
+  let sawRerankCandidates = false;
+  let xrefDiagTotal = 0;
+  let sawXrefDiag = false;
+  let autoMergeDiagTotal = 0;
+  let sawAutoMergeDiag = false;
+  let sawRangeTrue = false;
+  let sawRangeFalse = false;
+
+  for (const diag of diagnosticsList) {
+    if (diag.strongLexicalSignal === true) sawStrongTrue = true;
+    else if (diag.strongLexicalSignal === false) sawStrongFalse = true;
+
+    if (diag.strongLexicalReason === 'exact-signal') {
+      strongReason = 'exact-signal';
+    } else if (diag.strongLexicalReason === 'bm25-lead' && strongReason !== 'exact-signal') {
+      strongReason = 'bm25-lead';
+    } else if (diag.strongLexicalReason === null && strongReason === undefined) {
+      strongReason = null;
+    }
+
+    if (diag.rerankMode) {
+      const priority = RERANK_MODE_PRIORITY[diag.rerankMode] ?? 0;
+      if (priority > bestRerankPriority) {
+        bestRerankPriority = priority;
+        bestRerankMode = diag.rerankMode;
+        if (diag.rerankProvider !== undefined) rerankProvider = diag.rerankProvider;
+        if (diag.rerankModel !== undefined) rerankModel = diag.rerankModel;
+      }
+    } else if (diag.rerankMode === null && bestRerankMode === undefined) {
+      bestRerankMode = null;
+    }
+
+    if (typeof diag.rerankProvider === 'string' && diag.rerankProvider && !rerankProvider) {
+      rerankProvider = diag.rerankProvider;
+    } else if (diag.rerankProvider === null && rerankProvider === undefined) {
+      rerankProvider = null;
+    }
+    if (typeof diag.rerankModel === 'string' && diag.rerankModel && !rerankModel) {
+      rerankModel = diag.rerankModel;
+    } else if (diag.rerankModel === null && rerankModel === undefined) {
+      rerankModel = null;
+    }
+
+    if (typeof diag.rerankFallbackReason === 'string' && diag.rerankFallbackReason && !rerankFallbackReason) {
+      rerankFallbackReason = diag.rerankFallbackReason;
+    } else if (diag.rerankFallbackReason === null && rerankFallbackReason === undefined) {
+      rerankFallbackReason = null;
+    }
+
+    if (typeof diag.rerankLatencyMs === 'number' && Number.isFinite(diag.rerankLatencyMs)) {
+      rerankLatencyTotal += diag.rerankLatencyMs;
+      sawRerankLatency = true;
+    }
+    if (typeof diag.rerankCandidateCount === 'number' && Number.isFinite(diag.rerankCandidateCount)) {
+      rerankCandidateTotal += diag.rerankCandidateCount;
+      sawRerankCandidates = true;
+    }
+    if (typeof diag.xrefAddedCount === 'number' && Number.isFinite(diag.xrefAddedCount)) {
+      xrefDiagTotal += diag.xrefAddedCount;
+      sawXrefDiag = true;
+    }
+    if (typeof diag.autoMergedCount === 'number' && Number.isFinite(diag.autoMergedCount)) {
+      autoMergeDiagTotal += diag.autoMergedCount;
+      sawAutoMergeDiag = true;
+    }
+    if (diag.rangeFiltered === true) sawRangeTrue = true;
+    else if (diag.rangeFiltered === false) sawRangeFalse = true;
+  }
+
+  if (sawStrongTrue) meta.strongLexicalSignal = true;
+  else if (sawStrongFalse) meta.strongLexicalSignal = false;
+  if (strongReason !== undefined) meta.strongLexicalReason = strongReason;
+  if (bestRerankMode !== undefined) meta.rerankMode = bestRerankMode;
+  if (rerankProvider !== undefined) meta.rerankProvider = rerankProvider;
+  if (rerankModel !== undefined) meta.rerankModel = rerankModel;
+  if (rerankFallbackReason !== undefined) meta.rerankFallbackReason = rerankFallbackReason;
+  if (sawRerankLatency) meta.rerankLatencyMs = rerankLatencyTotal;
+  if (sawRerankCandidates) meta.rerankCandidateCount = rerankCandidateTotal;
+
+  const resultXrefCount = results.filter((item) => item.xrefExpanded === true).length;
+  const resultAutoMergeCount = results.filter((item) => item.autoMerged === true).length;
+  if (sawXrefDiag) {
+    meta.xrefAddedCount = Math.max(xrefDiagTotal, contextCounts?.xrefAddedCount ?? 0);
+  } else if (contextCounts?.xrefAddedCount && contextCounts.xrefAddedCount > 0) {
+    meta.xrefAddedCount = contextCounts.xrefAddedCount;
+  } else if (resultXrefCount > 0) {
+    meta.xrefAddedCount = resultXrefCount;
+  }
+
+  if (sawAutoMergeDiag) {
+    meta.autoMergedCount = Math.max(autoMergeDiagTotal, contextCounts?.autoMergedCount ?? 0);
+  } else if (contextCounts?.autoMergedCount && contextCounts.autoMergedCount > 0) {
+    meta.autoMergedCount = contextCounts.autoMergedCount;
+  } else if (resultAutoMergeCount > 0) {
+    meta.autoMergedCount = resultAutoMergeCount;
+  }
+
+  if (sawRangeTrue) meta.rangeFiltered = true;
+  else if (sawRangeFalse) meta.rangeFiltered = false;
+
+  return meta;
+}
+
+function mergeLocalRagRetrievalMetadata(
+  entries: ReadonlyArray<LocalRagRetrievalMetadata>,
+): LocalRagRetrievalMetadata {
+  const pseudoDiagnostics: RagRetrievalDiagnostics[] = entries.map((entry) => ({
+    results: [],
+    ftsStatus: 'searched',
+    ftsHitCount: 0,
+    ...entry,
+  }));
+  return aggregateRetrievalDiagnosticsMeta(pseudoDiagnostics, []);
+}
+
+function sortCandidatesPreservingRerankOrder(
+  results: RagRetrievalResult[],
+): RagRetrievalResult[] {
+  const hasRerankOrder = results.some(
+    (item) =>
+      (typeof item.rerankRank === 'number' && Number.isFinite(item.rerankRank)) ||
+      (typeof item.rerankScore === 'number' && Number.isFinite(item.rerankScore)),
+  );
+  if (!hasRerankOrder) {
+    return [...results].sort((left, right) => left.score - right.score);
+  }
+  return [...results].sort((left, right) => {
+    const leftHasRank = typeof left.rerankRank === 'number' && Number.isFinite(left.rerankRank);
+    const rightHasRank = typeof right.rerankRank === 'number' && Number.isFinite(right.rerankRank);
+    if (leftHasRank || rightHasRank) {
+      if (leftHasRank && rightHasRank && left.rerankRank !== right.rerankRank) {
+        return left.rerankRank! - right.rerankRank!;
+      }
+      if (leftHasRank !== rightHasRank) return leftHasRank ? -1 : 1;
+    }
+    const leftHasScore = typeof left.rerankScore === 'number' && Number.isFinite(left.rerankScore);
+    const rightHasScore = typeof right.rerankScore === 'number' && Number.isFinite(right.rerankScore);
+    if (leftHasScore || rightHasScore) {
+      if (leftHasScore && rightHasScore && left.rerankScore !== right.rerankScore) {
+        return right.rerankScore! - left.rerankScore!;
+      }
+      if (leftHasScore !== rightHasScore) return leftHasScore ? -1 : 1;
+    }
+    return left.score - right.score;
+  });
+}
+
+export async function getLocalRagChunkContext(
+  request: RagChunkContextRequest & { contextBoundary?: RagChunkContextBoundary },
+): Promise<RagChunkContextResponse> {
+  const { contextBoundary, ...rest } = request;
+  return ragGetChunkContext({
+    ...rest,
+    boundary: rest.boundary ?? contextBoundary ?? 'section',
+  });
 }
 
 function preserveRetrievalSectionMetadata(result: RagRetrievalResult): RagRetrievalResult {
@@ -1054,7 +1285,7 @@ export async function resolveLocalRag(input: {
   settings: Pick<
     ReaderSettings,
     'localRagEnabled' | 'localRagTopK' | 'ragSourceMode' | 'embeddingBatchSize'
-  > & { ragEmbeddingConcurrency?: number };
+  > & { ragEmbeddingConcurrency?: number } & QaRerankSettingsSlice;
   embedding: RagEmbeddingOptions;
   question: string;
   excerptText?: string | null;
@@ -1077,7 +1308,21 @@ export async function resolveLocalRag(input: {
   /** 预先计算好的查询向量或懒加载复用器（selected 范围跨多篇复用，避免重复远程嵌入）。 */
   precomputedQueryEmbedding?: number[];
   resolveQueryEmbedding?: (queryText: string) => Promise<number[]>;
-}): Promise<LocalRagResolution> {
+  /** 可选范围过滤（页码范围 / 章节 ID / 章节路径前缀）。 */
+  rangeFilter?: RagRetrievalRangeFilter | null;
+  /** 可选重排配置；缺省时若 settings.rerankEnabled 开启则自动构造。 */
+  rerank?: RagRerankRequestConfig | null;
+  /** 可选重排 API Key（仅在未直接传入 rerank 时使用）。 */
+  rerankApiKey?: string | null;
+  /** 可选当前 QA 模型预设（仅在未直接传入 rerank 且开启 LLM 兜底时使用）。 */
+  activeQaPreset?: QaRerankPresetSlice | null;
+  /** 是否在重排后执行 1-hop 交叉引用扩展（默认 true）。 */
+  enableXrefExpansion?: boolean;
+  /** 是否在重排后执行同子节有界 Auto-Merge（默认 true）。 */
+  enableAutoMerge?: boolean;
+  /** 邻接上下文扩展边界策略（默认 section）。 */
+  contextBoundary?: RagChunkContextBoundary;
+}): Promise<LocalRagResolutionWithMeta> {
   if (input.signal?.aborted) {
     const error = new Error('RAG resolution aborted');
     error.name = 'AbortError';
@@ -1374,6 +1619,15 @@ export async function resolveLocalRag(input: {
     }
   }
 
+  const rangeParams = extractRangeFilterParams(input.rangeFilter);
+  const effectiveRerank =
+    input.rerank !== undefined
+      ? input.rerank
+      : buildQaRerankConfig(input.settings, input.rerankApiKey, input.activeQaPreset);
+  const enableXrefExpansion = input.enableXrefExpansion ?? true;
+  const enableAutoMerge = input.enableAutoMerge ?? true;
+  const contextBoundary: RagChunkContextBoundary = input.contextBoundary ?? 'section';
+
   let retrievals: RagRetrievalDiagnostics[];
 
   try {
@@ -1393,6 +1647,10 @@ export async function resolveLocalRag(input: {
           queryEmbedding: isLexicalOnly ? [] : queryEmbedding,
           queryText,
           topK: input.settings.localRagTopK,
+          ...rangeParams,
+          ...(effectiveRerank ? { rerank: effectiveRerank } : {}),
+          enableXrefExpansion,
+          enableAutoMerge,
         });
       }),
     );
@@ -1416,6 +1674,7 @@ export async function resolveLocalRag(input: {
     })),
     input.settings.localRagTopK,
   );
+  const baseRetrievalMeta = aggregateRetrievalDiagnosticsMeta(retrievals, merged);
 
   if (merged.length === 0) {
     return {
@@ -1423,6 +1682,7 @@ export async function resolveLocalRag(input: {
       indexedChunkCount: statusSummary.indexedChunkCount,
       totalChunkCount: statusSummary.totalChunkCount,
       ...diagnostics,
+      ...baseRetrievalMeta,
     };
   }
 
@@ -1440,6 +1700,7 @@ export async function resolveLocalRag(input: {
     citationIndexOffset: input.citationIndexOffset,
     question: input.question,
     tokenBudget: input.tokenBudget,
+    contextBoundary,
   });
 
   if (!contextDocument.documentText.trim()) {
@@ -1448,8 +1709,14 @@ export async function resolveLocalRag(input: {
       indexedChunkCount: statusSummary.indexedChunkCount,
       totalChunkCount: statusSummary.totalChunkCount,
       ...diagnostics,
+      ...baseRetrievalMeta,
     };
   }
+
+  const retrievalMeta = aggregateRetrievalDiagnosticsMeta(retrievals, contextDocument.retrievals, {
+    xrefAddedCount: contextDocument.xrefAddedCount,
+    autoMergedCount: contextDocument.autoMergedCount,
+  });
 
   return {
     kind: 'retrieved',
@@ -1462,6 +1729,7 @@ export async function resolveLocalRag(input: {
     totalChunkCount: statusSummary.totalChunkCount,
     ...(usingPreviousIndex ? { usingPreviousIndex: true } : {}),
     ...diagnostics,
+    ...retrievalMeta,
   };
 }
 
@@ -1521,7 +1789,7 @@ export interface ScopedRagSkippedDocument {
 }
 
 export interface ScopedLocalRagResult {
-  resolution: LocalRagResolution;
+  resolution: LocalRagResolutionWithMeta;
   skippedDocuments: ScopedRagSkippedDocument[];
   consideredPaperIds: string[];
 }
@@ -1580,8 +1848,8 @@ function skippedReasonFromResolution(resolution: LocalRagResolution): ScopedRagS
 }
 
 function mergeRetrievedResolutions(
-  retrieved: Array<{ item: WorkspaceItem; resolution: LocalRagResolutionSuccess }>,
-): { resolution: LocalRagResolutionSuccess; skippedDocuments: ScopedRagSkippedDocument[] } {
+  retrieved: Array<{ item: WorkspaceItem; resolution: LocalRagResolutionSuccessWithMeta }>,
+): { resolution: LocalRagResolutionSuccessWithMeta; skippedDocuments: ScopedRagSkippedDocument[] } {
   const skippedDocuments: ScopedRagSkippedDocument[] = [];
   let documentText = '';
   const citations: DocumentChatCitation[] = [];
@@ -1592,7 +1860,7 @@ function mergeRetrievedResolutions(
   let budgetSkippedCount = 0;
   let usingPreviousIndex = false;
   const ftsStatuses = new Set<string>();
-  const embeddedPapers: Array<{ resolution: LocalRagResolutionSuccess }> = [];
+  const embeddedPapers: Array<{ resolution: LocalRagResolutionSuccessWithMeta }> = [];
 
   for (const entry of retrieved) {
     if (!entry.resolution.documentText.trim()) {
@@ -1611,6 +1879,10 @@ function mergeRetrievedResolutions(
     embeddedPapers.push({ resolution: entry.resolution });
   }
 
+  const mergedMeta = mergeLocalRagRetrievalMetadata(
+    embeddedPapers.map((entry) => entry.resolution),
+  );
+
   return {
     resolution: {
       kind: 'retrieved',
@@ -1625,6 +1897,7 @@ function mergeRetrievedResolutions(
       ftsStatuses: [...ftsStatuses] as LocalRagResolutionSuccess['ftsStatuses'],
       ftsHitCount,
       partialSources: skippedDocuments.length > 0,
+      ...mergedMeta,
     },
     skippedDocuments,
   };
@@ -1644,16 +1917,32 @@ export async function resolveScopedLocalRag(input: {
   settings: Pick<
     ReaderSettings,
     'localRagEnabled' | 'localRagTopK' | 'ragSourceMode' | 'embeddingBatchSize'
-  >;
+  > & QaRerankSettingsSlice;
   embedding: RagEmbeddingOptions;
   question: string;
   excerptText?: string | null;
   tokenBudget?: number;
   signal?: AbortSignal;
+  rangeFilter?: RagRetrievalRangeFilter | null;
+  rerank?: RagRerankRequestConfig | null;
+  rerankApiKey?: string | null;
+  activeQaPreset?: QaRerankPresetSlice | null;
+  enableXrefExpansion?: boolean;
+  enableAutoMerge?: boolean;
+  contextBoundary?: RagChunkContextBoundary;
 }): Promise<ScopedLocalRagResult> {
   if (!input.settings.localRagEnabled || input.settings.ragSourceMode === 'off') {
     return { resolution: { kind: 'disabled' }, skippedDocuments: [], consideredPaperIds: [] };
   }
+
+  const rangeParams = extractRangeFilterParams(input.rangeFilter);
+  const effectiveRerank =
+    input.rerank !== undefined
+      ? input.rerank
+      : buildQaRerankConfig(input.settings, input.rerankApiKey, input.activeQaPreset);
+  const enableXrefExpansion = input.enableXrefExpansion ?? true;
+  const enableAutoMerge = input.enableAutoMerge ?? true;
+  const contextBoundary: RagChunkContextBoundary = input.contextBoundary ?? 'section';
 
   const consideredPaperIds: string[] = [];
   const scopePaperIds = Array.isArray(input.scope.paperIds) ? input.scope.paperIds : [];
@@ -1681,6 +1970,11 @@ export async function resolveScopedLocalRag(input: {
       pdfDocumentText: document.pdfDocumentText,
       signal: input.signal,
       tokenBudget: input.tokenBudget,
+      rangeFilter: input.rangeFilter,
+      rerank: effectiveRerank,
+      enableXrefExpansion,
+      enableAutoMerge,
+      contextBoundary,
     });
     return {
       resolution,
@@ -1696,7 +1990,7 @@ export async function resolveScopedLocalRag(input: {
     const perDocumentBudget = typeof input.tokenBudget === 'number' && input.tokenBudget > 0
       ? Math.max(300, Math.floor(input.tokenBudget / Math.max(1, documents.length)))
       : undefined;
-    const retrieved: Array<{ item: WorkspaceItem; resolution: LocalRagResolutionSuccess }> = [];
+    const retrieved: Array<{ item: WorkspaceItem; resolution: LocalRagResolutionSuccessWithMeta }> = [];
     const skippedDocuments: ScopedRagSkippedDocument[] = [];
     let citationOffset = 0;
 
@@ -1731,6 +2025,11 @@ export async function resolveScopedLocalRag(input: {
         citationIndexOffset: citationOffset,
         includePaperHeader: true,
         resolveQueryEmbedding: resolveSharedQueryEmbedding,
+        rangeFilter: input.rangeFilter,
+        rerank: effectiveRerank,
+        enableXrefExpansion,
+        enableAutoMerge,
+        contextBoundary,
       });
 
       if (resolution.kind !== 'retrieved' || !resolution.documentText.trim()) {
@@ -1850,19 +2149,43 @@ export async function resolveScopedLocalRag(input: {
     queryText,
     topK: candidateTopK,
     includeNeighborSnippets: true,
+    ...rangeParams,
+    ...(effectiveRerank ? { rerank: effectiveRerank } : {}),
+    enableXrefExpansion,
+    enableAutoMerge,
   });
+  const normalizedRows = diagnostics.results.map(preserveRetrievalSectionMetadata);
+  const primaryRows = normalizedRows.filter((row) => !row.xrefExpanded);
+  const xrefRows = normalizedRows.filter((row) => row.xrefExpanded === true);
   const dedupedCandidates = dedupeCrossSourceByPage(
-    diagnostics.results
-      .map(preserveRetrievalSectionMetadata)
-      .sort((left, right) => left.score - right.score),
+    sortCandidatesPreservingRerankOrder(primaryRows),
   );
   const relevant = filterRelevantRetrievals(
     dedupedCandidates,
     candidateTopK,
     { isRrfScored: diagnostics.ftsHitCount > 0 },
   );
-  // 统一跨源同页去重（mineru-markdown 优先）与单篇多样性配额。
-  const merged = applyPerPaperDiversityQuota(relevant, input.settings.localRagTopK);
+  // 统一跨源同页去重（mineru-markdown 优先）与单篇多样性配额，同时无损保留 1-hop xref 证据。
+  const primaryMerged = applyPerPaperDiversityQuota(relevant, input.settings.localRagTopK);
+  const primaryKeys = new Set<string>();
+  for (const item of primaryMerged) {
+    primaryKeys.add(`${item.documentKey ?? ''}::${item.sourceType}::${item.chunkId}`);
+    if (Array.isArray(item.mergedChunkIds)) {
+      for (const mergedId of item.mergedChunkIds) {
+        primaryKeys.add(`${item.documentKey ?? ''}::${item.sourceType}::${mergedId}`);
+      }
+    }
+  }
+  const keptXrefs: RagRetrievalResult[] = [];
+  for (const item of xrefRows) {
+    const key = `${item.documentKey ?? ''}::${item.sourceType}::${item.chunkId}`;
+    if (primaryKeys.has(key)) continue;
+    primaryKeys.add(key);
+    keptXrefs.push(item);
+    if (keptXrefs.length >= 4) break;
+  }
+  const merged = [...primaryMerged, ...keptXrefs];
+  const baseLibraryMeta = aggregateRetrievalDiagnosticsMeta([diagnostics], merged);
 
   if (merged.length === 0) {
     return {
@@ -1870,6 +2193,7 @@ export async function resolveScopedLocalRag(input: {
         kind: 'empty',
         ftsStatuses: [diagnostics.ftsStatus],
         ftsHitCount: diagnostics.ftsHitCount,
+        ...baseLibraryMeta,
       },
       skippedDocuments: [],
       consideredPaperIds: readyKeys,
@@ -1897,12 +2221,13 @@ export async function resolveScopedLocalRag(input: {
   }
 
   const contextDocument = buildRagContextText({
-    results: interleaveByDocumentKey(merged),
+    results: [...interleaveByDocumentKey(primaryMerged), ...keptXrefs],
     topK: input.settings.localRagTopK,
     mineruBlocks: [],
     preparedSources: [],
     includePaperHeader: true,
     question: input.question,
+    contextBoundary,
     paperLookup: (result) => {
       const key = result.documentKey ?? '';
       return paperByKey.get(key) ?? paperByKey.get(normalizeRagKey(key)) ?? null;
@@ -1916,11 +2241,17 @@ export async function resolveScopedLocalRag(input: {
         kind: 'empty',
         ftsStatuses: [diagnostics.ftsStatus],
         ftsHitCount: diagnostics.ftsHitCount,
+        ...baseLibraryMeta,
       },
       skippedDocuments: [],
       consideredPaperIds: readyKeys,
     };
   }
+
+  const libraryMeta = aggregateRetrievalDiagnosticsMeta([diagnostics], contextDocument.retrievals, {
+    xrefAddedCount: contextDocument.xrefAddedCount,
+    autoMergedCount: contextDocument.autoMergedCount,
+  });
 
   return {
     resolution: {
@@ -1935,6 +2266,7 @@ export async function resolveScopedLocalRag(input: {
       ftsStatuses: [diagnostics.ftsStatus],
       ftsHitCount: diagnostics.ftsHitCount,
       partialSources: readyKeys.length < input.libraryItems.length,
+      ...libraryMeta,
     },
     skippedDocuments: [],
     consideredPaperIds: readyKeys,

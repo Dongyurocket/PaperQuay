@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useWheelScrollDelegate } from '../../hooks/useWheelScrollDelegate';
 import { Dialog } from '../../ui/dialog';
+import { patchAppSettingsSecretsAndSync } from '../../app/settings/appSettingsCache';
+import { useAppSettingsSecretsSnapshot } from '../../app/settings/useAppSettings';
 import { SettingsSectionHeader, SettingsSidebarNav } from '../../app/settings/settingsPrimitives';
 import { pickLocaleText } from './readerShared';
 import {
@@ -32,6 +34,28 @@ export default function ReaderPreferencesWindow({
   const contentRef = useRef<HTMLElement | null>(null);
   const handleSidebarWheelCapture = useWheelScrollDelegate({ rootRef: sidebarRef, enabled: open });
   const handleContentWheelCapture = useWheelScrollDelegate({ rootRef: contentRef, enabled: open });
+  const cachedSecrets = useAppSettingsSecretsSnapshot();
+  const [fallbackRerankApiKey, setFallbackRerankApiKey] = useState('');
+  const propRerankApiKey = domains.modelSettings.rerankApiKey;
+  const propOnRerankApiKeyChange = domains.modelSettings.onRerankApiKeyChange;
+  const resolvedRerankApiKey =
+    propRerankApiKey !== undefined
+      ? propRerankApiKey
+      : (cachedSecrets?.rerankApiKey ?? fallbackRerankApiKey);
+  const handleRerankApiKeyChange = useCallback(
+    (value: string) => {
+      if (propOnRerankApiKeyChange) {
+        propOnRerankApiKeyChange(value);
+        return;
+      }
+
+      setFallbackRerankApiKey(value);
+      if (cachedSecrets !== null) {
+        void patchAppSettingsSecretsAndSync({ rerankApiKey: value });
+      }
+    },
+    [cachedSecrets, propOnRerankApiKeyChange],
+  );
 
   useEffect(() => {
     if (!open) {
@@ -105,6 +129,11 @@ export default function ReaderPreferencesWindow({
               activeSection={activeSection}
               l={l}
               {...domains}
+              modelSettings={{
+                ...domains.modelSettings,
+                rerankApiKey: resolvedRerankApiKey,
+                onRerankApiKeyChange: handleRerankApiKeyChange,
+              }}
             />
           </div>
         </section>

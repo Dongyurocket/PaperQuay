@@ -3,11 +3,14 @@
 const fs = require('node:fs');
 const { writeJsonSync } = require('./utils.cjs');
 const {
+  SECRET_KEYS,
   assertSettingsRevision,
   buildPublicAppSettings,
   contractError,
   mergeLegacyAppSettings,
   migrateAppSettingsDocument,
+  normalizeRerankProvider,
+  normalizeRerankTopN,
   normalizeSecretsPatch,
   normalizeSettingsPatch,
 } = require('../../src/shared/appSettingsContract.cjs');
@@ -50,10 +53,18 @@ function createAppSettingsStore({
   }
 
   function serialize(document) {
+    const sanitizedSettings =
+      document.settings && typeof document.settings === 'object' && !Array.isArray(document.settings)
+        ? { ...document.settings }
+        : {};
+    for (const secretKey of SECRET_KEYS) {
+      delete sanitizedSettings[secretKey];
+    }
+
     const serialized = {
       version: document.version,
       revision: document.revision,
-      settings: document.settings,
+      settings: sanitizedSettings,
       zoteroLocalDataDir: document.zoteroLocalDataDir,
       leftSidebarCollapsed: document.leftSidebarCollapsed,
       updatedAt: document.updatedAt,
@@ -95,7 +106,32 @@ function createAppSettingsStore({
 
   function loadDocument() {
     const raw = readRawDocument();
+    const strayPlaintextSecrets = {};
+    if (raw && typeof raw === 'object' && raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings)) {
+      for (const secretKey of SECRET_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(raw.settings, secretKey)) {
+          const val = raw.settings[secretKey];
+          if (typeof val === 'string' && val.trim()) {
+            strayPlaintextSecrets[secretKey] = val.trim();
+          }
+        }
+      }
+    }
+
     const document = migrateAppSettingsDocument(raw);
+
+    if (Object.keys(strayPlaintextSecrets).length > 0) {
+      try {
+        const secrets = decryptSecrets(document);
+        for (const [key, value] of Object.entries(strayPlaintextSecrets)) {
+          if (!secrets[key]) {
+            secrets[key] = value;
+          }
+        }
+      } catch (error) {
+        console.warn('[paperquay] Failed to rescue stray plaintext secret from settings during migration.', error);
+      }
+    }
 
     // 旧版本文件在第一次读取时原地升级；升级失败向上抛错，调用方据此
     // 暂停写入，而不是继续用旧格式覆盖。
@@ -351,8 +387,90 @@ function createMetadataStoreWithOpenAlexSecret(options = {}) {
   return wrapped;
 }
 
+/**
+ * 安全读取主进程 `appSettings` 中的重排配置与 `enc:v2:` 解密后的 `rerankApiKey`。
+ * - 显式传入的 `overrides`（例如设置页尚未保存的测试配置）优先于已持久化值；
+ * - 当 `overrides.apiKey` 缺省或为空字符串且未设置 `useStoredApiKey: false` 时，
+ *   自动回退到主进程密文区解密得到的 `rerankApiKey`。
+ *
+ * @param {any} appSettings
+ * @param {Record<string, any>} [overrides]
+ */
+function resolveRerankSettings(appSettings, overrides = {}) {
+  const input = overrides && typeof overrides === 'object' ? overrides : {};
+  /** @type {Record<string, any>} */
+  let storedSettings = {};
+  /** @type {Record<string, any>} */
+  let storedSecrets = {};
+
+  if (appSettings && typeof appSettings.getPublic === 'function') {
+    try {
+      const pub = appSettings.getPublic();
+      if (pub?.settings && typeof pub.settings === 'object') {
+        storedSettings = pub.settings;
+      }
+    } catch {}
+  }
+
+  if (appSettings && typeof appSettings.getSecrets === 'function') {
+    try {
+      const sec = appSettings.getSecrets();
+      if (sec && typeof sec === 'object') {
+        storedSecrets = sec;
+      }
+    } catch {}
+  }
+
+  const overrideApiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
+  const storedApiKey = typeof storedSecrets.rerankApiKey === 'string' ? storedSecrets.rerankApiKey.trim() : '';
+  const apiKey = overrideApiKey || (input.useStoredApiKey === false ? '' : storedApiKey);
+
+  const enabled = typeof input.enabled === 'boolean'
+    ? input.enabled
+    : (typeof input.rerankEnabled === 'boolean'
+      ? input.rerankEnabled
+      : storedSettings.rerankEnabled === true);
+  const storedProvider = normalizeRerankProvider(storedSettings.rerankProvider);
+  const explicitProvider = (typeof input.provider === 'string' && input.provider.trim())
+    || (typeof input.rerankProvider === 'string' && input.rerankProvider.trim())
+    || '';
+  const provider = normalizeRerankProvider(explicitProvider || storedProvider);
+  const sameProviderAsStored = provider === storedProvider;
+  const baseUrlRaw = input.baseUrl !== undefined
+    ? input.baseUrl
+    : (input.rerankBaseUrl !== undefined
+      ? input.rerankBaseUrl
+      : (sameProviderAsStored ? storedSettings.rerankBaseUrl : ''));
+  const baseUrl = typeof baseUrlRaw === 'string' ? baseUrlRaw.trim() : '';
+  const modelRaw = input.model !== undefined
+    ? input.model
+    : (input.rerankModel !== undefined
+      ? input.rerankModel
+      : (sameProviderAsStored ? storedSettings.rerankModel : ''));
+  const model = typeof modelRaw === 'string' ? modelRaw.trim() : '';
+  const llmFallbackEnabled = typeof input.llmFallbackEnabled === 'boolean'
+    ? input.llmFallbackEnabled
+    : (typeof input.rerankLlmFallbackEnabled === 'boolean'
+      ? input.rerankLlmFallbackEnabled
+      : storedSettings.rerankLlmFallbackEnabled === true);
+  const topN = normalizeRerankTopN(
+    input.topN ?? input.rerankTopN ?? storedSettings.rerankTopN,
+  );
+
+  return {
+    enabled,
+    provider,
+    baseUrl,
+    model,
+    apiKey,
+    llmFallbackEnabled,
+    topN,
+  };
+}
+
 module.exports = {
   createAppSettingsStore,
   createMetadataStoreWithOpenAlexSecret,
   migrateLegacyOpenAlexApiKey,
+  resolveRerankSettings,
 };

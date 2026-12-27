@@ -303,6 +303,113 @@ const COMMAND_SCHEMAS = {
   rag_stamp_extractor_version: { ragLock: 'index', args: requestSchema(ragDocument, ['documentKey']) },
   rag_storage_stats: { args: objectSchema() },
   rag_test_embedding: { args: requestSchema({ embedding: record }, []) },
+  rag_test_rerank_endpoint: {
+    args: objectSchema({
+      provider: optionalString,
+      baseUrl: optionalString,
+      apiKey: optionalString,
+      model: optionalString,
+      timeoutSeconds: { type: ['number', 'null'], minimum: 1, maximum: 120 },
+      options: {
+        ...objectSchema(
+          {
+            provider: optionalString,
+            baseUrl: optionalString,
+            apiKey: optionalString,
+            model: optionalString,
+            timeoutSeconds: { type: ['number', 'null'], minimum: 1, maximum: 120 },
+          },
+          { additionalProperties: true },
+        ),
+        type: ['object', 'null'],
+      },
+      request: {
+        ...objectSchema(
+          {
+            provider: optionalString,
+            baseUrl: optionalString,
+            apiKey: optionalString,
+            model: optionalString,
+            timeoutSeconds: { type: ['number', 'null'], minimum: 1, maximum: 120 },
+            rerank: { type: ['object', 'null'] },
+          },
+          { additionalProperties: true },
+        ),
+        type: ['object', 'null'],
+      },
+    }),
+    result: objectSchema(
+      {
+        ok: bool,
+        message: string,
+        latencyMs: { type: 'number', minimum: 0 },
+        provider: string,
+        model: string,
+        endpoint: optionalString,
+        statusCode: { type: ['integer', 'null'] },
+      },
+      { required: ['ok', 'message', 'latencyMs', 'provider', 'model'], additionalProperties: true },
+    ),
+  },
+  rag_rerank_chunks: {
+    args: objectSchema({
+      query: string,
+      candidates: { type: 'array', items: record },
+      topN: { type: ['integer', 'null'], minimum: 1, maximum: 50 },
+      rerankConfig: { type: ['object', 'null'] },
+      rerank: { type: ['object', 'null'] },
+      llmFallbackConfig: { type: ['object', 'null'] },
+      llmFallback: { type: ['object', 'null'] },
+      timeoutMs: { type: ['integer', 'null'], minimum: 50, maximum: 120000 },
+      options: {
+        ...objectSchema(
+          {
+            query: string,
+            candidates: { type: 'array', items: record },
+            topN: { type: ['integer', 'null'], minimum: 1, maximum: 50 },
+            rerankConfig: { type: ['object', 'null'] },
+            rerank: { type: ['object', 'null'] },
+            llmFallbackConfig: { type: ['object', 'null'] },
+            llmFallback: { type: ['object', 'null'] },
+            timeoutMs: { type: ['integer', 'null'], minimum: 50, maximum: 120000 },
+          },
+          { additionalProperties: true },
+        ),
+        type: ['object', 'null'],
+      },
+      request: {
+        ...objectSchema(
+          {
+            query: string,
+            candidates: { type: 'array', items: record },
+            topN: { type: ['integer', 'null'], minimum: 1, maximum: 50 },
+            rerankConfig: { type: ['object', 'null'] },
+            rerank: { type: ['object', 'null'] },
+            llmFallbackConfig: { type: ['object', 'null'] },
+            llmFallback: { type: ['object', 'null'] },
+            timeoutMs: { type: ['integer', 'null'], minimum: 50, maximum: 120000 },
+          },
+          { additionalProperties: true },
+        ),
+        type: ['object', 'null'],
+      },
+    }),
+    result: objectSchema(
+      {
+        ok: bool,
+        mode: { type: 'string', enum: ['http-api', 'llm-listwise', 'rrf-fallback'] },
+        orderedIds: stringArraySchema(),
+        items: { type: 'array', items: record },
+        scores: record,
+        latencyMs: { type: 'number', minimum: 0 },
+        fallbackReason: optionalString,
+      },
+      {
+        required: ['ok', 'mode', 'orderedIds', 'items', 'scores', 'latencyMs'],
+        additionalProperties: true,
+      },
+    ),
+  },
   read_binary_file_base64: { args: fields({ path: string }) },
   read_mineru_asset_base64: { args: fields({ cacheDir: string, assetPath: string }) },
   read_mineru_repair_patch: { args: fields({ directory: string, pdfPath: optionalString }, ['directory']) },

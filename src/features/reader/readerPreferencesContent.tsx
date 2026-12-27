@@ -18,12 +18,7 @@ import {
 } from 'lucide-react';
 import clsx from 'clsx';
 
-import {
-  getPathAuthorizationStatus,
-  openExternalUrl,
-  pruneMineruCacheOrphans,
-  selectDirectory,
-} from '../../services/desktop';
+import * as desktopService from '../../services/desktop';
 import {
   getNotesVaultSettings,
   updateNotesVaultSettings,
@@ -42,13 +37,17 @@ import type { LibraryImportMode, LibrarySettings } from '../../types/library';
 import type { ReaderSettings } from '../../types/reader';
 import {
   DEFAULT_QA_QUICK_TEMPLATES,
+  RERANK_PROVIDER_PRESETS,
   buildLanguageOptions,
   buildMineruLanguageOptions,
   buildQaSourceOptions,
   buildRagSourceOptions,
+  buildRerankProviderOptions,
   buildSummaryLanguageOptions,
   buildSummarySourceOptions,
   clampBatchConcurrency,
+  normalizeRerankProvider,
+  normalizeRerankTopN,
   parseMineruTokens,
   resolveModelPreset,
 } from './readerShared';
@@ -72,7 +71,7 @@ import { McpSettingsSection } from '../../app/settings/McpSettingsSection';
 import { UpdateSettingsSection } from '../../app/settings/UpdateSettingsSection';
 import { resolveEffectiveMineruCacheDir } from '../../services/storageGovernance';
 import { useThemeStore } from '../../stores/useThemeStore';
-import { Button } from '../../ui/button';
+import { Button, IconButton } from '../../ui/button';
 import { confirmAction } from '../../ui/confirmHost';
 import { toast } from '../../ui/toast';
 import type {
@@ -258,8 +257,8 @@ export function buildReaderPreferencesSections(
       group: aiGroup,
       title: l('AI 模型', 'AI Models'),
       description: l(
-        '模型预设、功能角色绑定与本地 RAG Embedding',
-        'Model presets, role bindings, and local RAG embedding',
+        '模型预设、功能角色绑定、Embedding 与检索重排',
+        'Model presets, role bindings, embedding, and reranking',
       ),
       icon: <Cpu className="h-4 w-4" strokeWidth={1.8} />,
     },
@@ -369,9 +368,11 @@ export function ReaderPreferencesContent({
   modelSettings: {
     mineruApiToken,
     embeddingApiKey,
+    rerankApiKey = '',
     qaModelPresets,
     onMineruApiTokenChange,
     onEmbeddingApiKeyChange,
+    onRerankApiKeyChange,
     onListLlmModels,
     onTestLlmConnection,
     onQaModelPresetAdd,
@@ -426,6 +427,21 @@ export function ReaderPreferencesContent({
   const summarySourceOptions = buildSummarySourceOptions(settings.uiLanguage);
   const qaSourceOptions = buildQaSourceOptions(settings.uiLanguage);
   const ragSourceOptions = buildRagSourceOptions(settings.uiLanguage);
+  const rerankProviderOptions = buildRerankProviderOptions(settings.uiLanguage);
+  const rerankEnabled = settings.rerankEnabled === true;
+  const rerankProvider = normalizeRerankProvider(settings.rerankProvider);
+  const rerankBaseUrl = settings.rerankBaseUrl ?? '';
+  const rerankModel = settings.rerankModel ?? '';
+  const rerankTopN = normalizeRerankTopN(settings.rerankTopN);
+  const rerankLlmFallbackEnabled = settings.rerankLlmFallbackEnabled === true;
+  const rerankProviderPreset = RERANK_PROVIDER_PRESETS[rerankProvider];
+  const effectiveRerankBaseUrl = rerankBaseUrl.trim() || rerankProviderPreset.defaultBaseUrl;
+  const effectiveRerankModel = rerankModel.trim() || rerankProviderPreset.defaultModel;
+  const rerankApiConfigured = Boolean(
+    effectiveRerankBaseUrl &&
+    effectiveRerankModel &&
+    (rerankProvider === 'custom' || rerankApiKey.trim()),
+  );
   const resolvedSummaryLanguage = resolveSummaryOutputLanguage(settings);
   const activeSummaryPreset = resolveModelPreset(
     qaModelPresets,
@@ -471,7 +487,7 @@ export function ReaderPreferencesContent({
     authorizationRequestRef.current = requestId;
 
     try {
-      const nextStatus = await getPathAuthorizationStatus();
+      const nextStatus = await desktopService.getPathAuthorizationStatus();
       // 只接受最后一次请求的结果，避免旧的查询覆盖重新授权后的状态。
       if (requestId === authorizationRequestRef.current) {
         setAuthorizationStatus(nextStatus);
@@ -523,7 +539,7 @@ export function ReaderPreferencesContent({
     if (notesVaultBusy) return;
     setNotesVaultBusy(true);
     try {
-      const selected = await selectDirectory(
+      const selected = await desktopService.selectDirectory(
         l(
           '选择或重新授权笔记 vault 目录（可指向 Obsidian 库）',
           'Select or re-authorize a notes vault folder (an Obsidian vault works too)',
@@ -560,6 +576,11 @@ export function ReaderPreferencesContent({
     message: string;
     detectedDimensions: number | null;
   }>({ status: 'idle', message: '', detectedDimensions: null });
+  const [rerankTestState, setRerankTestState] = useState<{
+    status: 'idle' | 'testing' | 'ok' | 'fail';
+    message: string;
+  }>({ status: 'idle', message: '' });
+  const [showRerankApiKey, setShowRerankApiKey] = useState(false);
   const [msTranslateTestState, setMsTranslateTestState] = useState<{
     status: 'idle' | 'testing' | 'ok' | 'fail';
     message: string;
@@ -784,6 +805,56 @@ export function ReaderPreferencesContent({
     }
   };
 
+  const handleTestRerankConnection = async () => {
+    setRerankTestState({
+      status: 'testing',
+      message: l('正在测试重排接口连通性…', 'Testing the reranker endpoint...'),
+    });
+
+    try {
+      if (typeof desktopService.testRagRerankEndpoint !== 'function') {
+        throw new Error(l('当前环境未提供重排接口测试通道。', 'Rerank endpoint test command is unavailable.'));
+      }
+
+      const result = await desktopService.testRagRerankEndpoint({
+        provider: rerankProvider,
+        baseUrl: effectiveRerankBaseUrl,
+        apiKey: rerankApiKey.trim(),
+        model: effectiveRerankModel,
+      });
+
+      const latencyPart =
+        typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs)
+          ? ` (${Math.round(result.latencyMs)} ms)`
+          : '';
+      const resolvedModel = result.model?.trim() || effectiveRerankModel;
+      const detail = result.message?.trim();
+
+      if (result.ok) {
+        setRerankTestState({
+          status: 'ok',
+          message: detail
+            ? l(`连接成功${latencyPart}：${detail}`, `Connected${latencyPart}: ${detail}`)
+            : l(`连接成功：${resolvedModel}${latencyPart}`, `Connected: ${resolvedModel}${latencyPart}`),
+        });
+      } else {
+        setRerankTestState({
+          status: 'fail',
+          message: l(
+            `连接失败：${detail || '接口未返回有效重排结果。'}`,
+            `Failed: ${detail || 'The endpoint did not return valid rerank results.'}`,
+          ),
+        });
+      }
+    } catch (testError) {
+      const rawMessage = testError instanceof Error ? testError.message : String(testError);
+      setRerankTestState({
+        status: 'fail',
+        message: l(`连接失败：${rawMessage}`, `Failed: ${rawMessage}`),
+      });
+    }
+  };
+
   const handlePruneMineruCache = async () => {
     if (mineruCachePruneBusy) return;
     const rootDir =
@@ -791,7 +862,7 @@ export function ReaderPreferencesContent({
     if (!rootDir) return;
     setMineruCachePruneBusy(true);
     try {
-      const preview = await pruneMineruCacheOrphans(rootDir, true);
+      const preview = await desktopService.pruneMineruCacheOrphans(rootDir, true);
       if (preview.orphanCount === 0) {
         toast({ tone: 'info', message: l('未发现重复的 MinerU 历史缓存文件', 'No duplicate legacy MinerU cache files found') });
         return;
@@ -809,7 +880,7 @@ export function ReaderPreferencesContent({
       });
       if (!confirmed) return;
 
-      const result = await pruneMineruCacheOrphans(rootDir, false);
+      const result = await desktopService.pruneMineruCacheOrphans(rootDir, false);
       toast({
         tone: result.failedCount > 0 ? 'info' : 'success',
         message: l(
@@ -1499,7 +1570,7 @@ export function ReaderPreferencesContent({
                   )}
                   <button
                     type="button"
-                    onClick={() => void openExternalUrl('https://mineru.net/')}
+                    onClick={() => void desktopService.openExternalUrl('https://mineru.net/')}
                     className="font-semibold text-[var(--pq-info)] underline decoration-[color-mix(in_srgb,var(--pq-info)_55%,transparent)] underline-offset-2 transition hover:opacity-80"
                   >
                     https://mineru.net/
@@ -1906,9 +1977,10 @@ export function ReaderPreferencesContent({
         l={l}
       />
 
-      {activeSection === 'models' ? (
-        <SettingsField
-          label={l('本地 RAG Embedding 配置', 'Local RAG Embedding Configuration')}
+      {activeSection === 'models' || activeSection === 'embedding' ? (
+        <>
+          <SettingsField
+            label={l('本地 RAG Embedding 配置', 'Local RAG Embedding Configuration')}
           description={l(
             '本地 RAG 会只读取这里的 Base URL、API Key 和 Model，不再复用 AI 模型预设。',
             'Local RAG reads only the Base URL, API key, and model configured here instead of the shared AI model presets.',
@@ -2075,7 +2147,261 @@ export function ReaderPreferencesContent({
               )}
             </div>
           ) : null}
-        </SettingsField>
+          </SettingsField>
+
+          <SettingsGroup
+            title={l('检索重排（Reranker）', 'Retrieval Reranker')}
+            description={l(
+              '在混合检索与 RRF 融合后对候选片段二次精排，显著提升长文档与复杂学术问句的 Top-K 命中精度；任何超时或接口异常都会无缝回退 RRF。',
+              'Rerank RRF-fused candidates to improve Top-K precision on long documents and complex queries. Timeouts or API errors fall back seamlessly to RRF.',
+            )}
+          >
+            <ToggleRow
+              embedded
+              title={l('启用检索重排', 'Enable Retrieval Reranking')}
+              description={l(
+                '开启后，本地 RAG 会在 RRF 候选池上执行二次重排；关闭时保持极速 RRF 排序，不产生额外请求。',
+                'When enabled, local RAG reranks the RRF candidate pool; when off, fast RRF ordering is used without extra requests.',
+              )}
+              checked={rerankEnabled}
+              onChange={(checked) => onSettingChange('rerankEnabled', checked)}
+            />
+
+            <SettingsRow
+              htmlFor="pq-pref-rerank-provider"
+              label={l('重排服务商', 'Reranker Provider')}
+              description={l(rerankProviderPreset.descriptionZh, rerankProviderPreset.descriptionEn)}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <SettingsSelect
+                    id="pq-pref-rerank-provider"
+                    value={rerankProvider}
+                    onChange={(event) => {
+                      const nextProvider = normalizeRerankProvider(event.target.value);
+                      onSettingChange('rerankProvider', nextProvider);
+                      setRerankTestState({ status: 'idle', message: '' });
+                    }}
+                  >
+                    {rerankProviderOptions.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </SettingsSelect>
+                </div>
+                {rerankProviderPreset.defaultBaseUrl || rerankProviderPreset.defaultModel ? (
+                  <Button
+                    size="md"
+                    variant="secondary"
+                    onClick={() => {
+                      if (rerankProviderPreset.defaultBaseUrl) {
+                        onSettingChange('rerankBaseUrl', rerankProviderPreset.defaultBaseUrl);
+                      }
+                      if (rerankProviderPreset.defaultModel) {
+                        onSettingChange('rerankModel', rerankProviderPreset.defaultModel);
+                      }
+                      setRerankTestState({ status: 'idle', message: '' });
+                    }}
+                  >
+                    {l('填入推荐默认', 'Fill Provider Defaults')}
+                  </Button>
+                ) : null}
+              </div>
+            </SettingsRow>
+
+            <SettingsRow>
+              <div className="grid gap-3 md:grid-cols-2">
+                <div className="space-y-1.5 md:col-span-2">
+                  <label
+                    htmlFor="pq-pref-rerank-base-url"
+                    className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                  >
+                    {l('重排接口地址（Base URL）', 'Rerank Base URL')}
+                  </label>
+                  <SettingsInput
+                    id="pq-pref-rerank-base-url"
+                    value={rerankBaseUrl}
+                    onChange={(event) => {
+                      onSettingChange('rerankBaseUrl', event.target.value);
+                      setRerankTestState({ status: 'idle', message: '' });
+                    }}
+                    placeholder={rerankProviderPreset.baseUrlPlaceholder}
+                  />
+                  <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
+                    {rerankProvider === 'custom'
+                      ? l(
+                          '填写兼容 OpenAI / Cohere /rerank 协议的完整接口地址。',
+                          'Enter the full OpenAI / Cohere /rerank-compatible endpoint URL.',
+                        )
+                      : l(
+                          `留空将使用默认地址：${rerankProviderPreset.defaultBaseUrl}`,
+                          `Leave empty to use default: ${rerankProviderPreset.defaultBaseUrl}`,
+                        )}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="pq-pref-rerank-model"
+                    className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                  >
+                    {l('重排模型（Model）', 'Rerank Model')}
+                  </label>
+                  <SettingsInput
+                    id="pq-pref-rerank-model"
+                    value={rerankModel}
+                    onChange={(event) => {
+                      onSettingChange('rerankModel', event.target.value);
+                      setRerankTestState({ status: 'idle', message: '' });
+                    }}
+                    placeholder={rerankProviderPreset.modelPlaceholder}
+                  />
+                  <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
+                    {rerankProvider === 'custom'
+                      ? l('填写服务端已加载的重排模型名称。', 'Enter the rerank model name served by your endpoint.')
+                      : l(
+                          `留空默认使用 ${rerankProviderPreset.defaultModel}`,
+                          `Leave empty to use ${rerankProviderPreset.defaultModel}`,
+                        )}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="pq-pref-rerank-top-n"
+                    className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                  >
+                    {l('重排保留条数（Top-N）', 'Rerank Top-N')}
+                  </label>
+                  <SettingsInput
+                    id="pq-pref-rerank-top-n"
+                    type="number"
+                    min={1}
+                    max={30}
+                    step={1}
+                    value={String(rerankTopN)}
+                    onChange={(event) =>
+                      onSettingChange('rerankTopN', normalizeRerankTopN(event.target.value))
+                    }
+                  />
+                  <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
+                    {l('范围 1–30，默认 8。', 'Range 1–30, default 8.')}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5 md:col-span-2">
+                  <label
+                    htmlFor="pq-pref-rerank-api-key"
+                    className="block text-xs font-medium text-[var(--pq-text-muted)]"
+                  >
+                    {l('重排 API Key', 'Rerank API Key')}
+                  </label>
+                  <div className="relative">
+                    <SettingsInput
+                      id="pq-pref-rerank-api-key"
+                      type={showRerankApiKey ? 'text' : 'password'}
+                      autoComplete="off"
+                      value={rerankApiKey}
+                      onChange={(event) => {
+                        onRerankApiKeyChange?.(event.target.value);
+                        setRerankTestState({ status: 'idle', message: '' });
+                      }}
+                      placeholder={
+                        rerankProvider === 'custom'
+                          ? l('若本地兼容服务免鉴权可留空', 'Optional for unauthenticated local services')
+                          : l('输入重排服务 API Key', 'Enter the reranker service API key')
+                      }
+                      className="pr-10"
+                    />
+                    <IconButton
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setShowRerankApiKey((prev) => !prev)}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2"
+                      title={
+                        showRerankApiKey
+                          ? l('隐藏重排 API Key', 'Hide Rerank API Key')
+                          : l('显示重排 API Key', 'Show Rerank API Key')
+                      }
+                      aria-label={
+                        showRerankApiKey
+                          ? l('隐藏重排 API Key', 'Hide Rerank API Key')
+                          : l('显示重排 API Key', 'Show Rerank API Key')
+                      }
+                      aria-pressed={showRerankApiKey}
+                    >
+                      {showRerankApiKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </IconButton>
+                  </div>
+                  <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
+                    {l(
+                      'API Key 仅通过系统密钥区加密保存，不会写入明文设置文件。',
+                      'API key is stored only in encrypted app secrets and never written to plaintext settings.',
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              {rerankEnabled && !rerankApiConfigured && !rerankLlmFallbackEnabled ? (
+                <div className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs leading-5 text-[var(--pq-warning)]">
+                  {l(
+                    '已开启检索重排但尚未填完重排 API 配置，也未开启下方 LLM 降级开关；检索将继续自动使用 RRF 排序。',
+                    'Retrieval reranking is enabled, but neither the Rerank API nor the LLM fallback below is configured; retrieval will continue using RRF ordering.',
+                  )}
+                </div>
+              ) : null}
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <Button
+                  size="md"
+                  variant="secondary"
+                  onClick={() => void handleTestRerankConnection()}
+                  disabled={!rerankApiConfigured || rerankTestState.status === 'testing'}
+                >
+                  {rerankTestState.status === 'testing' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
+                  ) : null}
+                  {l('测试连通', 'Test Connection')}
+                </Button>
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-testid="pq-rerank-test-status"
+                  className={clsx(
+                    'min-w-0 flex-1 text-xs leading-5',
+                    rerankTestState.message
+                      ? clsx(
+                          'rounded-[var(--pq-radius-sm)] border px-3 py-2',
+                          rerankTestState.status === 'ok'
+                            ? 'border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] text-[var(--pq-success)]'
+                            : rerankTestState.status === 'fail'
+                              ? 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]'
+                              : 'border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)]',
+                        )
+                      : 'sr-only',
+                  )}
+                >
+                  {rerankTestState.message}
+                </div>
+              </div>
+            </SettingsRow>
+
+            <ToggleRow
+              embedded
+              title={l(
+                '未配置重排 API 时启用 LLM 列表重排降级',
+                'Enable LLM Listwise Rerank Fallback when Rerank API is not configured',
+              )}
+              description={l(
+                '仅向当前问答模型发送候选编号、章节路径与前 220 字摘要进行列表排序；若请求超时、返回格式异常或发生错误，将无缝回退到 RRF 原始排序。',
+                'Sends only candidate IDs, section paths, and first 220-character previews to the active chat model for listwise ranking. Timeouts, malformed responses, or errors fall back seamlessly to RRF.',
+              )}
+              checked={rerankLlmFallbackEnabled}
+              onChange={(checked) => onSettingChange('rerankLlmFallbackEnabled', checked)}
+            />
+          </SettingsGroup>
+        </>
       ) : null}
 
       {activeSection === 'translation' ? (
@@ -2591,8 +2917,8 @@ export function ReaderPreferencesContent({
           <SettingsGroup
             title={l('问答与本地 RAG 检索', 'QA & Local RAG Retrieval')}
             description={l(
-              '控制问答上下文优先级、本地向量检索策略及知识库索引维护。Embedding 接口请在“AI 模型”分区配置。',
-              'Control QA context priority, local vector retrieval, and knowledge-base indexing. Configure the embedding endpoint under AI Models.',
+              '控制问答上下文优先级、本地向量检索策略及知识库索引维护。Embedding 与检索重排接口请在“AI 模型”分区配置。',
+              'Control QA context priority, local vector retrieval, and knowledge-base indexing. Configure the embedding and reranker endpoints under AI Models.',
             )}
           >
             <SettingsRow

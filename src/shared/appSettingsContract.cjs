@@ -18,6 +18,11 @@ const APP_SETTINGS_VERSION = 2;
 const DEFAULT_RAG_EMBEDDING_CONCURRENCY = 3;
 const MIN_RAG_EMBEDDING_CONCURRENCY = 1;
 const MAX_RAG_EMBEDDING_CONCURRENCY = 6;
+const RERANK_PROVIDERS = Object.freeze(['siliconflow', 'dashscope', 'cohere', 'jina', 'custom']);
+const DEFAULT_RERANK_PROVIDER = 'siliconflow';
+const DEFAULT_RERANK_TOP_N = 8;
+const MIN_RERANK_TOP_N = 1;
+const MAX_RERANK_TOP_N = 30;
 
 const SETTING_KEYS = Object.freeze([
   'uiLanguage',
@@ -72,6 +77,12 @@ const SETTING_KEYS = Object.freeze([
   'embeddingRequestTimeoutSeconds',
   'embeddingBatchSize',
   'ragEmbeddingConcurrency',
+  'rerankEnabled',
+  'rerankProvider',
+  'rerankBaseUrl',
+  'rerankModel',
+  'rerankLlmFallbackEnabled',
+  'rerankTopN',
   'modelRuntimeConfigs',
   'ragEmbeddingModelPresetId',
   'summarySourceMode',
@@ -107,6 +118,7 @@ const SECRET_KEYS = Object.freeze([
   'translationApiKey',
   'summaryApiKey',
   'embeddingApiKey',
+  'rerankApiKey',
   'zoteroApiKey',
   'zoteroUserId',
   'qaModelPresets',
@@ -156,14 +168,76 @@ function normalizeRagEmbeddingConcurrency(value) {
   );
 }
 
-function normalizeSettingsPatch(patch) {
-  const normalized = normalizePatch(patch, SETTING_KEYS, 'settings');
-  if (Object.prototype.hasOwnProperty.call(normalized, 'ragEmbeddingConcurrency')) {
-    normalized.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
-      normalized.ragEmbeddingConcurrency,
+function normalizeRerankProvider(value) {
+  if (typeof value !== 'string') {
+    return DEFAULT_RERANK_PROVIDER;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'openai-compatible' || normalized === 'openai_compatible') {
+    return 'custom';
+  }
+  return RERANK_PROVIDERS.includes(normalized) ? normalized : DEFAULT_RERANK_PROVIDER;
+}
+
+function normalizeRerankTopN(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return DEFAULT_RERANK_TOP_N;
+  }
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) {
+    return DEFAULT_RERANK_TOP_N;
+  }
+  return Math.max(
+    MIN_RERANK_TOP_N,
+    Math.min(MAX_RERANK_TOP_N, Math.round(numeric)),
+  );
+}
+
+function normalizeRerankString(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeKnownSettingsInPlace(target) {
+  if (Object.prototype.hasOwnProperty.call(target, 'ragEmbeddingConcurrency')) {
+    target.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
+      target.ragEmbeddingConcurrency,
     );
   }
-  return normalized;
+  if (Object.prototype.hasOwnProperty.call(target, 'rerankEnabled')) {
+    target.rerankEnabled = target.rerankEnabled === true;
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'rerankProvider')) {
+    target.rerankProvider = normalizeRerankProvider(target.rerankProvider);
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'rerankBaseUrl')) {
+    target.rerankBaseUrl = normalizeRerankString(target.rerankBaseUrl);
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'rerankModel')) {
+    target.rerankModel = normalizeRerankString(target.rerankModel);
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'rerankLlmFallbackEnabled')) {
+    target.rerankLlmFallbackEnabled = target.rerankLlmFallbackEnabled === true;
+  }
+  if (Object.prototype.hasOwnProperty.call(target, 'rerankTopN')) {
+    target.rerankTopN = normalizeRerankTopN(target.rerankTopN);
+  }
+  return target;
+}
+
+function stripSecretKeysInPlace(target) {
+  let stripped = false;
+  for (const secretKey of SECRET_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(target, secretKey)) {
+      delete target[secretKey];
+      stripped = true;
+    }
+  }
+  return stripped;
+}
+
+function normalizeSettingsPatch(patch) {
+  const normalized = normalizePatch(patch, SETTING_KEYS, 'settings');
+  return normalizeKnownSettingsInPlace(normalized);
 }
 
 function normalizeSecretsPatch(patch) {
@@ -214,11 +288,8 @@ function migrateAppSettingsDocument(raw) {
   const revision = Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 1;
   const hasPlaintextSecrets = isPlainObject(raw.secrets) && Object.keys(raw.secrets).length > 0;
   const rawSettings = isPlainObject(raw.settings) ? { ...raw.settings } : {};
-  if (Object.prototype.hasOwnProperty.call(rawSettings, 'ragEmbeddingConcurrency')) {
-    rawSettings.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
-      rawSettings.ragEmbeddingConcurrency,
-    );
-  }
+  const strippedPlaintextSecretsFromSettings = stripSecretKeysInPlace(rawSettings);
+  normalizeKnownSettingsInPlace(rawSettings);
   const document = {
     version: APP_SETTINGS_VERSION,
     revision,
@@ -231,7 +302,7 @@ function migrateAppSettingsDocument(raw) {
     leftSidebarCollapsed: raw.leftSidebarCollapsed === true,
     updatedAt: Number(raw.updatedAt) || 0,
     migratedFromVersion: version < APP_SETTINGS_VERSION ? version : null,
-    changed: version !== APP_SETTINGS_VERSION || hasPlaintextSecrets,
+    changed: version !== APP_SETTINGS_VERSION || hasPlaintextSecrets || strippedPlaintextSecretsFromSettings,
   };
 
   return document;
@@ -265,7 +336,8 @@ function assertSettingsRevision(document, expectedRevision, { required = false }
 }
 
 function buildPublicAppSettings(document) {
-  const baseSettings = isPlainObject(document.settings) ? document.settings : {};
+  const baseSettings = isPlainObject(document.settings) ? { ...document.settings } : {};
+  stripSecretKeysInPlace(baseSettings);
   return {
     version: document.version,
     revision: document.revision,
@@ -274,6 +346,12 @@ function buildPublicAppSettings(document) {
       ragEmbeddingConcurrency: normalizeRagEmbeddingConcurrency(
         baseSettings.ragEmbeddingConcurrency,
       ),
+      rerankEnabled: baseSettings.rerankEnabled === true,
+      rerankProvider: normalizeRerankProvider(baseSettings.rerankProvider),
+      rerankBaseUrl: normalizeRerankString(baseSettings.rerankBaseUrl),
+      rerankModel: normalizeRerankString(baseSettings.rerankModel),
+      rerankLlmFallbackEnabled: baseSettings.rerankLlmFallbackEnabled === true,
+      rerankTopN: normalizeRerankTopN(baseSettings.rerankTopN),
     },
     zoteroLocalDataDir: document.zoteroLocalDataDir,
     leftSidebarCollapsed: document.leftSidebarCollapsed,
@@ -299,11 +377,8 @@ function mergeLegacyAppSettings(document, legacy = {}, { legacyZoteroDir = '' } 
   if (dedicatedStyle) {
     nextSettings.noteCitationStyle = dedicatedStyle;
   }
-  if (Object.prototype.hasOwnProperty.call(nextSettings, 'ragEmbeddingConcurrency')) {
-    nextSettings.ragEmbeddingConcurrency = normalizeRagEmbeddingConcurrency(
-      nextSettings.ragEmbeddingConcurrency,
-    );
-  }
+  stripSecretKeysInPlace(nextSettings);
+  normalizeKnownSettingsInPlace(nextSettings);
 
   let nextSecrets = document.secrets ? { ...document.secrets } : null;
   if (!document.secretsEncrypted) {
@@ -332,10 +407,15 @@ function mergeLegacyAppSettings(document, legacy = {}, { legacyZoteroDir = '' } 
 module.exports = {
   APP_SETTINGS_VERSION,
   DEFAULT_RAG_EMBEDDING_CONCURRENCY,
+  DEFAULT_RERANK_PROVIDER,
+  DEFAULT_RERANK_TOP_N,
   MAX_RAG_EMBEDDING_CONCURRENCY,
+  MAX_RERANK_TOP_N,
   MIN_RAG_EMBEDDING_CONCURRENCY,
+  MIN_RERANK_TOP_N,
   NOTE_CITATION_STYLES,
   PDF_READING_APPEARANCES,
+  RERANK_PROVIDERS,
   SECRET_KEYS,
   SETTING_KEYS,
   assertSettingsRevision,
@@ -346,6 +426,8 @@ module.exports = {
   migrateAppSettingsDocument,
   normalizeNoteCitationStyle,
   normalizeRagEmbeddingConcurrency,
+  normalizeRerankProvider,
+  normalizeRerankTopN,
   normalizeSecretsPatch,
   normalizeSettingsPatch,
 };

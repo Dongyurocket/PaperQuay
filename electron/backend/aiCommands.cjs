@@ -1,4 +1,6 @@
 const { runAdaptiveQaLoop } = require('./qaAgenticLoop.cjs');
+const { resolveRerankSettings } = require('./appSettings.cjs');
+const { rerankCandidates, testRerankEndpoint } = require('./rag/rerank.cjs');
 const { stripUnclosedThinkTags } = require('../../src/shared/blockReparseSanitizer.cjs');
 const {
   translateBlocksMicrosoftFree,
@@ -642,7 +644,33 @@ async function runSynthesisMapReduce(options, signal, streamEvent) {
 }
 
 function createAiCommands(context) {
-  const { ragStore, store } = context;
+  const { appSettings, ragStore, store } = context;
+
+  function resolveLlmFallbackConfig(rawConfig) {
+    if (!rawConfig || typeof rawConfig !== 'object') return null;
+    const presetId = cleanString(rawConfig.presetId);
+    let preset = null;
+    if (presetId && appSettings && typeof appSettings.getSecrets === 'function') {
+      try {
+        const presets = appSettings.getSecrets()?.qaModelPresets;
+        if (Array.isArray(presets)) {
+          preset = presets.find((item) => item && item.id === presetId) ?? null;
+        }
+      } catch {}
+    }
+    const baseUrl = cleanString(rawConfig.baseUrl) || cleanString(preset?.baseUrl);
+    const model = cleanString(rawConfig.model) || cleanString(preset?.model);
+    const apiKey = cleanString(rawConfig.apiKey) || cleanString(preset?.apiKey);
+    const apiMode = cleanString(rawConfig.apiMode) || cleanString(preset?.apiMode) || undefined;
+    if (!baseUrl && !model) return null;
+    return {
+      ...rawConfig,
+      baseUrl,
+      model,
+      apiKey,
+      ...(apiMode ? { apiMode } : {}),
+    };
+  }
 
   function excludedRagKeys() {
     const ids = typeof store?.listRagDisabledPaperIds === 'function'
@@ -1815,6 +1843,55 @@ function buildQwenMtRequest(options, text) {
         dimensions: Array.isArray(vector) ? vector.length : 0,
         latencyMs: Date.now() - startedAt,
       };
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_test_rerank_endpoint(payload) {
+      const raw = payload?.options && typeof payload.options === 'object'
+        ? payload.options
+        : (payload?.request?.rerank && typeof payload.request.rerank === 'object'
+          ? payload.request.rerank
+          : (payload?.request && typeof payload.request === 'object'
+            ? payload.request
+            : (payload ?? {})));
+      const resolved = resolveRerankSettings(appSettings, raw);
+      return testRerankEndpoint({
+        provider: resolved.provider,
+        baseUrl: resolved.baseUrl,
+        apiKey: resolved.apiKey,
+        model: resolved.model,
+        timeoutSeconds: raw?.timeoutSeconds,
+        fetchImpl: context?.rerankFetchImpl ?? context?.fetchImpl,
+      });
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_rerank_chunks(payload) {
+      const req = payload?.request && typeof payload.request === 'object'
+        ? payload.request
+        : (payload?.options && typeof payload.options === 'object'
+          ? payload.options
+          : (payload ?? {}));
+      const rawRerankConfig = req?.rerankConfig && typeof req.rerankConfig === 'object'
+        ? req.rerankConfig
+        : (req?.rerank && typeof req.rerank === 'object' ? req.rerank : {});
+      const resolvedRerank = resolveRerankSettings(appSettings, rawRerankConfig);
+      const llmFallbackConfig = resolveLlmFallbackConfig(
+        req?.llmFallbackConfig ?? req?.llmFallback ?? null,
+      );
+      return rerankCandidates({
+        query: typeof req?.query === 'string' ? req.query : '',
+        candidates: Array.isArray(req?.candidates) ? req.candidates : [],
+        topN: req?.topN ?? resolvedRerank.topN,
+        rerankConfig: {
+          ...rawRerankConfig,
+          ...resolvedRerank,
+        },
+        llmFallbackConfig,
+        timeoutMs: req?.timeoutMs,
+        fetchImpl: context?.rerankFetchImpl ?? context?.fetchImpl,
+        chatRequestImpl: context?.rerankChatRequestImpl ?? context?.chatRequestImpl,
+      });
     },
 
     async rag_index_document({ request }) {

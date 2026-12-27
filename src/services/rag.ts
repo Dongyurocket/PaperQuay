@@ -5,6 +5,7 @@ import {
 } from '../shared/embeddingConfig.cjs';
 
 import type {
+  RagChunkContextBoundary,
   RagChunkContextResponse,
   RagChunkInput,
   RagDocumentIndexStatus,
@@ -12,6 +13,9 @@ import type {
   RagFinalizeDocumentIndexRequest,
   RagIndexDocumentRequest,
   RagIndexedChunkInput,
+  RagRerankMode,
+  RagRerankRequestConfig,
+  RagRetrievalRangeFilter,
   RagStageReusedChunksResult,
   RagStagedRebuildRequest,
   RagStorageStats,
@@ -19,6 +23,8 @@ import type {
   RagReportDocumentIndexFailureRequest,
   RagRetrievalResult,
   RagRetrievalDiagnostics,
+  RagStrongLexicalReason,
+  RagXrefTargetKind,
 } from '../types/reader';
 
 interface RagEmbeddingOptions {
@@ -215,18 +221,348 @@ export async function cancelEmbeddingRequest(
   }
 }
 
-interface RagRetrieveRequest {
+interface RagRetrieveRequest extends RagRetrievalRangeFilter {
   documentKey?: string;
   embeddingModelKey?: string;
   sourceSignature?: string;
   documentKeys?: string[];
   sourceType?: RagDocumentSourceType | null;
+  mode?: 'hybrid' | 'keyword';
   queryEmbedding: number[];
   /** The original retrieval text used by the FTS5 keyword channel. */
   queryText?: string;
   includeIndexCoverage?: boolean;
   includeNeighborSnippets?: boolean;
   topK: number;
+  rerank?: RagRerankRequestConfig | null;
+  enableXrefExpansion?: boolean;
+  enableAutoMerge?: boolean;
+}
+
+export interface RagRetrieveKeywordRequest extends RagRetrievalRangeFilter {
+  documentKey?: string;
+  embeddingModelKey?: string;
+  sourceSignature?: string;
+  documentKeys?: string[];
+  sourceType?: RagDocumentSourceType | null;
+  queryText: string;
+  includeIndexCoverage?: boolean;
+  includeNeighborSnippets?: boolean;
+  topK: number;
+  rerank?: RagRerankRequestConfig | null;
+  enableXrefExpansion?: boolean;
+  enableAutoMerge?: boolean;
+}
+
+export interface RagRerankCandidateInput {
+  id?: string;
+  chunkId?: string;
+  documentKey?: string;
+  sourceType?: RagDocumentSourceType | 'note';
+  text: string;
+  sectionPath?: string[] | string | null;
+  score?: number;
+  [key: string]: unknown;
+}
+
+export interface RagRerankChunksRequest {
+  query: string;
+  candidates: RagRerankCandidateInput[];
+  topN?: number | null;
+  rerankConfig?: Partial<RagRerankRequestConfig> | null;
+  llmFallbackConfig?: RagRerankRequestConfig['llmFallbackConfig'];
+  timeoutMs?: number | null;
+}
+
+export interface RagRerankChunksResponse {
+  ok: boolean;
+  mode: 'http-api' | 'llm-listwise' | 'rrf-fallback';
+  provider?: string;
+  model?: string;
+  orderedIds: string[];
+  items: Array<Record<string, unknown>>;
+  scores: Record<string, number>;
+  candidatePoolSize?: number;
+  latencyMs: number;
+  fallbackReason?: string | null;
+}
+
+const VALID_XREF_TARGET_KINDS = new Set<RagXrefTargetKind>([
+  'equation',
+  'table',
+  'figure',
+  'section',
+]);
+
+const VALID_STRONG_LEXICAL_REASONS = new Set<RagStrongLexicalReason>([
+  'exact-signal',
+  'bm25-lead',
+]);
+
+const VALID_RERANK_MODES = new Set<RagRerankMode>([
+  'http-api',
+  'llm-listwise',
+  'rrf-fallback',
+  'disabled',
+]);
+
+function buildRangeFilterPayload(
+  filter?: RagRetrievalRangeFilter | null,
+): Record<string, unknown> {
+  if (!filter) return {};
+  const payload: Record<string, unknown> = {};
+  if (typeof filter.pageStart === 'number' && Number.isFinite(filter.pageStart) && filter.pageStart >= 0) {
+    payload.pageStart = Math.floor(filter.pageStart);
+  }
+  if (typeof filter.pageEnd === 'number' && Number.isFinite(filter.pageEnd) && filter.pageEnd >= 0) {
+    payload.pageEnd = Math.floor(filter.pageEnd);
+  }
+  if (Array.isArray(filter.sectionIds)) {
+    const cleaned = filter.sectionIds
+      .map((id) => (typeof id === 'string' ? id.trim() : ''))
+      .filter(Boolean);
+    if (cleaned.length > 0) {
+      payload.sectionIds = [...new Set(cleaned)];
+    }
+  }
+  if (typeof filter.sectionPathPrefix === 'string' && filter.sectionPathPrefix.trim()) {
+    payload.sectionPathPrefix = filter.sectionPathPrefix.trim();
+  }
+  return payload;
+}
+
+function buildRerankRequestPayload(
+  rerank?: Partial<RagRerankRequestConfig> | null,
+): Record<string, unknown> | undefined {
+  if (!rerank || typeof rerank !== 'object') return undefined;
+  const payload: Record<string, unknown> = {};
+  if (typeof rerank.enabled === 'boolean') payload.enabled = rerank.enabled;
+  if (typeof rerank.provider === 'string' && rerank.provider.trim()) {
+    payload.provider = rerank.provider.trim();
+  }
+  if (typeof rerank.baseUrl === 'string' && rerank.baseUrl.trim()) {
+    payload.baseUrl = rerank.baseUrl.trim();
+  }
+  if (typeof rerank.apiKey === 'string' && rerank.apiKey.trim()) {
+    payload.apiKey = rerank.apiKey.trim();
+  }
+  if (typeof rerank.model === 'string' && rerank.model.trim()) {
+    payload.model = rerank.model.trim();
+  }
+  if (typeof rerank.llmFallbackEnabled === 'boolean') {
+    payload.llmFallbackEnabled = rerank.llmFallbackEnabled;
+  }
+  if (typeof rerank.topN === 'number' && Number.isFinite(rerank.topN) && rerank.topN >= 1) {
+    payload.topN = Math.min(50, Math.max(1, Math.trunc(rerank.topN)));
+  }
+  if (rerank.llmFallbackConfig && typeof rerank.llmFallbackConfig === 'object') {
+    const fallback = rerank.llmFallbackConfig;
+    const baseUrl = typeof fallback.baseUrl === 'string' ? fallback.baseUrl.trim() : '';
+    const model = typeof fallback.model === 'string' ? fallback.model.trim() : '';
+    if (baseUrl || model || fallback.presetId) {
+      payload.llmFallbackConfig = {
+        ...(baseUrl ? { baseUrl } : {}),
+        ...(typeof fallback.apiKey === 'string' ? { apiKey: fallback.apiKey.trim() } : {}),
+        ...(model ? { model } : {}),
+        ...(fallback.apiMode ? { apiMode: fallback.apiMode } : {}),
+        ...(fallback.presetId?.trim() ? { presetId: fallback.presetId.trim() } : {}),
+      };
+    }
+  }
+  if (
+    typeof rerank.timeoutMs === 'number' &&
+    Number.isFinite(rerank.timeoutMs) &&
+    rerank.timeoutMs >= 50
+  ) {
+    payload.timeoutMs = Math.min(120_000, Math.trunc(rerank.timeoutMs));
+  }
+  return Object.keys(payload).length > 0 ? payload : undefined;
+}
+
+function buildRetrieveRequestPayload(
+  request: RagRetrieveRequest | RagRetrieveKeywordRequest,
+  overrides: { mode?: 'keyword'; includeDiagnostics?: boolean } = {},
+): Record<string, unknown> {
+  const {
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
+    rerank,
+    enableXrefExpansion,
+    enableAutoMerge,
+    ...rest
+  } = request;
+
+  const rangePayload = buildRangeFilterPayload({
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
+  });
+  const rerankPayload = buildRerankRequestPayload(rerank);
+
+  return {
+    ...rest,
+    ...rangePayload,
+    ...(rerankPayload ? { rerank: rerankPayload } : {}),
+    ...(typeof enableXrefExpansion === 'boolean' ? { enableXrefExpansion } : {}),
+    ...(typeof enableAutoMerge === 'boolean' ? { enableAutoMerge } : {}),
+    ...(overrides.mode ? { mode: overrides.mode } : {}),
+    ...(overrides.includeDiagnostics ? { includeDiagnostics: true } : {}),
+  };
+}
+
+export function normalizeRagRetrievalResult(raw: RagRetrievalResult): RagRetrievalResult {
+  if (!raw || typeof raw !== 'object') {
+    return raw;
+  }
+  const normalized: RagRetrievalResult = { ...raw };
+
+  if (typeof raw.rerankScore === 'number' && Number.isFinite(raw.rerankScore)) {
+    normalized.rerankScore = raw.rerankScore;
+  } else if (raw.rerankScore === null) {
+    normalized.rerankScore = null;
+  } else {
+    delete normalized.rerankScore;
+  }
+
+  if (typeof raw.rerankRank === 'number' && Number.isFinite(raw.rerankRank)) {
+    normalized.rerankRank = Math.trunc(raw.rerankRank);
+  } else if (raw.rerankRank === null) {
+    normalized.rerankRank = null;
+  } else {
+    delete normalized.rerankRank;
+  }
+
+  if (typeof raw.xrefExpanded === 'boolean') {
+    normalized.xrefExpanded = raw.xrefExpanded;
+  } else {
+    delete normalized.xrefExpanded;
+  }
+
+  if (typeof raw.xrefSourceChunkId === 'string' && raw.xrefSourceChunkId.trim()) {
+    normalized.xrefSourceChunkId = raw.xrefSourceChunkId.trim();
+  } else if (raw.xrefSourceChunkId === null) {
+    normalized.xrefSourceChunkId = null;
+  } else {
+    delete normalized.xrefSourceChunkId;
+  }
+
+  if (
+    typeof raw.xrefTargetKind === 'string' &&
+    VALID_XREF_TARGET_KINDS.has(raw.xrefTargetKind as RagXrefTargetKind)
+  ) {
+    normalized.xrefTargetKind = raw.xrefTargetKind as RagXrefTargetKind;
+  } else if (raw.xrefTargetKind === null) {
+    normalized.xrefTargetKind = null;
+  } else {
+    delete normalized.xrefTargetKind;
+  }
+
+  if (typeof raw.xrefTargetLabel === 'string' && raw.xrefTargetLabel.trim()) {
+    normalized.xrefTargetLabel = raw.xrefTargetLabel.trim();
+  } else if (raw.xrefTargetLabel === null) {
+    normalized.xrefTargetLabel = null;
+  } else {
+    delete normalized.xrefTargetLabel;
+  }
+
+  if (typeof raw.autoMerged === 'boolean') {
+    normalized.autoMerged = raw.autoMerged;
+  } else {
+    delete normalized.autoMerged;
+  }
+
+  if (Array.isArray(raw.mergedChunkIds)) {
+    const ids = raw.mergedChunkIds
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .map((id) => id.trim());
+    if (ids.length > 0) {
+      normalized.mergedChunkIds = ids;
+    } else {
+      delete normalized.mergedChunkIds;
+    }
+  } else {
+    delete normalized.mergedChunkIds;
+  }
+
+  return normalized;
+}
+
+export function normalizeRagRetrievalDiagnostics(
+  raw: RagRetrievalDiagnostics,
+): RagRetrievalDiagnostics {
+  const results = Array.isArray(raw?.results)
+    ? raw.results.map(normalizeRagRetrievalResult)
+    : [];
+  const normalized: RagRetrievalDiagnostics = {
+    results,
+    ftsStatus: raw?.ftsStatus ?? 'not-queried',
+    ftsHitCount: typeof raw?.ftsHitCount === 'number' && Number.isFinite(raw.ftsHitCount)
+      ? raw.ftsHitCount
+      : 0,
+    ...(raw?.indexCoverage !== undefined ? { indexCoverage: raw.indexCoverage } : {}),
+  };
+
+  if (typeof raw?.strongLexicalSignal === 'boolean') {
+    normalized.strongLexicalSignal = raw.strongLexicalSignal;
+  }
+  if (
+    typeof raw?.strongLexicalReason === 'string' &&
+    VALID_STRONG_LEXICAL_REASONS.has(raw.strongLexicalReason as RagStrongLexicalReason)
+  ) {
+    normalized.strongLexicalReason = raw.strongLexicalReason as RagStrongLexicalReason;
+  } else if (raw?.strongLexicalReason === null) {
+    normalized.strongLexicalReason = null;
+  }
+  if (
+    typeof raw?.rerankMode === 'string' &&
+    VALID_RERANK_MODES.has(raw.rerankMode as RagRerankMode)
+  ) {
+    normalized.rerankMode = raw.rerankMode as RagRerankMode;
+  } else if (raw?.rerankMode === null) {
+    normalized.rerankMode = null;
+  }
+  if (typeof raw?.rerankProvider === 'string' && raw.rerankProvider.trim()) {
+    normalized.rerankProvider = raw.rerankProvider.trim();
+  } else if (raw?.rerankProvider === null) {
+    normalized.rerankProvider = null;
+  }
+  if (typeof raw?.rerankModel === 'string' && raw.rerankModel.trim()) {
+    normalized.rerankModel = raw.rerankModel.trim();
+  } else if (raw?.rerankModel === null) {
+    normalized.rerankModel = null;
+  }
+  if (typeof raw?.rerankFallbackReason === 'string' && raw.rerankFallbackReason.trim()) {
+    normalized.rerankFallbackReason = raw.rerankFallbackReason.trim();
+  } else if (raw?.rerankFallbackReason === null) {
+    normalized.rerankFallbackReason = null;
+  }
+  if (typeof raw?.rerankLatencyMs === 'number' && Number.isFinite(raw.rerankLatencyMs)) {
+    normalized.rerankLatencyMs = Math.max(0, raw.rerankLatencyMs);
+  } else if (raw?.rerankLatencyMs === null) {
+    normalized.rerankLatencyMs = null;
+  }
+  if (
+    typeof raw?.rerankCandidateCount === 'number' &&
+    Number.isFinite(raw.rerankCandidateCount)
+  ) {
+    normalized.rerankCandidateCount = Math.max(0, Math.trunc(raw.rerankCandidateCount));
+  } else if (raw?.rerankCandidateCount === null) {
+    normalized.rerankCandidateCount = null;
+  }
+  if (typeof raw?.xrefAddedCount === 'number' && Number.isFinite(raw.xrefAddedCount)) {
+    normalized.xrefAddedCount = Math.max(0, Math.trunc(raw.xrefAddedCount));
+  }
+  if (typeof raw?.autoMergedCount === 'number' && Number.isFinite(raw.autoMergedCount)) {
+    normalized.autoMergedCount = Math.max(0, Math.trunc(raw.autoMergedCount));
+  }
+  if (typeof raw?.rangeFiltered === 'boolean') {
+    normalized.rangeFiltered = raw.rangeFiltered;
+  }
+
+  return normalized;
 }
 
 function toErrorMessage(error: unknown, fallback: string): string {
@@ -705,7 +1041,11 @@ export async function ragRetrieveDocumentChunks(
   request: RagRetrieveRequest,
 ): Promise<RagRetrievalResult[]> {
   try {
-    return await invoke<RagRetrievalResult[]>('rag_retrieve_document_chunks', { request });
+    const payload = buildRetrieveRequestPayload(request);
+    const rows = await invoke<RagRetrievalResult[]>('rag_retrieve_document_chunks', {
+      request: payload,
+    });
+    return Array.isArray(rows) ? rows.map(normalizeRagRetrievalResult) : [];
   } catch (error) {
     throw new Error(toErrorMessage(error, '本地 RAG 检索失败'));
   }
@@ -715,11 +1055,82 @@ export async function ragRetrieveDocumentChunksWithDiagnostics(
   request: RagRetrieveRequest,
 ): Promise<RagRetrievalDiagnostics> {
   try {
-    return await invoke<RagRetrievalDiagnostics>('rag_retrieve_document_chunks', {
-      request: { ...request, includeDiagnostics: true },
+    const payload = buildRetrieveRequestPayload(request, { includeDiagnostics: true });
+    const raw = await invoke<RagRetrievalDiagnostics>('rag_retrieve_document_chunks', {
+      request: payload,
     });
+    return normalizeRagRetrievalDiagnostics(raw);
   } catch (error) {
     throw new Error(toErrorMessage(error, '本地 RAG 检索失败'));
+  }
+}
+
+export async function ragRetrieveKeywordChunks(
+  request: RagRetrieveKeywordRequest,
+): Promise<RagRetrievalResult[]> {
+  try {
+    const payload = buildRetrieveRequestPayload(request, { mode: 'keyword' });
+    const rows = await invoke<RagRetrievalResult[]>('rag_retrieve_document_chunks', {
+      request: payload,
+    });
+    return Array.isArray(rows) ? rows.map(normalizeRagRetrievalResult) : [];
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '本地 RAG 关键词检索失败'));
+  }
+}
+
+export async function ragRetrieveKeywordChunksWithDiagnostics(
+  request: RagRetrieveKeywordRequest,
+): Promise<RagRetrievalDiagnostics> {
+  try {
+    const payload = buildRetrieveRequestPayload(request, {
+      mode: 'keyword',
+      includeDiagnostics: true,
+    });
+    const raw = await invoke<RagRetrievalDiagnostics>('rag_retrieve_document_chunks', {
+      request: payload,
+    });
+    return normalizeRagRetrievalDiagnostics(raw);
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '本地 RAG 关键词检索失败'));
+  }
+}
+
+export const retrieveRagDocumentChunks = ragRetrieveDocumentChunks;
+export const retrieveRagDocumentChunksWithDiagnostics = ragRetrieveDocumentChunksWithDiagnostics;
+export const retrieveRagKeywordChunks = ragRetrieveKeywordChunks;
+export const retrieveRagKeywordChunksWithDiagnostics = ragRetrieveKeywordChunksWithDiagnostics;
+
+export async function rerankRagChunks(
+  request: RagRerankChunksRequest,
+): Promise<RagRerankChunksResponse> {
+  try {
+    const rerankConfig = buildRerankRequestPayload(request.rerankConfig);
+    const topN =
+      typeof request.topN === 'number' && Number.isFinite(request.topN) && request.topN >= 1
+        ? Math.min(50, Math.max(1, Math.trunc(request.topN)))
+        : undefined;
+    const timeoutMs =
+      typeof request.timeoutMs === 'number' &&
+      Number.isFinite(request.timeoutMs) &&
+      request.timeoutMs >= 50
+        ? Math.min(120_000, Math.trunc(request.timeoutMs))
+        : undefined;
+
+    return await invoke<RagRerankChunksResponse>('rag_rerank_chunks', {
+      request: {
+        query: request.query,
+        candidates: Array.isArray(request.candidates) ? request.candidates : [],
+        ...(topN !== undefined ? { topN } : {}),
+        ...(rerankConfig ? { rerankConfig } : {}),
+        ...(request.llmFallbackConfig !== undefined
+          ? { llmFallbackConfig: request.llmFallbackConfig }
+          : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      },
+    });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '本地 RAG 检索重排失败'));
   }
 }
 
@@ -729,17 +1140,25 @@ export interface RagChunkContextRequest {
   chunkId: string;
   before?: number;
   after?: number;
+  boundary?: RagChunkContextBoundary;
 }
 
 export async function ragGetChunkContext(
   request: RagChunkContextRequest,
 ): Promise<RagChunkContextResponse> {
   try {
-    return await invoke<RagChunkContextResponse>('rag_get_chunk_context', { request });
+    return await invoke<RagChunkContextResponse>('rag_get_chunk_context', {
+      request: {
+        ...request,
+        boundary: request.boundary ?? 'section',
+      },
+    });
   } catch (error) {
     throw new Error(toErrorMessage(error, '读取本地 RAG 切片上下文失败'));
   }
 }
+
+export const getRagChunkContext = ragGetChunkContext;
 
 export interface RagEmbeddingTestResult {
   ok: boolean;

@@ -1,5 +1,5 @@
 import { invoke } from '../platform/electron/core.ts';
-import type { PdfSource } from '../types/reader';
+import type { PdfSource, RerankProvider } from '../types/reader';
 
 export interface AppDefaultPaths {
   executableDir: string;
@@ -685,6 +685,43 @@ export async function finishMineruCacheReparse(
     });
   } catch (error) {
     throw new Error(toErrorMessage(error, '清理重新识别备份失败'));
+  }
+}
+
+export interface RagRerankTestOptions {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  provider?: RerankProvider;
+  timeoutSeconds?: number;
+}
+
+export interface RagRerankTestResult {
+  ok: boolean;
+  message: string;
+  latencyMs?: number;
+  provider?: string;
+  model?: string;
+  endpoint?: string;
+  statusCode?: number;
+}
+
+export async function testRagRerankEndpoint(
+  options: RagRerankTestOptions,
+): Promise<RagRerankTestResult> {
+  try {
+    const payload: RagRerankTestOptions = {
+      baseUrl: options.baseUrl.trim(),
+      apiKey: options.apiKey.trim(),
+      model: options.model.trim(),
+      ...(options.provider !== undefined ? { provider: options.provider } : {}),
+      ...(options.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {}),
+    };
+    return await invoke<RagRerankTestResult>('rag_test_rerank_endpoint', {
+      options: payload,
+    });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '测试重排接口连通性失败'));
   }
 }
 

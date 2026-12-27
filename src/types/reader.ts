@@ -282,6 +282,48 @@ export type RagDocumentSourceType = "mineru-markdown" | "pdf-text";
 
 export type RagVectorQuantization = "float32" | "int8";
 
+export type RerankProvider =
+  | "siliconflow"
+  | "dashscope"
+  | "cohere"
+  | "jina"
+  | "custom";
+
+export type RagXrefTargetKind = "equation" | "table" | "figure" | "section";
+
+export type RagStrongLexicalReason = "exact-signal" | "bm25-lead";
+
+export type RagRerankMode = "http-api" | "llm-listwise" | "rrf-fallback" | "disabled";
+
+export type RagChunkContextBoundary = "section" | "document";
+
+export interface RagRetrievalRangeFilter {
+  pageStart?: number | null;
+  pageEnd?: number | null;
+  sectionIds?: string[] | null;
+  sectionPathPrefix?: string | null;
+}
+
+export interface RagRerankLlmFallbackConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  apiMode?: OpenAICompatibleApiMode;
+  presetId?: string;
+}
+
+export interface RagRerankRequestConfig {
+  enabled: boolean;
+  provider?: RerankProvider;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  llmFallbackEnabled?: boolean;
+  topN?: number;
+  llmFallbackConfig?: RagRerankLlmFallbackConfig | null;
+  timeoutMs?: number;
+}
+
 export interface RagChunkInput {
   chunkId: string;
   chunkIndex: number;
@@ -397,6 +439,22 @@ export interface RagRetrievalResult {
   expandedFrom?: string;
   /** 命中的检索通道标记。 */
   channels?: Array<"vector" | "fts" | "exact">;
+  /** 重排相关性分值（HTTP /rerank 或 LLM Listwise 产出）。 */
+  rerankScore?: number | null;
+  /** 重排后的 1-based 排名序号。 */
+  rerankRank?: number | null;
+  /** 是否由重排后 1-hop 交叉引用表补充进入候选集。 */
+  xrefExpanded?: boolean;
+  /** 触发 1-hop 交叉引用补充的来源 chunkId。 */
+  xrefSourceChunkId?: string | null;
+  /** 交叉引用目标类型（公式 / 表格 / 图 / 节）。 */
+  xrefTargetKind?: RagXrefTargetKind | null;
+  /** 交叉引用目标规范化编号（如 3.2.1、7.4、A.12）。 */
+  xrefTargetLabel?: string | null;
+  /** 是否由重排后同子节有界 Auto-Merge 合并产生。 */
+  autoMerged?: boolean;
+  /** Auto-Merge 合并包含的原始 chunkId 列表（按章节阅读顺序）。 */
+  mergedChunkIds?: string[];
 }
 
 export type RagFtsStatus = "searched" | "not-queried" | "unavailable" | "failed";
@@ -406,6 +464,17 @@ export interface RagRetrievalDiagnostics {
   ftsStatus: RagFtsStatus;
   ftsHitCount: number;
   indexCoverage?: { total: number; excluded: number; ready: number; unavailable: number } | null;
+  strongLexicalSignal?: boolean;
+  strongLexicalReason?: RagStrongLexicalReason | null;
+  rerankMode?: RagRerankMode | null;
+  rerankProvider?: string | null;
+  rerankModel?: string | null;
+  rerankFallbackReason?: string | null;
+  rerankLatencyMs?: number | null;
+  rerankCandidateCount?: number | null;
+  xrefAddedCount?: number;
+  autoMergedCount?: number;
+  rangeFiltered?: boolean;
 }
 
 /** 「查看上下文」前后邻接切片查询（基于同文档+同来源 chunkIndex 排序）。 */
@@ -590,6 +659,22 @@ export interface DocumentChatQaContext {
   usingPreviousIndex?: boolean;
   /** 多轮追问经条件触发改写后的实际检索词。 */
   rewrittenQuery?: string;
+  /** 强词法/精确结构信号命中标记。 */
+  strongLexicalSignal?: boolean;
+  strongLexicalReason?: RagStrongLexicalReason | null;
+  /** 本轮重排模式与诊断信息。 */
+  rerankMode?: RagRerankMode | null;
+  rerankProvider?: string | null;
+  rerankModel?: string | null;
+  rerankFallbackReason?: string | null;
+  rerankLatencyMs?: number | null;
+  rerankCandidateCount?: number | null;
+  /** 1-hop 交叉引用与同节 Auto-Merge 统计。 */
+  xrefAddedCount?: number;
+  autoMergedCount?: number;
+  rangeFiltered?: boolean;
+  /** 强信号短路跳过 LLM Query 改写的原因。 */
+  queryRewriteSkippedReason?: string;
 }
 
 export type DocumentChatEvidenceKind = "text" | "image" | "table" | "equation";
@@ -612,6 +697,14 @@ export interface DocumentChatCitation {
   evidenceKind?: DocumentChatEvidenceKind;
   /** 检索相关度（越大越差，与 RAG distance 同向），用于预算装箱。 */
   score?: number;
+  rerankScore?: number | null;
+  rerankRank?: number | null;
+  xrefExpanded?: boolean;
+  xrefSourceChunkId?: string | null;
+  xrefTargetKind?: RagXrefTargetKind | null;
+  xrefTargetLabel?: string | null;
+  autoMerged?: boolean;
+  mergedChunkIds?: string[];
 }
 
 export type DocumentChatRenderMode = "markdown" | "html";
@@ -741,6 +834,17 @@ export interface QaRetrievalTrace {
     totalTokens?: number;
   };
   provenanceSummary?: QaEvidenceAuditSummary['provenanceSummary'];
+  strongLexicalSignal?: boolean;
+  strongLexicalReason?: RagStrongLexicalReason | null;
+  rerankMode?: RagRerankMode | null;
+  rerankProvider?: string | null;
+  rerankModel?: string | null;
+  rerankFallbackReason?: string | null;
+  rerankLatencyMs?: number | null;
+  rerankCandidateCount?: number | null;
+  xrefAddedCount?: number;
+  autoMergedCount?: number;
+  rangeFiltered?: boolean;
 }
 
 export interface DocumentChatSession {
@@ -1073,6 +1177,12 @@ export interface ReaderSettings {
   embeddingRequestTimeoutSeconds: number;
   embeddingBatchSize: number;
   ragEmbeddingConcurrency: number;
+  rerankEnabled: boolean;
+  rerankProvider: RerankProvider;
+  rerankBaseUrl: string;
+  rerankModel: string;
+  rerankLlmFallbackEnabled: boolean;
+  rerankTopN: number;
   modelRuntimeConfigs: Partial<Record<ModelRuntimeRole, ModelRuntimeConfig>>;
   ragEmbeddingModelPresetId: string;
   summarySourceMode: SummarySourceMode;
@@ -1116,6 +1226,7 @@ export interface ReaderSecrets {
   translationApiKey: string;
   summaryApiKey: string;
   embeddingApiKey: string;
+  rerankApiKey: string;
   zoteroApiKey: string;
   zoteroUserId: string;
   qaModelPresets: QaModelPreset[];

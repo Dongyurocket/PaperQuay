@@ -7,6 +7,8 @@
  * 严格遵守 ADR-0003：任何回收路径均不会触碰 `rag_enabled = 0` 的暂停文献索引。
  */
 
+const fs = require('node:fs');
+const { DatabaseSync } = require('./nodeSqlite.cjs');
 const { cleanString } = require('./utils.cjs');
 const { canonicalPaperId } = require('../../src/shared/paperIdentity.cjs');
 const {
@@ -28,6 +30,39 @@ function safeNumber(value, fallback = 0) {
 function safeNonNegativeInt(value) {
   const num = Number(value);
   return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
+}
+
+/**
+ * Table-existence-guarded fallback to read `rag_chunk_xrefs` row count directly
+ * from a RAG SQLite file when a custom/legacy store omits `xrefCount`.
+ *
+ * @param {string} databasePath
+ * @returns {number}
+ */
+function readRagChunkXrefCountSafe(databasePath) {
+  const dbPath = cleanString(databasePath);
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return 0;
+  }
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+    const exists = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunk_xrefs'")
+      .get();
+    if (!exists) {
+      return 0;
+    }
+    return safeNonNegativeInt(db.prepare('SELECT COUNT(*) AS count FROM rag_chunk_xrefs').get()?.count);
+  } catch {
+    return 0;
+  } finally {
+    if (db && db.isOpen) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
 }
 
 /**
@@ -127,6 +162,8 @@ function normalizeRagAuditSection(rawStats, { databasePath, pausedPaperCount, er
       orphanCount: 0,
       sparseHoleBytes: 0,
       sparseHoleRatio: 0,
+      xrefCount: 0,
+      xrefBytes: 0,
       freelistBytes: 0,
       reclaimableBytes: 0,
       vectorInfo: {
@@ -152,6 +189,10 @@ function normalizeRagAuditSection(rawStats, { databasePath, pausedPaperCount, er
   const orphanCount = safeNonNegativeInt(rawStats.orphanCount);
   const sparseHoleBytes = safeNonNegativeInt(rawStats.sparseHoleBytes);
   const sparseHoleRatio = Math.max(0, Math.min(1, safeNumber(rawStats.sparseHoleRatio, 0)));
+  const xrefCount = rawStats.xrefCount !== undefined
+    ? safeNonNegativeInt(rawStats.xrefCount)
+    : readRagChunkXrefCountSafe(databasePath);
+  const xrefBytes = safeNonNegativeInt(rawStats.xrefBytes);
   const reclaimableBytes = Number.isFinite(Number(rawStats.reclaimableBytes))
     ? safeNonNegativeInt(rawStats.reclaimableBytes)
     : (dualSourceBytes + orphanBytes + sparseHoleBytes + freelistBytes);
@@ -186,6 +227,8 @@ function normalizeRagAuditSection(rawStats, { databasePath, pausedPaperCount, er
     orphanCount,
     sparseHoleBytes,
     sparseHoleRatio,
+    xrefCount,
+    xrefBytes,
     freelistBytes,
     reclaimableBytes,
     vectorInfo: {
@@ -424,6 +467,9 @@ function createStorageGovernanceCommands(context) {
             results.orphanRag.itemCount = safeNonNegativeInt(out?.prunedIndexCount ?? out?.orphanPaperIds?.length);
             results.orphanRag.reclaimableBytes = safeNonNegativeInt(out?.estimatedReclaimableBytes);
             results.orphanRag.freedBytes = isDryRun ? 0 : safeNonNegativeInt(out?.freedBytes);
+            if (out?.prunedXrefCount !== undefined) {
+              /** @type {any} */ (results.orphanRag).prunedXrefCount = safeNonNegativeInt(out.prunedXrefCount);
+            }
           } catch (error) {
             results.orphanRag.errors.push(toErrorMessage(error));
           }
@@ -577,4 +623,5 @@ module.exports = {
   combineTopPapers,
   createStorageGovernanceCommands,
   normalizeRagAuditSection,
+  readRagChunkXrefCountSafe,
 };

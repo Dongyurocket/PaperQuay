@@ -90,6 +90,7 @@ function normalizeSecrets(value: Partial<ReaderSecrets> | null | undefined): Rea
     retainPdfMineruToken: value?.retainPdfMineruToken ?? '',
     retainPdfTranslationApiKey: value?.retainPdfTranslationApiKey ?? '',
     openAlexApiKey: value?.openAlexApiKey ?? '',
+    rerankApiKey: value?.rerankApiKey ?? '',
     qaModelPresets: normalizeQaModelPresets(value?.qaModelPresets),
   };
 }

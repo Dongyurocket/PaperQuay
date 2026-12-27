@@ -1,26 +1,47 @@
 const crypto = require('node:crypto');
 const { normalizeTextForSearch } = require('../../../src/shared/typographyNormalize.cjs');
 const { stripChunkMetadataHeader } = require('../../../src/shared/ragQueryUtils.cjs');
+const {
+  extractSectionFromMetadataHeader,
+  extractXrefDefinitions,
+  extractXrefMentions,
+  normalizeBodyForFts,
+  normalizeSectionPathForFts,
+} = require('../../../src/shared/cjkFtsTokenizer.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { withTransaction } = require('../nodeSqlite.cjs');
 const { cleanString, toError } = require('../utils.cjs');
 const {
+  DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER,
   DEFAULT_COMPACT_SPARSE_THRESHOLD,
+  DEFAULT_QUANTIZATION_META_KEY,
+  FTS_REBUILD_PENDING_META_KEY,
   VECTOR_BACKFILL_CURSOR_KEY,
   VECTOR_BACKFILL_META_KEY,
   VECTOR_BACKFILL_SYNC_LIMIT,
   VECTOR_TABLE_CHUNK_SIZE,
+  XREF_TABLE_NAME,
+  assertSufficientDiskSpaceForCompaction,
+  compactDatabase,
+  compactVectorTable,
   dequantizeInt8ToFloat32,
+  drainBackgroundFtsRebuild,
   ensureVectorTable,
+  existingFtsSchema,
   getFileSizeSafe,
+  getFtsRebuildStatus,
   getTableColumns,
   getVectorTableSchemaInfo,
+  hasChunkXrefsTable,
   hasVectorTable,
   inspectVectorTableSparsity,
   knownVectorDimensions,
   normalizeVectorDimension,
+  normalizeVectorQuantization,
   quantizeFloat32ToInt8,
   readStoreMeta,
+  scheduleBackgroundFtsRebuild,
+  stepBackgroundFtsRebuild,
   vectorTableName,
   writeStoreMeta,
 } = require('./schema.cjs');
@@ -822,9 +843,179 @@ function oldChunkIdByText(db, documentKey, sourceType) {
   return map;
 }
 
+/**
+ * Prepare dual-column `rag_chunks_fts(rowid, body, section_path)` writers with
+ * graceful fallback if an older unmigrated single-column FTS table is encountered.
+ *
+ * @param {any} db
+ */
+function prepareFtsWriters(db) {
+  const ftsSchema = existingFtsSchema(db);
+  if (!ftsSchema.exists) {
+    return null;
+  }
+  const deleteFts = db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?');
+  if (ftsSchema.isDualColumn) {
+    const insertFts = db.prepare('INSERT INTO rag_chunks_fts(rowid, body, section_path) VALUES (?, ?, ?)');
+    return {
+      isDualColumn: true,
+      upsert(rowId, text, sectionPath) {
+        const body = normalizeBodyForFts(text, { normalizeText: normalizeTextForSearch });
+        const rawSection = sectionPath || extractSectionFromMetadataHeader(text);
+        const normalizedSection = normalizeSectionPathForFts(rawSection, { normalizeText: normalizeTextForSearch });
+        deleteFts.run(rowId);
+        insertFts.run(rowId, body, normalizedSection);
+      },
+    };
+  }
+  const insertLegacyFts = db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)');
+  return {
+    isDualColumn: false,
+    upsert(rowId, text) {
+      deleteFts.run(rowId);
+      insertLegacyFts.run(rowId, normalizeTextForSearch(stripChunkMetadataHeader(text)));
+    },
+  };
+}
+
+/**
+ * Phase 1 deterministic regex cross-reference extraction & persistence into
+ * `rag_chunk_xrefs` for a single `(document_key, source_type)` scope.
+ *
+ * Zero LLM calls; excludes self-loops (`src_chunk_id === target_chunk_id`);
+ * atomically replaces stale xrefs for that document+source with `INSERT OR IGNORE`.
+ *
+ * @param {any} db
+ * @param {string} documentKey
+ * @param {string} sourceType
+ */
+function rebuildDocumentChunkXrefs(db, documentKey, sourceType) {
+  const docKey = cleanString(documentKey);
+  const srcType = cleanString(sourceType);
+  if (!docKey || !srcType || srcType === 'note') {
+    return { inserted: 0 };
+  }
+  if (!hasChunkXrefsTable(db)) {
+    return { inserted: 0 };
+  }
+
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const selectSectionExpr = chunkColumns.has('section_path') ? 'section_path AS sectionPath' : 'NULL AS sectionPath';
+  const rows = db.prepare(`
+    SELECT id, chunk_index AS chunkIndex, text, ${selectSectionExpr}
+    FROM rag_chunks
+    WHERE document_key = ? AND source_type = ?
+    ORDER BY chunk_index ASC, id ASC
+  `).all(docKey, srcType);
+
+  /** @type {Map<string, { chunkId: number; explicit: boolean }>} */
+  const exactTargets = new Map();
+  /** @type {Map<string, { chunkId: number; explicit: boolean }>} */
+  const normalizedTargets = new Map();
+
+  for (const row of rows) {
+    const chunkRowId = Number(row.id);
+    if (!Number.isSafeInteger(chunkRowId) || chunkRowId <= 0) continue;
+    const defs = extractXrefDefinitions(row.text, { sectionPath: row.sectionPath });
+    for (const def of defs) {
+      const explicit = def.explicit === true;
+      const exactKey = `${def.kind}\0${def.label}`;
+      const prevExact = exactTargets.get(exactKey);
+      if (!prevExact || (!prevExact.explicit && explicit)) {
+        exactTargets.set(exactKey, { chunkId: chunkRowId, explicit });
+      }
+      const normLabel = def.label.replace(/-/g, '.');
+      const normKey = `${def.kind}\0${normLabel}`;
+      const prevNorm = normalizedTargets.get(normKey);
+      if (!prevNorm || (!prevNorm.explicit && explicit)) {
+        normalizedTargets.set(normKey, { chunkId: chunkRowId, explicit });
+      }
+    }
+  }
+
+  /** @type {Array<{ srcChunkId: number; targetKind: string; targetLabel: string; targetChunkId: number }>} */
+  const edges = [];
+  if (exactTargets.size > 0) {
+    for (const row of rows) {
+      const srcChunkId = Number(row.id);
+      if (!Number.isSafeInteger(srcChunkId) || srcChunkId <= 0) continue;
+      const mentions = extractXrefMentions(row.text);
+      for (const mention of mentions) {
+        const exactMatch = exactTargets.get(`${mention.kind}\0${mention.label}`);
+        const target = exactMatch ?? normalizedTargets.get(`${mention.kind}\0${mention.label.replace(/-/g, '.')}`);
+        if (!target || target.chunkId === srcChunkId) {
+          continue;
+        }
+        edges.push({
+          srcChunkId,
+          targetKind: mention.kind,
+          targetLabel: mention.label,
+          targetChunkId: target.chunkId,
+        });
+      }
+    }
+  }
+
+  db.exec('SAVEPOINT rag_chunk_xrefs_rebuild');
+  try {
+    db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type = ?`).run(docKey, srcType);
+    let inserted = 0;
+    if (edges.length > 0) {
+      const insertXref = db.prepare(`
+        INSERT OR IGNORE INTO ${XREF_TABLE_NAME} (
+          document_key,
+          source_type,
+          src_chunk_id,
+          target_kind,
+          target_label,
+          target_chunk_id
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      for (const edge of edges) {
+        const res = insertXref.run(
+          docKey,
+          srcType,
+          edge.srcChunkId,
+          edge.targetKind,
+          edge.targetLabel,
+          edge.targetChunkId,
+        );
+        inserted += Number(res?.changes) || 0;
+      }
+    }
+    db.exec('RELEASE rag_chunk_xrefs_rebuild');
+    return { inserted };
+  } catch (error) {
+    db.exec('ROLLBACK TO rag_chunk_xrefs_rebuild');
+    db.exec('RELEASE rag_chunk_xrefs_rebuild');
+    throw error;
+  }
+}
+
+/**
+ * Kick off non-blocking background FTS rebuild when `fts_rebuild_pending === '1'`
+ * without blocking startup.
+ *
+ * @param {any} db
+ * @param {{ batchSize?: number; yieldMs?: number; onBatch?: ((step: any) => void) | null }} [options]
+ */
+function maybeKickoffBackgroundFtsRebuild(db, options = {}) {
+  if (!db || db.isOpen === false) {
+    return { scheduled: false, cancel: () => {}, promise: Promise.resolve({ done: true, batches: 0, totalProcessed: 0, cancelled: false }) };
+  }
+  if (readStoreMeta(db, FTS_REBUILD_PENDING_META_KEY) !== '1') {
+    return { scheduled: false, cancel: () => {}, promise: Promise.resolve({ done: true, batches: 0, totalProcessed: 0, cancelled: false }) };
+  }
+  return scheduleBackgroundFtsRebuild(db, options);
+}
+
 function deleteDocumentSourceData(db, documentKey, sourceType) {
   clearStaleTextIndexCache(db, documentKey, sourceType);
   deleteVectorRowsByIds(db, chunkIdsForSource(db, documentKey, sourceType));
+  if (hasChunkXrefsTable(db)) {
+    db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type = ?`).run(documentKey, sourceType);
+  }
   db.prepare('DELETE FROM rag_chunks WHERE document_key = ? AND source_type = ?').run(documentKey, sourceType);
   db.prepare('DELETE FROM rag_indexes WHERE document_key = ? AND source_type = ?').run(documentKey, sourceType);
 }
@@ -956,9 +1147,7 @@ function indexDocument(db, request) {
         text_version = excluded.text_version,
         content_hash = excluded.content_hash
     `);
-    const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
-    const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
-    const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
+    const ftsWriter = prepareFtsWriters(db);
     const insertVector = vectorQuantization === 'int8'
       ? db.prepare(`
           INSERT INTO ${vectorTable} (rowid, document_key, source_type, embedding)
@@ -997,9 +1186,8 @@ function indexDocument(db, request) {
       );
       const chunkRowId = Number(selectChunk.get(documentKey, sourceType, chunk.chunkId).id);
 
-      if (insertFts) {
-        deleteFts.run(chunkRowId);
-        insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(chunk.text)));
+      if (ftsWriter) {
+        ftsWriter.upsert(chunkRowId, chunk.text, chunk.sectionPath);
       }
 
       const f32 = toFloat32Array(chunk.embedding);
@@ -1044,6 +1232,10 @@ function indexDocument(db, request) {
 
     if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
       evictSupersededPdfTextOnMineruReady(db, documentKey, request);
+    }
+
+    if (nextStatus === 'ready' || request?.deferDocumentVectorRebuild !== true) {
+      rebuildDocumentChunkXrefs(db, documentKey, sourceType);
     }
 
     // 分批写入期间（pending）或调用方明确交由 finalizeDocumentIndex 收敛时跳过重复重建，
@@ -1188,9 +1380,7 @@ function indexDocumentLexical(db, request) {
         text_version = excluded.text_version,
         content_hash = excluded.content_hash
     `);
-    const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
-    const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
-    const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
+    const ftsWriter = prepareFtsWriters(db);
 
     let reuseVectorQuantization = 'float32';
     let insertReusedVector = null;
@@ -1232,9 +1422,8 @@ function indexDocumentLexical(db, request) {
       );
       const chunkRowId = Number(selectChunk.get(documentKey, sourceType, chunk.chunkId).id);
 
-      if (insertFts) {
-        deleteFts.run(chunkRowId);
-        insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(chunk.text)));
+      if (ftsWriter) {
+        ftsWriter.upsert(chunkRowId, chunk.text, chunk.sectionPath);
       }
 
       const existingVecEntry = existingVectorizedByChunkId.get(chunk.chunkId);
@@ -1295,6 +1484,8 @@ function indexDocumentLexical(db, request) {
     if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
       evictSupersededPdfTextOnMineruReady(db, documentKey, request);
     }
+
+    rebuildDocumentChunkXrefs(db, documentKey, sourceType);
 
     if (nextStatus === 'ready' && request?.deferDocumentVectorRebuild !== true) {
       rebuildDocumentVectors(db, documentKey);
@@ -1658,6 +1849,7 @@ function finalizeDocumentIndex(db, request) {
       evictSupersededPdfTextOnMineruReady(db, documentKey, request);
     }
 
+    rebuildDocumentChunkXrefs(db, documentKey, sourceType);
     rebuildDocumentVectors(db, documentKey);
     return getStatus(db, documentKey, sourceType);
   });
@@ -2145,9 +2337,7 @@ function commitStagedRebuild(db, request) {
       'end_offset = excluded.end_offset, text_version = excluded.text_version, ' +
       'content_hash = excluded.content_hash',
     );
-    const hasFts = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'").get();
-    const deleteFts = hasFts ? db.prepare('DELETE FROM rag_chunks_fts WHERE rowid = ?') : null;
-    const insertFts = hasFts ? db.prepare('INSERT INTO rag_chunks_fts(rowid, text) VALUES (?, ?)') : null;
+    const ftsWriter = prepareFtsWriters(db);
     const insertVector = vectorQuantization === 'int8'
       ? db.prepare(
           'INSERT INTO ' + vectorTable + ' (rowid, document_key, source_type, embedding) VALUES (?, ?, ?, vec_int8(?))',
@@ -2186,9 +2376,8 @@ function commitStagedRebuild(db, request) {
             contentHash,
           );
           const chunkRowId = Number(selectChunkId.get(documentKey, sourceType, row.chunk_id).id);
-          if (insertFts) {
-            deleteFts.run(chunkRowId);
-            insertFts.run(chunkRowId, normalizeTextForSearch(stripChunkMetadataHeader(text)));
+          if (ftsWriter) {
+            ftsWriter.upsert(chunkRowId, text, row.section_path ?? null);
           }
           deleteVectorRowsByIds(db, [chunkRowId]);
           if (vectorQuantization === 'int8') {
@@ -2207,7 +2396,7 @@ function commitStagedRebuild(db, request) {
     }
   }
 
-  // Stage 5: final atomic flip to ready + staging cleanup + document vector rebuild.
+  // Stage 5: final atomic flip to ready + xref rebuild + staging cleanup + document vector rebuild.
   return withTransaction(db, () => {
     const finishNow = Date.now();
     const chunkCount = countChunks(db, documentKey, sourceType);
@@ -2248,6 +2437,8 @@ function commitStagedRebuild(db, request) {
     if (nextStatus === 'ready' && sourceType === 'mineru-markdown') {
       evictSupersededPdfTextOnMineruReady(db, documentKey, request);
     }
+
+    rebuildDocumentChunkXrefs(db, documentKey, sourceType);
 
     db.prepare('DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = ?')
       .run(documentKey, sourceType);
@@ -2451,6 +2642,14 @@ function cleanupOrphanStaging(db, options = {}) {
   } catch (error) {
     console.warn('[paperquay] Failed to clean orphan RAG staging rows.', toError(error));
   }
+
+  if (options?.skipBackgroundFtsKickoff !== true) {
+    try {
+      maybeKickoffBackgroundFtsRebuild(db);
+    } catch (error) {
+      console.warn('[paperquay] Failed to schedule background FTS5 rebuild.', toError(error));
+    }
+  }
 }
 
 /** 补写抽取器版本：签名已一致但旧行为 NULL 的索引，不需要重新嵌入。 */
@@ -2504,15 +2703,26 @@ function removeDocumentIndex(db, { documentKey }) {
          WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
       ).get(...keys)?.count,
     ) || 0;
+    const xrefCount = hasChunkXrefsTable(db)
+      ? (Number(
+        db.prepare(
+          `SELECT COUNT(*) AS count FROM ${XREF_TABLE_NAME}
+           WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
+        ).get(...keys)?.count,
+      ) || 0)
+      : 0;
 
     for (const key of keys) {
       deleteDocumentSourceData(db, key, 'mineru-markdown');
       deleteDocumentSourceData(db, key, 'pdf-text');
+      if (hasChunkXrefsTable(db)) {
+        db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
+      }
       db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(key);
       db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(key);
       rebuildDocumentVectors(db, key);
     }
-    return { removed: indexCount > 0 || chunkCount > 0 };
+    return { removed: indexCount > 0 || chunkCount > 0 || xrefCount > 0 };
   });
 }
 
@@ -2699,9 +2909,11 @@ function pruneOrphanRagIndexes(db, options = {}) {
     estimatedReclaimableBytes += estimateSourcePayloadBytes(row.textBytes, chunkCount, bytesPerVec);
   }
 
-  // Also check rag_chunks / rag_document_vectors / staging for dangling keys without rag_indexes rows.
+  // Also check rag_chunks / rag_chunk_xrefs / rag_document_vectors / staging for dangling keys without rag_indexes rows.
+  const xrefsTablePresent = hasChunkXrefsTable(db);
   const danglingTables = [
     "SELECT DISTINCT document_key AS documentKey FROM rag_chunks WHERE source_type != 'note'",
+    ...(xrefsTablePresent ? [`SELECT DISTINCT document_key AS documentKey FROM ${XREF_TABLE_NAME} WHERE source_type != 'note'`] : []),
     'SELECT DISTINCT document_key AS documentKey FROM rag_document_vectors',
     "SELECT DISTINCT document_key AS documentKey FROM rag_index_staging WHERE source_type != 'note'",
     "SELECT DISTINCT document_key AS documentKey FROM rag_index_staging_meta WHERE source_type != 'note'",
@@ -2726,12 +2938,25 @@ function pruneOrphanRagIndexes(db, options = {}) {
 
   const orphanDocumentKeys = [...orphanDocKeySet].sort();
   const orphanPaperIds = [...orphanPaperIdSet].sort();
+  let prunedXrefCount = 0;
+
+  if (xrefsTablePresent && orphanDocumentKeys.length > 0) {
+    const countXrefStmt = db.prepare(
+      `SELECT COUNT(*) AS count FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+    );
+    for (const docKey of orphanDocumentKeys) {
+      prunedXrefCount += Number(countXrefStmt.get(docKey)?.count) || 0;
+    }
+  }
 
   if (!dryRun && orphanDocumentKeys.length > 0) {
     withTransaction(db, () => {
       for (const docKey of orphanDocumentKeys) {
         deleteDocumentSourceData(db, docKey, 'mineru-markdown');
         deleteDocumentSourceData(db, docKey, 'pdf-text');
+        if (xrefsTablePresent) {
+          db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(docKey);
+        }
         db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(docKey);
         db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(docKey);
         db.prepare('DELETE FROM rag_document_vectors WHERE document_key = ?').run(docKey);
@@ -2745,6 +2970,7 @@ function pruneOrphanRagIndexes(db, options = {}) {
     orphanDocumentKeys,
     prunedIndexCount,
     prunedChunkCount,
+    prunedXrefCount,
     estimatedReclaimableBytes,
     freedBytes: dryRun ? 0 : estimatedReclaimableBytes,
   };
@@ -2955,6 +3181,32 @@ function computeDetailedStorageStats(db, databasePath, options = {}) {
   const reclaimableBytes = totalBytes > 0 ? Math.min(totalBytes, rawReclaimable) : rawReclaimable;
   const needsCompaction = tableNeedsCompaction || freelistBytes >= Math.max(1024 * 1024, Math.floor(fileBytes * 0.15));
 
+  let xrefCount = 0;
+  let xrefBytes = 0;
+  if (hasChunkXrefsTable(db)) {
+    try {
+      const xrefAgg = db.prepare(`
+        SELECT
+          COUNT(*) AS count,
+          COALESCE(SUM(
+            LENGTH(CAST(document_key AS BLOB)) +
+            LENGTH(CAST(source_type AS BLOB)) +
+            LENGTH(CAST(target_kind AS BLOB)) +
+            LENGTH(CAST(target_label AS BLOB)) +
+            32
+          ), 0) AS estBytes
+        FROM ${XREF_TABLE_NAME}
+      `).get();
+      xrefCount = Number(xrefAgg?.count) || 0;
+      xrefBytes = Number(xrefAgg?.estBytes) || 0;
+    } catch {
+      xrefCount = 0;
+      xrefBytes = 0;
+    }
+  }
+
+  const ftsRebuild = getFtsRebuildStatus(db);
+
   return {
     fileBytes,
     walBytes,
@@ -2971,6 +3223,9 @@ function computeDetailedStorageStats(db, databasePath, options = {}) {
     orphanPaperCount,
     sparseHoleBytes,
     sparseHoleRatio,
+    xrefCount,
+    xrefBytes,
+    ftsRebuild,
     needsCompaction,
     vectorInfo: {
       dimensions,
@@ -2984,6 +3239,182 @@ function computeDetailedStorageStats(db, databasePath, options = {}) {
   };
 }
 
+function compactStorage(db, databasePath, compactOptions = {}) {
+  const dryRun = compactOptions?.dryRun === true;
+  const force = compactOptions?.force === true;
+  const skipVacuum = compactOptions?.skipVacuum === true;
+  const beforeMain = getFileSizeSafe(databasePath);
+  const beforeWal = getFileSizeSafe(`${databasePath}-wal`) +
+    getFileSizeSafe(`${databasePath}-shm`);
+  const before = beforeMain + beforeWal;
+  const pageSize = Number(db.prepare('PRAGMA page_size').get()?.page_size) || 0;
+  const freelistBytes = pageSize * (Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count) || 0);
+  const dimensions = knownVectorDimensions(db);
+
+  if (!dryRun && compactOptions?.skipDiskSpaceCheck !== true) {
+    const multiplier = Number.isFinite(Number(compactOptions?.minFreeBytesMultiplier))
+      ? Math.max(0.5, Number(compactOptions.minFreeBytesMultiplier))
+      : DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER;
+    const requiredBytes = Math.ceil(beforeMain * multiplier);
+    assertSufficientDiskSpaceForCompaction(databasePath, requiredBytes, compactOptions);
+  }
+
+  const tables = [];
+  let anyRepacked = false;
+  for (const dimension of dimensions) {
+    const tableResult = compactVectorTable(db, dimension, {
+      ...compactOptions,
+      // Disk headroom already checked once for the full compaction + VACUUM above.
+      skipDiskSpaceCheck: true,
+    });
+    tables.push(tableResult);
+    if (!tableResult.skipped) anyRepacked = true;
+  }
+
+  const shouldVacuum = !dryRun && !skipVacuum && (force || anyRepacked || freelistBytes > 0 || beforeWal > 0);
+  if (shouldVacuum) {
+    compactDatabase(db);
+  }
+
+  const afterMain = getFileSizeSafe(databasePath);
+  const afterWal = getFileSizeSafe(`${databasePath}-wal`) +
+    getFileSizeSafe(`${databasePath}-shm`);
+  const after = dryRun ? before : (afterMain + afterWal);
+  const skipped = !anyRepacked && !shouldVacuum;
+
+  return {
+    dryRun,
+    beforeBytes: before,
+    afterBytes: after,
+    freedBytes: Math.max(0, before - after),
+    skipped,
+    tables,
+  };
+}
+
+function migrateVectorQuantization(db, databasePath, migrateOptions = {}) {
+  const targetQuantization = normalizeVectorQuantization(
+    migrateOptions?.targetQuantization,
+    'int8',
+  );
+  const dryRun = migrateOptions?.dryRun === true;
+  const vacuum = migrateOptions?.vacuum !== false;
+  const beforeMain = getFileSizeSafe(databasePath);
+  const beforeWal = getFileSizeSafe(`${databasePath}-wal`) +
+    getFileSizeSafe(`${databasePath}-shm`);
+  const before = beforeMain + beforeWal;
+  const knownDims = knownVectorDimensions(db);
+  const requestedDims = Array.isArray(migrateOptions?.dimensions) && migrateOptions.dimensions.length > 0
+    ? migrateOptions.dimensions.map(normalizeVectorDimension).filter((dim) => knownDims.includes(dim))
+    : knownDims;
+
+  let estimatedSavingsBytes = 0;
+  let needsWork = false;
+  const planTables = [];
+  for (const dim of requestedDims) {
+    const sparsity = inspectVectorTableSparsity(db, dim);
+    const alreadyTarget = sparsity.quantization === targetQuantization;
+    if (!alreadyTarget) {
+      needsWork = true;
+      if (sparsity.quantization === 'float32' && targetQuantization === 'int8') {
+        estimatedSavingsBytes += sparsity.liveSlots * dim * 3;
+      }
+    }
+    planTables.push({ dim, sparsity, alreadyTarget });
+  }
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      targetQuantization,
+      migratedDimensions: planTables.filter((item) => !item.alreadyTarget).map((item) => item.dim),
+      skippedDimensions: planTables.filter((item) => item.alreadyTarget).map((item) => item.dim),
+      migratedRows: planTables.reduce((sum, item) => sum + (item.alreadyTarget ? 0 : item.sparsity.liveSlots), 0),
+      beforeBytes: before,
+      afterBytes: before,
+      estimatedSavingsBytes,
+      freedBytes: 0,
+      tables: planTables.map((item) => ({
+        dimension: item.dim,
+        fromQuantization: item.sparsity.quantization,
+        toQuantization: targetQuantization,
+        skipped: item.alreadyTarget,
+        rows: item.alreadyTarget ? 0 : item.sparsity.liveSlots,
+      })),
+    };
+  }
+
+  if (needsWork && migrateOptions?.skipDiskSpaceCheck !== true) {
+    const multiplier = Number.isFinite(Number(migrateOptions?.minFreeBytesMultiplier))
+      ? Math.max(0.5, Number(migrateOptions.minFreeBytesMultiplier))
+      : DEFAULT_COMPACT_FREE_SPACE_MULTIPLIER;
+    assertSufficientDiskSpaceForCompaction(
+      databasePath,
+      Math.ceil(beforeMain * multiplier),
+      migrateOptions,
+    );
+  }
+
+  const migratedDimensions = [];
+  const skippedDimensions = [];
+  const tables = [];
+  let migratedRows = 0;
+
+  for (const item of planTables) {
+    if (item.alreadyTarget) {
+      skippedDimensions.push(item.dim);
+      tables.push({
+        dimension: item.dim,
+        fromQuantization: item.sparsity.quantization,
+        toQuantization: targetQuantization,
+        skipped: true,
+        rows: 0,
+      });
+      continue;
+    }
+    const result = compactVectorTable(db, item.dim, {
+      ...migrateOptions,
+      targetQuantization,
+      force: true,
+      skipDiskSpaceCheck: true,
+    });
+    migratedDimensions.push(item.dim);
+    migratedRows += result.rows;
+    tables.push({
+      dimension: item.dim,
+      fromQuantization: item.sparsity.quantization,
+      toQuantization: targetQuantization,
+      skipped: false,
+      rows: result.rows,
+    });
+  }
+
+  if (!Array.isArray(migrateOptions?.dimensions) || migrateOptions.dimensions.length === 0) {
+    writeStoreMeta(db, DEFAULT_QUANTIZATION_META_KEY, targetQuantization);
+  }
+
+  if (vacuum && migratedDimensions.length > 0) {
+    compactDatabase(db);
+  }
+
+  const after = getFileSizeSafe(databasePath) +
+    getFileSizeSafe(`${databasePath}-wal`) +
+    getFileSizeSafe(`${databasePath}-shm`);
+
+  return {
+    dryRun: false,
+    targetQuantization,
+    migratedDimensions,
+    skippedDimensions,
+    migratedRows,
+    beforeBytes: before,
+    afterBytes: after,
+    estimatedSavingsBytes,
+    freedBytes: Math.max(0, before - after),
+    tables,
+  };
+}
+
 module.exports = {
   DEFAULT_FAILED_REBUILD_STAGING_MAX_AGE_MS,
   DEFAULT_ORPHAN_STAGING_MAX_AGE_MS,
@@ -2994,6 +3425,7 @@ module.exports = {
   STAGED_COMMIT_BATCH_SIZE,
   attachChunkVectors,
   backfillDocumentVectors,
+  compactStorage,
   computeChunkContentHash,
   computeDetailedStorageStats,
   countChunks,
@@ -3014,6 +3446,7 @@ module.exports = {
   listIndexStatuses,
   listIndexedChunkIds,
   migrateFromLibraryRagIndexes,
+  migrateVectorQuantization,
   normalizeBoundedString,
   normalizeChunk,
   normalizeLexicalChunk,
@@ -3027,12 +3460,17 @@ module.exports = {
   commitStagedRebuild,
   computeChunkSectionWeight,
   discardStagedRebuild,
+  drainBackgroundFtsRebuild,
   failStagedRebuild,
+  getFtsRebuildStatus,
   getStagingMeta,
+  maybeKickoffBackgroundFtsRebuild,
   parseStoredSectionPath,
+  prepareFtsWriters,
   prepareStagedRebuild,
   pruneOrphanRagIndexes,
   rebuildAllDocumentVectors,
+  rebuildDocumentChunkXrefs,
   rebuildDocumentVectors,
   reclaimSupersededPdfText,
   removeDocumentIndex,
@@ -3040,10 +3478,12 @@ module.exports = {
   reportFailure,
   resolveChunkContentHash,
   rowToStatus,
+  scheduleBackgroundFtsRebuild,
   stageEmbeddedChunks,
   stageReusedChunks,
   staleTextIndexCache,
   stampIndexExtractorVersion,
+  stepBackgroundFtsRebuild,
   runBoundedVectorBackfill,
   selectPrimaryDocumentSourceType,
   stepDocumentVectorBackfill,

@@ -8,6 +8,17 @@
 
 const { canonicalPaperId, paperIdCandidates } = require('../../src/shared/paperIdentity.cjs');
 const {
+  extractSectionFromMetadataHeader,
+  extractXrefDefinitions,
+  extractXrefMentions,
+  normalizeXrefLabel,
+  parseSectionPathSegments,
+} = require('../../src/shared/cjkFtsTokenizer.cjs');
+const {
+  buildLayeredFtsMatchQueries,
+  chunkMatchesFormulaNumber,
+  chunkMatchesReferenceEntry,
+  compactMathSpaces,
   computeQueryTermCoverage,
   extractFormulaNumbers,
   extractReferenceNumbers,
@@ -22,7 +33,12 @@ const NEIGHBOR_RADIUS = 3;
 const NEIGHBOR_MAX_CHARS = 1600;
 const MAX_VECTOR_KNN_LIMIT = 256;
 const MIN_VECTOR_KNN_LIMIT = 48;
-const MAX_EXACT_LIKE_CANDIDATES = 200;
+const MAX_LEGACY_EXACT_LIKE_CANDIDATES = 200;
+const MAX_EXACT_RANGE_VECTOR_CANDIDATES = 4000;
+const STRONG_LEXICAL_TOP_SCORE_THRESHOLD = 0.85;
+const STRONG_LEXICAL_MARGIN_THRESHOLD = 0.15;
+const STRONG_LEXICAL_BM25_K = 1.0;
+const LAYERED_STRICT_MIN_HITS = 6;
 
 function cleanString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -285,9 +301,201 @@ function appendScopeFilter(conditions, params, {
   }
 }
 
+function normalizeNullableNonNegativeInt(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.trunc(num);
+}
+
+/**
+ * Normalize optional retrieval range filters (`pageStart`, `pageEnd`,
+ * `sectionIds`, `sectionPathPrefix`).
+ *
+ * @param {Record<string, any>} [options]
+ */
+function normalizeRangeFilter(options = {}) {
+  const pageStart = normalizeNullableNonNegativeInt(options?.pageStart);
+  const pageEnd = normalizeNullableNonNegativeInt(options?.pageEnd);
+  const rawSectionIds = Array.isArray(options?.sectionIds)
+    ? [...new Set(options.sectionIds.map(cleanString).filter(Boolean))]
+    : [];
+  const sectionIds = rawSectionIds.length > 0 ? rawSectionIds : null;
+  const sectionPathPrefix = cleanString(options?.sectionPathPrefix) || null;
+  const prefixSegments = sectionPathPrefix ? parseSectionPathSegments(sectionPathPrefix) : [];
+  const active = pageStart !== null || pageEnd !== null || sectionIds !== null || prefixSegments.length > 0;
+  const isEmptyRange = pageStart !== null && pageEnd !== null && pageStart > pageEnd;
+
+  return {
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
+    prefixSegments,
+    active,
+    isEmptyRange,
+  };
+}
+
+function normalizeSectionSegment(segment) {
+  return String(segment ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function segmentStartsWithPrefix(segmentNorm, prefixNorm) {
+  if (!prefixNorm) return true;
+  if (segmentNorm === prefixNorm) return true;
+  if (!segmentNorm.startsWith(prefixNorm)) return false;
+  const lastPrefixChar = prefixNorm[prefixNorm.length - 1];
+  const nextSegChar = segmentNorm[prefixNorm.length];
+  // Prevent "Chapter 1" / "3.1" from matching "Chapter 10" / "3.10".
+  if (/\d/.test(lastPrefixChar) && /\d/.test(nextSegChar)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Match a stored `section_path` (JSON array string, string array, or `>` / `/`
+ * delimited text) against a prefix of path segments (case-insensitive).
+ *
+ * @param {unknown} storedSectionPath
+ * @param {string | string[] | null | undefined} sectionPathPrefix
+ * @param {string} [fallbackText]
+ * @returns {boolean}
+ */
+function matchesSectionPathPrefix(storedSectionPath, sectionPathPrefix, fallbackText = '') {
+  const prefixSegments = Array.isArray(sectionPathPrefix)
+    ? sectionPathPrefix.map(cleanString).filter(Boolean)
+    : parseSectionPathSegments(sectionPathPrefix);
+  if (prefixSegments.length === 0) return true;
+
+  let rowSegments = parseSectionPathSegments(storedSectionPath);
+  if (rowSegments.length === 0 && fallbackText) {
+    const headerSection = extractSectionFromMetadataHeader(fallbackText);
+    if (headerSection) {
+      rowSegments = parseSectionPathSegments(headerSection);
+    }
+  }
+  if (rowSegments.length < prefixSegments.length) return false;
+
+  for (let i = 0; i < prefixSegments.length; i += 1) {
+    const rowNorm = normalizeSectionSegment(rowSegments[i]);
+    const prefixNorm = normalizeSectionSegment(prefixSegments[i]);
+    if (!segmentStartsWithPrefix(rowNorm, prefixNorm)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasNonAsciiLatin(value) {
+  // SQLite's built-in lower() only folds ASCII A-Z; avoid LIKE pre-filtering on accented Latin.
+  return /[\u00C0-\u024F\u1E00-\u1EFF]/.test(value);
+}
+
+/**
+ * Append SQL range filter clauses on `rag_chunks c`.
+ * Returns `false` when the filter is statically unsatisfiable (e.g. empty range
+ * or `sectionIds` requested on a legacy DB lacking `section_id`).
+ *
+ * @param {string[]} conditions
+ * @param {any[]} params
+ * @param {ReturnType<typeof normalizeRangeFilter>} rangeFilter
+ * @param {Set<string>} chunkColumns
+ * @returns {boolean}
+ */
+function appendRangeFilter(conditions, params, rangeFilter, chunkColumns) {
+  if (!rangeFilter || !rangeFilter.active) return true;
+  if (rangeFilter.isEmptyRange) {
+    conditions.push('1 = 0');
+    return false;
+  }
+  if (rangeFilter.pageStart !== null) {
+    conditions.push('c.page_index >= ?');
+    params.push(rangeFilter.pageStart);
+  }
+  if (rangeFilter.pageEnd !== null) {
+    conditions.push('c.page_index <= ?');
+    params.push(rangeFilter.pageEnd);
+  }
+  if (rangeFilter.sectionIds) {
+    if (!chunkColumns.has('section_id')) {
+      conditions.push('1 = 0');
+      return false;
+    }
+    conditions.push('c.section_id IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(rangeFilter.sectionIds));
+  }
+  if (rangeFilter.prefixSegments.length > 0 && chunkColumns.has('section_path')) {
+    const canSqlPrefilter = rangeFilter.prefixSegments.every((seg) => !hasNonAsciiLatin(seg));
+    if (canSqlPrefilter) {
+      const segClauses = [];
+      for (const seg of rangeFilter.prefixSegments) {
+        segClauses.push("lower(c.section_path) LIKE ? ESCAPE '\\'");
+        params.push(`%${escapeSqlLikePattern(seg.toLowerCase())}%`);
+      }
+      if (segClauses.length > 0) {
+        // Allow header-fallback rows when section_path is NULL so legacy chunks still match.
+        conditions.push(`((${segClauses.join(' AND ')}) OR c.section_path IS NULL OR c.section_path = '')`);
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Inspect `rag_chunks_fts` schema safely (works on read-only handles too).
+ *
+ * @param {any} db
+ */
+function inspectFtsTableSchema(db) {
+  try {
+    const row = db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts'")
+      .get();
+    const sql = typeof row?.sql === 'string' ? row.sql : '';
+    if (!sql) {
+      return { exists: false, isDualColumn: false, isBigramEdge: false, tokenizer: null };
+    }
+    const lower = sql.toLowerCase();
+    const tokenizer = lower.includes('trigram') ? 'trigram' : 'unicode61';
+    /** @type {string[]} */
+    let columns = [];
+    try {
+      columns = db
+        .prepare('PRAGMA table_info(rag_chunks_fts)')
+        .all()
+        .map((col) => String(col?.name ?? '').toLowerCase())
+        .filter(Boolean);
+    } catch {
+      columns = [];
+    }
+    const isDualColumn = columns.includes('body') && columns.includes('section_path');
+    const hasRemoveDiacritics =
+      lower.includes('remove_diacritics 2') || lower.includes('remove_diacritics=2');
+    const isBigramEdge = isDualColumn && tokenizer === 'unicode61' && hasRemoveDiacritics;
+    return { exists: true, isDualColumn, isBigramEdge, tokenizer };
+  } catch {
+    return { exists: false, isDualColumn: false, isBigramEdge: false, tokenizer: null };
+  }
+}
+
+function isFtsRebuildPending(db) {
+  try {
+    const row = db
+      .prepare("SELECT value FROM rag_store_meta WHERE key = 'fts_rebuild_pending'")
+      .get();
+    return row?.value === '1';
+  } catch {
+    return false;
+  }
+}
+
 /** @param {any} db @param {Record<string, any>} [options] */
 function searchFtsChunks(db, {
-  matchQuery,
+  matchQuery = null,
+  queryText = null,
+  matchQueries = null,
   documentKey = null,
   documentKeys = null,
   sourceType = null,
@@ -298,72 +506,299 @@ function searchFtsChunks(db, {
   dimension = null,
   modelKey = null,
   sourceSignature = null,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = null,
 } = {}) {
-  const query = cleanString(matchQuery);
-  if (!query) {
+  /** @type {string[]} */
+  let queriesToRun = [];
+  if (Array.isArray(matchQueries) && matchQueries.length > 0) {
+    queriesToRun = matchQueries.map(cleanString).filter(Boolean);
+  } else {
+    const cleanedQueryText = cleanString(queryText);
+    const cleanedMatchQuery = cleanString(matchQuery);
+    if (cleanedQueryText) {
+      const layered = buildLayeredFtsMatchQueries(cleanedQueryText);
+      if (cleanedMatchQuery && !layered.includes(cleanedMatchQuery)) {
+        queriesToRun = [cleanedMatchQuery];
+      } else if (layered.length > 0) {
+        queriesToRun = layered;
+      } else if (cleanedMatchQuery) {
+        queriesToRun = [cleanedMatchQuery];
+      }
+    } else if (cleanedMatchQuery) {
+      queriesToRun = [cleanedMatchQuery];
+    }
+  }
+
+  if (queriesToRun.length === 0) {
     return { rows: [], status: 'not-queried' };
   }
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
-  const conditions = ['rag_chunks_fts MATCH ?'];
+  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  if (rangeFilter.isEmptyRange) {
+    return { rows: [], status: 'searched' };
+  }
+
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const ftsSchema = inspectFtsTableSchema(db);
+  const bm25Expr = ftsSchema.isDualColumn
+    ? 'bm25(rag_chunks_fts, 1.0, 0.35)'
+    : 'bm25(rag_chunks_fts)';
+
+  const baseConditions = ['rag_chunks_fts MATCH ?'];
   /** @type {any[]} */
-  const params = [query];
-  const join = appendReadyFilter(db, conditions, params, readyMode, { dimension, modelKey, sourceSignature });
-  appendScopeFilter(conditions, params, {
+  const baseParams = [];
+  const join = appendReadyFilter(db, baseConditions, baseParams, readyMode, { dimension, modelKey, sourceSignature });
+  appendScopeFilter(baseConditions, baseParams, {
     documentKey,
     documentKeys,
     sourceType,
     excludedDocumentKeys,
     excludeNotes,
   });
-  params.push(safeLimit);
+  if (!appendRangeFilter(baseConditions, baseParams, rangeFilter, chunkColumns)) {
+    return { rows: [], status: 'searched' };
+  }
+
+  const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
+  const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
+  const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
+  const sqlLimit = rangeFilter.prefixSegments.length > 0
+    ? Math.max(safeLimit * 6, 120)
+    : safeLimit;
+
+  const sql = `
+    SELECT
+      c.document_key AS documentKey,
+      c.chunk_id AS chunkId,
+      c.source_type AS sourceType,
+      ${selectChunkIndex}
+      c.page_index AS pageIndex,
+      c.block_id AS blockId,
+      ${selectSectionId}
+      ${selectSectionPath}
+      c.text,
+      ${bm25Expr} AS rank
+    FROM rag_chunks_fts
+    JOIN rag_chunks c ON c.id = rag_chunks_fts.rowid
+    ${join}
+    WHERE ${baseConditions.join(' AND ')}
+    ORDER BY rank
+    LIMIT ?
+  `;
+
+  /** @param {string} ftsExpr */
+  const executeSingleFts = (ftsExpr) => {
+    const rawRows = db.prepare(sql).all(ftsExpr, ...baseParams, sqlLimit);
+    const mapped = rawRows.map((row) => ({
+      documentKey: row.documentKey,
+      chunkId: row.chunkId,
+      sourceType: row.sourceType,
+      ...(row.chunkIndex !== undefined ? { chunkIndex: row.chunkIndex } : {}),
+      pageIndex: row.pageIndex ?? null,
+      blockId: row.blockId ?? null,
+      ...(row.sectionId !== undefined ? { sectionId: row.sectionId } : {}),
+      ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
+      text: row.text,
+      score: Number(row.rank) || 0,
+    }));
+    if (rangeFilter.prefixSegments.length > 0) {
+      return mapped
+        .filter((row) => matchesSectionPathPrefix(row.sectionPath, rangeFilter.prefixSegments, row.text))
+        .slice(0, safeLimit);
+    }
+    return mapped.slice(0, safeLimit);
+  };
+
+  if (queriesToRun.length === 1) {
+    try {
+      return {
+        status: 'searched',
+        rows: executeSingleFts(queriesToRun[0]),
+      };
+    } catch (error) {
+      return { rows: [], status: 'failed', error };
+    }
+  }
+
+  // Layered AND -> OR: run strict AND first; if fewer than min(safeLimit, 6) hits,
+  // merge broad OR fallback preserving strict hits ranked ahead and deduplicated by chunk key.
+  const minStrictHits = Math.min(safeLimit, LAYERED_STRICT_MIN_HITS);
+  /** @type {Array<Record<string, any>>} */
+  let strictRows = [];
+  let strictSucceeded = false;
+  let lastError = null;
 
   try {
-    const chunkColumns = getTableColumns(db, 'rag_chunks');
-    const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
-    const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
-    const rows = db.prepare(`
-      SELECT
-        c.document_key AS documentKey,
-        c.chunk_id AS chunkId,
-        c.source_type AS sourceType,
-        ${selectChunkIndex}
-        c.page_index AS pageIndex,
-        c.block_id AS blockId,
-        ${selectSectionPath}
-        c.text,
-        bm25(rag_chunks_fts) AS rank
-      FROM rag_chunks_fts
-      JOIN rag_chunks c ON c.id = rag_chunks_fts.rowid
-      ${join}
-      WHERE ${conditions.join(' AND ')}
-      ORDER BY rank
-      LIMIT ?
-    `).all(...params);
+    strictRows = executeSingleFts(queriesToRun[0]);
+    strictSucceeded = true;
+  } catch (error) {
+    lastError = error;
+  }
 
+  if (strictSucceeded && strictRows.length >= minStrictHits) {
     return {
       status: 'searched',
-      rows: rows.map((row) => ({
-        documentKey: row.documentKey,
-        chunkId: row.chunkId,
-        sourceType: row.sourceType,
-        ...(row.chunkIndex !== undefined ? { chunkIndex: row.chunkIndex } : {}),
-        pageIndex: row.pageIndex ?? null,
-        blockId: row.blockId ?? null,
-        ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
-        text: row.text,
-        score: Number(row.rank) || 0,
-      })),
+      rows: strictRows.slice(0, safeLimit),
+      layeredFallbackUsed: false,
+      strictHitCount: strictRows.length,
+    };
+  }
+
+  try {
+    const broadRows = executeSingleFts(queriesToRun[1]);
+    return {
+      status: 'searched',
+      rows: mergeRankedRows(strictRows, broadRows, safeLimit),
+      layeredFallbackUsed: true,
+      strictHitCount: strictRows.length,
     };
   } catch (error) {
-    return { rows: [], status: 'failed', error };
+    if (strictSucceeded) {
+      return {
+        status: 'searched',
+        rows: strictRows.slice(0, safeLimit),
+        layeredFallbackUsed: false,
+        strictHitCount: strictRows.length,
+      };
+    }
+    return { rows: [], status: 'failed', error: error ?? lastError };
   }
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Extract explicit structural locators (formulas, tables, figures) mentioned in `queryText`.
+ *
+ * @param {string} queryText
+ */
+function extractExplicitLocatorSignals(queryText) {
+  const { question, combined } = stripRagQueryTemplateNoise(queryText);
+  const source = combined || question;
+  const formulaSet = new Set();
+  /** @type {string[]} */
+  const formulaNumbers = [];
+  for (const num of extractFormulaNumbers(source)) {
+    const norm = normalizeXrefLabel(num) || num;
+    if (norm && !formulaSet.has(norm)) {
+      formulaSet.add(norm);
+      formulaNumbers.push(norm);
+    }
+  }
+  const tableSet = new Set();
+  /** @type {string[]} */
+  const tableNumbers = [];
+  const figureSet = new Set();
+  /** @type {string[]} */
+  const figureNumbers = [];
+
+  for (const mention of extractXrefMentions(source)) {
+    const norm = normalizeXrefLabel(mention.label);
+    if (!norm) continue;
+    if (mention.kind === 'equation' && !formulaSet.has(norm)) {
+      formulaSet.add(norm);
+      formulaNumbers.push(norm);
+    } else if (mention.kind === 'table' && !tableSet.has(norm)) {
+      tableSet.add(norm);
+      tableNumbers.push(norm);
+    } else if (mention.kind === 'figure' && !figureSet.has(norm)) {
+      figureSet.add(norm);
+      figureNumbers.push(norm);
+    }
+  }
+
+  return { formulaNumbers, tableNumbers, figureNumbers };
+}
+
+function scoreChunkByStructuralSignals(chunkText, queryText, {
+  formulaNumbers,
+  referenceNumbers,
+  shortSymbols,
+  tableNumbers,
+  figureNumbers,
+}) {
+  const text = typeof chunkText === 'string' ? chunkText.trim() : '';
+  if (!text) return 0;
+
+  let score = 0;
+  const compacted = compactMathSpaces(text);
+  const citedFormulaNumbers = formulaNumbers.length > 0
+    ? new Set(extractFormulaNumbers(text, { includeStandaloneParens: false }).map((n) => normalizeXrefLabel(n) || n))
+    : null;
+
+  for (const num of formulaNumbers) {
+    if (chunkMatchesFormulaNumber(text, num)) {
+      score += 12;
+    } else if (
+      citedFormulaNumbers?.has(num) ||
+      new RegExp(`\\bEq(?:s|uation)?\\.?\\s*[（(]?${escapeRegExp(num)}[)）]?\\b`, 'i').test(text)
+    ) {
+      score += 4;
+    }
+  }
+
+  for (const refNum of referenceNumbers) {
+    if (chunkMatchesReferenceEntry(text, refNum)) {
+      score += 10;
+    } else if (new RegExp(`\\[${escapeRegExp(refNum)}\\]`).test(text)) {
+      score += 4;
+    }
+  }
+
+  for (const symbol of shortSymbols) {
+    const underscoreMatch = symbol.match(/^([A-Za-z])_?([A-Za-z0-9]{1,3})$/);
+    if (underscoreMatch) {
+      const base = escapeRegExp(underscoreMatch[1]);
+      const sub = escapeRegExp(underscoreMatch[2]);
+      const symbolRegex = new RegExp(`(?:^|[^A-Za-z0-9_])${base}\\s*_?\\s*${sub}(?=$|[^A-Za-z0-9_])`, 'i');
+      if (symbolRegex.test(compacted)) {
+        score += 5;
+        continue;
+      }
+    }
+    const plainRegex = new RegExp(`(?:^|[^A-Za-z0-9_])${escapeRegExp(symbol)}(?=$|[^A-Za-z0-9_])`, 'i');
+    if (plainRegex.test(compacted)) {
+      score += 3;
+    }
+  }
+
+  if (tableNumbers.length > 0 || figureNumbers.length > 0) {
+    const defs = extractXrefDefinitions(text);
+    const mentions = extractXrefMentions(text);
+    const defKeys = new Set(defs.map((d) => `${d.kind}:${d.label}`));
+    const mentionKeys = new Set(mentions.map((m) => `${m.kind}:${m.label}`));
+    for (const num of tableNumbers) {
+      if (defKeys.has(`table:${num}`)) {
+        score += 12;
+      } else if (mentionKeys.has(`table:${num}`)) {
+        score += 4;
+      }
+    }
+    for (const num of figureNumbers) {
+      if (defKeys.has(`figure:${num}`)) {
+        score += 12;
+      } else if (mentionKeys.has(`figure:${num}`)) {
+        score += 4;
+      }
+    }
+  }
+
+  return score;
 }
 
 function hasExactQuerySignals(queryText) {
   const { question, combined } = stripRagQueryTemplateNoise(queryText);
+  const { formulaNumbers, tableNumbers, figureNumbers } = extractExplicitLocatorSignals(queryText);
   return (
-    extractFormulaNumbers(combined).length > 0 ||
+    formulaNumbers.length > 0 ||
+    tableNumbers.length > 0 ||
+    figureNumbers.length > 0 ||
     extractReferenceNumbers(combined).length > 0 ||
     extractShortSymbolTokens(question || combined).length > 0 ||
     extractShortCoreTerms(question || combined).length > 0
@@ -375,11 +810,14 @@ function escapeSqlLikePattern(value) {
 }
 
 /**
- * 受控精确/短词兜底通道：
- * - 单篇或小范围（<= 20 篇）保留公式/文献编号/符号全扫；
- * - `< 3` 字符核心词（如双字中文“模型/误差/收敛”、双字英文缩写 RL/KL/3D）
- *   通过有界 SQL `LIKE` 预筛 + JS 边界精评覆盖单篇、选定与全库作用域，
- *   弥补 FTS5 `trigram` 无法召回 `< 3` 字符词条的盲区。
+ * Structural exact-signal retrieval channel:
+ * - On dual-column `app_bigram_edge` FTS5 databases, focuses strictly on
+ *   structural signals (explicit formula/table/figure numbers, citation refs,
+ *   short scientific symbols) over bounded scopes with ZERO unordered `LIKE ... LIMIT 120..200`
+ *   truncation (2-char CJK terms are recalled in O(log N) across the full book by FTS5).
+ * - Only falls back to legacy short-term `LIKE` when reading an unmigrated
+ *   single-column/trigram DB (or while FTS rebuild is pending).
+ *
  * @param {any} db
  * @param {Record<string, any>} [options]
  */
@@ -395,18 +833,31 @@ function searchExactSignalChunks(db, {
   dimension = null,
   modelKey = null,
   sourceSignature = null,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = null,
 } = {}) {
   if (!hasExactQuerySignals(queryText)) {
     return [];
   }
 
+  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  if (rangeFilter.isEmptyRange) {
+    return [];
+  }
+
   const { question, combined } = stripRagQueryTemplateNoise(queryText);
-  const formulaNumbers = extractFormulaNumbers(combined);
+  const { formulaNumbers, tableNumbers, figureNumbers } = extractExplicitLocatorSignals(queryText);
   const referenceNumbers = extractReferenceNumbers(combined);
   const shortSymbols = extractShortSymbolTokens(question || combined);
   const shortCoreTerms = extractShortCoreTerms(question || combined);
   const hasStructuralSignals =
-    formulaNumbers.length > 0 || referenceNumbers.length > 0 || shortSymbols.length > 0;
+    formulaNumbers.length > 0 ||
+    tableNumbers.length > 0 ||
+    figureNumbers.length > 0 ||
+    referenceNumbers.length > 0 ||
+    shortSymbols.length > 0;
 
   const scopedKey = cleanString(documentKey);
   const excludedForExact = toExcludedSet(excludedDocumentKeys);
@@ -418,16 +869,22 @@ function searchExactSignalChunks(db, {
     ? [scopedKey]
     : (suppliedKeys.length > 0 && suppliedKeys.length <= 30 ? suppliedKeys : []);
 
-  // 全库或超大选定范围下不做无界全表扫描：仅在存在 <3 字符核心词时走有界 SQL LIKE 预筛。
-  const useBoundedScan = boundedScopeKeys.length > 0 && hasStructuralSignals;
-  const useShortTermLike = !useBoundedScan && shortCoreTerms.length > 0;
+  const ftsSchema = inspectFtsTableSchema(db);
+  const hasBigramEdgeFts = ftsSchema.isBigramEdge && !isFtsRebuildPending(db);
 
-  if (!useBoundedScan && !useShortTermLike) {
+  const useBoundedScan = boundedScopeKeys.length > 0 && hasStructuralSignals;
+  // Eliminate unordered LIKE short-term truncation on app_bigram_edge FTS5 DBs;
+  // keep legacy fallback strictly for read-only/unmigrated legacy DBs or pending rebuilds.
+  const useLegacyShortTermLike = !useBoundedScan && !hasBigramEdgeFts && shortCoreTerms.length > 0;
+
+  if (!useBoundedScan && !useLegacyShortTermLike) {
     return [];
   }
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
   const conditions = [];
+  /** @type {any[]} */
   const params = [];
   const join = appendReadyFilter(db, conditions, params, readyMode, { dimension, modelKey, sourceSignature });
 
@@ -440,10 +897,9 @@ function searchExactSignalChunks(db, {
     } else if (excludeNotes) {
       conditions.push("c.source_type != 'note'");
     }
-    const excluded = toExcludedSet(excludedDocumentKeys);
-    if (excluded.size > 0) {
+    if (excludedForExact.size > 0) {
       conditions.push("(c.source_type = 'note' OR c.document_key NOT IN (SELECT value FROM json_each(?)))");
-      params.push(JSON.stringify([...excluded]));
+      params.push(JSON.stringify([...excludedForExact]));
     }
   } else {
     appendScopeFilter(conditions, params, {
@@ -464,12 +920,18 @@ function searchExactSignalChunks(db, {
     conditions.push(`(${likeClauses.join(' OR ')})`);
   }
 
+  if (!appendRangeFilter(conditions, params, rangeFilter, chunkColumns)) {
+    return [];
+  }
+
   try {
-    const chunkColumns = getTableColumns(db, 'rag_chunks');
     const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
+    const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
     const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
-    const candidateCap = useShortTermLike
-      ? Math.min(MAX_EXACT_LIKE_CANDIDATES, Math.max(safeLimit * 10, 40))
+    // Never truncate bounded scopes (e.g. a 500-page book) with an unordered LIMIT;
+    // only bound unbounded whole-library legacy LIKE queries.
+    const candidateCap = useLegacyShortTermLike && boundedScopeKeys.length === 0
+      ? Math.min(MAX_LEGACY_EXACT_LIKE_CANDIDATES, Math.max(safeLimit * 10, 40))
       : null;
     if (candidateCap !== null) {
       params.push(candidateCap);
@@ -482,6 +944,7 @@ function searchExactSignalChunks(db, {
         ${selectChunkIndex}
         c.page_index AS pageIndex,
         c.block_id AS blockId,
+        ${selectSectionId}
         ${selectSectionPath}
         c.text
       FROM rag_chunks c
@@ -490,7 +953,11 @@ function searchExactSignalChunks(db, {
       ${candidateCap !== null ? 'LIMIT ?' : ''}
     `).all(...params);
 
-    return rows
+    const filteredRows = rangeFilter.prefixSegments.length > 0
+      ? rows.filter((row) => matchesSectionPathPrefix(row.sectionPath, rangeFilter.prefixSegments, row.text))
+      : rows;
+
+    return filteredRows
       .map((row) => ({
         documentKey: row.documentKey,
         chunkId: row.chunkId,
@@ -498,9 +965,27 @@ function searchExactSignalChunks(db, {
         ...(row.chunkIndex !== undefined ? { chunkIndex: row.chunkIndex } : {}),
         pageIndex: row.pageIndex ?? null,
         blockId: row.blockId ?? null,
+        ...(row.sectionId !== undefined ? { sectionId: row.sectionId } : {}),
         ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
         text: row.text,
-        exactScore: scoreChunkByExactQuerySignals(row.text, queryText),
+        exactScore: useBoundedScan && hasBigramEdgeFts
+          ? scoreChunkByStructuralSignals(row.text, queryText, {
+            formulaNumbers,
+            referenceNumbers,
+            shortSymbols,
+            tableNumbers,
+            figureNumbers,
+          })
+          : Math.max(
+            scoreChunkByExactQuerySignals(row.text, queryText),
+            scoreChunkByStructuralSignals(row.text, queryText, {
+              formulaNumbers,
+              referenceNumbers,
+              shortSymbols,
+              tableNumbers,
+              figureNumbers,
+            }),
+          ),
       }))
       .filter((row) => row.exactScore > 0)
       .sort((left, right) => right.exactScore - left.exactScore)
@@ -514,6 +999,103 @@ function searchExactSignalChunks(db, {
     console.warn('[paperquay] Exact/short-term retrieval failed:', error?.message || error);
     return [];
   }
+}
+
+/**
+ * Determine whether lexical signals are strong enough to short-circuit extra
+ * query-rewrite LLM round-trips:
+ * - `'exact-signal'`: exact channel hit an explicit formula, table, or figure number
+ *   mentioned in `queryText`.
+ * - `'bm25-lead'`: monotonic normalized top BM25 score >= 0.85 AND lead margin over
+ *   the 2nd distinct chunk >= 0.15 (a single weak hit never false-triggers).
+ *
+ * @param {{ ftsRows?: Array<Record<string, any>>; exactRows?: Array<Record<string, any>>; queryText?: string }} [params]
+ * @returns {{ strong: boolean; reason: 'exact-signal' | 'bm25-lead' | null; topScore: number; margin: number }}
+ */
+function detectStrongLexicalSignal({ ftsRows = [], exactRows = [], queryText = '' } = {}) {
+  const safeExactRows = Array.isArray(exactRows) ? exactRows : [];
+  const safeFtsRows = Array.isArray(ftsRows) ? ftsRows : [];
+  const { formulaNumbers, tableNumbers, figureNumbers } = extractExplicitLocatorSignals(queryText);
+
+  if (
+    safeExactRows.length > 0 &&
+    (formulaNumbers.length > 0 || tableNumbers.length > 0 || figureNumbers.length > 0)
+  ) {
+    const formulaSet = new Set(formulaNumbers);
+    const tableSet = new Set(tableNumbers);
+    const figureSet = new Set(figureNumbers);
+
+    const hasExplicitHit = safeExactRows.some((row) => {
+      const text = typeof row?.text === 'string' ? row.text : '';
+      if (!text) return false;
+      for (const num of formulaSet) {
+        if (chunkMatchesFormulaNumber(text, num)) return true;
+      }
+      const defs = extractXrefDefinitions(text);
+      const mentions = extractXrefMentions(text);
+      for (const item of [...defs, ...mentions]) {
+        if (item.kind === 'equation' && formulaSet.has(item.label)) return true;
+        if (item.kind === 'table' && tableSet.has(item.label)) return true;
+        if (item.kind === 'figure' && figureSet.has(item.label)) return true;
+      }
+      return false;
+    });
+
+    if (hasExplicitHit) {
+      return {
+        strong: true,
+        reason: 'exact-signal',
+        topScore: 1,
+        margin: 1,
+      };
+    }
+  }
+
+  if (safeFtsRows.length === 0) {
+    return { strong: false, reason: null, topScore: 0, margin: 0 };
+  }
+
+  // Deduplicate by distinct chunk key and take highest BM25 magnitude per chunk.
+  /** @type {Map<string, number>} */
+  const magByChunk = new Map();
+  for (let index = 0; index < safeFtsRows.length; index += 1) {
+    const row = safeFtsRows[index];
+    if (!row || typeof row !== 'object') continue;
+    const rawScore = Number.isFinite(Number(row.ftsRank))
+      ? Number(row.ftsRank)
+      : Number(row.score);
+    const magnitude = Number.isFinite(rawScore) && rawScore < 0 ? -rawScore : 0;
+    const key = cleanString(row.documentKey || row.paperId) || cleanString(row.chunkId)
+      ? ragResultKey(row)
+      : `idx:${index}`;
+    const prev = magByChunk.get(key);
+    if (prev === undefined || magnitude > prev) {
+      magByChunk.set(key, magnitude);
+    }
+  }
+
+  const magnitudes = [...magByChunk.values()].sort((a, b) => b - a);
+  const topMag = magnitudes[0] ?? 0;
+  if (!(topMag > 0)) {
+    return { strong: false, reason: null, topScore: 0, margin: 0 };
+  }
+
+  const secondMag = magnitudes.length >= 2 ? magnitudes[1] : 0;
+  // Monotonic saturation into [0, 1) with absolute floor (m / (m + K) >= 0.85 requires |bm25| >= 5.67)
+  // combined with top-relative runner-up scaling so clear leads remain scale-invariant at high BM25.
+  const topScore = topMag / (topMag + STRONG_LEXICAL_BM25_K);
+  const secondScore = (secondMag / topMag) * topScore;
+  const margin = Math.max(0, topScore - secondScore);
+  const strong =
+    topScore >= STRONG_LEXICAL_TOP_SCORE_THRESHOLD &&
+    margin >= STRONG_LEXICAL_MARGIN_THRESHOLD;
+
+  return {
+    strong,
+    reason: strong ? 'bm25-lead' : null,
+    topScore: Number(topScore.toFixed(6)),
+    margin: Number(margin.toFixed(6)),
+  };
 }
 
 /** Merge exact-signal rows in front of FTS rows, de-duplicated by result key. */
@@ -532,8 +1114,257 @@ function mergeRankedRows(primaryRows, secondaryRows, limit) {
   return [...merged.values()].slice(0, Math.max(1, Math.round(Number(limit)) || merged.size));
 }
 
+function decodeStoredVector(raw, dimension, quantization) {
+  if (!raw) return null;
+  if (raw instanceof Float32Array) {
+    return raw.length === dimension ? raw : null;
+  }
+  if (raw instanceof Int8Array) {
+    return raw.length === dimension ? raw : null;
+  }
+  if (raw instanceof Uint8Array) {
+    if (quantization === 'int8' || raw.byteLength === dimension) {
+      if (raw.byteLength !== dimension) return null;
+      return new Int8Array(raw.buffer, raw.byteOffset, dimension);
+    }
+    if (raw.byteLength === dimension * 4) {
+      return raw.byteOffset % 4 === 0
+        ? new Float32Array(raw.buffer, raw.byteOffset, dimension)
+        : new Float32Array(raw.slice().buffer, 0, dimension);
+    }
+  }
+  return null;
+}
+
+function computeExactVectorDistance(queryVec, candidateVec, distanceMetric) {
+  const len = Math.min(queryVec.length, candidateVec.length);
+  if (len === 0) return Number.POSITIVE_INFINITY;
+  if (distanceMetric === 'l2') {
+    let sumSq = 0;
+    for (let i = 0; i < len; i += 1) {
+      const diff = Number(queryVec[i]) - Number(candidateVec[i]);
+      sumSq += diff * diff;
+    }
+    return Math.sqrt(sumSq);
+  }
+  let dot = 0;
+  let normQ = 0;
+  let normC = 0;
+  for (let i = 0; i < len; i += 1) {
+    const q = Number(queryVec[i]);
+    const c = Number(candidateVec[i]);
+    dot += q * c;
+    normQ += q * q;
+    normC += c * c;
+  }
+  if (!(normQ > 0) || !(normC > 0)) return 1;
+  const cosine = Math.max(-1, Math.min(1, dot / Math.sqrt(normQ * normC)));
+  return 1 - cosine;
+}
+
 /**
- * Single KNN query over the sqlite-vec table.
+ * Exact range-filtered vector search: loads in-range chunk rowids directly from
+ * `rag_chunks` and scores their stored vectors from `rag_vec_<dim>` by exact
+ * cosine/L2 distance so global top-K never dilutes a late-chapter window to 0 hits.
+ */
+function searchRangeFilteredVectorChunks(db, {
+  queryFloat32,
+  dim,
+  safeLimit,
+  scopedKey,
+  targetKeys,
+  sourceType,
+  excluded,
+  requireReady,
+  eligibleDocumentKeys,
+  eligibleSourceTypes,
+  eligiblePairs,
+  distanceMetric,
+  quantization,
+  rangeFilter,
+}) {
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const conditions = [];
+  /** @type {any[]} */
+  const params = [];
+
+  if (requireReady) {
+    if (eligibleDocumentKeys.length === 0) return [];
+    conditions.push('c.document_key IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(eligibleDocumentKeys));
+    if (eligibleSourceTypes.length > 0) {
+      conditions.push('c.source_type IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(eligibleSourceTypes));
+    }
+  } else {
+    appendScopeFilter(conditions, params, {
+      documentKey: scopedKey,
+      documentKeys: targetKeys,
+      sourceType,
+      excludedDocumentKeys: excluded,
+      excludeNotes: !scopedKey && !sourceType,
+    });
+  }
+
+  if (!appendRangeFilter(conditions, params, rangeFilter, chunkColumns)) {
+    return [];
+  }
+
+  const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
+  const selectTextForFallback = rangeFilter.prefixSegments.length > 0 ? ', c.text AS text' : '';
+  const candidateMetaRows = db.prepare(`
+    SELECT
+      c.id AS rowId,
+      c.document_key AS documentKey,
+      c.source_type AS sourceType
+      ${selectSectionPath ? `, ${selectSectionPath.slice(0, -1)}` : ''}
+      ${selectTextForFallback}
+    FROM rag_chunks c
+    WHERE ${conditions.join(' AND ')}
+    LIMIT ?
+  `).all(...params, MAX_EXACT_RANGE_VECTOR_CANDIDATES + 1);
+
+  /** @type {Array<{ rowId: number; documentKey: string; sourceType: string }>} */
+  const inRangeMeta = [];
+  for (const row of candidateMetaRows) {
+    const docKey = cleanString(row.documentKey);
+    const srcType = cleanString(row.sourceType);
+    if (srcType !== 'note' && isKeyExcluded(docKey, excluded)) continue;
+    if (eligiblePairs && !eligiblePairs.has(`${docKey}\0${srcType}`)) continue;
+    if (
+      rangeFilter.prefixSegments.length > 0 &&
+      !matchesSectionPathPrefix(row.sectionPath, rangeFilter.prefixSegments, row.text || '')
+    ) {
+      continue;
+    }
+    inRangeMeta.push({
+      rowId: Number(row.rowId),
+      documentKey: docKey,
+      sourceType: srcType,
+    });
+    if (inRangeMeta.length >= MAX_EXACT_RANGE_VECTOR_CANDIDATES) break;
+  }
+
+  if (inRangeMeta.length === 0) {
+    return [];
+  }
+
+  const queryForMetric = quantization === 'int8'
+    ? quantizeFloat32ToInt8(queryFloat32)
+    : queryFloat32;
+  const selectEmbedding = db.prepare(`SELECT embedding FROM rag_vec_${dim} WHERE rowid = ?`);
+
+  /** @type {Array<{ rowId: number; documentKey: string; sourceType: string; distance: number }>} */
+  const scoredRows = [];
+  for (const meta of inRangeMeta) {
+    const vecRow = selectEmbedding.get(BigInt(meta.rowId));
+    if (!vecRow || !vecRow.embedding) continue;
+    const decoded = decodeStoredVector(vecRow.embedding, dim, quantization);
+    if (!decoded) continue;
+    const distance = computeExactVectorDistance(queryForMetric, decoded, distanceMetric);
+    if (!Number.isFinite(distance)) continue;
+    scoredRows.push({
+      rowId: meta.rowId,
+      documentKey: meta.documentKey,
+      sourceType: meta.sourceType,
+      distance,
+    });
+  }
+
+  if (scoredRows.length === 0) {
+    return [];
+  }
+
+  scoredRows.sort((left, right) => left.distance - right.distance || left.rowId - right.rowId);
+
+  const canonicalDocId = (key) => canonicalPaperId(key) || key;
+  const distinctDocCount = scopedKey
+    ? 1
+    : new Set(scoredRows.map((row) => canonicalDocId(row.documentKey)).filter(Boolean)).size;
+  const isMultiDocScope = !scopedKey && distinctDocCount > 1;
+  const maxPerPaperInVecPool = isMultiDocScope
+    ? Math.max(
+      1,
+      Math.min(
+        Math.max(4, Math.ceil(safeLimit / Math.min(distinctDocCount, 6))),
+        Math.ceil(safeLimit / 2),
+      ),
+    )
+    : Infinity;
+
+  /** @type {Array<{ rowId: number; documentKey: string; sourceType: string; distance: number }>} */
+  const picked = [];
+  /** @type {Array<{ rowId: number; documentKey: string; sourceType: string; distance: number }>} */
+  const overflow = [];
+  const perDocCounts = isMultiDocScope ? new Map() : null;
+
+  for (const entry of scoredRows) {
+    if (perDocCounts) {
+      const canonicalKey = canonicalDocId(entry.documentKey);
+      const count = perDocCounts.get(canonicalKey) ?? 0;
+      if (count >= maxPerPaperInVecPool) {
+        if (overflow.length < safeLimit) overflow.push(entry);
+        continue;
+      }
+      perDocCounts.set(canonicalKey, count + 1);
+    }
+    picked.push(entry);
+    if (picked.length >= safeLimit) break;
+  }
+
+  if (picked.length < safeLimit && overflow.length > 0) {
+    for (const entry of overflow) {
+      picked.push(entry);
+      if (picked.length >= safeLimit) break;
+    }
+  }
+
+  const rowIds = picked.map((entry) => entry.rowId);
+  const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
+  const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
+  const chunkRows = db.prepare(`
+    SELECT
+      c.id AS rowId,
+      c.document_key AS documentKey,
+      c.chunk_id AS chunkId,
+      c.source_type AS sourceType,
+      ${selectChunkIndex}
+      c.page_index AS pageIndex,
+      c.block_id AS blockId,
+      ${selectSectionId}
+      ${selectSectionPath}
+      c.text
+    FROM rag_chunks c
+    WHERE c.id IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(rowIds));
+
+  const chunkByRowId = new Map(chunkRows.map((row) => [Number(row.rowId), row]));
+  const hydrated = [];
+  for (const vecRow of picked) {
+    const chunk = chunkByRowId.get(vecRow.rowId);
+    if (!chunk) continue;
+    hydrated.push({
+      documentKey: chunk.documentKey,
+      chunkId: chunk.chunkId,
+      sourceType: chunk.sourceType,
+      ...(chunk.chunkIndex !== undefined ? { chunkIndex: chunk.chunkIndex } : {}),
+      pageIndex: chunk.pageIndex ?? null,
+      blockId: chunk.blockId ?? null,
+      ...(chunk.sectionId !== undefined ? { sectionId: chunk.sectionId } : {}),
+      ...(chunk.sectionPath !== undefined ? { sectionPath: chunk.sectionPath } : {}),
+      text: chunk.text,
+      score: vecRow.distance,
+      vectorDistance: vecRow.distance,
+      distanceMetric,
+    });
+  }
+
+  return hydrated.sort((left, right) => left.score - right.score);
+}
+
+/**
+ * Single KNN query over the sqlite-vec table (or exact in-range scoring when
+ * page/section range filters are active so late-chapter windows never dilute to 0).
  * - 预过滤阶段直接从 `eligibleDocumentKeys` 剔除 `excludedDocumentKeys`，
  *   并记录精确 `(document_key, source_type)` 合法对避免跨源串模；
  * - 使用受控过采样上限（不再 `knnLimit = 4096`），先在向量层按距离裁剪，
@@ -552,10 +1383,17 @@ function searchVectorChunks(db, {
   sourceSignature = null,
   excludedDocumentKeys = new Set(),
   requireReady = true,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = null,
 } = {}) {
   const dim = Number(dimension);
   if (!Number.isSafeInteger(dim) || dim <= 0) return [];
   if (!hasVectorTable(db, dim)) return [];
+
+  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  if (rangeFilter.isEmptyRange) return [];
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
   const scopedKey = cleanString(documentKey);
@@ -640,6 +1478,29 @@ function searchVectorChunks(db, {
   }
 
   const queryFloat32 = toFloat32Array(queryVector);
+  if (rangeFilter.active) {
+    try {
+      return searchRangeFilteredVectorChunks(db, {
+        queryFloat32,
+        dim,
+        safeLimit,
+        scopedKey,
+        targetKeys,
+        sourceType,
+        excluded,
+        requireReady,
+        eligibleDocumentKeys,
+        eligibleSourceTypes,
+        eligiblePairs,
+        distanceMetric,
+        quantization,
+        rangeFilter,
+      });
+    } catch (error) {
+      console.warn('[paperquay] Range-filtered vector retrieval failed:', error?.message || error);
+      return [];
+    }
+  }
   const vecConditions = [
     quantization === 'int8' ? 'v.embedding MATCH vec_int8(?)' : 'v.embedding MATCH ?',
     'k = ?',
@@ -840,11 +1701,19 @@ function searchLikeChunks(db, {
   dimension = null,
   modelKey = null,
   sourceSignature = null,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = null,
 } = {}) {
   const text = cleanString(query);
   if (!text) return [];
 
+  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  if (rangeFilter.isEmptyRange) return [];
+
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
   const conditions = ['lower(c.text) LIKE ?'];
   /** @type {any[]} */
   const params = [`%${text.toLowerCase()}%`];
@@ -856,9 +1725,15 @@ function searchLikeChunks(db, {
     excludedDocumentKeys,
     excludeNotes,
   });
-  params.push(safeLimit);
+  if (!appendRangeFilter(conditions, params, rangeFilter, chunkColumns)) {
+    return [];
+  }
+  const sqlLimit = rangeFilter.prefixSegments.length > 0 ? Math.max(safeLimit * 6, 120) : safeLimit;
+  params.push(sqlLimit);
 
   try {
+    const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
+    const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
     const rows = db.prepare(`
       SELECT
         c.document_key AS documentKey,
@@ -866,6 +1741,8 @@ function searchLikeChunks(db, {
         c.source_type AS sourceType,
         c.page_index AS pageIndex,
         c.block_id AS blockId,
+        ${selectSectionId}
+        ${selectSectionPath}
         c.text
       FROM rag_chunks c
       ${join}
@@ -874,12 +1751,18 @@ function searchLikeChunks(db, {
       LIMIT ?
     `).all(...params);
 
-    return rows.map((row) => ({
+    const filtered = rangeFilter.prefixSegments.length > 0
+      ? rows.filter((row) => matchesSectionPathPrefix(row.sectionPath, rangeFilter.prefixSegments, row.text))
+      : rows;
+
+    return filtered.slice(0, safeLimit).map((row) => ({
       documentKey: row.documentKey,
       chunkId: row.chunkId,
       sourceType: row.sourceType,
       pageIndex: row.pageIndex ?? null,
       blockId: row.blockId ?? null,
+      ...(row.sectionId !== undefined ? { sectionId: row.sectionId } : {}),
+      ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
       text: row.text,
       score: 1,
     }));
@@ -1113,8 +1996,13 @@ function assembleNeighborSnippets(db, rows, { radius = NEIGHBOR_RADIUS, maxChars
 
 module.exports = {
   DEFAULT_RRF_K,
+  LAYERED_STRICT_MIN_HITS,
+  MAX_EXACT_RANGE_VECTOR_CANDIDATES,
   MAX_VECTOR_KNN_LIMIT,
   MIN_VECTOR_KNN_LIMIT,
+  STRONG_LEXICAL_BM25_K,
+  STRONG_LEXICAL_MARGIN_THRESHOLD,
+  STRONG_LEXICAL_TOP_SCORE_THRESHOLD,
   ragResultKey,
   rrfFuse,
   canonicalRow,
@@ -1122,8 +2010,13 @@ module.exports = {
   getVectorTableDistanceMetric,
   getVectorTableQuantization,
   hasVectorTable,
+  inspectFtsTableSchema,
+  isFtsRebuildPending,
+  matchesSectionPathPrefix,
+  normalizeRangeFilter,
   quantizeFloat32ToInt8,
   toFloat32Array,
+  detectStrongLexicalSignal,
   hasExactQuerySignals,
   appendScopeFilter,
   searchFtsChunks,

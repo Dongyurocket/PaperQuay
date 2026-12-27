@@ -4,6 +4,28 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.10.0] - 2026-12-27
+
+本版本落地长文档 RAG 优化方案 Phase 2（CJK 双列 FTS5 升级、结构化范围检索、分层重排器、交叉引用 1-hop 补全与重排后有界 Auto-Merge），在零额外 Embedding API 费用与不阻塞冷启动的前提下，显著提升中英混排长文档的 2 字术语召回、指定页/章节精准检索与公式/图表推导完整性。
+
+### 双列 `app_bigram_edge` FTS5 升级与确定性交叉引用图
+
+- **纯 JS CJK 分词器与双列加权倒排索引**：新增零 `require()` 的 `src/shared/cjkFtsTokenizer.cjs`（+ `.cjs.d.ts`）实现 `app_bigram_edge`（连续 CJK 输出相邻二元组 + 首尾单字，英文/数字/公式符号原样交 `unicode61 remove_diacritics 2`）；`rag_chunks_fts` 迁至双列 `fts5(body, section_path)`，写入时剥离 `[Paper | Section]` 头部并按正文 `1.0` / 章节路径 `0.35` 执行双列 `bm25(rag_chunks_fts, 1.0, 0.35)` 加权；`src/shared/ragQueryUtils.cjs` 新增分层 `AND → OR` 匹配（>4 核心词先严后宽），彻底淘汰无序 `LIKE ... LIMIT 120` 截断长书后半部的缺陷。
+- **后台无损分批 FTS 迁移**：`electron/backend/rag/schema.cjs` 通过 `fts_norm_version`（`v3-dual-bigram-edge-1`）在 WAL Writer 线程按 500 块/批让出事件循环异步重建 FTS 索引，零 Embedding API 费用、不阻塞应用冷启动且零触碰 `float32` 向量表。
+- **确定性 1-hop 交叉引用表与治理**：新增 `rag_chunk_xrefs` 表及 Phase 1 确定性正则抽取（支持 `Eq./式/Table/表/Fig./图/Sec./节` 及 `(3.2.1)` / `(12.104)` / `(A.12)` / `式(B-4)` 等编号），并在 `removeDocumentIndex` / `pruneOrphanRagIndexes` 中原子级联清理、纳入 `storageGovernanceCommands.cjs` 存储统计。
+
+### 分层重排器（Reranker）、范围检索与重排后上下文增强
+
+- **原生 `/rerank` HTTP + 零依赖 LLM Listwise 降级**：新增纯 Node 可用的 `electron/backend/rag/rerank.cjs`，支持 SiliconFlow（`Qwen3-Reranker`）、DashScope（原生及兼容格式 `qwen3-rerank`）、Cohere v2、Jina 与自定义兼容端点；未配置重排 API 时可选启用 LLM Listwise 列表重排（仅传 `[id] 章节路径 + 前 220 字预览`，严格防 ID 幻觉校验），超时/HTTP 异常/解析失败一律无缝回退 RRF 排序。
+- **加密设置契约与双语设置页**：`src/shared/appSettingsContract.cjs` 与 `ReaderSettings`/`ReaderSecrets` 扩展 `rerankEnabled`、`rerankProvider`、`rerankBaseUrl`、`rerankModel`、`rerankLlmFallbackEnabled`、`rerankTopN` 及独立密文密钥 `rerankApiKey`（强制经 `enc:v2:` AES-256-GCM 持久化，绝不明文落库）；注册 `rag_test_rerank_endpoint` 与 `rag_rerank_chunks` 两个严格校验 IPC 命令；设置页新增「检索重排（Reranker）」分组（全量 `--pq-*` 令牌与 `l()` 双语，30 视图 `axe-core` 0 违规）。
+- **范围检索、强 BM25 短路与重排后增强**：`electron/shared/ragSearch.cjs` 与 `electron/backend/rag/retrieval.cjs` 全链路支持 `pageStart` / `pageEnd` / `sectionIds` / `sectionPathPrefix` 范围过滤（向量路范围精准计算，消除长书后半部全局 top-K 稀释空窗）；单篇 RRF 融合池扩至 Top-35..40 → 分层精排 → **重排后执行** 1-hop `rag_chunk_xrefs` 公式/表/图补全（每问 ≤4 条 / 1,200 tok）与同子节有界 Auto-Merge（≥2 块且占比 >50% 或 ≤1,200 tok），全路径严守 ADR-0003 `excludedDocumentKeys`。
+- **前端检索连线与强信号短路**：`src/services/rag.ts` 暴露 `boundary: 'section' | 'document'` 与范围/重排参数；`localRag.ts`、`readerRag.ts` 与 `useQaStreaming.ts` 透传重排与 1-hop/Auto-Merge 元数据，并在明确公式/图表/章节结构信号或强 BM25 领先（首分 ≥0.85 且领先 ≥0.15）时短路跳过多余的 `rewriteQaQueryIfNeeded` 调用。
+
+### 验证
+
+- 新增 5 套端到端与负向回归测试：`tests/r3FtsXrefDb.test.ts`、`tests/r3RerankBackend.test.ts`、`tests/r3RerankSettingsUi.test.ts`、`tests/r3SearchPipeline.test.ts`、`tests/r3FeRetrievalWire.test.ts`。
+- 独立只读 `r3-verifier` 复核全量 diff、ADR-0001..0006 与 12 项负向实证探针（500 页末章 2 字中文召回、三级/附录公式号、跨页表、页码/章节范围向量不空窗、真实 HTTP 超时/500/LLM 幻觉 ID 回退 RRF、1,250 块旧库无损 FTS 迁移零向量变动）通过；全量 `npm run lint`（0 warning）、`npm run typecheck`（7 套 tsconfig 0 诊断）、`npm run build`、`npm test`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm run version:check`、UI 对比度/令牌/窄屏、`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`（30 视图 0 违规）与 `git diff --check` 全部通过。
+
 ## [0.9.0] - 2026-12-27
 
 本版本落地长文档 RAG 优化方案 Phase 1（索引提速、大文件解限与两阶段渐进就绪），让 300–500 页教材与学位论文在导入后秒级进入关键词可检索状态，后台按当前阅读章节优先并发补齐全精度 `float32` 向量，彻底突破 64 MiB PDF 提取上限，并补齐 MinerU 长文档分片断点续传与全端实时进度/取消闭环。

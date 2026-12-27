@@ -25,6 +25,7 @@ export function tokenizeMixedLanguageText(
   options?: { includeCjkBigrams?: boolean; keepStopwords?: boolean },
 ): string[];
 export function buildFtsMatchQuery(value: string): string;
+export function buildLayeredFtsMatchQueries(value: string): string[];
 export function compactMathSpaces(text: string): string;
 export function chunkMatchesFormulaNumber(text: string, rawNum: string): boolean;
 export function chunkMatchesReferenceEntry(text: string, rawNum: string): boolean;

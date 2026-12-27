@@ -69,10 +69,12 @@ export interface ReaderPreferencesWindowProps {
     mineruApiToken: string;
     summaryApiKey: string;
     embeddingApiKey: string;
+    rerankApiKey?: string;
     qaModelPresets: QaModelPreset[];
     onMineruApiTokenChange: (value: string) => void;
     onSummaryApiKeyChange: (value: string) => void;
     onEmbeddingApiKeyChange: (value: string) => void;
+    onRerankApiKeyChange?: (value: string) => void;
     onListLlmModels: (preset: QaModelPreset) => Promise<OpenAICompatibleModelListResult>;
     onTestLlmConnection: (preset?: QaModelPreset) => Promise<OpenAICompatibleTestResult>;
     onQaModelPresetAdd: () => void;
