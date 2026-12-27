@@ -27,8 +27,14 @@ const {
   searchVectorChunks,
 } = require('../../shared/ragSearch.cjs');
 const {
+  RAG_DOCUMENTS_TABLE_NAME,
+  RAG_NODES_FTS_TABLE_NAME,
+  RAG_NODES_TABLE_NAME,
   getVectorTableSchemaInfo,
   hasChunkXrefsTable,
+  hasRagDocumentsTable,
+  hasRagNodesFtsTable,
+  hasRagNodesTable,
   hasVectorTable,
   quantizeFloat32ToInt8,
 } = require('./schema.cjs');
@@ -45,6 +51,8 @@ const {
   normalizeRequiredString,
   normalizeSourceType,
   parseStoredSectionPath,
+  rowToDocumentStructureMeta,
+  selectPrimaryDocumentSourceType,
   toFloat32Array,
   validateEmbedding,
 } = require('./indexing.cjs');
@@ -1120,6 +1128,8 @@ function extractRangeOptions(request) {
     pageEnd: request?.pageEnd ?? null,
     sectionIds: Array.isArray(request?.sectionIds) ? request.sectionIds : null,
     sectionPathPrefix: request?.sectionPathPrefix ?? null,
+    nodeId: request?.nodeId ?? null,
+    nodeIds: Array.isArray(request?.nodeIds) ? request.nodeIds : null,
   };
 }
 
@@ -1157,6 +1167,8 @@ function retrieveVectorChunks(db, {
   pageEnd = null,
   sectionIds = null,
   sectionPathPrefix = null,
+  nodeId = null,
+  nodeIds = null,
 }) {
   if (!hasVectorTable(db, dimension)) {
     return [];
@@ -1178,6 +1190,8 @@ function retrieveVectorChunks(db, {
     pageEnd,
     sectionIds,
     sectionPathPrefix,
+    nodeId,
+    nodeIds,
   });
 }
 
@@ -1195,6 +1209,8 @@ function searchFts(db, {
   pageEnd = null,
   sectionIds = null,
   sectionPathPrefix = null,
+  nodeId = null,
+  nodeIds = null,
 }, ftsAvailable) {
   const exactRows = searchExactSignalChunks(db, {
     queryText,
@@ -1211,6 +1227,8 @@ function searchFts(db, {
     pageEnd,
     sectionIds,
     sectionPathPrefix,
+    nodeId,
+    nodeIds,
   });
 
   if (!ftsAvailable) {
@@ -1245,6 +1263,8 @@ function searchFts(db, {
     pageEnd,
     sectionIds,
     sectionPathPrefix,
+    nodeId,
+    nodeIds,
   });
 
   if (result.status === 'failed') {
@@ -2744,6 +2764,561 @@ function retrieveNoteVectors(db, request) {
   return require('../noteVectors.cjs').retrieveNoteVectors(db, request);
 }
 
+function buildSummaryPreview(summaryText, maxChars = 240) {
+  if (typeof summaryText !== 'string') return null;
+  const compact = summaryText.replace(/\s+/g, ' ').trim();
+  if (!compact) return null;
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function mapOutlineNodeRow(row) {
+  const summaryText = row.summary_text ?? null;
+  const hasSummary = Boolean(typeof summaryText === 'string' && summaryText.trim().length > 0);
+  const pageStart = row.page_start === null || row.page_start === undefined ? null : Number(row.page_start);
+  const pageEnd = row.page_end === null || row.page_end === undefined ? null : Number(row.page_end);
+  return {
+    nodeId: row.node_id,
+    parentNodeId: row.parent_node_id ?? null,
+    depth: Number(row.depth) || 1,
+    ordinal: Number(row.ordinal) || 0,
+    title: row.title,
+    sectionPath: parseStoredSectionPath(row.section_path_json) ?? [],
+    role: row.role || 'body',
+    pageStart,
+    pageEnd,
+    pageNumber: pageStart !== null ? pageStart + 1 : null,
+    chunkStart: row.chunk_start === null || row.chunk_start === undefined ? null : Number(row.chunk_start),
+    chunkEnd: row.chunk_end === null || row.chunk_end === undefined ? null : Number(row.chunk_end),
+    chunkCount: Number(row.chunk_count) || 0,
+    tokenEstimate: Number(row.token_estimate) || 0,
+    hasSummary,
+    summaryStatus: row.summary_status || 'none',
+    summaryPreview: hasSummary ? buildSummaryPreview(summaryText, 240) : null,
+    summaryText,
+    summaryModelKey: row.summary_model_key ?? null,
+  };
+}
+
+function resolveStructureDocRows(db, documentKey, requestedSourceType) {
+  const explicitSource = cleanString(requestedSourceType);
+  const pinnedSource = explicitSource && explicitSource !== 'auto'
+    ? normalizeSourceType(explicitSource)
+    : null;
+  const keys = [documentKey, ...paperIdCandidates(documentKey).filter((k) => k !== documentKey)];
+
+  if (hasRagDocumentsTable(db)) {
+    for (const key of keys) {
+      const rows = pinnedSource
+        ? db.prepare(
+            `SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`,
+          ).all(key, pinnedSource)
+        : db.prepare(
+            `SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+          ).all(key);
+      if (rows.length > 0) {
+        const chosenSource = pinnedSource || selectPrimaryDocumentSourceType(rows.map((r) => r.source_type));
+        const chosenRow = rows.find((r) => r.source_type === chosenSource) ?? rows[0];
+        return {
+          documentKey: chosenRow.document_key,
+          sourceType: chosenRow.source_type,
+          document: rowToDocumentStructureMeta(chosenRow),
+        };
+      }
+    }
+  }
+
+  if (hasRagNodesTable(db)) {
+    for (const key of keys) {
+      const rows = pinnedSource
+        ? db.prepare(
+            `SELECT DISTINCT source_type AS sourceType FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type = ?`,
+          ).all(key, pinnedSource)
+        : db.prepare(
+            `SELECT DISTINCT source_type AS sourceType FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+          ).all(key);
+      if (rows.length > 0) {
+        const chosenSource = pinnedSource || selectPrimaryDocumentSourceType(rows.map((r) => r.sourceType));
+        if (chosenSource) {
+          return {
+            documentKey: key,
+            sourceType: chosenSource,
+            document: null,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Retrieve document-level structure metadata from `rag_documents`, strictly
+ * honoring ADR-0003 `excludedDocumentKeys`.
+ */
+function getDocumentStructureMeta(db, request = {}) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  if (isDocumentKeyExcluded(documentKey, excludedDocumentKeys)) {
+    return null;
+  }
+  const resolved = resolveStructureDocRows(db, documentKey, request?.sourceType);
+  if (!resolved || !resolved.document) {
+    return null;
+  }
+  if (isDocumentKeyExcluded(resolved.documentKey, excludedDocumentKeys)) {
+    return null;
+  }
+  return resolved.document;
+}
+
+/**
+ * Paginated, filterable outline tree query over `rag_nodes` + `rag_documents`
+ * (+ `rag_nodes_fts` when `query` is provided), strictly honoring ADR-0003 exclusions.
+ */
+function getDocumentOutlineTree(db, request = {}) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const empty = {
+    document: null,
+    nodes: [],
+    totalCount: 0,
+    hasMore: false,
+    nextOffset: null,
+    structureSource: 'synthetic',
+    structureConfidence: 0,
+    isLongDocument: false,
+    outlinePreferred: false,
+    pageCount: 0,
+    docType: 'paper',
+  };
+
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  if (isDocumentKeyExcluded(documentKey, excludedDocumentKeys)) {
+    return empty;
+  }
+  if (!hasRagNodesTable(db) && !hasRagDocumentsTable(db)) {
+    return empty;
+  }
+
+  const resolved = resolveStructureDocRows(db, documentKey, request?.sourceType);
+  if (!resolved || isDocumentKeyExcluded(resolved.documentKey, excludedDocumentKeys)) {
+    return empty;
+  }
+
+  const { documentKey: targetDocKey, sourceType: targetSourceType, document } = resolved;
+  const maxDepthRaw = request?.maxDepth;
+  const maxDepth = maxDepthRaw !== undefined && maxDepthRaw !== null && Number.isFinite(Number(maxDepthRaw)) && Number(maxDepthRaw) >= 1
+    ? Math.trunc(Number(maxDepthRaw))
+    : null;
+  const parentNodeId = cleanString(request?.parentNodeId) || null;
+  const offset = normalizeNonNegativeInteger(request?.offset, 0);
+  const limit = Math.max(1, Math.min(2000, normalizeNonNegativeInteger(request?.limit, 100) || 100));
+  const query = normalizeBoundedString(request?.query, 'outline query', { maxLength: 500 });
+
+  if (!hasRagNodesTable(db)) {
+    return {
+      document,
+      nodes: [],
+      totalCount: 0,
+      hasMore: false,
+      nextOffset: null,
+      structureSource: document?.structureSource ?? 'synthetic',
+      structureConfidence: document?.structureConfidence ?? 0,
+      isLongDocument: document?.isLongDocument ?? false,
+      outlinePreferred: document?.outlinePreferred ?? false,
+      pageCount: document?.pageCount ?? 0,
+      docType: document?.docType ?? 'paper',
+    };
+  }
+
+  const conditions = ['n.document_key = ?', 'n.source_type = ?'];
+  /** @type {any[]} */
+  const params = [targetDocKey, targetSourceType];
+  if (maxDepth !== null) {
+    conditions.push('n.depth <= ?');
+    params.push(maxDepth);
+  }
+  if (parentNodeId) {
+    conditions.push('n.parent_node_id = ?');
+    params.push(parentNodeId);
+  }
+
+  let rows = db.prepare(`
+    SELECT n.rowid AS _rowid, n.*
+    FROM ${RAG_NODES_TABLE_NAME} n
+    WHERE ${conditions.join(' AND ')}
+    ORDER BY n.ordinal ASC, n.node_id ASC
+  `).all(...params);
+
+  if (query) {
+    /** @type {Set<number>} */
+    const ftsRowIds = new Set();
+    if (hasRagNodesFtsTable(db)) {
+      const matchQueries = buildLayeredFtsMatchQueries(query);
+      const fallbackMatch = buildFtsMatchQuery(query);
+      const candidates = matchQueries.length > 0 ? matchQueries : (fallbackMatch ? [fallbackMatch] : []);
+      for (const ftsExpr of candidates) {
+        try {
+          const hits = db.prepare(`
+            SELECT n.rowid AS rowId
+            FROM ${RAG_NODES_FTS_TABLE_NAME}
+            JOIN ${RAG_NODES_TABLE_NAME} n ON n.rowid = ${RAG_NODES_FTS_TABLE_NAME}.rowid
+            WHERE ${RAG_NODES_FTS_TABLE_NAME} MATCH ?
+              AND n.document_key = ?
+              AND n.source_type = ?
+          `).all(ftsExpr, targetDocKey, targetSourceType);
+          for (const hit of hits) {
+            ftsRowIds.add(Number(hit.rowId));
+          }
+          if (ftsRowIds.size > 0) break;
+        } catch {
+          // Fall back to substring filtering below.
+        }
+      }
+    }
+
+    const queryLower = query.toLowerCase();
+    const queryParts = queryLower.split(/\s+/).filter(Boolean);
+    rows = rows.filter((row) => {
+      if (ftsRowIds.has(Number(row._rowid))) return true;
+      const haystack = `${row.title || ''} ${row.section_path_json || ''} ${row.summary_text || ''}`.toLowerCase();
+      if (haystack.includes(queryLower)) return true;
+      return queryParts.length > 1 && queryParts.every((part) => haystack.includes(part));
+    });
+  }
+
+  const totalCount = rows.length;
+  const pageRows = rows.slice(offset, offset + limit);
+  const hasMore = offset + pageRows.length < totalCount;
+  const nextOffset = hasMore ? offset + pageRows.length : null;
+
+  return {
+    document,
+    nodes: pageRows.map(mapOutlineNodeRow),
+    totalCount,
+    hasMore,
+    nextOffset,
+    structureSource: document?.structureSource ?? 'synthetic',
+    structureConfidence: document?.structureConfidence ?? 0,
+    isLongDocument: document?.isLongDocument ?? false,
+    outlinePreferred: document?.outlinePreferred ?? false,
+    pageCount: document?.pageCount ?? 0,
+    docType: document?.docType ?? 'paper',
+  };
+}
+
+/**
+ * Sequentially read chunks belonging to `nodeId` and its descendant nodes,
+ * paginating by `offsetChunks`, `limitChunks`, and `maxTokens`, while strictly
+ * honoring ADR-0003 `excludedDocumentKeys`.
+ */
+function readDocumentSection(db, request = {}) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const nodeId = normalizeRequiredString(request?.nodeId, 'nodeId');
+  const offsetChunks = normalizeNonNegativeInteger(request?.offsetChunks, 0);
+  const limitChunks = Math.max(1, Math.min(200, normalizeNonNegativeInteger(request?.limitChunks, 40) || 40));
+  const maxTokens = Math.max(100, Math.min(64000, normalizeNonNegativeInteger(request?.maxTokens, 4000) || 4000));
+
+  const empty = {
+    node: null,
+    chunks: [],
+    totalChunks: 0,
+    offsetChunks,
+    nextOffsetChunks: null,
+    hasMore: false,
+    truncated: false,
+    estimatedTokens: 0,
+  };
+
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  if (isDocumentKeyExcluded(documentKey, excludedDocumentKeys)) {
+    return empty;
+  }
+  if (!hasRagNodesTable(db)) {
+    return empty;
+  }
+
+  const explicitSource = cleanString(request?.sourceType);
+  const pinnedSource = explicitSource && explicitSource !== 'auto'
+    ? normalizeSourceType(explicitSource)
+    : null;
+  const keys = [documentKey, ...paperIdCandidates(documentKey).filter((k) => k !== documentKey)];
+
+  let targetNodeRow = null;
+  for (const key of keys) {
+    const rows = pinnedSource
+      ? db.prepare(
+          `SELECT * FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type = ? AND node_id = ?`,
+        ).all(key, pinnedSource, nodeId)
+      : db.prepare(
+          `SELECT * FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note' AND node_id = ?`,
+        ).all(key, nodeId);
+    if (rows.length > 0) {
+      const chosenSource = pinnedSource || selectPrimaryDocumentSourceType(rows.map((r) => r.source_type));
+      targetNodeRow = rows.find((r) => r.source_type === chosenSource) ?? rows[0];
+      break;
+    }
+  }
+
+  if (!targetNodeRow || isDocumentKeyExcluded(targetNodeRow.document_key, excludedDocumentKeys)) {
+    return empty;
+  }
+
+  const targetDocKey = targetNodeRow.document_key;
+  const targetSourceType = targetNodeRow.source_type;
+  const descendantRows = db.prepare(`
+    WITH RECURSIVE subtree(node_id) AS (
+      SELECT node_id FROM ${RAG_NODES_TABLE_NAME}
+      WHERE document_key = ? AND source_type = ? AND node_id = ?
+      UNION
+      SELECT n.node_id
+      FROM ${RAG_NODES_TABLE_NAME} n
+      JOIN subtree s ON n.parent_node_id = s.node_id
+      WHERE n.document_key = ? AND n.source_type = ?
+    )
+    SELECT node_id AS nodeId FROM subtree
+  `).all(targetDocKey, targetSourceType, nodeId, targetDocKey, targetSourceType);
+  const descendantNodeIds = descendantRows.map((row) => row.nodeId).filter(Boolean);
+
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const selectSectionId = chunkColumns.has('section_id') ? 'section_id AS sectionId,' : 'NULL AS sectionId,';
+  const selectSectionPath = chunkColumns.has('section_path') ? 'section_path AS sectionPath,' : 'NULL AS sectionPath,';
+  const selectNodeId = chunkColumns.has('node_id') ? 'node_id AS nodeId,' : 'NULL AS nodeId,';
+
+  /** @type {Array<Record<string, any>>} */
+  let chunkRows = [];
+  if (chunkColumns.has('node_id') && descendantNodeIds.length > 0) {
+    chunkRows = db.prepare(`
+      SELECT
+        document_key AS documentKey,
+        source_type AS sourceType,
+        chunk_id AS chunkId,
+        chunk_index AS chunkIndex,
+        page_index AS pageIndex,
+        block_id AS blockId,
+        ${selectSectionId}
+        ${selectSectionPath}
+        ${selectNodeId}
+        text
+      FROM rag_chunks
+      WHERE document_key = ?
+        AND source_type = ?
+        AND node_id IN (SELECT value FROM json_each(?))
+      ORDER BY chunk_index ASC, id ASC
+    `).all(targetDocKey, targetSourceType, JSON.stringify(descendantNodeIds));
+  }
+
+  // Fallback for legacy DBs or unlinked chunks using chunk_start..chunk_end or page_start..page_end.
+  if (chunkRows.length === 0) {
+    const chunkStart = targetNodeRow.chunk_start === null || targetNodeRow.chunk_start === undefined
+      ? null
+      : Number(targetNodeRow.chunk_start);
+    const chunkEnd = targetNodeRow.chunk_end === null || targetNodeRow.chunk_end === undefined
+      ? null
+      : Number(targetNodeRow.chunk_end);
+    const pageStart = targetNodeRow.page_start === null || targetNodeRow.page_start === undefined
+      ? null
+      : Number(targetNodeRow.page_start);
+    const pageEnd = targetNodeRow.page_end === null || targetNodeRow.page_end === undefined
+      ? null
+      : Number(targetNodeRow.page_end);
+
+    if (chunkStart !== null && chunkEnd !== null && chunkEnd >= chunkStart) {
+      chunkRows = db.prepare(`
+        SELECT
+          document_key AS documentKey,
+          source_type AS sourceType,
+          chunk_id AS chunkId,
+          chunk_index AS chunkIndex,
+          page_index AS pageIndex,
+          block_id AS blockId,
+          ${selectSectionId}
+          ${selectSectionPath}
+          ${selectNodeId}
+          text
+        FROM rag_chunks
+        WHERE document_key = ?
+          AND source_type = ?
+          AND chunk_index BETWEEN ? AND ?
+        ORDER BY chunk_index ASC, id ASC
+      `).all(targetDocKey, targetSourceType, chunkStart, chunkEnd);
+    } else if (pageStart !== null && pageEnd !== null && pageEnd >= pageStart) {
+      chunkRows = db.prepare(`
+        SELECT
+          document_key AS documentKey,
+          source_type AS sourceType,
+          chunk_id AS chunkId,
+          chunk_index AS chunkIndex,
+          page_index AS pageIndex,
+          block_id AS blockId,
+          ${selectSectionId}
+          ${selectSectionPath}
+          ${selectNodeId}
+          text
+        FROM rag_chunks
+        WHERE document_key = ?
+          AND source_type = ?
+          AND page_index BETWEEN ? AND ?
+        ORDER BY chunk_index ASC, id ASC
+      `).all(targetDocKey, targetSourceType, pageStart, pageEnd);
+    }
+  }
+
+  const totalChunks = chunkRows.length;
+  /** @type {Array<Record<string, any>>} */
+  const picked = [];
+  let estimatedTokens = 0;
+  let stoppedByTokenCap = false;
+
+  for (let idx = offsetChunks; idx < totalChunks && picked.length < limitChunks; idx += 1) {
+    const row = chunkRows[idx];
+    const tokens = estimateTextTokens(row.text);
+    if (picked.length > 0 && estimatedTokens + tokens > maxTokens) {
+      stoppedByTokenCap = true;
+      break;
+    }
+    estimatedTokens += tokens;
+    const pageIndex = row.pageIndex === null || row.pageIndex === undefined ? null : Number(row.pageIndex);
+    picked.push({
+      documentKey: row.documentKey,
+      sourceType: row.sourceType,
+      chunkId: row.chunkId,
+      chunkIndex: Number(row.chunkIndex) || 0,
+      pageIndex,
+      pageNumber: pageIndex !== null ? pageIndex + 1 : null,
+      blockId: row.blockId ?? null,
+      sectionId: row.sectionId ?? null,
+      sectionPath: parseStoredSectionPath(row.sectionPath) ?? [],
+      nodeId: row.nodeId ?? null,
+      text: row.text,
+    });
+    if (estimatedTokens >= maxTokens && idx + 1 < totalChunks) {
+      stoppedByTokenCap = true;
+      break;
+    }
+  }
+
+  const hasMore = offsetChunks + picked.length < totalChunks;
+  const nextOffsetChunks = hasMore ? offsetChunks + picked.length : null;
+  const truncated = stoppedByTokenCap || hasMore;
+
+  return {
+    node: mapOutlineNodeRow(targetNodeRow),
+    chunks: picked,
+    totalChunks,
+    offsetChunks,
+    nextOffsetChunks,
+    hasMore,
+    truncated,
+    estimatedTokens,
+  };
+}
+
+/**
+ * Search node titles, section paths, and persisted summaries via `rag_nodes_fts`
+ * (using `app_bigram_edge` query tokens) with safe LIKE fallback and strict
+ * ADR-0003 `excludedDocumentKeys` filtering.
+ */
+function searchNodeSummaries(db, request = {}) {
+  const queryText = normalizeBoundedString(request?.queryText, 'queryText', { maxLength: 1000 });
+  if (!queryText) return [];
+  if (!hasRagNodesTable(db)) return [];
+
+  const limit = Math.max(1, Math.min(100, normalizeNonNegativeInteger(request?.limit, 10) || 10));
+  const explicitSource = cleanString(request?.sourceType);
+  const sourceType = explicitSource && explicitSource !== 'auto'
+    ? normalizeSourceType(explicitSource)
+    : null;
+  const excludedDocumentKeys = expandExcludedDocumentKeys(request?.excludedDocumentKeys);
+  const scope = resolveScopedDocumentKeys(request, excludedDocumentKeys, sourceType);
+  if (scope.isEmpty) return [];
+
+  const scopeConditions = [];
+  /** @type {any[]} */
+  const scopeParams = [];
+  if (scope.documentKey) {
+    scopeConditions.push('n.document_key = ?');
+    scopeParams.push(scope.documentKey);
+  } else if (Array.isArray(scope.documentKeys) && scope.documentKeys.length > 0) {
+    scopeConditions.push('n.document_key IN (SELECT value FROM json_each(?))');
+    scopeParams.push(JSON.stringify(scope.documentKeys));
+  }
+  if (sourceType) {
+    scopeConditions.push('n.source_type = ?');
+    scopeParams.push(sourceType);
+  } else {
+    scopeConditions.push("n.source_type != 'note'");
+  }
+  if (excludedDocumentKeys.size > 0) {
+    scopeConditions.push('n.document_key NOT IN (SELECT value FROM json_each(?))');
+    scopeParams.push(JSON.stringify([...excludedDocumentKeys]));
+  }
+  const scopeWhere = scopeConditions.length > 0 ? `AND ${scopeConditions.join(' AND ')}` : '';
+
+  /** @type {Array<Record<string, any>>} */
+  let matchedRows = [];
+
+  if (hasRagNodesFtsTable(db)) {
+    const matchQueries = buildLayeredFtsMatchQueries(queryText);
+    const fallbackQuery = buildFtsMatchQuery(queryText);
+    const queries = matchQueries.length > 0 ? matchQueries : (fallbackQuery ? [fallbackQuery] : []);
+    const seenKeys = new Set();
+
+    for (const ftsExpr of queries) {
+      try {
+        const rows = db.prepare(`
+          SELECT
+            n.*,
+            bm25(${RAG_NODES_FTS_TABLE_NAME}, 1.2, 0.6, 1.0) AS rank
+          FROM ${RAG_NODES_FTS_TABLE_NAME}
+          JOIN ${RAG_NODES_TABLE_NAME} n ON n.rowid = ${RAG_NODES_FTS_TABLE_NAME}.rowid
+          WHERE ${RAG_NODES_FTS_TABLE_NAME} MATCH ?
+            ${scopeWhere}
+          ORDER BY rank ASC, n.ordinal ASC
+          LIMIT ?
+        `).all(ftsExpr, ...scopeParams, limit);
+
+        for (const row of rows) {
+          const key = `${row.document_key}\0${row.source_type}\0${row.node_id}`;
+          if (seenKeys.has(key)) continue;
+          if (isDocumentKeyExcluded(row.document_key, excludedDocumentKeys)) continue;
+          seenKeys.add(key);
+          matchedRows.push(row);
+          if (matchedRows.length >= limit) break;
+        }
+        if (matchedRows.length >= limit) break;
+      } catch {
+        // Fall through to LIKE fallback.
+      }
+    }
+  }
+
+  if (matchedRows.length === 0) {
+    const likePattern = `%${queryText.toLowerCase().replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+    const rows = db.prepare(`
+      SELECT n.*, 0 AS rank
+      FROM ${RAG_NODES_TABLE_NAME} n
+      WHERE (
+        lower(n.title) LIKE ? ESCAPE '\\'
+        OR lower(n.section_path_json) LIKE ? ESCAPE '\\'
+        OR lower(COALESCE(n.summary_text, '')) LIKE ? ESCAPE '\\'
+      )
+      ${scopeWhere}
+      ORDER BY n.ordinal ASC
+      LIMIT ?
+    `).all(likePattern, likePattern, likePattern, ...scopeParams, limit);
+    matchedRows = rows.filter((row) => !isDocumentKeyExcluded(row.document_key, excludedDocumentKeys));
+  }
+
+  return matchedRows.slice(0, limit).map((row) => ({
+    documentKey: row.document_key,
+    sourceType: row.source_type,
+    ...mapOutlineNodeRow(row),
+    score: Number(row.rank) || 0,
+  }));
+}
+
 module.exports = {
   BRIDGE_MIN_RANK_WEIGHT,
   DEFAULT_MAX_AUTO_MERGE_TOKENS,
@@ -2764,7 +3339,10 @@ module.exports = {
   expandPostRerankContext,
   getChunkContext,
   getDocumentGeometryCacheStats,
+  getDocumentOutlineTree,
+  getDocumentStructureMeta,
   readDocumentPages,
+  readDocumentSection,
   listDocumentSimilarities,
   listMutualKnnEdges,
   normalizeVector,
@@ -2777,4 +3355,5 @@ module.exports = {
   retrieveNoteVectors,
   retrieveVectorChunks,
   searchFts,
+  searchNodeSummaries,
 };

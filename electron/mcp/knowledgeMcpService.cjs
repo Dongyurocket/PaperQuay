@@ -288,6 +288,12 @@ class PaperQuayKnowledgeService {
    * @returns {any}
    */
   searchKnowledgeBase(options = {}) { return ragDomain.searchKnowledgeBase(this, options); }
+
+  /**
+   * @param {{ paperId?: string; includeNodeSummaries?: boolean; maxDepth?: number; offset?: number; limit?: number }} [options]
+   * @returns {any}
+   */
+  getDocumentOverview(options = {}) { return paperBriefsDomain.getDocumentOverview(this, options); }
 }
 
 // Compatibility for direct service callers and inter-domain reads.

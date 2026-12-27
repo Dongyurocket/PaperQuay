@@ -311,12 +311,599 @@ function parseAndNormalizeSummaryResponse(rawText, options = {}) {
   };
 }
 
+const OVERVIEW_DOC_TYPES = Object.freeze(['thesis', 'textbook', 'report', 'manual', 'paper']);
+
+/** @type {Readonly<Record<'thesis' | 'textbook' | 'report' | 'manual' | 'paper', Readonly<{ label: string; nodeFocus: readonly string[]; documentFocus: readonly string[]; }>>>} */
+const OVERVIEW_DOC_TYPE_GUIDANCE = Object.freeze({
+  thesis: Object.freeze({
+    label: 'Thesis / Dissertation',
+    nodeFocus: Object.freeze([
+      'Research question and sub-problems addressed in this chapter/section',
+      'Specific chapter contributions and how they advance the overall thesis',
+      'Modeling assumptions, theoretical framework, and boundary conditions',
+      'Experimental or simulation validation setup, datasets/cases, and quantitative metrics',
+      'Explicit limitations, error sources, and unresolved gaps',
+    ]),
+    documentFocus: Object.freeze([
+      'Overarching research question and thesis narrative arc',
+      'Chapter-by-chapter contributions synthesized strictly from chapter summaries',
+      'Core modeling assumptions and validation methodology across chapters',
+      'Consolidated experimental/simulation findings and explicit thesis limitations',
+    ]),
+  }),
+  textbook: Object.freeze({
+    label: 'Textbook / Monograph',
+    nodeFocus: Object.freeze([
+      'Core concepts, definitions, and intuition introduced in this section',
+      'Key theorems, laws, derivations, and numbered equations with symbol meanings',
+      'Chapter and prerequisite dependencies (what earlier/later topics this relies on)',
+      'Worked example patterns, solution procedures, and exercise methods',
+    ]),
+    documentFocus: Object.freeze([
+      'Curriculum scope and conceptual progression across chapters',
+      'Foundational theorems, governing equations, and conceptual dependencies',
+      'Recommended reading path and worked/exercise methodology highlights',
+      'Scope boundaries and advanced prerequisites noted in the chapters',
+    ]),
+  }),
+  report: Object.freeze({
+    label: 'Technical / Research Report',
+    nodeFocus: Object.freeze([
+      'Executive findings and primary conclusions of this section',
+      'Concrete data, quantitative metrics, benchmarks, and comparisons',
+      'Methodology, data sources, and analytical scope boundaries',
+      'Actionable recommendations, risks, and explicit caveats',
+    ]),
+    documentFocus: Object.freeze([
+      'Executive findings and strategic conclusions across the report',
+      'Key quantitative metrics, trends, and comparative evidence',
+      'Methodology and scope boundaries across chapters',
+      'Prioritized recommendations and explicit caveats',
+    ]),
+  }),
+  manual: Object.freeze({
+    label: 'Engineering / Reference Manual',
+    nodeFocus: Object.freeze([
+      'Step-by-step procedures, operational workflows, and usage sequences',
+      'Parameters, tolerances, limits, and hard operational constraints',
+      'Configuration options, troubleshooting steps, and error handling rules',
+      'Safety boundaries, warnings, and failure-prevention requirements',
+    ]),
+    documentFocus: Object.freeze([
+      'Core operational procedures and end-to-end workflows',
+      'Critical parameters, configuration constraints, and error-handling map',
+      'Safety boundaries, compliance warnings, and reference lookup guide',
+      'Operational caveats and unsupported conditions noted in sections',
+    ]),
+  }),
+  paper: Object.freeze({
+    label: 'Academic Paper',
+    nodeFocus: Object.freeze([
+      'Section claims and core arguments',
+      'Method details, architecture, and key assumptions',
+      'Quantitative findings, baselines, and empirical evidence',
+      'Caveats, edge cases, and stated limitations',
+    ]),
+    documentFocus: Object.freeze([
+      'Core claims and contributions across sections',
+      'Methodology and experimental validation synthesis',
+      'Quantitative findings and primary takeaways',
+      'Explicit caveats and limitations',
+    ]),
+  }),
+});
+
+/**
+ * Normalize a document type to one of OVERVIEW_DOC_TYPES.
+ * @param {unknown} rawDocType
+ * @returns {'thesis' | 'textbook' | 'report' | 'manual' | 'paper'}
+ */
+function normalizeOverviewDocType(rawDocType) {
+  const value = typeof rawDocType === 'string' ? rawDocType.trim().toLowerCase() : '';
+  if (!value) return 'paper';
+  if (value === 'thesis' || value === 'dissertation' || value === 'phd-thesis' || value === 'master-thesis') {
+    return 'thesis';
+  }
+  if (value === 'textbook' || value === 'book' || value === 'monograph' || value === 'coursebook') {
+    return 'textbook';
+  }
+  if (value === 'report' || value === 'technical-report' || value === 'tech-report' || value === 'whitepaper') {
+    return 'report';
+  }
+  if (value === 'manual' || value === 'handbook' || value === 'guide' || value === 'specification' || value === 'reference') {
+    return 'manual';
+  }
+  if (value === 'paper' || value === 'article' || value === 'journal-article' || value === 'conference-paper') {
+    return 'paper';
+  }
+  return 'paper';
+}
+
+/**
+ * Resolve canonical 1-based page bounds (`pageStart`, `pageEnd`, `pageNumber`) and
+ * 0-based page indices (`pageIndex`, `pageEndIndex`) from an outline node or chapter card.
+ *
+ * Handles both:
+ * - 0-based `rag_nodes` / `ragStore.getDocumentOutlineTree` rows (`pageStart: 0..N-1`,
+ *   `pageEnd: 0..N-1`, `pageNumber: pageStart + 1`, snake_case `page_start`/`page_end`,
+ *   explicit `pageStartIndex`/`pageIndex`, or `options.zeroBased === true`), and
+ * - already 1-based chapter cards / descriptors (`pageStart >= 1` without a `+1` `pageNumber` offset).
+ *
+ * @param {Record<string, any> | null | undefined} node
+ * @param {{ zeroBased?: boolean }} [options]
+ * @returns {{ pageStart: number; pageEnd: number; pageNumber: number; pageIndex: number; pageEndIndex: number } | null}
+ */
+function resolveNodeOneBasedPages(node, options = {}) {
+  if (!node || typeof node !== 'object') return null;
+
+  /** @param {unknown} value */
+  const toInt = (value) => {
+    if (value === null || value === undefined || value === '') return null;
+    const num = Number(value);
+    return Number.isInteger(num) ? num : null;
+  };
+
+  // 1. Explicit 0-based index fields (`pageStartIndex`, `pageIndex`, or raw SQLite `page_start`)
+  const explicitZeroStart = toInt(node.pageStartIndex ?? node.pageIndex ?? node.page_index ?? node.page_start);
+  const explicitZeroEnd = toInt(node.pageEndIndex ?? node.page_end_index ?? node.page_end);
+  if (explicitZeroStart !== null && explicitZeroStart >= 0) {
+    const start1 = explicitZeroStart + 1;
+    const end1 = explicitZeroEnd !== null && explicitZeroEnd >= explicitZeroStart
+      ? explicitZeroEnd + 1
+      : start1;
+    return {
+      pageStart: start1,
+      pageEnd: end1,
+      pageNumber: start1,
+      pageIndex: start1 - 1,
+      pageEndIndex: end1 - 1,
+    };
+  }
+
+  // 2. CamelCase `pageStart`/`pageEnd` + optional 1-based `pageNumber`
+  const rawStart = toInt(node.pageStart);
+  const rawEnd = toInt(node.pageEnd);
+  const rawPageNumber = toInt(node.pageNumber);
+  const validPageNumber = rawPageNumber !== null && rawPageNumber >= 1 ? rawPageNumber : null;
+
+  if (rawStart !== null && rawStart >= 0) {
+    const isZeroBased = options?.zeroBased === true
+      || rawStart === 0
+      || (validPageNumber !== null && validPageNumber === rawStart + 1);
+    const start1 = isZeroBased ? rawStart + 1 : rawStart;
+    if (start1 < 1) return null;
+    const endCandidate = rawEnd !== null && rawEnd >= 0
+      ? (isZeroBased ? rawEnd + 1 : rawEnd)
+      : start1;
+    const end1 = Math.max(start1, endCandidate);
+    return {
+      pageStart: start1,
+      pageEnd: end1,
+      pageNumber: start1,
+      pageIndex: start1 - 1,
+      pageEndIndex: end1 - 1,
+    };
+  }
+
+  if (validPageNumber !== null) {
+    const endCandidate = rawEnd !== null && rawEnd >= validPageNumber ? rawEnd : validPageNumber;
+    return {
+      pageStart: validPageNumber,
+      pageEnd: endCandidate,
+      pageNumber: validPageNumber,
+      pageIndex: validPageNumber - 1,
+      pageEndIndex: endCandidate - 1,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Format a canonical 1-based page range label from a node descriptor.
+ * @param {Record<string, any> | null | undefined} node
+ * @param {{ zeroBased?: boolean }} [options]
+ * @returns {string}
+ */
+function formatNodePageRange(node, options = {}) {
+  const resolved = resolveNodeOneBasedPages(node, options);
+  if (!resolved) return '';
+  if (resolved.pageEnd > resolved.pageStart) return `pp. ${resolved.pageStart}-${resolved.pageEnd}`;
+  return `p. ${resolved.pageStart}`;
+}
+
+/**
+ * Format section path array or string into a readable breadcrumb.
+ * @param {unknown} sectionPath
+ * @returns {string}
+ */
+function formatNodeSectionPath(sectionPath) {
+  if (Array.isArray(sectionPath)) {
+    return sectionPath
+      .map((part) => (typeof part === 'string' ? part.trim() : ''))
+      .filter(Boolean)
+      .join(' > ');
+  }
+  if (typeof sectionPath === 'string') {
+    const trimmed = sectionPath.trim();
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed.map((part) => (typeof part === 'string' ? part.trim() : '')).filter(Boolean).join(' > ');
+        }
+      } catch {}
+    }
+    return trimmed;
+  }
+  return '';
+}
+
+/**
+ * Build system & user prompts for summarizing a single long-document outline node
+ * (either a leaf section from raw chunks or a parent chapter synthesized from child summaries).
+ *
+ * @param {{
+ *   docType?: string;
+ *   node?: Record<string, any>;
+ *   sectionText?: string;
+ *   responseLanguage?: string;
+ *   paperTitle?: string;
+ *   childSummaries?: Array<Record<string, any>>;
+ *   additionalInstructions?: string;
+ * }} [options]
+ * @returns {{
+ *   docType: 'thesis' | 'textbook' | 'report' | 'manual' | 'paper';
+ *   systemPrompt: string;
+ *   userPrompt: string;
+ *   messages: Array<{ role: 'system' | 'user'; content: string }>;
+ * }}
+ */
+function buildLongDocNodeSummaryPrompt(options = {}) {
+  const docType = normalizeOverviewDocType(options.docType);
+  const guidance = OVERVIEW_DOC_TYPE_GUIDANCE[docType];
+  const outputLanguage = normalizeSummaryLanguage(options.responseLanguage);
+  const node = options.node && typeof options.node === 'object' ? options.node : {};
+  const childSummaries = Array.isArray(options.childSummaries) ? options.childSummaries : [];
+  const isParentSynthesis = childSummaries.length > 0;
+  const resolvedPages = resolveNodeOneBasedPages(node);
+  const pageRange = formatNodePageRange(node);
+  const sectionPath = formatNodeSectionPath(node.sectionPath);
+
+  const systemCore = [
+    `You are PaperQuay's long-document chapter/section overview generator (doc_type: ${docType} - ${guidance.label}).`,
+    isParentSynthesis
+      ? 'Synthesize this parent chapter card strictly from the supplied child section summaries (and optional chapter introduction text). Do not invent facts absent from the supplied summaries.'
+      : 'Summarize this document section strictly from the supplied section chunks. Never fabricate metrics, equations, theorems, parameters, or conclusions.',
+    `Write all user-visible values in ${outputLanguage}. Preserve exact mathematical symbols, equation numbers, table/figure labels, and technical identifiers.`,
+    'Template focus for this document type:',
+    ...guidance.nodeFocus.map((item) => `- ${item}`),
+    'Evidence & grounding requirements:',
+    '- Ground claims with explicit page references (e.g., p. 12 or pp. 12-15) or chunk IDs present in the supplied input.',
+    '- Keep the card concise, high-signal, and free of boilerplate filler.',
+    'Return compact JSON ONLY (no Markdown code fences, no commentary, no <think> blocks) with this exact object shape:',
+    '{"summary":"concise 2-4 sentence synthesis grounded with page/chunk refs","keyPoints":["point 1 (p. X)","point 2"],"keyEquationsOrTables":["Eq. (3.1): ... or Table 2.1: ..."],"pageRange":"pp. X-Y"}',
+    'Escape LaTeX backslashes inside JSON strings (e.g., "\\\\alpha", "\\\\frac{a}{b}").',
+  ].join('\n');
+
+  const systemPrompt = appendAdditionalInstructions(systemCore, options.additionalInstructions);
+
+  const userPayload = {
+    docType,
+    paperTitle: typeof options.paperTitle === 'string' ? options.paperTitle.trim() : '',
+    node: {
+      nodeId: typeof node.nodeId === 'string' ? node.nodeId : '',
+      title: typeof node.title === 'string' ? node.title : '',
+      depth: Number.isFinite(Number(node.depth)) ? Number(node.depth) : 1,
+      role: typeof node.role === 'string' ? node.role : 'body',
+      sectionPath,
+      pageRange,
+      ...(resolvedPages ? { pageStart: resolvedPages.pageStart, pageEnd: resolvedPages.pageEnd } : {}),
+      ...(Number.isInteger(Number(node.chunkCount)) ? { chunkCount: Number(node.chunkCount) } : {}),
+    },
+    ...(isParentSynthesis
+      ? {
+          childSummaries: childSummaries.map((child) => ({
+            nodeId: typeof child?.nodeId === 'string' ? child.nodeId : '',
+            title: typeof child?.title === 'string' ? child.title : '',
+            pageRange: typeof child?.pageRange === 'string' && child.pageRange.trim()
+              ? child.pageRange.trim()
+              : formatNodePageRange(child),
+            summary: typeof child?.summary === 'string'
+              ? child.summary.trim()
+              : (typeof child?.summaryText === 'string' ? child.summaryText.trim() : ''),
+            ...(Array.isArray(child?.keyPoints) && child.keyPoints.length ? { keyPoints: child.keyPoints } : {}),
+            ...(Array.isArray(child?.keyEquationsOrTables) && child.keyEquationsOrTables.length
+              ? { keyEquationsOrTables: child.keyEquationsOrTables }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(typeof options.sectionText === 'string' && options.sectionText.trim()
+      ? { sectionText: options.sectionText.trim() }
+      : {}),
+  };
+
+  const userPrompt = JSON.stringify(userPayload);
+
+  return {
+    docType,
+    systemPrompt,
+    userPrompt,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+}
+
+/**
+ * Build system & user prompts for synthesizing the top-level document guide
+ * strictly from persisted chapter summaries.
+ *
+ * @param {{
+ *   docType?: string;
+ *   paperTitle?: string;
+ *   pageCount?: number;
+ *   chapterSummaries?: Array<Record<string, any>>;
+ *   responseLanguage?: string;
+ *   additionalInstructions?: string;
+ * }} [options]
+ * @returns {{
+ *   docType: 'thesis' | 'textbook' | 'report' | 'manual' | 'paper';
+ *   systemPrompt: string;
+ *   userPrompt: string;
+ *   messages: Array<{ role: 'system' | 'user'; content: string }>;
+ * }}
+ */
+function buildLongDocDocumentOverviewPrompt(options = {}) {
+  const docType = normalizeOverviewDocType(options.docType);
+  const guidance = OVERVIEW_DOC_TYPE_GUIDANCE[docType];
+  const outputLanguage = normalizeSummaryLanguage(options.responseLanguage);
+  const chapterSummaries = Array.isArray(options.chapterSummaries) ? options.chapterSummaries : [];
+  const pageCount = Number.isFinite(Number(options.pageCount)) && Number(options.pageCount) >= 0
+    ? Math.trunc(Number(options.pageCount))
+    : 0;
+
+  const systemCore = [
+    `You are PaperQuay's long-document reading guide synthesizer (doc_type: ${docType} - ${guidance.label}).`,
+    'Synthesize a structured top-level document guide STRICTLY from the persisted chapter summaries supplied in the user message.',
+    'ZERO FABRICATION: Do not invent chapters, page numbers, metrics, theorems, equations, datasets, or conclusions that are not grounded in the supplied chapter summaries.',
+    `Write every user-visible string value in ${outputLanguage}.`,
+    'Document synthesis focus for this doc_type:',
+    ...guidance.documentFocus.map((item) => `- ${item}`),
+    'Return compact JSON ONLY (no Markdown fences, no commentary, no <think> blocks) with this exact object shape:',
+    '{"title":"document title","executiveSummary":"concise whole-document synthesis grounded in chapter summaries","coreThemes":["theme 1","theme 2"],"readingGuide":"how to navigate chapters and dependencies with page ranges","keyTakeaways":["takeaway 1","takeaway 2"],"limitationsOrCaveats":"explicit limitations/caveats reported across chapters","chapters":[{"nodeId":"...","title":"...","pageRange":"pp. X-Y","summary":"1-2 sentence grounded summary"}]}',
+    'Preserve each chapter nodeId verbatim from the input. Escape LaTeX backslashes inside JSON strings.',
+  ].join('\n');
+
+  const systemPrompt = appendAdditionalInstructions(systemCore, options.additionalInstructions);
+
+  const userPrompt = JSON.stringify({
+    docType,
+    paperTitle: typeof options.paperTitle === 'string' ? options.paperTitle.trim() : '',
+    pageCount,
+    chapterSummaries: chapterSummaries.map((chapter) => ({
+      nodeId: typeof chapter?.nodeId === 'string' ? chapter.nodeId : '',
+      title: typeof chapter?.title === 'string' ? chapter.title : '',
+      pageRange: typeof chapter?.pageRange === 'string' && chapter.pageRange.trim()
+        ? chapter.pageRange.trim()
+        : formatNodePageRange(chapter),
+      summary: typeof chapter?.summary === 'string'
+        ? chapter.summary.trim()
+        : (typeof chapter?.summaryText === 'string' ? chapter.summaryText.trim() : ''),
+      ...(Array.isArray(chapter?.keyPoints) && chapter.keyPoints.length ? { keyPoints: chapter.keyPoints } : {}),
+      ...(Array.isArray(chapter?.keyEquationsOrTables) && chapter.keyEquationsOrTables.length
+        ? { keyEquationsOrTables: chapter.keyEquationsOrTables }
+        : {}),
+    })),
+  });
+
+  return {
+    docType,
+    systemPrompt,
+    userPrompt,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  };
+}
+
+/**
+ * Format a normalized node summary object into clean human-readable Markdown
+ * for persistence in `rag_nodes.summary_text` and indexing in `rag_nodes_fts`.
+ *
+ * @param {{
+ *   summary: string;
+ *   keyPoints: string[];
+ *   keyEquationsOrTables: string[];
+ *   pageRange: string;
+ * }} card
+ * @returns {string}
+ */
+function formatNodeSummaryCard(card) {
+  const parts = [];
+  if (card.summary) {
+    parts.push(card.summary);
+  }
+  if (card.keyPoints.length > 0) {
+    parts.push(card.keyPoints.map((point) => `- ${point}`).join('\n'));
+  }
+  if (card.keyEquationsOrTables.length > 0) {
+    parts.push(`Key equations/tables: ${card.keyEquationsOrTables.join('; ')}`);
+  }
+  if (card.pageRange && !parts.join('\n').includes(card.pageRange)) {
+    parts.push(`[${card.pageRange}]`);
+  }
+  return parts.join('\n\n').trim();
+}
+
+/**
+ * Parse and normalize a long-document node summary LLM response.
+ * Tolerates JSON objects or plain Markdown fallback.
+ *
+ * @param {unknown} rawText
+ * @param {{ node?: Record<string, any>; docType?: string }} [options]
+ */
+function parseAndNormalizeNodeSummaryResponse(rawText, options = {}) {
+  const docType = normalizeOverviewDocType(options.docType);
+  const fallbackPageRange = formatNodePageRange(options.node);
+  const raw = typeof rawText === 'string' ? rawText.trim() : '';
+
+  try {
+    const parsed = parseJsonObjectTolerant(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const summary = normalizeSummaryStringField(parsed.summary ?? parsed.overview ?? parsed.text);
+      const keyPoints = normalizeSummaryArrayField(parsed.keyPoints ?? parsed.key_points ?? parsed.highlights);
+      const keyEquationsOrTables = normalizeSummaryArrayField(
+        parsed.keyEquationsOrTables ?? parsed.key_equations_or_tables ?? parsed.equations ?? parsed.tables,
+      );
+      const pageRange = normalizeSummaryStringField(parsed.pageRange ?? parsed.page_range) || fallbackPageRange;
+      const card = {
+        docType,
+        summary: summary || (keyPoints[0] ?? ''),
+        keyPoints,
+        keyEquationsOrTables,
+        pageRange,
+      };
+      return {
+        ...card,
+        formattedText: formatNodeSummaryCard(card),
+      };
+    }
+  } catch {
+    // Plain Markdown/text fallback when a gateway ignores json_object mode.
+  }
+
+  const cleaned = raw.replace(/^```(?:markdown|md|json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const card = {
+    docType,
+    summary: cleaned,
+    keyPoints: [],
+    keyEquationsOrTables: [],
+    pageRange: fallbackPageRange,
+  };
+  return {
+    ...card,
+    formattedText: formatNodeSummaryCard(card),
+  };
+}
+
+/**
+ * Parse and normalize a top-level document overview LLM response.
+ *
+ * @param {unknown} rawText
+ * @param {{
+ *   docType?: string;
+ *   paperTitle?: string;
+ *   pageCount?: number;
+ *   chapterSummaries?: Array<Record<string, any>>;
+ * }} [options]
+ */
+function parseAndNormalizeDocumentOverviewResponse(rawText, options = {}) {
+  const docType = normalizeOverviewDocType(options.docType);
+  const fallbackTitle = typeof options.paperTitle === 'string' ? options.paperTitle.trim() : '';
+  const pageCount = Number.isFinite(Number(options.pageCount)) && Number(options.pageCount) >= 0
+    ? Math.trunc(Number(options.pageCount))
+    : 0;
+  const sourceChapters = Array.isArray(options.chapterSummaries) ? options.chapterSummaries : [];
+  const raw = typeof rawText === 'string' ? rawText.trim() : '';
+
+  let parsed = null;
+  try {
+    const candidate = parseJsonObjectTolerant(raw);
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      parsed = candidate;
+    }
+  } catch {
+    parsed = null;
+  }
+
+  const parsedChaptersById = new Map();
+  if (Array.isArray(parsed?.chapters)) {
+    for (const item of parsed.chapters) {
+      const nodeId = normalizeSummaryStringField(item?.nodeId);
+      if (nodeId) parsedChaptersById.set(nodeId, item);
+    }
+  }
+
+  const chapters = sourceChapters.map((chapter) => {
+    const nodeId = typeof chapter?.nodeId === 'string' ? chapter.nodeId : '';
+    const modelChapter = nodeId ? parsedChaptersById.get(nodeId) : null;
+    const resolvedPages = resolveNodeOneBasedPages(chapter);
+    const pageRange = (typeof chapter?.pageRange === 'string' && chapter.pageRange.trim())
+      || formatNodePageRange(chapter)
+      || normalizeSummaryStringField(modelChapter?.pageRange);
+    const summary = normalizeSummaryStringField(modelChapter?.summary)
+      || (typeof chapter?.summary === 'string' ? chapter.summary.trim() : '')
+      || (typeof chapter?.summaryText === 'string' ? chapter.summaryText.trim() : '');
+    return {
+      nodeId,
+      title: (typeof chapter?.title === 'string' && chapter.title.trim())
+        || normalizeSummaryStringField(modelChapter?.title),
+      ...(Number.isInteger(Number(chapter?.depth)) ? { depth: Number(chapter.depth) } : {}),
+      ...(Number.isInteger(Number(chapter?.ordinal)) ? { ordinal: Number(chapter.ordinal) } : {}),
+      ...(chapter?.sectionPath !== undefined ? { sectionPath: chapter.sectionPath } : {}),
+      ...(resolvedPages
+        ? {
+            pageStart: resolvedPages.pageStart,
+            pageEnd: resolvedPages.pageEnd,
+            pageNumber: resolvedPages.pageNumber,
+            pageStartIndex: resolvedPages.pageIndex,
+            pageEndIndex: resolvedPages.pageEndIndex,
+          }
+        : {}),
+      pageRange,
+      summary,
+      keyPoints: Array.isArray(chapter?.keyPoints) ? chapter.keyPoints : [],
+      keyEquationsOrTables: Array.isArray(chapter?.keyEquationsOrTables) ? chapter.keyEquationsOrTables : [],
+    };
+  });
+
+  if (parsed) {
+    return {
+      docType,
+      title: normalizeSummaryStringField(parsed.title) || fallbackTitle,
+      pageCount,
+      executiveSummary: normalizeSummaryStringField(parsed.executiveSummary ?? parsed.overview ?? parsed.summary),
+      coreThemes: normalizeSummaryArrayField(parsed.coreThemes ?? parsed.themes),
+      readingGuide: normalizeSummaryStringField(parsed.readingGuide ?? parsed.reading_guide),
+      keyTakeaways: normalizeSummaryArrayField(parsed.keyTakeaways ?? parsed.takeaways),
+      limitationsOrCaveats: normalizeSummaryStringField(parsed.limitationsOrCaveats ?? parsed.limitations ?? parsed.caveats),
+      chapters,
+    };
+  }
+
+  return {
+    docType,
+    title: fallbackTitle,
+    pageCount,
+    executiveSummary: raw.replace(/^```(?:markdown|md|json)?\s*/i, '').replace(/\s*```$/i, '').trim(),
+    coreThemes: [],
+    readingGuide: '',
+    keyTakeaways: [],
+    limitationsOrCaveats: '',
+    chapters,
+  };
+}
+
 module.exports = {
   SUMMARY_PROMPT_VERSION,
   PROMPT_VERSION: PROMPT_VERSIONS.summary,
+  OVERVIEW_DOC_TYPES,
+  OVERVIEW_DOC_TYPE_GUIDANCE,
   buildPaperSummaryPrompt,
+  buildLongDocNodeSummaryPrompt,
+  buildLongDocDocumentOverviewPrompt,
   estimateTextTokens,
+  formatNodePageRange,
+  formatNodeSummaryCard,
+  normalizeOverviewDocType,
   normalizeSummaryLanguage,
   parseAndNormalizeSummaryResponse,
+  parseAndNormalizeNodeSummaryResponse,
+  parseAndNormalizeDocumentOverviewResponse,
+  resolveNodeOneBasedPages,
   trimSummaryDocumentForContextWindow,
 };

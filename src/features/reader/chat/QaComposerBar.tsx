@@ -1,67 +1,48 @@
 import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ClipboardEvent as ReactClipboardEvent,
-  type DragEvent as ReactDragEvent,
-  type RefObject,
+  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type RefObject,
 } from 'react';
 import {
-  ArrowUp,
-  Bot,
-  Camera,
-  Code2,
-  Database,
-  ImagePlus,
-  Loader2,
-  Paperclip,
-  Quote,
-  Square,
+  ArrowUp, BookOpen, Bot, Camera, Code2, Database, ImagePlus, Loader2, Paperclip, Quote, Sparkles, Square, X,
 } from 'lucide-react';
 import { ReasoningEffortPicker } from '../../../components/ReasoningEffortPicker';
 import { isImeComposing, type useImeSafeTextareaValue } from '../../../hooks/useImeSafeTextareaValue';
 import type { LiteratureCategory } from '../../../types/library';
 import type {
-  DocumentChatAttachment,
-  DocumentChatRenderMode,
-  ModelReasoningEffort,
-  QaQuickPromptTemplate,
-  QaResearchSkill,
-  QaRetrievalMode,
-  ReaderQaScopeMode,
-  SelectedExcerpt,
+  DocumentChatAttachment, DocumentChatRenderMode, ModelReasoningEffort,
+  QaQuickPromptTemplate, QaResearchSkill, QaRetrievalMode, ReaderQaScopeMode,
+  SelectedExcerpt, SelectedQaChapterScope,
 } from '../../../types/reader';
 import { cn } from '../../../utils/cn';
+import { formatOutlineNodePageRange } from '../longDocQaHelpers';
 import { filterQaResearchSkills, filterQuickTemplates } from '../readerQaCommands';
 import { QA_RESEARCH_SKILLS, getQaResearchSkill } from '../../../shared/qaResearchSkills.cjs';
 import {
-  formatQuickTemplateInsertion,
-  QaAtDirectiveMenu,
-  QaCompactActionsOverflowMenu,
-  QaComposerAttachmentsStrip,
-  QaResearchModeBar,
-  QaScreenshotCaptureBanner,
-  QaSlashCommandMenu,
-  QaWideResearchModeButton,
-  resolveQaComposerPlaceholder,
+  formatQuickTemplateInsertion, QaAtDirectiveMenu, QaCompactActionsOverflowMenu,
+  QaComposerAttachmentsStrip, QaResearchModeBar, QaScreenshotCaptureBanner,
+  QaSlashCommandMenu, QaWideResearchModeButton, resolveQaComposerPlaceholder,
 } from './QaResearchModeBar';
 import {
-  AT_DIRECTIVE_HINTS,
-  CHAT_COMPOSER_COMPACT_WIDTH,
-  CHAT_COMPOSER_MAX_TEXTAREA_HEIGHT,
-  CHAT_COMPOSER_ULTRA_COMPACT_WIDTH,
-  filesToChatAttachments,
-  observeComposerWidth,
-  REASONING_EFFORT_LABELS,
-  type QaScopePaperOption,
-  type ReaderChatLocaleText,
+  AT_DIRECTIVE_HINTS, CHAT_COMPOSER_COMPACT_WIDTH, CHAT_COMPOSER_MAX_TEXTAREA_HEIGHT,
+  CHAT_COMPOSER_ULTRA_COMPACT_WIDTH, filesToChatAttachments, observeComposerWidth,
+  REASONING_EFFORT_LABELS, type QaScopePaperOption, type ReaderChatLocaleText,
 } from './chatHelpers';
 import { SelectedPapersScopePopover } from './SelectedPapersScopePopover';
 import { RagIndexProgressBanner } from './RagIndexProgressBanner';
 import type { ReaderResearchModeControls } from '../readerDetachedSidebar';
+
+const CHAPTER_AT_DIRECTIVE_HINT = {
+  token: '@chapter',
+  zh: '指定章节范围（如 @chapter 3 或 @chapter 边界层）',
+  en: 'Pin a chapter scope (e.g. @chapter 3 or @chapter methods)',
+} as const;
+
+export interface QaComposerLockedSectionInfo {
+  nodeId: string;
+  title: string;
+  tokenEstimate: number;
+  cachingActive: boolean;
+}
 
 export interface QaComposerBarProps extends ReaderResearchModeControls {
   l: ReaderChatLocaleText;
@@ -84,6 +65,10 @@ export interface QaComposerBarProps extends ReaderResearchModeControls {
   screenshotLoading: boolean;
   selectedSessionRunning: boolean;
   historyOpen?: boolean;
+  selectedChapters?: SelectedQaChapterScope[];
+  onRemoveChapterScope?: (nodeId: string) => void;
+  onClearChapterScope?: () => void;
+  lockedSectionInfo?: QaComposerLockedSectionInfo | null;
   onDismissHistory?: () => void;
   onSubmit: (inputOverride?: string, onAccepted?: () => void) => void;
   onStop?: () => void;
@@ -102,43 +87,16 @@ export interface QaComposerBarProps extends ReaderResearchModeControls {
 }
 
 export function QaComposerBar({
-  l,
-  textareaRef,
-  composerInput,
-  hasBlocks,
-  selectedExcerpt,
-  attachments,
-  qaRagEnabled,
-  qaRetrievalMode,
-  qaScopeMode,
-  qaScopePaperIds,
-  qaScopePaperOptions,
-  qaScopeCategories = [],
-  qaQuickTemplates = [],
-  qaCustomResearchSkills = [],
-  activeResearchSkillId,
-  onSelectResearchSkill,
-  modelBaseUrl,
-  qaAnswerRenderMode,
-  qaReasoningEffort,
-  screenshotLoading,
-  selectedSessionRunning,
-  historyOpen = false,
-  onDismissHistory,
-  onSubmit,
-  onStop,
-  onQaRagEnabledChange,
-  onQaRetrievalModeChange,
-  onQaScopeChange,
-  onQaAnswerRenderModeChange,
-  onQaReasoningEffortChange,
-  onAppendSelectedExcerpt,
-  onSelectImageAttachments,
-  onSelectFileAttachments,
-  onAddAttachments,
-  onCaptureScreenshot,
-  onCancelCaptureScreenshot,
-  onRemoveAttachment,
+  l, textareaRef, composerInput, hasBlocks, selectedExcerpt, attachments,
+  qaRagEnabled, qaRetrievalMode, qaScopeMode, qaScopePaperIds, qaScopePaperOptions,
+  qaScopeCategories = [], qaQuickTemplates = [], qaCustomResearchSkills = [],
+  activeResearchSkillId, onSelectResearchSkill, modelBaseUrl, qaAnswerRenderMode,
+  qaReasoningEffort, screenshotLoading, selectedSessionRunning, historyOpen = false,
+  selectedChapters = [], onRemoveChapterScope, onClearChapterScope, lockedSectionInfo = null,
+  onDismissHistory, onSubmit, onStop, onQaRagEnabledChange, onQaRetrievalModeChange,
+  onQaScopeChange, onQaAnswerRenderModeChange, onQaReasoningEffortChange,
+  onAppendSelectedExcerpt, onSelectImageAttachments, onSelectFileAttachments,
+  onAddAttachments, onCaptureScreenshot, onCancelCaptureScreenshot, onRemoveAttachment,
 }: QaComposerBarProps) {
   const composerRef = useRef<HTMLDivElement | null>(null);
   const slashMenuRef = useRef<HTMLDivElement | null>(null);
@@ -165,7 +123,9 @@ export function QaComposerBar({
     const match = composerInput.value.match(/(?:^|\s)(@[a-zA-Z0-9]*)$/);
     if (!match) return [];
     const prefix = match[1].toLowerCase();
-    return AT_DIRECTIVE_HINTS.filter((item) => item.token.toLowerCase().startsWith(prefix));
+    return [CHAPTER_AT_DIRECTIVE_HINT, ...AT_DIRECTIVE_HINTS].filter((item) =>
+      item.token.toLowerCase().startsWith(prefix),
+    );
   }, [composerInput.value]);
   const slashItems = [
     ...matchingSkills.map((skill) => ({ ...skill, kind: 'skill' as const })),
@@ -358,17 +318,11 @@ export function QaComposerBar({
     : [];
   useEffect(() => {
     const composerElement = composerRef.current;
-    if (!composerElement) {
-      return undefined;
-    }
-    return observeComposerWidth(composerElement, setComposerWidth);
+    return composerElement ? observeComposerWidth(composerElement, setComposerWidth) : undefined;
   }, []);
   useEffect(() => {
-    if (!compactComposer) {
-      setCompactActionsOpen(false);
-    } else {
-      setWideResearchMenuOpen(false);
-    }
+    if (!compactComposer) setCompactActionsOpen(false);
+    else setWideResearchMenuOpen(false);
   }, [compactComposer]);
   useEffect(() => {
     if (historyOpen) {
@@ -378,29 +332,18 @@ export function QaComposerBar({
     }
   }, [historyOpen]);
   useEffect(() => {
-    if (!slashMenuOpen) {
-      return undefined;
-    }
-
+    if (!slashMenuOpen) return undefined;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-      if (
-        target &&
-        (slashMenuRef.current?.contains(target) ||
-          textareaRef.current?.contains(target))
-      ) {
-        return;
-      }
+      if (target && (slashMenuRef.current?.contains(target) || textareaRef.current?.contains(target))) return;
       setSlashMenuDismissed(true);
     };
-
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
         setSlashMenuDismissed(true);
       }
     };
-
     window.addEventListener('pointerdown', handlePointerDown);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
@@ -409,45 +352,23 @@ export function QaComposerBar({
     };
   }, [slashMenuOpen, textareaRef]);
   useEffect(() => {
-    if (!compactActionsOpen && !wideResearchMenuOpen) {
-      return undefined;
-    }
-
+    if (!compactActionsOpen && !wideResearchMenuOpen) return undefined;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-
-      if (target && compactActionsMenuRef.current?.contains(target)) {
-        return;
-      }
-      if (target && wideResearchMenuRef.current?.contains(target)) {
-        return;
-      }
-
+      if (target && (compactActionsMenuRef.current?.contains(target) || wideResearchMenuRef.current?.contains(target))) return;
       setCompactActionsOpen(false);
       setWideResearchMenuOpen(false);
     };
-
     window.addEventListener('pointerdown', handlePointerDown);
-
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
-    };
+    return () => window.removeEventListener('pointerdown', handlePointerDown);
   }, [compactActionsOpen, wideResearchMenuOpen]);
 
   useLayoutEffect(() => {
     const textareaElement = textareaRef.current;
-
-    if (!textareaElement) {
-      return;
-    }
-
-    if (composerInput.isComposingRef.current) return;
+    if (!textareaElement || composerInput.isComposingRef.current) return;
     const scrollTop = textareaElement.scrollTop;
     textareaElement.style.height = 'auto';
-    textareaElement.style.height = `${Math.min(
-      textareaElement.scrollHeight,
-      CHAT_COMPOSER_MAX_TEXTAREA_HEIGHT,
-    )}px`;
+    textareaElement.style.height = `${Math.min(textareaElement.scrollHeight, CHAT_COMPOSER_MAX_TEXTAREA_HEIGHT)}px`;
     textareaElement.scrollTop = scrollTop;
   }, [composerWidth, composerInput.value, composerInput.isComposingRef, textareaRef]);
 
@@ -484,7 +405,7 @@ export function QaComposerBar({
           ) : matchingAtDirectives.length > 0 && !historyOpen ? (
             <QaAtDirectiveMenu
               l={l}
-              items={matchingAtDirectives}
+              items={matchingAtDirectives as unknown as typeof AT_DIRECTIVE_HINTS}
               onSelectToken={(token) => {
                 const nextVal = composerInput.value.replace(/(^|\s)@[a-zA-Z0-9]*$/, `$1${token} `);
                 composerInput.setValue(nextVal);
@@ -495,6 +416,72 @@ export function QaComposerBar({
 
           {screenshotLoading && onCancelCaptureScreenshot ? (
             <QaScreenshotCaptureBanner l={l} onCancel={onCancelCaptureScreenshot} />
+          ) : null}
+
+          {selectedChapters.length > 0 || lockedSectionInfo ? (
+            <div
+              role="region"
+              data-testid="qa-chapter-scope-strip"
+              aria-label={l('章节范围', 'Chapter scope')}
+              className="mb-2 flex flex-wrap items-center gap-1.5"
+            >
+              {selectedChapters.map((chapter) => {
+                const pageRange = formatOutlineNodePageRange(chapter);
+                return (
+                  <span
+                    key={chapter.nodeId}
+                    data-testid="qa-chapter-scope-pill"
+                    data-node-id={chapter.nodeId}
+                    className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)]"
+                  >
+                    <BookOpen className="h-3 w-3 shrink-0" strokeWidth={1.8} />
+                    <span className="max-w-[180px] truncate">{chapter.title}</span>
+                    {pageRange ? (
+                      <span className="shrink-0 tabular-nums text-[var(--pq-text-muted)]">
+                        {pageRange}
+                      </span>
+                    ) : null}
+                    {onRemoveChapterScope ? (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveChapterScope(chapter.nodeId)}
+                        aria-label={l(
+                          `移除章节范围：${chapter.title}`,
+                          `Remove chapter scope: ${chapter.title}`,
+                        )}
+                        className="ml-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--pq-accent)] transition hover:bg-[var(--pq-hover)]"
+                      >
+                        <X className="h-3 w-3" strokeWidth={2} />
+                      </button>
+                    ) : null}
+                  </span>
+                );
+              })}
+              {lockedSectionInfo?.cachingActive ? (
+                <span
+                  data-testid="qa-prefix-cache-badge"
+                  title={l(
+                    `已锁定单章前缀缓存精读：${lockedSectionInfo.title}（约 ${lockedSectionInfo.tokenEstimate.toLocaleString()} tokens）`,
+                    `Prefix-cached deep read locked on "${lockedSectionInfo.title}" (~${lockedSectionInfo.tokenEstimate.toLocaleString()} tokens)`,
+                  )}
+                  className="inline-flex items-center gap-1 rounded-full border border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] bg-[var(--pq-success-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-success)]"
+                >
+                  <Sparkles className="h-3 w-3 shrink-0" strokeWidth={1.8} />
+                  <span>{l('前缀缓存精读', 'Prefix-Cached Deep Read')}</span>
+                </span>
+              ) : null}
+              {selectedChapters.length > 0 && onClearChapterScope ? (
+                <button
+                  type="button"
+                  data-testid="qa-chapter-scope-clear"
+                  onClick={onClearChapterScope}
+                  aria-label={l('清除章节范围', 'Clear chapter scope')}
+                  className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)] transition hover:border-[var(--pq-border-strong)] hover:text-[var(--pq-text)]"
+                >
+                  {l('清除', 'Clear')}
+                </button>
+              ) : null}
+            </div>
           ) : null}
 
           {activeSkill ? (

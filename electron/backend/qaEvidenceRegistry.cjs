@@ -30,17 +30,54 @@ function trimToTokens(text, budget) {
   return value.slice(0, low);
 }
 
+const DEFAULT_CONTEXT_WINDOW_FALLBACK = 64_000;
+const SHORT_DOC_MAX_EVIDENCE_TOKENS = 16_000;
+const LONG_DOC_MAX_EVIDENCE_TOKENS = 32_000;
+const LONG_DOC_MIN_CONTEXT_WINDOW = 64_000;
+
+/**
+ * Resolve effective context window and evidence token ceiling.
+ * - Unconfigured `contextWindow` falls back safely to 64,000 so trimming is never disabled.
+ * - Long documents with effective `contextWindow >= 64,000` scale up to a strict 32,000-token
+ *   ceiling (against Context Rot), while normal short papers stay capped at 16,000.
+ * @param {Record<string, any>} [options]
+ */
+function resolveEvidenceBudget(options = {}) {
+  const finite = (value, fallback = 0) => (Number.isFinite(value) ? Math.max(0, value) : fallback);
+  const hasExplicitContextWindow = Number.isFinite(options.contextWindow) && options.contextWindow > 0;
+  const effectiveContextWindow = hasExplicitContextWindow
+    ? Math.trunc(options.contextWindow)
+    : DEFAULT_CONTEXT_WINDOW_FALLBACK;
+  const pageCount = Number.isFinite(Number(options.pageCount)) && Number(options.pageCount) > 0
+    ? Math.trunc(Number(options.pageCount))
+    : null;
+  const isLongDocument = options.isLongDocument === true || (pageCount !== null && pageCount >= 50);
+  const useLongDocCeiling = isLongDocument && effectiveContextWindow >= LONG_DOC_MIN_CONTEXT_WINDOW;
+  const ceiling = useLongDocCeiling ? LONG_DOC_MAX_EVIDENCE_TOKENS : SHORT_DOC_MAX_EVIDENCE_TOKENS;
+  const remainingContextTokens = Number.isFinite(options.remainingContextTokens)
+    ? Math.max(0, options.remainingContextTokens)
+    : Math.max(0, effectiveContextWindow - finite(options.usedContextTokens) - finite(options.reservedOutputTokens));
+  const windowBudget = Math.min(ceiling, Math.floor(remainingContextTokens * 0.6));
+  const maxEvidenceTokens = Number.isFinite(options.maxEvidenceTokens)
+    ? Math.min(LONG_DOC_MAX_EVIDENCE_TOKENS, Math.floor(Math.max(0, options.maxEvidenceTokens)))
+    : windowBudget;
+  return {
+    maxEvidenceTokens,
+    effectiveContextWindow,
+    remainingContextTokens,
+    isLongDocument,
+    ceiling,
+    usedFallbackContextWindow: !hasExplicitContextWindow,
+  };
+}
+
 /**
  * One instance per QA turn. Seed IDs are reassigned in input order; only
  * anchored document chunks can consume IDs or evidence budget.
  */
 function createEvidenceRegistry(options = {}) {
-  const finite = (value, fallback = 0) => Number.isFinite(value) ? Math.max(0, value) : fallback;
-  const windowBudget = Number.isFinite(options.contextWindow)
-    ? Math.floor(finite(options.remainingContextTokens,
-      Math.max(0, options.contextWindow - finite(options.usedContextTokens) - finite(options.reservedOutputTokens))) * 0.6)
-    : 16_000;
-  const maxEvidenceTokens = Math.floor(finite(options.maxEvidenceTokens, windowBudget));
+  const resolvedBudget = resolveEvidenceBudget(options);
+  const { maxEvidenceTokens, effectiveContextWindow, isLongDocument } = resolvedBudget;
   const byKey = new Map();
   const byId = new Map();
   const noteByKey = new Map();
@@ -190,9 +227,26 @@ function createEvidenceRegistry(options = {}) {
     listCitations() { return Array.from(byId.values(), (citation) => ({ ...citation })); },
     listNoteCitations() { return Array.from(noteById.values(), (citation) => ({ ...citation })); },
     getBudget() {
-      return { maxEvidenceTokens, usedEvidenceTokens, remainingEvidenceTokens: maxEvidenceTokens - usedEvidenceTokens };
+      return {
+        maxEvidenceTokens,
+        usedEvidenceTokens,
+        remainingEvidenceTokens: maxEvidenceTokens - usedEvidenceTokens,
+        effectiveContextWindow,
+        isLongDocument,
+      };
     },
   };
 }
 
-module.exports = { createEvidenceRegistry, canonicalDocumentKey, cleanQuery, estimateTokens, trimToTokens };
+module.exports = {
+  createEvidenceRegistry,
+  resolveEvidenceBudget,
+  canonicalDocumentKey,
+  cleanQuery,
+  estimateTokens,
+  trimToTokens,
+  DEFAULT_CONTEXT_WINDOW_FALLBACK,
+  SHORT_DOC_MAX_EVIDENCE_TOKENS,
+  LONG_DOC_MAX_EVIDENCE_TOKENS,
+  LONG_DOC_MIN_CONTEXT_WINDOW,
+};

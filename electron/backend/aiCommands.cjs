@@ -1,6 +1,15 @@
 const { runAdaptiveQaLoop } = require('./qaAgenticLoop.cjs');
 const { resolveRerankSettings } = require('./appSettings.cjs');
 const { rerankCandidates, testRerankEndpoint } = require('./rag/rerank.cjs');
+const {
+  OVERVIEW_PROGRESS_EVENT,
+  estimateDocumentOverview,
+  exportOverviewToNote,
+  generateDocumentOverview,
+  getDocumentOverview,
+  isDocumentExcluded,
+  pauseDocumentOverview,
+} = require('./rag/overview.cjs');
 const { stripUnclosedThinkTags } = require('../../src/shared/blockReparseSanitizer.cjs');
 const {
   translateBlocksMicrosoftFree,
@@ -567,15 +576,225 @@ function documentContext(options) {
 const qaMessages = buildQaMessages;
 const {
   groupSynthesisSourcesByPaper,
+  groupSynthesisSourcesByNode,
+  shouldUseSynthesisMapReduce,
   buildSynthesisMapPrompt,
+  buildSingleDocSynthesisMapPrompt,
   parseAndValidateSynthesisMapOutput,
+  parseAndValidateSingleDocMapOutput,
   buildSynthesisReducePrompt,
   verifyAndBackfillSynthesisReduce,
 } = require('../../src/shared/qaSynthesisMapReduce.cjs');
 
+/**
+ * Run provenance-preserving synthesis Map-Reduce for either multi-paper comparison
+ * (`groupingMode === 'paper'`) or single long-document chapter-grouped synthesis
+ * (`groupingMode === 'node'`), emitting per-chapter progress events for long documents.
+ *
+ * @param {Record<string, any>} options
+ * @param {AbortSignal | undefined} signal
+ * @param {(payload: Record<string, any>) => void} streamEvent
+ */
 async function runSynthesisMapReduce(options, signal, streamEvent) {
   const sources = Array.isArray(options.synthesisSources) ? options.synthesisSources : [];
+  if (sources.length === 0) return null;
+
   const paperIds = new Set(sources.map((source) => String(source?.paperId ?? '').trim()).filter(Boolean));
+  const explicitScope = cleanString(
+    options.qaScopeMode ?? options.scopeMode ?? options.adaptiveRetrieval?.scopeMode,
+  ).toLowerCase();
+  const effectiveScope = explicitScope || (paperIds.size >= 2 ? 'selected' : 'current');
+  const decision = shouldUseSynthesisMapReduce({
+    scopeMode: effectiveScope,
+    paperIds: [...paperIds],
+    isLongDocument: Boolean(options.isLongDocument || options.longDocument?.isLongDocument),
+    pageCount: options.pageCount ?? options.longDocument?.pageCount,
+    totalChunkCount: options.totalChunkCount ?? options.longDocument?.totalChunkCount,
+    sources,
+    command: options.researchSkillId ?? options.command,
+  });
+
+  if (!decision.enabled || decision.groupingMode === 'none') return null;
+
+  if (decision.groupingMode === 'node') {
+    const grouped = groupSynthesisSourcesByNode(sources, {
+      tokenBudget: options.synthesisTokenBudget,
+      paperId: cleanString(options.paperId) || [...paperIds][0] || 'current-document',
+      paperTitle: cleanString(options.title || options.paperTitle),
+    });
+    if (grouped.groups.length === 0 || (grouped.groups.length < 2 && grouped.batches.length < 2)) {
+      return null;
+    }
+
+    const totalChapters = grouped.groups.length;
+    const chapterIndexByGroupId = new Map(
+      grouped.groups.map((group, idx) => [group.groupId, idx + 1]),
+    );
+    /** @type {Map<string, { groupId: string; nodeId: string; chapterTitle: string; pageStart: number | null; pageEnd: number | null; paperId: string; paperTitle: string; claims: Array<{ dimension: string; statement: string; sourceIds: string[]; condition?: string; limit?: string }> }>} */
+    const mergedRecordsByGroupId = new Map();
+
+    for (const batch of grouped.batches) {
+      if (signal?.aborted) throw Object.assign(new Error('QA request aborted'), { name: 'AbortError' });
+
+      for (const group of batch.groups) {
+        streamEvent({
+          kind: 'synthesis_chapter_progress',
+          type: 'synthesis_chapter_progress',
+          chapterIndex: chapterIndexByGroupId.get(group.groupId) ?? 1,
+          totalChapters,
+          nodeId: group.nodeId,
+          chapterTitle: group.chapterTitle,
+          status: 'running',
+          claimCount: 0,
+        });
+      }
+
+      const allowedByGroup = Object.fromEntries(batch.groups.map((group) => [
+        group.groupId,
+        group.sources.map((source) => source.sourceId),
+      ]));
+
+      let response;
+      try {
+        response = await openAiChat(options, [
+          {
+            role: 'system',
+            content: buildSingleDocSynthesisMapPrompt({
+              question: options.question,
+              responseLanguage: options.responseLanguage,
+              paperTitle: options.title || options.paperTitle,
+            }),
+          },
+          { role: 'user', content: JSON.stringify(batch.groups) },
+        ], {
+          responseFormat: { type: 'json_object' },
+          signal,
+          timeoutMs: options.timeoutMs ?? QA_STREAM_TIMEOUT_MS,
+          maxRetries: 0,
+        });
+      } catch (error) {
+        if (!signal?.aborted) {
+          for (const group of batch.groups) {
+            streamEvent({
+              kind: 'synthesis_chapter_progress',
+              type: 'synthesis_chapter_progress',
+              chapterIndex: chapterIndexByGroupId.get(group.groupId) ?? 1,
+              totalChapters,
+              nodeId: group.nodeId,
+              chapterTitle: group.chapterTitle,
+              status: 'failed',
+              claimCount: 0,
+            });
+          }
+        }
+        throw error;
+      }
+
+      const parsed = parseAndValidateSingleDocMapOutput(pickChatText(response), allowedByGroup);
+      const parsedByGroupId = new Map();
+      for (const record of parsed.groups) {
+        parsedByGroupId.set(record.groupId, record);
+      }
+
+      for (const group of batch.groups) {
+        const record = parsedByGroupId.get(group.groupId);
+        if (record && record.claims.length > 0) {
+          const existing = mergedRecordsByGroupId.get(group.groupId);
+          if (existing) {
+            existing.claims.push(...record.claims);
+          } else {
+            mergedRecordsByGroupId.set(group.groupId, {
+              ...record,
+              chapterTitle: record.chapterTitle || group.chapterTitle,
+              pageStart: record.pageStart ?? group.pageStart,
+              pageEnd: record.pageEnd ?? group.pageEnd,
+              paperId: record.paperId || group.paperId,
+              paperTitle: record.paperTitle || group.paperTitle,
+              claims: [...record.claims],
+            });
+          }
+        }
+        streamEvent({
+          kind: 'synthesis_chapter_progress',
+          type: 'synthesis_chapter_progress',
+          chapterIndex: chapterIndexByGroupId.get(group.groupId) ?? 1,
+          totalChapters,
+          nodeId: group.nodeId,
+          chapterTitle: group.chapterTitle,
+          status: 'done',
+          claimCount: record?.claims?.length ?? 0,
+        });
+      }
+    }
+
+    if (signal?.aborted) throw Object.assign(new Error('QA request aborted'), { name: 'AbortError' });
+    const mapRecords = [...mergedRecordsByGroupId.values()];
+    if (mapRecords.length === 0) return null;
+
+    const sourceRegistry = [];
+    const seenRegistryKeys = new Set();
+    for (const record of mapRecords) {
+      for (const claim of Array.isArray(record?.claims) ? record.claims : []) {
+        for (const sourceId of Array.isArray(claim?.sourceIds) ? claim.sourceIds : []) {
+          const key = `${record.groupId}/${sourceId}`;
+          if (seenRegistryKeys.has(key)) continue;
+          seenRegistryKeys.add(key);
+          sourceRegistry.push({
+            groupId: record.groupId,
+            nodeId: record.nodeId,
+            chapterTitle: record.chapterTitle,
+            pageStart: record.pageStart,
+            pageEnd: record.pageEnd,
+            paperId: record.paperId,
+            paperTitle: record.paperTitle,
+            sourceId,
+          });
+        }
+      }
+    }
+
+    const reduceResponse = await openAiChat(options, [
+      {
+        role: 'system',
+        content: buildSynthesisReducePrompt({
+          question: options.question,
+          mapRecords,
+          responseLanguage: options.responseLanguage,
+          groupingMode: 'node',
+        }),
+      },
+      { role: 'user', content: JSON.stringify({ groups: mapRecords, sourceRegistry }) },
+    ], { signal, timeoutMs: options.timeoutMs ?? QA_STREAM_TIMEOUT_MS, maxRetries: 0 });
+
+    const checked = verifyAndBackfillSynthesisReduce(pickChatText(reduceResponse), mapRecords);
+    const finalCitations = sources.map((source) => {
+      if (!source || typeof source !== 'object' || !Object.prototype.hasOwnProperty.call(source, 'text')) {
+        return source;
+      }
+      const { text: _synthesisText, ...citation } = source;
+      return citation;
+    });
+    const retrievalTrace = {
+      mode: 'adaptive',
+      groupingMode: 'node',
+      chapterCount: grouped.groups.length,
+      roundsUsed: grouped.batches.length + 1,
+      maxRounds: grouped.batches.length + 1,
+      toolCallCount: 0,
+      totalEvidenceCount: grouped.groups.reduce((sum, group) => sum + group.sources.length, 0),
+      totalDurationMs: 0,
+      stopReason: 'synthesis-map-reduce',
+      steps: [],
+      roundNotes: [],
+      provenanceSummary: checked.provenanceSummary,
+    };
+    streamEvent({ kind: 'citations_snapshot', citations: finalCitations });
+    streamEvent({ kind: 'delta', text: checked.augmentedText });
+    streamEvent({ kind: 'done', finalCitations, retrievalTrace, provenanceSummary: checked.provenanceSummary });
+    return { answer: checked.augmentedText, finalCitations, retrievalTrace, provenanceSummary: checked.provenanceSummary };
+  }
+
+  // Multi-paper Map-Reduce (existing behavior preserved verbatim).
   if (paperIds.size < 2) return null;
   const grouped = groupSynthesisSourcesByPaper(sources, {
     tokenBudget: options.synthesisTokenBudget,
@@ -644,7 +863,7 @@ async function runSynthesisMapReduce(options, signal, streamEvent) {
 }
 
 function createAiCommands(context) {
-  const { appSettings, ragStore, store } = context;
+  const { appSettings, noteStore, ragStore, store } = context;
 
   function resolveLlmFallbackConfig(rawConfig) {
     if (!rawConfig || typeof rawConfig !== 'object') return null;
@@ -1970,15 +2189,210 @@ function buildQwenMtRequest(options, text) {
       return getAllowedChunkContext(request);
     },
 
+    /** @param {Record<string, any>} [payload] */
+    async rag_estimate_document_overview(payload) {
+      const req = payload?.request && typeof payload.request === 'object'
+        ? payload.request
+        : (payload?.options && typeof payload.options === 'object' ? payload.options : (payload ?? {}));
+      const excluded = excludedRagKeys();
+      for (const key of Array.isArray(req?.excludedDocumentKeys) ? req.excludedDocumentKeys : []) {
+        excluded.add(key);
+      }
+      return estimateDocumentOverview({
+        ragStore,
+        documentKey: req.documentKey,
+        sourceType: req.sourceType,
+        docType: req.docType,
+        modelKey: req.modelKey,
+        includeCompleted: req.includeCompleted === true,
+        excludeRoles: req.excludeRoles,
+        excludedDocumentKeys: [...excluded],
+      });
+    },
+
+    /** @param {Record<string, any>} [payload] @param {any} [event] */
+    async rag_generate_document_overview(payload, event) {
+      const req = payload?.request && typeof payload.request === 'object'
+        ? payload.request
+        : (payload?.options && typeof payload.options === 'object' ? payload.options : (payload ?? {}));
+      const requestId = cleanString(payload?.requestId) || cleanString(req?.requestId) || crypto.randomUUID();
+      const rawLlm = req?.llmConfig && typeof req.llmConfig === 'object'
+        ? req.llmConfig
+        : (req?.options && typeof req.options === 'object' ? req.options : {});
+      const llmConfig = resolveLlmFallbackConfig(rawLlm) ?? rawLlm;
+      const excluded = excludedRagKeys();
+      for (const key of Array.isArray(req?.excludedDocumentKeys) ? req.excludedDocumentKeys : []) {
+        excluded.add(key);
+      }
+
+      const sender = event?.sender;
+      const controller = new AbortController();
+      const onSenderDestroyed = () => controller.abort();
+      if (typeof sender?.isDestroyed === 'function' && sender.isDestroyed()) {
+        controller.abort();
+      } else if (typeof sender?.once === 'function') {
+        sender.once('destroyed', onSenderDestroyed);
+      }
+
+      const safeEmitProgress = (progress) => {
+        if (!sender) return;
+        if (typeof sender.isDestroyed === 'function' && sender.isDestroyed()) {
+          controller.abort();
+          return;
+        }
+        sender.send?.('paperquay:event', OVERVIEW_PROGRESS_EVENT, {
+          requestId,
+          documentKey: cleanString(req.documentKey),
+          ...progress,
+        });
+      };
+
+      try {
+        return await generateDocumentOverview({
+          ragStore,
+          documentKey: req.documentKey,
+          sourceType: req.sourceType,
+          docType: req.docType,
+          paperTitle: req.paperTitle,
+          llmConfig,
+          modelKey: req.modelKey ?? llmConfig?.model,
+          responseLanguage: req.responseLanguage,
+          concurrency: req.concurrency,
+          forceRegenerate: req.forceRegenerate === true,
+          requestId,
+          signal: controller.signal,
+          onProgress: safeEmitProgress,
+          excludedDocumentKeys: [...excluded],
+          excludeRoles: req.excludeRoles,
+          timeoutMs: req.timeoutMs,
+          chatRequestImpl: context?.overviewChatRequestImpl ?? context?.chatRequestImpl,
+        });
+      } finally {
+        if (typeof sender?.removeListener === 'function') {
+          sender.removeListener('destroyed', onSenderDestroyed);
+        } else if (typeof sender?.off === 'function') {
+          sender.off('destroyed', onSenderDestroyed);
+        }
+      }
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_pause_document_overview(payload) {
+      const requestId = cleanString(payload?.requestId) || cleanString(payload?.request?.requestId);
+      return pauseDocumentOverview(requestId);
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_get_document_overview(payload) {
+      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
+      const excluded = excludedRagKeys();
+      for (const key of Array.isArray(req?.excludedDocumentKeys) ? req.excludedDocumentKeys : []) {
+        excluded.add(key);
+      }
+      return getDocumentOverview({
+        ragStore,
+        documentKey: req.documentKey,
+        sourceType: req.sourceType,
+        excludeRoles: req.excludeRoles,
+        excludedDocumentKeys: [...excluded],
+      });
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_export_overview_to_note(payload) {
+      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
+      const excluded = excludedRagKeys();
+      for (const key of Array.isArray(req?.excludedDocumentKeys) ? req.excludedDocumentKeys : []) {
+        excluded.add(key);
+      }
+      // Strictly writes to PaperQuay SQLite noteStore ONLY (ADR-0002) — never touches noteVault.
+      return exportOverviewToNote({
+        ragStore,
+        noteStore,
+        paperId: req.paperId,
+        paperTitle: req.paperTitle,
+        documentKey: req.documentKey,
+        sourceType: req.sourceType,
+        locale: req.locale,
+        folderId: req.folderId,
+        tags: req.tags,
+        excludedDocumentKeys: [...excluded],
+      });
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_get_document_outline_tree(payload) {
+      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
+      const excluded = excludedRagKeys();
+      for (const key of Array.isArray(req?.excludedDocumentKeys) ? req.excludedDocumentKeys : []) {
+        excluded.add(key);
+      }
+      const emptyOutline = {
+        document: null,
+        nodes: [],
+        totalCount: 0,
+        hasMore: false,
+        nextOffset: null,
+        structureSource: 'none',
+        structureConfidence: 0,
+        isLongDocument: false,
+        outlinePreferred: false,
+        pageCount: 0,
+        docType: 'paper',
+      };
+      if (isDocumentExcluded(req?.documentKey, excluded)) {
+        return { ...emptyOutline, structureSource: 'excluded', excluded: true };
+      }
+      if (!ragStore || typeof ragStore.getDocumentOutlineTree !== 'function') {
+        return { ...emptyOutline, structureSource: 'unavailable' };
+      }
+      const result = await Promise.resolve(ragStore.getDocumentOutlineTree({
+        ...req,
+        excludedDocumentKeys: [...excluded],
+      }));
+      if (isDocumentExcluded(req?.documentKey, excludedRagKeys())) {
+        return { ...emptyOutline, structureSource: 'excluded', excluded: true };
+      }
+      return result ?? emptyOutline;
+    },
+
+    /** @param {Record<string, any>} [payload] */
+    async rag_set_long_doc_override(payload) {
+      const req = payload?.request && typeof payload.request === 'object' ? payload.request : (payload ?? {});
+      const excluded = excludedRagKeys();
+      if (isDocumentExcluded(req?.documentKey, excluded)) {
+        throw createCodedAiError(
+          'RAG_DOCUMENT_EXCLUDED',
+          `Document "${cleanString(req?.documentKey)}" is excluded from RAG (rag_enabled = 0).`,
+        );
+      }
+      if (!ragStore || typeof ragStore.setDocumentLongDocOverride !== 'function') {
+        return {
+          ok: false,
+          supported: false,
+          documentKey: cleanString(req?.documentKey),
+          sourceType: cleanString(req?.sourceType) || 'mineru-markdown',
+          override: req?.override ?? null,
+        };
+      }
+      return Promise.resolve(ragStore.setDocumentLongDocOverride({
+        documentKey: req.documentKey,
+        ...(req.sourceType ? { sourceType: req.sourceType } : {}),
+        override: req.override,
+      }));
+    },
+
   };
 
   return commands;
 }
 
 module.exports = {
+  OVERVIEW_PROGRESS_EVENT,
   PROMPT_REGISTRY,
   SUMMARY_PROMPT_VERSION,
   createAiCommands,
+  runSynthesisMapReduce,
   buildAcademicTranslationPrompt,
   buildBatchTranslationPrompt,
   buildBlockReparseSystemPrompt,

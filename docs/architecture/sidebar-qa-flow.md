@@ -1,6 +1,6 @@
 # 侧边栏问答：检索与回答流程
 
-> 核对基线：`0.10.0`，2026-12-27。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9 工具自适应多轮检索、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
+> 核对基线：`0.11.0`，2026-12-27。对象是阅读器右侧 `AssistantSidebar` 的“问答 / Chat”面板（含脱离浮动窗口）、9–11 工具自适应多轮检索、单篇/多篇保溯源 Map-Reduce、侧边栏科研技能层（Research Skills），以及底层 SQLite 会话存储 `qa_sessions` / `qa_messages` / `qa_search_fts`。
 >
 > 主要入口：`src/features/reader/AssistantSidebar.tsx` → `src/features/reader/assistantSidebarChat.tsx`（拆分至 `src/features/reader/chat/*.tsx`）→ `src/features/reader/hooks/useReaderQa.ts`（拆分至 `useQaSessions.ts`、`useQaCitations.ts`、`useQaStreaming.ts`、`qaHookHelpers.ts`；会话持久化经 `src/services/qaSessions.ts` → `electron/backend/qaSessionStore.cjs`）。检索与上下文装配在 `src/services/localRag.ts`、`src/features/reader/readerRag.ts`、`src/services/qaQueryRewrite.ts`、`electron/backend/rag/retrieval.cjs`；回答、多轮循环与多篇 Map-Reduce 在主进程 `electron/backend/aiCommands.cjs`、`electron/backend/qaAgenticLoop.cjs`、`electron/backend/qaRetrievalToolbox.cjs`、`electron/backend/prompts/qaPrompt.cjs` 与 `electron/backend/openAiTransport.cjs` / `sseStreamParser.cjs`。
 
@@ -99,6 +99,8 @@ flowchart TD
 > **v0.8.2–v0.9.0 长文档增量演进**：`resolveLocalRag()` 按 `(documentKey, sourceSignature, extractorVersion)` 缓存 `PreparedRagDocument`（24 条 LRU）避免每次提问同步重分块；`ensurePreparedSourceIndexed()` 升级为两阶段状态机（Phase 1 `rag_index_document_lexical` 落盘即置 `lexical_ready_at` 开放 FTS/精确/读页检索 → Phase 2 按当前阅读页所在章优先、Provider 动态分批 + 默认并发 `3` AIMD 429 降速回填 `rag_attach_chunk_vectors`，并按 `content_hash` 复用既有向量）；聊天区 `QaComposerBar` 内嵌 `RagIndexProgressBanner` 实时展示逐批进度并支持 `ai_cancel_embedding` 跨 IPC 立即中止在途请求；大 PDF 的 `pdf-text` 路径经主进程 `pdf_extract_text_pages` 分片流式提取，纯 `pdf-text` 引用点击 `[Sn]` 自动回退切回阅读态跳页。
 >
 > **v0.10.0 长文档 Phase 2 演进**：`rag_chunks_fts` 迁至双列 `unicode61 + app_bigram_edge`（`body` 1.0 + `section_path` 0.35，500 块/批后台无损重建）并按分层 `AND → OR` 检索；向量/FTS/精确三路统一支持 `pageStart`/`pageEnd`/`sectionIds`/`sectionPathPrefix` 范围过滤；单篇 RRF 池扩至 Top-35..40 后接入 `electron/backend/rag/rerank.cjs` 分层精排（原生 `/rerank` HTTP API + 独立 `enc:v2:` 密钥 + 可选 LLM Listwise 列表重排降级，异常无缝回退 RRF），重排后执行 1-hop `rag_chunk_xrefs` 补全（≤4 条 / 1,200 tok）与同子节有界 Auto-Merge（≤1,200 tok）；强 BM25 或明确公式/图表信号短路跳过多余 `rewriteQaQueryIfNeeded`。
+>
+> **v0.11.0 长文档 Phase 3 & Phase 4 收官演进**：`src/shared/longDocOutline.cjs` 确定性建树落盘 `rag_documents`/`rag_nodes`/`rag_nodes_fts` 与 `rag_chunks.node_id`；`qaRetrievalToolbox.cjs` 扩展为长文档 11 工具（分页 `get_paper_outline`、范围 `search_evidence`、5 页/4K tok `read_paper_pages`、新增 `read_section` 与异步缓存 `list_paper_figures_and_tables`）；`qaAgenticLoop.cjs` 对长文档动态缩放至 5–6 轮 / 18 次工具 / 32K 证据硬顶（含 64K 未配置窗口兜底、超 2 轮工具输出折叠、未查大纲一次性引导与 `adaptive` 多轮指代消解）；`qaSynthesisMapReduce.cjs` 支持单篇长文档按章分组 Map-Reduce 并实时流式推送章节进度；`electron/backend/rag/overview.cjs` 与 `LongDocOverviewPanel` 提供按需预估、可暂停续跑的两层章节总览与带 `paperquay://anchor` 的 PaperQuay 笔记导出；阅读器 `PdfOutlinePanel`/`QaComposerBar` 支持章节范围胶囊、`@chapter` 指令及锁定单章（≤20K tok）Prompt Caching 前缀与跨章 RAG 去重。
 
 ## 流程分解
 

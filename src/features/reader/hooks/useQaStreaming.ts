@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { getAppSettingsSecretsSnapshot } from '../../../app/settings/appSettingsCache';
 import { getQaResearchSkill, parseQaResearchSkillCommand } from '../../../shared/qaResearchSkills.cjs';
 import { auditQaAssistantResponse, normalizeQaResearchCard } from '../readerQaEvidenceAudit';
-import { readLocalBinaryFile } from '../../../services/desktop';
+import * as desktopService from '../../../services/desktop';
 import { buildReaderRagDocumentKey, buildSynthesisSources, trimDocumentTextToTokenBudget } from '../readerRag';
 import { expandQuickTemplateCommand, resolveQaDirectives } from '../readerQaCommands';
 import { askDocumentOpenAICompatibleStream } from '../../../services/qa';
@@ -18,8 +18,9 @@ import { buildMineruMarkdownDocument, extractPdfTextByPdfJs } from '../../../ser
 import { buildAdaptiveRetrievalOptions } from '../adaptiveQaPayload';
 import { hasReaderQaTab, useReaderQaStore } from '../../../stores/useReaderQaStore';
 import type {
-  DocumentChatAttachment, DocumentChatMessage, QaRetrievalMode,
-  RagRetrievalRangeFilter, RagRetrievalResult, ReaderQaScopeMode,
+  DocumentChatAttachment, DocumentChatMessage, LockedSectionContextPrefix, QaRetrievalMode,
+  RagDocumentOutlineTreeResponse, RagOutlineTreeNode, RagRetrievalRangeFilter, RagRetrievalResult,
+  ReaderQaScopeMode, SelectedQaChapterScope,
 } from '../../../types/reader';
 import { createQaSession } from '../documentReaderShared';
 import { removeFailedQaAssistantPlaceholder } from '../documentReaderQaSessions';
@@ -33,11 +34,12 @@ import type { ReaderDocumentApi } from './useReaderDocument';
 import type { ReaderSummaryApi } from './useReaderSummary';
 import type { QaSessionsApi } from './useQaSessions';
 import {
-  attachRetrievalMetadataToQaContext, buildQaEmbeddingConfig, buildQaPendingTurn,
-  buildQaRerankConfig, buildRangeFilterFromQaDirectives, computeQaTokenBudget,
-  createQaAdaptiveStreamTracker, extractRetrievalTraceMetadata, formatQaSuccessStatus,
-  loadQaDocumentTexts, resetQaRetrievalUi, resolveQaQueryWithShortCircuit,
-  validateQaTurnPreconditions,
+  applyLockedSectionToQaPayload, attachRetrievalMetadataToQaContext,
+  buildQaEmbeddingConfig, buildQaPendingTurn, buildQaRerankConfig,
+  computeQaTokenBudget, createQaAdaptiveStreamTracker,
+  extractRetrievalTraceMetadata, formatQaSuccessStatus, loadQaDocumentTexts, resetQaRetrievalUi,
+  resolveLongDocTurnMeta, resolveLongDocTurnScopeAndPrefix, resolveQaQueryWithShortCircuit,
+  shouldEnableQaSynthesisMapReduce, validateQaTurnPreconditions,
 } from './qaHookHelpers';
 
 export function useQaStreaming(
@@ -71,6 +73,8 @@ export function useQaStreaming(
         signal?: AbortSignal;
         historyMessages?: DocumentChatMessage[];
         rangeFilter?: RagRetrievalRangeFilter | null;
+        lockedSection?: LockedSectionContextPrefix | null;
+        chapterScopeLabels?: string[];
       },
     ) => {
       const ragEnabledForQa =
@@ -110,11 +114,11 @@ export function useQaStreaming(
       const rerankApiKey = readerApiConfig?.rerankApiKey?.trim() || getAppSettingsSecretsSnapshot()?.rerankApiKey || '';
       const rerankConfig = buildQaRerankConfig(settings, rerankApiKey, activeQaPreset);
 
-      // 决策 D3 + R3 强信号短路：含显式公式/图表/章节定位或本地强 BM25 命中时跳过 LLM 改写。
+      // 决策 D3 + R3/R4 强信号短路：单轮与自适应模式均启用多轮指代改写，但含显式公式/图表/章节或强 BM25 时短路。
       let retrievalQuestion = question;
       let rewrittenQuery: string | undefined;
       let queryRewriteSkippedReason: string | undefined;
-      if (effectiveRetrievalMode !== 'adaptive' && ragEnabledForQa && embeddingConfigured && activeQaPreset && options?.historyMessages?.length) {
+      if (ragEnabledForQa && embeddingConfigured && activeQaPreset && options?.historyMessages?.length) {
         const queryDecision = await resolveQaQueryWithShortCircuit({
           question,
           history: options.historyMessages.map((msg) => ({ role: msg.role, content: msg.content })),
@@ -173,7 +177,7 @@ export function useQaStreaming(
               deps: {
                 createItem: (paper) => createNativeLibraryWorkspaceItem(paper, libraryStorageDir),
                 loadLibraryPreviewBlocks,
-                readLocalBinaryFile,
+                readLocalBinaryFile: desktopService.readLocalBinaryFile,
                 extractPdfTextByPdfJs,
                 buildMineruMarkdownDocument,
               },
@@ -251,22 +255,31 @@ export function useQaStreaming(
         });
 
         if (ragResolution.kind === 'retrieved') {
-          return {
-            blocks: summaryBlockInputs,
+          const baseQaContext = attachRetrievalMetadataToQaContext(
+            buildQaContext({
+              origin: 'local-rag',
+              rag: ragResolution,
+              skippedPaperTitles,
+              scopeMode: 'current',
+              rewrittenQuery,
+            }),
+            ragResolution,
+            { queryRewriteSkippedReason },
+          );
+          const lockedApplied = applyLockedSectionToQaPayload({
             documentText: ragResolution.documentText,
-            qaContext: attachRetrievalMetadataToQaContext(
-              buildQaContext({
-                origin: 'local-rag',
-                rag: ragResolution,
-                skippedPaperTitles,
-                scopeMode: 'current',
-                rewrittenQuery,
-              }),
-              ragResolution,
-              { queryRewriteSkippedReason },
-            ),
             citations: ragResolution.citations,
             retrievals: ragResolution.retrievals,
+            qaContext: baseQaContext,
+            lockedSection: options?.lockedSection,
+            chapterScopeLabels: options?.chapterScopeLabels,
+          });
+          return {
+            blocks: summaryBlockInputs,
+            documentText: lockedApplied.documentText,
+            qaContext: lockedApplied.qaContext,
+            citations: lockedApplied.citations,
+            retrievals: lockedApplied.retrievals,
           };
         }
       }
@@ -312,6 +325,8 @@ export function useQaStreaming(
       baseHistoryMessages: DocumentChatMessage[];
       turnAttachments: DocumentChatAttachment[];
       clearComposer: boolean;
+      selectedChapters?: SelectedQaChapterScope[];
+      outlineNodes?: RagOutlineTreeNode[];
       onAccepted?: () => void;
     }) => {
       const customResearchSkills = settings.qaCustomResearchSkills ?? [];
@@ -466,45 +481,47 @@ export function useQaStreaming(
         if (isTabAlive()) forceSaveCurrentPaperHistoryRef.current();
       };
 
+      let unlistenSynthesisProgress: (() => void) | null = null;
       try {
-        // 解析轻量确定性指令：@page N / @refs / @notes / @annotations
+        // 解析轻量确定性指令：@page N / @chapter <q> / @refs / @notes / @annotations
         let cachedPdfTextForDirective = '';
-        if (/@(?:page|p|refs|references)\b/i.test(question) && pdfSource) {
+        if (/@(?:page|p|chapter|section|章|refs|references)\b/i.test(question) && pdfSource) {
           cachedPdfTextForDirective = await loadCachedPdfDocumentText().catch(() => '');
         }
+        const outlineTreeSnapshot: RagDocumentOutlineTreeResponse | null =
+          !params.outlineNodes?.length &&
+          desktopService.isDesktopBridgeAvailable?.() &&
+          typeof desktopService.getRagDocumentOutlineTree === 'function' &&
+          currentDocument.ragEnabled !== false
+            ? await desktopService.getRagDocumentOutlineTree({ documentKey: buildReaderRagDocumentKey(currentDocument), limit: 200 }).catch(() => null)
+            : null;
         const directiveResolution = resolveQaDirectives({
-          input: question,
-          blocks: blockReparse.effectiveBlocks,
-          pdfDocumentText: cachedPdfTextForDirective,
-          notes,
-          annotations,
-          paperWorkspaceId: currentDocument.workspaceId,
-          paperItemKey: currentDocument.itemKey,
+          input: question, blocks: blockReparse.effectiveBlocks, pdfDocumentText: cachedPdfTextForDirective,
+          notes, annotations, outlineNodes: params.outlineNodes?.length ? params.outlineNodes : (outlineTreeSnapshot?.nodes ?? []),
+          contextWindow: activeQaPreset.contextWindow,
+          paperWorkspaceId: currentDocument.workspaceId, paperItemKey: currentDocument.itemKey,
+        });
+        const { chapterScope, lockedSection } = resolveLongDocTurnScopeAndPrefix({
+          directiveResolution, selectedChapters: params.selectedChapters, effectiveBlocks: blockReparse.effectiveBlocks,
         });
 
         const adaptiveBudgetEnabled = (qaRetrievalMode ?? settings.qaRetrievalMode) === 'adaptive' &&
           activeQaPreset.supportsTools !== 'off' && qaRagEnabled && settings.localRagEnabled && settings.ragSourceMode !== 'off';
         const tokenBudget = computeQaTokenBudget({
-          activeQaPreset,
-          nextMessages,
-          directiveContext: directiveResolution.injectedContext,
-          question,
-          l: lRef.current,
-          activeSkillId: turnSkill?.id,
-          selectedExcerpt,
-          additionalInstructions: settings.qaAdditionalInstructions,
-          adaptiveRetrievalEnabled: adaptiveBudgetEnabled,
+          activeQaPreset, nextMessages, directiveContext: directiveResolution.injectedContext,
+          question, l: lRef.current, activeSkillId: turnSkill?.id, selectedExcerpt,
+          additionalInstructions: settings.qaAdditionalInstructions, adaptiveRetrievalEnabled: adaptiveBudgetEnabled,
           answerRenderMode: qaAnswerRenderMode,
-          responseLanguage: settings.uiLanguage === 'en-US' ? 'English' : 'Simplified Chinese',
-          scopeMode: effectiveScope,
+          responseLanguage: settings.uiLanguage === 'en-US' ? 'English' : 'Simplified Chinese', scopeMode: effectiveScope,
         });
         const qaRequest = await awaitQaRequest(
           resolveQaRequest(question, {
             tokenBudget: tokenBudget === undefined || !adaptiveBudgetEnabled
               ? tokenBudget : Math.max(1, Math.floor(tokenBudget * 0.4)),
-            signal: controller.signal,
-            historyMessages: params.baseHistoryMessages,
-            rangeFilter: buildRangeFilterFromQaDirectives(directiveResolution.directives),
+            signal: controller.signal, historyMessages: params.baseHistoryMessages,
+            // 单章锁定前缀缓存时放开全书 RAG 召回跨章引用，再剔除已锁定章节重复片段。
+            rangeFilter: lockedSection ? undefined : chapterScope.rangeFilter,
+            lockedSection, chapterScopeLabels: chapterScope.chapterScopeLabels,
           }),
           controller.signal,
         );
@@ -578,69 +595,60 @@ export function useQaStreaming(
           resetStreamedAnswer: () => { streamedAnswer = ''; },
         });
 
-        const { configured: embeddingConfigured, config: embedding } = buildQaEmbeddingConfig(
-          settings,
-          embeddingApiKey,
-        );
-        const adaptiveEnabled =
-          (qaRetrievalMode ?? settings.qaRetrievalMode ?? 'single') === 'adaptive' &&
-          activeQaPreset.supportsTools !== 'off' &&
-          qaRagEnabled &&
-          settings.localRagEnabled &&
-          settings.ragSourceMode !== 'off' &&
-          qaRequest.qaContext.retrievalState === 'retrieved' &&
-          embeddingConfigured;
+        const { configured: embeddingConfigured, config: embedding } = buildQaEmbeddingConfig(settings, embeddingApiKey);
+        const adaptiveEnabled = (qaRetrievalMode ?? settings.qaRetrievalMode ?? 'single') === 'adaptive' &&
+          activeQaPreset.supportsTools !== 'off' && qaRagEnabled && settings.localRagEnabled &&
+          settings.ragSourceMode !== 'off' && qaRequest.qaContext.retrievalState === 'retrieved' && embeddingConfigured;
 
-        const synthesisMapReduce =
-          turnSkill?.id === 'mece-synthesis' &&
-          effectiveScope !== 'current' &&
-          (qaRequest.documentText?.length ?? 0) > 24_000;
+        const longDocMeta = resolveLongDocTurnMeta(outlineTreeSnapshot, state.pdfPageCountSnapshot?.count);
+        const synthesisMapReduce = shouldEnableQaSynthesisMapReduce({
+          skillId: turnSkill?.id, scopeMode: effectiveScope,
+          documentTextLength: qaRequest.documentText?.length ?? 0,
+          isLongDocument: longDocMeta.isLongDocument, pageCount: longDocMeta.pageCount,
+        });
         const synthesisSources = synthesisMapReduce
-          ? buildSynthesisSources({
-              citations: qaRequest.citations,
-              retrievals: qaRequest.retrievals,
-              documentText: qaRequest.documentText,
-            })
+          ? buildSynthesisSources({ citations: qaRequest.citations, retrievals: qaRequest.retrievals, documentText: qaRequest.documentText })
           : undefined;
+        if (synthesisMapReduce && typeof desktopService.listenQaSynthesisChapterProgress === 'function') {
+          unlistenSynthesisProgress = await desktopService.listenQaSynthesisChapterProgress((progressEvent) => {
+            adaptiveTracker.onSynthesisChapterProgress(progressEvent);
+          }).catch(() => null);
+        }
 
         const answer = await askDocumentOpenAICompatibleStream(
           {
-            researchSkillId: turnSkill?.id,
-            customResearchSkills,
-            question,
-            synthesisMapReduce,
+            researchSkillId: turnSkill?.id, customResearchSkills, question, synthesisMapReduce,
             ...(synthesisSources ? { synthesisSources } : {}),
-            baseUrl: activeQaPreset.baseUrl,
-            apiKey: activeQaPreset.apiKey.trim(),
-            model: activeQaPreset.model,
-            apiMode: activeQaPreset.apiMode,
-            answerRenderMode: qaAnswerRenderMode,
+            ...(longDocMeta.isLongDocument ? { isLongDocument: true } : {}),
+            ...(longDocMeta.pageCount ? { pageCount: longDocMeta.pageCount } : {}),
+            ...(longDocMeta.docType ? { docType: longDocMeta.docType } : {}),
+            ...(lockedSection ? { lockedSectionPrefix: lockedSection.prefixText } : {}),
+            baseUrl: activeQaPreset.baseUrl, apiKey: activeQaPreset.apiKey.trim(), model: activeQaPreset.model,
+            apiMode: activeQaPreset.apiMode, answerRenderMode: qaAnswerRenderMode,
             temperature: getModelRuntimeConfig(settings, 'qa').temperature,
-            maxOutputTokens: activeQaPreset.maxOutputTokens,
-            reasoningEffort: qaReasoningEffort,
+            maxOutputTokens: activeQaPreset.maxOutputTokens, reasoningEffort: qaReasoningEffort,
             responseLanguage: settings.uiLanguage === 'en-US' ? 'English' : 'Simplified Chinese',
             additionalInstructions: settings.qaAdditionalInstructions || undefined,
             directiveContext: directiveResolution.injectedContext || undefined,
             qaScopeMode: qaRequest.qaContext.scopeMode,
-            title: currentDocument.title,
-            authors: currentDocument.creators || undefined,
-            year: currentDocument.year || undefined,
-            excerptText: selectedExcerpt?.text || undefined,
-            documentText: qaRequest.documentText,
-            blocks: qaRequest.blocks,
-            messages: nextMessages.slice(-12),
+            title: currentDocument.title, authors: currentDocument.creators || undefined, year: currentDocument.year || undefined,
+            excerptText: selectedExcerpt?.text || undefined, documentText: qaRequest.documentText,
+            blocks: qaRequest.blocks, messages: nextMessages.slice(-12),
             ...(adaptiveEnabled
               ? {
                   adaptiveRetrieval: buildAdaptiveRetrievalOptions({
-                    maxRounds: settings.qaMaxRounds,
-                    scopeMode: qaRequest.qaContext.scopeMode ?? 'current',
-                    currentDocumentKey: currentDocument.workspaceId,
-                    selectedPaperIds: qaScopePaperIds,
-                    notePaperCandidates,
-                    embedding,
-                    seedCitations: qaRequest.citations,
-                    supportsVision: Boolean(activeQaPreset.supportsVision),
-                    tokenBudget,
+                    maxRounds: settings.qaMaxRounds, scopeMode: qaRequest.qaContext.scopeMode ?? 'current',
+                    currentDocumentKey: currentDocument.workspaceId, selectedPaperIds: qaScopePaperIds,
+                    notePaperCandidates, embedding, seedCitations: qaRequest.citations,
+                    supportsVision: Boolean(activeQaPreset.supportsVision), tokenBudget,
+                    contextWindow: activeQaPreset.contextWindow,
+                    isLongDocument: longDocMeta.isLongDocument, pageCount: longDocMeta.pageCount,
+                    docType: longDocMeta.docType, structureConfidence: longDocMeta.structureConfidence,
+                    outlinePreferred: longDocMeta.outlinePreferred,
+                    selectedNodeIds: chapterScope.selectedNodeIds,
+                    selectedSectionPathPrefix: chapterScope.selectedSectionPathPrefix,
+                    lockedSectionPrefix: lockedSection?.prefixText,
+                    rewrittenQuery: qaRequest.qaContext.rewrittenQuery,
                   }),
                 }
               : {}),
@@ -660,37 +668,25 @@ export function useQaStreaming(
         if (isRequestCurrent()) {
           // Commit the full answer exactly once; persistence/history never sees per-delta writes.
           commitStreamedAnswer(answer || streamedAnswer);
-          setStatusMessage(
-            formatQaSuccessStatus({
-              qaContext: qaRequest.qaContext,
-              directiveSummaryLabels: directiveResolution.summaryLabels,
-              l: lRef.current,
-            }),
-          );
+          setStatusMessage(formatQaSuccessStatus({
+            qaContext: qaRequest.qaContext, directiveSummaryLabels: directiveResolution.summaryLabels, l: lRef.current,
+          }));
         }
       } catch (nextError) {
         if (controller.signal.aborted) return;
-        const sessionStillActive = isRequestCurrent();
-
-        if (sessionStillActive) {
-          if (streamedAnswer.trim()) {
-            // Keep the partial answer that was already streamed (matches the pre-refactor behavior).
-            commitStreamedAnswer(streamedAnswer);
-          } else {
-            removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
-          }
+        if (isRequestCurrent()) {
+          if (streamedAnswer.trim()) commitStreamedAnswer(streamedAnswer);
+          else removePlaceholderInLocalState(pendingSession, nextAssistantMessage.id);
           setQaError(nextError instanceof Error ? nextError.message : lRef.current('文档问答失败', 'Document QA failed'));
         }
       } finally {
+        unlistenSynthesisProgress?.();
         readerQaStreamStore.finish(currentSession.id, nextAssistantMessage.id);
         const abortCleanup = resolveReaderQaStreamAbortCleanup({
-          aborted: controller.signal.aborted,
-          sameGeneration: qaHistoryGenerationRef.current === requestGeneration,
-          streamedAnswer,
+          aborted: controller.signal.aborted, sameGeneration: qaHistoryGenerationRef.current === requestGeneration, streamedAnswer,
         });
         const updateExistingTab = useReaderQaStore.getState().updateExistingTabField;
         if (abortCleanup === 'commit-partial') {
-          // Aborting after some tokens keeps them; only an empty answer is dropped.
           commitStreamedAnswer(streamedAnswer);
         } else if (abortCleanup === 'remove-placeholder' && isTabAlive()) {
           if (pendingSession.scopeType === 'global' || (pendingSession.workspaceId && pendingSession.workspaceId !== currentDocument.workspaceId)) {
@@ -699,9 +695,7 @@ export function useQaStreaming(
             updateExistingTab(tabId, 'qaSessions', (current) => removeFailedQaAssistantPlaceholder(current, currentSession.id, nextAssistantMessage.id));
           }
         }
-        if (qaAbortControllersRef.current.get(currentSession.id) === controller) {
-          qaAbortControllersRef.current.delete(currentSession.id);
-        }
+        if (qaAbortControllersRef.current.get(currentSession.id) === controller) qaAbortControllersRef.current.delete(currentSession.id);
         if (qaHistoryGenerationRef.current === requestGeneration) {
           updateExistingTab(tabId, 'qaRunningSessionIds', (current) => current.filter((sessionId) => sessionId !== currentSession.id));
         }
@@ -717,7 +711,7 @@ export function useQaStreaming(
       resolveQaRequest, selectedExcerpt, setQaAttachments, setQaDraftsBySessionId,
       setQaError, setQaInput, setQaRunningSessionIds, setRetrievalCitations,
       setRetrievalMaxRounds, setRetrievalRound, setRetrievalSteps, setRetrievalTrace,
-      setSelectedQaSessionId, setStatusMessage, settings, tabId, upsertSessionInLocalState,
+      setSelectedQaSessionId, setStatusMessage, settings, state.pdfPageCountSnapshot?.count, tabId, upsertSessionInLocalState,
     ],
   );
 

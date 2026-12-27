@@ -34,6 +34,7 @@ import type {
   QaSessionSearchHit,
   ReaderQaScopeMode,
   SelectedExcerpt,
+  SelectedQaChapterScope,
 } from '../../types/reader';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { cn } from '../../utils/cn';
@@ -48,7 +49,7 @@ import {
   type QaScopePaperOption,
 } from './chat/chatHelpers';
 import { ChatMessageRow } from './chat/ChatMessageRow';
-import { QaComposerBar } from './chat/QaComposerBar';
+import { QaComposerBar, type QaComposerLockedSectionInfo } from './chat/QaComposerBar';
 import {
   formatQuickTemplateInsertion,
   QaEmptyResearchModeGrid,
@@ -95,6 +96,10 @@ export interface ChatWorkspacePanelProps extends ReaderResearchModeControls {
   layoutMode?: 'compact' | 'workspace';
   chatFocusSignal?: number;
   activeNoteTitle?: string | null;
+  selectedChapters?: SelectedQaChapterScope[];
+  onRemoveChapterScope?: (nodeId: string) => void;
+  onClearChapterScope?: () => void;
+  lockedSectionInfo?: QaComposerLockedSectionInfo | null;
   onInputChange: (value: string) => void;
   onSubmit: (inputOverride?: string, onAccepted?: () => void) => void;
   onStop?: () => void;
@@ -171,6 +176,10 @@ export function ChatWorkspacePanel({
   layoutMode = 'compact',
   chatFocusSignal = 0,
   activeNoteTitle = null,
+  selectedChapters = [],
+  onRemoveChapterScope,
+  onClearChapterScope,
+  lockedSectionInfo = null,
   onInputChange,
   onSubmit,
   onStop,
@@ -654,6 +663,10 @@ export function ChatWorkspacePanel({
           screenshotLoading={screenshotLoading}
           selectedSessionRunning={selectedSessionRunning}
           historyOpen={historyOpen}
+          selectedChapters={selectedChapters}
+          onRemoveChapterScope={onRemoveChapterScope}
+          onClearChapterScope={onClearChapterScope}
+          lockedSectionInfo={lockedSectionInfo}
           onDismissHistory={handleDismissHistory}
           onSubmit={onSubmit}
           onStop={onStop}

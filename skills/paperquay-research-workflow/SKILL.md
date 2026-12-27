@@ -19,6 +19,7 @@ description: PaperQuay 多阶段科研工作流路由：单篇深读与论文卡
 
 ## 通用边界
 
+- **长文档渐进路由**：面对专著、学位论文或长报告，优先先用 `get_document_overview` 与分页 `get_paper_outline`（`maxDepth`/`parentNodeId`/`offset`/`limit`/`query`）锁定章节 `nodeId`/页码，再用范围限定的 `search_knowledge_base`（`pageStart`/`pageEnd`/`sectionIds`/`sectionPathPrefix`/`nodeId`）与按节读取 `read_paper_content`（`nodeId`/`sectionId`）核验原文。
 - **证据口径**：`aiSummary` 仅作导航；定位强度原样保留 `page-grounded`、`structure-grounded`、`source-limited`，不升级定位等级。
 - **职责范围**：本技能负责本地证据发现、锚定、验证、笔记/图谱沉淀与 Evidence Packet 上游供给，不代写论文、不制作科研图，也不声称穷尽外部文献；成稿与制图交由下游专用写作/绘图技能承接。
 - **盲审诚实性**：仅在具备隔离且互不可见的真实子代理时称作盲审；否则明确标明“单代理审阅，未进行盲审”。

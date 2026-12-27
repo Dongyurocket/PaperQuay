@@ -5,9 +5,16 @@ import type {
   PositionedMineruBlock,
   QaQuickPromptTemplate,
   QaResearchSkill,
+  RagOutlineTreeNode,
 } from '../../types/reader';
 import { extractTextFromMineruBlock } from '../../services/mineru.ts';
 import { QA_RESEARCH_SKILLS } from '../../shared/qaResearchSkills.cjs';
+import {
+  formatOutlineNodePageRange,
+  matchOutlineNodeByChapterQuery,
+  resolveOutlineNodeDisplayPageRange,
+  resolveOutlineNodeZeroBasedPageRange,
+} from './longDocQaHelpers.ts';
 
 export { parseQaResearchSkillCommand, findQaResearchSkillBySlashCommand } from '../../shared/qaResearchSkills.cjs';
 
@@ -25,9 +32,29 @@ export function filterQaResearchSkills(input: string, customSkills: QaResearchSk
 }
 
 export interface ParsedQaDirective {
-  kind: 'page' | 'refs' | 'notes' | 'annotations';
+  kind: 'page' | 'chapter' | 'refs' | 'notes' | 'annotations';
   raw: string;
   pageNumbers?: number[];
+  chapterQuery?: string;
+}
+
+export interface ResolvedChapterDirective {
+  raw: string;
+  query: string;
+  nodeId: string;
+  title: string;
+  /** 0-based page start for RAG filtering */
+  pageStart: number | null;
+  /** 0-based page end for RAG filtering */
+  pageEnd: number | null;
+  /** 1-based page start for display */
+  displayPageStart: number | null;
+  /** 1-based page end for display */
+  displayPageEnd: number | null;
+  sectionPath: string[];
+  sectionPathPrefix: string;
+  summaryPreview?: string | null;
+  tokenEstimate?: number;
 }
 
 export interface QaDirectiveResolution {
@@ -35,20 +62,83 @@ export interface QaDirectiveResolution {
   directives: ParsedQaDirective[];
   injectedContext: string;
   summaryLabels: string[];
+  resolvedChapters?: ResolvedChapterDirective[];
 }
 
-const DIRECTIVE_PATTERN = /@(?:page|p)\s*(\d+(?:\s*[-–—]\s*\d+)?)|@(refs|references|notes|annotations)\b/gi;
+export interface ParseQaDirectivesOptions {
+  contextWindow?: number;
+  tokenBudget?: number;
+}
+
+const DEFAULT_PAGE_DIRECTIVE_CAP = 5;
+const MEDIUM_WINDOW_PAGE_DIRECTIVE_CAP = 12;
+const LARGE_WINDOW_PAGE_DIRECTIVE_CAP = 20;
+const CONSERVATIVE_TOKENS_PER_PAGE = 900;
 
 /**
- * Extracts deterministic `@page N` (or `@page N-M`), `@refs`, `@notes`, `@annotations`
- * directives from user input.
+ * Elastic page range cap for `@page N-M`:
+ * - Default (unknown / <64k window): 5 pages (preserves backward compatibility)
+ * - >= 64k window: up to 12 pages
+ * - >= 128k window: up to 20 pages
+ * Always further bounded when an explicit `tokenBudget` is provided.
  */
-export function parseQaDirectives(input: string): {
+export function resolveMaxPageDirectiveSpan(options?: ParseQaDirectivesOptions): number {
+  const contextWindow =
+    typeof options?.contextWindow === 'number' &&
+    Number.isFinite(options.contextWindow) &&
+    options.contextWindow > 0
+      ? Math.trunc(options.contextWindow)
+      : null;
+  const tokenBudget =
+    typeof options?.tokenBudget === 'number' &&
+    Number.isFinite(options.tokenBudget) &&
+    options.tokenBudget > 0
+      ? Math.trunc(options.tokenBudget)
+      : null;
+
+  let windowCap = DEFAULT_PAGE_DIRECTIVE_CAP;
+  if (contextWindow !== null) {
+    if (contextWindow >= 128_000) {
+      windowCap = LARGE_WINDOW_PAGE_DIRECTIVE_CAP;
+    } else if (contextWindow >= 64_000) {
+      windowCap = MEDIUM_WINDOW_PAGE_DIRECTIVE_CAP;
+    }
+  } else if (tokenBudget !== null) {
+    if (tokenBudget >= 80_000) {
+      windowCap = LARGE_WINDOW_PAGE_DIRECTIVE_CAP;
+    } else if (tokenBudget >= 40_000) {
+      windowCap = MEDIUM_WINDOW_PAGE_DIRECTIVE_CAP;
+    }
+  }
+
+  if (tokenBudget !== null) {
+    const budgetCap = Math.max(
+      1,
+      Math.floor((tokenBudget * 0.6) / CONSERVATIVE_TOKENS_PER_PAGE),
+    );
+    return Math.min(windowCap, budgetCap);
+  }
+
+  return windowCap;
+}
+
+const DIRECTIVE_PATTERN =
+  /@(?:page|p)\s*(\d+(?:\s*[-–—]\s*\d+)?)|@(?:chapter|section|章)\s*(?:"([^"]+)"|'([^']+)'|“([^”]+)”|「([^」]+)」|([^\s@，。；！？,;:!?]+))|@(refs|references|notes|annotations)\b/gi;
+
+/**
+ * Extracts deterministic `@page N` (or `@page N-M`), `@chapter <query/number>`
+ * (`@section` / `@章`), `@refs`, `@notes`, `@annotations` directives from user input.
+ */
+export function parseQaDirectives(
+  input: string,
+  options?: ParseQaDirectivesOptions,
+): {
   directives: ParsedQaDirective[];
   cleanedQuestion: string;
 } {
   const directives: ParsedQaDirective[] = [];
   const source = String(input ?? '');
+  const maxPageSpan = resolveMaxPageDirectiveSpan(options);
 
   let match: RegExpExecArray | null;
   DIRECTIVE_PATTERN.lastIndex = 0;
@@ -59,7 +149,10 @@ export function parseQaDirectives(input: string): {
       const start = rangeParts[0];
       const end = rangeParts[1] ?? start;
       if (Number.isFinite(start) && start >= 1) {
-        const clampedEnd = Number.isFinite(end) && end >= start ? Math.min(start + 4, end) : start;
+        const clampedEnd =
+          Number.isFinite(end) && end >= start
+            ? Math.min(start + maxPageSpan - 1, end)
+            : start;
         const pageNumbers: number[] = [];
         for (let p = start; p <= clampedEnd; p += 1) {
           pageNumbers.push(p);
@@ -69,7 +162,13 @@ export function parseQaDirectives(input: string): {
       continue;
     }
 
-    const keyword = (match[2] ?? '').toLowerCase();
+    const chapterQuery = (match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6] ?? '').trim();
+    if (chapterQuery) {
+      directives.push({ kind: 'chapter', raw, chapterQuery });
+      continue;
+    }
+
+    const keyword = (match[7] ?? '').toLowerCase();
     if (keyword === 'refs' || keyword === 'references') {
       if (!directives.some((item) => item.kind === 'refs')) {
         directives.push({ kind: 'refs', raw });
@@ -182,22 +281,31 @@ export function resolveQaDirectives(options: {
   pdfDocumentText?: string;
   notes?: Note[];
   annotations?: PaperAnnotation[];
+  outlineNodes?: RagOutlineTreeNode[];
+  contextWindow?: number;
+  tokenBudget?: number;
   paperWorkspaceId: string;
   paperItemKey?: string;
 }): QaDirectiveResolution {
-  const { directives, cleanedQuestion } = parseQaDirectives(options.input);
+  const { directives, cleanedQuestion } = parseQaDirectives(options.input, {
+    contextWindow: options.contextWindow,
+    tokenBudget: options.tokenBudget,
+  });
   if (directives.length === 0) {
     return {
       cleanedQuestion,
       directives: [],
       injectedContext: '',
       summaryLabels: [],
+      resolvedChapters: [],
     };
   }
 
   const sections: string[] = [];
   const summaryLabels: string[] = [];
+  const resolvedChapters: ResolvedChapterDirective[] = [];
   const seenPages = new Set<number>();
+  const seenChapterNodeIds = new Set<string>();
 
   for (const directive of directives) {
     if (directive.kind === 'page' && directive.pageNumbers) {
@@ -214,6 +322,69 @@ export function resolveQaDirectives(options: {
           sections.push(`## Direct Context: Page ${pageNumber}\n[No text available on Page ${pageNumber}]`);
           summaryLabels.push(`@page ${pageNumber}`);
         }
+      }
+    } else if (directive.kind === 'chapter' && directive.chapterQuery) {
+      const matchedNode = matchOutlineNodeByChapterQuery(options.outlineNodes, directive.chapterQuery);
+      if (matchedNode) {
+        if (seenChapterNodeIds.has(matchedNode.nodeId)) continue;
+        seenChapterNodeIds.add(matchedNode.nodeId);
+        const displayRange = resolveOutlineNodeDisplayPageRange(matchedNode);
+        const zeroRange = resolveOutlineNodeZeroBasedPageRange(matchedNode);
+        const pageRangeLabel = formatOutlineNodePageRange(matchedNode);
+        const sectionPath = (matchedNode.sectionPath ?? []).filter(Boolean);
+        const sectionPathPrefix =
+          sectionPath.length > 0 ? sectionPath.join(' > ') : matchedNode.title;
+        const summaryBody = (matchedNode.summaryText || matchedNode.summaryPreview || '').trim();
+
+        resolvedChapters.push({
+          raw: directive.raw,
+          query: directive.chapterQuery,
+          nodeId: matchedNode.nodeId,
+          title: matchedNode.title,
+          pageStart: zeroRange?.pageStart ?? null,
+          pageEnd: zeroRange?.pageEnd ?? null,
+          displayPageStart: displayRange?.startPage ?? null,
+          displayPageEnd: displayRange?.endPage ?? null,
+          sectionPath,
+          sectionPathPrefix,
+          summaryPreview: matchedNode.summaryPreview ?? (summaryBody ? summaryBody.slice(0, 240) : null),
+          tokenEstimate: matchedNode.tokenEstimate,
+        });
+
+        const chapterParts: string[] = [];
+        if (summaryBody) {
+          chapterParts.push(`Summary: ${summaryBody}`);
+        }
+        if (displayRange) {
+          const maxSamplePages = Math.min(displayRange.endPage, displayRange.startPage + 3);
+          const pageSnippets: string[] = [];
+          for (let p = displayRange.startPage; p <= maxSamplePages; p += 1) {
+            const pageText =
+              extractPageTextFromBlocks(options.blocks, p) ||
+              extractPageTextFromPdfDocument(options.pdfDocumentText ?? '', p);
+            if (pageText) {
+              pageSnippets.push(`### Page ${p}\n${pageText.slice(0, 3_000)}`);
+            }
+          }
+          if (pageSnippets.length > 0) {
+            chapterParts.push(pageSnippets.join('\n\n').slice(0, 10_000));
+          }
+        }
+        const headingSuffix = pageRangeLabel ? ` (${pageRangeLabel})` : '';
+        sections.push(
+          `## Direct Context: Chapter ${matchedNode.title}${headingSuffix}\n` +
+            `Node ID: ${matchedNode.nodeId} | Section Path: ${sectionPathPrefix}\n` +
+            (chapterParts.length > 0
+              ? chapterParts.join('\n\n')
+              : '[Chapter range pinned for targeted retrieval]'),
+        );
+        summaryLabels.push(`@chapter ${matchedNode.title}`);
+      } else {
+        sections.push(
+          `## Direct Context: Chapter ${directive.chapterQuery}\n` +
+            `[No matching chapter "${directive.chapterQuery}" was found in the document outline]`,
+        );
+        summaryLabels.push(`@chapter ${directive.chapterQuery}`);
       }
     } else if (directive.kind === 'refs') {
       const refsText = extractReferencesText(options.blocks, options.pdfDocumentText ?? '');
@@ -251,6 +422,7 @@ export function resolveQaDirectives(options: {
     directives,
     injectedContext: sections.join('\n\n'),
     summaryLabels,
+    resolvedChapters,
   };
 }
 

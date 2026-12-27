@@ -244,10 +244,15 @@ test('C1: native-library: prefixed notes, annotations, tags, and legacy RAG inde
       );
       assert.deepEqual(service.listNoteTags({ paperId: 'native-library:' }), { tags: [], total: 0 });
 
-      // get_paper_outline RAG fallback finds sections stored under `native-library:paper-c1`.
+      // get_paper_outline reads hierarchical rag_nodes stored under `native-library:paper-c1`
+      // (`1 Introduction`, `2 Method`, `2.1 Acoustic Model`).
       const outline = service.getPaperOutline({ paperId: 'paper-c1' });
       assert.equal(outline.source, 'rag');
-      assert.equal(outline.total, 2);
+      assert.equal(outline.total, 3);
+      assert.deepEqual(
+        outline.sections.map((section: any) => section.title),
+        ['1 Introduction', '2 Method', '2.1 Acoustic Model'],
+      );
 
       // get_paper_brief aggregates legacy RAG + Desktop notes + Desktop annotations.
       const brief = service.getPaperBrief({ paperId: 'paper-c1' });

@@ -5,6 +5,13 @@ export interface QaResearchSkillStarterPrompt {
   prompt: string;
   promptEn?: string;
 }
+export interface QaResearchSkillLongDocumentHints {
+  preferOutlineFirst?: boolean;
+  preferSectionRead?: boolean;
+  preferChapterMapReduce?: boolean;
+  preferFiguresAndTables?: boolean;
+  outlineDefaultMaxDepth?: number;
+}
 export interface QaResearchSkill {
   id: string;
   command: string;
@@ -19,6 +26,7 @@ export interface QaResearchSkill {
   cardSchemaId?: string;
   cloudPrivacyNotice?: boolean;
   retrievalHints?: { preferOutlineFirst?: boolean; preferFiguresAndTables?: boolean; preferAnnotations?: boolean };
+  longDocumentHints?: QaResearchSkillLongDocumentHints;
   promptDelta: string;
   summary?: string;
   summaryEn?: string;
@@ -34,6 +42,7 @@ export interface QaResearchSkill {
 export const QA_RESEARCH_SKILLS: QaResearchSkill[];
 export function availableSkills(customSkills?: QaResearchSkill[]): QaResearchSkill[];
 export function getQaResearchSkill(id?: string | null, customSkills?: QaResearchSkill[]): QaResearchSkill | null;
+export function getSkillLongDocumentHints(skill?: QaResearchSkill | null): QaResearchSkillLongDocumentHints | null;
 export function findQaResearchSkillBySlashCommand(input: string, customSkills?: QaResearchSkill[]): QaResearchSkill | null;
 export function parseQaResearchSkillCommand(input: string, customSkills?: QaResearchSkill[]): { skill: QaResearchSkill | null; question: string };
 export const BUILTIN_RESEARCH_COMMANDS: ReadonlySet<string>;

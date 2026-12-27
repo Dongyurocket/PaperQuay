@@ -310,7 +310,7 @@ function normalizeNullableNonNegativeInt(value) {
 
 /**
  * Normalize optional retrieval range filters (`pageStart`, `pageEnd`,
- * `sectionIds`, `sectionPathPrefix`).
+ * `sectionIds`, `sectionPathPrefix`, `nodeId`, `nodeIds`).
  *
  * @param {Record<string, any>} [options]
  */
@@ -323,7 +323,23 @@ function normalizeRangeFilter(options = {}) {
   const sectionIds = rawSectionIds.length > 0 ? rawSectionIds : null;
   const sectionPathPrefix = cleanString(options?.sectionPathPrefix) || null;
   const prefixSegments = sectionPathPrefix ? parseSectionPathSegments(sectionPathPrefix) : [];
-  const active = pageStart !== null || pageEnd !== null || sectionIds !== null || prefixSegments.length > 0;
+  const rawNodeIds = [];
+  const singleNodeId = cleanString(options?.nodeId);
+  if (singleNodeId) rawNodeIds.push(singleNodeId);
+  if (Array.isArray(options?.nodeIds)) {
+    for (const id of options.nodeIds) {
+      const cleaned = cleanString(id);
+      if (cleaned) rawNodeIds.push(cleaned);
+    }
+  }
+  const uniqueNodeIds = [...new Set(rawNodeIds)];
+  const nodeIds = uniqueNodeIds.length > 0 ? uniqueNodeIds : null;
+  const active =
+    pageStart !== null ||
+    pageEnd !== null ||
+    sectionIds !== null ||
+    prefixSegments.length > 0 ||
+    nodeIds !== null;
   const isEmptyRange = pageStart !== null && pageEnd !== null && pageStart > pageEnd;
 
   return {
@@ -332,9 +348,121 @@ function normalizeRangeFilter(options = {}) {
     sectionIds,
     sectionPathPrefix,
     prefixSegments,
+    nodeIds,
+    resolvedNodeIds: /** @type {string[] | null} */ (null),
+    nodeFallbackPageStart: /** @type {number | null} */ (null),
+    nodeFallbackPageEnd: /** @type {number | null} */ (null),
     active,
     isEmptyRange,
   };
+}
+
+function hasRagNodesTable(db) {
+  try {
+    return Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_nodes'").get(),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Expand requested `nodeId` / `nodeIds` to include all descendant `node_id`s from
+ * `rag_nodes`, plus their enclosing `[pageStart, pageEnd]` span for safe fallback
+ * on older databases lacking `rag_chunks.node_id`.
+ *
+ * @param {any} db
+ * @param {ReturnType<typeof normalizeRangeFilter>} rangeFilter
+ * @param {{ documentKey?: string | null; documentKeys?: string[] | null; sourceType?: string | null }} [scope]
+ */
+function resolveNodeRangeFilter(db, rangeFilter, scope = {}) {
+  if (!rangeFilter || !rangeFilter.nodeIds || rangeFilter.nodeIds.length === 0) {
+    return rangeFilter;
+  }
+
+  if (!hasRagNodesTable(db)) {
+    return {
+      ...rangeFilter,
+      resolvedNodeIds: rangeFilter.nodeIds,
+      nodeFallbackPageStart: null,
+      nodeFallbackPageEnd: null,
+    };
+  }
+
+  const conditions = ['node_id IN (SELECT value FROM json_each(?))'];
+  /** @type {any[]} */
+  const params = [JSON.stringify(rangeFilter.nodeIds)];
+  const scopedKey = cleanString(scope?.documentKey);
+  const suppliedKeys = toDocumentKeys(scope?.documentKeys);
+  const scopedSource = cleanString(scope?.sourceType);
+
+  if (scopedKey) {
+    conditions.push('document_key = ?');
+    params.push(scopedKey);
+  } else if (suppliedKeys.length > 0) {
+    conditions.push('document_key IN (SELECT value FROM json_each(?))');
+    params.push(JSON.stringify(suppliedKeys));
+  }
+  if (scopedSource) {
+    conditions.push('source_type = ?');
+    params.push(scopedSource);
+  }
+
+  try {
+    const rows = db.prepare(`
+      WITH RECURSIVE subtree(document_key, source_type, node_id, page_start, page_end) AS (
+        SELECT document_key, source_type, node_id, page_start, page_end
+        FROM rag_nodes
+        WHERE ${conditions.join(' AND ')}
+        UNION
+        SELECT n.document_key, n.source_type, n.node_id, n.page_start, n.page_end
+        FROM rag_nodes n
+        JOIN subtree s
+          ON n.document_key = s.document_key
+         AND n.source_type = s.source_type
+         AND n.parent_node_id = s.node_id
+      )
+      SELECT DISTINCT node_id AS nodeId, page_start AS pageStart, page_end AS pageEnd
+      FROM subtree
+    `).all(...params);
+
+    if (rows.length === 0) {
+      return {
+        ...rangeFilter,
+        resolvedNodeIds: rangeFilter.nodeIds,
+        nodeFallbackPageStart: null,
+        nodeFallbackPageEnd: null,
+      };
+    }
+
+    /** @type {Set<string>} */
+    const expandedSet = new Set();
+    let minPage = null;
+    let maxPage = null;
+    for (const row of rows) {
+      const id = cleanString(row.nodeId);
+      if (id) expandedSet.add(id);
+      const pStart = normalizeNullableNonNegativeInt(row.pageStart);
+      const pEnd = normalizeNullableNonNegativeInt(row.pageEnd);
+      if (pStart !== null && (minPage === null || pStart < minPage)) minPage = pStart;
+      if (pEnd !== null && (maxPage === null || pEnd > maxPage)) maxPage = pEnd;
+    }
+
+    return {
+      ...rangeFilter,
+      resolvedNodeIds: expandedSet.size > 0 ? [...expandedSet] : rangeFilter.nodeIds,
+      nodeFallbackPageStart: minPage,
+      nodeFallbackPageEnd: maxPage,
+    };
+  } catch {
+    return {
+      ...rangeFilter,
+      resolvedNodeIds: rangeFilter.nodeIds,
+      nodeFallbackPageStart: null,
+      nodeFallbackPageEnd: null,
+    };
+  }
 }
 
 function normalizeSectionSegment(segment) {
@@ -426,6 +554,31 @@ function appendRangeFilter(conditions, params, rangeFilter, chunkColumns) {
     conditions.push('c.section_id IN (SELECT value FROM json_each(?))');
     params.push(JSON.stringify(rangeFilter.sectionIds));
   }
+  if (rangeFilter.nodeIds) {
+    const targetNodeIds = rangeFilter.resolvedNodeIds ?? rangeFilter.nodeIds;
+    const hasPageFallback =
+      rangeFilter.nodeFallbackPageStart !== null &&
+      rangeFilter.nodeFallbackPageEnd !== null;
+    if (chunkColumns.has('node_id')) {
+      if (hasPageFallback) {
+        conditions.push('(c.node_id IN (SELECT value FROM json_each(?)) OR (c.node_id IS NULL AND c.page_index BETWEEN ? AND ?))');
+        params.push(
+          JSON.stringify(targetNodeIds),
+          rangeFilter.nodeFallbackPageStart,
+          rangeFilter.nodeFallbackPageEnd,
+        );
+      } else {
+        conditions.push('c.node_id IN (SELECT value FROM json_each(?))');
+        params.push(JSON.stringify(targetNodeIds));
+      }
+    } else if (hasPageFallback) {
+      conditions.push('c.page_index BETWEEN ? AND ?');
+      params.push(rangeFilter.nodeFallbackPageStart, rangeFilter.nodeFallbackPageEnd);
+    } else {
+      conditions.push('1 = 0');
+      return false;
+    }
+  }
   if (rangeFilter.prefixSegments.length > 0 && chunkColumns.has('section_path')) {
     const canSqlPrefilter = rangeFilter.prefixSegments.every((seg) => !hasNonAsciiLatin(seg));
     if (canSqlPrefilter) {
@@ -510,6 +663,8 @@ function searchFtsChunks(db, {
   pageEnd = null,
   sectionIds = null,
   sectionPathPrefix = null,
+  nodeId = null,
+  nodeIds = null,
 } = {}) {
   /** @type {string[]} */
   let queriesToRun = [];
@@ -537,7 +692,11 @@ function searchFtsChunks(db, {
   }
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
-  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  const rangeFilter = resolveNodeRangeFilter(
+    db,
+    normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix, nodeId, nodeIds }),
+    { documentKey, documentKeys, sourceType },
+  );
   if (rangeFilter.isEmptyRange) {
     return { rows: [], status: 'searched' };
   }
@@ -566,6 +725,7 @@ function searchFtsChunks(db, {
   const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
   const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
   const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
+  const selectNodeId = chunkColumns.has('node_id') ? 'c.node_id AS nodeId,' : '';
   const sqlLimit = rangeFilter.prefixSegments.length > 0
     ? Math.max(safeLimit * 6, 120)
     : safeLimit;
@@ -580,6 +740,7 @@ function searchFtsChunks(db, {
       c.block_id AS blockId,
       ${selectSectionId}
       ${selectSectionPath}
+      ${selectNodeId}
       c.text,
       ${bm25Expr} AS rank
     FROM rag_chunks_fts
@@ -602,6 +763,7 @@ function searchFtsChunks(db, {
       blockId: row.blockId ?? null,
       ...(row.sectionId !== undefined ? { sectionId: row.sectionId } : {}),
       ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
+      ...(row.nodeId !== undefined ? { nodeId: row.nodeId } : {}),
       text: row.text,
       score: Number(row.rank) || 0,
     }));
@@ -837,12 +999,18 @@ function searchExactSignalChunks(db, {
   pageEnd = null,
   sectionIds = null,
   sectionPathPrefix = null,
+  nodeId = null,
+  nodeIds = null,
 } = {}) {
   if (!hasExactQuerySignals(queryText)) {
     return [];
   }
 
-  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  const rangeFilter = resolveNodeRangeFilter(
+    db,
+    normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix, nodeId, nodeIds }),
+    { documentKey, documentKeys, sourceType },
+  );
   if (rangeFilter.isEmptyRange) {
     return [];
   }
@@ -928,6 +1096,7 @@ function searchExactSignalChunks(db, {
     const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
     const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
     const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
+    const selectNodeId = chunkColumns.has('node_id') ? 'c.node_id AS nodeId,' : '';
     // Never truncate bounded scopes (e.g. a 500-page book) with an unordered LIMIT;
     // only bound unbounded whole-library legacy LIKE queries.
     const candidateCap = useLegacyShortTermLike && boundedScopeKeys.length === 0
@@ -946,6 +1115,7 @@ function searchExactSignalChunks(db, {
         c.block_id AS blockId,
         ${selectSectionId}
         ${selectSectionPath}
+        ${selectNodeId}
         c.text
       FROM rag_chunks c
       ${join}
@@ -967,6 +1137,7 @@ function searchExactSignalChunks(db, {
         blockId: row.blockId ?? null,
         ...(row.sectionId !== undefined ? { sectionId: row.sectionId } : {}),
         ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
+        ...(row.nodeId !== undefined ? { nodeId: row.nodeId } : {}),
         text: row.text,
         exactScore: useBoundedScan && hasBigramEdgeFts
           ? scoreChunkByStructuralSignals(row.text, queryText, {
@@ -1322,6 +1493,7 @@ function searchRangeFilteredVectorChunks(db, {
   const rowIds = picked.map((entry) => entry.rowId);
   const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
   const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
+  const selectNodeId = chunkColumns.has('node_id') ? 'c.node_id AS nodeId,' : '';
   const chunkRows = db.prepare(`
     SELECT
       c.id AS rowId,
@@ -1333,6 +1505,7 @@ function searchRangeFilteredVectorChunks(db, {
       c.block_id AS blockId,
       ${selectSectionId}
       ${selectSectionPath}
+      ${selectNodeId}
       c.text
     FROM rag_chunks c
     WHERE c.id IN (SELECT value FROM json_each(?))
@@ -1352,6 +1525,7 @@ function searchRangeFilteredVectorChunks(db, {
       blockId: chunk.blockId ?? null,
       ...(chunk.sectionId !== undefined ? { sectionId: chunk.sectionId } : {}),
       ...(chunk.sectionPath !== undefined ? { sectionPath: chunk.sectionPath } : {}),
+      ...(chunk.nodeId !== undefined ? { nodeId: chunk.nodeId } : {}),
       text: chunk.text,
       score: vecRow.distance,
       vectorDistance: vecRow.distance,
@@ -1387,12 +1561,18 @@ function searchVectorChunks(db, {
   pageEnd = null,
   sectionIds = null,
   sectionPathPrefix = null,
+  nodeId = null,
+  nodeIds = null,
 } = {}) {
   const dim = Number(dimension);
   if (!Number.isSafeInteger(dim) || dim <= 0) return [];
   if (!hasVectorTable(db, dim)) return [];
 
-  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  const rangeFilter = resolveNodeRangeFilter(
+    db,
+    normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix, nodeId, nodeIds }),
+    { documentKey, documentKeys, sourceType },
+  );
   if (rangeFilter.isEmptyRange) return [];
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
@@ -1633,6 +1813,7 @@ function searchVectorChunks(db, {
     const selectChunkIndex = chunkColumns.has('chunk_index') ? 'c.chunk_index AS chunkIndex,' : '';
     const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
     const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
+    const selectNodeId = chunkColumns.has('node_id') ? 'c.node_id AS nodeId,' : '';
     const chunkRows = db.prepare(`
       SELECT
         c.id AS rowId,
@@ -1644,6 +1825,7 @@ function searchVectorChunks(db, {
         c.block_id AS blockId,
         ${selectSectionId}
         ${selectSectionPath}
+        ${selectNodeId}
         c.text
       FROM rag_chunks c
       WHERE c.id IN (SELECT value FROM json_each(?))
@@ -1667,6 +1849,7 @@ function searchVectorChunks(db, {
         blockId: chunk.blockId ?? null,
         ...(chunk.sectionId !== undefined ? { sectionId: chunk.sectionId } : {}),
         ...(chunk.sectionPath !== undefined ? { sectionPath: chunk.sectionPath } : {}),
+        ...(chunk.nodeId !== undefined ? { nodeId: chunk.nodeId } : {}),
         text: chunk.text,
         score: vecRow.distance,
         vectorDistance: vecRow.distance,
@@ -1705,11 +1888,17 @@ function searchLikeChunks(db, {
   pageEnd = null,
   sectionIds = null,
   sectionPathPrefix = null,
+  nodeId = null,
+  nodeIds = null,
 } = {}) {
   const text = cleanString(query);
   if (!text) return [];
 
-  const rangeFilter = normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix });
+  const rangeFilter = resolveNodeRangeFilter(
+    db,
+    normalizeRangeFilter({ pageStart, pageEnd, sectionIds, sectionPathPrefix, nodeId, nodeIds }),
+    { documentKey, documentKeys, sourceType },
+  );
   if (rangeFilter.isEmptyRange) return [];
 
   const safeLimit = Math.max(1, Math.round(Number(limit)) || 10);
@@ -1734,6 +1923,7 @@ function searchLikeChunks(db, {
   try {
     const selectSectionId = chunkColumns.has('section_id') ? 'c.section_id AS sectionId,' : '';
     const selectSectionPath = chunkColumns.has('section_path') ? 'c.section_path AS sectionPath,' : '';
+    const selectNodeId = chunkColumns.has('node_id') ? 'c.node_id AS nodeId,' : '';
     const rows = db.prepare(`
       SELECT
         c.document_key AS documentKey,
@@ -1743,6 +1933,7 @@ function searchLikeChunks(db, {
         c.block_id AS blockId,
         ${selectSectionId}
         ${selectSectionPath}
+        ${selectNodeId}
         c.text
       FROM rag_chunks c
       ${join}
@@ -1763,6 +1954,7 @@ function searchLikeChunks(db, {
       blockId: row.blockId ?? null,
       ...(row.sectionId !== undefined ? { sectionId: row.sectionId } : {}),
       ...(row.sectionPath !== undefined ? { sectionPath: row.sectionPath } : {}),
+      ...(row.nodeId !== undefined ? { nodeId: row.nodeId } : {}),
       text: row.text,
       score: 1,
     }));
@@ -2014,6 +2206,7 @@ module.exports = {
   isFtsRebuildPending,
   matchesSectionPathPrefix,
   normalizeRangeFilter,
+  resolveNodeRangeFilter,
   quantizeFloat32ToInt8,
   toFloat32Array,
   detectStrongLexicalSignal,

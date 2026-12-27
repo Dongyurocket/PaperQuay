@@ -7,7 +7,13 @@ const {
   extractXrefMentions,
   normalizeBodyForFts,
   normalizeSectionPathForFts,
+  tokenizeCjkBigramEdge,
 } = require('../../../src/shared/cjkFtsTokenizer.cjs');
+const {
+  buildDocumentOutlineTree,
+  evaluateLongDocumentFlags,
+  normalizeDocType,
+} = require('../../../src/shared/longDocOutline.cjs');
 const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
 const { withTransaction } = require('../nodeSqlite.cjs');
 const { cleanString, toError } = require('../utils.cjs');
@@ -16,6 +22,9 @@ const {
   DEFAULT_COMPACT_SPARSE_THRESHOLD,
   DEFAULT_QUANTIZATION_META_KEY,
   FTS_REBUILD_PENDING_META_KEY,
+  RAG_DOCUMENTS_TABLE_NAME,
+  RAG_NODES_FTS_TABLE_NAME,
+  RAG_NODES_TABLE_NAME,
   VECTOR_BACKFILL_CURSOR_KEY,
   VECTOR_BACKFILL_META_KEY,
   VECTOR_BACKFILL_SYNC_LIMIT,
@@ -26,6 +35,7 @@ const {
   compactVectorTable,
   dequantizeInt8ToFloat32,
   drainBackgroundFtsRebuild,
+  ensureLongDocStructureSchema,
   ensureVectorTable,
   existingFtsSchema,
   getFileSizeSafe,
@@ -33,6 +43,9 @@ const {
   getTableColumns,
   getVectorTableSchemaInfo,
   hasChunkXrefsTable,
+  hasRagDocumentsTable,
+  hasRagNodesFtsTable,
+  hasRagNodesTable,
   hasVectorTable,
   inspectVectorTableSparsity,
   knownVectorDimensions,
@@ -1010,14 +1023,736 @@ function maybeKickoffBackgroundFtsRebuild(db, options = {}) {
   return scheduleBackgroundFtsRebuild(db, options);
 }
 
-function deleteDocumentSourceData(db, documentKey, sourceType) {
+function deleteDocumentSourceData(db, documentKey, sourceType, options = {}) {
   clearStaleTextIndexCache(db, documentKey, sourceType);
   deleteVectorRowsByIds(db, chunkIdsForSource(db, documentKey, sourceType));
   if (hasChunkXrefsTable(db)) {
     db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type = ?`).run(documentKey, sourceType);
   }
+  if (options?.preserveStructureMeta !== true) {
+    if (hasRagNodesTable(db)) {
+      if (hasRagNodesFtsTable(db)) {
+        db.prepare(
+          `DELETE FROM ${RAG_NODES_FTS_TABLE_NAME}
+           WHERE rowid IN (
+             SELECT rowid FROM ${RAG_NODES_TABLE_NAME}
+             WHERE document_key = ? AND source_type = ?
+           )`,
+        ).run(documentKey, sourceType);
+      }
+      db.prepare(`DELETE FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type = ?`).run(documentKey, sourceType);
+    }
+    if (hasRagDocumentsTable(db)) {
+      db.prepare(`DELETE FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`).run(documentKey, sourceType);
+    }
+  }
   db.prepare('DELETE FROM rag_chunks WHERE document_key = ? AND source_type = ?').run(documentKey, sourceType);
   db.prepare('DELETE FROM rag_indexes WHERE document_key = ? AND source_type = ?').run(documentKey, sourceType);
+}
+
+function rowToDocumentStructureMeta(row) {
+  if (!row) return null;
+  return {
+    documentKey: row.document_key,
+    sourceType: row.source_type,
+    pageCount: Number(row.page_count) || 0,
+    headingCount: Number(row.heading_count) || 0,
+    totalChunkCount: Number(row.total_chunk_count) || 0,
+    docType: row.doc_type || 'paper',
+    isLongDocument: Boolean(row.is_long_document),
+    longDocOverride: row.long_doc_override === null || row.long_doc_override === undefined
+      ? null
+      : Boolean(row.long_doc_override),
+    outlinePreferred: Boolean(row.outline_preferred),
+    structureSource: row.structure_source || 'synthetic',
+    structureConfidence: Number(row.structure_confidence) || 0,
+    overviewStatus: row.overview_status || 'none',
+    overviewJson: row.overview_json ?? null,
+    overviewModelKey: row.overview_model_key ?? null,
+    updatedAt: Number(row.updated_at) || 0,
+  };
+}
+
+function normalizeTitleForNodeMatch(title) {
+  return cleanString(title).toLowerCase().replace(/\s+/g, ' ');
+}
+
+function pageSpansOverlap(aStart, aEnd, bStart, bEnd) {
+  if (aStart === null || aEnd === null || bStart === null || bEnd === null) {
+    return true;
+  }
+  return aStart <= bEnd && bStart <= aEnd;
+}
+
+function snapshotExistingStructureForReindex(db, documentKey, sourceType) {
+  if (!documentKey || !sourceType || sourceType === 'note') {
+    return { docMeta: null, nodeSummaries: [] };
+  }
+  const docMeta = hasRagDocumentsTable(db)
+    ? db.prepare(
+        `SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`,
+      ).get(documentKey, sourceType) ?? null
+    : null;
+  const nodeSummaries = hasRagNodesTable(db)
+    ? db.prepare(`
+        SELECT
+          node_id AS nodeId,
+          title,
+          section_path_json AS sectionPathJson,
+          page_start AS pageStart,
+          page_end AS pageEnd,
+          summary_text AS summaryText,
+          summary_status AS summaryStatus,
+          summary_model_key AS summaryModelKey
+        FROM ${RAG_NODES_TABLE_NAME}
+        WHERE document_key = ? AND source_type = ?
+          AND (summary_text IS NOT NULL OR summary_status != 'none')
+      `).all(documentKey, sourceType)
+    : [];
+  return { docMeta, nodeSummaries };
+}
+
+function matchPreservedNodeSummary(node, preservedNodes) {
+  if (!Array.isArray(preservedNodes) || preservedNodes.length === 0) {
+    return { summaryText: null, summaryStatus: 'none', summaryModelKey: null };
+  }
+  const targetTitle = normalizeTitleForNodeMatch(node.title);
+  const targetPathJson = JSON.stringify(node.sectionPath ?? []);
+
+  // Priority 1: same nodeId + matching title or overlapping page span.
+  for (const prev of preservedNodes) {
+    if (prev.nodeId !== node.nodeId) continue;
+    const prevTitle = normalizeTitleForNodeMatch(prev.title);
+    if (
+      prevTitle === targetTitle ||
+      pageSpansOverlap(node.pageStart, node.pageEnd, prev.pageStart ?? null, prev.pageEnd ?? null)
+    ) {
+      return {
+        summaryText: prev.summaryText ?? null,
+        summaryStatus: prev.summaryStatus || (prev.summaryText ? 'ready' : 'none'),
+        summaryModelKey: prev.summaryModelKey ?? null,
+      };
+    }
+  }
+
+  // Priority 2: exact section_path_json match.
+  for (const prev of preservedNodes) {
+    if (prev.sectionPathJson === targetPathJson) {
+      return {
+        summaryText: prev.summaryText ?? null,
+        summaryStatus: prev.summaryStatus || (prev.summaryText ? 'ready' : 'none'),
+        summaryModelKey: prev.summaryModelKey ?? null,
+      };
+    }
+  }
+
+  // Priority 3: matching normalized title with overlapping page span.
+  for (const prev of preservedNodes) {
+    if (
+      normalizeTitleForNodeMatch(prev.title) === targetTitle &&
+      pageSpansOverlap(node.pageStart, node.pageEnd, prev.pageStart ?? null, prev.pageEnd ?? null)
+    ) {
+      return {
+        summaryText: prev.summaryText ?? null,
+        summaryStatus: prev.summaryStatus || (prev.summaryText ? 'ready' : 'none'),
+        summaryModelKey: prev.summaryModelKey ?? null,
+      };
+    }
+  }
+
+  return { summaryText: null, summaryStatus: 'none', summaryModelKey: null };
+}
+
+function refreshNodeFtsRow(db, rowId, title, sectionPath, summaryText) {
+  if (!hasRagNodesFtsTable(db)) return;
+  const numericRowId = Number(rowId);
+  if (!Number.isSafeInteger(numericRowId) || numericRowId <= 0) return;
+
+  const normalizedTitle = tokenizeCjkBigramEdge(normalizeTextForSearch(String(title ?? '')));
+  const normalizedPath = normalizeSectionPathForFts(sectionPath, { normalizeText: normalizeTextForSearch });
+  const normalizedSummary = typeof summaryText === 'string' && summaryText.trim()
+    ? tokenizeCjkBigramEdge(normalizeTextForSearch(summaryText))
+    : '';
+
+  db.prepare(`DELETE FROM ${RAG_NODES_FTS_TABLE_NAME} WHERE rowid = ?`).run(numericRowId);
+  db.prepare(
+    `INSERT INTO ${RAG_NODES_FTS_TABLE_NAME}(rowid, title, section_path, summary_text) VALUES (?, ?, ?, ?)`,
+  ).run(numericRowId, normalizedTitle, normalizedPath, normalizedSummary);
+}
+
+function resolvePrimarySourceTypeForStructure(db, documentKey, requestedSourceType = null) {
+  const explicit = cleanString(requestedSourceType);
+  if (explicit && explicit !== 'auto') {
+    return normalizeSourceType(explicit);
+  }
+  if (hasRagDocumentsTable(db)) {
+    const docRows = db.prepare(
+      `SELECT source_type AS sourceType FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+    ).all(documentKey);
+    const chosen = selectPrimaryDocumentSourceType(docRows.map((row) => row.sourceType));
+    if (chosen) return chosen;
+  }
+  if (hasRagNodesTable(db)) {
+    const nodeRows = db.prepare(
+      `SELECT DISTINCT source_type AS sourceType FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+    ).all(documentKey);
+    const chosen = selectPrimaryDocumentSourceType(nodeRows.map((row) => row.sourceType));
+    if (chosen) return chosen;
+  }
+  const indexRows = db.prepare(
+    "SELECT source_type AS sourceType FROM rag_indexes WHERE document_key = ? AND source_type != 'note'",
+  ).all(documentKey);
+  const chosenIndex = selectPrimaryDocumentSourceType(indexRows.map((row) => row.sourceType));
+  return chosenIndex || 'mineru-markdown';
+}
+
+/**
+ * Build and persist the deterministic long-document outline tree into `rag_documents`,
+ * `rag_nodes`, `rag_nodes_fts`, and `rag_chunks.node_id` using UPSERT (never INSERT OR REPLACE).
+ * Preserves existing `long_doc_override`, document overview metadata, and surviving node summaries.
+ */
+function upsertDocumentStructure(db, request) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const sourceType = normalizeSourceType(request?.sourceType);
+  if (sourceType === 'note') {
+    return null;
+  }
+
+  if (!hasRagDocumentsTable(db) || !hasRagNodesTable(db)) {
+    ensureLongDocStructureSchema(db);
+  }
+
+  const snapshot = request?._preservedStructure
+    ?? snapshotExistingStructureForReindex(db, documentKey, sourceType);
+  const existingDoc = snapshot.docMeta;
+  const preservedSummaries = snapshot.nodeSummaries;
+
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  const effectiveChunks = Array.isArray(request?.chunks)
+    ? request.chunks
+    : db.prepare(`
+        SELECT
+          chunk_id AS chunkId,
+          chunk_index AS chunkIndex,
+          page_index AS pageIndex,
+          text,
+          ${chunkColumns.has('section_path') ? 'section_path' : 'NULL'} AS sectionPath
+        FROM rag_chunks
+        WHERE document_key = ? AND source_type = ?
+        ORDER BY chunk_index ASC, id ASC
+      `).all(documentKey, sourceType);
+
+  const existingOverride =
+    existingDoc && existingDoc.long_doc_override !== null && existingDoc.long_doc_override !== undefined
+      ? Number(existingDoc.long_doc_override)
+      : null;
+  const effectiveDocType = request?.docType
+    ? request.docType
+    : (!request?.itemType && existingDoc?.doc_type ? existingDoc.doc_type : undefined);
+
+  const tree = buildDocumentOutlineTree({
+    pdfOutline: request?.pdfOutline,
+    mineruHeadings: request?.mineruHeadings,
+    chunks: effectiveChunks,
+    pageCount: request?.pageCount,
+    itemType: request?.itemType,
+    docType: effectiveDocType,
+    longDocOverride: existingOverride,
+    title: request?.title,
+    maxLeafPages: request?.maxLeafPages,
+    maxLeafTokens: request?.maxLeafTokens,
+  });
+
+  const now = Date.now();
+  const hasNodeIdCol = chunkColumns.has('node_id');
+
+  db.exec('SAVEPOINT rag_doc_structure_upsert');
+  try {
+    db.prepare(`
+      INSERT INTO ${RAG_DOCUMENTS_TABLE_NAME} (
+        document_key,
+        source_type,
+        page_count,
+        heading_count,
+        total_chunk_count,
+        doc_type,
+        is_long_document,
+        long_doc_override,
+        outline_preferred,
+        structure_source,
+        structure_confidence,
+        overview_status,
+        overview_json,
+        overview_model_key,
+        updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (document_key, source_type) DO UPDATE SET
+        page_count = excluded.page_count,
+        heading_count = excluded.heading_count,
+        total_chunk_count = excluded.total_chunk_count,
+        doc_type = excluded.doc_type,
+        is_long_document = excluded.is_long_document,
+        long_doc_override = COALESCE(rag_documents.long_doc_override, excluded.long_doc_override),
+        outline_preferred = excluded.outline_preferred,
+        structure_source = excluded.structure_source,
+        structure_confidence = excluded.structure_confidence,
+        overview_status = CASE
+          WHEN rag_documents.overview_status != 'none' THEN rag_documents.overview_status
+          ELSE excluded.overview_status
+        END,
+        overview_json = COALESCE(rag_documents.overview_json, excluded.overview_json),
+        overview_model_key = COALESCE(rag_documents.overview_model_key, excluded.overview_model_key),
+        updated_at = excluded.updated_at
+    `).run(
+      documentKey,
+      sourceType,
+      tree.pageCount,
+      tree.headingCount,
+      tree.totalChunkCount,
+      tree.docType,
+      tree.isLongDocument ? 1 : 0,
+      existingOverride,
+      tree.outlinePreferred ? 1 : 0,
+      tree.structureSource,
+      tree.structureConfidence,
+      existingDoc?.overview_status || 'none',
+      existingDoc?.overview_json ?? null,
+      existingDoc?.overview_model_key ?? null,
+      now,
+    );
+
+    const newNodeIds = tree.nodes.map((node) => node.nodeId);
+    if (newNodeIds.length === 0) {
+      db.prepare(`DELETE FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type = ?`)
+        .run(documentKey, sourceType);
+    } else {
+      db.prepare(`
+        DELETE FROM ${RAG_NODES_TABLE_NAME}
+        WHERE document_key = ?
+          AND source_type = ?
+          AND node_id NOT IN (SELECT value FROM json_each(?))
+      `).run(documentKey, sourceType, JSON.stringify(newNodeIds));
+    }
+
+    const upsertNode = db.prepare(`
+      INSERT INTO ${RAG_NODES_TABLE_NAME} (
+        node_id,
+        document_key,
+        source_type,
+        parent_node_id,
+        depth,
+        ordinal,
+        title,
+        section_path_json,
+        role,
+        page_start,
+        page_end,
+        chunk_start,
+        chunk_end,
+        chunk_count,
+        token_estimate,
+        summary_text,
+        summary_status,
+        summary_model_key,
+        updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (document_key, source_type, node_id) DO UPDATE SET
+        parent_node_id = excluded.parent_node_id,
+        depth = excluded.depth,
+        ordinal = excluded.ordinal,
+        title = excluded.title,
+        section_path_json = excluded.section_path_json,
+        role = excluded.role,
+        page_start = excluded.page_start,
+        page_end = excluded.page_end,
+        chunk_start = excluded.chunk_start,
+        chunk_end = excluded.chunk_end,
+        chunk_count = excluded.chunk_count,
+        token_estimate = excluded.token_estimate,
+        summary_text = excluded.summary_text,
+        summary_status = excluded.summary_status,
+        summary_model_key = excluded.summary_model_key,
+        updated_at = excluded.updated_at
+    `);
+    const selectNodeRowId = db.prepare(
+      `SELECT rowid FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type = ? AND node_id = ?`,
+    );
+
+    for (const node of tree.nodes) {
+      const preserved = matchPreservedNodeSummary(node, preservedSummaries);
+      const sectionPathJson = JSON.stringify(node.sectionPath ?? []);
+      upsertNode.run(
+        node.nodeId,
+        documentKey,
+        sourceType,
+        node.parentNodeId ?? null,
+        node.depth,
+        node.ordinal,
+        node.title,
+        sectionPathJson,
+        node.role,
+        node.pageStart ?? null,
+        node.pageEnd ?? null,
+        node.chunkStart ?? null,
+        node.chunkEnd ?? null,
+        node.chunkCount,
+        node.tokenEstimate,
+        preserved.summaryText,
+        preserved.summaryStatus,
+        preserved.summaryModelKey,
+        now,
+      );
+      const rowIdEntry = selectNodeRowId.get(documentKey, sourceType, node.nodeId);
+      if (rowIdEntry) {
+        refreshNodeFtsRow(db, rowIdEntry.rowid, node.title, sectionPathJson, preserved.summaryText);
+      }
+    }
+
+    if (hasNodeIdCol) {
+      db.prepare('UPDATE rag_chunks SET node_id = NULL WHERE document_key = ? AND source_type = ?')
+        .run(documentKey, sourceType);
+      const updateChunkNode = db.prepare(
+        'UPDATE rag_chunks SET node_id = ? WHERE document_key = ? AND source_type = ? AND chunk_id = ?',
+      );
+      for (const [chunkId, nodeId] of Object.entries(tree.chunkNodeMap)) {
+        updateChunkNode.run(nodeId, documentKey, sourceType, chunkId);
+      }
+    }
+
+    db.exec('RELEASE rag_doc_structure_upsert');
+  } catch (error) {
+    db.exec('ROLLBACK TO rag_doc_structure_upsert');
+    db.exec('RELEASE rag_doc_structure_upsert');
+    throw error;
+  }
+
+  const savedDoc = rowToDocumentStructureMeta(
+    db.prepare(`SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`)
+      .get(documentKey, sourceType),
+  );
+  return {
+    ...savedDoc,
+    nodeCount: tree.nodes.length,
+    nodes: tree.nodes,
+    chunkNodeMap: tree.chunkNodeMap,
+  };
+}
+
+/**
+ * Set or clear the per-document manual long-document override (`true` -> 1, `false` -> 0,
+ * `null` -> auto recompute from thresholds).
+ */
+function setDocumentLongDocOverride(db, request) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const rawOverride = request?.override;
+  let dbOverride;
+  if (rawOverride === true || rawOverride === 1) {
+    dbOverride = 1;
+  } else if (rawOverride === false || rawOverride === 0) {
+    dbOverride = 0;
+  } else if (rawOverride === null || rawOverride === undefined) {
+    dbOverride = null;
+  } else {
+    throw new Error(`Invalid longDocOverride value: ${String(rawOverride)}`);
+  }
+
+  if (!hasRagDocumentsTable(db)) {
+    ensureLongDocStructureSchema(db);
+  }
+
+  const requestedSource = cleanString(request?.sourceType);
+  /** @type {string[]} */
+  let targetSources = [];
+  if (requestedSource && requestedSource !== 'auto') {
+    targetSources = [normalizeSourceType(requestedSource)];
+  } else {
+    const existingSources = db.prepare(
+      `SELECT source_type AS sourceType FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+    ).all(documentKey).map((row) => row.sourceType);
+    if (existingSources.length > 0) {
+      const primary = selectPrimaryDocumentSourceType(existingSources);
+      targetSources = primary
+        ? [primary, ...existingSources.filter((s) => s !== primary)]
+        : existingSources;
+    } else {
+      targetSources = [resolvePrimarySourceTypeForStructure(db, documentKey, null)];
+    }
+  }
+
+  const now = Date.now();
+  db.exec('SAVEPOINT rag_set_long_doc_override');
+  try {
+    for (const srcType of targetSources) {
+      const existing = db.prepare(
+        `SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`,
+      ).get(documentKey, srcType);
+
+      let pageCount = existing ? (Number(existing.page_count) || 0) : 0;
+      let totalChunkCount = existing ? (Number(existing.total_chunk_count) || 0) : 0;
+      const docType = existing?.doc_type || 'paper';
+
+      if (!existing) {
+        const idxRow = getStatus(db, documentKey, srcType);
+        if (idxRow) {
+          totalChunkCount = idxRow.totalChunkCount || idxRow.chunkCount || 0;
+        }
+        const maxPageRow = db.prepare(
+          'SELECT MAX(page_index) AS maxPage FROM rag_chunks WHERE document_key = ? AND source_type = ?',
+        ).get(documentKey, srcType);
+        if (maxPageRow && maxPageRow.maxPage !== null && maxPageRow.maxPage !== undefined) {
+          pageCount = Number(maxPageRow.maxPage) + 1;
+        }
+      }
+
+      const flags = evaluateLongDocumentFlags({
+        pageCount,
+        totalChunkCount,
+        docType,
+        longDocOverride: dbOverride,
+      });
+
+      db.prepare(`
+        INSERT INTO ${RAG_DOCUMENTS_TABLE_NAME} (
+          document_key,
+          source_type,
+          page_count,
+          heading_count,
+          total_chunk_count,
+          doc_type,
+          is_long_document,
+          long_doc_override,
+          outline_preferred,
+          structure_source,
+          structure_confidence,
+          overview_status,
+          overview_json,
+          overview_model_key,
+          updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (document_key, source_type) DO UPDATE SET
+          is_long_document = excluded.is_long_document,
+          long_doc_override = excluded.long_doc_override,
+          outline_preferred = excluded.outline_preferred,
+          updated_at = excluded.updated_at
+      `).run(
+        documentKey,
+        srcType,
+        pageCount,
+        existing ? (Number(existing.heading_count) || 0) : 0,
+        totalChunkCount,
+        flags.docType,
+        flags.isLongDocument ? 1 : 0,
+        dbOverride,
+        flags.outlinePreferred ? 1 : 0,
+        existing?.structure_source || 'synthetic',
+        existing ? (Number(existing.structure_confidence) || 0.5) : 0.5,
+        existing?.overview_status || 'none',
+        existing?.overview_json ?? null,
+        existing?.overview_model_key ?? null,
+        now,
+      );
+    }
+    db.exec('RELEASE rag_set_long_doc_override');
+  } catch (error) {
+    db.exec('ROLLBACK TO rag_set_long_doc_override');
+    db.exec('RELEASE rag_set_long_doc_override');
+    throw error;
+  }
+
+  return rowToDocumentStructureMeta(
+    db.prepare(`SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`)
+      .get(documentKey, targetSources[0]),
+  );
+}
+
+/**
+ * Persist a node summary on `rag_nodes` and refresh its `rag_nodes_fts` entry.
+ */
+function saveNodeSummary(db, request) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  const nodeId = normalizeRequiredString(request?.nodeId, 'nodeId');
+  if (!hasRagNodesTable(db)) {
+    ensureLongDocStructureSchema(db);
+  }
+
+  let sourceType = cleanString(request?.sourceType);
+  if (sourceType && sourceType !== 'auto') {
+    sourceType = normalizeSourceType(sourceType);
+  } else {
+    const candidates = db.prepare(
+      `SELECT source_type AS sourceType FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND node_id = ?`,
+    ).all(documentKey, nodeId).map((row) => row.sourceType);
+    sourceType = selectPrimaryDocumentSourceType(candidates) || resolvePrimarySourceTypeForStructure(db, documentKey, null);
+  }
+
+  const existingNode = db.prepare(
+    `SELECT rowid, * FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type = ? AND node_id = ?`,
+  ).get(documentKey, sourceType, nodeId);
+  if (!existingNode) {
+    throw new Error(`RAG node not found for ${documentKey} (${sourceType}): ${nodeId}`);
+  }
+
+  const summaryText = request?.summaryText === null || request?.summaryText === undefined
+    ? null
+    : String(request.summaryText);
+  const summaryStatus = cleanString(request?.summaryStatus)
+    || (summaryText && summaryText.trim() ? 'ready' : 'none');
+  const summaryModelKey = cleanString(request?.summaryModelKey) || null;
+  const now = Date.now();
+
+  db.exec('SAVEPOINT rag_save_node_summary');
+  try {
+    db.prepare(`
+      UPDATE ${RAG_NODES_TABLE_NAME}
+      SET summary_text = ?, summary_status = ?, summary_model_key = ?, updated_at = ?
+      WHERE document_key = ? AND source_type = ? AND node_id = ?
+    `).run(summaryText, summaryStatus, summaryModelKey, now, documentKey, sourceType, nodeId);
+
+    refreshNodeFtsRow(
+      db,
+      existingNode.rowid,
+      existingNode.title,
+      existingNode.section_path_json,
+      summaryText,
+    );
+    db.exec('RELEASE rag_save_node_summary');
+  } catch (error) {
+    db.exec('ROLLBACK TO rag_save_node_summary');
+    db.exec('RELEASE rag_save_node_summary');
+    throw error;
+  }
+
+  const updated = db.prepare(
+    `SELECT * FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type = ? AND node_id = ?`,
+  ).get(documentKey, sourceType, nodeId);
+
+  const pageStart = updated.page_start === null || updated.page_start === undefined ? null : Number(updated.page_start);
+  const pageEnd = updated.page_end === null || updated.page_end === undefined ? null : Number(updated.page_end);
+  return {
+    nodeId: updated.node_id,
+    documentKey: updated.document_key,
+    sourceType: updated.source_type,
+    parentNodeId: updated.parent_node_id ?? null,
+    depth: Number(updated.depth) || 1,
+    ordinal: Number(updated.ordinal) || 0,
+    title: updated.title,
+    sectionPath: parseStoredSectionPath(updated.section_path_json) ?? [],
+    role: updated.role || 'body',
+    pageStart,
+    pageEnd,
+    pageNumber: pageStart !== null ? pageStart + 1 : null,
+    chunkStart: updated.chunk_start === null || updated.chunk_start === undefined ? null : Number(updated.chunk_start),
+    chunkEnd: updated.chunk_end === null || updated.chunk_end === undefined ? null : Number(updated.chunk_end),
+    chunkCount: Number(updated.chunk_count) || 0,
+    tokenEstimate: Number(updated.token_estimate) || 0,
+    hasSummary: Boolean(typeof updated.summary_text === 'string' && updated.summary_text.trim().length > 0),
+    summaryStatus: updated.summary_status || 'none',
+    summaryText: updated.summary_text ?? null,
+    summaryModelKey: updated.summary_model_key ?? null,
+    updatedAt: Number(updated.updated_at) || 0,
+  };
+}
+
+/**
+ * Persist top-level document overview metadata into `rag_documents` via UPSERT (never INSERT OR REPLACE).
+ */
+function saveDocumentOverview(db, request) {
+  const documentKey = normalizeDocumentKey(request?.documentKey);
+  if (!hasRagDocumentsTable(db)) {
+    ensureLongDocStructureSchema(db);
+  }
+
+  const sourceType = resolvePrimarySourceTypeForStructure(db, documentKey, request?.sourceType);
+  const rawOverviewJson = request?.overviewJson;
+  const overviewJson = rawOverviewJson === null || rawOverviewJson === undefined
+    ? null
+    : (typeof rawOverviewJson === 'string' ? rawOverviewJson : JSON.stringify(rawOverviewJson));
+  const overviewStatus = cleanString(request?.overviewStatus) || (overviewJson ? 'ready' : 'none');
+  const overviewModelKey = cleanString(request?.overviewModelKey) || null;
+  const explicitDocType = cleanString(request?.docType) ? normalizeDocType(undefined, request.docType) : null;
+  const now = Date.now();
+
+  db.exec('SAVEPOINT rag_save_doc_overview');
+  try {
+    const existing = db.prepare(
+      `SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`,
+    ).get(documentKey, sourceType);
+
+    const pageCount = existing ? (Number(existing.page_count) || 0) : 0;
+    const totalChunkCount = existing ? (Number(existing.total_chunk_count) || 0) : 0;
+    const resolvedDocType = explicitDocType || existing?.doc_type || 'paper';
+    const override =
+      existing && existing.long_doc_override !== null && existing.long_doc_override !== undefined
+        ? Number(existing.long_doc_override)
+        : null;
+    const flags = evaluateLongDocumentFlags({
+      pageCount,
+      totalChunkCount,
+      docType: resolvedDocType,
+      longDocOverride: override,
+    });
+
+    db.prepare(`
+      INSERT INTO ${RAG_DOCUMENTS_TABLE_NAME} (
+        document_key,
+        source_type,
+        page_count,
+        heading_count,
+        total_chunk_count,
+        doc_type,
+        is_long_document,
+        long_doc_override,
+        outline_preferred,
+        structure_source,
+        structure_confidence,
+        overview_status,
+        overview_json,
+        overview_model_key,
+        updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (document_key, source_type) DO UPDATE SET
+        doc_type = CASE WHEN ? IS NOT NULL THEN excluded.doc_type ELSE rag_documents.doc_type END,
+        is_long_document = CASE WHEN ? IS NOT NULL THEN excluded.is_long_document ELSE rag_documents.is_long_document END,
+        outline_preferred = CASE WHEN ? IS NOT NULL THEN excluded.outline_preferred ELSE rag_documents.outline_preferred END,
+        overview_status = excluded.overview_status,
+        overview_json = excluded.overview_json,
+        overview_model_key = excluded.overview_model_key,
+        updated_at = excluded.updated_at
+    `).run(
+      documentKey,
+      sourceType,
+      pageCount,
+      existing ? (Number(existing.heading_count) || 0) : 0,
+      totalChunkCount,
+      resolvedDocType,
+      flags.isLongDocument ? 1 : 0,
+      override,
+      flags.outlinePreferred ? 1 : 0,
+      existing?.structure_source || 'synthetic',
+      existing ? (Number(existing.structure_confidence) || 0.5) : 0.5,
+      overviewStatus,
+      overviewJson,
+      overviewModelKey,
+      now,
+      explicitDocType,
+      explicitDocType,
+      explicitDocType,
+    );
+    db.exec('RELEASE rag_save_doc_overview');
+  } catch (error) {
+    db.exec('ROLLBACK TO rag_save_doc_overview');
+    db.exec('RELEASE rag_save_doc_overview');
+    throw error;
+  }
+
+  return rowToDocumentStructureMeta(
+    db.prepare(`SELECT * FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type = ?`)
+      .get(documentKey, sourceType),
+  );
 }
 
 /**
@@ -1081,7 +1816,7 @@ function indexDocument(db, request) {
         : (existing.embeddingDimension > 0 && existing.embeddingDimension !== dimension));
 
     if (shouldReset) {
-      deleteDocumentSourceData(db, documentKey, sourceType);
+      deleteDocumentSourceData(db, documentKey, sourceType, { preserveStructureMeta: sourceType !== 'note' });
     }
 
     if (dimension === 0) {
@@ -1236,6 +1971,18 @@ function indexDocument(db, request) {
 
     if (nextStatus === 'ready' || request?.deferDocumentVectorRebuild !== true) {
       rebuildDocumentChunkXrefs(db, documentKey, sourceType);
+      if (sourceType !== 'note') {
+        upsertDocumentStructure(db, {
+          documentKey,
+          sourceType,
+          pdfOutline: request?.pdfOutline,
+          mineruHeadings: request?.mineruHeadings,
+          pageCount: request?.pageCount,
+          itemType: request?.itemType,
+          docType: request?.docType,
+          title,
+        });
+      }
     }
 
     // 分批写入期间（pending）或调用方明确交由 finalizeDocumentIndex 收敛时跳过重复重建，
@@ -1327,7 +2074,7 @@ function indexDocumentLexical(db, request) {
     );
 
     if (!sameSnapshot) {
-      deleteDocumentSourceData(db, documentKey, sourceType);
+      deleteDocumentSourceData(db, documentKey, sourceType, { preserveStructureMeta: sourceType !== 'note' });
       existingVectorizedByChunkId.clear();
     } else if (normalizedChunks.length >= totalChunkCount) {
       const incomingIds = new Set(normalizedChunks.map((chunk) => chunk.chunkId));
@@ -1486,6 +2233,18 @@ function indexDocumentLexical(db, request) {
     }
 
     rebuildDocumentChunkXrefs(db, documentKey, sourceType);
+    if (sourceType !== 'note') {
+      upsertDocumentStructure(db, {
+        documentKey,
+        sourceType,
+        pdfOutline: request?.pdfOutline,
+        mineruHeadings: request?.mineruHeadings,
+        pageCount: request?.pageCount,
+        itemType: request?.itemType,
+        docType: request?.docType,
+        title: title || (sameSnapshot ? getStoredIndexTitle(db, documentKey, sourceType) : ''),
+      });
+    }
 
     if (nextStatus === 'ready' && request?.deferDocumentVectorRebuild !== true) {
       rebuildDocumentVectors(db, documentKey);
@@ -1850,6 +2609,18 @@ function finalizeDocumentIndex(db, request) {
     }
 
     rebuildDocumentChunkXrefs(db, documentKey, sourceType);
+    if (sourceType !== 'note') {
+      upsertDocumentStructure(db, {
+        documentKey,
+        sourceType,
+        pdfOutline: request?.pdfOutline,
+        mineruHeadings: request?.mineruHeadings,
+        pageCount: request?.pageCount,
+        itemType: request?.itemType,
+        docType: request?.docType,
+        title: title || getStoredIndexTitle(db, documentKey, sourceType),
+      });
+    }
     rebuildDocumentVectors(db, documentKey);
     return getStatus(db, documentKey, sourceType);
   });
@@ -2439,6 +3210,18 @@ function commitStagedRebuild(db, request) {
     }
 
     rebuildDocumentChunkXrefs(db, documentKey, sourceType);
+    if (sourceType !== 'note') {
+      upsertDocumentStructure(db, {
+        documentKey,
+        sourceType,
+        pdfOutline: request?.pdfOutline,
+        mineruHeadings: request?.mineruHeadings,
+        pageCount: request?.pageCount,
+        itemType: request?.itemType,
+        docType: request?.docType,
+        title: preservedTitle,
+      });
+    }
 
     db.prepare('DELETE FROM rag_index_staging WHERE document_key = ? AND source_type = ?')
       .run(documentKey, sourceType);
@@ -2711,6 +3494,22 @@ function removeDocumentIndex(db, { documentKey }) {
         ).get(...keys)?.count,
       ) || 0)
       : 0;
+    const docMetaCount = hasRagDocumentsTable(db)
+      ? (Number(
+        db.prepare(
+          `SELECT COUNT(*) AS count FROM ${RAG_DOCUMENTS_TABLE_NAME}
+           WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
+        ).get(...keys)?.count,
+      ) || 0)
+      : 0;
+    const nodeCount = hasRagNodesTable(db)
+      ? (Number(
+        db.prepare(
+          `SELECT COUNT(*) AS count FROM ${RAG_NODES_TABLE_NAME}
+           WHERE document_key IN (${placeholders}) AND source_type != 'note'`,
+        ).get(...keys)?.count,
+      ) || 0)
+      : 0;
 
     for (const key of keys) {
       deleteDocumentSourceData(db, key, 'mineru-markdown');
@@ -2718,11 +3517,26 @@ function removeDocumentIndex(db, { documentKey }) {
       if (hasChunkXrefsTable(db)) {
         db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
       }
+      if (hasRagNodesTable(db)) {
+        if (hasRagNodesFtsTable(db)) {
+          db.prepare(
+            `DELETE FROM ${RAG_NODES_FTS_TABLE_NAME}
+             WHERE rowid IN (
+               SELECT rowid FROM ${RAG_NODES_TABLE_NAME}
+               WHERE document_key = ? AND source_type != 'note'
+             )`,
+          ).run(key);
+        }
+        db.prepare(`DELETE FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
+      }
+      if (hasRagDocumentsTable(db)) {
+        db.prepare(`DELETE FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(key);
+      }
       db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(key);
       db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(key);
       rebuildDocumentVectors(db, key);
     }
-    return { removed: indexCount > 0 || chunkCount > 0 || xrefCount > 0 };
+    return { removed: indexCount > 0 || chunkCount > 0 || xrefCount > 0 || docMetaCount > 0 || nodeCount > 0 };
   });
 }
 
@@ -2909,11 +3723,16 @@ function pruneOrphanRagIndexes(db, options = {}) {
     estimatedReclaimableBytes += estimateSourcePayloadBytes(row.textBytes, chunkCount, bytesPerVec);
   }
 
-  // Also check rag_chunks / rag_chunk_xrefs / rag_document_vectors / staging for dangling keys without rag_indexes rows.
+  // Also check rag_chunks / rag_chunk_xrefs / rag_documents / rag_nodes / rag_document_vectors / staging for dangling keys without rag_indexes rows.
   const xrefsTablePresent = hasChunkXrefsTable(db);
+  const documentsTablePresent = hasRagDocumentsTable(db);
+  const nodesTablePresent = hasRagNodesTable(db);
+  const nodesFtsTablePresent = hasRagNodesFtsTable(db);
   const danglingTables = [
     "SELECT DISTINCT document_key AS documentKey FROM rag_chunks WHERE source_type != 'note'",
     ...(xrefsTablePresent ? [`SELECT DISTINCT document_key AS documentKey FROM ${XREF_TABLE_NAME} WHERE source_type != 'note'`] : []),
+    ...(documentsTablePresent ? [`SELECT DISTINCT document_key AS documentKey FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE source_type != 'note'`] : []),
+    ...(nodesTablePresent ? [`SELECT DISTINCT document_key AS documentKey FROM ${RAG_NODES_TABLE_NAME} WHERE source_type != 'note'`] : []),
     'SELECT DISTINCT document_key AS documentKey FROM rag_document_vectors',
     "SELECT DISTINCT document_key AS documentKey FROM rag_index_staging WHERE source_type != 'note'",
     "SELECT DISTINCT document_key AS documentKey FROM rag_index_staging_meta WHERE source_type != 'note'",
@@ -2939,6 +3758,8 @@ function pruneOrphanRagIndexes(db, options = {}) {
   const orphanDocumentKeys = [...orphanDocKeySet].sort();
   const orphanPaperIds = [...orphanPaperIdSet].sort();
   let prunedXrefCount = 0;
+  let prunedDocumentMetaCount = 0;
+  let prunedNodeCount = 0;
 
   if (xrefsTablePresent && orphanDocumentKeys.length > 0) {
     const countXrefStmt = db.prepare(
@@ -2946,6 +3767,22 @@ function pruneOrphanRagIndexes(db, options = {}) {
     );
     for (const docKey of orphanDocumentKeys) {
       prunedXrefCount += Number(countXrefStmt.get(docKey)?.count) || 0;
+    }
+  }
+  if (documentsTablePresent && orphanDocumentKeys.length > 0) {
+    const countDocStmt = db.prepare(
+      `SELECT COUNT(*) AS count FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+    );
+    for (const docKey of orphanDocumentKeys) {
+      prunedDocumentMetaCount += Number(countDocStmt.get(docKey)?.count) || 0;
+    }
+  }
+  if (nodesTablePresent && orphanDocumentKeys.length > 0) {
+    const countNodeStmt = db.prepare(
+      `SELECT COUNT(*) AS count FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`,
+    );
+    for (const docKey of orphanDocumentKeys) {
+      prunedNodeCount += Number(countNodeStmt.get(docKey)?.count) || 0;
     }
   }
 
@@ -2956,6 +3793,21 @@ function pruneOrphanRagIndexes(db, options = {}) {
         deleteDocumentSourceData(db, docKey, 'pdf-text');
         if (xrefsTablePresent) {
           db.prepare(`DELETE FROM ${XREF_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(docKey);
+        }
+        if (nodesTablePresent) {
+          if (nodesFtsTablePresent) {
+            db.prepare(
+              `DELETE FROM ${RAG_NODES_FTS_TABLE_NAME}
+               WHERE rowid IN (
+                 SELECT rowid FROM ${RAG_NODES_TABLE_NAME}
+                 WHERE document_key = ? AND source_type != 'note'
+               )`,
+            ).run(docKey);
+          }
+          db.prepare(`DELETE FROM ${RAG_NODES_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(docKey);
+        }
+        if (documentsTablePresent) {
+          db.prepare(`DELETE FROM ${RAG_DOCUMENTS_TABLE_NAME} WHERE document_key = ? AND source_type != 'note'`).run(docKey);
         }
         db.prepare("DELETE FROM rag_index_staging WHERE document_key = ? AND source_type != 'note'").run(docKey);
         db.prepare("DELETE FROM rag_index_staging_meta WHERE document_key = ? AND source_type != 'note'").run(docKey);
@@ -2971,6 +3823,8 @@ function pruneOrphanRagIndexes(db, options = {}) {
     prunedIndexCount,
     prunedChunkCount,
     prunedXrefCount,
+    prunedDocumentMetaCount,
+    prunedNodeCount,
     estimatedReclaimableBytes,
     freedBytes: dryRun ? 0 : estimatedReclaimableBytes,
   };
@@ -3205,6 +4059,34 @@ function computeDetailedStorageStats(db, databasePath, options = {}) {
     }
   }
 
+  let documentMetaCount = 0;
+  let nodeCount = 0;
+  let nodeSummaryCount = 0;
+  if (hasRagDocumentsTable(db)) {
+    try {
+      documentMetaCount = Number(
+        db.prepare(`SELECT COUNT(*) AS count FROM ${RAG_DOCUMENTS_TABLE_NAME}`).get()?.count,
+      ) || 0;
+    } catch {
+      documentMetaCount = 0;
+    }
+  }
+  if (hasRagNodesTable(db)) {
+    try {
+      const nodeAgg = db.prepare(`
+        SELECT
+          COUNT(*) AS nodeCount,
+          COALESCE(SUM(CASE WHEN summary_text IS NOT NULL AND TRIM(summary_text) != '' THEN 1 ELSE 0 END), 0) AS nodeSummaryCount
+        FROM ${RAG_NODES_TABLE_NAME}
+      `).get();
+      nodeCount = Number(nodeAgg?.nodeCount) || 0;
+      nodeSummaryCount = Number(nodeAgg?.nodeSummaryCount) || 0;
+    } catch {
+      nodeCount = 0;
+      nodeSummaryCount = 0;
+    }
+  }
+
   const ftsRebuild = getFtsRebuildStatus(db);
 
   return {
@@ -3225,6 +4107,9 @@ function computeDetailedStorageStats(db, databasePath, options = {}) {
     sparseHoleRatio,
     xrefCount,
     xrefBytes,
+    documentMetaCount,
+    nodeCount,
+    nodeSummaryCount,
     ftsRebuild,
     needsCompaction,
     vectorInfo: {
@@ -3477,8 +4362,12 @@ module.exports = {
   removeNoteIndex,
   reportFailure,
   resolveChunkContentHash,
+  rowToDocumentStructureMeta,
   rowToStatus,
+  saveDocumentOverview,
+  saveNodeSummary,
   scheduleBackgroundFtsRebuild,
+  setDocumentLongDocOverride,
   stageEmbeddedChunks,
   stageReusedChunks,
   staleTextIndexCache,
@@ -3488,6 +4377,7 @@ module.exports = {
   selectPrimaryDocumentSourceType,
   stepDocumentVectorBackfill,
   toFloat32Array,
+  upsertDocumentStructure,
   upsertStatus,
   validateEmbedding,
 };

@@ -404,6 +404,29 @@ test('MCP get_paper_outline RAG fallback parses JSON array section_path and fall
   const service = /** @type {any} */ (new PaperQuayKnowledgeService({ dataDir: dir, isAppRunning: () => false }));
   service.getPaperDetails = ({ paperId }) => papersById[paperId] ?? null;
   try {
+    // Release 4 primary path: rag_nodes returns the full hierarchical outline (including parent `Chapter 2 > Overview`).
+    const r4TreeOutline = service.getPaperOutline({ paperId: 'p-json', maxDepth: 2 });
+    assert.equal(r4TreeOutline.source, 'rag');
+    assert.equal(r4TreeOutline.total, 4, 'rag_nodes tree includes parent Chapter 2 > Overview at depth <= 2');
+    assert.deepEqual(
+      r4TreeOutline.sections.map((s) => ({ level: s.level, title: s.title, sectionPath: s.sectionPath, pageNumber: s.pageNumber })),
+      [
+        { level: 1, title: 'Chapter 1', sectionPath: 'Chapter 1', pageNumber: 1 },
+        { level: 2, title: '1.1 Background', sectionPath: 'Chapter 1 > 1.1 Background', pageNumber: 3 },
+        { level: 1, title: 'Chapter 2 > Overview', sectionPath: 'Chapter 2 > Overview', pageNumber: 8 },
+        { level: 2, title: '2.1 Setup', sectionPath: 'Chapter 2 > Overview > 2.1 Setup', pageNumber: 8 },
+      ],
+    );
+
+    // Clear rag_nodes/rag_documents for p-json to verify legacy rag_chunks JSON-array section_path fallback.
+    const clearNodesDb = new DatabaseSync(ragDbPath);
+    try {
+      clearNodesDb.prepare("DELETE FROM rag_nodes WHERE document_key = 'p-json'").run();
+      clearNodesDb.prepare("DELETE FROM rag_documents WHERE document_key = 'p-json'").run();
+    } finally {
+      clearNodesDb.close();
+    }
+
     const jsonOutline = service.getPaperOutline({ paperId: 'p-json', maxDepth: 2 });
     assert.equal(jsonOutline.source, 'rag');
     assert.equal(jsonOutline.total, 3, 'level-3 section and empty [] must be filtered out when maxDepth=2');

@@ -75,6 +75,189 @@ function withSignal(operation, signal) {
 const MAX_FIGURE_IMAGES_PER_TURN = 2;
 const { getToolDefinitions, isQaRetrievalToolName } = require('../../src/shared/qaToolDefinitions.cjs');
 
+const ALLOWED_FIGURE_KINDS = new Set(['figure', 'table', 'chart', 'image']);
+const FIGURE_LABEL_RE = /^((?:Fig(?:ure|\.)?|Table|Tab\.?|Chart|图|表)\s*[A-Za-z]?\d+(?:[.-]\d+)*)/i;
+
+function toPositiveIntOrNull(value) {
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num >= 1 ? num : null;
+}
+
+function inferHeadingRole(title) {
+  const normalized = text(title).toLowerCase();
+  if (!normalized) return 'body';
+  if (/^(?:references|bibliography|works\s+cited)$|参考文献/.test(normalized)) return 'references';
+  if (/^appendix\b|附录/.test(normalized)) return 'appendix';
+  if (/^(?:abstract|preface|foreword|acknowledg(?:e)?ments?|table\s+of\s+contents|contents)$|^(?:摘要|前言|序言|致谢|目录)/.test(normalized)) {
+    return 'front_matter';
+  }
+  if (/^(?:index|subject\s+index)$|^索引$/.test(normalized)) return 'index';
+  return 'body';
+}
+
+function toNonNegativeIntOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num >= 0 ? num : null;
+}
+
+function resolveOutlineNodeOneBasedPages(raw, options = {}) {
+  if (!raw || typeof raw !== 'object') {
+    return { pageStart: null, pageEnd: null, pageNumber: null };
+  }
+
+  // 1. Raw SQLite `rag_nodes` snake_case columns (`page_start`/`page_end`) are strictly 0-based.
+  const dbPageStart = toNonNegativeIntOrNull(raw.page_start);
+  const dbPageEnd = toNonNegativeIntOrNull(raw.page_end);
+  if (dbPageStart !== null) {
+    const start1 = dbPageStart + 1;
+    const end1 = dbPageEnd !== null && dbPageEnd >= dbPageStart ? dbPageEnd + 1 : start1;
+    return { pageStart: start1, pageEnd: end1, pageNumber: start1 };
+  }
+
+  // 2. Explicit 0-based index fields (`pageStartIndex`, `pageIndex`, `page_index`).
+  const zeroStart = toNonNegativeIntOrNull(raw.pageStartIndex ?? raw.pageIndex ?? raw.page_index);
+  const zeroEnd = toNonNegativeIntOrNull(raw.pageEndIndex ?? raw.page_end_index);
+  if (zeroStart !== null && raw.pageStart === undefined && raw.pageNumber === undefined) {
+    const start1 = zeroStart + 1;
+    const end1 = zeroEnd !== null && zeroEnd >= zeroStart ? zeroEnd + 1 : start1;
+    return { pageStart: start1, pageEnd: end1, pageNumber: start1 };
+  }
+
+  // 3. CamelCase `pageStart`/`pageEnd` from `ragStore.getDocumentOutlineTree` (0-based with `pageNumber = pageStart + 1`)
+  //    or already 1-based snapshots/mocks.
+  const rawStart = toNonNegativeIntOrNull(raw.pageStart);
+  const rawEnd = toNonNegativeIntOrNull(raw.pageEnd);
+  const validPageNumber = toPositiveIntOrNull(raw.pageNumber);
+
+  if (rawStart !== null) {
+    const isZeroBased = options?.zeroBased === true
+      || rawStart === 0
+      || (validPageNumber !== null && validPageNumber === rawStart + 1);
+    const start1 = isZeroBased ? rawStart + 1 : rawStart;
+    if (start1 >= 1) {
+      const endCandidate = rawEnd !== null
+        ? (isZeroBased ? rawEnd + 1 : rawEnd)
+        : start1;
+      const end1 = Math.max(start1, endCandidate);
+      return { pageStart: start1, pageEnd: end1, pageNumber: start1 };
+    }
+  }
+
+  if (validPageNumber !== null) {
+    const endCandidate = rawEnd !== null && rawEnd >= validPageNumber ? rawEnd : validPageNumber;
+    return { pageStart: validPageNumber, pageEnd: endCandidate, pageNumber: validPageNumber };
+  }
+
+  if (zeroStart !== null) {
+    const start1 = zeroStart + 1;
+    const end1 = zeroEnd !== null && zeroEnd >= zeroStart ? zeroEnd + 1 : start1;
+    return { pageStart: start1, pageEnd: end1, pageNumber: start1 };
+  }
+
+  return { pageStart: null, pageEnd: null, pageNumber: null };
+}
+
+function normalizeOutlineNode(raw, index, fallbackParentId = null, options = {}) {
+  const depth = integer(raw?.depth ?? raw?.level, 1, 1, 6);
+  const level = integer(raw?.level ?? raw?.depth, depth, 1, 6);
+  const { pageStart, pageEnd, pageNumber } = resolveOutlineNodeOneBasedPages(raw, options);
+  const chunkStart = Number.isInteger(raw?.chunkStart ?? raw?.chunk_start) ? Number(raw.chunkStart ?? raw.chunk_start) : null;
+  const chunkEnd = Number.isInteger(raw?.chunkEnd ?? raw?.chunk_end) ? Number(raw.chunkEnd ?? raw.chunk_end) : null;
+  const rawChunkCount = raw?.chunkCount ?? raw?.chunk_count;
+  const chunkCount = Number.isFinite(Number(rawChunkCount))
+    ? Math.max(0, Math.trunc(Number(rawChunkCount)))
+    : (chunkStart !== null && chunkEnd !== null && chunkEnd >= chunkStart ? chunkEnd - chunkStart + 1 : 0);
+  const rawTokenEstimate = raw?.tokenEstimate ?? raw?.token_estimate;
+  const tokenEstimate = Number.isFinite(Number(rawTokenEstimate))
+    ? Math.max(0, Math.trunc(Number(rawTokenEstimate)))
+    : 0;
+  const summaryText = text(raw?.summaryPreview ?? raw?.summaryText ?? raw?.summary_text);
+  const hasSummary = raw?.hasSummary === true || summaryText.length > 0;
+  const summaryPreview = hasSummary && summaryText ? trimToTokens(summaryText, 80) : null;
+  const title = text(raw?.title);
+  const nodeId = text(raw?.nodeId ?? raw?.node_id ?? raw?.sectionId ?? raw?.section_id) || `sec-${index + 1}`;
+  const parentNodeId = text(raw?.parentNodeId ?? raw?.parent_node_id) || fallbackParentId || null;
+  const role = text(raw?.role) || inferHeadingRole(title);
+  return {
+    nodeId,
+    parentNodeId,
+    depth,
+    level,
+    title,
+    role,
+    pageStart,
+    pageEnd,
+    pageNumber,
+    chunkCount,
+    tokenEstimate,
+    hasSummary,
+    summaryPreview,
+  };
+}
+
+function synthesizeOutlineNodes(rawSections, fallbackPageCount = null) {
+  /** @type {Array<{ depth: number; nodeId: string }>} */
+  const stack = [];
+  const nodes = [];
+  for (let i = 0; i < rawSections.length; i += 1) {
+    const raw = rawSections[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const depth = integer(raw.depth ?? raw.level, 1, 1, 6);
+    while (stack.length > 0 && stack[stack.length - 1].depth >= depth) {
+      stack.pop();
+    }
+    const inferredParent = stack.length > 0 ? stack[stack.length - 1].nodeId : null;
+    const node = normalizeOutlineNode(raw, i, inferredParent);
+    stack.push({ depth: node.depth, nodeId: node.nodeId });
+    nodes.push(node);
+  }
+  const maxPage = toPositiveIntOrNull(fallbackPageCount);
+  for (let i = 0; i < nodes.length; i += 1) {
+    const current = nodes[i];
+    if (current.pageStart !== null && (current.pageEnd === null || current.pageEnd === current.pageStart)) {
+      let inferredEnd = null;
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        if (nodes[j].depth <= current.depth && nodes[j].pageStart !== null) {
+          inferredEnd = nodes[j].pageStart > current.pageStart ? nodes[j].pageStart - 1 : current.pageStart;
+          break;
+        }
+      }
+      if (inferredEnd === null && maxPage !== null && maxPage >= current.pageStart) {
+        inferredEnd = maxPage;
+      }
+      if (inferredEnd !== null) {
+        current.pageEnd = Math.max(current.pageStart, inferredEnd);
+      }
+    }
+  }
+  return nodes;
+}
+
+function extractFigureLabel(caption) {
+  const match = FIGURE_LABEL_RE.exec(text(caption));
+  return match ? match[1].replace(/\s+/g, ' ').trim() : null;
+}
+
+function normalizeFigureKind(rawType, caption = '') {
+  const lower = text(rawType).toLowerCase();
+  if (lower === 'table') return 'table';
+  if (lower === 'chart' || (lower === 'image' && /\b(?:chart|plot|graph)\b/i.test(caption))) return 'chart';
+  if (lower === 'figure') return 'figure';
+  if (lower === 'image') {
+    return /^(?:fig(?:ure|\.)?|图)\s*/i.test(text(caption)) ? 'figure' : 'image';
+  }
+  return null;
+}
+
+function matchesRequestedFigureKind(itemKind, requestedSet) {
+  if (!requestedSet || requestedSet.size === 0) return true;
+  if (requestedSet.has(itemKind)) return true;
+  if (itemKind === 'image' && requestedSet.has('figure')) return true;
+  if (itemKind === 'figure' && requestedSet.has('image')) return true;
+  return false;
+}
+
 function boundedMetadata(response, field) {
   const rows = response[field];
   const kept = [];
@@ -84,6 +267,51 @@ function boundedMetadata(response, field) {
     if (estimateTokens(JSON.stringify(truncated)) > 2500) { kept.pop(); break; }
   }
   return kept.length < rows.length ? truncated : response;
+}
+
+function boundedOutlineMetadata(response, isLegacyCompatCall) {
+  const sections = Array.isArray(response.sections) ? response.sections : [];
+  const nodes = Array.isArray(response.nodes) ? response.nodes : [];
+  const count = Math.min(sections.length, nodes.length);
+  const keptSections = [];
+  const keptNodes = [];
+  const maxUniqueTokens = isLegacyCompatCall
+    ? 2500
+    : Math.min(8000, Math.max(2500, (response.limit || 40) * 100));
+  const shellTokens = estimateTokens(JSON.stringify({
+    ...response,
+    sections: [],
+    nodes: [],
+    truncated: true,
+    message: '目录元数据已截断；请使用 nextOffset 继续分页或用 parentNodeId/query 缩小范围。',
+  }));
+  let accTokens = shellTokens;
+  for (let i = 0; i < count; i += 1) {
+    const secCost = estimateTokens(JSON.stringify(sections[i]));
+    const nodeCost = estimateTokens(JSON.stringify(nodes[i]));
+    if (isLegacyCompatCall) {
+      if (nodeCost > 2500 || accTokens + secCost > 2500) break;
+      accTokens += secCost;
+    } else {
+      if (accTokens + nodeCost > maxUniqueTokens) break;
+      accTokens += nodeCost;
+    }
+    keptSections.push(sections[i]);
+    keptNodes.push(nodes[i]);
+  }
+  if (keptNodes.length < count) {
+    const baseOffset = Number.isInteger(response.offset) ? response.offset : 0;
+    return {
+      ...response,
+      sections: keptSections,
+      nodes: keptNodes,
+      hasMore: true,
+      nextOffset: baseOffset + keptNodes.length,
+      truncated: true,
+      message: '目录元数据已截断；请使用 nextOffset 继续分页或用 parentNodeId/query 缩小范围。',
+    };
+  }
+  return response;
 }
 
 /**
@@ -128,6 +356,9 @@ function createQaRetrievalToolbox(deps = {}) {
   const excludedRagKeysFn = typeof trusted.excludedRagKeys === 'function' ? trusted.excludedRagKeys : null;
   const embedTextsFn = typeof trusted.embedTexts === 'function' ? trusted.embedTexts : defaultEmbedTexts;
   const readPaperFigureFn = typeof trusted.readPaperFigure === 'function' ? trusted.readPaperFigure : null;
+  const listPaperFiguresAndTablesFn = typeof trusted.listPaperFiguresAndTables === 'function'
+    ? trusted.listPaperFiguresAndTables
+    : null;
   const searchNotesAndAnnotationsFn = typeof trusted.searchNotesAndAnnotations === 'function'
     ? trusted.searchNotesAndAnnotations
     : null;
@@ -137,6 +368,10 @@ function createQaRetrievalToolbox(deps = {}) {
   const includeNotesTool = deps.includeNotes !== false;
   const includeFigureTool = deps.includeFigure !== false;
   const includeGraphTool = deps.includeGraph !== false;
+  const includeLongDocToolsOption = deps.includeLongDocTools;
+  const turnPageCount = toPositiveIntOrNull(deps.pageCount);
+  const turnIsLongDocument = deps.isLongDocument === true || (turnPageCount !== null && turnPageCount >= 50);
+  const turnOutlinePreferred = deps.outlinePreferred === true || turnIsLongDocument || (turnPageCount !== null && turnPageCount >= 25);
   const supportsVision = deps.supportsVision === true;
   let attachedFigureImages = 0;
   const pendingImages = [];
@@ -149,6 +384,10 @@ function createQaRetrievalToolbox(deps = {}) {
   const exclusionCache = { stamp: null, set: null };
   /** @type {Map<string, Promise<any>>} */
   const mineruDocCache = new Map();
+  /** @type {Map<string, Promise<Array<Record<string, any>>>>} */
+  const figureIndexCache = new Map();
+  /** @type {Map<string, { isLongDocument: boolean; pageCount: number | null; docType: string | null; structureSource: string | null; structureConfidence: number | null }>} */
+  const paperMetaCache = new Map();
   /** @type {Promise<string> | null} */
   let resolvedMineruCacheRootPromise = null;
 
@@ -166,6 +405,8 @@ function createQaRetrievalToolbox(deps = {}) {
     closed = true;
     embeddingCache.clear();
     mineruDocCache.clear();
+    figureIndexCache.clear();
+    paperMetaCache.clear();
     exclusionCache.stamp = null;
     exclusionCache.set = null;
     resolvedMineruCacheRootPromise = null;
@@ -684,11 +925,117 @@ function createQaRetrievalToolbox(deps = {}) {
     };
   }
 
+  function getKnownPaperLongDocMeta(paper) {
+    const canonicalId = canonicalDocumentKey(paper.documentKey);
+    const cached = paperMetaCache.get(canonicalId);
+    if (cached) return cached;
+    const isCurrentPaper = canonicalId && canonicalId === canonicalDocumentKey(currentDocumentKey);
+    const known = knownPapers.get(canonicalId);
+    const knownPageCount = toPositiveIntOrNull(
+      known?.pageCount ?? known?.page_count ?? paper?.pageCount ?? (isCurrentPaper ? turnPageCount : null),
+    );
+    const isLongDocument = Boolean(
+      known?.isLongDocument === true
+      || known?.is_long_document === 1
+      || paper?.isLongDocument === true
+      || (isCurrentPaper && turnIsLongDocument)
+      || (knownPageCount !== null && knownPageCount >= 50),
+    );
+    const docType = text(known?.docType ?? known?.doc_type ?? paper?.docType ?? (isCurrentPaper ? deps.docType : '')) || null;
+    const rawConf = isCurrentPaper ? deps.structureConfidence : known?.structureConfidence;
+    const structureConfidence = Number.isFinite(Number(rawConf)) ? Number(rawConf) : null;
+    return {
+      isLongDocument,
+      pageCount: knownPageCount,
+      docType,
+      structureSource: null,
+      structureConfidence,
+    };
+  }
+
+  function lookupRagDocumentMetaSync(paper, blocked) {
+    const canonicalId = canonicalDocumentKey(paper.documentKey);
+    if (!canonicalId || blocked?.has(canonicalId)) return null;
+    return readDb('rag', (db) => {
+      if (!hasTable(db, 'rag_documents')) return null;
+      const row = db.prepare(`
+        SELECT page_count AS pageCount, doc_type AS docType, is_long_document AS isLongDocument,
+          structure_source AS structureSource, structure_confidence AS structureConfidence
+        FROM rag_documents
+        WHERE document_key IN (SELECT value FROM json_each(?))
+        ORDER BY updated_at DESC
+        LIMIT 1
+      `).get(JSON.stringify(ragKeys(paper)));
+      if (!row) return null;
+      const pageCount = toPositiveIntOrNull(row.pageCount);
+      const meta = {
+        isLongDocument: Number(row.isLongDocument) === 1 || (pageCount !== null && pageCount >= 50),
+        pageCount,
+        docType: text(row.docType) || null,
+        structureSource: text(row.structureSource) || null,
+        structureConfidence: Number.isFinite(Number(row.structureConfidence)) ? Number(row.structureConfidence) : null,
+      };
+      paperMetaCache.set(canonicalId, meta);
+      return meta;
+    }, null);
+  }
+
+  async function resolvePaperIsLongDocument(paper, blocked, signal, { allowOutlineProbe = false } = {}) {
+    const canonicalId = canonicalDocumentKey(paper.documentKey);
+    const base = getKnownPaperLongDocMeta(paper);
+    if (base.isLongDocument) return true;
+    const fromDb = lookupRagDocumentMetaSync(paper, blocked);
+    if (fromDb) return fromDb.isLongDocument;
+    if (allowOutlineProbe && typeof ragStore?.getDocumentOutlineTree === 'function' && !paperMetaCache.has(canonicalId)) {
+      for (const documentKey of ragKeys(paper)) {
+        const tree = await withSignal(() => ragStore.getDocumentOutlineTree({
+          documentKey,
+          ...(deps.sourceType ? { sourceType: deps.sourceType } : {}),
+          maxDepth: 1,
+          offset: 0,
+          limit: 1,
+          excludedDocumentKeys: excludedKeys(blocked),
+        }), signal);
+        if (tree && (tree.document || Number(tree.totalCount) > 0 || (Array.isArray(tree.nodes) && tree.nodes.length > 0))) {
+          const pageCount = toPositiveIntOrNull(tree.pageCount ?? tree.document?.pageCount ?? tree.document?.page_count);
+          const isLongDocument = tree.isLongDocument === true
+            || tree.document?.isLongDocument === true
+            || Number(tree.document?.is_long_document) === 1
+            || (pageCount !== null && pageCount >= 50);
+          paperMetaCache.set(canonicalId, {
+            isLongDocument,
+            pageCount,
+            docType: text(tree.docType ?? tree.document?.docType ?? tree.document?.doc_type) || null,
+            structureSource: text(tree.structureSource ?? tree.document?.structureSource) || null,
+            structureConfidence: Number.isFinite(Number(tree.structureConfidence)) ? Number(tree.structureConfidence) : null,
+          });
+          return isLongDocument;
+        }
+      }
+    }
+    return false;
+  }
+
   async function search(args, signal) {
     const query = cleanQuery(args.query);
     if (!query || query.length > 2000) return invalid('query 必须为 1..2000 字符。');
     if (args.mode !== undefined && !['hybrid', 'keyword'].includes(args.mode)) return invalid('mode 必须为 hybrid 或 keyword。');
     if (args.paperRefs !== undefined && (!Array.isArray(args.paperRefs) || !args.paperRefs.length)) return invalid('paperRefs 必须为非空数组。');
+    const hasPageStart = args.pageStart !== undefined && args.pageStart !== null;
+    const hasPageEnd = args.pageEnd !== undefined && args.pageEnd !== null;
+    if (hasPageStart && (!Number.isInteger(args.pageStart) || args.pageStart < 1)) {
+      return invalid('pageStart 必须为正整数。');
+    }
+    if (hasPageEnd && (!Number.isInteger(args.pageEnd) || args.pageEnd < 1)) {
+      return invalid('pageEnd 必须为正整数。');
+    }
+    if (hasPageStart && hasPageEnd && args.pageEnd < args.pageStart) {
+      return invalid('pageEnd 不能小于 pageStart。');
+    }
+    const zeroBasedPageStart = hasPageStart ? args.pageStart - 1 : undefined;
+    const zeroBasedPageEnd = hasPageEnd ? args.pageEnd - 1 : undefined;
+    const nodeId = text(args.nodeId);
+    const sectionPathPrefix = text(args.sectionPathPrefix);
     const targets = args.paperRefs?.map(resolve);
     if (targets?.some((paper) => !paper || !allowedKey(paper.documentKey))) return scopeDenied();
     const limit = integer(args.limit, 5, 1, 10);
@@ -716,6 +1063,10 @@ function createQaRetrievalToolbox(deps = {}) {
         ...(embeddingModelKey ? { embeddingModelKey } : {}),
         ...(deps.sourceType ? { sourceType: deps.sourceType } : {}),
         ...(deps.sourceSignature ? { sourceSignature: deps.sourceSignature } : {}),
+        ...(zeroBasedPageStart !== undefined ? { pageStart: zeroBasedPageStart } : {}),
+        ...(zeroBasedPageEnd !== undefined ? { pageEnd: zeroBasedPageEnd } : {}),
+        ...(nodeId ? { nodeId } : {}),
+        ...(sectionPathPrefix ? { sectionPathPrefix } : {}),
       };
       return mode === 'keyword'
         ? ragStore.retrieveKeywordChunks(request)
@@ -752,13 +1103,34 @@ function createQaRetrievalToolbox(deps = {}) {
     }
     const sourceType = args.sourceType ?? 'auto';
     if (!['auto', 'mineru-markdown', 'pdf-text'].includes(sourceType)) return invalid('无效的 sourceType。');
-    const pageEnd = Math.min(requestedEnd, pageStart + 2);
+    const isLongDoc = await resolvePaperIsLongDocument(paper, blocked, signal, {
+      allowOutlineProbe: requestedEnd > pageStart + 2,
+    });
+    const maxSpanPages = isLongDoc ? 5 : 3;
+    const tokenCap = isLongDoc ? 4000 : 2700;
+    const pageEnd = Math.min(requestedEnd, pageStart + maxSpanPages - 1);
     const slices = [];
     for (const documentKey of ragKeys(paper)) {
-      const result = await withSignal(() => ragStore.readDocumentPages({
-        documentKey, pageStart, pageEnd, sourceType, excludedDocumentKeys: excludedKeys(blocked),
-      }), signal);
-      slices.push(...(result?.slices ?? []));
+      let cursor = pageStart;
+      while (cursor <= pageEnd) {
+        const currentCursor = cursor;
+        const result = await withSignal(() => ragStore.readDocumentPages({
+          documentKey,
+          pageStart: currentCursor,
+          pageEnd,
+          ...(isLongDoc ? { maxPages: maxSpanPages } : {}),
+          sourceType,
+          excludedDocumentKeys: excludedKeys(blocked),
+        }), signal);
+        slices.push(...(result?.slices ?? []));
+        // Legacy readDocumentPages clamps each call to 3 pages; advance cursor when
+        // long-doc span is 4–5 pages and the underlying store returned an earlier pageEnd.
+        if (isLongDoc && Number.isInteger(result?.pageEnd) && result.pageEnd >= currentCursor && result.pageEnd < pageEnd) {
+          cursor = result.pageEnd + 1;
+        } else {
+          break;
+        }
+      }
     }
     // The two native-library aliases may have independent old/new indexes.
     // Select one identity/source per page before allocating citation handles.
@@ -772,50 +1144,658 @@ function createQaRetrievalToolbox(deps = {}) {
       seen.add(key);
       return true;
     }).sort((a, b) => a.pageIndex - b.pageIndex || (a.chunkIndex ?? 0) - (b.chunkIndex ?? 0));
-    return { slices: preferred, pageStart, pageEnd, truncated: requestedEnd > pageEnd };
+    return { slices: preferred, pageStart, pageEnd, truncated: requestedEnd > pageEnd, tokenCap, isLongDocument: isLongDoc };
   }
 
-  async function outline(args, paper, blocked, signal) {
-    const maxDepth = integer(args.maxDepth, 3, 1, 4);
-    let sections = [];
+  async function collectFallbackOutlineNodes(paper, blocked, signal) {
+    let rawSections = [];
+    let structureSource = 'none';
+    let structureConfidence = 0;
+
     if (paperExists(paper)) {
       if (hasInjectedKnowledgeService && typeof trusted.knowledgeService.getPaperOutline === 'function') {
-        const result = await withSignal(() => trusted.knowledgeService.getPaperOutline({ paperId: paper.paperId, maxDepth }), signal);
-        sections = result?.sections ?? [];
+        const result = await withSignal(() => trusted.knowledgeService.getPaperOutline({ paperId: paper.paperId, maxDepth: 6 }), signal);
+        rawSections = result?.sections ?? [];
+        if (rawSections.length) {
+          structureSource = text(result?.source) || 'mineru_headings';
+          structureConfidence = 0.78;
+        }
       } else if (appPaths.dataDir || appPaths.mineruCacheDir) {
         // RAG-09: Read MinerU JSON asynchronously via fsp.readFile instead of sync MCP readFileSync.
-        sections = await withSignal(() => readMineruOutlineAsync(paper, maxDepth), signal);
+        rawSections = await withSignal(() => readMineruOutlineAsync(paper, 6), signal);
+        if (rawSections.length) {
+          structureSource = 'mineru_headings';
+          structureConfidence = 0.78;
+        }
       } else if (service()?.getPaperOutline) {
-        const result = await withSignal(() => service().getPaperOutline({ paperId: paper.paperId, maxDepth }), signal);
-        sections = result?.sections ?? [];
+        const result = await withSignal(() => service().getPaperOutline({ paperId: paper.paperId, maxDepth: 6 }), signal);
+        rawSections = result?.sections ?? [];
+        if (rawSections.length) {
+          structureSource = text(result?.source) || 'mineru_headings';
+          structureConfidence = 0.78;
+        }
       }
     }
-    if (!sections.length) sections = snapshot(deps.outlineSnapshot, paper, 'sections');
-    if (!sections.length && !blocked?.has(canonicalDocumentKey(paper.documentKey))) {
-      sections = readDb('rag', (db) => {
+    if (!rawSections.length) {
+      rawSections = snapshot(deps.outlineSnapshot, paper, 'sections');
+      if (rawSections.length) {
+        structureSource = 'outline_snapshot';
+        structureConfidence = 0.75;
+      }
+    }
+    if (!rawSections.length && !blocked?.has(canonicalDocumentKey(paper.documentKey))) {
+      rawSections = readDb('rag', (db) => {
         if (!hasTable(db, 'rag_chunks')) return [];
+        const indexCols = new Set(db.prepare('PRAGMA table_info(rag_indexes)').all().map((col) => col.name));
+        const chunkCols = new Set(db.prepare('PRAGMA table_info(rag_chunks)').all().map((col) => col.name));
+        const readyClause = indexCols.has('lexical_ready_at')
+          ? "(i.status = 'ready' OR i.lexical_ready_at IS NOT NULL)"
+          : "i.status = 'ready'";
+        const selectSectionId = chunkCols.has('section_id') ? 'MIN(c.section_id) AS sectionId,' : '';
         const rows = db.prepare(`
-          SELECT c.section_path AS sectionPath, MIN(c.page_index) AS pageIndex, MIN(c.chunk_index) AS firstChunk
+          SELECT c.section_path AS sectionPath,
+            ${selectSectionId}
+            MIN(c.page_index) AS pageIndex,
+            MAX(c.page_index) AS maxPageIndex,
+            MIN(c.chunk_index) AS firstChunk,
+            COUNT(*) AS chunkCount,
+            SUM(length(c.text)) AS totalChars
           FROM rag_chunks c JOIN rag_indexes i ON i.document_key = c.document_key AND i.source_type = c.source_type
-          WHERE c.document_key IN (SELECT value FROM json_each(?)) AND i.status = 'ready'
+          WHERE c.document_key IN (SELECT value FROM json_each(?)) AND ${readyClause}
             AND c.source_type IN ('mineru-markdown', 'pdf-text') AND c.section_path IS NOT NULL
-          GROUP BY c.section_path ORDER BY firstChunk LIMIT 300
+          GROUP BY c.section_path ORDER BY firstChunk LIMIT 2000
         `).all(JSON.stringify(ragKeys(paper)));
         return rows.map((row) => {
           let parts;
           try { parts = JSON.parse(row.sectionPath); } catch { parts = row.sectionPath.split('>').map(text).filter(Boolean); }
           if (!Array.isArray(parts)) parts = [row.sectionPath];
-          return { title: parts.at(-1), level: parts.length, pageNumber: row.pageIndex == null ? null : row.pageIndex + 1 };
+          const minPage = row.pageIndex == null ? null : Number(row.pageIndex) + 1;
+          const maxPage = row.maxPageIndex == null ? minPage : Number(row.maxPageIndex) + 1;
+          return {
+            ...(text(row.sectionId) ? { sectionId: text(row.sectionId) } : {}),
+            title: parts.at(-1),
+            level: parts.length,
+            pageNumber: minPage,
+            pageStart: minPage,
+            pageEnd: maxPage,
+            chunkCount: Number(row.chunkCount) || 0,
+            tokenEstimate: Math.ceil((Number(row.totalChars) || 0) / 3),
+          };
         });
       }, []);
+      if (rawSections.length) {
+        structureSource = 'rag_chunks';
+        structureConfidence = 0.55;
+      }
     }
-    const filtered = sections.filter((section) => (section.level ?? 1) <= maxDepth);
+
+    const baseMeta = getKnownPaperLongDocMeta(paper);
+    const dbMeta = lookupRagDocumentMetaSync(paper, blocked);
+    const fallbackPageCount = dbMeta?.pageCount ?? baseMeta.pageCount;
     return {
-      sections: filtered.slice(0, 80).map((section) => ({
-        title: section.title, level: section.level ?? 1,
-        pageNumber: section.pageNumber ?? (Number.isInteger(section.pageIndex) ? section.pageIndex + 1 : null),
-      })),
-      truncated: filtered.length > 80,
+      nodes: synthesizeOutlineNodes(rawSections, fallbackPageCount),
+      structureSource: dbMeta?.structureSource ?? structureSource,
+      structureConfidence: dbMeta?.structureConfidence ?? baseMeta.structureConfidence ?? structureConfidence,
+      isLongDocument: dbMeta?.isLongDocument ?? baseMeta.isLongDocument,
+    };
+  }
+
+  async function outline(args, paper, blocked, signal) {
+    const parentNodeId = text(args.parentNodeId);
+    const query = text(args.query);
+    if (args.offset !== undefined && (!Number.isInteger(args.offset) || args.offset < 0)) {
+      return invalid('offset 必须为非负整数。');
+    }
+    if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1)) {
+      return invalid('limit 必须为正整数。');
+    }
+    const offset = integer(args.offset, 0, 0, 1_000_000);
+    const hasExplicitMaxDepth = args.maxDepth !== undefined && args.maxDepth !== null;
+    const hasR4Args = args.offset !== undefined || args.limit !== undefined || Boolean(parentNodeId) || Boolean(query);
+    const isCurrentDoc = canonicalDocumentKey(paper.documentKey) === canonicalDocumentKey(currentDocumentKey);
+    const knownMeta = lookupRagDocumentMetaSync(paper, blocked) ?? getKnownPaperLongDocMeta(paper);
+
+    // 1. Primary path: ragStore.getDocumentOutlineTree (Release 4 Wave 4-A contract).
+    if (typeof ragStore?.getDocumentOutlineTree === 'function' && !blocked?.has(canonicalDocumentKey(paper.documentKey))) {
+      const requestedLimit = integer(args.limit, 40, 1, 100);
+      const initialMaxDepth = hasExplicitMaxDepth
+        ? integer(args.maxDepth, 3, 1, 6)
+        : (parentNodeId ? undefined : (knownMeta.isLongDocument ? 2 : undefined));
+      for (const documentKey of ragKeys(paper)) {
+        let tree = await withSignal(() => ragStore.getDocumentOutlineTree({
+          documentKey,
+          ...(deps.sourceType ? { sourceType: deps.sourceType } : {}),
+          ...(initialMaxDepth !== undefined ? { maxDepth: initialMaxDepth } : {}),
+          ...(parentNodeId ? { parentNodeId } : {}),
+          offset,
+          limit: requestedLimit,
+          ...(query ? { query } : {}),
+          excludedDocumentKeys: excludedKeys(blocked),
+        }), signal);
+        if (!tree || (!tree.document && !Number(tree.totalCount) && !(Array.isArray(tree.nodes) && tree.nodes.length > 0))) {
+          continue;
+        }
+        const treePageCount = toPositiveIntOrNull(tree.pageCount ?? tree.document?.pageCount ?? tree.document?.page_count);
+        const isLongDoc = tree.isLongDocument === true
+          || tree.document?.isLongDocument === true
+          || Number(tree.document?.is_long_document) === 1
+          || knownMeta.isLongDocument
+          || (treePageCount !== null && treePageCount >= 50);
+        const isOutlinePreferred = isLongDoc
+          || tree.outlinePreferred === true
+          || tree.document?.outlinePreferred === true
+          || Number(tree.document?.outline_preferred) === 1
+          || (treePageCount !== null && treePageCount >= 25)
+          || (isCurrentDoc && turnOutlinePreferred);
+        const isLegacyCompatCall = !hasR4Args && !isLongDoc && !isOutlinePreferred;
+
+        // Enforce default maxDepth=2 on long documents when caller omitted maxDepth and parentNodeId.
+        if (!hasExplicitMaxDepth && !parentNodeId && isLongDoc
+          && Array.isArray(tree.nodes) && tree.nodes.some((n) => integer(n?.depth ?? n?.level, 1, 1, 6) > 2)) {
+          const depthLimited = await withSignal(() => ragStore.getDocumentOutlineTree({
+            documentKey,
+            ...(deps.sourceType ? { sourceType: deps.sourceType } : {}),
+            maxDepth: 2,
+            offset,
+            limit: requestedLimit,
+            ...(query ? { query } : {}),
+            excludedDocumentKeys: excludedKeys(blocked),
+          }), signal);
+          if (depthLimited && Array.isArray(depthLimited.nodes)) {
+            tree = depthLimited;
+          }
+        }
+
+        const canonicalId = canonicalDocumentKey(paper.documentKey);
+        const structureSource = text(tree.structureSource ?? tree.document?.structureSource ?? tree.document?.structure_source) || 'rag_nodes';
+        const rawConfidence = tree.structureConfidence ?? tree.document?.structureConfidence ?? tree.document?.structure_confidence;
+        const structureConfidence = Number.isFinite(Number(rawConfidence)) ? Number(rawConfidence) : null;
+        paperMetaCache.set(canonicalId, {
+          isLongDocument: isLongDoc,
+          pageCount: treePageCount,
+          docType: text(tree.docType ?? tree.document?.docType ?? tree.document?.doc_type) || knownMeta.docType,
+          structureSource,
+          structureConfidence,
+        });
+
+        // On legacy short-paper calls without a PDF native outline, defer non-library documents
+        // (and synthetic-only short docs) to collectFallbackOutlineNodes so effective snapshots
+        // and `rag_chunks.section_path` preserve exact pre-R4 section shape.
+        if (isLegacyCompatCall && ((!paperExists(paper) && structureSource !== 'pdf_outline') || structureSource === 'synthetic')) {
+          break;
+        }
+
+        const rawNodes = Array.isArray(tree.nodes) ? tree.nodes : [];
+        const treeUsesZeroBased = rawNodes.some((n) => (
+          n && typeof n === 'object' && (
+            n.pageStart === 0
+            || toNonNegativeIntOrNull(n.page_start) !== null
+            || (toNonNegativeIntOrNull(n.pageStart) !== null
+              && toPositiveIntOrNull(n.pageNumber) === toNonNegativeIntOrNull(n.pageStart) + 1)
+          )
+        ));
+        const normalizedNodes = rawNodes.map((node, idx) => normalizeOutlineNode(
+          node,
+          offset + idx,
+          null,
+          { zeroBased: treeUsesZeroBased },
+        ));
+        const totalCount = Number.isInteger(tree.totalCount) && tree.totalCount >= normalizedNodes.length
+          ? tree.totalCount
+          : offset + normalizedNodes.length;
+        const hasMore = typeof tree.hasMore === 'boolean'
+          ? tree.hasMore
+          : offset + normalizedNodes.length < totalCount;
+        const nextOffset = hasMore
+          ? (Number.isInteger(tree.nextOffset) ? tree.nextOffset : offset + normalizedNodes.length)
+          : null;
+        const sections = isLegacyCompatCall
+          ? normalizedNodes.map((node) => ({ title: node.title, level: node.level, pageNumber: node.pageNumber }))
+          : normalizedNodes;
+        return {
+          sections,
+          nodes: normalizedNodes,
+          totalCount,
+          offset,
+          limit: requestedLimit,
+          hasMore,
+          nextOffset,
+          truncated: hasMore,
+          structureSource,
+          structureConfidence,
+          isLongDocument: isLongDoc,
+          _isLegacyCompatCall: isLegacyCompatCall,
+        };
+      }
+    }
+
+    // 2. Fallback path: async MinerU outline / outlineSnapshot / rag_chunks.
+    const fallback = await collectFallbackOutlineNodes(paper, blocked, signal);
+    const isLongDoc = fallback.isLongDocument;
+    const isLegacyCompatCall = !hasR4Args && !isLongDoc && !(isCurrentDoc && turnOutlinePreferred);
+    const defaultMaxDepth = isLongDoc ? 2 : 3;
+    const maxDepth = integer(args.maxDepth, defaultMaxDepth, 1, 6);
+    const defaultLimit = isLegacyCompatCall ? 80 : 40;
+    const limit = integer(args.limit, defaultLimit, 1, 100);
+    const queryLower = query.toLowerCase();
+
+    const filtered = fallback.nodes.filter((node) => {
+      if (parentNodeId) {
+        if (node.parentNodeId !== parentNodeId) return false;
+        if (hasExplicitMaxDepth && node.depth > maxDepth) return false;
+      } else if (node.depth > maxDepth) {
+        return false;
+      }
+      if (queryLower) {
+        const haystack = `${node.title} ${node.summaryPreview ?? ''}`.toLowerCase();
+        if (!haystack.includes(queryLower)) return false;
+      }
+      return true;
+    });
+
+    const totalCount = filtered.length;
+    const pageNodes = filtered.slice(offset, offset + limit);
+    const hasMore = offset + pageNodes.length < totalCount;
+    const nextOffset = hasMore ? offset + pageNodes.length : null;
+    const sections = isLegacyCompatCall
+      ? pageNodes.map((node) => ({ title: node.title, level: node.level, pageNumber: node.pageNumber }))
+      : pageNodes;
+
+    return {
+      sections,
+      nodes: pageNodes,
+      totalCount,
+      offset,
+      limit,
+      hasMore,
+      nextOffset,
+      truncated: hasMore,
+      structureSource: fallback.structureSource,
+      structureConfidence: fallback.structureConfidence,
+      isLongDocument: isLongDoc,
+      _isLegacyCompatCall: isLegacyCompatCall,
+    };
+  }
+
+  async function readSection(args, paper, blocked, signal) {
+    const nodeId = text(args.nodeId);
+    if (!nodeId) return invalid('read_section 必须提供有效的 nodeId。');
+    if (args.offsetChunks !== undefined && (!Number.isInteger(args.offsetChunks) || args.offsetChunks < 0)) {
+      return invalid('offsetChunks 必须为非负整数。');
+    }
+    const offsetChunks = integer(args.offsetChunks, 0, 0, 1_000_000);
+    const maxTokens = integer(args.maxTokens, 3600, 500, 8000);
+
+    // 1. Primary path: ragStore.readDocumentSection (Release 4 Wave 4-A contract).
+    if (typeof ragStore?.readDocumentSection === 'function') {
+      for (const documentKey of ragKeys(paper)) {
+        const result = await withSignal(() => ragStore.readDocumentSection({
+          documentKey,
+          ...(deps.sourceType ? { sourceType: deps.sourceType } : {}),
+          nodeId,
+          offsetChunks,
+          maxTokens,
+          excludedDocumentKeys: excludedKeys(blocked),
+        }), signal);
+        if (result && (result.node || (Array.isArray(result.chunks) && result.chunks.length > 0))) {
+          const chunks = (Array.isArray(result.chunks) ? result.chunks : []).map((row) => ({
+            ...row,
+            documentKey: row.documentKey ?? documentKey,
+            sourceType: row.sourceType ?? deps.sourceType ?? 'mineru-markdown',
+          }));
+          return {
+            found: true,
+            node: result.node ? normalizeOutlineNode(result.node, 0) : null,
+            chunks,
+            totalChunks: Number.isInteger(result.totalChunks) ? result.totalChunks : offsetChunks + chunks.length,
+            offsetChunks: Number.isInteger(result.offsetChunks) ? result.offsetChunks : offsetChunks,
+            nextOffsetChunks: Number.isInteger(result.nextOffsetChunks) ? result.nextOffsetChunks : null,
+            hasMore: Boolean(result.hasMore),
+            truncated: Boolean(result.truncated),
+            maxTokens,
+          };
+        }
+      }
+    }
+
+    // 2. Fallback path: read matching rag_chunks via SQLite (rag_nodes / section_id / synthesized outline page range)
+    // or via ragStore.readDocumentPages for snapshot-only unit tests.
+    let targetNode = null;
+    let allMatchingChunks = [];
+
+    if (!blocked?.has(canonicalDocumentKey(paper.documentKey))) {
+      const fromDb = readDb('rag', (db) => {
+        if (!hasTable(db, 'rag_chunks')) return null;
+        const indexCols = new Set(db.prepare('PRAGMA table_info(rag_indexes)').all().map((col) => col.name));
+        const chunkCols = new Set(db.prepare('PRAGMA table_info(rag_chunks)').all().map((col) => col.name));
+        const readyClause = indexCols.has('lexical_ready_at')
+          ? "(i.status = 'ready' OR i.lexical_ready_at IS NOT NULL)"
+          : "i.status = 'ready'";
+        const keysJson = JSON.stringify(ragKeys(paper));
+
+        let dbNode = null;
+        if (hasTable(db, 'rag_nodes')) {
+          dbNode = db.prepare(`
+            SELECT * FROM rag_nodes
+            WHERE document_key IN (SELECT value FROM json_each(?)) AND node_id = ?
+            LIMIT 1
+          `).get(keysJson, nodeId);
+        }
+
+        const selectCols = `
+          c.document_key AS documentKey, c.source_type AS sourceType,
+          c.chunk_id AS chunkId, c.chunk_index AS chunkIndex,
+          c.page_index AS pageIndex, c.block_id AS blockId,
+          c.text, ${chunkCols.has('section_path') ? 'c.section_path' : 'NULL'} AS sectionPath
+        `;
+
+        let rows = [];
+        if (dbNode && chunkCols.has('node_id')) {
+          rows = db.prepare(`
+            SELECT ${selectCols}
+            FROM rag_chunks c JOIN rag_indexes i ON i.document_key = c.document_key AND i.source_type = c.source_type
+            WHERE c.document_key IN (SELECT value FROM json_each(?)) AND ${readyClause}
+              AND c.source_type IN ('mineru-markdown', 'pdf-text')
+              AND c.node_id = ?
+            ORDER BY c.page_index, c.chunk_index, c.chunk_id
+          `).all(keysJson, nodeId);
+        }
+        if (!rows.length && dbNode && Number.isInteger(dbNode.chunk_start) && Number.isInteger(dbNode.chunk_end)) {
+          rows = db.prepare(`
+            SELECT ${selectCols}
+            FROM rag_chunks c JOIN rag_indexes i ON i.document_key = c.document_key AND i.source_type = c.source_type
+            WHERE c.document_key IN (SELECT value FROM json_each(?)) AND ${readyClause}
+              AND c.source_type IN ('mineru-markdown', 'pdf-text')
+              AND c.chunk_index BETWEEN ? AND ?
+            ORDER BY c.page_index, c.chunk_index, c.chunk_id
+          `).all(keysJson, dbNode.chunk_start, dbNode.chunk_end);
+        }
+        if (!rows.length && chunkCols.has('section_id')) {
+          rows = db.prepare(`
+            SELECT ${selectCols}
+            FROM rag_chunks c JOIN rag_indexes i ON i.document_key = c.document_key AND i.source_type = c.source_type
+            WHERE c.document_key IN (SELECT value FROM json_each(?)) AND ${readyClause}
+              AND c.source_type IN ('mineru-markdown', 'pdf-text')
+              AND c.section_id = ?
+            ORDER BY c.page_index, c.chunk_index, c.chunk_id
+          `).all(keysJson, nodeId);
+        }
+        if (!rows.length && dbNode && Number.isInteger(dbNode.page_start) && Number.isInteger(dbNode.page_end)) {
+          rows = db.prepare(`
+            SELECT ${selectCols}
+            FROM rag_chunks c JOIN rag_indexes i ON i.document_key = c.document_key AND i.source_type = c.source_type
+            WHERE c.document_key IN (SELECT value FROM json_each(?)) AND ${readyClause}
+              AND c.source_type IN ('mineru-markdown', 'pdf-text')
+              AND c.page_index BETWEEN ? AND ?
+            ORDER BY c.page_index, c.chunk_index, c.chunk_id
+          `).all(keysJson, Math.max(0, dbNode.page_start), Math.max(0, dbNode.page_end));
+        }
+
+        return {
+          node: dbNode ? normalizeOutlineNode(dbNode, 0) : null,
+          rows: rows.map((row) => {
+            let sectionPath = row.sectionPath;
+            if (typeof sectionPath === 'string' && sectionPath.startsWith('[')) {
+              try { sectionPath = JSON.parse(sectionPath); } catch {}
+            }
+            return { ...row, sectionPath };
+          }),
+        };
+      }, null);
+
+      if (fromDb) {
+        targetNode = fromDb.node;
+        allMatchingChunks = fromDb.rows ?? [];
+      }
+    }
+
+    if (!allMatchingChunks.length) {
+      const fallbackOutline = await collectFallbackOutlineNodes(paper, blocked, signal);
+      const matched = fallbackOutline.nodes.find((n) => n.nodeId === nodeId) ?? null;
+      if (matched) {
+        targetNode = matched;
+        if (matched.pageStart !== null && typeof ragStore?.readDocumentPages === 'function') {
+          const endPage = Math.min((matched.pageEnd ?? matched.pageStart), matched.pageStart + 19);
+          for (const documentKey of ragKeys(paper)) {
+            let cursor = matched.pageStart;
+            while (cursor <= endPage) {
+              const stepEnd = Math.min(endPage, cursor + 2);
+              const pageRes = await withSignal(() => ragStore.readDocumentPages({
+                documentKey,
+                pageStart: cursor,
+                pageEnd: stepEnd,
+                sourceType: 'auto',
+                excludedDocumentKeys: excludedKeys(blocked),
+              }), signal);
+              allMatchingChunks.push(...(pageRes?.slices ?? []));
+              cursor = stepEnd + 1;
+            }
+          }
+        }
+      }
+    }
+
+    if (!targetNode && !allMatchingChunks.length) {
+      return {
+        found: false,
+        node: null,
+        chunks: [],
+        totalChunks: 0,
+        offsetChunks,
+        nextOffsetChunks: null,
+        hasMore: false,
+        truncated: false,
+        maxTokens,
+      };
+    }
+
+    // Deduplicate cross-source MinerU vs pdf-text per page before paginating.
+    const mineruPages = new Set(allMatchingChunks.filter((c) => c.sourceType === 'mineru-markdown').map((c) => c.pageIndex));
+    const seenChunkKeys = new Set();
+    const deduped = allMatchingChunks.filter((c) => {
+      if (c.sourceType === 'pdf-text' && mineruPages.has(c.pageIndex)) return false;
+      const key = `${c.sourceType}::${c.chunkId}`;
+      if (seenChunkKeys.has(key)) return false;
+      seenChunkKeys.add(key);
+      return true;
+    }).sort((a, b) => (a.pageIndex ?? 0) - (b.pageIndex ?? 0) || (a.chunkIndex ?? 0) - (b.chunkIndex ?? 0));
+
+    const totalChunks = deduped.length;
+    const sliced = [];
+    let used = 0;
+    for (let i = offsetChunks; i < totalChunks; i += 1) {
+      const row = deduped[i];
+      const cost = estimateTokens(String(row.text ?? '')) + 32;
+      if (sliced.length > 0 && used + cost > maxTokens) break;
+      sliced.push(row);
+      used += cost;
+    }
+    const hasMore = offsetChunks + sliced.length < totalChunks;
+    return {
+      found: true,
+      node: targetNode,
+      chunks: sliced,
+      totalChunks,
+      offsetChunks,
+      nextOffsetChunks: hasMore ? offsetChunks + sliced.length : null,
+      hasMore,
+      truncated: hasMore,
+      maxTokens,
+    };
+  }
+
+  async function loadPaperFiguresIndexAsync(paper, signal) {
+    const canonicalId = canonicalDocumentKey(paper.documentKey);
+    const cached = figureIndexCache.get(canonicalId);
+    if (cached) return cached;
+
+    const task = (async () => {
+      /** @type {Array<Record<string, any>>} */
+      const items = [];
+      const pushNormalized = (raw, fallbackIdx) => {
+        if (!raw || typeof raw !== 'object') return;
+        const caption = text(raw.caption);
+        const kind = normalizeFigureKind(raw.kind ?? raw.type ?? raw.evidenceKind, caption);
+        if (!kind) return;
+        const pageNumber = toPositiveIntOrNull(
+          raw.pageNumber ?? (Number.isInteger(raw.pageIndex) && raw.pageIndex >= 0 ? raw.pageIndex + 1 : null),
+        );
+        const blockId = text(raw.blockId) || (pageNumber ? `page-${pageNumber}-block-${fallbackIdx + 1}` : `figure-${fallbackIdx + 1}`);
+        const label = text(raw.label) || extractFigureLabel(caption);
+        const previewText = text(raw.previewText ?? raw.tableText);
+        items.push({
+          blockId,
+          pageNumber,
+          kind,
+          caption: caption || '',
+          label: label || null,
+          ...(previewText ? { _searchText: previewText } : {}),
+        });
+      };
+
+      // 1. figureSnapshot (array or object)
+      const snapItems = snapshot(deps.figureSnapshot, paper, 'figures');
+      if (snapItems.length > 0) {
+        snapItems.forEach((item, idx) => pushNormalized(item, idx));
+        return items;
+      }
+      const snapObj = snapshotObject(deps.figureSnapshot, paper);
+      if (snapObj && (snapObj.blockId || snapObj.caption || snapObj.type)) {
+        pushNormalized(snapObj, 0);
+        return items;
+      }
+
+      // 2. mineruSnapshot (pre-loaded normalized pages/blocks)
+      const mineruSnap = snapshot(deps.mineruSnapshot, paper, 'blocks');
+      if (mineruSnap.length > 0) {
+        const blocks = mineruSnap[0]?.block
+          ? mineruSnap
+          : flattenNormalizedMineruPages(normalizeMineruJsonPages(mineruSnap));
+        for (let i = 0; i < blocks.length; i += 1) {
+          const entry = blocks[i];
+          const block = entry.block ?? entry;
+          const caption = blockCaptionText(block) || text(block?.caption);
+          const kind = normalizeFigureKind(block?.type ?? block?.kind, caption);
+          if (!kind) continue;
+          const pageIndex = Number.isInteger(entry.pageIndex) ? entry.pageIndex : block?.pageIndex;
+          const pageNumber = Number.isInteger(pageIndex) && pageIndex >= 0 ? pageIndex + 1 : toPositiveIntOrNull(block?.pageNumber);
+          const blockId = text(entry.blockId ?? block?.blockId) || `page-${pageNumber ?? 1}-block-${(entry.blockIndex ?? i) + 1}`;
+          const tableHtml = kind === 'table' ? extractBlockTableHtml(block) : '';
+          pushNormalized({
+            blockId,
+            pageNumber,
+            kind,
+            caption,
+            previewText: tableHtml ? stripHtmlText(tableHtml).slice(0, 400) : '',
+          }, i);
+        }
+        return items;
+      }
+
+      // 3. Optional injected async listPaperFiguresAndTables hook / knowledgeService
+      if (listPaperFiguresAndTablesFn) {
+        const res = await withSignal(() => listPaperFiguresAndTablesFn({
+          paperId: paper.paperId,
+          documentKey: paper.documentKey,
+        }), signal);
+        const rawList = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : []);
+        rawList.forEach((item, idx) => pushNormalized(item, idx));
+        return items;
+      }
+      if (paperExists(paper) && hasInjectedKnowledgeService && typeof trusted.knowledgeService.listPaperFiguresAndTables === 'function') {
+        const res = await withSignal(() => trusted.knowledgeService.listPaperFiguresAndTables({
+          paperId: paper.paperId,
+          limit: 200,
+          offset: 0,
+        }), signal);
+        const rawList = Array.isArray(res?.items) ? res.items : [];
+        rawList.forEach((item, idx) => pushNormalized(item, idx));
+        return items;
+      }
+
+      // 4. Async MinerU JSON reader via fsp.readFile (NEVER sync readFileSync).
+      if (paperExists(paper) && (appPaths.dataDir || appPaths.mineruCacheDir)) {
+        const doc = await withSignal(() => loadMineruDocumentAsync(paper), signal);
+        if (doc) {
+          for (let i = 0; i < doc.blocks.length; i += 1) {
+            const { block, pageIndex, blockId } = doc.blocks[i];
+            if (!block || typeof block !== 'object') continue;
+            const edit = resolveMatchingFigureParseEdit(block, doc.edits[blockId]);
+            if (edit?.deleted) continue;
+            const editedText = typeof edit?.text === 'string' ? edit.text.trim() : '';
+            let caption = blockCaptionText(block);
+            if (editedText) {
+              if (block.type === 'table') {
+                const firstLine = editedText.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '';
+                if (firstLine && !firstLine.startsWith('|')) caption = firstLine;
+              } else {
+                caption = editedText;
+              }
+            }
+            const kind = normalizeFigureKind(block.type, caption);
+            if (!kind) continue;
+            const pageNumber = Number.isInteger(pageIndex) && pageIndex >= 0 ? pageIndex + 1 : null;
+            const tableHtml = kind === 'table' ? extractBlockTableHtml(block) : '';
+            pushNormalized({
+              blockId,
+              pageNumber,
+              kind,
+              caption,
+              previewText: kind === 'table' ? (editedText || stripHtmlText(tableHtml)).slice(0, 400) : '',
+            }, i);
+          }
+        }
+      }
+      return items;
+    })();
+
+    figureIndexCache.set(canonicalId, task);
+    task.catch(() => {
+      if (figureIndexCache.get(canonicalId) === task) figureIndexCache.delete(canonicalId);
+    });
+    return task;
+  }
+
+  async function listFiguresAndTables(args, paper, signal) {
+    const keyword = text(args.keyword).toLowerCase();
+    const hasPageStart = args.pageStart !== undefined && args.pageStart !== null;
+    const hasPageEnd = args.pageEnd !== undefined && args.pageEnd !== null;
+    if (hasPageStart && (!Number.isInteger(args.pageStart) || args.pageStart < 1)) {
+      return invalid('pageStart 必须为正整数。');
+    }
+    if (hasPageEnd && (!Number.isInteger(args.pageEnd) || args.pageEnd < 1)) {
+      return invalid('pageEnd 必须为正整数。');
+    }
+    if (hasPageStart && hasPageEnd && args.pageEnd < args.pageStart) {
+      return invalid('pageEnd 不能小于 pageStart。');
+    }
+    /** @type {Set<string> | null} */
+    let requestedKinds = null;
+    if (args.kinds !== undefined) {
+      if (!Array.isArray(args.kinds) || args.kinds.some((k) => typeof k !== 'string' || !ALLOWED_FIGURE_KINDS.has(k))) {
+        return invalid('kinds 必须为 figure/table/chart/image 数组。');
+      }
+      requestedKinds = new Set(args.kinds);
+    }
+    const limit = integer(args.limit, 20, 1, 50);
+
+    const allItems = await loadPaperFiguresIndexAsync(paper, signal);
+    const filtered = allItems.filter((item) => {
+      if (requestedKinds && !matchesRequestedFigureKind(item.kind, requestedKinds)) return false;
+      if (hasPageStart && (item.pageNumber === null || item.pageNumber < args.pageStart)) return false;
+      if (hasPageEnd && (item.pageNumber === null || item.pageNumber > args.pageEnd)) return false;
+      if (keyword) {
+        const haystack = `${item.caption} ${item.label ?? ''} ${item.blockId} ${item._searchText ?? ''}`.toLowerCase();
+        if (!haystack.includes(keyword)) return false;
+      }
+      return true;
+    });
+
+    const items = filtered.slice(0, limit).map(({ _searchText: _drop, ...cleanItem }) => cleanItem);
+    return {
+      items,
+      totalCount: filtered.length,
+      truncated: filtered.length > items.length,
     };
   }
 
@@ -1530,10 +2510,10 @@ function createQaRetrievalToolbox(deps = {}) {
     if (name === 'search_notes_and_annotations' && !includeNotesTool) {
       return { error: 'TOOL_DISABLED', message: '当前问答未启用用户笔记与批注检索工具。' };
     }
-    if (name === 'read_paper_figure' && !includeFigureTool) {
+    if ((name === 'read_paper_figure' || name === 'list_paper_figures_and_tables') && !includeFigureTool) {
       return { error: 'TOOL_DISABLED', message: '当前问答未启用图表读取工具。' };
     }
-    for (const field of ['query', 'paperRef', 'citationId', 'author', 'categoryId', 'blockId', 'kind']) {
+    for (const field of ['query', 'paperRef', 'citationId', 'author', 'categoryId', 'blockId', 'kind', 'nodeId', 'parentNodeId', 'sectionPathPrefix', 'keyword']) {
       if (args[field] !== undefined && typeof args[field] !== 'string') return invalid(`${field} 必须为字符串。`);
     }
     if (args.paperRefs !== undefined && (!Array.isArray(args.paperRefs)
@@ -1668,6 +2648,8 @@ function createQaRetrievalToolbox(deps = {}) {
         if (name === 'get_paper_outline') return outline(args, paper, blocked, signal);
         if (name === 'lookup_references') return references(args, paper, signal);
         if (name === 'read_paper_pages') return readPages(args, paper, blocked, signal);
+        if (name === 'read_section') return readSection(args, paper, blocked, signal);
+        if (name === 'list_paper_figures_and_tables') return listFiguresAndTables(args, paper, signal);
         if (name === 'read_paper_figure') return readFigure(args, paper, signal);
         if (name === 'get_paper_graph_neighbors') return graphNeighbors(args, paper, blocked, signal);
         return ragStore.getChunkContext({
@@ -1678,7 +2660,44 @@ function createQaRetrievalToolbox(deps = {}) {
       }, signal);
       if (!visible(paper.documentKey, excluded)) return scopeDenied();
       if (response?.error) return response;
-      if (name === 'get_paper_outline') return boundedMetadata(response, 'sections');
+      if (name === 'get_paper_outline') {
+        const { _isLegacyCompatCall, ...cleanOutline } = response;
+        return boundedOutlineMetadata(cleanOutline, Boolean(_isLegacyCompatCall));
+      }
+      if (name === 'list_paper_figures_and_tables') {
+        return boundedMetadata(response, 'items');
+      }
+      if (name === 'read_section') {
+        const sectionChunks = (response?.chunks ?? []).map((chunkRow) => ({
+          ...chunkRow,
+          documentKey: chunkRow.documentKey ?? paper.documentKey,
+          sourceType: chunkRow.sourceType ?? deps.sourceType ?? 'mineru-markdown',
+        })).filter((chunkRow) => canonicalDocumentKey(chunkRow.documentKey) === canonicalDocumentKey(paper.documentKey));
+        const ev = evidenceResponse(sectionChunks, response.maxTokens ?? 3600, excluded, {
+          truncated: Boolean(response.truncated),
+        });
+        const offsetChunks = Number.isInteger(response.offsetChunks) ? response.offsetChunks : 0;
+        const totalChunks = Number.isInteger(response.totalChunks) ? response.totalChunks : offsetChunks + sectionChunks.length;
+        const returnedCount = ev.evidence.length;
+        const truncated = Boolean(response.truncated || ev.truncated);
+        const hasMore = Boolean(response.hasMore || (offsetChunks + returnedCount < totalChunks) || (ev.truncated && returnedCount < sectionChunks.length));
+        const nextOffsetChunks = hasMore
+          ? ((ev.truncated && returnedCount < sectionChunks.length)
+            ? offsetChunks + returnedCount
+            : (Number.isInteger(response.nextOffsetChunks) ? response.nextOffsetChunks : offsetChunks + returnedCount))
+          : null;
+        return {
+          found: Boolean(response.found),
+          node: response.node ?? null,
+          evidence: ev.evidence,
+          totalChunks,
+          offsetChunks,
+          nextOffsetChunks,
+          hasMore,
+          truncated,
+          ...(ev.message ? { message: ev.message } : {}),
+        };
+      }
       if (name === 'read_paper_figure') {
         if (!response.raw) return response;
         const raw = response.raw;
@@ -1889,7 +2908,8 @@ function createQaRetrievalToolbox(deps = {}) {
       })).filter((slice) => canonicalDocumentKey(slice.documentKey) === canonicalDocumentKey(paper.documentKey)
         && (name !== 'read_paper_pages' || (Number.isInteger(slice.pageIndex)
           && slice.pageIndex >= response.pageStart - 1 && slice.pageIndex <= response.pageEnd - 1)));
-      return evidenceResponse(rows, name === 'read_paper_pages' ? 2700 : 1700, excluded, {
+      const pageTokenCap = name === 'read_paper_pages' ? (response?.tokenCap ?? 2700) : 1700;
+      return evidenceResponse(rows, pageTokenCap, excluded, {
         truncated: response?.truncated ?? false,
         ...(name === 'read_paper_pages' ? { pageStart: response.pageStart, pageEnd: response.pageEnd } : {}),
       });
@@ -1908,6 +2928,10 @@ function createQaRetrievalToolbox(deps = {}) {
       includeNotes: includeNotesTool,
       includeFigure: includeFigureTool,
       includeGraph: includeGraphTool,
+      includeLongDocTools: includeLongDocToolsOption,
+      isLongDocument: turnIsLongDocument,
+      outlinePreferred: turnOutlinePreferred,
+      pageCount: turnPageCount,
     }),
   };
 }

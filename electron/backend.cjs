@@ -126,6 +126,24 @@ function createUnavailableRagStore(error) {
     attachChunkVectors: fail,
     getChunkContext: fail,
     getDocumentIndexStatus: fail,
+    getDocumentOutlineTree() {
+      return {
+        document: null,
+        nodes: [],
+        totalCount: 0,
+        hasMore: false,
+        nextOffset: null,
+        structureSource: 'synthetic',
+        structureConfidence: 0,
+        isLongDocument: false,
+        outlinePreferred: false,
+        pageCount: 0,
+        docType: 'paper',
+      };
+    },
+    getDocumentStructureMeta() {
+      return null;
+    },
     getFtsRebuildStatus() {
       return { pending: false, cursor: 0, processed: 0, total: 0, version: '', targetVersion: '' };
     },
@@ -164,6 +182,18 @@ function createUnavailableRagStore(error) {
         message: `Local RAG storage is unavailable: ${message}`,
       };
     },
+    readDocumentSection(request) {
+      return {
+        node: null,
+        chunks: [],
+        totalChunks: 0,
+        offsetChunks: Number(request?.offsetChunks) || 0,
+        nextOffsetChunks: null,
+        hasMore: false,
+        truncated: false,
+        estimatedTokens: 0,
+      };
+    },
     removeDocumentIndex: fail,
     removeNoteIndex: fail,
     replaceWithSnapshot: fail,
@@ -178,6 +208,12 @@ function createUnavailableRagStore(error) {
     retrieveNoteVectors() {
       return [];
     },
+    saveDocumentOverview: fail,
+    saveNodeSummary: fail,
+    searchNodeSummaries() {
+      return [];
+    },
+    setDocumentLongDocOverride: fail,
     snapshotTo: fail,
     stageEmbeddedChunks: fail,
     stageReusedChunks: fail,
@@ -189,6 +225,7 @@ function createUnavailableRagStore(error) {
       return { done: true, processed: 0 };
     },
     storageStats: fail,
+    upsertDocumentStructure: fail,
     vectorBackfillStatus() {
       return { done: false, cursor: '' };
     },

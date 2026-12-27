@@ -69,6 +69,7 @@ async function openLibrary(app) {
 
 async function openReader(app) {
   await openLibrary(app);
+  await app.waitFor(`Boolean(document.querySelector('[data-paper-row-id]'))`, { timeoutMs: 30_000 });
   const opened = await app.evaluate(`(() => {
     const row = document.querySelector('[data-paper-row-id]');
     if (!row) return false;
@@ -350,8 +351,14 @@ test('E4/E1: axe scan and light/dark screenshots of main workspaces', { skip: !E
     port: 9444,
     // 本机以管理员/远程会话运行时 Chromium OS 沙箱在 app ready 前崩溃
     // (0x80000003)；渲染器仍由 webPreferences.sandbox 限制 preload 的
-    // Node 访问。此限制记录在验收文档中。
-    extraArgs: ['--no-sandbox'],
+    // Node 访问。同时禁用 Windows 窗口遮挡节流，避免后台窗体导致 rAF / PDF.js
+    // 渲染与 Page.captureScreenshot 假死超时。
+    extraArgs: [
+      '--no-sandbox',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-features=CalculateNativeWinOcclusion',
+    ],
   });
 
   const electronVersion = await resolveElectronVersion();

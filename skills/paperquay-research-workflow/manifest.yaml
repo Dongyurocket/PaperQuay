@@ -3,7 +3,7 @@ routes:
   deep-reading:
     reference: references/deep-reading-xray-card.md
     trigger: 单篇深度精读、图表核验或论文卡沉淀
-    tools: [get_paper_brief, get_paper_outline, list_paper_figures_and_tables, read_paper_content, read_paper_figure, list_annotations, search_notes, create_note]
+    tools: [get_paper_brief, get_document_overview, get_paper_outline, search_knowledge_base, list_paper_figures_and_tables, read_paper_content, read_paper_figure, list_annotations, search_notes, create_note]
     prompt: paperquay_xray_paper
   mece-synthesis:
     reference: references/mece-literature-synthesis.md

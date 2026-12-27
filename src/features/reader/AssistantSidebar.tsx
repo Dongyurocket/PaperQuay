@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
   FileText,
@@ -31,10 +31,13 @@ import type {
   QaSessionSearchHit,
   ReaderQaScopeMode,
   SelectedExcerpt,
+  SelectedQaChapterScope,
 } from '../../types/reader';
 import { cn } from '../../utils/cn';
 import { perfMark, perfMeasure } from '../../utils/perfTrace';
 import { ChatPanel, ChatWorkspacePanel, type QaScopePaperOption } from './assistantSidebarChat';
+import type { QaComposerLockedSectionInfo } from './chat/QaComposerBar';
+import { LongDocOverviewPanel } from './LongDocOverviewPanel';
 import { resolveSidebarEffectivePanel, type ReaderResearchModeControls } from './readerDetachedSidebar';
 import {
   InfoDrawerContent,
@@ -101,6 +104,10 @@ export interface AssistantSidebarCoreProps extends ReaderResearchModeControls {
   qaCustomResearchSkills?: import('../../types/reader').QaResearchSkill[];
   chatFocusSignal?: number;
   activeNoteTitle?: string | null;
+  selectedChapters?: SelectedQaChapterScope[];
+  onRemoveChapterScope?: (nodeId: string) => void;
+  onClearChapterScope?: () => void;
+  lockedSectionInfo?: QaComposerLockedSectionInfo | null;
   qaAnswerRenderMode: DocumentChatRenderMode;
   qaReasoningEffort: ModelReasoningEffort;
   qaLoading: boolean;
@@ -220,6 +227,10 @@ function AssistantSidebar({
   onSelectResearchSkill,
   chatFocusSignal,
   activeNoteTitle,
+  selectedChapters,
+  onRemoveChapterScope,
+  onClearChapterScope,
+  lockedSectionInfo,
   qaAnswerRenderMode,
   qaReasoningEffort,
   qaLoading,
@@ -280,6 +291,22 @@ function AssistantSidebar({
 }: AssistantSidebarProps) {
   const l = useLocaleText();
   const effectivePanel = resolveSidebarEffectivePanel(activePanel, chatDetached);
+  const activeOverviewPreset =
+    qaModelPresets.find((preset) => preset.id === selectedQaPresetId) ?? qaModelPresets[0] ?? null;
+  const overviewDocumentKey = (currentPaperWorkspaceId ?? '').replace(/^native-library:/, '').trim();
+  const overviewLlmConfig = useMemo(
+    () =>
+      activeOverviewPreset
+        ? {
+            baseUrl: activeOverviewPreset.baseUrl,
+            apiKey: activeOverviewPreset.apiKey,
+            model: activeOverviewPreset.model,
+            apiMode: activeOverviewPreset.apiMode,
+            presetId: activeOverviewPreset.id,
+          }
+        : null,
+    [activeOverviewPreset],
+  );
   const paneWidth = effectivePanel
     ? `var(--assistant-committed-width, ${panelWidth}px)`
     : 0;
@@ -384,6 +411,10 @@ function AssistantSidebar({
                 layoutMode={chatLayoutMode}
                 chatFocusSignal={chatFocusSignal}
                 activeNoteTitle={activeNoteTitle}
+                selectedChapters={selectedChapters}
+                onRemoveChapterScope={onRemoveChapterScope}
+                onClearChapterScope={onClearChapterScope}
+                lockedSectionInfo={lockedSectionInfo}
                 onInputChange={onQaInputChange}
                 onSubmit={onQaSubmit}
                 onStop={onQaStop}
@@ -436,19 +467,35 @@ function AssistantSidebar({
             ) : null}
 
             {effectivePanel === 'info' ? (
-              <InfoDrawerContent
-                documentTitle={documentTitle}
-                documentMeta={documentMeta}
-                documentSource={documentSource}
-                documentPdfName={documentPdfName}
-                documentJsonName={documentJsonName}
-                blockCount={blockCount}
-                translatedCount={translatedCount}
-                statusMessage={statusMessage}
-                hasBlocks={hasBlocks}
-                aiConfigured={aiConfigured}
-                onCollapse={() => onActivePanelChange(null)}
-              />
+              <div className="flex h-full min-h-0 flex-col overflow-y-auto">
+                <div className="shrink-0">
+                  <InfoDrawerContent
+                    documentTitle={documentTitle}
+                    documentMeta={documentMeta}
+                    documentSource={documentSource}
+                    documentPdfName={documentPdfName}
+                    documentJsonName={documentJsonName}
+                    blockCount={blockCount}
+                    translatedCount={translatedCount}
+                    statusMessage={statusMessage}
+                    hasBlocks={hasBlocks}
+                    aiConfigured={aiConfigured}
+                    onCollapse={() => onActivePanelChange(null)}
+                  />
+                </div>
+                {overviewDocumentKey ? (
+                  <div className="px-4 pb-4">
+                    <LongDocOverviewPanel
+                      documentKey={overviewDocumentKey}
+                      paperId={overviewDocumentKey}
+                      paperTitle={documentTitle}
+                      aiConfigured={aiConfigured}
+                      llmConfig={overviewLlmConfig}
+                      modelKey={activeOverviewPreset?.model}
+                    />
+                  </div>
+                ) : null}
+              </div>
             ) : null}
 
             <div className="h-full min-h-0" hidden={effectivePanel !== 'notes'}>

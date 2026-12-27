@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, Loader2, Search } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, Loader2, Search, XCircle } from 'lucide-react';
 import type {
   DocumentChatCitation,
   QaRetrievalMode,
@@ -31,20 +31,34 @@ export function RetrievalTraceBlock({
 }: RetrievalTraceBlockProps) {
   const [expanded, setExpanded] = useState(false);
   const activeStep = steps.find((step) => step.status === 'running') ?? steps[steps.length - 1];
+  const chapterProgress = trace?.chapterProgress ?? [];
+  const hasChapterProgress = chapterProgress.length > 0;
+  const doneChapters = chapterProgress.filter((item) => item.status === 'done').length;
+  const totalChapters = trace?.chapterCount ?? chapterProgress[0]?.totalChapters ?? chapterProgress.length;
   if (mode !== 'adaptive' && !trace && !loading) return null;
   const title = trace?.fallbackReason
     ? trace.fallbackReason === 'tools-unsupported'
       ? l('模型不支持工具调用，已自动回退单轮检索', 'Model does not support tool calling; fell back to single-round retrieval')
       : l('已自动回退单轮检索', 'Fell back to single-round retrieval')
-    : loading
-      ? l(
-          `正在多轮检索 · 第 ${round || 1}/${maxRounds || 4} 轮${activeStep ? ` · ${activeStep.tool}` : ''} · 已收集 ${citations.length} 条证据`,
-          `Adaptive retrieving · Round ${round || 1}/${maxRounds || 4}${activeStep ? ` · ${activeStep.tool}` : ''} · ${citations.length} evidence collected`,
-        )
-      : l(
-          `智能多轮检索 · ${trace?.roundsUsed ?? round} 轮 · ${trace?.toolCallCount ?? steps.length} 次调用 · ${trace?.totalEvidenceCount ?? citations.length} 条证据 · ${((trace?.totalDurationMs ?? 0) / 1000).toFixed(1)}s`,
-          `Adaptive retrieval · ${trace?.roundsUsed ?? round} rounds · ${trace?.toolCallCount ?? steps.length} calls · ${trace?.totalEvidenceCount ?? citations.length} evidence · ${((trace?.totalDurationMs ?? 0) / 1000).toFixed(1)}s`,
-        );
+    : hasChapterProgress
+      ? loading
+        ? l(
+            `长文档分章综合 · 已完成 ${doneChapters}/${totalChapters} 章`,
+            `Long-doc chapter synthesis · ${doneChapters}/${totalChapters} chapters done`,
+          )
+        : l(
+            `长文档分章综合 · ${totalChapters} 章 · ${trace?.totalEvidenceCount ?? citations.length} 条证据`,
+            `Long-doc chapter synthesis · ${totalChapters} chapters · ${trace?.totalEvidenceCount ?? citations.length} evidence`,
+          )
+      : loading
+        ? l(
+            `正在多轮检索 · 第 ${round || 1}/${maxRounds || 4} 轮${activeStep ? ` · ${activeStep.tool}` : ''} · 已收集 ${citations.length} 条证据`,
+            `Adaptive retrieving · Round ${round || 1}/${maxRounds || 4}${activeStep ? ` · ${activeStep.tool}` : ''} · ${citations.length} evidence collected`,
+          )
+        : l(
+            `智能多轮检索 · ${trace?.roundsUsed ?? round} 轮 · ${trace?.toolCallCount ?? steps.length} 次调用 · ${trace?.totalEvidenceCount ?? citations.length} 条证据 · ${((trace?.totalDurationMs ?? 0) / 1000).toFixed(1)}s`,
+            `Adaptive retrieval · ${trace?.roundsUsed ?? round} rounds · ${trace?.toolCallCount ?? steps.length} calls · ${trace?.totalEvidenceCount ?? citations.length} evidence · ${((trace?.totalDurationMs ?? 0) / 1000).toFixed(1)}s`,
+          );
 
   return (
     <div className="mb-3 overflow-hidden rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-2)]">
@@ -60,6 +74,36 @@ export function RetrievalTraceBlock({
       </button>
       {expanded ? (
         <div className="space-y-2 border-t border-[var(--pq-border-soft)] px-3 py-2.5 text-[11px] text-[var(--pq-text-muted)]">
+          {hasChapterProgress ? (
+            <div data-testid="synthesis-chapter-progress-list" className="space-y-1.5">
+              {chapterProgress.map((chapter) => (
+                <div
+                  key={`${chapter.chapterIndex}:${chapter.nodeId}`}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)] px-2 py-1.5"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {chapter.status === 'done' ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--pq-success)]" />
+                    ) : chapter.status === 'failed' ? (
+                      <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--pq-danger)]" />
+                    ) : (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--pq-accent)]" />
+                    )}
+                    <span className="truncate font-medium text-[var(--pq-text)]">
+                      {l(`第 ${chapter.chapterIndex}/${chapter.totalChapters} 章`, `Ch. ${chapter.chapterIndex}/${chapter.totalChapters}`)} · {chapter.chapterTitle}
+                    </span>
+                  </div>
+                  <span className="shrink-0 tabular-nums text-[var(--pq-text-faint)]">
+                    {chapter.status === 'done'
+                      ? l(`${chapter.claimCount} 条要点`, `${chapter.claimCount} claims`)
+                      : chapter.status === 'failed'
+                        ? l('失败', 'Failed')
+                        : l('分析中…', 'Analyzing…')}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
           {steps.map((step) => (
             <div key={`${step.round}:${step.id}`} className="rounded-lg border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)] px-2 py-1.5">
               <div className="flex items-center justify-between gap-2">

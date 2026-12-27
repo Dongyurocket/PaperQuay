@@ -1,5 +1,17 @@
 import { invoke } from '../platform/electron/core.ts';
-import type { PdfSource, RerankProvider } from '../types/reader';
+import { listen } from '../platform/electron/event.ts';
+import type {
+  PdfSource,
+  QaSynthesisChapterProgress,
+  RagDocumentOutlineTreeResponse,
+  RagDocumentOverviewPayload,
+  RagLongDocType,
+  RagOverviewEstimate,
+  RagOverviewExportNoteResult,
+  RagOverviewProgressEvent,
+  RagSetLongDocOverrideResult,
+  RerankProvider,
+} from '../types/reader';
 
 export interface AppDefaultPaths {
   executableDir: string;
@@ -738,4 +750,215 @@ export function listApprovedRoots() {
 
 export function revokeApprovedRoot(path: string) {
   return invoke<{ revoked: boolean; roots: ApprovedRoot[] }>('path_revoke_approved_root', { path });
+}
+
+export const RAG_OVERVIEW_PROGRESS_EVENT = 'paperquay://overview-progress';
+export const QA_STREAM_PROGRESS_EVENT = 'paperquay://qa-stream';
+
+export interface GetRagDocumentOutlineTreeOptions {
+  documentKey: string;
+  sourceType?: string | null;
+  maxDepth?: number | null;
+  parentNodeId?: string | null;
+  offset?: number;
+  limit?: number;
+  query?: string | null;
+  excludedDocumentKeys?: string[];
+}
+
+export interface SetRagLongDocOverrideOptions {
+  documentKey: string;
+  sourceType?: string | null;
+  override: boolean | string | null;
+}
+
+export interface EstimateRagDocumentOverviewOptions {
+  documentKey: string;
+  sourceType?: string | null;
+  docType?: RagLongDocType | null;
+  modelKey?: string | null;
+  includeCompleted?: boolean;
+  excludeRoles?: string[];
+  excludedDocumentKeys?: string[];
+}
+
+export interface GenerateRagDocumentOverviewOptions {
+  requestId?: string | null;
+  documentKey: string;
+  sourceType?: string | null;
+  docType?: RagLongDocType | null;
+  paperTitle?: string | null;
+  llmConfig?: Record<string, unknown> | null;
+  modelKey?: string | null;
+  responseLanguage?: string | null;
+  concurrency?: number;
+  forceRegenerate?: boolean;
+  excludeRoles?: string[];
+  excludedDocumentKeys?: string[];
+  timeoutMs?: number;
+}
+
+export interface GetRagDocumentOverviewOptions {
+  documentKey: string;
+  sourceType?: string | null;
+  excludeRoles?: string[];
+  excludedDocumentKeys?: string[];
+}
+
+export interface ExportRagOverviewToNoteOptions {
+  paperId?: string | null;
+  paperTitle?: string | null;
+  documentKey: string;
+  sourceType?: string | null;
+  locale?: string | null;
+  folderId?: string | null;
+  tags?: string[];
+  excludedDocumentKeys?: string[];
+}
+
+function stripUndefinedFields<T extends object>(input: T): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
+    if (value !== undefined) {
+      payload[key] = value;
+    }
+  }
+  return payload;
+}
+
+export async function getRagDocumentOutlineTree(
+  options: GetRagDocumentOutlineTreeOptions,
+): Promise<RagDocumentOutlineTreeResponse> {
+  try {
+    return await invoke<RagDocumentOutlineTreeResponse>(
+      'rag_get_document_outline_tree',
+      stripUndefinedFields(options),
+    );
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '读取文档目录结构树失败'));
+  }
+}
+
+export async function setRagLongDocOverride(
+  options: SetRagLongDocOverrideOptions,
+): Promise<RagSetLongDocOverrideResult> {
+  try {
+    return await invoke<RagSetLongDocOverrideResult>(
+      'rag_set_long_doc_override',
+      stripUndefinedFields(options),
+    );
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '更新长文档模式覆盖设置失败'));
+  }
+}
+
+export async function estimateRagDocumentOverview(
+  options: EstimateRagDocumentOverviewOptions,
+): Promise<RagOverviewEstimate> {
+  try {
+    return await invoke<RagOverviewEstimate>(
+      'rag_estimate_document_overview',
+      stripUndefinedFields(options),
+    );
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '估算长文档导览开销失败'));
+  }
+}
+
+export async function generateRagDocumentOverview(
+  options: GenerateRagDocumentOverviewOptions,
+): Promise<RagDocumentOverviewPayload> {
+  try {
+    return await invoke<RagDocumentOverviewPayload>(
+      'rag_generate_document_overview',
+      stripUndefinedFields(options),
+    );
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '生成长文档导览失败'));
+  }
+}
+
+export async function pauseRagDocumentOverview(
+  requestId: string,
+): Promise<{ paused: boolean; requestId: string }> {
+  try {
+    return await invoke<{ paused: boolean; requestId: string }>('rag_pause_document_overview', {
+      requestId,
+    });
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '暂停长文档导览生成失败'));
+  }
+}
+
+export async function getRagDocumentOverview(
+  options: GetRagDocumentOverviewOptions,
+): Promise<RagDocumentOverviewPayload> {
+  try {
+    return await invoke<RagDocumentOverviewPayload>(
+      'rag_get_document_overview',
+      stripUndefinedFields(options),
+    );
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '读取长文档导览失败'));
+  }
+}
+
+export async function exportRagOverviewToNote(
+  options: ExportRagOverviewToNoteOptions,
+): Promise<RagOverviewExportNoteResult> {
+  try {
+    return await invoke<RagOverviewExportNoteResult>(
+      'rag_export_overview_to_note',
+      stripUndefinedFields(options),
+    );
+  } catch (error) {
+    throw new Error(toErrorMessage(error, '导出长文档导览为笔记失败'));
+  }
+}
+
+export async function listenRagOverviewProgress(
+  handler: (event: RagOverviewProgressEvent) => void,
+): Promise<() => void> {
+  if (typeof window === 'undefined' || typeof window.paperquay?.listen !== 'function') {
+    return () => {};
+  }
+  return listen<RagOverviewProgressEvent>(RAG_OVERVIEW_PROGRESS_EVENT, (event) => {
+    if (event?.payload) {
+      handler(event.payload);
+    }
+  });
+}
+
+export async function listenQaSynthesisChapterProgress(
+  handler: (event: QaSynthesisChapterProgress & { requestId?: string }) => void,
+): Promise<() => void> {
+  if (typeof window === 'undefined' || typeof window.paperquay?.listen !== 'function') {
+    return () => {};
+  }
+  return listen<
+    Partial<QaSynthesisChapterProgress> & {
+      kind?: string;
+      type?: string;
+      requestId?: string;
+    }
+  >(QA_STREAM_PROGRESS_EVENT, (event) => {
+    const payload = event?.payload;
+    if (
+      !payload ||
+      (payload.kind !== 'synthesis_chapter_progress' &&
+        payload.type !== 'synthesis_chapter_progress')
+    ) {
+      return;
+    }
+    handler({
+      requestId: payload.requestId,
+      chapterIndex: Number(payload.chapterIndex) || 1,
+      totalChapters: Number(payload.totalChapters) || 1,
+      nodeId: String(payload.nodeId ?? ''),
+      chapterTitle: String(payload.chapterTitle ?? ''),
+      status:
+        payload.status === 'done' || payload.status === 'failed' ? payload.status : 'running',
+      claimCount: Number(payload.claimCount) || 0,
+    });
+  });
 }

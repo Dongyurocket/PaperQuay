@@ -1,7 +1,11 @@
 # PaperQuay 长文档（教材 / 长报告 / 学位论文）处理能力深度调研与优化方案
 
-> **文档状态**：方案已定稿（2026-12-27 已拍板全部 5 项关键决策，按 `v0.8.2` → `v0.9.0` → `v0.10.0` → `v0.11.0` 分版本推进实施）
-> **调研基线**：PaperQuay `v0.8.1`（提交 `ed9ec2b`，Electron 42 + Node `node:sqlite` + `sqlite-vec` + FTS5 + MinerU + MCP 48 Tools）
+> **文档状态**：**全部 4 个版本已实施完成（`v0.8.2` → `v0.9.0` → `v0.10.0` → `v0.11.0`，2026-12-27）**
+> - Release 1（`v0.8.2` / `app-v0.8.2`，Phase 0）：已发布（提交 `60a1ac6`）
+> - Release 2（`v0.9.0` / `app-v0.9.0`，Phase 1）：已发布（提交 `a84ddd9`）
+> - Release 3（`v0.10.0` / `app-v0.10.0`，Phase 2）：已发布（提交 `4468314`）
+> - Release 4（`v0.11.0` / `app-v0.11.0`，Phase 3 & Phase 4）：随本次提交收官发布
+> **调研基线**：PaperQuay `v0.8.1`（提交 `ed9ec2b`，Electron 42 + Node `node:sqlite` + `sqlite-vec` + FTS5 + MinerU + MCP 48 Tools → 演进至 `v0.11.0` MCP 49 Tools）
 > **目标对象**：100–500+ 页教材、长篇技术报告、硕博学位论文与工程手册（典型规模 15 万–35 万 tokens，约 450–2,750 个分块）
 > **历史参考**：接续并刷新 [2026-11-25-long-document-rag-and-overview.md](./2026-11-25-long-document-rag-and-overview.md)（已基于 `v0.8.1` 逐项核对落地状态与新架构契约）
 

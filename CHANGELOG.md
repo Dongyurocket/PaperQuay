@@ -4,6 +4,35 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.11.0] - 2026-12-27
+
+本版本完成长文档 RAG 优化方案收官交付（Phase 3 & Phase 4）：落地确定性大纲节点树与派生结构表、按需可恢复两层章节总览引擎与带锚点笔记导出、长文档自适应 Agentic 问答升级（11 工具 + 32K 动态预算防 Context Rot）、单篇按章 Map-Reduce、阅读器长文档交互闭环（`@chapter` / 章节范围胶囊 / 前缀缓存精读去重）以及 MCP 49 工具只读对齐与 500 页长文档端到端基准固化。
+
+### 确定性大纲节点树与长文档结构派生表
+
+- **纯共享确定性建树（`src/shared/longDocOutline.cjs`）**：零 `require()` 实现三级建树优先级（PDF 原生目录置信度校验 `≥ 0.55` > 去噪 MinerU 标题树与编号层级纠偏 > 12–15 页合成节），自动标注章节角色（`front_matter`/`body`/`appendix`/`references`/`index`）并对超 12 页或超 15,000 tok 叶子节点递归细分；落地长文档自动阈值判定（`page_count ≥ 50` 或 `total_chunk_count ≥ 180`，或 `book/thesis/report && page_count ≥ 30`；大纲优先引导 `≥ 25` 页）与单篇手动开关 `long_doc_override`。
+- **派生表持久化与治理**：`electron/backend/rag/schema.cjs` 幂等新增 `rag_documents`、`rag_nodes`、`rag_nodes_fts` 及 `rag_chunks.node_id`（`electron/backend/libraryDatabaseStore.cjs` 幂等持久化 `paper_processing_status.page_count`）；支持按 `nodeId` 子树范围检索与 `readDocumentSection` 分页读节；全部纳入 `removeDocumentIndex` / `pruneOrphanRagIndexes` 原子级联清理、`storageGovernanceCommands.cjs` 统计与 `.pqbackup` 可重建保障（严守 ADR-0001 UPSERT 与 ADR-0003 `excludedDocumentKeys`）。
+
+### 按需可恢复章节总览与单篇按章 Map-Reduce
+
+- **两层章节总览引擎（`electron/backend/rag/overview.cjs`）**：严禁入库自动触发；执行前返回零 LLM 调用的确定性 Token/章数估算（`rag_estimate_document_overview`）；按 `thesis`/`textbook`/`report`/`manual`/`paper` 模板自底向上逐叶/逐章并发生成并逐节点落盘 `rag_nodes.summary_text` + `rag_nodes_fts`；支持随时暂停（`rag_pause_document_overview`）、断点续跑零重复计费及 `agent_runs` 记账；支持一键导出为带 `paperquay://anchor/<id>` 合法 Tiptap JSON 的 PaperQuay 笔记（`rag_export_overview_to_note`，遵守 ADR-0002，绝不自动同步或改动 Obsidian Vault）。
+- **单篇长文档按章 Map-Reduce**：通用化 `src/shared/qaSynthesisMapReduce.cjs`（新增 `groupSynthesisSourcesByNode` 与 `shouldUseSynthesisMapReduce`），放开 `current` 范围限制支持单本长文档按章分组 Map-Reduce、`[Sn]` 严格溯源校验，并向 `RetrievalTraceBlock` 实时推送逐章进度事件（`synthesis_chapter_progress`）。
+
+### Agentic 工具箱与长文档动态预算升级
+
+- **11 工具长文档增强（`qaToolDefinitions.cjs` / `qaRetrievalToolbox.cjs`）**：升级 `get_paper_outline` 支持分页（`offset`/`limit`/`hasMore`/`nextOffset`）、`maxDepth`（长书默认 `2`）、`parentNodeId`、`query` 与丰富节点元数据，彻底消灭 80 条硬截断；`search_evidence` 透传 `pageStart`/`pageEnd`/`nodeId`/`sectionPathPrefix`；`read_paper_pages` 长文档弹性放宽至 `5` 页 / `4,000` tok；新增 `read_section` 顺序读节与异步缓存版 `list_paper_figures_and_tables`。
+- **循环护栏与防 Context Rot（`qaAgenticLoop.cjs` / `qaEvidenceRegistry.cjs`）**：长文档且 `contextWindow ≥ 64k` 时动态放宽 `maxRounds`（5–6）、`maxToolCalls = maxRounds * 3`（最高 18）、`maxEvidenceTokens = min(32,000, floor(remaining * 0.6))`（32K 硬顶防 Context Rot），未配 `contextWindow` 时应用 `64,000` 安全兜底；新增超 2 轮工具原文紧凑折叠（`foldStaleToolMessages`）、未查大纲前 `zeroRounds` 一次性大纲引导防早停；恢复 `adaptive` 模式多轮指代消解；`qaPromptSystem.cjs` 透传 `pageCount`/`docType`/`structureConfidence` 且短论文提示词保持零变动。
+
+### 阅读器交互闭环、MCP 49 工具对齐与长文档基准
+
+- **阅读器长文档 UX**：`PdfOutlinePanel` 展示章节页码区间、章节摘要气泡与「围绕本节提问 / 加入范围」快捷按钮；`QaComposerBar` 新增可移除章节范围胶囊与前缀缓存精读提示；`readerQaCommands.ts` 新增 `@chapter`/`@section`/`@章` 指令并按模型窗口弹性放宽 `@page` 页数上限；`adaptiveQaPayload.ts` 解绑硬编码上限；锁定单个中等章节（`≤ 20K` tok）时启用 Prompt Caching 友好固定前缀并在跨章 RAG 检索时自动去重重叠分块；新增显式按需 `LongDocOverviewPanel`（费用预估确认 → 实时进度/暂停/续跑 → 导出锚点笔记 → 单篇长文档模式开关），全端 `--pq-*` 令牌与 `l()` 双语合规。
+- **MCP 只读对齐与 Skills 契约**：`electron/mcp/` 升级至 **49 个工具（30 只读 / 19 写入）**——新增只读 `get_document_overview`，扩展 `get_paper_outline` 分页与节点元数据、`search_knowledge_base` 范围过滤、`read_paper_content` 支持 `sectionId`/`nodeId`；所有新表/新列均加 `sqlite_master` / `getTableColumns()` 旧库降级守卫，严守 ADR-0003 三点排除与 `locatorState` 契约；同步更新 `skills/` 契约与 MCP 文档。
+
+### 验证
+
+- 新增 5 套完整自动化与端到端回归测试：`tests/r4OutlineTreeDb.test.ts`、`tests/r4OverviewMapReduce.test.ts`、`tests/r4AgenticQa.test.ts`、`tests/r4ReaderUx.test.ts`、`tests/r4McpLongDoc.test.ts`（含 500 页 / 2,250 块合成教材端到端基准与 `.pqbackup` 导出/恢复及派生表重建冒烟）。
+- 独立只读 `r4-verifier` 复核全量 diff、ADR-0001..0006、普通短论文零回归、500 页基准与 `.pqbackup` 冒烟通过；全量 `npm run lint`（0 warning）、`npm run typecheck`（7 套 tsconfig 0 诊断）、`npm run build`、`npm test`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm run version:check`、`tests/skillsContract.test.mjs`、`tests/paperquaySkills.test.ts`、UI 对比度/令牌/窄屏、`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`（30 视图 0 违规）与 `git diff --check` 全部通过。
+
 ## [0.10.0] - 2026-12-27
 
 本版本落地长文档 RAG 优化方案 Phase 2（CJK 双列 FTS5 升级、结构化范围检索、分层重排器、交叉引用 1-hop 补全与重排后有界 Auto-Merge），在零额外 Embedding API 费用与不阻塞冷启动的前提下，显著提升中英混排长文档的 2 字术语召回、指定页/章节精准检索与公式/图表推导完整性。

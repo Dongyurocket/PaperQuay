@@ -259,6 +259,7 @@ function createSchema(db) {
       paper_id TEXT PRIMARY KEY,
       mineru_status TEXT NOT NULL DEFAULT 'unknown',
       mineru_cache_dir TEXT,
+      page_count INTEGER,
       updated_at INTEGER NOT NULL DEFAULT 0,
       FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
     );
@@ -338,6 +339,7 @@ function createSchema(db) {
   migrateLegacyPaperProcessingStatusTable(db);
   ensureColumn(db, 'paper_processing_status', 'mineru_status', "TEXT NOT NULL DEFAULT 'unknown'");
   ensureColumn(db, 'paper_processing_status', 'mineru_cache_dir', 'TEXT');
+  ensureColumn(db, 'paper_processing_status', 'page_count', 'INTEGER');
   ensureColumn(db, 'paper_processing_status', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
   db.exec('CREATE INDEX IF NOT EXISTS idx_paper_processing_status_mineru ON paper_processing_status(mineru_status)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_papers_arxiv_id ON papers(arxiv_id)');
@@ -443,6 +445,7 @@ function migrateLegacyPaperProcessingStatusTable(db) {
           paper_id TEXT PRIMARY KEY,
           mineru_status TEXT NOT NULL DEFAULT 'unknown',
           mineru_cache_dir TEXT,
+          page_count INTEGER,
           updated_at INTEGER NOT NULL DEFAULT 0,
           FOREIGN KEY (paper_id) REFERENCES papers(id) ON DELETE CASCADE
         )
@@ -454,10 +457,11 @@ function migrateLegacyPaperProcessingStatusTable(db) {
         ? "CASE WHEN mineru_status = 'available' THEN 'parsed' ELSE COALESCE(mineru_status, 'unknown') END"
         : "'unknown'";
       const cacheDirExpr = sourceColumns.has('mineru_cache_dir') ? 'mineru_cache_dir' : 'NULL';
+      const pageCountExpr = sourceColumns.has('page_count') ? 'page_count' : 'NULL';
       const updatedAtExpr = sourceColumns.has('updated_at') ? 'COALESCE(updated_at, 0)' : '0';
       db.exec(`
-        INSERT INTO ${nextTableName} (paper_id, mineru_status, mineru_cache_dir, updated_at)
-        SELECT paper_id, ${statusExpr}, ${cacheDirExpr}, ${updatedAtExpr}
+        INSERT INTO ${nextTableName} (paper_id, mineru_status, mineru_cache_dir, page_count, updated_at)
+        SELECT paper_id, ${statusExpr}, ${cacheDirExpr}, ${pageCountExpr}, ${updatedAtExpr}
         FROM paper_processing_status
       `);
       db.exec('DROP TABLE paper_processing_status');
@@ -596,25 +600,53 @@ function normalizeMineruStatus(value) {
   return 'unknown';
 }
 
+function normalizeOptionalPageCount(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.trunc(num);
+}
+
+function hasPaperProcessingPageCountColumn(db) {
+  try {
+    return db
+      .prepare('PRAGMA table_info(paper_processing_status)')
+      .all()
+      .some((column) => column.name === 'page_count');
+  } catch {
+    return false;
+  }
+}
+
 function mapPaperRows(paperRows, { keywordRows, authorRows, tagRows, categoryRows, attachmentRows, processingStatusRows }) {
-  return paperRows.map((paper) => ({
-    ...paper,
-    tier: paper.tier ?? null,
-    isFavorite: Boolean(paper.isFavorite),
-    ragEnabled: paper.ragEnabled !== 0 && paper.ragEnabled !== false,
-    mineruStatus: processingStatusRows?.get(paper.id) ?? 'unknown',
-    keywords: (keywordRows.get(paper.id) ?? []).map((row) => row.keyword),
-    authors: (authorRows.get(paper.id) ?? []).map(({ paper_id: _paperId, rorId, ...author }) => (
-      rorId ? { ...author, rorId } : author
-    )),
-    tags: (tagRows.get(paper.id) ?? []).map(({ paper_id: _paperId, ...tag }) => tag),
-    categoryIds: (categoryRows.get(paper.id) ?? []).map((row) => row.category_id),
-    attachments: (attachmentRows.get(paper.id) ?? []).map(({ paper_id: _paperId, missing, ...attachment }) => ({
-      ...attachment,
-      paperId: paper.id,
-      missing: Boolean(missing),
-    })),
-  }));
+  return paperRows.map((paper) => {
+    const statusEntry = processingStatusRows?.get(paper.id);
+    const mineruStatus = typeof statusEntry === 'string'
+      ? statusEntry
+      : (statusEntry?.mineruStatus ?? 'unknown');
+    const pageCount = typeof statusEntry === 'object' && statusEntry !== null
+      ? (statusEntry.pageCount ?? null)
+      : null;
+    return {
+      ...paper,
+      tier: paper.tier ?? null,
+      isFavorite: Boolean(paper.isFavorite),
+      ragEnabled: paper.ragEnabled !== 0 && paper.ragEnabled !== false,
+      mineruStatus,
+      pageCount,
+      keywords: (keywordRows.get(paper.id) ?? []).map((row) => row.keyword),
+      authors: (authorRows.get(paper.id) ?? []).map(({ paper_id: _paperId, rorId, ...author }) => (
+        rorId ? { ...author, rorId } : author
+      )),
+      tags: (tagRows.get(paper.id) ?? []).map(({ paper_id: _paperId, ...tag }) => tag),
+      categoryIds: (categoryRows.get(paper.id) ?? []).map((row) => row.category_id),
+      attachments: (attachmentRows.get(paper.id) ?? []).map(({ paper_id: _paperId, missing, ...attachment }) => ({
+        ...attachment,
+        paperId: paper.id,
+        missing: Boolean(missing),
+      })),
+    };
+  });
 }
 
 /**
@@ -684,12 +716,22 @@ function hydratePaperRows(db, paperRows) {
     ORDER BY paper_id, created_at, id
   `).all(...ids));
 
+  const hasPageCountCol = hasPaperProcessingPageCountColumn(db);
   const processingStatusRows = new Map(
     db.prepare(`
-      SELECT paper_id, mineru_status AS mineruStatus
+      SELECT
+        paper_id,
+        mineru_status AS mineruStatus
+        ${hasPageCountCol ? ', page_count AS pageCount' : ''}
       FROM paper_processing_status
       WHERE paper_id IN (${placeholders})
-    `).all(...ids).map((row) => [row.paper_id, normalizeMineruStatus(row.mineruStatus)]),
+    `).all(...ids).map((row) => [
+      row.paper_id,
+      {
+        mineruStatus: normalizeMineruStatus(row.mineruStatus),
+        pageCount: hasPageCountCol ? normalizeOptionalPageCount(row.pageCount) : null,
+      },
+    ]),
   );
 
   return mapPaperRows(paperRows, {
@@ -1740,9 +1782,22 @@ function loadLibraryFromDb(db, appPaths, normalizeLibrary) {
     FROM attachments
     ORDER BY paper_id, created_at, id
   `).all());
+  const hasPageCountCol = hasPaperProcessingPageCountColumn(db);
   const processingStatusRows = new Map(
-    db.prepare('SELECT paper_id, mineru_status AS mineruStatus FROM paper_processing_status').all()
-      .map((row) => [row.paper_id, normalizeMineruStatus(row.mineruStatus)]),
+    db.prepare(`
+      SELECT
+        paper_id,
+        mineru_status AS mineruStatus
+        ${hasPageCountCol ? ', page_count AS pageCount' : ''}
+      FROM paper_processing_status
+    `).all()
+      .map((row) => [
+        row.paper_id,
+        {
+          mineruStatus: normalizeMineruStatus(row.mineruStatus),
+          pageCount: hasPageCountCol ? normalizeOptionalPageCount(row.pageCount) : null,
+        },
+      ]),
   );
   const papers = mapPaperRows(
     db.prepare(`SELECT ${paperSelectColumns(db)} FROM papers ORDER BY sort_order, title`).all(),
@@ -1995,66 +2050,67 @@ function listReferencesFetchedAtFromDb(db) {
 }
 
 /**
- * D3: 写入单篇文献的 MinerU 解析状态（严格遵守 ADR-0001 使用 UPSERT，禁用 INSERT OR REPLACE）。
+ * D3 + R4: 写入单篇文献的 MinerU 解析状态与页数（严格遵守 ADR-0001 使用 UPSERT，禁用 INSERT OR REPLACE）。
+ * 局部更新省略 `mineruStatus` / `mineruCacheDir` / `pageCount` 时自动保留库中已有值。
  * @param {any} db
- * @param {{ paperId?: string; mineruStatus?: string; mineruCacheDir?: string | null; updatedAt?: number }} [entry]
+ * @param {{ paperId?: string; mineruStatus?: string; mineruCacheDir?: string | null; pageCount?: number | null; page_count?: number | null; updatedAt?: number }} [entry]
  */
 function upsertPaperProcessingStatusInDb(db, entry = {}) {
   const idValue = cleanString(entry.paperId);
   if (!idValue) return null;
   if (!db.prepare('SELECT 1 FROM papers WHERE id = ?').get(idValue)) return null;
-  const status = normalizeMineruStatus(entry.mineruStatus);
-  const ts = Number.isFinite(Number(entry.updatedAt)) ? Math.trunc(Number(entry.updatedAt)) : Date.now();
+  const hasMineruStatus = Object.prototype.hasOwnProperty.call(entry, 'mineruStatus') && entry.mineruStatus !== undefined;
   const hasCacheDir = Object.prototype.hasOwnProperty.call(entry, 'mineruCacheDir') && entry.mineruCacheDir !== undefined;
-
-  if (hasCacheDir) {
-    const cacheDirValue = entry.mineruCacheDir ? cleanString(entry.mineruCacheDir) || null : null;
-    db.prepare(`
-      INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, updated_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT (paper_id) DO UPDATE SET
-        mineru_status = excluded.mineru_status,
-        mineru_cache_dir = excluded.mineru_cache_dir,
-        updated_at = excluded.updated_at
-    `).run(idValue, status, cacheDirValue, ts);
-    return { paperId: idValue, mineruStatus: status, mineruCacheDir: cacheDirValue, updatedAt: ts };
-  }
+  const hasPageCount =
+    (Object.prototype.hasOwnProperty.call(entry, 'pageCount') && entry.pageCount !== undefined) ||
+    (Object.prototype.hasOwnProperty.call(entry, 'page_count') && entry.page_count !== undefined);
+  const status = hasMineruStatus ? normalizeMineruStatus(entry.mineruStatus) : 'unknown';
+  const cacheDirValue = hasCacheDir
+    ? (entry.mineruCacheDir ? cleanString(entry.mineruCacheDir) || null : null)
+    : null;
+  const rawPageCount = Object.prototype.hasOwnProperty.call(entry, 'pageCount') && entry.pageCount !== undefined
+    ? entry.pageCount
+    : entry.page_count;
+  const pageCountValue = hasPageCount ? normalizeOptionalPageCount(rawPageCount) : null;
+  const ts = Number.isFinite(Number(entry.updatedAt)) ? Math.trunc(Number(entry.updatedAt)) : Date.now();
 
   db.prepare(`
-    INSERT INTO paper_processing_status (paper_id, mineru_status, updated_at)
-    VALUES (?, ?, ?)
+    INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, page_count, updated_at)
+    VALUES (?, ?, ?, ?, ?)
     ON CONFLICT (paper_id) DO UPDATE SET
-      mineru_status = excluded.mineru_status,
+      mineru_status = CASE WHEN ? THEN excluded.mineru_status ELSE paper_processing_status.mineru_status END,
+      mineru_cache_dir = CASE WHEN ? THEN excluded.mineru_cache_dir ELSE paper_processing_status.mineru_cache_dir END,
+      page_count = CASE WHEN ? THEN excluded.page_count ELSE paper_processing_status.page_count END,
       updated_at = excluded.updated_at
-  `).run(idValue, status, ts);
-  const row = db.prepare(
-    'SELECT mineru_cache_dir AS mineruCacheDir FROM paper_processing_status WHERE paper_id = ?',
-  ).get(idValue);
-  return { paperId: idValue, mineruStatus: status, mineruCacheDir: row?.mineruCacheDir ?? null, updatedAt: ts };
+  `).run(
+    idValue,
+    status,
+    cacheDirValue,
+    pageCountValue,
+    ts,
+    hasMineruStatus ? 1 : 0,
+    hasCacheDir ? 1 : 0,
+    hasPageCount ? 1 : 0,
+  );
+  return getPaperProcessingStatusFromDb(db, idValue);
 }
 
 /**
- * D3: 批量校准写入 paper_processing_status（单事务 UPSERT）。
+ * D3 + R4: 批量校准写入 paper_processing_status（单事务 UPSERT，省略字段自动保留已有值）。
  * @param {any} db
- * @param {Array<{ paperId: string; mineruStatus: string; mineruCacheDir?: string | null; updatedAt?: number }>} entries
+ * @param {Array<{ paperId: string; mineruStatus?: string; mineruCacheDir?: string | null; pageCount?: number | null; page_count?: number | null; updatedAt?: number }>} entries
  */
 function batchUpsertPaperProcessingStatusesInDb(db, entries = []) {
   if (!Array.isArray(entries) || entries.length === 0) return 0;
   return withTransaction(db, () => {
     const existingStmt = db.prepare('SELECT 1 FROM papers WHERE id = ?');
-    const upsertWithDir = db.prepare(`
-      INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, updated_at)
-      VALUES (?, ?, ?, ?)
+    const upsertStmt = db.prepare(`
+      INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, page_count, updated_at)
+      VALUES (?, ?, ?, ?, ?)
       ON CONFLICT (paper_id) DO UPDATE SET
-        mineru_status = excluded.mineru_status,
-        mineru_cache_dir = excluded.mineru_cache_dir,
-        updated_at = excluded.updated_at
-    `);
-    const upsertWithoutDir = db.prepare(`
-      INSERT INTO paper_processing_status (paper_id, mineru_status, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT (paper_id) DO UPDATE SET
-        mineru_status = excluded.mineru_status,
+        mineru_status = CASE WHEN ? THEN excluded.mineru_status ELSE paper_processing_status.mineru_status END,
+        mineru_cache_dir = CASE WHEN ? THEN excluded.mineru_cache_dir ELSE paper_processing_status.mineru_cache_dir END,
+        page_count = CASE WHEN ? THEN excluded.page_count ELSE paper_processing_status.page_count END,
         updated_at = excluded.updated_at
     `);
     let updated = 0;
@@ -2062,14 +2118,30 @@ function batchUpsertPaperProcessingStatusesInDb(db, entries = []) {
     for (const entry of entries) {
       const idValue = cleanString(entry?.paperId);
       if (!idValue || !existingStmt.get(idValue)) continue;
-      const status = normalizeMineruStatus(entry.mineruStatus);
-      const ts = Number.isFinite(Number(entry.updatedAt)) ? Math.trunc(Number(entry.updatedAt)) : defaultTs;
+      const hasMineruStatus = Object.prototype.hasOwnProperty.call(entry, 'mineruStatus') && entry.mineruStatus !== undefined;
       const hasCacheDir = Object.prototype.hasOwnProperty.call(entry, 'mineruCacheDir') && entry.mineruCacheDir !== undefined;
-      if (hasCacheDir) {
-        upsertWithDir.run(idValue, status, entry.mineruCacheDir ? cleanString(entry.mineruCacheDir) || null : null, ts);
-      } else {
-        upsertWithoutDir.run(idValue, status, ts);
-      }
+      const hasPageCount =
+        (Object.prototype.hasOwnProperty.call(entry, 'pageCount') && entry.pageCount !== undefined) ||
+        (Object.prototype.hasOwnProperty.call(entry, 'page_count') && entry.page_count !== undefined);
+      const status = hasMineruStatus ? normalizeMineruStatus(entry.mineruStatus) : 'unknown';
+      const cacheDirValue = hasCacheDir
+        ? (entry.mineruCacheDir ? cleanString(entry.mineruCacheDir) || null : null)
+        : null;
+      const rawPageCount = Object.prototype.hasOwnProperty.call(entry, 'pageCount') && entry.pageCount !== undefined
+        ? entry.pageCount
+        : entry.page_count;
+      const pageCountValue = hasPageCount ? normalizeOptionalPageCount(rawPageCount) : null;
+      const ts = Number.isFinite(Number(entry.updatedAt)) ? Math.trunc(Number(entry.updatedAt)) : defaultTs;
+      upsertStmt.run(
+        idValue,
+        status,
+        cacheDirValue,
+        pageCountValue,
+        ts,
+        hasMineruStatus ? 1 : 0,
+        hasCacheDir ? 1 : 0,
+        hasPageCount ? 1 : 0,
+      );
       updated += 1;
     }
     return updated;
@@ -2085,16 +2157,31 @@ function deletePaperProcessingStatusInDb(db, paperId) {
 function getPaperProcessingStatusFromDb(db, paperId) {
   const idValue = cleanString(paperId);
   if (!idValue) return null;
+  const hasPageCountCol = hasPaperProcessingPageCountColumn(db);
   const row = db.prepare(`
-    SELECT paper_id AS paperId, mineru_status AS mineruStatus, mineru_cache_dir AS mineruCacheDir, updated_at AS updatedAt
+    SELECT
+      paper_id AS paperId,
+      mineru_status AS mineruStatus,
+      mineru_cache_dir AS mineruCacheDir,
+      ${hasPageCountCol ? 'page_count AS pageCount,' : 'NULL AS pageCount,'}
+      updated_at AS updatedAt
     FROM paper_processing_status
     WHERE paper_id = ?
   `).get(idValue);
-  if (!row) return { paperId: idValue, mineruStatus: 'unknown', mineruCacheDir: null, updatedAt: 0 };
+  if (!row) {
+    return {
+      paperId: idValue,
+      mineruStatus: 'unknown',
+      mineruCacheDir: null,
+      pageCount: null,
+      updatedAt: 0,
+    };
+  }
   return {
     paperId: row.paperId,
     mineruStatus: normalizeMineruStatus(row.mineruStatus),
     mineruCacheDir: row.mineruCacheDir ?? null,
+    pageCount: normalizeOptionalPageCount(row.pageCount),
     updatedAt: Number(row.updatedAt) || 0,
   };
 }
@@ -2114,6 +2201,7 @@ function listPaperProcessingStatusSnapshotFromDb(db, { onlyUnknown = false, pape
     where.push("(pps.mineru_status IS NULL OR pps.mineru_status NOT IN ('parsed', 'available', 'missing'))");
   }
 
+  const hasPageCountCol = hasPaperProcessingPageCountColumn(db);
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   const paperRows = db.prepare(`
     SELECT
@@ -2122,6 +2210,7 @@ function listPaperProcessingStatusSnapshotFromDb(db, { onlyUnknown = false, pape
       COALESCE(p.rag_enabled, 1) AS ragEnabled,
       pps.mineru_status AS mineruStatus,
       pps.mineru_cache_dir AS mineruCacheDir,
+      ${hasPageCountCol ? 'pps.page_count AS pageCount,' : 'NULL AS pageCount,'}
       COALESCE(pps.updated_at, 0) AS statusUpdatedAt
     FROM papers p
     LEFT JOIN paper_processing_status pps ON pps.paper_id = p.id
@@ -2158,6 +2247,7 @@ function listPaperProcessingStatusSnapshotFromDb(db, { onlyUnknown = false, pape
     ragEnabled: row.ragEnabled !== 0 && row.ragEnabled !== false,
     mineruStatus: normalizeMineruStatus(row.mineruStatus),
     mineruCacheDir: row.mineruCacheDir ?? null,
+    pageCount: normalizeOptionalPageCount(row.pageCount),
     statusUpdatedAt: Number(row.statusUpdatedAt) || 0,
     attachments: attachmentsByPaper.get(row.id) ?? [],
   }));

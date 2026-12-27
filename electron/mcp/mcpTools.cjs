@@ -479,7 +479,7 @@ const definitions = [
     method: 'searchKnowledgeBase',
     annotations: ANNOTATIONS_READ_EMBEDDING,
     description:
-      'Hybrid semantic + full-text + exact short-term/equation search across the PaperQuay RAG knowledge base. Papers excluded from the local RAG index (ragEnabled: false) do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword and exact short-term/formula signals via reciprocal rank fusion (with per-paper diversity quota); otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, relevance score, and the retrieval channels (vector/fts/exact/like) that matched each snippet.',
+      'Hybrid semantic + full-text + exact short-term/equation search across the PaperQuay RAG knowledge base, with optional range filters (pageStart/pageEnd, sectionIds, sectionPathPrefix, nodeId) for targeted long-document retrieval. Papers excluded from the local RAG index (ragEnabled: false) do not appear. When an embedding API is configured in PaperQuay reader settings, the query is vectorized and fused with FTS5 keyword and exact short-term/formula signals via reciprocal rank fusion (with per-paper diversity quota); otherwise it falls back to keyword-only search. Returns grounded text snippets with paper title, page number, block ID, sectionId/sectionPath/nodeId metadata, relevance score, locatorState, and the retrieval channels (vector/fts/exact/like) that matched each snippet.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -514,6 +514,29 @@ const definitions = [
           maximum: 20,
           description: 'Optional per-paper diversity cap when searching across multiple papers.',
         },
+        pageStart: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional inclusive 1-based start page filter (translated to 0-based page_index).',
+        },
+        pageEnd: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional inclusive 1-based end page filter (translated to 0-based page_index).',
+        },
+        sectionIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional section IDs to restrict retrieval to.',
+        },
+        sectionPathPrefix: {
+          type: 'string',
+          description: 'Optional section path prefix (e.g. "Chapter 3 > 3.2") to restrict retrieval to.',
+        },
+        nodeId: {
+          type: 'string',
+          description: 'Optional outline nodeId (from get_paper_outline) to restrict retrieval to that node and its descendant sections.',
+        },
       },
       required: ['query'],
     },
@@ -524,7 +547,7 @@ const definitions = [
     method: 'readPaperContent',
     annotations: ANNOTATIONS_READ_LOCAL,
     description:
-      'Read structured content chunks from a paper in the knowledge base, optionally filtered by page index. Papers excluded from the local RAG index return no chunks.',
+      'Read structured content chunks from a paper in the knowledge base, optionally filtered by page index/range, block/chunk anchor neighborhood, or section/outline node (nodeId/sectionId). Papers excluded from the local RAG index never leak RAG chunks (falling back cleanly to MinerU file blocks by heading only when nodeId/sectionId is provided and cached MinerU headings exist).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -552,8 +575,10 @@ const definitions = [
           description: 'Maximum chunks to return (default 20, max 100).',
           default: 20,
         },
-        blockId: { type: 'string', description: 'Return a chunk neighborhood around this MinerU block ID; mutually exclusive with page filters and chunkId.' },
-        chunkId: { type: 'string', description: 'Return a chunk neighborhood around this RAG chunk ID; mutually exclusive with page filters and blockId.' },
+        blockId: { type: 'string', description: 'Return a chunk neighborhood around this MinerU block ID; mutually exclusive with page filters, chunkId, sectionId, and nodeId.' },
+        chunkId: { type: 'string', description: 'Return a chunk neighborhood around this RAG chunk ID; mutually exclusive with page filters, blockId, sectionId, and nodeId.' },
+        sectionId: { type: 'string', description: 'Read ordered chunks belonging to this section ID (or MinerU heading blockId); mutually exclusive with page filters, blockId, chunkId, and nodeId.' },
+        nodeId: { type: 'string', description: 'Read ordered chunks belonging to this outline nodeId (from get_paper_outline) and its descendant sections; mutually exclusive with page filters, blockId, chunkId, and sectionId.' },
         around: { type: 'integer', minimum: 0, maximum: 10, default: 2, description: 'Number of same-source neighboring chunks on each side of the anchor (0-10).' },
         maxChars: { type: 'integer', minimum: 500, maximum: 80000, default: 24000, description: 'Character budget for returned chunk text (500-80000).' },
       },
@@ -1165,20 +1190,85 @@ const definitions = [
     },
   },
   {
+    name: 'get_document_overview',
+    domain: 'paperBriefs',
+    method: 'getDocumentOverview',
+    annotations: ANNOTATIONS_READ_LOCAL,
+    description:
+      'Read persisted long-document overview and chapter/section summary cards from rag_documents and rag_nodes (read-only, zero LLM calls). Respects ADR-0003 ragEnabled=false exclusion (withholding RAG summaries with ragPaused: true), degrades cleanly on legacy pre-v0.11 databases without rag_documents/rag_nodes (overviewStatus: "none"), and returns deterministic locatorState.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paperId: {
+          type: 'string',
+          description: 'The paper ID in PaperQuay.',
+        },
+        includeNodeSummaries: {
+          type: 'boolean',
+          default: true,
+          description: 'Include persisted per-chapter/section summary text and previews on returned nodes (default true).',
+        },
+        maxDepth: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 4,
+          default: 2,
+          description: 'Maximum outline node depth to return (1-4, default 2).',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Offset for paginating returned outline nodes (default 0).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          default: 50,
+          description: 'Maximum outline nodes to return per page (1-100, default 50).',
+        },
+      },
+      required: ['paperId'],
+    },
+  },
+  {
     name: 'get_paper_outline',
     domain: 'mineru',
     method: 'getPaperOutline',
     annotations: ANNOTATIONS_READ_LOCAL,
     description:
-      'Read a paper section outline with heading level, page index and MinerU blockId. Prefer MinerU heading blocks; when none exist, aggregate indexed chunk section paths. Use it to choose sections before read_paper_content instead of paging through the whole document.',
+      'Read a paginated, filterable hierarchical paper outline with nodeId, parentNodeId, depth, role, page ranges, chunk/token estimates, summary previews, and document structure metadata (structureSource, isLongDocument, outlinePreferred, pageCount, docType). Prefers persisted rag_nodes (+ rag_documents) when available and not RAG-excluded; falls back cleanly to MinerU heading blocks (with PDF.js repair patches and parse-edits) and legacy rag_chunks section_path aggregation. Use it to drill down into chapters before calling read_paper_content(nodeId) or search_knowledge_base(nodeId/pageStart/pageEnd).',
     inputSchema: {
       type: 'object',
       properties: {
         paperId: { type: 'string', description: 'The paper ID in PaperQuay.' },
         maxDepth: {
           type: 'integer',
-          description: 'Maximum heading depth to return (default 3, max 6).',
-          default: 3,
+          minimum: 1,
+          maximum: 6,
+          description: 'Maximum heading depth to return (1-6; defaults to 2 for long documents in rag_nodes when omitted, otherwise 3).',
+        },
+        parentNodeId: {
+          type: 'string',
+          description: 'Optional parent nodeId to list direct child sections under that outline node.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Offset for paginating outline nodes/sections (default 0).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          default: 80,
+          description: 'Maximum outline nodes/sections to return per page (1-200, default 80).',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional keyword query matching outline node titles, section paths, or persisted summaries.',
         },
       },
       required: ['paperId'],

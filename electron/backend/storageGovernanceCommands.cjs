@@ -66,6 +66,53 @@ function readRagChunkXrefCountSafe(databasePath) {
 }
 
 /**
+ * Table-existence-guarded fallback to read `rag_documents` / `rag_nodes` counts
+ * directly from a RAG SQLite file when a custom/legacy store omits them.
+ *
+ * @param {string} databasePath
+ * @returns {{ documentMetaCount: number; nodeCount: number; nodeSummaryCount: number }}
+ */
+function readRagLongDocStructureCountsSafe(databasePath) {
+  const empty = { documentMetaCount: 0, nodeCount: 0, nodeSummaryCount: 0 };
+  const dbPath = cleanString(databasePath);
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return empty;
+  }
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+    let documentMetaCount = 0;
+    let nodeCount = 0;
+    let nodeSummaryCount = 0;
+
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_documents'").get()) {
+      documentMetaCount = safeNonNegativeInt(
+        db.prepare('SELECT COUNT(*) AS count FROM rag_documents').get()?.count,
+      );
+    }
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rag_nodes'").get()) {
+      const agg = db.prepare(`
+        SELECT
+          COUNT(*) AS nodeCount,
+          COALESCE(SUM(CASE WHEN summary_text IS NOT NULL AND TRIM(summary_text) != '' THEN 1 ELSE 0 END), 0) AS nodeSummaryCount
+        FROM rag_nodes
+      `).get();
+      nodeCount = safeNonNegativeInt(agg?.nodeCount);
+      nodeSummaryCount = safeNonNegativeInt(agg?.nodeSummaryCount);
+    }
+    return { documentMetaCount, nodeCount, nodeSummaryCount };
+  } catch {
+    return empty;
+  } finally {
+    if (db && db.isOpen) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+}
+
+/**
  * @param {boolean} requested
  * @returns {{
  *   requested: boolean;
@@ -164,6 +211,9 @@ function normalizeRagAuditSection(rawStats, { databasePath, pausedPaperCount, er
       sparseHoleRatio: 0,
       xrefCount: 0,
       xrefBytes: 0,
+      documentMetaCount: 0,
+      nodeCount: 0,
+      nodeSummaryCount: 0,
       freelistBytes: 0,
       reclaimableBytes: 0,
       vectorInfo: {
@@ -193,6 +243,22 @@ function normalizeRagAuditSection(rawStats, { databasePath, pausedPaperCount, er
     ? safeNonNegativeInt(rawStats.xrefCount)
     : readRagChunkXrefCountSafe(databasePath);
   const xrefBytes = safeNonNegativeInt(rawStats.xrefBytes);
+  const needsStructureFallback =
+    rawStats.documentMetaCount === undefined ||
+    rawStats.nodeCount === undefined ||
+    rawStats.nodeSummaryCount === undefined;
+  const fallbackStructureCounts = needsStructureFallback
+    ? readRagLongDocStructureCountsSafe(databasePath)
+    : null;
+  const documentMetaCount = rawStats.documentMetaCount !== undefined
+    ? safeNonNegativeInt(rawStats.documentMetaCount)
+    : (fallbackStructureCounts?.documentMetaCount ?? 0);
+  const nodeCount = rawStats.nodeCount !== undefined
+    ? safeNonNegativeInt(rawStats.nodeCount)
+    : (fallbackStructureCounts?.nodeCount ?? 0);
+  const nodeSummaryCount = rawStats.nodeSummaryCount !== undefined
+    ? safeNonNegativeInt(rawStats.nodeSummaryCount)
+    : (fallbackStructureCounts?.nodeSummaryCount ?? 0);
   const reclaimableBytes = Number.isFinite(Number(rawStats.reclaimableBytes))
     ? safeNonNegativeInt(rawStats.reclaimableBytes)
     : (dualSourceBytes + orphanBytes + sparseHoleBytes + freelistBytes);
@@ -229,6 +295,9 @@ function normalizeRagAuditSection(rawStats, { databasePath, pausedPaperCount, er
     sparseHoleRatio,
     xrefCount,
     xrefBytes,
+    documentMetaCount,
+    nodeCount,
+    nodeSummaryCount,
     freelistBytes,
     reclaimableBytes,
     vectorInfo: {
@@ -470,6 +539,12 @@ function createStorageGovernanceCommands(context) {
             if (out?.prunedXrefCount !== undefined) {
               /** @type {any} */ (results.orphanRag).prunedXrefCount = safeNonNegativeInt(out.prunedXrefCount);
             }
+            if (out?.prunedDocumentMetaCount !== undefined) {
+              /** @type {any} */ (results.orphanRag).prunedDocumentMetaCount = safeNonNegativeInt(out.prunedDocumentMetaCount);
+            }
+            if (out?.prunedNodeCount !== undefined) {
+              /** @type {any} */ (results.orphanRag).prunedNodeCount = safeNonNegativeInt(out.prunedNodeCount);
+            }
           } catch (error) {
             results.orphanRag.errors.push(toErrorMessage(error));
           }
@@ -624,4 +699,5 @@ module.exports = {
   createStorageGovernanceCommands,
   normalizeRagAuditSection,
   readRagChunkXrefCountSafe,
+  readRagLongDocStructureCountsSafe,
 };

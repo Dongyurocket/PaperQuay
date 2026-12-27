@@ -30,6 +30,7 @@ const QA_RESEARCH_SKILLS = [
     allowedScopes: ['current'], recommendedRetrievalMode: 'adaptive', minLocatorLevel: 'page-grounded',
     noteExportPageKind: 'paper-card',
     retrievalHints: { preferOutlineFirst: true, preferFiguresAndTables: true, preferAnnotations: true },
+    longDocumentHints: { preferOutlineFirst: true, preferSectionRead: true, preferChapterMapReduce: true, preferFiguresAndTables: true, outlineDefaultMaxDepth: 2 },
     promptDelta: 'Explain the starting problem and the authors’ central bet. Separate load-bearing design choices from decorative ones; identify ablation controls, or write “未报告” when absent. For core equations define symbols and units, then give a small numerical illustration explicitly labeled as invented illustration, never as measured evidence. Examine tensions among prose, figures, tables and appendices. Attach [Sn] to source claims; distinguish interpretation and missing evidence.',
   },
   {
@@ -58,6 +59,7 @@ const QA_RESEARCH_SKILLS = [
     allowedScopes: ['current'], recommendedRetrievalMode: 'adaptive', minLocatorLevel: 'page-grounded',
     outputMode: 'structured-card', cardSchemaId: 'paper-card-v1', noteExportPageKind: 'paper-card',
     retrievalHints: { preferOutlineFirst: true, preferFiguresAndTables: true },
+    longDocumentHints: { preferOutlineFirst: true, preferSectionRead: true, preferChapterMapReduce: true, preferFiguresAndTables: true, outlineDefaultMaxDepth: 2 },
     promptDelta: 'Build eight sections in this order: 研究问题与定位; 核心方法与假设; 关键图表与数值证据; 基线与消融验证; 作者自述局限; 独立审视局限; 未报告/不可评估项; 可复用点与延伸假设. Label source statements “原文陈述 [Sn]” and your interpretations “AI 综合分析”. Never fill missing experiments from general knowledge. Prefer JSON {"schemaId":"paper-card-v1","sections":[{"title":"…","content":"…"}]} with eight sections; Markdown with the same headings is acceptable when JSON is impractical. Preserve [Sn] inside all factual fields.',
   },
   {
@@ -85,6 +87,7 @@ const QA_RESEARCH_SKILLS = [
     ],
     allowedScopes: ['current'], recommendedRetrievalMode: 'adaptive', minLocatorLevel: 'page-grounded',
     noteExportPageKind: 'qa', cloudPrivacyNotice: true, retrievalHints: { preferFiguresAndTables: true },
+    longDocumentHints: { preferOutlineFirst: true, preferSectionRead: true, preferFiguresAndTables: true, outlineDefaultMaxDepth: 2 },
     promptDelta: 'Audit claim–evidence alignment, numbers, units, sample sizes, and prose–figure consistency. Check causal claims from correlation, non-significance mistaken for equivalence, missing ablations, and competing explanations. Group findings by 阻断级 / 重要 / 次要; give the claim, [Sn], concern and a discriminating check. Distinguish confirmed inconsistencies from suspected issues. State “仅基于已检片段”; mark uncovered areas “未核查”. Absence in retrieved passages is not proof of absence in the paper.',
   },
   {
@@ -112,6 +115,7 @@ const QA_RESEARCH_SKILLS = [
     ],
     allowedScopes: ['selected', 'library'], recommendedRetrievalMode: 'adaptive', minLocatorLevel: 'page-grounded',
     noteExportPageKind: 'synthesis',
+    longDocumentHints: { preferOutlineFirst: true, preferChapterMapReduce: true, outlineDefaultMaxDepth: 2 },
     promptDelta: 'First build a paper × dimension evidence matrix: problem, method, data/operating conditions, main results, limitations. Each populated cell must name the paper and [Sn]; leave missing cells explicit. Then synthesize non-overlapping themes with within-sentence comparisons across papers. Explain conditional disagreements; mark different operating conditions as incomparable rather than ranking incompatible numbers. End with retrieval coverage, skipped unindexed papers and remaining blind spots. Do not imply exhaustive literature coverage.',
   },
   {
@@ -137,6 +141,7 @@ const QA_RESEARCH_SKILLS = [
     ],
     allowedScopes: ['current', 'selected', 'library'], recommendedRetrievalMode: 'adaptive', minLocatorLevel: 'structure-grounded',
     noteExportPageKind: 'concept',
+    longDocumentHints: { preferOutlineFirst: true, outlineDefaultMaxDepth: 2 },
     promptDelta: 'Compare the idea with the closest 3–5 available local papers along explicit difference axes, citing [Sn]. If fewer are available disclose that gap. Put substantial overlap or contradiction by an existing baseline first. Develop: observation → core hypothesis → competing explanations → discriminating experiments and negative controls → feasibility risks. Separate proposed predictions from observations. State that novelty was checked only within the local library and the active scope, never globally.',
   },
   {
@@ -162,6 +167,7 @@ const QA_RESEARCH_SKILLS = [
     ],
     allowedScopes: ['current', 'selected', 'library'], recommendedRetrievalMode: 'single', minLocatorLevel: 'structure-grounded',
     noteExportPageKind: 'qa', cloudPrivacyNotice: true,
+    longDocumentHints: { preferSectionRead: true, outlineDefaultMaxDepth: 2 },
     promptDelta: 'For evidence-based drafting, anchor each factual claim to [Sn]; omit or flag unsupported facts rather than inventing them. For conservative academic editing, separate language-only fluency edits from changes that might affect scientific meaning or claim strength. Present the latter in an original/revised sentence table for author approval. Remove inflated adjectives and mechanical connectors. Return usable prose plus the necessary meaning-change table, without internal checking chatter. Preserve uncertainty, numbers, units and citations.',
   },
 ];
@@ -226,6 +232,24 @@ function normalizeStarterPrompts(list) {
   return normalized;
 }
 
+function normalizeLongDocumentHints(raw) {
+  if (!plainObject(raw)) return undefined;
+  /** @type {Record<string, boolean | number>} */
+  const normalized = {};
+  for (const key of ['preferOutlineFirst', 'preferSectionRead', 'preferChapterMapReduce', 'preferFiguresAndTables']) {
+    if (typeof raw[key] === 'boolean') normalized[key] = raw[key];
+  }
+  if (Number.isInteger(raw.outlineDefaultMaxDepth) && raw.outlineDefaultMaxDepth >= 1 && raw.outlineDefaultMaxDepth <= 6) {
+    normalized.outlineDefaultMaxDepth = raw.outlineDefaultMaxDepth;
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function getSkillLongDocumentHints(skill) {
+  if (!plainObject(skill)) return null;
+  return normalizeLongDocumentHints(skill.longDocumentHints) ?? null;
+}
+
 function normalizeCustomSkill(skill) {
   const source = plainObject(skill) ? skill : {};
   const command = text(source.command || source.slashCommand).toLowerCase();
@@ -236,6 +260,7 @@ function normalizeCustomSkill(skill) {
   const defaultPrompt = text(source.defaultPrompt);
   const defaultPromptEn = text(source.defaultPromptEn);
   const starterPrompts = normalizeStarterPrompts(source.starterPrompts);
+  const longDocumentHints = normalizeLongDocumentHints(source.longDocumentHints);
   return {
     id: text(source.id),
     command,
@@ -260,6 +285,7 @@ function normalizeCustomSkill(skill) {
     ...(text(source.cardSchemaId) ? { cardSchemaId: text(source.cardSchemaId) } : {}),
     ...(source.cloudPrivacyNotice === true ? { cloudPrivacyNotice: true } : {}),
     ...(plainObject(source.retrievalHints) ? { retrievalHints: { ...source.retrievalHints } } : {}),
+    ...(longDocumentHints ? { longDocumentHints } : {}),
     promptDelta: text(source.promptDelta),
     custom: true,
   };
@@ -404,6 +430,7 @@ module.exports = {
   CUSTOM_COMMAND_PATTERN,
   MAX_CUSTOM_SKILLS,
   getQaResearchSkill,
+  getSkillLongDocumentHints,
   findQaResearchSkillBySlashCommand,
   parseQaResearchSkillCommand,
   normalizeCustomSkill,

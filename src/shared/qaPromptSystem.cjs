@@ -66,8 +66,102 @@ function buildCoreResearchQaRules(responseLanguage) {
   ].join('\n');
 }
 
-function buildAdaptiveQaRules(responseLanguage) {
-  return [
+function resolveLongDocumentContext(options = {}) {
+  const adaptive = options?.adaptiveRetrieval && typeof options.adaptiveRetrieval === 'object'
+    ? options.adaptiveRetrieval
+    : {};
+  const rawPageCount = options?.pageCount ?? adaptive.pageCount;
+  const pageCount = Number.isFinite(Number(rawPageCount)) && Number(rawPageCount) > 0
+    ? Math.trunc(Number(rawPageCount))
+    : null;
+  const docType = cleanString(options?.docType ?? adaptive.docType);
+  const isLongDocument = options?.isLongDocument === true
+    || adaptive.isLongDocument === true
+    || (pageCount !== null && pageCount >= 50);
+  const outlinePreferred = options?.outlinePreferred === true
+    || adaptive.outlinePreferred === true
+    || isLongDocument
+    || (pageCount !== null && pageCount >= 25);
+  const rawConfidence = options?.structureConfidence ?? adaptive.structureConfidence;
+  const parsedConfidence = rawConfidence !== undefined && rawConfidence !== null && rawConfidence !== ''
+    ? Number(rawConfidence)
+    : NaN;
+  const structureConfidence = Number.isFinite(parsedConfidence)
+    ? Math.max(0, Math.min(1, parsedConfidence))
+    : null;
+  const rawSelectedNodes = options?.selectedNodeIds ?? adaptive.selectedNodeIds;
+  const selectedNodeIds = Array.isArray(rawSelectedNodes)
+    ? rawSelectedNodes.map(cleanString).filter(Boolean)
+    : [];
+  const lockedSectionPrefix = cleanString(
+    options?.lockedSectionPrefix
+    ?? adaptive.lockedSectionPrefix
+    ?? options?.selectedSectionPathPrefix
+    ?? adaptive.selectedSectionPathPrefix,
+  );
+  return {
+    pageCount,
+    docType,
+    isLongDocument,
+    outlinePreferred,
+    structureConfidence,
+    selectedNodeIds,
+    lockedSectionPrefix,
+  };
+}
+
+function buildLongDocumentPromptGuidance(options = {}, skill = null) {
+  const ctx = resolveLongDocumentContext(options);
+  if (!ctx.isLongDocument && !ctx.outlinePreferred && !(ctx.pageCount !== null && ctx.pageCount >= 25)) {
+    return '';
+  }
+
+  const metaParts = [];
+  if (ctx.docType) metaParts.push(`docType=${ctx.docType}`);
+  if (ctx.pageCount !== null) metaParts.push(`pageCount=${ctx.pageCount}`);
+  if (ctx.structureConfidence !== null) metaParts.push(`structureConfidence=${ctx.structureConfidence.toFixed(2)}`);
+  const header = metaParts.length > 0
+    ? `Long-document navigation guidance (${metaParts.join(', ')}):`
+    : 'Long-document navigation guidance:';
+
+  const hints = skill?.longDocumentHints && typeof skill.longDocumentHints === 'object'
+    ? skill.longDocumentHints
+    : null;
+  const defaultOutlineDepth = Number.isInteger(hints?.outlineDefaultMaxDepth) && hints.outlineDefaultMaxDepth >= 1 && hints.outlineDefaultMaxDepth <= 6
+    ? hints.outlineDefaultMaxDepth
+    : 2;
+
+  const lines = [
+    header,
+    `- Inspect the document structure first using paginated get_paper_outline (start at maxDepth: ${defaultOutlineDepth}, then drill down with parentNodeId, offset/limit, or query) instead of scanning blindly.`,
+    '- Narrow targeted queries with search_evidence using nodeId, sectionPathPrefix, or 1-based pageStart/pageEnd filters so distant chapters do not dilute precision.',
+    `- Read coherent passages sequentially via read_section(nodeId, offsetChunks, maxTokens) or read_paper_pages (${ctx.isLongDocument ? 'up to 5 pages per call' : '1–3 pages per call'}).`,
+    '- Discover tables and figures first with list_paper_figures_and_tables (filtering by keyword, pageStart/pageEnd, or kinds) before calling read_paper_figure.',
+  ];
+
+  if (ctx.structureConfidence !== null && ctx.structureConfidence < 0.6) {
+    lines.push(
+      `- Low structure confidence warning (${ctx.structureConfidence.toFixed(2)}): PDF bookmarks or detected headings may be incomplete or noisy; combine outline page ranges with keyword/hybrid search_evidence queries instead of relying on outline titles alone.`,
+    );
+  }
+
+  if (ctx.lockedSectionPrefix || ctx.selectedNodeIds.length > 0) {
+    const scopeLabel = [
+      ctx.lockedSectionPrefix ? `section="${ctx.lockedSectionPrefix}"` : '',
+      ctx.selectedNodeIds.length > 0 ? `nodes=[${ctx.selectedNodeIds.slice(0, 6).join(', ')}]` : '',
+    ].filter(Boolean).join(', ');
+    lines.push(`- Active section scope (${scopeLabel}): prioritize evidence within the selected section first, and fetch cross-chapter context only when explicitly needed.`);
+  }
+
+  if (hints?.preferChapterMapReduce) {
+    lines.push('- For whole-document or cross-chapter synthesis, cover each relevant chapter systematically rather than stopping after the first matching section.');
+  }
+
+  return lines.join('\n');
+}
+
+function buildAdaptiveQaRules(responseLanguage, options) {
+  const base = [
     'Adaptive retrieval rules:',
     '- Assess whether Round-0 context and seeds suffice; if so answer directly without calling tools.',
     '- Run independent queries in parallel; alternate Chinese and English terminology and symbols, using mode: "keyword" for exact terms.',
@@ -77,13 +171,18 @@ function buildAdaptiveQaRules(responseLanguage) {
     '- Omit filler introductions on tool-calling rounds. In HTML visual mode output renderable HTML only in the final answer.',
     `- Answer in ${responseLanguage}.`,
   ].join('\n');
+  if (!options) return base;
+  const longDocGuidance = buildLongDocumentPromptGuidance(options);
+  return longDocGuidance ? `${base}\n\n${longDocGuidance}` : base;
 }
 
 function buildMarkdownQaPrompt(options = {}, skill = null) {
   const responseLanguage = resolveResponseLanguage(options);
+  const longDocGuidance = buildLongDocumentPromptGuidance(options, skill);
   const core = [
     buildCoreResearchQaRules(responseLanguage),
     ...(options?.adaptiveRetrieval?.enabled === true ? ['', buildAdaptiveQaRules(responseLanguage)] : []),
+    ...(longDocGuidance ? ['', longDocGuidance] : []),
     '',
     'Formatting & clarity:',
     '- Lead with the direct conclusion, then present mechanism, evidence, and limitations concisely.',
@@ -97,9 +196,11 @@ function buildMarkdownQaPrompt(options = {}, skill = null) {
 
 function buildHtmlVisualQaPrompt(options = {}, skill = null) {
   const responseLanguage = resolveResponseLanguage(options);
+  const longDocGuidance = buildLongDocumentPromptGuidance(options, skill);
   const core = [
     buildCoreResearchQaRules(responseLanguage),
     ...(options?.adaptiveRetrieval?.enabled === true ? ['', buildAdaptiveQaRules(responseLanguage)] : []),
+    ...(longDocGuidance ? ['', longDocGuidance] : []),
     '',
     'Response quality:',
     '- Be clear, vivid, and well-structured; lead with the core conclusion, then explain mechanism, evidence, and implications.',
@@ -129,4 +230,9 @@ function buildHtmlVisualQaPrompt(options = {}, skill = null) {
   return appendQaPolicyLayers(core, options.additionalInstructions, skill);
 }
 
-module.exports = { buildMarkdownQaPrompt, buildHtmlVisualQaPrompt, buildAdaptiveQaRules };
+module.exports = {
+  buildMarkdownQaPrompt,
+  buildHtmlVisualQaPrompt,
+  buildAdaptiveQaRules,
+  buildLongDocumentPromptGuidance,
+};

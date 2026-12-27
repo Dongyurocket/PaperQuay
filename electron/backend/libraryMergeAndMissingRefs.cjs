@@ -260,10 +260,28 @@ function movePaper(db, primary, duplicate) {
     db.prepare(`UPDATE ${table} SET paper_id=?,sort_order=sort_order+(SELECT coalesce(max(sort_order),-1)+1 FROM ${table} WHERE paper_id=?)
       WHERE paper_id=? AND ${key} NOT IN (SELECT ${key} FROM ${table} WHERE paper_id=?)`).run(primary, primary, duplicate, primary);
   }
-  db.prepare(`INSERT INTO paper_processing_status SELECT ?,mineru_status,mineru_cache_dir,updated_at
-    FROM paper_processing_status WHERE paper_id=? AND mineru_status='parsed'
-    ON CONFLICT(paper_id) DO UPDATE SET mineru_status='parsed',mineru_cache_dir=excluded.mineru_cache_dir,
-    updated_at=excluded.updated_at WHERE paper_processing_status.mineru_status<>'parsed'`).run(primary, duplicate);
+  const statusColumns = new Set(db.prepare('PRAGMA table_info(paper_processing_status)').all().map(col => col.name));
+  if (statusColumns.has('page_count')) {
+    db.prepare(`INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, page_count, updated_at)
+      SELECT ?, mineru_status, mineru_cache_dir, page_count, updated_at
+      FROM paper_processing_status WHERE paper_id=? AND (mineru_status='parsed' OR page_count IS NOT NULL)
+      ON CONFLICT(paper_id) DO UPDATE SET
+        mineru_status=CASE WHEN paper_processing_status.mineru_status='parsed' THEN 'parsed'
+          WHEN excluded.mineru_status='parsed' THEN 'parsed' ELSE paper_processing_status.mineru_status END,
+        mineru_cache_dir=CASE WHEN paper_processing_status.mineru_status='parsed' THEN paper_processing_status.mineru_cache_dir
+          WHEN excluded.mineru_status='parsed' THEN excluded.mineru_cache_dir ELSE paper_processing_status.mineru_cache_dir END,
+        page_count=coalesce(paper_processing_status.page_count, excluded.page_count),
+        updated_at=CASE WHEN paper_processing_status.mineru_status<>'parsed' AND excluded.mineru_status='parsed'
+          THEN excluded.updated_at ELSE max(paper_processing_status.updated_at, excluded.updated_at) END
+      WHERE paper_processing_status.mineru_status<>'parsed'
+        OR (paper_processing_status.page_count IS NULL AND excluded.page_count IS NOT NULL)`).run(primary, duplicate);
+  } else {
+    db.prepare(`INSERT INTO paper_processing_status (paper_id, mineru_status, mineru_cache_dir, updated_at)
+      SELECT ?, mineru_status, mineru_cache_dir, updated_at
+      FROM paper_processing_status WHERE paper_id=? AND mineru_status='parsed'
+      ON CONFLICT(paper_id) DO UPDATE SET mineru_status='parsed', mineru_cache_dir=excluded.mineru_cache_dir,
+      updated_at=excluded.updated_at WHERE paper_processing_status.mineru_status<>'parsed'`).run(primary, duplicate);
+  }
   for (const table of ['pdf_attachment_bindings', 'pdf_bookmarks', 'paper_references']) {
     db.prepare(`UPDATE ${table} SET paper_id=? WHERE paper_id=?`).run(primary, duplicate);
   }

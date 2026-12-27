@@ -15,6 +15,7 @@ import type {
   QaRetrievalTrace,
   QaSessionScopeType,
   QaSessionSearchHit,
+  QaSynthesisChapterProgress,
   ReaderQaScopeMode,
   ReaderSettings,
   SummaryBlockInput,
@@ -46,7 +47,18 @@ import {
   mergeRetrievalMetaIntoTrace,
   type RagRetrievalTraceMetadata,
 } from '../readerRag';
+import {
+  buildSynthesisChapterProgressTrace,
+  upsertSynthesisChapterProgress,
+} from '../longDocQaHelpers';
 import type { ReaderTabState } from './readerTabContext';
+
+export {
+  applyLockedSectionToQaPayload, buildLockedSectionPrefix, dedupeRagChunksAgainstLockedSection,
+  extractLocalChunksForOutlineNode, LOCKED_SECTION_MAX_TOKENS, prependLockedSectionPrefix,
+  resolveLongDocTurnMeta, resolveLongDocTurnScopeAndPrefix, resolveSelectedChapterScopeFilter,
+  shouldEnableQaSynthesisMapReduce, upsertSynthesisChapterProgress,
+} from '../longDocQaHelpers';
 
 export {
   attachRetrievalMetadataToQaContext, buildQaRerankConfig, buildRangeFilterFromQaDirectives,
@@ -64,19 +76,14 @@ export const EMPTY_RETRIEVAL_CITATIONS: DocumentChatCitation[] = [];
 type LocalizeFn = (zh: string, en: string) => string;
 
 export interface QaRetrievalResetSetters {
-  setRetrievalTrace: ReaderTabState['setRetrievalTrace'];
-  setRetrievalRound: ReaderTabState['setRetrievalRound'];
-  setRetrievalMaxRounds: ReaderTabState['setRetrievalMaxRounds'];
-  setRetrievalSteps: ReaderTabState['setRetrievalSteps'];
+  setRetrievalTrace: ReaderTabState['setRetrievalTrace']; setRetrievalRound: ReaderTabState['setRetrievalRound'];
+  setRetrievalMaxRounds: ReaderTabState['setRetrievalMaxRounds']; setRetrievalSteps: ReaderTabState['setRetrievalSteps'];
   setRetrievalCitations: ReaderTabState['setRetrievalCitations'];
 }
 
 export function resetQaRetrievalUi(setters: QaRetrievalResetSetters): void {
-  setters.setRetrievalTrace(null);
-  setters.setRetrievalRound(0);
-  setters.setRetrievalMaxRounds(0);
-  setters.setRetrievalSteps(EMPTY_RETRIEVAL_STEPS);
-  setters.setRetrievalCitations(EMPTY_RETRIEVAL_CITATIONS);
+  setters.setRetrievalTrace(null); setters.setRetrievalRound(0); setters.setRetrievalMaxRounds(0);
+  setters.setRetrievalSteps(EMPTY_RETRIEVAL_STEPS); setters.setRetrievalCitations(EMPTY_RETRIEVAL_CITATIONS);
 }
 
 export function buildQaScopePaperOptions(
@@ -664,6 +671,7 @@ export function createQaAdaptiveStreamTracker(params: {
   let currentRetrievalMaxRounds = 0;
   let currentRetrievalSteps: QaRetrievalStep[] = [];
   let currentRetrievalDraftNotes: Array<{ round: number; text: string }> = [];
+  let currentChapterProgress: QaSynthesisChapterProgress[] = [];
   let finalRetrievalTrace: QaRetrievalTrace | undefined;
 
   const updateStreamingCitations = (
@@ -685,22 +693,33 @@ export function createQaAdaptiveStreamTracker(params: {
   return {
     onRoundStart: (round: number, maxRounds: number) => {
       if (!isRequestCurrent()) return;
-      currentRetrievalRound = round;
-      currentRetrievalMaxRounds = maxRounds;
-      readerQaStreamStore.updateMeta(sessionId, messageId, {
-        retrievalRound: round,
-        retrievalMaxRounds: maxRounds,
-      });
+      currentRetrievalRound = round; currentRetrievalMaxRounds = maxRounds;
+      readerQaStreamStore.updateMeta(sessionId, messageId, { retrievalRound: round, retrievalMaxRounds: maxRounds });
     },
     onToolStep: (step: QaRetrievalStep) => {
       if (!isRequestCurrent()) return;
       const index = currentRetrievalSteps.findIndex((item) => item.id === step.id && item.round === step.round);
-      currentRetrievalSteps = index < 0
-        ? [...currentRetrievalSteps, step]
+      currentRetrievalSteps = index < 0 ? [...currentRetrievalSteps, step]
         : currentRetrievalSteps.map((item, idx) => (idx === index ? step : item));
       readerQaStreamStore.updateMeta(sessionId, messageId, {
-        retrievalSteps: currentRetrievalSteps,
-        retrievalActiveTool: step.status === 'running' ? step.tool : null,
+        retrievalSteps: currentRetrievalSteps, retrievalActiveTool: step.status === 'running' ? step.tool : null,
+      });
+    },
+    onSynthesisChapterProgress: (event: QaSynthesisChapterProgress) => {
+      if (!isRequestCurrent()) return;
+      currentChapterProgress = upsertSynthesisChapterProgress(currentChapterProgress, event);
+      const liveTrace = mergeRetrievalMetaIntoTrace(
+        buildSynthesisChapterProgressTrace({
+          existingTrace: finalRetrievalTrace, round: currentRetrievalRound,
+          maxRounds: currentRetrievalMaxRounds, steps: currentRetrievalSteps,
+          roundNotes: currentRetrievalDraftNotes,
+          evidenceCount: getAssistantMessage().citations?.length ?? 0,
+          event, chapterProgress: currentChapterProgress,
+        }),
+        initialRetrievalMeta,
+      );
+      readerQaStreamStore.updateMeta(sessionId, messageId, {
+        retrievalRound: event.chapterIndex, retrievalMaxRounds: event.totalChapters, retrievalTrace: liveTrace,
       });
     },
     onCitationsSnapshot: updateStreamingCitations,
@@ -720,6 +739,7 @@ export function createQaAdaptiveStreamTracker(params: {
         }),
         steps: currentRetrievalSteps,
         roundNotes: currentRetrievalDraftNotes,
+        ...(currentChapterProgress.length > 0 ? { chapterProgress: currentChapterProgress } : {}),
       }, initialRetrievalMeta);
       resetStreamedAnswer();
       readerQaStreamStore.update(sessionId, messageId, '', {
@@ -745,6 +765,7 @@ export function createQaAdaptiveStreamTracker(params: {
           ...retrievalTrace,
           ...(fallbackReason ? { fallbackReason } : {}),
           ...(provenanceSummary ? { provenanceSummary } : {}),
+          ...(currentChapterProgress.length > 0 ? { chapterProgress: currentChapterProgress } : {}),
         }, initialRetrievalMeta);
         setAssistantMessage({ ...getAssistantMessage(), retrievalTrace: finalRetrievalTrace });
         readerQaStreamStore.updateMeta(sessionId, messageId, {
@@ -760,22 +781,15 @@ export function createQaAdaptiveStreamTracker(params: {
 
 const qaSessionPersistenceQueues = new Map<string, Promise<void>>();
 
-export function enqueueQaSessionPersistence(
-  sessionId: string,
-  persist: () => Promise<unknown>,
-): void {
+export function enqueueQaSessionPersistence(sessionId: string, persist: () => Promise<unknown>): void {
   const previous = qaSessionPersistenceQueues.get(sessionId) ?? Promise.resolve();
   const next = previous
     .catch(() => undefined)
     .then(() => persist())
-    .catch((persistError) => {
-      console.warn('Failed to persist QA session to SQLite', persistError);
-    })
+    .catch((persistError) => { console.warn('Failed to persist QA session to SQLite', persistError); })
     .then(() => undefined);
   qaSessionPersistenceQueues.set(sessionId, next);
   void next.finally(() => {
-    if (qaSessionPersistenceQueues.get(sessionId) === next) {
-      qaSessionPersistenceQueues.delete(sessionId);
-    }
+    if (qaSessionPersistenceQueues.get(sessionId) === next) qaSessionPersistenceQueues.delete(sessionId);
   });
 }

@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { computeBlockFingerprintFromParts } = require('../../../src/shared/parseEditFingerprint.cjs');
-const { canonicalPaperId, paperIdCandidates } = require('../../../src/shared/paperIdentity.cjs');
+const { canonicalPaperId } = require('../../../src/shared/paperIdentity.cjs');
 const {
   applyPdfjsRepairPatchToBlocks,
   getUnpatchedMineruBlockContent,
@@ -20,8 +20,9 @@ const {
   normalizeMineruJsonPages,
 } = require('../../../src/shared/mineruBlockAdapter.cjs');
 const { resolveMineruAssetPath: resolveMineruAssetPathShared } = require('../../backend/mineruAssetPaths.cjs');
-const { boundedInt, cleanString, getTableColumns } = require('./shared.cjs');
+const { boundedInt, cleanString } = require('./shared.cjs');
 const { computeLocatorState } = require('../../../src/shared/locatorState.cjs');
+const { createMineruLongDocHelpers } = require('./mineruLongDocHelpers.cjs');
 const {
   blockCaptionText,
   blockFootnoteText,
@@ -328,124 +329,11 @@ function resolveMineruCacheDir(service) {
   return path.join(service.appPaths.dataDir, '.mineru-cache');
 }
 
-/**
- * 解析 `rag_chunks.section_path`：优先按 JSON 数组字符串解析，非 JSON 数组时回退按 `>` 拆分。
- * @param {unknown} rawValue
- * @returns {{ parts: string[]; fromJsonArray: boolean }}
- */
-function parseRagSectionPath(rawValue) {
-  const trimmed = cleanString(rawValue);
-  if (!trimmed) {
-    return { parts: [], fromJsonArray: false };
-  }
-  if (trimmed.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        const parts = parsed
-          .filter((part) => typeof part === 'string')
-          .map((part) => part.trim())
-          .filter(Boolean);
-        return { parts, fromJsonArray: true };
-      }
-    } catch {
-      // Fall back to legacy `>`-delimited path parsing.
-    }
-  }
-  return {
-    parts: trimmed.split('>').map((part) => part.trim()).filter(Boolean),
-    fromJsonArray: false,
-  };
-}
-
-/**
- * 章节大纲：优先 MinerU 标题块，缺省时回退到 RAG 的 section_path 聚合。
- * @param {any} service
- * @param {{ paperId?: string; maxDepth?: number }} [options]
- */
-function getPaperOutline(service, { paperId = '', maxDepth = 3 } = {}) {
-  const id = canonicalPaperId(paperId);
-  if (!id) throw new Error('paperId is required');
-  const details = service.getPaperDetails({ paperId: id });
-  if (!details) throw new Error(`Paper does not exist: ${id}`);
-  const depth = boundedInt(maxDepth, 3, 1, 6);
-
-  const mineru = collectMineruOutline({
-    cacheRoot: service.resolveMineruCacheDir(),
-    dataDir: service.appPaths.dataDir,
-    paperId: id,
-    paperTitle: details.title,
-    maxDepth: depth,
-  });
-
-  if (mineru.sections.length > 0) {
-    return {
-      paperId: id,
-      paperTitle: details.title,
-      source: 'mineru',
-      sourceFile: mineru.sourceFile,
-      sections: mineru.sections,
-      total: mineru.sections.length,
-    };
-  }
-
-  const ragDb = details.ragEnabled === false ? null : service.getRagDb();
-  if (ragDb) {
-    try {
-      if (getTableColumns(ragDb, 'rag_chunks').has('section_path')) {
-        const docCandidates = paperIdCandidates(id);
-        const docPlaceholders = docCandidates.map(() => '?').join(', ');
-        const rows = ragDb.prepare(`
-          SELECT section_path AS sectionPath,
-            MIN(page_index) AS pageIndex,
-            MIN(chunk_index) AS firstChunk,
-            COUNT(*) AS chunkCount
-          FROM rag_chunks
-          WHERE document_key IN (${docPlaceholders}) AND source_type != 'note'
-            AND section_path IS NOT NULL AND length(trim(section_path)) > 0
-          GROUP BY section_path
-          ORDER BY firstChunk
-          LIMIT 300
-        `).all(...docCandidates);
-        const sections = rows.map((/** @type {any} */ row, /** @type {number} */ index) => {
-          const pathValue = cleanString(row.sectionPath);
-          const { parts, fromJsonArray } = parseRagSectionPath(pathValue);
-          if (parts.length === 0) return null;
-          return {
-            index,
-            level: Math.max(1, parts.length),
-            title: parts[parts.length - 1] || pathValue,
-            sectionPath: fromJsonArray ? parts.join(' > ') : pathValue,
-            pageIndex: row.pageIndex == null ? null : Number(row.pageIndex),
-            pageNumber: row.pageIndex == null ? null : Number(row.pageIndex) + 1,
-            chunkCount: Number(row.chunkCount) || 0,
-          };
-        }).filter((/** @type {any} */ section) => Boolean(section) && section.level <= depth);
-        if (sections.length > 0) {
-          return {
-            paperId: id,
-            paperTitle: details.title,
-            source: 'rag',
-            sections,
-            total: sections.length,
-            note: 'No MinerU heading blocks were found; sections are aggregated from indexed chunk section paths.',
-          };
-        }
-      }
-    } finally {
-      ragDb.close();
-    }
-  }
-
-  return {
-    paperId: id,
-    paperTitle: details.title,
-    source: 'none',
-    sections: [],
-    total: 0,
-    message: 'No parsed headings were found. Parse the PDF in PaperQuay first, or read content page by page with read_paper_content.',
-  };
-}
+const { getPaperOutline, readMineruSectionBlocks } = createMineruLongDocHelpers({
+  collectMineruOutline,
+  loadNormalizedMineruBlocks,
+  loadMineruParseEdits,
+});
 
 /**
  * 按 paperId + blockId 读取 MinerU 图表资产；pageIndex 仅作回退定位。
@@ -767,6 +655,7 @@ module.exports = {
   loadMineruParseEdits,
   locateMineruFigureBlock,
   readMatchingPdfjsRepairPatch,
+  readMineruSectionBlocks,
   readPaperFigure,
   resolveMineruCacheDir,
 };

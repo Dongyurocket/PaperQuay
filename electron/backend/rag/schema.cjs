@@ -20,6 +20,9 @@ const VECTOR_QUANTIZATION_META_PREFIX = 'rag_vec_quantization_';
 const DEFAULT_QUANTIZATION_META_KEY = 'rag_default_quantization';
 const FTS_NORM_VERSION = CJK_FTS_NORM_VERSION;
 const XREF_TABLE_NAME = 'rag_chunk_xrefs';
+const RAG_DOCUMENTS_TABLE_NAME = 'rag_documents';
+const RAG_NODES_TABLE_NAME = 'rag_nodes';
+const RAG_NODES_FTS_TABLE_NAME = 'rag_nodes_fts';
 
 function normalizeVectorQuantization(value, fallback = DEFAULT_VECTOR_QUANTIZATION) {
   if (value === undefined || value === null || value === '') {
@@ -181,6 +184,7 @@ function createSchema(db) {
       end_offset INTEGER,
       text_version TEXT,
       content_hash TEXT,
+      node_id TEXT,
       UNIQUE (document_key, source_type, chunk_id)
     );
 
@@ -257,9 +261,116 @@ function createSchema(db) {
   `);
   ensureChunkMappingColumns(db);
   ensureChunkXrefsSchema(db);
+  ensureLongDocStructureSchema(db);
   ensureStagingColumns(db);
   ensureIndexMetadataColumns(db);
   ensureDocumentVectorModelKey(db);
+}
+
+function hasRagDocumentsTable(db) {
+  try {
+    return Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(RAG_DOCUMENTS_TABLE_NAME),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasRagNodesTable(db) {
+  try {
+    return Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(RAG_NODES_TABLE_NAME),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasRagNodesFtsTable(db) {
+  try {
+    return Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(RAG_NODES_FTS_TABLE_NAME),
+    );
+  } catch {
+    return false;
+  }
+}
+
+function ensureLongDocStructureSchema(db) {
+  const chunkColumns = getTableColumns(db, 'rag_chunks');
+  if (chunkColumns.size > 0) {
+    if (!chunkColumns.has('node_id')) {
+      db.exec('ALTER TABLE rag_chunks ADD COLUMN node_id TEXT');
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_node
+        ON rag_chunks (document_key, source_type, node_id, chunk_index);
+    `);
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${RAG_DOCUMENTS_TABLE_NAME} (
+      document_key TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      page_count INTEGER NOT NULL DEFAULT 0,
+      heading_count INTEGER NOT NULL DEFAULT 0,
+      total_chunk_count INTEGER NOT NULL DEFAULT 0,
+      doc_type TEXT NOT NULL DEFAULT 'paper',
+      is_long_document INTEGER NOT NULL DEFAULT 0,
+      long_doc_override INTEGER,
+      outline_preferred INTEGER NOT NULL DEFAULT 0,
+      structure_source TEXT NOT NULL DEFAULT 'synthetic',
+      structure_confidence REAL NOT NULL DEFAULT 0.5,
+      overview_status TEXT NOT NULL DEFAULT 'none',
+      overview_json TEXT,
+      overview_model_key TEXT,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (document_key, source_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS ${RAG_NODES_TABLE_NAME} (
+      node_id TEXT NOT NULL,
+      document_key TEXT NOT NULL,
+      source_type TEXT NOT NULL,
+      parent_node_id TEXT,
+      depth INTEGER NOT NULL DEFAULT 1,
+      ordinal INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL,
+      section_path_json TEXT NOT NULL DEFAULT '[]',
+      role TEXT NOT NULL DEFAULT 'body',
+      page_start INTEGER,
+      page_end INTEGER,
+      chunk_start INTEGER,
+      chunk_end INTEGER,
+      chunk_count INTEGER NOT NULL DEFAULT 0,
+      token_estimate INTEGER NOT NULL DEFAULT 0,
+      summary_text TEXT,
+      summary_status TEXT NOT NULL DEFAULT 'none',
+      summary_model_key TEXT,
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (document_key, source_type, node_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_rag_nodes_parent
+      ON ${RAG_NODES_TABLE_NAME} (document_key, source_type, parent_node_id, ordinal);
+    CREATE INDEX IF NOT EXISTS idx_rag_nodes_pages
+      ON ${RAG_NODES_TABLE_NAME} (document_key, source_type, page_start, page_end);
+    CREATE INDEX IF NOT EXISTS idx_rag_nodes_depth
+      ON ${RAG_NODES_TABLE_NAME} (document_key, source_type, depth, ordinal);
+  `);
+
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS ${RAG_NODES_FTS_TABLE_NAME}
+        USING fts5(title, section_path, summary_text, tokenize='unicode61 remove_diacritics 2');
+      CREATE TRIGGER IF NOT EXISTS rag_nodes_ad AFTER DELETE ON ${RAG_NODES_TABLE_NAME} BEGIN
+        DELETE FROM ${RAG_NODES_FTS_TABLE_NAME} WHERE rowid = old.rowid;
+      END;
+    `);
+  } catch (error) {
+    console.warn('[paperquay] SQLite FTS5 for rag_nodes_fts is unavailable; outline search will fall back to LIKE.', toError(error));
+  }
 }
 
 function hasChunkXrefsTable(db) {
@@ -388,6 +499,7 @@ function ensureChunkMappingColumns(db) {
     ['end_offset', 'end_offset INTEGER'],
     ['text_version', 'text_version TEXT'],
     ['content_hash', 'content_hash TEXT'],
+    ['node_id', 'node_id TEXT'],
   ];
 
   for (const [name, definition] of columns) {
@@ -403,6 +515,8 @@ function ensureChunkMappingColumns(db) {
       ON rag_chunks (document_key, source_type, page_index, chunk_index);
     CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_section
       ON rag_chunks (document_key, source_type, section_id, chunk_index);
+    CREATE INDEX IF NOT EXISTS idx_rag_chunks_doc_node
+      ON rag_chunks (document_key, source_type, node_id, chunk_index);
     CREATE INDEX IF NOT EXISTS idx_rag_chunks_content_hash
       ON rag_chunks (document_key, source_type, content_hash);
   `);
@@ -1550,6 +1664,9 @@ module.exports = {
   FTS_TRIGRAM_META_KEY,
   FTS_UNICODE61_META_KEY,
   MAX_VECTOR_DIMENSION,
+  RAG_DOCUMENTS_TABLE_NAME,
+  RAG_NODES_FTS_TABLE_NAME,
+  RAG_NODES_TABLE_NAME,
   SUPPORTED_VECTOR_QUANTIZATIONS,
   VECTOR_BACKFILL_CURSOR_KEY,
   VECTOR_BACKFILL_META_KEY,
@@ -1568,6 +1685,7 @@ module.exports = {
   ensureChunkMappingColumns,
   ensureChunkXrefsSchema,
   ensureIndexMetadataColumns,
+  ensureLongDocStructureSchema,
   ensureStagingColumns,
   ensureVectorTable,
   existingFtsSchema,
@@ -1578,6 +1696,9 @@ module.exports = {
   getTableColumns,
   getVectorTableSchemaInfo,
   hasChunkXrefsTable,
+  hasRagDocumentsTable,
+  hasRagNodesFtsTable,
+  hasRagNodesTable,
   hasVectorTable,
   initializeFtsSchema,
   inspectVectorTableSparsity,

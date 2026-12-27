@@ -9,7 +9,6 @@ const {
 const { buildEmbeddingModelKey } = require('../../../src/shared/embeddingConfig.cjs');
 const { aggregateLocatorState, computeLocatorState } = require('../../../src/shared/locatorState.cjs');
 const {
-  boundedInt,
   cleanString,
   collectOrphanDocumentKeys,
   expandExcludedDocumentKeys,
@@ -19,6 +18,16 @@ const {
   normalizeRetrievalMode,
   resolveEmbeddingConfig,
 } = require('./shared.cjs');
+
+const {
+  formatSectionPath,
+  normalizeSearchRangeFilters,
+  parseReadPaperContentOptions,
+  readExcludedSectionFallback,
+  readRagSectionContent,
+  readStandardPaperChunks,
+  tryMineruSectionFallback,
+} = require('./ragLongDocHelpers.cjs');
 
 /** @returns {any} */
 function loadRagSearch() {
@@ -75,7 +84,20 @@ function pickVectorDimension(ragDb, modelKey, excludedPaperIds = null) {
 
 /**
  * @param {any} ragDb
- * @param {{ queryVector: number[]; dimension: number; modelKey: string; paperId?: string; paperIds?: string[]; candidateLimit: number; excludedPaperIds: Set<string> }} options
+ * @param {{
+ *   queryVector: number[];
+ *   dimension: number;
+ *   modelKey: string;
+ *   paperId?: string;
+ *   paperIds?: string[];
+ *   candidateLimit: number;
+ *   excludedPaperIds: Set<string>;
+ *   pageStart?: number | null;
+ *   pageEnd?: number | null;
+ *   sectionIds?: string[] | null;
+ *   sectionPathPrefix?: string | null;
+ *   nodeId?: string | null;
+ * }} options
  */
 function retrieveVectorChunks(ragDb, {
   queryVector,
@@ -85,6 +107,11 @@ function retrieveVectorChunks(ragDb, {
   paperIds,
   candidateLimit,
   excludedPaperIds,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = null,
+  nodeId = null,
 }) {
   const { searchVectorChunks } = loadRagSearch();
   const targetCandidates = Array.isArray(paperIds) && paperIds.length > 0
@@ -100,6 +127,11 @@ function retrieveVectorChunks(ragDb, {
     modelKey,
     excludedDocumentKeys: excludedPaperIds,
     requireReady: true,
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
+    nodeId,
   });
   return { rows, truncated: false };
 }
@@ -119,7 +151,19 @@ async function embedQuery(service, queryText, config) {
 
 /**
  * @param {any} service
- * @param {{ query?: string; paperId?: string; paperIds?: string[]; limit?: number; mode?: string; maxChunksPerPaper?: number }} [options]
+ * @param {{
+ *   query?: string;
+ *   paperId?: string;
+ *   paperIds?: string[];
+ *   limit?: number;
+ *   mode?: string;
+ *   maxChunksPerPaper?: number;
+ *   pageStart?: number | null;
+ *   pageEnd?: number | null;
+ *   sectionIds?: string[] | null;
+ *   sectionPathPrefix?: string;
+ *   nodeId?: string;
+ * }} [options]
  */
 async function searchKnowledgeBase(service, {
   query,
@@ -128,9 +172,21 @@ async function searchKnowledgeBase(service, {
   limit = 8,
   mode = 'auto',
   maxChunksPerPaper,
+  pageStart = null,
+  pageEnd = null,
+  sectionIds = null,
+  sectionPathPrefix = '',
+  nodeId = '',
 } = {}) {
   const cleanQuery = cleanString(query);
   if (!cleanQuery) throw new Error('query is required');
+  const rangeFilters = normalizeSearchRangeFilters({
+    pageStart,
+    pageEnd,
+    sectionIds,
+    sectionPathPrefix,
+    nodeId,
+  });
 
   const {
     rrfFuse,
@@ -183,7 +239,10 @@ async function searchKnowledgeBase(service, {
   try {
     const safeLimit = Math.max(1, Math.min(30, Number(limit) || 8));
     const candidateLimit = Math.min(100, Math.max(safeLimit * 3, 24));
-    const hasIndexStatus = getTableColumns(ragDb, 'rag_indexes').has('status');
+    const indexCols = getTableColumns(ragDb, 'rag_indexes');
+    const chunkCols = getTableColumns(ragDb, 'rag_chunks');
+    const hasIndexStatus = indexCols.has('status');
+    const hasLexicalReadyAt = indexCols.has('lexical_ready_at');
     const readyMode = hasIndexStatus ? 'exists' : 'none';
     const rawTargetPaperId = cleanString(paperId);
     const hasPaperIds = paperIds !== null && paperIds !== undefined;
@@ -213,6 +272,7 @@ async function searchKnowledgeBase(service, {
         retrievalMode: 'keyword',
         results: [],
         total: 0,
+        locatorState: 'source-limited',
       };
     }
     if (activeDocumentKeys !== null) {
@@ -222,6 +282,7 @@ async function searchKnowledgeBase(service, {
           retrievalMode: 'keyword',
           results: [],
           total: 0,
+          locatorState: 'source-limited',
         };
       }
       if (targetPaperIds.length > 0) {
@@ -232,6 +293,7 @@ async function searchKnowledgeBase(service, {
             retrievalMode: 'keyword',
             results: [],
             total: 0,
+            locatorState: 'source-limited',
           };
         }
       }
@@ -259,6 +321,16 @@ async function searchKnowledgeBase(service, {
     );
 
     let excludedPaperIds = refreshEffectiveExclusions(false);
+    // ADR-0003 Checkpoint 1: immediately short-circuit if the sole targeted paper is RAG-excluded.
+    if (targetPaperId && targetPaperCandidates.some((key) => excludedPaperIds.has(key))) {
+      return {
+        query: cleanQuery,
+        retrievalMode: 'keyword',
+        results: [],
+        total: 0,
+        locatorState: 'source-limited',
+      };
+    }
     const matchQuery = buildFtsMatchQuery(cleanQuery);
     const channelLimit = candidateLimit;
     /** @type {string | undefined} */
@@ -269,14 +341,16 @@ async function searchKnowledgeBase(service, {
 
     /** @type {Array<Record<string, any>>} */
     let ftsOnlyRows = [];
-    if (matchQuery) {
+    if (matchQuery || cleanQuery) {
       const fts = searchFtsChunks(ragDb, {
         matchQuery,
+        queryText: cleanQuery,
         documentKey: null,
         documentKeys: targetPaperCandidates.length > 0 ? targetPaperCandidates : null,
         limit: channelLimit,
         excludedDocumentKeys: excludedPaperIds,
         readyMode,
+        ...rangeFilters,
       });
       if (fts.status === 'searched') ftsOnlyRows = fts.rows;
     }
@@ -291,6 +365,7 @@ async function searchKnowledgeBase(service, {
         limit: channelLimit,
         excludedDocumentKeys: excludedPaperIds,
         readyMode,
+        ...rangeFilters,
       });
     }
     const ftsOnlyKeys = new Set(ftsOnlyRows.map(ragResultKey));
@@ -330,10 +405,11 @@ async function searchKnowledgeBase(service, {
                 queryVector,
                 dimension: pick.dimension,
                 modelKey: embeddingModelKey,
-                 paperId: targetPaperId,
-                 paperIds: scopedPaperIds,
+                paperId: targetPaperId,
+                paperIds: scopedPaperIds,
                 candidateLimit,
                 excludedPaperIds,
+                ...rangeFilters,
               });
               vectorRows = (vectorResult?.rows ?? [])
                 .map((/** @type {any} */ row) => ({ ...row, documentKey: row.documentKey || row.paperId }))
@@ -362,18 +438,27 @@ async function searchKnowledgeBase(service, {
         chunkConditions.push('(document_key = ? AND source_type = ? AND chunk_id = ?)');
         chunkParams.push(row.documentKey, row.sourceType, row.chunkId);
       }
+      const selectSectionId = chunkCols.has('section_id') ? ', section_id AS sectionId' : '';
+      const selectSectionPath = chunkCols.has('section_path') ? ', section_path AS sectionPath' : '';
+      const selectNodeId = chunkCols.has('node_id') ? ', node_id AS nodeId' : '';
       const currentRows = ragDb.prepare(`
         -- mcp:validate-chunks
         SELECT document_key AS documentKey, source_type AS sourceType, chunk_id AS chunkId,
-               text, page_index AS pageIndex, block_id AS blockId
+               text, page_index AS pageIndex, block_id AS blockId${selectSectionId}${selectSectionPath}${selectNodeId}
         FROM rag_chunks
         WHERE ${chunkConditions.join(' OR ')}
       `).all(...chunkParams);
       const currentByKey = new Map(currentRows.map((/** @type {any} */ row) => [ragResultKey(row), row]));
       ftsRows = ftsRows.filter((row) => {
         const current = currentByKey.get(ragResultKey(row));
-        return current && current.text === row.text
-          && current.pageIndex === row.pageIndex && current.blockId === row.blockId;
+        if (!current || current.text !== row.text
+          || current.pageIndex !== row.pageIndex || current.blockId !== row.blockId) {
+          return false;
+        }
+        if (current.sectionId !== undefined && row.sectionId === undefined) row.sectionId = current.sectionId;
+        if (current.sectionPath !== undefined && row.sectionPath === undefined) row.sectionPath = current.sectionPath;
+        if (current.nodeId !== undefined && row.nodeId === undefined) row.nodeId = current.nodeId;
+        return true;
       });
     }
 
@@ -386,17 +471,28 @@ async function searchKnowledgeBase(service, {
         readyConditions.push('(document_key = ? AND source_type = ?)');
         readyParams.push(row.documentKey, row.sourceType);
       }
+      const lexicalSelect = hasLexicalReadyAt ? ', lexical_ready_at AS lexicalReadyAt' : '';
+      const lexicalWhere = hasLexicalReadyAt
+        ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
+        : "status = 'ready'";
       const readyRows = ragDb.prepare(`
         -- mcp:ready-check
-        SELECT DISTINCT document_key AS documentKey, source_type AS sourceType
+        SELECT DISTINCT document_key AS documentKey, source_type AS sourceType, status${lexicalSelect}
         FROM rag_indexes
-        WHERE status = 'ready' AND (${readyConditions.join(' OR ')})
+        WHERE ${lexicalWhere} AND (${readyConditions.join(' OR ')})
       `).all(...readyParams);
-      const readyKeys = new Set(readyRows.map((/** @type {any} */ row) => JSON.stringify([row.documentKey, row.sourceType])));
+      const lexicalReadyKeys = new Set(readyRows.map((/** @type {any} */ row) => JSON.stringify([row.documentKey, row.sourceType])));
+      const vectorReadyKeys = new Set(
+        readyRows
+          .filter((/** @type {any} */ row) => row.status === 'ready')
+          .map((/** @type {any} */ row) => JSON.stringify([row.documentKey, row.sourceType])),
+      );
       /** @param {any} row */
-      const isReady = (row) => readyKeys.has(JSON.stringify([row.documentKey, row.sourceType]));
-      ftsRows = ftsRows.filter(isReady);
-      vectorRows = vectorRows.filter(isReady);
+      const isLexicalReady = (row) => lexicalReadyKeys.has(JSON.stringify([row.documentKey, row.sourceType]));
+      /** @param {any} row */
+      const isVectorReady = (row) => vectorReadyKeys.has(JSON.stringify([row.documentKey, row.sourceType]));
+      ftsRows = ftsRows.filter(isLexicalReady);
+      vectorRows = vectorRows.filter(isVectorReady);
     }
 
     /**
@@ -445,6 +541,7 @@ async function searchKnowledgeBase(service, {
         limit: safeLimit,
         excludedDocumentKeys: excludedPaperIds,
         readyMode,
+        ...rangeFilters,
       });
       results = likeRows
         .filter((/** @type {any} */ row) => isAllowedActiveDocument(row.documentKey))
@@ -455,25 +552,30 @@ async function searchKnowledgeBase(service, {
     const mappedResults = results.map((row) => {
       const paperIdValue = canonicalPaperId(row.documentKey) || row.documentKey;
       const pageIndexValue = row.pageIndex ?? null;
+      const sectionPathValue = formatSectionPath(row.sectionPath);
       return {
-      documentKey: row.documentKey,
-      paperId: paperIdValue,
-      paperTitle: paperTitles.get(row.documentKey) || paperTitles.get(canonicalPaperId(row.documentKey)) || row.documentKey,
-      chunkId: row.chunkId,
-      text: row.text,
-      snippet: snippets.get(ragResultKey(row)) ?? row.text,
-      score: row.score,
-      pageIndex: pageIndexValue,
-      pageNumber: pageIndexValue !== null ? Number(pageIndexValue) + 1 : null,
-      sourceType: row.sourceType,
-      blockId: row.blockId || null,
-      channels: row.channels,
-      locatorState: computeLocatorState({
+        documentKey: row.documentKey,
         paperId: paperIdValue,
-        pageIndex: pageIndexValue,
-        blockId: row.blockId,
+        paperTitle: paperTitles.get(row.documentKey) || paperTitles.get(canonicalPaperId(row.documentKey)) || row.documentKey,
         chunkId: row.chunkId,
-      }),
+        text: row.text,
+        snippet: snippets.get(ragResultKey(row)) ?? row.text,
+        score: row.score,
+        pageIndex: pageIndexValue,
+        pageNumber: pageIndexValue !== null ? Number(pageIndexValue) + 1 : null,
+        sourceType: row.sourceType,
+        blockId: row.blockId || null,
+        sectionId: row.sectionId || null,
+        sectionPath: sectionPathValue,
+        nodeId: row.nodeId || null,
+        channels: row.channels,
+        locatorState: computeLocatorState({
+          paperId: paperIdValue,
+          pageIndex: pageIndexValue,
+          blockId: row.blockId,
+          chunkId: row.chunkId,
+          sectionTitle: sectionPathValue,
+        }),
       };
     });
 
@@ -484,6 +586,7 @@ async function searchKnowledgeBase(service, {
       ...(warning ? { warning } : {}),
       results: mappedResults,
       total: mappedResults.length,
+      locatorState: aggregateLocatorState(mappedResults),
       ...(targetPaperIds.length > 0 ? { scopePaperIds: targetPaperIds } : {}),
     };
   } finally {
@@ -495,88 +598,104 @@ async function searchKnowledgeBase(service, {
  * @param {any} service
  * @param {Record<string, any>} [options]
  */
-function readPaperContent(service, {
-  paperId,
-  pageIndex = null,
-  pageNumber = null,
-  pageStart = null,
-  pageEnd = null,
-  offset = 0,
-  limit = 20,
-  sourceType = 'auto',
-  blockId = '',
-  chunkId = '',
-  around = 2,
-  maxChars = 24000,
-} = {}) {
-  const id = canonicalPaperId(paperId);
-  if (!id) throw new Error('paperId is required');
-  const docCandidates = paperIdCandidates(id);
-  const docPlaceholders = docCandidates.map(() => '?').join(', ');
+function readPaperContent(service, options = {}) {
+  const parsed = parseReadPaperContentOptions(options);
+  const {
+    id,
+    docCandidates,
+    docPlaceholders,
+    sourceType,
+    offset,
+    around,
+    maxChars,
+    hasPageIndex,
+    hasPageNumber,
+    hasRange,
+    cleanBlockId,
+    cleanChunkId,
+    cleanSectionId,
+    cleanNodeId,
+    hasBlockAnchor,
+    hasChunkAnchor,
+    hasSectionMode,
+    rangeStart,
+    rangeEnd,
+    wantedPage,
+    safeLimit,
+    emptyPaging,
+  } = parsed;
 
-  if (!['auto', 'mineru-markdown', 'pdf-text', 'all'].includes(sourceType)) throw new Error(`Invalid sourceType: ${sourceType}`);
-
-  const hasPageIndex = pageIndex !== null && pageIndex !== undefined;
-  const hasPageNumber = pageNumber !== null && pageNumber !== undefined;
-  const hasRange = pageStart != null || pageEnd != null;
-  const cleanBlockId = cleanString(blockId);
-  const cleanChunkId = cleanString(chunkId);
-  const hasBlockAnchor = Boolean(cleanBlockId);
-  const hasChunkAnchor = Boolean(cleanChunkId);
-  if (hasBlockAnchor && hasChunkAnchor) throw new Error('blockId and chunkId are mutually exclusive');
-  if ((hasBlockAnchor || hasChunkAnchor) && (hasPageIndex || hasPageNumber || hasRange)) {
-    throw new Error('blockId/chunkId are mutually exclusive with pageIndex/pageNumber/pageStart/pageEnd');
-  }
-  if (!Number.isSafeInteger(around) || around < 0 || around > 10) {
-    throw new Error('around must be an integer from 0 to 10');
-  }
-  if (!Number.isSafeInteger(maxChars) || maxChars < 500 || maxChars > 80000) {
-    throw new Error('maxChars must be an integer from 500 to 80000');
-  }
-  if (hasPageIndex && hasPageNumber) throw new Error('pageIndex and pageNumber are mutually exclusive');
-  if (hasRange && (hasPageIndex || hasPageNumber)) throw new Error('pageStart/pageEnd are mutually exclusive with pageIndex/pageNumber');
-  for (const [name, value] of Object.entries({ pageIndex, pageNumber, pageStart, pageEnd, offset })) {
-    if (value != null && (!Number.isSafeInteger(value) || value < (name === 'pageIndex' || name === 'offset' ? 0 : 1))) {
-      throw new Error(`${name} must be an integer >= ${name === 'pageIndex' || name === 'offset' ? 0 : 1}`);
-    }
-  }
-  const rangeStart = pageStart ?? pageEnd;
-  const rangeEnd = pageEnd ?? pageStart;
-  if (hasRange && rangeStart > rangeEnd) throw new Error('pageStart must be <= pageEnd');
-  if (hasRange && rangeEnd - rangeStart + 1 > 20) throw new Error('Page range must span at most 20 pages');
-  const wantedPage = hasPageNumber ? pageNumber - 1 : pageIndex;
-  const emptyPaging = { matchedTotal: 0, offset, hasMore: false, nextOffset: null };
-
-  const excludedIds = service.getExcludedPaperIds();
-  if (docCandidates.some((key) => excludedIds.has(key))) {
-    return { paperId: id, chunks: [], total: 0, ...emptyPaging };
-  }
   const activeKeys = loadActivePaperKeys(service);
   if (activeKeys !== null && !docCandidates.some((key) => activeKeys.allowedDocKeys.has(key))) {
+    return { paperId: id, chunks: [], total: 0, ...emptyPaging, locatorState: 'source-limited' };
+  }
+
+  // ADR-0003 Checkpoint 1: inspect rag_enabled=0 exclusion list before touching RAG DB.
+  const excludedIds = service.getExcludedPaperIds();
+  const isRagExcluded = docCandidates.some((key) => excludedIds.has(key));
+  if (isRagExcluded) {
+    if (hasSectionMode) {
+      return readExcludedSectionFallback(service, {
+        paperId: id,
+        nodeId: cleanNodeId,
+        sectionId: cleanSectionId,
+        offset,
+        limit: safeLimit,
+        maxChars,
+        emptyPaging,
+      });
+    }
     return { paperId: id, chunks: [], total: 0, ...emptyPaging };
   }
 
   const ragDb = service.getRagDb();
   if (!ragDb) {
+    if (hasSectionMode) {
+      const mineruFallback = tryMineruSectionFallback(service, {
+        paperId: id,
+        nodeId: cleanNodeId,
+        sectionId: cleanSectionId,
+        offset,
+        limit: safeLimit,
+        maxChars,
+      });
+      if (mineruFallback) return mineruFallback;
+    }
     return {
+      paperId: id,
+      ...(hasSectionMode ? {
+        nodeId: cleanNodeId || null,
+        sectionId: cleanSectionId || null,
+        sectionTitle: null,
+        pageStart: null,
+        pageEnd: null,
+        pageRange: null,
+      } : {}),
       chunks: [],
       total: 0,
       ...emptyPaging,
+      locatorState: 'source-limited',
       message: `RAG database not found at: ${service.appPaths.ragDatabasePath}`,
     };
   }
 
   try {
-    const safeLimit = boundedInt(limit, 20, 1, 100);
     const indexColumns = getTableColumns(ragDb, 'rag_indexes');
+    const chunkColumns = getTableColumns(ragDb, 'rag_chunks');
     const ready = indexColumns.has('status');
-    const readyClause = ready ? "AND EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND i.status = 'ready')" : '';
+    const hasLexicalReadyAt = indexColumns.has('lexical_ready_at');
+    const indexReadyExpr = hasLexicalReadyAt
+      ? "(status = 'ready' OR lexical_ready_at IS NOT NULL)"
+      : "status = 'ready'";
+    const readyClause = ready
+      ? `AND EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND ${hasLexicalReadyAt ? "(i.status = 'ready' OR i.lexical_ready_at IS NOT NULL)" : "i.status = 'ready'"})`
+      : '';
     const hasIndexedAt = indexColumns.has('indexed_at');
     const sourceRows = ready
       ? ragDb.prepare(`
           SELECT document_key AS documentKey, source_type AS sourceType
           FROM rag_indexes
-          WHERE document_key IN (${docPlaceholders}) AND source_type != 'note' AND status = 'ready'
+          WHERE document_key IN (${docPlaceholders}) AND source_type != 'note' AND ${indexReadyExpr}
           ORDER BY source_type ASC, CASE WHEN document_key = ? THEN 0 ELSE 1 END${hasIndexedAt ? ', indexed_at DESC' : ''}
         `).all(...docCandidates, id)
       : ragDb.prepare(`
@@ -594,167 +713,53 @@ function readPaperContent(service, {
       }
     }
     const availableSources = [...keyBySource.keys()].sort();
-    const anchorMode = hasBlockAnchor || hasChunkAnchor;
-    let anchor = null;
-    if (anchorMode) {
-      const anchorWhere = hasBlockAnchor ? 'c.block_id = ?' : 'c.chunk_id = ?';
-      const anchorValue = hasBlockAnchor ? cleanBlockId : cleanChunkId;
-      const anchorParams = [...docCandidates, anchorValue];
-      const anchorSourceCondition = sourceType !== 'auto' && sourceType !== 'all'
-        ? 'AND c.source_type = ?'
-        : '';
-      if (anchorSourceCondition) anchorParams.push(sourceType);
-      const anchorRows = ragDb.prepare(`
-        SELECT c.document_key AS documentKey, c.source_type AS sourceType,
-               c.chunk_id AS chunkId, c.chunk_index AS chunkIndex,
-               c.page_index AS pageIndex, c.block_id AS blockId, c.text
-        FROM rag_chunks c
-        WHERE c.document_key IN (${docPlaceholders})
-          AND c.source_type != 'note'
-          AND ${anchorWhere}
-          ${anchorSourceCondition}
-          ${ready ? "AND EXISTS (SELECT 1 FROM rag_indexes i WHERE i.document_key = c.document_key AND i.source_type = c.source_type AND i.status = 'ready')" : ''}
-        ORDER BY CASE c.source_type
-          WHEN 'mineru-markdown' THEN 0
-          WHEN 'pdf-text' THEN 1
-          ELSE 2
-        END, c.chunk_index
-        LIMIT 1
-      `).all(...anchorParams);
-      anchor = anchorRows[0] || null;
-      if (!anchor) {
-        return {
-          paperId: id,
-          chunks: [],
-          total: 0,
-          ...emptyPaging,
-          ...(hasBlockAnchor ? { anchorBlockId: cleanBlockId } : { anchorChunkId: cleanChunkId }),
-          around,
-          maxChars,
-          truncated: false,
-          returnedChars: 0,
-          locatorState: computeLocatorState({ paperId: id, blockId: cleanBlockId, chunkId: cleanChunkId }),
-          message: `No matching ${hasBlockAnchor ? 'blockId' : 'chunkId'} was found in the indexed paper.`,
-        };
-      }
-    }
-    const hasPage = hasPageIndex || hasPageNumber;
-    const conditions = ["c.source_type != 'note'"];
-    /** @type {any[]} */
-    const params = [];
-    if (anchorMode) {
-      conditions.push('c.document_key = ?', 'c.source_type = ?', 'c.chunk_index BETWEEN ? AND ?');
-      params.push(anchor.documentKey, anchor.sourceType, Math.max(0, Number(anchor.chunkIndex) - around), Number(anchor.chunkIndex) + around);
-    } else {
-      if (hasPage) { conditions.push('c.page_index = ?'); params.push(wantedPage); }
-      if (hasRange) { conditions.push('c.page_index BETWEEN ? AND ?'); params.push(rangeStart - 1, rangeEnd - 1); }
+
+    // Section / Node reading mode (`nodeId` or `sectionId`).
+    if (hasSectionMode) {
+      return readRagSectionContent({
+        service,
+        ragDb,
+        paperId: id,
+        docCandidates,
+        sourceType,
+        keyBySource,
+        availableSources,
+        chunkColumns,
+        readyClause,
+        cleanNodeId,
+        cleanSectionId,
+        offset,
+        safeLimit,
+        maxChars,
+        emptyPaging,
+      });
     }
 
-    const dual = !anchorMode && sourceType === 'auto' && keyBySource.has('mineru-markdown') && keyBySource.has('pdf-text');
-    if (!anchorMode) {
-      if (sourceType !== 'all' && sourceType !== 'auto') {
-        const chosenKey = keyBySource.get(sourceType);
-        if (chosenKey) {
-          conditions.push('c.document_key = ?', 'c.source_type = ?');
-          params.push(chosenKey, sourceType);
-        } else {
-          conditions.push('0');
-        }
-      } else if (dual) {
-        const mineruKey = keyBySource.get('mineru-markdown');
-        const pdfKey = keyBySource.get('pdf-text');
-        conditions.push("((c.document_key = ? AND c.source_type = 'mineru-markdown') OR (c.document_key = ? AND c.source_type = 'pdf-text' AND NOT EXISTS (SELECT 1 FROM rag_chunks m WHERE m.document_key = ? AND m.source_type = 'mineru-markdown' AND m.page_index IS c.page_index)))");
-        params.push(mineruKey, pdfKey, mineruKey);
-      } else if (sourceType === 'auto') {
-        const primarySource = availableSources[0];
-        if (primarySource) {
-          conditions.push('c.document_key = ?', 'c.source_type = ?');
-          params.push(keyBySource.get(primarySource), primarySource);
-        } else {
-          conditions.push('0');
-        }
-      } else if (keyBySource.size > 0) {
-        const pairs = [...keyBySource.entries()];
-        conditions.push(`(${pairs.map(() => '(c.document_key = ? AND c.source_type = ?)').join(' OR ')})`);
-        for (const [src, docKey] of pairs) {
-          params.push(docKey, src);
-        }
-      } else {
-        conditions.push('0');
-      }
-    }
-    const order = anchorMode
-      ? 'c.chunk_index ASC'
-      : sourceType === 'all' ? 'c.source_type ASC, c.chunk_index ASC' : 'COALESCE(c.page_index, 999999), c.chunk_index';
-    const matchedTotal = Number(ragDb.prepare(`SELECT COUNT(*) AS n FROM rag_chunks c WHERE ${conditions.join(' AND ')} ${readyClause}`).get(...params)?.n) || 0;
-    const rows = ragDb.prepare(`SELECT c.chunk_id AS chunkId, c.source_type AS sourceType, c.chunk_index AS chunkIndex, c.page_index AS pageIndex, c.block_id AS blockId, c.text FROM rag_chunks c WHERE ${conditions.join(' AND ')} ${readyClause} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...params, safeLimit, offset);
-    let chunks = rows.map((/** @type {any} */ row) => ({
-      ...row,
-      pageIndex: row.pageIndex !== null ? Number(row.pageIndex) : null,
-      pageNumber: row.pageIndex !== null ? Number(row.pageIndex) + 1 : null,
-      ...(anchorMode ? { isAnchor: (
-        hasBlockAnchor ? row.blockId === cleanBlockId : row.chunkId === cleanChunkId
-      ) } : {}),
-    }));
-    let returnedChars = 0;
-    let budgetTruncated = false;
-    chunks = chunks.reduce((selected, chunk) => {
-      const text = String(chunk.text ?? '');
-      const remaining = maxChars - returnedChars;
-      if (remaining <= 0) {
-        budgetTruncated = true;
-        return selected;
-      }
-      if (text.length <= remaining) {
-        returnedChars += text.length;
-        selected.push(chunk);
-        return selected;
-      }
-      selected.push({ ...chunk, text: text.slice(0, remaining) });
-      returnedChars += remaining;
-      budgetTruncated = true;
-      return selected;
-    }, []);
-    chunks = chunks.map((chunk) => ({
-      ...chunk,
-      locatorState: computeLocatorState({
-        paperId: id,
-        pageIndex: chunk.pageIndex,
-        blockId: chunk.blockId,
-        chunkId: chunk.chunkId,
-        fallbackOnly: chunk.pageIndex == null,
-      }),
-    }));
-    const fallbackPages = dual
-      ? [...new Set(chunks.filter((/** @type {any} */ row) => row.sourceType === 'pdf-text' && row.pageIndex !== null).map((/** @type {any} */ row) => row.pageIndex + 1))].sort((x, y) => x - y)
-      : [];
-    const returnedSources = [...new Set(chunks.map((/** @type {any} */ row) => row.sourceType))];
-    const effectiveSource = sourceType === 'all' ? 'all' : sourceType !== 'auto' ? sourceType : returnedSources.length > 1 ? 'mixed' : returnedSources[0] || availableSources[0] || null;
-    const hasMore = offset + chunks.length < matchedTotal;
-    const headingOnly = hasPage && chunks.length > 0 && chunks.every((/** @type {any} */ chunk) =>
-      /^(?:#{1,6}[^\S\r\n]+[^\r\n]+(?:\r?\n|$))+$/u.test(String(chunk.text).trim()));
-    return {
-      paperId: id,
-      chunks,
-      matchedTotal,
-      offset,
-      hasMore,
-      nextOffset: hasMore ? offset + chunks.length : null,
-      ...(headingOnly ? { pageNotice: 'This page only contains heading chunk(s). Body text may continue from the previous page or begin on the next page.' } : {}),
-      total: chunks.length,
+    return readStandardPaperChunks({
+      ragDb,
+      id,
+      docCandidates,
+      docPlaceholders,
+      sourceType,
+      keyBySource,
       availableSources,
-      effectiveSource,
-      fallbackUsed: dual && chunks.some((/** @type {any} */ row) => row.sourceType === 'pdf-text'),
-      fallbackPages,
-      ...(anchorMode ? {
-        ...(hasBlockAnchor ? { anchorBlockId: cleanBlockId } : { anchorChunkId: cleanChunkId }),
-        around,
-      } : {}),
-      truncated: budgetTruncated || hasMore,
-      returnedChars,
+      readyClause,
+      hasPageIndex,
+      hasPageNumber,
+      hasRange,
+      rangeStart,
+      rangeEnd,
+      wantedPage,
+      hasBlockAnchor,
+      hasChunkAnchor,
+      cleanBlockId,
+      cleanChunkId,
+      around,
+      offset,
+      safeLimit,
       maxChars,
-      locatorState: aggregateLocatorState(chunks),
-    };
+      emptyPaging,
+    });
   } finally {
     ragDb.close();
   }

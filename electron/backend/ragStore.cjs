@@ -101,6 +101,14 @@ function createRagStore(appPaths, options = {}) {
     getDocumentIndexStatus(request) {
       return indexing.getDocumentIndexStatus(db, request);
     },
+    upsertDocumentStructure(request) { return indexing.upsertDocumentStructure(db, request); },
+    setDocumentLongDocOverride(request) { return indexing.setDocumentLongDocOverride(db, request); },
+    saveNodeSummary(request) { return indexing.saveNodeSummary(db, request); },
+    saveDocumentOverview(request) { return indexing.saveDocumentOverview(db, request); },
+    getDocumentStructureMeta(request) { return retrieval.getDocumentStructureMeta(db, request); },
+    getDocumentOutlineTree(request) { return retrieval.getDocumentOutlineTree(db, request); },
+    readDocumentSection(request) { return retrieval.readDocumentSection(db, request); },
+    searchNodeSummaries(request) { return retrieval.searchNodeSummaries(db, request); },
     stepVectorBackfill(limit = 8) {
       return indexing.stepDocumentVectorBackfill(db, limit);
     },

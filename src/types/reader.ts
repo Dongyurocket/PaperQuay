@@ -300,8 +300,233 @@ export type RagChunkContextBoundary = "section" | "document";
 export interface RagRetrievalRangeFilter {
   pageStart?: number | null;
   pageEnd?: number | null;
+  nodeId?: string | null;
+  nodeIds?: string[] | null;
   sectionIds?: string[] | null;
   sectionPathPrefix?: string | null;
+}
+
+export type RagLongDocType = "paper" | "thesis" | "textbook" | "report" | "manual";
+
+export type RagOutlineNodeRole = "front_matter" | "body" | "appendix" | "references" | "index";
+
+export type RagOutlineStructureSource =
+  | "pdf_outline"
+  | "mineru_headings"
+  | "synthetic"
+  | "none"
+  | "excluded"
+  | "unavailable";
+
+export interface RagOutlineTreeNode {
+  nodeId: string;
+  parentNodeId: string | null;
+  depth: number;
+  ordinal: number;
+  title: string;
+  sectionPath: string[];
+  role: RagOutlineNodeRole | string;
+  pageStart: number | null;
+  pageEnd: number | null;
+  /** 1-based starting page number when provided by backend outline tree queries. */
+  pageNumber?: number | null;
+  chunkStart?: number | null;
+  chunkEnd?: number | null;
+  chunkCount: number;
+  tokenEstimate: number;
+  hasSummary?: boolean;
+  summaryStatus?: string;
+  summaryPreview?: string | null;
+  summaryText?: string | null;
+  summaryModelKey?: string | null;
+}
+
+export interface RagDocumentStructureMeta {
+  documentKey: string;
+  sourceType: RagDocumentSourceType | string;
+  pageCount: number;
+  headingCount: number;
+  totalChunkCount: number;
+  docType: RagLongDocType;
+  isLongDocument: boolean;
+  longDocOverride: boolean | null;
+  outlinePreferred: boolean;
+  structureSource: RagOutlineStructureSource;
+  structureConfidence: number;
+  overviewStatus: string;
+  overviewJson?: string | null;
+  overviewModelKey?: string | null;
+  updatedAt?: number;
+}
+
+export interface RagDocumentOutlineTreeResponse {
+  document: RagDocumentStructureMeta | null;
+  nodes: RagOutlineTreeNode[];
+  totalCount: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  structureSource: RagOutlineStructureSource;
+  structureConfidence: number;
+  isLongDocument: boolean;
+  outlinePreferred: boolean;
+  pageCount: number;
+  docType: RagLongDocType;
+  excluded?: boolean;
+}
+
+export interface RagSetLongDocOverrideResult {
+  ok?: boolean;
+  supported?: boolean;
+  documentKey: string;
+  sourceType?: string;
+  override?: boolean | null;
+  longDocOverride?: boolean | null;
+  isLongDocument?: boolean;
+  outlinePreferred?: boolean;
+  docType?: RagLongDocType;
+}
+
+export interface RagOverviewEstimate {
+  ok: boolean;
+  excluded?: boolean;
+  code?: string;
+  documentKey: string;
+  sourceType: string;
+  docType: RagLongDocType;
+  pageCount: number;
+  totalNodes: number;
+  chapterCount: number;
+  leafCount: number;
+  completedNodeCount: number;
+  pendingNodeCount: number;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  estimatedTotalTokens: number;
+  estimatedCalls: number;
+  modelKey: string;
+  alreadyReady: boolean;
+  excludedNoiseNodeCount?: number;
+}
+
+export interface RagOverviewTokensUsed {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
+export interface RagOverviewProgressEvent {
+  requestId: string;
+  documentKey?: string;
+  phase: "leaf" | "chapter" | "document";
+  completed: number;
+  total: number;
+  currentNodeId: string | null;
+  currentNodeTitle: string;
+  tokensUsed: RagOverviewTokensUsed;
+}
+
+export interface RagOverviewChapterCard {
+  nodeId: string;
+  title: string;
+  depth?: number;
+  ordinal?: number;
+  sectionPath?: string[];
+  pageStart: number | null;
+  pageEnd: number | null;
+  pageNumber?: number | null;
+  pageRange?: string;
+  summary: string;
+  summaryText?: string;
+  summaryStatus?: string;
+  summaryModelKey?: string | null;
+  keyPoints?: string[];
+  keyEquationsOrTables?: string[];
+}
+
+export interface RagDocumentOverviewContent {
+  version?: number;
+  docType?: RagLongDocType;
+  documentKey?: string;
+  sourceType?: string;
+  paperTitle?: string;
+  title?: string;
+  pageCount?: number;
+  modelKey?: string;
+  generatedAt?: number;
+  executiveSummary?: string;
+  coreThemes?: string[];
+  readingGuide?: string;
+  keyTakeaways?: string[];
+  limitationsOrCaveats?: string;
+  chapters?: RagOverviewChapterCard[];
+}
+
+export interface RagDocumentOverviewPayload {
+  ok: boolean;
+  excluded?: boolean;
+  paused?: boolean;
+  requestId?: string;
+  documentKey: string;
+  sourceType: string;
+  docType: RagLongDocType;
+  pageCount: number;
+  status: string;
+  overviewStatus: string;
+  overviewModelKey?: string;
+  overview: RagDocumentOverviewContent | null;
+  chapters: RagOverviewChapterCard[];
+  nodes: RagOutlineTreeNode[];
+  totalNodes: number;
+  completedNodeCount: number;
+  skippedNodeCount?: number;
+  llmCallsUsed?: number;
+  tokensUsed?: RagOverviewTokensUsed;
+  structureSource?: RagOutlineStructureSource;
+  structureConfidence?: number;
+  isLongDocument?: boolean;
+  outlinePreferred?: boolean;
+}
+
+export interface RagOverviewExportNoteResult {
+  ok: boolean;
+  noteId: string;
+  title: string;
+  anchorCount: number;
+  chapterCount: number;
+  note?: unknown;
+}
+
+export interface SelectedQaChapterScope {
+  nodeId: string;
+  title: string;
+  pageStart: number | null;
+  pageEnd: number | null;
+  pageNumber?: number | null;
+  sectionPath?: string[];
+  tokenEstimate?: number;
+  chunkCount?: number;
+}
+
+export interface LockedSectionContextPrefix {
+  nodeId: string;
+  title: string;
+  sectionPath: string[];
+  pageStart: number | null;
+  pageEnd: number | null;
+  prefixText: string;
+  estimatedTokens: number;
+  cachingActive: boolean;
+  excludedChunkIds: Set<string>;
+  excludedPageRange: { pageStart: number; pageEnd: number } | null;
+}
+
+export interface QaSynthesisChapterProgress {
+  chapterIndex: number;
+  totalChapters: number;
+  nodeId: string;
+  chapterTitle: string;
+  status: "running" | "done" | "failed";
+  claimCount: number;
 }
 
 export interface RagRerankLlmFallbackConfig {
@@ -475,6 +700,11 @@ export interface RagRetrievalDiagnostics {
   xrefAddedCount?: number;
   autoMergedCount?: number;
   rangeFiltered?: boolean;
+  groupingMode?: 'paper' | 'node' | 'none';
+  chapterCount?: number;
+  chapterProgress?: QaSynthesisChapterProgress[];
+  rewrittenQuery?: string;
+  outlineNudgeInjected?: boolean;
 }
 
 /** 「查看上下文」前后邻接切片查询（基于同文档+同来源 chunkIndex 排序）。 */
@@ -675,6 +905,11 @@ export interface DocumentChatQaContext {
   rangeFiltered?: boolean;
   /** 强信号短路跳过 LLM Query 改写的原因。 */
   queryRewriteSkippedReason?: string;
+  /** 单章节 <=20K token 锁定时注入的前缀缓存提示。 */
+  lockedSectionTitle?: string;
+  lockedSectionPrefixCached?: boolean;
+  /** 本轮注入的章节范围标签。 */
+  chapterScopeLabels?: string[];
 }
 
 export type DocumentChatEvidenceKind = "text" | "image" | "table" | "equation";
@@ -845,6 +1080,11 @@ export interface QaRetrievalTrace {
   xrefAddedCount?: number;
   autoMergedCount?: number;
   rangeFiltered?: boolean;
+  groupingMode?: 'paper' | 'node' | 'none';
+  chapterCount?: number;
+  chapterProgress?: QaSynthesisChapterProgress[];
+  rewrittenQuery?: string;
+  outlineNudgeInjected?: boolean;
 }
 
 export interface DocumentChatSession {
@@ -987,11 +1227,17 @@ export interface OpenAICompatibleQaOptions {
   additionalInstructions?: string;
   directiveContext?: string;
   qaScopeMode?: ReaderQaScopeMode;
+  isLongDocument?: boolean;
+  pageCount?: number;
+  totalChunkCount?: number;
+  docType?: RagLongDocType;
+  lockedSectionPrefix?: string;
   adaptiveRetrieval?: {
     enabled: boolean;
     maxRounds?: number;
     maxToolCalls?: number;
     maxEvidenceTokens?: number;
+    contextWindow?: number;
     supportsVision?: boolean;
     scopeMode?: ReaderQaScopeMode;
     currentDocumentKey?: string;
@@ -1000,6 +1246,16 @@ export interface OpenAICompatibleQaOptions {
     embedding?: Record<string, unknown>;
     seedCitations?: DocumentChatCitation[];
     fallbackMessages?: DocumentChatMessage[];
+    isLongDocument?: boolean;
+    pageCount?: number;
+    docType?: RagLongDocType;
+    structureConfidence?: number;
+    outlinePreferred?: boolean;
+    selectedNodeIds?: string[];
+    selectedSectionPathPrefix?: string;
+    lockedSectionPrefix?: string;
+    rewrittenQuery?: string;
+    includeLongDocTools?: boolean;
   };
   title: string;
   authors?: string;
