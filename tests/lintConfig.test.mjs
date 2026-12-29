@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import yaml from 'js-yaml';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -124,14 +125,16 @@ test('package.json 提供 lint 脚本，CI 在 typecheck 前执行 npm run lint'
   assert.ok(typecheckIndex >= 0, 'CI 缺少 npm run typecheck');
   assert.ok(lintIndex < typecheckIndex, 'ESLint 必须在 typecheck 之前执行');
 
-  // 发布流水线的 verify job 也必须执行 lint，不能只靠 build.yml。
+  // 完整回退仍在类型检查前执行 lint，复用路径交由 selector 验证两个 Build 步骤。
   const releaseWorkflow = fs.readFileSync(
     path.join(rootDir, '.github', 'workflows', 'release.yml'),
     'utf8',
   );
-  assert.match(releaseWorkflow, /-\s+name:\s*Run ESLint\b/);
-  const releaseLint = releaseWorkflow.indexOf('npm run lint');
-  const releaseTypecheck = releaseWorkflow.indexOf('npm run typecheck');
-  assert.ok(releaseLint >= 0, 'release.yml 缺少 npm run lint');
-  assert.ok(releaseLint < releaseTypecheck, 'release.yml 的 ESLint 必须在 typecheck 之前执行');
+  const steps = yaml.load(releaseWorkflow).jobs.verify.steps;
+  const releaseLint = steps.findIndex(step => step.run === 'npm run lint');
+  const releaseTypecheck = steps.findIndex(step => step.run === 'npm run typecheck');
+  assert.ok(releaseLint >= 0 && releaseLint < releaseTypecheck);
+  for (const index of [releaseLint, releaseTypecheck]) {
+    assert.equal(steps[index].if, "needs.select-build.outputs.mode != 'reuse'");
+  }
 });

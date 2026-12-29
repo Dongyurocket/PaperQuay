@@ -10,6 +10,9 @@
     "scripts/bundle-preload.cjs",
     "scripts/bundleMcpConfig.cjs",
     "scripts/mcp-doctor.cjs",
+    "scripts/release-build-gate.cjs",
+    "scripts/release-preflight.cjs",
+    "scripts/release-run-metrics.cjs",
     "scripts/sync-mcp-config.cjs",
     "scripts/sync-skills.cjs"
   ]

@@ -1,21 +1,13 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fixtureDir } from './support/mcpFixture.ts';
 
 const require = createRequire(import.meta.url);
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
-
-function cleanupDir(dir: string) {
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch (error: any) {
-    console.warn(`cleanup skipped for ${dir}: ${error?.code ?? error}`);
-  }
-}
 
 function fnv1aHex(value: string) {
   let hash = 2166136261;
@@ -26,45 +18,53 @@ function fnv1aHex(value: string) {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-function setup() {
-  const dir = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-figure-'));
+function setup(t: TestContext) {
+  const dir = fixtureDir(t, 'paperquay-mcp-figure-');
   const store = createLibraryStore({ dataDir: dir, libraryDatabasePath: path.join(dir, 'paperquay-library.sqlite') });
-  const library = store.load();
-  library.settings.storageDir = path.join(dir, 'storage');
-  store.save(library);
-  store.close();
+  try {
+    const library = store.load();
+    library.settings.storageDir = path.join(dir, 'storage');
+    store.save(library);
+  } finally {
+    store.close();
+  }
 
   const service = new PaperQuayKnowledgeService({ dataDir: dir, isAppRunning: () => false });
-  const pdf = path.join(dir, 'paper.pdf');
-  writeFileSync(pdf, '%PDF-1.4 fake');
-  const paperId = service.importPdfs({ paths: [pdf] }).imported[0].id as string;
+  try {
+    const pdf = path.join(dir, 'paper.pdf');
+    writeFileSync(pdf, '%PDF-1.4 fake');
+    const paperId = service.importPdfs({ paths: [pdf] }).imported[0].id as string;
 
-  const cacheDir = path.join(dir, '.mineru-cache', `document-${fnv1aHex(paperId)}`);
-  mkdirSync(path.join(cacheDir, 'images'), { recursive: true });
-  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
-  writeFileSync(path.join(cacheDir, 'images', 'fig1.png'), png);
-  writeFileSync(path.join(cacheDir, 'content_list_v2.json'), JSON.stringify([[
-    {
-      type: 'image',
-      content: {
-        image_source: { path: 'images/fig1.png' },
-        image_caption: [{ content: 'Figure 1: Rotor noise directivity' }],
+    const cacheDir = path.join(dir, '.mineru-cache', `document-${fnv1aHex(paperId)}`);
+    mkdirSync(path.join(cacheDir, 'images'), { recursive: true });
+    const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+    writeFileSync(path.join(cacheDir, 'images', 'fig1.png'), png);
+    writeFileSync(path.join(cacheDir, 'content_list_v2.json'), JSON.stringify([[
+      {
+        type: 'image',
+        content: {
+          image_source: { path: 'images/fig1.png' },
+          image_caption: [{ content: 'Figure 1: Rotor noise directivity' }],
+        },
       },
-    },
-    {
-      type: 'table',
-      content: {
-        table_caption: [{ content: 'Table 1: Levels' }],
-        table_body: '<table><tr><td>Baseline</td><td>82 dB</td></tr></table>',
+      {
+        type: 'table',
+        content: {
+          table_caption: [{ content: 'Table 1: Levels' }],
+          table_body: '<table><tr><td>Baseline</td><td>82 dB</td></tr></table>',
+        },
       },
-    },
-  ]]));
+    ]]));
 
-  return { dir, service, paperId, cacheDir, png };
+    return { service, paperId, cacheDir, png };
+  } catch (error) {
+    service.close();
+    throw error;
+  }
 }
 
-test('read_paper_figure returns image metadata and base64 for an image block', () => {
-  const { dir, service, paperId, png } = setup();
+test('read_paper_figure returns image metadata and base64 for an image block', (t) => {
+  const { service, paperId, png } = setup(t);
   try {
     const figure = service.readPaperFigure({ paperId, blockId: 'page-1-block-1' });
     assert.equal(figure.found, true);
@@ -76,12 +76,12 @@ test('read_paper_figure returns image metadata and base64 for an image block', (
     assert.equal(figure.mimeType, 'image/png');
     assert.equal(Buffer.from(figure.base64, 'base64').toString('hex'), png.toString('hex'));
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('read_paper_figure returns table text and resolves page fallback', () => {
-  const { dir, service, paperId } = setup();
+test('read_paper_figure returns table text and resolves page fallback', (t) => {
+  const { service, paperId } = setup(t);
   try {
     const table = service.readPaperFigure({ paperId, blockId: 'page-1-block-2' });
     assert.equal(table.evidenceKind, 'table');
@@ -96,12 +96,12 @@ test('read_paper_figure returns table text and resolves page fallback', () => {
     assert.throws(() => service.readPaperFigure({ paperId, pageIndex: 0, pageNumber: 2 }), /pageNumber must equal pageIndex/);
     assert.throws(() => service.readPaperFigure({ paperId, pageNumber: 0 }), /positive integer/);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('read_paper_figure reports missing blocks without throwing', () => {
-  const { dir, service, paperId } = setup();
+test('read_paper_figure reports missing blocks without throwing', (t) => {
+  const { service, paperId } = setup(t);
   try {
     const missing = service.readPaperFigure({ paperId, blockId: 'page-9-block-9' });
     assert.equal(missing.found, false);
@@ -114,6 +114,6 @@ test('read_paper_figure reports missing blocks without throwing', () => {
     assert.equal(missingPage.pageNumber, 9);
     assert.throws(() => service.readPaperFigure({ paperId }), /read_paper_figure requires blockId, pageIndex, or pageNumber/);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });

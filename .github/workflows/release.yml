@@ -3,6 +3,11 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      force_full_verify:
+        description: Run full Release verification even when a matching Build passed
+        required: false
+        type: boolean
+        default: false
       allow_overwrite:
         description: Allow overwriting an existing published non-draft release
         required: false
@@ -25,7 +30,50 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  select-build:
+    name: Select source verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      sha: ${{ steps.gate.outputs.sha }}
+      build_id: ${{ steps.gate.outputs.build_id }}
+      build_attempt: ${{ steps.gate.outputs.build_attempt }}
+      reason: ${{ steps.gate.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect matching Build
+        id: gate
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { resolveTarget, checkBuild } = require('./scripts/release-build-gate.cjs');
+            const sha = resolveTarget({ ref: context.ref, eventSha: context.sha, version: require('./package.json').version });
+            const result = await checkBuild({
+              github, context, sha,
+              force: context.eventName === 'workflow_dispatch' && String(context.payload.inputs?.force_full_verify) === 'true',
+            });
+            core.setOutput('sha', sha);
+            core.setOutput('mode', result.mode);
+            core.setOutput('build_id', String(result.runId ?? ''));
+            core.setOutput('build_attempt', String(result.attempt ?? ''));
+            core.setOutput('reason', result.reason);
+            const summary = core.summary.addHeading('Release source verification').addTable([
+              ['Commit', 'Verification path', 'Reason', 'Build run', 'Attempt'],
+              [sha, result.mode, result.reason, String(result.runId ?? '—'), String(result.attempt ?? '—')],
+            ]);
+            if (result.buildUrl) summary.addLink('Build run', result.buildUrl).addEOL();
+            if (result.failureUrl) summary.addLink('Build failure', result.failureUrl).addEOL();
+            await summary.write();
+            if (result.mode === 'block') core.setFailed(result.reason + ' ' + result.failureUrl);
+
   verify:
+    needs: select-build
+    outputs:
+      sha: ${{ needs.select-build.outputs.sha }}
     name: Verify before packaging
     runs-on: windows-latest
     timeout-minutes: 25
@@ -33,6 +81,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select-build.outputs.sha }}
 
       - name: Verify release version consistency
         uses: actions/github-script@v7
@@ -76,6 +126,28 @@ jobs:
 
             core.info(`Verified release version consistency: ${pkgVersion} (ref=${context.ref})`);
 
+      - name: Verify candidate release notes
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pkg = require('./package.json');
+            const file = '.github/release-notes.md';
+            const notes = require('fs').readFileSync(file, 'utf8');
+            const { previousReleases } = require('./scripts/release-build-gate.cjs');
+            const [previous] = await previousReleases({ github, context, version: pkg.version });
+            let priorNotes = '';
+            if (previous) {
+              try {
+                const { data } = await github.rest.repos.getContent({ ...context.repo, ref: previous.tag_name, path: file });
+                priorNotes = Buffer.from(data.content, 'base64').toString('utf8');
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                priorNotes = previous.body || '';
+                if (!priorNotes.trim()) core.warning('No prior release notes to compare at ' + previous.tag_name);
+              }
+            }
+            require('./scripts/release-preflight.cjs').checkReleaseFiles(pkg, require('./package-lock.json'), notes, priorNotes);
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -83,43 +155,52 @@ jobs:
           cache: npm
 
       - name: Install dependencies
+        if: needs.select-build.outputs.mode != 'reuse'
         run: npm ci
 
       - name: Audit production dependencies (high/critical)
-        run: npm audit --omit=dev --audit-level=high
+        run: npm audit --package-lock-only --omit=dev --audit-level=high
 
       - name: Ensure Electron binary
+        if: needs.select-build.outputs.mode != 'reuse'
         run: node node_modules/electron/install.js
 
       - name: Run ESLint
+        if: needs.select-build.outputs.mode != 'reuse'
         run: npm run lint
 
       - name: Typecheck
+        if: needs.select-build.outputs.mode != 'reuse'
         run: npm run typecheck
 
       - name: Bundle preload
+        if: needs.select-build.outputs.mode != 'reuse'
         run: npm run preload:bundle
 
       - name: Build frontend
+        if: needs.select-build.outputs.mode != 'reuse'
         run: npx vite build
 
       - name: Bundle MCP runtime
+        if: needs.select-build.outputs.mode != 'reuse'
         run: npm run mcp:bundle
 
       - name: Verify MCP runtime (CI doctor)
+        if: needs.select-build.outputs.mode != 'reuse'
         run: node scripts/mcp-doctor.cjs --ci
 
       - name: Verify living doc versions
         run: npm run version:check
 
       - name: Run tests
+        if: needs.select-build.outputs.mode != 'reuse'
         timeout-minutes: 15
         run: npm test
         env:
           PAPERQUAY_TEST_DIAGNOSTICS: "1"
 
       - name: Upload test process diagnostics
-        if: failure() || cancelled()
+        if: (needs.select-build.outputs.mode != 'reuse') && (failure() || cancelled())
         uses: actions/upload-artifact@v4
         with:
           name: test-diagnostics-${{ github.run_attempt }}
@@ -129,17 +210,20 @@ jobs:
           retention-days: 7
 
       - name: Headless UI and axe accessibility smoke
+        if: needs.select-build.outputs.mode != 'reuse'
         run: node --test tests/axeAudit.test.mjs
         env:
           PAPERQUAY_AXE: "1"
           PAPERQUAY_AUDIT_ROOT: ${{ runner.temp }}/paperquay-audit
 
       - name: MinerU reader layout
+        if: needs.select-build.outputs.mode != 'reuse'
         env:
           PAPERQUAY_READER_LAYOUT: '1'
         run: node --test tests/mineruReaderLayout.test.mjs
 
       - name: Offline desktop journeys
+        if: needs.select-build.outputs.mode != 'reuse'
         run: npm run verify:desktop
 
   create-release:
@@ -156,9 +240,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+
+      - name: Recheck release tag before writing
+        uses: actions/github-script@v7
+        with:
+          script: |
+            require('./scripts/release-build-gate.cjs').resolveTarget({
+              ref: context.ref, eventSha: process.env.RELEASE_SHA, version: require('./package.json').version,
+            });
+        env:
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
 
       - name: Create or reuse one draft release
         id: release
+        env:
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
         uses: actions/github-script@v7
         with:
           script: |
@@ -172,7 +270,7 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const releaseName = `PaperQuay v${version}`;
-            const targetCommitish = context.sha;
+            const targetCommitish = process.env.RELEASE_SHA;
             const releaseBodyTemplate = fs.existsSync('.github/release-notes.md')
               ? fs.readFileSync('.github/release-notes.md', 'utf8')
               : 'Download installers from Assets.';
@@ -273,6 +371,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -290,46 +390,61 @@ jobs:
         run: npm run build
 
       - name: Package Electron app
+        id: package
         shell: bash
         run: |
           set -o pipefail
           node electron/build.cjs ${{ matrix.args }} 2>&1 | tee electron-build.log
 
-      - name: Verify Windows installer upgrade
+      - name: Verify candidate Windows installer file
+        id: installer
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const filename = 'PaperQuay-' + require('./package.json').version + '-win-x64.exe';
+            const file = require('fs').statSync('release/' + filename, { throwIfNoEntry: false });
+            if (!file?.isFile() || file.size === 0) throw new Error('Missing or empty installer: ' + filename);
+            core.setOutput('filename', filename);
+
+      - name: Select previous Windows installer
+        id: upgrade_source
         if: ${{ github.event_name == 'push' || inputs.upgrade_from != '' }}
+        uses: actions/github-script@v7
+        env:
+          UPGRADE_FROM: ${{ inputs.upgrade_from }}
+        with:
+          script: |
+            const { previousReleases, upgradeSource } = require('./scripts/release-build-gate.cjs');
+            const previous = await previousReleases({ github, context, version: require('./package.json').version });
+            const source = upgradeSource(previous, process.env.UPGRADE_FROM);
+            if (source) {
+              core.setOutput('tag', source.tag);
+              core.setOutput('version', source.version);
+              core.setOutput('digest', source.digest);
+            } else core.setOutput('status', 'Not applicable (no earlier stable release)');
+
+      - name: Verify Windows installer upgrade
+        id: upgrade
+        if: steps.upgrade_source.outputs.tag != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          UPGRADE_FROM: ${{ inputs.upgrade_from }}
+          PREVIOUS_TAG: ${{ steps.upgrade_source.outputs.tag }}
+          PREVIOUS_VERSION: ${{ steps.upgrade_source.outputs.version }}
+          INSTALLER_DIGEST: ${{ steps.upgrade_source.outputs.digest }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $releaseUrl = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/latest"
-          if ($env:UPGRADE_FROM) {
-            if ($env:UPGRADE_FROM -notmatch '^(?:app-)?v\d+\.\d+\.\d+$') { throw 'Expected a stable release tag' }
-            $releaseUrl = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/releases/tags/$env:UPGRADE_FROM"
-          }
-          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
-          $release = Invoke-RestMethod $releaseUrl -Headers $headers -SkipHttpErrorCheck -StatusCodeVariable httpStatus
-          if ($httpStatus -eq 404 -and !$env:UPGRADE_FROM) { Write-Output 'First stable release, no previous installation to upgrade'; exit 0 }
-          if ($httpStatus -ne 200 -or $release.draft -or $release.prerelease) { throw 'Could not read the previous stable release' }
-          $tag = $release.tag_name
-          if ($tag -notmatch '^(?:app-)?v(\d+\.\d+\.\d+)$') { throw "Expected a stable release tag, got $tag" }
-          $previous = $Matches[1]
+          $tag = $env:PREVIOUS_TAG
+          $previous = $env:PREVIOUS_VERSION
           $candidate = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $oldName = "PaperQuay-$previous-win-x64.exe"
-          $asset = $release.assets | Where-Object name -eq $oldName
-          if ([version]$previous -ge [version]$candidate -or !$asset) {
-            if ($env:UPGRADE_FROM) { throw "Expected an earlier Windows x64 installer at $tag" }
-            Write-Output "Latest stable release $tag has no earlier Windows x64 installer for this upgrade"
-            exit 0
-          }
           $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'paperquay-upgrade')
           $installDir = Join-Path $work.FullName 'PaperQuay'
           gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern $oldName --dir $work.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Could not download the previous installer' }
           $env:GH_TOKEN = $null
           $oldInstaller = Join-Path $work.FullName $oldName
-          if ("sha256:$((Get-FileHash -LiteralPath $oldInstaller).Hash)" -ne $asset.digest) { throw 'Previous installer digest differs from GitHub' }
+          if ("sha256:$((Get-FileHash -LiteralPath $oldInstaller).Hash)" -ne $env:INSTALLER_DIGEST) { throw 'Previous installer digest differs from GitHub' }
 
           function Install-AndCheck($installer, $installArgs, $expected) {
             $proc = Start-Process -FilePath $installer -ArgumentList $installArgs -WindowStyle Hidden -Wait -PassThru
@@ -345,6 +460,33 @@ jobs:
           Install-AndCheck $oldInstaller @('/S', "/D=$installDir") $previous
           $newInstaller = Resolve-Path -LiteralPath "release/PaperQuay-$candidate-win-x64.exe"
           Install-AndCheck $newInstaller.Path @('--updated', '/S') $candidate
+          "status=Passed ($tag to v$candidate)" >> $env:GITHUB_OUTPUT
+
+      - name: Summarize candidate installer acceptance
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          INSTALLER: ${{ steps.installer.outputs.filename }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+          PACKAGE_OUTCOME: ${{ steps.package.outcome }}
+          UPGRADE_OUTCOME: ${{ steps.upgrade.outcome }}
+          UPGRADE_STATUS: ${{ steps.upgrade.outputs.status || steps.upgrade_source.outputs.status }}
+          SOURCE_OUTCOME: ${{ steps.upgrade_source.outcome }}
+          MANUAL_SKIP: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_from == '' }}
+        with:
+          script: |
+            const env = process.env;
+            let upgrade = env.UPGRADE_STATUS || env.UPGRADE_OUTCOME;
+            if (env.SOURCE_OUTCOME === 'failure') upgrade = 'Failed to select an earlier installer (see selection step)';
+            else if (env.MANUAL_SKIP === 'true') upgrade = 'Not run (manual dispatch without upgrade_from)';
+            await core.summary.addHeading('Candidate Windows x64 installer').addTable([
+              ['Check', 'Result'],
+              ['Commit', env.RELEASE_SHA],
+              ['Verified installer file', env.INSTALLER || 'No verified installer'],
+              ['Packaging and afterPack', env.PACKAGE_OUTCOME],
+              ['Installer upgrade', upgrade],
+              ...['Installed app startup', 'PDF import', 'Notes', 'Settings'].map(name => [name, 'Not tested on installed executable']),
+            ]).write();
 
       - name: Report Electron build failure
         if: failure()
@@ -484,6 +626,8 @@ jobs:
 
   publish-release:
     name: Publish release
+    outputs:
+      published_now: ${{ steps.publish.outputs.published_now }}
     needs:
       - verify
       - create-release
@@ -493,7 +637,25 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+
+      - name: Recheck release tag before writing
+        uses: actions/github-script@v7
+        with:
+          script: |
+            require('./scripts/release-build-gate.cjs').resolveTarget({
+              ref: context.ref, eventSha: process.env.RELEASE_SHA, version: require('./package.json').version,
+            });
+        env:
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+
       - name: Publish draft release
+        id: publish
+        env:
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
         uses: actions/github-script@v7
         with:
           script: |
@@ -518,9 +680,61 @@ jobs:
               repo,
               release_id: releaseId,
               tag_name: tagName,
-              target_commitish: context.sha,
+              target_commitish: process.env.RELEASE_SHA,
               draft: false,
               prerelease: false,
             });
 
+            core.setOutput('published_now', 'true');
             core.info(`Published release ${tagName}.`);
+
+  release-metrics:
+    name: Record release measurements
+    if: always()
+    needs: [select-build, create-release, publish-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure source runs and installer release
+        uses: actions/github-script@v7
+        env:
+          VERIFY_MODE: ${{ needs.select-build.outputs.mode }}
+          VERIFY_REASON: ${{ needs.select-build.outputs.reason }}
+          BUILD_ID: ${{ needs.select-build.outputs.build_id }}
+          BUILD_ATTEMPT: ${{ needs.select-build.outputs.build_attempt }}
+          CANDIDATE_TAG: ${{ needs.create-release.outputs.tag_name }}
+          PUBLISHED_NOW: ${{ needs.publish-release.outputs.published_now }}
+        with:
+          script: |
+            const sha = require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD^{commit}'], { encoding: 'utf8' }).trim();
+            const { collectReleaseMetrics } = require('./scripts/release-run-metrics.cjs');
+            const summary = core.summary.addHeading('Release measurements').addCodeBlock(sha);
+            if (process.env.BUILD_ID && process.env.BUILD_ATTEMPT) {
+              const url = context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + process.env.BUILD_ID;
+              summary.addLink('Selected Build attempt ' + process.env.BUILD_ATTEMPT, url + '/attempts/' + process.env.BUILD_ATTEMPT).addEOL();
+            }
+            try {
+              const metrics = await collectReleaseMetrics({ github, context, sha,
+                tag: process.env.CANDIDATE_TAG, published: process.env.PUBLISHED_NOW === 'true' });
+              const elapsedLabel = context.eventName === 'push' ? 'Tag workflow trigger to publication' : 'Manual workflow trigger to publication';
+              summary.addTable([
+                ['Measurement', 'Value'],
+                ['Source verification', process.env.VERIFY_MODE || 'Selection incomplete'],
+                ['Reason', process.env.VERIFY_REASON || 'See selection job'],
+                ['Full test steps started across attempts', String(metrics.fullTests)],
+                ['Completed Windows job time, seconds', String(metrics.windowsSeconds)],
+                ['Windows jobs without final timing', String(metrics.unfinishedWindowsJobs)],
+                [elapsedLabel, metrics.publishSeconds === null ? 'No new publication measured' : metrics.publishSeconds + ' s'],
+              ]);
+              if (metrics.firstFailure) summary.addLink('First failure or cancellation — ' + metrics.firstFailure.name, metrics.firstFailure.url);
+              else summary.addRaw('No failed or cancelled stage recorded.');
+              for (const url of metrics.pendingBuilds) summary.addEOL().addLink('Build still pending at measurement time', url);
+            } catch (error) {
+              core.warning('Release measurements unavailable: ' + error.message);
+              summary.addRaw('Actions or release timing data unavailable. See the run and job logs.');
+            }
+            await summary.write();

@@ -692,7 +692,7 @@ test('E3: NoteEditor preserves liveDirty when body edits happen during in-flight
   }
 });
 
-test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag chip, confirms right-click delete, omits nested <main>, refreshes papers on library events, filters own echoes, guards IME folder Enter, and makes outline clickable', async () => {
+test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag chip, confirms right-click delete, omits nested <main>, refreshes papers on library events, filters own echoes, guards IME folder Enter, and makes outline clickable', async (t) => {
   const { NotesWorkspace } = await bundleModule<{
     NotesWorkspace: React.ComponentType<{ workspaceActive?: boolean }>;
   }>('src/features/notes/NotesWorkspace.tsx', {
@@ -819,11 +819,9 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
     await act(async () => {
       root.render(React.createElement(NotesWorkspace, { workspaceActive }));
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
   };
 
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
     // 1. Default collapsed tree hides note inside collapsed folder; no nested <main> landmark.
     await renderWorkspace();
@@ -859,7 +857,6 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
     deletedIds = [];
     await act(async () => {
       deleteEntry.onSelect?.();
-      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     assert.equal(testGlobals.__b5ConfirmCalls?.length, 1, 'right-click delete must invoke confirmAction');
     assert.deepEqual(deletedIds, [], 'canceling confirmation must not delete note');
@@ -867,7 +864,6 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
     testGlobals.__b5ConfirmResult = true;
     await act(async () => {
       deleteEntry.onSelect?.();
-      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     assert.deepEqual(deletedIds, ['nested-hit'], 'confirming dialog must delete note');
 
@@ -877,18 +873,18 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
     currentPapers = [makePaper('p1', 'Initial Paper'), makePaper('p2', 'Newly Added Paper')];
     await act(async () => {
       window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', { detail: { paper: currentPapers[1] } }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     assert.equal(paperFetchCount, initialFetches + 1, 'NATIVE_PAPER_UPDATED_EVENT must refresh papers');
     assert.equal((testGlobals.__b5LastEditorProps?.papers as LiteraturePaper[])?.length, 2);
 
     await act(async () => {
       window.dispatchEvent(new CustomEvent('paperquay:external-library-write', { detail: { scope: 'library' } }));
-      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     assert.equal(paperFetchCount, initialFetches + 2, 'EXTERNAL_LIBRARY_WRITE_EVENT must refresh papers');
 
     // 6. Own NOTE_CHANGED_EVENT echo is ignored; external NOTE_CHANGED_EVENT triggers loadNotes.
+    // Finish the earlier filter debounce before counting event-driven loads.
+    await act(async () => t.mock.timers.runAll());
     const callsBeforeEcho = loadNotesCalls;
     await act(async () => {
       window.dispatchEvent(new CustomEvent('paperquay:note-changed', {
@@ -897,7 +893,7 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
       window.dispatchEvent(new CustomEvent('paperquay:note-changed', {
         detail: { action: 'updated', noteId: folderNote.id, sourceId: 'paperquay:notes-store' },
       }));
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      t.mock.timers.runAll();
     });
     assert.equal(loadNotesCalls, callsBeforeEcho, 'own sourceId echo must not trigger redundant loadNotes');
 
@@ -905,7 +901,7 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
       window.dispatchEvent(new CustomEvent('paperquay:note-changed', {
         detail: { action: 'updated', noteId: folderNote.id, sourceId: 'reader-sidebar' },
       }));
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      t.mock.timers.runAll();
     });
     assert.equal(loadNotesCalls, callsBeforeEcho + 1, 'external note change must trigger loadNotes');
 

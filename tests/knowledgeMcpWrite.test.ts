@@ -1,23 +1,13 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fixtureDir } from './support/mcpFixture.ts';
 
 const require = createRequire(import.meta.url);
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
-
-// Windows 上杀毒/索引软件可能短暂持有临时目录句柄，重试后仍失败则由 OS 兜底清理，
-// 不让清理失败阻塞测试结果（与 tests/knowledgeMcp.test.ts 一致）。
-function cleanupDir(dir: string) {
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch (error: any) {
-    console.warn(`cleanup skipped for ${dir}: ${error?.code ?? error}`);
-  }
-}
 
 interface Fixture {
   dir: string;
@@ -27,14 +17,17 @@ interface Fixture {
 
 // 用真实 createLibraryStore 初始化空文库（含全部 schema 与系统分类），
 // 与生产写路径完全一致；isAppRunning 注入 false 以绕开进程检测。
-function setupFixture(): Fixture {
-  const dir = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-write-test-'));
+function setupFixture(t: TestContext): Fixture {
+  const dir = fixtureDir(t, 'paperquay-mcp-write-test-');
   const storageDir = path.join(dir, 'storage');
   const store = createLibraryStore({ dataDir: dir, libraryDatabasePath: path.join(dir, 'paperquay-library.sqlite') });
-  const library = store.load();
-  library.settings.storageDir = storageDir;
-  store.save(library);
-  store.close();
+  try {
+    const library = store.load();
+    library.settings.storageDir = storageDir;
+    store.save(library);
+  } finally {
+    store.close();
+  }
 
   const service = new PaperQuayKnowledgeService({ dataDir: dir, isAppRunning: () => false });
   return { dir, storageDir, service };
@@ -46,10 +39,11 @@ function writeFakePdf(dir: string, name: string, marker = name): string {
   return filePath;
 }
 
-test('写护栏：桌面应用运行时拒绝全部写工具，allowWhileAppRunning 可强制覆盖', () => {
-  const { dir, service } = setupFixture();
-  const guarded = new PaperQuayKnowledgeService({ dataDir: dir, isAppRunning: () => true });
+test('写护栏：桌面应用运行时拒绝全部写工具，allowWhileAppRunning 可强制覆盖', (t) => {
+  const { dir, service } = setupFixture(t);
+  let guarded: typeof service;
   try {
+    guarded = new PaperQuayKnowledgeService({ dataDir: dir, isAppRunning: () => true });
     assert.throws(() => guarded.manageCategory({ action: 'create', name: 'X' }), /正在运行，已拒绝写入/);
     assert.throws(() => guarded.importPdfs({ paths: ['a.pdf'] }), /正在运行，已拒绝写入/);
     assert.throws(() => guarded.updatePaper({ paperId: 'p1', title: 'T' }), /正在运行，已拒绝写入/);
@@ -70,12 +64,16 @@ test('写护栏：桌面应用运行时拒绝全部写工具，allowWhileAppRunn
       delete process.env.PAPERQUAY_MCP_WRITE;
     }
   } finally {
-    cleanupDir(dir);
+    try {
+      guarded?.close();
+    } finally {
+      service.close();
+    }
   }
 });
 
-test('list_categories 返回系统分类与用户分类（含 paperCount）', () => {
-  const { dir, service } = setupFixture();
+test('list_categories 返回系统分类与用户分类（含 paperCount）', (t) => {
+  const { service } = setupFixture(t);
   try {
     const empty = service.listCategories();
     assert.equal(empty.total, 4);
@@ -90,14 +88,14 @@ test('list_categories 返回系统分类与用户分类（含 paperCount）', ()
     assert.equal(created.parentId, null);
     assert.equal(created.paperCount, 0);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('import_pdfs 导入新文献：文件复制到 storageDir，元数据与分类正确落库', () => {
-  const { dir, storageDir, service } = setupFixture();
-  const pdfPath = writeFakePdf(dir, 'sample.pdf');
+test('import_pdfs 导入新文献：文件复制到 storageDir，元数据与分类正确落库', (t) => {
+  const { dir, storageDir, service } = setupFixture(t);
   try {
+    const pdfPath = writeFakePdf(dir, 'sample.pdf');
     const result = service.importPdfs({
       paths: [pdfPath],
       metadata: {
@@ -136,15 +134,15 @@ test('import_pdfs 导入新文献：文件复制到 storageDir，元数据与分
     assert.equal(category.name, '过渡段建模与性能');
     assert.equal(category.paperCount, 1);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('import_pdfs 内容哈希查重：重复导入只返回 existingPaperId，不自动改分类', () => {
-  const { dir, service } = setupFixture();
-  const first = writeFakePdf(dir, 'a.pdf', 'same-bytes');
-  const second = writeFakePdf(dir, 'b.pdf', 'same-bytes');
+test('import_pdfs 内容哈希查重：重复导入只返回 existingPaperId，不自动改分类', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const first = writeFakePdf(dir, 'a.pdf', 'same-bytes');
+    const second = writeFakePdf(dir, 'b.pdf', 'same-bytes');
     const firstResult = service.importPdfs({ paths: [first] });
     const paperId = firstResult.imported[0].id;
 
@@ -157,15 +155,15 @@ test('import_pdfs 内容哈希查重：重复导入只返回 existingPaperId，�
     // 分类变更必须走带版本检查的 set_paper_categories，导入不去动已有文献。
     assert.deepEqual(details.categoryIds, []);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('import_pdfs 参数校验：空 paths / 非 PDF / 分类参数互斥 / 系统分类拒绝', () => {
-  const { dir, service } = setupFixture();
-  const txtPath = path.join(dir, 'notes.txt');
-  writeFileSync(txtPath, 'not a pdf');
+test('import_pdfs 参数校验：空 paths / 非 PDF / 分类参数互斥 / 系统分类拒绝', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const txtPath = path.join(dir, 'notes.txt');
+    writeFileSync(txtPath, 'not a pdf');
     assert.throws(() => service.importPdfs({ paths: [] }), /non-empty array/);
     assert.throws(
       () => service.importPdfs({ paths: ['x.pdf'], targetCategoryId: 'c1', categoryName: 'N' }),
@@ -180,14 +178,14 @@ test('import_pdfs 参数校验：空 paths / 非 PDF / 分类参数互斥 / 系�
     assert.equal(result.summary.failedCount, 1);
     assert.match(result.errors[0].error, /Only PDF files can be imported/);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('update_paper 白名单更新；未知字段与不存在的文献显式报错', () => {
-  const { dir, service } = setupFixture();
-  const pdfPath = writeFakePdf(dir, 'u.pdf');
+test('update_paper 白名单更新；未知字段与不存在的文献显式报错', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfPath = writeFakePdf(dir, 'u.pdf');
     const imported = service.importPdfs({ paths: [pdfPath] });
     const paperId = imported.imported[0].id;
 
@@ -215,14 +213,14 @@ test('update_paper 白名单更新；未知字段与不存在的文献显式报�
     assert.throws(() => service.updatePaper({ paperId } as any), /No fields to update/);
     assert.throws(() => service.updatePaper({ paperId: 'paper_missing', title: 'X' }), /Paper does not exist/);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('set_paper_categories 支持 add/remove/replace，拒绝系统分类与缺失文献', () => {
-  const { dir, service } = setupFixture();
-  const pdfPath = writeFakePdf(dir, 'c.pdf');
+test('set_paper_categories 支持 add/remove/replace，拒绝系统分类与缺失文献', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfPath = writeFakePdf(dir, 'c.pdf');
     const paperId = service.importPdfs({ paths: [pdfPath] }).imported[0].id;
     const catA = service.manageCategory({ action: 'create', name: 'A' }).category.id;
     const catB = service.manageCategory({ action: 'create', name: 'B' }).category.id;
@@ -251,14 +249,14 @@ test('set_paper_categories 支持 add/remove/replace，拒绝系统分类与缺�
     // 失败的操作不得留下部分写入
     assert.deepEqual(service.getPaperDetails({ paperId }).categoryIds, [catA]);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('manage_category 全生命周期：create/rename/move/delete，含环检测与系统分类保护', () => {
-  const { dir, service } = setupFixture();
-  const pdfPath = writeFakePdf(dir, 'm.pdf');
+test('manage_category 全生命周期：create/rename/move/delete，含环检测与系统分类保护', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfPath = writeFakePdf(dir, 'm.pdf');
     const paperId = service.importPdfs({ paths: [pdfPath] }).imported[0].id;
     const catA = service.manageCategory({ action: 'create', name: '气动' }).category.id;
     const catB = service.manageCategory({ action: 'create', name: '噪声', parentId: catA }).category.id;
@@ -278,15 +276,15 @@ test('manage_category 全生命周期：create/rename/move/delete，含环检测
     assert.deepEqual(service.getPaperDetails({ paperId }).categoryIds, []);
     assert.equal(service.listCategories().total, 4);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('delete_papers 默认保留文件，deleteFiles=true 时删除库内文件', () => {
-  const { dir, service } = setupFixture();
-  const pdfA = writeFakePdf(dir, 'keep.pdf');
-  const pdfB = writeFakePdf(dir, 'remove.pdf');
+test('delete_papers 默认保留文件，deleteFiles=true 时删除库内文件', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfA = writeFakePdf(dir, 'keep.pdf');
+    const pdfB = writeFakePdf(dir, 'remove.pdf');
     const paperA = service.importPdfs({ paths: [pdfA] }).imported[0];
     const paperB = service.importPdfs({ paths: [pdfB] }).imported[0];
 
@@ -302,15 +300,15 @@ test('delete_papers 默认保留文件，deleteFiles=true 时删除库内文件'
 
     assert.throws(() => service.deletePapers({ paperIds: ['paper_missing'] }), /Paper does not exist/);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('search_papers 支持 categoryId（含后代分类），get_paper_details 返回 categoryIds', () => {
-  const { dir, service } = setupFixture();
-  const pdfIn = writeFakePdf(dir, 'in.pdf');
-  const pdfOut = writeFakePdf(dir, 'out.pdf');
+test('search_papers 支持 categoryId（含后代分类），get_paper_details 返回 categoryIds', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfIn = writeFakePdf(dir, 'in.pdf');
+    const pdfOut = writeFakePdf(dir, 'out.pdf');
     const parent = service.manageCategory({ action: 'create', name: '飞行器设计' }).category.id;
     const child = service.manageCategory({ action: 'create', name: '总体设计', parentId: parent }).category.id;
 
@@ -335,15 +333,15 @@ test('search_papers 支持 categoryId（含后代分类），get_paper_details �
     const details = service.getPaperDetails({ paperId: paperIn });
     assert.deepEqual(details.categoryIds, [child]);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('update_paper 支持 ragEnabled 单独/组合更新：禁用时保留文献 RAG 索引且隔离检索，重新启用立即恢复，删除文献仍清理索引', async () => {
+test('update_paper 支持 ragEnabled 单独/组合更新：禁用时保留文献 RAG 索引且隔离检索，重新启用立即恢复，删除文献仍清理索引', async (t) => {
   const { createRagStore } = require('../electron/backend/ragStore.cjs');
-  const { dir, service } = setupFixture();
-  const pdfPath = writeFakePdf(dir, 'rag-member.pdf');
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfPath = writeFakePdf(dir, 'rag-member.pdf');
     const paperId = service.importPdfs({
       paths: [pdfPath],
       metadata: { [pdfPath]: { title: 'Rotor Aeroacoustics Benchmark' } },
@@ -450,6 +448,5 @@ test('update_paper 支持 ragEnabled 单独/组合更新：禁用时保留文献
     }
   } finally {
     service.close();
-    cleanupDir(dir);
   }
 });

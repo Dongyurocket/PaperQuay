@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -17,6 +17,8 @@ const {
   RELATION_STORE_FILE,
   listRelations,
   migratedRelationStorePath,
+  readLegacyRelationText,
+  readRelationStore,
   relationStorePath,
 } = require('../electron/backend/graphRelationStore.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
@@ -102,6 +104,92 @@ function runChildNode(script, args) {
     });
   });
 }
+
+const legacySnapshot = JSON.stringify({
+  version: 1, relations: [{ id: 'old', source: 'paper:1', target: 'paper:2', label: '旧关系' }],
+});
+
+function legacyReadFixture(t, faults, contents = legacySnapshot) {
+  const fx = createTempFixture('paperquay-legacy-relation-read-');
+  t.after(fx.cleanup);
+  const file = relationStorePath(fx.appPaths);
+  writeFileSync(file, contents);
+  const errors = faults.map(([code, syscall]) =>
+    Object.assign(new Error(`${syscall} ${code}`), { code, syscall, path: file }));
+  let attempts = 0;
+  t.mock.method(fs, 'readFileSync', (target, options) => {
+    if (target === file) {
+      const error = errors[attempts++];
+      if (error) throw error;
+    }
+    return readFileSync(target, options);
+  });
+  return {
+    file, errors, contents, attempts: () => attempts,
+    readStore: () => readRelationStore(fx.appPaths, { readOnly: true }),
+  };
+}
+
+test('legacy relation store recovers from transient Windows open denials', t => {
+  const fx = legacyReadFixture(t, [['EPERM', 'open'], ['EBUSY', 'open']]);
+  if (process.platform === 'win32') {
+    const store = fx.readStore();
+    assert.deepEqual(store.relations.map(rel => [rel.id, rel.label]), [['old', '旧关系']]);
+    assert.equal(fx.attempts(), 3);
+  } else {
+    assert.throws(fx.readStore, { code: 'GRAPH_RELATION_STORE_UNREADABLE', cause: fx.errors[0] });
+    assert.equal(fx.attempts(), 1);
+  }
+  assert.equal(readFileSync(fx.file, 'utf8'), fx.contents);
+  assert.deepEqual(readdirSync(path.dirname(fx.file)), [RELATION_STORE_FILE]);
+});
+
+test('legacy relation store reopens a briefly missing Windows snapshot', t => {
+  const fx = legacyReadFixture(t, [['ENOENT', 'open']]);
+  const store = fx.readStore();
+  const expectedAttempts = process.platform === 'win32' ? 2 : 1;
+  assert.equal(fx.attempts(), expectedAttempts);
+  assert.deepEqual(store.relations.map(rel => [rel.id, rel.label]),
+    process.platform === 'win32' ? [['old', '旧关系']] : []);
+  assert.equal(readFileSync(fx.file, 'utf8'), fx.contents);
+  assert.deepEqual(readdirSync(path.dirname(fx.file)), [RELATION_STORE_FILE]);
+});
+
+test('legacy relation text preserves the first persistent open error and reports each retry', t => {
+  const fx = legacyReadFixture(t, [
+    ['ENOENT', 'open'], ['EPERM', 'open'], ['EBUSY', 'open'], ['EPERM', 'open'],
+  ]);
+  const retries = [];
+  assert.throws(() => readLegacyRelationText(fx.file, retry => retries.push(retry)), error => error === fx.errors[0]);
+  const expectedRetries = process.platform === 'win32' ? 3 : 0;
+  assert.equal(fx.attempts(), expectedRetries + 1);
+  assert.deepEqual(retries, [
+    { attempt: 1, delayMs: 0, error: fx.errors[0] },
+    { attempt: 2, delayMs: 4, error: fx.errors[1] },
+    { attempt: 3, delayMs: 4, error: fx.errors[2] },
+  ].slice(0, expectedRetries));
+});
+
+for (const [code, syscall] of [['ENOENT', 'open'], ['EACCES', 'open'], ['EPERM', 'read'], ['EBUSY', 'read']]) {
+  test(`legacy relation store handles ${code} during ${syscall} in one read`, t => {
+    const faults = code === 'ENOENT'
+      ? Array.from({ length: 4 }, () => [code, syscall])
+      : [[code, syscall]];
+    const fx = legacyReadFixture(t, faults);
+    if (code === 'ENOENT') assert.deepEqual(fx.readStore(), { version: 1, relations: [] });
+    else assert.throws(fx.readStore, { code: 'GRAPH_RELATION_STORE_UNREADABLE', cause: fx.errors[0] });
+    const expectedAttempts = code === 'ENOENT' && process.platform === 'win32' ? 4 : 1;
+    assert.equal(fx.attempts(), expectedAttempts);
+  });
+}
+
+test('invalid legacy relation JSON is reported after one read and preserved on disk', t => {
+  const fx = legacyReadFixture(t, [], '{"relations":[');
+  assert.throws(fx.readStore, { code: 'GRAPH_RELATION_STORE_CORRUPT', backupPath: null });
+  assert.equal(fx.attempts(), 1);
+  assert.equal(readFileSync(fx.file, 'utf8'), fx.contents);
+  assert.deepEqual(readdirSync(path.dirname(fx.file)), [RELATION_STORE_FILE]);
+});
 
 test('M3: incremental user_version migration upgrades legacy v1 library DB and creates graph_custom_relations', () => {
   const fx = createTempFixture('paperquay-m3-schema-');

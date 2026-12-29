@@ -151,6 +151,16 @@ test('mounted editor defers IME writes, autosaves metadata with legacy evidence,
   const root = createRoot(main);
   const writes: UpdateNoteRequest[] = [];
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitForText = async (selector: string, expected: string) => {
+    const deadline = Date.now() + 3000;
+    let actual: string | undefined;
+    while (Date.now() < deadline) {
+      actual = main.querySelector(selector)?.textContent ?? undefined;
+      if (actual === expected) return;
+      await wait(25);
+    }
+    assert.equal(actual, expected);
+  };
   const render = (externalUpdateNote?: Note) => root.render(React.createElement(mod.exports.NoteEditor, {
     note, externalUpdateNote, saving: false, notes: [note], papers: [], tags: [],
     onUpdate: async (_id, patch) => {
@@ -202,11 +212,9 @@ test('mounted editor defers IME writes, autosaves metadata with legacy evidence,
       onUpdate: (_id, patch) => { writes.push(patch); },
     }));
     renderLinks('Current');
-    await wait(200);
-    assert.equal(main.querySelector('[data-note-id="n15"]')?.textContent, '[[Current]]');
+    await waitForText('[data-note-id="n15"]', '[[Current]]');
     renderLinks('Renamed');
-    await wait(80);
-    assert.equal(main.querySelector('[data-note-id="n15"]')?.textContent, '[[Renamed]]');
+    await waitForText('[data-note-id="n15"]', '[[Renamed]]');
     assert.equal(main.querySelector('.pq-note-anchor-card-quote')?.textContent, '“Original”');
     const math = main.querySelector<HTMLElement>('.ProseMirror .katex');
     assert.ok(math);

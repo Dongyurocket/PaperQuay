@@ -383,6 +383,34 @@ function mapRelationRow(row) {
 }
 
 /**
+ * Windows can briefly deny open or hide a replaced legacy snapshot while a
+ * complete sibling-temp replacement is in flight. Keep the first OS error if
+ * the path stays unavailable across all four opens.
+ * @param {string} filePath
+ * @param {(retry: { attempt: number; delayMs: number; error: NodeJS.ErrnoException }) => void} [onRetry]
+ * @returns {string}
+ */
+function readLegacyRelationText(filePath, onRetry) {
+  let firstError;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+      if (process.platform !== 'win32' || error?.syscall !== 'open'
+        || !['ENOENT', 'EPERM', 'EBUSY'].includes(error.code)) {
+        throw error;
+      }
+      firstError ??= error;
+      if (attempt === 4) throw firstError;
+      // Try again immediately, then allow active Windows file replacement time to finish.
+      const delayMs = attempt === 1 ? 0 : 4;
+      onRetry?.({ attempt, delayMs, error });
+      if (delayMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+    }
+  }
+}
+
+/**
  * @param {string} filePath
  * @param {{ readOnly?: boolean }} [options]
  * @returns {{ exists: boolean; relations: any[] }}
@@ -393,7 +421,7 @@ function readRawLegacyRelationFile(filePath, { readOnly = false } = {}) {
   }
   let rawText;
   try {
-    rawText = fs.readFileSync(filePath, 'utf8');
+    rawText = readLegacyRelationText(filePath);
   } catch (error) {
     if (error?.code === 'ENOENT') {
       return { exists: false, relations: [] };
@@ -447,7 +475,7 @@ function migrateRetiredAiRelations(appPaths) {
 
   let rawText;
   try {
-    rawText = fs.readFileSync(filePath, 'utf8');
+    rawText = readLegacyRelationText(filePath);
   } catch {
     return { cleaned: 0, backupPath: null };
   }
@@ -1352,6 +1380,7 @@ module.exports = {
   migratedRelationStorePath,
   normalizeCustomRelation,
   openGraphRelationDatabase,
+  readLegacyRelationText,
   readRelationStore,
   relationStorePath,
   resolveGraphRelationDatabasePath,

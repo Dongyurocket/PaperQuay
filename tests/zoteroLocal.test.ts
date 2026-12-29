@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('../electron/backend/nodeSqlite.cjs');
+const { DatabaseSync, withTransaction } = require('../electron/backend/nodeSqlite.cjs');
 const {
   getLocalZoteroTelemetry,
   listLocalCollections,
@@ -25,44 +25,55 @@ async function createZoteroFixture(count: number) {
   const dataDir = mkdtempSync(path.join(tmpdir(), 'paperquay-zotero-test-'));
   const db = new DatabaseSync(path.join(dataDir, 'zotero.sqlite'));
 
-  db.exec(`
-    create table itemAttachments (itemID integer, parentItemID integer, contentType text, path text);
-    create table items (itemID integer primary key, key text, itemTypeID integer, dateModified text);
-    create table itemTypes (itemTypeID integer primary key, typeName text);
-    create table fields (fieldID integer primary key, fieldName text);
-    create table itemData (itemID integer, fieldID integer, valueID integer);
-    create table itemDataValues (valueID integer primary key, value text);
-    create table itemCreators (itemID integer, creatorID integer, orderIndex integer);
-    create table creators (creatorID integer primary key, firstName text, lastName text);
-    create table collections (collectionID integer primary key, key text, collectionName text, parentCollectionID integer);
-    create table collectionItems (collectionID integer, itemID integer);
-    create table deletedItems (itemID integer primary key, dateDeleted text);
-  `);
-  db.exec("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
-  db.exec("insert into fields values (1, 'title'), (2, 'date')");
-  db.exec("insert into collections values (10, 'COLL', 'Collection', null)");
+  try {
+    withTransaction(db, () => {
+      db.exec(`
+        create table itemAttachments (itemID integer, parentItemID integer, contentType text, path text);
+        create table items (itemID integer primary key, key text, itemTypeID integer, dateModified text);
+        create table itemTypes (itemTypeID integer primary key, typeName text);
+        create table fields (fieldID integer primary key, fieldName text);
+        create table itemData (itemID integer, fieldID integer, valueID integer);
+        create table itemDataValues (valueID integer primary key, value text);
+        create table itemCreators (itemID integer, creatorID integer, orderIndex integer);
+        create table creators (creatorID integer primary key, firstName text, lastName text);
+        create table collections (collectionID integer primary key, key text, collectionName text, parentCollectionID integer);
+        create table collectionItems (collectionID integer, itemID integer);
+        create table deletedItems (itemID integer primary key, dateDeleted text);
+      `);
+      db.exec("insert into itemTypes values (1, 'journalArticle'), (2, 'attachment')");
+      db.exec("insert into fields values (1, 'title'), (2, 'date')");
+      db.exec("insert into collections values (10, 'COLL', 'Collection', null)");
 
-  for (let index = 1; index <= count; index += 1) {
-    const parentId = index;
-    const attachmentId = 1000 + index;
-    const parentKey = `PARENT_${index}`;
-    const attachmentKey = `ATT_${index}`;
-    const filename = `paper-${index}.pdf`;
-    const storageDir = path.join(dataDir, 'storage', attachmentKey);
+      const insertItem = db.prepare("insert into items values (?, ?, ?, '2026-01-01')");
+      const insertAttachment = db.prepare("insert into itemAttachments values (?, ?, 'application/pdf', ?)");
+      const insertCollectionItem = db.prepare('insert into collectionItems values (10, ?)');
+      const insertValue = db.prepare('insert into itemDataValues values (?, ?)');
+      const insertTitle = db.prepare('insert into itemData values (?, 1, ?)');
 
-    mkdirSync(storageDir, { recursive: true });
-    writeFileSync(path.join(storageDir, filename), '%PDF-1.7\n');
+      for (let index = 1; index <= count; index += 1) {
+        const parentId = index;
+        const attachmentId = 1000 + index;
+        const parentKey = `PARENT_${index}`;
+        const attachmentKey = `ATT_${index}`;
+        const filename = `paper-${index}.pdf`;
+        const storageDir = path.join(dataDir, 'storage', attachmentKey);
 
-    db.exec(`insert into items values (${parentId}, '${parentKey}', 1, '2026-01-01')`);
-    db.exec(`insert into items values (${attachmentId}, '${attachmentKey}', 2, '2026-01-01')`);
-    db.exec(`insert into itemAttachments values (${attachmentId}, ${parentId}, 'application/pdf', 'storage:${filename}')`);
-    db.exec(`insert into collectionItems values (10, ${parentId})`);
-    db.exec(`insert into itemDataValues values (${index}, 'Paper ${index}')`);
-    db.exec(`insert into itemData values (${parentId}, 1, ${index})`);
+        mkdirSync(storageDir, { recursive: true });
+        writeFileSync(path.join(storageDir, filename), '%PDF-1.7\n');
+
+        insertItem.run(parentId, parentKey, 1);
+        insertItem.run(attachmentId, attachmentKey, 2);
+        insertAttachment.run(attachmentId, parentId, `storage:${filename}`);
+        insertCollectionItem.run(parentId);
+        insertValue.run(index, `Paper ${index}`);
+        insertTitle.run(parentId, index);
+      }
+
+      db.exec("insert into deletedItems values (1001, '2026-01-02')");
+    });
+  } finally {
+    db.close();
   }
-
-  db.exec("insert into deletedItems values (1001, '2026-01-02')");
-  db.close();
 
   return dataDir;
 }

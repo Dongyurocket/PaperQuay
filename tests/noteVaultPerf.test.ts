@@ -9,7 +9,7 @@ import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 // 1000 文件 vault 同步的结构性让出守卫与停顿基准。
 // 默认并行 `npm test` 只断言确定性的结构响应不变量（分片让出次数、单批 IO 上限、
 // 有界同步热路径、1000 文件扫描完整性与事件循环调度穿插），彻底消除并发负载下的
-// 毫秒抖动；严格毫秒停顿预算（< 16ms / < 24ms）归入 PAPERQUAY_PERF=1 独立基准。
+// 毫秒抖动；严格毫秒停顿预算（< 16ms / ≤ 50ms）归入 PAPERQUAY_PERF=1 独立基准。
 const require = createRequire(import.meta.url);
 const {
   createNoteVault,
@@ -200,7 +200,7 @@ test('structural: 1000 文件后台驱动按 ASYNC_CHUNK_IO 切片让出且同�
   assert.ok(mixedMaxChunk <= ASYNC_CHUNK_IO);
 });
 
-async function measureRealSync() {
+test('structural: 真实 1000 文件后台同步完成计数正确并在批次间持续让出事件循环', async () => {
   const { dir, vaultDir, noteStore, vault } = setup();
   try {
     await vault.syncNow();
@@ -217,7 +217,7 @@ async function measureRealSync() {
       setImmediate(() => {
         if (!active) return;
         immediateTurns += 1;
-        pumpImmediate();
+        if (immediateTurns < 10) pumpImmediate();
       });
     };
     const timer = setInterval(() => {
@@ -225,8 +225,8 @@ async function measureRealSync() {
     }, 5);
     pumpImmediate();
 
-    const monitor = monitorEventLoopDelay({ resolution: 1 });
-    monitor.enable();
+    const monitor = PERF_MODE ? monitorEventLoopDelay({ resolution: 1 }) : undefined;
+    monitor?.enable();
     const started = performance.now();
     let stats: any;
     try {
@@ -236,32 +236,32 @@ async function measureRealSync() {
     } finally {
       active = false;
       clearInterval(timer);
-      monitor.disable();
+      monitor?.disable();
     }
-    const totalMs = performance.now() - started;
-    const maxStallMs = monitor.max / 1e6;
-    const meanStallMs = monitor.mean / 1e6;
-
+    const syncMs = performance.now() - started;
     assert.equal(stats.created, count);
     assert.equal(stats.cancelled, false);
     assert.equal(readdirSync(vaultDir).filter((name) => name.endsWith('.md')).length, count);
-    return { totalMs, maxStallMs, meanStallMs, immediateTurns, timerTicks };
+    assert.ok(
+      immediateTurns >= 10,
+      `expected repeated event-loop yields during 1000-file sync, got ${immediateTurns} setImmediate turns`,
+    );
+    assert.ok(
+      timerTicks >= 1,
+      `expected timers to fire between batches during 1000-file sync, got ${timerTicks} timer ticks`,
+    );
+    if (monitor) {
+      const maxStallMs = monitor.max / 1e6;
+      console.log(
+        `[noteVault real perf] files=${count} total=${syncMs.toFixed(1)}ms ` +
+        `maxEventLoopDelay=${maxStallMs.toFixed(2)}ms mean=${(monitor.mean / 1e6).toFixed(2)}ms`,
+      );
+      assert.ok(maxStallMs <= 50, `expected real-fs max event-loop stall <= 50ms, got ${maxStallMs}ms`);
+    }
   } finally {
     noteStore.close();
     cleanupDir(dir);
   }
-}
-
-test('structural: 真实 1000 文件后台同步完成计数正确并在批次间持续让出事件循环', async () => {
-  const measured = await measureRealSync();
-  assert.ok(
-    measured.immediateTurns >= 10,
-    `expected repeated event-loop yields during 1000-file sync, got ${measured.immediateTurns} setImmediate turns`,
-  );
-  assert.ok(
-    measured.timerTicks >= 1,
-    `expected timers to fire between batches during 1000-file sync, got ${measured.timerTicks} timer ticks`,
-  );
 });
 
 test('perf: 1000 文件假 IO 驱动的最大事件循环停顿 < 16ms（PAPERQUAY_PERF=1）', {
@@ -273,35 +273,14 @@ test('perf: 1000 文件假 IO 驱动的最大事件循环停顿 < 16ms（PAPERQU
   // 预热：让 JIT 与首轮 GC 落在测量窗口外。
   await measureDriverOnce(100, 0.2);
 
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const measured = await measureDriverOnce();
-    assert.deepEqual(measured.result, { files: 1000 });
-    assert.equal(measured.stats.cancelled, false);
-    console.log(
-      `[noteVault driver perf] attempt=${attempt + 1} files=1000 ioOps=2000 chunk=${ASYNC_CHUNK_IO} ` +
-      `total=${measured.totalMs.toFixed(1)}ms maxEventLoopDelay=${measured.maxStallMs.toFixed(2)}ms ` +
-      `mean=${measured.meanStallMs.toFixed(2)}ms maxChunkSegment=${measured.maxChunkCpuMs.toFixed(2)}ms`,
-    );
-    if (measured.maxChunkCpuMs < 16 && measured.maxStallMs < 16) return;
-  }
-  assert.fail('expected max chunk / event-loop stall < 16ms within 3 attempts');
-});
-
-test('perf: 真实 1000 文件后台同步的事件循环停顿有界（PAPERQUAY_PERF=1，上限 50ms）', {
-  skip: PERF_MODE ? false : 'set PAPERQUAY_PERF=1 to run strict wall-clock real-fs latency budgets',
-}, async () => {
-  const attempts: Array<{ totalMs: number; maxStallMs: number; meanStallMs: number }> = [];
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const measured = await measureRealSync();
-    attempts.push(measured);
-    console.log(
-      `[noteVault real perf] attempt=${attempt + 1} files=1000 total=${measured.totalMs.toFixed(1)}ms ` +
-      `maxEventLoopDelay=${measured.maxStallMs.toFixed(2)}ms mean=${measured.meanStallMs.toFixed(2)}ms`,
-    );
-    if (measured.maxStallMs <= 50) return;
-  }
-  assert.fail(
-    `expected real-fs max event-loop stall <= 50ms within 3 attempts, got ` +
-    attempts.map((attempt) => `${attempt.maxStallMs.toFixed(2)}ms`).join(', '),
+  const measured = await measureDriverOnce();
+  assert.deepEqual(measured.result, { files: 1000 });
+  assert.equal(measured.stats.cancelled, false);
+  console.log(
+    `[noteVault driver perf] files=1000 ioOps=2000 chunk=${ASYNC_CHUNK_IO} ` +
+    `total=${measured.totalMs.toFixed(1)}ms maxEventLoopDelay=${measured.maxStallMs.toFixed(2)}ms ` +
+    `mean=${measured.meanStallMs.toFixed(2)}ms maxChunkSegment=${measured.maxChunkCpuMs.toFixed(2)}ms`,
   );
+  assert.ok(measured.maxChunkCpuMs < 16, `expected max chunk < 16ms, got ${measured.maxChunkCpuMs}ms`);
+  assert.ok(measured.maxStallMs < 16, `expected max stall < 16ms, got ${measured.maxStallMs}ms`);
 });

@@ -474,13 +474,16 @@ test('layout requests preserve node type/size/degree and edge type/weight', asyn
     runFallback: () => [],
   });
 
-  void client.requestLayout(
+  const pending = client.requestLayout(
     [{ id: 'paper:a', type: 'paper', size: 42, degree: 7, x: 1, y: 2 }],
     [{ source: 'paper:a', target: 'paper:b', type: 'related_by_embedding', weight: 0.8 }],
     { forces: { gravity: 0.4, repulsion: 12, edgeLength: 200 }, packComponents: false, incremental: true },
   );
 
-  const [message] = worker.messages as Array<{ request: GraphLayoutRequestPayload }>;
+  const [message] = worker.messages as Array<{ id: number; request: GraphLayoutRequestPayload }>;
+  worker.respond({ id: message.id, protocol: GRAPH_LAYOUT_WORKER_PROTOCOL, ok: true, positions: [] });
+  await pending;
+  client.dispose();
   assert.deepEqual(message.request.nodes[0], {
     id: 'paper:a', type: 'paper', size: 42, degree: 7, x: 1, y: 2,
   });

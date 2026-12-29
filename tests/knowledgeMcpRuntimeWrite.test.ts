@@ -1,31 +1,26 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fixtureDir } from './support/mcpFixture.ts';
 
 const require = createRequire(import.meta.url);
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 const { createLibraryStore } = require('../electron/backend/libraryStore.cjs');
 const { readExternalWriteMarker } = require('../electron/backend/externalWriteMarker.cjs');
 
-function cleanupDir(dir: string) {
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
-  } catch (error: any) {
-    console.warn(`cleanup skipped for ${dir}: ${error?.code ?? error}`);
-  }
-}
-
-function setupFixture({ running = true } = {}) {
-  const dir = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-runtime-'));
+function setupFixture(t: TestContext, { running = true } = {}) {
+  const dir = fixtureDir(t, 'paperquay-mcp-runtime-');
   const storageDir = path.join(dir, 'storage');
   const store = createLibraryStore({ dataDir: dir, libraryDatabasePath: path.join(dir, 'paperquay-library.sqlite') });
-  const library = store.load();
-  library.settings.storageDir = storageDir;
-  store.save(library);
-  store.close();
+  try {
+    const library = store.load();
+    library.settings.storageDir = storageDir;
+    store.save(library);
+  } finally {
+    store.close();
+  }
 
   const service = new PaperQuayKnowledgeService({ dataDir: dir, isAppRunning: () => running });
   return { dir, storageDir, service, storeFactory: () => createLibraryStore({ dataDir: dir, libraryDatabasePath: path.join(dir, 'paperquay-library.sqlite') }) };
@@ -37,10 +32,10 @@ function writeFakePdf(dir: string, name: string, marker = name): string {
   return filePath;
 }
 
-test('runtime write: update_paper requires a version and rejects stale versions with PAPER_CONFLICT', () => {
-  const { dir, service } = setupFixture();
-  const pdfPath = writeFakePdf(dir, 'a.pdf');
+test('runtime write: update_paper requires a version and rejects stale versions with PAPER_CONFLICT', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfPath = writeFakePdf(dir, 'a.pdf');
     const paperId = service.importPdfs({ paths: [pdfPath], allowWhileAppRunning: true }).imported[0].id;
     const before = service.getPaperDetails({ paperId });
     assert.ok(before.updatedAt > 0);
@@ -73,12 +68,12 @@ test('runtime write: update_paper requires a version and rejects stale versions 
       },
     );
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('runtime write: set_paper_categories is all-or-nothing across per-paper versions', () => {
-  const { dir, service } = setupFixture();
+test('runtime write: set_paper_categories is all-or-nothing across per-paper versions', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
     const paperA = service.importPdfs({ paths: [writeFakePdf(dir, 'a.pdf')], allowWhileAppRunning: true }).imported[0];
     const paperB = service.importPdfs({ paths: [writeFakePdf(dir, 'b.pdf')], allowWhileAppRunning: true }).imported[0];
@@ -115,15 +110,15 @@ test('runtime write: set_paper_categories is all-or-nothing across per-paper ver
       (error: any) => error.code === 'PAPER_CONFLICT' && /requires expectedUpdatedAt/.test(error.message),
     );
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('runtime write: duplicate import reports existingPaperId only and never appends categories', () => {
-  const { dir, service } = setupFixture();
-  const first = writeFakePdf(dir, 'a.pdf', 'same-bytes');
-  const second = writeFakePdf(dir, 'b.pdf', 'same-bytes');
+test('runtime write: duplicate import reports existingPaperId only and never appends categories', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const first = writeFakePdf(dir, 'a.pdf', 'same-bytes');
+    const second = writeFakePdf(dir, 'b.pdf', 'same-bytes');
     const paperId = service.importPdfs({ paths: [first], allowWhileAppRunning: true }).imported[0].id;
     const categoryId = service.manageCategory({ action: 'create', name: 'Later', allowWhileAppRunning: true }).category.id;
 
@@ -132,12 +127,12 @@ test('runtime write: duplicate import reports existingPaperId only and never app
     assert.equal(duplicate.duplicates[0].existingPaperId, paperId);
     assert.deepEqual(service.getPaperDetails({ paperId }).categoryIds, []);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('runtime write: delete preview version is enforced and partial file selection is honored', () => {
-  const { dir, service } = setupFixture();
+test('runtime write: delete preview version is enforced and partial file selection is honored', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
     const paperA = service.importPdfs({ paths: [writeFakePdf(dir, 'a.pdf')], allowWhileAppRunning: true }).imported[0];
     const paperB = service.importPdfs({ paths: [writeFakePdf(dir, 'b.pdf')], allowWhileAppRunning: true }).imported[0];
@@ -181,21 +176,24 @@ test('runtime write: delete preview version is enforced and partial file selecti
       /Paper does not exist/,
     );
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('runtime write: shared and unmanaged attachment files are never deleted', () => {
-  const { dir, service, storeFactory } = setupFixture();
+test('runtime write: shared and unmanaged attachment files are never deleted', (t) => {
+  const { dir, service, storeFactory } = setupFixture(t);
   try {
     const paperA = service.importPdfs({ paths: [writeFakePdf(dir, 'a.pdf')], allowWhileAppRunning: true }).imported[0];
     const paperB = service.importPdfs({ paths: [writeFakePdf(dir, 'b.pdf')], allowWhileAppRunning: true }).imported[0];
 
     const store = storeFactory();
-    const savedB = store.getPaper(paperB.id);
-    savedB.attachments[0].storedPath = paperA.storedPath;
-    store.savePaper(savedB);
-    store.close();
+    try {
+      const savedB = store.getPaper(paperB.id);
+      savedB.attachments[0].storedPath = paperA.storedPath;
+      store.savePaper(savedB);
+    } finally {
+      store.close();
+    }
 
     const preview = service.previewDeletePapers({ paperIds: [paperA.id], deleteFiles: true });
     assert.equal(preview.summary.sharedFileCount, 1);
@@ -210,12 +208,12 @@ test('runtime write: shared and unmanaged attachment files are never deleted', (
     assert.equal(removed.deletedFileCount, 0);
     assert.equal(existsSync(paperA.storedPath), true);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('runtime write: category cascade validates every affected version', () => {
-  const { dir, service } = setupFixture();
+test('runtime write: category cascade validates every affected version', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
     const parent = service.manageCategory({ action: 'create', name: 'Parent', allowWhileAppRunning: true }).category.id;
     const child = service.manageCategory({ action: 'create', name: 'Child', parentId: parent, allowWhileAppRunning: true }).category.id;
@@ -259,12 +257,12 @@ test('runtime write: category cascade validates every affected version', () => {
     assert.deepEqual(removed.affectedPaperIds, [paperId]);
     assert.deepEqual(service.getPaperDetails({ paperId }).categoryIds, []);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('runtime write: external write marker records library revisions', () => {
-  const { dir, service } = setupFixture();
+test('runtime write: external write marker records library revisions', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
     const before = readExternalWriteMarker(dir).state.library.revision;
     const paperId = service.importPdfs({ paths: [writeFakePdf(dir, 'a.pdf')], allowWhileAppRunning: true }).imported[0].id;
@@ -274,12 +272,12 @@ test('runtime write: external write marker records library revisions', () => {
     service.updatePaper({ paperId, title: 'Next', expectedUpdatedAt: details.updatedAt, allowWhileAppRunning: true });
     assert.equal(readExternalWriteMarker(dir).state.library.revision, afterImport + 1);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('desktop metadata save detects a stale form snapshot after an MCP write', async () => {
-  const { dir, service } = setupFixture({ running: false });
+test('desktop metadata save detects a stale form snapshot after an MCP write', async (t) => {
+  const { dir, service } = setupFixture(t, { running: false });
   try {
     const paperId = service.importPdfs({ paths: [writeFakePdf(dir, 'a.pdf')] }).imported[0].id;
     const formSnapshot = service.getPaperDetails({ paperId });
@@ -300,35 +298,38 @@ test('desktop metadata save detects a stale form snapshot after an MCP write', a
     };
     const libraryCommands = require('../electron/backend/libraryCommands.cjs');
     const desktopStore = createLibraryStore(appPaths);
-    const commands = libraryCommands.createLibraryCommands({ appPaths, store: desktopStore });
+    try {
+      const commands = libraryCommands.createLibraryCommands({ appPaths, store: desktopStore });
 
-    await assert.rejects(
-      () => commands.library_update_paper({
-        request: {
-          paperId,
-          title: 'Desktop stale save',
-          abstractText: null,
-          expectedUpdatedAt: formSnapshot.updatedAt,
-        },
-      }),
-      (error: any) => /PAPER_CONFLICT/.test(String(error?.message || error)),
-    );
+      await assert.rejects(
+        () => commands.library_update_paper({
+          request: {
+            paperId,
+            title: 'Desktop stale save',
+            abstractText: null,
+            expectedUpdatedAt: formSnapshot.updatedAt,
+          },
+        }),
+        (error: any) => /PAPER_CONFLICT/.test(String(error?.message || error)),
+      );
 
-    const fresh = service.getPaperDetails({ paperId });
-    assert.equal(fresh.abstractText, 'MCP wrote this abstract');
-    const saved = await commands.library_update_paper({
-      request: { paperId, title: 'Desktop save', expectedUpdatedAt: fresh.updatedAt },
-    });
-    assert.equal(saved.title, 'Desktop save');
-    assert.equal(service.getPaperDetails({ paperId }).abstractText, 'MCP wrote this abstract');
-    desktopStore.close();
+      const fresh = service.getPaperDetails({ paperId });
+      assert.equal(fresh.abstractText, 'MCP wrote this abstract');
+      const saved = await commands.library_update_paper({
+        request: { paperId, title: 'Desktop save', expectedUpdatedAt: fresh.updatedAt },
+      });
+      assert.equal(saved.title, 'Desktop save');
+      assert.equal(service.getPaperDetails({ paperId }).abstractText, 'MCP wrote this abstract');
+    } finally {
+      desktopStore.close();
+    }
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('preview delete: missing library database returns an empty preview without creating it', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'paperquay-mcp-preview-missing-'));
+test('preview delete: missing library database returns an empty preview without creating it', (t) => {
+  const dir = fixtureDir(t, 'paperquay-mcp-preview-missing-');
   const service = new PaperQuayKnowledgeService({ dataDir: dir, isAppRunning: () => false });
   const dbPath = path.join(dir, 'paperquay-library.sqlite');
   try {
@@ -339,12 +340,12 @@ test('preview delete: missing library database returns an empty preview without 
     assert.equal(preview.summary.paperCount, 0);
     assert.equal(existsSync(dbPath), false);
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('preview delete: opens the library read-only and never migrates or writes it', () => {
-  const { dir, service } = setupFixture();
+test('preview delete: opens the library read-only and never migrates or writes it', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
     const imported = service.importPdfs({
       paths: [writeFakePdf(dir, 'preview.pdf')],
@@ -355,8 +356,11 @@ test('preview delete: opens the library read-only and never migrates or writes i
 
     // 可写连接会补建 schema；删掉 initialized 标记后，只有只读路径才能保持这张表缺失。
     const raw = new DatabaseSync(dbPath);
-    raw.exec('DROP TABLE library_meta');
-    raw.close();
+    try {
+      raw.exec('DROP TABLE library_meta');
+    } finally {
+      raw.close();
+    }
 
     const before = readFileSync(dbPath);
     const preview = service.previewDeletePapers({ paperIds: [imported.id] });
@@ -365,20 +369,23 @@ test('preview delete: opens the library read-only and never migrates or writes i
     assert.equal(existsSync(`${dbPath}-journal`), false);
 
     const check = new DatabaseSync(dbPath, { readOnly: true });
-    const meta = check.prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'library_meta'",
-    ).get();
-    check.close();
-    assert.equal(meta, undefined);
+    try {
+      const meta = check.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'library_meta'",
+      ).get();
+      assert.equal(meta, undefined);
+    } finally {
+      check.close();
+    }
   } finally {
-    cleanupDir(dir);
+    service.close();
   }
 });
 
-test('runtime write: update_paper ragEnabled enforces expectedUpdatedAt and preserves rag_enabled on conflict', () => {
-  const { dir, service } = setupFixture();
-  const pdfPath = writeFakePdf(dir, 'rag-version.pdf');
+test('runtime write: update_paper ragEnabled enforces expectedUpdatedAt and preserves rag_enabled on conflict', (t) => {
+  const { dir, service } = setupFixture(t);
   try {
+    const pdfPath = writeFakePdf(dir, 'rag-version.pdf');
     const paperId = service.importPdfs({ paths: [pdfPath], allowWhileAppRunning: true }).imported[0].id;
     const before = service.getPaperDetails({ paperId });
     assert.equal(before.ragEnabled, true);
@@ -411,6 +418,5 @@ test('runtime write: update_paper ragEnabled enforces expectedUpdatedAt and pres
     assert.equal(service.getPaperDetails({ paperId }).ragEnabled, false);
   } finally {
     service.close();
-    cleanupDir(dir);
   }
 });

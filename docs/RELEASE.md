@@ -8,8 +8,8 @@
 - `CHANGELOG.md` 已新增本版本条目。
 - `.github/release-notes.md` 已改为本次实际变更（`{{VERSION}}` 为版本占位符），否则 Release 会沿用上一版说明。
 - 活文档版本头与关键变更已同步（如 `docs/MCP_AGENT_INTEGRATION.md`、`docs/USER_MANUAL.zh-CN.md`、`docs/architecture/*.md`、`README.md`、`README_EN.md`）。
-- `npm ci`、`npm audit --omit=dev --audit-level=high`、`npm run lint`（`--max-warnings 0`，0 error / 0 warning）、`npm run typecheck`（七个 tsc 项目，含 `electron/` + `bin/` + `src/shared/` 100% `checkJs` 与 `tsconfig.scripts.json`）、`npm run build`、`npm test`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`（以及本机 `npm run mcp:doctor`）与无头 UI/无障碍冒烟（`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`）通过（确认 `schemaVersion: 2` bundle 源码图、免 `env` 启动器、工具数与文档版本头一致）。Windows 构建报 `Access is denied` 时，按 [DEVELOPMENT.zh-CN.md](./DEVELOPMENT.zh-CN.md#windows-构建报-access-is-denied) 把 `TEMP`/`TMP` 指到仓库内目录。
-- 涉及 `skills/` 更新时，先运行 `npm run skills:sync`（本机多目录可加 `-- --all`），并确认 `npm run skills:check` 与 `node --test tests/skillsContract.test.mjs` 通过。
+- 在 Windows 检出目录安装依赖后，运行一次 `npm run release:preflight`。脚本检查锁文件的两个版本字段和发布说明，运行快测，按正式版至候选的差异与本地改动追加专项，并打印待 CI、待安装版验证的项目。只预览清单可运行 `npm run release:preflight -- -ListOnly`。日常使用 `npm run test:quick`，需要本地全量验证时使用 `.\scripts\Run-Checks.ps1`。
+- 涉及 MCP 时校验 bundle 和严格 doctor。涉及 skills 时校验两份契约测试和 `skills:check`，同步本机目标需单独授权。
 - 在 Windows 安装包上完成核心回归：启动、打开已有论文、导入 PDF、打开笔记、设置页和退出。验证使用 `--user-data-dir=<空目录>` 或一次性数据副本，不写入真实文库。
 - 涉及备份或恢复的改动：额外做一次导出与导入 smoke，包内含 MinerU 缓存和源机上打开过的 PDF，确认恢复后两者都能打开。
 - 没有提交 API key、数据库、PDF、解析结果或构建产物。
@@ -25,16 +25,32 @@ git tag vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-`.github/workflows/release.yml` 在推送 `v*`（或历史 `app-v*`）标签时运行（也可手动触发，此时默认生成 `v<package.json version>` 标签），包含四个作业：
+`.github/workflows/release.yml` 由 `v*`、历史 `app-v*` 标签或手动运行触发。手动从分支运行时，使用检出提交和 `v<package.json version>`。已有同名标签必须指向该提交。
 
-1. `verify`（`windows-latest`、Node.js 24）：打包前先断言标签版本与 `package.json` / `package-lock.json` 一致，再依次运行 `npm ci`、`npm audit --omit=dev --audit-level=high`、`npm run lint`、`npm run typecheck`、`npm run preload:bundle`、`npx vite build`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm test` 与无头 UI/无障碍冒烟（`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`）。
-2. `create-release`（`ubuntu-latest`，`needs: verify`）：创建或复用同名 Draft Release，标题为 `PaperQuay vX.Y.Z`，正文取自 `.github/release-notes.md`；若同名正式非 Draft Release 已存在则拒绝静默覆盖（除非手动 `workflow_dispatch` 传 `allow_overwrite=true`）。
-3. `build-electron`（`windows-latest`、Node.js 24）：运行 `npm ci`、`npm run build` 和 `node electron/build.cjs --win --x64 --publish never`（自动执行 `bundlePreload`、`bundleMcp` 与 `afterPack` 断言），上传 `.exe`（及 `.msi`，如有）、`.blockmap` 和 `stable.yml`，并删除旧的 `latest*.yml`。
-4. `publish-release`（`ubuntu-latest`）：待 `verify` 与 `build-electron` 全部成功后将 Draft 转为正式发布。
+1. `select-build` 在只读作业中解析标签及实际提交，查本仓库的 `build.yml`。只有 `push` 到 `main`、完整 SHA 一致、最新适用尝试成功且每个必需步骤成功，才进入复用分支。摘要给出 SHA、原因、Build 链接、尝试次数。
+2. `verify` 每次都核对标签、包与锁文件版本、发布说明和活文档，并按锁文件执行当次生产依赖 audit。有较早正式版时，还会对照该版发布说明正文。只有全量分支需要安装开发依赖并执行 lint、类型、构建、MCP bundle 与严格 doctor、默认并行套件、axe、MinerU 排版和离线桌面旅程。
+3. `create-release` 在验证成功后创建或复用草稿。正式 Release 的覆盖仍须手动指定 `allow_overwrite=true`。
+4. `build-electron` 针对已验证提交生成 Windows x64 安装包，执行 `afterPack`、适用的升级检查，再上传安装器、blockmap 和 `stable.yml`。
+5. `publish-release` 在验证与安装包作业成功后发布。只读的 `release-metrics` 汇总本次运行的测量结果。
 
-标签发布会从最近正式版验证升级，手动发布可在 `upgrade_from` 指定旧版本。Windows runner 先校验并安装旧版，再运行候选安装包，确认原安装目录中的应用已升级。该检查在上传候选安装包之前执行。
+| 判定时的 Build 状态 | Release 行为 |
+| --- | --- |
+| 最新可信尝试及必需步骤全部通过 | 复用这次源码门禁。手动输入 `force_full_verify=true` 可改走全量。 |
+| 暂未发现，或已排队、运行中 | 首次未发现时重查最多 60 秒。已发现的运行最多等待 25 分钟，到期执行全量。 |
+| SHA、仓库、分支或事件不匹配，关键步骤跳过，作业取消或 Actions 查询失败 | 执行完整 `verify`，新验证成功后才打包。 |
+| 可信 Build 已失败，或现有标签与提交不符 | 阻断发布。摘要提供失败步骤或对应的运行尝试。修复后重新验证。 |
+
+标签发布会按发布时间查找低于候选版本、具有 Windows x64 安装器和可核对摘要的正式版。首次正式发布会在摘要中标明升级检查不适用。已有旧正式版却无法取得可验证的安装器时，流程会报错。手动发布可用 `upgrade_from` 指定旧版本，留空时摘要会记录升级未执行。Windows runner 校验并安装旧版，运行候选安装包，核对原安装目录内的应用版本，再上传候选资产。
+
+候选安装包摘要记录文件名、打包及 `afterPack` 结果和实际升级状态。安装版启动、导入 PDF、打开笔记和设置页需使用该安装版的 `PaperQuay.exe --user-data-dir=<空目录>` 验证，并将结果与版本、提交、安装包文件名一起记入本次发布记录。源码桌面旅程的证据见 `verify:desktop` 作业日志。
 
 发布后发现说明有误，可直接在 GitHub 页面编辑 Release。若先发布、再由用户安装后验收，应在发布说明中逐项列出未完成的桌面验证；旧版本或诊断包截图不能作为新安装版通过的证据。
+
+## 首五次发布复盘
+
+上线后对照前五次 Release 的 `Release measurements` 摘要。目标是普通发版一次本地预检、同一提交一次远端全套，每份候选安装包有独立验收记录。摘要统计同提交的 `main` Build 和本次 Release 的各次尝试，列出实际启动的全套测试次数、判定原因、已完成 Windows 作业耗时之和、从工作流触发到正式发布的墙钟时长，以及首个失败或取消的步骤。手动触发另行标明。观察时仍运行的 Build 会附链接，待其完成后补录。
+
+若发现错误复用或关键步骤缺失，手动发版时指定 `force_full_verify=true`，并修复判定和对应契约测试。
 
 ## 更新源
 

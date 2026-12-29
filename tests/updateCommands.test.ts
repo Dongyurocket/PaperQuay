@@ -428,7 +428,12 @@ test('GitHub build and release workflows enforce permissions, npm audit, verify-
   const normalizeNeeds = (value: unknown): string[] =>
     Array.isArray(value) ? value.map(String) : value ? [String(value)] : [];
 
-  assert.deepEqual(normalizeNeeds(jobs.verify?.needs), []);
+  const selector = jobs['select-build'];
+  assert.deepEqual(selector.permissions, { contents: 'read', actions: 'read' });
+  assert.deepEqual(normalizeNeeds(jobs.verify?.needs), ['select-build']);
+  const force = releaseWorkflow.on.workflow_dispatch.inputs.force_full_verify;
+  assert.equal(force.type, 'boolean');
+  assert.equal(force.default, false);
   assert.deepEqual(normalizeNeeds(jobs['create-release']?.needs), ['verify']);
   assert.deepEqual(normalizeNeeds(jobs['build-electron']?.needs), ['verify', 'create-release']);
   assert.deepEqual(normalizeNeeds(jobs['publish-release']?.needs), ['verify', 'create-release', 'build-electron']);
@@ -438,8 +443,21 @@ test('GitHub build and release workflows enforce permissions, npm audit, verify-
   assert.ok(tagTriggers.includes('app-v*'), 'release.yml should keep backward compatibility with legacy app-v* tags');
 
   const verifySteps: any[] = jobs.verify?.steps ?? [];
+  for (const command of [
+    'npm ci', 'node node_modules/electron/install.js', 'npm run lint', 'npm run typecheck', 'npm run preload:bundle',
+    'npx vite build', 'npm run mcp:bundle', 'node scripts/mcp-doctor.cjs --ci', 'npm test',
+    'node --test tests/axeAudit.test.mjs', 'node --test tests/mineruReaderLayout.test.mjs', 'npm run verify:desktop',
+  ]) {
+    assert.equal(verifySteps.find(step => step.run === command)?.if, "needs.select-build.outputs.mode != 'reuse'", command);
+  }
+  for (const name of ['Verify release version consistency', 'Verify candidate release notes', 'Verify living doc versions',
+    'Setup Node', 'Audit production dependencies (high/critical)']) {
+    const step = verifySteps.find(step => step.name === name);
+    assert.ok(step);
+    assert.equal(step.if, undefined, name);
+  }
   const verifyInstallIdx = verifySteps.findIndex((step) => step.run === 'npm ci');
-  const verifyAuditIdx = verifySteps.findIndex((step) => step.run === 'npm audit --omit=dev --audit-level=high');
+  const verifyAuditIdx = verifySteps.findIndex((step) => step.run === 'npm audit --package-lock-only --omit=dev --audit-level=high');
   assert.ok(verifyInstallIdx >= 0, 'release.yml verify job should run npm ci');
   assert.ok(verifyAuditIdx > verifyInstallIdx, 'release.yml verify job should run production npm audit after npm ci');
 

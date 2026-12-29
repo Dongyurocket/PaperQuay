@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { exerciseRelationWriters } from './support/graphRelationConcurrency.mjs';
 import { createRequire } from 'node:module';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -401,61 +401,108 @@ test('failed atomic writes keep the previous relation store and leave no temp fi
   }
 });
 
-test('concurrent relation writes stay atomic and readable', async () => {
+async function graphFixture() {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'paperquay-graph-concurrent-'));
-  const utilsPath = require.resolve('../electron/backend/utils.cjs');
-  try {
-    const relationPath = path.join(dir, RELATION_FILE);
-    const childScript = [
-      "const { writeJsonSync } = require(process.argv[1]);",
-      "const filePath = process.argv[2];",
-      "const tag = process.argv[3];",
-      "const blob = tag.repeat(48000);",
-      "for (let index = 0; index < 150; index += 1) {",
-      "  writeJsonSync(filePath, { version: 1, relations: [{ id: tag + '-' + index, blob }] });",
-      "}",
-    ].join('\n');
-    const runWriter = (tag) => new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ['-e', childScript, utilsPath, relationPath, tag], {
-        timeout: 60_000,
-        stdio: ['ignore', 'ignore', 'pipe'],
-      });
-      let stderr = '';
-      child.stderr.on('data', (chunk) => { stderr += chunk; });
-      child.on('error', reject);
-      child.on('exit', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`writer ${tag} exited with ${code}: ${stderr}`));
-      });
-    });
+  return path.join(dir, RELATION_FILE);
+}
 
-    let running = true;
-    const writers = Promise.all([runWriter('a'), runWriter('b')]).finally(() => { running = false; });
-    const parseErrors = [];
-    let reads = 0;
-    while (running) {
-      try {
-        JSON.parse(await readFile(relationPath, 'utf8'));
-        reads += 1;
-      } catch (error) {
-        if (error.code !== 'ENOENT') parseErrors.push(error.message);
-      }
-      // 固定 4ms 延时改为让出一个 I/O 回合：读循环不需要与写入端约定节奏，
-      // 只要在两个写进程存活期间持续观察即可。
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    await writers;
-
-    assert.equal(parseErrors.length, 0, `observed partial writes: ${parseErrors.slice(0, 3).join(' | ')}`);
-    assert.ok(reads > 0, 'the reader must observe the file while writers are active');
-    const persisted = JSON.parse(await readFile(relationPath, 'utf8'));
-    assert.equal(persisted.relations.length, 1);
-    assert.match(persisted.relations[0].id, /^[ab]-\d+$/);
-    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith('.tmp')), []);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test('concurrent relation writes stay atomic and readable', async t => {
+  await exerciseRelationWriters(t.name, await graphFixture());
 });
+
+for (const [scenario, stage, code] of [
+  ['startup', 'writer-start', 'ENOENT'],
+  ['nonzero', 'writer-exit', 'ENOENT'],
+  ['timeout', 'timeout', 'ETIMEDOUT'],
+  ['disappeared', 'read', 'ENOENT'],
+  ['open reports missing with file present', 'read', 'ENOENT'],
+  ['read failure', 'read', 'EPERM'],
+  ['invalid JSON and cleanup failure', 'parse', undefined],
+]) {
+  test(`graph writer fault: ${scenario}`, async t => {
+    const file = await graphFixture();
+    const events = [];
+    const options = {
+      modes: { a: 'stall', b: 'keep-writing' },
+      observe: (name, details) => events.push({ name, ...details }),
+    };
+    if (scenario === 'startup') options.modes.a = 'missing-executable';
+    if (scenario === 'nonzero') options.modes.a = 'fail-after-peer-write';
+    if (scenario === 'timeout') options.timeoutMs = 400;
+    if (stage === 'read') {
+      options.modes = { a: 'stall', b: 'stall' };
+      await writeFile(file, JSON.stringify({ version: 1, relations: [{ id: 'a-0', blob: 'a'.repeat(48000) }] }));
+      let published = false;
+      options.read = async target => {
+        if (published) {
+          if (scenario === 'disappeared') {
+            await rm(target);
+            return readFile(target, 'utf8');
+          }
+          throw Object.assign(new Error(scenario), { code, syscall: 'open', path: target });
+        }
+        const text = await readFile(target, 'utf8');
+        published = true;
+        return text;
+      };
+    }
+    if (stage === 'parse') {
+      options.read = async () => '{';
+      options.remove = async (dir, settings) => {
+        assert.equal(settings.maxRetries, 5);
+        assert.equal(settings.retryDelay, 50);
+        throw Object.assign(new Error('injected cleanup failure'), { syscall: 'rmdir', path: dir });
+      };
+      t.after(() => rm(path.dirname(file), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+    }
+
+    await assert.rejects(exerciseRelationWriters(t.name, file, options), error => {
+      assert.ok(error instanceof AggregateError);
+      const [first] = error.errors;
+      assert.equal(first.context.stage, stage);
+      assert.equal(first.context.code, code);
+      assert.ok(first.context.stack);
+      if (stage.startsWith('writer')) assert.equal(first.context.writer, 'a');
+      if (scenario === 'nonzero') {
+        assert.equal(first.context.syscall, 'rename');
+        assert.equal(first.context.dest, file);
+        assert.equal(first.context.exitCode, 1);
+        assert.match(first.context.stderr, /ENOENT/);
+      }
+      if (stage === 'read') {
+        assert.equal(first.context.published, true);
+        assert.equal(first.context.reads, 1);
+        assert.deepEqual(first.context.writers.map(w => w.writer).sort(), ['a', 'b']);
+        const { fileState, directory } = first.context.observation;
+        if (scenario === 'disappeared') {
+          assert.equal(fileState.code, 'ENOENT');
+          assert.deepEqual(directory.entries, []);
+        } else {
+          assert.ok(fileState.complete && fileState.bytes >= 48000);
+          assert.deepEqual(directory.entries, [path.basename(file)]);
+        }
+      }
+      if (stage === 'parse') {
+        assert.equal(first.context.snapshotText, '{');
+        assert.deepEqual(error.errors.map(e => e.context.stage), ['parse', 'cleanup']);
+      }
+      return true;
+    });
+    const closed = events.filter(e => e.name === 'graph-writer-close');
+    assert.deepEqual(closed.map(e => e.writer).sort(), ['a', 'b']);
+    assert.ok(events.some(e => e.name === 'graph-reader-end'));
+    if (scenario === 'nonzero') {
+      const firstError = events.findIndex(e => e.name === 'graph-error');
+      assert.ok(events.findIndex(e => e.name === 'graph-writer-close' && e.writer === 'b') > firstError);
+    }
+    if (stage === 'parse') {
+      assert.equal(events.at(-1).stage, 'cleanup');
+    } else {
+      assert.equal(events.at(-1).name, 'graph-cleanup');
+      assert.equal(fs.existsSync(path.dirname(file)), false);
+    }
+  });
+}
 
 test('snapshot cache returns the same revision until explicitly invalidated', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'paperquay-graph-cache-'));
