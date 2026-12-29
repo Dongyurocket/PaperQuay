@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.13.1-2563eb?style=flat-square" alt="Version v0.13.1">
+  <img src="https://img.shields.io/badge/version-v0.13.2-2563eb?style=flat-square" alt="Version v0.13.2">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -94,7 +94,7 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 
 ## 近期更新
 
-- **v0.13.1** 重排文献详情，统一 PDF 划词操作，并为科研模式标明素材与范围要求。删除记录默认保留文件，题录与分类一并保存。
+- **v0.13.2** 重排文献详情，统一 PDF 划词操作，并为科研模式标明素材与范围要求。删除记录默认保留文件，题录与分类一并保存。
 
 - **v0.6.22**：阅读器三栏、文库栏宽和浮动问答拖动改为按帧合并的裁剪/合成层预览，释放后单次提交；同步优化 PDF/结构块适配、聊天流式与离屏渲染、图谱偏好持久化。
 - **v0.6.16**：补齐领域词汇表（`GLOSSARY.md`）与 6 份架构决策记录（ADR），新增版本同步脚本、机械门禁测试、全仓 `checkJs` 100% 覆盖与可复跑桌面实机验收套件。

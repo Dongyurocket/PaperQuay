@@ -615,6 +615,7 @@ async function switchWorkspace(client, ariaLabel) {
 
 async function driveLibraryNaming(client, session, logger, evidenceDir) {
   const journey = 'library-naming';
+  const normalizeDialog = '[role="dialog"][aria-labelledby="pdf-filename-normalize-title"]';
   await switchWorkspace(client, '文库');
   const seeded = await ensureFixturePaperImported(client, session, logger, journey);
   const paperId = seeded.id;
@@ -711,15 +712,9 @@ async function driveLibraryNaming(client, session, logger, evidenceDir) {
 
   // 执行规范化并断言 [role="status"] 与磁盘/数据库双侧变化。
   const applyLabel = await clickVisibleButtonByText(client, '执行规范化 (', {
-    selector: '[role="dialog"] button',
+    selector: `${normalizeDialog} button`,
   });
-  const applyStatusText = await client.waitFor(`(() => {
-    ${VISIBILITY_HELPER_JS}
-    const status = [...document.querySelectorAll('[role="dialog"] [role="status"]')].find(__pqIsVisible);
-    if (!status) return null;
-    const text = (status.textContent || '').trim();
-    return (text.includes('规范化完成') || text.includes('已改名')) ? text : null;
-  })()`, { timeoutMs: 20_000, label: 'normalize applied status' });
+  const applyStatusText = await waitForRenameReceipt('规范化完成');
 
   const afterApplyPaper = await client.evaluate(`window.paperquay.invoke('library_get_paper', { paperId: ${JSON.stringify(paperId)} })`);
   const afterApplyAttachment = (afterApplyPaper?.attachments ?? []).find((a) => a.id === originalAttachment.id);
@@ -751,7 +746,6 @@ async function driveLibraryNaming(client, session, logger, evidenceDir) {
   });
 
   // 单篇弹窗只操作本篇。撤销批次从全库文件名整理入口执行。
-  const normalizeDialog = '[role="dialog"][aria-labelledby="pdf-filename-normalize-title"]';
   const closeNormalize = `${normalizeDialog} button[aria-label="关闭"]`;
   await clickVisibleSelector(client, closeNormalize, { description: '关闭单篇文件名整理' });
   if (layout === 'drawer') {
@@ -766,13 +760,7 @@ async function driveLibraryNaming(client, session, logger, evidenceDir) {
   await clickVisibleButtonByText(client, '撤销整理', {
     selector: '[role="dialog"] button',
   });
-  const rollbackStatusText = await client.waitFor(`(() => {
-    ${VISIBILITY_HELPER_JS}
-    const status = [...document.querySelectorAll(${JSON.stringify(`${normalizeDialog} [role="status"]`)})].find(__pqIsVisible);
-    if (!status) return null;
-    const text = (status.textContent || '').trim();
-    return text.includes('已撤销') ? text : null;
-  })()`, { timeoutMs: 20_000, label: 'normalize rollback status' });
+  const rollbackStatusText = await waitForRenameReceipt('已撤销');
 
   const afterRollbackPaper = await client.evaluate(`window.paperquay.invoke('library_get_paper', { paperId: ${JSON.stringify(paperId)} })`);
   const afterRollbackAttachment = (afterRollbackPaper?.attachments ?? []).find((a) => a.id === originalAttachment.id);
@@ -802,6 +790,23 @@ async function driveLibraryNaming(client, session, logger, evidenceDir) {
     selector: '[aria-labelledby="pq-preferences-title"] header button',
   });
   return { journey, status: 'passed', paperId, beforeRenamePath, afterRenamePath };
+
+  async function waitForRenameReceipt(expectedLabel) {
+    try {
+      return await client.waitFor(`(() => {
+        ${VISIBILITY_HELPER_JS}
+        const dialog = document.querySelector(${JSON.stringify(normalizeDialog)});
+        if (!__pqIsVisible(dialog)) return null;
+        const receipt = [...dialog.querySelectorAll('[role="status"]')].find(node =>
+          __pqIsVisible(node) && node.textContent.includes('整理结果') && node.textContent.includes(${JSON.stringify(expectedLabel)})
+        );
+        return receipt?.textContent.trim();
+      })()`, { timeoutMs: 20_000, label: `normalization receipt ${expectedLabel}` });
+    } catch (error) {
+      const dialogText = await client.evaluate(`document.querySelector(${JSON.stringify(normalizeDialog)})?.innerText`);
+      throw new Error(`${error.message}\nNormalization dialog: ${dialogText?.slice(-1500) ?? '(closed)'}`);
+    }
+  }
 }
 
 async function openPaperInReader(client, paperId) {
