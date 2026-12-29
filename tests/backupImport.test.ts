@@ -562,6 +562,27 @@ test('S4: two consecutive imports followed by choosing the earlier pre-import pa
 test('S4: moveDirectory retries EPERM/EBUSY up to 5 attempts without non-atomic cp fallback, and handles EXDEV via sibling .tmp-move-*', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'paperquay-s4-move-'));
   try {
+    // The Windows default has a longer backoff window for handles released after
+    // backend shutdown. Verify that retries beyond the legacy five-attempt window
+    // still keep the rename atomic.
+    const src0 = path.join(root, 'src-long-retry');
+    const dst0 = path.join(root, 'dst-long-retry');
+    await mkdir(src0, { recursive: true });
+    await writeFile(path.join(src0, 'hello.txt'), 'ok', 'utf8');
+    let attempts0 = 0;
+    await moveDirectory(src0, dst0, {
+      retryDelaysMs: [1, 2, 3, 4, 5, 6],
+      sleepFn: async () => {},
+      renameSyncFn: (source: string, destination: string) => {
+        attempts0 += 1;
+        if (attempts0 <= 6) throw Object.assign(new Error('worker handle'), { code: 'EPERM' });
+        require('node:fs').renameSync(source, destination);
+      },
+    });
+    assert.equal(attempts0, 7);
+    assert.equal(existsSync(src0), false);
+    assert.equal(await readFile(path.join(dst0, 'hello.txt'), 'utf8'), 'ok');
+
     // 1. Transient EPERM/EBUSY recovers on retry without calling cpFn.
     const src1 = path.join(root, 'src-retry');
     const dst1 = path.join(root, 'dst-retry');

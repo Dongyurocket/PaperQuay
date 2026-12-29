@@ -4,6 +4,11 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.13.6] - 2026-12-29
+
+- 延长 Windows 备份恢复目录切换的暂态句柄重试窗口，避免 Electron 或 SQLite 关闭稍慢时恢复立即失败。目录切换仍保持原子重命名，持续占用时保留原有回滚路径。
+- 新增 `npm run test:quick`，覆盖日常开发相关的后端、MCP、文库、阅读器和备份回归。完整 `npm test` 继续作为发布门禁。
+
 ## [0.13.5] - 2026-12-29
 
 - 新增译版 PDF 的默认语言规则。附加译版时未提供语言会记录为 `zh-CN`，显式提供有效的 BCP 47 语言标签时以该标签为准。

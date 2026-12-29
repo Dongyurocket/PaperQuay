@@ -1262,7 +1262,10 @@ function readLibrarySettings(databasePath) {
   } catch { return {}; }
 }
 
-const MOVE_RETRY_DELAYS_MS = Object.freeze([100, 200, 400, 800]);
+// Windows may keep a SQLite or Electron worker handle briefly after shutdown.
+// Keep the rename atomic, but allow the handle enough time to drain before the
+// restore is rolled back.
+const MOVE_RETRY_DELAYS_MS = Object.freeze([100, 200, 400, 800, 1000, 1000, 1000, 1000, 1000]);
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 async function renameDirectoryWithBackoff(

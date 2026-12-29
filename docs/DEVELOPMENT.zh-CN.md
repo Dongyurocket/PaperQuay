@@ -56,7 +56,8 @@ npm run dev                # 桌面开发模式
 npm run lint               # ESLint 检查（--max-warnings 0，0 error / 0 warning）
 npm run typecheck          # 七套 tsconfig 类型检查（含 electron/bin/src/shared 100% checkJs 与 scripts/*.cjs）
 npm run build              # preload 打包 + typecheck + vite build
-npm test                   # 运行 tests/*.test.ts 与 tests/*.test.mjs
+npm run test:quick         # 日常修改运行核心后端、文库、阅读器和备份回归
+npm test                   # 运行 tests/*.test.ts 与 tests/*.test.mjs 的完整套件
 npm run check              # 依次运行 build 与 test
 npm run skills:sync        # 把仓库 skills/ 同步到自动探测到的本机目标目录（可加 -- --all 同步全部目标，或 -- --target=<dir> 指定目录）
 npm run skills:check       # 校验仓库 skills/ 与本机目标目录内容（含递归引用文件）及版本元数据一致
