@@ -433,6 +433,10 @@ test('GitHub build and release workflows enforce permissions, npm audit, verify-
   assert.deepEqual(normalizeNeeds(jobs['build-electron']?.needs), ['verify', 'create-release']);
   assert.deepEqual(normalizeNeeds(jobs['publish-release']?.needs), ['verify', 'create-release', 'build-electron']);
 
+  const tagTriggers: string[] = releaseWorkflow?.on?.push?.tags ?? [];
+  assert.ok(tagTriggers.includes('v*'), 'release.yml should trigger on standard SemVer v* tags');
+  assert.ok(tagTriggers.includes('app-v*'), 'release.yml should keep backward compatibility with legacy app-v* tags');
+
   const verifySteps: any[] = jobs.verify?.steps ?? [];
   const verifyInstallIdx = verifySteps.findIndex((step) => step.run === 'npm ci');
   const verifyAuditIdx = verifySteps.findIndex((step) => step.run === 'npm audit --omit=dev --audit-level=high');
@@ -483,6 +487,33 @@ test('GitHub build and release workflows enforce permissions, npm audit, verify-
     return { failed, info };
   };
 
+  assert.equal(
+    (await runVersionCheck({
+      ref: 'refs/tags/v0.13.0',
+      pkgVersion: '0.13.0',
+      lockVersion: '0.13.0',
+      lockRootVersion: '0.13.0',
+    })).failed.length,
+    0,
+  );
+  assert.match(
+    (await runVersionCheck({
+      ref: 'refs/tags/v0.13.1',
+      pkgVersion: '0.13.0',
+      lockVersion: '0.13.0',
+      lockRootVersion: '0.13.0',
+    })).failed[0] ?? '',
+    /Tag version mismatch/,
+  );
+  assert.match(
+    (await runVersionCheck({
+      ref: 'refs/tags/release-0.13.0',
+      pkgVersion: '0.13.0',
+      lockVersion: '0.13.0',
+      lockRootVersion: '0.13.0',
+    })).failed[0] ?? '',
+    /Unexpected release tag format/,
+  );
   assert.equal(
     (await runVersionCheck({
       ref: 'refs/tags/app-v0.6.10',
@@ -571,6 +602,25 @@ test('GitHub build and release workflows enforce permissions, npm audit, verify-
     );
     return { failed, outputs, updates, creates };
   };
+
+  const freshDispatch = await runCreateRelease({
+    eventName: 'workflow_dispatch',
+    ref: 'refs/heads/main',
+    existingReleases: [],
+  });
+  assert.equal(freshDispatch.failed.length, 0);
+  assert.equal(freshDispatch.outputs.tag_name, 'v0.6.10');
+  assert.equal(freshDispatch.outputs.version, '0.6.10');
+  assert.equal(freshDispatch.creates[0]?.tag_name, 'v0.6.10');
+
+  const freshSemverPush = await runCreateRelease({
+    eventName: 'push',
+    ref: 'refs/tags/v0.6.10',
+    existingReleases: [],
+  });
+  assert.equal(freshSemverPush.failed.length, 0);
+  assert.equal(freshSemverPush.outputs.tag_name, 'v0.6.10');
+  assert.equal(freshSemverPush.outputs.version, '0.6.10');
 
   const publishedRelease = {
     id: 42,

@@ -10,6 +10,7 @@ on:
         default: false
   push:
     tags:
+      - "v*"
       - "app-v*"
 
 permissions:
@@ -55,11 +56,12 @@ jobs:
 
             if (context.ref.startsWith('refs/tags/')) {
               const tagName = context.ref.slice('refs/tags/'.length);
-              if (!tagName.startsWith('app-v')) {
-                core.setFailed(`Unexpected release tag format "${tagName}"; expected "app-v<version>".`);
+              const tagMatch = tagName.match(/^(?:app-)?v(.+)$/);
+              if (!tagMatch) {
+                core.setFailed(`Unexpected release tag format "${tagName}"; expected "v<version>" (or legacy "app-v<version>").`);
                 return;
               }
-              const tagVersion = tagName.slice('app-v'.length);
+              const tagVersion = tagMatch[1];
               if (tagVersion !== pkgVersion) {
                 core.setFailed(
                   `Tag version mismatch: tag "${tagName}" (${tagVersion}) does not match package.json (${pkgVersion}) and package-lock.json (${lockVersion}).`,
@@ -161,8 +163,8 @@ jobs:
             const packageJson = JSON.parse(fs.readFileSync('package.json', 'utf8'));
             const tagName = context.ref.startsWith('refs/tags/')
               ? context.ref.replace('refs/tags/', '')
-              : `app-v${packageJson.version}`;
-            const version = tagName.replace(/^app-v/, '');
+              : `v${packageJson.version}`;
+            const version = tagName.replace(/^(?:app-)?v/, '');
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const releaseName = `PaperQuay v${version}`;

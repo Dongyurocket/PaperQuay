@@ -147,7 +147,7 @@ Windows 自动更新依赖 Fork 的 GitHub Release。完整流程和回滚见 [R
 
 1. 同步递增 `package.json` 和 `package-lock.json` 的版本号，且高于上游和已发布版本。
 2. 更新 `CHANGELOG.md` 和 `.github/release-notes.md`。
-3. 提交、推送，再推送 `app-vX.Y.Z` 标签触发 Release。
+3. 提交、推送，再推送标准 SemVer `vX.Y.Z` 标签触发 Release（工作流同时向后兼容历史 `app-v*` 标签）。
 
 Fork 首次使用 Actions 时，GitHub 默认禁用工作流。先在 Actions 页面启用，标签推送才会触发发布。
 

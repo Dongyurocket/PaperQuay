@@ -16,16 +16,16 @@
 
 ## 发布版本
 
-提交并推送版本变更后，推送 `app-vX.Y.Z` 标签：
+提交并推送版本变更后，推送标准 SemVer `vX.Y.Z` 标签（避免同日多版本在 GitHub Releases 按字符串字典序错排；工作流仍向后兼容历史 `app-v*` 标签）：
 
 ```powershell
 git switch main
 git pull --ff-only origin main
-git tag app-vX.Y.Z
-git push origin app-vX.Y.Z
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-`.github/workflows/release.yml` 在推送 `app-v*` 标签时运行（也可手动触发，此时版本取 `package.json`），包含四个作业：
+`.github/workflows/release.yml` 在推送 `v*`（或历史 `app-v*`）标签时运行（也可手动触发，此时默认生成 `v<package.json version>` 标签），包含四个作业：
 
 1. `verify`（`windows-latest`、Node.js 24）：打包前先断言标签版本与 `package.json` / `package-lock.json` 一致，再依次运行 `npm ci`、`npm audit --omit=dev --audit-level=high`、`npm run lint`、`npm run typecheck`、`npm run preload:bundle`、`npx vite build`、`npm run mcp:bundle`、`node scripts/mcp-doctor.cjs --ci`、`npm test` 与无头 UI/无障碍冒烟（`PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`）。
 2. `create-release`（`ubuntu-latest`，`needs: verify`）：创建或复用同名 Draft Release，标题为 `PaperQuay vX.Y.Z`，正文取自 `.github/release-notes.md`；若同名正式非 Draft Release 已存在则拒绝静默覆盖（除非手动 `workflow_dispatch` 传 `allow_overwrite=true`）。
