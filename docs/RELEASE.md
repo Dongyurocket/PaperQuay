@@ -32,6 +32,8 @@ git push origin vX.Y.Z
 3. `build-electron`（`windows-latest`、Node.js 24）：运行 `npm ci`、`npm run build` 和 `node electron/build.cjs --win --x64 --publish never`（自动执行 `bundlePreload`、`bundleMcp` 与 `afterPack` 断言），上传 `.exe`（及 `.msi`，如有）、`.blockmap` 和 `stable.yml`，并删除旧的 `latest*.yml`。
 4. `publish-release`（`ubuntu-latest`）：待 `verify` 与 `build-electron` 全部成功后将 Draft 转为正式发布。
 
+手动发布时，可在 `upgrade_from` 填入上一正式版标签。Windows runner 会校验并安装该版本，再运行候选安装包，确认原安装目录中的应用已升级。该检查在上传候选安装包之前执行。
+
 发布后发现说明有误，可直接在 GitHub 页面编辑 Release。若先发布、再由用户安装后验收，应在发布说明中逐项列出未完成的桌面验证；旧版本或诊断包截图不能作为新安装版通过的证据。
 
 ## 更新源

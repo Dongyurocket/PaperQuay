@@ -4,6 +4,10 @@
 
 Windows 安装包见 [GitHub Releases](https://github.com/Dongyurocket/PaperQuay/releases)。自 0.4.24 起仅发布、维护和测试 Windows x64；其他平台由用户自行打包，作者不承担维护和测试。
 
+## [0.13.3] - 2026-12-29
+
+- 修复 Windows 自动更新器的依赖安全告警。安装包中的 `electron-updater` 使用已修复版本范围解析拒绝服务问题的 `semver 7.8.6`。[上游安全公告](https://github.com/npm/node-semver/security/advisories/GHSA-rfgr-cjwv-66j6)
+
 ## [0.13.2] - 2026-12-29
 
 本版是 0.13 系列首个 Windows x64 正式版。相对 0.12.1 的文库、阅读器、笔记和知识图谱更新见下方 0.13.0 条目。

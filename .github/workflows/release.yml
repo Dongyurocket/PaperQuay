@@ -8,6 +8,10 @@ on:
         required: false
         type: boolean
         default: false
+      upgrade_from:
+        description: Previous stable release tag for a Windows installer upgrade check
+        required: false
+        type: string
   push:
     tags:
       - "v*"
@@ -290,6 +294,45 @@ jobs:
         run: |
           set -o pipefail
           node electron/build.cjs ${{ matrix.args }} 2>&1 | tee electron-build.log
+
+      - name: Verify Windows installer upgrade
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_from != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPGRADE_FROM: ${{ inputs.upgrade_from }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:UPGRADE_FROM -notmatch '^(?:app-)?v(\d+\.\d+\.\d+)$') { throw 'Expected a stable release tag' }
+          $previous = $Matches[1]
+          $candidate = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ([version]$previous -ge [version]$candidate) { throw 'Expected an earlier release' }
+          $work = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'paperquay-upgrade')
+          $installDir = Join-Path $work.FullName 'PaperQuay'
+          $oldName = "PaperQuay-$previous-win-x64.exe"
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:UPGRADE_FROM" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $release.draft -or $release.prerelease) { throw 'Expected a published stable release' }
+          $asset = $release.assets | Where-Object name -eq $oldName
+          gh release download $env:UPGRADE_FROM --repo $env:GITHUB_REPOSITORY --pattern $oldName --dir $work.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the previous installer' }
+          $env:GH_TOKEN = $null
+          $oldInstaller = Join-Path $work.FullName $oldName
+          if ("sha256:$((Get-FileHash -LiteralPath $oldInstaller).Hash)" -ne $asset.digest) { throw 'Previous installer digest differs from GitHub' }
+
+          function Install-AndCheck($installer, $installArgs, $expected) {
+            $proc = Start-Process -FilePath $installer -ArgumentList $installArgs -WindowStyle Hidden -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Installer exited with $($proc.ExitCode)" }
+            $archive = Join-Path $installDir 'resources/app.asar'
+            $manifest = node -e "process.stdout.write(require('@electron/asar').extractFile(process.argv[1], 'package.json'))" $archive | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $manifest.name -ne 'paperquay' -or $manifest.version -ne $expected) {
+              throw "Expected PaperQuay $expected in $installDir"
+            }
+            Write-Output "Installed PaperQuay $expected in $installDir"
+          }
+
+          Install-AndCheck $oldInstaller @('/S', "/D=$installDir") $previous
+          $newInstaller = Resolve-Path -LiteralPath "release/PaperQuay-$candidate-win-x64.exe"
+          Install-AndCheck $newInstaller.Path @('--updated', '/S') $candidate
 
       - name: Report Electron build failure
         if: failure()
