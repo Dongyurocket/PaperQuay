@@ -30,6 +30,7 @@ import { resolvePaperTitleDisplay, type PaperTitleDisplayMode } from '../titleDi
 import type { SelectionCheckState } from '../paperSelection';
 import { DEFAULT_LIBRARY_FILTERS, type LibraryFilterState } from '../libraryFilters';
 import type { LibraryTagCount } from '../../../types/library';
+import { Button } from '../../../ui/button';
 import LiteratureToolbar from './LiteratureToolbar';
 import LiteraturePaperRow from './LiteraturePaperRow';
 import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
@@ -157,6 +158,8 @@ interface LiteraturePaperListProps {
   ragIndexRunning?: boolean;
   tags: LibraryTagCount[];
   libraryTotal: number;
+  rapid?: boolean;
+  customCategoryName?: string;
   sortBy: LiteraturePaperListSortBy;
   sortDirection: LiteraturePaperListSortDirection;
   titleDisplayMode: PaperTitleDisplayMode;
@@ -221,6 +224,8 @@ export default function LiteraturePaperList({
   ragIndexRunning = false,
   tags,
   libraryTotal,
+  rapid = false,
+  customCategoryName,
   sortBy,
   sortDirection,
   titleDisplayMode,
@@ -257,8 +262,8 @@ export default function LiteraturePaperList({
       || (filters.tagIds?.length ?? 0) > 0
       || (filters.excludeTagIds?.length ?? 0) > 0
       || (filters.tiers?.length ?? 0) > 0
-      || filters.yearFrom !== null
-      || filters.yearTo !== null
+      || filters.yearFrom != null
+      || filters.yearTo != null
       || (filters.itemTypes?.length ?? 0) > 0
       || filters.readStatus
       || filters.hasPdf
@@ -917,6 +922,7 @@ export default function LiteraturePaperList({
       className="pq-library-pane flex h-full min-h-0 flex-col overflow-hidden border-r"
     >
       <LiteratureToolbar
+        rapid={rapid}
         working={working} refreshing={refreshing} total={resolvedTotal} libraryTotal={libraryTotal}
         selectAllState={selectAllState} onToggleSelectAll={onToggleSelectAll}
         search={searchQuery} onSearch={onSearchQueryChange}
@@ -938,8 +944,8 @@ export default function LiteraturePaperList({
         >
           <span>
             {l(
-              '本地 RAG 索引库当前不可用，列表中的索引状态暂不可读，RAG 状态筛选已降级。',
-              'Local RAG index store is unavailable; per-paper index status cannot be read and RAG status filtering is degraded.',
+              '暂时无法读取本地知识库状态，按索引状态筛选的结果可能不完整。',
+              'Local knowledge base status is unavailable. Index status filters may return incomplete results.',
             )}
           </span>
         </div>
@@ -981,42 +987,38 @@ export default function LiteraturePaperList({
               </div>
               <div className="mx-auto mt-2 max-w-md text-sm leading-6 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
                 {l(
-                  `当前筛选或搜索没有匹配项。清除后会显示全部 ${libraryTotal} 篇文献。`,
-                  `Nothing matches the current filters or search. Clear them to see all ${libraryTotal} papers.`,
+                  '试试其他关键词，或清除当前筛选条件。',
+                  'Try another search or clear the current filters.',
                 )}
               </div>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  className="pq-button-primary h-8 px-3 text-xs"
+                <Button
+                  variant="primary"
                   onClick={() => {
                     onFiltersChange(DEFAULT_LIBRARY_FILTERS);
                     onSearchQueryChange('');
                   }}
                 >
                   {l('清除筛选', 'Clear filters')}
-                </button>
-                <button
-                  type="button"
-                  className="pq-button h-8 px-3 text-xs"
+                </Button>
+                <Button
                   onClick={onImportPdfs}
                 >
                   {l('导入 PDF', 'Import PDF')}
-                </button>
+                </Button>
               </div>
             </div>
           ) : (
             <div role="status" className="rounded-2xl border border-dashed border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-8 text-center">
               <BookOpenText className="mx-auto h-9 w-9 text-[var(--pq-text-faint)] dark:text-[var(--pq-text-muted)]" strokeWidth={1.7} />
               <div className="mt-4 text-lg font-semibold">
-                {l('还没有文献', 'No papers yet')}
+                {customCategoryName
+                  ? l(`「${customCategoryName}」暂无文献`, `No papers in "${customCategoryName}"`)
+                  : l('还没有文献', 'No papers yet')}
               </div>
-              <div className="mx-auto mt-2 max-w-md text-sm leading-6 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
-                {l(
-                  '点击“导入 PDF”选择一个或多个文件。应用会把路径、附件和基础元数据保存到本地文库。',
-                  'Click "Import PDF" to select one or more files. The app will save paths, attachments, and basic metadata into the local library.',
-                )}
-              </div>
+              <Button className="mt-4" variant="primary" disabled={working} onClick={onImportPdfs}>
+                {l('导入 PDF', 'Import PDF')}
+              </Button>
             </div>
           )
         ) : (

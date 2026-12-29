@@ -471,7 +471,7 @@ test('FEAT-01: StorageGovernanceSection renders dashboard, ADR-0003 badge, top p
 
     assert.equal(ipcCalls[0].command, 'storage_audit_summary');
     const text = container.textContent ?? '';
-    assert.match(text, /ADR-0003 暂停文献保护已启用/);
+    assert.match(text, /暂停文献保护已启用/);
     assert.match(text, /29 篇/);
     assert.match(text, /Aeroacoustics of Multirotor Hovering Systems/);
     assert.match(text, /Paused Reference Monograph/);
@@ -490,7 +490,7 @@ test('FEAT-01: StorageGovernanceSection renders dashboard, ADR-0003 badge, top p
 
     // Dry-Run Preview invokes storage_reclaim({ dryRun: true, actions }).
     const previewBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
-      btn.textContent?.includes('干跑预览'),
+      btn.textContent?.includes('预估可回收空间'),
     );
     assert.ok(previewBtn);
     await act(async () => {
@@ -536,6 +536,11 @@ test('FEAT-01: StorageGovernanceSection renders dashboard, ADR-0003 badge, top p
       'Compact Vectors Now must run standalone compactRag',
     );
 
+    const advanced = [...container.querySelectorAll('details')].find(node => node.querySelector('summary')?.textContent?.includes('int8'));
+    assert.ok(advanced);
+    assert.equal(advanced.open, false);
+    await act(async () => advanced.querySelector('summary')!.click());
+    assert.equal(advanced.open, true);
     // Optional int8 migration button.
     const quantizeBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
       btn.textContent?.includes('迁移向量至 int8'),
@@ -556,7 +561,7 @@ test('FEAT-01: StorageGovernanceSection renders dashboard, ADR-0003 badge, top p
 
     // Legacy localStorage one-click cleanup button.
     const cleanLsBtn = Array.from(container.querySelectorAll('button')).find((btn) =>
-      btn.textContent?.includes('一键清理旧版 localStorage'),
+      btn.textContent?.includes('清理旧版缓存'),
     );
     assert.ok(cleanLsBtn);
     assert.equal((cleanLsBtn as HTMLButtonElement).disabled, false);
@@ -576,8 +581,8 @@ test('FEAT-01: StorageGovernanceSection renders dashboard, ADR-0003 badge, top p
       );
     });
     await flushMicrotasks();
-    assert.match(container.textContent ?? '', /ADR-0003 Paused Paper Protection Active/);
-    assert.match(container.textContent ?? '', /Dry-Run Preview/);
+    assert.match(container.textContent ?? '', /Paused Paper Protection Active/);
+    assert.match(container.textContent ?? '', /Space estimate/);
     assert.match(container.textContent ?? '', /One-Click Safe Reclaim/);
   } finally {
     await act(async () => root.unmount());
@@ -757,12 +762,12 @@ test('RAG-01 / RAG-03 / RAG-07 & FEAT-01 settings wiring in ReaderPreferencesCon
   const storageSection = zhSections.find((item: { key: string }) => item.key === 'storage');
   assert.ok(storageSection, 'storage governance section must be registered in preferences nav');
   assert.equal(storageSection.group, '数据与系统');
-  assert.equal(storageSection.title, '存储治理');
+  assert.equal(storageSection.title, '存储与目录权限');
 
   const enSections = buildReaderPreferencesSections(<T,>(_zh: T, en: T) => en);
   const enStorageSection = enSections.find((item: { key: string }) => item.key === 'storage');
   assert.equal(enStorageSection?.group, 'Data & System');
-  assert.equal(enStorageSection?.title, 'Storage Governance');
+  assert.equal(enStorageSection?.title, 'Storage & folder permissions');
 
   const settingChanges: Array<[string, unknown]> = [];
   const pruneCalls: Array<{ rootDir: string; dryRun: boolean }> = [];

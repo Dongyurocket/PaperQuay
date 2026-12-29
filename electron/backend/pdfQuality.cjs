@@ -580,8 +580,8 @@ function failure(error) {
 /** @param {unknown} id */
 const validId = (id) => typeof id === 'string' && Boolean(id.trim()) && id.length <= 256;
 
-/** @param {any} context @param {any} request */
-async function inspectPdfIdentity(context, request) {
+/** @param {any} context @param {any} request @param {{ savePageCount?: boolean }} options */
+async function inspectPdfIdentity(context, request, options = {}) {
   const { cursor, end } = pagination(request, ['paperIds', 'depth']);
   const { paperIds, depth = 'quick' } = request;
   if (!Array.isArray(paperIds) || !paperIds.length || paperIds.length > 500 || !paperIds.every(validId)
@@ -596,7 +596,17 @@ async function inspectPdfIdentity(context, request) {
       if (!paper) throw Error('unknown-paper');
       attachment = primaryOf(paper);
       if (!attachment?.storedPath) throw Error('missing');
-      items.push((await inspectFile(context, paper, attachment.storedPath, depth, attachment)).item);
+      const { item } = await inspectFile(context, paper, attachment.storedPath, depth, attachment);
+      if (options.savePageCount && item.pageCount > 0 && item.reason !== 'changed') {
+        context.store.getDatabase?.().prepare(`
+          UPDATE attachments SET page_count=?
+          WHERE id=? AND paper_id=? AND kind='pdf' AND stored_path=? AND content_hash IS ?
+            AND (page_count IS NULL OR page_count=?)
+            AND EXISTS (SELECT 1 FROM paper_pdf_sources WHERE paper_id=? AND primary_attachment_id=? AND source_revision=?)
+        `).run(item.pageCount, attachment.id, paper.id, attachment.storedPath, attachment.contentHash ?? null, attachment.pageCount ?? null,
+          paper.id, attachment.id, paper.sourceRevision ?? 0);
+      }
+      items.push(item);
     } catch (error) {
       items.push({
         paperId,

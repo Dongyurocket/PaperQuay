@@ -64,6 +64,15 @@ async function clickAria(app, labels) {
   assert.equal(clicked, true, `missing control with aria-label ${candidates.join(' / ')}`);
 }
 
+async function toggleCommandPalette(app) {
+  await app.evaluate(`(() => {
+    const mac = window.paperquay.platform === 'darwin';
+    (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', {
+      key: 'k', ctrlKey: !mac, metaKey: mac, bubbles: true, cancelable: true,
+    }));
+  })()`);
+}
+
 async function openLibrary(app) {
   await clickAria(app, ['文库', 'Library']);
   await app.waitFor(`Boolean(document.querySelector('[data-paper-row-id]')) || document.body.innerText.includes('导入') || document.body.innerText.includes('Import')`);
@@ -71,6 +80,7 @@ async function openLibrary(app) {
 }
 
 async function selectPaperRow(app, paperId) {
+  await closeAnyDialogOrMenu(app);
   await openLibrary(app);
   const selector = paperId ? `[data-paper-row-id=${JSON.stringify(paperId)}]` : '[data-paper-row-id]';
   const clicked = await app.evaluate(`(() => {
@@ -80,6 +90,7 @@ async function selectPaperRow(app, paperId) {
     return true;
   })()`);
   assert.equal(clicked, true, `missing paper row ${paperId ?? '(first)'}`);
+  await app.evaluate(`document.querySelector('[data-library-open-details-drawer][aria-expanded="false"]')?.click()`);
   await app.waitFor(
     `Boolean(document.querySelector('section[aria-label="附件"], section[aria-label="Attachments"]'))`,
     { timeoutMs: 30_000 },
@@ -100,7 +111,6 @@ async function closeAnyDialogOrMenu(app) {
 
 async function openAttachmentMenu(app, paperId) {
   await selectPaperRow(app, paperId);
-  await closeAnyDialogOrMenu(app);
   const opened = await app.evaluate(`(() => {
     const section = document.querySelector('section[aria-label="附件"], section[aria-label="Attachments"]');
     if (!section) return false;
@@ -128,26 +138,31 @@ async function openAttachmentChangeDialog(app, paperId) {
   await app.waitFor(`Boolean(document.querySelector('#attachment-action'))`, { timeoutMs: 15_000 });
 }
 
-async function openPdfLocatorPanel(app, paperId) {
+async function openAttachmentTool(app, paperId, labels) {
   await selectPaperRow(app, paperId);
-  await closeAnyDialogOrMenu(app);
-  const opened = await app.evaluate(`(() => {
-    const btn = [...document.querySelectorAll('button')].find((node) => {
-      const text = (node.textContent || '').trim();
-      return text === '复核摘录定位' || text === 'Review excerpt locations';
-    });
-    if (!btn) return false;
-    btn.scrollIntoView({ block: 'center' });
-    btn.click();
-    return true;
+  const clicked = await app.evaluate(`(() => {
+    const section = document.querySelector('section[aria-label="附件"], section[aria-label="Attachments"]');
+    const trigger = [...section.querySelectorAll('button')].find(node => ['工具', 'Tools'].includes(node.textContent.trim()));
+    trigger?.click();
+    return Boolean(trigger);
   })()`);
-  assert.equal(opened, true, 'missing PdfLocatorPanel trigger button');
+  assert.equal(clicked, true, 'missing attachment tools');
+  await app.waitFor(`Boolean(document.querySelector('[role="menu"]'))`);
+  const selected = await app.evaluate(`(() => {
+    const item = [...document.querySelectorAll('[role="menuitem"]')].find(node => ${JSON.stringify(labels)}.includes(node.textContent.trim()));
+    item?.click();
+    return Boolean(item);
+  })()`);
+  assert.ok(selected, `missing attachment tool ${labels.join(' / ')}`);
+}
+
+async function openPdfLocatorPanel(app, paperId) {
+  await openAttachmentTool(app, paperId, ['复核摘录定位', 'Review excerpt locations']);
   await app.waitFor(`Boolean(document.querySelector('[role="dialog"]'))`, { timeoutMs: 15_000 });
 }
 
 async function openPdfQualityPanel(app, paperId) {
-  await selectPaperRow(app, paperId);
-  await closeAnyDialogOrMenu(app);
+  await openAttachmentTool(app, paperId, ['检查与补齐 PDF…', 'Check and complete PDF…']);
   const ready = await app.evaluate(`(() => {
     const section = document.querySelector('section[aria-label="PDF 检查与补齐"], section[aria-label="PDF quality"]');
     if (!section) return false;
@@ -214,7 +229,7 @@ async function openNotes(app, seededNoteTitle) {
 }
 
 async function openGraph(app) {
-  await clickAria(app, ['图谱', 'Graph']);
+  await clickAria(app, ['知识图谱', 'Knowledge Graph']);
   await app.waitFor(`Boolean(document.querySelector('[aria-label="放大"], [aria-label="Zoom in"]'))`, { timeoutMs: 30_000 });
 }
 
@@ -472,10 +487,14 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
   await fs.mkdir(ASSET_DIR, { recursive: true });
   const userDataDir = await makeUserDataDir('pq-axe-');
   const fixtureDir = path.join(userDataDir, 'PaperQuay');
-  const { simplePath, chinesePath } = await writePdfFixtures(fixtureDir);
+  const fixtures = await writePdfFixtures(fixtureDir);
+  const simplePath = path.join(fixtureDir, 'Long_' + 'filename_'.repeat(10) + 'original.pdf');
+  await fs.rename(fixtures.simplePath, simplePath);
+  const { chinesePath } = fixtures;
   const app = await launchPaperQuay({
     userDataDir,
     port: 9444,
+    appPath: path.resolve('tests/support/axeElectronMain.cjs'),
     // 传递 Windows 抗遮挡与沙箱参数，避免后台窗口暂停 rAF/PDF.js 渲染与截图超时。
     extraArgs: [
       '--no-sandbox',
@@ -495,6 +514,17 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
     })`);
     assert.ok(Array.isArray(imported) && imported.some((item) => item.status === 'imported'), 'fixture import failed');
     const importedPaperId = imported.find((item) => item.status === 'imported')?.paper?.id ?? 'paper-axe-fixture';
+
+    await app.evaluate(`window.paperquay.invoke('library_update_paper', { request: {
+      paperId: ${JSON.stringify(importedPaperId)},
+      title: 'Rotor noise during transition flight',
+      titleZh: '倾转旋翼过渡飞行中的噪声变化',
+      year: '2026', publication: 'Rotor Research', authors: ['Lin Chen', 'Alex Li'],
+      abstractText: 'This fixture follows the changing noise level through three flight conditions. The comparison links each measurement to the same observation point and rotor speed.',
+      doi: '10.1234/' + 'identifier_'.repeat(12) + 'fixture',
+      aiSummary: 'Three operating conditions are compared at the same observation point.',
+      citationKey: 'CitationKey' + 'withNoWordBreaks'.repeat(8),
+    } })`);
 
     // Attach a second PDF (translation) via lifecycle preview+commit so PaperAttachments,
     // AttachmentChangeDialog, PdfLocatorPanel, and PdfQualityPanel are all rendered & active.
@@ -600,10 +630,23 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
       },
     })`);
 
+    const accessibilityFailures = [];
     const runScan = async (bucket, view, fileSuffix, open, afterScan) => {
       await open(app);
       // 等入场动画（如 pq-msg-in）结束（>=700ms），避免透明度过渡导致 color-contrast 误报。
       await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+      if (bucket === 'narrow-960x720') {
+        const viewport = await app.evaluate(`({
+          width: innerWidth,
+          height: innerHeight,
+          contentWidth: document.documentElement.scrollWidth,
+          contentHeight: document.documentElement.scrollHeight,
+        })`);
+        assert.equal(viewport.width, 960);
+        assert.equal(viewport.height, 720);
+        assert.ok(viewport.contentWidth <= viewport.width + 1, `${view} exceeds the narrow window horizontally`);
+        assert.ok(viewport.contentHeight <= viewport.height + 1, `${view} exceeds the narrow window vertically`);
+      }
       const result = await app.runAxe('body');
       report.views[bucket][view] = { ...result };
       console.log(`[axe] ${bucket}/${view}: ${result.violations.length} violations`);
@@ -620,25 +663,18 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
           console.log(`      ${detail.target} :: ${(detail.html ?? '').slice(0, 160)}`);
         }
       }
-      if (afterScan) {
-        await afterScan(app);
-      }
       await redactPersonalPaths(app);
       const screenshot = path.join(ASSET_DIR, `${view}-${bucket}${fileSuffix}.png`);
       await app.screenshot(screenshot);
       report.views[bucket][view].screenshot = path.relative(process.cwd(), screenshot);
 
+      if (afterScan) await afterScan(app);
       const blocking = serious(result.violations);
-      assert.deepEqual(blocking, [], `serious/critical axe violations in ${bucket}/${view}`);
-      const unresolvedNames = (result.incomplete ?? [])
-        .filter((item) => item.id === 'label-content-name-mismatch')
-        .filter((item) => item.impact === 'serious' || item.impact === 'critical');
-      assert.deepEqual(unresolvedNames, [], `unresolved label-content-name-mismatch in ${bucket}/${view}`);
-
+      if (blocking.length) accessibilityFailures.push({ bucket, view, blocking });
       const unexpectedIncomplete = (result.incomplete ?? [])
         .filter((item) => item.impact === 'serious' || item.impact === 'critical')
         .filter((item) => item.id !== 'color-contrast');
-      assert.deepEqual(unexpectedIncomplete, [], `unexpected serious/critical incomplete in ${bucket}/${view}`);
+      if (unexpectedIncomplete.length) accessibilityFailures.push({ bucket, view, unexpectedIncomplete });
     };
 
     for (const theme of ['light', 'dark']) {
@@ -646,6 +682,12 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
       await app.injectAxe();
       report.views[theme] = {};
 
+      await openLibrary(app);
+      await toggleCommandPalette(app);
+      await app.waitFor(`Boolean(document.querySelector('#pq-command-palette-title'))`);
+      await app.waitFor(`document.activeElement?.getAttribute('role') === 'combobox'`);
+      await toggleCommandPalette(app);
+      await app.waitFor(`!document.querySelector('#pq-command-palette-title')`);
       await runScan(theme, 'library', '', openLibrary);
       await runScan(
         theme,
@@ -673,6 +715,7 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
         'pdf-quality-panel',
         '',
         (instance) => openPdfQualityPanel(instance, importedPaperId),
+        (instance) => closeAnyDialogOrMenu(instance),
       );
       await runScan(
         theme,
@@ -683,13 +726,15 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
       );
       await runScan(theme, 'graph', '', openGraph);
       await runScan(theme, 'settings', '', openSettings);
+      await toggleCommandPalette(app);
+      assert.equal(await app.evaluate(`Boolean(document.querySelector('#pq-preferences-title')) && !document.querySelector('#pq-command-palette-title')`), true);
       await runScan(theme, 'settings-library', '', (instance) => openSettingsSection(instance, '文库与 Zotero', '默认文献存储文件夹'));
       await runScan(theme, 'settings-reading', '', (instance) => openSettingsSection(instance, '阅读显示', '阅读正文字体'));
       await runScan(theme, 'settings-models', '', openModelsSettingsWithParams);
       await runScan(theme, 'settings-mineru', '', (instance) => openSettingsSection(instance, '文档解析', 'MinerU API Token'));
       await runScan(theme, 'settings-translation', '', (instance) => openSettingsSection(instance, '翻译', '全文与标题翻译引擎'));
       await runScan(theme, 'settings-summary-qa', '', (instance) => openSettingsSection(instance, '概览与问答', '侧边会话快捷模板'));
-      await runScan(theme, 'settings-storage', '', (instance) => openSettingsSection(instance, '存储治理', '存储总览与健康状态'));
+      await runScan(theme, 'settings-storage', '', (instance) => openSettingsSection(instance, '存储与目录权限', '存储总览与健康状态'));
       await runScan(theme, 'settings-backup', '', (instance) => openSettingsSection(instance, '备份与迁移', '加密备份包'));
       await runScan(theme, 'settings-mcp', '', (instance) => openSettingsSection(instance, 'MCP 服务', '复制配置'));
       await runScan(theme, 'settings-updates', '', (instance) => openSettingsSection(instance, '软件更新', '检查更新'));
@@ -775,6 +820,38 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
     );
     await setUiLanguage(app, 'zh-CN');
 
+    // Exercise persisted inspector widths on a split layout, including the long identifiers above.
+    await setDeviceMetrics(app, { width: 1500, height: 850 });
+    for (const language of ['zh-CN', 'en-US']) {
+      for (const width of [320, 350, 380, 420]) {
+        await app.evaluate(`localStorage.setItem('paperquay-literature-details-width-v1', '${width}')`);
+        await setUiLanguage(app, language);
+        for (const theme of ['light', 'dark']) {
+          await app.setTheme(theme);
+          await selectPaperRow(app, importedPaperId);
+          const dimensions = await app.evaluate(`(() => {
+            const pane = document.querySelector('section[aria-label="附件"], section[aria-label="Attachments"]').closest('aside');
+            const scroll = pane.querySelector('[data-wheel-scroll-target]');
+            const bounds = pane.getBoundingClientRect();
+            const clippedButtons = [...pane.querySelectorAll('button,select,input')].filter(node => {
+              const box = node.getBoundingClientRect();
+              return box.width && box.height && (box.right > bounds.right + 1 || box.left < bounds.left - 1);
+            }).map(node => node.getAttribute('aria-label') || node.textContent);
+            return { width: pane.offsetWidth, content: scroll.scrollWidth, available: scroll.clientWidth, clippedButtons };
+          })()`);
+          assert.ok(Math.abs(dimensions.width - width) <= 1, JSON.stringify({ language, theme, width, dimensions }));
+          assert.ok(dimensions.content <= dimensions.available + 1, JSON.stringify({ language, theme, width, dimensions }));
+          assert.deepEqual(dimensions.clippedButtons, [], `controls outside ${width}px inspector, ${language}, ${theme}`);
+          if (width === 320 || width === 420) {
+            await app.evaluate(`document.querySelectorAll('button[aria-label="关闭通知"], button[aria-label="Dismiss notification"]').forEach(button => button.click())`);
+            await app.screenshot(path.join(ASSET_DIR, `inspector-${width}-${language}-${theme}.png`));
+          }
+        }
+      }
+    }
+    await setUiLanguage(app, 'zh-CN');
+    await clearDeviceMetrics(app);
+
     // Matrix 2: Narrow 960x720 viewport via CDP Emulation.setDeviceMetricsOverride
     report.views['narrow-960x720'] = {};
     await setDeviceMetrics(app, { width: 960, height: 720, deviceScaleFactor: 1 });
@@ -792,6 +869,26 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
         (instance) => openAttachmentChangeDialog(instance, importedPaperId),
         (instance) => closeAnyDialogOrMenu(instance),
       );
+      await closeAnyDialogOrMenu(app);
+      await runScan('narrow-960x720', 'reader-compare', '', async (instance) => {
+        await openReader(instance);
+        await clickAria(instance, ['PDF 对照', 'PDF Compare']);
+        await instance.waitFor(`document.querySelectorAll('.paperquay-pdf-linked[data-pdf-phase="page-rendered"]').length >= 2`);
+        const panes = await instance.evaluate(`[...document.querySelectorAll('.paperquay-pdf-linked[data-pdf-phase="page-rendered"]')]
+          .map(node => node.getBoundingClientRect())
+          .filter(rect => rect.width && rect.height)
+          .map(({ left, right, top, bottom }) => ({ left, right, top, bottom }))
+          .sort((first, second) => first.left - second.left)`);
+        assert.equal(panes.length, 2);
+        assert.ok(panes[0].right <= panes[1].left + 1, 'the two PDF panes overlap');
+        for (const pane of panes) {
+          assert.ok(pane.right - pane.left >= 100 && pane.bottom - pane.top >= 100, 'PDF pane collapsed');
+          assert.ok(pane.left >= -1 && pane.right <= 961 && pane.top >= -1 && pane.bottom <= 721,
+            'PDF pane extends outside the narrow window');
+        }
+      });
+      await runScan('narrow-960x720', 'notes', '', (instance) => openNotes(instance, seededNoteTitle));
+      await runScan('narrow-960x720', 'graph', '', openGraph);
     } finally {
       await clearDeviceMetrics(app);
     }
@@ -811,9 +908,24 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
         'pdf-quality-panel',
         '',
         (instance) => openPdfQualityPanel(instance, importedPaperId),
+        (instance) => closeAnyDialogOrMenu(instance),
       );
     } finally {
       await clearDeviceMetrics(app);
+    }
+
+    await closeAnyDialogOrMenu(app);
+    const baseRatio = await app.evaluate('window.devicePixelRatio');
+    for (const factor of [1.25, 1.5, 1]) {
+      await app.evaluate(`document.title = 'audit-zoom-${factor}'`);
+      await app.waitFor(`Math.abs(window.devicePixelRatio / ${baseRatio} - ${factor}) < 0.02`);
+      await selectPaperRow(app, importedPaperId);
+      const overflow = await app.evaluate(`(() => {
+        const scroll = document.querySelector('section[aria-label="附件"], section[aria-label="Attachments"]').closest('aside').querySelector('[data-wheel-scroll-target]');
+        return Math.max(document.documentElement.scrollWidth - innerWidth, scroll.scrollWidth - scroll.clientWidth);
+      })()`);
+      assert.ok(overflow <= 1, `inspector overflows by ${overflow}px at native zoom ${factor}`);
+      await app.screenshot(path.join(ASSET_DIR, `page-zoom-${factor}.png`));
     }
 
     const all = Object.values(report.views).flatMap((views) => Object.values(views));
@@ -829,6 +941,7 @@ test('E4/E1/B5: axe scan across workspaces, attachment dialogs/panels, themes, l
         0,
       ),
     };
+    assert.deepEqual(accessibilityFailures, [], 'axe violations or unresolved accessibility checks');
     assert.equal(app.exceptions.length, 0, `renderer exceptions: ${app.exceptions.join('\n')}`);
   } finally {
     report.app = {

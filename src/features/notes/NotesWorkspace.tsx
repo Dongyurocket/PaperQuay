@@ -1,3 +1,5 @@
+import { Dialog } from '../../ui/dialog';
+import { Button } from '../../ui/button';
 import { toast } from '../../ui/toast';
 import { PageKindSelect } from './PageKindSelect';
 import { NoteExportDialog } from './NoteExportDialog';
@@ -635,7 +637,7 @@ function NotesRightPanel({
   const paperById = useMemo(() => new Map(papers.map((paper) => [paper.id, paper])), [papers]);
 
   return (
-    <aside className="flex h-full min-h-0 flex-col overflow-hidden border-l border-[var(--pq-border)] bg-[var(--pq-surface-1)]">
+    <aside aria-label={l('大纲与反向链接', 'Outline and backlinks')} className="pq-notes-right-panel flex h-full min-h-0 flex-col overflow-hidden border-l border-[var(--pq-border)] bg-[var(--pq-surface-1)]">
       <section className="border-b border-[var(--pq-border)] p-4">
         <div className="flex items-center justify-between gap-3">
           <div className="text-xs font-semibold uppercase tracking-[0.08em] text-[var(--pq-text-faint)]">
@@ -921,6 +923,11 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
   const [trashGeneration, setTrashGeneration] = useState(0);
   const [conflicts, setConflicts] = useState<NotesVaultSyncStats | null>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
+  const outlineTrigger = useRef<HTMLButtonElement>(null);
+  const closeRightPanel = () => {
+    setRightPanelOpen(false);
+    window.requestAnimationFrame(() => outlineTrigger.current?.focus());
+  };
   useEffect(() => {
     const element = workspaceRef.current;
     const resize = () => {
@@ -1777,6 +1784,17 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
     updateWorkspaceNote,
   ]);
 
+  const rightPanel = (
+    <NotesRightPanel
+      note={activeNote}
+      papers={papers}
+      onOpenNote={openNote}
+      onOpenPaper={handleOpenPaper}
+      onSelectHeading={handleSelectOutlineHeading}
+      onClose={closeRightPanel}
+    />
+  );
+
   return (
     <div
       ref={workspaceRef}
@@ -1862,9 +1880,9 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
 
           <div className="mt-2 flex items-center gap-2">
             <PageKindSelect filter value={pageKind} change={setPageKind} />
-            <button type="button" aria-pressed={flat} className="pq-button text-xs" onClick={() => setFlat(!flat)}>
+            <Button size="sm" aria-pressed={flat} onClick={() => setFlat(!flat)}>
               {flat ? l('目录', 'Folders') : l('平铺', 'Flat list')}
-            </button>
+            </Button>
           </div>
           {tags.length > 0 && <div className="mt-2 flex max-h-20 flex-wrap gap-1 overflow-auto">
             {tags.map((item) => (
@@ -2197,6 +2215,7 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         {!rightPanelOpen && mainView === 'editor' ? (
           <button
             type="button"
+            ref={outlineTrigger}
             onClick={() => setRightPanelOpen(true)}
             className="pq-icon-button absolute right-3 top-1/2 z-20 h-9 w-7 -translate-y-1/2 rounded-r-none border border-r-0 border-[var(--pq-border)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)]"
             title={l('显示大纲', 'Show outline')}
@@ -2246,16 +2265,13 @@ export function NotesWorkspace({ workspaceActive = true }: { workspaceActive?: b
         ) : null}
       </div>
 
-      {rightPanelOpen ? (
-        <NotesRightPanel
-          note={activeNote}
-          papers={papers}
-          onOpenNote={openNote}
-          onOpenPaper={handleOpenPaper}
-          onSelectHeading={handleSelectOutlineHeading}
-          onClose={() => setRightPanelOpen(false)}
-        />
-      ) : null}
+      {rightPanelOpen && (narrow ? (
+        <Dialog open onClose={closeRightPanel} labelledBy="notes-outline-title"
+          className="!absolute inset-y-0 right-0 !w-[min(320px,100%)] !rounded-none">
+          <span id="notes-outline-title" className="sr-only">{l('大纲与反向链接', 'Outline and backlinks')}</span>
+          {rightPanel}
+        </Dialog>
+      ) : rightPanel)}
 
       {contextMenu ? (
         <NotesContextMenu

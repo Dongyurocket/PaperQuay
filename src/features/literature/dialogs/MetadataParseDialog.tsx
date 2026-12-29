@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { Sparkles } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Dialog } from '../../../ui/dialog';
@@ -51,7 +52,7 @@ export default function MetadataParseDialog({
         >
           <div className="flex items-start gap-3 p-4">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]">
-              <Sparkles className="h-4.5 w-4.5" strokeWidth={1.9} />
+              <Sparkles className="h-4 w-4" strokeWidth={1.9} />
             </span>
             <div className="min-w-0 flex-1">
               <h2 id="pq-metadata-dialog-title" className="text-base font-semibold text-[var(--pq-text)]">
@@ -100,22 +101,20 @@ export default function MetadataParseDialog({
           </div>
 
           <div className="mt-5 flex justify-end gap-2 p-4 pt-0">
-            <button
+            <Button size="sm"
               type="button"
               onClick={onClose}
-              disabled={busy}
-              className="pq-button h-9 px-3 text-sm"
+              disabled={busy} className="text-sm"
             >
               {l('取消', 'Cancel')}
-            </button>
-            <button
+            </Button>
+            <Button size="sm" variant="primary"
               type="submit"
-              disabled={busy}
-              className="pq-button-primary h-9 px-3 text-sm disabled:opacity-60"
+              disabled={busy} className="text-sm"
             >
               <Sparkles className="h-4 w-4" strokeWidth={1.9} />
               {busy ? l('解析中...', 'Parsing...') : l('解析并更新', 'Parse and Update')}
-            </button>
+            </Button>
           </div>
         </form>
       ) : null}

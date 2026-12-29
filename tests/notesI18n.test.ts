@@ -87,7 +87,7 @@ const LUCIDE_ICONS = [
   'FolderPlus', 'FolderSync', 'History', 'Network', 'NotebookText', 'PanelRightClose', 'PanelRightOpen',
   'Pencil', 'Pin', 'Plus', 'Search', 'RefreshCw', 'Star', 'Trash2', 'X',
   // NoteEditorToolbar
-  'Bold', 'BookMarked', 'Code2', 'Heading1', 'Heading2', 'Highlighter', 'ImageIcon',
+  'Bold', 'BookMarked', 'Ellipsis', 'Code2', 'Heading1', 'Heading2', 'Highlighter', 'ImageIcon',
   'Italic', 'Link2', 'List', 'ListChecks', 'ListOrdered', 'Pilcrow', 'Quote', 'Redo2',
   'Sigma', 'SquareSigma', 'Strikethrough', 'Table2', 'Undo2',
   // ui/toast（NoteEditorToolbar 的「任务列表」不可用提示）
@@ -160,7 +160,7 @@ const workspaceMocks: Record<string, string> = {
   '../../stores/useTabsStore': `const state = { tabs: [], activeTabId: null, openNoteTab() {}, updateNoteTabTitle() {}, setNoteTabExternalUpdate() {}, closeTab() {} };
     export const useTabsStore = Object.assign((selector) => selector(state), { getState: () => state });`,
   '../../services/externalWrite': `export const EXTERNAL_NOTES_WRITE_EVENT = 'test:external-write';`,
-  '../../services/desktop': `export const selectDirectory = async (title) => {
+  '../../services/desktop': `export const revealLocalPath = async () => ({ ok: true }); export const selectDirectory = async (title) => {
       (globalThis.__notesSelectDirectoryTitles ??= []).push(title);
       if (typeof globalThis.__notesSelectDirectory === 'function') return globalThis.__notesSelectDirectory(title);
       return null;

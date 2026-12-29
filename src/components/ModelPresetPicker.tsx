@@ -72,6 +72,8 @@ export function ModelPresetPicker({
     }
 
     updateMenuPosition();
+    const selected = menuRef.current?.querySelector<HTMLButtonElement>('button[aria-checked="true"]');
+    (selected ?? menuRef.current?.querySelector('button'))?.focus();
 
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target;
@@ -100,8 +102,32 @@ export function ModelPresetPicker({
   const menu = open ? (
     <div
       ref={menuRef}
+      role="menu"
+      aria-label={title}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape' || event.key === 'Tab') {
+          if (event.key === 'Escape') event.preventDefault();
+          event.stopPropagation();
+          buttonRef.current?.focus();
+          setOpen(false);
+          return;
+        }
+        const items = Array.from(event.currentTarget.querySelectorAll('button'));
+        if (!items.length) return;
+        const index = items.indexOf(document.activeElement as HTMLButtonElement);
+        let next;
+        switch (event.key) {
+          case 'Home': next = 0; break;
+          case 'End': next = items.length - 1; break;
+          case 'ArrowDown': next = (index + 1) % items.length; break;
+          case 'ArrowUp': next = (index + items.length - 1) % items.length; break;
+          default: return;
+        }
+        event.preventDefault();
+        items[next].focus();
+      }}
       className={cn(
-        'pq-card pq-model-menu fixed z-[9999] flex flex-col overflow-hidden p-0 shadow-[0_18px_48px_rgba(15,23,42,0.18)]',
+        'pq-card pq-model-menu fixed z-[9999] flex flex-col overflow-hidden p-0 shadow-[var(--pq-shadow-float)]',
         menuPlacement === 'above' ? 'pq-model-menu-above origin-bottom' : 'origin-top',
       )}
       style={menuStyle}
@@ -127,9 +153,12 @@ export function ModelPresetPicker({
             return (
               <button
                 key={preset.id}
+                role="menuitemradio"
+                aria-checked={selected}
                 type="button"
                 onClick={() => {
                   onChange(preset.id);
+                  buttonRef.current?.focus();
                   setOpen(false);
                 }}
                 className={cn(
@@ -143,7 +172,7 @@ export function ModelPresetPicker({
                   className={cn(
                     'flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition',
                     selected
-                      ? 'bg-[var(--pq-accent)] text-[var(--pq-accent-button-text)]'
+                      ? 'bg-[var(--pq-accent-button-bg)] text-[var(--pq-accent-button-text)]'
                       : 'bg-[var(--pq-surface-2)] text-[var(--pq-text-faint)]',
                   )}
                 >
@@ -170,6 +199,14 @@ export function ModelPresetPicker({
     <div ref={rootRef} className={cn('relative shrink-0', className)}>
       <button
         ref={buttonRef}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault();
+            setOpen(true);
+          } else if (open && (event.key === 'Escape' || event.key === 'Tab')) {
+            setOpen(false);
+          }
+        }}
         type="button"
         onClick={() => {
           if (!open) {
@@ -178,14 +215,15 @@ export function ModelPresetPicker({
 
           setOpen((current) => !current);
         }}
-        title={title}
-        aria-label={compact ? title : `${title}: ${selectedLabel}`}
+        title={`${title}: ${selectedLabel}`}
+        aria-haspopup="menu"
+        aria-label={`${title}: ${selectedLabel}`}
         aria-expanded={open}
         className={cn(
           'group flex max-w-[190px] items-center gap-2 text-sm transition-all',
           pill
-            ? 'h-9 w-[136px] rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)] hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-surface-2)] sm:w-[156px] sm:px-4'
-            : 'pq-input h-10 rounded-xl px-3 text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-accent-soft)]',
+            ? 'h-[var(--pq-control-md)] w-[136px] rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)] hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-surface-2)] sm:w-[156px] sm:px-4'
+            : 'pq-input h-[var(--pq-control-md)] rounded-xl px-3 text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-accent-soft)]',
           compact ? 'w-10 justify-center px-0' : !pill && 'w-[190px]',
         )}
       >

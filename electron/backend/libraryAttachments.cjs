@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 const { cleanString, isPdf } = require('./utils.cjs');
-const { safeRealpathSync } = require('../shared/pathUtils.cjs');
+const { comparablePath, safeRealpathSync } = require('../shared/pathUtils.cjs');
 const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
 const {
   addTranslatedPdfAttachment,
@@ -11,6 +11,7 @@ const {
 const {
   buildPdfAssetNamePlan,
   inspectPdfAssets,
+  isRealManagedFilePath,
 } = require('./pdfAssetGovernance.cjs');
 const { previewPdfNamingSamples } = require('../shared/pdfNamingEngine.cjs');
 const {
@@ -21,13 +22,33 @@ const {
 const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
 const { previewAttachmentChange, commitAttachmentChange, relocateLegacy } = require('./pdfAttachmentLifecycle.cjs');
 const { resolvePrimaryPdfState } = require('./originalPdfAttachments.cjs');
-const { ambiguousOriginalsError } = require('./pdfAttachmentStore.cjs');
+const { ambiguousOriginalsError, assetOwnership } = require('./pdfAttachmentStore.cjs');
 const {
   createPdfAttachmentHistoryCommands,
   listAttachmentHistory,
   reopenHistoricalAttachment,
 } = require('./pdfAttachmentHistory.cjs');
 
+async function managedFilesForDeletion(papers, store, settings, appPaths) {
+  const deleting = new Set(papers.map(paper => paper.id));
+  const candidates = new Map();
+  const protectedPaths = new Set();
+  for (const paper of papers) {
+    for (const attachment of paper.attachments) {
+      if (!attachment?.storedPath) continue;
+      const key = comparablePath(attachment.storedPath);
+      if (assetOwnership(attachment.ownership) === 'external') protectedPaths.add(key);
+      else candidates.set(key, attachment.storedPath);
+    }
+  }
+  const files = [];
+  for (const [key, storedPath] of candidates) {
+    if (protectedPaths.has(key)) continue;
+    if (store.findAttachmentsByStoredPath(storedPath).some(entry => !deleting.has(entry.paperId))) continue;
+    if (await isRealManagedFilePath(storedPath, settings, appPaths)) files.push(storedPath);
+  }
+  return files;
+}
 function createLibraryAttachmentCommands(context) {
   const { appPaths, pathPolicy, store, getActiveRetainPdfPaperIds } = context;
   return {
@@ -85,7 +106,7 @@ function createLibraryAttachmentCommands(context) {
     },
     library_preview_attachment_change: ({ request }) => previewAttachmentChange(context, request),
     library_commit_attachment_change: ({ request }) => commitAttachmentChange(context, request),
-    library_inspect_pdf_identity: ({ request }) => require('./pdfQuality.cjs').inspectPdfIdentity(context, request),
+    library_inspect_pdf_identity: ({ request }) => require('./pdfQuality.cjs').inspectPdfIdentity(context, request, { savePageCount: true }),
     library_find_pdf_candidates: ({ request }) => require('./pdfQuality.cjs').findPdfCandidates(context, request),
     async library_inspect_pdf_assets() {
       if (typeof store.reconcilePdfAssets === 'function') {
@@ -303,6 +324,7 @@ function createLibraryAttachmentCommands(context) {
 }
 
 module.exports = {
+  managedFilesForDeletion,
   createLibraryAttachmentCommands,
   createPdfAttachmentHistoryCommands,
   listAttachmentHistory,

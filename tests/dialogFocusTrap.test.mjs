@@ -157,3 +157,24 @@ test('E8: Dialog skips non-button tabindex=-1 and visually hidden controls for i
     container.remove();
   }
 });
+
+
+test('danger confirmation initially focuses Cancel and activating it leaves the record intact', async () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  let confirmed = false;
+  try {
+    await act(async () => root.render(React.createElement(compiled.exports.ConfirmDialog, {
+      open: true, danger: true, title: 'Delete', description: 'Delete selected items?',
+      confirmLabel: 'Delete', cancelLabel: 'Cancel', onClose() {}, onConfirm() { confirmed = true; },
+    })));
+    await waitFor(() => document.activeElement?.textContent === 'Cancel', 'focus on Cancel');
+    assert.ok(document.activeElement instanceof HTMLButtonElement);
+    document.activeElement.click();
+    assert.equal(confirmed, false);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});

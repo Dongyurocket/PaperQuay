@@ -47,6 +47,26 @@ export const GRAPH_EDGE_COLORS: Record<KnowledgeGraphEdgeType, string> = {
   custom_relation: '#14b8a6',
 };
 
+export const DARK_GRAPH_NODE_COLORS: typeof GRAPH_NODE_COLORS = {
+  paper: '#80adff', note: '#65da93', tag: '#ffd079', category: '#b9a2ff',
+  reference: '#b2c1d4', institution: '#69dfcc',
+};
+
+export const DARK_GRAPH_EDGE_COLORS: typeof GRAPH_EDGE_COLORS = {
+  related_by_embedding: '#76cfff', note_paper: '#73e4a0', note_link: '#bfeb72',
+  paper_tag: '#ffcd70', note_tag: '#f6df78', paper_category: '#c1a7ff',
+  paper_cites_paper: '#ff9798', paper_reference: '#afbed0', co_author: '#7be7ef',
+  co_author_institution: '#6ce0fa', cites_institution: '#ffac80', custom_relation: '#78e2ce',
+};
+
+export function graphEdgeSwatch(type: KnowledgeGraphEdgeType) {
+  return `light-dark(${GRAPH_EDGE_COLORS[type]}, ${DARK_GRAPH_EDGE_COLORS[type]})`;
+}
+
+export function graphNodeSwatch(type: KnowledgeGraphNodeType) {
+  return `light-dark(${GRAPH_NODE_COLORS[type]}, ${DARK_GRAPH_NODE_COLORS[type]})`;
+}
+
 export const ANNOTATION_EDGE_TYPES: ReadonlySet<KnowledgeGraphEdgeType> = new Set([
   'paper_tag',
   'note_tag',
@@ -1011,5 +1031,17 @@ export function localizeNoteHealthIssue(
       return l('陈旧', 'Stale');
     default:
       return String(issue);
+  }
+}
+
+export function ragStatusLabel(status: KnowledgeGraphNode['ragStatus'], isEnglish: boolean): string {
+  switch (status) {
+    case 'ready': return isEnglish ? 'Indexed' : '已索引';
+    case 'stale': return isEnglish ? 'Outdated' : '待更新';
+    case 'pending': return isEnglish ? 'Pending' : '待索引';
+    case 'failed': return isEnglish ? 'Failed' : '失败';
+    case 'none': return isEnglish ? 'Not indexed' : '未建立';
+    case 'excluded': return isEnglish ? 'Excluded' : '已排除';
+    default: return isEnglish ? 'Unknown' : '未知';
   }
 }

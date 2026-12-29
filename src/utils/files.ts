@@ -125,9 +125,12 @@ export function formatFileSize(size: number): string {
     return `${size} B`;
   }
 
-  if (size < 1024 * 1024) {
-    return `${(size / 1024).toFixed(1)} KB`;
+  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
+  let scaled = size / 1024;
+  let unit = 0;
+  while (scaled >= 1024 && unit < units.length - 1) {
+    scaled /= 1024;
+    unit += 1;
   }
-
-  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  return `${scaled.toFixed(1)} ${units[unit]}`;
 }

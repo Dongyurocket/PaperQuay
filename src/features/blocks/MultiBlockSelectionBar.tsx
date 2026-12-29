@@ -1,4 +1,5 @@
-import { useId, useState } from 'react';
+import { blockTypeLabel } from './blockTypeLabel';
+import { useId, useMemo, useState } from 'react';
 import { CheckSquare, ChevronDown, Copy, X } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import type { PositionedMineruBlock, SelectedExcerpt } from '../../types/reader';
@@ -29,6 +30,9 @@ export function MultiBlockSelectionBar({
   const l = useLocaleText();
   const [expanded, setExpanded] = useState(false);
   const listId = useId();
+  const previews = useMemo(() => new Map(payload.structuredBlocks.map(block => [
+    block.blockId, block.text.replace(/\s+/g, ' ').trim().slice(0, 100),
+  ])), [payload.structuredBlocks]);
   const pages = selectedBlocks.map((block) => block.pageIndex + 1);
   const start = Math.min(...pages);
   const end = Math.max(...pages);
@@ -119,7 +123,7 @@ export function MultiBlockSelectionBar({
           <ol id={listId} className="max-h-40 space-y-1 overflow-y-auto border-y border-[var(--pq-border)] py-1">
             {selectedBlocks.map((block, index) => (
               <li key={block.blockId} className="flex items-center gap-2 px-2 text-xs text-[var(--pq-text-muted)]">
-                <span className="min-w-0 flex-1 truncate">#{index + 1} · P{block.pageIndex + 1} · {block.type}</span>
+                <span className="min-w-0 flex-1 truncate">#{index + 1} · P{block.pageIndex + 1} · {blockTypeLabel(block.type, l)} {previews.get(block.blockId)}</span>
                 <IconButton data-pq-selection-ignore="true" className="select-none shrink-0" size="sm" aria-label={l(`移除第 ${index + 1} 块`, `Remove block ${index + 1}`)} onClick={() => onRemove(block.blockId)}>
                   <X className="h-3.5 w-3.5" />
                 </IconButton>

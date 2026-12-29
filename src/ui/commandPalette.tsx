@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { Command, CornerDownLeft, Search } from 'lucide-react';
+import { BookOpen, Command, Compass, CornerDownLeft, Library, PanelsTopLeft, Search, Settings } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { isImeComposing } from '../utils/ime';
 import { useLocaleText } from '../i18n/uiLanguage';
 import { Dialog } from './dialog';
-import { formatShortcut, listCommands, subscribeCommands, type AppCommand } from './commands';
+import { isMacPlatform, formatShortcut, listCommands, subscribeCommands, type AppCommand } from './commands';
 
 /**
  * 命令面板（Cmd/Ctrl+K）。
@@ -28,6 +28,19 @@ function optionId(index: number) {
   return `pq-command-option-${index}`;
 }
 
+const commandGroups = [
+  { labels: ['导航', 'Navigation'], icon: Compass },
+  { labels: ['文库', 'Library'], icon: Library },
+  { labels: ['阅读器', 'Reader'], icon: BookOpen },
+  { labels: ['标签', 'Tabs'], icon: PanelsTopLeft },
+  { labels: ['应用', 'App'], icon: Settings },
+];
+
+function groupOrder(group = '') {
+  const index = commandGroups.findIndex(({ labels }) => labels.includes(group));
+  return index < 0 ? commandGroups.length : index;
+}
+
 export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const l = useLocaleText();
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -41,7 +54,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   const commands = useMemo<AppCommand[]>(() => {
     void revision;
 
-    return listCommands().sort((left, right) => (left.group ?? '').localeCompare(right.group ?? '') || left.title.localeCompare(right.title));
+    return listCommands().sort((left, right) => groupOrder(left.group) - groupOrder(right.group) || (left.group ?? '').localeCompare(right.group ?? '') || left.title.localeCompare(right.title));
   }, [revision]);
 
   const filtered = useMemo(() => {
@@ -77,6 +90,13 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
   // 面板内的方向键与回车；Esc 与焦点归还由 Dialog 负责。
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposing(event)) {
+      return;
+    }
+
+    if ((isMacPlatform() ? event.metaKey : event.ctrlKey) && event.key.toLowerCase() === 'k' && !event.altKey && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
       return;
     }
 
@@ -156,7 +176,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             </div>
           ) : (
             filtered.map((command, index) => {
-              const Icon = Command;
+              const Icon = commandGroups[groupOrder(command.group)]?.icon ?? Command;
               const previousGroup = filtered[index - 1]?.group;
               const showGroup = Boolean(command.group) && command.group !== previousGroup;
 
@@ -185,7 +205,10 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
                     )}
                   >
                     <Icon className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.9} />
-                    <span className="min-w-0 flex-1 truncate text-[13px]">{command.title}</span>
+                    <span className="min-w-0 flex-1 text-[13px]">
+                      <span className="block truncate">{command.title}</span>
+                      {command.subtitle && <span className="block truncate text-xs text-[var(--pq-text-faint)]">{command.subtitle}</span>}
+                    </span>
                     {command.shortcut ? (
                       <kbd className="shrink-0 text-[11px] text-[var(--pq-text-faint)]">{formatShortcut(command.shortcut)}</kbd>
                     ) : null}

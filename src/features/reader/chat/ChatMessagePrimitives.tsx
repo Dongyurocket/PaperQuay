@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ChatAnchoredPopover } from './ChatAnchoredPopover';
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import {
   Brain,
   Check,
@@ -73,30 +74,20 @@ export function InlineCitationBadge({
   onContext?: (citation: DocumentChatCitation) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const closeTimerRef = useRef<number | null>(null);
-  const badgeRef = useRef<HTMLSpanElement | null>(null);
-
-  useEffect(() => () => {
-    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
-  }, []);
+  const id = useId();
+  const badgeRef = useRef<HTMLButtonElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const activate = (action: (source: DocumentChatCitation) => void) => {
+    badgeRef.current?.focus({ preventScroll: true });
+    close();
+    action(citation);
+  };
   useEffect(() => {
-    if (!open) return undefined;
+    if (!open) return;
     const row = badgeRef.current?.closest<HTMLElement>('.pq-chat-message-row');
-    if (!row) return undefined;
-    row.setAttribute('data-pq-tooltip-open', 'true');
-    return () => row.removeAttribute('data-pq-tooltip-open');
+    row?.setAttribute('data-pq-tooltip-open', 'true');
+    return () => row?.removeAttribute('data-pq-tooltip-open');
   }, [open]);
-
-  const handleEnter = () => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-    setOpen(true);
-  };
-  const handleLeave = () => {
-    closeTimerRef.current = window.setTimeout(() => setOpen(false), 140);
-  };
 
   const pageLabel =
     citation.pageIndex !== null && citation.pageIndex !== undefined
@@ -104,25 +95,24 @@ export function InlineCitationBadge({
       : citation.sourceType;
 
   return (
-    <span
-      ref={badgeRef}
-      className="relative inline-block align-baseline"
-      onMouseEnter={handleEnter}
-      onMouseLeave={handleLeave}
-    >
+    <span className="inline-block align-baseline">
       <button
+        ref={badgeRef}
         type="button"
-        onClick={() => onClick(citation)}
-        className="mx-0.5 inline-flex h-[18px] min-w-[18px] -translate-y-[1px] items-center justify-center rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-1.5 text-[11px] font-semibold leading-none text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
-        aria-label={`Source S${citation.label}`}
+        onFocus={() => setOpen(true)}
+        onClick={() => setOpen(true)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        className="mx-0.5 focus-visible:outline-[var(--pq-accent)] inline-flex h-[18px] min-w-[18px] -translate-y-[1px] items-center justify-center rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-1.5 text-[11px] font-semibold leading-none text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
+        aria-label={l(`引用 S${citation.label}`, `Source S${citation.label}`)}
       >
         {label}
       </button>
       {open ? (
-        <span
-          role="tooltip"
-          className="absolute bottom-full left-1/2 z-50 mb-1.5 block w-72 -translate-x-1/2 rounded-xl border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] p-2.5 text-left text-xs leading-5 text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]"
-        >
+        <ChatAnchoredPopover anchor={badgeRef} id={id} width={288} onClose={close}
+          label={l(`引用 S${citation.label}`, `Source S${citation.label}`)}
+          className="p-2.5 text-left text-xs leading-5 text-[var(--pq-text)]">
           <span className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[var(--pq-accent)]">
             <span className="truncate">
               [S{citation.label}] {pageLabel}
@@ -148,8 +138,7 @@ export function InlineCitationBadge({
               type="button"
               onClick={(event) => {
                 event.stopPropagation();
-                setOpen(false);
-                onClick(citation);
+                activate(onClick);
               }}
               className="rounded-md bg-[var(--pq-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition hover:bg-[var(--pq-accent-bg-hover)]"
             >
@@ -160,8 +149,7 @@ export function InlineCitationBadge({
                 type="button"
                 onClick={(event) => {
                   event.stopPropagation();
-                  setOpen(false);
-                  onOpenInNewTab(citation);
+                  activate(onOpenInNewTab);
                 }}
                 className="inline-flex items-center gap-1 rounded-md border border-[var(--pq-border)] px-2 py-0.5 text-[11px] text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
               >
@@ -174,8 +162,7 @@ export function InlineCitationBadge({
                 type="button"
                 onClick={(event) => {
                   event.stopPropagation();
-                  setOpen(false);
-                  onContext(citation);
+                  activate(onContext);
                 }}
                 className="rounded-md border border-[var(--pq-border)] px-2 py-0.5 text-[11px] text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]"
               >
@@ -183,7 +170,7 @@ export function InlineCitationBadge({
               </button>
             ) : null}
           </span>
-        </span>
+        </ChatAnchoredPopover>
       ) : null}
     </span>
   );

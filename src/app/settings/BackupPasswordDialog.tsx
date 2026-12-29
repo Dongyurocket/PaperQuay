@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Button } from '../../ui/button';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Eye, EyeOff, KeyRound, X } from 'lucide-react';
 
 import { Dialog } from '../../ui/dialog';
@@ -48,6 +49,7 @@ export function BackupPasswordDialog({
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState('');
   const strength = useMemo(() => passwordStrength(password), [password]);
+  const inputRef = useRef<HTMLInputElement>(null);
   const isExport = mode === 'export';
   const isMatching = password.normalize('NFC') === confirmation.normalize('NFC');
   const isLengthValid = normalizedLength(password) >= 8 && normalizedLength(password) <= 256;
@@ -68,15 +70,15 @@ export function BackupPasswordDialog({
     if (disabled) return;
 
     const submittedPassword = password;
-    setPassword('');
-    setConfirmation('');
     setLocalError('');
     setSubmitting(true);
 
     try {
       const accepted = await onSubmit(submittedPassword);
       if (accepted !== false) onClose();
+      else inputRef.current?.select();
     } catch {
+      inputRef.current?.select();
       setLocalError(l('操作失败，请重试。', 'The operation failed. Please try again.'));
     } finally {
       setSubmitting(false);
@@ -148,6 +150,7 @@ export function BackupPasswordDialog({
               </span>
               <span className="relative block">
                 <SettingsInput
+                  ref={inputRef}
                   autoFocus
                   autoComplete="new-password"
                   type={showPassword ? 'text' : 'password'}
@@ -215,23 +218,22 @@ export function BackupPasswordDialog({
           </div>
 
           <div className="mt-5 flex justify-end gap-2">
-            <button
-              type="button"
+            <Button
               onClick={onClose}
               disabled={submitting || busy}
-              className="pq-button px-4 py-2 text-sm disabled:opacity-60"
+              className="disabled:opacity-60"
             >
               {l('取消', 'Cancel')}
-            </button>
-            <button
+            </Button>
+            <Button
               type="submit"
               disabled={disabled}
-              className="pq-button-primary px-4 py-2 text-sm disabled:opacity-60"
+              variant="primary" className="disabled:opacity-60"
             >
               {submitting || busy
                 ? l('处理中…', 'Working…')
                 : confirmLabel ?? (isExport ? l('开始加密导出', 'Start Encrypted Export') : l('检查备份包', 'Inspect Backup'))}
-            </button>
+            </Button>
           </div>
         </div>
       </form>

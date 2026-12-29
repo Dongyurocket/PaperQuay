@@ -4,6 +4,7 @@ import { useLocaleText } from '../../../i18n/uiLanguage';
 import { lookupLiteratureMetadata } from '../../../services/metadata';
 import type { LiteraturePaper, UpdatePaperRequest } from '../../../types/library';
 import type { MetadataLookupResult } from '../../../types/metadata';
+import { Button } from '../../../ui/button';
 import { Dialog } from '../../../ui/dialog';
 import { mergeSelectedPaperMetadata, buildManualMetadataUpdateRequest, buildPaperMetadataDifferences, type PaperMetadataDifference } from './paperMetadataRecognition';
 
@@ -68,6 +69,8 @@ export default function MetadataRecognitionDialog({ open, paper, pdfPath, onClos
       return;
     }
     let cancelled = false;
+    setMetadata(null);
+    setDifferences([]);
     setLoading(true);
     setError('');
     void lookupLiteratureMetadata({ doi: paper.doi, title: paper.title, path: pdfPath })
@@ -90,7 +93,7 @@ export default function MetadataRecognitionDialog({ open, paper, pdfPath, onClos
   };
 
   const apply = async () => {
-    if (!metadata || saving) return;
+    if (!metadata || saving || loading) return;
     const fullRequest = buildManualMetadataUpdateRequest(paper, metadata, { title: paper.title, doi: paper.doi ?? '' });
     if (!fullRequest) {
       onClose();
@@ -104,7 +107,7 @@ export default function MetadataRecognitionDialog({ open, paper, pdfPath, onClos
       await onApply(request);
       onClose();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : l('保存识别结果失败。', 'Could not save recognized metadata.'));
+      setError(cause instanceof Error && !cause.message.includes('PAPER_CONFLICT') ? cause.message : l('保存识别结果失败，请核对当前版本。', 'Could not save. Review the current version.'));
     } finally {
       setSaving(false);
     }
@@ -126,7 +129,7 @@ export default function MetadataRecognitionDialog({ open, paper, pdfPath, onClos
           <div className="mt-4 max-h-[min(55vh,520px)] space-y-2 overflow-y-auto">
             {differences.map((difference) => (
               <label key={difference.key} className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] p-2.5">
-                <input type="checkbox" checked={difference.checked} onChange={(event) => toggle(difference.key, event.target.checked)} className="mt-0.5" />
+                <input type="checkbox" disabled={saving} checked={difference.checked} onChange={(event) => toggle(difference.key, event.target.checked)} className="mt-0.5" />
                 <span className="min-w-0">
                   <span className="block text-xs font-semibold text-[var(--pq-text)]">{l(difference.label, FIELD_LABEL_EN[difference.key])}</span>
                   <span className="mt-1 block break-words text-xs leading-5 text-[var(--pq-text-muted)]">{displayValue(difference.current, l('（空）', '(empty)'))} <span className="px-1 text-[var(--pq-text-faint)]">→</span> {displayValue(difference.next, l('（空）', '(empty)'))}</span>
@@ -138,8 +141,8 @@ export default function MetadataRecognitionDialog({ open, paper, pdfPath, onClos
         {!loading && metadata && differences.length === 0 ? <p className="mt-5 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-3 text-sm text-[var(--pq-text-muted)]">{l('没有发现可应用的字段差异。', 'No applicable field differences were found.')}</p> : null}
         {error ? <p role="alert" className="mt-3 flex items-start gap-2 text-sm text-[var(--pq-danger)]"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />{error}</p> : null}
         <div className="mt-5 flex justify-end gap-2">
-          <button type="button" disabled={saving} onClick={onClose} className="pq-button px-3 py-2 text-sm">{l('取消', 'Cancel')}</button>
-          <button type="button" disabled={loading || saving || !differences.some((item) => item.checked)} onClick={() => void apply()} className="pq-button-primary px-3 py-2 text-sm disabled:opacity-50">{saving ? l('正在保存…', 'Saving…') : l('应用勾选项', 'Apply Selected')}</button>
+          <Button size="sm" disabled={saving} onClick={onClose}>{l('取消', 'Cancel')}</Button>
+          <Button size="sm" variant="primary" disabled={loading || saving || !differences.some((item) => item.checked)} onClick={() => void apply()}>{saving ? l('正在保存…', 'Saving…') : l('应用勾选项', 'Apply Selected')}</Button>
         </div>
       </div>
     </Dialog>

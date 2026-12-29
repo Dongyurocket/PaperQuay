@@ -1,3 +1,4 @@
+import { IconButton, Button } from '../../../ui/button';
 import { useRef } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { useWheelScrollDelegate } from '../../../hooks/useWheelScrollDelegate';
@@ -125,15 +126,13 @@ export default function ImportConfirmationDialog({
             </p>
           </div>
 
-          <button
-            type="button"
+          <IconButton size="sm" variant="ghost"
             onClick={onClose}
-            disabled={working}
-            className="pq-icon-button h-10 w-10 shrink-0 border border-[var(--pq-border)] bg-[var(--pq-surface-1)] disabled:opacity-60"
+            disabled={working} className="shrink-0 border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
             aria-label={l('关闭', 'Close')}
           >
             <X className="h-4 w-4" strokeWidth={1.9} />
-          </button>
+          </IconButton>
         </header>
 
         <div
@@ -141,12 +140,33 @@ export default function ImportConfirmationDialog({
           className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-6 py-5"
         >
           <div className="space-y-4">
+            {drafts.length > 1 && (
+              <label className="block text-sm font-medium">
+                {l('统一设置目标分类', 'Set category for all files')}
+                <select
+                  className="pq-input mt-1 w-full px-3 py-2"
+                  disabled={working}
+                  value={drafts.every(draft => draft.categoryId === drafts[0].categoryId) ? drafts[0].categoryId : '__mixed__'}
+                  onChange={event => {
+                    const categoryId = event.target.value;
+                    for (const draft of drafts) onDraftChange(draft.path, { categoryId });
+                  }}
+                >
+                  <option disabled value="__mixed__">{l('多个分类', 'Mixed categories')}</option>
+                  <option value="">{l('不指定分类', 'No category')}</option>
+                  {editableCategories.map(category => (
+                    <option key={category.id} value={category.id}>{categoryDisplayName(category, locale)}</option>
+                  ))}
+                </select>
+              </label>
+            )}
             {drafts.map((draft, index) => (
-              <section
+              <details open={drafts.length === 1 || index === 0}
                 key={draft.path}
                 className="pq-card p-4"
               >
-                <div className="mb-4 flex items-start justify-between gap-4">
+                <summary className="cursor-pointer text-sm font-semibold">{draft.title || getFileNameFromPath(draft.path)}</summary>
+                <div className="my-4 flex items-start justify-between gap-4">
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-[var(--pq-accent)]">
                       {l(`文件 ${index + 1}`, `File ${index + 1}`)}
@@ -159,14 +179,13 @@ export default function ImportConfirmationDialog({
                     </div>
                   </div>
 
-                  <button
+                  <Button size="sm"
                     type="button"
                     onClick={() => onRemoveDraft(draft.path)}
-                    disabled={working}
-                    className="pq-button px-3 py-2 text-xs text-[var(--pq-text-muted)] hover:text-[var(--pq-danger)] disabled:opacity-60"
+                    disabled={working} className="text-xs text-[var(--pq-text-muted)] hover:text-[var(--pq-danger)]"
                   >
                     {l('移除', 'Remove')}
-                  </button>
+                  </Button>
                 </div>
 
                 <div className="grid gap-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)]">
@@ -247,44 +266,41 @@ export default function ImportConfirmationDialog({
                     />
                   </label>
                 </div>
-              </section>
+              </details>
             ))}
           </div>
         </div>
 
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--pq-border)] px-6 py-4">
           <div className="text-sm text-[var(--pq-text-muted)]">
-            {l(`待导入 ${drafts.length} 个 PDF`, `${drafts.length} PDFs pending import`)}
+            {l(`待导入 ${drafts.length} 个 PDF`, `${drafts.length} PDF${drafts.length === 1 ? '' : 's'} pending import`)}
           </div>
           <div className="flex items-center gap-2">
-            <button
+            <Button size="sm"
               type="button"
               onClick={onAutoFillMetadata}
-              disabled={working || metadataWorking || drafts.length === 0}
-              className="pq-button px-4 py-2.5 text-sm text-[var(--pq-accent)] disabled:opacity-60"
+              disabled={working || metadataWorking || drafts.length === 0} className="text-sm text-[var(--pq-accent)]"
             >
               <RefreshCw
                 className={metadataWorking ? 'h-4 w-4 animate-spin' : 'h-4 w-4'}
                 strokeWidth={1.9}
               />
               {metadataWorking ? l('正在补全...', 'Enriching...') : l('自动补全元数据', 'Auto-Fill Metadata')}
-            </button>
-            <button
+            </Button>
+            <Button size="sm"
               type="button"
               onClick={onClose}
-              disabled={working}
-              className="pq-button px-4 py-2.5 text-sm disabled:opacity-60"
+              disabled={working} className="text-sm"
             >
               {l('取消', 'Cancel')}
-            </button>
-            <button
+            </Button>
+            <Button size="sm" variant="primary"
               type="button"
               onClick={onConfirm}
-              disabled={working || drafts.length === 0}
-              className="pq-button-primary px-5 py-2.5 text-sm disabled:opacity-60"
+              disabled={working || drafts.length === 0} className="text-sm"
             >
               {working ? l('正在导入...', 'Importing...') : l('确认导入', 'Confirm Import')}
-            </button>
+            </Button>
           </div>
         </footer>
       </div>

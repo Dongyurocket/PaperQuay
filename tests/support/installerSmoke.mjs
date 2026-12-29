@@ -1,6 +1,7 @@
 // F2/§8 安装版 / 未安装打包版冒烟：
 // 推荐（零破坏，绝不触发 NSIS /S 卸载本机安装）：
 //   node tests/support/installerSmoke.mjs --app-dir .tmp-work/<runId>/package/win-unpacked
+// 使用隔离的 Windows 用户配置时，先在其 USERPROFILE 下创建 Documents 与 Desktop，供原生文件对话框使用。
 // 默认写入 .tmp-audit/installer-smoke/（传 PAPERQUAY_AUDIT_ROOT 改写到自定义目录，
 // 如 .tmp-work/<runId>/audit；或显式传 PAPERQUAY_UPDATE_AUDIT_BASELINE=1 更新基线）。
 import { spawn, spawnSync } from 'node:child_process';
@@ -59,6 +60,18 @@ public static class PqSmokeWin32DialogHelper {
     return found;
   }
 
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+  public static string Describe(IntPtr dlg) {
+    var title = new StringBuilder(256);
+    GetWindowText(dlg, title, title.Capacity);
+    var description = new StringBuilder(title.ToString());
+    EnumChildWindows(dlg, (hWnd, lParam) => {
+      description.Append(" ").Append(ClassOf(hWnd)).Append("#").Append(GetDlgCtrlID(hWnd));
+      return true;
+    }, IntPtr.Zero);
+    return description.ToString();
+  }
+
   public static IntPtr FindEdit(IntPtr dlg) {
     IntPtr id1148 = IntPtr.Zero;
     IntPtr id1152 = IntPtr.Zero;
@@ -108,7 +121,7 @@ while ((Get-Date) -lt $deadline) {
   Start-Sleep -Milliseconds 150
 }
 if ($dlg -eq [IntPtr]::Zero) { throw "dialog #32770 not found for pid $TargetProcessId" }
-if ($edit -eq [IntPtr]::Zero) { throw "edit control not found in dialog" }
+if ($edit -eq [IntPtr]::Zero) { throw "edit control not found in dialog: $([PqSmokeWin32DialogHelper]::Describe($dlg))" }
 if ($btn -eq [IntPtr]::Zero) { throw "confirm button (id=1) not found in dialog" }
 
 [void][PqSmokeWin32DialogHelper]::SendMessage($edit, [PqSmokeWin32DialogHelper]::WM_SETTEXT, [IntPtr]::Zero, $FilePath)
@@ -347,6 +360,8 @@ function createMcpClient(exe, serverEntry, dataDir) {
   };
 }
 
+const SMOKE_FIGURE_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
 async function seedMineruCache(dataDir, paper) {
   const cacheRoot = path.join(dataDir, '.mineru-cache');
   const cachePaths = buildMineruCachePaths(cacheRoot, {
@@ -356,7 +371,7 @@ async function seedMineruCache(dataDir, paper) {
   });
   const imagesDir = path.join(cachePaths.directory, 'images');
   await fs.mkdir(imagesDir, { recursive: true });
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+  const png = Buffer.from(SMOKE_FIGURE_PNG, 'base64');
   await fs.writeFile(path.join(imagesDir, 'smoke-figure.png'), png);
   await fs.writeFile(cachePaths.contentListJsonPath, JSON.stringify([
     { type: 'text', page_idx: 0, text: 'Smoke content' },
@@ -383,6 +398,7 @@ async function main() {
   }
 
   const userDataDir = path.join(workRoot, 'userdata');
+  const restoredUserDataDir = path.join(workRoot, 'restored-userdata');
   const dataDir = path.join(userDataDir, 'PaperQuay');
   const fixtureDir = path.join(workRoot, 'fixtures');
   const { simplePath, chinesePath } = await writePdfFixtures(fixtureDir);
@@ -489,11 +505,12 @@ async function main() {
 
     const selectPathViaDialog = async (command, filePath) => {
       assert(filePath, `${command}: target path is missing`);
-      const selectPromise = invoke(command, {});
-      // Guard against unhandled rejection if dialog automation fails and app.stop() closes CDP.
-      selectPromise.catch(() => {});
-      await fillNativeWindowsDialog({ processId: app.child.pid, filePath, scriptDir: workRoot });
-      return await selectPromise;
+      console.log(`[smoke] dialog ${command}`);
+      const [selected] = await Promise.all([
+        invoke(command, {}),
+        fillNativeWindowsDialog({ processId: app.child.pid, filePath, scriptDir: workRoot }),
+      ]);
+      return selected;
     };
 
     await step('Vault 同步', async () => {
@@ -525,7 +542,16 @@ async function main() {
       await walk(rootDir);
     };
 
+    await step('打开与关闭设置', async () => {
+      await waitForWorkspace('设置');
+      await app.waitFor('Boolean(document.getElementById("pq-preferences-title"))');
+      await app.cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await app.cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await app.waitFor('!document.getElementById("pq-preferences-title")');
+    });
+
     const exportResult = await step('备份导出', async () => {
+      await seedMineruCache(dataDir, { id: chineseImport.paperId, title: chineseImport.title });
       // backupSources.cjs skips files with mtime < 10s as FILE_UNSTABLE_AT_EXPORT; age freshly created
       // smoke fixtures past the 10s quiescence window so PDFs & vault files are included in the archive.
       await ageFilesForStableBackup(dataDir);
@@ -537,7 +563,7 @@ async function main() {
       const exported = await invoke('backup_export_start', {
         destinationPath: selectedDestination,
         password: PASSWORD,
-        options: { verifyAfterExport: true },
+        options: { verifyAfterExport: true, includeMineruText: true, includeMineruImages: true },
         rendererState: {},
       });
       const stat = await fs.stat(selectedDestination);
@@ -568,49 +594,14 @@ async function main() {
       return { selected, inspectedKeys: Object.keys(inspected ?? {}) };
     });
 
-    await step('MCP read_paper_figure（安装版 server）', async () => {
-      const cacheDir = await seedMineruCache(dataDir, {
-        id: chineseImport.paperId,
-        title: chineseImport.title || 'audit-chinese-cid',
-      });
-      await app.stop();
-      app = null;
-
-      const serverEntry = path.join(installDir, 'resources', 'paperquay-mcp', 'server.cjs');
-      await fs.access(serverEntry);
-      const mcp = createMcpClient(exe, serverEntry, dataDir);
-      try {
-        await mcp.request('initialize', {
-          protocolVersion: '2024-11-05',
-          capabilities: {},
-          clientInfo: { name: 'paperquay-smoke', version: '1.0.0' },
-        });
-        mcp.notify('notifications/initialized');
-        const tools = await mcp.request('tools/list');
-        assert(
-          tools.tools?.length === EXPECTED_MCP_TOOL_COUNT,
-          `expected ${EXPECTED_MCP_TOOL_COUNT} tools, got ${tools.tools?.length}`,
-        );
-        const figure = await mcp.request('tools/call', {
-          name: 'read_paper_figure',
-          arguments: { paperId: chineseImport.paperId, blockId: 'page-1-block-2' },
-        });
-        const payload = figure?.content?.find((item) => item.type === 'text')?.text ?? '';
-        assert(/Figure 1|imageAvailable|smoke-figure/i.test(payload) || figure?.content?.some((item) => item.type === 'image'),
-          `figure not returned: ${JSON.stringify(figure).slice(0, 500)}`);
-        return { tools: tools.tools.length, cacheDir, figureType: figure?.content?.map((item) => item.type) };
-      } finally {
-        await mcp.stop();
-      }
-    });
-
     await step('备份导入（恢复到临时目录）', async () => {
       assert(importSelection?.selected, 'backup package was not authorized through the dialog');
+      await app.stop();
       app = await launchPaperQuay({
         projectRoot,
         electronBinaryPath: exe,
         appPath: null,
-        userDataDir,
+        userDataDir: restoredUserDataDir,
         port: 9667,
         extraArgs: antiOcclusionArgs,
       });
@@ -641,7 +632,7 @@ async function main() {
 
       // backup_import_stage stages into .pq-import-* and triggers auto-relaunch (--paperquay-restore-resume)
       // after ~500ms; wait for pending.json to be consumed and targets populated before checking files.
-      const pendingPath = path.join(userDataDir, 'PaperQuay-restore', 'pending.json');
+      const pendingPath = path.join(restoredUserDataDir, 'PaperQuay-restore', 'pending.json');
       const deadline = Date.now() + 30_000;
       let restoredLibraryFiles = [];
       let restoredVaultFiles = [];
@@ -649,12 +640,12 @@ async function main() {
         const pendingExists = await fs.access(pendingPath).then(() => true).catch(() => false);
         restoredLibraryFiles = await fs.readdir(restoreLibrary, { recursive: true }).catch(() => []);
         restoredVaultFiles = await fs.readdir(restoreVault, { recursive: true }).catch(() => []);
-        if (!pendingExists && (restoredLibraryFiles.length > 0 || restoredVaultFiles.length > 0)) {
+        if (!pendingExists && restoredLibraryFiles.length && restoredVaultFiles.length) {
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
-      assert(restoredLibraryFiles.length > 0 || restoredVaultFiles.length > 0,
+      assert(!(await fs.stat(pendingPath).catch(() => null)) && restoredLibraryFiles.some((f) => /\.pdf$/i.test(f)) && restoredVaultFiles.some((f) => f.endsWith('.md')),
         `restore targets are empty after restart apply: ${JSON.stringify(stage)}`);
       return {
         stage: { restartRequired: Boolean(stage?.restartRequired), keys: Object.keys(stage ?? {}) },
@@ -662,11 +653,59 @@ async function main() {
         restoredVaultFiles: restoredVaultFiles.length,
       };
     });
+    await step('重新打开已恢复的 PDF 并退出', async () => {
+      await app.stop();
+      killIsolatedAppProcesses(restoredUserDataDir);
+      app = await launchPaperQuay({
+        projectRoot, electronBinaryPath: exe, appPath: null, userDataDir: restoredUserDataDir,
+        port: 9668, extraArgs: antiOcclusionArgs,
+      });
+      await app.waitFor(`Boolean(document.querySelector('[data-paper-row-id=${JSON.stringify(chineseImport.paperId)}]'))`);
+      await openPaper(chineseImport.paperId);
+      const ink = await canvasInkRatio();
+      assert(ink?.ratio > 0.002, 'restored Chinese PDF must render text');
+      await app.evaluate(`setTimeout(() => document.querySelector('button[aria-label="关闭窗口"], button[aria-label="Close window"]').click(), 0); true`);
+      const deadline = Date.now() + 15_000;
+      while (!app.exited && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+      assert(app.exited?.code === 0, 'closing the application window must exit successfully');
+      return ink;
+    });
+
+    await step('从恢复的 MinerU 缓存读取图像', async () => {
+      const serverEntry = path.join(installDir, 'resources', 'paperquay-mcp', 'server.cjs');
+      await fs.access(serverEntry);
+      const mcp = createMcpClient(exe, serverEntry, path.join(restoredUserDataDir, 'PaperQuay'));
+      try {
+        await mcp.request('initialize', {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'paperquay-smoke', version: '1.0.0' },
+        });
+        mcp.notify('notifications/initialized');
+        const tools = await mcp.request('tools/list');
+        assert(
+          tools.tools?.length === EXPECTED_MCP_TOOL_COUNT,
+          `expected ${EXPECTED_MCP_TOOL_COUNT} tools, got ${tools.tools?.length}`,
+        );
+        const figure = await mcp.request('tools/call', {
+          name: 'read_paper_figure',
+          arguments: { paperId: chineseImport.paperId, blockId: 'page-1-block-2' },
+        });
+        const image = figure?.content?.find((item) => item.type === 'image');
+        assert(!figure.isError && image?.mimeType === 'image/png' && image.data === SMOKE_FIGURE_PNG,
+          'restored figure must match the PNG included in the backup');
+        return { tools: tools.tools.length, imageBytes: Buffer.from(image.data, 'base64').length };
+      } finally {
+        await mcp.stop();
+      }
+    });
+
   } finally {
     if (app) await app.stop().catch(() => {});
     // Also clean up any detached --paperquay-restore-resume relaunch bound to this isolated userDataDir.
     await new Promise((resolve) => setTimeout(resolve, 800));
     killIsolatedAppProcesses(userDataDir);
+    killIsolatedAppProcesses(restoredUserDataDir);
     const payloadAsar = path.join(installDir, 'resources', 'app.asar');
     const payloadAsarBytes = await fs.stat(payloadAsar).then((stat) => stat.size).catch(() => null);
     const payloadSha256 = payloadAsarBytes ? await hashFile(payloadAsar).catch(() => null) : null;

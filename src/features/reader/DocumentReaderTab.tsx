@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { useReaderAnnotationGuard } from './hooks/useReaderAnnotationGuard';
 import { useReaderAttachment } from './hooks/useReaderAttachment';
 import { attachmentSource, canUseOriginal } from './readerAttachments';
@@ -292,9 +293,9 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
         {props.deferred && (
           <div role="status" className="absolute inset-x-0 bottom-0 z-40 flex items-center justify-center gap-3 bg-[var(--pq-surface-1)] p-2 text-sm text-[var(--pq-text)]">
             {l('附件已变更，请先导出当前批注。', 'The attachment changed. Export your annotations first.')}
-            <button className="pq-button" type="button" onClick={release}>
+            <Button onClick={release}>
               {l('继续切换', 'Continue switching')}
-            </button>
+            </Button>
           </div>
         )}
         <ReaderWorkspace

@@ -403,7 +403,7 @@ export function taskListNode(items: string[]): JSONContent {
   };
 }
 
-export function componentBlockNode(title = 'Component'): JSONContent {
+export function componentBlockNode(title = 'Section card'): JSONContent {
   return {
     type: 'noteComponentBlock',
     attrs: { title, variant: 'note' },
@@ -794,6 +794,8 @@ export function templateContentForLocale(
     : template.content;
 }
 
+const legacyComponentCommand = { zh: '组件块', en: 'Component block' };
+
 export const BASE_SLASH_COMMANDS: NoteSlashCommandItem[] = [
   { id: 'paragraph', label: 'Paragraph', labelZh: '正文', description: 'Plain text block', descriptionZh: '纯文本段落', aliases: ['text', 'p'] },
   { id: 'heading-1', label: 'Heading 1', labelZh: '一级标题', description: 'Large section title', descriptionZh: '大节标题', aliases: ['h1', 'title'] },
@@ -805,7 +807,7 @@ export const BASE_SLASH_COMMANDS: NoteSlashCommandItem[] = [
   { id: 'quote', label: 'Quote', labelZh: '引用', description: 'Quoted or extracted text', descriptionZh: '引用或摘录文本', aliases: ['blockquote', 'cite'] },
   { id: 'code-block', label: 'Code block', labelZh: '代码块', description: 'Preformatted code block', descriptionZh: '预格式代码块', aliases: ['code', 'pre'] },
   { id: 'table', label: 'Table', labelZh: '表格', description: 'Insert a 3 x 3 table', descriptionZh: '插入 3×3 表格', aliases: ['grid'] },
-  { id: 'component', label: 'Component block', labelZh: '组件块', description: 'Structured editable card block', descriptionZh: '结构化可编辑卡片块', aliases: ['card', 'block'] },
+  { id: 'component', label: 'Section card', labelZh: '分区卡片', description: 'Structured editable card block', descriptionZh: '插入可编辑的分区卡片', aliases: ['card', 'block', legacyComponentCommand.zh, legacyComponentCommand.en] },
   { id: 'math', label: 'Math', labelZh: '公式', description: 'Inline LaTeX expression', descriptionZh: '行内 LaTeX 公式', aliases: ['formula', 'latex'] },
   { id: 'blockMath', label: 'Block math', labelZh: '独立公式', description: 'Display LaTeX expression', descriptionZh: '独立 LaTeX 公式', aliases: ['equation', 'latex'] },
   { id: 'paper-reference', label: 'Paper reference', labelZh: '文献引用', description: 'Cite a library paper', descriptionZh: '引用文库中的文献', aliases: ['reference', 'cite', 'citation', 'paper', '文献', '引用'] },

@@ -633,3 +633,50 @@ test('verified relocation upgrades a placeholder hash without changing the sourc
   assert.throws(() => store.commitPdfAttachments(conflict), /ATTACHMENT_CONTENT_CHANGED/);
   assert.deepEqual(reopen().getPaper('p'), moved);
 });
+
+test('attachment tools count detached history and pending excerpt locations without opening PDFs', async t => {
+  const { store } = fixture(t);
+  const db = store.getDatabase();
+  db.prepare(`INSERT INTO pdf_attachment_history (paper_id,attachment_id,operation_id,source_revision,
+    kind,file_name,created_at) VALUES ('p','old','removed',1,'pdf','old.pdf',1)`).run();
+  const commands = require('../electron/backend/pdfLocators.cjs').createPdfLocatorCommands({
+    store,
+    readAnchors: () => ['a', 'b', 'old'].map(id => ({
+      noteId: 'n', anchor: { id, pdfLocation: { attachmentId: id } },
+    })),
+    readPages: () => { throw Error('Summary must not open the PDF'); },
+  });
+  const command = 'library_attachment_tool_summary';
+  const { validateIpcArgs, validateIpcResult } = require('../electron/ipcCommandRegistry.cjs');
+  const { isRendererCommandAllowed } = require('../electron/ipcAllowlist.cjs');
+  assert.equal(isRendererCommandAllowed(command), true);
+  assert.equal(validateIpcArgs(command, { paperId: 'p' }), true);
+  assert.throws(() => validateIpcArgs(command, { paperId: 'p', path: '/private.pdf' }), /IPC_INVALID_ARGS/);
+  assert.throws(() => validateIpcResult(command, { detachedCount: -1, pendingReviewCount: 2 }), /IPC_INVALID_RESULT/);
+  const getSummary = async () => {
+    const summary = await commands.library_attachment_tool_summary({ paperId: 'p' });
+    assert.equal(validateIpcResult(command, summary), true);
+    return summary;
+  };
+  assert.deepEqual(await getSummary(), { detachedCount: 1, pendingReviewCount: 1 });
+  db.prepare(`INSERT INTO pdf_locator_mappings
+    (id,paper_id,attachment_id,note_id,anchor_id,action,content_hash) VALUES ('choice','p','a','n','old','accept','a')`).run();
+  assert.deepEqual(await getSummary(), { detachedCount: 1, pendingReviewCount: 0 });
+});
+
+test('known processing counts hydrate only the primary PDF and batch calibration writes it back', t => {
+  const { store } = fixture(t);
+  const db = store.getDatabase();
+  db.prepare("UPDATE attachments SET page_count=NULL WHERE paper_id='p'").run();
+  const sourceRevision = store.getPaper('p').sourceRevision;
+  store.upsertPaperProcessingStatus({ paperId: 'p', pageCount: 16, sourceRevision });
+  db.prepare("UPDATE attachments SET page_count=NULL WHERE paper_id='p'").run();
+  const paper = store.getPaper('p');
+  assert.equal(paper.attachments.find((a: { id: string }) => a.id === 'a').pageCount, 16);
+  assert.equal(paper.attachments.find((a: { id: string }) => a.id === 'b').pageCount, null);
+  store.batchUpsertPaperProcessingStatuses([{ paperId: 'p', pageCount: 18, sourceRevision }]);
+  assert.equal(db.prepare("SELECT page_count FROM attachments WHERE id='a'").get().page_count, 18);
+  assert.equal(db.prepare("SELECT page_count FROM attachments WHERE id='b'").get().page_count, null);
+  store.savePaper({ ...paper, title: 'A metadata edit from the earlier snapshot' });
+  assert.equal(db.prepare("SELECT page_count FROM attachments WHERE id='a'").get().page_count, 18);
+});

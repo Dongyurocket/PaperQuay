@@ -6,6 +6,8 @@ import {
 } from '../../services/notes';
 import type { Note } from '../../types/notes';
 import { confirmAction } from '../../ui/confirmHost';
+import { Button } from '../../ui/button';
+import { revealLocalPath } from '../../services/desktop';
 import { Dialog } from '../../ui/dialog';
 import { toast } from '../../ui/toast';
 import { noteDisplayTitle } from './notesDisplay';
@@ -15,10 +17,10 @@ function Drawer({ title, close, children }: { title: string; close: () => void; 
   const id = useId();
   const l = useLocaleText();
   return (
-    <Dialog open onClose={close} labelledBy={id} className="ml-auto flex h-full flex-col p-4 text-sm">
+    <Dialog open onClose={close} labelledBy={id} className="!absolute inset-y-0 right-0 flex !rounded-none flex-col p-4 text-sm">
       <div className="mb-3 flex items-center justify-between">
         <h2 id={id} className="font-semibold">{title}</h2>
-        <button className="pq-button" type="button" onClick={close}>{l('关闭', 'Close')}</button>
+        <Button size="sm" onClick={close}>{l('关闭', 'Close')}</Button>
       </div>
       <div className="min-h-0 space-y-3 overflow-y-auto">{children}</div>
     </Dialog>
@@ -73,23 +75,24 @@ export function TrashDrawer({ generation, restored }: { generation: number; rest
   const title = l('回收站', 'Trash');
   return (
     <>
-      <button type="button" className="pq-button m-2 shrink-0" onClick={() => setOpen(true)}>
+      <Button className="m-2" onClick={() => setOpen(true)}>
         {title} ({items?.length ?? '…'})
-      </button>
+      </Button>
       {open && <Drawer title={title} close={() => setOpen(false)}>
         <p>{l('删除的笔记保留 30 天。', 'Deleted notes are retained for 30 days.')}</p>
-        <button type="button" className="pq-button-danger" disabled={busy || !items?.length}
-          onClick={() => void mutate('empty')}>{l('清空回收站', 'Empty Trash')}</button>
+        <Button variant="danger" size="sm" disabled={busy || !items?.length}
+          onClick={() => void mutate('empty')}>{l('清空回收站', 'Empty Trash')}</Button>
+        {items?.length === 0 && <p role="status">{l('回收站为空', 'Trash is empty')}</p>}
         {items?.map((item) => (
           <article key={item.id} className="pq-panel space-y-2 p-3">
             <h3 className="break-words font-medium">{noteDisplayTitle(item.title, l)}</h3>
             {item.deletedAt && <p>{new Date(item.deletedAt).toLocaleString()}</p>}
             <p className="max-h-48 overflow-auto whitespace-pre-wrap break-words">{item.contentText || item.excerpt}</p>
             <div className="flex gap-2">
-              <button type="button" className="pq-button" disabled={busy}
-                onClick={() => void mutate('restore', item)}>{l('恢复', 'Restore')}</button>
-              <button type="button" className="pq-button-danger" disabled={busy}
-                onClick={() => void mutate('purge', item)}>{l('永久删除', 'Delete permanently')}</button>
+              <Button size="sm" disabled={busy}
+                onClick={() => void mutate('restore', item)}>{l('恢复', 'Restore')}</Button>
+              <Button variant="danger" size="sm" disabled={busy}
+                onClick={() => void mutate('purge', item)}>{l('永久删除', 'Delete permanently')}</Button>
             </div>
           </article>
         ))}
@@ -134,7 +137,7 @@ export function RevisionDrawer({ note, sourceId, disabled, restored, close }: {
   return (
     <Drawer title={l('版本历史', 'Version history')} close={() => { if (!busy) close(); }}>
       <h3>{l('当前版本', 'Current version')} · {noteDisplayTitle(note.title, l)}</h3>
-      <p className="max-h-44 overflow-auto whitespace-pre-wrap break-words">{note.contentText || note.content}</p>
+      <p className="max-h-44 overflow-auto whitespace-pre-wrap break-words">{note.contentText?.trim() || l('此版本无文本预览', 'No text preview for this version')}</p>
       {disabled && <p>{l('请先保存编辑并解决冲突。', 'Save your edits and resolve conflicts first.')}</p>}
       {!items.length && <p>{l('暂无历史版本', 'No versions available')}</p>}
       {items.map((item) => (
@@ -144,9 +147,9 @@ export function RevisionDrawer({ note, sourceId, disabled, restored, close }: {
               : /vault/i.test(item.reason) ? 'Vault' : l('检查点', 'Checkpoint')}
           </p>
           <h3 className="break-words font-medium">{noteDisplayTitle(item.title, l)}</h3>
-          <p className="max-h-60 overflow-auto whitespace-pre-wrap break-words">{item.contentText || item.contentJson}</p>
-          <button type="button" className="pq-button" disabled={disabled || busy}
-            onClick={() => void restore(item)}>{l('恢复此版本', 'Restore version')}</button>
+          <p className="max-h-60 overflow-auto whitespace-pre-wrap break-words">{item.contentText?.trim() || l('此版本无文本预览', 'No text preview for this version')}</p>
+          <Button size="sm" disabled={disabled || busy}
+            onClick={() => void restore(item)}>{l('恢复此版本', 'Restore version')}</Button>
         </article>
       ))}
     </Drawer>
@@ -165,7 +168,15 @@ export function VaultConflictDrawer({ stats, close, retry }: {
       <p className="break-all">{stats.vaultDir}</p>
       <p>{l('在此目录查找 --conflict-*.md 副本。将需要的修改合并到对应的原文件，保留来源锚点，然后重新同步。',
         'Find the --conflict-*.md copies in this folder. Merge the edits you want into the original files, keep their source anchors, then sync again.')}</p>
-      <button type="button" className="pq-button-primary" onClick={retry}>{l('重新同步', 'Sync again')}</button>
+      <Button onClick={async () => {
+        try {
+          const result = await revealLocalPath(stats.vaultDir);
+          if (!result.ok) toast.error(l('无法打开同步目录', 'Unable to open the sync folder'));
+        } catch {
+          toast.error(l('无法打开同步目录', 'Unable to open the sync folder'));
+        }
+      }}>{l('打开目录', 'Open folder')}</Button>
+      <Button variant="primary" onClick={retry}>{l('重新同步', 'Sync again')}</Button>
     </Drawer>
   );
 }

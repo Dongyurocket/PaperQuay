@@ -12,21 +12,15 @@ const repoRoot = path.resolve(import.meta.dirname, '..');
 const require = createRequire(import.meta.url);
 const read = (relativePath: string) => fs.readFileSync(path.join(repoRoot, relativePath), 'utf8');
 
-test('RDR-03: sidebar QA empty state uses scroll-safe centering and real CSS @container 440px grid', () => {
+test('RDR-03: sidebar QA empty state uses scroll-safe centering and a single research column at every width', () => {
   const sidebar = read('src/features/reader/assistantSidebarChat.tsx');
   const modes = read('src/features/reader/chat/QaResearchModeBar.tsx');
-  const css = read('src/app/index.css');
-
   assert.match(sidebar, /className="flex min-h-full flex-col"/);
   assert.match(sidebar, /className="pq-msg-in mx-auto my-auto/);
-  assert.match(sidebar, /style=\{\{ containerType: 'inline-size' \}\}/);
   assert.doesNotMatch(sidebar, /className="flex min-h-full items-center justify-center"/);
-  assert.match(modes, /pq-qa-empty-grid/);
-  assert.doesNotMatch(modes, /@\[440px\]:grid-cols-2/);
-  assert.doesNotMatch(modes, /grid gap-2 sm:grid-cols-2/);
+  assert.match(modes, /data-testid="qa-empty-research-modes" className="grid grid-cols-1 gap-2"/);
   assert.match(modes, /flex min-w-0 flex-col items-start break-words/);
-  assert.match(css, /\.pq-qa-empty-grid\s*\{[\s\S]*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
-  assert.match(css, /@container\s*\(min-width:\s*440px\)\s*\{\s*\.pq-qa-empty-grid\s*\{\s*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
+  assert.doesNotMatch(sidebar, /suggestionPrompts\.map/);
 });
 
 test('RDR-05: TranslatedPdfPane uses real PdfViewer zoom controller, container-query narrow header, variant selector, and focus-visible rings', async () => {
@@ -99,7 +93,7 @@ test('RDR-05: TranslatedPdfPane uses real PdfViewer zoom controller, container-q
           if (args.path === 'lucide-react') {
             return {
               loader: 'js',
-              contents: ['BookCopy', 'FilePlus2', 'Link2', 'Maximize2', 'Minus', 'Plus', 'Sparkles', 'Unlink2']
+              contents: ['MoreHorizontal', 'Check', 'BookCopy', 'FilePlus2', 'Link2', 'Maximize2', 'Minus', 'Plus', 'Sparkles', 'Unlink2']
                 .map((n) => `export const ${n} = () => null;`)
                 .join('\n'),
             };
@@ -211,7 +205,7 @@ test('RDR-05: TranslatedPdfPane uses real PdfViewer zoom controller, container-q
     assert.deepEqual(zoomEvents, ['zoomIn', 'zoomOut', 'preset:page-fit']);
 
     // Multi-translation variant selector switches cleanly.
-    const select = container.querySelector('select[aria-label="选择翻译版 PDF"]') as HTMLSelectElement;
+    const select = container.querySelector('select[aria-label="选择译版 PDF"]') as HTMLSelectElement;
     assert.ok(select);
     await act(async () => {
       select.value = 'C:/translations/paper-sbs.pdf';

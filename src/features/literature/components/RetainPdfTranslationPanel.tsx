@@ -68,7 +68,7 @@ function runningStageLabel(l: LocaleText, stage: RetainPdfRunningStage | null): 
 function unavailableText(l: LocaleText, ui: RetainPdfUiState): string {
   switch (ui.unavailableReason) {
     case 'credentialEncrypted':
-      return l('RetainPDF 凭证已加密，当前版本无法复用。请升级 RetainPDF，或在 PaperQuay 设置的 RetainPDF 凭证覆盖区填写密钥。', 'RetainPDF credentials are encrypted and cannot be reused by this version. Upgrade RetainPDF or enter credential overrides in PaperQuay settings.');
+      return l('请在 PaperQuay 设置中填写 RetainPDF 服务密钥。', 'Enter the RetainPDF service key in PaperQuay settings.');
     case 'notInstalled':
       return l(
         '未检测到本机的 RetainPDF，安装后即可在此发起翻译。',
@@ -95,7 +95,7 @@ function unavailableText(l: LocaleText, ui: RetainPdfUiState): string {
 function actionErrorText(l: LocaleText, kind: RetainPdfErrorKind | null): string {
   switch (kind) {
     case 'credentialEncrypted':
-      return l('RetainPDF 凭证已加密，当前版本无法复用。请升级 RetainPDF，或在 PaperQuay 设置的 RetainPDF 凭证覆盖区填写密钥。', 'RetainPDF credentials are encrypted and cannot be reused by this version. Upgrade RetainPDF or enter credential overrides in PaperQuay settings.');
+      return l('请在 PaperQuay 设置中填写 RetainPDF 服务密钥。', 'Enter the RetainPDF service key in PaperQuay settings.');
     case 'notInstalled':
       return l('未检测到本机的 RetainPDF，请先安装后重试。', 'RetainPDF was not found. Install it and try again.');
     case 'configIncomplete':
@@ -383,22 +383,27 @@ export default function RetainPdfTranslationPanel({
       ? l('重试', 'Retry')
       : ui.phase === 'canceled'
         ? l('重新开始', 'Start again')
-        : l('开始翻译', 'Start translation');
+        : ui.hasTranslatedPdf ? l('用 RetainPDF 重新生成', 'Regenerate with RetainPDF')
+          : l('开始翻译', 'Start translation');
+  const needsAttention = !loading && (ui.phase === 'running' || ui.phase === 'failed' ||
+    Boolean(ui.pageCountMismatch || actionError) || ui.degraded || (ui.phase === 'unavailable' && !['notInstalled', 'missingPdf'].includes(ui.unavailableReason ?? '')));
+
 
   return (
-    <section
+    <details open={needsAttention}
       aria-label={l('RetainPDF 译版', 'RetainPDF translation')}
       className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2.5 text-xs"
     >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-semibold text-[var(--pq-text)]">
+      <summary className="cursor-pointer text-[var(--pq-text)]">
+        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--pq-text)]">
           <Languages className="h-3.5 w-3.5 text-[var(--pq-text-faint)]" />
-          {l('RetainPDF 译版', 'RetainPDF translation')}
-        </div>
+          {l('RetainPDF 排版译版', 'RetainPDF translated PDF')}
+        </span>
         {ui.phase === 'running' && ui.percent !== null ? (
           <span className="shrink-0 tabular-nums text-[var(--pq-text-muted)]">{ui.percent}%</span>
         ) : null}
-      </div>
+        {(ui.phase === 'ready' || ui.hasTranslatedPdf) && <span className="ms-2 text-[var(--pq-text-muted)]">{l('已有译版', 'Translated PDF attached')}</span>}
+      </summary>
 
       {loading ? (
         <p role="status" className="mt-1.5 flex items-center gap-1.5 text-[var(--pq-text-muted)]">
@@ -412,12 +417,7 @@ export default function RetainPdfTranslationPanel({
         <>
           {ui.degraded ? (
             <p role="status" className="mt-1.5 text-[var(--pq-text-muted)]">
-              {l('RetainPDF 服务已运行，部分组件暂时降级；任务仍可提交。', 'RetainPDF is running with some components degraded; jobs can still be submitted.')}
-            </p>
-          ) : null}
-          {status?.config?.pendingCredentialRefCheck ? (
-            <p className="mt-1.5 text-[var(--pq-text-muted)]">
-              {l('启动 RetainPDF 后将自动检查凭证复用能力。', 'Credential reuse will be checked automatically after RetainPDF starts.')}
+              {l('服务运行受限，仍可提交翻译。', 'Service is limited. You can still submit translations.')}
             </p>
           ) : null}
           {ui.phase === 'running' ? (
@@ -450,7 +450,9 @@ export default function RetainPdfTranslationPanel({
 
           {ui.phase === 'idle' ? (
             <p className="mt-1.5 text-[var(--pq-text-muted)]">
-              {l('尚未生成 RetainPDF 译版。', 'No RetainPDF translation yet.')}
+              {ui.hasSideBySide
+                ? l('双栏对照 PDF 仍可阅读，可重新生成标准译版。', 'The side-by-side PDF is still available. You can regenerate the standard translation.')
+                : ui.hasTranslatedPdf ? l('已有译版 PDF。', 'A translated PDF is attached.') : l('尚无译版 PDF。', 'No translated PDF attached.')}
             </p>
           ) : null}
 
@@ -482,7 +484,9 @@ export default function RetainPdfTranslationPanel({
             <>
               <p className="mt-1.5 text-[var(--pq-success)]">
                 {ui.hasSideBySide
-                  ? l('译版 PDF 与双栏对照 PDF 已附加。', 'Translated PDF and side-by-side PDF attached.')
+                  ? translatedAttachmentIds && !translatedAttachmentIds.includes(job?.attachmentId ?? '')
+                    ? l('双栏对照 PDF 已附加。', 'Side-by-side PDF attached.')
+                    : l('译版 PDF 与双栏对照 PDF 已附加。', 'Translated PDF and side-by-side PDF attached.')
                   : l('译版 PDF 已附加。', 'Translated PDF attached.')}
               </p>
               {serviceAvailable && job?.jobId ? (
@@ -492,7 +496,7 @@ export default function RetainPdfTranslationPanel({
                   </Button>
                   {stageAvailable('render', false) ? (
                     <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'render', createNewJob: false })}>
-                      {l('原地重渲染', 'Re-render in place')}
+                      {l('仅重新排版渲染', 'Render layout again')}
                     </Button>
                   ) : null}
                   {stageAvailable('ocr', true) ? (
@@ -548,7 +552,7 @@ export default function RetainPdfTranslationPanel({
               ) : (
                 <Button
                   size="sm"
-                  variant="primary"
+                  variant="secondary"
                   disabled={!ui.canStart || busy === 'start'}
                   onClick={() => void handleStart()}
                 >
@@ -571,7 +575,7 @@ export default function RetainPdfTranslationPanel({
               ) : null}
               {stageAvailable('render', false) ? (
                 <Button size="sm" variant="secondary" disabled={busy !== null} onClick={() => void handleRetryStage({ stage: 'render', createNewJob: false })}>
-                  {l('原地重渲染', 'Re-render in place')}
+                  {l('仅重新排版渲染', 'Render layout again')}
                 </Button>
               ) : null}
               {stageAvailable('ocr', true) ? (
@@ -583,6 +587,6 @@ export default function RetainPdfTranslationPanel({
           ) : null}
         </>
       )}
-    </section>
+    </details>
   );
 }

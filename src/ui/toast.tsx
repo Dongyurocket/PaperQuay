@@ -40,16 +40,44 @@ const DEFAULT_DURATION: Record<ToastTone, number> = {
 
 let toasts: ToastItem[] = [];
 let sequence = 0;
-const timers = new Map<string, number>();
+const timers = new Map<string, { handle: number; expiresAt: number }>();
+const paused = new Map<string, number>();
 
 function clearToastTimer(id: string) {
   const timer = timers.get(id);
 
   if (timer !== undefined) {
-    window.clearTimeout(timer);
+    window.clearTimeout(timer.handle);
     timers.delete(id);
   }
 }
+
+function armToastTimer(id: string, duration: number) {
+  clearToastTimer(id);
+  if (paused.has(id)) {
+    paused.set(id, duration);
+  } else if (duration > 0) {
+    timers.set(id, {
+      handle: window.setTimeout(() => dismissToast(id), duration),
+      expiresAt: Date.now() + duration,
+    });
+  }
+}
+
+function pauseToast(id: string) {
+  if (paused.has(id)) return;
+  const timer = timers.get(id);
+  paused.set(id, timer ? Math.max(1, timer.expiresAt - Date.now()) : 0);
+  clearToastTimer(id);
+}
+
+function resumeToast(id: string) {
+  const remaining = paused.get(id);
+  if (remaining === undefined) return;
+  paused.delete(id);
+  armToastTimer(id, remaining);
+}
+
 const listeners = new Set<(items: ToastItem[]) => void>();
 
 function emit() {
@@ -66,6 +94,7 @@ function subscribe(listener: (items: ToastItem[]) => void) {
 }
 
 export function dismissToast(id: string) {
+  paused.delete(id);
   clearToastTimer(id);
   const next = toasts.filter((item) => item.id !== id);
 
@@ -93,15 +122,11 @@ export function toast(input: ToastInput | string) {
   emit();
 
   // 同 key 替换时清掉旧计时器，避免旧 toast 的计时把新内容提前关掉；0 表示不自动关闭。
-  clearToastTimer(item.id);
   const duration = normalized.duration ?? DEFAULT_DURATION[tone];
 
-  if (duration > 0) {
-    timers.set(item.id, window.setTimeout(() => {
-      timers.delete(item.id);
-      dismissToast(item.id);
-    }, duration));
-  }
+  armToastTimer(item.id, duration);
+  // A hovered notification can leave the four visible slots before mouseleave fires.
+  for (const hidden of toasts.slice(0, -4)) resumeToast(hidden.id);
 
   return item.id;
 }
@@ -123,9 +148,9 @@ const TONE_ICON = {
 } as const;
 
 const TONE_CLASS: Record<ToastTone, string> = {
-  success: 'border-[var(--pq-success-bg)] text-[var(--pq-success)]',
-  error: 'border-[var(--pq-error-bg)] text-[var(--pq-danger)]',
-  info: 'border-[var(--pq-info-bg)] text-[var(--pq-info)]',
+  success: 'border-[color-mix(in_srgb,var(--pq-success)_28%,transparent)] text-[var(--pq-success)]',
+  error: 'border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] text-[var(--pq-danger)]',
+  info: 'border-[color-mix(in_srgb,var(--pq-info)_28%,transparent)] text-[var(--pq-info)]',
   progress: 'border-[var(--pq-accent-border)] text-[var(--pq-accent)]',
 };
 
@@ -158,7 +183,7 @@ export function Toaster() {
 
   return (
     <div
-      className="pointer-events-none fixed bottom-4 right-4 z-[200] flex w-[min(360px,calc(100vw-32px))] flex-col gap-2"
+      className="pointer-events-none fixed top-12 right-4 z-[200] flex w-[min(360px,calc(100vw-32px))] flex-col gap-2"
       role="region"
       aria-label={l('通知', 'Notifications')}
     >
@@ -175,6 +200,8 @@ export function Toaster() {
         return (
           <div
             key={item.id}
+            onMouseEnter={() => pauseToast(item.id)}
+            onMouseLeave={() => resumeToast(item.id)}
             className={cn(
               'pointer-events-auto flex items-start gap-2.5 rounded-[var(--pq-radius-md)] border bg-[var(--pq-surface)] px-3 py-2.5 shadow-[var(--pq-shadow-float)]',
               TONE_CLASS[item.tone],

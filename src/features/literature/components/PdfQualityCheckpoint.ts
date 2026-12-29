@@ -134,25 +134,55 @@ export function pageFingerprint(page: { total: number; nextCursor: number | null
 }
 
 // Keep the last serialized value to avoid overwriting a newer checkpoint from another window.
-export function openCheckpoint(owner: string) {
-  const key = 'paperquay-pdf-quality-v1:' + owner;
+export function openCheckpoint(owner: string, scope?: 'single' | 'bulk', papers?: readonly LiteraturePaper[]) {
+  const prefix = 'paperquay-pdf-quality-v1:';
+  let recordOwner = scope === 'bulk' ? 'library' : owner;
+  let key = scope ? `paperquay-pdf-quality-${scope}-v1:${recordOwner}` : prefix + owner;
   let raw: string | null = null;
   let initial: QualityPlan | null = null;
+  function read(record: string | null, id: string): QualityPlan | null {
+    if (!record || !safeId(id)) return null;
+    try {
+      const value = JSON.parse(record);
+      return value.version === 1 && value.owner === id && validPlan(value.plan) ? snapshot(value.plan) : null;
+    } catch {
+      return null;
+    }
+  }
   try {
-    if (safeId(owner)) raw = window.localStorage.getItem(key);
-    if (raw) {
-      const value = JSON.parse(raw);
-      if (value.version === 1 && value.owner === owner && validPlan(value.plan)) initial = snapshot(value.plan);
+    if (safeId(owner)) {
+      const storage = window.localStorage;
+      raw = storage.getItem(key);
+      initial = read(raw, recordOwner);
+      if (!initial && scope) {
+        const allowed = new Set(papers?.map(paper => paper.id) ?? [owner]);
+        const legacyKeys = scope === 'bulk'
+          ? Object.keys(storage).filter(k => k.startsWith(prefix) && allowed.has(k.slice(prefix.length)))
+          : [prefix + owner];
+        for (const legacyKey of legacyKeys) {
+          const id = legacyKey.slice(prefix.length);
+          const saved = storage.getItem(legacyKey);
+          const plan = read(saved, id);
+          if (!plan) continue;
+          const multiple = plan.kind === 'inspection' ? plan.papers.some(p => p.id !== id) : plan.paper.id !== id;
+          if ((scope === 'bulk') !== multiple) continue;
+          key = legacyKey;
+          recordOwner = id;
+          raw = saved;
+          initial = plan;
+          break;
+        }
+      }
     }
   } catch {
-    // A corrupt record or disabled storage must not prevent local inspection.
+    // Disabled storage must not prevent inspection.
   }
   return {
     initial,
     save(plan: QualityPlan | null) {
       try {
         if (!safeId(owner) || (plan && !validPlan(plan)) || window.localStorage.getItem(key) !== raw) return false;
-        const next = plan && JSON.stringify({ version: 1, owner, plan: snapshot(plan) });
+        const next = plan && JSON.stringify({ version: 1, owner: recordOwner, plan: snapshot(plan) });
         if (next) window.localStorage.setItem(key, next);
         else window.localStorage.removeItem(key);
         raw = next;

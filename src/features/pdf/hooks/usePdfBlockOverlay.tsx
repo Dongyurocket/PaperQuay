@@ -1,3 +1,4 @@
+import { askAboutBlockLabel } from '../../blocks/blockTypeLabel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FilePlus2, MessageSquare } from 'lucide-react';
 import type { ContextMenuEntry } from '../../../components/ContextMenu';
@@ -1058,12 +1059,9 @@ export function usePdfBlockOverlay({
     const entries: ContextMenuEntry[] = [];
 
     if (onAskBlockInQa) {
-      const isRichMedia = ['image', 'table', 'equation'].includes(blockContextMenu.block.type);
       entries.push({
         id: 'ask-block-in-qa',
-        label: isRichMedia
-          ? l('向 AI 提问此图/表/公式', 'Ask AI about this figure/table/formula')
-          : l('向 AI 提问此块', 'Ask AI about this block'),
+        label: askAboutBlockLabel(blockContextMenu.block.type, l),
         icon: <MessageSquare className="h-4 w-4" strokeWidth={1.9} />,
         tone: 'accent',
         onSelect: () => {

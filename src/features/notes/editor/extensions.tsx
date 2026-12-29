@@ -63,7 +63,7 @@ function NoteComponentBlockView({ node, selected, updateAttributes }: NodeViewPr
   const l = useLocaleText();
   const title = typeof node.attrs.title === 'string' && node.attrs.title.trim()
     ? node.attrs.title
-    : 'Component';
+    : '';
 
   return (
     <NodeViewWrapper
@@ -71,14 +71,15 @@ function NoteComponentBlockView({ node, selected, updateAttributes }: NodeViewPr
       className={cn('pq-note-component-block', selected ? 'is-selected' : '')}
     >
       <div className="pq-note-component-header" contentEditable={false}>
-        <div className="pq-note-component-kicker">{l('组件', 'Component')}</div>
+        <div className="pq-note-component-kicker">{l('分区卡片', 'Section card')}</div>
         <input
+          placeholder={l('分区卡片', 'Section card')}
           value={title}
           onChange={(event) => updateAttributes({ title: event.target.value })}
           onMouseDown={(event) => event.stopPropagation()}
           onClick={(event) => event.stopPropagation()}
           className="pq-note-component-title-input"
-          aria-label={l('组件标题', 'Component title')}
+          aria-label={l('卡片标题', 'Card title')}
         />
       </div>
       <NodeViewContent className="pq-note-component-content" />
@@ -96,7 +97,7 @@ const NoteComponentBlock = TiptapNode.create({
   addAttributes() {
     return {
       title: {
-        default: 'Component',
+        default: '',
       },
       variant: {
         default: 'note',

@@ -228,6 +228,7 @@ export function normalizeItemType(rawType?: string | null): LiteratureItemType {
 
 export function metadataFromDraft(draft: ImportDraftItem): ImportPdfMetadata {
   const metadata: ImportPdfMetadata = {
+    ...(draft.pageCount ? { pageCount: draft.pageCount } : {}),
     title: draft.title.trim() || titleFromPdfPath(draft.path),
     authors: splitAuthors(draft.authors),
     year: draft.year.trim() || null,

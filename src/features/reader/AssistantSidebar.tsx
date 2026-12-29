@@ -1,6 +1,5 @@
 import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
-  ExternalLink,
   FileText,
   Info,
   Languages,
@@ -448,6 +447,7 @@ function AssistantSidebar({
                 onCitationContext={onCitationContext}
                 onSaveAssistantMessageAsNote={onSaveAssistantMessageAsNote}
                 onAppendAssistantMessageToNote={onAppendAssistantMessageToNote}
+                onDetachAssistant={onDetach}
                 onCollapseSidebar={() => onActivePanelChange(null)}
               />
             ) : null}
@@ -532,7 +532,7 @@ function AssistantSidebar({
         </div>
       </div>
 
-      <div className="pq-reader-pane z-10 flex h-full w-12 flex-col items-center rounded-none border-l py-4 shadow-[-8px_0_26px_rgba(31,41,55,0.06)]">
+      <div className="pq-reader-pane z-10 flex h-full w-12 flex-col items-center rounded-none border-l py-4 shadow-[var(--pq-shadow-soft)]">
         <div className="flex flex-col items-center gap-1.5">
           {activityItems.map((item) => {
             const active = effectivePanel === item.key;
@@ -544,6 +544,8 @@ function AssistantSidebar({
                 type="button"
                 onClick={item.onClick}
                 title={item.label}
+                aria-label={item.label}
+                aria-pressed={active || detachedBadge}
                 className={cn(
                   'relative flex h-10 w-10 items-center justify-center rounded-xl transition',
                   active
@@ -559,32 +561,22 @@ function AssistantSidebar({
                 {detachedBadge ? (
                   <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--pq-accent)]" />
                 ) : null}
-                <Icon className="h-4.5 w-4.5" strokeWidth={1.9} />
+                <Icon className="h-[18px] w-[18px]" strokeWidth={1.9} />
               </button>
             );
           })}
         </div>
 
         <div className="mt-auto flex flex-col items-center gap-1.5">
-          {onDetach && effectivePanel === 'chat' ? (
-            <button
-              type="button"
-              onClick={onDetach}
-              title={l('弹出文档问答窗口', 'Open document chat window')}
-              className="pq-icon-button h-10 w-10"
-            >
-              <ExternalLink className="h-4.5 w-4.5" strokeWidth={1.9} />
-            </button>
-          ) : null}
-
           {onAttachBack ? (
             <button
               type="button"
               onClick={onAttachBack}
+              aria-label={l('停靠回侧边栏', 'Dock Back to Sidebar')}
               title={l('停靠回侧边栏', 'Dock Back to Sidebar')}
               className="pq-icon-button h-10 w-10"
             >
-              <PanelRightOpen className="h-4.5 w-4.5" strokeWidth={1.9} />
+              <PanelRightOpen className="h-[18px] w-[18px]" strokeWidth={1.9} />
             </button>
           ) : null}
 
@@ -592,10 +584,11 @@ function AssistantSidebar({
             <button
               type="button"
               onClick={onOpenPreferences}
+              aria-label={l('设置', 'Settings')}
               title={l('设置', 'Settings')}
               className="pq-icon-button h-10 w-10"
             >
-              <Settings2 className="h-4.5 w-4.5" strokeWidth={1.9} />
+              <Settings2 className="h-[18px] w-[18px]" strokeWidth={1.9} />
             </button>
           ) : null}
         </div>

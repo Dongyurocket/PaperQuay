@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useId, useRef, useState, type MouseEvent } from 'react';
 import { ArrowDownUp, Check, ChevronDown, FilePlus2, FileText, Filter, LayoutGrid, MoreHorizontal, Search, Square, SquareCheck, SquareMinus, X } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
@@ -17,6 +18,7 @@ export { OPEN_CITATION_IMPORT_MODAL_EVENT };
 interface Props {
   working: boolean;
   refreshing?: boolean;
+  rapid?: boolean;
   total: number;
   libraryTotal: number;
   selectAllState: SelectionCheckState;
@@ -63,8 +65,15 @@ export default function LiteratureToolbar(props: Props) {
     isAvailable: () => Boolean(searchRef.current?.getClientRects().length),
     shortcut: 'mod+f', run: () => { searchRef.current?.focus(); searchRef.current?.select(); },
   }]), [l]);
-  useEffect(() => { if (props.error) toast({ tone: 'error', message: props.error }); }, [props.error]);
-  useEffect(() => { if (props.statusMessage && props.statusMessage !== props.error) toast({ tone: 'info', message: props.statusMessage }); }, [props.error, props.statusMessage]);
+  const previousFeedback = useRef({ error: '', status: '' });
+  useEffect(() => {
+    const previous = previousFeedback.current;
+    previousFeedback.current = { error: props.error, status: props.statusMessage };
+    if (props.error && props.error !== previous.error) toast.error(props.error);
+    else if (props.statusMessage && props.statusMessage !== previous.status && props.statusMessage !== props.error) {
+      toast.info(props.statusMessage);
+    }
+  }, [props.error, props.statusMessage]);
   const showMenu = (event: MouseEvent<HTMLButtonElement>, entries: MenuEntry[], kind: 'sort' | 'view' | 'import' | 'more') => {
     const rect = event.currentTarget.getBoundingClientRect();
     setFilterOpen(false);
@@ -134,7 +143,7 @@ export default function LiteratureToolbar(props: Props) {
     { id: 'compact', label: l('紧凑密度', 'Compact density'), icon: mark(props.compact), checked: props.compact, onSelect: () => props.onCompact(true) },
   ];
   const research = (action: string) => window.dispatchEvent(new CustomEvent('paperquay:library-research', { detail: action }));
-  const [rapid, setRapid] = useState(false);
+  const rapid = props.rapid ?? false;
   const moreEntries: MenuEntry[] = [
     ...[
       ['missing', l('高频缺失文献', 'Missing cited papers')],
@@ -144,13 +153,13 @@ export default function LiteratureToolbar(props: Props) {
     ].map(([id,label]) => ({ id, label, disabled: props.working || props.ragStatusDisabled, onSelect: () => { research(id); } })),
     { id: 'rapid', label: l('快速分拣模式', 'Rapid triage mode'), checked: rapid, icon: mark(rapid),
       disabled: props.working || props.ragStatusDisabled,
-      onSelect: () => { setRapid(!rapid); research(rapid ? 'stop' : 'rapid'); } },
+      onSelect: () => { research(rapid ? 'stop' : 'rapid'); } },
     { type: 'separator', id: 'research-end' },
     {
-      id: 'import-citations-more',
-      label: l('导入 BibTeX / RIS / DOI 列表…', 'Import BibTeX / RIS / DOI List…'),
-      disabled: props.working,
-      onSelect: triggerImportCitations,
+      id: 'pdf-quality',
+      label: l('PDF 批量校验…', 'Batch PDF check…'),
+      disabled: props.working || props.ragStatusDisabled,
+      onSelect: () => { research('pdf-quality'); },
     },
     {
       id: 'author-aliases',
@@ -169,18 +178,18 @@ export default function LiteratureToolbar(props: Props) {
   ];
   return <header className="pq-toolbar min-w-0 px-3 py-2 [container-type:inline-size]">
     <div className="flex min-w-0 flex-nowrap items-center gap-2 whitespace-nowrap">
-      <button type="button" role="checkbox" aria-checked={props.selectAllState === 'all' ? true : props.selectAllState === 'partial' ? 'mixed' : false}
+      <Button role="checkbox" aria-checked={props.selectAllState === 'all' ? true : props.selectAllState === 'partial' ? 'mixed' : false}
         aria-label={l(`全选 ${props.total}`, `Select all ${props.total}`)}
         title={l('全选当前结果', 'Select all results')}
         disabled={props.working || props.total === 0 || !props.onToggleSelectAll} onClick={props.onToggleSelectAll}
-        className="pq-button !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2">
+        className="w-8 shrink-0 [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2">
         {props.selectAllState === 'all'
           ? <SquareCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           : props.selectAllState === 'partial'
             ? <SquareMinus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             : <Square className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
         <span className="hidden [@container(min-width:480px)]:inline">{l('全选', 'Select all')}&nbsp;</span><span className="hidden [@container(min-width:480px)]:inline">{props.total}</span>
-      </button>
+      </Button>
       <div className="relative min-w-0 flex-1">
         <Search className="pointer-events-none absolute left-2 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--pq-text-faint)]" />
         <input ref={searchRef} value={props.search} onChange={(e) => props.onSearch(e.target.value)} aria-label={l('搜索文献', 'Search papers')}
@@ -191,12 +200,12 @@ export default function LiteratureToolbar(props: Props) {
       <span role="status" aria-live="polite" aria-atomic="true" className="shrink-0 text-xs text-[var(--pq-text-muted)]">
         {props.refreshing ? l('正在刷新…', 'Refreshing…') : ''}
       </span>
-      <button ref={filterRef} type="button" aria-label={active.length ? l(`筛选（已生效 ${active.length} 项）`, `Filter (${active.length} active)`) : l('筛选', 'Filter')} aria-haspopup="dialog" aria-controls={filterOpen ? filterId : undefined} aria-expanded={filterOpen} onClick={() => { setMenu(null); setFilterOpen(!filterOpen); }} className="pq-button relative !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2" title={l('筛选', 'Filter')}><Filter className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('筛选', 'Filter')}</span>{active.length > 0 && <span className="pointer-events-none absolute -right-1 -top-1 min-w-4 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-1)] px-1 text-center text-[11px] leading-4 text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-border)] [@container(min-width:480px)]:static [@container(min-width:480px)]:bg-[var(--pq-accent-soft)] [@container(min-width:480px)]:text-xs [@container(min-width:480px)]:ring-0">{active.length}</span>}</button>
-      <button type="button" aria-label={l(`排序：${sortLabel}`, `Sort: ${sortLabel}`)} aria-haspopup="menu" aria-expanded={menu?.kind === 'sort'} onClick={(event) => showMenu(event, sortEntries, 'sort')} className="pq-button !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:800px)]:w-auto [@container(min-width:800px)]:px-2" title={l('排序', 'Sort')}><ArrowDownUp className="h-4 w-4" /><span className="hidden max-w-[120px] truncate [@container(min-width:800px)]:inline">{sortLabel}</span></button>
+      <Button ref={filterRef} aria-label={active.length ? l(`筛选（已生效 ${active.length} 项）`, `Filter (${active.length} active)`) : l('筛选', 'Filter')} aria-haspopup="dialog" aria-controls={filterOpen ? filterId : undefined} aria-expanded={filterOpen} onClick={() => { setMenu(null); setFilterOpen(!filterOpen); }} className="relative w-8 shrink-0 [@container(min-width:480px)]:w-auto [@container(min-width:480px)]:px-2" title={l('筛选', 'Filter')}><Filter className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('筛选', 'Filter')}</span>{active.length > 0 && <span className="pointer-events-none absolute -right-1 -top-1 min-w-4 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-1)] px-1 text-center text-[11px] leading-4 text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-border)] [@container(min-width:480px)]:static [@container(min-width:480px)]:bg-[var(--pq-accent-soft)] [@container(min-width:480px)]:text-xs [@container(min-width:480px)]:ring-0">{active.length}</span>}</Button>
+      <Button aria-label={l(`排序：${sortLabel}`, `Sort: ${sortLabel}`)} aria-haspopup="menu" aria-expanded={menu?.kind === 'sort'} onClick={(event) => showMenu(event, sortEntries, 'sort')} className="w-8 shrink-0 [@container(min-width:800px)]:w-auto [@container(min-width:800px)]:px-2" title={l('排序', 'Sort')}><ArrowDownUp className="h-4 w-4" /><span className="hidden max-w-[120px] truncate [@container(min-width:800px)]:inline">{sortLabel}</span></Button>
       <button ref={viewRef} type="button" aria-haspopup="menu" aria-expanded={menu?.kind === 'view'} onClick={(event) => showMenu(event, viewEntries, 'view')} className="pq-icon-button !hidden !h-8 !w-8 shrink-0 [@container(min-width:480px)]:!inline-flex" title={l('视图', 'View')} aria-label={l('视图', 'View')}><LayoutGrid className="h-4 w-4" /></button>
       <div className="inline-flex shrink-0 items-center gap-0.5">
-        <button type="button" disabled={props.working} onClick={props.onImport} className="pq-button-primary !h-8 w-8 shrink-0 px-0 text-xs [@container(min-width:640px)]:w-auto [@container(min-width:640px)]:px-2" title={l('导入 PDF', 'Import PDF')}><FilePlus2 className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('导入 PDF', 'Import PDF')}</span></button>
-        <button type="button" data-import-menu-trigger disabled={props.working} aria-haspopup="menu" aria-expanded={menu?.kind === 'import'} aria-label={l('更多导入方式', 'More import options')} title={l('更多导入方式', 'More import options')} onClick={(event) => showMenu(event, importEntries, 'import')} className="pq-button-primary !h-8 w-6 shrink-0 px-0 text-xs"><ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /></button>
+        <Button disabled={props.working} onClick={props.onImport} variant="primary" className="w-8 shrink-0 [@container(min-width:640px)]:w-auto [@container(min-width:640px)]:px-2" title={l('导入 PDF', 'Import PDF')}><FilePlus2 className="h-4 w-4" /><span className="hidden [@container(min-width:640px)]:inline">{l('导入 PDF', 'Import PDF')}</span></Button>
+        <Button data-import-menu-trigger disabled={props.working} aria-haspopup="menu" aria-expanded={menu?.kind === 'import'} aria-label={l('更多导入方式', 'More import options')} title={l('更多导入方式', 'More import options')} onClick={(event) => showMenu(event, importEntries, 'import')} variant="primary" className="w-6 shrink-0"><ChevronDown className="h-3.5 w-3.5" aria-hidden="true" /></Button>
       </div>
       <button type="button" aria-haspopup="menu" aria-expanded={menu?.kind === 'more'} onClick={(event) => showMenu(event, viewRef.current?.getClientRects().length ? moreEntries : [...viewEntries, { type: 'separator', id: 'more-view-separator' }, ...moreEntries], 'more')} className="pq-icon-button !h-8 !w-8 shrink-0" title={l('更多', 'More')} aria-label={l('更多', 'More')}><MoreHorizontal className="h-4 w-4" /></button>
     </div>

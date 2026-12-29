@@ -232,7 +232,8 @@ test('mounted export and mention controls pass axe, convert one marked occurrenc
   buttons[0].click();
   assert.equal(opened, source.id);
   buttons[1].click();
-  await until(() => !main.querySelector('details button'));
+  await until(() => Boolean(main.querySelector('details [role="status"]')));
+  assert.equal(main.querySelector('details button'), null);
   const saved = noteStore.getNote({ id: source.id });
   assert.deepEqual(saved.linkedNoteIds, [target.id]);
   assert.deepEqual(saved.anchors, source.anchors);

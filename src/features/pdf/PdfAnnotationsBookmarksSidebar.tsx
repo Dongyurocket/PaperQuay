@@ -1,3 +1,5 @@
+import { Button } from '../../ui/button';
+import { confirmAction } from '../../ui/confirmHost';
 import { useEffect, useState } from 'react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { deletePdfBookmark, listPdfBookmarks, upsertPdfBookmark, type PdfBookmark } from '../../services/pdfBookmarks';
@@ -38,20 +40,28 @@ export function PdfAnnotationsBookmarksSidebar({ paperId, notes, page, jump }: {
     }
   }
 
+  async function removeBookmark(bookmark: PdfBookmark) {
+    if (await confirmAction({ title: l('删除书签？', 'Delete bookmark?'), description: bookmark.title,
+      confirmLabel: l('删除', 'Delete'), danger: true })) {
+      await change(() => deletePdfBookmark(bookmark.id));
+    }
+  }
+
   const pageLabel = (n:number) => l(`第 ${n} 页`,`Page ${n}`);
   return <div className="min-h-0 flex-1 space-y-3 overflow-auto p-2 text-xs text-[var(--pq-text)]">
     <div className="flex flex-wrap gap-1">
-      <button className="pq-button" aria-pressed={!showBookmarks} onClick={() => setShowBookmarks(false)}>{l('批注','Annotations')}</button>
-      <button className="pq-button" aria-pressed={showBookmarks} onClick={() => setShowBookmarks(true)}>{l('书签','Bookmarks')}</button>
+      <Button size="sm" className="aria-pressed:bg-[var(--pq-accent-bg)] aria-pressed:text-[var(--pq-accent)]" aria-pressed={!showBookmarks} onClick={() => setShowBookmarks(false)}>{l('批注','Annotations')}</Button>
+      <Button size="sm" className="aria-pressed:bg-[var(--pq-accent-bg)] aria-pressed:text-[var(--pq-accent)]" aria-pressed={showBookmarks} onClick={() => setShowBookmarks(true)}>{l('书签','Bookmarks')}</Button>
     </div>
     {showBookmarks ? <>
-      <button className="pq-button-primary" disabled={busy} onClick={() => change(() => upsertPdfBookmark({paperId,pageNumber:page,title:pageLabel(page)}))}>
+      <Button size="sm" variant="primary" disabled={busy} onClick={() => change(() => upsertPdfBookmark({paperId,pageNumber:page,title:pageLabel(page)}))}>
         {l('添加当前页书签','Bookmark current page')}
-      </button>
+      </Button>
+      {bookmarks.length === 0 && <p>{l('暂无书签', 'No bookmarks yet')}</p>}
       {bookmarks.map(item => <div key={item.id} className="flex flex-wrap items-center gap-1 border-t border-[var(--pq-border)] pt-2">
         <button className="w-full break-words text-left hover:underline" onClick={() => jump(item.pageNumber - 1)}>{item.pageNumber} · {item.title}</button>
-        <button className="pq-button" disabled={busy} onClick={() => setEdit(item)}>{l('重命名','Rename')}</button>
-        <button className="pq-button" disabled={busy} onClick={() => change(() => deletePdfBookmark(item.id))}>{l('删除','Delete')}</button>
+        <Button size="sm" disabled={busy} onClick={() => setEdit(item)}>{l('重命名','Rename')}</Button>
+        <Button size="sm" disabled={busy} onClick={() => void removeBookmark(item)}>{l('删除','Delete')}</Button>
       </div>)}
       {edit && <TextInputDialog open title={l('重命名书签','Rename bookmark')} label={l('标题','Title')} initialValue={edit.title}
         busy={busy} confirmLabel={l('保存','Save')} cancelLabel={l('取消','Cancel')} onClose={() => setEdit(undefined)}
@@ -65,7 +75,7 @@ export function PdfAnnotationsBookmarksSidebar({ paperId, notes, page, jump }: {
           {colorName(color,l)}
         </button>)}
       </div>
-      {!visible.length && <p>{l('暂无批注','No annotations')}</p>}
+      {!visible.length && <p>{filter ? l('此颜色暂无批注', 'No annotations in this color') : l('暂无批注','No annotations')}</p>}
       {visible.map(note => <button className="block w-full space-y-1 break-words border-t border-[var(--pq-border)] py-2 text-left hover:bg-[var(--pq-hover)]"
         key={note.id} onClick={() => jump(note.pdfLocation!.pageNumber - 1)}>
         <span className="block text-[var(--pq-accent)]">{pageLabel(note.pdfLocation!.pageNumber)} · {colorName(markColor(note),l)}</span>

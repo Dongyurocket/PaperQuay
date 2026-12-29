@@ -798,6 +798,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
     handleNativeLibraryGenerateSummary,
     handleNativeLibraryMineruParse,
     handleNativeLibraryTranslate,
+    lookupParagraphTranslation,
     handleNativeLibraryTranslatePaperTitle,
     handleBatchTranslatePaperTitles,
     batchTitleTranslationRunning,
@@ -1454,7 +1455,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         return;
       }
 
-      const { paperId, attachmentId } = detail as OpenLibraryPaperEventDetail & { attachmentId?: string };
+      const { paperId, attachmentId } = detail;
       setAttachmentRequest({ paperId, attachmentId });
       void handleNotePaperClick(paperId);
     };
@@ -1490,22 +1491,6 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       window.removeEventListener(OPEN_GLOBAL_QA_SESSION_EVENT, handleOpenGlobalQaSessionEvent);
     };
   }, [activeReaderTabId, handleNotePaperClick, handleOpenStandalonePdf, openNoteAnchorJump]);
-
-  useEffect(() => {
-    if (!workspaceActive) {
-      return undefined;
-    }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && preferencesOpen) {
-        setPreferencesOpen(false);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [preferencesOpen, workspaceActive]);
 
   const handleLibraryBatchTranslatePaperTitles = useCallback(
     (papers: LiteraturePaper[]) => {
@@ -1583,6 +1568,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                   autoLoadSiblingJson={settings.autoLoadSiblingJson}
                   showReadingHeatmap={settings.showLibraryReadingHeatmap}
                   onRunMineruParse={handleNativeLibraryMineruParse}
+                  lookupParagraphTranslation={lookupParagraphTranslation}
                   onTranslatePaper={handleNativeLibraryTranslate}
                   onTranslatePaperTitle={handleNativeLibraryTranslatePaperTitle}
                   onGenerateSummary={handleNativeLibraryGenerateSummary}

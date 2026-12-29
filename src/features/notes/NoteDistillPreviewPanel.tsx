@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Eye, Image, LoaderCircle, X } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
+import { Button, IconButton } from '../../ui/button';
 import { Dialog } from '../../ui/dialog';
 import { cn } from '../../utils/cn';
 import { formatCompactCharCount } from '../../utils/textFormat';
@@ -215,7 +216,7 @@ export function NoteDistillPreviewPanel({
   return (
     <Dialog
       open
-      onClose={onCancel}
+      onClose={() => { if (!committing && !confirmPending) onCancel(); }}
       overlay="soft"
       dismissOnBackdrop={false}
       size="xl"
@@ -235,9 +236,9 @@ export function NoteDistillPreviewPanel({
                 : l('生成新的摘录卡', 'Create a new excerpt card')}
             </h2>
           </div>
-          <button type="button" onClick={onCancel} className="rounded-lg p-1.5 text-[var(--pq-text-faint)] hover:bg-[var(--pq-surface-2)] hover:text-[var(--pq-text-muted)]" aria-label={l('取消', 'Cancel')}>
+          <IconButton onClick={onCancel} disabled={committing || confirmPending} aria-label={l('取消', 'Cancel')}>
             <X className="h-5 w-5" />
-          </button>
+          </IconButton>
         </header>
 
         <div className="space-y-3 border-b border-[var(--pq-border)] px-5 py-3">
@@ -263,7 +264,7 @@ export function NoteDistillPreviewPanel({
             disabled={busy}
             aria-label={l('补充提炼侧重', 'Optional focus')}
             placeholder={l('补充提炼侧重（可选，如：重点解释公式符号与假设）', 'Optional focus (e.g. explain formula symbols and assumptions)')}
-            className="h-9 w-full rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 text-sm text-[var(--pq-text)] outline-none focus:border-[var(--pq-accent)]"
+            className="pq-input h-9 w-full px-3 text-sm text-[var(--pq-text)]"
           />
         </div>
 
@@ -340,7 +341,7 @@ export function NoteDistillPreviewPanel({
                   aria-label={l('源文本', 'Source text')}
                   onChange={(event) => onStateChange({ sourceText: event.target.value, phase: 'editing' })}
                   disabled={busy}
-                  className="min-h-[240px] w-full resize-y rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-sm leading-6 text-[var(--pq-text)] outline-none focus:border-[var(--pq-accent)]"
+                  className="pq-input min-h-[240px] w-full resize-y px-3 py-2 text-sm leading-6 text-[var(--pq-text)]"
                 />
               ) : (
                 <>
@@ -431,7 +432,7 @@ export function NoteDistillPreviewPanel({
                 placeholder={l('摘录卡标题', 'Excerpt card title')}
                 aria-label={l('摘录卡标题', 'Excerpt card title')}
                 disabled={busy}
-                className="h-10 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 text-sm font-medium text-[var(--pq-text)] outline-none focus:border-[var(--pq-accent)]"
+                className="pq-input h-10 px-3 text-sm font-medium text-[var(--pq-text)]"
               />}
               {state.suggestedTags.length ? (
                 <div role="group" aria-label={l('推荐标签', 'Suggested tags')} className="flex flex-wrap items-center gap-2">
@@ -472,7 +473,7 @@ export function NoteDistillPreviewPanel({
                       : l('可修改侧重后重新生成', 'Adjust the focus and regenerate')
                 }
                 disabled={busy}
-                className="min-h-[240px] flex-1 resize-none rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-sm leading-6 text-[var(--pq-text-muted)] outline-none focus:border-[var(--pq-accent)]"
+                className="pq-input min-h-[240px] flex-1 resize-none px-3 py-2 text-sm leading-6 text-[var(--pq-text-muted)]"
               />}
             </div>
           </div>
@@ -488,20 +489,20 @@ export function NoteDistillPreviewPanel({
           <div className="text-xs text-[var(--pq-text-faint)]">
             {state.aiEnhanced
               ? l('已标记为 AI 重识别原文快照', 'AI-enhanced source snapshot is marked')
-              : l('锚点与原文快照在确认前不会写入', 'Anchors and snapshots are not written before confirmation')}
+              : l('确认保存后，可从笔记跳回这段原文。', 'Save the note to keep a link back to this passage.')}
           </div>
           <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={onCancel} disabled={committing || confirmPending} className="rounded-lg border border-[var(--pq-border)] px-3 py-2 text-sm text-[var(--pq-text-muted)] hover:bg-[var(--pq-surface-2)] disabled:opacity-60">
+            <Button onClick={onCancel} disabled={committing || confirmPending}>
               {l('取消', 'Cancel')}
-            </button>
-            <button type="button" onClick={onGenerate} disabled={busy || !state.sourceText.trim()} className="inline-flex items-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-3 py-2 text-sm font-medium text-[var(--pq-accent)] hover:bg-[var(--pq-accent-bg)] disabled:opacity-60">
+            </Button>
+            <Button onClick={onGenerate} disabled={busy || !state.sourceText.trim()}>
               {processing && !committing && !confirmPending ? <LoaderCircle className="h-4 w-4 animate-spin" /> : null}
               {l('重新生成', 'Regenerate')}
-            </button>
-            <button type="button" onClick={handleConfirmClick} disabled={!ready || busy || !state.distilledText.trim() || !state.sourceText.trim()} className="pq-button-primary px-3 py-2 text-sm">
+            </Button>
+            <Button variant="primary" onClick={handleConfirmClick} disabled={!ready || busy || !state.distilledText.trim() || !state.sourceText.trim()}>
               {committing || confirmPending ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
               {committing || confirmPending ? l('正在写入…', 'Saving…') : l('确认并写入', 'Confirm and save')}
-            </button>
+            </Button>
           </div>
         </footer>
       </section>

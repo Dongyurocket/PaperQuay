@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { Check } from 'lucide-react';
 import { cn } from '../utils/cn';
 
 /**
@@ -62,7 +63,7 @@ function clampPosition(x: number, y: number, width: number, height: number) {
 
   return {
     left: Math.max(8, Math.min(x, window.innerWidth - width - 8)),
-    top: Math.max(8, Math.min(y, window.innerHeight - height - 8)),
+    top: Math.max(8, Math.min(y, window.innerHeight - Math.min(height, 420, window.innerHeight - 32) - 8)),
   };
 }
 
@@ -134,7 +135,7 @@ export function Menu({
         role="menu"
         aria-label={keyboardAnchor?.getAttribute("aria-label") ?? keyboardAnchor?.title ?? title}
         tabIndex={-1}
-        className={cn("pq-card fixed overflow-hidden p-1 shadow-[var(--pq-shadow-dialog)]", keyboardAnchor && "!rounded-[var(--pq-radius-sm)]")}
+        className={cn("pq-card fixed flex max-h-[min(420px,calc(100vh-32px))] flex-col overflow-hidden p-1 shadow-[var(--pq-shadow-dialog)]", keyboardAnchor && "!rounded-[var(--pq-radius-sm)]")}
         style={{ left: position.left, top: position.top, width, boxShadow: keyboardAnchor ? "var(--pq-shadow-dialog)" : undefined }}
         onClick={(event) => event.stopPropagation()}
       >
@@ -144,7 +145,7 @@ export function Menu({
           </div>
         ) : null}
 
-        <div className="max-h-[min(420px,calc(100vh-32px))] overflow-y-auto py-1">
+        <div className="min-h-0 overflow-y-auto py-1">
           {entries.map((entry) => {
             if (isSeparator(entry)) {
               return <div key={entry.id} className="my-1 border-t border-[var(--pq-border-subtle)]" />;
@@ -175,6 +176,7 @@ export function Menu({
                       : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
                 )}
               >
+                {entry.checked && !entry.icon ? <Check aria-hidden="true" className="h-4 w-4 shrink-0" /> : null}
                 {entry.icon ? (
                   <span className={cn('flex h-4 w-4 shrink-0 items-center justify-center', entry.hint && 'mt-0.5')}>
                     {entry.icon}

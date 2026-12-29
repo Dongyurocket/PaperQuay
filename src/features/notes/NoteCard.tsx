@@ -59,7 +59,7 @@ export function NoteCard({
         </button>
       </div>
 
-      <div className="absolute right-2 top-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+      <div className="absolute right-2 top-2 flex items-center gap-1 opacity-0 transition group-hover:opacity-100 group-focus-within:opacity-100">
         <button
           type="button"
           onClick={() => onDelete(note)}

@@ -369,6 +369,8 @@ export function ChatHistoryPopover({
                           event.preventDefault();
                           commitSessionRename(session.id);
                         } else if (event.key === 'Escape') {
+                          event.preventDefault();
+                          event.stopPropagation();
                           setRenamingSessionId(null);
                         }
                       }}

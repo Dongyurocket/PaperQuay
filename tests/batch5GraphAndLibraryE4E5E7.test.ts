@@ -605,7 +605,7 @@ test('E5: batch exclude affected index counter includes stale alongside ready/pe
     'src/features/literature/hooks/useBatchOperations.ts',
     {
       library: `
-        export const batchDeleteLibraryPapers = async () => ({ deleted: 0, ragFailures: [] });
+        export const batchDeleteLibraryPapers = async () => ({ deleted: 0, ragFailures: [], fileFailures: [] });
         export const batchUpdateLibraryPapers = async () => {};
         export const deleteLibraryPaper = async () => {};
         export const listLibraryCategories = async () => [];
@@ -842,7 +842,7 @@ test('E4/E7: GraphSidebar uses pending+excluded options, exposes ARIA labels on 
     onResetFacets: () => {},
   });
 
-  // 1. Expanded with active facets: check all 8 range sliders, RAG options, tabs, and 7 footer buttons.
+  // 1. Expanded with active facets: check all 8 range sliders, RAG options, tabs, and footer actions.
   const view = await mountComponent(GraphSidebar, makeProps(false));
   t.after(() => view.unmount());
 
@@ -863,11 +863,9 @@ test('E4/E7: GraphSidebar uses pending+excluded options, exposes ARIA labels on 
   assert.equal(tabs.length, 2, 'Global/Local switcher should expose role="tab"');
   assert.equal(tabs.some((tab) => tab.getAttribute('aria-selected') === 'true'), true);
 
-  const footerButtons = [...view.container.querySelectorAll('.grid-cols-7 button')];
-  assert.equal(footerButtons.length, 7);
-  for (const btn of footerButtons) {
-    assert.ok(btn.getAttribute('aria-label'), 'every bottom icon-only action button must have aria-label');
-  }
+  const footerButtons = [...view.container.querySelectorAll('[role="group"][aria-label="Graph actions"] button')];
+  assert.deepEqual(footerButtons.map((button) => button.textContent?.trim()),
+    ['Re-layout', 'Center on selection', 'Export PNG', 'Export JSON', 'Sync references']);
 
   // 2. Collapse Facet Filters while hasActiveFacets=true -> panel MUST collapse and show active indicator badge!
   await view.render(makeProps(true));
@@ -969,6 +967,14 @@ test('E7/E8: GraphInspector exposes tab semantics and blocks edge-label Enter su
     .find((btn) => btn.textContent?.trim() === 'Link') as HTMLButtonElement | undefined;
   assert.ok(linkBtn, 'Link action button should be rendered');
   assert.equal(linkBtn!.disabled, true, 'Link action must be disabled for non-paper/non-note tag nodes');
+  const overview = view.container.querySelector<HTMLButtonElement>('#graph-inspector-tab-overview')!;
+  await act(async () => {
+    overview.focus();
+    overview.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+  });
+  assert.equal(dom.window.document.activeElement?.id, 'graph-inspector-tab-stats');
+  assert.equal(view.container.querySelector('[role="tabpanel"]')?.id, 'graph-inspector-panel-stats');
+
 });
 
 // ============================================================================
@@ -1190,19 +1196,19 @@ test('E5: LiteraturePaperList resets scrollTop on query changes, shows ragStatus
   const view = await mountComponent(LiteraturePaperList, makeListProps());
   t.after(() => view.unmount());
 
-  // 1. Degraded RAG indicator banner is shown AND non-excluded rows show RAG Unavailable (not misleading "No RAG").
+  // 1. Degraded RAG indicator banner is shown AND non-excluded rows show Index unavailable (not misleading "Not indexed").
   const banner = view.container.querySelector('[data-rag-status-unavailable]');
   assert.ok(banner, 'ragStatusUnavailable must display degraded indicator banner');
   const ragChips = [...view.container.querySelectorAll('[data-paper-rag-chip]')];
-  assert.ok(ragChips.some((chip) => /Excluded/.test(chip.textContent ?? '')), 'excluded paper keeps Excluded label');
-  assert.ok(ragChips.some((chip) => /RAG Unavailable/.test(chip.textContent ?? '')), 'non-excluded paper shows RAG Unavailable');
-  assert.equal(ragChips.some((chip) => /No RAG/.test(chip.textContent ?? '')), false, 'must not show misleading No RAG when store is unavailable');
+  assert.ok(ragChips.some((chip) => /Paused/.test(chip.textContent ?? '')), 'excluded paper keeps Paused label');
+  assert.ok(ragChips.some((chip) => /Index unavailable/.test(chip.textContent ?? '')), 'non-excluded paper shows Index unavailable');
+  assert.equal(ragChips.some((chip) => /Not indexed/.test(chip.textContent ?? '')), false, 'must not show misleading Not indexed when store is unavailable');
 
   // 2. Toggle compact mode -> excluded chip MUST remain visible!
   const compactToggle = view.container.querySelector('[data-toggle-compact]') as HTMLButtonElement;
   await act(async () => { compactToggle.click(); });
   const compactChips = [...view.container.querySelectorAll('[data-paper-rag-chip]')];
-  assert.ok(compactChips.some((chip) => /Excluded/.test(chip.textContent ?? '')), 'excluded RAG chip must stay visible in compact mode');
+  assert.ok(compactChips.some((chip) => /Paused/.test(chip.textContent ?? '')), 'excluded RAG chip must stay visible in compact mode');
 
   // 3. Scroll down and change selectedCategoryId -> scrollTop MUST reset to 0!
   const scroller = view.container.querySelector('[data-wheel-scroll-target]') as HTMLElement;

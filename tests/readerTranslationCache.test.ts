@@ -531,6 +531,28 @@ test('a clear issued during an in-flight write keeps the session cleared marker'
   assert.equal(beginTranslationCacheRestore(item(), 'Chinese'), null);
 });
 
+test('a replacement save waits for clearing all older cache layouts', async () => {
+  resetTranslationCacheSessionState();
+  const store = memoryCacheStore();
+  const options = {
+    ...store, item: item(), mineruCacheDir: 'C:/race-cache', sourceLanguage: 'English',
+    targetLanguage: 'Chinese', resolveFallbackRoot: async () => '', identity: identityA,
+  };
+  await writeTranslationCache({ ...options, identity: null, translations: { old: 'Old' } });
+  const listing = deferred<void>();
+  const started = deferred<void>();
+  const clearing = deleteTranslationCache({
+    ...options, listFiles: async () => { started.resolve(); await listing.promise; return []; },
+  });
+  await started.promise;
+  const saving = writeTranslationCache({ ...options, translations: { new: 'New' } });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  listing.resolve();
+  await Promise.all([saving, clearing]);
+  resetTranslationCacheSessionState();
+  assert.deepEqual((await readTranslationCache(options))?.translations, { new: 'New' });
+});
+
 test('the current model cache wins over a more complete legacy cache for the same block', async () => {
   resetTranslationCacheSessionState();
   const store = memoryCacheStore();

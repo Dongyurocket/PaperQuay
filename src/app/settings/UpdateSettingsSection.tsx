@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { Download, ExternalLink, RefreshCw, RotateCcw } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
@@ -185,12 +186,12 @@ export function UpdateSettingsSection({
     <SettingsField
       label={l('软件更新', 'Software Updates')}
       description={l(
-        '自 0.4.24 起仅发布和测试 Windows x64 安装包。其他平台请自行打包，作者精力有限，不提供维护和测试。',
-        'From 0.4.24, only Windows x64 installers are published and tested. Build other platforms yourself; the author has limited capacity and does not maintain or test them.',
+        '提供经过测试的 Windows x64 安装包。其他平台可从源码构建。',
+        'Tested installers are available for Windows x64. Other platforms can be built from source.',
       )}
     >
       <div className="space-y-3.5">
-        <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3.5">
+        <div className="space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div className="text-[13px] font-semibold text-[var(--pq-text)]">
@@ -207,8 +208,8 @@ export function UpdateSettingsSection({
             </div>
           </div>
 
-          <div className="mt-3 grid gap-2.5 md:grid-cols-3">
-            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+          <div className="grid gap-2.5 border-y border-[var(--pq-border-soft)] py-2 md:grid-cols-3">
+            <div className="min-w-0 py-1">
               <div className="text-[11px] font-medium text-[var(--pq-text-faint)]">
                 {l('当前版本', 'Current')}
               </div>
@@ -216,7 +217,7 @@ export function UpdateSettingsSection({
                 {status?.currentVersion || '-'}
               </div>
             </div>
-            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+            <div className="min-w-0 py-1">
               <div className="text-[11px] font-medium text-[var(--pq-text-faint)]">
                 {l('最新版本', 'Latest')}
               </div>
@@ -224,7 +225,7 @@ export function UpdateSettingsSection({
                 {status?.latestVersion || l('未检查', 'Not checked')}
               </div>
             </div>
-            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+            <div className="min-w-0 py-1">
               <div className="text-[11px] font-medium text-[var(--pq-text-faint)]">
                 {l('发布时间', 'Released')}
               </div>
@@ -260,27 +261,24 @@ export function UpdateSettingsSection({
         ) : null}
 
         <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
+          <Button
             onClick={handleCheck}
             disabled={checking || downloading || installing}
-            className="pq-button-primary px-3.5 py-2 text-xs"
+            variant="primary"
           >
             <RefreshCw
               className={checking ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'}
               strokeWidth={1.8}
             />
             {checking ? l('检查中...', 'Checking...') : l('检查更新', 'Check for Updates')}
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
             onClick={handleDownload}
             disabled={!status?.canDownload || checking || downloading || installing}
-            className="pq-button px-3.5 py-2 text-xs"
           >
             <Download className="h-3.5 w-3.5" strokeWidth={1.8} />
             {downloading ? l('下载中...', 'Downloading...') : l('下载更新', 'Download Update')}
-          </button>
+          </Button>
           <button
             type="button"
             onClick={handleInstall}
@@ -290,15 +288,13 @@ export function UpdateSettingsSection({
             <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
             {installing ? l('重启中...', 'Restarting...') : l('重启安装', 'Restart and Install')}
           </button>
-          <button
-            type="button"
+          <Button
             onClick={handleOpenRelease}
             disabled={installing}
-            className="pq-button px-3.5 py-2 text-xs"
           >
             <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.8} />
             {l('打开下载页', 'Open Downloads')}
-          </button>
+          </Button>
         </div>
 
         {visibleAssets.length > 0 ? (
@@ -311,10 +307,11 @@ export function UpdateSettingsSection({
                 <button
                   key={asset.url}
                   type="button"
-                  onClick={() => void openAppUpdateReleasePage().then(setStatus)}
+                  disabled={installing}
+                  onClick={handleOpenRelease}
                   className="block w-full truncate rounded-[var(--pq-radius-sm)] px-2 py-1.5 text-left font-mono text-xs text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-surface-1)] hover:text-[var(--pq-text)]"
                 >
-                  {asset.name}
+                  {asset.name} · {l('前往发布页', 'Open release page')}
                 </button>
               ))}
             </div>

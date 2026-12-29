@@ -96,6 +96,7 @@ async function loadLibraryView() {
           `,
           ImportConfirmationDialog: 'export default function ImportConfirmationDialog() { return null; }',
           LibraryConfirmDialog: 'export default function LibraryConfirmDialog() { return null; }',
+          PdfQualityPanel: 'export function PdfBatchQualityDialog() { return null; }',
           LibraryTextInputDialog: 'export default function LibraryTextInputDialog() { return null; }',
           LiteratureCategorySidebar: 'export default function LiteratureCategorySidebar() { return null; }',
           useAttachmentRebuild: 'export const useAttachmentRebuild = () => ({ states: {} });',

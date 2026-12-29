@@ -193,7 +193,7 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={l('搜索标题', 'Search headings')}
-            className="h-7 w-full rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] pl-7 pr-6 text-xs text-[var(--pq-text-muted)] outline-none transition focus:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] dark:text-[var(--pq-text)]"
+            className="pq-input h-7 w-full pl-7 pr-6 text-xs"
           />
           {query ? (
             <button
@@ -307,83 +307,85 @@ export const PdfOutlinePanel = memo(function PdfOutlinePanel({
                         {pageRangeLabel}
                       </span>
                     ) : null}
-                    {matchedNode && hasSummary ? (
-                      <button
-                        type="button"
-                        data-outline-action="summary"
-                        aria-expanded={isSummaryOpen}
-                        aria-label={l(
-                          `查看「${matchedNode.title}」章节摘要`,
-                          `View summary for "${matchedNode.title}"`,
-                        )}
-                        title={l('章节摘要', 'Chapter summary')}
-                        onClick={() =>
-                          setExpandedSummaryNodeId((current) =>
-                            current === matchedNode.nodeId ? null : matchedNode.nodeId,
-                          )
-                        }
-                        className={cn(
-                          'inline-flex h-6 shrink-0 items-center gap-0.5 rounded px-1.5 text-[11px] font-medium transition',
-                          isSummaryOpen
-                            ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
-                            : 'text-[var(--pq-accent)] hover:bg-[var(--pq-accent-soft)]',
-                        )}
-                      >
-                        <FileText className="h-3 w-3" strokeWidth={1.8} />
-                        <span>{l('摘要', 'Summary')}</span>
-                      </button>
-                    ) : null}
-                    {matchedNode && onAskAboutSection ? (
-                      <button
-                        type="button"
-                        data-outline-action="ask"
-                        onClick={() => onAskAboutSection(matchedNode)}
-                        title={l('围绕本节提问', 'Ask about section')}
-                        aria-label={l(
-                          `围绕本节提问：${matchedNode.title}`,
-                          `Ask about section: ${matchedNode.title}`,
-                        )}
-                        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-accent)]"
-                      >
-                        <MessageSquarePlus className="h-3.5 w-3.5" strokeWidth={1.8} />
-                      </button>
-                    ) : null}
-                    {matchedNode && onToggleSectionScope ? (
-                      <button
-                        type="button"
-                        data-outline-action="scope"
-                        aria-pressed={isScoped}
-                        onClick={() => onToggleSectionScope(matchedNode)}
-                        title={
-                          isScoped
-                            ? l('移出范围', 'Remove from scope')
-                            : l('加入范围', 'Add to scope')
-                        }
-                        aria-label={
-                          isScoped
-                            ? l(
-                                `移出范围：${matchedNode.title}`,
-                                `Remove from scope: ${matchedNode.title}`,
-                              )
-                            : l(
-                                `加入范围：${matchedNode.title}`,
-                                `Add to scope: ${matchedNode.title}`,
-                              )
-                        }
-                        className={cn(
-                          'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition',
-                          isScoped
-                            ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
-                            : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                        )}
-                      >
-                        {isScoped ? (
-                          <Check className="h-3.5 w-3.5" strokeWidth={2} />
-                        ) : (
-                          <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
-                        )}
-                      </button>
-                    ) : null}
+                    <div className="hidden shrink-0 items-center group-hover:flex group-focus-within:flex">
+                      {matchedNode && hasSummary ? (
+                        <button
+                          type="button"
+                          data-outline-action="summary"
+                          aria-expanded={isSummaryOpen}
+                          aria-label={l(
+                            `查看「${matchedNode.title}」章节摘要`,
+                            `View summary for "${matchedNode.title}"`,
+                          )}
+                          title={l('章节摘要', 'Chapter summary')}
+                          onClick={() =>
+                            setExpandedSummaryNodeId((current) =>
+                              current === matchedNode.nodeId ? null : matchedNode.nodeId,
+                            )
+                          }
+                          className={cn(
+                            'inline-flex h-6 shrink-0 items-center gap-0.5 rounded px-1.5 text-[11px] font-medium transition',
+                            isSummaryOpen
+                              ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
+                              : 'text-[var(--pq-accent)] hover:bg-[var(--pq-accent-soft)]',
+                          )}
+                        >
+                          <FileText className="h-3 w-3" strokeWidth={1.8} />
+
+                        </button>
+                      ) : null}
+                      {matchedNode && onAskAboutSection ? (
+                        <button
+                          type="button"
+                          data-outline-action="ask"
+                          onClick={() => onAskAboutSection(matchedNode)}
+                          title={l('围绕本节提问', 'Ask about section')}
+                          aria-label={l(
+                            `围绕本节提问：${matchedNode.title}`,
+                            `Ask about section: ${matchedNode.title}`,
+                          )}
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-accent)]"
+                        >
+                          <MessageSquarePlus className="h-3.5 w-3.5" strokeWidth={1.8} />
+                        </button>
+                      ) : null}
+                      {matchedNode && onToggleSectionScope ? (
+                        <button
+                          type="button"
+                          data-outline-action="scope"
+                          aria-pressed={isScoped}
+                          onClick={() => onToggleSectionScope(matchedNode)}
+                          title={
+                            isScoped
+                              ? l('移出范围', 'Remove from scope')
+                              : l('加入范围', 'Add to scope')
+                          }
+                          aria-label={
+                            isScoped
+                              ? l(
+                                  `移出范围：${matchedNode.title}`,
+                                  `Remove from scope: ${matchedNode.title}`,
+                                )
+                              : l(
+                                  `加入范围：${matchedNode.title}`,
+                                  `Add to scope: ${matchedNode.title}`,
+                                )
+                          }
+                          className={cn(
+                            'inline-flex h-6 w-6 shrink-0 items-center justify-center rounded transition',
+                            isScoped
+                              ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent)]'
+                              : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                          )}
+                        >
+                          {isScoped ? (
+                            <Check className="h-3.5 w-3.5" strokeWidth={2} />
+                          ) : (
+                            <Plus className="h-3.5 w-3.5" strokeWidth={1.9} />
+                          )}
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
                   {matchedNode && hasSummary && isSummaryOpen ? (
                     <div

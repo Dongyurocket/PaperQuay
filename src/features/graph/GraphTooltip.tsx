@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef } from 'react';
 // B7.2: lightweight pointer tooltip (not the native title element).
 
 import type {
@@ -5,7 +6,7 @@ import type {
   KnowledgeGraphNode,
 } from '../../types/knowledgeGraph.ts';
 import {
-  GRAPH_EDGE_COLORS,
+  graphEdgeSwatch,
   localizeGraphNodeType,
   localizeInstitutionKind,
   localizeNoteHealthIssue,
@@ -23,21 +24,41 @@ export interface GraphTooltipProps {
 }
 
 const TOOLTIP_WIDTH = 260;
-const TOOLTIP_HEIGHT = 120;
+
 
 export function GraphTooltip(props: GraphTooltipProps) {
   const { hover, l } = props;
+  const tooltip = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const element = tooltip.current;
+    const canvas = element?.parentElement;
+    if (!element || !canvas || !hover) return;
+    const position = () => {
+      const height = element.offsetHeight;
+      const above = hover.y - height - 12;
+      const preferredTop = above >= 8 ? above : hover.y + 12;
+      element.style.top = `${Math.max(8, Math.min(preferredTop, canvas.clientHeight - height - 8))}px`;
+      element.style.left = `${Math.max(8, Math.min(hover.x + 14, canvas.clientWidth - element.offsetWidth - 8))}px`;
+    };
+    position();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(position);
+    observer.observe(element);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, [hover]);
   if (!hover) return null;
 
   const left = Math.max(8, Math.min(hover.x + 14, Math.max(8, props.containerWidth - TOOLTIP_WIDTH - 8)));
-  const top = Math.max(8, hover.y - TOOLTIP_HEIGHT - 12);
+
 
   if (hover.kind === 'node' && hover.node) {
     const node = hover.node;
     return (
       <div
         className="pointer-events-none absolute z-30 w-[260px] rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2.5 py-2 text-[11px] leading-4 text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-float)]"
-        style={{ left, top }}
+        ref={tooltip}
+        style={{ left, maxWidth: 'calc(100% - 16px)', maxHeight: 'calc(100% - 16px)', overflow: 'hidden' }}
       >
         <div className="mb-1 flex items-center gap-1.5">
           <span className="rounded bg-[var(--pq-bg-secondary)] px-1 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
@@ -97,10 +118,11 @@ export function GraphTooltip(props: GraphTooltipProps) {
     return (
       <div
         className="pointer-events-none absolute z-30 w-[260px] rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2.5 py-2 text-[11px] leading-4 text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-float)]"
-        style={{ left, top }}
+        ref={tooltip}
+        style={{ left, maxWidth: 'calc(100% - 16px)', maxHeight: 'calc(100% - 16px)', overflow: 'hidden' }}
       >
         <div className="mb-1 flex items-center gap-1.5">
-          <span className="h-0.5 w-5 rounded-full" style={{ backgroundColor: GRAPH_EDGE_COLORS[edge.type] }} />
+          <span className="h-0.5 w-5 rounded-full" style={{ backgroundColor: graphEdgeSwatch(edge.type) }} />
           <span className="min-w-0 flex-1 truncate font-semibold text-[var(--pq-text)]">{props.edgeTypeLabel(edge.type)}</span>
         </div>
         <div className="truncate">

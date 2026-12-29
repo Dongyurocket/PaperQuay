@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { useEffect, useState } from 'react';
 
 import { invoke } from '../../platform/electron/core';
@@ -95,6 +96,8 @@ export function McpSettingsSection({
         </div>
       ) : null}
 
+      <details open={config && !config.entryExists ? true : undefined}>
+        <summary className="cursor-pointer text-sm">{l('运行环境详情', 'Runtime details')}</summary>
       <div className="grid gap-3 md:grid-cols-2">
         <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-3 text-xs leading-5 text-[var(--pq-text-muted)]">
           <div className="font-medium text-[var(--pq-text)]">
@@ -113,13 +116,13 @@ export function McpSettingsSection({
           <div>
             <span className="font-medium text-[var(--pq-text)]">{l('内嵌 Node', 'Embedded Node')}:</span>{' '}
             {config?.nodeVersion || '—'}
-            {config ? ` · ${config.embeddedNodeSatisfiesSqlite ? 'node:sqlite OK' : l('低于 22.13', 'below 22.13')}` : ''}
+            {config ? ` · ${config.embeddedNodeSatisfiesSqlite ? l('兼容', 'Compatible') : l('低于 22.13', 'below 22.13')}` : ''}
           </div>
           <div className="mt-1">
             <span className="font-medium text-[var(--pq-text)]">{l('系统 Node', 'System Node')}:</span>{' '}
             {config?.systemNodeVersion || l('未检测到', 'Not detected')}
             {config?.systemNodeVersion
-              ? ` · ${config.systemNodeSatisfiesSqlite ? 'node:sqlite OK' : l('需要 22.13 或更高', '22.13 or newer required')}`
+              ? ` · ${config.systemNodeSatisfiesSqlite ? l('兼容', 'Compatible') : l('需要 22.13 或更高', '22.13 or newer required')}`
               : ''}
           </div>
           <div className="mt-1.5 text-[11px] text-[var(--pq-text-faint)]">
@@ -135,6 +138,8 @@ export function McpSettingsSection({
           </div>
         </div>
       </div>
+
+      </details>
 
       {runtimeNotice ? (
         <div
@@ -155,7 +160,7 @@ export function McpSettingsSection({
             {
               value: 'standard',
               label: l('标准模式', 'Standard'),
-              description: l('Electron + ELECTRON_RUN_AS_NODE', 'Electron + ELECTRON_RUN_AS_NODE'),
+              description: l('使用应用自带的运行环境', 'Use the bundled runtime'),
             },
             {
               value: 'env-free',
@@ -204,14 +209,12 @@ export function McpSettingsSection({
             <option value="claude">Claude / Cursor / Antigravity (mcpServers)</option>
             <option value="codex">Codex (TOML)</option>
           </SettingsSelect>
-          <button
-            type="button"
+          <Button
             onClick={() => { void copySnippet(); }}
             disabled={!snippet}
-            className="pq-button px-3 py-2 text-xs"
           >
             {copied ? l('已复制', 'Copied') : l('复制配置', 'Copy config')}
-          </button>
+          </Button>
         </div>
         {copyError ? <div role="alert" className="text-xs text-[var(--pq-danger)]">{copyError}</div> : null}
         <label htmlFor="pq-mcp-client-snippet" className="sr-only">

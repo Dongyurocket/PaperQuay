@@ -139,3 +139,18 @@ export function confirmedChange(
     requestId: crypto.randomUUID(),
   };
 }
+
+export function indexStatusLabel(value: string, l: (zh: string, en: string) => string) {
+  const indexLabels: Record<string, string> = {
+    unchanged: l('保持原状', 'Unchanged'),
+    excluded: l('已排除', 'Excluded'),
+    paused: l('已暂停', 'Paused'),
+    'waiting-attachment': l('等待原文', 'Waiting for original'),
+    'rebuild-queued': l('已排队重建', 'Rebuild queued'),
+    'rebuild-running': l('正在重建索引', 'Rebuilding index'),
+    'rebuild-succeeded': l('已重建', 'Rebuilt'),
+    'rebuild-failed': l('重建失败', 'Rebuild failed'),
+    'rebuild-not-started': l('重建未启动', 'Rebuild not started'),
+  };
+  return indexLabels[value] ?? l('请查看索引状态', 'Check index status');
+}

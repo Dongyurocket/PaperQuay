@@ -8,6 +8,7 @@ const { hashFile, isPdf, id } = require('./utils.cjs');
 const { comparablePath } = require('../shared/pathUtils.cjs');
 const { buildImportedAttachmentFileName } = require('../shared/libraryDomain.cjs');
 const { isRealManagedFilePath } = require('./pdfAssetGovernance.cjs');
+const { normalizeOwnership } = require('./pdfAttachmentStore.cjs');
 const { resolveTranslatedPdfStorageDir } = require('./translatedPdfAttachments.cjs');
 const { changeRoles, imports, requireChange, resolvePrimaryPdfState: resolveRawPrimaryPdfState } = require('./originalPdfAttachments.cjs');
 const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
@@ -106,15 +107,6 @@ function roleForKind(kind) {
     case 'supplementary-pdf': return 'supplementary';
     default: return null;
   }
-}
-
-/** @param {unknown} value */
-function normalizeOwnership(value) {
-  if (value === true || value === '1' || value === '1.0' || value === 'managed') return 'managed';
-  if (value === false || value === '0' || value === '0.0' || value === 'external' || value === 'linked' || value === 'keep') {
-    return 'external';
-  }
-  return null;
 }
 
 /** @param {any} handle */

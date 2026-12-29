@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { useState } from 'react';
 import { BookOpenText, FileJson, FileText, Info, PanelRightClose } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
@@ -31,7 +32,6 @@ function MetadataPanel({
   documentMeta,
   documentSource,
   documentPdfName,
-  documentJsonName,
   blockCount,
   translatedCount,
   statusMessage,
@@ -78,16 +78,11 @@ function MetadataPanel({
           {l('PDF：', 'PDF: ')}
           {documentPdfName || l('未加载', 'Not loaded')}
         </div>
-        <div>
-          {l('JSON：', 'JSON: ')}
-          {documentJsonName || l('未加载', 'Not loaded')}
-        </div>
-        <div>{l(`块数量：${blockCount ?? 0}`, `Blocks: ${blockCount ?? 0}`)}</div>
-        <div>{l(`已翻译块：${translatedCount ?? 0}`, `Translated Blocks: ${translatedCount ?? 0}`)}</div>
+        {hasBlocks && <div>{l(`译文进度：已翻译 ${translatedCount ?? 0} / ${blockCount ?? 0} 段`, `Translation progress: ${translatedCount ?? 0} of ${blockCount ?? 0} passages`)}</div>}
       </div>
       <div className="flex flex-wrap gap-2">
         <StatusBadge tone={hasBlocks ? 'success' : 'neutral'}>
-          {hasBlocks ? l('已加载块数据', 'Blocks Loaded') : l('未加载块数据', 'No Block Data')}
+          {hasBlocks ? l('正文已就绪', 'Paper text ready') : l('尚未加载正文', 'Paper text unavailable')}
         </StatusBadge>
         <StatusBadge tone={aiConfigured ? 'success' : 'neutral'}>
           {aiConfigured ? l('AI 已配置', 'AI Ready') : l('AI 未配置', 'AI Not Configured')}
@@ -165,7 +160,7 @@ function renderRelatedNoteContent(note: ZoteroRelatedNote): string {
 
 function InfoDrawerContent(props: MetadataPanelProps) {
   return (
-    <div className="h-full overflow-y-auto px-4 py-4">
+    <div className="px-4 py-4">
       <MetadataPanel {...props} />
     </div>
   );
@@ -301,14 +296,13 @@ function NotesDrawerContent({
           ) : null}
 
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
+            <Button
               onClick={onAppendSelectedExcerptToNote}
               disabled={!selectedExcerpt}
-              className="pq-button-primary px-4 py-2 text-sm"
+              variant="primary"
             >
               {l('插入选中文本', 'Insert Selection')}
-            </button>
+            </Button>
           </div>
         </SectionCard>
 

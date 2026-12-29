@@ -34,6 +34,7 @@ import LibraryConfirmDialog from './components/LibraryConfirmDialog';
 import LibraryTextInputDialog from './components/LibraryTextInputDialog';
 import LiteratureCategorySidebar from './components/LiteratureCategorySidebar';
 import { useAttachmentRebuild } from './hooks/useAttachmentRebuild';
+import { paperTranslatedPdfAttachment } from './literatureUi';
 import { primaryPdf } from './attachmentChange';
 import type { AttachmentIntent } from './components/PaperAttachments';
 import LiteraturePaperDetails from './components/LiteraturePaperDetails';
@@ -61,6 +62,9 @@ import {
 } from './titleDisplay';
 import { usePaperFileLocationMenu } from './usePaperFileLocationMenu';
 import type { RagPaperAction } from './ragActions';
+import { PdfBatchQualityDialog } from './components/PdfQualityPanel';
+import { Button, IconButton } from '../../ui/button';
+import { useDetailsDrawerFocus } from './hooks/useDetailsDrawerFocus';
 import { Menu, type MenuEntry } from '../../ui/menu';
 import { toast } from '../../ui/toast';
 import { usePaneResizeSession } from '../../ui/paneResizeSession';
@@ -83,6 +87,7 @@ import {
   AuthorAliasWorkbenchModal,
   OPEN_AUTHOR_ALIAS_WORKBENCH_EVENT,
 } from '../graph/AuthorAliasWorkbenchModal';
+import type { ParagraphTranslationLookup } from './paragraphTranslationStatus';
 
 interface LiteratureLibraryViewProps {
   active?: boolean;
@@ -93,6 +98,7 @@ interface LiteratureLibraryViewProps {
   demoLibrary?: LiteratureLibraryDemoState | null;
   paperActionStates?: Record<string, LiteraturePaperTaskState | null | undefined>;
   onRunMineruParse?: (paper: LiteraturePaper) => void;
+  lookupParagraphTranslation?: ParagraphTranslationLookup;
   onTranslatePaper?: (paper: LiteraturePaper) => void;
   onTranslatePaperTitle?: (paper: LiteraturePaper) => Promise<string | null>;
   onGenerateSummary?: (paper: LiteraturePaper) => void;
@@ -150,6 +156,7 @@ function LiteratureLibraryView({
   demoLibrary = null,
   paperActionStates = {},
   onRunMineruParse,
+  lookupParagraphTranslation,
   onTranslatePaper,
   onTranslatePaperTitle,
   onGenerateSummary,
@@ -401,6 +408,7 @@ function LiteratureLibraryView({
     handleDeleteSavedView,
   } = savedViewsState;
 
+  const [qualitySelection, setQualitySelection] = useState<readonly string[]>([]);
   const [research, setResearch] = useState('');
   const [rapid, setRapid] = useState(false);
   const closeResearch = () => setResearch('');
@@ -410,11 +418,14 @@ function LiteratureLibraryView({
     const open = (event: Event) => {
       const action = (event as CustomEvent<string>).detail;
       if (action === 'rapid' || action === 'stop') setRapid(action === 'rapid');
-      else setResearch(action);
+      else {
+        if (action === 'pdf-quality') setQualitySelection([...paperSelectionRef.current.ids]);
+        setResearch(action);
+      }
     };
     window.addEventListener('paperquay:library-research', open);
     return () => window.removeEventListener('paperquay:library-research', open);
-  }, [active, demoMode]);
+  }, [active, demoMode, paperSelectionRef]);
   const handleSelectCategoryFromSidebar = useCallback((categoryId: string) => {
     clearActiveSavedView();
     handleSelectCategory(categoryId);
@@ -481,28 +492,8 @@ function LiteratureLibraryView({
     }
   }, [responsiveLayout.detailsAsDrawer]);
 
-  useEffect(() => {
-    if (!responsiveLayout.detailsAsDrawer || !detailsDrawerOpen) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (detailsDrawerRef.current?.querySelector('[data-paper-edit-form]')) return;
-      event.preventDefault();
-      setDetailsDrawerOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [detailsDrawerOpen, responsiveLayout.detailsAsDrawer]);
-
-  const handleSelectPaperRow = useCallback(
-    (paperId: string, modifiers?: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }) => {
-      handleSelectPaperWithModifiers(paperId, modifiers);
-      const isMultiModifier = Boolean(modifiers?.ctrlKey || modifiers?.metaKey || modifiers?.shiftKey);
-      if (responsiveLayout.detailsAsDrawer && !isMultiModifier) {
-        setDetailsDrawerOpen(true);
-      }
-    },
-    [handleSelectPaperWithModifiers, responsiveLayout.detailsAsDrawer],
-  );
+  useDetailsDrawerFocus(responsiveLayout.detailsAsDrawer && detailsDrawerOpen, setDetailsDrawerOpen, libraryRootRef, detailsDrawerRef);
+  const handleSelectPaperRow = handleSelectPaperWithModifiers;
 
   const persistCategorySidebarWidth = useCallback((width: number) => {
     try {
@@ -834,6 +825,7 @@ function LiteratureLibraryView({
         disabled: demoMode || paperSaving,
         onSelect: () => {
           handleSelectPaperRow(paper.id);
+          if (responsiveLayout.detailsAsDrawer) setDetailsDrawerOpen(true);
           setAttachmentIntent({
             paperId: paper.id,
             action: !original ? 'attach-original' : original.missing ? 'relocate' : undefined,
@@ -943,9 +935,14 @@ function LiteratureLibraryView({
 
     entries.push(
       { type: 'separator', id: 'delete-paper-separator' },
+      ...(userCategory ? [{
+        id: 'remove-paper-from-category', label: l('从当前分类移出', 'Remove from this category'),
+        disabled: demoMode || paperSaving || batchWorking || !paper.categoryIds.includes(userCategory.id),
+        onSelect: () => requestCategoryRemoval([paper.id]),
+      }] : []),
       {
         id: 'delete-paper',
-        label: l('删除文献记录', 'Delete Paper Record'),
+        label: l('永久删除文献…', 'Permanently delete paper…'),
         tone: 'danger',
         icon: <Trash2 className="h-4 w-4" strokeWidth={1.9} />,
         onSelect: handleDeletePaperFromContextMenu,
@@ -970,7 +967,7 @@ function LiteratureLibraryView({
       const categoryPapers = await resolveCategoryPapersForExport(
         category,
         demoLibrary?.papers,
-        (categoryId) => (libraryService.listAllLibraryPapers ? libraryService.listAllLibraryPapers({ categoryId }) : Promise.resolve([])),
+        (categoryId) => libraryService.listAllLibraryPapers({ categoryId }),
       );
       setCitationExportState({ papers: categoryPapers, category });
     } catch (nextError) {
@@ -979,6 +976,12 @@ function LiteratureLibraryView({
       setStatusMessage(message);
     }
   }, [demoLibrary?.papers, l, setError, setStatusMessage]);
+
+  const userCategory = catalog.selectedCategory && !catalog.selectedCategory.isSystem && !activeSavedViewId
+    ? catalog.selectedCategory : null;
+  const requestCategoryRemoval = (paperIds: string[]) => {
+    if (userCategory && paperIds.length) setConfirmDialog({ kind: 'remove-from-category', category: userCategory, paperIds });
+  };
 
   const batchMoreMenuEntries = (): MenuEntry[] => {
     const runWithSelected = (action: (resolved: LiteraturePaper[]) => void) => {
@@ -999,13 +1002,17 @@ function LiteratureLibraryView({
       [null, l('清除分档', 'Clear Tier')],
     ];
     const ragModes: Array<[RagBatchMode, string]> = [
-      ['missing', l('RAG 索引：补建未建立', 'RAG Index: Build missing')],
-      ['failed', l('RAG 索引：重试失败', 'RAG Index: Retry failed')],
-      ['stale', l('RAG 索引：更新过期', 'RAG Index: Update stale')],
-      ['parse-updated', l('RAG 索引：检查解析更新并刷新', 'RAG Index: Refresh parse-updated')],
-      ['rebuild', l('RAG 索引：重建全部', 'RAG Index: Rebuild all')],
+      ['missing', l('本地知识库：补建未建立', 'Local knowledge base: Build missing')],
+      ['failed', l('本地知识库：重试失败', 'Local knowledge base: Retry failed')],
+      ['stale', l('本地知识库：更新过期', 'Local knowledge base: Update stale')],
+      ['parse-updated', l('本地知识库：检查解析更新并刷新', 'Local knowledge base: Refresh parse-updated')],
+      ['rebuild', l('本地知识库：重建全部', 'Local knowledge base: Rebuild all')],
     ];
     return [
+      ...(userCategory ? [{
+        id: 'batch-delete-permanently', label: l('永久删除选中文献…', 'Permanently delete selected papers…'),
+        disabled: demoMode || batchWorking, onSelect: batch.handleBatchDeletePapers,
+      }] : []),
       { id: 'batch-favorite', label: l('收藏', 'Favorite'), disabled: batchWorking, onSelect: () => { void batch.handleBatchSetFavorite(true); } },
       { id: 'batch-export-citations', label: l('导出多格式引文…', 'Export Citations…'), disabled: batchWorking, onSelect: handleOpenBatchCitationExport },
       ...(onBatchTranslatePaperTitles ? [{
@@ -1036,6 +1043,12 @@ function LiteratureLibraryView({
       ] : []),
       { type: 'separator', id: 'batch-files-separator' },
       { id: 'batch-translated-pdf-language', label: l('设置译版语言', 'Set translated PDF language'), disabled: batchWorking || demoMode, onSelect: () => { void batch.handleBeginBatchTranslatedPdfLanguage(); } },
+      { id: 'batch-check-pdfs', label: l('PDF 批量校验…', 'Batch PDF check…'), disabled: batchWorking || demoMode,
+        onSelect: () => {
+          setQualitySelection([...paperSelectionRef.current.ids]);
+          setResearch('pdf-quality');
+        },
+      },
       { id: 'batch-normalize-filenames', label: l('规范化文件名…', 'Normalize Filenames…'), disabled: batchWorking || demoMode, onSelect: () => { void batch.handleOpenBatchPdfNormalizeDialog(); } },
     ];
   };
@@ -1087,6 +1100,7 @@ function LiteratureLibraryView({
       onRestorePaperSelection={setSelectedPaperId}
       actionState={selectedPaper ? paperActionStates[selectedPaper.id] ?? null : null}
       onRunMineruParse={onRunMineruParse}
+      lookupParagraphTranslation={active ? lookupParagraphTranslation : undefined}
       onTranslatePaper={onTranslatePaper}
       onTranslatePaperTitle={onTranslatePaperTitle}
       onGenerateTranslatedPdf={(paper) => void metadataJobs.handleGenerateTranslatedPdf(paper)}
@@ -1178,88 +1192,86 @@ function LiteratureLibraryView({
         {selectedCount > 0 ? (
           <div
             data-library-batch-bar
-            className="flex flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-[var(--pq-border)] bg-[var(--pq-accent-soft)] px-3 py-1.5"
+            className="flex flex-nowrap items-center gap-1.5 overflow-hidden border-b border-[var(--pq-border)] bg-[var(--pq-accent-soft)] px-3 py-1.5"
           >
             <span className="shrink-0 whitespace-nowrap text-xs font-semibold text-[var(--pq-accent)]">
               {l(`已选 ${selectedCount} 篇`, `${selectedCount} selected`)}
             </span>
             <div className="mx-0.5 h-4 w-px shrink-0 bg-[var(--pq-border)]" />
-            <select
-              value=""
-              disabled={batchWorking}
-              onChange={(event) => {
-                const categoryId = event.target.value;
-                event.target.value = '';
-                if (categoryId) {
-                  void batch.handleBatchMoveToCategory(categoryId);
-                }
-              }}
-              aria-label={l('移动到分类', 'Move to category')}
-              className="pq-input h-7 max-w-[112px] shrink-0 px-2 text-xs disabled:opacity-50"
-              title={l('移动到分类', 'Move to category')}
-            >
-              <option value="">{l('移动到分类…', 'Move to…')}</option>
-              {flatCategories
-                .filter((category) => !category.isSystem)
-                .map((category) => (
-                  <option key={category.id} value={category.id}>
-                    {category.name}
-                  </option>
-                ))}
-            </select>
-            <button
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+              <select
+                value=""
+                disabled={batchWorking}
+                onChange={(event) => {
+                  const categoryId = event.target.value;
+                  event.target.value = '';
+                  if (categoryId) {
+                    void batch.handleBatchMoveToCategory(categoryId);
+                  }
+                }}
+                aria-label={l('添加到分类', 'Add to category')}
+                className="pq-input h-7 max-w-[112px] shrink-0 px-2 text-xs disabled:opacity-50"
+                title={l('添加到分类', 'Add to category')}
+              >
+                <option value="">{l('添加到分类…', 'Add to…')}</option>
+                {flatCategories
+                  .filter((category) => !category.isSystem)
+                  .map((category) => (
+                    <option key={category.id} value={category.id}>
+                      {'\u00a0\u00a0'.repeat(Math.min(category.depth, 6))}{category.name}
+                    </option>
+                  ))}
+              </select>
+              <Button size="sm"
+                type="button"
+                disabled={batchWorking || demoMode}
+                onClick={batch.handleBatchIncludeRag}
+              >
+                {l('加入本地知识库', 'Include in KB')}
+              </Button>
+              <Button size="sm"
+                type="button"
+                disabled={batchWorking || demoMode}
+                onClick={batch.handleBatchExcludeRag}
+              >
+                {l('移出本地知识库', 'Exclude from KB')}
+              </Button>
+              <Button size="sm" disabled={batchWorking || demoMode} onClick={() => setResearch('matrix')}>{l('对比矩阵', 'Compare')}</Button>
+              <Button size="sm" type="button" data-batch-export-citations disabled={batchWorking} onClick={handleOpenBatchCitationExport}>
+                {l('导出引文', 'Cite')}
+              </Button>
+              <Button size="sm"
+                type="button"
+                data-batch-more-actions
+                disabled={batchWorking}
+                aria-haspopup="menu"
+                aria-expanded={Boolean(batchMoreMenu)}
+                onClick={(event) => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  setBatchMoreMenu((current) => (
+                    current ? null : { x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget }
+                  ));
+                }}
+              >
+                <span>{l('更多批量操作', 'More batch actions')}</span>
+                <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={2} />
+              </Button>
+            </div>
+            <Button size="sm"
               type="button"
               disabled={batchWorking || demoMode}
-              onClick={batch.handleBatchIncludeRag}
-              className="pq-button !h-7 shrink-0 whitespace-nowrap px-2 text-xs disabled:opacity-50"
+              onClick={() => userCategory ? requestCategoryRemoval(paperSelectionRef.current.ids) : batch.handleBatchDeletePapers()}
+              className="text-[var(--pq-danger)]"
             >
-              {l('加入知识库', 'Include in KB')}
-            </button>
-            <button
-              type="button"
-              disabled={batchWorking || demoMode}
-              onClick={batch.handleBatchExcludeRag}
-              className="pq-button !h-7 shrink-0 whitespace-nowrap px-2 text-xs disabled:opacity-50"
-            >
-              {l('移出知识库', 'Exclude from KB')}
-            </button>
-            <button className="pq-button text-xs" disabled={batchWorking || demoMode || selectedCount < 2} onClick={() => setResearch('matrix')}>{l('对比矩阵', 'Compare')}</button>
-            <button type="button" data-batch-export-citations disabled={batchWorking} onClick={handleOpenBatchCitationExport} className="pq-button !h-7 shrink-0 whitespace-nowrap px-2 text-xs disabled:opacity-50">
-              {l('导出引文', 'Cite')}
-            </button>
-            <button
-              type="button"
-              data-batch-more-actions
-              disabled={batchWorking}
-              aria-haspopup="menu"
-              aria-expanded={Boolean(batchMoreMenu)}
-              onClick={(event) => {
-                const rect = event.currentTarget.getBoundingClientRect();
-                setBatchMoreMenu((current) => (
-                  current ? null : { x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget }
-                ));
-              }}
-              className="pq-button !h-7 shrink-0 whitespace-nowrap px-2 text-xs disabled:opacity-50"
-            >
-              <span>{l('更多批量操作', 'More batch actions')}</span>
-              <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={2} />
-            </button>
-            <button
-              type="button"
-              disabled={batchWorking}
-              onClick={batch.handleBatchDeletePapers}
-              className="pq-button !h-7 shrink-0 whitespace-nowrap px-2 text-xs text-[var(--pq-danger)] disabled:opacity-50"
-            >
-              {l('删除', 'Delete')}
-            </button>
-            <button
+              {userCategory ? l('移出分类', 'Remove') : l('删除', 'Delete')}
+            </Button>
+            <Button size="sm"
               type="button"
               disabled={batchWorking}
               onClick={clearMultiSelection}
-              className="pq-button !h-7 shrink-0 whitespace-nowrap px-2 text-xs disabled:opacity-50"
             >
               {l('取消选择', 'Clear')}
-            </button>
+            </Button>
           </div>
         ) : null}
         {responsiveLayout.detailsAsDrawer && (selectedPaper || selectedCount >= 2) ? (
@@ -1272,16 +1284,15 @@ function LiteratureLibraryView({
                 ? l(`已选择 ${selectedCount} 篇文献`, `${selectedCount} papers selected`)
                 : selectedPaper?.title}
             </span>
-            <button
-              type="button"
+            <Button
+              size="sm"
               data-library-open-details-drawer
               aria-expanded={detailsDrawerOpen}
               onClick={() => setDetailsDrawerOpen((open) => !open)}
-              className="pq-button !h-7 shrink-0 whitespace-nowrap px-2.5 text-xs"
             >
               <PanelRightOpen aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
               <span>{detailsDrawerOpen ? l('收起详情', 'Hide details') : l('查看详情', 'Details')}</span>
-            </button>
+            </Button>
           </div>
         ) : null}
         {ragIndexRunning && ragIndexProgress ? (
@@ -1293,27 +1304,27 @@ function LiteratureLibraryView({
               )}
               {ragIndexProgress.currentLabel ? ` · ${ragIndexProgress.currentLabel}` : ''}
             </span>
-            <button
-              type="button"
+            <Button
               onClick={onToggleRagIndexPause}
               disabled={!onToggleRagIndexPause}
-              className="pq-button !h-7 px-2 text-xs disabled:opacity-50"
+              className="disabled:opacity-50"
             >
               {ragIndexPaused ? l('继续', 'Resume') : l('暂停', 'Pause')}
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
               onClick={onCancelRagIndex}
               disabled={!onCancelRagIndex}
-              className="pq-button !h-7 px-2 text-xs disabled:opacity-50"
+              className="disabled:opacity-50"
             >
               {l('取消', 'Cancel')}
-            </button>
+            </Button>
           </div>
         ) : null}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {rapid && <div role="status" className="px-3 text-xs text-[var(--pq-accent)]">{l('快速分拣 · 1–3 分档 · 4 参考 · 5 归档 · 0 清除', 'Rapid triage · 1–3 tiers · 4 reference · 5 archive · 0 clear')}</div>}
           <LiteraturePaperList
+            rapid={rapid}
+            customCategoryName={userCategory?.name}
             active={active}
             loading={loading}
             working={working}
@@ -1400,7 +1411,7 @@ function LiteratureLibraryView({
             onPointerDown={handleStartDetailsPanelResize}
             onDoubleClick={() => commitDetailsPanelWidth(DETAILS_PANEL_DEFAULT_WIDTH)}
             data-library-resize-handle="details"
-            className="absolute bottom-0 top-0 z-40 w-4 -translate-x-1/2 cursor-col-resize touch-none bg-transparent hover:bg-[color-mix(in_srgb,var(--pq-accent)_4%,transparent)] group-data-[pane-resizing-axis=details]/library:!bg-[color-mix(in_srgb,var(--pq-accent)_10%,transparent)]"
+            className="absolute bottom-0 top-0 z-40 w-4 translate-x-1/2 cursor-col-resize touch-none bg-transparent hover:bg-[color-mix(in_srgb,var(--pq-accent)_4%,transparent)] group-data-[pane-resizing-axis=details]/library:!bg-[color-mix(in_srgb,var(--pq-accent)_10%,transparent)]"
             style={{
               right: 'calc(var(--library-details-width) - 1px)',
               touchAction: 'none',
@@ -1415,14 +1426,15 @@ function LiteratureLibraryView({
             data-library-details-backdrop
             aria-hidden="true"
             onClick={() => setDetailsDrawerOpen(false)}
-            className="absolute inset-0 z-20 bg-[var(--pq-overlay-soft)]"
+            className="absolute inset-0 z-50 bg-[var(--pq-overlay-soft)]"
           />
           <div
             ref={detailsDrawerRef}
-            role="complementary"
+            role="dialog"
+            aria-modal="true"
             aria-label={selectedCount >= 2 ? l('批量操作', 'Batch Operations') : l('文献详情', 'Paper Details')}
             data-library-details-drawer
-            className="absolute inset-y-0 right-0 z-30 flex min-h-0 flex-col border-l border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
+            className="absolute inset-y-0 right-0 z-[51] flex min-h-0 flex-col border-l border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
             style={{
               width: `${responsiveLayout.drawerWidth}px`,
               maxWidth: 'calc(100% - 12px)',
@@ -1433,16 +1445,15 @@ function LiteratureLibraryView({
               <span className="truncate text-xs font-semibold text-[var(--pq-text)]">
                 {selectedCount >= 2 ? l('批量操作', 'Batch Operations') : l('文献详情', 'Paper Details')}
               </span>
-              <button
-                type="button"
+              <IconButton size="sm"
                 data-library-close-details-drawer
                 onClick={() => setDetailsDrawerOpen(false)}
                 aria-label={l('关闭详情面板', 'Close details panel')}
                 title={l('关闭详情面板', 'Close details panel')}
-                className="pq-icon-button !h-7 !w-7 shrink-0"
+
               >
                 <X className="h-4 w-4" strokeWidth={2} />
-              </button>
+              </IconButton>
             </div>
             <div className="min-h-0 flex-1 overflow-hidden">
               {detailsPaneContent}
@@ -1486,6 +1497,7 @@ function LiteratureLibraryView({
         />
       ) : null}
 
+      {research === 'pdf-quality' && <PdfBatchQualityDialog selectedPaperIds={qualitySelection} onClose={closeResearch} />}
       {research === 'matrix' && <ComparisonMatrixModal paperIds={multiSelectedPaperIds} onClose={closeResearch} />}
       {research === 'analytics' && <ReadingAnalyticsModal onClose={closeResearch} />}
       {research === 'missing' && <MissingCitedPapersModal onClose={closeResearch} />}
@@ -1522,6 +1534,7 @@ function LiteratureLibraryView({
       />
 
       {metadataJobs.translatedPdfAttachDraft ? <TranslatedPdfLanguageConfirmDialog
+        replacing={Boolean(paperTranslatedPdfAttachment(metadataJobs.translatedPdfAttachDraft.paper, libraryStorageDir))}
         paperTitle={metadataJobs.translatedPdfAttachDraft.paper.title}
         fileName={getFileNameFromPath(metadataJobs.translatedPdfAttachDraft.sourcePath)}
         busy={paperSaving}
@@ -1667,8 +1680,13 @@ function LiteratureLibraryView({
 
       <LibraryConfirmDialog
         open={confirmDialog !== null}
+        deleteFiles={confirmDialog?.kind === 'delete-paper' || confirmDialog?.kind === 'delete-papers' ? confirmDialog.deleteFiles : undefined}
+        onDeleteFilesChange={deleteFiles => setConfirmDialog(current =>
+          current?.kind === 'delete-paper' || current?.kind === 'delete-papers' ? { ...current, deleteFiles } : current)}
         title={
-          confirmDialog?.kind === 'delete-category'
+          confirmDialog?.kind === 'remove-from-category'
+            ? l('从当前分类移出', 'Remove from this category')
+            : confirmDialog?.kind === 'delete-category'
             ? l('删除分类', 'Delete Category')
             : confirmDialog?.kind === 'remove-translated-pdf'
               ? l('移除翻译版 PDF', 'Remove Translated PDF')
@@ -1681,21 +1699,15 @@ function LiteratureLibraryView({
                     : l('删除文献', 'Delete Paper')
         }
         description={
-          confirmDialog?.kind === 'delete-category'
+          confirmDialog?.kind === 'remove-from-category'
+            ? l(`移除所选 ${confirmDialog.paperIds.length} 篇文献与「${confirmDialog.category.name}」的直接分类关系？子分类、其他分类、记录和附件均保留。`, `Remove direct membership in "${confirmDialog.category.name}" for ${confirmDialog.paperIds.length} selected papers? Subcategory and other memberships, records and files are preserved.`)
+            : confirmDialog?.kind === 'delete-category'
             ? l(`删除分类“${confirmDialog.category.name}”及其所有子分类？这只会移除分类关系，不会删除磁盘上的 PDF 文件。`, `Delete category "${confirmDialog.category.name}" and all subcategories? This only removes category relations and does not delete PDF files on disk.`,
               )
             : confirmDialog?.kind === 'delete-papers'
-              ? confirmDialog.deleteFiles
-                ? l(`从所有文献中删除选中的 ${confirmDialog.paperIds.length} 篇文献？这也会删除磁盘上的 PDF 文件。`, `Delete the selected ${confirmDialog.paperIds.length} papers from All Papers? This will also delete PDF files from disk.`,
-                  )
-                : l(`删除选中的 ${confirmDialog.paperIds.length} 篇文献记录？磁盘上的 PDF 文件不会被删除。`, `Delete the records of the selected ${confirmDialog.paperIds.length} papers? PDF files on disk will not be deleted.`,
-                  )
-            : confirmDialog?.kind === 'delete-paper'
-              ? confirmDialog.deleteFiles
-                ? l(`从所有文献中删除“${confirmDialog.paper.title}”？这也会删除磁盘上的 PDF 文件。`, `Delete "${confirmDialog.paper.title}" from All Papers? This will also delete PDF files from disk.`,
-                  )
-                : l(`删除“${confirmDialog.paper.title}”的文献记录？磁盘上的 PDF 文件不会被删除。`, `Delete the paper record for "${confirmDialog.paper.title}"? PDF files on disk will not be deleted.`,
-                  )
+              ? l(`永久删除选中的 ${confirmDialog.paperIds.length} 篇文献记录？`, `Permanently delete ${confirmDialog.paperIds.length} selected records?`)
+              : confirmDialog?.kind === 'delete-paper'
+                ? l(`永久删除「${confirmDialog.paper.title}」的文献记录？`, `Permanently delete the record for "${confirmDialog.paper.title}"?`)
               : confirmDialog?.kind === 'remove-translated-pdf'
                 ? l(`移除“${confirmDialog.paper.title}”的翻译版 PDF（${confirmDialog.fileName}）？文献库中的副本文件会被删除，原始 PDF 不受影响。`, `Remove the translated PDF (${confirmDialog.fileName}) for "${confirmDialog.paper.title}"? The stored copy will be deleted. The original PDF is not affected.`,
                   )
@@ -1717,7 +1729,7 @@ function LiteratureLibraryView({
                       : ''
         }
         confirmLabel={
-          confirmDialog?.kind === 'batch-rag-index'
+          confirmDialog?.kind === 'remove-from-category' ? l('移出分类', 'Remove') : confirmDialog?.kind === 'batch-rag-index'
             ? l('开始索引', 'Start indexing')
             : confirmDialog?.kind === 'clear-paper-rag-index'
               ? l('清除索引', 'Clear index')
@@ -1735,6 +1747,11 @@ function LiteratureLibraryView({
         }}
         onConfirm={() => {
           if (!confirmDialog) {
+            return;
+          }
+
+          if (confirmDialog.kind === 'remove-from-category') {
+            void batch.removeFromCategory(confirmDialog.category, confirmDialog.paperIds);
             return;
           }
 

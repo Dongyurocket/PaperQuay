@@ -1,13 +1,14 @@
+import type { UpdateLibraryPaperRequest } from '../../../services/library';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  BookOpenText, ChevronDown, Copy, ExternalLink, FileText, Languages,
+  BookOpenText, Check, X, ChevronDown, Copy, ExternalLink, FileText, Languages,
   MoreHorizontal, Pencil, Star, Trash2,
 } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { useWheelScrollDelegate } from '../../../hooks/useWheelScrollDelegate';
 import type {
   LibraryTagCount, LiteratureCategory, LiteraturePaper, LiteraturePaperTaskState,
-  PaperTier, UpdatePaperRequest,
+  PaperTier,
 } from '../../../types/library';
 import type { PdfReadingHeatmap } from '../../../types/reader';
 import { loadPaperHistory, PAPER_READING_HEATMAP_UPDATED_EVENT } from '../../../utils/paperHistory';
@@ -31,7 +32,7 @@ import PaperRagPanel from '../details/PaperRagPanel';
 import type { RagPaperAction } from '../ragActions';
 import { loadPaperDetailsSections, persistPaperDetailsSections, type PaperDetailsSectionKey, type PaperDetailsSectionState } from '../details/paperDetailsSections';
 import { parsePaperOverviewForDisplay } from '../details/paperOverviewPresentation';
-import { buildPaperDraftUpdateRequest, createPaperDetailsDraft, hasDuplicateCitationKey, paperDraftChanged, validatePaperDraft, normalizeDoi, type PaperDetailsDraft, type PaperDraftErrors } from '../details/paperDetailsDraft';
+import { buildPaperDraftUpdateRequest, createPaperDetailsDraft, hasDuplicateCitationKey, paperDraftChanged, validatePaperDraft, translatedError, normalizeDoi, type PaperDetailsDraft, type PaperDraftErrors } from '../details/paperDetailsDraft';
 import PaperEditForm from '../details/PaperEditForm';
 import PaperDetailsStatusBar from '../details/PaperDetailsStatusBar';
 import MetadataRecognitionDialog from '../details/MetadataRecognitionDialog';
@@ -40,9 +41,9 @@ import LiteratureReadingTimeChart from './LiteratureReadingTimeChart';
 import RetainPdfTranslationPanel from './RetainPdfTranslationPanel';
 import type { AttachmentRebuild } from '../hooks/useAttachmentRebuild';
 import PaperAttachments, { type AttachmentIntent } from './PaperAttachments';
+import type { ParagraphTranslationLookup } from '../paragraphTranslationStatus';
 import { primaryPdf } from '../attachmentChange';
-import { PdfQualityPanel } from './PdfQualityPanel';
-import { PdfLocatorPanel } from './PdfLocatorPanel';
+import { Button, IconButton } from '../../../ui/button';
 import { Dialog } from '../../../ui/dialog';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import { toast } from '../../../ui/toast';
@@ -61,10 +62,11 @@ interface LiteraturePaperDetailsProps {
   mineruCacheDir?: string;
   autoLoadSiblingJson?: boolean;
   onOpenPaper: (paper: LiteraturePaper) => void;
-  onSavePaper: (request: UpdatePaperRequest, categoryIds?: string[]) => Promise<LiteraturePaper | void>;
+  onSavePaper: (request: UpdateLibraryPaperRequest, categoryIds?: string[]) => Promise<LiteraturePaper | void>;
   onRestorePaperSelection: (paperId: string | null) => void;
   actionState?: LiteraturePaperTaskState | null;
   onRunMineruParse?: (paper: LiteraturePaper) => void;
+  lookupParagraphTranslation?: ParagraphTranslationLookup;
   onTranslatePaper?: (paper: LiteraturePaper) => void;
   onTranslatePaperTitle?: (paper: LiteraturePaper) => Promise<string | null>;
   onGenerateTranslatedPdf?: (paper: LiteraturePaper) => void;
@@ -90,7 +92,7 @@ interface LiteraturePaperDetailsProps {
   onNormalizeTranslatedPdfNames?: (paper: LiteraturePaper) => void;
 }
 
-type InlineFieldKey = 'title' | 'year' | 'doi';
+type InlineFieldKey = 'title' | 'titleZh' | 'year' | 'doi';
 interface MenuPosition { x: number; y: number; anchor: HTMLButtonElement; entries: MenuEntry[] }
 
 // 详情面板快捷键的可测试 DOM 视图：只依赖 hidden/布局/包含关系，
@@ -165,13 +167,19 @@ function DetailsSection({
   );
 }
 
+function sameCategoryIds(left: string[], right: string[]) {
+  const ids = new Set(left);
+  return ids.size === right.length && right.every(id => ids.has(id));
+}
+
 function InlineEditor({
-  label, value, active, draftValue, error, onBegin, onChange, onCommit, onCancel,
+  label, value, active, draftValue, disabled, error, onBegin, onChange, onCommit, onCancel,
 }: {
   label: string;
   value: string;
   active: boolean;
   draftValue: string;
+  disabled: boolean;
   error?: string;
   onBegin: () => void;
   onChange: (value: string) => void;
@@ -181,20 +189,25 @@ function InlineEditor({
   const l = useLocaleText();
   if (active) {
     return (
-      <label className="min-w-0">
+      <span className="inline-flex w-full min-w-0 flex-wrap items-center gap-1" onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget) && draftValue === value) onCancel();
+      }}>
         <span className="sr-only">{label}</span>
-        <input autoFocus value={draftValue} aria-invalid={Boolean(error)} onChange={(event) => onChange(event.target.value)} onKeyDown={(event) => {
+        <input autoFocus aria-label={label} disabled={disabled} value={draftValue} aria-invalid={Boolean(error)} onChange={(event) => onChange(event.target.value)} onKeyDown={(event) => {
           if (event.key === 'Enter' && !isImeComposing(event)) { event.preventDefault(); onCommit(); }
           if (event.key === 'Escape') { event.preventDefault(); onCancel(); }
-        }} className="pq-input h-8 w-full px-2 text-sm" />
-        {error ? <span className="mt-1 block text-xs text-[var(--pq-danger)]">{error}</span> : null}
+        }} className="pq-input h-8 min-w-12 flex-1 px-2 text-sm" />
+        <IconButton size="sm" disabled={disabled} aria-label={l('保存', 'Save')} onClick={onCommit}><Check className="h-4 w-4" /></IconButton>
+        <IconButton size="sm" disabled={disabled} aria-label={l('取消', 'Cancel')} onClick={onCancel}><X className="h-4 w-4" /></IconButton>
+        {error ? <span role="alert" className="mt-1 block text-xs text-[var(--pq-danger)]">{error}</span> : null}
         <span className="sr-only">{l('按 Enter 保存，按 Esc 取消', 'Press Enter to save or Esc to cancel')}</span>
-      </label>
+      </span>
     );
   }
+  const displayValue = value.trim() || l('未设置', 'Not set');
   return (
-    <button type="button" onClick={onBegin} title={l(`编辑${label}`, `Edit ${label}`)} className="group inline-flex max-w-full items-center gap-1 text-left hover:text-[var(--pq-accent)]">
-      <span className="truncate">{value || l('未设置', 'Not set')}</span>
+    <button type="button" disabled={disabled} onClick={onBegin} aria-label={l(`编辑${label}，${displayValue}`, `Edit ${label}, ${displayValue}`)} title={l(`编辑${label}`, `Edit ${label}`)} className="group inline-flex max-w-full items-center gap-1 text-left hover:text-[var(--pq-accent)]">
+      <span title={displayValue} className="line-clamp-3 [overflow-wrap:anywhere]">{displayValue}</span>
       <Pencil className="h-3 w-3 shrink-0 opacity-0 group-hover:opacity-70" />
     </button>
   );
@@ -217,6 +230,7 @@ export default function LiteraturePaperDetails({
   onRestorePaperSelection,
   actionState = null,
   onRunMineruParse,
+  lookupParagraphTranslation,
   onTranslatePaper,
   onTranslatePaperTitle,
   onGenerateTranslatedPdf,
@@ -256,8 +270,7 @@ export default function LiteraturePaperDetails({
   const [inlineField, setInlineField] = useState<InlineFieldKey | null>(null);
   const [externalNotice, setExternalNotice] = useState<'changed' | 'conflict' | null>(null);
   const [conflictRetry, setConflictRetry] = useState<{
-    request: UpdatePaperRequest;
-    categoryIds?: string[];
+    request: UpdateLibraryPaperRequest;
   } | null>(null);
   const [inlineValue, setInlineValue] = useState('');
   const [inlineError, setInlineError] = useState('');
@@ -266,6 +279,11 @@ export default function LiteraturePaperDetails({
   const pendingHeatmapRefreshRef = useRef(false);
   const paperRef = useRef(paper);
   const draftRef = useRef(draft);
+  const overviewRef = useRef<HTMLDivElement>(null);
+  const inlineFieldRef = useRef(inlineField);
+  inlineFieldRef.current = inlineField;
+  const inlineValueRef = useRef(inlineValue);
+  inlineValueRef.current = inlineValue;
   const editingRef = useRef(editing);
   paperRef.current = paper;
   draftRef.current = draft;
@@ -277,25 +295,33 @@ export default function LiteraturePaperDetails({
     const currentDraft = draftRef.current;
 
     if (selectedPaper?.id === currentPaper?.id) {
-      if (selectedPaper && currentPaper !== selectedPaper) {
-        setPaper(selectedPaper);
-        if (!currentPaper || !currentDraft || !paperDraftChanged(currentPaper, currentDraft)) {
-          setDraft(createPaperDetailsDraft(selectedPaper));
-          setDraftErrors({});
-          setExternalNotice(null);
-        } else {
-          // 外部（MCP/其他窗口）更新了同一篇文献：保留本地编辑，显式提示重载。
-          setExternalNotice('changed');
+      if (selectedPaper && currentPaper && currentPaper !== selectedPaper) {
+        if (editingRef.current || inlineFieldRef.current) {
+          if (selectedPaper.updatedAt !== currentPaper?.updatedAt || !sameCategoryIds(selectedPaper.categoryIds, currentPaper.categoryIds)) {
+            setExternalNotice((notice) => notice ?? 'changed');
+          }
+          return;
         }
+        setPaper(selectedPaper);
+        setDraft(createPaperDetailsDraft(selectedPaper));
+        setDraftErrors({});
+        setExternalNotice(null);
       }
       return;
     }
 
-    if (currentPaper && currentDraft && editingRef.current && paperDraftChanged(currentPaper, currentDraft)) {
+    const field = inlineFieldRef.current;
+    const inlineDirty = field && inlineValueRef.current !== (currentPaper?.[field] ?? '');
+    if (currentPaper && currentDraft && (inlineDirty || (editingRef.current && paperDraftChanged(currentPaper, currentDraft)))) {
       setPendingPaper(selectedPaper);
       setSwitchDialogOpen(true);
       return;
     }
+    setExternalNotice(null);
+    setConflictRetry(null);
+    setOpenMenu(null);
+    setRecognitionOpen(false);
+    setCitationExportOpen(false);
     setPaper(selectedPaper);
     setDraft(selectedPaper ? createPaperDetailsDraft(selectedPaper) : null);
     setDraftErrors({});
@@ -362,17 +388,27 @@ export default function LiteraturePaperDetails({
   const titleDisplay = paper ? resolvePaperTitleDisplay(paper, titleDisplayMode) : null;
 
   const closeEdit = () => {
-    if (paper) setDraft(createPaperDetailsDraft(paper));
+    const latest = selectedPaper?.id === paper?.id ? selectedPaper : paper;
+    setPaper(latest);
+    if (latest) setDraft(createPaperDetailsDraft(latest));
+    setExternalNotice(null);
+    setConflictRetry(null);
     setEditing(false);
     setInlineField(null);
     setInlineError('');
     setDraftErrors({});
   };
 
-  const saveRequest = async (request: UpdatePaperRequest, categoryIds?: string[]) => {
+  const saveRequest = async (request: UpdateLibraryPaperRequest, categoryIds?: string[]) => {
     if (!paper) throw new Error(l('没有选中的文献。', 'No paper is selected.'));
+    const update: UpdateLibraryPaperRequest = categoryIds === undefined ? request : {
+      ...request,
+      expectedCategoryIds: [...paper.categoryIds],
+      ...(!sameCategoryIds(categoryIds, paper.categoryIds) && { categoryIds }),
+    };
     try {
-      const saved = await onSavePaper(request, categoryIds);
+      const saved = await onSavePaper(update, update.categoryIds);
+      if (paperRef.current?.id !== request.paperId) return saved;
       if (saved) {
         setPaper(saved);
         setDraft(createPaperDetailsDraft(saved));
@@ -386,8 +422,8 @@ export default function LiteraturePaperDetails({
       return saved;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error ?? '');
-      if (message.includes('PAPER_CONFLICT')) {
-        setConflictRetry({ request, categoryIds });
+      if (paperRef.current?.id === request.paperId && message.includes('PAPER_CONFLICT')) {
+        setConflictRetry({ request: update });
         setExternalNotice('conflict');
       }
       throw error;
@@ -407,13 +443,29 @@ export default function LiteraturePaperDetails({
   };
 
   const overwriteExternalPaper = async () => {
-    if (!conflictRetry) return;
-    const { expectedUpdatedAt: _ignored, ...request } = conflictRetry.request;
-    await saveRequest(request, conflictRetry.categoryIds);
+    if (!conflictRetry || conflictRetry.request.paperId !== paper?.id || saving) return;
+    if (!selectedPaper || selectedPaper.id !== paper.id) return;
+    const { request } = conflictRetry;
+    const retry = { ...request, expectedUpdatedAt: selectedPaper.updatedAt };
+    if (request.expectedCategoryIds) {
+      retry.expectedCategoryIds = [...selectedPaper.categoryIds];
+      if (request.categoryIds) {
+        const original = new Set(request.expectedCategoryIds);
+        const desired = new Set(request.categoryIds);
+        retry.categoryIds = [...new Set([
+          ...selectedPaper.categoryIds.filter(id => !original.has(id) || desired.has(id)),
+          ...request.categoryIds.filter(id => !original.has(id)),
+        ])];
+      }
+    }
+    await saveRequest(retry);
   };
 
   const switchToPending = () => {
     const target = pendingPaper;
+    setConflictRetry(null);
+    setExternalNotice(null);
+    setOpenMenu(null);
     setPaper(target);
     setDraft(target ? createPaperDetailsDraft(target) : null);
     setDraftErrors({});
@@ -433,6 +485,11 @@ export default function LiteraturePaperDetails({
 
   const saveThenSwitch = async () => {
     if (saving || !paper || !draft) return;
+    if (inlineField) {
+      if (await commitInlineEdit()) switchToPending();
+      else cancelPendingSwitch();
+      return;
+    }
     const errors = validatePaperDraft(draft);
     if (Object.keys(errors).length) {
       setDraftErrors(errors);
@@ -454,6 +511,7 @@ export default function LiteraturePaperDetails({
   };
 
   const startInlineEdit = (key: InlineFieldKey, value: string) => {
+    setConflictRetry(null);
     setInlineField(key);
     setInlineValue(value);
     setInlineError('');
@@ -465,13 +523,16 @@ export default function LiteraturePaperDetails({
     const errors = validatePaperDraft(next);
     const error = errors[inlineField];
     if (error) {
-      setInlineError(error);
+      setInlineError(translatedError(error, l));
       return;
     }
-    const value = inlineField === 'doi' ? (inlineValue.trim() ? normalizeDoi(inlineValue) : null) : inlineField === 'year' ? (inlineValue.trim() || null) : inlineValue.trim() || paper.title;
+    const trimmed = inlineValue.trim();
+    let value: string | null = trimmed || null;
+    if (inlineField === 'doi' && trimmed) value = normalizeDoi(trimmed);
+    if (inlineField === 'title' && !trimmed) value = paper.title;
     try {
-      await saveRequest({ paperId: paper.id, [inlineField]: value }, paper.categoryIds);
-      setInlineField(null);
+      await saveRequest({ paperId: paper.id, expectedUpdatedAt: paper.updatedAt, [inlineField]: value });
+      return true;
     } catch {
       // Parent reports the failure in its shared error channel.
     }
@@ -514,7 +575,7 @@ export default function LiteraturePaperDetails({
             void saveRequestRef.current(buildPaperDraftUpdateRequest(paper, draft), draft.categories).catch(() => {});
           }
         }
-      } else if (event.key === 'Escape' && !recognitionOpen && !switchDialogOpen) {
+      } else if (event.key === 'Escape' && !saving && !recognitionOpen && !switchDialogOpen) {
         event.preventDefault();
         closeEditRef.current();
       }
@@ -522,6 +583,12 @@ export default function LiteraturePaperDetails({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [draft, editing, paper, recognitionOpen, saving, switchDialogOpen]);
+
+  const updateInlineValue = (value: string) => {
+    setInlineValue(value);
+    setInlineError('');
+    setConflictRetry(null);
+  };
 
   const original = paper && primaryPdf(paper);
   const canProcess = Boolean(original && !original.missing);
@@ -535,9 +602,8 @@ export default function LiteraturePaperDetails({
     try {
       const updated = await onSavePaper(
         { paperId: paper.id, expectedUpdatedAt: paper.updatedAt, isFavorite: !paper.isFavorite },
-        paper.categoryIds,
       );
-      if (!updated) return;
+      if (!updated || paperRef.current?.id !== updated.id) return;
       setPaper(updated);
       toast({
         tone: 'success',
@@ -550,15 +616,14 @@ export default function LiteraturePaperDetails({
     }
   };
 
-  const selectTier = async (tier: PaperTier) => {
+  const selectTier = async (tier: PaperTier | null) => {
     if (!paper || saving) return;
-    const nextTier: PaperTier | null = paper.tier === tier ? null : tier;
+    const nextTier = tier;
     try {
       const updated = await onSavePaper(
         { paperId: paper.id, expectedUpdatedAt: paper.updatedAt, tier: nextTier },
-        paper.categoryIds,
       );
-      if (!updated) return;
+      if (!updated || paperRef.current?.id !== updated.id) return;
       setPaper(updated);
       setDraft((current) => (current ? { ...current, tier: updated.tier ?? '' } : current));
       toast({
@@ -587,10 +652,6 @@ export default function LiteraturePaperDetails({
       { id: 'copy-ieee', label: l('复制引用（IEEE）', 'Copy Citation (IEEE)'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(formatIeeeEntry(paper, paper.title), l('引用', 'Citation')) },
       { id: 'copy-bibtex', label: l('复制 BibTeX', 'Copy BibTeX'), icon: <Copy className="h-4 w-4" />, onSelect: () => copy(paperToBibtexEntry(paper), 'BibTeX') },
       { id: 'reidentify', label: l('按 DOI 重新识别…', 'Re-identify by DOI…'), icon: <Languages className="h-4 w-4" />, disabled: saving || editing || inlineField !== null, onSelect: () => setRecognitionOpen(true) },
-      { type: 'separator', id: 'paper-menu-rag-separator' },
-      { id: 'toggle-rag', label: paper.ragEnabled === false ? l('加入本地知识库', 'Include in Local Knowledge Base') : l('移出本地知识库', 'Exclude from Local Knowledge Base'), disabled: !onSetRagMembership || ragMembershipBusy, icon: <FileText className="h-4 w-4" />, onSelect: () => {
-        onSetRagMembership?.(paper, paper.ragEnabled === false);
-      } },
       ...fileLocationEntries,
       { id: 'normalize-pdf-filenames', label: l('规范化 PDF 文件名…', 'Normalize PDF Filenames…'), icon: <FileText className="h-4 w-4" />, disabled: !onNormalizePdfNames, onSelect: () => onNormalizePdfNames?.(paper) },
       { type: 'separator', id: 'paper-menu-delete-separator' },
@@ -607,77 +668,65 @@ export default function LiteraturePaperDetails({
     );
   }
 
+  const retryBase = conflictRetry?.request;
+  const hasFreshSnapshot = selectedPaper?.id === paper.id && (
+    selectedPaper.updatedAt !== (retryBase?.expectedUpdatedAt ?? paper.updatedAt) ||
+    !sameCategoryIds(selectedPaper.categoryIds, retryBase?.expectedCategoryIds ?? paper.categoryIds)
+  );
   const authors = paper.authors.length ? paper.authors : [];
+  const titleField = titleDisplayMode !== 'original' && paper.titleZh?.trim() ? 'titleZh' : 'title';
+  const inlineEditor = (field: InlineFieldKey, label: string, value: string) => (
+    <InlineEditor
+      label={label} value={value} active={inlineField === field}
+      disabled={saving || editing || (inlineField !== null && inlineField !== field)}
+      draftValue={inlineValue} error={inlineError} onChange={updateInlineValue}
+      onBegin={() => startInlineEdit(field, value)}
+      onCommit={() => void commitInlineEdit()} onCancel={closeEdit}
+    />
+  );
   const duplicateCitationKey = hasDuplicateCitationKey(draft.citationKey, citationKeys, paper.id);
 
   return (
-    <aside ref={rootRef} onWheelCapture={handleWheelCapture} className="pq-library-pane relative flex h-full min-h-0 flex-col overflow-hidden border-l">
+    <aside ref={rootRef} onWheelCapture={handleWheelCapture} className="pq-library-pane [container-type:inline-size] [overflow-wrap:anywhere] relative flex h-full min-h-0 flex-col overflow-hidden border-l">
       <div data-wheel-scroll-target className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-y-contain p-3">
         <div className="space-y-3">
           <div className="flex items-start gap-2">
             <div className="min-w-0 flex-1">
               <div className="text-base font-semibold leading-6 text-[var(--pq-text)]">
-                <InlineEditor label={l('标题', 'Title')} value={titleDisplay?.primary ?? paper.title} active={inlineField === 'title'} draftValue={inlineValue} error={inlineError} onBegin={() => startInlineEdit('title', paper.title)} onChange={setInlineValue} onCommit={() => void commitInlineEdit()} onCancel={() => { setInlineField(null); setInlineError(''); }} />
+                {inlineEditor(titleField, l('标题', 'Title'), titleDisplay?.primary ?? paper.title)}
               </div>
               {titleDisplay?.secondary ? <div className="mt-0.5 text-sm leading-5 text-[var(--pq-text-muted)]">{titleDisplay.secondary}</div> : null}
               <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--pq-text-muted)]">
-                <div className="flex flex-wrap items-center gap-x-1.5">
+                <div className="min-w-0">
                   {authors.length ? authors.map((author, index) => {
                     const orcid = normalizeOrcid(author.orcid);
-                    return <span key={author.id} className="inline-flex items-center gap-1" title={author.affiliation ?? undefined}>
-                      {index > 0 ? <span>,</span> : null}{author.name}
-                      {orcid ? <a href={`https://orcid.org/${orcid}`} target="_blank" rel="noreferrer" title={author.affiliation || l('打开 ORCID', 'Open ORCID')} aria-label={l(`${author.name} 的 ORCID`, `${author.name}'s ORCID`)} className="text-[var(--pq-accent)]"><ExternalLink className="h-3 w-3" /></a> : null}
+                    return <span key={author.id} className="inline" title={author.affiliation ?? undefined}>
+                      {author.name}
+                      {orcid ? <a href={`https://orcid.org/${orcid}`} target="_blank" rel="noreferrer" title={author.affiliation || l('打开 ORCID', 'Open ORCID')} aria-label={l(`${author.name} 的 ORCID`, `${author.name}'s ORCID`)} className="text-[var(--pq-accent)]"><ExternalLink className="ml-0.5 inline h-3 w-3" /></a> : null}
+                      {index < authors.length - 1 ? ', ' : ''}
                     </span>;
                   }) : <span>{l('未知作者', 'Unknown Authors')}</span>}
                 </div>
-                <span aria-hidden="true">·</span>
-                <span><InlineEditor label={l('年份', 'Year')} value={paper.year ?? ''} active={inlineField === 'year'} draftValue={inlineValue} error={inlineError} onBegin={() => startInlineEdit('year', paper.year ?? '')} onChange={setInlineValue} onCommit={() => void commitInlineEdit()} onCancel={() => { setInlineField(null); setInlineError(''); }} /></span>
-                {paper.publication ? <><span aria-hidden="true">·</span><span className="max-w-48 truncate">{paper.publication}</span></> : null}
-                {paper.doi ? <><span aria-hidden="true">·</span><span><InlineEditor label="DOI" value={paper.doi} active={inlineField === 'doi'} draftValue={inlineValue} error={inlineError} onBegin={() => startInlineEdit('doi', paper.doi ?? '')} onChange={setInlineValue} onCommit={() => void commitInlineEdit()} onCancel={() => { setInlineField(null); setInlineError(''); }} /></span></> : <button type="button" className="text-[var(--pq-accent)] hover:underline" onClick={() => startInlineEdit('doi', '')}>{l('添加 DOI', 'Add DOI')}</button>}
+                <span className="min-w-0 max-w-full"><span aria-hidden="true" className="mr-1">·</span>{inlineEditor('year', l('年份', 'Year'), paper.year ?? '')}</span>
+                {paper.publication?.trim() ? <span title={paper.publication} className="max-w-48 truncate">· {paper.publication}</span> : null}
+                {paper.doi?.trim() || inlineField === 'doi' ? <span className="min-w-0 max-w-full"><span aria-hidden="true" className="mr-1">·</span>{inlineEditor('doi', 'DOI', paper.doi ?? '')}</span> : <button type="button" disabled={saving || editing || Boolean(inlineField)} className="text-[var(--pq-accent)] hover:underline" onClick={() => startInlineEdit('doi', '')}>{l('添加 DOI', 'Add DOI')}</button>}
               </div>
             </div>
-            <button type="button" disabled={saving} onClick={toggleFavorite} aria-label={paper.isFavorite ? l('取消收藏', 'Remove from favorites') : l('加入收藏', 'Add to favorites')} title={paper.isFavorite ? l('取消收藏', 'Remove from favorites') : l('加入收藏', 'Add to favorites')} className={paper.isFavorite ? 'pq-icon-button h-8 w-8 shrink-0 !text-[var(--pq-warning)]' : 'pq-icon-button h-8 w-8 shrink-0'}>
+            <IconButton size="sm" disabled={saving || editing || Boolean(inlineField)} onClick={toggleFavorite} aria-label={paper.isFavorite ? l('取消收藏', 'Remove from favorites') : l('加入收藏', 'Add to favorites')} title={paper.isFavorite ? l('取消收藏', 'Remove from favorites') : l('加入收藏', 'Add to favorites')} className={paper.isFavorite ? '!text-[var(--pq-warning)]' : ''}>
               <Star className="h-4 w-4" fill={paper.isFavorite ? 'currentColor' : 'none'} />
-            </button>
-            <button type="button" disabled={saving} onClick={(event) => showMoreMenu(event.currentTarget)} aria-label={l('更多文献操作', 'More paper actions')} title={l('更多', 'More')} className="pq-icon-button h-8 w-8 shrink-0"><MoreHorizontal className="h-4 w-4" /></button>
+            </IconButton>
+            <IconButton size="sm" disabled={saving || Boolean(inlineField) || editing} onClick={(event) => showMoreMenu(event.currentTarget)} aria-label={l('更多文献操作', 'More paper actions')} title={l('更多', 'More')}><MoreHorizontal className="h-4 w-4" /></IconButton>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button type="button" disabled={!paperPdfPath(paper, storageDir)} onClick={() => onOpenPaper(paper)} className="pq-button-primary px-3 py-1.5 text-xs"><BookOpenText className="mr-1.5 inline h-3.5 w-3.5" />{l('打开阅读', 'Open Reader')}</button>
-            <button type="button" disabled={saving} onClick={() => { setDraft(createPaperDetailsDraft(paper)); setEditing(true); }} className="pq-button px-3 py-1.5 text-xs"><Pencil className="mr-1.5 inline h-3.5 w-3.5" />{l('编辑', 'Edit')}</button>
-            <button type="button" data-paper-cite-button onClick={() => setCitationExportOpen(true)} className="pq-button px-3 py-1.5 text-xs"><Copy className="mr-1.5 inline h-3.5 w-3.5" />{l('引用', 'Cite')}</button>
-            <div
-              role="group"
-              aria-label={l('文献分档', 'Paper tier')}
-              data-paper-tier-selector
-              className="flex flex-wrap items-center gap-1"
-            >
-              {PAPER_TIERS.map((tier) => {
-                const activeTier = paper.tier === tier;
-                const label = paperTierLabel(tier, l);
-                return (
-                  <button
-                    key={tier}
-                    type="button"
-                    disabled={saving}
-                    data-paper-tier-option={tier}
-                    aria-pressed={activeTier}
-                    aria-label={label}
-                    title={activeTier ? l(`${label}（点击清除）`, `${label} (click to clear)`) : label}
-                    onClick={() => void selectTier(tier)}
-                    className={[
-                      'inline-flex items-center rounded-[var(--pq-radius-sm)] border px-2 py-0.5 text-xs leading-normal transition disabled:opacity-50',
-                      activeTier
-                        ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] font-semibold text-[var(--pq-accent)]'
-                        : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                    ].join(' ')}
-                  >
-                    {tier}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          {!editing && <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="primary" disabled={!paperPdfPath(paper, storageDir)} onClick={() => onOpenPaper(paper)}><BookOpenText className="h-3.5 w-3.5" />{l('打开阅读', 'Open Reader')}</Button>
+            <Button size="sm" disabled={saving || Boolean(inlineField)} onClick={() => { setDraft(createPaperDetailsDraft(paper)); setEditing(true); }}><Pencil className="h-3.5 w-3.5" />{l('编辑', 'Edit')}</Button>
+            <Button size="sm" data-paper-cite-button onClick={() => setCitationExportOpen(true)}><Copy className="h-3.5 w-3.5" />{l('引用', 'Cite')}</Button>
+            <select aria-label={l('文献分档', 'Paper tier')} data-paper-tier-selector className="pq-input h-[var(--pq-control-sm)] max-w-full px-1 text-xs" disabled={saving || Boolean(inlineField)} value={paper.tier ?? ''} onChange={(event) => void selectTier(event.target.value ? event.target.value as PaperTier : null)}>
+              <option value="">{l('未分档', 'Untiered')}</option>
+              {PAPER_TIERS.map((tier) => <option key={tier} value={tier}>{tier === 'ref' ? l('工具参考', 'Reference') : tier === 'archive' ? l('仅存档', 'Archive') : paperTierLabel(tier, l)}</option>)}
+            </select>
+          </div>}
 
           {externalNotice ? (
             <div role="status" className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-warning)] bg-[color-mix(in_srgb,var(--pq-warning)_12%,var(--pq-surface))] px-3 py-2 text-xs text-[var(--pq-text)]">
@@ -692,28 +741,35 @@ export default function LiteraturePaperDetails({
                   : l('重新加载会丢弃当前未保存的编辑。', 'Reloading discards the current unsaved edits.')}
               </div>
               <div className="mt-2 flex flex-wrap gap-2">
-                <button type="button" className="pq-button px-2 py-1 text-xs" onClick={reloadExternalPaper}>
+                <Button size="sm" disabled={saving || (externalNotice === 'conflict' && !hasFreshSnapshot)} onClick={reloadExternalPaper}>
                   {l('重新加载', 'Reload')}
-                </button>
+                </Button>
                 {externalNotice === 'conflict' && conflictRetry ? (
-                  <button type="button" className="pq-button px-2 py-1 text-xs" onClick={() => void overwriteExternalPaper().catch(() => undefined)}>
+                  <Button size="sm" disabled={saving || !hasFreshSnapshot} onClick={() => void overwriteExternalPaper().catch(() => undefined)}>
                     {l('覆盖保存', 'Overwrite')}
-                  </button>
+                  </Button>
                 ) : null}
               </div>
             </div>
           ) : null}
 
-          <PaperDetailsStatusBar
+          {!editing && <PaperDetailsStatusBar
+            key={`status:${paper.id}`}
             paper={paper}
             actionState={actionState}
             paperStatus={paperStatus}
             ragStatus={ragStatus}
-            ragIndexRunning={ragIndexRunning}
+            ragIndexRunning={ragIndexRunning || ragMembershipBusy || ragIndexing}
             storageDir={storageDir}
             onOpenPaper={onOpenPaper}
             onRunMineruParse={canProcess ? onRunMineruParse : undefined}
+            lookupParagraphTranslation={lookupParagraphTranslation}
             onTranslatePaper={canProcess ? onTranslatePaper : undefined}
+            onViewOverview={() => {
+              setSections((current) => ({ ...current, overview: false }));
+              overviewRef.current?.scrollIntoView?.({ block: 'start' });
+              overviewRef.current?.focus();
+            }}
             onGenerateSummary={onGenerateSummary}
             onSetRagMembership={onSetRagMembership}
             onIndexPaperRag={canProcess ? onIndexPaperRag : undefined}
@@ -722,8 +778,75 @@ export default function LiteraturePaperDetails({
             onRemoveTranslatedPdf={() => translatedAction('remove')}
             onSetTranslatedPdfLanguage={() => translatedAction('update-translation')}
             onNormalizeTranslatedPdfNames={onNormalizeTranslatedPdfNames}
-          />
+          />}
 
+          {editing ? (
+            <div ref={editFormContainerRef} data-paper-edit-form>
+              <PaperEditForm
+                key={paper.id}
+                paper={paper}
+                draft={draft}
+                categories={categories}
+                libraryTags={libraryTags}
+                saving={saving}
+                duplicateCitationKey={duplicateCitationKey}
+                errors={draftErrors}
+                onValidationErrors={setDraftErrors}
+                onDraftChange={(nextDraft) => { setConflictRetry(null); setDraft(nextDraft); setDraftErrors(validatePaperDraft(nextDraft)); }}
+                onSave={saveRequest}
+                onCancel={closeEdit}
+                onTranslateTitle={onTranslatePaperTitle}
+              />
+            </div>
+          ) : (
+            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3">
+              {paper.abstractText ? <DetailsSection title={l('摘要', 'Abstract')} collapsed={sections.abstract} onToggle={() => toggleSection('abstract')}><p className="whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{paper.abstractText}</p></DetailsSection> : null}
+
+              <div ref={overviewRef} tabIndex={-1}>{overviewSections.length > 0 ? <DetailsSection title={l('AI 概览', 'AI Overview')} collapsed={sections.overview} onToggle={() => toggleSection('overview')}>
+                <div className="space-y-3">{overviewSections.map((section, index) => <div key={`${index}:${section.key ?? section.title}`}><h4 className="text-xs font-semibold text-[var(--pq-text)]">{section.title}</h4><p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{section.content}</p></div>)}</div>
+              </DetailsSection> : <Button size="sm" variant="ghost" disabled={!onGenerateSummary || actionState?.status === 'running'} onClick={() => onGenerateSummary?.(paper)}><FileText className="h-3.5 w-3.5" />{l('生成 AI 概览', 'Generate AI overview')}</Button>}
+              </div>
+              <DetailsSection title={l('题录信息', 'Information')} collapsed={sections.information} onToggle={() => toggleSection('information')}>
+                <dl className="grid gap-x-4 gap-y-2 text-xs [@container(min-width:400px)]:grid-cols-2">
+                  <div><dt className="text-[var(--pq-text-faint)]">{l('类型', 'Type')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{itemTypeLabel(paper.itemType || 'journalArticle', l)}</dd></div>
+                  <div><dt className="text-[var(--pq-text-faint)]">{l('出版物 / 机构', 'Publication / Institution')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{paper.institution || paper.publisher || paper.publication || l('未设置', 'Not set')}</dd></div>
+                  {paper.volume || paper.issue || paper.pages ? <div className="[@container(min-width:400px)]:col-span-2"><dt className="text-[var(--pq-text-faint)]">{l('卷期页', 'Volume, Issue, Pages')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{[paper.volume && `${l('卷', 'Vol.')} ${paper.volume}`, paper.issue && `${l('期', 'Issue')} ${paper.issue}`, paper.pages && `${l('页', 'pp.')} ${paper.pages}`].filter(Boolean).join(' · ')}</dd></div> : null}
+                  {paper.issn || paper.isbn ? <div className="[@container(min-width:400px)]:col-span-2 text-[var(--pq-text-muted)]">{paper.issn ? `ISSN ${paper.issn}` : ''}{paper.issn && paper.isbn ? ' · ' : ''}{paper.isbn ? `ISBN ${paper.isbn}` : ''}</div> : null}
+                  {paper.language ? <div><dt className="text-[var(--pq-text-faint)]">{l('论文语言', 'Paper Language')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{paper.language}</dd></div> : null}
+                  {paper.citationKey ? <div><dt className="text-[var(--pq-text-faint)]">{l('引用键', 'Citation Key')}</dt><dd className="mt-0.5 font-mono text-[var(--pq-text)]">{paper.citationKey}</dd></div> : null}
+                  {paper.doi ? <div className="[@container(min-width:400px)]:col-span-2"><dt className="text-[var(--pq-text-faint)]">DOI</dt><dd className="mt-0.5 break-all"><a href={`https://doi.org/${normalizeDoi(paper.doi) ?? paper.doi}`} target="_blank" rel="noreferrer" className="text-[var(--pq-accent)] hover:underline">{paper.doi}</a></dd></div> : null}
+                  {paper.url ? <div className="[@container(min-width:400px)]:col-span-2"><dt className="text-[var(--pq-text-faint)]">URL</dt><dd className="mt-0.5 break-all"><a href={paper.url} target="_blank" rel="noreferrer" className="text-[var(--pq-accent)] hover:underline">{paper.url}</a></dd></div> : null}
+                </dl>
+              </DetailsSection>
+
+              {paper.keywords.length || paper.tags.length ? <DetailsSection title={l('关键词与标签', 'Keywords & Tags')} collapsed={sections.keywords} onToggle={() => toggleSection('keywords')}>
+                <div className="flex flex-wrap gap-1.5">
+                  {paper.keywords.map((keyword) => (
+                    <span key={keyword} data-paper-detail-keyword className="pq-chip inline-flex items-center px-2 py-0.5 text-xs leading-normal">
+                      {keyword}
+                    </span>
+                  ))}
+                  {paper.tags.map((tag) => (
+                    <span key={tag.id} data-paper-detail-tag className="inline-flex items-center rounded-[var(--pq-radius-sm)] border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2 py-0.5 text-xs leading-normal text-[var(--pq-accent)]">
+                      {tag.name}
+                    </span>
+                  ))}
+                </div>
+              </DetailsSection> : null}
+
+              {paper.userNote || paper.citation ? <DetailsSection title={paper.userNote && paper.citation ? l('备注与引文', 'Notes and citation') : paper.userNote ? l('文献备注', 'Paper notes') : l('引用格式', 'Citation')} collapsed={sections.notes} onToggle={() => toggleSection('notes')}>
+                {paper.userNote ? <p className="whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{paper.userNote}</p> : null}
+                {paper.citation ? <div><Button size="sm" onClick={async () => {
+                  const ok = await copyTextToClipboard(paper.citation!);
+                  toast({ tone: ok ? 'success' : 'error', message: ok ? l('已复制引文', 'Citation copied') : l('复制失败', 'Copy failed') });
+                }}>{l('复制引文', 'Copy citation')}</Button><p className="mt-2 whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{paper.citation}</p></div> : null}
+              </DetailsSection> : null}
+
+              <DetailsSection title={l('阅读统计', 'Reading statistics')} collapsed={sections.readingTime} onToggle={() => toggleSection('readingTime')}>
+                <LiteratureReadingTimeChart heatmap={readingHeatmap} />
+              </DetailsSection>
+            </div>
+          )}
           <PaperAttachments
             key={`attachments:${paper.id}`}
             paper={paper}
@@ -735,8 +858,6 @@ export default function LiteraturePaperDetails({
             onHandled={() => onAttachmentIntent(undefined)}
             onRefresh={onAttachmentRefresh}
           />
-          {!demoMode && <PdfQualityPanel paper={paper} />}
-          {!demoMode && <PdfLocatorPanel paper={paper} />}
 
           <PaperRagPanel
             paper={paper}
@@ -764,75 +885,12 @@ export default function LiteraturePaperDetails({
             onChanged={onRetainPdfChanged}
           />
 
-          {editing ? (
-            <div ref={editFormContainerRef} data-paper-edit-form>
-              <PaperEditForm
-                paper={paper}
-                draft={draft}
-                categories={categories}
-                libraryTags={libraryTags}
-                saving={saving}
-                duplicateCitationKey={duplicateCitationKey}
-                errors={draftErrors}
-                onValidationErrors={setDraftErrors}
-                onDraftChange={(nextDraft) => { setDraft(nextDraft); setDraftErrors(validatePaperDraft(nextDraft)); }}
-                onSave={saveRequest}
-                onCancel={closeEdit}
-                onTranslateTitle={onTranslatePaperTitle}
-              />
-            </div>
-          ) : (
-            <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3">
-              <DetailsSection title={l('信息', 'Information')} collapsed={sections.information} onToggle={() => toggleSection('information')}>
-                <dl className="grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
-                  <div><dt className="text-[var(--pq-text-faint)]">{l('类型', 'Type')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{itemTypeLabel(paper.itemType || 'journalArticle', l)}</dd></div>
-                  <div><dt className="text-[var(--pq-text-faint)]">{l('出版物 / 机构', 'Publication / Institution')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{paper.institution || paper.publisher || paper.publication || l('未设置', 'Not set')}</dd></div>
-                  {paper.volume || paper.issue || paper.pages ? <div className="sm:col-span-2"><dt className="text-[var(--pq-text-faint)]">{l('卷期页', 'Volume, Issue, Pages')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{[paper.volume && `${l('卷', 'Vol.')} ${paper.volume}`, paper.issue && `${l('期', 'Issue')} ${paper.issue}`, paper.pages && `${l('页', 'pp.')} ${paper.pages}`].filter(Boolean).join(' · ')}</dd></div> : null}
-                  {paper.issn || paper.isbn ? <div className="sm:col-span-2 text-[var(--pq-text-muted)]">{paper.issn ? `ISSN ${paper.issn}` : ''}{paper.issn && paper.isbn ? ' · ' : ''}{paper.isbn ? `ISBN ${paper.isbn}` : ''}</div> : null}
-                  {paper.language ? <div><dt className="text-[var(--pq-text-faint)]">{l('论文语言', 'Paper Language')}</dt><dd className="mt-0.5 text-[var(--pq-text)]">{paper.language}</dd></div> : null}
-                  {paper.citationKey ? <div><dt className="text-[var(--pq-text-faint)]">{l('引用键', 'Citation Key')}</dt><dd className="mt-0.5 font-mono text-[var(--pq-text)]">{paper.citationKey}</dd></div> : null}
-                  {paper.doi ? <div className="sm:col-span-2"><dt className="text-[var(--pq-text-faint)]">DOI</dt><dd className="mt-0.5 break-all"><a href={`https://doi.org/${normalizeDoi(paper.doi) ?? paper.doi}`} target="_blank" rel="noreferrer" className="text-[var(--pq-accent)] hover:underline">{paper.doi}</a></dd></div> : null}
-                  {paper.url ? <div className="sm:col-span-2"><dt className="text-[var(--pq-text-faint)]">URL</dt><dd className="mt-0.5 break-all"><a href={paper.url} target="_blank" rel="noreferrer" className="text-[var(--pq-accent)] hover:underline">{paper.url}</a></dd></div> : null}
-                </dl>
-              </DetailsSection>
-
-              {paper.abstractText ? <DetailsSection title={l('摘要', 'Abstract')} collapsed={sections.abstract} onToggle={() => toggleSection('abstract')}><p className="line-clamp-3 whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{paper.abstractText}</p></DetailsSection> : null}
-
-              <DetailsSection title={l('AI 概览', 'AI Overview')} collapsed={sections.overview} onToggle={() => toggleSection('overview')}>
-                {overviewSections.length ? <div className="space-y-3">{overviewSections.map((section, index) => <div key={`${index}:${section.key ?? section.title}`}><h4 className="text-xs font-semibold text-[var(--pq-text)]">{section.title}</h4><p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{section.content}</p></div>)}</div> : <p className="text-xs text-[var(--pq-text-faint)]">{l('生成概览后，结果会显示在这里。', 'The generated overview will appear here.')}</p>}
-              </DetailsSection>
-
-              {paper.keywords.length || paper.tags.length ? <DetailsSection title={l('关键词与标签', 'Keywords & Tags')} collapsed={sections.keywords} onToggle={() => toggleSection('keywords')}>
-                <div className="flex flex-wrap gap-1.5">
-                  {paper.keywords.map((keyword) => (
-                    <span key={keyword} data-paper-detail-keyword className="pq-chip inline-flex items-center px-2 py-0.5 text-xs leading-normal">
-                      {keyword}
-                    </span>
-                  ))}
-                  {paper.tags.map((tag) => (
-                    <span key={tag.id} data-paper-detail-tag className="inline-flex items-center rounded-[var(--pq-radius-sm)] border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-2 py-0.5 text-xs leading-normal text-[var(--pq-accent)]">
-                      {tag.name}
-                    </span>
-                  ))}
-                </div>
-              </DetailsSection> : null}
-
-              {paper.userNote || paper.citation ? <DetailsSection title={l('笔记与引用', 'Notes & Citation')} collapsed={sections.notes} onToggle={() => toggleSection('notes')}>
-                {paper.userNote ? <p className="whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{paper.userNote}</p> : null}
-                {paper.citation ? <p className="mt-2 whitespace-pre-wrap text-xs leading-5 text-[var(--pq-text-muted)]">{paper.citation}</p> : null}
-              </DetailsSection> : null}
-
-              <DetailsSection title={l('阅读时间', 'Reading Time')} collapsed={sections.readingTime} onToggle={() => toggleSection('readingTime')}>
-                <LiteratureReadingTimeChart heatmap={readingHeatmap} />
-              </DetailsSection>
-            </div>
-          )}
         </div>
       </div>
 
       {openMenu ? <Menu x={openMenu.x} y={openMenu.y} entries={openMenu.entries} onClose={() => { setOpenMenu(null); openMenu.anchor.focus(); }} keyboardAnchor={openMenu.anchor} width={260} /> : null}
       <CitationExportModal open={citationExportOpen} papers={[paper]} onClose={() => setCitationExportOpen(false)} />
-      {recognitionOpen ? <MetadataRecognitionDialog open paper={paper} pdfPath={paperPdfPath(paper, storageDir)} onClose={() => setRecognitionOpen(false)} onApply={(request) => saveRequest(request, paper.categoryIds).then(() => {})} /> : null}
+      {recognitionOpen ? <MetadataRecognitionDialog open paper={paper} pdfPath={paperPdfPath(paper, storageDir)} onClose={() => setRecognitionOpen(false)} onApply={(request) => saveRequest(request).then(() => {})} /> : null}
       <Dialog
         open={switchDialogOpen}
         onClose={() => {
@@ -850,15 +908,15 @@ export default function LiteraturePaperDetails({
             {l('切换文献前要如何处理当前草稿？', 'What should happen to this draft before switching papers?')}
           </p>
           <div className="mt-6 flex flex-wrap justify-end gap-2">
-            <button type="button" disabled={saving} onClick={cancelPendingSwitch} className="pq-button px-3 py-2 text-sm disabled:opacity-60">
+            <Button disabled={saving} onClick={cancelPendingSwitch} className="disabled:opacity-60">
               {l('取消切换', 'Cancel Switch')}
-            </button>
-            <button type="button" disabled={saving} onClick={() => void saveThenSwitch()} className="pq-button-primary px-3 py-2 text-sm disabled:opacity-60">
+            </Button>
+            <Button disabled={saving} onClick={() => void saveThenSwitch()} variant="primary" className="disabled:opacity-60">
               {saving ? l('正在保存…', 'Saving…') : l('保存并切换', 'Save and Switch')}
-            </button>
-            <button type="button" disabled={saving} onClick={switchToPending} className="pq-button px-3 py-2 text-sm disabled:opacity-60">
+            </Button>
+            <Button disabled={saving} onClick={switchToPending} className="disabled:opacity-60">
               {l('放弃并切换', 'Discard and Switch')}
-            </button>
+            </Button>
           </div>
         </div>
       </Dialog>

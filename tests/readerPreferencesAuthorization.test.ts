@@ -51,6 +51,7 @@ async function flushMicrotasks() {
 }
 
 const PREFS_LUCIDE_ICONS = [
+  'ArrowUp', 'ArrowDown', 'Trash2',
   'AlertTriangle', 'Archive', 'BookOpenText', 'CheckCircle2', 'Cpu', 'Database',
   'Eye', 'EyeOff', 'FolderOpen', 'Info', 'Languages', 'Library', 'Loader2',
   'MessageSquareText', 'RefreshCw', 'ScanText', 'Settings2', 'Wrench', 'X',
@@ -146,7 +147,7 @@ const workspaceModulePromise = loadFixtureBundle(
       export const emptyNoteTrash = async () => ({ purgedCount: 0 });
       export const listNoteRevisions = async () => [];
       export const restoreNoteRevision = async (noteId) => ({ id: noteId, title: '', updatedAt: 0 });`,
-    '../../services/desktop': 'export const selectDirectory = async (title) => globalThis.__wsSelectDir(title);',
+    '../../services/desktop': 'export const selectDirectory = async (title) => globalThis.__wsSelectDir(title); export const revealLocalPath = async () => ({ ok: true });',
     './NoteEditor': 'export const NoteEditor = () => null;',
     './NotesGraphView': 'export const NotesGraphView = () => null;',
     '../../services/library': 'export const listAllLibraryPapers = async () => [];',

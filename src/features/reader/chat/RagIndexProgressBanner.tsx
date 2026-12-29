@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Loader2, X } from 'lucide-react';
 import { cancelActiveRagIndexing } from '../../../services/rag';
@@ -142,8 +143,9 @@ export function RagIndexProgressBanner({
 
   return (
     <div
-      role="status"
-      aria-live="polite"
+      role={documentKey ? 'region' : 'status'}
+      aria-label={l('文献索引进度', 'Paper indexing progress')}
+      aria-live={documentKey ? 'off' : 'polite'}
       data-rag-progress-banner
       className="mb-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs text-[var(--pq-text)]"
     >
@@ -178,16 +180,15 @@ export function RagIndexProgressBanner({
             <span>{l('关键词已就绪', 'Keyword search ready')}</span>
           </span>
         ) : null}
-        <button
-          type="button"
+        <Button
           onClick={handleCancel}
           aria-label={l('取消 RAG 索引', 'Cancel RAG indexing')}
           title={l('取消 RAG 索引', 'Cancel RAG indexing')}
-          className="pq-button !h-7 inline-flex shrink-0 items-center gap-1 px-2 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)]"
+          size="sm" className="inline-flex shrink-0 items-center text-[var(--pq-text-muted)] hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)]"
         >
           <X className="h-3 w-3 shrink-0" strokeWidth={2} aria-hidden="true" />
           <span>{l('取消', 'Cancel')}</span>
-        </button>
+        </Button>
       </div>
       {progress.totalChunkCount > 0 ? (
         <div

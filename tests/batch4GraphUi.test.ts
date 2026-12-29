@@ -449,6 +449,8 @@ test('KG-01/02/05 UI: KnowledgeGraphWorkspace avoids double get on activate, dec
 
   // Mount hidden -> activate -> single getKnowledgeGraph call, zero cache invalidation.
   const view = await mountComponent(KnowledgeGraphWorkspace, { workspaceActive: false });
+  const controls = [...view.container.querySelectorAll('button')].find((button) => button.textContent === '图谱设置');
+  if (controls) await act(async () => controls.click());
   t.after(() => view.unmount());
   assert.equal(getGraphCalls.length, 0);
 
@@ -492,6 +494,8 @@ test('KG-01/02/05 UI: KnowledgeGraphWorkspace avoids double get on activate, dec
   });
   assert.equal(latestSidebarProps.layoutMode, 'global', 'Custom view mode must exit Focus mode');
   assert.equal(latestSidebarProps.viewMode, 'custom');
+  assert.equal(latestSidebarProps.perspective, 'paper');
+  assert.equal(latestSidebarProps.enabledEdgeTypes.paper_cites_paper, false);
 
   // KG-01: Switching perspective clears incompatible localNodeId
   await act(async () => {
@@ -583,6 +587,10 @@ test('KG-03/FEAT-03 UI: AuthorAliasWorkbenchModal merges East Asian variants, de
       ],
     },
   ];
+  mockCandidates[0].variants.push({
+    ...mockCandidates[0].variants[1], key: 'c ahn', nameKey: 'c ahn', name: 'C Ahn',
+    affiliations: ['Different university'],
+  });
   const mockAliases: AuthorAlias[] = [
     {
       aliasKey: 'sangjoon shin',
@@ -608,6 +616,7 @@ test('KG-03/FEAT-03 UI: AuthorAliasWorkbenchModal merges East Asian variants, de
   const { AuthorAliasWorkbenchModal } = await loadBundledModule(
     'src/features/graph/AuthorAliasWorkbenchModal.tsx',
     {
+      confirmHost: 'export const confirmAction = () => globalThis.__b4ConfirmAlias();',
       library: `
         export const listAuthorAliases = () => globalThis.__b4ListAliases();
         export const findAuthorVariantCandidates = () => globalThis.__b4FindCandidates();
@@ -650,7 +659,11 @@ test('KG-03/FEAT-03 UI: AuthorAliasWorkbenchModal merges East Asian variants, de
   });
   assert.deepEqual(Array.from(axeResult.violations), [], 'AuthorAliasWorkbenchModal must have 0 axe-core violations');
 
-  // 1-click Merge button triggers upsertAuthorAlias
+  const excluded = dialogEl.querySelector<HTMLInputElement>('input[aria-label="合并 C Ahn"]');
+  assert.ok(excluded);
+  await act(async () => excluded.click());
+  assert.equal(excluded.checked, false);
+  // Only the selected variant is written.
   const mergeButton = [...dialogEl.querySelectorAll('button')].find((btn) => btn.textContent?.includes('确认合并')) as HTMLButtonElement;
   assert.ok(mergeButton);
   await act(async () => {
@@ -670,6 +683,12 @@ test('KG-03/FEAT-03 UI: AuthorAliasWorkbenchModal merges East Asian variants, de
   assert.ok(dialogEl.textContent?.includes('Sang Joon Shin'));
   const deleteBtn = dialogEl.querySelector('button[aria-label*="sangjoon shin"]') as HTMLButtonElement;
   assert.ok(deleteBtn);
+  let allowDelete = false;
+  (globalThis as Record<string, unknown>).__b4ConfirmAlias = () => Promise.resolve(allowDelete);
+  t.after(() => { delete (globalThis as Record<string, unknown>).__b4ConfirmAlias; });
+  await act(async () => deleteBtn.click());
+  assert.deepEqual(deletes, []);
+  allowDelete = true;
   await act(async () => {
     deleteBtn.click();
     await Promise.resolve();

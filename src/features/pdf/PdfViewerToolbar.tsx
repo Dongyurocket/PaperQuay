@@ -1,3 +1,5 @@
+import { Button, IconButton } from '../../ui/button';
+import { formatShortcut } from '../../ui/commands';
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -227,7 +229,8 @@ export function PdfViewerToolbar({
       close();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented && !document.querySelector('[aria-modal="true"], [role="menu"]')) {
+        event.preventDefault();
         close();
         colorButtonRef.current?.focus();
       }
@@ -264,6 +267,7 @@ export function PdfViewerToolbar({
   const overflowIds = new Set(allocation.overflow);
   const hasCollapsedOverflow = overflowIds.size > 0;
 
+  const findLabel = l('在 PDF 中查找', 'Find in PDF') + ' (' + formatShortcut('mod+f') + ')';
   const toolbarTools: ToolbarTool[] = [
     {
       key: 'select',
@@ -348,6 +352,12 @@ export function PdfViewerToolbar({
           onSelect: () => runTool(item.key),
         }))
       : []),
+    ...(overflowIds.has('tools') ? [{
+      id: 'overflow-tool-color', label: l('批注颜色', 'Annotation color'),
+      onSelect: () => {
+        if (menu) setColorPanel({ x: Math.max(8, Math.min(menu.x, window.innerWidth - COLOR_PANEL_WIDTH - 8)), y: Math.min(menu.y, window.innerHeight - 110) });
+      },
+    }] : []),
     ...(overflowIds.has('page')
       ? [
           {
@@ -399,7 +409,7 @@ export function PdfViewerToolbar({
     ...(overflowIds.has('find') && onToggleFind
       ? [{
           id: 'overflow-find',
-          label: l('页内查找 (Ctrl+F)', 'Find in PDF (Ctrl+F)'),
+          label: findLabel,
           icon: <Search className="h-4 w-4" strokeWidth={1.8} />,
           checked: findOpen,
           disabled: loading,
@@ -444,7 +454,7 @@ export function PdfViewerToolbar({
       : []),
     {
       id: 'export-annotated-pdf',
-      label: saving ? l('正在导出…', 'Exporting…') : l('导出压平标注 PDF（图像版）', 'Export flattened annotated PDF (image only)'),
+      label: saving ? l('正在导出…', 'Exporting…') : l('导出带批注的 PDF（图像版）', 'Export PDF with annotations (image only)'),
       icon: saving
         ? <Loader2 className="h-4 w-4 animate-spin" strokeWidth={1.8} />
         : <Download className="h-4 w-4" strokeWidth={1.8} />,
@@ -457,23 +467,22 @@ export function PdfViewerToolbar({
   const renderToolButtons = () => (
     <div className="inline-flex shrink-0 items-center gap-1">
       {toolbarTools.map((item) => (
-        <button
+        <IconButton
           key={item.key}
-          type="button"
           onClick={() => runTool(item.key)}
           disabled={isToolDisabled(item.key)}
           title={getToolLabel(item.key)}
           aria-label={getToolLabel(item.key)}
           aria-pressed={item.key === 'highlight' ? undefined : isToolActive(item.key)}
           className={cn(
-            'pq-icon-button !h-8 !w-8 shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
+            ' shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
             isToolActive(item.key)
               ? '!bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] !shadow-[inset_0_0_0_1px_var(--pq-accent-border)]'
               : '',
           )}
         >
           {item.icon}
-        </button>
+        </IconButton>
       ))}
     </div>
   );
@@ -490,9 +499,8 @@ export function PdfViewerToolbar({
       <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-2 overflow-hidden whitespace-nowrap">
         {overflowIds.has('tools') ? null : renderToolButtons()}
 
-        <button
+        {!overflowIds.has('tools') && <IconButton
           ref={colorButtonRef}
-          type="button"
           onClick={(event) => {
             if (colorPanel) {
               setColorPanel(null);
@@ -505,7 +513,7 @@ export function PdfViewerToolbar({
               y: rect.bottom + 4,
             });
           }}
-          className="pq-icon-button !h-8 !w-8 shrink-0 border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
+          className=" shrink-0 border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
           title={l('当前颜色', 'Current color')}
           aria-label={l('当前颜色', 'Current color')}
           aria-haspopup="dialog"
@@ -515,19 +523,17 @@ export function PdfViewerToolbar({
             className="h-4 w-4 rounded-full border border-[var(--pq-border-strong)]"
             style={{ backgroundColor: activeToolColor }}
           />
-        </button>
+        </IconButton>}
 
         {overflowIds.has('page') ? null : (
           <div className="inline-flex shrink-0 items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1">
-            <button
-              type="button"
+            <IconButton
               onClick={goToPreviousPage}
-              className="pq-icon-button !h-8 !w-8"
               title={l('上一页', 'Previous page')}
               aria-label={l('上一页', 'Previous page')}
             >
               <ChevronLeft className="h-4 w-4" strokeWidth={1.9} />
-            </button>
+            </IconButton>
             <input
               value={pageInput}
               onChange={(event) => setPageInput(event.target.value)}
@@ -549,35 +555,32 @@ export function PdfViewerToolbar({
                   return;
                 }
 
-                setPageInput(String(parseAndClampPdfPageInput(pageInput, pageCount, currentPage)));
+                if (pageInput !== String(currentPage)) handlePageSubmit();
               }}
               inputMode="numeric"
               aria-label={l('当前页码', 'Current page')}
-              title={l('输入页码后按 Enter 跳转，Esc 还原', 'Enter a page and press Enter to jump; Esc restores')}
+              title={l('输入页码后按 Enter 或离开输入框跳转，Esc 还原', 'Press Enter or leave the field to jump. Esc restores the current page')}
               className="pq-input !h-7 !w-12 border-0 bg-transparent px-1 text-center text-[11px] font-medium"
             />
             <span className="text-[11px] text-[var(--pq-text-faint)]">/{pageCount || '—'}</span>
-            <button
-              type="button"
+            <IconButton
               onClick={goToNextPage}
-              className="pq-icon-button !h-8 !w-8"
               title={l('下一页', 'Next page')}
               aria-label={l('下一页', 'Next page')}
             >
               <ChevronRight className="h-4 w-4" strokeWidth={1.9} />
-            </button>
+            </IconButton>
           </div>
         )}
 
         {overflowIds.has('zoom') ? null : (
           <div className="inline-flex shrink-0 items-center gap-1">
-            <button
-              type="button"
+            <Button
               onClick={(event) => {
                 const rect = event.currentTarget.getBoundingClientRect();
                 setZoomMenu({ x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget });
               }}
-              className="pq-button-secondary !h-8 min-w-16 px-2 text-[11px]"
+              className="min-w-16 px-2 text-[11px]"
               title={l('缩放预设', 'Zoom presets')}
               aria-label={`${l('缩放预设', 'Zoom presets')}: ${zoomLabel}`}
               aria-haspopup="menu"
@@ -585,38 +588,33 @@ export function PdfViewerToolbar({
             >
               <span className="max-w-12 truncate">{zoomLabel}</span>
               <ChevronDown className="h-3.5 w-3.5" strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
+            </Button>
+            <IconButton
               onClick={onZoomOut}
-              className="pq-icon-button !h-8 !w-8"
               title={l('缩小', 'Zoom out')}
               aria-label={l('缩小', 'Zoom out')}
             >
               <ZoomOut className="h-4 w-4" strokeWidth={1.8} />
-            </button>
-            <button
-              type="button"
+            </IconButton>
+            <IconButton
               onClick={onZoomIn}
-              className="pq-icon-button !h-8 !w-8"
               title={l('放大', 'Zoom in')}
               aria-label={l('放大', 'Zoom in')}
             >
               <ZoomIn className="h-4 w-4" strokeWidth={1.8} />
-            </button>
+            </IconButton>
           </div>
         )}
 
         {overflowIds.has('appearance') || !onReadingAppearanceChange ? null : (
-          <button
-            type="button"
+          <IconButton
             onClick={(event) => {
               const rect = event.currentTarget.getBoundingClientRect();
               setAppearanceMenu({ x: rect.left, y: rect.bottom + 4, anchor: event.currentTarget });
             }}
             data-testid="pdf-appearance-trigger"
             className={cn(
-              'pq-icon-button !h-8 !w-8 shrink-0 border border-transparent',
+              ' shrink-0 border border-transparent',
               readingAppearance !== 'original'
                 ? '!bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] !shadow-[inset_0_0_0_1px_var(--pq-accent-border)]'
                 : '',
@@ -627,37 +625,35 @@ export function PdfViewerToolbar({
             aria-expanded={Boolean(appearanceMenu)}
           >
             <SunMoon className="h-4 w-4" strokeWidth={1.8} />
-          </button>
+          </IconButton>
         )}
 
         {overflowIds.has('find') || !onToggleFind ? null : (
-          <button
-            type="button"
+          <IconButton
             onClick={onToggleFind}
             disabled={loading}
             data-testid="pdf-find-trigger"
             className={cn(
-              'pq-icon-button !h-8 !w-8 shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
+              ' shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
               findOpen
                 ? '!bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] !shadow-[inset_0_0_0_1px_var(--pq-accent-border)]'
                 : '',
             )}
-            title={l('在 PDF 中查找 (Ctrl+F)', 'Find in PDF (Ctrl+F)')}
+            title={findLabel}
             aria-label={l('在 PDF 中查找', 'Find in PDF')}
             aria-pressed={findOpen}
           >
             <Search className="h-4 w-4" strokeWidth={1.8} />
-          </button>
+          </IconButton>
         )}
 
         {overflowIds.has('area-crop') || !onToggleAreaCrop ? null : (
-          <button
-            type="button"
+          <IconButton
             onClick={onToggleAreaCrop}
             disabled={loading || saving}
             data-testid="pdf-area-crop-trigger"
             className={cn(
-              'pq-icon-button !h-8 !w-8 shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
+              ' shrink-0 border border-transparent disabled:cursor-not-allowed disabled:opacity-55',
               areaCropActive
                 ? '!bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] !shadow-[inset_0_0_0_1px_var(--pq-accent-border)]'
                 : '',
@@ -667,31 +663,29 @@ export function PdfViewerToolbar({
             aria-pressed={areaCropActive}
           >
             <Crop className="h-4 w-4" strokeWidth={1.8} />
-          </button>
+          </IconButton>
         )}
 
         {overflowIds.has('delete') || !hasSelectedEditor ? null : (
-          <button
-            type="button"
+          <IconButton
             onClick={onDeleteSelected}
             disabled={loading || saving}
-            className="pq-icon-button !h-8 !w-8 shrink-0 !text-[var(--pq-danger)] hover:!bg-[var(--pq-error-bg)] disabled:cursor-not-allowed disabled:opacity-55"
+            className=" shrink-0 !text-[var(--pq-danger)] hover:!bg-[var(--pq-error-bg)] disabled:cursor-not-allowed disabled:opacity-55"
             title={l('删除当前选中的 PDF 批注', 'Delete the selected PDF annotation')}
             aria-label={l('删除所选', 'Delete Selected')}
           >
             <Trash2 className="h-4 w-4" strokeWidth={1.8} />
-          </button>
+          </IconButton>
         )}
       </div>
 
-      <button
-        type="button"
+      <IconButton
         onClick={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
           setMenu({ x: rect.right - 224, y: rect.bottom + 4, anchor: event.currentTarget });
         }}
         data-has-overflow={hasCollapsedOverflow ? 'true' : 'false'}
-        className="pq-icon-button relative !h-8 !w-8 shrink-0"
+        className="relative  shrink-0"
         title={
           hasCollapsedOverflow
             ? l('更多工具（含已折叠项）', 'More tools (has collapsed items)')
@@ -713,7 +707,7 @@ export function PdfViewerToolbar({
             className="pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--pq-accent)]"
           />
         ) : null}
-      </button>
+      </IconButton>
 
       {colorPanel && typeof document !== 'undefined' ? createPortal(
         <div

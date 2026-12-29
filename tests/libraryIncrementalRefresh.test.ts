@@ -37,6 +37,7 @@ test('batch operations call one transactional command instead of per-paper IPC',
 
   assert.equal(source.includes('batchUpdateLibraryPapers({ paperIds, isFavorite: favorite })'), true);
   assert.equal(source.includes('batchUpdateLibraryPapers({ paperIds, addCategoryId: categoryId })'), true);
+  assert.equal(source.includes('batchUpdateLibraryPapers({ paperIds, removeCategoryId: category.id })'), true);
   assert.equal(source.includes('batchDeleteLibraryPapers({ paperIds, deleteFiles })'), true);
   assert.equal(source.includes('for (const paperId of paperIds)'), false);
   assert.equal(source.includes('await updateLibraryPaper({ paperId, isFavorite'), false);

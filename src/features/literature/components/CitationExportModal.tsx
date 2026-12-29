@@ -366,8 +366,8 @@ export default function CitationExportModal({
             </h2>
             <p id={descId} className="mt-1 text-xs text-[var(--pq-text-muted)]">
               {l(
-                `共 ${formatted.count} 篇文献 · 与 MCP 导出引擎共用同一套格式化输出。`,
-                `${formatted.count} papers · Powered by the unified Desktop & MCP citation engine.`,
+                `共 ${formatted.count} 篇文献`,
+                `${formatted.count} ${formatted.count === 1 ? 'paper' : 'papers'}`,
               )}
             </p>
           </div>
@@ -520,7 +520,7 @@ export default function CitationExportModal({
                     <>
                       <Button
                         size="sm"
-                        variant="primary"
+                        variant="secondary"
                         disabled={syncing || papers.length === 0}
                         onClick={() => void handleSyncCategoryBibNow()}
                       >

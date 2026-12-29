@@ -163,7 +163,7 @@ test('D7-14: dialog, block viewer toolbar and reasoning picker use the shared pr
   assert.equal(/!h-8 !w-8/.test(blockViewer), false, '32px info button must use the md token');
   assert.equal(/!h-7 !w-7/.test(blockViewer), false, '28px zoom buttons must use the sm token');
   // 导航 pill 是分段切换组的选项，不是 28/32px 图标按钮：保留并在此登记例外。
-  assert.match(blockViewer, /pq-nav-item !h-7/);
+  assert.match(blockViewer, /pq-nav-item shrink-0/);
 
   const reasoning = read('src/components/ReasoningEffortPicker.tsx');
   assert.match(
@@ -173,7 +173,7 @@ test('D7-14: dialog, block viewer toolbar and reasoning picker use the shared pr
   );
   assert.match(reasoning, /<IconButton\b/);
   assert.equal(/'h-8 w-8'/.test(reasoning), false, 'compact trigger must use the md token');
-  assert.match(reasoning, /h-10 w-10/, 'non-compact 40px trigger size stays unchanged via className override');
+  assert.doesNotMatch(reasoning, /h-10 w-10/, 'both trigger layouts use the shared control height');
 });
 
 test('D7-14: src/ui buttons no longer use bare h-7/h-8 heights', () => {

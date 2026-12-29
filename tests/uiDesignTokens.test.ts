@@ -376,3 +376,17 @@ test('UI typography enforces the >=11px minimum (no text-[8px]/[9px]/[10px])', (
     `design system §3 forbids font sizes below 11px (use text-[11px] or larger):\n${violations.join('\n')}`,
   );
 });
+
+
+test('standalone button styles include the shared control sizing', () => {
+  const violations: string[] = [];
+  for (const file of walk(path.resolve('src'))) {
+    if (!file.endsWith('.tsx')) continue;
+    for (const { line, text } of codeLines(readFileSync(file, 'utf8'))) {
+      if (/className=["']pq-button(?:-primary|-danger)?["']/.test(text)) {
+        violations.push(`${path.relative(process.cwd(), file)}:${line}`);
+      }
+    }
+  }
+  assert.deepEqual(violations, [], 'Use Button for a standard action with shared height and padding.');
+});

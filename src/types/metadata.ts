@@ -33,6 +33,7 @@ export interface MetadataLookupResult {
 }
 
 export interface LocalPdfMetadataPreview {
+  pageCount?: number;
   title: string | null;
   authors: string[];
   year: string | null;

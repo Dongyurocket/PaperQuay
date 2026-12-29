@@ -350,7 +350,7 @@ function elements(tree: any, predicate: (element: any) => boolean): any[] {
 }
 
 function generateButton(tree: any) {
-  return elements(tree, (element) => element.type === 'button' &&
+  return elements(tree, (element) => typeof element.props?.onClick === 'function' &&
     ['生成概览', '重新生成', '生成中…'].includes(element.props['aria-label']))[0];
 }
 
@@ -511,7 +511,7 @@ test('actual tab selection falls back to a populated section on document changes
   const props = { ...panelProps, aiConfigured: false, onOpenSettings: () => { opened += 1; } };
   const panel = createPanel(props);
   let tree = panel.render();
-  elements(tree, (element) => element.type === 'button' && element.props.onClick === props.onOpenSettings)[0].props.onClick();
+  elements(tree, (element) => element.props?.onClick === props.onOpenSettings)[0].props.onClick();
   assert.equal(opened, 1);
   elements(tree, (element) => element.props?.role === 'tab' && element.props.children === '发现')[0].props.onClick();
   tree = panel.render();

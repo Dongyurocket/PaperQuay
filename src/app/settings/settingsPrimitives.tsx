@@ -1,3 +1,4 @@
+import { forwardRef } from 'react';
 import clsx from 'clsx';
 import { X } from 'lucide-react';
 import { useRef } from 'react';
@@ -260,7 +261,7 @@ export function SettingsOptionGroup<Value extends string>({
   value: Value;
   options: ReadonlyArray<SettingsOptionItem<Value>>;
   onChange: (value: Value) => void;
-  columns?: 1 | 2;
+  columns?: 1 | 2 | 3;
 }) {
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const enabledIndices = options.reduce<number[]>((indices, option, index) => {
@@ -309,7 +310,7 @@ export function SettingsOptionGroup<Value extends string>({
     <div
       role="radiogroup"
       aria-label={ariaLabel}
-      className={clsx('grid gap-2', columns === 2 && 'sm:grid-cols-2')}
+      className={clsx('grid gap-2', columns === 2 && 'sm:grid-cols-2', columns === 3 && 'sm:grid-cols-3')}
     >
       {options.map((option, index) => {
         const selected = value === option.value;
@@ -504,9 +505,10 @@ export function SettingsField({
   );
 }
 
-export function SettingsInput(props: InputHTMLAttributes<HTMLInputElement>) {
+export const SettingsInput = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function SettingsInput(props, ref) {
   return (
     <input
+      ref={ref}
       {...props}
       className={clsx(
         'pq-input w-full px-3 py-2 text-[13px]',
@@ -514,7 +516,7 @@ export function SettingsInput(props: InputHTMLAttributes<HTMLInputElement>) {
       )}
     />
   );
-}
+});
 
 export function SettingsSelect(props: SelectHTMLAttributes<HTMLSelectElement>) {
   return (

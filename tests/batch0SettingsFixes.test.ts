@@ -418,7 +418,7 @@ test('SET-01: qaMaxRounds range slider and numeric readout sit inside a single f
           ReaderPreferencesContent,
           makePreferencesProps({
             activeSection: 'summaryQa',
-            settings: makeBaseSettings({ qaMaxRounds: 4 }),
+            settings: makeBaseSettings({ qaMaxRounds: 4, qaRetrievalMode: 'adaptive', localRagEnabled: true }),
             onSettingChange: (key: string, value: unknown) => {
               changes.push([key, value]);
             },
@@ -686,6 +686,32 @@ test('CORE-03 UI: OpenAlex API key uses masked password input bound to encrypted
       setControlValue(mailtoInput, 'lab@example.edu');
     });
     assert.deepEqual(libraryPatches, [{ openAlexMailto: 'lab@example.edu' }]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+
+test('selecting a custom overview language focuses the input and saves the entered language', async () => {
+  const { ReaderPreferencesContent } = await preferencesContentModulePromise;
+  const changes: Array<[string, unknown]> = [];
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(React.createElement(ReaderPreferencesContent, makePreferencesProps({
+      activeSection: 'summaryQa',
+      onSettingChange: (key: string, value: unknown) => changes.push([key, value]),
+    }))));
+    const selector = container.querySelector('select[aria-label="概览输出语言预设"]') as HTMLSelectElement;
+    await act(async () => setControlValue(selector, 'custom'));
+    const input = container.querySelector('input[aria-label="自定义概览输出语言"]') as HTMLInputElement;
+    assert.ok(input);
+    assert.equal(document.activeElement, input);
+    assert.equal(selector.value, 'custom');
+    await act(async () => setControlValue(input, 'Español'));
+    assert.deepEqual(changes[changes.length - 1], ['summaryOutputLanguage', 'Español']);
   } finally {
     await act(async () => root.unmount());
     container.remove();

@@ -297,6 +297,7 @@ test('FEAT-04b: PdfFindBar state transitions, eventBus dispatching, Ctrl+F modal
   assert.equal(found.current, 2);
   assert.equal(found.total, 7);
   assert.equal(found.notFound, false);
+  assert.equal(formatPdfFindStatus('transformer', { ...found, wrapped: true }, (_z, en) => en), '2 / 7 · Wrapped');
   assert.equal(formatPdfFindStatus('transformer', found, (z) => z), '2 / 7');
 
   const notFound = reducePdfFindControlState(
@@ -305,7 +306,7 @@ test('FEAT-04b: PdfFindBar state transitions, eventBus dispatching, Ctrl+F modal
     true,
   );
   assert.equal(notFound.notFound, true);
-  assert.equal(formatPdfFindStatus('zzzz', notFound, (z) => z), '0 / 0');
+  assert.equal(formatPdfFindStatus('zzzz', notFound, (z) => z), '无匹配');
 
   const dispatched: Array<{ event: string; data: Record<string, unknown> }> = [];
   const fakeBus = {

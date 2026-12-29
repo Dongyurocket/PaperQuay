@@ -90,10 +90,11 @@ test('persistent inspection and search checkpoints validate the plan before manu
     globalThis.CustomEvent = originalCustomEvent;
     for (const name of ['window', 'document', 'IS_REACT_ACT_ENVIRONMENT']) Reflect.deleteProperty(globalThis, name);
   });
+  let bulk = false;
   await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper })));
   async function remount(id = paper.id) {
     await React.act(() => root.render(null));
-    await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper: { ...paper, id } })));
+    await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper: { ...paper, id }, bulkPapers: bulk ? [paper, { ...paper, id: 'other', doi: null }] : undefined })));
   }
   const button = (text: string) => Array.from(document.querySelectorAll('button')).find(el => el.textContent?.includes(text));
   async function waitFor(predicate: () => boolean) {
@@ -112,7 +113,10 @@ test('persistent inspection and search checkpoints validate the plan before manu
   assert.deepEqual(links, ['https://doi.org/10.2514/3.23779']);
   await click('CORE');
   assert.equal(links[1], 'https://core.ac.uk/search?q=10.2514%2F3.23779');
-  await click('Select papers');
+  assert.equal(button('Select all'), undefined);
+  bulk = true;
+  await remount();
+  assert.equal(button('Check PDF against metadata'), undefined);
   await click('Select all');
   await React.act(() => document.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
   await click('Check selected');
@@ -120,11 +124,13 @@ test('persistent inspection and search checkpoints validate the plan before manu
   await React.act(async () => release());
   assert.deepEqual(inspected, ['paper']);
   assert.equal(storage.length, 1);
-  const key = storage.key(0)!;
+  let key = storage.key(0)!;
   const saved = storage.getItem(key)!;
   assert.doesNotMatch(key + saved, /\/tmp|\.pdf|Private article|doi.org|sourcePath|evidence/);
+  bulk = false;
   await remount('unrelated');
   assert.ok(!button('Resume'));
+  bulk = true;
   await remount();
   assert.match(document.body.textContent!, /1 \/ 2/);
   assert.deepEqual(inspected, ['paper']);
@@ -153,8 +159,11 @@ test('persistent inspection and search checkpoints validate the plan before manu
   await remount();
   await click('Discard');
   assert.equal(storage.getItem(key), null);
+  bulk = false;
+  await remount();
   await click('Local folder');
   await waitFor(() => pages.length === 1);
+  key = storage.key(0)!;
   await click('Pause');
   await React.act(async () => release());
   await waitFor(() => Boolean(button('Resume')));
@@ -171,7 +180,7 @@ test('persistent inspection and search checkpoints validate the plan before manu
   await click('Resume');
   await waitFor(() => Boolean(document.body.textContent?.includes('Folder contents changed')));
   assert.equal(storage.length, 1);
-  assert.ok(!button('Preview a.pdf'));
+  assert.ok(!button('Preview'));
   await remount();
   candidate.contentHash = 'abc';
   await click('Resume');
@@ -179,9 +188,9 @@ test('persistent inspection and search checkpoints validate the plan before manu
   assert.deepEqual(pages, [0, 0, 0, 10]);
   assert.equal(storage.length, 0);
   assert.equal(previews, 0);
-  await click('Preview a.pdf');
+  await click('Preview');
   assert.ok(!button('Confirm') || button('Confirm')?.disabled);
-  await click('Preview a.pdf');
+  await click('Preview');
   assert.equal(commits.length, 0);
   await click('Confirm');
   assert.equal(commits.length, 1);
@@ -219,6 +228,7 @@ test('external candidate selection, structured display, per-paper batch outcome 
 
   const externalRequests: Array<Record<string, unknown>> = [];
   const openedUrls: string[] = [];
+  const previewOwners: unknown[] = [];
   const FP_A = 'a'.repeat(64);
   const FP_B = 'b'.repeat(64);
   let activeFingerprint = FP_A;
@@ -282,6 +292,11 @@ test('external candidate selection, structured display, per-paper batch outcome 
                 { source: 'doi', code: 'permission-denied', statusCode: 403, message: 'Forbidden' },
               ],
             };
+          case 'library_preview_attachment_change':
+            previewOwners.push(args.request?.paperId);
+            return { paperId: args.request?.paperId, action: 'attach-original', expectedUpdatedAt: 10,
+              previewVersion: 'test', blockedReasons: [], warnings: [], before: {}, after: {},
+              affectedLocators: [], affectedJobs: [], affectedFiles: [{ storedPath: localCandidate.sourcePath, contentHash: localCandidate.contentHash }] };
           case 'library_query_papers':
             return { papers: [paper, paper2, paper3], total: 3 };
           case 'library_get_paper':
@@ -370,7 +385,8 @@ test('external candidate selection, structured display, per-paper batch outcome 
   assert.deepEqual(openedUrls, ['https://arc.aiaa.org/doi/pdf/10.2514/3.23779']);
 
   // 2. Batch outcome ledger persistence across pause -> remount -> resume.
-  await click('Select papers');
+  await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper, bulkPapers: [paper, paper2, paper3] })));
+  assert.equal(button('Select papers'), undefined);
   await click('Select all');
   await click('Check selected');
   // Release p1 (consistent -> success), pause after p2 (mismatch -> conflict), leaving p3 pending.
@@ -380,7 +396,7 @@ test('external candidate selection, structured display, per-paper batch outcome 
   await React.act(async () => releaseInspect());
   await waitFor(() => (document.body.textContent ?? '').includes('2 / 3'));
 
-  const key = storage.key(0)!;
+  const key = Object.keys(storage).find(key => key.startsWith('paperquay-pdf-quality-bulk-'))!;
   const persisted = JSON.parse(storage.getItem(key)!);
   assert.equal(persisted.plan.kind, 'inspection');
   assert.equal(persisted.plan.outcomes.p1.status, 'success');
@@ -389,7 +405,7 @@ test('external candidate selection, structured display, per-paper batch outcome 
 
   // Remount: saved ledger entries for p1 (Success) and p2 (Conflict) are immediately restored.
   await React.act(() => root.render(null));
-  await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper })));
+  await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper, bulkPapers: [paper, paper2, paper3] })));
   assert.match(document.body.textContent!, /Success/);
   assert.match(document.body.textContent!, /Conflict/);
 
@@ -399,6 +415,20 @@ test('external candidate selection, structured display, per-paper batch outcome 
   await waitFor(() => (document.body.textContent ?? '').includes('3 / 3'));
   assert.match(document.body.textContent!, /Failed/);
   assert.equal(storage.getItem(key), null);
+
+  // External lookup on paper 2 must not redirect a local preview from paper 1.
+  holdSearch = false;
+  await click('Local folder');
+  await waitFor(() => Boolean(button('Preview')));
+  const secondGroup = document.querySelector('[role="group"][aria-label$="Second Paper"]')!;
+  const external = Array.from(secondGroup.querySelectorAll('button')).find(el => el.textContent?.includes('Query structured'))!;
+  await React.act(() => external.click());
+  assert.equal(externalRequests[externalRequests.length - 1]?.paperId, paper2.id);
+  await click('Preview');
+  assert.deepEqual(previewOwners, [paper.id]);
+  await click('Skip candidate');
+  holdSearch = true;
+  searchCalls = 0;
 
   // 3. directoryFingerprint change detection on search resume.
   await click('Local folder');
@@ -413,7 +443,7 @@ test('external candidate selection, structured display, per-paper batch outcome 
 
   // Remount, simulate directory fingerprint changing (e.g. file modified/added in folder), and resume.
   await React.act(() => root.render(null));
-  await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper })));
+  await React.act(() => root.render(React.createElement(PdfQualityPanel, { paper, bulkPapers: [paper, paper2, paper3] })));
   activeFingerprint = FP_B;
   holdSearch = false;
   await click('Resume saved task');
@@ -500,9 +530,9 @@ test('PdfQualityPanel zh-CN status labels match all 6 canonical Chinese labels a
     for (const name of ['window', 'document', 'IS_REACT_ACT_ENVIRONMENT']) Reflect.deleteProperty(globalThis, name);
   });
 
-  await React.act(() => root.render(React.createElement(PdfQualityPanelZh, { paper: papers[0] })));
+  await React.act(() => root.render(React.createElement(PdfQualityPanelZh, { paper: papers[0], bulkPapers: papers })));
   const button = (text: string) => Array.from(document.querySelectorAll('button')).find(el => el.textContent?.includes(text));
-  await React.act(() => button('选择多篇')!.click());
+  assert.equal(button('选择多篇'), undefined);
   await React.act(() => button('全选')!.click());
   await React.act(() => button('检查所选')!.click());
   for (let i = 0; i < 60 && !(document.body.textContent ?? '').includes('6 / 6'); i++) {

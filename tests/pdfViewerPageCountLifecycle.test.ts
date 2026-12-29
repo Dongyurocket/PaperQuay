@@ -254,7 +254,7 @@ const translatedPaneBundlePromise = build({
     const fixtures: Record<string, string> = {
       PdfViewer: 'export default function PdfViewer() {}',
       uiLanguage: 'export const useLocaleText = () => (zh) => zh;',
-      'lucide-react': 'export function BookCopy() {} export function FilePlus2() {} export function Link2() {} export function Maximize2() {} export function Minus() {} export function Plus() {} export function Sparkles() {} export function Unlink2() {}',
+      'lucide-react': 'export function MoreHorizontal() {} export function Check() {} export function BookCopy() {} export function FilePlus2() {} export function Link2() {} export function Maximize2() {} export function Minus() {} export function Plus() {} export function Sparkles() {} export function Unlink2() {}',
     };
     builder.onResolve({ filter: /.*/ }, (args) => {
       const name = args.path.replace(/\.(?:tsx?|jsx?)$/, '').split('/').at(-1)!;
@@ -884,7 +884,7 @@ test('composed compare original failure and missing translation preserve correct
   let message = false;
   let viewer = false;
   visit(pane.tree, (element) => {
-    if (element.props.children === '尚未附加翻译版 PDF') message = true;
+    if (element.props.children === '尚未附加译版 PDF') message = true;
     if (element.type?.name === 'PdfViewer') viewer = true;
   });
   assert.equal(message, true);
@@ -1007,7 +1007,7 @@ test('compare mode identifies an unavailable original instead of displaying the 
   let right: any;
   visit(stage.tree, (element) => {
     if (element.type?.name === 'PdfViewer') viewerCount++;
-    if (element.props.children === '原版 PDF 不可用') message = true;
+    if (element.props.role === 'status' && [element.props.children].flat().includes('原版 PDF 不可用')) message = true;
     if (element.type?.name === 'TranslatedPdfPane') right = element.props;
   });
   assert.equal(viewerCount, 0);

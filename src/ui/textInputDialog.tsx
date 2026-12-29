@@ -1,3 +1,4 @@
+import { Button } from './button';
 import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { Dialog } from './dialog';
@@ -118,24 +119,22 @@ export function TextInputDialog({
         </label>
 
         <div className="mt-5 flex justify-end gap-2">
-          <button
-            type="button"
+          <Button
             onClick={onClose}
             disabled={busy}
-            className="pq-button px-4 py-2.5 text-sm disabled:opacity-60"
+            className="disabled:opacity-60"
           >
             {cancelLabel}
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
             onClick={() => {
               if (canSubmit) onSubmit(trimmedValue);
             }}
             disabled={!canSubmit}
-            className="pq-button-primary px-4 py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-60"
+            variant="primary" className="disabled:cursor-not-allowed disabled:opacity-60"
           >
             {confirmLabel}
-          </button>
+          </Button>
         </div>
       </div>
     </Dialog>

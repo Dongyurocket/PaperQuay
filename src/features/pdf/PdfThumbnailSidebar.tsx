@@ -1,3 +1,4 @@
+import { IconButton } from '../../ui/button';
 import {
   forwardRef,
   memo,
@@ -61,8 +62,8 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
   const listRef = useRef<HTMLDivElement | null>(null);
   const [thumbWindow, setThumbWindow] = useState<VirtualWindow>(EMPTY_THUMBNAIL_WINDOW);
   const toggleLabel = collapsed
-    ? l('Show page thumbnails', 'Show page thumbnails')
-    : l('Hide page thumbnails', 'Hide page thumbnails');
+    ? l('展开侧栏', 'Expand sidebar')
+    : l('收起侧栏', 'Collapse sidebar');
 
   const updateThumbWindow = useCallback((scrollTop?: number, viewportHeight?: number) => {
     const scroller = listRef.current;
@@ -149,12 +150,11 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
               : 'w-10 border-r border-[var(--pq-border)] px-1.5 py-4',
           )}
         >
-          <button
-            type="button"
+          <IconButton
             onClick={onToggleCollapsed}
             className={cn(
-              'inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[var(--pq-border)] bg-white text-[var(--pq-text-muted)] transition hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)] dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:text-[var(--pq-text-muted)] dark:hover:border-white/15 dark:hover:bg-[var(--pq-surface-2)]',
-              collapsed && 'shadow-[0_10px_24px_rgba(15,23,42,0.16)]',
+              'border border-[var(--pq-border)] bg-[var(--pq-surface-1)]',
+              collapsed && 'shadow-[var(--pq-shadow-soft)]',
             )}
             title={toggleLabel}
             aria-label={toggleLabel}
@@ -164,7 +164,7 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
             ) : (
               <PanelLeftClose className="h-4 w-4" strokeWidth={1.8} />
             )}
-          </button>
+          </IconButton>
           {stripExtra}
         </div>
 
@@ -177,7 +177,7 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
           {!collapsed ? (
             <div className="flex h-full min-h-0 flex-col">
               <div className="border-b border-[var(--pq-border)] px-2.5 py-3 text-xs font-medium text-[var(--pq-text-muted)]">
-                {contentOverride ? (contentTitle ?? l('Outline', 'Outline')) : l('Page Thumbnails', 'Page Thumbnails')}
+                {contentOverride ? (contentTitle ?? l('目录', 'Outline')) : l('页面缩略图', 'Page Thumbnails')}
               </div>
               {contentOverride ?? (
               <div
@@ -205,11 +205,11 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
                           className={cn(
                             'group w-full rounded-xl border p-1.5 text-left transition-all duration-200',
                             isActivePage
-                              ? 'border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-surface-1)] shadow-[0_10px_24px_rgba(79,70,229,0.10)] dark:bg-[var(--pq-surface-2)] dark:shadow-[0_10px_24px_rgba(79,70,229,0.16)]'
+                              ? 'border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-surface-1)] shadow-[var(--pq-shadow-soft)] dark:bg-[var(--pq-surface-2)]'
                               : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
                           )}
                         >
-                          <div className="aspect-[0.74] overflow-hidden rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] dark:border-white/10 dark:bg-[var(--pq-surface-1)]">
+                          <div className="aspect-[0.74] overflow-hidden rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] dark:bg-[var(--pq-surface-1)]">
                             {thumbnailUrl ? (
                               <img
                                 src={thumbnailUrl}
@@ -220,7 +220,7 @@ export const PdfThumbnailSidebar = memo(forwardRef<HTMLElement, PdfThumbnailSide
                                 className="block h-full w-full object-contain"
                               />
                             ) : (
-                              <div className="flex h-full w-full items-center justify-center bg-[linear-gradient(180deg,#f8fafc,#eef2f7)] text-xs text-[var(--pq-text-faint)] dark:bg-[linear-gradient(180deg,#242424,#1e1e1e)] dark:text-[var(--pq-text-muted)]">
+                              <div className="flex h-full w-full items-center justify-center bg-[var(--pq-surface-2)] text-xs text-[var(--pq-text-faint)]">
                                 {l('渲染中', 'Rendering')}
                               </div>
                             )}

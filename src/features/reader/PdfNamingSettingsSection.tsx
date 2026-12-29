@@ -1,3 +1,5 @@
+import { ArrowUp, ArrowDown, Trash2 } from 'lucide-react';
+import { Button, IconButton } from '../../ui/button';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { SettingsInput, SettingsSelect } from '../../app/settings/settingsPrimitives';
 import { validateLibraryPdfNamingConfig } from '../../services/library';
@@ -685,14 +687,13 @@ export default function PdfNamingSettingsSection({
             </label>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
+              <Button
                 disabled={disabled || config.regexRules.length >= PDF_NAMING_MAX_REGEX_RULES}
                 onClick={() => handleAddRule()}
-                className="pq-button px-2.5 py-1 text-xs disabled:opacity-50"
+                size="sm" className="disabled:opacity-50"
               >
                 ＋ {l('添加规则', 'Add rule')}
-              </button>
+              </Button>
               <span className="text-[11px] text-[var(--pq-text-muted)]">
                 {l('常用预设：', 'Quick presets:')}
               </span>
@@ -762,36 +763,36 @@ export default function PdfNamingSettingsSection({
                             className="pq-input w-full px-2.5 py-1.5 text-xs"
                           />
                         </div>
-                        <button
-                          type="button"
+                        <IconButton
+                          size="sm"
                           disabled={disabled || index === 0}
                           onClick={() => handleMoveRule(rule.id, -1)}
                           aria-label={l(`上移规则 ${rule.name || index + 1}`, `Move rule ${rule.name || index + 1} up`)}
                           title={l('上移', 'Move up')}
-                          className="pq-icon-button h-7 w-7 text-xs disabled:opacity-40"
+                          className="disabled:opacity-40"
                         >
-                          ↑
-                        </button>
-                        <button
-                          type="button"
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </IconButton>
+                        <IconButton
+                          size="sm"
                           disabled={disabled || index === config.regexRules.length - 1}
                           onClick={() => handleMoveRule(rule.id, 1)}
                           aria-label={l(`下移规则 ${rule.name || index + 1}`, `Move rule ${rule.name || index + 1} down`)}
                           title={l('下移', 'Move down')}
-                          className="pq-icon-button h-7 w-7 text-xs disabled:opacity-40"
+                          className="disabled:opacity-40"
                         >
-                          ↓
-                        </button>
-                        <button
-                          type="button"
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </IconButton>
+                        <IconButton
+                          size="sm"
                           disabled={disabled}
                           onClick={() => handleRemoveRule(rule.id)}
                           aria-label={l(`删除规则 ${rule.name || index + 1}`, `Delete rule ${rule.name || index + 1}`)}
                           title={l('删除规则', 'Delete rule')}
-                          className="pq-icon-button h-7 w-7 text-xs text-[var(--pq-danger)] disabled:opacity-40"
+                          className="text-[var(--pq-danger)] disabled:opacity-40"
                         >
-                          ×
-                        </button>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </IconButton>
                       </div>
                       <div className="flex flex-wrap items-start gap-2">
                         <label className="w-[112px] shrink-0 space-y-1">
@@ -1000,14 +1001,13 @@ export default function PdfNamingSettingsSection({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
+        <Button
           disabled={!canPreview}
           onClick={() => setPreviewDialogOpen(true)}
-          className="pq-button-primary px-3 py-2 text-xs disabled:opacity-50"
+          variant="primary" className="disabled:opacity-50"
         >
           {l('预览并整理现有 PDF 文件名…', 'Preview & Normalize Existing PDF Filenames…')}
-        </button>
+        </Button>
         <span className="text-[11px] leading-4 text-[var(--pq-text-muted)]">
           {l(
             '使用当前草稿规则预览全库受管 PDF，可勾选、执行并一键撤销。',

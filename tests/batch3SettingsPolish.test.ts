@@ -63,7 +63,7 @@ function makeWindowProps() {
     open: true,
     onClose: noop,
     settingsState: {
-      settings: { ...DEFAULT_SETTINGS, uiLanguage: 'zh-CN', mineruCacheDir: 'cache' },
+      settings: { ...DEFAULT_SETTINGS, uiLanguage: 'zh-CN', mineruCacheDir: 'cache', localRagEnabled: true },
       onSettingChange: noop,
       onSelectMineruCacheDir: noop,
       onSelectRemotePdfDownloadDir: noop,
@@ -117,6 +117,7 @@ function makeWindowProps() {
     },
     batchActions: {
       batchMineruProgress: { running: false, total: 0 },
+      batchSummaryProgress: { running: false, total: 0 },
       onBatchMineruParse: noop,
       onBatchGenerateSummaries: noop,
       onToggleBatchMineruPause: noop,
@@ -125,6 +126,7 @@ function makeWindowProps() {
       onCancelBatchSummary: noop,
     },
     ragState: {
+      ragStorageStats: { fileBytes: 12000, reclaimableBytes: 1500 },
       onBatchRagIndex: noop,
       onCheckParseUpdatedRagIndexes: noop,
       onToggleRagIndexPause: noop,
@@ -191,7 +193,11 @@ test('ReaderPreferencesWindow exposes theme, cache, library and parsing controls
     await act(async () => root.unmount());
     container.remove();
   });
-  await act(async () => root.render(React.createElement(ReaderPreferencesWindow, makeWindowProps())));
+  const props = makeWindowProps();
+  let clears = 0;
+  props.translationState.onClearTranslations = () => { clears++; };
+  const render = async () => act(async () => root.render(React.createElement(ReaderPreferencesWindow, props)));
+  await render();
   const sidebar = document.querySelector('aside');
   const content = document.querySelector('aside + section');
   assert.ok(sidebar && content);
@@ -219,6 +225,35 @@ test('ReaderPreferencesWindow exposes theme, cache, library and parsing controls
     assert.match(content.textContent ?? '', /翻译缓存/);
     assert.equal(content.querySelector('[data-testid="translation-cache-count"]')?.textContent, '已缓存42 块');
     assert.doesNotMatch(sidebar.textContent ?? '', /翻译缓存|42/);
+  });
+
+  await t.test('cache links use the settings sidebar destination and preserve document scope', async () => {
+    const find = (label: string) => [...content!.querySelectorAll('button')].find(button => button.textContent?.trim() === label);
+    for (const source of ['翻译', '文档解析', '概览与问答']) {
+      await navigate(source);
+      assert.equal(find('整理索引存储'), undefined);
+      assert.equal(find('扫描并清理冗余缓存'), undefined);
+      assert.equal(find('清空当前文档译文缓存'), undefined);
+      const link = find('前往存储与目录权限');
+      assert.ok(link);
+      await act(async () => link.click());
+      assert.equal(sidebar.querySelector('[aria-current="page"]')?.textContent, '存储与目录权限');
+      assert.equal(document.activeElement, content);
+      assert.ok(find('扫描并清理冗余缓存'));
+    }
+    const clear = find('清空当前文档译文缓存')!;
+    assert.equal(clears, 0);
+    await act(async () => clear.click());
+    assert.equal(clears, 1);
+    await act(async () => root.render(React.createElement(ReaderPreferencesWindow, {
+      ...props, translationState: { ...props.translationState, translating: true },
+    })));
+    assert.equal(clear.disabled, true);
+    await act(async () => root.render(React.createElement(ReaderPreferencesWindow, {
+      ...props, translationState: { ...props.translationState, onTranslate: null, onCancelTranslate: null, onClearTranslations: null },
+    })));
+    assert.equal(find('清空当前文档译文缓存'), undefined);
+    await render();
   });
 
   await t.test('Library hides both D4 switches even for enabled legacy values', async () => {

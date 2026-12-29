@@ -1,6 +1,7 @@
 import type { LiteratureItemType } from '../../types/library';
 
 export interface ImportDraftItem {
+  pageCount?: number;
   path: string;
   title: string;
   authors: string;

@@ -1,4 +1,6 @@
-import { useEffect, useState, type RefObject, type MutableRefObject } from 'react';
+import { Button, IconButton } from '../../ui/button';
+import { hasVisibleReaderLayer } from '../reader/readerEscape';
+import { useEffect, useRef, useState, type RefObject, type MutableRefObject } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { createPortal } from 'react-dom';
 import { NOTE_CHANGED_EVENT } from '../../app/appEvents';
@@ -100,13 +102,17 @@ export function PdfAnnotationLayer({ notes, original, rendered }: {
   </div>;
 }
 
-export function PdfSelectionActions({ paperId, selection, name, container, dismiss, toolbarColor, highlightRef }: {
+export function PdfSelectionActions({ paperId, selection, name, container, dismiss, toolbarColor, highlightRef, host }: {
   paperId:string; selection:TextSelectionPayload; name:string; container:RefObject<HTMLDivElement | null>;
-  dismiss:()=>void; toolbarColor?:string;
+  dismiss:()=>void; toolbarColor?:string; host?: HTMLElement;
   highlightRef:MutableRefObject<(() => void) | null>;
 }) {
   const l = useLocaleText();
   const [sticky,setSticky] = useState(false);
+  const [noteText, setNoteText] = useState('');
+  const noteButton = useRef<HTMLButtonElement>(null);
+  const noteInput = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (sticky && host) noteInput.current?.focus(); }, [sticky, host]);
   const [busy,setBusy] = useState(false);
   async function save(color:string, comment = '', card = false) {
     if (!selection.pdfLocation?.bbox || busy) return;
@@ -135,11 +141,15 @@ export function PdfSelectionActions({ paperId, selection, name, container, dismi
     return () => { highlightRef.current = null; };
   });
   useEffect(() => {
+    if (host) return;
     function clear(event:PointerEvent) {
       if (!sticky && !busy && event.target instanceof Element && !event.target.closest('[data-annotation-ui],button,[role="menu"]')) dismiss();
     }
     function escape(event:KeyboardEvent) {
-      if (!sticky && !busy && event.key === 'Escape') dismiss();
+      if (!sticky && !busy && !event.isComposing && !event.defaultPrevented && event.key === 'Escape' && !hasVisibleReaderLayer()) {
+        event.preventDefault();
+        dismiss();
+      }
     }
     document.addEventListener('pointerdown',clear);
     document.addEventListener('keydown',escape);
@@ -147,28 +157,44 @@ export function PdfSelectionActions({ paperId, selection, name, container, dismi
       document.removeEventListener('pointerdown',clear);
       document.removeEventListener('keydown',escape);
     };
-  }, [busy,sticky,dismiss]);
+  }, [busy,sticky,dismiss,host]);
   const bounds = container.current?.getBoundingClientRect();
   const width = Math.min(330,window.innerWidth-16);
   const left = Math.max(8,Math.min(window.innerWidth-width-8,selection.anchorClientX-width/2));
   const top = Math.max(8,Math.min(window.innerHeight-56,
     (selection.anchorClientRect?.top ?? selection.anchorClientY ?? bounds?.top ?? 64) - 48));
   return createPortal(<>
-    <fieldset style={{display:sticky ? 'none' : undefined,top,left,width}} disabled={busy} data-annotation-ui="true" onMouseDown={event => event.preventDefault()}
-      className="fixed z-[10001] flex flex-wrap items-center justify-center gap-1 rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-1 text-xs text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]"
+    <fieldset style={host ? undefined : {display:sticky ? 'none' : undefined,top,left,width}} disabled={busy} data-annotation-popover data-annotation-ui="true" onMouseDown={event => event.preventDefault()}
+      className={host ? "mt-2 flex flex-wrap items-center gap-1" : "fixed z-[90] flex flex-wrap items-center justify-center gap-1 rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-1 text-xs text-[var(--pq-text)] shadow-[var(--pq-shadow-float)]"}
       >
       <legend className="sr-only">{l('划词批注', 'Annotate selection')}</legend>
       {colors.map(color => <button key={color} type="button" title={colorName(color,l)}
         aria-label={l('高亮', 'Highlight') + ' · ' + colorName(color,l)} onClick={() => save(color)}
         className="size-6 rounded-full border border-[var(--pq-border-strong)]" style={{ backgroundColor: markBackgrounds[color] }}/>)}
-      <button className="pq-button" onClick={() => setSticky(true)}>{l('便签', 'Note')}</button>
-      <button className="pq-button" onClick={() => save(toolbarColor ?? 'yellow','',true)}>{l('摘录卡', 'Excerpt')}</button>
-      <button className="pq-icon-button" aria-label={l('关闭', 'Close')} onClick={dismiss}>×</button>
+      <Button size="sm" ref={noteButton} aria-expanded={sticky} onClick={() => setSticky(value => !value)}>{l('便签', 'Sticky note')}</Button>
+      <Button size="sm" onClick={() => save(toolbarColor ?? 'yellow','',true)}>{l('摘录卡', 'Excerpt')}</Button>
+      {!host && <IconButton size="sm" aria-label={l('关闭', 'Close')} onClick={dismiss}>×</IconButton>}
     </fieldset>
-    <TextInputDialog open={sticky} busy={busy} title={l('新建便签','New sticky note')} label={l('便签内容','Note text')}
+    {host && sticky && <form className="mt-1 flex items-center gap-1" onSubmit={event => {
+      event.preventDefault();
+      if (noteText.trim()) void save(toolbarColor ?? 'yellow', noteText.trim());
+    }} onKeyDown={event => {
+      if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        setSticky(false);
+        noteButton.current?.focus();
+      }
+    }}>
+      <input ref={noteInput} className="pq-input min-w-0 flex-1 text-xs" disabled={busy} value={noteText}
+        aria-label={l('便签内容', 'Note text')} placeholder={l('便签内容', 'Note text')}
+        onChange={event => setNoteText(event.target.value)} />
+      <Button size="sm" type="submit" disabled={busy || !noteText.trim()}>{l('保存', 'Save')}</Button>
+    </form>}
+    <TextInputDialog open={!host && sticky} busy={busy} title={l('新建便签','New sticky note')} label={l('便签内容','Note text')}
       initialValue="" confirmLabel={l('保存','Save')} cancelLabel={l('取消','Cancel')} onClose={() => setSticky(false)}
       onSubmit={value => save(toolbarColor ?? 'yellow',value)}/>
-  </>,document.body);
+  </>,host ?? document.body);
 }
 
 export async function exportFlattenedPdf(pdf:PDFDocumentProxy, paperId:string, name:string, directory:string, protectedPaths:string[], l:(zh:string,en:string)=>string) {

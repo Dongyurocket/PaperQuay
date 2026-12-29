@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Database, Loader2, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronDown, Database, Loader2, X } from 'lucide-react';
+import { Button } from '../../../ui/button';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LiteraturePaper } from '../../../types/library';
 import type { RagDocumentIndexStatus } from '../../../types/reader';
@@ -63,7 +64,9 @@ function formatTimestamp(value: number | null | undefined): string {
 
 function shortenModelKey(value: string | null | undefined): string {
   if (!value) return '—';
-  return value.length > 30 ? `${value.slice(0, 16)}…${value.slice(-10)}` : value;
+  const parts = value.split('::');
+  const model = parts[parts.length >= 3 ? parts.length - 2 : parts.length - 1];
+  return model.split('/').filter(Boolean).pop() || '—';
 }
 
 function entryStatusBadgeClass(status: string): string {
@@ -159,47 +162,36 @@ export default function PaperRagPanel({
       : [];
   });
 
-  return (
-    <details className="group rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]" open>
-      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 p-2.5 text-sm font-semibold">
-        <Database className="h-4 w-4 shrink-0 text-[var(--pq-accent)]" strokeWidth={1.9} />
-        <span className="shrink-0 whitespace-nowrap">{l('本地知识库', 'Local knowledge base')}</span>
-        <span className={`shrink-0 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(status)}`}>
-          {ragStatusLabel(status, l)}
-        </span>
-        {indexing ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--pq-accent)]" /> : null}
-        <span className="ml-auto shrink-0 whitespace-nowrap text-xs font-normal text-[var(--pq-text-muted)]">
-          {included ? l('参与检索', 'Included') : l('不参与检索', 'Excluded')}
-        </span>
-      </summary>
+  const needsAttention = showLiveProgress || errors.length > 0 || status === 'failed' || status === 'stale';
+  const [expanded, setExpanded] = useState(needsAttention);
+  useEffect(() => setExpanded(needsAttention), [paper.id, needsAttention]);
 
-      <div className="space-y-2.5 border-t border-[var(--pq-border-subtle)] p-2.5">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <p className="min-w-0 flex-1 text-xs text-[var(--pq-text-muted)]">{ragStatusDescription(status, l)}</p>
+  return (
+    <section className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 p-2.5">
+        <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)} className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
+          <ChevronDown aria-hidden="true" className={`h-4 w-4 ${expanded ? '' : '-rotate-90'}`} />
+          <Database className="h-4 w-4 text-[var(--pq-accent)]" />
+          {l('本地知识库', 'Local knowledge base')}
+          <span className={`rounded-full border px-2 py-0.5 text-[11px] ${statusBadgeClass(status)}`}>{ragStatusLabel(status, l)}</span>
+        </button>
           <button
             type="button"
             role="switch"
             aria-checked={included}
-            aria-label={l('参与本地知识库', 'Include in local knowledge base')}
+            aria-label={l('参与检索', 'Include in search')}
             disabled={busy}
             onClick={() => onAction(included ? 'exclude' : 'include')}
-            className={[
-              'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition',
-              included
-                ? 'border-[var(--pq-accent)] bg-[var(--pq-accent)]'
-                : 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-3)]',
-              busy ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
-            ].join(' ')}
+            className="inline-flex items-center gap-1.5 text-xs text-[var(--pq-text-muted)] disabled:opacity-60"
           >
-            <span
-              className={[
-                'inline-block h-3.5 w-3.5 rounded-full bg-[var(--pq-surface-1)] shadow-sm transition-transform',
-                included ? 'translate-x-[18px]' : 'translate-x-[3px]',
-              ].join(' ')}
-            />
+            <span aria-hidden="true" className={`inline-flex h-5 w-9 items-center rounded-full border ${included ? 'border-[var(--pq-accent)] bg-[var(--pq-accent)]' : 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-3)]'}`}>
+              <span className={`h-3.5 w-3.5 rounded-full bg-[var(--pq-surface-1)] ${included ? 'translate-x-[18px]' : 'translate-x-[3px]'}`} />
+            </span>
+            {l('参与检索', 'Include in search')}
           </button>
-        </div>
-
+      </div>
+      <div hidden={!expanded} className="space-y-2.5 border-t border-[var(--pq-border-subtle)] p-2.5">
+        <p className="text-xs text-[var(--pq-text-muted)]">{ragStatusDescription(status, l)}</p>
         {showLiveProgress ? (
           <div
             role="status"
@@ -231,15 +223,15 @@ export default function PaperRagPanel({
                 </span>
               ) : null}
               {indexing || liveProgress ? (
-                <button
+                <Button size="sm"
                   type="button"
                   onClick={handleCancelIndexing}
                   aria-label={l('取消 RAG 索引', 'Cancel RAG indexing')}
-                  className="pq-button !h-7 inline-flex shrink-0 items-center gap-1 px-2 text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)]"
+                  className="text-[var(--pq-text-muted)]"
                 >
                   <X className="h-3 w-3 shrink-0" strokeWidth={2} aria-hidden="true" />
                   <span>{l('取消', 'Cancel')}</span>
-                </button>
+                </Button>
               ) : null}
             </div>
             {progressTotal > 0 ? (
@@ -279,7 +271,7 @@ export default function PaperRagPanel({
                     {sourceStatusLabel(entry.status, l)}
                   </span>
                 </div>
-                <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
+                <dl className="mt-2 grid [@container(min-width:400px)]:grid-cols-2 gap-x-3 gap-y-1.5 text-[11px]">
                   <div className="min-w-0">
                     <dt className="text-[var(--pq-text-faint)]">{l('分块', 'Chunks')}</dt>
                     <dd className="mt-0.5 font-medium tabular-nums text-[var(--pq-text)]">
@@ -300,24 +292,17 @@ export default function PaperRagPanel({
                       <dt className="text-[var(--pq-text-faint)]">{l('模型', 'Model')}</dt>
                       <dd
                         className="mt-0.5 truncate text-[var(--pq-text-muted)]"
-                        title={entry.embeddingModelKey}
+                        title={shortenModelKey(entry.embeddingModelKey)}
                       >
                         {shortenModelKey(entry.embeddingModelKey)}
                       </dd>
                     </div>
                   ) : null}
-                  {entry.extractorVersion ? (
-                    <div className="min-w-0">
-                      <dt className="text-[var(--pq-text-faint)]">{l('抽取器', 'Extractor')}</dt>
-                      <dd
-                        className="mt-0.5 truncate font-mono text-[var(--pq-text-muted)]"
-                        title={entry.extractorVersion}
-                      >
-                        {entry.extractorVersion}
-                      </dd>
-                    </div>
-                  ) : null}
                 </dl>
+                {entry.extractorVersion ? <details className="mt-2 text-[11px] text-[var(--pq-text-muted)]">
+                  <summary className="cursor-pointer">{l('诊断详情', 'Diagnostics')}</summary>
+                  <div className="break-all">{l('抽取器', 'Extractor')} · {entry.extractorVersion}</div>
+                </details> : null}
               </div>
             ))}
           </div>
@@ -361,27 +346,26 @@ export default function PaperRagPanel({
         {actionItems.length > 0 || hasStoredIndex ? (
           <div className="flex flex-wrap items-center gap-1.5">
             {actionItems.map((item) => (
-              <button
+              <Button size="sm"
                 key={item.id}
                 type="button"
-                className="pq-button !h-8 px-2.5 text-xs"
                 disabled={item.disabled}
                 title={item.hint}
                 onClick={() => onAction(item.action)}
               >
                 {item.label}
-              </button>
+              </Button>
             ))}
             {hasStoredIndex ? (
-              <button
+              <Button size="sm"
                 type="button"
                 data-rag-clear-index
-                className="pq-button !h-8 border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] px-2.5 text-xs text-[var(--pq-danger)] hover:border-[color-mix(in_srgb,var(--pq-danger)_48%,transparent)] hover:bg-[var(--pq-error-bg)] disabled:cursor-not-allowed disabled:opacity-50"
+                variant="danger"
                 disabled={indexing || busy}
                 onClick={() => onAction('clear-index')}
               >
                 {l('清除索引', 'Clear index')}
-              </button>
+              </Button>
             ) : null}
             {actionItems.length > 0 && !ragIndexAvailable ? (
               <span className="text-[11px] text-[var(--pq-text-muted)]">
@@ -391,13 +375,13 @@ export default function PaperRagPanel({
           </div>
         ) : null}
 
-        <p className="text-[11px] leading-relaxed text-[var(--pq-text-faint)]">
+        <details><summary className="cursor-pointer text-xs">{l('索引说明', 'About indexing')}</summary><p className="text-[11px] leading-relaxed text-[var(--pq-text-faint)]">
           {l(
             '移出知识库仅暂停参与检索并保留已有索引，重新加入即恢复；如需释放空间，可点击“清除索引”手动删除（不影响 PDF、解析结果和笔记）。PDF 文本来源会在打开文献或重建全部来源时更新。',
             'Excluding only pauses retrieval and keeps this paper’s existing index, which restores immediately on re-include. Use "Clear index" to manually delete the index and free space without affecting its PDF, parsed text, or notes. The PDF-text source refreshes when the paper is opened or all sources are rebuilt.',
           )}
-        </p>
+        </p></details>
       </div>
-    </details>
+    </section>
   );
 }

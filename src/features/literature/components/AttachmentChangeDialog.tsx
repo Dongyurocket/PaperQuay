@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useRef, useState } from 'react';
 import { getAppSettingsSnapshot } from '../../../app/settings/appSettingsCache';
 import { useLocaleText } from '../../../i18n/uiLanguage';
@@ -23,6 +24,7 @@ interface Props {
   title: string;
   onRefresh: () => Promise<void>;
   onClose: () => void;
+  onRemovalSaved?: (result: AttachmentChangeResult) => void;
   onSaved: (result: AttachmentChangeResult, request: AttachmentChangeCommitRequest) => void;
 }
 
@@ -43,7 +45,7 @@ function matchPresetTag(label?: string): VersionTagPreset | '' {
 
 const field = 'pq-input w-full min-w-0 text-xs';
 
-export default function AttachmentChangeDialog({ paper, canRebuild, initial, title, onClose, onSaved, onRefresh }: Props) {
+export default function AttachmentChangeDialog({ paper, canRebuild, initial, title, onClose, onSaved, onRemovalSaved, onRefresh }: Props) {
   const l = useLocaleText();
   const [draft, setDraft] = useState(initial);
   const [promoteVersionId, setPromoteVersionId] = useState('');
@@ -51,6 +53,8 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
   const [commit, setCommit] = useState<AttachmentChangeCommitRequest | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [removed, setRemoved] = useState<AttachmentChangeResult>();
+  const promotionCommit = useRef<AttachmentChangeCommitRequest | null>(null);
   const lock = useRef(false);
   const cancel = useRef<HTMLButtonElement>(null);
   const { action, oldDisposition } = draft;
@@ -163,39 +167,45 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
   async function save() {
     if (!commit || stale || (commit.rebuild && !rebuildAllowed) || (deleting && !managed)) return;
     const result = await commitLibraryAttachmentChange(commit);
-    if (removingPrimary && promoteVersionId) {
-      const promoteTarget = (result.attachments ?? []).find(
-        item => item.id === promoteVersionId && item.kind === 'version-pdf',
-      );
-      if (promoteTarget) {
-        const promoteRequest: AttachmentChangePreviewRequest = {
-          paperId: paper.id,
-          action: 'set-primary',
-          attachmentId: promoteTarget.id,
-          originalAttachmentId: null,
-        };
-        const promotePreview = await previewLibraryAttachmentChange(promoteRequest);
-        if (promotePreview.blockedReasons.length > 0) {
-          setCommit(null);
-          await onRefresh().catch(() => undefined);
-          throw new Error(
-            l('主原文已移除，但无法提升所选替代版本：', 'Primary PDF removed, but promoting the replacement version was blocked: ')
-            + promotePreview.blockedReasons.join(', '),
-          );
-        }
-        const promoted = await commitLibraryAttachmentChange({
-          ...promoteRequest,
-          expectedUpdatedAt: promotePreview.expectedUpdatedAt,
-          previewVersion: promotePreview.previewVersion,
-          requestId: crypto.randomUUID(),
-        });
-        setCommit(null);
-        onSaved({ ...promoted, deletedFile: result.deletedFile }, commit);
-        return;
-      }
-    }
     setCommit(null);
-    onSaved(result, commit);
+    if (!removingPrimary || !promoteVersionId) {
+      onSaved(result, commit);
+      return;
+    }
+    setRemoved(result);
+    setPreview(undefined);
+    onRemovalSaved?.(result);
+    await promote(result);
+  }
+
+  async function promote(removal: AttachmentChangeResult) {
+    try {
+      if (!promotionCommit.current) {
+        const request: AttachmentChangePreviewRequest = {
+          paperId: removal.paperId, action: 'set-primary', attachmentId: promoteVersionId, originalAttachmentId: null,
+        };
+        const next = await previewLibraryAttachmentChange(request);
+        const verified = confirmedChange(request, next, next.expectedUpdatedAt);
+        if (!verified || next.before.primaryAttachmentId) {
+          throw new Error(l('请核对当前主原文和所选版本。', 'Check the current primary PDF and selected version.'));
+        }
+        promotionCommit.current = verified;
+      }
+      const request = promotionCommit.current;
+      const result = await commitLibraryAttachmentChange(request);
+      onSaved({
+        ...result,
+        deletedFile: removal.deletedFile || result.deletedFile,
+        warnings: [...new Set([...removal.warnings, ...result.warnings])],
+        reviewCount: result.reviewCount ?? removal.reviewCount,
+      }, request);
+    } catch (reason) {
+      if (/PAPER_CONFLICT|PREVIEW_(CONFLICT|EXPIRED)|PRIMARY_CONFLICT/.test(String(reason))) {
+        promotionCommit.current = null;
+      }
+      setError(l('主原文已移除，提升所选版本失败。', 'Primary PDF removed. The selected version could not be promoted.'));
+      await onRefresh().catch(() => setError(l('主原文已移除。提升和刷新均失败，请重试。', 'Primary PDF removed. Promotion and refresh failed. Please retry.')));
+    }
   }
 
   function disposition(value: AttachmentChangePreviewRequest['oldDisposition']) {
@@ -213,14 +223,20 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
     <p className="break-all" key={item.id}>{item.fileName} · {item.storedPath}</p>
   );
   return (
-    <Dialog open size="lg" labelledBy="attachment-action" dismissOnBackdrop={false}
+    <Dialog open size="lg" labelledBy="attachment-action" initialFocusRef={action === 'remove' || deleting ? cancel : undefined} dismissOnBackdrop={false}
       onClose={() => { if (!lock.current) onClose(); }}>
       <div className="max-h-[85vh] space-y-3 overflow-auto p-4 text-xs text-[var(--pq-text)]">
         <div className="flex items-center justify-between gap-2">
           <h2 id="attachment-action" className="text-base font-semibold">{title}</h2>
-          <button ref={cancel} className="pq-button" disabled={busy} onClick={onClose}>{l('取消', 'Cancel')}</button>
+          <Button size="sm" ref={cancel} disabled={busy} onClick={onClose}>{l('取消', 'Cancel')}</Button>
         </div>
         <p className="break-words">{paper.title}</p>
+        {removed && <>
+          <p role="status">{l('主原文已移除。', 'Primary PDF removed.')}</p>
+          {error && <p role="alert">{error}</p>}
+          <Button size="sm" disabled={busy} onClick={() => void run(() => promote(removed))}>{l('仅重试提升', 'Retry promotion only')}</Button>
+        </>}
+        {!removed && <>
         {target && summary(target)}
         {draft.originalAttachmentId && original && <>
           {summary(original)}
@@ -233,7 +249,7 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
           <p>{l('移除后将自动把所选替代版本提升为主原文。', 'The selected replacement version will be promoted to primary PDF after removal.')}</p>}
         <fieldset disabled={busy} className="min-w-0 space-y-3">
           {(draft.importMode || action === 'relocate') && <div className="space-y-1">
-            <button className="pq-button" onClick={() => void run(pick)}>{l('选择 PDF', 'Choose PDF')}</button>
+            <Button size="sm" onClick={() => void run(pick)}>{l('选择 PDF', 'Choose PDF')}</Button>
             <p className="break-all">{candidate}</p>
           </div>}
           {draft.importMode && <label className="block">{l('导入方式', 'Import mode')}
@@ -279,8 +295,8 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
             </label>
             <label>{l('版式', 'Layout')}
               <select className={field} value={draft.variant} onChange={event => change({ variant: event.target.value === 'sbs' ? 'sbs' : 'standard' })}>
-                <option value="standard">{l('普通译版', 'Standard')}</option>
-                <option value="sbs">{l('并排对照', 'Side by side')}</option>
+                <option value="standard">{l('单栏译文', 'Single column')}</option>
+                <option value="sbs">{l('双栏对照', 'Side by side')}</option>
               </select>
             </label>
           </div>}
@@ -329,14 +345,15 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
         {error && <p className="break-all text-[var(--pq-danger)]" role="alert">{error}</p>}
         {deleting && <p className="break-all text-[var(--pq-danger)]">{l('永久删除后只能从备份恢复', 'Permanent deletion requires a backup to restore')} · {target?.fileName}</p>}
         <div className="flex flex-wrap justify-end gap-2">
-          <button className="pq-button" disabled={busy || Boolean((draft.importMode || action === 'relocate') && !candidate)}
-            onClick={() => void run(review)}>{preview ? l('重新预览', 'Preview again') : l('预览影响', 'Preview impact')}</button>
-          {commit && !stale && <button className="pq-button" disabled={busy || Boolean(commit.rebuild && !rebuildAllowed) || Boolean(deleting && !managed)}
+          <Button size="sm" disabled={busy || Boolean((draft.importMode || action === 'relocate') && !candidate)}
+            onClick={() => void run(review)}>{preview ? l('重新预览', 'Preview again') : l('预览影响', 'Preview impact')}</Button>
+          {commit && !stale && <Button size="sm" variant={deleting || action === 'remove' ? 'danger' : 'secondary'} disabled={busy || Boolean(commit.rebuild && !rebuildAllowed) || Boolean(deleting && !managed)}
             onClick={() => void run(save)}>{deleting ? l('确认删除 1 个文件', 'Confirm deletion of 1 file')
               : action === 'remove'
                 ? (promoteVersionId ? l('移除并提升所选版本', 'Remove and promote version') : l('解除关联并保留文件', 'Detach and keep file'))
-                : l('确认更改', 'Confirm changes')}</button>}
+                : l('确认更改', 'Confirm changes')}</Button>}
         </div>
+        </>}
       </div>
     </Dialog>
   );

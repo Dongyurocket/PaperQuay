@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import type { Editor } from '@tiptap/core';
 import {
   Bold,
@@ -290,9 +291,9 @@ export function buildEditorContextMenuEntries(
     },
     {
       id: 'insert-component',
-      label: l('在下方插入组件块', 'Insert a component block below'),
+      label: l('在下方插入分区卡片', 'Insert a section card below'),
       icon: iconNode(<FileText className="h-4 w-4" strokeWidth={1.8} />),
-      onSelect: run(() => insertComponentBelowBlock(editor, context.block)),
+      onSelect: run(() => insertComponentBelowBlock(editor, context.block, l('分区卡片', 'Section card'))),
     },
     {
       id: 'duplicate-block',
@@ -375,7 +376,7 @@ export function NoteEditorHeader({
           />
 
           <div className="flex shrink-0 items-center gap-2 pt-1 text-xs text-[var(--pq-text-faint)]">
-            {!compact && onKindChange && <PageKindSelect value={pageKind ?? null} change={onKindChange} />}
+            {onKindChange && <PageKindSelect value={pageKind ?? null} change={onKindChange} />}
             {onHistory && (
               <button type="button" className="pq-icon-button" onClick={onHistory}
                 title={l('版本历史', 'Version history')} aria-label={l('版本历史', 'Version history')}>
@@ -493,14 +494,13 @@ export function NoteEditorHeader({
               {dirty ? text.externalUpdateDirtyDescription : text.externalUpdateDescription}
             </div>
           </div>
-          <button
-            type="button"
+          <Button
             onClick={onRefresh}
-            className="pq-button h-7 shrink-0 px-2.5 text-xs"
+            size="sm" className="shrink-0"
           >
             <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.8} />
             {text.refresh}
-          </button>
+          </Button>
         </div>
       ) : null}
     </>
@@ -535,15 +535,13 @@ export function NoteEditorFooter({
       <span>{formatNoteLength(wordCount, contentText, l)}</span>
       <div className="flex items-center gap-2">
         {externalUpdateAvailable ? (
-          <button
-            type="button"
+          <Button
             onClick={onRefresh}
-            className="pq-button h-8 px-3 text-sm"
             title={text.refresh}
           >
             <RefreshCw className="h-4 w-4" strokeWidth={1.8} />
             {text.refresh}
-          </button>
+          </Button>
         ) : null}
         <button
           type="button"

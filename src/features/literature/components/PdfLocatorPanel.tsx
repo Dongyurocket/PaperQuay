@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useId, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import {
@@ -10,7 +11,6 @@ import {
 import type { LiteraturePaper } from '../../../types/library';
 import { Dialog } from '../../../ui/dialog';
 
-const button = 'pq-button px-2 py-1 text-xs disabled:opacity-50';
 const badge = 'inline-flex items-center rounded border px-1.5 py-0.5 text-xs';
 
 export function PdfLocatorPanel({ paper }: { paper: LiteraturePaper }) {
@@ -19,9 +19,9 @@ export function PdfLocatorPanel({ paper }: { paper: LiteraturePaper }) {
   if (!paper.sourceRevision && paper.attachments.length < 2) return null;
   return (
     <>
-      <button type="button" className={button} onClick={() => setOpen(true)}>
+      <Button size="sm" type="button" onClick={() => setOpen(true)}>
         {l('复核摘录定位', 'Review excerpt locations')}
-      </button>
+      </Button>
       {open && <LocatorDialog key={paper.id + paper.updatedAt} paper={paper} close={() => setOpen(false)} />}
     </>
   );
@@ -59,7 +59,7 @@ function formatGeometryParts(
   return parts;
 }
 
-function LocatorDialog({ paper, close }: { paper: LiteraturePaper; close: () => void }) {
+export function LocatorDialog({ paper, close }: { paper: LiteraturePaper; close: () => void }) {
   const l = useLocaleText();
   const heading = useId();
   const [target, setTarget] = useState(paper.primaryAttachmentId ?? '');
@@ -102,7 +102,7 @@ function LocatorDialog({ paper, close }: { paper: LiteraturePaper; close: () => 
       <div className="max-h-[80vh] space-y-3 overflow-auto p-4 text-sm">
         <div className="flex items-center justify-between">
           <h2 id={heading}>{l('复核摘录定位', 'Review excerpt locations')}</h2>
-          <button type="button" className={button} onClick={close}>{l('关闭', 'Close')}</button>
+          <Button size="sm" type="button" onClick={close}>{l('关闭', 'Close')}</Button>
         </div>
         <select
           aria-label={l('目标版本', 'Target version')}
@@ -119,14 +119,13 @@ function LocatorDialog({ paper, close }: { paper: LiteraturePaper; close: () => 
             <option key={item.id} value={item.id}>{item.fileName}</option>
           ))}
         </select>
-        <button
+        <Button size="sm"
           type="button"
-          className={button}
           disabled={busy || !target}
           onClick={() => void run(async () => setRows(await previewPdfLocators(paper.id, target)))}
         >
           {busy ? l('处理中…', 'Working…') : l('预览匹配', 'Preview matches')}
-        </button>
+        </Button>
         {error && <p role="alert">{error}</p>}
         {rows?.length === 0 && <p>{l('没有摘录锚点', 'No excerpt anchors')}</p>}
         {rows?.map((row) => {
@@ -203,9 +202,8 @@ function LocatorDialog({ paper, close }: { paper: LiteraturePaper; close: () => 
                         : '';
                       return (
                         <p key={`${choice.pageNumber}-${choice.occurrenceIndex ?? idx}`} className="text-xs">
-                          <button
+                          <Button size="sm"
                             type="button"
-                            className={button}
                             disabled={busy}
                             onClick={() => save('accept', choice.pageNumber)}
                           >
@@ -213,7 +211,7 @@ function LocatorDialog({ paper, close }: { paper: LiteraturePaper; close: () => 
                               `采用第 ${choice.pageNumber} 页${labelSuffix}${occSuffix}`,
                               `Use page ${choice.pageNumber}${labelSuffix}${occSuffix}`,
                             )}
-                          </button>{' '}
+                          </Button>{' '}
                           <span>{choice.context}</span>
                         </p>
                       );
@@ -243,16 +241,16 @@ function LocatorDialog({ paper, close }: { paper: LiteraturePaper; close: () => 
                   aria-label={l('目标页码', 'Target page')}
                   defaultValue={row.mappedPage ?? ''}
                 />
-                <button type="submit" className={button} disabled={busy}>
+                <Button size="sm" type="submit" disabled={busy}>
                   {l('指定页码', 'Set page')}
-                </button>
-                <button type="button" className={button} disabled={busy} onClick={() => save('skip')}>
+                </Button>
+                <Button size="sm" type="button" disabled={busy} onClick={() => save('skip')}>
                   {l('跳过', 'Skip')}
-                </button>
+                </Button>
                 {(row.mappedPage !== null || row.skipped) && (
-                  <button type="button" className={button} disabled={busy} onClick={() => save('undo')}>
+                  <Button size="sm" type="button" disabled={busy} onClick={() => save('undo')}>
                     {l('撤销映射', 'Undo mapping')}
-                  </button>
+                  </Button>
                 )}
               </form>
             </section>

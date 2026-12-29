@@ -1,3 +1,4 @@
+import { ConfirmHost } from '../../src/ui/confirmHost';
 import { useRef, useState } from 'react';
 import { QaComposerBar } from '../../src/features/reader/chat/QaComposerBar';
 import { ChatMessageRow } from '../../src/features/reader/chat/ChatMessageRow';
@@ -15,11 +16,13 @@ export const researchMessage: DocumentChatMessage = {
 export function QaResearchUiFixture({
   width = 408, initialSkillId = null, initialInput = '', initialScope = 'current', initialPaperIds = [],
   initialRetrievalMode = 'single', modelBaseUrl = 'https://example.test/v1',
-  message = researchMessage, showMessage = true, detached = false, onSubmit = noop,
+  message = researchMessage, showMessage = true, detached = false, language = 'zh-CN', onSubmit = noop, onDeleteMessage,
 }: {
   width?: number; initialSkillId?: string | null; initialInput?: string; initialScope?: ReaderQaScopeMode;
   initialPaperIds?: string[]; initialRetrievalMode?: QaRetrievalMode;
+  language?: 'en-US' | 'zh-CN';
   modelBaseUrl?: string; message?: DocumentChatMessage; showMessage?: boolean; detached?: boolean;
+  onDeleteMessage?: (id: string) => void;
   onSubmit?: (inputOverride?: string, onAccepted?: () => void) => void;
 }) {
   const [input, setInput] = useState(initialInput);
@@ -30,12 +33,13 @@ export function QaResearchUiFixture({
   const [rag, setRag] = useState(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const composerInput = useImeSafeTextareaValue(input, setInput);
-  const l = (zh: string, _en: string) => zh;
+  const l = (zh: string, en: string) => language === 'en-US' ? en : zh;
   return (
     <div data-testid="qa-fixture" data-detached={detached} style={{ width, maxWidth: '100%', minHeight: 700, display: 'flex', flexDirection: 'column', background: 'var(--pq-surface-1)', color: 'var(--pq-text)' }}>
+      {onDeleteMessage && <ConfirmHost />}
       <div className="border-b p-3 text-sm font-semibold">{detached ? '独立问答窗口' : '文档问答'}</div>
       <div className="min-w-0 flex-1 p-4">
-        {showMessage ? <ChatMessageRow message={message} sessionId="fixture" l={l} locale="zh-CN" loading={false} copyFeedback={null} onCopy={noop} onCitationClick={noop} /> : null}
+        {showMessage ? <ChatMessageRow message={message} sessionId="fixture" l={l} locale={language} loading={false} copyFeedback={null} onDeleteMessage={onDeleteMessage} onCopy={noop} onCitationClick={noop} /> : null}
       </div>
       <QaComposerBar l={l} textareaRef={textareaRef} composerInput={composerInput} hasBlocks selectedExcerpt={null} attachments={[]}
         qaRagEnabled={rag} qaRetrievalMode={retrievalMode} qaScopeMode={scope} qaScopePaperIds={paperIds} qaScopePaperOptions={[]}

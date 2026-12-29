@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -142,6 +142,33 @@ test('batch favorite and move apply to every selected paper in one transaction',
     });
     assert.equal(moveResult.updated, 3);
     assert.equal(ids.every((id) => store.getPaper(id).categoryIds.includes(category.id)), true);
+
+    const attachmentsBefore = ids.map(id => store.getPaper(id).attachments);
+    const other = await commands.library_create_category({ request: { name: 'Keep' } });
+    for (const invalid of [category.id, 'missing-category', 'all']) {
+      const categoryChange = invalid === category.id
+        ? { addCategoryId: invalid, removeCategoryId: invalid }
+        : { removeCategoryId: invalid };
+      await assert.rejects(commands.library_batch_update_papers({
+        request: { paperIds: ids, ...categoryChange },
+      }), /Conflicting category changes|Invalid user category/);
+    }
+    await commands.library_batch_update_papers({ request: { paperIds: ids, addCategoryId: other.id } });
+    await assert.rejects(commands.library_batch_update_papers({
+      request: { paperIds: [ids[0], 'missing-paper'], removeCategoryId: category.id },
+    }), /Paper does not exist/);
+    assert.ok(store.getPaper(ids[0]).categoryIds.includes(category.id), 'failed removal must roll back');
+    await commands.library_batch_update_papers({ request: { paperIds: ids, removeCategoryId: category.id } });
+    const previousRevision = store.getPaper(ids[0]).updatedAt;
+    const repeated = await commands.library_batch_update_papers({ request: { paperIds: ids, removeCategoryId: category.id } });
+    assert.deepEqual(repeated, { papers: [], updated: 0 });
+    assert.equal(store.getPaper(ids[0]).updatedAt, previousRevision);
+    for (const [index, paperId] of ids.entries()) {
+      const current = store.getPaper(paperId);
+      assert.deepEqual(current.categoryIds, [other.id]);
+      assert.deepEqual(current.attachments, attachmentsBefore[index]);
+      assert.ok(existsSync(current.attachments[0].storedPath));
+    }
 
     await assert.rejects(
       commands.library_batch_update_papers({
@@ -308,6 +335,91 @@ test('batch delete removes managed files only after the database transaction com
   }
 });
 
+test('single and batch deletes require an explicit boolean opt-in to unlink a managed PDF', async (t) => {
+  const appPaths = createAppPaths();
+  const store = createLibraryStore(appPaths);
+  t.after(() => {
+    store.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  });
+  const commands = createLibraryCommands({ appPaths, store });
+  for (const mode of ['single', 'batch']) {
+    for (const [index, options] of [{}, { deleteFiles: false }, { deleteFiles: 'false' }].entries()) {
+      const source = path.join(appPaths.dataDir, `${mode}-${index}.pdf`);
+      writeFileSync(source, `%PDF-1.7\n${mode} ${index}`);
+      const [{ paper }] = await commands.library_import_pdfs({ request: { paths: [source], importMode: 'copy' } });
+      const managed = paper.attachments[0].storedPath;
+      assert.notEqual(managed, source);
+      if (mode === 'batch') {
+        await commands.library_batch_delete_papers({ request: { paperIds: [paper.id], ...options } });
+      } else {
+        await commands.library_delete_paper({ request: { paperId: paper.id, ...options } });
+      }
+      assert.equal(store.getPaper(paper.id), null);
+      assert.ok(existsSync(managed));
+    }
+  }
+});
+
+for (const mode of ['single', 'batch']) {
+  test(`${mode} delete preserves legacy linked PDFs inside the managed directory`, async (t) => {
+    const appPaths = createAppPaths();
+    let store = createLibraryStore(appPaths);
+    t.after(() => {
+      store.close();
+      rmSync(appPaths.dataDir, { recursive: true, force: true });
+    });
+    const storageDir = store.loadSettings().storageDir;
+    mkdirSync(storageDir, { recursive: true });
+    const imports = createLibraryCommands({ appPaths, store });
+    const paperIds = [];
+    const retained = new Map();
+    const removed = [];
+    for (const [name, ownership] of Object.entries({
+      flag: false, linked: 'linked', keep: 'keep', external: 'external', unknown: 'unrecognized',
+      managed: 'managed', managedFlag: true, unmarked: null, mixed: 'managed',
+    })) {
+      const storedPath = path.join(storageDir, name + '.pdf');
+      const bytes = Buffer.from(`%PDF-1.7\n${mode}-${name}\n`);
+      writeFileSync(storedPath, bytes);
+      const [{ paper }] = await imports.library_import_pdfs({ request: { paths: [storedPath], importMode: 'keep' } });
+      const attachment = paper.attachments[0];
+      assert.equal(attachment.storedPath, storedPath);
+      attachment.ownership = ownership;
+      if (name === 'mixed' && mode === 'single') {
+        paper.attachments.push({ ...attachment, id: 'linked-alias', kind: 'supplementary-pdf', ownership: 'keep' });
+      }
+      store.savePaper(paper);
+      paperIds.push(paper.id);
+      if (name === 'mixed' && mode === 'batch') {
+        const [other] = await seedLibrary(imports, appPaths, 1);
+        other.attachments.push({ ...attachment, paperId: other.id, id: 'linked-alias', kind: 'supplementary-pdf', ownership: 'linked' });
+        store.savePaper(other);
+        paperIds.push(other.id);
+      }
+      if (['managed', 'managedFlag', 'unmarked'].includes(name)) removed.push(storedPath);
+      else retained.set(storedPath, bytes);
+    }
+    store.close();
+    store = createLibraryStore(appPaths);
+    assert.equal(store.getPaper(paperIds[0]).attachments[0].ownership, false);
+    const commands = createLibraryCommands({ appPaths, store });
+    if (mode === 'batch') {
+      const result = await commands.library_batch_delete_papers({ request: { paperIds, deleteFiles: true } });
+      assert.equal(result.deleted, paperIds.length);
+      assert.deepEqual(result.fileFailures, []);
+    } else {
+      for (const paperId of paperIds) {
+        await commands.library_delete_paper({ request: { paperId, deleteFiles: true } });
+      }
+    }
+    assert.ok(paperIds.every(id => store.getPaper(id) === null));
+    assert.ok(removed.every(file => !existsSync(file)), 'the exclusively managed file should be deleted');
+    assert.deepEqual([...retained.keys()].filter(file => !existsSync(file)).map(file => path.basename(file)), []);
+    for (const [file, bytes] of retained) assert.deepEqual(readFileSync(file), bytes);
+  });
+}
+
 test('attachment filters query only ids/attachments instead of hydrating the whole library', async () => {
   const appPaths = createAppPaths();
   const store = createLibraryStore(appPaths);
@@ -337,6 +449,68 @@ test('attachment filters query only ids/attachments instead of hydrating the who
     assert.equal(withoutPdf.total, 0);
     assert.equal(loadCalls, 0);
   } finally {
+    store.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('metadata and category assignments share one guarded SQLite commit', async () => {
+  const appPaths = createAppPaths();
+  const store = createLibraryStore(appPaths);
+  const commands = createLibraryCommands({ appPaths, store });
+  const remote = createLibraryStore(appPaths);
+  const { DatabaseSync } = require('node:sqlite');
+  const observer = new DatabaseSync(appPaths.libraryDatabasePath);
+  try {
+    const [paper] = await seedLibrary(commands, appPaths, 1);
+    const before = remote.getPaper(paper.id);
+    const create = name => commands.library_create_category({ request: { name } });
+    const a = await create('First');
+    const b = await create('Second');
+    const system = (await commands.library_init()).categories.find(item => item.isSystem);
+    const save = patch => commands.library_update_paper({ request: {
+      paperId: paper.id, title: 'Edited', expectedUpdatedAt: paper.updatedAt,
+      expectedCategoryIds: [], ...patch,
+    } });
+    for (const categoryId of ['deleted-category', system.id]) {
+      await assert.rejects(save({ categoryIds: [a.id, categoryId] }), /Invalid user category/);
+      const unchanged = remote.getPaper(paper.id);
+      assert.equal(unchanged.title, paper.title);
+      assert.equal(unchanged.updatedAt, paper.updatedAt);
+      assert.deepEqual(unchanged.categoryIds, []);
+    }
+
+    // Fail during relation insertion, after the paper row has already been upserted.
+    observer.exec("CREATE TRIGGER fail_assignment BEFORE INSERT ON paper_categories BEGIN SELECT RAISE(ABORT, 'injected category failure'); END");
+    await assert.rejects(save({ categoryIds: [a.id] }), /injected category failure/);
+    observer.exec('DROP TRIGGER fail_assignment');
+    assert.deepEqual(remote.getPaper(paper.id), before);
+
+    await assert.rejects(save({ expectedUpdatedAt: undefined, categoryIds: [] }), /PAPER_CONFLICT/);
+    await assert.rejects(save({ expectedCategoryIds: undefined, categoryIds: [] }), /array of strings/);
+    assert.deepEqual(remote.getPaper(paper.id), before);
+    const saved = await save({ categoryIds: [a.id, b.id, a.id] });
+    assert.equal(saved.title, 'Edited');
+    assert.ok(saved.updatedAt > paper.updatedAt);
+    assert.deepEqual(remote.getPaper(paper.id).categoryIds, [a.id, b.id]);
+    await assert.rejects(save({ categoryIds: [] }), /PAPER_CONFLICT/);
+
+    // Deleting a category cascades membership removal without advancing the paper version.
+    remote.deleteCategories({ categoryIds: [b.id] });
+    const current = remote.getPaper(paper.id);
+    assert.equal(current.updatedAt, saved.updatedAt);
+    assert.deepEqual(current.categoryIds, [a.id]);
+    for (const changes of [{ categoryIds: [] }, {}]) {
+      await assert.rejects(save({ title: 'Stale edit', expectedUpdatedAt: saved.updatedAt,
+        expectedCategoryIds: saved.categoryIds, ...changes }), /PAPER_CONFLICT/);
+    }
+    assert.deepEqual(remote.getPaper(paper.id), current);
+    const cleared = await save({ expectedUpdatedAt: current.updatedAt, expectedCategoryIds: [a.id], categoryIds: [] });
+    assert.deepEqual(cleared.categoryIds, []);
+    assert.deepEqual(remote.getPaper(paper.id).categoryIds, []);
+  } finally {
+    observer.close();
+    remote.close();
     store.close();
     rmSync(appPaths.dataDir, { recursive: true, force: true });
   }

@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { Component, memo, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
@@ -42,7 +43,7 @@ function SectionCard({
         className,
       )}
     >
-      <div className="flex flex-col gap-3 border-b border-[var(--pq-border)] px-4 py-3 xl:flex-row xl:items-start xl:justify-between">
+      <div className="flex items-start justify-between gap-2 border-b border-[var(--pq-border)] px-4 py-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-2">
             {icon ? (
@@ -58,7 +59,7 @@ function SectionCard({
             </div>
           </div>
         </div>
-        {actions ? <div className="min-w-0 shrink-0 xl:max-w-[58%]">{actions}</div> : null}
+        {actions ? <div className="min-w-0 shrink-0 max-w-[58%]">{actions}</div> : null}
       </div>
       <div className={cn('px-4 py-3', contentClassName)}>{children}</div>
     </section>
@@ -470,9 +471,9 @@ function SummaryPanel({
               ? l('未配置概览模型，可继续查看已保存内容。', 'No overview model configured. Saved content is available.')
               : l('概览模型未配置', 'Overview model not configured')}</span>
             {onOpenSettings ? (
-              <button type="button" onClick={onOpenSettings} className="pq-button h-8 !gap-1 px-2 text-xs">
+              <Button onClick={onOpenSettings} className="!gap-1">
                 <Settings aria-hidden="true" className="h-3.5 w-3.5" />{l('模型设置', 'Model Settings')}
-              </button>
+              </Button>
             ) : null}
           </div>
         ) : null}
@@ -524,10 +525,10 @@ function SummaryPanel({
             <p>{l('尚未生成内容。', 'No summary has been generated yet.')}</p>
             {aiConfigured ? <p className="text-xs">{l('概览模型已配置', 'Overview model configured')}</p> : null}
             {!hasBlocks ? <p className="text-xs">{l('加载文档内容后即可生成。', 'Load the document content to generate a summary.')}</p> : null}
-            <button type="button" onClick={() => void generate()}
-              disabled={!canGenerate} aria-disabled={!canGenerate || confirming} title={generateHint} aria-label={generateLabel} className="pq-button h-8 px-3 text-xs">
+            <Button onClick={() => void generate()}
+              disabled={!canGenerate} aria-disabled={!canGenerate || confirming} title={generateHint} aria-label={generateLabel}>
               {generateLabel}
-            </button>
+            </Button>
           </div>
         )}
       </div>
@@ -659,17 +660,17 @@ function SelectionPanel({
           )}
 
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
+            <Button
               onClick={onAppendSelectedExcerptToQa}
-              className="pq-button-primary px-4 py-2 text-sm"
+              variant="primary"
             >
               {l('加入问答', 'Add to QA')}
-            </button>
+            </Button>
             <button
               type="button"
+              disabled={!aiConfigured || selectedExcerptTranslating}
               onClick={onTranslateSelectedExcerpt}
-              className="rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-4 py-2 text-sm font-medium text-[var(--pq-text-muted)] transition hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]"
+              className="disabled:opacity-50 rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-4 py-2 text-sm font-medium text-[var(--pq-text-muted)] transition hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]"
             >
               {l('立即翻译', 'Translate Now')}
             </button>

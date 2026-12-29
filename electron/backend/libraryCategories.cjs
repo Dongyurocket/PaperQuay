@@ -56,11 +56,39 @@ function loadCategoryById(store, categoryId) {
   return loadAllCategories(store).find((item) => item.id === categoryId) ?? null;
 }
 
+function normalizeCategoryIds(ids) {
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) {
+    throw new Error('categoryIds must be an array of strings');
+  }
+  return [...new Set(ids.map(cleanString).filter(Boolean))];
+}
+
+function validatedUserCategoryIds(store, categoryIds) {
+  const ids = normalizeCategoryIds(categoryIds);
+  for (const id of ids) {
+    const category = loadCategoryById(store, id);
+    if (!category || category.isSystem) throw new Error(`Invalid user category: ${id}`);
+  }
+  return ids;
+}
+
 function loadPaperById(store, paperId) {
   if (typeof store.getPaper === 'function') {
     return store.getPaper(paperId);
   }
   return store.load().papers.find((item) => item.id === paperId) ?? null;
+}
+
+function changePaperCategories(store, paperId, change) {
+  if (typeof store.applyPaperChange === 'function') {
+    return store.applyPaperChange({ paperId, change });
+  }
+  const paper = loadPaperById(store, paperId);
+  if (!paper) throw new Error('Paper does not exist');
+  change(paper);
+  paper.updatedAt = now();
+  store.savePaper(paper);
+  return paper;
 }
 
 function createLibraryCategoryCommands({ store }) {
@@ -165,42 +193,19 @@ function createLibraryCategoryCommands({ store }) {
       const categoryId = cleanString(request?.categoryId);
       if (!paperId) throw new Error('paperId is required');
       if (!categoryId) throw new Error('categoryId is required');
-      const paper = loadPaperById(store, paperId);
-      if (!paper) throw new Error('Paper does not exist');
-      const category = loadCategoryById(store, categoryId);
-      if (!category || category.isSystem) throw new Error(`Invalid user category: ${categoryId}`);
-      if (!paper.categoryIds.includes(categoryId)) paper.categoryIds.push(categoryId);
-      paper.updatedAt = now();
-      store.savePaper(paper);
-      return paper;
+      return changePaperCategories(store, paperId, paper => {
+        validatedUserCategoryIds(store, [categoryId]);
+        if (!paper.categoryIds.includes(categoryId)) paper.categoryIds.push(categoryId);
+      });
     },
 
     async library_set_paper_categories({ request }) {
       const paperId = cleanString(request?.paperId);
       const categoryIds = request?.categoryIds;
       if (!paperId) throw new Error('paperId is required');
-      if (!Array.isArray(categoryIds) || categoryIds.some((id) => typeof id !== 'string')) {
-        throw new Error('categoryIds must be an array of strings');
-      }
-      const paper = loadPaperById(store, paperId);
-      if (!paper) throw new Error('Paper does not exist');
-      const uniqueIds = [...new Set(categoryIds.map(cleanString).filter(Boolean))];
-      if (typeof store.getCategory === 'function') {
-        for (const categoryId of uniqueIds) {
-          const category = store.getCategory(categoryId);
-          if (!category || category.isSystem) throw new Error(`Invalid user category: ${categoryId}`);
-        }
-      } else {
-        const categories = new Map(loadAllCategories(store).map((category) => [category.id, category]));
-        for (const categoryId of uniqueIds) {
-          const category = categories.get(categoryId);
-          if (!category || category.isSystem) throw new Error(`Invalid user category: ${categoryId}`);
-        }
-      }
-      paper.categoryIds = uniqueIds;
-      paper.updatedAt = now();
-      store.savePaper(paper);
-      return paper;
+      return changePaperCategories(store, paperId, paper => {
+        paper.categoryIds = validatedUserCategoryIds(store, categoryIds);
+      });
     },
 
     async library_list_saved_views() {
@@ -261,4 +266,4 @@ function createLibraryCategoryCommands({ store }) {
   return commands;
 }
 
-module.exports = { createLibraryCategoryCommands };
+module.exports = { createLibraryCategoryCommands, normalizeCategoryIds, validatedUserCategoryIds };

@@ -3,6 +3,8 @@ import type { Node } from '@tiptap/pm/model';
 import katex from 'katex';
 import { useId, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
+import { Button } from '../../../ui/button';
+import { isImeComposing } from '../../../utils/ime';
 import { Dialog } from '../../../ui/dialog';
 import { createAcademicKatexMacros } from '../../../utils/katexConfig';
 
@@ -36,14 +38,20 @@ export function MathEditor({ target, editor, close }: { target: MathTarget; edit
     <Dialog open onClose={close} labelledBy={heading} className="p-4">
       <h2 id={heading} className="mb-3 font-semibold">{l('编辑公式', 'Edit math')}</h2>
       <textarea aria-label="LaTeX" className="pq-input w-full font-mono" rows={block ? 5 : 2}
+        onKeyDown={(event) => {
+          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && !isImeComposing(event)) {
+            event.preventDefault();
+            if (preview && latex.trim()) apply();
+          }
+        }}
         value={latex} onChange={(event) => setLatex(event.target.value)} />
       {preview ? <div className="my-3 overflow-auto p-2" dangerouslySetInnerHTML={{ __html: preview }} />
-        : <p role="status">{l('请检查 LaTeX 语法。', 'Check the LaTeX syntax.')}</p>}
+        : <p role="status" className="rounded-lg bg-[var(--pq-warning-bg)] p-2 text-[var(--pq-warning)]">{l('请检查 LaTeX 语法。', 'Check the LaTeX syntax.')}</p>}
       <div className="flex justify-end gap-2">
-        <button type="button" className="pq-button" onClick={close}>{l('取消', 'Cancel')}</button>
-        <button type="button" className="pq-button-primary" disabled={!preview || !latex.trim()} onClick={apply}>
+        <Button onClick={close}>{l('取消', 'Cancel')}</Button>
+        <Button variant="primary" disabled={!preview || !latex.trim()} onClick={apply}>
           {l('应用', 'Apply')}
-        </button>
+        </Button>
       </div>
     </Dialog>
   );

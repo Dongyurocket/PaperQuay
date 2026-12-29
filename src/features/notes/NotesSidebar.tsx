@@ -4,14 +4,13 @@ import { useTabsStore } from '../../stores/useTabsStore';
 import { toast } from '../../ui/toast';
 import { confirmAnchorRemoval } from './editor/anchorDeletionGuard';
 import { resolveNoteAnchorLocation } from './noteAnchorLocation';
-import { PAGE_KIND_FILTERS } from './PageKindSelect';
+import { PageKindSelect } from './PageKindSelect';
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import {
   Copy,
   FilePlus2,
   FileText,
   GitBranch,
-  ListTree,
   MapPin,
   PanelRightClose,
   Plus,
@@ -38,7 +37,7 @@ import { buildQuoteMarkdown, noteMatchesFilter } from './noteUtils';
 import { noteAnchorDisplayText, noteDisplayTitle } from './notesDisplay';
 import { noteErrorMessage, noteRecallLabel, noteSearchWarningText } from './notesText';
 
-type NotesFilterKey = 'all' | 'highlight' | 'ai-chat' | 'standalone' | NotePageKind;
+type NotesFilterKey = 'all' | 'highlight' | 'ai-chat' | 'standalone';
 type DrawerTab = 'anchors' | 'notes';
 
 type SidebarContextMenu =
@@ -73,10 +72,10 @@ interface NotesSidebarProps {
 }
 
 const FILTERS: Array<{ key: NotesFilterKey; zh: string; en: string }> = [
-  { key: 'all', zh: '全部', en: 'All' },
+  { key: 'all', zh: '全部来源', en: 'All sources' },
   { key: 'highlight', zh: 'PDF', en: 'PDF' },
   { key: 'ai-chat', zh: 'AI', en: 'AI' },
-  { key: 'standalone', zh: '笔记', en: 'Notes' },
+  { key: 'standalone', zh: '独立笔记', en: 'Standalone' },
 ];
 
 function anchorPageLabel(anchor: NoteAnchor, l: Localizer) {
@@ -141,6 +140,7 @@ export function NotesSidebar({
 }: NotesSidebarProps) {
   const l = useLocaleText();
   const [filter, setFilter] = useState<NotesFilterKey>('all');
+  const [pageKind, setPageKind] = useState<NotePageKind | null>(null);
   const removeLocation = useRef<((id: string) => void) | null>(null);
   const [selectedTag, setSelectedTag] = useState('');
   const [search, setSearch] = useState('');
@@ -159,8 +159,9 @@ export function NotesSidebar({
   const canAddSelection = Boolean(selectedExcerpt?.text.trim());
 
   const scopedNotes = useMemo(() => notes.filter((note) => noteMatchesFilter(note, filter)
+    && (!pageKind || note.pageKind === pageKind)
     && (!selectedTag || note.tags.includes(selectedTag))
-    && (!folderId || (folderId === '__uncategorized__' ? !note.folderId : note.folderId === folderId))), [filter, folderId, notes, selectedTag]);
+    && (!folderId || (folderId === '__uncategorized__' ? !note.folderId : note.folderId === folderId))), [filter, folderId, notes, selectedTag, pageKind]);
   const scopeIds = JSON.stringify(scopedNotes.map((note) => note.id).sort());
   const query = search.trim();
   const searchKey = JSON.stringify([query, scopeIds, scopedNotes.map((note) => [note.id, note.updatedAt])]);
@@ -334,27 +335,21 @@ export function NotesSidebar({
       onContextMenu={openSurfaceContextMenu}
     >
       <div className="flex items-center justify-between gap-2 border-b border-[var(--pq-border-subtle)] px-2 py-2">
-        <button
-          type="button"
-          onClick={() => {
-            setDrawerTab('anchors');
-            setDrawerOpen((open) => !open);
-          }}
-          className={cn(
-            'inline-flex min-w-0 items-center gap-2 rounded-[var(--pq-radius-sm)] px-2.5 py-1.5 text-sm font-medium transition',
-            drawerOpen
-              ? 'bg-[var(--pq-accent-bg)] text-[var(--pq-text)]'
-              : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-          )}
-          aria-expanded={drawerOpen}
-        >
-          <ListTree className="h-4 w-4 shrink-0" strokeWidth={1.8} />
-          <span className="shrink-0">{l('摘录', 'Excerpts')}</span>
-          <span className="rounded-md bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
-            {activeAnchors.length}
-          </span>
-          {error ? <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--pq-error)]" title={noteErrorMessage(error, l)} /> : null}
-        </button>
+        <div className="flex min-w-0 items-center rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] p-0.5">
+          {([
+            ['anchors', l(`摘录 ${activeAnchors.length}`, `Excerpts ${activeAnchors.length}`)],
+            ['notes', l(`笔记 ${notes.length}`, `Notes ${notes.length}`)],
+          ] as const).map(([tab, label]) => (
+            <button key={tab} type="button" aria-expanded={drawerOpen && drawerTab === tab}
+              onClick={() => {
+                setDrawerOpen(!drawerOpen || drawerTab !== tab);
+                setDrawerTab(tab);
+              }}
+              className={cn('truncate rounded-md px-2 py-1 text-xs', drawerOpen && drawerTab === tab && 'bg-[var(--pq-surface-1)] text-[var(--pq-accent)]')}>
+              {label}
+            </button>
+          ))}
+        </div>
 
         <div className="flex items-center gap-1.5">
           <button
@@ -392,27 +387,6 @@ export function NotesSidebar({
 
       {drawerOpen ? (
         <div className="pq-card absolute left-2 right-2 top-12 z-30 flex max-h-[min(480px,62%)] min-h-[180px] flex-col overflow-hidden p-2 shadow-[var(--pq-shadow-dialog)]">
-          <div className="flex shrink-0 items-center gap-1 rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] p-1">
-            {([
-              ['anchors', l(`定位 ${activeAnchors.length}`, `Locations ${activeAnchors.length}`)],
-              ['notes', l(`笔记 ${notes.length}`, `Notes ${notes.length}`)],
-            ] as Array<[DrawerTab, string]>).map(([tab, label]) => (
-              <button
-                key={tab}
-                type="button"
-                onClick={() => setDrawerTab(tab)}
-                className={cn(
-                  'h-7 flex-1 rounded-md px-2 text-xs font-medium transition',
-                  drawerTab === tab
-                    ? 'bg-[var(--pq-surface)] text-[var(--pq-text)] shadow-[var(--pq-shadow-soft)]'
-                    : 'text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]',
-                )}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
           {error ? (
             <div className="mt-2 shrink-0 rounded-[var(--pq-radius-sm)] border border-[var(--pq-error-bg)] bg-[var(--pq-error-bg)] px-2.5 py-1.5 text-xs text-[var(--pq-error)]">
               {noteErrorMessage(error, l)}
@@ -498,22 +472,13 @@ export function NotesSidebar({
                 {folders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
               </select>
 
-              <div className="mt-2 flex shrink-0 items-center gap-1 overflow-x-auto">
-                {FILTERS.map((item) => (
-                  <button
-                    key={item.key}
-                    type="button"
-                    onClick={() => setFilter(item.key)}
-                    className={cn(
-                      'shrink-0 rounded-md px-2 py-1 text-[11px] font-medium transition',
-                      filter === item.key
-                        ? 'bg-[var(--pq-bg-tertiary)] text-[var(--pq-text)]'
-                        : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                    )}
-                  >
-                    {l(item.zh, item.en)}
-                  </button>
-                ))}
+              <div className="mt-2 grid shrink-0 grid-cols-2 gap-1">
+                <select className="pq-input min-w-0 px-1 text-xs" value={filter}
+                  aria-label={l('按笔记来源筛选', 'Filter by note source')}
+                  onChange={(event) => setFilter(event.target.value as NotesFilterKey)}>
+                  {FILTERS.map((item) => <option key={item.key} value={item.key}>{l(item.zh, item.en)}</option>)}
+                </select>
+                <PageKindSelect filter value={pageKind} change={setPageKind} />
               </div>
 
               {query ? <div className="mt-1 text-[11px] text-[var(--pq-text-faint)]" role="status">
@@ -528,13 +493,6 @@ export function NotesSidebar({
               <div className="mt-1 flex shrink-0 items-center gap-1 overflow-x-auto">
                 {selectedTag && <button className="pq-chip" type="button" onClick={() => setSelectedTag('')}
                   aria-label={l(`清除标签 #${selectedTag}`, `Clear tag #${selectedTag}`)}>#{selectedTag} ×</button>}
-                {PAGE_KIND_FILTERS.map((item) => (
-                  <button key={item.key} type="button" onClick={() => setFilter(item.key)}
-                    className={cn('shrink-0 rounded-md px-2 py-1 text-[11px] font-medium transition',
-                      filter === item.key ? 'bg-[var(--pq-bg-tertiary)] text-[var(--pq-text)]' : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]')}>
-                    {l(item.zh, item.en)}
-                  </button>
-                ))}
               </div>
 
               <div className="mt-2 min-h-0 flex-1 overflow-y-auto">
@@ -593,6 +551,7 @@ export function NotesSidebar({
           }}
           onTagClick={(tag) => {
             setFilter('all');
+            setPageKind(null);
             setFolderId('');
             setSearch('');
             setSelectedTag(tag);

@@ -606,7 +606,7 @@ test('FEAT-05 UI: CitationExportModal, CitationImportModal, CategorySidebar, Too
         export const selectLibraryPdfFiles = async () => [];
         export const updateLibraryPaper = async (req) => req;
       `,
-      metadata: 'export const lookupLiteratureMetadata = async () => null;',
+      metadata: "export const lookupLiteratureMetadata = async () => ({ title: 'Resolved paper', authors: ['Chen'] });",
       toast: 'export const toast = Object.assign(() => {}, { success: () => {}, error: () => {}, info: () => {} });',
     },
   );
@@ -633,6 +633,16 @@ test('FEAT-05 UI: CitationExportModal, CitationImportModal, CategorySidebar, Too
 
     const importViolations = await runAxe(dialogEl);
     assert.deepEqual(importViolations, [], `CitationImportModal axe violations: ${JSON.stringify(importViolations)}`);
+    const choice = matchedRow.querySelector('input')!;
+    await act(async () => choice.click());
+    const resolve = [...dialogEl.querySelectorAll('button')].find(button => button.textContent?.includes('解析 DOI'))!;
+    await act(async () => resolve.click());
+    assert.ok(dialogEl.textContent?.includes('Resolved paper'));
+    assert.equal(dialogEl.querySelector<HTMLInputElement>('[data-citation-import-row] input')!.checked, false);
+    const props = { categories: [category], existingPapersOverride: [paper], onClose() {}, onImported() {} };
+    await importMounted.render({ ...props, open: false });
+    await importMounted.render({ ...props, open: true });
+    assert.equal(document.querySelector<HTMLTextAreaElement>('[data-citation-import-input]')!.value, '');
   } finally {
     await importMounted.unmount();
   }

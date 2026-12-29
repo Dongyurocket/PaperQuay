@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 // B7.3: graph control sidebar. Rendering-only; all state lives in the workspace.
 
 import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react';
@@ -5,9 +6,6 @@ import {
   BookOpen,
   ChevronDown,
   ChevronRight,
-  Crosshair,
-  Download,
-  FileJson2,
   FileText,
   Filter,
   GitBranch,
@@ -15,7 +13,6 @@ import {
   Layers,
   Link2,
   Loader2,
-  Maximize2,
   MessageSquare,
   Network,
   RefreshCw,
@@ -37,7 +34,7 @@ import type {
 import type { LibraryAffiliationProgress, LibraryReferenceProgress } from '../../types/library.ts';
 import type { GraphColorMode, GraphFacetFilters } from './graphPresentation.ts';
 import {
-  GRAPH_EDGE_COLORS,
+  ragStatusLabel,
   GRAPH_NODE_COLORS,
   localizeGraphNodeType,
   localizeNoteHealthIssue,
@@ -96,6 +93,8 @@ export interface GraphSidebarProps {
   l: (zh: string, en: string) => string;
   isEnglish: boolean;
   workspaceActive: boolean;
+  customView?: boolean;
+  onCollapse?: () => void;
 
   search: string;
   onSearchChange: (value: string) => void;
@@ -356,13 +355,6 @@ function RangeField({
   );
 }
 
-const VIEW_MODES: Array<{ id: GraphViewMode; zh: string; en: string; hintZh: string; hintEn: string }> = [
-  { id: 'overview', zh: '主题总览', en: 'Overview', hintZh: '论文 + 引用 + 语义，标签/分类只用于着色。', hintEn: 'Papers, citations and semantic links; tags/collections only color the graph.' },
-  { id: 'focus', zh: '聚焦', en: 'Focus', hintZh: '以选中文献为中心，显示 1 跳邻居。', hintEn: 'Center on the selected paper and show one hop.' },
-  { id: 'mixed', zh: '混合', en: 'Mixed', hintZh: '文献、笔记、标签、分类一起看。', hintEn: 'Papers, notes, tags and collections together.' },
-  { id: 'custom', zh: '自定义', en: 'Custom', hintZh: '保留当前节点/边组合。', hintEn: 'Keep the current node/edge selection.' },
-];
-
 function GraphSidebarComponent(props: GraphSidebarProps) {
   const { l, isEnglish } = props;
   const searchInputId = useId();
@@ -370,7 +362,7 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
   const yearMinId = useId();
   const yearMaxId = useId();
   const aggregateThresholdId = useId();
-  const activeViewMode = VIEW_MODES.find((mode) => mode.id === props.viewMode) ?? VIEW_MODES[0];
+
   const canUseSelectedAsSource = Boolean(
     props.selectedNode
     && (props.selectedNode.type === 'paper' || props.selectedNode.type === 'note')
@@ -391,11 +383,6 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             <div className="text-[11px] text-[var(--pq-text-muted)]">
               {props.nodeCount} {l('节点', 'nodes')} · {props.edgeCount} {l('关系', 'edges')}
             </div>
-            {props.samplingSummary ? (
-              <div className="truncate text-[11px] font-medium text-[var(--pq-text-faint)]" title={props.samplingSummary}>
-                {props.samplingSummary}
-              </div>
-            ) : null}
           </div>
           <button
             type="button"
@@ -406,6 +393,8 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
           >
             <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.8} />
           </button>
+          {props.onCollapse && <Button size="sm" aria-expanded={true}
+            onClick={props.onCollapse}>{l('收起', 'Collapse')}</Button>}
         </div>
 
         <MissingCitedPapersButton />
@@ -457,36 +446,18 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
         ) : null}
 
         <div className="mt-3">
-          <label htmlFor={viewModeSelectId} className="mb-1.5 block text-xs font-semibold text-[var(--pq-text)]">{l('视图模式', 'View Mode')}</label>
-          <select
-            id={viewModeSelectId}
-            aria-label={l('视图模式', 'View mode')}
-            value={props.viewMode}
-            onChange={(event) => props.onViewModeChange(event.target.value as GraphViewMode)}
-            className="h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
-          >
-            {VIEW_MODES.map((mode) => (
-              <option key={mode.id} value={mode.id}>{isEnglish ? mode.en : mode.zh}</option>
-            ))}
+          <label htmlFor={viewModeSelectId} className="block text-xs font-semibold">{l('图谱视图', 'Graph view')}</label>
+          <select id={viewModeSelectId} className="pq-input h-8 w-full px-2 text-xs"
+            value={props.customView ? 'manual' : props.perspective}
+            onChange={(event) => {
+              if (event.target.value === 'manual') props.onViewModeChange('custom');
+              else props.onPerspectiveChange(event.target.value as GraphPerspective);
+            }}>
+            {props.perspectives.map((item) => <option key={item.id} value={item.id}>{isEnglish ? item.en : item.zh}</option>)}
+            <option value="manual">{l('自定义组合', 'Custom combination')}</option>
           </select>
-          <div className="mt-1.5 text-[11px] leading-5 text-[var(--pq-text-faint)]">
-            {isEnglish ? activeViewMode.hintEn : activeViewMode.hintZh}
-          </div>
         </div>
-
-        <div className="mt-2 grid grid-cols-2 gap-2">
-          <label className="text-[11px] font-medium text-[var(--pq-text-muted)]">
-            {l('视角', 'Perspective')}
-            <select
-              value={props.perspective}
-              onChange={(event) => props.onPerspectiveChange(event.target.value as GraphPerspective)}
-              className="mt-1 h-8 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 text-xs text-[var(--pq-text)]"
-            >
-              {props.perspectives.map((item) => (
-                <option key={item.id} value={item.id}>{isEnglish ? item.en : item.zh}</option>
-              ))}
-            </select>
-          </label>
+        <div className="mt-2">
           <label className="text-[11px] font-medium text-[var(--pq-text-muted)]">
             {l('着色', 'Color by')}
             <select
@@ -502,20 +473,19 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
           </label>
         </div>
         <div className="mt-1.5 text-[11px] leading-5 text-[var(--pq-text-faint)]">
-          {isEnglish ? props.activePerspective.descriptionEn : props.activePerspective.descriptionZh}
+          {props.customView ? l('在图例中选择要显示的节点和关系。', 'Choose visible nodes and links in the legend.') : isEnglish ? props.activePerspective.descriptionEn : props.activePerspective.descriptionZh}
         </div>
         {props.onOpenAuthorAliases || (props.isolatedPaperCount ?? 0) > 0 ? (
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {props.onOpenAuthorAliases ? (
-              <button
-                type="button"
+              <Button
                 data-open-author-aliases
                 onClick={props.onOpenAuthorAliases}
-                className="pq-button inline-flex min-h-[var(--pq-control-sm)] flex-1 items-center justify-center gap-1.5 px-2 text-[11px]"
+                size="sm" className="inline-flex min-h-[var(--pq-control-sm)] flex-1 items-center justify-center"
               >
                 <GitBranch className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span className="truncate">{l('作者变体与别名', 'Author Variants & Aliases')}</span>
-              </button>
+              </Button>
             ) : null}
             {(props.isolatedPaperCount ?? 0) > 0 && props.onToggleCollapseIsolatedPapers ? (
               <button
@@ -679,22 +649,20 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
             {props.localNodeId && (props.onStartLocalQa || props.onCreateLocalReadingList) ? (
               <div className="mt-2 flex flex-wrap gap-1.5">
                 {props.onStartLocalQa ? (
-                  <button
-                    type="button"
+                  <Button
                     onClick={props.onStartLocalQa}
-                    className="pq-button h-7 flex-1 justify-center px-2 text-[11px]"
+                    size="sm" className="flex-1 justify-center"
                   >
                     <MessageSquare className="h-3 w-3" /> {l('邻域问答', 'Local QA')}
-                  </button>
+                  </Button>
                 ) : null}
                 {props.onCreateLocalReadingList ? (
-                  <button
-                    type="button"
+                  <Button
                     onClick={props.onCreateLocalReadingList}
-                    className="pq-button h-7 flex-1 justify-center px-2 text-[11px]"
+                    size="sm" className="flex-1 justify-center"
                   >
                     <BookOpen className="h-3 w-3" /> {l('阅读清单', 'Reading list')}
-                  </button>
+                  </Button>
                 ) : null}
               </div>
             ) : null}
@@ -893,12 +861,8 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                     className="mt-0.5 h-7 w-full rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px] text-[var(--pq-text)]"
                   >
                     <option value="">{l('全部', 'All')}</option>
-                    <option value="ready">{l('已就绪', 'Ready')}</option>
-                    <option value="pending">{l('待索引', 'Pending')}</option>
-                    <option value="stale">{l('需更新', 'Stale')}</option>
-                    <option value="failed">{l('失败', 'Failed')}</option>
-                    <option value="none">{l('未索引', 'None')}</option>
-                    <option value="excluded">{l('已排除', 'Excluded')}</option>
+                    {(['ready', 'pending', 'stale', 'failed', 'none', 'excluded'] as const).map((status) =>
+                      <option key={status} value={status}>{ragStatusLabel(status, isEnglish)}</option>)}
                   </select>
                 </label>
               </div>
@@ -915,13 +879,12 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
                 commitOnRelease
               />
               {props.hasActiveFacets && props.onResetFacets ? (
-                <button
-                  type="button"
+                <Button
                   onClick={props.onResetFacets}
-                  className="pq-button h-7 w-full justify-center px-2 text-[11px]"
+                  size="sm" className="w-full justify-center"
                 >
                   {l('清空筛选', 'Reset filters')}
-                </button>
+                </Button>
               ) : null}
             </div>
           </CollapsiblePanel>
@@ -963,208 +926,6 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
         ) : null}
 
         <CollapsiblePanel
-          title={l('节点类型', 'Node Types')}
-          summary={`${props.nodeTypes.filter((item) => Boolean(props.enabledNodeTypes[item.type])).length}/${props.nodeTypes.length}`}
-          collapsed={props.collapsedPanels.nodeTypes}
-          onToggle={() => props.onTogglePanel('nodeTypes')}
-        >
-          <div className="space-y-1.5">
-            {props.nodeTypes.map((item) => {
-              const Icon = item.icon;
-              return (
-                <label key={item.type} className="flex h-8 cursor-default items-center gap-2 rounded-[var(--pq-radius-sm)] px-2 text-xs text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(props.enabledNodeTypes[item.type])}
-                    onChange={() => props.onToggleNodeType(item.type)}
-                    className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
-                  />
-                  <Icon className="h-3.5 w-3.5" strokeWidth={1.8} />
-                  <span className="min-w-0 flex-1 truncate">{isEnglish ? item.en : item.zh}</span>
-                  <span className="tabular-nums text-[11px] text-[var(--pq-text-faint)]">{props.nodeTypeCounts[item.type] ?? 0}</span>
-                </label>
-              );
-            })}
-          </div>
-        </CollapsiblePanel>
-
-        <CollapsiblePanel
-          title={l('关系类型', 'Edge Types')}
-          summary={`${props.edgeTypes.filter((item) => Boolean(props.enabledEdgeTypes[item.type])).length}/${props.edgeTypes.length}`}
-          collapsed={props.collapsedPanels.edgeTypes}
-          onToggle={() => props.onTogglePanel('edgeTypes')}
-        >
-          <div className="space-y-1.5">
-            {props.edgeTypes.map((item) => (
-              <label key={item.type} className="flex h-8 cursor-default items-center gap-2 rounded-[var(--pq-radius-sm)] px-2 text-xs text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)]">
-                <input
-                  type="checkbox"
-                  checked={Boolean(props.enabledEdgeTypes[item.type])}
-                  onChange={() => props.onToggleEdgeType(item.type)}
-                  className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
-                />
-                <span className="h-2 w-5 rounded-full" style={{ backgroundColor: GRAPH_EDGE_COLORS[item.type] }} />
-                <span className="min-w-0 flex-1 truncate">{isEnglish ? item.en : item.zh}</span>
-                <span className="tabular-nums text-[11px] text-[var(--pq-text-faint)]">{props.edgeTypeCounts[item.type] ?? 0}</span>
-              </label>
-            ))}
-          </div>
-        </CollapsiblePanel>
-
-        <CollapsiblePanel
-          title={l('语义邻居数', 'Semantic Neighbors')}
-          summary={String(props.embeddingNeighbors)}
-          collapsed={props.collapsedPanels.embedding}
-          onToggle={() => props.onTogglePanel('embedding')}
-        >
-          <RangeField
-            label={l('每篇保留的语义邻居数', 'Neighbors per paper')}
-            value={props.embeddingNeighbors}
-            min={3}
-            max={20}
-            step={1}
-            onChange={props.onEmbeddingNeighborsChange}
-          />
-          <label className="mt-1 flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">
-            {l('跨分量自动桥接', 'Bridge disconnected topics')}
-            <input
-              type="checkbox"
-              checked={props.embeddingBridge}
-              onChange={(event) => props.onEmbeddingBridgeChange(event.target.checked)}
-              className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
-            />
-          </label>
-          <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-muted)]">
-            {l('互近邻会限制每篇的度数；关闭桥接后可观察真实的主题隔离。', 'Mutual neighbors cap each paper’s degree; disable bridging to inspect genuine topic isolation.')}
-          </p>
-          {props.graphQuality?.similarityMin != null && props.graphQuality?.similarityMax != null ? (
-            <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-faint)]">
-              {l(
-                `当前库中心化余弦范围 ${props.graphQuality.similarityMin.toFixed(3)}–${props.graphQuality.similarityMax.toFixed(3)}；仅作证据，不作为阈值。`,
-                `Centered cosine range ${props.graphQuality.similarityMin.toFixed(3)}–${props.graphQuality.similarityMax.toFixed(3)}; evidence only, not a threshold.`,
-              )}
-            </p>
-          ) : null}
-        </CollapsiblePanel>
-
-        <CollapsiblePanel
-          title={l('力参数', 'Forces')}
-          summary={`${props.forces.gravity.toFixed(2)} / ${props.forces.repulsion} / ${props.forces.edgeLength}`}
-          collapsed={props.collapsedPanels.forces}
-          onToggle={() => props.onTogglePanel('forces')}
-        >
-          <RangeField
-            label={l('聚集力', 'Gravity')}
-            value={props.forces.gravity}
-            min={0}
-            max={1}
-            step={0.01}
-            onChange={(value) => props.onForceChange('gravity', value)}
-            commitOnRelease
-          />
-          <RangeField
-            label={l('斥力', 'Repulsion')}
-            value={props.forces.repulsion}
-            min={0}
-            max={20}
-            step={1}
-            onChange={(value) => props.onForceChange('repulsion', value)}
-            commitOnRelease
-          />
-          <RangeField
-            label={l('连线长度', 'Edge length')}
-            value={props.forces.edgeLength}
-            min={30}
-            max={500}
-            step={10}
-            onChange={(value) => props.onForceChange('edgeLength', value)}
-            commitOnRelease
-          />
-          <button type="button" onClick={props.onResetForces} className="pq-button h-7 w-full justify-center px-2 text-[11px]">
-            {l('恢复默认', 'Reset defaults')}
-          </button>
-        </CollapsiblePanel>
-
-        <CollapsiblePanel
-          title={l('性能与规模', 'Performance & Scale')}
-          summary={`${props.edgeBudget === 0 ? '∞' : props.edgeBudget}`}
-          collapsed={props.collapsedPanels.performance}
-          onToggle={() => props.onTogglePanel('performance')}
-        >
-          <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--pq-text-muted)]">
-            {l('渲染器', 'Renderer')}
-            <select
-              value={props.renderer}
-              onChange={(event) => props.onRendererChange(event.target.value as GraphRendererMode)}
-              className="h-7 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px]"
-            >
-              <option value="canvas">Canvas</option>
-              <option value="webgl" disabled={!props.webglSupported}>{l('WebGL（实验）', 'WebGL (experimental)')}</option>
-            </select>
-          </label>
-          {!props.webglSupported ? (
-            <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-faint)]">
-              {l('当前环境 WebGL 不可用或为软件渲染，已保持 Canvas。', 'WebGL is unavailable or software-rendered here; Canvas is kept.')}
-            </p>
-          ) : null}
-          <div className="mt-2 space-y-1">
-            <RangeField
-              label={l('总边预算', 'Edge budget')}
-              value={props.edgeBudget}
-              min={0}
-              max={200000}
-              step={5000}
-              onChange={props.onEdgeBudgetChange}
-              commitOnRelease
-            />
-            <label className="flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">
-              {l('低缩放 LOD', 'Low-zoom LOD')}
-              <input
-                type="checkbox"
-                checked={props.lodEnabled}
-                onChange={(event) => props.onLodEnabledChange(event.target.checked)}
-                className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
-              />
-            </label>
-            {props.lodEnabled ? (
-              <RangeField
-                label={l('LOD 保留比例', 'LOD keep ratio')}
-                value={Math.round(props.lodRatio * 100)}
-                min={5}
-                max={100}
-                step={5}
-                onChange={(value) => props.onLodRatioChange(value / 100)}
-                suffix="%"
-                commitOnRelease
-              />
-            ) : null}
-            <label className="flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">
-              {l('大规模自动聚合', 'Auto-aggregate large graphs')}
-              <input
-                type="checkbox"
-                checked={props.aggregateEnabled}
-                onChange={(event) => props.onAggregateEnabledChange(event.target.checked)}
-                className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
-              />
-            </label>
-            <label htmlFor={aggregateThresholdId} className="flex items-center justify-between gap-2 text-[11px] text-[var(--pq-text-muted)]">
-              {l('聚合阈值', 'Aggregate above')}
-              <input
-                id={aggregateThresholdId}
-                type="number"
-                min={200}
-                max={10000}
-                step={100}
-                aria-label={l('聚合阈值', 'Aggregate above')}
-                value={props.aggregateThreshold}
-                onChange={(event) => props.onAggregateThresholdChange(Number(event.target.value))}
-                className="h-7 w-20 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-right text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
-              />
-            </label>
-          </div>
-        </CollapsiblePanel>
-
-        <CollapsiblePanel
           title={l('自定义关系', 'Custom Relations')}
           icon={<Link2 className="h-3.5 w-3.5" strokeWidth={1.8} />}
           summary={props.relationSourceNode ? l('已选起点', 'Source set') : undefined}
@@ -1172,16 +933,15 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
           onToggle={() => props.onTogglePanel('customRelations')}
         >
           <div className="space-y-2">
-            <button
-              type="button"
+            <Button
               disabled={!canUseSelectedAsSource}
               onClick={props.onUseSelectedAsSource}
-              className="pq-button h-8 w-full justify-center px-2 text-xs disabled:opacity-40"
+              className="w-full justify-center disabled:opacity-40"
             >
               {props.relationSourceNode
                 ? l(`起点：${props.displayNodeLabel(props.relationSourceNode)}`, `Source: ${props.displayNodeLabel(props.relationSourceNode)}`)
                 : l('将选中节点设为起点', 'Use selected node as source')}
-            </button>
+            </Button>
             <input
               value={props.relationTargetSearch}
               onChange={(event) => props.onRelationTargetSearchChange(event.target.value)}
@@ -1223,151 +983,282 @@ function GraphSidebarComponent(props: GraphSidebarProps) {
               placeholder={l('可选说明', 'Optional description')}
               className="min-h-16 w-full resize-none rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2 py-2 text-xs leading-5 text-[var(--pq-text)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
             />
-            <button
-              type="button"
+            <Button
               disabled={props.relationWorking || !props.relationSourceNode || !props.relationTargetNode
                 || props.relationSourceNode.id === props.relationTargetNode.id}
               onClick={props.onCreateRelation}
-              className="pq-button h-8 w-full justify-center px-2 text-xs disabled:opacity-40"
+              className="w-full justify-center disabled:opacity-40"
             >
               {props.relationWorking
                 ? l('保存中...', 'Saving...')
                 : props.relationTargetNode
                   ? l(`添加关系：${props.displayNodeLabel(props.relationTargetNode)}`, `Add relation to ${props.displayNodeLabel(props.relationTargetNode)}`)
                   : l('先选择终点节点', 'Choose a target node first')}
-            </button>
+            </Button>
           </div>
         </CollapsiblePanel>
 
-        <CollapsiblePanel
-          title={l('图谱统计', 'Graph Stats')}
-          summary={`${props.nodeCount}/${props.edgeCount}`}
-          collapsed={props.collapsedPanels.graphStats}
-          onToggle={() => props.onTogglePanel('graphStats')}
-        >
-          {props.graphQuality ? (
-            <div className="mb-2 space-y-1 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2 text-[11px] leading-5 text-[var(--pq-text-muted)]">
-              <div>
+        <details className="mt-3">
+          <summary className="cursor-pointer py-2 text-xs font-semibold">{l('高级与实验室', 'Advanced and experimental')}</summary>
+          <CollapsiblePanel
+            title={l('语义邻居数', 'Semantic Neighbors')}
+            summary={String(props.embeddingNeighbors)}
+            collapsed={props.collapsedPanels.embedding}
+            onToggle={() => props.onTogglePanel('embedding')}
+          >
+            <RangeField
+              label={l('每篇保留的语义邻居数', 'Neighbors per paper')}
+              value={props.embeddingNeighbors}
+              min={3}
+              max={20}
+              step={1}
+              onChange={props.onEmbeddingNeighborsChange}
+            />
+            <label className="mt-1 flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">
+              {l('跨分量自动桥接', 'Bridge disconnected topics')}
+              <input
+                type="checkbox"
+                checked={props.embeddingBridge}
+                onChange={(event) => props.onEmbeddingBridgeChange(event.target.checked)}
+                className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
+              />
+            </label>
+            <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-muted)]">
+              {l('互近邻会限制每篇的度数；关闭桥接后可观察真实的主题隔离。', 'Mutual neighbors cap each paper’s degree; disable bridging to inspect genuine topic isolation.')}
+            </p>
+            {props.graphQuality?.similarityMin != null && props.graphQuality?.similarityMax != null ? (
+              <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-faint)]">
                 {l(
-                  `语义覆盖 ${props.graphQuality.semanticCoverage.indexed}/${props.graphQuality.semanticCoverage.total} · 分量 ${props.graphQuality.componentCount} · 最大度数 ${props.graphQuality.degreeMax}`,
-                  `Semantic coverage ${props.graphQuality.semanticCoverage.indexed}/${props.graphQuality.semanticCoverage.total} · components ${props.graphQuality.componentCount} · max degree ${props.graphQuality.degreeMax}`,
+                  `当前库中心化余弦范围 ${props.graphQuality.similarityMin.toFixed(3)}–${props.graphQuality.similarityMax.toFixed(3)}；仅作证据，不作为阈值。`,
+                  `Centered cosine range ${props.graphQuality.similarityMin.toFixed(3)}–${props.graphQuality.similarityMax.toFixed(3)}; evidence only, not a threshold.`,
                 )}
-              </div>
-              <div>
-                {l(
-                  `度数中位 ${props.graphQuality.degreeMedian} · 孤立 ${props.graphQuality.isolatedCount} · Hubness ${props.graphQuality.hubnessSkew.toFixed(2)}`,
-                  `Median degree ${props.graphQuality.degreeMedian} · isolated ${props.graphQuality.isolatedCount} · hubness ${props.graphQuality.hubnessSkew.toFixed(2)}`,
-                )}
-              </div>
-              {props.graphQuality.isolatedCount > 0 ? (
-                <div className="text-[var(--pq-warning)]">
-                  {l(`有 ${props.graphQuality.isolatedCount} 个孤立节点`, `${props.graphQuality.isolatedCount} isolated nodes`)}
-                </div>
-              ) : null}
-              {props.graphQuality.hubnessSkew > 1.4 ? (
-                <div className="text-[var(--pq-warning)]">
-                  {l('语义边仍集中在少数 hub，可降低邻居数或检查索引质量。', 'Semantic edges still concentrate on a few hubs; lower K or check index quality.')}
-                </div>
-              ) : null}
-              {props.graphQuality.degreeMax > props.embeddingNeighbors * 2 ? (
-                <div className="text-[var(--pq-warning)]">
-                  {l(
-                    `最大度数 ${props.graphQuality.degreeMax} 超过 2×K（${props.embeddingNeighbors * 2}），检查桥边或标签层是否开启。`,
-                    `Max degree ${props.graphQuality.degreeMax} exceeds 2×K (${props.embeddingNeighbors * 2}); check bridge edges or annotation layers.`,
-                  )}
-                </div>
-              ) : null}
-              {props.graphQuality.componentCount > 1 ? (
-                <div className="text-[var(--pq-warning)]">
-                  {l(
-                    `图仍有 ${props.graphQuality.componentCount} 个连通分量；可启用桥接或检查孤立主题。`,
-                    `Still ${props.graphQuality.componentCount} components; enable bridging or inspect isolated topics.`,
-                  )}
-                </div>
-              ) : null}
-              {props.samplingSummary ? (
-                <div className="text-[11px] text-[var(--pq-text-faint)]">{props.samplingSummary}</div>
-              ) : null}
-              {props.perf.layoutStrategy === 'grid' ? (
-                <div className="text-[var(--pq-warning)]">
-                  {l(
-                    '当前图较大，已使用快速网格布局；开启“大规模自动聚合”可获得力导向主题布局。',
-                    'Large graph: using the fast grid layout. Enable auto-aggregation for a force-directed topic layout.',
-                  )}
-                </div>
-              ) : null}
-              <div className="text-[11px] text-[var(--pq-text-faint)]">
-                {l(
-                  `快照 ${props.perf.snapshotMs ?? '—'}ms · 元素 ${props.perf.elementsMs ?? '—'}ms · 布局 ${props.perf.layoutMs ?? '—'}ms · 首帧 ${props.perf.firstFrameMs ?? '—'}ms`,
-                  `Snapshot ${props.perf.snapshotMs ?? '—'}ms · elements ${props.perf.elementsMs ?? '—'}ms · layout ${props.perf.layoutMs ?? '—'}ms · first frame ${props.perf.firstFrameMs ?? '—'}ms`,
-                )}
-              </div>
-              <div className="text-[11px] text-[var(--pq-text-faint)]">
-                {l(
-                  `交互帧 p50 ${props.perf.interactionP50 ?? '—'}ms · p95 ${props.perf.interactionP95 ?? '—'}ms · 布局 ${props.perf.layoutStrategy ?? '—'}`,
-                  `Interaction frame p50 ${props.perf.interactionP50 ?? '—'}ms · p95 ${props.perf.interactionP95 ?? '—'}ms · layout ${props.perf.layoutStrategy ?? '—'}`,
-                )}
-              </div>
-            </div>
-          ) : null}
-          <div className="space-y-1">
-            {props.topNodes.length > 0 ? props.topNodes.map((item, index) => (
-              <button
-                key={item.node.id}
-                type="button"
-                onClick={() => props.onFocusNode(item.node)}
-                className="flex w-full items-center gap-2 rounded-[var(--pq-radius-sm)] px-2 py-1.5 text-left text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)]"
+              </p>
+            ) : null}
+          </CollapsiblePanel>
+
+          <CollapsiblePanel
+            title={l('力参数', 'Forces')}
+            summary={`${props.forces.gravity.toFixed(2)} / ${props.forces.repulsion} / ${props.forces.edgeLength}`}
+            collapsed={props.collapsedPanels.forces}
+            onToggle={() => props.onTogglePanel('forces')}
+          >
+            <RangeField
+              label={l('聚集力', 'Gravity')}
+              value={props.forces.gravity}
+              min={0}
+              max={1}
+              step={0.01}
+              onChange={(value) => props.onForceChange('gravity', value)}
+              commitOnRelease
+            />
+            <RangeField
+              label={l('斥力', 'Repulsion')}
+              value={props.forces.repulsion}
+              min={0}
+              max={20}
+              step={1}
+              onChange={(value) => props.onForceChange('repulsion', value)}
+              commitOnRelease
+            />
+            <RangeField
+              label={l('连线长度', 'Edge length')}
+              value={props.forces.edgeLength}
+              min={30}
+              max={500}
+              step={10}
+              onChange={(value) => props.onForceChange('edgeLength', value)}
+              commitOnRelease
+            />
+            <Button onClick={props.onResetForces} size="sm" className="w-full justify-center">
+              {l('恢复默认', 'Reset defaults')}
+            </Button>
+          </CollapsiblePanel>
+
+          <CollapsiblePanel
+            title={l('性能与规模', 'Performance & Scale')}
+            summary={`${props.edgeBudget === 0 ? '∞' : props.edgeBudget}`}
+            collapsed={props.collapsedPanels.performance}
+            onToggle={() => props.onTogglePanel('performance')}
+          >
+            <label className="flex items-center justify-between gap-2 text-[11px] text-[var(--pq-text-muted)]">
+              {l('渲染器', 'Renderer')}
+              <select
+                value={props.renderer}
+                onChange={(event) => props.onRendererChange(event.target.value as GraphRendererMode)}
+                className="h-7 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-[11px]"
               >
-                <span className="w-4 shrink-0 text-[var(--pq-text-faint)]">{index + 1}</span>
-                <span className="min-w-0 flex-1 truncate">{props.displayNodeLabel(item.node)}</span>
-                <span className="shrink-0 rounded bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[11px]">{item.degree}</span>
-              </button>
-            )) : (
-              <div className="text-[11px] leading-5 text-[var(--pq-text-faint)]">
-                {l('暂无中心节点排名。', 'No centrality ranking yet.')}
+                <option value="canvas">Canvas</option>
+                <option value="webgl" disabled={!props.webglSupported}>{l('WebGL（实验）', 'WebGL (experimental)')}</option>
+              </select>
+            </label>
+            {!props.webglSupported ? (
+              <p className="mt-1 text-[11px] leading-4 text-[var(--pq-text-faint)]">
+                {l('当前环境 WebGL 不可用或为软件渲染，已保持 Canvas。', 'WebGL is unavailable or software-rendered here; Canvas is kept.')}
+              </p>
+            ) : null}
+            <div className="mt-2 space-y-1">
+              <RangeField
+                label={l('总边预算', 'Edge budget')}
+                value={props.edgeBudget}
+                min={0}
+                max={200000}
+                step={5000}
+                onChange={props.onEdgeBudgetChange}
+                commitOnRelease
+              />
+              <label className="flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">
+                {l('低缩放 LOD', 'Low-zoom LOD')}
+                <input
+                  type="checkbox"
+                  checked={props.lodEnabled}
+                  onChange={(event) => props.onLodEnabledChange(event.target.checked)}
+                  className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
+                />
+              </label>
+              {props.lodEnabled ? (
+                <RangeField
+                  label={l('LOD 保留比例', 'LOD keep ratio')}
+                  value={Math.round(props.lodRatio * 100)}
+                  min={5}
+                  max={100}
+                  step={5}
+                  onChange={(value) => props.onLodRatioChange(value / 100)}
+                  suffix="%"
+                  commitOnRelease
+                />
+              ) : null}
+              <label className="flex items-center justify-between text-[11px] text-[var(--pq-text-muted)]">
+                {l('大规模自动聚合', 'Auto-aggregate large graphs')}
+                <input
+                  type="checkbox"
+                  checked={props.aggregateEnabled}
+                  onChange={(event) => props.onAggregateEnabledChange(event.target.checked)}
+                  className="h-3.5 w-3.5 accent-[var(--pq-accent)]"
+                />
+              </label>
+              <label htmlFor={aggregateThresholdId} className="flex items-center justify-between gap-2 text-[11px] text-[var(--pq-text-muted)]">
+                {l('聚合阈值', 'Aggregate above')}
+                <input
+                  id={aggregateThresholdId}
+                  type="number"
+                  min={200}
+                  max={10000}
+                  step={100}
+                  aria-label={l('聚合阈值', 'Aggregate above')}
+                  value={props.aggregateThreshold}
+                  onChange={(event) => props.onAggregateThresholdChange(Number(event.target.value))}
+                  className="h-7 w-20 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-1.5 text-right text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+                />
+              </label>
+            </div>
+          </CollapsiblePanel>
+
+
+
+          <CollapsiblePanel
+            title={l('图谱统计', 'Graph Stats')}
+            summary={`${props.nodeCount}/${props.edgeCount}`}
+            collapsed={props.collapsedPanels.graphStats}
+            onToggle={() => props.onTogglePanel('graphStats')}
+          >
+            {props.graphQuality ? (
+              <div className="mb-2 space-y-1 rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2 text-[11px] leading-5 text-[var(--pq-text-muted)]">
+                <div>
+                  {l(
+                    `语义覆盖 ${props.graphQuality.semanticCoverage.indexed}/${props.graphQuality.semanticCoverage.total} · 分量 ${props.graphQuality.componentCount} · 最大度数 ${props.graphQuality.degreeMax}`,
+                    `Semantic coverage ${props.graphQuality.semanticCoverage.indexed}/${props.graphQuality.semanticCoverage.total} · components ${props.graphQuality.componentCount} · max degree ${props.graphQuality.degreeMax}`,
+                  )}
+                </div>
+                <div>
+                  {l(
+                    `度数中位 ${props.graphQuality.degreeMedian} · 孤立 ${props.graphQuality.isolatedCount} · Hubness ${props.graphQuality.hubnessSkew.toFixed(2)}`,
+                    `Median degree ${props.graphQuality.degreeMedian} · isolated ${props.graphQuality.isolatedCount} · hubness ${props.graphQuality.hubnessSkew.toFixed(2)}`,
+                  )}
+                </div>
+                {props.graphQuality.isolatedCount > 0 ? (
+                  <div className="text-[var(--pq-warning)]">
+                    {l(`有 ${props.graphQuality.isolatedCount} 个孤立节点`, `${props.graphQuality.isolatedCount} isolated nodes`)}
+                  </div>
+                ) : null}
+                {props.graphQuality.hubnessSkew > 1.4 ? (
+                  <div className="text-[var(--pq-warning)]">
+                    {l('语义边仍集中在少数 hub，可降低邻居数或检查索引质量。', 'Semantic edges still concentrate on a few hubs; lower K or check index quality.')}
+                  </div>
+                ) : null}
+                {props.graphQuality.degreeMax > props.embeddingNeighbors * 2 ? (
+                  <div className="text-[var(--pq-warning)]">
+                    {l(
+                      `最大度数 ${props.graphQuality.degreeMax} 超过 2×K（${props.embeddingNeighbors * 2}），检查桥边或标签层是否开启。`,
+                      `Max degree ${props.graphQuality.degreeMax} exceeds 2×K (${props.embeddingNeighbors * 2}); check bridge edges or annotation layers.`,
+                    )}
+                  </div>
+                ) : null}
+                {props.graphQuality.componentCount > 1 ? (
+                  <div className="text-[var(--pq-warning)]">
+                    {l(
+                      `图仍有 ${props.graphQuality.componentCount} 个连通分量；可启用桥接或检查孤立主题。`,
+                      `Still ${props.graphQuality.componentCount} components; enable bridging or inspect isolated topics.`,
+                    )}
+                  </div>
+                ) : null}
+                {props.samplingSummary ? (
+                  <div className="text-[11px] text-[var(--pq-text-faint)]">{props.samplingSummary}</div>
+                ) : null}
+                {props.perf.layoutStrategy === 'grid' ? (
+                  <div className="text-[var(--pq-warning)]">
+                    {l(
+                      '当前图较大，已使用快速网格布局；开启“大规模自动聚合”可获得力导向主题布局。',
+                      'Large graph: using the fast grid layout. Enable auto-aggregation for a force-directed topic layout.',
+                    )}
+                  </div>
+                ) : null}
+                <div className="text-[11px] text-[var(--pq-text-faint)]">
+                  {l(
+                    `快照 ${props.perf.snapshotMs ?? '—'}ms · 元素 ${props.perf.elementsMs ?? '—'}ms · 布局 ${props.perf.layoutMs ?? '—'}ms · 首帧 ${props.perf.firstFrameMs ?? '—'}ms`,
+                    `Snapshot ${props.perf.snapshotMs ?? '—'}ms · elements ${props.perf.elementsMs ?? '—'}ms · layout ${props.perf.layoutMs ?? '—'}ms · first frame ${props.perf.firstFrameMs ?? '—'}ms`,
+                  )}
+                </div>
+                <div className="text-[11px] text-[var(--pq-text-faint)]">
+                  {l(
+                    `交互帧 p50 ${props.perf.interactionP50 ?? '—'}ms · p95 ${props.perf.interactionP95 ?? '—'}ms · 布局 ${props.perf.layoutStrategy ?? '—'}`,
+                    `Interaction frame p50 ${props.perf.interactionP50 ?? '—'}ms · p95 ${props.perf.interactionP95 ?? '—'}ms · layout ${props.perf.layoutStrategy ?? '—'}`,
+                  )}
+                </div>
               </div>
-            )}
-          </div>
-        </CollapsiblePanel>
+            ) : null}
+            <div className="space-y-1">
+              {props.topNodes.length > 0 ? props.topNodes.map((item, index) => (
+                <button
+                  key={item.node.id}
+                  type="button"
+                  onClick={() => props.onFocusNode(item.node)}
+                  className="flex w-full items-center gap-2 rounded-[var(--pq-radius-sm)] px-2 py-1.5 text-left text-[11px] text-[var(--pq-text-muted)] hover:bg-[var(--pq-bg-secondary)] hover:text-[var(--pq-text)]"
+                >
+                  <span className="w-4 shrink-0 text-[var(--pq-text-faint)]">{index + 1}</span>
+                  <span className="min-w-0 flex-1 truncate">{props.displayNodeLabel(item.node)}</span>
+                  <span className="shrink-0 rounded bg-[var(--pq-bg-secondary)] px-1.5 py-0.5 text-[11px]">{item.degree}</span>
+                </button>
+              )) : (
+                <div className="text-[11px] leading-5 text-[var(--pq-text-faint)]">
+                  {l('暂无中心节点排名。', 'No centrality ranking yet.')}
+                </div>
+              )}
+            </div>
+          </CollapsiblePanel>
+        </details>
       </div>
 
       <div className="border-t border-[var(--pq-border)] p-3">
-        <div className="grid grid-cols-7 gap-1.5">
-          <button type="button" onClick={props.onRefresh} className="pq-button h-8 px-1.5 text-xs" title={l('刷新', 'Refresh')} aria-label={l('刷新', 'Refresh')}>
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button type="button" onClick={props.onRerunLayout} className="pq-button h-8 px-1.5 text-xs" title={l('重新布局', 'Re-layout')} aria-label={l('重新布局', 'Re-layout')}>
-            <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button type="button" onClick={props.onFit} className="pq-button h-8 px-1.5 text-xs" title={l('适配视图', 'Fit view')} aria-label={l('适配视图', 'Fit view')}>
-            <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={props.onFocusSelectedAsLocal}
-            disabled={!props.canFocusSelected}
-            className="pq-button h-8 px-1.5 text-xs disabled:opacity-40"
-            title={l('设为局部中心', 'Use as local center')}
-            aria-label={l('设为局部中心', 'Use as local center')}
-          >
-            <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button type="button" onClick={props.onExportPng} className="pq-button h-8 px-1.5 text-xs" title={l('导出 PNG', 'Export PNG')} aria-label={l('导出 PNG', 'Export PNG')}>
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button type="button" onClick={props.onExportJson} className="pq-button h-8 px-1.5 text-xs" title={l('导出 JSON', 'Export JSON')} aria-label={l('导出 JSON', 'Export JSON')}>
-            <FileJson2 className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={props.onSyncReferences}
-            disabled={props.referenceSyncWorking}
-            className="pq-button h-8 px-1.5 text-xs disabled:opacity-40"
-            title={l('同步参考文献', 'Sync references')}
-            aria-label={l('同步参考文献', 'Sync references')}
-          >
-            {props.referenceSyncWorking ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Link2 className="h-3.5 w-3.5" aria-hidden="true" />}
-          </button>
+        <div role="group" aria-label={l('图谱操作', 'Graph actions')} className="grid grid-cols-2 gap-1.5">
+          {[
+            { label: l('重新布局', 'Re-layout'), run: props.onRerunLayout },
+            { label: l('设为局部中心', 'Center on selection'), run: props.onFocusSelectedAsLocal, disabled: !props.canFocusSelected },
+            { label: l('导出 PNG', 'Export PNG'), run: props.onExportPng },
+            { label: l('导出 JSON', 'Export JSON'), run: props.onExportJson },
+            { label: l('同步参考文献', 'Sync references'), run: props.onSyncReferences, disabled: props.referenceSyncWorking },
+          ].map(({ label, run, disabled }) => (
+            <Button size="sm" key={label} disabled={disabled} onClick={run}>{label}</Button>
+          ))}
         </div>
         {props.referenceSyncProgress ? (
           <div className="mt-2 truncate text-[11px] text-[var(--pq-text-muted)]">

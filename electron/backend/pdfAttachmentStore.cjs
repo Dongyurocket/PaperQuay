@@ -563,16 +563,22 @@ function createAttachmentWriter(db) {
 
 // SQLite stores legacy booleans as 0/1 in the text column.
 function readOwnership(value) {
-  if (value === '0' || value === '0.0') return false;
-  if (value === '1' || value === '1.0') return true;
+  if (value === 0 || value === '0' || value === '0.0') return false;
+  if (value === 1 || value === '1' || value === '1.0') return true;
   return value;
 }
 
-function assetOwnership(value) {
+/** @param {unknown} value */
+function normalizeOwnership(value) {
   const ownership = readOwnership(value);
-  if (ownership === false) return 'external';
-  if (ownership === true) return 'managed';
-  return ownership;
+  if (ownership === true || ownership === 'managed') return 'managed';
+  if (ownership === false || ownership === 'external' || ownership === 'linked' || ownership === 'keep') return 'external';
+  return null;
+}
+
+// Only records predating ownership metadata may inherit ownership from their path.
+function assetOwnership(value) {
+  return value == null ? null : normalizeOwnership(value) ?? 'external';
 }
 
 function assetRole(kind) {
@@ -718,6 +724,7 @@ module.exports = {
   createSnapshotGuard,
   createAttachmentWriter,
   readOwnership,
+  normalizeOwnership,
   assetOwnership,
   assetRole,
   updateAttachments,

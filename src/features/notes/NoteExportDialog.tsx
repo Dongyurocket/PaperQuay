@@ -90,7 +90,7 @@ export function NoteExportDialog({ note, folders, folderId, paths }: Props) {
               {l('将图片另存到相邻文件夹', 'Save images in an adjacent folder')}
             </label>}
           </fieldset>
-          {error && <p role="alert">{l('导出失败，请检查目录及图片访问权限。', 'Export failed. Check folder and image permissions.')}</p>}
+          {error && <p role="alert" className="rounded-lg bg-[var(--pq-error-bg)] p-2 text-[var(--pq-danger)]">{l('导出失败，请检查目录及图片访问权限。', 'Export failed. Check folder and image permissions.')}</p>}
           <div className="flex justify-end gap-2">
             <Button disabled={busy} onClick={() => setScope(null)}>{l('取消', 'Cancel')}</Button>
             <Button disabled={busy} variant="primary" onClick={() => void submit()}>

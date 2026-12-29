@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { ArrowRight } from 'lucide-react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import type { PaperSummary, PositionedMineruBlock } from '../../types/reader';
@@ -76,7 +77,7 @@ export function ReaderWorkspaceOverview(props: ReaderWorkspaceOverviewProps) {
           <span>· {sourceLabel}</span>
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-2">
-          <button type="button" onClick={props.onEnterReading} className="pq-button-primary !h-9 !rounded-[var(--pq-radius-sm)] px-4 text-sm">{l('进入阅读', 'Start Reading')}<ArrowRight className="h-4 w-4" /></button>
+          <Button onClick={props.onEnterReading} variant="primary" className="!rounded-[var(--pq-radius-sm)]">{l('进入阅读', 'Start Reading')}<ArrowRight className="h-4 w-4" /></Button>
           <OverviewProcessMenu
             key={currentDocument.workspaceId}
             tasks={tasks}

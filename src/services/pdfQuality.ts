@@ -35,6 +35,13 @@ export interface PdfIdentity {
   doi: string | null;
   evidence: PdfEvidence[];
 }
+export function normalizePdfVersion(version: string): string {
+  const normalized = version.trim().toLowerCase();
+  if (normalized === '预印本') return 'preprint';
+  if (normalized === '录用稿') return 'accepted manuscript';
+  return normalized;
+}
+
 export interface PdfCandidate extends PdfIdentity {
   sourcePath: string;
   source: PdfQualitySource;

@@ -10,7 +10,8 @@ import {
   addLibraryAttachment,
   removeLibraryAttachment,
   selectLibraryPdfFiles,
-  setLibraryPaperCategories,
+  type UpdateLibraryPaperRequest,
+  getLibraryPaper,
   updateLibraryPaper,
   updateTranslatedPdfLanguages,
 } from '../../../services/library';
@@ -22,7 +23,7 @@ import { extractLocalPdfMetadataPreview } from '../../../services/pdfMetadata';
 import { startRetainPdfTranslationOnce } from '../../../services/retainPdf';
 import { isChineseDominant, isChineseText } from '../../../utils/languageDetect';
 import { ATTACHMENT_KIND_TRANSLATED_PDF } from '../../../utils/libraryPaper';
-import type { LiteraturePaper, PaperTier, UpdatePaperRequest } from '../../../types/library';
+import type { LiteraturePaper, PaperTier } from '../../../types/library';
 import type { MetadataLookupResult } from '../../../types/metadata';
 import type { QaModelPreset } from '../../../types/reader';
 import { paperTierLabel } from '../libraryFilters';
@@ -78,7 +79,7 @@ export interface MetadataJobsState {
   }) => Promise<MetadataLookupResult | null>;
   handleEnrichAllMetadata: () => Promise<void>;
   handleSubmitMetadataDialog: () => Promise<void>;
-  handleSavePaper: (request: UpdatePaperRequest, categoryIds?: string[]) => Promise<LiteraturePaper | void>;
+  handleSavePaper: (request: UpdateLibraryPaperRequest, categoryIds?: string[]) => Promise<LiteraturePaper | void>;
   handleToggleFavorite: (paper: LiteraturePaper) => Promise<void>;
   handleSetPaperTier: (paper: LiteraturePaper, tier: PaperTier | null) => Promise<void>;
   handleSubmitPaperTag: (tagName: string) => Promise<void>;
@@ -342,7 +343,7 @@ export function useMetadataJobs({
     }
   };
 
-  const handleSavePaper = async (request: UpdatePaperRequest, categoryIds?: string[]) => {
+  const handleSavePaper = async (request: UpdateLibraryPaperRequest, categoryIds?: string[]) => {
     if (demoMode) {
       showDemoLockedMessage();
       throw new Error(l('演示模式不可修改文献。', 'Paper changes are disabled in demo mode.'));
@@ -356,17 +357,20 @@ export function useMetadataJobs({
     setError('');
 
     try {
-      let updatedPaper = await updateLibraryPaper(request);
-      if (categoryIds) {
-        const currentCategoryIds = [...updatedPaper.categoryIds].sort();
-        const nextCategoryIds = [...new Set(categoryIds)].sort();
-        if (JSON.stringify(currentCategoryIds) !== JSON.stringify(nextCategoryIds)) {
-          updatedPaper = await setLibraryPaperCategories({
-            paperId: updatedPaper.id,
-            categoryIds: nextCategoryIds,
-          });
-        }
+      let update = request;
+      if (categoryIds !== undefined && request.categoryIds === undefined) {
+        // Older callers pass their desired categories separately from the metadata.
+        const base = request.expectedCategoryIds === undefined
+          ? allPapersSnapshotRef.current.find(paper => paper.id === request.paperId) ?? await getLibraryPaper(request.paperId)
+          : undefined;
+        update = {
+          ...request,
+          expectedUpdatedAt: request.expectedUpdatedAt ?? base?.updatedAt,
+          expectedCategoryIds: request.expectedCategoryIds ?? base?.categoryIds,
+          categoryIds,
+        };
       }
+      const updatedPaper = await updateLibraryPaper(update);
 
       const currentSnapshot = allPapersSnapshotRef.current;
       const hasPaper = currentSnapshot.some((paper) => paper.id === updatedPaper.id);
@@ -383,6 +387,13 @@ export function useMetadataJobs({
       }
       return updatedPaper;
     } catch (nextError) {
+      if (nextError instanceof Error && nextError.message.includes('PAPER_CONFLICT')) {
+        const notice = l('文献已更新，请核对最新版本后再保存。', 'The paper changed. Review the latest version before saving.');
+        setError(notice);
+        setStatusMessage(notice);
+        await refreshAll();
+        throw nextError;
+      }
       const message =
         nextError instanceof Error ? nextError.message : l('保存文献信息失败', 'Failed to save paper metadata');
       setError(message);
@@ -444,7 +455,6 @@ export function useMetadataJobs({
       const message = tier
         ? l(`已将分档设为 ${paperTierLabel(tier, l)}`, `Set tier to ${paperTierLabel(tier, l)}`)
         : l('已清除文献分档', 'Cleared paper tier');
-      setStatusMessage(message);
       toast.success(message);
     } catch (nextError) {
       const message =
@@ -546,7 +556,6 @@ export function useMetadataJobs({
     try {
       await startRetainPdfTranslationOnce(paper.id);
       const message = l(`已提交 RetainPDF 翻译：${paper.title}`, `RetainPDF translation started: ${paper.title}`);
-      setStatusMessage(message);
       toast.info(message, {
         description: l(
           '任务在后台执行，完成后会自动下载并附加译版 PDF。',
@@ -559,7 +568,6 @@ export function useMetadataJobs({
         : l('启动 RetainPDF 翻译失败', 'Failed to start RetainPDF translation');
       setError(message);
       setStatusMessage(message);
-      toast.error(message);
     }
   };
 

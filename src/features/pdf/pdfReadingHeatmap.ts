@@ -11,32 +11,12 @@ const READING_STABLE_AFTER_MS = 900;
 const READING_DISPLAY_UPDATE_AFTER_MS = 4500;
 const READING_SAVE_AFTER_MS = 4500;
 const MAX_SAMPLE_DELTA_MS = 2200;
-const READING_HEAT_BLUE: RgbColor = [96, 165, 250];
-const READING_HEAT_PURPLE: RgbColor = [139, 92, 246];
-const READING_HEAT_DEEP_PURPLE: RgbColor = [88, 28, 135];
-
-type RgbColor = [number, number, number];
-
 function clampUnit(value: number) {
   if (!Number.isFinite(value)) {
     return 0;
   }
 
   return Math.min(1, Math.max(0, value));
-}
-
-function interpolateColor(from: RgbColor, to: RgbColor, ratio: number): RgbColor {
-  const progress = clampUnit(ratio);
-
-  return [
-    Math.round(from[0] + (to[0] - from[0]) * progress),
-    Math.round(from[1] + (to[1] - from[1]) * progress),
-    Math.round(from[2] + (to[2] - from[2]) * progress),
-  ];
-}
-
-function formatRgbColor(color: RgbColor) {
-  return `rgb(${color[0]}, ${color[1]}, ${color[2]})`;
 }
 
 export function getReadingHeatStrength(valueMs: number) {
@@ -46,24 +26,12 @@ export function getReadingHeatStrength(valueMs: number) {
 export function getReadingHeatColor(valueMs: number) {
   const safeValue = Number.isFinite(valueMs) ? Math.max(0, valueMs) : 0;
 
-  if (safeValue <= READING_HEAT_MIDPOINT_MS) {
-    return formatRgbColor(
-      interpolateColor(
-        READING_HEAT_BLUE,
-        READING_HEAT_PURPLE,
-        safeValue / READING_HEAT_MIDPOINT_MS,
-      ),
-    );
-  }
-
-  return formatRgbColor(
-    interpolateColor(
-      READING_HEAT_PURPLE,
-      READING_HEAT_DEEP_PURPLE,
-      (safeValue - READING_HEAT_MIDPOINT_MS) /
-        (READING_HEAT_MAX_COLOR_MS - READING_HEAT_MIDPOINT_MS),
-    ),
-  );
+  const low = safeValue <= READING_HEAT_MIDPOINT_MS;
+  const from = low ? 'var(--pq-surface-3)' : 'var(--pq-info)';
+  const to = low ? 'var(--pq-info)' : 'var(--pq-accent-strong)';
+  const ratio = low ? safeValue / READING_HEAT_MIDPOINT_MS :
+    (safeValue - READING_HEAT_MIDPOINT_MS) / (READING_HEAT_MAX_COLOR_MS - READING_HEAT_MIDPOINT_MS);
+  return `color-mix(in srgb, ${from}, ${to} ${100 * clampUnit(ratio)}%)`;
 }
 
 export function buildReadingHeatGradientStops(values: number[]) {
@@ -304,6 +272,7 @@ export function formatReadingDuration(totalMs: number) {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
 
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
   if (minutes <= 0) {
     return `${seconds}s`;
   }

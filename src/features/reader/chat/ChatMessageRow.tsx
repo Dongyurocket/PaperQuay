@@ -1,3 +1,5 @@
+import { Button } from '../../../ui/button';
+import { confirmAction } from '../../../ui/confirmHost';
 import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { Components } from 'react-markdown';
 import {
@@ -79,6 +81,7 @@ export interface ChatMessageRowProps {
   onAppendAssistantMessageToNote?: (message: DocumentChatMessage) => void;
   onRegenerateMessage?: (messageId: string) => void;
   onEditAndResendMessage?: (messageId: string, nextContent: string) => void;
+  latestAnswer?: boolean;
   onDeleteMessage?: (messageId: string) => void;
   onStreamingContentChange?: () => void;
   retrievalMode?: QaRetrievalMode;
@@ -104,7 +107,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onAppendAssistantMessageToNote,
   onRegenerateMessage,
   onEditAndResendMessage,
-  onDeleteMessage,
+  latestAnswer = false, onDeleteMessage,
   onStreamingContentChange,
   retrievalMode = 'single',
 }: ChatMessageRowProps) {
@@ -137,6 +140,16 @@ export const ChatMessageRow = memo(function ChatMessageRow({
     (isStreaming && (effectiveRetrievalRound > 0 || effectiveRetrievalSteps.length > 0 || effectiveTrace)) ||
     (!isStreaming && message.retrievalTrace),
   );
+  const [allCitationsOpen, setAllCitationsOpen] = useState(false);
+  async function requestDeleteTurn() {
+    if (!onDeleteMessage) return;
+    const confirmed = await confirmAction({
+      title: l('删除这轮问答？', 'Delete this turn?'),
+      description: l('此问题和对应回答将从会话中删除。', 'This removes the question and its answer from the chat.'),
+      confirmLabel: l('删除', 'Delete'), cancelLabel: l('取消', 'Cancel'), danger: true,
+    });
+    if (confirmed) onDeleteMessage(message.id);
+  }
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
   const editInput = useImeSafeTextareaValue(editDraft, setEditDraft);
@@ -323,7 +336,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
 
           {assistantMessage && citations && citations.length > 0 ? (
             <div className="mt-3 flex flex-wrap gap-2">
-              {citationCapsules.visible.map((citation) => (
+              {(allCitationsOpen ? citations : citationCapsules.visible).map((citation) => (
                 <span
                   key={citation.id}
                   className="inline-flex items-center overflow-hidden rounded-full border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[11px] text-[var(--pq-accent)]"
@@ -372,12 +385,13 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 </span>
               ))}
               {citationCapsules.hiddenCount > 0 ? (
-                <span className="inline-flex items-center rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2.5 py-1 text-[11px] text-[var(--pq-text-muted)]">
-                  {l(
+                <button type="button" aria-expanded={allCitationsOpen} onClick={() => setAllCitationsOpen((value) => !value)}
+                  className="inline-flex items-center rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2.5 py-1 text-[11px] text-[var(--pq-text-muted)]">
+                  {allCitationsOpen ? l('收起引用', 'Show fewer sources') : l(
                     `+${citationCapsules.hiddenCount} 条已检索`,
                     `+${citationCapsules.hiddenCount} retrieved`,
                   )}
-                </span>
+                </button>
               ) : null}
             </div>
           ) : null}
@@ -409,7 +423,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           ) : null}
 
           {/* Hover-reveal meta + actions row, below the answer */}
-          <div className={cn('mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[var(--pq-text-faint)] transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100', copyFeedback?.messageId === message.id ? 'opacity-100' : 'opacity-0')}>
+          <div className={cn('mt-2 flex flex-wrap items-center gap-2 text-[11px] text-[var(--pq-text-faint)] transition-opacity duration-200 focus-within:opacity-100 group-hover:opacity-100', latestAnswer || copyFeedback?.messageId === message.id ? 'opacity-100' : 'opacity-0')}>
             {message.modelLabel ? (
               <span className="pq-chip px-2 py-0.5 text-[11px]">
                 {message.modelLabel}
@@ -493,7 +507,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 {onDeleteMessage && !loading ? (
                   <button
                     type="button"
-                    onClick={() => onDeleteMessage(message.id)}
+                    onClick={() => void requestDeleteTurn()}
                     className="inline-flex min-h-6 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--pq-text-muted)] transition hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)]"
                     title={l('删除此轮对话', 'Delete this turn')}
                   >
@@ -549,8 +563,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 >
                   {l('取消', 'Cancel')}
                 </button>
-                <button
-                  type="button"
+                <Button
                   disabled={!editInput.value.trim() || loading}
                   onClick={() => {
                     const trimmed = editInput.value.trim();
@@ -558,10 +571,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                     setEditing(false);
                     onEditAndResendMessage?.(message.id, trimmed);
                   }}
-                  className="pq-button-primary rounded-lg px-3 py-1 text-xs disabled:opacity-50"
+                  size="sm" variant="primary" className="rounded-lg disabled:opacity-50"
                 >
                   {l('保存并重发', 'Save & Resend')}
-                </button>
+                </Button>
               </div>
             </div>
           ) : (
@@ -635,7 +648,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             {onDeleteMessage && !loading ? (
               <button
                 type="button"
-                onClick={() => onDeleteMessage(message.id)}
+                onClick={() => void requestDeleteTurn()}
                 className="pq-icon-button h-6 w-6 rounded-lg text-[var(--pq-text-muted)] hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)]"
                 title={l('删除此轮对话', 'Delete this turn')}
                 aria-label={l('删除此轮对话', 'Delete this turn')}

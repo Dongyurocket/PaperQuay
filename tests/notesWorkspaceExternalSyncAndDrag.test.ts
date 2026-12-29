@@ -680,7 +680,7 @@ test('N5 drag-and-drop: dragging a note to a folder and back to Uncategorized up
         export const useTabsStore = Object.assign((selector) => selector(state), { getState: () => state });
       `,
       '../../ui/confirmHost': 'export const confirmAction = async () => true;',
-      '../../services/desktop': 'export const selectDirectory = async () => null;',
+      '../../services/desktop': 'export const revealLocalPath = async () => ({ ok: true }); export const selectDirectory = async () => null;',
       '../reader/readerShared': 'export const loadSettings = () => null;',
       '../../app/settings/useAppSettings': 'export const useAppSettingsSnapshot = () => null;',
     },

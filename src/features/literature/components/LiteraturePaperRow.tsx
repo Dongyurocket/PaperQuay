@@ -201,37 +201,36 @@ function LiteraturePaperRowImpl({
   const showRagChip = ragIndexAvailable || ragStatusUnavailable || ragStatus === 'excluded';
   const ragUnavailable = ragStatusUnavailable && ragStatus !== 'excluded';
   const ragActiveIndexing = ragIndexing && ragStatus !== 'excluded' && !ragUnavailable;
-  const ragNeedsAttention = ragActiveIndexing || ragUnavailable || ragStatus === 'failed' || ragStatus === 'stale';
   const ragChipLabel = ragActiveIndexing
-    ? l('RAG 索引中', 'RAG Indexing')
+    ? l('索引中', 'Indexing')
     : ragUnavailable
-      ? l('RAG 不可用', 'RAG Unavailable')
+      ? l('索引不可用', 'Index unavailable')
       : ragStatus === 'excluded'
-        ? l('已排除', 'Excluded')
+        ? l('已暂停检索', 'Paused')
         : ragStatus === 'ready'
-          ? l('RAG 已索引', 'RAG Indexed')
+          ? l('已索引', 'Indexed')
           : ragStatus === 'stale'
-            ? l('RAG 待更新', 'RAG Stale')
+            ? l('待更新', 'Needs update')
             : ragStatus === 'failed'
-              ? l('RAG 失败', 'RAG Failed')
+              ? l('索引失败', 'Index failed')
               : ragStatus === 'pending'
-                ? l('RAG 待索引', 'RAG Pending')
-                : l('RAG 未建', 'No RAG');
+                ? l('等待索引', 'Pending')
+                : l('未索引', 'Not indexed');
   const ragChipTitle = ragActiveIndexing
-    ? l('正在建立 RAG 索引', 'Building RAG index')
+    ? l('正在建立本地知识库索引', 'Building local knowledge base index')
     : ragUnavailable
-      ? l('本地 RAG 索引库不可用，无法读取索引状态', 'Local RAG index store is unavailable; index status cannot be read')
+      ? l('本地知识库不可用，无法读取索引状态', 'Local knowledge base status is unavailable')
       : ragStatus === 'failed'
-        ? l('RAG 索引失败，点击重试或查看原因', 'RAG indexing failed; click to retry or view the reason')
+        ? l('本地知识库索引失败，点击重试或查看原因', 'Indexing failed; click to retry or view the reason')
         : ragStatus === 'stale'
           ? l('索引已过期，点击更新', 'Index is outdated; click to update')
           : ragStatus === 'excluded'
             ? l('该文献已移出本地知识库，点击管理', 'Excluded from local knowledge base; click to manage')
             : ragStatus === 'ready'
-              ? l('RAG 已索引，点击管理', 'RAG indexed; click to manage')
+              ? l('已索引，点击管理', 'Indexed in the local knowledge base. Click to manage.')
               : ragStatus === 'pending'
-                ? l('RAG 待索引，点击管理', 'RAG pending; click to manage')
-                : l('RAG 未建立，点击管理或建立索引', 'RAG not built; click to manage or build index');
+                ? l('等待索引，点击管理', 'Index pending; click to manage')
+                : l('未索引，点击管理或建立索引', 'Not indexed; click to manage or build index');
   const ragDotClass = ragActiveIndexing || (!ragUnavailable && ragStatus === 'ready')
     ? 'bg-[var(--pq-accent)]'
     : ragUnavailable || ragStatus === 'stale'
@@ -281,7 +280,7 @@ function LiteraturePaperRowImpl({
       data-paper-rag-chip
       aria-haspopup="menu"
       aria-expanded={Boolean(ragMenu)}
-      aria-label={l(`${ragChipLabel}（管理 RAG 索引）`, `${ragChipLabel} (manage RAG index)`)}
+      aria-label={l(`${ragChipLabel}（管理 本地知识库索引）`, `${ragChipLabel} (manage local knowledge base index)`)}
       title={ragChipTitle}
       onPointerDown={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
@@ -296,7 +295,7 @@ function LiteraturePaperRowImpl({
         openRagMenu(event.currentTarget);
       }}
       className={clsx(
-        'relative z-[2] inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-[6px] border px-1.5 text-[11px] font-medium leading-none transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pq-accent)]',
+        'relative z-[2] inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-full border px-1.5 text-[11px] font-medium leading-none transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--pq-accent)]',
         ragChipToneClass,
       )}
     >
@@ -421,7 +420,7 @@ function LiteraturePaperRowImpl({
               className={clsx(
                 'flex h-4 w-4 items-center justify-center rounded-[5px] border transition-colors',
                 multiSelected
-                  ? 'border-[var(--pq-accent)] bg-[var(--pq-accent)] text-[var(--pq-accent-button-text)]'
+                  ? 'border-[var(--pq-accent)] bg-[var(--pq-accent-button-bg)] text-[var(--pq-accent-button-text)]'
                   : 'border-[var(--pq-border-strong)] bg-[var(--pq-surface-1)] text-transparent group-hover:border-[var(--pq-accent-border-strong)]',
               )}
             >
@@ -461,7 +460,7 @@ function LiteraturePaperRowImpl({
                 data-paper-tier={tierValue}
                 title={l(`文献分档：${tierValue}`, `Paper tier: ${tierValue}`)}
                 className={clsx(
-                  'inline-flex h-[18px] shrink-0 items-center rounded border px-1 text-[11px] font-semibold uppercase leading-none tracking-wide',
+                  'inline-flex h-5 shrink-0 items-center rounded-full border px-1 text-[11px] font-semibold uppercase leading-none tracking-wide',
                   tierBadgeClass,
                 )}
               >
@@ -478,17 +477,17 @@ function LiteraturePaperRowImpl({
             >
               {titleDisplay.primary}
             </span>
-            {compact && (missingPdf || (showRagChip && (ragNeedsAttention || ragStatus === 'excluded' || (!ragUnavailable && ragStatus === 'ready'))) || mineruParsed || overviewGenerated) ? (
+            {compact && (missingPdf || showRagChip || mineruParsed || overviewGenerated) ? (
               <span className="pq-card-badges ml-2 flex shrink-0 items-center gap-2">
                 {missingPdf ? (
                   <StatusPill
-                    label={l('缺 PDF', 'No PDF')}
+                    label={l('缺少 PDF', 'Missing PDF')}
                     title={l('缺少 PDF 附件', 'Missing PDF attachment')}
                     dotClassName="bg-[var(--pq-danger)]"
                     tone="danger"
                   />
                 ) : null}
-                {showRagChip && (ragNeedsAttention || ragStatus === 'excluded') ? renderRagChip() : null}
+                {showRagChip ? renderRagChip() : null}
                 {mineruParsed ? (
                   <span
                     title={l('MinerU 已解析', 'MinerU parsed')}
@@ -496,15 +495,6 @@ function LiteraturePaperRowImpl({
                   >
                     <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--pq-success)]" />
                     <span>{l('已解析', 'Parsed')}</span>
-                  </span>
-                ) : null}
-                {showRagChip && !ragUnavailable && ragStatus === 'ready' ? (
-                  <span
-                    title={l('RAG 已索引', 'RAG indexed')}
-                    className="inline-flex items-center gap-1 text-[11px] font-normal leading-5 text-[var(--pq-text-faint)]"
-                  >
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-[var(--pq-accent)]" />
-                    <span>RAG</span>
                   </span>
                 ) : null}
                 {overviewGenerated ? (
@@ -647,7 +637,7 @@ function LiteraturePaperRowImpl({
                 : 'text-[11px] font-normal text-[var(--pq-text-faint)]',
             )}
           >
-            {yearText || 'n.d.'}
+            {yearText || l('年份未知', 'n.d.')}
           </span>
           {!compact ? (
             <span

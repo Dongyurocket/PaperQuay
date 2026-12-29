@@ -1,3 +1,5 @@
+import { Button } from '../../ui/button';
+import { formatFileSize } from '../../utils/files';
 import { FolderOpen, LoaderCircle, X } from 'lucide-react';
 
 import type {
@@ -19,18 +21,6 @@ interface BackupProgressPanelProps {
   onOpenFolder?: (path: string) => void;
 }
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let value = bytes / 1024;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)} ${units[unitIndex]}`;
-}
 
 function warningLabel(warning: string | BackupWarning, l: ReaderPreferencesLocalizer): string {
   if (typeof warning === 'string') return l('备份包含警告项', 'The backup contains a warning item');
@@ -87,19 +77,18 @@ export function BackupProgressPanel({
               </h3>
             </div>
             {canCancel && progress.phase !== 'committing' && progress.phase !== 'restarting' ? (
-              <button
-                type="button"
+              <Button
                 onClick={onCancel}
                 disabled={cancelling}
-                className="pq-button-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-60"
+                variant="danger" className="inline-flex items-center disabled:opacity-60"
               >
                 <X className="h-3.5 w-3.5" strokeWidth={1.8} />
                 {cancelling ? l('正在取消…', 'Cancelling…') : l('取消任务', 'Cancel Task')}
-              </button>
+              </Button>
             ) : null}
           </div>
           <div className="mt-3 flex items-center justify-between gap-3 text-xs text-[var(--pq-text-muted)]">
-            <span>{formatBytes(completedBytes)} / {formatBytes(totalBytes)}</span>
+            <span>{formatFileSize(completedBytes)} / {formatFileSize(totalBytes)}</span>
             <span>{percent}%</span>
           </div>
           <div
@@ -130,7 +119,7 @@ export function BackupProgressPanel({
             {l('备份包已生成并完成校验', 'Backup package created and verified')}
           </div>
           <dl className="grid gap-x-4 gap-y-1 text-xs text-[var(--pq-text-muted)] sm:grid-cols-2">
-            <div><dt className="inline">{l('体积', 'Size')}: </dt><dd className="inline">{formatBytes(result.bytes)}</dd></div>
+            <div><dt className="inline">{l('体积', 'Size')}: </dt><dd className="inline">{formatFileSize(result.bytes)}</dd></div>
             <div><dt className="inline">{l('条目', 'Entries')}: </dt><dd className="inline">{result.entries}</dd></div>
             <div><dt className="inline">{l('耗时', 'Duration')}: </dt><dd className="inline">{(result.durationMs / 1000).toFixed(1)} s</dd></div>
           </dl>
@@ -138,15 +127,14 @@ export function BackupProgressPanel({
             {result.packagePath}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
+            <Button
               onClick={() => onOpenFolder?.(result.packagePath)}
               disabled={!onOpenFolder}
-              className="pq-button inline-flex items-center gap-1.5 px-3 py-1.5 text-xs disabled:opacity-60"
+              className="inline-flex items-center disabled:opacity-60"
             >
               <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
               {l('打开所在文件夹', 'Open Containing Folder')}
-            </button>
+            </Button>
             {warnings.length > 0 ? (
               <span className="text-xs text-[var(--pq-warning)]">
                 {l(`警告 ${warnings.length} 条`, `${warnings.length} warning(s)`)}

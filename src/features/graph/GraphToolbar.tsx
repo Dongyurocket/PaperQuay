@@ -1,3 +1,5 @@
+import { Button } from '../../ui/button';
+import { useEffect, useState } from 'react';
 // B7.3: canvas overlay controls and interactive legend.
 
 import { Maximize2, Minus, Plus } from 'lucide-react';
@@ -5,12 +7,13 @@ import type {
   KnowledgeGraphEdgeType,
   KnowledgeGraphNodeType,
 } from '../../types/knowledgeGraph.ts';
-import { GRAPH_EDGE_COLORS, GRAPH_NODE_COLORS, isLegendTypeButtonDisabled } from './graphPresentation.ts';
+import { graphEdgeSwatch, graphNodeSwatch, isLegendTypeButtonDisabled } from './graphPresentation.ts';
 import type { GraphEdgeTypeOption, GraphNodeTypeOption } from './GraphSidebar.tsx';
 
 export interface GraphToolbarProps {
   l: (zh: string, en: string) => string;
   isEnglish: boolean;
+  compactLegend?: boolean;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onFit: () => void;
@@ -28,6 +31,10 @@ export interface GraphToolbarProps {
 
 export function GraphToolbar(props: GraphToolbarProps) {
   const { l, isEnglish } = props;
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (props.compactLegend) setExpanded(false);
+  }, [props.compactLegend]);
   const baseNodeCounts = props.baseNodeTypeCounts ?? props.nodeTypeCounts;
   const baseEdgeCounts = props.baseEdgeTypeCounts ?? props.edgeTypeCounts;
   return (
@@ -44,7 +51,9 @@ export function GraphToolbar(props: GraphToolbarProps) {
         </button>
       </div>
 
-      <div className="pointer-events-auto flex max-w-[340px] flex-col gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2.5 py-1.5 text-[11px] text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)]">
+      {props.compactLegend && <Button size="sm" className="pointer-events-auto"
+        aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{l('图例', 'Legend')}</Button>}
+      {(!props.compactLegend || expanded) && <div className="pointer-events-auto flex max-w-[340px] flex-col gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-2.5 py-1.5 text-[11px] text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-soft)]">
         <div className="flex flex-wrap justify-start gap-x-3 gap-y-1">
           {props.nodeTypes.map((item) => {
             const enabled = Boolean(props.enabledNodeTypes[item.type]);
@@ -62,7 +71,7 @@ export function GraphToolbar(props: GraphToolbarProps) {
                   enabled ? 'text-[var(--pq-text)]' : 'text-[var(--pq-text-faint)] line-through',
                 ].join(' ')}
               >
-                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: GRAPH_NODE_COLORS[item.type] }} />
+                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: graphNodeSwatch(item.type) }} />
                 {isEnglish ? item.en : item.zh}
                 <span className="tabular-nums text-[var(--pq-text-faint)]">{count}</span>
               </button>
@@ -86,14 +95,14 @@ export function GraphToolbar(props: GraphToolbarProps) {
                   enabled ? 'text-[var(--pq-text)]' : 'text-[var(--pq-text-faint)] line-through',
                 ].join(' ')}
               >
-                <span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: GRAPH_EDGE_COLORS[item.type] }} />
+                <span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: graphEdgeSwatch(item.type) }} />
                 {isEnglish ? item.en : item.zh}
                 <span className="tabular-nums text-[var(--pq-text-faint)]">{count}</span>
               </button>
             );
           })}
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

@@ -1,3 +1,5 @@
+import { Button } from '../../ui/button';
+import { confirmAction } from '../../ui/confirmHost';
 // B7.3: right-side inspector with overview / connections / stats tabs.
 
 import { useMemo, useState } from 'react';
@@ -17,7 +19,7 @@ import type {
   KnowledgeGraphNode,
 } from '../../types/knowledgeGraph.ts';
 import {
-  GRAPH_EDGE_COLORS,
+  graphEdgeSwatch,
   localizeGraphNodeType,
   localizeInstitutionKind,
   localizeNoteHealthIssue,
@@ -92,6 +94,16 @@ export function GraphInspector(props: GraphInspectorProps) {
     return [...groups.entries()].sort((left, right) => right[1].length - left[1].length);
   }, [props.connections]);
 
+  const deleteRelation = async (relation: KnowledgeGraphEdge) => {
+    const source = nodeById.get(relation.source);
+    const target = nodeById.get(relation.target);
+    if (await confirmAction({
+      title: props.l('删除这条关系？', 'Delete this relation?'),
+      description: [source && displayNodeLabel(source), relation.label, target && displayNodeLabel(target)].filter(Boolean).join(' → '),
+      danger: true,
+    })) props.onDeleteRelation(relation.id);
+  };
+
   if (!node && !edge) return null;
 
   return (
@@ -132,6 +144,18 @@ export function GraphInspector(props: GraphInspectorProps) {
                 type="button"
                 role="tab"
                 aria-selected={tab === id}
+                tabIndex={tab === id ? 0 : -1}
+                onKeyDown={(event) => {
+                  const tabs = Array.from(event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+                  const index = tabs.indexOf(event.currentTarget);
+                  const next = event.key === 'ArrowRight' ? (index + 1) % tabs.length
+                    : event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length
+                    : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1;
+                  if (next < 0) return;
+                  event.preventDefault();
+                  tabs[next].click();
+                  tabs[next].focus();
+                }}
                 aria-controls={`graph-inspector-panel-${id}`}
                 onClick={() => setTab(id)}
                 className={cn(
@@ -216,22 +240,20 @@ export function GraphInspector(props: GraphInspectorProps) {
                     {node.clusterId && (props.onStartClusterQa || props.onCreateClusterReadingList) ? (
                       <div className="mt-1.5 flex flex-wrap gap-1.5">
                         {props.onStartClusterQa ? (
-                          <button
-                            type="button"
+                          <Button
                             onClick={() => props.onStartClusterQa?.(node.clusterId as string)}
-                            className="pq-button h-7 px-2 text-[11px]"
+                            size="sm"
                           >
                             <MessageSquare className="mr-1 h-3 w-3" /> {props.l('社区跨文献问答', 'Cluster QA')}
-                          </button>
+                          </Button>
                         ) : null}
                         {props.onCreateClusterReadingList ? (
-                          <button
-                            type="button"
+                          <Button
                             onClick={() => props.onCreateClusterReadingList?.(node.clusterId as string)}
-                            className="pq-button h-7 px-2 text-[11px]"
+                            size="sm"
                           >
                             <BookOpen className="mr-1 h-3 w-3" /> {props.l('生成阅读清单', 'Reading list')}
-                          </button>
+                          </Button>
                         ) : null}
                       </div>
                     ) : null}
@@ -250,29 +272,25 @@ export function GraphInspector(props: GraphInspectorProps) {
                   </div>
                 ) : null}
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <button
-                    type="button"
+                  <Button
                     disabled={!(node.paperId || node.noteId)}
                     onClick={() => props.onOpenNode(node)}
-                    className="pq-button h-8 px-3 text-xs disabled:opacity-40"
+                    className="disabled:opacity-40"
                   >
                     <ExternalLink className="mr-1 h-3.5 w-3.5" /> {props.l('打开', 'Open')}
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
                     onClick={() => props.onFocusLocal(node)}
-                    className="pq-button h-8 px-3 text-xs"
                   >
                     <Crosshair className="mr-1 h-3.5 w-3.5" /> {props.l('局部图谱', 'Local')}
-                  </button>
-                  <button
-                    type="button"
+                  </Button>
+                  <Button
                     disabled={!(node.type === 'paper' || node.type === 'note') || Boolean(node.isAggregatedCluster)}
                     onClick={() => props.onStartQuickRelation(node)}
-                    className="pq-button h-8 px-3 text-xs disabled:opacity-40"
+                    className="disabled:opacity-40"
                   >
                     <Link2 className="mr-1 h-3.5 w-3.5" /> {props.l('连线', 'Link')}
-                  </button>
+                  </Button>
                 </div>
                 {props.customEdges.length > 0 ? (
                   <div className="mt-3 border-t border-[var(--pq-border)] pt-2">
@@ -299,7 +317,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                             </div>
                             <button
                               type="button"
-                              onClick={() => props.onDeleteRelation(customEdge.id)}
+                              onClick={() => void deleteRelation(customEdge)}
                               className="pq-icon-button h-6 w-6"
                               title={props.l('删除关系', 'Delete relation')}
                               aria-label={props.l('删除关系', 'Delete relation')}
@@ -322,7 +340,7 @@ export function GraphInspector(props: GraphInspectorProps) {
                 ) : groupedConnections.map(([type, list]) => (
                   <section key={type}>
                     <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold text-[var(--pq-text)]">
-                      <span className="h-1.5 w-4 rounded-full" style={{ backgroundColor: GRAPH_EDGE_COLORS[type as KnowledgeGraphEdge['type']] }} />
+                      <span className="h-1.5 w-4 rounded-full" style={{ backgroundColor: graphEdgeSwatch(type as KnowledgeGraphEdge['type']) }} />
                       {edgeTypeLabel(type as KnowledgeGraphEdge['type'])}
                       <span className="font-normal text-[var(--pq-text-faint)]">{list.length}</span>
                     </div>
@@ -561,14 +579,13 @@ export function GraphInspector(props: GraphInspectorProps) {
                 />
                 <span className="w-10 text-right tabular-nums text-[var(--pq-text)]">{props.edgeEdit.weight.toFixed(2)}</span>
               </label>
-              <button
-                type="button"
+              <Button
                 disabled={props.edgeEdit.working || !props.edgeEdit.label.trim()}
                 onClick={props.onSaveEdgeEdit}
-                className="pq-button h-8 w-full justify-center px-3 text-xs disabled:opacity-40"
+                className="w-full justify-center disabled:opacity-40"
               >
                 {props.edgeEdit.working ? props.l('保存中...', 'Saving...') : props.l('保存关系修改', 'Save relation changes')}
-              </button>
+              </Button>
             </div>
           ) : edge.description ? (
             <p className="mt-3 line-clamp-4 rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] px-2 py-2 text-xs leading-5 text-[var(--pq-text-muted)]">
@@ -578,23 +595,22 @@ export function GraphInspector(props: GraphInspectorProps) {
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
             {nodeById.get(edge.source) ? (
-              <button type="button" onClick={() => props.onFocusEdgeNode(nodeById.get(edge.source) as KnowledgeGraphNode)} className="pq-button h-8 px-3 text-xs">
+              <Button onClick={() => props.onFocusEdgeNode(nodeById.get(edge.source) as KnowledgeGraphNode)}>
                 {props.l('定位起点', 'Focus From')}
-              </button>
+              </Button>
             ) : null}
             {nodeById.get(edge.target) ? (
-              <button type="button" onClick={() => props.onFocusEdgeNode(nodeById.get(edge.target) as KnowledgeGraphNode)} className="pq-button h-8 px-3 text-xs">
+              <Button onClick={() => props.onFocusEdgeNode(nodeById.get(edge.target) as KnowledgeGraphNode)}>
                 {props.l('定位终点', 'Focus To')}
-              </button>
+              </Button>
             ) : null}
             {edge.type === 'custom_relation' ? (
-              <button
-                type="button"
-                onClick={() => props.onDeleteRelation(edge.id)}
-                className="pq-button h-8 px-3 text-xs text-[var(--pq-danger)]"
+              <Button
+                onClick={() => void deleteRelation(edge)}
+                className="text-[var(--pq-danger)]"
               >
                 {props.l('删除', 'Delete')}
-              </button>
+              </Button>
             ) : null}
           </div>
         </div>

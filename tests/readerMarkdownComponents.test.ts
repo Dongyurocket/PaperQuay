@@ -21,6 +21,7 @@ const components = (async () => {
     import {MarkdownPreview} from './src/features/reader/assistantSidebarPrimitives.tsx';
     import {NoteMathText} from './src/features/notes/NoteMathText.tsx';
     export {BlockReparseModal};
+    export {Button} from './src/ui/button.tsx';
     export const renderViewer = props => renderToStaticMarkup(React.createElement(BlockViewer, props));
     export const renderNote = value => renderToStaticMarkup(React.createElement(NoteMathText, {value}));
     export const renderTree = (tree) => renderToStaticMarkup(tree);
@@ -132,26 +133,28 @@ class ModalLifecycle {
   unmount() { for (const hook of this.hooks) hook.cleanup?.(); }
 }
 
-function findButton(tree: any, label: string): any {
-  if (Array.isArray(tree)) return tree.map((item) => findButton(item, label)).find(Boolean);
+function findButton(tree: any, label: string, Button: unknown): any {
+  if (Array.isArray(tree)) return tree.map((item) => findButton(item, label, Button)).find(Boolean);
   if (!tree || typeof tree !== 'object') return undefined;
   const children = tree.props?.children;
-  if (tree.type === 'button' && (children === label || (Array.isArray(children) && children.includes(label)))) return tree;
-  return findButton(tree.props?.children, label);
+  if ((tree.type === 'button' || tree.type === Button) && (children === label || (Array.isArray(children) && children.includes(label)))) return tree;
+  return findButton(tree.props?.children, label, Button);
 }
 
 test('actual block reparse modal keeps numerical ranges in the completed repair preview', async () => {
-  const { BlockReparseModal, renderTree } = await components;
+  const { BlockReparseModal, Button, renderTree } = await components;
   const modal = new ModalLifecycle(BlockReparseModal, { block, initialText: markdown, currentText: markdown, initialTab: 'ai', storageReady: true, onApply() {}, onClose() {} });
   try {
     modal.render();
     await Promise.resolve();
-    const button = findButton(modal.render(), '开始文本修复');
+    const button = findButton(modal.render(), '开始文本修复', Button);
     assert.ok(button, 'The actual text-repair action should be rendered');
     assert.equal(button.props.disabled, false);
     await button.props.onClick();
+    const editor = modal.render();
+    assert.ok(renderTree(editor).includes('<textarea'), 'successful repair opens the editable draft');
+    findButton(editor, '预览', Button).props.onClick();
     const html = renderTree(modal.render());
-    assert.ok(html.includes('文本修复结果'));
     assert.match(html, /V<sub\b[^>]*>mean value<\/sub>/);
     assertRanges(html);
   } finally { modal.unmount(); }
@@ -182,14 +185,14 @@ test('confirmed block overrides retain handwritten subscript and transpose marku
 });
 
 test('manual preview retains handwritten subscript markup', async () => {
-  const { BlockReparseModal, renderTree } = await components;
+  const { BlockReparseModal, Button, renderTree } = await components;
   const modal = new ModalLifecycle(BlockReparseModal, {
     block, initialText: markdown, currentText: 'V<sub>mean value</sub>', hasCustomOverride: true,
     storageReady: true, onApply() {}, onClose() {},
   });
   try {
     modal.render();
-    findButton(modal.render(), '预览').props.onClick();
+    findButton(modal.render(), '预览', Button).props.onClick();
     assert.match(renderTree(modal.render()), /V<sub\b[^>]*>mean value<\/sub>/);
   } finally { modal.unmount(); }
 });
@@ -271,7 +274,7 @@ test('rendered BlockItem floating headers enforce select-none and are stripped f
   assert.ok(metaBadge, 'active block with showBlockMeta should render [data-block-meta-badge]');
   assert.equal(metaBadge.getAttribute('data-pq-selection-ignore'), 'true');
   assert.ok(metaBadge.classList.contains('select-none'));
-  assert.match(metaBadge.textContent ?? '', /paragraph/i);
+  assert.match(metaBadge.textContent ?? '', /段落/);
   assert.ok((metaBadge.textContent ?? '').includes('P17 · #4'));
 
   const actionBar = secondEl.querySelector<HTMLElement>('[data-block-action-bar]');
@@ -313,11 +316,11 @@ test('rendered BlockItem floating headers enforce select-none and are stripped f
     serialized.text,
     'First body sentence on page seventeen.\n\nSecond body sentence after header controls.',
   );
-  assert.doesNotMatch(serialized.text, /PARAGRAPH|paragraph|P17|#4|编辑|AI 重析|原 PDF 切片/);
+  assert.doesNotMatch(serialized.text, /段落|PARAGRAPH|paragraph|P17|#4|编辑|AI 重析|原 PDF 切片/);
   assert.deepEqual(serialized.blockIds, ['page-17-block-3', 'page-17-block-4']);
   assert.equal(serialized.containsIgnoredControls, true);
 
-  range.setEnd(metaBadge.firstChild!.firstChild!, 3);
+  range.setEnd(metaBadge.firstChild!.firstChild!, 1);
   const brushedMeta = serializeBlockSelectionRange(range, container);
   assert.equal(brushedMeta.text, 'First body sentence on page seventeen.');
   assert.deepEqual(brushedMeta.blockIds, ['page-17-block-3']);

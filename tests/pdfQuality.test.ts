@@ -19,7 +19,7 @@ const {
 const { handleToolCall } = require('../electron/mcp/mcpTools.cjs');
 const { PaperQuayKnowledgeService } = require('../electron/mcp/knowledgeMcpService.cjs');
 
-const WORK_BASE = path.resolve('.tmp-work', 'lifecycle-20261229');
+const WORK_BASE = process.env.PAPERQUAY_PDF_TEST_DIR || path.resolve('.tmp-work', 'lifecycle-20261229');
 const CANONICAL_STATUSES = new Set([
   'consistent',
   'translation',
@@ -481,6 +481,27 @@ test('B9 14-sample fixed quality corpus passes with zero false positives/negativ
       // Read-only invariant: paper updatedAt untouched.
       assert.equal(service.getLibraryStore().getPaper(`mcp-${key}`).updatedAt, updatedBefore.get(`mcp-${key}`));
     }
+    const desktopStore = service.getLibraryStore();
+    const id = 'mcp-consistent_7p';
+    const count = () => desktopStore.getDatabase().prepare('SELECT page_count FROM attachments WHERE paper_id=?').get(id).page_count;
+    assert.equal(count(), null, 'MCP inspection leaves the attachment untouched');
+    const desktop = require('../electron/backend/libraryAttachments.cjs').createLibraryAttachmentCommands({
+      store: desktopStore, pathPolicy: context.pathPolicy,
+    });
+    const inspect = () => desktop.library_inspect_pdf_identity({ request: { paperIds: [id], depth: 'deep' } });
+    assert.equal((await inspect()).items[0].pageCount, 7);
+    assert.equal(count(), 7);
+    const sourceRevision = desktopStore.getPaper(id).sourceRevision;
+    desktopStore.upsertPaperProcessingStatus({ paperId: id, pageCount: 15, sourceRevision: sourceRevision + 1 });
+    assert.equal(count(), 7);
+    desktopStore.upsertPaperProcessingStatus({ paperId: id, pageCount: 8, sourceRevision });
+    assert.equal(count(), 8);
+    const stalePaper = desktopStore.getPaper(id);
+    desktopStore.getDatabase().prepare('UPDATE paper_pdf_sources SET source_revision=source_revision+1 WHERE paper_id=?').run(id);
+    await inspectPdfIdentity({ ...context, store: {
+      getPaper: () => stalePaper, getDatabase: () => desktopStore.getDatabase(),
+    } }, { paperIds: [id], depth: 'deep' }, { savePageCount: true });
+    assert.equal(count(), 8, 'inspection of a stale source cannot overwrite the current attachment count');
   } finally {
     service.close();
   }

@@ -41,7 +41,11 @@ export interface CitationImportModalProps {
   onImported: () => Promise<void> | void;
 }
 
-export default function CitationImportModal({
+export default function CitationImportModal(props: CitationImportModalProps) {
+  return props.open ? <CitationImportDraft {...props} /> : null;
+}
+
+function CitationImportDraft({
   open,
   categories,
   defaultCategoryId = null,
@@ -62,13 +66,15 @@ export default function CitationImportModal({
   const [rawText, setRawText] = useState('');
   const [preferredFormat, setPreferredFormat] = useState<CitationImportPreferredFormat>('auto');
   const [enrichMode, setEnrichMode] = useState<'fill-missing' | 'overwrite'>('fill-missing');
-  const [targetCategoryId, setTargetCategoryId] = useState('');
+  const [categoryChoice, setTargetCategoryId] = useState<string | null>(null);
   const [existingPapers, setExistingPapers] = useState<LiteraturePaper[]>([]);
-  const [loadingLibrary, setLoadingLibrary] = useState(false);
+  const [loadingLibrary, setLoadingLibrary] = useState(!existingPapersOverride);
+  const [libraryLoadFailed, setLibraryLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [resolvingDois, setResolvingDois] = useState(false);
   const [applying, setApplying] = useState(false);
   const [resolvedEntriesById, setResolvedEntriesById] = useState<Record<string, ParsedCitationEntry>>({});
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [excludedIds, setExcludedIds] = useState<Set<string>>(() => new Set());
   const [attachedPdfPaths, setAttachedPdfPaths] = useState<Record<string, string>>({});
   const [pendingQueue, setPendingQueue] = useState<ParsedCitationEntry[]>([]);
 
@@ -77,28 +83,28 @@ export default function CitationImportModal({
     [categories],
   );
 
+  const requestedCategory = categoryChoice ?? defaultCategoryId;
+  const targetCategoryId = userCategories.some(category => category.id === requestedCategory)
+    ? requestedCategory ?? '' : '';
+
   useEffect(() => {
     if (!open) return;
     setPendingQueue(loadPendingCitationImports());
-    setTargetCategoryId(
-      defaultCategoryId && userCategories.some((category) => category.id === defaultCategoryId)
-        ? defaultCategoryId
-        : '',
-    );
-
+    setLibraryLoadFailed(false);
     if (existingPapersOverride) {
+      setLoadingLibrary(false);
       setExistingPapers(existingPapersOverride);
       return;
     }
 
     let cancelled = false;
     setLoadingLibrary(true);
-    void (libraryService.listAllLibraryPapers ? libraryService.listAllLibraryPapers() : Promise.resolve([]))
+    void libraryService.listAllLibraryPapers()
       .then((papers) => {
         if (!cancelled) setExistingPapers(papers);
       })
       .catch(() => {
-        if (!cancelled) setExistingPapers([]);
+        if (!cancelled) setLibraryLoadFailed(true);
       })
       .finally(() => {
         if (!cancelled) setLoadingLibrary(false);
@@ -106,7 +112,7 @@ export default function CitationImportModal({
     return () => {
       cancelled = true;
     };
-  }, [defaultCategoryId, existingPapersOverride, open, userCategories]);
+  }, [existingPapersOverride, open, loadAttempt]);
 
   const parsed = useMemo(
     () => parseCitationImportText(rawText, preferredFormat),
@@ -123,15 +129,9 @@ export default function CitationImportModal({
     [existingPapers, hydratedEntries],
   );
 
-  useEffect(() => {
-    setSelectedIds(
-      new Set(
-        matches
-          .filter((item) => item.status !== 'duplicate-in-batch')
-          .map((item) => item.entry.id),
-      ),
-    );
-  }, [matches]);
+  const selectedIds = useMemo(() => new Set(matches
+    .filter(item => item.status !== 'duplicate-in-batch' && !excludedIds.has(item.entry.id))
+    .map(item => item.entry.id)), [matches, excludedIds]);
 
   const stats = useMemo(() => {
     let matched = 0;
@@ -149,22 +149,35 @@ export default function CitationImportModal({
     return { matched, unmatched, duplicate, resolvableDois };
   }, [matches]);
 
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current += 1; }, []);
+
+  function resetEntries() {
+    revision.current += 1;
+    setExcludedIds(new Set());
+    setResolvedEntriesById({});
+    setAttachedPdfPaths({});
+    setResolvingDois(false);
+  }
+
   const handlePickFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
+    const ticket = ++revision.current;
+    setResolvingDois(false);
     try {
       const content = await file.text();
+      if (ticket !== revision.current) return;
       setRawText(content);
-      setResolvedEntriesById({});
-      setAttachedPdfPaths({});
+      resetEntries();
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.bib')) setPreferredFormat('bibtex');
       else if (lower.endsWith('.ris')) setPreferredFormat('ris');
       else setPreferredFormat('auto');
       toast.info(l(`已载入文件：${file.name}`, `Loaded file: ${file.name}`));
     } catch {
-      toast.error(l('读取引文文件失败', 'Failed to read citation file'));
+      if (ticket === revision.current) toast.error(l('读取引文文件失败', 'Failed to read citation file'));
     }
   };
 
@@ -175,26 +188,26 @@ export default function CitationImportModal({
     );
     if (targets.length === 0) return;
 
+    const ticket = revision.current;
     setResolvingDois(true);
     let resolvedCount = 0;
     try {
       const nextMap: Record<string, ParsedCitationEntry> = { ...resolvedEntriesById };
       for (const entry of targets) {
         const result = await lookupLiteratureMetadata({ doi: entry.doi }).catch(() => null);
+        if (ticket !== revision.current) return;
         if (result) {
           nextMap[entry.id] = mergeResolvedMetadataIntoCitationEntry(entry, result);
           resolvedCount += 1;
         }
       }
       setResolvedEntriesById(nextMap);
-      toast.success(
-        l(
-          `已解析 ${resolvedCount}/${targets.length} 条 DOI 元数据`,
-          `Resolved metadata for ${resolvedCount}/${targets.length} DOIs`,
-        ),
-      );
+      const message = l(`已解析 ${resolvedCount}/${targets.length} 条 DOI 元数据`,
+        `Resolved metadata for ${resolvedCount}/${targets.length} DOIs`);
+      if (resolvedCount > 0) toast.success(message);
+      else toast.error(message);
     } finally {
-      setResolvingDois(false);
+      if (ticket === revision.current) setResolvingDois(false);
     }
   };
 
@@ -203,19 +216,24 @@ export default function CitationImportModal({
       toast.info(l('演示模式下不可导入本地 PDF。', 'Importing local PDFs is disabled in demo mode.'));
       return;
     }
+    const ticket = revision.current;
     try {
-      const paths = libraryService.selectLibraryPdfFiles ? await libraryService.selectLibraryPdfFiles() : [];
+      const paths = await libraryService.selectLibraryPdfFiles();
       const first = paths[0];
-      if (!first) return;
+      if (!first || ticket !== revision.current) return;
       setAttachedPdfPaths((current) => ({ ...current, [entryId]: first }));
-      setSelectedIds((current) => new Set([...current, entryId]));
+      setExcludedIds(current => {
+        const next = new Set(current);
+        next.delete(entryId);
+        return next;
+      });
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : l('选择 PDF 失败', 'Failed to pick PDF'));
+      if (ticket === revision.current) toast.error(error instanceof Error ? error.message : l('选择 PDF 失败', 'Failed to pick PDF'));
     }
   };
 
   const toggleSelectEntry = (entryId: string) => {
-    setSelectedIds((current) => {
+    setExcludedIds((current) => {
       const next = new Set(current);
       if (next.has(entryId)) next.delete(entryId);
       else next.add(entryId);
@@ -224,7 +242,7 @@ export default function CitationImportModal({
   };
 
   const handleApplySelected = async () => {
-    if (applying || selectedIds.size === 0) return;
+    if (applying || loadingLibrary || libraryLoadFailed || resolvingDois || selectedIds.size === 0) return;
     if (demoMode) {
       toast.info(l('演示模式下不修改真实文献库。', 'Demo mode does not modify the library.'));
       return;
@@ -243,6 +261,7 @@ export default function CitationImportModal({
         importPdfs: libraryService.importPdfsToLibrary,
       });
 
+      let queuedCount = 0;
       if (summary.queuedEntries.length > 0) {
         const existingDois = new Set(
           pendingQueue.map((item) => item.doi?.toLowerCase()).filter(Boolean),
@@ -257,11 +276,16 @@ export default function CitationImportModal({
             const titleKey = entry.title.trim().toLowerCase();
             if (doiKey && existingDois.has(doiKey)) return false;
             if (titleKey && existingTitles.has(titleKey)) return false;
+            if (doiKey) existingDois.add(doiKey);
+            if (titleKey) existingTitles.add(titleKey);
             return true;
           }),
         ];
-        savePendingCitationImports(merged);
-        setPendingQueue(merged);
+        queuedCount = merged.length - pendingQueue.length;
+        if (queuedCount > 0) {
+          savePendingCitationImports(merged);
+          setPendingQueue(merged);
+        }
       }
 
       if (summary.enrichedCount > 0 || summary.importedWithPdfCount > 0) {
@@ -275,8 +299,8 @@ export default function CitationImportModal({
       if (summary.importedWithPdfCount > 0) {
         parts.push(l(`关联 PDF 导入 ${summary.importedWithPdfCount} 篇`, `imported ${summary.importedWithPdfCount} with PDF`));
       }
-      if (summary.queuedEntries.length > 0) {
-        parts.push(l(`暂存 ${summary.queuedEntries.length} 条未收录元数据`, `saved ${summary.queuedEntries.length} unmatched metadata records`));
+      if (queuedCount > 0) {
+        parts.push(l(`暂存 ${queuedCount} 条未收录元数据`, `saved ${queuedCount} unmatched metadata records`));
       }
       if (summary.unchangedCount > 0 && parts.length === 0) {
         parts.push(l(`${summary.unchangedCount} 篇已是最新，无需更新`, `${summary.unchangedCount} already up to date`));
@@ -290,8 +314,10 @@ export default function CitationImportModal({
         : l('未执行任何更改', 'No changes applied');
       if (summary.failures.length > 0) {
         toast.error(message);
-      } else {
+      } else if (summary.enrichedCount > 0 || summary.importedWithPdfCount > 0 || queuedCount > 0) {
         toast.success(message);
+      } else {
+        toast.info(message);
       }
 
       if (summary.failures.length === 0 && (summary.enrichedCount > 0 || summary.importedWithPdfCount > 0)) {
@@ -359,7 +385,7 @@ export default function CitationImportModal({
               value={preferredFormat}
               onChange={(event) => {
                 setPreferredFormat(event.target.value as CitationImportPreferredFormat);
-                setResolvedEntriesById({});
+                resetEntries();
               }}
               className="pq-input h-[var(--pq-control-sm)] px-2 text-xs"
             >
@@ -394,8 +420,7 @@ export default function CitationImportModal({
                 disabled={applying}
                 onClick={() => {
                   setRawText('');
-                  setResolvedEntriesById({});
-                  setAttachedPdfPaths({});
+                  resetEntries();
                 }}
               >
                 {l('清空输入', 'Clear')}
@@ -433,7 +458,7 @@ export default function CitationImportModal({
               value={rawText}
               onChange={(event) => {
                 setRawText(event.target.value);
-                setResolvedEntriesById({});
+                resetEntries();
               }}
               placeholder={l(
                 '示例：\n@article{chen2026electric, title={...}, author={Chen, Xue}, year={2026}, doi={10.1234/vtol}}\n或每行一个 DOI：10.1000/xyz123',
@@ -468,6 +493,10 @@ export default function CitationImportModal({
                   {l('比对文库中…', 'Matching library…')}
                 </span>
               ) : null}
+              {libraryLoadFailed && <>
+                <span role="alert">{l('无法载入文库进行比对。', 'Could not load the library to match citations.')}</span>
+                <Button size="sm" onClick={() => setLoadAttempt(attempt => attempt + 1)}>{l('重试', 'Retry')}</Button>
+              </>}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -663,7 +692,7 @@ export default function CitationImportModal({
             </Button>
             <Button
               variant="primary"
-              disabled={applying || selectedIds.size === 0 || demoMode}
+              disabled={applying || loadingLibrary || libraryLoadFailed || resolvingDois || selectedIds.size === 0 || demoMode}
               onClick={() => void handleApplySelected()}
             >
               {applying ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : null}

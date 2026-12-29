@@ -45,9 +45,7 @@ import {
   buildRerankProviderOptions,
   buildSummaryLanguageOptions,
   buildSummarySourceOptions,
-  clampBatchConcurrency,
   normalizeRerankProvider,
-  normalizeRerankTopN,
   parseMineruTokens,
   resolveModelPreset,
 } from './readerShared';
@@ -65,6 +63,7 @@ import {
 import { BackupTransferSection } from '../../app/settings/BackupTransferSection';
 import { AuthorizedFoldersSection } from '../../app/settings/AuthorizedFoldersSection';
 import { StorageGovernanceSection } from '../../app/settings/StorageGovernanceSection';
+import { IntegerPreferenceField } from './PresetNumberField';
 import { ReaderPreferencesModelsSection } from './readerPreferencesModelsSection';
 import PdfNamingSettingsSection from './PdfNamingSettingsSection';
 import { McpSettingsSection } from '../../app/settings/McpSettingsSection';
@@ -89,6 +88,7 @@ import type { QaResearchSkill } from '../../types/reader';
 
 interface ReaderPreferencesContentProps extends Omit<ReaderPreferencesWindowProps, 'open' | 'onClose' | 'preferredSection'> {
   activeSection: PreferencesSectionKey;
+  onNavigateSection?: (section: PreferencesSectionKey) => void;
   l: ReaderPreferencesLocalizer;
 }
 
@@ -202,15 +202,14 @@ function PathAuthorizationWarning({
               ))
             : l('该目录不存在。请重新选择目录。', 'This folder does not exist. Select it again.')}
         </span>
-        <button
-          type="button"
+        <Button
           onClick={onSelect}
           disabled={disabled}
-          className="pq-button px-2.5 py-1 text-xs"
+          size="sm"
         >
           <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
           {l('重新选择目录', 'Select Directory Again')}
-        </button>
+        </Button>
       </div>
       {error ? <p className="mt-1 text-[11px]">{error}</p> : null}
     </div>
@@ -295,10 +294,10 @@ export function buildReaderPreferencesSections(
     {
       key: 'storage',
       group: systemGroup,
-      title: l('存储治理', 'Storage Governance'),
+      title: l('存储与目录权限', 'Storage & folder permissions'),
       description: l(
-        '审计 RAG 索引、MinerU 缓存、PDF 资产与本地缓存占用并安全回收空间',
-        'Audit RAG indexes, MinerU cache, PDF assets, and browser storage with safe reclaim',
+        '查看和撤销目录授权，管理文档缓存并回收存储空间',
+        'Review or revoke folder access, manage document caches, and reclaim storage space',
       ),
       icon: <Database className="h-4 w-4" strokeWidth={1.8} />,
     },
@@ -337,6 +336,7 @@ export function buildReaderPreferencesSections(
 
 export function ReaderPreferencesContent({
   activeSection,
+  onNavigateSection,
   l,
   settingsState: {
     settings,
@@ -428,11 +428,11 @@ export function ReaderPreferencesContent({
   const qaSourceOptions = buildQaSourceOptions(settings.uiLanguage);
   const ragSourceOptions = buildRagSourceOptions(settings.uiLanguage);
   const rerankProviderOptions = buildRerankProviderOptions(settings.uiLanguage);
+  const [customSummaryLanguage, setCustomSummaryLanguage] = useState(false);
   const rerankEnabled = settings.rerankEnabled === true;
   const rerankProvider = normalizeRerankProvider(settings.rerankProvider);
   const rerankBaseUrl = settings.rerankBaseUrl ?? '';
   const rerankModel = settings.rerankModel ?? '';
-  const rerankTopN = normalizeRerankTopN(settings.rerankTopN);
   const rerankLlmFallbackEnabled = settings.rerankLlmFallbackEnabled === true;
   const rerankProviderPreset = RERANK_PROVIDER_PRESETS[rerankProvider];
   const effectiveRerankBaseUrl = rerankBaseUrl.trim() || rerankProviderPreset.defaultBaseUrl;
@@ -501,7 +501,7 @@ export function ReaderPreferencesContent({
   }, []);
 
   useEffect(() => {
-    if (activeSection !== 'general' && activeSection !== 'library' && activeSection !== 'mineru') return;
+    if (activeSection !== 'general' && activeSection !== 'library' && activeSection !== 'mineru' && activeSection !== 'storage') return;
 
     void refreshAuthorizationStatus();
   }, [
@@ -590,7 +590,7 @@ export function ReaderPreferencesContent({
   const [defaultMineruCacheDir, setDefaultMineruCacheDir] = useState('');
 
   useEffect(() => {
-    if (activeSection !== 'mineru' || settings.mineruCacheDir.trim()) {
+    if ((activeSection !== 'mineru' && activeSection !== 'storage') || settings.mineruCacheDir.trim()) {
       return undefined;
     }
     let cancelled = false;
@@ -856,10 +856,8 @@ export function ReaderPreferencesContent({
   };
 
   const handlePruneMineruCache = async () => {
-    if (mineruCachePruneBusy) return;
-    const rootDir =
-      effectiveMineruCacheDir || (await resolveEffectiveMineruCacheDir(settings.mineruCacheDir));
-    if (!rootDir) return;
+    if (mineruCachePruneBusy || !effectiveMineruCacheAvailable || !effectiveMineruCacheDir) return;
+    const rootDir = effectiveMineruCacheDir;
     setMineruCachePruneBusy(true);
     try {
       const preview = await desktopService.pruneMineruCacheOrphans(rootDir, true);
@@ -897,6 +895,41 @@ export function ReaderPreferencesContent({
       setMineruCachePruneBusy(false);
     }
   };
+
+  const storageLink = onNavigateSection ? (
+    <Button size="sm" onClick={() => onNavigateSection('storage')}>
+      {l('前往存储与目录权限', 'Open storage & folder permissions')}
+    </Button>
+  ) : null;
+  const pruneCacheButton = (
+    <Button
+      size="sm"
+      variant="secondary"
+      disabled={!effectiveMineruCacheAvailable || mineruCachePruneBusy}
+      onClick={() => void handlePruneMineruCache()}
+      title={
+        effectiveMineruCacheAvailable
+          ? l(
+              `先预览再确认；扫描目标目录：${effectiveMineruCacheDir}`,
+              `Preview first, then confirm. Target cache directory: ${effectiveMineruCacheDir}`,
+            )
+          : l(
+              '尚未检测到已存在的 MinerU 缓存目录。',
+              'No existing MinerU cache directory detected yet.',
+            )
+      }
+    >
+      {mineruCachePruneBusy
+        ? <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
+        : <ScanText className="h-3.5 w-3.5" strokeWidth={1.8} />}
+      {l('扫描并清理冗余缓存', 'Scan & Prune Redundant Cache')}
+    </Button>
+  );
+  const clearTranslationButton = (
+    <Button size="sm" disabled={!canClearTranslations || translating} onClick={() => onClearTranslations?.()}>
+      {l('清空当前文档译文缓存', 'Clear current document translations')}
+    </Button>
+  );
 
   return (
     <div className="mx-auto max-w-3xl space-y-6">
@@ -948,7 +981,7 @@ export function ReaderPreferencesContent({
             >
               <SettingsOptionGroup
                 ariaLabel={l('界面主题', 'Interface theme')}
-                columns={2}
+                columns={3}
                 value={themeMode}
                 onChange={setThemeMode}
                 options={[
@@ -985,26 +1018,22 @@ export function ReaderPreferencesContent({
                 )}
               />
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <Button
                   onClick={() => void selectDirectoryAndRefresh(handleSelectNotesVaultDir, 'notesVaultDir')}
                   disabled={notesVaultBusy}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
                   {notesVaultDir
                     ? l('更换目录', 'Change Directory')
                     : l('选择目录', 'Select Directory')}
-                </button>
+                </Button>
                 {notesVaultDir ? (
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => void handleUnbindNotesVaultDir()}
                     disabled={notesVaultBusy}
-                    className="pq-button px-3 py-1.5 text-xs"
                   >
                     {l('解绑目录', 'Unbind Directory')}
-                  </button>
+                  </Button>
                 ) : null}
               </div>
               {notesVaultDir ? (
@@ -1035,6 +1064,7 @@ export function ReaderPreferencesContent({
               checked={settings.notesVaultAutoSyncEnabled}
               onChange={(checked) => onSettingChange('notesVaultAutoSyncEnabled', checked)}
             />
+            {settings.notesVaultAutoSyncEnabled && (<>
             <SettingsRow
               layout="inline"
               htmlFor="pq-pref-vault-interval"
@@ -1042,24 +1072,18 @@ export function ReaderPreferencesContent({
               description={l('允许范围 15–60 分钟（步长 5 分钟）。', 'Allowed range: 15–60 minutes (5-minute steps).')}
               controlClassName="sm:w-40"
             >
-              <span className="pq-input flex items-center px-3">
-                <input
-                  id="pq-pref-vault-interval"
-                  type="number"
-                  min={15}
-                  max={60}
-                  step={5}
-                  value={settings.notesVaultAutoSyncIntervalMinutes}
-                  onChange={(event) =>
-                    onSettingChange('notesVaultAutoSyncIntervalMinutes', Number(event.target.value))
-                  }
-                  className="min-w-0 flex-1 appearance-none bg-transparent py-2 text-[13px] text-[var(--pq-text)] outline-none [&::-webkit-inner-spin-button]:hidden [&::-webkit-outer-spin-button]:hidden"
-                />
-                <span className="shrink-0 pl-1 text-xs text-[var(--pq-text-muted)]">
-                  {l('分钟', 'min')}
-                </span>
-              </span>
+              <IntegerPreferenceField
+                id="pq-pref-vault-interval"
+                name="notesVaultAutoSyncIntervalMinutes"
+                min={15}
+                max={60}
+                step={5}
+                value={settings.notesVaultAutoSyncIntervalMinutes}
+                l={l}
+                onCommit={(n) => onSettingChange('notesVaultAutoSyncIntervalMinutes', n ?? settings.notesVaultAutoSyncIntervalMinutes)}
+              />
             </SettingsRow>
+            </>)}
             <SettingsRow
               layout="inline"
               htmlFor="pq-pref-citation-style"
@@ -1107,24 +1131,13 @@ export function ReaderPreferencesContent({
                 placeholder={l('选择一个用于集中管理 PDF 的本地文件夹', 'Choose a local folder for managed PDFs')}
               />
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <Button
                   onClick={() => void selectDirectoryAndRefresh(onSelectLibraryStorageDir, 'storageDir')}
                   disabled={libraryLoading}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
                   {l('选择目录', 'Select Directory')}
-                </button>
-                <button
-                  type="button"
-                  onClick={onEnrichAllLibraryMetadata}
-                  disabled={libraryLoading}
-                  className="pq-button-primary px-3 py-1.5 text-xs"
-                >
-                  <Database className="h-3.5 w-3.5" strokeWidth={1.8} />
-                  {l('解析全部元数据', 'Parse All Metadata')}
-                </button>
+                </Button>
               </div>
               <PathAuthorizationWarning
                 status={authorizationStatus?.storageDir}
@@ -1150,24 +1163,20 @@ export function ReaderPreferencesContent({
                 placeholder={l('留空默认保存在 <文献库目录>/translated-pdfs', 'Leave empty to use <library storage>/translated-pdfs by default')}
               />
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <Button
                   onClick={() => void selectDirectoryAndRefresh(onSelectTranslatedPdfStorageDir, 'translatedPdfDir')}
                   disabled={libraryLoading}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
                   {l('选择目录', 'Select Directory')}
-                </button>
+                </Button>
                 {activeLibrarySettings.translatedPdfDir ? (
-                  <button
-                    type="button"
+                  <Button
                     onClick={() => updateLibrarySetting('translatedPdfDir', '')}
                     disabled={libraryLoading}
-                    className="pq-button px-3 py-1.5 text-xs"
                   >
                     {l('恢复默认', 'Reset to Default')}
-                  </button>
+                  </Button>
                 ) : null}
               </div>
               <PathAuthorizationWarning
@@ -1210,13 +1219,6 @@ export function ReaderPreferencesContent({
               </SettingsSelect>
             </SettingsRow>
 
-            <PdfNamingSettingsSection
-              librarySettings={activeLibrarySettings}
-              disabled={libraryLoading}
-              l={l}
-              onChange={(patch) => onNativeLibrarySettingsChange(patch)}
-            />
-
             <ToggleRow
               embedded
               title={l('自动重命名 PDF', 'Automatically rename PDFs')}
@@ -1224,6 +1226,14 @@ export function ReaderPreferencesContent({
               checked={activeLibrarySettings.autoRenameFiles}
               onChange={(checked) => updateLibrarySetting('autoRenameFiles', checked)}
             />
+            {activeLibrarySettings.autoRenameFiles && (
+              <PdfNamingSettingsSection
+              librarySettings={activeLibrarySettings}
+              disabled={libraryLoading}
+              l={l}
+              onChange={(patch) => onNativeLibrarySettingsChange(patch)}
+            />
+            )}
             <ToggleRow
               embedded
               title={l('保留原始路径记录', 'Preserve original path')}
@@ -1288,6 +1298,10 @@ export function ReaderPreferencesContent({
                 </label>
               </div>
             </SettingsRow>
+            <Button onClick={onEnrichAllLibraryMetadata} disabled={libraryLoading}>
+              <Database className="h-3.5 w-3.5" />
+              {l('解析全部元数据', 'Parse All Metadata')}
+            </Button>
           </SettingsGroup>
 
           <SettingsGroup
@@ -1315,38 +1329,31 @@ export function ReaderPreferencesContent({
                 )}
               />
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <Button
                   onClick={onDetectLocalZotero}
                   disabled={libraryLoading}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   {l('自动查找', 'Auto Detect')}
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
                   onClick={onSelectLocalZoteroDir}
                   disabled={libraryLoading}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   {l('选择目录', 'Select Directory')}
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
                   onClick={onReloadLocalZotero}
                   disabled={libraryLoading}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   {l('重新读取', 'Reload')}
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
                   onClick={onImportLocalZotero}
                   disabled={libraryLoading}
-                  className="pq-button-primary px-3 py-1.5 text-xs"
+                  variant="primary"
                 >
                   {l('读取并导入本地文库', 'Read and Import to Library')}
-                </button>
+                </Button>
               </div>
             </SettingsRow>
 
@@ -1402,21 +1409,17 @@ export function ReaderPreferencesContent({
                 )}
               />
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <Button
                   onClick={onSelectRemotePdfDownloadDir}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   <FolderOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
                   {l('选择目录', 'Select Directory')}
-                </button>
-                <button
-                  type="button"
+                </Button>
+                <Button
                   onClick={() => onSettingChange('remotePdfDownloadDir', '')}
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   {l('清空路径', 'Clear Path')}
-                </button>
+                </Button>
               </div>
             </SettingsRow>
           </SettingsGroup>
@@ -1489,8 +1492,8 @@ export function ReaderPreferencesContent({
               embedded
               title={l('自动加载同名 JSON', 'Auto Load Sibling JSON')}
               description={l(
-                '打开 PDF 时，自动尝试加载同目录下对应的 content_list_v2.json。',
-                'When opening a PDF, automatically try to load the matching content_list_v2.json from the same directory.',
+                '打开 PDF 时，自动加载同目录中的结构化解析结果。',
+                'When opening a PDF, automatically load matching structured content from the same directory.',
               )}
               checked={settings.autoLoadSiblingJson}
               onChange={(checked) => onSettingChange('autoLoadSiblingJson', checked)}
@@ -1538,8 +1541,8 @@ export function ReaderPreferencesContent({
               embedded
               title={l('隐藏页眉页脚类块', 'Hide Page Decoration Blocks')}
               description={l(
-                '在右侧结构块视图中隐藏 page_number、page_footer 等页面装饰内容。',
-                'Hide page_header, page_footer, page_number, page_footnote, and similar decorative content from the block view.',
+                '隐藏结构块视图中的页眉、页脚、页码及脚注。',
+                'Hide headers, footers, page numbers and footnotes in the block view.',
               )}
               checked={settings.hidePageDecorationsInBlockView}
               onChange={(checked) =>
@@ -1733,8 +1736,8 @@ export function ReaderPreferencesContent({
               htmlFor="pq-pref-mineru-cache-dir"
               label={l('MinerU 缓存目录', 'MinerU Cache Directory')}
               description={l(
-                '用于保存 content_list_v2.json、middle.json、full.md 与 manifest 等解析产物。',
-                'Stores content_list_v2.json, middle.json, full.md, manifest, and related parse outputs.',
+                '保存解析后的文本、结构和文件清单。',
+                'Stores parsed text, document structure, and associated files.',
               )}
             >
               <SettingsInput
@@ -1754,28 +1757,7 @@ export function ReaderPreferencesContent({
                 }
               />
               <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={!effectiveMineruCacheAvailable || mineruCachePruneBusy}
-                  onClick={() => void handlePruneMineruCache()}
-                  title={
-                    effectiveMineruCacheAvailable
-                      ? l(
-                          `先预览再确认；扫描目标目录：${effectiveMineruCacheDir}`,
-                          `Preview first, then confirm. Target cache directory: ${effectiveMineruCacheDir}`,
-                        )
-                      : l(
-                          '尚未检测到已存在的 MinerU 缓存目录。',
-                          'No existing MinerU cache directory detected yet.',
-                        )
-                  }
-                >
-                  {mineruCachePruneBusy
-                    ? <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
-                    : <ScanText className="h-3.5 w-3.5" strokeWidth={1.8} />}
-                  {l('扫描并清理冗余缓存', 'Scan & Prune Redundant Cache')}
-                </Button>
+                {storageLink ?? pruneCacheButton}
                 <Button
                   size="sm"
                   variant="secondary"
@@ -1797,8 +1779,8 @@ export function ReaderPreferencesContent({
                     variant="secondary"
                     onClick={() => void onRepairMineruCacheImages()}
                     title={l(
-                      '扫描全部缓存，把指向不存在文件的图片引用重新指向实际的 part_N_ 文件。幂等，可随时重复执行。',
-                      'Scan every cache and repoint image references that point at missing files to the actual part_N_ files. Idempotent and safe to re-run.',
+                      '检查解析结果中的失效图片链接，重新关联缓存中已有的图片。',
+                      'Reconnect broken image links to existing images in the parsing cache.',
                     )}
                   >
                     <Wrench className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -1843,42 +1825,34 @@ export function ReaderPreferencesContent({
               )}
               controlClassName="sm:w-32"
             >
-              <SettingsInput
+              <IntegerPreferenceField
                 id="pq-pref-mineru-concurrency"
-                type="number"
+                name="libraryBatchConcurrency"
                 min={1}
                 max={8}
-                step={1}
-                value={String(settings.libraryBatchConcurrency)}
-                onChange={(event) =>
-                  onSettingChange(
-                    'libraryBatchConcurrency',
-                    clampBatchConcurrency(Number(event.target.value)),
-                  )
-                }
+                value={settings.libraryBatchConcurrency}
+                l={l}
+                onCommit={(n) => onSettingChange('libraryBatchConcurrency', n ?? settings.libraryBatchConcurrency)}
               />
             </SettingsRow>
 
             <SettingsRow>
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <Button
                   onClick={onBatchMineruParse}
                   disabled={batchMineruRunning}
-                  className="pq-button-primary px-3.5 py-2 text-xs"
+                  variant="primary"
                 >
                   {batchMineruRunning
                     ? l('处理中...', 'Processing...')
                     : l('启动 MinerU 批量解析', 'Start MinerU Batch Parse')}
-                </button>
+                </Button>
                 {batchMineruRunning ? (
-                  <button
-                    type="button"
+                  <Button
                     onClick={onToggleBatchMineruPause}
-                    className="pq-button px-3.5 py-2 text-xs"
                   >
                     {batchMineruPaused ? l('继续', 'Resume') : l('暂停', 'Pause')}
-                  </button>
+                  </Button>
                 ) : null}
                 {batchMineruRunning ? (
                   <button
@@ -1902,13 +1876,11 @@ export function ReaderPreferencesContent({
             <summary className="cursor-pointer px-4 py-3 text-[13px] font-medium text-[var(--pq-text)]">
               {l('旧版兼容：RetainPDF 凭证覆盖', 'Legacy compatibility: RetainPDF credential overrides')}
             </summary>
-            <SettingsGroup
-              title={l('RetainPDF 凭证覆盖', 'RetainPDF credential overrides')}
-              description={l(
-                '仅旧版 RetainPDF 加密凭证无法复用时填写。凭证随 PaperQuay 密钥加密保存。',
-                'Use only when encrypted credentials from an older RetainPDF version cannot be reused. Stored with PaperQuay encrypted secrets.',
-              )}
-            >
+            <div className="divide-y divide-[var(--pq-border-soft)]">
+              <p className="px-4 pb-2 text-xs text-[var(--pq-text-muted)]">{l(
+                '仅在旧版 RetainPDF 凭证无法复用时填写。凭证随 PaperQuay 密钥加密保存。',
+                'Use only when credentials from an older RetainPDF version cannot be reused. Overrides are encrypted with your PaperQuay secrets.',
+              )}</p>
               {([
                 ['retainPdfPaddleToken', 'PaddleOCR Token', ''],
                 ['retainPdfMineruToken', 'MinerU Token', parseMineruTokens(mineruApiToken)[0] ?? ''],
@@ -1937,7 +1909,7 @@ export function ReaderPreferencesContent({
                   </div>
                 </SettingsRow>
               ))}
-            </SettingsGroup>
+            </div>
           </details>
         </>
       ) : null}
@@ -1956,8 +1928,23 @@ export function ReaderPreferencesContent({
         onQaModelPresetChange={onQaModelPresetChange}
       />
 
+      {activeSection === 'storage' && (
+        <SettingsGroup title={l('缓存管理', 'Manage caches')}>
+          <SettingsRow label={l('文档解析缓存', 'Document parsing cache')} description={effectiveMineruCacheDir || undefined}>
+            {pruneCacheButton}
+          </SettingsRow>
+          {canClearTranslations && (
+            <SettingsRow label={l('当前文档译文', 'Current document translations')}
+              description={l(`当前目标语言已缓存 ${translatedCount} 块译文。`, `${translatedCount} blocks cached for the current target language.`)}>
+              {clearTranslationButton}
+            </SettingsRow>
+          )}
+        </SettingsGroup>
+      )}
+
       <AuthorizedFoldersSection active={activeSection === 'storage'} l={l} />
       <StorageGovernanceSection
+        indexMaintenanceBusy={ragIndexRunning || ragCompacting}
         active={activeSection === 'storage'}
         l={l}
       />
@@ -2022,20 +2009,14 @@ export function ReaderPreferencesContent({
               <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                 {l('向量维度（Dimensions）', 'Dimensions')}
               </span>
-              <SettingsInput
-                type="number"
-                min={0}
+              <IntegerPreferenceField
+                allowEmpty
+                name="embeddingDimensions"
+                min={1}
                 max={4096}
-                value={settings.embeddingDimensions ?? ''}
-                onChange={(event) =>
-                  onSettingChange(
-                    'embeddingDimensions',
-                    event.target.value.trim()
-                      ? Math.max(1, Math.min(4096, Number(event.target.value) || 0))
-                      : null,
-                  )
-                }
-                placeholder={l('留空使用默认维度', 'Provider default')}
+                value={settings.embeddingDimensions ?? undefined}
+                l={l}
+                onCommit={(n) => onSettingChange('embeddingDimensions', n ?? null)}
               />
               <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
                 {l(
@@ -2048,17 +2029,13 @@ export function ReaderPreferencesContent({
               <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                 {l('请求超时（秒）', 'Request Timeout (s)')}
               </span>
-              <SettingsInput
-                type="number"
+              <IntegerPreferenceField
+                name="embeddingRequestTimeoutSeconds"
                 min={10}
                 max={600}
-                value={String(settings.embeddingRequestTimeoutSeconds)}
-                onChange={(event) =>
-                  onSettingChange(
-                    'embeddingRequestTimeoutSeconds',
-                    Math.max(10, Math.min(600, Number(event.target.value) || 180)),
-                  )
-                }
+                value={settings.embeddingRequestTimeoutSeconds}
+                l={l}
+                onCommit={(n) => onSettingChange('embeddingRequestTimeoutSeconds', n ?? settings.embeddingRequestTimeoutSeconds)}
               />
               <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
                 {l('范围 10–600 秒。', 'Range: 10–600 seconds.')}
@@ -2068,17 +2045,13 @@ export function ReaderPreferencesContent({
               <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                 {l('索引批大小', 'Index Batch Size')}
               </span>
-              <SettingsInput
-                type="number"
+              <IntegerPreferenceField
+                name="embeddingBatchSize"
                 min={1}
                 max={128}
-                value={String(settings.embeddingBatchSize)}
-                onChange={(event) =>
-                  onSettingChange(
-                    'embeddingBatchSize',
-                    Math.max(1, Math.min(128, Number(event.target.value) || 24)),
-                  )
-                }
+                value={settings.embeddingBatchSize}
+                l={l}
+                onCommit={(n) => onSettingChange('embeddingBatchSize', n ?? settings.embeddingBatchSize)}
               />
               <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
                 {l(
@@ -2106,17 +2079,16 @@ export function ReaderPreferencesContent({
           ) : null}
 
           <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
+            <Button
               onClick={() => void handleTestEmbeddingConnection()}
               disabled={!embeddingConfigured || embeddingTestState.status === 'testing'}
-              className="pq-button px-3 py-2 text-xs disabled:cursor-not-allowed"
+              className="disabled:cursor-not-allowed"
             >
               {embeddingTestState.status === 'testing' ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
               ) : null}
               {l('测试 Embedding 连接', 'Test Embedding Connection')}
-            </button>
+            </Button>
             {embeddingTestState.message ? (
               <div
                 className={clsx(
@@ -2152,21 +2124,22 @@ export function ReaderPreferencesContent({
           <SettingsGroup
             title={l('检索重排（Reranker）', 'Retrieval Reranker')}
             description={l(
-              '在混合检索与 RRF 融合后对候选片段二次精排，显著提升长文档与复杂学术问句的 Top-K 命中精度；任何超时或接口异常都会无缝回退 RRF。',
-              'Rerank RRF-fused candidates to improve Top-K precision on long documents and complex queries. Timeouts or API errors fall back seamlessly to RRF.',
+              '让重排服务按问题相关性重新排列检索片段。服务超时或出错时沿用原排序。',
+              'Rank retrieved passages by relevance to the question. A timeout or service error keeps the original ranking.',
             )}
           >
             <ToggleRow
               embedded
               title={l('启用检索重排', 'Enable Retrieval Reranking')}
               description={l(
-                '开启后，本地 RAG 会在 RRF 候选池上执行二次重排；关闭时保持极速 RRF 排序，不产生额外请求。',
-                'When enabled, local RAG reranks the RRF candidate pool; when off, fast RRF ordering is used without extra requests.',
+                '启用后，检索到的片段可发送到重排服务。',
+                'When enabled, retrieved passages can be sent to the ranking service.',
               )}
               checked={rerankEnabled}
               onChange={(checked) => onSettingChange('rerankEnabled', checked)}
             />
 
+            {rerankEnabled && (<>
             <SettingsRow
               htmlFor="pq-pref-rerank-provider"
               label={l('重排服务商', 'Reranker Provider')}
@@ -2274,16 +2247,14 @@ export function ReaderPreferencesContent({
                   >
                     {l('重排保留条数（Top-N）', 'Rerank Top-N')}
                   </label>
-                  <SettingsInput
+                  <IntegerPreferenceField
                     id="pq-pref-rerank-top-n"
-                    type="number"
+                    name="rerankTopN"
                     min={1}
                     max={30}
-                    step={1}
-                    value={String(rerankTopN)}
-                    onChange={(event) =>
-                      onSettingChange('rerankTopN', normalizeRerankTopN(event.target.value))
-                    }
+                    value={settings.rerankTopN}
+                    l={l}
+                    onCommit={(n) => onSettingChange('rerankTopN', n ?? settings.rerankTopN)}
                   />
                   <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
                     {l('范围 1–30，默认 8。', 'Range 1–30, default 8.')}
@@ -2400,7 +2371,8 @@ export function ReaderPreferencesContent({
               checked={rerankLlmFallbackEnabled}
               onChange={(checked) => onSettingChange('rerankLlmFallbackEnabled', checked)}
             />
-          </SettingsGroup>
+            </>)}
+            </SettingsGroup>
         </>
       ) : null}
 
@@ -2487,17 +2459,15 @@ export function ReaderPreferencesContent({
               )}
             >
               <div className="flex flex-wrap items-center gap-2.5">
-                <button
-                  type="button"
+                <Button
                   onClick={() => void handleTestMicrosoftTranslate()}
                   disabled={msTranslateTestState.status === 'testing'}
-                  className="pq-button px-3.5 py-2 text-xs"
                 >
                   {msTranslateTestState.status === 'testing' ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.9} />
                   ) : null}
                   {l('测试微软免费翻译', 'Test Microsoft Translate')}
-                </button>
+                </Button>
                 {msTranslateTestState.message ? (
                   <div
                     className={clsx(
@@ -2514,7 +2484,7 @@ export function ReaderPreferencesContent({
                 ) : null}
               </div>
             </SettingsRow>
-            <SettingsRow
+            {(canTriggerTranslate || canClearTranslations) && <SettingsRow
               label={l('翻译缓存', 'Translation cache')}
               description={l(
                 '当前文档会话中已缓存的翻译块数量。',
@@ -2522,7 +2492,7 @@ export function ReaderPreferencesContent({
               )}
             >
               <div
-                className="flex items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs text-[var(--pq-text-muted)]"
+                className="flex items-baseline gap-2 text-xs text-[var(--pq-text-muted)]"
                 data-testid="translation-cache-count"
               >
                 <span>{l('已缓存', 'Cached')}</span>
@@ -2530,7 +2500,7 @@ export function ReaderPreferencesContent({
                   {l(`${translatedCount ?? 0} 块`, `${translatedCount ?? 0} blocks`)}
                 </span>
               </div>
-            </SettingsRow>
+            </SettingsRow>}
           </SettingsGroup>
 
           <SettingsGroup
@@ -2628,9 +2598,9 @@ export function ReaderPreferencesContent({
               onChange={(checked) => onSettingChange('highlightSelectionTranslation', checked)}
             />
 
-            <SettingsRow>
+            {(canTriggerTranslate || canCancelTranslate || canClearTranslations) && <SettingsRow>
               <div className="flex flex-wrap gap-2">
-                <button
+                {(canTriggerTranslate || canCancelTranslate) && <button
                   type="button"
                   onClick={() => (translating ? onCancelTranslate?.() : onTranslate?.())}
                   disabled={translating ? !canCancelTranslate : !canTriggerTranslate}
@@ -2644,17 +2614,10 @@ export function ReaderPreferencesContent({
                   {translating
                     ? l('取消翻译', 'Cancel Translation')
                     : l('开始整篇翻译', 'Translate Document')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onClearTranslations?.()}
-                  disabled={!canClearTranslations}
-                  className="pq-button px-3.5 py-2 text-xs"
-                >
-                  {l('清空翻译缓存', 'Clear Translation Cache')}
-                </button>
+                </button>}
+                {canClearTranslations && (storageLink ?? clearTranslationButton)}
               </div>
-            </SettingsRow>
+            </SettingsRow>}
           </SettingsGroup>
 
           <SettingsField
@@ -2669,51 +2632,39 @@ export function ReaderPreferencesContent({
                 <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                   {l('每批块数', 'Blocks Per Batch')}
                 </span>
-                <SettingsInput
-                  type="number"
+                <IntegerPreferenceField
+                  name="translationBatchSize"
                   min={1}
                   max={50}
-                  value={String(settings.translationBatchSize)}
-                  onChange={(event) =>
-                    onSettingChange(
-                      'translationBatchSize',
-                      Math.max(1, Math.min(50, Number(event.target.value) || 1)),
-                    )
-                  }
+                  value={settings.translationBatchSize}
+                  l={l}
+                  onCommit={(n) => onSettingChange('translationBatchSize', n ?? settings.translationBatchSize)}
                 />
               </label>
               <label className="block space-y-1.5">
                 <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                   {l('并发数', 'Concurrency')}
                 </span>
-                <SettingsInput
-                  type="number"
+                <IntegerPreferenceField
+                  name="translationConcurrency"
                   min={1}
                   max={8}
-                  value={String(settings.translationConcurrency)}
-                  onChange={(event) =>
-                    onSettingChange(
-                      'translationConcurrency',
-                      Math.max(1, Math.min(8, Number(event.target.value) || 1)),
-                    )
-                  }
+                  value={settings.translationConcurrency}
+                  l={l}
+                  onCommit={(n) => onSettingChange('translationConcurrency', n ?? settings.translationConcurrency)}
                 />
               </label>
               <label className="block space-y-1.5">
                 <span className="block text-xs font-medium text-[var(--pq-text-muted)]">
                   {l('每分钟请求数', 'Requests Per Minute')}
                 </span>
-                <SettingsInput
-                  type="number"
+                <IntegerPreferenceField
+                  name="translationRequestsPerMinute"
                   min={0}
                   max={600}
-                  value={String(settings.translationRequestsPerMinute)}
-                  onChange={(event) =>
-                    onSettingChange(
-                      'translationRequestsPerMinute',
-                      Math.max(0, Math.min(600, Number(event.target.value) || 0)),
-                    )
-                  }
+                  value={settings.translationRequestsPerMinute}
+                  l={l}
+                  onCommit={(n) => onSettingChange('translationRequestsPerMinute', n ?? settings.translationRequestsPerMinute)}
                 />
                 <span className="block text-[11px] leading-5 text-[var(--pq-text-faint)]">
                   {l('填 0 表示不限制，由软件直接发送请求。', 'Use 0 for unlimited requests.')}
@@ -2801,21 +2752,22 @@ export function ReaderPreferencesContent({
             <SettingsRow
               label={l('概览输出语言', 'Overview Output Language')}
               description={l(
-                '切换后会使用新的缓存 key，不会混用旧语言结果。',
-                'Changing output language uses a separate cache key.',
+                '每种输出语言单独保存概览。',
+                'Overviews are saved separately for each language.',
               )}
             >
               <div className="grid gap-3 md:grid-cols-2">
                 <SettingsSelect
                   aria-label={l('概览输出语言预设', 'Overview output language preset')}
                   value={
-                    summaryLanguageOptions.some(
+                    !customSummaryLanguage && summaryLanguageOptions.some(
                       (option) => option.value === settings.summaryOutputLanguage,
                     )
                       ? settings.summaryOutputLanguage
                       : 'custom'
                   }
                   onChange={(event) => {
+                    setCustomSummaryLanguage(event.target.value === 'custom');
                     if (event.target.value === 'custom') {
                       return;
                     }
@@ -2831,7 +2783,8 @@ export function ReaderPreferencesContent({
                   <option value="custom">{l('自定义语言', 'Custom Language')}</option>
                 </SettingsSelect>
 
-                <SettingsInput
+                {(customSummaryLanguage || !summaryLanguageOptions.some((option) => option.value === settings.summaryOutputLanguage)) && <SettingsInput
+                  autoFocus
                   aria-label={l('自定义概览输出语言', 'Custom overview output language')}
                   value={
                     settings.summaryOutputLanguage === 'follow-ui'
@@ -2848,7 +2801,7 @@ export function ReaderPreferencesContent({
                       event.target.value.trimStart() || 'follow-ui',
                     )
                   }
-                />
+                />}
               </div>
               <div className="text-[11px] text-[var(--pq-text-faint)]">
                 {l(
@@ -2877,24 +2830,20 @@ export function ReaderPreferencesContent({
               )}
             >
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <Button
                   onClick={onBatchGenerateSummaries}
                   disabled={batchSummaryRunning}
-                  className="pq-button px-3.5 py-2 text-xs"
                 >
                   {batchSummaryRunning
                     ? l('处理中...', 'Processing...')
                     : l('全部生成概览', 'Generate All Overviews')}
-                </button>
+                </Button>
                 {batchSummaryRunning ? (
-                  <button
-                    type="button"
+                  <Button
                     onClick={onToggleBatchSummaryPause}
-                    className="pq-button px-3.5 py-2 text-xs"
                   >
                     {batchSummaryPaused ? l('继续', 'Resume') : l('暂停', 'Pause')}
-                  </button>
+                  </Button>
                 ) : null}
                 {batchSummaryRunning ? (
                   <button
@@ -2938,7 +2887,7 @@ export function ReaderPreferencesContent({
 
             <ToggleRow
               embedded
-              title={l('启用本地 RAG', 'Enable Local RAG')}
+              title={l('启用本地知识库检索', 'Search the local knowledge base')}
               description={l(
                 '先检索相关片段，再回退到整篇上下文，可减少长文档问答失败和重复消耗。',
                 'Retrieve relevant chunks first before falling back to full-document context.',
@@ -2947,6 +2896,7 @@ export function ReaderPreferencesContent({
               onChange={(checked) => onSettingChange('localRagEnabled', checked)}
             />
 
+            {settings.localRagEnabled && (<>
             <ToggleRow
               embedded
               title={l('多轮追问自动改写检索词', 'Rewrite Follow-up Retrieval Queries')}
@@ -2976,6 +2926,7 @@ export function ReaderPreferencesContent({
               />
             </SettingsRow>
 
+            {settings.qaRetrievalMode === 'adaptive' && (<>
             <SettingsRow
               layout="inline"
               htmlFor="pq-pref-qa-max-rounds"
@@ -2997,7 +2948,7 @@ export function ReaderPreferencesContent({
                 <span className="w-6 shrink-0 text-right text-sm font-medium tabular-nums text-[var(--pq-text)]">{settings.qaMaxRounds}</span>
               </div>
             </SettingsRow>
-
+            </>)}
             <SettingsRow
               label={l('检索来源模式', 'Retrieval Source Mode')}
               description={l(
@@ -3023,21 +2974,17 @@ export function ReaderPreferencesContent({
               )}
               controlClassName="sm:w-32"
             >
-              <SettingsInput
+              <IntegerPreferenceField
                 id="pq-pref-rag-topk"
-                type="number"
+                name="localRagTopK"
                 min={1}
                 max={12}
-                value={String(settings.localRagTopK)}
-                onChange={(event) =>
-                  onSettingChange(
-                    'localRagTopK',
-                    Math.max(1, Math.min(12, Number(event.target.value) || 1)),
-                  )
-                }
+                value={settings.localRagTopK}
+                l={l}
+                onCommit={(n) => onSettingChange('localRagTopK', n ?? settings.localRagTopK)}
               />
             </SettingsRow>
-
+            </>)}
             {settings.localRagEnabled ? (
               <SettingsRow
                 label={l('知识库索引管理', 'Knowledge Base Indexing')}
@@ -3055,6 +3002,7 @@ export function ReaderPreferencesContent({
               >
                 <div className="space-y-2.5">
                   <ToggleRow
+                    embedded
                     title={l('MinerU 解析后自动建立索引', 'Index after MinerU parsing')}
                     description={l(
                       '解析完成后在后台把该文献纳入本地知识库；不会在启动时扫描全库。',
@@ -3064,6 +3012,7 @@ export function ReaderPreferencesContent({
                     onChange={(checked) => onSettingChange('ragAutoIndexAfterParse', checked)}
                   />
                   <ToggleRow
+                    embedded
                     title={l('失败索引自动重试', 'Retry failed indexes automatically')}
                     description={l(
                       '默认关闭。开启后只在冷却结束、且不是认证/余额错误时重试；可能产生 Embedding 费用。',
@@ -3101,16 +3050,15 @@ export function ReaderPreferencesContent({
                     </div>
                   ) : null}
                   <div className="flex flex-wrap gap-2 pt-0.5">
-                    <button
-                      type="button"
+                    <Button
                       onClick={() => onBatchRagIndex?.({ mode: 'missing' })}
                       disabled={!ragIndexAvailable || ragIndexRunning}
-                      className="pq-button-primary px-3.5 py-2 text-xs"
+                      variant="primary"
                     >
                       {ragIndexRunning
                         ? l('索引中...', 'Indexing...')
                         : l('为未建立索引的文献建索引', 'Index Papers Without an Index')}
-                    </button>
+                    </Button>
                     {ragIndexOverview && ragIndexOverview.stale > 0 && !ragIndexRunning ? (
                       <button
                         type="button"
@@ -3122,15 +3070,13 @@ export function ReaderPreferencesContent({
                       </button>
                     ) : null}
                     {onCheckParseUpdatedRagIndexes && !ragIndexRunning ? (
-                      <button
-                        type="button"
+                      <Button
                         onClick={onCheckParseUpdatedRagIndexes}
                         disabled={
                           !ragIndexAvailable
                           || ragCheckingParseUpdated
                           || (ragIndexOverview ? (ragIndexOverview.ready + ragIndexOverview.stale) === 0 : false)
                         }
-                        className="pq-button px-3.5 py-2 text-xs"
                         title={l(
                           '仅在本地比对已就绪文献的 PDF.js 修复、清洗结果与手工编辑，确认后再仅对受影响文献调用 Embedding 刷新。',
                           'Compare ready papers locally against PDF.js repairs, cleaned text, and manual edits before confirming any embedding refresh.',
@@ -3139,7 +3085,7 @@ export function ReaderPreferencesContent({
                         {ragCheckingParseUpdated
                           ? l('检查中...', 'Checking...')
                           : l('检查受解析更新影响的索引', 'Check Parse-Updated Indexes')}
-                      </button>
+                      </Button>
                     ) : null}
                     {ragIndexOverview && ragIndexOverview.failed > 0 && !ragIndexRunning ? (
                       <button
@@ -3152,13 +3098,11 @@ export function ReaderPreferencesContent({
                       </button>
                     ) : null}
                     {ragIndexRunning ? (
-                      <button
-                        type="button"
+                      <Button
                         onClick={onToggleRagIndexPause}
-                        className="pq-button px-3.5 py-2 text-xs"
                       >
                         {ragIndexPaused ? l('继续', 'Resume') : l('暂停', 'Pause')}
-                      </button>
+                      </Button>
                     ) : null}
                     {ragIndexRunning ? (
                       <button
@@ -3178,16 +3122,17 @@ export function ReaderPreferencesContent({
                           `Index database ${formatFileSize(ragStorageStats.fileBytes)} · Reclaimable ${formatFileSize(ragStorageStats.reclaimableBytes)}`,
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={onCompactRagStorage}
-                        disabled={!onCompactRagStorage || ragIndexRunning || ragCompacting}
-                        className="pq-button px-3 py-1.5 text-xs"
-                      >
-                        {ragCompacting
-                          ? l('整理中...', 'Compacting...')
-                          : l('整理索引存储', 'Compact Index Storage')}
-                      </button>
+                      {storageLink ?? (
+                        <Button
+                          size="sm"
+                          onClick={onCompactRagStorage}
+                          disabled={!onCompactRagStorage || ragIndexRunning || ragCompacting}
+                        >
+                          {ragCompacting
+                            ? l('整理中...', 'Compacting...')
+                            : l('整理索引存储', 'Compact Index Storage')}
+                        </Button>
+                      )}
                     </div>
                   ) : null}
                   {ragIndexProgress ? (
@@ -3261,13 +3206,13 @@ export function ReaderPreferencesContent({
           <SettingsField
             label={l('自定义科研模式', 'Custom Research Modes')}
             description={l(
-              '使用声明式提示词扩展侧边栏科研模式。每个模式最多 450 tokens，始终受 L1 证据规则保护。',
-              'Add declarative research modes for the sidebar. Each prompt is limited to 450 tokens and remains subject to the protected L1 evidence rules.',
+              '使用声明式提示词扩展侧边栏科研模式。每个模式最多 450 tokens，须遵循引文与证据规则。',
+              'Add declarative research modes for the sidebar. Each prompt is limited to 450 tokens and remains subject to the citation and evidence requirements.',
             )}
           >
-            <div className="space-y-2.5">
+            <div className="divide-y divide-[var(--pq-border-soft)]">
               {customSkillsDraftEntries.map(({ clientKey, skill }, index) => (
-                <div key={clientKey} className="space-y-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3">
+                <div key={clientKey} className="space-y-2 py-3 first:pt-0">
                   <div className="grid gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
                     <SettingsInput
                       aria-label={l(`自定义科研模式 ${index + 1} ID`, `Custom research mode ${index + 1} ID`)}
@@ -3288,9 +3233,10 @@ export function ReaderPreferencesContent({
                       placeholder={l('名称', 'Label')}
                       onChange={(event) => updateCustomSkillEntry(clientKey, { label: event.target.value })}
                     />
-                    <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => {
+                    <Button onClick={async () => {
+                      if (!await confirmAction({ title: l('删除科研模式', 'Delete research mode'), description: skill.label || skill.command, confirmLabel: l('删除', 'Delete'), danger: true })) return;
                       updateCustomSkills(customSkillsDraftEntries.filter((entry) => entry.clientKey !== clientKey));
-                    }}>{l('删除', 'Delete')}</button>
+                    }}>{l('删除', 'Delete')}</Button>
                   </div>
                   <SettingsInput
                     aria-label={l(`自定义科研模式 ${index + 1} 简介`, `Custom research mode ${index + 1} summary`)}
@@ -3305,7 +3251,7 @@ export function ReaderPreferencesContent({
                     placeholder={l('声明式方法论提示词（最多 450 tokens）', 'Declarative method prompt (max 450 tokens)')}
                     onChange={(event) => updateCustomSkillEntry(clientKey, { promptDelta: event.target.value })}
                   />
-                  <details className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2">
+                  <details className="border-t border-[var(--pq-border-soft)] py-2">
                     <summary className="cursor-pointer text-xs font-medium text-[var(--pq-text-muted)]">
                       {l('交互与引导设置（可选）', 'Interaction & prompt guidance (optional)')}
                     </summary>
@@ -3349,7 +3295,7 @@ export function ReaderPreferencesContent({
                 placeholder={l('粘贴 JSON 或 YAML 后导入', 'Paste JSON or YAML to import')}
               />
               <div className="flex flex-wrap gap-2">
-                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => importCustomSkills(customSkillsImportText)} disabled={!customSkillsImportText.trim()}>{l('导入文本', 'Import text')}</button>
+                <Button onClick={() => importCustomSkills(customSkillsImportText)} disabled={!customSkillsImportText.trim()}>{l('导入文本', 'Import text')}</Button>
                 <label className="pq-button cursor-pointer px-3 py-1.5 text-xs">
                   {l('导入文件', 'Import file')}
                   <input type="file" accept=".json,.yaml,.yml,application/json,text/yaml" className="hidden" onChange={(event) => {
@@ -3359,16 +3305,17 @@ export function ReaderPreferencesContent({
                     event.currentTarget.value = '';
                   }} />
                 </label>
-                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={addCustomSkill}>{l('新增', 'Add')}</button>
-                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => exportCustomSkills('json')} disabled={!customSkillsValidation.ok}>{l('导出 JSON', 'Export JSON')}</button>
-                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => exportCustomSkills('yaml')} disabled={!customSkillsValidation.ok}>{l('导出 YAML', 'Export YAML')}</button>
-                <button type="button" className="pq-button px-3 py-1.5 text-xs" onClick={() => {
+                <Button onClick={addCustomSkill}>{l('新增', 'Add')}</Button>
+                <Button onClick={() => exportCustomSkills('json')} disabled={!customSkillsValidation.ok}>{l('导出 JSON', 'Export JSON')}</Button>
+                <Button onClick={() => exportCustomSkills('yaml')} disabled={!customSkillsValidation.ok}>{l('导出 YAML', 'Export YAML')}</Button>
+                <Button onClick={async () => {
+                  if (!await confirmAction({ title: l('重置科研模式', 'Reset research modes'), description: l('将移除所有自定义科研模式。', 'All custom research modes will be removed.'), confirmLabel: l('重置', 'Reset'), danger: true })) return;
                   customSkillsDirtyRef.current = false;
                   lastCommittedCustomSkillsJsonRef.current = JSON.stringify([]);
                   setCustomSkillsImportError('');
                   setCustomSkillsDraftEntries([]);
                   onSettingChange('qaCustomResearchSkills', []);
-                }}>{l('重置默认', 'Reset')}</button>
+                }}>{l('重置默认', 'Reset')}</Button>
               </div>
             </div>
           </SettingsField>
@@ -3384,7 +3331,7 @@ export function ReaderPreferencesContent({
               {(settings.qaQuickTemplates ?? []).map((tpl, idx) => (
                 <div
                   key={tpl.id}
-                  className="space-y-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3"
+                  className="space-y-2 py-3 first:pt-0"
                 >
                   <div className="grid gap-2 sm:grid-cols-[140px_1fr_auto]">
                     <SettingsInput
@@ -3456,18 +3403,16 @@ export function ReaderPreferencesContent({
                 >
                   {l('新增快捷模板', 'Add Quick Template')}
                 </button>
-                <button
-                  type="button"
+                <Button
                   onClick={() =>
                     onSettingChange(
                       'qaQuickTemplates',
                       DEFAULT_QA_QUICK_TEMPLATES.map((item) => ({ ...item })),
                     )
                   }
-                  className="pq-button px-3 py-1.5 text-xs"
                 >
                   {l('恢复默认模板', 'Restore Defaults')}
-                </button>
+                </Button>
               </div>
             </div>
           </SettingsField>

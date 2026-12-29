@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useState, type RefObject } from 'react';
 import { Camera, ImagePlus, Loader2, Paperclip, Plus, Sparkles, X, type LucideIcon } from 'lucide-react';
 import type {
@@ -9,8 +10,8 @@ import type {
 } from '../../../types/reader';
 import { cn } from '../../../utils/cn';
 import { formatFileSize } from '../../../utils/files';
-import { isCloudQaEndpoint } from '../readerQaResearchUi';
-import type { AT_DIRECTIVE_HINTS, ReaderChatLocaleText } from './chatHelpers';
+import { defaultResearchPrompt, isCloudQaEndpoint } from '../readerQaResearchUi';
+import type { ReaderChatLocaleText } from './chatHelpers';
 
 const dismissedPrivacyModes = new Set<string>();
 
@@ -24,18 +25,14 @@ export function formatQuickTemplateInsertion(command: string): string {
   return trimmed ? `${trimmed} ` : '';
 }
 
-export function formatResearchSkillBadge(
-  skill: QaResearchSkill,
-  l: ReaderChatLocaleText,
-  options?: { compact?: boolean; showMultiPaper?: boolean },
-): string {
-  if ((skill.inputPolicy ?? 'optional') === 'required') {
-    return options?.compact ? l('需填素材', 'Input') : l('需填素材', 'Input needed');
-  }
-  if (options?.showMultiPaper && !skill.allowedScopes.includes('current')) {
-    return l('多文献', 'Multi-paper');
-  }
-  return options?.compact ? l('可直接发', 'Run') : l('可直接发', 'One-click');
+function ResearchSkillBadges({ skill, l }: { skill: QaResearchSkill; l: ReaderChatLocaleText }) {
+  const badges = [skill.inputPolicy === 'required' ? l('需提供素材', 'Input required') : l('可直接运行', 'One-click')];
+  if (!skill.allowedScopes.includes('current')) badges.push(l('多文献', 'Multi-paper'));
+  return (
+    <span className="ml-auto flex shrink-0 flex-wrap gap-1">
+      {badges.map((label) => <span key={label} className="rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-muted)]">{label}</span>)}
+    </span>
+  );
 }
 
 export function resolveQaComposerPlaceholder(params: {
@@ -92,7 +89,7 @@ export function QaResearchModeBar({
   onRagChange,
   onRetrievalModeChange,
   onScopeChange,
-  onSelectStarterPrompt,
+  onSelectStarterPrompt, onRun, runDisabled,
 }: {
   skill: QaResearchSkill;
   l: ReaderChatLocaleText;
@@ -106,6 +103,8 @@ export function QaResearchModeBar({
   onRagChange: (enabled: boolean) => void;
   onRetrievalModeChange?: (mode: QaRetrievalMode) => void;
   onScopeChange: (mode: ReaderQaScopeMode, ids: string[]) => void;
+  onRun?: () => void;
+  runDisabled?: boolean;
   onSelectStarterPrompt?: (prompt: string) => void;
 }) {
   const [, setPrivacyRevision] = useState(0);
@@ -131,20 +130,30 @@ export function QaResearchModeBar({
       {summaryText ? (
         <span className="min-w-0 break-words text-[11px] text-[var(--pq-text-muted)]">{summaryText}</span>
       ) : null}
-      {!scopeCompatible ? (
-        <button type="button" className="max-w-full break-words text-left text-[var(--pq-warning)] hover:underline" onClick={() => {
-          onRagChange(true);
-          onScopeChange(skill.allowedScopes[0], paperIds);
-        }}>
-          {l('当前范围不适用，切换至', 'Scope unavailable; switch to')}{' '}
-          {skill.allowedScopes[0] === 'current' ? l('当前文献', 'Current paper') : l('选定文献', 'Selected papers')}
-        </button>
-      ) : null}
-      {selectedScopeEmpty ? (
-        <span className="break-words text-[11px] text-[var(--pq-warning)]">
-          {l('请先在下方选择至少 1 篇文献', 'Select at least 1 paper below first')}
-        </span>
-      ) : null}
+      {(!scopeCompatible || selectedScopeEmpty) && (
+        <div className="flex w-full flex-wrap items-center gap-2 text-[var(--pq-warning)]">
+          <span>{selectedScopeEmpty ? l('请先选择至少 1 篇文献', 'Choose at least one paper') : l('当前范围不适用', 'Choose a supported scope')}</span>
+          {skill.allowedScopes.map((mode) => (
+            <Button key={mode} onClick={() => {
+              onRagChange(true);
+              onScopeChange(mode, paperIds);
+            }}>
+              {mode === 'library' ? l('切至全库', 'Use whole library') : mode === 'selected' ? l('选择文献', 'Choose papers') : l('切至当前文献', 'Use current paper')}
+            </Button>
+          ))}
+        </div>
+      )}
+      {showStarterPrompts && skill.inputPolicy !== 'required' && (
+        <div className="flex w-full flex-wrap items-start gap-2">
+          <Button variant="primary" disabled={runDisabled || !onRun} onClick={onRun}>
+            {l('直接运行', 'Run now')}
+          </Button>
+          <details className="min-w-0 flex-1">
+            <summary className="cursor-pointer py-1.5">{l('查看默认指令', 'Preview default prompt')}</summary>
+            <p className="whitespace-pre-wrap break-words">{defaultResearchPrompt(skill, l)}</p>
+          </details>
+        </div>
+      )}
       {recommendAdaptive && onRetrievalModeChange ? (
         <button
           type="button"
@@ -208,9 +217,9 @@ export function QaSlashCommandMenu({
   onSelectIndex: (index: number) => void;
 }) {
   return (
-    <div ref={menuRef} role="listbox" id="qa-slash-menu" aria-label={l('问答命令', 'QA commands')} className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-56 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
+    <div ref={menuRef} role="listbox" id="qa-slash-menu" aria-label={l('问答命令', 'QA commands')} className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-w-[calc(100vw-4rem)] max-h-56 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
       {matchingSkills.length ? (
-        <div className="px-2 py-1 text-[11px] font-semibold text-[var(--pq-text-faint)]">{l('科研模式', 'Research modes')}（{matchingSkills.length}）</div>
+        <div className="px-2 py-1 text-[11px] font-semibold text-[var(--pq-text-faint)]">{l(`科研模式（${matchingSkills.length}）`, `Research modes (${matchingSkills.length})`)}</div>
       ) : null}
       {matchingSkills.map((skill, index) => {
         const summaryText = l(skill.summary ?? '', skill.summaryEn ?? skill.summary ?? '').trim();
@@ -228,9 +237,7 @@ export function QaSlashCommandMenu({
             <div className="flex w-full items-center gap-2">
               <span className="shrink-0 font-mono text-[var(--pq-accent)]">{skill.command}</span>
               <span className="min-w-0 truncate font-medium text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-              <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
-                {formatResearchSkillBadge(skill, l)}
-              </span>
+              <ResearchSkillBadges skill={skill} l={l} />
             </div>
             {summaryText ? (
               <span className="w-full break-words text-[11px] leading-4 text-[var(--pq-text-faint)]">{summaryText}</span>
@@ -284,7 +291,7 @@ export function QaWideResearchModeButton({
   onSelectSkill: (skillId: string | null) => void;
 }) {
   return (
-    <div ref={menuRef} className="relative shrink-0">
+    <div ref={menuRef} className="shrink-0">
       <button
         type="button"
         onClick={onToggleOpen}
@@ -292,7 +299,7 @@ export function QaWideResearchModeButton({
         aria-label={l('科研模式', 'Research modes')}
         aria-expanded={open}
         className={cn(
-          'pq-icon-button h-10 w-10 shrink-0 transition-all',
+          'pq-icon-button h-8 w-8 shrink-0 transition-all',
           activeSkill &&
             'border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] text-[var(--pq-accent)] shadow-[0_0_0_3px_var(--pq-accent-ring)]',
         )}
@@ -303,9 +310,9 @@ export function QaWideResearchModeButton({
         <div
           role="menu"
           aria-label={l('科研模式', 'Research modes')}
-          className="pq-card absolute bottom-full left-0 z-50 mb-2 max-h-[55vh] w-72 max-w-[calc(100vw-4rem)] overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]"
+          className="pq-card absolute bottom-12 left-2 z-50 mb-2 max-h-[55vh] w-72 max-w-[calc(100%-1rem)] overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]"
           onKeyDown={(event) => {
-            if (event.key === 'Escape') { onClose(); return; }
+            if (event.key === 'Escape') { event.stopPropagation(); onClose(); menuRef.current?.querySelector('button')?.focus(); return; }
             if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
             event.preventDefault();
             const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled)'));
@@ -338,9 +345,7 @@ export function QaWideResearchModeButton({
                 <div className="flex w-full items-center gap-1.5">
                   <span className="shrink-0 font-mono text-[var(--pq-accent)]">{skill.command}</span>
                   <span className="min-w-0 truncate font-medium text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-                  <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
-                    {formatResearchSkillBadge(skill, l)}
-                  </span>
+                  <ResearchSkillBadges skill={skill} l={l} />
                 </div>
                 {summaryText ? (
                   <span className="w-full break-words text-[11px] leading-4 text-[var(--pq-text-faint)]">{summaryText}</span>
@@ -371,7 +376,7 @@ export function QaEmptyResearchModeGrid({
         <span>{l('科研模式', 'Research modes')}</span>
         <span>{l('点选即启用', 'Click to activate')}</span>
       </div>
-      <div data-testid="qa-empty-research-modes" className="pq-qa-empty-grid">
+      <div data-testid="qa-empty-research-modes" className="grid grid-cols-1 gap-2">
         {skills.map((skill) => {
           const active = activeResearchSkillId === skill.id;
           const summaryText = l(skill.summary ?? '', skill.summaryEn ?? skill.summary ?? '').trim();
@@ -388,12 +393,10 @@ export function QaEmptyResearchModeGrid({
                   : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-accent-soft)]/60',
               )}
             >
-              <div className="flex min-w-0 w-full items-center gap-1.5">
+              <div className="flex min-w-0 w-full flex-wrap items-center gap-1.5">
                 <span className="shrink-0 font-mono text-xs font-semibold text-[var(--pq-accent)]">{skill.command}</span>
                 <span className="min-w-0 break-words text-xs font-semibold text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-                <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
-                  {formatResearchSkillBadge(skill, l, { showMultiPaper: true })}
-                </span>
+                <ResearchSkillBadges skill={skill} l={l} />
               </div>
               {summaryText ? (
                 <span className="mt-1 line-clamp-2 text-[11px] leading-4 text-[var(--pq-text-muted)]">{summaryText}</span>
@@ -467,25 +470,28 @@ export function QaComposerAttachmentsStrip({
 
 export function QaAtDirectiveMenu({
   l,
-  items,
+  items, id, selectedIndex,
   onSelectToken,
 }: {
   l: ReaderChatLocaleText;
-  items: ReadonlyArray<(typeof AT_DIRECTIVE_HINTS)[number]>;
+  id: string;
+  selectedIndex: number;
+  items: ReadonlyArray<{ token: string; zh: string; en: string }>;
   onSelectToken: (token: string) => void;
 }) {
   return (
-    <div className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-h-48 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
+    <div id={id} role="listbox" aria-label={l('上下文指令', 'Context directives')} className="pq-card absolute bottom-full left-0 right-0 z-40 mb-2 max-w-[calc(100vw-4rem)] max-h-48 overflow-y-auto p-1.5 shadow-[var(--pq-shadow-float)]">
       <div className="px-2 py-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[var(--pq-text-faint)]">
         {l('定向注入上下文', 'Pin Direct Context')}
       </div>
-      {items.map((item) => (
+      {items.map((item, index) => (
         <button
           key={item.token}
+          id={`${id}-${index}`} role="option" aria-selected={index === selectedIndex}
           type="button"
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => onSelectToken(item.token)}
-          className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition hover:bg-[var(--pq-hover)]"
+          className="flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition aria-selected:bg-[var(--pq-accent-soft)] hover:bg-[var(--pq-hover)]"
         >
           <span className="shrink-0 font-mono font-semibold text-[var(--pq-accent)]">{item.token}</span>
           <span className="min-w-0 flex-1 truncate text-[var(--pq-text-muted)]">{l(item.zh, item.en)}</span>
@@ -557,27 +563,30 @@ export function QaCompactActionsOverflowMenu({
   screenshotLoading: boolean;
   onToggleOpen: () => void;
   onClose: () => void;
-  onSelectSkill: (skillId: string) => void;
+  onSelectSkill: (skillId: string | null) => void;
 }) {
   return (
-    <div ref={menuRef} className="relative shrink-0">
+    <div ref={menuRef} className="shrink-0">
       <button
         type="button"
         onClick={onToggleOpen}
         title={l('更多操作', 'More actions')}
-        className="pq-icon-button h-10 w-10"
+        className="pq-icon-button relative h-8 w-8"
         aria-label={l('更多操作', 'More actions')}
         aria-expanded={open}
       >
+        {(activeResearchSkillId || actions.some((action) => action.active) || screenshotLoading) && <span aria-hidden="true" className="absolute right-0.5 top-0.5 h-2 w-2 rounded-full bg-[var(--pq-accent)]" />}
         <Plus className="h-4 w-4" strokeWidth={1.8} />
       </button>
 
       {open ? (
         <div
-          className="pq-card absolute bottom-full left-0 z-50 mb-2 max-h-[50vh] w-64 max-w-[calc(100vw-4rem)] overflow-y-auto p-2"
+          className="pq-card absolute bottom-12 left-2 z-50 mb-2 max-h-[50vh] w-64 max-w-[calc(100%-1rem)] overflow-y-auto p-2"
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
+              event.stopPropagation();
               onClose();
+              menuRef.current?.querySelector('button')?.focus();
               return;
             }
             if (!['ArrowDown', 'ArrowUp'].includes(event.key)) return;
@@ -613,6 +622,7 @@ export function QaCompactActionsOverflowMenu({
                   action.onClick();
                 }}
                 disabled={Boolean(action.disabled)}
+                aria-pressed={action.active}
                 className={cn(
                   'flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition disabled:cursor-not-allowed disabled:opacity-50',
                   active
@@ -644,13 +654,14 @@ export function QaCompactResearchModeDetails({
   l: ReaderChatLocaleText;
   skills: QaResearchSkill[];
   activeResearchSkillId?: string | null;
-  onSelectSkill: (skillId: string) => void;
+  onSelectSkill: (skillId: string | null) => void;
 }) {
   return (
     <details>
       <summary className="cursor-pointer rounded-lg px-3 py-2 text-sm text-[var(--pq-text-muted)]">
         {l('科研模式', 'Research modes')}
       </summary>
+      {activeResearchSkillId && <button type="button" className="px-3 py-1 text-xs text-[var(--pq-accent)]" onClick={() => onSelectSkill(null)}>{l('退出模式', 'Exit mode')}</button>}
       {skills.map((skill) => {
         const summaryText = l(skill.summary ?? '', skill.summaryEn ?? skill.summary ?? '').trim();
         return (
@@ -658,15 +669,13 @@ export function QaCompactResearchModeDetails({
             key={skill.id}
             type="button"
             aria-pressed={activeResearchSkillId === skill.id}
-            className="flex w-full flex-col gap-0.5 rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--pq-hover)]"
+            className="flex w-full flex-col gap-0.5 rounded-lg px-3 py-2 text-left text-xs aria-pressed:bg-[var(--pq-accent-soft)] hover:bg-[var(--pq-hover)]"
             onClick={() => onSelectSkill(skill.id)}
           >
             <div className="flex w-full items-center gap-1.5">
               <span className="shrink-0 font-mono text-[var(--pq-accent)]">{skill.command}</span>
               <span className="min-w-0 truncate font-medium text-[var(--pq-text)]">{l(skill.label, skill.labelEn)}</span>
-              <span className="ml-auto shrink-0 rounded bg-[var(--pq-surface-2)] px-1 py-0.5 text-[11px] text-[var(--pq-text-faint)]">
-                {formatResearchSkillBadge(skill, l, { compact: true })}
-              </span>
+              <ResearchSkillBadges skill={skill} l={l} />
             </div>
             {summaryText ? (
               <span className="w-full break-words text-[11px] leading-4 text-[var(--pq-text-faint)]">{summaryText}</span>

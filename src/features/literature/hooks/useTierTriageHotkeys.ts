@@ -12,7 +12,7 @@ const tiers: Record<string, PaperTier | null> = { '1':'T1', '2':'T2', '3':'T3', 
 export function tierShortcut(event: KeyboardEvent) {
   if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
     event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || !Object.prototype.hasOwnProperty.call(tiers,event.key)) return;
-  if (hasOpenDialog() || document.querySelector('[role="menu"],[role="dialog"][aria-modal="true"]')) return;
+  if (hasOpenDialog() || document.querySelector('[data-library-filter-popover],[role="menu"],[role="dialog"][aria-modal="true"]')) return;
   for (const target of [event.target,document.activeElement]) {
     if (target instanceof HTMLElement && (target.isContentEditable ||
       target.closest('input,textarea,select,[contenteditable],[role="textbox"]'))) return;

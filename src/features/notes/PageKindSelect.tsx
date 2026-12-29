@@ -16,9 +16,10 @@ export function PageKindSelect({ value, change, filter = false }: {
   const l = useLocaleText();
   return (
     <select className="pq-input h-7 min-w-0 px-1 text-xs" value={value ?? ''}
+      title={filter ? l('按笔记用途筛选', 'Filter by note purpose') : l('按用途选择类型，或保留为普通笔记', 'Choose a purpose or keep this as a general note')}
       aria-label={filter ? l('按页面类型筛选', 'Filter by page type') : l('页面类型', 'Page type')}
       onChange={(event) => change((event.target.value || null) as NotePageKind | null)}>
-      <option value="">{filter ? l('全部类型', 'All types') : l('未分类', 'Untyped')}</option>
+      <option value="">{filter ? l('全部类型', 'All types') : l('普通笔记', 'General note')}</option>
       {PAGE_KIND_FILTERS.map(({ key, zh, en }) => <option key={key} value={key}>{l(zh, en)}</option>)}
     </select>
   );

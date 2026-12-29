@@ -50,7 +50,7 @@ import {
   writePreviewSummaryCache,
 } from './readerLibraryPreview';
 import { countTranslatedBlocks } from './readerTranslation';
-import { readTranslationCache } from './readerTranslationCache';
+import { readTranslationCache, subscribeTranslationCacheChanges } from './readerTranslationCache';
 import { buildCachedTranslationTask } from '../literature/paperTaskProgress';
 import { waitForPaneResizeEnd } from '../../ui/paneResizeSession';
 import type {
@@ -173,6 +173,24 @@ export function useReaderLibraryPreview({
   const [libraryTranslationSnapshots, setLibraryTranslationSnapshots] = useState<
     Record<string, ReaderDocumentTranslationSnapshot>
   >({});
+
+  useEffect(() => subscribeTranslationCacheChanges((item, language, cleared) => {
+    if (!cleared) return;
+    const id = item.workspaceId;
+    const live = liveItems.current.find(entry => entry.workspaceId === id);
+    if (live && (live.sourceRevision ?? 0) !== (item.sourceRevision ?? 0)) return;
+    setLibraryTranslationSnapshots(current => {
+      if (current[id]?.targetLanguage !== language) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+    if (language !== settings.translationTargetLanguage) return;
+    setLibraryPreviewStates(current => {
+      if (current[id]?.operation?.kind !== 'translation') return current;
+      return { ...current, [id]: { ...current[id], loading: false, operation: null, error: '', statusMessage: '' } };
+    });
+  }), [settings.translationTargetLanguage]);
 
   const notLoadedText = l('未加载', 'Not Loaded');
   const noPdfLoadedText = l('未加载 PDF', 'No PDF Loaded');
@@ -373,7 +391,9 @@ export function useReaderLibraryPreview({
       const restoredEntries = (
         await Promise.all(
           allKnownItems.map(async (item) => {
-            if (!canUseOriginal(item)) return null;
+            // Native library details load saved coverage for the selected paper.
+            // Reader tabs restore their own translations against the current blocks.
+            if (item.source === 'native-library' || !canUseOriginal(item)) return null;
             const cachedTranslation = await readTranslationCache({
               item,
               mineruCacheDir: settings.mineruCacheDir,

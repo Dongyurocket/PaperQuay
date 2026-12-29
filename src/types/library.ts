@@ -281,6 +281,7 @@ export interface LiteraturePaper {
   authors: LiteratureAuthor[];
   tags: LiteratureTag[];
   categoryIds: string[];
+  pageCount?: number | null;
   attachments: LiteratureAttachment[];
   /** 为 false 时不参与本地 RAG 索引。缺省视为加入。 */
   ragEnabled: boolean;
@@ -368,6 +369,7 @@ export interface BatchUpdatePapersResult {
 export interface BatchDeletePapersResult {
   deleted: number;
   ragFailures: Array<{ paperId: string; error: string }>;
+  fileFailures?: Array<{ path: string; error: string }>;
 }
 
 export interface PdfAssetInventoryEntry {
@@ -586,6 +588,7 @@ export interface MoveCategoryRequest {
 }
 
 export interface ImportPdfMetadata {
+  pageCount?: number;
   title?: string | null;
   year?: string | null;
   publication?: string | null;

@@ -1,3 +1,4 @@
+import { readParagraphTranslationStatus, type ParagraphTranslationLookup } from '../literature/paragraphTranslationStatus';
 import { canUseOriginal } from './readerAttachments';
 import {
   useCallback,
@@ -51,7 +52,7 @@ import {
   EMPTY_LIBRARY_PREVIEW_STATE,
   type BatchProgressState,
 } from './readerShared';
-import { emitNativePaperUpdated } from '../literature/libraryEvents';
+import { emitNativePaperUpdated, NATIVE_PAPER_UPDATED_EVENT, type NativePaperUpdatedEventDetail } from '../literature/libraryEvents';
 import { updateLibraryPaper } from '../../services/library';
 import { buildCitationKey, papersToBibtex, paperToBibtexEntry } from '../../utils/bibtex';
 import { isPaperPipelineBusy } from './paperTaskState';
@@ -76,6 +77,8 @@ import {
 } from './translationSource';
 import {
   createTranslationCacheIdentity,
+  hasTranslationCacheClearedMarker,
+  subscribeTranslationCacheChanges,
   readTranslationCache,
 } from './readerTranslationCache';
 import { indexLibraryPaperMineruSource } from './libraryRagIndexing';
@@ -97,6 +100,7 @@ export interface UseReaderLibraryActionsResult {
   handleCancelBatchSummary: () => void;
   handleNativeLibraryGenerateSummary: (paper: LiteraturePaper) => void;
   handleNativeLibraryMineruParse: (paper: LiteraturePaper) => void;
+  lookupParagraphTranslation: ParagraphTranslationLookup;
   handleNativeLibraryTranslate: (paper: LiteraturePaper) => void;
   handleNativeLibraryTranslatePaperTitle: (paper: LiteraturePaper) => Promise<string | null>;
   /** P1：批量翻译多选文献的标题并直接落库到 titleZh。 */
@@ -252,6 +256,14 @@ export function useReaderLibraryActions({
       settings.mineruCacheDir,
       settings.translationTargetLanguage,
     ],
+  );
+
+  const lookupParagraphTranslation = useCallback<ParagraphTranslationLookup>(
+    (paper) => readParagraphTranslationStatus(
+      paper, librarySettings?.storageDir, settings.translationTargetLanguage,
+      readExistingLibraryTranslations, loadLibraryPreviewBlocks,
+    ),
+    [librarySettings?.storageDir, settings.translationTargetLanguage, readExistingLibraryTranslations, loadLibraryPreviewBlocks],
   );
 
   // MinerU 解析成功后，把文献的 markdown 源后台纳入本地 RAG 知识库，
@@ -631,8 +643,23 @@ export function useReaderLibraryActions({
       }));
       setStatusMessage(l(`正在准备翻译：${item.title}`, `Preparing translation: ${item.title}`));
 
+      const controller = new AbortController();
+      const { signal } = controller;
+      const unsubscribe = subscribeTranslationCacheChanges((changed, language, cleared) => {
+        if (cleared && changed.workspaceId === item.workspaceId &&
+            (changed.sourceRevision ?? 0) === (item.sourceRevision ?? 0) &&
+            language === settings.translationTargetLanguage) controller.abort();
+      });
+      const onPaperUpdated = (event: Event) => {
+        const paper = (event as CustomEvent<NativePaperUpdatedEventDetail>).detail?.paper;
+        if (paper?.id === item.itemKey && (paper.sourceRevision ?? 0) !== (item.sourceRevision ?? 0)) {
+          controller.abort();
+        }
+      };
+      window.addEventListener(NATIVE_PAPER_UPDATED_EVENT, onPaperUpdated);
       try {
         const previewContext = await loadLibraryPreviewBlocks(item);
+        if (signal.aborted) return;
         const blocksToTranslate = buildBlockTranslationInputs(previewContext.blocks);
         const blocksToTranslateHashes = buildTranslationSourceHashes(blocksToTranslate);
         const knownBlockIds = new Set(blocksToTranslate.map((block) => block.blockId));
@@ -734,9 +761,9 @@ export function useReaderLibraryActions({
 
         const batchSize = Math.max(1, settings.translationBatchSize);
         const concurrency = Math.max(1, settings.translationConcurrency);
-        const cachedTranslationResult = await readExistingLibraryTranslations(item).catch(
-          () => null,
-        );
+        const cleared = hasTranslationCacheClearedMarker(item, settings.translationTargetLanguage);
+        const cachedTranslationResult = cleared ? null : await readExistingLibraryTranslations(item).catch(() => null);
+        if (signal.aborted) return;
         const currentSnapshot = libraryTranslationSnapshots[item.workspaceId] ?? null;
         const reconciledCached = cachedTranslationResult
           ? reconcileTranslations({
@@ -746,7 +773,7 @@ export function useReaderLibraryActions({
               knownBlockIds,
             })
           : { translations: {}, sourceHashes: {} };
-        const reconciledSnapshot = currentSnapshot
+        const reconciledSnapshot = !cleared && currentSnapshot?.targetLanguage === settings.translationTargetLanguage
           ? reconcileTranslations({
               translations: currentSnapshot.translations,
               storedHashes: currentSnapshot.sourceHashes,
@@ -783,8 +810,10 @@ export function useReaderLibraryActions({
           blocks: blocksToTranslate,
           concurrency,
           existingTranslations: resumedTranslations,
+          signal,
           model: translationModelPreset?.model ?? '',
           onProgress: async (progress) => {
+            if (signal.aborted) return;
             setLibraryTranslationSnapshots((current) => ({
               ...current,
               [item.workspaceId]: {
@@ -810,6 +839,7 @@ export function useReaderLibraryActions({
               }
             }
 
+            if (signal.aborted) return;
             const progressMessage = l(
               `正在翻译 ${progress.translatedCount}/${progress.totalBlocks} 个块`,
               `Translating ${progress.translatedCount}/${progress.totalBlocks} blocks`,
@@ -851,6 +881,7 @@ export function useReaderLibraryActions({
                 })
             : translateBlocksOpenAICompatible,
         });
+        if (signal.aborted) return;
         const translations = result.translations;
 
         setLibraryTranslationSnapshots((current) => ({
@@ -883,6 +914,7 @@ export function useReaderLibraryActions({
           console.warn('Failed to save library translation cache', cacheError);
         }
 
+        if (signal.aborted) return;
         const translatedCount = Object.keys(translations).length;
         const failedCount = result.failedBlocks.length;
         const translationFinishedMessage =
@@ -925,6 +957,7 @@ export function useReaderLibraryActions({
         }));
         setStatusMessage(translationFinishedMessage);
       } catch (nextError) {
+        if (signal.aborted) return;
         const message = sanitizeTranslationErrorMessage(nextError, l, 'document');
         setError(message);
         setStatusMessage(message);
@@ -938,6 +971,9 @@ export function useReaderLibraryActions({
             statusMessage: message,
           },
         }));
+      } finally {
+        unsubscribe();
+        window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, onPaperUpdated);
       }
     },
     [
@@ -1736,6 +1772,7 @@ export function useReaderLibraryActions({
     handleNativeLibraryGenerateSummary,
     handleNativeLibraryMineruParse,
     handleNativeLibraryTranslate,
+    lookupParagraphTranslation,
     handleNativeLibraryTranslatePaperTitle,
     handleBatchTranslatePaperTitles,
     batchTitleTranslationRunning,

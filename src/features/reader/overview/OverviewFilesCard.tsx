@@ -29,7 +29,11 @@ export function OverviewFilesCard({ document, paper, originalPdfPath, currentPdf
   const translatedEntries = entries.filter((entry) => !('type' in entry) && entry.id.startsWith('reveal-translated-pdf:'));
   const rows = [
     { id: 'reveal-pdf', label: l('原始 PDF', 'Original PDF'), name: filePaper.attachments.find((attachment) => attachment.kind === 'pdf')?.fileName || currentPdfName },
-    ...(translatedEntries.length ? translatedEntries.map((entry) => ({ id: entry.id, label: l('译版 PDF', 'Translated PDF'), name: filePaper.attachments.find((attachment) => `reveal-translated-pdf:${attachment.id}` === entry.id)?.fileName || l('译版 PDF', 'Translated PDF') })) : [{ id: 'translated-missing', label: l('译版 PDF', 'Translated PDF'), name: '' }]),
+    ...(translatedEntries.length ? translatedEntries.map((entry) => {
+      const attachment = filePaper.attachments.find(item => `reveal-translated-pdf:${item.id}` === entry.id);
+      const label = l('译版 PDF', 'Translated PDF');
+      return { id: entry.id, label: attachment?.language ? `${label} · ${attachment.language}` : label, name: attachment?.fileName || '' };
+    }) : [{ id: 'translated-missing', label: l('译版 PDF', 'Translated PDF'), name: '' }]),
     { id: 'reveal-mineru-output', label: l('MinerU 结果', 'MinerU output'), name: currentJsonName || mineruPath.split(/[\\/]/).pop() || '' },
   ];
   return <aside className="min-w-0 rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface)] p-4" aria-label={l('文件', 'Files')}>
@@ -40,8 +44,8 @@ export function OverviewFilesCard({ document, paper, originalPdfPath, currentPdf
         const action = entry && !('type' in entry) ? entry : null;
         const name = action?.filePath?.split(/[\\/]/).pop() || row.name;
         return <div key={row.id} className="grid grid-cols-[minmax(0,1fr)_32px] items-center gap-2 py-2">
-          <div className="min-w-0"><dt className="text-xs text-[var(--pq-text-muted)]">{row.label}</dt><dd title={name} className="mt-0.5 truncate text-xs text-[var(--pq-text)]">{name || l('未找到', 'Not found')}</dd></div>
-          <button type="button" disabled={!action || action.disabled} title={action?.label || l('尚无此文件', 'No file available')} aria-label={action?.label || l(`在文件夹中显示${row.label}（未找到）`, `Show ${row.label} in Folder (not found)`)} className="pq-icon-button !h-8 !w-8 !rounded-[var(--pq-radius-sm)] disabled:opacity-40" onClick={() => { void action?.onSelect(); }}><FolderOpen className="h-4 w-4" /></button>
+          <div className="min-w-0"><dt className="text-xs text-[var(--pq-text-muted)]">{row.label}</dt><dd title={name} className="mt-0.5 truncate text-xs text-[var(--pq-text)]">{name || l('尚未附加', 'Not attached')}</dd></div>
+          <button type="button" disabled={!action || action.disabled} title={action?.label || l('尚无此文件', 'No file available')} aria-label={action?.label || l(`在文件夹中显示${row.label}（尚未附加）`, `Show ${row.label} in Folder (not attached)`)} className="pq-icon-button !h-8 !w-8 !rounded-[var(--pq-radius-sm)] disabled:opacity-40" onClick={() => { void action?.onSelect(); }}><FolderOpen className="h-4 w-4" /></button>
         </div>;
       })}
       <div className="flex items-center justify-between gap-3 pt-3 text-xs"><dt className="text-[var(--pq-text-muted)]">{l('结构块', 'Structured blocks')}</dt><dd className="tabular-nums text-[var(--pq-text)]">{blockCount}</dd></div>

@@ -79,7 +79,7 @@ function entries(tree: any) {
 }
 
 function open(menu: Harness) {
-  const trigger = elements(menu.render(), (element) => element.type === 'button')[0];
+  const trigger = elements(menu.render(), (element) => element.props?.['aria-haspopup'] === 'menu')[0];
   trigger.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 10, bottom: 20 }) } });
   return entries(menu.render());
 }

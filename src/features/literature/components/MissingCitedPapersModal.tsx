@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useId, useRef, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Dialog } from '../../../ui/dialog';
@@ -10,9 +11,9 @@ export function MissingCitedPapersButton() {
   const l = useLocaleText();
   const [open, setOpen] = useState(false);
   return <>
-    <button type="button" className="pq-button mt-2 w-full text-xs" onClick={() => setOpen(true)}>
+    <Button size="sm" type="button" className="mt-2 w-full text-xs" onClick={() => setOpen(true)}>
       {l('高频缺失文献', 'Missing cited papers')}
-    </button>
+    </Button>
     {open && <MissingCitedPapersModal onClose={() => setOpen(false)} />}
   </>;
 }
@@ -68,7 +69,7 @@ export function MissingCitedPapersModal({ onClose }: { onClose: () => void }) {
     className="flex max-h-[85vh] flex-col gap-4 p-5 text-sm text-[var(--pq-text)]">
     <header className="flex items-center justify-between">
       <h2 className="font-semibold" id={heading}>{l('高频缺失文献', 'Missing cited papers')}</h2>
-      <button className="pq-button" onClick={onClose}>{progress ? l('停止并关闭','Stop and close') : l('关闭', 'Close')}</button>
+      <Button size="sm" onClick={onClose}>{progress ? l('停止并关闭','Stop and close') : l('关闭', 'Close')}</Button>
     </header>
     <div className="flex flex-wrap items-center gap-3">
       <label>{l('本地引用篇数 ≥ ', 'Citing papers ≥ ')}
@@ -76,9 +77,9 @@ export function MissingCitedPapersModal({ onClose }: { onClose: () => void }) {
           {[1,2,3,4,5,10,20].map(n => <option key={n}>{n}</option>)}
         </select>
       </label>
-      <button className="pq-button" disabled={!!progress} onClick={mine}>
+      <Button size="sm" disabled={!!progress} onClick={mine}>
         {progress || l('提取全库 MinerU 参考文献', 'Extract local MinerU references')}
-      </button>
+      </Button>
     </div>
     <div className="overflow-auto" aria-live="polite">
       {error || (items === null ? l('正在加载…', 'Loading…') : !items.length && l('无匹配文献', 'No matches'))}
@@ -87,17 +88,17 @@ export function MissingCitedPapersModal({ onClose }: { onClose: () => void }) {
         <p className="text-xs text-[var(--pq-text-muted)]">{[item.authors.join(', '), item.year, item.doi, item.arxivId].filter(Boolean).join(' · ')}</p>
         <details className="text-xs">
           <summary className="cursor-pointer text-[var(--pq-accent)]">{l(`${item.citationCount} 篇本地文献引用`, `Cited by ${item.citationCount} local papers`)}</summary>
-          <ul className="list-disc pl-5">{item.citingPaperIds.map((id,i) => <li key={id}>{item.citingPaperTitles[i] || id}</li>)}</ul>
+          <ul className="list-disc pl-5">{item.citingPaperIds.map((id,i) => <li key={id}>{item.citingPaperTitles[i] || l('无题名文献', 'Untitled paper')}</li>)}</ul>
         </details>
         <div className="flex gap-2">
-          <button className="pq-button" onClick={() => void openExternalUrl(item.doi
+          <Button size="sm" onClick={() => void openExternalUrl(item.doi
             ? 'https://doi.org/' + encodeURI(item.doi)
             : 'https://search.crossref.org/?q=' + encodeURIComponent(item.title))
-            .catch(() => toast.error(l('无法打开链接', 'Could not open link')))}>{l('查 DOI', 'Lookup DOI')}</button>
-          <button className="pq-button" onClick={() => void navigator.clipboard.writeText(item.doi || item.arxivId || item.title)
+            .catch(() => toast.error(l('无法打开链接', 'Could not open link')))}>{l('查 DOI', 'Lookup DOI')}</Button>
+          <Button size="sm" onClick={() => void navigator.clipboard.writeText(item.doi || item.arxivId || item.title)
             .then(() => toast.success(l('已复制', 'Copied'))).catch(() => toast.error(l('复制失败', 'Copy failed')))}>
             {item.doi ? l('复制 DOI', 'Copy DOI') : l('复制', 'Copy')}
-          </button>
+          </Button>
         </div>
       </article>)}
     </div>

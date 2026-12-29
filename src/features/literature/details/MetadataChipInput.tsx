@@ -1,3 +1,4 @@
+import { isImeComposing } from '../../../utils/ime';
 import { useId, useState, type KeyboardEvent } from 'react';
 import { X } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
@@ -38,6 +39,7 @@ export default function MetadataChipInput({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (isImeComposing(event)) return;
     if (event.key === 'Enter' || event.key === ',') {
       event.preventDefault();
       add(input);
@@ -49,10 +51,10 @@ export default function MetadataChipInput({
   return (
     <div>
       <label htmlFor={inputId} className="mb-1 block text-xs font-medium text-[var(--pq-text-muted)]">{label}</label>
-      <div className="flex min-h-10 flex-wrap items-center gap-1.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 py-1.5">
+      <div className="flex min-h-10 focus-within:ring-2 focus-within:ring-[var(--pq-accent)] flex-wrap items-center gap-1.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 py-1.5">
         {values.map((value, index) => (
-          <span key={`${value}:${index}`} className="pq-chip inline-flex items-center gap-1 px-2 py-1 text-xs">
-            {value}
+          <span key={`${value}:${index}`} className="pq-chip inline-flex max-w-full items-center gap-1 px-2 py-1 text-xs">
+            <span className="min-w-0 truncate" title={value}>{value}</span>
             <button
               type="button"
               className="pq-icon-button !h-4 !w-4 !rounded-full"

@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape from 'cytoscape';
 import { GraphCanvasController } from './GraphCanvasController.ts';
@@ -75,6 +76,7 @@ import {
   type GraphColorMode,
   type GraphFacetFilters,
 } from './graphPresentation.ts';
+import { ragStatusLabel } from './graphPresentation.ts';
 import { buildGraphStyles, degradeStylesForWebgl, resolveGraphTheme } from './graphStyles.ts';
 import {
   applyStoredPositions,
@@ -136,8 +138,8 @@ const GRAPH_PERSPECTIVES = [
   },
   {
     id: 'paper' as GraphPerspective,
-    zh: '单论文网络',
-    en: 'Paper',
+    zh: '论文总览',
+    en: 'Paper overview',
     descriptionZh: '突出论文之间的引用和语义关系；标签/分类只用于着色。',
     descriptionEn: 'Emphasize citation and semantic relations; tags/collections only color the graph.',
   },
@@ -153,7 +155,7 @@ const GRAPH_PERSPECTIVES = [
     zh: '参考文献',
     en: 'Citations',
     descriptionZh: '查看文献互引和未入库参考文献。',
-    descriptionEn: 'Inspect citation links between papers already in the library.',
+    descriptionEn: 'Explore citations between library papers and references outside the library.',
   },
   {
     id: 'semantic' as GraphPerspective,
@@ -265,18 +267,6 @@ function edgeTypeLabel(type: KnowledgeGraphEdgeType, isEnglish: boolean): string
   return item ? (isEnglish ? item.en : item.zh) : type;
 }
 
-function ragStatusLabel(status: KnowledgeGraphNode['ragStatus'], isEnglish: boolean): string {
-  switch (status) {
-    case 'ready': return isEnglish ? 'Indexed' : '已索引';
-    case 'stale': return isEnglish ? 'Outdated' : '待更新';
-    case 'pending': return isEnglish ? 'Pending' : '待索引';
-    case 'failed': return isEnglish ? 'Failed' : '失败';
-    case 'none': return isEnglish ? 'Not indexed' : '未建立';
-    case 'excluded': return isEnglish ? 'Excluded' : '已排除';
-    default: return isEnglish ? 'Unknown' : '未知';
-  }
-}
-
 function defaultColorByForPerspective(perspective: GraphPerspective): GraphColorMode {
   if (perspective === 'paper' || perspective === 'semantic' || perspective === 'custom' || perspective === 'institution') return 'category';
   if (perspective === 'reference') return 'year';
@@ -337,6 +327,16 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [searchIndex, setSearchIndex] = useState(0);
 
+  const [customView, setCustomView] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => typeof window === 'undefined' || window.innerWidth > 1100);
+  const [compactCanvas, setCompactCanvas] = useState(false);
+  useEffect(() => {
+    const media = window.matchMedia?.('(max-width: 1100px)');
+    if (!media) return;
+    const resize = () => setSidebarOpen(!media.matches);
+    media.addEventListener('change', resize);
+    return () => media.removeEventListener('change', resize);
+  }, []);
   const [perspective, setPerspective] = useState<GraphPerspective>('paper');
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('global');
   const [localNodeId, setLocalNodeId] = useState('');
@@ -614,7 +614,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
   const activePerspective = GRAPH_PERSPECTIVES.find((item) => item.id === perspective) ?? GRAPH_PERSPECTIVES[0];
   const viewMode: GraphViewMode = layoutMode === 'local'
     ? 'focus'
-    : perspective === 'paper'
+    : customView ? 'custom' : perspective === 'paper'
       ? 'overview'
       : perspective === 'mixed'
         ? 'mixed'
@@ -1063,6 +1063,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   const applyPerspective = useCallback((nextPerspective: GraphPerspective) => {
     const nextNodes = perspectiveNodeTypes(nextPerspective);
+    setCustomView(false);
     setPerspective(nextPerspective);
     setEnabledNodeTypes(nextNodes);
     setEnabledEdgeTypes(perspectiveEdgeTypes(nextPerspective));
@@ -1110,15 +1111,17 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     }
     // 切回自定义视图模式时必须退出局部聚焦模式，否则 viewMode 会锁死在 Focus。
     setLayoutMode('global');
-    setPerspective('custom');
+    setCustomView(true);
   }, [applyPerspective, l, localNodeId, selectedNode]);
 
   // 图例/侧栏中的临时节点与边显隐切换与 perspective 解耦，避免视角下拉框意外跳到「自定义关系」。
   const toggleNodeType = useCallback((type: KnowledgeGraphNodeType) => {
+    setCustomView(true);
     setEnabledNodeTypes((current) => ({ ...current, [type]: !current[type] }));
   }, []);
 
   const toggleEdgeType = useCallback((type: KnowledgeGraphEdgeType) => {
+    setCustomView(true);
     setEnabledEdgeTypes((current) => ({ ...current, [type]: !current[type] }));
   }, []);
 
@@ -1543,7 +1546,8 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
 
     if (containerRef.current) {
-      const resizeObserver = new ResizeObserver(() => {
+      const resizeObserver = new ResizeObserver(([entry]) => {
+          if (entry) setCompactCanvas(entry.contentRect.width < 760);
         if (resizeTimerRef.current !== null) window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = window.setTimeout(() => {
           resizeTimerRef.current = null;
@@ -1636,6 +1640,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
       setDebouncedSearch('');
       setFacets({ ...DEFAULT_GRAPH_FACETS });
       setActiveNoteHealthCategory(null);
+      setCustomView(false);
       setPerspective(isNote ? 'note' : 'paper');
       setEnabledNodeTypes(perspectiveNodeTypes(isNote ? 'note' : 'paper'));
       setEnabledEdgeTypes(perspectiveEdgeTypes(isNote ? 'note' : 'paper'));
@@ -1749,6 +1754,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         hint: !canCreateCustomRelation ? l('仅文献/笔记支持自定义关系', 'Papers & notes only') : undefined,
         onSelect: () => {
           setRelationSourceNode(node);
+          setSidebarOpen(true);
           setCollapsedPanels((current) => ({ ...current, customRelations: false }));
         },
       },
@@ -1767,7 +1773,9 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
 
   return (
     <div className="flex h-full min-h-0 overflow-hidden rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface)]">
-      <GraphSidebar
+      {sidebarOpen && <GraphSidebar
+        customView={customView}
+        onCollapse={() => setSidebarOpen(false)}
         l={l}
         isEnglish={isEnglish}
         workspaceActive={workspaceActive}
@@ -1786,7 +1794,10 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         colorBy={preferences.colorBy}
         onColorByChange={(mode: GraphColorMode) => updatePreferences({ colorBy: mode, colorByOverridden: true })}
         layoutMode={layoutMode}
-        onLayoutModeChange={setLayoutMode}
+        onLayoutModeChange={(mode) => {
+          if (mode === 'local') handleViewModeChange('focus');
+          else setLayoutMode('global');
+        }}
         localLayout={preferences.localLayout}
         onLocalLayoutChange={(mode) => updatePreferences({ localLayout: mode })}
         localDepth={localDepth}
@@ -1900,12 +1911,15 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         collapseIsolatedPapers={collapseIsolatedPapers}
         onToggleCollapseIsolatedPapers={() => setCollapseIsolatedPapers((current) => !current)}
         onOpenAuthorAliases={() => setAuthorAliasesOpen(true)}
-      />
+      />}
 
       <section className="pq-graph-canvas relative min-w-0 flex-1 bg-[radial-gradient(circle_at_1px_1px,var(--pq-border)_1px,transparent_0)] [background-size:22px_22px]">
         <div ref={containerRef} className="h-full w-full" />
 
+        {!sidebarOpen && <Button size="sm" className="absolute left-3 top-3 z-10"
+          aria-expanded={false} onClick={() => setSidebarOpen(true)}>{l('图谱设置', 'Graph controls')}</Button>}
         <GraphToolbar
+          compactLegend={compactCanvas && Boolean(selectedEdge || selectedNode)}
           l={l}
           isEnglish={isEnglish}
           onZoomIn={() => zoomGraphBy(1.25)}
@@ -1994,7 +2008,7 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
         ) : null}
 
         {loading ? (
-          <div className="absolute inset-0 z-10 flex items-center justify-center bg-[var(--pq-surface)]/70 backdrop-blur-sm">
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-[color-mix(in_srgb,var(--pq-surface)_72%,transparent)] backdrop-blur-sm">
             <div className="flex items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface)] px-3 py-2 text-xs text-[var(--pq-text-muted)] shadow-[var(--pq-shadow-float)]">
               <Loader2 className="h-4 w-4 animate-spin" />
               {l('正在构建图谱...', 'Building graph...')}
@@ -2091,7 +2105,6 @@ export default function KnowledgeGraphWorkspace({ workspaceActive = true }: { wo
             const expectedUpdatedAt = selectedEdge?.id === relationId
               ? selectedEdge.updatedAt
               : selectedCustomEdges.find((item) => item.id === relationId)?.updatedAt;
-            setSelectedEdge(null);
             void deleteRelation(relationId, expectedUpdatedAt);
           }}
           onEdgeEditChange={setEdgeEdit}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import {
   AlertTriangle,
@@ -32,6 +32,7 @@ import type { SettingsLocalizer } from './settingsTypes';
 
 export interface StorageGovernanceSectionProps {
   active: boolean;
+  indexMaintenanceBusy?: boolean;
   l: SettingsLocalizer;
 }
 
@@ -77,11 +78,11 @@ function formatQuantizationLabel(
 function actionLabel(key: StorageReclaimActionKey, l: SettingsLocalizer): string {
   switch (key) {
     case 'orphanRag':
-      return l('孤儿 RAG 索引', 'Orphan RAG indexes');
+      return l('已删文献的残留索引', 'Indexes of deleted papers');
     case 'supersededPdfText':
-      return l('被 MinerU 替代的 pdf-text 索引', 'Superseded pdf-text indexes');
+      return l('已被解析结果替代的 PDF 文本索引', 'Superseded PDF text indexes');
     case 'mineruDebugPdfs':
-      return l('MinerU 调试 / 原版副本 PDF', 'MinerU debug & origin PDFs');
+      return l('MinerU 解析检查用 PDF 与原文副本', 'MinerU debug & origin PDFs');
     case 'mineruRedundantJson':
       return l('冗余 MinerU JSON', 'Redundant MinerU JSON');
     case 'mineruUnreferencedImages':
@@ -89,9 +90,18 @@ function actionLabel(key: StorageReclaimActionKey, l: SettingsLocalizer): string
     case 'mineruDeletedPaperCaches':
       return l('已删论文 MinerU 缓存目录', 'Deleted-paper cache directories');
     case 'compactRag':
-      return l('RAG 向量与 SQLite 压缩整理', 'RAG vector & SQLite compaction');
+      return l('整理知识库索引空间', 'Knowledge base compaction');
     case 'quantizeInt8':
       return l('int8 向量标量量化迁移', 'int8 vector quantization migration');
+  }
+}
+
+function skipReason(reason: string | null | undefined, l: SettingsLocalizer) {
+  switch (reason) {
+    case 'rag_unavailable': return l('暂时无法读取知识库', 'Knowledge base unavailable');
+    case 'below_threshold': return l('可释放的空间尚未达到整理阈值', 'Too little unused space to compact');
+    case 'already_int8': return l('索引已使用 int8 精度', 'The index already uses int8');
+    default: return l('无需处理', 'No action needed');
   }
 }
 
@@ -153,9 +163,9 @@ function BreakdownItem({
   highlight?: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between gap-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2 text-xs">
+    <div className="flex items-baseline justify-between gap-3 border-b border-[var(--pq-border-soft)] py-2 text-xs">
       <div className="min-w-0">
-        <div className="truncate font-medium text-[var(--pq-text)]">{label}</div>
+        <div className="break-words font-medium text-[var(--pq-text)]">{label}</div>
         {meta ? <div className="text-[11px] text-[var(--pq-text-faint)]">{meta}</div> : null}
       </div>
       <div
@@ -172,8 +182,11 @@ function BreakdownItem({
 
 export function StorageGovernanceSection({
   active,
+  indexMaintenanceBusy = false,
   l,
 }: StorageGovernanceSectionProps) {
+  const indexBusyRef = useRef(indexMaintenanceBusy);
+  indexBusyRef.current = indexMaintenanceBusy;
   const [audit, setAudit] = useState<StorageAuditSummary | null>(null);
   const [localStorageSummary, setLocalStorageSummary] = useState<LegacyLocalStorageSummary>(() =>
     inspectLegacyLocalStorage(),
@@ -240,9 +253,9 @@ export function StorageGovernanceSection({
     () => [
       {
         key: 'orphanRag' as const,
-        label: l('清理孤儿 RAG 索引', 'Prune orphan RAG indexes'),
+        label: l('清理已删文献的残留索引', 'Remove indexes of deleted papers'),
         description: l(
-          '移除对应文献已从文库删除但仍残留在 rag_indexes / vec0 中的索引记录。',
+          '移除文献删除后留在知识库中的索引记录。',
           'Remove index rows whose parent papers no longer exist in the library.',
         ),
         meta: audit
@@ -254,10 +267,10 @@ export function StorageGovernanceSection({
       },
       {
         key: 'supersededPdfText' as const,
-        label: l('回收已被 MinerU 替代的 pdf-text 索引', 'Reclaim superseded pdf-text indexes'),
+        label: l('回收已已被解析结果替代的 PDF 文本索引', 'Remove superseded PDF text indexes'),
         description: l(
-          '当同篇活跃文献已具备就绪的 MinerU Markdown 索引时，回收冗余的双源 pdf-text 切片（暂停文献不受影响）。',
-          'Reclaim redundant dual-source pdf-text chunks for active papers that already have a ready MinerU Markdown index (paused papers are never touched).',
+          '同一篇文献的解析结果已可检索时，可移除重复的 PDF 文本索引。暂停检索的文献会保留。',
+          'Remove duplicate PDF text indexes once the parsed document is searchable. Paused papers are preserved.',
         ),
         meta: audit
           ? l(
@@ -270,8 +283,8 @@ export function StorageGovernanceSection({
         key: 'mineruDebugPdfs' as const,
         label: l('清理 MinerU 调试与原版副本 PDF', 'Remove MinerU debug & origin PDFs'),
         description: l(
-          '回收缓存目录内的 *_layout.pdf、*_spans.pdf 与冗余 *_origin.pdf，不影响文献库原始 PDF。',
-          'Remove *_layout.pdf, *_spans.pdf, and duplicate *_origin.pdf files inside cache folders without touching library PDFs.',
+          '移除解析时生成的检查用 PDF 和多余的原文副本，保留文库原始 PDF。',
+          'Remove diagnostic PDFs and duplicate originals from the parsing cache. Original library PDFs are preserved.',
         ),
         meta: audit
           ? l(
@@ -282,10 +295,10 @@ export function StorageGovernanceSection({
       },
       {
         key: 'mineruRedundantJson' as const,
-        label: l('清理冗余 MinerU JSON（model/layout/middle）', 'Remove redundant MinerU JSON'),
+        label: l('清理多余的解析中间文件', 'Remove redundant parsing files'),
         description: l(
-          '在 content_list_v2.json 完好存在时回收可重建或调试用 JSON；始终保留 full.md、译文、概览与手工编辑。',
-          'Remove debug/redundant JSON when content_list_v2.json is intact; full.md, translations, overviews, and manual parse edits are always kept.',
+          '解析清单完整时，移除可重建的中间文件。保留解析正文、译文、概览与手工编辑。',
+          'Remove rebuildable intermediate files when the parsed document is intact. Parsed text, translations, overviews, and manual edits are preserved.',
         ),
         meta: audit
           ? l(
@@ -298,8 +311,8 @@ export function StorageGovernanceSection({
         key: 'mineruUnreferencedImages' as const,
         label: l('清理未被引用的 MinerU 图片', 'Remove unreferenced MinerU images'),
         description: l(
-          '核对 full.md 与 content_list*.json 引用表，仅移除未被任何内容块引用的孤立图片文件。',
-          'Cross-check against full.md and content_list*.json and remove only image files referenced by no content block.',
+          '核对解析正文与内容清单，仅移除两者均未引用的图片。',
+          'Check the parsed text and content list, then remove only images that neither references.',
         ),
         meta: audit
           ? l(
@@ -324,15 +337,15 @@ export function StorageGovernanceSection({
       },
       {
         key: 'compactRag' as const,
-        label: l('整理并压缩 RAG 向量与 SQLite 存储', 'Compact RAG vector & SQLite storage'),
+        label: l('整理知识库索引空间', 'Compact knowledge base storage'),
         description: l(
-          '回收 vec0 稀疏空洞与 SQLite freelist / WAL 空间，释放已删除索引占用的磁盘体积。',
-          'Repack vec0 sparse holes and reclaim SQLite freelist / WAL pages to shrink database size on disk.',
+          '整理索引文件，释放删除记录后留下的空闲空间。',
+          'Compact fragmented indexes and free database space to shrink database size on disk.',
         ),
         meta: audit
           ? l(
-              `空洞率 ${formatPercent(audit.rag.sparseHoleRatio)} · 约 ${formatFileSize(audit.rag.sparseHoleBytes + audit.rag.freelistBytes)}`,
-              `Hole ratio ${formatPercent(audit.rag.sparseHoleRatio)} · ~${formatFileSize(audit.rag.sparseHoleBytes + audit.rag.freelistBytes)}`,
+              `预计可回收 ${formatFileSize(audit.rag.sparseHoleBytes + audit.rag.freelistBytes)}`,
+              `Est. reclaimable: ${formatFileSize(audit.rag.sparseHoleBytes + audit.rag.freelistBytes)}`,
             )
           : '',
       },
@@ -343,6 +356,8 @@ export function StorageGovernanceSection({
   if (!active) return null;
 
   const isBusy = busyAction !== null;
+  const includesIndexWrites = checklist.compactRag || checklist.orphanRag || checklist.supersededPdfText;
+  const selectedIndexBusy = indexMaintenanceBusy && includesIndexWrites;
 
   const handleToggleChecklist = (key: ChecklistActionKey) => {
     setChecklist((current) => ({ ...current, [key]: !current[key] }));
@@ -370,7 +385,7 @@ export function StorageGovernanceSection({
       const message =
         previewError instanceof Error
           ? previewError.message
-          : l('干跑预览失败', 'Dry-run preview failed');
+          : l('预估可回收空间失败', 'Dry-run preview failed');
       setError(message);
       toast({ tone: 'error', message });
     } finally {
@@ -379,7 +394,7 @@ export function StorageGovernanceSection({
   };
 
   const handleExecuteSafeReclaim = async () => {
-    if (!hasSelectedReclaimAction || isBusy) return;
+    if (!hasSelectedReclaimAction || isBusy || selectedIndexBusy) return;
     const previewBytes = reclaimReport?.dryRun
       ? reclaimReport.totalReclaimableBytes
       : audit?.reclaimableBytes ?? 0;
@@ -388,13 +403,13 @@ export function StorageGovernanceSection({
     const confirmed = await confirmAction({
       title: l('执行一键安全空间回收？', 'Run one-click safe storage reclaim?'),
       description: l(
-        `将按已勾选项清理冗余索引与缓存（预计释放约 ${formatFileSize(previewBytes)}）。受 ADR-0003 保护，已暂停知识库文献（rag_enabled=0，共 ${pausedCount} 篇）不会被清理或改动，原始论文 PDF、full.md、译文与手工编辑也会严格保留。`,
-        `Selected redundant indexes and cache artifacts will be reclaimed (estimated ${formatFileSize(previewBytes)}). Under ADR-0003 protection, all ${pausedCount} paused knowledge-base papers (rag_enabled=0) are never touched, and library PDFs, full.md, translations, and manual edits are preserved.`,
+        `将按已勾选项清理冗余索引与缓存（预计释放约 ${formatFileSize(previewBytes)}）。已暂停知识库文献（共 ${pausedCount} 篇）不会被清理或改动，原始论文 PDF、解析正文、译文与手工编辑也会严格保留。`,
+        `Selected redundant indexes and cache artifacts will be reclaimed (estimated ${formatFileSize(previewBytes)}). All ${pausedCount} paused knowledge-base papers are never touched, and library PDFs, parsed text, translations, and manual edits are preserved.`,
       ),
       confirmLabel: l('确认安全回收', 'Reclaim Safely'),
       danger: true,
     });
-    if (!confirmed) return;
+    if (!confirmed || (indexBusyRef.current && includesIndexWrites)) return;
 
     setBusyAction('reclaim');
     setError('');
@@ -429,7 +444,7 @@ export function StorageGovernanceSection({
   };
 
   const handleCompactVectorsNow = async () => {
-    if (isBusy || !audit?.rag.available) return;
+    if (indexMaintenanceBusy || isBusy || !audit?.rag.available) return;
     setBusyAction('compact');
     setError('');
     try {
@@ -448,8 +463,8 @@ export function StorageGovernanceSection({
         tone: outcome?.errors?.length ? 'info' : 'success',
         message: outcome?.skipped
           ? l(
-              `向量存储暂无需压缩：${outcome.reason || '空洞率未达阈值'}`,
-              `Vector compaction skipped: ${outcome.reason || 'sparse-hole ratio below threshold'}`,
+              `已跳过索引压缩：${skipReason(outcome.reason, l)}`,
+              `Index compaction skipped: ${skipReason(outcome.reason, l)}`,
             )
           : l(
               `向量存储压缩完成，释放 ${formatFileSize(result.totalFreedBytes)}`,
@@ -498,7 +513,7 @@ export function StorageGovernanceSection({
   };
 
   const handleMigrateQuantizeInt8 = async () => {
-    if (isBusy || !audit?.rag.available || !audit.rag.vectorInfo.int8Supported) return;
+    if (indexMaintenanceBusy || isBusy || !audit?.rag.available || !audit.rag.vectorInfo.int8Supported) return;
     const estimatedSavings =
       quantizeReport?.dryRun
         ? quantizeReport.totalReclaimableBytes
@@ -507,13 +522,13 @@ export function StorageGovernanceSection({
     const confirmed = await confirmAction({
       title: l('将现有向量表离线量化为 int8？', 'Migrate existing vectors to int8 offline?'),
       description: l(
-        `此操作在本地离线将 float32 向量量化为 int8（无需重新调用 Embedding 接口，预计节省约 ${formatFileSize(estimatedSavings)}）。已暂停文献（rag_enabled=0）会保持原有暂停状态。建议迁移前先完成一次常规备份。`,
-        `Quantizes local float32 vectors to int8 offline with zero embedding API calls (estimated savings ~${formatFileSize(estimatedSavings)}). Paused papers (rag_enabled=0) stay protected. Consider creating a backup first.`,
+        `此操作在本地离线将 float32 向量量化为 int8（无需重新调用 Embedding 接口，预计节省约 ${formatFileSize(estimatedSavings)}）。已暂停文献会保持原有暂停状态。建议迁移前先完成一次常规备份。`,
+        `Quantizes local float32 vectors to int8 offline with zero embedding API calls (estimated savings ~${formatFileSize(estimatedSavings)}). Paused papers stay protected. Consider creating a backup first.`,
       ),
       confirmLabel: l('执行 int8 迁移', 'Migrate to int8'),
       danger: true,
     });
-    if (!confirmed) return;
+    if (!confirmed || indexBusyRef.current) return;
 
     setBusyAction('quantize');
     setError('');
@@ -550,10 +565,10 @@ export function StorageGovernanceSection({
   const handleCleanupLegacyLocalStorage = async () => {
     if (isBusy || localStorageSummary.reclaimableBytes <= 0) return;
     const confirmed = await confirmAction({
-      title: l('清理旧版浏览器缓存数据？', 'Clean legacy browser localStorage data?'),
+      title: l('清理旧版浏览器缓存数据？', 'Clean legacy local cache?'),
       description: l(
-        `将清理已迁入 SQLite 的旧版 QA 历史副本与可重建图谱坐标缓存，预计释放 ${formatFileSize(localStorageSummary.reclaimableBytes)}，不会影响阅读滚动位置、阅读热力、批注或 SQLite 中的问答记录。`,
-        `Removes already-migrated legacy QA history copies and rebuildable graph coordinate caches (estimated ${formatFileSize(localStorageSummary.reclaimableBytes)}). Scroll positions, heatmaps, annotations, and SQLite QA sessions are preserved.`,
+        `将清理已迁入 SQLite 的旧版问答副本与可重建图谱坐标缓存，预计释放 ${formatFileSize(localStorageSummary.reclaimableBytes)}，不会影响阅读滚动位置、阅读热力、批注或 已保存的问答记录。`,
+        `Removes already-migrated legacy QA history copies and rebuildable graph coordinate caches (estimated ${formatFileSize(localStorageSummary.reclaimableBytes)}). Scroll positions, heatmaps, annotations, and saved conversations sessions are preserved.`,
       ),
       confirmLabel: l('清理旧版缓存', 'Clean Legacy Cache'),
     });
@@ -603,8 +618,8 @@ export function StorageGovernanceSection({
       <SettingsGroup
         title={l('存储总览与健康状态', 'Storage Overview & Health')}
         description={l(
-          '统一审计本地 RAG 向量库、MinerU 解析缓存、PDF 资产绑定对账与旧版渲染器缓存，并提供可预览的安全回收。',
-          'Audit local RAG SQLite indexes, MinerU parse cache, PDF asset reconciliation, and legacy browser cache with dry-run safe reclaim.',
+          '查看知识库、解析文件和本机缓存占用的空间，预估可以清理的内容。',
+          'Review space used by the knowledge base, parsed files, and local caches, and preview what can be removed.',
         )}
         action={
           <Button
@@ -631,15 +646,15 @@ export function StorageGovernanceSection({
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.9} />
             <div className="min-w-0 flex-1">
               <span className="font-semibold">
-                {l('ADR-0003 暂停文献保护已启用', 'ADR-0003 Paused Paper Protection Active')}
+                {l('暂停文献保护已启用', 'Paused Paper Protection Active')}
               </span>
               <span className="mx-1.5" aria-hidden="true">
                 ·
               </span>
               <span>
                 {l(
-                  `已暂停知识库文献（rag_enabled=0，共 ${pausedPaperCount} 篇 / ${formatFileSize(pausedRagBytes)}）永不被自动清理或修改。`,
-                  `Paused knowledge-base papers (rag_enabled=0, ${pausedPaperCount} papers / ${formatFileSize(pausedRagBytes)}) are never reclaimed or modified.`,
+                  `已暂停知识库文献（共 ${pausedPaperCount} 篇 / ${formatFileSize(pausedRagBytes)}）永不被自动清理或修改。`,
+                  `Paused knowledge-base papers ( ${pausedPaperCount} papers / ${formatFileSize(pausedRagBytes)}) are never reclaimed or modified.`,
                 )}
               </span>
             </div>
@@ -658,13 +673,13 @@ export function StorageGovernanceSection({
           {loading && !audit ? (
             <div className="flex items-center gap-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3.5 py-4 text-xs text-[var(--pq-text-muted)]">
               <Loader2 className="h-4 w-4 animate-spin text-[var(--pq-accent)]" strokeWidth={1.8} />
-              <span>{l('正在扫描 RAG 索引、MinerU 缓存与 PDF 资产…', 'Scanning RAG indexes, MinerU cache, and PDF assets...')}</span>
+              <span>{l('正在统计知识库、解析缓存与 PDF 附件…', 'Measuring the knowledge base, parsing cache, and PDF attachments…')}</span>
             </div>
           ) : (
             <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
               <StatTile
                 label={l('受管存储总计', 'Total Managed Storage')}
-                value={formatFileSize(totalCombinedBytes)}
+                value={audit ? formatFileSize(totalCombinedBytes) : '—'}
                 subtext={
                   audit
                     ? l(
@@ -676,16 +691,16 @@ export function StorageGovernanceSection({
               />
               <StatTile
                 label={l('预计可安全回收', 'Estimated Reclaimable')}
-                value={formatFileSize(totalReclaimableCombinedBytes)}
+                value={audit ? formatFileSize(totalReclaimableCombinedBytes) : '—'}
                 tone={totalReclaimableCombinedBytes > 0 ? 'accent' : 'success'}
                 subtext={
-                  totalReclaimableCombinedBytes > 0
-                    ? l('可通过下方干跑预览核验', 'Verify via Dry-Run Preview below')
+                  !audit ? undefined : totalReclaimableCombinedBytes > 0
+                    ? l('可在清理前预览明细', 'Preview the details before cleanup')
                     : l('当前存储整洁', 'Storage is clean')
                 }
               />
               <StatTile
-                label={l('RAG 向量库', 'RAG SQLite')}
+                label={l('知识库索引', 'Knowledge base index')}
                 value={audit ? formatFileSize(audit.rag.totalBytes) : '—'}
                 subtext={
                   audit
@@ -716,86 +731,90 @@ export function StorageGovernanceSection({
       <SettingsGroup
         title={l('空间占用明细', 'Storage Breakdown')}
         description={l(
-          '按存储子系统拆分可回收项与受保护数据，定位膨胀来源。',
-          'Inspect reclaimable overhead and protected data across every storage subsystem.',
+          '查看各类文件的占用量与可清理项。',
+          'See how much space each category uses and what can be removed.',
         )}
       >
-        <SettingsRow
-          label={
-            <span className="inline-flex items-center gap-1.5">
-              <Database className="h-3.5 w-3.5 text-[var(--pq-accent)]" strokeWidth={1.8} />
-              {l('RAG SQLite 索引明细', 'RAG SQLite Breakdown')}
-            </span>
-          }
-          description={
-            audit?.rag.databasePath
-              ? l(
-                  `数据库路径：${audit.rag.databasePath}`,
-                  `Database path: ${audit.rag.databasePath}`,
-                )
-              : undefined
-          }
-        >
-          {audit && !audit.rag.available ? (
+        {audit && !audit.rag.available && (
             <div
               role="alert"
               className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-warning)_28%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs text-[var(--pq-warning)]"
             >
-              {audit.rag.error || l('本地 RAG 数据库当前不可用。', 'Local RAG database is currently unavailable.')}
+              {audit.rag.error || l('暂时无法读取知识库索引。', 'The knowledge base index is currently unavailable.')}
             </div>
-          ) : audit ? (
-            <div className="grid gap-2 sm:grid-cols-2">
-              <BreakdownItem
-                label={l('活跃知识库索引', 'Active KB Indexes')}
-                value={formatFileSize(audit.rag.activeBytes)}
-                meta={l('参与检索的正常向量与文本', 'Indexed papers active in retrieval')}
-              />
-              <BreakdownItem
-                label={l('暂停文献索引（受保护）', 'Paused Indexes (Protected)')}
-                value={formatFileSize(audit.rag.pausedBytes)}
-                meta={l(
-                  `${audit.rag.pausedPaperCount} 篇 rag_enabled=0（ADR-0003）`,
-                  `${audit.rag.pausedPaperCount} papers with rag_enabled=0 (ADR-0003)`,
-                )}
-              />
-              <BreakdownItem
-                label={l('双源冗余 pdf-text', 'Dual-Source Redundant pdf-text')}
-                value={formatFileSize(audit.rag.dualSourceBytes)}
-                meta={l(
-                  `${audit.rag.dualSourceCount} 篇已有 MinerU 索引`,
-                  `${audit.rag.dualSourceCount} papers already indexed from MinerU`,
-                )}
-                highlight={audit.rag.dualSourceBytes > 0}
-              />
-              <BreakdownItem
-                label={l('孤儿索引记录', 'Orphan Index Records')}
-                value={formatFileSize(audit.rag.orphanBytes)}
-                meta={l(
-                  `${audit.rag.orphanCount} 条不属于现存文献`,
-                  `${audit.rag.orphanCount} records not linked to any existing paper`,
-                )}
-                highlight={audit.rag.orphanCount > 0}
-              />
-              <BreakdownItem
-                label={l('向量表稀疏空洞', 'Vector Sparse Holes')}
-                value={formatFileSize(audit.rag.sparseHoleBytes)}
-                meta={l(
-                  `空洞率 ${formatPercent(audit.rag.sparseHoleRatio)} · Freelist ${formatFileSize(audit.rag.freelistBytes)}`,
-                  `Hole ratio ${formatPercent(audit.rag.sparseHoleRatio)} · Freelist ${formatFileSize(audit.rag.freelistBytes)}`,
-                )}
-                highlight={audit.rag.sparseHoleRatio > 0.2}
-              />
-              <BreakdownItem
-                label={l('SQLite 主文件与 WAL', 'SQLite File & WAL')}
-                value={formatFileSize(audit.rag.walBytes)}
-                meta={l(
-                  `主库 ${formatFileSize(audit.rag.fileBytes)} + WAL ${formatFileSize(audit.rag.walBytes)}`,
-                  `Main DB ${formatFileSize(audit.rag.fileBytes)} + WAL ${formatFileSize(audit.rag.walBytes)}`,
-                )}
-              />
-            </div>
-          ) : null}
-        </SettingsRow>
+        )}
+        <details>
+          <summary className="cursor-pointer px-4 py-3 text-sm font-medium">{l('高级技术详情', 'Advanced technical details')}</summary>
+          <SettingsRow
+            label={
+              <span className="inline-flex items-center gap-1.5">
+                <Database className="h-3.5 w-3.5 text-[var(--pq-accent)]" strokeWidth={1.8} />
+                {l('RAG SQLite 索引明细', 'RAG SQLite Breakdown')}
+              </span>
+            }
+            description={
+              audit?.rag.databasePath
+                ? l(
+                    `数据库路径：${audit.rag.databasePath}`,
+                    `Database path: ${audit.rag.databasePath}`,
+                  )
+                : undefined
+            }
+          >
+            {audit?.rag.available ? (
+              <div className="grid gap-2 sm:grid-cols-2">
+                <BreakdownItem
+                  label={l('活跃知识库索引', 'Active KB Indexes')}
+                  value={formatFileSize(audit.rag.activeBytes)}
+                  meta={l('参与检索的正常向量与文本', 'Indexed papers active in retrieval')}
+                />
+                <BreakdownItem
+                  label={l('暂停文献索引（受保护）', 'Paused Indexes (Protected)')}
+                  value={formatFileSize(audit.rag.pausedBytes)}
+                  meta={l(
+                    `${audit.rag.pausedPaperCount} 篇暂停检索`,
+                    `${audit.rag.pausedPaperCount} paused papers`,
+                  )}
+                />
+                <BreakdownItem
+                  label={l('重复索引 pdf-text', 'Dual-Source Redundant pdf-text')}
+                  value={formatFileSize(audit.rag.dualSourceBytes)}
+                  meta={l(
+                    `${audit.rag.dualSourceCount} 篇已有 MinerU 索引`,
+                    `${audit.rag.dualSourceCount} papers already indexed from MinerU`,
+                  )}
+                  highlight={audit.rag.dualSourceBytes > 0}
+                />
+                <BreakdownItem
+                  label={l('已删文献的残留索引', 'Orphan Index Records')}
+                  value={formatFileSize(audit.rag.orphanBytes)}
+                  meta={l(
+                    `${audit.rag.orphanCount} 条不属于现存文献`,
+                    `${audit.rag.orphanCount} records not linked to any existing paper`,
+                  )}
+                  highlight={audit.rag.orphanCount > 0}
+                />
+                <BreakdownItem
+                  label={l('向量表稀疏空洞', 'Vector Sparse Holes')}
+                  value={formatFileSize(audit.rag.sparseHoleBytes)}
+                  meta={l(
+                    `空洞率 ${formatPercent(audit.rag.sparseHoleRatio)} · Freelist ${formatFileSize(audit.rag.freelistBytes)}`,
+                    `Hole ratio ${formatPercent(audit.rag.sparseHoleRatio)} · Freelist ${formatFileSize(audit.rag.freelistBytes)}`,
+                  )}
+                  highlight={audit.rag.sparseHoleRatio > 0.2}
+                />
+                <BreakdownItem
+                  label={l('SQLite 主文件与 WAL', 'SQLite File & WAL')}
+                  value={formatFileSize(audit.rag.walBytes)}
+                  meta={l(
+                    `主库 ${formatFileSize(audit.rag.fileBytes)} + WAL ${formatFileSize(audit.rag.walBytes)}`,
+                    `Main DB ${formatFileSize(audit.rag.fileBytes)} + WAL ${formatFileSize(audit.rag.walBytes)}`,
+                  )}
+                />
+              </div>
+            ) : null}
+          </SettingsRow>
+        </details>
 
         <SettingsRow
           label={
@@ -816,20 +835,20 @@ export function StorageGovernanceSection({
           {audit ? (
             <div className="grid gap-2 sm:grid-cols-2">
               <BreakdownItem
-                label={l('调试 / 原版副本 PDF', 'Debug & Origin PDFs')}
+                label={l('解析检查用 PDF 与原文副本', 'Debug & Origin PDFs')}
                 value={formatFileSize(audit.mineru.debugPdfs.bytes)}
                 meta={l(
-                  `${audit.mineru.debugPdfs.count} 个文件（layout/spans/origin）`,
-                  `${audit.mineru.debugPdfs.count} files (layout/spans/origin)`,
+                  `${audit.mineru.debugPdfs.count} 个文件`,
+                  `${audit.mineru.debugPdfs.count} files`,
                 )}
                 highlight={audit.mineru.debugPdfs.bytes > 0}
               />
               <BreakdownItem
-                label={l('冗余 JSON 产物', 'Redundant JSON Files')}
+                label={l('多余的解析中间文件', 'Redundant parsing files')}
                 value={formatFileSize(audit.mineru.redundantJson.bytes)}
                 meta={l(
-                  `${audit.mineru.redundantJson.count} 个文件（model/layout/middle）`,
-                  `${audit.mineru.redundantJson.count} files (model/layout/middle)`,
+                  `${audit.mineru.redundantJson.count} 个文件`,
+                  `${audit.mineru.redundantJson.count} files`,
                 )}
                 highlight={audit.mineru.redundantJson.bytes > 0}
               />
@@ -856,10 +875,10 @@ export function StorageGovernanceSection({
         </SettingsRow>
 
         <SettingsRow
-          label={l('PDF 资产绑定对账（pdf_assets）', 'PDF Asset Reconciliation (pdf_assets)')}
+          label={l('PDF 附件与文件', 'PDF attachments and files')}
           description={l(
-            '对比文献附件记录与 pdf_assets 治理绑定表之间的差值。',
-            'Reconciliation delta between library attachment records and pdf_assets bindings.',
+            '检查文库附件是否已关联到对应文件。',
+            'Check whether library attachments are linked to their files.',
           )}
         >
           {audit ? (
@@ -872,17 +891,17 @@ export function StorageGovernanceSection({
                   highlight={audit.pdfAssets.missingAttachmentsCount > 0}
                 />
                 <BreakdownItem
-                  label={l('已绑定资产', 'Bound Assets')}
+                  label={l('已关联文件', 'Linked files')}
                   value={String(audit.pdfAssets.boundAssetsCount)}
-                  meta={l(`资产表 ${audit.pdfAssets.assetsCount} 条`, `${audit.pdfAssets.assetsCount} asset rows`)}
+                  meta={l(`共登记 ${audit.pdfAssets.assetsCount} 个文件`, `${audit.pdfAssets.assetsCount} registered files`)}
                 />
                 <BreakdownItem
-                  label={l('未对账差值', 'Reconciliation Delta')}
+                  label={l('尚未关联的附件', 'Unlinked attachments')}
                   value={String(audit.pdfAssets.unboundAttachmentsCount)}
                   meta={
                     pdfAssetsHasDelta
-                      ? l('存在未登记绑定附件', 'Unbound attachments detected')
-                      : l('附件与资产表完全一致', 'Fully reconciled')
+                      ? l('部分附件尚未关联', 'Unbound attachments detected')
+                      : l('附件与文件记录全部对应', 'Fully reconciled')
                   }
                   highlight={audit.pdfAssets.unboundAttachmentsCount > 0}
                 />
@@ -895,8 +914,8 @@ export function StorageGovernanceSection({
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
                   <span>
                     {l(
-                      `当前有 ${audit.pdfAssets.unboundAttachmentsCount} 个附件尚未绑定到 pdf_assets（缺失文件 ${audit.pdfAssets.missingAttachmentsCount} 个）。可在“文库与 Zotero”中运行 PDF 资产检查或文件名规范化预览进行核对。`,
-                      `${audit.pdfAssets.unboundAttachmentsCount} attachment(s) are not yet bound in pdf_assets (${audit.pdfAssets.missingAttachmentsCount} missing file(s)). Review in Library & Zotero PDF asset audit.`,
+                      `当前有 ${audit.pdfAssets.unboundAttachmentsCount} 个附件尚未关联到受管文件（缺失文件 ${audit.pdfAssets.missingAttachmentsCount} 个）。可在文库中检查对应附件。`,
+                      `${audit.pdfAssets.unboundAttachmentsCount} attachment(s) are not yet linked to managed files (${audit.pdfAssets.missingAttachmentsCount} missing file(s)). Review the corresponding attachments in the library.`,
                     )}
                   </span>
                 </div>
@@ -909,31 +928,31 @@ export function StorageGovernanceSection({
           label={
             <span className="inline-flex items-center gap-1.5">
               <Archive className="h-3.5 w-3.5 text-[var(--pq-accent)]" strokeWidth={1.8} />
-              {l('旧版渲染器本地缓存（localStorage）', 'Legacy Renderer Storage (localStorage)')}
+              {l('旧版本机缓存', 'Legacy local cache')}
             </span>
           }
           description={l(
-            '实时统计当前窗口 localStorage 占用，支持一键剥离已迁入 SQLite 的旧 QA 副本与图谱坐标缓存。',
-            'Measures live browser localStorage usage with one-click cleanup for SQLite-migrated QA copies and graph layout caches.',
+            '仅清理已迁移的问答副本与可重建的图谱布局。',
+            'Remove migrated copies of conversations and rebuildable graph layouts.',
           )}
         >
           <div className="space-y-2.5">
             <div className="grid gap-2 sm:grid-cols-3">
               <BreakdownItem
-                label={l('localStorage 总占用', 'Total localStorage')}
+                label={l('本机缓存总量', 'Local cache size')}
                 value={formatFileSize(localStorageSummary.totalBytes)}
-                meta={l(`${localStorageSummary.totalKeys} 个键`, `${localStorageSummary.totalKeys} keys`)}
+                meta={l(`${localStorageSummary.totalKeys} 项`, `${localStorageSummary.totalKeys} entries`)}
               />
               <BreakdownItem
-                label={l('旧版 QA 历史副本', 'Legacy QA History Copies')}
+                label={l('旧版问答副本', 'Legacy conversation copies')}
                 value={formatFileSize(localStorageSummary.legacyQaBytes)}
                 meta={
                   localStorageSummary.qaMigratedToSqlite
                     ? l(
-                        `${localStorageSummary.legacyQaShardCount} 个分片可剥离`,
-                        `${localStorageSummary.legacyQaShardCount} shard(s) cleanable`,
+                        `${localStorageSummary.legacyQaShardCount} 份副本可清理`,
+                        `${localStorageSummary.legacyQaShardCount} copies can be removed`,
                       )
-                    : l('尚未完成 SQLite 迁移（暂不清理）', 'Awaiting SQLite migration (kept safe)')
+                    : l('问答记录尚未迁移，将保留', 'Conversation history will be kept until migration completes')
                 }
                 highlight={localStorageSummary.legacyQaBytes > 0}
               />
@@ -941,8 +960,8 @@ export function StorageGovernanceSection({
                 label={l('图谱坐标缓存', 'Graph Coordinate Cache')}
                 value={formatFileSize(localStorageSummary.graphCacheBytes)}
                 meta={l(
-                  `${localStorageSummary.graphCacheKeys} 个可重建键`,
-                  `${localStorageSummary.graphCacheKeys} rebuildable key(s)`,
+                  `${localStorageSummary.graphCacheKeys} 项可重建`,
+                  `${localStorageSummary.graphCacheKeys} rebuildable entries`,
                 )}
                 highlight={localStorageSummary.graphCacheBytes > 0}
               />
@@ -952,10 +971,10 @@ export function StorageGovernanceSection({
               <span className="text-xs text-[var(--pq-text-muted)]">
                 {localStorageSummary.reclaimableBytes > 0
                   ? l(
-                      `可一键释放约 ${formatFileSize(localStorageSummary.reclaimableBytes)}，不影响阅读进度与 SQLite 问答。`,
-                      `~${formatFileSize(localStorageSummary.reclaimableBytes)} can be cleaned safely without losing reading progress or SQLite QA.`,
+                      `可一键释放约 ${formatFileSize(localStorageSummary.reclaimableBytes)}，不影响阅读进度与 已保存的问答。`,
+                      `~${formatFileSize(localStorageSummary.reclaimableBytes)} can be cleaned safely without losing reading progress or saved conversations.`,
                     )
-                  : l('当前没有需要清理的旧版 localStorage 冗余数据。', 'No reclaimable legacy localStorage overhead detected.')}
+                  : l('当前没有可清理的旧版缓存。', 'No legacy cache to remove.')}
               </span>
               <Button
                 size="sm"
@@ -968,7 +987,7 @@ export function StorageGovernanceSection({
                 ) : (
                   <Wrench className="h-3.5 w-3.5" strokeWidth={1.8} />
                 )}
-                {l('一键清理旧版 localStorage', 'Clean Legacy localStorage')}
+                {l('清理旧版缓存', 'Clear legacy cache')}
               </Button>
             </div>
           </div>
@@ -978,8 +997,8 @@ export function StorageGovernanceSection({
       <SettingsGroup
         title={l('占用空间最大的论文', 'Largest Papers by Storage')}
         description={l(
-          '按 RAG 索引与 MinerU 缓存合计体积排序的前 10 篇论文。',
-          'Top 10 papers ranked by combined RAG index and MinerU cache footprint.',
+          '按知识库索引与解析缓存的合计大小排序的前 10 篇论文。',
+          'Top 10 papers ranked by total index and parsing cache size.',
         )}
       >
         <SettingsRow>
@@ -992,10 +1011,10 @@ export function StorageGovernanceSection({
                       {l('论文标题', 'Paper Title')}
                     </th>
                     <th scope="col" className="whitespace-nowrap px-3 py-2 text-right font-semibold">
-                      {l('RAG 占用', 'RAG')}
+                      {l('索引', 'Index')}
                     </th>
                     <th scope="col" className="whitespace-nowrap px-3 py-2 text-right font-semibold">
-                      {l('MinerU 占用', 'MinerU')}
+                      {l('解析缓存', 'Parsing cache')}
                     </th>
                     <th scope="col" className="whitespace-nowrap px-3 py-2 text-right font-semibold">
                       {l('合计', 'Total')}
@@ -1021,7 +1040,7 @@ export function StorageGovernanceSection({
                             ) : null}
                             {paper.hasDualSource ? (
                               <span className="inline-flex items-center rounded-[var(--pq-radius-sm)] bg-[var(--pq-warning-bg)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-warning)]">
-                                {l('双源冗余', 'Dual-Source')}
+                                {l('重复索引', 'Duplicate indexes')}
                               </span>
                             ) : null}
                           </div>
@@ -1054,24 +1073,24 @@ export function StorageGovernanceSection({
       <SettingsGroup
         title={l('安全回收清单与向量压缩', 'Safe Reclaim Checklist & Compaction')}
         description={l(
-          '先运行干跑预览确认释放空间与跳过项，再一键安全回收；全程严守 ADR-0003，绝不触碰已暂停文献。',
-          'Preview reclaimable space with a dry run before applying safe reclaim. ADR-0003 protection ensures paused papers are never touched.',
+          '勾选清理项后可先预览预计释放的空间。执行清理前需要确认，暂停检索的文献会保留。',
+          'Select the items to clean and preview the space they use. Cleanup requires confirmation and preserves paused papers.',
         )}
         badge={
           <span className="inline-flex items-center gap-1 rounded-[var(--pq-radius-sm)] bg-[var(--pq-success-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-success)]">
             <CheckCircle2 className="h-3 w-3" strokeWidth={2} />
-            {l('ADR-0003 保护', 'ADR-0003 Protected')}
+            {l('暂停文献保护', 'Paused papers protected')}
           </span>
         }
       >
         <SettingsRow>
-          <div className="space-y-2">
+          <div className="divide-y divide-[var(--pq-border-soft)]">
             {checklistItems.map((item) => {
               const checkboxId = `pq-storage-reclaim-${item.key}`;
               return (
                 <div
                   key={item.key}
-                  className="flex items-start gap-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-3 py-2.5"
+                  className="flex items-start gap-3 py-2.5"
                 >
                   <input
                     id={checkboxId}
@@ -1118,14 +1137,17 @@ export function StorageGovernanceSection({
                 />
                 <label htmlFor="pq-storage-reclaim-force-compact" className="cursor-pointer">
                   {l(
-                    '强制重排向量表（即使稀疏空洞率低于 20% 也执行压实）',
-                    'Force vector table repack (compact even when sparse-hole ratio is below 20%)',
+                    '即使空闲比例低于 20%，仍整理索引文件',
+                    'Compact index files even when less than 20% is unused',
                   )}
                 </label>
               </div>
             ) : null}
           </div>
 
+          {indexMaintenanceBusy && <p role="status" className="text-xs text-[var(--pq-text-muted)]">
+            {l('知识库任务完成后可清理或压缩索引。', 'Index cleanup and compression are available after the knowledge base task finishes.')}
+          </p>}
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <Button
               size="md"
@@ -1138,12 +1160,12 @@ export function StorageGovernanceSection({
               ) : (
                 <ScanText className="h-3.5 w-3.5" strokeWidth={1.8} />
               )}
-              {l('干跑预览', 'Dry-Run Preview')}
+              {l('预估可回收空间', 'Space estimate')}
             </Button>
             <Button
               size="md"
               variant="primary"
-              disabled={!hasSelectedReclaimAction || isBusy}
+              disabled={!hasSelectedReclaimAction || isBusy || selectedIndexBusy}
               onClick={() => void handleExecuteSafeReclaim()}
             >
               {busyAction === 'reclaim' ? (
@@ -1156,7 +1178,7 @@ export function StorageGovernanceSection({
             <Button
               size="sm"
               variant="secondary"
-              disabled={!audit?.rag.available || isBusy}
+              disabled={!audit?.rag.available || isBusy || indexMaintenanceBusy}
               onClick={() => void handleCompactVectorsNow()}
             >
               {busyAction === 'compact' ? (
@@ -1177,7 +1199,7 @@ export function StorageGovernanceSection({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-[var(--pq-text)]">
                   {reclaimReport.dryRun
-                    ? l('干跑预览结果（未修改任何文件）', 'Dry-Run Preview Result (No files modified)')
+                    ? l('空间预估（未修改文件）', 'Space estimate (no files changed)')
                     : l('安全回收执行结果', 'Safe Reclaim Execution Result')}
                 </span>
                 <span className="font-mono font-semibold text-[var(--pq-accent)]">
@@ -1194,8 +1216,8 @@ export function StorageGovernanceSection({
               </div>
               <div className="text-[11px] text-[var(--pq-success)]">
                 {l(
-                  `ADR-0003 核验：已保护 ${reclaimReport.pausedProtection.pausedPaperCount} 篇暂停文献（跳过 ${reclaimReport.pausedProtection.skippedPausedPapers} 篇）`,
-                  `ADR-0003 verified: ${reclaimReport.pausedProtection.pausedPaperCount} paused paper(s) protected (${reclaimReport.pausedProtection.skippedPausedPapers} skipped)`,
+                  `保护结果：已保护 ${reclaimReport.pausedProtection.pausedPaperCount} 篇暂停文献（跳过 ${reclaimReport.pausedProtection.skippedPausedPapers} 篇）`,
+                  `Protection result: ${reclaimReport.pausedProtection.pausedPaperCount} paused paper(s) protected (${reclaimReport.pausedProtection.skippedPausedPapers} skipped)`,
                 )}
               </div>
               {activeReportEntries.length > 0 ? (
@@ -1205,7 +1227,7 @@ export function StorageGovernanceSection({
                       <span className="text-[var(--pq-text)]">{actionLabel(key, l)}</span>
                       <span className="font-mono text-[var(--pq-text-muted)]">
                         {outcome.skipped
-                          ? l(`跳过（${outcome.reason || '无需处理'}）`, `Skipped (${outcome.reason || 'not needed'})`)
+                          ? l(`跳过（${skipReason(outcome.reason, l)}）`, `Skipped (${skipReason(outcome.reason, l)})`)
                           : reclaimReport.dryRun
                             ? l(
                                 `${outcome.itemCount} 项 · ${formatFileSize(outcome.reclaimableBytes)}`,
@@ -1230,13 +1252,8 @@ export function StorageGovernanceSection({
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup
-        title={l('可选向量标量量化（int8）', 'Optional Vector Quantization (int8)')}
-        description={l(
-          '默认保持 float32 零强制重嵌（D1）。如需进一步缩减向量库体积约 4×，可手动预览并执行离线 int8 标量量化。',
-          'float32 stays the default with zero forced re-embedding (D1). Optionally preview and run offline int8 scalar quantization to shrink vectors ~4x.',
-        )}
-      >
+      <details className="rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-medium">{l('高级：压缩索引精度（int8）', 'Advanced: reduce index precision (int8)')}</summary>
         <SettingsRow>
           {audit ? (
             <div className="space-y-3">
@@ -1302,7 +1319,7 @@ export function StorageGovernanceSection({
                   size="sm"
                   variant="secondary"
                   disabled={
-                    isBusy
+                    indexMaintenanceBusy || isBusy
                     || !audit.rag.available
                     || !audit.rag.vectorInfo.int8Supported
                     || audit.rag.vectorInfo.quantization === 'int8'
@@ -1341,7 +1358,7 @@ export function StorageGovernanceSection({
             </div>
           ) : null}
         </SettingsRow>
-      </SettingsGroup>
+      </details>
     </div>
   );
 }

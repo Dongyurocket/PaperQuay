@@ -1,3 +1,5 @@
+import { Button } from '../../ui/button';
+import { formatFileSize } from '../../utils/files';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive,
@@ -113,18 +115,6 @@ const COUNT_LABELS: Record<string, [string, string]> = {
   localStorageKeys: ['浏览器状态键', 'Browser state keys'],
 };
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let value = bytes / 1024;
-  let unitIndex = 0;
-  while (value >= 1024 && unitIndex < units.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)} ${units[unitIndex]}`;
-}
 
 const WARNING_LABELS: Record<string, [string, string]> = {
   FILE_MISSING_AT_EXPORT: ['导出时文件缺失，未打包', 'File was missing at export and was not packed'],
@@ -573,8 +563,8 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
       } else {
         const result = await deleteBackupOldData(action.path);
         setStatusMessage(l(
-          `旧数据已删除，释放 ${formatBytes(result.freedBytes)}。`,
-          `Old data deleted; ${formatBytes(result.freedBytes)} freed.`,
+          `旧数据已删除，释放 ${formatFileSize(result.freedBytes)}。`,
+          `Old data deleted; ${formatFileSize(result.freedBytes)} freed.`,
         ));
       }
       setPendingConfirmation(null);
@@ -595,7 +585,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
         {estimating ? (
           <span className="inline-flex items-center gap-1.5"><LoaderCircle className="h-3.5 w-3.5 animate-spin" />{l('正在统计', 'Estimating')}</span>
         ) : estimate ? (
-          <span className="font-semibold text-[var(--pq-text)]">{formatBytes(estimate.totalBytes)} · {l(`${estimate.entries} 个条目`, `${estimate.entries} entries`)}</span>
+          <span className="font-semibold text-[var(--pq-text)]">{formatFileSize(estimate.totalBytes)} · {l(`${estimate.entries} 个条目`, `${estimate.entries} entries`)}</span>
         ) : null}
       </div>
       {estimateError ? <div role="status" className="text-[var(--pq-warning)]">{estimateError}</div> : null}
@@ -604,7 +594,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
           {Object.entries(estimate.breakdown).map(([key, item]) => item && COMPONENT_LABELS[key] ? (
             <div key={key} className="flex justify-between gap-3">
               <span>{l(...COMPONENT_LABELS[key])}</span>
-              <span>{formatBytes(item.totalBytes)} · {item.entries}</span>
+              <span>{formatFileSize(item.totalBytes)} · {item.entries}</span>
             </div>
           ) : null)}
         </div>
@@ -663,24 +653,22 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
         </div>
 
         <div className="grid gap-3 md:grid-cols-2">
-          <button
-            type="button"
+          <Button
             onClick={() => void handleExportClick()}
             disabled={operationBusy}
-            className="pq-button-primary inline-flex min-h-11 items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+            variant="primary" className="inline-flex min-h-11 items-center justify-center font-semibold disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
           >
             <ArrowDownToLine className="h-4 w-4" strokeWidth={1.8} />
             {l('一键导出备份包', 'Export Backup Package')}
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
             onClick={() => void handleImportClick()}
             disabled={operationBusy}
-            className="pq-button inline-flex min-h-11 items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
+            className="inline-flex min-h-11 items-center justify-center font-semibold disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)]"
           >
             <ArrowUpFromLine className="h-4 w-4" strokeWidth={1.8} />
             {l('从备份包导入', 'Import from Backup Package')}
-          </button>
+          </Button>
         </div>
 
         <div className="space-y-2">
@@ -816,15 +804,15 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
                 <div className="text-sm font-semibold text-[var(--pq-text)]">{l('备份包摘要', 'Backup Summary')}</div>
                 <div className="mt-1 break-all text-xs text-[var(--pq-text-muted)]">{selectedPackagePath}</div>
               </div>
-              <button type="button" onClick={() => setInspection(null)} className="pq-button px-3 py-1.5 text-xs">
+              <Button onClick={() => setInspection(null)}>
                 {l('取消导入', 'Cancel Import')}
-              </button>
+              </Button>
             </div>
             <dl className="grid gap-x-4 gap-y-2 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-3 text-xs sm:grid-cols-2">
               <div><dt className="inline text-[var(--pq-text-muted)]">{l('创建时间', 'Created')}: </dt><dd className="inline text-[var(--pq-text)]">{recordDate({ direction: 'import', createdAt: inspection.manifestSummary.createdAt })}</dd></div>
               <div><dt className="inline text-[var(--pq-text-muted)]">{l('来源版本', 'Source version')}: </dt><dd className="inline text-[var(--pq-text)]">{inspection.manifestSummary.app.version}</dd></div>
               <div><dt className="inline text-[var(--pq-text-muted)]">{l('平台', 'Platform')}: </dt><dd className="inline text-[var(--pq-text)]">{[inspection.manifestSummary.app.platform, inspection.manifestSummary.app.arch].filter(Boolean).join(' / ') || l('未知', 'Unknown')}</dd></div>
-              <div><dt className="inline text-[var(--pq-text-muted)]">{l('包体积', 'Package size')}: </dt><dd className="inline text-[var(--pq-text)]">{formatBytes(inspection.manifestSummary.packageBytes ?? inspection.manifestSummary.totalBytes)}</dd></div>
+              <div><dt className="inline text-[var(--pq-text-muted)]">{l('包体积', 'Package size')}: </dt><dd className="inline text-[var(--pq-text)]">{formatFileSize(inspection.manifestSummary.packageBytes ?? inspection.manifestSummary.totalBytes)}</dd></div>
               <div className="sm:col-span-2">
                 <dt className="mb-1 block text-[var(--pq-text-muted)]">{l('组件统计', 'Component counts')}</dt>
                 <dd className="flex flex-wrap gap-x-4 gap-y-1 text-[var(--pq-text)]">
@@ -869,9 +857,9 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
               <span className="mb-1.5 block text-xs font-medium text-[var(--pq-text-muted)]">{l('新文献库存储目录（必选）', 'New library storage directory (required)')}</span>
               <div className="flex gap-2">
                 <SettingsInput value={libraryDirectory} readOnly placeholder={l('请选择新目录，不要选择旧 dataDir 内部路径', 'Choose a new directory outside the old dataDir')} className="min-w-0 flex-1" />
-                <button type="button" onClick={() => void handleChooseLibraryDirectory()} className="pq-button inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2 text-xs">
+                <Button onClick={() => void handleChooseLibraryDirectory()} className="inline-flex shrink-0 items-center whitespace-nowrap">
                   <FolderOpen className="h-4 w-4" strokeWidth={1.8} />{l('选择目录', 'Select Directory')}
-                </button>
+                </Button>
               </div>
             </label>
             {inspectionHasVault(inspection) ? (
@@ -879,22 +867,21 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
                 <span className="mb-1.5 block text-xs font-medium text-[var(--pq-text-muted)]">{l('笔记 Vault 目录（可选）', 'Notes vault directory (optional)')}</span>
                 <div className="flex gap-2">
                   <SettingsInput value={vaultDirectory} readOnly placeholder={l('留空可跳过 Vault 恢复', 'Leave empty to skip restoring the vault')} className="min-w-0 flex-1" />
-                  <button type="button" onClick={() => void handleChooseVaultDirectory()} className="pq-button inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2 text-xs">
+                  <Button onClick={() => void handleChooseVaultDirectory()} className="inline-flex shrink-0 items-center whitespace-nowrap">
                     <FolderOpen className="h-4 w-4" strokeWidth={1.8} />{l('选择目录', 'Select Directory')}
-                  </button>
-                  {vaultDirectory ? <button type="button" onClick={() => setVaultDirectory('')} className="pq-button shrink-0 whitespace-nowrap px-3 py-2 text-xs">{l('跳过', 'Skip')}</button> : null}
+                  </Button>
+                  {vaultDirectory ? <Button onClick={() => setVaultDirectory('')} className="shrink-0 whitespace-nowrap">{l('跳过', 'Skip')}</Button> : null}
                 </div>
               </label>
             ) : null}
-            <button
-              type="button"
+            <Button
               onClick={openImportConfirmation}
               disabled={operationBusy || !libraryDirectory}
-              className="pq-button-danger inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-danger)]"
+              variant="danger" className="inline-flex items-center font-semibold disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-danger)]"
             >
               <ArrowUpFromLine className="h-4 w-4" strokeWidth={1.8} />
               {l('暂存并替换本机数据', 'Stage and Replace Local Data')}
-            </button>
+            </Button>
           </div>
         ) : (
           <div className="text-xs text-[var(--pq-text-muted)]">
@@ -924,7 +911,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
                       {record.sourceVersion ? ` · ${l('来源', 'from')} ${record.sourceVersion}` : ''}
                     </div>
                     <div className="mt-1 text-xs text-[var(--pq-text-muted)]">
-                      {recordDate(record)}{record.bytes !== undefined ? ` · ${formatBytes(record.bytes)}` : ''}{record.entries !== undefined ? ` · ${l(`${record.entries} 个条目`, `${record.entries} entries`)}` : ''}
+                      {recordDate(record)}{record.bytes !== undefined ? ` · ${formatFileSize(record.bytes)}` : ''}{record.entries !== undefined ? ` · ${l(`${record.entries} 个条目`, `${record.entries} entries`)}` : ''}
                     </div>
                     {path ? <div className="mt-1 break-all font-mono text-[11px] text-[var(--pq-text-muted)]">{path}</div> : null}
                     {record.message ? <div className="mt-1 text-xs text-[var(--pq-danger)]">{getErrorMessage(record.message, record.message, l)}</div> : null}
@@ -954,20 +941,20 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
                 <div className="min-w-0 flex-1">
                   <div className="break-all font-mono text-xs text-[var(--pq-text)]">{oldData.path}</div>
                   <div className="mt-1 text-xs text-[var(--pq-text-muted)]">
-                    {oldData.sizeBytes !== undefined ? formatBytes(oldData.sizeBytes) : oldData.bytes !== undefined ? formatBytes(oldData.bytes) : ''}
+                    {oldData.sizeBytes !== undefined ? formatFileSize(oldData.sizeBytes) : oldData.bytes !== undefined ? formatFileSize(oldData.bytes) : ''}
                     {oldData.createdAt ? ` · ${recordDate({ direction: 'import', createdAt: oldData.createdAt })}` : ''}
                     {oldData.kind ? ` · ${oldData.kind}` : ''}
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {oldData.kind === 'data' || !oldData.kind ? (
-                    <button type="button" onClick={() => setPendingConfirmation({ kind: 'rollback', path: oldData.path })} disabled={operationBusy} className="pq-button inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs disabled:opacity-60">
+                    <Button onClick={() => setPendingConfirmation({ kind: 'rollback', path: oldData.path })} disabled={operationBusy} className="inline-flex items-center disabled:opacity-60">
                       <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />{l('回滚', 'Rollback')}
-                    </button>
+                    </Button>
                   ) : null}
-                  <button type="button" onClick={() => setPendingConfirmation({ kind: 'delete', path: oldData.path })} disabled={operationBusy} className="pq-button-danger inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs disabled:opacity-60">
+                  <Button onClick={() => setPendingConfirmation({ kind: 'delete', path: oldData.path })} disabled={operationBusy} variant="danger" className="inline-flex items-center disabled:opacity-60">
                     <Trash2 className="h-3.5 w-3.5" strokeWidth={1.8} />{l('删除', 'Delete')}
-                  </button>
+                  </Button>
                 </div>
               </div>
             ))}
@@ -990,7 +977,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
         description={passwordPurpose === 'export'
           ? l('请设置至少 8 个字符的读取密码。关闭对话框会清空密码。', 'Set a password of at least 8 characters. Closing this dialog clears the password.')
           : passwordPurpose === 'inspect'
-            ? l('输入读取密码以解密清单并预览包内容。密码不会写入历史记录。', 'Enter the password to decrypt the manifest and preview the package. It is never written to history.')
+            ? l('输入密码预览备份。确认恢复时需再次输入密码。', 'Enter the password to preview the backup. You will enter it again when you confirm the restore.')
             : l('再次输入读取密码以校验并暂存恢复数据。密码不会写入日志。', 'Re-enter the password to validate and stage the restore. It is never written to logs.')}
         confirmLabel={passwordPurpose === 'stage' ? l('校验并暂存', 'Validate and Stage') : undefined}
         onClose={() => {
@@ -1008,7 +995,7 @@ export function BackupTransferSection({ active, l }: BackupTransferSectionProps)
         description={confirmationDescription}
         confirmLabel={confirmationLabel}
         cancelLabel={l('取消', 'Cancel')}
-        danger={pendingConfirmation?.kind !== 'stage'}
+        danger
         busy={operationBusy}
         onClose={() => {
           if (!operationBusy) setPendingConfirmation(null);

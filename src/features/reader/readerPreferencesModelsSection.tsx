@@ -1,6 +1,9 @@
+import { Button, IconButton } from '../../ui/button';
+import { Eye, EyeOff } from 'lucide-react';
+import { confirmAction } from '../../ui/confirmHost';
 import clsx from 'clsx';
 import { ChevronDown, Plus, RefreshCw, Settings2, TestTube2, Trash2 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 
 import type {
   ModelReasoningEffort,
@@ -21,11 +24,7 @@ import {
   resolveModelPreset,
   createQaPreset,
 } from './readerShared';
-import {
-  createPresetNumberDraft,
-  reducePresetNumberDraft,
-  type PresetNumberDraft,
-} from './presetNumberDraft';
+import { PresetNumberField } from './PresetNumberField';
 import {
   SettingsField,
   SettingsGroup,
@@ -36,101 +35,6 @@ import type {
   ReaderPreferencesLocalizer,
   ReaderSettingsChangeHandler,
 } from './readerPreferencesTypes';
-
-function PresetNumberField({
-  id,
-  ariaLabel,
-  value,
-  resetKey,
-  min,
-  max,
-  step,
-  placeholder,
-  hint,
-  adjustedLabel,
-  normalize,
-  onCommit,
-}: {
-  id?: string;
-  ariaLabel?: string;
-  value: number | undefined;
-  resetKey: string;
-  min?: number;
-  max?: number;
-  step?: number;
-  placeholder?: string;
-  hint: string;
-  adjustedLabel: (value: number) => string;
-  normalize: (value: number | undefined) => number | undefined;
-  onCommit: (value: number | undefined) => void;
-}) {
-  const [draft, setDraft] = useState<PresetNumberDraft>(() => createPresetNumberDraft(value));
-  const [clampNote, setClampNote] = useState('');
-  const editingRef = useRef(false);
-  const valueRef = useRef(value);
-  valueRef.current = value;
-
-  useEffect(() => {
-    editingRef.current = false;
-    setDraft(createPresetNumberDraft(valueRef.current));
-    setClampNote('');
-  }, [resetKey]);
-
-  useEffect(() => {
-    if (editingRef.current) return;
-    setDraft((current) => reducePresetNumberDraft(current, { type: 'sync', value }).state);
-  }, [value]);
-
-  function commit(text: string) {
-    const next = reducePresetNumberDraft(
-      { text, editing: true },
-      { type: 'commit', normalize },
-    );
-    editingRef.current = false;
-    setDraft(next.state);
-    const raw = text.trim() ? Number(text) : undefined;
-    const adjusted = typeof raw === 'number'
-      && Number.isFinite(raw)
-      && raw !== next.committed
-      && typeof next.committed === 'number';
-    setClampNote(adjusted ? adjustedLabel(next.committed as number) : '');
-    onCommit(next.committed);
-  }
-
-  return (
-    <>
-      <SettingsInput
-        id={id}
-        aria-label={ariaLabel}
-        type="number"
-        min={min}
-        max={max}
-        step={step}
-        value={draft.text}
-        placeholder={placeholder}
-        onFocus={() => {
-          editingRef.current = true;
-          setDraft((current) => ({ ...current, editing: true }));
-          setClampNote('');
-        }}
-        onChange={(event) => {
-          const text = event.target.value;
-          editingRef.current = true;
-          setDraft((current) => reducePresetNumberDraft(current, { type: 'change', text }).state);
-        }}
-        onBlur={(event) => commit(event.currentTarget.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter') {
-            event.currentTarget.blur();
-          }
-        }}
-      />
-      <div className="text-[11px] leading-5 text-[var(--pq-text-faint)]">
-        {hint}{clampNote ? ` · ${clampNote}` : ''}
-      </div>
-    </>
-  );
-}
 
 type ModelPresetSettingKey =
   | 'translationModelPresetId'
@@ -244,6 +148,7 @@ export function ReaderPreferencesModelsSection({
     Record<string, OpenAICompatibleTestResult | null>
   >({});
   const [expandedModelConfigKey, setExpandedModelConfigKey] = useState<string | null>(null);
+  const [revealedPreset, setRevealedPreset] = useState<string | null>(null);
   const modelRoleBindings = buildModelRoleBindings(l);
 
   const handleListModelPresetModels = async (preset: QaModelPreset) => {
@@ -341,7 +246,7 @@ export function ReaderPreferencesModelsSection({
           'Maintain shared OpenAI-compatible model configurations for translation, overview, and QA.',
         )}
       >
-        <div className="space-y-3">
+        <div className="divide-y divide-[var(--pq-border-soft)]">
           {qaModelPresets.map((preset) => {
             const modelListResult = presetModelListResultMap[preset.id];
             const loadedModels = modelListResult?.models ?? [];
@@ -352,7 +257,7 @@ export function ReaderPreferencesModelsSection({
             return (
               <div
                 key={preset.id}
-                className="rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-4"
+                className="min-w-0 py-4 first:pt-0"
               >
                 <div className="mb-3.5 flex flex-col gap-2.5 border-b border-[var(--pq-border-soft)] pb-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="min-w-0">
@@ -366,11 +271,9 @@ export function ReaderPreferencesModelsSection({
                     ) : null}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5 sm:ml-auto sm:justify-end">
-                    <button
-                      type="button"
+                    <Button
                       onClick={() => void handleListModelPresetModels(preset)}
                       disabled={!preset.baseUrl.trim() || Boolean(presetModelListLoadingMap[preset.id])}
-                      className="pq-button px-2.5 py-1.5 text-xs"
                       title={l('读取模型列表', 'Load model list')}
                     >
                       <RefreshCw
@@ -382,12 +285,10 @@ export function ReaderPreferencesModelsSection({
                           ? l('读取中', 'Loading')
                           : l('读取模型', 'Load Models')}
                       </span>
-                    </button>
-                    <button
-                      type="button"
+                    </Button>
+                    <Button
                       onClick={() => void handleTestModelPreset(preset)}
                       disabled={!isConfigured || Boolean(presetTestLoadingMap[preset.id])}
-                      className="pq-button px-2.5 py-1.5 text-xs"
                       title={l('测试模型连接', 'Test model connection')}
                     >
                       <TestTube2 className="h-3.5 w-3.5" strokeWidth={1.9} />
@@ -396,10 +297,12 @@ export function ReaderPreferencesModelsSection({
                           ? l('测试中', 'Testing')
                           : l('测试', 'Test')}
                       </span>
-                    </button>
+                    </Button>
                     <button
                       type="button"
-                      onClick={() => onQaModelPresetRemove(preset.id)}
+                      onClick={async () => {
+                        if (await confirmAction({ title: l('删除模型预设', 'Delete model preset'), description: l(`将删除“${preset.label || preset.model}”及其保存的密钥。`, `Remove "${preset.label || preset.model}" and its saved key?`), danger: true, confirmLabel: l('删除', 'Delete') })) onQaModelPresetRemove(preset.id);
+                      }}
                       disabled={qaModelPresets.length <= 1}
                       className="inline-flex items-center justify-center gap-1.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2.5 py-1.5 text-xs font-medium text-[var(--pq-text-muted)] transition hover:border-[color-mix(in_srgb,var(--pq-danger)_28%,transparent)] hover:bg-[var(--pq-error-bg)] hover:text-[var(--pq-danger)] disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-[var(--pq-border)] disabled:hover:bg-[var(--pq-surface-1)] disabled:hover:text-[var(--pq-text-muted)]"
                       title={l('删除模型预设', 'Delete model preset')}
@@ -500,20 +403,27 @@ export function ReaderPreferencesModelsSection({
                         }
                       </span>
                     </label>
-                    <label className="block space-y-1.5">
-                      <span className="block text-xs font-medium text-[var(--pq-text-muted)]">API Key</span>
+                    <div className="block space-y-1.5">
+                      <label htmlFor={`pq-api-key-${preset.id}`} className="block text-xs font-medium text-[var(--pq-text-muted)]">API Key</label>
+                      <div className="flex items-center gap-1">
                       <SettingsInput
+                        id={`pq-api-key-${preset.id}`}
                         value={preset.apiKey}
                         onChange={(event) =>
                           onQaModelPresetChange(preset.id, { apiKey: event.target.value })
                         }
-                        type="password"
+                        type={revealedPreset === preset.id ? 'text' : 'password'}
                         placeholder={l(
                           '输入该模型预设的 API Key',
                           'Enter the API key for this preset',
                         )}
                       />
-                    </label>
+                      <IconButton aria-label={revealedPreset === preset.id ? l('隐藏密钥', 'Hide key') : l('显示密钥', 'Show key')}
+                        aria-pressed={revealedPreset === preset.id} onClick={() => setRevealedPreset(revealedPreset === preset.id ? null : preset.id)}>
+                        {revealedPreset === preset.id ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </IconButton>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="space-y-2.5 border-t border-[var(--pq-border-soft)] pt-3">

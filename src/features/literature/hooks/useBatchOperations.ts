@@ -32,6 +32,7 @@ import type { PdfNormalizeDialogRequest } from '../dialogs/PdfFilenameNormalizeD
 type LocaleText = (zh: string, en: string) => string;
 
 export type LibraryConfirmDialogState =
+  | { kind: 'remove-from-category'; category: LiteratureCategory; paperIds: string[] }
   | { kind: 'delete-category'; category: LiteratureCategory }
   | { kind: 'delete-paper'; paper: LiteraturePaper; deleteFiles: boolean }
   | { kind: 'delete-papers'; paperIds: string[]; deleteFiles: boolean }
@@ -77,6 +78,7 @@ export interface BatchOperationsState {
   handleBatchSetTier: (tier: PaperTier | null) => Promise<void>;
   handleBatchMoveToCategory: (categoryId: string) => Promise<void>;
   handleBatchDeletePapers: () => void;
+  removeFromCategory: (category: LiteratureCategory, paperIds: string[]) => Promise<void>;
   deletePapersAfterConfirm: (paperIds: string[], deleteFiles: boolean) => Promise<void>;
   handleDeletePaper: (paper: LiteraturePaper) => void;
   deletePaperAfterConfirm: (paper: LiteraturePaper, deleteFiles: boolean) => Promise<void>;
@@ -119,7 +121,6 @@ export function useBatchOperations({
   openPdfNormalizeDialog,
 }: BatchOperationsOptions): BatchOperationsState {
   const {
-    selectedCategory,
     flatCategories,
     setCategories,
     papers,
@@ -297,18 +298,38 @@ export function useBatchOperations({
       await refreshAll();
       setStatusMessage(
         l(
-          `已移动 ${paperIds.length} 篇文献到「${targetCategory.name}」。`,
-          `Moved ${paperIds.length} papers to "${targetCategory.name}".`,
+          `已将 ${paperIds.length} 篇文献添加到「${targetCategory.name}」。`,
+          `Added ${paperIds.length} papers to "${targetCategory.name}".`,
         ),
       );
     } catch (nextError) {
       const message = nextError instanceof Error
         ? nextError.message
-        : l('批量移动文献失败', 'Failed to move papers');
+        : l('批量添加到分类失败', 'Failed to add papers to category');
       setError(message);
       setStatusMessage(message);
     } finally {
       setBatchWorking(false);
+    }
+  };
+
+  const removeFromCategory = async (category: LiteratureCategory, paperIds: string[]) => {
+    if (demoMode || category.isSystem || !paperIds.length) return;
+    setBatchWorking(true);
+    setDialogBusy(true);
+    setError('');
+    try {
+      const result = await batchUpdateLibraryPapers({ paperIds, removeCategoryId: category.id });
+      for (const updated of result.papers) emitNativePaperUpdated(updated);
+      clearMultiSelection();
+      setConfirmDialog(null);
+      await refreshAll();
+      setStatusMessage(l(`已从「${category.name}」移出 ${result.updated} 篇文献。`, `Removed ${result.updated} papers from "${category.name}".`));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : l('移出分类失败', 'Failed to remove papers from this category'));
+    } finally {
+      setBatchWorking(false);
+      setDialogBusy(false);
     }
   };
 
@@ -326,7 +347,7 @@ export function useBatchOperations({
     setConfirmDialog({
       kind: 'delete-papers',
       paperIds,
-      deleteFiles: selectedCategory?.systemKey === 'all',
+      deleteFiles: false,
     });
   };
 
@@ -338,21 +359,17 @@ export function useBatchOperations({
     try {
       // 文件清理 + 单事务删除由主进程一次完成。
       const result = await batchDeleteLibraryPapers({ paperIds, deleteFiles });
-      await refreshAll();
-      clearMultiSelection();
-      const indexFailures = result.ragFailures.length;
-      setStatusMessage(
-        indexFailures > 0
-          ? l(
-            `已删除 ${result.deleted} 篇文献，${indexFailures} 篇的 RAG 索引清理失败，可在设置中重建。`,
-            `Deleted ${result.deleted} papers; RAG index cleanup failed for ${indexFailures}. Rebuild indexes in settings.`,
-          )
-          : l(
-            `已删除 ${result.deleted} 篇文献${deleteFiles ? '及其 PDF 文件' : '记录'}。`,
-            `Deleted ${result.deleted} paper${result.deleted > 1 ? 's' : ''}${deleteFiles ? ' and their PDF files' : ' records'}.`,
-          ),
-      );
       setConfirmDialog(null);
+      clearMultiSelection();
+      const messages = [l(`已删除 ${result.deleted} 篇文献记录。`, `Deleted ${result.deleted} paper records.`)];
+      if (result.fileFailures?.length) {
+        messages.push(l(`${result.fileFailures.length} 个托管文件未能删除。`, `Could not delete ${result.fileFailures.length} managed files.`));
+      }
+      if (result.ragFailures.length) {
+        messages.push(l(`${result.ragFailures.length} 篇的知识库索引清理失败。`, `Could not clear the knowledge base index for ${result.ragFailures.length} papers.`));
+      }
+      setStatusMessage(messages.join(' '));
+      await refreshAll();
     } catch (nextError) {
       const message = nextError instanceof Error
         ? nextError.message
@@ -374,7 +391,7 @@ export function useBatchOperations({
     setConfirmDialog({
       kind: 'delete-paper',
       paper,
-      deleteFiles: selectedCategory?.systemKey === 'all',
+      deleteFiles: false,
     });
   };
 
@@ -385,13 +402,9 @@ export function useBatchOperations({
 
     try {
       await deleteLibraryPaper({ paperId: paper.id, deleteFiles });
-      await refreshAll();
-      setStatusMessage(
-        deleteFiles
-          ? l('文献记录和 PDF 文件已删除。', 'Paper record and PDF files deleted.')
-          : l('文献记录已删除，PDF 文件未删除。', 'Paper record deleted. PDF files were not deleted.'),
-      );
       setConfirmDialog(null);
+      setStatusMessage(l('文献记录已删除。', 'Paper record deleted.'));
+      await refreshAll();
     } catch (nextError) {
       const message =
         nextError instanceof Error ? nextError.message : l('删除文献记录失败', 'Failed to delete paper record');
@@ -510,6 +523,7 @@ export function useBatchOperations({
     handleBatchSetTier,
     handleBatchMoveToCategory,
     handleBatchDeletePapers,
+    removeFromCategory,
     deletePapersAfterConfirm,
     handleDeletePaper,
     deletePaperAfterConfirm,

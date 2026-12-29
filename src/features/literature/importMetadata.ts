@@ -82,6 +82,7 @@ export function mergeLocalPdfMetadataIntoDraft(
 
   return {
     ...draft,
+    ...(metadata.pageCount ? { pageCount: metadata.pageCount } : {}),
     title: selectTitle(draft.title, draft.path, metadata.title),
     authors: draft.authors.trim() || nextAuthors || draft.authors,
     year: draft.year.trim() || normalizeWhitespace(metadata.year ?? '') || draft.year,

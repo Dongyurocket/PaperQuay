@@ -1,6 +1,8 @@
+import { hasVisibleReaderLayer, readerFloatingLayers } from './readerEscape';
+import { IconButton } from '../../ui/button';
 import { useAttachmentZoom } from './hooks/useAttachmentZoom';
 import { matchesAttachment } from './readerAttachments';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { Minimize2 } from 'lucide-react';
 import BlockViewer from '../blocks/BlockViewer';
@@ -282,7 +284,7 @@ interface ReaderWorkspaceProps {
   onForceOcrReparse?: () => void;
 }
 
-export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: boolean }) {
+export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: boolean; exitControl?: ReactNode }) {
   const l = useLocaleText();
   const {
     blocks,
@@ -449,6 +451,7 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
     [annotations, notePdfAnnotations],
   );
   const activeNoteAnnotationId = null;
+  const [annotationHost, setAnnotationHost] = useState<HTMLDivElement | null>(null);
   const handlePdfTextSelect = useCallback(
     (selection: TextSelectionPayload) => {
       onTextSelect(selection, 'pdf');
@@ -594,9 +597,11 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
           >
             {originalUnavailable ? (
               <div className="flex h-full items-center justify-center p-8 text-center text-sm text-[var(--pq-text-muted)]" role="status">
+                {props.exitControl}
                 {l('原版 PDF 不可用', 'Original PDF unavailable')}
               </div>
             ) : <PdfViewer
+              exitControl={props.exitControl}
               zoomControllerRef={zoom.controller}
               onZoomLabelChange={zoom.onZoomLabelChange}
               pane={pdfCompareMode ? 'compare-original' : 'reader'}
@@ -638,6 +643,8 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               onAskBlockInQa={onAskBlockInQa}
               blockClickOpensQuickActions={readingViewMode === 'pdf-only'}
               onAnnotationSelect={onSelectAnnotation}
+              annotationHost={annotationHost}
+              onDismissAnnotation={onClearSelectedExcerpt}
               onTextSelect={handlePdfTextSelect}
               onPageChange={handleLeftPdfPageChange}
               onScrollPositionChange={handleLeftPdfScrollPositionChange}
@@ -739,7 +746,9 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
       </div>
 
       <SelectionQuickActions
-        selectedExcerpt={selectedExcerpt}
+        annotationHostRef={setAnnotationHost}
+        blockType={selectedExcerpt?.blockId ? blocks.find((block) => block.blockId === selectedExcerpt.blockId)?.type : undefined}
+        selectedExcerpt={active ? selectedExcerpt : null}
         selectedExcerptTranslation={selectedExcerptTranslation}
         selectedExcerptTranslating={selectedExcerptTranslating}
         selectedExcerptError={selectedExcerptError}
@@ -985,7 +994,8 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented && !hasVisibleReaderLayer(readerFloatingLayers)) {
+        event.preventDefault();
         setImmersiveReading(false);
       }
     };
@@ -1010,7 +1020,7 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
   const immersiveVisibility = getReaderImmersiveVisibility(immersiveReading);
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[var(--pq-bg)]">
+    <div className="relative flex h-full min-h-0 flex-col bg-[var(--pq-bg)]">
       {immersiveVisibility.showHeader ? (
         <ReaderWorkspaceHeader
           paperId={currentDocument.source === 'native-library' ? currentDocument.itemKey : undefined}
@@ -1089,24 +1099,17 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
         <ReadingStage
           {...props}
           immersiveReading={immersiveReading}
+          exitControl={immersiveVisibility.showExitControl && (
+            <IconButton onClick={() => setImmersiveReading(false)}
+              title={l('退出沉浸', 'Exit immersive reading')} aria-label={l('退出沉浸', 'Exit immersive reading')}>
+              <Minimize2 className="h-4 w-4" strokeWidth={1.8} />
+            </IconButton>
+          )}
           pdfjsRecoveredSlots={pdfjsRecoveredSlots}
           onResidualQualitySummaryChange={handleResidualQualitySummaryChange}
           onForceOcrReparse={openForceOcrReparse}
         />
       )}
-
-      {immersiveVisibility.showExitControl ? (
-        <button
-          type="button"
-          onClick={() => setImmersiveReading(false)}
-          className="pq-button-secondary fixed bottom-14 right-5 z-[120] !h-8 px-3 text-sm"
-          title={l('退出沉浸', 'Exit Immersive')}
-          aria-label={l('退出沉浸', 'Exit Immersive')}
-        >
-          <Minimize2 className="h-4 w-4" strokeWidth={1.8} />
-          {l('退出沉浸', 'Exit')}
-        </button>
-      ) : null}
 
       {assistantDetached ? (
         <FloatingAssistantPanel

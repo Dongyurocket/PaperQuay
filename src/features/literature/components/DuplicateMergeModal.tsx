@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useId, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Dialog } from '../../../ui/dialog';
@@ -21,7 +22,7 @@ export function DuplicateMergeModal({ onClose, onMerged }: { onClose: () => void
     setError(false);
     void Promise.all([findDuplicatePapers(), listAllLibraryPapers()]).then(([groups, papers]) => {
       if (stale) return;
-      setLabels(new Map(papers.map(paper => [paper.id, [paper.title, paper.year, paper.doi, paper.attachments[0]?.fileName, paper.id].filter(Boolean).join(' · ')])));
+      setLabels(new Map(papers.map(paper => [paper.id, [paper.title, paper.year, paper.doi, paper.attachments[0]?.fileName].filter(Boolean).join(' · ')])));
       setClusters(groups);
     }).catch(() => { if (!stale) setError(true); });
     return () => { stale = true; };
@@ -55,22 +56,22 @@ export function DuplicateMergeModal({ onClose, onMerged }: { onClose: () => void
     className="flex max-h-[85vh] flex-col gap-3 p-5 text-sm text-[var(--pq-text)]">
     <header className="flex items-center justify-between">
       <h2 id={heading} className="font-semibold">{l('合并重复文献', 'Merge duplicates')}</h2>
-      <button className="pq-button" disabled={busy} onClick={onClose}>{l('关闭', 'Close')}</button>
+      <Button size="sm" disabled={busy} onClick={onClose}>{l('关闭', 'Close')}</Button>
     </header>
     <p>{guarantee}</p>
     <div className="overflow-auto">
       {error ? l('检测失败', 'Scan failed') : clusters === null ? l('检测中…', 'Scanning…') : !clusters.length && l('未发现重复项', 'No duplicates')}
       {clusters?.map(group => {
         const primary = choices[group.id] ?? group.suggestedPrimaryId;
-        const reason = { sha256: 'SHA-256', doi: 'DOI', title: l('标题相似度', 'Title similarity') }[group.reason];
+        const reason = { sha256: l('文件内容相同', 'Identical files'), doi: 'DOI', title: l('标题相似度', 'Title similarity') }[group.reason];
         return <fieldset key={group.id} disabled={busy} className="my-3 min-w-0 space-y-2 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] p-3">
-          <legend>{l('选择主文献', 'Choose primary')} <span className="pq-chip">{reason} {Math.round(group.confidence * 100)}%</span></legend>
+          <legend>{l('选择主文献', 'Choose primary')} <span className="pq-chip px-2 py-0.5">{reason} {Math.round(group.confidence * 100)}%</span></legend>
           {group.paperIds.map(id => <label key={id} className="flex items-start gap-2 break-all text-xs">
             <input type="radio" name={group.id} checked={id === primary} onChange={() => setChoices({...choices, [group.id]: id})}/>
-            {labels.get(id) || id}
+            {labels.get(id) || l('无题名文献', 'Untitled paper')}
           </label>)}
-          <button className="pq-button" disabled={!group.paperIds.includes(primary) || group.paperIds.some(id => !labels.has(id))}
-            onClick={() => merge(group, primary)}>{l('检查并合并…', 'Review and merge…')}</button>
+          <Button size="sm" disabled={!group.paperIds.includes(primary) || group.paperIds.some(id => !labels.has(id))}
+            onClick={() => merge(group, primary)}>{l('检查并合并…', 'Review and merge…')}</Button>
         </fieldset>;
       })}
     </div>

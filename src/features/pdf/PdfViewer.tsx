@@ -1,3 +1,6 @@
+import type { ReactNode } from 'react';
+import { hasVisibleReaderLayer } from '../reader/readerEscape';
+import { IconButton } from '../../ui/button';
 import {
   memo,
   useCallback,
@@ -99,6 +102,7 @@ interface PdfViewerProps {
   translationProgressCompleted?: number;
   translationProgressTotal?: number;
   hideToolbar?: boolean;
+  exitControl?: ReactNode;
   blocks: PositionedMineruBlock[];
   mineruOutlineIndex?: readonly MineruOutlineIndexItem[] | null;
   annotations: PaperAnnotation[];
@@ -123,6 +127,8 @@ interface PdfViewerProps {
   onAskBlockInQa?: (block: PositionedMineruBlock) => void;
   blockClickOpensQuickActions?: boolean;
   onAnnotationSelect?: (annotationId: string) => void;
+  annotationHost?: HTMLDivElement | null;
+  onDismissAnnotation?: () => void;
   onTextSelect?: (selection: TextSelectionPayload) => void;
   /** 当前页变化通知（1-based），包括工具栏跳页和滚动换页 */
   onPageChange?: (page: number) => void;
@@ -150,6 +156,7 @@ function PdfViewer({
   translationProgressCompleted = 0,
   translationProgressTotal = 0,
   hideToolbar = false,
+  exitControl,
   blocks,
   mineruOutlineIndex,
   annotations,
@@ -173,6 +180,8 @@ function PdfViewer({
   onAskBlockInQa,
   blockClickOpensQuickActions = false,
   onAnnotationSelect,
+  annotationHost,
+  onDismissAnnotation,
   onTextSelect,
   onPageChange,
   onScrollPositionChange,
@@ -584,6 +593,18 @@ function PdfViewer({
     dispatchPdfFindClose(lifecycle.eventBusRef.current, findSourceTokenRef.current);
   }, [lifecycle.eventBusRef]);
 
+  useEffect(() => {
+    if (!active || !findOpen) return;
+    const dismissFind = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented
+        || hasVisibleReaderLayer('[data-reader-selection], [data-annotation-popover]')) return;
+      event.preventDefault();
+      closeFindBar();
+    };
+    document.addEventListener('keydown', dismissFind);
+    return () => document.removeEventListener('keydown', dismissFind);
+  }, [active, closeFindBar, findOpen]);
+
   const handleToggleFind = useCallback(() => {
     if (findOpen) {
       closeFindBar();
@@ -728,25 +749,31 @@ function PdfViewer({
 
   if (!source && !pdfData) {
     return (
-      <EmptyState
+      <>
+        {exitControl}
+        <EmptyState
         title={l('等待打开 PDF', 'Open a PDF to start')}
         description={l(
           '打开论文后，原始 PDF 会显示在这里，并与右侧 MinerU 结构块保持联动。',
           'After opening a paper, the original PDF will appear here and stay linked with the MinerU blocks on the right.',
         )}
-      />
+        />
+      </>
     );
   }
 
   if (!documentInit) {
     return (
-      <EmptyState
+      <>
+        {exitControl}
+        <EmptyState
         title={l('正在准备 PDF', 'Preparing the PDF')}
         description={l(
           '桌面端正在为当前文档加载 PDF 内容。',
           'The desktop app is loading the PDF content for this document.',
         )}
-      />
+        />
+      </>
     );
   }
 
@@ -777,7 +804,7 @@ function PdfViewer({
         editorTool={annotationsState.editorTool}
         enableReadingHeatmap={enableReadingHeatmap}
         findOpen={findOpen}
-        hasLiveTextSelection={paperId ? !!excerpt : selection.hasLiveTextSelection}
+        hasLiveTextSelection={paperId ? !!excerpt && annotationHost !== null : selection.hasLiveTextSelection}
         hasSelectedEditor={hasSelectedEditor}
         hideToolbar={hideToolbar}
         l={l}
@@ -819,8 +846,8 @@ function PdfViewer({
           onWheelCapture={thumbnails.handleThumbnailWheelCapture}
           stripExtra={
             <>
-              <button
-                type="button"
+              {exitControl}
+              <IconButton
                 onClick={() => {
                   setMarksOpen(false);
                   thumbnails.setSidebarTab('thumbnails');
@@ -828,18 +855,17 @@ function PdfViewer({
                 }}
                 title={l('页面缩略图', 'Page thumbnails')}
                 aria-label={l('页面缩略图', 'Page thumbnails')}
-                aria-pressed={!marksOpen && thumbnails.sidebarTab === 'thumbnails'}
+                aria-pressed={!thumbnails.thumbnailsCollapsed && !marksOpen && thumbnails.sidebarTab === 'thumbnails'}
                 className={cn(
-                  'inline-flex h-8 w-8 items-center justify-center rounded-[var(--pq-radius-sm)] border transition',
+                  'border transition',
                   !marksOpen && thumbnails.sidebarTab === 'thumbnails' && !thumbnails.thumbnailsCollapsed
                     ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
                     : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
                 )}
               >
                 <Images className="h-4 w-4" strokeWidth={1.8} />
-              </button>
-              <button
-                type="button"
+              </IconButton>
+              <IconButton
                 onClick={() => {
                   setMarksOpen(false);
                   thumbnails.setSidebarTab('outline');
@@ -847,23 +873,23 @@ function PdfViewer({
                 }}
                 title={l('文档目录', 'Document outline')}
                 aria-label={l('文档目录', 'Document outline')}
-                aria-pressed={!marksOpen && thumbnails.sidebarTab === 'outline'}
+                aria-pressed={!thumbnails.thumbnailsCollapsed && !marksOpen && thumbnails.sidebarTab === 'outline'}
                 className={cn(
-                  'inline-flex h-8 w-8 items-center justify-center rounded-[var(--pq-radius-sm)] border transition',
+                  'border transition',
                   !marksOpen && thumbnails.sidebarTab === 'outline' && !thumbnails.thumbnailsCollapsed
                     ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)] '
                     : 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-muted)] hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]',
                 )}
               >
                 <ListTree className="h-4 w-4" strokeWidth={1.8} />
-              </button>
-              {paperId && <button type="button" className="pq-icon-button aria-pressed:text-[var(--pq-accent)]"
+              </IconButton>
+              {paperId && <IconButton className="border border-[var(--pq-border)] aria-pressed:border-[var(--pq-accent-border)] aria-pressed:bg-[var(--pq-accent-bg)] aria-pressed:text-[var(--pq-accent)]"
                 aria-pressed={marksOpen && !thumbnails.thumbnailsCollapsed}
                 aria-label={l('批注与书签','Annotations and bookmarks')} title={l('批注与书签','Annotations and bookmarks')}
                 onClick={() => { setMarksOpen(true); thumbnails.setThumbnailsCollapsed(false); }}
               >
                 <Bookmark aria-hidden="true" className="h-4 w-4" strokeWidth={1.8} />
-              </button>}
+              </IconButton>}
             </>
           }
           contentOverride={
@@ -968,9 +994,9 @@ function PdfViewer({
           })}
 
         </div>
-        {paperId && excerpt && !areaCropActive && annotationsState.editorTool === 'none' && <PdfSelectionActions
+        {paperId && excerpt && annotationHost !== null && !areaCropActive && annotationsState.editorTool === 'none' && <PdfSelectionActions
           paperId={paperId} name={currentPdfName} selection={excerpt} container={containerRef}
-          highlightRef={highlightRef} dismiss={() => setExcerpt(null)}
+          host={annotationHost} highlightRef={highlightRef} dismiss={() => { setExcerpt(null); onDismissAnnotation?.(); }}
           toolbarColor={preset && preset.id !== 'red' ? preset.id : annotationColors.highlight} />}
         <PdfFindBar
           open={findOpen}

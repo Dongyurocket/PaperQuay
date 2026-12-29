@@ -1,3 +1,4 @@
+import { confirmAction } from '../../ui/confirmHost';
 import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -67,6 +68,9 @@ export function AuthorAliasWorkbenchModal({
   const [aliases, setAliases] = useState<AuthorAlias[]>([]);
   const [canonicalDraftByGroup, setCanonicalDraftByGroup] = useState<Record<string, string>>({});
 
+  const [excluded, setExcluded] = useState<Record<string, string[]>>({});
+  const [ignored, setIgnored] = useState<string[]>([]);
+
   const [manualAliasName, setManualAliasName] = useState('');
   const [manualCanonicalName, setManualCanonicalName] = useState('');
   const [manualCanonicalOrcid, setManualCanonicalOrcid] = useState('');
@@ -99,7 +103,11 @@ export function AuthorAliasWorkbenchModal({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setIgnored([]);
+      setExcluded({});
+      return;
+    }
     void loadData();
   }, [open, loadData]);
 
@@ -112,8 +120,9 @@ export function AuthorAliasWorkbenchModal({
 
   const filteredCandidates = useMemo(() => {
     const query = search.trim().toLowerCase();
-    if (!query) return candidates;
-    return candidates.filter((group) => (
+    const visible = candidates.filter((group) => !ignored.includes(`${group.surname}:${group.canonicalSuggestion.canonicalKey}`));
+    if (!query) return visible;
+    return visible.filter((group) => (
       group.surname.toLowerCase().includes(query)
       || group.canonicalSuggestion.canonicalName.toLowerCase().includes(query)
       || group.variants.some((variant) => (
@@ -122,7 +131,7 @@ export function AuthorAliasWorkbenchModal({
         || variant.affiliations.some((aff) => aff.toLowerCase().includes(query))
       ))
     ));
-  }, [candidates, search]);
+  }, [candidates, ignored, search]);
 
   const filteredAliases = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -147,10 +156,10 @@ export function AuthorAliasWorkbenchModal({
       (variant) => variant.name.trim().toLowerCase() === canonicalName.toLowerCase(),
     );
     const canonicalKey = matchedCanonicalVariant?.key || group.canonicalSuggestion.canonicalKey;
-    const canonicalOrcid = matchedCanonicalVariant?.orcid ?? group.canonicalSuggestion.canonicalOrcid ?? null;
+    const canonicalOrcid = (matchedCanonicalVariant ? matchedCanonicalVariant.orcid : group.canonicalSuggestion.canonicalOrcid) ?? null;
 
     const toMerge = group.variants.filter(
-      (variant) => variant.key !== canonicalKey && variant.name.trim().toLowerCase() !== canonicalName.toLowerCase(),
+      (variant) => !excluded[groupKey]?.includes(variant.key) && variant.key !== canonicalKey && variant.name.trim().toLowerCase() !== canonicalName.toLowerCase(),
     );
     if (toMerge.length === 0) {
       setError(l('没有需要合并的其余作者变体。', 'No other variants to merge in this cluster.'));
@@ -159,6 +168,7 @@ export function AuthorAliasWorkbenchModal({
 
     setWorkingKey(groupKey);
     setError('');
+    let merged = 0;
     try {
       for (const variant of toMerge) {
         await upsertAuthorAlias({
@@ -168,6 +178,7 @@ export function AuthorAliasWorkbenchModal({
           canonicalName,
           canonicalOrcid,
         });
+        merged += 1;
       }
       toast.success(l(
         `已合并 ${toMerge.length} 个变体至「${canonicalName}」`,
@@ -176,11 +187,16 @@ export function AuthorAliasWorkbenchModal({
       await loadData();
       notifyMutated();
     } catch (mergeError) {
+      if (merged > 0) {
+        await loadData();
+        notifyMutated();
+        toast.info(l(`已保存 ${merged} 条别名规则。`, `Saved ${merged} alias rules.`));
+      }
       setError(mergeError instanceof Error ? mergeError.message : String(mergeError));
     } finally {
       setWorkingKey(null);
     }
-  }, [canonicalDraftByGroup, l, loadData, notifyMutated]);
+  }, [canonicalDraftByGroup, excluded, l, loadData, notifyMutated]);
 
   const handleAddManualRule = useCallback(async () => {
     const aliasName = manualAliasName.trim();
@@ -220,6 +236,11 @@ export function AuthorAliasWorkbenchModal({
   }, [l, loadData, manualAliasName, manualCanonicalName, manualCanonicalOrcid, notifyMutated]);
 
   const handleDeleteAlias = useCallback(async (aliasKey: string) => {
+    if (!await confirmAction({
+      title: l('删除这条别名规则？', 'Delete this alias rule?'),
+      description: aliasKey.replace(/_/g, ' '),
+      danger: true,
+    })) return;
     setWorkingKey(`delete:${aliasKey}`);
     setError('');
     try {
@@ -459,6 +480,15 @@ export function AuthorAliasWorkbenchModal({
                                 : 'border-[var(--pq-border-soft)] bg-[var(--pq-surface-2)]',
                             )}
                           >
+                            <input type="checkbox" className="mt-1" aria-label={l(`合并 ${variant.name}`, `Merge ${variant.name}`)}
+                              checked={isSelectedCanonical || !excluded[groupKey]?.includes(variant.key)}
+                              disabled={Boolean(workingKey) || isSelectedCanonical}
+                              onChange={(event) => {
+                                const checked = event.currentTarget.checked;
+                                setExcluded((current) => ({ ...current, [groupKey]: checked
+                                  ? (current[groupKey] ?? []).filter((key) => key !== variant.key)
+                                  : [...(current[groupKey] ?? []), variant.key] }));
+                              }} />
                             <div className="min-w-0 flex-1">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <button
@@ -512,10 +542,14 @@ export function AuthorAliasWorkbenchModal({
                           className="pq-input w-full px-2.5 py-1 text-xs"
                         />
                       </div>
+                      <Button size="sm" disabled={Boolean(workingKey)} onClick={() => setIgnored((current) => [...current, groupKey])}>
+                        {l('本次忽略', 'Ignore for now')}
+                      </Button>
                       <Button
                         size="sm"
                         variant="primary"
-                        disabled={Boolean(workingKey) || !canonicalValue.trim()}
+                        disabled={Boolean(workingKey) || !canonicalValue.trim() || !group.variants.some((variant) =>
+                          !excluded[groupKey]?.includes(variant.key) && variant.name.trim().toLowerCase() !== canonicalValue.trim().toLowerCase())}
                         onClick={() => void handleMergeGroup(group)}
                       >
                         {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Check className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -604,26 +638,24 @@ export function AuthorAliasWorkbenchModal({
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-[11px] text-[var(--pq-text-muted)]">{rule.aliasKey}</span>
+                          <span title={rule.aliasKey}>{rule.aliasKey.replace(/_/g, ' ')}</span>
                           <span className="text-[var(--pq-text-faint)]" aria-hidden="true">→</span>
-                          <span className="font-medium text-[var(--pq-text)]">{rule.canonicalName}</span>
+                          <span title={rule.canonicalKey} className="font-medium text-[var(--pq-text)]">{rule.canonicalName}</span>
                           {rule.canonicalOrcid ? (
                             <span className="rounded bg-[var(--pq-info-bg)] px-1.5 py-0.5 text-[11px] text-[var(--pq-info)]">
                               {rule.canonicalOrcid}
                             </span>
                           ) : null}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-[var(--pq-text-faint)]">
-                          {l(`规范键：${rule.canonicalKey}`, `Canonical key: ${rule.canonicalKey}`)}
-                        </div>
+
                       </div>
                       <IconButton
                         size="sm"
                         variant="ghost"
                         disabled={Boolean(workingKey)}
                         onClick={() => void handleDeleteAlias(rule.aliasKey)}
-                        title={l(`删除别名规则 ${rule.aliasKey}`, `Delete alias rule ${rule.aliasKey}`)}
-                        aria-label={l(`删除别名规则 ${rule.aliasKey}`, `Delete alias rule ${rule.aliasKey}`)}
+                        title={l(`删除别名规则 ${rule.aliasKey.replace(/_/g, ' ')}`, `Delete alias rule ${rule.aliasKey.replace(/_/g, ' ')}`)}
+                        aria-label={l(`删除别名规则 ${rule.aliasKey.replace(/_/g, ' ')}`, `Delete alias rule ${rule.aliasKey.replace(/_/g, ' ')}`)}
                       >
                         {deleting
                           ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

@@ -1,7 +1,9 @@
+import { Button } from '../../../ui/button';
 import { useId, useMemo, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LiteraturePaper, TranslatedPdfLanguageChange } from '../../../types/library';
 import { Dialog } from '../../../ui/dialog';
+import { canonicalizeBcp47Language } from '../metadataValidation';
 
 export interface TranslatedPdfLanguageBatchEntry {
   paper: LiteraturePaper;
@@ -31,14 +33,10 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
   const [clear, setClear] = useState(false);
   const [error, setError] = useState('');
   const selected = useMemo(() => entries.filter((entry) => selectedIds.has(entry.attachmentId)), [entries, selectedIds]);
-  let normalizedLanguage = '';
-  if (!clear) {
-    try { normalizedLanguage = Intl.getCanonicalLocales(language.trim())[0] ?? ''; }
-    catch { normalizedLanguage = ''; }
-  }
+  const normalizedLanguage = clear ? null : canonicalizeBcp47Language(language);
   const actualChanges = selected.filter((entry) => clear
     ? entry.language !== null
-    : !normalizedLanguage || entry.language !== normalizedLanguage).length;
+    : Boolean(normalizedLanguage && entry.language !== normalizedLanguage)).length;
   const selectedPaperCount = new Set(entries.map((entry) => entry.paper.id)).size;
 
   return <Dialog open onClose={() => { if (!saving) onClose(); }} size="xl" dismissOnBackdrop={!saving} labelledBy="translated-language-batch-title">
@@ -46,6 +44,7 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
       <h2 id="translated-language-batch-title" className="text-lg font-semibold">
         {l('设置译版语言', 'Set Translated PDF Language')}
       </h2>
+      {!clear && language.trim() && !normalizedLanguage && <p role="alert" className="text-xs text-[var(--pq-danger)]">{l('请输入有效的语言代码，例如 zh-CN。', 'Enter a valid language code such as zh-CN.')}</p>}
       <p className="mt-2 text-sm text-[var(--pq-text-muted)]">
         {l(
           `已选文献 ${selectedPaperCount} 篇 · 译版附件 ${entries.length} 个 · 实际变更 ${actualChanges} 项 · 跳过 ${skippedCount} 篇（无译版）`,
@@ -85,14 +84,14 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
             <option value="ko">{l('韩语 (ko)', 'Korean (ko)')}</option>
           </select>
           <label htmlFor={bcpInputId} className="sr-only">
-            {l('BCP 47 语言标签', 'BCP 47 language tag')}
+            {l('语言代码', 'language code')}
           </label>
           <input
             id={bcpInputId}
             disabled={clear}
             value={language}
             onChange={(event) => { setLanguage(event.target.value); setError(''); }}
-            aria-label={l('BCP 47 语言标签', 'BCP 47 language tag')}
+            aria-label={l('语言代码', 'language code')}
             placeholder={l('例如 zh-CN 或 pt-BR', 'e.g. zh-CN or pt-BR')}
             className="pq-input min-w-32 flex-1 px-3 py-2 text-[13px]"
           />
@@ -154,19 +153,15 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
         </p>
       ) : null}
       <div className="mt-5 flex justify-end gap-2">
-        <button type="button" disabled={saving} onClick={onClose} className="pq-button px-4 py-2 text-sm">
+        <Button size="sm" type="button" disabled={saving} onClick={onClose} className="text-sm">
           {l('取消', 'Cancel')}
-        </button>
-        <button
+        </Button>
+        <Button size="sm" variant="primary"
           type="button"
-          disabled={saving || actualChanges === 0}
+          disabled={saving || actualChanges === 0 || (!clear && !normalizedLanguage)}
           onClick={() => {
             if (actualChanges === 0) return;
-            let target: string | null = null;
-            if (!clear) {
-              try { [target] = Intl.getCanonicalLocales(language.trim()); }
-              catch { setError(l('请输入有效的 BCP 47 语言标签', 'Enter a valid BCP 47 language tag')); return; }
-            }
+            const target = normalizedLanguage;
             setError('');
             void Promise.resolve(onSave(selected.filter((entry) => entry.language !== target).map((entry) => ({
               paperId: entry.paper.id,
@@ -179,13 +174,12 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
                 : l('批量更新译版语言失败，请重试。', 'Failed to update translated PDF languages. Please try again.');
               setError(message);
             });
-          }}
-          className="pq-button-primary px-4 py-2 text-sm disabled:opacity-50"
+          }} className="text-sm"
         >
           {saving
             ? l('保存中…', 'Saving…')
             : l(`保存 ${actualChanges} 项变更`, `Save ${actualChanges} change${actualChanges === 1 ? '' : 's'}`)}
-        </button>
+        </Button>
       </div>
     </div>
   </Dialog>;

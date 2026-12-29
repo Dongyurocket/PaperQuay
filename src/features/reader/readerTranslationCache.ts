@@ -110,12 +110,24 @@ async function resolveDefaultTranslationCacheIdentity(): Promise<TranslationCach
   }
 }
 
+type CacheChangeListener = (item: WorkspaceItem, targetLanguage: string, cleared: boolean) => void;
+const cacheChangeListeners = new Set<CacheChangeListener>();
+
+export function subscribeTranslationCacheChanges(listener: CacheChangeListener) {
+  cacheChangeListeners.add(listener);
+  return () => { cacheChangeListeners.delete(listener); };
+}
+
+function notifyCacheChange(item: WorkspaceItem, targetLanguage: string, cleared: boolean) {
+  for (const listener of cacheChangeListeners) listener(item, targetLanguage, cleared);
+}
+
 export function translationCacheSessionKey(
   item: WorkspaceItem,
   targetLanguage: string,
 ): string {
   const itemKey = item.workspaceId || item.itemKey || item.title || 'document';
-  return `${itemKey}\u0000${targetLanguage.trim()}`;
+  return `${itemKey}\u0000${item.sourceRevision ?? 0}\u0000${targetLanguage.trim()}`;
 }
 
 export interface TranslationCacheRestoreToken {
@@ -155,6 +167,7 @@ export function markTranslationCacheCleared(
 
   clearedTranslationCacheKeys.add(key);
   translationCacheEpochs.set(key, (translationCacheEpochs.get(key) ?? 0) + 1);
+  notifyCacheChange(item, targetLanguage, true);
 }
 
 export function hasTranslationCacheClearedMarker(
@@ -420,12 +433,8 @@ export async function readTranslationCache({
     for (const [blockId, translatedText] of Object.entries(result.translations)) {
       if (!(blockId in mergedTranslations)) {
         mergedTranslations[blockId] = translatedText;
-      }
-    }
-
-    for (const [blockId, sourceHash] of Object.entries(result.sourceHashes)) {
-      if (!(blockId in mergedSourceHashes)) {
-        mergedSourceHashes[blockId] = sourceHash;
+        const sourceHash = result.sourceHashes[blockId];
+        if (sourceHash) mergedSourceHashes[blockId] = sourceHash;
       }
     }
   }
@@ -437,19 +446,7 @@ export async function readTranslationCache({
   };
 }
 
-export async function writeTranslationCache({
-  item,
-  mineruCacheDir,
-  sourceLanguage,
-  targetLanguage,
-  translations,
-  sourceHashes,
-  identity,
-  writeText = defaultWriteText,
-  readText = defaultReadText,
-  resolveFallbackRoot = resolveDefaultTranslationCacheRoot,
-  resolveIdentity = resolveDefaultTranslationCacheIdentity,
-}: {
+interface TranslationCacheWriteOptions {
   item: WorkspaceItem;
   mineruCacheDir: string;
   sourceLanguage: string;
@@ -462,7 +459,37 @@ export async function writeTranslationCache({
   readText?: (path: string) => Promise<string | null>;
   resolveFallbackRoot?: () => Promise<string>;
   resolveIdentity?: () => Promise<TranslationCacheIdentity | null>;
-}): Promise<string | null> {
+}
+
+// A clear spans every model, layout and fallback root for this language. Queue the
+// whole operation by document revision before taking the individual file locks.
+export function writeTranslationCache(options: TranslationCacheWriteOptions): Promise<string | null> {
+  const key = translationCacheSessionKey(options.item, options.targetLanguage);
+  const generation = translationCacheEpochs.get(key) ?? 0;
+  return enqueueTranslationCacheWrite(key, async () => {
+    if ((translationCacheEpochs.get(key) ?? 0) !== generation) return null;
+    const savedPath = await saveTranslationFiles(options);
+    if (savedPath && (translationCacheEpochs.get(key) ?? 0) === generation) {
+      clearTranslationCacheClearedMarker(options.item, options.targetLanguage);
+      notifyCacheChange(options.item, options.targetLanguage, false);
+    }
+    return savedPath;
+  });
+}
+
+async function saveTranslationFiles({
+  item,
+  mineruCacheDir,
+  sourceLanguage,
+  targetLanguage,
+  translations,
+  sourceHashes,
+  identity,
+  writeText = defaultWriteText,
+  readText = defaultReadText,
+  resolveFallbackRoot = resolveDefaultTranslationCacheRoot,
+  resolveIdentity = resolveDefaultTranslationCacheIdentity,
+}: TranslationCacheWriteOptions): Promise<string | null> {
   const primaryRoot = normalizeCacheRoot(mineruCacheDir);
 
   if (!primaryRoot) {
@@ -481,14 +508,12 @@ export async function writeTranslationCache({
     targetLanguage,
     resolvedIdentity,
   );
-  const sessionKey = translationCacheSessionKey(item, targetLanguage);
-  const generationAtWriteStart = translationCacheEpochs.get(sessionKey) ?? 0;
 
   // 同一缓存文件的写入都走这把进程内锁：锁内先读回磁盘上的旧译文，按块
   // 合并后再写，因此全文翻译进度、单块重译和文库页翻译并发写入时不会互相
   // 覆盖。限制：锁只覆盖当前渲染进程；多窗口或独立 MCP 进程同时写同一文件
   // 时，原子替换只能保证文件不撕裂，后写者仍可能覆盖先写者刚写入的块。
-  const savedPath = await enqueueTranslationCacheWrite(primaryPath, async () => {
+  return enqueueTranslationCacheWrite(primaryPath, async () => {
     // 用户刚清除缓存且磁盘删除失败时，会话清除标记仍在；此时不要把旧文件
     // 合并回来，否则下一次翻译会把刚清除的旧译文重新写进缓存。
     const existingCache = hasTranslationCacheClearedMarker(item, targetLanguage)
@@ -613,15 +638,6 @@ export async function writeTranslationCache({
       }
     }
   });
-
-  // 成功写入（含备用目录和“已有完整缓存”）说明清除后的新基线已经建立，
-  // 后续恢复可以正常读取这份缓存。若这次写入期间用户点了清除（generation
-  // 已变化），保留清除标记：本次写入发生在清除之前，不能解除屏蔽。
-  if ((translationCacheEpochs.get(sessionKey) ?? 0) === generationAtWriteStart) {
-    clearTranslationCacheClearedMarker(item, targetLanguage);
-  }
-
-  return savedPath;
 }
 
 export interface TranslationCacheDeleteFailure {
@@ -634,16 +650,7 @@ export interface TranslationCacheDeleteResult {
   failed: TranslationCacheDeleteFailure[];
 }
 
-export async function deleteTranslationCache({
-  item,
-  mineruCacheDir,
-  targetLanguage,
-  identity,
-  deleteText = defaultDeleteText,
-  listFiles = defaultListTranslationCacheFiles,
-  resolveFallbackRoot = resolveDefaultTranslationCacheRoot,
-  resolveIdentity = resolveDefaultTranslationCacheIdentity,
-}: {
+interface TranslationCacheDeleteOptions {
   item: WorkspaceItem;
   mineruCacheDir: string;
   targetLanguage: string;
@@ -652,11 +659,24 @@ export async function deleteTranslationCache({
   listFiles?: (directory: string) => Promise<string[]>;
   resolveFallbackRoot?: () => Promise<string>;
   resolveIdentity?: () => Promise<TranslationCacheIdentity | null>;
-}): Promise<TranslationCacheDeleteResult> {
-  // 先记录会话清除状态：即使接下来的磁盘删除失败，恢复流程也不能把用户
-  // 刚清除的旧译文重新读回来。
-  markTranslationCacheCleared(item, targetLanguage);
+}
 
+export function deleteTranslationCache(options: TranslationCacheDeleteOptions): Promise<TranslationCacheDeleteResult> {
+  const key = translationCacheSessionKey(options.item, options.targetLanguage);
+  markTranslationCacheCleared(options.item, options.targetLanguage);
+  return enqueueTranslationCacheWrite(key, () => deleteTranslationFiles(options));
+}
+
+async function deleteTranslationFiles({
+  item,
+  mineruCacheDir,
+  targetLanguage,
+  identity,
+  deleteText = defaultDeleteText,
+  listFiles = defaultListTranslationCacheFiles,
+  resolveFallbackRoot = resolveDefaultTranslationCacheRoot,
+  resolveIdentity = resolveDefaultTranslationCacheIdentity,
+}: TranslationCacheDeleteOptions): Promise<TranslationCacheDeleteResult> {
   const result: TranslationCacheDeleteResult = { deletedPaths: [], failed: [] };
   const primaryRoot = normalizeCacheRoot(mineruCacheDir);
 
@@ -698,12 +718,6 @@ export async function deleteTranslationCache({
   }
 
   for (const candidatePath of candidatePaths) {
-    // 清除期间如果已有新译文成功落盘，它会解除会话标记并建立新基线；
-    // 此时继续删除会破坏刚写入的译文，保留新缓存即可。
-    if (!hasTranslationCacheClearedMarker(item, targetLanguage)) {
-      break;
-    }
-
     try {
       // 与写入共用同一把路径锁：已经排队的写入先落盘，然后由删除覆盖，
       // 避免一次清除被更早发起的进度写入重新创建文件。

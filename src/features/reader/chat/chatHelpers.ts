@@ -1,14 +1,13 @@
 import {
-  useCallback,
   useEffect,
   useState,
   type Dispatch,
   type ReactNode,
   type SetStateAction,
 } from 'react';
-import { useLocaleText } from '../../../i18n/uiLanguage';
+export { useLocaleText as useReaderChatLocaleText } from '../../../i18n/uiLanguage';
 import type { RagAggregateStatus } from '../../../services/ragIndexStatus';
-import type { DocumentChatAttachment, ModelReasoningEffort } from '../../../types/reader';
+import type { DocumentChatAttachment } from '../../../types/reader';
 import { isPaneResizeActive, RESIZE_END_EVENT } from '../../../ui/paneResizeSession';
 
 export interface QaScopePaperOption {
@@ -25,15 +24,6 @@ export const CHAT_COMPOSER_COMPACT_WIDTH = 540;
 export const CHAT_COMPOSER_ULTRA_COMPACT_WIDTH = 360;
 export const CHAT_COMPOSER_MAX_TEXTAREA_HEIGHT = 240;
 export const CHAT_AUTO_SCROLL_BOTTOM_THRESHOLD = 96;
-
-export const REASONING_EFFORT_LABELS: Record<ModelReasoningEffort, { zh: string; en: string }> = {
-  auto: { zh: '自动', en: 'Auto' },
-  low: { zh: '低', en: 'Low' },
-  medium: { zh: '中', en: 'Medium' },
-  high: { zh: '高', en: 'High' },
-  xhigh: { zh: '极高', en: 'XHigh' },
-  max: { zh: '最高', en: 'Max' },
-};
 
 export const AT_DIRECTIVE_HINTS = [
   { token: '@page 1', zh: '注入第 N 页原文（如 @page 3 或 @page 2-4）', en: 'Pin page N text (e.g. @page 3 or @page 2-4)' },
@@ -103,91 +93,6 @@ export function observeComposerWidth(
     observer?.disconnect();
     window.removeEventListener(RESIZE_END_EVENT, finishPaneResize);
   };
-}
-
-const READER_CHAT_ZH_COPY: Record<string, string> = {
-  Recent: '最近',
-  'Collapse history': '收起历史记录',
-  'Untitled Chat': '未命名对话',
-  'Delete chat': '删除对话',
-  'No chat history yet. Create a new chat to get started.': '还没有问答历史。创建新对话后即可开始。',
-  'Resize history sidebar': '调整历史侧栏宽度',
-  'New Chat': '新对话',
-  'Choose QA model': '选择问答模型',
-  'Dock back to sidebar': '停靠回侧边栏',
-  'Open as floating window': '弹出为浮动窗口',
-  History: '历史记录',
-  'Collapse sidebar': '收起侧边栏',
-  'Start document chat': '开始文档问答',
-  'Ask directly, or attach selected text, images, files, or screenshots first.':
-    '可以直接提问，也可以先附加选中文本、图片、文件或截图。',
-  Assistant: '助手',
-  You: '你',
-  'Save as note': '保存为笔记',
-  Save: '保存',
-  'Generating visual preview...': '正在生成可视化预览...',
-  'Thinking...': '正在思考...',
-  'Model is replying...': '模型回复中...',
-  'Add images': '添加图片',
-  'Add files': '添加文件',
-  'Capturing...': '截图中...',
-  Screenshot: '截图',
-  'Quote selection': '引用选中内容',
-  'Turn off RAG for this chat': '关闭本次问答 RAG',
-  'Turn on RAG for this chat': '开启本次问答 RAG',
-  'Turn off HTML preview replies': '关闭 HTML 预览回答',
-  'Turn on HTML preview replies': '开启 HTML 预览回答',
-  'Reasoning effort': '思考强度',
-  'QA reasoning effort': '问答思考强度',
-  'More actions': '更多操作',
-  'Remove attachment': '移除附件',
-  'Ask a question. Press Enter to send and Shift+Enter for a new line.':
-    '输入问题。按 Enter 发送，Shift+Enter 换行。',
-  'Load document blocks before asking questions for more accurate answers.':
-    '先加载文档结构块，可获得更准确的回答。',
-  Replying: '回复中',
-  Send: '发送',
-  'Responses try local RAG first, then fall back to document content.':
-    '回答会优先尝试本地 RAG，然后回退到文档内容。',
-  'Responses use the document content directly.': '回答会直接使用文档内容。',
-  'Load structured blocks first for better answers.': '先加载结构化内容，可获得更好的回答。',
-  'Enter to send · Shift+Enter for a new line': 'Enter 发送 · Shift+Enter 换行',
-};
-
-function translateReaderChatEnglish(english: string): string | null {
-  const mapped = READER_CHAT_ZH_COPY[english];
-
-  if (mapped) {
-    return mapped;
-  }
-
-  const currentModelPrefix = 'Current model: ';
-  if (english.startsWith(currentModelPrefix)) {
-    return `当前模型：${english.slice(currentModelPrefix.length)}`;
-  }
-
-  const pageMatch = english.match(/^Page (\d+)$/);
-  if (pageMatch) {
-    return `第 ${pageMatch[1]} 页`;
-  }
-
-  return null;
-}
-
-export function useReaderChatLocaleText(): ReaderChatLocaleText {
-  const rawLocaleText = useLocaleText();
-  const locale = rawLocaleText('zh-CN', 'en-US');
-
-  return useCallback(
-    (zh: string, en: string) => {
-      if (locale === 'en-US') {
-        return en;
-      }
-
-      return translateReaderChatEnglish(en) ?? zh;
-    },
-    [locale],
-  );
 }
 
 export function isNearScrollBottom(element: HTMLElement, threshold = CHAT_AUTO_SCROLL_BOTTOM_THRESHOLD) {

@@ -133,7 +133,8 @@ test('discovery and duplicate dialogs expose citing papers and primary choice wi
 test('matrix restores source page zero and retries exact failures only',async () => {
   assert.deepEqual(ui.retryTargets([cell,{...cell,status:'error',columnId:'y'},{...cell,status:'error',paperId:'b'}]),
     [{paperIds:['a'],columnIds:['y']},{paperIds:['b'],columnIds:['x']}]);
-  await mount('ComparisonMatrixModal',{paperIds:['a','b']});
+  let closed = 0;
+  await mount('ComparisonMatrixModal',{paperIds:['a','b'], onClose: () => { closed++; }});
   await audit();
   const select = document.querySelector('select')!;
   await act(async () => {
@@ -142,10 +143,34 @@ test('matrix restores source page zero and retries exact failures only',async ()
   });
   await audit();
   const jumps:unknown[] = [];
+  await click('Data');
+  assert.equal(document.activeElement?.tagName, 'TEXTAREA');
+  await act(async () => {
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true, cancelable:true}));
+  });
+  assert.equal(document.querySelector('textarea'), null);
+  assert.equal(document.activeElement?.textContent, 'Data');
+  assert.equal(closed, 0);
   window.addEventListener((mod.exports as {JUMP_TO_NOTE_ANCHOR_EVENT:string}).JUMP_TO_NOTE_ANCHOR_EVENT,(e:CustomEvent) => jumps.push(e.detail),{once:true});
-  await click('第 1 页 / b1');
+  assert.ok(!document.body.textContent?.includes(cell.blockId));
+  await click('第 1 页');
+  assert.equal((jumps[0] as typeof cell).blockId, cell.blockId);
   assert.equal((jumps[0] as typeof cell).pageIndex,0);
   assert.equal((jumps[0] as {targetPaperId:string}).targetPaperId,'native-library:a');
+  assert.equal(closed, 1);
+});
+
+test('matrix can be created from one selected paper by choosing another in the dialog', async () => {
+  await act(async () => root.render(null));
+  await mount('ComparisonMatrixModal', {paperIds:['b']});
+  const create = [...document.querySelectorAll('button')].find(button => button.textContent === '创建矩阵')!;
+  const [first, second] = document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  assert.equal(create.disabled, true);
+  assert.equal(second.checked, true);
+  await act(async () => first.click());
+  assert.equal(create.disabled, false);
+  await act(async () => create.click());
+  assert.deepEqual(calls.filter(call => call.command === 'matrix_create').at(-1)?.args.paperIds, ['b','a']);
 });
 
 test('PDF actions save SQLite geometry and ADR anchor cards, sidebar jumps to bookmarks',async () => {
@@ -249,7 +274,7 @@ test('matrix saves manual evidence and cancels the exact ten-paper extraction ru
   responses.matrix_extract_cells = new Promise(resolve => { finish=resolve; });
   await mount('ComparisonMatrixModal',{paperIds});
   await click('创建矩阵');
-  assert.deepEqual(calls.find(c => c.command === 'matrix_create')?.args.paperIds,paperIds);
+  assert.deepEqual(calls.filter(c => c.command === 'matrix_create').at(-1)?.args.paperIds,paperIds);
   await click('开始抽取');
   const runId = calls.find(c => c.command === 'matrix_extract_cells')?.args.runId;
   assert.ok(runId);

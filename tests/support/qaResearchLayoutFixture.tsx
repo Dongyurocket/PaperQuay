@@ -16,20 +16,21 @@ function Fixture() {
   const scenario = params.get('scenario') || 'status';
   const [input, setInput] = useState(scenario === 'slash' ? '/' : '');
   const [skill, setSkill] = useState<string | null>(scenario === 'default' || scenario === 'slash' ? null : 'forensic-audit');
+  const [paperIds, setPaperIds] = useState<string[]>([]);
   const [scope, setScope] = useState<ReaderQaScopeMode>('current');
   useEffect(() => { document.documentElement.dataset.qaFixtureReady = 'true'; }, []);
   const chatProps = {
-    sessions: [], selectedSessionId: 'fixture', messages: [researchMessage], input,
+    sessions: [], selectedSessionId: 'fixture', messages: scenario === 'empty' ? [] : [researchMessage], input,
     loading: false, error: '', hasBlocks: true, selectedExcerpt: null, attachments: [],
     qaModelPresets: [{ id: 'local', label: 'Local test model', baseUrl: 'https://example.test/v1', apiKey: '', model: 'test', apiMode: 'chat_completions' as const }],
     selectedQaPresetId: 'local', qaRagEnabled: true, qaRetrievalMode: 'single' as const,
     retrievalRound: 0, retrievalMaxRounds: 0, retrievalSteps: [], retrievalCitations: [], retrievalTrace: null,
-    qaScopeMode: scope, qaScopePaperIds: [], qaScopePaperOptions: [],
+    qaScopeMode: scope, qaScopePaperIds: paperIds, qaScopePaperOptions: [{id: 'p1', title: 'Fixture paper'}],
     qaQuickTemplates: ['methods', 'limitations', 'derive', 'compare', 'critique'].map((command) => ({ id: command, command: `/${command}`, label: command, prompt: command })),
     qaAnswerRenderMode: 'markdown' as const, qaReasoningEffort: 'auto' as const, screenshotLoading: false,
     activeResearchSkillId: skill, onSelectResearchSkill: setSkill, onInputChange: setInput,
     onSubmit: noop, onQaPresetChange: noop, onQaRagEnabledChange: noop, onQaRetrievalModeChange: noop,
-    onQaScopeChange: setScope, onQaAnswerRenderModeChange: noop, onQaReasoningEffortChange: noop,
+    onQaScopeChange: (mode: ReaderQaScopeMode, ids: string[]) => { setScope(mode); setPaperIds(ids); }, onQaAnswerRenderModeChange: noop, onQaReasoningEffortChange: noop,
     onSessionCreate: noop, onSessionSelect: noop, onSessionDelete: noop, onAppendSelectedExcerpt: noop,
     onSelectImageAttachments: noop, onSelectFileAttachments: noop, onCaptureScreenshot: noop, onRemoveAttachment: noop,
     onCitationClick: noop, onDetachAssistant: noop, onAttachAssistant: noop,

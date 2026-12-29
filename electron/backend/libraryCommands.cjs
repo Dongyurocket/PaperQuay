@@ -9,7 +9,6 @@ const { paperMatches, sortPapers } = require('./libraryStore.cjs');
 const { cleanString, ensureFile, fileNameFromPath, hashFile, id, isPdf, now, safeFileName } = require('./utils.cjs');
 const { DEFAULT_JSON_MAX_BYTES, DEFAULT_JSON_TIMEOUT_MS, resolveLimit } = require('./httpIO.cjs');
 const { resolveTranslatedPdfStorageDir } = require('./translatedPdfAttachments.cjs');
-const { isRealManagedFilePath } = require('./pdfAssetGovernance.cjs');
 const { mergeAndValidateLibraryNamingSettings } = require('../shared/pdfNamingEngine.cjs');
 const { findDuplicatePaper, buildImportedAttachmentFileName, applyPaperMetadataPatch, buildImportedPaperRecord } = require('../shared/libraryDomain.cjs');
 const { normalizePaperTier } = require('./metadataValidation.cjs');
@@ -20,8 +19,8 @@ const {
   emitLibraryReferenceProgress,
   fetchCrossrefReferences,
 } = require('./libraryMetadata.cjs');
-const { createLibraryAttachmentCommands } = require('./libraryAttachments.cjs');
-const { createLibraryCategoryCommands } = require('./libraryCategories.cjs');
+const { createLibraryAttachmentCommands, managedFilesForDeletion } = require('./libraryAttachments.cjs');
+const { createLibraryCategoryCommands, normalizeCategoryIds, validatedUserCategoryIds } = require('./libraryCategories.cjs');
 const { sanitizeAndValidateLibrarySettingsInput } = require('./appSettingsCommands.cjs');
 const { createMetadataStoreWithOpenAlexSecret, migrateLegacyOpenAlexApiKey } = require('./appSettings.cjs');
 const { createPaperRagLock } = require('./ragMembership.cjs');
@@ -30,7 +29,6 @@ const {
   paperMatchesMineruStatusFilter,
   withPaperRagLocks,
 } = require('./mineruCacheCommands.cjs');
-
 const { comparablePath } = require('../shared/pathUtils.cjs');
 
 const DEFAULT_PDF_IMPORT_MAX_BYTES = 512 * 1024 * 1024;
@@ -184,6 +182,7 @@ function createLibraryCommands(context) {
   const maxImportBytes = resolveLimit(context.importLimits?.maxPdfBytes, DEFAULT_PDF_IMPORT_MAX_BYTES);
   const scheduleCrossrefFetch = createConcurrencyLimiter(CROSSREF_CONCURRENCY);
   const readCurrentSettings = () => (typeof store.loadSettings === 'function' ? store.loadSettings() : store.load().settings);
+
   const metadataStore = createMetadataStoreWithOpenAlexSecret({ appSettings, store });
 
   const cleanupPaperQaSessions = async (paperId) => {
@@ -452,8 +451,7 @@ function createLibraryCommands(context) {
     },
 
     /**
-     * 批量收藏/移动分类：一个命令、一个事务，避免全选后逐篇 IPC。
-     * 任一条目失败时整批回滚（与单篇命令相同的版本/存在性校验）。
+     * 批量更新在同一事务中完成，只移除直接分类关系。
      * @param {{ request?: Record<string, any> }} args
      */
     async library_batch_update_papers({ request = {} }) {
@@ -464,38 +462,46 @@ function createLibraryCommands(context) {
 
       const favorite = typeof request.isFavorite === 'boolean' ? request.isFavorite : undefined;
       const addCategoryId = cleanString(request.addCategoryId);
+      const removeCategoryId = cleanString(request.removeCategoryId);
+      if (addCategoryId && removeCategoryId === addCategoryId) throw new Error('Conflicting category changes');
       const hasTier = Object.prototype.hasOwnProperty.call(request, 'tier') && request.tier !== undefined;
       const normalizedTier = hasTier ? normalizePaperTier(request.tier) : undefined;
-      if (favorite === undefined && !addCategoryId && !hasTier) {
-        throw new Error('isFavorite, addCategoryId, or tier is required');
+      if (favorite === undefined && !addCategoryId && !removeCategoryId && !hasTier) {
+        throw new Error('isFavorite, addCategoryId, removeCategoryId, or tier is required');
       }
-      if (addCategoryId) {
-        const category = store.getCategory(addCategoryId);
+      for (const categoryId of [addCategoryId, removeCategoryId].filter(Boolean)) {
+        const category = store.getCategory(categoryId);
         if (!category || category.isSystem) {
-          throw new Error(`Invalid user category: ${addCategoryId}`);
+          throw new Error(`Invalid user category: ${categoryId}`);
         }
       }
 
+      const skipped = new Set();
       const papers = store.applyPaperChanges({
         requireVersion: false,
         changes: paperIds.map((paperId) => ({
           paperId,
           change(paper) {
+            if (removeCategoryId && !paper.categoryIds.includes(removeCategoryId) && !addCategoryId && !hasTier && favorite === undefined) {
+              skipped.add(paperId);
+              return false;
+            }
             if (favorite !== undefined) paper.isFavorite = favorite;
             if (addCategoryId && !paper.categoryIds.includes(addCategoryId)) {
               paper.categoryIds.push(addCategoryId);
             }
+            if (removeCategoryId) {
+              paper.categoryIds = paper.categoryIds.filter(id => id !== removeCategoryId);
+            }
             if (hasTier) paper.tier = normalizedTier;
           },
         })),
-      });
+      }).filter(paper => !skipped.has(paper.id));
       return { papers, updated: papers.length };
     },
 
     /**
-     * 批量删除：先算出可安全清理的托管文件，再在单事务里删除记录，最后清理文件
-     * 与 RAG 索引。事务失败时文件尚未删除（不会出现“记录还在、PDF 已没了”）；
-     * 文件删除与 RAG 清理是 best-effort，失败只上报不回滚文献删除。
+     * 提交删除事务后清理独占托管文件与 RAG 索引，清理失败单独上报。
      * @param {{ request?: Record<string, any> }} args
      */
     async library_batch_delete_papers({ request = {} }) {
@@ -503,27 +509,13 @@ function createLibraryCommands(context) {
       if (paperIds.length === 0) return { deleted: 0, ragFailures: [], fileFailures: [] };
 
       let papers = [];
-      const managedFiles = [];
+      let managedFiles = [];
       let deleted = 0;
       const ragFailures = [];
       await withPaperRagLocks(withPaperRagLock, paperIds, async () => {
         papers = paperIds.map((paperId) => store.getPaper(paperId)).filter(Boolean);
-        if (request.deleteFiles && papers.length > 0) {
-          const settings = readCurrentSettings();
-          const batchPaperIdSet = new Set(paperIds);
-          const seenManagedPaths = new Set();
-          for (const paper of papers) {
-            for (const attachment of paper.attachments) {
-              if (!attachment?.storedPath) continue;
-              const pathKey = comparablePath(attachment.storedPath);
-              if (seenManagedPaths.has(pathKey)) continue;
-              const sharedWithSurviving = store.findAttachmentsByStoredPath(attachment.storedPath).some((entry) => !batchPaperIdSet.has(entry.paperId));
-              if (attachment.ownership !== 'external' && !sharedWithSurviving && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
-                seenManagedPaths.add(pathKey);
-                managedFiles.push(attachment.storedPath);
-              }
-            }
-          }
+        if (request.deleteFiles === true && papers.length > 0) {
+          managedFiles = await managedFilesForDeletion(papers, store, readCurrentSettings(), appPaths);
         }
         deleted = store.deletePapers(paperIds);
         invalidateAttachmentAvailability();
@@ -725,12 +717,23 @@ function createLibraryCommands(context) {
       const hasExpectedSourceRevision = rawExpectedSourceRevision !== undefined && rawExpectedSourceRevision !== null;
       const isAiSummaryUpdate = Object.prototype.hasOwnProperty.call(request, 'aiSummary') && request.aiSummary !== undefined;
 
-      if (hasExpectedUpdatedAt || hasExpectedSourceRevision || isAiSummaryUpdate) {
+      const guardsCategories = request.expectedCategoryIds !== undefined || request.categoryIds !== undefined;
+      if (typeof store.applyPaperChange === 'function' || guardsCategories || hasExpectedUpdatedAt || hasExpectedSourceRevision || isAiSummaryUpdate) {
         return store.applyPaperChange({
           paperId: request.paperId,
-          ...(hasExpectedUpdatedAt ? { expectedUpdatedAt, requireVersion: true } : {}),
+          expectedUpdatedAt,
+          requireVersion: guardsCategories || hasExpectedUpdatedAt,
           ...(hasExpectedSourceRevision ? { expectedSourceRevision: rawExpectedSourceRevision } : {}),
           change(paper) {
+            if (guardsCategories) {
+              const expected = new Set(normalizeCategoryIds(request.expectedCategoryIds));
+              if (paper.categoryIds.length !== expected.size || paper.categoryIds.some(id => !expected.has(id))) {
+                throw Object.assign(new Error('PAPER_CONFLICT: paper categories changed. Reload the paper.'), { code: 'PAPER_CONFLICT' });
+              }
+              if (request.categoryIds !== undefined) {
+                paper.categoryIds = validatedUserCategoryIds(store, request.categoryIds);
+              }
+            }
             updatePaperFields(paper);
           },
         });
@@ -747,22 +750,11 @@ function createLibraryCommands(context) {
     async library_delete_paper({ request }) {
       const targetPaperId = cleanString(request.paperId);
       let paper = null;
-      const managedFilesToDelete = [];
+      let managedFilesToDelete = [];
       await withPaperRagLock(targetPaperId, async () => {
         paper = store.getPaper(targetPaperId);
-        if (request.deleteFiles && paper) {
-          const settings = readCurrentSettings();
-          const seen = new Set();
-          for (const attachment of paper.attachments) {
-            if (!attachment?.storedPath) continue;
-            const key = comparablePath(attachment.storedPath);
-            if (seen.has(key)) continue;
-            const shared = store.findAttachmentsByStoredPath(attachment.storedPath).some((e) => e.paperId !== paper.id);
-            if (attachment.ownership !== 'external' && !shared && await isRealManagedFilePath(attachment.storedPath, settings, appPaths)) {
-              seen.add(key);
-              managedFilesToDelete.push(attachment.storedPath);
-            }
-          }
+        if (request.deleteFiles === true && paper) {
+          managedFilesToDelete = await managedFilesForDeletion([paper], store, readCurrentSettings(), appPaths);
         }
         store.deletePaper(targetPaperId);
         invalidateAttachmentAvailability();

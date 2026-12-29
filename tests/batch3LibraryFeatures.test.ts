@@ -326,6 +326,8 @@ test('LIB-03/1: libraryPaper distinguishes standard vs sbs translated PDFs so sb
   });
   assert.equal(removedStandard.phase, 'idle');
   assert.equal(removedStandard.canStart, true);
+  assert.equal(removedStandard.hasTranslatedPdf, true);
+  assert.equal(removedStandard.hasSideBySide, true);
 });
 
 test('LIB-03/2: RetainPdfTranslationPanel refreshes status on transitions, shows rerender/sbs when installed-but-stopped, and invokes onChanged after sbs', async (t) => {
@@ -400,7 +402,7 @@ test('LIB-03/2: RetainPdfTranslationPanel refreshes status on transitions, shows
   const getButtons = () => [...view.container.querySelectorAll('button')] as HTMLButtonElement[];
   const buttons = () => getButtons().map((b) => b.textContent?.trim() ?? '');
   assert.ok(buttons().some((label) => label.includes('下载双栏对照 PDF')), 'side-by-side button visible when installed');
-  assert.ok(buttons().some((label) => label.includes('原地重渲染')), 'rerender button visible when installed');
+  assert.ok(buttons().some((label) => label.includes('仅重新排版渲染')), 'rerender button visible when installed');
   assert.ok(buttons().some((label) => label.includes('按当前设置重跑')), 'rerun button visible when installed');
   const initialStatusCalls = statusCalls;
 
@@ -496,7 +498,8 @@ test('LIB-03/3 & LIB-08/2: useMetadataJobs uses replace semantics for manual Rep
         export const addLibraryAttachment = (req) => globalThis.__pqB3JobsMocks.addAttachment(req);
         export const removeLibraryAttachment = async () => null;
         export const selectLibraryPdfFiles = async () => [];
-        export const setLibraryPaperCategories = async () => null;
+        export const setLibraryPaperCategories = async () => { throw new Error('Unexpected second category write'); };
+        export const getLibraryPaper = async () => ({ id: 'legacy', updatedAt: 123, categoryIds: ['initial'] });
         export const updateLibraryPaper = (req) => globalThis.__pqB3JobsMocks.updatePaper(req);
         export const updateTranslatedPdfLanguages = async () => ({ changedCount: 0, papers: [] });
       `,
@@ -610,6 +613,13 @@ test('LIB-03/3 & LIB-08/2: useMetadataJobs uses replace semantics for manual Rep
     tier: 'T1',
   });
   assert.equal(nativeEvents.at(-1)?.tier, 'T1');
+  const writesBefore = updatePaperCalls.length;
+  await act(async () => {
+    await latestJobs.handleSavePaper({ paperId: 'legacy', title: 'Unified edit', expectedUpdatedAt: 123 }, []);
+  });
+  assert.deepEqual(updatePaperCalls.slice(writesBefore), [{
+    paperId: 'legacy', title: 'Unified edit', expectedUpdatedAt: 123, expectedCategoryIds: ['initial'], categoryIds: [],
+  }]);
 });
 
 // ============================================================================
@@ -1187,7 +1197,7 @@ test('LIB-07/2: LiteratureCategorySidebar puts Smart Views above user categories
   assert.deepEqual(Array.from(axeResult.incomplete), []);
 });
 
-test('LIB-07/3: LiteraturePaperDetails renders 1-click Tier selector in header and LiteratureToolbar exposes sortBy tier', async (t) => {
+test('LIB-07/3: LiteraturePaperDetails renders compact Tier selector in header and LiteratureToolbar exposes sortBy tier', async (t) => {
   currentLocale = 'zh-CN';
   const savedRequests: any[] = [];
 
@@ -1237,17 +1247,19 @@ test('LIB-07/3: LiteraturePaperDetails renders 1-click Tier selector in header a
   });
   t.after(() => detailsView.unmount());
 
-  const t1Btn = detailsView.container.querySelector('[data-paper-tier-option="T1"]') as HTMLButtonElement | null;
-  assert.ok(t1Btn, '1-click T1 button must render in paper details header');
-  assert.equal(t1Btn.getAttribute('aria-pressed'), 'false');
-  await act(async () => { t1Btn.click(); });
+  const selector = detailsView.container.querySelector<HTMLSelectElement>('select[data-paper-tier-selector]');
+  assert.ok(selector, 'Tier selector must render in paper details header');
+  assert.equal(selector.value, '');
+  async function chooseTier(value: string) {
+    await act(async () => {
+      selector!.value = value;
+      selector!.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    });
+  }
+  await chooseTier('T1');
   assert.deepEqual(savedRequests[0], { paperId: 'p-tier', expectedUpdatedAt: 999, tier: 'T1' });
-  assert.equal(detailsView.container.querySelector('[data-paper-tier-option="T1"]')?.getAttribute('aria-pressed'), 'true');
-
-  // Clicking active T1 clears tier back to null in 1 click.
-  await act(async () => {
-    (detailsView.container.querySelector('[data-paper-tier-option="T1"]') as HTMLButtonElement).click();
-  });
+  assert.equal(selector.value, 'T1');
+  await chooseTier('');
   assert.deepEqual(savedRequests[1], { paperId: 'p-tier', expectedUpdatedAt: 1000, tier: null });
 
   // Run axe-core on the details header tier selector -> 0 violations (including label-content-name-mismatch).
@@ -1341,7 +1353,7 @@ test('LIB-07/4: LiteratureLibraryView restores Smart View category/search, clear
         export const updateSavedLibraryView = async (r) => r;
       `,
       ImportConfirmationDialog: 'export default function ImportConfirmationDialog() { return null; }',
-      LibraryConfirmDialog: 'export default function LibraryConfirmDialog() { return null; }',
+      PdfQualityPanel: 'export function PdfBatchQualityDialog() { return null; }',
       LibraryTextInputDialog: 'export default function LibraryTextInputDialog() { return null; }',
       LiteratureCategorySidebar: `
         export default function LiteratureCategorySidebar(props) {
@@ -1374,7 +1386,7 @@ test('LIB-07/4: LiteratureLibraryView restores Smart View category/search, clear
       useLibraryCatalog: `
         import React from 'react';
         export function useLibraryCatalog() {
-          const p1 = { id: 'p1', title: 'Alpha Paper', tier: null, updatedAt: 42, categoryIds: [], authors: [], tags: [], attachments: [], keywords: [], ragEnabled: true };
+          const p1 = { id: 'p1', title: 'Alpha Paper', tier: null, updatedAt: 42, categoryIds: ['c-aero'], authors: [], tags: [], attachments: [], keywords: [], ragEnabled: true };
           const [selectedCategoryId, setSelectedCategoryId] = React.useState('all');
           const [searchQuery, setSearchQuery] = React.useState('');
           const [filters, setFilters] = React.useState({ favorite: false, recentlyRead: false, tagIds: [], tagMatchMode: 'any', excludeTagIds: [], tiers: [], yearFrom: null, yearTo: null, itemTypes: [], readStatus: null, hasPdf: false, hasTranslatedPdf: false, missingFile: false, hasSummary: false, mineruParsed: false, source: '', ragMembership: 'all', ragStatus: 'all' });
@@ -1388,7 +1400,8 @@ test('LIB-07/4: LiteratureLibraryView restores Smart View category/search, clear
             papersRef: { current: [p1] }, ragStatusAvailable: true, papersLoadingMore: false,
             paperStatuses: {}, loading: false, papersRefreshing: false, statusMessage: '', error: '',
             searchQuery, setSearchQuery, selectedPaperId: 'p1', setSelectedPaperId: () => {},
-            selectedCategoryId, selectedPaper: p1, libraryStorageDir: '', mineruIdKey: '', mineruPaperIds: [],
+            selectedCategoryId, selectedCategory: categories.find(c => c.id === selectedCategoryId),
+            selectedPaper: p1, libraryStorageDir: '', mineruIdKey: '', mineruPaperIds: [],
             paperSort, setPaperSort, filters, setFilters, libraryTags: [],
             refreshAll: async () => {}, loadMorePapers: async () => {},
             handleSelectCategory: (id) => setSelectedCategoryId(id),
@@ -1482,6 +1495,19 @@ test('LIB-07/4: LiteratureLibraryView restores Smart View category/search, clear
   assert.ok(t2MenuItem, 'Paper context menu must expose 1-click Tier options');
   await act(async () => { t2MenuItem.click(); });
   assert.deepEqual(tierCalls, [['p1', 'T2']]);
+  await act(async () => {
+    latestListProps.onPaperContextMenu(
+      { preventDefault() {}, stopPropagation() {}, clientX: 50, clientY: 50 }, latestListProps.papers[0],
+    );
+  });
+  const actions = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+  assert.ok(actions.some(button => button.textContent?.includes('永久删除文献')));
+  const remove = actions.find(button => button.textContent?.includes('从当前分类移出'));
+  assert.ok(remove);
+  await act(async () => remove.click());
+  const confirmation = document.querySelector('[role="dialog"]')!;
+  assert.ok(confirmation.textContent?.includes('直接分类关系'));
+  assert.equal(confirmation.querySelector('input[type="checkbox"]'), null);
 });
 
 // ============================================================================

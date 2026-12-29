@@ -47,7 +47,7 @@ export function getBlockLabelFromNode(node: ProseMirrorNode, l?: NoteBlockLabelL
   if (node.type.name === 'table') return l ? l('表格', 'Table') : 'Table';
   if (node.type.name === 'image') return l ? l('图片', 'Image') : 'Image';
   if (node.type.name === 'noteAnchorBlock') return l ? l('引用', 'Source anchor') : '引用';
-  if (node.type.name === 'noteComponentBlock') return l ? l('组件块', 'Component') : 'Component';
+  if (node.type.name === 'noteComponentBlock') return l ? l('分区卡片', 'Section card') : 'Section card';
   return l ? l('块', 'Block') : 'Block';
 }
 
@@ -215,12 +215,12 @@ export function insertParagraphBelowBlock(editor: Editor, block: NoteBlockRange)
   focusTextPosition(editor, insertAt + 1);
 }
 
-export function insertComponentBelowBlock(editor: Editor, block: NoteBlockRange) {
+export function insertComponentBelowBlock(editor: Editor, block: NoteBlockRange, title = 'Section card') {
   const insertAt = block.to;
   editor
     .chain()
     .focus()
-    .insertContentAt(insertAt, componentBlockNode('Component'), { updateSelection: false })
+    .insertContentAt(insertAt, componentBlockNode(title), { updateSelection: false })
     .run();
   focusTextPosition(editor, insertAt + 2);
 }

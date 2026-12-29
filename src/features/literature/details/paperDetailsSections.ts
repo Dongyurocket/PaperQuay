@@ -14,10 +14,10 @@ export type PaperDetailsSectionState = Record<PaperDetailsSectionKey, boolean>;
 
 export const DEFAULT_PAPER_DETAILS_SECTIONS: PaperDetailsSectionState = {
   information: false,
-  abstract: true,
+  abstract: false,
   overview: false,
   keywords: false,
-  notes: false,
+  notes: true,
   readingTime: true,
 };
 

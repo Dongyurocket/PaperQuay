@@ -644,9 +644,10 @@ function mapPaperRows(paperRows, { sources, keywordRows, authorRows, tagRows, ca
     const pageCount = typeof statusEntry === 'object' && statusEntry !== null
       ? (statusEntry.pageCount ?? null)
       : null;
+    const source = pdfStore.sourceFields(sources.get(paper.id), attachmentRows.get(paper.id) ?? []);
     return pdfStore.trackSnapshot({
       ...paper,
-      ...pdfStore.sourceFields(sources.get(paper.id), attachmentRows.get(paper.id) ?? []),
+      ...source,
       tier: paper.tier ?? null,
       isFavorite: Boolean(paper.isFavorite),
       ragEnabled: paper.ragEnabled !== 0 && paper.ragEnabled !== false,
@@ -660,6 +661,7 @@ function mapPaperRows(paperRows, { sources, keywordRows, authorRows, tagRows, ca
       categoryIds: (categoryRows.get(paper.id) ?? []).map((row) => row.category_id),
       attachments: (attachmentRows.get(paper.id) ?? []).map(({ paper_id: _paperId, missing, ...attachment }) => ({
         ...attachment,
+        pageCount: attachment.pageCount ?? (attachment.id === source.primaryAttachmentId ? pageCount : null),
         ownership: pdfStore.readOwnership(attachment.ownership),
         paperId: paper.id,
         missing: Boolean(missing),
@@ -2162,6 +2164,9 @@ function upsertPaperProcessingStatusInDb(db, entry = {}) {
     hasCacheDir ? 1 : 0,
     hasPageCount ? 1 : 0,
   );
+  if (pageCountValue && sourceState.primaryAttachmentId) {
+    db.prepare('UPDATE attachments SET page_count=? WHERE paper_id=? AND id=?').run(pageCountValue, idValue, sourceState.primaryAttachmentId);
+  }
   return getPaperProcessingStatusFromDb(db, idValue);
 }
 
@@ -2225,6 +2230,9 @@ function batchUpsertPaperProcessingStatusesInDb(db, entries = []) {
         hasCacheDir ? 1 : 0,
         hasPageCount ? 1 : 0,
       );
+      if (pageCountValue && sourceState.primaryAttachmentId) {
+        db.prepare('UPDATE attachments SET page_count=? WHERE paper_id=? AND id=?').run(pageCountValue, idValue, sourceState.primaryAttachmentId);
+      }
       updated += 1;
     }
     return updated;
@@ -2537,7 +2545,11 @@ function createPaperWriters(db, appPaths = null, managedSettings = null) {
   const checkSnapshot = pdfStore.createSnapshotGuard(db);
   const writeSource = pdfStore.createSourceWriter(db);
 
-  const insertRelationRows = (paper) => {
+  const knownPageCounts = db.prepare(`
+    SELECT id, page_count, content_hash, stored_path, file_size FROM attachments
+    WHERE paper_id=? AND page_count > 0
+  `);
+  const insertRelationRows = (paper, counts = new Map()) => {
     (paper.keywords ?? []).forEach((keyword, index) => {
       insertKeyword.run(paper.id, String(keyword), index);
     });
@@ -2560,7 +2572,13 @@ function createPaperWriters(db, appPaths = null, managedSettings = null) {
     (paper.categoryIds ?? []).forEach((categoryId, index) => {
       insertPaperCategory.run(paper.id, categoryId, index);
     });
-    for (const attachment of paper.attachments ?? []) insertAttachment(paper.id, attachment);
+    for (const attachment of paper.attachments ?? []) {
+      const previous = counts.get(attachment.id);
+      // Full metadata saves may carry an attachment snapshot from before PDF inspection.
+      const sameFile = previous && previous.content_hash === (attachment.contentHash ?? null)
+        && previous.stored_path === attachment.storedPath && previous.file_size === attachment.fileSize;
+      insertAttachment(paper.id, sameFile ? { ...attachment, pageCount: previous.page_count } : attachment);
+    }
   };
 
   const writers = {
@@ -2578,8 +2596,9 @@ function createPaperWriters(db, appPaths = null, managedSettings = null) {
       });
     },
     replaceRelations(paper) {
+      const counts = new Map(knownPageCounts.all(paper.id).map(row => [row.id, row]));
       for (const statement of deleteRelations) statement.run(paper.id);
-      insertRelationRows(paper);
+      insertRelationRows(paper, counts);
       syncPaperPdfAssetsInDb(db, paper, {
         settings: managedSettings,
         appPaths,

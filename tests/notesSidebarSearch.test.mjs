@@ -72,7 +72,7 @@ async function waitFor(condition, label, timeoutMs = 3000) {
   }
 }
 
-async function mountSidebar(locale) {
+async function mountSidebar(locale, onUpdateNote = noop) {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
@@ -80,7 +80,7 @@ async function mountSidebar(locale) {
     React.createElement(NotesSidebar, {
       notes, activeNoteId: 'one', loading: false, saving: false, error: '', selectedExcerpt: null,
       onAddSelectionToNote: noop, onCreateStandaloneNote: noop, onSelectNote: noop,
-      onUpdateNote: noop, onDeleteNote: noop, onJumpToNoteAnchor: noop,
+      onUpdateNote, onDeleteNote: noop, onJumpToNoteAnchor: noop,
     }))));
   return {
     container,
@@ -133,7 +133,9 @@ test('sidebar scopes searches, discards stale results, and localizes backend war
     assert.match(container.textContent, /First/);
     assert.doesNotMatch(container.textContent, /Second/);
     assert.match(container.textContent, /Keyword search/);
-    await click(container, 'Q&A');
+    const kind = /** @type {HTMLSelectElement | null} */ (container.querySelector('select[aria-label="Filter by page type"]'));
+    assert.ok(kind instanceof dom.window.HTMLSelectElement);
+    await act(async () => { kind.value = 'qa'; kind.dispatchEvent(new dom.window.Event('change', { bubbles: true })); });
     await waitFor(() => calls.length === 3, 'the tab-scoped search');
     assert.deepEqual(calls[2].request.noteIds, []);
     await act(async () => calls[2].resolve({ notes: [], retrievalMode: 'keyword', total: 0 }));
@@ -170,5 +172,32 @@ test('sidebar shows the localized Chinese degradation notice under zh-CN', async
   } finally {
     await mounted.unmount();
     delete globalThis.__sidebarSearch;
+  }
+});
+
+test('filtering prunes hidden selections before a batch move', async () => {
+  const writes = [];
+  const mounted = await mountSidebar('en-US', (id, patch) => writes.push({ id, patch }));
+  const { container } = mounted;
+  try {
+    await click(container, 'Notes 2');
+    for (const checkbox of /** @type {NodeListOf<HTMLInputElement>} */ (container.querySelectorAll('article input[type="checkbox"]'))) {
+      await act(async () => checkbox.click());
+    }
+    const change = async (label, value) => {
+      const select = /** @type {HTMLSelectElement | null} */ (container.querySelector(`select[aria-label="${label}"]`));
+      assert.ok(select);
+      await act(async () => {
+        select.value = value;
+        select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+      });
+    };
+    await change('Filter by page type', 'concept');
+    await change('Move selected notes to folder', '__uncategorized__');
+    assert.deepEqual(writes, [{ id: 'one', patch: { folderId: null } }]);
+    await change('Filter by page type', '');
+    assert.equal(container.querySelectorAll('article input:checked').length, 0);
+  } finally {
+    await mounted.unmount();
   }
 });

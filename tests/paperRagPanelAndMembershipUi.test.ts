@@ -175,6 +175,12 @@ test('PaperRagPanel shows Clear index button for stored entries (included and ex
   t.after(() => view.unmount());
 
   // Included + stored entries -> Clear index visible & enabled.
+  const disclosure = view.container.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+  assert.equal(disclosure.getAttribute('aria-expanded'), 'false');
+  await act(async () => disclosure.click());
+  assert.equal(disclosure.getAttribute('aria-expanded'), 'true');
+  assert.doesNotMatch(view.container.textContent ?? '', /api\.example|::1536/);
+  assert.match(view.container.textContent ?? '', /text-embedding-3-small/);
   const clearBtn = view.container.querySelector('[data-rag-clear-index]') as HTMLButtonElement | null;
   assert.ok(clearBtn, 'Clear index button should render when entries.length > 0');
   assert.equal(clearBtn!.textContent?.trim(), '清除索引');
@@ -335,15 +341,29 @@ test('PaperDetailsStatusBar excludes directly via onSetRagMembership when no cus
   );
 
   const membershipCalls: Array<[string, boolean]> = [];
+  const tasks: string[] = [];
   const view = await mountComponent(PaperDetailsStatusBar, {
-    paper: makePaper('p-direct', true),
+    paper: { ...makePaper('p-direct', true), aiSummary: 'Overview' },
+    onRunMineruParse: () => tasks.push('parse'),
+    onViewOverview: () => tasks.push('overview'),
     actionState: null,
     ragStatus: 'ready',
-    onOpenPaper: () => {},
+    onOpenPaper: () => tasks.push('reader'),
     onSetRagMembership: (paper: { id: string }, enabled: boolean) => membershipCalls.push([paper.id, enabled]),
   });
   t.after(() => view.unmount());
 
+  const chips = [...view.container.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')];
+  assert.equal(chips.length, 4);
+  const parse = chips.find(button => button.textContent === 'PDF 解析')!;
+  await act(async () => parse.click());
+  assert.deepEqual(tasks, []);
+  const action = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+    .find(button => button.textContent === label)!;
+  await act(async () => action('解析 PDF').click());
+  await act(async () => chips.find(button => button.textContent === 'AI 概览')!.click());
+  await act(async () => action('查看概览').click());
+  assert.deepEqual(tasks, ['parse', 'overview']);
   const chip = view.container.querySelector('[data-rag-status="ready"]') as HTMLButtonElement | null;
   assert.ok(chip);
   await act(async () => { chip!.click(); });
@@ -354,6 +374,57 @@ test('PaperDetailsStatusBar excludes directly via onSetRagMembership when no cus
   await act(async () => { excludeItem!.click(); });
 
   assert.deepEqual(membershipCalls, [['p-direct', false]]);
+});
+
+test('paragraph coverage follows the selected source, including late reads and cache changes', async (t) => {
+  currentLocale = 'en-US';
+  type Coverage = { saved: number; total: number | null } | null;
+  const pending: Array<(status: Coverage) => void> = [];
+  let change: ((item: { workspaceId: string; sourceRevision: number }, language: string, cleared: boolean) => void) | null = null;
+  const globals = globalThis as Record<string, unknown>;
+  globals.__subscribeParagraphChanges = (listener: typeof change) => {
+    change = listener;
+    return () => { change = null; };
+  };
+  t.after(() => { delete globals.__subscribeParagraphChanges; });
+  const { default: StatusBar } = await loadBundledModule('src/features/literature/details/PaperDetailsStatusBar.tsx', {
+    toast: 'export const toast = () => {};',
+    readerTranslationCache: 'export const subscribeTranslationCacheChanges = globalThis.__subscribeParagraphChanges;',
+    literatureUi: 'export const paperTranslatedPdfAttachment = p => p.attachments[0] ?? null;',
+  });
+  const props = {
+    paper: makePaper('A'), actionState: null, ragStatus: 'none', onOpenPaper: () => {},
+    lookupParagraphTranslation: () => new Promise<Coverage>(resolve => pending.push(resolve)),
+  };
+  const view = await mountComponent(StatusBar, props);
+  t.after(() => view.unmount());
+  const finish = async (index: number, value: Coverage) => {
+    await act(async () => pending[index](value));
+  };
+  const text = () => view.container.textContent ?? '';
+  await view.render({ ...props, paper: { ...makePaper('B'), attachments: [{ attachment: {}, path: 'B.pdf' }] } });
+  await finish(1, null);
+  await finish(0, { saved: 2, total: 2 });
+  assert.doesNotMatch(text(), /Paragraph translation/);
+  await view.render(props);
+  await finish(2, { saved: 1, total: 2 });
+  assert.match(text(), /Paragraph translation partially complete \(1\/2\)/);
+  const changed = async (cleared: boolean) => {
+    await act(async () => change!({ workspaceId: 'native-library:A', sourceRevision: 0 }, 'Chinese', cleared));
+  };
+  await changed(false);
+  await changed(true);
+  await finish(4, null);
+  await finish(3, { saved: 2, total: 2 });
+  assert.doesNotMatch(text(), /Paragraph translation/);
+  await changed(false);
+  await finish(5, { saved: 2, total: 2 });
+  assert.match(text(), /Paragraph translation complete \(2\/2\)/);
+  await changed(false);
+  await view.render({ ...props, paper: { ...props.paper, sourceRevision: 1 } });
+  await finish(7, null);
+  await finish(6, { saved: 2, total: 2 });
+  assert.doesNotMatch(text(), /Paragraph translation/);
 });
 
 test('direct exclude/include toggle removes exclude confirmation dialogs and routes clear-index through danger confirmation', () => {

@@ -1,6 +1,6 @@
 # PaperQuay UI 设计系统
 
-> 适用版本：v0.12.1（2026-12-29）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
+> 适用版本：v0.13.0（2026-12-29）。本文是 UI 视觉与交互约定的判定依据。新增界面按此执行；存量代码在改动时顺带对齐。
 
 ## 一、设计令牌
 
@@ -164,6 +164,7 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 - 用 `toast.success / error / info / progress(message, { description?, key?, duration? })`。
 - 默认时长：success、info 3.2s，error 5s，progress 不自动关闭。`duration: 0` 表示不自动关闭。
+- 通知位于标题栏下方右侧，指针悬停时暂停自动关闭。任务中心位于左侧导航栏右方。
 - 同一 `key` 的 toast 会被替换而不堆叠，适合更新同一件事的状态；需要持续展示的长任务进度放进任务中心（`taskCenter.tsx`）。
 - toast 只做一次性反馈；需要用户决定的操作用 `confirmAction()` 或 `Dialog`。
 
@@ -189,7 +190,7 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 
 | 原语 | 用途 |
 | --- | --- |
-| `SettingsSidebarNav` | `w-56` 分组单行侧栏导航，共 3 组 10 项（`buildReaderPreferencesSections()`）：**常规与文库**（通用 / 文库与 Zotero / 阅读显示）、**解析与 AI**（AI 模型 / 文档解析 / 翻译 / 概览与问答，兼容旧入口 `embedding` 重定向至 `models`）、**数据与系统**（备份与迁移 / MCP 服务 / 软件更新） |
+| `SettingsSidebarNav` | `w-56` 分组单行侧栏导航，共 3 组 11 项（`buildReaderPreferencesSections()`）：**常规与文库**（通用 / 文库与 Zotero / 阅读显示）、**解析与 AI**（AI 模型 / 文档解析 / 翻译 / 概览与问答，兼容旧入口 `embedding` 重定向至 `models`）、**数据与系统**（存储与目录权限 / 备份与迁移 / MCP 服务 / 软件更新） |
 | `SettingsSectionHeader` | 主标题优先顶栏 + `Button` 关闭控件 |
 | `SettingsGroup` / `SettingsField` | 分组卡片容器（`--pq-radius-md` + `--pq-shadow-soft`）与字段包装 |
 | `SettingsRow` | 支持 `inline` 左右对照与 `stacked` 堆叠布局 |
@@ -274,3 +275,10 @@ MinerU 解析表格与全局滚动条也走语义令牌，浅/深各一组，不
 - **英文界面（`en-US`）**：覆盖 `library-attachments`、`attachment-change-dialog`、`pdf-locator-panel`；
 - **窄屏基线（`960×720`）**：通过 CDP `Emulation.setDeviceMetricsOverride` 覆盖 `library-attachments`、`attachment-change-dialog`；
 - **高 DPI 缩放（`1.5x`）**：通过 `deviceScaleFactor: 1.5` 覆盖 `library-attachments`、`pdf-quality-panel`。
+
+
+### 7.6 文献详情与缩放验收
+
+详情检查器按实际栏宽排版。摘要和 AI 概览位于附件之前，段落译文与译版 PDF 使用不同名称。单篇 PDF 检查和定位复核从附件工具菜单进入，批量检查从文库批量工具进入。
+
+在隔离 Electron 配置中运行 `PAPERQUAY_AXE=1 node --test tests/axeAudit.test.mjs`。测试在 320、350、380 和 420 px 栏宽测量内容宽度，保存 320 和 420 px 的中英文、浅深主题截图。960 × 720 工作区、1.5 倍设备像素比和 Electron 原生页面缩放分别验收。

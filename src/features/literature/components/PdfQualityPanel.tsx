@@ -1,9 +1,13 @@
+import { Dialog } from '../../../ui/dialog';
+import { Button } from '../../../ui/button';
 import { useEffect, useRef, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { openExternalUrl } from '../../../services/desktop';
 import { normalizeDoi } from '../details/paperDetailsDraft';
 import { emitNativePaperUpdated } from '../libraryEvents';
 import { confirmedChange, primaryPdf } from '../attachmentChange';
+import { recordPdfReview } from '../pdfQualityReview';
+import { indexStatusLabel } from '../attachmentChange';
 import AttachmentImpact from './AttachmentImpact';
 import {
   fingerprint, openCheckpoint, pageFingerprint, paperVersion,
@@ -13,15 +17,23 @@ import {
   commitLibraryAttachmentChange, getLibraryPaper, listAllLibraryPapers, previewLibraryAttachmentChange,
 } from '../../../services/library';
 import {
-  candidateChange, findPdfCandidates, inspectPdfIdentity, queryExternalPdfCandidates, selectPdfSearchDirectory,
+  candidateChange, normalizePdfVersion, findPdfCandidates, inspectPdfIdentity, queryExternalPdfCandidates, selectPdfSearchDirectory,
   type ExternalPdfCandidate, type ExternalPdfSourceId, type ExternalSourceError,
   type PdfCandidate, type PdfIdentity, type PdfQualitySource,
 } from '../../../services/pdfQuality';
 import type { AttachmentChangeCommitRequest, AttachmentChangePreview, LiteraturePaper } from '../../../types/library';
 
-const button = 'pq-button px-2 py-1 text-xs disabled:opacity-50';
 const row = 'flex flex-wrap items-center gap-2';
 const ALL_EXTERNAL_SOURCES: readonly ExternalPdfSourceId[] = ['doi', 'crossref', 'core'];
+
+function versionLabel(version: string, l: (zh: string, en: string) => string) {
+  const labels: Record<string, string> = {
+    preprint: l('预印本', 'Preprint'), arxiv: 'arXiv',
+    'accepted manuscript': l('录用稿', 'Accepted manuscript'),
+    'version of record': l('出版版', 'Published version'), 'revised manuscript': l('修订稿', 'Revised manuscript'),
+  };
+  return labels[normalizePdfVersion(version)] ?? l('其他版本', 'Other version');
+}
 
 function outcomeStatusForIdentity(item: PdfIdentity): BatchOutcomeStatus {
   if (item.status === 'consistent') return 'success';
@@ -68,25 +80,59 @@ function Evidence({ item }: { item: PdfIdentity }) {
   </div>;
 }
 
-interface Props { paper: LiteraturePaper }
-interface Selection { request: AttachmentChangeCommitRequest | null; preview: AttachmentChangePreview; sourcePath: string }
-type Task = { run: (active: () => boolean) => Promise<void>; paused: boolean };
-
-export function PdfQualityPanel({ paper }: Props) {
-  return <QualitySession key={paper.id} paper={paper} />;
+interface Props {
+  paper: LiteraturePaper;
+  bulkPapers?: LiteraturePaper[];
+  selectedPaperIds?: readonly string[];
+  onInspected?: (result: PdfIdentity) => void;
 }
 
-function QualitySession({ paper }: Props) {
+export function PdfBatchQualityDialog({ onClose, selectedPaperIds }: {
+  onClose: () => void;
+  selectedPaperIds?: readonly string[];
+}) {
   const l = useLocaleText();
-  const [checkpoint] = useState(() => openCheckpoint(paper.id));
+  const [papers, setPapers] = useState<LiteraturePaper[]>();
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setError('');
+    listAllLibraryPapers().then(items => { if (active) setPapers(items); })
+      .catch(reason => { if (active) setError(String(reason)); });
+    return () => { active = false; };
+  }, [attempt]);
+  return <Dialog open size="lg" labelledBy="batch-pdf-quality" onClose={onClose}>
+    <div className="max-h-[80vh] space-y-3 overflow-auto p-4">
+      <header className="flex items-center justify-between gap-2">
+        <h2 id="batch-pdf-quality">{l('PDF 批量校验', 'Batch PDF check')}</h2>
+        <Button size="sm" onClick={onClose}>{l('关闭', 'Close')}</Button>
+      </header>
+      {error ? <div role="alert">{error} <Button size="sm" onClick={() => setAttempt(n => n + 1)}>{l('重试', 'Retry')}</Button></div>
+        : papers?.length ? <PdfQualityPanel paper={papers[0]} bulkPapers={papers} selectedPaperIds={selectedPaperIds} />
+        : <p role="status">{papers ? l('文库中没有文献', 'The library is empty') : l('正在读取文库…', 'Loading library…')}</p>}
+    </div>
+  </Dialog>;
+}
+interface Selection { paper: LiteraturePaper; request: AttachmentChangeCommitRequest | null; preview: AttachmentChangePreview; sourcePath: string }
+type Task = { run: (active: () => boolean) => Promise<void>; paused: boolean };
+
+export function PdfQualityPanel(props: Props) {
+  return <QualitySession key={props.bulkPapers ? 'bulk' : props.paper.id} {...props} />;
+}
+
+function QualitySession({ paper, bulkPapers, selectedPaperIds, onInspected }: Props) {
+  const l = useLocaleText();
+  const [checkpoint] = useState(() => openCheckpoint(paper.id, bulkPapers ? 'bulk' : 'single', bulkPapers));
   const [saved, setSaved] = useState(checkpoint.initial);
   const [storageIssue, setStorageIssue] = useState(false);
-  const [library, setLibrary] = useState<LiteraturePaper[]>([]);
-  const [selected, setSelected] = useState(new Set([paper.id]));
+  const [library, setLibrary] = useState<LiteraturePaper[]>(bulkPapers ?? []);
+  const [selected, setSelected] = useState(() => new Set(selectedPaperIds ?? []));
   const [missing, setMissing] = useState(false);
   const [deep, setDeep] = useState(saved?.kind === 'inspection' ? saved.deep : true);
   const [items, setItems] = useState<PdfIdentity[]>([]);
-  const [target, setTarget] = useState(paper);
+  const [localOwner, setLocalOwner] = useState(paper);
+  const [externalOwner, setExternalOwner] = useState(paper);
   const [candidates, setCandidates] = useState<PdfCandidate[]>([]);
   const [shown, setShown] = useState(20);
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -221,6 +267,9 @@ function QualitySession({ paper }: Props) {
     setSelection(null);
     setCandidates([]);
     setWarnings([]);
+    setExternalCandidates([]);
+    setExternalErrors([]);
+    setExternalQueried(false);
     let cursor = plan.completed.length;
     setProgress(cursor + ' / ' + papers.length);
     setDeep(plan.deep);
@@ -252,6 +301,13 @@ function QualitySession({ paper }: Props) {
         plan.outcomes = activeOutcomes;
         setLedger({ ...activeOutcomes });
         setItems(previous => [...previous, item]);
+        recordPdfReview(current, item);
+        onInspected?.(item);
+        if (bulkPapers && item.pageCount && item.pageCount !== primaryPdf(current)?.pageCount) {
+          const refreshed = await getLibraryPaper(current.id);
+          if (!active()) return;
+          if (refreshed) emitNativePaperUpdated(refreshed);
+        }
         cursor++;
         setProgress(cursor + ' / ' + papers.length);
         persist(cursor === papers.length ? null : plan);
@@ -276,7 +332,7 @@ function QualitySession({ paper }: Props) {
       papers.push(await verifyPlan(version));
       if (run !== generation.current) return;
     }
-    setLibrary(papers);
+    setLibrary(bulkPapers ?? papers);
     setMissing(false);
     check(papers, plan);
   }
@@ -301,7 +357,7 @@ function QualitySession({ paper }: Props) {
       outcomes: Object.keys(ledger).length > 0 ? { ...ledger } : undefined,
     };
     if (!savedSearch) persist(plan);
-    setTarget(current);
+    setLocalOwner(current);
     setSelection(null);
     setCandidates([]);
     setShown(20);
@@ -361,7 +417,7 @@ function QualitySession({ paper }: Props) {
     if (!doi && !title) {
       throw Error(l('缺少公开 DOI 或题名，无法查询外部候选', 'A public DOI or title is required to query external sources.'));
     }
-    setTarget(current);
+    setExternalOwner(current);
     setExternalQueried(false);
     setExternalCandidates([]);
     setExternalErrors([]);
@@ -380,7 +436,8 @@ function QualitySession({ paper }: Props) {
     setSelection(null);
     task.current = null;
     setPhase('idle');
-    const latest = await verifyPlan(target);
+    if (file.paperId !== localOwner.id) throw Error(l('候选与文献不符，请重新搜索。', 'Candidate belongs to another paper. Search again.'));
+    const latest = await verifyPlan(localOwner);
     const change = candidateChange(latest, file);
     const preview = await previewLibraryAttachmentChange(change);
     const request = confirmedChange(change, preview, latest.updatedAt);
@@ -392,26 +449,24 @@ function QualitySession({ paper }: Props) {
     if (preview.blockedReasons.length > 0) {
       recordOutcome(latest.id, 'conflict', 'blocked');
     }
-    setTarget(latest);
-    setSelection({ preview, request, sourcePath: file.sourcePath });
+    setSelection({ paper: latest, preview, request, sourcePath: file.sourcePath });
   }
 
   async function confirm(choice: Selection) {
     if (!choice.request) return;
     try {
       const result = await commitLibraryAttachmentChange(choice.request);
-      const message = [l('已完成', 'Completed'), result.indexStatus, l('待复核', 'Review') + ' ' + (result.reviewCount ?? '—'), ...result.warnings].join(' · ');
-      recordOutcome(target.id, 'success', 'committed', message);
+      const message = [l('已完成', 'Completed'), indexStatusLabel(result.indexStatus, l), l('待复核', 'Review') + ' ' + (result.reviewCount ?? '—'), ...result.warnings].join(' · ');
+      recordOutcome(choice.paper.id, 'success', 'committed', message);
       setSelection(null);
       setCandidates([]);
-      setItems(previous => previous.filter(item => item.paperId !== target.id));
+      setItems(previous => previous.filter(item => item.paperId !== choice.paper.id));
     } catch (err) {
-      recordOutcome(target.id, 'failed', 'commit-failed', String(err));
+      recordOutcome(choice.paper.id, 'failed', 'commit-failed', String(err));
       throw err;
     }
-    const updated = await getLibraryPaper(target.id);
+    const updated = await getLibraryPaper(choice.paper.id);
     if (updated) {
-      setTarget(updated);
       setLibrary(previous => previous.map(p => p.id === updated.id ? updated : p));
       emitNativePaperUpdated(updated);
     }
@@ -426,8 +481,8 @@ function QualitySession({ paper }: Props) {
     ] : [];
     const hasPublicId = Boolean(doi || current.title?.trim());
     return <div className={row} role="group" aria-label={l('查找候选', 'Find candidates') + ' · ' + current.title}>
-      <button type="button" className={button} disabled={locked} onClick={() => void perform(() => search('local', current))}>{l('本地目录', 'Local folder')}</button>
-      <button type="button" className={button} disabled={locked} onClick={() => void perform(() => search('zotero', current))}>{l('Zotero 存储目录', 'Zotero storage')}</button>
+      <Button size="sm" type="button" disabled={locked} onClick={() => void perform(() => search('local', current))}>{l('本地目录', 'Local folder')}</Button>
+      <Button size="sm" type="button" disabled={locked} onClick={() => void perform(() => search('zotero', current))}>{l('Zotero 存储目录', 'Zotero storage')}</Button>
       <div className="w-full space-y-1 rounded bg-[var(--pq-surface-1)] p-2">
         <div className={row}>
           <span>{l('外部候选来源', 'External sources')}:</span>
@@ -447,14 +502,13 @@ function QualitySession({ paper }: Props) {
               {sourceLabels[sourceId]}
             </label>
           ))}
-          <button
+          <Button size="sm"
             type="button"
-            className={button}
             disabled={locked || externalSources.size === 0 || !hasPublicId}
             onClick={() => void perform(() => queryExternal(current))}
           >
             {l('查询结构化候选', 'Query structured candidates')}
-          </button>
+          </Button>
         </div>
         <p className="text-[var(--pq-text-muted)]">
           {l('仅向所选公开来源发送 DOI 或题名，不自动下载或替换。', 'Sends only public DOI or title to selected sources. Never auto-downloads or auto-replaces.')}
@@ -463,7 +517,7 @@ function QualitySession({ paper }: Props) {
       {links.length > 0 && <details className="w-full">
         <summary>{l('用公开 DOI 在浏览器中查询', 'Look up public DOI in browser')} · {doi}</summary>
         {links.map(([label, url]) => <div key={url} className="my-1">
-          <button type="button" className={button} disabled={busy} onClick={() => void perform(() => openExternalUrl(url))}>{label} ↗</button>
+          <Button size="sm" type="button" disabled={busy} onClick={() => void perform(() => openExternalUrl(url))}>{label} ↗</Button>
           <p className="text-[var(--pq-text-muted)]">{url}</p>
         </div>)}
         <p>{l('取得授权 PDF 后，选择本地目录预览。', 'After saving an authorized PDF, choose its local folder to preview it.')}</p>
@@ -481,16 +535,16 @@ function QualitySession({ paper }: Props) {
         <span>{saved.kind === 'inspection'
           ? l('上次检查', 'Previous check') + ' · ' + saved.completed.length + ' / ' + saved.papers.length
           : l('上次搜索，请重新选择原目录', 'Previous search. Reselect the original folder') + ' · ' + saved.cursor + ' / ' + saved.total}</span>
-        <button type="button" className={button} disabled={busy} onClick={() => void perform(() => restore(saved))}>{l('继续上次任务', 'Resume saved task')}</button>
+        <Button size="sm" type="button" disabled={busy} onClick={() => void perform(() => restore(saved))}>{l('继续上次任务', 'Resume saved task')}</Button>
       </>}
-      <button type="button" className={button} disabled={busy} onClick={discard}>{l('清除断点', 'Discard checkpoint')}</button>
+      <Button size="sm" type="button" disabled={busy} onClick={discard}>{l('清除断点', 'Discard checkpoint')}</Button>
     </div>}
     <div className={row}>
-      <button type="button" className={button} disabled={locked} onClick={() => check([paper])}>{l('检查 PDF 与题录', 'Check PDF against metadata')}</button>
+      {!bulkPapers && <Button size="sm" disabled={locked} onClick={() => check([paper])}>{l('检查 PDF 与题录', 'Check PDF against metadata')}</Button>}
       <label><input type="checkbox" disabled={locked} checked={deep} onChange={e => setDeep(e.target.checked)} /> {l('抽查正文和末页', 'Sample body and last page')}</label>
-      <button type="button" className={button} disabled={locked} onClick={() => void perform(async () => setLibrary(await listAllLibraryPapers()))}>{l('选择多篇', 'Select papers')}</button>
+
     </div>
-    {library.length > 0 && <fieldset disabled={locked} className="space-y-2">
+    {bulkPapers && <fieldset disabled={locked} className="space-y-2">
       <label><input type="checkbox" checked={missing} onChange={e => setMissing(e.target.checked)} /> {l('仅缺全文', 'Missing full text only')}</label>
       <div className="max-h-40 overflow-auto">{visible.map(p => <label key={p.id} className="block">
         <input type="checkbox" checked={selected.has(p.id)} onChange={e => {
@@ -500,29 +554,28 @@ function QualitySession({ paper }: Props) {
           setSelected(next);
         }} /> {p.title || p.id}
       </label>)}</div>
-      <button type="button" className={button} onClick={() => setSelected(new Set(visible.map(p => p.id)))}>{l('全选', 'Select all')}</button>
-      <button type="button" className={button} disabled={!batch.length} onClick={() => check(batch)}>{l('检查所选', 'Check selected')} ({batch.length})</button>
+      <Button size="sm" type="button" onClick={() => setSelected(new Set(visible.map(p => p.id)))}>{l('全选', 'Select all')}</Button>
+      <Button size="sm" type="button" disabled={!batch.length} onClick={() => check(batch)}>{l('检查所选', 'Check selected')} ({batch.length})</Button>
     </fieldset>}
     <div className={row}>
-      <span role="status">{progress} {phase === 'cancelled' && l('已取消', 'Cancelled')}</span>
-      {phase === 'running' && <button type="button" className={button} onClick={() => {
+      <span role="status">{(bulkPapers || phase !== 'idle') && progress} {phase === 'cancelled' && l('已取消', 'Cancelled')}</span>
+      {phase === 'running' && <Button size="sm" type="button" onClick={() => {
         if (task.current) task.current.paused = true;
-      }}>{l('暂停', 'Pause')}</button>}
-      {(phase === 'paused' || phase === 'cancelled') && <button type="button" className={button} disabled={busy} onClick={() => task.current && void resume(task.current)}>{l('继续或重试', 'Resume or retry')}</button>}
-      {(phase === 'paused' || phase === 'running') && <button type="button" className={button} onClick={() => {
+      }}>{l('暂停', 'Pause')}</Button>}
+      {(phase === 'paused' || phase === 'cancelled') && <Button size="sm" type="button" disabled={busy} onClick={() => task.current && void resume(task.current)}>{l('继续或重试', 'Resume or retry')}</Button>}
+      {(phase === 'paused' || phase === 'running') && <Button size="sm" type="button" onClick={() => {
         generation.current++;
         setPhase('cancelled');
-      }}>{l('取消', 'Cancel')}</button>}
+      }}>{l('取消', 'Cancel')}</Button>}
     </div>
     {error && <p role="alert" className="text-[var(--pq-danger)]">{error}</p>}
-    <p>{l('查找候选', 'Find candidates')} · {paper.title}</p>
-    {sources(paper)}
+    {!bulkPapers && sources(paper)}
     <div className="max-h-64 space-y-3 overflow-auto">{items.map(item => {
       const current = library.find(p => p.id === item.paperId) ?? paper;
       return <article key={item.paperId}>
         <p>{current.title} · {item.fileName}</p>
         <Evidence item={item} />
-        {current.id !== paper.id && sources(current)}
+        {bulkPapers && <details><summary>{l('查找候选', 'Find candidates')}</summary>{sources(current)}</details>}
       </article>;
     })}</div>
     {externalErrors.length > 0 && <div className="space-y-1" role="status">
@@ -537,7 +590,7 @@ function QualitySession({ paper }: Props) {
       <p role="status">{l('所选外部来源未返回候选记录。', 'Selected external sources returned no candidates.')}</p>
     )}
     {externalCandidates.length > 0 && <div className="max-h-72 space-y-2 overflow-auto rounded bg-[var(--pq-surface-1)] p-2">
-      <strong>{l('结构化外部候选', 'Structured external candidates')} · {target.title}</strong>
+      <strong>{l('结构化外部候选', 'Structured external candidates')} · {externalOwner.title}</strong>
       {externalCandidates.map((cand, index) => (
         <article key={`${cand.source}-${cand.publicUrl}-${index}`} className="space-y-1 border-b border-[var(--pq-border)] pb-2 last:border-b-0">
           <p>
@@ -562,48 +615,49 @@ function QualitySession({ paper }: Props) {
             </ul>
           )}
           <div className={row}>
-            <button type="button" className={button} disabled={busy} onClick={() => void perform(() => openExternalUrl(cand.publicUrl))}>
+            <Button size="sm" type="button" disabled={busy} onClick={() => void perform(() => openExternalUrl(cand.publicUrl))}>
               {l('打开公开链接', 'Open public link')} ↗
-            </button>
-            <button type="button" className={button} disabled={locked} onClick={() => void perform(() => search('local', target))}>
+            </Button>
+            <Button size="sm" type="button" disabled={locked} onClick={() => void perform(() => search('local', externalOwner))}>
               {l('选择本地已下载 PDF 预览', 'Choose saved local PDF to preview')}
-            </button>
+            </Button>
           </div>
         </article>
       ))}
     </div>}
     {warnings.length > 0 && <p role="status">{warnings.map(w => notices[w] ?? w).join(' · ')}</p>}
     {candidates.length > 0 && <div className="max-h-72 space-y-3 overflow-auto">
-      <strong>{target.title} · {target.doi}</strong>
+      <strong>{localOwner.title} · {localOwner.doi}</strong>
       {candidates.slice(0, shown).map(file => <article key={file.sourcePath}>
-        <p>{file.source === 'zotero' ? 'Zotero' : l('本地', 'Local')} · {file.sourcePath} · {Math.ceil(file.fileSize / 1024)} KiB · {file.version}</p>
+        <p className="min-w-0 truncate" title={file.sourcePath}>{file.fileName}</p>
+        <p>{file.source === 'zotero' ? 'Zotero' : l('本地', 'Local')} · {Math.ceil(file.fileSize / 1024)} KiB {file.version && versionLabel(file.version, l)}</p>
         <Evidence item={file} />
-        <button type="button" className={button} disabled={locked} onClick={() => void perform(() => previewCandidate(file))}>
-          {l('预览', 'Preview')} {file.fileName}
-        </button>
+        <Button size="sm" type="button" disabled={locked} onClick={() => void perform(() => previewCandidate(file))}>
+          {l('预览', 'Preview')}
+        </Button>
       </article>)}
-      {candidates.length > shown && <button type="button" className={button} onClick={() => setShown(shown + 20)}>{l('显示更多候选', 'Show more candidates')}</button>}
+      {candidates.length > shown && <Button size="sm" type="button" onClick={() => setShown(shown + 20)}>{l('显示更多候选', 'Show more candidates')}</Button>}
     </div>}
     {selection && <div className="space-y-2 rounded bg-[var(--pq-surface-1)] p-2">
-      <strong>{target.title} · {selection.preview.action === 'replace' ? l('替换并保留旧版本', 'Replace and keep previous version') : l('复制并添加原文', 'Copy and attach original')}</strong>
-      <AttachmentImpact preview={selection.preview} current={primaryPdf(target)} candidate={selection.sourcePath} />
+      <strong>{selection.paper.title} · {selection.preview.action === 'replace' ? l('替换并保留旧版本', 'Replace and keep previous version') : l('复制并添加原文', 'Copy and attach original')}</strong>
+      <AttachmentImpact preview={selection.preview} current={primaryPdf(selection.paper)} candidate={selection.sourcePath} />
       <div className={row}>
-        <button type="button" className={button} disabled={busy} onClick={() => {
+        <Button size="sm" type="button" disabled={busy} onClick={() => {
           setSelection(null);
-          recordOutcome(target.id, 'skipped', 'skipped', l('已跳过此候选', 'Candidate skipped'));
-        }}>{l('跳过此候选', 'Skip candidate')}</button>
-        <button type="button" className={button} disabled={locked || !selection.request} onClick={() => void perform(() => confirm(selection))}>
+          recordOutcome(selection.paper.id, 'skipped', 'skipped', l('已跳过此候选', 'Candidate skipped'));
+        }}>{l('跳过此候选', 'Skip candidate')}</Button>
+        <Button size="sm" type="button" disabled={locked || !selection.request} onClick={() => void perform(() => confirm(selection))}>
           {l('确认', 'Confirm')} {selection.preview.action === 'replace' ? l('替换原文', 'replacement') : l('添加原文', 'attachment')}
-        </button>
+        </Button>
       </div>
     </div>}
-    {ledgerEntries.map(entry => {
+    {bulkPapers && ledgerEntries.map(entry => {
       const title = library.find(p => p.id === entry.paperId)?.title ?? (entry.paperId === paper.id ? paper.title : entry.paperId);
       const detail = outcomes[entry.paperId];
       return <p role="status" key={entry.paperId}>
         {title} · {ledgerStatusLabels[entry.status]}{detail ? ` · ${detail}` : ''}
       </p>;
     })}
-    {unledgeredOutcomes.map(([id, message]) => <p role="status" key={id}>{library.find(p => p.id === id)?.title ?? paper.title} · {message}</p>)}
+    {(bulkPapers ? unledgeredOutcomes : Object.entries(outcomes)).map(([id, message]) => <p role="status" key={id}>{library.find(p => p.id === id)?.title ?? paper.title} · {message}</p>)}
   </section>;
 }

@@ -733,6 +733,34 @@ function createPdfLocatorCommands(context) {
   }
 
   return {
+    /** @param {{ paperId: string }} input */
+    async library_attachment_tool_summary({ paperId }) {
+      const paper = context.store.getPaper(paperId);
+      if (!paper) throw new Error('PAPER_NOT_FOUND');
+      const db = context.store.getDatabase();
+      const detachedCount = db.prepare(`
+        SELECT COUNT(*) AS count FROM pdf_attachment_history h
+        WHERE h.paper_id=? AND NOT EXISTS (
+          SELECT 1 FROM attachments a WHERE a.paper_id=h.paper_id AND a.id=h.attachment_id
+        )`).get(paperId).count;
+      let pendingReviewCount = 0;
+      if (paper.sourceRevision || detachedCount) {
+        const primary = paper.attachments.find((/** @type {any} */ item) => item.id === paper.primaryAttachmentId);
+        for (const { noteId, anchor } of await anchorsFor(paperId)) {
+          const source = resolveOriginalSource(db, paper, anchor);
+          const anchorHash = normalizeHash(anchor.pdfLocation?.contentHash) ?? source.originalContentHash;
+          const currentHash = normalizeHash(primary?.contentHash);
+          const replaced = primary && source.originalAttachmentId === primary.id && anchorHash && currentHash && anchorHash !== currentHash;
+          if (!replaced && !source.sourceDetached && source.originalKind !== 'version-pdf') continue;
+          if (currentHash && currentHash === anchorHash) continue;
+          const mapping = latest(db, { paperId, noteId, anchorId: anchor.id });
+          if (mapping?.action === 'accept' && primary && mapping.attachment_id === primary.id &&
+            normalizeHash(mapping.content_hash) === normalizeHash(primary.contentHash)) continue;
+          pendingReviewCount++;
+        }
+      }
+      return { detachedCount, pendingReviewCount };
+    },
     /** @param {{ request: { paperId: string; attachmentId: string } }} args */
     async library_preview_pdf_locators({ request }) {
       const data = await load(request);

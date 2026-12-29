@@ -36,6 +36,10 @@ function TabBar({ tabs, activeTabId, onSelect, onClose, onReorder }: TabBarProps
   const [contextMenu, setContextMenu] = useState<{ tab: AppTab; x: number; y: number } | null>(null);
 
   useEffect(() => {
+    document.getElementById(tabElementId(activeTabId))?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [activeTabId]);
+
+  useEffect(() => {
     if (!draggingTabId) {
       return undefined;
     }

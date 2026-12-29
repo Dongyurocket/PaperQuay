@@ -1,6 +1,8 @@
+import { IconButton, Button } from '../../../ui/button';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -32,7 +34,6 @@ import {
 } from '../libraryEvents';
 import {
   buildPdfNamingSyncScope,
-  computeSelectAllState,
   filterPlanOperations,
   findInterruptedOperation,
   findLatestUndoableOperation,
@@ -165,7 +166,6 @@ export function PdfRenameResultSummary({ result }: { result: DialogResult }) {
             ) : null}
           </>
         )}
-        <span className="font-mono text-[var(--pq-text-faint)]">{result.operationId}</span>
       </div>
       {problemItems.length > 0 ? (
         <ul className="mt-2 max-h-24 space-y-1 overflow-y-auto text-[var(--pq-text-muted)]">
@@ -223,7 +223,11 @@ export function PdfRenameResultSummary({ result }: { result: DialogResult }) {
   );
 }
 
-export default function PdfFilenameNormalizeDialog({
+export default function PdfFilenameNormalizeDialog(props: PdfFilenameNormalizeDialogProps) {
+  return <NormalizeDialogContent key={JSON.stringify([props.open, props.scope])} {...props} />;
+}
+
+function NormalizeDialogContent({
   open,
   title,
   scope,
@@ -242,6 +246,12 @@ export default function PdfFilenameNormalizeDialog({
   const [operationBusy, setOperationBusy] = useState<OperationBusy>(null);
   const [result, setResult] = useState<DialogResult | null>(null);
 
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const singlePaper = scope?.paperIds?.length === 1;
   const scopeRef = useRef(scope);
   const overrideConfigRef = useRef(overrideConfig);
   const onAppliedRef = useRef(onApplied);
@@ -256,6 +266,7 @@ export default function PdfFilenameNormalizeDialog({
   const overrideKey = JSON.stringify(overrideConfig ?? null);
 
   const fetchPlanAndOperations = useCallback(async (resetFeedback: boolean) => {
+    if (!active.current) return;
     const requestId = ++loadRequestRef.current;
     setLoading(true);
     setError('');
@@ -272,7 +283,7 @@ export default function PdfFilenameNormalizeDialog({
           ...(currentOverride ? { overrideConfig: currentOverride } : {}),
           detectSiblingJson: true,
         }),
-        listLibraryPdfAssetOperations({ limit: 5 }),
+        currentScope?.paperIds?.length === 1 ? [] : listLibraryPdfAssetOperations({ limit: 5 }),
       ]);
       if (requestId !== loadRequestRef.current) return;
       setPlan(nextPlan);
@@ -302,10 +313,12 @@ export default function PdfFilenameNormalizeDialog({
     [planOperations, activeTab],
   );
   const stats = useMemo(() => summarizePlanOperations(planOperations), [planOperations]);
-  const selectAllState = useMemo(
-    () => computeSelectAllState(planOperations, selectedIds),
-    [planOperations, selectedIds],
+  const visibleRenameableIds = useMemo(
+    () => visibleOperations.filter(isRenameableOperation).map((op) => op.attachmentId),
+    [visibleOperations],
   );
+  const visibleSelectedCount = visibleRenameableIds.filter((id) => selectedIds.has(id)).length;
+  const allVisibleSelected = visibleSelectedCount > 0 && visibleSelectedCount === visibleRenameableIds.length;
   const renameableIds = useMemo(
     () => new Set(planOperations.filter(isRenameableOperation).map((op) => op.attachmentId)),
     [planOperations],
@@ -341,12 +354,15 @@ export default function PdfFilenameNormalizeDialog({
   };
 
   const toggleSelectAll = () => {
-    if (busy || renameableIds.size === 0) return;
+    if (busy || loading || !visibleRenameableIds.length) return;
     setSelectedIds((current) => {
-      if (computeSelectAllState(planOperations, current) === 'all') {
-        return new Set();
+      const clear = visibleRenameableIds.every((id) => current.has(id));
+      const next = new Set(current);
+      for (const id of visibleRenameableIds) {
+        if (clear) next.delete(id);
+        else next.add(id);
       }
-      return new Set(renameableIds);
+      return next;
     });
   };
 
@@ -368,6 +384,7 @@ export default function PdfFilenameNormalizeDialog({
       } catch {
         // The rename already succeeded; refresh failures surface through the library state.
       }
+      if (!active.current) return;
       setResult(nextResult);
       const message = nextResult.failedCount > 0 || nextResult.skippedCount > 0
         ? l(
@@ -385,6 +402,7 @@ export default function PdfFilenameNormalizeDialog({
       await fetchPlanAndOperations(false);
     } catch (nextError) {
       const message = nextError instanceof Error ? nextError.message : String(nextError);
+      if (!active.current) return;
       setActionError(message);
       toast({
         tone: 'error',
@@ -396,7 +414,7 @@ export default function PdfFilenameNormalizeDialog({
   };
 
   const handleRollback = async (operationId: string, mode: 'rollback' | 'recovery') => {
-    if (busy) return;
+    if (busy || singlePaper || !active.current) return;
     if (mode === 'rollback') {
       const confirmed = await confirmAction({
         title: l('撤销上次 PDF 文件名整理？', 'Undo the last PDF filename normalization?'),
@@ -408,7 +426,7 @@ export default function PdfFilenameNormalizeDialog({
         cancelLabel: l('取消', 'Cancel'),
         danger: true,
       });
-      if (!confirmed) return;
+      if (!confirmed || !active.current) return;
     }
     setOperationBusy(mode);
     setActionError('');
@@ -420,6 +438,7 @@ export default function PdfFilenameNormalizeDialog({
       } catch {
         // The rollback already succeeded; refresh failures surface through the library state.
       }
+      if (!active.current) return;
       setResult(nextResult);
       const message = nextResult.conflictCount > 0 || nextResult.failedCount > 0
         ? l(
@@ -434,6 +453,7 @@ export default function PdfFilenameNormalizeDialog({
       await fetchPlanAndOperations(false);
     } catch (nextError) {
       const message = nextError instanceof Error ? nextError.message : String(nextError);
+      if (!active.current) return;
       setActionError(message);
       toast({
         tone: 'error',
@@ -467,8 +487,8 @@ export default function PdfFilenameNormalizeDialog({
           </h2>
           <p id="pdf-filename-normalize-description" className="mt-1 text-xs leading-5 text-[var(--pq-text-muted)]">
             {l(
-              '先预览每个受管 PDF 的规范文件名，勾选确认后执行；执行后可在本窗口一键撤销。',
-              'Preview each managed PDF filename first, confirm the selections, then apply. You can undo the batch here.',
+              '预览受管 PDF 的新文件名，然后勾选要改名的附件。',
+              'Preview the new filenames, then select the attachments to rename.',
             )}
             {hasScopeHint ? (
               <span className="ml-1">
@@ -480,16 +500,14 @@ export default function PdfFilenameNormalizeDialog({
             ) : null}
           </p>
         </div>
-        <button
-          type="button"
+        <IconButton size="sm" variant="ghost"
           onClick={handleClose}
           disabled={busy}
           aria-label={l('关闭', 'Close')}
-          title={l('关闭', 'Close')}
-          className="pq-icon-button h-8 w-8 shrink-0 disabled:opacity-50"
+          title={l('关闭', 'Close')} className="shrink-0"
         >
           <span aria-hidden="true" className="text-base leading-none">×</span>
-        </button>
+        </IconButton>
       </div>
 
       <div className="max-h-[calc(90vh-176px)] overflow-y-auto px-5 py-4">
@@ -498,32 +516,31 @@ export default function PdfFilenameNormalizeDialog({
             {l('正在生成文件名预览…', 'Preparing filename preview…')}
           </div>
         ) : error && !plan ? (
-          <div role="alert" className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-danger)] bg-[var(--pq-error-bg)] p-3 text-sm text-[var(--pq-danger)]">
+          <div role="alert" className="rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] p-3 text-sm text-[var(--pq-danger)]">
             {error}
           </div>
         ) : plan ? (
           <>
-            {interruptedOperation ? (
+            {!singlePaper && interruptedOperation ? (
               <div
                 role="alert"
                 className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2.5 text-xs text-[var(--pq-danger)]"
               >
                 <span className="min-w-0 flex-1 leading-5">
                   {l(
-                    `检测到上次中断的改名批次（${interruptedOperation.operationId}，计划 ${interruptedOperation.plannedCount} 项，已改名 ${interruptedOperation.renamedCount} 项${interruptedOperation.hasPendingTempFiles ? '，存在残留临时文件' : ''}）。可以恢复/撤销该批次。`,
-                    `An interrupted rename batch was detected (${interruptedOperation.operationId}, ${interruptedOperation.plannedCount} planned, ${interruptedOperation.renamedCount} renamed${interruptedOperation.hasPendingTempFiles ? ', temporary files remain' : ''}). You can recover or undo it.`,
+                    `检测到上次中断的改名批次（计划 ${interruptedOperation.plannedCount} 项，已改名 ${interruptedOperation.renamedCount} 项${interruptedOperation.hasPendingTempFiles ? '，存在残留临时文件' : ''}）。可以恢复/撤销该批次。`,
+                    `An interrupted rename batch was detected (${interruptedOperation.plannedCount} planned, ${interruptedOperation.renamedCount} renamed${interruptedOperation.hasPendingTempFiles ? ', temporary files remain' : ''}). You can recover or undo it.`,
                   )}
                 </span>
-                <button
+                <Button size="sm"
                   type="button"
                   disabled={busy}
-                  onClick={() => void handleRollback(interruptedOperation.operationId, 'recovery')}
-                  className="pq-button px-2.5 py-1 text-xs disabled:opacity-50"
+                  onClick={() => void handleRollback(interruptedOperation.operationId, 'recovery')} className="text-xs"
                 >
                   {operationBusy === 'recovery'
                     ? l('正在恢复…', 'Recovering…')
                     : l('恢复/撤销中断批次', 'Recover / Undo Interrupted Batch')}
-                </button>
+                </Button>
               </div>
             ) : null}
 
@@ -558,7 +575,7 @@ export default function PdfFilenameNormalizeDialog({
             </div>
 
             {error ? (
-              <div role="alert" className="mt-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-danger)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs text-[var(--pq-danger)]">
+              <div role="alert" className="mt-3 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs text-[var(--pq-danger)]">
                 {error}
               </div>
             ) : null}
@@ -571,7 +588,7 @@ export default function PdfFilenameNormalizeDialog({
                   const selected = activeTab === tab;
                   const count = filterPlanOperations(planOperations, tab).length;
                   return (
-                    <button
+                    <Button size="sm" variant="ghost"
                       key={tab}
                       type="button"
                       role="tab"
@@ -588,7 +605,7 @@ export default function PdfFilenameNormalizeDialog({
                       {filterTabLabel(tab, l)}
                       {' '}
                       <span className="tabular-nums">({count})</span>
-                    </button>
+                    </Button>
                   );
                 })}
               </div>
@@ -617,13 +634,13 @@ export default function PdfFilenameNormalizeDialog({
                         <input
                           type="checkbox"
                           className="shrink-0 accent-[var(--pq-accent)]"
-                          checked={selectAllState === 'all'}
-                          disabled={busy || stats.renameable === 0}
+                          checked={allVisibleSelected}
+                          disabled={busy || loading || visibleRenameableIds.length === 0}
                           ref={(element) => {
-                            if (element) element.indeterminate = selectAllState === 'partial';
+                            if (element) element.indeterminate = visibleSelectedCount > 0 && !allVisibleSelected;
                           }}
                           onChange={toggleSelectAll}
-                          aria-label={l('全选可改名的 PDF', 'Select all renameable PDFs')}
+                          aria-label={l('全选当前筛选下可改名的 PDF', 'Select all renameable PDFs in this filter')}
                         />
                       </th>
                       <th className="px-2 py-2 font-medium">{l('文献与角色', 'Paper & role')}</th>
@@ -653,13 +670,12 @@ export default function PdfFilenameNormalizeDialog({
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-5 py-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          {latestUndoableOperation ? (
-            <button
+          {!singlePaper && latestUndoableOperation ? (
+            <Button size="sm"
               type="button"
               disabled={busy || loading}
               onClick={() => void handleRollback(latestUndoableOperation.operationId, 'rollback')}
-              title={l('撤销该批次已完成的改名', 'Undo the renames completed in this batch')}
-              className="pq-button px-3 py-1.5 text-xs disabled:opacity-50"
+              title={l('撤销该批次已完成的改名', 'Undo the renames completed in this batch')} className="text-xs"
             >
               {operationBusy === 'rollback'
                 ? l('正在撤销…', 'Undoing…')
@@ -667,31 +683,29 @@ export default function PdfFilenameNormalizeDialog({
                     `撤销上次整理（${latestUndoableOperation.renamedCount} 个文件${latestUndoableOperation.status === 'partial' ? ' · 部分完成' : ''}）`,
                     `Undo last normalization (${latestUndoableOperation.renamedCount} file(s)${latestUndoableOperation.status === 'partial' ? ' · partial' : ''})`,
                   )}
-            </button>
+            </Button>
           ) : null}
           {actionError ? (
             <span role="alert" className="text-xs text-[var(--pq-danger)]">{actionError}</span>
           ) : null}
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <button
+          <Button size="sm"
             type="button"
             disabled={busy}
-            onClick={handleClose}
-            className="pq-button px-3 py-1.5 text-xs disabled:opacity-50"
+            onClick={handleClose} className="text-xs"
           >
             {l('关闭', 'Close')}
-          </button>
-          <button
+          </Button>
+          <Button size="sm" variant="primary"
             type="button"
             disabled={busy || loading || !plan?.planHash || selectedRenameableCount === 0}
-            onClick={() => void handleApply()}
-            className="pq-button-primary px-3.5 py-1.5 text-xs disabled:opacity-50"
+            onClick={() => void handleApply()} className="text-xs"
           >
             {operationBusy === 'apply'
               ? l('正在规范化…', 'Normalizing…')
               : l(`执行规范化 (${selectedRenameableCount} 项)`, `Normalize (${selectedRenameableCount})`)}
-          </button>
+          </Button>
         </div>
       </div>
     </Dialog>
@@ -772,11 +786,11 @@ function OperationRow({
           <span
             className="mt-1 inline-block rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-1.5 py-0.5 text-[11px] text-[var(--pq-warning)]"
             title={l(
-              '检测到同目录旁挂 JSON，改名后将优先使用 MinerU 缓存',
-              'Sibling JSON detected in the same folder; MinerU cache will be preferred after renaming',
+              '此 PDF 有同目录解析结果。改名后将优先使用已缓存的解析结果。',
+              'This PDF has parsing results in its folder. Cached results will be used first after renaming.',
             )}
           >
-            {l('检测到同目录旁挂 JSON', 'Sibling JSON detected')}
+            {l('已有本地解析结果', 'Local parsing results found')}
           </span>
         ) : null}
       </td>
@@ -945,20 +959,18 @@ export function PdfNamingSyncPromptBanner({
       className="flex flex-wrap items-center gap-2 border-b border-[var(--pq-border)] bg-[var(--pq-info-bg)] px-4 py-2 text-xs text-[var(--pq-info)]"
     >
       <span className="min-w-0 flex-1 leading-5">{message}</span>
-      <button
+      <Button size="sm"
         type="button"
-        onClick={() => onNormalizeNow(prompt)}
-        className="pq-button px-2.5 py-1 text-xs"
+        onClick={() => onNormalizeNow(prompt)} className="text-xs"
       >
         {l('立即整理', 'Normalize now')}
-      </button>
-      <button
+      </Button>
+      <Button size="sm"
         type="button"
-        onClick={onDismiss}
-        className="pq-button px-2.5 py-1 text-xs"
+        onClick={onDismiss} className="text-xs"
       >
         {l('忽略', 'Dismiss')}
-      </button>
+      </Button>
     </div>
   );
 }

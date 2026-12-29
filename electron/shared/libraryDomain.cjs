@@ -354,6 +354,7 @@ function buildImportedPaperRecord({
       mimeType: 'application/pdf',
       fileSize: att.fileSize,
       contentHash: att.contentHash,
+      ...(Number.isSafeInteger(meta.pageCount) && meta.pageCount > 0 ? { pageCount: meta.pageCount } : {}),
       createdAt,
       missing: false,
     }],

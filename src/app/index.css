@@ -806,7 +806,7 @@ select:focus-visible,
 }
 
 .pq-chat-composer:focus-within {
-  border-color: var(--pq-border-strong);
+  border-color: var(--pq-accent);
   box-shadow: var(--pq-shadow-float);
 }
 
@@ -817,6 +817,7 @@ select:focus-visible,
 }
 
 .dark .pq-chat-composer:focus-within {
+  border-color: var(--pq-accent);
   box-shadow: var(--pq-shadow-float);
 }
 

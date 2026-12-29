@@ -281,11 +281,12 @@ export async function getLibraryPaperSummary(paperId: string): Promise<PaperList
   }
 }
 
-/** 批量收藏、分档或移动分类：一个事务完成，避免全选后逐篇 IPC。 */
+/** 批量收藏、分档、添加或移除分类关系。整批更新在一个事务内完成。 */
 export async function batchUpdateLibraryPapers(request: {
   paperIds: string[];
   isFavorite?: boolean;
   addCategoryId?: string;
+  removeCategoryId?: string;
   tier?: PaperTier | null;
 }): Promise<BatchUpdatePapersResult> {
   try {
@@ -295,7 +296,7 @@ export async function batchUpdateLibraryPapers(request: {
   }
 }
 
-/** 批量删除文献：文件清理后单事务删除记录。 */
+/** 在单个事务中删除文献记录，提交后清理用户勾选的托管文件。 */
 export async function batchDeleteLibraryPapers(request: {
   paperIds: string[];
   deleteFiles?: boolean;
@@ -411,6 +412,10 @@ export async function setLibraryPaperCategories(
 }
 
 export type UpdateLibraryPaperRequest = UpdatePaperRequest & {
+  /** Compare membership inside the metadata transaction, including when a category deletion did not advance updatedAt. */
+  expectedCategoryIds?: string[];
+  /** Omit to preserve memberships, or send [] to clear them. Requires both snapshot guards. */
+  categoryIds?: string[];
   sourceRevision?: number;
   expectedSourceRevision?: number;
 };
@@ -617,6 +622,10 @@ export interface ReopenHistoricalAttachmentResult {
   pendingReviewCount: number;
   excerpts: string[];
   suggestedActions: Array<'relocate' | 'reattach'>;
+}
+
+export function getAttachmentToolSummary(paperId: string) {
+  return invoke<{ detachedCount: number; pendingReviewCount: number }>('library_attachment_tool_summary', { paperId });
 }
 
 export async function listAttachmentHistory(

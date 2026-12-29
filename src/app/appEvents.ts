@@ -112,12 +112,13 @@ export function emitOpenStandalonePdf() {
 
 export interface OpenLibraryPaperEventDetail {
   paperId: string;
+  attachmentId?: string;
 }
 
-export function emitOpenLibraryPaper(paperId: string) {
+export function emitOpenLibraryPaper(paperId: string, attachmentId?: string) {
   window.dispatchEvent(
     new CustomEvent<OpenLibraryPaperEventDetail>(OPEN_LIBRARY_PAPER_EVENT, {
-      detail: { paperId },
+      detail: attachmentId ? { paperId, attachmentId } : { paperId },
     }),
   );
 }

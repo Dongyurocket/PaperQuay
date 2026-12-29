@@ -247,3 +247,16 @@ export function paperDraftChanged(paper: LiteraturePaper, draft: PaperDetailsDra
   }
   return comparable([...draft.categories].sort()) !== comparable([...paper.categoryIds].sort());
 }
+
+export function translatedError(error: string, l: (zh: string, en: string) => string): string {
+  switch (error) {
+    case 'invalid-year': return l('年份须为 1000 至明年之间的四位数。', 'Enter a four-digit year between 1000 and next year.');
+    case 'invalid-doi': return l('DOI 格式无效。', 'The DOI format is invalid.');
+    case 'invalid-issn': return l('ISSN 格式或校验位无效。', 'The ISSN format or checksum is invalid.');
+    case 'invalid-url': return l('请输入有效的 HTTP 或 HTTPS URL。', 'Enter a valid HTTP or HTTPS URL.');
+    case 'invalid-language': return l('请输入有效的 BCP 47 论文语言标签。', 'Enter a valid BCP 47 paper-language tag.');
+    case 'invalid-citation-key': return l('引用键只能包含字母、数字、下划线、冒号、连字符和句点。', 'Citation keys may contain letters, numbers, underscore, colon, hyphen, and period.');
+    case 'invalid-orcid': return l('ORCID 格式或校验位无效。', 'The ORCID format or checksum is invalid.');
+    default: return error;
+  }
+}

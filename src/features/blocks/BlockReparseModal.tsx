@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { useState, useEffect, useMemo } from 'react';
 import { BlockVisualRepairSession } from './BlockVisualRepairSession';
 import { Sparkles, RefreshCw, Check, RotateCcw, X, Bot, AlertCircle, Pencil, Trash2, Square } from 'lucide-react';
@@ -115,7 +116,10 @@ export function BlockReparseModal({
     const completed = await session.recognize({
       presetId: selectedPreset.id, vision: visionEnabled, prompt: customPrompt, blockType: block.type,
     }, reparseBlockWithAi);
-    if (completed) setDraftTab('edit');
+    if (completed) {
+      setDraftTab('edit');
+      setTab('manual');
+    }
   };
 
   const handleSave = async () => {
@@ -150,7 +154,7 @@ export function BlockReparseModal({
       : !visionEnabled
         ? l('仅文本修复：所选模型未标记支持视觉，不会发送图片。可在模型设置中核对视觉能力。', 'Text repair only: the selected model is not marked as vision capable. No image will be sent. Check vision support in model settings.')
         : !hasGeometry
-          ? l('仅文本修复：该区块缺少原 PDF 或有效 bbox，无法获取切片。', 'Text repair only: the original PDF or valid bbox is unavailable.')
+          ? l('仅文本修复：该区块缺少原 PDF 或位置坐标，无法获取切片。', 'Text repair only: the PDF or its block coordinates are missing.')
           : l('仅文本修复：PDF 切片生成失败。尚未发送模型请求，可修复 PDF 来源后重新打开，或手动开始文本修复。', 'Text repair only: the PDF crop could not be created. No model request has been sent. Fix the PDF source and reopen, or start text repair manually.');
 
   const requestClose = () => {
@@ -184,26 +188,24 @@ export function BlockReparseModal({
           </h3>
           <p className="text-xs text-[var(--pq-text-faint)]">{l(`第 ${block.pageIndex + 1} 页 · 块 ${block.blockIndex + 1}`, `Page ${block.pageIndex + 1} · Block ${block.blockIndex + 1}`)}</p>
         </div>
-        <button type="button" onClick={requestClose} disabled={saving} aria-label={l('关闭', 'Close')} className="rounded-lg p-1 text-[var(--pq-text-faint)] disabled:opacity-40"><X className="h-4 w-4" /></button>
+        <Button size="sm" onClick={requestClose} disabled={saving} aria-label={l('关闭', 'Close')} className="rounded-lg p-1 text-[var(--pq-text-faint)] disabled:opacity-40"><X className="h-4 w-4" /></Button>
       </div>
 
       <div className="flex items-center gap-1 border-b border-[var(--pq-border)] px-5 py-2 text-xs">
-        <button
-          type="button"
+        <Button size="sm"
           onClick={() => setTab('manual')}
           className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${tab === 'manual' ? 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]' : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)]'}`}
         >
           <Pencil className="h-3.5 w-3.5" />
           {l('手动编辑', 'Manual edit')}
-        </button>
-        <button
-          type="button"
+        </Button>
+        <Button size="sm"
           onClick={() => setTab('ai')}
           className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${tab === 'ai' ? 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]' : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)]'}`}
         >
           <Sparkles className="h-3.5 w-3.5" />
           {l('AI 重析', 'AI Re-parse')}
-        </button>
+        </Button>
       </div>
 
       <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
@@ -220,8 +222,8 @@ export function BlockReparseModal({
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--pq-text-muted)]">
               <span>{l('直接修改识别的 Markdown 文本，支持表格与 LaTeX 公式。', 'Edit the recognized Markdown directly; tables and LaTeX are supported.')}</span>
               <div className="flex gap-1 rounded-lg border border-[var(--pq-border)] p-0.5">
-                <button type="button" onClick={() => setDraftTab('edit')} className={`rounded-md px-2 py-0.5 ${draftTab === 'edit' ? 'bg-[var(--pq-accent-bg)] font-semibold text-[var(--pq-accent)]' : ''}`}>{l('编辑', 'Edit')}</button>
-                <button type="button" onClick={() => setDraftTab('preview')} className={`rounded-md px-2 py-0.5 ${draftTab === 'preview' ? 'bg-[var(--pq-accent-bg)] font-semibold text-[var(--pq-accent)]' : ''}`}>{l('预览', 'Preview')}</button>
+                <Button size="sm" onClick={() => setDraftTab('edit')} className={`rounded-md px-2 py-0.5 ${draftTab === 'edit' ? 'bg-[var(--pq-accent-bg)] font-semibold text-[var(--pq-accent)]' : ''}`}>{l('编辑', 'Edit')}</Button>
+                <Button size="sm" onClick={() => setDraftTab('preview')} className={`rounded-md px-2 py-0.5 ${draftTab === 'preview' ? 'bg-[var(--pq-accent-bg)] font-semibold text-[var(--pq-accent)]' : ''}`}>{l('预览', 'Preview')}</Button>
               </div>
             </div>
             {draftTab === 'edit' ? (
@@ -232,7 +234,7 @@ export function BlockReparseModal({
                 spellCheck={false}
                 rows={16}
                 aria-label={l('识别结果 Markdown', 'Recognized Markdown')}
-                className="min-h-[18rem] w-full resize-y rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 font-mono text-[12px] leading-5 text-[var(--pq-text)] outline-none focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60 dark:bg-[var(--pq-surface-2)]"
+                className="pq-input min-h-[18rem] w-full resize-y rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 font-mono text-[12px] leading-5 text-[var(--pq-text)] focus:border-[color-mix(in_srgb,var(--pq-accent)_45%,transparent)] disabled:opacity-60 dark:bg-[var(--pq-surface-2)]"
               />
             ) : (
               <div className="max-h-[26rem] min-h-[18rem] overflow-auto rounded-xl border border-[var(--pq-border)] p-3">
@@ -263,13 +265,13 @@ export function BlockReparseModal({
           <>
             <label className="block space-y-1.5 text-xs font-medium text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
               <span className="flex items-center gap-1.5"><Bot className="h-3.5 w-3.5" />{l('选择 AI 大模型', 'Select AI Model')}</span>
-              <select value={selectedPresetId} disabled={busy} onChange={(event) => setSelectedPresetId(event.target.value)} className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 dark:bg-[var(--pq-surface-2)]">
+              <select value={selectedPresetId} disabled={busy} onChange={(event) => setSelectedPresetId(event.target.value)} className="pq-input w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 dark:bg-[var(--pq-surface-2)]">
                 {!availablePresets.length && <option value="">{l('请先在设置中配置 AI 模型', 'Configure an AI model in settings')}</option>}
                 {availablePresets.map((preset) => <option key={preset.id} value={preset.id}>{preset.label || preset.model} · {preset.supportsVision ? l('视觉', 'Vision') : l('文本', 'Text')}</option>)}
               </select>
             </label>
             <div role="status" className="rounded-xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] p-3 text-xs text-[var(--pq-accent)] ">{inputNotice}</div>
-            {imageDataUrl && <img src={imageDataUrl} alt={l('将发送给模型的原 PDF 区块切片', 'Original PDF crop to send to the model')} className="max-h-52 w-full rounded-lg border border-[var(--pq-border)] bg-white object-contain" />}
+            {imageDataUrl && <img src={imageDataUrl} alt={l('将发送给模型的原 PDF 区块切片', 'Original PDF crop to send to the model')} className="max-h-52 w-full rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-1)] object-contain" />}
             <label className="block space-y-1.5 text-xs text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
               <span>{l('补充要求（可选）', 'Additional instructions (optional)')}</span>
               <input value={customPrompt} disabled={busy} onChange={(event) => setCustomPrompt(event.target.value)} placeholder={l('例如：删除页眉页脚，保留公式编号与单位', 'e.g. Remove running headers, keep equation numbers and units')} className="w-full rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 dark:bg-[var(--pq-surface-2)]" />
@@ -283,8 +285,8 @@ export function BlockReparseModal({
                 <div className="flex items-center justify-between text-xs">
                   <span className="font-semibold text-[var(--pq-success)]">{resultSource === 'image' ? l('图片重析结果', 'Image re-parse result') : l('文本修复结果', 'Text repair result')}</span>
                   <div className="flex gap-2">
-                    <button type="button" onClick={() => setViewTab('preview')} className={viewTab === 'preview' ? 'font-bold' : ''}>{l('预览', 'Preview')}</button>
-                    <button type="button" onClick={() => setViewTab('source')} className={viewTab === 'source' ? 'font-bold' : ''}>{l('Markdown 原文', 'Markdown source')}</button>
+                    <Button size="sm" onClick={() => setViewTab('preview')} className={viewTab === 'preview' ? 'font-bold' : ''}>{l('预览', 'Preview')}</Button>
+                    <Button size="sm" onClick={() => setViewTab('source')} className={viewTab === 'source' ? 'font-bold' : ''}>{l('Markdown 原文', 'Markdown source')}</Button>
                   </div>
                 </div>
                 <details className="text-xs text-[var(--pq-text-muted)]">
@@ -324,19 +326,18 @@ export function BlockReparseModal({
               </div>
             )}
             <div className="flex flex-wrap items-center gap-2">
-              <button type="button" disabled={busy || preparingImage || !selectedPreset || (!initialText.trim() && !imageDataUrl)} onClick={handleStartReparse} className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-3 py-2 text-xs font-medium text-[var(--pq-accent)] disabled:opacity-40 ">
+              <Button size="sm" disabled={busy || preparingImage || !selectedPreset || (!initialText.trim() && !imageDataUrl)} onClick={handleStartReparse} className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-3 py-2 text-xs font-medium text-[var(--pq-accent)] disabled:opacity-40 ">
                 {loading ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
                 {loading ? l('大模型正在处理…', 'Processing…') : imageDataUrl ? l('开始重新识别', 'Start re-parse') : l('开始文本修复', 'Start text repair')}
-              </button>
+              </Button>
               {loading ? (
-                <button
-                  type="button"
+                <Button size="sm"
                   onClick={handleStopReparse}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_35%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs font-medium text-[var(--pq-danger)]"
                 >
                   <Square className="h-3 w-3" />
                   {l('停止识别', 'Stop recognition')}
-                </button>
+                </Button>
               ) : null}
             </div>
           </>
@@ -348,22 +349,22 @@ export function BlockReparseModal({
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--pq-border)] px-5 py-3.5 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           {hasCustomOverride && onReset && (
-            <button type="button" disabled={busy || !storageReady} onClick={handleRestore} className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 disabled:opacity-40">
+            <Button size="sm" disabled={busy || !storageReady} onClick={handleRestore} className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 disabled:opacity-40">
               <RotateCcw className="h-3.5 w-3.5" />{l('恢复原始识别', 'Restore original')}
-            </button>
+            </Button>
           )}
           {onDelete && (
-            <button type="button" disabled={busy || !storageReady} onClick={handleDelete} className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_35%,transparent)] px-3 py-1.5 text-[var(--pq-danger)] disabled:opacity-40">
+            <Button size="sm" disabled={busy || !storageReady} onClick={handleDelete} className="inline-flex items-center gap-1.5 rounded-xl border border-[color-mix(in_srgb,var(--pq-danger)_35%,transparent)] px-3 py-1.5 text-[var(--pq-danger)] disabled:opacity-40">
               <Trash2 className="h-3.5 w-3.5" />{l('删除此块', 'Delete block')}
-            </button>
+            </Button>
           )}
         </div>
         <div className="flex items-center gap-2">
-          <button type="button" onClick={requestClose} disabled={saving} className="px-3 py-1.5 disabled:opacity-40">{l('取消', 'Cancel')}</button>
-          <button type="button" disabled={busy || !storageReady || !draft.trim() || !dirty} onClick={handleSave} className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--pq-accent-button-bg)] px-3 py-1.5 text-[var(--pq-accent-button-text)] disabled:opacity-40">
+          <Button size="sm" onClick={requestClose} disabled={saving} className="px-3 py-1.5 disabled:opacity-40">{l('取消', 'Cancel')}</Button>
+          <Button size="sm" variant="primary" disabled={busy || !storageReady || !draft.trim() || !dirty} onClick={handleSave} className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--pq-accent-button-bg)] px-3 py-1.5 text-[var(--pq-accent-button-text)] disabled:opacity-40">
             {saving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
             {saving ? l('保存中…', 'Saving…') : l('保存并应用', 'Save and apply')}
-          </button>
+          </Button>
         </div>
       </div>
     </Dialog>

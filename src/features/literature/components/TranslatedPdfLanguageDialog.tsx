@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Dialog } from '../../../ui/dialog';
@@ -39,7 +40,7 @@ export default function TranslatedPdfLanguageDialog({
     const nextLanguage = canonicalizeBcp47Language(draft);
 
     if (!nextLanguage) {
-      setError(l('请输入有效的 BCP 47 语言标签', 'Enter a valid BCP 47 language tag'));
+      setError(l('请输入有效的语言代码。', 'Enter a valid language code.'));
       return;
     }
 
@@ -93,7 +94,7 @@ export default function TranslatedPdfLanguageDialog({
           {paperTitle} · {fileName}
         </p>
         <label htmlFor="translated-language-preset" className="mt-4 block text-xs font-medium text-[var(--pq-text)]">
-          {l('BCP 47 语言标签', 'BCP 47 language tag')}
+          {l('语言代码', 'language code')}
         </label>
         <select
           id="translated-language-preset"
@@ -124,23 +125,23 @@ export default function TranslatedPdfLanguageDialog({
           placeholder={l('zh-CN、en、ja-JP…', 'zh-CN, en, ja-JP…')}
           className="pq-input mt-2 w-full px-3 py-2 text-[13px]"
         />
+        {!error && draft.trim() && !canonicalizeBcp47Language(draft) && <p role="alert" className="text-xs text-[var(--pq-danger)]">{l('请输入有效的语言代码。', 'Enter a valid language code.')}</p>}
         {error ? <p role="alert" className="mt-2 text-xs text-[var(--pq-danger)]">{error}</p> : null}
         <div className="mt-5 flex flex-wrap justify-between gap-2">
-          <button
+          <Button size="sm"
             type="button"
             disabled={busy || !language}
-            onClick={() => void clear()}
-            className="pq-button px-3 py-1.5 text-xs disabled:opacity-60"
+            onClick={() => void clear()} className="text-xs"
           >
             {l('清除语言', 'Clear language')}
-          </button>
+          </Button>
           <div className="ml-auto flex gap-2">
-            <button type="button" disabled={busy} onClick={onClose} className="pq-button px-3 py-1.5 text-xs">
+            <Button size="sm" type="button" disabled={busy} onClick={onClose} className="text-xs">
               {l('取消', 'Cancel')}
-            </button>
-            <button type="submit" disabled={busy || !draft.trim()} className="pq-button-primary px-3 py-1.5 text-xs disabled:opacity-50">
+            </Button>
+            <Button size="sm" variant="primary" type="submit" disabled={busy || !canonicalizeBcp47Language(draft)} className="text-xs">
               {busy ? l('保存中…', 'Saving…') : l('保存', 'Save')}
-            </button>
+            </Button>
           </div>
         </div>
       </form>

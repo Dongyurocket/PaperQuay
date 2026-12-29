@@ -255,6 +255,7 @@ async function loadKnowledgeGraphWorkspace() {
     `,
     perfTrace: 'export const perfMark = () => {}; export const perfMeasure = () => {};',
     graphPresentation: `
+      export const ragStatusLabel = (status) => status;
       export const DEFAULT_GRAPH_FACETS = {
         communityId: null,
         categoryId: null,
@@ -619,6 +620,8 @@ test('StrictMode remount keeps graph preference scheduling alive after the first
       ));
       await Promise.resolve();
     });
+    const controls = container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]');
+    if (controls) await act(async () => controls.click());
     const sidebarProps = (globalThis as Record<string, any>).__graphWorkspaceSidebarProps as
       | { onEdgeBudgetChange?: (value: number) => void }
       | undefined;

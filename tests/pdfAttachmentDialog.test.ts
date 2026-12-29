@@ -27,6 +27,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
       resolveDir: process.cwd(),
       contents: `
         export { default } from './src/features/literature/components/AttachmentChangeDialog';
+        export { PdfBatchQualityDialog } from './src/features/literature/components/PdfQualityPanel';
         export { default as PaperAttachments } from './src/features/literature/components/PaperAttachments';
       `,
     },
@@ -58,7 +59,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
       },
     }],
   });
-  const mod = { exports: { default: undefined, PaperAttachments: undefined } };
+  const mod = { exports: { default: undefined, PaperAttachments: undefined, PdfBatchQualityDialog: undefined } };
   new Function('module', 'exports', 'require', bundle.outputFiles[0].text)(mod, mod.exports, require);
   const calls: Array<{ command: string; request: Record<string, unknown> }> = [];
   let saved = 0;
@@ -82,7 +83,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
     initial: { paperId: 'p', action: 'replace', attachmentId: 'a', sourcePath: 'new.pdf', importMode: 'copy', oldDisposition: 'detach' },
     title: '更换', canRebuild: true, onClose() {}, onSaved() { saved++; },
   })));
-  const button = (label: string) => [...document.querySelectorAll('button')].find(item => item.textContent === label);
+  const button = (label: string) => [...document.querySelectorAll('button')].find(item => item.textContent?.trim() === label);
   const click = async (label: string) => {
     const target = button(label);
     assert.ok(target, label);
@@ -115,6 +116,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
   const destinations = [null, '/existing.pdf', '/failed.pdf', '/copy.pdf'];
   Reflect.set(window, 'paperquay', {
     async invoke(command: string, args: unknown) {
+      if (command === 'library_attachment_tool_summary') return { detachedCount: 0, pendingReviewCount: 0 };
       if (command === 'select_save_pdf_path') return destinations.shift();
       exported.push({ command, args });
       if (exported.length === 1) throw new Error('EEXIST');
@@ -203,12 +205,17 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
 
   // B7: inline promote replacement version on removing primary PDF + Cancel default focus
   const removeCalls: Array<{ command: string; request: Record<string, unknown> }> = [];
+  let previewFails = true;
+  let commitFails = true;
+  let refreshes = 0;
+  const removals: string[] = [];
   let promotedResult: Record<string, unknown> | null = null;
   Reflect.set(window, 'paperquay', {
     async invoke(command: string, args: { request: Record<string, unknown> }) {
       removeCalls.push({ command, request: args.request });
       if (command === 'library_preview_attachment_change') {
         const isPromote = args.request.action === 'set-primary';
+        if (isPromote && previewFails) { previewFails = false; throw Error('unavailable'); }
         return {
           paperId: 'p', action: args.request.action, previewVersion: isPromote ? 'tok-promote' : 'tok-remove',
           expectedUpdatedAt: isPromote ? 21 : 20,
@@ -222,6 +229,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
           deletedFile: false, warnings: [], indexStatus: 'waiting-attachment', reviewCount: 0,
         };
       }
+      if (commitFails) { commitFails = false; throw Error('response lost'); }
       return {
         paperId: 'p', operationId: 'op-prom', updatedAt: 22, primaryAttachmentId: 'v2', sourceRevision: 2,
         attachments: [{ id: 'v2', paperId: 'p', kind: 'pdf', fileName: 'v2.pdf', storedPath: '/v2.pdf' }],
@@ -239,7 +247,8 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
       ],
     },
     initial: { paperId: 'p', action: 'remove', attachmentId: 'o1', deleteFile: false },
-    title: '移除附件', canRebuild: true, onRefresh: async () => {}, onClose() {},
+    title: '移除附件', canRebuild: true, onRefresh: async () => { refreshes++; }, onClose() {},
+    onRemovalSaved(res: { operationId: string }) { removals.push(res.operationId); },
     onSaved(res: Record<string, unknown>) { promotedResult = res; },
   })));
   const promoteSelect = document.querySelector<HTMLSelectElement>('select[aria-label="移除后主原文安排"]')!;
@@ -248,7 +257,15 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
   await setSelectValue(promoteSelect, 'v2');
   await click('预览影响');
   await click('移除并提升所选版本');
-  assert.equal(removeCalls.length, 4);
+  assert.match(document.body.textContent ?? '', /已移除，提升所选版本失败/);
+  assert.equal(button('移除并提升所选版本'), undefined);
+  assert.deepEqual(removals, ['op-rem']);
+  assert.equal(refreshes, 1);
+  await click('仅重试提升');
+  await click('仅重试提升');
+  assert.equal(removeCalls.filter(call => call.request.action === 'remove').length, 2);
+  assert.equal(removeCalls.length, 6);
+  assert.deepEqual(removeCalls[4], removeCalls[5]);
   assert.equal(removeCalls[0].request.action, 'remove');
   assert.equal(removeCalls[1].request.action, 'remove');
   assert.equal(removeCalls[2].request.action, 'set-primary');
@@ -264,6 +281,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
   const historyCalls: Array<{ command: string; args: unknown }> = [];
   Reflect.set(window, 'paperquay', {
     async invoke(command: string, args: unknown) {
+      if (command === 'library_attachment_tool_summary') return { detachedCount: 2, pendingReviewCount: 2 };
       historyCalls.push({ command, args });
       if (command === 'library_list_attachment_history') {
         return [
@@ -313,11 +331,26 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
     disabled: false, canRebuild: true, rebuild: { states: {}, run() {}, retry() {} },
     onHandled() {}, onRefresh: async () => {},
   })));
-  const pathNode = document.querySelector<HTMLParagraphElement>('p.truncate');
-  assert.equal(pathNode?.getAttribute('title'), longChinesePath);
-  assert.ok(document.querySelector('button[aria-label^="复制完整路径"]'), 'direct copy full path button must exist');
-
-  await click('解绑历史');
+  const fileButton = document.querySelector<HTMLButtonElement>('button[title]');
+  assert.equal(fileButton?.title, longChinesePath);
+  assert.equal(document.body.textContent?.includes(longChinesePath), false);
+  assert.equal(document.body.textContent?.includes('? 页'), false);
+  assert.equal(document.querySelector('button[aria-label^="复制完整路径"]'), null);
+  await act(async () => fileButton!.click());
+  assert.equal(reopenedEvents.pop()?.attachmentId, 'cur');
+  assert.match(document.body.textContent ?? '', /有 2 处摘录待复核/);
+  assert.equal(button('复核摘录定位'), undefined);
+  await click('工具');
+  await click('检查与补齐 PDF…');
+  assert.ok(button('检查 PDF 与题录'));
+  assert.equal(button('选择多篇'), undefined);
+  await click('关闭');
+  await click('工具');
+  await click('复核摘录定位');
+  assert.ok(button('预览匹配'));
+  await click('关闭');
+  await click('工具');
+  await click('解绑历史 (2)');
   assert.equal(historyCalls[0].command, 'library_list_attachment_history');
   assert.match(document.body.textContent ?? '', /adkins-old\.pdf/);
   assert.match(document.body.textContent ?? '', /Optimum propeller circulation excerpt/);
@@ -328,5 +361,26 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
   assert.equal(historyCalls[1].command, 'library_reopen_historical_attachment');
   assert.equal(reopenedEvents.length, 1);
   assert.equal(reopenedEvents[0].historicalPath, '/lib/adkins-old.pdf');
+  const bulkRequests: string[] = [];
+  const papers = ['p1', 'p2'].map(id => ({ id, title: id, updatedAt: 1, attachments: [] }));
+  Reflect.set(window, 'paperquay', {
+    async invoke(command: string, args: { paperId?: string; request?: { paperIds: string[] } }) {
+      if (command === 'library_query_papers') return { total: 2, papers };
+      if (command === 'library_get_paper') return papers.find(item => item.id === args.paperId);
+      if (command === 'library_inspect_pdf_identity') {
+        const id = args.request!.paperIds[0];
+        bulkRequests.push(id);
+        return { items: [{ paperId: id, status: 'insufficient', reason: 'missing', pageCount: null, evidence: [] }] };
+      }
+      throw Error(command);
+    },
+  });
+  await act(async () => root.render(createElement(mod.exports.PdfBatchQualityDialog, {
+    selectedPaperIds: ['p2'], onClose() {},
+  })));
+  assert.ok(document.getElementById('batch-pdf-quality'));
+  assert.equal(button('检查 PDF 与题录'), undefined);
+  await click('检查所选 (1)');
+  assert.deepEqual(bulkRequests, ['p2']);
   window.removeEventListener('paperquay:open-library-paper', onOpen);
 });

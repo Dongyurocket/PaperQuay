@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpenText,
@@ -543,12 +544,11 @@ export function LongDocOverviewPanel({
       {/* Step 1 Trigger (never auto-runs on document open) */}
       {!generating && !estimate ? (
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
+          <Button
             data-testid="long-doc-overview-start-btn"
             disabled={estimating || !documentKey}
             onClick={() => void handleRequestEstimate(docType)}
-            className="pq-button-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+            variant="primary" className="inline-flex items-center rounded-lg font-medium disabled:opacity-50"
           >
             {estimating ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -562,15 +562,14 @@ export function LongDocOverviewPanel({
                 ? l('重新估算 / 更新导览', 'Re-estimate / Update Guide')
                 : l('生成长文档导览 / 章节卡片', 'Generate Long-Document Guide / Chapter Cards')}
             </span>
-          </button>
+          </Button>
 
           {!hasPersistedOverview ? (
-            <button
-              type="button"
+            <Button
               data-testid="long-doc-overview-load-btn"
               disabled={loadingPersisted || !documentKey}
               onClick={() => void handleLoadPersistedOverview()}
-              className="pq-button inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
+              className="inline-flex items-center rounded-lg font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
             >
               {loadingPersisted ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -578,20 +577,19 @@ export function LongDocOverviewPanel({
                 <RefreshCw className="h-3.5 w-3.5" />
               )}
               <span>{l('读取已保存导览', 'Load Saved Guide')}</span>
-            </button>
+            </Button>
           ) : null}
 
           {isPaused ? (
-            <button
-              type="button"
+            <Button
               data-testid="long-doc-overview-resume-btn"
               disabled={!aiConfigured}
               onClick={() => void runGeneration({ forceRegenerate: false })}
-              className="pq-button inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--pq-accent)]"
+              className="inline-flex items-center rounded-lg font-medium text-[var(--pq-accent)]"
             >
               <Play className="h-3.5 w-3.5" />
               <span>{l('继续生成（跳过已完成）', 'Resume (Skip Completed)')}</span>
-            </button>
+            </Button>
           ) : null}
         </div>
       ) : null}
@@ -629,14 +627,14 @@ export function LongDocOverviewPanel({
           {estimate.excluded ? (
             <div className="rounded-lg bg-[var(--pq-warning-bg)] px-2.5 py-2 text-xs text-[var(--pq-warning)]">
               {l(
-                '当前文献已移出本地知识库（rag_enabled = 0），无法生成长文档导览。',
-                'This document is excluded from the local knowledge base and cannot generate an overview.',
+                '当前文献已暂停检索。恢复本地知识库检索后即可生成导览。',
+                'Resume local knowledge base retrieval for this paper to generate its guide.',
               )}
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
               <div className="rounded-lg border border-[var(--pq-border-soft)] bg-[var(--pq-surface-1)] p-2">
-                <div className="text-[var(--pq-text-faint)]">{l('章节 / 叶子节点', 'Chapters / Leaves')}</div>
+                <div className="text-[var(--pq-text-faint)]">{l('章节 / 小节', 'Chapters / Sections')}</div>
                 <div className="mt-0.5 text-xs font-semibold tabular-nums text-[var(--pq-text)]">
                   {estimate.chapterCount} / {estimate.leafCount}
                 </div>
@@ -672,12 +670,11 @@ export function LongDocOverviewPanel({
           ) : null}
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
+            <Button
               data-testid="long-doc-overview-confirm-btn"
               disabled={!aiConfigured || estimate.excluded || estimating}
               onClick={() => void runGeneration({ forceRegenerate: false })}
-              className="pq-button-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+              variant="primary" className="inline-flex items-center rounded-lg font-medium disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
               <span>
@@ -685,15 +682,14 @@ export function LongDocOverviewPanel({
                   ? l('确认并继续生成', 'Confirm & Resume')
                   : l('确认并开始生成', 'Confirm & Generate')}
               </span>
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
               data-testid="long-doc-overview-cancel-btn"
               onClick={() => setEstimate(null)}
-              className="pq-button rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--pq-text-muted)]"
+              className="rounded-lg font-medium text-[var(--pq-text-muted)]"
             >
               {l('取消', 'Cancel')}
-            </button>
+            </Button>
           </div>
         </div>
       ) : null}
@@ -711,16 +707,15 @@ export function LongDocOverviewPanel({
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--pq-accent)]" />
               <span className="truncate font-medium text-[var(--pq-text)]">{phaseLabel}</span>
             </div>
-            <button
-              type="button"
+            <Button
               data-testid="long-doc-overview-pause-btn"
               disabled={pausing}
               onClick={() => void handlePause()}
-              className="pq-button inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium text-[var(--pq-text)]"
+              size="sm" className="inline-flex shrink-0 items-center rounded-lg font-medium text-[var(--pq-text)]"
             >
               <Pause className="h-3 w-3" />
               <span>{pausing ? l('正在暂停…', 'Pausing…') : l('暂停', 'Pause')}</span>
-            </button>
+            </Button>
           </div>
 
           <div
@@ -761,24 +756,7 @@ export function LongDocOverviewPanel({
                 <span className="text-xs font-semibold text-[var(--pq-text)]">
                   {l('全文导览摘要', 'Executive Summary')}
                 </span>
-                {!hasPersistedOverview ? (
-            <button
-              type="button"
-              data-testid="long-doc-overview-load-btn"
-              disabled={loadingPersisted || !documentKey}
-              onClick={() => void handleLoadPersistedOverview()}
-              className="pq-button inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--pq-text-muted)] disabled:opacity-50"
-            >
-              {loadingPersisted ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5" />
-              )}
-              <span>{l('读取已保存导览', 'Load Saved Guide')}</span>
-            </button>
-          ) : null}
-
-          {isPaused ? (
+                {isPaused ? (
                   <span className="rounded-full bg-[var(--pq-warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--pq-warning)]">
                     {l('已暂停', 'Paused')}
                   </span>
@@ -885,23 +863,21 @@ export function LongDocOverviewPanel({
                         {(onJumpToPage && displayPages) || onAskAboutChapter ? (
                           <div className="flex flex-wrap items-center gap-2 pt-1">
                             {onJumpToPage && displayPages ? (
-                              <button
-                                type="button"
+                              <Button
                                 onClick={() => onJumpToPage(displayPages.startPage, chapter.nodeId)}
-                                className="pq-button rounded-md px-2 py-1 text-[11px] font-medium text-[var(--pq-accent)]"
+                                size="sm" className="rounded-md font-medium text-[var(--pq-accent)]"
                               >
                                 {l(`跳转第 ${displayPages.startPage} 页`, `Jump to p. ${displayPages.startPage}`)}
-                              </button>
+                              </Button>
                             ) : null}
                             {onAskAboutChapter ? (
-                              <button
-                                type="button"
+                              <Button
                                 onClick={() => onAskAboutChapter(chapter)}
-                                className="pq-button inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[var(--pq-text-muted)]"
+                                size="sm" className="inline-flex items-center rounded-md font-medium text-[var(--pq-text-muted)]"
                               >
                                 <MessageSquarePlus className="h-3 w-3" />
                                 <span>{l('围绕本章提问', 'Ask about chapter')}</span>
-                              </button>
+                              </Button>
                             ) : null}
                           </div>
                         ) : null}
@@ -915,12 +891,11 @@ export function LongDocOverviewPanel({
 
           <div className="space-y-1.5 border-t border-[var(--pq-border-soft)] pt-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
+              <Button
                 data-testid="long-doc-overview-export-btn"
                 disabled={exportingNote}
                 onClick={() => void handleExportToNote()}
-                className="pq-button inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--pq-accent)]"
+                className="inline-flex items-center rounded-lg font-medium text-[var(--pq-accent)]"
               >
                 {exportingNote ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -928,7 +903,7 @@ export function LongDocOverviewPanel({
                   <FilePlus2 className="h-3.5 w-3.5" />
                 )}
                 <span>{l('导出为带锚点笔记', 'Export as Anchored Note')}</span>
-              </button>
+              </Button>
               {exportedNoteResult ? (
                 <span
                   data-testid="long-doc-overview-export-status"

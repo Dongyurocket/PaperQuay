@@ -48,6 +48,18 @@ export function NotesList({
     };
   }, [canBatchUpdate]);
 
+  useEffect(() => {
+    const visible = new Set(notes.map((note) => note.id));
+    setSelectedIds((current) => {
+      const next = new Set([...current].filter((id) => visible.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [notes]);
+
+  useEffect(() => {
+    if (!selectedIds.size) setTagDialogOpen(false);
+  }, [selectedIds]);
+
   if (notes.length === 0) {
     return (
       <div className="rounded-[var(--pq-radius-md)] border border-dashed border-[var(--pq-border-subtle)] bg-[var(--pq-surface-1)] px-4 py-7 text-center text-sm text-[var(--pq-text-faint)]">

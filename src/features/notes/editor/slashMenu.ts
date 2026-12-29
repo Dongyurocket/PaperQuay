@@ -86,7 +86,7 @@ export function runSlashCommand(
 
   if (item.id === 'component') {
     const insertAt = range.from;
-    chain.insertContent(componentBlockNode('Component'), { updateSelection: false }).run();
+    chain.insertContent(componentBlockNode(effectiveLocale === 'en-US' ? item.label : item.labelZh), { updateSelection: false }).run();
     focusTextPosition(editor, insertAt + 2);
     return;
   }

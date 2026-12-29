@@ -1,3 +1,5 @@
+import { askAboutBlockLabel } from './blockTypeLabel';
+import { hasVisibleReaderLayer, readerFloatingLayers } from '../reader/readerEscape';
 import {
   memo,
   useCallback,
@@ -766,14 +768,14 @@ function BlockViewer({
   useEffect(() => {
     if (!active || !multiSelectMode) return;
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || contextMenu || reparseTarget
+      if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented || contextMenu || reparseTarget
         || editsDialogOpen || aiRepairDialogOpen
-        || document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], dialog[open]')) return;
+        || hasVisibleReaderLayer(readerFloatingLayers)) return;
       event.preventDefault();
       exitMultiSelect();
     };
-    window.addEventListener('keydown', handleEscape);
-    return () => window.removeEventListener('keydown', handleEscape);
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
   }, [active, multiSelectMode, contextMenu, reparseTarget, editsDialogOpen, aiRepairDialogOpen, exitMultiSelect]);
 
   const refreshVisionPresets = useCallback(() => {
@@ -1354,13 +1356,8 @@ function BlockViewer({
     setBlockWindow((current) =>
       areVirtualWindowsEqual(current, expanded.window) ? current : expanded.window);
   }, [captureTextSelectionForResize, getItemSize, l]);
-  const handleNextResidualBlock = useCallback(() => {
-    if (!residualBlockIds.length) return;
-    const nextIndex = residualCursor % residualBlockIds.length;
-    const blockId = residualBlockIds[nextIndex];
-    const block = visibleBlocks.find((item) => item.blockId === blockId);
-    setResidualCursor((nextIndex + 1) % residualBlockIds.length);
-    if (!block) return;
+  const locateEditedBlock = useCallback((block: PositionedMineruBlock) => {
+    const blockId = block.blockId;
     onBlockClick(block);
     const index = visibleBlocks.findIndex((item) => item.blockId === blockId);
     const scroller = listRef.current;
@@ -1379,7 +1376,17 @@ function BlockViewer({
       });
     }
     setFlashBlockId(blockId);
-  }, [getItemSize, onBlockClick, residualBlockIds, residualCursor, smoothScroll, updateListWindow, visibleBlocks]);
+  }, [onBlockClick, visibleBlocks, getItemSize, smoothScroll, updateListWindow]);
+
+  const handleNextResidualBlock = useCallback(() => {
+    if (!residualBlockIds.length) return;
+    const nextIndex = residualCursor % residualBlockIds.length;
+    const blockId = residualBlockIds[nextIndex];
+    const block = visibleBlocks.find((item) => item.blockId === blockId);
+    setResidualCursor((nextIndex + 1) % residualBlockIds.length);
+    if (!block) return;
+    locateEditedBlock(block);
+  }, [residualBlockIds, residualCursor, visibleBlocks, locateEditedBlock]);
 
   const scheduleListWindowUpdate = useCallback(() => {
     if (windowRafRef.current) {
@@ -1900,22 +1907,6 @@ function BlockViewer({
       selectedBlockIds: [contextMenu.block.blockId],
       blockOverrides,
     }).toSelectedExcerpt();
-    if (onDistillBlocks) {
-      entries.push({
-        id: 'distill-block',
-        label: l('AI 提炼此块为摘录卡', 'AI distill this block to an excerpt card'),
-        icon: <Sparkles className="h-4 w-4" />,
-        disabled: !blockExcerpt.text.trim(),
-        onSelect: () => onDistillBlocks({ excerpt: blockExcerpt }),
-      });
-      if (activeExcerptCardTitle) entries.push({
-        id: 'distill-block-append',
-        label: l('AI 提炼并追加到当前摘录卡', 'AI distill and append to current excerpt card'),
-        icon: <FilePlus2 className="h-4 w-4" />,
-        disabled: !blockExcerpt.text.trim(),
-        onSelect: () => onDistillBlocks({ excerpt: blockExcerpt, appendToActiveCard: true }),
-      });
-    }
     entries.push({
       id: 'start-multi-select',
       label: l('从此块开始多选提炼', 'Start selecting blocks here'),
@@ -1948,7 +1939,6 @@ function BlockViewer({
       entries.push({
         id: 'select-section-blocks',
         label: l('选中本节全部块', 'Select all blocks in section'),
-        icon: <CheckSquare className="h-4 w-4" />,
         onSelect: () => selectBlockIds(sectionBlockIds),
       });
     }
@@ -1957,7 +1947,7 @@ function BlockViewer({
     entries.push({
       id: 'select-page-blocks',
       label: l('选中当前页全部块', 'Select all blocks on page'),
-      icon: <CheckSquare className="h-4 w-4" />,
+
       onSelect: () => selectBlockIds(pageBlockIds),
     });
 
@@ -1973,13 +1963,25 @@ function BlockViewer({
       return buildRenderableBlocks([block], mineruPath)[0]?.markdown.trim() ?? '';
     };
 
+    entries.push({ type: 'separator', id: 'selection-end' });
+    if (onDistillBlocks) {
+      entries.push({
+        id: 'distill-block',
+        label: l('AI 提炼此块为摘录卡', 'AI distill this block to an excerpt card'),
+        disabled: !blockExcerpt.text.trim(),
+        onSelect: () => onDistillBlocks({ excerpt: blockExcerpt }),
+      });
+      if (activeExcerptCardTitle) entries.push({
+        id: 'distill-block-append',
+        label: l('AI 提炼并追加到当前摘录卡', 'AI distill and append to current excerpt card'),
+        disabled: !blockExcerpt.text.trim(),
+        onSelect: () => onDistillBlocks({ excerpt: blockExcerpt, appendToActiveCard: true }),
+      });
+    }
     if (onAskBlockInQa) {
-      const isRichMedia = ['image', 'table', 'equation'].includes(contextMenu.block.type);
       entries.push({
         id: 'ask-block-in-qa',
-        label: isRichMedia
-          ? l('向 AI 提问此图/表/公式', 'Ask AI about this figure/table/formula')
-          : l('向 AI 提问此块', 'Ask AI about this block'),
+        label: askAboutBlockLabel(contextMenu.block.type, l),
         icon: <MessageSquare className="h-4 w-4" strokeWidth={1.9} />,
         tone: 'accent',
         onSelect: () => onAskBlockInQa(contextMenu.block),
@@ -2062,6 +2064,7 @@ function BlockViewer({
       });
     }
 
+    entries.push({ type: 'separator', id: 'repair-actions' });
     const blockTextForReparse =
       blockOverrides[contextMenu.block.blockId] || resolveContextMarkdown(contextMenu.block);
 
@@ -2077,7 +2080,7 @@ function BlockViewer({
 
     entries.push({
       id: 'reparse-block-ai',
-      label: l('✨ AI 重新识别此块', '✨ AI Re-parse This Block'),
+      label: l('AI 重新识别此块', 'AI Re-parse This Block'),
       icon: <Sparkles className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />,
       tone: 'default',
       disabled: !blockTextForReparse && !(pdfSource && isValidBBox(contextMenu.block.bbox)),
@@ -2585,6 +2588,161 @@ function BlockViewer({
       ref={containerRef}
       className="relative flex h-full min-h-0 flex-col bg-[var(--pq-bg-primary)] text-[var(--pq-text)]"
     >
+      {!hideToolbar ? (
+        <div
+          ref={toolbarHostRef}
+          data-pq-selection-ignore="true"
+          className="pq-block-toolbar-host select-none sticky top-0 z-40 shrink-0"
+        >
+          <div className="pq-toolbar flex h-9 w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden whitespace-nowrap border-b border-[var(--pq-border)] px-2">
+            {!toolbarOverflowIds.has('info') ? (
+              <IconButton
+                className="shrink-0"
+                title={blockInfoSummary}
+                aria-label={l('结构化阅读信息', 'Structured reading information')}
+              >
+                <Info className="h-4 w-4" strokeWidth={1.8} />
+              </IconButton>
+            ) : null}
+
+            {!toolbarOverflowIds.has('multiSelect') ? (
+              <Button
+                data-pq-selection-ignore="true"
+                size="md"
+                variant="ghost"
+                aria-pressed={multiSelectMode}
+                title={l('多选块（Ctrl/Cmd 单击，Shift 连选）', 'Select blocks (Ctrl/Cmd click, Shift range)')}
+                className={cn('select-none shrink-0 whitespace-nowrap px-2 text-[11px]', multiSelectMode && 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]')}
+                onClick={() => multiSelectMode ? exitMultiSelect() : setMultiSelectMode(true)}
+              >
+                <CheckSquare className="h-3.5 w-3.5 shrink-0" />
+                {multiSelectLabel}
+              </Button>
+            ) : null}
+
+            {editCount > 0 && !toolbarOverflowIds.has('edits') ? (
+              <Button variant="ghost"
+                onClick={() => setEditsDialogOpen(true)}
+                title={l(
+                  '查看并恢复手动调整过的识别结果',
+                  'Review and restore manually adjusted recognized content',
+                )}
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-2 py-1 text-[11px] font-medium text-[var(--pq-accent)]"
+              >
+                <Pencil className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                {l(`识别结果 ${editCount}`, `Edits ${editCount}`)}
+                {staleCount > 0 ? (
+                  <span className="text-[var(--pq-text-faint)]">
+                    {l(`· ${staleCount} 失效`, `· ${staleCount} stale`)}
+                  </span>
+                ) : null}
+              </Button>
+            ) : null}
+
+            <div
+              role="group"
+              aria-label={l('阅读视图模式', 'Reading view mode')}
+              className="flex shrink-0 flex-nowrap items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-0.5 text-[11px] text-[var(--pq-text-muted)]"
+            >
+              {displayModeOptions.map((option) => {
+                const selected = option.mode === activeDisplayMode;
+
+                return (
+                  <Button variant="ghost"
+                    key={option.mode}
+                    disabled={option.disabled}
+                    title={option.label}
+                    aria-pressed={selected}
+                    onClick={() => onTranslationDisplayModeChange?.(option.mode)}
+                    className={cn(
+                      'pq-nav-item shrink-0 whitespace-nowrap px-2 text-[11px] font-medium',
+                      selected && 'active !text-[var(--pq-accent)]',
+                      option.disabled && 'cursor-not-allowed opacity-45',
+                    )}
+                  >
+                    <span className="pq-block-toolbar-label-full">{option.label}</span>
+                    <span className="pq-block-toolbar-label-compact">{option.compactLabel}</span>
+                  </Button>
+                );
+              })}
+            </div>
+
+            {onReaderFontFamilyChange && !toolbarOverflowIds.has('font') ? (
+              <Button variant="ghost"
+                onClick={() =>
+                  onReaderFontFamilyChange(readerFontFamily === 'serif' ? 'sans' : 'serif')
+                }
+                title={l(
+                  '切换阅读字体（无衬线 / 学术衬线）',
+                  'Switch reading font (Sans / Academic Serif)',
+                )}
+                aria-label={l('切换阅读字体', 'Switch reading font')}
+                className={cn(
+                  'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 text-[11px] font-medium transition-colors',
+                  readerFontFamily === 'serif'
+                    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]'
+                    : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                )}
+              >
+                <Type className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                <span>{fontLabel}</span>
+              </Button>
+            ) : null}
+
+            {!toolbarOverflowIds.has('zoom') ? (
+              <div className="flex shrink-0 flex-nowrap items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1 text-[11px] text-[var(--pq-text-muted)]">
+                <IconButton
+                  size="md"
+                  onClick={() => updateContentScale(-CONTENT_SCALE_STEP)}
+                  aria-label={l('缩小正文', 'Zoom out content')}
+                >
+                  <ZoomOut className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </IconButton>
+                <span className="min-w-10 text-center font-medium text-[var(--pq-text-muted)]">
+                  {Math.round(contentScale * 100)}%
+                </span>
+                <IconButton
+                  size="md"
+                  onClick={() => updateContentScale(CONTENT_SCALE_STEP)}
+                  aria-label={l('放大正文', 'Zoom in content')}
+                >
+                  <ZoomIn className="h-3.5 w-3.5" strokeWidth={1.9} />
+                </IconButton>
+              </div>
+            ) : null}
+
+            {toolbarOverflowEntries.length > 0 ? (
+              <IconButton
+                size="md"
+                className="shrink-0"
+                title={l('更多工具', 'More toolbar actions')}
+                aria-label={l('更多工具', 'More toolbar actions')}
+                aria-haspopup="menu"
+                aria-expanded={Boolean(toolbarOverflowMenu)}
+                onClick={(event) => {
+                  const anchor = event.currentTarget;
+                  const rect = anchor.getBoundingClientRect();
+                  setToolbarOverflowMenu((current) =>
+                    current ? null : { x: rect.right - 224, y: rect.bottom + 4, anchor },
+                  );
+                }}
+              >
+                <MoreHorizontal className="h-4 w-4" strokeWidth={1.9} />
+              </IconButton>
+            ) : null}
+          </div>
+          {toolbarOverflowMenu && toolbarOverflowEntries.length > 0 ? (
+            <Menu
+              x={toolbarOverflowMenu.x}
+              y={toolbarOverflowMenu.y}
+              entries={toolbarOverflowEntries}
+              keyboardAnchor={toolbarOverflowMenu.anchor}
+              onClose={() => setToolbarOverflowMenu(null)}
+            />
+          ) : null}
+        </div>
+      ) : null}
+
       {residualBlockIds.length > 0 && !diagnosticDismissed ? (
         <div data-pq-selection-ignore="true" role="status" className="select-none mx-4 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[color-mix(in_srgb,var(--pq-warning)_30%,transparent)] bg-[var(--pq-warning-bg)] px-3 py-2 text-xs text-[var(--pq-warning)]">
           <div className="flex min-w-0 items-center gap-2">
@@ -2609,7 +2767,7 @@ function BlockViewer({
           <div className="flex flex-wrap items-center gap-1.5">
             <Button size="sm" variant="secondary" onClick={handleNextResidualBlock}>
               <ArrowDown className="h-3.5 w-3.5" />
-              {l('下一处 �', 'Next �')}
+              {l('下一处乱码', 'Next unreadable character')}
             </Button>
             {visionPresetId && pdfSource && aiRepairBatchTargets.length > 0 ? (
               <Button
@@ -2653,163 +2811,6 @@ function BlockViewer({
               <X className="h-3.5 w-3.5" />
             </Button>
           </div>
-        </div>
-      ) : null}
-      {!hideToolbar ? (
-        <div
-          ref={toolbarHostRef}
-          data-pq-selection-ignore="true"
-          className="pq-block-toolbar-host select-none sticky top-0 z-40 shrink-0 px-3 pt-1"
-        >
-          <div className="pq-toolbar mx-auto flex h-9 w-fit max-w-full flex-nowrap items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] px-2">
-            {!toolbarOverflowIds.has('info') ? (
-              <IconButton
-                className="shrink-0"
-                title={blockInfoSummary}
-                aria-label={l('结构化阅读信息', 'Structured reading information')}
-              >
-                <Info className="h-4 w-4" strokeWidth={1.8} />
-              </IconButton>
-            ) : null}
-
-            {!toolbarOverflowIds.has('multiSelect') ? (
-              <Button
-                data-pq-selection-ignore="true"
-                size="sm"
-                variant="ghost"
-                aria-pressed={multiSelectMode}
-                title={l('多选块（Ctrl/Cmd 单击，Shift 连选）', 'Select blocks (Ctrl/Cmd click, Shift range)')}
-                className={cn('select-none shrink-0 whitespace-nowrap px-2 text-[11px]', multiSelectMode && 'bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]')}
-                onClick={() => multiSelectMode ? exitMultiSelect() : setMultiSelectMode(true)}
-              >
-                <CheckSquare className="h-3.5 w-3.5 shrink-0" />
-                {multiSelectLabel}
-              </Button>
-            ) : null}
-
-            {editCount > 0 && !toolbarOverflowIds.has('edits') ? (
-              <button
-                type="button"
-                onClick={() => setEditsDialogOpen(true)}
-                title={l(
-                  '查看并恢复手动调整过的识别结果',
-                  'Review and restore manually adjusted recognized content',
-                )}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-2 py-1 text-[11px] font-medium text-[var(--pq-accent)]"
-              >
-                <Pencil className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                {l(`识别结果 ${editCount}`, `Edits ${editCount}`)}
-                {staleCount > 0 ? (
-                  <span className="text-[var(--pq-text-faint)]">
-                    {l(`· ${staleCount} 失效`, `· ${staleCount} stale`)}
-                  </span>
-                ) : null}
-              </button>
-            ) : null}
-
-            <div
-              role="group"
-              aria-label={l('阅读视图模式', 'Reading view mode')}
-              className="flex shrink-0 flex-nowrap items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-0.5 text-[11px] text-[var(--pq-text-muted)]"
-            >
-              {displayModeOptions.map((option) => {
-                const selected = option.mode === activeDisplayMode;
-
-                return (
-                  <button
-                    key={option.mode}
-                    type="button"
-                    disabled={option.disabled}
-                    title={option.label}
-                    aria-pressed={selected}
-                    onClick={() => onTranslationDisplayModeChange?.(option.mode)}
-                    className={cn(
-                      'pq-nav-item !h-7 shrink-0 whitespace-nowrap px-2 text-[11px] font-medium',
-                      selected && 'active !text-[var(--pq-accent)]',
-                      option.disabled && 'cursor-not-allowed opacity-45',
-                    )}
-                  >
-                    <span className="pq-block-toolbar-label-full">{option.label}</span>
-                    <span className="pq-block-toolbar-label-compact">{option.compactLabel}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {onReaderFontFamilyChange && !toolbarOverflowIds.has('font') ? (
-              <button
-                type="button"
-                onClick={() =>
-                  onReaderFontFamilyChange(readerFontFamily === 'serif' ? 'sans' : 'serif')
-                }
-                title={l(
-                  '切换阅读字体（无衬线 / 学术衬线）',
-                  'Switch reading font (Sans / Academic Serif)',
-                )}
-                aria-label={l('切换阅读字体', 'Switch reading font')}
-                className={cn(
-                  'inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2 text-[11px] font-medium transition-colors',
-                  readerFontFamily === 'serif'
-                    ? 'border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] text-[var(--pq-accent)]'
-                    : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                )}
-              >
-                <Type className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                <span>{fontLabel}</span>
-              </button>
-            ) : null}
-
-            {!toolbarOverflowIds.has('zoom') ? (
-              <div className="flex shrink-0 flex-nowrap items-center gap-1 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1 text-[11px] text-[var(--pq-text-muted)]">
-                <IconButton
-                  size="sm"
-                  onClick={() => updateContentScale(-CONTENT_SCALE_STEP)}
-                  aria-label={l('缩小正文', 'Zoom out content')}
-                >
-                  <ZoomOut className="h-3.5 w-3.5" strokeWidth={1.9} />
-                </IconButton>
-                <span className="min-w-10 text-center font-medium text-[var(--pq-text-muted)]">
-                  {Math.round(contentScale * 100)}%
-                </span>
-                <IconButton
-                  size="sm"
-                  onClick={() => updateContentScale(CONTENT_SCALE_STEP)}
-                  aria-label={l('放大正文', 'Zoom in content')}
-                >
-                  <ZoomIn className="h-3.5 w-3.5" strokeWidth={1.9} />
-                </IconButton>
-              </div>
-            ) : null}
-
-            {toolbarOverflowEntries.length > 0 ? (
-              <IconButton
-                size="sm"
-                className="shrink-0"
-                title={l('更多工具', 'More toolbar actions')}
-                aria-label={l('更多工具', 'More toolbar actions')}
-                aria-haspopup="menu"
-                aria-expanded={Boolean(toolbarOverflowMenu)}
-                onClick={(event) => {
-                  const anchor = event.currentTarget;
-                  const rect = anchor.getBoundingClientRect();
-                  setToolbarOverflowMenu((current) =>
-                    current ? null : { x: rect.right - 224, y: rect.bottom + 4, anchor },
-                  );
-                }}
-              >
-                <MoreHorizontal className="h-4 w-4" strokeWidth={1.9} />
-              </IconButton>
-            ) : null}
-          </div>
-          {toolbarOverflowMenu && toolbarOverflowEntries.length > 0 ? (
-            <Menu
-              x={toolbarOverflowMenu.x}
-              y={toolbarOverflowMenu.y}
-              entries={toolbarOverflowEntries}
-              keyboardAnchor={toolbarOverflowMenu.anchor}
-              onClose={() => setToolbarOverflowMenu(null)}
-            />
-          ) : null}
         </div>
       ) : null}
 
@@ -2940,6 +2941,7 @@ function BlockViewer({
           blocks={blocks}
           edits={edits}
           staleCount={staleCount}
+          onLocate={locateEditedBlock}
           onRestoreBlock={blockReparse.restoreBlock}
           onRestoreAll={blockReparse.restoreAll}
           onClose={() => setEditsDialogOpen(false)}
@@ -2964,12 +2966,12 @@ function BlockViewer({
               <p className="mt-1 text-xs leading-5 text-[var(--pq-text-muted)]">
                 {aiRepairRunning
                   ? l(
-                      `正在并发处理本批 ${aiRepairSnapshotTotal} 个带 PDF 切片的目标块（最大并发 ${aiRepairConcurrency}）。结果将分批保存为 parse-edits 覆盖。`,
-                      `Processing ${aiRepairSnapshotTotal} blocks with PDF crops in parallel (concurrency ${aiRepairConcurrency}). Results are saved in batches as parse-edits overrides.`,
+                      `正在并发处理本批 ${aiRepairSnapshotTotal} 个带 PDF 切片的目标块（最大并发 ${aiRepairConcurrency}）。结果将分批保存为 局部修正记录。`,
+                      `Processing ${aiRepairSnapshotTotal} blocks with PDF crops in parallel (concurrency ${aiRepairConcurrency}). Results are saved in batches as local corrections.`,
                     )
                   : l(
-                      `将并发处理 ${aiRepairBatchTargets.length} 个带 PDF 切片的目标块${residualTargetBlocks.length > aiRepairBatchTargets.length ? `（本批最多 20 个，共 ${residualTargetBlocks.length} 个）` : ''}。每块调用一次选定的视觉模型，结果分批保存为 parse-edits 覆盖。`,
-                      `This will process ${aiRepairBatchTargets.length} blocks with PDF crops${residualTargetBlocks.length > aiRepairBatchTargets.length ? ` (up to 20 in this batch, ${residualTargetBlocks.length} total)` : ''}. Each block uses one vision-model request, saved in batches as parse-edits overrides.`,
+                      `将并发处理 ${aiRepairBatchTargets.length} 个带 PDF 切片的目标块${residualTargetBlocks.length > aiRepairBatchTargets.length ? `（本批最多 20 个，共 ${residualTargetBlocks.length} 个）` : ''}。每块调用一次选定的视觉模型，结果分批保存为 局部修正记录。`,
+                      `This will process ${aiRepairBatchTargets.length} blocks with PDF crops${residualTargetBlocks.length > aiRepairBatchTargets.length ? ` (up to 20 in this batch, ${residualTargetBlocks.length} total)` : ''}. Each block uses one vision-model request, saved in batches as local corrections.`,
                     )}
               </p>
             </div>
@@ -3029,8 +3031,8 @@ function BlockViewer({
                 </span>
                 <span className="block text-[11px] text-[var(--pq-text-faint)]">
                   {l(
-                    '请求时附带 reasoning_effort=low，适用于默认深度思考的视觉模型（如 Gemini 2.5 / GPT-5）；不支持该参数的第三方网关请保持关闭。',
-                    'Sends reasoning_effort=low for thinking vision models (e.g. Gemini 2.5 / GPT-5). Keep off for third-party gateways that reject this parameter.',
+                    '降低视觉模型的推理强度以缩短识别时间。仅在模型支持时启用。',
+                    'Use less reasoning to shorten recognition time. Enable this for models that support adjustable reasoning.',
                   )}
                 </span>
               </span>
@@ -3040,7 +3042,7 @@ function BlockViewer({
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--pq-text-muted)]">
                   <span>
                     {l(
-                      `正在并发修复（进行中 ${aiRepairProgress.inFlight}，已落盘 ${aiRepairProgress.savedCount}${aiRepairProgress.failed > 0 ? `，失败 ${aiRepairProgress.failed}` : ''}）`,
+                      `正在并发修复（进行中 ${aiRepairProgress.inFlight}，已保存 ${aiRepairProgress.savedCount}${aiRepairProgress.failed > 0 ? `，失败 ${aiRepairProgress.failed}` : ''}）`,
                       `Repairing (${aiRepairProgress.inFlight} in flight, ${aiRepairProgress.savedCount} saved${aiRepairProgress.failed > 0 ? `, ${aiRepairProgress.failed} failed` : ''})`,
                     )}
                   </span>

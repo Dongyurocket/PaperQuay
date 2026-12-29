@@ -1,3 +1,4 @@
+import { blockTypeLabel } from '../../blocks/blockTypeLabel';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import { attachmentHistory, attachmentSource, canUseOriginal, matchesAttachment } from '../readerAttachments';
@@ -722,7 +723,7 @@ export function useReaderDocument(state: ReaderTabState) {
         return l('尚未选中结构块', 'No block selected yet');
       }
 
-      return `P${activeBlock.pageIndex + 1} · ${activeBlock.type} · ${activeBlock.blockId}`;
+      return `${l(`第 ${activeBlock.pageIndex + 1} 页`, `Page ${activeBlock.pageIndex + 1}`)} · ${blockTypeLabel(activeBlock.type, l)}`;
     }, [activeBlock, l]);
   const summaryBlockInputs = useMemo<SummaryBlockInput[]>(
       () => buildSummaryBlockInputs(blockReparse.effectiveBlocks),

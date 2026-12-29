@@ -1,3 +1,5 @@
+import { Button, IconButton } from '../../ui/button';
+import { Menu, type MenuEntry } from '../../ui/menu';
 import { safeNoteUrl } from './notesTiptap';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -8,7 +10,9 @@ import {
   BookMarked,
   ChevronDown,
   Code2,
+  Ellipsis,
   FileText,
+  X,
   Heading1,
   Heading2,
   Highlighter,
@@ -93,10 +97,6 @@ function ToolbarButton({ active, ariaExpanded, buttonRef, disabled, title, onCli
       {children}
     </button>
   );
-}
-
-function Divider() {
-  return <div className="mx-1 h-4 w-px shrink-0 bg-[var(--pq-border)]" />;
 }
 
 interface ToolbarEditorState {
@@ -332,6 +332,17 @@ export function NoteEditorToolbar({
     }
   }, [referencePickerOpen]);
 
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  const [moreAnchor, setMoreAnchor] = useState<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    const bar = toolbarRef.current;
+    if (!bar || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(([entry]) => setCompact(entry.contentRect.width < 800));
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [editor]);
+
   if (!editor) {
     return (
       <div className="flex h-10 items-center border-b border-[var(--pq-border)] px-3 text-xs text-[var(--pq-text-faint)]">
@@ -369,7 +380,7 @@ export function NoteEditorToolbar({
   const insertComponentBlock = () => {
     const insertAt = editor.state.selection.to;
     chain()
-      .insertContent(componentBlockNode('Component'), { updateSelection: false })
+      .insertContent(componentBlockNode(l('分区卡片', 'Section card')), { updateSelection: false })
       .run();
     focusTextPosition(editor, insertAt + 2);
   };
@@ -424,71 +435,67 @@ export function NoteEditorToolbar({
     setInputMenu(null);
   };
 
+  const toggleTasks = () => {
+    if (toggleTaskListAtSelection(editor) === 'unavailable') {
+      toast({ tone: 'info', message: l('当前位置无法创建任务列表', 'Cannot create a task list here') });
+    }
+  };
+  const formatActions = [
+    { id: 'paragraph', label: l('正文', 'Paragraph'), icon: Pilcrow, checked: editorState.isParagraph, run: () => chain().setParagraph().run() },
+    { id: 'heading1', label: l('一级标题', 'Heading 1'), icon: Heading1, checked: editorState.isHeading1, run: () => chain().toggleHeading({ level: 1 }).run() },
+    { id: 'heading2', label: l('二级标题', 'Heading 2'), icon: Heading2, checked: editorState.isHeading2, run: () => chain().toggleHeading({ level: 2 }).run() },
+    { id: 'bold', label: l('加粗', 'Bold'), icon: Bold, checked: editorState.isBold, run: () => chain().toggleBold().run() },
+    { id: 'italic', label: l('斜体', 'Italic'), icon: Italic, checked: editorState.isItalic, run: () => chain().toggleItalic().run() },
+    { id: 'strike', label: l('删除线', 'Strikethrough'), icon: Strikethrough, checked: editorState.isStrike, run: () => chain().toggleStrike().run() },
+    { id: 'highlight', label: l('高亮', 'Highlight'), icon: Highlighter, checked: editorState.isHighlight, run: () => chain().toggleHighlight({ color: '#fef3c7' }).run() },
+    { id: 'bullet', label: l('无序列表', 'Bullet list'), icon: List, checked: editorState.isBulletList, run: () => chain().toggleBulletList().run() },
+    { id: 'ordered', label: l('有序列表', 'Ordered list'), icon: ListOrdered, checked: editorState.isOrderedList, run: () => chain().toggleOrderedList().run() },
+    { id: 'task', label: l('任务列表', 'Task list'), icon: ListChecks, checked: editorState.isTaskList, run: toggleTasks },
+    { id: 'quote', label: l('引用', 'Quote'), icon: Quote, checked: editorState.isBlockquote, run: () => chain().toggleBlockquote().run() },
+    { id: 'code', label: l('代码块', 'Code block'), icon: Code2, checked: editorState.isCodeBlock, run: () => chain().toggleCodeBlock().run() },
+    { id: 'section', label: l('分区卡片', 'Section card'), icon: BookMarked, run: insertComponentBlock },
+  ];
+  const insertActions = [
+    { id: 'math', label: l('公式', 'Math'), icon: Sigma, ref: mathButtonRef },
+    { id: 'blockMath', label: l('独立公式', 'Block math'), icon: SquareSigma },
+    { id: 'link', label: l('链接', 'Link'), icon: Link2, ref: linkButtonRef, active: editorState.isLink },
+    { id: 'image', label: l('图片', 'Image'), icon: ImageIcon, ref: imageButtonRef },
+  ] as const;
+  const formatEntries: MenuEntry[] = [
+    ...formatActions.map(({ id, label, checked, run }) => ({ id, label, checked, onSelect: () => { run(); } })),
+    { type: 'separator', id: 'insert' },
+    ...insertActions.map(({ id, label }) => ({ id, label, onSelect: () => openInputMenu(id) })),
+  ];
+
   return (
-    <div className="relative flex min-h-10 flex-wrap items-center gap-1 border-b border-[var(--pq-border)] bg-[var(--pq-surface)] px-3 py-1.5">
+    <div ref={toolbarRef} className="relative flex min-h-10 flex-wrap items-center gap-1 border-b border-[var(--pq-border)] bg-[var(--pq-surface)] px-3 py-1.5">
       <ToolbarButton title={l('撤销', 'Undo')} disabled={!editorState.canUndo} onClick={() => chain().undo().run()}>
         <Undo2 className="h-3.5 w-3.5" strokeWidth={1.8} />
       </ToolbarButton>
       <ToolbarButton title={l('重做', 'Redo')} disabled={!editorState.canRedo} onClick={() => chain().redo().run()}>
         <Redo2 className="h-3.5 w-3.5" strokeWidth={1.8} />
       </ToolbarButton>
-      <Divider />
-      <ToolbarButton title={l('正文', 'Paragraph')} active={editorState.isParagraph} onClick={() => chain().setParagraph().run()}>
-        <Pilcrow className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('一级标题', 'Heading 1')} active={editorState.isHeading1} onClick={() => chain().toggleHeading({ level: 1 }).run()}>
-        <Heading1 className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('二级标题', 'Heading 2')} active={editorState.isHeading2} onClick={() => chain().toggleHeading({ level: 2 }).run()}>
-        <Heading2 className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <Divider />
-      <ToolbarButton title={l('加粗', 'Bold')} active={editorState.isBold} onClick={() => chain().toggleBold().run()}>
-        <Bold className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('斜体', 'Italic')} active={editorState.isItalic} onClick={() => chain().toggleItalic().run()}>
-        <Italic className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('删除线', 'Strikethrough')} active={editorState.isStrike} onClick={() => chain().toggleStrike().run()}>
-        <Strikethrough className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('高亮', 'Highlight')} active={editorState.isHighlight} onClick={() => chain().toggleHighlight({ color: '#fef3c7' }).run()}>
-        <Highlighter className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <Divider />
-      <ToolbarButton title={l('无序列表', 'Bullet list')} active={editorState.isBulletList} onClick={() => chain().toggleBulletList().run()}>
-        <List className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('有序列表', 'Ordered list')} active={editorState.isOrderedList} onClick={() => chain().toggleOrderedList().run()}>
-        <ListOrdered className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton
-        title={l('任务列表', 'Task list')}
-        active={editorState.isTaskList}
-        onClick={() => {
-          // 0.4.42：光标在引用摘录块等不可转换位置时，命令会静默失败；改为插入新任务项并提示。
-          const outcome = toggleTaskListAtSelection(editor);
-          if (outcome === 'unavailable') {
-            toast({ tone: 'info', message: l('当前位置无法创建任务列表', 'Cannot create a task list here') });
-          }
-        }}
-      >
-        <ListChecks className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('引用', 'Quote')} active={editorState.isBlockquote} onClick={() => chain().toggleBlockquote().run()}>
-        <Quote className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('代码块', 'Code block')} active={editorState.isCodeBlock} onClick={() => chain().toggleCodeBlock().run()}>
-        <Code2 className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <Divider />
-      <ToolbarButton title={l('组件块', 'Component')} onClick={insertComponentBlock}>
-        <FileText className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
+      {compact ? (
+        <IconButton
+          size="sm"
+          aria-haspopup="menu"
+          aria-expanded={Boolean(moreAnchor)}
+          aria-label={l('更多格式', 'More formatting')}
+          title={l('更多格式', 'More formatting')}
+          onClick={(event) => setMoreAnchor(event.currentTarget)}
+        >
+          <Ellipsis className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+        </IconButton>
+      ) : formatActions.map(({ id, label, icon: Icon, checked, run }) => (
+        <ToolbarButton key={id} title={label} active={checked} onClick={run}>
+          <Icon className="h-3.5 w-3.5" strokeWidth={1.8} />
+        </ToolbarButton>
+      ))}
+      {compact && moreAnchor && <Menu x={moreAnchor.getBoundingClientRect().left} y={moreAnchor.getBoundingClientRect().bottom}
+        entries={formatEntries} keyboardAnchor={moreAnchor} onClose={() => setMoreAnchor(null)} />}
       <div ref={templateContainerRef} className="relative">
-        <button
-          type="button"
-          className="pq-button h-7 gap-1 px-2 text-xs"
+        <Button
+          size="sm"
           aria-expanded={templateOpen}
           aria-haspopup="menu"
           onClick={() => {
@@ -502,9 +509,9 @@ export function NoteEditorToolbar({
           <FileText className="h-3.5 w-3.5" strokeWidth={1.8} />
           <span>{l('模板', 'Template')}</span>
           <ChevronDown className="h-3 w-3" strokeWidth={1.8} />
-        </button>
+        </Button>
         {templateOpen ? (
-          <div className="pq-note-toolbar-menu absolute left-0 top-9 z-30 w-64">
+          <div className={cn("pq-note-toolbar-menu absolute top-9 z-30 w-64", compact ? "-left-20" : "left-0")}>
             {NOTE_TEMPLATES.map((template) => (
               <button key={template.id} type="button" onClick={() => insertTemplate(template)}>
                 <FileText className="h-4 w-4" strokeWidth={1.8} />
@@ -520,9 +527,8 @@ export function NoteEditorToolbar({
         ) : null}
       </div>
       <div ref={referencePickerContainerRef} className="relative">
-        <button
-          type="button"
-          className="pq-button h-7 gap-1 px-2 text-xs"
+        <Button
+          size="sm"
           aria-expanded={referencePickerOpen}
           aria-haspopup="dialog"
           onClick={() => {
@@ -536,9 +542,9 @@ export function NoteEditorToolbar({
           <BookMarked className="h-3.5 w-3.5" strokeWidth={1.8} />
           <span>{l('引用', 'Citation')}</span>
           <ChevronDown className="h-3 w-3" strokeWidth={1.8} />
-        </button>
+        </Button>
         {referencePickerOpen ? (
-          <div className="pq-note-toolbar-menu absolute left-0 top-9 z-30 w-72">
+          <div className={cn("pq-note-toolbar-menu absolute top-9 z-30 w-72", compact ? "right-0" : "left-0")}>
             <div className="border-b border-[var(--pq-border-subtle)] p-2">
               <input
                 autoFocus
@@ -593,13 +599,12 @@ export function NoteEditorToolbar({
                   ))}
                 </div>
               </div>
-              <button
-                type="button"
-                className="pq-button h-7 w-full px-2 text-xs"
+              <Button
+                size="sm" className="w-full"
                 onClick={insertReferenceList}
               >
                 {l('插入/更新文末参考文献列表', 'Insert/update the reference list')}
-              </button>
+              </Button>
               {referenceListHint ? (
                 <div className="mt-1.5 px-1 text-[11px] text-[var(--pq-text-faint)]">{referenceListHint}</div>
               ) : null}
@@ -657,18 +662,12 @@ export function NoteEditorToolbar({
           document.body,
         ) : null}
       </div>
-      <ToolbarButton buttonRef={mathButtonRef} title={l('公式', 'Math')} onClick={() => openInputMenu('math')}>
-        <Sigma className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton title={l('独立公式', 'Block math')} onClick={() => openInputMenu('blockMath')}>
-        <SquareSigma className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton buttonRef={linkButtonRef} title={l('链接', 'Link')} active={editorState.isLink} onClick={() => openInputMenu('link')}>
-        <Link2 className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
-      <ToolbarButton buttonRef={imageButtonRef} title={l('图片', 'Image')} onClick={() => openInputMenu('image')}>
-        <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.8} />
-      </ToolbarButton>
+      {!compact && insertActions.map((action) => (
+        <ToolbarButton key={action.id} buttonRef={'ref' in action ? action.ref : undefined}
+          title={action.label} active={'active' in action && action.active} onClick={() => openInputMenu(action.id)}>
+          <action.icon className="h-3.5 w-3.5" strokeWidth={1.8} />
+        </ToolbarButton>
+      ))}
       <input
         ref={imageInputRef}
         type="file"
@@ -718,17 +717,16 @@ export function NoteEditorToolbar({
             }
             className="pq-input h-8 min-w-0 flex-1 px-2 text-xs"
           />
-          <button type="submit" className="pq-button-primary h-8 shrink-0 px-3 text-xs">
+          <Button type="submit" variant="primary" className="shrink-0">
             {l('插入', 'Insert')}
-          </button>
+          </Button>
           {inputMenu.kind === 'image' ? (
-            <button
-              type="button"
-              className="pq-button h-8 shrink-0 px-3 text-xs"
+            <Button
+              className="shrink-0"
               onClick={() => imageInputRef.current?.click()}
             >
               {l('文件', 'File')}
-            </button>
+            </Button>
           ) : null}
           <button
             type="button"
@@ -737,7 +735,7 @@ export function NoteEditorToolbar({
             title={l('关闭', 'Close')}
             aria-label={l('关闭', 'Close')}
           >
-            x
+            <X size={16} />
           </button>
         </form>
       ) : null}

@@ -317,6 +317,7 @@ new Function('require', 'module', 'exports', panelBundle.outputFiles![0].text)(
 const RetainPdfTranslationPanel = panelModule.exports.default as React.ComponentType<{
   paperId: string;
   hasPdf: boolean;
+  translatedAttachmentIds?: string[];
   onChanged?: () => void;
 }>;
 
@@ -356,6 +357,7 @@ async function mountPanel(options: {
   statusError?: string;
   translationError?: string;
   hasPdf?: boolean;
+  translatedAttachmentIds?: string[];
   locale?: 'zh-CN' | 'en-US';
   deferredTranslation?: boolean;
   stageActionsValue?: RetainPdfStageActions;
@@ -422,6 +424,7 @@ async function mountPanel(options: {
     root.render(React.createElement(RetainPdfTranslationPanel, {
       paperId: 'paper-1',
       hasPdf: options.hasPdf ?? true,
+      translatedAttachmentIds: options.translatedAttachmentIds,
       onChanged: () => { onChangedCalls += 1; },
     }));
   });
@@ -562,7 +565,7 @@ test('Batch 5 阶段操作按钮按 stage-actions 展示并发送准确请求', 
   try {
     await waitFor(() => (
       harness.hasButton('仅重试翻译')
-      && harness.hasButton('原地重渲染')
+      && harness.hasButton('仅重新排版渲染')
       && harness.hasButton('彻底重跑')
       && harness.hasButton('允许部分导出并重试')
     ), 'stage retry buttons');
@@ -570,7 +573,7 @@ test('Batch 5 阶段操作按钮按 stage-actions 展示并发送准确请求', 
 
     await harness.click('允许部分导出并重试');
     await harness.click('仅重试翻译');
-    await harness.click('原地重渲染');
+    await harness.click('仅重新排版渲染');
     await harness.click('彻底重跑');
 
     assert.deepEqual(harness.retryStageCalls, [
@@ -643,7 +646,7 @@ function realStageActions(overrides?: Partial<Record<'ocr' | 'translation' | 're
   };
 }
 
-test('U2: 真实 StageRetryActionView（无 create_new_job/mode）下 failed/canceled 展示原地重渲染并透传 useCurrentSettings', async () => {
+test('U2: 真实 StageRetryActionView（无 create_new_job/mode）下 failed/canceled 展示仅重新排版渲染并透传 useCurrentSettings', async () => {
   for (const status of ['failed', 'canceled'] as const) {
     const harness = await mountPanel({
       jobValue: job({ status, error: status === 'failed' ? 'render failed' : '' }),
@@ -653,11 +656,11 @@ test('U2: 真实 StageRetryActionView（无 create_new_job/mode）下 failed/can
     try {
       await waitFor(() => (
         harness.hasButton('仅重试翻译')
-        && harness.hasButton('原地重渲染')
+        && harness.hasButton('仅重新排版渲染')
         && harness.hasButton('彻底重跑')
       ), `real stage-actions buttons in ${status}`);
 
-      await harness.click('原地重渲染');
+      await harness.click('仅重新排版渲染');
       await harness.click('彻底重跑');
 
       assert.deepEqual(harness.retryStageCalls, [
@@ -676,9 +679,9 @@ test('U2: 真实 StageRetryActionView（无 create_new_job/mode）下 failed/can
   }
 });
 
-test('U2/D2: ready 状态按真实 StageRetryActionView 展示原地重渲染与按当前设置重跑，并在 can_retry=false 时隐藏', async () => {
+test('U2/D2: ready 状态按真实 StageRetryActionView 展示仅重新排版渲染与按当前设置重跑，并在 can_retry=false 时隐藏', async () => {
   for (const locale of ['zh-CN', 'en-US'] as const) {
-    const rerenderLabel = locale === 'zh-CN' ? '原地重渲染' : 'Re-render in place';
+    const rerenderLabel = locale === 'zh-CN' ? '仅重新排版渲染' : 'Render layout again';
     const rerunLabel = locale === 'zh-CN' ? '按当前设置重跑' : 'Rerun with current settings';
     const sbsLabel = locale === 'zh-CN' ? '下载双栏对照 PDF' : 'Download side-by-side PDF';
 
@@ -720,7 +723,7 @@ test('U2/D2: ready 状态按真实 StageRetryActionView 展示原地重渲染与
   try {
     await waitFor(() => disabledHarness.stageActionsCalls.length === 1, 'ready stage-actions fetched');
     assert.equal(disabledHarness.hasButton('下载双栏对照 PDF'), true);
-    assert.equal(disabledHarness.hasButton('原地重渲染'), false);
+    assert.equal(disabledHarness.hasButton('仅重新排版渲染'), false);
     assert.equal(disabledHarness.hasButton('按当前设置重跑'), false);
   } finally {
     await disabledHarness.unmount();
@@ -985,6 +988,8 @@ test('已移除译版附件时 attached 记录回到可重新开始', () => {
     translatedAttachmentId: 'att-2',
   });
   assert.equal(replaced.phase, 'idle');
+  assert.equal(replaced.hasTranslatedPdf, true);
+  assert.equal(removed.hasTranslatedPdf, false);
 });
 
 
@@ -1071,7 +1076,7 @@ test('R1: encrypted credentials show upgrade/override guidance in both locales',
     assert.equal(state.canStart, false);
     const harness = await mountPanel({ locale, statusValue: status });
     try {
-      assert.match(harness.text(), locale === 'zh-CN' ? /升级 RetainPDF.*PaperQuay 设置/ : /Upgrade RetainPDF.*PaperQuay settings/);
+      assert.match(harness.text(), locale === 'zh-CN' ? /PaperQuay 设置.*RetainPDF 服务密钥/ : /RetainPDF service key in PaperQuay settings/);
       assert.equal(harness.hasButton(locale === 'zh-CN' ? '开始翻译' : 'Start translation'), false);
     } finally { await harness.unmount(); }
   }
@@ -1079,14 +1084,25 @@ test('R1: encrypted credentials show upgrade/override guidance in both locales',
   assert.equal(mapRetainPdfError({ errorCode: 'encrypted_credential_rejected' }), 'credentialEncrypted');
 });
 
-test('R1: pending capability check leaves Start enabled and explains the launch check', async () => {
+test('R1: pending capability check leaves Start enabled without setup diagnostics', async () => {
   const status = availableStatus({ running: false });
   status.config = { ...status.config!, ready: false, credentialEncryptedInRetainPdf: true, pendingCredentialRefCheck: true };
   assert.equal(deriveRetainPdfUiState({ status, job: null, hasPdf: true }).canStart, true);
   const harness = await mountPanel({ statusValue: status });
   try {
     assert.equal(harness.hasButton('开始翻译'), true);
-    assert.match(harness.text(), /自动检查凭证复用能力/);
+    assert.doesNotMatch(harness.text(), /凭证复用能力/);
+  } finally { await harness.unmount(); }
+});
+
+test('manual translation remains visible in the collapsed summary and offers regeneration', async () => {
+  const harness = await mountPanel({ translatedAttachmentIds: ['manual'] });
+  try {
+    const section = harness.container.querySelector('details')!;
+    assert.equal(section.open, false);
+    assert.match(section.querySelector('summary')!.textContent!, /已有译版/);
+    assert.equal(harness.hasButton('用 RetainPDF 重新生成'), true);
+    assert.doesNotMatch(harness.text(), /尚无译版/);
   } finally { await harness.unmount(); }
 });
 
@@ -1098,7 +1114,7 @@ test('R5: degraded status is a gentle notice and keeps translation enabled', asy
   for (const locale of ['zh-CN', 'en-US'] as const) {
     const harness = await mountPanel({ statusValue: status, locale });
     try {
-      assert.match(harness.text(), locale === 'zh-CN' ? /暂时降级.*任务仍可提交/ : /components degraded.*jobs can still be submitted/);
+      assert.match(harness.text(), locale === 'zh-CN' ? /服务运行受限.*仍可提交翻译/ : /Service is limited.*submit translations/);
       assert.equal(harness.hasButton(locale === 'zh-CN' ? '开始翻译' : 'Start translation'), true);
     } finally { await harness.unmount(); }
   }

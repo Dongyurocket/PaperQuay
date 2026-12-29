@@ -1,3 +1,7 @@
+import { askAboutBlockLabel } from '../blocks/blockTypeLabel';
+import { Button, IconButton } from '../../ui/button';
+import { Menu } from '../../ui/menu';
+import { hasVisibleReaderLayer } from './readerEscape';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertTriangle, X } from 'lucide-react';
@@ -133,6 +137,8 @@ function resolveAnchorRectPopoverPosition({
 }
 
 export interface SelectionQuickActionsProps {
+  annotationHostRef?: (node: HTMLDivElement | null) => void;
+  blockType?: string;
   selectedExcerpt: SelectedExcerpt | null;
   selectedExcerptTranslation: string;
   selectedExcerptTranslating: boolean;
@@ -151,6 +157,8 @@ export interface SelectionQuickActionsProps {
 }
 
 export function SelectionQuickActions({
+  annotationHostRef,
+  blockType,
   selectedExcerpt,
   selectedExcerptTranslation,
   selectedExcerptTranslating,
@@ -168,6 +176,8 @@ export function SelectionQuickActions({
   onClearSelectedExcerpt,
 }: SelectionQuickActionsProps) {
   const l = useLocaleText();
+  const [more, setMore] = useState<HTMLButtonElement | null>(null);
+  useEffect(() => { setMore(null); }, [selectedExcerpt?.createdAt]);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const [popoverSize, setPopoverSize] = useState({
     width: FALLBACK_POPOVER_WIDTH,
@@ -194,7 +204,7 @@ export function SelectionQuickActions({
         return;
       }
 
-      if (popoverRef.current?.contains(target)) {
+      if (popoverRef.current?.contains(target) || (target instanceof Element && target.closest('[role="menu"], [role="dialog"], [role="alertdialog"], [data-testid="pdf-find-bar"]'))) {
         return;
       }
 
@@ -214,7 +224,8 @@ export function SelectionQuickActions({
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.isComposing && !event.defaultPrevented && !hasVisibleReaderLayer()) {
+        event.preventDefault();
         onClearSelectedExcerpt();
       }
     };
@@ -364,12 +375,12 @@ export function SelectionQuickActions({
           : isPdfBlockExcerpt
             ? aiConfigured
               ? l(
-                  '当前段落还没有缓存译文。可以先运行全文翻译，或点击“立即翻译”单独翻译这段。',
-                  'This paragraph has no cached translation yet. Run full translation first, or click “Translate Now” for this paragraph.',
+                  '当前段落还没有缓存译文。可以先生成段落译文，或点击“立即翻译”单独翻译这段。',
+                  'This paragraph has no cached translation yet. Generate block translations first, or click “Translate Now” for this paragraph.',
                 )
               : l(
-                  '当前段落还没有缓存译文。请先运行全文翻译，或在设置中配置模型后单独翻译。',
-                  'This paragraph has no cached translation yet. Run full translation first, or configure a model to translate it separately.',
+                  '当前段落还没有缓存译文。请先生成段落译文，或在设置中配置模型后单独翻译。',
+                  'This paragraph has no cached translation yet. Generate block translations first, or configure a model to translate it separately.',
                 )
             : aiConfigured
               ? autoTranslateSelection
@@ -390,7 +401,7 @@ export function SelectionQuickActions({
 
   const popover = (
     <div
-      className="pointer-events-none fixed z-[10000]"
+      className="pointer-events-none fixed z-[90]"
       style={{
         left,
         top,
@@ -398,7 +409,8 @@ export function SelectionQuickActions({
     >
       <div
         ref={popoverRef}
-        className="pointer-events-auto w-[min(360px,calc(100vw-32px))] rounded-[20px] border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] p-3 shadow-[var(--pq-shadow-float)] backdrop-blur-xl"
+        data-reader-selection
+        className="pointer-events-auto w-[min(360px,calc(100vw-32px))] rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] p-3 shadow-[var(--pq-shadow-float)] backdrop-blur-xl"
         style={{
           maxHeight: `calc(100vh - ${POPOVER_VIEWPORT_MARGIN * 2}px)`,
           overflowY: 'auto',
@@ -429,14 +441,14 @@ export function SelectionQuickActions({
               </div>
             ) : null}
           </div>
-          <button
-            type="button"
+          <IconButton
+            size="sm"
             onClick={onClearSelectedExcerpt}
             className="rounded-lg p-1.5 text-[var(--pq-text-faint)] transition-all duration-200 hover:bg-[var(--pq-surface-2)] hover:text-[var(--pq-text-muted)]"
             aria-label={l('关闭划词浮层', 'Close selection popover')}
           >
             <X className="h-4 w-4" strokeWidth={1.9} />
-          </button>
+          </IconButton>
         </div>
 
         {selectedExcerpt.incompleteCrossPageTextLayer ? (
@@ -466,62 +478,25 @@ export function SelectionQuickActions({
           </div>
         </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={onAppendSelectedExcerptToQa}
-            className="pq-button-primary px-3 py-2 text-sm"
-          >
-            {l('加入问答', 'Add to QA')}
-          </button>
-          {isPdfBlockExcerpt && onAskBlockInQa ? (
-            <button
-              type="button"
-              onClick={onAskBlockInQa}
-              className="inline-flex items-center rounded-xl border border-[var(--pq-accent-border)] bg-[var(--pq-accent-soft)] px-3 py-2 text-sm font-medium text-[var(--pq-accent)] transition-all duration-200 hover:bg-[var(--pq-accent-bg-hover)]"
-            >
-              {l('向 AI 提问此图/表/公式', 'Ask AI about block')}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={onAddSelectionToNote}
-            className="inline-flex items-center rounded-xl border border-[var(--pq-accent-border)] bg-[var(--pq-accent-bg)] px-3 py-2 text-sm font-medium text-[var(--pq-accent)] transition-all duration-200 hover:bg-[var(--pq-accent-bg-hover)]"
-          >
-            {l('加入笔记', 'Add to Note')}
-          </button>
-          {aiConfigured ? (
-            <button
-              type="button"
-              onClick={onDistillSelectionToNote}
-              disabled={selectionDistilling}
-              className="inline-flex items-center rounded-xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-accent-bg)] px-3 py-2 text-sm font-medium text-[var(--pq-accent)] transition-all duration-200 hover:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] hover:bg-[var(--pq-accent-bg)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {selectionDistilling
-                ? l('正在提炼…', 'Distilling…')
-                : l('AI 提炼为摘录卡', 'AI Distill to Card')}
-            </button>
-          ) : null}
-          {aiConfigured && activeExcerptCardTitle ? (
-            <button
-              type="button"
-              onClick={onDistillSelectionAppendToCard}
-              disabled={selectionDistilling}
-              title={activeExcerptCardTitle}
-              className="inline-flex items-center rounded-xl border border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] bg-[var(--pq-surface-1)] px-3 py-2 text-sm font-medium text-[var(--pq-accent)] transition-all duration-200 hover:border-[color-mix(in_srgb,var(--pq-accent)_28%,transparent)] hover:bg-[var(--pq-accent-bg)] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {l('追加到当前摘录卡', 'Append to Current Card')}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            onClick={onTranslateSelectedExcerpt}
-            className="inline-flex items-center rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3 py-2 text-sm font-medium text-[var(--pq-text-muted)] transition-all duration-200 hover:border-[var(--pq-border-strong)] hover:bg-[var(--pq-surface-2)]"
-          >
-            {selectedExcerptTranslation.trim()
-              ? l('重新翻译', 'Translate Again')
-              : l('立即翻译', 'Translate Now')}
-          </button>
+        {selectedExcerpt.source === 'pdf' && !isPdfBlockExcerpt && <div ref={annotationHostRef} />}
+        <div className="mt-3 flex flex-wrap items-center gap-1">
+          <Button size="sm" variant="primary" onClick={isPdfBlockExcerpt && onAskBlockInQa ? onAskBlockInQa : onAppendSelectedExcerptToQa}>
+            {isPdfBlockExcerpt && onAskBlockInQa
+              ? askAboutBlockLabel(blockType, l)
+              : l('加入问答', 'Add to QA')}
+          </Button>
+          <Button size="sm" onClick={onAddSelectionToNote}>{l('加入笔记', 'Add to Note')}</Button>
+          <Button size="sm" onClick={onTranslateSelectedExcerpt} disabled={selectedExcerptTranslating}>
+            {selectedExcerptTranslation.trim() ? l('重新翻译', 'Translate Again') : l('立即翻译', 'Translate Now')}
+          </Button>
+          {(aiConfigured || (isPdfBlockExcerpt && onAskBlockInQa)) && <Button size="sm" aria-haspopup="menu" aria-expanded={!!more}
+            onClick={event => setMore(event.currentTarget)}>{l('更多', 'More')}</Button>}
+          {more && <Menu x={more.getBoundingClientRect().left} y={more.getBoundingClientRect().bottom}
+            keyboardAnchor={more} onClose={() => setMore(null)} entries={[
+              ...(isPdfBlockExcerpt && onAskBlockInQa ? [{ id: 'append-qa', label: l('加入问答', 'Add to QA'), onSelect: onAppendSelectedExcerptToQa }] : []),
+              ...(aiConfigured ? [{ id: 'distill', label: l('AI 提炼为摘录卡', 'AI Distill to Card'), disabled: selectionDistilling, onSelect: onDistillSelectionToNote }] : []),
+              ...(aiConfigured && activeExcerptCardTitle ? [{ id: 'append-card', label: l('追加到当前摘录卡', 'Append to Current Card'), hint: activeExcerptCardTitle, disabled: selectionDistilling, onSelect: onDistillSelectionAppendToCard }] : []),
+            ]} />}
         </div>
       </div>
     </div>

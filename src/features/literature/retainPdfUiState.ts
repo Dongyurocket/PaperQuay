@@ -70,6 +70,7 @@ export interface RetainPdfUiState {
   degraded: boolean;
   failureAdvice: RetainPdfFailureAdvice | null;
   hasSideBySide: boolean;
+  hasTranslatedPdf: boolean;
 }
 
 export interface RetainPdfUiInput {
@@ -212,6 +213,7 @@ export function deriveRetainPdfUiState(input: RetainPdfUiInput): RetainPdfUiStat
     degraded: input.status?.degraded === true,
     failureAdvice: retainPdfFailureAdvice(job),
     hasSideBySide,
+    hasTranslatedPdf: Boolean(activeTranslatedIds?.length || input.translatedAttachmentId),
   };
 
   const runningStage = runningStageOf(job?.status);
@@ -227,27 +229,17 @@ export function deriveRetainPdfUiState(input: RetainPdfUiInput): RetainPdfUiStat
 
   if (job && READY_STATUSES.includes(job.status)) {
     // 译版附件已被移除（或标准主译版 id 不匹配且不在有效译版列表中）时，旧 attached 记录回到可重新开始。
-    const matchesPrimary =
-      input.translatedAttachmentId !== undefined
-        ? Boolean(input.translatedAttachmentId) && job.attachmentId === input.translatedAttachmentId
-        : true;
-    const matchesAnyActive =
-      activeTranslatedIds !== null && Boolean(job.attachmentId)
-        ? activeTranslatedIds.includes(job.attachmentId)
-        : false;
-    const attachmentStale =
-      input.translatedAttachmentId !== undefined
-      && !matchesPrimary
-      && !matchesAnyActive;
-    if (attachmentStale) {
-      return { ...base, phase: 'idle', canStart: true };
+    const hasSnapshot = input.translatedAttachmentId !== undefined || activeTranslatedIds !== null;
+    const matchesPrimary = Boolean(job.attachmentId && job.attachmentId === input.translatedAttachmentId);
+    const matchesActive = Boolean(job.attachmentId && activeTranslatedIds?.includes(job.attachmentId));
+    const attachmentStale = hasSnapshot && !matchesPrimary && !matchesActive;
+    if (!attachmentStale) {
+      return {
+        ...base,
+        phase: 'ready',
+        pageCountMismatch: job.pageCountMismatch ?? null,
+      };
     }
-
-    return {
-      ...base,
-      phase: 'ready',
-      pageCountMismatch: job.pageCountMismatch ?? null,
-    };
   }
 
   const unavailableReason = input.statusFailed

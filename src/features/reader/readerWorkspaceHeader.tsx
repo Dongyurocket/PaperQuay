@@ -1,3 +1,4 @@
+import { Button, IconButton } from '../../ui/button';
 import { useState } from 'react';
 import {
   BookCopy,
@@ -82,20 +83,20 @@ function HeaderStageTabs({
   return (
     <div className="inline-flex shrink-0 items-center gap-0.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5">
       {tabs.map((tab) => (
-        <button
+        <Button variant="ghost"
           key={tab.key}
-          type="button"
           onClick={() => onStageChange(tab.key)}
+          aria-pressed={workspaceStage === tab.key}
           title={tab.label}
           aria-label={tab.label}
           className={cn(
-            'pq-nav-item !h-8 !min-w-8 gap-1.5 px-2 text-[11px] font-medium',
+            'pq-nav-item !min-w-8 gap-1.5 px-2 text-[11px] font-medium',
             workspaceStage === tab.key && 'active !text-[var(--pq-accent-strong)]',
           )}
         >
           {tab.icon}
           <span className="hidden xl:inline">{tab.label}</span>
-        </button>
+        </Button>
       ))}
     </div>
   );
@@ -115,8 +116,9 @@ function HeaderReadingModeTabs({
     { key: 'dual-pane' as const, label: l('PDF 双栏', 'PDF Dual Pane'), icon: <Columns2 className="h-4 w-4" strokeWidth={1.8} /> },
     {
       key: 'pdf-compare' as const,
-      label: pdfCompareAvailable
-        ? l('PDF 对照', 'PDF Compare')
+      label: l('PDF 对照', 'PDF Compare'),
+      title: pdfCompareAvailable
+        ? undefined
         : l('PDF 对照（本地文献可附加翻译版 PDF）', 'PDF Compare (available for local library papers)'),
       disabled: !pdfCompareAvailable,
       icon: <BookCopy className="h-4 w-4" strokeWidth={1.8} />,
@@ -126,21 +128,21 @@ function HeaderReadingModeTabs({
   return (
     <div className="inline-flex shrink-0 items-center gap-0.5 rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5">
       {modes.map((mode) => (
-        <button
+        <Button variant="ghost"
           key={mode.key}
-          type="button"
           disabled={mode.disabled}
           onClick={() => onReadingViewModeChange(mode.key)}
-          title={mode.label}
+          aria-pressed={readingViewMode === mode.key}
+          title={mode.title ?? mode.label}
           aria-label={mode.label}
           className={cn(
-            'pq-nav-item !h-8 !min-w-8 gap-1.5 px-2 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45',
+            'pq-nav-item !min-w-8 gap-1.5 px-2 text-[11px] font-medium disabled:cursor-not-allowed disabled:opacity-45',
             readingViewMode === mode.key && 'active !text-[var(--pq-accent-strong)]',
           )}
         >
           {mode.icon}
           <span className="hidden xl:inline">{mode.label}</span>
-        </button>
+        </Button>
       ))}
     </div>
   );
@@ -188,7 +190,7 @@ function HeaderPdfVersionControl({
         onChange={(event) => onCurrentPdfPathChange(event.target.value)}
         title={selectedPdfOption?.title || selectedPdfOption?.label || ''}
         aria-label={l('PDF 版本', 'PDF version')}
-        className="block h-full min-w-0 max-w-full appearance-none truncate bg-transparent px-2.5 pr-7 text-[11px] outline-none"
+        className="block h-full min-w-0 max-w-full appearance-none truncate bg-transparent px-2.5 pr-7 text-[11px] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
       >
         {availablePdfOptions.map((option) => (
           <option key={option.path} value={option.path}>
@@ -283,8 +285,7 @@ function HeaderToolsMenu({
 
   return (
     <>
-      <button
-        type="button"
+      <IconButton
         onClick={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
           setMenu((current) => current ? null : {
@@ -293,14 +294,14 @@ function HeaderToolsMenu({
             anchor: event.currentTarget,
           });
         }}
-        className="pq-icon-button !h-8 !w-8 shrink-0 border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
+        className="border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
         title={l('更多工具', 'More tools')}
         aria-label={l('更多工具', 'More tools')}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu)}
       >
         <MoreHorizontal className="h-4 w-4" strokeWidth={1.8} />
-      </button>
+      </IconButton>
       {menu ? <Menu x={menu.x} y={menu.y} entries={entries} keyboardAnchor={menu.anchor} onClose={() => setMenu(null)} /> : null}
     </>
   );
@@ -345,13 +346,12 @@ export function ReaderWorkspaceHeader({
     currentPdfVariantLabel ? `${l('PDF 版本', 'PDF version')}: ${currentPdfVariantLabel}` : '',
     activeBlockSummary ? `${l('当前块', 'Current block')}: ${activeBlockSummary}` : '',
     statusMessage ? `${l('状态', 'Status')}: ${statusMessage}` : '',
-    l('单击预览，双击进入阅读；Ctrl + 滚轮缩放。', 'Single-click to preview, double-click to read; Ctrl + scroll to zoom.'),
     l(`提示：可用 ${immersiveShortcut} 切换沉浸模式。`, `Tip: press ${immersiveShortcut} to toggle immersive mode.`),
   ].filter(Boolean).join('\n');
   const busy = loading || translating;
 
   return (
-    <header className="pq-toolbar relative z-20 flex min-h-10 shrink-0 items-center px-3">
+    <header className="pq-toolbar relative z-20 flex h-10 shrink-0 items-center px-3">
       <div className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <div
@@ -360,9 +360,7 @@ export function ReaderWorkspaceHeader({
           >
             {documentTitle}
           </div>
-          <button
-            type="button"
-            className="pq-icon-button !h-8 !w-8 shrink-0"
+          <IconButton
             title={documentInfo}
             aria-label={busy && statusMessage
               ? `${l('文档信息', 'Document information')}: ${statusMessage}`
@@ -373,7 +371,7 @@ export function ReaderWorkspaceHeader({
             ) : (
               <Info className="h-4 w-4" strokeWidth={1.8} />
             )}
-          </button>
+          </IconButton>
         </div>
 
         <div className="flex min-w-0 shrink-0 items-center justify-center gap-1">
@@ -397,15 +395,14 @@ export function ReaderWorkspaceHeader({
             />
           ) : null}
           {workspaceStage === 'reading' ? (
-            <button
-              type="button"
+            <IconButton
               onClick={onEnterImmersive}
-              className="pq-icon-button !h-8 !w-8 shrink-0 border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
+              className="border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
               title={l('沉浸阅读', 'Immersive reading')}
               aria-label={l('沉浸阅读', 'Immersive reading')}
             >
               <Maximize2 className="h-4 w-4" strokeWidth={1.8} />
-            </button>
+            </IconButton>
           ) : null}
           <HeaderToolsMenu
         paperId={paperId}

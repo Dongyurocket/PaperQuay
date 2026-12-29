@@ -29,11 +29,16 @@ test('theme fallbacks are opaque hexes for light and dark', () => {
   const light = resolveGraphTheme(() => '', false);
   const dark = resolveGraphTheme(() => '', true);
   for (const theme of [light, dark]) {
-    for (const value of Object.values(theme)) {
+    for (const value of [theme.text, theme.textMuted, theme.surface, theme.selection, theme.border]) {
       assert.match(value, /^#[0-9a-f]{6}$/i);
     }
   }
   assert.notEqual(light.text, dark.text);
+  assert.equal(dark.dark, true);
+  for (const selector of ['node[type = "note"]', 'edge[type = "paper_tag"]']) {
+    assert.notDeepEqual(buildGraphStyles(light).find((rule) => rule.selector === selector),
+      buildGraphStyles(dark).find((rule) => rule.selector === selector));
+  }
 });
 
 test('stylesheet applies node shapes, curves, progress rings and LOD class', () => {

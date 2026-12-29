@@ -164,6 +164,10 @@ const COMMAND_SCHEMAS = {
     ['paperId', 'operationId', 'primaryAttachmentId', 'sourceRevision', 'attachments', 'updatedAt', 'warnings',
       'deletedFile', 'reviewCount', 'indexStatus']),
   },
+  library_attachment_tool_summary: {
+    args: fields({ paperId: string }),
+    result: fields({ detachedCount: count, pendingReviewCount: count }),
+  },
   library_list_attachment_history: {
     args: fields({
       request: fields({ paperId: string, detachedOnly: bool }, ['paperId']),
@@ -1091,6 +1095,8 @@ const COMMAND_SCHEMAS = {
           {
             paperId: { type: 'string' },
             expectedUpdatedAt: { type: 'integer', minimum: 0 },
+            expectedCategoryIds: stringArraySchema(),
+            categoryIds: stringArraySchema(),
             title: optionalString,
             titleZh: optionalString,
             year: optionalString,
@@ -2099,6 +2105,7 @@ const COMMAND_SCHEMAS = {
             paperIds: stringArraySchema(),
             isFavorite: { type: ['boolean', 'null'] },
             addCategoryId: optionalString,
+            removeCategoryId: optionalString,
             tier: optionalString,
           },
           { required: ['paperIds'], additionalProperties: true },

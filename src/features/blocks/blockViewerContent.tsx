@@ -1,3 +1,4 @@
+import { askAboutBlockLabel, blockTypeLabel } from './blockTypeLabel';
 import {
   AlertTriangle,
   Check,
@@ -1665,7 +1666,7 @@ function BlockItemComponent({
         >
           {active && showBlockMeta ? (
             <>
-              <span className="font-semibold uppercase tracking-[0.14em]">{block.type}</span>
+              <span className="font-semibold uppercase tracking-[0.14em]">{blockTypeLabel(block.type, l)}</span>
               <span className="text-[var(--pq-text-muted)]">
                 {l(
                   `P${block.pageIndex + 1} · #${block.blockIndex + 1}`,
@@ -1702,7 +1703,7 @@ function BlockItemComponent({
                 onAskBlockInQa(block);
               }}
               className="select-none inline-flex items-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--pq-accent)_35%,transparent)] bg-[var(--pq-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-accent)] transition-colors hover:bg-[var(--pq-accent-bg-hover)]"
-              title={l('向 AI 提问此图/表/公式（自动裁剪并附带块内容）', 'Ask AI about this figure/table/equation')}
+              title={askAboutBlockLabel(block.type, l)}
               aria-label={
                 block.type === 'image'
                   ? l('问 AI 此图', 'Ask AI: Fig')

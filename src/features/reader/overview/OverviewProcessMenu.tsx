@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, FileJson, Languages, RefreshCw, Sparkles } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
@@ -114,9 +115,9 @@ export function OverviewProcessMenu({ tasks, cancelling, aiConfigured, summarySo
     { id: 'reparse', label: l('重新识别…', 'Re-parse…'), icon: <RefreshCw className="h-4 w-4" />, disabled: busy, onSelect: () => runAction('reparse') },
   ];
   return <span className="inline-flex">
-    <button type="button" className="pq-button !h-9 !rounded-[var(--pq-radius-sm)] px-3 text-sm" aria-label={l('处理', 'Process')} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(event) => setAnchor(anchor ? null : event.currentTarget)}>
+    <Button className="!rounded-[var(--pq-radius-sm)]" aria-label={l('处理', 'Process')} aria-haspopup="menu" aria-expanded={Boolean(anchor)} onClick={(event) => setAnchor(anchor ? null : event.currentTarget)}>
       {l('处理', 'Process')}<ChevronDown className="h-4 w-4" />
-    </button>
+    </Button>
     {anchor ? <Menu x={anchor.getBoundingClientRect().left} y={anchor.getBoundingClientRect().bottom + 4} width={320} entries={entries} keyboardAnchor={anchor} onClose={() => setAnchor(null)} /> : null}
   </span>;
 }

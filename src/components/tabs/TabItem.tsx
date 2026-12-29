@@ -75,6 +75,12 @@ function TabItem({
     <div
       role="presentation"
       draggable
+      onAuxClick={(event) => {
+        if (closable && event.button === 1) {
+          event.preventDefault();
+          onClose(tab.id);
+        }
+      }}
       onDragStart={(event) => onDragStart(event, tab.id)}
       onDragOver={(event) => onDragOver(event, tab.id)}
       onDragLeave={(event) => onDragLeave(event, tab.id)}
@@ -83,7 +89,7 @@ function TabItem({
       onContextMenu={(event) => onContextMenu(event, tab)}
       className={cn(
         'group relative mr-1 flex h-8 min-w-0 cursor-default items-center rounded-t-[var(--pq-radius-sm)] border px-3 text-[13px] transition',
-        isHomeTab ? 'w-[164px] flex-none' : 'min-w-[128px] max-w-[220px] flex-1 basis-0',
+        isHomeTab ? 'w-[clamp(96px,11vw,164px)] flex-none' : 'min-w-[128px] max-w-[220px] flex-1 basis-0',
         dragging ? 'opacity-45' : '',
         active
           ? 'border-[var(--pq-border)] border-b-[var(--pq-surface-1)] bg-[var(--pq-surface-1)] text-[var(--pq-text)] shadow-[var(--pq-tab-active-highlight)]'
@@ -98,6 +104,7 @@ function TabItem({
       ) : null}
       <div
         role="tab"
+        title={title}
         id={tabElementId(tab.id)}
         aria-selected={active}
         aria-controls={tabPanelId(tab)}

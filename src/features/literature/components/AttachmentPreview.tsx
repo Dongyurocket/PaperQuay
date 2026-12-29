@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { lazy, Suspense, useMemo, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Dialog } from '../../../ui/dialog';
@@ -18,9 +19,9 @@ export default function AttachmentPreview({ path, onClose }: { path: string; onC
     <Dialog open size="xl" labelledBy="attachment-preview-name" onClose={onClose}>
       <div className="flex flex-wrap items-center gap-2 p-2 text-xs">
         <h3 id="attachment-preview-name" className="min-w-0 flex-1 truncate" title={path}>{path}</h3>
-        <button className="pq-button" onClick={onClose}>{l('关闭', 'Close')}</button>
-        <button className="pq-button" disabled={!count} onClick={() => jump(1)}>{l('首页', 'First page')}</button>
-        <button className="pq-button" disabled={!count} onClick={() => jump(count)}>{l('末页', 'Last page')}</button>
+        <Button size="sm" onClick={onClose}>{l('关闭', 'Close')}</Button>
+        <Button size="sm" disabled={!count} onClick={() => jump(1)}>{l('首页', 'First page')}</Button>
+        <Button size="sm" disabled={!count} onClick={() => jump(count)}>{l('末页', 'Last page')}</Button>
       </div>
       <div className="h-[72vh]">
         <Suspense fallback={l('正在打开…', 'Opening…')}>

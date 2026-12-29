@@ -79,7 +79,7 @@ export function PdfReadingHeatmapBar({
   const hasHeat = maxBinMs > 0 && bins.some((value) => value > 0);
   const totalText = formatReadingDuration(heatmap?.totalMs ?? 0);
 
-  const handlePointer = (clientX: number, currentTarget: HTMLButtonElement) => {
+  const handlePointer = (clientX: number, currentTarget: HTMLDivElement) => {
     const rect = currentTarget.getBoundingClientRect();
     const ratio = rect.width > 0 ? (clientX - rect.left) / rect.width : 0;
 
@@ -95,17 +95,33 @@ export function PdfReadingHeatmapBar({
             {totalLabel} {totalText}
           </span>
         </div>
-        <button
-          type="button"
-          className="pointer-events-auto group relative h-9 w-full cursor-pointer touch-none overflow-hidden rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-left outline-none transition hover:border-[var(--pq-border-strong)] dark:border-white/10 dark:bg-[var(--pq-surface-1)] dark:hover:border-white/15"
-          onClick={(event) => handlePointer(event.clientX, event.currentTarget)}
+        <div
+          role="slider"
+          tabIndex={0}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(clampProgressRatio(currentProgressRatio) * 100)}
+          aria-valuetext={Math.round(clampProgressRatio(currentProgressRatio) * 100) + '%'}
+          onKeyDown={event => {
+            const step = 1 / PDF_READING_HEATMAP_BIN_COUNT;
+            const positions: Record<string, number> = {
+              ArrowLeft: currentProgressRatio - step, ArrowDown: currentProgressRatio - step,
+              ArrowRight: currentProgressRatio + step, ArrowUp: currentProgressRatio + step,
+              Home: 0, End: 1,
+            };
+            if (Object.prototype.hasOwnProperty.call(positions, event.key)) {
+              event.preventDefault();
+              onSeek(clampProgressRatio(positions[event.key]));
+            }
+          }}
+          className="pointer-events-auto group relative h-9 w-full cursor-pointer touch-none overflow-hidden rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-left transition hover:border-[var(--pq-border-strong)]"
           onPointerDown={(event) => handlePointer(event.clientX, event.currentTarget)}
           aria-label={label}
         >
           <div
             className="absolute inset-x-2 top-1/2 h-1.5 -translate-y-1/2 rounded-full opacity-80 dark:opacity-90"
             style={{
-              backgroundColor: 'rgba(96, 165, 250, 0.28)',
+              backgroundColor: 'var(--pq-accent-border)',
             }}
           />
           {hasHeat ? (
@@ -166,7 +182,7 @@ export function PdfReadingHeatmapBar({
             className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--pq-surface-1)] bg-[var(--pq-text)] shadow-[var(--pq-shadow-float)] transition group-hover:scale-110"
             style={{ left: currentLeft }}
           />
-        </button>
+        </div>
       </div>
     </div>
   );

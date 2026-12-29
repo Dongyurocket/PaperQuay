@@ -1,3 +1,5 @@
+import { Button } from '../../../ui/button';
+import { formatReadingDuration } from '../../pdf/pdfReadingHeatmap';
 import { useEffect, useId, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Dialog } from '../../../ui/dialog';
@@ -66,10 +68,10 @@ export function ReadingAnalyticsModal({ onClose }: { onClose: () => void }) {
     className="max-h-[85vh] space-y-4 overflow-auto p-5 text-sm text-[var(--pq-text)]">
     <header className="flex items-center justify-between">
       <h2 id={heading} className="font-semibold">{l('全库阅读分析', 'Library reading analytics')}</h2>
-      <button className="pq-button" onClick={onClose}>{l('关闭', 'Close')}</button>
+      <Button size="sm" onClick={onClose}>{l('关闭', 'Close')}</Button>
     </header>
     {error ? l('读取失败', 'Loading failed') : !summary ? l('正在加载…', 'Loading…') : <>
-      <p>{l('全部文献', 'Total papers')} {summary.total} · {l('累计阅读', 'Reading time')} {Math.round(duration/60000)} {l('分钟', 'min')}</p>
+      <p>{l('全部文献', 'Total papers')} {summary.total} · {l('累计阅读', 'Reading time')} {formatReadingDuration(duration)}</p>
       <div className="grid grid-cols-3 gap-3">
         {([[l('已读完','Read'),summary.read],[l('在读','In progress'),summary.reading],[l('未读','Unread'),summary.unread]] as const)
           .map(([label,n]) => <div key={label} className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-3">

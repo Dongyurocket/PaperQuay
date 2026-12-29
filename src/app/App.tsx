@@ -1,3 +1,4 @@
+import { Button } from '../ui/button';
 import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
 import {
   FilePlus2,
@@ -55,7 +56,7 @@ const SETTINGS_STORAGE_KEY = 'paper-reader-settings-v3';
 
 const workspaces: AppWorkspaceItem[] = [
   { key: 'library', icon: Library, labelZh: '\u6587\u5e93', labelEn: 'Library' },
-  { key: 'graph', icon: GitBranch, labelZh: '图谱', labelEn: 'Graph' },
+  { key: 'graph', icon: GitBranch, labelZh: '知识图谱', labelEn: 'Knowledge Graph' },
   { key: 'notes', icon: NotebookText, labelZh: '\u7b14\u8bb0', labelEn: 'Notes' },
 ];
 
@@ -123,13 +124,12 @@ class WorkspaceErrorBoundary extends Component<WorkspaceErrorBoundaryProps, Work
             <pre className="mt-3 max-h-44 overflow-auto whitespace-pre-wrap rounded-[var(--pq-radius-sm)] bg-[var(--pq-bg-secondary)] p-3 text-xs leading-5 text-[var(--pq-text-muted)]">
               {this.state.error.message}
             </pre>
-            <button
-              type="button"
-              className="pq-button mt-3 h-8 px-3 text-xs"
+            <Button
+              className="mt-3"
               onClick={() => this.setState({ error: null })}
             >
               {isEnglish ? 'Reload workspace' : '重新加载工作区'}
-            </button>
+            </Button>
           </div>
         </div>
       );
@@ -189,7 +189,8 @@ function App() {
         ? 'notes'
         : 'library';
   const activeWorkspaceItem = workspaces.find((workspace) => workspace.key === activeWorkspace) ?? workspaces[0];
-  const activeWorkspaceLabel = isEnglish ? activeWorkspaceItem.labelEn : activeWorkspaceItem.labelZh;
+  const reading = activeTab?.type === 'reader';
+  const activeWorkspaceLabel = reading ? (isEnglish ? 'Reader' : '阅读') : isEnglish ? activeWorkspaceItem.labelEn : activeWorkspaceItem.labelZh;
 
   // S1：首次进入后保持挂载（工作区内部状态、cytoscape 实例与笔记编辑器不能因切换而重置）。
   const [visitedWorkspaces, setVisitedWorkspaces] = useState<ReadonlySet<AppWorkspaceKey>>(() => new Set());
@@ -321,7 +322,7 @@ function App() {
       },
       {
         id: 'nav.graph',
-        title: isEnglish ? 'Go to Knowledge Graph' : '切换到图谱',
+        title: isEnglish ? 'Go to Knowledge Graph' : '切换到知识图谱',
         group: isEnglish ? 'Navigation' : '导航',
         keywords: ['graph', 'tuopu'],
         run: () => openGraphTab(),
@@ -390,18 +391,11 @@ function App() {
     void appWindow.close().catch(console.error);
   };
 
-  const themeTitle =
-    themeMode === 'light'
-      ? isEnglish
-        ? 'Light mode'
-        : '\u6d45\u8272\u6a21\u5f0f'
-      : themeMode === 'dark'
-        ? isEnglish
-          ? 'Dark mode'
-          : '\u6df1\u8272\u6a21\u5f0f'
-        : isEnglish
-          ? 'System theme'
-          : '\u8ddf\u968f\u7cfb\u7edf';
+  const themeTitle = themeMode === 'light'
+    ? (isEnglish ? 'Light theme · Switch to dark' : '浅色主题 · 切换为深色')
+    : themeMode === 'dark'
+      ? (isEnglish ? 'Dark theme · Follow system' : '深色主题 · 切换为跟随系统')
+      : (isEnglish ? 'System theme · Switch to light' : '跟随系统 · 切换为浅色');
   const openPdfLabel = isEnglish ? 'Open PDF' : '\u6253\u5f00 PDF';
   const settingsLabel = isEnglish ? 'Settings' : '\u8bbe\u7f6e';
   const minimizeWindowLabel = isEnglish ? 'Minimize window' : '\u6700\u5c0f\u5316\u7a97\u53e3';
@@ -526,7 +520,7 @@ function App() {
             <nav className="flex flex-1 flex-col items-center gap-2">
               {workspaces.map((workspace) => {
                 const Icon = workspace.icon;
-                const active = workspace.key === activeWorkspace;
+                const active = workspace.key === activeWorkspace && !reading;
                 const label = isEnglish ? workspace.labelEn : workspace.labelZh;
 
                 return (
@@ -548,6 +542,7 @@ function App() {
                     }}
                     title={label}
                     aria-label={label}
+                    aria-current={active ? 'page' : undefined}
                     className={[
                       'pq-nav-item relative h-9 w-9 cursor-default',
                       active ? 'active' : '',

@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import {
   Archive,
   Bookmark,
@@ -7,6 +7,7 @@ import {
   Database,
   FileText,
   FolderPlus,
+  MoreHorizontal,
   Pencil,
   Plus,
   RefreshCw,
@@ -14,6 +15,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAppLocale, useLocaleText } from '../../../i18n/uiLanguage';
+import { IconButton } from '../../../ui/button';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import type {
   LiteratureCategory,
@@ -55,12 +57,14 @@ interface LiteratureCategorySidebarProps {
 }
 
 interface CategoryContextMenuState {
+  anchor?: HTMLButtonElement;
   x: number;
   y: number;
   category: FlatLiteratureCategory | null;
 }
 
 interface SavedViewContextMenuState {
+  anchor?: HTMLButtonElement;
   x: number;
   y: number;
   view: SavedLibraryView;
@@ -195,6 +199,7 @@ export default function LiteratureCategorySidebar({
     category: FlatLiteratureCategory | null,
   ) => {
     event.preventDefault();
+    setSavedViewContextMenu(null);
     setContextMenu({
       x: event.clientX,
       y: event.clientY,
@@ -291,8 +296,8 @@ export default function LiteratureCategorySidebar({
       entries.push({
         id: 'toggle-category-default-rag',
         label: archiveOnly
-          ? l('新导入默认加入知识库', 'Default New Imports to KB')
-          : l('设为仅存档（新导入不入知识库）', 'Archive Only (Skip RAG on Import)'),
+          ? l('新导入文献默认加入本地知识库', 'Include new imports in the local KB by default')
+          : l('新导入文献默认不入知识库', 'Exclude new imports from the local KB by default'),
         icon: archiveOnly
           ? <Database className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />
           : <Archive className="h-4 w-4 text-[var(--pq-text-muted)]" strokeWidth={1.9} />,
@@ -304,14 +309,14 @@ export default function LiteratureCategorySidebar({
       entries.push(
         {
           id: 'exclude-category-rag',
-          label: l('将该分类文献移出知识库', 'Exclude Category Papers from KB'),
+          label: l('将该分类文献移出本地知识库', 'Remove category papers from the local KB'),
           disabled: category.paperCount === 0,
           icon: <Archive className="h-4 w-4 text-[var(--pq-text-muted)]" strokeWidth={1.9} />,
           onSelect: () => onSetCategoryRagMembership(category, false),
         },
         {
           id: 'include-category-rag',
-          label: l('将该分类文献加入知识库', 'Include Category Papers in KB'),
+          label: l('将该分类文献加入本地知识库', 'Add category papers to the local KB'),
           disabled: category.paperCount === 0,
           icon: <Database className="h-4 w-4 text-[var(--pq-accent)]" strokeWidth={1.9} />,
           onSelect: () => onSetCategoryRagMembership(category, true),
@@ -457,6 +462,16 @@ export default function LiteratureCategorySidebar({
   const hasDragType = (event: DragEvent, type: string) =>
     Array.from(event.dataTransfer.types).includes(type);
 
+  const actionButton = (
+    label: string, expanded: boolean, open: (anchor: HTMLButtonElement) => void,
+  ) => (
+    <IconButton size="sm" title={label} aria-label={label} aria-haspopup="menu" aria-expanded={expanded}
+      className="[@media(hover:hover)]:opacity-0 group-hover:!opacity-100 group-focus-within:!opacity-100 aria-expanded:!opacity-100"
+      onClick={(event) => open(event.currentTarget)}>
+      <MoreHorizontal aria-hidden="true" className="h-4 w-4" />
+    </IconButton>
+  );
+
   const renderCategoryRow = (category: FlatLiteratureCategory) => {
     const hasChildren = categoryIdsWithChildren.has(category.id);
     const collapsed = hasChildren && collapsedCategoryIds.has(category.id);
@@ -467,11 +482,6 @@ export default function LiteratureCategorySidebar({
 
     return (
       <div
-        key={category.id}
-        role="treeitem"
-        aria-selected={selected}
-        aria-expanded={hasChildren && !category.isSystem ? !collapsed : undefined}
-        aria-level={category.depth + 1}
         data-paperquay-category-drop-id={!category.isSystem ? category.id : undefined}
         data-category-drop-name={!category.isSystem ? displayName : undefined}
         draggable={!category.isSystem}
@@ -508,7 +518,7 @@ export default function LiteratureCategorySidebar({
                 ? 'text-[var(--pq-text)] hover:bg-[var(--pq-hover)]'
                 : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
         )}
-        style={{ paddingLeft: `${10 + category.depth * 18}px` }}
+        style={{ paddingLeft: `${8 + Math.min(category.depth, 3) * 8}px` }}
       >
         {hasChildren && !category.isSystem ? (
           <button
@@ -542,6 +552,8 @@ export default function LiteratureCategorySidebar({
         <button
           type="button"
           data-category-select-button={category.id}
+          aria-current={selected ? 'page' : undefined}
+          title={displayName}
           onClick={() => onSelectCategory(category.id)}
           onDoubleClick={() => {
             if (hasChildren && !category.isSystem) {
@@ -556,10 +568,10 @@ export default function LiteratureCategorySidebar({
             <span className="truncate">{displayName}</span>
             {!category.isSystem && category.defaultRagEnabled === false ? (
               <span
-                title={l('仅存档：导入该分类的新文献默认不加入本地知识库', 'Archive only: new papers imported here default to excluded from the local KB')}
+                title={l('新导入该分类的文献默认不加入本地知识库', 'New papers imported here are excluded from the local KB by default')}
                 className="shrink-0 rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--pq-text-muted)]"
               >
-                {l('不入库', 'No RAG')}
+                {l('默认不入知识库', 'Local KB off by default')}
               </span>
             ) : null}
           </span>
@@ -574,8 +586,33 @@ export default function LiteratureCategorySidebar({
             {category.paperCount}
           </span>
         </button>
+        {actionButton(l(`分类操作：${displayName}`, `Actions for category ${displayName}`),
+          contextMenu?.category?.id === category.id, (anchor) => {
+            const { left: x, bottom: y } = anchor.getBoundingClientRect();
+            setSavedViewContextMenu(null);
+            setContextMenu({ x, y, category, anchor });
+          })}
       </div>
     );
+  };
+
+  const categoryItems = (rows: FlatLiteratureCategory[]) => {
+    const ids = new Set(rows.map(row => row.id));
+    const children = new Map<string | null, FlatLiteratureCategory[]>();
+    for (const row of rows) {
+      const parent = row.parentId && ids.has(row.parentId) ? row.parentId : null;
+      const siblings = children.get(parent);
+      if (siblings) siblings.push(row);
+      else children.set(parent, [row]);
+    }
+    const items = (parent: string | null): ReactNode =>
+      children.get(parent)?.map(row => (
+        <li key={row.id}>
+          {renderCategoryRow(row)}
+          {children.has(row.id) && <ul className="mt-1 list-none space-y-1 p-0">{items(row.id)}</ul>}
+        </li>
+      ));
+    return items(null);
   };
 
   return (
@@ -610,14 +647,13 @@ export default function LiteratureCategorySidebar({
         data-wheel-scroll-target
         className="h-0 min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-2 py-2.5"
       >
-        <div
-          role={systemCategories.length > 0 ? 'tree' : undefined}
+        <ul
           aria-label={systemCategories.length > 0 ? l('系统分类', 'System categories') : undefined}
           data-system-categories-tree
           className="mb-3 space-y-1"
         >
-          {systemCategories.map(renderCategoryRow)}
-        </div>
+          {categoryItems(systemCategories)}
+        </ul>
 
         {showSmartViewsSection ? (
           <section
@@ -699,42 +735,50 @@ export default function LiteratureCategorySidebar({
                   const active = activeSavedViewId === view.id;
                   const count = smartViewCounts[view.id];
                   return (
-                    <button
-                      key={view.id}
-                      type="button"
-                      data-smart-view-item={view.id}
-                      aria-current={active ? 'page' : undefined}
-                      onClick={() => onSelectSavedView?.(view)}
-                      onContextMenu={(event) => {
-                        event.preventDefault();
-                        setContextMenu(null);
-                        setSavedViewContextMenu({ x: event.clientX, y: event.clientY, view });
-                      }}
-                      className={clsx(
-                        'flex w-full min-w-0 items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition',
-                        active
-                          ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-accent-ring)]'
-                          : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
-                      )}
-                    >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <Bookmark aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
-                        <span className="truncate">{view.name}</span>
-                      </span>
-                      {typeof count === 'number' ? (
-                        <span
-                          data-smart-view-count={view.id}
-                          className={clsx(
-                            'shrink-0 rounded-full px-2 py-0.5 text-[11px] tabular-nums',
-                            active
-                              ? 'bg-[var(--pq-surface-1)] text-[var(--pq-accent)]'
-                              : 'bg-[var(--pq-surface-2)] text-[var(--pq-text-faint)]',
-                          )}
-                        >
-                          {count}
+                    <div key={view.id} className="group flex min-w-0 items-center gap-1">
+                      <button
+                        type="button"
+                        data-smart-view-item={view.id}
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => onSelectSavedView?.(view)}
+                        onContextMenu={(event) => {
+                          event.preventDefault();
+                          setContextMenu(null);
+                          setSavedViewContextMenu({ x: event.clientX, y: event.clientY, view });
+                        }}
+                        className={clsx(
+                          'flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[13px] transition',
+                          active
+                            ? 'bg-[var(--pq-accent-soft)] text-[var(--pq-accent-strong)] ring-1 ring-[var(--pq-accent-ring)]'
+                            : 'text-[var(--pq-text-muted)] hover:bg-[var(--pq-hover)] hover:text-[var(--pq-text)]',
+                        )}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <Bookmark aria-hidden="true" className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                          <span className="truncate">{view.name}</span>
                         </span>
-                      ) : null}
-                    </button>
+                        {typeof count === 'number' ? (
+                          <span
+                            data-smart-view-count={view.id}
+                            className={clsx(
+                              'shrink-0 rounded-full px-2 py-0.5 text-[11px] tabular-nums',
+                              active
+                                ? 'bg-[var(--pq-surface-1)] text-[var(--pq-accent)]'
+                                : 'bg-[var(--pq-surface-2)] text-[var(--pq-text-faint)]',
+                            )}
+                          >
+                            {count}
+                          </span>
+                        ) : null}
+                      </button>
+                      {(onRenameSavedView || onUpdateSavedViewRules || onDeleteSavedView) &&
+                        actionButton(l(`视图操作：${view.name}`, `Actions for smart view ${view.name}`),
+                          savedViewContextMenu?.view.id === view.id, (anchor) => {
+                            const { left: x, bottom: y } = anchor.getBoundingClientRect();
+                            setContextMenu(null);
+                            setSavedViewContextMenu({ x, y, view, anchor });
+                          })}
+                    </div>
                   );
                 })}
               </div>
@@ -779,18 +823,18 @@ export default function LiteratureCategorySidebar({
           </div>
         ) : null}
 
-        <div
-          role={userCategories.length > 0 ? 'tree' : undefined}
+        <ul
           aria-label={userCategories.length > 0 ? l('自定义分类', 'User categories') : undefined}
           data-user-categories-tree
           className="space-y-1"
         >
-          {userCategories.map(renderCategoryRow)}
-        </div>
+          {categoryItems(userCategories)}
+        </ul>
       </div>
 
       {contextMenu ? (
         <Menu
+          keyboardAnchor={contextMenu.anchor}
           x={contextMenu.x}
           y={contextMenu.y}
           entries={contextMenuEntries()}
@@ -800,6 +844,7 @@ export default function LiteratureCategorySidebar({
 
       {savedViewContextMenu ? (
         <Menu
+          keyboardAnchor={savedViewContextMenu.anchor}
           x={savedViewContextMenu.x}
           y={savedViewContextMenu.y}
           entries={[

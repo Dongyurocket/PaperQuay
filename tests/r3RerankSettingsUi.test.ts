@@ -556,7 +556,7 @@ test('Retrieval Reranker settings UI renders cleanly in Chinese and English with
     root.render(React.createElement(ReaderPreferencesContent, makePreferencesProps({
       activeSection: 'embedding',
       uiLanguage: 'en-US',
-      settings: { rerankProvider: 'dashscope' },
+      settings: { rerankEnabled: true, rerankProvider: 'dashscope' },
       rerankApiKey: 'sk-rerank-en',
     })));
   });
@@ -652,15 +652,15 @@ test('Reranker controls update settings/secrets safely, preserve custom URL on p
   // 1. Toggle master rerankEnabled switch & LLM fallback switch.
   const switches = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="switch"]'));
   const masterSwitch = switches.find((btn) => btn.textContent?.includes('启用检索重排'));
-  const fallbackSwitch = switches.find((btn) => btn.textContent?.includes('LLM 列表重排降级'));
-  assert.ok(masterSwitch && fallbackSwitch);
+  assert.ok(masterSwitch);
   assert.equal(masterSwitch.getAttribute('aria-checked'), 'false');
+  assert.equal(container.querySelector('#pq-pref-rerank-top-n'), null);
+  await act(async () => clickElement(masterSwitch));
+  await rerender();
+  const fallbackSwitch = Array.from(container.querySelectorAll('button[role="switch"]')).find((btn) => btn.textContent?.includes('LLM 列表重排降级'));
+  assert.ok(fallbackSwitch);
   assert.equal(fallbackSwitch.getAttribute('aria-checked'), 'false');
-
-  await act(async () => {
-    clickElement(masterSwitch);
-    clickElement(fallbackSwitch);
-  });
+  await act(async () => clickElement(fallbackSwitch));
   await rerender();
   assert.equal(currentSettings.rerankEnabled, true);
   assert.equal(currentSettings.rerankLlmFallbackEnabled, true);
@@ -701,7 +701,10 @@ test('Reranker controls update settings/secrets safely, preserve custom URL on p
 
   // 3. Top-N input clamps to 1..30.
   await act(async () => {
+    topNInput.focus();
     setControlValue(topNInput, '50');
+    assert.equal(currentSettings.rerankTopN, 8);
+    topNInput.blur();
   });
   await rerender();
   assert.equal(currentSettings.rerankTopN, 30);
@@ -800,7 +803,7 @@ test('ReaderPreferencesWindow redirects preferredSection="embedding" to AI Model
     resetAppSettingsCache();
   });
 
-  const props = makePreferencesProps({ uiLanguage: 'zh-CN' });
+  const props = makePreferencesProps({ uiLanguage: 'zh-CN', settings: { rerankEnabled: true } });
   await act(async () => {
     root.render(
       React.createElement(ReaderPreferencesWindow, {

@@ -45,6 +45,7 @@ const LIBRARY_COMMAND_NAMES = [
   'library_export_pdf_copy',
   'library_preview_attachment_change',
   'library_preview_pdf_locators',
+  'library_attachment_tool_summary',
   'library_save_pdf_locator',
   'library_resolve_pdf_locator',
   'library_plan_pdf_asset_names',

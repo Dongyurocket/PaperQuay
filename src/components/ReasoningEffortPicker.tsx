@@ -11,8 +11,8 @@ const REASONING_OPTIONS: Array<{ value: ModelReasoningEffort; labelZh: string; l
   { value: 'low', labelZh: '低', labelEn: 'Low' },
   { value: 'medium', labelZh: '中', labelEn: 'Medium' },
   { value: 'high', labelZh: '高', labelEn: 'High' },
-  { value: 'xhigh', labelZh: '极高', labelEn: 'XHigh' },
-  { value: 'max', labelZh: '最高', labelEn: 'Max' },
+  { value: 'xhigh', labelZh: '极高', labelEn: 'Extra High' },
+  { value: 'max', labelZh: '最高', labelEn: 'Maximum' },
 ];
 
 interface ReasoningEffortPickerProps {
@@ -145,7 +145,7 @@ export function ReasoningEffortPicker({
       role="menu"
       aria-label={label}
       className={cn(
-        'pq-card fixed z-[9999] overflow-y-auto p-1 shadow-[0_18px_48px_rgba(15,23,42,0.18)]',
+        'pq-card fixed z-[9999] overflow-y-auto p-1 shadow-[var(--pq-shadow-float)]',
         menuPlacement === 'above' ? 'origin-bottom' : 'origin-top',
       )}
       style={menuStyle}
@@ -164,6 +164,11 @@ export function ReasoningEffortPicker({
             aria-checked={selected}
             onClick={() => selectOption(option.value)}
             onKeyDown={(event) => {
+              if (event.key === 'Tab') {
+                buttonRef.current?.focus();
+                closeMenu();
+                return;
+              }
               if (event.key === 'Escape') {
                 event.preventDefault();
                 closeMenu(true);
@@ -209,7 +214,7 @@ export function ReasoningEffortPicker({
           if (open) {
             closeMenu();
           } else {
-            openMenu();
+            openMenu(selectedIndex);
           }
         }}
         onKeyDown={(event) => {
@@ -228,17 +233,18 @@ export function ReasoningEffortPicker({
           }
         }}
         title={`${label}: ${l(selectedOption.labelZh, selectedOption.labelEn)}`}
-        aria-label={label}
+        aria-label={compact ? label : `${label}: ${l(selectedOption.labelZh, selectedOption.labelEn)}`}
         aria-haspopup="menu"
         aria-expanded={open}
         className={cn(
           'border',
-          compact ? undefined : 'h-10 w-10',
+          compact ? undefined : 'w-auto gap-1 px-2',
           value === 'auto'
             ? 'border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[var(--pq-text-faint)]'
             : 'border-[var(--pq-accent-border)] !bg-[var(--pq-accent-soft)] !text-[var(--pq-accent)] shadow-[0_0_0_3px_var(--pq-accent-ring)]',
         )}
       >
+        {!compact && <span className="text-xs">{l(selectedOption.labelZh, selectedOption.labelEn)}</span>}
         <Brain className="h-4 w-4" strokeWidth={1.8} />
       </IconButton>
 

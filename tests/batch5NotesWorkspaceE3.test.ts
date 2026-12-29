@@ -145,7 +145,7 @@ async function bundleModule<T = Record<string, unknown>>(
 }
 
 const LUCIDE_STUBS = [
-  'Bold', 'BookMarked', 'Check', 'ChevronDown', 'ChevronRight', 'Code2', 'Copy', 'FileText',
+  'Bold', 'BookMarked', 'Ellipsis', 'Check', 'ChevronDown', 'ChevronRight', 'Code2', 'Copy', 'FileText',
   'Folder', 'FolderOpen', 'FolderPlus', 'FolderSync', 'Heading1', 'Heading2', 'Highlighter', 'History',
   'ImageIcon', 'Italic', 'Link2', 'List', 'ListChecks', 'ListOrdered', 'Network', 'NotebookText',
   'PanelRightClose', 'PanelRightOpen', 'Pencil', 'Pilcrow', 'Pin', 'Plus', 'Quote', 'Redo2',
@@ -754,7 +754,7 @@ test('E3 + E8: NotesWorkspace flattens search/tag hits, renders clearable #tag c
         return Boolean(globalThis.__b5ConfirmResult);
       };
     `,
-    '../../services/desktop': 'export const selectDirectory = async () => null;',
+    '../../services/desktop': 'export const revealLocalPath = async () => ({ ok: true }); export const selectDirectory = async () => null;',
     '../reader/readerShared': 'export const loadSettings = () => null;',
     '../../app/settings/useAppSettings': 'export const useAppSettingsSnapshot = () => null;',
   });

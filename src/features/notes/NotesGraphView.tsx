@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { Button } from '../../ui/button';
 import { GLOBAL_NOTES_PAPER_ID } from '../../stores/useNotesStore';
 import type { Note, NoteFolder } from '../../types/notes';
 import { buildNoteHealthReport, noteHealthBadges, noteHealthCategoryIds, type NoteHealthCategory } from './noteHealth';
@@ -6,10 +7,10 @@ import { noteDisplayTitle } from './notesDisplay';
 import { useAppLocale, useLocaleText } from '../../i18n/uiLanguage';
 
 const TYPE_COLORS: Record<string, string> = {
-  highlight: '#60a5fa',
-  area: '#a78bfa',
-  standalone: '#34d399',
-  'ai-chat': '#f59e0b',
+  highlight: 'var(--pq-info)',
+  area: 'var(--pq-accent)',
+  standalone: 'var(--pq-success)',
+  'ai-chat': 'var(--pq-warning)',
 };
 
 interface GraphNode {
@@ -107,6 +108,7 @@ export function NotesGraphView({
   onOpenNote: (noteId: string) => void;
 }) {
   const [highlightCategory, setHighlightCategory] = useState<NoteHealthCategory | null>(null);
+  const [zoom, setZoom] = useState(1);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const l = useLocaleText();
   const locale = useAppLocale();
@@ -153,9 +155,21 @@ export function NotesGraphView({
         ))}
       </div>
 
+      <div className="flex flex-wrap items-center gap-2 px-3 text-xs text-[var(--pq-text-muted)]">
+        {Object.entries({
+          highlight: l('划线', 'Highlight'), area: l('区域摘录', 'Area excerpt'),
+          standalone: l('独立笔记', 'Standalone'), 'ai-chat': l('AI 对话', 'AI chat'),
+        }).map(([type, label]) => <span key={type} className="inline-flex items-center gap-1">
+          <span aria-hidden="true" className="h-2 w-2 rounded-full" style={{ background: TYPE_COLORS[type] }} />{label}
+        </span>)}
+        <Button size="sm" aria-label={l('缩小', 'Zoom out')} disabled={zoom <= 1} onClick={() => setZoom(zoom - 0.25)}>−</Button>
+        <span>{Math.round(zoom * 100)}%</span>
+        <Button size="sm" aria-label={l('放大', 'Zoom in')} disabled={zoom >= 3} onClick={() => setZoom(zoom + 0.25)}>+</Button>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto">
       <svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-        className="min-h-0 flex-1"
+        style={{ width: `${zoom * 100}%`, height: `${zoom * 100}%` }}
         role="group"
         aria-label={l('笔记图谱', 'Notes graph')}
       >
@@ -213,23 +227,24 @@ export function NotesGraphView({
               <circle
                 r={radius + (highlighted ? 3 : 0)}
                 fill={TYPE_COLORS[node.note.type ?? 'standalone'] ?? TYPE_COLORS.standalone}
-                stroke={highlighted ? '#f43f5e' : focused ? 'var(--pq-accent)' : 'var(--pq-bg-primary)'}
+                stroke={highlighted ? 'var(--pq-danger)' : focused ? 'var(--pq-accent)' : 'var(--pq-bg-primary)'}
                 strokeWidth={highlighted || focused ? 2.5 : 1.5}
               />
               <text
                 y={radius + 12}
                 textAnchor="middle"
-                fontSize={10}
+                fontSize={12}
                 fill="var(--pq-text-muted)"
                 style={{ userSelect: 'none', pointerEvents: 'none' }}
               >
-                {title.slice(0, 10)}
+                {title.length > 10 ? `${title.slice(0, 10)}…` : title}
               </text>
               <title>{`${title} · ${node.group}`}</title>
             </g>
           );
         })}
       </svg>
+      </div>
     </div>
   );
 }

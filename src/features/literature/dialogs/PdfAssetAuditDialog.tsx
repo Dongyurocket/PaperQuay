@@ -1,3 +1,4 @@
+import { IconButton, Button } from '../../../ui/button';
 import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
@@ -253,9 +254,9 @@ export default function PdfAssetAuditDialog({
       size="xl"
       dismissOnBackdrop={!busyNow}
       labelledBy="pdf-asset-audit-title"
-      className="max-h-[90vh]"
+      className="flex max-h-[90vh] flex-col !overflow-hidden"
     >
-      <div className="flex items-start justify-between gap-3 border-b border-[var(--pq-border)] px-5 py-4">
+      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--pq-border)] px-5 py-4">
         <div className="min-w-0">
           <h2 id="pdf-asset-audit-title" className="text-base font-semibold">
             {l('PDF 存储体检', 'PDF storage audit')}
@@ -267,32 +268,30 @@ export default function PdfAssetAuditDialog({
             )}
           </p>
         </div>
-        <button
-          type="button"
+        <IconButton size="sm" variant="ghost"
           onClick={() => {
             if (!busyNow) onClose();
           }}
-          disabled={busyNow}
-          className="pq-icon-button h-8 w-8 shrink-0 disabled:opacity-50"
+          disabled={busyNow} className="shrink-0"
           aria-label={l('关闭', 'Close')}
         >
           <X className="h-4 w-4" strokeWidth={1.9} />
-        </button>
+        </IconButton>
       </div>
-      <div className="max-h-[calc(90vh-160px)] overflow-auto px-5 py-4">
+      <div className="min-h-0 min-w-0 flex-auto overflow-auto px-5 py-4">
         {loading ? (
           <div className="py-10 text-center text-sm text-[var(--pq-text-muted)]">
             {l('正在核验已登记的 PDF…', 'Verifying registered PDFs…')}
           </div>
         ) : error ? (
-          <div role="alert" className="rounded border border-[var(--pq-danger)]/30 bg-[var(--pq-error-bg)] p-3 text-sm text-[var(--pq-danger)]">{error}</div>
+          <div role="alert" className="rounded border border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] p-3 text-sm text-[var(--pq-danger)]">{error}</div>
         ) : inventory && namePlan ? (
           <>
             <dl className="grid grid-cols-2 gap-x-5 gap-y-3 border-b border-[var(--pq-border)] pb-4 text-sm sm:grid-cols-4">
               <div><dt className="text-xs text-[var(--pq-text-muted)]">{l('附件', 'Attachments')}</dt><dd className="mt-1 font-medium">{inventory.attachmentCount}</dd></div>
               <div><dt className="text-xs text-[var(--pq-text-muted)]">{l('已核验 / 唯一内容', 'Verified / unique')}</dt><dd className="mt-1 font-medium">{inventory.verifiedCount} / {inventory.uniqueVerifiedAssetCount}</dd></div>
               <div><dt className="text-xs text-[var(--pq-text-muted)]">{l('准确重复组', 'Exact duplicate groups')}</dt><dd className="mt-1 font-medium">{inventory.duplicateGroups.length}</dd></div>
-              <div><dt className="text-xs text-[var(--pq-text-muted)]">{l('缺失 / 不可读 / hash 不符', 'Missing / unreadable / hash mismatch')}</dt><dd className="mt-1 font-medium">{inventory.missingCount} / {inventory.unreadableCount} / {inventory.hashMismatchCount}</dd></div>
+              <div><dt className="text-xs text-[var(--pq-text-muted)]">{l('缺失 / 不可读 / 内容与登记记录不符', 'Missing / unreadable / content differs from record')}</dt><dd className="mt-1 font-medium">{inventory.missingCount} / {inventory.unreadableCount} / {inventory.hashMismatchCount}</dd></div>
             </dl>
 
             {interruptedOperation ? (
@@ -302,20 +301,19 @@ export default function PdfAssetAuditDialog({
               >
                 <span className="min-w-0 flex-1 leading-5">
                   {l(
-                    `检测到上次中断的改名批次（${interruptedOperation.operationId}，计划 ${interruptedOperation.plannedCount} 项，已改名 ${interruptedOperation.renamedCount} 项${interruptedOperation.hasPendingTempFiles ? '，存在残留临时文件' : ''}）。`,
-                    `An interrupted rename batch was detected (${interruptedOperation.operationId}, ${interruptedOperation.plannedCount} planned, ${interruptedOperation.renamedCount} renamed${interruptedOperation.hasPendingTempFiles ? ', temporary files remain' : ''}).`,
+                    `检测到上次中断的改名批次（计划 ${interruptedOperation.plannedCount} 项，已改名 ${interruptedOperation.renamedCount} 项${interruptedOperation.hasPendingTempFiles ? '，存在残留临时文件' : ''}）。`,
+                    `An interrupted rename batch was detected (${interruptedOperation.plannedCount} planned, ${interruptedOperation.renamedCount} renamed${interruptedOperation.hasPendingTempFiles ? ', temporary files remain' : ''}).`,
                   )}
                 </span>
-                <button
+                <Button size="sm"
                   type="button"
                   disabled={busyNow}
-                  onClick={() => void handleRollback(interruptedOperation.operationId, 'recovery')}
-                  className="pq-button px-2.5 py-1 text-xs disabled:opacity-50"
+                  onClick={() => void handleRollback(interruptedOperation.operationId, 'recovery')} className="text-xs"
                 >
                   {busy === 'recovery'
                     ? l('正在恢复…', 'Recovering…')
                     : l('恢复/撤销中断批次', 'Recover / Undo Interrupted Batch')}
-                </button>
+                </Button>
               </div>
             ) : null}
 
@@ -331,11 +329,10 @@ export default function PdfAssetAuditDialog({
                 {l('仅显示可改名', 'Renameable only')}
               </label>
               {latestUndoableOperation ? (
-                <button
+                <Button size="sm"
                   type="button"
                   disabled={busyNow}
-                  onClick={() => void handleRollback(latestUndoableOperation.operationId, 'rollback')}
-                  className="pq-button px-2.5 py-1.5 text-xs disabled:opacity-50"
+                  onClick={() => void handleRollback(latestUndoableOperation.operationId, 'rollback')} className="text-xs"
                 >
                   {busy === 'rollback'
                     ? l('正在撤销…', 'Undoing…')
@@ -343,18 +340,17 @@ export default function PdfAssetAuditDialog({
                         `撤销上次整理（${new Date(latestUndoableOperation.updatedAt || latestUndoableOperation.createdAt).toLocaleString()} · ${latestUndoableOperation.renamedCount} 个文件）`,
                         `Undo last normalization (${new Date(latestUndoableOperation.updatedAt || latestUndoableOperation.createdAt).toLocaleString()} · ${latestUndoableOperation.renamedCount} file(s))`,
                       )}
-                </button>
+                </Button>
               ) : null}
-              <button
+              <Button size="sm" variant="primary"
                 type="button"
                 disabled={busyNow || !namePlan.planHash || selectedRenameableIds.length === 0}
-                onClick={() => void handleApply()}
-                className="pq-button-primary px-3 py-1.5 text-xs disabled:opacity-50"
+                onClick={() => void handleApply()} className="text-xs"
               >
                 {busy === 'apply'
                   ? l('正在规范化…', 'Normalizing…')
                   : l(`执行规范化 (${selectedRenameableIds.length} 项)`, `Normalize (${selectedRenameableIds.length})`)}
-              </button>
+              </Button>
               <span className="text-xs text-[var(--pq-text-muted)]">
                 {l(
                   `已选 ${selectedRenameableIds.length} / ${renameableOperations.length} · 可管理路径的命名预览 ${namePlan.renameCount} · 外链或未知归属 ${namePlan.externalCount}`,
@@ -364,14 +360,14 @@ export default function PdfAssetAuditDialog({
             </div>
 
             {actionError ? (
-              <div role="alert" className="mt-3 rounded-[var(--pq-radius-sm)] border border-[var(--pq-danger)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs text-[var(--pq-danger)]">
+              <div role="alert" className="mt-3 rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-danger)_32%,transparent)] bg-[var(--pq-error-bg)] px-3 py-2 text-xs text-[var(--pq-danger)]">
                 {actionError}
               </div>
             ) : null}
 
             {result ? <AuditResultSummary result={result} l={l} /> : null}
 
-            <div className="mt-3 overflow-x-auto border-y border-[var(--pq-border)]">
+            <div className="mt-3 border-y border-[var(--pq-border)]">
               <table className="w-full min-w-[820px] table-fixed text-left text-xs">
                 <colgroup>
                   <col className="w-9" />
@@ -380,7 +376,7 @@ export default function PdfAssetAuditDialog({
                   <col className="w-[28%]" />
                   <col className="w-[24%]" />
                 </colgroup>
-                <thead className="sticky top-0 bg-[var(--pq-bg-primary)] text-[var(--pq-text-muted)]">
+                <thead className="sticky top-0 z-10 bg-[var(--pq-surface-2)] text-[var(--pq-text-muted)]">
                   <tr>
                     <th className="px-2 py-2 font-medium">
                       <input
@@ -420,7 +416,7 @@ export default function PdfAssetAuditDialog({
                       : entry.status === 'missing'
                         ? l('缺失', 'Missing')
                         : entry.status === 'hash-mismatch'
-                          ? l('hash 不符', 'Hash mismatch')
+                          ? l('内容与登记记录不符', 'Content differs from record')
                           : l('不可读', 'Unreadable');
                     const operationStatus = proposed ? getOperationStatusDisplay(proposed) : null;
                     return (
@@ -475,11 +471,11 @@ export default function PdfAssetAuditDialog({
                                 <span
                                   className="mt-1 inline-block rounded-[var(--pq-radius-sm)] border border-[color-mix(in_srgb,var(--pq-warning)_32%,transparent)] bg-[var(--pq-warning-bg)] px-1.5 py-0.5 text-[11px] text-[var(--pq-warning)]"
                                   title={l(
-                                    '检测到同目录旁挂 JSON，改名后将优先使用 MinerU 缓存',
-                                    'Sibling JSON detected in the same folder; MinerU cache will be preferred after renaming',
+                                    '此 PDF 有同目录解析结果。改名后将优先使用已缓存的解析结果。',
+                                    'This PDF has parsing results in its folder. Cached results will be used first after renaming.',
                                   )}
                                 >
-                                  {l('检测到同目录旁挂 JSON', 'Sibling JSON detected')}
+                                  {l('已有本地解析结果', 'Local parsing results found')}
                                 </span>
                               ) : null}
                             </>
@@ -571,10 +567,9 @@ function AuditResultSummary({
             ) : null}
           </>
         )}
-        <span className="font-mono text-[var(--pq-text-faint)]">{result.operationId}</span>
       </div>
       {problemItems.length > 0 ? (
-        <ul className="mt-2 max-h-24 space-y-1 overflow-y-auto text-[var(--pq-text-muted)]">
+        <ul className="mt-2 space-y-1 text-[var(--pq-text-muted)]">
           {problemItems.map((item) => {
             const stateInfo = getRenameItemStateDisplay(item.state);
             return (

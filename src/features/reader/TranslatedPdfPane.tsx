@@ -1,6 +1,9 @@
+import { zoomValue } from './readerPdfViewState';
+import { Button, IconButton } from '../../ui/button';
+import { Menu } from '../../ui/menu';
 import { useAttachmentZoom } from './hooks/useAttachmentZoom';
 import { useCallback, useMemo, useState } from 'react';
-import { BookCopy, FilePlus2, Link2, Maximize2, Minus, Plus, Sparkles, Unlink2 } from 'lucide-react';
+import { BookCopy, FilePlus2, Link2, Maximize2, Minus, MoreHorizontal, Plus, Sparkles, Unlink2 } from 'lucide-react';
 import PdfViewer from '../pdf/PdfViewer';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { resolveTranslatedPanePageState } from './readerPdfPathSync.ts';
@@ -15,7 +18,7 @@ interface TranslatedPdfPaneProps {
   /** 当前论文工作区标识：同文献译版改名时保持阅读页码不复位 */
   workspaceKey?: string;
   attachmentId?: string;
-  /** 翻译版 PDF 本地路径；为空时渲染附加引导空状态 */
+  /** 译版 PDF 本地路径；为空时渲染附加引导空状态 */
   translatedPdfPath: string;
   fileName?: string;
   scrollPosition?: PdfScrollPosition;
@@ -44,7 +47,7 @@ const EMPTY_BLOCKS: PositionedMineruBlock[] = [];
 const EMPTY_ANNOTATIONS: PaperAnnotation[] = [];
 
 /**
- * 翻译版 PDF 对照栏：以精简模式复用 PdfViewer 渲染 retainpdf 翻译的 PDF，
+ * 译版 PDF 对照栏：以精简模式复用 PdfViewer 渲染 RetainPDF 翻译的 PDF，
  * 用户开启同步后，通过 pageSyncSignal / onPageChange 与左侧原版栏双向联动。
  */
 export default function TranslatedPdfPane({
@@ -76,7 +79,11 @@ export default function TranslatedPdfPane({
   );
   const [pageCountSnapshot, setPageCountSnapshot] = useState({ workspaceKey: '', path: '', count: 0 });
   const [pageSnapshot, setPageSnapshot] = useState({ workspaceKey: '', path: '', page: 1 });
-  const [zoomLabel, setZoomLabel] = useState(() => l('适合宽度', 'Fit width'));
+  const [reportedZoom, setZoomLabel] = useState('');
+  const zoom = zoomValue(reportedZoom) ?? 'page-width';
+  const zoomLabel = zoom === 'page-width' ? l('适合宽度', 'Fit width')
+    : zoom === 'page-fit' ? l('适合页面', 'Fit page') : zoom;
+  const [menu, setMenu] = useState<HTMLButtonElement | null>(null);
   const { controller: zoomControllerRef, setPane, onZoomLabelChange } = useAttachmentZoom(workspaceKey, attachmentId, setZoomLabel);
   const pageCount = resolveTranslatedPanePageState({
     workspaceKey,
@@ -117,38 +124,34 @@ export default function TranslatedPdfPane({
         <BookCopy className="h-10 w-10 text-[var(--pq-text-faint)]" strokeWidth={1.6} />
         <div className="max-w-sm">
           <div className="text-sm font-semibold text-[var(--pq-text-muted)] dark:text-[var(--pq-text)]">
-            {l('尚未附加翻译版 PDF', 'No translated PDF attached')}
+            {l('尚未附加译版 PDF', 'No translated PDF attached')}
           </div>
           <p className="mt-1.5 text-xs leading-5 text-[var(--pq-text-muted)] dark:text-[var(--pq-text-muted)]">
             {l(
-              '附加由 retainpdf 翻译的 PDF 后，可与原版 PDF 逐页对照阅读。翻译版页码需与原版一一对应。',
-              'Attach a retainpdf-translated PDF to read it side by side with the original. Page numbers must match the original.',
+              '附加译版 PDF 后即可逐页对照。两份文件页码一致时可开启滚动同步。',
+              'Attach a translated PDF to compare pages. Enable scroll sync when the page numbers match.',
             )}
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">
           {onGenerateTranslatedPdf ? (
-            <button
-              type="button"
+            <Button
               onClick={onGenerateTranslatedPdf}
-              className="pq-button h-9 px-4 text-sm"
             >
               <Sparkles className="h-4 w-4" strokeWidth={1.9} />
               {l('用 RetainPDF 生成', 'Generate with RetainPDF')}
-            </button>
+            </Button>
           ) : null}
           {onAttachTranslatedPdf ? (
-            <button
-              type="button"
+            <Button variant="primary"
               onClick={onAttachTranslatedPdf}
               disabled={attaching}
-              className="pq-button-primary h-9 px-4 text-sm"
             >
               <FilePlus2 className="h-4 w-4" strokeWidth={1.9} />
               {attaching
                 ? l('正在附加…', 'Attaching…')
-                : l('附加翻译版 PDF', 'Attach Translated PDF')}
-            </button>
+                : l('附加译版 PDF', 'Attach Translated PDF')}
+            </Button>
           ) : null}
         </div>
       </div>
@@ -162,7 +165,7 @@ export default function TranslatedPdfPane({
           <BookCopy className="h-3.5 w-3.5 shrink-0 text-[var(--pq-success)]" strokeWidth={1.9} />
           <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
             <span className="pq-translated-pane-title min-w-0 truncate text-[11px] font-semibold text-[var(--pq-text-muted)]">
-              {l('翻译版 PDF', 'Translated PDF')}
+              {l('译版 PDF', 'Translated PDF')}
             </span>
             {fileName ? (
               <span
@@ -183,64 +186,36 @@ export default function TranslatedPdfPane({
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          {translatedPdfVariants.length > 1 ? (
-            <select
-              value={translatedPdfPath}
-              onChange={(event) => onTranslatedPdfVariantChange?.(event.target.value)}
-              aria-label={l('选择翻译版 PDF', 'Select translated PDF')}
-              className="h-6 max-w-28 min-w-0 rounded-md border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-1.5 text-[11px] text-[var(--pq-text-muted)] focus-visible:border-[var(--pq-accent-border)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] focus-visible:ring-offset-1"
-            >
-              {translatedPdfVariants.map((variant) => <option key={variant.path} value={variant.path}>{variant.label}</option>)}
+          {translatedPdfVariants.length > 1 && (
+            <select value={translatedPdfPath} onChange={event => onTranslatedPdfVariantChange?.(event.target.value)}
+              aria-label={l('选择译版 PDF', 'Select translated PDF')}
+              className="pq-input h-[var(--pq-control-md)] max-w-28 px-1.5 text-[11px] [@container_translatedheader_(max-width:439px)]:hidden">
+              {translatedPdfVariants.map(variant => <option key={variant.path} value={variant.path}>{variant.label}</option>)}
             </select>
-          ) : null}
-          <div className="inline-flex h-6 items-center rounded-md border border-[var(--pq-border)] bg-[var(--pq-surface-2)] text-[11px] text-[var(--pq-text-muted)]" aria-label={l('翻译版 PDF 缩放', 'Translated PDF zoom')}>
-            <button
-              type="button"
-              onClick={handleZoomOut}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-l-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
-              aria-label={l('缩小', 'Zoom out')}
-            >
-              <Minus className="h-3 w-3" />
-            </button>
-            <span data-testid="translated-pdf-zoom-label" className="min-w-9 px-1 text-center whitespace-nowrap">{zoomLabel}</span>
-            <button
-              type="button"
-              onClick={handleZoomIn}
-              className="inline-flex h-6 w-6 items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
-              aria-label={l('放大', 'Zoom in')}
-            >
-              <Plus className="h-3 w-3" />
-            </button>
-            <button
-              type="button"
-              onClick={handleFitPage}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-r-md border-l border-[var(--pq-border)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
-              aria-label={l('适合页面', 'Fit page')}
-            >
-              <Maximize2 className="h-3 w-3" />
-            </button>
-          </div>
-          <button
-          type="button"
-          onClick={() => onSyncEnabledChange(!syncEnabled)}
-          className={
-            syncEnabled
-              ? 'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[color-mix(in_srgb,var(--pq-success)_40%,transparent)] bg-[var(--pq-success-bg)] px-2 text-[11px] font-medium text-[var(--pq-success)] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] focus-visible:ring-offset-1'
-              : 'inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2 text-[11px] font-medium text-[var(--pq-text-muted)] transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pq-accent)] focus-visible:ring-offset-1'
-          }
-          title={
-            syncEnabled
-              ? l('滚动同步已开启，点击关闭', 'Scroll sync on. Click to turn off')
-              : l('滚动同步已关闭，点击开启', 'Scroll sync off. Click to turn on')
-          }
-        >
-          {syncEnabled ? (
-            <Link2 className="h-3 w-3" strokeWidth={2} />
-          ) : (
-            <Unlink2 className="h-3 w-3" strokeWidth={2} />
           )}
-          {l('滚动同步', 'Sync scroll')}
-          </button>
+          <IconButton onClick={handleZoomOut} aria-label={l('缩小', 'Zoom out')}><Minus className="h-4 w-4" /></IconButton>
+          <span data-testid="translated-pdf-zoom-label" className="text-xs">{zoomLabel}</span>
+          <IconButton onClick={handleZoomIn} aria-label={l('放大', 'Zoom in')}><Plus className="h-4 w-4" /></IconButton>
+          <IconButton onClick={handleFitPage} aria-label={l('适合页面', 'Fit page')}
+            className="[@container_translatedheader_(max-width:439px)]:hidden"><Maximize2 className="h-4 w-4" /></IconButton>
+          <Button aria-pressed={syncEnabled} onClick={() => onSyncEnabledChange(!syncEnabled)}
+            className="aria-pressed:text-[var(--pq-accent)] [@container_translatedheader_(max-width:439px)]:hidden">
+            {syncEnabled ? <Link2 className="h-4 w-4" /> : <Unlink2 className="h-4 w-4" />}
+            {l('滚动同步', 'Sync scroll')}
+          </Button>
+          <IconButton aria-label={l('更多译版工具', 'More translated PDF tools')} aria-haspopup="menu" aria-expanded={!!menu}
+            className="[@container_translatedheader_(min-width:440px)]:hidden" onClick={event => setMenu(event.currentTarget)}>
+            <MoreHorizontal className="h-4 w-4" />
+          </IconButton>
+          {menu && <Menu x={menu.getBoundingClientRect().right - 224} y={menu.getBoundingClientRect().bottom}
+            keyboardAnchor={menu} onClose={() => setMenu(null)} entries={[
+              { id: 'sync', label: l('滚动同步', 'Sync scroll'), checked: syncEnabled, onSelect: () => onSyncEnabledChange(!syncEnabled) },
+              { id: 'fit', label: l('适合页面', 'Fit page'), onSelect: handleFitPage },
+              ...(translatedPdfVariants.length > 1 ? translatedPdfVariants.map(variant => ({
+                id: variant.path, label: variant.label, checked: translatedPdfPath === variant.path,
+                onSelect: () => onTranslatedPdfVariantChange?.(variant.path),
+              })) : []),
+            ]} />}
         </div>
       </div> : null}
 

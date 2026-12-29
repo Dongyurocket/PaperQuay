@@ -1,10 +1,11 @@
-import { useId, useState, type ReactNode } from 'react';
-import { GripVertical, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { ChevronDown, GripVertical, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { LibraryTagCount, LiteratureCategory, LiteraturePaper, UpdatePaperRequest } from '../../../types/library';
 import { buildCitationKey } from '../../../utils/bibtex';
-import { buildPaperDraftUpdateRequest, splitAuthorString, validatePaperDraft, type PaperDetailsDraft, type PaperDraftErrors } from './paperDetailsDraft';
+import { translatedError, buildPaperDraftUpdateRequest, splitAuthorString, validatePaperDraft, type PaperDetailsDraft, type PaperDraftErrors } from './paperDetailsDraft';
 import { isValidOrcid } from '../metadataValidation';
+import { Button, IconButton } from '../../../ui/button';
 import MetadataChipInput from './MetadataChipInput';
 
 interface PaperEditFormProps {
@@ -73,23 +74,10 @@ function TextBlock({ label, value, rows = 4, onChange }: {
 function EditGroup({ title, children, open = false }: { title: string; children: ReactNode; open?: boolean }) {
   return (
     <details open={open} className="border-b border-[var(--pq-border-subtle)] py-2 last:border-b-0">
-      <summary className="cursor-pointer list-none py-1 text-sm font-semibold text-[var(--pq-text)] marker:hidden">{title}</summary>
+      <summary className="flex cursor-pointer list-none items-center gap-2 py-1 text-sm font-semibold text-[var(--pq-text)] marker:hidden"><ChevronDown aria-hidden="true" className="h-4 w-4 [[open]>summary>&]:rotate-180" />{title}</summary>
       <div className="grid gap-3 py-3">{children}</div>
     </details>
   );
-}
-
-function translatedError(error: string, l: (zh: string, en: string) => string): string {
-  switch (error) {
-    case 'invalid-year': return l('年份须为 1000 至明年之间的四位数。', 'Enter a four-digit year between 1000 and next year.');
-    case 'invalid-doi': return l('DOI 格式无效。', 'The DOI format is invalid.');
-    case 'invalid-issn': return l('ISSN 格式或校验位无效。', 'The ISSN format or checksum is invalid.');
-    case 'invalid-url': return l('请输入有效的 HTTP 或 HTTPS URL。', 'Enter a valid HTTP or HTTPS URL.');
-    case 'invalid-language': return l('请输入有效的 BCP 47 论文语言标签。', 'Enter a valid BCP 47 paper-language tag.');
-    case 'invalid-citation-key': return l('引用键只能包含字母、数字、下划线、冒号、连字符和句点。', 'Citation keys may contain letters, numbers, underscore, colon, hyphen, and period.');
-    case 'invalid-orcid': return l('ORCID 格式或校验位无效。', 'The ORCID format or checksum is invalid.');
-    default: return error;
-  }
 }
 
 export default function PaperEditForm({
@@ -107,9 +95,33 @@ export default function PaperEditForm({
   onTranslateTitle,
 }: PaperEditFormProps) {
   const l = useLocaleText();
+  const titleZhId = useId();
   const [savingError, setSavingError] = useState('');
   const [draggedAuthorIndex, setDraggedAuthorIndex] = useState<number | null>(null);
+  const latest = useRef({ draft, saving });
+  latest.current = { draft, saving };
+  const translation = useRef(0);
+  useLayoutEffect(() => () => { translation.current++; }, [paper.id, saving]);
+
+  const translateTitle = async () => {
+    setSavingError('');
+    const token = ++translation.current;
+    let title: string | null | undefined;
+    try {
+      title = await onTranslateTitle?.({ ...paper, title: draft.title });
+    } catch {
+      if (token === translation.current) setSavingError(l('标题翻译失败，请重试。', 'Could not translate the title. Try again.'));
+      return;
+    }
+    const current = latest.current;
+    if (!title || token !== translation.current || current.saving ||
+        current.draft.title !== draft.title || current.draft.titleZh !== draft.titleZh) return;
+    onDraftChange({ ...current.draft, titleZh: title });
+  };
+
   const patch = (value: Partial<PaperDetailsDraft>) => {
+    if (saving) return;
+    if ('title' in value || 'titleZh' in value) translation.current++;
     const nextDraft = { ...draft, ...value };
     onDraftChange(nextDraft);
     onValidationErrors(validatePaperDraft(nextDraft));
@@ -123,11 +135,12 @@ export default function PaperEditForm({
     const nextErrors = validatePaperDraft(draft);
     onValidationErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
+    translation.current++;
     setSavingError('');
     try {
       await onSave(buildPaperDraftUpdateRequest(paper, draft), draft.categories);
     } catch (error) {
-      setSavingError(error instanceof Error ? error.message : l('保存文献失败。', 'Failed to save the paper.'));
+      setSavingError(error instanceof Error && !error.message.includes('PAPER_CONFLICT') ? error.message : l('保存文献失败。', 'Failed to save the paper.'));
     }
   };
 
@@ -165,7 +178,7 @@ export default function PaperEditForm({
   const automaticCitationKey = paper.citationKey || buildCitationKey(paper);
 
   return (
-    <div className="pq-card p-3">
+    <fieldset disabled={saving} className="pq-card min-w-0 p-3">
       <div className="mb-2 flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold text-[var(--pq-text)]">{l('编辑元数据', 'Edit Metadata')}</h3>
         <span className="text-xs text-[var(--pq-text-faint)]">{l('字段分组可折叠', 'Groups can be collapsed')}</span>
@@ -173,22 +186,22 @@ export default function PaperEditForm({
 
       <EditGroup title={l('基本信息', 'Basic')} open>
         <TextField label={l('标题', 'Title')} value={draft.title} onChange={(title) => patch({ title })} />
-        <label className="block">
-          <span className="mb-1 flex items-center justify-between text-xs font-medium text-[var(--pq-text-muted)]">
-            {l('中文标题', 'Chinese Title')}
+        <div>
+          <div className="mb-1 flex items-center justify-between text-xs font-medium text-[var(--pq-text-muted)]">
+            <label htmlFor={titleZhId}>{l('中文标题', 'Chinese Title')}</label>
             {onTranslateTitle ? (
-              <button type="button" className="pq-button px-2 py-1 text-[11px]" disabled={saving} onClick={() => void onTranslateTitle(paper).then((title) => { if (title) patch({ titleZh: title }); })}>
+              <Button size="sm" disabled={saving} onClick={() => void translateTitle()}>
                 <Sparkles className="h-3 w-3" />{l('AI 翻译', 'Translate')}
-              </button>
+              </Button>
             ) : null}
-          </span>
-          <input value={draft.titleZh} onChange={(event) => patch({ titleZh: event.target.value })} className="pq-input h-9 w-full px-2.5 text-sm" />
-        </label>
-        <div className="grid gap-3 sm:grid-cols-2">
+          </div>
+          <input id={titleZhId} value={draft.titleZh} onChange={(event) => patch({ titleZh: event.target.value })} className="pq-input h-9 w-full px-2.5 text-sm" />
+        </div>
+        <div className="grid gap-3 [@container(min-width:400px)]:grid-cols-2">
           <TextField label={l('论文语言', 'Paper Language')} value={draft.language} placeholder="en, zh-CN" error={errors.language ? translatedError(errors.language, l) : undefined} onChange={(language) => patch({ language })} />
           <TextField label={l('年份', 'Year')} value={draft.year} error={errors.year ? translatedError(errors.year, l) : undefined} onChange={(year) => patch({ year })} />
         </div>
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3 [@container(min-width:400px)]:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-[var(--pq-text-muted)]">{l('文献类型', 'Item Type')}</span>
             <select value={draft.itemType} onChange={(event) => patch({ itemType: event.target.value })} className="pq-input h-9 w-full px-2.5 text-sm">
@@ -217,22 +230,23 @@ export default function PaperEditForm({
         <div>
           <div className="mb-1 flex items-center justify-between text-xs font-medium text-[var(--pq-text-muted)]">
             {l('作者', 'Authors')}
-            <button type="button" className="pq-button px-2 py-1 text-xs" onClick={() => patch({ authors: [...draft.authors, { name: '' }] })}>
+            <Button size="sm" onClick={() => patch({ authors: [...draft.authors, { name: '' }] })}>
               <Plus className="h-3 w-3" />{l('添加作者', 'Add Author')}
-            </button>
+            </Button>
           </div>
           {draft.authors.length === 0 ? <div className="py-2 text-xs text-[var(--pq-text-faint)]">{l('尚无作者', 'No authors')}</div> : null}
           <div className="space-y-2">
-        {draft.authors.map((author, index) => (
+            {draft.authors.map((author, index) => (
               <details
                 key={author.id ?? `new-author-${index}`}
-                draggable
+                draggable={!saving}
                 onDragStart={() => setDraggedAuthorIndex(index)}
                 onDragOver={(event) => event.preventDefault()}
                 onDrop={() => { if (draggedAuthorIndex !== null) moveAuthor(draggedAuthorIndex, index); setDraggedAuthorIndex(null); }}
                 className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] p-2"
               >
                 <summary className="flex cursor-pointer list-none items-center gap-2 marker:hidden">
+                  <ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 [[open]>summary>&]:rotate-180" />
                   <GripVertical className="h-4 w-4 shrink-0 cursor-grab text-[var(--pq-text-faint)]" aria-label={l('拖动以调整作者顺序', 'Drag to reorder authors')} />
                   <input
                     value={author.name}
@@ -242,11 +256,11 @@ export default function PaperEditForm({
                     onPaste={(event) => onAuthorPaste(index, event)}
                     className="pq-input h-8 min-w-0 flex-1 px-2 text-sm"
                   />
-                  <button type="button" className="pq-icon-button h-7 w-7 shrink-0" aria-label={l('删除作者', 'Remove author')} onClick={(event) => { event.preventDefault(); patch({ authors: draft.authors.filter((_, itemIndex) => itemIndex !== index) }); }}>
+                  <IconButton size="sm" aria-label={l('删除作者', 'Remove author')} onClick={(event) => { event.preventDefault(); patch({ authors: draft.authors.filter((_, itemIndex) => itemIndex !== index) }); }}>
                     <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  </IconButton>
                 </summary>
-                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                <div className="mt-2 grid gap-2 [@container(min-width:400px)]:grid-cols-2">
                   <TextField label={l('作者单位', 'Affiliation')} value={author.affiliation ?? ''} onChange={(affiliation) => setAuthor(index, { affiliation })} />
                   <TextField label="ORCID" value={author.orcid ?? ''} placeholder="0000-0002-1825-0097" error={author.orcid && !isValidOrcid(author.orcid) && errors.orcid ? translatedError(errors.orcid, l) : undefined} onChange={(orcid) => setAuthor(index, { orcid })} />
                 </div>
@@ -258,12 +272,12 @@ export default function PaperEditForm({
 
       <EditGroup title={l('出版信息', 'Publication')}>
         {showsPublication ? <TextField label={journalLabel} value={draft.publication} onChange={(publication) => patch({ publication })} /> : null}
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="grid gap-3 [@container(min-width:400px)]:grid-cols-2">
           <TextField label={draft.itemType === 'thesis' ? l('授予单位', 'University / School') : l('出版社', 'Publisher')} value={draft.publisher} onChange={(publisher) => patch({ publisher })} />
           <TextField label={l('机构', 'Institution')} value={draft.institution} onChange={(institution) => patch({ institution })} />
         </div>
         {showsReportNumber ? <TextField label={l('报告编号', 'Report Number')} value={draft.reportNumber} onChange={(reportNumber) => patch({ reportNumber })} /> : null}
-        {showsVolume || showsIssue || showsPages ? <div className="grid gap-3 sm:grid-cols-3">
+        {showsVolume || showsIssue || showsPages ? <div className="grid gap-3 [@container(min-width:400px)]:grid-cols-3">
           {showsVolume ? <TextField label={l('卷', 'Volume')} value={draft.volume} onChange={(volume) => patch({ volume })} /> : null}
           {showsIssue ? <TextField label={l('期', 'Issue')} value={draft.issue} onChange={(issue) => patch({ issue })} /> : null}
           {showsPages ? <TextField label={l('页码', 'Pages')} value={draft.pages} onChange={(pages) => patch({ pages })} /> : null}
@@ -272,7 +286,7 @@ export default function PaperEditForm({
 
       <EditGroup title={l('标识', 'Identifiers')}>
         <TextField label="DOI" value={draft.doi} error={errors.doi ? translatedError(errors.doi, l) : undefined} onChange={(doi) => patch({ doi })} />
-        {showsIsbn || showsIssn ? <div className="grid gap-3 sm:grid-cols-2">
+        {showsIsbn || showsIssn ? <div className="grid gap-3 [@container(min-width:400px)]:grid-cols-2">
           {showsIsbn ? <TextField label="ISBN" value={draft.isbn} onChange={(isbn) => patch({ isbn })} /> : null}
           {showsIssn ? <TextField label="ISSN" value={draft.issn} error={errors.issn ? translatedError(errors.issn, l) : undefined} onChange={(issn) => patch({ issn })} /> : null}
         </div> : null}
@@ -308,9 +322,9 @@ export default function PaperEditForm({
 
       {savingError ? <div role="alert" className="mt-3 rounded-[var(--pq-radius-sm)] bg-[var(--pq-error-bg)] p-2 text-sm text-[var(--pq-danger)]">{savingError}</div> : null}
       <div className="mt-3 flex justify-end gap-2">
-        <button type="button" disabled={saving} onClick={onCancel} className="pq-button px-3 py-2 text-sm disabled:opacity-50">{l('放弃', 'Discard')}</button>
-        <button type="button" disabled={saving} onClick={() => void submit()} className="pq-button-primary px-3 py-2 text-sm disabled:opacity-50">{saving ? l('正在保存…', 'Saving…') : l('保存修改', 'Save Changes')}</button>
+        <Button size="sm" disabled={saving} onClick={onCancel}>{l('放弃', 'Discard')}</Button>
+        <Button size="sm" variant="primary" disabled={saving} onClick={() => void submit()}>{saving ? l('正在保存…', 'Saving…') : l('保存修改', 'Save Changes')}</Button>
       </div>
-    </div>
+    </fieldset>
   );
 }

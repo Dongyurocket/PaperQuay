@@ -283,8 +283,13 @@ test('LIB-06/4: LiteratureCategorySidebar has 0 axe-core violations/incomplete (
   const nestedButtons = view.container.querySelectorAll('button button, button [role="button"], [role="button"] button');
   assert.equal(nestedButtons.length, 0, 'category rows must not nest interactive elements inside buttons');
 
-  const treeitems = view.container.querySelectorAll('[role="treeitem"]');
-  assert.equal(treeitems.length, 5);
+  const categoryButtons = view.container.querySelectorAll('li > div > button[data-category-select-button]');
+  assert.equal(categoryButtons.length, 5);
+  const selectedCategory = view.container.querySelector('[data-category-select-button="c1"]')!;
+  assert.equal(selectedCategory.getAttribute('aria-current'), 'page');
+  const categoryBranch = selectedCategory.closest('li')!;
+  assert.ok(categoryBranch.querySelector('ul > li [data-category-select-button="c1-1"]'));
+  assert.ok(selectedCategory.parentElement!.querySelector('button[aria-haspopup="menu"]'));
 
   // Run real axe-core over the rendered category sidebar.
   const axeResult = await (dom.window as any).axe.run(view.container, {
@@ -714,6 +719,12 @@ test('LIB-06/2a,2b,2c: LiteratureLibraryView uses Include/Exclude KB, single-row
       `,
       ImportConfirmationDialog: 'export default function ImportConfirmationDialog() { return null; }',
       LibraryConfirmDialog: 'export default function LibraryConfirmDialog() { return null; }',
+      PdfQualityPanel: `
+        import React from 'react';
+        export function PdfBatchQualityDialog({ selectedPaperIds, onClose }) {
+          return React.createElement('button', { 'data-quality-ids': selectedPaperIds.join(','), onClick: onClose }, 'Close quality');
+        }
+      `,
       LibraryTextInputDialog: 'export default function LibraryTextInputDialog() { return null; }',
       LiteratureCategorySidebar: 'export default function LiteratureCategorySidebar() { return null; }',
       useAttachmentRebuild: 'export const useAttachmentRebuild = () => ({ states: {} });',
@@ -854,6 +865,15 @@ test('LIB-06/2a,2b,2c: LiteratureLibraryView uses Include/Exclude KB, single-row
     dom.window.document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   });
 
+  await act(async () => { moreBtn.click(); });
+  const checkPdfs = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find(item => item.textContent?.includes('Batch PDF check'));
+  assert.ok(checkPdfs);
+  await act(async () => { checkPdfs.click(); });
+  const qualityDialog = view.container.querySelector<HTMLButtonElement>('[data-quality-ids]');
+  assert.equal(qualityDialog?.dataset.qualityIds, 'p1,p2');
+  await act(async () => { qualityDialog!.click(); });
+
   // 2) Drive ResizeObserver to 920px (narrow 980x720 window) -> switches to drawer mode.
   assert.ok(roCallback, 'ResizeObserver should be attached to library workspace root');
   await act(async () => {
@@ -872,12 +892,15 @@ test('LIB-06/2a,2b,2c: LiteratureLibraryView uses Include/Exclude KB, single-row
   const drawer = view.container.querySelector('[data-library-details-drawer]') as HTMLElement | null;
   assert.ok(drawer, 'clicking Details toggle opens slide-over drawer');
   assert.equal(drawer.style.width, '420px');
+  assert.equal(document.activeElement, drawer.querySelector('[data-library-close-details-drawer]'));
 
   // Escape dismisses drawer.
   await act(async () => {
     dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
   });
   assert.equal(view.container.querySelector('[data-library-details-drawer]'), null, 'Escape must dismiss details drawer');
+
+  assert.equal(document.activeElement, openDrawerBtn, 'closing restores focus to Details');
 
   // Close button dismisses drawer.
   await act(async () => { openDrawerBtn.click(); });
@@ -893,4 +916,121 @@ test('LIB-06/2a,2b,2c: LiteratureLibraryView uses Include/Exclude KB, single-row
   });
   assert.equal(rootEl.getAttribute('data-library-details-mode'), 'split');
   assert.ok(view.container.querySelector('[data-library-resize-handle="details"]'));
+});
+
+
+test('record deletion requires a fresh file opt-in for single and batch operations', async (t) => {
+  const { useBatchOperations } = await loadBundledModule('src/features/literature/hooks/useBatchOperations.ts', {});
+  const paper = makePaper('chosen');
+  const requests: Array<{ kind: string; deleteFiles: boolean }> = [];
+  function TestActions() {
+    const actions = useBatchOperations({
+      catalog: { selectedCategory: { systemKey: 'all' } },
+      demoMode: false,
+      paperSelectionRef: { current: { ids: ['chosen', 'second'] } },
+      setConfirmDialog: (request: typeof requests[number]) => requests.push(request),
+    });
+    return React.createElement('div', null,
+      React.createElement('button', { onClick: () => actions.handleDeletePaper(paper) }, 'Single'),
+      React.createElement('button', { onClick: actions.handleBatchDeletePapers }, 'Batch'),
+    );
+  }
+  const view = await mountComponent(TestActions, {});
+  t.after(() => view.unmount());
+  const [single, batch] = view.container.querySelectorAll('button');
+  await act(async () => { single.click(); batch.click(); });
+  assert.deepEqual(requests, [
+    { kind: 'delete-paper', paper, deleteFiles: false },
+    { kind: 'delete-papers', paperIds: ['chosen', 'second'], deleteFiles: false },
+  ]);
+});
+
+test('delete confirmation focuses Cancel and submits the explicit file choice', async (t) => {
+  const { default: LibraryConfirmDialog } = await loadBundledModule(
+    'src/features/literature/components/LibraryConfirmDialog.tsx', {},
+  );
+  const decisions: boolean[] = [];
+  function TestDialog() {
+    const [checked, setChecked] = React.useState(false);
+    return React.createElement(LibraryConfirmDialog, {
+      open: true, danger: true, title: 'Delete record', description: 'Paper A',
+      confirmLabel: 'Delete', cancelLabel: 'Cancel', deleteFiles: checked,
+      onDeleteFilesChange: setChecked, onClose() {}, onConfirm: () => decisions.push(checked),
+    });
+  }
+  const view = await mountComponent(TestDialog, {});
+  t.after(() => view.unmount());
+  await new Promise<void>(resolve => dom.window.requestAnimationFrame(() => resolve()));
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const choice = dialog.querySelector('input')!;
+  const [cancel, confirm] = dialog.querySelectorAll('button');
+  assert.equal(document.activeElement, cancel);
+  assert.equal(choice.checked, false);
+  await act(async () => { confirm.click(); choice.click(); });
+  await act(async () => { confirm.click(); });
+  assert.deepEqual(decisions, [false, true]);
+});
+
+test('translation replacement names the action and only submits a valid or unset language', async (t) => {
+  currentLocale = 'en-US';
+  const { default: ConfirmLanguage } = await loadBundledModule(
+    'src/features/literature/components/TranslatedPdfLanguageConfirmDialog.tsx', {},
+  );
+  const values: Array<string | null> = [];
+  const view = await mountComponent(ConfirmLanguage, {
+    paperTitle: 'Paper', fileName: 'translation.pdf', replacing: true, defaultLanguage: 'English',
+    onClose() {}, onConfirm: (language: string | null) => values.push(language),
+  });
+  t.after(() => view.unmount());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const submit = dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  const input = dialog.querySelector('input')!;
+  assert.equal(submit.textContent, 'Replace translated PDF');
+  assert.equal(input.value, 'en');
+  async function enter(value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    });
+  }
+  await enter('not a language!');
+  assert.equal(submit.disabled, true);
+  assert.ok(dialog.querySelector('[role="alert"]'));
+  await enter('pt-br');
+  await act(async () => submit.click());
+  await enter('');
+  await act(async () => submit.click());
+  assert.deepEqual(values, ['pt-BR', null]);
+});
+
+test('single-paper rename limits select-all to the visible tab and omits library rollback history', async (t) => {
+  currentLocale = 'en-US';
+  const { default: Normalize } = await loadBundledModule(
+    'src/features/literature/dialogs/PdfFilenameNormalizeDialog.tsx', {
+      library: `
+        export const previewLibraryPdfAssetNames = async () => ({
+          planHash: 'test', operations: ['original', 'translated'].map(role => ({
+            role, paperId: 'paper', paperTitle: 'Study', attachmentId: role, executionStatus: 'rename',
+            action: 'rename-preview', currentFileName: role + '.pdf', proposedFileName: 'new-' + role + '.pdf',
+          })),
+        });
+        export const listLibraryPdfAssetOperations = async () => { throw new Error('Unexpected library-wide history'); };
+        export const applyLibraryPdfAssetNames = async () => {};
+        export const rollbackLibraryPdfAssetOperation = async () => {};
+      `,
+    },
+  );
+  const view = await mountComponent(Normalize, { open: true, scope: { paperIds: ['paper'] }, onClose() {} });
+  t.after(() => view.unmount());
+  const dialog = document.querySelector('[role="dialog"]')!;
+  const header = () => dialog.querySelector<HTMLInputElement>('thead input')!;
+  const tab = (label: string) => [...dialog.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+    .find(button => button.textContent?.includes(label))!;
+  assert.equal(header().checked, true);
+  await act(async () => header().click());
+  await act(async () => tab('Translated only').click());
+  await act(async () => header().click());
+  await act(async () => tab('All').click());
+  assert.deepEqual([...dialog.querySelectorAll<HTMLInputElement>('tbody input')].map(input => input.checked), [false, true]);
+  assert.equal(dialog.querySelector('[role="alert"]'), null);
 });

@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { AttachmentChangePreview, AttachmentPreviewFile, LiteratureAttachment } from '../../../types/library';
@@ -9,7 +10,7 @@ type Localize = ReturnType<typeof useLocaleText>;
 export function ownershipLabel(value: LiteratureAttachment['ownership'], l: Localize) {
   if (value === true || value === 'managed') return l('受管', 'Managed');
   if (value === false || value === 'external' || value === 'linked' || value === 'keep') return l('外链', 'Linked');
-  return l('归属未知', 'Ownership unknown');
+  return l('管理方式待核实', 'File ownership unverified');
 }
 
 function impactText(value: unknown, l: Localize): string {
@@ -73,7 +74,7 @@ export default function AttachmentImpact({ preview, current, candidate }: {
           <p className="break-all">{file.storedPath || unknown}</p>
           <p>{file.pageCount ?? unknown} {l('页', 'pages')} · {file.fileSize == null ? unknown : formatFileSize(file.fileSize)} · {file.language || unknown} · {ownershipLabel(file.ownership, l)}</p>
           <p>{l('题名', 'Title')} · {file.title || unknown} · DOI · {file.doi || unknown}</p>
-          {file.storedPath && <button className="pq-button" onClick={() => setPath(file.storedPath)}>{l('预览首页与末页', 'Preview first and last pages')}</button>}
+          {file.storedPath && <Button size="sm" onClick={() => setPath(file.storedPath)}>{l('预览首页与末页', 'Preview first and last pages')}</Button>}
         </div>
       ))}
       {current && candidate && <p>{l('内容比对', 'Content comparison')} · {

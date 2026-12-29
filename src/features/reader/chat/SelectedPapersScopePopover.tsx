@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChatAnchoredPopover } from './ChatAnchoredPopover';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Bookmark, ChevronDown, Search, X } from 'lucide-react';
 import type { LiteratureCategory, SavedLibraryView } from '../../../types/library';
 import type { ReaderQaScopeMode } from '../../../types/reader';
@@ -23,19 +24,22 @@ interface ResolvedSmartViewSummary {
 }
 
 export function SelectedPapersScopePopover({
-  qaScopePaperIds,
+  open, onOpenChange, qaScopePaperIds,
   qaScopePaperOptions,
   qaScopeCategories = [],
   onQaScopeChange,
   l,
 }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   qaScopePaperIds: string[];
   qaScopePaperOptions: QaScopePaperOption[];
   qaScopeCategories?: LiteratureCategory[];
   onQaScopeChange: (mode: ReaderQaScopeMode, paperIds: string[]) => void;
   l: ReaderChatLocaleText;
 }) {
-  const [open, setOpen] = useState(false);
+  const id = useId();
+  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
   const [query, setQuery] = useState('');
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [savedViews, setSavedViews] = useState<SavedLibraryView[]>([]);
@@ -43,15 +47,17 @@ export function SelectedPapersScopePopover({
   const [viewResolving, setViewResolving] = useState(false);
   const [viewSummary, setViewSummary] = useState<ResolvedSmartViewSummary | null>(null);
   const [viewError, setViewError] = useState('');
-  const rootRef = useRef<HTMLDivElement | null>(null);
+  const viewRequest = useRef<object | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return undefined;
+    setViewResolving(false);
     let cancelled = false;
     void listSavedLibraryViews()
       .then((views) => { if (!cancelled) setSavedViews(views); })
       .catch(() => { if (!cancelled) setSavedViews([]); });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; viewRequest.current = null; };
   }, [open]);
 
   const handleApplySavedView = async (viewId: string) => {
@@ -64,6 +70,8 @@ export function SelectedPapersScopePopover({
     const view = savedViews.find((item) => item.id === viewId);
     if (!view) return;
 
+    const request = {};
+    viewRequest.current = request;
     setViewResolving(true);
     try {
       const parsedFilters = parseLibraryFilters(view.filterJson);
@@ -76,6 +84,7 @@ export function SelectedPapersScopePopover({
         listAllLibraryPaperIds({ ...baseQuery, ragEnabled: null }),
         listAllLibraryPaperIds({ ...baseQuery, ragEnabled: true }),
       ]);
+      if (request !== viewRequest.current) return;
       const availableSet = new Set(qaScopePaperOptions.map((item) => item.id));
       const validRagIds = availableSet.size > 0
         ? ragMatchedIds.filter((id) => availableSet.has(id))
@@ -92,28 +101,12 @@ export function SelectedPapersScopePopover({
       });
       onQaScopeChange('selected', validRagIds.slice(0, SMART_VIEW_QA_RECOMMENDED_LIMIT));
     } catch (error) {
+      if (request !== viewRequest.current) return;
       setViewError(error instanceof Error ? error.message : l('解析智能视图失败', 'Failed to evaluate Smart View'));
     } finally {
-      setViewResolving(false);
+      if (request === viewRequest.current) setViewResolving(false);
     }
   };
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const handlePointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && rootRef.current?.contains(event.target)) return;
-      setOpen(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
-    };
-    window.addEventListener('pointerdown', handlePointerDown);
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
 
   const filteredOptions = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -145,10 +138,13 @@ export function SelectedPapersScopePopover({
   };
 
   return (
-    <div ref={rootRef} className="relative">
+    <div className="relative">
       <button
         type="button"
-        onClick={() => setOpen((current) => !current)}
+        ref={trigger}
+        aria-haspopup="dialog"
+        aria-controls={open ? id : undefined}
+        onClick={() => onOpenChange(!open)}
         aria-expanded={open}
         className={cn(
           'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 transition',
@@ -166,7 +162,8 @@ export function SelectedPapersScopePopover({
       </button>
 
       {open ? (
-        <div className="absolute bottom-7 left-0 z-40 flex max-h-96 w-[340px] max-w-[min(340px,calc(100vw-32px))] flex-col overflow-hidden rounded-xl border border-[var(--pq-border)] bg-[var(--pq-bg-elevated)] shadow-[var(--pq-shadow-float)]">
+        <ChatAnchoredPopover anchor={trigger} id={id} width={340} label={l('选择文献', 'Choose papers')}
+          onClose={close} className="flex flex-col text-[var(--pq-text)]">
           <div className="space-y-2 border-b border-[var(--pq-border-soft)] p-2.5">
             {savedViews.length > 0 ? (
               <div className="space-y-1.5">
@@ -219,7 +216,7 @@ export function SelectedPapersScopePopover({
                         </button>
                         <button
                           type="button"
-                          onClick={() => { setOpen(false); onQaScopeChange('library', []); }}
+                          onClick={() => { close(); onQaScopeChange('library', []); }}
                           className="font-medium text-[var(--pq-text)] hover:underline"
                         >
                           {l('改用全库', 'Use whole library')}
@@ -239,11 +236,13 @@ export function SelectedPapersScopePopover({
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder={l('搜索文献标题…', 'Search paper titles...')}
                 className="min-w-0 flex-1 bg-transparent text-xs text-[var(--pq-text)] outline-none placeholder:text-[var(--pq-text-faint)]"
-                autoFocus
+                data-initial-focus
+                aria-label={l('搜索文献标题', 'Search paper titles')}
               />
               {query ? (
                 <button
                   type="button"
+                  aria-label={l('清除搜索', 'Clear search')}
                   onClick={() => setQuery('')}
                   className="text-[var(--pq-text-faint)] hover:text-[var(--pq-text)]"
                 >
@@ -255,6 +254,7 @@ export function SelectedPapersScopePopover({
             {qaScopeCategories.length > 0 ? (
               <div className="flex items-center gap-1.5">
                 <select
+                  aria-label={l('筛选分类', 'Filter by category')}
                   value={selectedCategoryId}
                   onChange={(event) => setSelectedCategoryId(event.target.value)}
                   className="min-w-0 flex-1 rounded-lg border border-[var(--pq-border)] bg-[var(--pq-surface-2)] px-2 py-1 text-[11px] text-[var(--pq-text)] outline-none"
@@ -353,7 +353,7 @@ export function SelectedPapersScopePopover({
               })
             )}
           </div>
-        </div>
+        </ChatAnchoredPopover>
       ) : null}
     </div>
   );

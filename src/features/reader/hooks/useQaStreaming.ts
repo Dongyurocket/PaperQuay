@@ -1,3 +1,4 @@
+import { defaultResearchPrompt, findResearchPlaceholder } from '../readerQaResearchUi';
 import { attachmentSource, canUseOriginal } from '../readerAttachments';
 import { useCallback } from 'react';
 import { getAppSettingsSecretsSnapshot } from '../../../app/settings/appSettingsCache';
@@ -334,19 +335,14 @@ export function useQaStreaming(
       const parsedSkill = parseQaResearchSkillCommand(params.rawInput, customResearchSkills);
       const turnSkill = parsedSkill.skill ?? getQaResearchSkill(activeResearchSkillId, customResearchSkills);
       if (parsedSkill.skill) setActiveResearchSkillId(parsedSkill.skill.id);
-      if (turnSkill && turnSkill.inputPolicy === 'required' && !parsedSkill.question.trim()) {
+      if (turnSkill && turnSkill.inputPolicy === 'required' && (!parsedSkill.question.trim() || findResearchPlaceholder(parsedSkill.question, turnSkill))) {
         setQaError(lRef.current(
           `「${turnSkill.label}」需要你输入具体素材或问题：${turnSkill.inputPlaceholder ?? '请补充内容后再发送。'}`,
           `"${turnSkill.labelEn}" needs your input first: ${turnSkill.inputPlaceholderEn ?? 'Add details before sending.'}`,
         ));
         return;
       }
-      const fallbackSkillPrompt = turnSkill
-        ? lRef.current(
-          turnSkill.defaultPrompt?.trim() || `请执行${turnSkill.label}。`,
-          turnSkill.defaultPromptEn?.trim() || turnSkill.defaultPrompt?.trim() || `Run ${turnSkill.labelEn}.`,
-        )
-        : '';
+      const fallbackSkillPrompt = turnSkill ? defaultResearchPrompt(turnSkill, lRef.current) : '';
       const expandedTemplate = expandQuickTemplateCommand(
         parsedSkill.question || fallbackSkillPrompt,
         settings.qaQuickTemplates ?? [],

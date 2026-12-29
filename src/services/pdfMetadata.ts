@@ -572,5 +572,6 @@ export async function extractLocalPdfMetadataPreview(
     publication,
     year,
     firstPageText,
+    ...(Number.isSafeInteger(preview.numPages) && preview.numPages > 0 ? { pageCount: preview.numPages } : {}),
   };
 }

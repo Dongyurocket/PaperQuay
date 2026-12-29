@@ -11,8 +11,9 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Plus,
-  Sparkles,
+  MoreHorizontal,
 } from 'lucide-react';
+import { Menu, type MenuItem } from '../../ui/menu';
 import { ModelPresetPicker } from '../../components/ModelPresetPicker';
 import { useImeSafeTextareaValue } from '../../hooks/useImeSafeTextareaValue';
 import { useWheelScrollDelegate } from '../../hooks/useWheelScrollDelegate';
@@ -271,7 +272,7 @@ export function ChatWorkspacePanel({
 
   useEffect(() => {
     if (chatFocusSignal > 0) {
-      window.requestAnimationFrame(() => textareaRef.current?.focus());
+      textareaRef.current?.focus();
     }
   }, [chatFocusSignal]);
 
@@ -303,7 +304,7 @@ export function ChatWorkspacePanel({
     (scopeType?: QaSessionScopeType) => {
       onSessionCreate(scopeType);
       setHistoryOpen(false);
-      window.requestAnimationFrame(() => textareaRef.current?.focus());
+      textareaRef.current?.focus();
     },
     [onSessionCreate],
   );
@@ -311,11 +312,29 @@ export function ChatWorkspacePanel({
     setHistoryOpen(false);
   }, []);
 
-  const suggestionPrompts = [
-    l('用三点总结这篇论文的核心贡献。', 'Summarize the core contributions of this paper in three points.'),
-    l('这个方法相比基线模型有哪些优势？', 'What advantages does this method have over the baseline models?'),
-    l('解释实验设置和最重要的结果。', 'Explain the experimental setup and the most important results.'),
-  ];
+  const [actionsAnchor, setActionsAnchor] = useState<HTMLButtonElement | null>(null);
+  const sessionActions: MenuItem[] = [];
+  if (messages.length && onExportSessionMarkdown) sessionActions.push({
+    id: 'export', label: l('导出对话为 Markdown', 'Export chat as Markdown'),
+    icon: <Download size={16} />, onSelect: () => onExportSessionMarkdown(selectedSessionId),
+  });
+  if (messages.length && onSaveSessionAsNote) sessionActions.push({
+    id: 'save', label: l('将整段对话存为笔记', 'Save full chat as note'),
+    icon: <FilePlus2 size={16} />, onSelect: () => onSaveSessionAsNote(selectedSessionId),
+  });
+  if (assistantDetached && onAttachAssistant) sessionActions.push({
+    id: 'attach', label: l('停靠回侧边栏', 'Dock back to sidebar'), icon: <PanelRightOpen size={16} />, onSelect: onAttachAssistant,
+  });
+  if (!assistantDetached && onDetachAssistant) sessionActions.push({
+    id: 'detach', label: l('弹出为浮动窗口', 'Open as floating window'), icon: <ExternalLink size={16} />, onSelect: onDetachAssistant,
+  });
+  const latestAnswer = useMemo(() => {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      if (messages[index].role === 'assistant') return messages[index];
+    }
+    return undefined;
+  }, [messages]);
+  const actionsRect = actionsAnchor?.getBoundingClientRect();
 
   useEffect(() => {
     const controller = copyFeedbackControllerRef.current;
@@ -370,24 +389,11 @@ export function ChatWorkspacePanel({
         onWheelCapture={handleChatWheelCapture}
         className="flex min-h-0 min-w-0 flex-1 flex-col"
       >
-        <div className="pq-toolbar px-3 py-3 sm:px-4">
-          <div
-            className={cn(
-              'grid min-h-10 items-center gap-2 sm:gap-3',
-              workspaceMode
-                ? 'grid-cols-[minmax(0,1fr)_minmax(0,auto)_auto]'
-                : 'grid-cols-[minmax(0,1fr)_auto]',
-            )}
-          >
-            <div className={cn('min-w-0 pr-1', !workspaceMode && 'hidden')}>
-              <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[var(--pq-text-faint)]">
-                {l('会话', 'SESSION')}
-              </div>
-              <div className="mt-1 truncate text-sm font-semibold text-[var(--pq-text)]">
-                {activeSession?.title || l('新会话', 'New Chat')}
-              </div>
+        <div className="pq-toolbar px-3 py-1.5">
+          <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2">
+            <div title={activeSession?.title} className="col-span-2 truncate text-xs font-semibold text-[var(--pq-text)]">
+              {activeSession?.title || l('新会话', 'New chat')}
             </div>
-
             <ModelPresetPicker
               l={l}
               presets={qaModelPresets}
@@ -399,50 +405,17 @@ export function ChatWorkspacePanel({
             />
 
             <div className="flex min-w-0 shrink-0 items-center justify-end gap-1.5 sm:gap-2">
-              {messages.length > 0 && onExportSessionMarkdown ? (
-                <button
-                  type="button"
-                  onClick={() => onExportSessionMarkdown(selectedSessionId)}
-                  title={l('导出整段对话为 Markdown', 'Export chat as Markdown')}
-                  aria-label={l('导出整段对话为 Markdown', 'Export chat as Markdown')}
-                  className="pq-icon-button h-8 w-8"
-                >
-                  <Download className="h-3.5 w-3.5" strokeWidth={1.9} />
+              {sessionActions.length > 0 && (
+                <button type="button" aria-label={l('会话操作', 'Chat actions')} aria-haspopup="menu"
+                  aria-expanded={Boolean(actionsAnchor)} className="pq-icon-button h-8 w-8"
+                  onClick={(event) => setActionsAnchor(event.currentTarget)}>
+                  <MoreHorizontal size={16} />
                 </button>
-              ) : null}
-              {messages.length > 0 && onSaveSessionAsNote ? (
-                <button
-                  type="button"
-                  onClick={() => onSaveSessionAsNote(selectedSessionId)}
-                  title={l('将整段对话存为笔记', 'Save full chat as note')}
-                  aria-label={l('将整段对话存为笔记', 'Save full chat as note')}
-                  className="pq-icon-button h-8 w-8"
-                >
-                  <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.9} />
-                </button>
-              ) : null}
-              {assistantDetached && onAttachAssistant ? (
-                <button
-                  type="button"
-                  onClick={onAttachAssistant}
-                  title={l('停靠回侧边栏', 'Dock back to sidebar')}
-                  aria-label={l('停靠回侧边栏', 'Dock back to sidebar')}
-                  className="pq-icon-button h-8 w-8"
-                >
-                  <PanelRightOpen className="h-3.5 w-3.5" strokeWidth={1.9} />
-                </button>
-              ) : null}
-              {!assistantDetached && onDetachAssistant ? (
-                <button
-                  type="button"
-                  onClick={onDetachAssistant}
-                  title={l('弹出为浮动窗口', 'Open as floating window')}
-                  aria-label={l('弹出为浮动窗口', 'Open as floating window')}
-                  className="pq-icon-button h-8 w-8"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.9} />
-                </button>
-              ) : null}
+              )}
+              {actionsAnchor && actionsRect && (
+                <Menu x={actionsRect.left} y={actionsRect.bottom} entries={sessionActions}
+                  keyboardAnchor={actionsAnchor} onClose={() => setActionsAnchor(null)} />
+              )}
               <button
                 ref={historyButtonRef}
                 type="button"
@@ -534,8 +507,8 @@ export function ChatWorkspacePanel({
                 </h2>
                 <p className="mx-auto mt-2 max-w-sm text-sm leading-6 text-[var(--pq-text-muted)]">
                   {l(
-                    '可直接提问、粘贴图片或拖入文件；点选下方科研模式或输入 `/` 一键精读、体检与综述，输入 `@page N` / `@refs` / `@notes` 注入定向上下文。',
-                    'Ask directly, paste images, or drop files. Pick a research mode below or type `/` for structured reading, audits, and synthesis; use `@page N` / `@refs` / `@notes` to pin context.',
+                    '直接输入问题，或选择科研模式开始。',
+                    'Ask a question or choose a research mode to begin.',
                   )}
                 </p>
 
@@ -545,15 +518,15 @@ export function ChatWorkspacePanel({
                   activeResearchSkillId={activeResearchSkillId}
                   onSelectSkill={(skillId) => {
                     onSelectResearchSkill?.(skillId);
-                    window.requestAnimationFrame(() => textareaRef.current?.focus());
+                    textareaRef.current?.focus();
                   }}
                 />
 
                 {qaQuickTemplates.length > 0 ? (
-                  <div className="mt-4">
-                    <div className="mb-1.5 text-left text-[11px] font-medium text-[var(--pq-text-faint)]">
+                  <details className="mt-3 text-left">
+                    <summary className="mb-1.5 cursor-pointer text-left text-[11px] font-medium text-[var(--pq-text-faint)]">
                       {l('快捷模板', 'Quick templates')}
-                    </div>
+                    </summary>
                     <div className="flex flex-wrap justify-start gap-1.5">
                       {qaQuickTemplates.slice(0, 6).map((tpl) => (
                         <button
@@ -561,7 +534,7 @@ export function ChatWorkspacePanel({
                           type="button"
                           onClick={() => {
                             composerInput.setValue(formatQuickTemplateInsertion(tpl.command));
-                            window.requestAnimationFrame(() => textareaRef.current?.focus());
+                            textareaRef.current?.focus();
                           }}
                           title={tpl.prompt}
                           className="rounded-full border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-2.5 py-1 text-xs font-medium text-[var(--pq-text-muted)] transition hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-accent)]"
@@ -571,25 +544,9 @@ export function ChatWorkspacePanel({
                         </button>
                       ))}
                     </div>
-                  </div>
+                  </details>
                 ) : null}
 
-                <div className="mt-5 grid gap-2.5 text-left sm:grid-cols-2">
-                  {suggestionPrompts.map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      onClick={() => composerInput.setValue(prompt)}
-                      className="group/sg flex h-full items-start gap-2.5 rounded-xl border border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-3.5 py-3 text-left text-sm leading-6 text-[var(--pq-text-muted)] transition hover:border-[var(--pq-accent-border)] hover:bg-[var(--pq-accent-soft)] hover:text-[var(--pq-text)]"
-                    >
-                      <Sparkles
-                        className="mt-0.5 h-4 w-4 shrink-0 text-[var(--pq-text-faint)] transition group-hover/sg:text-[var(--pq-accent)]"
-                        strokeWidth={1.8}
-                      />
-                      <span>{prompt}</span>
-                    </button>
-                  ))}
-                </div>
               </div>
             </div>
           ) : (
@@ -598,6 +555,7 @@ export function ChatWorkspacePanel({
                 <ChatMessageRow
                   key={message.id}
                   message={message}
+                  latestAnswer={message === latestAnswer}
                   sessionId={selectedSessionId}
                   l={l}
                   locale={locale}
@@ -642,6 +600,7 @@ export function ChatWorkspacePanel({
 
         <QaComposerBar
           l={l}
+          documentKey={currentPaperWorkspaceId}
           textareaRef={textareaRef}
           composerInput={composerInput}
           hasBlocks={hasBlocks}

@@ -1,3 +1,4 @@
+import { Button } from '../../ui/button';
 import { useEffect, useRef, useState } from 'react';
 import { useLocaleText } from '../../i18n/uiLanguage';
 import { ChatWorkspacePanel, type ChatWorkspacePanelProps } from './assistantSidebarChat';
@@ -50,7 +51,7 @@ function clampRectToViewport(rect: FloatingAssistantRect): FloatingAssistantRect
 function getInitialFloatingAssistantRect(): FloatingAssistantRect {
   const defaultWidth = typeof window === 'undefined'
     ? DEFAULT_FLOATING_WIDTH
-    : Math.min(DEFAULT_FLOATING_WIDTH, Math.max(MIN_FLOATING_WIDTH, window.innerWidth - 48));
+    : Math.min(DEFAULT_FLOATING_WIDTH, Math.max(MIN_FLOATING_WIDTH, Math.round(window.innerWidth * 0.52)));
   const defaultHeight = typeof window === 'undefined'
     ? DEFAULT_FLOATING_HEIGHT
     : Math.min(DEFAULT_FLOATING_HEIGHT, Math.max(MIN_FLOATING_HEIGHT, window.innerHeight - 96));
@@ -359,13 +360,11 @@ export function FloatingAssistantPanel({
           </div>
           <div className="mt-1 truncate text-sm font-semibold text-[var(--pq-text)]">{title}</div>
         </div>
-        <button
-          type="button"
+        <Button
           onClick={onAttachAssistant}
-          className="pq-button px-3 py-2 text-xs"
         >
           {l('停靠回右侧', 'Dock Back')}
-        </button>
+        </Button>
       </div>
 
       <div className="min-h-0 flex-1 bg-[var(--pq-bg-primary)]">

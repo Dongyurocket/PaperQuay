@@ -5,6 +5,7 @@ import { useLocaleText } from '../i18n/uiLanguage';
 import {
   bindRagIndexBackgroundTasks,
   listBackgroundTasks,
+  removeBackgroundTask,
   subscribeBackgroundTasks,
   type BackgroundTask,
 } from '../services/backgroundTasks';
@@ -18,7 +19,7 @@ import { buildTaskCenterEntries } from './taskCenterEntries';
  *
  * 翻译与 RAG 走 backgroundTasks，与阅读标签页解耦，切到文库或笔记后仍能看到。
  * 解析进度由阅读器与文献库的文献级状态展示，不再进入全局任务中心。
- * 位置在左下角，避免挡住右下角 toast。
+ * 固定在导航栏右侧，与右上方通知错开。
  *
  * 只展示运行中和 60 秒内的失败。成功不占位，由这里各报一次 toast。
  * 进度更新不发 toast。
@@ -111,7 +112,7 @@ export function TaskCenter() {
   const failedCount = tasks.length - runningCount;
 
   return (
-    <div className="pointer-events-none fixed bottom-4 left-4 z-[190] w-[min(360px,calc(100vw-32px))]">
+    <div className="pointer-events-none fixed bottom-4 left-16 z-[190] w-[min(360px,calc(100vw-80px))]">
       <div className="pointer-events-auto overflow-hidden rounded-[var(--pq-radius-md)] border border-[var(--pq-border)] bg-[var(--pq-surface)] shadow-[var(--pq-shadow-float)]">
         <button
           type="button"
@@ -125,9 +126,10 @@ export function TaskCenter() {
             <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-[var(--pq-warning)]" strokeWidth={1.9} />
           )}
           <span className="min-w-0 flex-1 truncate text-xs font-medium text-[var(--pq-text)]">
-            {runningCount > 0
-              ? l(`${runningCount} 个任务进行中`, `${runningCount} task(s) running`)
-              : l(`${failedCount} 个任务失败`, `${failedCount} task(s) failed`)}
+            {[
+              runningCount > 0 && l(`${runningCount} 个任务进行中`, `${runningCount} running`),
+              failedCount > 0 && l(`${failedCount} 个任务失败`, `${failedCount} failed`),
+            ].filter(Boolean).join(' · ')}
           </span>
           {collapsed ? (
             <ChevronUp className="h-3.5 w-3.5 shrink-0 text-[var(--pq-text-faint)]" strokeWidth={1.9} />
@@ -163,6 +165,11 @@ export function TaskCenter() {
                       {l('索引中', 'Indexing')}
                     </span>
                   ) : null}
+                  {task.status === 'error' && (
+                    <Button size="sm" variant="ghost" onClick={() => removeBackgroundTask(task.id)}>
+                      {l('清除', 'Dismiss')}
+                    </Button>
+                  )}
                   {task.status === 'running' && task.onCancel ? (
                     <Button
                       size="sm"

@@ -27,11 +27,21 @@ export default function ReaderPreferencesWindow({
   preferredSection,
   ...domains
 }: ReaderPreferencesWindowProps) {
-  const l = <T,>(zh: T, en: T) => pickLocaleText(domains.settingsState.settings.uiLanguage, zh, en);
+  const language = domains.settingsState.settings.uiLanguage;
+  const l = useCallback(<T,>(zh: T, en: T) => pickLocaleText(language, zh, en), [language]);
   const sections = buildReaderPreferencesSections(l);
   const [activeSection, setActiveSection] = useState<PreferencesSectionKey>('general');
   const sidebarRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const focusDestination = useRef(false);
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    if (focusDestination.current) {
+      contentRef.current?.focus();
+      focusDestination.current = false;
+    }
+  }, [activeSection]);
   const handleSidebarWheelCapture = useWheelScrollDelegate({ rootRef: sidebarRef, enabled: open });
   const handleContentWheelCapture = useWheelScrollDelegate({ rootRef: contentRef, enabled: open });
   const cachedSecrets = useAppSettingsSecretsSnapshot();
@@ -98,7 +108,7 @@ export default function ReaderPreferencesWindow({
               {l('设置', 'Settings')}
             </h2>
             <p className="mt-0.5 text-xs leading-5 text-[var(--pq-text-muted)]">
-              {l('文库、阅读、解析与 AI 模型', 'Library, reading, parsing & AI')}
+              {l('文库、阅读、存储与集成 · 修改自动保存', 'Library, reader, storage & integrations · Changes save automatically')}
             </p>
           </div>
 
@@ -111,6 +121,8 @@ export default function ReaderPreferencesWindow({
 
         <section
           ref={contentRef}
+          tabIndex={-1}
+          aria-label={activeSectionMeta?.title}
           onWheelCapture={handleContentWheelCapture}
           className="flex min-w-0 flex-1 flex-col bg-[var(--pq-bg-primary)]"
         >
@@ -122,11 +134,16 @@ export default function ReaderPreferencesWindow({
           />
 
           <div
+            ref={scrollRef}
             data-wheel-scroll-target
             className="min-h-0 flex-1 overflow-y-auto overscroll-y-contain px-6 py-5 pb-10"
           >
             <ReaderPreferencesContent
               activeSection={activeSection}
+              onNavigateSection={(section) => {
+                focusDestination.current = true;
+                setActiveSection(section);
+              }}
               l={l}
               {...domains}
               modelSettings={{

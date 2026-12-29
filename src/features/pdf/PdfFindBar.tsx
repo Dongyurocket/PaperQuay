@@ -129,7 +129,9 @@ export function formatPdfFindStatus(
     return l('搜索中…', 'Searching…');
   }
 
-  return `${matchState.current} / ${matchState.total}`;
+  if (matchState.notFound) return l('无匹配', 'No matches');
+  const count = `${matchState.current} / ${matchState.total}`;
+  return matchState.wrapped ? count + ' · ' + l('已回绕', 'Wrapped') : count;
 }
 
 export interface PdfFindBarProps {
@@ -184,7 +186,7 @@ export function PdfFindBar({
   const statusText = formatPdfFindStatus(query, matchState, l);
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
+    if (event.key === 'Escape' && !event.nativeEvent.isComposing && !event.defaultPrevented) {
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -233,7 +235,7 @@ export function PdfFindBar({
         placeholder={l('在 PDF 中查找…', 'Find in PDF…')}
         aria-label={l('在 PDF 中查找', 'Find in PDF')}
         data-testid="pdf-find-input"
-        className="pq-input !h-7 w-40 min-w-24 sm:w-52 px-2 text-xs"
+        className="pq-input !h-7 w-40 min-w-0 sm:w-52 px-2 text-xs"
       />
       <span
         role="status"

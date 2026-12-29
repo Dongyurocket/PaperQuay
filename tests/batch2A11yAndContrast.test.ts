@@ -857,12 +857,10 @@ test('UI-01: all controls in Models, MCP, and Summary/QA settings sections have 
   }
 });
 
-test('RDR-03: QaResearchModeBar uses explicit CSS @container rule .pq-qa-empty-grid instead of dead Tailwind v3 container class', () => {
+test('RDR-03: empty research choices stay in one column and expose both scope and input requirements', () => {
   const modeBar = readFileSync(path.resolve('src/features/reader/chat/QaResearchModeBar.tsx'), 'utf8');
-  const css = readFileSync(path.resolve('src/app/index.css'), 'utf8');
-
-  assert.match(modeBar, /className="pq-qa-empty-grid"/);
-  assert.equal(modeBar.includes('@[440px]:grid-cols-2'), false);
-  assert.match(css, /\.pq-qa-empty-grid\s*\{[\s\S]*display:\s*grid;/);
-  assert.match(css, /@container\s*\(min-width:\s*440px\)\s*\{\s*\.pq-qa-empty-grid\s*\{[\s\S]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(modeBar, /data-testid="qa-empty-research-modes" className="grid grid-cols-1 gap-2"/);
+  const emptyGrid = modeBar.slice(modeBar.indexOf('export function QaEmptyResearchModeGrid'), modeBar.indexOf('export function QaComposerAttachmentsStrip'));
+  assert.match(emptyGrid, /aria-pressed=\{active\}/);
+  assert.match(emptyGrid, /<ResearchSkillBadges skill=\{skill\} l=\{l\}/);
 });

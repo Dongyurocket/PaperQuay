@@ -6,7 +6,7 @@
 // the stylesheet static across snapshots.
 
 import type { StylesheetJson } from 'cytoscape';
-import { GRAPH_EDGE_COLORS, GRAPH_NODE_COLORS } from './graphPresentation.ts';
+import { DARK_GRAPH_EDGE_COLORS, DARK_GRAPH_NODE_COLORS, GRAPH_EDGE_COLORS, GRAPH_NODE_COLORS } from './graphPresentation.ts';
 
 export const GRAPH_TEXT_COLORS = {
   light: '#1f2937',
@@ -19,9 +19,11 @@ export interface GraphTheme {
   border: string;
   selection: string;
   surface: string;
+  dark: boolean;
 }
 
 const LIGHT_THEME: GraphTheme = {
+  dark: false,
   text: GRAPH_TEXT_COLORS.light,
   textMuted: '#6b7280',
   border: '#ffffff',
@@ -30,6 +32,7 @@ const LIGHT_THEME: GraphTheme = {
 };
 
 const DARK_THEME: GraphTheme = {
+  dark: true,
   text: GRAPH_TEXT_COLORS.dark,
   textMuted: '#9ca3af',
   border: '#111827',
@@ -58,6 +61,7 @@ export function resolveGraphTheme(
 ): GraphTheme {
   const fallback = isDark ? DARK_THEME : LIGHT_THEME;
   return {
+    dark: isDark,
     text: readToken(getProperty, '--pq-graph-text', fallback.text),
     textMuted: readToken(getProperty, '--pq-graph-text-muted', fallback.textMuted),
     border: readToken(getProperty, '--pq-graph-node-border', fallback.border),
@@ -67,6 +71,8 @@ export function resolveGraphTheme(
 }
 
 export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
+  const nodeColors = theme.dark ? DARK_GRAPH_NODE_COLORS : GRAPH_NODE_COLORS;
+  const edgeColors = theme.dark ? DARK_GRAPH_EDGE_COLORS : GRAPH_EDGE_COLORS;
   return [
     {
       selector: 'node',
@@ -77,7 +83,7 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
         label: 'data(displayLabel)',
         'font-family':
           'ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
-        'font-size': 'mapData(size, 20, 60, 10, 13)',
+        'font-size': 'mapData(size, 20, 60, 11, 13)',
         'min-zoomed-font-size': 6,
         'font-weight': 600,
         color: theme.text,
@@ -114,19 +120,19 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
     },
     {
       selector: 'node[type = "note"]',
-      style: { 'background-color': GRAPH_NODE_COLORS.note },
+      style: { 'background-color': nodeColors.note },
     },
     {
       selector: 'node[type = "tag"]',
-      style: { 'background-color': GRAPH_NODE_COLORS.tag },
+      style: { 'background-color': nodeColors.tag },
     },
     {
       selector: 'node[type = "category"]',
-      style: { 'background-color': GRAPH_NODE_COLORS.category },
+      style: { 'background-color': nodeColors.category },
     },
     {
       selector: 'node[type = "reference"]',
-      style: { 'background-color': GRAPH_NODE_COLORS.reference },
+      style: { 'background-color': nodeColors.reference },
     },
     {
       selector: 'node[type = "institution"]',
@@ -142,6 +148,10 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
         'border-width': 2.5,
       },
     },
+    ...(['paper', 'institution'] as const).map((type) => ({
+      selector: `node[type = "${type}"][color = "${GRAPH_NODE_COLORS[type]}"]`,
+      style: { 'background-color': nodeColors[type] },
+    })),
     {
       selector: 'node:selected',
       style: {
@@ -195,11 +205,11 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
     {
       selector: 'edge[type = "related_by_embedding"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.related_by_embedding,
+        'line-color': edgeColors.related_by_embedding,
         'line-style': 'dashed',
         'line-dash-pattern': [6, 4],
         width: 'mapData(weight, 0, 1, 0.6, 2.4)',
-        opacity: 0.55,
+        opacity: theme.dark ? 0.78 : 0.55,
       },
     },
     {
@@ -213,75 +223,75 @@ export function buildGraphStyles(theme: GraphTheme): StylesheetJson {
     {
       selector: 'edge[type = "note_paper"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.note_paper,
+        'line-color': edgeColors.note_paper,
         'target-arrow-shape': 'triangle',
-        'target-arrow-color': GRAPH_EDGE_COLORS.note_paper,
+        'target-arrow-color': edgeColors.note_paper,
       },
     },
     {
       selector: 'edge[type = "note_link"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.note_link,
+        'line-color': edgeColors.note_link,
         'target-arrow-shape': 'triangle',
-        'target-arrow-color': GRAPH_EDGE_COLORS.note_link,
+        'target-arrow-color': edgeColors.note_link,
       },
     },
     {
       selector: 'edge[type = "paper_tag"]',
-      style: { 'line-color': GRAPH_EDGE_COLORS.paper_tag, 'line-style': 'dashed', opacity: 0.35 },
+      style: { 'line-color': edgeColors.paper_tag, 'line-style': 'dashed', opacity: theme.dark ? 0.68 : 0.35 },
     },
     {
       selector: 'edge[type = "note_tag"]',
-      style: { 'line-color': GRAPH_EDGE_COLORS.note_tag, 'line-style': 'dashed', opacity: 0.35 },
+      style: { 'line-color': edgeColors.note_tag, 'line-style': 'dashed', opacity: theme.dark ? 0.68 : 0.35 },
     },
     {
       selector: 'edge[type = "paper_category"]',
-      style: { 'line-color': GRAPH_EDGE_COLORS.paper_category, 'line-style': 'dashed', opacity: 0.35 },
+      style: { 'line-color': edgeColors.paper_category, 'line-style': 'dashed', opacity: theme.dark ? 0.68 : 0.35 },
     },
     {
       selector: 'edge[type = "paper_cites_paper"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.paper_cites_paper,
+        'line-color': edgeColors.paper_cites_paper,
         'target-arrow-shape': 'triangle',
-        'target-arrow-color': GRAPH_EDGE_COLORS.paper_cites_paper,
+        'target-arrow-color': edgeColors.paper_cites_paper,
         opacity: 0.7,
       },
     },
     {
       selector: 'edge[type = "paper_reference"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.paper_reference,
+        'line-color': edgeColors.paper_reference,
         'line-style': 'dotted',
         'target-arrow-shape': 'triangle',
-        'target-arrow-color': GRAPH_EDGE_COLORS.paper_reference,
+        'target-arrow-color': edgeColors.paper_reference,
       },
     },
     {
       selector: 'edge[type = "co_author"]',
-      style: { 'line-color': GRAPH_EDGE_COLORS.co_author, 'line-style': 'dashed', opacity: 0.35 },
+      style: { 'line-color': edgeColors.co_author, 'line-style': 'dashed', opacity: theme.dark ? 0.68 : 0.35 },
     },
     {
       selector: 'edge[type = "co_author_institution"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.co_author_institution,
+        'line-color': edgeColors.co_author_institution,
         opacity: 0.72,
       },
     },
     {
       selector: 'edge[type = "cites_institution"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.cites_institution,
+        'line-color': edgeColors.cites_institution,
         'target-arrow-shape': 'triangle',
-        'target-arrow-color': GRAPH_EDGE_COLORS.cites_institution,
+        'target-arrow-color': edgeColors.cites_institution,
         opacity: 0.75,
       },
     },
     {
       selector: 'edge[type = "custom_relation"]',
       style: {
-        'line-color': GRAPH_EDGE_COLORS.custom_relation,
+        'line-color': edgeColors.custom_relation,
         'target-arrow-shape': 'triangle',
-        'target-arrow-color': GRAPH_EDGE_COLORS.custom_relation,
+        'target-arrow-color': edgeColors.custom_relation,
       },
     },
     {

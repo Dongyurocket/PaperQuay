@@ -1,3 +1,4 @@
+import { Button } from '../../../ui/button';
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useLocaleText } from '../../../i18n/uiLanguage';
@@ -30,6 +31,7 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
   const l = useLocaleText();
   const root = useRef<HTMLDivElement>(null);
   const [tagSearch, setTagSearch] = useState('');
+  const [yearError, setYearError] = useState('');
   const [yearFrom, setYearFrom] = useState(filters.yearFrom?.toString() ?? '');
   const [yearTo, setYearTo] = useState(filters.yearTo?.toString() ?? '');
   const [, setPositionRevision] = useState(0);
@@ -71,6 +73,7 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
     ? Math.min(availableHeight, viewportHeightCap)
     : viewportHeightCap;
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (/^[0-5]$/.test(event.key)) event.stopPropagation();
     if (event.key !== 'Tab') return;
     const controls = Array.from(root.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)') ?? []);
     if ((event.shiftKey && document.activeElement === controls[0]) || (!event.shiftKey && document.activeElement === controls[controls.length - 1])) {
@@ -109,8 +112,13 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
     const valid = (s: string) => !s || /^[1-9]\d{3}$/.test(s);
     const from = yearFrom ? Number(yearFrom) : null;
     const to = yearTo ? Number(yearTo) : null;
-    if (valid(yearFrom) && valid(yearTo) && (from === null || to === null || from <= to)) set({ yearFrom: from, yearTo: to });
-    else { setYearFrom(filters.yearFrom?.toString() ?? ''); setYearTo(filters.yearTo?.toString() ?? ''); }
+    if (!valid(yearFrom) || !valid(yearTo) || (from !== null && to !== null && from > to)) {
+      setYearError(l('请输入四位年份，起始年份不能晚于结束年份。', 'Enter four-digit years with the start year on or before the end year.'));
+      return false;
+    }
+    setYearError('');
+    if (from !== filters.yearFrom || to !== filters.yearTo) set({ yearFrom: from, yearTo: to });
+    return true;
   };
   const visibleTags = tags.filter((tag) => tag.name.toLocaleLowerCase().includes(tagSearch.toLocaleLowerCase()));
   const hasActiveFilters =
@@ -119,6 +127,7 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
     || yearTo.trim().length > 0;
   const handleReset = () => {
     setTagSearch('');
+    setYearError('');
     setYearFrom('');
     setYearTo('');
     onChange({
@@ -130,13 +139,13 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
     });
   };
   const handleApply = () => {
-    commitYears();
+    if (!commitYears()) return;
     onClose();
     anchor.focus();
   };
   return createPortal(
-    <div id={id} ref={root} role="dialog" onKeyDown={handleKeyDown} aria-label={l('筛选文献', 'Filter papers')}
-      className="fixed z-[10001] flex max-h-[min(75vh,520px)] flex-col overflow-hidden rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
+    <div id={id} data-library-filter-popover ref={root} role="dialog" onKeyDown={handleKeyDown} aria-label={l('筛选文献', 'Filter papers')}
+      className="fixed z-[110] flex max-h-[min(75vh,520px)] flex-col overflow-hidden rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)]"
       style={{ left, width, top: openAbove ? undefined : rect.bottom + 6, bottom: openAbove ? window.innerHeight - rect.top + 6 : undefined, maxHeight: `${effectiveMaxHeight}px`, boxShadow: 'var(--pq-shadow-dialog)' }}>
       <div data-filter-popover-body className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4">
         <div className="space-y-4 [&_fieldset]:min-w-0">
@@ -151,11 +160,12 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
         </label>
         <fieldset><legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('出版年份', 'Publication year')}</legend>
           <div className="mt-1 flex items-center gap-2">
-            <input aria-label={l('起始年份', 'From year')} className="pq-input h-9 min-w-0 flex-1 px-2 text-sm" inputMode="numeric" maxLength={4} value={yearFrom} onChange={(e) => setYearFrom(e.target.value)} onBlur={commitYears} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitYears(); } }} placeholder={l('起始', 'From')} />
+            <input aria-label={l('起始年份', 'From year')} className="pq-input h-9 min-w-0 flex-1 px-2 text-sm" aria-invalid={Boolean(yearError)} aria-describedby={yearError ? id + '-year-error' : undefined} inputMode="numeric" maxLength={4} value={yearFrom} onChange={(e) => setYearFrom(e.target.value)} onBlur={commitYears} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitYears(); } }} placeholder={l('起始', 'From')} />
             <span>–</span>
-            <input aria-label={l('结束年份', 'To year')} className="pq-input h-9 min-w-0 flex-1 px-2 text-sm" inputMode="numeric" maxLength={4} value={yearTo} onChange={(e) => setYearTo(e.target.value)} onBlur={commitYears} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitYears(); } }} placeholder={l('结束', 'To')} />
+            <input aria-label={l('结束年份', 'To year')} className="pq-input h-9 min-w-0 flex-1 px-2 text-sm" aria-invalid={Boolean(yearError)} aria-describedby={yearError ? id + '-year-error' : undefined} inputMode="numeric" maxLength={4} value={yearTo} onChange={(e) => setYearTo(e.target.value)} onBlur={commitYears} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitYears(); } }} placeholder={l('结束', 'To')} />
           </div>
-          <div className="mt-2 flex gap-2">{[3, 5].map((n) => <button key={n} type="button" className="pq-button !h-8 px-2 text-xs" onClick={() => set({ yearFrom: new Date().getFullYear() - n + 1, yearTo: new Date().getFullYear() })}>{l(`近 ${n} 年`, `Last ${n} years`)}</button>)}</div>
+          <div className="mt-2 flex gap-2">{[3, 5].map((n) => <Button size="sm" key={n} type="button" className="text-xs" onClick={() => set({ yearFrom: new Date().getFullYear() - n + 1, yearTo: new Date().getFullYear() })}>{l(`近 ${n} 年`, `Last ${n} years`)}</Button>)}</div>
+          {yearError && <p id={id + '-year-error'} role="alert" className="mt-1 text-xs text-[var(--pq-danger)]">{yearError}</p>}
         </fieldset>
         <fieldset><legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('分档 / 角色', 'Tier / Role')}</legend>
           <div className="mt-1 grid grid-cols-2">
@@ -170,25 +180,25 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
           <div className="grid grid-cols-2">{LIBRARY_ITEM_TYPES.map((id) => <div key={id}>{checkbox(itemTypeLabel(id, l), filters.itemTypes.includes(id), (v) => toggleArray('itemTypes', id, v))}</div>)}</div>
         </fieldset>
         <fieldset>
-          <div className="flex items-center justify-between gap-2">
-            <legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('标签', 'Tags')}</legend>
+          <legend className="text-xs font-semibold text-[var(--pq-text-muted)]">{l('标签', 'Tags')}</legend>
+          <div className="flex justify-end">
             <div className="inline-flex rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-2)] p-0.5 text-[11px]">
-              <button
+              <Button size="sm" variant="ghost"
                 type="button"
                 aria-pressed={(filters.tagMatchMode ?? 'any') === 'any'}
                 onClick={() => set({ tagMatchMode: 'any' })}
                 className={`rounded px-1.5 py-0.5 transition ${(filters.tagMatchMode ?? 'any') === 'any' ? 'bg-[var(--pq-surface-1)] font-medium text-[var(--pq-text)]' : 'text-[var(--pq-text-muted)]'}`}
               >
                 {l('任一 (OR)', 'Any (OR)')}
-              </button>
-              <button
+              </Button>
+              <Button size="sm" variant="ghost"
                 type="button"
                 aria-pressed={filters.tagMatchMode === 'all'}
                 onClick={() => set({ tagMatchMode: 'all' })}
                 className={`rounded px-1.5 py-0.5 transition ${filters.tagMatchMode === 'all' ? 'bg-[var(--pq-surface-1)] font-medium text-[var(--pq-text)]' : 'text-[var(--pq-text-muted)]'}`}
               >
                 {l('全部 (AND)', 'All (AND)')}
-              </button>
+              </Button>
             </div>
           </div>
           <input aria-label={l('搜索标签', 'Search tags')} className="pq-input mt-1 h-9 w-full px-2 text-sm" value={tagSearch} onChange={(e) => setTagSearch(e.target.value)} placeholder={l('搜索标签', 'Search tags')} />
@@ -201,7 +211,7 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
                   <div className="min-w-0 flex-1">
                     {checkbox(`${tag.name} (${tag.count})`, included, (v) => toggleArray('tagIds', tag.id, v))}
                   </div>
-                  <button
+                  <Button size="sm" variant="ghost"
                     type="button"
                     aria-pressed={excluded}
                     title={excluded ? l('取消排除该标签', 'Stop excluding tag') : l('排除该标签 (NOT)', 'Exclude tag (NOT)')}
@@ -209,7 +219,7 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
                     className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] transition ${excluded ? 'border-[color-mix(in_srgb,var(--pq-danger)_40%,transparent)] bg-[var(--pq-error-bg)] text-[var(--pq-danger)]' : 'border-[var(--pq-border)] text-[var(--pq-text-muted)] hover:text-[var(--pq-text)]'}`}
                   >
                     {excluded ? l('已排除', 'Excluded') : l('排除', 'NOT')}
-                  </button>
+                  </Button>
                 </div>
               );
             })}
@@ -224,12 +234,12 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
           {checkbox(l('已生成概览', 'Has overview'), filters.hasSummary, (v) => set({ hasSummary: v }))}
           {checkbox(l('MinerU 已解析', 'MinerU parsed'), filters.mineruParsed, (v) => set({ mineruParsed: v }))}
         </fieldset>
-        <label className="block text-xs font-semibold text-[var(--pq-text-muted)]">{l('知识库', 'Knowledge base')}
-          <select className="pq-input mt-1 h-9 w-full px-2 text-sm" value={filters.ragMembership} onChange={(e) => set({ ragMembership: e.target.value as LibraryFilterState['ragMembership'] })}>
+        <label className="block text-xs font-semibold text-[var(--pq-text-muted)]">{l('本地知识库', 'Local knowledge base')}
+          <select className="pq-input mt-1 h-9 w-full px-2 text-sm" value={filters.ragMembership} onChange={(e) => set({ ragMembership: e.target.value as LibraryFilterState['ragMembership'], ...(e.target.value === 'excluded' ? { ragStatus: 'all' } : {}) })}>
             <option value="all">{l('全部', 'All')}</option><option value="included">{l('已加入', 'Included')}</option><option value="excluded">{l('已排除', 'Excluded')}</option>
           </select>
         </label>
-        <label className="block text-xs font-semibold text-[var(--pq-text-muted)]">{l('RAG 索引状态', 'RAG index status')}
+        <label className="block text-xs font-semibold text-[var(--pq-text-muted)]">{l('索引状态', 'Index status')}
           <select
             className="pq-input mt-1 h-9 w-full px-2 text-sm"
             value={filters.ragStatus}
@@ -239,7 +249,7 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
               : ragStatusDisabled
                 ? l('演示库不提供 RAG 状态', 'RAG status is unavailable in the demo library')
                 : undefined}
-            onChange={(e) => set({ ragStatus: e.target.value as LibraryFilterState['ragStatus'] })}
+            onChange={(e) => set({ ragStatus: e.target.value as LibraryFilterState['ragStatus'], ...(e.target.value !== 'all' && filters.ragMembership === 'excluded' ? { ragMembership: 'included' } : {}) })}
           >
             <option value="all">{l('全部', 'All')}</option>
             <option value="ready">{l('已索引', 'Indexed')}</option>
@@ -268,32 +278,29 @@ export default function LiteratureFilterPopover({ id, anchor, filters, tags, rag
         className="sticky bottom-0 shrink-0 space-y-2 border-t border-[var(--pq-border)] bg-[var(--pq-surface-1)] px-4 py-2.5"
       >
         {onSaveAsView ? (
-          <button
+          <Button size="sm"
             type="button"
-            onClick={() => { onClose(); onSaveAsView(); }}
-            className="pq-button w-full justify-center px-3 py-1.5 text-xs"
+            onClick={() => { if (commitYears()) { onClose(); onSaveAsView(); } }} className="w-full justify-center text-xs"
           >
             {l('将当前筛选保存为智能视图…', 'Save current filters as Smart View…')}
-          </button>
+          </Button>
         ) : null}
         <div className="flex items-center justify-between gap-2">
-          <button
+          <Button size="sm"
             type="button"
             data-filter-reset
             disabled={!hasActiveFilters}
-            onClick={handleReset}
-            className="pq-button !h-8 px-3 text-xs disabled:opacity-50"
+            onClick={handleReset} className="text-xs"
           >
             {l('重置', 'Reset')}
-          </button>
-          <button
+          </Button>
+          <Button size="sm" variant="primary"
             type="button"
             data-filter-apply
-            onClick={handleApply}
-            className="pq-button-primary !h-8 px-3 text-xs"
+            onClick={handleApply} className="text-xs"
           >
-            {l('应用', 'Apply')}
-          </button>
+            {l('完成', 'Done')}
+          </Button>
         </div>
       </div>
     </div>, document.body,
