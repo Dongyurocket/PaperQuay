@@ -1,8 +1,8 @@
 'use strict';
 
 const path = require('node:path');
-const { cleanString } = require('./utils.cjs');
-const { normalizeTranslatedPdfVariant, inferTranslatedPdfVariant } = require('./translatedPdfAttachments.cjs');
+const { canonicalizeBcp47Language } = require('./metadataValidation.cjs');
+const { assertTranslationCombinations, normalizeTranslatedPdfVariant, inferTranslatedPdfVariant } = require('./translatedPdfAttachments.cjs');
 const { ambiguousOriginalsError } = require('./pdfAttachmentStore.cjs');
 
 const imports = new Map([
@@ -50,11 +50,10 @@ function resolvePrimaryPdfState(paper) {
 }
 
 function translation(item, request) {
-  let language;
-  try {
-    [language] = Intl.getCanonicalLocales(cleanString(request.language ?? item.language) || 'und');
-  } catch {
-    throw Object.assign(new Error('INVALID_LANGUAGE'), { code: 'INVALID_LANGUAGE' });
+  let language = item.kind === 'translated-pdf' && item.language !== undefined ? item.language : 'und';
+  if (request.language !== undefined) {
+    language = request.language === null ? null : canonicalizeBcp47Language(request.language);
+    requireChange(request.language === null || language !== null, 'INVALID_LANGUAGE');
   }
   const variant = normalizeTranslatedPdfVariant(request.variant ?? (inferTranslatedPdfVariant(item) || 'standard'));
   return { ...item, kind: 'translated-pdf', language, variant };
@@ -159,7 +158,9 @@ function changeRoles(paper, request, incoming) {
     let added = { ...incoming, kind, paperId: paper.id, mimeType: 'application/pdf', missing: false };
     if (action !== 'replace') added = metadata(added, request);
     if (kind === 'translated-pdf') {
-      added = translation({ ...added, language: target?.language, variant: target?.variant }, request);
+      added = translation({
+        ...added, language: target?.language, variant: target && inferTranslatedPdfVariant(target),
+      }, request);
       edited = added;
     } else {
       attachments.set(added.id, added);
@@ -168,11 +169,7 @@ function changeRoles(paper, request, incoming) {
   if (edited) {
     attachments.set(edited.id, edited);
     if (edited.kind === 'translated-pdf' && action !== 'relocate') {
-      for (const other of attachments.values()) {
-        if (other.id === edited.id || other.kind !== edited.kind) continue;
-        requireChange((other.language || 'und').toLowerCase() !== edited.language.toLowerCase()
-          || inferTranslatedPdfVariant(other) !== edited.variant, 'TRANSLATION_CONFLICT');
-      }
+      assertTranslationCombinations(attachments.values(), new Set([edited.id]));
     }
   }
   const next = [...attachments.values()];

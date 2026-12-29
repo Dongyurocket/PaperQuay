@@ -21,7 +21,6 @@ import type {
   RagBatchRequest,
   RagBatchSelection,
 } from '../../services/ragIndexStatus';
-import { getFileNameFromPath } from '../../utils/text';
 import { MissingCitedPapersModal } from './components/MissingCitedPapersModal';
 import { DuplicateMergeModal } from './components/DuplicateMergeModal';
 import { ComparisonMatrixModal } from './components/ComparisonMatrixModal';
@@ -34,12 +33,11 @@ import LibraryConfirmDialog from './components/LibraryConfirmDialog';
 import LibraryTextInputDialog from './components/LibraryTextInputDialog';
 import LiteratureCategorySidebar from './components/LiteratureCategorySidebar';
 import { useAttachmentRebuild } from './hooks/useAttachmentRebuild';
-import { paperTranslatedPdfAttachment } from './literatureUi';
 import { primaryPdf } from './attachmentChange';
 import type { AttachmentIntent } from './components/PaperAttachments';
 import LiteraturePaperDetails from './components/LiteraturePaperDetails';
+import TranslatedPdfLanguageDialogs from './components/TranslatedPdfLanguageDialog';
 import TranslatedPdfLanguageBatchDialog from './components/TranslatedPdfLanguageBatchDialog';
-import TranslatedPdfLanguageConfirmDialog from './components/TranslatedPdfLanguageConfirmDialog';
 import LiteraturePaperList, {
   type LiteraturePaperListStatus,
   type LiteraturePaperRagStatus,
@@ -70,7 +68,7 @@ import { toast } from '../../ui/toast';
 import { usePaneResizeSession } from '../../ui/paneResizeSession';
 import { useLibraryCatalog } from './hooks/useLibraryCatalog';
 import { usePaperSelection } from './hooks/usePaperSelection';
-import { useMetadataJobs } from './hooks/useMetadataJobs';
+import { useMetadataJobs, type TranslatedLanguageEditRequest } from './hooks/useMetadataJobs';
 import { useImportFlow } from './hooks/useImportFlow';
 import { usePdfAssetAudit } from './hooks/usePdfAssetAudit';
 import { useBatchOperations, type LibraryConfirmDialogState } from './hooks/useBatchOperations';
@@ -90,6 +88,8 @@ import {
 import type { ParagraphTranslationLookup } from './paragraphTranslationStatus';
 
 interface LiteratureLibraryViewProps {
+  translatedLanguageEditRequest?: TranslatedLanguageEditRequest | null;
+  onTranslatedLanguageEditHandled?: () => void;
   active?: boolean;
   onOpenPaper: (paper: LiteraturePaper) => void;
   mineruCacheDir?: string;
@@ -148,6 +148,8 @@ interface PaperContextMenuState {
 const EMPTY_RAG_STATUS_ENTRIES: RagDocumentIndexStatus[] = [];
 
 function LiteratureLibraryView({
+  translatedLanguageEditRequest,
+  onTranslatedLanguageEditHandled,
   active = true,
   onOpenPaper,
   mineruCacheDir = '',
@@ -1107,6 +1109,7 @@ function LiteratureLibraryView({
       attachmentRebuild={attachmentRebuild}
       attachmentIntent={attachmentIntent}
       onAttachmentIntent={setAttachmentIntent}
+      onLanguageChanged={id => void pdfNamingSync.runSync([id], 'translatedLanguage')}
       onAttachmentRefresh={refreshAll}
       demoMode={demoMode}
       onRetainPdfChanged={() => void refreshAll()}
@@ -1533,14 +1536,15 @@ function LiteratureLibraryView({
         onConfirm={() => void importFlow.handleConfirmImportDrafts()}
       />
 
-      {metadataJobs.translatedPdfAttachDraft ? <TranslatedPdfLanguageConfirmDialog
-        replacing={Boolean(paperTranslatedPdfAttachment(metadataJobs.translatedPdfAttachDraft.paper, libraryStorageDir))}
-        paperTitle={metadataJobs.translatedPdfAttachDraft.paper.title}
-        fileName={getFileNameFromPath(metadataJobs.translatedPdfAttachDraft.sourcePath)}
-        busy={paperSaving}
-        onClose={() => metadataJobs.setTranslatedPdfAttachDraft(null)}
-        onConfirm={metadataJobs.handleConfirmTranslatedPdfAttach}
-      /> : null}
+      <TranslatedPdfLanguageDialogs
+        active={active}
+        demoMode={demoMode}
+        request={translatedLanguageEditRequest}
+        onHandled={onTranslatedLanguageEditHandled}
+        jobs={metadataJobs}
+        storageDir={libraryStorageDir}
+        saving={paperSaving}
+      />
 
       {batch.translatedPdfLanguageBatch ? <TranslatedPdfLanguageBatchDialog
         entries={batch.translatedPdfLanguageBatch.entries}
@@ -1568,10 +1572,7 @@ function LiteratureLibraryView({
         scope={pdfNormalizeDialog?.scope}
         overrideConfig={pdfNormalizeDialog?.overrideConfig}
         onClose={() => setPdfNormalizeDialog(null)}
-        onApplied={() => {
-          pdfNamingSync.dismissPrompt();
-          return catalog.refreshAll();
-        }}
+        onApplied={catalog.refreshAll}
       />
 
       <AuthorAliasWorkbenchModal open={authorAliasesOpen} onClose={() => setAuthorAliasesOpen(false)} onChanged={() => { void catalog.refreshAll(); }} />

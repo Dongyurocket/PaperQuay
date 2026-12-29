@@ -284,6 +284,7 @@ const catalogHookPromise = loadBundle(
   {
     '../../../services/desktop': 'export const localPathsExist = async (paths) => globalThis.__b1PathsExist(paths);',
     '../../../services/library': `export const initializeLiteratureLibrary = async () => globalThis.__b1LibInit();
+      export const getLibraryPaper = async () => null;
       export const queryLibraryPapers = async (req) => globalThis.__b1LibQuery(req);
       export const listAllLibraryPapers = async () => globalThis.__b1LibAll();
       export const listLibraryCategories = async () => globalThis.__b1LibCats();

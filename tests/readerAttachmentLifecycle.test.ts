@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createNativeLibraryWorkspaceItem } from '../src/features/reader/readerShared.ts';
 import { computeReaderPathHotSync } from '../src/features/reader/readerPdfPathSync.ts';
 import { createLibraryReadingWriter } from '../src/features/reader/libraryReadingProgress.ts';
-import { resolvePaperPdfAttachment } from '../src/utils/libraryPaper.ts';
+import { isSideBySideTranslatedAttachment, resolvePaperPdfAttachment } from '../src/utils/libraryPaper.ts';
 import type { LiteraturePaper } from '../src/types/library.ts';
 import type { PaperHistoryRecord, WorkspaceItem } from '../src/types/reader.ts';
 import {
@@ -24,6 +24,13 @@ test('mapping selects the destination page and retains geometry only for exact m
 });
 
 const attachments = ['old', 'new'].map(id => ({ id, kind: 'pdf', storedPath: id + '.pdf' }));
+test('stored layout wins over the file name and only legacy basenames infer side by side', () => {
+  const edition = { kind: 'translated-pdf', fileName: 'paper.pdf', storedPath: 'C:/library_sbs_files/paper.pdf', originalPath: null };
+  assert.equal(isSideBySideTranslatedAttachment(edition), false);
+  assert.equal(isSideBySideTranslatedAttachment({ ...edition, variant: ' Side-by-side ' }), true);
+  assert.equal(isSideBySideTranslatedAttachment({ ...edition, fileName: 'paper_sbs.pdf' }), true);
+  assert.equal(isSideBySideTranslatedAttachment({ ...edition, variant: 'default', fileName: 'paper_sbs.pdf' }), false);
+});
 test('explicit primary wins and null or dangling primary cannot open a historical file', () => {
   for (const id of ['new', null, 'gone']) {
     const paper = { attachments, primaryAttachmentId: id } as unknown as LiteraturePaper;
@@ -108,4 +115,34 @@ test('29-page history follows attachment across role change and relocation, neve
   assert.equal(matchesAttachment(item, { attachmentId: 'old' }), false);
   assert.equal(matchesAttachment(selectReaderAttachment(item, 'old'), { attachmentId: 'old' }), true);
   assert.equal(matchesAttachment(item, {}), false);
+});
+
+test('native projection refreshes metadata without replacing the PDF source or view state', () => {
+  const paper = {
+    id: 'p', title: 'Test', authors: [], primaryAttachmentId: 'primary',
+    attachments: [
+      { id: 'primary', kind: 'pdf', storedPath: 'original.pdf', fileName: 'original.pdf' },
+      { id: 'translated', kind: 'translated-pdf', storedPath: 'copy.pdf', fileName: 'copy.pdf', language: 'und' },
+    ],
+  } as unknown as LiteraturePaper;
+  const document = createNativeLibraryWorkspaceItem(paper)!;
+  const incoming = createNativeLibraryWorkspaceItem({ ...paper, attachments: paper.attachments.map(attachment =>
+    attachment.id === 'translated' ? { ...attachment, language: 'zh-CN', variant: 'sbs' } : attachment) })!;
+  assert.equal(incoming.translatedAttachmentId, 'translated');
+  for (const id of ['primary', 'translated']) {
+    const currentDocument = selectReaderAttachment(document, id);
+    const incomingDocument = selectReaderAttachment(incoming, id);
+    const path = currentDocument.localPdfPath!;
+    const source = { kind: 'local-path' as const, path };
+    const scrollPositions = { ['local:' + path]: { sourceKey: 'local:' + path, page: 6, top: 12, left: 0, pageOffsetTop: 0, updatedAt: 1 } };
+    const sync = computeReaderPathHotSync({ currentDocument, incomingDocument, currentPdfPath: path,
+      currentPdfSource: source, currentSummarySourceKey: 'summary', scrollPositions, readingHeatmaps: {} });
+    assert.ok(sync.changed);
+    assert.equal(sync.nextDocument.pdfVariants?.find(v => v.attachmentId === 'translated')?.language, 'zh-CN');
+    assert.equal(sync.nextPdfSource, source);
+    assert.equal(sync.nextPdfPath, path);
+    assert.equal(sync.nextScrollPositions, scrollPositions);
+    assert.equal(sync.nextSummarySourceKey, 'summary');
+    assert.deepEqual(sync.pathMap, {});
+  }
 });

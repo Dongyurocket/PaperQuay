@@ -69,11 +69,11 @@ import {
 import LiteratureLibraryView from '../literature/LiteratureLibraryView';
 import { mineruOutputPathCandidatesForPaper } from '../literature/literatureLibraryUtils';
 import TranslatedPdfLanguageConfirmDialog from '../literature/components/TranslatedPdfLanguageConfirmDialog';
+import type { TranslatedLanguageEditRequest } from '../literature/hooks/useMetadataJobs';
+import { createPaperSnapshotReads, newestPaperSnapshot, subscribeNativePaperSnapshots } from '../literature/nativePaperSnapshots';
 import {
   emitLibraryMetadataEnrichRequest,
   emitNativePaperUpdated,
-  NATIVE_PAPER_UPDATED_EVENT,
-  type NativePaperUpdatedEventDetail,
 } from '../literature/libraryEvents';
 import { readPdfPageCount } from '../literature/pdfPageCount';
 import ReaderPreferencesWindow from './ReaderPreferencesWindow';
@@ -99,6 +99,7 @@ import {
   type PreferencesSectionKey,
 } from './readerShared';
 import { confirmAction } from '../../ui/confirmHost';
+import { toast } from '../../ui/toast';
 import { normalizeNotePaperTarget } from '../notes/notePaperTarget';
 
 const EMPTY_READER_QA_SESSIONS: DocumentChatSession[] = [];
@@ -413,6 +414,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const [standaloneItems, setStandaloneItems] = useState<WorkspaceItem[]>([]);
   const [nativeLibraryItems, setNativeLibraryItems] = useState<WorkspaceItem[]>([]);
   const [translatedPdfAttachDraft, setTranslatedPdfAttachDraft] = useState<{ item: WorkspaceItem; sourcePath: string } | null>(null);
+  const [translatedLanguageEditRequest, setTranslatedLanguageEditRequest] = useState<TranslatedLanguageEditRequest | null>(null);
+  const clearTranslatedLanguageEdit = useCallback(() => setTranslatedLanguageEditRequest(null), []);
   const [selectedLibraryItemId, setSelectedLibraryItemId] = useState<string | null>(null);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [readerBridges, setReaderBridges] = useState<Record<string, ReaderTabBridgeState>>({});
@@ -463,6 +466,23 @@ function Reader({ workspaceActive = true }: ReaderProps) {
   const [notePaperCandidates, setNotePaperCandidates] = useState<LiteraturePaper[]>([]);
   const [libraryCategories, setLibraryCategories] = useState<LiteratureCategory[]>([]);
   const [resolvedLibraryPapers, setResolvedLibraryPapers] = useState<Record<string, LiteraturePaper>>({});
+  const latestPapers = useRef<Record<string, LiteraturePaper>>({});
+  const paperReads = useMemo(() => createPaperSnapshotReads(getLibraryPaper), []);
+  // Events and IPC completions can run before React commits the previous state update.
+  const rememberPaper = useCallback((incoming: LiteraturePaper) => {
+    const current = latestPapers.current[incoming.id];
+    const paper = newestPaperSnapshot(current, incoming);
+    if (paper !== current) {
+      latestPapers.current = { ...latestPapers.current, [paper.id]: paper };
+      setResolvedLibraryPapers(latestPapers.current);
+    }
+    return paper;
+  }, []);
+  const readPaperById = useCallback(async (id: string) => {
+    const fresh = await paperReads.read(id);
+    if (fresh === undefined) return latestPapers.current[id] ?? null;
+    return fresh && rememberPaper(fresh);
+  }, [paperReads, rememberPaper]);
   // 全库 RAG 候选：只有打开设置里的索引管理或执行批量任务时才加载，保持启动轻量。
   const [ragLibraryItems, setRagLibraryItems] = useState<WorkspaceItem[]>([]);
   const [ragLibraryMineruParsed, setRagLibraryMineruParsed] =
@@ -1044,13 +1064,10 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
       resolvedLibraryPaperIdsRef.current.add(workspaceId);
       const paperId = workspaceId.slice('native-library:'.length);
-      void getLibraryPaper(paperId)
+      void readPaperById(paperId)
         .then((paper) => {
           if (!paper) return;
-          setResolvedLibraryPapers((current) => (
-            current[paper.id] ? current : { ...current, [paper.id]: paper }
-          ));
-          const item = createNativeLibraryWorkspaceItem(paper, librarySettings?.storageDir);
+          const item = createNativeLibraryWorkspaceItem(rememberPaper(paper), librarySettings?.storageDir);
           if (!item) return;
           setNativeLibraryItems((current) => (
             current.some((entry) => entry.workspaceId === item.workspaceId)
@@ -1063,7 +1080,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
           resolvedLibraryPaperIdsRef.current.delete(workspaceId);
         });
     }
-  }, [configHydrated, librarySettings?.storageDir, readerTabs, workspaceItemMap]);
+  }, [configHydrated, librarySettings?.storageDir, readPaperById, readerTabs, rememberPaper, workspaceItemMap]);
 
   // 问答范围/笔记引用候选按需加载：不以浮窗脱离为门控，右侧栏打开或浮窗脱离时均可拉取。
   useEffect(() => {
@@ -1077,7 +1094,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       listLibraryCategories().catch(() => [] as LiteratureCategory[]),
     ])
       .then(([papers, categories]) => {
-        setNotePaperCandidates(papers);
+        setNotePaperCandidates(papers.map(paper => newestPaperSnapshot(latestPapers.current[paper.id], paper)));
         setLibraryCategories(categories);
       })
       .catch(() => {
@@ -1189,17 +1206,11 @@ function Reader({ workspaceActive = true }: ReaderProps) {
 
       try {
         // 单条查询：不拉取、也不覆盖全库快照，避免 1000 条截断影响窗口外文献。
-        const paper = await getLibraryPaper(paperId);
+        const paper = await readPaperById(paperId);
         if (generation !== anchorJumpGeneration.current) return;
         const workspaceItem = paper
-          ? createNativeLibraryWorkspaceItem(paper, librarySettings?.storageDir)
+          ? createNativeLibraryWorkspaceItem(rememberPaper(paper), librarySettings?.storageDir)
           : null;
-
-        if (paper) {
-          setResolvedLibraryPapers((current) => (
-            current[paper.id] ? current : { ...current, [paper.id]: paper }
-          ));
-        }
 
         if (!workspaceItem) {
           const message = l('没有找到该引用对应的可打开 PDF', 'No openable PDF was found for this reference.');
@@ -1225,16 +1236,15 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         setStatusMessage(message);
       }
     },
-    [l, librarySettings?.storageDir, openTab, setError, setNativeLibraryItems, setSelectedLibraryItemId, setStatusMessage, workspaceItemMap],
+    [l, librarySettings?.storageDir, openTab, readPaperById, rememberPaper, setError, setNativeLibraryItems, setSelectedLibraryItemId, setStatusMessage, workspaceItemMap],
   );
 
   const handleOpenLibraryPaperFromShelf = useCallback(
     (paper: LiteraturePaper) => {
       setAttachmentRequest({ paperId: paper.id });
-      setResolvedLibraryPapers(current => ({ ...current, [paper.id]: paper }));
-      handleOpenNativeLibraryPaper(paper);
+      handleOpenNativeLibraryPaper(rememberPaper(paper));
     },
-    [handleOpenNativeLibraryPaper],
+    [handleOpenNativeLibraryPaper, rememberPaper],
   );
 
   const handleNotePaperClick = useCallback(
@@ -1246,10 +1256,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       }
 
       const openPaper = (paper: LiteraturePaper) => {
-        setResolvedLibraryPapers((current) => (
-          current[paper.id] ? current : { ...current, [paper.id]: paper }
-        ));
-        const workspaceItem = createNativeLibraryWorkspaceItem(paper, librarySettings?.storageDir);
+        const workspaceItem = createNativeLibraryWorkspaceItem(rememberPaper(paper), librarySettings?.storageDir);
 
         if (!workspaceItem) {
           const message = l('这篇文献缺少可打开的 PDF 附件', 'This paper has no openable PDF attachment');
@@ -1273,7 +1280,7 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       }
 
       try {
-        const paper = await getLibraryPaper(normalizedPaperId);
+        const paper = await readPaperById(normalizedPaperId);
 
         if (!paper || !openPaper(paper)) {
           const message = l('没有找到该引用对应的文献', 'No paper was found for this reference.');
@@ -1294,6 +1301,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
       librarySettings?.storageDir,
       notePaperCandidates,
       openTab,
+      readPaperById,
+      rememberPaper,
       setError,
       setNativeLibraryItems,
       setSelectedLibraryItemId,
@@ -1353,63 +1362,51 @@ function Reader({ workspaceActive = true }: ReaderProps) {
         });
         if (!proceed) { setTranslatedPdfAttachDraft(null); return; }
       }
-      const currentPaper = resolvedLibraryPapers[item.itemKey]
-        ?? await getLibraryPaper(item.itemKey).catch(() => null);
-      if (currentPaper) {
-        setResolvedLibraryPapers((current) => (
-          current[currentPaper.id] ? current : { ...current, [currentPaper.id]: currentPaper }
-        ));
-      }
-      const existingIds = new Set((currentPaper?.attachments ?? [])
-        .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF).map((attachment) => attachment.id));
-      const updatedPaper = await addLibraryAttachment({ paperId: item.itemKey, sourcePath, kind: ATTACHMENT_KIND_TRANSLATED_PDF, language });
-      setResolvedLibraryPapers((current) => ({ ...current, [updatedPaper.id]: updatedPaper }));
-      const refreshedItem = createNativeLibraryWorkspaceItem(updatedPaper, librarySettings?.storageDir);
-      if (refreshedItem) handleWorkspaceItemResolved(refreshedItem);
+      const { attachmentOutcome, ...updatedPaper } = await addLibraryAttachment({
+        paperId: item.itemKey, sourcePath, kind: ATTACHMENT_KIND_TRANSLATED_PDF, language,
+      });
       emitNativePaperUpdated(updatedPaper);
-      const duplicate = updatedPaper.attachments.some((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && existingIds.has(attachment.id));
-      setStatusMessage(duplicate
-        ? l('该译版已存在，可通过文献库中的“设置语言”修改', 'This translated PDF already exists. Use Set language in the library to update it.')
-        : l('已附加翻译版 PDF，可在阅读视图中启用 PDF 对照', 'Translated PDF attached. Enable PDF Compare in the reading view.'));
       setTranslatedPdfAttachDraft(null);
       setError('');
+      if (attachmentOutcome?.status === 'duplicate') {
+        const target = updatedPaper.attachments.find(attachment => attachment.id === attachmentOutcome.attachmentId);
+        if (target && await confirmAction({
+          title: l('这份译版已存在', 'This translated PDF already exists'),
+          description: target.fileName,
+          confirmLabel: l('设置这份译版的语言', 'Set language for this translated PDF'),
+        })) {
+          const paper = newestPaperSnapshot(latestPapers.current[updatedPaper.id], updatedPaper);
+          setTranslatedLanguageEditRequest({ paper, attachmentId: target.id });
+          useTabsStore.getState().setActiveTab(HOME_TAB_ID);
+        }
+      } else {
+        toast({ tone: 'success', message: l('已附加翻译版 PDF', 'Translated PDF attached') });
+      }
     } catch (nextError) {
       const message = nextError instanceof Error ? nextError.message : l('附加翻译版 PDF 失败', 'Failed to attach the translated PDF');
       setError(message);
       setStatusMessage(message);
       throw nextError;
     }
-  }, [translatedPdfAttachDraft, resolvedLibraryPapers, l, librarySettings?.storageDir, handleWorkspaceItemResolved, setError, setStatusMessage]);
+  }, [translatedPdfAttachDraft, l, setError, setStatusMessage]);
 
   // 文献库视图中附加/移除/改名 PDF 后，同步重映射阅读历史并热更新已打开的阅读标签页文档
   useEffect(() => {
-    const handleNativePaperUpdated = (event: Event) => {
-      const detail = (event as CustomEvent<NativePaperUpdatedEventDetail>).detail;
-
-      if (!detail?.paper) {
-        return;
-      }
-
-      const workspaceId = `native-library:${detail.paper.id}`;
-      const previous = workspaceItemMap.get(workspaceId);
-      if ((previous?.sourceRevision ?? 0) > (detail.paper.sourceRevision ?? 0)) return;
-
-      if (detail.pathMap && Object.keys(detail.pathMap).length > 0) {
-        remapPaperHistoryPaths(detail.pathMap, [`native-library:${detail.paper.id}`]);
-      }
-
-      setResolvedLibraryPapers((current) => ({ ...current, [detail.paper.id]: detail.paper }));
+    const unsubscribePapers = subscribeNativePaperSnapshots(paperReads, paper => {
+      const previous = latestPapers.current[paper.id];
+      if (rememberPaper(paper) !== paper) return false;
+      const workspaceId = `native-library:${paper.id}`;
       setNotePaperCandidates((current) => (
-        current.some((paper) => paper.id === detail.paper.id)
-          ? current.map((paper) => (paper.id === detail.paper.id ? detail.paper : paper))
+        current.some(row => row.id === paper.id)
+          ? current.map(row => row.id === paper.id ? newestPaperSnapshot(row, paper) : row)
           : current
       ));
 
-      const refreshedItem = createNativeLibraryWorkspaceItem(detail.paper, librarySettings?.storageDir);
+      const refreshedItem = createNativeLibraryWorkspaceItem(paper, librarySettings?.storageDir);
 
-      if (previous?.sourceRevision !== detail.paper.sourceRevision ||
-          previous?.sourcePaused !== detail.paper.sourcePaused ||
-          previous?.primaryAttachmentId !== refreshedItem?.primaryAttachmentId || !refreshedItem) {
+      if (previous?.sourceRevision !== paper.sourceRevision ||
+          previous?.sourcePaused !== paper.sourcePaused ||
+          previous?.primaryAttachmentId !== paper.primaryAttachmentId || !refreshedItem) {
         setLibraryPreviewStates(current => {
           const next = { ...current };
           delete next[workspaceId];
@@ -1421,29 +1418,30 @@ function Reader({ workspaceActive = true }: ReaderProps) {
           return next;
         });
       }
-      if (previous || readerTabs.some(tab => tab.documentId === workspaceId)) {
-        setNativeLibraryItems(current => {
-          const others = current.filter(item => item.workspaceId !== workspaceId);
-          return refreshedItem ? [refreshedItem, ...others] : others;
-        });
-      }
-    };
+      const isOpen = useTabsStore.getState().tabs.some(tab => tab.type === 'reader' && tab.documentId === workspaceId);
+      setNativeLibraryItems(current => {
+        if (!isOpen && !current.some(item => item.workspaceId === workspaceId)) return current;
+        const others = current.filter(item => item.workspaceId !== workspaceId);
+        return refreshedItem ? [refreshedItem, ...others] : others;
+      });
+      return true;
+    }, (id, paths) => remapPaperHistoryPaths(paths, [`native-library:${id}`]));
 
     const refreshOpenPapers = () => {
-      const ids = new Set(readerTabs.map(tab => tab.documentId).filter(id => id?.startsWith('native-library:')));
+      const ids = new Set(useTabsStore.getState().tabs.flatMap(tab =>
+        tab.type === 'reader' && tab.documentId.startsWith('native-library:') ? [tab.documentId] : []));
       for (const id of ids) {
-        void getLibraryPaper(id.slice('native-library:'.length)).then(paper => {
+        void paperReads.read(id.slice('native-library:'.length)).then(paper => {
           if (paper) emitNativePaperUpdated(paper);
         }).catch(() => undefined);
       }
     };
     window.addEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, refreshOpenPapers);
-    window.addEventListener(NATIVE_PAPER_UPDATED_EVENT, handleNativePaperUpdated);
     return () => {
       window.removeEventListener(EXTERNAL_LIBRARY_WRITE_EVENT, refreshOpenPapers);
-      window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, handleNativePaperUpdated);
+      unsubscribePapers();
     };
-  }, [librarySettings?.storageDir, readerTabs, setLibraryPreviewStates, setLibraryTranslationSnapshots, workspaceItemMap]);
+  }, [librarySettings?.storageDir, paperReads, rememberPaper, setLibraryPreviewStates, setLibraryTranslationSnapshots]);
 
   useEffect(() => {
     const handleOpenStandalonePdfEvent = () => {
@@ -1564,6 +1562,8 @@ function Reader({ workspaceActive = true }: ReaderProps) {
                 <LiteratureLibraryView
                   active={workspaceActive && activeTabId === HOME_TAB_ID}
                   onOpenPaper={handleOpenLibraryPaperFromShelf}
+                  translatedLanguageEditRequest={translatedLanguageEditRequest}
+                  onTranslatedLanguageEditHandled={clearTranslatedLanguageEdit}
                   mineruCacheDir={settings.mineruCacheDir}
                   autoLoadSiblingJson={settings.autoLoadSiblingJson}
                   showReadingHeatmap={settings.showLibraryReadingHeatmap}

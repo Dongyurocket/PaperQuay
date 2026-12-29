@@ -1,7 +1,9 @@
+import { translatedLanguageLabel, translatedLayoutLabel } from '../../utils/translatedPdfLabels';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Copy, FileText, Languages, FileType } from 'lucide-react';
 import type { LiteraturePaper } from '../../types/library';
 import { localPathsExist, revealLocalPath } from '../../services/desktop';
+import { isSideBySideTranslatedAttachment } from '../../utils/libraryPaper';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import type { MenuEntry } from '../../ui/menu';
 import { toast } from '../../ui/toast';
@@ -39,6 +41,7 @@ export function usePaperFileLocationMenu({
   storageDir,
   mineruCacheDir,
   autoLoadSiblingJson,
+  includeAllTranslations,
   workspaceItem,
   mineruPath,
   l,
@@ -82,7 +85,7 @@ export function usePaperFileLocationMenu({
 
     void resolvePaperFileLocationsOnDisk(
       paper,
-      { storageDir, mineruCacheDir, autoLoadSiblingJson, workspaceItem, mineruPath },
+      { storageDir, mineruCacheDir, autoLoadSiblingJson, includeAllTranslations, workspaceItem, mineruPath },
       localPathsExist,
     )
       .then((locations) => {
@@ -100,7 +103,7 @@ export function usePaperFileLocationMenu({
       cancelled = true;
       window.removeEventListener(RESIZE_END_EVENT, flushPendingState);
     };
-  }, [active, autoLoadSiblingJson, mineruCacheDir, paper, storageDir, workspaceItem, mineruPath]);
+  }, [active, autoLoadSiblingJson, includeAllTranslations, mineruCacheDir, paper, storageDir, workspaceItem, mineruPath]);
 
   return useMemo(() => {
     if (!active || !paper) {
@@ -168,12 +171,14 @@ export function usePaperFileLocationMenu({
     ];
 
     for (const location of translated) {
+      const attachment = paper.attachments.find(item => location.id === 'translated-pdf:' + item.id);
+      if (!attachment) continue;
+      const details = [attachment.fileName, translatedLanguageLabel(attachment.language, l),
+        translatedLayoutLabel(isSideBySideTranslatedAttachment(attachment) ? 'sbs' : 'standard', l)].join(' · ');
       entries.push(revealItem(
         `reveal-${location.id}`,
         location,
-        location.language
-          ? l(`在文件夹中显示译版 PDF（${location.language}）`, `Show Translated PDF (${location.language}) in Folder`)
-          : l('在文件夹中显示译版 PDF', 'Show Translated PDF in Folder'),
+        l(`在文件夹中显示译版 PDF（${details}）`, `Show Translated PDF (${details}) in Folder`),
         <Languages className={ICON_CLASS} strokeWidth={1.9} />,
       ));
     }

@@ -346,6 +346,11 @@ export type PaperListSummary = Pick<
   | 'publication'
   | 'itemType'
   | 'tier'
+  | 'primaryAttachmentId'
+  | 'sourceRevision'
+  | 'sourcePaused'
+  | 'sourceStatus'
+  | 'candidateAttachmentIds'
   | 'importedAt'
   | 'updatedAt'
   | 'lastReadAt'
@@ -647,6 +652,13 @@ export interface AddAttachmentRequest {
   deleteReplacedFile?: boolean;
 }
 
+export interface AddAttachmentResult extends LiteraturePaper {
+  attachmentOutcome?: {
+    status: 'added' | 'duplicate' | 'replaced';
+    attachmentId: string;
+  };
+}
+
 export interface TranslatedPdfLanguageChange {
   paperId: string;
   attachmentId: string;
@@ -715,6 +727,14 @@ export interface AttachmentChangePreview {
   before: Record<string, unknown>;
   after: Record<string, unknown>;
   affectedFiles: AttachmentPreviewFile[];
+  duplicateAttachmentId?: string;
+  affectedAttachments?: Array<{
+    attachmentId: string;
+    fileName: string;
+    disposition: string;
+    beforeTranslation: { language: string | null; variant: 'standard' | 'sbs' } | null;
+    afterTranslation: { language: string | null; variant: 'standard' | 'sbs' } | null;
+  }>;
   affectedLocators: Array<Record<string, unknown>> | Record<string, unknown>;
   affectedJobs: Array<Record<string, unknown>> | Record<string, unknown>;
   warnings: string[];

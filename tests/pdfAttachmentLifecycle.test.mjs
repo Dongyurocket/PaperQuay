@@ -136,6 +136,38 @@ async function createSamplePdf(filePath, pageCount = 1) {
   return bytes;
 }
 
+test('duplicate translation preview identifies a unique edition using stored or probed hashes', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pq-duplicate-translation-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sourcePath = path.join(root, 'candidate.pdf');
+  const different = path.join(root, 'other.pdf');
+  await createSamplePdf(sourcePath, 1);
+  await createSamplePdf(different, 2);
+  const historical = path.join(root, 'legacy.pdf');
+  await fs.copyFile(sourcePath, historical);
+  const hash = (await require('../electron/backend/utils.cjs').hashFile(sourcePath)).toUpperCase();
+  const legacy = { id: 'legacy', paperId: 'p', kind: 'translated-pdf', storedPath: historical, contentHash: '' };
+  const paper = { id: 'p', updatedAt: 7, attachments: [
+    { ...legacy, id: 'other', storedPath: different }, legacy,
+  ] };
+  const context = { store: { getPaper: () => paper, loadSettings: () => ({}) }, appPaths: { dataDir: root } };
+  async function duplicate(action = 'attach-translation') {
+    const before = structuredClone(paper);
+    const preview = await previewAttachmentChange(context, { paperId: 'p', action, sourcePath, importMode: 'keep' });
+    assert.deepEqual(preview.blockedReasons, ['DUPLICATE_CONTENT']);
+    assert.deepEqual(paper, before);
+    return preview.duplicateAttachmentId;
+  }
+  assert.equal(await duplicate(), 'legacy');
+  assert.equal(await duplicate('attach-version'), undefined);
+  paper.attachments.push({ ...legacy, id: 'second', contentHash: hash });
+  assert.equal(await duplicate(), undefined);
+  legacy.kind = 'supplementary-pdf';
+  assert.equal(await duplicate(), 'second');
+  paper.attachments.pop();
+  assert.equal(await duplicate(), undefined);
+});
+
 test('previewVersion includes sourcePaused & sourceStatus, preserves unknown-not-zero, and checks uppercase duplicate hashes', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pq-preview-token-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

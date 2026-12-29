@@ -3,6 +3,7 @@ import { emitRagIndexStatusUpdated } from './ragIndexStatus.ts';
 import { listen } from '../platform/electron/event';
 import type {
   AddAttachmentRequest,
+  AddAttachmentResult,
   AttachmentChangePreview,
   AttachmentChangePreviewRequest,
   AuthorAlias,
@@ -543,9 +544,9 @@ export async function previewLibraryAttachmentChange(
 
 export async function addLibraryAttachment(
   request: AddAttachmentRequest,
-): Promise<LiteraturePaper> {
+): Promise<AddAttachmentResult> {
   try {
-    return await invoke<LiteraturePaper>('library_add_attachment', { request });
+    return await invoke<AddAttachmentResult>('library_add_attachment', { request });
   } catch (error) {
     throw new Error(toErrorMessage(error, '添加附件失败'));
   }

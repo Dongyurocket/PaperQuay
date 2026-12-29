@@ -29,16 +29,15 @@ export function isSideBySideTranslatedAttachment(
   if (attachment.kind !== ATTACHMENT_KIND_TRANSLATED_PDF) {
     return false;
   }
-  if (attachment.variant === 'sbs') {
+  const variant = attachment.variant?.trim().toLowerCase();
+  if (variant === 'sbs' || variant === 'side-by-side') {
     return true;
   }
-  if (attachment.variant === 'standard' || attachment.variant === 'default') {
+  if (variant === 'standard' || variant === 'default') {
     return false;
   }
-  const target = [attachment.fileName, attachment.storedPath, attachment.originalPath]
-    .filter((value): value is string => Boolean(value && value.trim()))
-    .join(' ');
-  return SIDE_BY_SIDE_ATTACHMENT_PATTERN.test(target);
+  return [attachment.fileName, attachment.storedPath, attachment.originalPath].some(value =>
+    SIDE_BY_SIDE_ATTACHMENT_PATTERN.test(value?.trim().split(/[\\/]/).pop() ?? ''));
 }
 
 function cleanPath(value: string | null | undefined): string {

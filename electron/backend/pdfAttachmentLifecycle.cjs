@@ -9,7 +9,7 @@ const { comparablePath } = require('../shared/pathUtils.cjs');
 const { buildImportedAttachmentFileName } = require('../shared/libraryDomain.cjs');
 const { isRealManagedFilePath } = require('./pdfAssetGovernance.cjs');
 const { normalizeOwnership } = require('./pdfAttachmentStore.cjs');
-const { resolveTranslatedPdfStorageDir } = require('./translatedPdfAttachments.cjs');
+const { resolveTranslatedPdfStorageDir, translationMetadata } = require('./translatedPdfAttachments.cjs');
 const { changeRoles, imports, requireChange, resolvePrimaryPdfState: resolveRawPrimaryPdfState } = require('./originalPdfAttachments.cjs');
 const { invalidateAttachmentAvailability } = require('./libraryAttachmentAvailability.cjs');
 const { withPdfAssetRenameLock } = require('./pdfAssetRenameExecutor.cjs');
@@ -548,6 +548,8 @@ function buildAffectedAttachments({
     pageCount: Number.isFinite(item.pageCount) ? Number(item.pageCount) : null,
     ownership: normalizeOwnership(item.ownership),
     disposition,
+    beforeTranslation: translationMetadata(beforeMap.get(item.id)),
+    afterTranslation: translationMetadata(afterMap.get(item.id)),
   });
 
   for (const afterItem of afterAttachments) {
@@ -673,6 +675,7 @@ async function planChange(context, request, timestamp) {
   let after = before;
   let attachments = paper.attachments;
   let candidate;
+  let duplicateAttachmentId;
   let old;
   let root;
   try {
@@ -740,13 +743,24 @@ async function planChange(context, request, timestamp) {
           root = storageRoot(context, settings, action);
           requireChange(!pathPolicy || pathPolicy.isWriteAllowed(path.join(root, 'probe.pdf')), 'PATH_NOT_AUTHORIZED');
         }
-        const candidateHash = String(candidate.contentHash || '').toLowerCase();
+        const matchedTranslations = [];
+        let probedDuplicate = false;
         for (const item of attachments) {
-          if (!item.contentHash && !item.missing && item.storedPath) {
+          let hash = String(item.contentHash || '').trim().toLowerCase();
+          if (!hash && !item.missing && item.storedPath) {
             const other = await inspectFile(item.storedPath, pathPolicy, false).catch(() => null);
-            requireChange(String(other?.contentHash || '').toLowerCase() !== candidateHash, 'DUPLICATE_CONTENT');
+            hash = other?.contentHash;
+            if (hash === candidate.contentHash) {
+              probedDuplicate = true;
+              if (action !== 'attach-translation') break;
+            }
+          }
+          if (action === 'attach-translation' && item.kind === 'translated-pdf' && hash === candidate.contentHash) {
+            matchedTranslations.push(item.id);
           }
         }
+        if (matchedTranslations.length === 1) duplicateAttachmentId = matchedTranslations[0];
+        requireChange(!probedDuplicate, 'DUPLICATE_CONTENT');
       }
     }
     const incoming = candidate && {
@@ -822,10 +836,15 @@ async function planChange(context, request, timestamp) {
       before,
       after,
       affectedFiles,
+      affectedAttachments: buildAffectedAttachments({
+        beforeAttachments: paper.attachments, afterAttachments: attachments, action, attachmentId,
+        removalAttachmentId: target?.id, deletedFile: deleting,
+      }),
       affectedLocators,
       affectedJobs,
       warnings,
       blockedReasons,
+      ...(duplicateAttachmentId && blockedReasons.includes('DUPLICATE_CONTENT') ? { duplicateAttachmentId } : {}),
       expectedUpdatedAt,
       previewVersion,
     },

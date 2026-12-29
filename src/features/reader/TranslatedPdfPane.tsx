@@ -1,3 +1,4 @@
+import { pdfOptionValue, type ReaderPdfOption } from './documentReaderPdfOptions';
 import { zoomValue } from './readerPdfViewState';
 import { Button, IconButton } from '../../ui/button';
 import { Menu } from '../../ui/menu';
@@ -21,10 +22,11 @@ interface TranslatedPdfPaneProps {
   /** 译版 PDF 本地路径；为空时渲染附加引导空状态 */
   translatedPdfPath: string;
   fileName?: string;
+  variantLabel?: string;
   scrollPosition?: PdfScrollPosition;
   onScrollPositionChange?: (position: PdfScrollPosition) => void;
-  translatedPdfVariants?: Array<{ path: string; label: string }>;
-  onTranslatedPdfVariantChange?: (path: string) => void;
+  translatedPdfVariants?: Array<Omit<ReaderPdfOption, 'title'> & { title?: string }>;
+  onTranslatedPdfVariantChange?: (value: string) => void;
   /** 来自原版 PDF 栏的页码同步信号 */
   pageSyncSignal?: { context: string; page: number; token: number } | null;
   syncEnabled: boolean;
@@ -55,6 +57,7 @@ export default function TranslatedPdfPane({
   attachmentId,
   translatedPdfPath,
   fileName = '',
+  variantLabel,
   scrollPosition,
   onScrollPositionChange,
   translatedPdfVariants = [],
@@ -165,7 +168,7 @@ export default function TranslatedPdfPane({
           <BookCopy className="h-3.5 w-3.5 shrink-0 text-[var(--pq-success)]" strokeWidth={1.9} />
           <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
             <span className="pq-translated-pane-title min-w-0 truncate text-[11px] font-semibold text-[var(--pq-text-muted)]">
-              {l('译版 PDF', 'Translated PDF')}
+              {variantLabel || l('译版 PDF', 'Translated PDF')}
             </span>
             {fileName ? (
               <span
@@ -187,10 +190,10 @@ export default function TranslatedPdfPane({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {translatedPdfVariants.length > 1 && (
-            <select value={translatedPdfPath} onChange={event => onTranslatedPdfVariantChange?.(event.target.value)}
+            <select value={pdfOptionValue({ attachmentId, path: translatedPdfPath })} onChange={event => onTranslatedPdfVariantChange?.(event.target.value)}
               aria-label={l('选择译版 PDF', 'Select translated PDF')}
               className="pq-input h-[var(--pq-control-md)] max-w-28 px-1.5 text-[11px] [@container_translatedheader_(max-width:439px)]:hidden">
-              {translatedPdfVariants.map(variant => <option key={variant.path} value={variant.path}>{variant.label}</option>)}
+              {translatedPdfVariants.map(variant => <option key={pdfOptionValue(variant)} value={pdfOptionValue(variant)}>{[variant.label, variant.title].filter(Boolean).join(' · ')}</option>)}
             </select>
           )}
           <IconButton onClick={handleZoomOut} aria-label={l('缩小', 'Zoom out')}><Minus className="h-4 w-4" /></IconButton>
@@ -212,8 +215,9 @@ export default function TranslatedPdfPane({
               { id: 'sync', label: l('滚动同步', 'Sync scroll'), checked: syncEnabled, onSelect: () => onSyncEnabledChange(!syncEnabled) },
               { id: 'fit', label: l('适合页面', 'Fit page'), onSelect: handleFitPage },
               ...(translatedPdfVariants.length > 1 ? translatedPdfVariants.map(variant => ({
-                id: variant.path, label: variant.label, checked: translatedPdfPath === variant.path,
-                onSelect: () => onTranslatedPdfVariantChange?.(variant.path),
+                id: pdfOptionValue(variant), label: [variant.label, variant.title].filter(Boolean).join(' · '),
+                checked: pdfOptionValue({ attachmentId, path: translatedPdfPath }) === pdfOptionValue(variant),
+                onSelect: () => onTranslatedPdfVariantChange?.(pdfOptionValue(variant)),
               })) : []),
             ]} />}
         </div>

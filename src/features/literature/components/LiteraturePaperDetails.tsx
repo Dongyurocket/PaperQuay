@@ -73,6 +73,7 @@ interface LiteraturePaperDetailsProps {
   attachmentRebuild: AttachmentRebuild;
   attachmentIntent?: AttachmentIntent;
   onAttachmentIntent: (intent?: AttachmentIntent) => void;
+  onLanguageChanged?: (paperId: string) => void;
   onAttachmentRefresh: () => Promise<void>;
   demoMode?: boolean;
   onRetainPdfChanged?: () => void;
@@ -237,6 +238,7 @@ export default function LiteraturePaperDetails({
   attachmentRebuild,
   attachmentIntent,
   onAttachmentIntent,
+  onLanguageChanged,
   onAttachmentRefresh,
   demoMode,
   onRetainPdfChanged,
@@ -592,9 +594,9 @@ export default function LiteraturePaperDetails({
 
   const original = paper && primaryPdf(paper);
   const canProcess = Boolean(original && !original.missing);
-  const translatedAction = (action: AttachmentIntent['action']) => {
+  const translatedAction = (action: AttachmentIntent['action'], attachmentId?: string) => {
     if (!paper || demoMode || saving) return;
-    onAttachmentIntent({ paperId: paper.id, action, attachmentId: translatedPdf?.attachment.id });
+    onAttachmentIntent({ paperId: paper.id, action, attachmentId });
   };
 
   const toggleFavorite = async () => {
@@ -774,9 +776,9 @@ export default function LiteraturePaperDetails({
             onSetRagMembership={onSetRagMembership}
             onIndexPaperRag={canProcess ? onIndexPaperRag : undefined}
             onGenerateTranslatedPdf={canProcess ? onGenerateTranslatedPdf : undefined}
-            onAttachTranslatedPdf={() => translatedAction(translatedPdf ? 'replace-translation' : 'attach-translation')}
-            onRemoveTranslatedPdf={() => translatedAction('remove')}
-            onSetTranslatedPdfLanguage={() => translatedAction('update-translation')}
+            onAttachTranslatedPdf={(_paper, id) => translatedAction(id ? 'replace-translation' : 'attach-translation', id)}
+            onRemoveTranslatedPdf={(_paper, id) => translatedAction('remove', id)}
+            onSetTranslatedPdfLanguage={id => translatedAction('update-translation', id)}
             onNormalizeTranslatedPdfNames={onNormalizeTranslatedPdfNames}
           />}
 
@@ -856,6 +858,7 @@ export default function LiteraturePaperDetails({
             canRebuild={Boolean(ragIndexAvailable && !ragIndexRunning && !ragIndexing && actionState?.status !== 'running')}
             intent={attachmentIntent}
             onHandled={() => onAttachmentIntent(undefined)}
+            onLanguageChanged={onLanguageChanged}
             onRefresh={onAttachmentRefresh}
           />
 

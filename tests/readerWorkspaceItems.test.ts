@@ -17,7 +17,8 @@ test('Reader resolves workspace items on demand instead of loading the full libr
 
   // 持久化标签页按 id 单条查询。
   assert.equal(source.includes('workspaceId.slice(\'native-library:\'.length)'), true);
-  assert.equal(source.includes('getLibraryPaper(paperId)'), true);
+  assert.equal(source.includes('readPaperById(paperId)'), true);
+  assert.equal(source.includes('createPaperSnapshotReads(getLibraryPaper)'), true);
 
   // 全库候选只在助手侧栏打开后按需加载，不再挂载时拉取。
   assert.equal(source.includes('showReaderAssistantSidebar || notePaperCandidatesRequestedRef.current'), true);

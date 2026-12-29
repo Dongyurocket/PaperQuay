@@ -830,7 +830,7 @@ export function usePdfNamingSync({
   refreshLibrary?: () => Promise<void> | void;
   setStatusMessage?: (message: string) => void;
 }) {
-  const [prompt, setPrompt] = useState<PdfNamingSyncPrompt | null>(null);
+  const [prompts, setPrompts] = useState<PdfNamingSyncPrompt[]>([]);
   const settingsRef = useRef(librarySettings);
   const localeRef = useRef(l);
   const refreshLibraryRef = useRef(refreshLibrary);
@@ -869,12 +869,12 @@ export function usePdfNamingSync({
       const attachmentIds = getRenameableAttachmentIds(plan);
       if (plan.renameCount <= 0 || attachmentIds.length === 0) return;
       if (policy === 'prompt') {
-        setPrompt({
-          paperIds: ids,
-          ...(scope.roles ? { roles: scope.roles } : {}),
-          renameCount: plan.renameCount,
-          kind,
-        });
+        const next = { paperIds: ids, ...(scope.roles ? { roles: scope.roles } : {}), renameCount: plan.renameCount, kind };
+        const sameScope = (pending: PdfNamingSyncPrompt) =>
+          pending.kind === kind && pending.paperIds.length === ids.length && pending.paperIds.every(id => ids.includes(id));
+        setPrompts(current => current.some(sameScope)
+          ? current.map(pending => sameScope(pending) ? next : pending)
+          : [...current, next]);
         return;
       }
       if (!plan.planHash) return;
@@ -923,10 +923,10 @@ export function usePdfNamingSync({
     }
   }, [demoMode]);
 
-  const dismissPrompt = useCallback(() => setPrompt(null), []);
+  const dismissPrompt = useCallback(() => setPrompts(current => current.slice(1)), []);
 
   return {
-    prompt,
+    prompt: prompts[0] ?? null,
     runSync,
     dismissPrompt,
   };

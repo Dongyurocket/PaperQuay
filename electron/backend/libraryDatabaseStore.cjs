@@ -26,6 +26,7 @@ const {
   ensureGraphRelationSchema,
 } = require('./graphRelationStore.cjs');
 
+const { assertTranslationCombinations } = require('./translatedPdfAttachments.cjs');
 const pdfStore = require('./pdfAttachmentStore.cjs');
 
 const LIBRARY_SCHEMA_VERSION = 3;
@@ -1701,7 +1702,7 @@ function commitAttachmentRenameInDb(db, input = {}) {
         paperKey,
         assetId,
         bindingRole,
-        existingBinding.language ?? row.language ?? null,
+        row.language ?? null,
         existingBinding.derivedFromAssetId ?? null,
         nextFileName,
         preservedOriginalFilename,
@@ -3692,10 +3693,18 @@ function createLibraryDatabaseStore(appPaths, helpers) {
           changedPaperIds.add(change.paperId);
         }
 
-        for (const paperId of changedPaperIds) updatePaper.run(now, paperId);
+        const changedIds = new Set(changes.filter(change => change.expectedLanguage !== change.language)
+          .map(change => change.attachmentId));
+        const papers = [];
+        for (const paperId of changedPaperIds) {
+          updatePaper.run(now, paperId);
+          const paper = getPaperFromDb(db, paperId);
+          assertTranslationCombinations(paper.attachments, changedIds);
+          papers.push(paper);
+        }
         return {
-          changedCount: changes.filter((change) => change.expectedLanguage !== change.language).length,
-          papers: [...changedPaperIds].map((paperId) => getPaperFromDb(db, paperId)),
+          changedCount: changedIds.size,
+          papers,
         };
       });
     },

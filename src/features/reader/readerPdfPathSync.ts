@@ -141,6 +141,8 @@ function pdfVariantsChanged(
       || left[i]?.label !== right[i]?.label
       || left[i]?.path !== right[i]?.path
       || left[i]?.name !== right[i]?.name
+      || left[i]?.language !== right[i]?.language
+      || left[i]?.variant !== right[i]?.variant
       || left[i]?.role !== right[i]?.role
     ) {
       return true;
@@ -306,7 +308,8 @@ export function computeReaderPathHotSync(
   const nextTranslated = incomingDocument.translatedPdfPath?.trim() ?? '';
 
   const localChanged = Boolean(nextLocal && prevLocal !== nextLocal);
-  const translatedChanged = prevTranslated !== nextTranslated;
+  const translatedChanged = prevTranslated !== nextTranslated ||
+    currentDocument.translatedAttachmentId !== incomingDocument.translatedAttachmentId;
   const attachmentNameChanged =
     (incomingDocument.attachmentFilename ?? '') !== (currentDocument.attachmentFilename ?? '');
   const variantsDidChange = pdfVariantsChanged(currentDocument.pdfVariants, incomingDocument.pdfVariants);
@@ -342,6 +345,7 @@ export function computeReaderPathHotSync(
     ...currentDocument,
     ...(nextLocal ? { localPdfPath: incomingDocument.localPdfPath } : {}),
     translatedPdfPath: incomingDocument.translatedPdfPath,
+    translatedAttachmentId: incomingDocument.translatedAttachmentId,
     ...(incomingDocument.attachmentFilename !== undefined
       ? { attachmentFilename: incomingDocument.attachmentFilename }
       : {}),
@@ -351,6 +355,17 @@ export function computeReaderPathHotSync(
   };
 
   if (incomingDocument.activeAttachmentId) {
+    const filesChanged = identityChanged || localChanged || currentDocument.pdfVariants?.some(previous => {
+      const next = incomingDocument.pdfVariants?.find(entry => entry.attachmentId === previous.attachmentId);
+      return !next || next.path !== previous.path || next.contentHash !== previous.contentHash || next.pageCount !== previous.pageCount;
+    });
+    if (!filesChanged) {
+      return {
+        changed: true, nextDocument: incomingDocument, nextPdfPath: currentPdfPath, nextPdfSource: currentPdfSource,
+        nextSummarySourceKey: currentSummarySourceKey, nextScrollPositions: scrollPositions,
+        nextReadingHeatmaps: readingHeatmaps, pathMap,
+      };
+    }
     const history = attachmentHistory({
       document: currentDocument, pdfScrollPositions: scrollPositions, pdfReadingHeatmaps: readingHeatmaps,
     }, incomingDocument);
@@ -358,7 +373,8 @@ export function computeReaderPathHotSync(
       changed: true,
       nextDocument: incomingDocument,
       nextPdfPath: nextLocal,
-      nextPdfSource: nextLocal ? { kind: 'local-path' as const, path: nextLocal } : null,
+      nextPdfSource: !identityChanged && !localChanged ? currentPdfSource
+        : nextLocal ? { kind: 'local-path' as const, path: nextLocal } : null,
       nextSummarySourceKey: identityChanged ? '' : remapPaperSummarySourceKey(currentSummarySourceKey, mapPath),
       nextScrollPositions: history.pdfScrollPositions,
       nextReadingHeatmaps: history.pdfReadingHeatmaps,

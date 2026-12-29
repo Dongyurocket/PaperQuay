@@ -1,3 +1,4 @@
+import { translatedLanguageLabel, translatedLayoutLabel } from '../../../utils/translatedPdfLabels';
 import type { ParagraphTranslationLookup, ParagraphTranslationStatus } from '../paragraphTranslationStatus';
 import { subscribeTranslationCacheChanges } from '../../reader/readerTranslationCache';
 import { useEffect, useMemo, useState } from 'react';
@@ -7,6 +8,7 @@ import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Menu, type MenuEntry } from '../../../ui/menu';
 import { revealLocalPath } from '../../../services/desktop';
 import { toast } from '../../../ui/toast';
+import { isSideBySideTranslatedAttachment, resolveAttachmentPdfPath } from '../../../utils/libraryPaper';
 import { paperTranslatedPdfAttachment } from '../literatureUi';
 import { getPaperTaskProgress } from '../paperTaskProgress';
 import { ragStatusLabel } from '../ragActions';
@@ -31,9 +33,9 @@ interface PaperDetailsStatusBarProps {
   onRequestExcludeRag?: (paper: LiteraturePaper) => void;
   onIndexPaperRag?: (paper: LiteraturePaper) => void;
   onGenerateTranslatedPdf?: (paper: LiteraturePaper) => void;
-  onAttachTranslatedPdf?: (paper: LiteraturePaper) => void;
-  onRemoveTranslatedPdf?: (paper: LiteraturePaper) => void;
-  onSetTranslatedPdfLanguage?: () => void;
+  onAttachTranslatedPdf?: (paper: LiteraturePaper, attachmentId?: string) => void;
+  onRemoveTranslatedPdf?: (paper: LiteraturePaper, attachmentId: string) => void;
+  onSetTranslatedPdfLanguage?: (attachmentId: string) => void;
   onNormalizeTranslatedPdfNames?: (paper: LiteraturePaper) => void;
 }
 
@@ -251,22 +253,34 @@ export default function PaperDetailsStatusBar({
       disabled: !onGenerateTranslatedPdf || anyTaskRunning,
       onSelect: () => onGenerateTranslatedPdf?.(paper),
     },
-    {
-      id: 'attach-translated-pdf',
-      label: translatedPdf ? l('替换译版 PDF', 'Replace Translated PDF') : l('附加译版 PDF', 'Attach Translated PDF'),
-      icon: <FilePlus2 className="h-4 w-4" />,
-      disabled: !onAttachTranslatedPdf,
+    ...(!translatedPdf ? [{
+      id: 'attach-translated-pdf', label: l('附加译版 PDF', 'Attach Translated PDF'),
+      icon: <FilePlus2 className="h-4 w-4" />, disabled: !onAttachTranslatedPdf,
       onSelect: () => onAttachTranslatedPdf?.(paper),
-    },
-    ...(translatedPdf ? [
-      { id: 'set-translated-language', label: l('设置译版语言', 'Set Translation Language'), icon: <Languages className="h-4 w-4" />, onSelect: () => onSetTranslatedPdfLanguage?.() },
-      { id: 'normalize-translated-pdf-name', label: l('规范化译版文件名…', 'Normalize Translated PDF Filename…'), icon: <FileText className="h-4 w-4" />, disabled: !onNormalizeTranslatedPdfNames, onSelect: () => onNormalizeTranslatedPdfNames?.(paper) },
-      { id: 'show-translated-pdf', label: l('在文件夹中显示', 'Show in Folder'), icon: <FileText className="h-4 w-4" />, onSelect: async () => {
-        const result = await revealLocalPath(translatedPdf.path);
-        if (!result.ok) toast({ tone: 'error', message: l('无法打开译版 PDF 所在位置', 'Could not reveal the translated PDF'), description: result.message ?? translatedPdf.path });
-      } },
-      { id: 'remove-translated-pdf', label: l('移除译版 PDF', 'Remove Translated PDF'), icon: <FileText className="h-4 w-4" />, tone: 'danger' as const, disabled: !onRemoveTranslatedPdf, onSelect: () => onRemoveTranslatedPdf?.(paper) },
-    ] : []),
+    }] : []),
+    ...paper.attachments.filter(item => item.kind === 'translated-pdf').flatMap((item): MenuEntry[] => {
+      const path = resolveAttachmentPdfPath(item, { storageDir });
+      const hint = [translatedLanguageLabel(item.language, l),
+        translatedLayoutLabel(isSideBySideTranslatedAttachment(item) ? 'sbs' : 'standard', l), item.fileName].join(' · ');
+      return [
+        { id: 'replace-translation-' + item.id, label: l('替换译版 PDF', 'Replace Translated PDF'), hint,
+          icon: <FilePlus2 className="h-4 w-4" />, disabled: !onAttachTranslatedPdf,
+          onSelect: () => onAttachTranslatedPdf?.(paper, item.id) },
+        { id: 'set-translated-language-' + item.id, label: l('设置译版语言', 'Set Translation Language'), hint,
+          icon: <Languages className="h-4 w-4" />, disabled: !onSetTranslatedPdfLanguage,
+          onSelect: () => onSetTranslatedPdfLanguage?.(item.id) },
+        { id: 'show-translation-' + item.id, label: l('在文件夹中显示', 'Show in Folder'), hint,
+          icon: <FileText className="h-4 w-4" />, disabled: !path || item.missing, onSelect: async () => {
+            const result = await revealLocalPath(path);
+            if (!result.ok) toast({ tone: 'error', message: l('无法打开译版 PDF 所在位置', 'Could not reveal the translated PDF'), description: result.message ?? path });
+          } },
+        { id: 'remove-translation-' + item.id, label: l('移除译版 PDF', 'Remove Translated PDF'), hint,
+          icon: <FileText className="h-4 w-4" />, tone: 'danger', disabled: !onRemoveTranslatedPdf,
+          onSelect: () => onRemoveTranslatedPdf?.(paper, item.id) },
+      ];
+    }),
+    ...(translatedPdf ? [{ id: 'normalize-translated-pdf-name', label: l('规范化译版文件名…', 'Normalize Translated PDF Filename…'),
+      icon: <FileText className="h-4 w-4" />, disabled: !onNormalizeTranslatedPdfNames, onSelect: () => onNormalizeTranslatedPdfNames?.(paper) }] : []),
   ];
 
   const parseEntries: MenuEntry[] = [
@@ -278,14 +292,8 @@ export default function PaperDetailsStatusBar({
     ...(overviewDone ? [{ id: 'view-overview', label: l('查看概览', 'View overview'), onSelect: () => onViewOverview?.() }] : []),
     { id: 'generate-overview', label: overviewDone ? l('重新生成概览', 'Regenerate overview') : l('生成概览', 'Generate overview'), disabled: anyTaskRunning || !onGenerateSummary, onSelect: () => onGenerateSummary?.(paper) },
   ];
-  const language = translatedPdf?.attachment.language;
-  let translationLabel = l('译版 PDF', 'Translated PDF');
-  if (language) {
-    try {
-      const name = new Intl.DisplayNames([l('zh-CN', 'en')], { type: 'language' }).of(language);
-      if (name) translationLabel += ` · ${name}`;
-    } catch { /* Older attachments may contain free-form language labels. */ }
-  }
+  const translationLabel = [l('译版 PDF', 'Translated PDF'),
+    translatedPdf && translatedLanguageLabel(translatedPdf.attachment.language, l)].filter(Boolean).join(' · ');
   return (
     <div className="rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] p-2.5">
       <div className="flex flex-wrap items-center gap-1.5">

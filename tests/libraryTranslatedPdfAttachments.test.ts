@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -114,6 +114,13 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     assert.equal(firstAttachment.language, 'zh-CN');
     assert.equal(existsSync(firstAttachment.storedPath), true);
     assert.equal(readFileSync(firstAttachment.storedPath, 'utf8'), '%PDF-1.7\ntranslated-v1\n');
+    assert.deepEqual(firstUpdate.attachmentOutcome, { status: 'added', attachmentId: firstAttachment.id });
+    const sameFileRequest = {
+      paperId: 'paper-translated', sourcePath: firstSourcePath, replaceAttachmentId: firstAttachment.id,
+    };
+    const sameFile = await commands.library_add_attachment({ request: sameFileRequest });
+    assert.equal(sameFile.attachments.find((item) => item.id === firstAttachment.id)?.language, 'zh-CN');
+    assert.equal(sameFile.updatedAt, firstUpdate.updatedAt);
     const duplicateUpdate = await commands.library_add_attachment({
       request: {
         paperId: 'paper-translated',
@@ -123,6 +130,7 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     });
     assert.equal(duplicateUpdate.attachments.filter((item: AttachmentResult) => item.kind === 'translated-pdf').length, 1);
     assert.equal(duplicateUpdate.attachments.find((item: AttachmentResult) => item.kind === 'translated-pdf')?.id, firstAttachment.id);
+    assert.deepEqual(duplicateUpdate.attachmentOutcome, { status: 'duplicate', attachmentId: firstAttachment.id });
     await assert.rejects(commands.library_remove_attachment({
       request: { attachmentId: 'att-primary', deleteFile: true },
     }), /Only translated-pdf attachments can be removed/);
@@ -142,6 +150,11 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     assert.equal(translatedAttachments.length, 2);
     const latestTranslation = translatedAttachments.find((item) => item.id !== firstAttachment.id);
     assert.ok(latestTranslation);
+    assert.deepEqual(secondUpdate.attachmentOutcome, { status: 'added', attachmentId: latestTranslation.id });
+    assert.equal(latestTranslation.language, 'und');
+    await assert.rejects(commands.library_add_attachment({ request: {
+      ...sameFileRequest, language: null,
+    } }), { code: 'TRANSLATION_CONFLICT' });
     assert.notEqual(latestTranslation.storedPath, firstAttachment.storedPath);
     assert.equal(existsSync(firstAttachment.storedPath), true);
     assert.equal(existsSync(latestTranslation.storedPath), true);
@@ -156,6 +169,20 @@ test('translated PDF attachments can be added, replaced, and removed', async () 
     );
     assert.equal(existsSync(latestTranslation.storedPath), false);
     assert.equal(existsSync(firstAttachment.storedPath), true);
+    const future = Date.now() + 60_000;
+    const db = store.getDatabase();
+    db.prepare('UPDATE papers SET updated_at = ? WHERE id = ?').run(future, 'paper-translated');
+    const cleared = await commands.library_add_attachment({ request: { ...sameFileRequest, language: null } });
+    assert.deepEqual(cleared.attachmentOutcome, { status: 'replaced', attachmentId: firstAttachment.id });
+    assert.equal(cleared.updatedAt, future + 1);
+    assert.equal(cleared.sourceRevision, firstUpdate.sourceRevision);
+    const readBinding = () => db.prepare('SELECT language FROM pdf_attachment_bindings WHERE attachment_id = ?')
+      .get(firstAttachment.id).language;
+    assert.equal(readBinding(), null);
+    assert.equal(store.getPaper('paper-translated').attachments.find(item => item.id === firstAttachment.id)?.language, null);
+    const revised = await commands.library_add_attachment({ request: { ...sameFileRequest, language: 'pt-br' } });
+    assert.equal(revised.updatedAt, future + 2);
+    assert.equal(readBinding(), 'pt-BR');
     await commands.library_remove_attachment({ request: { attachmentId: firstAttachment.id, deleteFile: true } });
     assert.equal(existsSync(firstAttachment.storedPath), false);
     assert.equal(existsSync(firstSourcePath), true);
@@ -372,6 +399,105 @@ test('translated PDF language updates are atomic and preserve attachment data', 
   }
 });
 
+test('language changes validate final editions per paper and preserve raw concurrency tokens across restart', async () => {
+  const appPaths = createAppPaths();
+  let store = createLibraryStore(appPaths);
+  try {
+    const filePath = path.join(appPaths.dataDir, 'translation.pdf');
+    const bytes = Buffer.from(await samplePdf(1));
+    writeFileSync(filePath, bytes);
+    const future = Date.now() + 60_000;
+    const library = store.load();
+    function edition(paperId: string, id: string, language: string, variant: string) {
+      return { id, paperId, language, variant, kind: 'translated-pdf', originalPath: filePath, storedPath: filePath,
+        fileName: 'translation.pdf', mimeType: 'application/pdf', fileSize: bytes.length, createdAt: 1 };
+    }
+    library.papers.push(
+      { id: 'one', title: 'First', updatedAt: future, attachments: [
+        edition('one', 'a', 'fr', 'default'), edition('one', 'b', 'ja', 'standard'), edition('one', 'c', 'ja', 'sbs'),
+      ] } as never,
+      { id: 'two', title: 'Second', updatedAt: future, attachments: [edition('two', 'd', '', 'standard')] } as never,
+    );
+    await store.save(library);
+    const commands = createLibraryCommands({ appPaths, store });
+    const forA = { paperId: 'one', attachmentId: 'a', action: 'update-translation' };
+    const preview = (language: string | null) => commands.library_preview_attachment_change({ request: { ...forA, language } });
+    const batch = (changes: Array<{ paperId: string, attachmentId: string, language: string | null, expectedLanguage: string | null }>) =>
+      commands.library_update_translated_pdf_languages({ request: { changes } });
+    const readBinding = (id: string) => store.getDatabase()
+      .prepare('SELECT language FROM pdf_attachment_bindings WHERE attachment_id = ?').get(id)?.language;
+    const moveA = { paperId: 'one', attachmentId: 'a', expectedLanguage: 'fr', language: 'ja' };
+    const moveD = { paperId: 'two', attachmentId: 'd', expectedLanguage: '', language: 'ja' };
+    assert.deepEqual((await preview('ja')).blockedReasons, ['TRANSLATION_CONFLICT']);
+    await assert.rejects(batch([moveD, moveA]), { code: 'TRANSLATION_CONFLICT' });
+    assert.equal(readBinding('d'), '');
+    assert.equal(store.getPaper('two').updatedAt, future);
+    await assert.rejects(batch([{ ...moveD, expectedLanguage: null }]), /语言已变化/);
+
+    const stale = await preview(null);
+    const change = stale.affectedAttachments.find(item => item.attachmentId === 'a');
+    assert.equal(change.fileName, 'translation.pdf');
+    assert.deepEqual(change.beforeTranslation, { language: 'fr', variant: 'standard' });
+    assert.deepEqual(change.afterTranslation, { language: null, variant: 'standard' });
+    const revision = store.getPaper('one').sourceRevision;
+    const swapped = await batch([moveD, moveA, { paperId: 'one', attachmentId: 'b', expectedLanguage: 'ja', language: 'fr' }]);
+    assert.equal(swapped.changedCount, 3);
+    assert.equal(store.getPaper('one').updatedAt, future + 1);
+    assert.deepEqual(['a', 'b', 'c', 'd'].map(readBinding), ['ja', 'fr', 'ja', 'ja']);
+    await assert.rejects(commands.library_commit_attachment_change({ request: { ...forA, language: null,
+      previewVersion: stale.previewVersion, expectedUpdatedAt: stale.expectedUpdatedAt, requestId: crypto.randomUUID() } }));
+    assert.equal(readBinding('a'), 'ja');
+    await changePdf(commands, { ...forA, language: null });
+    assert.equal(readBinding('a'), null);
+    await changePdf(commands, { ...forA, variant: 'sbs' });
+    assert.equal(store.getPaper('one').updatedAt, future + 3);
+    store.close();
+    store = createLibraryStore(appPaths);
+    const saved = store.getPaper('one');
+    assert.equal(saved.sourceRevision, revision);
+    assert.equal(saved.attachments.find(item => item.id === 'a')?.language, null);
+    assert.equal(saved.attachments.find(item => item.id === 'a')?.variant, 'sbs');
+    assert.equal(readBinding('a'), null);
+    assert.deepEqual(readFileSync(filePath), bytes);
+  } finally {
+    store.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
+test('compatibility attach and replacement recognize legacy content hashes', async () => {
+  const appPaths = createAppPaths();
+  const store = createLibraryStore(appPaths);
+  try {
+    const sourcePath = path.join(appPaths.dataDir, 'candidate.pdf');
+    const bytes = await samplePdf(1);
+    writeFileSync(sourcePath, bytes);
+    const library = store.load();
+    library.papers.push({ id: 'legacy', title: 'Legacy', updatedAt: 1, attachments: [] } as never);
+    await store.save(library);
+    const commands = createLibraryCommands({ appPaths, store });
+    const request = { paperId: 'legacy', sourcePath };
+    const added = await commands.library_add_attachment({ request: { ...request, language: 'zh-CN' } });
+    const [attachment] = added.attachments;
+    const db = store.getDatabase();
+    for (const legacyHash of [attachment.contentHash.toUpperCase(), null]) {
+      db.prepare('UPDATE attachments SET content_hash = ? WHERE id = ?').run(legacyHash, attachment.id);
+      for (const options of [{ language: 'de' }, { replaceAttachmentId: attachment.id }]) {
+        const result = await commands.library_add_attachment({ request: { ...request, ...options } });
+        assert.deepEqual(result.attachmentOutcome, { status: 'duplicate', attachmentId: attachment.id });
+        assert.equal(result.updatedAt, added.updatedAt);
+        assert.equal(result.attachments.length, 1);
+        assert.equal(result.attachments[0].language, 'zh-CN');
+      }
+    }
+    assert.deepEqual(readdirSync(path.dirname(attachment.storedPath)), [path.basename(attachment.storedPath)]);
+    assert.deepEqual(readFileSync(attachment.storedPath), Buffer.from(bytes));
+  } finally {
+    store.close();
+    rmSync(appPaths.dataDir, { recursive: true, force: true });
+  }
+});
+
 test('translated PDF replacement preserves the previous attachment when persistence fails', async () => {
   const appPaths = createAppPaths();
   let store: ReturnType<typeof createLibraryStore> | null = null;
@@ -443,8 +569,8 @@ test('translated PDF replacement preserves the previous attachment when persiste
     const firstAttachment = firstUpdate.attachments.find(
       (item: AttachmentResult) => item.kind === 'translated-pdf',
     ) as AttachmentResult;
-    const originalSavePaper = store.savePaper.bind(store);
-    store.savePaper = () => {
+    const applyPaperChange = store.applyPaperChange.bind(store);
+    store.applyPaperChange = () => {
       throw new Error('simulated persistence failure');
     };
 
@@ -452,6 +578,7 @@ test('translated PDF replacement preserves the previous attachment when persiste
       commands.library_add_attachment({
         request: {
           paperId: 'paper-save-failure',
+          replaceAttachmentId: firstAttachment.id,
           sourcePath: secondSourcePath,
           kind: 'translated-pdf',
         },
@@ -459,14 +586,39 @@ test('translated PDF replacement preserves the previous attachment when persiste
       /simulated persistence failure/,
     );
 
-    store.savePaper = originalSavePaper;
+    store.applyPaperChange = applyPaperChange;
+    // The command takes its snapshot synchronously, then awaits filesystem I/O.
+    const replacing = commands.library_add_attachment({ request: {
+      paperId: 'paper-save-failure', sourcePath: secondSourcePath, replaceAttachmentId: firstAttachment.id,
+    } });
+    await commands.library_update_translated_pdf_languages({ request: { changes: [{
+      paperId: 'paper-save-failure', attachmentId: firstAttachment.id, expectedLanguage: 'und', language: 'fr',
+    }] } });
+    await assert.rejects(replacing, { code: 'PAPER_CONFLICT' });
     const persistedPaper = store.load().papers.find((paper) => paper.id === 'paper-save-failure');
     const persistedTranslated = persistedPaper?.attachments.find(
       (item) => item.kind === 'translated-pdf',
     );
     assert.equal(persistedTranslated?.id, firstAttachment.id);
+    assert.equal(persistedTranslated?.language, 'fr');
+    assert.deepEqual(readdirSync(path.dirname(firstAttachment.storedPath)), [path.basename(firstAttachment.storedPath)]);
+    assert.equal(existsSync(secondSourcePath), true);
     assert.equal(existsSync(firstAttachment.storedPath), true);
     assert.equal(readFileSync(firstAttachment.storedPath, 'utf8'), '%PDF-1.7\ntranslated-v1\n');
+
+    // A failed ownership lookup after commit leaves the old file for later cleanup.
+    store.findAttachmentsByStoredPath = () => { throw new Error('ownership lookup failed'); };
+    const replaced = await commands.library_add_attachment({ request: {
+      paperId: 'paper-save-failure', sourcePath: secondSourcePath, replaceAttachmentId: firstAttachment.id,
+    } });
+    const replacement = store.getPaper('paper-save-failure').attachments.find(
+      item => item.id === replaced.attachmentOutcome.attachmentId,
+    );
+    assert.ok(replacement);
+    assert.notEqual(replacement.id, firstAttachment.id);
+    assert.equal(replacement.language, 'fr');
+    assert.equal(readFileSync(replacement.storedPath, 'utf8'), readFileSync(secondSourcePath, 'utf8'));
+    assert.equal(existsSync(firstAttachment.storedPath), true);
   } finally {
     store?.close();
     rmSync(appPaths.dataDir, { recursive: true, force: true });
@@ -899,9 +1051,22 @@ test('MCP attach_translated_pdf supports optional variant (default/sbs) and reje
       (error: any) => error?.code === 'PREVIEW_REQUIRED',
     );
 
+    const nullAttach = await previewAndAttachViaMcp({
+      paperId: 'paper-mcp-variant', sourcePath: invalidVariantPath, language: null,
+    }, 'mcp-null-language');
+    assert.equal(nullAttach.added.language, null);
+    const clear = { paperId: 'paper-mcp-variant', attachmentId: sbs.id, language: null };
+    const clearPreview = await handleToolCall(service, 'preview_attachment_change', { ...clear, action: 'update-translation' });
+    assert.deepEqual(clearPreview.blockedReasons, []);
+    const clearResult = await handleToolCall(service, 'update_translated_pdf', {
+      ...clear, expectedUpdatedAt: clearPreview.expectedUpdatedAt, previewVersion: clearPreview.previewVersion,
+      requestId: 'mcp-clear-language',
+    });
+    assert.equal(clearResult.attachments.find(item => item.id === sbs.id)?.language, null);
+
     const details = service.getPaperDetails({ paperId: 'paper-mcp-variant' });
     const translated = details.attachments.filter((item: { kind: string }) => item.kind === 'translated-pdf');
-    assert.equal(translated.length, 4);
+    assert.equal(translated.length, 5);
   } finally {
     service?.close();
     store?.close();

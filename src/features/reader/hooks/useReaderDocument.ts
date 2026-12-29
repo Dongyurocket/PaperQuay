@@ -102,6 +102,8 @@ import {
 import {
   buildAvailablePdfOptions,
   canSwitchToOriginalPdf,
+  findCurrentPdfEntry,
+  registeredReaderPdfEntries,
   resolveAnnotationSaveDirectory,
   resolveCurrentLocalPdfPath,
   resolveCurrentPdfVariantLabel,
@@ -447,7 +449,7 @@ export function useReaderDocument(state: ReaderTabState) {
           currentDocument.attachmentTitle ||
           `${currentDocument.title}.pdf`
         : pdfPath
-          ? getFileNameFromPath(pdfPath)
+          ? findCurrentPdfEntry(document.pdfVariants ?? [], pdfPath, document.activeAttachmentId)?.name || getFileNameFromPath(pdfPath)
           : l('未打开', 'Not Opened');
   const currentJsonName = mineruPath
       ? mineruPath.startsWith('cloud:')
@@ -623,16 +625,21 @@ export function useReaderDocument(state: ReaderTabState) {
         }),
       );
     }, [currentDocument.workspaceId, pdfReadingHeatmapsRef, pdfScrollPositionsRef, saveCurrentPaperHistory]);
+  const readerPdfFiles = useMemo(() => document.source === 'native-library'
+    ? registeredReaderPdfEntries(document) : projectPdfFiles, [document, projectPdfFiles]);
   const currentPdfVariantLabel = useMemo(
       () => resolveCurrentPdfVariantLabel({
         currentLocalPdfPath,
         originalPdfPath,
         pdfSource,
+        activeAttachmentId: document.activeAttachmentId,
+        projectPdfFiles: readerPdfFiles,
         localize: l,
       }),
-      [currentLocalPdfPath, l, originalPdfPath, pdfSource],
+      [currentLocalPdfPath, document.activeAttachmentId, l, originalPdfPath, pdfSource, readerPdfFiles],
     );
-  const canOpenOriginalPdf = canSwitchToOriginalPdf(currentLocalPdfPath, originalPdfPath);
+  const canOpenOriginalPdf = originalPdfPath && document.primaryAttachmentId && document.activeAttachmentId
+    ? document.activeAttachmentId !== document.primaryAttachmentId : canSwitchToOriginalPdf(currentLocalPdfPath, originalPdfPath);
   const annotationSaveDirectory = useMemo(
       () => resolveAnnotationSaveDirectory({
         mineruCacheDir: settings.mineruCacheDir,
@@ -645,12 +652,13 @@ export function useReaderDocument(state: ReaderTabState) {
   const availablePdfOptions = useMemo(
       () => buildAvailablePdfOptions({
         originalPdfPath,
-        projectPdfFiles,
+        projectPdfFiles: readerPdfFiles ?? [],
+        primaryAttachmentId: document.primaryAttachmentId,
         currentLocalPdfPath,
         currentPdfVariantLabel,
         localize: l,
       }),
-      [currentLocalPdfPath, currentPdfVariantLabel, l, originalPdfPath, projectPdfFiles],
+      [currentLocalPdfPath, currentPdfVariantLabel, document.primaryAttachmentId, l, originalPdfPath, readerPdfFiles],
     );
   useEffect(() => {
     const fallbackFiles: LocalDirectoryFileEntry[] = currentLocalPdfPath
@@ -664,19 +672,7 @@ export function useReaderDocument(state: ReaderTabState) {
         ]
       : [];
 
-    // Native library attachments define this document's sources. A cache directory is
-    // not an ownership boundary, so don't promote unrelated PDFs found there.
-    if (document.source === 'native-library') {
-      const registeredFiles: LocalDirectoryFileEntry[] = (document.pdfVariants ?? []).map((variant) => ({
-        path: variant.path,
-        name: [variant.label, variant.name].filter(Boolean).join(' · '),
-        role: variant.role,
-        size: 0,
-        modifiedAtMs: 0,
-      }));
-      setProjectPdfFiles(registeredFiles.length > 0 ? registeredFiles : fallbackFiles);
-      return;
-    }
+    if (document.source === 'native-library') return;
 
     if (!annotationSaveDirectory.trim()) {
       setProjectPdfFiles(fallbackFiles);
@@ -704,7 +700,7 @@ export function useReaderDocument(state: ReaderTabState) {
     return () => {
       cancelled = true;
     };
-  }, [annotationSaveDirectory, currentLocalPdfPath, document.pdfVariants, document.source, setProjectPdfFiles]);
+  }, [annotationSaveDirectory, currentLocalPdfPath, document.source, setProjectPdfFiles]);
   const blockById = useMemo(
       () => new Map(flatBlocks.map((block) => [block.blockId, block])),
       [flatBlocks],

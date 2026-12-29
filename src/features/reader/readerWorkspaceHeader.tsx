@@ -25,8 +25,10 @@ import { emitOpenGraphFocus } from '../../app/appEvents';
 import type { ReaderViewMode, WorkspaceStage } from '../../types/reader';
 import { cn } from '../../utils/cn';
 import { READER_IMMERSIVE_SHORTCUT } from './readerImmersive';
+import { findCurrentPdfEntry, pdfOptionValue } from './documentReaderPdfOptions';
 
 interface PdfOption {
+  attachmentId?: string;
   path: string;
   label: string;
   title?: string;
@@ -41,6 +43,7 @@ export interface ReaderWorkspaceHeaderProps {
   currentPdfName: string;
   currentPdfVariantLabel: string;
   currentPdfPath: string;
+  activeAttachmentId?: string;
   availablePdfOptions: PdfOption[];
   workspaceStage: WorkspaceStage;
   readingViewMode: ReaderViewMode;
@@ -52,7 +55,7 @@ export interface ReaderWorkspaceHeaderProps {
   activeBlockSummary?: string;
   onStageChange: (stage: WorkspaceStage) => void;
   onReadingViewModeChange: (mode: ReaderViewMode) => void;
-  onCurrentPdfPathChange: (path: string) => void;
+  onCurrentPdfPathChange: (path: string, attachmentId?: string) => void;
   onOpenMineruJson: () => void;
   onCloudParse: () => void;
   onForceReparse: () => void;
@@ -150,16 +153,17 @@ function HeaderReadingModeTabs({
 
 function HeaderPdfVersionControl({
   currentPdfPath,
+  activeAttachmentId,
   currentPdfVariantLabel,
   availablePdfOptions,
   onCurrentPdfPathChange,
 }: Pick<
   ReaderWorkspaceHeaderProps,
-  'currentPdfPath' | 'currentPdfVariantLabel' | 'availablePdfOptions' | 'onCurrentPdfPathChange'
+  'currentPdfPath' | 'activeAttachmentId' | 'currentPdfVariantLabel' | 'availablePdfOptions' | 'onCurrentPdfPathChange'
 >) {
   const l = useLocaleText();
   const selectedPdfOption =
-    availablePdfOptions.find((option) => option.path === currentPdfPath) ?? availablePdfOptions[0];
+    findCurrentPdfEntry(availablePdfOptions, currentPdfPath, activeAttachmentId) ?? availablePdfOptions[0];
 
   if (availablePdfOptions.length <= 1) {
     const badgeLabel = selectedPdfOption?.label || currentPdfVariantLabel;
@@ -186,14 +190,17 @@ function HeaderPdfVersionControl({
     <label className="relative inline-flex h-8 min-w-0 max-w-44 items-center rounded-[var(--pq-radius-sm)] border border-[var(--pq-border)] bg-[var(--pq-surface-1)] text-[11px] text-[var(--pq-text-muted)]">
       <span className="sr-only">{l('PDF 版本', 'PDF version')}</span>
       <select
-        value={currentPdfPath || availablePdfOptions[0]?.path || ''}
-        onChange={(event) => onCurrentPdfPathChange(event.target.value)}
+        value={selectedPdfOption ? pdfOptionValue(selectedPdfOption) : ''}
+        onChange={(event) => {
+          const option = availablePdfOptions.find(entry => pdfOptionValue(entry) === event.target.value);
+          if (option) onCurrentPdfPathChange(option.path, option.attachmentId);
+        }}
         title={selectedPdfOption?.title || selectedPdfOption?.label || ''}
         aria-label={l('PDF 版本', 'PDF version')}
         className="block h-full min-w-0 max-w-full appearance-none truncate bg-transparent px-2.5 pr-7 text-[11px] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--pq-accent)]"
       >
         {availablePdfOptions.map((option) => (
-          <option key={option.path} value={option.path}>
+          <option key={pdfOptionValue(option)} value={pdfOptionValue(option)}>
             {option.title ? `${option.label} · ${option.title}` : option.label}
           </option>
         ))}
@@ -316,6 +323,7 @@ export function ReaderWorkspaceHeader({
   currentPdfName,
   currentPdfVariantLabel,
   currentPdfPath,
+  activeAttachmentId,
   availablePdfOptions,
   workspaceStage,
   readingViewMode,
@@ -388,6 +396,7 @@ export function ReaderWorkspaceHeader({
         <div className="ml-auto flex shrink-0 items-center justify-end gap-1">
           {workspaceStage === 'reading' ? (
             <HeaderPdfVersionControl
+              activeAttachmentId={activeAttachmentId}
               currentPdfPath={currentPdfPath}
               currentPdfVariantLabel={currentPdfVariantLabel}
               availablePdfOptions={availablePdfOptions}

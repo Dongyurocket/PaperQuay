@@ -1358,3 +1358,30 @@ test('a second citation page requested while hidden reaches the cached PDF when 
   assert.equal(lifecycle.pageCount, 15);
   assert.equal(tasks.length, 1);
 });
+
+test('compare metadata refresh keeps both loading tasks and the explicitly selected right-hand attachment', async t => {
+  const comparison = await createCompareComposition();
+  t.after(() => comparison.unmount());
+  const { stage, left, right, settle } = comparison;
+  const path = 'C:/fixture/translated.pdf';
+  const first = { path, attachmentId: 'first', role: 'Translated', name: 'first.pdf', language: 'und', variant: 'standard' };
+  const second = { ...first, attachmentId: 'second', name: 'named_und.pdf' };
+  const refresh = async (language: string | null) => {
+    stage.render({ ...stage.props, currentDocument: { ...stage.props.currentDocument,
+      translatedAttachmentId: first.attachmentId, pdfVariants: [first, { ...second, language }] } });
+    stage.commit();
+    await settle();
+  };
+  await refresh('und');
+  childProps(stage, 'TranslatedPdfPane').onTranslatedPdfVariantChange('attachment:second');
+  await settle();
+  for (const [language, label] of [['pt-BR', 'pt-BR'], [null, '语言待确认']]) {
+    await refresh(language);
+    const props = childProps(stage, 'TranslatedPdfPane');
+    assert.equal(props.attachmentId, 'second');
+    assert.equal(props.fileName, second.name);
+    assert.equal(props.variantLabel, `译版 · ${label} · 单栏译文`);
+    assert.equal(left.tasks.length, 1);
+    assert.equal(right.tasks.length, 1);
+  }
+});

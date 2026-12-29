@@ -17,7 +17,7 @@ const fields = {
   newPath: { ...text, description: 'Absolute authorized path to the same PDF.' },
   importMode: { type: 'string', enum: ['copy', 'keep'], default: 'copy' },
   oldDisposition: { type: 'string', enum: ['detach', 'translated', 'delete', 'version'], default: 'detach' },
-  language: text,
+  language: { type: ['string', 'null'], minLength: 1 },
   variant: { type: 'string', enum: ['default', 'standard', 'sbs'] },
   deleteFile: { type: 'boolean', default: false },
   rebuild: { type: 'boolean', default: false },

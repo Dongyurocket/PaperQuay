@@ -1,3 +1,4 @@
+import { isUnknownTranslatedLanguage, translatedLanguageLabel, translatedLayoutLabel } from '../../../utils/translatedPdfLabels';
 import { Button } from '../../../ui/button';
 import { useId, useMemo, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
@@ -9,6 +10,7 @@ export interface TranslatedPdfLanguageBatchEntry {
   paper: LiteraturePaper;
   attachmentId: string;
   fileName: string;
+  variant?: string;
   language: string | null;
 }
 
@@ -21,14 +23,13 @@ interface Props {
 }
 
 const COMMON_LANGUAGES = ['zh-CN', 'zh-TW', 'en', 'ja', 'de', 'fr', 'es', 'ko'];
-const isUnknown = (value: string | null) => !value || ['und', 'unknown', 'undefined'].includes(value.toLowerCase());
 
 export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount, saving, onClose, onSave }: Props) {
   const l = useLocaleText();
   const clearCheckboxId = useId();
   const presetSelectId = useId();
   const bcpInputId = useId();
-  const [selectedIds, setSelectedIds] = useState(() => new Set(entries.filter((entry) => isUnknown(entry.language)).map((entry) => entry.attachmentId)));
+  const [selectedIds, setSelectedIds] = useState(() => new Set(entries.filter((entry) => isUnknownTranslatedLanguage(entry.language)).map((entry) => entry.attachmentId)));
   const [language, setLanguage] = useState('zh-CN');
   const [clear, setClear] = useState(false);
   const [error, setError] = useState('');
@@ -126,17 +127,13 @@ export default function TranslatedPdfLanguageBatchDialog({ entries, skippedCount
               </td>
               <td className="max-w-[28rem] p-2">
                 <div className="truncate" title={entry.paper.title}>{entry.paper.title}</div>
-                <div className="truncate text-[var(--pq-text-muted)]" title={entry.fileName}>{entry.fileName}</div>
+                <div className="truncate text-[var(--pq-text-muted)]" title={entry.fileName}>{entry.fileName} · {translatedLayoutLabel(entry.variant, l)}</div>
               </td>
               <td className="p-2">
-                {isUnknown(entry.language)
-                  ? (entry.language
-                    ? l(`语言待确认（原值 ${entry.language}）`, `Language pending (was ${entry.language})`)
-                    : l('语言待确认（原值为空）', 'Language pending (empty)'))
-                  : entry.language}
+                {translatedLanguageLabel(entry.language, l)}
               </td>
               <td className="p-2">
-                {clear ? l('语言待确认', 'Language pending') : normalizedLanguage || language}
+                {translatedLanguageLabel(selectedIds.has(entry.attachmentId) ? normalizedLanguage : entry.language, l)}
               </td>
             </tr>)}
           </tbody>

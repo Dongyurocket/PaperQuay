@@ -28,6 +28,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
       contents: `
         export { default } from './src/features/literature/components/AttachmentChangeDialog';
         export { PdfBatchQualityDialog } from './src/features/literature/components/PdfQualityPanel';
+        export { default as LanguageBatch } from './src/features/literature/components/TranslatedPdfLanguageBatchDialog';
         export { default as PaperAttachments } from './src/features/literature/components/PaperAttachments';
       `,
     },
@@ -59,7 +60,7 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
       },
     }],
   });
-  const mod = { exports: { default: undefined, PaperAttachments: undefined, PdfBatchQualityDialog: undefined } };
+  const mod = { exports: { default: undefined, LanguageBatch: undefined, PaperAttachments: undefined, PdfBatchQualityDialog: undefined } };
   new Function('module', 'exports', 'require', bundle.outputFiles[0].text)(mod, mod.exports, require);
   const calls: Array<{ command: string; request: Record<string, unknown> }> = [];
   let saved = 0;
@@ -382,5 +383,57 @@ test('dialog invalidates reviewed options, blocks conflicts and submits the same
   assert.equal(button('检查 PDF 与题录'), undefined);
   await click('检查所选 (1)');
   assert.deepEqual(bulkRequests, ['p2']);
+  const translation = { id: 'chosen', kind: 'translated-pdf', fileName: 'sample_und.pdf',
+    storedPath: '/lib/sample_und.pdf', language: 'pt-BR', variant: 'sbs' };
+  const languagePaper = { id: 'language-paper', title: 'Languages', updatedAt: 100, attachments: [
+    { ...translation, id: 'other', language: ' UNKNOWN ', variant: 'standard' }, translation,
+  ] };
+  const syncCalls: string[] = [];
+  const requests: Record<string, unknown>[] = [];
+  Reflect.set(window, 'paperquay', {
+    async invoke(command: string, args: { request: Record<string, unknown> }) {
+      if (command === 'library_attachment_tool_summary') return { detachedCount: 0, pendingReviewCount: 0 };
+      if (command === 'library_get_paper') return languagePaper;
+      requests.push(args.request);
+      if (command === 'library_preview_attachment_change') return {
+        ...args.request, expectedUpdatedAt: 100, previewVersion: 'v', affectedFiles: [], affectedJobs: [],
+        affectedLocators: [], warnings: [], blockedReasons: [], before: {}, after: {},
+        affectedAttachments: [{
+          attachmentId: translation.id, fileName: translation.fileName, disposition: 'updated',
+          beforeTranslation: { language: translation.language, variant: translation.variant },
+          afterTranslation: { language: 'language' in args.request ? args.request.language : translation.language, variant: translation.variant },
+        }],
+      };
+      assert.equal(command, 'library_commit_attachment_change');
+      return { paperId: languagePaper.id, attachments: [{ ...translation, language: null }], warnings: [], indexStatus: 'idle' };
+    },
+  });
+  await act(async () => root.render(createElement(mod.exports.PaperAttachments, {
+    paper: languagePaper, intent: { paperId: languagePaper.id, attachmentId: 'chosen', action: 'update-translation' },
+    onLanguageChanged: (id: string) => syncCalls.push(id), onHandled() {}, onRefresh: async () => {},
+    disabled: false, canRebuild: false, rebuild: { states: {} },
+  })));
+  await click('预览影响');
+  assert.equal(requests[0].attachmentId, 'chosen');
+  assert.equal(Object.hasOwn(requests[0], 'language'), false);
+  await setInputValue(document.querySelector<HTMLInputElement>('input[placeholder="zh-CN"]')!, '');
+  await click('预览影响');
+  assert.equal(requests[1].language, null);
+  assert.match(document.body.textContent ?? '', /sample_und.pdf · pt-BR → 语言待确认/);
+  await click('确认更改');
+  assert.equal(requests[2].language, null);
+  assert.deepEqual(syncCalls, ['language-paper']);
+
+  const batches: unknown[] = [];
+  await act(async () => root.render(createElement(mod.exports.LanguageBatch, {
+    entries: languagePaper.attachments.map(item => ({ ...item, paper: languagePaper, attachmentId: item.id })),
+    saving: false, skippedCount: 0, onClose() {}, onSave: async (changes: unknown[]) => batches.push(changes),
+  })));
+  const rows = document.querySelectorAll('tbody tr');
+  assert.equal(rows[0].querySelector('input')?.checked, true);
+  assert.equal(rows[1].querySelector('input')?.checked, false);
+  assert.match(rows[1].lastElementChild?.textContent ?? '', /pt-BR/);
+  await click('保存 1 项变更');
+  assert.deepEqual(batches, [[{ paperId: 'language-paper', attachmentId: 'other', expectedLanguage: ' UNKNOWN ', language: 'zh-CN' }]]);
   window.removeEventListener('paperquay:open-library-paper', onOpen);
 });

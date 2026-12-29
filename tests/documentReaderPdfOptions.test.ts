@@ -6,6 +6,10 @@ import type { PdfSource, WorkspaceItem } from '../src/types/reader.ts';
 import { normalizePathForCompare } from '../src/utils/path.ts';
 import {
   buildAvailablePdfOptions,
+  buildTranslatedPdfOptions,
+  findCurrentPdfEntry,
+  registeredReaderPdfEntries,
+  pdfOptionValue,
   canSwitchToOriginalPdf,
   resolveAnnotationSaveDirectory,
   resolveCurrentLocalPdfPath,
@@ -199,7 +203,7 @@ test('PDF option labels and missing-language message support English localizatio
 
   assert.deepEqual(options.map((option) => option.label), [
     'Original PDF',
-    'Translated · language unconfirmed',
+    'Translated · Language pending',
   ]);
 });
 
@@ -216,4 +220,38 @@ test('unknown language metadata never derives a language from even very long zh 
     assert.equal(options[0].title, originalName);
     assert.equal(options[1].title, translatedName);
   }
+});
+
+test('same-path native variants select and label the requested attachment in either pane', () => {
+  const path = 'D:/papers/Sample_und.pdf';
+  const entries = [
+    { path, name: 'Sample_und.pdf', attachmentId: 'unknown', role: 'Translated', language: ' UnKnOwN ', variant: 'default' },
+    { path, name: 'other name.pdf', attachmentId: 'known', role: 'Translated', language: 'pt-BR', variant: 'sbs' },
+    { path, name: 'original.pdf', attachmentId: 'primary', role: 'Original' },
+  ];
+  const lookup = { projectPdfFiles: entries, originalPdfPath: path, currentLocalPdfPath: path, localize: zh };
+  const options = buildAvailablePdfOptions({ ...lookup, primaryAttachmentId: 'primary', currentPdfVariantLabel: '' });
+  assert.deepEqual(options.map(pdfOptionValue), ['attachment:primary', 'attachment:unknown', 'attachment:known']);
+  const expected = '译版 · pt-BR · 双栏对照';
+  assert.equal(resolveCurrentPdfVariantLabel({ ...lookup, activeAttachmentId: 'known', pdfSource: null }), expected);
+  assert.equal(findCurrentPdfEntry(options, path, 'known')?.label, expected);
+  assert.equal(findCurrentPdfEntry(options, path.toUpperCase())?.attachmentId, 'primary');
+  const compareOptions = buildTranslatedPdfOptions({ pdfVariants: entries, translatedPdfPath: path }, zh);
+  assert.deepEqual(compareOptions.map(entry => [entry.attachmentId, entry.label, entry.title]), [
+    ['unknown', '译版 · 语言待确认 · 单栏译文', 'Sample_und.pdf'], ['known', expected, 'other name.pdf'],
+  ]);
+  assert.equal(resolveCurrentPdfVariantLabel({ ...lookup, pdfSource: null,
+    projectPdfFiles: [{ path, name: 'translation.pdf', role: 'Translated · zh-CN', language: null }],
+  }), '译版 · 语言待确认');
+});
+
+test('path-only translated history shares its role across current document, selector and comparison', () => {
+  const document = item({ localPdfPath: 'original.pdf', translatedPdfPath: 'D:/papers/old.pdf' });
+  const fields = { projectPdfFiles: registeredReaderPdfEntries(document), originalPdfPath: 'original.pdf',
+    currentLocalPdfPath: 'd:/PAPERS/OLD.pdf', localize: zh };
+  const label = resolveCurrentPdfVariantLabel({ ...fields, pdfSource: null });
+  assert.equal(label, '译版 · 语言待确认');
+  assert.equal(buildAvailablePdfOptions({ ...fields, currentPdfVariantLabel: label })[1].label, label);
+  assert.equal(buildTranslatedPdfOptions(document, zh)[0].label, label);
+  assert.equal(resolveCurrentPdfVariantLabel({ ...fields, currentLocalPdfPath: 'export.pdf', pdfSource: null }), '批注版 PDF');
 });

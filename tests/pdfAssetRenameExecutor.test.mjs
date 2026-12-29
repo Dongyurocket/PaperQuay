@@ -217,6 +217,7 @@ test('batch rename updates disk, attachments, aliases, operation log and pathMap
       ],
     });
     await store.save(library);
+    store.getDatabase().prepare('UPDATE papers SET updated_at = ? WHERE id = ?').run(Date.now() + 60_000, 'paper-1');
     const paperBefore = store.load().papers.find((paper) => paper.id === 'paper-1');
     const oldOrigPath = paperBefore.attachments.find((item) => item.id === 'att-orig').storedPath;
     const oldZhPath = paperBefore.attachments.find((item) => item.id === 'att-zh').storedPath;
@@ -296,7 +297,7 @@ test('batch rename updates disk, attachments, aliases, operation log and pathMap
     assert.equal(updatedZh.originalPath, oldZhPath);
 
     const reloaded = store.load().papers.find((paper) => paper.id === 'paper-1');
-    assert.equal(reloaded.updatedAt > paperBefore.updatedAt, true);
+    assert.equal(reloaded.updatedAt, paperBefore.updatedAt + 2);
     assert.equal(
       reloaded.attachments.find((item) => item.id === 'att-orig').storedPath,
       newOrigPath,

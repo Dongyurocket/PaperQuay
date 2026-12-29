@@ -15,78 +15,74 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
-
-$root = [System.Windows.Automation.AutomationElement]::RootElement
-$pidCondition = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
-  $TargetProcessId
-)
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FixtureFileDialog {
+  public delegate bool WindowCallback(IntPtr window, IntPtr state);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, WindowCallback callback, IntPtr state);
+  [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
+  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr parent, int id);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr window, int msg, IntPtr w, string value);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, int msg, IntPtr w, StringBuilder value);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, int msg, IntPtr w, IntPtr l);
+  public static IntPtr FindDialog(uint pid) {
+    IntPtr w = IntPtr.Zero;
+    while ((w = FindWindowEx(IntPtr.Zero, w, "#32770", null)) != IntPtr.Zero) {
+      uint owner;
+      GetWindowThreadProcessId(w, out owner);
+      if (owner == pid && IsWindowVisible(w)) return w;
+    }
+    return IntPtr.Zero;
+  }
+  public static IntPtr FilenameEdit(IntPtr dialog) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(dialog, (w,state) => {
+      int id = GetDlgCtrlID(w);
+      if ((id == 1148 || id == 1152 || id == 1001) && IsWindowVisible(w)) {
+        var cls = new StringBuilder(32);
+        GetClassName(w,cls,cls.Capacity);
+        if (cls.ToString() == "Edit") { found = w; return false; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static string ReadText(IntPtr edit) {
+    var text = new StringBuilder(32768);
+    SendMessage(edit,13,(IntPtr)text.Capacity,text);
+    return text.ToString();
+  }
+}
+"@
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-$window = $null
-$edit = $null
-$editIdCondition = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
-  '1148'
-)
-$editTypeCondition = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-  [System.Windows.Automation.ControlType]::Edit
-)
 while ((Get-Date) -lt $deadline) {
-  # 同一进程既有主窗口也有文件对话框；必须逐个顶层窗口找带文件名输入框的那个。
-  $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $pidCondition)
-  foreach ($candidate in $windows) {
-    $found = $candidate.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editIdCondition)
-    if (-not $found) {
-      $found = $candidate.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $editTypeCondition)
-    }
-    if ($found) {
-      $window = $candidate
-      $edit = $found
-      break
-    }
+  $dialog = [FixtureFileDialog]::FindDialog($TargetProcessId)
+  if ($dialog -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 150; continue }
+  $edit = [FixtureFileDialog]::FilenameEdit($dialog)
+  $open = [FixtureFileDialog]::GetDlgItem($dialog, 1)
+  if ($edit -eq [IntPtr]::Zero -or $open -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 150; continue }
+  # Shell can reset the filename as the initial directory finishes loading.
+  Start-Sleep -Milliseconds 800
+  try {
+    $element = [System.Windows.Automation.AutomationElement]::FromHandle($edit)
+    $pattern = $element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+    $pattern.SetValue($FilePath)
+  } catch {
+    [void][FixtureFileDialog]::SendMessage($edit, 12, [IntPtr]::Zero, $FilePath)
   }
-  if ($window) { break }
   Start-Sleep -Milliseconds 250
+  if ([FixtureFileDialog]::ReadText($edit) -cne $FilePath) { continue }
+  [void][FixtureFileDialog]::PostMessage($open, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+  Start-Sleep -Milliseconds 600
+  if (-not [FixtureFileDialog]::IsWindowVisible($dialog)) { Write-Output 'ok'; exit 0 }
 }
-if (-not $window) { throw "file dialog window not found for pid $TargetProcessId" }
-
-try {
-  $valuePattern = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-  $valuePattern.SetValue($FilePath)
-} catch {
-  # 部分 Windows 11 文件对话框的 ValuePattern 只读；退化为剪贴板 + 键盘输入。
-  Add-Type -AssemblyName System.Windows.Forms
-  [System.Windows.Forms.Clipboard]::SetText($FilePath)
-  $edit.SetFocus()
-  Start-Sleep -Milliseconds 200
-  [System.Windows.Forms.SendKeys]::SendWait('^a')
-  [System.Windows.Forms.SendKeys]::SendWait('^v')
-  Start-Sleep -Milliseconds 300
-}
-Start-Sleep -Milliseconds 400
-
-$open = $null
-$openIdCondition = New-Object System.Windows.Automation.PropertyCondition(
-  [System.Windows.Automation.AutomationElement]::AutomationIdProperty,
-  '1'
-)
-$open = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $openIdCondition)
-if (-not $open) {
-  $buttonCondition = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-    [System.Windows.Automation.ControlType]::Button
-  )
-  $buttons = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
-  foreach ($button in $buttons) {
-    if ($button.Current.Name -match '打开|Open') { $open = $button; break }
-  }
-}
-if (-not $open) { throw 'open button not found' }
-
-$invokePattern = $open.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-$invokePattern.Invoke()
-Write-Output 'ok'
+throw "File picker did not accept the fixture path for process $TargetProcessId"
 `;
 
 export async function fillWindowsFileDialog({ processId, filePath, timeoutSeconds = 30 }) {

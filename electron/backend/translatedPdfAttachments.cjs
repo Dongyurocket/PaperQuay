@@ -5,6 +5,7 @@ const {
   ensureFile,
   fileNameFromPath,
   hashBytes,
+  hashFile,
   id,
   isPdf,
   now,
@@ -16,6 +17,8 @@ const {
   resolvePdfNamingConfig,
 } = require('../shared/pdfNamingEngine.cjs');
 const { comparablePath } = require('../shared/pathUtils.cjs');
+
+const { canonicalizeBcp47Language } = require('./metadataValidation.cjs');
 
 const SIDE_BY_SIDE_FILE_PATTERN = /(?:^|[-_])(?:side-by-side|sbs)(?:[-_.]|$)/i;
 
@@ -42,6 +45,32 @@ function inferTranslatedPdfVariant(attachment) {
     }
   }
   return 'standard';
+}
+
+function translationMetadata(item) {
+  if (item?.kind !== 'translated-pdf') return null;
+  return { language: item.language ?? null, variant: inferTranslatedPdfVariant(item) };
+}
+
+function translationCombination(item) {
+  const raw = cleanString(item.language).toLowerCase();
+  const language = !raw || ['unknown', 'undefined', 'und'].includes(raw)
+    ? 'und' : canonicalizeBcp47Language(raw) || raw;
+  return language + '/' + inferTranslatedPdfVariant(item);
+}
+
+// Check touched editions against the final state, including other touched editions.
+function assertTranslationCombinations(attachments, changedIds) {
+  const occupied = new Map();
+  for (const item of attachments) {
+    if (item.kind !== 'translated-pdf') continue;
+    const key = translationCombination(item);
+    const touched = changedIds.has(item.id);
+    if (occupied.has(key) && (touched || occupied.get(key))) {
+      throw Object.assign(new Error('TRANSLATION_CONFLICT'), { code: 'TRANSLATION_CONFLICT' });
+    }
+    occupied.set(key, touched);
+  }
 }
 
 function ensureSideBySideFileName(fileName, occupiedNames) {
@@ -123,6 +152,14 @@ async function canDeleteOwnedFile(listAttachmentsByStoredPath, attachment, allow
     .some((other) => other.id !== attachment.id && isSamePath(other.storedPath, attachment.storedPath));
 }
 
+async function cleanupReplacedFiles(targets, retainedPath, allowedDirs, listAttachmentsByStoredPath) {
+  for (const removed of targets) {
+    if (isSamePath(removed.storedPath, retainedPath)) continue;
+    const canDelete = await canDeleteOwnedFile(listAttachmentsByStoredPath, removed, allowedDirs).catch(() => false);
+    if (canDelete) await fsp.unlink(removed.storedPath).catch(() => {});
+  }
+}
+
 async function readPdfPageCount(filePath) {
   try {
     const { PDFDocument } = require('pdf-lib');
@@ -159,8 +196,8 @@ async function addTranslatedPdfAttachment({
   paper,
   sourcePath,
   kind = 'translated-pdf',
-  language = 'und',
-  variant = '',
+  language,
+  variant,
   replaceExisting = false,
   replaceAttachmentId = '',
   deleteReplacedFile = true,
@@ -174,16 +211,14 @@ async function addTranslatedPdfAttachment({
 
   const cleanSource = cleanString(sourcePath);
   const attachmentKind = cleanString(kind) || 'translated-pdf';
-  const normalizedVariant = normalizeTranslatedPdfVariant(variant);
   const explicitReplaceId = cleanString(replaceAttachmentId);
   const isReplaceMode = Boolean(replaceExisting) || Boolean(explicitReplaceId);
+  const explicitTarget = explicitReplaceId && (paper.attachments || []).find(item => item.id === explicitReplaceId);
+  const normalizedVariant = normalizeTranslatedPdfVariant(variant ?? inferTranslatedPdfVariant(explicitTarget));
   let attachmentLanguage = language === undefined ? 'und' : null;
-  if (language !== undefined && language !== null && cleanString(language)) {
-    try {
-      [attachmentLanguage] = Intl.getCanonicalLocales(cleanString(language));
-    } catch {
-      throw new Error(`Invalid BCP 47 language tag: ${language}`);
-    }
+  if (language !== undefined && language !== null) {
+    attachmentLanguage = canonicalizeBcp47Language(language);
+    if (!attachmentLanguage) throw new Error(`Invalid BCP 47 language tag: ${language}`);
   }
   if (!cleanSource) throw new Error('Missing source path');
   if (attachmentKind !== 'translated-pdf') throw new Error('Only translated-pdf attachments are supported');
@@ -192,7 +227,7 @@ async function addTranslatedPdfAttachment({
 
   let targetsToReplace = [];
   if (explicitReplaceId) {
-    const target = (paper.attachments || []).find((item) => item.id === explicitReplaceId);
+    const target = explicitTarget;
     if (!target) throw new Error('Attachment does not exist');
     if (target.kind !== attachmentKind) {
       throw new Error('Only translated-pdf attachments can be replaced');
@@ -202,6 +237,9 @@ async function addTranslatedPdfAttachment({
     targetsToReplace = (paper.attachments || []).filter(
       (item) => item.kind === attachmentKind && inferTranslatedPdfVariant(item) === normalizedVariant,
     );
+  }
+  if (language === undefined && targetsToReplace.length === 1) {
+    attachmentLanguage = targetsToReplace[0].language ?? null;
   }
   const replaceTargetIds = new Set(targetsToReplace.map((item) => item.id));
 
@@ -216,12 +254,22 @@ async function addTranslatedPdfAttachment({
 
   const bytes = await fsp.readFile(cleanSource);
   const contentHash = hashBytes(bytes);
-  const existingTranslated = (paper.attachments || []).find((attachment) =>
-    attachment.kind === attachmentKind &&
-    attachment.contentHash === contentHash &&
-    attachment.missing !== true &&
-    inferTranslatedPdfVariant(attachment) === normalizedVariant,
-  );
+  // Prefer the requested ID when older editions share a file.
+  const candidates = explicitTarget
+    ? [explicitTarget, ...paper.attachments.filter(item => item.id !== explicitTarget.id)]
+    : paper.attachments || [];
+  let existingTranslated;
+  for (const item of candidates) {
+    if (item.kind !== attachmentKind || item.missing || inferTranslatedPdfVariant(item) !== normalizedVariant) continue;
+    let hash = cleanString(item.contentHash).toLowerCase();
+    if (!hash && item.storedPath && (!pathPolicy || pathPolicy.isReadAllowed(item.storedPath))) {
+      hash = await hashFile(item.storedPath).catch(() => '');
+    }
+    if (hash === contentHash) {
+      existingTranslated = item;
+      break;
+    }
+  }
   if (existingTranslated) {
     if (!isReplaceMode) {
       return {
@@ -255,10 +303,12 @@ async function addTranslatedPdfAttachment({
       ...(shouldUpdateLanguage ? { language: attachmentLanguage } : {}),
       variant: normalizedVariant,
     };
-    paper.attachments = (paper.attachments || [])
+    const nextAttachments = (paper.attachments || [])
       .filter((item) => !removedIds.has(item.id))
       .map((item) => (item.id === existingTranslated.id ? updatedExisting : item));
-    paper.updatedAt = now();
+    assertTranslationCombinations(nextAttachments, new Set([updatedExisting.id]));
+    paper.attachments = nextAttachments;
+    paper.updatedAt = Math.max(now(), (Number(previousUpdatedAt) || 0) + 1);
 
     try {
       await persist();
@@ -269,14 +319,7 @@ async function addTranslatedPdfAttachment({
     }
 
     if (deleteReplacedFile !== false && removedTargets.length > 0) {
-      for (const removed of removedTargets) {
-        if (
-          !isSamePath(removed.storedPath, updatedExisting.storedPath) &&
-          await canDeleteOwnedFile(listAttachmentsByStoredPath, removed, [storageDir, targetDir])
-        ) {
-          await fsp.unlink(removed.storedPath).catch(() => {});
-        }
-      }
+      await cleanupReplacedFiles(removedTargets, updatedExisting.storedPath, [storageDir, targetDir], listAttachmentsByStoredPath);
     }
 
     return {
@@ -334,13 +377,14 @@ async function addTranslatedPdfAttachment({
   const previousUpdatedAt = paper.updatedAt;
 
   let copyCreated = false;
+  let attachment;
   try {
     if (copiedToLibrary) {
       await fsp.copyFile(cleanSource, storedPath, require('node:fs').constants.COPYFILE_EXCL);
       copyCreated = true;
     }
     const stat = await fsp.stat(storedPath);
-    const attachment = {
+    attachment = {
       id: attachmentId,
       paperId: paper.id,
       kind: attachmentKind,
@@ -363,29 +407,11 @@ async function addTranslatedPdfAttachment({
     const retainedAttachments = isReplaceMode
       ? (paper.attachments || []).filter((item) => !replaceTargetIds.has(item.id))
       : (paper.attachments || []);
-    paper.attachments = [...retainedAttachments, attachment];
-    paper.updatedAt = now();
+    const nextAttachments = [...retainedAttachments, attachment];
+    assertTranslationCombinations(nextAttachments, new Set([attachment.id]));
+    paper.attachments = nextAttachments;
+    paper.updatedAt = Math.max(now(), (Number(previousUpdatedAt) || 0) + 1);
     await persist();
-
-    if (isReplaceMode && deleteReplacedFile !== false && targetsToReplace.length > 0) {
-      for (const removed of targetsToReplace) {
-        if (
-          !isSamePath(removed.storedPath, storedPath) &&
-          await canDeleteOwnedFile(listAttachmentsByStoredPath, removed, [storageDir, targetDir])
-        ) {
-          await fsp.unlink(removed.storedPath).catch(() => {});
-        }
-      }
-    }
-
-    return {
-      attachment,
-      attached: true,
-      duplicate: false,
-      replaced: targetsToReplace.length > 0,
-      replacedAttachmentIds: targetsToReplace.map((item) => item.id),
-      pageCountMismatch,
-    };
   } catch (error) {
     paper.attachments = previousAttachments;
     paper.updatedAt = previousUpdatedAt;
@@ -394,6 +420,18 @@ async function addTranslatedPdfAttachment({
     }
     throw error;
   }
+
+  if (deleteReplacedFile !== false) {
+    await cleanupReplacedFiles(targetsToReplace, storedPath, [storageDir, targetDir], listAttachmentsByStoredPath);
+  }
+  return {
+    attachment,
+    attached: true,
+    duplicate: false,
+    replaced: targetsToReplace.length > 0,
+    replacedAttachmentIds: targetsToReplace.map(item => item.id),
+    pageCountMismatch,
+  };
 }
 
 async function removeTranslatedPdfAttachment({
@@ -416,7 +454,7 @@ async function removeTranslatedPdfAttachment({
   const previousAttachments = paper.attachments;
   const previousUpdatedAt = paper.updatedAt;
   paper.attachments = paper.attachments.filter((item) => item.id !== attachmentId);
-  paper.updatedAt = now();
+  paper.updatedAt = Math.max(now(), (Number(previousUpdatedAt) || 0) + 1);
 
   try {
     await persist();
@@ -445,6 +483,8 @@ async function removeTranslatedPdfAttachment({
 }
 
 module.exports = {
+  assertTranslationCombinations,
+  translationMetadata,
   addTranslatedPdfAttachment,
   compareTranslatedPdfPageCounts,
   inferTranslatedPdfVariant,

@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const { canonicalizeBcp47Language } = require('./metadataValidation.cjs');
 const { cleanString, isPdf } = require('./utils.cjs');
 const { comparablePath, safeRealpathSync } = require('../shared/pathUtils.cjs');
 const { hasUnsafePathSyntax, isUncPath } = require('./pathPolicy.cjs');
@@ -215,7 +216,9 @@ function createLibraryAttachmentCommands(context) {
       }
 
       const settings = store.loadSettings();
-      await addTranslatedPdfAttachment({
+      const expectedUpdatedAt = paper.updatedAt;
+      let savedPaper;
+      const result = await addTranslatedPdfAttachment({
         paper,
         sourcePath,
         kind: requestedKind,
@@ -228,24 +231,20 @@ function createLibraryAttachmentCommands(context) {
         appPaths,
         pathPolicy,
         persist: async () => {
-          const fresh = store.getPaper(paper.id);
-          if (!fresh) throw new Error('Paper does not exist');
-          const freshState = resolvePrimaryPdfState(fresh);
-          if (freshState.sourceStatus === 'ambiguous') {
-            throw ambiguousOriginalsError(paper.id, freshState.candidateAttachmentIds);
-          }
-          if (freshState.sourceRevision !== before.sourceRevision || freshState.primaryAttachmentId !== before.primaryAttachmentId) {
-            /** @type {Error & { code?: string }} */
-            const error = new Error('PDF_SOURCE_CHANGED');
-            error.code = 'PDF_SOURCE_CHANGED';
-            throw error;
-          }
-          store.savePaper(paper);
+          savedPaper = store.applyPaperChange({
+            paperId: paper.id, expectedUpdatedAt, expectedSourceRevision: before.sourceRevision,
+            change(current) { current.attachments = paper.attachments; },
+          });
         },
         listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
       });
       invalidateAttachmentAvailability();
-      return paper;
+      // A same-content no-op can also finish after a competing edit.
+      savedPaper ??= store.applyPaperChange({ paperId: paper.id, expectedUpdatedAt });
+      return { ...savedPaper, attachmentOutcome: {
+        status: result.duplicate ? 'duplicate' : result.replaced ? 'replaced' : 'added',
+        attachmentId: result.attachment.id,
+      } };
     },
 
     async library_update_translated_pdf_languages({ request }) {
@@ -270,11 +269,8 @@ function createLibraryAttachmentCommands(context) {
         let language = change.language;
         if (language !== null) {
           if (typeof language !== 'string' || !language.trim()) throw new Error('语言标签不能为空；清除语言请使用专用操作');
-          try {
-            [language] = Intl.getCanonicalLocales(language.trim());
-          } catch {
-            throw new Error(`无效的 BCP 47 语言标签：${language}`);
-          }
+          language = canonicalizeBcp47Language(change.language);
+          if (!language) throw new Error(`无效的 BCP 47 语言标签：${change.language}`);
         }
         return { paperId, attachmentId, expectedLanguage: change.expectedLanguage, language };
       });

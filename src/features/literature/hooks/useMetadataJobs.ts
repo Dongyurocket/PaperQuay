@@ -44,6 +44,11 @@ type PdfNamingSyncKind = 'metadata' | 'translatedLanguage';
 
 type LocaleText = (zh: string, en: string) => string;
 
+export interface TranslatedLanguageEditRequest {
+  paper: LiteraturePaper;
+  attachmentId: string;
+}
+
 interface TranslatedPdfAttachDraft {
   paper: LiteraturePaper;
   sourcePath: string;
@@ -71,6 +76,8 @@ export interface MetadataJobsState {
   metadataDialogBusy: boolean;
   tagDialogPaper: LiteraturePaper | null;
   setTagDialogPaper: Dispatch<SetStateAction<LiteraturePaper | null>>;
+  translatedPdfLanguageDraft: TranslatedLanguageEditRequest | null;
+  setTranslatedPdfLanguageDraft: Dispatch<SetStateAction<TranslatedLanguageEditRequest | null>>;
   translatedPdfAttachDraft: TranslatedPdfAttachDraft | null;
   setTranslatedPdfAttachDraft: Dispatch<SetStateAction<TranslatedPdfAttachDraft | null>>;
   resolveLlmMetadataFallback: (input: {
@@ -121,6 +128,7 @@ export function useMetadataJobs({
   const [metadataDialog, setMetadataDialog] = useState<MetadataParseDialogState | null>(null);
   const [metadataDialogBusy, setMetadataDialogBusy] = useState(false);
   const [tagDialogPaper, setTagDialogPaper] = useState<LiteraturePaper | null>(null);
+  const [translatedPdfLanguageDraft, setTranslatedPdfLanguageDraft] = useState<TranslatedLanguageEditRequest | null>(null);
   const [translatedPdfAttachDraft, setTranslatedPdfAttachDraft] = useState<TranslatedPdfAttachDraft | null>(null);
   const paperSaveInFlightRef = useRef(false);
 
@@ -592,9 +600,8 @@ export function useMetadataJobs({
         if (!proceed) { setStatusMessage(l('已取消附加翻译版 PDF', 'Translated PDF attachment cancelled')); setTranslatedPdfAttachDraft(null); return; }
       }
       const currentPrimary = paperTranslatedPdfAttachment(paper, libraryStorageDir)?.attachment ?? null;
-      const existingTranslatedIds = new Set(paper.attachments.filter((item) => item.kind === ATTACHMENT_KIND_TRANSLATED_PDF).map((item) => item.id));
       const replacing = Boolean(currentPrimary);
-      const updatedPaper = await addLibraryAttachment({
+      const { attachmentOutcome: outcome, ...updatedPaper } = await addLibraryAttachment({
         paperId: paper.id,
         sourcePath,
         kind: ATTACHMENT_KIND_TRANSLATED_PDF,
@@ -608,14 +615,9 @@ export function useMetadataJobs({
           }
           : {}),
       });
-      const nextPrimary = paperTranslatedPdfAttachment(updatedPaper, libraryStorageDir)?.attachment ?? null;
-      const unchangedSameAttachment = Boolean(
-        nextPrimary
-        && existingTranslatedIds.has(nextPrimary.id)
-        && (!replacing || (nextPrimary.id === currentPrimary?.id && (nextPrimary.language ?? null) === (language ?? null))),
-      );
-      if (unchangedSameAttachment) {
-        setStatusMessage(l('该译版已存在，可通过设置语言修改', 'This translated PDF already exists. Use Set language to update its metadata.'));
+      const changedAttachment = updatedPaper.attachments.find(item => item.id === outcome?.attachmentId);
+      if (outcome?.status === 'duplicate') {
+        setStatusMessage(l('该译版已存在', 'This translated PDF is already attached'));
       } else if (replacing) {
         setStatusMessage(l('已替换翻译版 PDF', 'Translated PDF replaced'));
       } else {
@@ -624,6 +626,16 @@ export function useMetadataJobs({
       await reloadAfterPaperUpdate(updatedPaper);
       emitNativePaperUpdated(updatedPaper);
       setTranslatedPdfAttachDraft(null);
+      if (changedAttachment && outcome?.status === 'duplicate' && await confirmAction({
+        title: l('该译版已存在', 'Translated PDF already attached'),
+        description: changedAttachment.fileName,
+        confirmLabel: l('设置这份译版的语言', 'Set language for this translated PDF'),
+      })) {
+        setTranslatedPdfLanguageDraft({ paper: updatedPaper, attachmentId: changedAttachment.id });
+      } else if (outcome?.status === 'replaced' && currentPrimary && changedAttachment
+        && (currentPrimary.language ?? null) !== (changedAttachment.language ?? null)) {
+        void onPdfNamingSync?.([paper.id], 'translatedLanguage');
+      }
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : l('附加翻译版 PDF 失败', 'Failed to attach the translated PDF'));
       throw nextError;
@@ -666,15 +678,13 @@ export function useMetadataJobs({
         expectedLanguage: attachment.language ?? null,
         language,
       }] });
-      for (const updatedPaper of result.papers) {
-        await reloadAfterPaperUpdate(updatedPaper);
-        emitNativePaperUpdated(updatedPaper);
-      }
+      for (const updatedPaper of result.papers) emitNativePaperUpdated(updatedPaper);
       setStatusMessage(l('译版语言已更新', 'Translated PDF language updated'));
-      const syncedPaperIds = result.papers.length > 0
-        ? result.papers.map((updatedPaper) => updatedPaper.id)
-        : [paper.id];
-      void onPdfNamingSync?.(syncedPaperIds, 'translatedLanguage');
+      try {
+        for (const updatedPaper of result.papers) await reloadAfterPaperUpdate(updatedPaper);
+      } finally {
+        if (result.changedCount > 0) void onPdfNamingSync?.([paper.id], 'translatedLanguage');
+      }
     } finally { setPaperSaving(false); }
   };
 
@@ -711,6 +721,8 @@ export function useMetadataJobs({
     tagDialogPaper,
     setTagDialogPaper,
     translatedPdfAttachDraft,
+    translatedPdfLanguageDraft,
+    setTranslatedPdfLanguageDraft,
     setTranslatedPdfAttachDraft,
     resolveLlmMetadataFallback,
     handleEnrichAllMetadata,

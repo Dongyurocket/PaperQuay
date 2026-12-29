@@ -19,7 +19,7 @@ import type {
   PaperTier,
   TranslatedPdfLanguageChange,
 } from '../../../types/library';
-import { ATTACHMENT_KIND_TRANSLATED_PDF } from '../../../utils/libraryPaper';
+import { ATTACHMENT_KIND_TRANSLATED_PDF, isSideBySideTranslatedAttachment } from '../../../utils/libraryPaper';
 import type { LiteraturePaperRagStatus } from '../components/LiteraturePaperList';
 import type { RagBatchMode, RagBatchSelection } from '../../../services/ragIndexStatus';
 import type { TranslatedPdfLanguageBatchEntry } from '../components/TranslatedPdfLanguageBatchDialog';
@@ -461,7 +461,7 @@ export function useBatchOperations({
       const selectedPapers = await resolveSelectedPapers(paperSelectionRef.current.ids);
       const entries = selectedPapers.flatMap((paper) => paper.attachments
         .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF)
-        .map((attachment) => ({ paper, attachmentId: attachment.id, fileName: attachment.fileName, language: attachment.language ?? null })));
+        .map((attachment) => ({ paper, attachmentId: attachment.id, fileName: attachment.fileName, variant: isSideBySideTranslatedAttachment(attachment) ? 'sbs' : 'standard', language: attachment.language ?? null })));
       setTranslatedPdfLanguageBatch({
         entries,
         skippedCount: selectedPapers.filter((paper) => !paper.attachments.some((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF)).length,
@@ -475,16 +475,16 @@ export function useBatchOperations({
     setBatchWorking(true);
     try {
       const result = await updateTranslatedPdfLanguages({ changes });
-      for (const paper of result.papers) {
-        await reloadAfterPaperUpdate(paper);
-        emitNativePaperUpdated(paper);
-      }
+      for (const paper of result.papers) emitNativePaperUpdated(paper);
       setTranslatedPdfLanguageBatch(null);
       setStatusMessage(l(`已更新 ${result.changedCount} 个译版语言`, `Updated ${result.changedCount} translated PDF languages`));
-      void onPdfNamingSync?.(
-        result.papers.map((paper) => paper.id),
-        'translatedLanguage',
-      );
+      try {
+        for (const paper of result.papers) await reloadAfterPaperUpdate(paper);
+      } finally {
+        if (result.changedCount > 0) void onPdfNamingSync?.(
+          [...new Set(result.papers.map((paper) => paper.id))], 'translatedLanguage',
+        );
+      }
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : l('批量更新失败，请刷新预览后重试', 'Batch update failed; refresh the preview and retry'));
       throw nextError;

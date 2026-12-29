@@ -35,8 +35,7 @@ test('RDR-05: TranslatedPdfPane uses real PdfViewer zoom controller, container-q
   assert.match(paneSource, /pq-translated-pane-title/);
   assert.match(paneSource, /pq-translated-pane-filename/);
   assert.match(css, /\.pq-translated-pane-header\s*\{[\s\S]*container-name:\s*translatedheader;/);
-  assert.match(workspaceSource, /ATTACHMENT_KIND_TRANSLATED_PDF/);
-  assert.match(workspaceSource, /onTranslatedPdfVariantChange=\{setSelectedTranslatedPdfPath\}/);
+  assert.match(workspaceSource, /buildTranslatedPdfOptions\(currentDocument, l\)/);
 
   // JSDOM behavioral verification of TranslatedPdfPane wired to a PdfViewer zoom controller.
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
@@ -147,18 +146,21 @@ test('RDR-05: TranslatedPdfPane uses real PdfViewer zoom controller, container-q
 
   const container = dom.window.document.getElementById('root')!;
   const root = createRoot(container);
-  let selectedVariant = 'C:/translations/paper-zh.pdf';
+  let selectedVariant = 'attachment:first';
+  let variantLabel = '译版 · zh-CN · 单栏译文';
   let syncEnabled = true;
 
   const renderPane = async () => {
     await act(async () => {
       root.render(React.createElement(TranslatedPdfPane, {
         workspaceKey: 'native-library:p1',
-        translatedPdfPath: selectedVariant,
+        translatedPdfPath: 'C:/translations/shared.pdf',
+        attachmentId: selectedVariant.slice('attachment:'.length),
+        variantLabel,
         fileName: 'very-long-translated-aerodynamics-paper-filename-2026.pdf',
         translatedPdfVariants: [
-          { path: 'C:/translations/paper-zh.pdf', label: '标准译版' },
-          { path: 'C:/translations/paper-sbs.pdf', label: '双栏对照版' },
+          { path: 'C:/translations/shared.pdf', attachmentId: 'first', label: variantLabel },
+          { path: 'C:/translations/shared.pdf', attachmentId: 'second', label: '译版 · pt-BR · 双栏对照' },
         ],
         onTranslatedPdfVariantChange: (nextPath: string) => {
           selectedVariant = nextPath;
@@ -208,10 +210,16 @@ test('RDR-05: TranslatedPdfPane uses real PdfViewer zoom controller, container-q
     const select = container.querySelector('select[aria-label="选择译版 PDF"]') as HTMLSelectElement;
     assert.ok(select);
     await act(async () => {
-      select.value = 'C:/translations/paper-sbs.pdf';
+      select.value = 'attachment:second';
       select.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
     });
-    assert.equal(selectedVariant, 'C:/translations/paper-sbs.pdf');
+    assert.equal(selectedVariant, 'attachment:second');
+    variantLabel = '译版 · pt-BR · 双栏对照';
+    await renderPane();
+    assert.equal(select.value, selectedVariant);
+    assert.equal(container.querySelector('.pq-translated-pane-title')?.textContent, variantLabel);
+    assert.equal(container.querySelector('.pq-translated-pane-filename')?.getAttribute('title'),
+      'very-long-translated-aerodynamics-paper-filename-2026.pdf');
 
     // Sync scroll toggle works.
     const syncBtn = [...container.querySelectorAll('button')].find((b) =>

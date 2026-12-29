@@ -444,6 +444,99 @@ test('LIB-03/2: RetainPdfTranslationPanel refreshes status on transitions, shows
   assert.ok(statusCalls > beforeEventStatusCalls, 'status must refresh on terminal job event transition');
 });
 
+test('translation shortcuts replace, edit, reveal and remove the selected attachment', async t => {
+  currentLocale = 'en-US';
+  const revealed: string[] = [];
+  Reflect.set(globalThis, '__pqRevealTranslation', (path: string) => revealed.push(path));
+  t.after(() => { currentLocale = 'zh-CN'; Reflect.deleteProperty(globalThis, '__pqRevealTranslation'); });
+  const { default: StatusBar } = await loadBundledModule('src/features/literature/details/PaperDetailsStatusBar.tsx', {
+    desktop: 'export const revealLocalPath = async path => { globalThis.__pqRevealTranslation(path); return { ok: true }; };',
+    toast: 'export const toast = () => {};',
+    literatureUi: 'export const paperTranslatedPdfAttachment = paper => ({ attachment: paper.attachments[0], path: paper.attachments[0].storedPath });',
+  });
+  const paper = makePaper({ attachments: [
+    makeAttachment({ id: 'first', kind: 'translated-pdf', language: 'fr', variant: 'standard' }),
+    makeAttachment({ id: 'second', kind: 'translated-pdf', language: ' Und ', variant: 'sbs', storedPath: 'D:/translations/paper.pdf' }),
+  ] });
+  const targets: string[] = [];
+  const view = await mountComponent(StatusBar, {
+    paper, actionState: null, ragStatus: 'none', onOpenPaper() {},
+    onAttachTranslatedPdf: (_paper: LiteraturePaper, id: string) => targets.push(id),
+    onRemoveTranslatedPdf: (_paper: LiteraturePaper, id: string) => targets.push(id),
+    onSetTranslatedPdfLanguage: (id: string) => targets.push(id),
+  });
+  t.after(() => view.unmount());
+  const chip = [...view.container.querySelectorAll('button')].find(button => button.textContent?.includes('Translated PDF'))!;
+  for (const action of ['Replace Translated PDF', 'Set Translation Language', 'Show in Folder', 'Remove Translated PDF']) {
+    await act(async () => chip.click());
+    const item = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(button =>
+      button.textContent?.includes(action) && button.textContent.includes('Language pending') && button.textContent.includes('Side by side'));
+    assert.ok(item, action);
+    await act(async () => item.click());
+  }
+  assert.deepEqual(targets, ['second', 'second', 'second']);
+  assert.deepEqual(revealed, ['D:/translations/paper.pdf']);
+});
+
+test('translated-language naming sync respects off, prompts before applying, and applies only managed rename operations', async t => {
+  const previews: unknown[] = [];
+  const applies: unknown[] = [];
+  let operations = [
+    { attachmentId: 'managed', executionStatus: 'rename' },
+    { attachmentId: 'linked', executionStatus: 'skipped-external' },
+  ];
+  const mocks = {
+    preview(scope: unknown) {
+      previews.push(scope);
+      return { planHash: 'hash', renameCount: operations.filter(op => op.executionStatus === 'rename').length, operations };
+    },
+    apply(request: unknown) {
+      applies.push(request);
+      return { renamedCount: 1, updatedPapers: [], pathMap: {} };
+    },
+  };
+  Reflect.set(globalThis, '__pqLanguageSync', mocks);
+  t.after(() => Reflect.deleteProperty(globalThis, '__pqLanguageSync'));
+  const { usePdfNamingSync } = await loadBundledModule('src/features/literature/dialogs/PdfFilenameNormalizeDialog.tsx', {
+    library: `
+      export const previewLibraryPdfAssetNames = scope => globalThis.__pqLanguageSync.preview(scope);
+      export const applyLibraryPdfAssetNames = request => globalThis.__pqLanguageSync.apply(request);
+      export const listLibraryPdfAssetOperations = async () => [];
+      export const rollbackLibraryPdfAssetOperation = async () => {};
+    `,
+    toast: 'export const toast = Object.assign(() => {}, { success() {}, error() {} });',
+  });
+  let sync: ReturnType<typeof usePdfNamingSync>;
+  function Harness({ policy }: { policy: string }) {
+    sync = usePdfNamingSync({ librarySettings: { pdfNamingConfig: { syncOnTranslatedLanguageUpdate: policy } },
+      demoMode: false, l: (zh: string) => zh });
+    return null;
+  }
+  const view = await mountComponent(Harness, { policy: 'off' });
+  t.after(() => view.unmount());
+  const run = () => act(async () => sync.runSync(['p', 'p'], 'translatedLanguage'));
+  await run();
+  assert.deepEqual(previews, []);
+  await view.render({ policy: 'prompt' });
+  await run();
+  const scope = { paperIds: ['p'], roles: ['translated'] };
+  assert.deepEqual(previews, [scope]);
+  assert.equal(sync.prompt.renameCount, 1);
+  assert.deepEqual(applies, []);
+  await act(async () => sync.runSync(['second-paper'], 'translatedLanguage'));
+  assert.deepEqual(sync.prompt.paperIds, ['p']);
+  await act(async () => sync.dismissPrompt());
+  assert.deepEqual(sync.prompt.paperIds, ['second-paper']);
+  await act(async () => sync.dismissPrompt());
+  assert.equal(sync.prompt, null);
+  await view.render({ policy: 'auto' });
+  await run();
+  assert.deepEqual(applies, [{ planHash: 'hash', attachmentIds: ['managed'], scope }]);
+  operations = operations.filter(op => op.attachmentId === 'linked');
+  await run();
+  assert.equal(applies.length, 1);
+});
+
 test('LIB-03/3 & LIB-08/2: useMetadataJobs uses replace semantics for manual Replace Translated PDF and optimistic lock + broadcast for context-menu Add Tag', async (t) => {
   const addAttachmentCalls: any[] = [];
   const updatePaperCalls: any[] = [];
@@ -576,6 +669,16 @@ test('LIB-03/3 & LIB-08/2: useMetadataJobs uses replace semantics for manual Rep
     deleteReplacedFile: true,
   });
   assert.equal(statuses.at(-1), '已替换翻译版 PDF');
+
+  const duplicate = makeAttachment({ id: 'duplicate', kind: 'translated-pdf', fileName: 'duplicate.pdf', language: 'und' });
+  const duplicatePaper = makePaper({ id: paperWithOldTrans.id, attachments: [...paperWithOldTrans.attachments, duplicate] });
+  Reflect.get(globalThis, '__pqB3JobsMocks').addAttachment = async () => ({
+    ...duplicatePaper, attachmentOutcome: { status: 'duplicate', attachmentId: duplicate.id },
+  });
+  await act(async () => latestJobs.setTranslatedPdfAttachDraft({ paper: paperWithOldTrans, sourcePath: 'D:/incoming/same.pdf' }));
+  await act(async () => latestJobs.handleConfirmTranslatedPdfAttach('zh-CN'));
+  assert.deepEqual(latestJobs.translatedPdfLanguageDraft, { paper: duplicatePaper, attachmentId: duplicate.id });
+  assert.equal(nativeEvents.at(-1).attachmentOutcome, undefined);
 
   // 2) Context-menu Add Tag passes expectedUpdatedAt and emits native-paper-updated.
   const paperForTag = makePaper({ id: 'p-tag', updatedAt: 7777, tags: [{ id: 't0', name: 'existing', color: null }] });
@@ -1421,8 +1524,11 @@ test('LIB-07/4: LiteratureLibraryView restores Smart View category/search, clear
         }
       `,
       useMetadataJobs: `
+        import { useState } from 'react';
         export function useMetadataJobs() {
+          const [translatedPdfLanguageDraft, setTranslatedPdfLanguageDraft] = useState(null);
           return {
+            translatedPdfLanguageDraft, setTranslatedPdfLanguageDraft,
             metadataWorking: false, setMetadataWorking: () => {}, resolveLlmMetadataFallback: async () => null,
             handleSavePaper: async () => {}, handleToggleFavorite: async () => {},
             handleSetPaperTier: async (p, tier) => { globalThis.__pqB3TierCall(p.id, tier); },
@@ -1456,6 +1562,22 @@ test('LIB-07/4: LiteratureLibraryView restores Smart View category/search, clear
   const view = await mountComponent(LiteratureLibraryView, { onOpenPaper: () => {} });
   t.after(() => view.unmount());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+  let handled = 0;
+  const offPage = makePaper({ id: 'off-page', attachments: [
+    makeAttachment({ id: 'first', kind: 'translated-pdf', fileName: 'first.pdf' }),
+    makeAttachment({ id: 'chosen', kind: 'translated-pdf', fileName: 'off-page.pdf', language: 'pt-BR', variant: 'sbs' }),
+  ] });
+  const handoff = { onOpenPaper() {}, translatedLanguageEditRequest: { paper: offPage, attachmentId: 'chosen' },
+    onTranslatedLanguageEditHandled: () => { handled++; } };
+  await view.render(handoff);
+  assert.equal(handled, 1);
+  assert.match(document.querySelector('[role="dialog"]')?.textContent ?? '', /off-page.pdf · pt-BR · 双栏对照/);
+  await view.render({ onOpenPaper() {} });
+  assert.equal(handled, 1);
+  const cancelEdit = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(item => item.textContent === '取消');
+  assert.ok(cancelEdit);
+  await act(async () => cancelEdit.click());
 
   // Selecting saved view restores categoryId ('c-aero'), searchQuery ('vortex'), filters, and highlights activeSavedViewId.
   assert.equal(latestSidebarProps.savedViews.length, 1);

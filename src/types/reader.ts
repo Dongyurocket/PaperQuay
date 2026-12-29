@@ -1308,6 +1308,7 @@ export interface ZoteroLibraryItem {
   localPdfPath?: string;
   /** 文献库中附加的翻译版 PDF（retainpdf 输出，页码与原版对应）的本地路径 */
   translatedPdfPath?: string;
+  translatedAttachmentId?: string;
 }
 
 export interface ZoteroCollection {
@@ -1355,6 +1356,8 @@ export interface WorkspaceItem extends ZoteroLibraryItem {
     path: string;
     name: string;
     role: string;
+    language?: string | null;
+    variant?: string | null;
     attachmentId?: string;
     contentHash?: string | null;
     pageCount?: number | null;

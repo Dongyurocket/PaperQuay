@@ -41,6 +41,8 @@ export interface PaperFileLocationOptions {
   storageDir?: string | null;
   mineruCacheDir?: string | null;
   autoLoadSiblingJson?: boolean;
+  /** The reader overview has a reveal action on every attachment row. */
+  includeAllTranslations?: boolean;
   /** Reader documents also include standalone PDFs with their own cache identity. */
   workspaceItem?: WorkspaceItem;
   mineruPath?: string;
@@ -77,7 +79,7 @@ export function buildPaperFileLocationTargets(
   const translatedAttachments = paper.attachments
     .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && !attachment.missing)
     .sort((left, right) => right.createdAt - left.createdAt)
-    .slice(0, MAX_TRANSLATED_PDF_LOCATIONS);
+    .slice(0, options.includeAllTranslations ? undefined : MAX_TRANSLATED_PDF_LOCATIONS);
 
   for (const attachment of translatedAttachments) {
     targets.push({

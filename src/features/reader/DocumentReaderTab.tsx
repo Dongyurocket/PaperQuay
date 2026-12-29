@@ -2,7 +2,8 @@ import { Button } from '../../ui/button';
 import { useReaderAnnotationGuard } from './hooks/useReaderAnnotationGuard';
 import { useReaderAttachment } from './hooks/useReaderAttachment';
 import { attachmentSource, canUseOriginal } from './readerAttachments';
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
+import { resolveDirtyReaderEditor } from './dirtyReaderEditor';
 import ReaderWorkspace from './ReaderWorkspace';
 import {
   type JumpToNoteAnchorEventDetail,
@@ -88,16 +89,18 @@ const NOOP_TOGGLE_LEFT_SIDEBAR = () => undefined;
 
 function DocumentReaderTab(props: DocumentReaderTabProps) {
   const { view: requested, selectPath } = useReaderAttachment(props.document, props.pendingNoteAnchorJump, props.attachmentRequest);
-  const view = props.pinnedEditor ?? requested;
+  const { view, deferred } = useMemo(
+    () => resolveDirtyReaderEditor(props.pinnedEditor, requested, props.removed),
+    [props.pinnedEditor, requested, props.removed],
+  );
   const { root, release } = useReaderAnnotationGuard(props.tabId, view, props.onPinEditor);
-  const changeAttachment = useCallback(async (path: string) => {
-    if (path !== view.localPdfPath && await release()) selectPath(path);
-  }, [release, selectPath, view.localPdfPath]);
-  const deferred = props.removed || requested.activeAttachmentId !== view.activeAttachmentId ||
-    requested.sourceRevision !== view.sourceRevision || requested.localPdfPath !== view.localPdfPath;
+  const changeAttachment = useCallback(async (path: string, attachmentId?: string) => {
+    const switching = path !== view.localPdfPath || (attachmentId && attachmentId !== view.activeAttachmentId);
+    if (switching && await release()) selectPath(path, attachmentId);
+  }, [release, selectPath, view.activeAttachmentId, view.localPdfPath]);
   const allowWork = canUseOriginal(view);
   const key = view.activeAttachmentId
-    ? JSON.stringify([view.workspaceId, view.sourceRevision, view.activeAttachmentId, view.sourcePaused, view.localPdfPath])
+    ? JSON.stringify([view.workspaceId, view.sourceRevision, view.activeAttachmentId, view.sourcePaused, view.localPdfPath, attachmentSource(props.pinnedEditor ?? view).contentHash])
     : view.workspaceId;
   return (
     <div className="h-full min-h-0" ref={root}>
@@ -117,7 +120,7 @@ function DocumentReaderTab(props: DocumentReaderTabProps) {
 }
 
 function ReaderDocumentSession(props: DocumentReaderTabProps & {
-  onSelectAttachment?: (path: string) => void;
+  onSelectAttachment?: (path: string, attachmentId?: string) => void;
   deferred: boolean;
   release: () => Promise<boolean>;
 }) {
@@ -145,9 +148,9 @@ function ReaderDocumentSession(props: DocumentReaderTabProps & {
     if (stage === 'reading' || await release()) setWorkspaceStage(stage);
   }, [release, setWorkspaceStage]);
   const selectOriginal = useCallback(() => {
-    if (onSelectAttachment) onSelectAttachment(originalPdfPath);
+    if (onSelectAttachment) onSelectAttachment(originalPdfPath, currentDocument.primaryAttachmentId ?? undefined);
     else handleOpenOriginalPdf();
-  }, [onSelectAttachment, originalPdfPath, handleOpenOriginalPdf]);
+  }, [currentDocument.primaryAttachmentId, onSelectAttachment, originalPdfPath, handleOpenOriginalPdf]);
 
   void handleSelectQaAttachments;
 

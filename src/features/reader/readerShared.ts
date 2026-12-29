@@ -23,7 +23,7 @@ import type {
 } from '../../types/reader';
 import type { LiteraturePaper, LiteraturePaperTaskState } from '../../types/library';
 import type { MineruParseQualitySummary } from './parseQuality';
-import { resolveAttachmentPdfPath, resolvePaperPdfAttachment, resolvePaperTranslatedPdfAttachment } from '../../utils/libraryPaper.ts';
+import { isSideBySideTranslatedAttachment, resolveAttachmentPdfPath, resolvePaperPdfAttachment, resolvePaperTranslatedPdfAttachment } from '../../utils/libraryPaper.ts';
 import { getFileNameFromPath } from '../../utils/text.ts';
 import { validateCustomResearchSkillsList } from '../../shared/qaResearchSkills.cjs';
 
@@ -1399,10 +1399,13 @@ export function createNativeLibraryWorkspaceItem(
       contentHash: item.contentHash,
       pageCount: item.pageCount,
       name: item.fileName,
-      label: [item.label, item.versionDate, item.kind === 'translated-pdf' && item.variant === 'sbs' ? 'SBS' : null]
+      language: item.language,
+      variant: item.kind === 'translated-pdf'
+        ? (isSideBySideTranslatedAttachment(item) ? 'sbs' : 'standard') : item.variant,
+      label: [item.label, item.versionDate]
         .filter(Boolean).join(' · '),
       role: item.kind === 'translated-pdf'
-        ? `Translated${item.language ? ` · ${item.language}` : ''}`
+        ? 'Translated'
         : item.kind === 'supplementary-pdf' ? 'Supplementary'
         : item.kind === 'annotated-pdf' ? 'Annotated'
         : item.id === primary?.attachment.id ? 'Original' : 'Version',
@@ -1412,10 +1415,10 @@ export function createNativeLibraryWorkspaceItem(
   const active = original ?? pdfVariants[0];
   if (!active) return null;
 
-  const translatedPdfPath = resolvePaperTranslatedPdfAttachment({
+  const translated = resolvePaperTranslatedPdfAttachment({
     ...paper,
     attachments: paper.attachments.filter(item => pdfVariants.some(variant => variant.attachmentId === item.id)),
-  }, { storageDir })?.path;
+  }, { storageDir });
   const workspaceId = `native-library:${paper.id}`;
 
   return {
@@ -1428,7 +1431,8 @@ export function createNativeLibraryWorkspaceItem(
     itemType: 'pdf',
     attachmentFilename: active.name,
     localPdfPath: active.path,
-    translatedPdfPath,
+    translatedPdfPath: translated?.path,
+    translatedAttachmentId: translated?.attachment.id,
     primaryAttachmentId: paper.primaryAttachmentId ?? primary?.attachment.id ?? null,
     activeAttachmentId: active.attachmentId,
     sourceRevision: paper.sourceRevision,

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.13.3-2563eb?style=flat-square" alt="Version v0.13.3">
+  <img src="https://img.shields.io/badge/version-v0.13.4-2563eb?style=flat-square" alt="Version v0.13.4">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -93,6 +93,8 @@ See the [User Manual (Chinese)](./docs/USER_MANUAL.zh-CN.md) for step-by-step gu
 ---
 
 ## Recent Updates
+
+- **v0.13.4** fixes translated PDFs still showing “Language pending” after you set their language. The open reader and comparison pane update the selected attachment’s label and preserve unsaved form input.
 
 - **v0.13.3** updates the Windows updater's `semver` dependency to fix a denial-of-service vulnerability.
 

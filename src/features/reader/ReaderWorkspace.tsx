@@ -19,7 +19,7 @@ import { FloatingAssistantPanel, SelectionQuickActions } from './readerWorkspace
 import TranslatedPdfPane from './TranslatedPdfPane';
 import { registerCommands } from '../../ui/commands';
 import { getFileNameFromPath } from '../../utils/text';
-import { ATTACHMENT_KIND_TRANSLATED_PDF, resolveAttachmentPdfPath } from '../../utils/libraryPaper';
+import { buildTranslatedPdfOptions, pdfOptionValue } from './documentReaderPdfOptions';
 import { getPdfSourceSignature } from '../pdf/pdfDocumentSource';
 import { isSameLocalPath } from './documentReaderPdfPaths';
 import {
@@ -103,10 +103,11 @@ interface ReaderWorkspaceProps {
   onOpenOriginalPdf: () => void;
   currentPdfPath: string;
   availablePdfOptions: Array<{
+    attachmentId?: string;
     path: string;
     label: string;
   }>;
-  onCurrentPdfPathChange: (path: string) => void;
+  onCurrentPdfPathChange: (path: string, attachmentId?: string) => void;
   pdfAnnotationSaveDirectory: string;
   originalPdfPath: string;
   pdfSource: PdfSource;
@@ -356,29 +357,18 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
   const zoom = useAttachmentZoom(currentDocument.workspaceId, currentDocument.activeAttachmentId);
   const pdfCompareMode = readingViewMode === 'pdf-compare';
   const showDualPane = readingViewMode === 'dual-pane' || pdfCompareMode;
-  const [selectedTranslatedPdfPath, setSelectedTranslatedPdfPath] = useState(currentDocument.translatedPdfPath ?? '');
-  useEffect(() => {
-    setSelectedTranslatedPdfPath(currentDocument.translatedPdfPath ?? '');
-  }, [currentDocument.translatedPdfPath, currentDocument.workspaceId]);
-  const translatedPdfVariants = useMemo(() => {
-    const variants = (props.overviewPaper?.attachments ?? [])
-      .filter((attachment) => attachment.kind === ATTACHMENT_KIND_TRANSLATED_PDF && !attachment.missing &&
-        (!currentDocument.activeAttachmentId || currentDocument.pdfVariants?.some(entry => entry.attachmentId === attachment.id)))
-      .map((attachment) => ({
-        path: resolveAttachmentPdfPath(attachment, { storageDir: props.libraryStorageDir }),
-        label: attachment.fileName || attachment.language || l('译版 PDF', 'Translated PDF'),
-      }))
-      .filter((variant) => variant.path);
-    const currentPath = currentDocument.translatedPdfPath?.trim() ?? '';
-    if (currentPath && !variants.some((variant) => isSameLocalPath(variant.path, currentPath))) {
-      variants.unshift({ path: currentPath, label: getFileNameFromPath(currentPath) || l('译版 PDF', 'Translated PDF') });
-    }
-    return variants;
-  }, [currentDocument.activeAttachmentId, currentDocument.pdfVariants, currentDocument.translatedPdfPath, l, props.libraryStorageDir, props.overviewPaper]);
-  const translatedPdfPath = currentDocument.activeAttachmentId &&
-    !translatedPdfVariants.some(entry => entry.path === selectedTranslatedPdfPath)
-    ? currentDocument.translatedPdfPath ?? '' : selectedTranslatedPdfPath;
-  const translatedAttachmentId = currentDocument.pdfVariants?.find(entry => entry.path === translatedPdfPath)?.attachmentId;
+  const [selectedTranslation, setSelectedTranslation] = useState<{ workspaceId: string; value: string }>();
+  const translatedPdfVariants = useMemo(() => buildTranslatedPdfOptions(currentDocument, l), [currentDocument, l]);
+  const selectedVariant = translatedPdfVariants.find(option =>
+    selectedTranslation?.workspaceId === currentDocument.workspaceId && pdfOptionValue(option) === selectedTranslation.value)
+    ?? translatedPdfVariants.find(option => option.attachmentId && option.attachmentId === currentDocument.activeAttachmentId)
+    ?? translatedPdfVariants.find(option => option.attachmentId && option.attachmentId === currentDocument.translatedAttachmentId)
+    ?? translatedPdfVariants.find(option => isSameLocalPath(option.path, currentDocument.translatedPdfPath ?? ''))
+    ?? translatedPdfVariants[0];
+  const translatedPdfPath = selectedVariant?.path ?? '';
+  const translatedAttachmentId = selectedVariant?.attachmentId;
+  const translatedContentHash = translatedAttachmentId
+    ? currentDocument.pdfVariants?.find(entry => entry.attachmentId === translatedAttachmentId)?.contentHash : undefined;
   const compareOriginalSource = useMemo<PdfSource>(
     () => originalPdfPath.trim() ? { kind: 'local-path', path: originalPdfPath } : null,
     [originalPdfPath],
@@ -672,15 +662,16 @@ export function ReadingStage(props: ReaderWorkspaceProps & { immersiveReading: b
               >
                 {pdfCompareMode ? (
                   <TranslatedPdfPane
-                    key={translatedAttachmentId}
+                    key={JSON.stringify([translatedAttachmentId, translatedContentHash])}
                     attachmentId={translatedAttachmentId}
                     workspaceKey={currentDocument.workspaceId}
                     scrollPosition={props.pdfScrollPositions?.[rightPageSyncContext]}
                     onScrollPositionChange={onPdfScrollPositionChange}
                     translatedPdfPath={translatedPdfPath}
-                    fileName={translatedPdfPath ? getFileNameFromPath(translatedPdfPath) : ''}
+                    fileName={selectedVariant?.title}
+                    variantLabel={selectedVariant?.label}
                     translatedPdfVariants={translatedPdfVariants}
-                    onTranslatedPdfVariantChange={setSelectedTranslatedPdfPath}
+                    onTranslatedPdfVariantChange={value => setSelectedTranslation({ workspaceId: currentDocument.workspaceId, value })}
                     pageSyncSignal={rightPageSyncSignal}
                     syncEnabled={pdfCompareSyncEnabled}
                     onSyncEnabledChange={setPdfCompareSyncEnabled}
@@ -1030,6 +1021,7 @@ function ReaderWorkspace(props: ReaderWorkspaceProps) {
           documentYear={currentDocument.year}
           currentPdfName={currentPdfName}
           currentPdfVariantLabel={currentPdfVariantLabel}
+          activeAttachmentId={currentDocument.activeAttachmentId}
           currentPdfPath={currentPdfPath}
           availablePdfOptions={availablePdfOptions}
           workspaceStage={workspaceStage}

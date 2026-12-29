@@ -613,7 +613,6 @@ test('E5: batch exclude affected index counter includes stale alongside ready/pe
         export const setLibraryRagMembership = async () => ({ papers: [], failures: [] });
         export const updateTranslatedPdfLanguages = async () => ({ papers: [], changedCount: 0 });
       `,
-      libraryPaper: 'export const ATTACHMENT_KIND_TRANSLATED_PDF = "translated_pdf";',
       literatureLibraryUtils: 'export const reorderPaperList = (p) => p;',
       libraryEvents: 'export const emitNativePaperUpdated = () => {};',
     },

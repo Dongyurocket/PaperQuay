@@ -1404,21 +1404,14 @@ function createRetainPdfIntegration(context) {
     }
   }
 
-  async function persistTranslationWithFence(record, mutatedPaper, priorAttachmentIds) {
+  async function persistTranslationWithFence(record, mutatedPaper, expectedUpdatedAt) {
     if (typeof store.applyPaperChange === 'function') {
-      const nextAttachments = Array.isArray(mutatedPaper.attachments) ? mutatedPaper.attachments : [];
-      const nextIds = new Set(nextAttachments.map((item) => item.id));
-      const removedIds = new Set(priorAttachmentIds.filter((id) => !nextIds.has(id)));
-      const nextTranslated = nextAttachments.filter((item) => item.kind === 'translated-pdf');
       store.applyPaperChange({
         paperId: record.paperId,
+        expectedUpdatedAt,
         change(current) {
           assertTranslationSource(record, current);
-          const nonTranslated = (current.attachments || []).filter((item) => item.kind !== 'translated-pdf');
-          const preservedTranslated = (current.attachments || []).filter((item) => (
-            item.kind === 'translated-pdf' && !removedIds.has(item.id) && !nextIds.has(item.id)
-          ));
-          current.attachments = [...nonTranslated, ...preservedTranslated, ...nextTranslated];
+          current.attachments = mutatedPaper.attachments;
         },
       });
       return;
@@ -1448,7 +1441,7 @@ function createRetainPdfIntegration(context) {
     touch(record);
 
     const settings = store.loadSettings();
-    const priorAttachmentIds = (paper.attachments || []).map((item) => item.id);
+    const expectedUpdatedAt = paper.updatedAt;
     const existingPrimary = cleanString(record.attachmentId)
       ? (paper.attachments || []).find((item) => (
         item.id === record.attachmentId
@@ -1466,7 +1459,7 @@ function createRetainPdfIntegration(context) {
       settings,
       appPaths,
       persist: async () => {
-        await persistTranslationWithFence(record, paper, priorAttachmentIds);
+        await persistTranslationWithFence(record, paper, expectedUpdatedAt);
       },
       listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
     });
@@ -1519,7 +1512,7 @@ function createRetainPdfIntegration(context) {
       const paper = store.getPaper(record.paperId);
       if (!paper) throw new Error('文献不存在或已被删除，无法附加双栏对照 PDF');
       assertTranslationSource(record, paper);
-      const priorAttachmentIds = (paper.attachments || []).map((item) => item.id);
+      const expectedUpdatedAt = paper.updatedAt;
       const existingSbs = cleanString(record.sideBySideAttachmentId)
         ? (paper.attachments || []).find((item) => (
           item.id === record.sideBySideAttachmentId && item.kind === 'translated-pdf'
@@ -1535,7 +1528,7 @@ function createRetainPdfIntegration(context) {
         settings: store.loadSettings(),
         appPaths,
         persist: async () => {
-          await persistTranslationWithFence(record, paper, priorAttachmentIds);
+          await persistTranslationWithFence(record, paper, expectedUpdatedAt);
         },
         listAttachmentsByStoredPath: (storedPath) => store.findAttachmentsByStoredPath(storedPath),
       });

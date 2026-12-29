@@ -1,5 +1,17 @@
 # PaperQuay v{{VERSION}}
 
-此 Windows x64 安全补丁将自动更新器使用的 `semver` 从 7.7.4 升至 7.8.6，修复版本范围解析可能长时间占用 CPU 的问题。[上游安全公告](https://github.com/npm/node-semver/security/advisories/GHSA-rfgr-cjwv-66j6)
+## 中文
 
-从 v0.13.2 升级时，可在设置中检查更新，也可下载本页的 `PaperQuay-{{VERSION}}-win-x64.exe` 运行安装。
+此补丁适用于 Windows x64。
+
+- 修改译版 PDF 的语言后，已打开的阅读器和对照栏会更新对应附件的语言标签，同时保留 PDF 表单中尚未保存的输入。多份译版共用文件路径时，也可以按附件选择所需版本。
+- 用相同文件替换同一译版且未指定语言时，保留已确认的语言。单篇和批量修改语言后，受管 PDF 的文件名同步均遵循现有命名设置。
+- 若旧版已将附件语言记为 `und`，请在文献详情的附件列表中核对文件名和版式，打开对应译版的菜单，点“更改语言或版式”，填写实际语言，预览并确认。
+
+## English
+
+This patch applies to Windows x64.
+
+- Changing a translated PDF’s language updates its label in the open reader and comparison pane while preserving unsaved PDF form input. You can select individual attachments even when several translations share a file path.
+- Replacing a translation with the same file preserves its confirmed language when the replacement omits the language. Both individual and batch language changes follow your existing filename settings for managed PDFs.
+- To correct an older attachment recorded as `und`, open the paper’s attachment list and identify the translation by filename and layout. Open its menu, choose **Change language or layout**, enter the actual language, preview the change, and confirm.

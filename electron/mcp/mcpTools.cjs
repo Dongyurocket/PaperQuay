@@ -1656,8 +1656,8 @@ const definitions = [
         paperId: { type: 'string', description: 'The unique ID of the paper in PaperQuay.' },
         sourcePath: { type: 'string', description: 'Absolute path of the translated PDF to attach.' },
         language: {
-          type: 'string',
-          description: 'Optional BCP 47 language tag for the translated PDF (e.g. zh-CN, en, ja; defaults to und).',
+          type: ['string', 'null'],
+          description: 'BCP 47 language tag. Omit for und or pass null for an unspecified language.',
         },
         variant: {
           type: 'string',

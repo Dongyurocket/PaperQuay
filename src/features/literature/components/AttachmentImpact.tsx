@@ -2,6 +2,7 @@ import { Button } from '../../../ui/button';
 import { useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import type { AttachmentChangePreview, AttachmentPreviewFile, LiteratureAttachment } from '../../../types/library';
+import { translatedLanguageLabel, translatedLayoutLabel } from '../../../utils/translatedPdfLabels';
 import { formatFileSize } from '../../../utils/files';
 import AttachmentPreview from './AttachmentPreview';
 
@@ -42,14 +43,21 @@ export default function AttachmentImpact({ preview, current, candidate }: {
   const [path, setPath] = useState('');
   const unknown = l('未知', 'Unknown');
   const files: AttachmentPreviewFile[] = [...preview.affectedFiles];
-  if (current && !files.some(file => (file.attachmentId ?? file.id) === current.id || file.storedPath === current.storedPath)) {
+  function matchesCurrent(file: AttachmentPreviewFile) {
+    const id = file.attachmentId ?? file.id;
+    return current && (id ? id === current.id : file.storedPath === current.storedPath);
+  }
+  if (current && !files.some(matchesCurrent)) {
     files.unshift(current);
   }
   if (candidate && !files.some(file => file.storedPath === candidate)) {
     files.push({ fileName: candidate.split(/[\\/]/).pop() || candidate, storedPath: candidate });
   }
-  const oldFile = current && files.find(file => (file.attachmentId ?? file.id) === current.id || file.storedPath === current.storedPath);
+  const oldFile = files.find(matchesCurrent);
   const next = files.find(file => file.storedPath === candidate);
+  const translations = preview.affectedAttachments?.filter(item =>
+    (item.beforeTranslation || item.afterTranslation) &&
+    (item.disposition !== 'kept' || item.attachmentId === current?.id));
   const before = preview.before.primaryAttachmentId;
   const after = preview.after.primaryAttachmentId;
   const name = (id: unknown) => id === null ? l('无', 'None')
@@ -67,12 +75,19 @@ export default function AttachmentImpact({ preview, current, candidate }: {
   return (
     <section className="space-y-2 break-words border-t border-[var(--pq-border)] pt-3">
       <h3 className="font-semibold">{l('影响预览', 'Impact preview')}</h3>
+      {translations?.map(({ attachmentId, fileName, beforeTranslation: old, afterTranslation: updated }) => (
+        <p key={attachmentId} className="break-words">
+          {fileName} · {old ? translatedLanguageLabel(old.language, l) : l('无译版', 'No translation')}
+          {' → '}{updated ? translatedLanguageLabel(updated.language, l) : l('无译版', 'No translation')}
+          {' · '}{old ? translatedLayoutLabel(old.variant, l) : '—'} → {updated ? translatedLayoutLabel(updated.variant, l) : '—'}
+        </p>
+      ))}
       {before !== after && <p>{l('主原文', 'Primary PDF')} · {name(before)} → {name(after)}</p>}
       {files.map((file, index) => (
         <div className="rounded-[var(--pq-radius-sm)] bg-[var(--pq-surface-2)] p-2" key={index}>
           <p className="font-medium">{file === next ? l('新文件', 'New file') : l('当前文件', 'Current file')} · {file.fileName || unknown}</p>
           <p className="break-all">{file.storedPath || unknown}</p>
-          <p>{file.pageCount ?? unknown} {l('页', 'pages')} · {file.fileSize == null ? unknown : formatFileSize(file.fileSize)} · {file.language || unknown} · {ownershipLabel(file.ownership, l)}</p>
+          <p>{file.pageCount ?? unknown} {l('页', 'pages')} · {file.fileSize == null ? unknown : formatFileSize(file.fileSize)} · {preview.action === 'update-translation' ? translatedLanguageLabel(file.language, l) : file.language || unknown} · {ownershipLabel(file.ownership, l)}</p>
           <p>{l('题名', 'Title')} · {file.title || unknown} · DOI · {file.doi || unknown}</p>
           {file.storedPath && <Button size="sm" onClick={() => setPath(file.storedPath)}>{l('预览首页与末页', 'Preview first and last pages')}</Button>}
         </div>

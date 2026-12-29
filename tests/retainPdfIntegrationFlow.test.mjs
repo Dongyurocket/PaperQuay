@@ -139,9 +139,14 @@ test('RetainPDF translation flow uploads, polls, downloads, and attaches the tra
     fileNamingRule: '{author}_{year}_{title}',
   };
   const store = {
-    getPaper: (paperId) => (paperId === paper.id ? paper : null),
+    getPaper: (paperId) => (paperId === paper.id ? structuredClone(paper) : null),
     loadSettings: () => settings,
-    savePaper: () => {},
+    applyPaperChange({ paperId, expectedUpdatedAt, change }) {
+      assert.equal(paperId, paper.id);
+      assert.equal(expectedUpdatedAt, paper.updatedAt);
+      change(paper);
+      paper.updatedAt += 1;
+    },
     findAttachmentsByStoredPath: () => [],
   };
 

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.13.3-2563eb?style=flat-square" alt="Version v0.13.3">
+  <img src="https://img.shields.io/badge/version-v0.13.4-2563eb?style=flat-square" alt="Version v0.13.4">
   <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5563?style=flat-square" alt="Windows x64">
   <img src="https://img.shields.io/badge/built%20with-Electron-47848f?style=flat-square" alt="Electron">
   <img src="https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-0f766e?style=flat-square" alt="React TypeScript">
@@ -93,6 +93,8 @@ PaperQuay 面向研究生、科研人员和需要持续阅读论文的用户。�
 ---
 
 ## 近期更新
+
+- **v0.13.4** 修复译版 PDF 改语言后仍显示“语言待确认”的问题。已打开的阅读器和对照栏会更新所选附件的标签，并保留未保存的表单输入。
 
 - **v0.13.3** 修复 Windows 自动更新器的 `semver` 依赖安全告警。
 

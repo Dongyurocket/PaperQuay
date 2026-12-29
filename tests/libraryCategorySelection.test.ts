@@ -47,6 +47,7 @@ export const getLibraryPaperSummary = async (paperId) =>
   globalThis.__libraryCatalogTest.getSummary
     ? globalThis.__libraryCatalogTest.getSummary(paperId)
     : null;
+export const getLibraryPaper = (paperId) => globalThis.__libraryCatalogTest.getPaper(paperId);
 `,
   desktop: `
 export const localPathsExist = async (paths) =>
@@ -241,6 +242,102 @@ async function unmountProbe(probe: ProbeHarness): Promise<void> {
   probe.container.remove();
   delete (globalThis as Record<string, any>).__libraryCatalogTest;
 }
+
+test('a late paper snapshot cannot undo setting or clearing a translated attachment language', async () => {
+  const snapshot = (updatedAt: number, language: string | null) => makePaper('paper-1', {
+    sourceRevision: 0, updatedAt, attachments: [{ id: 'translation', kind: 'translated-pdf', language }],
+  });
+  const initial = snapshot(10, 'und');
+  const saved = snapshot(20, 'zh-CN');
+  const cleared = snapshot(30, null);
+  const probe = await mountProbe([initial]);
+  const notify = (paper: object) => window.dispatchEvent(
+    new CustomEvent('paperquay:native-paper-updated', { detail: { paper } }),
+  );
+  try {
+    for (const [fresh, late] of [[saved, initial], [cleared, saved]]) {
+      await act(async () => { notify(fresh); notify(late); });
+      const accepted = probe.getCatalog().selectedPaper;
+      assert.equal(accepted?.id, initial.id);
+      assert.deepEqual(accepted?.attachments, fresh.attachments);
+    }
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('parallel page and full-library reads keep the newest translation in the visible row', async () => {
+  const translation = (language: string | null) => [{ id: 'translation', kind: 'translated-pdf', language }];
+  const initial = makePaper('paper-1', { updatedAt: 10, attachments: translation('pt-BR') });
+  const cleared = { ...initial, updatedAt: 20, attachments: translation(null) };
+  const probe = await mountProbe([initial], { listAllPapers: async () => [cleared] });
+  try {
+    await act(async () => { await probe.getCatalog().refreshAll(); });
+    assert.deepEqual(probe.getCatalog().selectedPaper?.attachments, cleared.attachments);
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('reading summaries compare source generations before merging translated attachments', async () => {
+  const initial = makePaper('paper-1', { sourceRevision: 0, updatedAt: 50 });
+  const probe = await mountProbe([initial]);
+  const replacement = { ...initial, sourceRevision: 1, updatedAt: 10, primaryAttachmentId: 'original-2',
+    attachments: [{ id: 'original-2', kind: 'pdf' }, { id: 'translation', kind: 'translated-pdf', language: null }] };
+  try {
+    for (const summary of [replacement, initial]) {
+      (globalThis as Record<string, any>).__libraryCatalogTest.getSummary = async () => summary;
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('paperquay:library-reading-updated', { detail: { paperId: initial.id } }));
+      });
+      const accepted = probe.getCatalog().selectedPaper;
+      assert.equal(accepted?.sourceRevision, 1);
+      assert.equal(accepted?.primaryAttachmentId, 'original-2');
+      assert.deepEqual(accepted?.attachments, replacement.attachments);
+    }
+  } finally {
+    await unmountProbe(probe);
+  }
+});
+
+test('unversioned events read back the attachment by paper ID and ignore superseded reads', async () => {
+  const initial = makePaper('paper-1', { sourceRevision: 0 });
+  const probe = await mountProbe([initial]);
+  const reads: Array<(paper: object) => void> = [];
+  (globalThis as Record<string, any>).__libraryCatalogTest.getPaper = (id: string) => {
+    assert.equal(id, initial.id);
+    return new Promise<object>(resolve => reads.push(resolve));
+  };
+  const unknown = { ...initial, updatedAt: undefined, title: 'unverified' };
+  const notify = (paper: object) => window.dispatchEvent(
+    new CustomEvent('paperquay:native-paper-updated', { detail: { paper } }),
+  );
+  try {
+    await act(async () => { notify(unknown); notify(unknown); });
+    assert.equal(probe.getCatalog().selectedPaper?.title, initial.title);
+    assert.equal(reads.length, 2);
+    await act(async () => reads[1]({ ...initial, updatedAt: 30, title: 'new read' }));
+    await act(async () => reads[0]({ ...initial, updatedAt: 20, title: 'old read' }));
+    assert.equal(probe.getCatalog().selectedPaper?.title, 'new read');
+
+    // An id-only invalidation can be followed by an intermediate notification while IPC is pending.
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('paperquay:native-paper-updated', { detail: { paperId: initial.id } }));
+      notify({ ...initial, updatedAt: 40, title: 'intermediate' });
+    });
+    assert.equal(probe.getCatalog().selectedPaper?.title, 'intermediate');
+    await act(async () => reads[2]({ ...initial, updatedAt: 50, title: 'committed' }));
+    assert.equal(probe.getCatalog().selectedPaper?.title, 'committed');
+    await act(async () => {
+      notify(unknown);
+      notify({ ...initial, updatedAt: 1, sourceRevision: 1, title: 'replacement' });
+      reads[3]({ ...initial, updatedAt: 60, title: 'previous generation' });
+    });
+    assert.equal(probe.getCatalog().selectedPaper?.title, 'replacement');
+  } finally {
+    await unmountProbe(probe);
+  }
+});
 
 test('点击当前已选分类不查询，且不会吞掉随后的筛选查询', async () => {
   const probe = await mountProbe();

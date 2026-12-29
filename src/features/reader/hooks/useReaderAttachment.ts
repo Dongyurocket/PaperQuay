@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { JumpToNoteAnchorEventDetail } from '../../../app/appEvents';
 import type { WorkspaceItem } from '../../../types/reader';
+import { isSameLocalPath } from '../documentReaderPdfPaths';
 import { locationAttachmentId, selectReaderAttachment } from '../readerAttachments';
 
 export function useReaderAttachment(
@@ -24,8 +25,9 @@ export function useReaderAttachment(
 
   const selectedId = jumpId ?? (selection.revision === sourceRevision ? selection.id : undefined);
   const view = useMemo(() => selectReaderAttachment(document, selectedId), [document, selectedId]);
-  const selectPath = useCallback((path: string) => {
-    const variant = pdfVariants?.find(entry => entry.path === path);
+  const selectPath = useCallback((path: string, attachmentId?: string) => {
+    const variant = pdfVariants?.find(entry => attachmentId
+      ? entry.attachmentId === attachmentId : isSameLocalPath(entry.path, path));
     if (variant?.attachmentId) setSelection({ id: variant.attachmentId, revision: sourceRevision });
   }, [pdfVariants, sourceRevision]);
   return { view, selectPath };

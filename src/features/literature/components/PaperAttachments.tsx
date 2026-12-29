@@ -1,3 +1,4 @@
+import { translatedLanguageLabel, translatedLayoutLabel } from '../../../utils/translatedPdfLabels';
 import { Button, IconButton } from '../../../ui/button';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { emitOpenLibraryPaper, OPEN_LIBRARY_PAPER_EVENT } from '../../../app/appEvents';
@@ -50,11 +51,12 @@ interface Props {
   rebuild: AttachmentRebuild;
   canRebuild: boolean;
   intent?: AttachmentIntent;
+  onLanguageChanged?: (paperId: string) => void;
   onHandled: () => void;
   onRefresh: () => Promise<void>;
 }
 
-export default function PaperAttachments({ paper, storageDir, disabled, rebuild, canRebuild, intent, onHandled, onRefresh }: Props) {
+export default function PaperAttachments({ paper, storageDir, disabled, rebuild, canRebuild, intent, onLanguageChanged, onHandled, onRefresh }: Props) {
   const l = useLocaleText();
   const job = rebuild.states[paper.id];
   const original = primaryPdf(paper);
@@ -233,7 +235,16 @@ export default function PaperAttachments({ paper, storageDir, disabled, rebuild,
     close();
     setReceipt(result);
     if (!result.attachments.some(item => item.id === request.attachmentId)) trigger.current = add.current;
-    void refresh(request);
+    const before = paper.attachments.find(item => item.id === request.attachmentId);
+    const replacingTranslation = request.action === 'replace-translation';
+    const after = replacingTranslation
+      ? result.attachments.find(item => item.kind === 'translated-pdf' && !paper.attachments.some(old => old.id === item.id))
+      : result.attachments.find(item => item.id === request.attachmentId);
+    const changed = (request.action === 'update-translation' || replacingTranslation) && request.language !== undefined
+      && before && after && (before.language ?? null) !== (after.language ?? null);
+    void refresh(request).then(() => {
+      if (changed) onLanguageChanged?.(result.paperId);
+    });
     if (rebuildRequested(request.rebuild, result)) void rebuild.run(result);
   }
 
@@ -339,7 +350,8 @@ export default function PaperAttachments({ paper, storageDir, disabled, rebuild,
         const state = item.availability || (item.missing || !location ? 'missing' : 'available');
         const name = roles[item.kind] + ' · ' + item.fileName;
         const count = item.pageCount ?? (item.id === original?.id ? paper.pageCount : null);
-        const metadata = [item.label, languageLabel(item.language), item.kind === 'translated-pdf' && isSideBySideTranslatedAttachment(item) && l('双栏对照', 'Side by side'),
+        const metadata = [item.label, item.kind === 'translated-pdf' ? translatedLanguageLabel(item.language, l) : languageLabel(item.language),
+          item.kind === 'translated-pdf' && translatedLayoutLabel(isSideBySideTranslatedAttachment(item) ? 'sbs' : 'standard', l),
           count && count > 0 ? count + l(' 页', ' pages') : null, item.fileSize ? formatFileSize(item.fileSize) : null].filter(Boolean).join(' · ');
         return (
           <div key={item.id} className="mt-2 flex items-center gap-2 border-t border-[var(--pq-border-subtle)] pt-2">
@@ -457,7 +469,9 @@ export default function PaperAttachments({ paper, storageDir, disabled, rebuild,
       {refreshFailed && <Button size="sm" onClick={() => void refresh()}>{l('已保存，重试刷新', 'Saved. Retry refresh')}</Button>}
       {menu && bounds && <Menu title={menu.title} x={bounds.left} y={bounds.bottom} keyboardAnchor={menu.anchor}
         entries={menu.entries} onClose={() => { setMenu(undefined); menu.anchor.focus(); }} />}
-      {draft && <AttachmentChangeDialog canRebuild={canRebuild && !job?.running} onRemovalSaved={setReceipt} onRefresh={refresh} paper={paper} initial={draft} title={actions[draft.action]} onClose={close} onSaved={saved} />}
+      {draft && <AttachmentChangeDialog key={draft.action + ':' + (draft.attachmentId ?? '')}
+        onEditDuplicate={item => setDraft(attachmentDraft(paper, 'update-translation', item))}
+        canRebuild={canRebuild && !job?.running} onRemovalSaved={setReceipt} onRefresh={refresh} paper={paper} initial={draft} title={actions[draft.action]} onClose={close} onSaved={saved} />}
     </section>
   );
 }

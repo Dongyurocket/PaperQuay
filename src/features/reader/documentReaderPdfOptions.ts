@@ -1,3 +1,4 @@
+import { translatedLanguageLabel, translatedLayoutLabel } from '../../utils/translatedPdfLabels.ts';
 import type { LocalDirectoryFileEntry } from '../../services/desktop';
 import type { PdfSource, WorkspaceItem } from '../../types/reader';
 import { buildMineruCachePaths } from '../../utils/mineruCache.ts';
@@ -9,29 +10,33 @@ import {
 } from './documentReaderPdfPaths.ts';
 
 export interface ReaderPdfOption {
+  attachmentId?: string;
   path: string;
   label: string;
   title: string;
 }
 
-export type ReaderProjectPdfEntry = LocalDirectoryFileEntry & {
+export type ReaderProjectPdfEntry = Pick<LocalDirectoryFileEntry, 'path' | 'name'> & Partial<LocalDirectoryFileEntry> & {
+  attachmentId?: string;
+  language?: string | null;
+  variant?: string | null;
   role?: string;
   label?: string | null;
   versionDate?: string | null;
 };
 
-function formatPdfRoleLabel(
-  rawRole: string,
+export function formatPdfRoleLabel(
+  entry: Pick<ReaderProjectPdfEntry, 'role' | 'language' | 'variant'>,
   localize: (zh: string, en: string) => string,
   options?: { originalZh?: string; fallbackToOther?: boolean },
 ): string {
-  const role = rawRole.trim();
+  const role = entry.role?.trim() ?? '';
   const translatedMatch = role.match(/^(?:translated|translated-pdf)(?:\s*[·:]\s*(.*))?$/i);
   if (translatedMatch) {
-    const translatedLanguage = translatedMatch[1]?.trim() ?? '';
-    return translatedLanguage && !/^(?:und|unknown|undefined)$/i.test(translatedLanguage)
-      ? localize(`译版 · ${translatedLanguage}`, `Translated · ${translatedLanguage}`)
-      : localize('译版 · 语言待确认', 'Translated · language unconfirmed');
+    const language = entry.language === undefined ? translatedMatch[1] : entry.language;
+    const label = [localize('译版', 'Translated'), translatedLanguageLabel(language, localize)];
+    if (entry.variant != null) label.push(translatedLayoutLabel(entry.variant, localize));
+    return label.join(' · ');
   }
   if (/^(?:original|original pdf|pdf)$/i.test(role)) {
     return localize(options?.originalZh ?? '原版 PDF', 'Original PDF');
@@ -66,6 +71,46 @@ function formatEntryMetadataTitle(entry: ReaderProjectPdfEntry): string {
     parts.push(baseName);
   }
   return parts.join(' · ');
+}
+
+type PdfVariant = NonNullable<WorkspaceItem['pdfVariants']>[number];
+
+type ReaderPdfDocument = Pick<WorkspaceItem, 'pdfVariants' | 'translatedPdfPath'>;
+
+function isTranslatedEntry(entry: PdfVariant) {
+  return /^translated(?:-pdf)?(?:$|\s*[·:])/i.test(entry.role.trim());
+}
+
+export function registeredReaderPdfEntries(document: ReaderPdfDocument): PdfVariant[] {
+  const entries = document.pdfVariants ?? [];
+  const path = document.translatedPdfPath;
+  if (path?.trim() && !entries.some(entry => isTranslatedEntry(entry) && isSameLocalPath(entry.path, path))) {
+    return [...entries, { path, role: 'Translated', name: getFileNameFromPath(path) }];
+  }
+  return entries;
+}
+
+export function translatedPdfEntries(document: ReaderPdfDocument): PdfVariant[] {
+  const entries: PdfVariant[] = [];
+  for (const entry of registeredReaderPdfEntries(document)) {
+    if (!isTranslatedEntry(entry) || !entry.path.trim()) continue;
+    if (entries.some(previous => entry.attachmentId
+      ? previous.attachmentId === entry.attachmentId : isSameLocalPath(previous.path, entry.path))) continue;
+    entries.push(entry);
+  }
+  return entries;
+}
+
+export function buildTranslatedPdfOptions(
+  document: Pick<WorkspaceItem, 'pdfVariants' | 'translatedPdfPath'>,
+  localize: (zh: string, en: string) => string,
+): ReaderPdfOption[] {
+  return translatedPdfEntries(document).map(entry => ({
+    path: entry.path,
+    attachmentId: entry.attachmentId,
+    title: entry.name || getFileNameFromPath(entry.path),
+    label: formatPdfRoleLabel(entry, localize),
+  }));
 }
 
 export function resolvePdfCompareLeftSource(
@@ -103,12 +148,27 @@ export function resolveCurrentLocalPdfPath(
   return pdfPath || (pdfSource?.kind === 'local-path' ? pdfSource.path : '');
 }
 
+export function pdfOptionValue(option: { attachmentId?: string; path: string }): string {
+  return option.attachmentId ? `attachment:${option.attachmentId}` : option.path;
+}
+
+export function findCurrentPdfEntry<T extends { attachmentId?: string; path: string }>(
+  entries: T[], path: string, attachmentId?: string,
+): T | undefined {
+  if (attachmentId) {
+    const selected = entries.find(entry => entry.attachmentId === attachmentId);
+    if (selected && isSameLocalPath(selected.path, path)) return selected;
+  }
+  return entries.find(entry => isSameLocalPath(entry.path, path));
+}
+
 export function resolveCurrentPdfVariantLabel(options: {
   currentLocalPdfPath: string;
   originalPdfPath: string;
   pdfSource: PdfSource;
   localize: (zh: string, en: string) => string;
   role?: string;
+  activeAttachmentId?: string;
   projectPdfFiles?: ReaderProjectPdfEntry[];
 }): string {
   const {
@@ -124,10 +184,10 @@ export function resolveCurrentPdfVariantLabel(options: {
     return pdfSource?.kind === 'remote-url' ? localize('远程 PDF', 'Remote PDF') : '';
   }
 
-  const matchedEntry = projectPdfFiles?.find((entry) => isSameLocalPath(entry.path, currentLocalPdfPath));
+  const matchedEntry = findCurrentPdfEntry(projectPdfFiles ?? [], currentLocalPdfPath, options.activeAttachmentId);
   const resolvedRole = (role ?? matchedEntry?.role ?? '').trim();
   if (resolvedRole) {
-    const formatted = formatPdfRoleLabel(resolvedRole, localize, {
+    const formatted = formatPdfRoleLabel({ ...matchedEntry, role: resolvedRole }, localize, {
       originalZh: '原始 PDF',
       fallbackToOther: false,
     });
@@ -179,6 +239,7 @@ export function resolveAnnotationSaveDirectory(options: {
 
 export function buildAvailablePdfOptions(options: {
   originalPdfPath: string;
+  primaryAttachmentId?: string | null;
   projectPdfFiles: ReaderProjectPdfEntry[];
   currentLocalPdfPath: string;
   currentPdfVariantLabel: string;
@@ -192,12 +253,12 @@ export function buildAvailablePdfOptions(options: {
     localize,
   } = options;
   const pdfOptions: ReaderPdfOption[] = [];
-  const appendOption = (path: string, label: string, title = getFileNameFromPath(path)) => {
+  const appendOption = (path: string, label: string, title = getFileNameFromPath(path), attachmentId?: string) => {
     if (!path.trim()) {
       return;
     }
 
-    const existing = pdfOptions.find((option) => isSameLocalPath(option.path, path));
+    const existing = pdfOptions.find((option) => attachmentId ? option.attachmentId === attachmentId : isSameLocalPath(option.path, path));
     if (existing) {
       const bareName = getFileNameFromPath(path);
       if (title && title !== bareName && (!existing.title || existing.title === bareName)) {
@@ -206,23 +267,23 @@ export function buildAvailablePdfOptions(options: {
       return;
     }
 
-    pdfOptions.push({ path, label, title });
+    pdfOptions.push({ path, label, title, ...(attachmentId ? { attachmentId } : {}) });
   };
 
   if (originalPdfPath) {
-    const primaryProjectEntry = projectPdfFiles.find((entry) => isSameLocalPath(entry.path, originalPdfPath));
+    const primaryProjectEntry = findCurrentPdfEntry(projectPdfFiles, originalPdfPath, options.primaryAttachmentId ?? undefined);
     const primaryTitle = primaryProjectEntry
       ? formatEntryMetadataTitle(primaryProjectEntry)
       : getFileNameFromPath(originalPdfPath);
-    appendOption(originalPdfPath, localize('原版 PDF', 'Original PDF'), primaryTitle);
+    appendOption(originalPdfPath, localize('原版 PDF', 'Original PDF'), primaryTitle, primaryProjectEntry?.attachmentId);
   }
 
   projectPdfFiles.forEach((entry) => {
     const role = (entry.role || (
       originalPdfPath && isSameLocalPath(entry.path, originalPdfPath) ? 'Original' : 'Project'
     )).trim();
-    const label = formatPdfRoleLabel(role, localize, { originalZh: '原版 PDF' });
-    appendOption(entry.path, label, formatEntryMetadataTitle(entry));
+    const label = formatPdfRoleLabel({ ...entry, role }, localize, { originalZh: '原版 PDF' });
+    appendOption(entry.path, label, formatEntryMetadataTitle(entry), entry.attachmentId);
   });
 
   if (currentLocalPdfPath) {

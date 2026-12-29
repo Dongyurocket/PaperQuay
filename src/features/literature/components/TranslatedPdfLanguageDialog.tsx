@@ -1,5 +1,11 @@
+import { getFileNameFromPath } from '../../../utils/text';
+import { isSideBySideTranslatedAttachment } from '../../../utils/libraryPaper';
+import { paperTranslatedPdfAttachment } from '../literatureUi';
+import type { MetadataJobsState, TranslatedLanguageEditRequest } from '../hooks/useMetadataJobs';
+import TranslatedPdfLanguageConfirmDialog from './TranslatedPdfLanguageConfirmDialog';
+import { translatedLanguageLabel, translatedLayoutLabel } from '../../../utils/translatedPdfLabels';
 import { Button } from '../../../ui/button';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useLocaleText } from '../../../i18n/uiLanguage';
 import { Dialog } from '../../../ui/dialog';
 import { canonicalizeBcp47Language } from '../metadataValidation';
@@ -7,6 +13,7 @@ import { canonicalizeBcp47Language } from '../metadataValidation';
 interface TranslatedPdfLanguageDialogProps {
   paperTitle: string;
   fileName: string;
+  variant?: string | null;
   language: string | null;
   saving?: boolean;
   onClose: () => void;
@@ -16,9 +23,10 @@ interface TranslatedPdfLanguageDialogProps {
 
 const COMMON_LANGUAGES = ['zh-CN', 'zh-TW', 'en', 'ja', 'de', 'fr', 'es', 'ko'];
 
-export default function TranslatedPdfLanguageDialog({
+function TranslatedPdfLanguageForm({
   paperTitle,
   fileName,
+  variant,
   language,
   saving = false,
   onClose,
@@ -91,7 +99,7 @@ export default function TranslatedPdfLanguageDialog({
           {l('设置译版语言', 'Set translated PDF language')}
         </h2>
         <p className="mt-2 break-words text-xs text-[var(--pq-text-muted)]">
-          {paperTitle} · {fileName}
+          {paperTitle} · {fileName} · {translatedLanguageLabel(language, l)} · {translatedLayoutLabel(variant, l)}
         </p>
         <label htmlFor="translated-language-preset" className="mt-4 block text-xs font-medium text-[var(--pq-text)]">
           {l('语言代码', 'language code')}
@@ -130,7 +138,7 @@ export default function TranslatedPdfLanguageDialog({
         <div className="mt-5 flex flex-wrap justify-between gap-2">
           <Button size="sm"
             type="button"
-            disabled={busy || !language}
+            disabled={busy || language === null}
             onClick={() => void clear()} className="text-xs"
           >
             {l('清除语言', 'Clear language')}
@@ -146,5 +154,58 @@ export default function TranslatedPdfLanguageDialog({
         </div>
       </form>
     </Dialog>
+  );
+}
+
+export default function TranslatedPdfLanguageDialogs({ active, demoMode, request, onHandled, jobs, storageDir, saving }: {
+  active: boolean;
+  demoMode: boolean;
+  request?: TranslatedLanguageEditRequest | null;
+  onHandled?: () => void;
+  jobs: MetadataJobsState;
+  storageDir?: string | null;
+  saving: boolean;
+}) {
+  const { translatedPdfLanguageDraft, setTranslatedPdfLanguageDraft } = jobs;
+  const consumedEdit = useRef<TranslatedLanguageEditRequest | null>(null);
+  useEffect(() => {
+    if (!request) {
+      consumedEdit.current = null;
+      return;
+    }
+    if (!active || consumedEdit.current === request) return;
+    consumedEdit.current = request;
+    if (!demoMode) setTranslatedPdfLanguageDraft(request);
+    onHandled?.();
+  }, [active, demoMode, request, onHandled, setTranslatedPdfLanguageDraft]);
+  const languageTarget = translatedPdfLanguageDraft?.paper.attachments.find(item =>
+    item.kind === 'translated-pdf' && item.id === translatedPdfLanguageDraft.attachmentId);
+  async function saveTranslatedLanguage(language: string | null) {
+    if (!translatedPdfLanguageDraft || !languageTarget) return;
+    await jobs.handleUpdateTranslatedPdfLanguage(translatedPdfLanguageDraft.paper, languageTarget.id, language);
+    setTranslatedPdfLanguageDraft(null);
+  }
+  return (
+    <>
+      {translatedPdfLanguageDraft && languageTarget && <TranslatedPdfLanguageForm
+        key={languageTarget.id}
+        paperTitle={translatedPdfLanguageDraft.paper.title}
+        fileName={languageTarget.fileName}
+        variant={isSideBySideTranslatedAttachment(languageTarget) ? 'sbs' : 'standard'}
+        language={languageTarget.language ?? null}
+        saving={saving}
+        onClose={() => setTranslatedPdfLanguageDraft(null)}
+        onSave={saveTranslatedLanguage}
+        onClear={() => saveTranslatedLanguage(null)}
+      />}
+      {jobs.translatedPdfAttachDraft ? <TranslatedPdfLanguageConfirmDialog
+        replacing={Boolean(paperTranslatedPdfAttachment(jobs.translatedPdfAttachDraft.paper, storageDir))}
+        paperTitle={jobs.translatedPdfAttachDraft.paper.title}
+        fileName={getFileNameFromPath(jobs.translatedPdfAttachDraft.sourcePath)}
+        busy={saving}
+        onClose={() => jobs.setTranslatedPdfAttachDraft(null)}
+        onConfirm={jobs.handleConfirmTranslatedPdfAttach}
+      /> : null}
+    </>
   );
 }

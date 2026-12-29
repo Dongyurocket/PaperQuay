@@ -1,3 +1,4 @@
+import { translatedLanguageLabel, translatedLayoutLabel } from '../../../utils/translatedPdfLabels';
 import { Button } from '../../../ui/button';
 import { useEffect, useRef, useState } from 'react';
 import { getAppSettingsSnapshot } from '../../../app/settings/appSettingsCache';
@@ -24,6 +25,7 @@ interface Props {
   title: string;
   onRefresh: () => Promise<void>;
   onClose: () => void;
+  onEditDuplicate?: (item: LiteratureAttachment) => void;
   onRemovalSaved?: (result: AttachmentChangeResult) => void;
   onSaved: (result: AttachmentChangeResult, request: AttachmentChangeCommitRequest) => void;
 }
@@ -45,7 +47,7 @@ function matchPresetTag(label?: string): VersionTagPreset | '' {
 
 const field = 'pq-input w-full min-w-0 text-xs';
 
-export default function AttachmentChangeDialog({ paper, canRebuild, initial, title, onClose, onSaved, onRemovalSaved, onRefresh }: Props) {
+export default function AttachmentChangeDialog({ paper, canRebuild, initial, title, onClose, onSaved, onEditDuplicate, onRemovalSaved, onRefresh }: Props) {
   const l = useLocaleText();
   const [draft, setDraft] = useState(initial);
   const [promoteVersionId, setPromoteVersionId] = useState('');
@@ -64,6 +66,11 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
   const original = primaryPdf(paper);
   const candidate = draft.sourcePath || draft.newPath;
   const stale = preview && (preview.expectedUpdatedAt !== paper.updatedAt || (!commit && !preview.blockedReasons.length));
+  const duplicateHash = action === 'attach-translation' && preview?.blockedReasons.includes('DUPLICATE_CONTENT')
+    ? preview.affectedFiles.find(item => !item.attachmentId && !item.id)?.contentHash : null;
+  const duplicates = paper.attachments.filter(item => item.kind === 'translated-pdf' && (preview?.duplicateAttachmentId
+    ? item.id === preview.duplicateAttachmentId
+    : duplicateHash && item.contentHash?.toLowerCase() === duplicateHash.toLowerCase()));
   const deleting = draft.deleteFile || oldDisposition === 'delete';
   const removingPrimary = action === 'remove' && Boolean(original) && target?.id === original?.id;
   const promotableVersions = removingPrimary
@@ -73,7 +80,10 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
     || action === 'attach-version'
     || action === 'attach-supplementary'
     || (action === 'replace' && oldDisposition === 'version');
-  const file = preview?.affectedFiles.find(item => item.attachmentId === target?.id || item.storedPath === target?.storedPath);
+  const file = target && preview?.affectedFiles.find(item => {
+    const id = item.attachmentId ?? item.id;
+    return id ? id === target.id : item.storedPath === target.storedPath;
+  });
   const ownership = file?.ownership ?? target?.ownership;
   const managed = (ownership === true || ownership === 'managed') && !target?.missing && !target?.shared && !file?.shared;
   const presetValue = matchPresetTag(draft.label);
@@ -148,8 +158,12 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
       delete request.versionDate;
       delete request.source;
     }
+    if (action === 'update-translation' || action === 'replace-translation') {
+      if (draft.language === initial.language) delete request.language;
+      if (draft.variant === initial.variant) delete request.variant;
+    }
     if (request.language !== undefined) {
-      request.language = draft.language?.trim() ? canonicalizeBcp47Language(draft.language) : 'und';
+      request.language = draft.language?.trim() ? canonicalizeBcp47Language(draft.language) : null;
       if (!request.language && draft.language?.trim()) {
         throw new Error(l('请输入有效的 BCP 47 语言标签', 'Enter a valid BCP 47 language tag'));
       }
@@ -300,6 +314,8 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
               </select>
             </label>
           </div>}
+          {(action === 'update-translation' || action === 'replace-translation') && draft.language != null && <Button size="sm"
+            onClick={() => change({ language: null })}>{l('清除语言', 'Clear language')}</Button>}
           {showVersion && <div className="space-y-2">
             <label className="block">{l('版本预置标签', 'Version tag preset')}
               <select
@@ -340,6 +356,14 @@ export default function AttachmentChangeDialog({ paper, canRebuild, initial, tit
               {' · '}{settings?.embeddingModel || l('嵌入模型', 'Embedding model')} {providerHost(settings?.embeddingBaseUrl)}</p>}
           </div>}
         </fieldset>
+        {preview && !preview.affectedAttachments && action === 'update-translation' && target && <p className="break-words">
+          {target.fileName} · {translatedLanguageLabel(target.language, l)} → {translatedLanguageLabel(commit?.language === undefined ? draft.language : commit.language, l)}
+          {' · '}{translatedLayoutLabel(initial.variant, l)} → {translatedLayoutLabel(draft.variant, l)}
+        </p>}
+        {onEditDuplicate && duplicates.map(item => <Button key={item.id} size="sm" disabled={busy || stale}
+          onClick={() => onEditDuplicate(item)}>
+          {l('设置这份译版的语言', 'Set language for this translated PDF')} · {item.fileName} · {translatedLanguageLabel(item.language, l)}
+        </Button>)}
         {preview && <AttachmentImpact preview={preview} current={target} candidate={candidate} />}
         {stale && <p role="alert">{l('文献已更新，请刷新并重新预览。', 'Paper changed. Refresh and preview again.')}</p>}
         {error && <p className="break-all text-[var(--pq-danger)]" role="alert">{error}</p>}

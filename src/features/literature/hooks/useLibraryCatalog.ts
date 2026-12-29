@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { localPathsExist } from '../../../services/desktop';
 import {
+  getLibraryPaper,
   getLibraryPaperSummary,
   initializeLiteratureLibrary,
   listAllLibraryPapers,
@@ -39,11 +40,8 @@ import {
   type LiteratureLibraryDemoState,
 } from '../literatureLibraryUtils';
 import { EXTERNAL_LIBRARY_WRITE_EVENT } from '../../../services/externalWrite';
-import {
-  NATIVE_PAPER_UPDATED_EVENT,
-  type LibraryReadingUpdatedEventDetail,
-  type NativePaperUpdatedEventDetail,
-} from '../libraryEvents';
+import type { LibraryReadingUpdatedEventDetail } from '../libraryEvents';
+import { createPaperSnapshotReads, newestPaperSnapshot, reconcilePaperQuery, subscribeNativePaperSnapshots } from '../nativePaperSnapshots';
 import { useLibraryFilters } from '../useLibraryFilters';
 import { useLibraryQueryRefresh } from '../useLibraryQueryRefresh';
 import { loadLibraryFirstScreen } from '../libraryFirstScreen';
@@ -135,8 +133,10 @@ function applyNativePaperMutation(
     return paper;
   }
   let next = paper;
-  if (mutation.paper && mutation.paperRevision > afterRevision) {
-    next = mutation.paper;
+  if (mutation.paper) {
+    next = mutation.paperRevision > afterRevision
+      ? newestPaperSnapshot(paper, mutation.paper)
+      : newestPaperSnapshot(mutation.paper, paper);
   }
   if (
     mutation.summaryRevision > afterRevision &&
@@ -330,6 +330,11 @@ export function useLibraryCatalog({
   const checkedMineruPaperIdsRef = useRef<Set<string>>(new Set());
   // init/refreshAll 拉取的全量文献快照，供 MinerU 状态检查复用，避免启动时重复全库查询。
   const allPapersSnapshotRef = useRef<LiteraturePaper[]>([]);
+  const acceptFullQuery = useCallback((rows: LiteraturePaper[], visible: LiteraturePaper[]) => {
+    const full = reconcilePaperQuery(visible, reconcilePaperQuery(allPapersSnapshotRef.current, rows));
+    allPapersSnapshotRef.current = full;
+    setPapers(current => reconcilePaperQuery(full, current));
+  }, []);
   const mineruStatusConfigKey = useMemo(
     () => `${mineruCacheDir.trim()}::${autoLoadSiblingJson ? 'auto-sibling' : 'cache-only'}`,
     [autoLoadSiblingJson, mineruCacheDir],
@@ -668,7 +673,7 @@ export function useLibraryCatalog({
         if (generation !== papersQueryGenerationRef.current) {
           return result.papers;
         }
-        const nextPapers = result.papers.map((paper) =>
+        const nextPapers = reconcilePaperQuery(allPapersSnapshotRef.current, result.papers).map((paper) =>
           applyNativePaperMutation(
             paper,
             nativeRevisionAtStart,
@@ -676,7 +681,7 @@ export function useLibraryCatalog({
           ),
         );
 
-        setPapers(nextPapers);
+        setPapers(current => reconcilePaperQuery(current, nextPapers));
         setPapersTotal(result.total);
         setRagStatusAvailable(result.ragStatusAvailable ?? null);
         setSelectedPaperId((current) => resolveRefreshedSelection(
@@ -728,13 +733,12 @@ export function useLibraryCatalog({
         ) {
           return;
         }
-        setPapers((current) =>
-          current.map((paper) => (paper.id === paperId ? mergePaperListSummary(paper, summary) : paper)),
-        );
+        const mergeReadingSummary = (paper: LiteraturePaper) => paper.id === paperId
+          ? newestPaperSnapshot(paper, mergePaperListSummary(paper, summary))
+          : paper;
+        setPapers(current => current.map(mergeReadingSummary));
         if (allPapersSnapshotRef.current.length > 0) {
-          allPapersSnapshotRef.current = allPapersSnapshotRef.current.map((paper) =>
-            paper.id === paperId ? mergePaperListSummary(paper, summary) : paper,
-          );
+          allPapersSnapshotRef.current = allPapersSnapshotRef.current.map(mergeReadingSummary);
         }
       }).catch((error) => {
         console.error('Failed to refresh paper reading summary', error);
@@ -766,7 +770,7 @@ export function useLibraryCatalog({
         return;
       }
 
-      const nextPage = result.papers.map((paper) =>
+      const nextPage = reconcilePaperQuery(allPapersSnapshotRef.current, result.papers).map((paper) =>
         applyNativePaperMutation(
           paper,
           nativeRevisionAtStart,
@@ -857,7 +861,7 @@ export function useLibraryCatalog({
         return changed ? next : current;
       });
     }
-    allPapersSnapshotRef.current = mergedAllPapers;
+    acceptFullQuery(mergedAllPapers, visiblePapers);
     setCategories(nextCategories);
 
     // 解析状态可见项优先：当前列表页排在前面先检查，其余条目后台分批补齐。
@@ -867,7 +871,7 @@ export function useLibraryCatalog({
       ...mergedAllPapers.filter((paper) => !visiblePaperIds.has(paper.id)),
     ];
     void refreshMineruStatusesForPapers(prioritizedPapers);
-  }, [demoLibrary, refreshMineruStatusesForPapers, refreshPapers, resolveDemoPapers]);
+  }, [acceptFullQuery, demoLibrary, refreshMineruStatusesForPapers, refreshPapers, resolveDemoPapers]);
 
   // MCP/外部进程写入文库：重新加载列表、分类与整个快照；
   // 详情表单在数据变化时自行保留未保存编辑并显示“外部更新”提示。
@@ -970,7 +974,7 @@ export function useLibraryCatalog({
         setSettings(snapshot.settings);
         setCategories(snapshot.categories);
         setSelectedCategoryId(initialCategoryId);
-        setPapers(initialPapers);
+        setPapers(current => reconcilePaperQuery(current, initialPapers));
         setPapersTotal(initialPage.total);
         setRagStatusAvailable(initialPage.ragStatusAvailable ?? null);
         setSelectedPaperId(resolveSelectedPaperId(null, initialPapers));
@@ -991,7 +995,7 @@ export function useLibraryCatalog({
                 nativePaperMutationsRef.current,
               ),
             );
-            allPapersSnapshotRef.current = mergedAllPapers;
+            acceptFullQuery(mergedAllPapers, papersRef.current);
             void refreshMineruStatusesForPapersRef.current(
               mergedAllPapers,
               () => cancelled,
@@ -1022,7 +1026,7 @@ export function useLibraryCatalog({
     return () => {
       cancelled = true;
     };
-  }, [demoLibrary]);
+  }, [acceptFullQuery, demoLibrary]);
 
   useEffect(() => {
     const pendingSummaryUpdates = new Map<string, PendingSummaryUpdate>();
@@ -1031,11 +1035,12 @@ export function useLibraryCatalog({
 
     const applyPaperUpdates = (updates: Map<string, LiteraturePaper>) => {
       if (updates.size === 0) return;
-      setPapers((current) =>
+      const apply = (current: LiteraturePaper[]) =>
         current.some((paper) => updates.has(paper.id))
-          ? current.map((paper) => updates.get(paper.id) ?? paper)
-          : current,
-      );
+          ? current.map((paper) => newestPaperSnapshot(paper, updates.get(paper.id) ?? paper))
+          : current;
+      setPapers(apply);
+      allPapersSnapshotRef.current = apply(allPapersSnapshotRef.current);
     };
     const applySummaryUpdates = (updates: Map<string, string | null>) => {
       if (updates.size === 0) return;
@@ -1153,42 +1158,36 @@ export function useLibraryCatalog({
       applyMineruUpdates(new Map([[detail.paperId, detail.mineruParsed]]));
     };
 
-    const handleNativePaperUpdated = (event: Event) => {
-      const detail = (event as CustomEvent<NativePaperUpdatedEventDetail>).detail;
-
-      if (!detail?.paper?.id) {
-        return;
-      }
-
+    const unsubscribePapers = subscribeNativePaperSnapshots(createPaperSnapshotReads(getLibraryPaper), paper => {
+      const current = nativePaperMutationsRef.current.get(paper.id);
+      if ([current?.paper, papersRef.current.find(row => row.id === paper.id),
+        allPapersSnapshotRef.current.find(row => row.id === paper.id)]
+        .some(previous => newestPaperSnapshot(previous, paper) !== paper)) return false;
       const revision = ++nativePaperRevisionSequenceRef.current;
-      nativePaperRevisionsRef.current.set(detail.paper.id, revision);
-      const current = nativePaperMutationsRef.current.get(detail.paper.id);
-      nativePaperMutationsRef.current.set(detail.paper.id, {
-        paper: detail.paper,
+      nativePaperRevisionsRef.current.set(paper.id, revision);
+      nativePaperMutationsRef.current.set(paper.id, {
+        paper,
         paperRevision: revision,
         summary: current?.summary ?? null,
         summaryRevision: current?.summaryRevision ?? 0,
       });
 
       if (isPaneResizeActive()) {
-        pendingPaperUpdates.set(detail.paper.id, {
-          paper: detail.paper,
-          revision,
-        });
-        return;
+        pendingPaperUpdates.set(paper.id, { paper, revision });
+      } else {
+        applyPaperUpdates(new Map([[paper.id, paper]]));
       }
-      applyPaperUpdates(new Map([[detail.paper.id, detail.paper]]));
-    };
+      return true;
+    });
 
     window.addEventListener('paperquay:native-summary-updated', handleNativeSummaryUpdated);
     window.addEventListener('paperquay:native-mineru-status-updated', handleNativeMineruStatusUpdated);
-    window.addEventListener(NATIVE_PAPER_UPDATED_EVENT, handleNativePaperUpdated);
     window.addEventListener(RESIZE_END_EVENT, flushPendingUpdates);
 
     return () => {
       window.removeEventListener('paperquay:native-summary-updated', handleNativeSummaryUpdated);
       window.removeEventListener('paperquay:native-mineru-status-updated', handleNativeMineruStatusUpdated);
-      window.removeEventListener(NATIVE_PAPER_UPDATED_EVENT, handleNativePaperUpdated);
+      unsubscribePapers();
       window.removeEventListener(RESIZE_END_EVENT, flushPendingUpdates);
     };
   }, []);
@@ -1342,7 +1341,7 @@ export function useLibraryCatalog({
       return;
     }
 
-    const nextPapers = queryResult.papers.map((paper) =>
+    const nextPapers = reconcilePaperQuery(allPapersSnapshotRef.current, queryResult.papers).map((paper) =>
       applyNativePaperMutation(
         paper,
         nativeRevisionAtStart,
@@ -1350,7 +1349,7 @@ export function useLibraryCatalog({
       ),
     );
     setCategories(nextCategories);
-    setPapers(nextPapers);
+    setPapers(current => reconcilePaperQuery(current, nextPapers));
     setPapersTotal(queryResult.total);
     setSelectedPaperId(
       nextPapers.some((paper) => paper.id === updatedPaper.id)
